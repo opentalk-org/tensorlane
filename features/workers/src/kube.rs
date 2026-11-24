@@ -33,7 +33,7 @@ async fn create_pod_at(base: &str, pod: &Value) -> Result<()> {
         let token = std::fs::read_to_string(format!("{SA}/token"))?;
         headers.push(("Authorization", format!("Bearer {}", token.trim())));
         let ca = std::fs::read_to_string(format!("{SA}/ca.crt"))?;
-        tls = Some(fg_transport::tls::client_config(&ca, None)?);
+        tls = Some(fg_protocol::transport::tls::client_config(&ca, None)?);
     }
     let r = http::tcp(
         base,

@@ -2,7 +2,7 @@
 
 This page covers how to see the FGP messages a process sends and receives. The transports
 themselves (direct call, shared-memory arena, Unix socket, TCP with TLS) are described in
-`docs/design.md` §6 and in the comments of `features/transport/src/`.
+`docs/design.md` §6 and in the comments of `crates/protocol/src/transport/`.
 
 ## Message trace
 

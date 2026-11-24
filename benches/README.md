@@ -372,7 +372,7 @@ machine:
 - **Shared-memory bodies** were Arrow IPC streams, which Arrow's writer first builds in a
   growing `Vec` (a second copy and fresh pages per 64 MB batch). A body is now the
   batch's ArrayData tree with each buffer copied once straight into the arena region
-  (`features/transport/src/buffers.rs`).
+  (`crates/protocol/src/transport/buffers.rs`).
 - **Wire bytes.** A per-row `Batch` no longer carries the rows' `_id`s: the node matches
   results by position (a fused graph's router still gets them).
 - **Reorder buffer.** Table stages run `inflight_batches` batches at once and hand them

@@ -285,7 +285,10 @@ fn state_dir() -> PathBuf {
 }
 
 /// A client connection to the cluster at `address`, for `project` (else `FG_PROJECT`).
-async fn cluster_client(address: &str, project: Option<String>) -> Result<Arc<fg_transport::Peer>> {
+async fn cluster_client(
+    address: &str,
+    project: Option<String>,
+) -> Result<Arc<fg_protocol::transport::Peer>> {
     coordinator(address, "client", project_name(project)?).await
 }
 
@@ -295,7 +298,7 @@ async fn coordinator(
     address: &str,
     role: &str,
     project: String,
-) -> Result<Arc<fg_transport::Peer>> {
+) -> Result<Arc<fg_protocol::transport::Peer>> {
     let token = std::env::var("FG_TOKEN").ok().or_else(|| {
         let creds = std::fs::read(home().join(".fieldgraph/credentials")).ok()?;
         let v: serde_json::Value = serde_json::from_slice(&creds).ok()?;
@@ -310,16 +313,20 @@ async fn coordinator(
         language: "rust".into(),
         resources: fg_protocol::Resources::default(),
         transports: vec![],
-        host: fg_transport::tls::hostname().unwrap_or_default(),
+        host: fg_protocol::transport::tls::hostname().unwrap_or_default(),
         labels: vec![],
         listen: None,
         token,
         code: Default::default(),
     };
-    let tls = fg_transport::tls::client_config(&cluster_ca()?, None)?;
-    let (conn, h) =
-        fg_transport::dial(&fg_transport::Address::parse(address)?, hello, Some(tls)).await?;
-    Ok(fg_transport::Peer::start(conn, h).0)
+    let tls = fg_protocol::transport::tls::client_config(&cluster_ca()?, None)?;
+    let (conn, h) = fg_protocol::transport::dial(
+        &fg_protocol::transport::Address::parse(address)?,
+        hello,
+        Some(tls),
+    )
+    .await?;
+    Ok(fg_protocol::transport::Peer::start(conn, h).0)
 }
 
 /// Result batches of `fg sql`: from the local store, or streamed from the cluster.
@@ -344,8 +351,10 @@ async fn query(sql: &str) -> Result<Vec<arrow::array::RecordBatch>> {
             .await?;
         return Ok(f.body.into_iter().collect());
     }
-    let addr = fg_transport::Address::parse(&address)?;
-    let peer = fg_transport::data_peer(&coord, &addr, &cluster_ca()?, &project_name(None)?).await?;
+    let addr = fg_protocol::transport::Address::parse(&address)?;
+    let peer =
+        fg_protocol::transport::data_peer(&coord, &addr, &cluster_ca()?, &project_name(None)?)
+            .await?;
     let msg = fg_protocol::Message::Request {
         seq: peer.seq(),
         method: "sql".into(),
@@ -484,7 +493,7 @@ async fn ui(
         Some(address) => {
             let name = project_name(project)?;
             let coord = cluster_client(&address, Some(name.clone())).await?;
-            let addr = fg_transport::Address::parse(&address)?;
+            let addr = fg_protocol::transport::Address::parse(&address)?;
             Arc::new(fg_ui::Cluster::new(coord, addr, cluster_ca()?, name))
         }
     };
@@ -584,7 +593,7 @@ async fn node(
     let mode = fg_workers::Mode::parse(runtime.as_deref().unwrap_or("process"))?;
     let host = env_or(
         "FG_HOST_ID",
-        fg_transport::tls::hostname().unwrap_or_default(),
+        fg_protocol::transport::tls::hostname().unwrap_or_default(),
     );
     let labels: Vec<String> = env_or("FG_HOST_LABELS", "")
         .split(',')
@@ -599,7 +608,7 @@ async fn node(
     };
     fg_workers::NodeHost::run(
         fg_workers::NodeOptions {
-            coordinator: fg_transport::Address::parse(&connect)?,
+            coordinator: fg_protocol::transport::Address::parse(&connect)?,
             mode,
             run_dir: PathBuf::from(env_or(
                 "FG_NODE_DIR",
@@ -649,7 +658,7 @@ async fn worker(name: String, connect: String) -> Result<()> {
     if let Some(path) = connect.strip_prefix("unix://") {
         cmd.env("FG_NODE_SOCKET", path);
     } else {
-        fg_transport::Address::parse(&connect)?;
+        fg_protocol::transport::Address::parse(&connect)?;
         let cluster = std::env::var("FG_CLUSTER")
             .context("set FG_CLUSTER to the coordinator, which issues the worker's certificate")?;
         let mut identity = coordinator(&cluster, "worker", project)

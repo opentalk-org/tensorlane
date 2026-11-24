@@ -10,7 +10,7 @@
 //! - `unix`: no shared memory (another host id on the socket): every hop copies the bytes.
 //!
 //! Reported: payload GB/s through both hops, one forwarded batch's latency, and the bytes
-//! copied into bodies per payload byte (`fg_transport::body_bytes`).
+//! copied into bodies per payload byte (`fg_protocol::transport::body_bytes`).
 //!
 //! `cargo bench -p fg-benches --bench handoff` (`FG_BENCH_MB`, default 1024 per run).
 
@@ -20,8 +20,8 @@ use std::time::Instant;
 use arrow::array::{ArrayRef, Float32Array, RecordBatch};
 use arrow::buffer::{Buffer, ScalarBuffer};
 use fg_benches::{RUNS, header, report_latency, report_rate};
+use fg_protocol::transport::{Address, Listener, Peer, dial};
 use fg_protocol::{Message, Resources};
-use fg_transport::{Address, Listener, Peer, dial};
 
 fn hello(role: &str, host: &str) -> Message {
     Message::Hello {
@@ -115,7 +115,7 @@ fn main() {
         .unwrap_or(1024);
     let rt = tokio::runtime::Runtime::new().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let shm = fg_transport::shm_dir();
+    let shm = fg_protocol::transport::shm_dir();
     rt.block_on(async {
         for (variant, host) in [("shared", "h"), ("private", "h"), ("unix", "other-host")] {
             let (b_path, n_path) = (
@@ -131,10 +131,15 @@ fn main() {
                 let file = format!("fg-bench-handoff-{}-{size}", std::process::id());
                 let _known = (variant == "shared").then(|| {
                     std::fs::write(shm.join(&file), buf.as_slice()).unwrap();
-                    fg_transport::shareable::register(buf.as_ptr() as usize, buf.len(), &file, 0)
+                    fg_protocol::transport::shareable::register(
+                        buf.as_ptr() as usize,
+                        buf.len(),
+                        &file,
+                        0,
+                    )
                 });
                 let count = ((mb << 20) / size).max(4);
-                let (copied0, _) = fg_transport::body_bytes();
+                let (copied0, _) = fg_protocol::transport::body_bytes();
                 let mut rates = Vec::new();
                 let mut lat = Vec::new();
                 for _ in 0..RUNS {
@@ -148,8 +153,8 @@ fn main() {
                     }
                     rates.push((count * size) as f64 / t.elapsed().as_secs_f64() / 1e9);
                 }
-                let copied =
-                    (fg_transport::body_bytes().0 - copied0) as f64 / (RUNS * count * size) as f64;
+                let copied = (fg_protocol::transport::body_bytes().0 - copied0) as f64
+                    / (RUNS * count * size) as f64;
                 let what = format!("{variant} ({kind}): {} MB, A -> N -> B", size >> 20);
                 report_rate("handoff", &what, "GB/s", rates);
                 report_latency("handoff", &what, "ms", lat);

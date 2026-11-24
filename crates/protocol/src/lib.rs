@@ -7,6 +7,7 @@ mod control;
 mod frame;
 mod graph;
 mod message;
+pub mod transport;
 
 pub use control::{CallRecord, CallStatus, CommitRecord, ControlPlane, Placement, Progress};
 

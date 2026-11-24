@@ -11,10 +11,10 @@ use std::sync::Arc;
 use arrow::array::RecordBatch;
 use fg_catalog::Catalog;
 use fg_core::{Error, Result};
+use fg_protocol::transport::{Address, Peer};
 use fg_protocol::{Frame, Message, Progress};
 use fg_sql::{Params, Snapshot, SqlEngine};
 use fg_tables::Tables;
-use fg_transport::{Address, Peer};
 use futures::TryStreamExt;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
@@ -144,7 +144,8 @@ impl Cluster {
             return Ok(p.clone());
         }
         let p =
-            fg_transport::data_peer(&self.coord, &self.address, &self.ca, &self.project).await?;
+            fg_protocol::transport::data_peer(&self.coord, &self.address, &self.ca, &self.project)
+                .await?;
         *data = Some(p.clone());
         Ok(p)
     }
@@ -214,7 +215,9 @@ impl Backend for Cluster {
     fn blob(&self, hash: String) -> BoxFuture<'_, Result<Vec<u8>>> {
         Box::pin(async move {
             let peer = self.data().await?;
-            fg_transport::fetch_chunks(peer, hash).try_concat().await
+            fg_protocol::transport::fetch_chunks(peer, hash)
+                .try_concat()
+                .await
         })
     }
 }

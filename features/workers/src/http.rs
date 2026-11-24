@@ -109,7 +109,7 @@ pub async fn tcp(
     if secure {
         let tls = tls.ok_or_else(|| Error::Worker("https needs a TLS config".into()))?;
         let s = tokio_rustls::TlsConnector::from(tls)
-            .connect(fg_transport::tls::server_name(host)?, tcp)
+            .connect(fg_protocol::transport::tls::server_name(host)?, tcp)
             .await
             .map_err(|e| Error::Worker(format!("TLS with {base}: {e}")))?;
         exchange(s, method, host, path, headers, body).await

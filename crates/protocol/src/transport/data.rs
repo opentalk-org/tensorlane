@@ -3,13 +3,13 @@
 
 use std::sync::Arc;
 
+use crate::{Frame, Message};
 use arrow_array::{BinaryArray, RecordBatch};
 use fg_core::{BLOB_CHUNK, Error, Result};
-use fg_protocol::{Frame, Message};
 use serde_json::{Value, json};
 
-use crate::tls::Identity;
-use crate::{Address, Peer};
+use crate::transport::tls::Identity;
+use crate::transport::{Address, Peer};
 
 /// One-row batch holding bytes (blob payloads on the wire).
 pub fn bytes_batch(bytes: &[u8]) -> RecordBatch {
@@ -135,7 +135,7 @@ pub async fn node_peer(
     method: &str,
     args: Value,
 ) -> Result<Arc<Peer>> {
-    let tls = crate::tls::client_config(ca_pem, None)?;
+    let tls = crate::transport::tls::client_config(ca_pem, None)?;
     let hello = |role: &str, grant: &Value| Message::Hello {
         process: std::process::id().to_string(),
         role: role.into(),
@@ -145,7 +145,7 @@ pub async fn node_peer(
         language: "rust".into(),
         resources: Default::default(),
         transports: vec![],
-        host: crate::tls::hostname().unwrap_or_default(),
+        host: crate::transport::tls::hostname().unwrap_or_default(),
         labels: vec![],
         listen: None,
         token: grant["ticket"].as_str().map(str::to_string),
@@ -166,7 +166,7 @@ pub async fn node_peer(
         let _tried = tried;
         tokio::time::timeout(
             DIRECT,
-            crate::dial(&addr, hello("client", &grant), Some(tls.clone())),
+            crate::transport::dial(&addr, hello("client", &grant), Some(tls.clone())),
         )
         .await
         .map_err(|_| Error::Protocol(format!("no answer from {addr} in {DIRECT:?}")))?
@@ -176,7 +176,7 @@ pub async fn node_peer(
         let _ = tokio::time::timeout(RELAY_AFTER, direct_ended).await;
         let grant = coord.call(method, args).await?;
         let addr = node(&grant)?;
-        crate::dial_through(
+        crate::transport::dial_through(
             coord_addr,
             hello("relay", &grant),
             &addr,

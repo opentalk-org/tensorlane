@@ -13,9 +13,9 @@ use arrow::array::{RecordBatch, RecordBatchReader};
 use arrow::datatypes::SchemaRef;
 use fg_core::Error;
 use fg_execution::{Reply, reply_from_wire};
+use fg_protocol::transport::tls::client_config;
+use fg_protocol::transport::{Address, Peer, Replies, dial};
 use fg_protocol::{Frame, Message, Resources};
-use fg_transport::tls::client_config;
-use fg_transport::{Address, Peer, Replies, dial};
 use futures::TryStreamExt;
 use futures::future::BoxFuture;
 use pyo3::prelude::*;
@@ -103,7 +103,7 @@ impl Client {
         let coord = self.peer(py)?;
         let p = py
             .detach(|| {
-                self.rt.block_on(fg_transport::data_peer(
+                self.rt.block_on(fg_protocol::transport::data_peer(
                     &coord,
                     &self.address,
                     &self.ca_pem,
@@ -146,7 +146,7 @@ impl Client {
         let peer = self.data(py)?;
         py.detach(|| {
             self.rt.block_on(async {
-                let chunks = fg_transport::fetch_chunks(peer, hash.to_string());
+                let chunks = fg_protocol::transport::fetch_chunks(peer, hash.to_string());
                 futures::pin_mut!(chunks);
                 while let Some(chunk) = chunks.try_next().await? {
                     out.write_all(&chunk)?;
@@ -173,7 +173,10 @@ impl Client {
         self.unsettled.store(true, Ordering::SeqCst);
         let peer = self.data(py)?;
         let stored = py
-            .detach(|| self.rt.block_on(fg_transport::upload(&peer, from)))
+            .detach(|| {
+                self.rt
+                    .block_on(fg_protocol::transport::upload(&peer, from))
+            })
             .map_err(to_py)?;
         if stored != hash {
             return Err(to_py(Error::Storage(format!(
@@ -262,7 +265,7 @@ impl Client {
             language: "python".into(),
             resources: Resources::default(),
             transports: vec![],
-            host: fg_transport::tls::hostname().unwrap_or_default(),
+            host: fg_protocol::transport::tls::hostname().unwrap_or_default(),
             labels: vec![],
             listen: None,
             token,
@@ -643,7 +646,7 @@ impl RecordBatchReader for RemoteReader {
 }
 
 /// An actor on a cluster: the client calls its node over a data connection
-/// (`fg_transport::node_peer`).
+/// (`fg_protocol::transport::node_peer`).
 struct Cluster {
     coord: Arc<Peer>,
     address: Address,
@@ -695,7 +698,7 @@ impl Cluster {
 impl Route for Cluster {
     fn open(&self) -> BoxFuture<'_, fg_core::Result<()>> {
         Box::pin(async move {
-            let peer = fg_transport::node_peer(
+            let peer = fg_protocol::transport::node_peer(
                 &self.coord,
                 &self.address,
                 &self.ca_pem,

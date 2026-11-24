@@ -4,17 +4,17 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use fg_core::{Error, Result};
-use fg_protocol::{
+use crate::{
     BodyKind, Frame, FrameSplitter, Message, RawFrame, decode_raw, encode_frame, encode_raw,
     ipc_bytes, ipc_decode,
 };
+use fg_core::{Error, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex, mpsc};
 
-use crate::arena::{Arena, Back, Mapped};
-use crate::buffers::Ref;
-use crate::shm;
+use crate::transport::arena::{Arena, Back, Mapped};
+use crate::transport::buffers::Ref;
+use crate::transport::shm;
 
 /// How a connection moves bytes, fastest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -93,10 +93,10 @@ struct Lending {
 impl Lending {
     /// A `Ref` for `b` when it already lives in shared memory another process can map.
     fn lend(&self, b: &arrow_buffer::Buffer) -> Option<Ref> {
-        if b.len() < crate::shareable::REF_MIN_BYTES {
+        if b.len() < crate::transport::shareable::REF_MIN_BYTES {
             return None;
         }
-        let (file, offset) = crate::shareable::lookup(b)?;
+        let (file, offset) = crate::transport::shareable::lookup(b)?;
         let lend = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.held.lock().unwrap().insert(lend, b.clone());
         Some(Ref {
@@ -319,7 +319,7 @@ impl Rx {
     }
 }
 
-/// One line per FGP message at `FG_LOG=fgp=trace` (docs/features/transport.md).
+/// One line per FGP message at `FG_LOG=fgp=trace` (docs/crates/protocol.md).
 fn trace(
     conn: u64,
     dir: &str,
@@ -447,7 +447,7 @@ fn decode(
             let region = mapped.view(dir, name, off, len, release)?;
             let mapped = std::cell::RefCell::new(mapped);
             let resolve = |r: &Ref| mapped.borrow_mut().lent(dir, r, release);
-            Some(crate::buffers::decode(region, &resolve)?)
+            Some(crate::transport::buffers::decode(region, &resolve)?)
         }
     };
     Ok(Frame {

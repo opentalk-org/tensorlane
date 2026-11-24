@@ -5,16 +5,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::{BodyKind, Message, decode_raw, encode_raw};
 use arrow_buffer::Buffer;
 use fg_core::{Error, Result};
-use fg_protocol::{BodyKind, Message, decode_raw, encode_raw};
 use rustls::{ClientConfig, ServerConfig};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-use crate::conn::{Conn, Remote, TransportKind};
-use crate::liveness::{DEAD_PEER, watch};
+use crate::transport::conn::{Conn, Remote, TransportKind};
+use crate::transport::liveness::{DEAD_PEER, watch};
 
 /// Where a process listens: `unix:///path/to.sock` or `fg://host:port` (TCP with TLS).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,7 +74,7 @@ fn with_transports(mut m: Message, list: Vec<String>) -> Message {
 
 /// The transports this process offers a peer at `addr`.
 fn offered(addr: &Address) -> Result<Vec<String>> {
-    let offered: Vec<String> = crate::conn::supported()
+    let offered: Vec<String> = crate::transport::conn::supported()
         .into_iter()
         .filter(|k| match addr {
             Address::Unix(_) => matches!(k, TransportKind::Shm | TransportKind::Unix),
@@ -178,7 +178,7 @@ where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     let stream = TlsConnector::from(tls)
-        .connect(crate::tls::server_name(host)?, s)
+        .connect(crate::transport::tls::server_name(host)?, s)
         .await
         .map_err(|e| Error::Protocol(format!("TLS with {addr}: {e}")))?;
     Ok(Box::new(stream))
@@ -437,7 +437,7 @@ async fn handshake(p: Pending, hello: Message) -> Result<Incoming> {
         .ok_or_else(|| Error::Protocol("closed before Hello".into()))?;
     let (offered, peer_host) = hello_parts(&first)?;
     let (_, our_host) = hello_parts(&hello)?;
-    let ours = crate::conn::supported();
+    let ours = crate::transport::conn::supported();
     let chosen = if kind == TransportKind::Tcp {
         TransportKind::Tcp
     } else if peer_host == our_host

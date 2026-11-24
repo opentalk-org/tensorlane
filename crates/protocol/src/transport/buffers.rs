@@ -328,7 +328,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::arena::{Arena, Mapped};
+    use crate::transport::arena::{Arena, Mapped};
 
     fn round_trip(
         batch: &RecordBatch,

@@ -16,7 +16,6 @@ fg-partitions.workspace = true
 fg-graph.workspace = true
 fg-sql.workspace = true
 fg-store.workspace = true
-fg-transport.workspace = true
 fg-secrets.workspace = true
 fg-auth.workspace = true
 fg-system.workspace = true

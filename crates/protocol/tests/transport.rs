@@ -3,9 +3,11 @@
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+use fg_protocol::transport::tls::{
+    Authority, ClientAuth, client_config, local_names, server_config,
+};
+use fg_protocol::transport::{Address, Listener, Peer, TransportKind, dial, dial_through};
 use fg_protocol::{Frame, Message, Resources};
-use fg_transport::tls::{Authority, ClientAuth, client_config, local_names, server_config};
-use fg_transport::{Address, Listener, Peer, TransportKind, dial, dial_through};
 
 fn hello(role: &str, host: &str) -> Message {
     Message::Hello {
@@ -232,7 +234,7 @@ async fn mutual_tls_requires_a_cluster_certificate() {
 
 #[tokio::test]
 async fn direct_pair_passes_frames_as_values() {
-    let (a, b) = fg_transport::direct_pair(4);
+    let (a, b) = fg_protocol::transport::direct_pair(4);
     assert_eq!(a.kind, TransportKind::Direct);
     let (pa, _ia) = Peer::start(a, hello("a", "h"));
     let (pb, mut ib) = Peer::start(b, hello("b", "h"));
@@ -274,7 +276,7 @@ async fn a_dropped_connection_fails_waiting_requests() {
 
 #[tokio::test]
 async fn buffers_already_in_shared_memory_are_lent_not_copied() {
-    let shm = fg_transport::shm_dir();
+    let shm = fg_protocol::transport::shm_dir();
     let name = format!("fg-test-lent-{}", std::process::id());
     let n = 200_000i64;
     let values: Vec<i64> = (0..n).collect();
@@ -284,7 +286,8 @@ async fn buffers_already_in_shared_memory_are_lent_not_copied() {
     }
     // The sender's memory holds what the file holds (as a mapping of it would).
     let buf = arrow_buffer::Buffer::from_vec(values);
-    let _known = fg_transport::shareable::register(buf.as_ptr() as usize, buf.len(), &name, 0);
+    let _known =
+        fg_protocol::transport::shareable::register(buf.as_ptr() as usize, buf.len(), &name, 0);
     let original = buf.as_ptr() as usize..buf.as_ptr() as usize + buf.len();
     let x = Int64Array::new(arrow_buffer::ScalarBuffer::new(buf, 0, n as usize), None);
     let b = RecordBatch::try_from_iter([("x", Arc::new(x) as ArrayRef)]).unwrap();
@@ -333,7 +336,7 @@ fn mapped_file(at: usize) -> String {
 /// A query's replies are acked one by one, and dropping them unread tells the sender to stop.
 #[tokio::test]
 async fn query_replies_are_acked_and_a_dropped_reader_stops_the_query() {
-    let (a, b) = fg_transport::direct_pair(16);
+    let (a, b) = fg_protocol::transport::direct_pair(16);
     let (pa, _ia) = Peer::start(a, hello("a", "h"));
     let (pb, mut ib) = Peer::start(b, hello("b", "h"));
     let seq = pa.seq();

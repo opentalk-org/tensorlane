@@ -17,7 +17,7 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `crates/core/` (`fg-core`) - The foundation: ids (`_id`, `_pos`), BLAKE3 hashing, error types, config, logging. No feature logic
 - `crates/deps/` (`fg-deps`) - Every third-party crate of `[workspace.dependencies]` but pyo3, re-exported. No feature logic
 - `crates/deps-dylib/` (`fg-deps-dylib`) - `fg-deps` as one Rust dylib that debug builds link (outside the workspace members, see "One checkout and shared caches"); `rpath.rs`, the build script of `fg` and `fg-py`
-- `crates/protocol/` (`fg-protocol`) - FGP message types and framing (`Batch`, `Result`, `Yield`, `Return`, …), shared by every process and by non-Rust workers
+- `crates/protocol/` (`fg-protocol`) - FGP message types and framing (`Batch`, `Result`, `Yield`, `Return`, …), shared by every process and by non-Rust workers; `transport/`: direct call, shared-memory Arrow arena, Unix socket, TCP with TLS (§6), and the data connection a client or node opens to a node runtime (blob chunks, uploads); QUIC is not implemented
 - `crates/store/` (`fg-store`) - Lance datasets and the object store (S3, R2, GCS, local dir for test mode); blob packs in `blobs.lance` and the disk cache
 - `crates/catalog/` (`fg-catalog`) - Coordinator metadata: schema and migrations for Postgres, and SQLite locally
 - `crates/testing/` (`fg-testing`) - Test harness: in-process cluster, temp stores, fixtures
@@ -31,7 +31,6 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `features/sql/` - DataFusion over tables and system tables, `p.view`, `p.sql`, `fg sql`, external Iceberg/Delta/Parquet snapshots (§3.7)
 - `features/system/` - System tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers`, `fg.recipes`, `fg.edges`, `fg.projects`, `fg.nodes` (§2)
 - `features/workers/` - Worker definitions, uv and `docker://` environments, deployment modes `process`/`docker`/`k3s`, restarts, the node runtime process `fg node` (§3.8, §7)
-- `features/transport/` - FGP transports: direct call, shared-memory Arrow arena, Unix socket, TCP with TLS (§6); QUIC is not implemented
 - `features/partitions/` - Scale-out: partition leases, per-machine commit logs, `by=` routing, fencing (§7)
 - `features/auth/` - Tokens, the organization boundary (`PermissionDenied`), organization and project names, host policies, `fg store set` (§6)
 - `features/secrets/` - `fg.secret`, resolved on the worker, never hashed; `fg secret set` values stored sealed
@@ -40,7 +39,7 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `apps/py/` - PyO3 extension `fieldgraph._native`: the FGP client, Arrow and shared memory for the Python package, and the `fg` CLI
 - `python/` - The `fieldgraph` Python package (built with maturin from `apps/py`)
   - `python/fieldgraph/__init__.pyi` - The end-user API: a byte-for-byte copy of `docs/api/fieldgraph.pyi` (a test checks it)
-  - `python/fieldgraph/<feature>/` - The Python side of a feature, under the same name as its crate: `graph/` (building nodes from the API), `cache/` (op keys from reached code and `uv.lock`), `tables/` (Python values <-> Arrow columns), `workers/` (the worker loop calling user functions, generators and classes, and actors' instances; the worker process `python -m fieldgraph.workers`; code bundles), `streaming/` (the actor handle `Actor` and its `Future`)
+  - `python/fieldgraph/<feature>/` - The Python side of a feature, under the feature's name: `graph/` (building nodes from the API), `cache/` (op keys from reached code and `uv.lock`), `tables/` (Python values <-> Arrow columns), `workers/` (the worker loop calling user functions, generators and classes, and actors' instances; the worker process `python -m fieldgraph.workers`; code bundles), `streaming/` (the actor handle `Actor` and its `Future`)
   - `python/fieldgraph/project.py` - The client: `Project`, `Job`, `Result`, wiring the features to `fieldgraph._native`
   - `python/fieldgraph/cli.py` - The package's `fg` script: runs the `fg` CLI through `fieldgraph._native.cli`
 - `tests/` - End-to-end acceptance tests in Python, against test mode (`fg.project(store=<dir>)`) and a local cluster (the tests of design §12)
@@ -167,23 +166,24 @@ A row's path: source op → commit → read by the next node → cache probe →
 a worker → `Result` → commit. Stored outputs buffer on disk; unstored edges are bounded
 in-memory queues. Details and diagrams: `docs/architecture.md`.
 
-## Code structure: features
+## Code structure: by process
 
-- Code is organized by feature, not by layer. A feature owns everything it needs: its
-  crate in `features/<name>/`, its Python in `python/fieldgraph/<name>/`, its tests, and
-  its doc section.
-- One feature name everywhere: the directory, the crate (`fg-<name>`), the Python
-  subpackage, test files, and headings in docs.
-- A new feature gets a directory only when it does not belong to an existing one. Prefer
-  extending a feature over creating a new one.
-- Code shared by two or more features moves down into `crates/`. `crates/` holds no
-  feature logic.
-- Dependencies point one way: `apps` → `features` → `crates`. A feature may depend on
-  another feature; cycles are not allowed (Cargo rejects them anyway), and needing one
-  means the code is in the wrong feature.
-- A feature's public surface is what its `lib.rs` exports. Keep it small; everything else
-  is `pub(crate)`.
-- `apps/fg` only wires features together and parses the CLI.
+- Rust code is organized by the process that runs it, over shared layers: `crates/core`
+  (foundation), `crates/protocol` (messages and transports), `crates/graph` (definitions
+  and their shapes), `crates/store` (everything that reads or writes stored data: object
+  store, catalog, tables, cache, SQL, system tables, partitions), then one crate per
+  process: `crates/coordinator` (`fg server`), `crates/node` (`fg node`), `crates/ui`
+  (`fg ui`).
+- A feature is a module of the crate of the process or layer it runs in, under the
+  feature's name (`fg_store::tables`, `fg_node::batching`), with its doc in
+  `docs/features/<name>.md` and its Python in `python/fieldgraph/<name>/`. A feature used
+  by both the coordinator and a node lives in a shared layer.
+- Dependencies point one way: `apps` → `coordinator`, `node`, `ui` → `store` → `graph` →
+  `protocol` → `core`. `node` never depends on `coordinator`, nor `coordinator` on `node`.
+  Needing a cycle means the code is in the wrong crate.
+- A crate's public surface is what its `lib.rs` and module files export. Keep it small;
+  everything else is `pub(crate)`.
+- `apps/fg` only wires the crates together and parses the CLI.
 
 ## Cargo
 
@@ -196,7 +196,7 @@ in-memory queues. Details and diagrams: `docs/architecture.md`.
   `sqlx`, `pyo3`. Adding a dependency is a last resort: inline trivial utilities, and
   every dependency must have a concrete consumer.
 - Library crates use `thiserror`; only `apps/` may use `anyhow`.
-- `unsafe` only in `features/transport` (shared memory) and `apps/py` (FFI), each block
+- `unsafe` only in `crates/protocol` (shared memory) and `apps/py` (FFI), each block
   with a `// SAFETY:` comment.
 
 ## Building and testing
@@ -213,8 +213,8 @@ uv run --project python ruff check . && uv run --project python ruff format --ch
 ```
 
 - Unit tests sit in the file they test (`#[cfg(test)] mod tests`). Feature integration
-  tests go in `features/<name>/tests/<name>.rs`, one file per feature; more of them are
-  modules of that file (`tests/<name>/<part>.rs`). End-to-end behavior goes in `tests/`.
+  tests go in `crates/<crate>/tests/<feature>.rs`, one file per feature; more of them are
+  modules of that file (`tests/<feature>/<part>.rs`). End-to-end behavior goes in `tests/`.
 - Cargo links one debug binary per test target (up to 350 MB), so test targets are few:
   one per crate with unit tests, plus one per feature integration file. A crate without
   unit tests sets `test = false` on its lib or bin. Every lib sets `doctest = false`: doc

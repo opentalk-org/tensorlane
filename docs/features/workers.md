@@ -5,7 +5,7 @@ settings each process reads, how workers are placed, started and restarted, how 
 reaches a worker, and what the deployment modes do. The semantics are in
 [design.md](../design.md) §3.8, §6 and §7; this page describes the implementation in
 `features/jobs` (the coordinator server), `features/workers` (the node runtime) and
-`features/transport` (FGP transports).
+`crates/protocol` (FGP transports).
 
 ## Processes
 
@@ -55,7 +55,7 @@ reaches a worker, and what the deployment modes do. The semantics are in
   coordinator with a `Hello` of role `relay` and a fresh ticket. The coordinator connects to
   the node that ticket is for and copies bytes both ways (`Incoming::pass_through`); the
   client's TLS session with the node runs inside them. Actor handles open their connection
-  the same way (`fg_transport::node_peer`).
+  the same way (`fg_protocol::transport::node_peer`).
 - Edits of editable tables (`p.table` rows, `append`, `update`, `delete`) run on the data
   node in two phases, as a job's commits do. The node writes the rows as files (an
   uncommitted Lance transaction; an upsert also deletes the rows it replaces in the same
@@ -253,7 +253,7 @@ the image's Python; a worker refuses code pickled by value by another version.
 | Peers | Transport | How |
 | --- | --- | --- |
 | Same process | `direct` | Frames passed as values (test mode) |
-| Same host id | `shm` | Bodies of 64 KiB and more as buffers in the connection's `/dev/shm` arena, each copied once (`features/transport/src/buffers.rs`); the Unix socket carries the region's name |
+| Same host id | `shm` | Bodies of 64 KiB and more as buffers in the connection's `/dev/shm` arena, each copied once (`crates/protocol/src/transport/buffers.rs`); the Unix socket carries the region's name |
 | Same host id, no shared memory | `unix` | Arrow IPC inline on the Unix socket |
 | Different host ids | `tcp` | TLS with the cluster CA; node data ports require client certificates |
 
@@ -355,7 +355,7 @@ Rust serving the per-row op `double`.
 - A dropped connection fails every request waiting on it.
 - A TCP peer that stops answering (a power cut, a network partition) counts as dropped
   after 10 s: keepalive probes on idle connections, `TCP_USER_TIMEOUT` with data in
-  flight, and a 10 s limit on dials (`features/transport/src/liveness.rs`). A stopped
+  flight, and a 10 s limit on dials (`crates/protocol/src/transport/liveness.rs`). A stopped
   process (SIGSTOP) is not detected this way: its kernel still answers for it.
 - When a process the node started exits, the node kills what is left in its scope
   (children it forked) and fails its connection, even while a child still holds the

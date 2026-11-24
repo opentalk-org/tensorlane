@@ -281,7 +281,7 @@ impl ProjectHost {
             },
             node: fg_system::NodeRow {
                 id: "in-process".into(),
-                host: fg_transport::tls::hostname().unwrap_or_default(),
+                host: fg_protocol::transport::tls::hostname().unwrap_or_default(),
                 labels: vec![],
                 cpu: std::thread::available_parallelism().map_or(1, |n| n.get()) as f64,
                 gpu: fg_core::machine_gpus() as f64,

@@ -23,7 +23,7 @@ use arrow_array::RecordBatch;
 use arrow_buffer::Buffer;
 use fg_core::{Error, Result};
 
-use crate::buffers::{BodyHandle, Ref, RegionWriter};
+use crate::transport::buffers::{BodyHandle, Ref, RegionWriter};
 use memmap2::{Mmap, MmapMut};
 use tokio::sync::mpsc;
 
@@ -147,7 +147,7 @@ impl Arena {
         batch: &RecordBatch,
         can_ref: &dyn Fn(&Buffer) -> Option<Ref>,
     ) -> Result<Option<BodyHandle>> {
-        crate::buffers::encode(batch, self, can_ref)
+        crate::transport::buffers::encode(batch, self, can_ref)
     }
 }
 
@@ -190,7 +190,7 @@ pub enum Back {
 /// pointing into it can be passed on to another process as `Ref`s.
 struct MappedFile {
     map: Mmap,
-    _known: crate::shareable::Registration,
+    _known: crate::transport::shareable::Registration,
 }
 
 /// Remove the arena files of processes that are gone without removing their own (killed
@@ -244,7 +244,7 @@ impl Drop for Held {
 
 impl Mapped {
     fn file(&mut self, dir: &Path, name: &str) -> Result<Arc<MappedFile>> {
-        if !crate::shareable::valid_name(name) {
+        if !crate::transport::shareable::valid_name(name) {
             return Err(Error::Protocol(format!(
                 "bad shared-memory file name {name:?}"
             )));
@@ -258,7 +258,8 @@ impl Mapped {
         // its lender until this side returns it, so the bytes read through this read-only
         // mapping do not change while arrays point at them.
         let map = unsafe { Mmap::map(&f)? };
-        let known = crate::shareable::register(map.as_ptr() as usize, map.len(), name, 0);
+        let known =
+            crate::transport::shareable::register(map.as_ptr() as usize, map.len(), name, 0);
         let m = Arc::new(MappedFile { map, _known: known });
         self.maps.insert(name.to_string(), m.clone());
         Ok(m)
@@ -398,7 +399,8 @@ mod tests {
                 &rel,
             )
             .unwrap();
-        let back = crate::buffers::decode(view, &crate::buffers::no_refs).unwrap();
+        let back =
+            crate::transport::buffers::decode(view, &crate::transport::buffers::no_refs).unwrap();
         assert_eq!(back, b);
     }
 }

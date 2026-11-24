@@ -2505,7 +2505,6 @@ dependencies = [
  "fg-sql",
  "fg-store",
  "fg-tables",
- "fg-transport",
  "fg-ui",
  "fg-workers",
  "futures",
@@ -2555,7 +2554,6 @@ dependencies = [
  "fg-system",
  "fg-tables",
  "fg-testing",
- "fg-transport",
  "futures",
  "lance",
  "serde_json",
@@ -2723,7 +2721,6 @@ dependencies = [
  "fg-store",
  "fg-system",
  "fg-tables",
- "fg-transport",
  "futures",
  "serde",
  "serde_json",
@@ -2755,11 +2752,21 @@ version = "0.4.22"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
+ "arrow-data",
  "arrow-ipc",
+ "arrow-schema",
  "fg-core",
  "futures",
+ "libc",
+ "memmap2",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]
@@ -2777,7 +2784,6 @@ dependencies = [
  "fg-protocol",
  "fg-sql",
  "fg-tables",
- "fg-transport",
  "futures",
  "pyo3",
  "serde",
@@ -2908,30 +2914,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fg-transport"
-version = "0.4.22"
-dependencies = [
- "arrow-array",
- "arrow-buffer",
- "arrow-data",
- "arrow-ipc",
- "arrow-schema",
- "fg-core",
- "fg-protocol",
- "futures",
- "libc",
- "memmap2",
- "rcgen",
- "rustls",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "tracing",
-]
-
-[[package]]
 name = "fg-ui"
 version = "0.4.22"
 dependencies = [
@@ -2942,7 +2924,6 @@ dependencies = [
  "fg-protocol",
  "fg-sql",
  "fg-tables",
- "fg-transport",
  "futures",
  "serde_json",
  "tokio",
@@ -2967,7 +2948,6 @@ dependencies = [
  "fg-store",
  "fg-system",
  "fg-tables",
- "fg-transport",
  "futures",
  "reqwest 0.13.5",
  "rustls",

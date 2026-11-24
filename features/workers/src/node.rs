@@ -15,6 +15,9 @@ use fg_catalog::{Catalog, WorkerRow, WorkerStatus, now_micros};
 use fg_core::parse_memory;
 use fg_core::{Config, Error, PartitionRange, Result};
 use fg_execution::{Inbox, LogLine, Msg, NodeRuntime, Outlet, SplitSide, StreamFeed};
+use fg_protocol::transport::identity_from;
+use fg_protocol::transport::tls::{ClientAuth, Identity, client_config, hostname, server_config};
+use fg_protocol::transport::{Address, Conn, Incoming, Listener, Peer, dial};
 use fg_protocol::{
     CallRecord, CodeRef, CommitRecord, ControlPlane, Frame, JobPlan, Message, Placement, Progress,
     Resources, WorkerSpec,
@@ -23,9 +26,6 @@ use fg_protocol::{DEFAULT_WORKER, worker_specs};
 use fg_sql::SqlEngine;
 use fg_store::{CredentialSource, Credentials, Store, StoreOptions};
 use fg_tables::{DIFF_ROWS, Diff, Tables};
-use fg_transport::identity_from;
-use fg_transport::tls::{ClientAuth, Identity, client_config, hostname, server_config};
-use fg_transport::{Address, Conn, Incoming, Listener, Peer, dial};
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -2153,7 +2153,7 @@ impl NodeHost {
         let transport = peer.kind.as_str();
         // A worker on another machine (`fg worker start --connect fg://`) cannot open the node's
         // files: blobs and values travel as bytes both ways.
-        let remote = peer.kind == fg_transport::TransportKind::Tcp;
+        let remote = peer.kind == fg_protocol::transport::TransportKind::Tcp;
         proc.assigned.lock().unwrap().clear();
         *proc.peer.lock().unwrap() = Some(peer.clone());
         self.report_worker(&proc, transport, WorkerStatus::Running, None)
@@ -2245,7 +2245,8 @@ impl NodeHost {
             let r = self.fetch_for_worker(proc, hash).await;
             let reply = match r {
                 Ok(path) if remote => {
-                    match fg_transport::read_range(Path::new(&path), *offset, *len).await {
+                    match fg_protocol::transport::read_range(Path::new(&path), *offset, *len).await
+                    {
                         Ok(bytes) => Frame::with_body(
                             Message::Blob {
                                 seq: *seq,
@@ -2253,7 +2254,7 @@ impl NodeHost {
                                 offset: *offset,
                                 path: None,
                             },
-                            fg_transport::bytes_batch(&bytes),
+                            fg_protocol::transport::bytes_batch(&bytes),
                         ),
                         Err(e) => Frame::new(Message::Error {
                             seq: *seq,
@@ -2303,7 +2304,10 @@ impl NodeHost {
             let fetched = async {
                 let peer = self.peer(&node, &addr).await?;
                 blobs
-                    .cache_chunks(hash, fg_transport::fetch_chunks(peer, hash.to_string()))
+                    .cache_chunks(
+                        hash,
+                        fg_protocol::transport::fetch_chunks(peer, hash.to_string()),
+                    )
                     .await
             };
             match fetched.await {
@@ -2403,7 +2407,7 @@ impl NodeHost {
                     .blobs()
                     .upload_part(
                         upload,
-                        &fg_transport::batch_bytes(body)?,
+                        &fg_protocol::transport::batch_bytes(body)?,
                         args["last"] == true,
                     )
                     .await?;
@@ -2414,7 +2418,7 @@ impl NodeHost {
                 match v.as_str() {
                     Some(path) => {
                         let bytes = tokio::fs::read(path).await?;
-                        Ok((v.clone(), Some(fg_transport::bytes_batch(&bytes))))
+                        Ok((v.clone(), Some(fg_protocol::transport::bytes_batch(&bytes))))
                     }
                     None => Ok((v, None)),
                 }
@@ -2773,7 +2777,7 @@ impl NodeHost {
             .iter()
             .find_map(|p| p.store.blobs().cached(hash))
             .ok_or_else(|| Error::NotFound(format!("blob {hash} is not cached here")))?;
-        let bytes = fg_transport::read_range(&path, offset, len).await?;
+        let bytes = fg_protocol::transport::read_range(&path, offset, len).await?;
         Ok(Frame::with_body(
             Message::Blob {
                 seq,
@@ -2781,7 +2785,7 @@ impl NodeHost {
                 offset,
                 path: None,
             },
-            fg_transport::bytes_batch(&bytes),
+            fg_protocol::transport::bytes_batch(&bytes),
         ))
     }
 
@@ -3021,7 +3025,7 @@ async fn client_request(
                 )));
             }
             let path = pn.tables.blob_path(hash).await?;
-            let bytes = fg_transport::read_range(&path, *offset, *len).await?;
+            let bytes = fg_protocol::transport::read_range(&path, *offset, *len).await?;
             peer.send(Frame::with_body(
                 Message::Blob {
                     seq: *seq,
@@ -3029,7 +3033,7 @@ async fn client_request(
                     offset: *offset,
                     path: None,
                 },
-                fg_transport::bytes_batch(&bytes),
+                fg_protocol::transport::bytes_batch(&bytes),
             ))
             .await
         }
@@ -3058,7 +3062,7 @@ async fn client_request(
                 // client's uploads (its code bundles first) without fetching them back.
                 "put_blob" => {
                     let upload = args["upload"].as_str().unwrap_or_default();
-                    let part = fg_transport::batch_bytes(frame.body.as_ref())?;
+                    let part = fg_protocol::transport::batch_bytes(frame.body.as_ref())?;
                     let hash = blobs
                         .upload_part(upload, &part, args["last"] == true)
                         .await?;

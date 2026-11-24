@@ -11,13 +11,13 @@ use arrow_array::RecordBatch;
 use fg_auth::{Access, Grant, Policy, Registry, policy_rejects};
 use fg_catalog::{WorkerRow, now_micros};
 use fg_core::{Error, PartitionRange, Result, parse_memory};
+use fg_protocol::transport::tls::{Authority, ClientAuth, cert_der, local_names, server_config};
+use fg_protocol::transport::{Address, Incoming, Listener, Peer, Remote};
 use fg_protocol::{
     CallRecord, CommitRecord, ControlPlane, DEFAULT_WORKER, Frame, JobPlan, Message, Placement,
     Progress, Resources, RunRequest, WorkerSpec, worker_specs,
 };
 use fg_store::{CredentialSource, Credentials, StoreOptions};
-use fg_transport::tls::{Authority, ClientAuth, cert_der, local_names, server_config};
-use fg_transport::{Address, Incoming, Listener, Peer, Remote};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -885,7 +885,7 @@ impl Server {
             language: "rust".into(),
             resources: Resources::default(),
             transports: vec![],
-            host: fg_transport::tls::hostname().unwrap_or_default(),
+            host: fg_protocol::transport::tls::hostname().unwrap_or_default(),
             labels: vec![],
             listen: None,
             token: None,

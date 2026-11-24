@@ -21,8 +21,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch};
+use fg_protocol::transport::{Address, Peer, dial};
 use fg_protocol::{BatchMode, Frame, Message, Resources};
-use fg_transport::{Address, Peer, dial};
 
 const SOURCE: &str = include_str!("rust_worker.rs");
 const LOCK: &str = include_str!("../../../Cargo.lock");

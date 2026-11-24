@@ -18,7 +18,7 @@ use fg_execution::{
 use fg_protocol::{BatchMode, Frame, Message, Placement, RankPlace, StreamStart, WireError};
 use futures::future::BoxFuture;
 
-use fg_transport::Peer;
+use fg_protocol::transport::Peer;
 
 use crate::node::{JobOp, JobState, NodeHost, Proc};
 use crate::wait::LongWait;
@@ -1101,10 +1101,10 @@ impl Inner {
         let master = lead
             .addr
             .as_deref()
-            .and_then(|a| fg_transport::Address::parse(a).ok())
+            .and_then(|a| fg_protocol::transport::Address::parse(a).ok())
             .and_then(|a| match a {
-                fg_transport::Address::Tcp { host, .. } => Some(host),
-                fg_transport::Address::Unix(_) => None,
+                fg_protocol::transport::Address::Tcp { host, .. } => Some(host),
+                fg_protocol::transport::Address::Unix(_) => None,
             })
             .unwrap_or_else(|| "127.0.0.1".into());
         Some(RankPlace {

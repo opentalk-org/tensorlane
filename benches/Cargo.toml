@@ -21,7 +21,6 @@ fg-testing.workspace = true
 fg-protocol.workspace = true
 fg-sql.workspace = true
 fg-system.workspace = true
-fg-transport.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 arrow.workspace = true

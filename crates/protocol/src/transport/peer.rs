@@ -7,11 +7,11 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::{Frame, Message};
 use fg_core::{Error, Result};
-use fg_protocol::{Frame, Message};
 use tokio::sync::{mpsc, watch};
 
-use crate::conn::{Conn, TransportKind, Tx};
+use crate::transport::conn::{Conn, TransportKind, Tx};
 
 /// Incoming frames that are not replies; bounded, so a slow handler slows the peer.
 const INCOMING: usize = 256;
@@ -19,7 +19,7 @@ const INCOMING: usize = 256;
 type Waiters = Arc<Mutex<HashMap<u64, mpsc::Sender<Frame>>>>;
 
 /// Replies one request may have in flight: a query's window and its end.
-const REPLIES: usize = fg_protocol::SQL_WINDOW + 1;
+const REPLIES: usize = crate::SQL_WINDOW + 1;
 
 pub struct Peer {
     tx: Tx,

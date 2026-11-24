@@ -7,7 +7,7 @@
 //! - Small: 1-row batches as sequential request/reply round trips (messages/s and
 //!   latency), and with 64 requests in flight.
 //! - Copies: bytes the sender copied into shared-memory bodies per batch
-//!   (`fg_transport::body_bytes`).
+//!   (`fg_protocol::transport::body_bytes`).
 //! - Wire bytes: the `Batch` frame of a 1-column op over a 10-column table (the node sends
 //!   `_id` plus the op's columns), per row, against that column's Arrow size.
 //!
@@ -18,8 +18,8 @@ use std::time::Instant;
 
 use arrow::array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray};
 use fg_benches::{RUNS, header, report_latency, report_rate};
+use fg_protocol::transport::{Address, Listener, Peer, dial};
 use fg_protocol::{BatchMode, Frame, Message, Resources, encode_frame, ipc_bytes};
-use fg_transport::{Address, Listener, Peer, dial};
 
 fn hello(role: &str, host: &str) -> Message {
     Message::Hello {
@@ -130,7 +130,7 @@ fn main() {
                 let batch = int_batch(size);
                 let count = (mb << 20) / size;
                 let mut rates = Vec::new();
-                let (copied0, named0) = fg_transport::body_bytes();
+                let (copied0, named0) = fg_protocol::transport::body_bytes();
                 for _ in 0..RUNS {
                     let t = Instant::now();
                     for _ in 0..count {
@@ -150,7 +150,7 @@ fn main() {
                     // The batch is private memory: each buffer is copied once into the
                     // arena. Buffers already in shared memory are named, not copied
                     // (`handoff` bench).
-                    let (copied, named) = fg_transport::body_bytes();
+                    let (copied, named) = fg_protocol::transport::body_bytes();
                     let batches = (RUNS * count) as f64;
                     println!(
                         "transport  {kind}: {} MB private batches: {:.0} bytes copied per batch ({:.2} per payload byte), {:.0} named",

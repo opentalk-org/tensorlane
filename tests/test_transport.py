@@ -1,5 +1,5 @@
 """FGP on a local cluster (design §6): every connection begins with `Hello`, seen in the
-message trace (docs/features/transport.md), and a client speaking raw FGP gets ranged
+message trace (docs/crates/protocol.md), and a client speaking raw FGP gets ranged
 blobs of its own project only."""
 
 import json
