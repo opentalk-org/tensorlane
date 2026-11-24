@@ -7,6 +7,7 @@ mod diagram;
 mod index;
 mod layout;
 mod loops;
+pub mod streaming;
 
 pub use diagram::{Counts, Described, Flow, Sample, describe, merge};
 pub use index::{DiskCached, GraphIndex, Input, InputKind};

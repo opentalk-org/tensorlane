@@ -119,7 +119,7 @@ machine's memory less headroom.
 ## Live logs and rewinds
 
 - A streaming call reads an input produced in the same job from its live log
-  (`fg_streaming::LiveLog`), which draws on the node's budget (above).
+  (`fg_graph::streaming::LiveLog`), which draws on the node's budget (above).
 - An edit of a row already in the log rewrites the log: a deleted row goes, an updated row
   returns at its `_pos`. The rewrite records the first offset it changed.
 - A running call that has read past that offset stops and starts again from its last

@@ -3,7 +3,7 @@
 This page covers how `fg diagram` and `p.diagram` draw a project's pipeline: where the definitions come
 from, what each box and edge shows, and how the layout is computed. The definitions
 themselves are in [design.md](../design.md) §2, §3.1 and §3.6; the code is in
-`features/graph` (`diagram.rs`, `layout.rs`) and `features/jobs` (`diagram.rs`).
+`crates/graph` (`diagram.rs`, `layout.rs`) and `features/jobs` (`diagram.rs`).
 
 ## Usage
 

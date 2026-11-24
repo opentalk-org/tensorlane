@@ -16,7 +16,7 @@ fg-store = { path = "crates/store" }
 fg-catalog = { path = "crates/catalog" }
 fg-testing = { path = "crates/testing" }
 fg-tables = { path = "features/tables" }
-fg-graph = { path = "features/graph" }
+fg-graph = { path = "crates/graph" }
 fg-cache = { path = "features/cache" }
 fg-jobs = { path = "features/jobs" }
 fg-execution = { path = "features/execution" }
@@ -24,7 +24,6 @@ fg-sql = { path = "features/sql" }
 fg-system = { path = "features/system" }
 fg-batching = { path = "features/batching" }
 fg-secrets = { path = "features/secrets" }
-fg-streaming = { path = "features/streaming" }
 fg-workers = { path = "features/workers" }
 fg-auth = { path = "features/auth" }
 fg-partitions = { path = "features/partitions" }

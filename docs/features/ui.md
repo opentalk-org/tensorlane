@@ -200,4 +200,4 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N] [--listen ADDR]
 - The page loads nothing from outside; its Content-Security-Policy allows only its own
   inline script and style and requests to its own origin.
 - The endpoints are internal to the page, not an API (design §10). `/graph` answers the
-  JSON of `fg diagram --json` (`docs/features/graph.md`).
+  JSON of `fg diagram --json` (`docs/crates/graph.md`).

@@ -21,12 +21,12 @@ use arrow_ipc::reader::StreamReader;
 use fg_cache::hash_row_values;
 use fg_core::{Error, Hasher, Key, Result, new_call_id};
 use fg_graph::GraphIndex;
+use fg_graph::streaming::{CallCursor, LiveLog, Position, YieldPoint, resume_point};
 use fg_protocol::{
     ArgValue, BY_BUCKETS, CallPlan, CallRecord, CallStatus, NodeKind, NodeSpec, OpSpec, Progress,
     group_op_key,
 };
 use fg_sql::{Params, Snapshot};
-use fg_streaming::{CallCursor, LiveLog, Position, YieldPoint, resume_point};
 use fg_system::CallEvent;
 use fg_tables::{KEY_COLUMN, cursor_type};
 use futures::TryStreamExt;
@@ -983,7 +983,7 @@ impl StreamStage {
                 return fresh;
             };
             // Offsets into rows as they arrived name other rows of the table: start over.
-            if read.passes[0].order == fg_streaming::ReadOrder::Arrival {
+            if read.passes[0].order == fg_graph::streaming::ReadOrder::Arrival {
                 limits.push((read.param.clone(), 0));
                 same = false;
                 continue;
@@ -1059,7 +1059,7 @@ impl StreamStage {
         &self,
         ctx: &Arc<Ctx>,
         p: u32,
-        read: &fg_streaming::StreamRead,
+        read: &fg_graph::streaming::StreamRead,
         now: &Param,
     ) -> Option<u64> {
         let Source::Fixed { table, version } = &now.source else {

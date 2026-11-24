@@ -12,8 +12,8 @@ use arrow::compute::filter_record_batch;
 use datafusion::execution::SendableRecordBatchStream;
 use fg_cache::hash_row_values;
 use fg_core::{Error, Result};
+use fg_graph::streaming::{LiveLog, PassRead, ReadOrder, StreamRead};
 use fg_sql::{Params, Snapshot};
-use fg_streaming::{LiveLog, PassRead, ReadOrder, StreamRead};
 use futures::StreamExt;
 use futures::future::BoxFuture;
 
@@ -199,7 +199,10 @@ impl CallFeed {
 
     /// What each pass of each parameter read, for `fg.calls.cursor`; `consumed` gives the
     /// rows the function had taken from the current pass of each parameter.
-    pub async fn reads(&self, consumed: &[fg_streaming::Position]) -> Result<Vec<StreamRead>> {
+    pub async fn reads(
+        &self,
+        consumed: &[fg_graph::streaming::Position],
+    ) -> Result<Vec<StreamRead>> {
         let summary: Vec<(String, u64, Option<u64>, u64, bool)> = {
             let info = self.info.lock().unwrap();
             let mut v: Vec<_> = info

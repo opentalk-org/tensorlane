@@ -8,6 +8,12 @@ license.workspace = true
 doctest = false
 
 [dependencies]
+arrow.workspace = true
+arrow-ipc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
 fg-core.workspace = true
 fg-protocol.workspace = true
 

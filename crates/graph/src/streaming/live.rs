@@ -21,7 +21,7 @@ use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use fg_core::{Budget, Error, Holder, Result, STORED_WINDOW};
 
-use crate::cursor::ReadOrder;
+use crate::streaming::cursor::ReadOrder;
 use tokio::sync::{Notify, watch};
 
 enum Place {

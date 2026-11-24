@@ -50,7 +50,7 @@ on one machine: `uv run --project python python examples/tour/tour.py test`.
 ## `fg diagram`
 
 `fg diagram` prints a project's pipeline as a box drawing
-([docs/features/graph.md](docs/features/graph.md)):
+([docs/crates/graph.md](docs/crates/graph.md)):
 - one square box per table and view, with its columns and first rows;
 - one round box per call, with its op, its arguments, its shape and worker, and the
   column or table it writes;

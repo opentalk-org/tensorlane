@@ -59,7 +59,7 @@ pub struct Ctx {
     loop_logs: Mutex<HashMap<String, LiveLogs>>,
 }
 
-pub(crate) type LiveLogs = HashMap<String, (Arc<fg_streaming::LiveLog>, Kept)>;
+pub(crate) type LiveLogs = HashMap<String, (Arc<fg_graph::streaming::LiveLog>, Kept)>;
 
 impl Ctx {
     /// Store a call's return value as a blob. It stays in this machine's disk cache with the
@@ -1032,7 +1032,7 @@ impl NodeRuntime {
             let Some(mut rx) = consumer_in.remove(&format!("{}<{}", node.id, arg.table)) else {
                 continue;
             };
-            let log = Arc::new(fg_streaming::LiveLog::new(&self.memory));
+            let log = Arc::new(fg_graph::streaming::LiveLog::new(&self.memory));
             // Later passes read the committed version, unless the rows or the column are
             // not stored: then every pass reads the log.
             let column_stored = match &arg.column {

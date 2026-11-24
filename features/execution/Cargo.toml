@@ -18,7 +18,6 @@ fg-cache.workspace = true
 fg-batching.workspace = true
 fg-sql.workspace = true
 fg-system.workspace = true
-fg-streaming.workspace = true
 arrow.workspace = true
 arrow-ipc.workspace = true
 datafusion.workspace = true

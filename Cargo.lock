@@ -2681,7 +2681,6 @@ dependencies = [
  "fg-protocol",
  "fg-sql",
  "fg-store",
- "fg-streaming",
  "fg-system",
  "fg-tables",
  "fg-testing",
@@ -2698,9 +2697,14 @@ dependencies = [
 name = "fg-graph"
 version = "0.4.22"
 dependencies = [
+ "arrow",
+ "arrow-ipc",
  "fg-core",
  "fg-protocol",
+ "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -2850,19 +2854,6 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
-]
-
-[[package]]
-name = "fg-streaming"
-version = "0.4.22"
-dependencies = [
- "arrow",
- "arrow-ipc",
- "fg-core",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
 ]
 
 [[package]]

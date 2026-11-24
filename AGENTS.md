@@ -18,15 +18,14 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `crates/deps/` (`fg-deps`) - Every third-party crate of `[workspace.dependencies]` but pyo3, re-exported. No feature logic
 - `crates/deps-dylib/` (`fg-deps-dylib`) - `fg-deps` as one Rust dylib that debug builds link (outside the workspace members, see "One checkout and shared caches"); `rpath.rs`, the build script of `fg` and `fg-py`
 - `crates/protocol/` (`fg-protocol`) - FGP message types and framing (`Batch`, `Result`, `Yield`, `Return`, …), shared by every process and by non-Rust workers; `transport/`: direct call, shared-memory Arrow arena, Unix socket, TCP with TLS (§6), and the data connection a client or node opens to a node runtime (blob chunks, uploads); QUIC is not implemented
+- `crates/graph/` (`fg-graph`) - Definitions the client sends: ops, views, `@fg.graph`, shapes from signatures, `RecipeConflict`, and their box drawing for `fg diagram` (§2, §3.1, §3.6); `streaming/`: the parts of streaming calls that do not depend on a running job: the live log a first pass reads, read positions, and the resume rule (hit, continue, rewind, new call) (§3.5, §3.10, §5)
 - `crates/store/` (`fg-store`) - Lance datasets and the object store (S3, R2, GCS, local dir for test mode); blob packs in `blobs.lance` and the disk cache
 - `crates/catalog/` (`fg-catalog`) - Coordinator metadata: schema and migrations for Postgres, and SQLite locally
 - `crates/testing/` (`fg-testing`) - Test harness: in-process cluster, temp stores, fixtures
 - `features/tables/` - Ordered versioned tables: positions, commits, versions, `FOR VERSION AS OF`, editable tables, the reading contract (design §3.3, §8)
-- `features/graph/` - Definitions the client sends: ops, views, `@fg.graph`, shapes from signatures, `RecipeConflict`, and their box drawing for `fg diagram` (§2, §3.1, §3.6)
 - `features/cache/` - Cell keys, the cache probe merge, `store=`, `refresh=`, `job.pin`, `fg gc` (§4)
 - `features/jobs/` - The run rule (live vs job-start versions), job planning, status, progress, logs, cancel, continuous `follow=True` jobs (§3.4); the coordinator process `fg server`: placement and leases
 - `features/execution/` - The node runtime's pipeline: read → probe → queue → `Batch` → `Result` → commit; bounded queues, the reorder buffer, per-row commits (§7); its stages (`src/stages/`) include the ones that run streaming calls and DDP groups (`stream.rs`), feedback loops (`loop_rows.rs`) and actors (`actor.rs`, §3.11)
-- `features/streaming/` - The parts of streaming calls that do not depend on a running job: the live log a first pass reads, read positions, and the resume rule (hit, continue, rewind, new call) (§3.5, §3.10, §5)
 - `features/batching/` - `fg.Batch` dynamic batching: cost-sorted windows, OOM split and retry (§7)
 - `features/sql/` - DataFusion over tables and system tables, `p.view`, `p.sql`, `fg sql`, external Iceberg/Delta/Parquet snapshots (§3.7)
 - `features/system/` - System tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers`, `fg.recipes`, `fg.edges`, `fg.projects`, `fg.nodes` (§2)
@@ -142,7 +141,7 @@ Processes, each speaking FGP (Fieldgraph Protocol):
 - **Client** (`python/fieldgraph`): builds graphs from the API, computes op keys from the
   code each op reaches, sends graphs, receives status, logs and `p.sql` results. An
   actor's handle (`p.actor`) sends its calls straight to the node holding rank 0.
-- **Coordinator** (`apps/fg server`; `features/graph`, `jobs`, `system`, `auth`,
+- **Coordinator** (`apps/fg server`; `crates/graph`, `jobs`, `system`, `auth`,
   `partitions`): projects, recipes, op keys, versions, jobs, calls, leases. Every commit gets
   the next number in one sequence. It stores nothing per row and serves no client data: a
   client's queries, uploads and downloads go to a node runtime it picks; it answers only

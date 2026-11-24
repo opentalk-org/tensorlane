@@ -15,9 +15,9 @@ use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, StringArray, StructArr
 use arrow::datatypes::{DataType, Field, Fields, Schema};
 use fg_core::{Error, Key, Result, StoredKey, new_call_id};
 use fg_graph::GraphIndex;
+use fg_graph::streaming::{CallCursor, PassRead, StreamRead};
 use fg_protocol::{CallPlan, CallRecord, CallStatus, NodeKind, NodeSpec, OpSpec};
 use fg_sql::{Params, Snapshot};
-use fg_streaming::{CallCursor, PassRead, StreamRead};
 use fg_system::CallEvent;
 use fg_tables::{KEY_COLUMN, SystemColumns, key_array, key_at, with_system_columns};
 use futures::TryStreamExt;
@@ -643,7 +643,7 @@ impl Session<'_> {
                     version,
                     rows: log.len,
                     complete: false,
-                    order: fg_streaming::ReadOrder::Table,
+                    order: fg_graph::streaming::ReadOrder::Table,
                 }],
             }],
             skipped: log.skipped.iter().map(u64::to_string).collect(),
