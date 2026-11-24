@@ -223,14 +223,16 @@ def test_a_worker_no_host_can_hold_fails_only_when_its_op_has_rows_to_compute(
     t = p.table("nums", [{"id": "0", "x": 1, "text": "w"}])
     double = fg.op(m.double)
     t["d"] = double(t.x)
-    assert p.run(t.d).wait(120).status == "succeeded"
+    split = fg.op(m.split, key=None)
+    words = p.table("words", split(t.text))
+    assert p.run(t.d, words).wait(120).status == "succeeded"
     for kw in [{"gpu": 1}, {"hosts": "nowhere"}]:
-        p.worker("gpu_worker", ops=[double], **kw)
-        assert p.run(t.d).wait(120).status == "succeeded", "a cached rerun starts no worker"
-    t.append([{"id": "1", "x": 2, "text": "w"}])
+        p.worker("gpu_worker", ops=[double, split], **kw)
+        assert p.run(t.d, words).wait(120).status == "succeeded", "a cached rerun starts no worker"
+    t.append([{"id": "1", "x": 2, "text": "v"}])
     for kw, why in [({"gpu": 1}, "no host with gpu"), ({"hosts": "nowhere"}, "no host labelled")]:
-        p.worker("gpu_worker", ops=[double], **kw)
-        job = p.run(t.d).wait(120)
+        p.worker("gpu_worker", ops=[double, split], **kw)
+        job = p.run(t.d, words).wait(120)
         assert job.status == "failed" and re.search(rf"gpu_worker.*{why}", job._error), job._error
 
 

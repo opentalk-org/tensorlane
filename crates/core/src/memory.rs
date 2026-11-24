@@ -48,17 +48,13 @@ pub fn machine_gpus() -> Vec<u64> {
 }
 
 fn detect_gpus() -> Vec<u64> {
-    let smi = std::process::Command::new("nvidia-smi")
-        .args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
+    let smi = nvidia_smi(&["--query-gpu=memory.total", "--format=csv,noheader,nounits"]).and_then(
+        |out| {
+            out.lines()
                 .map(|l| l.trim().parse::<u64>().ok().map(|mib| mib << 20))
                 .collect::<Option<Vec<u64>>>()
-        });
+        },
+    );
     if let Some(gpus) = smi.filter(|g| !g.is_empty()) {
         return gpus;
     }
@@ -74,6 +70,33 @@ fn detect_gpus() -> Vec<u64> {
         })
         .unwrap_or(0);
     vec![0; n]
+}
+
+/// What `nvidia-smi args` prints, within 10 s: on a GPU in a bad state it can hang, and the
+/// node then counts `/dev/nvidia<N>` instead.
+fn nvidia_smi(args: &[&str]) -> Option<String> {
+    let mut child = std::process::Command::new("nvidia-smi")
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match child.try_wait().ok()? {
+            Some(status) if status.success() => break,
+            Some(_) => return None,
+            None if std::time::Instant::now() > until => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    }
+    let mut out = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut out).ok()?;
+    Some(out)
 }
 
 /// The memory of the machine a node runs on: its cgroup's `memory.max` when set, else

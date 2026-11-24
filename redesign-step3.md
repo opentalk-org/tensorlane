@@ -5,6 +5,9 @@ lease, commit-log or partition change (step 4 owns those). One commit per item o
 
 ## 1. Warm workers (rule 7)
 
+Status: built (ec9fd4ef). Release inside a running job not built.
+
+
 - Delete `Reap::Plain` (`node.rs`, `node/leases.rs`) and `Proc::holds_instance`: every
   process of a project stays `FG_WORKER_IDLE_MS` (5 min) after the project's last job on the
   node; after an actor's job, none.
@@ -21,6 +24,9 @@ lease, commit-log or partition change (step 4 owns those). One commit per item o
 
 ## 2. GPU (rule 7)
 
+Status: built (dcf6be2f, 79965e1c). Placement still sums GPU fractions per node, not per device.
+
+
 - `fg_core::machine_gpus()` returns the device list: index and memory, from `nvidia-smi
   --query-gpu=index,memory.total`, else `/dev/nvidia<N>` with unknown memory.
   `Resources` gains `gpu_memory` (bytes per device; protocol only, no system column).
@@ -35,6 +41,9 @@ lease, commit-log or partition change (step 4 owns those). One commit per item o
 
 ## 3. A fully cached run needs no GPU host
 
+Status: built (ce348819). Envs are still built and workers started at lease for cached ops that can be placed.
+
+
 - Coordinator placement (`placement.rs`): a worker no host can hold (labels, gpu, memory)
   is left unplaced, its error kept in the plan, instead of failing planning. Host policy
   errors stay planning errors. Workers still start at lease, as today.
@@ -44,6 +53,9 @@ lease, commit-log or partition change (step 4 owns those). One commit per item o
   key), rerun: all cached, no GPU on the box. Append a row: the run fails naming the worker.
 
 ## 4. Waits (rule 12)
+
+Status: partly built. `GLIBC_TUNABLES` exit reproduced (stack overflow, exit 134) and fixed (c1376439); start deadline (65332b2c, 79965e1c). Not built: poisoned-lock recovery (cause not found), ENOSPC text in the batching queue (full disk tried three ways: visible ENOSPC row failures or success, no hang), link-drop recovery; lease and commit waits are step 4's.
+
 
 - Poisoned lock after a full disk: coordinator `fleet.rs` and node locks taken across a
   panic recover the guard instead of panicking every later caller.
@@ -57,6 +69,9 @@ lease, commit-log or partition change (step 4 owns those). One commit per item o
 
 ## 5. Disk budget (G)
 
+Status: built (41dfc626).
+
+
 - Left out: the uv cache (env files are hard links into it; `uv sync` reads it) and
   `worker-blobs` (a hand-started worker's, on its own machine; the node cannot see its use).
 - One node budget (`FG_DISK_CACHE`, default 64 GB) swept LRU over the node's caches: each
@@ -69,6 +84,9 @@ lease, commit-log or partition change (step 4 owns those). One commit per item o
   below the total).
 
 ## 6. Operations (H)
+
+Status: built (154250f3). Container stop tested against the mock Engine API only.
+
 
 - `deploy/systemd/fg-server.service`, `fg-node.service` (`Restart=always`, env file).
 - `fg node --check` (in `fieldgraph.pyi`, its copy and `design.md`): lists missing system deps (C compiler, Python headers of `FG_PYTHON`,
