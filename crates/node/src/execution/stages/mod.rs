@@ -211,6 +211,10 @@ pub(crate) fn report_errors(
     ids: &[Option<String>],
     errors: &[RowError],
 ) {
+    if !errors.is_empty() {
+        ctx.failed_rows
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     for e in errors {
         ctx.system.error(ErrorEvent {
             job: ctx.job_id.clone(),

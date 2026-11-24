@@ -531,6 +531,8 @@ def test_cells_kept_with_keep_by_an_earlier_release_stay_kept(tmp_path, monkeypa
 
 
 COVERED = """
+from collections.abc import Iterator
+
 def double(x: int) -> int:
     return 2 * x
 
@@ -542,6 +544,13 @@ def pair(a: int, b: int) -> int:
 
 def first(a: int) -> int:
     return a
+
+def total(rows: Iterator[dict]) -> int:
+    return sum(r["x"] for r in rows)
+
+def parts(x: int) -> Iterator[dict]:
+    for i in range(2):
+        yield {"id": f"{x}-{i}", "v": x + i}
 """
 
 
@@ -695,6 +704,60 @@ def test_a_dropped_column_loses_its_coverage(tmp_path, module):
     del t["y"]
     fg_cli(p, "gc", FG_RETENTION="0")
     assert {c for c, _ in _coverage(tmp_path, "t")} == {"z"}
+
+
+def test_an_n_to_1_call_that_hits_reads_no_rows(tmp_path, module):
+    m = module(COVERED)
+    p = fg.project("cov", store=str(tmp_path / "store"))
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(1000)])
+    t["y"] = fg.op(m.double)(t.x)
+    tot = fg.op(m.total)(t)
+    _ok(p.run(t.y, tot).wait())
+    again = _ok(p.run(t.y, tot).wait())
+    assert _read(p, again)["double"] == 0
+    assert progress(again)["total"]["done"] == 0
+    assert p.get(tot) == sum(range(1000))
+    t.append([{"id": "n", "x": 5}])
+    grown = _ok(p.run(t.y, tot).wait())
+    assert _read(p, grown)["double"] == 1001, "the call misses: it reads every row"
+    assert p.get(tot) == sum(range(1000)) + 5
+
+
+def test_a_1_to_n_op_and_its_children_column_rerun_reading_no_rows(tmp_path, module):
+    m = module(COVERED)
+    p = fg.project("cov", store=str(tmp_path / "store"))
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(1000)])
+    t["y"] = fg.op(m.double)(t.x)
+    kids = p.table("kids", fg.op(m.parts)(t.x))
+    kids["w"] = fg.op(m.plus)(kids.v)
+    _ok(p.run(t.y, kids, kids.w).wait())
+    count = "SELECT count(*) AS n, count(w) AS w FROM kids"
+    assert rows(p, count) == [{"n": 2000, "w": 2000}]
+    again = _ok(p.run(t.y, kids, kids.w).wait())
+    assert _read(p, again)["double"] == 0
+    assert {op: c["done"] for op, c in progress(again).items()} == {"double": 0, "parts": 0, "plus": 0}
+    assert rows(p, count) == [{"n": 2000, "w": 2000}]
+    t.append([{"id": "n", "x": 5000}])
+    grown = _ok(p.run(t.y, kids, kids.w).wait())
+    assert _read(p, grown)["double"] == 1
+    assert progress(grown)["parts"]["done"] == 1 and progress(grown)["plus"]["done"] == 2
+    assert rows(p, count) == [{"n": 2002, "w": 2002}]
+    # A new children column rereads the parents: their children are sent again.
+    kids["z"] = fg.op(m.first)(kids.v)
+    added = _ok(p.run(t.y, kids, kids.w, kids.z).wait())
+    assert progress(added)["first"]["done"] == 2002
+    assert progress(added)["parts"]["done"] == 0
+
+
+def test_limit_reads_as_before(tmp_path, module):
+    m = module(COVERED)
+    p = fg.project("cov", store=str(tmp_path / "store"))
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(1000)])
+    t["y"] = fg.op(m.double)(t.x)
+    _ok(p.run(t.y).wait())
+    j = _ok(p.run(t.y, limit=100).wait())
+    assert _read(p, j) == {"double": 100}
+    assert progress(j)["double"]["cached"] == 100
 
 
 def test_packages_enter_the_key(module):
@@ -1342,7 +1405,10 @@ def test_a_rerun_of_a_column_on_children_writes_nothing(p):
     job = p.run(parts, parts.p1).wait()
     assert job.status == "succeeded"
     assert lance.dataset(path).version == before, "the rerun committed to parts"
-    assert progress(job)["plus_one"]["cached"] == 100
+    # Coverage says nothing changed: no row is read, so none is even counted as cached.
+    assert {op: (c["done"], c["cached"]) for op, c in progress(job).items()} == {
+        op: (0, 0) for op in progress(job)
+    }
 
 
 def kids_of(x: int) -> Iterator[dict]:
@@ -1360,8 +1426,8 @@ def test_an_unchanged_1_to_n_rerun_finds_its_children_in_the_output_table(p):
     lance.dataset(str(pathlib.Path(p._runtime.store_uri) / "cache" / "kids_of.lance")).delete("true")
     job = p.run(kids).wait()
     assert job.status == "succeeded", job._error
-    # Parents without children leave no rows to find: only they run again.
-    assert (progress(job)["kids_of"]["done"], progress(job)["kids_of"]["cached"]) == (10, 30)
+    # The stored children are covered, so losing the op cache costs nothing: no parent is read.
+    assert (progress(job)["kids_of"]["done"], progress(job)["kids_of"]["cached"]) == (0, 0)
     assert rows(p, "SELECT _id, _parent, k FROM kids ORDER BY _pos") == want
 
 
@@ -1382,7 +1448,8 @@ def test_1_to_n_reruns_after_changed_parents_keep_every_child_once(p):
         (f"nums:{r}:{i}", r, x * 10 + i, (x * 10 + i) * 2) for r, x in xs.items() for i in range(x % 4)
     )
     sql = "SELECT _id, _parent, k, k2 FROM kids"
-    for done, cached in ((4, 35), (0, 39)):
+    # The second, unchanged rerun reads no parent at all (coverage).
+    for done, cached in ((4, 35), (0, 0)):
         job = p.run(kids, kids.k2).wait()
         assert job.status == "succeeded", job._error
         assert (progress(job)["kids_of"]["done"], progress(job)["kids_of"]["cached"]) == (done, cached)

@@ -372,6 +372,9 @@ mod tests {
             out: tx.into_ordered(),
             reads: Reads::Rows,
             node: "reader".into(),
+            children: Vec::new(),
+            sole: true,
+            only: None,
         }];
         let merged = tokio::spawn(merge(inbox.clone(), "t".into(), vec![0, 512], 100, outs));
         inbox.deliver("t", 0, 1, Some(rows(&[0, 3]))).await.unwrap();
@@ -414,6 +417,9 @@ mod tests {
             out: tx.into_ordered(),
             reads: Reads::Rows,
             node: "reader".into(),
+            children: Vec::new(),
+            sole: true,
+            only: None,
         }];
         let merged = tokio::spawn(merge(inbox.clone(), "t".into(), vec![0, 512], 100, outs));
         // Range 0 scans a fragment of later rows first (a compaction moved it).

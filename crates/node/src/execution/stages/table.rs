@@ -102,6 +102,12 @@ pub struct Reader {
     pub reads: Reads,
     /// The reading node's id.
     pub node: String,
+    /// The listed column nodes of the table the reader writes (a 1→N op's children).
+    pub children: Vec<String>,
+    /// No listed node reads the table the reader writes.
+    pub sole: bool,
+    /// The fragments whose rows it is sent; `None`: every row.
+    pub only: Option<std::collections::HashSet<u64>>,
 }
 
 /// What of a table stage's rows a reader takes.
@@ -141,8 +147,22 @@ impl Reader {
         Reads::Columns(reads)
     }
 
-    /// This reader's part of a message: without the rows whose read cells failed.
+    /// This reader's part of a message: the rows of its fragments, without the rows whose
+    /// read cells failed.
     fn part(&self, msg: &Msg) -> Result<Option<Msg>> {
+        let msg = &match (&self.only, msg.batch.column_by_name(ROWADDR_COLUMN)) {
+            (Some(only), Some(addr)) if !msg.kind.is_deleted() => {
+                let addr = addr.as_primitive::<arrow::datatypes::UInt64Type>();
+                let keep: Vec<u32> = (0..addr.len() as u32)
+                    .filter(|i| only.contains(&(addr.value(*i as usize) >> 32)))
+                    .collect();
+                if keep.is_empty() {
+                    return Ok(None);
+                }
+                Msg::rows(take_rows(&msg.batch, &keep)?, msg.kind.is_fresh())
+            }
+            _ => msg.clone(),
+        };
         let schema = msg.batch.schema();
         let failed: Vec<usize> = (0..schema.fields().len())
             .filter(|i| schema.field(*i).name().starts_with(FAILED))
@@ -187,6 +207,46 @@ pub(crate) async fn send(readers: &[&Reader], msg: &Msg) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Coverage to record for fragments of `table` read at version `read`.
+pub struct Pending {
+    pub table: String,
+    consumers: Vec<Consumer>,
+    read: u64,
+    fragments: Vec<u64>,
+}
+
+impl Pending {
+    /// Record it when only this job changed the table's data since `read`: another writer
+    /// may have changed what the consumers read.
+    pub async fn record(&self, ctx: &Ctx) -> Result<()> {
+        let Some(ds) = ctx.tables.latest(&self.table).await? else {
+            return Ok(());
+        };
+        let upto = ds.version().version;
+        if upto > self.read {
+            let jobs = ctx
+                .sql
+                .catalog()
+                .version_jobs(&self.table, self.read, upto)
+                .await?;
+            let ours = ctx
+                .tables
+                .data_versions(&self.table, self.read, upto)
+                .await?
+                .iter()
+                .all(|v| {
+                    jobs.get(v)
+                        .is_some_and(|j| j.as_deref() == Some(ctx.job_id.as_str()))
+                });
+            if !ours {
+                return Ok(());
+            }
+        }
+        let rows = fg_store::coverage::covered(&ds, &self.consumers, &self.fragments);
+        ctx.control.covered(&self.table, rows).await
+    }
 }
 
 /// Per computed column with failed cells: which rows failed (`__fg_failed:<column>`).
@@ -564,6 +624,7 @@ impl TableStage {
                 this.drive(&ctx, msgs, &outs).await?;
             }
             Input::Stored => {
+                let mut outs = this.needed(&ctx, outs).await?;
                 let version = ctx.plan.fixed.get(&this.table).copied();
                 let ds = match version {
                     Some(0) => None,
@@ -571,17 +632,55 @@ impl TableStage {
                     None => ctx.tables.latest(&this.table).await?,
                 };
                 let read_version = ds.as_ref().map(|d| d.version().version).unwrap_or(0);
-                let consumers = this.consumers(&ctx, &outs);
-                let fresh = match (&consumers, &ds) {
-                    (Some(cs), Some(ds)) => Some(this.uncovered(&ctx, ds, cs).await?),
-                    _ => None,
+                // The stage reads the fragments its columns or a reader need, and sends each
+                // reader only its own. A reader without coverage takes every row.
+                let consumers = this.consumers(&ctx);
+                let index = GraphIndex::new(&ctx.plan.graph)?;
+                let mut by_reader = Vec::new();
+                for r in &outs {
+                    by_reader.push(this.reader_consumer(&ctx, &index, r)?);
+                }
+                let coverable = consumers.is_some() && by_reader.iter().all(Option::is_some);
+                let mut pending = Vec::new();
+                let fresh = match &ds {
+                    Some(ds) if coverable => {
+                        let rows = ctx.sql.catalog().coverage(&this.table).await?;
+                        let own = consumers.as_deref().unwrap_or_default();
+                        let mut union: std::collections::BTreeMap<u64, _> =
+                            fg_store::coverage::uncovered(ds, own, &rows)
+                                .into_iter()
+                                .map(|f| (f.id, f))
+                                .collect();
+                        for (r, c) in outs.iter_mut().zip(by_reader) {
+                            let c = c.expect("coverable");
+                            let mine =
+                                fg_store::coverage::uncovered(ds, std::slice::from_ref(&c), &rows);
+                            let ids: Vec<u64> = mine.iter().map(|f| f.id).collect();
+                            r.only = Some(ids.iter().copied().collect());
+                            pending.push((c, ids));
+                            union.extend(mine.into_iter().map(|f| (f.id, f)));
+                        }
+                        this.count_skipped(&ctx, ds, &union);
+                        Some(union.into_values().collect::<Vec<_>>())
+                    }
+                    Some(ds) => {
+                        let all: Vec<u64> = ds.manifest().fragments.iter().map(|f| f.id).collect();
+                        for c in by_reader.into_iter().flatten() {
+                            pending.push((c, all.clone()));
+                        }
+                        None
+                    }
+                    None => None,
                 };
                 let read: Vec<u64> = match (&fresh, &ds) {
                     (Some(f), _) => f.iter().map(|f| f.id).collect(),
                     (None, Some(ds)) => ds.manifest().fragments.iter().map(|f| f.id).collect(),
                     (None, None) => vec![],
                 };
-                if let Some(ds) = ds.filter(|_| fresh.as_ref().is_none_or(|f| !f.is_empty())) {
+                let idle = outs.is_empty() && this.columns.is_empty();
+                if let Some(ds) =
+                    ds.filter(|_| !idle && fresh.as_ref().is_none_or(|f| !f.is_empty()))
+                {
                     let left = ctx.plan.cap(&this.table).map(|l| l as usize);
                     let columns = this.read_columns(&ds, &outs);
                     let scan = ctx
@@ -630,9 +729,20 @@ impl TableStage {
                 if ctx.plan.live_tables.contains(&this.table) {
                     this.follow_edits(&ctx, &outs, read_version).await?;
                 }
-                if let Some(cs) = consumers.filter(|_| read_version > 0 && !read.is_empty()) {
+                if read_version > 0 && consumers.is_some() {
                     this.finish_sinks(&ctx).await?;
-                    this.record_coverage(&ctx, &cs, read_version, &read).await?;
+                    if let Some(cs) = consumers.filter(|cs| !cs.is_empty() && !read.is_empty()) {
+                        this.record_coverage(&ctx, cs, read_version, read).await?;
+                    }
+                    let mut after = ctx.after_job.lock().unwrap();
+                    for (c, fragments) in pending.into_iter().filter(|(_, f)| !f.is_empty()) {
+                        after.push(Pending {
+                            table: this.table.clone(),
+                            consumers: vec![c],
+                            read: read_version,
+                            fragments,
+                        });
+                    }
                 }
             }
         }
@@ -694,20 +804,59 @@ impl TableStage {
         )
     }
 
+    /// The readers that need this stage's rows. A streaming or N→1 call whose call already
+    /// succeeded under its call key (which names the identity of its inputs) reads none:
+    /// it returns the stored Value or output, so it is not sent the rows.
+    async fn needed(&self, ctx: &Ctx, outs: Vec<Reader>) -> Result<Vec<Reader>> {
+        let index = GraphIndex::new(&ctx.plan.graph)?;
+        let mut needed = Vec::new();
+        for r in outs {
+            let done = match (ctx.plan.calls.get(&r.node), index.node(&r.node)) {
+                (Some(call), Ok(node)) => match &node.kind {
+                    NodeKind::Call {
+                        op,
+                        shape: fg_protocol::Shape::Reduce | fg_protocol::Shape::Stream,
+                        ..
+                    } => {
+                        let op = index.op(op)?;
+                        let table = index.table_of(&r.node);
+                        call.by.is_none()
+                            && op.options.resume.is_none()
+                            && !ctx.refresh(&op.name)
+                            && ctx.plan.loop_of(&r.node).is_none()
+                            && (table.is_none() || op.options.store)
+                            && ctx
+                                .control
+                                .find_call(call.call_key)
+                                .await?
+                                .is_some_and(|c| c.status == fg_protocol::CallStatus::Succeeded)
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !done {
+                needed.push(r);
+            }
+        }
+        Ok(needed)
+    }
+
     /// The coverage consumers of this stage (redesign rule 9): each column it stores in the
     /// table, by its effective base, reading its arguments in parameter order (a `store=False`
     /// column it keys by identity nests its own reads). `None` when the stage must read every
-    /// row: a lease, `limit=`, `follow`, a reader in the job, or a column whose cells are not
+    /// row: a lease, `limit=`, `follow`, or a column whose cells are not
     /// in the table or not fixed by the row (refreshed, in a loop, a stream parameter).
-    fn consumers(&self, ctx: &Ctx, outs: &[Reader]) -> Option<Vec<Consumer>> {
+    fn consumers(&self, ctx: &Ctx) -> Option<Vec<Consumer>> {
         if ctx.plan.partition.is_some()
             || ctx.plan.split.is_some()
             || ctx.plan.cap(&self.table).is_some()
             || ctx.plan.follow
-            || self.columns.is_empty()
-            || !outs.is_empty()
         {
             return None;
+        }
+        if self.columns.is_empty() {
+            return Some(Vec::new());
         }
         let mut out = Vec::new();
         for c in &self.columns {
@@ -786,76 +935,143 @@ impl TableStage {
         }
     }
 
-    /// The fragments of `ds` this stage must read; the rows of the others count as cached.
-    async fn uncovered(
+    /// The rows of the fragments of `ds` not in `read` count as cached for every column.
+    fn count_skipped<T>(
         &self,
         ctx: &Ctx,
         ds: &lance::Dataset,
-        consumers: &[Consumer],
-    ) -> Result<Vec<lance::table::format::Fragment>> {
-        let rows = ctx.sql.catalog().coverage(&self.table).await?;
-        let fresh = fg_store::coverage::uncovered(ds, consumers, &rows);
+        read: &std::collections::BTreeMap<u64, T>,
+    ) {
         let skipped: u64 = ds
             .manifest()
             .fragments
             .iter()
-            .filter(|f| !fresh.iter().any(|n| n.id == f.id))
+            .filter(|f| !read.contains_key(&f.id))
             .map(|f| f.num_rows().unwrap_or(0) as u64)
             .sum();
-        if skipped > 0 {
-            for c in &self.columns {
-                ctx.control.progress(
-                    &ctx.job_id,
-                    &c.op.name,
-                    Progress {
-                        cached: skipped,
-                        ..Default::default()
+        if skipped == 0 {
+            return;
+        }
+        for c in &self.columns {
+            ctx.control.progress(
+                &ctx.job_id,
+                &c.op.name,
+                Progress {
+                    cached: skipped,
+                    ..Default::default()
+                },
+            );
+            c.hits_only.add(skipped, skipped, skipped, None);
+        }
+    }
+
+    /// The coverage consumer of a per-row reader: a 1→N op over this table whose children
+    /// table no listed node reads, with no Value or stream argument. Its base mixes the
+    /// bases of the children's listed columns, so a new or changed column rereads the
+    /// parents and the op sends their children again. `None`: the reader takes every row.
+    fn reader_consumer(
+        &self,
+        ctx: &Ctx,
+        index: &GraphIndex<'_>,
+        r: &Reader,
+    ) -> Result<Option<Consumer>> {
+        let Ok(node) = index.node(&r.node) else {
+            return Ok(None);
+        };
+        let NodeKind::Call {
+            op,
+            key_base,
+            args,
+            shape: fg_protocol::Shape::Expand,
+            row_table: Some(parent),
+            ..
+        } = &node.kind
+        else {
+            return Ok(None);
+        };
+        let Some(children) = index.table_of(&r.node) else {
+            return Ok(None);
+        };
+        let plain = |args: &[ArgSpec]| {
+            !args
+                .iter()
+                .any(|a| matches!(a.value, ArgValue::Value { .. } | ArgValue::Stream { .. }))
+        };
+        let simple = |id: &str, op: &OpSpec, args: &[ArgSpec]| {
+            plain(args)
+                && op.init_values.is_empty()
+                && !ctx.refresh(&op.name)
+                && ctx.plan.loop_of(id).is_none()
+        };
+        if parent != &self.table || !r.sole || !simple(&r.node, index.op(op)?, args) {
+            return Ok(None);
+        }
+        let mut base = Hasher::new("fg-coverage-reader");
+        base.raw(&key_base.0);
+        base.field(ctx.workers.code_version(op)?.unwrap_or_default().as_bytes());
+        for id in &r.children {
+            let child = index.node(id)?;
+            let NodeKind::Call {
+                op, key_base, args, ..
+            } = &child.kind
+            else {
+                return Ok(None);
+            };
+            let Some((_, column)) = index.column_of(id) else {
+                return Ok(None);
+            };
+            if !simple(id, index.op(op)?, args) {
+                return Ok(None);
+            }
+            base.field(column.as_bytes());
+            base.raw(&key_base.0);
+            base.field(ctx.workers.code_version(op)?.unwrap_or_default().as_bytes());
+            base.field(ctx.recipe(children, column).unwrap_or("").as_bytes());
+        }
+        let mut reads = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            match &a.value {
+                ArgValue::Column { column, fields, .. } => reads.push((
+                    i.to_string(),
+                    Read::Path(std::iter::once(column).chain(fields).cloned().collect()),
+                )),
+                ArgValue::Rows { .. } => reads.push((
+                    i.to_string(),
+                    Read::Rows {
+                        except: self.computed.clone(),
                     },
-                );
-                c.hits_only.add(skipped, skipped, skipped, None);
+                )),
+                _ => {}
             }
         }
-        Ok(fresh)
+        Ok(Some(Consumer {
+            name: format!(">{children}"),
+            base: base.finish(),
+            reads,
+            keeps_rows: true,
+        }))
     }
 
     /// After a stored scan whose every cell is now current: record the coverage of the
-    /// fragments read, when only this job changed the table's data since `read` (another
-    /// writer may have changed what the cells read) and no cell failed.
+    /// fragments read, unless a cell failed.
     async fn record_coverage(
         &self,
         ctx: &Ctx,
-        consumers: &[Consumer],
+        consumers: Vec<Consumer>,
         read: u64,
-        fragments: &[u64],
+        fragments: Vec<u64>,
     ) -> Result<()> {
         if self.incomplete.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let Some(ds) = ctx.tables.latest(&self.table).await? else {
-            return Ok(());
-        };
-        let upto = ds.version().version;
-        if upto > read {
-            let jobs = ctx
-                .sql
-                .catalog()
-                .version_jobs(&self.table, read, upto)
-                .await?;
-            let ours = ctx
-                .tables
-                .data_versions(&self.table, read, upto)
-                .await?
-                .iter()
-                .all(|v| {
-                    jobs.get(v)
-                        .is_some_and(|j| j.as_deref() == Some(ctx.job_id.as_str()))
-                });
-            if !ours {
-                return Ok(());
-            }
+        Pending {
+            table: self.table.clone(),
+            consumers,
+            read,
+            fragments,
         }
-        let rows = fg_store::coverage::covered(&ds, consumers, fragments);
-        ctx.control.covered(&self.table, rows).await
+        .record(ctx)
+        .await
     }
 
     /// The committed rows of a table with writers that writers other than `writers` wrote.
@@ -1332,6 +1548,7 @@ impl TableStage {
         }
         if failed_by.values().any(|f| f.contains(&true)) {
             self.incomplete.store(true, Ordering::Relaxed);
+            ctx.failed_rows.store(true, Ordering::Relaxed);
         }
         // GPU handles no column of this table read go back to their producers; the batch
         // leaves the stage without them.

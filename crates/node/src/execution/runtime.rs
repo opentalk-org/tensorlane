@@ -46,6 +46,11 @@ pub struct Ctx {
     /// Tables whose stage ran in this job: the version it left (its rows with this job's
     /// cells), set before `done`.
     finished_at: Mutex<HashMap<String, u64>>,
+    /// A row failed somewhere in the job (`report_errors`, a failed cell).
+    pub(crate) failed_rows: std::sync::atomic::AtomicBool,
+    /// Coverage of per-row readers (1→N ops), recorded when the job ends with no failed row:
+    /// their children and the children's cells commit in other stages.
+    pub(crate) after_job: Mutex<Vec<table::Pending>>,
     /// Editable tables a followed view reads (`view::followed`): the version their table
     /// stage last left with every edit it had seen computed and committed.
     settled: HashMap<String, watch::Sender<Option<u64>>>,
@@ -608,6 +613,8 @@ impl NodeRuntime {
             batchers: Mutex::default(),
             done: Mutex::default(),
             finished_at: Mutex::default(),
+            failed_rows: Default::default(),
+            after_job: Mutex::default(),
             settled,
             calls_done: Mutex::new(
                 plan.listed
@@ -649,10 +656,17 @@ impl NodeRuntime {
                 let node = index.node(c)?;
                 let ordered = wiring.reads_in_order(&index, node, t);
                 let tx = if ordered { tx.into_ordered() } else { tx };
+                let writes = index.table_of(c);
                 table_out.entry(t.clone()).or_default().push(table::Reader {
                     out: tx,
                     reads: table::Reader::reads(node, t),
                     node: c.clone(),
+                    children: writes
+                        .and_then(|w| wiring.columns.get(w).cloned())
+                        .unwrap_or_default(),
+                    sole: writes
+                        .is_none_or(|w| wiring.consumers.get(w).is_none_or(|cs| cs.is_empty())),
+                    only: None,
                 });
                 consumer_in.insert(format!("{c}<{t}"), rx);
             }
@@ -665,6 +679,9 @@ impl NodeRuntime {
                     out: tx.into_ordered(),
                     reads: table::Reads::Marked,
                     node: format!("push:{t}"),
+                    children: Vec::new(),
+                    sole: false,
+                    only: None,
                 });
                 set.spawn(blamed(
                     blame_table(&index, t),
@@ -956,6 +973,14 @@ impl NodeRuntime {
                     None => blame_table(&index, &name),
                 };
                 first_err.get_or_insert(Failure { op, error });
+            }
+        }
+        if first_err.is_none() && !ctx.failed_rows.load(std::sync::atomic::Ordering::Relaxed) {
+            let pending = std::mem::take(&mut *ctx.after_job.lock().unwrap());
+            for p in pending {
+                if let Err(e) = p.record(&ctx).await {
+                    tracing::warn!(table = %p.table, "recording coverage: {e}");
+                }
             }
         }
         // A loop is one call in `fg.calls` (design §3.10), its key the call key; a hit too.
