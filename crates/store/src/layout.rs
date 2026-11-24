@@ -17,6 +17,10 @@ pub const LANCE_FORMAT: &str = "2.2";
 /// The file at a store root that describes it (and names it: `store_id`).
 const CONTRACT_FILE: &str = "_fieldgraph.json";
 
+/// Written by a cluster coordinator, which then commits every version of the root's tables
+/// from heads it holds in memory: a process writing the root directly would make them stale.
+const COMMITTER_FILE: &str = "_coordinator.json";
+
 /// Bytes of committed blobs a disk cache keeps unless `FG_DISK_CACHE` says otherwise.
 const DISK_CACHE: u64 = 64 << 30;
 
@@ -485,6 +489,7 @@ impl Store {
 
     /// Remove every object under `rel`, and in a local dir the directory too.
     pub async fn delete_tree(&self, rel: &str) -> Result<()> {
+        self.lance().forget_heads(rel);
         if let Some(dir) = self.local_dir() {
             return match tokio::fs::remove_dir_all(dir.join(rel)).await {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Error::storage(e)),
@@ -549,6 +554,33 @@ impl Store {
             path = path.join(part);
         }
         Ok(path)
+    }
+
+    /// Record that a cluster coordinator commits this root's tables (`COMMITTER_FILE`).
+    pub async fn claim_commits(&self) -> Result<()> {
+        let path = self.prefix.clone().join(COMMITTER_FILE);
+        self.objects
+            .put(&path, b"{}".to_vec().into())
+            .await
+            .map_err(Error::storage)?;
+        Ok(())
+    }
+
+    /// Refuse a direct write of this root while a cluster coordinator commits it.
+    pub async fn check_not_claimed(&self) -> Result<()> {
+        let path = self.prefix.clone().join(COMMITTER_FILE);
+        match self.objects.get(&path).await {
+            Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(e) => Err(Error::storage(e)),
+            Ok(_) => {
+                Err(Error::Definition(format!(
+                    "a cluster coordinator commits this store: run this with \
+                     FG_CLUSTER=<its address>; if no coordinator uses the store any more, \
+                     delete {}/{COMMITTER_FILE}",
+                    self.uri
+                )))
+            }
+        }
     }
 
     async fn contract(&self) -> Result<Contract> {

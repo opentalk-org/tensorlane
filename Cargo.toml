@@ -23,6 +23,7 @@ fg = { path = "apps/fg" }
 lance = { version = "13", default-features = false, features = ["aws", "gcp"] }
 async-trait = "0.1"
 lance-index = "13"
+lance-table = "13"
 # Index remaps of compactions in table order (`fg_store::tables`); already built for Lance.
 lance-core = "13"
 roaring = "0.11"

@@ -75,9 +75,12 @@ impl Tables {
     pub(super) async fn open_latest(&self, table: &str) -> Result<Option<Dataset>> {
         let placed = self.store_of(table)?;
         let store = placed.as_deref().unwrap_or(&self.store);
-        let open = lance::dataset::builder::DatasetBuilder::from_uri(self.uri(table))
+        let mut open = lance::dataset::builder::DatasetBuilder::from_uri(self.uri(table))
             .with_session(store.lance().session())
             .with_store_params(store.object_params().await?);
+        if let Some(h) = store.lance().commit_handler() {
+            open = open.with_commit_handler(h);
+        }
         match open.load().await {
             Ok(ds) => {
                 store.lance().hold(&ds).await;

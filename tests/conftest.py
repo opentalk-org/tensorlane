@@ -240,6 +240,9 @@ def fg_cli(p, *args, **env):
     `local.<name>` in its catalog."""
     name = p.name if p._cluster is None else f"local.{p.name}"
     full = {**os.environ, "FG_PROJECT": name, "FG_STORE": p._runtime.store_uri, **env}
+    if p._cluster is not None and args[:1] == ("gc",):
+        # A cluster's coordinator commits its store: gc runs there.
+        full.update(FG_PROJECT=p.name, FG_CLUSTER=p._cluster)
     return subprocess.run([str(FG), *args], env=full, capture_output=True, text=True, check=True)
 
 

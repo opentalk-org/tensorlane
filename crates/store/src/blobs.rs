@@ -82,6 +82,9 @@ pub struct BlobStore {
     reads: Arc<tokio::sync::Semaphore>,
     /// The hash index update of the last pack, which runs after its commit.
     indexing: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    /// Blobs `exists` found: asked again (each run names its code bundle) with no lookup.
+    /// Cleared when this process removes blobs.
+    known: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 #[derive(Default)]
@@ -110,6 +113,7 @@ impl BlobStore {
             keep: Default::default(),
             reads: Arc::new(tokio::sync::Semaphore::new((READ_BYTES >> 10) as usize)),
             indexing: Default::default(),
+            known: Default::default(),
         }
     }
 
@@ -828,6 +832,7 @@ impl BlobStore {
     /// bytes of deleted blobs.
     pub async fn remove_many(&self, hashes: &[String], cleanup_before: i64) -> Result<u64> {
         let _one = self.writing.lock().await;
+        self.known.lock().unwrap().clear();
         let mut freed = 0;
         if let Some(ds) = self.open(true).await? {
             let mut ds = (*ds).clone();
@@ -889,7 +894,9 @@ impl BlobStore {
         if blake3::Hash::from_hex(hash).is_err() {
             return Ok(false);
         }
-        if self.pending.lock().await.hashes.contains(hash) {
+        if self.pending.lock().await.hashes.contains(hash)
+            || self.known.lock().unwrap().contains(hash)
+        {
             return Ok(true);
         }
         // The dataset as last opened holds every blob stored before it; only a miss reloads,
@@ -897,6 +904,7 @@ impl BlobStore {
         for fresh in [false, true] {
             let (found, ds) = self.lookup(&[hash.to_string()], fresh).await?;
             if !found.is_empty() {
+                self.known.lock().unwrap().insert(hash.to_string());
                 return Ok(true);
             }
             if ds.is_none() {

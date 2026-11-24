@@ -551,6 +551,9 @@ impl Server {
             )
             .await?,
         );
+        // Every commit of the project's tables goes through this process.
+        host.store.claim_commits().await?;
+        host.store.lance().trust_heads();
         let requested =
             match std::env::var("FG_PARTITIONS") {
                 Ok(v) => Some(v.parse().map_err(|_| {

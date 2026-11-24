@@ -1503,6 +1503,8 @@ def test_refresh_replaces_the_cache_entries_of_the_cells_it_computes(p, tmp_path
 
 
 def test_gc_keeps_only_the_newest_entries_of_a_key_computed_twice(p, tmp_path):
+    if p._cluster is not None:
+        pytest.skip("writes the store behind the coordinator, which commits a cluster's store")
     import lance
     import pyarrow.compute as pc
 

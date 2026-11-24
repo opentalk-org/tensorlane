@@ -336,9 +336,13 @@ impl Tables {
             Some(ds) => lance::dataset::CommitBuilder::new(Arc::new(ds)),
             None if creates => {
                 let params = self.create_params(table).await?;
-                lance::dataset::CommitBuilder::new(uri.as_str())
+                let b = lance::dataset::CommitBuilder::new(uri.as_str())
                     .with_store_params(params.store_params.unwrap_or_default())
-                    .with_session(params.session.expect("create_params sets a session"))
+                    .with_session(params.session.expect("create_params sets a session"));
+                match params.commit_handler {
+                    Some(h) => b.with_commit_handler(h),
+                    None => b,
+                }
             }
             None => return Err(Error::NotFound(format!("table {table}"))),
         };

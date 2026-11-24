@@ -30,6 +30,7 @@ fg-core.workspace = true
 arrow.workspace = true
 lance.workspace = true
 lance-index.workspace = true
+lance-table.workspace = true
 chrono.workspace = true
 tracing.workspace = true
 blake3.workspace = true

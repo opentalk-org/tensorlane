@@ -795,6 +795,7 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 }
                 Err(_) => {
                     let (tables, catalog) = local_project(None, None).await?;
+                    tables.store().check_not_claimed().await?;
                     let retention = fg_store::cache::retention(retention.as_deref())?;
                     let now_for = match &target {
                         Some(t) => fg_store::cache::targets(&tables, &catalog, t).await?,

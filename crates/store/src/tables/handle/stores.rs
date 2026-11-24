@@ -260,6 +260,7 @@ impl Tables {
         let mut params = write_params();
         params.session = Some(store.lance().session());
         params.store_params = Some(store.object_params().await?);
+        params.commit_handler = store.lance().commit_handler();
         Ok(params)
     }
 
