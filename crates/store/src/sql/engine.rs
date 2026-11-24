@@ -62,6 +62,9 @@ pub struct Snapshot {
     pub addressed: Option<String>,
     /// Whose rows `fg.projects` and `fg.nodes` show.
     pub scope: Scope,
+    /// Columns of tables the client defines with a declared row type: before their first
+    /// rows, they read as empty tables with these columns.
+    pub declared: HashMap<String, SchemaRef>,
 }
 
 /// The column carrying the driving relation's `_pos` through a row-local query.
@@ -252,6 +255,20 @@ impl SqlEngine {
         let defined: HashMap<String, serde_json::Value> = serde_json::from_str(defined)
             .map_err(|e| Error::Protocol(format!("recipes of a query: {e}")))?;
         let kept = self.catalog.kept().await?;
+        // `table` (no `.`): a declared row type, of an op's yields or of `t.of(T)`.
+        let (declared, defined): (Vec<_>, Vec<_>) =
+            defined.into_iter().partition(|(k, _)| !k.contains('.'));
+        let declared = declared
+            .into_iter()
+            .map(|(t, d)| {
+                let hex = d["schema"].as_str().unwrap_or_default();
+                let schema = match d["op"].as_str() {
+                    Some(op) => crate::tables::declared_schema(op, hex)?,
+                    None => crate::tables::of_schema(&t, hex)?,
+                };
+                Ok((t, Arc::new(schema)))
+            })
+            .collect::<Result<HashMap<_, _>>>()?;
         let defined = defined.into_iter().map(|(col, d)| {
             let field = |k: &str| d[k].as_str().unwrap_or_default().to_string();
             let to = kept
@@ -273,6 +290,7 @@ impl SqlEngine {
         recipes.extend(defined);
         Ok(Snapshot {
             recipes: Some(recipes),
+            declared,
             ..Snapshot::default()
         })
     }
@@ -466,6 +484,12 @@ impl SqlEngine {
                         only,
                         snapshot.caps.get(name).copied(),
                     )?,
+                    None if let Some(schema) = snapshot.declared.get(name) => {
+                        let empty =
+                            MemTable::try_new(schema.clone(), vec![vec![]]).map_err(derr)?;
+                        ctx.register_table(reference(name), Arc::new(empty))
+                            .map_err(derr)?;
+                    }
                     None if owner.catalog.table(local).await?.is_some() => {
                         let empty =
                             MemTable::try_new(Arc::new(Schema::new(system_fields())), vec![vec![]])

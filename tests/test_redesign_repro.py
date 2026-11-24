@@ -231,7 +231,6 @@ def held_segments(x: int, gate: str) -> Iterator[Seg]:
     yield Seg(f"s{x}", x)
 
 
-@xfail("L: a declared op table has no columns while its first job runs", raises=FieldgraphError)
 def test_an_op_table_has_its_columns_before_its_first_commit(p, tmp_path):
     gate = tmp_path / "gate"
     t = p.table("t", [{"id": "a", "x": 1}])
@@ -244,7 +243,6 @@ def test_an_op_table_has_its_columns_before_its_first_commit(p, tmp_path):
         ok(j.wait(60))
 
 
-@xfail("L: a declared op table defined but never run is not found", raises=FieldgraphError)
 def test_an_op_table_defined_but_never_run_has_its_columns(p):
     t = p.table("t", [{"id": "a", "x": 1}])
     p.table("segs", fg.op(segments)(t.x))

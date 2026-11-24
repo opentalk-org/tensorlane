@@ -704,6 +704,13 @@ class Project:
             for c, n in t._columns.items()
             if isinstance(n, CallNode)
         }
+        # Tables defined here with a declared row type have its columns before their first rows.
+        for t in self._all_tables():
+            if t.name is not None and t._writers is not None and len(t._writers) == 1:
+                [w] = t._writers.values()
+                if (schema := w.declared()) is not None:
+                    op = w.node.op.name if isinstance(w.node, CallNode) else None
+                    recipes[t.name] = {"schema": schema, "op": op}
         return Result(lambda: self._runtime.sql(query, payload, json.dumps(recipes) if recipes else None))
 
     def get(self, ref: Value | Column | str) -> Any:

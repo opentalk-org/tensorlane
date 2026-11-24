@@ -121,6 +121,8 @@ impl ExpandStage {
         };
         self.had_rows = !ctx.plan.new_tables.contains(&self.table)
             && ctx.tables.latest(&self.table).await?.is_some();
+        // Readers see the declared columns while the first rows are still being computed.
+        super::yields::ensure_declared(&ctx, &self.table, &self.op).await?;
         let orphans = match ctx.plan.limit {
             Some(_) => Orphans::Kept,
             None if ctx.plan.fixed.contains_key(&self.parent) => Orphans::AtStart,
@@ -173,7 +175,7 @@ impl ExpandStage {
             self.op.op_key,
             Some(self.call_args.clone()),
         );
-        super::yields::ensure_declared(&ctx, &self.table, &self.op).await
+        Ok(())
     }
 
     /// Delete the children of `parents`; returns them in full, as they were.
