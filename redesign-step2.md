@@ -265,3 +265,12 @@ falls back to a whole recompute plus the full `drop_gone`: slower, never wrong.
   inputs are complete. Duplicates: per-query `seen` as before, plus the GROUP BY check only
   for unions and arms whose `_id` is not their driving input's (`Arm::keeps_id`), and only in
   runs that wrote rows. An unchanged rerun runs no view query.
+- **Test 2 built** (cce4f762): in a follow job whose live inputs are all editable tables, the
+  inner sides are lookups and the view runs at each settle (`run_followed`) as a `catch_up`.
+  `Arm::keyed` (the driving table, read once, and tables joined on `_id` or read as `_id [NOT]
+  IN (SELECT _id FROM r)`) lets an edit re-run the arm over its `_id`s for any join kind.
+  Measured with a temporary log: 1 full computation, then 1 restricted catch-up per edit.
+- **Not built:** test 4's `_parent NOT IN (SELECT _id FROM blocklist)` is not keyed, so a
+  blocklist edit recomputes the view in full (correct, O(table)); the query counter
+  (`_sql_queries`); merging `run_sources` into `run_streaming` (no behaviour change, left for
+  the LOC pass in step 4, which rewrites both loops).
