@@ -20,7 +20,7 @@ pub use ids::{SOURCE_COLUMN, SYSTEM_COLUMNS, new_call_id, new_job_id, new_store_
 pub use logging::init_logging;
 pub use memory::{
     Budget, FLOOR_BATCHES, Holder, MEMORY_SETTINGS, MIN_BUFFERS, STORED_WINDOW, headroom,
-    machine_gpus, machine_memory, parse_limit, parse_memory, parse_size,
+    machine_gpus, machine_memory, parse_limit, parse_memory, parse_size, thread_stack,
 };
 pub use partition::{PART_SPACE, PartitionRange, partition_hash, partition_of};
 

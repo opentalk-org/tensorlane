@@ -2709,3 +2709,15 @@ def test_fg_node_check_lists_what_the_machine_lacks():
     assert all(line.startswith("missing: ") for line in lines) if ok.returncode else lines == [
         "fg node --check: nothing missing"
     ], ok
+
+
+def test_a_node_runs_with_a_large_static_tls_reserve(cluster, monkeypatch, module, counter):
+    # The Nov 13 workaround for "cannot allocate memory in static TLS block": with 4 MB of
+    # static TLS reserved in every thread's stack, the node overflowed its stacks at start.
+    cluster.node("h1", GLIBC_TUNABLES="glibc.rtld.optional_static_tls=4000000")
+    m = counted_ops(module, counter.path)
+    p = cluster.project(monkeypatch)
+    t = p.table("nums", [{"id": "0", "x": 1, "text": "w"}])
+    t["d"] = fg.op(m.double)(t.x)
+    assert p.run(t.d).wait(120).status == "succeeded"
+    assert rows(p, "SELECT d FROM nums") == [{"d": 2}]

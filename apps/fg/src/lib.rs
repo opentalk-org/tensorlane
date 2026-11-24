@@ -682,12 +682,19 @@ async fn worker(name: String, connect: String) -> Result<()> {
 }
 
 /// Run `fg` with `args` (the program name first). Restarts the process first when the
-/// memory settings are unset.
+/// memory settings, or the thread stack a static TLS reserve needs, are unset.
 pub fn main(args: Vec<std::ffi::OsString>) -> Result<()> {
-    let unset: Vec<_> = fg_core::MEMORY_SETTINGS
+    let mut unset: Vec<(String, String)> = fg_core::MEMORY_SETTINGS
         .iter()
         .filter(|(k, _)| std::env::var_os(k).is_none())
+        .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
+    // Every thread's stack, tokio's included, holds the static TLS reserve too.
+    if let Some(stack) = fg_core::thread_stack()
+        && std::env::var_os("RUST_MIN_STACK").is_none()
+    {
+        unset.push(("RUST_MIN_STACK".into(), stack.to_string()));
+    }
     if !unset.is_empty() {
         use std::os::unix::process::CommandExt;
         let mut args = std::env::args_os();
@@ -695,7 +702,7 @@ pub fn main(args: Vec<std::ffi::OsString>) -> Result<()> {
         let err = std::process::Command::new(exe)
             .arg0(args.next().unwrap_or_else(|| "fg".into()))
             .args(args)
-            .envs(unset.iter().copied().copied())
+            .envs(unset)
             .exec();
         bail!("restarting fg with its memory settings: {err}");
     }

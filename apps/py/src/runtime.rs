@@ -90,6 +90,7 @@ pub(crate) fn new_tokio() -> PyResult<Arc<tokio::runtime::Runtime>> {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("fg-runtime")
+            .thread_stack_size(fg_core::thread_stack().unwrap_or(2 << 20))
             .build()
             .map_err(|e| to_py(Error::Io(e)))?,
     ))
