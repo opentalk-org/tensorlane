@@ -10,7 +10,7 @@ use arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
 use fg_core::{Error, Result};
 
 /// System tables served from the catalog.
-pub const CATALOG_TABLES: [&str; 5] = ["jobs", "ops", "recipes", "tables", "workers"];
+pub const CATALOG_TABLES: [&str; 6] = ["jobs", "ops", "recipes", "tables", "versions", "workers"];
 
 pub(crate) fn ts() -> DataType {
     DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
@@ -195,6 +195,37 @@ pub async fn catalog_table(catalog: &Catalog, tables: &Tables, name: &str) -> Re
                     strings(rs.iter().map(|r| r.job.clone()).collect()),
                     times(rs.iter().map(|r| Some(r.defined)).collect()),
                     Arc::new(BooleanArray::from(current)),
+                ],
+            )
+            .map_err(Error::storage)
+        }
+        "versions" => {
+            // Project tables only: system tables and op caches are not read by version.
+            let vs: Vec<_> = catalog
+                .all_versions()
+                .await?
+                .into_iter()
+                .filter(|(t, ..)| !t.starts_with("fg.") && !t.starts_with("cache:"))
+                .collect();
+            let schema = Schema::new(vec![
+                Field::new("table_name", DataType::Utf8, false),
+                Field::new("version", DataType::Int64, false),
+                Field::new("job", DataType::Utf8, true),
+                Field::new("committed", ts(), true),
+                Field::new("rows", DataType::Int64, false),
+            ]);
+            RecordBatch::try_new(
+                Arc::new(schema),
+                vec![
+                    strings(vs.iter().map(|v| Some(v.0.clone())).collect()),
+                    Arc::new(arrow::array::Int64Array::from_iter_values(
+                        vs.iter().map(|v| v.1),
+                    )),
+                    strings(vs.iter().map(|v| v.2.clone()).collect()),
+                    times(vs.iter().map(|v| Some(v.3)).collect()),
+                    Arc::new(arrow::array::Int64Array::from_iter_values(
+                        vs.iter().map(|v| v.4),
+                    )),
                 ],
             )
             .map_err(Error::storage)

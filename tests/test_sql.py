@@ -1431,3 +1431,15 @@ def test_reformatting_a_views_sql_is_not_a_code_change(p):
     changed = p.run(v, v.y).wait()
     assert changed.status == "succeeded", changed._error
     assert rows(p, "SELECT _id, y FROM big ORDER BY _pos") == [{"_id": "3", "y": 6}, {"_id": "4", "y": 8}]
+
+
+def test_fg_versions_lists_each_version_with_its_job_and_reads_back_with_version_as_of(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(double)(t.x)
+    job = p.run(t.y).wait()
+    t.append([{"id": "b", "x": 2}])
+    vs = rows(p, "SELECT version, job, rows FROM fg.versions WHERE table_name = 't' ORDER BY version")
+    assert len(vs) >= 3, vs
+    assert any(v["job"] == job.id for v in vs), vs
+    assert rows(p, f"SELECT count(*) AS n FROM t FOR VERSION AS OF '{job.id}'") == [{"n": 1}]
+    assert rows(p, "SELECT count(*) AS n FROM t") == [{"n": 2}]

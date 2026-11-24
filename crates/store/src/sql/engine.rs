@@ -907,6 +907,7 @@ async fn with_row_columns(ctx: &SessionContext, name: &str, raw: &str, full: &st
                 "workers" => "name || ':' || process",
                 "projects" => "org || '.' || name",
                 "tables" => "name",
+                "versions" => "table_name || '@' || CAST(version AS VARCHAR)",
                 "edges" => "CAST(row_number() OVER () AS VARCHAR)",
                 "recipes" => {
                     "table_name || '.' || \"column\" || ':' || CAST(row_number() OVER () AS VARCHAR)"

@@ -566,6 +566,29 @@ impl Catalog {
         Ok(row.is_some())
     }
 
+    /// Every recorded table version: `(table, version, job, committed µs, rows)`.
+    pub async fn all_versions(&self) -> Result<Vec<(String, i64, Option<String>, i64, i64)>> {
+        let rows = sqlx::query(
+            "SELECT tbl, lance_version, job, time, rows FROM table_versions WHERE project = $1 \
+             ORDER BY tbl, lance_version",
+        )
+        .bind(&self.project)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(err)?;
+        rows.iter()
+            .map(|r| {
+                Ok((
+                    r.try_get(0).map_err(err)?,
+                    r.try_get(1).map_err(err)?,
+                    r.try_get(2).map_err(err)?,
+                    r.try_get(3).map_err(err)?,
+                    r.try_get(4).map_err(err)?,
+                ))
+            })
+            .collect()
+    }
+
     /// Registered commit logs: `(path, node, applied entries, rejected entries)`.
     pub async fn logs(&self) -> Result<Vec<(String, String, i64, i64)>> {
         let rows = sqlx::query(

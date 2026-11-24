@@ -376,6 +376,9 @@ class PermissionDenied(Exception):
 #              reason (why it waits or exited, e.g. "memory: needs 24 GB, 10 GB free on gpu-1")
 # fg.recipes   table_name, column, op_key, job, defined, current (the column's latest recipe,
 #              not removed by del)
+# fg.versions  table_name, version, job (that committed it; NULL for an edit outside a
+#              job), committed, rows (rows the commit wrote): every version of each table,
+#              read one with FOR VERSION AS OF '<job>'; _id is "table@version"
 # fg.tables    name, kind ("editable" | "op" | "view"), doc, op (whose yields are its rows),
 #              columns (list of {name, type, op, doc}), rows, bytes, defined_in_job (NULL for
 #              an editable table no job named yet), defined, project, org, shared
