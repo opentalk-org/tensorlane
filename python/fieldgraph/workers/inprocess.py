@@ -82,6 +82,9 @@ class _Tee(io.TextIOBase):
     def flush(self) -> None:
         self.original.flush()
 
+    def fileno(self) -> int:
+        return self.original.fileno()
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self.original, name)
 

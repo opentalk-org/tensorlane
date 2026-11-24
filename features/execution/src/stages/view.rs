@@ -439,6 +439,9 @@ impl ViewStage {
         let Some(call) = ctx.sql.catalog().last_succeeded_call(&self.name).await? else {
             return Ok(None);
         };
+        if !self.after_drop(ctx, call.started).await? {
+            return Ok(None);
+        }
         Ok(call
             .cursor
             .and_then(|c| serde_json::from_str::<Record>(&c).ok())
@@ -695,6 +698,7 @@ impl ViewStage {
         if self.store
             && !refresh
             && let Some(prev) = ctx.sql.catalog().last_succeeded_call(&self.name).await?
+            && self.after_drop(ctx, prev.started).await?
             && prev.call_key == key.to_hex()
             && ctx.tables.latest(&self.name).await?.is_some()
         {
@@ -808,7 +812,7 @@ impl ViewStage {
         if !self.store || self.reads_system {
             return Ok(None);
         }
-        let Some(call) = ctx.control.find_call(key).await? else {
+        let Some(call) = ctx.sql.catalog().call_by_key(&key.to_hex()).await? else {
             return Ok(None);
         };
         let written = call
@@ -816,11 +820,16 @@ impl ViewStage {
             .as_deref()
             .and_then(|c| serde_json::from_str::<Record>(c).ok())
             .and_then(|r| r.written);
-        let (CallStatus::Succeeded, true, Some(version)) =
-            (call.status, call.op == self.name, written)
-        else {
+        let (CallStatus::Succeeded, true, Some(version)) = (
+            CallStatus::parse(&call.status),
+            call.op == self.name,
+            written,
+        ) else {
             return Ok(None);
         };
+        if !self.after_drop(ctx, call.started).await? {
+            return Ok(None);
+        }
         let Ok(old) = ctx.tables.at(&self.name, version).await else {
             return Ok(None);
         };
@@ -1077,13 +1086,22 @@ impl ViewStage {
             return Ok(None);
         }
         let op = format!("{}:{}", self.name, s.name);
-        Ok(ctx
-            .sql
-            .catalog()
-            .last_succeeded_call(&op)
-            .await?
-            .and_then(|c| c.cursor)
+        let Some(call) = ctx.sql.catalog().last_succeeded_call(&op).await? else {
+            return Ok(None);
+        };
+        if !self.after_drop(ctx, call.started).await? {
+            return Ok(None);
+        }
+        Ok(call
+            .cursor
             .and_then(|c| serde_json::from_str::<ArmRecord>(&c).ok()))
+    }
+
+    /// Whether a call of this view started after `p.drop` last removed it: a drop starts
+    /// the name clean, so earlier calls neither hit nor seed a diff.
+    async fn after_drop(&self, ctx: &Ctx, started: i64) -> Result<bool> {
+        let dropped = ctx.sql.catalog().drops().await?.remove(&self.name);
+        Ok(dropped.is_none_or(|d| started > d))
     }
 
     async fn record_source(&self, ctx: &Ctx, s: &SourceArm, record: &ArmRecord) -> Result<()> {

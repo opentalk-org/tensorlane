@@ -245,6 +245,16 @@ def test_drop_removes_a_table_from_the_definitions_and_its_name_starts_clean(p):
     assert rows(p, "SELECT current FROM fg.ops WHERE name = 'double'") == [{"current": True}]
 
 
+def test_a_dropped_view_defined_again_computes_its_rows(p):
+    p.table("t", [{"id": f"k{i}", "x": i} for i in range(5)])
+    sql = "SELECT _id, x FROM t WHERE x >= 2"
+    assert p.run(p.view("big", sql)).wait().status == "succeeded"
+    p.drop("big")
+    j = p.run(p.view("big", sql)).wait()
+    assert j.status == "succeeded", j._error
+    assert len(rows(p, "SELECT _id FROM big")) == 3
+
+
 def test_fg_tables_lists_an_uploaded_table_before_any_job(p):
     p.table("plain", [{"id": "a", "x": 1}])
     [t] = rows(p, "SELECT name, kind, defined_in_job, rows FROM fg.tables")
@@ -612,6 +622,31 @@ def test_lookup_joins_rejoin_only_changed_ids(p):
     assert COUNT.get("n", 0) == 150, "only the rows joined to the 3 changed users recompute"
     assert progress_of(j, "named")["done"] == 150
     assert rows(p, "SELECT name FROM named WHERE _id = 'e101'") == [{"name": "renamed u1"}]
+
+
+def test_a_row_changed_in_both_joined_inputs_stays_one_row(p):
+    a = p.table("a", [{"id": f"k{i}", "x": i} for i in range(10)])
+    b = p.table("b", [{"id": f"k{i}", "y": i} for i in range(10)])
+    v = p.view("ab", "SELECT a._id, a.x, b.y FROM a JOIN b ON a._id = b._id")
+    p.run(v).wait()
+    a.update("k1", x=100)
+    b.update("k1", y=200)
+    j = p.run(v).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT x, y FROM ab WHERE _id = 'k1'") == [{"x": 100, "y": 200}]
+    assert len(rows(p, "SELECT _id FROM ab")) == 10
+
+
+def test_a_view_over_an_aggregate_subquery_recomputes_every_row(p):
+    t = p.table("t", [{"id": f"k{i}", "g": i % 2, "x": i} for i in range(10)])
+    sql = "SELECT s._id, s.x - m.top AS below FROM t s JOIN (SELECT g, max(x) AS top FROM t GROUP BY g) m ON m.g = s.g"
+    v = p.view("below_top", sql)
+    p.run(v).wait()
+    t.update("k9", x=100)
+    j = p.run(v).wait()
+    assert j.status == "succeeded", j._error
+    query = "SELECT _id, below FROM {} ORDER BY _id"
+    assert rows(p, query.format("below_top")) == rows(p, query.format(f"({sql})"))
 
 
 @pytest.mark.in_process("counts calls in this process")

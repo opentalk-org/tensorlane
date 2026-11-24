@@ -1533,7 +1533,8 @@ impl Tables {
             .iter()
             .map(|b| align_to_schema(&drop_null_columns(b), &schema))
             .collect::<Result<Vec<_>>>()?;
-        let batch = concat_batches(&schema, &aligned).map_err(Error::storage)?;
+        // Writes joined into one call replace each other as separate commits would.
+        let batch = last_per_id(&concat_batches(&schema, &aligned).map_err(Error::storage)?)?;
         let ids = batch
             .column_by_name("_id")
             .unwrap()
@@ -3959,6 +3960,22 @@ mod replace_tests {
                 .await
                 .unwrap()
                 .is_some()
+        );
+        // Writes of the same `_id` joined into one call: the last one is the row.
+        t.sync_rows("v", vec![rows(&["a", "b"], &[3, 4]), rows(&["a"], &[5])])
+            .await
+            .unwrap();
+        let ds = t.latest("v").await.unwrap().unwrap();
+        assert_eq!(ds.count_rows(None).await.unwrap(), 2);
+        let a = t
+            .scan(&ds, Some(&["x".into()]), Some("_id = 'a'"), 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            a[0].column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .values(),
+            &[5]
         );
     }
 }
