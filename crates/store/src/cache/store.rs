@@ -47,13 +47,21 @@ pub struct OpCache {
     snapshot: Option<Dataset>,
 }
 
-/// Index `cache:<op>`: its table and the latest version, the one a job planned now probes
-/// once the caller tags it with the job (GC keeps it, and the blobs its entries name, while
-/// the job is kept).
-pub async fn snapshot(tables: &Tables, op: &str) -> Result<Option<(String, u64)>> {
+/// `cache:<op>` and its latest version, the one a job planned now probes once the caller
+/// tags it with the job (GC keeps it, and the blobs its entries name, while the job is
+/// kept); its index is brought up to date in the background.
+pub async fn snapshot(tables: &Arc<Tables>, op: &str) -> Result<Option<(String, u64)>> {
     let table = format!("cache:{op}");
-    index(tables, &table).await?;
-    Ok(tables.latest_version(&table).await?.map(|v| (table, v)))
+    let version = tables.latest_version(&table).await?;
+    // Keeping the index current reads its statistics: beside the job, never on its path. The
+    // job probes the version taken here; its unindexed tail stays under the `index` bound.
+    let (t, name) = (tables.clone(), table.clone());
+    tokio::spawn(async move {
+        if let Err(e) = index(&t, &name).await {
+            tracing::warn!(table = %name, "indexing an op cache: {e}");
+        }
+    });
+    Ok(version.map(|v| (table, v)))
 }
 
 impl OpCache {

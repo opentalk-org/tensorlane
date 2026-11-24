@@ -1073,6 +1073,20 @@ impl Coordinator {
             .map(|(t, _)| t.name.clone())
             .collect();
         let declared = self.declared(&req.graph).await?;
+        let names: Vec<&String> = req
+            .graph
+            .tables
+            .iter()
+            .map(|t| &t.name)
+            .filter(|t| fg_store::sql::project_table(t).is_none())
+            .collect();
+        let heads: BTreeMap<String, u64> =
+            try_join_all(names.iter().map(|t| self.tables.latest_version(t)))
+                .await?
+                .into_iter()
+                .zip(names)
+                .filter_map(|(v, t)| Some((t.clone(), v?)))
+                .collect();
         Ok(JobPlan {
             job_id,
             new_tables,
@@ -1093,6 +1107,7 @@ impl Coordinator {
             partition: None,
             split_rows: false,
             cache_versions,
+            heads,
             partitions: self.catalog.partitions(None).await?,
             split: None,
             idle_ms: req.idle_ms,

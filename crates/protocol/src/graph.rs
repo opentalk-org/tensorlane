@@ -489,6 +489,10 @@ pub struct JobPlan {
     /// (`fg_store::cache::snapshot`): never the entries the job writes itself.
     #[serde(default)]
     pub cache_versions: BTreeMap<String, u64>,
+    /// Table → its latest version when the job was planned (the coordinator's heads): a
+    /// node opens a stored table there without listing its versions.
+    #[serde(default)]
+    pub heads: BTreeMap<String, u64>,
     /// The project's partition count when the job was planned (design §7).
     pub partitions: u32,
     /// Tables of the graph with no version when the job was planned: nothing of an earlier

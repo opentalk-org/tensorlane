@@ -133,13 +133,33 @@ impl Tables {
     /// Reached from the version held here when there is one: a fixed version needs no
     /// listing of the latest.
     pub async fn at(&self, table: &str, version: u64) -> Result<Dataset> {
-        let ds = self
-            .handle(table)
-            .await?
-            .ok_or_else(|| Error::NotFound(format!("table {table}")))?;
-        ds.checkout_version(version)
-            .await
-            .map_err(|e| Error::VersionGone(format!("{table} version {version}: {e}")))
+        let gone = |e: lance::Error| Error::VersionGone(format!("{table} version {version}: {e}"));
+        let held = self
+            .opened
+            .lock()
+            .unwrap()
+            .get(table)
+            .map(|(ds, _)| ds.clone());
+        if let Some(ds) = held {
+            return ds.checkout_version(version).await.map_err(gone);
+        }
+        // Opened at the version: no listing of the latest.
+        let placed = self.store_of(table)?;
+        let store = placed.as_deref().unwrap_or(&self.store);
+        let mut open = lance::dataset::builder::DatasetBuilder::from_uri(self.uri(table))
+            .with_session(store.lance().session())
+            .with_store_params(store.object_params().await?)
+            .with_version(version);
+        if let Some(h) = store.lance().commit_handler() {
+            open = open.with_commit_handler(h);
+        }
+        match open.load().await {
+            Ok(ds) => Ok(ds),
+            Err(lance::Error::DatasetNotFound { .. }) => {
+                Err(Error::NotFound(format!("table {table}")))
+            }
+            Err(e) => Err(gone(e)),
+        }
     }
 
     /// The version tagged with a job or call id.

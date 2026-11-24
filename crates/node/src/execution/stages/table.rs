@@ -625,7 +625,12 @@ impl TableStage {
             }
             Input::Stored => {
                 let mut outs = this.needed(&ctx, outs).await?;
-                let version = ctx.plan.fixed.get(&this.table).copied();
+                // A stored table is read as planned: at its head then, which needs no
+                // listing (loops and follow jobs read the latest of each round or edit).
+                let planned = (ctx.plan.loops.is_empty() && !ctx.plan.follow)
+                    .then(|| ctx.plan.heads.get(&this.table).copied())
+                    .flatten();
+                let version = ctx.plan.fixed.get(&this.table).copied().or(planned);
                 let ds = match version {
                     Some(0) => None,
                     Some(v) => Some(ctx.tables.at(&this.table, v).await?),

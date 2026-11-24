@@ -564,10 +564,15 @@ pub async fn prepare(
     writes: Vec<Write>,
 ) -> Result<Vec<(Write, Option<Write>)>> {
     let system = table.starts_with("cache:") || table.starts_with("fg.");
-    let stored: Option<std::collections::HashSet<String>> = tables
-        .latest(table)
-        .await?
-        .map(|ds| ds.schema().fields.iter().map(|f| f.name.clone()).collect());
+    // The stored columns, which only cells need: appends alone open nothing here.
+    let stored: Option<std::collections::HashSet<String>> =
+        match writes.iter().any(|w| matches!(w, Write::Cells(_))) {
+            true => tables
+                .latest(table)
+                .await?
+                .map(|ds| ds.schema().fields.iter().map(|f| f.name.clone()).collect()),
+            false => None,
+        };
     let mut out = Vec::new();
     // Cells the coordinator writes as rows (a column's first cells, a widened type, rows
     // this log writes too) go after the run of cells they are in: a column added before a

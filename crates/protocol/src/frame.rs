@@ -337,6 +337,7 @@ mod tests {
             partition: None,
             split_rows: false,
             cache_versions: Default::default(),
+            heads: Default::default(),
             partitions: 1024,
             new_tables: Default::default(),
             split: None,
