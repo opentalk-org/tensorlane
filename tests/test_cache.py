@@ -675,11 +675,13 @@ def test_compaction_keeps_the_coverage_of_what_it_merges(tmp_path, module):
     _ok(p.run(t.y).wait())
     # Each step commits twice (the row, its cell): compaction runs about every 32 steps
     # and merges the 1,000 covered rows with the new ones.
+    read = []
     for i in range(64):
         t.append([{"id": f"n{i}", "x": i}])
-        _ok(p.run(t.y).wait())
+        read.append(_read(p, _ok(p.run(t.y).wait()))["double"])
     wait_for(lambda: _fragments(tmp_path, "t") < 5, 60, "compaction")
-    assert _read(p, _ok(p.run(t.y).wait()))["double"] < 1000, "at most the last fragment"
+    read.append(_read(p, _ok(p.run(t.y).wait()))["double"])
+    assert max(read) <= 64, read
 
 
 def test_a_dropped_column_loses_its_coverage(tmp_path, module):

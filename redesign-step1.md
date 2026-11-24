@@ -392,6 +392,6 @@ test files, never the full suite. Cluster cases run on `benches/cluster_sim.py` 
 - **1d, deletes.** `drop_gone` is unchanged in 1d: a table with readers (views, source arms)
   still reads every fragment, so the full sweep stays right. It is limited to the reread
   fragments in 1e, with readers.
-- **1d, compaction case.** 1,000 rows plus 64 one-row append-and-run steps; the run after
-  compaction reads under 1,000 rows (the merged base fragment stays covered). The Purge case
-  reads 0 and fails without the carry.
+- **1d, compaction case.** 1,000 rows plus 64 one-row append-and-run steps (two compactions);
+  no step reads more than 64 rows. Without the carry the step after a compaction reads 1,064.
+  The Purge case reads 0 and fails without the carry too.
