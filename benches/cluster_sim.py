@@ -104,8 +104,15 @@ class Proc:
         threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self):
+        # FG_SIM_PROC_LOG: every child's output, time-stamped, in one file (with FG_SIM_FG_LOG
+        # as the children's FG_LOG, e.g. `fg_node=debug`), to see where a case waits.
+        path = os.environ.get("FG_SIM_PROC_LOG")
+        out = open(path, "a", buffering=1) if path else None
+        name = pathlib.Path(str(self.p.args[-1] if self.p.args else "")).name[:24]
         for line in self.p.stdout:
             self.lines.append(line.rstrip("\n"))
+            if out:
+                out.write(f"{time.time():.3f} {self.p.pid} {name}: {line}")
 
     def line(self, prefix, timeout=60.0):
         return self._first(lambda ln: ln.startswith(prefix), timeout, repr(prefix))
@@ -549,7 +556,7 @@ class Sim:
             "FG_PYTHON": sys.executable,
             "FG_NO_CGROUP": "1",
             "FG_COMMIT_INTERVAL_MS": "200",
-            "FG_LOG": "warn",
+            "FG_LOG": os.environ.get("FG_SIM_FG_LOG", "warn"),
         }
         self.base.update(env)
         self.s3 = self.fabric.machine("s3", "0")

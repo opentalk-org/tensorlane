@@ -255,7 +255,7 @@ def case_throughput(sim, m, fg, n, rtts):
         net1 = sim.fabric.bytes()
         nbytes = sum(net1[h] - net0.get(h, 0) for h in net1)
         emit(
-            case="throughput", rtt=rtt, rows=n, wall_s=round(wall, 3), rows_per_s=round(n / wall),
+            case="throughput", rtt=rtt, rows=n, wall_s=round(wall, 3), submit_s=round(sub, 3), rows_per_s=round(n / wall),
             op_inprocess_s=round(op_s, 4), net_bytes=nbytes, store_reqs=diff(r0, reqs(sim)), job=job_times(p, job),
         )
         if left() < 10:

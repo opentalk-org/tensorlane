@@ -577,7 +577,10 @@ pub async fn prepare(
     // this log writes too) go after the run of cells they are in: a column added before a
     // prepared write of the same version would make that write stale.
     let mut after: Vec<(Write, Option<Write>)> = Vec::new();
-    let groups = group(writes)?;
+    // Cells of other columns of the same rows go in one file: one transaction commits them
+    // (Lance replaces one set of fields per transaction).
+    let files: Files = ds.as_ref().map(column_files).unwrap_or_default();
+    let groups = join_same_rows(group(writes)?, &files)?;
     // Each write is prepared on the same version: all at once.
     let prepared = futures::future::try_join_all(groups.iter().map(|w| async {
         Ok::<_, Error>(match w {
@@ -616,6 +619,133 @@ pub async fn prepare(
     }
     out.append(&mut after);
     Ok(out)
+}
+
+/// Per fragment of `ds`, the column sets of its data files.
+fn column_files(ds: &lance::Dataset) -> Files {
+    ds.manifest()
+        .fragments
+        .iter()
+        .map(|f| {
+            let sets = f
+                .files
+                .iter()
+                .map(|d| {
+                    d.fields
+                        .iter()
+                        .filter_map(|id| ds.schema().field_by_id(*id).map(|f| f.name.clone()))
+                        .collect()
+                })
+                .collect();
+            (f.id, sets)
+        })
+        .collect()
+}
+
+type Files = std::collections::HashMap<u64, Vec<std::collections::BTreeSet<String>>>;
+
+/// Cells writes of the same rows in the same order (equal `_id` and row addresses) whose
+/// columns together are, in each fragment they touch, all held or all new (`files`), joined
+/// side by side: one file, one transaction. Other writes as they are.
+fn join_same_rows(writes: Vec<Write>, files: &Files) -> Result<Vec<Write>> {
+    use std::collections::BTreeSet;
+    let is_row = |n: &str| n == "_id" || n == crate::tables::ROWADDR_COLUMN;
+    let cols = |b: &RecordBatch| -> BTreeSet<String> {
+        b.schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .filter(|n| !is_row(n))
+            .collect()
+    };
+    let rows_of = |b: &RecordBatch| {
+        ["_id", crate::tables::ROWADDR_COLUMN].map(|c| b.column_by_name(c).cloned())
+    };
+    // Whether Lance takes a file of `all` in every fragment `b` touches.
+    let fits = |b: &RecordBatch, all: &BTreeSet<String>| -> bool {
+        let Some(addr) = b.column_by_name(crate::tables::ROWADDR_COLUMN) else {
+            return false;
+        };
+        let Some(addr) = addr.as_any().downcast_ref::<arrow::array::UInt64Array>() else {
+            return false;
+        };
+        let frags: BTreeSet<u64> = addr.iter().flatten().map(|a| a >> 32).collect();
+        frags.iter().all(|f| {
+            // Lance replaces fields a fragment holds (wherever they are) or adds a file
+            // for fields it lacks, not a mix of both.
+            files.get(f).is_some_and(|sets| {
+                let held: BTreeSet<&String> = sets.iter().flatten().collect();
+                all.iter().all(|c| held.contains(c)) || all.iter().all(|c| !held.contains(c))
+            })
+        })
+    };
+    // Each output: the writes it holds (one, or cells of one rows joined).
+    let mut out: Vec<Vec<Write>> = Vec::with_capacity(writes.len());
+    for w in writes {
+        let found = match &w {
+            Write::Cells(b) if b.column_by_name("_id").is_some() => {
+                let (c, key) = (cols(b), rows_of(b));
+                out.iter().position(|o| match &o[..] {
+                    [Write::Cells(f), ..] if rows_of(f) == key => {
+                        let mut have: BTreeSet<String> = BTreeSet::new();
+                        for x in o {
+                            if let Write::Cells(x) = x {
+                                have.extend(cols(x));
+                            }
+                        }
+                        have.is_disjoint(&c) && {
+                            have.extend(c.iter().cloned());
+                            fits(f, &have)
+                        }
+                    }
+                    _ => false,
+                })
+            }
+            _ => None,
+        };
+        match found {
+            Some(i) => out[i].push(w),
+            None => out.push(vec![w]),
+        }
+    }
+    let mut joined = Vec::with_capacity(out.len());
+    for o in out {
+        let mut all: BTreeSet<String> = BTreeSet::new();
+        for x in &o {
+            if let Write::Cells(x) = x {
+                all.extend(cols(x));
+            }
+        }
+        let whole = matches!(&o[..], [Write::Cells(_), _, ..]);
+        if !whole {
+            joined.extend(o);
+            continue;
+        }
+        let mut it = o.into_iter();
+        let Some(Write::Cells(first)) = it.next() else {
+            unreachable!("joined cells")
+        };
+        let mut fields: Vec<arrow::datatypes::FieldRef> =
+            first.schema().fields().iter().cloned().collect();
+        let mut columns = first.columns().to_vec();
+        for w in it {
+            let Write::Cells(b) = w else {
+                unreachable!("joined cells")
+            };
+            for (f, c) in b.schema().fields().iter().zip(b.columns()) {
+                if !is_row(f.name()) {
+                    fields.push(f.clone());
+                    columns.push(c.clone());
+                }
+            }
+        }
+        let schema =
+            arrow::datatypes::Schema::new(fields).with_metadata(first.schema().metadata().clone());
+        joined.push(Write::Cells(
+            RecordBatch::try_new(std::sync::Arc::new(schema), columns).map_err(Error::storage)?,
+        ));
+    }
+    Ok(joined)
 }
 
 /// Whether cells name a column the table does not store yet.
