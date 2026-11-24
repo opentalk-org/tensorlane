@@ -55,7 +55,7 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 
 - `crates/core/` (`fg-core`) - The foundation: ids (`_id`, `_pos`), BLAKE3 hashing, error types, config, logging. No feature logic
 - `crates/deps/` (`fg-deps`) - Every third-party crate of `[workspace.dependencies]` but pyo3, re-exported. No feature logic
-- `crates/deps-dylib/` (`fg-deps-dylib`) - `fg-deps` as one Rust dylib that debug builds link (outside the workspace members, see "Worktrees and shared caches"); `rpath.rs`, the build script of `fg` and `fg-py`
+- `crates/deps-dylib/` (`fg-deps-dylib`) - `fg-deps` as one Rust dylib that debug builds link (outside the workspace members, see "One checkout and shared caches"); `rpath.rs`, the build script of `fg` and `fg-py`
 - `crates/protocol/` (`fg-protocol`) - FGP message types and framing (`Batch`, `Result`, `Yield`, `Return`, …), shared by every process and by non-Rust workers
 - `crates/store/` (`fg-store`) - Lance datasets and the object store (S3, R2, GCS, local dir for test mode); blob packs in `blobs.lance` and the disk cache
 - `crates/catalog/` (`fg-catalog`) - Coordinator metadata: schema and migrations for Postgres, and SQLite locally
@@ -273,33 +273,18 @@ uv run --project python ruff check . && uv run --project python ruff format --ch
   minutes. They are skipped by default; `pytest -m sim tests` runs them.
 - The speech example's tests: `cd examples/speech && python -m unittest discover -s tests`.
 
-## Worktrees and shared caches
+## One checkout and shared caches
 
-Parallel work happens in git worktrees. They share every cache that is safe to share and
-nothing that is not.
-
-```sh
-git worktree add .claude/worktrees/<name> -b claude/<name>
-```
+**Never use git worktrees.** All work happens in the repository's one checkout, on `main` or
+on a `claude/` branch in it. Never run `git worktree add`, and never start an agent in a
+worktree (`isolation: "worktree"`): a worktree is a second copy of the code that drifts from
+`main` (a benchmark ran for days on a worktree's uncommitted code), costs tens of GB of
+`target/`, and is deleted from under the sessions that use it.
 
 - **Cargo downloads** (`~/.cargo/registry`, `~/.cargo/git`) are shared by default. Do not
-  set `CARGO_HOME` per worktree.
-- **Compiled dependencies** are shared by seeding `target/` (below). Builds run rustc
-  without sccache (`rustc-wrapper = ""` in `.cargo/config.toml`; leave `RUSTC_WRAPPER`
-  unset): a shared sccache server hung every build, and the seed carries more than it would.
-- **Never share `target/`** (no common `CARGO_TARGET_DIR`). Cargo locks the build
-  directory, so worktrees building in parallel would wait on each other, and switching
-  branches would rebuild.
-- **Seed a new worktree's `target/` with hard links to a built one** before its first build:
-  `cp -al <built worktree>/target <new>/target && find <new>/target -name '.cargo-*lock'
-  -delete && rm -rf <new>/target/debug/incremental <new>/target/debug/.fingerprint/fg[-_]*`
-  (1–2 s, no extra disk). Without the last part, cargo trusts the seed's newer timestamps and
-  keeps old builds of workspace crates whose sources the worktree already changed. The lock files
-  and incremental state must not stay linked: a lock is held per file, so linked locks make
-  every worktree wait on every other's build. The new worktree then compiles only
-  the workspace crates and relinks `libfg_deps_dylib.so` into a new file, leaving the
-  linked one alone (about 63 s for all targets); an empty `target/` compiles all ~680
-  dependency crates again (about 14 min).
+  set `CARGO_HOME`.
+- **Builds run rustc without sccache** (`rustc-wrapper = ""` in `.cargo/config.toml`; leave
+  `RUSTC_WRAPPER` unset): a shared sccache server hung every build.
 - **`mold` links** (`.cargo/config.toml`); dependencies build without debug info, and the
   `lance*` crates as in a release build (`Cargo.toml`, `[profile.dev.package.lance*]`).
 - **Debug builds link the third-party crates as one dylib.** With `debug_assertions` on,
@@ -311,12 +296,10 @@ git worktree add .claude/worktrees/<name> -b claude/<name>
   `crates/deps-dylib/rpath.rs` sets. Release builds link statically. A new third-party
   crate goes into `[workspace.dependencies]` and `crates/deps`: `fg-deps` then pins its
   features in every build, so `-p <crate>`, `--workspace` and maturin share one dylib.
-- **Python packages** come from the uv cache (`~/.cache/uv`), shared by default. uv
-  hard-links from it, so each worktree's `.venv` costs almost no disk. Each worktree has
-  its own `.venv` (it holds that worktree's build of `fieldgraph._native`); never share
-  one.
-- **Worker environments** of a local node are keyed by the hash of their `uv.lock`, so
-  all worktrees on a machine share them safely. Keep the default env cache.
+- **Python packages** come from the uv cache (`~/.cache/uv`), shared by default; the
+  checkout's `.venv` holds its build of `fieldgraph._native`.
+- **Worker environments** of a local node are keyed by the hash of their `uv.lock`. Keep
+  the default env cache.
 - **Models and datasets** use the default Hugging Face cache (`HF_HOME`), shared.
 - **Test stores** are temporary directories, never inside the repo and never shared.
 
