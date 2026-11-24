@@ -8,6 +8,7 @@ import json
 import os
 import pathlib
 import re
+import subprocess
 import time
 import uuid
 from collections.abc import Iterable, Iterator
@@ -560,6 +561,26 @@ def test_a_table_without_columns_says_why(p):
     why = "table empty has no columns: op nothing has no rows committed and declares no row type"
     with pytest.raises(Exception, match=why):
         rows(p, "SELECT w FROM empty")
+
+
+def held_trainer(gate: str):
+    wait_for(lambda: pathlib.Path(gate).exists(), 60, "the gate file")
+    yield Metric(0, 1.0)
+
+
+def test_a_declared_table_read_before_its_first_job_creates_it_says_so(p, tmp_path):
+    gate = tmp_path / "gate"
+    run = fg.op(held_trainer)(gate=str(gate))
+    metrics = p.table("metrics", run.of(Metric))
+    j = p.run(run, metrics)
+    try:
+        wait_for(lambda: j.status == "running", 30, "the job to start")
+        with pytest.raises(subprocess.CalledProcessError) as e:
+            fg_cli(p, "sql", "SELECT step FROM metrics")
+        assert "op held_trainer declares its row type, but its first job has not created" in e.value.stderr
+    finally:
+        gate.touch()
+        assert j.wait(60).status == "succeeded"
 
 
 NATIVE = {

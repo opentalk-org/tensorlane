@@ -122,8 +122,9 @@ fn op_of(graph: &GraphSpec, node: &str) -> Option<OpRef> {
     }
 }
 
-/// The op whose yields fill `table` in the latest job defining it (through `t.of(T)` too).
-pub async fn yielding_op(catalog: &Catalog, table: &str) -> Result<Option<String>> {
+/// The op whose yields fill `table` in the latest job defining it (through `t.of(T)` too),
+/// and whether that op or `t.of(T)` declares the row type.
+pub async fn yielding_op(catalog: &Catalog, table: &str) -> Result<Option<(String, bool)>> {
     let mut found = None;
     for (_, graph) in catalog.job_graphs().await? {
         let graph: GraphSpec =
@@ -135,6 +136,7 @@ pub async fn yielding_op(catalog: &Catalog, table: &str) -> Result<Option<String
             continue;
         }
         found = None;
+        let mut declared = false;
         let mut name = table.to_string();
         while let Some(node) = graph.table(&name).and_then(|t| match &t.source {
             TableSource::Node { node } => Some(node),
@@ -146,9 +148,13 @@ pub async fn yielding_op(catalog: &Catalog, table: &str) -> Result<Option<String
             _ => None,
         }) {
             match graph.node(node).map(|n| &n.kind) {
-                Some(NodeKind::Of { table, .. }) => name.clone_from(table),
+                Some(NodeKind::Of { table, schema, .. }) => {
+                    declared |= schema.is_some();
+                    name.clone_from(table);
+                }
                 Some(NodeKind::Call { op, .. }) => {
-                    found = Some(op.clone());
+                    let yields = graph.op(op).is_some_and(|o| o.yield_schema.is_some());
+                    found = Some((op.clone(), declared || yields));
                     break;
                 }
                 _ => break,

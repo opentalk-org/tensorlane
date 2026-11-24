@@ -157,7 +157,10 @@ async fn no_columns(
     };
     let missing = format!("No field named {}", field.quoted_flat_name());
     Error::Sql(match crate::system::yielding_op(catalog, local).await {
-        Ok(Some(op)) => format!(
+        Ok(Some((op, true))) => format!(
+            "table {name} has no columns yet: op {op} declares its row type, but its first job has not created the table ({missing})"
+        ),
+        Ok(Some((op, false))) => format!(
             "table {name} has no columns: op {op} has no rows committed and declares no row type ({missing})"
         ),
         _ => format!("table {name} has no columns: it has no rows yet ({missing})"),
