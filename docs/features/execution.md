@@ -1,6 +1,6 @@
 # Execution internals
 
-How the node runtime (`features/execution`) runs a `JobPlan`. The rules it implements are in
+How the node runtime (`crates/node/src/execution`) runs a `JobPlan`. The rules it implements are in
 [design.md](../design.md) section 7; this page maps them onto the code.
 
 ## A job is stages joined by edges

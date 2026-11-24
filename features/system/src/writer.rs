@@ -98,7 +98,7 @@ struct Buffers {
 }
 
 /// Buffers system records and appends them to their Lance tables on `flush`: at each commit
-/// of outputs, and every commit interval while records wait (`fg_execution`'s run).
+/// of outputs, and every commit interval while records wait (`fg_node::execution`'s run).
 pub struct SystemWriter {
     tables: Arc<Tables>,
     /// On a cluster: records go into the node's commit log.

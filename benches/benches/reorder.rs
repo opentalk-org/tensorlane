@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, BinaryArray, RecordBatch, StringArray};
 use fg_benches::{RUNS, header, peak_rss_mb, report_rate, time};
-use fg_execution::{Msg, ReorderBuffer};
+use fg_node::execution::{Msg, ReorderBuffer};
 
 const BATCH_ROWS: u64 = 1024;
 const BOUND: usize = 64 << 20;

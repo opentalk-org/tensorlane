@@ -349,7 +349,7 @@ impl Catalog {
     }
 
     /// The Lance version (and its timestamp) at which every row of `table` held current cells
-    /// of the listed columns signed `sig` (see `fg_execution` table stage, design §7).
+    /// of the listed columns signed `sig` (see `fg_node::execution` table stage, design §7).
     pub async fn current_cells(&self, table: &str, sig: &str) -> Result<Option<(u64, i64)>> {
         let row = sqlx::query(
             "SELECT lance_version, stamp FROM current_cells WHERE project = $1 AND tbl = $2 AND sig = $3",

@@ -10,7 +10,7 @@ use arrow::datatypes::SchemaRef;
 use datafusion::execution::SendableRecordBatchStream;
 use fg_coordinator::{JobOutcome, ProjectHost};
 use fg_core::{Config, Error};
-use fg_execution::{ActorCall, ActorMsg, NodeRuntime, Reply};
+use fg_node::execution::{ActorCall, ActorMsg, NodeRuntime, Reply};
 use fg_protocol::RunRequest;
 use futures::StreamExt;
 use futures::future::BoxFuture;

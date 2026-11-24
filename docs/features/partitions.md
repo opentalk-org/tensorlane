@@ -5,7 +5,7 @@ runs as partition leases across node runtimes, the per-machine commit logs node 
 write instead of committing to Lance, and how the coordinator fences stale lease holders.
 The code is in `features/partitions` (writes and the log format), `crates/core`
 (`partition_hash`, `PartitionRange`), `crates/coordinator/src/server.rs` (leases, fencing) and
-`crates/coordinator/src/host.rs` (building logs into Lance), and `features/workers` (the node
+`crates/coordinator/src/host.rs` (building logs into Lance), and `crates/node` (the node
 side).
 
 ## Partitions
@@ -79,7 +79,7 @@ side).
 ## Commit logs
 
 - On a cluster, a node runtime's commit sinks hand each write to the node's commit log of
-  the project at once instead of writing Lance (`CommitLog` in `fg-execution`). The log is
+  the project at once instead of writing Lance (`CommitLog` in `fg-node`). The log is
   written on ticks `FG_COMMIT_INTERVAL_MS` apart, at a phase taken from the node's name (so
   nodes started together do not build logs at the same moment), or at 64 MB, in one PUT,
   or within 20 ms when a sink flushes (a stage ends, a reader needs the rows).

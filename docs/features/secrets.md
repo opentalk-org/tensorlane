@@ -1,7 +1,7 @@
 # Secrets
 
 How `fg.secret("NAME")` values are stored and resolved (design §3.2). The code is
-`crates/coordinator` and `python/fieldgraph/workers`.
+`crates/coordinator/src/secrets.rs` and `python/fieldgraph/workers`.
 
 - **Resolution.** The worker resolves a secret when it calls the op: the environment
   variable `NAME` of the worker process first, then the value stored with `fg secret set NAME`
@@ -11,7 +11,7 @@ How `fg.secret("NAME")` values are stored and resolved (design §3.2). The code 
   without the node's `FG_*` variables (its token, catalog and settings), the memory
   settings it sets for itself (`fg_core::MEMORY_SETTINGS`) and its cloud credentials,
   plus the variables the node sets for it (`start_process` in
-  `features/workers/src/node.rs`). The credentials left out are
+  `crates/node/src/node.rs`). The credentials left out are
   `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_SECURITY_TOKEN`,
   `AWS_PROFILE`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_CONTAINER_CREDENTIALS_FULL_URI`,
   `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, `GOOGLE_APPLICATION_CREDENTIALS` and every

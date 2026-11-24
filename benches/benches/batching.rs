@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arrow::array::{ArrayRef, Int64Array, RecordBatch};
-use fg_batching::{Batcher, Dispatch, Outcome, Policy};
 use fg_benches::{RUNS, header, report_rate, time};
+use fg_node::batching::{Batcher, Dispatch, Outcome, Policy};
 use futures::FutureExt;
 
 struct Done;

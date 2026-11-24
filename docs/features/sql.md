@@ -1,6 +1,6 @@
 # SQL internals
 
-How `features/sql` and the view stage (`features/execution/src/stages/view.rs`) implement
+How `features/sql` and the view stage (`crates/node/src/execution/stages/view.rs`) implement
 SQL over Fieldgraph tables ([design.md](../design.md) section 3.7). The API is `p.view`,
 `p.sql` and `fg sql`; this page covers what they do underneath and the settings outside the
 API.

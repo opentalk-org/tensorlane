@@ -1,5 +1,5 @@
 # The namespace every Fieldgraph object lives in; `fg node --runtime k3s` creates its
-# worker pods here (features/workers/src/node.rs).
+# worker pods here (crates/node/src/node.rs).
 apiVersion: v1
 kind: Namespace
 metadata:

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arrow::array::RecordBatch;
 use fg_core::{Error, Result};
-use fg_execution::{
+use fg_node::execution::{
     LogLine, RowError, RowsRequest, RowsResponse, SourceCall, StreamCall, StreamChunk, StreamFeed,
     StreamRequest, WorkerPool, YieldChunk,
 };

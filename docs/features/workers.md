@@ -4,8 +4,8 @@ This page covers how `fg server`, `fg node` and worker processes run on a cluste
 settings each process reads, how workers are placed, started and restarted, how a batch
 reaches a worker, and what the deployment modes do. The semantics are in
 [design.md](../design.md) §3.8, §6 and §7; this page describes the implementation in
-`crates/coordinator` (the coordinator server), `features/workers` (the node runtime) and
-`crates/protocol` (FGP transports).
+`crates/coordinator` (the coordinator server), `crates/node` (the node runtime) and
+`crates/protocol/src/transport` (FGP transports).
 
 ## Processes
 
@@ -219,7 +219,7 @@ the image's Python; a worker refuses code pickled by value by another version.
 - Workers in a uv env append the node's `fieldgraph` and its runtime dependencies to
   `sys.path`, after the env's own packages.
 - `env="docker://<image>@sha256:<digest>"` runs that image in `docker` and `k3s` mode. In
-  `process` mode (`features/workers/src/image.rs`):
+  `process` mode (`crates/node/src/image.rs`):
   - The node pulls the image from its registry by digest, without a Docker daemon (an
     anonymous token from the registry's `WWW-Authenticate` service), checks every blob
     against its digest, and unpacks the layers with their whiteouts into
@@ -327,7 +327,7 @@ the image's Python; a worker refuses code pickled by value by another version.
 
 ## Workers in other languages
 
-A worker is any process speaking FGP; `features/workers/examples/rust_worker.rs` is one in
+A worker is any process speaking FGP; `crates/node/examples/rust_worker.rs` is one in
 Rust serving the per-row op `double`.
 - The client defines the op by its signature: a Python function of the same name (its
   body runs only as described below), in a `p.worker(...)` the process joins.

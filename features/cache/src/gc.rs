@@ -40,7 +40,7 @@ use crate::store::{CACHE_KEY, ENTRY_COLUMN, ENTRY_ROW, ENTRY_TABLE};
 /// Memory the anti-join of cache keys may use before it spills to disk.
 const GC_MEMORY: usize = 256 << 20;
 const DELETE_CHUNK: usize = 8192;
-/// The index of a 1→N op's child in its entries (`fg_execution`'s `INDEX`).
+/// The index of a 1→N op's child in its entries (`fg_node::execution`'s `INDEX`).
 const CHILD_INDEX: &str = "__fg_index";
 
 /// What one GC run removed.

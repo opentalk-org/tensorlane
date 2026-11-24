@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, BinaryArray, RecordBatch, StringArray};
 use fg_benches::{RUNS, header, peak_rss_mb, report_rate, time};
-use fg_execution::{EdgeKind, Msg, edge};
+use fg_node::execution::{EdgeKind, Msg, edge};
 
 const BATCH_ROWS: u64 = 1024;
 /// The node budget the edge draws on: 64 MB, so the lagging reader's edge spills.

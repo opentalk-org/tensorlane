@@ -496,7 +496,7 @@ class InProcessWorker:
                 errors = setup
             elif node.op._batch is not None:
                 consts, fn = setup
-                # The node runtime packed this request as one batch (features/batching).
+                # The node runtime packed this request as one batch (crates/node/src/batching.rs).
                 kwargs = _batch_kwargs(consts, cols, n)
                 try:
                     out = list(self._timed(node, lambda: self._call(fn, kwargs, seeds[0] if n else None)))

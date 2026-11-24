@@ -1502,7 +1502,7 @@ def test_sim_a_cut_off_or_stopped_machine_is_fenced(sim, module, counter, fault)
 @pytest.mark.sim
 def test_sim_blobs_come_from_the_peer_then_from_the_store_when_it_is_cut_off(sim, module, counter):
     m = sim_ops(module, counter.path)
-    s = sim(2, FG_LOG="fg_workers=info")
+    s = sim(2, FG_LOG="fg_node=info")
     p = s.project()
     t = p.table("nums", [{"id": str(i), "x": i} for i in range(6)])
     make, size = fg.op(m.make), fg.op(m.size)

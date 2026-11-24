@@ -12,7 +12,7 @@ use std::time::Duration;
 use arrow::array::{RecordBatch, RecordBatchReader};
 use arrow::datatypes::SchemaRef;
 use fg_core::Error;
-use fg_execution::{Reply, reply_from_wire};
+use fg_node::execution::{Reply, reply_from_wire};
 use fg_protocol::transport::tls::client_config;
 use fg_protocol::transport::{Address, Peer, Replies, dial};
 use fg_protocol::{Frame, Message, Resources};

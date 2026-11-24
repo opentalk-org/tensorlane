@@ -1,6 +1,6 @@
 # The node runtime `fg node --runtime k3s` as a DaemonSet: one per machine (design §7). It
 # starts each worker as a pod pinned to its own machine through the API server, with the
-# same host paths mounted (features/workers/src/launch.rs, `k3s_pod`):
+# same host paths mounted (crates/node/src/launch.rs, `k3s_pod`):
 # - /var/cache/fg: the machine's uv cache and envs (`FG_CACHE_ROOT`), shared by every
 #   worker pod of the machine;
 # - /var/lib/fg/node: the node socket and disk cache (`FG_NODE_DIR`).

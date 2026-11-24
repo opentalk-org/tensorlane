@@ -2500,12 +2500,12 @@ dependencies = [
  "fg-catalog",
  "fg-coordinator",
  "fg-core",
+ "fg-node",
  "fg-protocol",
  "fg-sql",
  "fg-store",
  "fg-tables",
  "fg-ui",
- "fg-workers",
  "futures",
  "mimalloc",
  "serde_json",
@@ -2527,26 +2527,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "fg-batching"
-version = "0.4.22"
-dependencies = [
- "arrow",
- "fg-core",
- "fg-protocol",
- "futures",
- "tokio",
-]
-
-[[package]]
 name = "fg-benches"
 version = "0.4.22"
 dependencies = [
  "arrow",
- "fg-batching",
  "fg-cache",
  "fg-catalog",
  "fg-core",
- "fg-execution",
+ "fg-node",
  "fg-protocol",
  "fg-sql",
  "fg-store",
@@ -2692,33 +2680,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fg-execution"
-version = "0.4.22"
-dependencies = [
- "arrow",
- "arrow-ipc",
- "datafusion",
- "fg-batching",
- "fg-cache",
- "fg-core",
- "fg-graph",
- "fg-partitions",
- "fg-protocol",
- "fg-sql",
- "fg-store",
- "fg-system",
- "fg-tables",
- "fg-testing",
- "futures",
- "lance",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "fg-graph"
 version = "0.4.22"
 dependencies = [
@@ -2730,6 +2691,41 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "fg-node"
+version = "0.4.22"
+dependencies = [
+ "arrow",
+ "arrow-array",
+ "arrow-ipc",
+ "arrow-schema",
+ "blake3",
+ "datafusion",
+ "fg-auth",
+ "fg-cache",
+ "fg-catalog",
+ "fg-core",
+ "fg-graph",
+ "fg-partitions",
+ "fg-protocol",
+ "fg-sql",
+ "fg-store",
+ "fg-system",
+ "fg-tables",
+ "fg-testing",
+ "futures",
+ "lance",
+ "reqwest 0.13.5",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]
@@ -2783,7 +2779,7 @@ dependencies = [
  "fg-catalog",
  "fg-coordinator",
  "fg-core",
- "fg-execution",
+ "fg-node",
  "fg-protocol",
  "fg-sql",
  "fg-tables",
@@ -2907,37 +2903,6 @@ dependencies = [
  "futures",
  "serde_json",
  "tokio",
-]
-
-[[package]]
-name = "fg-workers"
-version = "0.4.22"
-dependencies = [
- "arrow",
- "arrow-array",
- "arrow-schema",
- "blake3",
- "fg-auth",
- "fg-cache",
- "fg-catalog",
- "fg-core",
- "fg-execution",
- "fg-partitions",
- "fg-protocol",
- "fg-sql",
- "fg-store",
- "fg-system",
- "fg-tables",
- "futures",
- "reqwest 0.13.5",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "tracing",
 ]
 
 [[package]]

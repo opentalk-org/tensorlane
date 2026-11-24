@@ -1,8 +1,8 @@
 # Batching
 
 How the node runtime packs the rows of a 1→1 op with `batch=fg.Batch(...)` into worker
-calls (design §7). The code is `features/batching` (the queue) and
-`features/execution/src/stages/misses.rs` (how a table stage uses it).
+calls (design §7). The code is `crates/node/src/batching.rs` (the queue) and
+`crates/node/src/execution/stages/misses.rs` (how a table stage uses it).
 
 - **One queue per op and arguments.** Table stages of a job that call the same op with the
   same plain arguments and the same input types share one queue, so rows of several tables

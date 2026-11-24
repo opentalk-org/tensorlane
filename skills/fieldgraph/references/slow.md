@@ -63,7 +63,7 @@ Each rule below cost a benchmark run when it was missed:
   and blobs stay on the machines that read them: a second pass fetched 0 of 2,956 files
   from R2, against all 2,956 again without it. The setting is kept with the table. A
   view over the table does not inherit it: set it on the view the job reads too.
-- **Count fetches before calling a run warm.** With `FG_LOG=fg_workers=info`, a node logs
+- **Count fetches before calling a run warm.** With `FG_LOG=fg_node=info`, a node logs
   `blob from the object store` for each blob it fetches. Host network counters include
   every other process on the machine (105 MB/s on a shared host with no run going).
 - **Compare numbers from the same job.** Time the function inside the op with `print`;

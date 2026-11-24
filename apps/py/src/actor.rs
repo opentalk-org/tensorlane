@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use arrow::array::RecordBatch;
 use fg_core::{Error, Key, Result};
-use fg_execution::{Outcome, Reply, UNANSWERED};
+use fg_node::execution::{Outcome, Reply, UNANSWERED};
 use futures::future::BoxFuture;
 use pyo3::prelude::*;
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
@@ -326,7 +326,7 @@ impl ActorLink {
         hash: String,
     ) -> PyResult<ActorReply> {
         let args = crate::arrow_ffi::batch_from_py(py, args)?;
-        let args = Arc::new(fg_execution::ipc_bytes(&args).map_err(to_py)?);
+        let args = Arc::new(fg_node::execution::ipc_bytes(&args).map_err(to_py)?);
         let hash = Key::from_hex(&hash)
             .ok_or_else(|| to_py(Error::Protocol(format!("bad call hash {hash:?}"))))?;
         let bytes = args.len();

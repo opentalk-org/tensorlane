@@ -18,15 +18,13 @@ fg-testing = { path = "crates/testing" }
 fg-tables = { path = "features/tables" }
 fg-graph = { path = "crates/graph" }
 fg-cache = { path = "features/cache" }
-fg-execution = { path = "features/execution" }
 fg-sql = { path = "features/sql" }
 fg-system = { path = "features/system" }
-fg-batching = { path = "features/batching" }
-fg-workers = { path = "features/workers" }
 fg-auth = { path = "features/auth" }
 fg-partitions = { path = "features/partitions" }
 fg-ui = { path = "features/ui" }
 fg-coordinator = { path = "crates/coordinator" }
+fg-node = { path = "crates/node" }
 fg = { path = "apps/fg" }
 
 lance = { version = "13", default-features = false, features = ["aws", "gcp"] }

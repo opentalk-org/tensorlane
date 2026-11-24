@@ -590,7 +590,7 @@ async fn node(
     };
     let policy = policy.map(|p| fg_auth::Policy::load(&p)).transpose()?;
     let connect = connect.context("fg node needs --connect fg://host:port")?;
-    let mode = fg_workers::Mode::parse(runtime.as_deref().unwrap_or("process"))?;
+    let mode = fg_node::Mode::parse(runtime.as_deref().unwrap_or("process"))?;
     let host = env_or(
         "FG_HOST_ID",
         fg_protocol::transport::tls::hostname().unwrap_or_default(),
@@ -606,8 +606,8 @@ async fn node(
         commit_interval: std::time::Duration::from_millis(commit_ms),
         ..fg_core::Config::default()
     };
-    fg_workers::NodeHost::run(
-        fg_workers::NodeOptions {
+    fg_node::NodeHost::run(
+        fg_node::NodeOptions {
             coordinator: fg_protocol::transport::Address::parse(&connect)?,
             mode,
             run_dir: PathBuf::from(env_or(
@@ -620,7 +620,7 @@ async fn node(
             host,
             labels,
             listen: env_or("FG_NODE_LISTEN", "0.0.0.0:0"),
-            cache_root: fg_workers::cache_root(),
+            cache_root: fg_node::cache_root(),
             python: PathBuf::from(env_or("FG_PYTHON", "python3")),
             ca_pem: cluster_ca()?,
             token: std::env::var("FG_TOKEN").ok(),

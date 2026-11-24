@@ -1582,17 +1582,17 @@ def test_continuous_dedup_resumes_from_its_last_yield_after_a_node_kill(
 
 
 RUST_WORKER = FG.parent / "examples" / "rust_worker"
-RUST_SOURCE = pathlib.Path(__file__).resolve().parents[1] / "features/workers/examples/rust_worker.rs"
+RUST_SOURCE = pathlib.Path(__file__).resolve().parents[1] / "crates/node/examples/rust_worker.rs"
 
 
 def double(x: int) -> int:
-    """Served by the Rust worker (features/workers/examples/rust_worker.rs)."""
+    """Served by the Rust worker (crates/node/examples/rust_worker.rs)."""
     raise NotImplementedError("runs on the Rust worker")
 
 
 def build_rust_worker():
     subprocess.run(
-        ["cargo", "build", "-p", "fg-workers", "--example", "rust_worker"],
+        ["cargo", "build", "-p", "fg-node", "--example", "rust_worker"],
         check=True,
         cwd=RUST_SOURCE.parents[3],
     )
@@ -2044,7 +2044,7 @@ def test_a_second_job_over_disk_cached_outputs_reads_no_data_from_the_store(
     proxy = StoreProxy(os.environ["AWS_ENDPOINT_URL"])
     c = Cluster(tmp_path, store="s3://fgblobs/root")
     try:
-        node = c.node("a", ["a"], AWS_ENDPOINT_URL=proxy.url, FG_LOG="fg_workers=info")
+        node = c.node("a", ["a"], AWS_ENDPOINT_URL=proxy.url, FG_LOG="fg_node=info")
         m = module(DISK_CACHE_OPS)
         p = c.project(monkeypatch)
         t = p.table("clips", [{"id": str(i), "x": i} for i in range(n)], disk_cache=True)
@@ -2321,8 +2321,8 @@ def test_a_node_fetches_a_blob_from_the_peer_that_announced_it(
 ):
     c = Cluster(tmp_path, store="s3://fgblobs/root")
     try:
-        a = c.node("a", ["a"], FG_LOG="fg_workers=info")
-        b = c.node("b", ["b"], FG_LOG="fg_workers=info")
+        a = c.node("a", ["a"], FG_LOG="fg_node=info")
+        b = c.node("b", ["b"], FG_LOG="fg_node=info")
         m = module(
             f"""
             import json, os, pathlib, tempfile
@@ -2372,7 +2372,7 @@ def test_a_node_fetches_a_blob_from_the_peer_that_announced_it(
         # Node a is gone (a fresh machine takes its label) and node b's copies are evicted:
         # b reads them from the store.
         a.kill()
-        c.node("c", ["a"], FG_LOG="fg_workers=info")
+        c.node("c", ["a"], FG_LOG="fg_node=info")
         for h in hashes:
             for f in pathlib.Path(tmp_path).glob(f"node-b-*/**/{h}"):
                 f.unlink()
