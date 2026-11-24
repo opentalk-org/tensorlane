@@ -3,7 +3,10 @@
 //! sorts it by cost, and packs batches of at most `max_items` rows and `max_cost` cost,
 //! waiting at most `max_wait` for a batch to fill. A batch that runs out of memory or fails
 //! in every row is split in half and both halves are sent again, so a bad row fails alone
-//! after about log2 n calls; a single row is final.
+//! after about log2 n calls; a single row is final. Until the op has returned a value, failed
+//! batches split at most log2(max_items) + 1 times in all: enough for one bad row to fail
+//! alone, while an op that fails on every row (a model that does not load) costs about
+//! 2 log2 n calls, not 2n - 1.
 //! Batching only decides placement: it never touches keys or values.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -136,6 +139,10 @@ struct Queue<O> {
     /// and grown back by one per `GROW_AFTER` batches that fit.
     limit: usize,
     fitted: usize,
+    /// Some batch of this queue returned values.
+    ran: bool,
+    /// Failed batches split before any batch returned values.
+    blind: usize,
 }
 
 impl<O: Outcome> Queue<O> {
@@ -150,6 +157,8 @@ impl<O: Outcome> Queue<O> {
             resent: HashSet::new(),
             limit: policy.inflight.max(1),
             fitted: 0,
+            ran: false,
+            blind: 0,
             policy,
         }
     }
@@ -280,7 +289,19 @@ impl<O: Outcome> Queue<O> {
                 self.fitted = 0;
             }
         }
-        if fit != Fit::Ran && chunk.len() > 1 {
+        let split = match fit {
+            Fit::Ran => {
+                self.ran = true;
+                false
+            }
+            Fit::OutOfMemory => true,
+            Fit::Failed if self.ran => true,
+            Fit::Failed => {
+                self.blind += 1;
+                self.blind <= self.policy.max_items.max(1).ilog2() as usize + 1
+            }
+        };
+        if split && chunk.len() > 1 {
             self.resent.extend(chunk.iter().copied());
             let mut first = chunk;
             let second = first.split_off(first.len() / 2);
@@ -505,6 +526,28 @@ mod tests {
         let waited = start.elapsed();
         assert!(waited >= Duration::from_millis(20), "{waited:?}");
         assert!(waited < Duration::from_millis(500), "{waited:?}");
+    }
+
+    #[tokio::test]
+    async fn an_op_failing_on_every_row_stops_splitting() {
+        struct Bad;
+        impl Outcome for Bad {
+            fn fit(&self, _rows: usize) -> Fit {
+                Fit::Failed
+            }
+        }
+        let calls = Arc::new(Mutex::new(0usize));
+        let c = calls.clone();
+        let d: Dispatch<Bad> = Arc::new(move |_b: RecordBatch| {
+            *c.lock().unwrap() += 1;
+            Box::pin(async move { Ok(Bad) })
+        });
+        let b = Batcher::spawn(policy(64, None), d);
+        let rows_in: Vec<i64> = (0..64).collect();
+        let parts = b.submit(rows(&rows_in), vec![0.0; 64]).await.unwrap();
+        assert_eq!(parts.iter().map(|p| p.rows.len()).sum::<usize>(), 64);
+        // log2(64) + 1 = 7 splits at most: 1 + 2 * 7 calls.
+        assert!(*calls.lock().unwrap() <= 15, "{}", calls.lock().unwrap());
     }
 
     #[tokio::test]
