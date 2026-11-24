@@ -248,24 +248,10 @@ impl Tables {
         table: &str,
         batch: &RecordBatch,
     ) -> Result<Option<Prepared>> {
-        self.prepare_upsert_on(table, batch, None).await
-    }
-
-    /// [`Tables::prepare_upsert`] on version `on` (`None`: the latest).
-    pub async fn prepare_upsert_on(
-        &self,
-        table: &str,
-        batch: &RecordBatch,
-        on: Option<u64>,
-    ) -> Result<Option<Prepared>> {
         let batch =
             crate::tables::order::sort_by_pos(dedupe_rows(table, &drop_null_columns(batch))?)?;
         let rows = batch.num_rows() as u64;
-        let ds = match on {
-            Some(v) => Some(self.at(table, v).await?),
-            None => self.latest(table).await?,
-        };
-        let Some(ds) = ds else {
+        let Some(ds) = self.latest(table).await? else {
             let params = WriteParams {
                 mode: WriteMode::Create,
                 ..self.create_params(table).await?
@@ -282,16 +268,7 @@ impl Tables {
                 cells: None,
             }));
         };
-        // The rows' file is written beside the search for their `_id`s: rows that are all
-        // new (an append's usual case) are that file as it is. Else it is written again,
-        // with the cells the old rows carry, and the first file is never committed.
-        let (existing, first) = futures::try_join!(
-            existing_rows(&ds, &batch),
-            self.prepare_append_at(table, ds.clone(), std::slice::from_ref(&batch)),
-        )?;
-        if existing.is_empty() {
-            return Ok(first);
-        }
+        let existing = existing_rows(&ds, &batch).await?;
         check_duplicates(table, &batch, &existing)?;
         let absent = absent_columns(&ds, [batch.schema()]);
         let batch = carry_cells(&ds, batch, &existing, &absent).await?;
@@ -301,6 +278,9 @@ impl Tables {
         else {
             return Ok(None);
         };
+        if existing.is_empty() {
+            return Ok(Some(append));
+        }
         let lance::dataset::transaction::Operation::Append { fragments } = append.tx.operation
         else {
             return Err(Error::Storage(

@@ -1579,9 +1579,8 @@ impl fg_store::tables::EditCommitter for ProjectHost {
         &'a self,
         table: &'a str,
         n: u64,
-    ) -> futures::future::BoxFuture<'a, Result<(u64, Option<u64>)>> {
-        // In one process the edit writes on the dataset this process already holds.
-        Box::pin(async move { Ok((ProjectHost::reserve(self, table, n).await?, None)) })
+    ) -> futures::future::BoxFuture<'a, Result<u64>> {
+        Box::pin(ProjectHost::reserve(self, table, n))
     }
 
     fn commit(

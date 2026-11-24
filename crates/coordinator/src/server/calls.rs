@@ -21,15 +21,7 @@ impl Server {
             "edit_reserve" => {
                 let host = self.project(project()?).await?;
                 let n = args["n"].as_u64().unwrap_or(0);
-                let table = arg_str(args, "table")?;
-                let start = host.reserve(table, n).await?;
-                // The head it commits on, its manifest and the manifest file's size: the
-                // node writes the edit on it with no request for it.
-                let t = &host.tables;
-                let head = t.latest_version(table).await?.and_then(|v| {
-                    Some((v, t.held_manifest(table, v)?, t.manifest_size(table, v)?))
-                });
-                Ok(json!({"start": start, "head": head}))
+                Ok(json!(host.reserve(arg_str(args, "table")?, n).await?))
             }
             "edit_commit" => {
                 let host = self.project(project()?).await?;
