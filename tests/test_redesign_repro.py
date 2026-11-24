@@ -41,7 +41,6 @@ def xfail(reason, raises=AssertionError):
 # ── B. op keys ──────────────────────────────────────────────────────────────────
 
 
-@xfail("B: op key follows the client's packages, not the worker env's (keys.py:128, project.py:896)")
 def test_the_op_key_follows_the_worker_env_not_the_client(p, tmp_path, monkeypatch, module):
     import numpy
 
@@ -76,7 +75,6 @@ def _package(root, name):
     )
 
 
-@xfail("B: a repo move re-keys ops: default-argument labels carry the module name (keys.py:358)")
 def test_the_same_code_under_a_moved_package_keeps_its_key(tmp_path, monkeypatch):
     _package(tmp_path, "old_benchmark")
     _package(tmp_path, "tts_bench_moved")

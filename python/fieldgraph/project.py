@@ -18,7 +18,8 @@ import pyarrow as pa
 
 from fieldgraph import _native
 from fieldgraph import streaming as _actors
-from fieldgraph.cache.keys import blake3_hex, git_state, lock_versions, reached
+from fieldgraph.cache import keys as _keys
+from fieldgraph.cache.keys import blake3_hex, git_state, reached
 from fieldgraph.graph import ops as _ops
 from fieldgraph.graph.ops import Op
 from fieldgraph.graph.refs import CallNode, Column, OfNode, Table, Value, ViewNode, Writer, _capture
@@ -421,6 +422,7 @@ class Project:
         names = []
         for o in ops:
             if isinstance(o, Op):
+                o._env = env
                 names.append(o.name)
             elif isinstance(o, str):
                 names.append(o)
@@ -438,6 +440,24 @@ class Project:
             "count": count,
             "hosts": [hosts] if isinstance(hosts, str) else list(hosts),
         }
+
+    def _op_envs(self) -> dict[str, str | None]:
+        """The env of the worker serving each op a worker lists (the narrowest listing)."""
+        graphs = _graph_ops()
+        best: dict[str, tuple[int, str, str | None]] = {}
+        for w in self._workers.values():
+            for o in w["ops"]:
+                inner = graphs.get(o, {o})
+                for name in inner:
+                    prev = best.get(name)
+                    if prev is not None and prev[0] == len(inner) and prev[2] != w["env"]:
+                        raise ValueError(
+                            f"op {name!r} is served by workers {prev[1]!r} and {w['name']!r}, "
+                            "whose envs differ: its key follows one env"
+                        )
+                    if prev is None or (len(inner), w["name"]) < prev[:2]:
+                        best[name] = (len(inner), w["name"], w["env"])
+        return {name: env for name, (_, _, env) in best.items()}
 
     def _worker_specs(self, ops: set[str]) -> list[dict[str, Any]]:
         """Worker definitions, each listing only the ops of this run. A graph listed in
@@ -516,8 +536,19 @@ class Project:
         idle_ms: int | None = None,
     ) -> str:
         """The JSON run request of a job over `targets`."""
+        envs = self._op_envs()
         b = Builder(self)
         target_specs = b.targets(targets)
+        changed = [o for o in b.ops.values() if o._env != envs.get(o.name)]
+        if changed:
+            # Keys follow the env of each op's worker: build again with them.
+            for o in changed:
+                o._env = envs.get(o.name)
+            for t in b.named:
+                object.__setattr__(t, "_name", None)
+                object.__setattr__(t, "_anonymous", False)
+            b = Builder(self)
+            target_specs = b.targets(targets)
         spec = b.spec()
         for t in b.table_objs.values():
             if t.name and t.name.startswith("_") and t not in self._anonymous:
@@ -527,7 +558,6 @@ class Project:
                 if o not in _ops._registry and o not in _graph_names():
                     raise ValueError(f"p.worker({w['name']!r}) names unknown op {o!r}")
         for w in spec["workers"]:
-            _check_env(w, b.ops)
             if self._cluster is not None:
                 continue  # node runtimes record the processes they start
             self._runtime.register_worker(
@@ -556,6 +586,7 @@ class Project:
             "bundle": self._bundles.hash(self._runtime, root),
             "client_host": socket.gethostname(),
             "idle_ms": idle_ms,
+            "keys_v2": not _keys.LEGACY_ONLY,
         }
         request["code"] = _bundle.code_ref(self._runtime, b.node_objs, root)
         return json.dumps(request)
@@ -621,8 +652,14 @@ class Project:
                 f"{table.name}.{column}: its op takes init Values, which a stored recipe does not rebuild; "
                 f"declare the column in the script (its code: job {job})"
             )
-        now = reached(site.op._fn, site.op.name)
-        if (now.code_hash, now.packages) != (site.op._code_hash, site.op._packages):
+        now, then = reached(site.op._fn, site.op.name), site.op._reached
+        # A job of an earlier release stored no code hash under today's labels.
+        same = (
+            now.code_hash == then.code_hash
+            if then.code_hash
+            else now.legacy_code_hash == then.legacy_code_hash
+        )
+        if not same or now.packages != then.packages:
             # A step whose code is behind, as the coordinator reports one (design 3.4).
             found = self.sql("SELECT rows FROM fg.tables WHERE name = ?", [table.name]).to_pylist()
             n = (found[0]["rows"] if found else None) or 0
@@ -631,6 +668,7 @@ class Project:
                 f"(up to {n} row{'' if n == 1 else 's'}); define the column in the "
                 "script to run the code as it is now"
             )
+        site.op._reached, site.op._code_hash = now, now.code_hash
         kwargs = dict(site.consts)
         for a in node["args"]:
             if a["arg"] != "const":
@@ -884,33 +922,3 @@ def _encode_rows(rows: list[dict[str, Any]], put_blob: Any) -> pa.RecordBatch:
         ids.append(str(r["id"]))
     first = {"_id": pa.array(ids, pa.string())}
     return codec.encode_records(rows, put_blob, first)
-
-
-def _check_env(worker: dict[str, Any], ops: Mapping[str, Op]) -> None:
-    """Every op a worker serves must find the packages its key names in the worker's env."""
-    env = worker["env"]
-    if env is None or env.startswith("docker://"):
-        return
-    lock = _bundle.project_root() / env / "uv.lock"
-    if not lock.is_file():
-        raise ValueError(f"p.worker({worker['name']!r}): env {env!r} has no uv.lock")
-    locked = lock_versions(str(lock))
-    for name in worker["ops"]:
-        for pkg, version in ops[name]._packages.items():
-            have = locked.get(_norm(pkg), _MISSING)
-            if have is _MISSING:
-                raise ValueError(
-                    f"op {name!r} imports {pkg}, which env {env!r} of worker {worker['name']!r} does not have"
-                )
-            if version and have and version != have:
-                raise ValueError(
-                    f"op {name!r} was keyed with {pkg} {version}, but env {env!r} of worker "
-                    f"{worker['name']!r} locks {pkg} {have}"
-                )
-
-
-_MISSING = object()
-
-
-def _norm(package: str) -> str:
-    return package.lower().replace("_", "-")

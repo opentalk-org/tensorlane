@@ -980,23 +980,20 @@ def test_a_fused_op_needs_its_packages_in_the_env(p, tmp_path):
         p.run(t.y)
 
 
-def test_an_env_locking_a_git_package_at_the_keyed_commit_fits(tmp_path, monkeypatch):
-    from fieldgraph.project import _check_env
-
+def test_an_env_locking_a_git_package_keys_the_op_with_that_commit(tmp_path, monkeypatch):
     op = fg.op(git_package(tmp_path, monkeypatch, "a" * 40).double)
     env = tmp_path / "env"
     env.mkdir()
-
-    def worker_locking(commit):
+    keys = []
+    for commit in ("a" * 40, "b" * 40):
         (env / "uv.lock").write_text(
             'version = 1\n\n[[package]]\nname = "fggitlib"\nversion = "0.1.0"\n'
             'source = { git = "https://example.com/fggitlib.git?rev=main#' + commit + '" }\n'
         )
-        return {"name": "w", "env": str(env), "ops": [op.name]}
-
-    _check_env(worker_locking("a" * 40), {op.name: op})
-    with pytest.raises(ValueError, match="b{40}"):
-        _check_env(worker_locking("b" * 40), {op.name: op})
+        op._env = str(env)
+        assert op._packages["fggitlib"] == f"0.1.0+git.{commit}"
+        keys.append(op._op_key)
+    assert keys[0] != keys[1]
 
 
 def prints_secret(x: int, token: str) -> int:

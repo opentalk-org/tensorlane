@@ -328,6 +328,113 @@ def path_of(name: str) -> str:
     assert a._op_key == b._op_key
 
 
+ENV_OPS = """
+import numpy as np
+
+def a(x: float) -> float:
+    return float(np.float64(x))
+
+def b(x: float) -> float:
+    return x + 1
+"""
+
+
+def _worker_env(root, numpy):
+    env = root / "envs" / "w"
+    env.mkdir(parents=True, exist_ok=True)
+    (env / "uv.lock").write_text(f'version = 1\n\n[[package]]\nname = "numpy"\nversion = "{numpy}"\n')
+
+
+def test_a_package_bump_in_a_worker_env_recomputes_only_the_ops_importing_it(tmp_path, monkeypatch, module):
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "client"\nversion = "0"\n')
+    monkeypatch.chdir(tmp_path)
+    m = module(ENV_OPS)
+    p = fg.project("envs", store=str(tmp_path / "store"))
+
+    def run(numpy):
+        _worker_env(tmp_path, numpy)
+        t = p.table("t", [{"id": str(i), "x": float(i)} for i in range(5)])
+        a, b = fg.op(m.a), fg.op(m.b)
+        t["a"], t["b"] = a(t.x), b(t.x)
+        p.worker("w", ops=[a, b], env="envs/w")
+        job = p.run(t.a, t.b).wait()
+        assert job.status == "succeeded", job._error
+        return progress(job)
+
+    run("1.0")
+    pr = run("1.0.1")
+    assert pr["a"]["done"] == 5, "the numpy its worker runs changed"
+    assert pr["b"]["done"] == 0 and pr["b"]["cached"] == 5, "it imports nothing"
+
+
+def test_a_new_image_digest_rekeys_only_the_ops_reaching_packages(module):
+    m = module(ENV_OPS)
+    a, b = fg.op(m.a), fg.op(m.b)
+    keys = []
+    for digest in ("1" * 64, "2" * 64):
+        a._env = b._env = f"docker://img@sha256:{digest}"
+        assert a._packages == {"numpy": f"image:{digest}"}
+        keys.append((a._op_key, b._op_key))
+    assert keys[0][0] != keys[1][0]
+    assert keys[0][1] == keys[1][1], "system libraries stay out of keys"
+
+
+MOVED = """
+import dataclasses
+from functools import cache
+
+from {pkg}.util import scale
+
+RATE = 16000
+
+
+@dataclasses.dataclass
+class Config:
+    gain: int = 2
+
+
+DEFAULT = Config()
+
+
+@cache
+def table():
+    return [1, 2, 3]
+
+
+def score(x: int, rate=RATE, *, cfg=DEFAULT, fn=lambda v: v + 1) -> int:
+    from {pkg}.util import offset
+
+    return scale(x) * cfg.gain + offset() + fn(0) + len(table()) + rate // 16000
+"""
+
+
+def _moved_package(root, pkg):
+    (root / pkg).mkdir()
+    (root / pkg / "__init__.py").write_text("")
+    (root / pkg / "util.py").write_text("def scale(x):\n    return x * 10\n\n\ndef offset():\n    return 3\n")
+    (root / pkg / "ops.py").write_text(MOVED.format(pkg=pkg))
+
+
+def test_the_same_package_under_a_new_name_computes_nothing(tmp_path, monkeypatch):
+    """A repo moves its package (tts-benchmark): defaults, keyword defaults, a dataclass
+    constant, a `functools.cache` helper, a lambda and imports of its own modules keep their keys."""
+    import importlib
+
+    monkeypatch.syspath_prepend(str(tmp_path))
+    p = fg.project("moved", store=str(tmp_path / "store"))
+    out = []
+    for pkg in ("old_bench", "new_bench"):
+        _moved_package(tmp_path, pkg)
+        ops = importlib.import_module(f"{pkg}.ops")
+        t = p.table("t", [{"id": str(i), "x": i} for i in range(4)])
+        t["s"] = fg.op(ops.score, name="score")(t.x)
+        job = p.run(t.s).wait()
+        assert job.status == "succeeded", job._error
+        out.append(progress(job)["score"])
+    assert out[0]["done"] == 4
+    assert out[1]["done"] == 0 and out[1]["cached"] == 4
+
+
 def test_packages_enter_the_key(module):
     m = module("""
 import pyarrow

@@ -931,8 +931,13 @@ Limits are in section 10.
     set by `load()`) is keyed by its module-level assignment only. Values that change
     results at run time are arguments.
   - **Packages.** Names from installed packages (`torch`, `nemo`, `transformers`) record
-    the package; its version comes from the env's `uv.lock` and stands for the package's
-    code. A package from git keeps its version across commits, so its commit (the
+    the package; its version comes from the env of the op's worker and stands for the
+    package's code: the env's `uv.lock` (`env=None`: the client's), or, for a `docker://`
+    env, the image digest for every package the op reaches (an op reaching none keeps its
+    key across images). A package the env's lock lacks is a planning error. Code is
+    labelled by qualified name, never by module path, and the module of a
+    `from <project module> import` is left out (its names are followed), so a moved
+    package keeps its keys. A package from git keeps its version across commits, so its commit (the
     lockfile's `source`, else the installed `direct_url.json`) is part of it. A package function or class the op reaches directly (an op over
     `mylib.score`) also records its qualified name, so two functions of one package never
     share a key. Unrelated packages, system

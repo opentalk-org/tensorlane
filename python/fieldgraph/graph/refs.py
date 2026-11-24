@@ -35,8 +35,8 @@ class CallNode(Node):
         args: list[tuple[str, Any]],
         consts: dict[str, Any],
         row_table: Table | None,
-        key_base: str,
-        key_rest: str | None = None,
+        hashes: dict[str, str],
+        fixed_base: str | None = None,
     ):
         super().__init__("call")
         self.op = op
@@ -44,10 +44,43 @@ class CallNode(Node):
         self.args = args
         self.consts = consts
         self.row_table = row_table
-        self.key_base = key_base
-        # What key_base hashes after the op key: a run that keeps an op's earlier code
-        # (keep=) keys its cells with that code's key instead.
-        self.key_rest = key_rest
+        # The plain arguments' hashes in the client's env.
+        self.hashes = hashes
+        self.fixed_base = fixed_base
+
+    # Keys are computed when read: the op's env (its worker's) may be set after the call.
+    @property
+    def key_rest(self) -> str | None:
+        """What key_base hashes after the op key: a run that keeps an op's earlier code
+        (keep=) keys its cells with that code's key instead."""
+        return None if self.fixed_base is not None else self.op._key_rest(self, _legacy_only())
+
+    @property
+    def key_base(self) -> str:
+        if self.fixed_base is not None:
+            return self.fixed_base
+        from fieldgraph.cache.keys import blake3_hex
+
+        return blake3_hex(f"call|{self.op._op_key}|{self.key_rest}".encode())
+
+    @property
+    def legacy_key_rest(self) -> str | None:
+        return None if self.fixed_base is not None else self.op._key_rest(self, True)
+
+    @property
+    def legacy_key_base(self) -> str:
+        """The key base the walker of earlier releases gave (redesign-step1.md 1.4)."""
+        if self.fixed_base is not None:
+            return self.fixed_base
+        from fieldgraph.cache.keys import blake3_hex
+
+        return blake3_hex(f"call|{self.op._legacy_op_key}|{self.legacy_key_rest}".encode())
+
+
+def _legacy_only() -> bool:
+    from fieldgraph.cache import keys
+
+    return keys.LEGACY_ONLY
 
 
 class ViewNode(Node):
@@ -155,6 +188,10 @@ class Value:
     def __fg_identity__(self) -> str:
         return f"value:{getattr(self._node, 'key_base', self._node.id)}:{'.'.join(self._fields)}"
 
+    def __fg_legacy_identity__(self) -> str:
+        base = getattr(self._node, "legacy_key_base", None) or getattr(self._node, "key_base", self._node.id)
+        return f"value:{base}:{'.'.join(self._fields)}"
+
     def __repr__(self) -> str:
         return f"Value({self._node.id}{''.join('.' + f for f in self._fields)})"
 
@@ -176,6 +213,8 @@ class Table:
     ):
         object.__setattr__(self, "_project", project)
         object.__setattr__(self, "_name", name)
+        # Its name was given by a run, from its call site (`anonymous_name`).
+        object.__setattr__(self, "_anonymous", False)
         object.__setattr__(self, "_node", node)
         object.__setattr__(self, "_editable", editable)
         object.__setattr__(self, "_existing", existing)

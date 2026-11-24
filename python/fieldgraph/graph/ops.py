@@ -15,7 +15,8 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
 from fieldgraph import _native
-from fieldgraph.cache.keys import blake3_hex, reached, value_hash
+from fieldgraph.cache import keys as _keys
+from fieldgraph.cache.keys import _keyed_by_mode, blake3_hex, env_packages, reached, value_hash
 from fieldgraph.graph.refs import CallNode, Column, GraphNode, Table, Value, capture
 from fieldgraph.tables import codec
 
@@ -207,23 +208,16 @@ class Op:
         self._hints = hints
 
         r = reached(fn, self.name)
+        self._reached = r
         self._code_hash = r.code_hash
-        self._packages = r.packages
         self._reaches = r.reaches
         self._draws = r.draws
-        init_hash = value_hash(self._init)
-        shape_bits = json.dumps(
-            {
-                "key": key,
-                "stream": sorted(self._streams),
-                "generator": self._is_generator,
-                "class": self._is_class,
-                "resume": resume,
-                "init": init_hash,
-            },
-            sort_keys=True,
-        )
-        self._op_key = blake3_hex(f"{self._code_hash}|{sorted(self._packages.items())}|{shape_bits}".encode())
+        # The env of the worker serving it (`p.worker(env=)`; None: the client's): its
+        # package versions enter the key (rule 2).
+        self._env: str | None = None
+        self._init_hashes: dict[tuple[str | None, bool], str] = {}
+        init_hash = self._init_hash(False)
+        shape_bits = self._shape_bits(init_hash)
         # The same definition in another project takes Values of that project's data: the
         # clash check compares definitions with init Values as placeholders.
         defined = {k: "<value>" if k in self._init_values else v for k, v in self._init.items()}
@@ -236,6 +230,94 @@ class Op:
 
     def __repr__(self) -> str:
         return f"Op({self.name})"
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        if "_reached" not in state:
+            # Pickled by an earlier release (a stored job's code): its key used the legacy labels.
+            from fieldgraph.cache.keys import Reached
+
+            packages = state.pop("_packages")
+            state.pop("_op_key", None)
+            state["_reached"] = Reached(
+                code_hash="",
+                names=sorted(packages),
+                packages=packages,
+                reaches=state.get("_reaches", []),
+                draws=state.get("_draws", False),
+                legacy_code_hash=state["_code_hash"],
+            )
+            state.setdefault("_env", None)
+            state.setdefault("_init_hashes", {})
+        self.__dict__.update(state)
+
+    def _init_hash(self, legacy: bool) -> str:
+        at = (self._env, legacy)
+        if self._init_values or at not in self._init_hashes:
+            h = value_hash(self._init, env=self._env, legacy=legacy)
+            if self._init_values:
+                return h
+            self._init_hashes[at] = h
+        return self._init_hashes[at]
+
+    def _shape_bits(self, init_hash: str) -> str:
+        return json.dumps(
+            {
+                "key": self._key,
+                "stream": sorted(self._streams),
+                "generator": self._is_generator,
+                "class": self._is_class,
+                "resume": self._resume,
+                "init": init_hash,
+            },
+            sort_keys=True,
+        )
+
+    @property
+    def _packages(self) -> dict[str, str]:
+        """The versions its key names: of the packages it imports, in its worker's env."""
+        if _keys.LEGACY_ONLY:
+            return self._reached.packages
+        return env_packages(self.name, self._reached.names, self._env, self._reached.packages)
+
+    @property
+    def _op_key(self) -> str:
+        if _keys.LEGACY_ONLY:
+            return self._legacy_op_key
+        packages = sorted(self._packages.items())
+        return blake3_hex(f"{self._code_hash}|{packages}|{self._shape_bits(self._init_hash(False))}".encode())
+
+    @property
+    def _legacy_op_key(self) -> str:
+        """The key the walker of earlier releases gave (redesign-step1.md 1.4)."""
+        r = self._reached
+        bits = self._shape_bits(self._init_hash(True))
+        return blake3_hex(f"{r.legacy_code_hash}|{sorted(r.packages.items())}|{bits}".encode())
+
+    def _key_rest(self, node: CallNode, legacy: bool) -> str:
+        """What a call's key base hashes after the op key: its plain arguments, the kinds of
+        its other arguments, and the tables a call reading whole tables reads."""
+        hashes = node.hashes
+        if legacy or self._env is not None:
+            hashes = {
+                k: value_hash(v, env=self._env, legacy=legacy) if _keyed_by_mode(v) else hashes[k]
+                for k, v in node.consts.items()
+            }
+        return (
+            "|".join(f"{k}={h}" for k, h in sorted(hashes.items()))
+            + "|"
+            + "|".join(f"{name}:{_arg_kind(v, legacy)}" for name, v in node.args)
+            + "|"
+            # A call reading whole tables is a call site of those tables (by name, not
+            # version: it continues over a grown input). Per-row ops stay table-free, so a
+            # cell computed through a view of a slice is a hit for the full table.
+            + (
+                "|".join(
+                    f"{name}@{_site(v, legacy)}" for name, v in node.args if isinstance(v, Column | Table)
+                )
+                if node.shape in ("stream", "reduce")
+                else ""
+            )
+        )
 
     def _annotation(self, param: str) -> str | None:
         """`module:qualname` of the resume parameter's annotated type (`X | None` gives X)."""
@@ -261,6 +343,7 @@ class Op:
         return {
             "name": self.name,
             "op_key": self._op_key,
+            "legacy_op_key": None if _keys.LEGACY_ONLY else self._legacy_op_key,
             "code_hash": self._code_hash,
             "packages": self._packages,
             "reaches": self._reaches,
@@ -362,22 +445,7 @@ class Op:
                 hashes[k] = value_hash(v)
             except TypeError as e:
                 raise TypeError(f"op {self.name!r}: argument {k!r}: {e}") from None
-        key_rest = (
-            "|".join(f"{k}={h}" for k, h in sorted(hashes.items()))
-            + "|"
-            + "|".join(f"{name}:{_arg_kind(v)}" for name, v in arg_specs)
-            + "|"
-            # A call reading whole tables is a call site of those tables (by name, not
-            # version: it continues over a grown input). Per-row ops stay table-free, so a
-            # cell computed through a view of a slice is a hit for the full table.
-            + (
-                "|".join(f"{name}@{_site(v)}" for name, v in arg_specs if isinstance(v, Column | Table))
-                if shape in ("stream", "reduce")
-                else ""
-            )
-        )
-        key_base = blake3_hex(f"call|{self._op_key}|{key_rest}".encode())
-        node = CallNode(self, shape, arg_specs, consts, row_table, key_base, key_rest)
+        node = CallNode(self, shape, arg_specs, consts, row_table, hashes)
         if shape in ("row", "row_stream"):
             col = Column(row_table, f"~{node.id}", node)
             row_table._hidden[node.id] = node
@@ -388,24 +456,26 @@ class Op:
         return Table(project, node=node)
 
 
-def _site(v: Column | Table) -> str:
+def _site(v: Column | Table, legacy: bool) -> str:
     """Which table an argument reads: its name, or the name a run gives an unnamed output
     (from its call site), whether or not a run has named it yet."""
     from fieldgraph.graph.spec import anonymous_name
 
     t = v._table if isinstance(v, Column) else v
-    where = t.name or anonymous_name(t._node)
+    where = t.name if t.name and not (legacy and t._anonymous) else anonymous_name(t._node, legacy)
     return f"{where}.{v._name}" if isinstance(v, Column) else where
 
 
-def _arg_kind(v: Any) -> str:
+def _arg_kind(v: Any, legacy: bool) -> str:
     if isinstance(v, Column):
         return "col:" + ".".join(v._fields)
     if isinstance(v, Table):
         return "rows"
     # A Value names its producing call site, so two calls taking different Values never
     # share a key base (`.result` and committed Values are found by it).
-    base = getattr(v._node, "key_base", "")
+    base = getattr(v._node, "legacy_key_base" if legacy else "key_base", None)
+    if base is None:
+        base = getattr(v._node, "key_base", "")
     return f"value:{base}:{'.'.join(v._fields)}"
 
 

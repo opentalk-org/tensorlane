@@ -118,7 +118,7 @@ class Actor:
         # The log's identity: calls of every version of the op share it, so a changed op
         # finds the log it rewinds (its call key holds the op key).
         key_base = blake3_hex(f"actor|{self._name}".encode())
-        node = CallNode(self._op, "actor", [], {}, None, key_base)
+        node = CallNode(self._op, "actor", [], {}, None, {}, fixed_base=key_base)
         log = Table(self._project, name=self._name, node=node)
         return self._project._run_request([log], name=self._name, idle_ms=self._idle)
 

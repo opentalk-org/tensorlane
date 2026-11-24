@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from fieldgraph.cache.keys import value_hash
 from fieldgraph.graph.ops import Op
 from fieldgraph.graph.refs import (
     CallNode,
@@ -24,12 +23,15 @@ if TYPE_CHECKING:
     from fieldgraph.project import Project
 
 
-def anonymous_name(node: Node) -> str:
-    """Stable name of an unnamed table: the same call site gives the same table every run."""
+def anonymous_name(node: Node, legacy: bool = False) -> str:
+    """Stable name of an unnamed table: the same call site gives the same table every run.
+    `legacy`: the name under the key of earlier releases."""
     if isinstance(node, CallNode):
-        return f"_t_{node.op.name}_{node.key_base[:12]}".replace(".", "_").replace("<", "").replace(">", "")
+        base = node.legacy_key_base if legacy else node.key_base
+        return f"_t_{node.op.name}_{base[:12]}".replace(".", "_").replace("<", "").replace(">", "")
     if isinstance(node, OfNode):
-        base = node.base.name or anonymous_name(node.base._node)
+        b = node.base
+        base = b.name if b.name and not (legacy and b._anonymous) else anonymous_name(b._node, legacy)
         return f"_of_{base}_{node.type_name.split(':')[-1]}".replace(".", "_")
     return f"_t_{node.id}"
 
@@ -71,10 +73,14 @@ class Builder:
         self.node_objs: dict[str, Node] = {}
         self.tables: dict[str, dict[str, Any]] = {}
         self.table_objs: dict[str, Table] = {}
+        # Tables this build named from their call sites.
+        self.named: list[Table] = []
 
     def table_name(self, t: Table) -> str:
         if t.name is None:
             object.__setattr__(t, "_name", anonymous_name(t._node))
+            object.__setattr__(t, "_anonymous", True)
+            self.named.append(t)
         return t.name
 
     def add_table(self, t: Table) -> str:
@@ -214,7 +220,7 @@ class Builder:
                 if secret is not None:
                     args.append({"param": param, "arg": "secret", "name": secret})
                 else:
-                    h = value_hash(v)
+                    h = node.hashes[param]
                     args.append({"param": param, "arg": "const", "hash": h, "text": _text(v, h)})
             row_table = self.add_table(node.row_table) if node.row_table is not None else None
             self.nodes[node.id] = {
@@ -224,6 +230,7 @@ class Builder:
                 "shape": node.shape,
                 "key_base": node.key_base,
                 "key_rest": node.key_rest,
+                **_legacy_keys(node),
                 "args": args,
                 "row_table": row_table,
             }
@@ -423,6 +430,18 @@ class Builder:
             "tables": list(self.tables.values()),
             "workers": workers,
         }
+
+
+def _legacy_keys(node: CallNode) -> dict[str, str]:
+    """The key base and rest of earlier releases, when they differ (redesign-step1.md 1.4)."""
+    from fieldgraph.cache import keys
+
+    if keys.LEGACY_ONLY or node.fixed_base is not None:
+        return {}
+    base = node.legacy_key_base
+    if base == node.key_base:
+        return {}
+    return {"legacy_key_base": base, "legacy_key_rest": node.legacy_key_rest}
 
 
 def _text(v: Any, h: str) -> str:

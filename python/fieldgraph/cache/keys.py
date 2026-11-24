@@ -35,6 +35,9 @@ import cloudpickle
 from fieldgraph import _native
 from fieldgraph.tables import tensors
 
+# Key as earlier releases did (tests build stores an older client wrote with it).
+LEGACY_ONLY = False
+
 
 def blake3_hex(data: bytes) -> str:
     return _native.hash_bytes(data)
@@ -43,10 +46,18 @@ def blake3_hex(data: bytes) -> str:
 @dataclasses.dataclass
 class Reached:
     code_hash: str
+    # The packages it imports: their versions come from the env of the op's worker
+    # (`env_packages`).
+    names: list[str]
+    # Versions from the client's `uv.lock` (else installed): the key of an op whose worker
+    # runs in the client's env.
     packages: dict[str, str]
     reaches: list[str]
     # It may draw random numbers: it reaches the `random` module or any package.
     draws: bool
+    # The key the walker of earlier releases gave: labels with module paths, packages from
+    # the client. Only for the migration of stored keys (redesign-step1.md 1.4).
+    legacy_code_hash: str
 
 
 _STDLIB = {
@@ -86,14 +97,41 @@ def _distributions() -> dict[str, list[str]]:
     return importlib.metadata.packages_distributions()
 
 
-@functools.cache
 def _lock_versions(lock: str | None) -> dict[str, str]:
     if not lock:
         return {}
     try:
-        return lock_versions(lock)
+        st = os.stat(lock)
+        return _parsed_lock(lock, st.st_size, st.st_mtime_ns)
     except (OSError, tomllib.TOMLDecodeError):
         return {}
+
+
+@functools.lru_cache(maxsize=64)
+def _parsed_lock(lock: str, size: int, mtime: int) -> dict[str, str]:
+    return lock_versions(lock)
+
+
+def env_packages(op: str, names: list[str], env: str | None, client: dict[str, str]) -> dict[str, str]:
+    """The versions an op's key names for the packages it imports: those of the env its worker
+    runs (rule 2). `client`: the versions in the client's env, for `env=None`."""
+    if env is None:
+        return client
+    if env.startswith("docker://"):
+        digest = env.rpartition("@sha256:")[2]
+        return {n: f"image:{digest}" for n in names}
+    from fieldgraph.workers.bundle import project_root
+
+    lock = project_root() / env / "uv.lock"
+    if not lock.is_file():
+        raise ValueError(f"op {op!r}: its worker's env {env!r} has no uv.lock")
+    locked = _lock_versions(str(lock))
+    out = {}
+    for n in names:
+        if n not in locked:
+            raise ValueError(f"op {op!r} imports {n}, which env {env!r} of its worker does not have")
+        out[n] = locked[n]
+    return out
 
 
 def lock_versions(lock: str) -> dict[str, str]:
@@ -210,18 +248,30 @@ def _dotted(node: ast.AST) -> list[str] | None:
 _DYNAMIC = {"eval", "exec", "__import__"}
 
 
+# A label of a constant in the key: (as keyed now, as the walker of earlier releases keyed it).
+Label = tuple[str, str]
+
+
+def _same(label: str) -> Label:
+    return (label, label)
+
+
 class _Walker:
     def __init__(self, name: str):
         self.name = name
         self.lock = find_lock()
         self.pieces: list[str] = []
+        self.legacy: list[str] = []
         # The pieces of each function being walked, innermost last (for `reaches`).
         self.own: list[list[str]] = []
+        self.names: set[str] = set()
         self.packages: dict[str, str] = {}
         self.reaches: list[str] = []
         self.seen: set[int] = set()
         self.warned: set[str] = set()
         self.random = False
+        # Inside code only today's walker follows: its pieces are not legacy ones.
+        self.quiet = 0
 
     def warn(self, what: str) -> None:
         if what not in self.warned:
@@ -232,11 +282,15 @@ class _Walker:
 
     def package(self, module_name: str) -> str:
         name, version = package_version(module_name.split(".")[0], self.lock)
-        self.packages[name] = version
+        self.names.add(name)
+        if not self.quiet:
+            self.packages[name] = version
         return version
 
-    def piece(self, p: str) -> None:
+    def piece(self, p: str, legacy: str | None = None) -> None:
         self.pieces.append(p)
+        if not self.quiet:
+            self.legacy.append(p if legacy is None else legacy)
         if self.own:
             self.own[-1].append(p)
 
@@ -253,7 +307,7 @@ class _Walker:
         self.reaches.append(self.named(qual, [f"package {qual} {version}"]))
         self.piece(f"package {qual}")
 
-    def follow(self, obj: Any, label: str) -> None:
+    def follow(self, obj: Any, label: Label) -> None:
         if isinstance(obj, types.ModuleType):
             self.random |= obj.__name__ == "random"
             kind = _module_kind(obj)
@@ -268,6 +322,21 @@ class _Walker:
         if isinstance(target, functools.partial):
             self.follow(target.func, label)
             self.constant(("partial", target.args, sorted(target.keywords.items())), label)
+            return
+        wrapped = getattr(target, "__wrapped__", None)
+        if hasattr(target, "cache_info") and isinstance(wrapped, types.FunctionType):
+            # `functools.cache`: the code it wraps (earlier releases hashed its pickle, which
+            # names the module).
+            pieces = len(self.pieces)
+            self.constant(target, label)
+            del self.pieces[pieces:]
+            seen = set(self.seen)
+            self.quiet += 1
+            try:
+                self.follow(wrapped, label)
+            finally:
+                self.quiet -= 1
+                self.seen = seen
             return
         if isinstance(target, types.FunctionType | type):
             module = sys.modules.get(getattr(target, "__module__", "") or "")
@@ -291,18 +360,19 @@ class _Walker:
             return
         self.constant(obj, label)
 
-    def constant(self, v: Any, label: str) -> None:
+    def constant(self, v: Any, label: Label) -> None:
         try:
             h = value_hash(v, self)
+            old = value_hash(v, self, legacy=True) if _keyed_by_mode(v) else h
         except TypeError:
             # Runtime objects the code uses (locks, events, connections) have no value to hash.
             warnings.warn(
-                f"op {self.name}: {label} is a {type(v).__qualname__}, which cannot be hashed by "
+                f"op {self.name}: {label[0]} is a {type(v).__qualname__}, which cannot be hashed by "
                 "value; the op key covers its type only",
                 stacklevel=4,
             )
-            h = f"type:{type(v).__module__}.{type(v).__qualname__}"
-        self.piece(f"const {label}={h}")
+            h = old = f"type:{type(v).__module__}.{type(v).__qualname__}"
+        self.piece(f"const {label[0]}={h}", f"const {label[1]}={old}")
 
     def code(self, obj: Any) -> None:
         qual = f"{obj.__module__}.{obj.__qualname__}"
@@ -315,15 +385,21 @@ class _Walker:
             self.reaches[at] = self.named(qual, self.own.pop())
 
     def walk_code(self, obj: Any, qual: str) -> None:
+        """Labels name code by qualname only, so a moved package keeps its keys; `qual` (with
+        the module) is the label of earlier releases."""
+        name = obj.__qualname__
         tree = None if getattr(obj, "__name__", "") == "<lambda>" else _source_tree(obj)
         if tree is None:
             # Lambdas and code without source: the bytecode, which ignores comments and layout.
             code = getattr(obj, "__code__", None)
-            self.piece(f"code {qual} {_code_digest(code) if code else qual}")
+            digest = _code_digest(code) if code else None
+            self.piece(f"code {name} {digest or name}", f"code {qual} {digest or qual}")
             self.globals_of(obj, [[n] for n in _code_names(code)] if code else [])
             return
+        numbered = _local_names_numbered(tree, obj)
         self.piece(
-            f"code {obj.__qualname__} {ast.dump(_local_names_numbered(tree, obj), include_attributes=False)}"
+            f"code {name} {ast.dump(_project_imports_unnamed(numbered), include_attributes=False)}",
+            f"code {name} {ast.dump(numbered, include_attributes=False)}",
         )
         chains: list[list[str]] = []
         for node in ast.walk(tree):
@@ -351,16 +427,16 @@ class _Walker:
         if isinstance(obj, type):
             for base in obj.__bases__:
                 if base is not object:
-                    self.follow(base, base.__qualname__)
+                    self.follow(base, _same(base.__qualname__))
         else:
             if obj.__defaults__:
                 for i, d in enumerate(obj.__defaults__):
-                    self.follow_value(d, f"{qual}.default{i}")
+                    self.follow_value(d, (f"{name}.default{i}", f"{qual}.default{i}"))
             for k, d in (obj.__kwdefaults__ or {}).items():
-                self.follow_value(d, f"{qual}.{k}")
+                self.follow_value(d, (f"{name}.{k}", f"{qual}.{k}"))
             wrapped = getattr(obj, "__wrapped__", None)
             if wrapped is not None:
-                self.follow(wrapped, qual)
+                self.follow(wrapped, (name, qual))
 
     def imported(self, module: str, names: list[str] | None = None) -> None:
         self.random |= module == "random"
@@ -374,19 +450,20 @@ class _Walker:
         elif kind == "project":
             for n in names or []:
                 if hasattr(mod, n):
-                    self.follow_value(getattr(mod, n), f"{module}.{n}")
+                    self.follow_value(getattr(mod, n), (n, f"{module}.{n}"))
 
-    def follow_value(self, v: Any, label: str, owner: Any = None, name: str = "") -> None:
+    def follow_value(self, v: Any, label: Label, owner: Any = None, name: str = "") -> None:
         """`owner`: the module or class `v` is the attribute `name` of."""
         if callable(v) or isinstance(v, types.ModuleType):
             self.follow(v, label)
             return
         source = _assigned(owner, name) if owner is not None else None
         if source is not None:
-            self.piece(f"const {label}={blake3_hex(source.encode())}")
+            h = blake3_hex(source.encode())
+            self.piece(f"const {label[0]}={h}", f"const {label[1]}={h}")
         elif isinstance(v, dict):
             for k, x in sorted(v.items(), key=lambda kv: repr(kv[0])):
-                self.follow_value(x, f"{label}[{k!r}]")
+                self.follow_value(x, (f"{label[0]}[{k!r}]", f"{label[1]}[{k!r}]"))
         else:
             self.constant(v, label)
 
@@ -426,9 +503,9 @@ class _Walker:
                     break
                 owner, name, v = v, part, nxt
             if isinstance(v, types.ModuleType):
-                self.follow(v, label)
+                self.follow(v, _same(label))
             elif v is not builtins and v is not obj:
-                self.follow_value(v, label, owner, name)
+                self.follow_value(v, _same(label), owner, name)
 
 
 def _assigned(owner: Any, name: str) -> str | None:
@@ -541,6 +618,34 @@ def _local_names_numbered(tree: ast.AST, obj: Any) -> ast.AST:
     return Rename().visit(copy.deepcopy(tree))
 
 
+def _project_imports_unnamed(tree: ast.AST) -> ast.AST:
+    """`tree` with the module of each `from <project module> import ...` blanked: the names
+    imported are followed, so a moved package keeps its keys."""
+
+    def project(n: ast.AST) -> bool:
+        return (
+            isinstance(n, ast.ImportFrom)
+            and bool(n.module)
+            and n.level == 0
+            and _module_kind(_imported(n.module or "")) == "project"
+        )
+
+    if not any(project(n) for n in ast.walk(tree)):
+        return tree
+    tree = copy.deepcopy(tree)
+    for n in ast.walk(tree):
+        if project(n):
+            n.module = "<project>"  # type: ignore[attr-defined]
+    return tree
+
+
+def _imported(module: str) -> types.ModuleType | None:
+    try:
+        return importlib.import_module(module)
+    except Exception:
+        return None
+
+
 def _local_names(obj: Any) -> set[str]:
     code = getattr(obj, "__code__", None)
     if code is None:
@@ -558,8 +663,36 @@ _CODE = (
 )
 
 
-def value_hash(v: Any, walker: _Walker | None = None) -> str:
-    """Hash of an argument or constant by value. Paths by content; callables by code."""
+def _keyed_by_mode(v: Any) -> bool:
+    """Whether `v` hashes differently under the walker of earlier releases: it holds a
+    dataclass, a callable or a Value."""
+    if isinstance(v, list | tuple | set | frozenset):
+        return any(_keyed_by_mode(x) for x in v)
+    if isinstance(v, dict):
+        return any(_keyed_by_mode(k) or _keyed_by_mode(x) for k, x in v.items())
+    return (
+        callable(v)
+        or hasattr(v, "__fg_identity__")
+        or (dataclasses.is_dataclass(v) and not isinstance(v, type))
+    )
+
+
+def value_hash(v: Any, walker: _Walker | None = None, *, env: str | None = None, legacy: bool = False) -> str:
+    """Hash of an argument or constant by value. Paths by content; callables by code, with the
+    package versions of `env` (the env of the op's worker; inside a walk, the op's own).
+    `legacy`: as the walker of earlier releases hashed it."""
+
+    def rec(x: Any) -> str:
+        return value_hash(x, walker, env=env, legacy=legacy)
+
+    def code(prefix: str, r: Reached, name: str) -> str:
+        if legacy:
+            return f"{prefix}:{r.legacy_code_hash}:{sorted(r.packages.items())}"
+        if walker is not None:
+            walker.names.update(r.names)
+            return f"{prefix}:{r.code_hash}"
+        return f"{prefix}:{r.code_hash}:{sorted(env_packages(name, r.names, env, r.packages).items())}"
+
     if v is None or isinstance(v, bool | int | float | str | bytes):
         return blake3_hex(repr((type(v).__name__, v)).encode())
     if isinstance(v, pathlib.PurePath):
@@ -568,26 +701,27 @@ def value_hash(v: Any, walker: _Walker | None = None) -> str:
     if canonical is not None:
         return blake3_hex(canonical)
     if isinstance(v, list | tuple):
-        return blake3_hex(("seq:" + ",".join(value_hash(x, walker) for x in v)).encode())
+        return blake3_hex(("seq:" + ",".join(rec(x) for x in v)).encode())
     if isinstance(v, set | frozenset):
-        return blake3_hex(("set:" + ",".join(sorted(value_hash(x, walker) for x in v))).encode())
+        return blake3_hex(("set:" + ",".join(sorted(rec(x) for x in v))).encode())
     if isinstance(v, dict):
-        items = sorted((value_hash(k, walker), value_hash(x, walker)) for k, x in v.items())
+        items = sorted((rec(k), rec(x)) for k, x in v.items())
         return blake3_hex(("map:" + ",".join(f"{a}={b}" for a, b in items)).encode())
     secret = getattr(v, "__fg_secret__", None)
     if secret is not None:
         return blake3_hex(f"secret:{secret}".encode())
-    identity = getattr(v, "__fg_identity__", None)
+    identity = getattr(v, "__fg_legacy_identity__" if legacy else "__fg_identity__", None) or getattr(
+        v, "__fg_identity__", None
+    )
     if identity is not None:
         return blake3_hex(f"ref:{identity()}".encode())
     if dataclasses.is_dataclass(v) and not isinstance(v, type):
         fields = {f.name: getattr(v, f.name) for f in dataclasses.fields(v)}
-        return blake3_hex(
-            (f"dc:{type(v).__module__}.{type(v).__qualname__}:" + value_hash(fields, walker)).encode()
-        )
+        name = f"{type(v).__module__}.{type(v).__qualname__}" if legacy else type(v).__qualname__
+        return blake3_hex((f"dc:{name}:" + rec(fields)).encode())
     if isinstance(v, _CODE):
-        r = reached(v, getattr(v, "__qualname__", type(v).__qualname__))
-        return blake3_hex(f"fn:{r.code_hash}:{sorted(r.packages.items())}".encode())
+        name = getattr(v, "__qualname__", type(v).__qualname__)
+        return blake3_hex(code("fn", reached(v, name), name).encode())
     if callable(v):
         # An instance with __call__ (also typing aliases): its class's code plus its state.
         r = reached(type(v), type(v).__qualname__)
@@ -595,7 +729,7 @@ def value_hash(v: Any, walker: _Walker | None = None) -> str:
             state = blake3_hex(cloudpickle.dumps(v))
         except Exception as e:
             raise TypeError(f"a {type(v).__name__} value cannot be hashed by value ({e})") from None
-        return blake3_hex(f"obj:{r.code_hash}:{sorted(r.packages.items())}:{state}".encode())
+        return blake3_hex(f"{code('obj', r, type(v).__qualname__)}:{state}".encode())
     try:
         return blake3_hex(cloudpickle.dumps(v))
     except Exception as e:
@@ -624,12 +758,14 @@ def path_hash(p: pathlib.Path) -> str:
 def reached(fn: Callable[..., Any], name: str) -> Reached:
     """The code `fn` reaches, its packages, and the qualified names followed."""
     w = _Walker(name)
-    w.follow(fn, name)
+    w.follow(fn, _same(name))
     return Reached(
         code_hash=blake3_hex("\n".join(w.pieces).encode()),
+        names=sorted(w.names),
         packages=dict(sorted(w.packages.items())),
         reaches=w.reaches,
         draws=w.random or bool(w.packages),
+        legacy_code_hash=blake3_hex("\n".join(w.legacy).encode()),
     )
 
 
