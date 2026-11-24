@@ -96,7 +96,6 @@ def fails_on_two(x: int) -> int:
     return x
 
 
-@xfail("I: a failed row's message needs a second query (see fg.errors)")
 def test_a_failed_row_shows_its_message_without_a_second_query(p, capfd):
     t = p.table("t", [{"id": f"k{i}", "x": i} for i in range(3)])
     t["y"] = fg.op(fails_on_two, retries=1)(t.x)

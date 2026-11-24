@@ -94,8 +94,9 @@ class Job:
         lines = [f"job {self.id} {status}: rows failed"]
         for op, c in failed.items():
             lines.append(f"  {op}: {c['done']} computed, {c['cached']} cached, {c['failed']} failed")
+        lines.append(f"  {self._error}")
         lines.append(
-            f"  why: SELECT op, message, count(*) FROM fg.errors WHERE job = '{self.id}' GROUP BY 1, 2"
+            f"  all: SELECT op, message, count(*) FROM fg.errors WHERE job = '{self.id}' GROUP BY 1, 2"
         )
         print("\n".join(lines), file=sys.stderr)
 

@@ -1156,17 +1156,30 @@ impl ProjectHost {
     pub async fn finish(&self, job_id: &str, outcome: JobOutcome) -> Result<()> {
         let recorded = self.coordinator.record_outputs(job_id).await;
         let outcome = match (&recorded, outcome) {
-            (Err(e), JobOutcome::Succeeded | JobOutcome::Partial | JobOutcome::Cancelled) => {
+            (Err(e), JobOutcome::Succeeded | JobOutcome::Partial(_) | JobOutcome::Cancelled) => {
                 let why = format!("recording the job's outputs: {e}");
                 self.record_error(job_id, e.kind(), &why).await;
                 JobOutcome::Failed(why)
             }
-            (Ok(progress), JobOutcome::Succeeded) => rows_outcome(progress),
+            (Ok(progress), JobOutcome::Succeeded) => {
+                let first = if progress.values().any(|p| p.failed > 0) {
+                    self.coordinator
+                        .first_error(job_id)
+                        .await
+                        .unwrap_or_else(|e| {
+                            tracing::warn!(job = %job_id, "reading the job's first error: {e}");
+                            None
+                        })
+                } else {
+                    None
+                };
+                rows_outcome(progress, first.as_deref().unwrap_or("see fg.errors"))
+            }
             (_, outcome) => outcome,
         };
         let status = match &outcome {
             JobOutcome::Succeeded => "succeeded",
-            JobOutcome::Partial => "partial",
+            JobOutcome::Partial(_) => "partial",
             JobOutcome::Failed(_) => "failed",
             JobOutcome::Cancelled => "cancelled",
         };
@@ -1540,8 +1553,9 @@ impl fg_store::tables::EditCommitter for ProjectHost {
 }
 
 /// How a job that ran to its end ended, from its ops' final counters: failed when an op had
-/// rows and every one of them failed, partial when some row failed (design §3.3).
-fn rows_outcome(progress: &BTreeMap<String, Progress>) -> JobOutcome {
+/// rows and every one of them failed, partial when some row failed (design §3.3), each
+/// with the `first` failure.
+fn rows_outcome(progress: &BTreeMap<String, Progress>, first: &str) -> JobOutcome {
     let all_failed: Vec<String> = progress
         .iter()
         .filter(|(_, p)| p.failed > 0 && p.done + p.cached == 0)
@@ -1555,11 +1569,15 @@ fn rows_outcome(progress: &BTreeMap<String, Progress>) -> JobOutcome {
         .collect();
     if !all_failed.is_empty() {
         JobOutcome::Failed(format!(
-            "every row of {} failed: see fg.errors",
+            "every row of {} failed; {first}",
             all_failed.join(", ")
         ))
     } else if progress.values().any(|p| p.failed > 0) {
-        JobOutcome::Partial
+        let rows: u64 = progress.values().map(|p| p.failed).sum();
+        JobOutcome::Partial(format!(
+            "{rows} row{} failed; {first}",
+            if rows == 1 { "" } else { "s" }
+        ))
     } else {
         JobOutcome::Succeeded
     }

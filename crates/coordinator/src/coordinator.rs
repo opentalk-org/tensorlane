@@ -20,8 +20,9 @@ use futures::future::{BoxFuture, try_join_all};
 #[derive(Clone, Debug)]
 pub enum JobOutcome {
     Succeeded,
-    /// Ended with some rows failed (in `fg.errors`), every op with a row that did not.
-    Partial,
+    /// Ended with some rows failed (in `fg.errors`), every op with a row that did not; the
+    /// first failure.
+    Partial(String),
     Failed(String),
     Cancelled,
 }
@@ -1385,6 +1386,34 @@ impl Coordinator {
         Ok(())
     }
 
+    /// The first row failure of a job in `fg.errors`: its op, row and message.
+    pub async fn first_error(&self, job_id: &str) -> Result<Option<String>> {
+        let query = "SELECT op, coalesce(_id, call) AS row, error_type, message FROM fg.errors \
+                     WHERE job = ? AND op <> '' ORDER BY time LIMIT 1";
+        let params = fg_store::sql::Params::Positional(vec![job_id.into()]);
+        let batches: Vec<_> = self
+            .sql
+            .query(query, &params, &fg_store::sql::Snapshot::default())
+            .await?
+            .try_collect()
+            .await
+            .map_err(Error::storage)?;
+        let Some(b) = batches.iter().find(|b| b.num_rows() > 0) else {
+            return Ok(None);
+        };
+        let text = |i: usize| {
+            datafusion::arrow::util::display::array_value_to_string(b.column(i), 0)
+                .map_err(Error::storage)
+        };
+        Ok(Some(format!(
+            "first: {} row {}: {}: {}",
+            text(0)?,
+            text(1)?,
+            text(2)?,
+            text(3)?
+        )))
+    }
+
     /// Write a running job's counters to the catalog when they changed since the last
     /// write, so processes other than this one (`fg ui` on a local store) see them live.
     async fn save_progress(&self, job_id: &str, r: &Running) -> Result<()> {
@@ -1423,7 +1452,7 @@ impl Coordinator {
     pub async fn finish(&self, job_id: &str, outcome: &JobOutcome) -> Result<()> {
         let (status, err) = match outcome {
             JobOutcome::Succeeded => ("succeeded", None),
-            JobOutcome::Partial => ("partial", None),
+            JobOutcome::Partial(e) => ("partial", Some(e.as_str())),
             JobOutcome::Failed(e) => ("failed", Some(e.as_str())),
             JobOutcome::Cancelled => ("cancelled", None),
         };
