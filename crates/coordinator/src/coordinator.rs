@@ -1087,9 +1087,23 @@ impl Coordinator {
                 .zip(names)
                 .filter_map(|(v, t)| Some((t.clone(), v?)))
                 .collect();
+        let sizes: BTreeMap<String, (u64, u64)> = heads
+            .iter()
+            .map(|(t, v)| (t.clone(), *v))
+            .chain(
+                cache_versions
+                    .iter()
+                    .map(|(op, v)| (format!("cache:{op}"), *v)),
+            )
+            .filter_map(|(n, v)| {
+                let size = self.tables.manifest_size(&n, v)?;
+                Some((n, (v, size)))
+            })
+            .collect();
         Ok(JobPlan {
             job_id,
             new_tables,
+            sizes,
             graph: req.graph,
             listed,
             live_tables,

@@ -264,6 +264,26 @@ impl Tables {
         Ok(params)
     }
 
+    /// The manifest size of version `version` of `name` (a table or `cache:<op>`), when it
+    /// is the latest this process committed or saw (the coordinator).
+    pub fn manifest_size(&self, name: &str, version: u64) -> Option<u64> {
+        let placed = self.store_of(name).ok()?;
+        let store = placed.as_deref().unwrap_or(&self.store);
+        let (v, size) = store.lance().head_size(&Tables::dataset_rel(name))?;
+        (v == version).then_some(size)
+    }
+
+    /// Version `version` of `name` has a manifest of `size` bytes: opening it needs no
+    /// HEAD (a node, from its job's plan).
+    pub fn know_manifest(&self, name: &str, version: u64, size: u64) {
+        if let Ok(placed) = self.store_of(name) {
+            let store = placed.as_deref().unwrap_or(&self.store);
+            store
+                .lance()
+                .know_size(&Tables::dataset_rel(name), version, size);
+        }
+    }
+
     /// The tables and caches kept in another store root.
     pub(crate) fn placed_names(&self) -> Vec<String> {
         self.placed.read().unwrap().keys().cloned().collect()

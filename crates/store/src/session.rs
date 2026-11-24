@@ -70,12 +70,58 @@ impl LanceSession {
     /// This process commits every version of the store's tables (design step 4 §4.2): opens
     /// and commits from now on take the latest version from memory.
     pub fn trust_heads(&self) {
+        self.handler()
+            .trusted
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A node: opens of a version the coordinator named with its manifest size
+    /// (`know_size`) need no HEAD.
+    pub fn name_versions(&self) {
+        self.handler();
+    }
+
+    fn handler(&self) -> &Arc<HeadsHandler> {
         self.heads.get_or_init(|| {
             Arc::new(HeadsHandler {
                 inner: Arc::new(ConditionalPutCommitHandler),
+                trusted: Default::default(),
                 heads: Mutex::default(),
+                sizes: Mutex::default(),
             })
-        });
+        })
+    }
+
+    /// The manifest of version `version` of the table at `rel` is `size` bytes.
+    pub fn know_size(&self, rel: &str, version: u64, size: u64) {
+        let Some(h) = self.heads.get() else {
+            return;
+        };
+        let rel = rel.trim_matches('/').to_string();
+        let mut sizes = h.sizes.lock().unwrap();
+        if sizes.iter().any(|(r, v, _)| *r == rel && *v == version) {
+            return;
+        }
+        if sizes.len() >= SIZES {
+            sizes.pop_front();
+        }
+        sizes.push_back((rel, version, size));
+    }
+
+    /// The latest version of the table at `rel` this process committed or saw, with its
+    /// manifest size (the coordinator: `trust_heads`).
+    pub fn head_size(&self, rel: &str) -> Option<(u64, u64)> {
+        let h = self.heads.get()?;
+        let rel = rel.trim_matches('/');
+        let tail = format!("/{rel}");
+        h.heads
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k.as_str() == rel || k.ends_with(&tail))
+            .and_then(|(_, l)| {
+                (l.naming_scheme == ManifestNamingScheme::V2).then_some((l.version, l.size?))
+            })
     }
 
     /// The commit handler opens and creates of the store use; `None`: Lance's default.
@@ -109,15 +155,52 @@ impl LanceSession {
 #[derive(Debug)]
 pub struct HeadsHandler {
     inner: Arc<dyn CommitHandler>,
+    /// The process commits every version (`trust_heads`): `heads` are the latest.
+    trusted: std::sync::atomic::AtomicBool,
     heads: Mutex<HashMap<String, ManifestLocation>>,
+    /// Manifest sizes of versions the coordinator named (`know_size`): (table dir under
+    /// the store, version, size). Opening one of them needs no HEAD.
+    sizes: Mutex<std::collections::VecDeque<(String, u64, u64)>>,
 }
+
+/// How many named manifest sizes a process keeps.
+const SIZES: usize = 1024;
 
 impl HeadsHandler {
     fn head(&self, base: &Path) -> Option<ManifestLocation> {
+        if !self.trusted.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         self.heads.lock().unwrap().get(base.as_ref()).cloned()
     }
 
+    /// A named version's manifest, V2-named, with its size.
+    fn named(&self, base: &Path, version: u64) -> Option<ManifestLocation> {
+        let base_s = base.as_ref();
+        let size = self
+            .sizes
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(rel, v, size)| {
+                (*v == version && (base_s == rel || base_s.ends_with(&format!("/{rel}"))))
+                    .then_some(*size)
+            })?;
+        let naming_scheme = ManifestNamingScheme::V2;
+        Some(ManifestLocation {
+            version,
+            path: naming_scheme.manifest_path(base, version),
+            size: Some(size),
+            naming_scheme,
+            e_tag: None,
+            identity: None,
+        })
+    }
+
     fn saw(&self, base: &Path, loc: &ManifestLocation) {
+        if !self.trusted.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let mut heads = self.heads.lock().unwrap();
         let e = heads.entry(base.to_string()).or_insert_with(|| loc.clone());
         if e.version <= loc.version {
@@ -164,11 +247,14 @@ impl CommitHandler for HeadsHandler {
     ) -> LanceResult<ManifestLocation> {
         match self.head(base_path) {
             Some(l) if l.version == version => Ok(l),
-            _ => {
-                self.inner
-                    .resolve_version_location(base_path, version, object_store)
-                    .await
-            }
+            _ => match self.named(base_path, version) {
+                Some(l) => Ok(l),
+                None => {
+                    self.inner
+                        .resolve_version_location(base_path, version, object_store)
+                        .await
+                }
+            },
         }
     }
 

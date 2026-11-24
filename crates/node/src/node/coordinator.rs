@@ -304,6 +304,7 @@ impl NodeHost {
             })))
         });
         let store = Store::open_with(&store, &cache, credentials).await?;
+        store.lance().name_versions();
         let cat = Catalog::open(catalog, name, store.uri()).await?;
         let tables = Arc::new(Tables::new(store.clone()));
         tables.load_placement(&cat).await?;

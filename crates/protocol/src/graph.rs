@@ -493,6 +493,10 @@ pub struct JobPlan {
     /// node opens a stored table there without listing its versions.
     #[serde(default)]
     pub heads: BTreeMap<String, u64>,
+    /// Table or `cache:<op>` → (version, its manifest's size) for the versions in `heads`
+    /// and `cache_versions` the coordinator committed: a node opens them with no HEAD.
+    #[serde(default)]
+    pub sizes: BTreeMap<String, (u64, u64)>,
     /// The project's partition count when the job was planned (design §7).
     pub partitions: u32,
     /// Tables of the graph with no version when the job was planned: nothing of an earlier

@@ -744,6 +744,7 @@ impl Server {
             split_rows: false,
             cache_versions: Default::default(),
             heads: Default::default(),
+            sizes: Default::default(),
             partitions: 1024,
             new_tables: Default::default(),
             split: None,

@@ -592,6 +592,9 @@ impl NodeRuntime {
         control: Arc<dyn ControlPlane>,
     ) -> Result<(), Failure> {
         let plan = plan.clone();
+        for (name, (version, size)) in &plan.sizes {
+            self.tables.know_manifest(name, *version, *size);
+        }
         let index = GraphIndex::new(&plan.graph)?;
         let wiring = Wiring::new(&index, &plan)?;
         let mut settled = HashMap::new();
@@ -963,8 +966,7 @@ impl NodeRuntime {
             .iter()
             .filter_map(|(name, _)| Some(name.strip_prefix("cache:")?.to_string()))
             .collect();
-        // The key indexes of the caches written and the blob hash index are folded while
-        // the calls are recorded.
+        // The key indexes of the caches written are folded while the calls are recorded.
         let control = &ctx.control;
         let index_caches = futures::future::join_all(caches.iter().map(|op| async move {
             if let Err(e) = control.index_cache(op).await {
@@ -980,14 +982,18 @@ impl NodeRuntime {
                 first_err.get_or_insert(Failure { op, error });
             }
         }
-        if first_err.is_none() && !ctx.failed_rows.load(std::sync::atomic::Ordering::Relaxed) {
-            let pending = std::mem::take(&mut *ctx.after_job.lock().unwrap());
-            for p in pending {
-                if let Err(e) = p.record(&ctx).await {
-                    tracing::warn!(table = %p.table, "recording coverage: {e}");
-                }
+        // Coverage is recorded with the calls, all at once, once the job succeeded.
+        let pending = match first_err.is_none()
+            && !ctx.failed_rows.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            true => std::mem::take(&mut *ctx.after_job.lock().unwrap()),
+            false => Vec::new(),
+        };
+        let covered = futures::future::join_all(pending.iter().map(|p| async {
+            if let Err(e) = p.record(&ctx).await {
+                tracing::warn!(table = %p.table, "recording coverage: {e}");
             }
-        }
+        }));
         // A loop is one call in `fg.calls` (design §3.10), its key the call key; a hit too.
         let ran = plan
             .loops
@@ -1033,7 +1039,7 @@ impl NodeRuntime {
                 () = ctx.cancelled() => Ok(()),
             }
         };
-        if let (Err(e), _, _) = tokio::join!(system, index_caches, blobs_indexed) {
+        if let (Err(e), _, _, _) = tokio::join!(system, covered, index_caches, blobs_indexed) {
             first_err.get_or_insert(e.into());
         }
         if !ctx.disk_cached.is_empty()

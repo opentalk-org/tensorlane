@@ -555,6 +555,17 @@ impl Catalog {
         Ok(())
     }
 
+    /// Whether the log at `path` is registered: it was built (`record_log`).
+    pub async fn log_recorded(&self, path: &str) -> Result<bool> {
+        let row = sqlx::query("SELECT 1 FROM logs WHERE project = $1 AND path = $2")
+            .bind(&self.project)
+            .bind(path)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(row.is_some())
+    }
+
     /// Registered commit logs: `(path, node, applied entries, rejected entries)`.
     pub async fn logs(&self) -> Result<Vec<(String, String, i64, i64)>> {
         let rows = sqlx::query(

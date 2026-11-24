@@ -744,10 +744,17 @@ impl TableStage {
                     // The calls' records commit in the same log as the cells.
                     this.record_hits(&ctx);
                     futures::try_join!(this.finish_sinks(&ctx), ctx.system.flush())?;
-                    if let Some(cs) = consumers.filter(|cs| !cs.is_empty() && !read.is_empty()) {
-                        this.record_coverage(&ctx, cs, read_version, read).await?;
-                    }
                     let mut after = ctx.after_job.lock().unwrap();
+                    if let Some(cs) = consumers.filter(|cs| !cs.is_empty() && !read.is_empty())
+                        && !this.incomplete.load(Ordering::Relaxed)
+                    {
+                        after.push(Pending {
+                            table: this.table.clone(),
+                            consumers: cs,
+                            read: read_version,
+                            fragments: read,
+                        });
+                    }
                     for (c, fragments) in pending.into_iter().filter(|(_, f)| !f.is_empty()) {
                         after.push(Pending {
                             table: this.table.clone(),
@@ -1086,28 +1093,6 @@ impl TableStage {
             reads,
             keeps_rows: true,
         }))
-    }
-
-    /// After a stored scan whose every cell is now current: record the coverage of the
-    /// fragments read, unless a cell failed.
-    async fn record_coverage(
-        &self,
-        ctx: &Ctx,
-        consumers: Vec<Consumer>,
-        read: u64,
-        fragments: Vec<u64>,
-    ) -> Result<()> {
-        if self.incomplete.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        Pending {
-            table: self.table.clone(),
-            consumers,
-            read,
-            fragments,
-        }
-        .record(ctx)
-        .await
     }
 
     /// The committed rows of a table with writers that writers other than `writers` wrote.

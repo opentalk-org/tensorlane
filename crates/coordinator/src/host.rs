@@ -132,6 +132,9 @@ pub struct ProjectHost {
     /// Per table, held from an edit's commit until it is announced: a journal drops an
     /// edit older than the latest it has, so edits reach every journal in commit order.
     edit_order: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Results of the logs built and replied to whose seal is not written yet: a node
+    /// retrying one gets them back.
+    sealing: Arc<Mutex<HashMap<String, Vec<fg_store::partitions::Built>>>>,
 }
 
 /// Test mode's fleet: its project, and this process as the one node runtime, holding every
@@ -261,6 +264,7 @@ impl ProjectHost {
             owned: Mutex::default(),
             appends: Arc::default(),
             edit_order: Mutex::default(),
+            sealing: Arc::default(),
             gc: tokio::sync::Mutex::default(),
         };
         host.recover_logs().await?;
@@ -360,6 +364,17 @@ impl ProjectHost {
         rows_are: impl Fn(&str, &str) -> fg_store::partitions::Rows,
     ) -> Result<Vec<fg_store::partitions::Built>> {
         let started = std::time::Instant::now();
+        if let Some(built) = self.sealing.lock().unwrap().get(path) {
+            return Ok(built.clone());
+        }
+        // A node retrying a log sends its path alone. Registered but not sealed: built by a
+        // coordinator that died before its seal: building it again skips what it applied.
+        let build = match build {
+            Build::First if inline.is_none() && self.catalog.log_recorded(path).await? => {
+                Build::Again
+            }
+            b => b,
+        };
         let (footer, log) = match inline {
             Some(b) => fg_store::partitions::parse_log(path, b)?,
             None => fg_store::partitions::read_log(&self.store, path).await?,
@@ -531,10 +546,26 @@ impl ProjectHost {
         let rejected = not_applied(&out);
         let entries = footer.entries.len();
         let node = footer.node.clone();
-        fg_store::partitions::seal_log(&self.store, path, footer, out.clone()).await?;
+        // Registered, then sealed after the reply: the results are kept until it is.
+        self.sealing
+            .lock()
+            .unwrap()
+            .insert(path.to_string(), out.clone());
         self.catalog
             .record_log(path, &node, entries - rejected, rejected)
             .await?;
+        let (store, sealing, sealed, path_s) = (
+            self.store.clone(),
+            self.sealing.clone(),
+            out.clone(),
+            path.to_string(),
+        );
+        tokio::spawn(async move {
+            if let Err(e) = fg_store::partitions::seal_log(&store, &path_s, footer, sealed).await {
+                tracing::warn!(path = %path_s, "sealing a built commit log: {e}");
+            }
+            sealing.lock().unwrap().remove(&path_s);
+        });
         let fenced = refused(&out);
         if fenced > 0 {
             tracing::warn!(%path, refused = fenced, "refused log entries under stale leases");
