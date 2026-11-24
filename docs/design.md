@@ -7,8 +7,47 @@ training. Schedules, sensors, alerts and checks are built from the same tables a
 and the stored tables are an open format that other tools read directly. Every component
 is a process speaking one protocol; the transport underneath is chosen per connection.
 
-Status: partly implemented. [AGENTS.md](../AGENTS.md) lists what runs (test mode, a local
-cluster, scale-out across node runtimes, shared clusters) and what does not.
+Status: partly implemented. Test mode (`fg.project(store=<dir>)`, everything in one process)
+runs editable tables, per-row (1→1) and 1→N ops, sources, views (row-local ones stream,
+set-based ones wait, or in a continuous job run again each time the editable tables they
+read settle; stored views are kept up to date from version diffs), tables with several writers
+(`p.table(name, X)` per writer, named by the table it reads; op writers commit straight into
+the table, table writers are copied from their own diffs), external
+Iceberg/Delta/Parquet snapshots, the per-cell cache, versions and time travel, zone maps and
+`index=` BTREEs, system tables, dynamic batching in the node runtime, async ops, classes
+with `init` Values, `@fg.graph`
+(fusion is recorded; in test mode every step already runs in one process), unstored
+per-row ops, tables kept in other store roots (`store=` a URI), sealed secrets, `fg sql`, retention applied every hour and by `fg gc`, `fg diagram` (`--json`), `fg wait`, `fg ui`, `fg.tables` with `doc=`, `current` on `fg.ops` and `fg.recipes`, `p.drop`, where a per-row call's time goes (`fg.calls`) and where each stage waits (`fg.edges`), stored columns run by a script that does not define them, streaming calls (N→M, N→1, value calls,
+per-row ops with a stream; hit, continue, rewind, resume, skipped rows), `by=` and DDP groups
+(ranks are threads in test mode; ops load from the job's pickled call sites, as workers do), live editable tables, `follow=True` within one process,
+the run rule (a listed table is the whole dataset; upstream steps are read as stored, and one whose
+code changed, that holds a `limit=` sample, or that no job computed, fails planning; `limit=` caps every root a run reads),
+feedback loops, and actors (`p.actor`: method calls run at once in order on a class
+instance or a DDP group, a call log replayed and rewound, recovery through `resume=`, idle
+stop, `stop()` and `with`). A local cluster (`fg server`, `fg node`, `fg worker`;
+`fg.project(cluster=...)`) runs per-row, 1→N and source ops with Python worker processes
+over shared memory, Unix sockets and TCP with TLS, uv envs, placement by host labels,
+restarts and re-leases, cluster updates through `fg update` (`docs/features/workers.md`); continuous jobs survive node runtime
+and coordinator restarts, and DDP groups restart whole. Shared clusters have tokens, mutual
+TLS for nodes, the organization boundary (organization tokens; projects group tables, ops and
+jobs inside one organization), SQL over the other projects of the organization
+(`project.table`), read-only shares of single tables to other organizations (`fg share`,
+`org.project.table`, read on an operator node), worker environments without the node's
+cloud credentials, operator nodes that run process workers only under a host policy, host
+policies and client-owned stores per organization (`docs/features/auth.md`). Scale-out runs
+per-row ops over committed tables, and over a new table a source of the same job fills as
+it commits, as partition leases across node runtimes, commits through per-machine commit
+logs that the coordinator fences by lease generation, and an empty catalog is rebuilt from those logs
+(`docs/features/partitions.md`); `by=` keys hash to 4096 buckets, each one call that moves
+with its state. Blobs are packed into `store/blobs.lance`, one fragment per commit.
+Scale-out is measured on up to 4 simulated machines on one 6-core host (network, mount and
+UTS namespaces with shaped links, `benches/cluster_sim.py`); never on separate hardware,
+and never at 10–100 machines. `by=` buckets and DDP ranks run on processes of every node;
+the home node runs their stage, feeds their streams and commits their yields. A job's 1→1
+ops can run in partition leases that push their rows to the home node's streaming calls and
+views before they commit; client queries, uploads and downloads run on a node runtime the
+coordinator picks, except queries of catalog-backed system tables only (`fg.jobs`,
+`fg.ops`, …), which the coordinator answers.
 - [api/fieldgraph.pyi](api/fieldgraph.pyi): the frozen end-user API, the single source of truth.
 - [minimal.py](../examples/minimal.py): a minimal program.
 - [tour/](../examples/tour/tour.py): a shop's graph over four tables plus a section per feature; it asserts every result, in test mode or on a local cluster.

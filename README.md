@@ -5,7 +5,7 @@ nodes that turn tables into tables; a per-cell cache; SQL over everything.
 
 Status: partly implemented. Test mode and a local cluster run most of the design; scale-out
 is measured on up to 4 simulated machines on one host, never at 10–100 machines. What works
-and what does not is in [AGENTS.md](AGENTS.md) ("Status").
+and what does not is in [docs/design.md](docs/design.md), the Status paragraph at its top.
 
 ## Try it
 
