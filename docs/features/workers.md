@@ -162,11 +162,11 @@ At `p.run` the coordinator places every worker definition before it records the 
   closes the connection of the others, which then exit. While a job holds one of them it
   stops nothing and fails, naming the jobs to cancel first. A later job starts them again.
 - A process that exits while still wanted is started again, after 0.1 s doubling to 5 s.
-- A batch that waits for a process of its op to start (admission, a process that never
-  connects) fails its rows after 10 minutes with no process of the op connected, naming
-  why (`no worker process started in 600 s: memory: needs …`). A batch waiting behind busy
-  processes has no deadline; one waiting for a process on another node leaves the
-  deadline to that node.
+- A batch that waits for a process of its op to start (a process that never connects, or
+  admission while no process on the node runs a call) fails its rows after 10 minutes,
+  naming why (`no worker process started in 600 s: memory: needs …`). A batch waiting
+  behind busy processes, or for memory or GPUs that running calls hold, has no deadline;
+  one waiting for a process on another node leaves the deadline to that node.
 - `fg worker start --connect fg://host:port NAME` starts one more process of `NAME` by hand.
   It adds to the `count` processes the node runtime starts; it is not restarted.
   - `fg://host:port` is a node's data port (the `peers to` address `fg node` prints), on
@@ -207,7 +207,8 @@ The node limit (`--memory`) covers the node's buffers and every worker process i
   and the process gets them in `CUDA_VISIBLE_DEVICES`. Until they are free it waits, with
   `reason` "gpu: needs 1, every GPU of gpu-1 is held". The GPUs are free again when the
   process exits; a restart picks again. `docker` and `k3s` request whole devices from the
-  container runtime (`ceil(gpu)`).
+  container runtime (`ceil(gpu)`). Placement still counts a node's GPUs as one sum: three
+  `gpu=0.6` processes fit a 2-GPU node at planning, and the third waits on the node.
 - **Planning.** A worker whose `memory=` is more than every node's limit, and a job whose
   workers placed on one node need more than its limit leaves for workers, are planning
   errors naming the workers and the node.

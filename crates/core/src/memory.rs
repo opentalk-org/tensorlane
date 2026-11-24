@@ -43,6 +43,11 @@ pub const MEMORY_SETTINGS: &[(&str, &str)] = &[
 /// The NVIDIA GPUs of this machine, each by its memory in bytes: from `nvidia-smi`, else
 /// one entry of unknown memory (0) per `/dev/nvidia<N>`.
 pub fn machine_gpus() -> Vec<u64> {
+    static GPUS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    GPUS.get_or_init(detect_gpus).clone()
+}
+
+fn detect_gpus() -> Vec<u64> {
     let smi = std::process::Command::new("nvidia-smi")
         .args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"])
         .output()

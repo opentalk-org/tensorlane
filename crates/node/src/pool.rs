@@ -94,16 +94,23 @@ fn serves(job: &JobState, proc: &Proc, op: &str) -> bool {
         && proc.connected().is_some()
 }
 
-/// Whether a process that may take `op`'s work is up: a connected local process of one of
-/// its workers, or a placement on another node (that node keeps its own deadline).
+/// Whether the wait for `op`'s process makes progress: a connected local process of one of
+/// its workers, a placement on another node (that node keeps its own deadline), or one in
+/// admission behind processes that run calls (a queue, not a stall).
 fn started(node: &NodeHost, job: &JobState, op: &str) -> bool {
     let names = job.workers_of(op);
+    let mine = |p: &Proc| p.project == job.project && names.contains(&p.worker);
+    let procs = node.procs.lock().unwrap();
     job.placement()
         .iter()
         .any(|p| p.node != node.id && p.count > 0 && names.contains(&p.worker))
-        || node.procs.lock().unwrap().values().any(|p| {
-            p.project == job.project && names.contains(&p.worker) && p.connected().is_some()
-        })
+        || procs.values().any(|p| mine(p) && p.connected().is_some())
+        || procs
+            .values()
+            .any(|p| mine(p) && p.waiting.lock().unwrap().is_some())
+            && procs
+                .values()
+                .any(|p| !p.running.lock().unwrap().is_empty())
 }
 
 /// Why no local process of `op`'s workers runs: admission's reason, if one waits.
