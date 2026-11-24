@@ -115,6 +115,8 @@ pub(crate) struct Proc {
     pub admitted: AtomicU64,
     /// The GPUs it holds while it runs, each with the fraction of it (`process` mode).
     pub devices: Mutex<Vec<(usize, f64)>>,
+    /// Why it does not run yet (admission's `fg.workers.reason`).
+    pub waiting: Mutex<Option<String>>,
     /// In `docker` and `k3s` mode, the container or pod it runs in.
     pub container: Mutex<Option<Container>>,
     /// The jobs of the calls running here, one entry per call: a batch until its reply, a

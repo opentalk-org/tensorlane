@@ -162,6 +162,11 @@ At `p.run` the coordinator places every worker definition before it records the 
   closes the connection of the others, which then exit. While a job holds one of them it
   stops nothing and fails, naming the jobs to cancel first. A later job starts them again.
 - A process that exits while still wanted is started again, after 0.1 s doubling to 5 s.
+- A batch that waits for a process of its op to start (admission, a process that never
+  connects) fails its rows after 10 minutes with no process of the op connected, naming
+  why (`no worker process started in 600 s: memory: needs …`). A batch waiting behind busy
+  processes has no deadline; one waiting for a process on another node leaves the
+  deadline to that node.
 - `fg worker start --connect fg://host:port NAME` starts one more process of `NAME` by hand.
   It adds to the `count` processes the node runtime starts; it is not restarted.
   - `fg://host:port` is a node's data port (the `peers to` address `fg node` prints), on

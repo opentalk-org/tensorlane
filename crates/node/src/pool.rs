@@ -21,7 +21,7 @@ use futures::future::BoxFuture;
 use fg_protocol::transport::Peer;
 
 use crate::node::{JobOp, JobState, NodeHost, Proc};
-use crate::wait::LongWait;
+use crate::wait::{LongWait, StartWait};
 
 fn row_error(e: WireError) -> RowError {
     RowError {
@@ -94,6 +94,29 @@ fn serves(job: &JobState, proc: &Proc, op: &str) -> bool {
         && proc.connected().is_some()
 }
 
+/// Whether a process that may take `op`'s work is up: a connected local process of one of
+/// its workers, or a placement on another node (that node keeps its own deadline).
+fn started(node: &NodeHost, job: &JobState, op: &str) -> bool {
+    let names = job.workers_of(op);
+    job.placement()
+        .iter()
+        .any(|p| p.node != node.id && p.count > 0 && names.contains(&p.worker))
+        || node.procs.lock().unwrap().values().any(|p| {
+            p.project == job.project && names.contains(&p.worker) && p.connected().is_some()
+        })
+}
+
+/// Why no local process of `op`'s workers runs: admission's reason, if one waits.
+fn not_started(node: &NodeHost, job: &JobState, op: &str) -> String {
+    let names = job.workers_of(op);
+    let why = node.procs.lock().unwrap().values().find_map(|p| {
+        (p.project == job.project && names.contains(&p.worker))
+            .then(|| p.waiting.lock().unwrap().clone())
+            .flatten()
+    });
+    why.unwrap_or_else(|| format!("no process of workers {names:?} connected to this node"))
+}
+
 /// Claim an idle local process serving `op` with `code` (the version the job keys it by),
 /// if there is one now.
 fn try_local(node: &NodeHost, job: &JobState, op: &str, code: Option<&str>) -> Option<Arc<Proc>> {
@@ -133,6 +156,7 @@ pub(crate) async fn acquire_local_index(
     index: u32,
 ) -> Result<Arc<Proc>> {
     let mut waiting = LongWait::start();
+    let mut start = StartWait::start();
     loop {
         if job.cancelled.load(Ordering::SeqCst) {
             return Err(Error::Cancelled);
@@ -141,6 +165,7 @@ pub(crate) async fn acquire_local_index(
         if let Some(p) = try_local_index(node, job, op, worker, index) {
             return Ok(p);
         }
+        start.round(started(node, job, op), || not_started(node, job, op))?;
         waiting.round(|| waits_for(job, op, &format!("process {index} of worker {worker}")));
         let _ = tokio::time::timeout(Duration::from_secs(1), woken).await;
     }
@@ -157,6 +182,7 @@ pub(crate) async fn acquire_local_shared(
 ) -> Result<Arc<Proc>> {
     let id = format!("{}/{worker}/{index}", job.project);
     let mut waiting = LongWait::start();
+    let mut start = StartWait::start();
     loop {
         if job.cancelled.load(Ordering::SeqCst) {
             return Err(Error::Cancelled);
@@ -168,6 +194,7 @@ pub(crate) async fn acquire_local_shared(
             p.begin(&job.plan.job_id);
             return Ok(p);
         }
+        start.round(started(node, job, op), || not_started(node, job, op))?;
         waiting.round(|| {
             waits_for(
                 job,
@@ -183,6 +210,7 @@ pub(crate) async fn acquire_local_shared(
 /// declared code version runs on the job's home node only, so these run the Python code.
 pub(crate) async fn acquire_local(node: &NodeHost, job: &JobState, op: &str) -> Result<Arc<Proc>> {
     let mut waiting = LongWait::start();
+    let mut start = StartWait::start();
     loop {
         if job.cancelled.load(Ordering::SeqCst) {
             return Err(Error::Cancelled);
@@ -191,6 +219,7 @@ pub(crate) async fn acquire_local(node: &NodeHost, job: &JobState, op: &str) -> 
         if let Some(p) = try_local(node, job, op, None) {
             return Ok(p);
         }
+        start.round(started(node, job, op), || not_started(node, job, op))?;
         waiting.round(|| waits_for(job, op, "an idle process of this node"));
         let _ = tokio::time::timeout(Duration::from_secs(1), woken).await;
     }
@@ -324,6 +353,7 @@ impl Inner {
         }
         let code = self.job.code(op).map(str::to_string);
         let mut waiting = LongWait::start();
+        let mut start = StartWait::start();
         loop {
             if self.job.cancelled.load(Ordering::SeqCst) {
                 return Err(Error::Cancelled);
@@ -376,6 +406,9 @@ impl Inner {
                     }
                 }
             }
+            start.round(started(&self.node, &self.job, op), || {
+                not_started(&self.node, &self.job, op)
+            })?;
             waiting.round(|| waits_for(&self.job, op, &format!("an idle process ({target:?})")));
             let _ = tokio::time::timeout(Duration::from_secs(1), woken).await;
         }
@@ -426,6 +459,7 @@ impl Inner {
             return self.remote_shared(op);
         }
         let mut waiting = LongWait::start();
+        let mut start = StartWait::start();
         loop {
             if self.job.cancelled.load(Ordering::SeqCst) {
                 return Err(Error::Cancelled);
@@ -450,6 +484,9 @@ impl Inner {
                 p.begin(&self.job.plan.job_id);
                 return Ok(Exec::Shared(p));
             }
+            start.round(started(&self.node, &self.job, op), || {
+                not_started(&self.node, &self.job, op)
+            })?;
             waiting
                 .round(|| waits_for(&self.job, op, &format!("a connected process ({target:?})")));
             let _ = tokio::time::timeout(Duration::from_secs(1), woken).await;

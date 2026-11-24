@@ -135,6 +135,7 @@ impl NodeHost {
                 admitted: AtomicU64::new(0),
                 devices: Mutex::default(),
                 container: Mutex::default(),
+                waiting: Mutex::default(),
                 feeds: Mutex::default(),
                 calls: AtomicU32::new(0),
                 declared: Mutex::default(),
@@ -373,6 +374,7 @@ impl NodeHost {
                 (free, devices)
             };
             if let Some(d) = devices.as_ref().filter(|_| bytes <= free) {
+                *proc.waiting.lock().unwrap() = None;
                 self.rebudget();
                 return Some(d.iter().map(|(i, _)| *i).collect());
             }
@@ -390,6 +392,7 @@ impl NodeHost {
             } else {
                 format!("gpu: needs {gpu}, every GPU of {} is held", self.opts.host)
             };
+            *proc.waiting.lock().unwrap() = Some(reason.clone());
             if reason != reported {
                 self.report_worker(proc, "", WorkerStatus::Waiting, Some(reason.clone()))
                     .await;
