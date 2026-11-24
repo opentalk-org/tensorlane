@@ -8,8 +8,11 @@
 //!   each time those tables settle at newer versions, and sends downstream only the rows
 //!   that changed (`run_followed`).
 //! - A stored view records, per run, its definition and the input versions it read. A later
-//!   run over changed inputs diffs those versions and re-joins only the changed `_id`s when
-//!   the query is monotone (no negation, no outer join, no union); otherwise it recomputes.
+//!   run, streaming or not, first catches up (`catch_up`): per changed input, the arms that
+//!   read it re-run over its changed `_id`s at the new and old versions, when the query is
+//!   monotone (no negation, no outer join); otherwise the view is computed in full and the
+//!   rows it no longer gives are deleted. Duplicate `_id`s across runs are checked only for
+//!   unions and arms whose `_id` is not their driving input's (`check_unique`).
 //!
 //! Positions (§3.3): a row-local view inherits its driving input's `_pos`; `UNION ALL` and
 //! unordered set-based views number rows in commit order; `ORDER BY` numbers them in order.
@@ -464,7 +467,7 @@ impl ViewStage {
     }
 
     /// The whole result: callers query one input batch (`run_streaming`) or one diff
-    /// (`maintain`, `deleted_ids`); a full computation streams (`run_whole`).
+    /// (`catch_up`, `deleted_ids`); a full computation streams (`run_whole`).
     async fn query(&self, ctx: &Ctx, sql: &str, snap: &Snapshot) -> Result<Vec<RecordBatch>> {
         ctx.sql
             .query(sql, &Params::None, snap)
@@ -758,7 +761,7 @@ impl ViewStage {
             self.previous(ctx).await?
         };
         if let Some(prev) = previous
-            && let Some(changed) = self.maintain(ctx, &prev, &versions).await?
+            && let Some(changed) = self.catch_up(ctx, &prev, &versions, None).await?
         {
             let n = self.emit_committed(ctx, out, Some(&changed)).await?;
             self.progress(
@@ -1317,16 +1320,22 @@ impl ViewStage {
         Ok(n)
     }
 
-    async fn maintain(
+    /// Bring the view from `prev`'s input versions to `versions` (design rule 5): for each
+    /// changed input, the arms reading it run over its changed rows at the new and the old
+    /// versions; rows only the old versions give are deleted. Rows written go to `out` as they
+    /// are. The `_id`s written or deleted, or `None` when the view needs a full computation:
+    /// not monotone, a diff too large, a version no longer stored, a cap or a system table.
+    async fn catch_up(
         &self,
         ctx: &Arc<Ctx>,
         prev: &Record,
         versions: &BTreeMap<String, u64>,
+        out: Option<&Sender>,
     ) -> Result<Option<HashSet<String>>> {
         let ViewShape::RowLocal {
             arms,
-            union: false,
             monotone: true,
+            ..
         } = &self.shape
         else {
             return Ok(None);
@@ -1339,18 +1348,14 @@ impl ViewStage {
         {
             return Ok(None);
         }
-        let driving = arms.first().and_then(|a| a.driving.clone());
-        let new_snap = Snapshot {
-            driving: driving.clone(),
-            ..self.snapshot(ctx, versions)
-        };
+        let new_snap = self.snapshot(ctx, versions);
         let old_snap = self.snapshot(ctx, &prev.inputs);
         let sink = ctx.sink(&self.name);
         let mut produced: HashSet<String> = HashSet::new();
         let mut before: HashSet<String> = HashSet::new();
         let mut next = 0u64;
         for t in &self.inputs {
-            let (old_v, new_v) = (prev.inputs[t], versions[t]);
+            let (old_v, new_v) = (prev.inputs[t], versions.get(t).copied().unwrap_or(0));
             if old_v == new_v {
                 continue;
             }
@@ -1361,38 +1366,55 @@ impl ViewStage {
             else {
                 return Ok(None);
             };
-            let diff = match diff_versions(&old, &new, hash_row_values, DIFF_ROWS).await? {
-                Diff::Rows(d) if d.is_empty() => continue,
-                Diff::Rows(d) => d,
-                Diff::TooLarge => return Ok(None),
-            };
-            let ids: Vec<String> = diff.ids().cloned().collect();
-            let mut snap = new_snap.clone();
-            snap.only.insert(t.clone(), ids.clone());
+            let ids: Vec<String> =
+                match diff_versions(&old, &new, hash_row_values, DIFF_ROWS).await? {
+                    Diff::Rows(d) if d.is_empty() => continue,
+                    Diff::Rows(d) => d.ids().cloned().collect(),
+                    Diff::TooLarge => return Ok(None),
+                };
             // The snapshots pin the inputs, so rows written here change neither query.
-            let mut out = ctx.sql.query(&self.sql, &Params::None, &snap).await?;
-            while let Some(b) = out.try_next().await.map_err(Error::sql)? {
-                for r in self.finish_rows(ctx, vec![b], &mut next).await? {
+            for arm in arms.iter().filter(|a| a.inputs.contains(t)) {
+                let mut snap = Snapshot {
+                    driving: arm.driving.clone(),
+                    ..new_snap.clone()
+                };
+                snap.only.insert(t.clone(), ids.clone());
+                let rows = self.query(ctx, &arm.sql, &snap).await?;
+                for r in self.finish_rows(ctx, rows, &mut next).await? {
                     produced.extend(strings(&r, "_id").into_iter().flatten());
-                    sink.write(Write::Sync(r)).await?;
+                    sink.write(Write::Sync(r.clone())).await?;
+                    if let Some(o) = out {
+                        o.send(Msg::rows(r, true)).await?;
+                    }
                 }
-            }
-            let mut snap = old_snap.clone();
-            snap.only.insert(t.clone(), ids);
-            let mut out = ctx.sql.query(&self.sql, &Params::None, &snap).await?;
-            while let Some(b) = out.try_next().await.map_err(Error::sql)? {
-                before.extend(strings(&b, "_id").into_iter().flatten());
+                let mut snap = old_snap.clone();
+                snap.only.insert(t.clone(), ids.clone());
+                for b in self.query(ctx, &arm.sql, &snap).await? {
+                    before.extend(strings(&b, "_id").into_iter().flatten());
+                }
             }
         }
         let gone: Vec<String> = before.difference(&produced).cloned().collect();
-        for chunk in gone.chunks(1000) {
+        self.delete_ids(ctx, out, &gone).await?;
+        sink.flush().await?;
+        produced.extend(gone);
+        Ok(Some(produced))
+    }
+
+    /// Delete view rows by `_id`, and tell downstream.
+    async fn delete_ids(&self, ctx: &Arc<Ctx>, out: Option<&Sender>, ids: &[String]) -> Result<()> {
+        let sink = ctx.sink(&self.name);
+        for chunk in ids.chunks(1000) {
             let list: Vec<String> = chunk.iter().map(|i| quote(i)).collect();
             sink.write(Write::Delete(format!("_id IN ({})", list.join(", "))))
                 .await?;
         }
-        sink.flush().await?;
-        produced.extend(gone);
-        Ok(Some(produced))
+        if let Some(o) = out
+            && !ids.is_empty()
+        {
+            o.send(Msg::deleted(ids.to_vec())).await?;
+        }
+        Ok(())
     }
 
     /// A table with sources, some of them live in this job: the others are brought up to
@@ -1601,17 +1623,34 @@ impl ViewStage {
             ctx.wait_done(t).await?;
         }
         let base = self.snapshot(ctx, &fixed);
-        let changed_def = !self.store
-            || ctx.refresh(&self.name)
-            || self.previous(ctx).await?.is_none()
-            || ctx.tables.latest(&self.name).await?.is_none();
+        let prev = match self.store
+            && !ctx.refresh(&self.name)
+            && ctx.tables.latest(&self.name).await?.is_some()
+        {
+            true => self.previous(ctx).await?,
+            false => None,
+        };
+        let changed_def = !self.store || prev.is_none();
         let sink = self.store.then(|| ctx.sink(&self.name));
         let mut next = 0u64;
         // Progress counts input rows of streamed arms and output rows of fixed ones.
         let (mut rows_in, mut done, mut total) = (0u64, 0u64, 0u64);
+        // A stored view run before catches up with its inputs' changes since (deletes and
+        // edits of a listed editable table, changed lookups and fixed arms); one that cannot
+        // is computed in full once its inputs are complete (`full`). A new definition
+        // deletes, at the end, every row this run did not write (`written`).
+        let mut full = false;
+        if let Some(prev) = &prev {
+            let now = self.input_versions(ctx).await?;
+            match self.catch_up(ctx, prev, &now, out.as_ref()).await? {
+                Some(changed) => done += changed.len() as u64,
+                None => full = true,
+            }
+        }
+        let mut written: Option<HashSet<String>> = (self.store && changed_def).then(HashSet::new);
 
-        // Arms over fixed inputs only run once.
-        for arm in arms.iter().filter(|a| a.stream.is_none()) {
+        // Arms over fixed inputs only run once, when nothing earlier holds their rows.
+        for arm in arms.iter().filter(|a| a.stream.is_none() && changed_def) {
             let snap = Snapshot {
                 driving: arm.driving.clone(),
                 ..base.clone()
@@ -1620,12 +1659,11 @@ impl ViewStage {
             for r in self.finish_rows(ctx, out_rows, &mut next).await? {
                 total += r.num_rows() as u64;
                 rows_in += r.num_rows() as u64;
-                if changed_def {
-                    done += r.num_rows() as u64;
+                done += r.num_rows() as u64;
+                if let Some(w) = &mut written {
+                    w.extend(strings(&r, "_id").into_iter().flatten());
                 }
-                if let Some(s) = &sink
-                    && changed_def
-                {
+                if let Some(s) = &sink {
                     s.write(Write::Sync(r.clone())).await?;
                 }
                 if let Some(o) = &out {
@@ -1691,7 +1729,10 @@ impl ViewStage {
                 let fresh = msg.kind.is_fresh() || changed_def;
                 for r in self.finish_rows(ctx, out_rows, &mut next).await? {
                     total += r.num_rows() as u64;
-                    let (written, kept) = match &sink {
+                    let r_ids = r
+                        .project(&[r.schema().index_of("_id").map_err(Error::storage)?])
+                        .map_err(Error::storage)?;
+                    let (changed, kept) = match &sink {
                         Some(_) if !fresh => {
                             let (changed, kept) = self.against_committed(ctx, &r).await?;
                             done += changed.num_rows() as u64;
@@ -1699,14 +1740,17 @@ impl ViewStage {
                         }
                         _ => (r, None),
                     };
+                    if let Some(w) = &mut written {
+                        w.extend(strings(&r_ids, "_id").into_iter().flatten());
+                    }
                     if let Some(s) = &sink
-                        && written.num_rows() > 0
+                        && changed.num_rows() > 0
                     {
-                        s.write(Write::Sync(written.clone())).await?;
+                        s.write(Write::Sync(changed.clone())).await?;
                     }
                     if let Some(o) = &out {
-                        if written.num_rows() > 0 {
-                            o.send(Msg::rows(written, fresh || sink.is_some())).await?;
+                        if changed.num_rows() > 0 {
+                            o.send(Msg::rows(changed, fresh || sink.is_some())).await?;
                         }
                         if let Some(kept) = kept.filter(|k| k.num_rows() > 0) {
                             o.send(Msg::rows(kept, false)).await?;
@@ -1716,8 +1760,37 @@ impl ViewStage {
             }
         }
         if let Some(s) = &sink {
+            if full {
+                for t in &self.inputs {
+                    ctx.wait_done(t).await?;
+                }
+                let snap = self.snapshot(ctx, &self.input_versions(ctx).await?);
+                let mut all = HashSet::new();
+                for arm in &arms {
+                    let snap = Snapshot {
+                        driving: arm.driving.clone(),
+                        ..snap.clone()
+                    };
+                    let rows = self.query(ctx, &arm.sql, &snap).await?;
+                    for r in self.finish_rows(ctx, rows, &mut next).await? {
+                        all.extend(strings(&r, "_id").into_iter().flatten());
+                        done += r.num_rows() as u64;
+                        s.write(Write::Sync(r.clone())).await?;
+                        if let Some(o) = &out {
+                            o.send(Msg::rows(r, true)).await?;
+                        }
+                    }
+                }
+                written = Some(all);
+            }
             s.flush().await?;
-            self.reconcile(ctx).await?;
+            if let Some(w) = &written {
+                self.drop_unwritten(ctx, out.as_ref(), w).await?;
+            }
+            if self.may_repeat_ids() && done > 0 {
+                self.check_unique(ctx).await?;
+            }
+            s.flush().await?;
         }
         // `done` counts changed output rows, which a join can make more than input rows.
         self.progress(ctx, rows_in, done, rows_in.saturating_sub(done));
@@ -1815,74 +1888,61 @@ impl ViewStage {
         Ok((crate::execution::util::take_rows(rows, &changed)?, kept))
     }
 
-    /// After a streaming run: drop view rows whose source rows are gone, and reject duplicate
-    /// `_id`s, by comparing the view with its query over the inputs as they are now.
-    async fn reconcile(&self, ctx: &Arc<Ctx>) -> Result<()> {
+    /// Whether two rows of this view can share an `_id` across batches or runs: an arm whose
+    /// `_id` is not its driving relation's, or several arms.
+    fn may_repeat_ids(&self) -> bool {
+        let arms = self.arms();
+        arms.len() > 1 || arms.iter().any(|a| !a.keeps_id)
+    }
+
+    /// Fail on a duplicate `_id` anywhere in the view's query over its inputs as they are now.
+    async fn check_unique(&self, ctx: &Arc<Ctx>) -> Result<()> {
         let snap = self.snapshot(ctx, &self.input_versions(ctx).await?);
-        let counts = self
+        // Grouped, not `count(DISTINCT)`: the aggregate spills instead of holding every `_id`.
+        let dup = self
             .query(
                 ctx,
-                &format!("SELECT count(*) AS n FROM ({}) AS __fg_q", self.sql),
-                &snap,
-            )
-            .await?;
-        let d = counts
-            .first()
-            .ok_or_else(|| Error::Sql("count query returned nothing".into()))?
-            .column(0)
-            .as_primitive::<arrow::datatypes::Int64Type>()
-            .value(0);
-        // Grouped, not `count(DISTINCT)`: the aggregate spills instead of holding every `_id`.
-        let dup: Vec<RecordBatch> = ctx
-            .sql
-            .query(
                 &format!(
                     "SELECT _id FROM ({}) AS __fg_q GROUP BY _id HAVING count(*) > 1 LIMIT 1",
                     self.sql
                 ),
-                &Params::None,
-                &snap,
-            )
-            .await?
-            .try_collect()
-            .await
-            .map_err(Error::sql)?;
-        if let Some(id) = dup.iter().flat_map(|b| strings(b, "_id")).flatten().next() {
-            return Err(Error::Sql(format!(
-                "view {}: duplicate _id {id:?}",
-                self.name
-            )));
-        }
-        let have = match ctx.tables.latest(&self.name).await? {
-            Some(ds) => ds.count_rows(None).await.map_err(Error::storage)? as i64,
-            None => 0,
-        };
-        if have <= d {
-            return Ok(());
-        }
-        let stale = self
-            .query(
-                ctx,
-                &format!(
-                    "SELECT _id FROM {} WHERE _id NOT IN (SELECT _id FROM ({}) AS __fg_q)",
-                    quote_ident(&self.name),
-                    self.sql
-                ),
                 &snap,
             )
             .await?;
-        let ids: Vec<String> = stale
-            .iter()
-            .flat_map(|b| strings(b, "_id"))
-            .flatten()
-            .collect();
-        let sink = ctx.sink(&self.name);
-        for chunk in ids.chunks(1000) {
-            let list: Vec<String> = chunk.iter().map(|i| quote(i)).collect();
-            sink.write(Write::Delete(format!("_id IN ({})", list.join(", "))))
-                .await?;
+        match dup.iter().flat_map(|b| strings(b, "_id")).flatten().next() {
+            Some(id) => Err(Error::Sql(format!(
+                "view {}: duplicate _id {id:?}",
+                self.name
+            ))),
+            None => Ok(()),
         }
-        sink.flush().await
+    }
+
+    /// Delete the view's rows this run did not write: after a computation of all of it.
+    async fn drop_unwritten(
+        &self,
+        ctx: &Arc<Ctx>,
+        out: Option<&Sender>,
+        written: &HashSet<String>,
+    ) -> Result<()> {
+        let Some(ds) = ctx.tables.latest(&self.name).await? else {
+            return Ok(());
+        };
+        let mut gone = Vec::new();
+        let mut s = ctx
+            .tables
+            .scan_stream(&ds, Some(&["_id".to_string()]), None, ctx.config.batch_rows)
+            .await?;
+        while let Some(b) = s.try_next().await? {
+            gone.extend(
+                strings(&b, "_id")
+                    .into_iter()
+                    .flatten()
+                    .filter(|id| !written.contains(id)),
+            );
+        }
+        self.delete_ids(ctx, out, &gone).await?;
+        ctx.sink(&self.name).flush().await
     }
 }
 

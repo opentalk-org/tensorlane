@@ -727,6 +727,38 @@ def test_edits_to_a_listed_editable_table_reach_a_stored_view(p):
     ]
 
 
+def test_a_streamed_view_catches_up_with_its_fixed_arm(p):
+    # `u` is not listed: its arm is read at a fixed version, and its appends and deletes
+    # since the view's last run reach the view while `t` streams.
+    t = p.table("t", [{"id": "a", "x": 1}])
+    u = p.table("u", [{"id": "b", "x": 2}])
+    v = p.view("v", "SELECT 't:' || _id AS _id, x FROM t UNION ALL SELECT 'u:' || _id AS _id, x FROM u")
+    assert p.run(t, v).wait().status == "succeeded"
+    u.append([{"id": "c", "x": 3}])
+    u.delete("b")
+    t.append([{"id": "d", "x": 4}])
+    j = p.run(t, v).wait()
+    assert j.status == "succeeded", j._error
+    assert [r["_id"] for r in rows(p, "SELECT _id FROM v ORDER BY _id")] == ["t:a", "t:d", "u:c"]
+
+
+def test_a_redefined_streamed_view_keeps_only_its_new_rows(p):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(6)])
+    assert p.run(t, p.view("v", "SELECT _id, x FROM t WHERE x < 4")).wait().status == "succeeded"
+    j = p.run(t, p.view("v", "SELECT _id, x FROM t WHERE x >= 2")).wait()
+    assert j.status == "succeeded", j._error
+    assert [r["_id"] for r in rows(p, "SELECT _id FROM v ORDER BY _id")] == ["2", "3", "4", "5"]
+
+
+def test_a_duplicate_id_made_by_a_later_run_fails_the_view(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    v = p.view("v", "SELECT CAST(x AS VARCHAR) AS _id FROM t")
+    assert p.run(t, v).wait().status == "succeeded"
+    t.append([{"id": "b", "x": 1}])
+    j = p.run(t, v).wait()
+    assert j.status == "failed" and "duplicate _id" in j._error
+
+
 def test_a_left_join_on_parent_keeps_parents_without_children(p):
     docs = p.table("docs", PRODUCE(n=3 * 256))
     parts = p.table("parts", fg.op(split_even, key=None)(docs.x))

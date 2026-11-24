@@ -26,6 +26,11 @@ pub struct Arm {
     /// Live inputs this arm reads as lookups, once they are complete: listed editable tables
     /// of a finite job on the inner side of an outer, anti or semi join, or in a subquery.
     pub lookups: Vec<String>,
+    /// Every table the arm reads, subqueries included.
+    pub inputs: Vec<String>,
+    /// The arm's `_id` is its driving relation's `_id`: unique in it, so the arm alone never
+    /// gives two rows the same `_id` unless a join fans a row out (seen within one query).
+    pub keeps_id: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -351,6 +356,18 @@ fn arm_of(
     lookups.sort();
     lookups.dedup();
     let driving = factors.first().map(|(n, _, _)| n.clone());
+    let mut inputs: Vec<String> = factors
+        .iter()
+        .map(|(n, _, _)| n.clone())
+        .chain(scan.subquery_relations.iter().cloned())
+        .collect();
+    inputs.sort();
+    inputs.dedup();
+    let keeps_id = keeps_driving_id(
+        select,
+        factors.first().map(|(_, a, _)| a.as_str()),
+        factors.len(),
+    );
     let (stream, parents) = match live_factors.as_slice() {
         [] => (None, vec![]),
         [one] => (Some(one.0.clone()), vec![]),
@@ -395,7 +412,42 @@ fn arm_of(
         parents,
         driving,
         lookups,
+        inputs,
+        keeps_id,
     }))
+}
+
+/// The `_id` the select list gives is the driving relation's (alias `d`, of `n` relations).
+fn keeps_driving_id(select: &Select, d: Option<&str>, n: usize) -> bool {
+    use datafusion::sql::sqlparser::ast::SelectItem;
+    let Some(d) = d else { return false };
+    let is_d_id = |e: &Expr| match e {
+        Expr::Identifier(i) => n == 1 && i.value == "_id",
+        Expr::CompoundIdentifier(p) => p.len() == 2 && p[0].value == d && p[1].value == "_id",
+        _ => false,
+    };
+    // Whether each item that yields an `_id` column yields D's.
+    let ids: Vec<bool> = select
+        .projection
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::Wildcard(_) => Some(n == 1),
+            SelectItem::QualifiedWildcard(k, _) => Some(k.to_string().trim_end_matches(".*") == d),
+            SelectItem::ExprWithAlias { expr, alias } => {
+                (alias.value == "_id").then(|| is_d_id(expr))
+            }
+            SelectItem::UnnamedExpr(e @ Expr::Identifier(i)) if i.value == "_id" => {
+                Some(is_d_id(e))
+            }
+            SelectItem::UnnamedExpr(e @ Expr::CompoundIdentifier(p))
+                if p.last().is_some_and(|l| l.value == "_id") =>
+            {
+                Some(is_d_id(e))
+            }
+            _ => None,
+        })
+        .collect();
+    ids == [true]
 }
 
 enum ArmOrWait {
@@ -483,6 +535,8 @@ pub fn classify(
             parents: vec![],
             driving,
             lookups: vec![],
+            inputs: relations_of_query(q),
+            keeps_id: false,
         }];
         monotone = false;
     }
@@ -656,6 +710,29 @@ mod tests {
             panic!()
         };
         assert_eq!(arms[0].stream.as_deref(), Some("s"));
+    }
+
+    #[test]
+    fn arms_that_keep_the_driving_id() {
+        for (sql, keeps) in [
+            ("SELECT _id, x FROM t", true),
+            ("SELECT * FROM t", true),
+            (
+                "SELECT s._id, f.y FROM t s LEFT JOIN u f ON s._id = f._id",
+                true,
+            ),
+            ("SELECT s.*, f.y FROM t s JOIN u f ON s._id = f._id", true),
+            ("SELECT x AS _id FROM t", false),
+            ("SELECT 'a:' || _id AS _id FROM t", false),
+            ("SELECT f._id, s.x FROM t s JOIN u f ON s.k = f.k", false),
+        ] {
+            let ViewShape::RowLocal { arms, .. } =
+                classify(sql, &live(&[]), &unrelated, &no_lookup).unwrap()
+            else {
+                panic!("{sql}")
+            };
+            assert_eq!(arms[0].keeps_id, keeps, "{sql}");
+        }
     }
 
     #[test]
