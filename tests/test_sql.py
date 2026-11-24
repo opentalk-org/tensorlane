@@ -750,6 +750,26 @@ def test_a_redefined_streamed_view_keeps_only_its_new_rows(p):
     assert [r["_id"] for r in rows(p, "SELECT _id FROM v ORDER BY _id")] == ["2", "3", "4", "5"]
 
 
+def test_an_unchanged_rerun_sends_a_stored_view_no_rows_and_edits_still_reach_it(p):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(1000)])
+    t["d"] = fg.op(double)(t.x)
+    v = p.view("v", "SELECT _id, d FROM t WHERE x > 1")
+    u = p.view("u", "SELECT 'a:' || _id AS _id, d FROM t UNION ALL SELECT 'b:' || _id AS _id, d FROM t")
+    assert p.run(t, v, u).wait().status == "succeeded"
+    j = p.run(t, v, u).wait()
+    assert j.status == "succeeded", j._error
+    pr = progress(j)
+    assert (pr["v"]["rows_in"], pr["u"]["rows_in"]) == (0, 0), "covered: no fragment is sent again"
+    t.append([{"id": "new", "x": 50}])
+    t.update("5", x=7)
+    t.delete("6")
+    assert p.run(t, v, u).wait().status == "succeeded"
+    got = {r["_id"]: r["d"] for r in rows(p, "SELECT _id, d FROM v")}
+    assert (got["new"], got["5"], "6" in got, len(got)) == (100, 14, False, 998)
+    assert rows(p, "SELECT count(*) AS n FROM u") == [{"n": 2000}]
+    assert rows(p, "SELECT d FROM u WHERE _id = 'b:5'") == [{"d": 14}]
+
+
 def test_a_duplicate_id_made_by_a_later_run_fails_the_view(p):
     t = p.table("t", [{"id": "a", "x": 1}])
     v = p.view("v", "SELECT CAST(x AS VARCHAR) AS _id FROM t")

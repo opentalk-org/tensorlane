@@ -264,7 +264,11 @@ falls back to a whole recompute plus the full `drop_gone`: slower, never wrong.
   write (one `_id` scan); a view `catch_up` cannot maintain is computed in full once its
   inputs are complete. Duplicates: per-query `seen` as before, plus the GROUP BY check only
   for unions and arms whose `_id` is not their driving input's (`Arm::keeps_id`), and only in
-  runs that wrote rows. An unchanged rerun runs no view query.
+  runs that wrote rows.
+- **Views as covered readers** (measured): a stored row-local view that nothing in the job
+  reads is a step 1 consumer of its inputs (`view::coverage_identity`), so an unchanged rerun
+  sends it no rows and runs 0 view queries (was about 45 for 1,000 rows over two views).
+  Views with listed readers or op columns still take every row.
 - **Test 2 built** (cce4f762): in a follow job whose live inputs are all editable tables, the
   inner sides are lookups and the view runs at each settle (`run_followed`) as a `catch_up`.
   `Arm::keyed` (the driving table, read once, and tables joined on `_id` or read as `_id [NOT]

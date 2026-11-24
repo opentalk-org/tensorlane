@@ -201,6 +201,44 @@ pub fn followed(index: &GraphIndex<'_>, plan: &JobPlan, node: &NodeSpec) -> Resu
     })
 }
 
+/// What makes a stored row-local view a covered reader of its inputs (step 1 coverage):
+/// its bound, version-rewritten SQL. Such a view catches up from version diffs at each run
+/// (`catch_up`), so its input stages need not send it the rows of fragments it already read.
+/// `None` for views that need every row: set-based, writers, follow jobs, samples, refresh.
+pub fn coverage_identity(
+    index: &GraphIndex<'_>,
+    plan: &JobPlan,
+    node: &NodeSpec,
+) -> Result<Option<String>> {
+    let (sql, store, inputs) = bound_sql(node)?;
+    let NodeKind::View { sources, .. } = &node.kind else {
+        return Ok(None);
+    };
+    let Some(name) = index.table_of(&node.id) else {
+        return Ok(None);
+    };
+    if !store
+        || !sources.is_empty()
+        || plan.follow
+        || plan.limit.is_some()
+        || plan.refresh.contains(name)
+    {
+        return Ok(None);
+    }
+    let (rewritten, _) = rewrite_versions(&sql)?;
+    let live = live_inputs(index, plan, &inputs);
+    let shape = classify(
+        &rewritten,
+        &live,
+        &|a, b| index.derives_from(a, b),
+        &lookup_ok(plan, &live),
+    )?;
+    Ok(
+        (!shape.is_set_based() && !fg_store::sql::reads_unversioned(&rewritten))
+            .then_some(rewritten),
+    )
+}
+
 /// The live inputs a view reads row by row in this job: each gets an edge.
 pub fn streams(index: &GraphIndex<'_>, plan: &JobPlan, node: &NodeSpec) -> Result<Vec<String>> {
     let (sql, store, inputs) = bound_sql(node)?;

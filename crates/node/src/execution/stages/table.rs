@@ -998,6 +998,24 @@ impl TableStage {
         let Ok(node) = index.node(&r.node) else {
             return Ok(None);
         };
+        // A stored row-local view that nothing in the job reads takes only the fragments it
+        // has not read yet: it catches up deletes and other inputs from version diffs.
+        if let NodeKind::View { .. } = &node.kind {
+            let Some(sql) = super::view::coverage_identity(index, &ctx.plan, node)? else {
+                return Ok(None);
+            };
+            if !r.sole || !r.children.is_empty() {
+                return Ok(None);
+            }
+            let mut base = Hasher::new("fg-coverage-view");
+            base.field(sql.as_bytes());
+            return Ok(Some(Consumer {
+                name: format!(">{}", index.table_of(&r.node).unwrap_or(&r.node)),
+                base: base.finish(),
+                reads: vec![("rows".into(), Read::Rows { except: vec![] })],
+                keeps_rows: true,
+            }));
+        }
         let NodeKind::Call {
             op,
             key_base,
