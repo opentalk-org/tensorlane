@@ -7,16 +7,16 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use arrow_array::{BinaryArray, RecordBatch};
-use fg_auth::{Access, Grant, Policy, Registry};
+use arrow_array::RecordBatch;
+use fg_auth::{Access, Grant, Policy, Registry, policy_rejects};
 use fg_catalog::{WorkerRow, now_micros};
-use fg_core::{Error, PartitionRange, Result};
+use fg_core::{Error, PartitionRange, Result, parse_memory};
 use fg_protocol::{
-    CallRecord, CommitRecord, ControlPlane, Frame, JobPlan, Message, Placement, Progress,
-    Resources, RunRequest, WorkerSpec,
+    CallRecord, CommitRecord, ControlPlane, DEFAULT_WORKER, Frame, JobPlan, Message, Placement,
+    Progress, Resources, RunRequest, WorkerSpec, worker_specs,
 };
 use fg_store::{CredentialSource, Credentials, StoreOptions};
-use fg_transport::tls::{Authority, ClientAuth, Identity, cert_der, local_names, server_config};
+use fg_transport::tls::{Authority, ClientAuth, cert_der, local_names, server_config};
 use fg_transport::{Address, Incoming, Listener, Peer, Remote};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -28,9 +28,6 @@ mod actors;
 mod fleet;
 pub use fleet::known_stores;
 mod version;
-
-/// The implicit CPU worker serving every op no `p.worker` names (design §3.8).
-pub const DEFAULT_WORKER: &str = "default";
 
 pub struct ServerOptions {
     /// Root of the object store; each project's store is `<root>/<project>`.
@@ -236,26 +233,6 @@ fn store_error(
         },
         reasons.join("; ")
     ))
-}
-
-/// Why a node's host policy rejects a worker of `plan`, if it does.
-pub fn policy_rejects(
-    policy: &Option<Policy>,
-    spec: &WorkerSpec,
-    plan: &JobPlan,
-) -> Option<String> {
-    let p = policy.as_ref()?;
-    if let Some(r) = p.rejects_env(spec.env.as_deref()) {
-        return Some(r);
-    }
-    spec.ops.iter().find_map(|op| {
-        let key = plan
-            .graph
-            .op(op)
-            .map(|o| o.op_key.to_hex())
-            .unwrap_or_default();
-        p.rejects_op(op, &key)
-    })
 }
 
 /// The planning error for a worker no host accepts, with each host's reason.
@@ -650,190 +627,6 @@ fn parse<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T> {
     serde_json::from_value(v.clone()).map_err(Error::protocol)
 }
 
-/// One-row batch holding bytes (blob payloads on the wire).
-pub fn bytes_batch(bytes: &[u8]) -> RecordBatch {
-    RecordBatch::try_from_iter([(
-        "bytes",
-        Arc::new(BinaryArray::from_vec(vec![bytes])) as arrow_array::ArrayRef,
-    )])
-    .expect("one binary column")
-}
-
-/// The bytes a `Fetch` asks for from the blob file at `path`: `len` bytes from `offset` (to
-/// the end without `len`), clipped to the file and to `BLOB_CHUNK`; a larger blob is fetched
-/// piece by piece (`fetch_chunks`).
-pub async fn read_range(path: &std::path::Path, offset: u64, len: Option<u64>) -> Result<Vec<u8>> {
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
-    let mut f = tokio::fs::File::open(path).await?;
-    let size = f.metadata().await?.len();
-    let start = offset.min(size);
-    let n = len
-        .unwrap_or(u64::MAX)
-        .min(fg_store::BLOB_CHUNK as u64)
-        .min(size - start);
-    f.seek(std::io::SeekFrom::Start(start)).await?;
-    let mut out = vec![0; n as usize];
-    f.read_exact(&mut out).await?;
-    Ok(out)
-}
-
-/// Blob `hash` from `peer`, one `Fetch` of `BLOB_CHUNK` bytes after another: a shorter
-/// reply is the last.
-pub fn fetch_chunks(
-    peer: Arc<Peer>,
-    hash: String,
-) -> impl futures::Stream<Item = Result<Vec<u8>>> + Send {
-    futures::stream::try_unfold(Some(0u64), move |at| {
-        let (peer, hash) = (peer.clone(), hash.clone());
-        async move {
-            let Some(at) = at else {
-                return Ok(None);
-            };
-            let reply = peer
-                .request(Frame::new(Message::Fetch {
-                    seq: peer.seq(),
-                    hash,
-                    offset: at,
-                    len: Some(fg_store::BLOB_CHUNK as u64),
-                }))
-                .await?;
-            let bytes = batch_bytes(reply.body.as_ref())?;
-            let next = (bytes.len() == fg_store::BLOB_CHUNK).then(|| at + bytes.len() as u64);
-            Ok(Some((bytes, next)))
-        }
-    })
-}
-
-/// Send a blob to `peer` as `put_blob` requests of `BLOB_CHUNK` bytes each (`upload`,
-/// `last`); returns its hash.
-pub async fn upload(peer: &Peer, mut from: impl tokio::io::AsyncRead + Unpin) -> Result<String> {
-    use tokio::io::AsyncReadExt;
-    let upload = fg_core::new_call_id();
-    let mut part = vec![0; fg_store::BLOB_CHUNK];
-    loop {
-        let mut n = 0;
-        while n < part.len() {
-            match from.read(&mut part[n..]).await? {
-                0 => break,
-                k => n += k,
-            }
-        }
-        let last = n < part.len();
-        let args = json!({"upload": upload, "last": last});
-        let f = peer
-            .call_frame("put_blob", args, Some(bytes_batch(&part[..n])))
-            .await?;
-        if last {
-            let Message::Reply { value, .. } = f.message else {
-                return Err(Error::Protocol(format!(
-                    "put_blob: got {}",
-                    f.message.name()
-                )));
-            };
-            return serde_json::from_value(value).map_err(Error::protocol);
-        }
-    }
-}
-
-/// The bytes of a `bytes_batch`.
-pub fn batch_bytes(body: Option<&RecordBatch>) -> Result<Vec<u8>> {
-    let b = body.ok_or_else(|| Error::Protocol("missing bytes body".into()))?;
-    let col = b
-        .column_by_name("bytes")
-        .and_then(|c| c.as_any().downcast_ref::<BinaryArray>())
-        .ok_or_else(|| Error::Protocol("body has no bytes column".into()))?;
-    Ok(col.value(0).to_vec())
-}
-
-/// How long a client tries a node runtime's data port when the relay fails too.
-const DIRECT: std::time::Duration = std::time::Duration::from_secs(3);
-/// How long a client's direct dial of a node runtime goes alone before the relay joins it.
-const RELAY_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// A client's data connection: the node runtime the coordinator at `coord` (dialed at
-/// `coord_addr`) picks for `project` (`data_node`).
-pub async fn data_peer(
-    coord: &Peer,
-    coord_addr: &Address,
-    ca_pem: &str,
-    project: &str,
-) -> Result<Arc<Peer>> {
-    node_peer(coord, coord_addr, ca_pem, project, "data_node", json!({})).await
-}
-
-/// A client's connection to the node runtime the coordinator names when asked `method`
-/// (`data_node`, `actor_open`), with the cluster CA and the one-time ticket it hands out.
-/// Queries, uploads, blob downloads and actor calls go over it. It dials the node directly,
-/// then also through the coordinator's relay, and keeps the first connection that answers;
-/// the relay passes the connection's bytes on without reading them.
-pub async fn node_peer(
-    coord: &Peer,
-    coord_addr: &Address,
-    ca_pem: &str,
-    project: &str,
-    method: &str,
-    args: Value,
-) -> Result<Arc<Peer>> {
-    let tls = fg_transport::tls::client_config(ca_pem, None)?;
-    let hello = |role: &str, grant: &Value| Message::Hello {
-        process: std::process::id().to_string(),
-        role: role.into(),
-        project: project.to_string(),
-        worker: None,
-        ops: vec![],
-        language: "rust".into(),
-        resources: Default::default(),
-        transports: vec![],
-        host: fg_transport::tls::hostname().unwrap_or_default(),
-        labels: vec![],
-        listen: None,
-        token: grant["ticket"].as_str().map(str::to_string),
-        code: Default::default(),
-    };
-    let node = |grant: &Value| {
-        grant["addr"]
-            .as_str()
-            .ok_or_else(|| Error::Protocol(format!("{method} without an address")))
-            .and_then(Address::parse)
-    };
-    let grant = coord.call(method, args.clone()).await?;
-    let addr = node(&grant)?;
-    // The relay starts once the direct dial failed or had `RELAY_AFTER` to answer: a client
-    // that reaches the node never relays. Ending the direct dial drops `tried`.
-    let (tried, direct_ended) = tokio::sync::oneshot::channel::<()>();
-    let direct = async {
-        let _tried = tried;
-        tokio::time::timeout(
-            DIRECT,
-            fg_transport::dial(&addr, hello("client", &grant), Some(tls.clone())),
-        )
-        .await
-        .map_err(|_| Error::Protocol(format!("no answer from {addr} in {DIRECT:?}")))?
-    };
-    // The relay needs its own ticket: the direct dial may have spent the first one.
-    let relay = async {
-        let _ = tokio::time::timeout(RELAY_AFTER, direct_ended).await;
-        let grant = coord.call(method, args).await?;
-        let addr = node(&grant)?;
-        fg_transport::dial_through(
-            coord_addr,
-            hello("relay", &grant),
-            &addr,
-            hello("client", &grant),
-            tls.clone(),
-        )
-        .await
-    };
-    use futures::future::Either;
-    let (conn, h) = match futures::future::select(Box::pin(direct), Box::pin(relay)).await {
-        Either::Left((Ok(c), _)) | Either::Right((Ok(c), _)) => c,
-        Either::Left((Err(e @ Error::PermissionDenied(_)), _)) => return Err(e),
-        Either::Left((Err(_), relay)) => relay.await?,
-        Either::Right((Err(_), direct)) => direct.await?,
-    };
-    Ok(Peer::start(conn, h).0)
-}
-
 /// Whether a host with `labels` matches a worker's `hosts=`.
 pub(crate) fn host_matches(hosts: &[String], labels: &[String]) -> bool {
     hosts.iter().any(|h| h == "*" || labels.contains(h))
@@ -972,41 +765,6 @@ fn producer_nodes(
         })
         .map(|p| p.node.clone())
         .collect()
-}
-
-/// Worker definitions of a plan plus the implicit `default` worker for unassigned ops.
-pub fn worker_specs(plan: &JobPlan) -> Vec<WorkerSpec> {
-    let mut specs = plan.graph.workers.clone();
-    let assigned: std::collections::BTreeSet<&str> = specs
-        .iter()
-        .flat_map(|w| w.ops.iter().map(String::as_str))
-        .collect();
-    let unassigned: Vec<String> = plan
-        .graph
-        .ops
-        .iter()
-        .filter(|o| !assigned.contains(o.name.as_str()))
-        .map(|o| o.name.clone())
-        .collect();
-    specs.retain(|w| !w.ops.is_empty() && w.name != DEFAULT_WORKER);
-    specs.push(WorkerSpec {
-        name: DEFAULT_WORKER.into(),
-        ops: unassigned,
-        env: None,
-        cpu: 1.0,
-        gpu: 0.0,
-        memory: "4GB".into(),
-        count: 1,
-        hosts: vec!["*".into()],
-        fused: false,
-    });
-    specs
-}
-
-/// Bytes in a memory string like `4GB` or `512MB`.
-pub fn parse_memory(s: &str) -> Result<u64> {
-    fg_core::parse_size(s)
-        .map_err(|_| Error::Definition(format!("memory={s:?} is not like \"4GB\"")))
 }
 
 /// The projects of one organization, as the coordinator holds them.
@@ -3483,14 +3241,6 @@ impl MessageArgs for Frame {
     }
 }
 
-/// The identity a node got when it joined.
-pub fn identity_from(v: &Value) -> Result<Identity> {
-    Ok(Identity {
-        cert_pem: arg_str(v, "cert")?.to_string(),
-        key_pem: arg_str(v, "key")?.to_string(),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3594,26 +3344,5 @@ mod tests {
         deal(&asr, &candidates, "a", &near, &specs, &mut out).unwrap();
         assert_eq!(out[1].node, "b");
         assert_eq!(out[1].count, 2);
-    }
-}
-
-#[cfg(test)]
-mod range_tests {
-    use super::read_range;
-
-    #[tokio::test]
-    async fn a_fetch_range_is_clipped_to_the_blob_and_to_a_chunk() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("b");
-        let b: Vec<u8> = (0..fg_store::BLOB_CHUNK + 300)
-            .map(|i| (i % 256) as u8)
-            .collect();
-        std::fs::write(&path, &b).unwrap();
-        let read = |o, l| read_range(&path, o, l);
-        assert_eq!(read(100, Some(100)).await.unwrap(), &b[100..200]);
-        assert_eq!(read(0, None).await.unwrap(), &b[..fg_store::BLOB_CHUNK]);
-        let tail = fg_store::BLOB_CHUNK as u64 + 200;
-        assert_eq!(read(tail, Some(500)).await.unwrap(), &b[tail as usize..]);
-        assert!(read(b.len() as u64 + 1, None).await.unwrap().is_empty());
     }
 }

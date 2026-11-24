@@ -7,7 +7,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use fg_core::{Error, Result};
+use crate::{Error, Result};
 
 /// The fieldgraph version this process runs.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

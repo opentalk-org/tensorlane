@@ -6,7 +6,7 @@ mod policy;
 mod registry;
 mod sts;
 
-pub use policy::Policy;
+pub use policy::{Policy, policy_rejects};
 pub use registry::{
     Access, Grant, LOCAL_ORG, Registry, check_name, org_of, project_name, random_hex,
 };

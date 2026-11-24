@@ -8,7 +8,7 @@ use arrow::array::{
     RecordBatchIterator,
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use fg_core::{Error, Result};
+use fg_core::{BLOB_CHUNK, Error, Result};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use lance::Dataset;
@@ -41,9 +41,6 @@ const HASH_INDEX: &str = "hash_idx";
 const LOOKUP: usize = 1000;
 /// Bytes of small blobs per write batch.
 const BATCH_BYTES: usize = 8 << 20;
-/// Bytes of one piece of a blob as it is written, read or sent: a larger blob never sits
-/// whole in memory.
-pub const BLOB_CHUNK: usize = 8 << 20;
 /// Unindexed rows that make a commit merge them into the hash index.
 const UNINDEXED_ROWS: u64 = 10_000;
 /// Unindexed packs that make a commit index them as a delta.

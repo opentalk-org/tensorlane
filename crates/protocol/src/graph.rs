@@ -600,3 +600,35 @@ impl JobPlan {
         self.limit.filter(|_| self.live_tables.contains(table))
     }
 }
+
+/// The implicit CPU worker serving every op no `p.worker` names (design §3.8).
+pub const DEFAULT_WORKER: &str = "default";
+
+/// Worker definitions of a plan plus the implicit `default` worker for unassigned ops.
+pub fn worker_specs(plan: &JobPlan) -> Vec<WorkerSpec> {
+    let mut specs = plan.graph.workers.clone();
+    let assigned: std::collections::BTreeSet<&str> = specs
+        .iter()
+        .flat_map(|w| w.ops.iter().map(String::as_str))
+        .collect();
+    let unassigned: Vec<String> = plan
+        .graph
+        .ops
+        .iter()
+        .filter(|o| !assigned.contains(o.name.as_str()))
+        .map(|o| o.name.clone())
+        .collect();
+    specs.retain(|w| !w.ops.is_empty() && w.name != DEFAULT_WORKER);
+    specs.push(WorkerSpec {
+        name: DEFAULT_WORKER.into(),
+        ops: unassigned,
+        env: None,
+        cpu: 1.0,
+        gpu: 0.0,
+        memory: "4GB".into(),
+        count: 1,
+        hosts: vec!["*".into()],
+        fused: false,
+    });
+    specs
+}

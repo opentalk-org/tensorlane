@@ -8,6 +8,7 @@
 mod arena;
 mod buffers;
 mod conn;
+mod data;
 #[allow(unsafe_code)]
 mod liveness;
 mod net;
@@ -19,6 +20,9 @@ pub mod tls;
 
 pub use buffers::body_bytes;
 pub use conn::{Conn, Remote, TransportKind, direct_pair, supported};
+pub use data::{
+    batch_bytes, bytes_batch, data_peer, fetch_chunks, identity_from, node_peer, read_range, upload,
+};
 
 pub use net::{Address, Incoming, Listener, dial, dial_through};
 

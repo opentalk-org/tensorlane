@@ -15,7 +15,6 @@ fg-catalog.workspace = true
 fg-tables.workspace = true
 fg-sql.workspace = true
 fg-system.workspace = true
-fg-jobs.workspace = true
 fg-execution.workspace = true
 fg-transport.workspace = true
 fg-auth.workspace = true

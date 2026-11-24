@@ -7,7 +7,7 @@ use fg_core::{Error, Result};
 use serde_json::{Value, json};
 
 use super::{NodeEntry, Server, arg_str};
-use crate::update::{self, VERSION, Wanted};
+use fg_core::update::{self, VERSION, Wanted};
 
 pub(super) fn load(state_dir: &std::path::Path) -> Result<Option<String>> {
     match std::fs::read_to_string(state_dir.join("version")) {

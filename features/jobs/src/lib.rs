@@ -10,14 +10,9 @@ mod diagram;
 mod host;
 mod server;
 mod streaming;
-pub mod update;
 mod writers;
 
 pub use coordinator::{Coordinator, JobOutcome};
 pub use diagram::{diagram, draw, draw_json, graph};
 pub use host::ProjectHost;
-pub use server::{
-    DEFAULT_WORKER, Server, ServerOptions, batch_bytes, bytes_batch, data_peer, fetch_chunks,
-    identity_from, known_stores, node_peer, parse_memory, policy_rejects, read_range, upload,
-    worker_specs,
-};
+pub use server::{Server, ServerOptions, known_stores};

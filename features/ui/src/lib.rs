@@ -143,7 +143,8 @@ impl Cluster {
         {
             return Ok(p.clone());
         }
-        let p = fg_jobs::data_peer(&self.coord, &self.address, &self.ca, &self.project).await?;
+        let p =
+            fg_transport::data_peer(&self.coord, &self.address, &self.ca, &self.project).await?;
         *data = Some(p.clone());
         Ok(p)
     }
@@ -213,7 +214,7 @@ impl Backend for Cluster {
     fn blob(&self, hash: String) -> BoxFuture<'_, Result<Vec<u8>>> {
         Box::pin(async move {
             let peer = self.data().await?;
-            fg_jobs::fetch_chunks(peer, hash).try_concat().await
+            fg_transport::fetch_chunks(peer, hash).try_concat().await
         })
     }
 }

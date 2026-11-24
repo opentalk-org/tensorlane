@@ -57,7 +57,7 @@ impl WorkerLink {
             Some(id) => {
                 let v: Value = serde_json::from_str(&id).map_err(|e| to_py(Error::protocol(e)))?;
                 let ca = v["ca"].as_str().unwrap_or_default();
-                let id = fg_jobs::identity_from(&v).map_err(to_py)?;
+                let id = fg_transport::identity_from(&v).map_err(to_py)?;
                 let tls = fg_transport::tls::client_config(ca, Some(&id)).map_err(to_py)?;
                 (Address::parse(&address).map_err(to_py)?, Some(tls))
             }
@@ -179,7 +179,7 @@ impl WorkerLink {
                     if method == "put_blob" {
                         let path = args["path"].as_str().unwrap_or_default();
                         let file = tokio::fs::File::open(path).await?;
-                        return Ok(Value::String(fg_jobs::upload(&peer, file).await?));
+                        return Ok(Value::String(fg_transport::upload(&peer, file).await?));
                     }
                     let f = peer.call_frame(&method, args, None).await?;
                     let Message::Reply { value, .. } = f.message else {
@@ -190,7 +190,7 @@ impl WorkerLink {
                     };
                     match f.body {
                         Some(b) => {
-                            let bytes = fg_jobs::batch_bytes(Some(&b))?;
+                            let bytes = fg_transport::batch_bytes(Some(&b))?;
                             let name = blake3::hash(&bytes).to_hex().to_string();
                             Ok(Value::String(cache_file(&name, &bytes)?))
                         }
@@ -209,7 +209,8 @@ impl WorkerLink {
         py.detach(|| {
             self.rt.block_on(async move {
                 if peer.kind == fg_transport::TransportKind::Tcp {
-                    return cache_chunks(&hash, fg_jobs::fetch_chunks(peer, hash.clone())).await;
+                    return cache_chunks(&hash, fg_transport::fetch_chunks(peer, hash.clone()))
+                        .await;
                 }
                 let msg = Message::Fetch {
                     seq: peer.seq(),

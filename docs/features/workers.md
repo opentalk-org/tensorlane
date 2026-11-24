@@ -55,7 +55,7 @@ reaches a worker, and what the deployment modes do. The semantics are in
   coordinator with a `Hello` of role `relay` and a fresh ticket. The coordinator connects to
   the node that ticket is for and copies bytes both ways (`Incoming::pass_through`); the
   client's TLS session with the node runs inside them. Actor handles open their connection
-  the same way (`fg_jobs::node_peer`).
+  the same way (`fg_transport::node_peer`).
 - Edits of editable tables (`p.table` rows, `append`, `update`, `delete`) run on the data
   node in two phases, as a job's commits do. The node writes the rows as files (an
   uncommitted Lance transaction; an upsert also deletes the rows it replaces in the same
@@ -426,7 +426,7 @@ Rust serving the per-row op `double`.
 ## Updates
 
 `fg update VERSION|latest` sets the fieldgraph version the cluster runs
-(`features/jobs/src/update.rs`, `server/version.rs`).
+(`crates/core/src/update.rs`, `features/jobs/src/server/version.rs`).
 
 ```
   fg update 0.2.0 ──> coordinator: uv pip install fieldgraph==0.2.0 into its Python,

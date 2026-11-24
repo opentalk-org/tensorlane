@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use fg_core::{Error, Result};
+use fg_protocol::{JobPlan, WorkerSpec};
 use serde::{Deserialize, Serialize};
 
 /// What a host accepts (`fg node --policy FILE`, `fg token create --node --policy FILE`):
@@ -48,6 +49,26 @@ impl Policy {
         (!self.envs.contains(&env.map(str::to_string)))
             .then(|| format!("env {env:?} is not in the host policy"))
     }
+}
+
+/// Why a node's host policy rejects a worker of `plan`, if it does.
+pub fn policy_rejects(
+    policy: &Option<Policy>,
+    spec: &WorkerSpec,
+    plan: &JobPlan,
+) -> Option<String> {
+    let p = policy.as_ref()?;
+    if let Some(r) = p.rejects_env(spec.env.as_deref()) {
+        return Some(r);
+    }
+    spec.ops.iter().find_map(|op| {
+        let key = plan
+            .graph
+            .op(op)
+            .map(|o| o.op_key.to_hex())
+            .unwrap_or_default();
+        p.rejects_op(op, &key)
+    })
 }
 
 #[cfg(test)]

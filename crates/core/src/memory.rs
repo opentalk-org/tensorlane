@@ -250,6 +250,11 @@ impl Drop for Holder {
     }
 }
 
+/// Bytes in a memory string like `4GB` or `512MB`.
+pub fn parse_memory(s: &str) -> crate::Result<u64> {
+    parse_size(s).map_err(|_| crate::Error::Definition(format!("memory={s:?} is not like \"4GB\"")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -11,6 +11,7 @@ mod ids;
 mod logging;
 mod memory;
 mod partition;
+pub mod update;
 
 pub use config::Config;
 pub use error::{Error, Result};
@@ -19,6 +20,10 @@ pub use ids::{SOURCE_COLUMN, SYSTEM_COLUMNS, new_call_id, new_job_id, new_store_
 pub use logging::init_logging;
 pub use memory::{
     Budget, FLOOR_BATCHES, Holder, MEMORY_SETTINGS, MIN_BUFFERS, STORED_WINDOW, headroom,
-    machine_gpus, machine_memory, parse_limit, parse_size,
+    machine_gpus, machine_memory, parse_limit, parse_memory, parse_size,
 };
 pub use partition::{PART_SPACE, PartitionRange, partition_hash, partition_of};
+
+/// Bytes of one piece of a blob as it is written, read or sent: a larger blob never sits
+/// whole in memory.
+pub const BLOB_CHUNK: usize = 8 << 20;
