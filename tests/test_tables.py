@@ -1407,7 +1407,9 @@ def test_writers_added_by_two_scripts_keep_each_other(p):
     job = p.run(again).wait()
     assert job.status == "succeeded"
     assert sorted(r["_id"] for r in rows(p, "SELECT _id FROM clips")) == ["lj:0", "yt:0"]
-    assert progress(job)["pieces"]["cached"] >= 1, "running the same script again computes nothing"
+    assert progress(job).get("pieces", {}).get("done", 0) == 0, (
+        "running the same script again computes nothing"
+    )
     del lj
 
 

@@ -656,10 +656,15 @@ One rule decides what a listed streaming call does:
   or `FOR VERSION AS OF`), which are lookups, whatever the join type.
   `NOT IN (SELECT _id FROM t FOR VERSION AS OF …)` is such a lookup. Of two live inputs,
   only inner joins stream: on `_parent = _id`, or on `_id` with one input upstream of the
-  other (a view of `t` joined back to `t`).
+  other (a view of `t` joined back to `t`). Only the side an outer, anti or semi join keeps
+  whole streams: a live input on its inner side (`samples s LEFT JOIN fixes f`, `NOT IN
+  (SELECT _id FROM reviews)`) is, in a finite job, a listed editable table read as a lookup
+  once complete; anything else makes the view wait (a follow job recomputes it at each
+  settle).
 - **Waits for complete inputs:** `GROUP BY`, `DISTINCT`, aggregates, window functions,
-  `ORDER BY`, `LIMIT`, subqueries over a live input, outer joins (`LEFT`, `RIGHT`, `FULL`,
-  anti) of two live inputs, other joins of two live inputs, and joins of more than two
+  `ORDER BY`, `LIMIT`, subqueries over a live input, a live input on the inner side of an
+  outer, anti or semi join (other than a finite job's listed editable table), other joins of
+  two live inputs, and joins of more than two
   (`crates/store/src/sql/classify.rs`). This is rule 5: correct either way, only the start time
   differs. For per-key logic that must stream, use a streaming function with `by=`, and
   have it yield whole rows instead of joining its output back.

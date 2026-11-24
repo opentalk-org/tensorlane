@@ -23,6 +23,9 @@ pub struct Arm {
     pub parents: Vec<String>,
     /// The first relation of the arm's `FROM`: its positions are inherited.
     pub driving: Option<String>,
+    /// Live inputs this arm reads as lookups, once they are complete: listed editable tables
+    /// of a finite job on the inner side of an outer, anti or semi join, or in a subquery.
+    pub lookups: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -195,6 +198,7 @@ fn arm_of(
     select: &Select,
     live: &BTreeSet<String>,
     upstream: &dyn Fn(&str, &str) -> bool,
+    lookup_ok: &dyn Fn(&str) -> bool,
     monotone: &mut bool,
 ) -> Result<ArmOrWait> {
     if select.distinct.is_some() {
@@ -229,21 +233,47 @@ fn arm_of(
     if let Some(a) = scan.aggregate {
         return Ok(ArmOrWait::Wait(format!("the aggregate {a}()")));
     }
-    if let Some(t) = scan.subquery_relations.iter().find(|t| live.contains(*t)) {
-        return Ok(ArmOrWait::Wait(format!(
-            "a subquery over the live input {t}"
-        )));
+    let mut lookups: Vec<String> = Vec::new();
+    for t in scan.subquery_relations.iter().filter(|t| live.contains(*t)) {
+        if !lookup_ok(t) {
+            return Ok(ArmOrWait::Wait(format!(
+                "a subquery over the live input {t}"
+            )));
+        }
+        lookups.push(t.clone());
     }
     *monotone &= !scan.negated_subquery;
 
-    // (name, alias) of every relation in FROM / JOIN, and the join constraints.
-    let mut factors: Vec<(String, String)> = Vec::new();
+    // (name, alias, inner) of every relation in FROM / JOIN, `inner` when it is on the side
+    // an outer, anti or semi join does not keep whole; and the join constraints.
+    let mut factors: Vec<(String, String, bool)> = Vec::new();
     // Each join constraint, and whether its join is outer.
     let mut ons: Vec<(&Expr, bool)> = Vec::new();
     for twj in &select.from {
         let mut all = vec![&twj.relation];
+        let mut inner = vec![false];
         for j in &twj.joins {
             all.push(&j.relation);
+            match &j.join_operator {
+                JoinOperator::Left(_)
+                | JoinOperator::LeftOuter(_)
+                | JoinOperator::Anti(_)
+                | JoinOperator::LeftAnti(_)
+                | JoinOperator::Semi(_)
+                | JoinOperator::LeftSemi(_) => inner.push(true),
+                JoinOperator::Right(_)
+                | JoinOperator::RightOuter(_)
+                | JoinOperator::RightAnti(_)
+                | JoinOperator::RightSemi(_) => {
+                    inner.iter_mut().for_each(|i| *i = true);
+                    inner.push(false);
+                }
+                JoinOperator::FullOuter(_) => {
+                    inner.iter_mut().for_each(|i| *i = true);
+                    inner.push(true);
+                }
+                _ => inner.push(false),
+            }
             let (outer, constraint) = match &j.join_operator {
                 JoinOperator::Join(c) | JoinOperator::Inner(c) | JoinOperator::StraightJoin(c) => {
                     (false, Some(c))
@@ -267,7 +297,7 @@ fn arm_of(
                 ons.push((e, outer));
             }
         }
-        for f in all {
+        for (f, inner) in all.into_iter().zip(inner) {
             match f {
                 TableFactor::Table { name, alias, .. } => {
                     let n = object_name(&name.0);
@@ -275,16 +305,19 @@ fn arm_of(
                         .as_ref()
                         .map(|a| a.name.value.clone())
                         .unwrap_or(n.clone());
-                    factors.push((n, a));
+                    factors.push((n, a, inner));
                 }
                 TableFactor::Derived { subquery, .. } => {
-                    if let Some(t) = relations_of_query(subquery)
+                    for t in relations_of_query(subquery)
                         .into_iter()
-                        .find(|t| live.contains(t))
+                        .filter(|t| live.contains(t))
                     {
-                        return Ok(ArmOrWait::Wait(format!(
-                            "a subquery over the live input {t}"
-                        )));
+                        if !lookup_ok(&t) {
+                            return Ok(ArmOrWait::Wait(format!(
+                                "a subquery over the live input {t}"
+                            )));
+                        }
+                        lookups.push(t);
                     }
                     // Its aggregates, unions and outer joins are not seen here.
                     *monotone = false;
@@ -297,12 +330,27 @@ fn arm_of(
     let mut read: BTreeSet<&str> = BTreeSet::new();
     *monotone &= factors
         .iter()
-        .map(|(n, _)| n.as_str())
+        .map(|(n, _, _)| n.as_str())
         .chain(scan.subquery_relations.iter().map(String::as_str))
         .all(|n| read.insert(n));
-    let live_factors: Vec<&(String, String)> =
-        factors.iter().filter(|(n, _)| live.contains(n)).collect();
-    let driving = factors.first().map(|(n, _)| n.clone());
+    // A live input on an inner side is never streamed: each of its rows would re-emit every
+    // row of the kept side, and its deletes would delete them. A listed editable table of a
+    // finite job is read as a lookup once complete; any other makes the view set-based.
+    let mut live_factors: Vec<(String, String)> = Vec::new();
+    for (n, a, inner) in factors.iter().filter(|(n, _, _)| live.contains(n)) {
+        match (inner, lookup_ok(n)) {
+            (false, _) => live_factors.push((n.clone(), a.clone())),
+            (true, true) => lookups.push(n.clone()),
+            (true, false) => {
+                return Ok(ArmOrWait::Wait(format!(
+                    "the live input {n} on the inner side of an outer, anti or semi join"
+                )));
+            }
+        }
+    }
+    lookups.sort();
+    lookups.dedup();
+    let driving = factors.first().map(|(n, _, _)| n.clone());
     let (stream, parents) = match live_factors.as_slice() {
         [] => (None, vec![]),
         [one] => (Some(one.0.clone()), vec![]),
@@ -346,6 +394,7 @@ fn arm_of(
         stream,
         parents,
         driving,
+        lookups,
     }))
 }
 
@@ -380,10 +429,12 @@ fn union_arms<'a>(s: &'a SetExpr, out: &mut Vec<&'a SetExpr>) -> std::result::Re
 
 /// Classify a view's SQL (parameters bound, versions rewritten) given its live inputs.
 /// `upstream(a, b)`: input `a`'s rows are produced from input `b`'s.
+/// `lookup_ok(t)`: live input `t` may be read as a lookup once complete (§ `Arm::lookups`).
 pub fn classify(
     sql: &str,
     live: &BTreeSet<String>,
     upstream: &dyn Fn(&str, &str) -> bool,
+    lookup_ok: &dyn Fn(&str) -> bool,
 ) -> Result<ViewShape> {
     let stmts = Parser::parse_sql(&GenericDialect {}, sql).map_err(Error::sql)?;
     let [Statement::Query(q)] = stmts.as_slice() else {
@@ -418,7 +469,7 @@ pub fn classify(
             }
             continue;
         };
-        match arm_of(sel, live, upstream, &mut monotone)? {
+        match arm_of(sel, live, upstream, lookup_ok, &mut monotone)? {
             ArmOrWait::Arm(a) => arms.push(a),
             ArmOrWait::Wait(reason) => return set_based(reason),
         }
@@ -431,6 +482,7 @@ pub fn classify(
             stream: None,
             parents: vec![],
             driving,
+            lookups: vec![],
         }];
         monotone = false;
     }
@@ -522,6 +574,10 @@ mod tests {
         false
     }
 
+    fn no_lookup(_: &str) -> bool {
+        false
+    }
+
     #[test]
     fn unversioned_reads() {
         assert!(reads_unversioned("SELECT _id FROM t WHERE ts < now()"));
@@ -539,7 +595,7 @@ mod tests {
             "SELECT t._id, t.x FROM f JOIN t ON t._id = f._id",
         ] {
             let ViewShape::RowLocal { arms, .. } =
-                classify(sql, &live(&["t", "f"]), &f_from_t).unwrap()
+                classify(sql, &live(&["t", "f"]), &f_from_t, &no_lookup).unwrap()
             else {
                 panic!("{sql}")
             };
@@ -548,10 +604,58 @@ mod tests {
         }
         let outer = "SELECT t._id FROM t LEFT JOIN f ON f._id = t._id";
         assert!(
-            classify(outer, &live(&["t", "f"]), &f_from_t)
+            classify(outer, &live(&["t", "f"]), &f_from_t, &no_lookup)
                 .unwrap()
                 .is_set_based()
         );
+    }
+
+    #[test]
+    fn a_live_input_on_an_inner_side_is_never_streamed() {
+        let join =
+            "SELECT s._id, coalesce(f.text, s.t) AS text FROM s LEFT JOIN f ON s._id = f._id";
+        let editable = |t: &str| t == "f";
+        // Only `f` live: read as a lookup in a finite job, set-based in a follow job.
+        let ViewShape::RowLocal { arms, .. } =
+            classify(join, &live(&["f"]), &unrelated, &editable).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (arms[0].stream.as_deref(), arms[0].lookups.clone()),
+            (None, vec!["f".into()])
+        );
+        assert!(
+            classify(join, &live(&["f"]), &unrelated, &no_lookup)
+                .unwrap()
+                .is_set_based()
+        );
+        // Both live: `s` streams, `f` is a lookup.
+        let ViewShape::RowLocal { arms, .. } =
+            classify(join, &live(&["s", "f"]), &unrelated, &editable).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(arms[0].stream.as_deref(), Some("s"));
+        assert_eq!(arms[0].lookups, vec!["f".to_string()]);
+        // NOT IN over a listed editable table, and RIGHT JOIN keeping the right side.
+        let queue = "SELECT _id FROM s WHERE _id NOT IN (SELECT _id FROM r)";
+        let ViewShape::RowLocal { arms, .. } =
+            classify(queue, &live(&["s", "r"]), &unrelated, &|t| t == "r").unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (arms[0].stream.as_deref(), arms[0].lookups.clone()),
+            (Some("s"), vec!["r".into()])
+        );
+        let right = "SELECT s._id FROM f RIGHT JOIN s ON s._id = f._id";
+        let ViewShape::RowLocal { arms, .. } =
+            classify(right, &live(&["s", "f"]), &unrelated, &editable).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(arms[0].stream.as_deref(), Some("s"));
     }
 
     #[test]
@@ -564,7 +668,7 @@ mod tests {
             "SELECT t._id, f.y FROM t JOIN fixed f ON t._id = f._id",
             "SELECT * FROM t WHERE _id NOT IN (SELECT _id FROM \"t@@call-1\")",
         ] {
-            let s = classify(sql, &l, &unrelated).unwrap();
+            let s = classify(sql, &l, &unrelated, &no_lookup).unwrap();
             assert!(!s.is_set_based(), "{sql}: {s:?}");
         }
         for (sql, reason) in [
@@ -580,14 +684,14 @@ mod tests {
             ("SELECT t._id FROM t JOIN u ON t._id = u._id", "two live"),
             (
                 "SELECT r._id, c.y FROM u r LEFT JOIN t c ON c._parent = r._id",
-                "two live",
+                "inner side",
             ),
             (
                 "SELECT _id FROM t WHERE _id IN (SELECT _id FROM u)",
                 "subquery",
             ),
         ] {
-            match classify(sql, &l, &unrelated).unwrap() {
+            match classify(sql, &l, &unrelated, &no_lookup).unwrap() {
                 ViewShape::SetBased { reason: r } => assert!(r.contains(reason), "{sql}: {r}"),
                 other => panic!("{sql}: {other:?}"),
             }
@@ -604,6 +708,7 @@ mod tests {
             "SELECT c._id FROM t c JOIN u r ON c._parent = r._id UNION ALL SELECT _id FROM f",
             &live(&["t", "u"]),
             &unrelated,
+            &no_lookup,
         )
         .unwrap()
         else {
@@ -618,6 +723,7 @@ mod tests {
             "SELECT _id FROM t WHERE _id NOT IN (SELECT _id FROM f)",
             &live(&["t"]),
             &unrelated,
+            &no_lookup,
         )
         .unwrap() else {
             panic!()
@@ -632,7 +738,7 @@ mod tests {
             "SELECT s._id FROM t s JOIN (f a LEFT JOIN u b ON a._id = b._id) ON a._id = s._id",
         ] {
             let ViewShape::RowLocal { monotone, .. } =
-                classify(sql, &live(&[]), &unrelated).unwrap()
+                classify(sql, &live(&[]), &unrelated, &no_lookup).unwrap()
             else {
                 panic!("{sql}")
             };

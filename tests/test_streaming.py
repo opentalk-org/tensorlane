@@ -1374,6 +1374,53 @@ def test_gc_keeps_the_versions_the_calls_of_a_pinned_job_read(p):
     assert len(rows(p, f"SELECT _id FROM t FOR VERSION AS OF '{call['id']}'")) == 2
 
 
+def _transcripts(p):
+    def upper(audio: str) -> str:
+        return audio.upper()
+
+    base = p.table("base", [{"id": f"r{i}", "audio": f"a{i}"} for i in range(5)])
+    samples = p.table("samples", fg.op(upper)(base.audio))
+    fixes = p.table("fixes", None)
+    fixes.append([{"id": "base:r1", "text": "F1"}, {"id": "base:r2", "text": "F2"}])
+    train = p.view(
+        "train",
+        "SELECT s._id, coalesce(f.text, s.value) AS text FROM samples s LEFT JOIN fixes f ON s._id = f._id",
+    )
+    job = p.run(samples, train).wait()
+    assert job.status == "succeeded", job._error
+    return samples, fixes, train
+
+
+def _train(p):
+    try:
+        return {r["_id"]: r["text"] for r in rows(p, "SELECT _id, text FROM train")}
+    except Exception:
+        return {}
+
+
+AFTER_DELETE = {"base:r0": "A0", "base:r1": "A1", "base:r2": "F2", "base:r3": "A3", "base:r4": "A4"}
+
+
+def test_a_follow_job_over_live_fixes_only_deletes_the_fixed_row(p):
+    # Only `fixes` is live: it is on the inner side of the LEFT JOIN, so its delete brings
+    # back one transcript; it never streams (which re-emitted or deleted every row).
+    _, fixes, train = _transcripts(p)
+    job = p.run(train, follow=True)
+    try:
+        fixes.delete("base:r1")
+        wait_for(lambda: _train(p) == AFTER_DELETE)
+    finally:
+        job.cancel()
+
+
+def test_a_finite_run_reads_listed_fixes_as_a_lookup(p):
+    _, fixes, train = _transcripts(p)
+    fixes.delete("base:r1")
+    job = p.run(fixes, train).wait()
+    assert job.status == "succeeded", job._error
+    assert _train(p) == AFTER_DELETE
+
+
 def test_follow_job_keeps_a_join_with_live_fixes_up_to_date(p):
     def upper(x: str) -> str:
         return x.upper()

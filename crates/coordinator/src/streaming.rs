@@ -381,7 +381,12 @@ fn waits(index: &GraphIndex<'_>, node: &NodeSpec, live: &dyn Fn(&str) -> bool) -
             let shape = fg_store::sql::bind(sql, &params)
                 .and_then(|s| fg_store::sql::rewrite_versions(&s))
                 .and_then(|(s, _)| {
-                    fg_store::sql::classify(&s, &live_inputs, &|a, b| index.derives_from(a, b))
+                    fg_store::sql::classify(
+                        &s,
+                        &live_inputs,
+                        &|a, b| index.derives_from(a, b),
+                        &|_| false,
+                    )
                 });
             match shape {
                 Ok(fg_store::sql::ViewShape::SetBased { reason }) => {

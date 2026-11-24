@@ -144,7 +144,9 @@ class Project:
         `t FOR VERSION AS OF '<job or call>'`. Must select a unique _id; `*` means _id plus
         user columns. Stored and versioned like any node. Filters, projections, UNION ALL,
         joins on _id/_parent and joins against a fixed version stream; GROUP BY, DISTINCT,
-        windows, ORDER BY and joins of two live inputs compute when inputs are complete.
+        windows, ORDER BY, joins of two live inputs and a live input on the inner side of
+        an outer join (except a listed editable table, read once complete) compute when
+        inputs are complete.
         :name placeholders are bound from params (values enter the cache key).
         System tables (fg.jobs, fg.errors, ...) are ordinary inputs. External Iceberg/Delta/
         Parquet tables are readable with a snapshot: `FOR VERSION AS OF <snapshot>`.

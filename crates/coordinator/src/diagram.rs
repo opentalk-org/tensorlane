@@ -17,7 +17,7 @@ use futures::TryStreamExt;
 const HIDDEN: &[&str] = &["_pos", "_parent", "_job", "_call", "_cursor", "_source"];
 
 fn set_based(sql: &str, live: &BTreeSet<String>, upstream: &dyn Fn(&str, &str) -> bool) -> bool {
-    fg_store::sql::classify(sql, live, upstream).is_ok_and(|s| s.is_set_based())
+    fg_store::sql::classify(sql, live, upstream, &|_| false).is_ok_and(|s| s.is_set_based())
 }
 
 fn counts(progress: &BTreeMap<String, Progress>) -> Counts {

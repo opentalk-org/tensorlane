@@ -135,6 +135,12 @@ fn live_inputs(index: &GraphIndex<'_>, plan: &JobPlan, inputs: &[String]) -> BTr
         .collect()
 }
 
+/// A live input a view may read as a lookup once complete: a listed editable table of a
+/// finite job (`Arm::lookups`).
+fn lookup_ok(plan: &JobPlan) -> impl Fn(&str) -> bool + '_ {
+    |t| !plan.follow && plan.live_tables.contains(t)
+}
+
 fn bound_sql(node: &NodeSpec) -> Result<(String, bool, Vec<String>)> {
     let NodeKind::View {
         sql,
@@ -163,7 +169,12 @@ pub fn followed(index: &GraphIndex<'_>, plan: &JobPlan, node: &NodeSpec) -> Resu
         return Ok(Vec::new());
     }
     let (rewritten, _) = rewrite_versions(&sql)?;
-    let shape = classify(&rewritten, &live, &|a, b| index.derives_from(a, b))?;
+    let shape = classify(
+        &rewritten,
+        &live,
+        &|a, b| index.derives_from(a, b),
+        &lookup_ok(plan),
+    )?;
     Ok(match shape.is_set_based() {
         true => live.into_iter().collect(),
         false => Vec::new(),
@@ -174,9 +185,12 @@ pub fn followed(index: &GraphIndex<'_>, plan: &JobPlan, node: &NodeSpec) -> Resu
 pub fn streams(index: &GraphIndex<'_>, plan: &JobPlan, node: &NodeSpec) -> Result<Vec<String>> {
     let (sql, _, inputs) = bound_sql(node)?;
     let (rewritten, _) = rewrite_versions(&sql)?;
-    let shape = classify(&rewritten, &live_inputs(index, plan, &inputs), &|a, b| {
-        index.derives_from(a, b)
-    })?;
+    let shape = classify(
+        &rewritten,
+        &live_inputs(index, plan, &inputs),
+        &|a, b| index.derives_from(a, b),
+        &lookup_ok(plan),
+    )?;
     let mut out: Vec<String> = Vec::new();
     // A writer that is a column reads the cells its table stage computes in this job.
     if let NodeKind::View { sources, .. } = &node.kind {
@@ -235,6 +249,7 @@ impl ViewStage {
             &rewritten,
             &live_inputs(index, &ctx.plan, &inputs),
             &|a, b| index.derives_from(a, b),
+            &lookup_ok(&ctx.plan),
         )?;
         let sources = match &node.kind {
             NodeKind::View { sources, .. } => sources.clone(),
@@ -1581,6 +1596,10 @@ impl ViewStage {
                 *v = ctx.finished_version(t).unwrap_or(*v);
             }
         }
+        // Live inputs read as lookups: once complete, at their latest version.
+        for t in arms.iter().flat_map(|a| &a.lookups) {
+            ctx.wait_done(t).await?;
+        }
         let base = self.snapshot(ctx, &fixed);
         let changed_def = !self.store
             || ctx.refresh(&self.name)
@@ -1700,7 +1719,8 @@ impl ViewStage {
             s.flush().await?;
             self.reconcile(ctx).await?;
         }
-        self.progress(ctx, rows_in, done, rows_in - done);
+        // `done` counts changed output rows, which a join can make more than input rows.
+        self.progress(ctx, rows_in, done, rows_in.saturating_sub(done));
         let versions = self.input_versions(ctx).await?;
         self.record(ctx, versions, total).await
     }
