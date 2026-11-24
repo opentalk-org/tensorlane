@@ -572,14 +572,12 @@ impl Store {
         match self.objects.get(&path).await {
             Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(Error::storage(e)),
-            Ok(_) => {
-                Err(Error::Definition(format!(
-                    "a cluster coordinator commits this store: run this with \
+            Ok(_) => Err(Error::Definition(format!(
+                "a cluster coordinator commits this store: run this with \
                      FG_CLUSTER=<its address>; if no coordinator uses the store any more, \
                      delete {}/{COMMITTER_FILE}",
-                    self.uri
-                )))
-            }
+                self.uri
+            ))),
         }
     }
 

@@ -172,6 +172,23 @@ impl CommitHandler for HeadsHandler {
         }
     }
 
+    async fn version_exists(
+        &self,
+        base_path: &Path,
+        version: u64,
+        object_store: &dyn object_store::ObjectStore,
+        naming_scheme: ManifestNamingScheme,
+    ) -> LanceResult<bool> {
+        match self.head(base_path) {
+            Some(l) if l.version == version => Ok(true),
+            _ => {
+                self.inner
+                    .version_exists(base_path, version, object_store, naming_scheme)
+                    .await
+            }
+        }
+    }
+
     fn list_detached_manifest_locations<'a>(
         &self,
         base_path: &Path,

@@ -54,9 +54,16 @@ impl Server {
             "log" => {
                 let host = self.project(project()?).await?;
                 let project = project()?;
+                let inline = match &body {
+                    Some(b) => Some(bytes::Bytes::from(fg_protocol::transport::batch_bytes(
+                        Some(b),
+                    )?)),
+                    None => None,
+                };
                 let results = host
                     .compact_log(
                         arg_str(args, "path")?,
+                        inline,
                         |job, table, generation| {
                             // An ended job's own system records (its last calls and logs)
                             // may arrive after its end; its outputs may not.

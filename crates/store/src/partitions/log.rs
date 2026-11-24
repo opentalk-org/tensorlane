@@ -126,9 +126,19 @@ fn decode(bytes: bytes::Bytes) -> Result<RecordBatch> {
 pub async fn write_log(
     store: &Store,
     path: &str,
-    mut footer: LogFooter,
+    footer: LogFooter,
     writes: Vec<(LogEntry, Write)>,
 ) -> Result<LogFooter> {
+    let (footer, body) = encode_log(footer, writes)?;
+    store.put_object(path, body).await?;
+    Ok(footer)
+}
+
+/// A log's bytes as `write_log` stores them, and its footer.
+pub fn encode_log(
+    mut footer: LogFooter,
+    writes: Vec<(LogEntry, Write)>,
+) -> Result<(LogFooter, Vec<u8>)> {
     let mut body = Vec::new();
     footer.entries.clear();
     for (mut e, w) in writes {
@@ -154,8 +164,7 @@ pub async fn write_log(
     body.extend(&meta);
     body.extend((meta.len() as u64).to_le_bytes());
     body.extend(MAGIC);
-    store.put_object(path, body).await?;
-    Ok(footer)
+    Ok((footer, body))
 }
 
 /// Replace a built log with its footer and the entries' results, dropping their bodies:
@@ -191,7 +200,11 @@ pub async fn read_footer(store: &Store, path: &str) -> Result<(LogFooter, u64)> 
 
 /// Read a whole log in one GET: its footer, and the bytes `read_entries` decodes.
 pub async fn read_log(store: &Store, path: &str) -> Result<(LogFooter, bytes::Bytes)> {
-    let log = store.get_object(path).await?;
+    parse_log(path, store.get_object(path).await?)
+}
+
+/// A log's footer and bytes, from the bytes `encode_log` made.
+pub fn parse_log(path: &str, log: bytes::Bytes) -> Result<(LogFooter, bytes::Bytes)> {
     let size = log.len() as u64;
     if size < TRAILER {
         return Err(Error::Storage(format!("{path} is not a commit log")));

@@ -454,6 +454,7 @@ async fn a_stale_lease_writes_no_references() {
     let built = host
         .compact_log(
             path,
+            None,
             // System records pass alone; they go with their lease's outputs.
             |_, table, generation| match generation {
                 _ if table.starts_with("fg.") => Ok(()),
@@ -514,6 +515,7 @@ async fn a_stale_lease_writes_no_references() {
     let built = host
         .compact_log(
             late,
+            None,
             |_, _, _| Err(Error::Planning("stale lease".into())),
             |_, _| fg_store::partitions::Rows::MayExist,
         )
@@ -619,6 +621,7 @@ async fn a_stale_lease_writes_no_references() {
     let built = rebuilt
         .compact_log(
             "logs/n/4.fglog",
+            None,
             |_, _, generation| match generation {
                 2 => Ok(()),
                 _ => Err(Error::Planning("stale lease".into())),
@@ -677,6 +680,7 @@ async fn a_stale_lease_writes_no_references() {
         rebuilt
             .compact_log(
                 "logs/n/7.fglog",
+                None,
                 |_, _, _| Ok(()),
                 |_, _| fg_store::partitions::Rows::MayExist
             )
@@ -790,6 +794,7 @@ async fn build_again_after_a_partial_build(catalog_kept: bool) {
     let catalog = std::fs::read(store.join("_catalog.sqlite")).unwrap();
     host.compact_log(
         path,
+        None,
         |_, _, _| Ok(()),
         |_, _| fg_store::partitions::Rows::MayExist,
     )
@@ -896,8 +901,8 @@ async fn logs_built_at_once_append_in_one_commit_and_once_when_built_again() {
         |_: &str, _: &str| fg_store::partitions::Rows::MayExist,
     );
     let (a, b) = futures::future::join(
-        host.compact_log(&paths[0].0, fresh, rows_are),
-        host.compact_log(&paths[1].0, fresh, rows_are),
+        host.compact_log(&paths[0].0, None, fresh, rows_are),
+        host.compact_log(&paths[1].0, None, fresh, rows_are),
     )
     .await;
     let (a, b) = (a.unwrap(), b.unwrap());
@@ -977,6 +982,7 @@ async fn tables_are_compacted_as_logs_append_to_them() {
             .unwrap();
         host.compact_log(
             &path,
+            None,
             |_, _, _| Ok(()),
             |_, _| fg_store::partitions::Rows::MayExist,
         )

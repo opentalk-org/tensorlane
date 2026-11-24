@@ -2530,6 +2530,7 @@ version = "0.4.22"
 dependencies = [
  "arrow-array",
  "blake3",
+ "bytes",
  "datafusion",
  "fg-core",
  "fg-graph",

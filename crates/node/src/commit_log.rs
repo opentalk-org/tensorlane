@@ -14,7 +14,7 @@ use crate::execution::{CommitLog, When, Write};
 use arrow_array::RecordBatch;
 use fg_core::{Error, PartitionRange, Result};
 use fg_store::Store;
-use fg_store::partitions::{LOG_DIR, LogEntry, LogFooter, write_log};
+use fg_store::partitions::{LOG_DIR, LogEntry, LogFooter, encode_log};
 use fg_store::tables::Tables;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
@@ -31,6 +31,8 @@ const SYSTEM_BYTES: usize = 8 << 20;
 
 /// How long an urgent commit waits for others to share its log.
 const URGENT_WINDOW: Duration = Duration::from_millis(20);
+/// Logs up to this size also go in the `log` call, so the coordinator need not read them back.
+const INLINE_LOG: usize = 64 << 20;
 /// Writes found stale in this many logs in a row (and every this many after) warn.
 const STALE_WARN: u32 = 10;
 
@@ -434,10 +436,14 @@ async fn flush(
         entries: vec![],
         built: None,
     };
-    let written = write_log(store, &path, footer, writes).await?;
-    let reply = coord
-        .call("log", json!({"project": project, "path": path}))
-        .await?;
+    let (written, bytes) = encode_log(footer, writes)?;
+    let inline = (bytes.len() <= INLINE_LOG).then(|| fg_protocol::transport::bytes_batch(&bytes));
+    store.put_object(&path, bytes).await?;
+    let args = json!({"project": project, "path": path});
+    let reply = match inline {
+        Some(body) => coord.call_with_body("log", args, body).await?,
+        None => coord.call("log", args).await?,
+    };
     let entries = reply["entries"]
         .as_array()
         .ok_or_else(|| Error::Protocol("the coordinator's log reply has no entries".into()))?;

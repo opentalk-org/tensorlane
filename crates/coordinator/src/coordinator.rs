@@ -48,6 +48,9 @@ struct Running {
     saved: tokio::sync::Mutex<Option<BTreeMap<String, Progress>>>,
     /// The tags of the versions the job reads, written while it runs (`plan`).
     tagging: Mutex<Option<tokio::task::JoinHandle<Result<()>>>>,
+    /// Tables the job may write, with the version planning read: tagged once at its end,
+    /// at their final version if it wrote them, else at this one.
+    deferred_tags: Vec<(String, u64)>,
 }
 
 /// The coordinator of one project: plans jobs and keeps their records. It holds no row
@@ -258,6 +261,7 @@ impl Coordinator {
                 outputs: Mutex::new(outputs.into_iter().collect()),
                 saved: tokio::sync::Mutex::new(Some(progress)),
                 tagging: Mutex::new(None),
+                deferred_tags: Vec::new(),
             }),
         );
         Ok(())
@@ -934,6 +938,14 @@ impl Coordinator {
             .zip(&caches)
             .filter_map(|(op, c)| Some((op.name.clone(), c.as_ref()?.1)))
             .collect();
+        // A table the job writes is tagged once, at its end (`record_outputs`).
+        let writes = |t: &str| {
+            listed.iter().any(|n| {
+                index.table_of(n) == Some(t) || index.column_of(n).is_some_and(|(c, _)| c == t)
+            })
+        };
+        let (deferred_tags, tags): (Vec<_>, Vec<_>) =
+            tags.into_iter().partition(|(t, _)| writes(t));
         let tagging = {
             let (tables, job) = (self.tables.clone(), job_id.clone());
             tokio::spawn(async move {
@@ -1042,6 +1054,7 @@ impl Coordinator {
                 outputs: Mutex::default(),
                 saved: tokio::sync::Mutex::new(Some(BTreeMap::new())),
                 tagging: Mutex::new(Some(tagging)),
+                deferred_tags,
             }),
         );
         let versions = try_join_all(
@@ -1385,13 +1398,18 @@ impl Coordinator {
                 .map_err(|e| Error::Storage(format!("tagging the job's inputs: {e}")))??;
         }
         let outputs = r.outputs.lock().unwrap().clone();
-        try_join_all(outputs.iter().map(|t| async move {
+        let unwritten = r
+            .deferred_tags
+            .iter()
+            .filter(|(t, _)| !outputs.contains(t))
+            .map(|(t, v)| self.tables.tag(t, job_id, *v));
+        let written = outputs.iter().map(|t| async move {
             match self.tables.latest_version(t).await? {
                 Some(v) => self.tables.tag(t, job_id, v).await,
                 None => Ok(()),
             }
-        }))
-        .await?;
+        });
+        futures::try_join!(try_join_all(written), try_join_all(unwritten))?;
         let mut saved = r.saved.lock().await;
         *saved = None;
         let mut progress = r.progress.lock().unwrap().clone();

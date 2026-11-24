@@ -339,24 +339,31 @@ impl ProjectHost {
     /// `fresh(job, table, generation)` fences them: an entry under a stale lease is never applied
     /// and its result is the error. Returns each entry's result, in log order. A built log
     /// keeps only its footer and these results, so a node retrying it gets them again.
+    /// `inline`: the log's bytes, sent with the node's first `log` call (never built yet).
     pub async fn compact_log(
         &self,
         path: &str,
+        inline: Option<bytes::Bytes>,
         fresh: impl Fn(&str, &str, u64) -> Result<()>,
         rows_are: impl Fn(&str, &str) -> fg_store::partitions::Rows,
     ) -> Result<Vec<fg_store::partitions::Built>> {
-        self.build_log(path, Build::First, fresh, rows_are).await
+        self.build_log(path, inline, Build::First, fresh, rows_are)
+            .await
     }
 
     async fn build_log(
         &self,
         path: &str,
+        inline: Option<bytes::Bytes>,
         build: Build,
         fresh: impl Fn(&str, &str, u64) -> Result<()>,
         rows_are: impl Fn(&str, &str) -> fg_store::partitions::Rows,
     ) -> Result<Vec<fg_store::partitions::Built>> {
         let started = std::time::Instant::now();
-        let (footer, log) = fg_store::partitions::read_log(&self.store, path).await?;
+        let (footer, log) = match inline {
+            Some(b) => fg_store::partitions::parse_log(path, b)?,
+            None => fg_store::partitions::read_log(&self.store, path).await?,
+        };
         if let Some(built) = footer.built {
             let rejected = not_applied(&built);
             self.catalog
@@ -677,6 +684,7 @@ impl ProjectHost {
             let built = self
                 .build_log(
                     path,
+                    None,
                     Build::Again,
                     |job, _, generation| superseded.check(job, generation),
                     |_, _| fg_store::partitions::Rows::MayExist,
