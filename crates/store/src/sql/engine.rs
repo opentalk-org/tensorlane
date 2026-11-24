@@ -1523,7 +1523,27 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        tables.tag("t", "call-x", v1).await.unwrap();
+        // A finished job's tag: what `FOR VERSION AS OF 'job-…'` reads.
+        sql.catalog
+            .insert_job(&crate::catalog::JobRow {
+                id: "job-x".into(),
+                name: None,
+                status: "succeeded".into(),
+                submitted: 1,
+                started: Some(1),
+                finished: Some(2),
+                git_commit: None,
+                git_dirty_hash: None,
+                bundle: None,
+                client_host: None,
+                targets: "[]".into(),
+                pinned: false,
+                inputs: "[]".into(),
+                error: None,
+            })
+            .await
+            .unwrap();
+        tables.tag("t", "job-x", v1).await.unwrap();
         tables
             .upsert_rows("t", vec![rows(&["b"], &[2])])
             .await
@@ -1543,7 +1563,7 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["_id", "x"]);
         let b: Vec<RecordBatch> = sql
-            .query("SELECT _id, _pos FROM t WHERE _id NOT IN (SELECT _id FROM t FOR VERSION AS OF 'call-x')", &Params::None, &Snapshot::default())
+            .query("SELECT _id, _pos FROM t WHERE _id NOT IN (SELECT _id FROM t FOR VERSION AS OF 'job-x')", &Params::None, &Snapshot::default())
             .await
             .unwrap()
             .try_collect()
@@ -1563,12 +1583,16 @@ mod tests {
             .unwrap();
         assert_eq!(p[0].num_rows(), 1);
         let j: Vec<RecordBatch> = sql
-            .query("SELECT * FROM fg.jobs", &Params::None, &Snapshot::default())
+            .query(
+                "SELECT id FROM fg.jobs",
+                &Params::None,
+                &Snapshot::default(),
+            )
             .await
             .unwrap()
             .try_collect()
             .await
             .unwrap();
-        assert!(j.iter().all(|b| b.num_rows() == 0));
+        assert_eq!(j.iter().map(|b| b.num_rows()).sum::<usize>(), 1, "job-x");
     }
 }
