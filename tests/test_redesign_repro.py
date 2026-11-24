@@ -185,18 +185,15 @@ def test_an_onnx_out_of_memory_batch_is_split(p):
 # ── K. SQL engine gaps ──────────────────────────────────────────────────────────
 
 
-@xfail("K: no map_concat", raises=FieldgraphError)
 def test_map_concat(p):
     assert rows(p, "SELECT map_concat(map(['a'], [1]), map(['b'], [2])) AS m")
 
 
-@xfail("K: no any_value", raises=FieldgraphError)
 def test_any_value(p):
     p.table("t", [{"id": "a", "x": 1}])
     assert rows(p, "SELECT any_value(x) AS v FROM t") == [{"v": 1}]
 
 
-@xfail("K: InSubquery inside a CASE is not supported", raises=FieldgraphError)
 def test_in_subquery_inside_case(p):
     p.table("t", [{"id": f"k{i}", "x": i} for i in range(3)])
     p.table("u", [{"id": "k1", "x": 1}])

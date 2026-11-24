@@ -316,6 +316,7 @@ impl SqlEngine {
                     .with_target_partitions(1),
                 runtime.clone(),
             );
+            crate::sql::functions::register(&ctx);
             ctx.catalog("datafusion")
                 .expect("default catalog")
                 .register_schema("fg", Arc::new(MemorySchemaProvider::new()))

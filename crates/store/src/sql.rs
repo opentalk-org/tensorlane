@@ -5,6 +5,7 @@ mod classify;
 mod current;
 mod engine;
 mod external;
+mod functions;
 mod provider;
 mod refs;
 mod rewrite;
