@@ -557,7 +557,7 @@ def test_a_table_without_columns_says_why(p):
     docs = p.table("docs", [{"id": "a", "text": "x"}])
     empty = p.table("empty", fg.op(nothing)(docs.text))
     assert p.run(empty).wait().status == "succeeded"
-    why = "table empty has no columns: op nothing yielded no rows and its row type is not declared"
+    why = "table empty has no columns: op nothing has no rows committed and declares no row type"
     with pytest.raises(Exception, match=why):
         rows(p, "SELECT w FROM empty")
 
