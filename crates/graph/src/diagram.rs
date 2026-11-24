@@ -505,6 +505,25 @@ impl<'a> Builder<'a> {
         node.and_then(|id| self.op_box.get(&id).cloned())
     }
 
+    /// The box of the table an unnamed column is written into (`p.table(name, column)`).
+    fn column_writer(&self, table: &str, column: &str) -> Option<String> {
+        if !column.starts_with('~') {
+            return None;
+        }
+        self.spec.nodes.iter().find_map(|n| match &n.kind {
+            NodeKind::View { sources, .. }
+                if sources
+                    .iter()
+                    .any(|a| a.table == table && a.column.as_deref() == Some(column)) =>
+            {
+                self.ix
+                    .table_of(&n.id)
+                    .and_then(|t| self.table_box.get(t).cloned())
+            }
+            _ => None,
+        })
+    }
+
     fn call(&mut self, n: &NodeSpec) {
         let NodeKind::Call {
             op,
@@ -526,8 +545,9 @@ impl<'a> Builder<'a> {
         let placement = self.placement(op);
         let target = match shape {
             Shape::Row | Shape::RowStream => {
-                let (t, _) = self.ix.column_of(&n.id).expect("an op box has a column");
-                self.table_box[t].clone()
+                let (t, c) = self.ix.column_of(&n.id).expect("an op box has a column");
+                self.column_writer(t, c)
+                    .unwrap_or_else(|| self.table_box[t].clone())
             }
             Shape::Reduce | Shape::Value => me.clone(),
             _ => yields.clone().expect("a yielding call has a table"),

@@ -126,7 +126,6 @@ def test_information_schema_lists_tables(p):
     assert {"table_name": "t"} in rows(p, "SELECT table_name FROM information_schema.tables")
 
 
-@xfail("I: fg.edges names a column writer's box after the table it reads, not the table it writes")
 def test_fg_edges_names_a_column_writer_by_its_table(p):
     p.table("requests", [{"id": "a", "x": 1}])
     reqs = p.view("ming_requests", "SELECT _id, x FROM requests")
