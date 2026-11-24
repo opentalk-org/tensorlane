@@ -78,6 +78,7 @@ The CLI is frozen (`docs/api/fieldgraph.pyi`); everything else is an environment
 | `--connect fg://host:port` | The coordinator | required |
 | `--runtime process\|docker\|k3s` | How workers run (below) | `process` |
 | `--policy FILE` | What this host accepts (`docs/features/auth.md`); an operator node with `--runtime process` refuses to start without one | none |
+| `--check` | List this machine's missing system dependencies (a C compiler, the Python headers of `FG_PYTHON`, an open-file limit of 65536, nvrtc when it has GPUs), one `missing:` line each, and exit 1 when one is missing; nothing joins | off |
 | `--memory SIZE\|PERCENT` | Memory for everything on the node, its workers included: `64GB`, `512MB`, `80%` | the node's cgroup `memory.max`, else `MemTotal` |
 
 
@@ -105,6 +106,10 @@ The CLI is frozen (`docs/api/fieldgraph.pyi`); everything else is an environment
 | `FG_NODE_NAME` | `fg node --runtime k3s` | Kubernetes node its worker pods are pinned to | the host id |
 | `FG_PROJECT` | `fg worker`, `fg sql` | Project of the command (`org.project` for an owner token or an operator node) | none |
 | `FG_CLUSTER` | `fg worker start --connect fg://`, `fg worker stop`, `fg sql`, `fg diagram` | The coordinator | none |
+
+`deploy/systemd/` holds user units for `fg server` and `fg node` (`Restart=always`,
+`LimitNOFILE=65536`, settings in `~/.config/fieldgraph/*.env`). The node unit runs
+`fg node --check` first, so a machine that lacks a dependency logs it and does not join.
 
 ## Placement
 
@@ -417,9 +422,11 @@ Rust serving the per-row op `double`.
   and the group starts again, rank 0 from its last yield (`resume=`). A group that stops
   yielding is detected only with the op's `timeout=`.
 - `job.cancel()` reaches every node runtime. Each one:
-  - kills every process running a call of that job: a batch, or a generator call
-    (streaming calls, sources, DDP ranks, `by=` buckets). A process in a container or
-    started by hand gets `Cancel` and exits if it is running a batch of the job;
+  - kills every process running only calls of that job: a batch, or a generator call
+    (streaming calls, sources, DDP ranks, `by=` buckets). In `docker` mode it kills the
+    process's container (`POST /containers/<name>/kill`), in `k3s` mode it deletes its pod.
+    A process also running a call of another job, and one started by hand, gets `Cancel`
+    and exits if it is running a batch of the job;
   - stops for good the processes of the job's workers that no other running job there
     uses, so none restarts for the cancelled job. A process another job uses starts again;
   - sends no `Assign` of the cancelled job to a process that connects;

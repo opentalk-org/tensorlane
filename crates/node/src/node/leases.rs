@@ -351,10 +351,12 @@ impl NodeHost {
         }
         let procs: Vec<Arc<Proc>> = self.procs.lock().unwrap().values().cloned().collect();
         for p in procs.iter().filter(|p| p.runs_job(job_id)) {
-            // A process the node started dies at once; one in a container or started by
-            // hand exits on `Cancel`.
-            if !p.hand_started {
-                kill(p.pid.load(Ordering::SeqCst));
+            // A process the node started (or its container) dies at once, unless it also
+            // runs a call of another job; that one, and one started by hand, gets `Cancel`
+            // and exits if it is running a batch of the job.
+            let only_this = p.running.lock().unwrap().iter().all(|j| j == job_id);
+            if !p.hand_started && only_this {
+                p.kill();
             }
             if let Some(peer) = p.connected() {
                 let _ = peer

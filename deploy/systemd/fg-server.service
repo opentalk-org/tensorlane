@@ -1,0 +1,19 @@
+# The coordinator as a systemd user unit, restarted after a crash or a reboot.
+#   cp fg-server.service ~/.config/systemd/user/ && loginctl enable-linger "$USER"
+#   systemctl --user enable --now fg-server
+# Settings (FG_STATE_DIR, FG_CATALOG, FG_LISTEN, ...) go in ~/.config/fieldgraph/server.env;
+# FG_BIN is the fg of the installed fieldgraph package.
+[Unit]
+Description=Fieldgraph coordinator (fg server)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=%h/.config/fieldgraph/server.env
+ExecStart=/bin/sh -c 'exec "$FG_BIN" server ${FG_SERVER_ARGS}'
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=default.target

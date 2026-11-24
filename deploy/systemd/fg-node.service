@@ -1,0 +1,27 @@
+# The node runtime as a systemd user unit, restarted after a crash or a reboot. It keeps its
+# node id across restarts (identity.json in FG_NODE_DIR). A user unit lets process workers
+# get their cgroups from the user's systemd manager.
+#   cp fg-node.service ~/.config/systemd/user/ && loginctl enable-linger "$USER"
+#   systemctl --user enable --now fg-node
+# Settings (FG_TOKEN, FG_CA, FG_HOST_LABELS, FG_PYTHON, FG_DISK_CACHE, ...) go in
+# ~/.config/fieldgraph/node.env, with FG_BIN (the fg of the installed fieldgraph package)
+# and FG_CONNECT (fg://host:port). The node does not start while `fg node --check` finds a
+# missing system dependency; `journalctl --user -u fg-node` names it.
+[Unit]
+Description=Fieldgraph node runtime (fg node)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=%h/.config/fieldgraph/node.env
+ExecStartPre=/bin/sh -c 'exec "$FG_BIN" node --check'
+ExecStart=/bin/sh -c 'exec "$FG_BIN" node --connect "$FG_CONNECT" ${FG_NODE_ARGS}'
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+# Workers stop with the node: the node stops them first, then systemd stops what is left.
+KillMode=mixed
+TimeoutStopSec=40
+
+[Install]
+WantedBy=default.target

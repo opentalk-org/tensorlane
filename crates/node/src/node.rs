@@ -115,6 +115,8 @@ pub(crate) struct Proc {
     pub admitted: AtomicU64,
     /// The GPUs it holds while it runs, each with the fraction of it (`process` mode).
     pub devices: Mutex<Vec<(usize, f64)>>,
+    /// In `docker` and `k3s` mode, the container or pod it runs in.
+    pub container: Mutex<Option<Container>>,
     /// The jobs of the calls running here, one entry per call: a batch until its reply, a
     /// generator call until it ends. A cancel of one of them stops the process.
     pub running: Mutex<Vec<String>>,
@@ -128,6 +130,12 @@ pub(crate) struct Proc {
     /// What the process announced in `Hello`: the ops it serves, if it named them (a worker
     /// in another language), and the version of the code serving each.
     pub declared: Mutex<Declared>,
+}
+
+#[derive(Clone)]
+pub(crate) enum Container {
+    Docker(String),
+    Pod(String),
 }
 
 #[derive(Clone, Default)]
@@ -166,6 +174,24 @@ impl Proc {
 
     pub fn runs_job(&self, job: &str) -> bool {
         self.running.lock().unwrap().iter().any(|j| j == job)
+    }
+
+    /// Kill the process now: its pid, or in `docker` and `k3s` mode its container.
+    pub fn kill(&self) {
+        kill(self.pid.load(Ordering::SeqCst));
+        let container = self.container.lock().unwrap().clone();
+        let stopped = async move {
+            match container {
+                Some(Container::Docker(name)) => crate::docker::kill(&name).await,
+                Some(Container::Pod(name)) => crate::kube::delete_pod("fieldgraph", &name).await,
+                None => Ok(()),
+            }
+        };
+        tokio::spawn(async move {
+            if let Err(e) = stopped.await {
+                tracing::warn!("stopping a worker container: {e}");
+            }
+        });
     }
 
     pub fn connected(&self) -> Option<Arc<Peer>> {
@@ -798,8 +824,11 @@ fn stop_processes(procs: Vec<Arc<Proc>>) {
             // exit; one still alive after `STOP_GRACE` is killed.
             (false, peer) => {
                 let pid = p.pid.load(Ordering::SeqCst);
+                let contained = p.container.lock().unwrap().is_some();
                 tokio::spawn(async move {
-                    let alive = || pid > 0 && Path::new(&format!("/proc/{pid}")).exists();
+                    // A container's process is not visible here: it gets the whole grace.
+                    let alive =
+                        || contained || pid > 0 && Path::new(&format!("/proc/{pid}")).exists();
                     if let Some(peer) = peer {
                         peer.close().await;
                         let until = tokio::time::Instant::now() + STOP_GRACE;
@@ -808,7 +837,7 @@ fn stop_processes(procs: Vec<Arc<Proc>>) {
                         }
                     }
                     if alive() {
-                        kill(pid);
+                        p.kill();
                     }
                 });
             }

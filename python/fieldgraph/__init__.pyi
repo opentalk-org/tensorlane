@@ -441,6 +441,9 @@ class PermissionDenied(Exception):
 #                                         working for new connections
 # fg node --policy FILE                   ops and envs this host accepts
 # fg node --memory SIZE|PERCENT          the node's memory budget (buffers and workers)
+# fg node --check                        list this machine's missing system dependencies
+#                                         (C compiler, Python headers, open-file limit, nvrtc
+#                                         when it has GPUs); exit 1 when one is missing
 # fg store set ORG --role ARN             use a client-owned bucket as the organization's store
 # fg store unset ORG                      use the cluster's store again; the bucket keeps its data
 # fg share P.T --to ORG|public [--revoke] let organization ORG (public: every one) read table T

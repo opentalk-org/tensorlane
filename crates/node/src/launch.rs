@@ -137,7 +137,7 @@ pub fn k3s_pod(l: &Launch, node_name: &str, namespace: &str) -> Value {
         "apiVersion": "v1",
         "kind": "Pod",
         "metadata": {
-            "name": l.id.to_ascii_lowercase().replace('_', "-"),
+            "name": crate::kube::pod_name(&l.id),
             "namespace": namespace,
             "labels": {"app.kubernetes.io/name": "fieldgraph-worker", "fieldgraph.worker": l.id},
         },

@@ -134,6 +134,7 @@ impl NodeHost {
                 exit: tokio::sync::watch::Sender::new(None),
                 admitted: AtomicU64::new(0),
                 devices: Mutex::default(),
+                container: Mutex::default(),
                 feeds: Mutex::default(),
                 calls: AtomicU32::new(0),
                 declared: Mutex::default(),
@@ -303,7 +304,13 @@ impl NodeHost {
                             peer.abort();
                         }
                     }
-                    Ok(None) => return,
+                    Ok(None) => {
+                        *proc.container.lock().unwrap() = Some(match self.opts.mode {
+                            Mode::K3s => Container::Pod(crate::kube::pod_name(&launch.id)),
+                            _ => Container::Docker(crate::docker::container_name(&launch.id)),
+                        });
+                        return;
+                    }
                     Err(e) => tracing::error!(worker = %proc.id, "cannot start worker: {e}"),
                 }
                 if started.elapsed() > Duration::from_secs(10) {

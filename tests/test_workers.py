@@ -2685,3 +2685,27 @@ def test_fg_sets_its_memory_settings_and_its_workers_do_not_inherit_them(cluster
     j = p.run(t.s).wait(120)
     assert j.status == "succeeded", j._error
     assert rows(p, "SELECT s FROM t")[0]["s"] == ""
+
+
+def test_fg_node_check_lists_what_the_machine_lacks():
+    # A fresh machine: before it joins, the node names each missing system dependency.
+    broken = subprocess.run(
+        [str(FG), "node", "--check"],
+        env={**os.environ, "FG_PYTHON": "/nonexistent/python3"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert broken.returncode == 1, broken
+    assert "missing: a Python at /nonexistent/python3" in broken.stdout, broken.stdout
+    ok = subprocess.run(
+        [str(FG), "node", "--check"],
+        env={**os.environ, "FG_PYTHON": sys.executable},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    lines = ok.stdout.splitlines()
+    assert all(line.startswith("missing: ") for line in lines) if ok.returncode else lines == [
+        "fg node --check: nothing missing"
+    ], ok

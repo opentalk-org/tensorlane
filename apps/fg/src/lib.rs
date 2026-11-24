@@ -57,6 +57,10 @@ enum Command {
         /// cgroup limit, else all of the machine's memory.
         #[arg(long)]
         memory: Option<String>,
+        /// List this machine's missing system dependencies (C compiler, Python headers,
+        /// open-file limit, nvrtc when it has GPUs) and exit 1 when one is missing.
+        #[arg(long)]
+        check: bool,
     },
     /// Worker processes of a project's worker on a cluster.
     Worker {
@@ -891,11 +895,23 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 .await?;
         }
         Command::Server { store } => server(store).await?,
+        Command::Node { check: true, .. } => {
+            let python = PathBuf::from(env_or("FG_PYTHON", "python3"));
+            let missing = fg_node::check::missing(&python, fg_core::machine_gpus().len());
+            for m in &missing {
+                println!("missing: {m}");
+            }
+            if !missing.is_empty() {
+                std::process::exit(1);
+            }
+            println!("fg node --check: nothing missing");
+        }
         Command::Node {
             connect,
             runtime,
             policy,
             memory,
+            check: false,
         } => node(connect, runtime, policy, memory).await?,
         Command::Worker {
             action: WorkerAction::Start { name, connect },

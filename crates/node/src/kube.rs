@@ -20,13 +20,40 @@ fn api() -> Result<String> {
     Ok(format!("https://{host}:{port}"))
 }
 
-/// Create a pod from a `k3s_pod` body.
-pub async fn create_pod(pod: &Value) -> Result<()> {
-    create_pod_at(&api()?, pod).await
+/// The name of the pod of the worker launch `id`.
+pub fn pod_name(id: &str) -> String {
+    id.to_ascii_lowercase().replace('_', "-")
 }
 
-async fn create_pod_at(base: &str, pod: &Value) -> Result<()> {
-    let ns = pod["metadata"]["namespace"].as_str().unwrap_or("default");
+/// Delete pod `name` of namespace `ns`; one already gone is no error.
+pub async fn delete_pod(ns: &str, name: &str) -> Result<()> {
+    let base = api()?;
+    let (headers, tls) = auth(&base)?;
+    let r = http::tcp(
+        &base,
+        "DELETE",
+        &format!("/api/v1/namespaces/{ns}/pods/{name}"),
+        &headers,
+        None,
+        tls,
+    )
+    .await?;
+    if !((200..300).contains(&r.status) || r.status == 404) {
+        return Err(Error::Worker(format!(
+            "deleting pod {name} failed ({}): {}",
+            r.status, r.body
+        )));
+    }
+    Ok(())
+}
+
+type Auth = (
+    Vec<(&'static str, String)>,
+    Option<std::sync::Arc<rustls::ClientConfig>>,
+);
+
+/// In a pod, the service account's token and CA.
+fn auth(base: &str) -> Result<Auth> {
     let mut headers = vec![];
     let mut tls = None;
     if base.starts_with("https") {
@@ -35,6 +62,17 @@ async fn create_pod_at(base: &str, pod: &Value) -> Result<()> {
         let ca = std::fs::read_to_string(format!("{SA}/ca.crt"))?;
         tls = Some(fg_protocol::transport::tls::client_config(&ca, None)?);
     }
+    Ok((headers, tls))
+}
+
+/// Create a pod from a `k3s_pod` body.
+pub async fn create_pod(pod: &Value) -> Result<()> {
+    create_pod_at(&api()?, pod).await
+}
+
+async fn create_pod_at(base: &str, pod: &Value) -> Result<()> {
+    let ns = pod["metadata"]["namespace"].as_str().unwrap_or("default");
+    let (headers, tls) = auth(base)?;
     let r = http::tcp(
         base,
         "POST",

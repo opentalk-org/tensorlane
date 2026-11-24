@@ -7,6 +7,7 @@
 
 pub mod batching;
 mod bundle;
+pub mod check;
 mod commit_log;
 mod docker;
 mod env;

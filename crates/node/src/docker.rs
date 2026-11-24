@@ -10,23 +10,26 @@ pub fn socket() -> String {
     std::env::var("FG_DOCKER_SOCKET").unwrap_or_else(|_| "/var/run/docker.sock".into())
 }
 
+/// The name of the container of the worker launch `id`.
+pub fn container_name(id: &str) -> String {
+    format!("fg-{id}-{}", std::process::id())
+}
+
 /// Create and start a container from a `docker_create` body. Returns its id.
 pub async fn run(create: &Value) -> Result<String> {
     run_at(&socket(), create).await
 }
 
 async fn run_at(sock: &str, create: &Value) -> Result<String> {
-    let name = create["Labels"]["fieldgraph.worker"]
-        .as_str()
-        .unwrap_or("worker")
-        .to_string();
+    let name = container_name(
+        create["Labels"]["fieldgraph.worker"]
+            .as_str()
+            .unwrap_or("worker"),
+    );
     let r = http::unix(
         sock,
         "POST",
-        &format!(
-            "/v1.43/containers/create?name=fg-{name}-{}",
-            std::process::id()
-        ),
+        &format!("/v1.43/containers/create?name={name}"),
         Some(create),
     )
     .await?;
@@ -48,6 +51,28 @@ async fn run_at(sock: &str, create: &Value) -> Result<String> {
         )));
     }
     Ok(id)
+}
+
+/// Kill container `name` (it removes itself, `AutoRemove`); one already gone is no error.
+pub async fn kill(name: &str) -> Result<()> {
+    kill_at(&socket(), name).await
+}
+
+async fn kill_at(sock: &str, name: &str) -> Result<()> {
+    let r = http::unix(
+        sock,
+        "POST",
+        &format!("/v1.43/containers/{name}/kill"),
+        None,
+    )
+    .await?;
+    match r.status {
+        204 | 404 | 409 => Ok(()),
+        s => Err(Error::Worker(format!(
+            "docker kill {name} failed ({s}): {}",
+            r.body
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -148,14 +173,26 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(id, "c0ffee");
-        let seen = seen.lock().unwrap();
-        assert!(seen[0].0.starts_with("POST /v1.43/containers/create"));
-        let body = &seen[0].1;
-        assert_eq!(body["HostConfig"]["IpcMode"], "host");
+        {
+            let seen = seen.lock().unwrap();
+            assert!(seen[0].0.starts_with("POST /v1.43/containers/create"));
+            let body = &seen[0].1;
+            assert_eq!(body["HostConfig"]["IpcMode"], "host");
+            assert_eq!(
+                body["HostConfig"]["DeviceRequests"][0]["Capabilities"][0][0],
+                "gpu"
+            );
+            assert!(seen[1].0.starts_with("POST /v1.43/containers/c0ffee/start"));
+        }
+        kill_at(sock.to_str().unwrap(), &container_name("p-gpu-0"))
+            .await
+            .unwrap();
         assert_eq!(
-            body["HostConfig"]["DeviceRequests"][0]["Capabilities"][0][0],
-            "gpu"
+            seen.lock().unwrap().last().unwrap().0,
+            format!(
+                "POST /v1.43/containers/fg-p-gpu-0-{}/kill HTTP/1.1",
+                std::process::id()
+            )
         );
-        assert!(seen[1].0.starts_with("POST /v1.43/containers/c0ffee/start"));
     }
 }

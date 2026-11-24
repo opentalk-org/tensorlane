@@ -1299,7 +1299,9 @@ changes only how v1 is laid out across machines, never what a user sees.
   - **Unstored values** read by several consumers are computed once per job per
     machine.
   - **Workers.** It starts the defined workers for its host, in the machine's deployment
-    mode, and restarts crashed ones.
+    mode, and restarts crashed ones. `fg node --check` lists the system dependencies the machine
+    lacks (C compiler, Python headers, open-file limit, nvrtc with GPUs) before it joins;
+    `deploy/systemd/` restarts `fg server` and `fg node` after a crash or a reboot.
   - **Placement** follows `p.worker` for every node kind. The coordinator deals each
     worker's `count` processes over the nodes its `hosts=` and resources allow: first next
     to the step's producers, then to the most free GPUs (memory for CPU workers). A worker
