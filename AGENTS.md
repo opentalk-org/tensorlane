@@ -260,7 +260,7 @@ worktree (`isolation: "worktree"`): a worktree is a second copy of the code that
   checkout's `.venv` holds its build of `fieldgraph._native`.
 - **Worker environments** of a local node are keyed by the hash of their `uv.lock`. Keep
   the default env cache.
-- **Models and datasets** use the default Hugging Face cache (`HF_HOME`), shared.
+- **Models and datasets** of node workers go under the node's machine cache (`<FG_CACHE_ROOT>/hf`, `torch`), within its `FG_DISK_CACHE` budget, unless the node's environment sets `HF_HOME` or `TORCH_HOME`; test mode and clients use the default Hugging Face cache.
 - **Test stores** are temporary directories, never inside the repo and never shared.
 
 ## Coding rules

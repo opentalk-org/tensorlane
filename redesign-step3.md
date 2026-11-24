@@ -57,7 +57,8 @@ lease, commit-log or partition change (step 4 owns those). One commit per item o
 
 ## 5. Disk budget (G)
 
-- uv cache: left out (env files are hard links into it; `uv sync` reads it).
+- Left out: the uv cache (env files are hard links into it; `uv sync` reads it) and
+  `worker-blobs` (a hand-started worker's, on its own machine; the node cannot see its use).
 - One node budget (`FG_DISK_CACHE`, default 64 GB) swept LRU over the node's caches: each
   project's blob and block cache, `<cache_root>/envs/*`, `images/*`, bundles,
   `<cache_root>/hf` and `torch` (`HF_HOME`, `TORCH_HOME` for workers unless set on the node). Sizes count a

@@ -99,6 +99,22 @@ impl NodeHost {
         plan: &JobPlan,
     ) -> Result<()> {
         let env = self.resolve_env(project, spec, pn, plan).await?;
+        let uses: Vec<PathBuf> = env
+            .dir
+            .iter()
+            .chain(
+                env.rootfs
+                    .as_ref()
+                    .and_then(|r| r.parent())
+                    .map(Path::to_path_buf)
+                    .iter(),
+            )
+            .cloned()
+            .collect();
+        for u in &uses {
+            crate::budget::touch(&u.join(".fg-ready"));
+            crate::budget::touch(&u.join("rootfs"));
+        }
         for index in 0..count {
             let id = format!("{project}/{}/{index}", spec.name);
             let existing = self.procs.lock().unwrap().get(&id).cloned();
@@ -112,6 +128,7 @@ impl NodeHost {
                 };
                 if same {
                     *p.spec.lock().unwrap() = spec.clone();
+                    *p.uses.lock().unwrap() = uses.clone();
                     continue;
                 }
                 p.wanted.store(false, Ordering::SeqCst);
@@ -136,6 +153,7 @@ impl NodeHost {
                 devices: Mutex::default(),
                 container: Mutex::default(),
                 waiting: Mutex::default(),
+                uses: Mutex::new(uses.clone()),
                 feeds: Mutex::default(),
                 calls: AtomicU32::new(0),
                 declared: Mutex::default(),
@@ -203,6 +221,17 @@ impl NodeHost {
         );
         if memory_bytes > 0 {
             vars.insert("FG_ARENA_BYTES".into(), (memory_bytes / 2).to_string());
+        }
+        // Model weights go under the node's cache, within its disk budget.
+        if self.opts.mode == Mode::Process {
+            for (k, dir) in [("HF_HOME", "hf"), ("TORCH_HOME", "torch")] {
+                if std::env::var_os(k).is_none() {
+                    vars.insert(
+                        k.into(),
+                        self.opts.cache_root.join(dir).display().to_string(),
+                    );
+                }
+            }
         }
         for k in [
             "FG_TRANSPORTS",

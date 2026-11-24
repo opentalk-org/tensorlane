@@ -76,6 +76,7 @@ impl NodeHost {
                     devices: Mutex::default(),
                     container: Mutex::default(),
                     waiting: Mutex::default(),
+                    uses: Mutex::default(),
                     feeds: Mutex::default(),
                     calls: AtomicU32::new(0),
                     declared: Mutex::default(),

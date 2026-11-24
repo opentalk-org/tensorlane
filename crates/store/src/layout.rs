@@ -367,6 +367,19 @@ impl Store {
         self.disk.release()
     }
 
+    /// The disk cache for a node's one budget over its caches: its directory, the files
+    /// eviction must not take (blobs waiting for their commit) and the transient ones
+    /// (the others are kept for `disk_cache=True` tables and call values).
+    pub fn disk_cache_state(
+        &self,
+    ) -> (
+        PathBuf,
+        std::collections::HashSet<PathBuf>,
+        std::collections::HashSet<PathBuf>,
+    ) {
+        self.disk.state()
+    }
+
     fn rel<'a>(&self, uri: &'a str) -> Option<&'a str> {
         uri.strip_prefix(self.uri.as_str())?.strip_prefix('/')
     }

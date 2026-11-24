@@ -107,6 +107,16 @@ impl DiskCache {
         self.pinned.lock().unwrap().remove(path);
     }
 
+    /// The directory, the files eviction must not take (blobs waiting for their commit),
+    /// and the transient ones (`release` would drop them); the rest are kept.
+    pub(crate) fn state(&self) -> (PathBuf, HashSet<PathBuf>, HashSet<PathBuf>) {
+        (
+            self.root.clone(),
+            self.pinned.lock().unwrap().clone(),
+            self.transient.lock().unwrap().clone(),
+        )
+    }
+
     /// Delete the transient files.
     pub(crate) fn release(&self) -> Result<()> {
         let gone: Vec<PathBuf> = {

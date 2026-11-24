@@ -38,6 +38,7 @@ use crate::pool::JobPool;
 use crate::{bundle, env};
 
 mod coordinator;
+mod disk;
 mod leases;
 mod peers;
 mod processes;
@@ -115,6 +116,8 @@ pub(crate) struct Proc {
     pub admitted: AtomicU64,
     /// The GPUs it holds while it runs, each with the fraction of it (`process` mode).
     pub devices: Mutex<Vec<(usize, f64)>>,
+    /// The env and image directories it runs from: the disk budget keeps them.
+    pub uses: Mutex<Vec<PathBuf>>,
     /// Why it does not run yet (admission's `fg.workers.reason`).
     pub waiting: Mutex<Option<String>>,
     /// In `docker` and `k3s` mode, the container or pod it runs in.
@@ -713,6 +716,7 @@ impl NodeHost {
             serde_json::from_value(joined["stores"].clone()).unwrap_or_default();
         node.clone().watch_stores(first);
         node.clone().follow_version();
+        node.clone().sweep_disk_every()?;
         loop {
             while let Some(frame) = incoming.recv().await {
                 node.clone().handle_coordinator(frame).await;

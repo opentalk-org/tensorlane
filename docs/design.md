@@ -1269,6 +1269,17 @@ changes only how v1 is laid out across machines, never what a user sees.
     excess when it first appears and each time it doubles. It holds immutable stored objects only: blobs, and 4 MB blocks of the
     Lance data, index and deletion files of tables and op caches. Manifests always come
     from the store, so a read never sees a stale version.
+    - **One node budget.** A node also keeps every cache it owns within `FG_DISK_CACHE`
+      together, checked every minute: the disk caches of all its projects, worker envs,
+      unpacked images, code bundles, model weights (workers get `HF_HOME` and `TORCH_HOME`
+      under the machine cache unless the node sets them). Least
+      recently used go first, the blobs and blocks of `disk_cache=True` tables last; a
+      hard-linked file counts once. Never evicted: blobs waiting for their commit, envs and
+      images in use or being built, bundles of running jobs, weights while a worker runs,
+      and anything used in the last 10 minutes (each sweep marks what the node's processes
+      use, since nodes of one machine share its cache). Not in the budget: the uv cache
+      (envs are hard links into it), and `worker-blobs` of workers started by hand, which
+      belongs to that worker's machine and user.
     - Tables named with `disk_cache=True` stay, with the caches of the ops that compute
       them: the files a node commits are written through, and the files it reads from the
       store or a peer are read through, with the blobs their rows name. Files the

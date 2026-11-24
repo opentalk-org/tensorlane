@@ -6,6 +6,7 @@
 #![recursion_limit = "256"]
 
 pub mod batching;
+mod budget;
 mod bundle;
 pub mod check;
 mod commit_log;
