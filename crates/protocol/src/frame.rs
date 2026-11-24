@@ -342,6 +342,7 @@ mod tests {
             sizes: Default::default(),
             manifests: Default::default(),
             files: Default::default(),
+            blobs: Default::default(),
             coverage: Default::default(),
             partitions: 1024,
             new_tables: Default::default(),

@@ -198,6 +198,12 @@ impl BlobStore {
         self.settle_where(|_| true).await
     }
 
+    /// `settle` for the waiting blobs not among `hashes`.
+    pub async fn settle_except(&self, hashes: &[String]) -> Result<()> {
+        let skip: HashSet<&str> = hashes.iter().map(String::as_str).collect();
+        self.settle_where(|h| !skip.contains(h)).await
+    }
+
     /// `settle` for the waiting blobs among `hashes` only (the blobs one commit names).
     pub async fn settle_these(&self, hashes: &[String]) -> Result<()> {
         if hashes.is_empty() {
@@ -292,6 +298,7 @@ impl BlobStore {
             .filter(|(h, _)| !stored.contains_key(h))
             .cloned()
             .collect();
+        self.known.lock().unwrap().extend(hashes.iter().cloned());
         if new.is_empty() {
             return Ok(());
         }
@@ -890,6 +897,12 @@ impl BlobStore {
 
     /// Whether the store holds a blob, or this process has it waiting for its commit (so a
     /// sender can skip sending it).
+    /// Whether this process knows the store holds `hash` or will (a pending blob), without
+    /// a store request.
+    pub async fn held(&self, hash: &str) -> bool {
+        self.pending.lock().await.hashes.contains(hash) || self.known.lock().unwrap().contains(hash)
+    }
+
     pub async fn exists(&self, hash: &str) -> Result<bool> {
         if blake3::Hash::from_hex(hash).is_err() {
             return Ok(false);

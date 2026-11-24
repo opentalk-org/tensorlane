@@ -124,6 +124,8 @@ pub struct ProjectHost {
     pub catalog_url: String,
     /// Final status of jobs started by this host, for `wait`.
     ends: Mutex<HashMap<String, watch::Sender<Option<String>>>>,
+    /// The writes of the blobs a job's client sent with it, by job: its end waits for them.
+    settling: Mutex<HashMap<String, tokio::task::JoinHandle<Result<()>>>>,
     /// Locks held on the jobs this process runs itself (`own`), released when it exits.
     owned: Mutex<HashMap<String, File>>,
     appends: Arc<crate::appends::Appends>,
@@ -263,6 +265,7 @@ impl ProjectHost {
             sql,
             catalog_url,
             ends: Mutex::default(),
+            settling: Mutex::default(),
             owned: Mutex::default(),
             appends: Arc::default(),
             edit_order: Mutex::default(),
@@ -1102,12 +1105,17 @@ impl ProjectHost {
     pub async fn plan(&self, mut req: RunRequest) -> Result<JobPlan> {
         fg_store::sql::resolve_writers(&self.catalog, &mut req.graph).await?;
         // The job's code bundle and every literal's files are in the store before any node
-        // reads them: they are written while the job is planned.
-        let (settled, planned) = futures::join!(self.store.blobs().settle(), async {
-            self.place_graph(&req.graph).await?;
-            let stores = self.plan_stores(&req.graph).await?;
-            Ok::<_, Error>((stores, self.coordinator.submit(req).await?))
-        });
+        // reads them: they are written while the job is planned. The blobs its client sent
+        // go to the nodes in the plan; they are written while the job runs, and its end
+        // waits for them.
+        let sent = std::mem::take(&mut req.blobs);
+        let carried: Vec<String> = sent.keys().cloned().collect();
+        let (settled, planned) =
+            futures::join!(self.store.blobs().settle_except(&carried), async {
+                self.place_graph(&req.graph).await?;
+                let stores = self.plan_stores(&req.graph).await?;
+                Ok::<_, Error>((stores, self.coordinator.submit(req).await?))
+            });
         let (stores, mut plan) = planned?;
         if let Err(e) = settled {
             // Submitted, the job is running in the catalog: it ends, failed.
@@ -1117,6 +1125,15 @@ impl ProjectHost {
             return Err(e);
         }
         plan.stores = stores;
+        plan.blobs = sent;
+        if !carried.is_empty() {
+            let blobs = self.store.blobs().clone();
+            let write = tokio::spawn(async move { blobs.settle_these(&carried).await });
+            self.settling
+                .lock()
+                .unwrap()
+                .insert(plan.job_id.clone(), write);
+        }
         self.ends
             .lock()
             .unwrap()
@@ -1211,6 +1228,22 @@ impl ProjectHost {
 
     /// Record the end of a job and wake its waiters.
     pub async fn finish(&self, job_id: &str, outcome: JobOutcome) -> Result<()> {
+        let write = self.settling.lock().unwrap().remove(job_id);
+        let outcome = match write {
+            Some(w) => match w
+                .await
+                .map_err(|e| Error::Storage(e.to_string()))
+                .and_then(|r| r)
+            {
+                Err(e) if !matches!(outcome, JobOutcome::Failed(_)) => {
+                    let why = format!("storing the job's code: {e}");
+                    self.record_error(job_id, e.kind(), &why).await;
+                    JobOutcome::Failed(why)
+                }
+                _ => outcome,
+            },
+            None => outcome,
+        };
         let recorded = self.coordinator.record_outputs(job_id).await;
         let outcome = match (&recorded, outcome) {
             (Err(e), JobOutcome::Succeeded | JobOutcome::Partial(_) | JobOutcome::Cancelled) => {

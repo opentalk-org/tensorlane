@@ -443,6 +443,18 @@ impl Server {
             "submit" => {
                 // The blobs the run names that the store lacks: the client uploads them and
                 // submits again.
+                let req: RunRequest = parse(arg(&args, "request")?)?;
+                // The blobs sent with the run wait here for their write, which goes on
+                // while the job runs (`Host::plan`).
+                for (hash, bytes) in &req.blobs {
+                    if !host.store.blobs().held(hash).await
+                        && host.store.blobs().put_bytes_later(bytes.clone()).await? != *hash
+                    {
+                        return Err(Error::Definition(format!(
+                            "blob {hash} was sent with other bytes"
+                        )));
+                    }
+                }
                 let blobs: Vec<String> = match args.get("blobs") {
                     Some(b) => parse(b)?,
                     None => Vec::new(),
@@ -460,7 +472,6 @@ impl Server {
                 if !missing.is_empty() {
                     return Ok(json!({"missing": missing}));
                 }
-                let req: RunRequest = parse(arg(&args, "request")?)?;
                 let id = self.submit(project, &host, req).await?;
                 // A job that ended at submit (every listed cell a hit) says so: its client
                 // does not ask again to learn it.
@@ -793,6 +804,7 @@ impl Server {
             sizes: Default::default(),
             manifests: Default::default(),
             files: Default::default(),
+            blobs: Default::default(),
             coverage: Default::default(),
             partitions: 1024,
             new_tables: Default::default(),

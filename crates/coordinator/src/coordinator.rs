@@ -1187,6 +1187,7 @@ impl Coordinator {
             sizes,
             manifests,
             files,
+            blobs: Default::default(),
             coverage,
             graph: req.graph,
             listed,

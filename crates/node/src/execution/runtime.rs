@@ -592,6 +592,7 @@ impl NodeRuntime {
             self.tables.know_manifest(name, *version, *size);
         }
         self.tables.store().hold_files(&plan.files);
+
         for (name, (version, bytes)) in &plan.manifests {
             self.tables
                 .know_manifest_bytes(name, *version, bytes.clone());

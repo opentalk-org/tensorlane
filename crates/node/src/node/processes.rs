@@ -17,6 +17,13 @@ impl NodeHost {
         pn: &ProjectNode,
         plan: &JobPlan,
     ) -> Result<env::Env> {
+        // The blobs sent with the job (its code bundle) are read from the plan: they may
+        // not be in the store yet.
+        for (hash, bytes) in &plan.blobs {
+            if pn.store.blobs().cached(hash).is_none() {
+                pn.store.blobs().cache_bytes(hash, bytes).await?;
+            }
+        }
         let own = env::Env {
             python: self.opts.python.clone(),
             dir: None,

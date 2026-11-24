@@ -193,6 +193,9 @@ impl Client {
     }
 }
 
+/// Bytes of new blobs a run carries in its submit (`RunRequest::blobs`).
+const SENT_BLOBS: usize = 1 << 20;
+
 fn call_on(
     py: Python<'_>,
     rt: &tokio::runtime::Runtime,
@@ -404,7 +407,21 @@ impl Client {
         let req: Value = serde_json::from_str(&request)
             .map_err(|e| to_py(Error::Definition(format!("bad run request: {e}"))))?;
         self.settle(py)?;
-        let blobs: Vec<String> = self.deferred.lock().unwrap().keys().cloned().collect();
+        // Small new blobs go with the run; bigger ones the coordinator lacks are uploaded.
+        let mut req = req;
+        let deferred = self.deferred.lock().unwrap().clone();
+        let mut blobs = Vec::new();
+        if deferred.values().map(Vec::len).sum::<usize>() <= SENT_BLOBS {
+            use base64::Engine;
+            let b64 = base64::engine::general_purpose::STANDARD;
+            req["blobs"] = deferred
+                .iter()
+                .map(|(h, b)| (h.clone(), json!(b64.encode(b))))
+                .collect::<serde_json::Map<_, _>>()
+                .into();
+        } else {
+            blobs = deferred.keys().cloned().collect();
+        }
         let args = json!({"request": req, "blobs": blobs});
         let mut reply = self.call(py, "submit", args.clone())?;
         if let Some(missing) = reply.get("missing").cloned() {

@@ -425,6 +425,10 @@ pub struct RunRequest {
     pub git_dirty_hash: Option<String>,
     /// The hash of the job's code bundle (`fg.jobs.bundle`): the packed project source.
     pub bundle: String,
+    /// The run's new small blobs (its code bundle, small literal files), sent with it:
+    /// no upload round trips before the submit.
+    #[serde(default, with = "base64_files")]
+    pub blobs: BTreeMap<String, Vec<u8>>,
     pub client_host: String,
     /// The code workers run: test mode loads its call sites from it too.
     pub code: CodeRef,
@@ -521,6 +525,10 @@ pub struct JobPlan {
     /// the project's store, as the coordinator holds them: the node reads them from memory.
     #[serde(default, with = "base64_files")]
     pub files: BTreeMap<String, Vec<u8>>,
+    /// The run's blobs its client sent with it (`RunRequest::blobs`), by hash: a node reads
+    /// them from here, before they are in the store.
+    #[serde(default, with = "base64_files")]
+    pub blobs: BTreeMap<String, Vec<u8>>,
     /// Table → its coverage rows when the job was planned: (consumer, fragment, base,
     /// digest). A node reading the table at its planned head checks them, with no query.
     #[serde(default)]
