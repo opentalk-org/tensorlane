@@ -772,6 +772,14 @@ impl Server {
                 cancelled: false,
             },
         );
+        // Every listed cell is a hit at the planned heads: no node runs it.
+        if host.coordinator.end_noop(&id).await? {
+            host.finish(&id, JobOutcome::Succeeded).await?;
+            self.jobs.lock().unwrap().remove(&id);
+            self.save()?;
+            self.job_done(&id).await;
+            return Ok(id);
+        }
         if let Err(e) = self.lease(&id).await {
             host.finish(&id, JobOutcome::Failed(e.to_string())).await?;
             self.jobs.lock().unwrap().remove(&id);

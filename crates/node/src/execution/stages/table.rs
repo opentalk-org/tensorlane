@@ -215,6 +215,10 @@ pub struct Pending {
     consumers: Vec<Consumer>,
     read: u64,
     fragments: Vec<u64>,
+    /// The stage's own consumers: the `fg.calls` row of each of its columns when every
+    /// cell is a hit (op, op key, arguments), so the coordinator can end such a job
+    /// itself. Empty for a reader's.
+    hits: Vec<serde_json::Value>,
 }
 
 impl Pending {
@@ -222,7 +226,10 @@ impl Pending {
     /// may have changed what the consumers read.
     /// The coordinator checks it: it holds the table's latest version and its commits.
     pub async fn record(&self, ctx: &Ctx) -> Result<()> {
-        let consumers = serde_json::to_value(&self.consumers).map_err(Error::protocol)?;
+        let consumers = serde_json::json!({
+            "consumers": serde_json::to_value(&self.consumers).map_err(Error::protocol)?,
+            "hits": self.hits,
+        });
         ctx.control
             .cover(
                 &ctx.job_id,
@@ -755,11 +762,23 @@ impl TableStage {
                     if let Some(cs) = consumers.filter(|cs| !cs.is_empty() && !read.is_empty())
                         && !this.incomplete.load(Ordering::Relaxed)
                     {
+                        let hits = this
+                            .columns
+                            .iter()
+                            .map(|c| {
+                                serde_json::json!({
+                                    "op": c.op.name,
+                                    "op_key": c.op_key.to_hex(),
+                                    "args": *c.call_args,
+                                })
+                            })
+                            .collect();
                         after.push(Pending {
                             table: this.table.clone(),
                             consumers: cs,
                             read: read_version,
                             fragments: read,
+                            hits,
                         });
                     }
                     for (c, fragments) in pending.into_iter().filter(|(_, f)| !f.is_empty()) {
@@ -768,6 +787,7 @@ impl TableStage {
                             consumers: vec![c],
                             read: read_version,
                             fragments,
+                            hits: Vec::new(),
                         });
                     }
                 }

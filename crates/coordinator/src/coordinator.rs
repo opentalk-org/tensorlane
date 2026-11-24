@@ -50,7 +50,13 @@ struct Running {
     tagging: Mutex<Option<tokio::task::JoinHandle<Result<()>>>>,
     /// Tables the job may write, with the version planning read: tagged once at its end,
     /// at their final version if it wrote them, else at this one.
-    deferred_tags: Vec<(String, u64)>,
+    deferred_tags: Mutex<Vec<(String, u64)>>,
+    /// The job's plan fingerprint when nodes could leave every cell a hit (`noop_key`):
+    /// the coverage consumers its nodes send are kept under it.
+    fingerprint: Mutex<Option<Key>>,
+    /// Every listed cell is a hit at the planned heads: the `fg.calls` rows to write (a hit
+    /// template and the rows of its table), and no node runs the job (`end_noop`).
+    noop: Mutex<Option<Vec<(serde_json::Value, u64)>>>,
     /// Per table the job committed: the version its job tag is being written at, started
     /// when the commit was recorded (`committed`), so the job's end rarely waits for one.
     early_tags: Mutex<HashMap<String, (u64, Tagging)>>,
@@ -67,6 +73,17 @@ pub struct Coordinator {
     /// The project's SQL, which reaches the other projects of its organization.
     sql: Arc<fg_store::sql::SqlEngine>,
     running: Mutex<HashMap<String, Arc<Running>>>,
+    /// Per (table, plan fingerprint): the coverage consumers and hit rows the table's
+    /// stage sent when a job of that plan recorded coverage (`cover`, `noop_key`).
+    memo: Mutex<HashMap<(String, Key), Memo>>,
+}
+
+/// What a node's table stage builds from a plan, as it sent it: its coverage consumers
+/// (`fg_store::coverage::Consumer`s) and one `fg.calls` hit template per column.
+#[derive(Clone)]
+struct Memo {
+    consumers: serde_json::Value,
+    hits: Vec<serde_json::Value>,
 }
 
 /// External tables a view's SQL reads, with the snapshot it names (if any).
@@ -267,8 +284,10 @@ impl Coordinator {
                 outputs: Mutex::new(outputs.into_iter().collect()),
                 saved: tokio::sync::Mutex::new(Some(progress)),
                 tagging: Mutex::new(None),
-                deferred_tags: Vec::new(),
+                deferred_tags: Mutex::default(),
                 early_tags: Mutex::default(),
+                fingerprint: Mutex::default(),
+                noop: Mutex::default(),
             }),
         );
         Ok(())
@@ -284,6 +303,7 @@ impl Coordinator {
             tables,
             sql,
             running: Mutex::default(),
+            memo: Mutex::default(),
         }
     }
 
@@ -1061,8 +1081,10 @@ impl Coordinator {
                 outputs: Mutex::default(),
                 saved: tokio::sync::Mutex::new(Some(BTreeMap::new())),
                 tagging: Mutex::new(Some(tagging)),
-                deferred_tags,
+                deferred_tags: Mutex::new(deferred_tags),
                 early_tags: Mutex::default(),
+                fingerprint: Mutex::default(),
+                noop: Mutex::default(),
             }),
         );
         let versions = try_join_all(
@@ -1127,7 +1149,7 @@ impl Coordinator {
                     (t.clone(), rows)
                 })
                 .collect();
-        Ok(JobPlan {
+        let plan = JobPlan {
             job_id,
             new_tables,
             sizes,
@@ -1155,7 +1177,146 @@ impl Coordinator {
             split: None,
             idle_ms: req.idle_ms,
             stores: Default::default(),
-        })
+        };
+        self.check_noop(&plan).await?;
+        Ok(plan)
+    }
+
+    /// The fingerprint of a plan whose nodes do nothing but cells of stored columns (no
+    /// loops, follow, limit, refresh, Value or stream arguments, new tables): what its table
+    /// stages build from it is a function of it alone.
+    fn noop_key(plan: &JobPlan) -> Result<Option<Key>> {
+        if !plan.loops.is_empty()
+            || plan.follow
+            || plan.limit.is_some()
+            || !plan.refresh.is_empty()
+            || plan.split.is_some()
+            || plan.partition.is_some()
+            || !plan.new_tables.is_empty()
+            || !plan.live_tables.is_empty()
+            || !plan.calls.is_empty()
+            || plan.listed.is_empty()
+        {
+            return Ok(None);
+        }
+        let index = GraphIndex::new(&plan.graph)?;
+        for id in &plan.listed {
+            let NodeKind::Call { op, args, .. } = &index.node(id)?.kind else {
+                return Ok(None);
+            };
+            let plain = args.iter().all(|a| {
+                !matches!(
+                    a.value,
+                    fg_protocol::ArgValue::Value { .. } | fg_protocol::ArgValue::Stream { .. }
+                )
+            });
+            if index.column_of(id).is_none() || !plain || !index.op(op)?.init_values.is_empty() {
+                return Ok(None);
+            }
+        }
+        let mut h = fg_core::Hasher::new("fg-noop-plan");
+        for part in [
+            serde_json::to_string(&plan.graph),
+            serde_json::to_string(&plan.listed),
+            serde_json::to_string(&plan.recipes),
+            serde_json::to_string(&plan.codes),
+        ] {
+            h.field(part.map_err(Error::protocol)?.as_bytes());
+        }
+        Ok(Some(h.finish()))
+    }
+
+    /// Whether every listed cell is a hit at the planned heads, by the consumers the
+    /// tables' stages sent for a job of the same plan: then the job ends here (`end_noop`).
+    async fn check_noop(&self, plan: &JobPlan) -> Result<()> {
+        let Some(key) = Self::noop_key(plan)? else {
+            return Ok(());
+        };
+        let Some(r) = self.running.lock().unwrap().get(&plan.job_id).cloned() else {
+            return Ok(());
+        };
+        *r.fingerprint.lock().unwrap() = Some(key);
+        let index = GraphIndex::new(&plan.graph)?;
+        let tables: BTreeSet<String> = plan
+            .listed
+            .iter()
+            .filter_map(|id| Some(index.column_of(id)?.0.to_string()))
+            .collect();
+        let mut hits = Vec::new();
+        for t in &tables {
+            let memo = self.memo.lock().unwrap().get(&(t.clone(), key)).cloned();
+            let (Some(memo), Some(v)) = (memo, plan.heads.get(t)) else {
+                return Ok(());
+            };
+            let consumers: Vec<fg_store::coverage::Consumer> =
+                serde_json::from_value(memo.consumers).map_err(Error::protocol)?;
+            let ds = self.tables.at(t, *v).await?;
+            let rows = self.catalog.coverage(t).await?;
+            if !fg_store::coverage::uncovered(&ds, &consumers, &rows).is_empty() {
+                return Ok(());
+            }
+            let n: u64 = ds
+                .manifest()
+                .fragments
+                .iter()
+                .map(|f| f.num_rows().unwrap_or(0) as u64)
+                .sum();
+            hits.extend(memo.hits.into_iter().map(|h| (h, n)));
+        }
+        *r.noop.lock().unwrap() = Some(hits);
+        Ok(())
+    }
+
+    /// End a job `check_noop` found has nothing to compute: its hit rows in `fg.calls`, its
+    /// progress, and the tags of what it would have written, at the planned versions.
+    /// Returns false for any other job. `finish` records its end.
+    pub async fn end_noop(&self, job_id: &str) -> Result<bool> {
+        let Some(r) = self.running.lock().unwrap().get(job_id).cloned() else {
+            return Ok(false);
+        };
+        let Some(hits) = r.noop.lock().unwrap().take() else {
+            return Ok(false);
+        };
+        let system = fg_store::system::SystemWriter::new(self.tables.clone(), None);
+        let now = fg_store::catalog::now_micros();
+        for (h, rows) in hits {
+            let op = h["op"].as_str().unwrap_or_default().to_string();
+            let args: fg_store::system::CallArgs =
+                serde_json::from_value(h["args"].clone()).map_err(Error::protocol)?;
+            self.progress(
+                job_id,
+                &op,
+                Progress {
+                    cached: rows,
+                    ..Default::default()
+                },
+            );
+            system.call(fg_store::system::CallEvent {
+                id: fg_core::new_call_id(),
+                job: job_id.to_string(),
+                op,
+                op_key: h["op_key"].as_str().unwrap_or_default().to_string(),
+                call_key: None,
+                partition: 0,
+                worker: String::new(),
+                attempt: 1,
+                started: now,
+                finished: Some(now),
+                status: "succeeded".into(),
+                rows_in: rows,
+                rows_out: rows,
+                rows_cached: rows,
+                cursor: None,
+                gpu_seconds: 0.0,
+                times: None,
+                args: Some(Arc::new(args)),
+            });
+        }
+        // Nothing is written: the deferred tags go now, beside the calls' commit.
+        let deferred = std::mem::take(&mut *r.deferred_tags.lock().unwrap());
+        let tags = try_join_all(deferred.iter().map(|(t, v)| self.tables.tag(t, job_id, *v)));
+        futures::try_join!(system.settle(), tags)?;
+        Ok(true)
     }
 
     /// The code version each op of `graph` is keyed by: the one the processes of its workers
@@ -1456,8 +1617,8 @@ impl Coordinator {
                 .map_err(|e| Error::Storage(format!("tagging the job's inputs: {e}")))??;
         }
         let outputs = r.outputs.lock().unwrap().clone();
-        let unwritten = r
-            .deferred_tags
+        let deferred = std::mem::take(&mut *r.deferred_tags.lock().unwrap());
+        let unwritten = deferred
             .iter()
             .filter(|(t, _)| !outputs.contains(t))
             .map(|(t, v)| self.tables.tag(t, job_id, *v));
@@ -1726,12 +1887,28 @@ impl ControlPlane for Coordinator {
         table: &str,
         read: u64,
         fragments: Vec<u64>,
-        consumers: serde_json::Value,
+        sent: serde_json::Value,
     ) -> BoxFuture<'_, Result<()>> {
         let (job, table) = (job.to_string(), table.to_string());
         Box::pin(async move {
+            let memo = Memo {
+                consumers: sent["consumers"].clone(),
+                hits: sent["hits"].as_array().cloned().unwrap_or_default(),
+            };
+            let key = self
+                .running
+                .lock()
+                .unwrap()
+                .get(&job)
+                .and_then(|r| *r.fingerprint.lock().unwrap());
+            if let Some(key) = key.filter(|_| !memo.hits.is_empty()) {
+                self.memo
+                    .lock()
+                    .unwrap()
+                    .insert((table.clone(), key), memo.clone());
+            }
             let consumers: Vec<fg_store::coverage::Consumer> =
-                serde_json::from_value(consumers).map_err(Error::protocol)?;
+                serde_json::from_value(memo.consumers).map_err(Error::protocol)?;
             fg_store::coverage::record(
                 &self.tables,
                 &self.catalog,
