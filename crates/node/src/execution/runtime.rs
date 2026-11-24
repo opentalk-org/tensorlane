@@ -176,7 +176,12 @@ impl Ctx {
             .clone();
         let open = || async {
             Ok::<_, fg_core::Error>(Arc::new(
-                fg_store::cache::OpCache::open(&self.tables, op, &self.job_id).await?,
+                fg_store::cache::OpCache::open(
+                    &self.tables,
+                    op,
+                    self.plan.cache_versions.get(op).copied(),
+                )
+                .await?,
             ))
         };
         Ok(cell.get_or_try_init(open).await?.clone())

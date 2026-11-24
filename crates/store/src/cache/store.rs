@@ -57,12 +57,12 @@ pub async fn snapshot(tables: &Tables, op: &str) -> Result<Option<(String, u64)>
 }
 
 impl OpCache {
-    /// The entries `job` probes: the version `snapshot` tagged, else (the cache was made
-    /// after the job was planned) the latest.
-    pub async fn open(tables: &Tables, op: &str, job: &str) -> Result<OpCache> {
+    /// The entries a job probes: the `version` its planning took (`snapshot`, in the job's
+    /// plan), else (the cache was made after the job was planned) the latest.
+    pub async fn open(tables: &Tables, op: &str, version: Option<u64>) -> Result<OpCache> {
         let table = format!("cache:{op}");
-        let snapshot = match tables.tag_version(&table, job).await? {
-            Some(_) => Some(tables.at_tag(&table, job).await?),
+        let snapshot = match version {
+            Some(v) => Some(tables.at(&table, v).await?),
             None => tables.latest(&table).await?,
         };
         Ok(OpCache {
@@ -491,7 +491,7 @@ mod tests {
             .await
             .unwrap();
         index(&tables, "cache:count").await.unwrap();
-        let cache = OpCache::open(&tables, "count", "job-1").await.unwrap();
+        let cache = OpCache::open(&tables, "count", None).await.unwrap();
         let got = cache
             .lookup(&[keys[3], keys[7], Key::of(b"missing")])
             .await
@@ -541,7 +541,7 @@ mod tests {
         let ds = tables.latest("cache:count").await.unwrap().unwrap();
         // Indexed and unindexed entries compact apart: one fragment each.
         assert_eq!(ds.get_fragments().len(), 2);
-        let cache = OpCache::open(&tables, "count", "job-1").await.unwrap();
+        let cache = OpCache::open(&tables, "count", None).await.unwrap();
         let got = cache.lookup(&keys).await.unwrap();
         let mut found: Vec<StoredKey> = got.iter().flat_map(entry_keys).flatten().collect();
         found.sort();
@@ -623,7 +623,7 @@ mod tests {
         let entries = cell_entries(&[k1, k2], "t", "c", &["x", "y"], "job-1").unwrap();
         tables.append_rows("cache:op", vec![entries]).await.unwrap();
 
-        let cache = OpCache::open(&tables, "op", "job-1").await.unwrap();
+        let cache = OpCache::open(&tables, "op", None).await.unwrap();
         let got = cache
             .cells(&tables, &[k2, Key::of(b"missing")])
             .await

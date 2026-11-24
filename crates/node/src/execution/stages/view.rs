@@ -1664,10 +1664,8 @@ impl ViewStage {
             ctx.wait_done(t).await?;
         }
         let base = self.snapshot(ctx, &fixed);
-        let prev = match self.store
-            && !ctx.refresh(&self.name)
-            && ctx.tables.latest(&self.name).await?.is_some()
-        {
+        let exists = ctx.tables.latest(&self.name).await?.is_some();
+        let prev = match self.store && !ctx.refresh(&self.name) && exists {
             true => self.previous(ctx).await?,
             false => None,
         };
@@ -1677,10 +1675,10 @@ impl ViewStage {
         // Progress counts input rows of streamed arms and output rows of fixed ones.
         let (mut rows_in, mut done, mut total) = (0u64, 0u64, 0u64);
         // A stored view run before catches up with its inputs' changes since (deletes and
-        // edits of a listed editable table, changed lookups and fixed arms); one that cannot
-        // is computed in full once its inputs are complete (`full`). A new definition
-        // deletes, at the end, every row this run did not write (`written`).
-        let mut full = false;
+        // edits of a listed editable table, changed lookups and fixed arms). One that cannot,
+        // or whose stored rows another definition wrote, is computed in full once its inputs
+        // are complete, and loses the rows that computation does not give (`full`).
+        let mut full = self.store && exists && prev.is_none();
         if let Some(prev) = &prev {
             let now = self.input_versions(ctx).await?;
             match self
@@ -1691,7 +1689,6 @@ impl ViewStage {
                 None => full = true,
             }
         }
-        let mut written: Option<HashSet<String>> = (self.store && changed_def).then(HashSet::new);
 
         // Arms over fixed inputs only run once, when nothing earlier holds their rows.
         for arm in arms.iter().filter(|a| a.stream.is_none() && changed_def) {
@@ -1704,9 +1701,6 @@ impl ViewStage {
                 total += r.num_rows() as u64;
                 rows_in += r.num_rows() as u64;
                 done += r.num_rows() as u64;
-                if let Some(w) = &mut written {
-                    w.extend(strings(&r, "_id").into_iter().flatten());
-                }
                 if let Some(s) = &sink {
                     s.write(Write::Sync(r.clone())).await?;
                 }
@@ -1773,9 +1767,6 @@ impl ViewStage {
                 let fresh = msg.kind.is_fresh() || changed_def;
                 for r in self.finish_rows(ctx, out_rows, &mut next).await? {
                     total += r.num_rows() as u64;
-                    let r_ids = r
-                        .project(&[r.schema().index_of("_id").map_err(Error::storage)?])
-                        .map_err(Error::storage)?;
                     let (changed, kept) = match &sink {
                         Some(_) if !fresh => {
                             let (changed, kept) = self.against_committed(ctx, &r).await?;
@@ -1784,9 +1775,6 @@ impl ViewStage {
                         }
                         _ => (r, None),
                     };
-                    if let Some(w) = &mut written {
-                        w.extend(strings(&r_ids, "_id").into_iter().flatten());
-                    }
                     if let Some(s) = &sink
                         && changed.num_rows() > 0
                     {
@@ -1825,12 +1813,10 @@ impl ViewStage {
                         }
                     }
                 }
-                written = Some(all);
+                s.flush().await?;
+                self.drop_unwritten(ctx, out.as_ref(), &all).await?;
             }
             s.flush().await?;
-            if let Some(w) = &written {
-                self.drop_unwritten(ctx, out.as_ref(), w).await?;
-            }
             if self.may_repeat_ids() && done > 0 {
                 self.check_unique(ctx).await?;
             }

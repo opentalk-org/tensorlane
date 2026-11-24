@@ -925,7 +925,14 @@ impl Coordinator {
             .chain(live_tables.iter().zip(&live))
             .filter(|(t, v)| **v > 0 && fg_store::sql::project_table(t).is_none())
             .map(|(t, v)| (t.clone(), *v))
-            .chain(caches.into_iter().flatten())
+            .chain(caches.iter().flatten().cloned())
+            .collect();
+        let cache_versions: BTreeMap<String, u64> = req
+            .graph
+            .ops
+            .iter()
+            .zip(&caches)
+            .filter_map(|(op, c)| Some((op.name.clone(), c.as_ref()?.1)))
             .collect();
         let tagging = {
             let (tables, job) = (self.tables.clone(), job_id.clone());
@@ -1072,6 +1079,7 @@ impl Coordinator {
             declared,
             partition: None,
             split_rows: false,
+            cache_versions,
             partitions: self.catalog.partitions(None).await?,
             split: None,
             idle_ms: req.idle_ms,

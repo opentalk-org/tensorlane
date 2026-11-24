@@ -485,6 +485,10 @@ pub struct JobPlan {
     /// (each lease reads them all and keeps the rows whose root `_id` hashes into it).
     #[serde(default)]
     pub split_rows: bool,
+    /// Op name → the version of its cache the job probes, taken when it was planned
+    /// (`fg_store::cache::snapshot`): never the entries the job writes itself.
+    #[serde(default)]
+    pub cache_versions: BTreeMap<String, u64>,
     /// The project's partition count when the job was planned (design §7).
     pub partitions: u32,
     /// Tables of the graph with no version when the job was planned: nothing of an earlier

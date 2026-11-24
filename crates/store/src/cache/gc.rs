@@ -792,7 +792,7 @@ mod tests {
         crate::cache::store::reindex(&tables, "cache:op")
             .await
             .unwrap();
-        let cache = crate::cache::OpCache::open(&tables, "op", "job-1")
+        let cache = crate::cache::OpCache::open(&tables, "op", None)
             .await
             .unwrap();
         let got = cache.cells(&tables, &keys).await.unwrap().unwrap();
