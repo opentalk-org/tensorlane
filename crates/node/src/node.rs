@@ -214,6 +214,20 @@ impl JobState {
         self.plan.declared.get(op).map(String::as_str)
     }
 
+    /// The planning error of an op whose worker no node can hold: it fails once the op has
+    /// rows to compute.
+    pub fn placed(&self, op: &str) -> fg_core::Result<()> {
+        let names = self.workers_of(op);
+        match self
+            .placement()
+            .into_iter()
+            .find_map(|p| p.unplaced.filter(|_| names.contains(&p.worker)))
+        {
+            Some(why) => Err(Error::Planning(why)),
+            None => Ok(()),
+        }
+    }
+
     /// Worker definitions that serve an op.
     pub fn workers_of(&self, op: &str) -> Vec<String> {
         self.specs

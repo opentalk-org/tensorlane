@@ -213,19 +213,25 @@ def test_ops_on_other_machines_go_over_tls(cluster, monkeypatch, module, counter
     assert {e["host"] for e in counter() if e["op"] == "double"} == {"a"}
 
 
-def test_placement_errors_fail_at_run(cluster, monkeypatch, module, counter):
+def test_a_worker_no_host_can_hold_fails_only_when_its_op_has_rows_to_compute(
+    cluster, monkeypatch, module, counter
+):
+    # A rerun with every cell cached needs no GPU host: placement is not in the op key.
     cluster.node("a", ["cpu"])
     m = counted_ops(module, counter.path)
     p = cluster.project(monkeypatch)
     t = p.table("nums", [{"id": "0", "x": 1, "text": "w"}])
     double = fg.op(m.double)
     t["d"] = double(t.x)
-    p.worker("gpu_worker", ops=[double], gpu=1)
-    with pytest.raises(Exception, match=r"gpu_worker.*no host with gpu"):
-        p.run(t.d)
-    p.worker("gpu_worker", ops=[double], hosts="nowhere")
-    with pytest.raises(Exception, match=r"gpu_worker.*no host labelled"):
-        p.run(t.d)
+    assert p.run(t.d).wait(120).status == "succeeded"
+    for kw in [{"gpu": 1}, {"hosts": "nowhere"}]:
+        p.worker("gpu_worker", ops=[double], **kw)
+        assert p.run(t.d).wait(120).status == "succeeded", "a cached rerun starts no worker"
+    t.append([{"id": "1", "x": 2, "text": "w"}])
+    for kw, why in [({"gpu": 1}, "no host with gpu"), ({"hosts": "nowhere"}, "no host labelled")]:
+        p.worker("gpu_worker", ops=[double], **kw)
+        job = p.run(t.d).wait(120)
+        assert job.status == "failed" and re.search(rf"gpu_worker.*{why}", job._error), job._error
 
 
 def test_workers_run_the_client_python_version(cluster, monkeypatch):
@@ -2629,10 +2635,10 @@ def test_a_node_runs_workers_within_its_memory_limit_and_says_why_one_waits(
     with pytest.raises(Exception, match=r"workers this job places on small need 0.8 GB.*big \(2 x 400MB\)"):
         b.run(tb.d)
     b.worker("big", ops=["double"], memory="4TB")
-    with pytest.raises(
-        Exception, match=r"big.*memory=4TB is more than the memory limit of every node.*small 1.0 GB"
-    ):
-        b.run(tb.d)
+    tb.append([{"id": "1", "x": 2, "text": "w"}])
+    failed = b.run(tb.d).wait(120)
+    assert failed.status == "failed", failed.status
+    assert re.search(r"big.*memory=4TB is more than the memory limit of every node.*small 1.0 GB", failed._error)
 
 
 def test_the_plan_is_the_same_whatever_mode_the_node_runs_in(tmp_path, monkeypatch):

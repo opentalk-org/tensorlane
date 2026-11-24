@@ -126,4 +126,8 @@ pub struct Placement {
     pub host: String,
     pub addr: Option<String>,
     pub count: u32,
+    /// Why no node can hold the worker (then `count` is 0 and `node` empty): the job fails
+    /// with it only once one of its ops has rows to compute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unplaced: Option<String>,
 }

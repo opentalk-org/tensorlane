@@ -1302,8 +1302,9 @@ changes only how v1 is laid out across machines, never what a user sees.
     mode, and restarts crashed ones.
   - **Placement** follows `p.worker` for every node kind. The coordinator deals each
     worker's `count` processes over the nodes its `hosts=` and resources allow: first next
-    to the step's producers, then to the most free GPUs (memory for CPU workers); more
-    processes than free GPUs is a planning error. A `@fg.graph` served by one worker runs
+    to the step's producers, then to the most free GPUs (memory for CPU workers). A worker
+    no node can hold (more processes than free GPUs, no matching host) fails the job only
+    once one of its ops has a row to compute, so a fully cached run needs no GPU host. A `@fg.graph` served by one worker runs
     fused in each of its processes. Each connection's transport follows where its two ends
     run: in memory inside a process, shared memory on one machine, TCP across machines
     (section 6). Details: [workers.md](features/workers.md#placement).

@@ -318,6 +318,7 @@ impl Inner {
     }
 
     async fn acquire(&self, op: &str, target: &Target) -> Result<Exec> {
+        self.job.placed(op)?;
         if self.job.workers_of(op).is_empty() {
             return Err(Error::Planning(format!("no worker serves op {op:?}")));
         }
@@ -401,6 +402,7 @@ impl Inner {
     /// the process `target` names (on any node). Generator calls do not hold their process:
     /// a worker runs each call in its own thread.
     async fn acquire_shared(&self, op: &str, target: &Target) -> Result<Exec> {
+        self.job.placed(op)?;
         if let Target::Slot { worker, slot } = target {
             let (i, p, k) = self
                 .slot_of(worker, *slot)
@@ -717,8 +719,9 @@ impl Inner {
             let r = self
                 .batch(&req, mode, target.as_ref().unwrap_or(&Target::Any))
                 .await;
-            if matches!(r, Err(Error::Cancelled)) {
-                return Err(Error::Cancelled);
+            // A cancel, or a worker no node can hold, fails the job, not its rows.
+            if let Err(e @ (Error::Cancelled | Error::Planning(_))) = r {
+                return Err(e);
             }
             return Ok(vec![((0..n).collect(), r)]);
         };
@@ -757,8 +760,8 @@ impl Inner {
                         slot: slot as u32,
                     };
                     let r = self.batch(&sub, mode, &target).await;
-                    if matches!(r, Err(Error::Cancelled)) {
-                        return Err(Error::Cancelled);
+                    if let Err(e @ (Error::Cancelled | Error::Planning(_))) = r {
+                        return Err(e);
                     }
                     Ok((g, r))
                 }
@@ -1107,6 +1110,7 @@ impl Inner {
     /// Where a call that reads streams runs: DDP rank `r` and `by=` partition `p` on
     /// process `r` / `p` of the op's worker, other calls on any process of this node.
     fn stream_target(&self, req: &StreamRequest) -> Result<Target> {
+        self.job.placed(&req.op)?;
         let by = self.job.plan.calls.get(&req.node).and_then(|c| c.by);
         let index = match by {
             _ if req.ranks > 1 => req.rank,

@@ -77,6 +77,7 @@ pub(super) fn deal(
                 host: n.host.to_string(),
                 addr: n.addr.map(str::to_string),
                 count: 1,
+                unplaced: None,
             }),
         }
     }
@@ -235,6 +236,7 @@ impl Server {
                     host: n.host.clone(),
                     addr: n.addr.clone(),
                     count: 1,
+                    unplaced: None,
                 });
                 continue;
             }
@@ -243,67 +245,89 @@ impl Server {
                 .iter()
                 .filter(|n| host_matches(&spec.hosts, &n.labels))
                 .collect();
-            if labelled.is_empty() {
-                return Err(Error::Planning(format!(
-                    "p.worker({:?}): no host labelled {:?}",
-                    spec.name, spec.hosts
-                )));
+            let held = (|| {
+                if labelled.is_empty() {
+                    return Err(Error::Planning(format!(
+                        "p.worker({:?}): no host labelled {:?}",
+                        spec.name, spec.hosts
+                    )));
+                }
+                let mut fits: Vec<&Arc<NodeEntry>> = labelled
+                    .iter()
+                    .copied()
+                    .filter(|n| accepting.iter().any(|a| a.id == n.id))
+                    .collect();
+                if fits.is_empty() {
+                    return Ok(Err(no_host_accepts(&spec, plan, &labelled)));
+                }
+                fits.retain(|n| n.resources.gpu >= spec.gpu);
+                if fits.is_empty() {
+                    return Err(Error::Planning(format!(
+                        "p.worker({:?}): no host with gpu >= {} among {:?}",
+                        spec.name, spec.gpu, spec.hosts
+                    )));
+                }
+                let limits: Vec<String> = fits
+                    .iter()
+                    .map(|n| {
+                        format!(
+                            "{} {:.1} GB",
+                            n.host,
+                            n.resources.memory_bytes as f64 / (1u64 << 30) as f64
+                        )
+                    })
+                    .collect();
+                fits.retain(|n| {
+                    n.resources.memory_bytes == 0 || n.resources.memory_bytes >= memory
+                });
+                if fits.is_empty() {
+                    return Err(Error::Planning(format!(
+                        "p.worker({:?}): memory={} is more than the memory limit of every node it may run on ({})",
+                        spec.name,
+                        spec.memory,
+                        limits.join(", ")
+                    )));
+                }
+                let able = fits.clone();
+                fits.retain(|n| sees(n, &roots));
+                if fits.is_empty() {
+                    return Ok(Err(store_error(
+                        &format!("p.worker({:?})", spec.name),
+                        &roots,
+                        &able,
+                        nodes,
+                    )));
+                }
+                let near = producer_nodes(&index, plan, &spec, &all, &out);
+                let candidates: Vec<Candidate<'_>> = fits
+                    .iter()
+                    .map(|n| Candidate {
+                        id: &n.id,
+                        host: &n.host,
+                        addr: n.addr.as_deref(),
+                        resources: &n.resources,
+                    })
+                    .collect();
+                let mut dealt = out.clone();
+                deal(&spec, &candidates, &home.id, &near, &all, &mut dealt)?;
+                Ok(Ok(dealt))
+            })();
+            // A worker no node can hold (labels, GPUs, memory) fails a whole job only once
+            // one of its ops has rows to compute: a fully cached run needs no such host.
+            // Host policies and store roots fail planning.
+            match held {
+                Ok(Ok(dealt)) => out = dealt,
+                Ok(Err(e)) => return Err(e),
+                Err(Error::Planning(why)) if ops.is_none() => out.push(Placement {
+                    worker: spec.name.clone(),
+                    node: String::new(),
+                    host: String::new(),
+                    addr: None,
+                    count: 0,
+                    unplaced: Some(why),
+                }),
+                Err(e) => return Err(e),
             }
-            let mut fits: Vec<&Arc<NodeEntry>> = labelled
-                .iter()
-                .copied()
-                .filter(|n| accepting.iter().any(|a| a.id == n.id))
-                .collect();
-            if fits.is_empty() {
-                return Err(no_host_accepts(&spec, plan, &labelled));
-            }
-            fits.retain(|n| n.resources.gpu >= spec.gpu);
-            if fits.is_empty() {
-                return Err(Error::Planning(format!(
-                    "p.worker({:?}): no host with gpu >= {} among {:?}",
-                    spec.name, spec.gpu, spec.hosts
-                )));
-            }
-            let limits: Vec<String> = fits
-                .iter()
-                .map(|n| {
-                    format!(
-                        "{} {:.1} GB",
-                        n.host,
-                        n.resources.memory_bytes as f64 / (1u64 << 30) as f64
-                    )
-                })
-                .collect();
-            fits.retain(|n| n.resources.memory_bytes == 0 || n.resources.memory_bytes >= memory);
-            if fits.is_empty() {
-                return Err(Error::Planning(format!(
-                    "p.worker({:?}): memory={} is more than the memory limit of every node it may run on ({})",
-                    spec.name,
-                    spec.memory,
-                    limits.join(", ")
-                )));
-            }
-            let able = fits.clone();
-            fits.retain(|n| sees(n, &roots));
-            if fits.is_empty() {
-                return Err(store_error(
-                    &format!("p.worker({:?})", spec.name),
-                    &roots,
-                    &able,
-                    nodes,
-                ));
-            }
-            let near = producer_nodes(&index, plan, &spec, &all, &out);
-            let candidates: Vec<Candidate<'_>> = fits
-                .iter()
-                .map(|n| Candidate {
-                    id: &n.id,
-                    host: &n.host,
-                    addr: n.addr.as_deref(),
-                    resources: &n.resources,
-                })
-                .collect();
-            deal(&spec, &candidates, &home.id, &near, &all, &mut out)?;
         }
         // The job's processes on a node hold their memory= while it runs: together they must
         // fit the node's limit, else the last of them would wait for memory forever.

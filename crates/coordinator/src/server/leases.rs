@@ -476,6 +476,7 @@ impl Server {
                     host: n.host.clone(),
                     addr: n.addr.clone(),
                     count: 1,
+                    unplaced: None,
                 });
             }
         }

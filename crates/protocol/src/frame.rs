@@ -468,6 +468,7 @@ mod tests {
                     host: "h1".into(),
                     addr: None,
                     count: 2,
+                    unplaced: None,
                 }],
                 plan: Box::new(plan),
                 generation: 2,

@@ -888,6 +888,7 @@ mod tests {
             host: "b".into(),
             addr: None,
             count: 1,
+            unplaced: None,
         }];
         let near = ["b".to_string()].into_iter().collect();
         deal(&asr, &candidates, "a", &near, &specs, &mut out).unwrap();
