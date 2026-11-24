@@ -96,6 +96,10 @@ pub struct Covered {
     pub digest: String,
     /// The table version the digest was taken at: a row replaces only an older one.
     pub version: u64,
+    /// The consumer's reads as field ids (JSON `fg_store::coverage::Spec`): compaction
+    /// recomputes digests of the fragments it writes from it.
+    #[serde(default)]
+    pub spec: String,
 }
 
 impl std::ops::AddAssign for Progress {

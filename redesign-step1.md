@@ -382,3 +382,16 @@ test files, never the full suite. Cluster cases run on `benches/cluster_sim.py` 
 - **1c, consumers.** A stage with a reader in the job, or a column not stored in the table
   (`store=False` read outside the stage, `Keep::Cache`), still reads every row; 1e adds
   readers.
+- **1d, node compaction.** The `tables.appended` calls at commit.rs:360 and system/writer.rs:155
+  stay: both run only without a commit log, i.e. in the coordinator's own process (test mode,
+  the coordinator's system writer). Cluster nodes always have a log and never reach them.
+  Deleting them would stop compaction in test mode.
+- **1d, the hook.** No `on_rewrite` callback: `Tables` keeps the catalog `load_placement` gave
+  it and `compact` carries coverage through it. Coverage rows carry the consumer's reads as
+  field ids (`spec`), so the carry can digest the new fragments.
+- **1d, deletes.** `drop_gone` is unchanged in 1d: a table with readers (views, source arms)
+  still reads every fragment, so the full sweep stays right. It is limited to the reread
+  fragments in 1e, with readers.
+- **1d, compaction case.** 1,000 rows plus 64 one-row append-and-run steps; the run after
+  compaction reads under 1,000 rows (the merged base fragment stays covered). The Purge case
+  reads 0 and fails without the carry.

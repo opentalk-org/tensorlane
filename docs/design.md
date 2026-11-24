@@ -1342,7 +1342,9 @@ changes only how v1 is laid out across machines, never what a user sees.
   fields it reads, in parameter order, and of its own fields. A rerun reads only the
   fragments whose coverage is missing or differs (new fragments, rewritten argument files,
   a changed base; another op's cells do not count) and counts the others' rows as cached
-  (`fg.edges.read` counts the rows read). `limit=`, `refresh=`, a partition lease, a
+  (`fg.edges.read` counts the rows read). Compaction carries coverage to the fragments it
+  writes when every fragment it merged was covered under one base, and gc drops the coverage
+  of the columns it drops. `limit=`, `refresh=`, a partition lease, a
   feedback loop or a stream parameter reads every row, and so does a table with readers
   in the job (a 1→N op, a view, a stream) for now.
 - **Cache probe**, per batch: first each row's own cell key (`__fg_key_<c>`) against the

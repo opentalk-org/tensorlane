@@ -129,6 +129,9 @@ pub struct Tables {
     pub(crate) sizes: Mutex<HashMap<String, (u64, serde_json::Value)>>,
     /// `sample` of each table and columns asked, kept while its version stays the same.
     pub(crate) samples: Mutex<HashMap<String, (u64, serde_json::Value)>>,
+    /// The catalog compaction carries coverage in (`crate::coverage::carry`), once
+    /// `load_placement` gave one.
+    pub(crate) catalog: std::sync::OnceLock<crate::catalog::Catalog>,
 }
 
 pub(crate) fn lerr(e: lance::Error) -> Error {
@@ -149,6 +152,7 @@ impl Tables {
             compactions: Mutex::default(),
             sizes: Mutex::default(),
             samples: Mutex::default(),
+            catalog: Default::default(),
         }
     }
 

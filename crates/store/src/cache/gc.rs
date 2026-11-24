@@ -306,6 +306,7 @@ pub async fn collect(
         if !drop.is_empty() {
             let refs: Vec<&str> = drop.iter().map(String::as_str).collect();
             ds.drop_columns(&refs).await.map_err(lerr)?;
+            catalog.uncover(name, &drop).await?;
             report
                 .columns_dropped
                 .extend(drop.iter().map(|c| format!("{name}.{c}")));

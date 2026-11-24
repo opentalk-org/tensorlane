@@ -626,6 +626,75 @@ def test_a_retyped_sibling_field_rereads_the_fragment(tmp_path, module):
     assert _read(p, _ok(p.run(t.y).wait())) == {"first": 0}
 
 
+def _fragments(tmp_path, table):
+    import lance
+
+    return len(lance.dataset(str(tmp_path / "store" / "tables" / f"{table}.lance")).get_fragments())
+
+
+def _coverage(tmp_path, table):
+    import sqlite3
+
+    with sqlite3.connect(tmp_path / "store" / "_catalog.sqlite") as db:
+        return db.execute("SELECT consumer, fragment FROM coverage WHERE tbl = ?", [table]).fetchall()
+
+
+def test_deleted_input_rows_leave_a_stored_view_and_a_source_arm(tmp_path):
+    p = fg.project("cov", store=str(tmp_path / "store"))
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(100)])
+    v = p.view("v", "SELECT _id, x FROM t WHERE x % 2 = 0")
+    u = p.table("u", t)
+    _ok(p.run(v, u).wait())
+    for i in range(0, 10, 2):
+        t.delete(str(i))
+    for i in range(1, 4):
+        t.update(str(i + 10), x=1001)
+    _ok(p.run(v, u).wait())
+    assert len(rows(p, "SELECT _id FROM v")) == 50 - 5 - 1, "x 12 left, x 11 and 13 stay odd"
+    assert len(rows(p, "SELECT _id FROM u")) == 95
+
+
+def test_a_purged_table_reads_no_rows_on_rerun(tmp_path, module):
+    m = module(COVERED)
+    p = fg.project("cov", store=str(tmp_path / "store"))
+    t = p.table("t", [{"id": "0", "x": 0}])
+    for k in range(99):
+        t.append([{"id": f"{k}-{i}", "x": i} for i in range(200)])
+    t["y"] = fg.op(m.double)(t.x)
+    _ok(p.run(t.y).wait())
+    fg_cli(p, "gc", FG_RETENTION="0")
+    assert _fragments(tmp_path, "t") < 100, "gc compacted"
+    assert _read(p, _ok(p.run(t.y).wait())) == {"double": 0}
+
+
+def test_compaction_keeps_the_coverage_of_what_it_merges(tmp_path, module):
+    m = module(COVERED)
+    p = fg.project("cov", store=str(tmp_path / "store"))
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(1000)])
+    t["y"] = fg.op(m.double)(t.x)
+    _ok(p.run(t.y).wait())
+    # Each step commits twice (the row, its cell): compaction runs about every 32 steps
+    # and merges the 1,000 covered rows with the new ones.
+    for i in range(64):
+        t.append([{"id": f"n{i}", "x": i}])
+        _ok(p.run(t.y).wait())
+    wait_for(lambda: _fragments(tmp_path, "t") < 5, 60, "compaction")
+    assert _read(p, _ok(p.run(t.y).wait()))["double"] < 1000, "at most the last fragment"
+
+
+def test_a_dropped_column_loses_its_coverage(tmp_path, module):
+    m = module(COVERED)
+    p = fg.project("cov", store=str(tmp_path / "store"))
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(10)])
+    t["y"] = fg.op(m.double)(t.x)
+    t["z"] = fg.op(m.plus)(t.x)
+    _ok(p.run(t.y, t.z).wait())
+    assert {c for c, _ in _coverage(tmp_path, "t")} == {"y", "z"}
+    del t["y"]
+    fg_cli(p, "gc", FG_RETENTION="0")
+    assert {c for c, _ in _coverage(tmp_path, "t")} == {"z"}
+
+
 def test_packages_enter_the_key(module):
     m = module("""
 import pyarrow

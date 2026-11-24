@@ -466,6 +466,14 @@ impl Tables {
                 rewritten.push(result);
                 perms.push(perm);
             }
+            let groups: Vec<(Vec<lance::table::format::Fragment>, Vec<String>)> = rewritten
+                .iter()
+                .map(|r| {
+                    let files = r.new_fragments.iter();
+                    let written = files.filter_map(|f| f.files.first().map(|d| d.path.clone()));
+                    (r.original_fragments.clone(), written.collect())
+                })
+                .collect();
             let lock = self.lock(table);
             let _guard = lock.lock().await;
             let remap = Arc::new(crate::tables::order::Permuted::new(perms));
@@ -478,6 +486,13 @@ impl Tables {
                 Ok(_) => {
                     self.committed(table, &ds);
                     let version = ds.version().version;
+                    if let Some(catalog) = self.catalog.get()
+                        && !table.starts_with("cache:")
+                        && !table.starts_with("fg.")
+                        && let Err(e) = crate::coverage::carry(catalog, table, &ds, &groups).await
+                    {
+                        tracing::warn!(%table, "carrying coverage through compaction: {e}");
+                    }
                     // Maintenance skipped while this compaction ran.
                     match Box::pin(self.maintain_indexes_now(table, ds)).await {
                         Err(e) if !is_commit_conflict(&e) => return Err(e),

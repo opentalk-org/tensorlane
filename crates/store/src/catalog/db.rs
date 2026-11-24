@@ -375,7 +375,7 @@ impl Catalog {
     pub async fn cover(&self, table: &str, rows: &[fg_protocol::Covered]) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(err)?;
         for r in rows {
-            sqlx::query("INSERT INTO coverage (project, tbl, consumer, fragment, base, digest, version) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (project, tbl, consumer, fragment) DO UPDATE SET base = excluded.base, digest = excluded.digest, version = excluded.version WHERE excluded.version >= coverage.version")
+            sqlx::query("INSERT INTO coverage (project, tbl, consumer, fragment, base, digest, version, spec) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (project, tbl, consumer, fragment) DO UPDATE SET base = excluded.base, digest = excluded.digest, version = excluded.version, spec = excluded.spec WHERE excluded.version >= coverage.version")
                 .bind(&self.project)
                 .bind(table)
                 .bind(&r.consumer)
@@ -383,11 +383,71 @@ impl Catalog {
                 .bind(&r.base)
                 .bind(&r.digest)
                 .bind(r.version as i64)
+                .bind(&r.spec)
                 .execute(&mut *tx)
                 .await
                 .map_err(err)?;
         }
         tx.commit().await.map_err(err)
+    }
+
+    /// The latest spec of each consumer with coverage in `table`.
+    pub async fn coverage_specs(
+        &self,
+        table: &str,
+    ) -> Result<std::collections::BTreeMap<String, crate::coverage::Spec>> {
+        let rows = sqlx::query(
+            "SELECT consumer, spec FROM coverage WHERE project = $1 AND tbl = $2 ORDER BY version",
+        )
+        .bind(&self.project)
+        .bind(table)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(err)?;
+        let mut out = std::collections::BTreeMap::new();
+        for r in rows {
+            let spec: String = r.try_get(1).map_err(err)?;
+            if let Ok(s) = serde_json::from_str(&spec) {
+                out.insert(r.try_get(0).map_err(err)?, s);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Compaction replaced fragments `gone` of `table`: their coverage goes and `new` comes,
+    /// in one transaction.
+    pub async fn recover(
+        &self,
+        table: &str,
+        gone: &[u64],
+        new: &[fg_protocol::Covered],
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(err)?;
+        for f in gone {
+            sqlx::query("DELETE FROM coverage WHERE project = $1 AND tbl = $2 AND fragment = $3")
+                .bind(&self.project)
+                .bind(table)
+                .bind(*f as i64)
+                .execute(&mut *tx)
+                .await
+                .map_err(err)?;
+        }
+        tx.commit().await.map_err(err)?;
+        self.cover(table, new).await
+    }
+
+    /// Forget the coverage of `consumers` of `table` (columns gc dropped).
+    pub async fn uncover(&self, table: &str, consumers: &[String]) -> Result<()> {
+        for c in consumers {
+            sqlx::query("DELETE FROM coverage WHERE project = $1 AND tbl = $2 AND consumer = $3")
+                .bind(&self.project)
+                .bind(table)
+                .bind(c)
+                .execute(&self.pool)
+                .await
+                .map_err(err)?;
+        }
+        Ok(())
     }
 
     /// How many commits of `table`'s Lance version `lance_version` are recorded.

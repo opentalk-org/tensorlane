@@ -26,6 +26,7 @@ impl Tables {
     }
 
     pub async fn load_placement(&self, catalog: &crate::catalog::Catalog) -> Result<()> {
+        let _ = self.catalog.set(catalog.clone());
         let ids: HashMap<String, String> = catalog.stores().await?.into_iter().collect();
         let mut placed = HashMap::new();
         for (name, uri) in catalog.locations().await? {
