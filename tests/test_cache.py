@@ -530,6 +530,102 @@ def test_cells_kept_with_keep_by_an_earlier_release_stay_kept(tmp_path, monkeypa
     assert [r["s"] for r in rows(p, "SELECT s FROM t ORDER BY _pos")] == [1, 3, 5, 7]
 
 
+COVERED = """
+def double(x: int) -> int:
+    return 2 * x
+
+def plus(x: int) -> int:
+    return x + 1
+
+def pair(a: int, b: int) -> int:
+    return 10 * a + b
+
+def first(a: int) -> int:
+    return a
+"""
+
+
+def _read(p, job):
+    """Rows each op's stage read from storage (`fg.edges.read`)."""
+    got = rows(p, "SELECT op, read FROM fg.edges WHERE job = ?", [job.id])
+    return {r["op"]: r["read"] for r in got if r["op"] and r["read"] is not None}
+
+
+def _ok(job):
+    assert job.status == "succeeded", job._error
+    return job
+
+
+def test_a_rerun_reads_only_the_rows_appended_since(tmp_path, module):
+    m = module(COVERED)
+    p = fg.project("cov", store=str(tmp_path / "store"))
+    n = 200_000
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(n)])
+    t["y"] = fg.op(m.double)(t.x)
+    assert _read(p, _ok(p.run(t.y).wait())) == {"double": n}
+    again = _ok(p.run(t.y).wait())
+    assert _read(p, again) == {"double": 0}
+    assert progress(again)["double"]["cached"] == n
+    t.append([{"id": f"new{i}", "x": n + i} for i in range(1000)])
+    grown = _ok(p.run(t.y).wait())
+    assert _read(p, grown) == {"double": 1000}
+    assert progress(grown)["double"]["done"] == 1000
+
+
+def test_a_run_reads_only_the_fragments_edits_changed(tmp_path, module):
+    """`t.update` rewrites the edited column's file of the fragment holding the row."""
+    m = module(COVERED)
+    p = fg.project("cov", store=str(tmp_path / "store"))
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(1000)])
+    for k in range(1, 5):
+        t.append([{"id": str(i), "x": i} for i in range(1000 * k, 1000 * (k + 1))])
+    t["y"] = fg.op(m.double)(t.x)
+    _ok(p.run(t.y).wait())
+    for i in range(10):
+        t.update(str(i), x=-i)
+    j = _ok(p.run(t.y).wait())
+    assert _read(p, j) == {"double": 1000}
+    assert progress(j)["double"]["done"] == 9, "x=0 was 0 already"
+    assert [r["y"] for r in rows(p, "SELECT y FROM t ORDER BY _pos LIMIT 3")] == [0, -2, -4]
+
+
+def test_another_ops_cells_in_the_same_fragments_change_no_coverage(tmp_path, module):
+    m = module(COVERED)
+    p = fg.project("cov", store=str(tmp_path / "store"))
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(3000)])
+    t["y"] = fg.op(m.double)(t.x)
+    _ok(p.run(t.y).wait())
+    t["z"] = fg.op(m.plus)(t.x)
+    _ok(p.run(t.z).wait())
+    assert _read(p, _ok(p.run(t.y).wait())) == {"double": 0}
+
+
+def test_swapped_arguments_recompute_every_row(tmp_path, module):
+    m = module(COVERED)
+    p = fg.project("cov", store=str(tmp_path / "store"))
+    t = p.table("t", [{"id": str(i), "a": i, "b": i + 1} for i in range(3000)])
+    t["c"] = fg.op(m.pair)(t.a, t.b)
+    _ok(p.run(t.c).wait())
+    t["c"] = fg.op(m.pair)(t.b, t.a)
+    j = _ok(p.run(t.c).wait())
+    assert progress(j)["pair"]["done"] == 3000
+    assert rows(p, "SELECT c FROM t ORDER BY _pos LIMIT 1") == [{"c": 10}]
+
+
+def test_a_retyped_sibling_field_rereads_the_fragment(tmp_path, module):
+    m = module(COVERED)
+    p = fg.project("cov", store=str(tmp_path / "store"))
+    t = p.table("t", [{"id": str(i), "s": {"a": i, "b": i}} for i in range(100)])
+    t["y"] = fg.op(m.first)(t.s.a)
+    _ok(p.run(t.y).wait())
+    t.append([{"id": "f", "s": {"a": 700, "b": 0.5}}])
+    j = _ok(p.run(t.y).wait())
+    assert _read(p, j) == {"first": 101}, "the retype rewrote the struct column of the first fragment"
+    assert progress(j)["first"]["done"] == 1
+    assert rows(p, "SELECT y FROM t WHERE _id = 'f'") == [{"y": 700}]
+    assert _read(p, _ok(p.run(t.y).wait())) == {"first": 0}
+
+
 def test_packages_enter_the_key(module):
     m = module("""
 import pyarrow
@@ -1387,7 +1483,7 @@ def test_a_rerun_after_an_append_reads_only_the_new_rows(p, module):
     assert [r["score"] for r in rows(p, "SELECT score FROM docs ORDER BY _pos")] == list(range(60))
     docs.update("3", text="y" * 30)
     edited = progress(p.run(docs.score).wait())["score"]
-    assert (edited["rows_in"], edited["done"]) == (60, 1), "an edit of an old row reads every row"
+    assert (edited["rows_in"], edited["done"]) == (50, 1), "an edit rereads the fragment holding the row"
     assert rows(p, "SELECT score FROM docs WHERE _id = '3'")[0]["score"] == 30
     m2 = module(CODE.format(scale=2))
     docs["score"] = fg.op(m2.score)(docs.text)

@@ -348,42 +348,46 @@ impl Catalog {
             .collect()
     }
 
-    /// The Lance version (and its timestamp) at which every row of `table` held current cells
-    /// of the listed columns signed `sig` (see `fg_node::execution` table stage, design §7).
-    pub async fn current_cells(&self, table: &str, sig: &str) -> Result<Option<(u64, i64)>> {
-        let row = sqlx::query(
-            "SELECT lance_version, stamp FROM current_cells WHERE project = $1 AND tbl = $2 AND sig = $3",
+    /// The coverage of `table`: (consumer, fragment) → (base, digest).
+    pub async fn coverage(&self, table: &str) -> Result<crate::coverage::Rows> {
+        let rows = sqlx::query(
+            "SELECT consumer, fragment, base, digest FROM coverage WHERE project = $1 AND tbl = $2",
         )
         .bind(&self.project)
         .bind(table)
-        .bind(sig)
-        .fetch_optional(&self.pool)
+        .fetch_all(&self.pool)
         .await
         .map_err(err)?;
-        row.map(|r| {
-            let v: i64 = r.try_get(0).map_err(err)?;
-            Ok((v as u64, r.try_get(1).map_err(err)?))
-        })
-        .transpose()
+        rows.iter()
+            .map(|r| {
+                Ok((
+                    (
+                        r.try_get(0).map_err(err)?,
+                        r.try_get::<i64, _>(1).map_err(err)? as u64,
+                    ),
+                    (r.try_get(2).map_err(err)?, r.try_get(3).map_err(err)?),
+                ))
+            })
+            .collect()
     }
 
-    pub async fn set_current_cells(
-        &self,
-        table: &str,
-        sig: &str,
-        lance_version: u64,
-        stamp: i64,
-    ) -> Result<()> {
-        sqlx::query("INSERT INTO current_cells (project, tbl, sig, lance_version, stamp) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (project, tbl, sig) DO UPDATE SET lance_version = excluded.lance_version, stamp = excluded.stamp")
-            .bind(&self.project)
-            .bind(table)
-            .bind(sig)
-            .bind(lance_version as i64)
-            .bind(stamp)
-            .execute(&self.pool)
-            .await
-            .map_err(err)?;
-        Ok(())
+    /// Record coverage rows of `table`; a row replaces only one taken at an older version.
+    pub async fn cover(&self, table: &str, rows: &[fg_protocol::Covered]) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(err)?;
+        for r in rows {
+            sqlx::query("INSERT INTO coverage (project, tbl, consumer, fragment, base, digest, version) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (project, tbl, consumer, fragment) DO UPDATE SET base = excluded.base, digest = excluded.digest, version = excluded.version WHERE excluded.version >= coverage.version")
+                .bind(&self.project)
+                .bind(table)
+                .bind(&r.consumer)
+                .bind(r.fragment as i64)
+                .bind(&r.base)
+                .bind(&r.digest)
+                .bind(r.version as i64)
+                .execute(&mut *tx)
+                .await
+                .map_err(err)?;
+        }
+        tx.commit().await.map_err(err)
     }
 
     /// How many commits of `table`'s Lance version `lance_version` are recorded.
@@ -1403,6 +1407,7 @@ impl Catalog {
             "DELETE FROM sources WHERE project = $1",
             "DELETE FROM kept WHERE project = $1",
             "DELETE FROM kept_calls WHERE project = $1",
+            "DELETE FROM coverage WHERE project = $1",
             "DELETE FROM declared WHERE project = $1",
             "DELETE FROM projects WHERE name = $1",
         ] {

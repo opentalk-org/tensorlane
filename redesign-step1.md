@@ -373,3 +373,12 @@ test files, never the full suite. Cluster cases run on `benches/cluster_sim.py` 
 - **Scratch-store run skipped.** tts-benchmark has no store path in its config; its data is
   the audio8 cluster's store on R2 (`s3://…`), which `cp -a` cannot copy. The migration is
   tested on test-mode stores written with `LEGACY_ONLY` (tests/test_cache.py).
+- **1c, edits.** `t.update` does not move rows (`RewriteRows` is the upsert path): it rewrites
+  the edited column's file of the row's fragment (`prepare_cells`). A run then rereads the
+  fragments holding edited rows, not only the rows; their cells still hit. The test asserts
+  that.
+- **1c, scale.** The append case runs on 200k rows, not 1M (test mode, 120 s), and counts
+  rows read with `fg.edges.read` rather than data-file requests.
+- **1c, consumers.** A stage with a reader in the job, or a column not stored in the table
+  (`store=False` read outside the stage, `Keep::Cache`), still reads every row; 1e adds
+  readers.

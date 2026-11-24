@@ -1588,6 +1588,11 @@ impl Coordinator {
 }
 
 impl ControlPlane for Coordinator {
+    fn covered(&self, table: &str, rows: Vec<fg_protocol::Covered>) -> BoxFuture<'_, Result<()>> {
+        let table = table.to_string();
+        Box::pin(async move { self.catalog.cover(&table, &rows).await })
+    }
+
     fn committed(&self, record: CommitRecord) -> BoxFuture<'_, Result<u64>> {
         Box::pin(async move {
             let running = self.running.lock().unwrap().get(&record.job_id).cloned();

@@ -81,6 +81,21 @@ pub struct Progress {
     pub saturated_us: u64,
     #[serde(default)]
     pub blocked_us: u64,
+    /// Rows its stage read from storage (`fg.edges.read`).
+    #[serde(default)]
+    pub read: u64,
+}
+
+/// A fragment of a table whose consumer's cells are current under `base` while its data
+/// files hash to `digest` (redesign rule 9, `fg_store::coverage`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Covered {
+    pub consumer: String,
+    pub fragment: u64,
+    pub base: String,
+    pub digest: String,
+    /// The table version the digest was taken at: a row replaces only an older one.
+    pub version: u64,
 }
 
 impl std::ops::AddAssign for Progress {
@@ -92,6 +107,7 @@ impl std::ops::AddAssign for Progress {
         self.starved_us += d.starved_us;
         self.saturated_us += d.saturated_us;
         self.blocked_us += d.blocked_us;
+        self.read += d.read;
     }
 }
 
@@ -115,6 +131,9 @@ pub trait ControlPlane: Send + Sync {
     /// The version `report_produced` reported for `table`, asked by a partition lease;
     /// `None` until the home node reported it.
     fn produced(&self, table: &str) -> BoxFuture<'_, Result<Option<u64>>>;
+    /// Record coverage of `table` after the stage's cells committed; a stale lease's rows
+    /// are refused.
+    fn covered(&self, table: &str, rows: Vec<Covered>) -> BoxFuture<'_, Result<()>>;
 }
 
 /// Where the processes of one worker definition run in a job: `count` processes on node

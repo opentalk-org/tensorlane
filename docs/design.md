@@ -146,7 +146,7 @@ The complete surface, with exact signatures, is [api/fieldgraph.pyi](api/fieldgr
 | `Future` | `result` |
 | `Job` | `id`, `status`, `wait`, `cancel`, `progress`, `logs`, `pin` |
 | `Result` | iterate Arrow batches, `to_arrow`, `to_pandas`, `to_pylist` |
-| SQL | `FOR VERSION AS OF`; system tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers` (with each process's `status` and `reason`), `fg.recipes`, `fg.tables` (each table and view with its doc, columns, types, ops, rows, bytes, project, organization and shares), `fg.edges` (each input of each table and value of a job's graph, with each op's live `rows_in`, `queued` and the seconds its stage waited), `fg.projects`, `fg.nodes` (node runtimes and the leases they hold); per-row `_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor`, `_source`; external Iceberg/Delta/Parquet snapshots; `project.table` of the organization and shared `org.project.table` |
+| SQL | `FOR VERSION AS OF`; system tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers` (with each process's `status` and `reason`), `fg.recipes`, `fg.tables` (each table and view with its doc, columns, types, ops, rows, bytes, project, organization and shares), `fg.edges` (each input of each table and value of a job's graph, with each op's live `rows_in`, `queued`, the rows its stage read from storage (`read`) and the seconds its stage waited), `fg.projects`, `fg.nodes` (node runtimes and the leases they hold); per-row `_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor`, `_source`; external Iceberg/Delta/Parquet snapshots; `project.table` of the organization and shared `org.project.table` |
 | CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`, `--memory`), `fg worker start` / `stop`, `fg secret set` / `rm`, `fg project rm`, `fg sql`, `fg gc [TARGET]`, `fg diagram` (`--json`), `fg wait`, `fg ui` (`--listen`), `fg token create` (`--org`, `--node`, `--owner`) / `revoke`, `fg store set` / `unset`, `fg share` (`--to`, `--revoke`), `fg update` |
 | Errors | Exception classes `RecipeConflict`, `VersionGone`, `PermissionDenied` |
 
@@ -1333,18 +1333,18 @@ changes only how v1 is laid out across machines, never what a user sees.
     in the object store. Commits are idempotent by row key, so execution is at-least-once but results are
     exactly-once. Ops whose calls compute longer than the commit interval (paid APIs, LLM
     calls; the wait for a free process and the fetch of its blobs do not count) commit each row as it finishes, without waiting for the commit, so a crash repeats at most the rows in flight.
-- **Reruns read the appended rows.** A table stage that reads a stored table and has no
-  reader in the job reads only `_`-prefixed, `__fg_*` and argument columns, never a value
-  column it does not need (audio, large structs). After a run in which every row read got
-  its cells and only that job changed the table, the catalog records the version reached
-  (`current_cells`), keyed by the effective keys and pinned recipes of the listed columns.
-  The next run with the same keys compares that version's fragments with the version it
-  reads: when each old fragment is still there with the same data files (deletions may
-  differ), it reads only the fragments added since and counts the others' rows as cached.
-  Any other change (an edit, a compaction, cells written by another job, `VersionGone`),
-  `limit=`, `refresh=`, a partition lease, a feedback loop or a stream parameter reads
-  every row. A table with readers in the job (a 1→N op, a view, a stream) is read whole
-  (known limit: the incremental read does not reach a chain of tables yet).
+- **Reruns read what changed (coverage).** A table stage that reads a stored table reads
+  only `_`-prefixed, `__fg_*` and argument columns, never a value column it does not need
+  (audio, large structs). After a run in which every row read got its cells and only that
+  job changed the table, the catalog records per stored column and fragment its effective
+  base (call base, code version, `init` and `Value` contents, the bases of `store=False`
+  columns it keys by identity, the pinned recipe) and a digest of the data files of the
+  fields it reads, in parameter order, and of its own fields. A rerun reads only the
+  fragments whose coverage is missing or differs (new fragments, rewritten argument files,
+  a changed base; another op's cells do not count) and counts the others' rows as cached
+  (`fg.edges.read` counts the rows read). `limit=`, `refresh=`, a partition lease, a
+  feedback loop or a stream parameter reads every row, and so does a table with readers
+  in the job (a 1→N op, a view, a stream) for now.
 - **Cache probe**, per batch: first each row's own cell key (`__fg_key_<c>`) against the
   pinned recipe, then the op cache.
   - A 1→N op's own cells are its children. The job reads its output table, as it was when

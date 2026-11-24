@@ -9,7 +9,9 @@ mod graph;
 mod message;
 pub mod transport;
 
-pub use control::{CallRecord, CallStatus, CommitRecord, ControlPlane, Placement, Progress};
+pub use control::{
+    CallRecord, CallStatus, CommitRecord, ControlPlane, Covered, Placement, Progress,
+};
 
 pub use frame::{
     BodyKind, Frame, FrameSplitter, HANDLES, PRODUCER, RawFrame, SEED, decode_raw, encode_frame,

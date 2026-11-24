@@ -151,6 +151,16 @@ impl Server {
                         .map_err(Error::protocol)?,
                 )
             }
+            "covered" => {
+                let job = arg_str(args, "job")?;
+                self.check_generation(project()?, job, args["generation"].as_u64().unwrap_or(0))?;
+                let host = self.project(project()?).await?;
+                let rows: Vec<fg_protocol::Covered> = parse(arg(args, "rows")?)?;
+                host.coordinator
+                    .covered(arg_str(args, "table")?, rows)
+                    .await?;
+                Ok(Value::Null)
+            }
             "index_cache" => {
                 let host = self.project(project()?).await?;
                 host.coordinator.index_cache(arg_str(args, "op")?).await?;

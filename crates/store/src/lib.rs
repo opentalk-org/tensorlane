@@ -6,6 +6,7 @@ pub mod auth;
 mod blobs;
 pub mod cache;
 pub mod catalog;
+pub mod coverage;
 mod credentials;
 mod disk;
 mod layout;

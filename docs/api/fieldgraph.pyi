@@ -384,8 +384,9 @@ class PermissionDenied(Exception):
 #              one), op (the op or view moving rows along it; NULL for .of(T)), label (the
 #              shape, call and worker lines `fg diagram <job>` writes in the op's box;
 #              ["SQL"] for a view), rows_in (rows the op has read),
-#              queued (rows it has read and not finished); rows_in and queued are the op's,
-#              live while the job runs, NULL before it reads; starved_s, saturated_s,
+#              queued (rows it has read and not finished), read (rows its stage read from
+#              storage: a rerun reads only what changed); rows_in, queued and read are the
+#              op's, live while the job runs, NULL before it reads; starved_s, saturated_s,
 #              blocked_s (seconds the op's stage waited for input, for a free lane, for
 #              its readers)
 # fg.projects  name (within its organization), org, store, created, opened (when a client
