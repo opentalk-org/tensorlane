@@ -51,8 +51,11 @@ fn server_pool(url: &str) -> Result<AnyPool> {
     if let Some(p) = pools.get(url) {
         return Ok(p.clone());
     }
+    // No ping before each use: on a node far from the database it doubles every query's
+    // round trips. A connection the server dropped fails its query, and the pool replaces it.
     let pool = AnyPoolOptions::new()
         .max_connections(SERVER_CONNECTIONS)
+        .test_before_acquire(false)
         .connect_lazy(url)
         .map_err(err)?;
     pools.insert(url.to_string(), pool.clone());

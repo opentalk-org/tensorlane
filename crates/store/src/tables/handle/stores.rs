@@ -27,9 +27,11 @@ impl Tables {
 
     pub async fn load_placement(&self, catalog: &crate::catalog::Catalog) -> Result<()> {
         let _ = self.catalog.set(catalog.clone());
-        let ids: HashMap<String, String> = catalog.stores().await?.into_iter().collect();
+        let (stores, locations) =
+            futures::future::try_join(catalog.stores(), catalog.locations()).await?;
+        let ids: HashMap<String, String> = stores.into_iter().collect();
         let mut placed = HashMap::new();
-        for (name, uri) in catalog.locations().await? {
+        for (name, uri) in locations {
             let at = match ids.get(&uri) {
                 Some(id) => match self.attach(&uri, Some(id), catalog.project()).await {
                     Ok(s) => Placed::In(s),
