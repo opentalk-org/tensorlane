@@ -126,8 +126,6 @@ pub(crate) struct Proc {
     /// What the process announced in `Hello`: the ops it serves, if it named them (a worker
     /// in another language), and the version of the code serving each.
     pub declared: Mutex<Declared>,
-    /// It ran a call of a class op: it holds a loaded instance until it exits.
-    pub holds_instance: AtomicBool,
 }
 
 #[derive(Clone, Default)]
@@ -283,14 +281,6 @@ struct Relayed {
     call: u64,
     of: JobOp,
     hold: Hold,
-}
-
-/// Which of a project's processes `reap_later` stops.
-#[derive(Clone, Copy)]
-enum Reap {
-    /// Those holding no class instance and running no call.
-    Plain,
-    All,
 }
 
 /// How a relayed call holds its process.

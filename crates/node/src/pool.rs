@@ -43,16 +43,6 @@ pub(crate) async fn exec_on(proc: &Proc, job: Option<&JobState>, frame: Frame) -
     let Some(job) = job.filter(|_| matches!(frame.message, Message::Batch { .. })) else {
         return peer.request(frame).await;
     };
-    if let Message::Batch { op, .. } = &frame.message
-        && job
-            .plan
-            .graph
-            .ops
-            .iter()
-            .any(|o| o.is_class && &o.name == op)
-    {
-        proc.holds_instance.store(true, Ordering::SeqCst);
-    }
     let id = &job.plan.job_id;
     proc.begin(id);
     let _ends = Running(proc, id);

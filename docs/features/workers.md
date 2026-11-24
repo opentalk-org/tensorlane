@@ -96,7 +96,7 @@ The CLI is frozen (`docs/api/fieldgraph.pyi`); everything else is an environment
 | `FG_CACHE_ROOT` | `fg node` | Machine cache: `<root>/uv`, `<root>/envs` | `/var/cache/fg` |
 | `FG_DISK_CACHE` | `fg node`, test mode | Bytes each project's disk cache keeps (blobs, and blocks of Lance files of `disk_cache=True` tables; design §7); past it the least recently read go (fetched again from the store when read); a soft bound (design §7) | `64GB` |
 | `FG_COMMIT_INTERVAL_MS` | `fg node`, test mode | Commit interval (design §7) | `10000` (test mode: `200`) |
-| `FG_WORKER_IDLE_MS` | `fg node` | A project's worker processes that hold a class op's instance stop after it has had no job on the node this long; the others stop when its job ends | `300000` |
+| `FG_WORKER_IDLE_MS` | `fg node` | A project's released worker processes stop after it has had no job on the node this long | `300000` |
 | `FG_TRANSPORTS` | any process | Allowed transports (`shm,unix,tcp`); tests use it to force one | all |
 | `FG_SHM_DIR` | any process | Where shared-memory segments live | `/dev/shm` |
 | `FG_NO_CGROUP` | `fg node` | Run process workers without cgroups, so without memory or CPU limits | unset |
@@ -141,14 +141,14 @@ At `p.run` the coordinator places every worker definition before it records the 
 ## Starting and restarting workers
 
 - A node runtime starts the processes placed on it when it gets the job's `Lease`. A
-  process outlives jobs: the next job of the project sends it `Assign` and reuses it.
-  When a job ends, its project's processes that hold no class op instance stop. A process
-  holds one from its first call of a class op, in any job, until it exits; a later job that
-  runs only plain ops on it does not change that. Those processes, which keep a loaded
-  model for the next job, stop once the project has had no job on the node for
-  `FG_WORKER_IDLE_MS`, as does a plain process still running a call of a late lease when
-  its job ends. After an actor's job every process of the project stops at once. A stopping process calls each instance's `close()`,
-  if it has one, and exits; one still running after 30 s is killed.
+  process outlives jobs: the next job of the project sends it `Assign` and reuses it, a
+  loaded model included. A process is released once no job on the node lists its worker
+  and it runs no call; released processes stop once the project has had no job on the node
+  for `FG_WORKER_IDLE_MS`, or sooner when admission needs their memory (below). After an
+  actor's job every process of the project stops at once. A stopping process calls each
+  instance's `close()`, if it has one, and exits; one still running after 30 s is killed.
+  A process is not released inside a running job when its ops are done: it holds its
+  memory and GPU until the job ends.
 - `fg worker stop NAME` (with `FG_CLUSTER`, `FG_PROJECT`) stops the processes of worker
   `NAME` on every node now, those started by hand too: the node kills those it started and
   closes the connection of the others, which then exit. While a job holds one of them it
@@ -185,8 +185,8 @@ The node limit (`--memory`) covers the node's buffers and every worker process i
 - **Admission.** A worker process starts only when its `memory=` fits next to the running
   workers, min(10%, 4 GB) of headroom and 256 MB for buffers. Until then it waits, and
   `fg.workers` shows `status` `waiting` with a `reason` like "memory: needs 24.0 GB,
-  10.0 GB free on gpu-1". The processes of projects with no job on the node (kept for
-  `FG_WORKER_IDLE_MS`) are stopped first to make room.
+  10.0 GB free on gpu-1". Released processes (kept for `FG_WORKER_IDLE_MS`), of any
+  project, are stopped first to make room.
 - **Planning.** A worker whose `memory=` is more than every node's limit, and a job whose
   workers placed on one node need more than its limit leaves for workers, are planning
   errors naming the workers and the node.

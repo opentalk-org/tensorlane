@@ -76,7 +76,6 @@ impl NodeHost {
                     feeds: Mutex::default(),
                     calls: AtomicU32::new(0),
                     declared: Mutex::default(),
-                    holds_instance: AtomicBool::new(false),
                 });
                 self.procs.lock().unwrap().insert(p.id.clone(), p.clone());
                 p

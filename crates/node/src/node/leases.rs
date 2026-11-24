@@ -298,20 +298,18 @@ impl NodeHost {
         }
     }
 
-    /// After a job of `project` ends here: processes that hold no instance of a class op
-    /// stop at once, the others after `idle_after` without a job (a loaded model is worth
-    /// keeping for the next job; a plain function is not).
+    /// After a job of `project` ends here, its processes stay `idle_after` without a job of
+    /// the project, for the next job to reuse; admission stops them sooner when it needs
+    /// the room (`stop_idle_processes`).
     pub(super) fn job_ended(self: Arc<Self>, project: String, plan: &JobPlan) {
-        self.clone()
-            .reap_later(project.clone(), Duration::ZERO, Reap::Plain);
         let after = self.idle_after(plan);
-        self.reap_later(project, after, Reap::All);
+        self.reap_later(project, after);
     }
 
-    /// Stop a project's worker processes (`which` of them) once it has had no job here for
-    /// `after`. With no job of the project running, its blobs that no `disk_cache=True`
-    /// table or call value named go now.
-    pub(super) fn reap_later(self: Arc<Self>, project: String, after: Duration, which: Reap) {
+    /// Stop a project's worker processes once it has had no job here for `after`. With no
+    /// job of the project running, its blobs that no `disk_cache=True` table or call value
+    /// named go now.
+    pub(super) fn reap_later(self: Arc<Self>, project: String, after: Duration) {
         tokio::spawn(async move {
             let idle = |node: &Self| {
                 !node
@@ -336,14 +334,6 @@ impl NodeHost {
                 let ids: Vec<String> = all
                     .values()
                     .filter(|p| p.project == project && !p.hand_started)
-                    .filter(|p| match which {
-                        Reap::All => true,
-                        // One still running a call (a late lease) waits for the idle stop.
-                        Reap::Plain => {
-                            p.running.lock().unwrap().is_empty()
-                                && !p.holds_instance.load(Ordering::SeqCst)
-                        }
-                    })
                     .map(|p| p.id.clone())
                     .collect();
                 ids.iter().filter_map(|id| all.remove(id)).collect()

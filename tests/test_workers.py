@@ -584,9 +584,7 @@ def test_a_worker_sizes_thread_pools_to_its_cpus(cluster, monkeypatch, module):
     assert rows(p, "SELECT n FROM nums") == [{"n": "2,2"}]
 
 
-def test_plain_workers_stop_with_their_job_and_class_workers_close_when_idle(
-    cluster, monkeypatch, module, tmp_path
-):
+def test_the_next_job_reuses_the_processes_and_idle_ones_close(cluster, monkeypatch, module, tmp_path):
     cluster.node("h1", FG_WORKER_IDLE_MS="3000")
     m = module(
         f"""
@@ -594,13 +592,17 @@ def test_plain_workers_stop_with_their_job_and_class_workers_close_when_idle(
 
         OUT = pathlib.Path({str(tmp_path)!r})
 
+        def note(name):
+            with open(OUT / name, "a") as f:
+                f.write(f"{{os.getpid()}}\\n")
+
         def plain(x: int) -> int:
-            (OUT / "plain.pid").write_text(str(os.getpid()))
+            note("plain")
             return x
 
         class Model:
             def __init__(self):
-                (OUT / "model.pid").write_text(str(os.getpid()))
+                note("model")
 
             def __call__(self, x: int) -> int:
                 return x + 1
@@ -609,21 +611,45 @@ def test_plain_workers_stop_with_their_job_and_class_workers_close_when_idle(
                 (OUT / "closed").write_text("yes")
         """
     )
+
+    def pids(name):
+        return [int(line) for line in (tmp_path / name).read_text().split()]
+
     p = cluster.project(monkeypatch)
-    t = p.table("nums", [{"id": "0", "x": 1}])
     plain, model = fg.op(m.plain), fg.op(m.Model)
-    t["a"] = plain(t.x)
-    t["b"] = model(t.x)
     p.worker("plain_w", ops=[plain])
     p.worker("model_w", ops=[model])
-    assert p.run(t.a, t.b).wait(120).status == "succeeded"
-    plain_pid, model_pid = (int((tmp_path / f).read_text()) for f in ("plain.pid", "model.pid"))
-    wait_for(
-        lambda: not pathlib.Path(f"/proc/{plain_pid}").exists(), 20, "the plain worker to stop with its job"
-    )
-    assert pathlib.Path(f"/proc/{model_pid}").exists(), "a class worker waits for the next job"
-    wait_for(lambda: not pathlib.Path(f"/proc/{model_pid}").exists(), 40, "the idle class worker to stop")
+    for x, name in enumerate(("first", "second")):
+        t = p.table(name, [{"id": "0", "x": x}])
+        t["a"] = plain(t.x)
+        t["b"] = model(t.x)
+        assert p.run(t.a, t.b).wait(120).status == "succeeded"
+    [plain_pid] = set(pids("plain"))
+    [model_pid] = pids("model")
+    assert len(pids("plain")) == 2, "the second job's plain op ran on the first job's process"
+    wait_for(lambda: not _alive(plain_pid) and not _alive(model_pid), 40, "the idle workers to stop")
     assert (tmp_path / "closed").read_text() == "yes", "close() ran before it exited"
+
+
+def test_a_released_process_of_the_same_project_makes_room(cluster, monkeypatch, module, counter):
+    # A 1 GB node keeps a finished job's 512 MB worker for the next job; the next job of
+    # the project, whose other 512 MB worker does not fit next to it, stops it and runs.
+    cluster.node("small", args=("--memory", "1GB"), FG_WORKER_IDLE_MS="600000")
+    m = counted_ops(module, counter.path)
+    p = cluster.project(monkeypatch)
+    t = p.table("nums", [{"id": "0", "x": 1, "text": "w"}])
+    t["d"] = fg.op(m.double)(t.x)
+    p.worker("first", ops=["double"], memory="512MB")
+    assert p.run(t.d).wait(120).status == "succeeded"
+    [first] = {e["pid"] for e in counter() if e["op"] == "double"}
+    assert _alive(first), "the finished job's worker stays for the next job"
+    scale = fg.op(m.Scale, init={"factor": 3})
+    u = p.table("more", [{"id": "0", "x": 1}])
+    u["s"] = scale(u.x)
+    p.worker("second", ops=[scale], memory="512MB")
+    assert p.run(u.s).wait(120).status == "succeeded"
+    assert not _alive(first), "the released worker stopped"
+    assert rows(p, "SELECT s FROM more") == [{"s": 3}]
 
 
 def test_a_process_holding_a_class_instance_outlives_a_later_job_of_plain_ops(
@@ -675,8 +701,7 @@ def test_a_process_holding_a_class_instance_outlives_a_later_job_of_plain_ops(
     [model_pid] = pids("init")
     assert pids("plain") == [model_pid], "the second job ran on the process that loaded the model"
     [clock_pid] = pids("clock")
-    wait_for(lambda: not _alive(clock_pid), 20, "the plain clock worker to stop with its job")
-    assert _alive(model_pid), "the process holding the model waits for the next job"
+    assert _alive(clock_pid) and _alive(model_pid), "the processes wait for the next job"
     more = p.table("more", [{"id": "0", "x": 2}])
     more["b"] = model(more.x)
     assert p.run(more.b).wait(120).status == "succeeded"

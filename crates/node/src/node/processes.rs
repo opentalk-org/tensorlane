@@ -136,7 +136,6 @@ impl NodeHost {
                 feeds: Mutex::default(),
                 calls: AtomicU32::new(0),
                 declared: Mutex::default(),
-                holds_instance: AtomicBool::new(false),
             });
             self.procs.lock().unwrap().insert(id, proc.clone());
             let launch = self.launch_spec(&proc, spec, index, count, &env)?;
@@ -270,7 +269,6 @@ impl NodeHost {
                     Ok(Some(mut child)) => {
                         let pid = child.id().unwrap_or(0);
                         proc.pid.store(pid, Ordering::SeqCst);
-                        proc.holds_instance.store(false, Ordering::SeqCst);
                         self.report_worker(&proc, "", WorkerStatus::Starting, None)
                             .await;
                         let status = child.wait().await;
@@ -337,7 +335,7 @@ impl NodeHost {
                 self.rebudget();
                 return true;
             }
-            // Processes of projects with no job here only wait to be reaped: they go first.
+            // Released processes only wait to be reaped: they go first.
             if self.stop_idle_processes() {
                 continue;
             }
@@ -409,21 +407,26 @@ impl NodeHost {
         n
     }
 
-    /// Stop the processes of projects that have no job on this node (`reap_later` would stop
-    /// them after `worker_idle`). `true` when one held memory.
+    /// Stop the released processes: idle ones whose worker no job on this node lists, of
+    /// any project (`reap_later` would stop them after `worker_idle`). `true` when one held
+    /// memory.
     pub(super) fn stop_idle_processes(&self) -> bool {
-        let busy: HashSet<String> = self
+        let wanted: HashSet<(String, String)> = self
             .jobs
             .lock()
             .unwrap()
             .values()
-            .map(|j| j.project.clone())
+            .flat_map(|j| j.specs.iter().map(|s| (j.project.clone(), s.name.clone())))
             .collect();
         let idle: Vec<Arc<Proc>> = {
             let mut all = self.procs.lock().unwrap();
             let ids: Vec<String> = all
                 .values()
-                .filter(|p| !busy.contains(&p.project) && !p.hand_started)
+                .filter(|p| {
+                    !p.hand_started
+                        && p.running.lock().unwrap().is_empty()
+                        && !wanted.contains(&(p.project.clone(), p.worker.clone()))
+                })
                 .map(|p| p.id.clone())
                 .collect();
             ids.iter().filter_map(|id| all.remove(id)).collect()
