@@ -11,7 +11,6 @@ use fg_core::{Error, Key, Result, StoredKey};
 use futures::TryStreamExt;
 use lance::Dataset;
 use lance::deps::datafusion::common::ScalarValue;
-use lance::deps::datafusion::prelude::{col, lit};
 use lance::index::DatasetIndexExt;
 use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
@@ -29,8 +28,6 @@ pub(crate) const ENTRY_ROW: &str = "_id";
 /// finished, which holds the cell even after a later job rewrote the row.
 const ENTRY_JOB: &str = "_job";
 
-const LOOKUP_CHUNK: usize = 2048;
-
 /// One op's cache entries (`store/cache/<op>.lance`). Entries are independent of the table a
 /// cell was computed for, so any table's rows can hit them. A per-row op's entry for a cell
 /// stored in a table holds no value: it names that cell ([`cell_entries`]), and is a hit
@@ -45,6 +42,9 @@ const LOOKUP_CHUNK: usize = 2048;
 pub struct OpCache {
     op: String,
     snapshot: Option<Dataset>,
+    /// The row addresses of the entries the key index does not cover yet (its tail, kept
+    /// small by `index`), by key: read once, when the cache opens.
+    tail: HashMap<StoredKey, Vec<u64>>,
 }
 
 /// `cache:<op>` and its latest version, the one a job planned now probes once the caller
@@ -73,14 +73,36 @@ impl OpCache {
             Some(v) => Some(tables.at(&table, v).await?),
             None => tables.latest(&table).await?,
         };
-        // Its key index loads with it: every column's cache opens at a stage's first probe,
-        // all at once, so later columns' first lookups find their index loaded.
+        // Its key index loads with it, and the keys of the entries the index does not
+        // cover are read: a stage opens its caches when it starts, beside its first reads,
+        // so its lookups make no request for them.
+        let mut tail: HashMap<StoredKey, Vec<u64>> = HashMap::new();
         if let Some(ds) = &snapshot {
-            index_search_warm(ds).await?;
+            let (_, unindexed) = index_search(ds, CACHE_INDEX, CACHE_KEY, Vec::new()).await?;
+            if !unindexed.is_empty() {
+                let mut sc = ds.scan();
+                sc.with_fragments(unindexed);
+                sc.project(&[CACHE_KEY]).map_err(Error::storage)?;
+                sc.with_row_address();
+                let mut stream = sc.try_into_stream().await.map_err(Error::storage)?;
+                while let Some(b) = stream.try_next().await.map_err(Error::storage)? {
+                    let keys = entry_keys(&b);
+                    let addrs = b
+                        .column_by_name("_rowaddr")
+                        .expect("a scan with row addresses")
+                        .as_primitive::<arrow::datatypes::UInt64Type>();
+                    for (i, k) in keys.into_iter().enumerate() {
+                        if let Some(k) = k {
+                            tail.entry(k).or_default().push(addrs.value(i));
+                        }
+                    }
+                }
+            }
         }
         Ok(OpCache {
             op: op.to_string(),
             snapshot,
+            tail,
         })
     }
 
@@ -99,7 +121,8 @@ impl OpCache {
             .iter()
             .map(|k| ScalarValue::FixedSizeBinary(16, Some(k.0.to_vec())))
             .collect();
-        let (mut rows, unindexed) = index_search(ds, CACHE_INDEX, CACHE_KEY, values).await?;
+        let (mut rows, _) = index_search(ds, CACHE_INDEX, CACHE_KEY, values).await?;
+        rows.extend(want.iter().filter_map(|k| self.tail.get(k)).flatten());
         let mut out = Vec::new();
         if !rows.is_empty() {
             rows.sort_unstable();
@@ -114,32 +137,6 @@ impl OpCache {
                 .map(|i| Some(key_at(k.as_ref(), i).is_some_and(|k| want.contains(&k))))
                 .collect();
             out.push(filter_record_batch(&b, &keep).map_err(Error::storage)?);
-        }
-        if unindexed.is_empty() {
-            return Ok(out);
-        }
-        for chunk in keys.chunks(LOOKUP_CHUNK) {
-            let list = chunk
-                .iter()
-                .map(|k| {
-                    lit(ScalarValue::FixedSizeBinary(
-                        16,
-                        Some(k.stored().0.to_vec()),
-                    ))
-                })
-                .collect();
-            let mut sc = ds.scan();
-            sc.with_fragments(unindexed.clone());
-            sc.filter_expr(col(CACHE_KEY).in_list(list, false));
-            sc.batch_size(8192);
-            let found: Vec<RecordBatch> = sc
-                .try_into_stream()
-                .await
-                .map_err(Error::storage)?
-                .try_collect()
-                .await
-                .map_err(Error::storage)?;
-            out.extend(found);
         }
         Ok(out)
     }
@@ -462,10 +459,6 @@ async fn index_now(tables: &Tables, table: &str) -> Result<()> {
         create(&mut ds).await?;
     }
     Ok(())
-}
-
-async fn index_search_warm(ds: &Dataset) -> Result<()> {
-    crate::tables::warm_index(ds, CACHE_INDEX, CACHE_KEY).await
 }
 
 /// The keys of an entries batch.

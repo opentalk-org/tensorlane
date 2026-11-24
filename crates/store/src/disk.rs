@@ -10,7 +10,7 @@
 //! while older ones remain. Manifests are
 //! never cached, so a read always sees the latest version.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -235,6 +235,80 @@ pub(crate) struct BlockCache {
     /// The store root as an object path (`bucket/prefix`).
     prefix: String,
     sets: Mutex<Sets>,
+    /// Small Lance files this process wrote or read whole. Data, index and deletion files
+    /// are written once under unique names, and Lance reads a file of at most its block
+    /// size whole at every open of it: twice in one scan, once more by every later scan.
+    small: Mutex<Small>,
+}
+
+/// Lance reads a file of at most its cloud block size whole (`DEFAULT_CLOUD_BLOCK_SIZE`).
+const SMALL_FILE: u64 = 64 << 10;
+/// Bytes of small files a store keeps in memory, oldest out first.
+const SMALL_FILES: usize = 64 << 20;
+
+#[derive(Default)]
+struct Small {
+    files: HashMap<String, (ObjectMeta, Bytes)>,
+    order: VecDeque<String>,
+    bytes: usize,
+}
+
+impl Small {
+    fn insert(&mut self, meta: ObjectMeta, data: Bytes) {
+        let key = meta.location.to_string();
+        if self.files.contains_key(&key) {
+            return;
+        }
+        while self.bytes + data.len() > SMALL_FILES {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((_, b)) = self.files.remove(&old) {
+                self.bytes -= b.len();
+            }
+        }
+        self.bytes += data.len();
+        self.order.push_back(key.clone());
+        self.files.insert(key, (meta, data));
+    }
+
+    fn remove(&mut self, key: &str) {
+        if let Some((_, b)) = self.files.remove(key) {
+            self.bytes -= b.len();
+            self.order.retain(|k| k != key);
+        }
+    }
+}
+
+/// A Lance file written once under a unique name: a data, index or deletion file.
+fn written_once(location: &ObjectPath) -> bool {
+    let path = location.as_ref();
+    [".lance/data/", ".lance/_indices/", ".lance/_deletions/"]
+        .iter()
+        .any(|d| path.contains(d))
+}
+
+fn whole(
+    meta: ObjectMeta,
+    data: Bytes,
+    range: Option<GetRange>,
+    head: bool,
+) -> object_store::Result<GetResult> {
+    let range = match &range {
+        Some(r) => r.as_range(meta.size).map_err(os_err)?,
+        None => 0..meta.size,
+    };
+    let bytes = match head {
+        true => Bytes::new(),
+        false => data.slice(range.start as usize..range.end as usize),
+    };
+    Ok(GetResult {
+        payload: GetResultPayload::Stream(futures::stream::once(async { Ok(bytes) }).boxed()),
+        meta,
+        range,
+        attributes: Default::default(),
+        extensions: Default::default(),
+    })
 }
 
 #[derive(Default)]
@@ -265,6 +339,7 @@ impl BlockCache {
             disk,
             prefix,
             sets: Default::default(),
+            small: Default::default(),
         }
     }
 
@@ -589,6 +664,22 @@ impl ObjectStore for Cached {
             });
         }
         let r = self.inner.put_opts(location, payload.clone(), opts).await?;
+        if written_once(location) && payload.content_length() as u64 <= SMALL_FILE {
+            let data = Bytes::from(
+                payload
+                    .iter()
+                    .flat_map(|b| b.iter().copied())
+                    .collect::<Vec<u8>>(),
+            );
+            let meta = ObjectMeta {
+                location: location.clone(),
+                last_modified: chrono::Utc::now(),
+                size: data.len() as u64,
+                e_tag: r.e_tag.clone(),
+                version: r.version.clone(),
+            };
+            self.cache.small.lock().unwrap().insert(meta, data);
+        }
         if let Some(rel) = self.cache.rel(location) {
             let transient = match self.cache.of(rel, true) {
                 Use::None => return Ok(r),
@@ -651,6 +742,34 @@ impl ObjectStore for Cached {
             && options.if_modified_since.is_none()
             && options.if_unmodified_since.is_none()
             && options.version.is_none();
+        if plain && written_once(location) {
+            let held = self
+                .cache
+                .small
+                .lock()
+                .unwrap()
+                .files
+                .get(location.as_ref())
+                .cloned();
+            if let Some((meta, data)) = held {
+                return whole(meta, data, options.range, options.head);
+            }
+            // Lance reading a small file whole: kept for its next open.
+            if options.range.is_none() && !options.head {
+                let r = self.inner.get_opts(location, options).await?;
+                if r.meta.size > SMALL_FILE {
+                    return Ok(r);
+                }
+                let meta = r.meta.clone();
+                let data = r.bytes().await?;
+                self.cache
+                    .small
+                    .lock()
+                    .unwrap()
+                    .insert(meta.clone(), data.clone());
+                return whole(meta, data, None, false);
+            }
+        }
         let Some(rel) = self.cache.rel(location).filter(|_| plain) else {
             return self.inner.get_opts(location, options).await;
         };
@@ -690,7 +809,13 @@ impl ObjectStore for Cached {
         &self,
         locations: BoxStream<'static, object_store::Result<ObjectPath>>,
     ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
-        self.inner.delete_stream(locations)
+        let cache = self.cache.clone();
+        let locations = locations.inspect(move |l| {
+            if let Ok(l) = l {
+                cache.small.lock().unwrap().remove(l.as_ref());
+            }
+        });
+        self.inner.delete_stream(locations.boxed())
     }
 
     fn list(
