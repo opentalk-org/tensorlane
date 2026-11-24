@@ -402,17 +402,20 @@ impl CoordLink {
     /// A request to the coordinator; retried on the next connection when this one drops.
     /// Every coordinator call is idempotent (records are upserts, commits keyed by version).
     /// `call` with a body on the first attempt; a retry on the next connection sends `args`
-    /// alone, for a body whose effect the coordinator may have applied already (a commit
-    /// log's bytes: a retry has the coordinator read the log, sealed once built).
+    /// alone, once `stored` has written the body where the coordinator reads it, for a body
+    /// whose effect the coordinator may have applied already (a commit log's bytes: a retry
+    /// has the coordinator read the log, sealed once built).
     pub(crate) async fn call_with_body(
         &self,
         method: &str,
         args: Value,
         body: arrow_array::RecordBatch,
+        stored: impl std::future::Future<Output = Result<()>>,
     ) -> Result<Value> {
         let peer = self.current();
         match peer.call_frame(method, args.clone(), Some(body)).await {
             Err(_) if peer.is_closed() => {
+                stored.await?;
                 self.reconnected(&peer).await;
                 self.call(method, args).await
             }

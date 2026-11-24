@@ -422,6 +422,19 @@ impl Store {
         Ok(())
     }
 
+    /// Write the object at `rel` unless one is there already (then nothing is written).
+    pub async fn put_new_object(&self, rel: &str, bytes: Vec<u8>) -> Result<()> {
+        let path = self.object_path(rel)?;
+        let opts = object_store::PutOptions {
+            mode: object_store::PutMode::Create,
+            ..Default::default()
+        };
+        match self.objects.put_opts(&path, bytes.into(), opts).await {
+            Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => Ok(()),
+            Err(e) => Err(Error::storage(e)),
+        }
+    }
+
     /// The object at `rel` (one GET).
     pub async fn get_object(&self, rel: &str) -> Result<bytes::Bytes> {
         let path = self.object_path(rel)?;

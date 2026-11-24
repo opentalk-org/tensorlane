@@ -16,6 +16,7 @@ use fg_core::{Error, PartitionRange, Result};
 use fg_store::Store;
 use fg_store::partitions::{LOG_DIR, LogEntry, LogFooter, encode_log};
 use fg_store::tables::Tables;
+use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -437,12 +438,27 @@ async fn flush(
         built: None,
     };
     let (written, bytes) = encode_log(footer, writes)?;
-    let inline = (bytes.len() <= INLINE_LOG).then(|| fg_protocol::transport::bytes_batch(&bytes));
-    store.put_object(&path, bytes).await?;
     let args = json!({"project": project, "path": path});
-    let reply = match inline {
-        Some(body) => coord.call_with_body("log", args, body).await?,
-        None => coord.call("log", args).await?,
+    let reply = match bytes.len() <= INLINE_LOG {
+        // The log goes to the store beside its inline copy to the coordinator, never over
+        // its seal: a log stored is built, by this coordinator or after its restart.
+        true => {
+            let body = fg_protocol::transport::bytes_batch(&bytes);
+            let stored = store
+                .put_new_object(&path, bytes)
+                .map(|r| r.map_err(|e| e.to_string()))
+                .boxed()
+                .shared();
+            let durable = stored.clone().map(|r| r.map_err(Error::Storage));
+            let (put, reply) =
+                futures::join!(stored, coord.call_with_body("log", args, body, durable));
+            put.map_err(Error::Storage)?;
+            reply?
+        }
+        false => {
+            store.put_object(&path, bytes).await?;
+            coord.call("log", args).await?
+        }
     };
     let entries = reply["entries"]
         .as_array()
