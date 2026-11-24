@@ -3,7 +3,7 @@
 This page covers scale-out on a cluster (design §7): how rows map to partitions, how a job
 runs as partition leases across node runtimes, the per-machine commit logs node runtimes
 write instead of committing to Lance, and how the coordinator fences stale lease holders.
-The code is in `features/partitions` (writes and the log format), `crates/core`
+The code is in `crates/store/src/partitions` (writes and the log format), `crates/core`
 (`partition_hash`, `PartitionRange`), `crates/coordinator/src/server.rs` (leases, fencing) and
 `crates/coordinator/src/host.rs` (building logs into Lance), and `crates/node` (the node
 side).
@@ -98,7 +98,7 @@ side).
 - Commits waiting for their log hold their bytes of the node's buffer budget, and at most
   two logs' worth (128 MB) wait: when the coordinator builds logs slower than the node
   writes them, the stages writing wait (one commit larger than that goes alone).
-- A log is self-describing (`features/partitions/src/log.rs`): entries, then a JSON footer
+- A log is self-describing (`crates/store/src/partitions/log.rs`): entries, then a JSON footer
   naming the project, node, sequence and, per entry, the job, lease generation (and the
   `merged` generations whose cells it holds too), table, kind, partitions and byte range,
   then the footer length and a magic. The coordinator reads a log it builds in one GET;
@@ -149,7 +149,7 @@ side).
   system records (`fg.calls`, `fg.errors`, `fg.logs`). System records do not wait for
   their log, except at the end of a run, which waits until they are in Lance. An op
   cache's key index the coordinator brings up to date too: when it plans a job, before it
-  tags the version the job probes (`fg_cache::snapshot`), and when a node runtime asks
+  tags the version the job probes (`fg_store::cache::snapshot`), and when a node runtime asks
   (`index_cache`) after a run wrote entries.
 - The coordinator compacts every table it commits rows to, project tables included,
   after every 64 such commits ([tables.md](tables.md), "Compaction"). Cells nodes prepared

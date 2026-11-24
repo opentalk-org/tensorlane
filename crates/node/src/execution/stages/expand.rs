@@ -9,13 +9,13 @@ use arrow::array::{Array, AsArray, FixedSizeBinaryArray, RecordBatch, StringArra
 use arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use arrow::compute::concat_batches;
 use arrow::datatypes::Int64Type;
-use fg_cache::{CACHE_KEY, cell_keys, entries_of, entry_keys};
 use fg_core::{Error, Key, Result, SOURCE_COLUMN, StoredKey, new_call_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{ArgSpec, NodeKind, NodeSpec, OpSpec, Progress};
-use fg_sql::{Params, Snapshot};
-use fg_system::CallEvent;
-use fg_tables::{KEY_COLUMN, key_array, key_at};
+use fg_store::cache::{CACHE_KEY, cell_keys, entries_of, entry_keys};
+use fg_store::sql::{Params, Snapshot};
+use fg_store::system::CallEvent;
+use fg_store::tables::{KEY_COLUMN, key_array, key_at};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 
@@ -65,7 +65,7 @@ pub struct ExpandStage {
     /// Parents whose children came from the cache.
     hits: super::Hits,
     /// `fg.calls.args`, set when the stage starts.
-    call_args: Arc<fg_system::CallArgs>,
+    call_args: Arc<fg_store::system::CallArgs>,
 }
 
 impl ExpandStage {

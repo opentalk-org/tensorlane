@@ -18,7 +18,7 @@ use arrow::array::{ArrayRef, RecordBatch};
 use arrow::datatypes::{Field, Schema};
 use fg_core::{Error, Key, Result};
 use fg_protocol::{ArgSpec, ArgValue};
-use fg_system::{CallArgs, ErrorEvent, LogEvent};
+use fg_store::system::{CallArgs, ErrorEvent, LogEvent};
 
 use crate::execution::runtime::Ctx;
 use crate::execution::util::{extract, row_struct};
@@ -332,7 +332,7 @@ impl Hits {
         let Some(s) = self.0.lock().unwrap().take() else {
             return;
         };
-        ctx.system.call(fg_system::CallEvent {
+        ctx.system.call(fg_store::system::CallEvent {
             id: fg_core::new_call_id(),
             job: ctx.job_id.clone(),
             op: op.to_string(),

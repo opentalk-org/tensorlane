@@ -184,7 +184,7 @@ pub enum NodeKind {
         inputs: Vec<String>,
         /// The writers of a table that copy another table's rows (`p.table(name, t)`, of a
         /// table, a view or a column), in rank order; `sql` is their union
-        /// (`fg_sql::sources_sql`). Empty for every other view.
+        /// (`fg_store::sql::sources_sql`). Empty for every other view.
         #[serde(default)]
         sources: Vec<SourceArm>,
     },

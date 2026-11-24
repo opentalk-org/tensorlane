@@ -1,5 +1,5 @@
 //! Reading a stored filter view: its materialized rows vs position references into its
-//! input at a fixed version (design §8, `fg_tables::read_refs`). The input has 1M rows of
+//! input at a fixed version (design §8, `fg_store::tables::read_refs`). The input has 1M rows of
 //! 256 B plus an integer, written in 10 appends; each materialized view is one commit. The
 //! view keeps 10%, 50% or 90% of the rows as one contiguous range or spread through the
 //! table, or half of them in runs of a fixed length: the run length a view needs to be
@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use arrow::array::{ArrayRef, AsArray, BinaryArray, Int64Array, RecordBatch};
 use fg_benches::{RUNS, header, report_rate};
-use fg_tables::{
+use fg_store::tables::{
     ROWADDR_COLUMN, RefTarget, RunBuilder, SystemColumns, Tables, read_refs, with_system_columns,
 };
 use futures::TryStreamExt;

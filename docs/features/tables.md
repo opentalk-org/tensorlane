@@ -1,6 +1,6 @@
 # Tables
 
-How `features/tables` lays out and writes a table's Lance dataset ([design.md](../design.md)
+How `crates/store/src/tables` lays out and writes a table's Lance dataset ([design.md](../design.md)
 sections 3.3 and 8). The reading contract itself is in design section 8.
 
 **Rows and cells.**

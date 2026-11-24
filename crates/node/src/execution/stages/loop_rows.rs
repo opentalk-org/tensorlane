@@ -12,8 +12,8 @@ use fg_core::{Error, Key, Result, new_call_id};
 use fg_graph::GraphIndex;
 use fg_graph::streaming::LiveLog;
 use fg_protocol::{CallRecord, CallStatus, NodeKind, NodeSpec, OpSpec};
-use fg_system::CallEvent;
-use fg_tables::KEY_COLUMN;
+use fg_store::system::CallEvent;
+use fg_store::tables::KEY_COLUMN;
 use tokio::task::JoinSet;
 
 use super::call_args;
@@ -36,7 +36,7 @@ pub struct LoopRowsStage {
     streams: Vec<StreamArg>,
     key_base: Key,
     /// `fg.calls.args`, set when the stage starts.
-    call_args: Arc<fg_system::CallArgs>,
+    call_args: Arc<fg_store::system::CallArgs>,
 }
 
 /// Live stream parameters of a node inside a loop: each table read through a live log, the

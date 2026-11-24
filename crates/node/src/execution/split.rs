@@ -334,7 +334,7 @@ pub(crate) fn positions(b: &RecordBatch) -> Result<Vec<Vec<u64>>> {
         .ok_or_else(|| Error::Storage("a batch of table rows has no _pos".into()))?;
     let l = c.as_list::<i32>();
     Ok((0..l.len())
-        .map(|i| fg_tables::pos_values(l.value(i).as_ref()))
+        .map(|i| fg_store::tables::pos_values(l.value(i).as_ref()))
         .collect())
 }
 
@@ -355,7 +355,7 @@ mod tests {
     use crate::execution::stages::table::Reads;
 
     fn rows(pos: &[u64]) -> Msg {
-        let p = fg_tables::pos_array(pos.iter().map(|x| vec![*x]));
+        let p = fg_store::tables::pos_array(pos.iter().map(|x| vec![*x]));
         let x = UInt64Array::from(pos.to_vec());
         Msg::rows(
             RecordBatch::try_from_iter([("_pos", p), ("x", Arc::new(x) as ArrayRef)]).unwrap(),

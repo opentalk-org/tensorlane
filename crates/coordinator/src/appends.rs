@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use fg_core::{Error, Result};
-use fg_partitions::{Mark, marks_property};
-use fg_tables::Tables;
+use fg_store::partitions::{Mark, marks_property};
+use fg_store::tables::Tables;
 use tokio::sync::oneshot;
 
 /// How long the first log's rows for a table wait for other logs' rows.
@@ -19,7 +19,7 @@ pub(crate) const WINDOW: Duration = Duration::from_millis(100);
 
 /// Whether a table takes only appends of new rows from commit logs.
 pub(crate) fn append_only(table: &str) -> bool {
-    table.starts_with("cache:") || fg_system::APPENDED_TABLES.contains(&table)
+    table.starts_with("cache:") || fg_store::system::APPENDED_TABLES.contains(&table)
 }
 
 /// The logs' rows waiting for their table's next commit.

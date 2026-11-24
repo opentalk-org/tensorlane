@@ -1,6 +1,6 @@
 //! Retention's referenced-blob set (`fg gc`, design §8): a table of N rows, each holding a
 //! distinct blob hash, and a collection that keeps the latest version. The hashes the kept
-//! versions reference go to an external sorted set (`fg_cache::KeySet`, 64 MB in memory,
+//! versions reference go to an external sorted set (`fg_store::cache::KeySet`, 64 MB in memory,
 //! runs on disk past it), so peak memory should stop growing with them; the bench reports
 //! the growth per referenced blob. Each size is collected in its own
 //! child process, so each figure is that collection's own peak.
@@ -15,9 +15,9 @@ use std::time::Duration;
 use arrow::array::{ArrayRef, RecordBatch, StringArray};
 use arrow::datatypes::{Field, Schema};
 use fg_benches::{header, peak_rss_mb, time};
-use fg_catalog::Catalog;
 use fg_core::Key;
-use fg_tables::{SystemColumns, Tables, with_system_columns};
+use fg_store::catalog::Catalog;
+use fg_store::tables::{SystemColumns, Tables, with_system_columns};
 
 const CHUNK: u64 = 1_000_000;
 
@@ -98,7 +98,7 @@ async fn child(dir: &Path, n: u64, collect: bool) {
     }
     let (report, s) = time(|| {
         tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(fg_cache::collect(
+            tokio::runtime::Handle::current().block_on(fg_store::cache::collect(
                 &tables,
                 &catalog,
                 Duration::ZERO,

@@ -339,7 +339,7 @@ impl Runtime {
         block(py, &self.rt, async move {
             h.edit(
                 &table,
-                fg_tables::EditRequest::Literal {
+                fg_store::tables::EditRequest::Literal {
                     rows: batch,
                     hash: content_hash,
                 },
@@ -357,7 +357,8 @@ impl Runtime {
         let batch = batch_from_py(py, rows)?;
         let h = self.host.clone();
         block(py, &self.rt, async move {
-            h.edit(&table, fg_tables::EditRequest::Append(batch)).await
+            h.edit(&table, fg_store::tables::EditRequest::Append(batch))
+                .await
         })
     }
 
@@ -370,14 +371,16 @@ impl Runtime {
         let batch = batch_from_py(py, values)?;
         let h = self.host.clone();
         block(py, &self.rt, async move {
-            h.edit(&table, fg_tables::EditRequest::Update(batch)).await
+            h.edit(&table, fg_store::tables::EditRequest::Update(batch))
+                .await
         })
     }
 
     fn delete(&self, py: Python<'_>, table: String, row_id: String) -> PyResult<Option<u64>> {
         let h = self.host.clone();
         block(py, &self.rt, async move {
-            h.edit(&table, fg_tables::EditRequest::Delete(row_id)).await
+            h.edit(&table, fg_store::tables::EditRequest::Delete(row_id))
+                .await
         })
     }
 
@@ -547,7 +550,7 @@ impl Runtime {
     ) -> PyResult<()> {
         let h = self.host.clone();
         block(py, &self.rt, async move {
-            h.register_worker(&fg_catalog::WorkerRow {
+            h.register_worker(&fg_store::catalog::WorkerRow {
                 name,
                 process,
                 host,
@@ -557,9 +560,9 @@ impl Runtime {
                 memory,
                 ops: serde_json::to_string(&ops).unwrap_or_default(),
                 transport,
-                started: fg_catalog::now_micros(),
+                started: fg_store::catalog::now_micros(),
                 alive: true,
-                status: fg_catalog::WorkerStatus::Running,
+                status: fg_store::catalog::WorkerStatus::Running,
                 reason: None,
             })
             .await

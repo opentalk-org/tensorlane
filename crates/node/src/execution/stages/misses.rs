@@ -275,7 +275,7 @@ pub(crate) async fn check_cost(ctx: &Ctx, index: &GraphIndex<'_>, node: &NodeSpe
     let schema = arrow::datatypes::Schema::from(ds.schema());
     match schema.field_with_name(name) {
         // None in every row so far: no type yet (`fg.none`).
-        Ok(f) if f.metadata().contains_key(fg_tables::NO_VALUES) => Ok(()),
+        Ok(f) if f.metadata().contains_key(fg_store::tables::NO_VALUES) => Ok(()),
         Ok(f) => numeric_cost(op, name, f.data_type()),
         Err(_) => Err(no_cost_column(
             op,

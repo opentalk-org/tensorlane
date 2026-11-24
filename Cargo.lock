@@ -2495,16 +2495,11 @@ dependencies = [
  "anyhow",
  "arrow",
  "clap",
- "fg-auth",
- "fg-cache",
- "fg-catalog",
  "fg-coordinator",
  "fg-core",
  "fg-node",
  "fg-protocol",
- "fg-sql",
  "fg-store",
- "fg-tables",
  "fg-ui",
  "futures",
  "mimalloc",
@@ -2513,72 +2508,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "fg-auth"
-version = "0.4.22"
-dependencies = [
- "aws-config",
- "aws-credential-types",
- "blake3",
- "fg-core",
- "fg-protocol",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
 name = "fg-benches"
 version = "0.4.22"
 dependencies = [
  "arrow",
- "fg-cache",
- "fg-catalog",
  "fg-core",
  "fg-node",
  "fg-protocol",
- "fg-sql",
  "fg-store",
- "fg-system",
- "fg-tables",
  "fg-testing",
  "futures",
  "lance",
  "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "fg-cache"
-version = "0.4.22"
-dependencies = [
- "arrow",
- "arrow-ipc",
- "blake3",
- "chrono",
- "datafusion",
- "fg-catalog",
- "fg-core",
- "fg-store",
- "fg-system",
- "fg-tables",
- "fg-testing",
- "futures",
- "lance",
- "lance-index",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "fg-catalog"
-version = "0.4.22"
-dependencies = [
- "fg-core",
- "serde",
- "serde_json",
- "sqlx",
  "tempfile",
  "tokio",
 ]
@@ -2590,17 +2531,10 @@ dependencies = [
  "arrow-array",
  "blake3",
  "datafusion",
- "fg-auth",
- "fg-cache",
- "fg-catalog",
  "fg-core",
  "fg-graph",
- "fg-partitions",
  "fg-protocol",
- "fg-sql",
  "fg-store",
- "fg-system",
- "fg-tables",
  "futures",
  "serde",
  "serde_json",
@@ -2703,17 +2637,10 @@ dependencies = [
  "arrow-schema",
  "blake3",
  "datafusion",
- "fg-auth",
- "fg-cache",
- "fg-catalog",
  "fg-core",
  "fg-graph",
- "fg-partitions",
  "fg-protocol",
- "fg-sql",
  "fg-store",
- "fg-system",
- "fg-tables",
  "fg-testing",
  "futures",
  "lance",
@@ -2725,23 +2652,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
- "tracing",
-]
-
-[[package]]
-name = "fg-partitions"
-version = "0.4.22"
-dependencies = [
- "arrow",
- "bytes",
- "fg-core",
- "fg-store",
- "fg-tables",
- "futures",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
  "tracing",
 ]
 
@@ -2776,13 +2686,11 @@ dependencies = [
  "blake3",
  "datafusion",
  "fg",
- "fg-catalog",
  "fg-coordinator",
  "fg-core",
  "fg-node",
  "fg-protocol",
- "fg-sql",
- "fg-tables",
+ "fg-store",
  "futures",
  "pyo3",
  "serde",
@@ -2792,94 +2700,41 @@ dependencies = [
 ]
 
 [[package]]
-name = "fg-sql"
-version = "0.4.22"
-dependencies = [
- "arrow",
- "async-trait",
- "blake3",
- "bytes",
- "datafusion",
- "fg-catalog",
- "fg-core",
- "fg-protocol",
- "fg-store",
- "fg-system",
- "fg-tables",
- "fg-testing",
- "flate2",
- "futures",
- "lance",
- "object_store 0.13.2",
- "parquet",
- "serde_json",
- "snap",
- "sqlx",
- "tokio",
- "url",
- "zstd 0.13.3",
-]
-
-[[package]]
 name = "fg-store"
 version = "0.4.22"
 dependencies = [
  "arrow",
+ "arrow-ipc",
  "async-trait",
+ "aws-config",
+ "aws-credential-types",
  "blake3",
  "bytes",
  "chrono",
- "fg-core",
- "futures",
- "lance",
- "lance-index",
- "object_store 0.14.2",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "fg-system"
-version = "0.4.22"
-dependencies = [
- "arrow",
- "fg-auth",
- "fg-catalog",
+ "datafusion",
  "fg-core",
  "fg-graph",
  "fg-protocol",
- "fg-store",
- "fg-tables",
  "fg-testing",
- "futures",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "fg-tables"
-version = "0.4.22"
-dependencies = [
- "arrow",
- "async-trait",
- "fg-catalog",
- "fg-core",
- "fg-store",
- "fg-testing",
+ "flate2",
  "futures",
  "lance",
  "lance-core",
  "lance-index",
+ "object_store 0.13.2",
+ "object_store 0.14.2",
+ "parquet",
  "prost",
  "roaring",
  "serde",
  "serde_json",
+ "snap",
+ "sqlx",
+ "tempfile",
  "tokio",
  "tracing",
+ "url",
+ "zstd 0.13.3",
 ]
 
 [[package]]
@@ -2894,12 +2749,10 @@ name = "fg-ui"
 version = "0.4.22"
 dependencies = [
  "arrow",
- "fg-catalog",
  "fg-coordinator",
  "fg-core",
  "fg-protocol",
- "fg-sql",
- "fg-tables",
+ "fg-store",
  "futures",
  "serde_json",
  "tokio",

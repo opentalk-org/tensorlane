@@ -18,14 +18,9 @@ test = false
 [dependencies]
 fg-core.workspace = true
 fg-store.workspace = true
-fg-catalog.workspace = true
 fg-coordinator.workspace = true
-fg-tables.workspace = true
-fg-sql.workspace = true
-fg-cache.workspace = true
 fg-protocol.workspace = true
 fg-node.workspace = true
-fg-auth.workspace = true
 fg-ui.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true

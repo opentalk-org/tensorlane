@@ -1,6 +1,6 @@
 # Retention and `fg gc`
 
-How `features/cache/src/gc.rs` applies retention ([design.md](../design.md) sections 4 and
+How `crates/store/src/cache/gc.rs` applies retention ([design.md](../design.md) sections 4 and
 8). The coordinator and test mode run it on every open project once an hour
 (`GC_INTERVAL`), with the window `FG_RETENTION` sets in their environment. `fg gc` runs it
 now against the project named by `FG_PROJECT`: on its local store (`FG_STORE`), or, with
@@ -41,7 +41,7 @@ or `30s`, `15m`, `2h`, `7d`. The default is `7d`. A job is kept if any of these 
 
 **Beside running jobs.** When the coordinator plans a job, it brings each op cache's key
 index up to date and tags the cache's latest version with the job id
-(`fg_cache::snapshot`); the job's probes read that version (`OpCache::open`). The job's
+(`fg_store::cache::snapshot`); the job's probes read that version (`OpCache::open`). The job's
 tags on its inputs and caches keep those versions while it is kept, so an entry it hits
 that holds its value (a cell of an unnamed column) keeps the blobs it names until the job
 is collected, even after GC erased the entry from the latest version. While the job is
@@ -50,7 +50,7 @@ keeps its files. What this does not cover is listed in [design.md](../design.md)
 8, "Beside running jobs".
 
 **Records.** Each collected job is recorded in the catalog. Its history goes with its
-versions (`features/cache/src/history.rs`): its rows in `fg.jobs`, `fg.calls`, `fg.logs`,
+versions (`crates/store/src/cache/history.rs`): its rows in `fg.jobs`, `fg.calls`, `fg.logs`,
 `fg.errors` and `fg.edges`, its graph, code, leases, codes and identities, and the op and
 recipe versions only it recorded that are not current. A collected job keeps its history
 while a current definition comes from its graph (`Definitions::jobs`), a tag of a version

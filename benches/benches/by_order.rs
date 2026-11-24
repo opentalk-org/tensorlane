@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use arrow::array::{ArrayRef, AsArray, Int64Array, RecordBatch};
 use fg_benches::{RUNS, header, peak_rss_mb, report_rate};
-use fg_tables::{COMPACT_AFTER, Compaction, SystemColumns, Tables, with_system_columns};
+use fg_store::tables::{COMPACT_AFTER, Compaction, SystemColumns, Tables, with_system_columns};
 use futures::TryStreamExt;
 use lance::Dataset;
 

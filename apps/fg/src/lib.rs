@@ -8,10 +8,10 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use fg_catalog::Catalog;
-use fg_sql::{Params, Snapshot, SqlEngine};
 use fg_store::Store;
-use fg_tables::Tables;
+use fg_store::catalog::Catalog;
+use fg_store::sql::{Params, Snapshot, SqlEngine};
+use fg_store::tables::Tables;
 use futures::TryStreamExt;
 
 /// glibc's per-thread arenas keep freed memory of the many Lance IO threads: at 4M rows of a
@@ -341,7 +341,7 @@ async fn query(sql: &str) -> Result<Vec<arrow::array::RecordBatch>> {
     };
     let coord = cluster_client(&address, None).await?;
     // Queries of catalog-backed system tables only are the coordinator's to answer.
-    if fg_sql::table_data(sql).is_ok_and(|d| d.is_empty()) {
+    if fg_store::sql::table_data(sql).is_ok_and(|d| d.is_empty()) {
         let f = coord
             .call_frame(
                 "sql",
@@ -588,7 +588,9 @@ async fn node(
         Some(m) => fg_core::parse_limit(&m, machine)?,
         None => machine,
     };
-    let policy = policy.map(|p| fg_auth::Policy::load(&p)).transpose()?;
+    let policy = policy
+        .map(|p| fg_store::auth::Policy::load(&p))
+        .transpose()?;
     let connect = connect.context("fg node needs --connect fg://host:port")?;
     let mode = fg_node::Mode::parse(runtime.as_deref().unwrap_or("process"))?;
     let host = env_or(
@@ -778,12 +780,12 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 }
                 Err(_) => {
                     let (tables, catalog) = local_project(None, None).await?;
-                    let retention = fg_cache::retention(retention.as_deref())?;
+                    let retention = fg_store::cache::retention(retention.as_deref())?;
                     let now_for = match &target {
-                        Some(t) => fg_cache::targets(&tables, &catalog, t).await?,
+                        Some(t) => fg_store::cache::targets(&tables, &catalog, t).await?,
                         None => Default::default(),
                     };
-                    fg_cache::collect(&tables, &catalog, retention, &now_for)
+                    fg_store::cache::collect(&tables, &catalog, retention, &now_for)
                         .await?
                         .to_json()
                 }
@@ -854,7 +856,7 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             }
             Err(_) => {
                 let (tables, catalog) = local_project(Some(project.clone()), None).await?;
-                fg_cache::remove_project(&tables, &catalog, &project).await?;
+                fg_store::cache::remove_project(&tables, &catalog, &project).await?;
                 let cache = PathBuf::from(std::env::var("HOME").unwrap_or_default())
                     .join(".cache/fieldgraph")
                     .join(&project);
@@ -866,10 +868,10 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         },
         Command::Token {
             action: TokenAction::Revoke { id },
-        } => fg_auth::Registry::at(&state_dir()).revoke_token(&id)?,
+        } => fg_store::auth::Registry::at(&state_dir()).revoke_token(&id)?,
         Command::Store {
             action: StoreAction::Unset { org },
-        } => fg_auth::Registry::at(&state_dir())
+        } => fg_store::auth::Registry::at(&state_dir())
             .unset_store(&org, &fg_coordinator::known_stores(&state_dir())?)?,
         Command::Share { table, to, revoke } => {
             let (project, table) = table
@@ -922,30 +924,32 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 .map(str::to_string)
                 .collect();
             if let Some(o) = &org {
-                fg_auth::check_name("organization", o)?;
+                fg_store::auth::check_name("organization", o)?;
             }
             let grant = match (org, node) {
                 (None, false) if owner => {
                     if !hosts.is_empty() || policy.is_some() {
                         bail!("--owner takes no other option");
                     }
-                    fg_auth::Grant::Owner
+                    fg_store::auth::Grant::Owner
                 }
                 _ if owner => bail!("--owner takes no other option"),
                 (Some(org), false) => {
                     if !hosts.is_empty() || policy.is_some() {
                         bail!("--hosts and --policy are for node tokens (--node)");
                     }
-                    fg_auth::Grant::Org { org }
+                    fg_store::auth::Grant::Org { org }
                 }
                 (org, true) => {
                     if hosts.is_empty() {
                         bail!("a node token needs --hosts H (its host labels)");
                     }
-                    fg_auth::Grant::Node {
+                    fg_store::auth::Grant::Node {
                         org,
                         hosts,
-                        policy: policy.map(|p| fg_auth::Policy::load(&p)).transpose()?,
+                        policy: policy
+                            .map(|p| fg_store::auth::Policy::load(&p))
+                            .transpose()?,
                     }
                 }
                 (None, false) => {
@@ -954,12 +958,12 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             };
             println!(
                 "{}",
-                fg_auth::Registry::at(&state_dir()).create_token(grant)?
+                fg_store::auth::Registry::at(&state_dir()).create_token(grant)?
             );
         }
         Command::Store {
             action: StoreAction::Set { org, role },
-        } => fg_auth::Registry::at(&state_dir()).set_store_role(&org, &role)?,
+        } => fg_store::auth::Registry::at(&state_dir()).set_store_role(&org, &role)?,
         Command::Update { version } => {
             let cluster = std::env::var("FG_CLUSTER")
                 .context("set FG_CLUSTER to the coordinator, fg://host:port")?;

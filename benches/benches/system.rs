@@ -1,6 +1,6 @@
 //! Queries of one job's rows in `fg.calls`, as `fg ui` and `fg sql` run them, over a history
 //! of `JOBS` jobs written in order through `SystemWriter`, as a node runtime writes them,
-//! with the BTREE on `job` a project host gives them (`fg_system::index_by_job`).
+//! with the BTREE on `job` a project host gives them (`fg_store::system::index_by_job`).
 //! Job ids are hex that look random, as `fg_core::new_job_id` makes them, but the same in
 //! every run: zone maps prune by the ids' order. In the `interleaved` history
 //! one continuous job owns every 10th call from the first to the last. Each query reads the
@@ -11,10 +11,10 @@
 use std::sync::Arc;
 
 use fg_benches::{RUNS, header, report_latency, time};
-use fg_catalog::Catalog;
-use fg_sql::{Params, Snapshot, SqlEngine};
-use fg_system::{CallEvent, SystemWriter};
-use fg_tables::Tables;
+use fg_store::catalog::Catalog;
+use fg_store::sql::{Params, Snapshot, SqlEngine};
+use fg_store::system::{CallEvent, SystemWriter};
+use fg_store::tables::Tables;
 use futures::TryStreamExt;
 
 const JOBS: u64 = 100;
@@ -42,7 +42,7 @@ fn main() {
                     .await
                     .unwrap();
                 let tables = Arc::new(Tables::new(store));
-                fg_system::index_by_job(&tables).await.unwrap();
+                fg_store::system::index_by_job(&tables).await.unwrap();
                 let writer = SystemWriter::new(tables.clone(), None);
                 for start in (0..n).step_by(FLUSH as usize) {
                     for i in start..(start + FLUSH).min(n) {

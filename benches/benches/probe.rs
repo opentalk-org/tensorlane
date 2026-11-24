@@ -11,9 +11,9 @@ use std::time::Instant;
 
 use arrow::array::{ArrayRef, Int64Array, RecordBatch};
 use fg_benches::{RUNS, header, peak_rss_mb, report_rate};
-use fg_cache::{cell_keys, merge_probe};
 use fg_core::Key;
-use fg_tables::{
+use fg_store::cache::{cell_keys, merge_probe};
+use fg_store::tables::{
     SystemColumns, Tables, internal_key_column, internal_recipe_column, key_array,
     with_system_columns,
 };

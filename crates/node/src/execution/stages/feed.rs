@@ -10,10 +10,10 @@ use std::sync::Arc;
 use arrow::array::{BooleanArray, RecordBatch};
 use arrow::compute::filter_record_batch;
 use datafusion::execution::SendableRecordBatchStream;
-use fg_cache::hash_row_values;
 use fg_core::{Error, Result};
 use fg_graph::streaming::{LiveLog, PassRead, ReadOrder, StreamRead};
-use fg_sql::{Params, Snapshot};
+use fg_store::cache::hash_row_values;
+use fg_store::sql::{Params, Snapshot};
 use futures::StreamExt;
 use futures::future::BoxFuture;
 

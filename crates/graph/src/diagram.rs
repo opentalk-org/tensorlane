@@ -704,7 +704,7 @@ fn name_in(key: &str) -> &str {
 }
 
 /// Whether a view waits for complete inputs: `(sql, live inputs, upstream(a, b))`, as
-/// `fg_sql::classify` decides.
+/// `fg_store::sql::classify` decides.
 pub type SetBased = dyn Fn(&str, &BTreeSet<String>, &dyn Fn(&str, &str) -> bool) -> bool;
 
 /// The identifiers a view's SQL names, `*` included: a view reads the computed columns it

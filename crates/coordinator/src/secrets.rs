@@ -10,8 +10,8 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use fg_catalog::Catalog;
 use fg_core::{Error, Result};
+use fg_store::catalog::Catalog;
 
 pub struct SecretStore {
     catalog: Catalog,

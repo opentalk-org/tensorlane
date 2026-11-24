@@ -19,17 +19,17 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `crates/deps-dylib/` (`fg-deps-dylib`) - `fg-deps` as one Rust dylib that debug builds link (outside the workspace members, see "One checkout and shared caches"); `rpath.rs`, the build script of `fg` and `fg-py`
 - `crates/protocol/` (`fg-protocol`) - FGP message types and framing (`Batch`, `Result`, `Yield`, `Return`, …), shared by every process and by non-Rust workers; `transport/`: direct call, shared-memory Arrow arena, Unix socket, TCP with TLS (§6), and the data connection a client or node opens to a node runtime (blob chunks, uploads); QUIC is not implemented
 - `crates/graph/` (`fg-graph`) - Definitions the client sends: ops, views, `@fg.graph`, shapes from signatures, `RecipeConflict`, and their box drawing for `fg diagram` (§2, §3.1, §3.6); `streaming/`: the parts of streaming calls that do not depend on a running job: the live log a first pass reads, read positions, and the resume rule (hit, continue, rewind, new call) (§3.5, §3.10, §5)
-- `crates/store/` (`fg-store`) - Lance datasets and the object store (S3, R2, GCS, local dir for test mode); blob packs in `blobs.lance` and the disk cache
-- `crates/catalog/` (`fg-catalog`) - Coordinator metadata: schema and migrations for Postgres, and SQLite locally
+- `crates/store/` (`fg-store`) - Everything that reads or writes stored data: Lance datasets and the object store (S3, R2, GCS, local dir for test mode); blob packs in `blobs.lance` and the disk cache. One module per feature:
+  - `crates/store/src/catalog/` - Coordinator metadata: schema and migrations for Postgres, and SQLite locally
+  - `crates/store/src/auth/` - Tokens, the organization boundary (`PermissionDenied`), organization and project names, host policies, `fg store set` (§6)
+  - `crates/store/src/tables/` - Ordered versioned tables: positions, commits, versions, `FOR VERSION AS OF`, editable tables, the reading contract (design §3.3, §8)
+  - `crates/store/src/cache/` - Cell keys, the cache probe merge, `store=`, `refresh=`, `job.pin`, `fg gc` (§4)
+  - `crates/store/src/sql/` - DataFusion over tables and system tables, `p.view`, `p.sql`, `fg sql`, external Iceberg/Delta/Parquet snapshots (§3.7); table writers, `writers.rs`
+  - `crates/store/src/system/` - System tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers`, `fg.recipes`, `fg.edges`, `fg.projects`, `fg.nodes` (§2)
+  - `crates/store/src/partitions/` - Scale-out: partition leases, per-machine commit logs, `by=` routing, fencing (§7)
 - `crates/testing/` (`fg-testing`) - Test harness: in-process cluster, temp stores, fixtures
-- `features/tables/` - Ordered versioned tables: positions, commits, versions, `FOR VERSION AS OF`, editable tables, the reading contract (design §3.3, §8)
-- `features/cache/` - Cell keys, the cache probe merge, `store=`, `refresh=`, `job.pin`, `fg gc` (§4)
 - `crates/coordinator/` (`fg-coordinator`) - The run rule (live vs job-start versions), job planning, status, progress, logs, cancel, continuous `follow=True` jobs (§3.4); the coordinator process `fg server`: placement and leases; `secrets`: `fg.secret`, resolved on the worker, never hashed; `fg secret set` values stored sealed
-- `features/sql/` - DataFusion over tables and system tables, `p.view`, `p.sql`, `fg sql`, external Iceberg/Delta/Parquet snapshots (§3.7)
-- `features/system/` - System tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers`, `fg.recipes`, `fg.edges`, `fg.projects`, `fg.nodes` (§2)
 - `crates/node/` (`fg-node`) - Worker definitions, uv and `docker://` environments, deployment modes `process`/`docker`/`k3s`, restarts, the node runtime process `fg node` (§3.8, §7); the per-machine commit log (`commit_log.rs`); `execution/`: the node runtime's pipeline: read → probe → queue → `Batch` → `Result` → commit; bounded queues, the reorder buffer, per-row commits (§7); its stages (`src/stages/`) include the ones that run streaming calls and DDP groups (`stream.rs`), feedback loops (`loop_rows.rs`) and actors (`actor.rs`, §3.11); `batching.rs`: `fg.Batch` dynamic batching: cost-sorted windows, OOM split and retry (§7)
-- `features/partitions/` - Scale-out: partition leases, per-machine commit logs, `by=` routing, fencing (§7)
-- `features/auth/` - Tokens, the organization boundary (`PermissionDenied`), organization and project names, host policies, `fg store set` (§6)
 - `features/ui/` - `fg ui`: the pipeline graph as a page on 127.0.0.1, with live counters and throughput estimates
 - `apps/fg/` - The `fg` CLI dispatch, a library the `fg` binary and the Python package's `fg` script (`fieldgraph._native.cli`) both run: `server` (coordinator), `node` (node runtime), `worker`, `sql`, `gc`, `diagram`, `ui`, `token`, `store`, `share`, `secret`, `project`, `update`. It composes features; it holds no feature logic
 - `apps/py/` - PyO3 extension `fieldgraph._native`: the FGP client, Arrow and shared memory for the Python package, and the `fg` CLI
@@ -154,7 +154,7 @@ Processes, each speaking FGP (Fieldgraph Protocol):
   functions on batches. They talk only to their node runtime; a worker started by hand on
   another machine (`fg worker start --connect fg://`) asks the coordinator once for its
   certificate.
-- **Storage** (`crates/store`, `features/tables`): Lance datasets at
+- **Storage** (`crates/store`, `crates/store/src/tables`): Lance datasets at
   `store/tables/<t>.lance`, blobs by hash, readable by other tools under the reading
   contract.
 

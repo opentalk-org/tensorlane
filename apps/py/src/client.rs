@@ -231,9 +231,9 @@ async fn connect(
 /// Whether a query reads only catalog-backed system tables, which the coordinator answers
 /// (with no node runtime connected too); other queries go to the data node.
 fn catalog_only(query: &str, params: Option<&str>) -> bool {
-    fg_sql::Params::from_json(params)
-        .and_then(|p| fg_sql::bind(query, &p))
-        .and_then(|q| fg_sql::table_data(&q))
+    fg_store::sql::Params::from_json(params)
+        .and_then(|p| fg_store::sql::bind(query, &p))
+        .and_then(|q| fg_store::sql::table_data(&q))
         .is_ok_and(|d| d.is_empty())
 }
 

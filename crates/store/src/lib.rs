@@ -2,12 +2,19 @@
 //! cache (design §8). Works on a local directory (test mode) or an object store URL
 //! (`s3://`, `gs://`, R2 through the S3 API).
 
+pub mod auth;
 mod blobs;
+pub mod cache;
+pub mod catalog;
 mod credentials;
 mod disk;
 mod layout;
+pub mod partitions;
 mod refs;
 mod session;
+pub mod sql;
+pub mod system;
+pub mod tables;
 
 pub use blobs::{BLOB_READS, BlobStore};
 pub use credentials::{CredentialSource, Credentials, StoreOptions};

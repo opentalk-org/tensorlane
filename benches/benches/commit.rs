@@ -10,7 +10,7 @@ use std::sync::Arc;
 use arrow::array::{ArrayRef, AsArray, BinaryArray, RecordBatch, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema, UInt64Type};
 use fg_benches::{RUNS, header, report_rate, time};
-use fg_tables::{
+use fg_store::tables::{
     CellWrite, ROWADDR_COLUMN, SystemColumns, Tables, internal_key_column, key_array,
     with_system_columns,
 };

@@ -1,7 +1,7 @@
 # Auth
 
 How a shared cluster keeps organizations apart, and how one shares a table with another
-(design §6). The code is `features/auth`, the
+(design §6). The code is `crates/store/src/auth`, the
 coordinator's checks in `crates/coordinator/src/server.rs`, the node runtime's in
 `crates/node/src/node.rs`, and the CLI in `apps/fg`.
 

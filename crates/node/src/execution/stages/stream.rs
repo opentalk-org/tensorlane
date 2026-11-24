@@ -18,7 +18,6 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, Schema};
 use arrow_ipc::reader::StreamReader;
-use fg_cache::hash_row_values;
 use fg_core::{Error, Hasher, Key, Result, new_call_id};
 use fg_graph::GraphIndex;
 use fg_graph::streaming::{CallCursor, LiveLog, Position, YieldPoint, resume_point};
@@ -26,9 +25,10 @@ use fg_protocol::{
     ArgValue, BY_BUCKETS, CallPlan, CallRecord, CallStatus, NodeKind, NodeSpec, OpSpec, Progress,
     group_op_key,
 };
-use fg_sql::{Params, Snapshot};
-use fg_system::CallEvent;
-use fg_tables::{KEY_COLUMN, cursor_type};
+use fg_store::cache::hash_row_values;
+use fg_store::sql::{Params, Snapshot};
+use fg_store::system::CallEvent;
+use fg_store::tables::{KEY_COLUMN, cursor_type};
 use futures::TryStreamExt;
 use tokio::task::JoinSet;
 
@@ -337,7 +337,7 @@ pub struct StreamStage {
     /// Calls (`by=` buckets) that hit or whose rows did not change.
     hits: Arc<super::Hits>,
     /// `fg.calls.args`, set when the stage starts.
-    call_args: Arc<fg_system::CallArgs>,
+    call_args: Arc<fg_store::system::CallArgs>,
 }
 
 /// Per bucket: how many rows it has, and a hash over their digests in table order.

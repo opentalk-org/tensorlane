@@ -6,18 +6,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use datafusion::arrow::array::{Array, ArrayRef, Int64Array, ListArray, StringArray, StructArray};
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
-use fg_catalog::Catalog;
 use fg_core::{Error, Result};
 use fg_graph::{BoxKind, Counts, Described, Sample};
 use fg_protocol::{GraphSpec, Progress};
-use fg_sql::{Params, Snapshot, SqlEngine};
+use fg_store::catalog::Catalog;
+use fg_store::sql::{Params, Snapshot, SqlEngine};
 use futures::TryStreamExt;
 
 /// System columns the boxes leave out (`_id` is shown after the user columns).
 const HIDDEN: &[&str] = &["_pos", "_parent", "_job", "_call", "_cursor", "_source"];
 
 fn set_based(sql: &str, live: &BTreeSet<String>, upstream: &dyn Fn(&str, &str) -> bool) -> bool {
-    fg_sql::classify(sql, live, upstream).is_ok_and(|s| s.is_set_based())
+    fg_store::sql::classify(sql, live, upstream).is_ok_and(|s| s.is_set_based())
 }
 
 fn counts(progress: &BTreeMap<String, Progress>) -> Counts {
@@ -90,7 +90,7 @@ async fn planned(sql: &SqlEngine, graph: &GraphSpec, rows: usize) -> Result<Desc
     let mut d = fg_graph::describe(
         graph,
         &set_based,
-        &fg_sql::identifiers,
+        &fg_store::sql::identifiers,
         &Counts::new(),
         None,
     )?;
@@ -153,7 +153,7 @@ async fn described(
             fg_graph::describe(
                 &parse(&graph)?,
                 &set_based,
-                &fg_sql::identifiers,
+                &fg_store::sql::identifiers,
                 counts,
                 None,
             )?
@@ -178,7 +178,7 @@ async fn described(
                 all.push(fg_graph::describe(
                     &spec,
                     &set_based,
-                    &fg_sql::identifiers,
+                    &fg_store::sql::identifiers,
                     &Counts::new(),
                     Some(&current),
                 )?);
@@ -194,7 +194,7 @@ async fn described(
 
 /// Leave out the tables and views `p.drop` removed, the ops writing them and their edges.
 async fn without_dropped(d: &mut Described, catalog: &Catalog) -> Result<()> {
-    let current = fg_system::definitions(catalog).await?.tables;
+    let current = fg_store::system::definitions(catalog).await?.tables;
     let dropped: BTreeSet<String> = catalog
         .drops()
         .await?
@@ -236,7 +236,7 @@ async fn history(catalog: &Catalog, sql: &SqlEngine, rows: usize) -> Result<Desc
         let mut d = fg_graph::describe(
             &spec,
             &set_based,
-            &fg_sql::identifiers,
+            &fg_store::sql::identifiers,
             &Counts::new(),
             None,
         )?;

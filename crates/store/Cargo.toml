@@ -8,6 +8,23 @@ license.workspace = true
 doctest = false
 
 [dependencies]
+serde.workspace = true
+sqlx.workspace = true
+fg-protocol.workspace = true
+aws-config.workspace = true
+aws-credential-types.workspace = true
+lance-core.workspace = true
+roaring.workspace = true
+prost.workspace = true
+arrow-ipc.workspace = true
+datafusion.workspace = true
+tempfile.workspace = true
+datafusion-object-store.workspace = true
+parquet.workspace = true
+flate2.workspace = true
+snap.workspace = true
+zstd.workspace = true
+fg-graph.workspace = true
 bytes.workspace = true
 fg-core.workspace = true
 arrow.workspace = true
@@ -24,6 +41,8 @@ tokio.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+fg-testing.workspace = true
+tokio.workspace = true
 tempfile.workspace = true
 
 [lints]

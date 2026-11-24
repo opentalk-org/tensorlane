@@ -13,15 +13,8 @@ fg-core = { path = "crates/core" }
 fg-deps-dylib = { path = "crates/deps-dylib" }
 fg-protocol = { path = "crates/protocol" }
 fg-store = { path = "crates/store" }
-fg-catalog = { path = "crates/catalog" }
 fg-testing = { path = "crates/testing" }
-fg-tables = { path = "features/tables" }
 fg-graph = { path = "crates/graph" }
-fg-cache = { path = "features/cache" }
-fg-sql = { path = "features/sql" }
-fg-system = { path = "features/system" }
-fg-auth = { path = "features/auth" }
-fg-partitions = { path = "features/partitions" }
 fg-ui = { path = "features/ui" }
 fg-coordinator = { path = "crates/coordinator" }
 fg-node = { path = "crates/node" }

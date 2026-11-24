@@ -10,9 +10,7 @@ doctest = false
 [dependencies]
 fg-core.workspace = true
 fg-protocol.workspace = true
-fg-catalog.workspace = true
-fg-sql.workspace = true
-fg-tables.workspace = true
+fg-store.workspace = true
 fg-coordinator.workspace = true
 arrow.workspace = true
 futures.workspace = true

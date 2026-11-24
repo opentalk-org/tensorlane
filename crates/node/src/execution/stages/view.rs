@@ -24,16 +24,16 @@ use std::sync::Arc;
 
 use arrow::array::{AsArray, RecordBatch};
 use arrow::compute::concat_batches;
-use fg_cache::hash_row_values;
 use fg_core::{Error, Hasher, Key, Result, SOURCE_COLUMN, new_call_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{CallRecord, CallStatus, JobPlan, NodeKind, NodeSpec, Progress, SourceArm};
-use fg_sql::{
+use fg_store::cache::hash_row_values;
+use fg_store::sql::{
     Arm, POS_CARRY, Params, RefShape, Snapshot, ViewShape, bind, classify, ref_shape,
     rewrite_versions, sources_sql,
 };
-use fg_system::ErrorEvent;
-use fg_tables::{
+use fg_store::system::ErrorEvent;
+use fg_store::tables::{
     DIFF_ROWS, Diff, HASH_COLUMN, RefTarget, RunBuilder, SystemColumns, VersionDiff, diff_versions,
     internal_recipe_column, key_array, pos_array, type_conflict, unify, with_system_columns,
 };
@@ -125,7 +125,7 @@ fn live_inputs(index: &GraphIndex<'_>, plan: &JobPlan, inputs: &[String]) -> BTr
         .iter()
         .filter(|t| {
             plan.live_tables.contains(*t)
-                || (plan.follow && fg_system::APPENDED_TABLES.contains(&t.as_str()))
+                || (plan.follow && fg_store::system::APPENDED_TABLES.contains(&t.as_str()))
                 || index
                     .producers(t)
                     .iter()
@@ -241,7 +241,7 @@ impl ViewStage {
             _ => Vec::new(),
         };
         let positions = match &shape {
-            // Each source's arm selects its rows' positions (`fg_sql::sources_sql`).
+            // Each source's arm selects its rows' positions (`fg_store::sql::sources_sql`).
             _ if !sources.is_empty() => Positions::Inherit,
             ViewShape::RowLocal { union: false, .. } => Positions::Inherit,
             ViewShape::RowLocal { union: true, .. } => Positions::Sequence,
@@ -249,7 +249,7 @@ impl ViewStage {
             ViewShape::SetBased { .. } => Positions::Sequence,
         };
         let mut def = Hasher::new("fg-view-def");
-        def.field(fg_sql::normalized_sql(&sql).as_bytes());
+        def.field(fg_store::sql::normalized_sql(&sql).as_bytes());
         // A view over a root `limit=` caps holds a sample: neither a hit nor maintained for
         // a run that reads another number of its rows.
         for t in &inputs {
@@ -282,7 +282,7 @@ impl ViewStage {
                 ref_shape(&rewritten).filter(|r| {
                     r.table == inputs[0]
                         && !r.table.starts_with("fg.")
-                        && fg_sql::parse_external(&r.table).is_none()
+                        && fg_store::sql::parse_external(&r.table).is_none()
                 })
             }
             _ => None,
@@ -323,14 +323,14 @@ impl ViewStage {
                 Some(ds) => arrow::datatypes::Schema::from(ds.schema()),
                 None => match index.producers(&s.table).first().copied().map(|n| &n.kind) {
                     Some(NodeKind::Call { op, .. }) => match &index.op(op)?.yield_schema {
-                        Some(hex) => fg_tables::declared_schema(op, hex)?,
+                        Some(hex) => fg_store::tables::declared_schema(op, hex)?,
                         None => continue,
                     },
                     Some(NodeKind::Of {
                         type_name,
                         schema: Some(hex),
                         ..
-                    }) => fg_tables::declared_schema(type_name, hex)?,
+                    }) => fg_store::tables::declared_schema(type_name, hex)?,
                     _ => continue,
                 },
             };
@@ -842,7 +842,8 @@ impl ViewStage {
             .iter()
             .map(|f| f.name.clone())
             .filter(|n| {
-                n == HASH_COLUMN || (!fg_tables::is_internal(n) && !self.computed.contains(n))
+                n == HASH_COLUMN
+                    || (!fg_store::tables::is_internal(n) && !self.computed.contains(n))
             })
             .collect();
         let mut scan = old.scan();
@@ -1000,7 +1001,7 @@ impl ViewStage {
                 .schema()
                 .fields
                 .iter()
-                .filter(|f| is_user_column(&f.name) && !fg_tables::is_internal(&f.name))
+                .filter(|f| is_user_column(&f.name) && !fg_store::tables::is_internal(&f.name))
                 .map(|f| (f.name.clone(), f.name.clone()))
                 .collect(),
         };
@@ -1889,7 +1890,7 @@ impl Stager {
         let (tx, rx) = tokio::sync::mpsc::channel(2);
         let rows =
             futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|b| (b, rx)) });
-        let writer = tokio::spawn(fg_tables::Tables::stage(uri, Box::pin(rows)));
+        let writer = tokio::spawn(fg_store::tables::Tables::stage(uri, Box::pin(rows)));
         Ok(Stager {
             tx,
             writer,

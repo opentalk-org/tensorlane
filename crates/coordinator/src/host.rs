@@ -10,13 +10,13 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use datafusion::execution::SendableRecordBatchStream;
-use fg_catalog::{Catalog, WorkerRow, now_micros};
 use fg_core::{Error, Key, PartitionRange, Result};
 use fg_protocol::{ControlPlane, GraphSpec, JobPlan, Progress, RunRequest};
-use fg_sql::{Params, SqlEngine};
+use fg_store::catalog::{Catalog, WorkerRow, now_micros};
+use fg_store::sql::{Params, SqlEngine};
+use fg_store::system::{ErrorEvent, SystemWriter};
+use fg_store::tables::Tables;
 use fg_store::{Credentials, Store};
-use fg_system::{ErrorEvent, SystemWriter};
-use fg_tables::Tables;
 use tokio::sync::watch;
 
 use crate::{Coordinator, JobOutcome};
@@ -27,23 +27,23 @@ use crate::{Coordinator, JobOutcome};
 struct LogGroup {
     job: String,
     members: Vec<usize>,
-    writes: Vec<fg_partitions::Write>,
+    writes: Vec<fg_store::partitions::Write>,
     prepared: bool,
 }
 
 /// Entries of a built log that are not in Lance: refused under a stale lease, or stale.
-fn not_applied(built: &[fg_partitions::Built]) -> usize {
+fn not_applied(built: &[fg_store::partitions::Built]) -> usize {
     built
         .iter()
-        .filter(|b| !matches!(b, fg_partitions::Built::Applied(_)))
+        .filter(|b| !matches!(b, fg_store::partitions::Built::Applied(_)))
         .count()
 }
 
 /// Entries of a built log refused under a stale lease, for good.
-fn refused(built: &[fg_partitions::Built]) -> usize {
+fn refused(built: &[fg_store::partitions::Built]) -> usize {
     built
         .iter()
-        .filter(|b| matches!(b, fg_partitions::Built::Refused(_)))
+        .filter(|b| matches!(b, fg_store::partitions::Built::Refused(_)))
         .count()
 }
 
@@ -60,7 +60,7 @@ struct Superseded {
 }
 
 impl Superseded {
-    fn of<'a>(footers: impl Iterator<Item = &'a fg_partitions::LogFooter>) -> Superseded {
+    fn of<'a>(footers: impl Iterator<Item = &'a fg_store::partitions::LogFooter>) -> Superseded {
         let mut leases: HashMap<String, Vec<(u64, Option<PartitionRange>)>> = HashMap::new();
         for e in footers.flat_map(|f| &f.entries) {
             let known = leases.entry(e.job.clone()).or_default();
@@ -137,29 +137,29 @@ pub struct ProjectHost {
 /// Test mode's fleet: its project, and this process as the one node runtime, holding every
 /// running job.
 struct InProcess {
-    project: fg_system::ProjectRow,
-    node: fg_system::NodeRow,
+    project: fg_store::system::ProjectRow,
+    node: fg_store::system::NodeRow,
     coordinator: Arc<Coordinator>,
 }
 
-impl fg_system::Fleet for InProcess {
+impl fg_store::system::Fleet for InProcess {
     fn projects(
         &self,
-        _: fg_system::Scope,
-    ) -> futures::future::BoxFuture<'_, Result<Vec<fg_system::ProjectRow>>> {
+        _: fg_store::system::Scope,
+    ) -> futures::future::BoxFuture<'_, Result<Vec<fg_store::system::ProjectRow>>> {
         Box::pin(async move { Ok(vec![self.project.clone()]) })
     }
 
     fn nodes(
         &self,
-        _: fg_system::Scope,
-    ) -> futures::future::BoxFuture<'_, Result<Vec<fg_system::NodeRow>>> {
+        _: fg_store::system::Scope,
+    ) -> futures::future::BoxFuture<'_, Result<Vec<fg_store::system::NodeRow>>> {
         Box::pin(async move {
             let leases = self
                 .coordinator
                 .running()
                 .into_keys()
-                .map(|job| fg_system::LeaseRow {
+                .map(|job| fg_store::system::LeaseRow {
                     org: self.project.org.clone(),
                     project: self.project.name.clone(),
                     job,
@@ -168,14 +168,14 @@ impl fg_system::Fleet for InProcess {
                     hi: None,
                 })
                 .collect();
-            Ok(vec![fg_system::NodeRow {
+            Ok(vec![fg_store::system::NodeRow {
                 leases,
                 ..self.node.clone()
             }])
         })
     }
 
-    fn running(&self) -> futures::future::BoxFuture<'_, Result<fg_system::Running>> {
+    fn running(&self) -> futures::future::BoxFuture<'_, Result<fg_store::system::Running>> {
         Box::pin(async move { Ok(self.coordinator.running()) })
     }
 }
@@ -204,7 +204,7 @@ async fn collect_on(
 }
 
 /// Whether a coordinator may have built part of a commit log before: it died in the middle
-/// of the build, and some of the log's commits are in Lance (`fg_partitions::Mark`).
+/// of the build, and some of the log's commits are in Lance (`fg_store::partitions::Mark`).
 #[derive(Clone, Copy)]
 enum Build {
     First,
@@ -242,7 +242,7 @@ impl ProjectHost {
         let catalog_url = url;
         let tables = Arc::new(Tables::new(store.clone()));
         tables.load_placement(&catalog).await?;
-        fg_system::index_by_job(&tables).await?;
+        fg_store::system::index_by_job(&tables).await?;
         let sql = Arc::new(SqlEngine::new(tables.clone(), catalog.clone(), memory));
         let coordinator = Arc::new(Coordinator::new(
             catalog.clone(),
@@ -272,14 +272,14 @@ impl ProjectHost {
     pub async fn serve_in_process(&self, budget: &fg_core::Budget) -> Result<()> {
         let now = now_micros();
         let fleet = InProcess {
-            project: fg_system::ProjectRow {
-                org: fg_auth::LOCAL_ORG.into(),
+            project: fg_store::system::ProjectRow {
+                org: fg_store::auth::LOCAL_ORG.into(),
                 name: self.name.clone(),
                 store: self.store.uri().to_string(),
                 created: self.catalog.created().await?,
                 opened: Some(now),
             },
-            node: fg_system::NodeRow {
+            node: fg_store::system::NodeRow {
                 id: "in-process".into(),
                 host: fg_protocol::transport::tls::hostname().unwrap_or_default(),
                 labels: vec![],
@@ -299,7 +299,7 @@ impl ProjectHost {
     }
 
     /// Apply retention now, one run at a time per project.
-    pub async fn collect(&self, retention: Duration) -> Result<fg_cache::GcReport> {
+    pub async fn collect(&self, retention: Duration) -> Result<fg_store::cache::GcReport> {
         self.collect_now(retention, None).await
     }
 
@@ -309,21 +309,21 @@ impl ProjectHost {
         &self,
         retention: Duration,
         target: Option<&str>,
-    ) -> Result<fg_cache::GcReport> {
+    ) -> Result<fg_store::cache::GcReport> {
         let _one = self.gc.lock().await;
         let now_for = match target {
-            Some(t) => fg_cache::targets(&self.tables, &self.catalog, t).await?,
+            Some(t) => fg_store::cache::targets(&self.tables, &self.catalog, t).await?,
             None => BTreeSet::new(),
         };
-        fg_cache::collect(&self.tables, &self.catalog, retention, &now_for).await
+        fg_store::cache::collect(&self.tables, &self.catalog, retention, &now_for).await
     }
 
     /// Apply retention (`FG_RETENTION`) every `GC_INTERVAL` while the host is open, from one
     /// interval on.
     pub fn retain(self: &Arc<Self>) -> Result<()> {
-        let retention = fg_cache::retention(std::env::var("FG_RETENTION").ok().as_deref())?;
-        let start = tokio::time::Instant::now() + fg_cache::GC_INTERVAL;
-        let mut every = tokio::time::interval_at(start, fg_cache::GC_INTERVAL);
+        let retention = fg_store::cache::retention(std::env::var("FG_RETENTION").ok().as_deref())?;
+        let start = tokio::time::Instant::now() + fg_store::cache::GC_INTERVAL;
+        let mut every = tokio::time::interval_at(start, fg_store::cache::GC_INTERVAL);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let ticks = futures::stream::unfold(every, |mut every| async {
             every.tick().await;
@@ -343,8 +343,8 @@ impl ProjectHost {
         &self,
         path: &str,
         fresh: impl Fn(&str, &str, u64) -> Result<()>,
-        rows_are: impl Fn(&str, &str) -> fg_partitions::Rows,
-    ) -> Result<Vec<fg_partitions::Built>> {
+        rows_are: impl Fn(&str, &str) -> fg_store::partitions::Rows,
+    ) -> Result<Vec<fg_store::partitions::Built>> {
         self.build_log(path, Build::First, fresh, rows_are).await
     }
 
@@ -353,10 +353,10 @@ impl ProjectHost {
         path: &str,
         build: Build,
         fresh: impl Fn(&str, &str, u64) -> Result<()>,
-        rows_are: impl Fn(&str, &str) -> fg_partitions::Rows,
-    ) -> Result<Vec<fg_partitions::Built>> {
+        rows_are: impl Fn(&str, &str) -> fg_store::partitions::Rows,
+    ) -> Result<Vec<fg_store::partitions::Built>> {
         let started = std::time::Instant::now();
-        let (footer, log) = fg_partitions::read_log(&self.store, path).await?;
+        let (footer, log) = fg_store::partitions::read_log(&self.store, path).await?;
         if let Some(built) = footer.built {
             let rejected = not_applied(&built);
             self.catalog
@@ -389,15 +389,15 @@ impl ProjectHost {
                 }
             })
             .collect();
-        let fresh = fg_partitions::read_entries(&log, &footer, |i, _| verdicts[i].is_ok());
+        let fresh = fg_store::partitions::read_entries(&log, &footer, |i, _| verdicts[i].is_ok());
         let fresh_index: Vec<usize> = (0..verdicts.len())
             .filter(|&i| verdicts[i].is_ok())
             .collect();
-        let mut out: Vec<fg_partitions::Built> = verdicts
+        let mut out: Vec<fg_store::partitions::Built> = verdicts
             .iter()
             .map(|v| match v {
-                Ok(()) => fg_partitions::Built::Applied(None),
-                Err(e) => fg_partitions::Built::Refused(e.clone()),
+                Ok(()) => fg_store::partitions::Built::Applied(None),
+                Err(e) => fg_store::partitions::Built::Refused(e.clone()),
             })
             .collect();
         // Consecutive row writes of one job to one table become one commit; each prepared
@@ -407,7 +407,7 @@ impl ProjectHost {
         let lanes_built = async {
             let mut lanes: Vec<(String, Vec<LogGroup>)> = Vec::new();
             for ((e, w), i) in fresh?.into_iter().zip(fresh_index) {
-                let prepared = matches!(w, fg_partitions::Write::Prepared(_));
+                let prepared = matches!(w, fg_store::partitions::Write::Prepared(_));
                 let lane = match lanes.iter().position(|l| l.0 == e.table) {
                     Some(l) => &mut lanes[l].1,
                     None => {
@@ -434,14 +434,15 @@ impl ProjectHost {
                     let done = match build {
                         Build::First => HashMap::new(),
                         Build::Again => {
-                            fg_partitions::built_marks(&self.tables, &table, node, seq).await?
+                            fg_store::partitions::built_marks(&self.tables, &table, node, seq)
+                                .await?
                         }
                     };
                     let appends = crate::appends::append_only(&table)
                         && groups.iter().all(|g| {
                             g.writes
                                 .iter()
-                                .all(|w| matches!(w, fg_partitions::Write::Append(_)))
+                                .all(|w| matches!(w, fg_store::partitions::Write::Append(_)))
                         });
                     if appends {
                         return self
@@ -451,12 +452,12 @@ impl ProjectHost {
                     let mut results = Vec::new();
                     for g in groups {
                         let rows = rows_are(&g.job, &table);
-                        let mark = fg_partitions::Mark {
+                        let mark = fg_store::partitions::Mark {
                             node: node.to_string(),
                             seq,
                             entries: g.members.clone(),
                         };
-                        let applied = match fg_partitions::apply(
+                        let applied = match fg_store::partitions::apply(
                             &self.tables,
                             &table,
                             g.writes,
@@ -466,8 +467,8 @@ impl ProjectHost {
                         .await
                         {
                             Ok(a) => a,
-                            Err(e) if g.prepared && fg_tables::is_stale(&e) => {
-                                let stale = fg_partitions::Built::Stale(e.to_string());
+                            Err(e) if g.prepared && fg_store::tables::is_stale(&e) => {
+                                let stale = fg_store::partitions::Built::Stale(e.to_string());
                                 results.extend(g.members.into_iter().map(|m| (m, stale.clone())));
                                 continue;
                             }
@@ -497,7 +498,7 @@ impl ProjectHost {
                                 })
                                 .await?;
                         }
-                        let done = fg_partitions::Built::Applied(applied.version);
+                        let done = fg_store::partitions::Built::Applied(applied.version);
                         results.extend(g.members.into_iter().map(|m| (m, done.clone())));
                     }
                     Ok::<_, Error>(results)
@@ -510,9 +511,10 @@ impl ProjectHost {
             // A failed build is final, as for its node, whose commits fail: no later open of
             // the project builds the log again. Lanes that finished are in Lance anyway.
             Err(e) => {
-                let failed = fg_partitions::Built::Refused(format!("building the log failed: {e}"));
+                let failed =
+                    fg_store::partitions::Built::Refused(format!("building the log failed: {e}"));
                 let failed = vec![failed; footer.entries.len()];
-                fg_partitions::seal_log(&self.store, path, footer, failed).await?;
+                fg_store::partitions::seal_log(&self.store, path, footer, failed).await?;
                 return Err(e);
             }
         };
@@ -522,7 +524,7 @@ impl ProjectHost {
         let rejected = not_applied(&out);
         let entries = footer.entries.len();
         let node = footer.node.clone();
-        fg_partitions::seal_log(&self.store, path, footer, out.clone()).await?;
+        fg_store::partitions::seal_log(&self.store, path, footer, out.clone()).await?;
         self.catalog
             .record_log(path, &node, entries - rejected, rejected)
             .await?;
@@ -546,9 +548,9 @@ impl ProjectHost {
         node: &str,
         seq: u64,
         build: Build,
-        done: &fg_partitions::Done,
-    ) -> Result<Vec<(usize, fg_partitions::Built)>> {
-        let mark = fg_partitions::Mark {
+        done: &fg_store::partitions::Done,
+    ) -> Result<Vec<(usize, fg_store::partitions::Built)>> {
+        let mark = fg_store::partitions::Mark {
             node: node.to_string(),
             seq,
             entries: groups.iter().flat_map(|g| g.members.clone()).collect(),
@@ -558,7 +560,7 @@ impl ProjectHost {
             .into_iter()
             .flat_map(|g| g.writes)
             .filter_map(|w| match w {
-                fg_partitions::Write::Append(b) => Some(b),
+                fg_store::partitions::Write::Append(b) => Some(b),
                 _ => None,
             })
             .collect();
@@ -572,7 +574,7 @@ impl ProjectHost {
             }
             (Build::Again, Some(v)) => Some(v),
             (Build::Again, None) => {
-                let properties = fg_partitions::marks_property([(&mark, 0)]);
+                let properties = fg_store::partitions::marks_property([(&mark, 0)]);
                 let v = self
                     .tables
                     .append_rows_with(table, rows, properties)
@@ -583,7 +585,7 @@ impl ProjectHost {
                 v
             }
         };
-        let built = fg_partitions::Built::Applied(version);
+        let built = fg_store::partitions::Built::Applied(version);
         Ok(entries.into_iter().map(|e| (e, built.clone())).collect())
     }
 
@@ -595,7 +597,10 @@ impl ProjectHost {
     async fn recover_logs(&self) -> Result<()> {
         let is_log = |p: &String| p.ends_with(".fglog");
         if self.catalog.tables().await?.is_empty() {
-            let paths: Vec<String> = self.store.list_objects(fg_partitions::LOG_DIR).await?;
+            let paths: Vec<String> = self
+                .store
+                .list_objects(fg_store::partitions::LOG_DIR)
+                .await?;
             let paths: Vec<String> = paths.into_iter().filter(is_log).collect();
             if paths.is_empty() {
                 return Ok(());
@@ -616,7 +621,7 @@ impl ProjectHost {
             .filter_map(|p| Some((p.rsplit_once('/')?.0.to_string(), p)))
             .collect();
         let mut paths = Vec::new();
-        for dir in self.store.list_dirs(fg_partitions::LOG_DIR).await? {
+        for dir in self.store.list_dirs(fg_store::partitions::LOG_DIR).await? {
             let listed = match last.get(&dir) {
                 Some(after) => self.store.list_objects_after(&dir, after).await?,
                 None => self.store.list_objects(&dir).await?,
@@ -654,10 +659,10 @@ impl ProjectHost {
     /// Build the logs among `footers` no coordinator built, in the order they were written.
     async fn build_unbuilt(
         &self,
-        footers: &[(String, fg_partitions::LogFooter)],
+        footers: &[(String, fg_store::partitions::LogFooter)],
         superseded: &Superseded,
     ) -> Result<()> {
-        let mut unbuilt: Vec<&(String, fg_partitions::LogFooter)> =
+        let mut unbuilt: Vec<&(String, fg_store::partitions::LogFooter)> =
             footers.iter().filter(|(_, f)| f.built.is_none()).collect();
         unbuilt.sort_by_key(|(path, f)| (f.written, f.seq, path.clone()));
         for (path, f) in unbuilt {
@@ -674,7 +679,7 @@ impl ProjectHost {
                     path,
                     Build::Again,
                     |job, _, generation| superseded.check(job, generation),
-                    |_, _| fg_partitions::Rows::MayExist,
+                    |_, _| fg_store::partitions::Rows::MayExist,
                 )
                 .await?;
             tracing::warn!(%path, entries = built.len(), refused = refused(&built), "built a commit log no coordinator built before");
@@ -683,12 +688,15 @@ impl ProjectHost {
     }
 
     /// The footers of the logs at `paths`, in that order.
-    async fn footers(&self, paths: &[String]) -> Result<Vec<(String, fg_partitions::LogFooter)>> {
+    async fn footers(
+        &self,
+        paths: &[String],
+    ) -> Result<Vec<(String, fg_store::partitions::LogFooter)>> {
         use futures::{StreamExt, TryStreamExt};
         futures::stream::iter(paths.iter().cloned().map(|p| {
             let store = self.store.clone();
             async move {
-                let (footer, _) = fg_partitions::read_footer(&store, &p).await?;
+                let (footer, _) = fg_store::partitions::read_footer(&store, &p).await?;
                 Ok::<_, Error>((p, footer))
             }
         }))
@@ -702,7 +710,7 @@ impl ProjectHost {
     /// Lance with the job and columns of the log entries that made them, the jobs that wrote
     /// them (succeeded when they tagged an output) with the code keys and `limit=` their
     /// entries carry, and the log index of the built logs.
-    async fn rebuild(&self, footers: &[(String, fg_partitions::LogFooter)]) -> Result<()> {
+    async fn rebuild(&self, footers: &[(String, fg_store::partitions::LogFooter)]) -> Result<()> {
         use std::collections::{BTreeMap, BTreeSet};
         let mut written: BTreeSet<String> = Default::default();
         let mut jobs: BTreeMap<String, (i64, i64)> = Default::default();
@@ -727,11 +735,11 @@ impl ProjectHost {
                 }
             }
             for (e, b) in footer.entries.iter().zip(footer.built.iter().flatten()) {
-                if let fg_partitions::Built::Applied(Some(v)) = b {
+                if let fg_store::partitions::Built::Applied(Some(v)) = b {
                     let at = made.entry(&e.table).or_default();
                     let columns = match at.remove(v) {
                         Some((_, before)) => {
-                            fg_partitions::cell_columns([before, e.columns.clone()])
+                            fg_store::partitions::cell_columns([before, e.columns.clone()])
                         }
                         None => e.columns.clone(),
                     };
@@ -780,7 +788,7 @@ impl ProjectHost {
         for (id, (first, last)) in &jobs {
             let ok = tagged.contains(id);
             self.catalog
-                .insert_job(&fg_catalog::JobRow {
+                .insert_job(&fg_store::catalog::JobRow {
                     id: id.clone(),
                     name: None,
                     status: if ok { "succeeded" } else { "failed" }.into(),
@@ -968,7 +976,7 @@ impl ProjectHost {
     pub async fn define_view(&self, name: &str, sql: &str, params: &str) -> Result<()> {
         self.catalog.ensure_table(name, "view").await?;
         self.catalog
-            .define_view(&fg_catalog::ViewRow {
+            .define_view(&fg_store::catalog::ViewRow {
                 name: name.to_string(),
                 sql: sql.to_string(),
                 params: params.to_string(),
@@ -979,7 +987,11 @@ impl ProjectHost {
 
     /// A client's edit of an editable table, run in this process (test mode). On a cluster
     /// the data node runs it, and calls `reserve` and `commit_edit` here.
-    pub async fn edit(&self, table: &str, req: fg_tables::EditRequest) -> Result<Option<u64>> {
+    pub async fn edit(
+        &self,
+        table: &str,
+        req: fg_store::tables::EditRequest,
+    ) -> Result<Option<u64>> {
         let batch: Vec<_> = req.batch().into_iter().collect();
         self.tables.settle_blobs(table, &batch).await?;
         self.tables.edit(self, table, req).await
@@ -995,9 +1007,9 @@ impl ProjectHost {
     /// its version, before the next edit of its table commits.
     pub async fn commit_edit(
         &self,
-        edit: fg_tables::Edit,
+        edit: fg_store::tables::Edit,
         announce: impl AsyncFnOnce(u64),
-    ) -> Result<fg_tables::Committed> {
+    ) -> Result<fg_store::tables::Committed> {
         let (table, rows, positions) = (edit.table.clone(), edit.rows, edit.positions);
         let order = self
             .edit_order
@@ -1008,7 +1020,7 @@ impl ProjectHost {
             .clone();
         let _order = order.lock().await;
         let committed = self.tables.commit_edit(edit).await?;
-        if let fg_tables::Committed::Version(v) = &committed {
+        if let fg_store::tables::Committed::Version(v) = &committed {
             if let Some(n) = positions {
                 let current = self.catalog.table(&table).await?.map_or(0, |t| t.next_pos);
                 if (current as u64) < n {
@@ -1031,7 +1043,7 @@ impl ProjectHost {
     /// Plan a job. The caller runs the plan (in-process or by leasing it to a node) and
     /// reports its end with `finish`.
     pub async fn plan(&self, mut req: RunRequest) -> Result<JobPlan> {
-        fg_sql::resolve_writers(&self.catalog, &mut req.graph).await?;
+        fg_store::sql::resolve_writers(&self.catalog, &mut req.graph).await?;
         // The job's code bundle and every literal's files are in the store before any node
         // reads them: they are written while the job is planned.
         let (settled, planned) = futures::join!(self.store.blobs().settle(), async {
@@ -1261,7 +1273,7 @@ impl ProjectHost {
     pub async fn draw(&self, graph: &str, rows: usize) -> Result<String> {
         let mut spec: fg_protocol::GraphSpec =
             serde_json::from_str(graph).map_err(|e| Error::Protocol(e.to_string()))?;
-        fg_sql::resolve_writers(&self.catalog, &mut spec).await?;
+        fg_store::sql::resolve_writers(&self.catalog, &mut spec).await?;
         crate::draw(&self.sql, &spec, rows).await
     }
 
@@ -1269,7 +1281,7 @@ impl ProjectHost {
     pub async fn draw_json(&self, graph: &str, rows: usize) -> Result<serde_json::Value> {
         let mut spec: fg_protocol::GraphSpec =
             serde_json::from_str(graph).map_err(|e| Error::Protocol(e.to_string()))?;
-        fg_sql::resolve_writers(&self.catalog, &mut spec).await?;
+        fg_store::sql::resolve_writers(&self.catalog, &mut spec).await?;
         crate::draw_json(&self.sql, &spec, rows).await
     }
 
@@ -1375,7 +1387,7 @@ impl ProjectHost {
     /// job is queued or running.
     pub async fn remove_project(&self) -> Result<()> {
         let _one = self.gc.lock().await;
-        fg_cache::remove_project(&self.tables, &self.catalog, &self.name).await
+        fg_store::cache::remove_project(&self.tables, &self.catalog, &self.name).await
     }
 
     pub async fn remove_secret(&self, name: &str) -> Result<()> {
@@ -1391,7 +1403,11 @@ impl ProjectHost {
                 table,
                 column,
                 "",
-                &format!("{}{}", fg_sql::DELETED, fg_catalog::now_micros()),
+                &format!(
+                    "{}{}",
+                    fg_store::sql::DELETED,
+                    fg_store::catalog::now_micros()
+                ),
                 None,
             )
             .await
@@ -1418,7 +1434,7 @@ impl ProjectHost {
     pub async fn drop_table(&self, name: &str) -> Result<()> {
         if name.starts_with("job-") {
             let _one = self.gc.lock().await;
-            return fg_cache::drop_job(&self.tables, &self.catalog, name)
+            return fg_store::cache::drop_job(&self.tables, &self.catalog, name)
                 .await
                 .map(|_| ());
         }
@@ -1431,7 +1447,7 @@ impl ProjectHost {
             self.tables.delete(name, "true").await?;
             return Ok(());
         }
-        let defs = fg_system::definitions(&self.catalog).await?;
+        let defs = fg_store::system::definitions(&self.catalog).await?;
         if !defs.tables.contains_key(name) {
             return Err(Error::NotFound(format!(
                 "p.drop({name:?}): no table or view of that name in the current definitions (fg.tables)"
@@ -1506,7 +1522,7 @@ impl ProjectHost {
     }
 }
 
-impl fg_tables::EditCommitter for ProjectHost {
+impl fg_store::tables::EditCommitter for ProjectHost {
     fn reserve<'a>(
         &'a self,
         table: &'a str,
@@ -1517,8 +1533,8 @@ impl fg_tables::EditCommitter for ProjectHost {
 
     fn commit(
         &self,
-        edit: fg_tables::Edit,
-    ) -> futures::future::BoxFuture<'_, Result<fg_tables::Committed>> {
+        edit: fg_store::tables::Edit,
+    ) -> futures::future::BoxFuture<'_, Result<fg_store::tables::Committed>> {
         Box::pin(self.commit_edit(edit, async |_| {}))
     }
 }
@@ -1554,7 +1570,7 @@ mod tests {
     use std::sync::Arc;
 
     use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray, UInt64Array};
-    use fg_tables::{RefTarget, SystemColumns, ref_tag, with_system_columns};
+    use fg_store::tables::{RefTarget, SystemColumns, ref_tag, with_system_columns};
     use futures::TryStreamExt;
 
     use super::*;
@@ -1585,7 +1601,7 @@ mod tests {
     async fn count(host: &ProjectHost, sql: &str) -> i64 {
         let out: Vec<RecordBatch> = host
             .sql
-            .query(sql, &Params::None, &fg_sql::Snapshot::default())
+            .query(sql, &Params::None, &fg_store::sql::Snapshot::default())
             .await
             .unwrap()
             .try_collect()
@@ -1613,7 +1629,7 @@ mod tests {
         .await
         .unwrap();
         let system = SystemWriter::new(host.tables.clone(), None);
-        system.call(fg_system::CallEvent {
+        system.call(fg_store::system::CallEvent {
             id: "c".into(),
             job: "j".into(),
             op: "o".into(),
@@ -1637,7 +1653,7 @@ mod tests {
         let query = "SELECT op FROM fg.calls WHERE job = 'j'";
         let df = host
             .sql
-            .dataframe(query, &Params::None, &fg_sql::Snapshot::default())
+            .dataframe(query, &Params::None, &fg_store::sql::Snapshot::default())
             .await
             .unwrap();
         let plan = df.create_physical_plan().await.unwrap();
@@ -1663,7 +1679,7 @@ mod tests {
         .await
         .unwrap();
         host.declare("t", None, None).await.unwrap();
-        let commits = fg_tables::COMPACT_AFTER as i64 * 3;
+        let commits = fg_store::tables::COMPACT_AFTER as i64 * 3;
         let done = std::sync::atomic::AtomicBool::new(false);
         let writer = async {
             for i in 0..commits {
@@ -1711,9 +1727,9 @@ mod tests {
         assert_eq!(ds.count_rows(None).await.unwrap(), 50);
     }
 
-    fn job_row(id: &str, status: &str) -> fg_catalog::JobRow {
-        let now = fg_catalog::now_micros();
-        fg_catalog::JobRow {
+    fn job_row(id: &str, status: &str) -> fg_store::catalog::JobRow {
+        let now = fg_store::catalog::now_micros();
+        fg_store::catalog::JobRow {
             id: id.into(),
             name: None,
             status: status.into(),
@@ -1793,7 +1809,7 @@ mod tests {
             .await
             .unwrap();
         // The window ends between the blob's write and the version that names it.
-        let window_end = fg_catalog::now_micros();
+        let window_end = fg_store::catalog::now_micros();
         let file = datafusion::arrow::datatypes::Field::new(
             "f",
             datafusion::arrow::datatypes::DataType::Utf8,
@@ -1823,7 +1839,7 @@ mod tests {
             .unwrap()
             .unwrap();
         host.tables.delete("t", "_id = 'a'").await.unwrap();
-        let window = (fg_catalog::now_micros() - window_end) as u64;
+        let window = (fg_store::catalog::now_micros() - window_end) as u64;
         host.collect(Duration::from_micros(window)).await.unwrap();
         let ds = host.tables.latest("t").await.unwrap().unwrap();
         assert!(
@@ -1965,7 +1981,7 @@ mod tests {
             columns: vec![("x".into(), "x".into())],
             job: "job-1".into(),
         };
-        let entry = |table: &str, generation: u64| fg_partitions::LogEntry {
+        let entry = |table: &str, generation: u64| fg_store::partitions::LogEntry {
             job: "job-1".into(),
             generation,
             merged: vec![],
@@ -1978,11 +1994,11 @@ mod tests {
             predicate: None,
             ..Default::default()
         };
-        let refs = || fg_partitions::Write::Refs {
+        let refs = || fg_store::partitions::Write::Refs {
             runs: runs.clone(),
             target: target.clone(),
         };
-        let footer = fg_partitions::LogFooter {
+        let footer = fg_store::partitions::LogFooter {
             format: 1,
             project: "p".into(),
             node: "n".into(),
@@ -1992,7 +2008,7 @@ mod tests {
             built: None,
         };
         let path = "logs/n/1.fglog";
-        fg_partitions::write_log(
+        fg_store::partitions::write_log(
             &host.store,
             path,
             footer,
@@ -2013,14 +2029,14 @@ mod tests {
                     2 => Ok(()),
                     _ => Err(Error::Planning("stale lease".into())),
                 },
-                |_, _| fg_partitions::Rows::MayExist,
+                |_, _| fg_store::partitions::Rows::MayExist,
             )
             .await
             .unwrap();
         assert!(
-            matches!(built[0], fg_partitions::Built::Refused(_))
-                && matches!(built[1], fg_partitions::Built::Applied(Some(_)))
-                && matches!(built[2], fg_partitions::Built::Refused(_)),
+            matches!(built[0], fg_store::partitions::Built::Refused(_))
+                && matches!(built[1], fg_store::partitions::Built::Applied(Some(_)))
+                && matches!(built[2], fg_store::partitions::Built::Refused(_)),
             "{built:?}"
         );
         assert!(host.tables.latest("stale").await.unwrap().is_none());
@@ -2047,7 +2063,7 @@ mod tests {
         assert_eq!(index(&host).await, vec![(path.into(), "n".into(), 1, 2)]);
         // A log refused whole stays out of the index.
         let late = "logs/n/2.fglog";
-        let footer = fg_partitions::LogFooter {
+        let footer = fg_store::partitions::LogFooter {
             format: 1,
             project: "p".into(),
             node: "n".into(),
@@ -2056,7 +2072,7 @@ mod tests {
             entries: vec![],
             built: None,
         };
-        fg_partitions::write_log(
+        fg_store::partitions::write_log(
             &host.store,
             late,
             footer,
@@ -2068,19 +2084,19 @@ mod tests {
             .compact_log(
                 late,
                 |_, _, _| Err(Error::Planning("stale lease".into())),
-                |_, _| fg_partitions::Rows::MayExist,
+                |_, _| fg_store::partitions::Rows::MayExist,
             )
             .await
             .unwrap();
         assert!(
             built
                 .iter()
-                .all(|b| matches!(b, fg_partitions::Built::Refused(_)))
+                .all(|b| matches!(b, fg_store::partitions::Built::Refused(_)))
         );
         assert_eq!(index(&host).await, vec![(path.into(), "n".into(), 1, 2)]);
         // A log the coordinator never built (it died first): the rebuild builds it, fenced
         // by the other logs (generation 1 is superseded by 2).
-        let footer = fg_partitions::LogFooter {
+        let footer = fg_store::partitions::LogFooter {
             format: 1,
             project: "p".into(),
             node: "n".into(),
@@ -2090,7 +2106,7 @@ mod tests {
             built: None,
         };
         let unbuilt = vec![(entry("fresh", 2), refs()), (entry("stale", 1), refs())];
-        fg_partitions::write_log(&host.store, "logs/n/3.fglog", footer, unbuilt)
+        fg_store::partitions::write_log(&host.store, "logs/n/3.fglog", footer, unbuilt)
             .await
             .unwrap();
         let before = host.tables.latest("fresh").await.unwrap().unwrap();
@@ -2125,7 +2141,7 @@ mod tests {
                 .version
         };
         // A restart with its catalog builds an unbuilt log too, once.
-        let footer = fg_partitions::LogFooter {
+        let footer = fg_store::partitions::LogFooter {
             format: 1,
             project: "p".into(),
             node: "n".into(),
@@ -2135,7 +2151,7 @@ mod tests {
             built: None,
         };
         let unbuilt = vec![(entry("fresh", 2), refs())];
-        fg_partitions::write_log(&rebuilt.store, "logs/n/5.fglog", footer, unbuilt)
+        fg_store::partitions::write_log(&rebuilt.store, "logs/n/5.fglog", footer, unbuilt)
             .await
             .unwrap();
         drop(rebuilt);
@@ -2152,7 +2168,7 @@ mod tests {
 
         // Cells of two leases in one entry go only if both are fresh; the fresh lease's
         // other entries go whatever its neighbour's fate.
-        let footer = fg_partitions::LogFooter {
+        let footer = fg_store::partitions::LogFooter {
             format: 1,
             project: "p".into(),
             node: "n".into(),
@@ -2161,12 +2177,12 @@ mod tests {
             entries: vec![],
             built: None,
         };
-        let both = fg_partitions::LogEntry {
+        let both = fg_store::partitions::LogEntry {
             merged: vec![1],
             ..entry("merged", 2)
         };
         let writes = vec![(both, refs()), (entry("fg.calls", 2), refs())];
-        fg_partitions::write_log(&rebuilt.store, "logs/n/4.fglog", footer, writes)
+        fg_store::partitions::write_log(&rebuilt.store, "logs/n/4.fglog", footer, writes)
             .await
             .unwrap();
         let built = rebuilt
@@ -2176,13 +2192,13 @@ mod tests {
                     2 => Ok(()),
                     _ => Err(Error::Planning("stale lease".into())),
                 },
-                |_, _| fg_partitions::Rows::MayExist,
+                |_, _| fg_store::partitions::Rows::MayExist,
             )
             .await
             .unwrap();
         assert!(
-            matches!(built[0], fg_partitions::Built::Refused(_))
-                && matches!(built[1], fg_partitions::Built::Applied(Some(_))),
+            matches!(built[0], fg_store::partitions::Built::Refused(_))
+                && matches!(built[1], fg_store::partitions::Built::Applied(Some(_))),
             "{built:?}"
         );
         assert!(rebuilt.tables.latest("merged").await.unwrap().is_none());
@@ -2194,7 +2210,7 @@ mod tests {
             .record_lease("job-1", 3, 0, 512, "n", "moved")
             .await
             .unwrap();
-        let ranged = |table: &str, generation| fg_partitions::LogEntry {
+        let ranged = |table: &str, generation| fg_store::partitions::LogEntry {
             partitions: Some(PartitionRange {
                 count: rebuilt_count,
                 lo: 0,
@@ -2202,7 +2218,7 @@ mod tests {
             }),
             ..entry(table, generation)
         };
-        let footer = |seq| fg_partitions::LogFooter {
+        let footer = |seq| fg_store::partitions::LogFooter {
             format: 1,
             project: "p".into(),
             node: "n".into(),
@@ -2212,14 +2228,15 @@ mod tests {
             built: None,
         };
         let writes = vec![(ranged("moved", 3), refs())];
-        fg_partitions::write_log(&rebuilt.store, "logs/n/6.fglog", footer(6), writes)
+        fg_store::partitions::write_log(&rebuilt.store, "logs/n/6.fglog", footer(6), writes)
             .await
             .unwrap();
         // A log whose build fails stays failed: its entry bytes are not Arrow.
         let writes = vec![(entry("broken", 2), refs())];
-        let written = fg_partitions::write_log(&rebuilt.store, "logs/n/7.fglog", footer(7), writes)
-            .await
-            .unwrap();
+        let written =
+            fg_store::partitions::write_log(&rebuilt.store, "logs/n/7.fglog", footer(7), writes)
+                .await
+                .unwrap();
         let file = dir.path().join("store/logs/n/7.fglog");
         let mut bytes = std::fs::read(&file).unwrap();
         let e = &written.entries[0];
@@ -2230,7 +2247,7 @@ mod tests {
                 .compact_log(
                     "logs/n/7.fglog",
                     |_, _, _| Ok(()),
-                    |_, _| fg_partitions::Rows::MayExist
+                    |_, _| fg_store::partitions::Rows::MayExist
                 )
                 .await
                 .is_err()
@@ -2239,12 +2256,12 @@ mod tests {
         let restarted = open().await.unwrap();
         assert!(restarted.tables.latest("moved").await.unwrap().is_none());
         assert!(restarted.tables.latest("broken").await.unwrap().is_none());
-        let (sealed, _) = fg_partitions::read_footer(&restarted.store, "logs/n/6.fglog")
+        let (sealed, _) = fg_store::partitions::read_footer(&restarted.store, "logs/n/6.fglog")
             .await
             .unwrap();
         assert!(matches!(
             sealed.built.as_deref(),
-            Some([fg_partitions::Built::Refused(_)])
+            Some([fg_store::partitions::Built::Refused(_)])
         ));
     }
 
@@ -2293,7 +2310,7 @@ mod tests {
             )])
             .unwrap()
         };
-        let entry = |table: &str| fg_partitions::LogEntry {
+        let entry = |table: &str| fg_store::partitions::LogEntry {
             job: "job-1".into(),
             generation: 1,
             merged: vec![],
@@ -2308,19 +2325,22 @@ mod tests {
         };
         let mut writes = Vec::new();
         for (table, w) in [
-            ("cache:op", fg_partitions::Write::Append(records())),
-            ("fg.calls", fg_partitions::Write::Append(records())),
-            ("t", fg_partitions::Write::Append(rows(10))),
+            ("cache:op", fg_store::partitions::Write::Append(records())),
+            ("fg.calls", fg_store::partitions::Write::Append(records())),
+            ("t", fg_store::partitions::Write::Append(rows(10))),
         ] {
-            for (w, _) in fg_partitions::prepare(&host.tables, table, vec![w])
+            for (w, _) in fg_store::partitions::prepare(&host.tables, table, vec![w])
                 .await
                 .unwrap()
             {
                 writes.push((entry(table), w));
             }
         }
-        assert!(matches!(writes[2].1, fg_partitions::Write::Prepared(_)));
-        let footer = fg_partitions::LogFooter {
+        assert!(matches!(
+            writes[2].1,
+            fg_store::partitions::Write::Prepared(_)
+        ));
+        let footer = fg_store::partitions::LogFooter {
             format: 1,
             project: "p".into(),
             node: "n".into(),
@@ -2330,16 +2350,20 @@ mod tests {
             built: None,
         };
         let path = "logs/n/00000000000000000007.fglog";
-        fg_partitions::write_log(&host.store, path, footer, writes)
+        fg_store::partitions::write_log(&host.store, path, footer, writes)
             .await
             .unwrap();
         let unbuilt = std::fs::read(store.join(path)).unwrap();
         host.catalog.ensure_table("t", "op_output").await.unwrap();
         host.catalog.checkpoint().await.unwrap();
         let catalog = std::fs::read(store.join("_catalog.sqlite")).unwrap();
-        host.compact_log(path, |_, _, _| Ok(()), |_, _| fg_partitions::Rows::MayExist)
-            .await
-            .unwrap();
+        host.compact_log(
+            path,
+            |_, _, _| Ok(()),
+            |_, _| fg_store::partitions::Rows::MayExist,
+        )
+        .await
+        .unwrap();
         drop(host);
         std::fs::write(store.join(path), unbuilt).unwrap();
         std::fs::remove_dir_all(store.join("system/calls.lance")).unwrap();
@@ -2366,13 +2390,15 @@ mod tests {
         assert_eq!(count("t").await, 20);
         let t = host.tables.latest_version("t").await.unwrap().unwrap();
         assert_eq!(host.catalog.commits_of("t", t).await.unwrap(), 1);
-        let (sealed, _) = fg_partitions::read_footer(&host.store, path).await.unwrap();
+        let (sealed, _) = fg_store::partitions::read_footer(&host.store, path)
+            .await
+            .unwrap();
         let built = sealed.built.unwrap();
         assert!(
             built.len() == 3
                 && built
                     .iter()
-                    .all(|b| matches!(b, fg_partitions::Built::Applied(Some(_)))),
+                    .all(|b| matches!(b, fg_store::partitions::Built::Applied(Some(_)))),
             "{built:?}"
         );
     }
@@ -2394,7 +2420,7 @@ mod tests {
             )])
             .unwrap()
         };
-        let entry = |table: &str| fg_partitions::LogEntry {
+        let entry = |table: &str| fg_store::partitions::LogEntry {
             job: "job-1".into(),
             generation: 1,
             merged: vec![],
@@ -2409,7 +2435,7 @@ mod tests {
         };
         let mut paths = Vec::new();
         for node in ["a", "b"] {
-            let footer = fg_partitions::LogFooter {
+            let footer = fg_store::partitions::LogFooter {
                 format: 1,
                 project: "p".into(),
                 node: node.into(),
@@ -2420,17 +2446,23 @@ mod tests {
             };
             let path = format!("logs/{node}/00000000000000000001.fglog");
             let writes = vec![
-                (entry("cache:op"), fg_partitions::Write::Append(records())),
-                (entry("fg.calls"), fg_partitions::Write::Append(records())),
+                (
+                    entry("cache:op"),
+                    fg_store::partitions::Write::Append(records()),
+                ),
+                (
+                    entry("fg.calls"),
+                    fg_store::partitions::Write::Append(records()),
+                ),
             ];
-            fg_partitions::write_log(&host.store, &path, footer, writes)
+            fg_store::partitions::write_log(&host.store, &path, footer, writes)
                 .await
                 .unwrap();
             paths.push((path.clone(), std::fs::read(store.join(&path)).unwrap()));
         }
         let (fresh, rows_are) = (
             |_: &str, _: &str, _| Ok(()),
-            |_: &str, _: &str| fg_partitions::Rows::MayExist,
+            |_: &str, _: &str| fg_store::partitions::Rows::MayExist,
         );
         let (a, b) = futures::future::join(
             host.compact_log(&paths[0].0, fresh, rows_are),
@@ -2439,7 +2471,7 @@ mod tests {
         .await;
         let (a, b) = (a.unwrap(), b.unwrap());
         assert_eq!(a, b);
-        assert_eq!(a, vec![fg_partitions::Built::Applied(Some(1)); 2]);
+        assert_eq!(a, vec![fg_store::partitions::Built::Applied(Some(1)); 2]);
         drop(host);
         // The coordinator died before sealing either log.
         for (path, unbuilt) in &paths {
@@ -2475,7 +2507,7 @@ mod tests {
         .unwrap();
         // A system table, and a project table a job's rows go to.
         let tables = ["fg.tracebacks", "nums"];
-        for i in 0..fg_tables::COMPACT_AFTER as i64 * 2 {
+        for i in 0..fg_store::tables::COMPACT_AFTER as i64 * 2 {
             let table = tables[i as usize % 2];
             let rows = RecordBatch::try_from_iter([
                 (
@@ -2485,7 +2517,7 @@ mod tests {
                 ("x", Arc::new(Int64Array::from(vec![i])) as ArrayRef),
             ])
             .unwrap();
-            let entry = fg_partitions::LogEntry {
+            let entry = fg_store::partitions::LogEntry {
                 job: "job-1".into(),
                 generation: 1,
                 merged: vec![],
@@ -2498,7 +2530,7 @@ mod tests {
                 predicate: None,
                 ..Default::default()
             };
-            let footer = fg_partitions::LogFooter {
+            let footer = fg_store::partitions::LogFooter {
                 format: 1,
                 project: "p".into(),
                 node: "n".into(),
@@ -2508,14 +2540,14 @@ mod tests {
                 built: None,
             };
             let path = format!("logs/n/{i}.fglog");
-            let writes = vec![(entry, fg_partitions::Write::Append(rows))];
-            fg_partitions::write_log(&host.store, &path, footer, writes)
+            let writes = vec![(entry, fg_store::partitions::Write::Append(rows))];
+            fg_store::partitions::write_log(&host.store, &path, footer, writes)
                 .await
                 .unwrap();
             host.compact_log(
                 &path,
                 |_, _, _| Ok(()),
-                |_, _| fg_partitions::Rows::MayExist,
+                |_, _| fg_store::partitions::Rows::MayExist,
             )
             .await
             .unwrap();
@@ -2528,7 +2560,7 @@ mod tests {
                 if ds.get_fragments().len() < 16 {
                     assert_eq!(
                         ds.count_rows(None).await.unwrap(),
-                        fg_tables::COMPACT_AFTER as usize
+                        fg_store::tables::COMPACT_AFTER as usize
                     );
                     break;
                 }
@@ -2550,7 +2582,7 @@ mod tests {
                 hi,
             })
         };
-        let entry = |job: &str, generation, partitions| fg_partitions::LogEntry {
+        let entry = |job: &str, generation, partitions| fg_store::partitions::LogEntry {
             job: job.into(),
             generation,
             merged: vec![],
@@ -2563,7 +2595,7 @@ mod tests {
             predicate: None,
             ..Default::default()
         };
-        let footer = |entries| fg_partitions::LogFooter {
+        let footer = |entries| fg_store::partitions::LogFooter {
             format: 1,
             project: "p".into(),
             node: "n".into(),

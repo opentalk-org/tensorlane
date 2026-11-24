@@ -41,13 +41,13 @@ fn hash_bytes(data: &[u8]) -> String {
 /// Tables a SQL query reads.
 #[pyfunction]
 fn referenced_tables(sql: &str) -> PyResult<Vec<String>> {
-    fg_sql::referenced_tables(sql).map_err(to_py)
+    fg_store::sql::referenced_tables(sql).map_err(to_py)
 }
 
 /// The text a view's SQL is keyed by: reformatting it is not a code change.
 #[pyfunction]
 fn normalized_sql(sql: &str) -> String {
-    fg_sql::normalized_sql(sql)
+    fg_store::sql::normalized_sql(sql)
 }
 
 /// A column two declared row types (hex Arrow IPC schemas) give types that do not unify,
@@ -55,16 +55,16 @@ fn normalized_sql(sql: &str) -> String {
 #[pyfunction]
 fn type_conflict(a: &str, b: &str) -> PyResult<Option<(String, String, String)>> {
     let (a, b) = (
-        fg_tables::declared_schema("", a).map_err(to_py)?,
-        fg_tables::declared_schema("", b).map_err(to_py)?,
+        fg_store::tables::declared_schema("", a).map_err(to_py)?,
+        fg_store::tables::declared_schema("", b).map_err(to_py)?,
     );
-    Ok(fg_tables::type_conflict(&a, &b).map(|(c, x, y)| (c, x.to_string(), y.to_string())))
+    Ok(fg_store::tables::type_conflict(&a, &b).map(|(c, x, y)| (c, x.to_string(), y.to_string())))
 }
 
 /// Whether a view's query selects `_id` in every arm; `None` when it cannot tell.
 #[pyfunction]
 fn selects_id(sql: &str) -> Option<bool> {
-    fg_sql::selects_id(sql)
+    fg_store::sql::selects_id(sql)
 }
 
 /// The `fg` CLI, for the package's `fg` script (`fieldgraph.cli`): `argv` with the program

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use fg_benches::{RUNS, header, report_latency, report_rate};
-use fg_catalog::Catalog;
+use fg_store::catalog::Catalog;
 
 const COMMITTERS: usize = 10;
 const PER_COMMITTER: usize = 200;

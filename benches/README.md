@@ -105,7 +105,7 @@ values are not recorded here.
 
 Stored filter views (`benches/benches/views.rs`, release, warm page cache only, 1M input
 rows of 256 B in 10 appends; each materialized view written in one commit). Both readers
-return every column; references read through `fg_tables::read_refs`. Mrows/s of view
+return every column; references read through `fg_store::tables::read_refs`. Mrows/s of view
 rows (the machine was shared with other builds; p99 is lower):
 
 | View rows | Runs | Materialized | References |
@@ -351,7 +351,7 @@ machine:
 - **First runs** grew with the square of their rows: a job probed its op caches while it
   appended to them, so every probe scanned the cache's unindexed tail. A job now probes
   each op cache as it was when the job first opened it, with the key index brought up to
-  date then (`fg_cache::OpCache::open`).
+  date then (`fg_store::cache::OpCache::open`).
 - **Probe.** Cell, recipe and row-hash keys are stored as 16-byte binary
   (`FixedSizeBinary(16)`, the first 16 bytes of the 32-byte hash), not 64-character hex. Keying encodes each row into one reused buffer with argument types
   resolved once per column, then takes one keyed BLAKE3 hash; the bytes hashed are the same.
@@ -365,7 +365,7 @@ machine:
 - **GC** compacted with Lance's 1M-row fragment target, which rewrote whole tables in memory
   and merged the 64k-row fragments cell writes rely on. It now compacts to the table's own
   fragment size. Referenced and erasable blob hashes go to external sorted key sets
-  (`fg_cache::KeySet`): 2M keys (64 MB) each in memory, sorted runs on disk past that,
+  (`fg_store::cache::KeySet`): 2M keys (64 MB) each in memory, sorted runs on disk past that,
   one merge to find what to erase, and the blob listing is streamed. Peak memory measured
   118 MB at 1M blobs and 247 MB at 10M (15 B per blob); the two in-memory sets are capped
   at 64 MB each, so growth past 10M should come only from merge buffers (unmeasured).
@@ -1072,8 +1072,8 @@ the last column `index=["key"]` too. Medians of 5 runs of `p.sql(...).to_arrow()
   writes (about 1 GB at 1M rows in one call, 3.1 GB for 1.9M rows in 19 calls) and with the
   rows already in the table (3.1 GB for a 500 000-row run onto 4M rows), and this host's
   out-of-memory killer stopped jobs past about 3 GB. Not investigated.
-- `p.sql` reaches the indexes through `fg-sql`'s Lance provider, which pushes filters into
-  the Lance scan; `fg-sql`'s `filters_on_indexed_columns_read_the_indexes` checks that the
+- `p.sql` reaches the indexes through `fg-store`'s Lance provider, which pushes filters into
+  the Lance scan; `fg-store`'s `filters_on_indexed_columns_read_the_indexes` checks that the
   physical plan holds a `ScalarIndexQuery` on `__fg_zone_x` and `__fg_id_idx`. Comparisons on
   a computed column (`=`, ranges, `BETWEEN`, `IN`) read its index too
   (`filters_on_computed_columns_read_their_indexes_under_the_current_recipe`).
@@ -1089,7 +1089,7 @@ of 5 runs, three builds:
 - before: zone maps only; `_pos` (and `_id` of `fg.logs`) a `row_number()` window over the
   whole table;
 - offset: `_pos` from Lance's `_rowoffset`, so the job filter reaches the scan;
-- offset + BTREE: also a BTREE on `job` (`fg_system::index_by_job`).
+- offset + BTREE: also a BTREE on `job` (`fg_store::system::index_by_job`).
 
 | Query, ms | 1M in turn: before | offset | + BTREE | 1M interleaved: before | offset | + BTREE |
 | --- | --- | --- | --- | --- | --- | --- |

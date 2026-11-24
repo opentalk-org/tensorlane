@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, BinaryArray, Float64Array, RecordBatch, StringArray};
 use fg_benches::{RUNS, evict, header, report_rate, time};
-use fg_tables::{CellWrite, SystemColumns, Tables, with_system_columns};
+use fg_store::tables::{CellWrite, SystemColumns, Tables, with_system_columns};
 use futures::TryStreamExt;
 
 const ROW_BYTES: usize = 1024;

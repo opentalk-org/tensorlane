@@ -1,6 +1,6 @@
 # SQL internals
 
-How `features/sql` and the view stage (`crates/node/src/execution/stages/view.rs`) implement
+How `crates/store/src/sql` and the view stage (`crates/node/src/execution/stages/view.rs`) implement
 SQL over Fieldgraph tables ([design.md](../design.md) section 3.7). The API is `p.view`,
 `p.sql` and `fg sql`; this page covers what they do underneath and the settings outside the
 API.
@@ -93,7 +93,7 @@ listed producer or a listed editable table):
   changes; unchanged rows keep their `_job` and `_pos`.
 - **Maintenance.** Each run of a stored view records its definition and the input versions
   it read (`fg.calls` cursor). The next run over changed inputs diffs each changed input
-  between the two versions. Only fragments that differ are read (`fg_tables::diff_versions`),
+  between the two versions. Only fragments that differ are read (`fg_store::tables::diff_versions`),
   then the view re-runs with that input restricted to the changed `_id`s, at the new versions
   and at the old ones. The difference is the change to the view. This needs a monotone query
   (no negation, no outer join, no `UNION ALL`, no table read twice); other queries recompute
@@ -117,8 +117,8 @@ listed producer or a listed editable table):
   same `_id`.
 - **Writers that copy tables.** A table with writers ([design.md](../design.md) §3.3)
   keeps the writers that are tables, views or columns as arms of one stored view the
-  coordinator builds when it plans a job (`fg_sql::resolve_writers`): node
-  `<table>:sources`, one `UNION ALL BY NAME` arm per writer (`fg_sql::sources_sql`), each
+  coordinator builds when it plans a job (`fg_store::sql::resolve_writers`): node
+  `<table>:sources`, one `UNION ALL BY NAME` arm per writer (`fg_store::sql::sources_sql`), each
   selecting `'<name>:' || _id`, `_source`, `[rank] ++ _pos` as `__fg_pos` and, for a column
   writer, the column as `value`. The catalog's `sources` table keeps each writer's rank; the
   client sends only the writers its script defines. The view stage runs each arm on its own
@@ -138,15 +138,15 @@ listed producer or a listed editable table):
 - **Storage.** A stored view is either rows or position references (design section 8):
   - `ViewStage::new` decides that a view may be references: stored, all inputs fixed in the
     job, one input, `SELECT _id, <columns> FROM t [WHERE ...]` with plain or renamed
-    columns (`fg_sql::ref_shape`), and no node of the graph reads it.
+    columns (`fg_store::sql::ref_shape`), and no node of the graph reads it.
   - At write time the view's filter runs over the input with row addresses
     (`SqlEngine::addresses`). Runs of consecutive rows, at least 4096 rows on average,
-    become references (`fg_tables::RunBuilder`), written through the commit sink as
+    become references (`fg_store::tables::RunBuilder`), written through the commit sink as
     `Write::Refs`, so a stale lease's references are refused like its rows; anything else,
     and projected columns that have a recipe, is materialized.
   - References are recomputed in full when an input changes, not maintained from diffs.
   - `SqlEngine::stored` reads every stored table: a reference view reads its input at the
-    named version, 8192 rows per take, 8 takes in flight (`fg_tables::read_refs`).
+    named version, 8192 rows per take, 8 takes in flight (`fg_store::tables::read_refs`).
   - Materialized rows of a view are Lance datasets under `store/tables/`; a view's computed
     columns need their keys in the same fragments as its rows, so a view read by other
     nodes is never references.

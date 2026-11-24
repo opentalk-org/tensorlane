@@ -87,9 +87,9 @@ fn definition(h: &mut Hasher, index: &GraphIndex<'_>, node: &NodeSpec, ranks: Op
             }
         }
         NodeKind::View { sql, params, .. } => {
-            h.field(fg_sql::normalized_sql(sql).as_bytes());
+            h.field(fg_store::sql::normalized_sql(sql).as_bytes());
             h.field(serde_json::to_string(params).unwrap_or_default().as_bytes());
-            if ranks.is_some() && fg_sql::reads_unversioned(sql) {
+            if ranks.is_some() && fg_store::sql::reads_unversioned(sql) {
                 h.field(fg_core::new_call_id().as_bytes());
             }
         }
@@ -318,7 +318,8 @@ fn passes_through(node: &NodeSpec) -> bool {
     match &node.kind {
         NodeKind::View { sql, params, .. } => {
             params.is_empty()
-                && fg_sql::ref_shape(sql).is_some_and(|r| r.columns.is_none() && r.filter.is_none())
+                && fg_store::sql::ref_shape(sql)
+                    .is_some_and(|r| r.columns.is_none() && r.filter.is_none())
         }
         _ => false,
     }
@@ -376,14 +377,14 @@ fn waits(index: &GraphIndex<'_>, node: &NodeSpec, live: &dyn Fn(&str) -> bool) -
         } => {
             let live_inputs: BTreeSet<String> =
                 inputs.iter().filter(|t| live(t)).cloned().collect();
-            let params = fg_sql::Params::Named(params.clone().into_iter().collect());
-            let shape = fg_sql::bind(sql, &params)
-                .and_then(|s| fg_sql::rewrite_versions(&s))
+            let params = fg_store::sql::Params::Named(params.clone().into_iter().collect());
+            let shape = fg_store::sql::bind(sql, &params)
+                .and_then(|s| fg_store::sql::rewrite_versions(&s))
                 .and_then(|(s, _)| {
-                    fg_sql::classify(&s, &live_inputs, &|a, b| index.derives_from(a, b))
+                    fg_store::sql::classify(&s, &live_inputs, &|a, b| index.derives_from(a, b))
                 });
             match shape {
-                Ok(fg_sql::ViewShape::SetBased { reason }) => {
+                Ok(fg_store::sql::ViewShape::SetBased { reason }) => {
                     let live: Vec<String> = live_inputs.iter().map(|t| format!("{t:?}")).collect();
                     Some(format!(
                         "set-based SQL ({reason}) needs complete inputs, and {} live",
@@ -516,7 +517,7 @@ pub(crate) fn check(
     // runs in this job, it is a listed editable table, or a growing system table followed.
     let produced_live = |t: &str| {
         live_tables.contains(t)
-            || (follow && fg_system::APPENDED_TABLES.contains(&t))
+            || (follow && fg_store::system::APPENDED_TABLES.contains(&t))
             || index.producers(t).iter().any(|p| listed.contains(&p.id))
     };
     let live = |name: &str| listed.contains(name) || produced_live(name);

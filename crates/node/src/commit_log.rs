@@ -1,6 +1,6 @@
 //! The node runtime's per-machine commit log (design §7): every commit of every job of a
 //! project on this machine goes into one log per commit interval, written with one PUT.
-//! Appends are written to the store as files first (`fg_partitions::prepare`), so their log
+//! Appends are written to the store as files first (`fg_store::partitions::prepare`), so their log
 //! entries carry only file references. The coordinator registers the log under the lease
 //! generations its entries carry and builds their Lance versions; a commit resolves once
 //! that is done.
@@ -13,9 +13,9 @@ use std::time::Duration;
 use crate::execution::{CommitLog, When, Write};
 use arrow_array::RecordBatch;
 use fg_core::{Error, PartitionRange, Result};
-use fg_partitions::{LOG_DIR, LogEntry, LogFooter, write_log};
 use fg_store::Store;
-use fg_tables::Tables;
+use fg_store::partitions::{LOG_DIR, LogEntry, LogFooter, write_log};
+use fg_store::tables::Tables;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -208,7 +208,7 @@ async fn run(
     max_bytes: usize,
     mut rx: mpsc::Receiver<Pending>,
 ) {
-    let mut seq = fg_catalog::now_micros() as u64;
+    let mut seq = fg_store::catalog::now_micros() as u64;
     // Logs go out on ticks one interval apart, at a phase of the node's own: nodes started
     // together do not build logs of the same fragments at the same moment.
     let phase = u64::from_le_bytes(
@@ -384,7 +384,7 @@ async fn flush(
     // Units are prepared on the latest versions at once: nothing commits in between.
     let prepares = groups.iter_mut().map(|u| {
         let table = batch[u.members[0]].table.as_str();
-        fg_partitions::prepare(tables, table, std::mem::take(&mut u.writes))
+        fg_store::partitions::prepare(tables, table, std::mem::take(&mut u.writes))
     });
     let ((), prepared) = futures::future::try_join(
         tables.settle_blobs_of(&writes),
@@ -398,7 +398,7 @@ async fn flush(
         .flat_map(|(g, ws)| ws.into_iter().map(move |(w, source)| (g, w, source)))
         .collect();
     let filled = written_here(tables, &logged, &groups, batch).await;
-    *seq = (*seq).max(fg_catalog::now_micros() as u64);
+    *seq = (*seq).max(fg_store::catalog::now_micros() as u64);
     let path = format!("{LOG_DIR}/{node}/{:020}.fglog", *seq);
     *seq += 1;
     let mut writes = Vec::with_capacity(logged.len());
@@ -430,7 +430,7 @@ async fn flush(
         project: project.to_string(),
         node: node.to_string(),
         seq: *seq,
-        written: fg_catalog::now_micros(),
+        written: fg_store::catalog::now_micros(),
         entries: vec![],
         built: None,
     };
@@ -464,7 +464,7 @@ async fn flush(
 }
 
 /// The tables of a log whose written files this machine caches (`disk_cache=True`) and
-/// that it writes rows of, which the coordinator writes as files (`fg_partitions::prepare`),
+/// that it writes rows of, which the coordinator writes as files (`fg_store::partitions::prepare`),
 /// each with the data files of its latest version.
 async fn written_here(
     tables: &Tables,

@@ -10,14 +10,14 @@ use std::time::{Duration, Instant};
 
 use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, RecordBatch, new_null_array};
 use arrow::compute::interleave;
-use fg_cache::{CACHE_KEY, cell_entries, cell_keys, entries_of, entry_keys, merge_probe};
 use fg_core::{Error, Hasher, Key, Result, StoredKey, new_call_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{ArgSpec, ArgValue, NodeKind, OpSpec, Progress};
-use fg_system::{CallArgs, CallEvent, CallTimes};
+use fg_store::cache::{CACHE_KEY, cell_entries, cell_keys, entries_of, entry_keys, merge_probe};
+use fg_store::system::{CallArgs, CallEvent, CallTimes};
 
 use super::Waited;
-use fg_tables::{
+use fg_store::tables::{
     ROWADDR_COLUMN, internal_key_column, internal_recipe_column, is_internal, key_array, key_at,
 };
 use futures::{FutureExt, StreamExt, TryStreamExt};
@@ -1835,7 +1835,7 @@ fn lazy_args_failed(columns: &[ColumnPlan], c: &ColumnPlan, lazy: &Lazy, i: usiz
 /// The `_id`s (and `_parent`s) of `table` at `version` as deletes, then the rows of its latest version, a
 /// batch at a time; and the version those rows are from.
 async fn reread(
-    tables: &fg_tables::Tables,
+    tables: &fg_store::tables::Tables,
     table: &str,
     version: u64,
     batch_rows: usize,
@@ -2055,7 +2055,7 @@ impl ChunkRows {
 /// only, while an edit's rows have no cells until a table stage sees the edit. A version
 /// the catalog does not record yet counts as an edit.
 async fn only_jobs_wrote(
-    tables: &fg_tables::Tables,
+    tables: &fg_store::tables::Tables,
     table: &str,
     after: u64,
     upto: u64,
@@ -2107,15 +2107,15 @@ mod tests {
         let store = fg_store::Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
             .await
             .unwrap();
-        let t = fg_tables::Tables::new(store);
+        let t = fg_store::tables::Tables::new(store);
         let rows = |ids: &[&str]| {
             let user = RecordBatch::try_from_iter([(
                 "x",
                 Arc::new(Int64Array::from(vec![1; ids.len()])) as ArrayRef,
             )])
             .unwrap();
-            fg_tables::with_system_columns(
-                fg_tables::SystemColumns {
+            fg_store::tables::with_system_columns(
+                fg_store::tables::SystemColumns {
                     ids: ids.iter().map(|s| s.to_string()).collect(),
                     positions: (0..ids.len() as u64).map(|i| vec![i]).collect(),
                     job: None,
@@ -2163,15 +2163,15 @@ mod tests {
         let store = fg_store::Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
             .await
             .unwrap();
-        let t = fg_tables::Tables::new(store);
+        let t = fg_store::tables::Tables::new(store);
         let rows = |ids: &[&str], x: &[i64]| {
             let user = RecordBatch::try_from_iter([(
                 "x",
                 Arc::new(Int64Array::from(x.to_vec())) as ArrayRef,
             )])
             .unwrap();
-            fg_tables::with_system_columns(
-                fg_tables::SystemColumns {
+            fg_store::tables::with_system_columns(
+                fg_store::tables::SystemColumns {
                     ids: ids.iter().map(|s| s.to_string()).collect(),
                     positions: (0..ids.len() as u64).map(|i| vec![i]).collect(),
                     job: None,

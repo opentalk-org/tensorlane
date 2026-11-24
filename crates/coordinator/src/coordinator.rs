@@ -3,14 +3,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arrow_array::cast::AsArray;
-use fg_catalog::{CallRow, Catalog, Identity, JobRow, OpRow, ViewRow, WriterCode, now_micros};
 use fg_core::{Error, Hasher, Key, Result, new_job_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{
     CallRecord, CallStatus, CommitRecord, ControlPlane, GraphSpec, JobPlan, NodeKind, NodeSpec,
     Progress, RunRequest, Shape, TableSource, Target,
 };
-use fg_tables::Tables;
+use fg_store::catalog::{
+    CallRow, Catalog, Identity, JobRow, OpRow, ViewRow, WriterCode, now_micros,
+};
+use fg_store::tables::Tables;
 use futures::TryStreamExt;
 use futures::future::{BoxFuture, try_join_all};
 
@@ -51,25 +53,25 @@ pub struct Coordinator {
     catalog: Catalog,
     tables: Arc<Tables>,
     /// The project's SQL, which reaches the other projects of its organization.
-    sql: Arc<fg_sql::SqlEngine>,
+    sql: Arc<fg_store::sql::SqlEngine>,
     running: Mutex<HashMap<String, Arc<Running>>>,
 }
 
 /// External tables a view's SQL reads, with the snapshot it names (if any).
 fn external_reads(sql: &str) -> Result<Vec<(String, Option<u64>)>> {
-    let (rewritten, versioned) = fg_sql::rewrite_versions(sql)?;
+    let (rewritten, versioned) = fg_store::sql::rewrite_versions(sql)?;
     let mut out: Vec<(String, Option<u64>)> = versioned
         .into_iter()
-        .filter(|(t, _)| fg_sql::parse_external(t).is_some())
+        .filter(|(t, _)| fg_store::sql::parse_external(t).is_some())
         .map(|(t, v)| match v {
-            fg_sql::VersionRef::Snapshot(n) => (t, Some(n)),
-            fg_sql::VersionRef::Id(_) => (t, None),
+            fg_store::sql::VersionRef::Snapshot(n) => (t, Some(n)),
+            fg_store::sql::VersionRef::Id(_) => (t, None),
         })
         .collect();
     let mut toks = rewritten.split('"');
     toks.next();
     for (i, quoted) in toks.enumerate() {
-        if i % 2 == 0 && !quoted.contains("@@") && fg_sql::parse_external(quoted).is_some() {
+        if i % 2 == 0 && !quoted.contains("@@") && fg_store::sql::parse_external(quoted).is_some() {
             out.push((quoted.to_string(), None));
         }
     }
@@ -237,7 +239,11 @@ impl Coordinator {
         Ok(())
     }
 
-    pub fn new(catalog: Catalog, tables: Arc<Tables>, sql: Arc<fg_sql::SqlEngine>) -> Coordinator {
+    pub fn new(
+        catalog: Catalog,
+        tables: Arc<Tables>,
+        sql: Arc<fg_store::sql::SqlEngine>,
+    ) -> Coordinator {
         Coordinator {
             catalog,
             tables,
@@ -449,14 +455,14 @@ impl Coordinator {
                 TableSource::Node { node } => match index.node(node).map(|n| &n.kind) {
                     Ok(NodeKind::Call { op, .. }) => match &index.op(op)?.yield_schema {
                         Some(hex) => {
-                            let schema = fg_tables::declared_schema(op, hex)?;
+                            let schema = fg_store::tables::declared_schema(op, hex)?;
                             let unknown: Vec<String> = t
                                 .index
                                 .iter()
                                 .filter(|c| !coming.contains(c))
                                 .cloned()
                                 .collect();
-                            fg_tables::check_index_columns(&t.name, &schema, &unknown)?;
+                            fg_store::tables::check_index_columns(&t.name, &schema, &unknown)?;
                             coming.extend(schema.fields().iter().map(|f| f.name().clone()));
                             true
                         }
@@ -527,7 +533,7 @@ impl Coordinator {
                     .await?;
             }
         }
-        fg_sql::record_writers(&self.catalog, &req.graph, &job_id).await?;
+        fg_store::sql::record_writers(&self.catalog, &req.graph, &job_id).await?;
         // The plan pins every current recipe, so readers can tell stale cells from current ones.
         let pinned: BTreeMap<String, String> = self
             .catalog
@@ -597,7 +603,7 @@ impl Coordinator {
                     Ok(NodeKind::View { sql, params, .. }) => {
                         let version = format!(
                             "{}\n{}",
-                            fg_sql::normalized_sql(sql),
+                            fg_store::sql::normalized_sql(sql),
                             serde_json::to_string(params).ok()?
                         );
                         let hash = fg_core::Key::of(version.as_bytes()).to_hex();
@@ -638,13 +644,13 @@ impl Coordinator {
             let bound = if params.is_empty() {
                 sql.clone()
             } else {
-                fg_sql::bind(
+                fg_store::sql::bind(
                     sql,
-                    &fg_sql::Params::Named(params.clone().into_iter().collect()),
+                    &fg_store::sql::Params::Named(params.clone().into_iter().collect()),
                 )?
             };
             let mut key = Hasher::new("fg-view-def");
-            key.field(fg_sql::normalized_sql(&bound).as_bytes());
+            key.field(fg_store::sql::normalized_sql(&bound).as_bytes());
             let key = key.finish().to_hex();
             let args: Vec<String> = params.iter().map(|(k, v)| format!("{k}={v}")).collect();
             let doc: Vec<&str> = sql
@@ -733,9 +739,9 @@ impl Coordinator {
         for id in &listed {
             let node = index.node(id)?;
             if let NodeKind::View { sql, store, .. } = &node.kind {
-                let (_, versioned) = fg_sql::rewrite_versions(sql)?;
+                let (_, versioned) = fg_store::sql::rewrite_versions(sql)?;
                 for (table, version) in versioned {
-                    let fg_sql::VersionRef::Id(id) = version else {
+                    let fg_store::sql::VersionRef::Id(id) = version else {
                         continue;
                     };
                     let job = match id.strip_prefix("call-") {
@@ -756,7 +762,7 @@ impl Coordinator {
                             .push(serde_json::json!({"node": id, "table": table, "version": v})),
                         None if *store => {
                             // The coordinator may not reach the external store.
-                            let pin = match fg_sql::current_snapshot(&table).await {
+                            let pin = match fg_store::sql::current_snapshot(&table).await {
                                 Ok(s) => format!(
                                     "its current snapshot is {s}; add FOR VERSION AS OF {s}"
                                 ),
@@ -791,7 +797,8 @@ impl Coordinator {
         // Their versions and tags, the live tables' and the op caches' snapshots, all
         // tables at once: each is a few round trips to the store.
         let snapshots = req.graph.ops.iter();
-        let snapshots = snapshots.map(|op| fg_cache::snapshot(&self.tables, &op.name, &job_id));
+        let snapshots =
+            snapshots.map(|op| fg_store::cache::snapshot(&self.tables, &op.name, &job_id));
         let (read, live, _) = futures::try_join!(
             try_join_all(unread.iter().map(|(_, t)| self.tag_latest(t, &job_id))),
             try_join_all(live_tables.iter().map(|t| self.tag_latest(t, &job_id))),
@@ -1001,7 +1008,7 @@ impl Coordinator {
             let reader = (!listed.contains(&node.id)).then(|| step_name(index, &node.id));
             // A view's inputs leave out the tables it reads only `FOR VERSION AS OF`.
             for (table, columns) in index.reads(node) {
-                if table.starts_with("fg.") || fg_sql::project_table(table).is_some() {
+                if table.starts_with("fg.") || fg_store::sql::project_table(table).is_some() {
                     continue;
                 }
                 let mut parts: Vec<(&str, Option<&NodeSpec>)> = Vec::new();
@@ -1176,7 +1183,7 @@ impl Coordinator {
                 Some(n) => {
                     let mut rows = 0;
                     for (t, _) in index.reads(n) {
-                        if t.starts_with("fg.") || fg_sql::project_table(t).is_some() {
+                        if t.starts_with("fg.") || fg_store::sql::project_table(t).is_some() {
                             continue;
                         }
                         if let Some(ds) = self.tables.latest(t).await? {
@@ -1260,7 +1267,7 @@ impl Coordinator {
 
     /// The code a part's stored cells were computed with, from the jobs that committed it
     /// (`Catalog::writers`, newest first).
-    fn stored_code(writers: &[fg_catalog::Writer]) -> Stored {
+    fn stored_code(writers: &[fg_store::catalog::Writer]) -> Stored {
         let mut codes: Vec<(&str, String)> = Vec::new();
         for w in writers {
             let code = match &w.code {
@@ -1304,7 +1311,7 @@ impl Coordinator {
         }
         if let Some(v) = self.catalog.view(table).await?.filter(|v| v.stored) {
             let mut h = Hasher::new("fg-code");
-            h.field(fg_sql::normalized_sql(&v.sql).as_bytes());
+            h.field(fg_store::sql::normalized_sql(&v.sql).as_bytes());
             h.field(v.params.as_bytes());
             return Ok(Some(h.finish().to_hex()));
         }
@@ -1351,10 +1358,10 @@ impl Coordinator {
     ) -> Result<()> {
         let query = "SELECT op, count(DISTINCT coalesce(_id, call)) AS n FROM fg.errors \
                      WHERE job = ? AND op <> '' GROUP BY op";
-        let params = fg_sql::Params::Positional(vec![job_id.into()]);
+        let params = fg_store::sql::Params::Positional(vec![job_id.into()]);
         let batches: Vec<_> = self
             .sql
-            .query(query, &params, &fg_sql::Snapshot::default())
+            .query(query, &params, &fg_store::sql::Snapshot::default())
             .await?
             .try_collect()
             .await
@@ -1401,7 +1408,7 @@ impl Coordinator {
     /// (`project.table`, `org.project.table`) is read at its latest version, untagged: its
     /// project keeps it.
     async fn tag_latest(&self, table: &str, job_id: &str) -> Result<u64> {
-        if let Some((project, local)) = fg_sql::project_table(table) {
+        if let Some((project, local)) = fg_store::sql::project_table(table) {
             let other = self.sql.sibling(project, local).await?;
             return Ok(other.tables().latest_version(local).await?.unwrap_or(0));
         }
@@ -1440,7 +1447,7 @@ impl Coordinator {
     }
 
     /// Per-op counters of every job this coordinator runs.
-    pub fn running(&self) -> fg_system::Running {
+    pub fn running(&self) -> fg_store::system::Running {
         self.running
             .lock()
             .unwrap()
@@ -1564,7 +1571,7 @@ impl ControlPlane for Coordinator {
 
     fn index_cache(&self, op: &str) -> BoxFuture<'_, Result<()>> {
         let table = format!("cache:{op}");
-        Box::pin(async move { fg_cache::index_cache(&self.tables, &table).await })
+        Box::pin(async move { fg_store::cache::index_cache(&self.tables, &table).await })
     }
 
     fn report_produced(&self, _table: &str, _version: u64) -> BoxFuture<'_, Result<()>> {

@@ -12,14 +12,9 @@ doctest = false
 [dependencies]
 fg-core.workspace = true
 fg-store.workspace = true
-fg-tables.workspace = true
-fg-cache.workspace = true
-fg-catalog.workspace = true
 fg-node.workspace = true
 fg-testing.workspace = true
 fg-protocol.workspace = true
-fg-sql.workspace = true
-fg-system.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 arrow.workspace = true

@@ -3,7 +3,7 @@
 # `kubeconform -strict` and `kubectl apply --dry-run=client` only.
 #
 # Before applying:
-# - Secret `fg-catalog` with key `url`: the Postgres URL (`FG_CATALOG`).
+# - Secret `fg-store` with key `url`: the Postgres URL (`FG_CATALOG`).
 # - Secret `fg-store` with the object store's credentials, if the store needs them.
 # - Image `ghcr.io/indoxer/fieldgraph` (deploy/docker/Dockerfile), pushed by a `v*` tag.
 apiVersion: v1

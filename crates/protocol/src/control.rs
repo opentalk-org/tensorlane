@@ -105,7 +105,7 @@ pub trait ControlPlane: Send + Sync {
     fn latest_call(&self, base: Key) -> BoxFuture<'_, Result<Option<CallRecord>>>;
     fn progress(&self, job_id: &str, op: &str, delta: Progress);
     fn is_cancelled(&self, job_id: &str) -> bool;
-    /// Bring the key index of `cache:<op>` up to date (`fg_cache::index_cache`): before a job
+    /// Bring the key index of `cache:<op>` up to date (`fg_store::cache::index_cache`): before a job
     /// probes it and after it wrote entries. The coordinator does it, as it commits every
     /// other write of the cache.
     fn index_cache(&self, op: &str) -> BoxFuture<'_, Result<()>>;

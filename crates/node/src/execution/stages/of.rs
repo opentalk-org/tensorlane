@@ -8,7 +8,7 @@ use arrow::compute::filter_record_batch;
 use fg_core::{Error, Result};
 use fg_graph::GraphIndex;
 use fg_protocol::{NodeKind, NodeSpec};
-use fg_sql::{Params, Snapshot};
+use fg_store::sql::{Params, Snapshot};
 use futures::TryStreamExt;
 
 use super::yields::Scope;
@@ -130,7 +130,7 @@ impl OfStage {
         if let Some(hex) = &self.schema
             && mine.is_none()
         {
-            let schema = fg_tables::of_schema(&self.table, hex)?;
+            let schema = fg_store::tables::of_schema(&self.table, hex)?;
             ctx.tables
                 .create_empty(&self.table, Arc::new(schema))
                 .await?;

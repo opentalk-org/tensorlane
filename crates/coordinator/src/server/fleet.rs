@@ -5,10 +5,10 @@
 
 use std::collections::BTreeMap;
 
-use fg_auth::{Access, Grant, org_of, project_name};
-use fg_catalog::now_micros;
 use fg_core::{Error, Result};
-use fg_system::{LeaseRow, NodeRow, ProjectRow, Scope};
+use fg_store::auth::{Access, Grant, org_of, project_name};
+use fg_store::catalog::now_micros;
+use fg_store::system::{LeaseRow, NodeRow, ProjectRow, Scope};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 

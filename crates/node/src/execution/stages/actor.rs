@@ -17,9 +17,9 @@ use fg_core::{Error, Key, Result, StoredKey, new_call_id};
 use fg_graph::GraphIndex;
 use fg_graph::streaming::{CallCursor, PassRead, StreamRead};
 use fg_protocol::{CallPlan, CallRecord, CallStatus, NodeKind, NodeSpec, OpSpec};
-use fg_sql::{Params, Snapshot};
-use fg_system::CallEvent;
-use fg_tables::{KEY_COLUMN, SystemColumns, key_array, key_at, with_system_columns};
+use fg_store::sql::{Params, Snapshot};
+use fg_store::system::CallEvent;
+use fg_store::tables::{KEY_COLUMN, SystemColumns, key_array, key_at, with_system_columns};
 use futures::TryStreamExt;
 use futures::future::BoxFuture;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -569,7 +569,7 @@ struct Session<'a> {
     group: Option<Group>,
     driver: Option<Driver>,
     /// `fg.calls.args` of the actor's call site.
-    call_args: Arc<fg_system::CallArgs>,
+    call_args: Arc<fg_store::system::CallArgs>,
 }
 
 impl Session<'_> {
@@ -1303,7 +1303,7 @@ fn fit(
     let name = field.name().clone();
     let fits = types
         .get(&name)
-        .is_none_or(|t| fg_tables::unify(t, field.data_type()).is_some());
+        .is_none_or(|t| fg_store::tables::unify(t, field.data_type()).is_some());
     let (field, array) = if fits {
         (field, array)
     } else {
@@ -1331,9 +1331,8 @@ fn fit(
         )
     };
     let unified = match types.get(&name) {
-        Some(t) => {
-            fg_tables::unify(t, field.data_type()).unwrap_or_else(|| field.data_type().clone())
-        }
+        Some(t) => fg_store::tables::unify(t, field.data_type())
+            .unwrap_or_else(|| field.data_type().clone()),
         None => field.data_type().clone(),
     };
     types.insert(name, unified);

@@ -10,9 +10,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::execution::{Inbox, LogLine, Msg, NodeRuntime, Outlet, SplitSide, StreamFeed};
-use fg_auth::Policy;
-use fg_auth::policy_rejects;
-use fg_catalog::{Catalog, WorkerRow, WorkerStatus, now_micros};
 use fg_core::parse_memory;
 use fg_core::{Config, Error, PartitionRange, Result};
 use fg_protocol::transport::identity_from;
@@ -23,9 +20,12 @@ use fg_protocol::{
     Resources, WorkerSpec,
 };
 use fg_protocol::{DEFAULT_WORKER, worker_specs};
-use fg_sql::SqlEngine;
+use fg_store::auth::Policy;
+use fg_store::auth::policy_rejects;
+use fg_store::catalog::{Catalog, WorkerRow, WorkerStatus, now_micros};
+use fg_store::sql::SqlEngine;
+use fg_store::tables::{DIFF_ROWS, Diff, Tables};
 use fg_store::{CredentialSource, Credentials, Store, StoreOptions};
-use fg_tables::{DIFF_ROWS, Diff, Tables};
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -520,7 +520,7 @@ struct Siblings {
     org: String,
 }
 
-impl fg_sql::Projects for Siblings {
+impl fg_store::sql::Projects for Siblings {
     fn engine<'a>(
         &'a self,
         project: &'a str,
@@ -842,7 +842,13 @@ impl NodeHost {
             }
             let old = pn.tables.at(&table, seen).await?;
             let new = pn.tables.at(&table, latest).await?;
-            match fg_tables::diff_versions(&old, &new, fg_cache::hash_row_values, DIFF_ROWS).await?
+            match fg_store::tables::diff_versions(
+                &old,
+                &new,
+                fg_store::cache::hash_row_values,
+                DIFF_ROWS,
+            )
+            .await?
             {
                 Diff::Rows(d) => pn.tables.record_edit(&table, latest, d.changed, d.deleted),
                 Diff::TooLarge => pn.tables.record_reset(&table, latest),
@@ -994,7 +1000,7 @@ impl NodeHost {
         }));
         sql.serve_projects(Arc::new(Siblings {
             node: Arc::downgrade(self),
-            org: fg_auth::org_of(name).to_string(),
+            org: fg_store::auth::org_of(name).to_string(),
         }));
         let log = NodeLog::start(
             name.to_string(),
@@ -1783,8 +1789,8 @@ impl NodeHost {
             if !reported {
                 let reason = format!(
                     "memory: needs {}, {} free on {}",
-                    fg_system::gigabytes(bytes),
-                    fg_system::gigabytes(free),
+                    fg_store::system::gigabytes(bytes),
+                    fg_store::system::gigabytes(free),
                     self.opts.host
                 );
                 self.report_worker(proc, "", WorkerStatus::Waiting, Some(reason))
@@ -1795,8 +1801,8 @@ impl NodeHost {
                 format!(
                     "worker process {} waits for memory: needs {}, {} free on {}",
                     proc.id,
-                    fg_system::gigabytes(bytes),
-                    fg_system::gigabytes(free),
+                    fg_store::system::gigabytes(bytes),
+                    fg_store::system::gigabytes(free),
                     self.opts.host
                 )
             });
@@ -2547,7 +2553,7 @@ impl NodeHost {
                         .lock()
                         .unwrap()
                         .get(job)
-                        .is_some_and(|j| fg_auth::org_of(&j.project) == serves),
+                        .is_some_and(|j| fg_store::auth::org_of(&j.project) == serves),
                     _ => true,
                 };
                 if let Message::Batch { job, .. } = &frame.message {
@@ -2600,7 +2606,7 @@ impl NodeHost {
         if let Message::Hello { role, project, .. } = hello
             && role == "worker"
             && serves != "*"
-            && fg_auth::org_of(&self.project_key(project)?) != serves
+            && fg_store::auth::org_of(&self.project_key(project)?) != serves
         {
             return Err(Error::PermissionDenied(format!(
                 "the worker's token does not serve project {project}"
@@ -2635,7 +2641,7 @@ impl NodeHost {
             .await;
         let pn = match checked {
             Ok(v) => {
-                let scope: fg_system::Scope =
+                let scope: fg_store::system::Scope =
                     serde_json::from_value(v["scope"].clone()).unwrap_or_default();
                 let project = v["project"].as_str().unwrap_or_default().to_string();
                 let store = v["store"].as_str().unwrap_or_default().to_string();
@@ -2734,7 +2740,7 @@ impl NodeHost {
             .unwrap()
             .get(job)
             .cloned()
-            .filter(|j| serves == "*" || fg_auth::org_of(&j.project) == serves)
+            .filter(|j| serves == "*" || fg_store::auth::org_of(&j.project) == serves)
             .ok_or_else(|| Error::NotFound(format!("job {job} is not running here")))?;
         let inbox = j
             .inbox
@@ -2770,7 +2776,7 @@ impl NodeHost {
             .lock()
             .await
             .iter()
-            .filter(|(name, _)| serves == "*" || fg_auth::org_of(name) == serves)
+            .filter(|(name, _)| serves == "*" || fg_store::auth::org_of(name) == serves)
             .map(|(_, p)| p.clone())
             .collect();
         let path = projects
@@ -2973,15 +2979,15 @@ async fn client_sql(
     pn: &ProjectNode,
     seq: u64,
     args: &Value,
-    scope: fg_system::Scope,
+    scope: fg_store::system::Scope,
     window: &tokio::sync::Semaphore,
 ) -> Result<()> {
     let query = args["query"]
         .as_str()
         .ok_or_else(|| Error::Protocol("sql needs a query".into()))?;
-    let params = fg_sql::Params::from_json(args["params"].as_str())?;
+    let params = fg_store::sql::Params::from_json(args["params"].as_str())?;
     pn.tables.load_placement(&pn.catalog).await?;
-    let snap = fg_sql::Snapshot {
+    let snap = fg_store::sql::Snapshot {
         scope,
         ..pn.sql.client_snapshot(args["recipes"].as_str()).await?
     };
@@ -3084,13 +3090,13 @@ async fn client_request(
                             .ok_or_else(|| Error::Protocol(format!("{method} needs a body")))
                     };
                     let req = match method.as_str() {
-                        "sync_literal" => fg_tables::EditRequest::Literal {
+                        "sync_literal" => fg_store::tables::EditRequest::Literal {
                             rows: body()?,
                             hash: args["hash"].as_str().unwrap_or_default().to_string(),
                         },
-                        "append" => fg_tables::EditRequest::Append(body()?),
-                        "update" => fg_tables::EditRequest::Update(body()?),
-                        _ => fg_tables::EditRequest::Delete(
+                        "append" => fg_store::tables::EditRequest::Append(body()?),
+                        "update" => fg_store::tables::EditRequest::Update(body()?),
+                        _ => fg_store::tables::EditRequest::Delete(
                             args["row_id"].as_str().unwrap_or_default().to_string(),
                         ),
                     };
@@ -3118,7 +3124,7 @@ struct RemoteEdits<'a> {
     project: &'a str,
 }
 
-impl fg_tables::EditCommitter for RemoteEdits<'_> {
+impl fg_store::tables::EditCommitter for RemoteEdits<'_> {
     fn reserve<'a>(&'a self, table: &'a str, n: u64) -> BoxFuture<'a, Result<u64>> {
         Box::pin(async move {
             let args = json!({"project": self.project, "table": table, "n": n});
@@ -3128,14 +3134,17 @@ impl fg_tables::EditCommitter for RemoteEdits<'_> {
         })
     }
 
-    fn commit(&self, edit: fg_tables::Edit) -> BoxFuture<'_, Result<fg_tables::Committed>> {
+    fn commit(
+        &self,
+        edit: fg_store::tables::Edit,
+    ) -> BoxFuture<'_, Result<fg_store::tables::Committed>> {
         Box::pin(async move {
             let (wire, body) = edit.into_wire();
             let args = json!({"project": self.project, "edit": wire});
             let v = self.coord.call_once("edit_commit", args, body).await?;
             Ok(match v["stale"].as_bool() {
-                Some(true) => fg_tables::Committed::Stale,
-                _ => fg_tables::Committed::Version(v["version"].as_u64()),
+                Some(true) => fg_store::tables::Committed::Stale,
+                _ => fg_store::tables::Committed::Version(v["version"].as_u64()),
             })
         })
     }
@@ -3373,7 +3382,7 @@ impl CoordFleet {
     async fn ask<T: serde::de::DeserializeOwned>(
         &self,
         table: &str,
-        scope: fg_system::Scope,
+        scope: fg_store::system::Scope,
     ) -> Result<T> {
         let v = self
             .coord
@@ -3386,20 +3395,23 @@ impl CoordFleet {
     }
 }
 
-impl fg_system::Fleet for CoordFleet {
+impl fg_store::system::Fleet for CoordFleet {
     fn projects(
         &self,
-        scope: fg_system::Scope,
-    ) -> BoxFuture<'_, Result<Vec<fg_system::ProjectRow>>> {
+        scope: fg_store::system::Scope,
+    ) -> BoxFuture<'_, Result<Vec<fg_store::system::ProjectRow>>> {
         Box::pin(self.ask("projects", scope))
     }
 
-    fn nodes(&self, scope: fg_system::Scope) -> BoxFuture<'_, Result<Vec<fg_system::NodeRow>>> {
+    fn nodes(
+        &self,
+        scope: fg_store::system::Scope,
+    ) -> BoxFuture<'_, Result<Vec<fg_store::system::NodeRow>>> {
         Box::pin(self.ask("nodes", scope))
     }
 
-    fn running(&self) -> BoxFuture<'_, Result<fg_system::Running>> {
-        Box::pin(self.ask("running", fg_system::Scope::Org))
+    fn running(&self) -> BoxFuture<'_, Result<fg_store::system::Running>> {
+        Box::pin(self.ask("running", fg_store::system::Scope::Org))
     }
 }
 

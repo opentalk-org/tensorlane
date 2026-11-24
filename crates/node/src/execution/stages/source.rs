@@ -9,7 +9,7 @@ use arrow_ipc::writer::StreamWriter;
 use fg_core::{Error, Hasher, Key, Result, new_call_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{CallRecord, CallStatus, NodeKind, NodeSpec, OpSpec, Progress};
-use fg_system::CallEvent;
+use fg_store::system::CallEvent;
 use futures::StreamExt;
 
 use std::time::Instant;
@@ -31,7 +31,7 @@ pub struct SourceStage {
     table: String,
     scope: Option<Scope>,
     /// `fg.calls.args`, set when the stage starts.
-    call_args: Arc<fg_system::CallArgs>,
+    call_args: Arc<fg_store::system::CallArgs>,
 }
 
 /// The call key of a source call: the record holding its `.result`.
@@ -324,7 +324,7 @@ impl SourceStage {
 
 fn drop_key(b: RecordBatch) -> Result<RecordBatch> {
     let keep: Vec<usize> = (0..b.num_columns())
-        .filter(|i| b.schema().field(*i).name() != fg_tables::KEY_COLUMN)
+        .filter(|i| b.schema().field(*i).name() != fg_store::tables::KEY_COLUMN)
         .collect();
     b.project(&keep).map_err(Error::storage)
 }

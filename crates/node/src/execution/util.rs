@@ -36,7 +36,7 @@ pub fn positions(batch: &RecordBatch) -> Vec<Vec<u64>> {
     };
     let l = c.as_list::<i32>();
     (0..l.len())
-        .map(|i| fg_tables::pos_values(l.value(i).as_ref()))
+        .map(|i| fg_store::tables::pos_values(l.value(i).as_ref()))
         .collect()
 }
 
@@ -155,7 +155,7 @@ fn consecutive(idx: &[u32]) -> Option<usize> {
 }
 
 /// `a` at `dt`, a type from [`common_type`] (NULL arrays become typed nulls): struct fields
-/// by name, missing fields NULL (the unification rule, `fg_tables::unify`).
+/// by name, missing fields NULL (the unification rule, `fg_store::tables::unify`).
 pub fn cast_to(a: &ArrayRef, dt: &DataType) -> Result<ArrayRef> {
     if a.data_type() == dt {
         return Ok(a.clone());
@@ -169,14 +169,14 @@ pub fn cast_to(a: &ArrayRef, dt: &DataType) -> Result<ArrayRef> {
             a.data_type()
         ))
     };
-    if fg_tables::unify(a.data_type(), dt).as_ref() == Some(dt) {
-        return fg_tables::cast_unified(a, dt).map_err(|e| fail(format!(": {e}")));
+    if fg_store::tables::unify(a.data_type(), dt).as_ref() == Some(dt) {
+        return fg_store::tables::cast_unified(a, dt).map_err(|e| fail(format!(": {e}")));
     }
-    fg_tables::adopt(a, dt).ok_or_else(|| fail(String::new()))
+    fg_store::tables::adopt(a, dt).ok_or_else(|| fail(String::new()))
 }
 
-/// The column type for pieces of one column: their types unified (`fg_tables::unify`), or
-/// where only NULL parts conflict, the type those parts adopt (`fg_tables::widened`).
+/// The column type for pieces of one column: their types unified (`fg_store::tables::unify`), or
+/// where only NULL parts conflict, the type those parts adopt (`fg_store::tables::widened`).
 pub fn common_type(pieces: &[&ArrayRef]) -> DataType {
     let mut typed = pieces
         .iter()
@@ -190,7 +190,7 @@ pub fn common_type(pieces: &[&ArrayRef]) -> DataType {
             .unwrap_or(DataType::Null);
     };
     typed.fold(first.clone(), |t, d| {
-        fg_tables::unify(&t, d).unwrap_or_else(|| fg_tables::widened(&t, d))
+        fg_store::tables::unify(&t, d).unwrap_or_else(|| fg_store::tables::widened(&t, d))
     })
 }
 

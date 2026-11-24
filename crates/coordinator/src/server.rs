@@ -8,8 +8,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arrow_array::RecordBatch;
-use fg_auth::{Access, Grant, Policy, Registry, policy_rejects};
-use fg_catalog::{WorkerRow, now_micros};
 use fg_core::{Error, PartitionRange, Result, parse_memory};
 use fg_protocol::transport::tls::{Authority, ClientAuth, cert_der, local_names, server_config};
 use fg_protocol::transport::{Address, Incoming, Listener, Peer, Remote};
@@ -17,6 +15,8 @@ use fg_protocol::{
     CallRecord, CommitRecord, ControlPlane, DEFAULT_WORKER, Frame, JobPlan, Message, Placement,
     Progress, Resources, RunRequest, WorkerSpec, worker_specs,
 };
+use fg_store::auth::{Access, Grant, Policy, Registry, policy_rejects};
+use fg_store::catalog::{WorkerRow, now_micros};
 use fg_store::{CredentialSource, Credentials, StoreOptions};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -274,7 +274,7 @@ impl CredentialSource for AssumedRole {
     fn fetch(&self) -> BoxFuture<'_, Result<StoreOptions>> {
         Box::pin(async move {
             Ok(
-                fg_auth::assume_role(&self.role, &self.session, session_length())
+                fg_store::auth::assume_role(&self.role, &self.session, session_length())
                     .await?
                     .options,
             )
@@ -579,7 +579,7 @@ struct Ticket {
     /// The data port of the node it is for: a relayed connection goes only there.
     node: String,
     /// What the client's queries of `fg.projects` and `fg.nodes` see.
-    scope: fg_system::Scope,
+    scope: fg_store::system::Scope,
     until: std::time::Instant,
 }
 
@@ -722,8 +722,8 @@ fn free_capacity(n: &Candidate<'_>, specs: &[WorkerSpec], placed: &[Placement]) 
 /// A job failure no node runtime recorded (one that came before its steps ran): its row
 /// in `fg.errors`.
 async fn record_failure(host: &ProjectHost, job: &str, error_type: &str, message: &str) {
-    let system = fg_system::SystemWriter::new(host.tables.clone(), None);
-    system.error(fg_system::ErrorEvent {
+    let system = fg_store::system::SystemWriter::new(host.tables.clone(), None);
+    system.error(fg_store::system::ErrorEvent {
         job: job.to_string(),
         op: String::new(),
         call: None,
@@ -732,7 +732,7 @@ async fn record_failure(host: &ProjectHost, job: &str, error_type: &str, message
         error_type: error_type.to_string(),
         message: message.to_string(),
         traceback: String::new(),
-        time: fg_catalog::now_micros(),
+        time: fg_store::catalog::now_micros(),
     });
     if let Err(e) = system.settle().await {
         tracing::warn!(%job, "recording the failure of a job: {e}");
@@ -773,12 +773,12 @@ struct Siblings {
     org: String,
 }
 
-impl fg_sql::Projects for Siblings {
+impl fg_store::sql::Projects for Siblings {
     fn engine<'a>(
         &'a self,
         project: &'a str,
         table: &'a str,
-    ) -> BoxFuture<'a, Result<Arc<fg_sql::SqlEngine>>> {
+    ) -> BoxFuture<'a, Result<Arc<fg_store::sql::SqlEngine>>> {
         Box::pin(async move {
             let server = self.server.upgrade().ok_or(Error::Cancelled)?;
             let project = match project.contains('.') {
@@ -903,9 +903,12 @@ impl Server {
     /// The project `name` (`org.project`); its store is `<store root>/<org>/<project>`, or
     /// `<bucket>/<project>` when its organization has a client-owned store.
     async fn project_in(&self, name: &str, client_store: Option<&str>) -> Result<Arc<ProjectHost>> {
-        let (org, project) = (fg_auth::org_of(name), fg_auth::project_name(name));
-        fg_auth::check_name("organization", org)?;
-        fg_auth::check_name("project", project)?;
+        let (org, project) = (
+            fg_store::auth::org_of(name),
+            fg_store::auth::project_name(name),
+        );
+        fg_store::auth::check_name("organization", org)?;
+        fg_store::auth::check_name("project", project)?;
         if let Some(uri) = client_store {
             self.registry.set_store_uri(org, uri)?;
         }
@@ -1116,7 +1119,7 @@ impl Server {
             .get(ticket)
             // The client names its project as it named it; the ticket holds its key.
             .filter(|t| {
-                fg_auth::project_name(&t.project) == fg_auth::project_name(project)
+                fg_store::auth::project_name(&t.project) == fg_store::auth::project_name(project)
                     && t.until > std::time::Instant::now()
             })
             .map(|t| t.node.clone());
@@ -1135,8 +1138,8 @@ impl Server {
     }
 
     /// A one-time ticket for a client of `project` to the node runtime at `node`.
-    fn ticket(&self, project: &str, node: &str, scope: fg_system::Scope) -> Result<String> {
-        let ticket = fg_auth::random_hex(24)?;
+    fn ticket(&self, project: &str, node: &str, scope: fg_store::system::Scope) -> Result<String> {
+        let ticket = fg_store::auth::random_hex(24)?;
         self.tickets.lock().unwrap().insert(
             ticket.clone(),
             Ticket {
@@ -2527,12 +2530,12 @@ impl Server {
             }
             "edit_commit" => {
                 let host = self.project(project()?).await?;
-                let edit = fg_tables::Edit::from_wire(&args["edit"], body)?;
+                let edit = fg_store::tables::Edit::from_wire(&args["edit"], body)?;
                 let (project, table) = (project()?, edit.table.clone());
                 let announce = async |v| self.edited(project, &host, &table, v).await;
                 Ok(match host.commit_edit(edit, announce).await? {
-                    fg_tables::Committed::Version(v) => json!({"version": v}),
-                    fg_tables::Committed::Stale => json!({"stale": true}),
+                    fg_store::tables::Committed::Version(v) => json!({"version": v}),
+                    fg_store::tables::Committed::Stale => json!({"stale": true}),
                 })
             }
             "ready" => {
@@ -2576,18 +2579,18 @@ impl Server {
                         },
                         |job, table| match self.jobs.lock().unwrap().get(job) {
                             Some(j) if !j.redone && j.plan.new_tables.contains(table) => {
-                                fg_partitions::Rows::New
+                                fg_store::partitions::Rows::New
                             }
-                            _ => fg_partitions::Rows::MayExist,
+                            _ => fg_store::partitions::Rows::MayExist,
                         },
                     )
                     .await?;
                 let entries: Vec<Value> = results
                     .into_iter()
                     .map(|r| match r {
-                        fg_partitions::Built::Applied(v) => json!({"version": v}),
-                        fg_partitions::Built::Refused(e) => json!({"error": e}),
-                        fg_partitions::Built::Stale(e) => json!({"stale": e}),
+                        fg_store::partitions::Built::Applied(v) => json!({"version": v}),
+                        fg_store::partitions::Built::Refused(e) => json!({"error": e}),
+                        fg_store::partitions::Built::Stale(e) => json!({"stale": e}),
                     })
                     .collect();
                 Ok(json!({"entries": entries}))
@@ -2747,7 +2750,7 @@ impl Server {
                 // Where a project keeps its store and catalog: SQL on the node reads
                 // `project.table` there for a project of organization `for`.
                 let (project, reader) = (arg_str(args, "project")?, arg_str(args, "for")?);
-                if fg_auth::org_of(project) != reader && access.check(project).is_err() {
+                if fg_store::auth::org_of(project) != reader && access.check(project).is_err() {
                     return Err(Error::PermissionDenied(format!(
                         "reading {project}.{} of another organization needs a node runtime that serves both: an operator node (fg token create --node --hosts H)",
                         arg_str(args, "table")?
@@ -2973,7 +2976,7 @@ impl Server {
             "share" => {
                 let (table, to) = (arg_str(&args, "table")?, arg_str(&args, "to")?);
                 if to != "public" {
-                    fg_auth::check_name("organization", to)?;
+                    fg_store::auth::check_name("organization", to)?;
                 }
                 if host.catalog.table(table).await?.is_none()
                     && host.catalog.view(table).await?.is_none()
@@ -3026,7 +3029,7 @@ impl Server {
             "table_uri" => json!(host.table_uri(arg_str(&args, "table")?)),
             "store_uri" => json!(host.store.uri()),
             "gc" => {
-                let retention = fg_cache::retention(args["retention"].as_str())?;
+                let retention = fg_store::cache::retention(args["retention"].as_str())?;
                 host.collect_now(retention, args["target"].as_str())
                     .await?
                     .to_json()
@@ -3058,7 +3061,7 @@ impl Server {
         }
     }
 
-    /// A client's query that reads only catalog-backed system tables (`fg_sql::table_data`
+    /// A client's query that reads only catalog-backed system tables (`fg_store::sql::table_data`
     /// is empty): answered from the catalog here, so it needs no node runtime. Its rows are
     /// the catalog's records, in one batch. Every other query runs on a node (`data_node`).
     async fn catalog_sql(
@@ -3066,9 +3069,9 @@ impl Server {
         project: &str,
         args: &Value,
     ) -> Result<(Value, Option<RecordBatch>)> {
-        let params = fg_sql::Params::from_json(args["params"].as_str())?;
-        let query = fg_sql::bind(arg_str(args, "query")?, &params)?;
-        let data = fg_sql::table_data(&query)?;
+        let params = fg_store::sql::Params::from_json(args["params"].as_str())?;
+        let query = fg_store::sql::bind(arg_str(args, "query")?, &params)?;
+        let data = fg_store::sql::table_data(&query)?;
         if !data.is_empty() {
             return Err(Error::Planning(format!(
                 "the coordinator answers queries of fg.jobs, fg.ops, fg.recipes, fg.tables and fg.workers only; {} run on a node runtime (`data_node`)",
@@ -3078,7 +3081,11 @@ impl Server {
         let host = self.project(project).await?;
         let stream = host
             .sql
-            .query(&query, &fg_sql::Params::None, &fg_sql::Snapshot::default())
+            .query(
+                &query,
+                &fg_store::sql::Params::None,
+                &fg_store::sql::Snapshot::default(),
+            )
             .await?;
         let schema = stream.schema();
         let batches: Vec<RecordBatch> = futures::TryStreamExt::try_collect(stream)
@@ -3149,8 +3156,8 @@ impl Server {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         };
         let scope = match access.sees_cluster() {
-            true => fg_system::Scope::Cluster,
-            false => fg_system::Scope::Org,
+            true => fg_store::system::Scope::Cluster,
+            false => fg_store::system::Scope::Org,
         };
         // A client that sees the cluster gets its fleet rows only through a node serving
         // every organization.
@@ -3160,7 +3167,7 @@ impl Server {
             .cloned()
             .collect();
         let nodes = match scope {
-            fg_system::Scope::Cluster if !operators.is_empty() => operators,
+            fg_store::system::Scope::Cluster if !operators.is_empty() => operators,
             _ => nodes,
         };
         let n = &nodes[self.next_data_node.fetch_add(1, Ordering::Relaxed) as usize % nodes.len()];
@@ -3174,7 +3181,7 @@ impl Server {
         host: &Arc<ProjectHost>,
         mut req: RunRequest,
     ) -> Result<String> {
-        fg_sql::resolve_writers(&host.catalog, &mut req.graph).await?;
+        fg_store::sql::resolve_writers(&host.catalog, &mut req.graph).await?;
         // Workers must fit the cluster before anything is recorded.
         let probe = JobPlan {
             job_id: String::new(),

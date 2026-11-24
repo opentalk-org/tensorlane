@@ -659,7 +659,7 @@ One rule decides what a listed streaming call does:
 - **Waits for complete inputs:** `GROUP BY`, `DISTINCT`, aggregates, window functions,
   `ORDER BY`, `LIMIT`, subqueries over a live input, outer joins (`LEFT`, `RIGHT`, `FULL`,
   anti) of two live inputs, other joins of two live inputs, and joins of more than two
-  (`features/sql/src/classify.rs`). This is rule 5: correct either way, only the start time
+  (`crates/store/src/sql/classify.rs`). This is rule 5: correct either way, only the start time
   differs. For per-key logic that must stream, use a streaming function with `by=`, and
   have it yield whole rows instead of joining its output back.
   The node runtime writes a set-based result batch by batch to local disk, then commits it
@@ -1343,7 +1343,7 @@ changes only how v1 is laid out across machines, never what a user sees.
 - **`by=` routing.** Keys hash to 4096 fixed buckets: bucket = `u64_le(h[0..8]) mod 4096`,
   where `h = BLAKE3.keyed_hash(BLAKE3("fg-cell" ‖ 32 zero bytes), v)` and `v` is the key's
   encoding: a string is `"s" ‖ u64_le(len) ‖ its UTF-8 bytes`, an integer `"i" ‖ i128_le`,
-  a null `"n"` (other types: `fg_cache::cell_keys`). Each bucket is one call with its own
+  a null `"n"` (other types: `fg_store::cache::cell_keys`). Each bucket is one call with its own
   state, and bucket `b` runs on process `b mod count`. A bucket whose process dies moves to
   another process with its state from its last yield. Changing `count` is placement
   (section 4): it moves buckets and recomputes nothing. A single hot key is still one

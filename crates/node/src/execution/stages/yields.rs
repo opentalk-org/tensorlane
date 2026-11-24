@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use arrow::array::RecordBatch;
 use fg_core::{Error, Key, Result, SOURCE_COLUMN};
-use fg_tables::{KEY_COLUMN, SystemColumns, key_array, with_system_columns};
+use fg_store::tables::{KEY_COLUMN, SystemColumns, key_array, with_system_columns};
 
 use crate::execution::runtime::Ctx;
 use crate::execution::util::{quote, set_column, str_array, strings, u32s};
@@ -58,7 +58,12 @@ impl Scope {
                 let pos = crate::execution::util::positions(&rows)
                     .into_iter()
                     .map(|p| std::iter::once(self.rank).chain(p).collect::<Vec<u64>>());
-                set_column(&rows, "_pos", fg_tables::pos_array(pos), Default::default())?
+                set_column(
+                    &rows,
+                    "_pos",
+                    fg_store::tables::pos_array(pos),
+                    Default::default(),
+                )?
             }
             None => rows,
         };
@@ -163,7 +168,7 @@ pub(crate) async fn ensure_declared(
     if ctx.tables.latest(table).await?.is_some() {
         return Ok(());
     }
-    let schema = fg_tables::declared_schema(&op.name, hex)?;
+    let schema = fg_store::tables::declared_schema(&op.name, hex)?;
     ctx.tables
         .create_empty(table, std::sync::Arc::new(schema))
         .await

@@ -2,8 +2,8 @@
 //! `<state dir>/version`. Work goes only to node runtimes on it; a node on another one asks
 //! here (`update`) whether to update, which it may once it holds no work.
 
-use fg_auth::Access;
 use fg_core::{Error, Result};
+use fg_store::auth::Access;
 use serde_json::{Value, json};
 
 use super::{NodeEntry, Server, arg_str};

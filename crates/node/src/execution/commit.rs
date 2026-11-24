@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 
 use crate::execution::runtime::Ctx;
 
-pub use fg_partitions::Write;
+pub use fg_store::partitions::Write;
 
 /// Where a node runtime's commits go on a cluster: its per-machine commit log, from which
 /// the coordinator builds the Lance versions (design §7). One per job (or partition lease).
@@ -348,11 +348,11 @@ async fn apply(
     // A commit is durable only after every blob it references is in the store (§7).
     let batches: Vec<&RecordBatch> = writes.iter().filter_map(Write::batch).collect();
     ctx.tables.settle_blobs(table, &batches).await?;
-    let applied = fg_partitions::apply(
+    let applied = fg_store::partitions::apply(
         &ctx.tables,
         table,
         writes,
-        fg_partitions::Rows::MayExist,
+        fg_store::partitions::Rows::MayExist,
         None,
     )
     .await?;

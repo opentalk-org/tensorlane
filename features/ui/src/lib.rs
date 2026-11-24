@@ -9,12 +9,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
-use fg_catalog::Catalog;
 use fg_core::{Error, Result};
 use fg_protocol::transport::{Address, Peer};
 use fg_protocol::{Frame, Message, Progress};
-use fg_sql::{Params, Snapshot, SqlEngine};
-use fg_tables::Tables;
+use fg_store::catalog::Catalog;
+use fg_store::sql::{Params, Snapshot, SqlEngine};
+use fg_store::tables::Tables;
 use futures::TryStreamExt;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};

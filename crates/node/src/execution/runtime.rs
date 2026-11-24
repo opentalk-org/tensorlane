@@ -8,9 +8,9 @@ use arrow::array::RecordBatch;
 use fg_core::{Config, Error, Result};
 use fg_graph::{GraphIndex, InputKind};
 use fg_protocol::{ControlPlane, JobPlan, NodeKind, NodeSpec, Shape, TableSource};
-use fg_sql::SqlEngine;
-use fg_system::SystemWriter;
-use fg_tables::Tables;
+use fg_store::sql::SqlEngine;
+use fg_store::system::SystemWriter;
+use fg_store::tables::Tables;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
@@ -53,8 +53,8 @@ pub struct Ctx {
     calls_done: Mutex<HashMap<String, watch::Sender<Option<bool>>>>,
     /// Per loop (index in `plan.loops`): set when its returning calls have returned.
     loops_done: Vec<watch::Sender<bool>>,
-    /// Each op's cache as the job first probed it (features/cache `OpCache`).
-    op_caches: Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Arc<fg_cache::OpCache>>>>>,
+    /// Each op's cache as the job first probed it (crates/store/src/cache `OpCache`).
+    op_caches: Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Arc<fg_store::cache::OpCache>>>>>,
     /// Live stream inputs of 1→1 ops inside a loop, by node (their table stage reads them).
     loop_logs: Mutex<HashMap<String, LiveLogs>>,
 }
@@ -161,7 +161,7 @@ impl Ctx {
     }
 
     /// The op's cache entries to probe, opened on first use.
-    pub async fn op_cache(&self, op: &str) -> Result<Arc<fg_cache::OpCache>> {
+    pub async fn op_cache(&self, op: &str) -> Result<Arc<fg_store::cache::OpCache>> {
         let cell = self
             .op_caches
             .lock()
@@ -171,7 +171,7 @@ impl Ctx {
             .clone();
         let open = || async {
             Ok::<_, fg_core::Error>(Arc::new(
-                fg_cache::OpCache::open(&self.tables, op, &self.job_id).await?,
+                fg_store::cache::OpCache::open(&self.tables, op, &self.job_id).await?,
             ))
         };
         Ok(cell.get_or_try_init(open).await?.clone())
@@ -335,7 +335,7 @@ struct SystemLog {
     pending: Mutex<Vec<tokio::sync::oneshot::Receiver<Result<Option<u64>>>>>,
 }
 
-impl fg_system::SystemSink for SystemLog {
+impl fg_store::system::SystemSink for SystemLog {
     fn write<'a>(
         &'a self,
         table: &'a str,
@@ -469,7 +469,7 @@ impl NodeRuntime {
                 Arc::new(SystemLog {
                     log,
                     pending: Mutex::default(),
-                }) as Arc<dyn fg_system::SystemSink>
+                }) as Arc<dyn fg_store::system::SystemSink>
             }),
         )
     }
@@ -483,7 +483,7 @@ impl NodeRuntime {
         };
         if !matches!(f.error, Error::Cancelled) {
             let system = self.system_writer();
-            system.error(fg_system::ErrorEvent {
+            system.error(fg_store::system::ErrorEvent {
                 job,
                 op: f.op,
                 call: None,
@@ -968,7 +968,7 @@ impl NodeRuntime {
             .chain(hits.iter().map(|k| (*k, true)))
         {
             let now = crate::execution::stages::fg_catalog_now();
-            ctx.system.call(fg_system::CallEvent {
+            ctx.system.call(fg_store::system::CallEvent {
                 id: fg_core::new_call_id(),
                 job: ctx.job_id.clone(),
                 op: "loop".into(),
