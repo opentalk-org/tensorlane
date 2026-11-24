@@ -745,6 +745,8 @@ impl Server {
             cache_versions: Default::default(),
             heads: Default::default(),
             sizes: Default::default(),
+            manifests: Default::default(),
+            coverage: Default::default(),
             partitions: 1024,
             new_tables: Default::default(),
             split: None,

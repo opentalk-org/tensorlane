@@ -497,6 +497,14 @@ pub struct JobPlan {
     /// and `cache_versions` the coordinator committed: a node opens them with no HEAD.
     #[serde(default)]
     pub sizes: BTreeMap<String, (u64, u64)>,
+    /// Table → (version, its manifest, protobuf-encoded) for small manifests of `heads` the
+    /// coordinator holds: a node opens the table there with no request.
+    #[serde(default)]
+    pub manifests: BTreeMap<String, (u64, Vec<u8>)>,
+    /// Table → its coverage rows when the job was planned: (consumer, fragment, base,
+    /// digest). A node reading the table at its planned head checks them, with no query.
+    #[serde(default)]
+    pub coverage: BTreeMap<String, Vec<(String, u64, String, String)>>,
     /// The project's partition count when the job was planned (design §7).
     pub partitions: u32,
     /// Tables of the graph with no version when the job was planned: nothing of an earlier

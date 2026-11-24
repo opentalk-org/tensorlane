@@ -123,6 +123,8 @@ pub struct Tables {
     opened: Mutex<HashMap<String, (Dataset, String)>>,
     /// The newest version of each table this process's commit logs built (`for_writes`).
     built: Mutex<HashMap<String, u64>>,
+    /// Manifests a job's plan carried (`know_manifest_bytes`): table → (version, bytes).
+    planned: Mutex<HashMap<String, (u64, Vec<u8>)>>,
     /// The `index=` columns of each table a job of this process defined (`set_index`).
     pub(crate) index_columns: Mutex<HashMap<String, Vec<String>>>,
     /// Per table: commits of rows since its last compaction, and whether one runs.
@@ -151,6 +153,7 @@ impl Tables {
             changes: Default::default(),
             opened: Mutex::default(),
             built: Mutex::default(),
+            planned: Mutex::default(),
             index_columns: Mutex::default(),
             compactions: Mutex::default(),
             sizes: Mutex::default(),

@@ -638,7 +638,14 @@ impl TableStage {
                 let mine = |f: &u64| by_fragment.is_none_or(|r| r.contains_fragment(*f));
                 let fresh = match &ds {
                     Some(ds) if coverable => {
-                        let rows = ctx.sql.catalog().coverage(&this.table).await?;
+                        // Read at the planned head: the plan's coverage rows, with no query.
+                        let rows = match ctx.plan.coverage.get(&this.table) {
+                            Some(rows) if planned.is_some() && version == planned => rows
+                                .iter()
+                                .map(|(c, f, b, d)| ((c.clone(), *f), (b.clone(), d.clone())))
+                                .collect(),
+                            _ => ctx.sql.catalog().coverage(&this.table).await?,
+                        };
                         let own = consumers.as_deref().unwrap_or_default();
                         let mut union: std::collections::BTreeMap<u64, _> =
                             fg_store::coverage::uncovered(ds, own, &rows)

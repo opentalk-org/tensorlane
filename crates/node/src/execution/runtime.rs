@@ -595,6 +595,10 @@ impl NodeRuntime {
         for (name, (version, size)) in &plan.sizes {
             self.tables.know_manifest(name, *version, *size);
         }
+        for (name, (version, bytes)) in &plan.manifests {
+            self.tables
+                .know_manifest_bytes(name, *version, bytes.clone());
+        }
         let index = GraphIndex::new(&plan.graph)?;
         let wiring = Wiring::new(&index, &plan)?;
         let mut settled = HashMap::new();

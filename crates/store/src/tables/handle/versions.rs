@@ -45,6 +45,32 @@ impl Tables {
         }
     }
 
+    /// The manifest of version `version` of `name`, protobuf-encoded, when this process
+    /// holds it and it is small (the coordinator, for a job's plan).
+    pub fn held_manifest(&self, name: &str, version: u64) -> Option<Vec<u8>> {
+        use prost::Message;
+        const MAX: usize = 256 << 10;
+        let ds = self
+            .opened
+            .lock()
+            .unwrap()
+            .get(name)
+            .map(|(ds, _)| ds.clone())?;
+        if ds.version().version != version {
+            return None;
+        }
+        let bytes = lance_table::format::pb::Manifest::from(ds.manifest()).encode_to_vec();
+        (bytes.len() <= MAX).then_some(bytes)
+    }
+
+    /// A job's plan carried the manifest of version `version` of `name` (`held_manifest`).
+    pub fn know_manifest_bytes(&self, name: &str, version: u64, bytes: Vec<u8>) {
+        self.planned
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), (version, bytes));
+    }
+
     /// The version of `table` to prepare writes on: the newest this process opened, when no
     /// version it saw built since is newer, else the latest. An older one than the latest is
     /// safe: a write it makes stale is refused and prepared again (`forget_held`).
@@ -169,7 +195,14 @@ impl Tables {
             .unwrap()
             .get(table)
             .map(|(ds, _)| ds.clone());
-        if let Some(ds) = held {
+        let planned = self
+            .planned
+            .lock()
+            .unwrap()
+            .get(table)
+            .filter(|(v, _)| *v == version)
+            .map(|(_, b)| b.clone());
+        if let Some(ds) = held.filter(|_| planned.is_none()) {
             if ds.version().version == version {
                 return Ok(ds);
             }
@@ -177,13 +210,16 @@ impl Tables {
             self.committed(table, &ds);
             return Ok(ds);
         }
-        // Opened at the version: no listing of the latest.
+        // Opened at the version: no listing of the latest; from the plan's manifest, no read.
         let placed = self.store_of(table)?;
         let store = placed.as_deref().unwrap_or(&self.store);
         let mut open = lance::dataset::builder::DatasetBuilder::from_uri(self.uri(table))
             .with_session(store.lance().session())
             .with_store_params(store.object_params().await?)
             .with_version(version);
+        if let Some(bytes) = planned {
+            open = open.with_serialized_manifest(&bytes).map_err(gone)?;
+        }
         if let Some(h) = store.lance().commit_handler() {
             open = open.with_commit_handler(h);
         }

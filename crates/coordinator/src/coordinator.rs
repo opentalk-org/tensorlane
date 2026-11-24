@@ -51,7 +51,13 @@ struct Running {
     /// Tables the job may write, with the version planning read: tagged once at its end,
     /// at their final version if it wrote them, else at this one.
     deferred_tags: Vec<(String, u64)>,
+    /// Per table the job committed: the version its job tag is being written at, started
+    /// when the commit was recorded (`committed`), so the job's end rarely waits for one.
+    early_tags: Mutex<HashMap<String, (u64, Tagging)>>,
 }
+
+/// A job tag being written.
+type Tagging = tokio::task::JoinHandle<Result<()>>;
 
 /// The coordinator of one project: plans jobs and keeps their records. It holds no row
 /// data and no per-row state.
@@ -262,6 +268,7 @@ impl Coordinator {
                 saved: tokio::sync::Mutex::new(Some(progress)),
                 tagging: Mutex::new(None),
                 deferred_tags: Vec::new(),
+                early_tags: Mutex::default(),
             }),
         );
         Ok(())
@@ -1055,6 +1062,7 @@ impl Coordinator {
                 saved: tokio::sync::Mutex::new(Some(BTreeMap::new())),
                 tagging: Mutex::new(Some(tagging)),
                 deferred_tags,
+                early_tags: Mutex::default(),
             }),
         );
         let versions = try_join_all(
@@ -1100,10 +1108,31 @@ impl Coordinator {
                 Some((n, (v, size)))
             })
             .collect();
+        let manifests: BTreeMap<String, (u64, Vec<u8>)> = heads
+            .iter()
+            .filter_map(|(t, v)| Some((t.clone(), (*v, self.tables.held_manifest(t, *v)?))))
+            .collect();
+        let coverage: BTreeMap<String, Vec<(String, u64, String, String)>> =
+            try_join_all(heads.keys().map(|t| self.catalog.coverage(t)))
+                .await?
+                .into_iter()
+                .zip(heads.keys())
+                // A node queries a table with many fragments itself: the plan stays small.
+                .filter(|(rows, _)| !rows.is_empty() && rows.len() <= 10_000)
+                .map(|(rows, t)| {
+                    let rows = rows
+                        .into_iter()
+                        .map(|((c, f), (b, d))| (c, f, b, d))
+                        .collect();
+                    (t.clone(), rows)
+                })
+                .collect();
         Ok(JobPlan {
             job_id,
             new_tables,
             sizes,
+            manifests,
+            coverage,
             graph: req.graph,
             listed,
             live_tables,
@@ -1432,10 +1461,24 @@ impl Coordinator {
             .iter()
             .filter(|(t, _)| !outputs.contains(t))
             .map(|(t, v)| self.tables.tag(t, job_id, *v));
-        let written = outputs.iter().map(|t| async move {
-            match self.tables.latest_version(t).await? {
-                Some(v) => self.tables.tag(t, job_id, v).await,
-                None => Ok(()),
+        let mut early = std::mem::take(&mut *r.early_tags.lock().unwrap());
+        let written = outputs.iter().map(|t| {
+            let started = early.remove(t);
+            async move {
+                let latest = self.tables.latest_version(t).await?;
+                // The tag a commit started: done at the final version, or moved from it.
+                if let Some((v, task)) = started {
+                    let r = task
+                        .await
+                        .map_err(|e| Error::Storage(format!("tagging {t}: {e}")))?;
+                    if latest == Some(v) {
+                        return r;
+                    }
+                }
+                match latest {
+                    Some(v) => self.tables.tag(t, job_id, v).await,
+                    None => Ok(()),
+                }
             }
         });
         futures::try_join!(try_join_all(written), try_join_all(unwritten))?;
@@ -1707,6 +1750,19 @@ impl ControlPlane for Coordinator {
             let running = self.running.lock().unwrap().get(&record.job_id).cloned();
             if let Some(r) = &running {
                 r.outputs.lock().unwrap().insert(record.table.clone());
+                // Tag the job's first commit of the table now: a job of one commit is
+                // tagged by its end; a later commit has its end move the tag.
+                let mut early = r.early_tags.lock().unwrap();
+                if !early.contains_key(&record.table) {
+                    let (tables, table, job, v) = (
+                        self.tables.clone(),
+                        record.table.clone(),
+                        record.job_id.clone(),
+                        record.lance_version,
+                    );
+                    let task = tokio::spawn(async move { tables.tag(&table, &job, v).await });
+                    early.insert(record.table.clone(), (record.lance_version, task));
+                }
             }
             let seq = self
                 .catalog
