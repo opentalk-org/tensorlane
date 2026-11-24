@@ -218,6 +218,7 @@ impl Server {
                 plan: Box::new(plan),
                 generation,
                 chunked: true,
+                given: vec![],
             })
             .await
     }

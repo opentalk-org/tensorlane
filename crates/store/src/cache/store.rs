@@ -117,6 +117,7 @@ impl OpCache {
             return Ok(Vec::new());
         };
         let want: HashSet<StoredKey> = keys.iter().map(Key::stored).collect();
+        tracing::debug!(keys = want.len(), "op cache lookup");
         let values = want
             .iter()
             .map(|k| ScalarValue::FixedSizeBinary(16, Some(k.0.to_vec())))
@@ -416,12 +417,21 @@ pub(crate) async fn reindex(tables: &Tables, table: &str) -> Result<()> {
     }
 }
 
+/// Keys per page of the key index: a page is ~10 KB, within a connection's first send
+/// window, so a lookup's page costs one round trip; the page table stays small enough for a
+/// job's plan to carry (`JobPlan::files`).
+const KEYS_PER_PAGE: u64 = 512;
+
 async fn create(ds: &mut Dataset) -> Result<()> {
+    let params = ScalarIndexParams {
+        params: Some(format!(r#"{{"zone_size":{KEYS_PER_PAGE}}}"#)),
+        ..ScalarIndexParams::default()
+    };
     ds.create_index(
         &[CACHE_KEY],
         IndexType::BTree,
         Some(CACHE_INDEX.to_string()),
-        &ScalarIndexParams::default(),
+        &params,
         true,
     )
     .await

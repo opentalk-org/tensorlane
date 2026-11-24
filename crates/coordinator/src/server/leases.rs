@@ -126,6 +126,25 @@ pub(super) fn split_part(plan: &JobPlan, first: bool) -> Option<Split> {
         .then_some(split)
 }
 
+/// Rows a partition lease takes at least: a lease costs a few round trips to start and end,
+/// so a small job runs in few leases.
+const ROWS_PER_LEASE: u64 = 256;
+
+/// How many partition leases a job runs in: `LEASES_PER_NODE` per node (a fast node takes
+/// more of them than a slow one), fewer when the tables it reads hold few rows.
+fn lease_count(host: &ProjectHost, plan: &JobPlan, nodes: usize) -> u32 {
+    let most = LEASES_PER_NODE * nodes as u32;
+    let rows: Option<Vec<u64>> = plan
+        .heads
+        .iter()
+        .map(|(t, v)| host.tables.held_rows(t, *v))
+        .collect();
+    match rows.and_then(|r| r.into_iter().max()) {
+        Some(rows) => most.min(rows.div_ceil(ROWS_PER_LEASE).max(1) as u32),
+        None => most,
+    }
+}
+
 impl Server {
     pub(super) async fn lease(&self, job_id: &str) -> Result<()> {
         let (project, mut plan, first, cancelled) = {
@@ -247,6 +266,7 @@ impl Server {
             generation,
             credentials,
             chunked: false,
+            given: vec![],
         };
         let mut targets: Vec<String> = placement.iter().map(|p| p.node.clone()).collect();
         targets.sort();
@@ -301,7 +321,7 @@ impl Server {
         nodes: Vec<Arc<NodeEntry>>,
     ) -> Result<()> {
         let count = host.catalog.partitions(None).await?;
-        let ranges = PartitionRange::split(count, LEASES_PER_NODE * nodes.len() as u32);
+        let ranges = PartitionRange::split(count, lease_count(host, &plan, nodes.len()));
         let generation = self.generation.fetch_add(1, Ordering::SeqCst);
         if let Some(j) = self.jobs.lock().unwrap().get_mut(job_id) {
             j.redone |= j.generation != 0;
@@ -315,6 +335,7 @@ impl Server {
         }
         self.save()?;
         let credentials = host.store.dataset_options().await?;
+        let mut given = self.give_leases(job_id, &nodes).await?;
         for n in &nodes {
             let placement = self.place(&plan, n, &nodes)?;
             n.peer
@@ -328,6 +349,7 @@ impl Server {
                     plan: Box::new(plan.clone()),
                     generation,
                     chunked: true,
+                    given: given.remove(&n.id).unwrap_or_default(),
                 })
                 .await?;
         }
@@ -422,7 +444,8 @@ impl Server {
         }
         self.save()?;
         let credentials = host.store.dataset_options().await?;
-        let lease = |placement: Vec<Placement>, chunked: bool| Message::Lease {
+        let mut given = self.give_leases(job_id, &leasing).await?;
+        let mut lease = |placement: Vec<Placement>, chunked: bool, node: &str| Message::Lease {
             project: project.to_string(),
             credentials: credentials.clone(),
             store: host.store.uri().to_string(),
@@ -432,6 +455,10 @@ impl Server {
             plan: Box::new(plan.clone()),
             generation,
             chunked,
+            given: match chunked {
+                true => given.remove(node).unwrap_or_default(),
+                false => vec![],
+            },
         };
         // A lease node gets its leases' placement (the per-row workers only) plus what the
         // home node's placement puts on it; a node only in the latter hosts workers.
@@ -455,11 +482,11 @@ impl Server {
                     .filter(|p| p.node == n.id && !serves(p))
                     .cloned(),
             );
-            n.peer.send_message(lease(placement, true)).await?;
+            n.peer.send_message(lease(placement, true, &n.id)).await?;
         }
         for n in nodes.iter().filter(|n| hosting.contains(&n.id)) {
             n.peer
-                .send_message(lease(home_placement.clone(), false))
+                .send_message(lease(home_placement.clone(), false, &n.id))
                 .await?;
         }
         let home_leases = leasing.iter().any(|n| n.id == home.id);
@@ -469,7 +496,7 @@ impl Server {
             home_placement.extend(self.lease_placement(&part, &home, &leasing, &ops, &serves)?);
         }
         home.peer
-            .send_message(lease(home_placement, home_leases))
+            .send_message(lease(home_placement, home_leases, &home.id))
             .await?;
         tracing::info!(job = %job_id, home = %home.id, leases = leasing.len(), generation, "leased split by partition");
         Ok(true)
@@ -606,6 +633,24 @@ impl Server {
             .await?;
         self.save()?;
         Ok(Some(Some(issued)))
+    }
+
+    /// Each node's first partition lease, issued as it would ask for it (`next_chunk`) and
+    /// sent with the job: it starts with no ask. It asks for the rest, so a fast node takes
+    /// more of them than a slow one.
+    async fn give_leases(
+        &self,
+        job: &str,
+        nodes: &[Arc<NodeEntry>],
+    ) -> Result<HashMap<String, Vec<Value>>> {
+        let mut given: HashMap<String, Vec<Value>> = HashMap::new();
+        for n in nodes {
+            let next = self.next_chunk(job, &n.id).await?;
+            if matches!(next, Some(Some(_))) {
+                given.insert(n.id.clone(), vec![super::calls::chunk_reply(next)]);
+            }
+        }
+        Ok(given)
     }
 
     /// A node runtime finished a partition lease. The job ends when every lease is done,

@@ -517,6 +517,10 @@ pub struct JobPlan {
     /// coordinator holds: a node opens the table there with no request.
     #[serde(default)]
     pub manifests: BTreeMap<String, (u64, Vec<u8>)>,
+    /// Files a node opens first (the op caches' manifests and index files), by path under
+    /// the project's store, as the coordinator holds them: the node reads them from memory.
+    #[serde(default, with = "base64_files")]
+    pub files: BTreeMap<String, Vec<u8>>,
     /// Table → its coverage rows when the job was planned: (consumer, fragment, base,
     /// digest). A node reading the table at its planned head checks them, with no query.
     #[serde(default)]
@@ -693,4 +697,30 @@ pub fn worker_specs(plan: &JobPlan) -> Vec<WorkerSpec> {
         fused: false,
     });
     specs
+}
+
+/// File bytes as base64 text in a frame's JSON header.
+mod base64_files {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    pub fn serialize<S: Serializer>(
+        m: &BTreeMap<String, Vec<u8>>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        let text: BTreeMap<&String, String> =
+            m.iter().map(|(k, v)| (k, STANDARD.encode(v))).collect();
+        text.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<String, Vec<u8>>, D::Error> {
+        let text = BTreeMap::<String, String>::deserialize(d)?;
+        text.into_iter()
+            .map(|(k, v)| Ok((k, STANDARD.decode(v).map_err(serde::de::Error::custom)?)))
+            .collect()
+    }
 }

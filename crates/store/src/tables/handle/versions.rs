@@ -45,6 +45,25 @@ impl Tables {
         }
     }
 
+    /// The rows version `version` of `name` holds (deleted ones too), when this process holds
+    /// that version: read from its manifest, no request.
+    pub fn held_rows(&self, name: &str, version: u64) -> Option<u64> {
+        let ds = self
+            .opened
+            .lock()
+            .unwrap()
+            .get(name)
+            .map(|(ds, _)| ds.clone())?;
+        if ds.version().version != version {
+            return None;
+        }
+        ds.manifest()
+            .fragments
+            .iter()
+            .map(|f| f.physical_rows.map(|n| n as u64))
+            .sum()
+    }
+
     /// The manifest of version `version` of `name`, protobuf-encoded, when this process
     /// holds it and it is small (the coordinator, for a job's plan).
     pub fn held_manifest(&self, name: &str, version: u64) -> Option<Vec<u8>> {

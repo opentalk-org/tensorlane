@@ -36,6 +36,10 @@ enum Counters {
     SinceAdopted,
 }
 
+/// Bytes of files a job's plan carries to its nodes at most (`JobPlan::files`): within a
+/// connection's first send window, so the lease costs no extra round trip.
+const PLAN_FILES: usize = 12 << 10;
+
 struct Running {
     cancelled: AtomicBool,
     progress: Mutex<BTreeMap<String, Progress>>,
@@ -60,6 +64,8 @@ struct Running {
     /// Per table the job committed: the version its job tag is being written at, started
     /// when the commit was recorded (`committed`), so the job's end rarely waits for one.
     early_tags: Mutex<HashMap<String, (u64, Tagging)>>,
+    /// The op caches the job appended to: their key indexes are folded after its end.
+    caches: Mutex<BTreeSet<String>>,
 }
 
 /// A job tag being written.
@@ -288,6 +294,7 @@ impl Coordinator {
                 early_tags: Mutex::default(),
                 fingerprint: Mutex::default(),
                 noop: Mutex::default(),
+                caches: Mutex::default(),
             }),
         );
         Ok(())
@@ -1085,6 +1092,7 @@ impl Coordinator {
                 early_tags: Mutex::default(),
                 fingerprint: Mutex::default(),
                 noop: Mutex::default(),
+                caches: Mutex::default(),
             }),
         );
         let versions = try_join_all(
@@ -1130,6 +1138,17 @@ impl Coordinator {
                 Some((n, (v, size)))
             })
             .collect();
+        // The caches' manifests and index files a node opens first: no GET for them.
+        let cache_heads: Vec<(String, u64)> = cache_versions
+            .iter()
+            .map(|(op, v)| (format!("cache:{op}"), *v))
+            .collect();
+        let files: BTreeMap<String, Vec<u8>> = self
+            .tables
+            .version_files(&cache_heads, PLAN_FILES)
+            .into_iter()
+            .map(|(k, b)| (k, b.to_vec()))
+            .collect();
         let manifests: BTreeMap<String, (u64, Vec<u8>)> = heads
             .iter()
             .filter_map(|(t, v)| Some((t.clone(), (*v, self.tables.held_manifest(t, *v)?))))
@@ -1167,6 +1186,7 @@ impl Coordinator {
             slices,
             sizes,
             manifests,
+            files,
             coverage,
             graph: req.graph,
             listed,
@@ -1645,6 +1665,13 @@ impl Coordinator {
     /// Tag a job's outputs with the job id at their final version (`FOR VERSION AS OF
     /// '<job>'`) and record its last progress, which it returns. Its end is recorded by
     /// `finish`, whatever this returns.
+    /// A log built for `job` appended to op cache `table`.
+    pub fn wrote_cache(&self, job: &str, table: &str) {
+        if let Some(r) = self.running.lock().unwrap().get(job) {
+            r.caches.lock().unwrap().insert(table.to_string());
+        }
+    }
+
     pub async fn record_outputs(&self, job_id: &str) -> Result<BTreeMap<String, Progress>> {
         let running = self.running.lock().unwrap().remove(job_id);
         let Some(r) = running else {
@@ -1658,6 +1685,16 @@ impl Coordinator {
                 .map_err(|e| Error::Storage(format!("tagging the job's inputs: {e}")))??;
         }
         let outputs = r.outputs.lock().unwrap().clone();
+        // The caches it appended to are indexed beside the end, never on its path: the next
+        // job probes the index instead of scanning their new entries.
+        for table in std::mem::take(&mut *r.caches.lock().unwrap()) {
+            let tables = self.tables.clone();
+            tokio::spawn(async move {
+                if let Err(e) = fg_store::cache::index_cache(&tables, &table).await {
+                    tracing::warn!(%table, "indexing an op cache: {e}");
+                }
+            });
+        }
         let deferred = std::mem::take(&mut *r.deferred_tags.lock().unwrap());
         let unwritten = deferred
             .iter()
@@ -2085,7 +2122,13 @@ impl ControlPlane for Coordinator {
 
     fn index_cache(&self, op: &str) -> BoxFuture<'_, Result<()>> {
         let table = format!("cache:{op}");
-        Box::pin(async move { fg_store::cache::index_cache(&self.tables, &table).await })
+        Box::pin(async move {
+            // Folded here, in the job (one process): its end folds it no second time.
+            for r in self.running.lock().unwrap().values() {
+                r.caches.lock().unwrap().remove(&table);
+            }
+            fg_store::cache::index_cache(&self.tables, &table).await
+        })
     }
 
     fn report_produced(&self, _table: &str, _version: u64) -> BoxFuture<'_, Result<()>> {

@@ -341,6 +341,7 @@ mod tests {
             heads: Default::default(),
             sizes: Default::default(),
             manifests: Default::default(),
+            files: Default::default(),
             coverage: Default::default(),
             partitions: 1024,
             new_tables: Default::default(),
@@ -482,6 +483,7 @@ mod tests {
                 generation: 2,
                 credentials: None,
                 chunked: true,
+                given: vec![],
             },
             Message::Heartbeat { generation: 2 },
             Message::Cancel {

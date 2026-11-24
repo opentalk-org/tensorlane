@@ -312,6 +312,49 @@ impl Store {
         Ok(params)
     }
 
+    /// Files this process holds in memory (`disk::BlockCache::held_files`), by path under
+    /// the store: what a job's plan carries to its nodes.
+    pub fn held_files(
+        &self,
+        names: &[String],
+        dirs: &[String],
+        budget: usize,
+    ) -> Vec<(String, bytes::Bytes)> {
+        match &self.blocks {
+            Some(b) => b.held_files(names, dirs, budget),
+            None => Vec::new(),
+        }
+    }
+
+    /// The files of these dataset versions (URI, version) a node opens first and this
+    /// process holds: each version's manifest and the dataset's index files.
+    pub fn version_files(
+        &self,
+        datasets: &[(String, u64)],
+        budget: usize,
+    ) -> Vec<(String, bytes::Bytes)> {
+        let mut names = Vec::new();
+        let mut dirs = Vec::new();
+        for (uri, v) in datasets {
+            if let Some(dir) = self.rel(uri) {
+                names.push(format!("{dir}/_versions/{:020}.manifest", u64::MAX - v));
+                dirs.push(format!("{dir}/_indices"));
+            }
+        }
+        self.held_files(&names, &dirs, budget)
+    }
+
+    /// Hold files a job's plan carried: reading them makes no request.
+    pub fn hold_files<'a>(&self, files: impl IntoIterator<Item = (&'a String, &'a Vec<u8>)>) {
+        if let Some(b) = &self.blocks {
+            b.hold_files(
+                files
+                    .into_iter()
+                    .map(|(k, v)| (k.clone(), bytes::Bytes::from(v.clone()))),
+            );
+        }
+    }
+
     /// Cache the Lance files this machine writes in these datasets (`disk_cache=True`
     /// outputs; URIs from `table_uri` and `cache_uri`).
     pub fn disk_cache_datasets<'a>(&self, uris: impl IntoIterator<Item = &'a str>) {

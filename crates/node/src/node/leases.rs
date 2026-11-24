@@ -11,10 +11,12 @@ impl NodeHost {
         generation: u64,
         whole: bool,
         chunked: bool,
+        given: Vec<serde_json::Value>,
     ) -> Result<Registered> {
         let job_id = &plan.job_id;
         let mut jobs = self.jobs.lock().unwrap();
         if let Some(j) = jobs.get(job_id) {
+            j.given.lock().unwrap().extend(given);
             j.generation.store(generation, Ordering::SeqCst);
             j.whole.store(whole, Ordering::SeqCst);
             *j.placement.lock().unwrap() = placement;
@@ -42,6 +44,8 @@ impl NodeHost {
             generation: AtomicU64::new(generation),
             whole: AtomicBool::new(whole),
             leasing: AtomicBool::new(chunked),
+            given: Mutex::new(given.into()),
+            covers: Mutex::default(),
             placement: Mutex::new(placement),
             specs,
             cancelled: AtomicBool::new(false),
@@ -161,15 +165,30 @@ impl NodeHost {
             let more = Arc::new(AtomicBool::new(true));
             let mut ending: std::collections::VecDeque<AbortOnDrop<Result<()>>> =
                 Default::default();
+            // Leases that ran and whose end is on its way to the coordinator: the next one
+            // starts meanwhile.
+            let mut reporting: Vec<AbortOnDrop<Result<()>>> = Vec::new();
             loop {
                 let asked = job.generation.load(Ordering::SeqCst);
-                let next = self
-                    .coord
-                    .call(
-                        "next_chunk",
-                        json!({"project": project, "job": job_id, "node": self.id}),
-                    )
-                    .await?;
+                let given = job.given.lock().unwrap().pop_front();
+                let next = match given {
+                    Some(next) => next,
+                    None => {
+                        self.coord
+                            .call(
+                                "next_chunk",
+                                // Ended leases' writes go once no lease is left: the answer
+                                // waits for one only when none waits to be sent.
+                                json!({
+                                    "project": project,
+                                    "job": job_id,
+                                    "node": self.id,
+                                    "hold": ending.is_empty(),
+                                }),
+                            )
+                            .await?
+                    }
+                };
                 // Under the lock `register` takes: a lease of the job after this either
                 // finds the loop running or starts it again.
                 let over = job.cancelled.load(Ordering::SeqCst)
@@ -210,6 +229,8 @@ impl NodeHost {
                     .clone()
                     .map(|o| SplitSide::Lease(o as Arc<dyn Outlet>));
                 let waiting = Arc::new(Notify::new());
+                let ran = Arc::new(Notify::new());
+                let ran_tx = ran.clone();
                 let end = LeaseEnd {
                     more: more.clone(),
                     waiting: waiting.clone(),
@@ -218,7 +239,7 @@ impl NodeHost {
                 let (coord, control, flush) = (self.coord.clone(), control.clone(), flush.clone());
                 let split_tables = plan.split.as_ref().map(|s| s.tables.clone());
                 let (project, job_id, state) = (project.clone(), job_id.clone(), job.clone());
-                let mut task = AbortOnDrop(tokio::spawn(async move {
+                let task = AbortOnDrop(tokio::spawn(async move {
                     let mut r = rt.run(run, control).await;
                     // Its rows are committed: the home node may count this lease's stream done.
                     if let (Ok(()), Some(o), Some(tables)) = (&r, &outlet, &split_tables) {
@@ -229,8 +250,9 @@ impl NodeHost {
                             }
                         }
                     }
-                    // Its counters arrive first: the last lease to end may end the job.
-                    flush.send().await;
+                    ran_tx.notify_one();
+                    // Its counters come with its end: the last lease to end may end the job.
+                    let progress = flush.take().await;
                     let (status, error) = outcome(&r, &state);
                     coord
                         .call(
@@ -241,18 +263,25 @@ impl NodeHost {
                                 "generation": lease,
                                 "status": status,
                                 "error": error,
+                                "progress": progress,
+                                "covered": state.take_covers(),
                             }),
                         )
                         .await?;
                     Ok(())
                 }));
+                let mut task = task;
                 tokio::select! {
                     r = &mut task.0 => r.map_err(|e| Error::Worker(format!("a partition lease panicked: {e}")))??,
                     () = waiting.notified() => ending.push_back(task),
+                    () = ran.notified() => reporting.push(task),
                 }
                 if ending.len() > 2 {
                     end_now(&more, &pn.log, &mut ending).await?;
                 }
+            }
+            for task in reporting {
+                task.join().await?;
             }
             Ok(())
         };
@@ -275,6 +304,7 @@ impl NodeHost {
                         "generation": job.generation.load(Ordering::SeqCst),
                         "status": status,
                         "error": error,
+                        "covered": job.take_covers(),
                     }),
                 )
                 .await?;

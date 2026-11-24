@@ -220,6 +220,10 @@ pub enum Message {
         /// The job runs in partition leases the node asks for (`next_chunk`), not whole.
         #[serde(default)]
         chunked: bool,
+        /// Partition leases given with the job, each as `next_chunk` answers: the node runs
+        /// them before it asks for more.
+        #[serde(default)]
+        given: Vec<serde_json::Value>,
     },
     Heartbeat {
         generation: u64,

@@ -508,6 +508,9 @@ impl ProjectHost {
                         let system = table.starts_with("cache:") || table.starts_with("fg.");
                         if applied.version.is_some() {
                             self.tables.appended(&table);
+                            if table.starts_with("cache:") {
+                                self.coordinator.wrote_cache(&g.job, &table);
+                            }
                         }
                         let recorded = match (build, applied.version) {
                             (Build::Again, Some(v)) if !system => {
@@ -603,6 +606,7 @@ impl ProjectHost {
             entries: groups.iter().flat_map(|g| g.members.clone()).collect(),
         };
         let entries = mark.entries.clone();
+        let jobs: Vec<String> = groups.iter().map(|g| g.job.clone()).collect();
         let rows: Vec<arrow_array::RecordBatch> = groups
             .into_iter()
             .flat_map(|g| g.writes)
@@ -632,6 +636,11 @@ impl ProjectHost {
                 v
             }
         };
+        if version.is_some() && table.starts_with("cache:") {
+            for job in &jobs {
+                self.coordinator.wrote_cache(job, table);
+            }
+        }
         let built = fg_store::partitions::Built::Applied(version);
         Ok(entries.into_iter().map(|e| (e, built.clone())).collect())
     }

@@ -925,13 +925,13 @@ def test_lease_ends_wait_for_the_nodes_next_log(tmp_path, monkeypatch, module, c
         c.node("b")
         m = ops(module, counter.path)
         p = c.project(monkeypatch)
-        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(400)])
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(4096)])
         t["d"] = fg.op(m.double)(t.x)
         assert p.run(t.d).wait(120).status == "succeeded"
         [(leases,)] = catalog(c, p, "SELECT count(*) FROM leases WHERE project = ? AND status = 'done'")
         logs = sorted((c.tmp / "store" / "local" / p.name / "logs").rglob("*.fglog"))
         assert leases >= 8 and len(logs) < leases, (leases, [f"{f.parent.name}/{f.name}" for f in logs])
-        assert rows(p, "SELECT count(*) AS n FROM nums WHERE d = 2 * x")[0]["n"] == 400
+        assert rows(p, "SELECT count(*) AS n FROM nums WHERE d = 2 * x")[0]["n"] == 4096
         assert rows(p, "SELECT count(*) AS n FROM fg.calls WHERE op = 'double'")[0]["n"] > 0
     finally:
         c.close()
@@ -1807,7 +1807,7 @@ def test_fg_nodes_show_the_partition_leases_each_node_holds(tmp_path, monkeypatc
         p = c.project(monkeypatch)
         gate = tmp_path / "gate"
         gate.write_text("")
-        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(200)])
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(1024)])
         t["y"] = fg.op(m.gated)(t.x, gate=str(gate))
         with open(gate) as held:
             fcntl.flock(held, fcntl.LOCK_EX)

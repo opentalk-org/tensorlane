@@ -235,16 +235,17 @@ pub(crate) struct BlockCache {
     /// The store root as an object path (`bucket/prefix`).
     prefix: String,
     sets: Mutex<Sets>,
-    /// Small Lance files this process wrote or read whole. Data, index and deletion files
-    /// are written once under unique names, and Lance reads a file of at most its block
-    /// size whole at every open of it: twice in one scan, once more by every later scan.
+    /// The ends (`TAIL`) of Lance files this process wrote or read: data, index and deletion
+    /// files and version manifests are written once under unique names, and Lance opens
+    /// one by reading its end in several ranges, one after another, at every open.
     small: Mutex<Small>,
 }
 
-/// Lance reads a file of at most its cloud block size whole (`DEFAULT_CLOUD_BLOCK_SIZE`).
-const SMALL_FILE: u64 = 64 << 10;
-/// Bytes of small files a store keeps in memory, oldest out first.
-const SMALL_FILES: usize = 64 << 20;
+/// Bytes of a file's end read at its first read: a file this small comes whole, and of a
+/// bigger one Lance's footer and column metadata, which it reads first, one after another.
+const TAIL: u64 = 64 << 10;
+/// Bytes of file ends a store keeps in memory, oldest out first.
+const SMALL_FILES: usize = 256 << 20;
 
 #[derive(Default)]
 struct Small {
@@ -280,35 +281,42 @@ impl Small {
     }
 }
 
-/// A Lance file written once under a unique name: a data, index or deletion file.
+/// A Lance file written once under a unique name: a data, index or deletion file, or the
+/// manifest of one version.
 fn written_once(location: &ObjectPath) -> bool {
     let path = location.as_ref();
     [".lance/data/", ".lance/_indices/", ".lance/_deletions/"]
         .iter()
         .any(|d| path.contains(d))
+        || (path.contains(".lance/_versions/") && path.ends_with(".manifest"))
 }
 
-fn whole(
+/// A read served from a file's held end (`data`, its last bytes), when it falls in it.
+fn from_tail(
     meta: ObjectMeta,
-    data: Bytes,
-    range: Option<GetRange>,
+    data: &Bytes,
+    range: &Option<GetRange>,
     head: bool,
-) -> object_store::Result<GetResult> {
-    let range = match &range {
+) -> object_store::Result<Option<GetResult>> {
+    let start = meta.size - data.len() as u64;
+    let range = match range {
         Some(r) => r.as_range(meta.size).map_err(os_err)?,
         None => 0..meta.size,
     };
+    if range.start < start && !head {
+        return Ok(None);
+    }
     let bytes = match head {
         true => Bytes::new(),
-        false => data.slice(range.start as usize..range.end as usize),
+        false => data.slice((range.start - start) as usize..(range.end - start) as usize),
     };
-    Ok(GetResult {
+    Ok(Some(GetResult {
         payload: GetResultPayload::Stream(futures::stream::once(async { Ok(bytes) }).boxed()),
         meta,
         range,
         attributes: Default::default(),
         extensions: Default::default(),
-    })
+    }))
 }
 
 #[derive(Default)]
@@ -334,6 +342,75 @@ enum Use {
 }
 
 impl BlockCache {
+    /// Files held in memory (`small`), by path relative to the store: those named, and
+    /// those under the directories named, smallest first, up to `budget` bytes in all.
+    pub(crate) fn held_files(
+        &self,
+        names: &[String],
+        dirs: &[String],
+        budget: usize,
+    ) -> Vec<(String, Bytes)> {
+        let full = |rel: &str| match self.prefix.is_empty() {
+            true => rel.to_string(),
+            false => format!("{}/{rel}", self.prefix),
+        };
+        let small = self.small.lock().unwrap();
+        let mut found: Vec<(String, Bytes)> = names
+            .iter()
+            .filter_map(|n| small.files.get(&full(n)).map(|f| (n.clone(), f)))
+            .filter(|(_, (meta, b))| b.len() as u64 == meta.size)
+            .map(|(n, (_, b))| (n, b.clone()))
+            .collect();
+        let dirs: Vec<String> = dirs.iter().map(|d| format!("{}/", full(d))).collect();
+        let mut under: Vec<(String, Bytes)> = small
+            .files
+            .iter()
+            .filter(|(k, _)| dirs.iter().any(|d| k.starts_with(d.as_str())))
+            .filter(|(_, (meta, b))| b.len() as u64 == meta.size)
+            .filter_map(|(k, (_, b))| Some((self.rel_of(k)?.to_string(), b.clone())))
+            .collect();
+        under.sort_by_key(|(_, b)| b.len());
+        found.extend(under);
+        let mut left = budget;
+        found.retain(|(_, b)| {
+            let fits = b.len() <= left;
+            if fits {
+                left -= b.len();
+            }
+            fits
+        });
+        found
+    }
+
+    /// Hold files another process sent (`held_files`): their reads here make no request.
+    pub(crate) fn hold_files(&self, files: impl IntoIterator<Item = (String, Bytes)>) {
+        let mut small = self.small.lock().unwrap();
+        for (rel, data) in files {
+            let location = match self.prefix.is_empty() {
+                true => ObjectPath::from(rel),
+                false => ObjectPath::from(format!("{}/{rel}", self.prefix)),
+            };
+            if !written_once(&location) {
+                continue;
+            }
+            let meta = ObjectMeta {
+                location,
+                last_modified: chrono::Utc::now(),
+                size: data.len() as u64,
+                e_tag: None,
+                version: None,
+            };
+            small.insert(meta, data);
+        }
+    }
+
+    fn rel_of<'a>(&self, key: &'a str) -> Option<&'a str> {
+        if self.prefix.is_empty() {
+            return Some(key);
+        }
+        key.strip_prefix(self.prefix.as_str())?.strip_prefix('/')
+    }
+
     pub(crate) fn new(disk: Arc<DiskCache>, prefix: String) -> BlockCache {
         BlockCache {
             disk,
@@ -602,9 +679,8 @@ impl Cached {
         transient: bool,
     ) -> object_store::Result<Bytes> {
         let c = &self.cache;
-        let mut out = Vec::with_capacity((range.end - range.start) as usize);
-        let mut n = range.start / BLOCK;
-        while n * BLOCK < range.end {
+        // Every block the range touches at once: a read spanning blocks costs one round trip.
+        let blocks = (range.start / BLOCK..range.end.div_ceil(BLOCK)).map(|n| async move {
             let start = n * BLOCK;
             let p = c.block_path(rel, n);
             let block = if touch(&p) {
@@ -626,13 +702,17 @@ impl Cached {
                 c.write_block(rel, n, &b, transient).map_err(os_err)?;
                 b
             };
+            Ok::<_, object_store::Error>((n, block))
+        });
+        let mut out = Vec::with_capacity((range.end - range.start) as usize);
+        for (n, block) in futures::future::try_join_all(blocks).await? {
+            let start = n * BLOCK;
             let from = range.start.saturating_sub(start) as usize;
             let to = ((range.end - start) as usize).min(block.len());
             if from > to {
                 return Err(os_err(format!("{location}: cached block {n} is short")));
             }
             out.extend_from_slice(&block[from..to]);
-            n += 1;
         }
         self.cache.disk.evict().map_err(os_err)?;
         Ok(out.into())
@@ -664,17 +744,20 @@ impl ObjectStore for Cached {
             });
         }
         let r = self.inner.put_opts(location, payload.clone(), opts).await?;
-        if written_once(location) && payload.content_length() as u64 <= SMALL_FILE {
+        if written_once(location) {
+            let size = payload.content_length() as u64;
+            let skip = size.saturating_sub(TAIL) as usize;
             let data = Bytes::from(
                 payload
                     .iter()
                     .flat_map(|b| b.iter().copied())
+                    .skip(skip)
                     .collect::<Vec<u8>>(),
             );
             let meta = ObjectMeta {
                 location: location.clone(),
                 last_modified: chrono::Utc::now(),
-                size: data.len() as u64,
+                size,
                 e_tag: r.e_tag.clone(),
                 version: r.version.clone(),
             };
@@ -756,15 +839,27 @@ impl ObjectStore for Cached {
                 .files
                 .get(location.as_ref())
                 .cloned();
-            if let Some((meta, data)) = held {
-                return whole(meta, data, options.range, options.head);
+            if let Some((meta, data)) = held
+                && let Some(r) = from_tail(meta, &data, &options.range, options.head)?
+            {
+                return Ok(r);
             }
-            // Lance reading a small file whole: kept for its next open.
-            if options.range.is_none() && !options.head {
-                let r = self.inner.get_opts(location, options).await?;
-                if r.meta.size > SMALL_FILE {
-                    return Ok(r);
-                }
+            // The first read of a file takes its end: a small file whole, else what Lance
+            // reads first. Later reads in it make no request.
+            if !options.head
+                && !self
+                    .cache
+                    .small
+                    .lock()
+                    .unwrap()
+                    .files
+                    .contains_key(location.as_ref())
+            {
+                let tail = GetOptions {
+                    range: Some(GetRange::Suffix(TAIL)),
+                    ..Default::default()
+                };
+                let r = self.inner.get_opts(location, tail).await?;
                 let meta = r.meta.clone();
                 let data = r.bytes().await?;
                 self.cache
@@ -772,7 +867,9 @@ impl ObjectStore for Cached {
                     .lock()
                     .unwrap()
                     .insert(meta.clone(), data.clone());
-                return whole(meta, data, None, false);
+                if let Some(r) = from_tail(meta, &data, &options.range, false)? {
+                    return Ok(r);
+                }
             }
         }
         let Some(rel) = self.cache.rel(location).filter(|_| plain) else {
@@ -1069,12 +1166,12 @@ mod tests {
         );
         assert_eq!(inner.read.load(Ordering::Relaxed), fetched);
 
-        // Manifests and files of other datasets pass through.
+        // A version manifest is written once: read once, then held.
         let manifest = ObjectPath::from("root/tables/t.lance/_versions/1.manifest");
         inner.put(&manifest, vec![7; 10].into()).await.unwrap();
         store.get(&manifest).await.unwrap().bytes().await.unwrap();
         store.get(&manifest).await.unwrap().bytes().await.unwrap();
-        assert_eq!(inner.read.load(Ordering::Relaxed), fetched + 20);
+        assert_eq!(inner.read.load(Ordering::Relaxed), fetched + 10);
     }
 
     #[tokio::test]

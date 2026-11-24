@@ -199,6 +199,16 @@ impl Tables {
         &self.store
     }
 
+    /// The files of these table versions a node opens first, held here (`Store::version_files`).
+    pub fn version_files(
+        &self,
+        tables: &[(String, u64)],
+        budget: usize,
+    ) -> Vec<(String, bytes::Bytes)> {
+        let uris: Vec<(String, u64)> = tables.iter().map(|(t, v)| (self.uri(t), *v)).collect();
+        self.store.version_files(&uris, budget)
+    }
+
     pub fn uri(&self, table: &str) -> String {
         if let Some(sys) = table.strip_prefix("fg.") {
             return self.store.system_uri(sys);

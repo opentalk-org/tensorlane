@@ -189,11 +189,13 @@ impl NodeHost {
                     generation,
                     credentials,
                     chunked,
+                    given,
                 } => {
                     // Registered in frame order, so a `Cancel` sent after the lease finds it.
                     let whole = home == node.id && !chunked && plan.split.is_none();
-                    let registered =
-                        node.register(&project, &plan, placement, generation, whole, chunked);
+                    let registered = node.register(
+                        &project, &plan, placement, generation, whole, chunked, given,
+                    );
                     let me = node.clone();
                     tokio::spawn(async move {
                         let (p, job) = (project.clone(), plan.job_id.clone());

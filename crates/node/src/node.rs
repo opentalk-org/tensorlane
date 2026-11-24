@@ -227,6 +227,11 @@ pub(crate) struct JobState {
     /// coordinator has none left for it, or when a restarted coordinator no longer knows
     /// them; a lease of the job after that starts the loop again.
     leasing: AtomicBool,
+    /// Partition leases the coordinator gave with the job, not started yet: the lease loop
+    /// runs them before it asks for more.
+    given: Mutex<std::collections::VecDeque<serde_json::Value>>,
+    /// Coverage its runs recorded, sent with the next end of a lease or of the job.
+    covers: Mutex<Vec<serde_json::Value>>,
     /// Where its workers run; the coordinator sends a new one when a machine holding some
     /// is lost.
     placement: Mutex<Vec<Placement>>,
@@ -237,6 +242,10 @@ pub(crate) struct JobState {
 }
 
 impl JobState {
+    pub fn take_covers(&self) -> Vec<serde_json::Value> {
+        std::mem::take(&mut *self.covers.lock().unwrap())
+    }
+
     pub fn placement(&self) -> Vec<Placement> {
         self.placement.lock().unwrap().clone()
     }
@@ -1051,6 +1060,12 @@ impl ProgressReports {
         self.wake.notify_one();
     }
 
+    /// The deltas not sent yet, once every earlier one arrived: a lease's end carries them.
+    async fn take(&self) -> BTreeMap<String, Progress> {
+        let _sending = self.sending.lock().await;
+        std::mem::take(&mut *self.pending.lock().unwrap())
+    }
+
     async fn send(&self) {
         let _sending = self.sending.lock().await;
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());
@@ -1149,15 +1164,10 @@ impl ControlPlane for RemoteControl {
         self.job.cancelled.load(Ordering::SeqCst)
     }
 
-    fn index_cache(&self, op: &str) -> BoxFuture<'_, Result<()>> {
-        let op = op.to_string();
-        Box::pin(async move {
-            self.node
-                .coord
-                .call("index_cache", json!({"project": self.project, "op": op}))
-                .await?;
-            Ok(())
-        })
+    // The coordinator folds a cache's new entries into its key index when it next plans a
+    // job over it (`fg_store::cache::snapshot`): the job's end asks nothing.
+    fn index_cache(&self, _op: &str) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
     }
 
     fn report_produced(&self, table: &str, version: u64) -> BoxFuture<'_, Result<()>> {
@@ -1182,25 +1192,15 @@ impl ControlPlane for RemoteControl {
         fragments: Vec<u64>,
         consumers: Value,
     ) -> BoxFuture<'_, Result<()>> {
-        let table = table.to_string();
-        Box::pin(async move {
-            self.node
-                .coord
-                .call(
-                    "covered",
-                    json!({
-                        "project": self.project,
-                        "job": self.job.plan.job_id,
-                        "generation": self.job.generation.load(Ordering::SeqCst),
-                        "table": table,
-                        "read": read,
-                        "fragments": fragments,
-                        "consumers": consumers,
-                    }),
-                )
-                .await?;
-            Ok(())
-        })
+        // It goes with the lease's or job's end (`take_covers`): no request of its own.
+        self.job.covers.lock().unwrap().push(json!({
+            "generation": self.job.generation.load(Ordering::SeqCst),
+            "table": table,
+            "read": read,
+            "fragments": fragments,
+            "consumers": consumers,
+        }));
+        Box::pin(async { Ok(()) })
     }
 
     fn produced(&self, table: &str) -> BoxFuture<'_, Result<Option<u64>>> {
