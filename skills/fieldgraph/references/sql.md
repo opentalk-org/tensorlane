@@ -37,6 +37,8 @@ SELECT bundle, git_commit, git_dirty_hash, client_host FROM fg.jobs WHERE id = '
 - `reaches[1]` is `module.qualname=hash` of the op's function or class; the rest of
   `reaches` lists every project function it calls.
 - `t FOR VERSION AS OF '<job>'` reads table `t` as that job left it.
+  `SELECT version, job, committed, rows FROM fg.versions WHERE table_name = 't' ORDER BY
+  version DESC LIMIT 20` lists its versions and the jobs that wrote them.
 - Retention (hourly, or `FG_RETENTION=0 fg gc` now) removes old versions and the history
   of the jobs nothing kept needs (`fg.jobs`, `fg.calls`, `fg.logs`, `fg.errors`).
   `p.job(id).pin()` keeps a job and its history.

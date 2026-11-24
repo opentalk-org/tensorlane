@@ -59,7 +59,7 @@ listed producer or a listed editable table):
   a `follow=True` job they are live inputs: a table stage polls each one every commit
   interval and passes on the rows appended since the last poll (`SqlEngine::system_since`),
   so a row-local view over them streams and a set-based one is rejected at `p.run`. The
-  catalog-backed ones (`fg.jobs`, `fg.ops`, `fg.recipes`, `fg.workers`) and the fleet tables
+  catalog-backed ones (`fg.jobs`, `fg.ops`, `fg.recipes`, `fg.versions`, `fg.workers`) and the fleet tables
   (`fg.edges`, `fg.projects`, `fg.nodes`) are read once.
 - **Fleet tables.** `fg.edges`, `fg.projects` and `fg.nodes` are built when a query names
   them, from the `Fleet` its engine serves (`SqlEngine::serve_fleet`): in test mode the

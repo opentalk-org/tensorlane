@@ -47,5 +47,10 @@ SELECT cur._id, cur.text, old.text AS before FROM clips cur JOIN (SELECT _id, te
   `transcribe = fg.op(...)` the op of the edited function. Its rows stay cached, in this
   run and later ones, until the next edit; `fg.ops.keeps` records it. It is a claim, not a
   check: compare a `limit=20` run on new rows with the stored output first. Per-row ops only.
+- An edit that changes only some rows' results (a fix for Polish rows): recompute just
+  those, with the cells that read them, and keep the rest:
+  `pl = p.view("pl", "SELECT _id FROM clips WHERE lang = 'pl'", store=False)`, then
+  `p.run(clips, keep=[transcribe], refresh={transcribe: pl})`. Without `keep=` the other
+  rows recompute under the new code as usual. Per-row ops only; others refresh whole.
 - Remove what is abandoned: `del clips["text"]` removes a column's recipe and
   `p.drop("name")` a table or view. Old versions stay readable until retention.
