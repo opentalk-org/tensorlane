@@ -592,7 +592,7 @@ function subtitle(b) {
 }
 
 // An op or view that is not stored keeps no rows and no cache. A 1→N op keeps both whatever its
-// store= (`fg_execution`'s ExpandStage commits and caches its rows), and the page draws the disk.
+// store= (`fg_node::execution`'s ExpandStage commits and caches its rows), and the page draws the disk.
 function unstored(b) {
   return b.notes.includes("not stored") && !b.notes.some((n) => n.includes("1→N"));
 }

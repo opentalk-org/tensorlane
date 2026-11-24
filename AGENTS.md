@@ -15,7 +15,7 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 (the shared layers and one crate per process, see "Code structure: by process") and
 `apps/*` (binaries and bindings).
 
-- `crates/core/` (`fg-core`) - The foundation: ids (`_id`, `_pos`), BLAKE3 hashing, error types, config, logging. No feature logic
+- `crates/core/` (`fg-core`) - The foundation: ids (`_id`, `_pos`), BLAKE3 hashing, error types, config, logging, memory sizes, the blob chunk size, `fg update` (`update.rs`). No feature logic
 - `crates/deps/` (`fg-deps`) - Every third-party crate of `[workspace.dependencies]` but pyo3, re-exported. No feature logic
 - `crates/deps-dylib/` (`fg-deps-dylib`) - `fg-deps` as one Rust dylib that debug builds link (outside the workspace members, see "One checkout and shared caches"); `rpath.rs`, the build script of `fg` and `fg-py`
 - `crates/protocol/` (`fg-protocol`) - FGP message types and framing (`Batch`, `Result`, `Yield`, `Return`, …), shared by every process and by non-Rust workers; `transport/`: direct call, shared-memory Arrow arena, Unix socket, TCP with TLS (§6), and the data connection a client or node opens to a node runtime (blob chunks, uploads); QUIC is not implemented
@@ -139,23 +139,24 @@ Processes, each speaking FGP (Fieldgraph Protocol):
 - **Client** (`python/fieldgraph`): builds graphs from the API, computes op keys from the
   code each op reaches, sends graphs, receives status, logs and `p.sql` results. An
   actor's handle (`p.actor`) sends its calls straight to the node holding rank 0.
-- **Coordinator** (`apps/fg server`; `crates/graph`, `jobs`, `system`, `auth`,
-  `partitions`): projects, recipes, op keys, versions, jobs, calls, leases. Every commit gets
+- **Coordinator** (`apps/fg server`; `crates/coordinator`, over `crates/graph` and
+  `crates/store`): projects, recipes, op keys, versions, jobs, calls, leases. Every commit gets
   the next number in one sequence. It stores nothing per row and serves no client data: a
   client's queries, uploads and downloads go to a node runtime it picks; it answers only
   queries of its catalog-backed system tables (`fg.jobs`, `fg.ops`, …) itself. It applies the rows
   that commit-log entries and edits carry into Lance. It relays the data connection
   (queries, uploads, blobs, actor calls) of a client that cannot reach a node runtime,
   passing its bytes on, TLS-encrypted end to end with the node, without reading them.
-- **Node runtime** (`apps/fg node`; `crates/node/src/execution`, `cache`, `batching`,
-  `streaming`, `workers`, `transport`): runs each node as a pipeline of bounded queues,
+- **Node runtime** (`apps/fg node`; `crates/node`: `execution`, `batching`, the worker
+  processes and the commit log, over `crates/graph`, `crates/store` and
+  `crates/protocol`): runs each node as a pipeline of bounded queues,
   starts workers in the machine's deployment mode, commits outputs, cache entries and read
   positions to Lance.
 - **Workers** (`python/fieldgraph/workers`, or any process speaking FGP): call user
   functions on batches. They talk only to their node runtime; a worker started by hand on
   another machine (`fg worker start --connect fg://`) asks the coordinator once for its
   certificate.
-- **Storage** (`crates/store`, `crates/store/src/tables`): Lance datasets at
+- **Storage** (`crates/store`, its `tables` module): Lance datasets at
   `store/tables/<t>.lance`, blobs by hash, readable by other tools under the reading
   contract.
 

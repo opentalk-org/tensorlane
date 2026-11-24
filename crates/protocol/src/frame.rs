@@ -40,7 +40,7 @@ pub enum BodyKind {
     /// (`name\nlen`); only the shared-memory transport produces it.
     Shm = 2,
     /// The payload names a region of the sender's arena (`name\noffset\nlen`) holding the
-    /// batch as buffers (`buffers.rs` of fg-transport); only the shared-memory transport
+    /// batch as buffers (`transport/buffers.rs`); only the shared-memory transport
     /// produces it.
     Buffers = 3,
 }
