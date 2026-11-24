@@ -170,7 +170,9 @@ At `p.run` the coordinator places every worker definition before it records the 
 - In `process` mode each worker runs in its own cgroup (`systemd-run --user --scope` with
   `CPUQuota` and `MemoryMax` from `cpu=` and `memory=`), inside the node's slice
   `fg-node-<pid>.slice`, whose `MemoryMax` is the node limit. A machine that gives the user
-  no cgroups makes `fg node` fail at start, unless `FG_NO_CGROUP` is set.
+  no cgroups makes `fg node` fail at start, unless `FG_NO_CGROUP` is set. A node started
+  outside a login session (cron, ssh without PAM), where `XDG_RUNTIME_DIR` is unset, reaches
+  the user's systemd manager through `/run/user/<uid>/bus` when it exists.
 - A `process` worker runs as the node's user. Without a policy it gets the node's
   environment minus its `FG_*` settings and cloud credentials; with one, only the
   variables the policy names ([secrets.md](secrets.md)).

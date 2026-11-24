@@ -168,14 +168,22 @@ pub fn cgroup_wrapper(l: &Launch) -> Option<Vec<String>> {
     if !cgroups_delegated() {
         return None;
     }
-    let mut w = vec![
+    let mut w: Vec<String> = user_runtime_dir()
+        .map(|d| {
+            vec![
+                "env".to_string(),
+                format!("XDG_RUNTIME_DIR={}", d.display()),
+            ]
+        })
+        .unwrap_or_default();
+    w.extend([
         "systemd-run".to_string(),
         "--user".into(),
         "--scope".into(),
         "--quiet".into(),
         format!("--unit={}", cgroup_unit(l)),
         format!("--property=CPUQuota={}%", (l.cpu * 100.0).round() as i64),
-    ];
+    ]);
     if let Some(slice) = &l.slice {
         w.push(format!("--slice={slice}"));
     }
@@ -205,6 +213,28 @@ pub fn oom_score_wrapper() -> Vec<String> {
     }
 }
 
+/// The user's runtime directory when the environment does not name it but systemd made one:
+/// a node runtime started outside a login session (cron, ssh without PAM) still reaches the
+/// user's systemd manager through its bus there.
+fn user_runtime_dir() -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    if std::env::var_os("XDG_RUNTIME_DIR").is_some() {
+        return None;
+    }
+    let uid = std::fs::metadata("/proc/self").ok()?.uid();
+    let dir = std::path::PathBuf::from(format!("/run/user/{uid}"));
+    dir.join("bus").exists().then_some(dir)
+}
+
+/// `systemd-run` or `systemctl`, run against the user's systemd manager.
+fn systemd(program: &str) -> std::process::Command {
+    let mut c = std::process::Command::new(program);
+    if let Some(dir) = user_runtime_dir() {
+        c.env("XDG_RUNTIME_DIR", dir);
+    }
+    c
+}
+
 /// The parent cgroup of this node's process workers, its memory capped at the node limit,
 /// so the kernel enforces the total while each worker keeps its own `memory=` limit.
 /// `FG_NO_CGROUP` runs workers without limits (`None`); otherwise a machine that gives the
@@ -224,7 +254,7 @@ pub fn node_slice(limit: u64) -> Result<Option<String>> {
     stop_dead_slices();
     let slice = format!("fg-node-{}.slice", std::process::id());
     let ok = |args: &[&str]| {
-        std::process::Command::new(args[0])
+        systemd(args[0])
             .args(&args[1..])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -258,7 +288,7 @@ pub fn node_slice(limit: u64) -> Result<Option<String>> {
 
 /// Stop the slices of node runtimes that died without stopping theirs.
 fn stop_dead_slices() {
-    let Ok(out) = std::process::Command::new("systemctl")
+    let Ok(out) = systemd("systemctl")
         .args([
             "--user",
             "list-units",
@@ -278,9 +308,7 @@ fn stop_dead_slices() {
             .and_then(|pid| pid.parse::<u32>().ok())
             .is_some_and(|pid| !std::path::Path::new(&format!("/proc/{pid}")).exists());
         if dead {
-            let _ = std::process::Command::new("systemctl")
-                .args(["--user", "stop", unit])
-                .status();
+            let _ = systemd("systemctl").args(["--user", "stop", unit]).status();
         }
     }
 }
@@ -291,7 +319,7 @@ fn cgroups_delegated() -> bool {
     *OK.get_or_init(|| {
         std::env::var_os("FG_NO_CGROUP").is_none()
             && which("systemd-run").is_some()
-            && std::process::Command::new("systemd-run")
+            && systemd("systemd-run")
                 .args([
                     "--user",
                     "--scope",
@@ -325,7 +353,7 @@ pub fn cgroup_unit(l: &Launch) -> String {
 /// (with `memory.events`) is removed as soon as the process is gone.
 pub(crate) async fn oom_killed(l: &Launch) -> Option<u64> {
     cgroup_wrapper(l)?;
-    let out = tokio::process::Command::new("systemctl")
+    let out = tokio::process::Command::from(systemd("systemctl"))
         .args([
             "--user",
             "show",
@@ -353,7 +381,7 @@ pub(crate) async fn kill_scope(l: &Launch) {
     if cgroup_wrapper(l).is_none() {
         return;
     }
-    let _ = tokio::process::Command::new("systemctl")
+    let _ = tokio::process::Command::from(systemd("systemctl"))
         .args([
             "--user",
             "kill",
@@ -371,7 +399,7 @@ pub(crate) async fn kill_scope(l: &Launch) {
 pub(crate) fn reset_unit(l: &Launch) {
     let unit = format!("{}.scope", cgroup_unit(l));
     for verb in ["stop", "reset-failed"] {
-        let _ = std::process::Command::new("systemctl")
+        let _ = systemd("systemctl")
             .args(["--user", verb, &unit])
             .stderr(std::process::Stdio::null())
             .status();
@@ -481,14 +509,14 @@ mod tests {
             ..launch(0.0)
         };
         let unit = format!("{}.scope", cgroup_unit(&l));
-        let mut old = std::process::Command::new("systemd-run")
+        let mut old = systemd("systemd-run")
             .args(["--user", "--scope", "--quiet"])
             .arg(format!("--unit={}", cgroup_unit(&l)))
             .args(["sleep", "60"])
             .spawn()
             .unwrap();
         let active = || {
-            std::process::Command::new("systemctl")
+            systemd("systemctl")
                 .args(["--user", "is-active", "--quiet", &unit])
                 .status()
                 .is_ok_and(|s| s.success())
@@ -513,14 +541,14 @@ mod tests {
         let [stopped, next] =
             [launch_id(&slot), launch_id(&slot)].map(|id| Launch { id, ..launch(0.0) });
         let unit = format!("{}.scope", cgroup_unit(&next));
-        let mut running = std::process::Command::new("systemd-run")
+        let mut running = systemd("systemd-run")
             .args(["--user", "--scope", "--quiet"])
             .arg(format!("--unit={}", cgroup_unit(&next)))
             .args(["sleep", "60"])
             .spawn()
             .unwrap();
         let active = || {
-            std::process::Command::new("systemctl")
+            systemd("systemctl")
                 .args(["--user", "is-active", "--quiet", &unit])
                 .status()
                 .is_ok_and(|s| s.success())
