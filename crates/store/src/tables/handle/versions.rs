@@ -45,6 +45,35 @@ impl Tables {
         }
     }
 
+    /// The version of `table` to prepare writes on: the newest this process opened, when no
+    /// version it saw built since is newer, else the latest. An older one than the latest is
+    /// safe: a write it makes stale is refused and prepared again (`forget_held`).
+    pub async fn for_writes(&self, table: &str) -> Result<Option<Dataset>> {
+        let held = self
+            .opened
+            .lock()
+            .unwrap()
+            .get(table)
+            .map(|(ds, _)| ds.clone());
+        let built = self.built.lock().unwrap().get(table).copied();
+        match held {
+            Some(ds) if built.is_none_or(|b| b <= ds.version().version) => Ok(Some(ds)),
+            _ => self.latest(table).await,
+        }
+    }
+
+    /// A commit built version `version` of `table` for this process (`for_writes`).
+    pub fn note_built(&self, table: &str, version: u64) {
+        let mut built = self.built.lock().unwrap();
+        let b = built.entry(table.to_string()).or_default();
+        *b = (*b).max(version);
+    }
+
+    /// Writes prepared on the held version of `table` were stale: the next list the latest.
+    pub fn forget_held(&self, table: &str) {
+        self.opened.lock().unwrap().remove(table);
+    }
+
     /// [`Tables::hold`] for a version this process just committed.
     pub(crate) fn committed(&self, table: &str, ds: &Dataset) {
         let marker = self
@@ -141,7 +170,12 @@ impl Tables {
             .get(table)
             .map(|(ds, _)| ds.clone());
         if let Some(ds) = held {
-            return ds.checkout_version(version).await.map_err(gone);
+            if ds.version().version == version {
+                return Ok(ds);
+            }
+            let ds = ds.checkout_version(version).await.map_err(gone)?;
+            self.committed(table, &ds);
+            return Ok(ds);
         }
         // Opened at the version: no listing of the latest.
         let placed = self.store_of(table)?;
@@ -154,7 +188,11 @@ impl Tables {
             open = open.with_commit_handler(h);
         }
         match open.load().await {
-            Ok(ds) => Ok(ds),
+            Ok(ds) => {
+                // The newest version seen here, until a later one is (`for_writes`).
+                self.committed(table, &ds);
+                Ok(ds)
+            }
             Err(lance::Error::DatasetNotFound { .. }) => {
                 Err(Error::NotFound(format!("table {table}")))
             }

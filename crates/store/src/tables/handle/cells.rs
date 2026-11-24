@@ -110,7 +110,7 @@ impl Tables {
         self.prepare_cells_at(table, &ds, cells).await
     }
 
-    pub(super) async fn prepare_cells_at(
+    pub async fn prepare_cells_at(
         &self,
         table: &str,
         ds: &Dataset,

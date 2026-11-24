@@ -447,6 +447,15 @@ async fn flush(
     let entries = reply["entries"]
         .as_array()
         .ok_or_else(|| Error::Protocol("the coordinator's log reply has no entries".into()))?;
+    // What the next log prepares on (`Tables::for_writes`).
+    for (e, w) in entries.iter().zip(&written.entries) {
+        if let Some(v) = e["version"].as_u64() {
+            tables.note_built(&w.table, v);
+        }
+        if e["stale"].is_string() {
+            tables.forget_held(&w.table);
+        }
+    }
     for (table, before) in filled {
         let built = entries
             .iter()

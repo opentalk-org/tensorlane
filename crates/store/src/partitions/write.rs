@@ -564,15 +564,14 @@ pub async fn prepare(
     writes: Vec<Write>,
 ) -> Result<Vec<(Write, Option<Write>)>> {
     let system = table.starts_with("cache:") || table.starts_with("fg.");
-    // The stored columns, which only cells need: appends alone open nothing here.
-    let stored: Option<std::collections::HashSet<String>> =
-        match writes.iter().any(|w| matches!(w, Write::Cells(_))) {
-            true => tables
-                .latest(table)
-                .await?
-                .map(|ds| ds.schema().fields.iter().map(|f| f.name.clone()).collect()),
-            false => None,
-        };
+    // The version cells are prepared on, and its columns: appends alone open nothing here.
+    let ds = match writes.iter().any(|w| matches!(w, Write::Cells(_))) {
+        true => tables.for_writes(table).await?,
+        false => None,
+    };
+    let stored: Option<std::collections::HashSet<String>> = ds
+        .as_ref()
+        .map(|ds| ds.schema().fields.iter().map(|f| f.name.clone()).collect());
     let mut out = Vec::new();
     // Cells the coordinator writes as rows (a column's first cells, a widened type, rows
     // this log writes too) go after the run of cells they are in: a column added before a
@@ -590,7 +589,10 @@ pub async fn prepare(
                 None,
             ),
             Write::Cells(b) if adds_a_column(stored.as_ref(), b) => (None, None),
-            Write::Cells(b) => match tables.prepare_cells(table, b).await? {
+            Write::Cells(b) => match match &ds {
+                Some(ds) => tables.prepare_cells_at(table, ds, b).await?,
+                None => None,
+            } {
                 Some((p, rest)) => (Some(p), rest),
                 None => (None, None),
             },
