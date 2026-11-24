@@ -413,6 +413,18 @@ impl lance::io::WrappingObjectStore for BlockWrap {
     }
 }
 
+/// Lance inlines a transaction of at most this many bytes in its manifest
+/// (`MAX_INLINE_TRANSACTION_BYTES` in lance's `io/commit.rs`).
+const INLINE_TRANSACTION_BYTES: usize = 20 * 1024 * 1024;
+
+/// A Lance `_transactions/*.txn` file whose manifest holds it inline.
+fn is_inline_transaction(location: &ObjectPath, payload: &PutPayload) -> bool {
+    let path = location.as_ref();
+    path.ends_with(".txn")
+        && path.contains("/_transactions/")
+        && payload.content_length() <= INLINE_TRANSACTION_BYTES
+}
+
 /// An object store that serves the cached Lance files of a store from local blocks.
 #[derive(Debug)]
 pub(crate) struct Cached {
@@ -560,6 +572,22 @@ impl ObjectStore for Cached {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
+        // A Lance transaction file is written before its manifest, which holds the same
+        // transaction inline up to 20 MB; every reader takes the inline copy. The file goes up
+        // beside the manifest's write instead of before it: one round trip less per commit.
+        if is_inline_transaction(location, &payload) {
+            let (inner, location) = (self.inner.clone(), location.clone());
+            tokio::spawn(async move {
+                if let Err(e) = inner.put_opts(&location, payload, opts).await {
+                    tracing::warn!(%location, "a transaction file (its manifest holds it too): {e}");
+                }
+            });
+            return Ok(PutResult {
+                e_tag: None,
+                version: None,
+                extensions: Default::default(),
+            });
+        }
         let r = self.inner.put_opts(location, payload.clone(), opts).await?;
         if let Some(rel) = self.cache.rel(location) {
             let transient = match self.cache.of(rel, true) {
