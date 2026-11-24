@@ -784,7 +784,9 @@ impl ViewStage {
         // Later computations of a followed view send only what changed, as `catch_up` writes it.
         let sends = (emit == Emit::Changes).then_some(()).and(out.as_ref());
         if let Some(prev) = previous
-            && let Some(changed) = self.catch_up(ctx, &prev, &versions, sends).await?
+            && let Some(changed) = self
+                .catch_up(ctx, &prev, &versions, sends, &HashSet::new())
+                .await?
         {
             let n = match sends {
                 Some(_) => match ctx.tables.latest(&self.name).await? {
@@ -1354,12 +1356,15 @@ impl ViewStage {
     /// versions; rows only the old versions give are deleted. Rows written go to `out` as they
     /// are. The `_id`s written or deleted, or `None` when the view needs a full computation:
     /// not monotone, a diff too large, a version no longer stored, a cap or a system table.
+    /// `streamed`: inputs whose new and changed rows reach the view later in this job, with
+    /// their cells; only their deleted rows are caught up here.
     async fn catch_up(
         &self,
         ctx: &Arc<Ctx>,
         prev: &Record,
         versions: &BTreeMap<String, u64>,
         out: Option<&Sender>,
+        streamed: &HashSet<&str>,
     ) -> Result<Option<HashSet<String>>> {
         let ViewShape::RowLocal { arms, monotone, .. } = &self.shape else {
             return Ok(None);
@@ -1392,10 +1397,13 @@ impl ViewStage {
             };
             let ids: Vec<String> =
                 match diff_versions(&old, &new, hash_row_values, DIFF_ROWS).await? {
-                    Diff::Rows(d) if d.is_empty() => continue,
+                    Diff::Rows(d) if streamed.contains(t.as_str()) => d.deleted,
                     Diff::Rows(d) => d.ids().cloned().collect(),
                     Diff::TooLarge => return Ok(None),
                 };
+            if ids.is_empty() {
+                continue;
+            }
             // The snapshots pin the inputs, so rows written here change neither query.
             for arm in arms.iter().filter(|a| a.inputs.contains(t)) {
                 // Changed rows of the driving relation or of one keyed on its `_id`: the arm
@@ -1675,7 +1683,10 @@ impl ViewStage {
         let mut full = false;
         if let Some(prev) = &prev {
             let now = self.input_versions(ctx).await?;
-            match self.catch_up(ctx, prev, &now, out.as_ref()).await? {
+            match self
+                .catch_up(ctx, prev, &now, out.as_ref(), &streamed)
+                .await?
+            {
                 Some(changed) => done += changed.len() as u64,
                 None => full = true,
             }

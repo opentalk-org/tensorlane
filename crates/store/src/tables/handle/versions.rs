@@ -184,14 +184,10 @@ impl Tables {
         let Some(ds) = self.handle(table).await? else {
             return Ok(());
         };
+        // Most tags are new (a job's, a call's): create first, move an existing one.
         let tags = ds.tags();
-        match tags.update(tag, version).await {
-            Err(lance::Error::RefNotFound { .. }) => match tags.create(tag, version).await {
-                Err(lance::Error::RefConflict { .. }) => {
-                    tags.update(tag, version).await.map_err(lerr)
-                }
-                r => r.map_err(lerr),
-            },
+        match tags.create(tag, version).await {
+            Err(lance::Error::RefConflict { .. }) => tags.update(tag, version).await.map_err(lerr),
             r => r.map_err(lerr),
         }
     }

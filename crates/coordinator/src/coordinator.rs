@@ -46,6 +46,8 @@ struct Running {
     /// The counters last written to the catalog; None once `record_outputs` wrote the final
     /// ones, so no later save replaces them.
     saved: tokio::sync::Mutex<Option<BTreeMap<String, Progress>>>,
+    /// The tags of the versions the job reads, written while it runs (`plan`).
+    tagging: Mutex<Option<tokio::task::JoinHandle<Result<()>>>>,
 }
 
 /// The coordinator of one project: plans jobs and keeps their records. It holds no row
@@ -255,6 +257,7 @@ impl Coordinator {
                 recipes,
                 outputs: Mutex::new(outputs.into_iter().collect()),
                 saved: tokio::sync::Mutex::new(Some(progress)),
+                tagging: Mutex::new(None),
             }),
         );
         Ok(())
@@ -907,13 +910,31 @@ impl Coordinator {
         // Their versions and tags, the live tables' and the op caches' snapshots, all
         // tables at once: each is a few round trips to the store.
         let snapshots = req.graph.ops.iter();
-        let snapshots =
-            snapshots.map(|op| fg_store::cache::snapshot(&self.tables, &op.name, &job_id));
-        let (read, live, _) = futures::try_join!(
-            try_join_all(unread.iter().map(|(_, t)| self.tag_latest(t, &job_id))),
-            try_join_all(live_tables.iter().map(|t| self.tag_latest(t, &job_id))),
+        let snapshots = snapshots.map(|op| fg_store::cache::snapshot(&self.tables, &op.name));
+        let (read, live, caches) = futures::try_join!(
+            try_join_all(unread.iter().map(|(_, t)| self.read_version(t))),
+            try_join_all(live_tables.iter().map(|t| self.read_version(t))),
             try_join_all(snapshots),
         )?;
+        // The tags name what the job read (`FOR VERSION AS OF '<job>'`) and keep it from GC;
+        // nothing in the job needs them, so they are written beside it and awaited at its end.
+        let tags: Vec<(String, u64)> = unread
+            .iter()
+            .map(|(_, t)| t)
+            .zip(&read)
+            .chain(live_tables.iter().zip(&live))
+            .filter(|(t, v)| **v > 0 && fg_store::sql::project_table(t).is_none())
+            .map(|(t, v)| (t.clone(), *v))
+            .chain(caches.into_iter().flatten())
+            .collect();
+        let tagging = {
+            let (tables, job) = (self.tables.clone(), job_id.clone());
+            tokio::spawn(async move {
+                try_join_all(tags.iter().map(|(t, v)| tables.tag(t, &job, *v)))
+                    .await
+                    .map(|_| ())
+            })
+        };
         for ((at, t), version) in unread.into_iter().zip(read) {
             fixed.insert(t, version);
             inputs[at]["version"] = version.into();
@@ -1013,6 +1034,7 @@ impl Coordinator {
                 recipes: recipes.clone(),
                 outputs: Mutex::default(),
                 saved: tokio::sync::Mutex::new(Some(BTreeMap::new())),
+                tagging: Mutex::new(Some(tagging)),
             }),
         );
         let versions = try_join_all(
@@ -1349,6 +1371,11 @@ impl Coordinator {
             self.count_failed(job_id, &mut progress).await?;
             return Ok(progress);
         };
+        let tagging = r.tagging.lock().unwrap().take();
+        if let Some(t) = tagging {
+            t.await
+                .map_err(|e| Error::Storage(format!("tagging the job's inputs: {e}")))??;
+        }
         let outputs = r.outputs.lock().unwrap().clone();
         try_join_all(outputs.iter().map(|t| async move {
             match self.tables.latest_version(t).await? {
@@ -1541,21 +1568,15 @@ impl Coordinator {
         Ok(())
     }
 
-    /// Tag the latest version of `table` with `job_id` (`FOR VERSION AS OF '<job>'`: the
-    /// version the job started reading); that version, 0 for no table.
-    /// The version a job reads of `table`, tagged with the job; a table of another project
-    /// (`project.table`, `org.project.table`) is read at its latest version, untagged: its
-    /// project keeps it.
-    async fn tag_latest(&self, table: &str, job_id: &str) -> Result<u64> {
+    /// The version a job reads of `table` (its latest, 0 for no table; the job tags it); a
+    /// table of another project (`project.table`, `org.project.table`) is read at its latest
+    /// version, untagged: its project keeps it.
+    async fn read_version(&self, table: &str) -> Result<u64> {
         if let Some((project, local)) = fg_store::sql::project_table(table) {
             let other = self.sql.sibling(project, local).await?;
             return Ok(other.tables().latest_version(local).await?.unwrap_or(0));
         }
-        let version = self.tables.latest_version(table).await?.unwrap_or(0);
-        if version > 0 {
-            self.tables.tag(table, job_id, version).await?;
-        }
-        Ok(version)
+        Ok(self.tables.latest_version(table).await?.unwrap_or(0))
     }
 
     /// Record the end of a job.

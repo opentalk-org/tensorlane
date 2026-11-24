@@ -417,13 +417,14 @@ class Machine:
 
 
 STORE = """
-import collections, io, json, sys, threading, urllib.parse
+import collections, io, json, os, sys, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from moto.server import DomainDispatcherApplication, create_backend_app
 
 app = DomainDispatcherApplication(create_backend_app)
 counts = collections.Counter()
 lock = threading.Lock()
+LOG = os.environ.get("FG_SIM_STORE_LOG")
 
 def counted(environ, start_response):
     if environ["PATH_INFO"] == "/_sim/stats":
@@ -433,6 +434,12 @@ def counted(environ, start_response):
         return [body]
     with lock:
         counts[environ["REQUEST_METHOD"]] += 1
+        # FG_SIM_STORE_LOG: one line per request (time, machine, method, key), to tell which
+        # code path makes the requests a case counts.
+        if LOG:
+            with open(LOG, "a") as f:
+                f.write(f"{time.time():.3f} {environ['REMOTE_ADDR']} {environ['REQUEST_METHOD']} "
+                        f"{environ['PATH_INFO']}?{environ['QUERY_STRING']}\\n")
     return app(environ, start_response)
 
 
@@ -547,7 +554,8 @@ class Sim:
         self.base.update(env)
         self.s3 = self.fabric.machine("s3", "0")
         self.coord = self.fabric.machine("coord", "0")
-        self.store_proc = self.s3.start([sys.executable, "-c", STORE, str(S3_PORT)], self._env(self.s3))
+        log = {k: v for k, v in os.environ.items() if k == "FG_SIM_STORE_LOG"}
+        self.store_proc = self.s3.start([sys.executable, "-c", STORE, str(S3_PORT)], self._env(self.s3, **log))
         self.store_proc.line("store up")
         self.s3_port = self.fabric.relay(self.s3, S3_PORT)
         self.s3_url = f"http://127.0.0.1:{self.s3_port}"

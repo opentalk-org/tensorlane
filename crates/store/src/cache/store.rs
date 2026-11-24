@@ -47,15 +47,13 @@ pub struct OpCache {
     snapshot: Option<Dataset>,
 }
 
-/// Index `cache:<op>` and tag its latest version with `job`, the version the job probes.
-/// GC keeps it, and the blobs its entries name, while the job is kept.
-pub async fn snapshot(tables: &Tables, op: &str, job: &str) -> Result<()> {
+/// Index `cache:<op>`: its table and the latest version, the one a job planned now probes
+/// once the caller tags it with the job (GC keeps it, and the blobs its entries name, while
+/// the job is kept).
+pub async fn snapshot(tables: &Tables, op: &str) -> Result<Option<(String, u64)>> {
     let table = format!("cache:{op}");
     index(tables, &table).await?;
-    if let Some(v) = tables.latest_version(&table).await? {
-        tables.tag(&table, job, v).await?;
-    }
-    Ok(())
+    Ok(tables.latest_version(&table).await?.map(|v| (table, v)))
 }
 
 impl OpCache {
