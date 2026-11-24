@@ -1172,7 +1172,14 @@ impl ControlPlane for RemoteControl {
         })
     }
 
-    fn covered(&self, table: &str, rows: Vec<fg_protocol::Covered>) -> BoxFuture<'_, Result<()>> {
+    fn cover(
+        &self,
+        _job: &str,
+        table: &str,
+        read: u64,
+        fragments: Vec<u64>,
+        consumers: Value,
+    ) -> BoxFuture<'_, Result<()>> {
         let table = table.to_string();
         Box::pin(async move {
             self.node
@@ -1184,7 +1191,9 @@ impl ControlPlane for RemoteControl {
                         "job": self.job.plan.job_id,
                         "generation": self.job.generation.load(Ordering::SeqCst),
                         "table": table,
-                        "rows": rows,
+                        "read": read,
+                        "fragments": fragments,
+                        "consumers": consumers,
                     }),
                 )
                 .await?;

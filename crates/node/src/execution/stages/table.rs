@@ -220,32 +220,18 @@ pub struct Pending {
 impl Pending {
     /// Record it when only this job changed the table's data since `read`: another writer
     /// may have changed what the consumers read.
+    /// The coordinator checks it: it holds the table's latest version and its commits.
     pub async fn record(&self, ctx: &Ctx) -> Result<()> {
-        let Some(ds) = ctx.tables.latest(&self.table).await? else {
-            return Ok(());
-        };
-        let upto = ds.version().version;
-        if upto > self.read {
-            let jobs = ctx
-                .sql
-                .catalog()
-                .version_jobs(&self.table, self.read, upto)
-                .await?;
-            let ours = ctx
-                .tables
-                .data_versions(&self.table, self.read, upto)
-                .await?
-                .iter()
-                .all(|v| {
-                    jobs.get(v)
-                        .is_some_and(|j| j.as_deref() == Some(ctx.job_id.as_str()))
-                });
-            if !ours {
-                return Ok(());
-            }
-        }
-        let rows = fg_store::coverage::covered(&ds, &self.consumers, &self.fragments);
-        ctx.control.covered(&self.table, rows).await
+        let consumers = serde_json::to_value(&self.consumers).map_err(Error::protocol)?;
+        ctx.control
+            .cover(
+                &ctx.job_id,
+                &self.table,
+                self.read,
+                self.fragments.clone(),
+                consumers,
+            )
+            .await
     }
 }
 

@@ -13,11 +13,13 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::Catalog;
 
 /// What one consumer's cells in a fragment depend on.
+#[derive(Serialize, Deserialize)]
 pub struct Consumer {
     /// The column (or reader) it writes.
     pub name: String,
     /// Its effective base: the call base plus everything else its keys hash that is not
     /// read from the row.
+    #[serde(with = "key_hex")]
     pub base: Key,
     /// What it reads, in parameter order: a label of the parameter and the fields.
     pub reads: Vec<(String, Read)>,
@@ -26,6 +28,7 @@ pub struct Consumer {
     pub keeps_rows: bool,
 }
 
+#[derive(Serialize, Deserialize)]
 pub enum Read {
     /// A column, or a field of a struct column, with its whole subtree.
     Path(Vec<String>),
@@ -97,6 +100,58 @@ pub fn uncovered(ds: &Dataset, consumers: &[Consumer], rows: &Rows) -> Vec<Fragm
         })
         .cloned()
         .collect()
+}
+
+mod key_hex {
+    use fg_core::Key;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(k: &Key, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&k.to_hex())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Key, D::Error> {
+        let s = String::deserialize(d)?;
+        Key::from_hex(&s).ok_or_else(|| serde::de::Error::custom("not a key"))
+    }
+}
+
+/// After a job's cells of `table` committed: record the coverage of the `fragments` it read
+/// at version `read` for `consumers`, when only `job` changed the table's data since (another
+/// writer may have changed what the consumers read). Versions the catalog records are data
+/// versions; any other is read to tell (index, compaction and config versions keep data).
+pub async fn record(
+    tables: &crate::tables::Tables,
+    catalog: &Catalog,
+    job: &str,
+    table: &str,
+    read: u64,
+    fragments: &[u64],
+    consumers: &[Consumer],
+) -> Result<()> {
+    let Some(ds) = tables.latest(table).await? else {
+        return Ok(());
+    };
+    let upto = ds.version().version;
+    if upto > read {
+        let jobs = catalog.version_jobs(table, read, upto).await?;
+        if jobs.values().any(|j| j.as_deref() != Some(job)) {
+            return Ok(());
+        }
+        let unknown = (read + 1..=upto).any(|v| !jobs.contains_key(&v));
+        if unknown
+            && !tables
+                .data_versions(table, read, upto)
+                .await?
+                .iter()
+                .all(|v| jobs.contains_key(v))
+        {
+            return Ok(());
+        }
+    }
+    catalog
+        .cover(table, &covered(&ds, consumers, fragments))
+        .await
 }
 
 /// The coverage rows of `fragments` in `ds` for each consumer.

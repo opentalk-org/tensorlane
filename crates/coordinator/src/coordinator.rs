@@ -1663,9 +1663,29 @@ impl Coordinator {
 }
 
 impl ControlPlane for Coordinator {
-    fn covered(&self, table: &str, rows: Vec<fg_protocol::Covered>) -> BoxFuture<'_, Result<()>> {
-        let table = table.to_string();
-        Box::pin(async move { self.catalog.cover(&table, &rows).await })
+    fn cover(
+        &self,
+        job: &str,
+        table: &str,
+        read: u64,
+        fragments: Vec<u64>,
+        consumers: serde_json::Value,
+    ) -> BoxFuture<'_, Result<()>> {
+        let (job, table) = (job.to_string(), table.to_string());
+        Box::pin(async move {
+            let consumers: Vec<fg_store::coverage::Consumer> =
+                serde_json::from_value(consumers).map_err(Error::protocol)?;
+            fg_store::coverage::record(
+                &self.tables,
+                &self.catalog,
+                &job,
+                &table,
+                read,
+                &fragments,
+                &consumers,
+            )
+            .await
+        })
     }
 
     fn committed(&self, record: CommitRecord) -> BoxFuture<'_, Result<u64>> {

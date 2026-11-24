@@ -135,9 +135,17 @@ pub trait ControlPlane: Send + Sync {
     /// The version `report_produced` reported for `table`, asked by a partition lease;
     /// `None` until the home node reported it.
     fn produced(&self, table: &str) -> BoxFuture<'_, Result<Option<u64>>>;
-    /// Record coverage of `table` after the stage's cells committed; a stale lease's rows
-    /// are refused.
-    fn covered(&self, table: &str, rows: Vec<Covered>) -> BoxFuture<'_, Result<()>>;
+    /// After the stage's cells committed: record the coverage of the `fragments` of `table`
+    /// job `job` read at version `read`, for `consumers` (`fg_store::coverage::Consumer`s);
+    /// a stale lease's are refused.
+    fn cover(
+        &self,
+        job: &str,
+        table: &str,
+        read: u64,
+        fragments: Vec<u64>,
+        consumers: serde_json::Value,
+    ) -> BoxFuture<'_, Result<()>>;
 }
 
 /// Where the processes of one worker definition run in a job: `count` processes on node

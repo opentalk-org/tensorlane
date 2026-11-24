@@ -162,9 +162,15 @@ impl Server {
                 let job = arg_str(args, "job")?;
                 self.check_generation(project()?, job, args["generation"].as_u64().unwrap_or(0))?;
                 let host = self.project(project()?).await?;
-                let rows: Vec<fg_protocol::Covered> = parse(arg(args, "rows")?)?;
+                let fragments: Vec<u64> = parse(arg(args, "fragments")?)?;
                 host.coordinator
-                    .covered(arg_str(args, "table")?, rows)
+                    .cover(
+                        job,
+                        arg_str(args, "table")?,
+                        args["read"].as_u64().unwrap_or(0),
+                        fragments,
+                        arg(args, "consumers")?.clone(),
+                    )
                     .await?;
                 Ok(Value::Null)
             }
