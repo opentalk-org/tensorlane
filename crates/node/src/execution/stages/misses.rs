@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::batching::{Batcher, Dispatch, Outcome, Policy};
+use crate::batching::{Batcher, Dispatch, Fit, Outcome, Policy};
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, new_null_array};
 use arrow::compute::interleave;
 use arrow::datatypes::{DataType, Field, Schema};
@@ -20,8 +20,14 @@ use crate::execution::util::{cast_to, common_type, is_user_column};
 use crate::execution::worker::{RowError, RowsRequest, RowsResponse};
 
 impl Outcome for RowsResponse {
-    fn out_of_memory(&self) -> bool {
-        self.errors.iter().any(|e| e.out_of_memory)
+    fn fit(&self, rows: usize) -> Fit {
+        if self.errors.iter().any(|e| e.out_of_memory) {
+            Fit::OutOfMemory
+        } else if !self.errors.is_empty() && self.errors.len() >= rows {
+            Fit::Failed
+        } else {
+            Fit::Ran
+        }
     }
 }
 

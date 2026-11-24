@@ -155,7 +155,6 @@ def batch_fails_on_two(xs: list[int]) -> list[int]:
     return xs
 
 
-@xfail("J: one row's exception fails its whole batch")
 def test_one_bad_row_fails_only_itself_in_a_batch(p):
     t = p.table("t", [{"id": f"k{i}", "x": i} for i in range(6)])
     t["y"] = fg.op(batch_fails_on_two, batch=fg.Batch(max_items=8, max_wait_ms=500), retries=1)(t.x)
@@ -180,7 +179,6 @@ def onnx_oom_above_two(xs: list[int]) -> list[int]:
     return xs
 
 
-@xfail("J: ONNX out-of-memory is not split (workers/inprocess.py:342)")
 def test_an_onnx_out_of_memory_batch_is_split(p):
     t = p.table("t", [{"id": f"k{i}", "x": i} for i in range(8)])
     t["y"] = fg.op(onnx_oom_above_two, batch=fg.Batch(max_items=8, max_wait_ms=500), retries=1)(t.x)

@@ -1,8 +1,9 @@
 //! Dynamic batching for 1→1 ops with `batch=` (design §7): one queue per op, call
 //! arguments and input schema. The queue takes a window of pending rows from every caller,
 //! sorts it by cost, and packs batches of at most `max_items` rows and `max_cost` cost,
-//! waiting at most `max_wait` for a batch to fill. A batch whose outcome reports running
-//! out of memory is split in half and both halves are sent again; a single row is final.
+//! waiting at most `max_wait` for a batch to fill. A batch that runs out of memory or fails
+//! in every row is split in half and both halves are sent again, so a bad row fails alone
+//! after about log2 n calls; a single row is final.
 //! Batching only decides placement: it never touches keys or values.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -33,10 +34,20 @@ pub struct Policy {
     pub inflight: usize,
 }
 
+/// How a packed batch of `rows` rows went, from what its worker returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fit {
+    /// Some rows or all have values.
+    Ran,
+    /// Every row failed: split the batch and retry, so that only a bad row fails.
+    Failed,
+    /// The batch ran out of memory: split it, retry, and send fewer batches at once.
+    OutOfMemory,
+}
+
 /// What a worker returned for one packed batch.
 pub trait Outcome: Send + Sync + 'static {
-    /// The batch ran out of memory as a whole: split it and retry.
-    fn out_of_memory(&self) -> bool;
+    fn fit(&self, rows: usize) -> Fit;
 }
 
 /// The share of one packed batch that belongs to one submission.
@@ -258,7 +269,8 @@ impl<O: Outcome> Queue<O> {
             Ok(o) => o,
             Err(e) => return self.fail(&chunk, e),
         };
-        if outcome.out_of_memory() {
+        let fit = outcome.fit(chunk.len());
+        if fit == Fit::OutOfMemory {
             self.limit = (self.limit / 2).max(1);
             self.fitted = 0;
         } else {
@@ -268,7 +280,7 @@ impl<O: Outcome> Queue<O> {
                 self.fitted = 0;
             }
         }
-        if outcome.out_of_memory() && chunk.len() > 1 {
+        if fit != Fit::Ran && chunk.len() > 1 {
             self.resent.extend(chunk.iter().copied());
             let mut first = chunk;
             let second = first.split_off(first.len() / 2);
@@ -342,8 +354,8 @@ mod tests {
     }
 
     impl Outcome for Echo {
-        fn out_of_memory(&self) -> bool {
-            self.oom
+        fn fit(&self, _rows: usize) -> Fit {
+            if self.oom { Fit::OutOfMemory } else { Fit::Ran }
         }
     }
 
@@ -493,6 +505,41 @@ mod tests {
         let waited = start.elapsed();
         assert!(waited >= Duration::from_millis(20), "{waited:?}");
         assert!(waited < Duration::from_millis(500), "{waited:?}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_batch_is_split_until_the_bad_row_fails_alone() {
+        struct Rows(Vec<i64>);
+        impl Outcome for Rows {
+            fn fit(&self, _rows: usize) -> Fit {
+                if self.0.contains(&2) {
+                    Fit::Failed
+                } else {
+                    Fit::Ran
+                }
+            }
+        }
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let s = seen.clone();
+        let d: Dispatch<Rows> = Arc::new(move |b: RecordBatch| {
+            let values: Vec<i64> = b.column(0).as_primitive::<Int64Type>().values().to_vec();
+            s.lock().unwrap().push(values.clone());
+            Box::pin(async move { Ok(Rows(values)) })
+        });
+        let b = Batcher::spawn(policy(8, None), d);
+        let parts = b
+            .submit(rows(&[0, 1, 2, 3, 4, 5, 6, 7]), vec![0.0; 8])
+            .await
+            .unwrap();
+        let failed: Vec<&Vec<i64>> = parts
+            .iter()
+            .map(|p| &p.outcome.0)
+            .filter(|v| v.contains(&2))
+            .collect();
+        assert_eq!(failed, vec![&vec![2]]);
+        assert_eq!(parts.iter().map(|p| p.rows.len()).sum::<usize>(), 8);
+        let calls = seen.lock().unwrap().len();
+        assert_eq!(calls, 7, "8 → 4+4 → 2+2 → 1+1: {:?}", seen.lock().unwrap());
     }
 
     #[tokio::test]

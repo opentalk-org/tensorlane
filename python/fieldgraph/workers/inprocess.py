@@ -338,8 +338,13 @@ def _seeded(value: int | None, fn: Callable[..., Any], kwargs: dict[str, Any]) -
     return fn(**kwargs)
 
 
+# The messages of torch and CUDA ("out of memory") and of ONNX Runtime's BFCArena.
+_OOM_TEXT = ("out of memory", "failed to allocate memory")
+
+
 def _failure(e: BaseException) -> _Failure:
-    oom = type(e).__name__ in ("OutOfMemoryError", "MemoryError") or "out of memory" in str(e).lower()
+    text = str(e).lower()
+    oom = type(e).__name__ in ("OutOfMemoryError", "MemoryError") or any(m in text for m in _OOM_TEXT)
     return _Failure(type(e).__name__, str(e), "".join(traceback.format_exception(e)), oom)
 
 
