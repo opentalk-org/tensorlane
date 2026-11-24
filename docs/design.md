@@ -1396,9 +1396,11 @@ changes only how v1 is laid out across machines, never what a user sees.
   the Deployment and the node runtime's DaemonSet (not yet run on a real cluster).
 
 **Scale-out (10–100 machines), each invisible to the API:**
-- **Partitions.** Rows are assigned to P partitions (fixed per project, default 1024) by
-  hash of their root `_id`; descendants follow their `_parent`. The coordinator leases
-  partitions to nodes, and overloaded nodes hand some off.
+- **Partitions.** A split job leases P partitions (fixed per project, default 1024) to
+  nodes. Tables with at least two fragments per node split by fragment (a Fibonacci hash of
+  the fragment id), so each lease reads only its own fragments; smaller ones split by row
+  (hash of the root `_id`; descendants follow their `_parent`). Overloaded nodes hand
+  partitions off.
 - **Per-machine commit logs.** Each machine writes one log per ~10 s for all its partitions,
   with a footer index for ranged reads; a partition lease's end goes in the next one, and
   a machine with no next lease writes its log at once. A log is one PUT, plus one data

@@ -977,11 +977,12 @@ def test_an_unchanged_rerun_adds_one_call_per_op_of_every_shape(p):
     )
     first = rows(p, query, [p.run(*targets).wait().id])
     j = p.run(*targets).wait()
-    # A call that hits is one row with its call key; 1→N parents that hit sum into one.
+    # A call that hits is one row with its call key.
     assert rows(p, query, [j.id]) == [{**c, "rows_in": 0, "rows_cached": 1} for c in first]
     assert [r["op"] for r in first] == ["count_rows", "numbers", "six_rows"]
-    hits = "SELECT call_key, rows_in, rows_out, rows_cached FROM fg.calls WHERE job = ? AND op = 'split3'"
-    assert rows(p, hits, [j.id]) == [{"call_key": None, "rows_in": 4, "rows_out": 12, "rows_cached": 4}]
+    # A 1→N op whose parents are all covered reads none of them: it adds no call.
+    hits = "SELECT call_key FROM fg.calls WHERE job = ? AND op = 'split3'"
+    assert rows(p, hits, [j.id]) == []
 
 
 def test_refreshing_an_op_the_job_does_not_run_is_an_error(p):

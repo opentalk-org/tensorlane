@@ -109,6 +109,30 @@ def pipeline(p, m, n):
     return t, words
 
 
+def test_a_table_of_many_fragments_splits_by_fragment(tmp_path, monkeypatch, module, counter):
+    # 8 fragments on 2 nodes: each lease reads only its own fragments, so the rows read add
+    # up to the table, not twice it, and both nodes compute.
+    c = Cluster(tmp_path)
+    try:
+        for h in ("a", "b"):
+            c.node(h)
+        m = ops(module, counter.path)
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": "r0", "x": 0}])
+        for k in range(8):
+            t.append([{"id": f"r{k}-{i}", "x": 1 + k * 50 + i} for i in range(50)])
+        t["d"] = fg.op(m.double)(t.x)
+        job = p.run(t.d).wait(180)
+        assert job.status == "succeeded", job._error
+        doubled = [e for e in counter() if e["op"] == "double"]
+        assert sorted(e["x"] for e in doubled) == list(range(401)), "each row computed once"
+        assert {e["host"] for e in doubled} == {"a", "b"}
+        read = rows(p, "SELECT sum(read) AS n FROM fg.edges WHERE job = ? AND op = 'double'", [job.id])
+        assert read == [{"n": 401}]
+    finally:
+        c.close()
+
+
 def test_per_row_work_splits_by_partition_across_nodes(tmp_path, monkeypatch, module, counter):
     c = Cluster(tmp_path)
     try:

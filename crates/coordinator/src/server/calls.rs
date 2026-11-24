@@ -709,6 +709,7 @@ impl Server {
             code: None,
             declared: Default::default(),
             partition: None,
+            split_rows: false,
             partitions: 1024,
             new_tables: Default::default(),
             split: None,

@@ -642,6 +642,9 @@ impl TableStage {
                 }
                 let coverable = consumers.is_some() && by_reader.iter().all(Option::is_some);
                 let mut pending = Vec::new();
+                // A lease reads only its own fragments (design §7).
+                let by_fragment = ctx.plan.partition.filter(|_| !ctx.plan.split_rows);
+                let mine = |f: &u64| by_fragment.is_none_or(|r| r.contains_fragment(*f));
                 let fresh = match &ds {
                     Some(ds) if coverable => {
                         let rows = ctx.sql.catalog().coverage(&this.table).await?;
@@ -649,26 +652,43 @@ impl TableStage {
                         let mut union: std::collections::BTreeMap<u64, _> =
                             fg_store::coverage::uncovered(ds, own, &rows)
                                 .into_iter()
+                                .filter(|f| mine(&f.id))
                                 .map(|f| (f.id, f))
                                 .collect();
                         for (r, c) in outs.iter_mut().zip(by_reader) {
                             let c = c.expect("coverable");
-                            let mine =
-                                fg_store::coverage::uncovered(ds, std::slice::from_ref(&c), &rows);
-                            let ids: Vec<u64> = mine.iter().map(|f| f.id).collect();
+                            let theirs: Vec<_> =
+                                fg_store::coverage::uncovered(ds, std::slice::from_ref(&c), &rows)
+                                    .into_iter()
+                                    .filter(|f| mine(&f.id))
+                                    .collect();
+                            let ids: Vec<u64> = theirs.iter().map(|f| f.id).collect();
                             r.only = Some(ids.iter().copied().collect());
                             pending.push((c, ids));
-                            union.extend(mine.into_iter().map(|f| (f.id, f)));
+                            union.extend(theirs.into_iter().map(|f| (f.id, f)));
                         }
                         this.count_skipped(&ctx, ds, &union);
                         Some(union.into_values().collect::<Vec<_>>())
                     }
                     Some(ds) => {
-                        let all: Vec<u64> = ds.manifest().fragments.iter().map(|f| f.id).collect();
+                        let all: Vec<u64> = ds
+                            .manifest()
+                            .fragments
+                            .iter()
+                            .map(|f| f.id)
+                            .filter(mine)
+                            .collect();
                         for c in by_reader.into_iter().flatten() {
                             pending.push((c, all.clone()));
                         }
-                        None
+                        by_fragment.map(|_| {
+                            ds.manifest()
+                                .fragments
+                                .iter()
+                                .filter(|f| mine(&f.id))
+                                .cloned()
+                                .collect::<Vec<_>>()
+                        })
                     }
                     None => None,
                 };
@@ -702,8 +722,8 @@ impl TableStage {
                                 return Ok(None);
                             };
                             let mut b = b;
-                            if let Some(r) = ctx.plan.partition {
-                                b = in_partitions(&b, r)?;
+                            if let Some(r) = ctx.plan.partition.filter(|_| ctx.plan.split_rows) {
+                                b = in_partitions(&b, r, true)?;
                             }
                             if let Some(l) = left.as_mut() {
                                 b = b.slice(0, b.num_rows().min(*l));
@@ -1256,7 +1276,10 @@ impl TableStage {
                         t.scan = None;
                         continue;
                     };
-                    let b = in_partitions(&b, ctx.plan.partition.unwrap())?;
+                    let b = match ctx.plan.split_rows {
+                        true => in_partitions(&b, ctx.plan.partition.unwrap(), true)?,
+                        false => b,
+                    };
                     let b = after_pos(&b, t.last.as_deref())?;
                     if b.num_rows() == 0 {
                         continue;
@@ -1276,10 +1299,12 @@ impl TableStage {
                 let version = ds.as_ref().map_or(0, |d| d.version().version);
                 t.done = t.end.is_some_and(|v| version >= v);
                 if let Some(ds) = ds {
+                    let lease = ctx.plan.partition.unwrap();
                     let fresh: Vec<_> = ds
                         .get_fragments()
                         .iter()
                         .filter(|f| t.read.insert(f.id() as u64))
+                        .filter(|f| ctx.plan.split_rows || lease.contains_fragment(f.id() as u64))
                         .map(|f| f.metadata().clone())
                         .collect();
                     if !fresh.is_empty() {
@@ -1423,7 +1448,7 @@ impl TableStage {
         while let Some(m) = msgs.try_next().await? {
             let mut b = m.batch;
             if let Some(r) = ctx.plan.partition {
-                b = in_partitions(&b, r)?;
+                b = in_partitions(&b, r, ctx.plan.split_rows)?;
             }
             if m.kind.is_deleted() {
                 let ids = b.project(&[b.schema().index_of("_id").map_err(Error::storage)?]);
@@ -1615,7 +1640,7 @@ impl TableStage {
 
     /// Compute one column for a batch. Returns the batch with the column set and whether
     /// any cell changed.
-    /// The partition of row `i`: that of its root `_id` (design §7).
+    /// The partition label of row `i` in `fg.calls`: that of its root `_id` (design §7).
     fn partition_of(&self, batch: &RecordBatch, i: usize) -> u32 {
         let root = ["_parent", "_id"].iter().find_map(|c| {
             let a = batch.column_by_name(c)?.as_string_opt::<i32>()?;
@@ -1658,6 +1683,7 @@ async fn reread(
         v => {
             let mut scan = tables.at(table, v).await?.scan();
             scan.project(&["_id", "_parent"]).map_err(Error::storage)?;
+            scan.with_row_address();
             scan.batch_size(batch_rows);
             Some(scan.try_into_stream().await.map_err(Error::storage)?)
         }
@@ -1693,24 +1719,37 @@ fn last_pos(b: &RecordBatch) -> Result<Option<Vec<u64>>> {
     Ok(crate::execution::split::positions(&b.slice(b.num_rows().saturating_sub(1), 1))?.pop())
 }
 
-fn in_partitions(b: &RecordBatch, r: fg_core::PartitionRange) -> Result<RecordBatch> {
-    use arrow::array::{BooleanArray, StringArray};
-    let ids = b
-        .column_by_name("_id")
-        .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-        .ok_or_else(|| Error::Storage("a scanned batch has no _id".into()))?;
-    let parents = b
-        .column_by_name("_parent")
-        .and_then(|c| c.as_any().downcast_ref::<StringArray>());
-    let keep: BooleanArray = (0..b.num_rows())
-        .map(|i| {
-            let root = match parents {
-                Some(p) if p.is_valid(i) => p.value(i),
-                _ => ids.value(i),
-            };
-            Some(r.contains_hash(fg_core::partition_hash(root)))
-        })
-        .collect();
+/// The rows of `b` the lease `r` holds (design §7): by root `_id` when the job splits rows,
+/// else by fragment (`_rowaddr`).
+fn in_partitions(b: &RecordBatch, r: fg_core::PartitionRange, rows: bool) -> Result<RecordBatch> {
+    use arrow::array::{AsArray, BooleanArray, StringArray};
+    let keep: BooleanArray = if rows {
+        let ids = b
+            .column_by_name("_id")
+            .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+            .ok_or_else(|| Error::Storage("a scanned batch has no _id".into()))?;
+        let parents = b
+            .column_by_name("_parent")
+            .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+        (0..b.num_rows())
+            .map(|i| {
+                let root = match parents {
+                    Some(p) if p.is_valid(i) => p.value(i),
+                    _ => ids.value(i),
+                };
+                Some(r.contains_hash(fg_core::partition_hash(root)))
+            })
+            .collect()
+    } else {
+        let addrs = b
+            .column_by_name(ROWADDR_COLUMN)
+            .and_then(|c| c.as_primitive_opt::<arrow::datatypes::UInt64Type>())
+            .ok_or_else(|| Error::Storage("a scanned batch has no _rowaddr".into()))?;
+        addrs
+            .iter()
+            .map(|a| Some(a.is_some_and(|a| r.contains_fragment(a >> 32))))
+            .collect()
+    };
     arrow::compute::filter_record_batch(b, &keep).map_err(Error::storage)
 }
 

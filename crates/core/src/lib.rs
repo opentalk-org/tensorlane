@@ -22,7 +22,7 @@ pub use memory::{
     Budget, FLOOR_BATCHES, Holder, MEMORY_SETTINGS, MIN_BUFFERS, STORED_WINDOW, headroom,
     machine_gpus, machine_memory, parse_limit, parse_memory, parse_size, thread_stack,
 };
-pub use partition::{PART_SPACE, PartitionRange, partition_hash, partition_of};
+pub use partition::{PART_SPACE, PartitionRange, fragment_class, partition_hash, partition_of};
 
 /// Bytes of one piece of a blob as it is written, read or sent: a larger blob never sits
 /// whole in memory.

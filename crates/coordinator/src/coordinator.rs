@@ -221,6 +221,18 @@ fn recipe_op_key(
 }
 
 impl Coordinator {
+    /// Fragments the latest versions of `tables` hold together (0 for a table not written
+    /// yet): a split job leases fragments, so fewer than two per node leave nodes idle.
+    pub async fn fragments(&self, tables: &[String]) -> Result<usize> {
+        let mut n = 0;
+        for t in tables {
+            if let Some(ds) = self.tables.latest(t).await? {
+                n += ds.manifest().fragments.len();
+            }
+        }
+        Ok(n)
+    }
+
     /// Take back a job an earlier coordinator process planned and that still runs (a
     /// restart): its recipes count for conflicts again, and its outputs get tagged when it
     /// ends.
@@ -1037,6 +1049,7 @@ impl Coordinator {
             code: Some(req.code),
             declared,
             partition: None,
+            split_rows: false,
             partitions: self.catalog.partitions(None).await?,
             split: None,
             idle_ms: req.idle_ms,

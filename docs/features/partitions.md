@@ -10,9 +10,14 @@ side).
 
 ## Partitions
 
-- A row belongs to partition `hash(root _id) mod P`: BLAKE3 of the root `_id`, its first 8
-  bytes as a little-endian integer, modulo 65536, modulo P. A 1→N child's root is its
-  `_parent` (one level).
+- A split job divides its tables by fragment when they hold at least two fragments per
+  node: fragment `id` belongs to partition `fragment_class(id) mod P`, a Fibonacci hash of the
+  id into 0..65536, so each lease reads only its own fragments, spread all along the table.
+- With fewer fragments (small tables) it divides them by row: a row belongs to partition
+  `hash(root _id) mod P`, BLAKE3 of the root `_id`, its first 8 bytes as a little-endian
+  integer, modulo 65536, modulo P, and every lease reads the table and keeps its rows. A 1→N
+  child's root is its `_parent` (one level). The coordinator picks the mode per job
+  (`JobPlan.split_rows`); `fg.calls.partition` is always the row's root `_id` partition.
 - P is fixed when a project is created: `FG_PARTITIONS` of the `fg server` that creates it
   (default 1024, a power of two up to 65536). A server started later with a different
   `FG_PARTITIONS` refuses the project ("the partition count is fixed").

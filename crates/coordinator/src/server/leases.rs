@@ -11,6 +11,20 @@ pub(super) fn handoff_after() -> std::time::Duration {
     )
 }
 
+/// The tables the per-row calls of a job iterate.
+fn row_tables(plan: &JobPlan) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for n in &plan.graph.nodes {
+        if let fg_protocol::NodeKind::Call {
+            row_table: Some(t), ..
+        } = &n.kind
+        {
+            out.insert(t.clone());
+        }
+    }
+    out.into_iter().collect()
+}
+
 /// Whether a job's work splits by partition: only per-row ops over committed tables (no
 /// streaming, source or value calls, views, loops, live tables or `limit`). Everything
 /// else runs whole on one node runtime.
@@ -164,6 +178,9 @@ impl Server {
         let seeing: Vec<Arc<NodeEntry>> =
             nodes.iter().filter(|n| sees(n, &roots)).cloned().collect();
         if seeing.len() > 1 && partitionable(&plan) {
+            let mut plan = plan;
+            plan.split_rows =
+                host.coordinator.fragments(&row_tables(&plan)).await? < 2 * seeing.len();
             return self
                 .lease_chunked(job_id, &project, &host, plan, seeing)
                 .await;
@@ -370,11 +387,18 @@ impl Server {
         let Some(home_addr) = home.addr.clone() else {
             return Ok(false);
         };
+        let split_rows = host
+            .coordinator
+            .fragments(&tables.iter().cloned().collect::<Vec<_>>())
+            .await?
+            < 2 * leasing.len();
+        part.split_rows = split_rows;
         let count = host.catalog.partitions(None).await?;
         // One lease per node: the home node merges the leases' rows by `_pos`, and every
         // range holds rows all along the table, so a queued lease would stall the merge.
         let ranges = PartitionRange::split(count, leasing.len() as u32);
         let mut plan = plan.clone();
+        plan.split_rows = split_rows;
         plan.split = Some(fg_protocol::SplitPlan {
             home: home.id.clone(),
             home_addr,

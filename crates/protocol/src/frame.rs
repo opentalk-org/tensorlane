@@ -335,6 +335,7 @@ mod tests {
             code: None,
             declared: [("double".to_string(), "v1".to_string())].into(),
             partition: None,
+            split_rows: false,
             partitions: 1024,
             new_tables: Default::default(),
             split: None,

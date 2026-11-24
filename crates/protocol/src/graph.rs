@@ -480,6 +480,11 @@ pub struct JobPlan {
     /// The partitions this run covers (a partition lease, design §7); `None`: every row.
     #[serde(default)]
     pub partition: Option<fg_core::PartitionRange>,
+    /// How a split job divides its tables (design §7): by fragment (each lease reads only
+    /// its own fragments), or, for tables with fewer than two fragments per node, by row
+    /// (each lease reads them all and keeps the rows whose root `_id` hashes into it).
+    #[serde(default)]
+    pub split_rows: bool,
     /// The project's partition count when the job was planned (design §7).
     pub partitions: u32,
     /// Tables of the graph with no version when the job was planned: nothing of an earlier
