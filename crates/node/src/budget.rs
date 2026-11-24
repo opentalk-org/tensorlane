@@ -1,8 +1,9 @@
-//! The node's one disk budget (`FG_DISK_CACHE`) over its caches: every project's blob and
-//! block cache, worker envs, unpacked images, code bundles and model weights (`HF_HOME`,
-//! `TORCH_HOME`). Past the budget the least recently used units go, kept
-//! ones (`disk_cache=True` tables, call values) last; pinned units stay. Sizes count a
-//! hard-linked file once.
+//! The node's disk budget over its caches. Data caches (every project's blob and block
+//! cache, code bundles) stay within `FG_DISK_CACHE`: past it the least recently used units
+//! go, kept ones (`disk_cache=True` tables, call values) last. Worker envs and unpacked
+//! images, which cost minutes to rebuild, go only when the disk itself has less than
+//! `LOW_DISK` free, least recently used first. Pinned units always stay. Sizes count a
+//! hard-linked file once. Model weights (`HF_HOME`, `TORCH_HOME`) are the user's.
 
 use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
@@ -50,8 +51,53 @@ fn size(path: &Path, seen: &mut HashSet<(u64, u64)>) -> u64 {
     n
 }
 
+/// The share of the disk that must stay free before envs and images are evicted.
+pub(crate) const LOW_DISK: f64 = 0.10;
+
 /// Remove units until what all of them hold fits `budget`. The paths removed.
-pub(crate) fn sweep(mut units: Vec<Unit>, budget: u64, now: SystemTime) -> Vec<PathBuf> {
+pub(crate) fn sweep(units: Vec<Unit>, budget: u64, now: SystemTime) -> Vec<PathBuf> {
+    sweep_with(units, now, |_| budget)
+}
+
+/// Remove units until `need` bytes are freed. The paths removed.
+pub(crate) fn free_up(units: Vec<Unit>, need: u64, now: SystemTime) -> Vec<PathBuf> {
+    if need == 0 {
+        return Vec::new();
+    }
+    sweep_with(units, now, |held| held.saturating_sub(need))
+}
+
+/// Bytes the disk holding `path` lacks to have `LOW_DISK` of it free (`df`, POSIX output;
+/// 0 when it cannot tell).
+pub(crate) fn disk_shortfall(path: &Path) -> u64 {
+    let Ok(out) = std::process::Command::new("df")
+        .arg("-Pk")
+        .arg(path)
+        .output()
+    else {
+        return 0;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let f: Vec<f64> = text
+        .lines()
+        .nth(1)
+        .unwrap_or_default()
+        .split_whitespace()
+        .skip(1)
+        .take(3)
+        .filter_map(|x| x.parse().ok())
+        .collect();
+    let [total, _used, free] = f[..] else {
+        return 0;
+    };
+    ((total * LOW_DISK - free) * 1024.0).max(0.0) as u64
+}
+
+fn sweep_with(
+    mut units: Vec<Unit>,
+    now: SystemTime,
+    budget_of: impl FnOnce(u64) -> u64,
+) -> Vec<PathBuf> {
     for u in &mut units {
         if now.duration_since(u.used).unwrap_or_default() < RECENT {
             u.hold = Hold::Pinned;
@@ -68,6 +114,7 @@ pub(crate) fn sweep(mut units: Vec<Unit>, budget: u64, now: SystemTime) -> Vec<P
         })
         .collect();
     let mut held: u64 = sized.iter().map(|(_, n)| n).sum();
+    let budget = budget_of(held);
     let mut gone = Vec::new();
     while held > budget
         && let Some((u, n)) = sized.pop().filter(|(u, _)| u.hold != Hold::Pinned)
@@ -79,7 +126,7 @@ pub(crate) fn sweep(mut units: Vec<Unit>, budget: u64, now: SystemTime) -> Vec<P
     }
     if held > budget {
         tracing::warn!(
-            "node caches hold {} MB, over FG_DISK_CACHE ({} MB): the rest is in use or kept recently",
+            "node caches hold {} MB, over their budget ({} MB): the rest is in use or used recently",
             held >> 20,
             budget >> 20
         );
@@ -111,21 +158,6 @@ pub(crate) fn used(path: &Path) -> SystemTime {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
         .unwrap_or(SystemTime::UNIX_EPOCH)
-}
-
-/// The newest modification time of anything under `path` (a download writes inside it).
-pub(crate) fn newest(path: &Path) -> SystemTime {
-    let mut t = used(path);
-    if path.is_dir()
-        && let Ok(d) = std::fs::read_dir(path)
-    {
-        for e in d.flatten() {
-            if !e.file_type().is_ok_and(|f| f.is_symlink()) {
-                t = t.max(newest(&e.path()));
-            }
-        }
-    }
-    t
 }
 
 /// Mark `path` used now.
@@ -191,5 +223,26 @@ mod tests {
         assert!(!a.exists() && b.exists() && kept.exists() && pinned.exists() && fresh.exists());
         let units = vec![unit(&b, 2, Hold::Cache), unit(&kept, 0, Hold::Kept)];
         assert_eq!(sweep(units, 0, SystemTime::now()), vec![b, kept]);
+    }
+
+    #[test]
+    fn free_up_frees_what_the_disk_lacks_oldest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = SystemTime::now() - 3 * RECENT;
+        let units: Vec<Unit> = (0..3)
+            .map(|i| {
+                let p = dir.path().join(format!("env{i}"));
+                std::fs::write(&p, vec![1u8; 64 << 10]).unwrap();
+                Unit {
+                    path: p,
+                    used: old + Duration::from_secs(i),
+                    hold: Hold::Cache,
+                }
+            })
+            .collect();
+        assert!(free_up(Vec::new(), 1, SystemTime::now()).is_empty());
+        let gone = free_up(units, 100 << 10, SystemTime::now());
+        assert_eq!(gone, vec![dir.path().join("env0"), dir.path().join("env1")]);
+        assert!(dir.path().join("env2").exists());
     }
 }

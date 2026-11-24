@@ -2730,21 +2730,19 @@ def test_a_node_runs_with_a_large_static_tls_reserve(cluster, monkeypatch, modul
 
 
 def test_a_node_keeps_its_caches_within_one_disk_budget(cluster, monkeypatch, module, counter):
-    # Over FG_DISK_CACHE, the node removes the env no worker used for an hour, keeps the
-    # one just used, and still runs jobs within the budget.
+    # FG_DISK_CACHE bounds data caches only: an env, which takes minutes to rebuild, stays
+    # under a tiny budget while the disk has room, and jobs still run.
     envs = cluster.tmp / "machine-cache" / "envs"
-    old, recent = envs / "old", envs / "recent"
+    old = envs / "old"
+    old.mkdir(parents=True)
+    (old / "lib.so").write_bytes(b"x" * 400_000)
+    (old / ".fg-ready").touch()
     hour_ago = time.time() - 3600
-    for d in (old, recent):
-        d.mkdir(parents=True)
-        (d / "lib.so").write_bytes(b"x" * 400_000)
-        (d / ".fg-ready").touch()
     os.utime(old / ".fg-ready", (hour_ago, hour_ago))
     cluster.node("h1", FG_DISK_CACHE="300KB")
-    wait_for(lambda: not old.exists(), 30, "the old env to go")
-    assert recent.exists(), "an env used in the last 10 minutes stays"
     m = counted_ops(module, counter.path)
     p = cluster.project(monkeypatch)
     t = p.table("nums", [{"id": "0", "x": 1, "text": "w"}])
     t["d"] = fg.op(m.double)(t.x)
     assert p.run(t.d).wait(120).status == "succeeded"
+    assert old.exists(), "envs go only when the disk runs low"

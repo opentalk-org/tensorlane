@@ -16,11 +16,16 @@ impl NodeHost {
         };
         tokio::spawn(async move {
             loop {
-                let units = self.disk_units().await;
+                let (data, machine) = self.disk_units().await;
                 let now = std::time::SystemTime::now();
-                let swept =
-                    tokio::task::spawn_blocking(move || crate::budget::sweep(units, budget, now))
-                        .await;
+                let root = self.opts.cache_root.clone();
+                let swept = tokio::task::spawn_blocking(move || {
+                    let mut gone = crate::budget::sweep(data, budget, now);
+                    let need = crate::budget::disk_shortfall(&root);
+                    gone.extend(crate::budget::free_up(machine, need, now));
+                    gone
+                })
+                .await;
                 if let Ok(gone) = swept
                     && !gone.is_empty()
                 {
@@ -32,8 +37,9 @@ impl NodeHost {
         Ok(())
     }
 
-    /// Every cache unit of this node, with what holds it.
-    async fn disk_units(&self) -> Vec<Unit> {
+    /// Every cache unit of this node, with what holds it: data caches (within
+    /// `FG_DISK_CACHE`), and envs and images (evicted only when the disk runs low).
+    async fn disk_units(&self) -> (Vec<Unit>, Vec<Unit>) {
         let mut units = Vec::new();
         // Blobs and Lance blocks of every project's store: waiting blobs are pinned, those
         // a `disk_cache=True` table or call value names are kept.
@@ -78,7 +84,7 @@ impl NodeHost {
                 });
             }
         }
-        let (in_use, busy, bundles) = {
+        let (in_use, bundles) = {
             let procs = self.procs.lock().unwrap();
             let in_use: Vec<PathBuf> = procs
                 .values()
@@ -91,7 +97,7 @@ impl NodeHost {
                 .values()
                 .map(|j| j.plan.bundle.clone())
                 .collect();
-            (in_use, !procs.is_empty(), bundles)
+            (in_use, bundles)
         };
         // Mark what this node's processes use as used now: the machine cache is shared by
         // every node of the machine, whose sweeps keep what was used recently.
@@ -99,6 +105,19 @@ impl NodeHost {
             crate::budget::touch(&u.join(".fg-ready"));
             crate::budget::touch(&u.join("rootfs"));
         }
+        // Code bundles of jobs that ended.
+        for path in entries(&self.opts.run_dir.join("bundles")) {
+            let running = path
+                .file_name()
+                .is_some_and(|n| bundles.contains(&*n.to_string_lossy()));
+            units.push(Unit {
+                used: used(&path),
+                hold: if running { Hold::Pinned } else { Hold::Cache },
+                path,
+            });
+        }
+        let data = units;
+        let mut units = Vec::new();
         let root = &self.opts.cache_root;
         // Envs, by their `.fg-ready` marker (one without it is being built).
         let mut envs = entries(&root.join("envs"));
@@ -135,30 +154,6 @@ impl NodeHost {
                 hold,
             });
         }
-        // Code bundles of jobs that ended.
-        for path in entries(&self.opts.run_dir.join("bundles")) {
-            let running = path
-                .file_name()
-                .is_some_and(|n| bundles.contains(&*n.to_string_lossy()));
-            units.push(Unit {
-                used: used(&path),
-                hold: if running { Hold::Pinned } else { Hold::Cache },
-                path,
-            });
-        }
-        // Model weights (HF_HOME, TORCH_HOME of workers): only while no worker runs, since a
-        // running one may have any of them open.
-        for path in ["hf", "torch"]
-            .iter()
-            .flat_map(|k| entries(&root.join(k)))
-            .flat_map(|d| entries(&d))
-        {
-            units.push(Unit {
-                used: crate::budget::newest(&path),
-                path,
-                hold: if busy { Hold::Pinned } else { Hold::Cache },
-            });
-        }
-        units
+        (data, units)
     }
 }

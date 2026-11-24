@@ -222,17 +222,6 @@ impl NodeHost {
         if memory_bytes > 0 {
             vars.insert("FG_ARENA_BYTES".into(), (memory_bytes / 2).to_string());
         }
-        // Model weights go under the node's cache, within its disk budget.
-        if self.opts.mode == Mode::Process {
-            for (k, dir) in [("HF_HOME", "hf"), ("TORCH_HOME", "torch")] {
-                if std::env::var_os(k).is_none() {
-                    vars.insert(
-                        k.into(),
-                        self.opts.cache_root.join(dir).display().to_string(),
-                    );
-                }
-            }
-        }
         for k in [
             "FG_TRANSPORTS",
             "FG_SHM_DIR",
