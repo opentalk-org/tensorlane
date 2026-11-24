@@ -353,6 +353,7 @@ mod tests {
                     cpu: 2.0,
                     gpu: 1.0,
                     memory_bytes: 1 << 30,
+                    gpu_memory: vec![],
                 },
                 transports: vec!["shm".into(), "unix".into()],
                 host: "h1".into(),

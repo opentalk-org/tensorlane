@@ -284,7 +284,7 @@ impl ProjectHost {
                 host: fg_protocol::transport::tls::hostname().unwrap_or_default(),
                 labels: vec![],
                 cpu: std::thread::available_parallelism().map_or(1, |n| n.get()) as f64,
-                gpu: fg_core::machine_gpus() as f64,
+                gpu: fg_core::machine_gpus().len() as f64,
                 memory: fg_core::machine_memory() as u64,
                 budget: budget.limit() as u64,
                 started: now,

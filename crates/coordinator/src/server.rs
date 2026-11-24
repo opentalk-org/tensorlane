@@ -821,6 +821,7 @@ mod tests {
                 cpu: 8.0,
                 gpu,
                 memory_bytes: 64 << 30,
+                gpu_memory: vec![],
             })
             .to_vec();
         let ids = ["a", "b", "c"];
@@ -868,6 +869,7 @@ mod tests {
             cpu: 8.0,
             gpu,
             memory_bytes: 64 << 30,
+            gpu_memory: vec![],
         });
         let candidates: Vec<Candidate<'_>> = ["a", "b"]
             .iter()

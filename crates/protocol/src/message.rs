@@ -62,6 +62,9 @@ pub struct Resources {
     pub cpu: f64,
     pub gpu: f64,
     pub memory_bytes: u64,
+    /// A node: the memory of each of its GPUs in bytes (0: unknown).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpu_memory: Vec<u64>,
 }
 
 /// Batches of a query result the node sends ahead of the client's acks.

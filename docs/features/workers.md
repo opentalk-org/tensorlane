@@ -190,6 +190,14 @@ The node limit (`--memory`) covers the node's buffers and every worker process i
   `fg.workers` shows `status` `waiting` with a `reason` like "memory: needs 24.0 GB,
   10.0 GB free on gpu-1". Released processes (kept for `FG_WORKER_IDLE_MS`), of any
   project, are stopped first to make room.
+- **GPUs.** A node reports each GPU with its memory (`nvidia-smi`; without it, one GPU of
+  unknown memory per `/dev/nvidia<N>`). In `process` mode admission also takes GPUs, over
+  every job on the node: `gpu=1` or more takes that many whole GPUs no process holds, a
+  fraction packs onto the fullest GPU it fits next to (`gpu=0.5` is half a GPU's memory),
+  and the process gets them in `CUDA_VISIBLE_DEVICES`. Until they are free it waits, with
+  `reason` "gpu: needs 1, every GPU of gpu-1 is held". The GPUs are free again when the
+  process exits; a restart picks again. `docker` and `k3s` request whole devices from the
+  container runtime (`ceil(gpu)`).
 - **Planning.** A worker whose `memory=` is more than every node's limit, and a job whose
   workers placed on one node need more than its limit leaves for workers, are planning
   errors naming the workers and the node.

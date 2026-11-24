@@ -133,6 +133,7 @@ impl NodeHost {
                 running: Mutex::default(),
                 exit: tokio::sync::watch::Sender::new(None),
                 admitted: AtomicU64::new(0),
+                devices: Mutex::default(),
                 feeds: Mutex::default(),
                 calls: AtomicU32::new(0),
                 declared: Mutex::default(),
@@ -192,6 +193,7 @@ impl NodeHost {
             cpu: spec.cpu,
             gpu: spec.gpu,
             memory_bytes,
+            gpu_memory: vec![],
         };
         vars.insert(
             "FG_WORKER_RESOURCES".into(),
@@ -261,8 +263,15 @@ impl NodeHost {
         tokio::spawn(async move {
             let mut backoff = Duration::from_millis(100);
             while proc.wanted.load(Ordering::SeqCst) {
-                if !self.admit(&proc, launch.memory_bytes).await {
+                let Some(gpus) = self.admit(&proc, launch.memory_bytes).await else {
                     return;
+                };
+                let mut launch = launch.clone();
+                if !gpus.is_empty() {
+                    let list: Vec<String> = gpus.iter().map(usize::to_string).collect();
+                    launch
+                        .env
+                        .insert("CUDA_VISIBLE_DEVICES".into(), list.join(","));
                 }
                 let started = tokio::time::Instant::now();
                 match self.start_process(&launch).await {
@@ -273,6 +282,7 @@ impl NodeHost {
                             .await;
                         let status = child.wait().await;
                         proc.admitted.store(0, Ordering::SeqCst);
+                        proc.devices.lock().unwrap().clear();
                         self.rebudget();
                         self.notify.notify_waiters();
                         tracing::warn!(worker = %proc.id, ?status, "worker process exited");
@@ -309,56 +319,76 @@ impl NodeHost {
     }
 
     /// Wait until `bytes` of the node limit are free next to the running workers and the
-    /// minimum for buffers, then hold them; reports the process as waiting meanwhile.
-    /// `false`: the process is no longer wanted.
-    pub(super) async fn admit(&self, proc: &Proc, bytes: u64) -> bool {
+    /// minimum for buffers, and in `process` mode until GPUs for its `gpu=` are free, then
+    /// hold them; reports the process as waiting meanwhile, with the reason. The GPUs it got
+    /// (empty for none); `None`: the process is no longer wanted.
+    pub(super) async fn admit(&self, proc: &Proc, bytes: u64) -> Option<Vec<usize>> {
         let limit = self.opts.resources.memory_bytes;
-        let mut reported = false;
+        let gpus = match self.opts.mode {
+            Mode::Process => self.opts.resources.gpu_memory.len(),
+            _ => 0,
+        };
+        let gpu = proc.spec.lock().unwrap().gpu;
+        let mut reported = String::new();
         let mut waiting = crate::wait::LongWait::start();
         loop {
             if !proc.wanted.load(Ordering::SeqCst) {
-                return false;
+                return None;
             }
             let notified = self.notify.notified();
-            let free = {
+            let (free, devices) = {
                 let procs = self.procs.lock().unwrap();
                 let held: u64 = procs
                     .values()
                     .map(|p| p.admitted.load(Ordering::SeqCst))
                     .sum();
-                limit.saturating_sub(
+                let mut used = vec![0.0; gpus];
+                for p in procs.values() {
+                    for &(d, f) in p.devices.lock().unwrap().iter() {
+                        if let Some(u) = used.get_mut(d) {
+                            *u += f;
+                        }
+                    }
+                }
+                let free = limit.saturating_sub(
                     held + fg_core::headroom(limit as usize) as u64 + fg_core::MIN_BUFFERS,
-                )
+                );
+                let devices = match gpus {
+                    0 => Some(vec![]),
+                    _ => pick_gpus(&used, gpu),
+                };
+                if bytes <= free
+                    && let Some(d) = &devices
+                {
+                    proc.admitted.store(bytes.max(1), Ordering::SeqCst);
+                    *proc.devices.lock().unwrap() = d.clone();
+                }
+                (free, devices)
             };
-            if bytes <= free {
-                proc.admitted.store(bytes.max(1), Ordering::SeqCst);
+            if let Some(d) = devices.as_ref().filter(|_| bytes <= free) {
                 self.rebudget();
-                return true;
+                return Some(d.iter().map(|(i, _)| *i).collect());
             }
             // Released processes only wait to be reaped: they go first.
             if self.stop_idle_processes() {
                 continue;
             }
-            if !reported {
-                let reason = format!(
+            let reason = if bytes > free {
+                format!(
                     "memory: needs {}, {} free on {}",
                     fg_store::system::gigabytes(bytes),
                     fg_store::system::gigabytes(free),
                     self.opts.host
-                );
-                self.report_worker(proc, "", WorkerStatus::Waiting, Some(reason))
-                    .await;
-                reported = true;
-            }
-            waiting.round(|| {
-                format!(
-                    "worker process {} waits for memory: needs {}, {} free on {}",
-                    proc.id,
-                    fg_store::system::gigabytes(bytes),
-                    fg_store::system::gigabytes(free),
-                    self.opts.host
                 )
-            });
+            } else {
+                format!("gpu: needs {gpu}, every GPU of {} is held", self.opts.host)
+            };
+            if reason != reported {
+                self.report_worker(proc, "", WorkerStatus::Waiting, Some(reason.clone()))
+                    .await;
+                reported = reason.clone();
+            }
+            waiting.round(|| format!("worker process {} waits for {reason}", proc.id));
             let _ = tokio::time::timeout(Duration::from_secs(1), notified).await;
         }
     }
@@ -431,7 +461,9 @@ impl NodeHost {
                 .collect();
             ids.iter().filter_map(|id| all.remove(id)).collect()
         };
-        let freed = idle.iter().any(|p| p.admitted.load(Ordering::SeqCst) > 0);
+        let freed = idle.iter().any(|p| {
+            p.admitted.load(Ordering::SeqCst) > 0 || !p.devices.lock().unwrap().is_empty()
+        });
         stop_processes(idle);
         freed
     }
@@ -593,5 +625,55 @@ impl NodeHost {
         if let Err(e) = self.coord.call("worker", args).await {
             tracing::warn!("reporting worker {}: {e}", p.id);
         }
+    }
+}
+
+/// The GPUs a process of `gpu=` takes, given what each device's processes hold (fractions
+/// of it): `gpu >= 1` whole devices no process holds; a fraction the fullest device it fits
+/// next to, so fractions pack into few devices. `None`: none free now.
+pub(crate) fn pick_gpus(used: &[f64], gpu: f64) -> Option<Vec<(usize, f64)>> {
+    if gpu <= 0.0 {
+        return Some(vec![]);
+    }
+    if gpu >= 1.0 {
+        let free: Vec<(usize, f64)> = (0..used.len())
+            .filter(|&d| used[d] <= 1e-9)
+            .take(gpu.ceil() as usize)
+            .map(|d| (d, 1.0))
+            .collect();
+        return (free.len() == gpu.ceil() as usize).then_some(free);
+    }
+    (0..used.len())
+        .filter(|&d| used[d] + gpu <= 1.0 + 1e-9)
+        .max_by(|&a, &b| used[a].total_cmp(&used[b]).then(b.cmp(&a)))
+        .map(|d| vec![(d, gpu)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_gpus;
+
+    #[test]
+    fn whole_gpus_take_free_devices_and_fractions_pack() {
+        let mut used = vec![0.0; 2];
+        let mut take = |gpu: f64| {
+            let got = pick_gpus(&used, gpu)?;
+            for &(d, f) in &got {
+                used[d] += f;
+            }
+            Some(got.iter().map(|(d, _)| *d).collect::<Vec<_>>())
+        };
+        assert_eq!(take(0.5), Some(vec![0]));
+        assert_eq!(take(0.5), Some(vec![0]), "a fraction packs next to another");
+        assert_eq!(take(0.5), Some(vec![1]));
+        assert_eq!(take(1.0), None, "no device is free whole");
+        assert_eq!(take(0.25), Some(vec![1]));
+        assert_eq!(take(0.0), Some(vec![]));
+        assert_eq!(
+            pick_gpus(&[0.0, 0.0, 0.5], 2.0),
+            Some(vec![(0, 1.0), (1, 1.0)])
+        );
+        assert_eq!(pick_gpus(&[0.0, 0.5], 2.0), None);
+        assert_eq!(pick_gpus(&[], 1.0), None);
     }
 }

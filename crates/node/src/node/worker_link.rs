@@ -73,6 +73,7 @@ impl NodeHost {
                     running: Mutex::default(),
                     exit: tokio::sync::watch::Sender::new(None),
                     admitted: AtomicU64::new(0),
+                    devices: Mutex::default(),
                     feeds: Mutex::default(),
                     calls: AtomicU32::new(0),
                     declared: Mutex::default(),

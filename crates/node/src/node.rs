@@ -113,6 +113,8 @@ pub(crate) struct Proc {
     pub hand_started: bool,
     /// Bytes of the node limit this process holds while it runs (its `memory=`).
     pub admitted: AtomicU64,
+    /// The GPUs it holds while it runs, each with the fraction of it (`process` mode).
+    pub devices: Mutex<Vec<(usize, f64)>>,
     /// The jobs of the calls running here, one entry per call: a batch until its reply, a
     /// generator call until it ends. A cancel of one of them stops the process.
     pub running: Mutex<Vec<String>>,

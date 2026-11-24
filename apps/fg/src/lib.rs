@@ -567,11 +567,12 @@ fn cluster_ca() -> Result<String> {
 /// This machine's CPUs and GPUs, and the node's memory limit.
 fn machine_resources(memory_bytes: u64) -> fg_protocol::Resources {
     let cpu = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
-    let gpu = fg_core::machine_gpus() as f64;
+    let gpu_memory = fg_core::machine_gpus();
     fg_protocol::Resources {
         cpu,
-        gpu,
+        gpu: gpu_memory.len() as f64,
         memory_bytes,
+        gpu_memory,
     }
 }
 

@@ -40,9 +40,24 @@ pub const MEMORY_SETTINGS: &[(&str, &str)] = &[
     ("MALLOC_MMAP_THRESHOLD_", "131072"),
 ];
 
-/// The NVIDIA GPUs of this machine (`/dev/nvidia<N>`).
-pub fn machine_gpus() -> usize {
-    std::fs::read_dir("/dev")
+/// The NVIDIA GPUs of this machine, each by its memory in bytes: from `nvidia-smi`, else
+/// one entry of unknown memory (0) per `/dev/nvidia<N>`.
+pub fn machine_gpus() -> Vec<u64> {
+    let smi = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| l.trim().parse::<u64>().ok().map(|mib| mib << 20))
+                .collect::<Option<Vec<u64>>>()
+        });
+    if let Some(gpus) = smi.filter(|g| !g.is_empty()) {
+        return gpus;
+    }
+    let n = std::fs::read_dir("/dev")
         .map(|d| {
             d.flatten()
                 .filter(|e| {
@@ -52,7 +67,8 @@ pub fn machine_gpus() -> usize {
                 })
                 .count()
         })
-        .unwrap_or(0)
+        .unwrap_or(0);
+    vec![0; n]
 }
 
 /// The memory of the machine a node runs on: its cgroup's `memory.max` when set, else
