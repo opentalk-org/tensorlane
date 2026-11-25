@@ -1,4 +1,4 @@
-//! What `fg diagram` draws from a `GraphSpec`: one box per table, view and external input,
+//! The graph `fg graph` prints from a `GraphSpec`: one box per table, view and external input,
 //! one box per call (its op, call, shape, placement and output), and one edge per real
 //! dependency: from the op computing a column to each call and view reading it. Boxes are
 //! keyed by table names and by what each call writes (node ids differ between client
@@ -10,10 +10,38 @@ use fg_core::Result;
 use fg_protocol::{ArgSpec, ArgValue, GraphSpec, NodeKind, NodeSpec, Shape, TableSource};
 
 use crate::index::GraphIndex;
-use crate::layout::{BoxKind, Diagram, Edge, NodeBox};
 
-/// Rows done and cached per op (and per view), from a job's progress.
-pub type Counts = BTreeMap<String, (u64, u64)>;
+/// Boxes and the edges between them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Diagram {
+    pub boxes: Vec<NodeBox>,
+    pub edges: Vec<Edge>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NodeBox {
+    pub key: String,
+    pub kind: BoxKind,
+    pub title: String,
+    pub notes: Vec<String>,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+}
+
+/// A table box (inputs, views, yields tables) or an op's box.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BoxKind {
+    #[default]
+    Table,
+    Op,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edge {
+    pub from: String,
+    pub to: String,
+    pub label: Vec<String>,
+}
 
 /// What the caller fills into a box from storage.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,7 +135,6 @@ fn short_type(t: &str) -> &str {
 struct Builder<'a> {
     ix: GraphIndex<'a>,
     spec: &'a GraphSpec,
-    counts: &'a Counts,
     current: Option<&'a BTreeSet<String>>,
     set_based: &'a SetBased,
     view_reads: &'a ViewReads,
@@ -281,13 +308,6 @@ impl<'a> Builder<'a> {
             "on {}",
             self.worker(op).map_or("default", |w| w.name.as_str())
         )
-    }
-
-    /// `done N cached M` of a job's op or view, if any.
-    fn counted(&self, name: &str) -> Option<String> {
-        self.counts
-            .get(name)
-            .map(|(done, cached)| format!("done {done} · cached {cached}"))
     }
 
     fn tables(&mut self) {
@@ -474,7 +494,7 @@ impl<'a> Builder<'a> {
                 format!("{shape_line} · {}", self.placement(op)),
                 written,
             ];
-            for l in lines.into_iter().chain(self.counted(op)) {
+            for l in lines {
                 self.note(&key, l);
             }
             self.mark_op(&key, op);
@@ -639,9 +659,6 @@ impl<'a> Builder<'a> {
         let Some(target) = self.table_box.get(&name).cloned() else {
             return;
         };
-        if let Some(c) = self.counted(&name) {
-            self.note(&target, c);
-        }
         self.counters.insert(target.clone(), name.clone());
         let words = (self.view_reads)(sql);
         for t in inputs {
@@ -732,20 +749,17 @@ pub type SetBased = dyn Fn(&str, &BTreeSet<String>, &dyn Fn(&str, &str) -> bool)
 pub type ViewReads = dyn Fn(&str) -> BTreeSet<String>;
 
 /// The diagram of one job's definitions. `set_based(sql, live inputs, upstream)` says whether a view
-/// waits for complete inputs; `view_reads` says which columns a view reads; `counts` adds
-/// per-op progress; `current` (`table.column`), if given, keeps only the named columns whose
+/// waits for complete inputs; `view_reads` says which columns a view reads; `current` (`table.column`), if given, keeps only the named columns whose
 /// recipes are current.
 pub fn describe(
     spec: &GraphSpec,
     set_based: &SetBased,
     view_reads: &ViewReads,
-    counts: &Counts,
     current: Option<&BTreeSet<String>>,
 ) -> Result<Described> {
     let mut b = Builder {
         ix: GraphIndex::new(spec)?,
         spec,
-        counts,
         current,
         set_based,
         view_reads,
@@ -961,7 +975,7 @@ mod tests {
                 .map(str::to_string)
                 .collect()
         };
-        let d = describe(&spec, &|_, _, _| false, &words, &Counts::new(), None).unwrap();
+        let d = describe(&spec, &|_, _, _| false, &words, None).unwrap();
         let flow = |up: Option<&str>, down: &str, op: Option<&str>, label: &[&str]| Flow {
             upstream: up.map(str::to_string),
             downstream: down.into(),
@@ -1182,7 +1196,7 @@ mod tests {
                 .map(str::to_lowercase)
                 .collect()
         };
-        let d = describe(&benchmark(), &|_, _, _| true, &words, &Counts::new(), None).unwrap();
+        let d = describe(&benchmark(), &|_, _, _| true, &words, None).unwrap();
         let into = |to: &str| -> BTreeSet<&str> {
             d.diagram
                 .edges
@@ -1229,22 +1243,6 @@ mod tests {
             into("op:references.asr"),
             ["op:references.generated"].into(),
             "one op called on two tables is two boxes"
-        );
-        let text = crate::render(&d.diagram);
-        assert!(
-            text.lines()
-                .all(|l| l.chars().count() <= crate::layout::WIDTH)
-        );
-        assert!(!text.contains('…'), "nothing is cut");
-        assert!(!text.contains("done "), "a definition has no counters");
-        let golden = concat!(env!("CARGO_MANIFEST_DIR"), "/src/diagram_golden.txt");
-        if std::env::var_os("FG_BLESS").is_some() {
-            std::fs::write(golden, &text).unwrap();
-        }
-        assert_eq!(
-            text,
-            std::fs::read_to_string(golden).unwrap_or_default(),
-            "FG_BLESS=1 rewrites src/diagram_golden.txt"
         );
     }
 

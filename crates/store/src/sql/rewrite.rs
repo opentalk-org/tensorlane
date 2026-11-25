@@ -363,7 +363,7 @@ pub fn referenced_tables(sql: &str) -> Result<Vec<String>> {
 }
 
 /// The identifiers a query names (unquoted ones lowercased, as DataFusion reads them), and `*` for a `*` or `t.*`
-/// select item; empty for SQL that does not tokenize. `fg diagram` draws a view's edges
+/// select item; empty for SQL that does not tokenize. `fg graph` gives a view's edges
 /// from the computed columns it names.
 pub fn identifiers(sql: &str) -> BTreeSet<String> {
     let toks: Vec<Token> = tokens(sql)

@@ -858,8 +858,8 @@ def test_nested_graphs_compose_and_fuse(p):
         assert sorted(served["ops"]) == ["split", "words"], (
             "the outer graph's worker serves the inner graph's ops"
         )
-    print(diagram(p))
-    assert "@graph prepare › cut" in diagram(p)
+    notes = [n for b in graph(p)["boxes"] for n in b["notes"]]
+    assert any("@graph prepare › cut" in n for n in notes), notes
 
 
 def test_an_inner_graph_on_its_own_worker_is_not_fused_into_the_outer(p):
@@ -1010,20 +1010,23 @@ def test_printed_secrets_reach_the_logs_as_printed(p, monkeypatch):
     assert rows(p, "SELECT line FROM fg.logs") == [{"line": "token=printed-value"}]
 
 
-def diagram(p, *args):
-    """`fg diagram` for the project of `p`, in its mode."""
+def graph(p, *args):
+    """`fg graph` for the project of `p`, in its mode."""
     where = ["--cluster", p._cluster] if p._cluster else ["--store", p._runtime.store_uri]
     out = subprocess.run(
-        [str(FG), "diagram", *where, "--project", p.name, *args],
+        [str(FG), "graph", *where, "--project", p.name, *args],
         env=os.environ,
         capture_output=True,
         text=True,
         check=True,
     )
-    return out.stdout
+    return json.loads(out.stdout)
 
 
-DIAGRAM = (pathlib.Path(__file__).parent / "diagram_golden.txt").read_text()
+def box(g, title):
+    """The box of `g` titled `title`."""
+    [b] = [b for b in g["boxes"] if b["title"] == title]
+    return b
 
 
 class LoadsAModel:
@@ -1036,27 +1039,19 @@ class LoadsAModel:
         return text
 
 
-def test_p_diagram_draws_the_definitions_without_running_them(p):
+def test_p_diagram_gives_the_definitions_without_running_them(p):
     samples = p.table("samples", None)
     samples["heard"] = fg.op(LoadsAModel, init={"path": "asr.bin"})(samples.text)
     samples["n"] = fg.op(words)(samples.heard)
-    out = p.diagram(samples.n)
-    assert out.startswith("From `samples`:\n\n```text\n")
-    assert "op `LoadsAModel`" in out and "op `words`" in out and "→ samples.n" in out
-    assert "done" not in out
+    g = p.diagram(samples.n)
+    titles = {b["title"] for b in g["boxes"]}
+    assert {"editable table `samples`", "op `LoadsAModel`", "op `words`"} <= titles, titles
+    assert "→ samples.n" in box(g, "op `words`")["notes"]
+    assert all("run" not in b for b in g["boxes"]), "a plan has no runs"
     assert rows(p, "SELECT id FROM fg.jobs") == []
 
 
-def test_p_diagram_draws_what_fg_diagram_draws_for_the_same_definitions(p):
-    docs = p.table("docs", [{"id": "a", "text": "one two. three"}, {"id": "b", "text": "four"}])
-    docs["words"] = fg.op(words)(docs.text)
-    parts = p.table("parts", fg.op(split, key=None)(docs.text))
-    j = p.run(docs.words, parts).wait()
-    assert j.status == "succeeded", j._error
-    assert p.diagram(docs.words, parts) == diagram(p)
-
-
-def test_p_diagram_json_is_the_plan_as_fg_diagram_json_gives_it(p):
+def test_p_diagram_is_the_plan_as_fg_graph_gives_it(p):
     count = fg.op(words)
 
     @fg.graph
@@ -1066,43 +1061,65 @@ def test_p_diagram_json_is_the_plan_as_fg_diagram_json_gives_it(p):
     docs = p.table("docs", [{"id": "a", "text": "one two. three"}, {"id": "b", "text": "four"}])
     docs["words"] = stage(docs.text)
     parts = p.table("parts", fg.op(split, key=None)(docs.text))
-    planned = p.diagram(docs.words, parts, json=True)
-    assert rows(p, "SELECT id FROM fg.jobs") == [], "drawing the plan submits nothing"
+    planned = p.diagram(docs.words, parts)
+    assert rows(p, "SELECT id FROM fg.jobs") == [], "the plan submits nothing"
     [group] = planned["groups"]
     assert group["name"].endswith("stage") and group["parent"] is None
     assert {b["key"] for b in planned["boxes"]} >= set(group["members"]) and group["members"]
     j = p.run(docs.words, parts).wait()
     assert j.status == "succeeded", j._error
-    drawn = json.loads(diagram(p, j.id, "--json"))
-    again = p.diagram(docs.words, parts, json=True)
+    drawn = graph(p, j.id)
+    again = p.diagram(docs.words, parts)
     assert {k: again[k] for k in ("boxes", "edges", "groups")} == {
         k: drawn[k] for k in ("boxes", "edges", "groups")
     }
     assert planned["edges"] == drawn["edges"] and planned["groups"] == drawn["groups"]
 
 
-def test_fg_diagram_draws_the_definitions_and_what_a_job_ran(p):
+def test_fg_graph_gives_the_definitions_and_what_a_job_ran(p):
     docs = p.table("docs", [{"id": "a", "text": "one two. three"}, {"id": "b", "text": "four"}])
     docs["words"] = fg.op(words)(docs.text)
     parts = p.table("parts", fg.op(split, key=None)(docs.text))
     long = p.view("long", "SELECT _id, text FROM parts WHERE length(text) > 4")
     j = p.run(docs.words, parts, long).wait()
     assert j.status == "succeeded", j._error
-    out = diagram(p)
-    if os.environ.get("FG_BLESS"):
-        (pathlib.Path(__file__).parent / "diagram_golden.txt").write_text(out)
-    assert out == DIAGRAM
-    assert diagram(p) == out, "the same project gives the same bytes"
-    ran = diagram(p, j.id, "--rows", "0")
-    assert "done 2 · cached 0" in ran and "one two" not in ran, ran
-    g = json.loads(diagram(p, j.id, "--json"))
-    assert g["status"] == "succeeded" and g["ops"]["words"]["done"] == 2, g
-    assert any(b["counters"] == "words" for b in g["boxes"]), g["boxes"]
+    g = graph(p)
+    assert graph(p) == g, "the same project gives the same graph"
+    assert box(g, "editable table `docs`")["columns"] == ["id", "text", "_id"]
+    assert box(g, "editable table `docs`")["rows"] == [["a", "one two. three", "a"], ["b", "four", "b"]]
+    words_box = box(g, "op `words`")
+    assert "→ docs.words" in words_box["notes"] and words_box["counters"] == "words"
+    assert words_box["run"]["job"] == j.id and words_box["run"]["status"] == "succeeded"
+    assert words_box["run"]["progress"]["done"] == 2
+    assert box(g, "view `long`")["run"]["job"] == j.id
+    assert "run" not in box(g, "editable table `docs`"), "an editable table has no run"
+    ran = graph(p, j.id, "--rows", "0")
+    assert ran["status"] == "succeeded" and ran["ops"]["words"]["done"] == 2, ran
+    assert all(b["rows"] == [] for b in ran["boxes"]), "--rows 0 samples nothing"
     del docs["words"]
-    assert "→ docs.words" not in diagram(p), "a removed recipe is no longer drawn"
+    notes = [n for b in graph(p)["boxes"] for n in b["notes"]]
+    assert "→ docs.words" not in notes, "a removed recipe is no longer shown"
 
 
-def test_fg_edges_hold_the_graph_fg_diagram_draws(p):
+def test_fg_graph_shows_what_never_ran(p):
+    assert graph(p) == {"boxes": [], "edges": [], "groups": []}, "an empty project"
+    docs = p.table("docs", [{"id": "a", "text": "one two. three"}])
+    p.view("short", "SELECT _id, text FROM docs WHERE length(text) < 5", store=False)
+    g = graph(p)
+    assert box(g, "editable table `docs`")["rows"] == [["a", "one two. three", "a"]]
+    assert box(g, "view `short`")["columns"] == ["text", "_id"]
+    assert {"from": "docs", "to": "short", "label": []} in g["edges"]
+    docs["n"] = fg.op(words)(docs.text)
+    parts = p.table("parts", fg.op(split, key=None)(docs.text))
+    j = p.run(parts).wait()
+    assert j.status == "succeeded", j._error
+    g = graph(p)
+    assert box(g, "op `split`")["run"]["job"] == j.id
+    assert box(g, "op `words`")["run"] is None, "an op no job ran never ran"
+    assert "view `short`" in {b["title"] for b in g["boxes"]}
+
+
+def test_fg_edges_hold_the_graph_fg_graph_gives(p):
     docs = p.table("docs", [{"id": "a", "text": "one two. three"}, {"id": "b", "text": "four"}])
     docs["words"] = fg.op(words)(docs.text)
     parts = p.table("parts", fg.op(split, key=None)(docs.text))
@@ -1140,13 +1157,14 @@ def test_fg_edges_hold_the_graph_fg_diagram_draws(p):
             "queued": 0,
         },
     ]
-    # Each row's op is a box of `fg diagram <job>` with the row's call, and a view's row is
-    # the view's box; the arrows run through the op boxes.
-    drawn = diagram(p, j.id, "--rows", "0")
+    # Each row's op is a box of `fg graph <job>` with the row's call, and a view's row is
+    # the view's box; the edges run through the op boxes.
+    drawn = graph(p, j.id, "--rows", "0")
+    notes = {b["title"]: b["notes"] for b in drawn["boxes"]}
     for e in edges:
         if e["label"] == ["SQL"]:
-            assert f"view `{e['op']}`" in drawn, (e, drawn)
+            assert f"view `{e['op']}`" in notes, (e, drawn)
         else:
-            assert f"op `{e['op']}`" in drawn and f"│ {e['label'][1]}" in drawn, (e, drawn)
-    assert "→ docs.words" in drawn and "→ parts" in drawn
-    assert sum(line.split().count("v") for line in drawn.splitlines()) == 4, drawn
+            assert e["label"][1] in notes[f"op `{e['op']}`"], (e, drawn)
+    assert "→ docs.words" in notes["op `words`"] and "→ parts" in notes["op `split`"]
+    assert len(drawn["edges"]) == 4, drawn["edges"]

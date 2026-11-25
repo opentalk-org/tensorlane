@@ -86,11 +86,13 @@ enum Command {
     /// job, which is dropped first as `p.drop(job)`), TARGET's data goes now, as with no
     /// window.
     Gc { target: Option<String> },
-    /// Print the project's pipeline as a box diagram in a markdown ```text fence: the
-    /// definitions its jobs were submitted with, or with JOB what that job ran and its
-    /// per-op done/cached counts. The store, cluster and project default to `FG_STORE`,
+    /// Print the project's graph as JSON, the data the metrics viewer draws: everything
+    /// the project defines (every job's definitions, and the tables and views declared
+    /// with no job), each op's and view's latest run in `run` (null: never run); or with
+    /// JOB what that job ran, its `status`, `error` and per-op counters (`ops`: rows_in,
+    /// done, cached, failed). The store, cluster and project default to `FG_STORE`,
     /// `FG_CLUSTER` and `FG_PROJECT`, as for `fg sql`.
-    Diagram {
+    Graph {
         job: Option<String>,
         #[arg(long, conflicts_with = "cluster")]
         store: Option<String>,
@@ -101,15 +103,11 @@ enum Command {
         /// First rows of each stored table and computed column shown in its box.
         #[arg(long, default_value_t = 2)]
         rows: usize,
-        /// Print the boxes, edges and sample rows as JSON; with JOB also its `status`,
-        /// `error` and per-op counters (`ops`: rows_in, done, cached, failed).
-        #[arg(long)]
-        json: bool,
     },
     /// Wait until JOB ends, then print `{"job", "status", "error"}` as JSON. Exits 0 when it
     /// succeeded, 1 when it failed or was cancelled, 2 when it still runs after `--timeout`
     /// seconds, 3 when it ended partial (some rows failed: `fg.errors`). The store, cluster
-    /// and project default as for `fg diagram`.
+    /// and project default as for `fg graph`.
     Wait {
         job: String,
         #[arg(long, conflicts_with = "cluster")]
@@ -121,10 +119,10 @@ enum Command {
         #[arg(long)]
         timeout: Option<f64>,
     },
-    /// Serve the graph `fg diagram` draws as a page, with live counters, estimated rows/s
+    /// Serve the graph `fg graph` prints as a page, with live counters, estimated rows/s
     /// and cache hits per op, and what the store holds. It prints the page's URL with a
     /// token every request needs. The store, cluster and project default as for
-    /// `fg diagram`.
+    /// `fg graph`.
     Ui {
         #[arg(long, conflicts_with = "cluster")]
         store: Option<String>,
@@ -384,15 +382,13 @@ fn cluster_of(store: &Option<String>, cluster: Option<String>) -> Option<String>
     }
 }
 
-/// `fg diagram`: drawn from the local store, or by the cluster's coordinator; with `json`,
-/// the graph it draws.
-async fn diagram(
+/// `fg graph`: from the local store, or the cluster's coordinator.
+async fn graph(
     job: Option<String>,
     store: Option<String>,
     cluster: Option<String>,
     project: Option<String>,
     rows: usize,
-    json: bool,
 ) -> Result<String> {
     let Some(address) = cluster_of(&store, cluster) else {
         let (tables, catalog) = local_project(project, store).await?;
@@ -401,44 +397,36 @@ async fn diagram(
             catalog.clone(),
             fg_core::Budget::of_machine(),
         );
-        if json {
-            let mut g = fg_coordinator::graph(&catalog, &engine, job.as_deref(), rows).await?;
-            if let Some(j) = &job {
-                let row = catalog
-                    .job(j)
-                    .await?
-                    .with_context(|| format!("no job {j} in this project"))?;
-                let ops = catalog
-                    .job_progress(j)
-                    .await?
-                    .unwrap_or_else(|| "{}".into());
-                g["status"] = row.status.into();
-                g["error"] = row.error.into();
-                g["ops"] = serde_json::from_str(&ops)?;
-            }
-            return Ok(serde_json::to_string_pretty(&g)? + "\n");
-        }
-        return Ok(fg_coordinator::diagram(&catalog, &engine, job.as_deref(), rows, None).await?);
-    };
-    let coord = cluster_client(&address, project).await?;
-    let args = serde_json::json!({"job": job, "rows": rows});
-    if json {
-        let mut g = coord.call("graph", args).await?;
+        let mut g = fg_coordinator::graph(&catalog, &engine, job.as_deref(), rows).await?;
         if let Some(j) = &job {
-            let s = coord.call("status", serde_json::json!({"job": j})).await?;
-            let ops = coord
-                .call("progress", serde_json::json!({"job": j}))
-                .await?;
-            g["status"] = s[0].clone();
-            g["error"] = s[1].clone();
-            g["ops"] = serde_json::from_str(ops.as_str().unwrap_or("{}"))?;
+            let row = catalog
+                .job(j)
+                .await?
+                .with_context(|| format!("no job {j} in this project"))?;
+            let ops = catalog
+                .job_progress(j)
+                .await?
+                .unwrap_or_else(|| "{}".into());
+            g["status"] = row.status.into();
+            g["error"] = row.error.into();
+            g["ops"] = serde_json::from_str(&ops)?;
         }
         return Ok(serde_json::to_string_pretty(&g)? + "\n");
+    };
+    let coord = cluster_client(&address, project).await?;
+    let mut g = coord
+        .call("graph", serde_json::json!({"job": job, "rows": rows}))
+        .await?;
+    if let Some(j) = &job {
+        let s = coord.call("status", serde_json::json!({"job": j})).await?;
+        let ops = coord
+            .call("progress", serde_json::json!({"job": j}))
+            .await?;
+        g["status"] = s[0].clone();
+        g["error"] = s[1].clone();
+        g["ops"] = serde_json::from_str(ops.as_str().unwrap_or("{}"))?;
     }
-    let v = coord.call("diagram", args).await?;
-    v.as_str()
-        .map(str::to_string)
-        .context("the coordinator sent no diagram")
+    Ok(serde_json::to_string_pretty(&g)? + "\n")
 }
 
 /// `fg wait`: the job's status and error once it ends or `timeout` passes.
@@ -754,17 +742,13 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             port,
             listen,
         } => ui(store, cluster, project, port, listen).await?,
-        Command::Diagram {
+        Command::Graph {
             job,
             store,
             cluster,
             project,
             rows,
-            json,
-        } => print!(
-            "{}",
-            diagram(job, store, cluster, project, rows, json).await?
-        ),
+        } => print!("{}", graph(job, store, cluster, project, rows).await?),
         Command::Wait {
             job,
             store,

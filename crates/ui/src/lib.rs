@@ -1,6 +1,6 @@
-//! `fg ui`: the graph `fg diagram` draws, as a page served on 127.0.0.1 with live
+//! `fg ui`: the graph `fg graph` prints, as a page served on 127.0.0.1 with live
 //! counters per op (docs/features/ui.md). The page fetches the graph once per job, polls the
-//! counters and estimates throughput itself; the server only reads what `fg diagram`,
+//! counters and estimates throughput itself; the server only reads what `fg graph`,
 //! `job.progress()` and `fg sql` read.
 
 mod http;

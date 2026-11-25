@@ -1322,7 +1322,7 @@ impl Catalog {
         row.map(|r| r.try_get(0).map_err(err)).transpose()
     }
 
-    /// The definitions a job was submitted with (JSON `GraphSpec`), for `fg diagram`.
+    /// The definitions a job was submitted with (JSON `GraphSpec`), for `fg graph`.
     /// The definitions job `id` was submitted with (JSON `GraphSpec`), if recorded.
     pub async fn job_graph(&self, id: &str) -> Result<Option<Arc<str>>> {
         if let Some(g) = self.graphs.lock().unwrap().get(id) {

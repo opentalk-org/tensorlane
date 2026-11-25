@@ -72,8 +72,8 @@ listed producer or a listed editable table):
     Each lease in `fg.nodes.leases` names its `org` and `project`. Their scope is the
     caller's organization, or the whole cluster for an owner token, a cluster without
     tokens and test mode ([auth.md](auth.md#the-organization-boundary)).
-  - `fg.edges` has one row per `fg_graph::Flow` of each job's graph: the edges `fg diagram
-    <job>` draws, in its order, then the columns it draws inside a box (`upstream` =
+  - `fg.edges` has one row per `fg_graph::Flow` of each job's graph: the edges `fg graph
+    <job>` gives, in its order, then the columns it puts inside a box (`upstream` =
     `downstream`), then one row without `upstream` for each box nothing flows into.
   - `rows_in` and `queued` are the progress counters the job's op (or view) already
     reports: `queued` is `rows_in − done − cached − failed`, `pending` of `Job.progress()`,

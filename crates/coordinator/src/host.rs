@@ -1376,32 +1376,17 @@ impl ProjectHost {
         serde_json::to_string(&self.coordinator.progress_of(job_id).await?).map_err(Error::storage)
     }
 
-    /// `fg diagram`: the project's definitions, or what `job` ran.
-    pub async fn diagram(&self, job: Option<&str>, rows: usize) -> Result<String> {
-        let live = match job {
-            Some(j) => Some(self.coordinator.progress_of(j).await?),
-            None => None,
-        };
-        crate::diagram(&self.catalog, &self.sql, job, rows, live).await
-    }
-
-    /// `p.diagram`: the definitions in `graph` (a `GraphSpec` as JSON), drawn without a job.
-    pub async fn draw(&self, graph: &str, rows: usize) -> Result<String> {
+    /// `p.diagram`: the definitions in `graph` (a `GraphSpec` as JSON) as `crate::graph`
+    /// gives them, without a job.
+    pub async fn draw(&self, graph: &str, rows: usize) -> Result<serde_json::Value> {
         let mut spec: fg_protocol::GraphSpec =
             serde_json::from_str(graph).map_err(|e| Error::Protocol(e.to_string()))?;
         fg_store::sql::resolve_writers(&self.catalog, &mut spec).await?;
         crate::draw(&self.sql, &spec, rows).await
     }
 
-    /// `p.diagram(json=True)`: the same, as `crate::graph`'s JSON.
-    pub async fn draw_json(&self, graph: &str, rows: usize) -> Result<serde_json::Value> {
-        let mut spec: fg_protocol::GraphSpec =
-            serde_json::from_str(graph).map_err(|e| Error::Protocol(e.to_string()))?;
-        fg_store::sql::resolve_writers(&self.catalog, &mut spec).await?;
-        crate::draw_json(&self.sql, &spec, rows).await
-    }
-
-    /// `fg ui`: the project's definitions, or what `job` ran, as JSON (`crate::graph`).
+    /// `fg graph`, `fg ui`: everything the project defines, or what `job` ran, as JSON
+    /// (`crate::graph`).
     pub async fn graph(&self, job: Option<&str>, rows: usize) -> Result<serde_json::Value> {
         crate::graph(&self.catalog, &self.sql, job, rows).await
     }

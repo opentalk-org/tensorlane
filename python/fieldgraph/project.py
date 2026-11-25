@@ -518,18 +518,16 @@ class Project:
         )
         return Job(self, self._runtime.submit(request))
 
-    def diagram(self, *targets: Column | Table | Value, json: bool = False) -> str | dict:
-        """The nodes that produce the targets as `fg diagram` draws them, without running
-        anything: markdown with one fenced box drawing per connected part, or with `json`
-        what `fg diagram --json` prints."""
-        import json as _json
+    def diagram(self, *targets: Column | Table | Value) -> dict:
+        """The nodes that produce the targets as `fg graph` prints them, without running
+        anything."""
+        import json
 
         if not targets:
             raise ValueError("p.diagram needs at least one target")
         b = Builder(self)
         b.targets(targets)
-        out = self._runtime.diagram(_json.dumps(b.spec()), json)
-        return _json.loads(out) if json else out
+        return json.loads(self._runtime.diagram(json.dumps(b.spec())))
 
     def _run_request(
         self,

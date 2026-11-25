@@ -105,7 +105,7 @@ The CLI is frozen (`docs/api/fieldgraph.pyi`); everything else is an environment
 | `FG_KUBE_API` | `fg node --runtime k3s` | Kubernetes API server | the in-cluster service |
 | `FG_NODE_NAME` | `fg node --runtime k3s` | Kubernetes node its worker pods are pinned to | the host id |
 | `FG_PROJECT` | `fg worker`, `fg sql` | Project of the command (`org.project` for an owner token or an operator node) | none |
-| `FG_CLUSTER` | `fg worker start --connect fg://`, `fg worker stop`, `fg sql`, `fg diagram` | The coordinator | none |
+| `FG_CLUSTER` | `fg worker start --connect fg://`, `fg worker stop`, `fg sql`, `fg graph` | The coordinator | none |
 
 `deploy/systemd/` holds user units for `fg server` and `fg node` (`Restart=always`,
 `LimitNOFILE=65536`, settings in `~/.config/fieldgraph/*.env`). The node unit runs

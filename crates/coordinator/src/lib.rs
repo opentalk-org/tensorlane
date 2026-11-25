@@ -13,6 +13,6 @@ mod server;
 mod streaming;
 
 pub use coordinator::{Coordinator, JobOutcome};
-pub use diagram::{diagram, draw, draw_json, graph};
+pub use diagram::{draw, graph};
 pub use host::ProjectHost;
 pub use server::{Server, ServerOptions, known_stores};

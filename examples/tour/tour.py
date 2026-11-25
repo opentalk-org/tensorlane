@@ -8,11 +8,12 @@ the first wrong result.
 Sections: shop.py (op shapes, views, @graph, a trainer, the cache, writers), kinds.py (blobs,
 arrays, structs, Parquet), streams.py (follow, resume and rewind, DDP, a feedback loop),
 history.py (system tables, the job API, errors, the CLI), and on a cluster deploy.py
-(uv envs, host policies, a client-owned store). `fg diagram` draws the project
-after the first section and at the end.
+(uv envs, host policies, a client-owned store). `fg graph` gives the project's graph (what
+the metrics viewer draws) after the first section and at the end.
 """
 
 import argparse
+import json
 import os
 import pathlib
 import shutil
@@ -35,6 +36,14 @@ def check(what: str, ok: bool, detail: object = "") -> None:
     print(f"  ok  {what}")
 
 
+def graph(mode, p, *args: str) -> None:
+    """`fg graph`: check it holds boxes and edges, and print how many and how many never ran."""
+    g = json.loads(fg_cli("graph", *mode.where(p), *args, env=mode.env(p)))
+    check(f"fg graph {' '.join(args)}".strip(), bool(g["boxes"]) and bool(g["edges"]), g)
+    never = sum(1 for b in g["boxes"] if "run" in b and b["run"] is None)
+    print(f"fg graph: {len(g['boxes'])} boxes, {len(g['edges'])} edges, {never} never run")
+
+
 def main() -> None:
     args = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     args.add_argument("mode", choices=["test", "cluster"])
@@ -49,7 +58,7 @@ def main() -> None:
 
         print(f"── shop ({mode.name} mode)")
         g = shop.run(p, check)
-        print(fg_cli("diagram", *mode.where(p), "--rows", "1", env=mode.env(p)))
+        graph(mode, p, "--rows", "1")
         print("── kinds of values")
         kinds.run(p, check, tmp, g)
         print("── streaming")
@@ -59,9 +68,9 @@ def main() -> None:
         if mode.name == "cluster":
             print("── deployment")
             deploy.run(p, check, tmp, mode)
-        print(fg_cli("diagram", *mode.where(p), env=mode.env(p)))
-        edit = g.jobs[-1]  # the shop run after an edit: done and cached counts per op
-        print(fg_cli("diagram", *mode.where(p), edit.id, "--rows", "0", env=mode.env(p)))
+        graph(mode, p)
+        edit = g.jobs[-1]  # the shop run after an edit: what it ran
+        graph(mode, p, edit.id, "--rows", "0")
     finally:
         mode.close()
         shutil.rmtree(tmp, ignore_errors=True)

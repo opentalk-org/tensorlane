@@ -205,12 +205,11 @@ class Project:
         nodes; a node waiting for complete input downstream of a followed node; a listed
         node reading a listed table both directly and via an unlisted per-row node."""
 
-    def diagram(self, *targets: "Column | Table | Value", json: bool = False) -> "str | dict":
-        """The nodes p.run(*targets) would run, as `fg diagram` draws them, without running
-        anything: no job, no worker, no model loads. Markdown, one fenced box drawing per
-        connected part (a table or view box per table, a round box per op); the tables
-        already committed show their first rows. With json=True, what `fg diagram --json`
-        prints, as a dict: `boxes`, `edges` and `groups` (one per @fg.graph call)."""
+    def diagram(self, *targets: "Column | Table | Value") -> dict:
+        """The nodes p.run(*targets) would run, as `fg graph` prints them, without running
+        anything: no job, no worker, no model loads. A dict: `boxes` (a table or view box
+        per table, an op box per call; the tables already committed show their first rows),
+        `edges` and `groups` (one per @fg.graph call). The metrics viewer draws them."""
 
     def job(self, id: str) -> "Job":
         """Attach to an existing job."""
@@ -388,9 +387,9 @@ class PermissionDenied(Exception):
 #              (organizations it is shared with; "public": every one): each named table and
 #              view of the current definitions
 # fg.edges     job, upstream (the table, view or value read; NULL for a box nothing flows into),
-#              downstream (the box written: a table name, or as `fg diagram` titles an unnamed
+#              downstream (the box written: a table name, or as `fg graph` titles an unnamed
 #              one), op (the op or view moving rows along it; NULL for .of(T)), label (the
-#              shape, call and worker lines `fg diagram <job>` writes in the op's box;
+#              shape, call and worker notes `fg graph <job>` gives the op's box;
 #              ["SQL"] for a view), rows_in (rows the op has read),
 #              queued (rows it has read and not finished), read (rows its stage read from
 #              storage: a rerun reads only what changed); rows_in, queued and read are the
@@ -430,11 +429,11 @@ class PermissionDenied(Exception):
 #                                         cache:<op>, or a job, dropped first) with no window:
 #                                         every version of it but the latest and those of
 #                                         pinned or running jobs goes now
-# fg diagram [--store DIR | --cluster URL] [--project P] [JOB] [--rows N]
-#                                         the pipeline as a box diagram (markdown); with JOB,
-#                                         what that job ran, with done/cached counts per op
-# fg diagram ... --json                  the same graph as JSON; with JOB its status, error
-#                                         and per-op counters
+# fg graph [--store DIR | --cluster URL] [--project P] [JOB] [--rows N]
+#                                         the project's graph as JSON (what the metrics
+#                                         viewer draws), each op's latest run (null: never
+#                                         ran); with JOB, what that job ran, its status,
+#                                         error and per-op counters
 # fg wait JOB [--timeout S]               wait until JOB ends; print its status as JSON;
 #                                         exit 0 succeeded, 1 failed or cancelled, 2 running,
 #                                         3 partial

@@ -166,7 +166,6 @@ async fn edges(catalog: &Catalog, running: &Running) -> Result<RecordBatch> {
             &spec,
             &|_, _, _| false,
             &|_| BTreeSet::new(),
-            &fg_graph::Counts::new(),
             None,
         )?;
         for f in d.flows {

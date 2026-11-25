@@ -149,8 +149,7 @@ def test_the_tour_checks_every_feature(tmp_path, mode):
     )
     assert out.returncode == 0, out.stdout[-4000:] + out.stderr[-4000:]
     assert f"({mode} mode)" in out.stdout.splitlines()[-1]
-    assert out.stdout.count("From `") >= 3, "fg diagram after the first section and twice at the end"
-    assert max(len(line) for line in out.stdout.splitlines()) <= 120, "diagrams fit 120 columns"
+    assert out.stdout.count("fg graph: ") >= 3, "fg graph after the first section and twice at the end"
 
 
 def test_actor_example_trains_on_after_a_killed_client(tmp_path, monkeypatch):

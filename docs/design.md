@@ -17,7 +17,7 @@ Iceberg/Delta/Parquet snapshots, the per-cell cache, versions and time travel, z
 `index=` BTREEs, system tables, dynamic batching in the node runtime, async ops, classes
 with `init` Values, `@fg.graph`
 (fusion is recorded; in test mode every step already runs in one process), unstored
-per-row ops, tables kept in other store roots (`store=` a URI), sealed secrets, `fg sql`, retention applied every hour and by `fg gc`, `fg diagram` (`--json`), `fg wait`, `fg ui`, `fg.tables` with `doc=`, `current` on `fg.ops` and `fg.recipes`, `p.drop`, where a per-row call's time goes (`fg.calls`) and where each stage waits (`fg.edges`), stored columns run by a script that does not define them, streaming calls (N→M, N→1, value calls,
+per-row ops, tables kept in other store roots (`store=` a URI), sealed secrets, `fg sql`, retention applied every hour and by `fg gc`, `fg graph`, `fg wait`, `fg ui`, `fg.tables` with `doc=`, `current` on `fg.ops` and `fg.recipes`, `p.drop`, where a per-row call's time goes (`fg.calls`) and where each stage waits (`fg.edges`), stored columns run by a script that does not define them, streaming calls (N→M, N→1, value calls,
 per-row ops with a stream; hit, continue, rewind, resume, skipped rows), `by=` and DDP groups
 (ranks are threads in test mode; ops load from the job's pickled call sites, as workers do), live editable tables, `follow=True` within one process,
 the run rule (a listed table is the whole dataset; upstream steps are read as stored, and one whose
@@ -138,7 +138,7 @@ The complete surface, with exact signatures, is [api/fieldgraph.pyi](api/fieldgr
 | Object | Names |
 | --- | --- |
 | `fg` | `project`, `op`, `graph`, `Batch`, `secret` |
-| `Project` | `table`, `view`, `drop`, `worker`, `run`, `diagram` (`json=`), `job`, `sql`, `get`, `actor` |
+| `Project` | `table`, `view`, `drop`, `worker`, `run`, `diagram`, `job`, `sql`, `get`, `actor` |
 | `Table` | `t.col` / `t["col"]`, `t["col"] = …`, `del t["col"]`, `of`, `result`; editable: `append`, `update`, `delete` |
 | `Column` / `Value` | field access `.field` |
 | `Op` | call, `name` |
@@ -147,7 +147,7 @@ The complete surface, with exact signatures, is [api/fieldgraph.pyi](api/fieldgr
 | `Job` | `id`, `status`, `wait`, `cancel`, `progress`, `logs`, `pin` |
 | `Result` | iterate Arrow batches, `to_arrow`, `to_pandas`, `to_pylist` |
 | SQL | `FOR VERSION AS OF`; system tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers` (with each process's `status` and `reason`), `fg.recipes`, `fg.versions` (every version of each table with the job that committed it), `fg.tables` (each table and view with its doc, columns, types, ops, rows, bytes, project, organization and shares), `fg.edges` (each input of each table and value of a job's graph, with each op's live `rows_in`, `queued`, the rows its stage read from storage (`read`) and the seconds its stage waited), `fg.projects`, `fg.nodes` (node runtimes and the leases they hold); per-row `_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor`, `_source`; external Iceberg/Delta/Parquet snapshots; `project.table` of the organization and shared `org.project.table` |
-| CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`, `--memory`), `fg worker start` / `stop`, `fg secret set` / `rm`, `fg project rm`, `fg sql`, `fg gc [TARGET]`, `fg diagram` (`--json`), `fg wait`, `fg ui` (`--listen`), `fg token create` (`--org`, `--node`, `--owner`) / `revoke`, `fg store set` / `unset`, `fg share` (`--to`, `--revoke`), `fg update` |
+| CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`, `--memory`), `fg worker start` / `stop`, `fg secret set` / `rm`, `fg project rm`, `fg sql`, `fg gc [TARGET]`, `fg graph`, `fg wait`, `fg ui` (`--listen`), `fg token create` (`--org`, `--node`, `--owner`) / `revoke`, `fg store set` / `unset`, `fg share` (`--to`, `--revoke`), `fg update` |
 | Errors | Exception classes `RecipeConflict`, `VersionGone`, `PermissionDenied` |
 
 **Stability rule.**
@@ -623,7 +623,7 @@ One rule decides what a listed streaming call does:
     graph created and returned;
   - a worker serving the outer graph fuses everything nested inside it. An inner graph or
     op listed on another worker runs there instead: the narrowest listing wins;
-  - `fg diagram` marks a box made inside nested graphs `@graph outer › inner`.
+  - `fg graph` marks a box made inside nested graphs `@graph outer › inner`.
 
 ### 3.7 SQL
 

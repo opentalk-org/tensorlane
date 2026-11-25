@@ -1,5 +1,6 @@
-//! `fg diagram` and `fg ui`: the definitions jobs were submitted with, drawn by
-//! `fg_graph::render` (or sent as JSON) with each stored table's columns and first rows.
+//! `fg graph`, `fg ui` and the metrics viewer: the definitions jobs were submitted with
+//! and the tables and views the project declared, as JSON boxes and edges with each stored
+//! table's columns and first rows, and the latest run of each op and view.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,7 +8,7 @@ use datafusion::arrow::array::{Array, ArrayRef, Int64Array, ListArray, StringArr
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use fg_core::{Error, Result};
-use fg_graph::{BoxKind, Counts, Described, Sample};
+use fg_graph::{BoxKind, Described, Edge, NodeBox, Sample};
 use fg_protocol::{GraphSpec, Progress};
 use fg_store::catalog::Catalog;
 use fg_store::sql::{Params, Snapshot, SqlEngine};
@@ -20,82 +21,72 @@ fn set_based(sql: &str, live: &BTreeSet<String>, upstream: &dyn Fn(&str, &str) -
     fg_store::sql::classify(sql, live, upstream, &|_| false).is_ok_and(|s| s.is_set_based())
 }
 
-fn counts(progress: &BTreeMap<String, Progress>) -> Counts {
-    progress
-        .iter()
-        .map(|(op, p)| (op.clone(), (p.done, p.cached)))
-        .collect()
-}
-
-/// The project's definitions (`job` = None: every job's, later ones replacing earlier
-/// ones), or what `job` ran with its per-op counts. `live`: counters of a job still
-/// running on this coordinator.
-pub async fn diagram(
-    catalog: &Catalog,
-    sql: &SqlEngine,
-    job: Option<&str>,
-    rows: usize,
-    live: Option<BTreeMap<String, Progress>>,
-) -> Result<String> {
-    let counts = match job {
-        Some(id) => {
-            let progress = match live {
-                Some(l) if !l.is_empty() => l,
-                _ => match catalog.job_progress(id).await? {
-                    Some(s) => serde_json::from_str(&s).unwrap_or_default(),
-                    None => BTreeMap::new(),
-                },
-            };
-            counts(&progress)
-        }
-        None => Counts::new(),
-    };
-    let d = described(catalog, sql, job, rows, &counts).await?;
-    Ok(fg_graph::render(&d.diagram))
-}
-
-/// What `job` ran, as JSON for `fg ui`: `boxes` (key, `kind` "table" or "op", title, notes,
-/// columns, rows, the op or view whose counters it shows) and `edges` (from, to, label).
-/// Without a job, every job's definitions (`history`). It carries no counters; `fg ui` polls
-/// them apart.
+/// What `job` ran, or without a job everything the project defines (`project`). JSON:
+/// `boxes` (key, `kind` "table" or "op", title, notes, columns, rows, `counters`: the op or
+/// view whose counters it shows), `edges` (from, to, label) and `groups` (one per
+/// `@fg.graph` call). Without a job each box with counters also has `run`: the latest job
+/// that ran its op or view (`job`, `status`, `progress`: its counters in that job), or null
+/// when none did. A job's
+/// live counters come from the `progress` call.
 pub async fn graph(
     catalog: &Catalog,
     sql: &SqlEngine,
     job: Option<&str>,
     rows: usize,
 ) -> Result<serde_json::Value> {
-    let d = match job {
-        Some(_) => described(catalog, sql, job, rows, &Counts::new()).await?,
-        None => history(catalog, sql, rows).await?,
+    let Some(id) = job else {
+        let d = project(catalog, sql, rows).await?;
+        let runs = runs(catalog).await?;
+        let mut g = json_of(&d);
+        for b in g["boxes"].as_array_mut().into_iter().flatten() {
+            if let Some(op) = b["counters"].as_str() {
+                b["run"] = runs.get(op).cloned().unwrap_or(serde_json::Value::Null);
+            }
+        }
+        return Ok(g);
     };
-    Ok(json_of(&d))
-}
-
-/// `p.diagram`: the definitions in `graph`, drawn without a job: no counters, and the first
-/// `rows` rows of the tables already committed.
-pub async fn draw(sql: &SqlEngine, graph: &GraphSpec, rows: usize) -> Result<String> {
-    Ok(fg_graph::render(&planned(sql, graph, rows).await?.diagram))
-}
-
-/// `p.diagram(json=True)`: what `draw` draws, as the JSON of `graph`.
-pub async fn draw_json(
-    sql: &SqlEngine,
-    graph: &GraphSpec,
-    rows: usize,
-) -> Result<serde_json::Value> {
-    Ok(json_of(&planned(sql, graph, rows).await?))
-}
-
-async fn planned(sql: &SqlEngine, graph: &GraphSpec, rows: usize) -> Result<Described> {
+    let Some(graph) = catalog.job_graph(id).await? else {
+        return Err(Error::Definition(format!("no job {id} in this project")));
+    };
     let mut d = fg_graph::describe(
-        graph,
+        &parse(&graph)?,
         &set_based,
         &fg_store::sql::identifiers,
-        &Counts::new(),
         None,
     )?;
     sample(&mut d, sql, rows).await;
-    Ok(d)
+    Ok(json_of(&d))
+}
+
+/// `p.diagram`: the definitions in `graph` as `graph` gives them, without a job: no
+/// counters, and the first `rows` rows of the tables already committed.
+pub async fn draw(sql: &SqlEngine, graph: &GraphSpec, rows: usize) -> Result<serde_json::Value> {
+    let mut d = fg_graph::describe(graph, &set_based, &fg_store::sql::identifiers, None)?;
+    sample(&mut d, sql, rows).await;
+    Ok(json_of(&d))
+}
+
+fn parse(graph: &str) -> Result<GraphSpec> {
+    serde_json::from_str(graph).map_err(|e| Error::Protocol(e.to_string()))
+}
+
+/// Op or view name → its latest run: the last job (by submission) whose counters name it.
+async fn runs(catalog: &Catalog) -> Result<BTreeMap<String, serde_json::Value>> {
+    let progress = catalog.job_progresses().await?;
+    let mut runs = BTreeMap::new();
+    for job in catalog.jobs().await? {
+        let Some(p) = progress.get(&job.id) else {
+            continue;
+        };
+        let ops: BTreeMap<String, Progress> = serde_json::from_str(p).unwrap_or_default();
+        for (op, counters) in ops {
+            runs.insert(
+                op,
+                serde_json::json!({"job": job.id, "status": job.status, "progress": counters}),
+            );
+        }
+    }
+    Ok(runs)
 }
 
 /// Boxes (with their sample rows and the op whose counters each shows), edges and graph
@@ -136,73 +127,21 @@ fn json_of(d: &Described) -> serde_json::Value {
     serde_json::json!({"boxes": boxes, "edges": edges, "groups": groups})
 }
 
-async fn described(
-    catalog: &Catalog,
-    sql: &SqlEngine,
-    job: Option<&str>,
-    rows: usize,
-    counts: &Counts,
-) -> Result<Described> {
-    let parse =
-        |g: &str| serde_json::from_str::<GraphSpec>(g).map_err(|e| Error::Protocol(e.to_string()));
-    let mut d = match job {
-        Some(id) => {
-            let Some(graph) = catalog.job_graph(id).await? else {
-                return Err(Error::Definition(format!("no job {id} in this project")));
-            };
-            fg_graph::describe(
-                &parse(&graph)?,
-                &set_based,
-                &fg_store::sql::identifiers,
-                counts,
-                None,
-            )?
-        }
-        None => {
-            let graphs = catalog.job_graphs().await?;
-            if graphs.is_empty() {
-                return Err(Error::Definition(
-                    "no definitions yet: they reach the catalog when p.run submits them".into(),
-                ));
-            }
-            let current: BTreeSet<String> = catalog
-                .current_recipes()
-                .await?
-                .into_iter()
-                .filter(|r| !r.removed())
-                .map(|r| format!("{}.{}", r.table_name, r.column))
-                .collect();
-            let mut all = vec![];
-            for (_, graph) in &graphs {
-                let spec = parse(graph)?;
-                all.push(fg_graph::describe(
-                    &spec,
-                    &set_based,
-                    &fg_store::sql::identifiers,
-                    &Counts::new(),
-                    Some(&current),
-                )?);
-            }
-            let mut d = fg_graph::merge(all);
-            without_dropped(&mut d, catalog).await?;
-            d
-        }
-    };
-    sample(&mut d, sql, rows).await;
-    Ok(d)
-}
-
-/// Leave out the tables and views `p.drop` removed, the ops writing them and their edges.
-async fn without_dropped(d: &mut Described, catalog: &Catalog) -> Result<()> {
+/// The tables and views `p.drop` removed and nothing defined again.
+async fn dropped(catalog: &Catalog) -> Result<BTreeSet<String>> {
     let current = fg_store::system::definitions(catalog).await?.tables;
-    let dropped: BTreeSet<String> = catalog
+    Ok(catalog
         .drops()
         .await?
         .into_keys()
         .filter(|n| !current.contains_key(n))
-        .collect();
+        .collect())
+}
+
+/// Leave out the `dropped` tables and views, the ops writing them and their edges.
+fn without_dropped(d: &mut Described, dropped: &BTreeSet<String>) {
     if dropped.is_empty() {
-        return Ok(());
+        return;
     }
     let gone = |key: &str| {
         let output = key.strip_prefix("op:").unwrap_or(key);
@@ -214,31 +153,96 @@ async fn without_dropped(d: &mut Described, catalog: &Catalog) -> Result<()> {
     d.samples.retain(|k, _| !gone(k));
     d.counters.retain(|k, _| !gone(k));
     d.flows.retain(|f| !gone(&f.downstream));
-    Ok(())
+}
+
+/// Everything the project defines: every job's definitions in one graph (`history`), and
+/// the editable tables and views declared with no job since, a view with an edge from each
+/// table it names.
+async fn project(catalog: &Catalog, sql: &SqlEngine, rows: usize) -> Result<Described> {
+    let dropped = dropped(catalog).await?;
+    let mut d = history(catalog).await?;
+    without_dropped(&mut d, &dropped);
+    for t in catalog.tables().await? {
+        let shown = matches!(t.kind.as_str(), "editable" | "view")
+            && !t.name.starts_with('_')
+            && !dropped.contains(&t.name)
+            && !d.diagram.boxes.iter().any(|b| b.key == t.name);
+        if !shown {
+            continue;
+        }
+        let view = match t.kind.as_str() {
+            "view" => catalog.view(&t.name).await?,
+            _ => None,
+        };
+        let title = match view {
+            Some(_) => format!("view `{}`", t.name),
+            None => format!("editable table `{}`", t.name),
+        };
+        d.diagram.boxes.push(NodeBox {
+            key: t.name.clone(),
+            kind: BoxKind::Table,
+            title,
+            ..Default::default()
+        });
+        let sample = match &view {
+            Some(v) if !v.stored => Sample::Columns {
+                table: t.name.clone(),
+            },
+            _ => Sample::Rows {
+                table: t.name.clone(),
+                yields: false,
+                computed: vec![],
+            },
+        };
+        d.samples.insert(t.name.clone(), sample);
+        let Some(v) = view else {
+            continue;
+        };
+        if v.stored {
+            d.counters.insert(t.name.clone(), t.name.clone());
+        }
+        let names = fg_store::sql::identifiers(&v.sql);
+        let inputs: Vec<String> = d
+            .diagram
+            .boxes
+            .iter()
+            .filter(|b| b.kind == BoxKind::Table && b.key != t.name && names.contains(&b.key))
+            .map(|b| b.key.clone())
+            .collect();
+        for from in inputs {
+            d.diagram.edges.push(Edge {
+                from,
+                to: t.name.clone(),
+                label: vec![],
+            });
+        }
+    }
+    sample(&mut d, sql, rows).await;
+    Ok(d)
 }
 
 /// Every job's definitions in one graph: an op box per output and op, so ops with the same
 /// code share a box and an output's earlier ops keep theirs, noted `replaced` (their caches
 /// may still hold rows). Tables and views take their latest job's definition.
-async fn history(catalog: &Catalog, sql: &SqlEngine, rows: usize) -> Result<Described> {
+async fn history(catalog: &Catalog) -> Result<Described> {
     let graphs = catalog.job_graphs().await?;
-    if graphs.is_empty() {
-        return Err(Error::Definition(
-            "no definitions yet: they reach the catalog when p.run submits them".into(),
-        ));
-    }
+    // `table.column` of each current recipe: a removed column leaves the graph.
+    let current: BTreeSet<String> = catalog
+        .current_recipes()
+        .await?
+        .into_iter()
+        .filter(|r| !r.removed())
+        .map(|r| format!("{}.{}", r.table_name, r.column))
+        .collect();
     let mut all = vec![];
     // Output box key → the op of the latest job writing it.
     let mut writer: BTreeMap<String, String> = BTreeMap::new();
     for (job_id, graph) in &graphs {
-        let spec =
-            serde_json::from_str::<GraphSpec>(graph).map_err(|e| Error::Protocol(e.to_string()))?;
         let mut d = fg_graph::describe(
-            &spec,
+            &parse(graph)?,
             &set_based,
             &fg_store::sql::identifiers,
-            &Counts::new(),
-            None,
+            Some(&current),
         )?;
         let renamed: BTreeMap<String, String> = d
             .diagram
@@ -291,7 +295,6 @@ async fn history(catalog: &Catalog, sql: &SqlEngine, rows: usize) -> Result<Desc
         all.push(d);
     }
     let mut d = fg_graph::merge(all);
-    without_dropped(&mut d, catalog).await?;
     for b in &mut d.diagram.boxes {
         let Some((output, op)) = b.key.rsplit_once('@') else {
             continue;
@@ -301,7 +304,6 @@ async fn history(catalog: &Catalog, sql: &SqlEngine, rows: usize) -> Result<Desc
             d.samples.remove(&b.key);
         }
     }
-    sample(&mut d, sql, rows).await;
     Ok(d)
 }
 
@@ -329,6 +331,8 @@ async fn sample(d: &mut Described, sql: &SqlEngine, rows: usize) {
                 "SELECT \"{}\", _id FROM \"{table}\" ORDER BY _pos LIMIT {limit}",
                 c.replace('"', "\"\"")
             ),
+            // Columns only: a `store=False` view has no `_pos` to order by.
+            None if limit == 0 => format!("SELECT * FROM \"{table}\" LIMIT 0"),
             None => format!("SELECT * FROM \"{table}\" ORDER BY _pos LIMIT {limit}"),
         };
         let Ok(stream) = sql.query(&query, &Params::None, &Snapshot::default()).await else {

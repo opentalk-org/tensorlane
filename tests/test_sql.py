@@ -231,8 +231,8 @@ def test_drop_removes_a_table_from_the_definitions_and_its_name_starts_clean(p):
     with pytest.raises(KeyError, match="no table or view"):
         p.drop("old")
     assert [r["name"] for r in rows(p, "SELECT name FROM fg.tables")] == ["t"]
-    drawn = json.loads(fg_cli(p, "diagram", "--json").stdout)
-    assert [b["key"] for b in drawn["boxes"]] == ["t"], "dropped tables leave fg diagram"
+    drawn = json.loads(fg_cli(p, "graph").stdout)
+    assert [b["key"] for b in drawn["boxes"]] == ["t"], "dropped tables leave fg graph"
     assert rows(p, "SELECT current FROM fg.recipes WHERE table_name = 'old'") == [{"current": False}]
     assert rows(p, "SELECT current FROM fg.ops WHERE name = 'double'") == [{"current": False}]
     assert rows(p, "SELECT count(*) AS n FROM old") == [{"n": 0}]

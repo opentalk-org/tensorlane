@@ -1,6 +1,6 @@
 # UI
 
-This document covers `fg ui`: a page that draws the graph `fg diagram` draws, with each
+This document covers `fg ui`: a page that draws the graph `fg graph` gives, with each
 op's counters, estimated throughput and cache hits while a job runs, what the store holds
 and the machines that run the project. It covers what the page shows, where its numbers
 come from and how the server guards access.
@@ -15,14 +15,14 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N] [--listen ADDR]
 - `--listen` (default `127.0.0.1`) is the address it listens on. `--listen 0.0.0.0` serves
   other machines; the URL then names this machine's host name.
 - The store, cluster and project default to `FG_STORE`, `FG_CLUSTER` and `FG_PROJECT`, as
-  for `fg diagram`. On a cluster it uses `FG_TOKEN` and opens the project it names within
+  for `fg graph`. On a cluster it uses `FG_TOKEN` and opens the project it names within
   that token's organization (an owner token names `org.project`); `fg.nodes` shows the
   machines serving that organization.
 - `--port 0` takes a free port.
 
 ## What the page shows
 
-- **Boxes and edges** are `fg diagram`'s: a card per table, view and op, and an edge per
+- **Boxes and edges** are `fg graph`'s: a card per table, view and op, and an edge per
   dependency, every long one included. Each column an op writes is a small square card of
   its own (`samples.generated`) between the op and the ops and views that read it, so the
   drawing shows rows going into a table and out of it.
@@ -136,8 +136,8 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N] [--listen ADDR]
 └──────────────┘  <── JSON        └──────────────────────────┘   the node runtime it names
 ```
 
-- `/graph` is `fg_coordinator::graph`: the boxes, edges and sample rows `fg diagram` draws, with
-  no counters; without a job, every job's definitions with an op box per output and op.
+- `/graph` is `fg_coordinator::graph`: the boxes, edges and sample rows `fg graph` gives; without a
+  job, everything the project defines with an op box per output and op, and each box's `run`.
   The page fetches it once per job it shows.
 - `/progress` is the job's status and per-op counters (`rows_in`, `done`, `cached`,
   `failed`), as `job.progress()` reads them. The page polls it every second while the job
@@ -200,4 +200,4 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N] [--listen ADDR]
 - The page loads nothing from outside; its Content-Security-Policy allows only its own
   inline script and style and requests to its own origin.
 - The endpoints are internal to the page, not an API (design §10). `/graph` answers the
-  JSON of `fg diagram --json` (`docs/features/graph.md`).
+  JSON of `fg graph` (`docs/features/graph.md`).

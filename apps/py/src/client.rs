@@ -493,13 +493,9 @@ impl Client {
         Ok(())
     }
 
-    #[pyo3(signature = (graph, json=false))]
-    fn diagram(&self, py: Python<'_>, graph: String, json: bool) -> PyResult<String> {
-        let v = self.call(py, "draw", json!({"graph": graph, "rows": 2, "json": json}))?;
-        match json {
-            true => Ok(v.to_string()),
-            false => de(v),
-        }
+    fn diagram(&self, py: Python<'_>, graph: String) -> PyResult<String> {
+        let v = self.call(py, "draw", json!({"graph": graph, "rows": 2}))?;
+        Ok(v.to_string())
     }
 
     fn progress(&self, py: Python<'_>, job_id: String) -> PyResult<String> {

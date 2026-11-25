@@ -50,8 +50,8 @@ SELECT bundle, git_commit, git_dirty_hash, client_host FROM fg.jobs WHERE id = '
   - `fg secret rm NAME`, `fg project rm P` (refused while a job of P runs).
   - On a cluster, the owner runs `fg token revoke ID` and `fg store unset ORG`.
 - A query without `ORDER BY` returns rows in any order; `ORDER BY _pos` gives table order.
-- `fg diagram` draws the current tables, views and ops as boxes; `fg diagram --json`
-  prints the same as JSON.
+- `fg graph` prints the current tables, views and ops as JSON boxes and edges, each op's
+  latest run (`null`: never ran); the metrics viewer draws it.
 
 On a cluster, SQL also reads the other projects of your organization as `project.table`,
 and a table another organization shared with yours as `org.project.table`. Both are
