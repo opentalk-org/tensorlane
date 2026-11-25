@@ -1860,6 +1860,8 @@ impl ViewStage {
                 s.flush().await?;
                 self.drop_unwritten(ctx, out.as_ref(), &all).await?;
             }
+            // Readers have every row: their input ends before this waits for the commit.
+            drop(out);
             s.flush().await?;
             if self.may_repeat_ids() && done > 0 {
                 self.check_unique(ctx).await?;

@@ -605,8 +605,14 @@ impl TableStage {
             })
             .boxed()
         };
+        // Each arm ends its readers' input (drops `outs`) before waiting for its commits:
+        // a reader inside the job never waits for a commit (readers of the committed table
+        // wait for `done`, set once they are in).
         match input {
-            Input::Producer(rx) => this.drive(&ctx, received(rx), &outs).await?,
+            Input::Producer(rx) => {
+                this.drive(&ctx, received(rx), &outs).await?;
+                drop(outs);
+            }
             Input::Writers { writers, inputs } => {
                 // Rows of the writers this job does not run, as committed, then the rows
                 // of those it runs: in rank order when a reader reads in order.
@@ -618,9 +624,11 @@ impl TableStage {
                     false => futures::stream::select_all(mine).boxed(),
                 };
                 this.drive(&ctx, others.chain(mine).boxed(), &outs).await?;
+                drop(outs);
             }
             Input::Stored if this.table.starts_with("fg.") => {
-                this.follow_system(&ctx, &outs).await?
+                this.follow_system(&ctx, &outs).await?;
+                drop(outs);
             }
             Input::Stored
                 if ctx.plan.partition.is_some()
@@ -632,6 +640,7 @@ impl TableStage {
             {
                 let msgs = this.clone().tail(ctx.clone());
                 this.drive(&ctx, msgs, &outs).await?;
+                drop(outs);
             }
             Input::Stored => {
                 let mut outs = this.needed(&ctx, outs).await?;
@@ -771,6 +780,7 @@ impl TableStage {
                 if ctx.plan.live_tables.contains(&this.table) {
                     this.follow_edits(&ctx, &outs, read_version).await?;
                 }
+                drop(outs);
                 if read_version > 0 && consumers.is_some() {
                     // The calls' records commit in the same log as the cells.
                     this.record_hits(&ctx);

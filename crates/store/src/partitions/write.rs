@@ -587,6 +587,10 @@ pub async fn prepare(
     // Cells of other columns of the same rows go in one file: one transaction commits them
     // (Lance replaces one set of fields per transaction).
     let files: Files = ds.as_ref().map(column_files).unwrap_or_default();
+    let writes = match &ds {
+        Some(ds) => located(ds, writes).await?,
+        None => writes,
+    };
     let groups = join_same_rows(writes, &files)?;
     // A write that adds columns commits as a Lance `Merge`, which no other write prepared
     // on the same version survives: the node prepares it only when it is the table's one
@@ -649,6 +653,64 @@ pub async fn prepare(
     Ok(out)
 }
 
+/// Cells of rows not located yet (no row addresses: rows written in the same job) with the
+/// addresses of their rows in `ds`, found with one lookup for all of them: located, cells
+/// of other ops of the same rows join into one file (`join_same_rows`). Cells of a row `ds`
+/// lacks stay as they are.
+async fn located(ds: &lance::Dataset, writes: Vec<Write>) -> Result<Vec<Write>> {
+    use crate::tables::ROWADDR_COLUMN;
+    use arrow::array::{Array, AsArray, UInt64Array};
+    let unlocated = |w: &Write| {
+        matches!(w, Write::Cells(b) if b.column_by_name("_id").is_some()
+            && b.column_by_name(ROWADDR_COLUMN).is_none())
+    };
+    if writes.iter().filter(|w| unlocated(w)).count() < 2 {
+        return Ok(writes);
+    }
+    let mut ids: Vec<String> = Vec::new();
+    for w in writes.iter().filter(|w| unlocated(w)) {
+        let Write::Cells(b) = w else { continue };
+        let col = b.column_by_name("_id").unwrap().as_string::<i32>();
+        ids.extend((0..col.len()).map(|i| col.value(i).to_string()));
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let found = Tables::id_addresses(ds, &refs).await?;
+    Ok(writes
+        .into_iter()
+        .map(|w| match w {
+            Write::Cells(b) if unlocated(&Write::Cells(b.clone())) => {
+                let col = b.column_by_name("_id").unwrap().as_string::<i32>();
+                let addrs: Option<Vec<u64>> = (0..col.len())
+                    .map(|i| found.get(col.value(i)).copied())
+                    .collect();
+                let Some(addrs) = addrs else {
+                    return Write::Cells(b);
+                };
+                let mut fields: Vec<arrow::datatypes::FieldRef> =
+                    b.schema().fields().iter().cloned().collect();
+                fields.push(std::sync::Arc::new(arrow::datatypes::Field::new(
+                    ROWADDR_COLUMN,
+                    arrow::datatypes::DataType::UInt64,
+                    true,
+                )));
+                let mut columns = b.columns().to_vec();
+                columns.push(std::sync::Arc::new(UInt64Array::from(addrs)) as _);
+                let schema = std::sync::Arc::new(arrow::datatypes::Schema::new_with_metadata(
+                    fields,
+                    b.schema().metadata().clone(),
+                ));
+                match RecordBatch::try_new(schema, columns) {
+                    Ok(located) => Write::Cells(located),
+                    Err(_) => Write::Cells(b),
+                }
+            }
+            w => w,
+        })
+        .collect())
+}
+
 /// Per fragment of `ds`, the column sets of its data files.
 fn column_files(ds: &lance::Dataset) -> Files {
     ds.manifest()
@@ -691,8 +753,13 @@ fn join_same_rows(writes: Vec<Write>, files: &Files) -> Result<Vec<Write>> {
     };
     // Whether Lance takes a file of `all` in every fragment `b` touches.
     let fits = |b: &RecordBatch, all: &BTreeSet<String>| -> bool {
+        // Rows not located yet: columns no fragment holds are a new file wherever they are.
         let Some(addr) = b.column_by_name(crate::tables::ROWADDR_COLUMN) else {
-            return false;
+            return files
+                .values()
+                .flatten()
+                .flatten()
+                .all(|held| !all.contains(held));
         };
         let Some(addr) = addr.as_any().downcast_ref::<arrow::array::UInt64Array>() else {
             return false;

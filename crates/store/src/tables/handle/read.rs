@@ -360,6 +360,13 @@ pub(super) async fn existing_rows(
 /// covers are searched through its segments: an `IN` filter of a whole commit's ids costs
 /// more in expression planning than the lookup. Fragments appended since the index was
 /// last folded, or all of a table too small to be indexed, are scanned.
+impl super::Tables {
+    /// The addresses of the rows of `ds` with these `_id`s (those it holds).
+    pub async fn id_addresses(ds: &Dataset, ids: &[&str]) -> Result<HashMap<String, u64>> {
+        id_addresses(ds, ids).await
+    }
+}
+
 pub(super) async fn id_addresses(ds: &Dataset, ids: &[&str]) -> Result<HashMap<String, u64>> {
     let want: HashSet<&str> = ids.iter().copied().collect();
     let (indexed, mut out) = id_candidates(ds, &want).await?;

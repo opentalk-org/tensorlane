@@ -1302,8 +1302,12 @@ def test_switching_back_to_a_recipe_after_gc_never_reads_another_recipes_value(p
 @pytest.mark.parametrize("n", [1000, 10_000])
 def test_reruns_do_not_store_copies(p, n):
     def size(under="tables"):
+        # An op cache's key index of the first job's entries is built beside that job's end
+        # (on a cluster, after its reply): it is that job's, not a rerun's, whenever it lands.
         return sum(
-            f.stat().st_size for f in (pathlib.Path(p._runtime.store_uri) / under).rglob("*") if f.is_file()
+            f.stat().st_size
+            for f in (pathlib.Path(p._runtime.store_uri) / under).rglob("*")
+            if f.is_file() and not ("cache" in f.parts and "_indices" in f.parts)
         )
 
     def data():
