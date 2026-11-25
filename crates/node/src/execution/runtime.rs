@@ -47,6 +47,10 @@ pub struct Ctx {
     /// cells), set before `done`.
     /// Tables whose stage in this job ended (`finished_version`).
     finished_at: Mutex<std::collections::HashSet<String>>,
+    /// This job's latest version of each table it may read or write (`None`: it has none):
+    /// seeded from the plan's heads, advanced by its own commits, so reading one lists
+    /// nothing. Only for tables no one else changes during the job (`Known::new`).
+    pub(crate) known: Arc<Known>,
     /// A row failed somewhere in the job (`report_errors`, a failed cell).
     pub(crate) failed_rows: std::sync::atomic::AtomicBool,
     /// Coverage of per-row readers (1→N ops), recorded when the job ends with no failed row:
@@ -235,7 +239,62 @@ impl Ctx {
         if !self.finished_at.lock().unwrap().contains(table) {
             return Ok(None);
         }
-        self.tables.latest_version(table).await
+        self.latest_version(table).await
+    }
+
+    /// The latest version of `table` as this job knows it (`Known`), else as listed.
+    pub async fn latest(&self, table: &str) -> Result<Option<lance::Dataset>> {
+        match self.known.get(table) {
+            Some(Some(v)) => Ok(Some(self.tables.at(table, v).await?)),
+            Some(None) => Ok(None),
+            None => {
+                let ds = self.tables.latest(table).await?;
+                self.known
+                    .learn(table, ds.as_ref().map(|d| d.version().version));
+                Ok(ds)
+            }
+        }
+    }
+
+    /// SQL over `snap`, reading each table it leaves unpinned at this job's known latest
+    /// (`Known`) rather than listing it.
+    pub async fn query(
+        &self,
+        sql: &str,
+        params: &fg_store::sql::Params,
+        snap: &fg_store::sql::Snapshot,
+    ) -> Result<datafusion::physical_plan::SendableRecordBatchStream> {
+        self.sql.query(sql, params, &self.pinned(snap)).await
+    }
+
+    /// [`Ctx::query`] as a DataFrame.
+    pub async fn dataframe(
+        &self,
+        sql: &str,
+        params: &fg_store::sql::Params,
+        snap: &fg_store::sql::Snapshot,
+    ) -> Result<datafusion::dataframe::DataFrame> {
+        self.sql.dataframe(sql, params, &self.pinned(snap)).await
+    }
+
+    fn pinned(&self, snap: &fg_store::sql::Snapshot) -> fg_store::sql::Snapshot {
+        let mut snap = snap.clone();
+        for (t, v) in self.known.versions.lock().unwrap().iter() {
+            if let Some(v) = v
+                && !snap.memory.contains_key(t)
+            {
+                snap.versions.entry(t.clone()).or_insert(*v);
+            }
+        }
+        snap
+    }
+
+    /// [`Ctx::latest`]'s version.
+    pub async fn latest_version(&self, table: &str) -> Result<Option<u64>> {
+        match self.known.get(table) {
+            Some(v) => Ok(v),
+            None => Ok(self.latest(table).await?.map(|d| d.version().version)),
+        }
     }
 
     pub fn check_cancelled(&self) -> Result<()> {
@@ -627,6 +686,7 @@ impl NodeRuntime {
             batchers: Mutex::default(),
             done: Mutex::default(),
             finished_at: Mutex::default(),
+            known: Arc::new(Known::new(&plan)),
             failed_rows: Default::default(),
             after_job: Mutex::default(),
             settled,
@@ -861,7 +921,7 @@ impl NodeRuntime {
                         stage.run(ctx2.clone(), out).await?;
                         // Its rows are in Lance: the leases may end once they read this.
                         if let Some(t) = tail {
-                            let v = ctx2.tables.latest_version(&t).await?.unwrap_or(0);
+                            let v = ctx2.latest_version(&t).await?.unwrap_or(0);
                             ctx2.control.report_produced(&t, v).await?;
                         }
                         Ok(())
@@ -1436,4 +1496,61 @@ async fn skip_unread(mut plan: JobPlan, control: &Arc<dyn ControlPlane>) -> Resu
     }
     plan.listed.retain(|id| !skipped.contains(id));
     Ok(plan)
+}
+
+/// A job's latest version of each table that only it changes while it runs: read with no
+/// listing. Seeded from the plan's heads (a table with no head had none); advanced by each
+/// commit of the job. Loops and follow jobs read each round's or edit's latest, live
+/// tables take edits, system tables and caches take other jobs' rows: those are listed.
+/// A job split into partition leases has other leases writing its tables: it lists.
+pub(crate) struct Known {
+    versions: Mutex<HashMap<String, Option<u64>>>,
+    tracked: std::collections::HashSet<String>,
+}
+
+impl Known {
+    fn new(plan: &JobPlan) -> Known {
+        let on = plan.loops.is_empty() && !plan.follow && plan.partition.is_none();
+        let tracked: std::collections::HashSet<String> = plan
+            .graph
+            .tables
+            .iter()
+            .map(|t| t.name.clone())
+            .filter(|t| on && !plan.live_tables.contains(t))
+            .filter(|t| !t.starts_with("fg.") && fg_store::sql::project_table(t).is_none())
+            .collect();
+        let versions = tracked
+            .iter()
+            .map(|t| (t.clone(), plan.heads.get(t).copied()))
+            .collect();
+        Known {
+            versions: Mutex::new(versions),
+            tracked,
+        }
+    }
+
+    /// `Some(None)`: known to have no version; `None`: not known (list it).
+    fn get(&self, table: &str) -> Option<Option<u64>> {
+        self.versions.lock().unwrap().get(table).copied()
+    }
+
+    /// The version a listing found.
+    fn learn(&self, table: &str, version: Option<u64>) {
+        if self.tracked.contains(table) {
+            self.versions
+                .lock()
+                .unwrap()
+                .insert(table.to_string(), version);
+        }
+    }
+
+    /// A version this job committed: its latest unless a later one is known.
+    pub(crate) fn committed(&self, table: &str, version: u64) {
+        if !self.tracked.contains(table) {
+            return;
+        }
+        let mut versions = self.versions.lock().unwrap();
+        let v = versions.entry(table.to_string()).or_insert(None);
+        *v = Some(v.map_or(version, |o| o.max(version)));
+    }
 }

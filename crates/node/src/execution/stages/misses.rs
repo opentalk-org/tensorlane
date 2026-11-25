@@ -275,7 +275,7 @@ pub(crate) async fn check_cost(ctx: &Ctx, index: &GraphIndex<'_>, node: &NodeSpe
     if args.iter().any(|a| &a.param == name) || computed || live {
         return Ok(());
     }
-    let Some(ds) = ctx.tables.latest(table).await? else {
+    let Some(ds) = ctx.latest(table).await? else {
         return Ok(());
     };
     let schema = arrow::datatypes::Schema::from(ds.schema());

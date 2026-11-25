@@ -644,7 +644,7 @@ impl TableStage {
                 let ds = match version {
                     Some(0) => None,
                     Some(v) => Some(ctx.tables.at(&this.table, v).await?),
-                    None => ctx.tables.latest(&this.table).await?,
+                    None => ctx.latest(&this.table).await?,
                 };
                 let read_version = ds.as_ref().map(|d| d.version().version).unwrap_or(0);
                 // The stage reads the fragments its columns or a reader need, and sends each
@@ -1146,7 +1146,7 @@ impl TableStage {
         ctx: Arc<Ctx>,
         writers: Vec<String>,
     ) -> Result<futures::stream::BoxStream<'static, Result<Msg>>> {
-        let Some(ds) = ctx.tables.latest(&self.table).await? else {
+        let Some(ds) = ctx.latest(&self.table).await? else {
             return Ok(futures::stream::empty().boxed());
         };
         let scan = ctx
@@ -1341,7 +1341,7 @@ impl TableStage {
                 if t.end.is_none() {
                     t.end = ctx.control.produced(&this.table).await?;
                 }
-                let ds = ctx.tables.latest(&this.table).await?;
+                let ds = ctx.latest(&this.table).await?;
                 let version = ds.as_ref().map_or(0, |d| d.version().version);
                 t.done = t.end.is_some_and(|v| version >= v);
                 if let Some(ds) = ds {
@@ -1415,7 +1415,7 @@ impl TableStage {
                     }
                 }
                 if !changes.written.is_empty()
-                    && let Some(ds) = ctx.tables.latest(&self.table).await?
+                    && let Some(ds) = ctx.latest(&self.table).await?
                 {
                     for chunk in changes.written.chunks(1000) {
                         let list: Vec<String> = chunk.iter().map(|i| quote(i)).collect();
@@ -1467,7 +1467,7 @@ impl TableStage {
         if ctx.has_sink(&self.table) {
             ctx.sink(&self.table).flush().await?;
         }
-        let v = ctx.tables.latest_version(&self.table).await?.unwrap_or(0);
+        let v = ctx.latest_version(&self.table).await?.unwrap_or(0);
         if !caught_up() {
             return Ok(false);
         }
@@ -1522,7 +1522,7 @@ impl TableStage {
         let (mut version, mut from) = (None, 0u64);
         loop {
             ctx.check_cancelled()?;
-            let now = ctx.tables.latest_version(&self.table).await?;
+            let now = ctx.latest_version(&self.table).await?;
             if now != version {
                 for b in ctx.sql.system_since(name, from).await? {
                     if b.num_rows() > 0 {

@@ -119,8 +119,8 @@ impl ExpandStage {
             Some(r) => r.count,
             None => ctx.plan.partitions,
         };
-        self.had_rows = !ctx.plan.new_tables.contains(&self.table)
-            && ctx.tables.latest(&self.table).await?.is_some();
+        self.had_rows =
+            !ctx.plan.new_tables.contains(&self.table) && ctx.latest(&self.table).await?.is_some();
         // Readers see the declared columns while the first rows are still being computed.
         super::yields::ensure_declared(&ctx, &self.table, &self.op).await?;
         let orphans = match ctx.plan.limit {
@@ -186,7 +186,7 @@ impl ExpandStage {
     ) -> Result<Vec<RecordBatch>> {
         let sink = ctx.sink(&self.table);
         sink.flush().await?;
-        let Some(ds) = ctx.tables.latest(&self.table).await? else {
+        let Some(ds) = ctx.latest(&self.table).await? else {
             return Ok(Vec::new());
         };
         let list: Vec<String> = strings(parents, "_id")
@@ -222,9 +222,7 @@ impl ExpandStage {
     /// Children whose parent is gone from the version this job read (design §4, validity
     /// rule 3).
     async fn delete_orphans(&self, ctx: &Arc<Ctx>) -> Result<()> {
-        if ctx.plan.new_tables.contains(&self.table)
-            || ctx.tables.latest(&self.table).await?.is_none()
-        {
+        if ctx.plan.new_tables.contains(&self.table) || ctx.latest(&self.table).await?.is_none() {
             return Ok(());
         }
         let mut snap = Snapshot::default();
@@ -237,7 +235,7 @@ impl ExpandStage {
             }
             snap.versions.insert(self.parent.clone(), *v);
         }
-        if ctx.tables.latest(&self.parent).await?.is_none() {
+        if ctx.latest(&self.parent).await?.is_none() {
             return Ok(());
         }
         let sql = format!(
@@ -252,7 +250,6 @@ impl ExpandStage {
             )
         );
         let orphans = ctx
-            .sql
             .query(&sql, &Params::None, &snap)
             .await?
             .map_err(Error::sql);
@@ -643,7 +640,7 @@ impl ExpandStage {
         ctx: &Arc<Ctx>,
         children: &RecordBatch,
     ) -> Result<(HashMap<String, (StoredKey, usize)>, Option<RecordBatch>)> {
-        let Some(ds) = ctx.tables.latest(&self.table).await? else {
+        let Some(ds) = ctx.latest(&self.table).await? else {
             return Ok((HashMap::new(), None));
         };
         if ds.schema().field(KEY_COLUMN).is_none() {
@@ -774,7 +771,7 @@ impl InPlace {
         scope: Option<&Scope>,
         rows: bool,
     ) -> Result<Option<InPlace>> {
-        let Some(ds) = ctx.tables.latest(table).await? else {
+        let Some(ds) = ctx.latest(table).await? else {
             return Ok(None);
         };
         let has = |c: &str| ds.schema().field(c).is_some();

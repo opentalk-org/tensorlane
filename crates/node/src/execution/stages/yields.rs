@@ -165,7 +165,7 @@ pub(crate) async fn ensure_declared(
     let Some(hex) = &op.yield_schema else {
         return Ok(());
     };
-    if ctx.tables.latest(table).await?.is_some() {
+    if ctx.latest(table).await?.is_some() {
         return Ok(());
     }
     let schema = fg_store::tables::declared_schema(&op.name, hex)?;

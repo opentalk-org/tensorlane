@@ -337,7 +337,20 @@ async fn apply(
         }
         ctx.keep_blobs(table, &writes);
         let rows = writes.iter().map(Write::rows).sum();
-        pending.push(log.submit(table, writes, when).await);
+        // The version it builds is this job's latest of the table before anyone waits on it.
+        let built = log.submit(table, writes, when).await;
+        let (tx, rx) = oneshot::channel();
+        let (known, name) = (ctx.known.clone(), table.to_string());
+        tokio::spawn(async move {
+            let r = built
+                .await
+                .unwrap_or_else(|_| Err(Error::Storage("the commit log stopped".into())));
+            if let Ok(Some(v)) = &r {
+                known.committed(&name, *v);
+            }
+            let _ = tx.send(r);
+        });
+        pending.push(rx);
         ctx.system.flush().await?;
         return Ok(rows);
     }
@@ -356,8 +369,9 @@ async fn apply(
         None,
     )
     .await?;
-    if applied.version.is_some() {
+    if let Some(v) = applied.version {
         ctx.tables.appended(table);
+        ctx.known.committed(table, v);
     }
     if let Some(v) = applied.version
         && !table.starts_with("cache:")

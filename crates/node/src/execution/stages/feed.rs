@@ -220,7 +220,6 @@ impl CallFeed {
                     Some(v) => *v,
                     None => self
                         .ctx
-                        .tables
                         .latest_version(p.source.table())
                         .await?
                         .unwrap_or(0),
@@ -355,7 +354,7 @@ impl CallFeed {
                 (None, Reader::Log(log.clone()))
             }
             Source::Live { table, .. } => {
-                let v = self.ctx.tables.latest_version(table).await?.unwrap_or(0);
+                let v = self.ctx.latest_version(table).await?.unwrap_or(0);
                 (Some(v), self.query(table, v).await?)
             }
             Source::Fixed { table, version } => {
@@ -405,7 +404,7 @@ impl CallFeed {
         );
         let sql = format!("SELECT *, _pos FROM {} ORDER BY _pos", quote_ident(table));
         Ok(Reader::Query(
-            self.ctx.sql.query(&sql, &Params::None, &snap).await?,
+            self.ctx.query(&sql, &Params::None, &snap).await?,
         ))
     }
 

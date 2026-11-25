@@ -63,7 +63,7 @@ impl OfStage {
         let mut last_call: HashMap<u64, String> = HashMap::new();
         // Rows the yields table no longer holds: rows from before this job, or rows of
         // calls that a later call of their partition replaced. Without them nothing is swept.
-        let mut sweep = ctx.tables.latest(&self.table).await?.is_some();
+        let mut sweep = ctx.latest(&self.table).await?.is_some();
         while let Some(msg) = input.recv().await? {
             ctx.check_cancelled()?;
             if msg.kind.is_deleted() {
@@ -112,7 +112,7 @@ impl OfStage {
                     }
                 }
             }
-            if msg.kind.is_fresh() || ctx.tables.latest(&self.table).await?.is_none() {
+            if msg.kind.is_fresh() || ctx.latest(&self.table).await?.is_none() {
                 sweep |= !msg.kind.is_fresh();
                 ctx.sink(&self.table)
                     .write(Write::Upsert(b.clone()))
@@ -123,10 +123,7 @@ impl OfStage {
             }
         }
         ctx.sink(&self.table).flush().await?;
-        let (mine, base) = futures::try_join!(
-            ctx.tables.latest(&self.table),
-            ctx.tables.latest(&self.base)
-        )?;
+        let (mine, base) = futures::try_join!(ctx.latest(&self.table), ctx.latest(&self.base))?;
         if let Some(hex) = &self.schema
             && mine.is_none()
         {
@@ -164,7 +161,6 @@ impl OfStage {
                 )
             );
             let gone = ctx
-                .sql
                 .query(&sql, &Params::None, &Snapshot::default())
                 .await?
                 .map_err(Error::sql);
@@ -195,10 +191,7 @@ impl OfStage {
                 &format!("_call IS NULL OR _call NOT IN ({})", calls.join(","))
             )
         );
-        let mut rows = ctx
-            .sql
-            .query(&sql, &Params::None, &Snapshot::default())
-            .await?;
+        let mut rows = ctx.query(&sql, &Params::None, &Snapshot::default()).await?;
         let sink = ctx.sink(&self.table);
         while let Some(b) = rows.try_next().await.map_err(Error::sql)? {
             let ids: Vec<String> = strings(&b, "_id")

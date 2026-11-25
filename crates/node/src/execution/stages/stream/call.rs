@@ -340,7 +340,7 @@ impl StreamStage {
         let Some(t) = &self.table else { return Ok(()) };
         let sink = ctx.sink(t);
         sink.flush().await?;
-        if ctx.tables.latest(t).await?.is_none() {
+        if ctx.latest(t).await?.is_none() {
             return Ok(());
         }
         let mut conds = Vec::new();
@@ -370,7 +370,7 @@ impl StreamStage {
             conds.join(" AND ")
         );
         let slot = self.slot().await?;
-        let mut rows = ctx.sql.query(&sql, &Params::None, &own_rows(ctx)).await?;
+        let mut rows = ctx.query(&sql, &Params::None, &own_rows(ctx)).await?;
         let mut gone = Vec::new();
         while let Some(b) = rows.try_next().await.map_err(Error::sql)? {
             gone.extend(

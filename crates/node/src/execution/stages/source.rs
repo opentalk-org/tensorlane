@@ -91,7 +91,7 @@ impl SourceStage {
         if !ctx.refresh(&self.op.name)
             && let Some(prev) = ctx.control.find_call(self.call_key).await?
             && prev.status == CallStatus::Succeeded
-            && ctx.tables.latest(&self.table).await?.is_some()
+            && ctx.latest(&self.table).await?.is_some()
         {
             let hit = super::Hits::default();
             hit.add(0, prev.rows_out, 1, Some(self.call_key));
@@ -118,7 +118,7 @@ impl SourceStage {
 
     async fn replay(&self, ctx: &Arc<Ctx>, call: &str, out: Option<Sender>) -> Result<()> {
         let Some(out) = out else { return Ok(()) };
-        let ds = ctx.tables.latest(&self.table).await?.unwrap();
+        let ds = ctx.latest(&self.table).await?.unwrap();
         let mut stream = ctx
             .tables
             .scan_stream(

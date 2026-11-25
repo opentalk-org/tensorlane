@@ -90,9 +90,10 @@ impl Tables {
             .insert(name.to_string(), (version, bytes));
     }
 
-    /// The version of `table` to prepare writes on: the newest this process opened, when no
-    /// version it saw built since is newer, else the latest. An older one than the latest is
-    /// safe: a write it makes stale is refused and prepared again (`forget_held`).
+    /// The version of `table` to prepare writes on: the newest this process opened, saw
+    /// built, or has the manifest of (a plan's head, a log reply's), opened with no request
+    /// when it has; else the latest. An older one than the latest is safe: a write it makes
+    /// stale is refused and prepared again (`forget_held`).
     pub async fn for_writes(&self, table: &str) -> Result<Option<Dataset>> {
         let held = self
             .opened
@@ -101,8 +102,17 @@ impl Tables {
             .get(table)
             .map(|(ds, _)| ds.clone());
         let built = self.built.lock().unwrap().get(table).copied();
+        let planned = self.planned.lock().unwrap().get(table).map(|(v, _)| *v);
+        let newest = held
+            .as_ref()
+            .map(|d| d.version().version)
+            .max(built)
+            .max(planned);
         match held {
-            Some(ds) if built.is_none_or(|b| b <= ds.version().version) => Ok(Some(ds)),
+            Some(ds) if Some(ds.version().version) == newest => Ok(Some(ds)),
+            _ if planned.is_some() && planned == newest => {
+                Ok(Some(self.at(table, newest.unwrap()).await?))
+            }
             _ => self.latest(table).await,
         }
     }
@@ -119,9 +129,11 @@ impl Tables {
         *b = (*b).max(version);
     }
 
-    /// Writes prepared on the held version of `table` were stale: the next list the latest.
+    /// Writes prepared on the held version of `table` were stale: the next list the latest
+    /// (neither the held version nor a known manifest's is the one to prepare on).
     pub fn forget_held(&self, table: &str) {
         self.opened.lock().unwrap().remove(table);
+        self.planned.lock().unwrap().remove(table);
     }
 
     /// [`Tables::hold`] for a version this process just committed.

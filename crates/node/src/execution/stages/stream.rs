@@ -124,7 +124,7 @@ pub(crate) async fn row_feed(
             Some(v) => *v,
             None => {
                 ctx.wait_done(table).await?;
-                ctx.tables.latest_version(table).await?.unwrap_or(0)
+                ctx.latest_version(table).await?.unwrap_or(0)
             }
         };
         let mut h = Hasher::new("fg-stream");
@@ -596,7 +596,7 @@ impl StreamStage {
         let Some(t) = &self.table else {
             return Ok(Vec::new());
         };
-        if !self.stored() || ctx.tables.latest(t).await?.is_none() {
+        if !self.stored() || ctx.latest(t).await?.is_none() {
             return Ok(Vec::new());
         }
         let sql = format!(
@@ -606,7 +606,6 @@ impl StreamStage {
             Scope::filter(self.scope.as_ref(), "true")
         );
         let batches: Vec<RecordBatch> = ctx
-            .sql
             .query(&sql, &Params::None, &own_rows(ctx))
             .await?
             .try_collect()
@@ -794,7 +793,7 @@ impl StreamStage {
         columns: &str,
         tail: &str,
     ) -> Result<Option<datafusion::execution::SendableRecordBatchStream>> {
-        if ctx.tables.latest(t).await?.is_none() {
+        if ctx.latest(t).await?.is_none() {
             return Ok(None);
         }
         let filter = if self.plan.by.is_some() {
@@ -812,9 +811,7 @@ impl StreamStage {
             "SELECT {columns} FROM \"{}\"{filter} {tail}",
             t.replace('"', "\"\"")
         );
-        Ok(Some(
-            ctx.sql.query(&sql, &Params::None, &own_rows(ctx)).await?,
-        ))
+        Ok(Some(ctx.query(&sql, &Params::None, &own_rows(ctx)).await?))
     }
 
     /// Whether the `t.of(T)` tables of a `store=False` call hold this partition's yields of
@@ -950,7 +947,6 @@ impl StreamStage {
         let cond = Scope::filter(self.scope.as_ref(), &cond);
         let sql = format!("SELECT * FROM \"{}\" WHERE {cond}", t.replace('"', "\"\""));
         let batches: Vec<RecordBatch> = ctx
-            .sql
             .query(&sql, &Params::None, &own_rows(ctx))
             .await?
             .try_collect()

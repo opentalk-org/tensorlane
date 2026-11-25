@@ -41,6 +41,9 @@ impl Server {
 
 /// How long a node's ask for a lease waits while every range runs elsewhere.
 const LEASE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+/// The largest manifest a log reply carries (protobuf bytes, before compression): a
+/// node's later reads of the version it describes need no request.
+const MANIFEST_IN_REPLY: usize = 32 << 10;
 
 impl Server {
     pub(super) async fn node_call(
@@ -128,6 +131,30 @@ impl Server {
                         },
                     )
                     .await?;
+                // The manifest of each table's newest version built here, when small: the
+                // node opens it with no request.
+                let names = args["tables"].as_array();
+                let mut built: BTreeMap<&str, u64> = BTreeMap::new();
+                for (r, t) in results.iter().zip(names.into_iter().flatten()) {
+                    if let (fg_store::partitions::Built::Applied(Some(v)), Some(t)) =
+                        (r, t.as_str())
+                    {
+                        let e = built.entry(t).or_default();
+                        *e = (*e).max(*v);
+                    }
+                }
+                let manifests: serde_json::Map<String, Value> = built
+                    .into_iter()
+                    .filter_map(|(t, v)| {
+                        let m = host.tables.held_manifest(t, v)?;
+                        (m.len() <= MANIFEST_IN_REPLY).then(|| {
+                            (
+                                t.to_string(),
+                                json!([v, fg_protocol::encode_file(&m)]),
+                            )
+                        })
+                    })
+                    .collect();
                 let entries: Vec<Value> = results
                     .into_iter()
                     .map(|r| match r {
@@ -136,7 +163,7 @@ impl Server {
                         fg_store::partitions::Built::Stale(e) => json!({"stale": e}),
                     })
                     .collect();
-                Ok(json!({"entries": entries}))
+                Ok(json!({"entries": entries, "manifests": manifests}))
             }
             "stores" => {
                 self.stores_changed(arg_str(args, "node")?, &args["seen"])

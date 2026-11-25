@@ -438,7 +438,9 @@ async fn flush(
         built: None,
     };
     let (written, bytes) = encode_log(footer, writes)?;
-    let args = json!({"project": project, "path": path});
+    // Each entry's table: the reply carries the manifests of the versions built from them.
+    let names: Vec<&str> = written.entries.iter().map(|e| e.table.as_str()).collect();
+    let args = json!({"project": project, "path": path, "tables": names});
     let reply = match bytes.len() <= INLINE_LOG {
         // The log goes to the store beside its inline copy to the coordinator, never over
         // its seal: a log stored is built, by this coordinator or after its restart.
@@ -463,6 +465,17 @@ async fn flush(
     let entries = reply["entries"]
         .as_array()
         .ok_or_else(|| Error::Protocol("the coordinator's log reply has no entries".into()))?;
+    // The versions built, opened later with no request.
+    if let Some(m) = reply["manifests"].as_object() {
+        for (table, vm) in m {
+            if let (Some(v), Some(Ok(bytes))) = (
+                vm[0].as_u64(),
+                vm[1].as_str().map(fg_protocol::decode_file),
+            ) {
+                tables.know_manifest_bytes(table, v, bytes);
+            }
+        }
+    }
     // What the next log prepares on (`Tables::for_writes`).
     for (e, w) in entries.iter().zip(&written.entries) {
         if let Some(v) = e["version"].as_u64() {

@@ -391,7 +391,7 @@ impl ActorStage {
                 .unwrap_or_default(),
             _ => BTreeSet::new(),
         };
-        let (len, types) = match ctx.tables.latest(&self.table).await? {
+        let (len, types) = match ctx.latest(&self.table).await? {
             Some(ds) => {
                 let schema = Schema::from(ds.schema());
                 let types = ["args", "reply"]
@@ -1037,7 +1037,7 @@ impl Session<'_> {
             log.committed
                 .fetch_max(log.len, std::sync::atomic::Ordering::SeqCst);
         }
-        if self.ctx.tables.latest(&self.stage.table).await?.is_none() {
+        if self.ctx.latest(&self.stage.table).await?.is_none() {
             return Ok((0, None));
         }
         let sql = format!(
@@ -1047,7 +1047,6 @@ impl Session<'_> {
         );
         let batches: Vec<RecordBatch> = self
             .ctx
-            .sql
             .query(&sql, &Params::None, &Snapshot::default())
             .await?
             .try_collect()

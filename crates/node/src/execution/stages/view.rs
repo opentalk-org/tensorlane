@@ -290,12 +290,12 @@ pub async fn check(ctx: &Arc<Ctx>, index: &GraphIndex<'_>, node: &NodeSpec) -> R
         return Ok(());
     }
     for t in stage.inputs.iter().filter(|t| !t.contains('.')) {
-        if ctx.tables.latest(t).await?.is_none() {
+        if ctx.latest(t).await?.is_none() {
             return Ok(());
         }
     }
     let snap = stage.snapshot(ctx, &BTreeMap::new());
-    ctx.sql.dataframe(&stage.sql, &Params::None, &snap).await?;
+    ctx.dataframe(&stage.sql, &Params::None, &snap).await?;
     Ok(())
 }
 
@@ -396,7 +396,7 @@ impl ViewStage {
     async fn check_sources(&self, ctx: &Ctx, index: &GraphIndex<'_>) -> Result<()> {
         let mut seen: Vec<(&str, arrow::datatypes::Schema)> = Vec::new();
         for s in &self.sources {
-            let schema = match ctx.tables.latest(&s.table).await? {
+            let schema = match ctx.latest(&s.table).await? {
                 Some(ds) => arrow::datatypes::Schema::from(ds.schema()),
                 None => match index.producers(&s.table).first().copied().map(|n| &n.kind) {
                     Some(NodeKind::Call { op, .. }) => match &index.op(op)?.yield_schema {
@@ -467,7 +467,7 @@ impl ViewStage {
             // A fixed input whose columns this job computed: its rows with those cells.
             let version = match ctx.plan.fixed.get(t) {
                 Some(f) => ctx.finished_version(t).await?.unwrap_or(*f),
-                None => ctx.tables.latest_version(t).await?.unwrap_or(0),
+                None => ctx.latest_version(t).await?.unwrap_or(0),
             };
             v.insert(t.clone(), version);
         }
@@ -528,8 +528,7 @@ impl ViewStage {
     /// The whole result: callers query one input batch (`run_streaming`) or one diff
     /// (`catch_up`, `deleted_ids`); a full computation streams (`run_whole`).
     async fn query(&self, ctx: &Ctx, sql: &str, snap: &Snapshot) -> Result<Vec<RecordBatch>> {
-        ctx.sql
-            .query(sql, &Params::None, snap)
+        ctx.query(sql, &Params::None, snap)
             .await?
             .try_collect()
             .await
@@ -644,7 +643,7 @@ impl ViewStage {
         if !self.store {
             return Ok(());
         }
-        let written = match ctx.tables.latest(&self.name).await? {
+        let written = match ctx.latest(&self.name).await? {
             Some(ds) if RefTarget::of(&ds).is_none() => Some(ds.version().version),
             _ => None,
         };
@@ -678,7 +677,7 @@ impl ViewStage {
         out: &Option<Sender>,
         changed: Option<&HashSet<String>>,
     ) -> Result<u64> {
-        let Some(ds) = ctx.tables.latest(&self.name).await? else {
+        let Some(ds) = ctx.latest(&self.name).await? else {
             return Ok(0);
         };
         if RefTarget::of(&ds).is_some() {
@@ -783,7 +782,7 @@ impl ViewStage {
             && let Some(prev) = ctx.sql.catalog().last_succeeded_call(&self.name).await?
             && self.after_drop(ctx, prev.started).await?
             && prev.call_key == key.to_hex()
-            && ctx.tables.latest(&self.name).await?.is_some()
+            && ctx.latest(&self.name).await?.is_some()
         {
             if emit == Emit::All {
                 let n = match self.sources.is_empty() {
@@ -803,7 +802,7 @@ impl ViewStage {
             self.progress(ctx, n, changed, n.saturating_sub(changed));
             return self.record(ctx, versions, n).await;
         }
-        let as_refs = match ctx.tables.latest(&self.name).await? {
+        let as_refs = match ctx.latest(&self.name).await? {
             Some(ds) => RefTarget::of(&ds).is_some(),
             None => false,
         };
@@ -833,7 +832,7 @@ impl ViewStage {
                 .await?
         {
             let n = match sends {
-                Some(_) => match ctx.tables.latest(&self.name).await? {
+                Some(_) => match ctx.latest(&self.name).await? {
                     Some(ds) => ds.count_rows(None).await.map_err(Error::storage)? as u64,
                     None => 0,
                 },
@@ -859,7 +858,7 @@ impl ViewStage {
             },
             ..snap
         };
-        let mut result = ctx.sql.query(&self.sql, &Params::None, &snap).await?;
+        let mut result = ctx.query(&self.sql, &Params::None, &snap).await?;
         let stager = Stager::new()?;
         let fed = async {
             while let Some(b) = result.next().await {
@@ -975,7 +974,7 @@ impl ViewStage {
         hit: bool,
         emit: Emit,
     ) -> Result<u64> {
-        let before = ctx.tables.latest(&self.name).await?.filter(|_| !as_refs);
+        let before = ctx.latest(&self.name).await?.filter(|_| !as_refs);
         let sink = ctx.sink(&self.name);
         sink.flush().await?;
         let total = match &staged.rows {
@@ -992,7 +991,7 @@ impl ViewStage {
             }
         };
         sink.flush().await?;
-        let diff = match (&before, ctx.tables.latest(&self.name).await?) {
+        let diff = match (&before, ctx.latest(&self.name).await?) {
             (Some(old), Some(new)) => {
                 match diff_versions(old, &new, hash_row_values, DIFF_ROWS).await? {
                     Diff::Rows(d) => Some(d),
@@ -1059,7 +1058,7 @@ impl ViewStage {
                 }
             }
         }
-        if let Some(new) = ctx.tables.latest(&self.name).await? {
+        if let Some(new) = ctx.latest(&self.name).await? {
             for chunk in diff.changed.chunks(1000) {
                 let filter = in_list(chunk);
                 for b in ctx
@@ -1241,7 +1240,7 @@ impl ViewStage {
             version,
             limit: ctx.plan.cap(&s.table),
         };
-        let exists = ctx.tables.latest(&self.name).await?.is_some();
+        let exists = ctx.latest(&self.name).await?.is_some();
         let prev = self.source_record(ctx, s).await?.filter(|_| exists);
         if prev.as_ref() == Some(&now) {
             return Ok((0, None));
@@ -1316,7 +1315,7 @@ impl ViewStage {
             s.column.as_deref(),
             s.rank,
         )]);
-        let mut rows = ctx.sql.query(&sql, &Params::None, &snap).await?;
+        let mut rows = ctx.query(&sql, &Params::None, &snap).await?;
         let mut written = 0u64;
         while let Some(b) = rows.try_next().await.map_err(Error::sql)? {
             for r in self.finish_rows(ctx, vec![b], &mut 0).await? {
@@ -1334,7 +1333,7 @@ impl ViewStage {
     /// Rows of writer `s` whose column types do not unify with what the table holds fail,
     /// naming the writer that holds the other type (design §3.3).
     async fn check_types(&self, ctx: &Ctx, rows: &RecordBatch, s: &SourceArm) -> Result<()> {
-        let Some(ds) = ctx.tables.latest(&self.name).await? else {
+        let Some(ds) = ctx.latest(&self.name).await? else {
             return Ok(());
         };
         let stored = arrow::datatypes::Schema::from(ds.schema());
@@ -1343,7 +1342,7 @@ impl ViewStage {
         };
         let mut other = format!("{} as it is", self.name);
         for o in self.sources.iter().filter(|o| o.name != s.name) {
-            if let Some(t) = ctx.tables.latest(&o.table).await?
+            if let Some(t) = ctx.latest(&o.table).await?
                 && let Ok(f) = arrow::datatypes::Schema::from(t.schema()).field_with_name(&c)
                 && unify(f.data_type(), &new).is_none()
             {
@@ -1366,7 +1365,7 @@ impl ViewStage {
         of: &BTreeSet<&str>,
         fresh: &Fresh,
     ) -> Result<u64> {
-        let Some(ds) = ctx.tables.latest(&self.name).await? else {
+        let Some(ds) = ctx.latest(&self.name).await? else {
             return Ok(0);
         };
         let mut n = 0u64;
@@ -1417,7 +1416,7 @@ impl ViewStage {
         // A diff's rows are not the first rows a cap keeps.
         if self.reads_system
             || self.inputs.iter().any(|t| ctx.plan.cap(t).is_some())
-            || ctx.tables.latest(&self.name).await?.is_none()
+            || ctx.latest(&self.name).await?.is_none()
             || self.inputs.iter().any(|t| !prev.inputs.contains_key(t))
         {
             return Ok(None);
@@ -1526,7 +1525,7 @@ impl ViewStage {
         let mut rows_in = total;
         let sink = ctx.sink(&self.name);
         // Sources whose rows are written whole: new, or reading another table than before.
-        let exists = ctx.tables.latest(&self.name).await?.is_some();
+        let exists = ctx.latest(&self.name).await?.is_some();
         let mut whole = BTreeSet::new();
         for s in &live {
             let kept = exists
@@ -1650,7 +1649,7 @@ impl ViewStage {
         seen: &HashSet<String>,
         versions: &BTreeMap<String, u64>,
     ) -> Result<()> {
-        if ctx.tables.latest(&self.name).await?.is_none() {
+        if ctx.latest(&self.name).await?.is_none() {
             return Ok(());
         }
         let stale = self
@@ -1709,7 +1708,7 @@ impl ViewStage {
             ctx.wait_done(t).await?;
         }
         let base = self.snapshot(ctx, &fixed);
-        let exists = ctx.tables.latest(&self.name).await?.is_some();
+        let exists = ctx.latest(&self.name).await?.is_some();
         let prev = match self.store && !ctx.refresh(&self.name) && exists {
             true => self.previous(ctx).await?,
             false => None,
@@ -1883,10 +1882,10 @@ impl ViewStage {
     /// A stored view that holds no rows after its run is an empty table of its schema (the
     /// schema `sql` gives): later runs read it as computed by this job.
     async fn create_empty(&self, ctx: &Arc<Ctx>, sql: &str, snap: &Snapshot) -> Result<()> {
-        if !self.store || ctx.tables.latest(&self.name).await?.is_some() {
+        if !self.store || ctx.latest(&self.name).await?.is_some() {
             return Ok(());
         }
-        let schema = ctx.sql.query(sql, &Params::None, snap).await?.schema();
+        let schema = ctx.query(sql, &Params::None, snap).await?.schema();
         let stager = Stager::new()?;
         let empty = self
             .finish_batch(ctx, RecordBatch::new_empty(schema), &mut 0)
@@ -1949,7 +1948,7 @@ impl ViewStage {
         rows: &RecordBatch,
     ) -> Result<(RecordBatch, RecordBatch)> {
         let ids: Vec<Option<String>> = strings(rows, "_id");
-        let Some(ds) = ctx.tables.latest(&self.name).await? else {
+        let Some(ds) = ctx.latest(&self.name).await? else {
             return Ok((rows.clone(), rows.slice(0, 0)));
         };
         let quoted: Vec<String> = ids.iter().flatten().map(|i| quote(i)).collect();
@@ -2035,7 +2034,7 @@ impl ViewStage {
         out: Option<&Sender>,
         written: &HashSet<String>,
     ) -> Result<()> {
-        let Some(ds) = ctx.tables.latest(&self.name).await? else {
+        let Some(ds) = ctx.latest(&self.name).await? else {
             return Ok(());
         };
         let mut gone = Vec::new();
