@@ -354,6 +354,8 @@ impl CallFeed {
                 (None, Reader::Log(log.clone()))
             }
             Source::Live { table, .. } => {
+                // A later pass reads the committed rows: once the producer's are all in.
+                self.ctx.wait_done(table).await?;
                 let v = self.ctx.latest_version(table).await?.unwrap_or(0);
                 (Some(v), self.query(table, v).await?)
             }

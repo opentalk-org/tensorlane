@@ -1499,7 +1499,7 @@ async fn skip_unread(mut plan: JobPlan, control: &Arc<dyn ControlPlane>) -> Resu
 }
 
 /// A job's latest version of each table that only it changes while it runs: read with no
-/// listing. Seeded from the plan's heads (a table with no head had none); advanced by each
+/// listing. Seeded from the plan's heads and its new tables (which have none); advanced by each
 /// commit of the job. Loops and follow jobs read each round's or edit's latest, live
 /// tables take edits, system tables and caches take other jobs' rows: those are listed.
 /// A job split into partition leases has other leases writing its tables: it lists.
@@ -1519,9 +1519,13 @@ impl Known {
             .filter(|t| on && !plan.live_tables.contains(t))
             .filter(|t| !t.starts_with("fg.") && fg_store::sql::project_table(t).is_none())
             .collect();
+        // A table is known to have no version only when it is new in the plan.
         let versions = tracked
             .iter()
-            .map(|t| (t.clone(), plan.heads.get(t).copied()))
+            .filter_map(|t| match plan.heads.get(t) {
+                Some(v) => Some((t.clone(), Some(*v))),
+                None => plan.new_tables.contains(t).then(|| (t.clone(), None)),
+            })
             .collect();
         Known {
             versions: Mutex::new(versions),

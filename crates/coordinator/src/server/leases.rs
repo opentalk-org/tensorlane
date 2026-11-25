@@ -160,6 +160,14 @@ impl Server {
             )
         };
         plan.split = None;
+        // A job leased again goes on from what its earlier leases committed: the heads
+        // taken when it was planned are behind and its new tables may exist, so its nodes
+        // list them instead.
+        if !first {
+            plan.heads.clear();
+            plan.manifests.clear();
+            plan.new_tables.clear();
+        }
         let host = self.project(&project).await?;
         if cancelled {
             host.coordinator.adopt(&plan).await?;
