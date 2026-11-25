@@ -237,6 +237,8 @@ async fn history(catalog: &Catalog) -> Result<Described> {
     let mut all = vec![];
     // Output box key → the op of the latest job writing it.
     let mut writer: BTreeMap<String, String> = BTreeMap::new();
+    // Edges from the op of a table writer (a `~` column) into the table, of every job.
+    let mut writes: Vec<Edge> = vec![];
     for (job_id, graph) in &graphs {
         let mut d = fg_graph::describe(
             &parse(graph)?,
@@ -292,6 +294,13 @@ async fn history(catalog: &Catalog) -> Result<Described> {
                 (k, v)
             })
             .collect();
+        writes.extend(
+            d.diagram
+                .edges
+                .iter()
+                .filter(|e| e.from.contains(".~"))
+                .cloned(),
+        );
         all.push(d);
     }
     let mut d = fg_graph::merge(all);
@@ -302,6 +311,19 @@ async fn history(catalog: &Catalog) -> Result<Described> {
         if b.kind == BoxKind::Op && writer.get(output).is_some_and(|w| w != op) {
             b.notes.push("replaced".into());
             d.samples.remove(&b.key);
+        }
+    }
+    // A later job's definition of a table drops the edges into it from earlier jobs, but the
+    // writers other scripts added still write it: keep their edges.
+    for e in writes {
+        let current = |key: &str| {
+            d.diagram
+                .boxes
+                .iter()
+                .any(|b| b.key == key && !b.notes.iter().any(|n| n == "replaced"))
+        };
+        if current(&e.from) && current(&e.to) && !d.diagram.edges.contains(&e) {
+            d.diagram.edges.push(e);
         }
     }
     Ok(d)

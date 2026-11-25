@@ -1119,6 +1119,16 @@ def test_fg_graph_shows_what_never_ran(p):
     assert "view `short`" in {b["title"] for b in g["boxes"]}
 
 
+def test_fg_graph_keeps_the_writers_other_scripts_added(p):
+    for source in ["a_req", "b_req"]:  # two scripts, each adding a writer into clips
+        t = p.table(source, [{"id": "x", "text": "one two"}])
+        clips = p.table("clips", fg.op(words)(t.text))
+        j = p.run(clips).wait()
+        assert j.status == "succeeded", j._error
+    edges = {(e["from"], e["to"]) for e in graph(p)["edges"]}
+    assert {("op:a_req.~words@words", "clips"), ("op:b_req.~words@words", "clips")} <= edges, edges
+
+
 def test_fg_edges_hold_the_graph_fg_graph_gives(p):
     docs = p.table("docs", [{"id": "a", "text": "one two. three"}, {"id": "b", "text": "four"}])
     docs["words"] = fg.op(words)(docs.text)
