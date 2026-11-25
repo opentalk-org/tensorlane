@@ -7,7 +7,7 @@ lines as they come. Connections set up at 0.2 ms stay open (warm TCP).
 
     python/.venv/bin/python benches/redesign_baseline.py CASE ROWS [RTTS, default 0.2,20,150]
 
-CASE: boot | rerun (also the 1,000-row append) | steps | throughput.
+CASE: boot | rerun (also the 1,000-row append) | steps | throughput | speech.
 Every measured step has a deadline: the whole invocation stays under DEADLINE seconds.
 """
 
@@ -58,7 +58,78 @@ def ident1(x: list[int]) -> list[int]:
 
 def ident2(x: list[int]) -> list[int]:
     return [v + 2 for v in x]
+
+
+# The speech job (redesign.md S1) with stand-in user code: ops on the critical path sleep
+# a fixed time (SPEECH_U in all), the others return at once.
+import os, pathlib, tempfile
+from collections.abc import Iterator
+
+def _blob(tag: str, size: int) -> pathlib.Path:
+    path = pathlib.Path(tempfile.gettempdir()) / f"fg-speech-{tag}-{os.getpid()}.bin"
+    path.write_bytes(os.urandom(size))
+    return path
+
+def scrape(channel: str) -> Iterator[dict]:
+    time.sleep(0.1)
+    yield {"url": f"{channel}/v0", "title": f"{channel} talk", "thumb": "jpg"}
+
+def rate(title: str, thumb: str) -> float:
+    time.sleep(0.1)
+    return 0.9
+
+def download(url: str) -> pathlib.Path:
+    time.sleep(0.3)
+    return _blob("audio", 320_000)
+
+def transcribe(audio: pathlib.Path) -> str:
+    time.sleep(0.4)
+    return audio.read_bytes()[:8].hex()
+
+def diarize(text: str) -> str:
+    time.sleep(0.2)
+    return f"speaker of {text}"
+
+def cut(audio: pathlib.Path, speakers: str) -> Iterator[dict]:
+    time.sleep(0.1)
+    yield {"audio": _blob("seg", 32_000), "speaker": speakers}
+
+def asr1(audio: pathlib.Path) -> str:
+    time.sleep(0.2)
+    return audio.read_bytes()[:8].hex()
+
+def asr2(audio: pathlib.Path) -> str:
+    return "b"
+
+def asr3(audio: pathlib.Path) -> str:
+    return "c"
+
+def denoise(audio: pathlib.Path) -> pathlib.Path:
+    time.sleep(0.2)
+    return _blob("clean", 32_000)
+
+def mos(clean: pathlib.Path) -> float:
+    time.sleep(0.05)
+    return 4.0
+
+def style(clean: pathlib.Path) -> str:
+    return "calm"
+
+def voice(clean: pathlib.Path) -> str:
+    return "v1"
+
+def prompt(a: str, b: str, c: str, s: str, v: str) -> str:
+    time.sleep(0.1)
+    return " ".join([a, b, c, s, v])
+
+def phonemize(text: str) -> str:
+    time.sleep(0.1)
+    return text.upper()
 """
+
+# The speech job's user code on its critical path: scrape, rate, download, transcribe,
+# diarize, cut, then denoise (asr1 beside it), prompt and phonemize (mos beside them).
+SPEECH_U = 0.1 + 0.1 + 0.3 + 0.4 + 0.2 + 0.1 + 0.2 + 0.1 + 0.1
 
 
 def left() -> float:
@@ -262,7 +333,54 @@ def case_throughput(sim, m, fg, n, rtts):
             return
 
 
-CASES = {"boot": (case_boot, 1), "rerun": (case_rerun, 1), "steps": (case_steps, 3), "throughput": (case_throughput, 1)}
+def case_speech(sim, m, fg, n, rtts):
+    p = sim.project()
+    search = p.table("yt_search", [{"id": "c0", "channel": "c0"}])
+
+    @fg.graph
+    def speech(channels):
+        videos = p.table("videos", fg.op(m.scrape, key=None)(channels.channel))
+        videos["rating"] = fg.op(m.rate)(videos.title, videos.thumb)
+        # Steps worth keeping are named: a name stores and caches.
+        good = p.view("good_videos", "SELECT * FROM videos WHERE rating > 0.5")
+        good["audio"] = fg.op(m.download)(good.url)
+        good["text"] = fg.op(m.transcribe)(good.audio)
+        good["speakers"] = fg.op(m.diarize)(good.text)
+        segs = fg.op(m.cut, key=None)(good.audio, good.speakers)
+        segs["asr1"], segs["asr2"], segs["asr3"] = fg.op(m.asr1)(segs.audio), fg.op(m.asr2)(segs.audio), fg.op(m.asr3)(segs.audio)
+        segs["clean"] = fg.op(m.denoise)(segs.audio)
+        segs["mos"] = fg.op(m.mos)(segs.clean)
+        segs["style"], segs["voice"] = fg.op(m.style)(segs.clean), fg.op(m.voice)(segs.clean)
+        segs["prompt"] = fg.op(m.prompt)(segs.asr1, segs.asr2, segs.asr3, segs.style, segs.voice)
+        segs["phonemes"] = fg.op(m.phonemize)(segs.prompt)
+        return segs
+
+    common = p.table("common", speech(search))
+    t_wall, sub, wall, job = run(p, common)
+    emit(case="speech-cold", rtt=0.2, done_s=wall and round(wall, 3), user_s=SPEECH_U)
+    if wall is None:
+        return
+    for k, rtt in enumerate(rtts):
+        set_rtt(sim, rtt)
+        search.append([{"id": f"c{k + 1}", "channel": f"c{k + 1}"}])
+        r0 = reqs(sim)
+        t_wall, sub, wall, job = run(p, common)
+        if wall is None:
+            emit(case="speech", rtt=rtt, timeout=f"> {DEADLINE:.0f} s total")
+            return
+        emit(
+            case="speech", rtt=rtt, done_s=round(wall, 3), user_s=SPEECH_U, over_s=round(wall - SPEECH_U, 3),
+            submit_s=round(sub, 3), rows=p.sql("SELECT count(*) AS n FROM common").to_pylist()[0]["n"],
+            store_reqs=diff(r0, reqs(sim)), job=job_times(p, job),
+            ops={r["op"]: (r["done"], r["cached"]) for r in job.progress().to_pylist()},
+        )
+        if os.environ.get("BASELINE_DUMP"):
+            for q in ("SELECT * FROM common", "SELECT _id, url, rating FROM videos",
+                      "SELECT op, job, count(*) AS n FROM fg.calls GROUP BY op, job ORDER BY op, job"):
+                emit(case="speech-dump", q=q, rows=[{k: str(v)[:40] for k, v in r.items()} for r in p.sql(q).to_pylist()])
+
+
+CASES = {"speech": (case_speech, 1), "boot": (case_boot, 1), "rerun": (case_rerun, 1), "steps": (case_steps, 3), "throughput": (case_throughput, 1)}
 
 
 def main() -> None:
