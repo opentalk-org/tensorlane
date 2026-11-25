@@ -322,6 +322,16 @@ class Project:
         t._writers.pop(writer_name, None)
         t._writers[writer_name] = writer
         if writer.node is not None and isinstance(source, Table) and source is not t:
+            # Columns named on these rows before the table was (inside a @fg.graph that
+            # returns them) are the table's columns.
+            for column, node in source._columns.items():
+                if t._columns.get(column, node) is not node:
+                    raise ValueError(f"p.table({name!r}, …): column {column!r} is defined twice")
+                t._columns[column] = node
+            for node_id, hidden in source._hidden.items():
+                t._hidden.setdefault(node_id, hidden)
+            source._columns.clear()
+            source._hidden.clear()
             object.__setattr__(source, "_writes_into", t)
         if writer.node is None:
             _capture(t)  # its copying writers run as a node of the enclosing @fg.graph

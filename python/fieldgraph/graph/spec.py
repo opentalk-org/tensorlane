@@ -157,11 +157,12 @@ class Builder:
     def column_name(self, c: Column) -> str:
         if c._node is not None:
             node = _named_twin(c._node) or c._node
-            named = [n for n, x in c._table._columns.items() if x is node]
+            table = c._table._writes_into or c._table
+            named = [n for n, x in table._columns.items() if x is node]
             if named:
                 self.add_node(node)
                 return named[0]
-            self.add_hidden(c._table, c._node)
+            self.add_hidden(table, c._node)
             self.add_node(c._node)
             return f"~{c._node.id}"
         return c._name

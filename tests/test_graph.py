@@ -256,6 +256,29 @@ def test_a_graph_output_runs_its_chain_and_not_the_side_tables(p):
     assert rows(p, "SELECT count(*) AS n FROM side") == [{"n": 11}]
 
 
+def test_columns_a_graph_adds_to_the_rows_it_returns_are_the_named_tables(p):
+    # Story S1: `p.table("common", speech(...))` where the graph adds columns to its rows.
+    @fg.graph
+    def chain(docs):
+        parts = fg.op(split, key=None)(docs.text)
+        parts["n"] = fg.op(words)(parts.text)
+        parts["n10"] = fg.op(times_ten)(parts.n)
+        return parts
+
+    docs = p.table("docs", [{"id": "a", "text": "One two. Three."}])
+    common = p.table("common", chain(docs))
+    j = p.run(common).wait()
+    assert j.status == "succeeded", j._error
+    assert set(progress(j)) == {"split", "words", "times_ten"}
+    assert rows(p, "SELECT text, n, n10 FROM common ORDER BY _pos") == [
+        {"text": "One two", "n": 2, "n10": 20},
+        {"text": "Three", "n": 1, "n10": 10},
+    ]
+    j = p.run(common).wait()
+    assert j.status == "succeeded", j._error
+    assert all(v["done"] == 0 for v in progress(j).values()), progress(j)
+
+
 def test_listing_one_nested_graph_output_runs_only_that_inner_graph(p):
     @fg.graph
     def x_stage(x):
