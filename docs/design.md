@@ -128,7 +128,7 @@ with them, not with new features.
 | Shared clusters | `fg token`, `fg node --policy`, `fg store set`, `fg share` | Per-organization isolation, host policies, read-only shares of single tables across organizations (section 6) |
 | Tests | `fg.project(store=<dir>)` | In-process mode with production semantics (section 3.9) |
 | Run only some stages; finetune; new-data-only; batch plans | rules 3–4 + SQL | Section 9 |
-| Control what is cached | `p.table` names, `store=` on ops and views, `job.pin`, `fg gc` | Named outputs are stored, unnamed ones run inside their readers (section 4) |
+| Control what is cached | `p.table` names, `store=` on ops and views, `job.pin`, `p.gc` / `fg gc` | Named outputs are stored, unnamed ones run inside their readers (section 4) |
 | Control where data is kept | `store=` a URI on `p.table`, `p.view` and ops | A table, its blobs and its op's cache live in that store root; placement only (section 8) |
 
 ## 2 API
@@ -138,7 +138,7 @@ The complete surface, with exact signatures, is [api/fieldgraph.pyi](api/fieldgr
 | Object | Names |
 | --- | --- |
 | `fg` | `project`, `op`, `graph`, `Batch`, `secret` |
-| `Project` | `table`, `view`, `drop`, `worker`, `run`, `diagram`, `job`, `sql`, `get`, `actor` |
+| `Project` | `table`, `view`, `drop`, `gc`, `worker`, `run`, `diagram`, `job`, `sql`, `get`, `actor` |
 | `Table` | `t.col` / `t["col"]`, `t["col"] = …`, `del t["col"]`, `of`, `result`; editable: `append`, `update`, `delete` |
 | `Column` / `Value` | field access `.field` |
 | `Op` | call, `name` |

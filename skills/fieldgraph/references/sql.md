@@ -39,14 +39,15 @@ SELECT bundle, git_commit, git_dirty_hash, client_host FROM fg.jobs WHERE id = '
 - `t FOR VERSION AS OF '<job>'` reads table `t` as that job left it.
   `SELECT version, job, committed, rows FROM fg.versions WHERE table_name = 't' ORDER BY
   version DESC LIMIT 20` lists its versions and the jobs that wrote them.
-- Retention (hourly, or `FG_RETENTION=0 fg gc` now) removes old versions and the history
+- Retention (hourly, or `p.gc()` / `FG_RETENTION=0 fg gc` now) removes old versions and the history
   of the jobs nothing kept needs (`fg.jobs`, `fg.calls`, `fg.logs`, `fg.errors`).
   `p.job(id).pin()` keeps a job and its history.
 - To remove one thing now:
   - `p.drop(job_id)`: the job's history (pinned or not); its versions raise `VersionGone`.
   - `p.drop("cache:<op>")`: the op's cache; its next run computes again.
-  - `fg gc NAME`: every old version of table NAME but those of pinned or running jobs;
-    `fg gc job-…` drops the job and does this for every table it wrote.
+  - `p.gc("NAME")` (or `fg gc NAME`): every old version of table NAME but those of pinned
+    or running jobs; `p.gc("job-…")` drops the job and does this for every table it wrote.
+  - `del t["col"]`: the column's recipe; `t.delete(row_id)`: a row of an editable table.
   - `fg secret rm NAME`, `fg project rm P` (refused while a job of P runs).
   - On a cluster, the owner runs `fg token revoke ID` and `fg store unset ORG`.
 - A query without `ORDER BY` returns rows in any order; `ORDER BY _pos` gives table order.

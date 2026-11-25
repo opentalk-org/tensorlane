@@ -227,6 +227,16 @@ class Project:
         comes from it.
         name "cache:<op>": the op's cache entries go; its next readers compute again."""
 
+    def gc(self, target: str | None = None) -> dict:
+        """Remove old data now, as `fg gc` does. target None: retention now: versions and
+        cache entries older than FG_RETENTION (default 7d), and the history of jobs nothing
+        kept needs, except what pinned or running jobs need. target a table or view: every
+        version of it but the latest and those of pinned or running jobs goes now, as with
+        no window; "cache:<op>": that op's cache; a job id: the job is dropped first (as
+        p.drop) and this is done for every table it wrote. Returns the report: jobs_collected,
+        jobs_forgotten, versions_removed, bytes_removed, cache_entries_removed,
+        blobs_removed, copies_removed, workers_removed, columns_dropped."""
+
     def sql(self, query: str, params: Sequence[Any] | Mapping[str, Any] | None = None) -> "Result":
         """Read-only query over committed data, streamed back (time travel: FOR VERSION AS OF).
         Names tables as p.view does. Never starts computation; missing values are NULL;

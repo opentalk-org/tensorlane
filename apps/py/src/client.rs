@@ -667,6 +667,13 @@ impl Client {
         de(self.call(py, "job_code", json!({"job": job}))?)
     }
 
+    #[pyo3(signature = (target=None))]
+    fn gc(&self, py: Python<'_>, target: Option<String>) -> PyResult<String> {
+        let retention = std::env::var("FG_RETENTION").ok();
+        let v = self.call(py, "gc", json!({"retention": retention, "target": target}))?;
+        Ok(v.to_string())
+    }
+
     fn drop_table(&self, py: Python<'_>, name: String) -> PyResult<()> {
         self.call(py, "drop_table", json!({"name": name}))?;
         Ok(())

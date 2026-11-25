@@ -598,6 +598,21 @@ impl Runtime {
         block(py, &self.rt, async move { h.job_code(&job).await })
     }
 
+    /// `p.gc(target)`: retention (`FG_RETENTION`) now, or every old version of `target` now,
+    /// as `fg gc`. Its report as JSON.
+    #[pyo3(signature = (target=None))]
+    fn gc(&self, py: Python<'_>, target: Option<String>) -> PyResult<String> {
+        let h = self.host.clone();
+        block(py, &self.rt, async move {
+            let retention =
+                fg_store::cache::retention(std::env::var("FG_RETENTION").ok().as_deref())?;
+            Ok(h.collect_now(retention, target.as_deref())
+                .await?
+                .to_json()
+                .to_string())
+        })
+    }
+
     /// `p.drop(name)`.
     fn drop_table(&self, py: Python<'_>, name: String) -> PyResult<()> {
         let h = self.host.clone();

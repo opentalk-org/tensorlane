@@ -735,6 +735,12 @@ class Project:
             sites = self._job_sites[job] = _bundle.load_sites(f)
         return sites
 
+    def gc(self, target: str | None = None) -> dict:
+        """Remove old data now, as `fg gc`; see the API stub."""
+        import json
+
+        return json.loads(self._runtime.gc(target))
+
     def drop(self, name: str) -> None:
         """Remove a table or view from the definitions; see the API stub."""
         self._runtime.drop_table(name)

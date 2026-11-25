@@ -18,7 +18,7 @@ API.
    | Relation | Read from |
    | --- | --- |
    | `fg.<name>` | The catalog (`jobs`, `ops`, `recipes`, `workers`) or Lance (`calls`, `errors`, `logs`), with `_id` and `_pos` added |
-   | `t@@job-…` | The version the job read, or for its outputs the version when it finished; a version GC removed is `VersionGone` |
+   | `t@@job-…` | The version the job read, or for its outputs the version when it finished; a version GC removed (retention, `p.gc`, `fg gc`) is `VersionGone` |
    | `t@@call-…` | The version and the number of rows (in `_pos` order) in the call's cursor |
    | `iceberg.…`, `delta.…`, `parquet.…` | The data files of the named snapshot (below) |
    | A view with `store=False` | Its own SQL, computed when read |

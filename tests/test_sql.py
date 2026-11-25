@@ -1265,6 +1265,22 @@ def test_a_filter_view_over_long_runs_is_kept_as_position_references(p):
 
 
 @pytest.mark.in_process("compacts the store's datasets directly")
+def test_p_gc_of_a_table_leaves_only_its_latest_version_readable(p):
+    import lance
+
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t.append([{"id": "b", "x": 2}])
+    t.append([{"id": "c", "x": 3}])
+    path = str(pathlib.Path(p._runtime.store_uri) / "tables" / "t.lance")
+    before = [v["version"] for v in lance.dataset(path).versions()]
+    assert len(before) >= 3, before
+    report = p.gc("t")
+    assert report["versions_removed"] >= 2, report
+    after = [v["version"] for v in lance.dataset(path).versions()]
+    assert len(after) == 1 and after[0] >= before[-1], (before, after)
+    assert rows(p, "SELECT x FROM t ORDER BY x") == [{"x": 1}, {"x": 2}, {"x": 3}]
+
+
 def test_gc_and_compaction_keep_the_version_references_point_into(p):
     # Design 8: GC keeps the input version a kept reference view version names; compaction
     # of the input changes neither what the view reads nor an older pinned version of it.

@@ -1,10 +1,13 @@
-# Retention and `fg gc`
+# Retention, `p.gc` and `fg gc`
 
 How `crates/store/src/cache/gc.rs` applies retention ([design.md](../design.md) sections 4 and
 8). The coordinator and test mode run it on every open project once an hour
 (`GC_INTERVAL`), with the window `FG_RETENTION` sets in their environment. `fg gc` runs it
 now against the project named by `FG_PROJECT`: on its local store (`FG_STORE`), or, with
 `FG_CLUSTER`, on the coordinator, which uses the `FG_RETENTION` of `fg gc`'s environment.
+`p.gc(target)` is the same in code: the coordinator's `gc` call on a cluster, the in-process
+host in test mode, with the `FG_RETENTION` of the client's environment; it returns the
+report `fg gc` prints.
 
 **Which jobs are kept.** The retention window is `FG_RETENTION`: `0`, a number of seconds,
 or `30s`, `15m`, `2h`, `7d`. The default is `7d`. A job is kept if any of these holds:
@@ -59,5 +62,5 @@ Its code bundle then goes with the blobs nothing names. Reading one of its remov
 raises `VersionGone`, naming the job: in `p.sql`, and when a view names that version at
 `p.run`. `p.drop(job)` (`drop_job`) removes one ended job's history at once, with the
 same check, except that only tags on a table's latest version count; it deletes the job's
-tags, so retention frees its versions. `fg gc TARGET` (`targets`) runs retention with no
+tags, so retention frees its versions. `fg gc TARGET` and `p.gc(TARGET)` (`targets`) run retention with no
 window on the target's datasets, keeping tags of pinned and running jobs.

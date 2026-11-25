@@ -170,7 +170,7 @@ class Project:
         (`fg node --runtime`), with the same keys."""
 
     def run(self, *targets: "Column | Table | Value", follow: bool = False,
-            refresh: Sequence["Op"] = (), keep: Sequence["Op"] = (),
+            refresh: Sequence["Op"] | Mapping["Op", "Table"] = (), keep: Sequence["Op"] = (),
             limit: int | None = None, name: str | None = None) -> "Job":
         """Run the nodes that produced the targets. Nothing else runs. A Table is the whole
         dataset: the node producing its rows and every current column. A Column is its op.
@@ -188,7 +188,10 @@ class Project:
         follow: a continuous job: listed nodes keep consuming new rows, on the cluster,
         across client exit and restarts, until job.cancel(); never-ending sources make
         schedules and sensors. refresh: ignore cache for these
-        ops. keep: these ops' code changed without changing results (e.g. made faster): their
+        ops; {op: slice}: only on the slice's rows (a p.view of _ids, evaluated when the job
+        starts), with the cells that read them, other rows hit (a streaming, N→1 or 1→N op
+        refreshes whole); the replaced cache entries go, so another table holding them
+        misses when it runs; with keep=[op], its other rows keep their cells. keep: these ops' code changed without changing results (e.g. made faster): their
         rows computed by the code they last ran with stay cached, in this and later runs,
         until their code changes again (fg.ops.keeps); a DDP group op cannot be kept. limit: at most N rows from each root the run reads (listed sources, editable
         tables; dev runs); a run without limit never reads its sample (docs/design.md 3.9).
@@ -223,6 +226,16 @@ class Project:
         is queued or running, or while a current definition or a table's latest version
         comes from it.
         name "cache:<op>": the op's cache entries go; its next readers compute again."""
+
+    def gc(self, target: str | None = None) -> dict:
+        """Remove old data now, as `fg gc` does. target None: retention now: versions and
+        cache entries older than FG_RETENTION (default 7d), and the history of jobs nothing
+        kept needs, except what pinned or running jobs need. target a table or view: every
+        version of it but the latest and those of pinned or running jobs goes now, as with
+        no window; "cache:<op>": that op's cache; a job id: the job is dropped first (as
+        p.drop) and this is done for every table it wrote. Returns the report: jobs_collected,
+        jobs_forgotten, versions_removed, bytes_removed, cache_entries_removed,
+        blobs_removed, copies_removed, workers_removed, columns_dropped."""
 
     def sql(self, query: str, params: Sequence[Any] | Mapping[str, Any] | None = None) -> "Result":
         """Read-only query over committed data, streamed back (time travel: FOR VERSION AS OF).
@@ -375,6 +388,9 @@ class PermissionDenied(Exception):
 #              reason (why it waits or exited, e.g. "memory: needs 24 GB, 10 GB free on gpu-1")
 # fg.recipes   table_name, column, op_key, job, defined, current (the column's latest recipe,
 #              not removed by del)
+# fg.versions  table_name, version, job (that committed it; NULL for an edit outside a
+#              job), committed, rows (rows the commit wrote): every version of each table,
+#              read one with FOR VERSION AS OF '<job>'; _id is "table@version"
 # fg.tables    name, kind ("editable" | "op" | "view"), doc, op (whose yields are its rows),
 #              columns (list of {name, type, op, doc}), rows, bytes, defined_in_job (NULL for
 #              an editable table no job named yet), defined, project, org, shared
