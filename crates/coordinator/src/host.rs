@@ -1253,7 +1253,8 @@ impl ProjectHost {
             },
             None => outcome,
         };
-        // The indexes of what the job wrote are up to date when it ends.
+        // The indexes of what the job wrote, and of the system tables, are up to date when it
+        // ends.
         self.tables
             .upkept(&self.coordinator.outputs_of(job_id))
             .await;

@@ -564,6 +564,13 @@ pub async fn prepare(
     writes: Vec<Write>,
 ) -> Result<Vec<(Write, Option<Write>)>> {
     let system = table.starts_with("cache:") || table.starts_with("fg.");
+    // Small appends to a system table go in the log as rows: no version to open.
+    let inline =
+        |w: &Write| matches!(w, Write::Append(b) if system && batch_bytes(b) <= INLINE_BYTES);
+    let writes = group(writes)?;
+    if writes.iter().all(inline) {
+        return Ok(writes.into_iter().map(|w| (w, None)).collect());
+    }
     // The version writes are prepared on: the one held here (a stale one makes the commit
     // stale, and they are prepared again on the latest). An op cache not held here does
     // not exist yet (a job's plan carries the caches it reads): the commit creates it.
@@ -580,7 +587,7 @@ pub async fn prepare(
     // Cells of other columns of the same rows go in one file: one transaction commits them
     // (Lance replaces one set of fields per transaction).
     let files: Files = ds.as_ref().map(column_files).unwrap_or_default();
-    let groups = join_same_rows(group(writes)?, &files)?;
+    let groups = join_same_rows(writes, &files)?;
     // A write that adds columns commits as a Lance `Merge`, which no other write prepared
     // on the same version survives: the node prepares it only when it is the table's one
     // write here; else the coordinator adds the columns after the prepared writes.
