@@ -446,7 +446,7 @@ def counted(environ, start_response):
         if LOG:
             with open(LOG, "a") as f:
                 f.write(f"{time.time():.3f} {environ['REMOTE_ADDR']} {environ['REQUEST_METHOD']} "
-                        f"{environ['PATH_INFO']}?{environ['QUERY_STRING']}\\n")
+                        f"{environ['PATH_INFO']}?{environ['QUERY_STRING']} {environ.get('CONTENT_LENGTH') or 0}\\n")
     return app(environ, start_response)
 
 
@@ -519,6 +519,9 @@ class Handler(BaseHTTPRequestHandler):
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
+    # As S3 does, take every connection a client opens at once: the default backlog of 5
+    # drops the SYNs of parallel uploads, which then wait seconds for a retry.
+    request_queue_size = 1024
 
     def handle_error(self, request, client_address):
         pass  # a client that hung up

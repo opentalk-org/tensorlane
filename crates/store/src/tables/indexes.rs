@@ -182,7 +182,9 @@ impl Tables {
     /// [`Tables::maintain_indexes`] on `ds`, a version of `table` just committed.
     pub(crate) async fn maintain_indexes_at(&self, table: &str, ds: Dataset) -> Result<()> {
         self.committed(table, &ds);
-        let deferred = DEFER_UPKEEP.try_with(|d| *d).unwrap_or(false);
+        // A system table's indexes are kept beside its commit: a log's reply does not wait
+        // for them, a job's end does.
+        let deferred = DEFER_UPKEEP.try_with(|d| *d).unwrap_or(false) || table.starts_with("fg.");
         if let Some(later) = self
             .upkeep_later
             .lock()
@@ -224,11 +226,15 @@ impl Tables {
         });
     }
 
-    /// Wait for the index upkeep of the commits to `tables` made so far (`defer_upkeep`).
+    /// Wait for the index upkeep of the commits to `tables`, and to system tables, made so
+    /// far (`defer_upkeep`).
     pub async fn upkept(&self, tables: &[String]) {
         let mut rx = self.upkeep_pending.subscribe();
         let _ = rx
-            .wait_for(|m| tables.iter().all(|t| !m.contains_key(t)))
+            .wait_for(|m| {
+                m.keys()
+                    .all(|t| !t.starts_with("fg.") && !tables.contains(t))
+            })
             .await;
     }
 

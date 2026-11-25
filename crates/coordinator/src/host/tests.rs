@@ -81,6 +81,8 @@ async fn system_tables_get_a_btree_on_job() {
         args: None,
     });
     system.flush().await.unwrap();
+    // A system table's indexes are brought up to date beside its commits.
+    host.tables.upkept(&["fg.calls".to_string()]).await;
     let query = "SELECT op FROM fg.calls WHERE job = 'j'";
     let df = host
         .sql
