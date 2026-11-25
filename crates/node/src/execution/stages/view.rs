@@ -545,9 +545,16 @@ impl ViewStage {
     ) -> Result<Vec<RecordBatch>> {
         let mut rows = Vec::new();
         for b in out {
-            if b.num_rows() == 0 {
-                continue;
+            if b.num_rows() > 0 {
+                rows.push(self.finish_batch(ctx, b, next).await?);
             }
+        }
+        Ok(rows)
+    }
+
+    /// One batch of query results as view rows (`finish_rows`).
+    async fn finish_batch(&self, ctx: &Ctx, b: RecordBatch, next: &mut u64) -> Result<RecordBatch> {
+        {
             if b.column_by_name("_id").is_none() {
                 return Err(Error::Sql(format!(
                     "view {} must select a unique _id",
@@ -624,14 +631,13 @@ impl ViewStage {
                 },
                 &user,
             )?;
-            rows.push(set_column(
+            set_column(
                 &r,
                 HASH_COLUMN,
                 key_array(hashes.iter().copied().map(Some)),
                 Default::default(),
-            )?);
+            )
         }
-        Ok(rows)
     }
 
     async fn record(&self, ctx: &Ctx, versions: BTreeMap<String, u64>, rows: u64) -> Result<()> {
@@ -890,6 +896,7 @@ impl ViewStage {
             return Ok(());
         }
         let total = self.commit(ctx, out, &staged, as_refs, false, emit).await?;
+        self.create_empty(ctx, &self.sql, &snap).await?;
         self.record(ctx, versions, total).await
     }
 
@@ -1863,7 +1870,42 @@ impl ViewStage {
         // `done` counts changed output rows, which a join can make more than input rows.
         self.progress(ctx, rows_in, done, rows_in.saturating_sub(done));
         let versions = self.input_versions(ctx).await?;
+        if let Some(arm) = arms.first() {
+            let snap = Snapshot {
+                driving: arm.driving.clone(),
+                ..self.snapshot(ctx, &versions)
+            };
+            self.create_empty(ctx, &arm.sql, &snap).await?;
+        }
         self.record(ctx, versions, total).await
+    }
+
+    /// A stored view that holds no rows after its run is an empty table of its schema (the
+    /// schema `sql` gives): later runs read it as computed by this job.
+    async fn create_empty(&self, ctx: &Arc<Ctx>, sql: &str, snap: &Snapshot) -> Result<()> {
+        if !self.store || ctx.tables.latest(&self.name).await?.is_some() {
+            return Ok(());
+        }
+        let schema = ctx.sql.query(sql, &Params::None, snap).await?.schema();
+        let stager = Stager::new()?;
+        let empty = self
+            .finish_batch(ctx, RecordBatch::new_empty(schema), &mut 0)
+            .await;
+        let fed = match empty {
+            Ok(b) => {
+                stager.push(b).await;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        };
+        let staged = stager.finish(ctx, fed).await?;
+        let Some(ds) = &staged.rows else {
+            return Ok(());
+        };
+        let sink = ctx.sink(&self.name);
+        let prepared = ctx.tables.prepare_replace(&self.name, ds).await?;
+        sink.write(Write::Prepared(Box::new(prepared))).await?;
+        sink.flush().await
     }
 
     /// `_id`s of the view rows that came from rows deleted from `input`. With the deleted

@@ -189,10 +189,22 @@ impl Tables {
         uri: String,
         rows: impl futures::Stream<Item = RecordBatch> + Send + Unpin + 'static,
     ) -> Result<Option<Dataset>> {
-        let mut rows = rows.filter(|b| futures::future::ready(b.num_rows() > 0));
-        let Some(first) = rows.next().await else {
-            return Ok(None);
+        // The first rows; an empty batch alone stages an empty dataset of its schema.
+        let mut rows = rows.fuse();
+        let mut empty = None;
+        let first = loop {
+            match rows.next().await {
+                Some(b) if b.num_rows() > 0 => break b,
+                Some(b) => {
+                    empty.get_or_insert(b);
+                }
+                None => match empty {
+                    Some(b) => break b,
+                    None => return Ok(None),
+                },
+            }
         };
+        let rows = rows.filter(|b| futures::future::ready(b.num_rows() > 0));
         let first = drop_null_columns(&first);
         let schema = first.schema();
         let target = schema.clone();

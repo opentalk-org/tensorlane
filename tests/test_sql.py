@@ -20,6 +20,24 @@ def double(x: int) -> int:
     return 2 * x
 
 
+def count_rows(rows: Iterable[int]) -> int:
+    return sum(1 for _ in rows)
+
+
+def test_a_view_computed_to_no_rows_is_an_empty_table_later_runs_read(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    empty = p.view("empty", "SELECT _id, x FROM t WHERE x > 5")
+    j = p.run(empty).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT count(*) AS n FROM empty") == [{"n": 0}]
+    assert any(r["job"] == j.id for r in rows(p, "SELECT job FROM fg.versions WHERE table_name = 'empty'"))
+    # A step reading it unlisted reads it as computed, not as never run.
+    n = fg.op(count_rows, stream=["rows"])(empty.x)
+    j = p.run(n).wait()
+    assert j.status == "succeeded", j._error
+    assert p.get(n) == 0
+
+
 def test_for_version_as_of_a_job(p):
     t = p.table("t", [{"id": "a", "x": 1}])
     t["y"] = fg.op(double)(t.x)

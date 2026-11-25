@@ -108,12 +108,11 @@ def test_fg_version(p):
     assert importlib.metadata.version("fieldgraph") in fg_cli(p, "--version").stdout
 
 
-@xfail("I: no fg.versions table", raises=KeyError)
 def test_fg_versions_lists_table_versions(p):
     t = p.table("t", [{"id": "a", "x": 1}])
     t["y"] = fg.op(double)(t.x)
     j = ok(p.run(t.y).wait())
-    got = rows(p, "SELECT * FROM fg.versions WHERE \"table\" = 't'")
+    got = rows(p, "SELECT * FROM fg.versions WHERE table_name = 't'")
     assert any(r["job"] == j.id for r in got)
 
 
