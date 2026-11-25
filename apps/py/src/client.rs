@@ -45,6 +45,8 @@ pub struct Client {
     /// Blobs a run names but that were not uploaded (`defer_blob`): `submit` sends their
     /// hashes and uploads only those the coordinator reports missing.
     deferred: Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    /// Blobs a submit of this client carried: the coordinator holds them.
+    sent: Mutex<std::collections::HashSet<String>>,
     /// Jobs that ended when they were submitted (every cell a hit), with their status:
     /// waiting for one asks nothing.
     ended: Mutex<std::collections::HashMap<String, String>>,
@@ -294,6 +296,7 @@ impl Client {
             data: Mutex::default(),
             unsettled: AtomicBool::new(false),
             deferred: Mutex::default(),
+            sent: Mutex::default(),
             ended: Mutex::default(),
         })
     }
@@ -407,18 +410,26 @@ impl Client {
         let req: Value = serde_json::from_str(&request)
             .map_err(|e| to_py(Error::Definition(format!("bad run request: {e}"))))?;
         self.settle(py)?;
-        // Small new blobs go with the run; bigger ones the coordinator lacks are uploaded.
+        // Small new blobs go with the run, once per client; the coordinator checks it holds
+        // the others, and the client uploads those it lacks.
         let mut req = req;
         let deferred = self.deferred.lock().unwrap().clone();
-        let mut blobs = Vec::new();
-        if deferred.values().map(Vec::len).sum::<usize>() <= SENT_BLOBS {
-            use base64::Engine;
-            let b64 = base64::engine::general_purpose::STANDARD;
-            req["blobs"] = deferred
+        let sent = self.sent.lock().unwrap().clone();
+        let new: Vec<(&String, &Vec<u8>)> = deferred
+            .iter()
+            .filter(|(h, _)| !sent.contains(*h))
+            .collect();
+        let inline = new.iter().map(|(_, b)| b.len()).sum::<usize>() <= SENT_BLOBS;
+        let mut blobs: Vec<String> = Vec::new();
+        let mut carried: Vec<String> = Vec::new();
+        if inline {
+            req["blobs"] = new
                 .iter()
-                .map(|(h, b)| (h.clone(), json!(b64.encode(b))))
+                .map(|(h, b)| ((*h).clone(), json!(fg_protocol::encode_file(b))))
                 .collect::<serde_json::Map<_, _>>()
                 .into();
+            carried = new.iter().map(|(h, _)| (*h).clone()).collect();
+            blobs.extend(deferred.keys().filter(|h| sent.contains(*h)).cloned());
         } else {
             blobs = deferred.keys().cloned().collect();
         }
@@ -437,6 +448,7 @@ impl Client {
             reply = self.call(py, "submit", args)?;
         }
         self.deferred.lock().unwrap().clear();
+        self.sent.lock().unwrap().extend(carried);
         if let (Some(id), Some(status)) = (reply["id"].as_str(), reply["ended"].as_str()) {
             let id = id.to_string();
             self.ended

@@ -14,7 +14,6 @@ doctest = false
 fg.workspace = true
 fg-core.workspace = true
 fg-protocol.workspace = true
-base64 = "0.22"
 fg-store.workspace = true
 fg-coordinator.workspace = true
 fg-node.workspace = true

@@ -276,9 +276,9 @@ impl Server {
             targets.iter().filter_map(|t| n.get(t).cloned()).collect()
         };
         for n in nodes.iter().filter(|n| n.id != home.id) {
-            n.peer.send_message(lease.clone()).await?;
+            n.peer.send_message(for_node(lease.clone(), n)).await?;
         }
-        home.peer.send_message(lease).await
+        home.peer.send_message(for_node(lease, &home)).await
     }
 
     /// A machine running workers of a job whose home node is still up was lost: place the
@@ -338,20 +338,19 @@ impl Server {
         let mut given = self.give_leases(job_id, &nodes).await?;
         for n in &nodes {
             let placement = self.place(&plan, n, &nodes)?;
-            n.peer
-                .send_message(Message::Lease {
-                    project: project.to_string(),
-                    credentials: credentials.clone(),
-                    store: host.store.uri().to_string(),
-                    catalog: host.catalog_url.clone(),
-                    home: n.id.clone(),
-                    placement,
-                    plan: Box::new(plan.clone()),
-                    generation,
-                    chunked: true,
-                    given: given.remove(&n.id).unwrap_or_default(),
-                })
-                .await?;
+            let lease = Message::Lease {
+                project: project.to_string(),
+                credentials: credentials.clone(),
+                store: host.store.uri().to_string(),
+                catalog: host.catalog_url.clone(),
+                home: n.id.clone(),
+                placement,
+                plan: Box::new(plan.clone()),
+                generation,
+                chunked: true,
+                given: given.remove(&n.id).unwrap_or_default(),
+            };
+            n.peer.send_message(for_node(lease, n)).await?;
         }
         tracing::info!(job = %job_id, nodes = nodes.len(), generation, "leased by partition");
         Ok(())
@@ -482,11 +481,13 @@ impl Server {
                     .filter(|p| p.node == n.id && !serves(p))
                     .cloned(),
             );
-            n.peer.send_message(lease(placement, true, &n.id)).await?;
+            n.peer
+                .send_message(for_node(lease(placement, true, &n.id), n))
+                .await?;
         }
         for n in nodes.iter().filter(|n| hosting.contains(&n.id)) {
             n.peer
-                .send_message(lease(home_placement.clone(), false, &n.id))
+                .send_message(for_node(lease(home_placement.clone(), false, &n.id), n))
                 .await?;
         }
         let home_leases = leasing.iter().any(|n| n.id == home.id);
@@ -496,7 +497,10 @@ impl Server {
             home_placement.extend(self.lease_placement(&part, &home, &leasing, &ops, &serves)?);
         }
         home.peer
-            .send_message(lease(home_placement, home_leases, &home.id))
+            .send_message(for_node(
+                lease(home_placement, home_leases, &home.id),
+                &home,
+            ))
             .await?;
         tracing::info!(job = %job_id, home = %home.id, leases = leasing.len(), generation, "leased split by partition");
         Ok(true)
@@ -795,4 +799,15 @@ impl Server {
             _ => Ok(()),
         }
     }
+}
+
+/// A lease for node `n`: its plan carries only the blobs no earlier lease brought it.
+fn for_node(mut lease: Message, n: &NodeEntry) -> Message {
+    if let Message::Lease { plan, .. } = &mut lease
+        && !plan.blobs.is_empty()
+    {
+        let mut sent = n.sent_blobs.lock().unwrap();
+        plan.blobs.retain(|h, _| sent.insert(h.clone()));
+    }
+    lease
 }

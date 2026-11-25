@@ -182,6 +182,65 @@ impl Tables {
     /// [`Tables::maintain_indexes`] on `ds`, a version of `table` just committed.
     pub(crate) async fn maintain_indexes_at(&self, table: &str, ds: Dataset) -> Result<()> {
         self.committed(table, &ds);
+        let deferred = DEFER_UPKEEP.try_with(|d| *d).unwrap_or(false);
+        if let Some(later) = self
+            .upkeep_later
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|_| deferred)
+        {
+            self.upkeep_pending
+                .send_modify(|m| *m.entry(table.to_string()).or_default() += 1);
+            if later.send(table.to_string()).is_ok() {
+                return Ok(());
+            }
+            self.upkeep_pending.send_modify(|m| unpend(m, table, 1));
+        }
+        self.upkeep_at(table, ds).await
+    }
+
+    /// Commits of `this` made within `defer_upkeep_in` leave their index upkeep to a task
+    /// beside them: one table at a time, each table once however many commits it had
+    /// meanwhile.
+    pub fn defer_upkeep(this: &Arc<Self>) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        *this.upkeep_later.lock().unwrap() = Some(tx);
+        let weak = Arc::downgrade(this);
+        tokio::spawn(async move {
+            while let Some(first) = rx.recv().await {
+                let mut due = std::collections::BTreeMap::from([(first, 1)]);
+                while let Ok(t) = rx.try_recv() {
+                    *due.entry(t).or_default() += 1;
+                }
+                let Some(tables) = weak.upgrade() else { return };
+                for (table, n) in due {
+                    if let Err(e) = tables.upkeep(&table).await {
+                        tracing::warn!(%table, "index upkeep: {e}");
+                    }
+                    tables.upkeep_pending.send_modify(|m| unpend(m, &table, n));
+                }
+            }
+        });
+    }
+
+    /// Wait for the index upkeep of the commits to `tables` made so far (`defer_upkeep`).
+    pub async fn upkept(&self, tables: &[String]) {
+        let mut rx = self.upkeep_pending.subscribe();
+        let _ = rx
+            .wait_for(|m| tables.iter().all(|t| !m.contains_key(t)))
+            .await;
+    }
+
+    /// Bring `table`'s indexes up to date with its latest version.
+    pub async fn upkeep(&self, table: &str) -> Result<()> {
+        match self.latest(table).await? {
+            Some(ds) => self.upkeep_at(table, ds).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn upkeep_at(&self, table: &str, ds: Dataset) -> Result<()> {
         // A compaction runs: it maintains the indexes once it commits.
         let maintenance = self.maintenance(table);
         let Ok(_maintaining) = maintenance.try_lock() else {
@@ -717,5 +776,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(names(&other, "t").await, ["__fg_btree_x"]);
+    }
+}
+
+tokio::task_local! {
+    static DEFER_UPKEEP: bool;
+}
+
+/// Run `f` with the index upkeep of its commits left to the task `Tables::defer_upkeep`
+/// started (a job's commit logs: their job's end waits for it, `Tables::upkept`).
+pub async fn defer_upkeep_in<F: std::future::Future>(f: F) -> F::Output {
+    DEFER_UPKEEP.scope(true, f).await
+}
+
+fn unpend(pending: &mut std::collections::BTreeMap<String, usize>, table: &str, n: usize) {
+    if let Some(c) = pending.get_mut(table) {
+        *c = c.saturating_sub(n);
+        if *c == 0 {
+            pending.remove(table);
+        }
     }
 }

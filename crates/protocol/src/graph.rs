@@ -707,10 +707,25 @@ pub fn worker_specs(plan: &JobPlan) -> Vec<WorkerSpec> {
     specs
 }
 
-/// File bytes as base64 text in a frame's JSON header.
-mod base64_files {
+/// File bytes as they travel in a frame's JSON header: zstd-compressed, as base64 text
+/// (a message within a connection's first send window costs one trip).
+pub fn encode_file(bytes: &[u8]) -> String {
     use base64::Engine;
-    use base64::engine::general_purpose::STANDARD;
+    let packed = zstd::encode_all(bytes, 3).expect("zstd compresses bytes in memory");
+    base64::engine::general_purpose::STANDARD.encode(packed)
+}
+
+/// The bytes `encode_file` made `text` from.
+pub fn decode_file(text: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    let packed = base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .map_err(|e| e.to_string())?;
+    zstd::decode_all(&packed[..]).map_err(|e| e.to_string())
+}
+
+/// File bytes in a frame's JSON header (`encode_file`).
+mod base64_files {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::collections::BTreeMap;
 
@@ -719,7 +734,7 @@ mod base64_files {
         s: S,
     ) -> Result<S::Ok, S::Error> {
         let text: BTreeMap<&String, String> =
-            m.iter().map(|(k, v)| (k, STANDARD.encode(v))).collect();
+            m.iter().map(|(k, v)| (k, super::encode_file(v))).collect();
         text.serialize(s)
     }
 
@@ -728,7 +743,7 @@ mod base64_files {
     ) -> Result<BTreeMap<String, Vec<u8>>, D::Error> {
         let text = BTreeMap::<String, String>::deserialize(d)?;
         text.into_iter()
-            .map(|(k, v)| Ok((k, STANDARD.decode(v).map_err(serde::de::Error::custom)?)))
+            .map(|(k, v)| Ok((k, super::decode_file(&v).map_err(serde::de::Error::custom)?)))
             .collect()
     }
 }

@@ -64,6 +64,8 @@ struct Running {
     /// Per table the job committed: the version its job tag is being written at, started
     /// when the commit was recorded (`committed`), so the job's end rarely waits for one.
     early_tags: Mutex<HashMap<String, (u64, Tagging)>>,
+    /// Per table the job committed: the version of its last commit, which its tag names.
+    last_commits: Mutex<HashMap<String, u64>>,
     /// The op caches the job appended to: their key indexes are folded after its end.
     caches: Mutex<BTreeSet<String>>,
 }
@@ -292,6 +294,7 @@ impl Coordinator {
                 tagging: Mutex::new(None),
                 deferred_tags: Mutex::default(),
                 early_tags: Mutex::default(),
+                last_commits: Mutex::default(),
                 fingerprint: Mutex::default(),
                 noop: Mutex::default(),
                 caches: Mutex::default(),
@@ -1090,6 +1093,7 @@ impl Coordinator {
                 tagging: Mutex::new(Some(tagging)),
                 deferred_tags: Mutex::new(deferred_tags),
                 early_tags: Mutex::default(),
+                last_commits: Mutex::default(),
                 fingerprint: Mutex::default(),
                 noop: Mutex::default(),
                 caches: Mutex::default(),
@@ -1667,6 +1671,14 @@ impl Coordinator {
     /// '<job>'`) and record its last progress, which it returns. Its end is recorded by
     /// `finish`, whatever this returns.
     /// A log built for `job` appended to op cache `table`.
+    /// The tables a running job committed to.
+    pub fn outputs_of(&self, job: &str) -> Vec<String> {
+        match self.running.lock().unwrap().get(job) {
+            Some(r) => r.outputs.lock().unwrap().iter().cloned().collect(),
+            None => Vec::new(),
+        }
+    }
+
     pub fn wrote_cache(&self, job: &str, table: &str) {
         if let Some(r) = self.running.lock().unwrap().get(job) {
             r.caches.lock().unwrap().insert(table.to_string());
@@ -1702,10 +1714,17 @@ impl Coordinator {
             .filter(|(t, _)| !outputs.contains(t))
             .map(|(t, v)| self.tables.tag(t, job_id, *v));
         let mut early = std::mem::take(&mut *r.early_tags.lock().unwrap());
+        let last = std::mem::take(&mut *r.last_commits.lock().unwrap());
         let written = outputs.iter().map(|t| {
             let started = early.remove(t);
+            let committed = last.get(t).copied();
             async move {
-                let latest = self.tables.latest_version(t).await?;
+                // The tag names the job's own last commit of the table: a later version
+                // (another job's, an index update) is not the job's.
+                let latest = match committed {
+                    Some(v) => Some(v),
+                    None => self.tables.latest_version(t).await?,
+                };
                 // The tag a commit started: done at the final version, or moved from it.
                 if let Some((v, task)) = started {
                     let r = task
@@ -2006,6 +2025,10 @@ impl ControlPlane for Coordinator {
             let running = self.running.lock().unwrap().get(&record.job_id).cloned();
             if let Some(r) = &running {
                 r.outputs.lock().unwrap().insert(record.table.clone());
+                let mut last = r.last_commits.lock().unwrap();
+                let v = last.entry(record.table.clone()).or_default();
+                *v = (*v).max(record.lance_version);
+                drop(last);
                 // Tag the job's first commit of the table now: a job of one commit is
                 // tagged by its end; a later commit has its end move the tag.
                 let mut early = r.early_tags.lock().unwrap();

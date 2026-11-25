@@ -550,7 +550,7 @@ fn concat_aligned(mut parts: Vec<RecordBatch>) -> Result<RecordBatch> {
 
 /// Appends of cache entries and system records up to this size travel in the log as rows,
 /// and the coordinator writes their files: a log then costs its node one PUT for them.
-const INLINE_BYTES: usize = 4 << 20;
+const INLINE_BYTES: usize = 64 << 10;
 
 /// The writes of one table as a node runtime logs them: consecutive writes joined and cells
 /// of rows an earlier write carries folded into them (as `apply` does), then appends and
@@ -564,16 +564,16 @@ pub async fn prepare(
     writes: Vec<Write>,
 ) -> Result<Vec<(Write, Option<Write>)>> {
     let system = table.starts_with("cache:") || table.starts_with("fg.");
-    // The version cells are prepared on, and its columns: appends alone open nothing here.
-    let ds = match writes.iter().any(|w| matches!(w, Write::Cells(_))) {
-        true => tables.for_writes(table).await?,
-        false => None,
+    // The version writes are prepared on: the one held here (a stale one makes the commit
+    // stale, and they are prepared again on the latest). An op cache not held here does
+    // not exist yet (a job's plan carries the caches it reads): the commit creates it.
+    let cache = table.starts_with("cache:");
+    let ds = match cache && !tables.holds(table) {
+        true => None,
+        false => tables.for_writes(table).await?,
     };
-    let stored: Option<std::collections::HashSet<String>> = ds
-        .as_ref()
-        .map(|ds| ds.schema().fields.iter().map(|f| f.name.clone()).collect());
     let mut out = Vec::new();
-    // Cells the coordinator writes as rows (a column's first cells, a widened type, rows
+    // Cells the coordinator writes as rows (a widened type, rows
     // this log writes too) go after the run of cells they are in: a column added before a
     // prepared write of the same version would make that write stale.
     let mut after: Vec<(Write, Option<Write>)> = Vec::new();
@@ -581,17 +581,38 @@ pub async fn prepare(
     // (Lance replaces one set of fields per transaction).
     let files: Files = ds.as_ref().map(column_files).unwrap_or_default();
     let groups = join_same_rows(group(writes)?, &files)?;
+    // A write that adds columns commits as a Lance `Merge`, which no other write prepared
+    // on the same version survives: the node prepares it only when it is the table's one
+    // write here; else the coordinator adds the columns after the prepared writes.
+    let stored: Option<std::collections::HashSet<String>> = ds
+        .as_ref()
+        .map(|ds| ds.schema().fields.iter().map(|f| f.name.clone()).collect());
+    let alone = groups.len() == 1;
     // Each write is prepared on the same version: all at once.
     let prepared = futures::future::try_join_all(groups.iter().map(|w| async {
         Ok::<_, Error>(match w {
             Write::Append(b) if system && batch_bytes(b) <= INLINE_BYTES => (None, None),
             Write::Append(b) => (
-                tables
-                    .prepare_append(table, std::slice::from_ref(b))
-                    .await?,
+                match &ds {
+                    Some(ds) => {
+                        tables
+                            .prepare_append_at(table, ds.clone(), std::slice::from_ref(b))
+                            .await?
+                    }
+                    None if cache => {
+                        tables
+                            .prepare_create(table, std::slice::from_ref(b))
+                            .await?
+                    }
+                    None => {
+                        tables
+                            .prepare_append(table, std::slice::from_ref(b))
+                            .await?
+                    }
+                },
                 None,
             ),
-            Write::Cells(b) if adds_a_column(stored.as_ref(), b) => (None, None),
+            Write::Cells(b) if !alone && adds_a_column(stored.as_ref(), b) => (None, None),
             Write::Cells(b) => match match &ds {
                 Some(ds) => tables.prepare_cells_at(table, ds, b).await?,
                 None => None,
@@ -748,7 +769,6 @@ fn join_same_rows(writes: Vec<Write>, files: &Files) -> Result<Vec<Write>> {
     Ok(joined)
 }
 
-/// Whether cells name a column the table does not store yet.
 fn adds_a_column(stored: Option<&std::collections::HashSet<String>>, cells: &RecordBatch) -> bool {
     stored.is_some_and(|s| {
         cells.schema().fields().iter().any(|f| {

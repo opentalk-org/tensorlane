@@ -107,6 +107,11 @@ impl Tables {
         }
     }
 
+    /// Whether this process holds a version of `table`.
+    pub fn holds(&self, table: &str) -> bool {
+        self.opened.lock().unwrap().contains_key(table)
+    }
+
     /// A commit built version `version` of `table` for this process (`for_writes`).
     pub fn note_built(&self, table: &str, version: u64) {
         let mut built = self.built.lock().unwrap();
@@ -132,6 +137,8 @@ impl Tables {
     /// Change the store's GC marker: called before versions of a table are removed, so no
     /// process steps over the gap they leave (`latest`).
     pub fn removing_versions(&self, table: &str) -> Result<()> {
+        // The held version may be among them: the next use lists the latest.
+        self.forget_held(table);
         let Some(dir) = self.with_store(table, |s| s.local_dir().map(Path::to_path_buf))? else {
             return Ok(());
         };

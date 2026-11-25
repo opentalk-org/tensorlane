@@ -21,7 +21,7 @@ pub use columns::{
 pub use diff::{DIFF_ROWS, Diff, VersionDiff, diff_versions};
 pub use editable::{Committed, Edit, EditCommitter, EditRequest};
 
-pub use indexes::{check_index_columns, is_scalar};
+pub use indexes::{check_index_columns, defer_upkeep_in, is_scalar};
 pub use order::sort_by_pos;
 pub use refs::{RefTarget, RunBuilder, parse_ref_tag, read_refs, ref_tag};
 

@@ -248,6 +248,8 @@ impl ProjectHost {
         let catalog = Catalog::open(&url, project, store.uri()).await?;
         let catalog_url = url;
         let tables = Arc::new(Tables::new(store.clone()));
+        // Commits here go on without index upkeep; it runs beside them (`build_log`).
+        Tables::defer_upkeep(&tables);
         tables.load_placement(&catalog).await?;
         fg_store::system::index_by_job(&tables).await?;
         let sql = Arc::new(SqlEngine::new(tables.clone(), catalog.clone(), memory));
@@ -357,8 +359,15 @@ impl ProjectHost {
         fresh: impl Fn(&str, &str, u64) -> Result<()>,
         rows_are: impl Fn(&str, &str) -> fg_store::partitions::Rows,
     ) -> Result<Vec<fg_store::partitions::Built>> {
-        self.build_log(path, inline, Build::First, fresh, rows_are)
-            .await
+        // A job's commits go on without index upkeep; its end waits for it (`finish`).
+        fg_store::tables::defer_upkeep_in(self.build_log(
+            path,
+            inline,
+            Build::First,
+            fresh,
+            rows_are,
+        ))
+        .await
     }
 
     /// Wait for the seals of the logs built so far to be written.
@@ -1244,6 +1253,10 @@ impl ProjectHost {
             },
             None => outcome,
         };
+        // The indexes of what the job wrote are up to date when it ends.
+        self.tables
+            .upkept(&self.coordinator.outputs_of(job_id))
+            .await;
         let recorded = self.coordinator.record_outputs(job_id).await;
         let outcome = match (&recorded, outcome) {
             (Err(e), JobOutcome::Succeeded | JobOutcome::Partial(_) | JobOutcome::Cancelled) => {

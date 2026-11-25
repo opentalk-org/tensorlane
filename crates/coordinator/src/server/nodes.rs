@@ -125,6 +125,7 @@ impl Server {
                 started: now_micros(),
                 memory: j.memory,
                 version: j.version,
+                sent_blobs: Arc::default(),
             }),
         );
         // The store roots of the projects it serves: it probes them and reports what it sees.

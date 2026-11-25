@@ -69,6 +69,8 @@ struct NodeEntry {
     memory: u64,
     /// The fieldgraph version it runs (`None` from a version that does not say).
     version: Option<String>,
+    /// The blobs its leases carried (`JobPlan::blobs`): it holds them.
+    sent_blobs: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 /// What a node runtime sees at a store root's URI: its store_id, or why it sees none.

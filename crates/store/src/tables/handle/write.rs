@@ -190,13 +190,49 @@ impl Tables {
         if batches.is_empty() {
             return Ok(None);
         }
-        let Some(ds) = self.latest(table).await? else {
-            return Ok(None);
-        };
-        self.prepare_append_at(table, ds, &batches).await
+        match self.latest(table).await? {
+            Some(ds) => self.prepare_append_at(table, ds, &batches).await,
+            None => Ok(None),
+        }
     }
 
-    pub(super) async fn prepare_append_at(
+    /// `prepare_append` for a table that does not exist: the commit creates it
+    /// (`commit_prepared`); another commit that created it first makes this one stale.
+    pub async fn prepare_create(
+        &self,
+        table: &str,
+        batches: &[RecordBatch],
+    ) -> Result<Option<Prepared>> {
+        let Some(schema) = batches.first().map(RecordBatch::schema) else {
+            return Ok(None);
+        };
+        if batches.iter().any(|b| b.schema() != schema) {
+            return Ok(None);
+        }
+        let batch = crate::tables::order::sort_by_pos(
+            concat_batches(&schema, batches).map_err(Error::storage)?,
+        )?;
+        let rows = batch.num_rows() as u64;
+        let params = WriteParams {
+            mode: WriteMode::Create,
+            ..self.create_params(table).await?
+        };
+        let tx = match write_uncommitted(None, &self.uri(table), &params, batch).await {
+            Ok(tx) => tx,
+            // Created since this process last saw it: the rows append to it.
+            Err(e) if e.to_string().contains("Dataset already exists") => {
+                return self.prepare_append(table, batches).await;
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(Some(Prepared {
+            tx,
+            rows,
+            cells: None,
+        }))
+    }
+
+    pub async fn prepare_append_at(
         &self,
         table: &str,
         ds: Dataset,
@@ -226,11 +262,8 @@ impl Tables {
             session: Some(ds.session()),
             ..self.create_params(table).await?
         };
-        let tx = lance::dataset::InsertBuilder::new(Arc::new(ds))
-            .with_params(&params)
-            .execute_uncommitted(vec![batch])
-            .await
-            .map_err(lerr)?;
+        let uri = ds.uri().to_string();
+        let tx = write_uncommitted(Some(Arc::new(ds)), &uri, &params, batch).await?;
         Ok(Some(Prepared {
             tx,
             rows,
@@ -788,51 +821,57 @@ pub(super) async fn prepare_columns(
         session: Some(ds.session()),
         ..params
     };
-    let mut replacements = Vec::new();
-    for (fid, rows) in by_fragment {
-        let fragment = ds
-            .get_fragment(fid as usize)
-            .ok_or_else(|| Error::Storage(format!("fragment {fid} is gone")))?;
-        let n = fragment.physical_rows().await.map_err(lerr)?;
-        let mut slot: Vec<Option<u32>> = vec![None; n];
-        for (row, addr) in rows {
-            slot[(addr & 0xffff_ffff) as usize] = Some(row);
-        }
-        let stored = fragment
-            .metadata()
-            .files
-            .iter()
-            .any(|f| f.fields.iter().any(|id| field_ids.contains(id)));
-        let slot = Arc::new(slot);
-        let source: SendableRecordBatchStream = if stored && slot.iter().any(Option::is_none) {
-            merged_with_old(
-                ds,
-                fragment.metadata(),
-                &names,
-                schema.clone(),
-                values.clone(),
-                slot,
-            )
-            .await?
-        } else {
-            let columns = values
+    // Each fragment's file is written at once with the others'.
+    let replacements = futures::future::try_join_all(by_fragment.into_iter().map(|(fid, rows)| {
+        let (schema, target, values, names, field_ids, params) =
+            (&schema, &target, &values, &names, &field_ids, &params);
+        async move {
+            let fragment = ds
+                .get_fragment(fid as usize)
+                .ok_or_else(|| Error::Storage(format!("fragment {fid} is gone")))?;
+            let n = fragment.physical_rows().await.map_err(lerr)?;
+            let mut slot: Vec<Option<u32>> = vec![None; n];
+            for (row, addr) in rows {
+                slot[(addr & 0xffff_ffff) as usize] = Some(row);
+            }
+            let stored = fragment
+                .metadata()
+                .files
                 .iter()
-                .map(|v| fragment_column(v, None, &slot, 0..slot.len()))
-                .collect::<Result<Vec<_>>>()?;
-            let batch = RecordBatch::try_new(schema.clone(), columns).map_err(Error::storage)?;
-            Box::pin(RecordBatchStreamAdapter::new(
-                schema.clone(),
-                futures::stream::iter([Ok(batch)]),
-            ))
-        };
-        let written = FragmentCreateBuilder::new(ds.uri())
-            .schema(&target)
-            .write_params(&params)
-            .write(source, Some(fid))
-            .await
-            .map_err(lerr)?;
-        replacements.push(DataReplacementGroup(fid, written.files[0].clone()));
-    }
+                .any(|f| f.fields.iter().any(|id| field_ids.contains(id)));
+            let slot = Arc::new(slot);
+            let source: SendableRecordBatchStream = if stored && slot.iter().any(Option::is_none) {
+                merged_with_old(
+                    ds,
+                    fragment.metadata(),
+                    &names,
+                    schema.clone(),
+                    values.clone(),
+                    slot,
+                )
+                .await?
+            } else {
+                let columns = values
+                    .iter()
+                    .map(|v| fragment_column(v, None, &slot, 0..slot.len()))
+                    .collect::<Result<Vec<_>>>()?;
+                let batch =
+                    RecordBatch::try_new(schema.clone(), columns).map_err(Error::storage)?;
+                Box::pin(RecordBatchStreamAdapter::new(
+                    schema.clone(),
+                    futures::stream::iter([Ok(batch)]),
+                ))
+            };
+            let written = FragmentCreateBuilder::new(ds.uri())
+                .schema(&target)
+                .write_params(&params)
+                .write(source, Some(fid))
+                .await
+                .map_err(lerr)?;
+            Ok::<_, Error>(DataReplacementGroup(fid, written.files[0].clone()))
+        }
+    }))
+    .await?;
     let operation = if new.is_empty() {
         Operation::DataReplacement { replacements }
     } else {
@@ -953,4 +992,51 @@ pub(super) fn fragment_column(
         })
         .collect();
     arrow::compute::interleave(&sources, &picks).map_err(Error::storage)
+}
+
+/// Rows written as new fragments' files, uncommitted: a file per `FRAGMENT_ROWS`, all
+/// written at once. Appends to `ds`, or creates the table at `uri` without one.
+async fn write_uncommitted(
+    ds: Option<Arc<Dataset>>,
+    uri: &str,
+    params: &WriteParams,
+    batch: RecordBatch,
+) -> Result<lance::dataset::transaction::Transaction> {
+    use lance::dataset::transaction::Operation;
+    let chunks: Vec<RecordBatch> = (0..batch.num_rows().max(1))
+        .step_by(FRAGMENT_ROWS)
+        .map(|at| batch.slice(at, FRAGMENT_ROWS.min(batch.num_rows() - at)))
+        .collect();
+    let mut txs = futures::future::try_join_all(chunks.into_iter().map(|chunk| {
+        let ds = ds.clone();
+        async move {
+            let b = match ds {
+                Some(ds) => lance::dataset::InsertBuilder::new(ds),
+                None => lance::dataset::InsertBuilder::new(uri),
+            };
+            b.with_params(params)
+                .execute_uncommitted(vec![chunk])
+                .await
+                .map_err(lerr)
+        }
+    }))
+    .await?
+    .into_iter();
+    let mut tx = txs.next().expect("one chunk at least");
+    for more in txs {
+        match (&mut tx.operation, more.operation) {
+            (Operation::Append { fragments }, Operation::Append { fragments: f })
+            | (Operation::Overwrite { fragments, .. }, Operation::Overwrite { fragments: f, .. }) => {
+                fragments.extend(f)
+            }
+            _ => return Err(Error::Storage("mixed write operations".into())),
+        }
+    }
+    // A created table's fragments are numbered here; an append's by its commit.
+    if let Operation::Overwrite { fragments, .. } = &mut tx.operation {
+        for (i, f) in fragments.iter_mut().enumerate() {
+            f.id = i as u64;
+        }
+    }
+    Ok(tx)
 }

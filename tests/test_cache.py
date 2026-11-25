@@ -1335,7 +1335,9 @@ def test_gc_shrinks_a_recomputed_columns_cache_back_to_one_recipe(p):
     cache = pathlib.Path(p._runtime.store_uri) / "cache" / "y.lance"
 
     def size():
-        return sum(f.stat().st_size for f in cache.rglob("*") if f.is_file())
+        # The entries' files: the key index is folded beside a job's end, so its size
+        # depends on when this runs.
+        return sum(f.stat().st_size for f in (cache / "data").rglob("*") if f.is_file())
 
     t = p.table("t", [{"id": f"r{i}", "x": i} for i in range(20_000)])
     t["y"] = fg.op(double, name="y")(t.x)

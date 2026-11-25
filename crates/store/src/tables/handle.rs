@@ -117,6 +117,13 @@ pub struct Tables {
     /// an index commit in between would preempt the compaction. Commits that change
     /// fragments already written wait for it (`after_compaction`).
     maintaining: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Set by a process whose commits must not wait for index upkeep (the coordinator):
+    /// each committed table goes here, to the task that brings its indexes up to date
+    /// beside the commits (`defer_upkeep`).
+    /// Tables sent to the upkeep task and not yet brought up to date (`upkept`).
+    pub(crate) upkeep_pending:
+        tokio::sync::watch::Sender<std::collections::BTreeMap<String, usize>>,
+    pub(crate) upkeep_later: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
     pub(crate) changes: crate::tables::changes::ChangeLog,
     /// The latest version of each table opened or committed so far, with the GC marker of a
     /// local store read before it was found (`latest`).
@@ -150,6 +157,8 @@ impl Tables {
             others: Default::default(),
             locks: Mutex::new(HashMap::new()),
             maintaining: Mutex::default(),
+            upkeep_later: Mutex::default(),
+            upkeep_pending: tokio::sync::watch::channel(Default::default()).0,
             changes: Default::default(),
             opened: Mutex::default(),
             built: Mutex::default(),
