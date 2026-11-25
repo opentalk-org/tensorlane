@@ -441,19 +441,24 @@ def counted(environ, start_response):
         return [body]
     with lock:
         counts[environ["REQUEST_METHOD"]] += 1
-        # FG_SIM_STORE_LOG: one line per request (time, machine, method, key), to tell which
-        # code path makes the requests a case counts.
-        if LOG:
-            with open(LOG, "a") as f:
-                f.write(f"{time.time():.3f} {environ['REMOTE_ADDR']} {environ['REQUEST_METHOD']} "
-                        f"{environ['PATH_INFO']}?{environ['QUERY_STRING']} {environ.get('CONTENT_LENGTH') or 0}\\n")
-    return app(environ, start_response)
+    t0 = time.time()
+    out = app(environ, start_response)
+    # FG_SIM_STORE_LOG: one line per request (time, machine, method, key, body bytes, range,
+    # ms in the store), to tell which code path makes the requests a case counts.
+    if LOG:
+        with lock, open(LOG, "a") as f:
+            f.write(f"{t0:.3f} {environ['REMOTE_ADDR']} {environ['REQUEST_METHOD']} "
+                    f"{environ['PATH_INFO']}?{environ['QUERY_STRING']} {environ.get('CONTENT_LENGTH') or 0} {environ.get('HTTP_RANGE', '-').replace(' ', '')} {(time.time() - t0) * 1000:.0f}ms\\n")
+    return out
 
 
 class Handler(BaseHTTPRequestHandler):
     # Keep-alive, as S3 and R2 do: one connection per client, not one per request
     # (werkzeug's server closes every connection).
     protocol_version = "HTTP/1.1"
+    # A response's headers and body go in separate writes: with Nagle on, the body waits
+    # for the headers' ACK, one round trip S3 does not add.
+    disable_nagle_algorithm = True
 
     def serve(self):
         n = int(self.headers.get("Content-Length") or 0)

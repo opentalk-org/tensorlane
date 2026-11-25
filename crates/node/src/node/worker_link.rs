@@ -130,8 +130,7 @@ impl NodeHost {
         let remote = peer.kind == fg_protocol::transport::TransportKind::Tcp;
         proc.assigned.lock().unwrap().clear();
         *proc.peer.lock().unwrap() = Some(peer.clone());
-        self.report_worker(&proc, transport, WorkerStatus::Running, None)
-            .await;
+        self.report_worker(&proc, transport, WorkerStatus::Running, None);
         let jobs: Vec<Arc<JobState>> = self.jobs.lock().unwrap().values().cloned().collect();
         for j in jobs.iter().filter(|j| j.project == proc.project) {
             if let Err(e) = self.assign(&proc, j).await {
@@ -187,8 +186,7 @@ impl NodeHost {
             Some((_, Some(_))) => "out of memory: killed at its memory= limit",
             _ => "process exited",
         };
-        self.report_worker(&proc, transport, WorkerStatus::Exited, Some(reason.into()))
-            .await;
+        self.report_worker(&proc, transport, WorkerStatus::Exited, Some(reason.into()));
         if proc.hand_started {
             self.procs.lock().unwrap().remove(&proc.id);
         }

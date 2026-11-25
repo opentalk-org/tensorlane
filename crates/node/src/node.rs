@@ -302,6 +302,9 @@ pub struct NodeHost {
     pub(crate) id: String,
     identity: Identity,
     pub(crate) coord: Arc<CoordLink>,
+    /// Worker rows for the coordinator's `fg.workers`, sent in order by one task: no
+    /// worker's start waits for its row to be recorded.
+    pub(crate) worker_rows: tokio::sync::mpsc::UnboundedSender<Value>,
     socket: PathBuf,
     projects: tokio::sync::Mutex<HashMap<String, Arc<ProjectNode>>>,
     /// Store roots the coordinator asked about, by URI, with what this node last saw
@@ -686,14 +689,25 @@ impl NodeHost {
             Mode::Process => crate::launch::node_slice(opts.resources.memory_bytes)?,
             _ => None,
         };
+        let coord = Arc::new(CoordLink {
+            peer: Mutex::new(coord),
+            replaced: Notify::new(),
+        });
+        let (worker_rows, mut rows) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let reporting = coord.clone();
+        tokio::spawn(async move {
+            while let Some(args) = rows.recv().await {
+                if let Err(e) = reporting.call("worker", args).await {
+                    tracing::warn!("reporting a worker: {e}");
+                }
+            }
+        });
         let node = Arc::new(NodeHost {
             org,
             id,
             identity,
-            coord: Arc::new(CoordLink {
-                peer: Mutex::new(coord),
-                replaced: Notify::new(),
-            }),
+            coord,
+            worker_rows,
             socket: socket.clone(),
             projects: Default::default(),
             stores: Default::default(),

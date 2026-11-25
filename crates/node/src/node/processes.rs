@@ -308,8 +308,7 @@ impl NodeHost {
                     Ok(Some(mut child)) => {
                         let pid = child.id().unwrap_or(0);
                         proc.pid.store(pid, Ordering::SeqCst);
-                        self.report_worker(&proc, "", WorkerStatus::Starting, None)
-                            .await;
+                        self.report_worker(&proc, "", WorkerStatus::Starting, None);
                         let status = child.wait().await;
                         proc.admitted.store(0, Ordering::SeqCst);
                         proc.devices.lock().unwrap().clear();
@@ -422,8 +421,7 @@ impl NodeHost {
             };
             *proc.waiting.lock().unwrap() = Some(reason.clone());
             if reason != reported {
-                self.report_worker(proc, "", WorkerStatus::Waiting, Some(reason.clone()))
-                    .await;
+                self.report_worker(proc, "", WorkerStatus::Waiting, Some(reason.clone()));
                 reported = reason.clone();
             }
             waiting.round(|| format!("worker process {} waits for {reason}", proc.id));
@@ -632,7 +630,7 @@ impl NodeHost {
         Ok(())
     }
 
-    pub(super) async fn report_worker(
+    pub(super) fn report_worker(
         &self,
         p: &Proc,
         transport: &str,
@@ -660,9 +658,7 @@ impl NodeHost {
         if status == WorkerStatus::Running && !declared.is_empty() {
             args["code"] = json!(declared);
         }
-        if let Err(e) = self.coord.call("worker", args).await {
-            tracing::warn!("reporting worker {}: {e}", p.id);
-        }
+        let _ = self.worker_rows.send(args);
     }
 }
 
