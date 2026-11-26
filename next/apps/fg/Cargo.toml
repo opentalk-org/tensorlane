@@ -1,0 +1,36 @@
+[package]
+name = "fg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "../../../crates/deps-dylib/rpath.rs"
+
+[lib]
+path = "src/lib.rs"
+test = false
+doctest = false
+
+# `fg-next` until the swap (plan/interfaces.md §1.1), so the two builds never overwrite
+# each other's `target/debug/fg`.
+[[bin]]
+name = "fg-next"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+fg-core.workspace = true
+fg-store.workspace = true
+fg-coordinator.workspace = true
+fg-protocol.workspace = true
+fg-node.workspace = true
+fg-ui.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+mimalloc.workspace = true
+arrow.workspace = true
+clap.workspace = true
+futures.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

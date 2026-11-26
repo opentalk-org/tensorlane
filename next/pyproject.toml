@@ -1,0 +1,55 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "fieldgraph"
+# The version is the Cargo workspace's (`Cargo.toml`): `fg` reports it to `fg update`.
+dynamic = ["version"]
+description = "Streaming dataflow and ML pipeline framework: ordered, versioned tables, a per-cell cache and SQL over everything."
+requires-python = ">=3.11"
+dependencies = ["pyarrow>=15", "pandas>=2", "cloudpickle>=3"]
+
+[project.scripts]
+fg = "fieldgraph.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-xdist>=3.6",
+    "ruff>=0.6",
+    "pylance>=0.20",
+    "duckdb>=1.0",
+    "maturin>=1.7,<2",
+    "polars>=1.0",
+    "deltalake>=0.20",
+    "pyiceberg[sql-sqlite]>=0.8",
+    "moto[server]>=5",
+    "boto3>=1.34",
+    "numpy>=1.26",
+    "torch>=2.5",
+]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.maturin]
+manifest-path = "apps/py/Cargo.toml"
+module-name = "fieldgraph._native"
+python-source = "python"
+python-packages = ["fieldgraph"]
+profile = "dev"
+
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "Cargo.lock" },
+    { file = "apps/**/*.rs" },
+    { file = "crates/**/*.rs" },
+]

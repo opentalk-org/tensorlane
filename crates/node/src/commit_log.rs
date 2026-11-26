@@ -468,10 +468,9 @@ async fn flush(
     // The versions built, opened later with no request.
     if let Some(m) = reply["manifests"].as_object() {
         for (table, vm) in m {
-            if let (Some(v), Some(Ok(bytes))) = (
-                vm[0].as_u64(),
-                vm[1].as_str().map(fg_protocol::decode_file),
-            ) {
+            if let (Some(v), Some(Ok(bytes))) =
+                (vm[0].as_u64(), vm[1].as_str().map(fg_protocol::decode_file))
+            {
                 tables.know_manifest_bytes(table, v, bytes);
             }
         }

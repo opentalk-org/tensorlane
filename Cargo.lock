@@ -2665,6 +2665,7 @@ dependencies = [
  "arrow-data",
  "arrow-ipc",
  "arrow-schema",
+ "base64 0.22.1",
  "fg-core",
  "futures",
  "libc",
@@ -2677,6 +2678,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "zstd 0.13.3",
 ]
 
 [[package]]

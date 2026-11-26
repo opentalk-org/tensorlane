@@ -1,0 +1,22 @@
+[package]
+name = "fg-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+fg-core.workspace = true
+fg-protocol.workspace = true
+fg-store.workspace = true
+fg-coordinator.workspace = true
+arrow.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

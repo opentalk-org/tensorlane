@@ -1,0 +1,50 @@
+[package]
+name = "fg-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+fg-core.workspace = true
+fg-protocol.workspace = true
+fg-graph.workspace = true
+fg-store.workspace = true
+arrow.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+arrow-ipc.workspace = true
+arrow-buffer.workspace = true
+async-trait.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+datafusion.workspace = true
+futures.workspace = true
+lance.workspace = true
+libc.workspace = true
+object_store.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+url.workspace = true
+zstd.workspace = true
+# plan gap: not in the workspace dependencies; the version fg-store pins (Lance's own),
+# for `fragment_class(xxh3(g, n))` of spec 7.8 if fg-core does not export it.
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

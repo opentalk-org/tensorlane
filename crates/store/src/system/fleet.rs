@@ -162,12 +162,7 @@ async fn edges(catalog: &Catalog, running: &Running) -> Result<RecordBatch> {
         };
         // Rows are the inputs of tables and values: neither a view's shape nor the columns
         // its SQL reads changes them.
-        let d = fg_graph::describe(
-            &spec,
-            &|_, _, _| false,
-            &|_| BTreeSet::new(),
-            None,
-        )?;
+        let d = fg_graph::describe(&spec, &|_, _, _| false, &|_| BTreeSet::new(), None)?;
         for f in d.flows {
             let p = f.op.as_ref().and_then(|o| progress.get(o));
             job.push(Some(id.clone()));

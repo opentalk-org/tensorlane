@@ -1,0 +1,199 @@
+# The rewrite's own workspace (plan/interfaces.md §1.1). Dependency pins are those of the
+# root Cargo.toml; fg-deps and fg-deps-dylib are the root's crates, used by path. Profiles
+# are copied too, so both workspaces build dependencies the same way into ../target.
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*"]
+# Add "apps/*" once next/apps/ holds its first crate: Cargo reads a glob that matches
+# nothing as a literal path and refuses the workspace.
+
+[workspace.package]
+version = "0.4.22"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+fg-core = { path = "crates/core" }
+fg-deps = { path = "../crates/deps" }
+fg-deps-dylib = { path = "../crates/deps-dylib" }
+fg-protocol = { path = "crates/protocol" }
+fg-store = { path = "crates/store" }
+fg-graph = { path = "crates/graph" }
+fg-ui = { path = "crates/ui" }
+fg-coordinator = { path = "crates/coordinator" }
+fg-node = { path = "crates/node" }
+fg = { path = "apps/fg" }
+
+lance = { version = "13", default-features = false, features = ["aws", "gcp"] }
+async-trait = "0.1"
+lance-index = "13"
+lance-table = "13"
+# Index remaps of compactions in table order (`fg_store::tables`); already built for Lance.
+lance-core = "13"
+roaring = "0.11"
+prost = "0.14"
+arrow = { version = "58", features = ["ffi"] }
+arrow-schema = "58"
+arrow-array = "58"
+arrow-ipc = "58"
+arrow-data = "58"
+arrow-buffer = "58"
+datafusion = "54"
+object_store = { version = "0.14", features = ["aws", "gcp"] }
+# The object_store DataFusion's file providers take (external Parquet/Delta/Iceberg tables).
+datafusion-object-store = { package = "object_store", version = "0.13", features = ["aws", "gcp"] }
+parquet = "58"
+bytes = "1"
+chrono = "0.4"
+flate2 = "1"
+snap = "1"
+zstd = "0.13"
+tokio = { version = "1", features = ["full"] }
+blake3 = { version = "1", features = ["mmap", "rayon"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "any", "sqlite", "sqlite-bundled", "postgres"] }
+pyo3 = { version = "0.30", features = ["abi3-py311"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json"] }
+sha2 = "0.10"
+thiserror = "2"
+anyhow = "1"
+# local_dynamic_tls: `_native` is dlopen-ed by Python; initial-exec TLS would use up glibc's
+# static TLS reserve and keep later libraries (libgomp via torch/sklearn) from loading.
+mimalloc = { version = "0.1", default-features = false, features = ["v3", "local_dynamic_tls"] }
+futures = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+tempfile = "3"
+url = "2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rcgen = "0.14"
+memmap2 = "0.9"
+libc = "0.2"
+# STS AssumeRole for client-owned stores (`fg store set`); already built for Lance's S3 support.
+aws-config = "1.13"
+aws-credential-types = "1"
+# Locks of fg-protocol, fg-graph and the node (plan/signatures-base.md "Locks", spec 7.25).
+parking_lot = "0.12"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+# Lance runs as it does in a release build: its debug assertions reject states its release
+# builds handle (a take of a nested column's rows that span mini-block chunks schedules a
+# zero-row read, lance#10219), and tests should see what ships.
+
+[profile.dev.package.lance]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-arrow]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-arrow-scalar]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-arrow-stats]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-bitpacking]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-core]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-datafusion]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-encoding]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-file]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-index]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-index-core]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-io]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-linalg]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-namespace]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-namespace-reqwest-client]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-select]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-table]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-tokenizer]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.release]
+debug = "line-tables-only"
+
+# The wheel on PyPI (`maturin build --profile dist`), which takes files up to 100 MB: size
+# over speed makes it 70 MB, where `release` is 109 MB. LTO saves 3 MB more and needs more
+# memory than a 7 GB CI runner has.
+[profile.dist]
+inherits = "release"
+debug = false
+strip = true
+opt-level = "s"

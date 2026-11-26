@@ -1,0 +1,33 @@
+[package]
+name = "fg-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "../../../crates/deps-dylib/rpath.rs"
+
+[lib]
+name = "_native"
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[dependencies]
+fg.workspace = true
+fg-core.workspace = true
+fg-protocol.workspace = true
+fg-store.workspace = true
+fg-coordinator.workspace = true
+fg-node.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+arrow.workspace = true
+datafusion.workspace = true
+futures.workspace = true
+pyo3.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

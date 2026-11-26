@@ -147,12 +147,8 @@ impl Server {
                     .into_iter()
                     .filter_map(|(t, v)| {
                         let m = host.tables.held_manifest(t, v)?;
-                        (m.len() <= MANIFEST_IN_REPLY).then(|| {
-                            (
-                                t.to_string(),
-                                json!([v, fg_protocol::encode_file(&m)]),
-                            )
-                        })
+                        (m.len() <= MANIFEST_IN_REPLY)
+                            .then(|| (t.to_string(), json!([v, fg_protocol::encode_file(&m)])))
                     })
                     .collect();
                 let entries: Vec<Value> = results
