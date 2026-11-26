@@ -1,6 +1,7 @@
 """SQL over everything (design section 3.7) and time travel (3.3)."""
 
 import dataclasses
+import enum
 import json
 import pathlib
 import re
@@ -1478,3 +1479,157 @@ def test_fg_versions_lists_each_version_with_its_job_and_reads_back_with_version
     assert any(v["job"] == job.id for v in vs), vs
     assert rows(p, f"SELECT count(*) AS n FROM t FOR VERSION AS OF '{job.id}'") == [{"n": 1}]
     assert rows(p, "SELECT count(*) AS n FROM t") == [{"n": 2}]
+
+
+class _JoinPlatform(enum.Enum):
+    CLICKHOUSE = "clickhouse"
+
+
+class _JoinContentType(enum.Enum):
+    SPEECH = "speech"
+
+
+@dataclasses.dataclass
+class _JoinLanguage:
+    code: str
+
+
+def test_stored_view_replays_unchanged_rows_to_retry_failed_downstream(p, tmp_path):
+    """Unchanged rows of a stored view still flow downstream in non-follow jobs (limit and try_maintain)."""
+    gate = tmp_path / "allow.flag"
+
+    def expand_files(name: str):
+        if not gate.exists():
+            raise RuntimeError("transient downstream failure")
+        yield {"file_id": f"{name}-1"}
+        yield {"file_id": f"{name}-2"}
+
+    expand_files_op = fg.op(expand_files)
+    p.table("import_datasets", [{"id": "ds1", "name": "ESD"}, {"id": "ds2", "name": "MEAD"}])
+    allowed = p.view(
+        "import_datasets_allowed",
+        "SELECT * FROM import_datasets WHERE NOT regexp_like(name, 'BAD')",
+        store=True,
+    )
+    files = p.table("import_files", expand_files_op(allowed["name"]))
+
+    # limit=1 (`replace` path): view commits ds1, downstream fails on ds1.
+    j1 = p.run(allowed, files, limit=1).wait()
+    assert j1.status == "failed"
+    assert rows(p, "SELECT _id, name FROM import_datasets_allowed") == [{"_id": "ds1", "name": "ESD"}]
+
+    # Re-running limit=1 (with or without refresh) must replay ds1 downstream without duplicating the view row.
+    gate.write_text("ok")
+    j2 = p.run(allowed, files, limit=1, refresh=[expand_files_op]).wait()
+    assert j2.status == "succeeded", j2._error
+    assert rows(p, "SELECT _id, name FROM import_datasets_allowed") == [{"_id": "ds1", "name": "ESD"}]
+    assert rows(p, "SELECT file_id FROM import_files ORDER BY file_id") == [
+        {"file_id": "ESD-1"},
+        {"file_id": "ESD-2"},
+    ]
+
+    # Raising to limit=2 keeps ds1's outputs and computes ds2.
+    j3 = p.run(allowed, files, limit=2).wait()
+    assert j3.status == "succeeded", j3._error
+    assert rows(p, "SELECT file_id FROM import_files ORDER BY file_id") == [
+        {"file_id": "ESD-1"},
+        {"file_id": "ESD-2"},
+        {"file_id": "MEAD-1"},
+        {"file_id": "MEAD-2"},
+    ]
+
+
+def test_incremental_view_maintain_replays_unchanged_rows_for_failed_downstream(tmp_path):
+    """Non-limit `try_maintain` replays unchanged view rows both when inputs are unchanged and on deltas."""
+    gate = tmp_path / "allow.flag"
+
+    def expand_one(name: str):
+        if not gate.exists():
+            raise RuntimeError("transient downstream failure")
+        yield {"file_id": f"{name}-1"}
+
+    proj = fg.project("p_maintain", store=str(tmp_path / "store"))
+    ds = proj.table("import_datasets", [{"id": "ds1", "name": "ESD"}])
+    allowed = proj.view(
+        "import_datasets_allowed",
+        "SELECT * FROM import_datasets WHERE NOT regexp_like(name, 'BAD')",
+        store=True,
+    )
+    files = proj.table("import_files", fg.op(expand_one)(allowed["name"]))
+
+    j1 = proj.run(allowed, files).wait()
+    assert j1.status == "failed"
+    assert rows(proj, "SELECT _id, name FROM import_datasets_allowed") == [{"_id": "ds1", "name": "ESD"}]
+
+    # Inputs unchanged (`changed_tables.is_empty()`): ds1 must still replay to retry `expand_one`.
+    gate.write_text("ok")
+    j2 = proj.run(allowed, files).wait()
+    assert j2.status == "succeeded", j2._error
+    assert rows(proj, "SELECT file_id FROM import_files ORDER BY file_id") == [{"file_id": "ESD-1"}]
+
+    # Append a second row (`diffs` non-empty): ds1 stays intact (cached) and ds2 runs.
+    ds.append([{"id": "ds2", "name": "MEAD"}])
+    j3 = proj.run(allowed, files).wait()
+    assert j3.status == "succeeded", j3._error
+    assert rows(proj, "SELECT file_id FROM import_files ORDER BY file_id") == [
+        {"file_id": "ESD-1"},
+        {"file_id": "MEAD-1"},
+    ]
+
+
+def test_set_based_join_view_with_struct_and_enum_columns_passes_projection_pushdown(tmp_path):
+    """Multi-input view joining live batches with Lance-stored Struct/Enum columns does not leak `__fg_input`."""
+    store = str(tmp_path / "store")
+    p1 = fg.project("p_join", store=store)
+    p1.table(
+        "import_datasets",
+        [
+            {
+                "id": f"d{i}",
+                "name": f"DS{i}",
+                "platform": _JoinPlatform.CLICKHOUSE,
+                "content_type": _JoinContentType.SPEECH,
+                "language": _JoinLanguage(code="en"),
+            }
+            for i in range(4)
+        ],
+    )
+
+    p2 = fg.project("p_join", store=store)
+    allowed = p2.view(
+        "import_datasets_allowed", "SELECT * FROM import_datasets WHERE name != 'X'", store=True
+    )
+
+    def gen_files(name: str):
+        for k in range(2):
+            yield {
+                "file_id": f"{name}_f{k}",
+                "origin_id": None,
+                "language": _JoinLanguage(code="en"),
+            }
+
+    files = p2.table("import_files", fg.op(gen_files)(allowed["name"]))
+    chosen = p2.view(
+        "import_chosen",
+        """
+        SELECT 'import:' || f._id AS _id, f.file_id, f.origin_id,
+               f.language AS file_language, s.id AS dataset_id,
+               s.platform, s.content_type, s.language AS dataset_language
+        FROM import_files f
+        JOIN import_datasets s ON f._parent = s._id
+        """,
+        store=True,
+    )
+    j = p2.run(allowed, files, chosen, limit=2).wait()
+    assert j.status == "succeeded", j._error
+    got = rows(
+        p2,
+        "SELECT file_id, dataset_id, file_language, dataset_language FROM import_chosen ORDER BY file_id",
+    )
+    assert len(got) == 4
+    assert got[0] == {
+        "file_id": "DS0_f0",
+        "dataset_id": "d0",
+        "file_language": {"code": "en"},
+        "dataset_language": {"code": "en"},
+    }

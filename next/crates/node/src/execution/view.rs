@@ -753,6 +753,106 @@ impl ViewOp {
         }
     }
 
+    fn should_replay_unchanged(&self, ctx: &Ctx) -> Result<bool> {
+        if ctx.plan.follow || ctx.plan.replay_views.contains(&self.node_id) {
+            return Ok(false);
+        }
+        let out = self.out()?;
+        Ok(!out.readers.is_empty() || out.live.is_some())
+    }
+
+    async fn replay_batch(&self, batch: RecordBatch) -> Result<()> {
+        if batch.num_rows() == 0 {
+            return Ok(());
+        }
+        let schema = batch.schema();
+        let keep: Vec<usize> = (0..batch.num_columns())
+            .filter(|i| {
+                let name = schema.field(*i).name();
+                name != KEY_COLUMN
+                    && !name.starts_with("__fg_key_")
+                    && !name.starts_with("__fg_recipe_")
+            })
+            .collect();
+        let batch = if keep.len() == batch.num_columns() {
+            batch
+        } else {
+            batch.project(&keep).map_err(Error::storage)?
+        };
+        self.out()?.emit(Msg::rows(batch, false, None)).await
+    }
+
+    async fn replay_dataset(
+        &self,
+        ds: &lance::Dataset,
+        exclude_ids: &HashSet<String>,
+    ) -> Result<()> {
+        let out = self.out()?;
+        if out.readers.is_empty() && out.live.is_none() {
+            return Ok(());
+        }
+        let cols: Vec<String> = ds
+            .schema()
+            .fields
+            .iter()
+            .map(|f| f.name.clone())
+            .filter(|name| {
+                name != KEY_COLUMN
+                    && !name.starts_with("__fg_key_")
+                    && !name.starts_with("__fg_recipe_")
+            })
+            .collect();
+        for f in ds.manifest().fragments.iter() {
+            let fid = fg_protocol::FragmentRef::Id(f.id);
+            let mut sc = ds.scan();
+            sc.with_fragments(vec![f.clone()]);
+            sc.project(&cols).map_err(Error::storage)?;
+            let mut stream = sc.try_into_stream().await.map_err(Error::storage)?;
+            let mut f_rows: u64 = 0;
+            let mut dropped_any = false;
+            while let Some(b) = stream.try_next().await.map_err(Error::storage)? {
+                if b.num_rows() == 0 {
+                    continue;
+                }
+                if exclude_ids.is_empty() {
+                    f_rows += b.num_rows() as u64;
+                    out.emit(Msg::rows(b, false, Some(fid))).await?;
+                    continue;
+                }
+                let keep: Vec<u32> = strings(&b, "_id")
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, id)| {
+                        id.as_deref()
+                            .is_none_or(|s| !exclude_ids.contains(s))
+                            .then_some(i as u32)
+                    })
+                    .collect();
+                if keep.len() == b.num_rows() {
+                    f_rows += b.num_rows() as u64;
+                    out.emit(Msg::rows(b, false, Some(fid))).await?;
+                } else {
+                    dropped_any = true;
+                    if !keep.is_empty() {
+                        out.emit(Msg::rows(take_rows(&b, &keep)?, false, None))
+                            .await?;
+                    }
+                }
+            }
+            if f_rows > 0 && !dropped_any {
+                out.emit(Msg::marker(
+                    Kind::FragmentEnd {
+                        fragment: fid,
+                        rows: f_rows,
+                    },
+                    Some(fid),
+                ))
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Whether this view's output table already has a committed version before this job
     /// (zero-RPC fast path via `lease.inputs` / `lease.outputs`).
     fn output_exists(&self, ctx: &Ctx) -> bool {
@@ -836,13 +936,17 @@ impl ViewOp {
         let total_old = old.len();
         let check_pos = self.inherits()
             || matches!(&self.shape, ViewShape::SetBased { reason } if reason == "ORDER BY");
+        let replay_unchanged = self.should_replay_unchanged(ctx)?;
         let mut to_emit = Vec::new();
+        let mut unchanged = Vec::new();
         let mut changed_old_pos: Vec<Vec<i64>> = Vec::new();
         let mut changed_ids: Vec<String> = Vec::new();
         for r in rows {
             let pos = positions(&r);
             let key_col = r.column_by_name(KEY_COLUMN);
             let mut keep = Vec::new();
+            let mut same_idx = Vec::new();
+            let mut same_pos = Vec::new();
             for (i, id) in strings(&r, "_id").into_iter().enumerate() {
                 let Some(id) = id else { continue };
                 let h = key_col.and_then(|c| key_at(c.as_ref(), i));
@@ -850,7 +954,13 @@ impl ViewOp {
                     Some((old_pos, old_hash))
                         if old_hash.is_some()
                             && old_hash == h
-                            && (!check_pos || pos.get(i) == Some(&old_pos)) => {}
+                            && (!check_pos || pos.get(i) == Some(&old_pos)) =>
+                    {
+                        if replay_unchanged {
+                            same_idx.push(i as u32);
+                            same_pos.push(old_pos);
+                        }
+                    }
                     Some((old_pos, _)) => {
                         if self.follow.is_some() {
                             changed_old_pos.push(old_pos);
@@ -860,6 +970,17 @@ impl ViewOp {
                     }
                     None => keep.push(i as u32),
                 }
+            }
+            if !same_idx.is_empty() {
+                let mut u = if same_idx.len() == r.num_rows() {
+                    r.clone()
+                } else {
+                    take_rows(&r, &same_idx)?
+                };
+                if !check_pos {
+                    u = set_column(&u, "_pos", pos_array(same_pos), Default::default())?;
+                }
+                unchanged.push(u);
             }
             if keep.len() == r.num_rows() {
                 to_emit.push(r);
@@ -907,6 +1028,9 @@ impl ViewOp {
                     out.send(Msg::deleted(del_ids), None).await?;
                 }
             }
+        }
+        for u in unchanged {
+            self.replay_batch(u).await?;
         }
         if !check_pos && max_pos >= 0 && !to_emit.is_empty() {
             let floor = (max_pos + 1) as u64;
@@ -1202,6 +1326,9 @@ impl ViewOp {
             })
             .collect();
         if changed_tables.is_empty() {
+            if self.should_replay_unchanged(ctx)? {
+                self.replay_dataset(&self_ds, &HashSet::new()).await?;
+            }
             return Ok(Some(0));
         }
         // Validate every affected arm and collect per-table changed ids before running any SQL.
@@ -1232,6 +1359,9 @@ impl ViewOp {
             }
         }
         if diffs.is_empty() {
+            if self.should_replay_unchanged(ctx)? {
+                self.replay_dataset(&self_ds, &HashSet::new()).await?;
+            }
             return Ok(Some(0));
         }
         // Open any unchanged tables needed by affected arms.
@@ -1300,7 +1430,7 @@ impl ViewOp {
                 for b in new_out.into_iter().filter(|b| b.num_rows() > 0) {
                     let r = self.finish(ctx, b, new_driving.as_ref(), Some(&mut seen))?;
                     produced_ids.extend(strings(&r, "_id").into_iter().flatten());
-                    let r = self.against_committed(ctx, r).await?;
+                    let (r, _) = self.against_committed(ctx, r).await?;
                     if r.num_rows() > 0 {
                         to_emit.push(r);
                     }
@@ -1318,6 +1448,12 @@ impl ViewOp {
             }
         }
         let gone: Vec<String> = before_ids.difference(&produced_ids).cloned().collect();
+        let replay_unchanged = self.should_replay_unchanged(ctx)?;
+        let mut exclude_ids: HashSet<String> = if replay_unchanged {
+            gone.iter().cloned().collect()
+        } else {
+            HashSet::new()
+        };
         if !gone.is_empty() {
             let refs: Vec<&str> = gone.iter().map(String::as_str).collect();
             let found = read::existing_rows(&self_ds, &refs).await?;
@@ -1333,6 +1469,12 @@ impl ViewOp {
                 self.out()?.deletes(ranges, None).await?;
             }
             self.out()?.send(Msg::deleted(gone), None).await?;
+        }
+        if replay_unchanged {
+            for r in &to_emit {
+                exclude_ids.extend(strings(r, "_id").into_iter().flatten());
+            }
+            self.replay_dataset(&self_ds, &exclude_ids).await?;
         }
         let mut emitted = 0u64;
         for r in to_emit {
@@ -1378,13 +1520,17 @@ impl ViewOp {
                     None => None,
                 };
                 let r = self.finish(ctx, b, driving.as_ref(), Some(&mut seen))?;
-                let r = if self.store {
+                let (changed, unchanged) = if self.store {
                     self.against_committed(ctx, r).await?
                 } else {
-                    r
+                    let empty = RecordBatch::new_empty(r.schema());
+                    (r, empty)
                 };
-                if r.num_rows() > 0 {
-                    self.emit(r).await?;
+                if unchanged.num_rows() > 0 && self.should_replay_unchanged(ctx)? {
+                    self.replay_batch(unchanged).await?;
+                }
+                if changed.num_rows() > 0 {
+                    self.emit(changed).await?;
                 }
             }
         }
@@ -1407,9 +1553,14 @@ impl ViewOp {
         )
     }
 
-    async fn against_committed(&self, ctx: &Ctx, rows: RecordBatch) -> Result<RecordBatch> {
+    async fn against_committed(
+        &self,
+        ctx: &Ctx,
+        rows: RecordBatch,
+    ) -> Result<(RecordBatch, RecordBatch)> {
         let Some(ds) = self.open_self(ctx).await? else {
-            return Ok(rows);
+            let empty = RecordBatch::new_empty(rows.schema());
+            return Ok((rows, empty));
         };
         let mut columns = vec!["_id".to_string(), "_pos".to_string()];
         if ds.schema().field(KEY_COLUMN).is_some() {
@@ -1431,11 +1582,16 @@ impl ViewOp {
             Some(j) => hash(&found, j) != hash(&rows, i) || found_pos.get(j) != rows_pos.get(i),
             None => true,
         };
-        let ids = strings(&rows, "_id").into_iter().enumerate();
-        let changed: Vec<u32> = ids
-            .filter_map(|(i, id)| differs(i, id).then_some(i as u32))
-            .collect();
-        take_rows(&rows, &changed)
+        let mut changed = Vec::new();
+        let mut unchanged = Vec::new();
+        for (i, id) in strings(&rows, "_id").into_iter().enumerate() {
+            if differs(i, id) {
+                changed.push(i as u32);
+            } else {
+                unchanged.push(i as u32);
+            }
+        }
+        Ok((take_rows(&rows, &changed)?, take_rows(&rows, &unchanged)?))
     }
 
     async fn rerun_keyed(
@@ -1725,12 +1881,6 @@ impl ViewOp {
     }
 
     async fn emit_streamed(&self, ctx: &Ctx, input: &str, r: RecordBatch) -> Result<()> {
-        let edited = self.store && ctx.plan.live_tables.contains(input);
-        let r = if edited {
-            self.against_committed(ctx, r).await?
-        } else {
-            r
-        };
         if r.num_rows() == 0 {
             return Ok(());
         }
@@ -1746,7 +1896,20 @@ impl ViewOp {
                 return Err(self.duplicate_id(ctx, &[id]));
             }
         }
-        self.emit(r).await
+        let edited = self.store && ctx.plan.live_tables.contains(input);
+        let (changed, unchanged) = if edited {
+            self.against_committed(ctx, r).await?
+        } else {
+            let empty = RecordBatch::new_empty(r.schema());
+            (r, empty)
+        };
+        if unchanged.num_rows() > 0 && self.should_replay_unchanged(ctx)? {
+            self.replay_batch(unchanged).await?;
+        }
+        if changed.num_rows() > 0 {
+            self.emit(changed).await?;
+        }
+        Ok(())
     }
 
     async fn run_followed_round(&self, ctx: &Ctx) -> Result<()> {
@@ -1864,46 +2027,7 @@ impl Variant for ViewOp {
         if !ctx.plan.replay_views.contains(&self.node_id) {
             return Ok(());
         }
-        let out = self.out()?;
-        if out.readers.is_empty() && out.live.is_none() {
-            return Ok(());
-        }
-        let cols: Vec<String> = ds
-            .schema()
-            .fields
-            .iter()
-            .map(|f| f.name.clone())
-            .filter(|name| {
-                name != KEY_COLUMN
-                    && !name.starts_with("__fg_key_")
-                    && !name.starts_with("__fg_recipe_")
-            })
-            .collect();
-        for f in ds.manifest().fragments.iter() {
-            let fid = fg_protocol::FragmentRef::Id(f.id);
-            let mut sc = ds.scan();
-            sc.with_fragments(vec![f.clone()]);
-            sc.project(&cols).map_err(Error::storage)?;
-            let mut stream = sc.try_into_stream().await.map_err(Error::storage)?;
-            let mut f_rows: u64 = 0;
-            while let Some(b) = stream.try_next().await.map_err(Error::storage)? {
-                if b.num_rows() > 0 {
-                    f_rows += b.num_rows() as u64;
-                    out.emit(Msg::rows(b, false, Some(fid))).await?;
-                }
-            }
-            if f_rows > 0 {
-                out.emit(Msg::marker(
-                    Kind::FragmentEnd {
-                        fragment: fid,
-                        rows: f_rows,
-                    },
-                    Some(fid),
-                ))
-                .await?;
-            }
-        }
-        Ok(())
+        self.replay_dataset(&ds, &HashSet::new()).await
     }
 
     async fn misses(
@@ -1948,31 +2072,36 @@ impl Variant for ViewOp {
         }
         // C1: edited rows of a listed editable table are checked against the committed view.
         let edited = self.store && ctx.plan.live_tables.contains(&input);
+        let replay_unchanged = edited && self.should_replay_unchanged(ctx)?;
         let mut out = Vec::new();
+        let mut unchanged_out = Vec::new();
         for r in results {
-            let r = if edited {
-                self.against_committed(ctx, r?).await?
-            } else {
-                r?
-            };
-            out.extend((r.num_rows() > 0).then_some(r));
-        }
-        if self.may_repeat_ids() {
-            let mut dup = None;
-            {
-                let mut seen = self.seen_ids.lock();
-                'outer: for r in &out {
-                    for id in strings(r, "_id").into_iter().flatten() {
-                        if !seen.insert(id.clone()) {
-                            dup = Some(id);
-                            break 'outer;
-                        }
-                    }
+            let r = r?;
+            if self.may_repeat_ids() {
+                let dup = {
+                    let mut seen = self.seen_ids.lock();
+                    strings(&r, "_id")
+                        .into_iter()
+                        .flatten()
+                        .find(|id| !seen.insert(id.clone()))
+                };
+                if let Some(id) = dup {
+                    return Err(self.duplicate_id(ctx, &[id]));
                 }
             }
-            if let Some(id) = dup {
-                return Err(self.duplicate_id(ctx, &[id]));
+            let (changed, unchanged) = if edited {
+                self.against_committed(ctx, r).await?
+            } else {
+                let empty = RecordBatch::new_empty(r.schema());
+                (r, empty)
+            };
+            if replay_unchanged && unchanged.num_rows() > 0 {
+                unchanged_out.push(unchanged);
             }
+            out.extend((changed.num_rows() > 0).then_some(changed));
+        }
+        for u in unchanged_out {
+            self.replay_batch(u).await?;
         }
         let rows = match concat(&out)? {
             Some(r) if self.store => {

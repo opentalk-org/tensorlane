@@ -498,13 +498,16 @@ impl Loop {
     async fn handle(&mut self, spec: &StageSpec, msg: Msg) -> Result<()> {
         let ctx = self.ctx.clone();
         ctx.check_cancelled()?;
-        let input = msg
-            .batch
-            .schema()
-            .metadata()
-            .get(META_INPUT)
-            .cloned()
-            .unwrap_or_else(|| self.input_table.clone());
+        let (input, msg) = match msg.batch.schema().metadata().get(META_INPUT).cloned() {
+            Some(input) => {
+                let mut meta = msg.batch.schema().metadata().clone();
+                meta.remove(META_INPUT);
+                let schema = Arc::new(msg.batch.schema().as_ref().clone().with_metadata(meta));
+                let batch = crate::execution::util::replace_schema(msg.batch, schema)?;
+                (input, Msg { batch, ..msg })
+            }
+            None => (self.input_table.clone(), msg),
+        };
         if msg.kind == Kind::Deleted && msg.batch.schema().metadata().contains_key(META_DELETES) {
             if matches!(
                 self.ctx.graph.node(&spec.node).map(|n| &n.kind),
