@@ -54,14 +54,7 @@ SELECT bundle, git_commit, git_dirty_hash, client_host FROM fg.jobs WHERE id = '
 
 ## Viewing the graph
 
-- Use **`metrics-viewer`** (with its Fieldgraph bridge `bridge/fg_bridge.py`) to inspect graphs (`/fg/graph`), tables and blobs (`/fg/tables`), jobs/logs/code (`/fg/jobs`), storage, fleet (`/fg/fleet`), and training metrics (`/fg/metrics`):
-
-```text
-npm run dev:fieldgraph -- --store /path/to/store --project <name> --python /path/to/fg/bin/python
-# or against a cluster:
-npm run dev:fieldgraph -- --cluster fg://host:port --project <name> --python /path/to/fg/bin/python
-```
-
+- Use **`metrics-viewer`** to inspect graphs (`/fg/graph`), tables and blobs (`/fg/tables`), jobs/logs/code (`/fg/jobs`), storage, fleet (`/fg/fleet`), and training metrics (`/fg/metrics`). Running any `fg.project(...)` or `fg server` automatically registers it in `~/.fieldgraph/registry.json`, so an auto-mode `metrics-viewer` (`npm run dev:fieldgraph -- --auto --host 0.0.0.0 --port 5174`) picks it up automatically with no extra commands.
 - **`fg graph [JOB] [--rows 2]`** prints the graph as JSON (`boxes`, `edges`, `groups`, sample rows) — the same data `metrics-viewer` draws. Without `JOB`, it shows every current definition and each op's latest run (`null`: never ran); with `JOB`, it adds `status`, `error`, and per-op `ops` counters (`rows_in`, `done`, `cached`, `failed`).
 - In SQL, `fg.recipes` and `fg.edges` give the current definitions and dependency edges as tables.
 

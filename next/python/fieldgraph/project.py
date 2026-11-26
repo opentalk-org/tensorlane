@@ -30,14 +30,69 @@ from fieldgraph.tables import codec
 from fieldgraph.workers import bundle as _bundle
 
 
+def _is_temp_store(store: str | None) -> bool:
+    if not store or "://" in store:
+        return False
+    p = os.path.abspath(os.path.expanduser(store))
+    return any(p.startswith(prefix) for prefix in ("/tmp/fg-", "/tmp/pytest-", "/tmp/tmp"))
+
+
+def _register_project(name: str, store: str | None, cluster: str | None) -> None:
+    """Record opened projects in ~/.fieldgraph/registry.json so metrics-viewer finds them."""
+    if os.environ.get("FG_NO_REGISTRY") == "1" or os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    if cluster is None and _is_temp_store(store):
+        return
+    try:
+        reg_dir = pathlib.Path.home() / ".fieldgraph"
+        reg_dir.mkdir(parents=True, exist_ok=True)
+        reg_path = reg_dir / "registry.json"
+        data: dict[str, Any] = {"projects": {}, "clusters": {}}
+        if reg_path.exists():
+            try:
+                loaded = json.loads(reg_path.read_text())
+                if isinstance(loaded, dict):
+                    data["projects"] = dict(loaded.get("projects") or {})
+                    data["clusters"] = dict(loaded.get("clusters") or {})
+            except Exception:
+                pass
+        if cluster is not None:
+            entry: dict[str, Any] = {
+                "mode": "cluster",
+                "cluster": cluster,
+                "updated": time.time(),
+            }
+            if store is not None:
+                entry["store"] = store if "://" in store else os.path.abspath(os.path.expanduser(store))
+            ca = os.environ.get("FG_CA")
+            if ca:
+                entry["ca"] = os.path.abspath(os.path.expanduser(ca))
+        else:
+            assert store is not None
+            entry = {
+                "mode": "store",
+                "store": store if "://" in store else os.path.abspath(os.path.expanduser(store)),
+                "updated": time.time(),
+            }
+        data["projects"][name] = entry
+        tmp = reg_dir / f".registry.{os.getpid()}.{time.time_ns()}.tmp"
+        tmp.write_text(json.dumps(data, indent=2) + "\n")
+        os.replace(tmp, reg_path)
+    except Exception:
+        pass
+
+
 def project(name: str, *, store: str | None = None, cluster: str | None = None) -> Project:
     """Open or create a project."""
     if not isinstance(name, str) or not name or "/" in name:
         raise ValueError("a project name is a non-empty string without '/'")
     if cluster is not None:
         p = Project(name, store, cluster=cluster)
+        _register_project(name, store, cluster)
     else:
-        p = Project(name, store if store is not None else str(pathlib.Path.home() / ".fieldgraph" / name))
+        resolved = store if store is not None else str(pathlib.Path.home() / ".fieldgraph" / name)
+        p = Project(name, resolved)
+        _register_project(name, resolved, None)
     _ops._projects.append(p)
     return p
 

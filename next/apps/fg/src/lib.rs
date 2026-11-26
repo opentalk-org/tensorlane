@@ -556,12 +556,54 @@ async fn cmd_server(store: Option<String>) -> Result<()> {
     })
     .await?;
     let addr = server.start().await?;
+    let ca_path = state.join("tls/ca.pem");
+    register_cluster(&format!("fg://{addr}"), &store, &ca_path);
     println!(
         "fg server on fg://{addr}, store {store}, CA {}",
-        state.join("tls/ca.pem").display()
+        ca_path.display()
     );
     std::future::pending::<()>().await;
     Ok(())
+}
+
+/// Best-effort record of a running `fg server` in `~/.fieldgraph/registry.json` for `metrics-viewer`.
+fn register_cluster(cluster: &str, store: &str, ca: &std::path::Path) {
+    if std::env::var("FG_NO_REGISTRY").as_deref() == Ok("1") {
+        return;
+    }
+    let dir = home().join(".fieldgraph");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("registry.json");
+    let mut data: Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .filter(|v: &Value| v.is_object())
+        .unwrap_or_else(|| json!({"projects": {}, "clusters": {}}));
+    if !data["projects"].is_object() {
+        data["projects"] = json!({});
+    }
+    if !data["clusters"].is_object() {
+        data["clusters"] = json!({});
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    data["clusters"][cluster] = json!({
+        "cluster": cluster,
+        "store": store,
+        "ca": ca.display().to_string(),
+        "pid": std::process::id(),
+        "updated": now,
+    });
+    let tmp = dir.join(format!(".registry.{}.tmp", std::process::id()));
+    if let Ok(bytes) = serde_json::to_vec_pretty(&data)
+        && std::fs::write(&tmp, bytes).is_ok()
+    {
+        let _ = std::fs::rename(&tmp, &path);
+    }
 }
 
 /// `fg node`: the node runtime of this machine. `FG_HOST_ID` (default: the host name) and
