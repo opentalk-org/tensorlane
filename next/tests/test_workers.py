@@ -2791,15 +2791,17 @@ def test_warm_worker_reloads_edited_modules_on_new_bundle(cluster, monkeypatch, 
     cluster.node("h1")
     proj = tmp_path / "proj"
     pkg = proj / "warmpkg"
-    pkg.mkdir(parents=True)
+    ns = pkg / "ns"
+    ns.mkdir(parents=True)
     (proj / "pyproject.toml").write_text('[project]\nname = "warmpkg"\nversion = "0.0.1"\n')
     (pkg / "__init__.py").write_text("")
-    logic = pkg / "logic.py"
+    # `ns` is intentionally a PEP 420 namespace subpackage (no __init__.py).
+    logic = ns / "logic.py"
     entry = pkg / "opmod.py"
     logic.write_text('def tag(x: int) -> str:\n    return f"v1:{x}"\n')
     entry.write_text(
         "import os\n"
-        "from warmpkg import logic\n"
+        "from warmpkg.ns import logic\n"
         "class Runner:\n"
         "    def __call__(self, x: int) -> str:\n"
         '        return f"{os.getpid()}:{logic.tag(x)}"\n'

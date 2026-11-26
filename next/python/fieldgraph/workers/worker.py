@@ -595,21 +595,25 @@ class _Code:
         resolved = tuple(os.path.realpath(r) for r in roots if r)
         if not resolved:
             return
+        to_evict: list[str] = []
         for name, mod in list(sys.modules.items()):
             if name == "fieldgraph" or name.startswith("fieldgraph."):
                 continue
             mod_file = getattr(mod, "__file__", None)
             if isinstance(mod_file, str) and _path_under(mod_file, resolved):
-                sys.modules.pop(name, None)
+                to_evict.append(name)
                 continue
             mod_path = getattr(mod, "__path__", None)
             if mod_path is not None:
                 try:
                     paths = list(mod_path)
-                except TypeError:
-                    paths = []
+                except (TypeError, KeyError):
+                    raw = getattr(mod_path, "_path", ())
+                    paths = list(raw) if isinstance(raw, (list, tuple)) else []
                 if any(isinstance(mp, str) and _path_under(mp, resolved) for mp in paths):
-                    sys.modules.pop(name, None)
+                    to_evict.append(name)
+        for name in to_evict:
+            sys.modules.pop(name, None)
         importlib.invalidate_caches()
 
     def use(self, job: str) -> None:
