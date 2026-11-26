@@ -2077,7 +2077,8 @@ impl Server {
     }
 
     fn rpc_store_list(&self, access: &Access, args: &RawValue) -> Result<Value> {
-        use fg_store::auth::registry::Grant;
+        use fg_store::auth::registry::{Grant, LOCAL_ORG};
+        use fg_store::auth::stores::StoreSummary;
         #[derive(Deserialize, Default)]
         #[serde(default)]
         struct A {
@@ -2112,7 +2113,38 @@ impl Server {
                 ));
             }
         };
-        Ok(json!(self.stores.list(filter.as_deref())?))
+        let mut entries = self.stores.list(filter.as_deref())?;
+        let include_local = filter.as_deref().is_none_or(|o| o == LOCAL_ORG);
+        let root = self.opts.store_root.trim_end_matches('/').to_string();
+        if include_local
+            && !root.is_empty()
+            && !entries
+                .iter()
+                .any(|e| e.org == LOCAL_ORG && e.uri.trim_end_matches('/') == root)
+        {
+            let has_local_default = entries.iter().any(|e| e.org == LOCAL_ORG && e.default);
+            let is_s3 = root.starts_with("s3://") || root.starts_with("r2://");
+            let env_opt = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+            entries.insert(
+                0,
+                StoreSummary {
+                    org: LOCAL_ORG.to_string(),
+                    uri: root,
+                    default: !has_local_default,
+                    auth: "server".to_string(),
+                    endpoint: is_s3.then(|| env_opt("AWS_ENDPOINT_URL")).flatten(),
+                    region: is_s3
+                        .then(|| env_opt("AWS_REGION").or_else(|| env_opt("AWS_DEFAULT_REGION")))
+                        .flatten(),
+                    access_key_id: is_s3.then(|| env_opt("AWS_ACCESS_KEY_ID")).flatten(),
+                    role: None,
+                    allow_http: is_s3
+                        && env_opt("AWS_ALLOW_HTTP")
+                            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+                },
+            );
+        }
+        Ok(json!(entries))
     }
 }
 

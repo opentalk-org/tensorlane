@@ -1038,6 +1038,8 @@ def test_live_multi_endpoint_stores_and_org_byo_buckets(tmp_path, monkeypatch):
             listed = json.loads(fg_cli(acme_tok, "store", "ls").stdout)
             assert [e["uri"] for e in listed] == ["s3://acme-bucket"]
             assert all("secret" not in json.dumps(e).lower() for e in listed)
+            owner_listed = json.loads(fg_cli(owner_tok, "store", "ls").stdout)
+            assert any(e["org"] == "local" and e["default"] and e["auth"] == "server" for e in owner_listed), owner_listed
 
             # One project uses tables across BOTH distinct S3 endpoints simultaneously.
             p = client(cluster, monkeypatch, "local.multi", owner_tok)
