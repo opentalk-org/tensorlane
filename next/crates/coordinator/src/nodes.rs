@@ -486,8 +486,19 @@ impl Server {
         #[derive(Deserialize)]
         struct A {
             project: String,
+            #[serde(default)]
+            uri: Option<String>,
         }
         let a: A = fg_protocol::parse_args(args)?;
+        if let Some(uri) = a.uri {
+            cx.access.check(&a.project)?;
+            let org = org_of(&a.project);
+            if let Some(opts) = self.store_options_for(org, &uri).await? {
+                return Ok(json!(opts));
+            }
+            let host = self.project(&a.project).await?;
+            return Ok(json!(host.store_options_for(&uri).await?));
+        }
         self.project_store(cx, &a.project, None)
             .await
             .map(|v| v["credentials"].clone())
@@ -766,28 +777,50 @@ impl Server {
         rows
     }
 
-    pub(crate) async fn probe_stores(&self, nodes: &[Arc<NodeEntry>], roots: &[String]) {
+    pub(crate) async fn probe_stores(
+        &self,
+        nodes: &[Arc<NodeEntry>],
+        roots: &[String],
+        org: Option<&str>,
+    ) {
         if roots.is_empty() {
             return;
         }
-        let probes = nodes.iter().map(|n| async move {
-            let peer = n.peer.lock().unwrap().clone();
-            let args = json!({"uris": roots});
-            let asked = peer.call::<_, Value>("probe_stores", &args);
-            let seen = match tokio::time::timeout(PROBE_TIMEOUT, asked).await {
-                Ok(Ok(v)) => v,
-                Ok(Err(e)) => all_unseen(roots, &format!("probe failed: {e}")),
-                Err(_) => all_unseen(roots, "did not answer the probe"),
-            };
-            let mut stores = n.stores.lock().unwrap();
+        let mut creds = BTreeMap::new();
+        if let Some(org) = org {
             for uri in roots {
-                stores.insert(uri.clone(), Seen::from_wire(&seen[uri]));
+                if let Ok(Some(opts)) = self.store_options_for(org, uri).await {
+                    creds.insert(uri.clone(), opts);
+                }
+            }
+        }
+        let creds = Arc::new(creds);
+        let probes = nodes.iter().map(|n| {
+            let creds = creds.clone();
+            async move {
+                let peer = n.peer.lock().unwrap().clone();
+                let args = json!({"uris": roots, "credentials": *creds});
+                let asked = peer.call::<_, Value>("probe_stores", &args);
+                let seen = match tokio::time::timeout(PROBE_TIMEOUT, asked).await {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(e)) => all_unseen(roots, &format!("probe failed: {e}")),
+                    Err(_) => all_unseen(roots, "did not answer the probe"),
+                };
+                let mut stores = n.stores.lock().unwrap();
+                for uri in roots {
+                    stores.insert(uri.clone(), Seen::from_wire(&seen[uri]));
+                }
             }
         });
         futures::future::join_all(probes).await;
     }
 
-    pub(crate) async fn ensure_seen(&self, nodes: &[Arc<NodeEntry>], plan: &JobPlan) -> Result<()> {
+    pub(crate) async fn ensure_seen(
+        &self,
+        nodes: &[Arc<NodeEntry>],
+        plan: &JobPlan,
+        org: &str,
+    ) -> Result<()> {
         let roots: Vec<String> = plan.stores.keys().cloned().collect();
         let ask: Vec<Arc<NodeEntry>> = nodes
             .iter()
@@ -798,7 +831,7 @@ impl Server {
             })
             .cloned()
             .collect();
-        self.probe_stores(&ask, &roots).await;
+        self.probe_stores(&ask, &roots, Some(org)).await;
         let seen = |u: &str, s: &StoreUse| nodes.iter().any(|n| unseen(n, u, &s.id).is_none());
         let blind: Vec<(&str, &StoreUse)> = plan
             .stores

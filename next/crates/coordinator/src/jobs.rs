@@ -980,7 +980,8 @@ impl ProjectHost {
         else {
             return Ok(());
         };
-        let store = fg_store::Store::open(&uri, None, self.store.cache.clone()).await?;
+        let creds = self.credentials_for(&uri).await?;
+        let store = fg_store::Store::open(&uri, creds.as_ref(), self.store.cache.clone()).await?;
         let tables = fg_store::Tables::new(Arc::new(store));
         let qual = format!("{org}.{proj}");
         let _ = tables.load_placement(&self.catalog, &qual).await;

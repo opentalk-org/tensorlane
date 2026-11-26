@@ -583,7 +583,8 @@ impl Server {
             return Ok(false);
         };
         let (host, nodes) = (self.project(&project).await?, self.project_nodes(&project));
-        self.ensure_seen(&nodes, &planned.plan).await?; // 3.33: every store root the plan needs is seen by a node
+        self.ensure_seen(&nodes, &planned.plan, fg_store::auth::registry::org_of(&project))
+            .await?; // 3.33: every store root the plan needs is seen by a node
         let ((home_jobs, held, held_mem), graph) = (self.jobs.busy(), &*planned.graph);
         let place = if colocate {
             let mut colocated = Ok(None);

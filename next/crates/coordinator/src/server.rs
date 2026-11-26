@@ -25,9 +25,10 @@ use fg_protocol::{
     ipc_bytes, ipc_decode, parse_args, to_raw,
 };
 use fg_store::auth::registry::{Access, Registry, check_name, org_of, project_name, random_hex};
+use fg_store::auth::stores::{ResolvedStore, StoreInput, StoreRegistry};
 use fg_store::catalog::db::now_micros;
 use fg_store::catalog::records::WorkerRow;
-use fg_store::credentials::{CredentialSource, Credentials, StoreOptions};
+use fg_store::credentials::{CredentialSource, Credentials, Fixed, StoreOptions, StoreResolver};
 use fg_store::{Catalog, system::Scope};
 use futures::future::BoxFuture;
 use object_store::ObjectStoreExt as _;
@@ -57,6 +58,7 @@ pub struct Server {
     pub(crate) opts: ServerOptions,
     pub(crate) authority: Authority,
     pub(crate) registry: Registry,
+    pub(crate) stores: Arc<StoreRegistry>,
     pub(crate) projects: tokio::sync::Mutex<HashMap<String, Arc<ProjectHost>>>,
     pub(crate) nodes: Mutex<BTreeMap<String, Arc<crate::nodes::NodeEntry>>>,
     pub(crate) jobs: Jobs,
@@ -210,6 +212,9 @@ pub(crate) fn rejoin_grace() -> Duration {
 struct AssumedRole {
     role: String,
     session: String,
+    endpoint: Option<String>,
+    region: Option<String>,
+    allow_http: bool,
 }
 
 impl CredentialSource for AssumedRole {
@@ -219,13 +224,52 @@ impl CredentialSource for AssumedRole {
             .and_then(|s| s.parse().ok())
             .unwrap_or(3600);
         Box::pin(async move {
-            Ok(fg_store::auth::sts::assume_role(
+            Ok(fg_store::auth::sts::assume_role_with(
                 &self.role,
                 &self.session,
                 Duration::from_secs(secs),
+                self.endpoint.as_deref(),
+                self.region.as_deref(),
+                self.allow_http,
             )
             .await?
             .options)
+        })
+    }
+}
+
+fn credentials_from_resolved(org: &str, resolved: ResolvedStore) -> Credentials {
+    match resolved {
+        ResolvedStore::Options(opts) => Credentials::new(Arc::new(Fixed(opts))),
+        ResolvedStore::Role {
+            role,
+            endpoint,
+            region,
+            allow_http,
+        } => Credentials::new(Arc::new(AssumedRole {
+            role,
+            session: format!("fieldgraph-{org}"),
+            endpoint,
+            region,
+            allow_http,
+        })),
+    }
+}
+
+#[derive(Debug)]
+struct CoordStoreResolver {
+    org: String,
+    stores: Arc<StoreRegistry>,
+}
+
+impl StoreResolver for CoordStoreResolver {
+    fn credentials_for(&self, uri: &str) -> BoxFuture<'_, Result<Option<Credentials>>> {
+        let uri = uri.to_string();
+        Box::pin(async move {
+            Ok(self
+                .stores
+                .resolve(&self.org, &uri)?
+                .map(|r| credentials_from_resolved(&self.org, r)))
         })
     }
 }
@@ -457,9 +501,10 @@ impl Server {
             Mutex::new(crate::version::load(&opts.state_dir)?),
             JobLog::open(&opts.state_dir)?,
         );
-        let (authority, registry) = (
+        let (authority, registry, stores) = (
             Authority::load_or_create(&opts.state_dir.join("tls"))?,
             Registry::at(&opts.state_dir),
+            Arc::new(StoreRegistry::at(&opts.state_dir)),
         );
         let (jobs, actors) = (
             Jobs::new(LeaseClock::start()),
@@ -473,6 +518,7 @@ impl Server {
             opts,
             authority,
             registry,
+            stores,
             projects,
             nodes,
             jobs,
@@ -695,20 +741,37 @@ impl Server {
                 let source = AssumedRole {
                     role: c.role,
                     session: format!("fieldgraph-{org}"),
+                    endpoint: None,
+                    region: None,
+                    allow_http: false,
                 };
                 (
                     format!("{}/{project}", uri.trim_end_matches('/')),
                     Some(Credentials::new(Arc::new(source))),
                 )
             }
-            None => (
-                format!(
-                    "{}/{org}/{project}",
-                    self.opts.store_root.trim_end_matches('/')
+            None => match self.stores.default_for(org)? {
+                Some((uri, resolved)) => (
+                    format!("{}/{project}", uri.trim_end_matches('/')),
+                    Some(credentials_from_resolved(org, resolved)),
                 ),
-                None,
-            ),
+                None => {
+                    let s = format!(
+                        "{}/{org}/{project}",
+                        self.opts.store_root.trim_end_matches('/')
+                    );
+                    let c = self
+                        .stores
+                        .resolve(org, &s)?
+                        .map(|r| credentials_from_resolved(org, r));
+                    (s, c)
+                }
+            },
         };
+        let resolver: Arc<dyn StoreResolver> = Arc::new(CoordStoreResolver {
+            org: org.to_string(),
+            stores: self.stores.clone(),
+        });
         let local = store
             .strip_prefix("file://")
             .or((!store.contains("://")).then_some(store.as_str()));
@@ -738,6 +801,7 @@ impl Server {
             &self.opts.cache_dir.join(name),
             catalog,
             creds,
+            Some(resolver),
             fg_core::Budget::of_machine(),
         )
         .await?;
@@ -1171,6 +1235,15 @@ impl Server {
         mut body: Option<Body>,
     ) -> Result<(Value, Option<Body>)> {
         let project = cx.project.as_str();
+        if matches!(method, "store_set" | "store_unset" | "store_list") {
+            let v = match method {
+                "store_set" => self.rpc_store_set(&cx.access, args).await?,
+                "store_unset" => self.rpc_store_unset(&cx.access, args).await?,
+                "store_list" => self.rpc_store_list(&cx.access, args)?,
+                _ => unreachable!(),
+            };
+            return Ok((v, None));
+        }
         if project.is_empty() {
             if method != "update" {
                 return Err(Error::Protocol(format!("{method:?} needs a project")));
@@ -1767,7 +1840,7 @@ impl Server {
                     .cloned()
                     .collect();
                 if !ask.is_empty() {
-                    self.probe_stores(&ask, &roots).await;
+                    self.probe_stores(&ask, &roots, Some(org_of(project))).await;
                 }
                 let seeing: Vec<Arc<crate::nodes::NodeEntry>> = nodes
                     .iter()
@@ -1806,7 +1879,8 @@ impl Server {
         let nodes = self.project_nodes(project);
         if !nodes.is_empty() {
             let check = async {
-                self.ensure_seen(&nodes, &planned.plan).await?;
+                self.ensure_seen(&nodes, &planned.plan, org_of(project))
+                    .await?;
                 let (home_jobs, held, held_mem) = self.jobs.busy();
                 crate::placement::plan_placement(
                     &nodes,
@@ -1899,6 +1973,146 @@ impl Server {
                 .blob_rows(a.pack.as_deref().unwrap_or(""), rows)
                 .await?
         ))
+    }
+
+    pub(crate) async fn store_options_for(
+        &self,
+        org: &str,
+        uri: &str,
+    ) -> Result<Option<StoreOptions>> {
+        let Some(resolved) = self.stores.resolve(org, uri)? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            credentials_from_resolved(org, resolved).options().await?,
+        ))
+    }
+
+    fn store_org(access: &Access, requested: Option<&str>) -> Result<String> {
+        use fg_store::auth::registry::{Grant, LOCAL_ORG};
+        match access {
+            Access::Local
+            | Access::Token {
+                grant: Grant::Owner,
+                ..
+            } => Ok(requested.unwrap_or(LOCAL_ORG).to_string()),
+            Access::Token {
+                grant: Grant::Org { org },
+                ..
+            } => {
+                if let Some(req) = requested
+                    && req != org
+                {
+                    return Err(Error::PermissionDenied(format!(
+                        "these credentials belong to organization {org:?}, not {req:?}"
+                    )));
+                }
+                Ok(org.clone())
+            }
+            Access::Token {
+                grant: Grant::Node { .. },
+                ..
+            } => Err(Error::PermissionDenied(
+                "node tokens cannot manage store credentials".into(),
+            )),
+        }
+    }
+
+    async fn evict_store_prefix(&self, org: &str, prefix: &str) {
+        let p = prefix.trim_end_matches('/');
+        let matches = |u: &str| {
+            let u = u.trim_end_matches('/');
+            u == p || u.strip_prefix(p).is_some_and(|r| r.starts_with('/'))
+        };
+        {
+            let projects = self.projects.lock().await;
+            for (name, host) in projects.iter() {
+                if org_of(name) == org {
+                    host.tables.evict_store_prefix(p);
+                }
+            }
+        }
+        let nodes = self.nodes.lock().unwrap();
+        for n in nodes.values() {
+            if n.access.org().is_none_or(|o| o == org) {
+                n.stores.lock().unwrap().retain(|u, _| !matches(u));
+            }
+        }
+    }
+
+    async fn rpc_store_set(&self, access: &Access, args: &RawValue) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct A {
+            #[serde(default)]
+            org: Option<String>,
+            uri: String,
+            input: StoreInput,
+        }
+        let a: A = parse_args(args)?;
+        let org = Self::store_org(access, a.org.as_deref())?;
+        let norm = self.stores.set(&org, &a.uri, a.input)?;
+        self.evict_store_prefix(&org, &norm).await;
+        Ok(json!({"org": org, "uri": norm}))
+    }
+
+    async fn rpc_store_unset(&self, access: &Access, args: &RawValue) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct A {
+            #[serde(default)]
+            org: Option<String>,
+            uri: String,
+        }
+        let a: A = parse_args(args)?;
+        let org = Self::store_org(access, a.org.as_deref())?;
+        let projects: BTreeMap<String, String> = self
+            .known
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(k, v)| Some((k.clone(), v.store.clone()?)))
+            .collect();
+        self.stores.unset(&org, &a.uri, &projects)?;
+        self.evict_store_prefix(&org, &a.uri).await;
+        Ok(json!({"org": org, "uri": a.uri}))
+    }
+
+    fn rpc_store_list(&self, access: &Access, args: &RawValue) -> Result<Value> {
+        use fg_store::auth::registry::Grant;
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct A {
+            org: Option<String>,
+        }
+        let a: A = parse_args(args)?;
+        let filter = match access {
+            Access::Local
+            | Access::Token {
+                grant: Grant::Owner,
+                ..
+            } => a.org,
+            Access::Token {
+                grant: Grant::Org { org },
+                ..
+            } => {
+                if let Some(req) = &a.org
+                    && req != org
+                {
+                    return Err(Error::PermissionDenied(format!(
+                        "these credentials belong to organization {org:?}, not {req:?}"
+                    )));
+                }
+                Some(org.clone())
+            }
+            Access::Token {
+                grant: Grant::Node { .. },
+                ..
+            } => {
+                return Err(Error::PermissionDenied(
+                    "node tokens cannot list store credentials".into(),
+                ));
+            }
+        };
+        Ok(json!(self.stores.list(filter.as_deref())?))
     }
 }
 

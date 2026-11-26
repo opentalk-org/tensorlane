@@ -359,6 +359,9 @@ pub struct LeaseSpec {
     pub replace_children: BTreeMap<String, Vec<u64>>,
     pub placement: Vec<Placement>,
     pub credentials: Option<BTreeMap<String, String>>,
+    /// Per-store-root credentials for extra `store=` roots touched by this lease.
+    #[serde(default)]
+    pub store_credentials: BTreeMap<String, BTreeMap<String, String>>,
     /// Sealed to this node.
     pub secrets: BTreeMap<String, Sealed>,
     /// Result-blob hash of each Value the job reads.

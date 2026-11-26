@@ -15,6 +15,7 @@ pub mod tables; // tables/mod.rs declares its own submodules
 pub mod auth {
     pub mod policy;
     pub mod registry;
+    pub mod stores;
     pub mod sts;
 }
 pub mod cache {

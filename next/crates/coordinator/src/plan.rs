@@ -85,6 +85,7 @@ pub(crate) struct LeaseShared {
     caches: Vec<(String, CacheHead, Bytes)>,
     blobs_head: Option<(CacheHead, Bytes)>,
     credentials: Option<BTreeMap<String, String>>,
+    store_credentials: BTreeMap<String, BTreeMap<String, String>>,
     values: BTreeMap<String, Key>,
     secret_names: BTreeSet<String>,
     bundle_bytes: Option<Vec<u8>>,
@@ -734,6 +735,12 @@ impl ProjectHost {
         let creds_fut = self.store_options();
         let (heads, fetched, blobs_head, credentials) =
             tokio::try_join!(heads_fut, caches_fut, blobs_fut, creds_fut)?;
+        let mut store_credentials = BTreeMap::new();
+        for uri in plan.stores.keys() {
+            if let Some(opts) = self.store_options_for(uri).await? {
+                store_credentials.insert(uri.clone(), opts);
+            }
+        }
         let caches: Vec<(String, CacheHead, Bytes)> = fetched
             .into_iter()
             .filter_map(|(name, c)| c.map(|(ch, m)| (name, ch, m)))
@@ -756,6 +763,7 @@ impl ProjectHost {
                 })
                 .collect();
             if let Ok(o) = index.op(op) {
+                secret_names.extend(o.init_secrets.iter().cloned());
                 val_nodes.extend(o.init_values.iter().map(|iv| iv.node.clone()));
             }
             for node in val_nodes {
@@ -803,6 +811,7 @@ impl ProjectHost {
             caches,
             blobs_head,
             credentials,
+            store_credentials,
             values,
             secret_names,
             bundle_bytes,
@@ -1015,6 +1024,7 @@ impl ProjectHost {
             replace_children: replace_children(&index, plan, &shared.heads),
             placement: Vec::new(),
             credentials,
+            store_credentials: shared.store_credentials.clone(),
             secrets,
             values,
             blobs,
@@ -2610,7 +2620,8 @@ impl ProjectHost {
                     && names.value(i) == proj
             })
             .map(|i| stores.value(i).to_string())?;
-        let store = fg_store::Store::open(&uri, None, self.store.cache.clone())
+        let creds = self.credentials_for(&uri).await.ok().flatten();
+        let store = fg_store::Store::open(&uri, creds.as_ref(), self.store.cache.clone())
             .await
             .ok()?;
         let tables = fg_store::Tables::new(Arc::new(store));

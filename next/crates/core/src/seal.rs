@@ -3,9 +3,51 @@
 //! own key and per lease with the node's `seal_key`; key loading stays in the coordinator.
 
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{Error, Result};
+
+/// Default location of the 32-byte sealing key (`FG_SECRET_KEY_FILE`, else
+/// `$XDG_CONFIG_HOME/fieldgraph/secret.key` / `~/.config/fieldgraph/secret.key`).
+pub fn default_key_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("FG_SECRET_KEY_FILE") {
+        return PathBuf::from(p);
+    }
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    config.join("fieldgraph").join("secret.key")
+}
+
+/// Loads a 32-byte key from `path`, creating it atomically (mode 0600) on first use.
+pub fn load_or_create_key(path: &Path) -> Result<[u8; 32]> {
+    match std::fs::read(path) {
+        Ok(bytes) => bytes
+            .try_into()
+            .map_err(|_| Error::Catalog(format!("{} is not a 32-byte secret key", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut key = [0u8; 32];
+            std::fs::File::open("/dev/urandom")?.read_exact(&mut key)?;
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            match opts.open(path) {
+                Ok(mut f) => std::io::Write::write_all(&mut f, &key)
+                    .map(|()| key)
+                    .map_err(Error::from),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => load_or_create_key(path),
+                Err(e) => Err(e.into()),
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
 
 /// `hex(nonce).hex(ciphertext).hex(mac)`; the name is bound into the MAC so a sealed value
 /// cannot be moved to another name. Fails closed if `/dev/urandom` cannot supply 32 bytes.

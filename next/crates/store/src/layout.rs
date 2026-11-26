@@ -78,7 +78,7 @@ impl Store {
     ) -> Result<Store> {
         let options = match creds {
             Some(c) => Some(c.options().await?),
-            None => None,
+            None => crate::auth::stores::resolve_from_env_file(uri)?,
         };
         let shared_creds = creds.map(Credentials::shared);
         let b = self::options(uri, options.as_ref(), shared_creds.clone())?;
@@ -380,6 +380,18 @@ pub async fn open_placed(
     cache: &Arc<BlockCache>,
     creds: Option<&Credentials>,
 ) -> Result<HashMap<String, Placed>> {
+    open_placed_with_resolver(catalog, project, cache, creds, None).await
+}
+
+/// Like [`open_placed`], resolving per-URI credentials through `resolver` when present
+/// (falling back to `default_creds`).
+pub async fn open_placed_with_resolver(
+    catalog: &Catalog,
+    project: &str,
+    cache: &Arc<BlockCache>,
+    default_creds: Option<&Credentials>,
+    resolver: Option<&dyn crate::credentials::StoreResolver>,
+) -> Result<HashMap<String, Placed>> {
     let stores: BTreeMap<String, String> = catalog.stores(project).await?.into_iter().collect();
     let mut roots: HashMap<String, std::result::Result<Arc<Store>, String>> = HashMap::new();
     let mut out = HashMap::new();
@@ -387,14 +399,29 @@ pub async fn open_placed(
         if !roots.contains_key(&uri) {
             let opened = match stores.get(&uri) {
                 None => Err(format!("store {uri} is not in the catalog")),
-                Some(want) => match Store::open(&uri, creds, cache.clone()).await {
-                    Err(e) => Err(e.to_string()),
-                    Ok(s) => match s.store_id().await {
-                        Ok(id) if &id == want => Ok(Arc::new(s)),
-                        Ok(id) => Err(format!("different store_id ({id})")),
-                        Err(e) => Err(e.to_string()),
-                    },
-                },
+                Some(want) => {
+                    let per_uri = match resolver {
+                        Some(r) => match r.credentials_for(&uri).await {
+                            Ok(c) => Ok(c),
+                            Err(e) => Err(e.to_string()),
+                        },
+                        None => Ok(None),
+                    };
+                    match per_uri {
+                        Err(why) => Err(why),
+                        Ok(resolved) => {
+                            let use_creds = resolved.as_ref().or(default_creds);
+                            match Store::open(&uri, use_creds, cache.clone()).await {
+                                Err(e) => Err(e.to_string()),
+                                Ok(s) => match s.store_id().await {
+                                    Ok(id) if &id == want => Ok(Arc::new(s)),
+                                    Ok(id) => Err(format!("different store_id ({id})")),
+                                    Err(e) => Err(e.to_string()),
+                                },
+                            }
+                        }
+                    }
+                }
             };
             roots.insert(uri.clone(), opened);
         }
@@ -453,10 +480,20 @@ fn options(
     let (raw, multipart): (Arc<dyn ObjectStore>, Option<Arc<dyn MultipartStore>>) =
         match url.scheme() {
             "s3" | "s3a" => {
-                let mut b = object_store::aws::AmazonS3Builder::from_env()
-                    .with_url(uri)
-                    .with_retry(retry)
-                    .with_client_options(client);
+                // Start clean (not `from_env`) whenever explicit credentials or endpoint are
+                // configured for this store so process-global `AWS_ENDPOINT_URL` / keys never
+                // leak into a different bucket/account.
+                let explicit = creds.is_some_and(|c| {
+                    c.contains_key("aws_access_key_id") || c.contains_key("aws_endpoint")
+                });
+                let mut b = if explicit {
+                    object_store::aws::AmazonS3Builder::new()
+                } else {
+                    object_store::aws::AmazonS3Builder::from_env()
+                }
+                .with_url(uri)
+                .with_retry(retry)
+                .with_client_options(client);
                 for (key, v) in creds.into_iter().flatten().filter_map(|(k, v)| {
                     Some((k.parse::<object_store::aws::AmazonS3ConfigKey>().ok()?, v))
                 }) {

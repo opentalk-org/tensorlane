@@ -67,6 +67,9 @@ pub struct OpSpec {
     /// `init` arguments that are Values: resolved before the process loads (§3.1).
     #[serde(default)]
     pub init_values: Vec<InitValue>,
+    /// Secret names referenced in `init` (`fg.op(..., init={k: fg.secret(name)})`).
+    #[serde(default)]
+    pub init_secrets: Vec<String>,
     /// Columns the yielded type declares (hex Arrow IPC schema): an output table that gets
     /// no rows still has them.
     #[serde(default)]

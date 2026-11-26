@@ -226,18 +226,44 @@ enum TokenAction {
 
 #[derive(Subcommand)]
 enum StoreAction {
-    /// The organization's store becomes the bucket its first client names
-    /// (`fg.project(P, store="s3://...", cluster=...)`), each project at
-    /// `<bucket>/<project>`, opened with short-lived credentials of `--role`, assumed with
-    /// the coordinator's own AWS credentials.
+    /// Register a store: either an org-level IAM role (`fg store set ORG --role ARN`) or a
+    /// URI prefix (`fg store set s3://bucket --endpoint URL --region R --access-key K`,
+    /// reading the secret key from stdin; or `--role ARN`). Add `--default` to make the URI
+    /// the organization's default bucket. With `FG_CLUSTER`, updates the running coordinator
+    /// live without restarting it.
     Set {
-        org: String,
+        /// Organization name (with `--role`) or store URI prefix (`s3://bucket`, `gs://...`).
+        target: String,
         #[arg(long)]
-        role: String,
+        org: Option<String>,
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[arg(long)]
+        region: Option<String>,
+        #[arg(long)]
+        access_key: Option<String>,
+        #[arg(long)]
+        secret_key_stdin: bool,
+        #[arg(long)]
+        allow_http: bool,
+        #[arg(long)]
+        default: bool,
     },
-    /// Stop using organization ORG's client-owned store: its projects go back to the
-    /// cluster's store. Their data stays in the bucket.
-    Unset { org: String },
+    /// List registered stores (never prints secret keys). With `FG_CLUSTER`, queries the
+    /// coordinator live.
+    Ls {
+        #[arg(long)]
+        org: Option<String>,
+    },
+    /// Remove an organization's client-owned store (`fg store unset ORG`) or a URI prefix
+    /// (`fg store unset s3://bucket [--org ORG]`). Their data stays in the bucket.
+    Unset {
+        target: String,
+        #[arg(long)]
+        org: Option<String>,
+    },
 }
 
 // ---- helpers ----
@@ -522,11 +548,38 @@ async fn run(args: Vec<OsString>) -> Result<()> {
         } => cmd_token_revoke(id)?,
         Command::Share { table, to, revoke } => cmd_share(table, to, revoke).await?,
         Command::Store {
-            action: StoreAction::Set { org, role },
-        } => cmd_store_set(org, role)?,
+            action:
+                StoreAction::Set {
+                    target,
+                    org,
+                    role,
+                    endpoint,
+                    region,
+                    access_key,
+                    secret_key_stdin,
+                    allow_http,
+                    default,
+                },
+        } => {
+            cmd_store_set(
+                target,
+                org,
+                role,
+                endpoint,
+                region,
+                access_key,
+                secret_key_stdin,
+                allow_http,
+                default,
+            )
+            .await?
+        }
         Command::Store {
-            action: StoreAction::Unset { org },
-        } => cmd_store_unset(org)?,
+            action: StoreAction::Ls { org },
+        } => cmd_store_ls(org).await?,
+        Command::Store {
+            action: StoreAction::Unset { target, org },
+        } => cmd_store_unset(target, org).await?,
         Command::Update { version } => cmd_update(version).await?,
     }
     Ok(())
@@ -1084,15 +1137,98 @@ fn cmd_token_revoke(id: String) -> Result<()> {
     Ok(fg_store::auth::registry::Registry::at(&state_dir()).revoke_token(&id)?)
 }
 
-/// `fg store set ORG --role R`.
-fn cmd_store_set(org: String, role: String) -> Result<()> {
-    Ok(fg_store::auth::registry::Registry::at(&state_dir()).set_store_role(&org, &role)?)
+/// `fg store set TARGET [...]`.
+#[allow(clippy::too_many_arguments)]
+async fn cmd_store_set(
+    target: String,
+    org: Option<String>,
+    role: Option<String>,
+    endpoint: Option<String>,
+    region: Option<String>,
+    access_key: Option<String>,
+    secret_key_stdin: bool,
+    allow_http: bool,
+    default: bool,
+) -> Result<()> {
+    // Legacy org-only syntax: `fg store set ORG --role ARN`.
+    if !target.contains("://") {
+        let role = role.ok_or_else(|| {
+            anyhow::anyhow!("fg store set {target} needs --role ARN (or pass a URI like s3://bucket)")
+        })?;
+        return Ok(fg_store::auth::registry::Registry::at(&state_dir())
+            .set_store_role(&target, &role)?);
+    }
+    let read_secret = secret_key_stdin || access_key.is_some();
+    let secret_access_key = if read_secret && role.is_none() {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        let trimmed = line.trim_end_matches(['\n', '\r']).to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
+    } else {
+        None
+    };
+    let input = fg_store::auth::stores::StoreInput {
+        role,
+        endpoint,
+        region,
+        access_key_id: access_key,
+        secret_access_key,
+        allow_http,
+        is_default: default,
+    };
+    if let Ok(address) = std::env::var("FG_CLUSTER") {
+        let _: Value = coordinator(&address, "client", String::new())
+            .await?
+            .call(
+                "store_set",
+                &json!({
+                    "org": org,
+                    "uri": target,
+                    "input": input,
+                }),
+            )
+            .await?;
+        return Ok(());
+    }
+    let org = org.unwrap_or_else(|| fg_store::auth::registry::LOCAL_ORG.to_string());
+    fg_store::auth::stores::StoreRegistry::at(&state_dir()).set(&org, &target, input)?;
+    Ok(())
 }
 
-/// `fg store unset ORG`.
-fn cmd_store_unset(org: String) -> Result<()> {
+/// `fg store ls [--org ORG]`.
+async fn cmd_store_ls(org: Option<String>) -> Result<()> {
+    let entries: Vec<fg_store::auth::stores::StoreSummary> =
+        if let Ok(address) = std::env::var("FG_CLUSTER") {
+            let v: Value = coordinator(&address, "client", String::new())
+                .await?
+                .call("store_list", &json!({"org": org}))
+                .await?;
+            serde_json::from_value(v)?
+        } else {
+            fg_store::auth::stores::StoreRegistry::at(&state_dir()).list(org.as_deref())?
+        };
+    println!("{}", serde_json::to_string_pretty(&entries)?);
+    Ok(())
+}
+
+/// `fg store unset TARGET [--org ORG]`.
+async fn cmd_store_unset(target: String, org: Option<String>) -> Result<()> {
+    if !target.contains("://") {
+        let projects = fg_coordinator::known_stores(&state_dir())?;
+        return Ok(fg_store::auth::registry::Registry::at(&state_dir())
+            .unset_store(&target, &projects)?);
+    }
+    if let Ok(address) = std::env::var("FG_CLUSTER") {
+        let _: Value = coordinator(&address, "client", String::new())
+            .await?
+            .call("store_unset", &json!({"org": org, "uri": target}))
+            .await?;
+        return Ok(());
+    }
+    let org = org.unwrap_or_else(|| fg_store::auth::registry::LOCAL_ORG.to_string());
     let projects = fg_coordinator::known_stores(&state_dir())?;
-    Ok(fg_store::auth::registry::Registry::at(&state_dir()).unset_store(&org, &projects)?)
+    fg_store::auth::stores::StoreRegistry::at(&state_dir()).unset(&org, &target, &projects)?;
+    Ok(())
 }
 
 /// `fg share P.T --to O [--revoke]`.

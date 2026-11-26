@@ -865,3 +865,202 @@ def test_project_rm_removes_a_project_of_the_cluster(cluster, monkeypatch):
     typo = subprocess.run([str(FG), "project", "rm", "never"], env=env, capture_output=True, text=True)
     assert typo.returncode != 0 and "no project" in typo.stderr, typo.stderr
     assert rows(q, "SELECT name FROM fg.projects WHERE name = 'never'") == []
+
+
+def test_class_op_init_secrets_are_granted_to_workers(cluster, monkeypatch, tmp_path):
+    """Secrets passed via `fg.op(Cls, init={'k': fg.secret('NAME')})` are sealed onto the lease."""
+    monkeypatch.delenv("INIT_ONLY_SECRET", raising=False)
+    cluster.node("n", ["cpu"])
+    env = {
+        **cluster.base,
+        "FG_CLUSTER": cluster.address,
+        "FG_CA": cluster.ca,
+        "FG_PROJECT": "initsec",
+    }
+    subprocess.run(
+        [str(FG), "secret", "set", "INIT_ONLY_SECRET"],
+        input="s3cr3t-from-init\n",
+        text=True,
+        env=env,
+        check=True,
+    )
+    src = """
+class Tagged:
+    def __init__(self, key: str):
+        self.key = key
+    def __call__(self, x: int) -> str:
+        return f"{self.key}:{x}"
+"""
+    mod = fresh_module(monkeypatch, write(tmp_path / "lib" / "initsec_ops.py", src).parent, "initsec_ops")
+    p = client(cluster, monkeypatch, "initsec", None)
+    t = p.table("t", [{"id": "a", "x": 7}])
+    t["out"] = fg.op(mod.Tagged, init={"key": fg.secret("INIT_ONLY_SECRET")})(t.x)
+    j = p.run(t.out).wait(60)
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT out FROM t") == [{"out": "s3cr3t-from-init:7"}]
+
+
+def test_live_multi_endpoint_stores_and_org_byo_buckets(tmp_path, monkeypatch):
+    """`fg store set/ls/unset` updates live without coordinator restart across distinct S3 endpoints and orgs."""
+    moto_server = pytest.importorskip("moto.server")
+    import boto3
+
+    s1 = moto_server.ThreadedMotoServer(port=0)
+    s2 = moto_server.ThreadedMotoServer(port=0)
+    s1.start()
+    s2.start()
+    try:
+        ep1 = f"http://{s1.get_host_and_port()[0]}:{s1.get_host_and_port()[1]}"
+        ep2 = f"http://{s2.get_host_and_port()[0]}:{s2.get_host_and_port()[1]}"
+        c1 = boto3.client(
+            "s3",
+            endpoint_url=ep1,
+            aws_access_key_id="k1",
+            aws_secret_access_key="s1",
+            region_name="us-east-1",
+        )
+        c2 = boto3.client(
+            "s3",
+            endpoint_url=ep2,
+            aws_access_key_id="k2",
+            aws_secret_access_key="s2",
+            region_name="us-west-2",
+        )
+        c1.create_bucket(Bucket="bucket-one")
+        c2.create_bucket(
+            Bucket="bucket-two",
+            CreateBucketConfiguration={"LocationConstraint": "us-west-2"},
+        )
+        c2.create_bucket(
+            Bucket="acme-bucket",
+            CreateBucketConfiguration={"LocationConstraint": "us-west-2"},
+        )
+
+        cluster = Cluster(tmp_path / "cluster")
+        try:
+            owner_tok = token(cluster, "--owner")
+            acme_tok = token(cluster, "--org", "acme")
+            # Operator node with NO AWS credentials in its environment at all.
+            pol = write(tmp_path / "pol.json", '{"ops": {}}\n')
+            node_tok = token(cluster, "--node", "--hosts", "cpu", "--policy", str(pol))
+            cluster.node(
+                "n",
+                ["cpu"],
+                ["--policy", str(pol)],
+                FG_TOKEN=node_tok,
+                AWS_ACCESS_KEY_ID="",
+                AWS_SECRET_ACCESS_KEY="",
+                AWS_ENDPOINT_URL="",
+                AWS_REGION="",
+            )
+
+            def fg_cli(tok, *args, stdin_text=None):
+                env = {
+                    **cluster.base,
+                    "FG_CLUSTER": cluster.address,
+                    "FG_CA": cluster.ca,
+                    "FG_TOKEN": tok,
+                }
+                return subprocess.run(
+                    [str(FG), *args],
+                    input=stdin_text,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+
+            # Register TWO distinct S3 endpoints live (no coordinator restart) for org `local`.
+            r = fg_cli(
+                owner_tok,
+                "store",
+                "set",
+                "s3://bucket-one",
+                "--org",
+                "local",
+                "--endpoint",
+                ep1,
+                "--region",
+                "us-east-1",
+                "--access-key",
+                "k1",
+                stdin_text="s1\n",
+            )
+            assert r.returncode == 0, r.stderr
+            r = fg_cli(
+                owner_tok,
+                "store",
+                "set",
+                "s3://bucket-two",
+                "--org",
+                "local",
+                "--endpoint",
+                ep2,
+                "--region",
+                "us-west-2",
+                "--access-key",
+                "k2",
+                stdin_text="s2\n",
+            )
+            assert r.returncode == 0, r.stderr
+
+            # Client org `acme` registers its own BYO default bucket live with its own org token.
+            r = fg_cli(
+                acme_tok,
+                "store",
+                "set",
+                "s3://acme-bucket",
+                "--default",
+                "--endpoint",
+                ep2,
+                "--region",
+                "us-west-2",
+                "--access-key",
+                "k2",
+                stdin_text="s2\n",
+            )
+            assert r.returncode == 0, r.stderr
+
+            # Org isolation: `acme` cannot touch or list `local`'s stores.
+            denied = fg_cli(
+                acme_tok,
+                "store",
+                "set",
+                "s3://hijack",
+                "--org",
+                "local",
+                "--endpoint",
+                ep2,
+                "--access-key",
+                "k2",
+                stdin_text="s2\n",
+            )
+            assert denied.returncode != 0, denied.stdout
+            listed = json.loads(fg_cli(acme_tok, "store", "ls").stdout)
+            assert [e["uri"] for e in listed] == ["s3://acme-bucket"]
+            assert all("secret" not in json.dumps(e).lower() for e in listed)
+
+            # One project uses tables across BOTH distinct S3 endpoints simultaneously.
+            p = client(cluster, monkeypatch, "local.multi", owner_tok)
+            p.table("a", [{"id": "1", "x": 10}], store="s3://bucket-one/multi")
+            p.table("b", [{"id": "1", "y": 20}], store="s3://bucket-two/multi")
+            v = p.view("joined", "SELECT a._id, a.x + b.y AS total FROM a JOIN b ON a._id = b._id")
+            j = p.run(v).wait(60)
+            assert j.status == "succeeded", j._error
+            assert rows(p, "SELECT _id, total FROM joined") == [{"_id": "1", "total": 30}]
+            assert c1.list_objects_v2(Bucket="bucket-one").get("Contents"), "expected data in bucket-one"
+            assert c2.list_objects_v2(Bucket="bucket-two").get("Contents"), "expected data in bucket-two"
+
+            # Client org `acme` opens a project and automatically lands in its BYO bucket.
+            pa = client(cluster, monkeypatch, "app", acme_tok)
+            pa.table("items", [{"id": "x", "v": 42}])
+            assert rows(pa, "SELECT v FROM items") == [{"v": 42}]
+            acme_objs = [o["Key"] for o in c2.list_objects_v2(Bucket="acme-bucket").get("Contents", [])]
+            assert any(k.startswith("app/") for k in acme_objs), acme_objs
+
+            # `store unset` removes a non-default store live.
+            assert fg_cli(owner_tok, "store", "unset", "s3://bucket-two", "--org", "local").returncode == 0
+        finally:
+            cluster.close()
+    finally:
+        s1.stop()
+        s2.stop()

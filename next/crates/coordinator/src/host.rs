@@ -64,6 +64,7 @@ pub struct ProjectHost {
     gc_lock: tokio::sync::Mutex<()>,
     fleet: OnceLock<Arc<dyn Fleet>>, // plan gap: `Server` sets its fleet by `serve_fleet`
     creds: Option<Credentials>,
+    resolver: Option<Arc<dyn fg_store::credentials::StoreResolver>>,
     defs: RwLock<Arc<Definitions>>, // new: needed by nodes.rs (5.62)
     recovered_running: RwLock<BTreeSet<String>>,
     queued: RwLock<BTreeSet<String>>,
@@ -295,7 +296,7 @@ impl ProjectHost {
         creds: Option<Credentials>,
         budget: fg_core::Budget,
     ) -> Result<Arc<Self>> {
-        Self::open_with(project, store_uri, cache_dir, catalog, creds, budget, true).await
+        Self::open_with(project, store_uri, cache_dir, catalog, creds, None, budget, true).await
     }
 
     pub(crate) async fn open_cluster(
@@ -304,17 +305,20 @@ impl ProjectHost {
         cache_dir: &Path,
         catalog: Arc<Catalog>,
         creds: Option<Credentials>,
+        resolver: Option<Arc<dyn fg_store::credentials::StoreResolver>>,
         budget: fg_core::Budget,
     ) -> Result<Arc<Self>> {
-        Self::open_with(project, store_uri, cache_dir, catalog, creds, budget, false).await
+        Self::open_with(project, store_uri, cache_dir, catalog, creds, resolver, budget, false).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn open_with(
         project: &str,
         store_uri: &str,
         cache_dir: &Path,
         catalog: Arc<Catalog>,
         creds: Option<Credentials>,
+        resolver: Option<Arc<dyn fg_store::credentials::StoreResolver>>,
         budget: fg_core::Budget,
         test_mode: bool,
     ) -> Result<Arc<Self>> {
@@ -326,6 +330,9 @@ impl ProjectHost {
             store.check_not_claimed().await?
         }
         let tables = Arc::new(Tables::new(store.clone()));
+        if let Some(r) = &resolver {
+            tables.set_resolver(r.clone());
+        }
         tables
             .load_placement_with(&catalog, project, creds.as_ref())
             .await?;
@@ -417,6 +424,7 @@ impl ProjectHost {
             test_mode,
             catalog_url,
             creds,
+            resolver,
         });
         let since = host.catalog.last_versions(project).await?; // 6.33 over every table
         let mut names: BTreeSet<String> = host
@@ -551,6 +559,23 @@ impl ProjectHost {
             Some(c) => Ok(Some(c.options().await?)),
             None => Ok(None),
         }
+    }
+
+    pub(crate) async fn credentials_for(&self, uri: &str) -> Result<Option<Credentials>> {
+        match &self.resolver {
+            Some(r) => r.credentials_for(uri).await,
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) async fn store_options_for(&self, uri: &str) -> Result<Option<BTreeMap<String, String>>> {
+        if let Some(c) = self.credentials_for(uri).await? {
+            return Ok(Some(c.options().await?));
+        }
+        if uri.trim_end_matches('/') == self.store.root.trim_end_matches('/') {
+            return self.store_options().await;
+        }
+        Ok(None)
     }
     // new (nodes.rs).
     pub fn definitions(&self) -> Arc<Definitions> {
@@ -841,7 +866,11 @@ impl ProjectHost {
     // plan gap: `Tables` has no `attach`: the root is opened here; None for the project's own store.
     async fn attach(&self, uri: Option<&str>) -> Result<Option<(Arc<Store>, String)>> {
         let Some(uri) = uri else { return Ok(None) };
-        let s = Store::open(uri, None, self.store.cache.clone()).await?;
+        let creds = self.credentials_for(uri).await?;
+        let s = Store::open(uri, creds.as_ref(), self.store.cache.clone()).await?;
+        if s.local.is_none() {
+            s.write_contract().await?;
+        }
         let id = s.store_id().await?;
         if let Some((_, k)) = self
             .catalog

@@ -195,6 +195,13 @@ class Op:
             raise ValueError(f"op {self.name!r}: concurrency= is for async def functions")
         self._init = dict(init or {})
         self._init_values = {k: v for k, v in self._init.items() if isinstance(v, Value)}
+        self._init_secrets = sorted(
+            {
+                v.__fg_secret__
+                for v in self._init.values()
+                if getattr(v, "__fg_secret__", None) is not None
+            }
+        )
         for k, v in self._init_values.items():
             if not isinstance(v._node, CallNode):
                 raise TypeError(f"op {self.name!r}: init {k!r} must be the result of a call")
@@ -341,6 +348,7 @@ class Op:
                 else []
             ),
             "init_values": [{"param": k, "node": v._node.id} for k, v in self._init_values.items()],
+            "init_secrets": self._init_secrets,
             "yield_schema": self._yield_schema,
             "options": {
                 "batch": self._batch._spec() if self._batch else None,

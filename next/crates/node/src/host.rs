@@ -68,6 +68,7 @@ pub struct NodeHost {
     pub(crate) jobs: Arc<Jobs>,
     pub(crate) graphs: Mutex<HashMap<Key, Arc<GraphSpec>>>,
     pub(crate) stores: tokio::sync::Mutex<BTreeMap<String, Value>>,
+    pub(crate) store_creds: Arc<Mutex<BTreeMap<String, BTreeMap<String, String>>>>,
     pub(crate) cache: Arc<fg_store::BlockCache>,
     pub(crate) memory: fg_core::Budget,
     pub(crate) lance: Arc<LanceWriters>,
@@ -918,16 +919,17 @@ fn set_lance_env(run_dir: &Path) -> usize {
     k
 }
 
-/// Credentials of a client-owned store: the lease's first, then `store_credentials`.
+/// Credentials of a client-owned or per-URI store: initial options first, then `store_credentials`.
 struct LeasedCredentials {
     link: Arc<NodeLink>,
     project: String,
+    uri: Option<String>,
     first: Mutex<Option<fg_store::credentials::StoreOptions>>,
 }
 
 impl std::fmt::Debug for LeasedCredentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "LeasedCredentials({})", self.project)
+        write!(f, "LeasedCredentials({}, {:?})", self.project, self.uri)
     }
 }
 
@@ -937,11 +939,66 @@ impl fg_store::credentials::CredentialSource for LeasedCredentials {
             if let Some(o) = self.first.lock().take() {
                 return Ok(o);
             }
-            let (v, _) = self
-                .link
-                .call("store_credentials", json!({"project": self.project}), None)
-                .await?;
+            let args = match &self.uri {
+                Some(u) => json!({"project": self.project, "uri": u}),
+                None => json!({"project": self.project}),
+            };
+            let (v, _) = self.link.call("store_credentials", args, None).await?;
             serde_json::from_value(v).map_err(Error::protocol)
+        }
+        .boxed()
+    }
+}
+
+/// Resolves per-URI credentials on a node from cached lease/probe credentials or coordinator RPC.
+struct NodeStoreResolver {
+    link: Arc<NodeLink>,
+    project: String,
+    cached: Arc<Mutex<BTreeMap<String, BTreeMap<String, String>>>>,
+}
+
+impl std::fmt::Debug for NodeStoreResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "NodeStoreResolver({})", self.project)
+    }
+}
+
+impl fg_store::credentials::StoreResolver for NodeStoreResolver {
+    fn credentials_for(
+        &self,
+        uri: &str,
+    ) -> BoxFuture<'_, Result<Option<fg_store::Credentials>>> {
+        let uri = uri.to_string();
+        async move {
+            let trimmed = uri.trim_end_matches('/').to_string();
+            let hit = self.cached.lock().get(&trimmed).cloned();
+            let opts = match hit {
+                Some(o) => Some(o),
+                None => {
+                    let (v, _) = self
+                        .link
+                        .call(
+                            "store_credentials",
+                            json!({"project": self.project, "uri": trimmed}),
+                            None,
+                        )
+                        .await?;
+                    let parsed: Option<BTreeMap<String, String>> =
+                        serde_json::from_value(v).map_err(Error::protocol)?;
+                    if let Some(ref o) = parsed {
+                        self.cached.lock().insert(trimmed.clone(), o.clone());
+                    }
+                    parsed
+                }
+            };
+            Ok(opts.map(|first| {
+                fg_store::Credentials::new(Arc::new(LeasedCredentials {
+                    link: self.link.clone(),
+                    project: self.project.clone(),
+                    uri: Some(trimmed),
+                    first: Mutex::new(Some(first)),
+                }))
+            }))
         }
         .boxed()
     }
@@ -1068,6 +1125,7 @@ impl NodeHost {
             jobs: Arc::default(),
             graphs: Mutex::default(),
             stores: Default::default(),
+            store_creds: Arc::new(Mutex::new(BTreeMap::new())),
             lance: LanceWriters::new(memory.clone(), k),
             memory,
             pushes: Default::default(),
@@ -1328,6 +1386,8 @@ impl NodeHost {
                         "probe_stores" => Ok(me
                             .probe_stores(
                                 serde_json::from_value(args["uris"].clone()).unwrap_or_default(),
+                                serde_json::from_value(args["credentials"].clone())
+                                    .unwrap_or_default(),
                             )
                             .await),
                         "worker_jobs" => Ok(json!(me.worker_jobs(project, worker))),
@@ -1396,6 +1456,12 @@ impl NodeHost {
                 return;
             }
         };
+        if !lease.store_credentials.is_empty() {
+            let mut cache = self.store_creds.lock();
+            for (u, opts) in &lease.store_credentials {
+                cache.insert(u.trim_end_matches('/').to_string(), opts.clone());
+            }
+        }
         if !lease.plan.stores.is_empty() {
             let locs: Vec<(String, String)> = lease
                 .plan
@@ -1748,6 +1814,7 @@ impl NodeHost {
             fg_store::Credentials::new(Arc::new(LeasedCredentials {
                 link,
                 project,
+                uri: None,
                 first,
             }))
         });
@@ -1758,6 +1825,11 @@ impl NodeHost {
         let store = Arc::new(fg_store::Store::open(store, creds.as_ref(), cache.clone()).await?);
         store.lance.name_versions(store.cache.clone());
         let tables = Arc::new(fg_store::Tables::new(store.clone()));
+        tables.set_resolver(Arc::new(NodeStoreResolver {
+            link: self.link.clone(),
+            project: name.to_string(),
+            cached: self.store_creds.clone(),
+        }));
         let peer: Arc<dyn fg_store::blobs::BlobPeer> = Arc::new(crate::peers::PeerBlobs {
             node: Arc::downgrade(self),
             job: String::new(),
@@ -1914,7 +1986,17 @@ impl NodeHost {
         });
     }
 
-    async fn probe_stores(&self, uris: Vec<String>) -> Value {
+    async fn probe_stores(
+        &self,
+        uris: Vec<String>,
+        credentials: BTreeMap<String, BTreeMap<String, String>>,
+    ) -> Value {
+        if !credentials.is_empty() {
+            let mut cache = self.store_creds.lock();
+            for (u, opts) in credentials {
+                cache.insert(u.trim_end_matches('/').to_string(), opts);
+            }
+        }
         let mut out = serde_json::Map::new();
         for u in uris {
             let seen = self.see_store(&u).await;
@@ -1932,8 +2014,14 @@ impl NodeHost {
         if local && !Path::new(uri.trim_start_matches("file://")).exists() {
             return json!({"unseen": format!("{uri} does not exist on this machine")});
         }
+        let creds = self
+            .store_creds
+            .lock()
+            .get(uri.trim_end_matches('/'))
+            .cloned()
+            .map(|opts| fg_store::Credentials::new(Arc::new(fg_store::credentials::Fixed(opts))));
         match async {
-            fg_store::Store::open(uri, None, self.cache.clone())
+            fg_store::Store::open(uri, creds.as_ref(), self.cache.clone())
                 .await?
                 .store_id()
                 .await

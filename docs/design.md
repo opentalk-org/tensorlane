@@ -147,7 +147,7 @@ The complete surface, with exact signatures, is [api/fieldgraph.pyi](api/fieldgr
 | `Job` | `id`, `status`, `wait`, `cancel`, `progress`, `logs`, `pin` |
 | `Result` | iterate Arrow batches, `to_arrow`, `to_pandas`, `to_pylist` |
 | SQL | `FOR VERSION AS OF`; system tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers` (with each process's `status` and `reason`), `fg.recipes`, `fg.versions` (every version of each table with the job that committed it), `fg.tables` (each table and view with its doc, columns, types, ops, rows, bytes, project, organization and shares), `fg.edges` (each input of each table and value of a job's graph, with each op's live `rows_in`, `queued`, the rows its stage read from storage (`read`) and the seconds its stage waited), `fg.projects`, `fg.nodes` (node runtimes and the leases they hold); per-row `_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor`, `_source`; external Iceberg/Delta/Parquet snapshots; `project.table` of the organization and shared `org.project.table` |
-| CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`, `--memory`), `fg worker start` / `stop`, `fg secret set` / `rm`, `fg project rm`, `fg sql`, `fg gc [TARGET]`, `fg graph`, `fg wait`, `fg ui` (`--listen`), `fg token create` (`--org`, `--node`, `--owner`) / `revoke`, `fg store set` / `unset`, `fg share` (`--to`, `--revoke`), `fg update` |
+| CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`, `--memory`), `fg worker start` / `stop`, `fg secret set` / `rm`, `fg project rm`, `fg sql`, `fg gc [TARGET]`, `fg graph`, `fg wait`, `fg ui` (`--listen`), `fg token create` (`--org`, `--node`, `--owner`) / `revoke`, `fg store set` / `ls` / `unset`, `fg share` (`--to`, `--revoke`), `fg update` |
 | Errors | Exception classes `RecipeConflict`, `VersionGone`, `PermissionDenied` |
 
 **Stability rule.**
@@ -1226,7 +1226,11 @@ it.
   of a cluster without tokens, starts without one.
 - **Store credentials.** A project's store is `<org>/<project>` under the operator's store
   (`fg server --store`), or `<project>` under its organization's own bucket (`fg store set
-  ORG` registers a role); short-lived credentials come with each lease.
+  ORG --role ARN`, or `fg store set s3://bucket --default --endpoint ... --access-key ...`
+  with the secret key sealed at rest on the coordinator); per-URI store roots (`store=` on
+  `p.table`/`p.view`) resolve their own endpoint and credentials live from the coordinator's
+  store registry (`fg store set/ls/unset`, no coordinator restart required), shipped to nodes
+  with each lease and probe.
 
 ## 7 Execution
 

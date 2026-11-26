@@ -58,6 +58,7 @@ pub struct Tables {
     heads: Mutex<HashMap<String, Head>>,
     kinds: Mutex<HashMap<String, TableKind>>,
     placed: RwLock<HashMap<String, Placed>>,
+    resolver: RwLock<Option<Arc<dyn crate::credentials::StoreResolver>>>,
     declare_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -138,7 +139,40 @@ impl Tables {
             heads: Mutex::default(),
             kinds: Mutex::default(),
             placed: RwLock::default(),
+            resolver: RwLock::default(),
             declare_locks: Mutex::default(),
+        }
+    }
+
+    pub fn set_resolver(&self, resolver: Arc<dyn crate::credentials::StoreResolver>) {
+        *self.resolver.write() = Some(resolver);
+    }
+
+    /// Drops cached `Placed` handles whose URI matches `prefix` so rotated credentials take effect.
+    pub fn evict_store_prefix(&self, prefix: &str) {
+        let p = prefix.trim_end_matches('/');
+        let matches = |u: &str| {
+            let u = u.trim_end_matches('/');
+            u == p || u.strip_prefix(p).is_some_and(|r| r.starts_with('/'))
+        };
+        let evicted: Vec<String> = {
+            let mut placed = self.placed.write();
+            let keys: Vec<String> = placed
+                .iter()
+                .filter_map(|(k, v)| match v {
+                    Placed::In(s) if matches(&s.root) => Some(k.clone()),
+                    Placed::Lost { uri, .. } if matches(uri) => Some(k.clone()),
+                    _ => None,
+                })
+                .collect();
+            for k in &keys {
+                placed.remove(k);
+            }
+            keys
+        };
+        let mut heads = self.heads.lock();
+        for k in evicted {
+            heads.remove(&k);
         }
     }
 
@@ -500,8 +534,15 @@ impl Tables {
         project: &str,
         creds: Option<&crate::credentials::Credentials>,
     ) -> Result<()> {
-        *self.placed.write() =
-            crate::layout::open_placed(catalog, project, &self.store.cache, creds).await?;
+        let resolver = self.resolver.read().clone();
+        *self.placed.write() = crate::layout::open_placed_with_resolver(
+            catalog,
+            project,
+            &self.store.cache,
+            creds,
+            resolver.as_deref(),
+        )
+        .await?;
         Ok(())
     }
 
@@ -510,6 +551,7 @@ impl Tables {
         if locations.is_empty() {
             return Ok(());
         }
+        let resolver = self.resolver.read().clone();
         let mut by_uri: HashMap<String, Arc<Store>> = HashMap::new();
         for (name, uri) in locations {
             if crate::system::system_table(name).is_some() || uri == &self.store.root {
@@ -525,10 +567,12 @@ impl Tables {
             let store = match by_uri.get(uri) {
                 Some(s) => s.clone(),
                 None => {
-                    let s = Arc::new(
-                        Store::open(uri, self.store.credentials(), self.store.cache.clone())
-                            .await?,
-                    );
+                    let per_uri = match &resolver {
+                        Some(r) => r.credentials_for(uri).await?,
+                        None => None,
+                    };
+                    let creds = per_uri.as_ref().or_else(|| self.store.credentials());
+                    let s = Arc::new(Store::open(uri, creds, self.store.cache.clone()).await?);
                     by_uri.insert(uri.clone(), s.clone());
                     s
                 }

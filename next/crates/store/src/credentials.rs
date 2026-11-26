@@ -34,6 +34,11 @@ pub trait CredentialSource: Send + Sync + std::fmt::Debug {
     fn fetch(&self) -> BoxFuture<'_, Result<StoreOptions>>;
 }
 
+/// Resolves per-URI credentials for store roots (`p.table(..., store=...)` and project roots).
+pub trait StoreResolver: Send + Sync + std::fmt::Debug {
+    fn credentials_for(&self, uri: &str) -> BoxFuture<'_, Result<Option<Credentials>>>;
+}
+
 /// Credentials are fetched again this long before they expire.
 const REFRESH_MARGIN: Duration = Duration::from_secs(300);
 

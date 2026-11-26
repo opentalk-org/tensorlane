@@ -51,6 +51,18 @@ pub async fn assume_role(
     session: &str,
     duration: Duration,
 ) -> Result<StoreCredentials> {
+    assume_role_with(role, session, duration, None, None, false).await
+}
+
+/// Like [`assume_role`], overriding endpoint/region/allow_http when explicitly configured on a store.
+pub async fn assume_role_with(
+    role: &str,
+    session: &str,
+    duration: Duration,
+    endpoint: Option<&str>,
+    region: Option<&str>,
+    allow_http: bool,
+) -> Result<StoreCredentials> {
     let err = |e: &dyn std::fmt::Display| Error::Storage(format!("assuming role {role}: {e}"));
     let conf = aws_config::defaults(aws_config::BehaviorVersion::latest())
         .load()
@@ -63,6 +75,18 @@ pub async fn assume_role(
         .await;
     let creds = provider.provide_credentials().await.map_err(|e| err(&e))?;
     let mut options = location_options();
+    if let Some(e) = endpoint {
+        if e.starts_with("http://") {
+            options.insert("allow_http".into(), "true".into());
+        }
+        options.insert("aws_endpoint".into(), e.to_string());
+    }
+    if let Some(r) = region {
+        options.insert("aws_region".into(), r.to_string());
+    }
+    if allow_http {
+        options.insert("allow_http".into(), "true".into());
+    }
     options.insert("aws_access_key_id".into(), creds.access_key_id().into());
     options.insert(
         "aws_secret_access_key".into(),
