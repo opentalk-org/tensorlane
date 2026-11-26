@@ -34,7 +34,7 @@ def _is_temp_store(store: str | None) -> bool:
     if not store or "://" in store:
         return False
     p = os.path.abspath(os.path.expanduser(store))
-    return any(p.startswith(prefix) for prefix in ("/tmp/fg-", "/tmp/pytest-", "/tmp/tmp"))
+    return any(p.startswith(prefix) for prefix in ("/tmp/fg-", "/tmp/fg_", "/tmp/pytest-", "/tmp/tmp"))
 
 
 def _register_project(name: str, store: str | None, cluster: str | None) -> None:
