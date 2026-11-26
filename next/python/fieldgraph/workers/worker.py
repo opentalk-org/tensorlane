@@ -576,6 +576,7 @@ class _Code:
         self.current = threading.local()
         self.entries: dict[str, dict[str, Any]] = {}
         self.jobs: dict[str, str] = {}
+        self.op_keys: dict[tuple[str, str], str] = {}
         self.pending: dict[str, dict[str, Any]] = {}
         self.paths: set[str] = set()
         self.refused: dict[str, str] = {}
@@ -596,8 +597,14 @@ class _Code:
     def job(self) -> str | None:
         return getattr(self.current, "job", None)
 
+    def op_key(self, op_name: str) -> str | None:
+        job = self.job()
+        return self.op_keys.get((job, op_name)) if job is not None else None
+
     def load(self, assign: dict[str, Any]) -> None:
         job = assign["job"]
+        if assign.get("op") and assign.get("op_key"):
+            self.op_keys[(job, assign["op"])] = assign["op_key"]
         self.pending[job] = assign
         where = json.loads(assign["workdir"]) if assign.get("workdir") else None
         if where is not None:
@@ -811,7 +818,8 @@ class Worker:
         op = node.op
         if not op._is_class:
             return op._fn
-        key = f"{op.name}:{op._op_key}"
+        op_key = self.code.op_key(op.name) or op._op_key
+        key = f"{op.name}:{op_key}"
         with self.lock:
             inst = self.instances.get(key)
             if inst is None:

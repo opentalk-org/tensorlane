@@ -1045,6 +1045,38 @@ def test_env_dir_builds_a_uv_env_once_per_machine(cluster, monkeypatch, module, 
     assert not list(built[0].glob("lib/python*/site-packages/proj*"))
 
 
+def test_class_op_in_custom_env_runs_when_node_cwd_is_outside_project(cluster, monkeypatch, module, counter, tmp_path):
+    """A class op with a custom uv env must use the Assign op_key on the worker instead of
+    recomputing _op_key against the node's cwd (which lacks envs/.../uv.lock)."""
+    cluster.node("h1")
+    proj = tmp_path / "proj"
+    uv_project(proj / "envs" / "six", ["six==1.17.0"])
+    (proj / "pyproject.toml").write_text('[project]\nname = "proj"\nversion = "0"\n')
+    monkeypatch.chdir(proj)
+    m = counted_ops(
+        module,
+        counter.path,
+        extra="""
+        class SixLabel:
+            def __init__(self, prefix: str = "v"):
+                import six
+                self.tag = f"{prefix}:{six.__version__}"
+                note("init", self.tag)
+
+            def __call__(self, x: int) -> str:
+                return f"{self.tag}:{x}"
+        """,
+    )
+    p = cluster.project(monkeypatch)
+    t = p.table("nums", [{"id": str(i), "x": i} for i in range(3)])
+    op = fg.op(m.SixLabel, init={"prefix": "ok"}, name="six_cls")
+    t["label"] = op(t.x)
+    p.worker("sixer", ops=[op], env="envs/six")
+    job = p.run(t.label).wait(300)
+    assert job.status == "succeeded", job._error
+    assert {r["label"] for r in rows(p, "SELECT label FROM nums")} == {"ok:1.17.0:0", "ok:1.17.0:1", "ok:1.17.0:2"}
+
+
 def test_process_workers_get_cgroup_limits(cluster, monkeypatch, module, counter):
     cluster.node("h1")
     m = counted_ops(
