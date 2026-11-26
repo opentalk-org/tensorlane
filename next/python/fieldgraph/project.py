@@ -30,18 +30,9 @@ from fieldgraph.tables import codec
 from fieldgraph.workers import bundle as _bundle
 
 
-def _is_temp_store(store: str | None) -> bool:
-    if not store or "://" in store:
-        return False
-    p = os.path.abspath(os.path.expanduser(store))
-    return any(p.startswith(prefix) for prefix in ("/tmp/fg-", "/tmp/fg_", "/tmp/pytest-", "/tmp/tmp"))
-
-
 def _register_project(name: str, store: str | None, cluster: str | None) -> None:
     """Record opened projects in ~/.fieldgraph/registry.json so metrics-viewer finds them."""
-    if os.environ.get("FG_NO_REGISTRY") == "1" or os.environ.get("PYTEST_CURRENT_TEST"):
-        return
-    if cluster is None and _is_temp_store(store):
+    if os.environ.get("FG_NO_REGISTRY") == "1":
         return
     try:
         reg_dir = pathlib.Path.home() / ".fieldgraph"
