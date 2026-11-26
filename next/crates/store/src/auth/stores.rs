@@ -386,10 +386,10 @@ impl StoreRegistry {
     }
 }
 
-/// Optional local-dev / test-mode fallback (`FG_STORES` pointing to a JSON `stores.json` or
-/// TOML/JSON mapping of `uri -> {endpoint, region, access_key_id, secret_access_key, allow_http}`).
+/// Optional local-dev / test-mode fallback (`FG_STORE_CREDS` pointing to a JSON mapping of
+/// `uri -> {endpoint, region, access_key_id, secret_access_key, allow_http}`).
 pub fn resolve_from_env_file(uri: &str) -> Result<Option<StoreOptions>> {
-    let Ok(path) = std::env::var("FG_STORES") else {
+    let Ok(path) = std::env::var("FG_STORE_CREDS") else {
         return Ok(None);
     };
     if path.is_empty() {
@@ -414,8 +414,9 @@ pub fn resolve_from_env_file(uri: &str) -> Result<Option<StoreOptions>> {
         #[serde(default)]
         allow_http: bool,
     }
-    let map: BTreeMap<String, Entry> = serde_json::from_str(&raw)
-        .map_err(|e| Error::Definition(format!("parsing FG_STORES ({}): {e}", path.display())))?;
+    let map: BTreeMap<String, Entry> = serde_json::from_str(&raw).map_err(|e| {
+        Error::Definition(format!("parsing FG_STORE_CREDS ({}): {e}", path.display()))
+    })?;
     let best = map
         .iter()
         .filter(|(p, _)| prefix_matches(trimmed, p.trim_end_matches('/')))

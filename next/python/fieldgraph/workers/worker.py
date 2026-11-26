@@ -568,6 +568,14 @@ class _NodeEnvUnpickler(pickle.Unpickler):
         return super().find_class(module, name)
 
 
+def _path_under(path: str, roots: tuple[str, ...]) -> bool:
+    try:
+        rp = os.path.realpath(path)
+    except OSError:
+        return False
+    return any(rp == r or rp.startswith(r + os.sep) for r in roots)
+
+
 class _Code:
     """Import paths and call sites of the jobs this worker serves."""
 
@@ -579,7 +587,30 @@ class _Code:
         self.op_keys: dict[tuple[str, str], str] = {}
         self.pending: dict[str, dict[str, Any]] = {}
         self.paths: set[str] = set()
+        self.active_paths: list[str] = []
+        self.bundle_hash: str | None = None
         self.refused: dict[str, str] = {}
+
+    def _evict_modules(self, roots: list[str]) -> None:
+        resolved = tuple(os.path.realpath(r) for r in roots if r)
+        if not resolved:
+            return
+        for name, mod in list(sys.modules.items()):
+            if name == "fieldgraph" or name.startswith("fieldgraph."):
+                continue
+            mod_file = getattr(mod, "__file__", None)
+            if isinstance(mod_file, str) and _path_under(mod_file, resolved):
+                sys.modules.pop(name, None)
+                continue
+            mod_path = getattr(mod, "__path__", None)
+            if mod_path is not None:
+                try:
+                    paths = list(mod_path)
+                except TypeError:
+                    paths = []
+                if any(isinstance(mp, str) and _path_under(mp, resolved) for mp in paths):
+                    sys.modules.pop(name, None)
+        importlib.invalidate_caches()
 
     def use(self, job: str) -> None:
         """Make the call sites of `job` the ones this thread looks up."""
@@ -606,12 +637,13 @@ class _Code:
         if assign.get("op") and assign.get("op_key"):
             self.op_keys[(job, assign["op"])] = assign["op_key"]
         self.pending[job] = assign
+        bundle_hash = assign.get("bundle") or ""
         where = json.loads(assign["workdir"]) if assign.get("workdir") else None
+        paths: list[str] = []
         if where is not None:
             if where["local"]:
                 paths = where["paths"]
             else:
-                bundle_hash = assign["bundle"]
                 dest = _cache_dir() / bundle_hash
                 if not (dest / ".fg-unpacked").exists():
                     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -635,10 +667,29 @@ class _Code:
                     for p in where["paths"]
                     if pathlib.Path(p).is_relative_to(root)
                 ]
+        bundle_changed = (
+            bool(bundle_hash)
+            and self.bundle_hash is not None
+            and bundle_hash != self.bundle_hash
+        )
+        if bundle_changed and (tensors.PROCESS_WORKER or (where is not None and not where["local"])):
+            evict_roots = [*self.active_paths, *paths]
+            if where is not None and not where["local"]:
+                evict_roots.append(str(_cache_dir()))
+            for old_p in self.active_paths:
+                while old_p in sys.path:
+                    sys.path.remove(old_p)
+                self.paths.discard(old_p)
+            self._evict_modules(evict_roots)
+            self.entries.clear()
+        if paths:
             for p in reversed(paths):
                 if p not in self.paths:
                     sys.path.insert(0, p)
                     self.paths.add(p)
+            self.active_paths = list(paths)
+        if bundle_hash:
+            self.bundle_hash = bundle_hash
         entry = assign["entry"]
         if entry and entry not in self.entries:
             with open(self.blobs.path(entry, self.link.fetch), "rb") as f:
@@ -819,7 +870,7 @@ class Worker:
         if not op._is_class:
             return op._fn
         op_key = self.code.op_key(op.name) or op._op_key
-        key = f"{op.name}:{op_key}"
+        key = f"{self.code.bundle_hash or ''}:{op.name}:{op_key}"
         with self.lock:
             inst = self.instances.get(key)
             if inst is None:

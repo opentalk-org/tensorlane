@@ -2784,3 +2784,62 @@ def test_a_node_keeps_its_caches_within_one_disk_budget(cluster, monkeypatch, mo
     t["d"] = fg.op(m.double)(t.x)
     assert p.run(t.d).wait(120).status == "succeeded"
     assert old.exists(), "envs go only when the disk runs low"
+
+
+def test_warm_worker_reloads_edited_modules_on_new_bundle(cluster, monkeypatch, tmp_path):
+    """A warm worker process reused across jobs evicts stale project modules when the bundle changes."""
+    cluster.node("h1")
+    proj = tmp_path / "proj"
+    pkg = proj / "warmpkg"
+    pkg.mkdir(parents=True)
+    (proj / "pyproject.toml").write_text('[project]\nname = "warmpkg"\nversion = "0.0.1"\n')
+    (pkg / "__init__.py").write_text("")
+    logic = pkg / "logic.py"
+    entry = pkg / "opmod.py"
+    logic.write_text('def tag(x: int) -> str:\n    return f"v1:{x}"\n')
+    entry.write_text(
+        "import os\n"
+        "from warmpkg import logic\n"
+        "class Runner:\n"
+        "    def __call__(self, x: int) -> str:\n"
+        '        return f"{os.getpid()}:{logic.tag(x)}"\n'
+    )
+    monkeypatch.syspath_prepend(str(proj))
+    monkeypatch.chdir(proj)
+    import importlib
+
+    try:
+        opmod = importlib.import_module("warmpkg.opmod")
+        p = cluster.project(monkeypatch)
+        t = p.table("nums", [{"id": "0", "x": 1}])
+        op1 = fg.op(opmod.Runner, name="warm_runner")
+        p.worker("io", ops=[op1], count=1)
+        t["out"] = op1(t.x)
+        j1 = p.run(t.out).wait(120)
+        assert j1.status == "succeeded", j1._error
+        r1 = rows(p, "SELECT out FROM nums")[0]["out"]
+        pid1, ver1, val1 = r1.split(":")
+        assert (ver1, val1) == ("v1", "1")
+
+        # Edit helper module on disk and resubmit on the same warm worker process.
+        logic.write_text('def tag(x: int) -> str:\n    return f"v2:{x}"\n')
+        for k in list(sys.modules):
+            if k == "warmpkg" or k.startswith("warmpkg."):
+                sys.modules.pop(k, None)
+        importlib.invalidate_caches()
+        opmod2 = importlib.import_module("warmpkg.opmod")
+        p2 = fg.project(p.name, cluster=cluster.address)
+        t2 = p2.table("nums")
+        op2 = fg.op(opmod2.Runner, name="warm_runner")
+        p2.worker("io", ops=[op2], count=1)
+        t2["out"] = op2(t2.x)
+        j2 = p2.run(t2.out).wait(120)
+        assert j2.status == "succeeded", j2._error
+        r2 = rows(p2, "SELECT out FROM nums")[0]["out"]
+        pid2, ver2, val2 = r2.split(":")
+        assert pid2 == pid1, f"expected warm worker reuse ({pid1} vs {pid2})"
+        assert (ver2, val2) == ("v2", "1")
+    finally:
+        for k in list(sys.modules):
+            if k == "warmpkg" or k.startswith("warmpkg."):
+                sys.modules.pop(k, None)

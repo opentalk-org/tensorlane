@@ -3,7 +3,7 @@
 //! version (memory note `ui-scale`: no O(rows) per refresh). The data node's `sizes`,
 //! `storage`, `sample` requests and `fg ui`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock};
 
 use arrow::array::AsArray;
@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 
 use crate::lance_err;
 use crate::layout::Store;
-use crate::tables::Tables;
 use crate::tables::columns::is_internal;
+use crate::tables::{Placed, Tables};
 
 /// Live rows of a manifest; a fragment whose deletion count is unknown counts its physical rows.
 fn live_rows(m: &lance_table::format::Manifest) -> u64 {
@@ -119,6 +119,9 @@ impl Tables {
         for (n, bytes) in names.iter().zip(on_disk) {
             if let Some(t) = v["tables"].get_mut(n) {
                 t["on_disk"] = json!(bytes);
+                if let Ok(store) = self.store_for(n) {
+                    t["store"] = json!(store.root);
+                }
             }
         }
         let dirs = list_dirs(&self.store, "system").await?;
@@ -153,10 +156,20 @@ impl Tables {
             }
         }
         v["system_tables"] = tables;
-        v["blobs"] = json!(
-            bytes_under(&self.store, "blobs.lance").await?
-                + bytes_under(&self.store, "blobs").await?
-        );
+        v["store"] = json!(self.store.root);
+        let mut unique_stores: BTreeMap<String, Arc<Store>> = BTreeMap::new();
+        unique_stores.insert(self.store.root.clone(), self.store.clone());
+        for p in self.placed.read().values() {
+            if let Placed::In(s) = p {
+                unique_stores.entry(s.root.clone()).or_insert_with(|| s.clone());
+            }
+        }
+        let mut total_blobs = 0u64;
+        for s in unique_stores.values() {
+            total_blobs +=
+                bytes_under(s, "blobs.lance").await? + bytes_under(s, "blobs").await?;
+        }
+        v["blobs"] = json!(total_blobs);
         v["system"] = json!(bytes_under(&self.store, "system").await?);
         Ok(v)
     }
