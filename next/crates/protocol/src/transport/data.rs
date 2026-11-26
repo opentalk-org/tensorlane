@@ -307,6 +307,9 @@ impl PipeSend for Upload {
         Box::pin(async move {
             let mut acked = self.peer.acked(self.pipe);
             let mut failed_rx = self.failed.subscribe();
+            if let Some(msg) = failed_rx.borrow().as_ref() {
+                return Err(Error::transient(None, msg.clone()));
+            }
             let from = *acked.borrow() + 1;
             let env = Env {
                 pipe: self.pipe,
@@ -325,12 +328,24 @@ impl PipeSend for Upload {
             let frame = Frame::with_body(message, body.finish().into_batch());
             if req.end {
                 let res = async {
-                    self.peer
-                        .request_on(frame, Lane::Bulk)
-                        .await?
-                        .next()
-                        .await?;
-                    Ok::<(), Error>(())
+                    let mut replies = self.peer.request_on(frame, Lane::Bulk).await?;
+                    tokio::select! {
+                        biased;
+                        r = replies.next() => {
+                            r?;
+                            Ok::<(), Error>(())
+                        }
+                        res = failed_rx.wait_for(|f| f.is_some()) => {
+                            let msg = res
+                                .ok()
+                                .and_then(|r| r.clone())
+                                .unwrap_or_else(|| "upload failed".into());
+                            Err(Error::transient(None, msg))
+                        }
+                        _ = self.peer.wait_closed() => {
+                            Err(Error::transient(None, "peer closed during upload"))
+                        }
+                    }
                 }
                 .await;
                 if let Err(ref e) = res {

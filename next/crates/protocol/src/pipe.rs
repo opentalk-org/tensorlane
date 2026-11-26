@@ -427,6 +427,14 @@ impl<S: PipeSend> Pipe<S> {
         self.next_or(|| true).await
     }
 
+    /// Next ready result in push order without waiting; None when none is ready.
+    pub fn try_next(&self) -> Option<Result<S::Resp>> {
+        match self.inner.take_front() {
+            Front::Ready(r) => Some(r),
+            Front::Pending | Front::Empty => None,
+        }
+    }
+
     /// As `next`; with nothing pushed, None only once `ended()`, else it waits for a push.
     async fn next_or(&self, ended: impl Fn() -> bool) -> Option<Result<S::Resp>> {
         loop {

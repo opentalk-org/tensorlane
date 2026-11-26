@@ -1100,7 +1100,8 @@ impl NodeHost {
         }
         self.notify.notify_waiters();
         let requests = Arc::new(tokio::sync::Semaphore::new(WORKER_REQUESTS));
-        let mut uploads: HashMap<u64, crate::peers::UploadIn> = HashMap::new();
+        let mut uploads: HashMap<u64, std::result::Result<crate::peers::UploadIn, String>> =
+            HashMap::new();
         loop {
             let frame = tokio::select! {
                 biased;
@@ -1145,56 +1146,88 @@ impl NodeHost {
                         continue;
                     }
                 };
+                let is_end = chunk.end;
                 let up = uploads
                     .entry(env.pipe)
-                    .or_insert_with(|| crate::peers::UploadIn::new(pn.store.cache.dir("spill")));
-                match up.accept(env, chunk, bytes, &pn.blobs).await {
-                    Ok((ack_key, done)) => {
-                        if ack_key > 0 {
-                            let _ = peer
-                                .send_message(Message::Ack {
-                                    pipe: env.pipe,
-                                    key: ack_key,
-                                })
-                                .await;
-                        }
-                        if done {
-                            let u = uploads.remove(&env.pipe).expect("inserted above");
-                            let res = async {
-                                let (hashes, rows) = u.finish_rows(&pn.blobs).await?;
-                                if let Some(rows) = rows {
-                                    pn.blobs.learn(&rows);
-                                    if let Ok(job) = self.request_job(&proc, &Value::Null) {
-                                        let _ = pn.runtime.add_blobs(
-                                            &job.job,
-                                            job.generation_or_0(),
-                                            rows.clone(),
-                                        );
-                                    } else {
-                                        let mut body = fg_protocol::Body::builder();
-                                        let idx = body.push(fg_protocol::ipc_bytes(&rows)?);
-                                        let args = json!({
-                                            "project": pn.link.project(),
-                                            "pack": null,
-                                            "rows": idx
-                                        });
-                                        pn.link
-                                            .node_link()
-                                            .call("blob_rows", args, Some(body.finish()))
-                                            .await?;
-                                    }
-                                }
-                                let hexes: Vec<String> =
-                                    hashes.iter().map(Key::to_hex).collect();
-                                Ok::<_, Error>(json!(hexes))
+                    .or_insert_with(|| Ok(crate::peers::UploadIn::new(pn.store.cache.dir("spill"))));
+                match up {
+                    Ok(u) => match u.accept(seq, env, chunk, bytes, &pn.blobs).await {
+                        Ok((ack_key, end_seq)) => {
+                            if ack_key > 0 {
+                                let _ = peer
+                                    .send_message(Message::Ack {
+                                        pipe: env.pipe,
+                                        key: ack_key,
+                                    })
+                                    .await;
                             }
-                            .await;
-                            let _ = peer.reply(seq, res).await;
+                            if let Some(end_seq) = end_seq {
+                                let Ok(u) = uploads.remove(&env.pipe).expect("inserted above")
+                                else {
+                                    unreachable!("checked Ok above");
+                                };
+                                let res = async {
+                                    let (hashes, rows) = u.finish_rows(&pn.blobs).await?;
+                                    if let Some(rows) = rows {
+                                        pn.blobs.learn(&rows);
+                                        if let Ok(job) = self.request_job(&proc, &Value::Null) {
+                                            let _ = pn.runtime.add_blobs(
+                                                &job.job,
+                                                job.generation_or_0(),
+                                                rows.clone(),
+                                            );
+                                        } else {
+                                            let mut body = fg_protocol::Body::builder();
+                                            let idx = body.push(fg_protocol::ipc_bytes(&rows)?);
+                                            let args = json!({
+                                                "project": pn.link.project(),
+                                                "pack": null,
+                                                "rows": idx
+                                            });
+                                            pn.link
+                                                .node_link()
+                                                .call("blob_rows", args, Some(body.finish()))
+                                                .await?;
+                                        }
+                                    }
+                                    let hexes: Vec<String> =
+                                        hashes.iter().map(Key::to_hex).collect();
+                                    Ok::<_, Error>(json!(hexes))
+                                }
+                                .await;
+                                let _ = peer.reply(end_seq, res).await;
+                            }
                         }
-                    }
-                    Err(e) => {
-                        uploads.remove(&env.pipe);
-                        let _ = peer.reply::<Value>(seq, Err(e)).await;
+                        Err(fail) => {
+                            if fail.ack_key > 0 {
+                                let _ = peer
+                                    .send_message(Message::Ack {
+                                        pipe: env.pipe,
+                                        key: fail.ack_key,
+                                    })
+                                    .await;
+                            }
+                            let msg = fail.error.to_string();
+                            let _ = peer.reply::<Value>(fail.seq, Err(fail.error)).await;
+                            if let Some(end_seq) = fail.end_seq {
+                                if end_seq != fail.seq {
+                                    let _ = peer
+                                        .reply::<Value>(end_seq, Err(Error::Protocol(msg)))
+                                        .await;
+                                }
+                                uploads.remove(&env.pipe);
+                            } else {
+                                *up = Err(msg);
+                            }
+                        }
+                    },
+                    Err(msg) => {
+                        let _ = peer
+                            .reply::<Value>(seq, Err(Error::Protocol(msg.clone())))
+                            .await;
+                        if is_end {
+                            uploads.remove(&env.pipe);
+                        }
                     }
                 }
                 continue;

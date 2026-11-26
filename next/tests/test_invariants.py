@@ -760,6 +760,31 @@ def test_a_client_upload_commits_its_blob_rows_before_the_upload_returns(p, tmp_
     assert pathlib.Path(got).read_bytes() == data
 
 
+def test_multi_chunk_blob_upload_with_small_final_chunk_completes(tmp_path, monkeypatch):
+    """A multi-chunk (>16 MiB) upload whose small final chunk can race an earlier 8 MiB chunk
+    across striped TCP sockets must reply to the final chunk's `seq` and never hang."""
+    c = Cluster(tmp_path / "cluster")
+    c.node("n1")
+    try:
+        for trial in range(10):
+            p = c.project(monkeypatch)
+            rows_in = []
+            for i in range(60):
+                f = tmp_path / f"t{trial}_{i:04d}.bin"
+                f.write_bytes(os.urandom(419_430))
+                rows_in.append({"id": f"r{i}", "audio": f})
+            f_end = tmp_path / f"t{trial}_end.bin"
+            f_end.write_bytes(os.urandom(16_384))
+            rows_in.append({"id": "r_end", "audio": f_end})
+            t = p.table("eval_audio", rows_in)
+            assert rows(p, "SELECT COUNT(*) AS n FROM eval_audio") == [{"n": 61}]
+            got = p.get(t.audio)
+            assert len(got) == 61
+            assert pathlib.Path(got[-1]).read_bytes() == f_end.read_bytes()
+    finally:
+        c.close()
+
+
 # plan gap: no hook fails one manifest PUT, so the read-back of the commit's own inline transaction (6.13a, Lance `src/io/commit.rs:1867-1912`) is not reached; conftest's StoreProxy only delays requests
 def test_commit_verifies_inline_transaction_without_transaction_file(p):
     """Spec 5.33: no transaction file is written (`BlockWrap` answers the PUT of an

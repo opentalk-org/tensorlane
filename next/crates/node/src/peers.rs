@@ -471,36 +471,61 @@ impl NodeHost {
                     let bytes = bytes
                         .and_then(|b| b.get(BodyIdx(0)).ok().map(Bytes::copy_from_slice))
                         .unwrap_or_default();
-                    let up = uploads
+                    let is_end = c.end;
+                    let up: &mut std::result::Result<UploadIn, String> = uploads
                         .entry(env.pipe)
                         .or_insert_with(|| Ok(UploadIn::new(pn.store.cache.dir("spill"))));
-                    let mut ack_key = env.key;
-                    let mut done = c.end;
-                    if let Ok(u) = up {
-                        match u.accept(*env, c, bytes, &pn.blobs).await {
-                            Ok((k, d)) => {
-                                ack_key = k;
-                                done = d;
+                    match up {
+                        Ok(u) => match u.accept(seq, *env, c, bytes, &pn.blobs).await {
+                            Ok((ack_key, end_seq)) => {
+                                if ack_key > 0 {
+                                    let _ = peer
+                                        .send_message(Message::Ack {
+                                            pipe: env.pipe,
+                                            key: ack_key,
+                                        })
+                                        .await;
+                                }
+                                if let Some(end_seq) = end_seq {
+                                    let Ok(u) = uploads.remove(&env.pipe).expect("inserted above")
+                                    else {
+                                        unreachable!("checked Ok above");
+                                    };
+                                    let r = u.end(&pn.blobs, &pn.link).await;
+                                    let _ = peer.reply(end_seq, r.map(|()| Value::Null)).await;
+                                }
                             }
-                            Err(e) => {
-                                *up = Err(e);
+                            Err(fail) => {
+                                if fail.ack_key > 0 {
+                                    let _ = peer
+                                        .send_message(Message::Ack {
+                                            pipe: env.pipe,
+                                            key: fail.ack_key,
+                                        })
+                                        .await;
+                                }
+                                let msg = fail.error.to_string();
+                                let _ = peer.reply::<Value>(fail.seq, Err(fail.error)).await;
+                                if let Some(end_seq) = fail.end_seq {
+                                    if end_seq != fail.seq {
+                                        let _ = peer
+                                            .reply::<Value>(end_seq, Err(Error::Protocol(msg)))
+                                            .await;
+                                    }
+                                    uploads.remove(&env.pipe);
+                                } else {
+                                    *up = Err(msg);
+                                }
+                            }
+                        },
+                        Err(msg) => {
+                            let _ = peer
+                                .reply::<Value>(seq, Err(Error::Protocol(msg.clone())))
+                                .await;
+                            if is_end {
+                                uploads.remove(&env.pipe);
                             }
                         }
-                    }
-                    if ack_key > 0 {
-                        let _ = peer
-                            .send_message(Message::Ack {
-                                pipe: env.pipe,
-                                key: ack_key,
-                            })
-                            .await;
-                    }
-                    if done {
-                        let r = match uploads.remove(&env.pipe).expect("inserted above") {
-                            Ok(u) => u.end(&pn.blobs, &pn.link).await,
-                            Err(e) => Err(e),
-                        };
-                        let _ = peer.reply(seq, r.map(|()| Value::Null)).await;
                     }
                 }
                 Message::Request { method, args, .. } if method == "sql" => {
@@ -1268,8 +1293,18 @@ async fn client_request(
     peer.reply(seq, Ok(v)).await
 }
 
+#[derive(Debug)]
+pub(crate) struct UploadAcceptErr {
+    pub(crate) seq: u64,
+    pub(crate) ack_key: u64,
+    pub(crate) end_seq: Option<u64>,
+    pub(crate) error: Error,
+}
+
 pub(crate) struct UploadIn {
-    recv: PipeRecv<(UploadChunk, Bytes)>,
+    recv: PipeRecv<(u64, u64, UploadChunk, Bytes)>,
+    end_seq: Option<u64>,
+    last_ok_key: u64,
     files: VecDeque<UploadFile>,
     small: Vec<(Key, Bytes)>,
     small_bytes: u64,
@@ -1305,6 +1340,8 @@ impl UploadIn {
     pub(crate) fn new(spill: PathBuf) -> Self {
         UploadIn {
             recv: PipeRecv::new(),
+            end_seq: None,
+            last_ok_key: 0,
             files: VecDeque::new(),
             small: vec![],
             small_bytes: 0,
@@ -1317,20 +1354,36 @@ impl UploadIn {
 
     pub(crate) async fn accept(
         &mut self,
+        seq: u64,
         env: Env,
         chunk: UploadChunk,
         bytes: Bytes,
         blobs: &fg_store::Blobs,
-    ) -> Result<(u64, bool)> {
-        let len = bytes.len() as u64;
-        let released = self.recv.accept(env.key, env.from, (chunk, bytes), len);
-        let mut done = false;
-        for (c, b) in released {
-            self.files.extend(c.files);
-            self.chunk(blobs, b).await?;
-            done |= c.end;
+    ) -> std::result::Result<(u64, Option<u64>), UploadAcceptErr> {
+        if chunk.end && self.end_seq.is_none() {
+            self.end_seq = Some(seq);
         }
-        Ok((self.recv.released(), done))
+        let len = bytes.len() as u64;
+        let released = self
+            .recv
+            .accept(env.key, env.from, (seq, env.key, chunk, bytes), len);
+        let mut end_seq = None;
+        for (c_seq, c_key, c, b) in released {
+            self.files.extend(c.files);
+            if let Err(error) = self.chunk(blobs, b).await {
+                return Err(UploadAcceptErr {
+                    seq: c_seq,
+                    ack_key: self.last_ok_key,
+                    end_seq: self.end_seq,
+                    error,
+                });
+            }
+            self.last_ok_key = c_key;
+            if c.end {
+                end_seq = Some(c_seq);
+            }
+        }
+        Ok((self.recv.released(), end_seq))
     }
 
     /// A small file whole in this chunk joins the pack; any other goes to a spill file, then `put_file`.
@@ -1842,5 +1895,134 @@ mod tests {
         std::fs::write(&p, b"0123456789").unwrap();
         assert_eq!(&read_range(&p, 3, Some(4)).await.unwrap()[..], b"3456");
         assert_eq!(&read_range(&p, 8, None).await.unwrap()[..], b"89");
+    }
+
+    #[tokio::test]
+    async fn upload_in_out_of_order_end_chunk_returns_end_chunks_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = fg_store::BlockCache::open(&dir.path().join("cache"), 16 << 20).unwrap();
+        let store = Arc::new(
+            fg_store::Store::open(dir.path().to_str().unwrap(), None, cache)
+                .await
+                .unwrap(),
+        );
+        let blobs = fg_store::Blobs::new(store, None);
+        let mut up = UploadIn::new(dir.path().join("spill"));
+        let part1 = Bytes::from_static(b"hello ");
+        let part2 = Bytes::from_static(b"world!");
+        let full = [part1.as_ref(), part2.as_ref()].concat();
+        let hash = Key::of(&full);
+        // Chunk 2 (end=true, seq=200) arrives before chunk 1 (end=false, seq=100).
+        let (ack2, end2) = up
+            .accept(
+                200,
+                Env {
+                    pipe: 7,
+                    key: 2,
+                    from: 1,
+                },
+                UploadChunk {
+                    upload: 1,
+                    offset: part1.len() as u64,
+                    bytes: part2.clone(),
+                    end: true,
+                    files: vec![],
+                },
+                part2,
+                &blobs,
+            )
+            .await
+            .unwrap();
+        assert_eq!((ack2, end2), (0, None));
+        let (ack1, end1) = up
+            .accept(
+                100,
+                Env {
+                    pipe: 7,
+                    key: 1,
+                    from: 1,
+                },
+                UploadChunk {
+                    upload: 1,
+                    offset: 0,
+                    bytes: part1.clone(),
+                    end: false,
+                    files: vec![UploadFile {
+                        hash: Some(hash),
+                        len: full.len() as u64,
+                    }],
+                },
+                part1,
+                &blobs,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ack1, 2);
+        assert_eq!(end1, Some(200), "must reply to the end chunk's seq, not the arriving chunk's");
+        let (hashes, rows) = up.finish_rows(&blobs).await.unwrap();
+        assert_eq!(hashes, vec![hash]);
+        assert!(rows.is_some());
+    }
+
+    #[tokio::test]
+    async fn upload_in_error_after_out_of_order_end_reports_both_seqs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = fg_store::BlockCache::open(&dir.path().join("cache"), 16 << 20).unwrap();
+        let store = Arc::new(
+            fg_store::Store::open(dir.path().to_str().unwrap(), None, cache)
+                .await
+                .unwrap(),
+        );
+        let blobs = fg_store::Blobs::new(store, None);
+        let mut up = UploadIn::new(dir.path().join("spill"));
+        let part2 = Bytes::from_static(b"tail");
+        let (ack2, end2) = up
+            .accept(
+                200,
+                Env {
+                    pipe: 9,
+                    key: 2,
+                    from: 1,
+                },
+                UploadChunk {
+                    upload: 1,
+                    offset: 4,
+                    bytes: part2.clone(),
+                    end: true,
+                    files: vec![],
+                },
+                part2,
+                &blobs,
+            )
+            .await
+            .unwrap();
+        assert_eq!((ack2, end2), (0, None));
+        let part1 = Bytes::from_static(b"head");
+        let err = up
+            .accept(
+                100,
+                Env {
+                    pipe: 9,
+                    key: 1,
+                    from: 1,
+                },
+                UploadChunk {
+                    upload: 1,
+                    offset: 0,
+                    bytes: part1.clone(),
+                    end: false,
+                    files: vec![UploadFile {
+                        hash: Some(Key::of(b"wrong")),
+                        len: 4,
+                    }],
+                },
+                part1,
+                &blobs,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.seq, 100);
+        assert_eq!(err.end_seq, Some(200));
+        assert!(err.error.to_string().contains("changed while it was sent"));
     }
 }

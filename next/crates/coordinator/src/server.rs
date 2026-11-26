@@ -1477,18 +1477,30 @@ impl Server {
     }
 
     async fn on_upload(&self, cx: &ConnCtx, seq: u64, env: Env, chunk: UploadChunk) {
-        // changed: + seq, chunk; only the end chunk is answered
         let len = chunk.bytes.len() as u64;
-        let ready = cx
-            .uploads
-            .lock()
-            .unwrap()
-            .entry(env.pipe)
-            .or_default()
-            .accept(env.key, env.from, (seq, chunk), len);
+        let (ready, ack_key) = {
+            let mut uploads = cx.uploads.lock().unwrap();
+            let recv = uploads.entry(env.pipe).or_default();
+            let ready = recv.accept(env.key, env.from, (seq, chunk), len);
+            let ack_key = recv.released();
+            (ready, ack_key)
+        };
         let cid = conn_id(&cx.peer);
         let mut replies: Vec<(u64, Result<Value>)> = Vec::new();
+        let mut finished = false;
+        let mut failed = false;
         for (seq, c) in ready {
+            if failed {
+                if c.end {
+                    replies.push((
+                        seq,
+                        Err(Error::Protocol(format!(
+                            "upload exceeds {MAX_CONN_UPLOAD_BYTES} bytes per connection"
+                        ))),
+                    ));
+                }
+                continue;
+            }
             let over = {
                 let mut uploads = self.uploads.lock().unwrap();
                 let current: usize = uploads
@@ -1506,6 +1518,7 @@ impl Server {
                 }
             };
             if over {
+                failed = true;
                 replies.push((
                     seq,
                     Err(Error::Protocol(format!(
@@ -1513,8 +1526,21 @@ impl Server {
                     ))),
                 ));
             } else if c.end {
+                finished = true;
                 replies.push((seq, Ok(Value::Null)));
             }
+        }
+        if finished || failed {
+            cx.uploads.lock().unwrap().remove(&env.pipe);
+        }
+        if finished && ack_key > 0 {
+            let _ = cx
+                .peer
+                .send_message(Message::Ack {
+                    pipe: env.pipe,
+                    key: ack_key,
+                })
+                .await;
         }
         for (seq, r) in replies {
             drop(cx.peer.reply(seq, r).await)

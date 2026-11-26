@@ -328,6 +328,9 @@ pub(crate) async fn upload(
             files,
         })
         .await?;
+        while let Some(r) = pipe.try_next() {
+            r?;
+        }
     }
     pipe.drain().await.map(|_| ())
 }
@@ -401,6 +404,9 @@ pub(crate) async fn send_files(
                     files: first_files.take().unwrap_or_default(),
                 })
                 .await?;
+                while let Some(r) = pipe.try_next() {
+                    r?;
+                }
                 offset += chunk_len;
             }
         }
