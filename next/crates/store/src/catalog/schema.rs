@@ -29,6 +29,7 @@ pub(crate) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS job_code (project TEXT NOT NULL, job TEXT NOT NULL, code TEXT NOT NULL, PRIMARY KEY (project, job))",
     "CREATE TABLE IF NOT EXISTS drops (project TEXT NOT NULL, name TEXT NOT NULL, dropped BIGINT NOT NULL, PRIMARY KEY (project, name))",
     "CREATE TABLE IF NOT EXISTS disk_cached (project TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (project, name))",
+    "CREATE TABLE IF NOT EXISTS table_docs (project TEXT NOT NULL, name TEXT NOT NULL, doc TEXT NOT NULL, PRIMARY KEY (project, name))",
     "CREATE TABLE IF NOT EXISTS kept (project TEXT NOT NULL, name TEXT NOT NULL, op_key TEXT NOT NULL, keeps TEXT NOT NULL, PRIMARY KEY (project, name, op_key))",
     "CREATE TABLE IF NOT EXISTS sources (project TEXT NOT NULL, tbl TEXT NOT NULL, name TEXT NOT NULL, rank BIGINT NOT NULL, input TEXT, job TEXT, state TEXT NOT NULL, PRIMARY KEY (project, tbl, rank))",
     "CREATE TABLE IF NOT EXISTS coverage (project TEXT NOT NULL, tbl TEXT NOT NULL, consumer TEXT NOT NULL, fragment BIGINT NOT NULL, base TEXT NOT NULL, digest TEXT NOT NULL, version BIGINT NOT NULL, spec TEXT NOT NULL, PRIMARY KEY (project, tbl, consumer, fragment))",

@@ -1181,7 +1181,7 @@ impl Server {
         #[serde(default)]
         struct A {
             store: Option<Value>,
-            job: String,
+            job: Option<String>,
             worker: String,
             upload: Option<u64>,
         }
@@ -1202,7 +1202,7 @@ impl Server {
                 )
                 .await?
             ),
-            "cancel" => json!(self.cancel(project, &a.job).await?),
+            "cancel" => json!(self.cancel(project, a.job.as_deref().unwrap_or("")).await?),
             "data_node" => self.data_node(project, &cx.access).await?,
             "share" => json!(self.share(project, args).await?),
             "stop_worker" => json!(self.stop_worker(project, &a.worker).await?),

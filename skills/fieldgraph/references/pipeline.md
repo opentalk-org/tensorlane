@@ -54,7 +54,17 @@ print(job.status)
   without adding a column to a table you must not change, name it as its own table:
   `asr = p.table("asr", fg.op(transcribe)(rec.audio))` holds the rows of `rec` with the
   result as `value`; each row's `_parent` is its `rec` row's `_id`. `p.run(asr)` computes it.
-- Prefer a view (`p.view`, SQL) to an op for filters, joins and aggregates.
+- Prefer a view (`p.view`, SQL) to an op for filters, joins and aggregates. Pass runtime
+  parameters with `params={"k": v}` and `:k` placeholders in `p.view` and `p.sql`. Keep
+  table and view names lowercase (unquoted SQL identifiers are lowercased by DataFusion).
+- Stateful ops are classes with `__init__`, `__call__`, and optional `close()`. Bind
+  init arguments (constants or upstream `Value`s) with `fg.op(Cls, init={"k": v})`.
+- Pass credentials with `fg.secret("NAME")` (set via `fg secret set`): resolved on the
+  worker and never hashed into cache keys.
+- Partition a streaming op per key with `fg.op(f, by="col")`. Store a specific table in
+  another bucket/root with `p.table("t", ..., store="<uri>")`. For a long-lived
+  bidirectional service (e.g. a live evaluator or agent), attach with `p.actor(...)` and
+  collect pipelined calls via `future.result()`.
 - An op that calls a service (a model server, an API) lets connection errors raise:
   Fieldgraph retries them (`retries=`, `timeout=`) and keeps them out of the cache.
   Return a value only for an input the op has really judged.

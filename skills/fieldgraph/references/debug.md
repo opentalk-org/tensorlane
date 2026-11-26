@@ -52,7 +52,11 @@ print(p.job("<job>").progress().to_pylist())
 - Results that are wrong but were returned (an op caught an error and returned it) are
   cached. Make the op raise, then rerun with `p.run(target, refresh=[op])` to compute
   that op's cells again; `refresh=` ignores the cache for the ops it lists.
-- `timeout=` on `fg.op` bounds each attempt, in seconds.
+- `timeout=` on `fg.op` bounds each attempt, in seconds (`TimeoutError` in `fg.errors`).
+- `p.job("<job>").logs()` streams or returns a job's captured stdout/stderr lines (same
+  records as `fg.logs`); re-attach to any running or finished job with `p.job("<job>")`.
+- `fg.RecipeConflict` is raised at `p.run(...)` if another running job is writing a
+  different recipe to the same column.
 - `fg graph <job>` prints what the job ran as JSON, with its status and per-op counters
   (`ops`); `fg graph` alone shows each op's latest run, `null` for one that never ran.
 - A job that runs but runs slowly: [slow.md](slow.md).

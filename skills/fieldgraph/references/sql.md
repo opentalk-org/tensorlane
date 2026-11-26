@@ -51,8 +51,19 @@ SELECT bundle, git_commit, git_dirty_hash, client_host FROM fg.jobs WHERE id = '
   - `fg secret rm NAME`, `fg project rm P` (refused while a job of P runs).
   - On a cluster, the owner runs `fg token revoke ID` and `fg store unset ORG`.
 - A query without `ORDER BY` returns rows in any order; `ORDER BY _pos` gives table order.
-- `fg graph` prints the current tables, views and ops as JSON boxes and edges, each op's
-  latest run (`null`: never ran); the metrics viewer draws it.
+
+## Viewing the graph
+
+- Use **`metrics-viewer`** (with its Fieldgraph bridge `bridge/fg_bridge.py`) to inspect graphs (`/fg/graph`), tables and blobs (`/fg/tables`), jobs/logs/code (`/fg/jobs`), storage, fleet (`/fg/fleet`), and training metrics (`/fg/metrics`):
+
+```text
+npm run dev:fieldgraph -- --store /path/to/store --project <name> --python /path/to/fg/bin/python
+# or against a cluster:
+npm run dev:fieldgraph -- --cluster fg://host:port --project <name> --python /path/to/fg/bin/python
+```
+
+- **`fg graph [JOB] [--rows 2]`** prints the graph as JSON (`boxes`, `edges`, `groups`, sample rows) — the same data `metrics-viewer` draws. Without `JOB`, it shows every current definition and each op's latest run (`null`: never ran); with `JOB`, it adds `status`, `error`, and per-op `ops` counters (`rows_in`, `done`, `cached`, `failed`).
+- In SQL, `fg.recipes` and `fg.edges` give the current definitions and dependency edges as tables.
 
 On a cluster, SQL also reads the other projects of your organization as `project.table`,
 and a table another organization shared with yours as `org.project.table`. Both are

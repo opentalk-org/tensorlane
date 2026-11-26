@@ -1,6 +1,6 @@
 ---
 name: fieldgraph
-description: Use whenever code imports `fieldgraph`, calls `fg.project(`, or the user mentions Fieldgraph, `fg sql`, `fg ui` or an `fg` store. Answers "what tables/ops/jobs exist", "why did this job fail", "run X on this new file", and editing an op without creating `_v2` copies. Gives the SQL that lists only current definitions (`fg.tables`, `fg.ops WHERE current`) and the 5-line script that runs a stored column on new rows without its code.
+description: Use whenever code imports `fieldgraph`, calls `fg.project(`, or the user mentions Fieldgraph, `fg sql`, `fg graph` or an `fg` store. Answers "what tables/ops/jobs exist", "why did this job fail", "run X on this new file", and editing an op without creating `_v2` copies. Gives the SQL that lists only current definitions (`fg.tables`, `fg.ops WHERE current`) and the 5-line script that runs a stored column on new rows without its code.
 ---
 
 # Fieldgraph
@@ -44,9 +44,10 @@ Orient with one query, act with one script, verify, stop.
    |---|---|
    | Run an existing column or pipeline on new rows or files | [new-data.md](references/new-data.md) |
    | Change what an op computes, or make it faster without recomputing | [edit-op.md](references/edit-op.md) |
-   | Build a new pipeline: ops, tables, views, workers | [pipeline.md](references/pipeline.md) |
-   | Train a model: metrics, checkpoints, resume | [training.md](references/training.md) |
+   | Build a new pipeline: ops, tables, views, workers, actors | [pipeline.md](references/pipeline.md) |
+   | Train a model: metrics, checkpoints, resume, DDP, loops | [training.md](references/training.md) |
    | Let people correct outputs (human in the loop) | [review.md](references/review.md) |
+   | View the pipeline graph, tables, jobs, metrics or fleet (`metrics-viewer`, `fg graph`) | [sql.md](references/sql.md) |
    | A job failed or hangs | [debug.md](references/debug.md) |
    | A job is slow, or measuring throughput: the op that limits it and why | [slow.md](references/slow.md) |
    | Ops, versions, jobs, history, code of a job | [sql.md](references/sql.md) |
@@ -80,3 +81,5 @@ Orient with one query, act with one script, verify, stop.
 | `p.drop("job-…"): the job is running; cancel it first` | `p.job("job-…").cancel()`, then drop it. |
 | `is not shared with organization` | Check the `org.project.table` name first: a missing project or table gives the same answer. If it is right, the owning organization runs `fg share P.T --to <your org>` ([sql.md](references/sql.md)). |
 | `need … GB, more than the … GB its memory limit leaves for workers` | Each process reserves `memory=` (default 4GB): give `p.worker(..., memory=...)` its real peak. |
+| `RecipeConflict` | Another running job writes a different recipe to the same column. Wait for it or cancel it before running the new definition. |
+| `store …: no _fieldgraph.json` | A per-table `store=` URI on a cluster must point to an initialized store root (or a local directory in test mode). |

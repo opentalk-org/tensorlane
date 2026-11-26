@@ -543,6 +543,19 @@ impl ProjectHost {
             &coverage_map,
         );
         plan.replay_views = replay_views;
+        let hits = match &work {
+            None => hits,
+            Some(w) => self.skipped_hits(
+                &index,
+                &plan,
+                &heads,
+                &coverage_map,
+                w,
+                &sp.hit_loops,
+                &sp.hit_loop_nodes,
+                &sp.hit_rows,
+            ),
+        };
         Ok((
             Planned {
                 plan,
@@ -1673,7 +1686,13 @@ impl ProjectHost {
                 let same_job = versions
                     .iter()
                     .filter(|vr| vr.version > prev_v && vr.version <= in_head.version)
-                    .all(|vr| vr.jobs.contains(&call.job));
+                    .all(|vr| {
+                        vr.jobs.contains(&call.job)
+                            || matches!(
+                                vr.kind,
+                                VersionKind::Compact | VersionKind::Index | VersionKind::Records
+                            )
+                    });
                 if !same_job {
                     continue;
                 }
@@ -2013,6 +2032,89 @@ impl ProjectHost {
         (out, hits)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn skipped_hits(
+        &self,
+        index: &GraphIndex<'_>,
+        plan: &JobPlan,
+        heads: &BTreeMap<String, Head>,
+        coverage: &BTreeMap<String, Vec<u64>>,
+        work: &Uncovered,
+        hit_loops: &[Key],
+        hit_loop_nodes: &BTreeSet<String>,
+        hit_rows: &BTreeMap<String, u64>,
+    ) -> BTreeMap<String, u64> {
+        let mut hits: BTreeMap<String, u64> = BTreeMap::new();
+        if !hit_loops.is_empty() {
+            *hits.entry("loop".into()).or_default() += hit_loops.len() as u64;
+        }
+        let running: BTreeSet<&str> = work.stages.iter().map(String::as_str).collect();
+        let replay_tables: BTreeSet<&str> = plan
+            .replay_views
+            .iter()
+            .filter_map(|id| index.table_of(id))
+            .collect();
+        for id in &plan.listed {
+            if hit_loop_nodes.contains(id) {
+                continue;
+            }
+            if !running.contains(id.as_str())
+                && let Some(cp) = plan.calls.get(id)
+                && cp.by.is_none()
+                && cp.hits.contains(&0)
+                && let Some(op) = index.op_of(id)
+                && !plan.refreshes(&op.name)
+            {
+                *hits.entry(op.name.clone()).or_default() +=
+                    hit_rows.get(id).copied().unwrap_or(1);
+            }
+            if plan.follow || plan.limit.is_some() {
+                continue;
+            }
+            let (Some((table, name, _)), Some(op)) =
+                (consumer(index, plan, id), index.op_of(id))
+            else {
+                continue;
+            };
+            if !coverage.contains_key(&coverage_key(table, name)) {
+                continue;
+            }
+            let Some(head) = heads.get(table) else {
+                continue;
+            };
+            let skipped: u64 = if !running.contains(id.as_str()) {
+                head.dataset
+                    .manifest()
+                    .fragments
+                    .iter()
+                    .map(|f| f.num_rows().unwrap_or(0) as u64)
+                    .sum()
+            } else if !replay_tables.contains(table)
+                && !index
+                    .producers(table)
+                    .iter()
+                    .any(|p| running.contains(p.as_str()))
+                && let Some(read_frags) = work.fragments.get(table)
+                && !read_frags.is_empty()
+            {
+                let read: BTreeSet<u64> = read_frags.iter().copied().collect();
+                head.dataset
+                    .manifest()
+                    .fragments
+                    .iter()
+                    .filter(|f| !read.contains(&f.id))
+                    .map(|f| f.num_rows().unwrap_or(0) as u64)
+                    .sum()
+            } else {
+                0
+            };
+            if skipped > 0 {
+                *hits.entry(op.name.clone()).or_default() += skipped;
+            }
+        }
+        hits
+    }
+
     // changed: takes the graph index. plan gap (7.2): versions have no part kind; an `Edit` or `Drop` counts.
     async fn orphans(&self, index: &GraphIndex<'_>, plan: &JobPlan) -> Result<BTreeSet<String>> {
         let mut out = BTreeSet::new();
@@ -2153,6 +2255,14 @@ impl ProjectHost {
                 _ => TableKind::Output,
             };
             tx.ensure_table(&self.name, &t.name, kind).await?;
+            if let Some(d) = &t.doc {
+                tx.set_table_doc(&self.name, &t.name, d).await?;
+            }
+        }
+        for (name, doc) in &req.docs {
+            if let Some(d) = doc {
+                tx.set_table_doc(&self.name, name, d).await?;
+            }
         }
         for (col, version) in defined_recipes(&index, &plan.listed) {
             let Some((t, c)) = col
@@ -2239,7 +2349,8 @@ impl ProjectHost {
         .await?;
         fg_store::sql::writers::record_writers(&mut tx, &self.name, graph, &job).await?;
         // plan gap: `txns` is private to host.rs; this unsynced txn commits before `plan` returns.
-        tx.commit().await
+        tx.commit().await?;
+        self.reload_definitions().await
     }
 
     fn input_head(

@@ -45,8 +45,15 @@ job = p.run(run, metrics, checkpoints).wait()
 print(job.status, p.get(run.result))
 ```
 
-- `resume="start"`: after a failure the call restarts with `start` set to its last
-  yielded `Checkpoint` and reads the stream from where that checkpoint was yielded.
+- `resume="start"`: after a failure or `job.cancel()` preemption, the next run restarts
+  with `start` set to its last yielded `Checkpoint` and automatically advances `examples`
+  past the rows already consumed before that checkpoint (do not skip `i < step` manually).
+- Distributed data parallel (DDP): give the training op a worker with `count=N`
+  (`p.worker("train", ops=[train], gpu=1, count=N)`). Input rows are sharded across
+  `WORLD_SIZE=N` ranks and only rank 0's yields are committed.
+- Feedback loops (e.g. async RL players reading `checkpoints` while a trainer reads
+  episodes): define both ops reading each other's tables and pass them in the same
+  `p.run(...)`. The loop stops cleanly when its returning member finishes.
 - Metrics are rows: `SELECT step, loss FROM metrics ORDER BY step DESC LIMIT 5` while it
   runs.
 - `p.get(run.result)` is the generator's return value.

@@ -1338,7 +1338,8 @@ def describe_text(path: pathlib.Path) -> str:
     return f"{len(path.read_text())} chars"
 
 
-SKILL = pathlib.Path(__file__).parents[1] / "skills/fieldgraph"
+_SKILL_LOCAL = pathlib.Path(__file__).resolve().parents[1] / "skills/fieldgraph"
+SKILL = _SKILL_LOCAL if _SKILL_LOCAL.exists() else pathlib.Path(__file__).resolve().parents[2] / "skills/fieldgraph"
 SKILL_FILES = [
     "SKILL.md",
     "references/sql.md",

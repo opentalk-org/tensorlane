@@ -22,7 +22,12 @@ print(job.status, p.sql("SELECT text FROM clips WHERE _id = 'main'").to_pylist()
 
 - `id` becomes the row's `_id`. Appending an existing `id` again is an error; use
   `clips.update("main", audio=...)` to replace a row's fields.
-- Rows computed before are cache hits. `fg.calls.rows_cached` counts them.
+- Rows computed before are cache hits. `fg.calls.rows_cached` counts them. Appending new
+  rows processes only the new fragments across 1→1 columns, 1→N tables, and stored
+  row-local filter/projection views (`SELECT ... FROM t WHERE ...`), without recomputing
+  or replaying already-committed rows.
+- `p.get(blob_hash)` fetches an uploaded `Path` blob (its hash column value) to a local
+  file path on the client.
 - `p.run(clips)` runs every column of the table, each by its stored recipe.
 - To run a whole chain, list every step of it: `p.run(clips, scores)`. Steps upstream
   that are not listed are read as stored; new rows stop there.

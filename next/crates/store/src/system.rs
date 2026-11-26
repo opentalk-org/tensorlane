@@ -975,6 +975,7 @@ async fn tables_rows(d: &Definitions, c: &Catalog, t: &Tables, p: &str) -> Resul
             .or_insert(("view".to_string(), 0));
     }
     let shares = c.shares(p).await?;
+    let table_docs = c.table_docs(p).await?;
     let mut columns = ListBuilder::new(StructBuilder::from_fields(column_fields(), 0));
     let mut shared = ListBuilder::new(StringBuilder::new());
     let (mut rows, mut bytes, mut doc, mut op, mut job) = (vec![], vec![], vec![], vec![], vec![]);
@@ -1002,7 +1003,12 @@ async fn tables_rows(d: &Definitions, c: &Catalog, t: &Tables, p: &str) -> Resul
             .get(name)
             .and_then(|w| w.first())
             .map(|(w, _)| w.name.clone());
-        doc.push(writer.as_deref().and_then(op_doc));
+        doc.push(
+            table_docs
+                .get(name)
+                .cloned()
+                .or_else(|| writer.as_deref().and_then(op_doc)),
+        );
         op.push(writer);
         let user = head
             .iter()

@@ -555,7 +555,7 @@ impl ProjectHost {
         self.defs.read().unwrap().clone()
     }
 
-    async fn reload_definitions(&self) -> Result<()> {
+    pub(crate) async fn reload_definitions(&self) -> Result<()> {
         let (recipes, views) = (
             latest(self.catalog.recipes(&self.name).await?),
             self.catalog.views(&self.name).await?,
@@ -728,6 +728,9 @@ impl ProjectHost {
         }
         if let Some(v) = spec.disk_cache {
             tx.set_disk_cached(&self.name, &spec.name, v).await?;
+        }
+        if let Some(d) = &spec.doc {
+            tx.set_table_doc(&self.name, &spec.name, d).await?;
         }
         tx.commit().await?;
         let disk_cache = match spec.disk_cache {

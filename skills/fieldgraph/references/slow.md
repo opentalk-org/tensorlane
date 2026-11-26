@@ -70,6 +70,9 @@ Each rule below cost a benchmark run when it was missed:
   the lines land in `fg.logs.line`. Then compare them with that job's `fg.calls.worker_s`.
   On a shared host, run the two cases in alternating rounds rather than one after the
   other.
+- **Watch the commit interval on small incremental runs.** Commits batch on
+  `FG_COMMIT_INTERVAL_MS`, so a fast `+1` append or tiny job can spend most of its wall
+  time waiting for the commit interval rather than computing.
 - **Report wall time next to rates.** A rate measured from the first example to the last
   excludes setup, which was 10–19 s per run on R2. A node fetches files during setup, so
   that rate overstates a cold read: 992 MB/s for a pass that lasted 0.9 s after 13.4 s of

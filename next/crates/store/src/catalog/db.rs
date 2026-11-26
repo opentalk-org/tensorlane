@@ -762,6 +762,18 @@ impl Catalog {
         .await
     }
 
+    /// Table and view `doc=` strings.
+    pub async fn table_docs(&self, project: &str) -> Result<BTreeMap<String, String>> {
+        self.rows(
+            q(
+                "SELECT name, doc FROM table_docs WHERE project = $1",
+                &[project],
+            ),
+            two,
+        )
+        .await
+    }
+
     /// The current sources of `table`, in rank order.
     pub async fn sources(&self, project: &str, table: &str) -> Result<Vec<SourceRow>> {
         let q = q(
@@ -1583,6 +1595,14 @@ impl CatalogTx<'_> {
             false => "DELETE FROM disk_cached WHERE project = $1 AND name = $2",
         };
         self.exec(sql, &[project, name]).await
+    }
+
+    pub async fn set_table_doc(&mut self, project: &str, name: &str, doc: &str) -> Result<()> {
+        self.exec(
+            "INSERT INTO table_docs (project, name, doc) VALUES ($1, $2, $3) ON CONFLICT (project, name) DO UPDATE SET doc = excluded.doc",
+            &[project, name, doc],
+        )
+        .await
     }
 
     pub async fn record_store(&mut self, project: &str, uri: &str, store_id: &str) -> Result<()> {

@@ -240,6 +240,7 @@ struct JobPub {
     failed: BTreeMap<String, u64>,
     first_errors: BTreeMap<String, FirstError>,
     open: usize,
+    catalog_open: usize,
     pending_records: Vec<oneshot::Receiver<Result<u64>>>,
     settled: Arc<Notify>,
     error: Option<WireError>,
@@ -699,7 +700,8 @@ impl Publisher {
                 self.maybe_start(&mut st, &t);
             }
         }
-        self.wait_for(job, |_, j| j.open > 0).await;
+        self.wait_for(job, |_, j| j.open > 0 || j.catalog_open > 0)
+            .await;
         let record_rxs: Vec<oneshot::Receiver<Result<u64>>> = {
             let mut st = self.state.lock().unwrap();
             let rxs = st
@@ -3108,7 +3110,9 @@ impl Publisher {
         };
         // Send acks/replies and unlock table BEFORE beginning the catalog transaction so
         // ack latency is never stalled behind SQLite/Postgres lock contention.
-        let spawn_blobs_index = {
+        // Track `catalog_open` so `settle(job)` waits for `write_catalog` (calls/versions/coverage)
+        // before `finish_inner` marks the job succeeded and wakes `job.wait()`.
+        let (spawn_blobs_index, catalog_jobs) = {
             let mut st = self.state.lock().unwrap();
             let spawn_blobs_index = if table == BLOBS
                 && c.kind != Some(VersionKind::Index)
@@ -3134,6 +3138,13 @@ impl Publisher {
                     .iter()
                     .filter_map(|a| st.acks.get(a).map(|p| p.job.clone())),
             );
+            let mut catalog_jobs: BTreeSet<String> = jobs.iter().cloned().collect();
+            catalog_jobs.extend(recs.calls.iter().map(|c| c.job_id.clone()));
+            for j in &catalog_jobs {
+                if let Some(jp) = st.jobs.get_mut(j) {
+                    jp.catalog_open += 1;
+                }
+            }
             let woken = mark_ready(&mut st, &jobs);
             jobs.iter().for_each(|j| drain(&mut st, j));
             self.maybe_spawn_final_tags(&mut st, &jobs);
@@ -3141,7 +3152,7 @@ impl Publisher {
             std::iter::once(&table)
                 .chain(&woken)
                 .for_each(|t| self.maybe_start(&mut st, t));
-            spawn_blobs_index
+            (spawn_blobs_index, catalog_jobs)
         };
         if spawn_blobs_index {
             self.spawn_blobs_index();
@@ -3155,6 +3166,17 @@ impl Publisher {
         };
         if let Err(e) = r {
             warn!(table = %table, "catalog txn of version {version}: {e}")
+        }
+        if !catalog_jobs.is_empty() {
+            let mut st = self.state.lock().unwrap();
+            for j in &catalog_jobs {
+                if let Some(jp) = st.jobs.get_mut(j) {
+                    jp.catalog_open = jp.catalog_open.saturating_sub(1);
+                    if jp.open == 0 && jp.catalog_open == 0 {
+                        jp.settled.notify_waiters();
+                    }
+                }
+            }
         }
         c.replies.drain(..).for_each(|r| r.send(&Ok(version)));
         if table == CALLS_RECENT

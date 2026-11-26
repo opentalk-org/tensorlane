@@ -122,6 +122,7 @@ impl Tables {
             }
         }
         let dirs = list_dirs(&self.store, "system").await?;
+        let has_calls_recent = dirs.iter().any(|d| d == "calls_recent.lance");
         let system: Vec<String> = dirs
             .iter()
             .filter_map(|d| d.strip_suffix(".lance"))
@@ -133,6 +134,22 @@ impl Tables {
             if let Some(t) = tables.get_mut(n) {
                 t["on_disk"] =
                     json!(bytes_under(&self.store, &format!("system/{}.lance", &n[3..])).await?);
+            }
+        }
+        if has_calls_recent {
+            let mut recent = self.sizes(&["calls_recent".into()]).await?["tables"].take();
+            if let Some(mut r) = recent.as_object_mut().and_then(|m| m.remove("calls_recent")) {
+                let r_disk = bytes_under(&self.store, "system/calls_recent.lance").await?;
+                if let Some(c) = tables.get_mut("fg.calls") {
+                    c["rows"] =
+                        json!(c["rows"].as_u64().unwrap_or(0) + r["rows"].as_u64().unwrap_or(0));
+                    c["bytes"] =
+                        json!(c["bytes"].as_u64().unwrap_or(0) + r["bytes"].as_u64().unwrap_or(0));
+                    c["on_disk"] = json!(c["on_disk"].as_u64().unwrap_or(0) + r_disk);
+                } else if let Some(obj) = tables.as_object_mut() {
+                    r["on_disk"] = json!(r_disk);
+                    obj.insert("fg.calls".into(), r);
+                }
             }
         }
         v["system_tables"] = tables;

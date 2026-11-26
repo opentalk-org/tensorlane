@@ -123,10 +123,25 @@ impl JobRecords {
     ) -> Arc<JobRecord> {
         let (started, progress, ends, cancelled) = (
             now_micros(),
-            Mutex::default(),
+            Mutex::new(BTreeMap::new()),
             watch::channel(None).0,
             watch::channel(false).0,
         );
+        if !hit_only {
+            let mut p = progress.lock().unwrap();
+            for (op, &cached) in &hits {
+                if cached > 0 {
+                    p.insert(
+                        (u64::MAX, op.clone()),
+                        Progress {
+                            rows_in: cached,
+                            cached,
+                            ..Progress::default()
+                        },
+                    );
+                }
+            }
+        }
         let job = plan.job_id.clone();
         let rec = Arc::new(JobRecord {
             plan,

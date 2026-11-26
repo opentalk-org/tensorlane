@@ -16,7 +16,7 @@ use crate::execution::runtime::Ctx;
 use crate::execution::stage::{
     Outlets, Produced, StageSpec, Unit, UnitKind, Variant, output_schema,
 };
-use crate::execution::util::{is_user_column, pos_after, positions};
+use crate::execution::util::{pos_after, positions};
 
 const INPUT: &str = "__fg_input";
 
@@ -67,10 +67,11 @@ impl WritersOp {
             ))
         })?.clone();
         let value = rows.column_by_name(c).expect("checked above");
+        let schema = rows.schema();
         let keep: Vec<usize> = (0..rows.num_columns())
             .filter(|&i| {
-                !is_user_column(rows.schema().field(i).name())
-                    && !rows.schema().field(i).name().starts_with("__fg_")
+                let name = schema.field(i).name();
+                name != c && name != "value" && !name.starts_with('~') && !name.starts_with("__fg_")
             })
             .collect();
         let sys = rows.project(&keep).map_err(Error::storage)?;
