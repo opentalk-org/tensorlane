@@ -138,7 +138,17 @@ p.drop("long_words")
   become columnar Arrow structs so SQL can filter/project individual fields without reading
   the rest, and downstream ops can depend on just one field (`t.asr.language`).
 
-### 2. Avoid 30-table sprawl
+### 2. One canonical schema across sources (no 30-table sprawl)
+- **Fan every source into one canonical table with one shared schema** (e.g. `recordings`,
+  `clips`, `documents`) using multi-writer `p.table("recordings", adapter)` — never create
+  separate per-source tables with incompatible schemas (`hf_music`, `hf_speech`,
+  `yt_speech`, `r2_podcasts`). Convert each source with a thin `store=False` view or
+  adapter op into the common columns (`audio`, `language`, `domain`, `text`, plus optional
+  source-specific columns or a `meta` struct; missing columns across writers become `NULL`
+  automatically). Fieldgraph records `_source` per writer, isolates each writer's rows on
+  re-runs, and lets one downstream pipeline and SQL query work across every dataset.
+- **Slice by domain, source or language with `store=False` views** (`WHERE domain = 'speech'`,
+  `WHERE _source = 'hf_music'`) instead of duplicating tables or pipelines per subset.
 - **Enrich in place with computed columns (`t["col"] = op(...)`)** instead of creating a
   new table for every 1→1 step. Lance merges only the new column onto `t`'s fragments with
   zero data duplication.

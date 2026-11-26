@@ -20,12 +20,15 @@ signature.
 6. Let failures raise. Never catch an exception in an op to return it as a value (an
    error row, a score of -1, `None`): a returned value is a result and is cached. A
    raised error is retried, kept out of the cache and computed again by the next run.
-7. Name and store only real boundaries — avoid table/view sprawl. Use computed columns
-   (`t["col"] = op(...)`) for 1→1 enrichments, `store=False` on views for filters,
-   renames, queues and threshold tweaks, and unnamed intermediate op calls so cheap steps
-   fuse in memory. Only `store=True` at expensive checkpoints, set-based aggregations
-   (`GROUP BY`/`DISTINCT`) reused downstream, or views that hold op columns. Rows of
-   several ops or tables go into one table with `p.table("<table>", X)` per writer.
+7. Name and store only real boundaries — avoid table/view sprawl and per-source schemas.
+   Normalize every source into one canonical table with a shared schema via multi-writer
+   `p.table("recordings", writer)` (never 30 separate formats like `hf_music`, `hf_speech`,
+   `yt_speech`): Fieldgraph tracks `_source` and keeps other writers' rows intact, so one
+   downstream pipeline and SQL work across every dataset. Use computed columns
+   (`t["col"] = op(...)`) for 1→1 enrichments, `store=False` views for filters/subsets
+   (`WHERE domain = 'speech'`), and unnamed intermediate op calls so cheap steps fuse in
+   memory. Only `store=True` at expensive checkpoints, reused set-based aggregations
+   (`GROUP BY`/`DISTINCT`), or views that hold op columns.
 8. Design ops for cache reuse and speed: pass only the exact columns/fields and `init`
    params that change the output (never whole rows or global configs), keep op modules
    pure and isolated from unrelated imports, return typed primitives/dataclasses (not
