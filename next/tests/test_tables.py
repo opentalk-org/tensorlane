@@ -1741,3 +1741,102 @@ def test_a_new_recipe_whose_records_leave_a_field_none_keeps_the_column_shape(p)
     assert j.status == "succeeded", j._error
     got = rows(p, "SELECT d.a AS a, d.b AS b FROM t ORDER BY _pos")
     assert got == [{"a": i + 1, "b": None} for i in range(3)]
+
+
+def test_drop_input_column_on_editable_table(p):
+    t = p.table("t", [{"id": "a", "x": 1, "extra": "dropme"}, {"id": "b", "x": 2, "extra": "gone"}])
+    t["y"] = fg.op(double)(t.x)
+    j = p.run(t.y).wait()
+    assert j.status == "succeeded", j._error
+    del t["extra"]
+    assert rows(p, "SELECT _id, x, y FROM t ORDER BY _pos") == [
+        {"_id": "a", "x": 1, "y": 2},
+        {"_id": "b", "x": 2, "y": 4},
+    ]
+    with pytest.raises(Exception, match="extra"):
+        rows(p, "SELECT extra FROM t")
+    assert rows(p, f"SELECT _id, extra FROM t FOR VERSION AS OF '{j.id}' ORDER BY _pos") == [
+        {"_id": "a", "extra": "dropme"},
+        {"_id": "b", "extra": "gone"},
+    ]
+    with pytest.raises(Exception, match="system"):
+        del t["_id"]
+
+
+def test_rename_input_and_computed_columns(p):
+    t = p.table("t", [{"id": "a", "x": 3}, {"id": "b", "x": 5}])
+    t["y"] = fg.op(double)(t.x)
+    j1 = p.run(t.y).wait()
+    assert j1.status == "succeeded", j1._error
+
+    t.rename("x", "val")
+    t.rename("y", "doubled")
+    assert rows(p, "SELECT _id, val, doubled FROM t ORDER BY _pos") == [
+        {"_id": "a", "val": 3, "doubled": 6},
+        {"_id": "b", "val": 5, "doubled": 10},
+    ]
+    with pytest.raises(Exception, match="x"):
+        rows(p, "SELECT x FROM t")
+    assert rows(p, f"SELECT _id, x, y FROM t FOR VERSION AS OF '{j1.id}' ORDER BY _pos") == [
+        {"_id": "a", "x": 3, "y": 6},
+        {"_id": "b", "x": 5, "y": 10},
+    ]
+    [meta] = rows(p, "SELECT columns FROM fg.tables WHERE name = 't'")
+    col_ops = {c["name"]: c["op"] for c in meta["columns"]}
+    assert col_ops["val"] is None and col_ops["doubled"] == "double"
+
+    # Re-running the renamed computed column on existing rows is a cache hit.
+    t["doubled"] = fg.op(double)(t.val)
+    j2 = p.run(t.doubled).wait()
+    assert j2.status == "succeeded", j2._error
+    assert progress(j2)["double"]["done"] == 0
+    assert progress(j2)["double"]["cached"] == 2
+
+    with pytest.raises(Exception):
+        t.rename("missing", "other")
+    with pytest.raises(Exception):
+        t.rename("val", "doubled")
+    with pytest.raises(Exception):
+        t.rename("_id", "ident")
+
+
+def test_rename_table_and_view(p):
+    t = p.table("src", [{"id": "a", "x": 4}, {"id": "b", "x": 6}], doc="Original docs")
+    t["y"] = fg.op(double)(t.x)
+    j1 = p.run(t.y).wait()
+    assert j1.status == "succeeded", j1._error
+
+    v = p.view("reader_v", "SELECT _id, y FROM src")
+    assert p.run(v).wait().status == "succeeded"
+    with pytest.raises(Exception, match="reader_v"):
+        p.rename("src", "dst")
+
+    v2 = p.rename("reader_v", "renamed_v")
+    assert v2.name == "renamed_v"
+    assert rows(p, "SELECT _id, y FROM renamed_v ORDER BY _pos") == [
+        {"_id": "a", "y": 8},
+        {"_id": "b", "y": 12},
+    ]
+
+    p.drop("renamed_v")
+    dst = p.rename("src", "dst")
+    assert dst.name == "dst"
+    assert rows(p, "SELECT _id, x, y FROM dst ORDER BY _pos") == [
+        {"_id": "a", "x": 4, "y": 8},
+        {"_id": "b", "x": 6, "y": 12},
+    ]
+    names = {r["name"] for r in rows(p, "SELECT name FROM fg.tables")}
+    assert "dst" in names and "src" not in names
+
+    # Existing rows stay cached on the renamed table; an appended row computes only itself.
+    dst.append([{"id": "c", "x": 10}])
+    dst["y"] = fg.op(double)(dst.x)
+    j2 = p.run(dst.y).wait()
+    assert j2.status == "succeeded", j2._error
+    assert progress(j2)["double"]["done"] == 1
+    assert progress(j2)["double"]["cached"] == 2
+    assert rows(p, "SELECT _id, y FROM dst ORDER BY _pos") == [
+        {"_id": "a", "y": 8},
+        {"_id": "b", "y": 12},
+        {"_id": "c", "y": 20},
+    ]

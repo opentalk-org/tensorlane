@@ -47,7 +47,7 @@ SELECT bundle, git_commit, git_dirty_hash, client_host FROM fg.jobs WHERE id = '
   - `p.drop("cache:<op>")`: the op's cache; its next run computes again.
   - `p.gc("NAME")` (or `fg gc NAME`): every old version of table NAME but those of pinned
     or running jobs; `p.gc("job-…")` drops the job and does this for every table it wrote.
-  - `del t["col"]`: the column's recipe; `t.delete(row_id)`: a row of an editable table.
+  - `del t["col"]`: removes a computed column's recipe or drops an input column on an editable table; `t.rename("old", "new")`: renames a column in place (metadata-only); `p.rename("old", "new")`: renames a table or view; `t.delete(row_id)`: deletes a row of an editable table.
   - `fg secret rm NAME`, `fg project rm P` (refused while a job of P runs).
   - On a cluster, the owner runs `fg token revoke ID` and `fg store unset ORG`.
 - A query without `ORDER BY` returns rows in any order; `ORDER BY _pos` gives table order.

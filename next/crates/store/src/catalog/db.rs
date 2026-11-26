@@ -1605,6 +1605,76 @@ impl CatalogTx<'_> {
         .await
     }
 
+    pub async fn rename_column(
+        &mut self,
+        project: &str,
+        table: &str,
+        old: &str,
+        new: &str,
+    ) -> Result<()> {
+        for sql in [
+            "DELETE FROM coverage WHERE project = $1 AND tbl = $2 AND consumer = $3",
+            "DELETE FROM codes WHERE project = $1 AND tbl = $2 AND col = $3",
+            "DELETE FROM identities WHERE project = $1 AND tbl = $2 AND col = $3",
+        ] {
+            self.exec(sql, &[project, table, new]).await?;
+        }
+        for sql in [
+            "UPDATE coverage SET consumer = $4 WHERE project = $1 AND tbl = $2 AND consumer = $3",
+            "UPDATE codes SET col = $4 WHERE project = $1 AND tbl = $2 AND col = $3",
+            "UPDATE identities SET col = $4 WHERE project = $1 AND tbl = $2 AND col = $3",
+        ] {
+            self.exec(sql, &[project, table, old, new]).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn rename_table(
+        &mut self,
+        project: &str,
+        old: &str,
+        new: &str,
+    ) -> Result<()> {
+        for sql in [
+            "DELETE FROM drops WHERE project = $1 AND name = $2",
+            "DELETE FROM tables WHERE project = $1 AND name = $2",
+            "DELETE FROM views WHERE project = $1 AND name = $2",
+            "DELETE FROM recipes WHERE project = $1 AND table_name = $2",
+            "DELETE FROM locations WHERE project = $1 AND name = $2",
+            "DELETE FROM disk_cached WHERE project = $1 AND name = $2",
+            "DELETE FROM table_docs WHERE project = $1 AND name = $2",
+            "DELETE FROM shares WHERE project = $1 AND tbl = $2",
+            "DELETE FROM sources WHERE project = $1 AND tbl = $2",
+            "DELETE FROM coverage WHERE project = $1 AND tbl = $2",
+            "DELETE FROM codes WHERE project = $1 AND tbl = $2",
+            "DELETE FROM identities WHERE project = $1 AND tbl = $2",
+        ] {
+            self.exec(sql, &[project, new]).await?;
+        }
+        for sql in [
+            "UPDATE tables SET name = $3 WHERE project = $1 AND name = $2",
+            "UPDATE table_versions SET tbl = $3 WHERE project = $1 AND tbl = $2",
+            "UPDATE recipes SET table_name = $3 WHERE project = $1 AND table_name = $2",
+            "UPDATE views SET name = $3 WHERE project = $1 AND name = $2",
+            "UPDATE shares SET tbl = $3 WHERE project = $1 AND tbl = $2",
+            "UPDATE sources SET tbl = $3 WHERE project = $1 AND tbl = $2",
+            "UPDATE coverage SET tbl = $3 WHERE project = $1 AND tbl = $2",
+            "UPDATE codes SET tbl = $3 WHERE project = $1 AND tbl = $2",
+            "UPDATE identities SET tbl = $3 WHERE project = $1 AND tbl = $2",
+            "UPDATE locations SET name = $3 WHERE project = $1 AND name = $2",
+            "UPDATE disk_cached SET name = $3 WHERE project = $1 AND name = $2",
+            "UPDATE table_docs SET name = $3 WHERE project = $1 AND name = $2",
+            "UPDATE calls SET tbl = $3 WHERE project = $1 AND tbl = $2",
+        ] {
+            self.exec(sql, &[project, old, new]).await?;
+        }
+        self.exec(
+            "DELETE FROM drops WHERE project = $1 AND name = $2",
+            &[project, old],
+        )
+        .await
+    }
+
     pub async fn record_store(&mut self, project: &str, uri: &str, store_id: &str) -> Result<()> {
         let sql = "INSERT INTO stores (project, uri, store_id) VALUES ($1, $2, $3) ON CONFLICT (project, uri) DO NOTHING";
         self.exec(sql, &[project, uri, store_id]).await

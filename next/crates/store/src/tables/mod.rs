@@ -408,6 +408,80 @@ impl Tables {
             .map(drop)
     }
 
+    /// Renames a table's Lance dataset from `old` to `new` within its store root.
+    /// Local stores use an atomic directory rename; object stores copy then delete.
+    pub async fn rename_dataset(&self, old: &str, new: &str) -> Result<()> {
+        let store = self.store_for(old)?;
+        let old_rel = self.rel(old);
+        let new_rel = self.rel(new);
+        if let Some(local) = &store.local {
+            let src = local.join(&old_rel);
+            let dst = local.join(&new_rel);
+            if src.exists() {
+                if dst.exists() {
+                    std::fs::remove_dir_all(&dst)?;
+                }
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::rename(&src, &dst)?;
+            }
+        } else {
+            let old_prefix = store.path(&old_rel);
+            let mut objects = store.list(&old_prefix).await?;
+            if !objects.is_empty() {
+                let new_prefix = store.path(&new_rel);
+                let old_dst: Vec<_> = store
+                    .list(&new_prefix)
+                    .await?
+                    .into_iter()
+                    .map(|o| o.location)
+                    .collect();
+                if !old_dst.is_empty() {
+                    let _ = store.delete(old_dst).await;
+                }
+                objects.sort_by_key(|o| o.location.as_ref().contains("/_versions/"));
+                for o in &objects {
+                    let tail = o
+                        .location
+                        .as_ref()
+                        .strip_prefix(old_prefix.as_ref())
+                        .unwrap_or("")
+                        .trim_start_matches('/');
+                    let bytes = store.get_range(&o.location, 0..o.size).await?;
+                    store
+                        .put(
+                            &store.path(&format!("{new_rel}/{tail}")),
+                            bytes,
+                            PutMode::Overwrite,
+                        )
+                        .await?;
+                }
+                let _ = store
+                    .delete(objects.into_iter().map(|o| o.location).collect())
+                    .await;
+            }
+        }
+        {
+            let mut heads = self.heads.lock();
+            heads.remove(old);
+            heads.remove(new);
+        }
+        {
+            let mut kinds = self.kinds.lock();
+            if let Some(k) = kinds.remove(old) {
+                kinds.insert(new.to_string(), k);
+            }
+        }
+        {
+            let mut placed = self.placed.write();
+            if let Some(p) = placed.remove(old) {
+                placed.insert(new.to_string(), p);
+            }
+        }
+        Ok(())
+    }
+
     /// The store these tables live in.
     pub fn store(&self) -> &Arc<Store> {
         &self.store

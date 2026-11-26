@@ -665,6 +665,19 @@ class Project:
             if any(r.get("job") == name for r in recs):
                 self._recipes.pop(k, None)
 
+    def rename(self, old: str, new: str) -> Table:
+        """Rename a table or view in storage and catalog; returns the renamed Table."""
+        self._runtime.rename_table(old, new)
+        self._tables.pop(old, None)
+        if old in self._declared:
+            self._declared.discard(old)
+            self._declared.add(new)
+        self._recipes.pop(old, None)
+        self._recipes.pop(new, None)
+        for k in [k for k in self._recipes if k.startswith(f"{old}.")]:
+            self._recipes.pop(k, None)
+        return self.table(new)
+
     def gc(self, target: str | None = None) -> dict:
         """Remove old data now, as `fg gc`; see the API stub."""
         return self._runtime.gc(target)

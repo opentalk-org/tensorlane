@@ -272,6 +272,8 @@ struct Args {
     code: Option<BTreeMap<String, String>>,
     value: String,
     column: String,
+    old: String,
+    new: String,
     ids: Vec<String>,
     hash: Option<Key>,
     query: String,
@@ -624,6 +626,8 @@ impl ProjectHost {
             "job_graph" => reply(self.job_graph(job).await?),
             "job_code" => reply(self.job_code(job).await?),
             "delete_recipe" => reply(self.delete_recipe(&a.table, &a.column).await?),
+            "rename_column" => reply(self.rename_column(&a.table, &a.old, &a.new).await?),
+            "rename_table" => reply(self.rename_table(&a.old, &a.new).await?),
             "store_uri" => reply(self.store_uri()),
             "append" => reply(
                 self.edit(&a.table, Edit::Append(body_rows(body.as_ref())?))
@@ -1022,8 +1026,43 @@ impl ProjectHost {
         plan.finish(&self.tables, &self.catalog, &self.name).await
     }
 
-    /// `del t[col]` at once; the column drops later in gc once unused (UD049).
+    /// `del t[col]`: removes a computed column's recipe (cached values stay until GC),
+    /// or drops an input column on an editable table via a metadata-only Lance projection.
     pub async fn delete_recipe(&self, table: &str, column: &str) -> Result<()> {
+        if column.starts_with('_') {
+            return Err(Error::Definition(
+                "system columns starting with '_' cannot be deleted".into(),
+            ));
+        }
+        if self.jobs.writer_of(table).is_some()
+            || self.jobs.input_versions().iter().any(|(t, _)| t == table)
+        {
+            return Err(Error::Definition(format!(
+                "del {table}[{column:?}]: a job is currently using {table}; cancel or wait first"
+            )));
+        }
+        let has_recipe = self
+            .definitions()
+            .recipes
+            .iter()
+            .any(|r| r.table_name == table && r.column == column && !r.removed());
+        if !has_recipe
+            && let Ok(head) = self.tables.head(table).await
+            && head.schema.field_with_name(column).is_ok()
+        {
+            let kind = self.catalog.table(&self.name, table).await?.map(|r| r.kind);
+            if kind != Some(TableKind::Editable) {
+                return Err(Error::Definition(format!(
+                    "del {table}[{column:?}]: only computed columns or input columns of editable tables can be deleted"
+                )));
+            }
+            self.submit(CommitBatch::maintenance(
+                table,
+                Maintenance::DropColumns(vec![column.to_string()]),
+            ))
+            .await?;
+            return self.reload_definitions().await;
+        }
         let defined = fg_store::catalog::db::now_micros();
         let row = RecipeRow {
             table_name: table.into(),
@@ -1036,6 +1075,185 @@ impl ProjectHost {
         let mut tx = self.catalog.begin().await?;
         tx.define_recipe(&self.name, &row).await?;
         tx.commit().await?;
+        self.reload_definitions().await
+    }
+
+    /// `t.rename(old, new)`: metadata-only column rename in Lance + recipe/coverage update.
+    pub async fn rename_column(&self, table: &str, old: &str, new: &str) -> Result<()> {
+        if old.is_empty() || new.is_empty() {
+            return Err(Error::Definition("column names must be non-empty".into()));
+        }
+        if old.starts_with('_') || new.starts_with('_') {
+            return Err(Error::Definition(
+                "system columns starting with '_' cannot be renamed".into(),
+            ));
+        }
+        if old == new {
+            return Ok(());
+        }
+        if self.jobs.writer_of(table).is_some()
+            || self.jobs.input_versions().iter().any(|(t, _)| t == table)
+        {
+            return Err(Error::Definition(format!(
+                "{table}.rename({old:?}, {new:?}): a job is currently using {table}; cancel or wait first"
+            )));
+        }
+        let head = self.tables.head(table).await?;
+        if head.schema.field_with_name(old).is_err() {
+            return Err(Error::NotFound(format!(
+                "{table}.rename({old:?}, {new:?}): no column {old:?} on {table}"
+            )));
+        }
+        if head.schema.field_with_name(new).is_ok() {
+            return Err(Error::Definition(format!(
+                "{table}.rename({old:?}, {new:?}): column {new:?} already exists on {table}"
+            )));
+        }
+        let current_recipe = self
+            .definitions()
+            .recipes
+            .iter()
+            .find(|r| r.table_name == table && r.column == old && !r.removed())
+            .cloned();
+        if self
+            .definitions()
+            .recipes
+            .iter()
+            .any(|r| r.table_name == table && r.column == new && !r.removed())
+        {
+            return Err(Error::Definition(format!(
+                "{table}.rename({old:?}, {new:?}): column {new:?} already has a recipe on {table}"
+            )));
+        }
+        self.submit(CommitBatch::maintenance(
+            table,
+            Maintenance::RenameColumn {
+                old: old.to_string(),
+                new: new.to_string(),
+            },
+        ))
+        .await?;
+        let mut tx = self.catalog.begin().await?;
+        if let Some(rec) = current_recipe {
+            let defined = fg_store::catalog::db::now_micros();
+            tx.define_recipe(
+                &self.name,
+                &RecipeRow {
+                    table_name: table.into(),
+                    column: old.into(),
+                    op_key: String::new(),
+                    version: format!("{DELETED}{defined}"),
+                    job: None,
+                    defined,
+                },
+            )
+            .await?;
+            tx.define_recipe(
+                &self.name,
+                &RecipeRow {
+                    table_name: table.into(),
+                    column: new.into(),
+                    op_key: rec.op_key,
+                    version: rec.version,
+                    job: rec.job,
+                    defined: defined + 1,
+                },
+            )
+            .await?;
+        }
+        tx.rename_column(&self.name, table, old, new).await?;
+        tx.commit().await?;
+        *self.coverage.lock().unwrap() =
+            Coverage::load(self.catalog.coverage(&self.name).await?);
+        self.reload_definitions().await
+    }
+
+    /// `p.rename(old, new)`: renames a table or view in storage and catalog.
+    pub async fn rename_table(&self, old: &str, new: &str) -> Result<()> {
+        if old.is_empty()
+            || new.is_empty()
+            || new.starts_with('_')
+            || new.contains('/')
+            || new.contains('.')
+        {
+            return Err(Error::Definition(format!(
+                "invalid table name {new:?}"
+            )));
+        }
+        if old == new {
+            return Ok(());
+        }
+        if !self.jobs.is_empty() || !self.publisher.is_idle() {
+            return Err(Error::Definition(format!(
+                "p.rename({old:?}, {new:?}): wait for or cancel running jobs first"
+            )));
+        }
+        let tables = self.catalog.tables(&self.name).await?;
+        let views = self.catalog.views(&self.name).await?;
+        let drops = self.catalog.drops(&self.name).await?;
+        let is_live = |name: &str| {
+            let dropped = drops.get(name).copied();
+            let in_tables = tables
+                .iter()
+                .find(|t| t.name == name)
+                .is_some_and(|t| dropped.is_none_or(|d| d < t.created));
+            let in_views = views
+                .iter()
+                .any(|v| v.name == name && dropped.is_none());
+            in_tables || in_views
+        };
+        if !is_live(old) {
+            return Err(Error::NotFound(format!(
+                "p.rename({old:?}, {new:?}): no table or view {old:?} in fg.tables"
+            )));
+        }
+        if is_live(new) {
+            return Err(Error::Definition(format!(
+                "p.rename({old:?}, {new:?}): table or view {new:?} already exists"
+            )));
+        }
+        let reads_old = |sql: &str| {
+            fg_store::sql::engine::table_data(sql).is_ok_and(|ts| ts.iter().any(|t| t == old))
+        };
+        let mut readers: Vec<String> = views
+            .iter()
+            .filter(|v| v.name != old && is_live(&v.name) && reads_old(&v.sql))
+            .map(|v| v.name.clone())
+            .collect();
+        for t in &tables {
+            if t.name != old
+                && is_live(&t.name)
+                && self
+                    .catalog
+                    .sources(&self.name, &t.name)
+                    .await?
+                    .iter()
+                    .any(|s| s.name == old)
+            {
+                readers.push(t.name.clone());
+            }
+        }
+        if !readers.is_empty() {
+            readers.sort();
+            readers.dedup();
+            return Err(Error::Definition(format!(
+                "p.rename({old:?}, {new:?}): {} read {old:?}; drop or redefine them first",
+                readers.join(", ")
+            )));
+        }
+        self.tables.rename_dataset(old, new).await?;
+        self.publisher.rename_table(old, new);
+        let mut tx = self.catalog.begin().await?;
+        tx.rename_table(&self.name, old, new).await?;
+        tx.commit().await?;
+        {
+            let mut kinds = self.kinds.write().unwrap();
+            if let Some(k) = kinds.remove(old) {
+                kinds.insert(new.to_string(), k);
+            }
+        }
+        *self.coverage.lock().unwrap() =
+            Coverage::load(self.catalog.coverage(&self.name).await?);
         self.reload_definitions().await
     }
 

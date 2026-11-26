@@ -227,6 +227,11 @@ class Project:
         comes from it.
         name "cache:<op>": the op's cache entries go; its next readers compute again."""
 
+    def rename(self, old: str, new: str) -> "Table":
+        """Rename a table or view in storage and catalog, returning the renamed Table.
+        Fails while any job runs, while a current view or table reads `old`, or if `new`
+        already exists."""
+
     def gc(self, target: str | None = None) -> dict:
         """Remove old data now, as `fg gc` does. target None: retention now: versions and
         cache entries older than FG_RETENTION (default 7d), and the history of jobs nothing
@@ -276,7 +281,9 @@ class Table:
     def __setitem__(self, column: str, value: Column) -> None:
         """Name a computed column (a persistent recipe on this table)."""
     def __delitem__(self, column: str) -> None:
-        """Remove a column's recipe; cached values stay until GC."""
+        """Remove a computed column's recipe (cached values stay until GC), or drop an input column on an editable table."""
+    def rename(self, old: str, new: str) -> None:
+        """Rename a column in place (metadata-only; cached values stay valid)."""
     def of(self, type_: type) -> "Table":
         """Yields of exactly this type; its fields (dict: keys) become columns."""
 

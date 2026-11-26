@@ -255,13 +255,22 @@ class Table:
         self._columns[column] = node
 
     def __delitem__(self, column: str) -> None:
-        """Remove a column's recipe; cached values stay until GC."""
+        """Remove a computed column's recipe (cached values stay until GC), or drop an input column on an editable table."""
         if column not in self._columns and self.name is None:
             raise KeyError(column)
         self._columns.pop(column, None)
         if self.name is not None:
             self._project._runtime.delete_recipe(self.name, column)
             self._project._recipes.pop(self.name, None)
+
+    def rename(self, old: str, new: str) -> None:
+        """Rename a column in place (metadata-only; cached values stay valid)."""
+        if self.name is None:
+            raise TypeError("only named tables can rename columns")
+        self._project._runtime.rename_column(self.name, old, new)
+        if old in self._columns:
+            self._columns[new] = self._columns.pop(old)
+        self._project._recipes.pop(self.name, None)
 
     def of(self, type_: type) -> Table:
         """Yields of exactly this type (not its subclasses); its fields (dict: keys) become columns."""

@@ -23,6 +23,7 @@ use tokio::task::JoinHandle;
 
 use crate::catalog::db::VersionKind;
 use crate::layout::Store;
+use crate::tables::columns::{internal_key_column, internal_recipe_column};
 use crate::tables::write::{FragmentDeletes, TakenPart, parse_job_file, write_deletions};
 use crate::tables::{Head, Tables};
 use crate::{lance_err, new_uuid};
@@ -98,6 +99,7 @@ impl CommitBatch {
             Maintenance::Records => VersionKind::Records,
             Maintenance::CreateIndex(_) | Maintenance::DropIndex(_) => VersionKind::Index,
             Maintenance::DropColumns(_) => VersionKind::Gc,
+            Maintenance::RenameColumn { .. } => VersionKind::Edit,
             Maintenance::Overwrite(_) => VersionKind::Drop,
             Maintenance::Restore(_) => VersionKind::Restore,
             Maintenance::Move(_) => VersionKind::Move,
@@ -145,8 +147,10 @@ pub enum Maintenance {
     CreateIndex(IndexDelta),
     /// a column left out of `index=` (spec 5.28)
     DropIndex(String),
-    /// `del t[col]` once unused (gc, UD049)
+    /// `del t[col]` once unused (gc, UD049) or input column drop
     DropColumns(Vec<String>),
+    /// `t.rename(old, new)`: metadata-only Lance column rename (preserves field IDs).
+    RenameColumn { old: String, new: String },
     /// `p.drop(table)`: empty latest version (spec 5.56)
     Overwrite(SchemaRef),
     /// spec 6.41: one Lance `Overwrite` naming version v's data files; a v fragment with a
@@ -981,6 +985,26 @@ impl Committer {
                     .collect();
                 Operation::Project {
                     schema: lance_schema.project(&keep).map_err(lance_err)?,
+                    preserves_nullability: true,
+                }
+            }
+            Maintenance::RenameColumn { old, new } => {
+                let mut schema = lance_schema.clone();
+                let old_key = internal_key_column(old);
+                let new_key = internal_key_column(new);
+                let old_rec = internal_recipe_column(old);
+                let new_rec = internal_recipe_column(new);
+                for f in &mut schema.fields {
+                    if f.name == *old {
+                        f.name = new.clone();
+                    } else if f.name == old_key {
+                        f.name = new_key.clone();
+                    } else if f.name == old_rec {
+                        f.name = new_rec.clone();
+                    }
+                }
+                Operation::Project {
+                    schema,
                     preserves_nullability: true,
                 }
             }

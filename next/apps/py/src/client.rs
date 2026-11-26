@@ -729,6 +729,18 @@ impl Backend {
         )
     }
 
+    fn rename_column(&self, py: Python<'_>, table: String, old: String, new: String) -> PyResult<()> {
+        self.go(
+            py,
+            "rename_column",
+            json!({ "table": table, "old": old, "new": new }),
+        )
+    }
+
+    fn rename_table(&self, py: Python<'_>, old: String, new: String) -> PyResult<()> {
+        self.go(py, "rename_table", json!({ "old": old, "new": new }))
+    }
+
     #[getter]
     fn store_uri(&self, py: Python<'_>) -> PyResult<String> {
         match &self.link {

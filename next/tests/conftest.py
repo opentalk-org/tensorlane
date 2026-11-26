@@ -23,6 +23,7 @@ MODES = os.environ.get("FG_TEST_MODES", "tm,lc").split(",")
 
 
 def pytest_configure(config):
+    os.environ.setdefault("FG_NO_REGISTRY", "1")
     config.addinivalue_line(
         "markers",
         "in_process(reason): the test observes this process (counters in its memory, its "

@@ -1348,6 +1348,14 @@ impl Publisher {
         out
     }
 
+    pub(crate) fn rename_table(&self, old: &str, new: &str) {
+        let mut st = self.state.lock().unwrap();
+        st.tables.remove(new);
+        if let Some(ts) = st.tables.remove(old) {
+            st.tables.insert(new.to_string(), ts);
+        }
+    }
+
     pub(crate) fn is_idle(&self) -> bool {
         let st = self.state.lock().unwrap();
         let any_running_lease = st
