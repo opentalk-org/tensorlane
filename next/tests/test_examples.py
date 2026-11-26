@@ -15,7 +15,8 @@ import pytest
 import fieldgraph as fg
 from conftest import FG, MODES
 
-ROOT = pathlib.Path(__file__).resolve().parents[1]
+_HERE = pathlib.Path(__file__).resolve()
+ROOT = _HERE.parents[1] if (_HERE.parents[1] / "examples").is_dir() else _HERE.parents[2]
 
 
 def test_minimal_runs_and_a_rerun_is_all_hits(tmp_path):

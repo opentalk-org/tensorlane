@@ -585,8 +585,13 @@ impl Loop {
                 ..Default::default()
             },
         );
+        let has_col = match &spec.output {
+            Output::Column { column, .. } => msg.batch.column_by_name(column).is_some(),
+            _ => true,
+        };
         if let (Some((table, consumer)), Some(f)) = (&self.consumer, msg.fragment)
             && table == input
+            && has_col
             && !spec
                 .op
                 .as_ref()
@@ -1640,13 +1645,26 @@ impl Outlets {
             .cells
             .filter(|c| c.num_rows() > 0 && matches!(self.column, Some((_, true))))
         {
-            if let Some(f) = fragment.or_else(|| {
-                self.table
-                    .as_deref()
-                    .and_then(|t| self.ctx.lease.inputs.get(t))
-                    .filter(|h| h.version > 0)
-                    .map(|_| FragmentRef::Id(0))
-            }) {
+            let resolved = match fragment {
+                Some(f) => Some(f),
+                None => match self.table.as_deref() {
+                    Some(t)
+                        if self
+                            .ctx
+                            .lease
+                            .inputs
+                            .get(t)
+                            .is_some_and(|h| h.version > 0) =>
+                    {
+                        self.ctx.open_input(t).await.ok().and_then(|ds| {
+                            let frags = &ds.manifest().fragments;
+                            (frags.len() == 1).then(|| FragmentRef::Id(frags[0].id))
+                        })
+                    }
+                    _ => None,
+                },
+            };
+            if let Some(f) = resolved {
                 self.cells(cells, f).await?;
             } else {
                 tracing::warn!("cells of {op} without a fragment: skipped op-file write");

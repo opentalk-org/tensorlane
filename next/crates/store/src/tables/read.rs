@@ -121,6 +121,16 @@ pub fn scan(
 
 /// `cache::store::probe_index` on `__fg_id_idx`, then a take of `columns` at the hits.
 pub async fn by_ids(ds: &Dataset, ids: &StringArray, columns: &[String]) -> Result<RecordBatch> {
+    let (batch, _) = by_ids_with_addrs(ds, ids, columns).await?;
+    Ok(batch)
+}
+
+/// Like [`by_ids`], also returning each matched row's Lance `_rowaddr` (`frag_id = addr >> 32`).
+pub async fn by_ids_with_addrs(
+    ds: &Dataset,
+    ids: &StringArray,
+    columns: &[String],
+) -> Result<(RecordBatch, Vec<u64>)> {
     let keys: Vec<&[u8]> = (0..ids.len())
         .filter(|i| ids.is_valid(*i))
         .map(|i| ids.value(i).as_bytes())
@@ -131,7 +141,8 @@ pub async fn by_ids(ds: &Dataset, ids: &StringArray, columns: &[String]) -> Resu
         .flatten()
         .collect();
     let proj = ds.schema().project(columns).map_err(lance_err)?;
-    ds.take_rows(&addrs, proj).await.map_err(lance_err)
+    let batch = ds.take_rows(&addrs, proj).await.map_err(lance_err)?;
+    Ok((batch, addrs))
 }
 
 /// Committed rows with these `_id`s: (row address, `_pos`, `_job`, `_parent`). Hits are only

@@ -719,7 +719,17 @@ impl Server {
             BTreeMap::<String, (Vec<LeasedSet>, Vec<SetRange>)>::new(),
             BTreeMap::new(),
         );
-        for (set, (stages, set_nodes)) in fg_graph::stage_sets(graph, &planned.plan, &placement) {
+        let active: Option<BTreeSet<&str>> = planned
+            .work
+            .as_ref()
+            .map(|w| w.stages.iter().map(String::as_str).collect());
+        for (set, (mut stages, set_nodes)) in fg_graph::stage_sets(graph, &planned.plan, &placement) {
+            if let Some(a) = &active {
+                stages.retain(|s| a.contains(s.as_str()));
+            }
+            if stages.is_empty() {
+                continue;
+            }
             let (input, frags) = set_input(&index, &planned, &stages);
             let split = set_nodes.len() > 1
                 && input.is_some()
@@ -1113,11 +1123,21 @@ impl Server {
             {
                 return None;
             }
+            let active: Option<BTreeSet<&str>> = s
+                .plan
+                .work
+                .as_ref()
+                .map(|w| w.stages.iter().map(String::as_str).collect());
             let sets = fg_graph::stage_sets(&s.plan.graph, &s.plan.plan, &s.placement);
             let ok = |set: &String| {
                 sets.get(set).is_some_and(|(st, nodes)| {
-                    nodes.iter().any(|n| n == idle)
-                        && crate::placement::rebalanceable(&s.plan.plan, &s.plan.graph, st)
+                    let st: Vec<String> = match &active {
+                        Some(a) => st.iter().filter(|x| a.contains(x.as_str())).cloned().collect(),
+                        None => st.clone(),
+                    };
+                    !st.is_empty()
+                        && nodes.iter().any(|n| n == idle)
+                        && crate::placement::rebalanceable(&s.plan.plan, &s.plan.graph, &st)
                 })
             };
             let running = s
@@ -1189,10 +1209,25 @@ impl Server {
                 fg_graph::GraphIndex::new(&planned.graph)?,
             );
             let sets = fg_graph::stage_sets(&planned.graph, &planned.plan, &placement);
-            let Some((stages, _)) = sets.get(&units.set) else {
+            let Some((raw_stages, _)) = sets.get(&units.set) else {
                 return Ok(());
             };
-            let (input, frags) = set_input(&index, &planned, stages);
+            let active: Option<BTreeSet<&str>> = planned
+                .work
+                .as_ref()
+                .map(|w| w.stages.iter().map(String::as_str).collect());
+            let stages: Vec<String> = match &active {
+                Some(a) => raw_stages
+                    .iter()
+                    .filter(|x| a.contains(x.as_str()))
+                    .cloned()
+                    .collect(),
+                None => raw_stages.clone(),
+            };
+            if stages.is_empty() {
+                return Ok(());
+            }
+            let (input, frags) = set_input(&index, &planned, &stages);
             let mode = if units.after.is_some() {
                 SplitMode::Rows
             } else {

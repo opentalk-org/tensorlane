@@ -9,7 +9,7 @@ use std::sync::{Arc, LazyLock};
 use arrow::array::AsArray;
 use arrow::datatypes::UInt64Type;
 use fg_core::{Error, Key, Result};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt, stream};
 use lance::Dataset;
 use lance::dataset::ProjectionRequest;
 use parking_lot::Mutex;
@@ -83,26 +83,42 @@ impl SizeCache {
     }
 }
 
+/// Concurrency limit for S3/Lance metadata calls during `sizes()` / `storage()`.
+const STORAGE_CONCURRENCY: usize = 16;
+
 impl Tables {
     /// `{"tables": {name: {"version", "rows", "bytes", "columns", "blobs"}}}` for each of
     /// `names` (tables or `cache:<op>`) that has been written.
     pub async fn sizes(&self, names: &[String]) -> Result<Value> {
+        let entries: Vec<Option<(String, Value)>> = stream::iter(names.iter().cloned())
+            .map(|t| async move {
+                let Some(ds) = self.latest(&t).await? else {
+                    return Ok(None);
+                };
+                let version = ds.version().version;
+                let key = format!("sizes\0{}", self.uri(&t)?);
+                let v = match CACHE.get(&key, version) {
+                    Some(v) => v,
+                    None => {
+                        let d = disk_bytes_of(&ds);
+                        let blobs = self.blob_bytes_of(&t, &ds).await?.map(|b| {
+                            json!({"rows": b.rows, "sampled": b.sampled, "columns": by_name(b.columns)})
+                        });
+                        CACHE.put(
+                            &key,
+                            version,
+                            json!({"version": d.version, "rows": d.rows, "bytes": d.bytes, "columns": by_name(d.columns), "blobs": blobs}),
+                        )
+                    }
+                };
+                Ok::<_, Error>(Some((t, v)))
+            })
+            .buffer_unordered(STORAGE_CONCURRENCY)
+            .try_collect()
+            .await?;
         let mut out = serde_json::Map::new();
-        for t in names {
-            let Some(ds) = self.latest(t).await? else {
-                continue;
-            };
-            let version = ds.version().version;
-            let key = format!("sizes\0{}", self.uri(t)?);
-            let v = match CACHE.get(&key, version) {
-                Some(v) => v,
-                None => {
-                    let d = disk_bytes_of(&ds);
-                    let blobs = self.blob_bytes_of(t, &ds).await?.map(|b| json!({"rows": b.rows, "sampled": b.sampled, "columns": by_name(b.columns)}));
-                    CACHE.put(&key, version, json!({"version": d.version, "rows": d.rows, "bytes": d.bytes, "columns": by_name(d.columns), "blobs": blobs}))
-                }
-            };
-            out.insert(t.clone(), v);
+        for (t, v) in entries.into_iter().flatten() {
+            out.insert(t, v);
         }
         Ok(json!({"tables": out}))
     }
@@ -111,20 +127,37 @@ impl Tables {
     /// bytes of all its versions; `"system_tables"`; `"blobs"` and `"system"`. One listing
     /// per dataset.
     pub async fn storage(&self) -> Result<Value> {
-        let names = self.datasets().await?;
-        let mut v = self.sizes(&names).await?;
-        let on_disk =
-            futures::future::try_join_all(names.iter().map(|n| self.bytes_of_all_versions(n)))
-                .await?;
-        for (n, bytes) in names.iter().zip(on_disk) {
-            if let Some(t) = v["tables"].get_mut(n) {
-                t["on_disk"] = json!(bytes);
-                if let Ok(store) = self.store_for(n) {
-                    t["store"] = json!(store.root);
+        let unique_stores: Vec<Arc<Store>> = {
+            let mut m: BTreeMap<String, Arc<Store>> = BTreeMap::new();
+            m.insert(self.store.root.clone(), self.store.clone());
+            for p in self.placed.read().values() {
+                if let Placed::In(s) = p {
+                    m.entry(s.root.clone()).or_insert_with(|| s.clone());
                 }
             }
-        }
-        let dirs = list_dirs(&self.store, "system").await?;
+            m.into_values().collect()
+        };
+        let blob_roots: Vec<(Arc<Store>, String)> = unique_stores
+            .iter()
+            .flat_map(|s| {
+                [
+                    (s.clone(), "blobs.lance".to_string()),
+                    (s.clone(), "blobs".to_string()),
+                ]
+            })
+            .collect();
+        let (names, dirs, blob_parts, system_bytes) = tokio::try_join!(
+            self.datasets(),
+            list_dirs(&self.store, "system"),
+            async {
+                stream::iter(blob_roots)
+                    .map(|(s, rel)| async move { bytes_under(&s, &rel).await })
+                    .buffer_unordered(STORAGE_CONCURRENCY)
+                    .try_collect::<Vec<u64>>()
+                    .await
+            },
+            bytes_under(&self.store, "system"),
+        )?;
         let has_calls_recent = dirs.iter().any(|d| d == "calls_recent.lance");
         let system: Vec<String> = dirs
             .iter()
@@ -132,61 +165,100 @@ impl Tables {
             .filter(|n| *n != "calls_recent")
             .map(|n| format!("fg.{n}"))
             .collect();
-        let mut tables = self.sizes(&system).await?["tables"].take();
-        for n in &system {
-            if let Some(t) = tables.get_mut(n) {
-                t["on_disk"] =
-                    json!(bytes_under(&self.store, &format!("system/{}.lance", &n[3..])).await?);
+        let mut sys_size_names = system.clone();
+        if has_calls_recent {
+            sys_size_names.push("calls_recent".into());
+        }
+        let mut sys_disk_targets: Vec<(String, String)> = system
+            .iter()
+            .map(|n| (n.clone(), format!("system/{}.lance", &n[3..])))
+            .collect();
+        if has_calls_recent {
+            sys_disk_targets.push(("calls_recent".into(), "system/calls_recent.lance".into()));
+        }
+
+        let (mut v, on_disk, sys_sizes, sys_on_disk) = tokio::try_join!(
+            self.sizes(&names),
+            async {
+                stream::iter(names.iter().cloned())
+                    .map(|n| async move {
+                        let b = self.bytes_of_all_versions(&n).await?;
+                        Ok::<_, Error>((n, b))
+                    })
+                    .buffer_unordered(STORAGE_CONCURRENCY)
+                    .try_collect::<Vec<(String, u64)>>()
+                    .await
+            },
+            self.sizes(&sys_size_names),
+            async {
+                stream::iter(sys_disk_targets)
+                    .map(|(n, rel)| async move {
+                        let b = bytes_under(&self.store, &rel).await?;
+                        Ok::<_, Error>((n, b))
+                    })
+                    .buffer_unordered(STORAGE_CONCURRENCY)
+                    .try_collect::<Vec<(String, u64)>>()
+                    .await
+            },
+        )?;
+
+        for (n, bytes) in on_disk {
+            if let Some(t) = v["tables"].get_mut(&n) {
+                t["on_disk"] = json!(bytes);
+                if let Ok(store) = self.store_for(&n) {
+                    t["store"] = json!(store.root);
+                }
             }
         }
-        if has_calls_recent {
-            let mut recent = self.sizes(&["calls_recent".into()]).await?["tables"].take();
-            if let Some(mut r) = recent.as_object_mut().and_then(|m| m.remove("calls_recent")) {
-                let r_disk = bytes_under(&self.store, "system/calls_recent.lance").await?;
-                if let Some(c) = tables.get_mut("fg.calls") {
-                    c["rows"] =
-                        json!(c["rows"].as_u64().unwrap_or(0) + r["rows"].as_u64().unwrap_or(0));
-                    c["bytes"] =
-                        json!(c["bytes"].as_u64().unwrap_or(0) + r["bytes"].as_u64().unwrap_or(0));
-                    c["on_disk"] = json!(c["on_disk"].as_u64().unwrap_or(0) + r_disk);
-                } else if let Some(obj) = tables.as_object_mut() {
-                    r["on_disk"] = json!(r_disk);
-                    obj.insert("fg.calls".into(), r);
-                }
+        let mut tables = sys_sizes["tables"].clone();
+        let mut sys_disk: HashMap<String, u64> = sys_on_disk.into_iter().collect();
+        for n in &system {
+            if let Some(t) = tables.get_mut(n) {
+                t["on_disk"] = json!(sys_disk.remove(n).unwrap_or(0));
+            }
+        }
+        if has_calls_recent
+            && let Some(mut r) = tables
+                .as_object_mut()
+                .and_then(|m| m.remove("calls_recent"))
+        {
+            let r_disk = sys_disk.remove("calls_recent").unwrap_or(0);
+            if let Some(c) = tables.get_mut("fg.calls") {
+                c["rows"] =
+                    json!(c["rows"].as_u64().unwrap_or(0) + r["rows"].as_u64().unwrap_or(0));
+                c["bytes"] =
+                    json!(c["bytes"].as_u64().unwrap_or(0) + r["bytes"].as_u64().unwrap_or(0));
+                c["on_disk"] = json!(c["on_disk"].as_u64().unwrap_or(0) + r_disk);
+            } else if let Some(obj) = tables.as_object_mut() {
+                r["on_disk"] = json!(r_disk);
+                obj.insert("fg.calls".into(), r);
             }
         }
         v["system_tables"] = tables;
         v["store"] = json!(self.store.root);
-        let mut unique_stores: BTreeMap<String, Arc<Store>> = BTreeMap::new();
-        unique_stores.insert(self.store.root.clone(), self.store.clone());
-        for p in self.placed.read().values() {
-            if let Placed::In(s) = p {
-                unique_stores.entry(s.root.clone()).or_insert_with(|| s.clone());
-            }
-        }
-        let mut total_blobs = 0u64;
-        for s in unique_stores.values() {
-            total_blobs +=
-                bytes_under(s, "blobs.lance").await? + bytes_under(s, "blobs").await?;
-        }
-        v["blobs"] = json!(total_blobs);
-        v["system"] = json!(bytes_under(&self.store, "system").await?);
+        v["blobs"] = json!(blob_parts.into_iter().sum::<u64>());
+        v["system"] = json!(system_bytes);
         Ok(v)
     }
 
     /// The project's tables and op caches (`cache:<op>`) that have a dataset: those in its
     /// store, one listing per directory, and those placed in other store roots.
     pub async fn datasets(&self) -> Result<Vec<String>> {
-        let mut out = Vec::new();
-        for (dir, prefix) in [("tables", ""), ("cache", "cache:")] {
-            out.extend(
-                list_dirs(&self.store, dir)
-                    .await?
+        let (tables, caches) = tokio::try_join!(
+            list_dirs(&self.store, "tables"),
+            list_dirs(&self.store, "cache"),
+        )?;
+        let mut out: Vec<String> = tables
+            .iter()
+            .filter_map(|n| n.strip_suffix(".lance"))
+            .map(str::to_string)
+            .chain(
+                caches
                     .iter()
                     .filter_map(|n| n.strip_suffix(".lance"))
-                    .map(|n| format!("{prefix}{n}")),
-            );
-        }
+                    .map(|n| format!("cache:{n}")),
+            )
+            .collect();
         out.extend(self.placed.read().keys().cloned());
         out.sort();
         out.dedup();

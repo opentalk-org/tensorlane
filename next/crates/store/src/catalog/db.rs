@@ -900,7 +900,7 @@ impl Catalog {
     /// (table, v) of every `calls` row whose `cursor` is `{"version": v}` (spec 6.41).
     pub async fn cursor_versions(&self, project: &str) -> Result<Vec<(String, u64)>> {
         let q = q(
-            "SELECT tbl, cursor FROM calls WHERE project = $1 AND tbl IS NOT NULL AND cursor IS NOT NULL",
+            "SELECT c.tbl, c.cursor FROM calls c JOIN jobs j ON j.project = c.project AND j.id = c.job WHERE c.project = $1 AND c.tbl IS NOT NULL AND c.cursor IS NOT NULL AND (j.pinned != 0 OR j.status IN ('queued', 'running'))",
             &[project],
         );
         let rows: Vec<(String, String)> = self.rows(q, two).await?;

@@ -1291,65 +1291,93 @@ impl ProjectHost {
     /// `p.gc(target)` (5.55, 5.60) under `gc_lock`; every batch through the queue.
     pub async fn gc(&self, target: Option<&str>, retention: Duration) -> Result<Collected> {
         let _one = self.gc_lock.lock().await;
-        let live_versions = self
+        let live_versions: Vec<_> = self
             .jobs
             .input_versions()
             .into_iter()
             .filter_map(|(t, v)| Some((self.tables.uri(&t).ok()?, v)))
             .collect();
-        let open_fragments = self.publisher.open_fragments();
-        let idle = self.jobs.is_empty() && self.publisher.is_idle();
-        let live = fg_store::gc::Collect {
-            live_versions,
-            open_fragments,
-            idle,
-            ..Default::default()
-        };
-        *live.live_files.lock() = self.publisher.live_files();
-        let (batches, report) = fg_store::gc::collect(
-            &self.tables,
-            &self.catalog,
-            &self.name,
-            target,
-            retention,
-            SystemTime::now(),
-            &live,
-        )
-        .await?;
-        for b in batches {
-            if b.table == "blobs.lance" && !b.deletes.is_empty() {
-                if let Ok(head) = self.tables.head("blobs.lance").await {
-                    let mut dead = Vec::new();
-                    for del in &b.deletes {
-                        let fg_protocol::FragmentRef::Id(fid) = del.fragment else {
-                            continue;
-                        };
-                        if let Ok(batch) =
-                            crate::publish::read_physical(&head.dataset, fid, &["hash"]).await
-                            && let Some(col) = batch
-                                .column_by_name("hash")
-                                .and_then(|c| c.as_any().downcast_ref::<FixedSizeBinaryArray>())
-                        {
-                            for &off in &del.offsets {
-                                let i = off as usize;
-                                if i < col.len()
-                                    && !col.is_null(i)
-                                    && let Ok(k) = <[u8; 32]>::try_from(col.value(i))
-                                {
-                                    dead.push(Key(k));
+        let mut total = fg_store::gc::Collected::default();
+        for pass in 0..3 {
+            let open_fragments = self.publisher.open_fragments();
+            let idle = self.jobs.is_empty() && self.publisher.is_idle();
+            let live = fg_store::gc::Collect {
+                live_versions: live_versions.clone(),
+                open_fragments,
+                idle,
+                ..Default::default()
+            };
+            *live.live_files.lock() = self.publisher.live_files();
+            let (batches, report) = fg_store::gc::collect(
+                &self.tables,
+                &self.catalog,
+                &self.name,
+                target,
+                retention,
+                SystemTime::now(),
+                &live,
+            )
+            .await?;
+            total.jobs_collected += report.jobs_collected;
+            total.jobs_forgotten += report.jobs_forgotten;
+            total.versions_removed += report.versions_removed;
+            total.bytes_removed += report.bytes_removed;
+            total.cache_entries_removed += report.cache_entries_removed;
+            total.blobs_removed += report.blobs_removed;
+            total.copies_removed += report.copies_removed;
+            total.workers_removed += report.workers_removed;
+            total.columns_dropped += report.columns_dropped;
+            let mut had_takedown_work = false;
+            for b in batches {
+                if !b.rewrites.is_empty()
+                    && b.rewrites
+                        .iter()
+                        .any(|g| g.old.iter().any(|r| r.deletion_file.is_some()))
+                {
+                    had_takedown_work = true;
+                }
+                if matches!(b.maintenance, Some(Maintenance::DropColumns(_)))
+                    || (b.table == "blobs.lance" && (!b.deletes.is_empty() || !b.appends.is_empty()))
+                {
+                    had_takedown_work = true;
+                }
+                if b.table == "blobs.lance" && !b.deletes.is_empty() {
+                    if let Ok(head) = self.tables.head("blobs.lance").await {
+                        let mut dead = Vec::new();
+                        for del in &b.deletes {
+                            let fg_protocol::FragmentRef::Id(fid) = del.fragment else {
+                                continue;
+                            };
+                            if let Ok(batch) =
+                                crate::publish::read_physical(&head.dataset, fid, &["hash"]).await
+                                && let Some(col) = batch
+                                    .column_by_name("hash")
+                                    .and_then(|c| c.as_any().downcast_ref::<FixedSizeBinaryArray>())
+                            {
+                                for &off in &del.offsets {
+                                    let i = off as usize;
+                                    if i < col.len()
+                                        && !col.is_null(i)
+                                        && let Ok(k) = <[u8; 32]>::try_from(col.value(i))
+                                    {
+                                        dead.push(Key(k));
+                                    }
                                 }
                             }
                         }
-                    }
-                    if !dead.is_empty() {
-                        self.publisher.deleting(&dead);
-                        self.blobs.forget(&dead);
+                        if !dead.is_empty() {
+                            self.publisher.deleting(&dead);
+                            self.blobs.forget(&dead);
+                        }
                     }
                 }
+                self.submit(b).await?;
             }
-            self.submit(b).await?;
+            if !had_takedown_work || pass == 2 {
+                break;
+            }
         }
-        Ok(report)
+        Ok(total)
     }
 
     /// kept: C/host.rs:333-345. Its own `FG_RETENTION`, then `gc(None, ..)` hourly.

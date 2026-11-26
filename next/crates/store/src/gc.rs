@@ -260,16 +260,20 @@ pub async fn collect(
     {
         spared.entry(t).or_default().insert(v);
     }
-    // job → table → version of the tag it holds; pinned or running jobs for targets.
+    // job → table → (version, strong, expired) of the tag it holds; pinned, running, or latest-version jobs are strong.
+    let cutoff = micros(now.checked_sub(keep).unwrap_or(UNIX_EPOCH));
     let collected = catalog.collected(project).await?;
-    let mut tags_of: HashMap<String, Vec<(String, u64, bool)>> = HashMap::new();
+    let mut tags_of: HashMap<String, Vec<(String, u64, bool, bool)>> = HashMap::new();
     for j in jobs.iter().filter(|j| !collected.contains_key(&j.id)) {
-        let strong = j.pinned || matches!(j.status.as_str(), "queued" | "running");
+        let active = matches!(j.status.as_str(), "queued" | "running");
         for (t, v) in table_versions_of(&j.outputs) {
+            let is_latest = latest.get(&t) == Some(&v);
+            let strong = j.pinned || active || is_latest;
+            let expired = !strong && j.finished.unwrap_or(j.submitted) < cutoff;
             tags_of
                 .entry(t)
                 .or_default()
-                .push((j.id.clone(), v, strong));
+                .push((j.id.clone(), v, strong, expired));
         }
     }
 
@@ -313,9 +317,13 @@ pub async fn collect(
                 .filter(|(u, _)| *u == uri)
                 .map(|(_, v)| *v),
         );
-        let job_tags: HashMap<&str, (u64, bool)> = tags_of
+        let job_tags: HashMap<&str, (u64, bool, bool)> = tags_of
             .get(name)
-            .map(|v| v.iter().map(|(j, v, s)| (j.as_str(), (*v, *s))).collect())
+            .map(|v| {
+                v.iter()
+                    .map(|(j, v, s, exp)| (j.as_str(), (*v, *s, *exp)))
+                    .collect()
+            })
             .unwrap_or_default();
         let existing_tags = list_tags(&store, &rel).await?;
         let mut tag_versions: Vec<(String, Option<u64>)> = Vec::with_capacity(existing_tags.len());
@@ -337,10 +345,10 @@ pub async fn collect(
                 job_tags
                     .get(tag.as_str())
                     .filter(|_| active_jobs.contains(tag.as_str()))
-                    .map(|(v, _)| *v)
+                    .map(|(v, _, _)| *v)
             } else {
                 match job_tags.get(tag.as_str()) {
-                    Some((v, strong)) => (*strong || !zero).then_some(*v),
+                    Some((v, strong, expired)) => (*strong || (!zero && !*expired)).then_some(*v),
                     None if collected.contains_key(&tag) || collected_now.contains(&tag) => None,
                     None => tables.tag_version(name, &tag).await?,
                 }
@@ -400,10 +408,15 @@ pub async fn collect(
             report.versions_removed += gone.len() as u64;
         }
 
-        // Remove dangling `_refs/tags/<tag>.json` pointing at removed versions or collected jobs.
+        // Remove dangling `_refs/tags/<tag>.json` pointing at removed versions or collected/expired jobs.
         for (tag, ver) in tag_versions {
             let dangling = match ver {
-                None => is_cache || collected.contains_key(&tag) || collected_now.contains(&tag),
+                None => {
+                    is_cache
+                        || collected.contains_key(&tag)
+                        || collected_now.contains(&tag)
+                        || job_tags.get(tag.as_str()).is_some_and(|(_, _, exp)| *exp)
+                }
                 Some(v) => gone_set.contains(&v),
             };
             if dangling {

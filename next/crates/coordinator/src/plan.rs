@@ -33,6 +33,8 @@ pub struct Planned {
     pub graph: Arc<GraphSpec>,
     // changed: `jobs.inputs` values (6.43) for `JobRecords::start` and `JobEntry.inputs`.
     pub inputs: BTreeMap<String, Value>,
+    /// Validated stored views that can be restored instead of recomputed (`node_id -> version`).
+    pub restorable_views: BTreeMap<String, u64>,
 }
 
 pub struct Uncovered {
@@ -163,7 +165,7 @@ impl ProjectHost {
         };
         let recorded = async {
             self.jobs.check_recipe_conflict(&new_defined)?;
-            let restored = self.restore_views(&planned, &sp).await?;
+            let restored = self.restore_views(&planned).await?;
             if !restored.is_empty() {
                 let index = GraphIndex::new(&planned.graph)?;
                 for (id, table, did_restore) in &restored {
@@ -199,6 +201,10 @@ impl ProjectHost {
         let outputs = outputs(&index, &planned.plan);
         let col_writers = job_column_writers(&index, &planned.plan);
         let of_bases = job_of_bases(&index, &planned.plan, &outputs, planned.work.as_ref());
+        if let Some(w) = &planned.work {
+            let active: BTreeSet<&str> = w.stages.iter().map(String::as_str).collect();
+            planned.plan.listed.retain(|id| active.contains(id.as_str()));
+        }
         self.jobs.start(
             Arc::new(planned.plan.clone()),
             outputs,
@@ -487,7 +493,7 @@ impl ProjectHost {
         };
         self.check_upstream(&index, &plan, &heads).await?;
         let orphans = self.orphans(&index, &plan).await?;
-        let mut restorable_views = BTreeSet::new();
+        let mut restorable_views: BTreeMap<String, u64> = BTreeMap::new();
         if !plan.follow && plan.limit.is_none() {
             let drops = self.catalog.drops(&self.name).await?;
             for (id, key) in &plan.view_keys {
@@ -497,15 +503,15 @@ impl ProjectHost {
                 let Some(table) = index.table_of(id) else {
                     continue;
                 };
-                if self
-                    .restorable_view_version(table, key, &drops, heads.contains_key(table))
+                if let Some(v) = self
+                    .restorable_view_version(&index, id, table, key, &drops, &heads)
                     .await?
-                    .is_some()
                 {
-                    restorable_views.insert(id.clone());
+                    restorable_views.insert(id.clone(), v);
                 }
             }
         }
+        let restorable_ids: BTreeSet<String> = restorable_views.keys().cloned().collect();
         let (coverage_map, hits) = self.coverage_of(
             &index,
             &plan,
@@ -521,7 +527,7 @@ impl ProjectHost {
                 &plan,
                 &heads,
                 &orphans,
-                &restorable_views,
+                &restorable_ids,
                 &coverage_map,
             )
             .await?;
@@ -554,11 +560,16 @@ impl ProjectHost {
             &plan,
             &heads,
             &orphans,
-            &restorable_views,
+            &restorable_ids,
             &sp.hit_loop_nodes,
             &explicit,
             &coverage_map,
         );
+        if let Some(w) = &work {
+            for s in &w.stages {
+                restorable_views.remove(s);
+            }
+        }
         plan.replay_views = replay_views;
         let hits = match &work {
             None => hits,
@@ -580,6 +591,7 @@ impl ProjectHost {
                 hits,
                 graph,
                 inputs: job_inputs,
+                restorable_views,
             },
             sp,
             real,
@@ -619,13 +631,22 @@ impl ProjectHost {
             .as_ref()
             .map(|w| w.fragments.clone())
             .unwrap_or_default();
+        let active: Option<BTreeSet<&str>> = planned
+            .work
+            .as_ref()
+            .map(|w| w.stages.iter().map(String::as_str).collect());
         let sets: Vec<LeasedSet> = fg_graph::stage_sets(&planned.graph, plan, &[])
             .into_iter()
-            .map(|(set, (stages, _))| LeasedSet {
-                set,
-                stages,
-                mode: SplitMode::Home,
-                fragments: work_frags.clone(),
+            .filter_map(|(set, (mut stages, _))| {
+                if let Some(a) = &active {
+                    stages.retain(|s| a.contains(s.as_str()));
+                }
+                (!stages.is_empty()).then(|| LeasedSet {
+                    set,
+                    stages,
+                    mode: SplitMode::Home,
+                    fragments: work_frags.clone(),
+                })
             })
             .collect();
         let top = self.partitions.saturating_sub(1);
@@ -1168,6 +1189,53 @@ impl ProjectHost {
         plan: &JobPlan,
         heads: &BTreeMap<String, Head>,
     ) -> Result<()> {
+        for id in &plan.listed {
+            let NodeKind::View { sql, params, .. } = &index.node(id).kind else {
+                continue;
+            };
+            let Ok(mut stmt) = fg_store::sql::engine::parse(sql) else {
+                continue;
+            };
+            if fg_store::sql::rewrite::bind_params(
+                &mut stmt,
+                &fg_protocol::Params::Named(params.clone()),
+            )
+            .is_err()
+            {
+                continue;
+            }
+            for (t, vref) in fg_store::sql::rewrite::rewrite_versions(&mut stmt)? {
+                if fg_store::sql::external::parse_external(&t).is_some()
+                    || fg_store::sql::engine::project_table(&t).is_some()
+                {
+                    continue;
+                }
+                match vref {
+                    fg_protocol::VersionRef::Job(job) => {
+                        fg_store::sql::refs::resolve_job_ref(
+                            &self.catalog,
+                            &self.name,
+                            &job,
+                            &t,
+                            None,
+                        )
+                        .await?;
+                    }
+                    fg_protocol::VersionRef::Version(n) => {
+                        let ok = self
+                            .catalog
+                            .versions(&self.name, Some(&t))
+                            .await?
+                            .iter()
+                            .any(|r| r.version == n);
+                        if !ok {
+                            return Err(Error::VersionGone(format!("{t} at version {n}")));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         let mut recorded = Recorded::default();
         let limited = self.catalog.limited(&self.name).await?;
         let tables: BTreeSet<&str> = index
@@ -1810,13 +1878,14 @@ impl ProjectHost {
         }
         // Fixed-point propagation:
         // 1. Downstream: a listed stage reading a table whose listed producer (or needed column
-        //    writer) is running must also run so live rows/columns flow through it.
+        //    writer) is running must also run so live rows/columns flow through it. A view in
+        //    `restorable_views` is NOT kept skipped when one of its upstream stages runs.
         // 2. Upstream: a running stage that needs existing fragments of a live table needs that
         //    live table's listed producer (and its inputs' fragments) to replay them.
         loop {
             let mut changed = false;
             for id in &plan.listed {
-                if stage_set.contains(id) || is_skipped(id) {
+                if stage_set.contains(id) || (is_skipped(id) && !restorable_views.contains(id)) {
                     continue;
                 }
                 let mut need = false;
@@ -2446,16 +2515,20 @@ impl ProjectHost {
     }
 
     /// Returns the restorable version `v` of stored view `table` for `key` if a succeeded call
-    /// of this same view recorded `v`, the table currently exists on disk, was not dropped since
-    /// that call, and `v` is still present in version history.
+    /// of this same view recorded `v`, the table currently exists on disk, neither `table` nor
+    /// any transitive upstream table was dropped since that call, `v` is still present in version
+    /// history, and every direct stored input is still at the version recorded in `cursor.inputs`
+    /// (allowing only non-row-changing maintenance or unread-column-only commits).
     async fn restorable_view_version(
         &self,
+        index: &GraphIndex<'_>,
+        id: &str,
         table: &str,
         key: &Key,
         drops: &BTreeMap<String, i64>,
-        head_exists: bool,
+        heads: &BTreeMap<String, Head>,
     ) -> Result<Option<u64>> {
-        if !head_exists {
+        if !heads.contains_key(table) {
             return Ok(None);
         }
         let Some(call) = self
@@ -2467,8 +2540,10 @@ impl ProjectHost {
             return Ok(None);
         };
         let call_ts = call.finished.unwrap_or(call.started);
-        if drops.get(table).is_some_and(|&d| d >= call_ts) {
-            return Ok(None);
+        for u in upstream_tables(index, id) {
+            if drops.get(&u).is_some_and(|&d| d >= call_ts) {
+                return Ok(None);
+            }
         }
         let cursor: Value = call
             .cursor
@@ -2491,47 +2566,73 @@ impl ProjectHost {
         if !has_v {
             return Ok(None);
         }
+        let recorded_inputs = cursor.get("inputs").and_then(|m| m.as_object());
+        for (in_tbl, read_cols) in index.reads(index.node(id)) {
+            if in_tbl.starts_with("fg.")
+                || fg_store::sql::external::parse_external(in_tbl).is_some()
+                || fg_store::sql::engine::project_table(in_tbl).is_some()
+            {
+                continue;
+            }
+            let rec_v = recorded_inputs
+                .and_then(|m| m.get(in_tbl))
+                .and_then(|x| x.as_u64());
+            let cur_v = heads.get(in_tbl).map(|h| h.version).unwrap_or(0);
+            if cur_v == 0 {
+                if rec_v.is_some_and(|rv| rv > 0) {
+                    return Ok(None);
+                }
+                continue;
+            }
+            let Some(rv) = rec_v.filter(|&rv| rv > 0) else {
+                return Ok(None);
+            };
+            if cur_v < rv {
+                return Ok(None);
+            }
+            if cur_v > rv {
+                let versions = self.catalog.versions(&self.name, Some(in_tbl)).await?;
+                let unchanged = versions
+                    .iter()
+                    .filter(|vr| vr.version > rv && vr.version <= cur_v)
+                    .all(|vr| {
+                        matches!(
+                            vr.kind,
+                            VersionKind::Compact
+                                | VersionKind::Index
+                                | VersionKind::Widen
+                                | VersionKind::Move
+                                | VersionKind::Records
+                        ) || (vr.kind == VersionKind::Job
+                            && !vr.columns.is_empty()
+                            && read_cols.as_ref().is_some_and(|cs| {
+                                vr.columns.iter().all(|c| !cs.contains(&c.as_str()))
+                            }))
+                    });
+                if !unchanged {
+                    return Ok(None);
+                }
+            }
+        }
         Ok(Some(v))
     }
 
     /// 6.41: a listed stored view whose call key has a `Succeeded` call naming version v is restored to v.
-    async fn restore_views(
-        &self,
-        planned: &Planned,
-        sp: &StreamingPlan,
-    ) -> Result<Vec<(String, String, bool)>> {
-        if planned.plan.follow || planned.plan.limit.is_some() {
+    async fn restore_views(&self, planned: &Planned) -> Result<Vec<(String, String, bool)>> {
+        if planned.plan.follow || planned.plan.limit.is_some() || planned.restorable_views.is_empty()
+        {
             return Ok(Vec::new());
         }
         let index = GraphIndex::new(&planned.graph)?;
-        let drops = self.catalog.drops(&self.name).await?;
         let mut out = Vec::new();
-        for id in &planned.plan.listed {
-            let (NodeKind::View { store: true, .. }, Some(table)) =
-                (&index.node(id).kind, index.table_of(id))
-            else {
-                continue;
-            };
-            if upstream_refreshed(&index, &planned.plan, id) {
-                continue;
-            }
-            let Some((.., key, _)) = sp
-                .identities
-                .iter()
-                .find(|(t, c, ..)| t == table && c.is_empty())
-            else {
+        for (id, &v) in &planned.restorable_views {
+            let Some(table) = index.table_of(id) else {
                 continue;
             };
             let head = match self.tables.head(table).await {
                 Ok(h) => h,
                 Err(Error::NotFound(_)) => continue,
                 Err(e) => return Err(e),
-            };
-            let Some(v) = self
-                .restorable_view_version(table, key, &drops, true)
-                .await?
-            else {
-                continue;
             };
             let held_v = head.version;
             let already_at_v = held_v == v
@@ -3145,6 +3246,39 @@ fn upstream_refreshed(index: &GraphIndex<'_>, plan: &JobPlan, id: &str) -> bool 
         }
     }
     false
+}
+
+/// Every table name read transitively upstream of `id`, plus `id`'s own output table.
+fn upstream_tables(index: &GraphIndex<'_>, id: &str) -> BTreeSet<String> {
+    let mut tables = BTreeSet::new();
+    if let Some(t) = index.table_of(id) {
+        tables.insert(t.to_string());
+    }
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![id.to_string()];
+    while let Some(cur) = stack.pop() {
+        let Ok(node) = index.try_node(&cur) else {
+            continue;
+        };
+        for (table, cols) in index.reads(node) {
+            tables.insert(table.to_string());
+            for p in index.producers(table) {
+                if visited.insert(p.clone()) {
+                    stack.push(p.clone());
+                }
+            }
+            if let Ok(spec) = index.table(table) {
+                for c in &spec.columns {
+                    if cols.as_ref().is_none_or(|cs| cs.contains(&c.name.as_str()))
+                        && visited.insert(c.node.clone())
+                    {
+                        stack.push(c.node.clone());
+                    }
+                }
+            }
+        }
+    }
+    tables
 }
 
 fn expand_calls(index: &GraphIndex<'_>, plan: &JobPlan) -> Vec<(String, (String, String))> {

@@ -20,9 +20,23 @@ signature.
 6. Let failures raise. Never catch an exception in an op to return it as a value (an
    error row, a score of -1, `None`): a returned value is a result and is cached. A
    raised error is retried, kept out of the cache and computed again by the next run.
-7. Name a table, column or view only when something reads it by that name. A name stores
-   and caches; a filter or step nothing else reads stays unnamed or `store=False`. Rows of
+7. Name and store only real boundaries — avoid table/view sprawl. Use computed columns
+   (`t["col"] = op(...)`) for 1→1 enrichments, `store=False` on views for filters,
+   renames, queues and threshold tweaks, and unnamed intermediate op calls so cheap steps
+   fuse in memory. Only `store=True` at expensive checkpoints, set-based aggregations
+   (`GROUP BY`/`DISTINCT`) reused downstream, or views that hold op columns. Rows of
    several ops or tables go into one table with `p.table("<table>", X)` per writer.
+8. Design ops for cache reuse and speed: pass only the exact columns/fields and `init`
+   params that change the output (never whole rows or global configs), keep op modules
+   pure and isolated from unrelated imports, return typed primitives/dataclasses (not
+   JSON strings), `yield` in 1→N/N→M ops to stream, use class `__init__` + `fg.Batch`
+   for GPU/vectorized work, and `async def` + `concurrency=` for I/O-bound ops
+   ([pipeline.md](references/pipeline.md)).
+9. Keep data in tables, never in `fg.secret`. `fg.secret("NAME")` is strictly for
+   credentials (API keys, tokens, passwords) — never serialize a table, proxy list or
+   dataset into a secret or write side-channel sync scripts (`--sync-secret`) to smuggle
+   table rows around the graph. Everything that is data belongs in a Fieldgraph table so
+   SQL, lineage and `fg graph` stay intact.
 
 ## Loop
 

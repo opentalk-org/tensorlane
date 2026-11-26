@@ -1701,3 +1701,112 @@ def test_dropped_stored_view_and_duplicate_sql_view_with_op_column(p):
     got3 = rows(p, "SELECT _id, fetched FROM smoke_r2_v2 ORDER BY _id")
     assert len(got3) == 5
     assert got3[0] == {"_id": "r0", "fetched": {"ok": True, "label": "ok:0"}}
+
+
+def test_downstream_stored_view_recomputes_after_upstream_drop_and_growth(p):
+    """Dropping/recreating an upstream stored view and growing an intermediate table must not leave
+    a downstream stored view stuck at its pre-drop version."""
+    p.table(
+        "import_datasets",
+        [{"id": f"d{i}", "name": f"ds{i}", "keep": i < 2} for i in range(5)],
+    )
+    allowed = p.view(
+        "import_datasets_allowed",
+        "SELECT * FROM import_datasets WHERE keep",
+        store=True,
+    )
+
+    @fg.op
+    def expand_files(ds_name: str) -> Iterator[dict]:
+        for k in range(3):
+            yield {"file_name": f"{ds_name}_{k}"}
+
+    files = p.table("import_files", expand_files(allowed["name"]))
+    chosen_sql = (
+        "SELECT 'c:' || f._id AS _id, f.file_name, d.name AS ds "
+        "FROM import_files f JOIN import_datasets d ON f._parent = d._id"
+    )
+    chosen = p.view("import_chosen", chosen_sql, store=True)
+
+    j1 = p.run(allowed, files, chosen).wait()
+    assert j1.status == "succeeded", j1._error
+    assert len(rows(p, "SELECT _id FROM import_datasets_allowed")) == 2
+    assert len(rows(p, "SELECT _id FROM import_files")) == 6
+    assert len(rows(p, "SELECT _id FROM import_chosen")) == 6
+
+    # Drop and broaden the upstream view so import_files grows from 6 -> 15 rows while
+    # import_chosen was NOT dropped.
+    p.drop("import_datasets_allowed")
+    allowed2 = p.view(
+        "import_datasets_allowed",
+        "SELECT * FROM import_datasets",
+        store=True,
+    )
+    files2 = p.table("import_files", expand_files(allowed2["name"]))
+    j2 = p.run(allowed2, files2).wait()
+    assert j2.status == "succeeded", j2._error
+    assert len(rows(p, "SELECT _id FROM import_files")) == 15
+
+    # Now run downstream stored view import_chosen: must recompute to 15 rows (not stay stale at 6).
+    chosen2 = p.view("import_chosen", chosen_sql, store=True)
+    j3 = p.run(chosen2).wait()
+    assert j3.status == "succeeded", j3._error
+    assert len(rows(p, "SELECT _id FROM import_chosen")) == 15
+
+
+def test_set_view_with_column_op_after_drop_and_partial_update(p):
+    """After dropping a stored GROUP BY view with a column op, subsequent partial updates (where
+    existing rows live in fragment id > 0) must keep their real fragment id and never fail with
+    `Storage: no fragment 0`."""
+    raw = p.table(
+        "proxy_raw",
+        [
+            {"id": "c1", "endpoint": "e1", "proto": "http"},
+            {"id": "c2", "endpoint": "e2", "proto": "http"},
+            {"id": "c3", "endpoint": "e3", "proto": "http"},
+        ],
+    )
+    uniq_sql = (
+        "SELECT endpoint AS _id, endpoint, min(proto) AS proto "
+        "FROM proxy_raw GROUP BY endpoint"
+    )
+    good_sql = "SELECT _id, endpoint, chk FROM proxy_uniq WHERE chk > 0"
+
+    @fg.op
+    def check_ep(endpoint: str) -> int:
+        return int(endpoint[1:])
+
+    def build():
+        u = p.view("proxy_uniq", uniq_sql, store=True)
+        u["chk"] = check_ep(u.endpoint)
+        return u, p.view("proxies_out", good_sql, store=True)
+
+    # First run creates fragment 0.
+    j1 = p.run(*build()).wait()
+    assert j1.status == "succeeded", j1._error
+    assert len(rows(p, "SELECT _id FROM proxies_out")) == 3
+
+    # Drop both views so the recreated proxy_uniq gets a fragment id > 0 (no fragment 0).
+    p.drop("proxies_out")
+    p.drop("proxy_uniq")
+    j2 = p.run(*build()).wait()
+    assert j2.status == "succeeded", j2._error
+    assert len(rows(p, "SELECT _id FROM proxies_out")) == 3
+
+    # Partial update: delete e1, keep e2 & e3 unchanged (in fragment id > 0), add e4 & e5.
+    raw.delete("c1")
+    raw.append(
+        [
+            {"id": "c4", "endpoint": "e4", "proto": "http"},
+            {"id": "c5", "endpoint": "e5", "proto": "http"},
+        ]
+    )
+    j3 = p.run(*build()).wait()
+    assert j3.status == "succeeded", j3._error
+    got = rows(p, "SELECT _id, chk FROM proxies_out ORDER BY _id")
+    assert got == [
+        {"_id": "e2", "chk": 2},
+        {"_id": "e3", "chk": 3},
+        {"_id": "e4", "chk": 4},
+        {"_id": "e5", "chk": 5},
+    ]

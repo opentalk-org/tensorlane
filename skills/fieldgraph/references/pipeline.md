@@ -60,7 +60,11 @@ print(job.status)
 - Stateful ops are classes with `__init__`, `__call__`, and optional `close()`. Bind
   init arguments (constants or upstream `Value`s) with `fg.op(Cls, init={"k": v})`.
 - Pass credentials with `fg.secret("NAME")` (set via `fg secret set`): resolved on the
-  worker and never hashed into cache keys.
+  worker and never hashed into cache keys. Use `fg.secret` **only** for credentials (API
+  keys, auth tokens, passwords) — never serialize tables, proxy lists, or datasets into a
+  secret or sync a table into a secret with a script. Keep data (including proxy pools) as
+  ordinary Fieldgraph tables so SQL, lineage, and the pipeline graph stay visible and
+  honest.
 - Partition a streaming op per key with `fg.op(f, by="col")`. Store a specific table in
   another bucket/root with `p.table("t", ..., store="<uri>")`. For a long-lived
   bidirectional service (e.g. a live evaluator or agent), attach with `p.actor(...)` and
@@ -113,3 +117,57 @@ import fieldgraph as fg
 p = fg.project("<name>", store="<store>")
 p.drop("long_words")
 ```
+
+## Writing reusable, fast ops (without table sprawl)
+
+### 1. Narrow inputs and isolated code (cache reuse)
+- **Pass only the columns and fields the op actually uses** (`t.audio`, `t.meta.lang`, not
+  the whole row `t` or a global `CONFIG` object). Every argument and `init` entry enters
+  the cell key and is projected from Lance: passing extra fields both wastes I/O (including
+  blob fetches) and invalidates the cache whenever unrelated config or columns change.
+- **Keep op code small, pure and isolated.** Fieldgraph hashes every function an op reaches
+  and the package versions it imports (`fg.ops.reaches`). Do not dump many ops into one
+  shared `utils.py` that imports heavy libraries at top level — editing an unrelated helper
+  or bumping an unrelated package will invalidate every op that reaches it. Give distinct
+  heavy stacks separate `p.worker(..., env=...)` lockfiles.
+- **Split expensive work from frequently-tweaked rules.** Put slow/GPU/network work in a
+  reusable op (`transcribe`, `embed`, `rate`, `fetch`), and put thresholds, regexes,
+  filtering and subset selection in `store=False` SQL views on top. Tweaking a filter or
+  weight then costs milliseconds and recomputes zero cached cells.
+- **Return typed dataclasses or flat primitives, never opaque JSON strings.** Typed outputs
+  become columnar Arrow structs so SQL can filter/project individual fields without reading
+  the rest, and downstream ops can depend on just one field (`t.asr.language`).
+
+### 2. Avoid 30-table sprawl
+- **Enrich in place with computed columns (`t["col"] = op(...)`)** instead of creating a
+  new table for every 1→1 step. Lance merges only the new column onto `t`'s fragments with
+  zero data duplication.
+- **Default to `store=False` for views** that filter, rename, project, reshape queues, or
+  join cheaply. Creating a stored view (`store=True`) makes a new Lance dataset on object
+  storage, adds commit/listing overhead, and clutters `fg.tables`.
+- **Store a view (`store=True`) only when** it materializes an expensive set-based query
+  (`GROUP BY`, `DISTINCT`, `ORDER BY`) reused by multiple jobs, needs computed op columns
+  attached to it (`v["col"] = ...`), or is a durable project output.
+- **Fuse cheap sequential transforms.** Leave intermediate op calls unnamed (they fuse in
+  memory with zero storage) or fold small cleanups into one op / one SQL expression. Never
+  create a stored table just to tweak one column or filter.
+
+### 3. Throughput and execution efficiency
+- **I/O-bound ops (HTTP, scraping, downloads):** write `async def` with `concurrency=32..128`
+  and non-blocking I/O (`httpx`/`aiohttp`, `asyncio.create_subprocess_exec`). Never block
+  an `async def` op with synchronous `requests` or `time.sleep`.
+- **GPU and vectorized CPU ops:** make the op a class that loads the model once in
+  `__init__`, and add `batch=fg.Batch(max_items=..., max_cost=..., cost=...)` so Python
+  runs per batch, sorts variable-length items by cost (e.g. audio duration) to avoid
+  padding waste, and auto-splits on OOM.
+- **CPU-bound Python ops:** scale with `p.worker(..., count=N)` (set
+  `OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1` on `fg node`) plus `batch=fg.Batch(...)` to
+  amortize IPC/Python overhead.
+- **Stream with `yield`, give stable `id`s.** In 1→N / N→M ops, `yield` rows as they arrive
+  instead of buffering a full list so downstream stages run in parallel with bounded memory.
+  Give yielded rows deterministic `id`s so reruns preserve downstream caches.
+- **Never fetch blobs you don't read**, and set `disk_cache=True` on tables/views whose
+  blobs are read repeatedly on the same machine.
+- **Iterate cheaply:** validate edits with `limit=20` (those 20 cells stay cached for the
+  full run), use `keep=[op]` when speeding up an op without changing outputs, and use
+  `refresh={op: slice_view}` with `keep=[op]` to recompute only an affected subset.

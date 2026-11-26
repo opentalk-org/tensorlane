@@ -1479,7 +1479,7 @@ async fn read_input(
         }
         let n = batch.num_rows() as u64;
         count_read(&ctx, &read_ops, n);
-        let frag = ctx
+        let mut frag = ctx
             .lease
             .sets
             .iter()
@@ -1487,14 +1487,20 @@ async fn read_input(
             .and_then(|s| s.fragments.get(&table))
             .and_then(|fs| fs.first())
             .copied()
-            .map(FragmentRef::Id)
-            .or_else(|| {
-                ctx.lease
-                    .inputs
-                    .get(&table)
-                    .filter(|h| h.version > 0)
-                    .map(|_| FragmentRef::Id(0))
-            });
+            .map(FragmentRef::Id);
+        if frag.is_none()
+            && ctx
+                .lease
+                .inputs
+                .get(&table)
+                .is_some_and(|h| h.version > 0)
+        {
+            frag = ctx
+                .open_input(&table)
+                .await
+                .ok()
+                .and_then(|ds| ds.manifest().fragments.first().map(|f| FragmentRef::Id(f.id)));
+        }
         send_all(&readers, live.as_ref(), Msg::rows(batch, true, frag)).await?;
         if let Some(fragment) = frag {
             send_all(
