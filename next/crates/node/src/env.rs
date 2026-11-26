@@ -12,11 +12,55 @@ use std::process::Command;
 
 use fg_core::{Error, Result};
 
-/// The machine's cache root.
+/// The machine's cache root: `FG_CACHE_ROOT`, else `/var/cache/fg` when writable, else
+/// `$XDG_CACHE_HOME/fg` or `$HOME/.cache/fg` for non-root nodes.
 pub fn cache_root() -> PathBuf {
-    std::env::var_os("FG_CACHE_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/var/cache/fg"))
+    cache_root_from(
+        std::env::var_os("FG_CACHE_ROOT"),
+        Path::new("/var/cache/fg"),
+        std::env::var_os("XDG_CACHE_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+fn cache_root_from(
+    explicit: Option<std::ffi::OsString>,
+    system: &Path,
+    xdg: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> PathBuf {
+    if let Some(root) = explicit.filter(|v| !v.is_empty()) {
+        return PathBuf::from(root);
+    }
+    if writable_dir(system) {
+        return system.to_path_buf();
+    }
+    if let Some(xdg) = xdg.filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("fg");
+    }
+    if let Some(home) = home.filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join(".cache/fg");
+    }
+    system.to_path_buf()
+}
+
+fn writable_dir(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".fg-write-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 /// A built environment: the Python to run workers with.
@@ -297,5 +341,31 @@ mod tests {
         let env = bare(&root, "3.12.1").unwrap();
         assert_eq!(env.dir.as_deref(), Some(bare_dir.as_path()));
         assert!(!root.join("envs").join("python-3.12.1.lock").exists());
+    }
+
+    #[test]
+    fn cache_root_falls_back_to_user_cache_when_system_dir_is_unwritable() {
+        let dir = tempfile::tempdir().unwrap();
+        let writable = dir.path().join("sys-ok");
+        assert_eq!(
+            cache_root_from(None, &writable, None, Some("/tmp/h".into())),
+            writable
+        );
+        assert_eq!(
+            cache_root_from(Some("/custom/fg".into()), &writable, None, None),
+            PathBuf::from("/custom/fg")
+        );
+        // A path whose parent is an ordinary file cannot be created as a directory.
+        let blocker = dir.path().join("file");
+        std::fs::write(&blocker, b"x").unwrap();
+        let unwritable = blocker.join("fg");
+        assert_eq!(
+            cache_root_from(None, &unwritable, Some("/tmp/xdg".into()), Some("/tmp/h".into())),
+            PathBuf::from("/tmp/xdg/fg")
+        );
+        assert_eq!(
+            cache_root_from(None, &unwritable, None, Some("/tmp/h".into())),
+            PathBuf::from("/tmp/h/.cache/fg")
+        );
     }
 }
