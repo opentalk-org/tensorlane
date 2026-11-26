@@ -2637,7 +2637,7 @@ impl Publisher {
         let is_none_col = head
             .schema
             .field_with_name(col_name)
-            .is_ok_and(|f| f.metadata().contains_key(fg_store::tables::schema::NO_VALUES));
+            .is_ok_and(fg_store::tables::schema::is_no_values);
         let col_fid = head.dataset.schema().field(col_name).map(|f| f.id);
         let one_schema = Arc::new(arrow_schema::Schema::new(vec![w.clone().with_nullable(true)]));
         let mut files = Vec::new();

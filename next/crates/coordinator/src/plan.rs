@@ -164,8 +164,27 @@ impl ProjectHost {
         let recorded = async {
             self.jobs.check_recipe_conflict(&new_defined)?;
             let restored = self.restore_views(&planned, &sp).await?;
-            if let Some(w) = &mut planned.work {
-                w.stages.retain(|s| !restored.contains(s));
+            if !restored.is_empty() {
+                let index = GraphIndex::new(&planned.graph)?;
+                for (id, table, did_restore) in &restored {
+                    planned.plan.listed.remove(id);
+                    planned.plan.live_tables.remove(table);
+                    if let Some(w) = &mut planned.work {
+                        w.stages.retain(|s| s != id);
+                        let needed = w.stages.iter().any(|s| {
+                            index.table_of(s) == Some(table.as_str())
+                                || index.reads(index.node(s)).iter().any(|(t, _)| *t == table)
+                        });
+                        if needed
+                            && let Ok(head) = self.tables.head(table).await
+                        {
+                            planned.plan.fixed.insert(table.clone(), head.version);
+                            if *did_restore || !w.fragments.contains_key(table) {
+                                w.fragments.insert(table.clone(), fragment_ids(&head));
+                            }
+                        }
+                    }
+                }
             }
             if planned.work.as_ref().is_some_and(|w| w.stages.is_empty()) {
                 planned.work = None;
@@ -470,21 +489,18 @@ impl ProjectHost {
         let orphans = self.orphans(&index, &plan).await?;
         let mut restorable_views = BTreeSet::new();
         if !plan.follow && plan.limit.is_none() {
+            let drops = self.catalog.drops(&self.name).await?;
             for (id, key) in &plan.view_keys {
                 if upstream_refreshed(&index, &plan, id) {
                     continue;
                 }
-                if let Some(call) = self
-                    .catalog
-                    .find_call(&self.name, key)
+                let Some(table) = index.table_of(id) else {
+                    continue;
+                };
+                if self
+                    .restorable_view_version(table, key, &drops, heads.contains_key(table))
                     .await?
-                    .filter(|c| c.status == "succeeded")
-                    && call
-                        .cursor
-                        .as_deref()
-                        .and_then(|c| serde_json::from_str::<Value>(c).ok())
-                        .and_then(|v| v.get("version").and_then(|v| v.as_u64()))
-                        .is_some()
+                    .is_some()
                 {
                     restorable_views.insert(id.clone());
                 }
@@ -2429,14 +2445,67 @@ impl ProjectHost {
             .filter(|b| b.len() <= ROWS_IN_LEASE)
     }
 
+    /// Returns the restorable version `v` of stored view `table` for `key` if a succeeded call
+    /// of this same view recorded `v`, the table currently exists on disk, was not dropped since
+    /// that call, and `v` is still present in version history.
+    async fn restorable_view_version(
+        &self,
+        table: &str,
+        key: &Key,
+        drops: &BTreeMap<String, i64>,
+        head_exists: bool,
+    ) -> Result<Option<u64>> {
+        if !head_exists {
+            return Ok(None);
+        }
+        let Some(call) = self
+            .catalog
+            .find_view_call(&self.name, table, key)
+            .await?
+            .filter(|c| c.status == "succeeded")
+        else {
+            return Ok(None);
+        };
+        let call_ts = call.finished.unwrap_or(call.started);
+        if drops.get(table).is_some_and(|&d| d >= call_ts) {
+            return Ok(None);
+        }
+        let cursor: Value = call
+            .cursor
+            .as_deref()
+            .and_then(|c| serde_json::from_str(c).ok())
+            .unwrap_or_default();
+        let Some(v) = cursor
+            .get("version")
+            .and_then(|v| v.as_u64())
+            .filter(|&v| v > 0)
+        else {
+            return Ok(None);
+        };
+        let has_v = self
+            .catalog
+            .versions(&self.name, Some(table))
+            .await?
+            .iter()
+            .any(|vr| vr.version == v);
+        if !has_v {
+            return Ok(None);
+        }
+        Ok(Some(v))
+    }
+
     /// 6.41: a listed stored view whose call key has a `Succeeded` call naming version v is restored to v.
     async fn restore_views(
         &self,
         planned: &Planned,
         sp: &StreamingPlan,
-    ) -> Result<BTreeSet<String>> {
+    ) -> Result<Vec<(String, String, bool)>> {
+        if planned.plan.follow || planned.plan.limit.is_some() {
+            return Ok(Vec::new());
+        }
         let index = GraphIndex::new(&planned.graph)?;
-        let mut out = BTreeSet::new();
+        let drops = self.catalog.drops(&self.name).await?;
+        let mut out = Vec::new();
         for id in &planned.plan.listed {
             let (NodeKind::View { store: true, .. }, Some(table)) =
                 (&index.node(id).kind, index.table_of(id))
@@ -2453,23 +2522,18 @@ impl ProjectHost {
             else {
                 continue;
             };
-            let Some(call) = self
-                .catalog
-                .find_call(&self.name, key)
+            let head = match self.tables.head(table).await {
+                Ok(h) => h,
+                Err(Error::NotFound(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            let Some(v) = self
+                .restorable_view_version(table, key, &drops, true)
                 .await?
-                .filter(|c| c.status == "succeeded")
             else {
                 continue;
             };
-            let cursor: Value = call
-                .cursor
-                .as_deref()
-                .and_then(|c| serde_json::from_str(c).ok())
-                .unwrap_or_default();
-            let Some(v) = cursor.get("version").and_then(|v| v.as_u64()) else {
-                continue;
-            };
-            let held_v = self.tables.held(table).map(|h| h.version).unwrap_or(0);
+            let held_v = head.version;
             let already_at_v = held_v == v
                 || (held_v > v
                     && self
@@ -2491,16 +2555,18 @@ impl ProjectHost {
                     ))
                 })??;
             }
-            out.insert(id.clone());
+            out.push((id.clone(), table.to_string(), !already_at_v));
         }
         Ok(out)
     }
 
     async fn current_recipes(&self) -> Result<BTreeMap<String, String>> {
+        let drops = self.catalog.drops(&self.name).await?;
         let mut out = BTreeMap::new();
         for r in self.catalog.recipes(&self.name).await? {
             let key = format!("{}.{}", r.table_name, r.column);
-            match r.removed() {
+            let dropped = drops.get(&r.table_name).is_some_and(|d| *d >= r.defined);
+            match r.removed() || dropped {
                 true => drop(out.remove(&key)),
                 false => drop(out.insert(key, r.version)),
             }

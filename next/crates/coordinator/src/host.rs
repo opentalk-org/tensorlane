@@ -1052,7 +1052,9 @@ impl ProjectHost {
         for b in std::mem::take(&mut plan.batches) {
             self.submit(b).await?;
         }
-        plan.finish(&self.tables, &self.catalog, &self.name).await
+        plan.finish(&self.tables, &self.catalog, &self.name).await?;
+        self.coverage.lock().unwrap().forget_table(name);
+        self.reload_definitions().await
     }
 
     /// `del t[col]`: removes a computed column's recipe (cached values stay until GC),
@@ -2086,9 +2088,10 @@ fn json_of(d: &Described) -> Value {
 
 /// kept: C/diagram.rs:227, + `project`. Every job's graph merged (a later job's box wins), minus dropped names.
 async fn history(catalog: &Catalog, project: &str) -> Result<Described> {
+    let drops = catalog.drops(project).await?;
     let current: BTreeSet<String> = latest(catalog.recipes(project).await?)
         .iter()
-        .filter(|r| !r.removed())
+        .filter(|r| !r.removed() && drops.get(&r.table_name).is_none_or(|d| *d < r.defined))
         .map(|r| format!("{}.{}", r.table_name, r.column))
         .collect();
     let mut all = vec![];
@@ -2187,12 +2190,16 @@ async fn history(catalog: &Catalog, project: &str) -> Result<Described> {
             d.diagram.edges.push(e);
         }
     }
-    // plan gap: "defined again" = a current recipe names the table (no store `definitions`).
-    let dropped: BTreeSet<String> = catalog
-        .drops(project)
+    let live: BTreeSet<String> = catalog
+        .tables(project)
         .await?
+        .into_iter()
+        .map(|t| t.name)
+        .chain(catalog.views(project).await?.into_iter().map(|v| v.name))
+        .collect();
+    let dropped: BTreeSet<String> = drops
         .into_keys()
-        .filter(|n| !current.iter().any(|c| c.split('.').next() == Some(n)))
+        .filter(|n| !live.contains(n) && !current.iter().any(|c| c.split('.').next() == Some(n)))
         .collect();
     let gone = |k: &str| {
         dropped.contains(

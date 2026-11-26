@@ -717,6 +717,7 @@ impl JobPool {
             ("MASTER_ADDR", "127.0.0.1"), ("MASTER_PORT", &port)];
         let mut cmd = tokio::process::Command::new(&i.python);
         cmd.args(["-m", "fieldgraph.workers"])
+            .stdin(std::process::Stdio::null())
             .envs(env)
             .kill_on_drop(true);
         if let Some(pp) = i.threads.pythonpath() {

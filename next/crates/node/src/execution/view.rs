@@ -1295,7 +1295,7 @@ impl ViewOp {
         let Some(self_ds) = self.open_self(ctx).await? else {
             return Ok(None);
         };
-        if RefTarget::of(&self_ds).is_some() {
+        if self_ds.manifest().fragments.is_empty() || RefTarget::of(&self_ds).is_some() {
             return Ok(None);
         }
         let Some(prev) = self.prev_inputs(ctx).await? else {

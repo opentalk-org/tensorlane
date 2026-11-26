@@ -36,7 +36,7 @@ use crate::tables::indexes::{ID_INDEX, probe_ids};
 use crate::tables::read::{
     by_ids, existing_rows, pos_at, read_physical, row_hashes, sort_by_pos, unindexed_fragments,
 };
-use crate::tables::schema::{NO_VALUES, cast_unified, check_kinds, read_file_schema, unify};
+use crate::tables::schema::{NO_VALUES, cast_unified, check_kinds, is_no_values, read_file_schema, unify};
 use crate::{lance_err, new_uuid, store_err};
 
 /// Rows to delete in one fragment, as offsets in the fragment's current post-image.
@@ -533,7 +533,7 @@ pub async fn sync_literal(
     for (f, c) in user.schema().fields().iter().zip(user.columns()) {
         let (cast_col, field) = match head.schema.field_with_name(f.name()) {
             Ok(s)
-                if !s.metadata().contains_key(NO_VALUES)
+                if !is_no_values(s)
                     && c.null_count() < c.len()
                     && s.data_type() != f.data_type()
                     && unify(s.data_type(), f.data_type()).as_ref() == Some(s.data_type()) =>
@@ -752,8 +752,8 @@ fn file_columns(
         let st = stored.data_type();
         let (col, meta) = if col.null_count() == col.len() {
             (new_null_array(st, col.len()), stored.metadata().clone())
-        } else if stored.metadata().contains_key(NO_VALUES) {
-            // An `fg.none` column accepts any non-null Arrow type; drop `fg.none` and mark
+        } else if is_no_values(stored) {
+            // An `fg.none`/`Null` column accepts any non-null Arrow type; drop `fg.none` and mark
             // schema changed even when the incoming type is Utf8.
             changed = true;
             let mut m = f.metadata().clone();

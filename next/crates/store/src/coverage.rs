@@ -36,6 +36,13 @@ impl Coverage {
         c
     }
 
+    /// Clears all in-memory coverage rows for `table` (e.g. on `p.drop`).
+    pub fn forget_table(&mut self, table: &str) {
+        self.rows.retain(|(t, _), _| t != table);
+        self.uncovered.retain(|(t, _), _| t != table);
+        self.carried.retain(|(t, _), _| t != table);
+    }
+
     /// Uncovered fragment ids of `(table, consumer)` among the table's current live `fragments`:
     /// any fragment absent from `rows` (e.g. after a restart or for a newly added op), marked
     /// uncovered, or covered under a different base / later version.

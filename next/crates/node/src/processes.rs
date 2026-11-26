@@ -779,6 +779,7 @@ impl NodeHost {
                 };
                 let mut cmd = tokio::process::Command::new(&argv[0]);
                 cmd.args(&argv[1..])
+                    .stdin(std::process::Stdio::null())
                     .env_clear()
                     .envs(std::env::vars().filter(|(k, v)| passed(k, v)))
                     .envs(l.env.iter().filter(|(k, _)| !is_cloud_credential(k)))

@@ -325,6 +325,22 @@ impl Catalog {
             .await
     }
 
+    pub async fn find_view_call(
+        &self,
+        project: &str,
+        table: &str,
+        call_key: &Key,
+    ) -> Result<Option<CallRow>> {
+        let q = sql!(
+            "{CALL_SELECT} WHERE project = $1 AND call_key = $2 AND op = $3 ORDER BY started DESC LIMIT 1"
+        );
+        self.opt(
+            q.bind(project).bind(call_key.to_hex()).bind(table),
+            call_row,
+        )
+        .await
+    }
+
     /// The newest succeeded call of a call site; reads `calls_by_base` alone.
     pub async fn latest_call(&self, project: &str, base: &Key) -> Result<Option<CallRow>> {
         let q = sql!(
@@ -1319,13 +1335,23 @@ impl CatalogTx<'_> {
         self.run(q.bind(now_micros())).await.map(drop)
     }
 
-    /// Records that `p.drop` removed the table or view `name` now (a `drops` row).
+    /// Records that `p.drop` removed the table or view `name` now (a `drops` row)
+    /// and removes its current definition from `tables` and `views`.
     pub async fn drop_table(&mut self, project: &str, name: &str) -> Result<()> {
         let q = q(
             "INSERT INTO drops (project, name, dropped) VALUES ($1, $2, $3) ON CONFLICT (project, name) DO UPDATE SET dropped = excluded.dropped",
             &[project, name],
         );
-        self.run(q.bind(now_micros())).await.map(drop)
+        self.run(q.bind(now_micros())).await?;
+        for sql in [
+            "DELETE FROM tables WHERE project = $1 AND name = $2",
+            "DELETE FROM views WHERE project = $1 AND name = $2",
+            "DELETE FROM table_docs WHERE project = $1 AND name = $2",
+            "DELETE FROM disk_cached WHERE project = $1 AND name = $2",
+        ] {
+            self.exec(sql, &[project, name]).await?;
+        }
+        Ok(())
     }
 
     /// Forgets the coverage of `consumers` of `table`, or all of the table's.

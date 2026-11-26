@@ -154,15 +154,20 @@ pub fn widened(stored: &DataType, new: &DataType) -> DataType {
     }
 }
 
+/// True when a column carries no typed values yet (either marked `fg.none` or Arrow `Null`).
+pub fn is_no_values(f: &Field) -> bool {
+    f.metadata().contains_key(NO_VALUES) || f.data_type() == &DataType::Null
+}
+
 /// The first column `unify_part(.., &[])` refuses, as (column, a's type, b's type): a user
 /// column (not `_*`) of one name in both whose types do not unify; a column with no values
-/// yet (`fg.none`) takes any type.
+/// yet (`fg.none` or `Null`) takes any type.
 pub fn type_conflict(a: &Schema, b: &Schema) -> Option<(String, DataType, DataType)> {
     a.fields().iter().find_map(|f| {
         let g = b.field_with_name(f.name()).ok()?;
         let conflict = !f.name().starts_with('_')
-            && !f.metadata().contains_key(NO_VALUES)
-            && !g.metadata().contains_key(NO_VALUES)
+            && !is_no_values(f)
+            && !is_no_values(g)
             && unify(f.data_type(), g.data_type()).is_none();
         conflict.then(|| {
             (
@@ -291,7 +296,7 @@ pub(crate) fn kind_of(f: &Field) -> String {
 /// The kind refusal for one column (spec 5.16), None when the kinds agree or either side
 /// holds no values yet.
 fn kind_mismatch(table: &str, new: &Field, stored: &Field) -> Option<Error> {
-    if new.metadata().contains_key(NO_VALUES) || stored.metadata().contains_key(NO_VALUES) {
+    if is_no_values(new) || is_no_values(stored) {
         return None;
     }
     let (k, s) = (kind_of(new), kind_of(stored));
@@ -406,14 +411,14 @@ pub fn unify_part(
             continue;
         };
         let g = fields[i].clone();
-        if null_columns.iter().any(|c| c == f.name()) || f.metadata().contains_key(NO_VALUES) {
+        if null_columns.iter().any(|c| c == f.name()) || is_no_values(f) {
             continue;
         }
         if let Some(e) = kind_mismatch(table, f, &g) {
             return Err(e);
         }
-        if g.metadata().contains_key(NO_VALUES) {
-            // An `fg.none` column getting its first typed values (spec 5.14): always record a
+        if is_no_values(&g) {
+            // An `fg.none`/`Null` column getting its first typed values (spec 5.14): always record a
             // schema update (even when the incoming type is Utf8) so `fg.none` is cleared and
             // `fg.*` metadata (e.g. `fg.blob`, `fg.class`) is stored on the table schema.
             let mut meta = f.metadata().clone();
@@ -745,5 +750,21 @@ mod tests {
             Err(Error::TypeConflict { .. })
         ));
         assert!(unify_part("t", &head, &bad, &["x".to_string()]).is_ok());
+    }
+
+    #[test]
+    fn plain_null_column_accepts_fg_class_struct_and_widens() {
+        use DataType::*;
+        let head = Schema::new(vec![Field::new("fetched", Null, true)]);
+        let mut meta = std::collections::HashMap::new();
+        meta.insert("fg.class".into(), "pkg.mod:Fetched".into());
+        let part = Schema::new(vec![
+            Field::new("fetched", st(&[("ok", Boolean)]), true).with_metadata(meta.clone()),
+        ]);
+        let u = unify_part("q", &head, &part, &[]).unwrap();
+        assert_eq!(u.widen.len(), 1);
+        assert_eq!(u.widen[0].name(), "fetched");
+        assert_eq!(u.widen[0].metadata(), &meta);
+        assert!(type_conflict(&head, &part).is_none());
     }
 }

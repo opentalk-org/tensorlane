@@ -510,9 +510,15 @@ impl RowOp {
             .column_by_name("_pos")
             .cloned()
             .ok_or_else(|| Error::Storage(format!("{}: rows without _pos", self.table)))?;
+        let mut col_meta = meta.clone();
+        if values.data_type() == &DataType::Null {
+            col_meta
+                .entry(fg_store::tables::schema::NO_VALUES.to_string())
+                .or_insert_with(|| "1".to_string());
+        }
         let fields = vec![
             Field::new("_pos", pos.data_type().clone(), true),
-            Field::new(&self.column, values.data_type().clone(), true).with_metadata(meta.clone()),
+            Field::new(&self.column, values.data_type().clone(), true).with_metadata(col_meta),
             Field::new(
                 internal_key_column(&self.column),
                 keys.data_type().clone(),

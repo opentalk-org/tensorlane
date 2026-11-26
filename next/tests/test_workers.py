@@ -2843,3 +2843,21 @@ def test_warm_worker_reloads_edited_modules_on_new_bundle(cluster, monkeypatch, 
         for k in list(sys.modules):
             if k == "warmpkg" or k.startswith("warmpkg."):
                 sys.modules.pop(k, None)
+
+
+def test_worker_process_stdin_is_devnull(cluster, monkeypatch):
+    """Worker processes run with stdin bound to /dev/null so child tools never hit SIGTTIN."""
+    cluster.node("h1")
+    p = cluster.project(monkeypatch)
+    t = p.table("nums", [{"id": "0", "x": 1}])
+
+    def check_stdin(x: int) -> str:
+        import os
+        import sys
+
+        return f"{os.isatty(0)}:{len(sys.stdin.read())}:{x}"
+
+    t["out"] = fg.op(check_stdin)(t.x)
+    j = p.run(t.out).wait(120)
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT out FROM nums") == [{"out": "False:0:1"}]

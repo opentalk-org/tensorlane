@@ -97,6 +97,7 @@ impl DropPlan {
                 for t in &written {
                     tx.delete_source(project, t, &name).await?;
                 }
+                tx.remove_coverage(project, &name, None).await?;
                 tx.drop_table(project, &name).await?;
                 tx.commit().await
             }
@@ -713,8 +714,11 @@ pub async fn drop_plan(
             batches.push(b);
         }
     }
-    if let Some(head) = head_opt(tables, name).await? {
-        batches.push(crate::tables::refs::overwrite(name, head.schema.clone()));
+    if head_opt(tables, name).await?.is_some() {
+        let empty = Arc::new(arrow_schema::Schema::new(
+            crate::tables::columns::system_fields(),
+        ));
+        batches.push(crate::tables::refs::overwrite(name, empty));
     }
     Ok(DropPlan {
         batches,

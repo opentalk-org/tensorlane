@@ -1633,3 +1633,71 @@ def test_set_based_join_view_with_struct_and_enum_columns_passes_projection_push
         "file_language": {"code": "en"},
         "dataset_language": {"code": "en"},
     }
+
+
+@dataclasses.dataclass
+class _FetchedRow:
+    ok: bool
+    label: str
+
+
+def test_stored_view_op_column_recovers_from_all_failed_null_to_dataclass(p):
+    """After an op column on a stored view fails on every row (storing Null), retrying with a
+    dataclass return type succeeds without TypeConflict and does not skip the op on view restore."""
+    p.table("src", [{"id": f"r{i}", "x": i} for i in range(5)])
+    sql = "SELECT _id, x FROM src WHERE x >= 0"
+
+    def fetch_fail(x: int) -> _FetchedRow:
+        raise RuntimeError(f"boom {x}")
+
+    q = p.view("smoke_queue", sql, store=True)
+    q["fetched"] = fg.op(fetch_fail, name="fetch_audio")(q.x)
+    j1 = p.run(q).wait()
+    assert j1.status == "failed"
+
+    def fetch_ok(x: int) -> _FetchedRow:
+        return _FetchedRow(ok=True, label=f"v{x}")
+
+    q2 = p.view("smoke_queue", sql, store=True)
+    q2["fetched"] = fg.op(fetch_ok, name="fetch_audio")(q2.x)
+    j2 = p.run(q2).wait()
+    assert j2.status == "succeeded", j2._error
+    got = rows(p, "SELECT _id, fetched FROM smoke_queue ORDER BY _id")
+    assert len(got) == 5
+    assert got[0] == {"_id": "r0", "fetched": {"ok": True, "label": "v0"}}
+    assert got[4] == {"_id": "r4", "fetched": {"ok": True, "label": "v4"}}
+
+
+def test_dropped_stored_view_and_duplicate_sql_view_with_op_column(p):
+    """`p.drop()` on a stored view with an op column recomputes both view and op cleanly, and a
+    brand-new stored view with identical SQL does not try to restore the old view's version."""
+    p.table("src", [{"id": f"r{i}", "x": i} for i in range(5)])
+    sql = "SELECT _id, x FROM src WHERE x >= 0"
+
+    def fetch_ok(x: int) -> _FetchedRow:
+        return _FetchedRow(ok=True, label=f"ok:{x}")
+
+    q = p.view("smoke_r2_queue", sql, store=True)
+    q["fetched"] = fg.op(fetch_ok, name="fetch_audio")(q.x)
+    j1 = p.run(q).wait()
+    assert j1.status == "succeeded", j1._error
+    assert len(rows(p, "SELECT _id, fetched FROM smoke_r2_queue")) == 5
+
+    # Drop and re-run the same stored view + op column: must recompute both (not skip op with rows_in=0).
+    p.drop("smoke_r2_queue")
+    q2 = p.view("smoke_r2_queue", sql, store=True)
+    q2["fetched"] = fg.op(fetch_ok, name="fetch_audio")(q2.x)
+    j2 = p.run(q2).wait()
+    assert j2.status == "succeeded", j2._error
+    got2 = rows(p, "SELECT _id, fetched FROM smoke_r2_queue ORDER BY _id")
+    assert len(got2) == 5
+    assert all(r["fetched"] is not None and r["fetched"]["ok"] is True for r in got2), got2
+
+    # Brand-new view with identical SQL must NOT try to restore smoke_r2_queue's version.
+    q3 = p.view("smoke_r2_v2", sql, store=True)
+    q3["fetched"] = fg.op(fetch_ok, name="fetch_audio")(q3.x)
+    j3 = p.run(q3).wait()
+    assert j3.status == "succeeded", j3._error
+    got3 = rows(p, "SELECT _id, fetched FROM smoke_r2_v2 ORDER BY _id")
+    assert len(got3) == 5
+    assert got3[0] == {"_id": "r0", "fetched": {"ok": True, "label": "ok:0"}}

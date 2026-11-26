@@ -705,7 +705,49 @@ impl Committer {
         let mut pre_merge = None;
         let (operation, sidecar) = match &batch.maintenance {
             Some(m) => {
-                let version = head.version + 1;
+                // Lance 13 `validate_merge` checks `DataFile.fields.contains(&parent_id)` when
+                // remapping an existing field name to a new field id, but v2.2 `DataFile.fields`
+                // stores leaf field ids only. When widening into a nested type (Struct/List/Map),
+                // drop the old column via a metadata-only `Project` first so the `Merge` adds the
+                // nested field cleanly without remapping an existing path.
+                let nested_widen_drop = match m {
+                    Maintenance::Widen(w) => {
+                        let lance_schema = head.dataset.schema();
+                        let is_nested = lance_core::datatypes::Field::try_from(&w.to)
+                            .map(|f| !f.children.is_empty())
+                            .unwrap_or(false);
+                        if is_nested && lance_schema.field(&w.column).is_some() {
+                            let keep: Vec<&str> = lance_schema
+                                .fields
+                                .iter()
+                                .map(|f| f.name.as_str())
+                                .filter(|n| *n != w.column)
+                                .collect();
+                            let projected = lance_schema.project(&keep).map_err(lance_err)?;
+                            let mut p = HashMap::new();
+                            p.insert(
+                                "fg.kind".to_string(),
+                                VersionKind::Widen.as_str().to_string(),
+                            );
+                            p.insert("fg.jobs".to_string(), "[]".to_string());
+                            Some(Transaction {
+                                read_version: head.version,
+                                uuid: new_uuid(),
+                                operation: Operation::Project {
+                                    schema: projected,
+                                    preserves_nullability: true,
+                                },
+                                tag: None,
+                                transaction_properties: Some(Arc::new(p)),
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                let version = head.version + if nested_widen_drop.is_some() { 2 } else { 1 };
+                pre_merge = nested_widen_drop;
                 tokio::try_join!(
                     self.maintenance_txn(store, head, m, &batch.table),
                     sidecar(store, base, version, &batch.records)
