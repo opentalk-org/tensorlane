@@ -16,7 +16,7 @@ use fg_protocol::{
     ArgSpec, ArgValue, Covered, DependsOn, FileRef, FragmentRef, NodeKind, OpSpec, Part, PartKind,
     PosRange, Progress, Shape, SplitMode, YieldPoint,
 };
-use fg_store::cache::store::Probe;
+use fg_store::cache::store::{OpCache, Probe};
 use fg_store::system::CallEvent;
 use futures::{FutureExt, StreamExt};
 use parking_lot::Mutex;
@@ -71,6 +71,18 @@ pub trait Variant: Send + Sync {
     async fn hits(&self, ctx: &Ctx, rows: &RecordBatch, probe: &Probe) -> Result<Produced> {
         let _ = ctx;
         hit_cells(rows, probe)
+    }
+    /// Bounded-chunk cache-hit materialization for 1→N stages from pre-probed row addresses.
+    async fn hits_from_addrs(
+        &self,
+        ctx: &Ctx,
+        cache: &OpCache,
+        rows: &RecordBatch,
+        keys: &[StoredKey],
+        addrs: &[Vec<u64>],
+    ) -> Result<Vec<Produced>> {
+        let _ = (ctx, cache, rows, keys, addrs);
+        Ok(Vec::new())
     }
     async fn replay_covered(&self, ctx: &Ctx, rows: &RecordBatch) -> Result<Option<Produced>> {
         let _ = (ctx, rows);
@@ -143,8 +155,56 @@ pub struct Waits {
 
 struct Piece {
     ids: Option<ArrayRef>,
-    task: Option<JoinHandle<Result<Produced>>>,
-    done: Option<Result<Produced>>,
+    task: Option<JoinHandle<Result<(Produced, u64)>>>,
+    done: Option<Result<(Produced, u64)>>,
+}
+
+struct SplitCredit {
+    remaining: AtomicUsize,
+    credits: u32,
+}
+
+impl SplitCredit {
+    fn new(pieces: usize, credits: u32) -> Arc<Self> {
+        Arc::new(SplitCredit {
+            remaining: AtomicUsize::new(pieces.div_ceil(2).max(1)),
+            credits,
+        })
+    }
+
+    fn finish_one(&self) -> u32 {
+        if self.credits == 0 {
+            return 0;
+        }
+        let prev = self
+            .remaining
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+        if prev == Ok(1) { self.credits } else { 0 }
+    }
+}
+
+enum BatchAsk {
+    None,
+    Direct(u32),
+    Split(Arc<SplitCredit>),
+}
+
+impl BatchAsk {
+    fn direct(credits: u32) -> Self {
+        if credits > 0 {
+            BatchAsk::Direct(credits)
+        } else {
+            BatchAsk::None
+        }
+    }
+
+    fn take(&self) -> u32 {
+        match self {
+            BatchAsk::None => 0,
+            BatchAsk::Direct(n) => *n,
+            BatchAsk::Split(s) => s.finish_one(),
+        }
+    }
 }
 
 enum Queued {
@@ -163,7 +223,7 @@ enum Queued {
         pieces: Vec<Piece>,
         order: Option<Vec<(usize, usize)>>,
         fresh: bool,
-        ask: bool,
+        ask: BatchAsk,
     },
 }
 
@@ -275,10 +335,14 @@ pub async fn run_stage(
         .op
         .as_ref()
         .map_or_else(|| spec.node.clone(), |o| o.name.clone());
-    let inflight_cap = spec
+    let pace_cap = spec
         .op
         .as_ref()
         .map_or(8, |o| (o.options.concurrency as usize * 4).clamp(8, 32));
+    let inflight_cap = spec
+        .op
+        .as_ref()
+        .map_or(8, |o| (node_slots(&ctx, o) * 4).clamp(8, 256));
     let mut lp = Loop {
         ctx: ctx.clone(),
         variant: Arc::from(variant),
@@ -307,7 +371,7 @@ pub async fn run_stage(
             .unwrap_or_default(),
     };
     // Initial batch credits match Pace::hand_on's 1-credit-per-batch consumption.
-    lp.ask(inflight_cap as u32);
+    lp.ask(pace_cap as u32);
     if let Err(e) = lp.run(&spec, &mut input, &out, by).await {
         lp.abort().await;
         if matches!(e, Error::Cancelled) {
@@ -376,6 +440,11 @@ impl Loop {
         let ctx = self.ctx.clone();
         let source = spec.inputs.is_empty();
         let reorder_column = matches!(spec.output, Output::Column { .. });
+        let out_ordered = out.has_ordered();
+        let unordered_expand = spec.shape == Shape::Expand
+            && matches!(spec.output, Output::Table(_) | Output::Yields(_))
+            && !out_ordered;
+        let drain_any = reorder_column || unordered_expand;
         let is_of = matches!(
             ctx.graph.node(&spec.node).map(|n| &n.kind),
             Some(NodeKind::Of { .. })
@@ -390,18 +459,22 @@ impl Loop {
                 pieces,
                 order: None,
                 fresh: true,
-                ask: true,
+                ask: BatchAsk::Direct(1),
             });
         }
         let mut ticker =
             tokio::time::interval(ctx.config.commit_interval.max(Duration::from_millis(1)));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
-        let (mut input_done, mut idle_sent, rows) = (source, false, ctx.config.batch_rows);
+        let rows = if self.per_row && self.chunks.max == 1 {
+            self.inflight_cap.max(64).min(ctx.config.batch_rows)
+        } else {
+            ctx.config.batch_rows
+        };
+        let (mut input_done, mut idle_sent) = (source, false);
         loop {
-            // Drain ready items: for column stages, completed non-front batches emit immediately
-            // to unordered readers and drain into `ReorderBuffer` (spilling past budget) for
-            // ordered readers so a slow first row holds back ordered readers only.
+            // Drain ready items: for column stages and unordered expand stages, completed non-front
+            // batches finish immediately so one slow row never stalls other workers or `Pace` credits.
             loop {
                 if self.queue.front().is_some_and(Queued::ready) {
                     let q = self.queue.pop_front().expect("front");
@@ -411,7 +484,7 @@ impl Loop {
                     }
                     continue;
                 }
-                if reorder_column
+                if drain_any
                     && let Some(idx) = self
                         .queue
                         .iter()
@@ -422,7 +495,9 @@ impl Loop {
                                 Queued::Settle { .. }
                                     | Queued::Msg {
                                         msg: Msg {
-                                            kind: Kind::Deleted | Kind::Settled(_),
+                                            kind: Kind::Deleted
+                                                | Kind::Settled(_)
+                                                | Kind::FragmentEnd { .. },
                                             ..
                                         },
                                         ..
@@ -432,7 +507,7 @@ impl Loop {
                         .position(|q| matches!(q, Queued::Batch { .. }) && q.ready())
                 {
                     let q = self.queue.remove(idx + 1).expect("checked");
-                    self.finish(q, spec, out, true).await?;
+                    self.finish(q, spec, out, reorder_column).await?;
                     continue;
                 }
                 break;
@@ -445,8 +520,9 @@ impl Loop {
             }
             if !input_done && self.queue.is_empty() && !idle_sent {
                 match next(input, by, rows).now_or_never() {
-                    Some(Ok(Some(m))) => {
-                        self.handle(spec, m).await?;
+                    Some(Ok(Some((m, credits)))) => {
+                        self.handle(spec, out, m, credits, out_ordered, reorder_column)
+                            .await?;
                         continue;
                     }
                     Some(Ok(None)) => input_done = true,
@@ -484,9 +560,10 @@ impl Loop {
                         self.end.waits.starved_s += waiting.elapsed().as_secs_f64();
                     }
                     match m? {
-                        Some(m) => {
+                        Some((m, credits)) => {
                             idle_sent = false;
-                            self.handle(spec, m).await?;
+                            self.handle(spec, out, m, credits, out_ordered, reorder_column)
+                                .await?;
                         }
                         None => input_done = true,
                     }
@@ -495,7 +572,15 @@ impl Loop {
         }
     }
 
-    async fn handle(&mut self, spec: &StageSpec, msg: Msg) -> Result<()> {
+    async fn handle(
+        &mut self,
+        spec: &StageSpec,
+        out: &Outlets,
+        msg: Msg,
+        credits: u32,
+        out_ordered: bool,
+        reorder_column: bool,
+    ) -> Result<()> {
         let ctx = self.ctx.clone();
         ctx.check_cancelled()?;
         let (input, msg) = match msg.batch.schema().metadata().get(META_INPUT).cloned() {
@@ -522,6 +607,11 @@ impl Loop {
             }
         }
         if let Some(units) = self.variant.take(&ctx, &input, &msg).await? {
+            let row_credits = if matches!(msg.kind, Kind::Fresh | Kind::Replayed) {
+                credits
+            } else {
+                0
+            };
             if !units.is_empty() {
                 let pieces = self.spawn(units);
                 let seq = self.take_seq();
@@ -531,8 +621,10 @@ impl Loop {
                     pieces,
                     order: None,
                     fresh: true,
-                    ask: true,
+                    ask: BatchAsk::direct(row_credits),
                 });
+            } else if row_credits > 0 {
+                self.ask(row_credits);
             }
             return Ok(());
         }
@@ -558,7 +650,10 @@ impl Loop {
                     version: v,
                 });
             }
-            (Kind::Fresh | Kind::Replayed, _) => self.rows(spec, msg, &input).await?,
+            (Kind::Fresh | Kind::Replayed, _) => {
+                self.rows(spec, out, msg, &input, credits, out_ordered, reorder_column)
+                    .await?
+            }
             (Kind::Blobs, _) => {
                 learn_blobs(&ctx, &msg.batch).await;
                 let seq = self.take_seq();
@@ -572,9 +667,21 @@ impl Loop {
         Ok(())
     }
 
-    async fn rows(&mut self, spec: &StageSpec, msg: Msg, input: &str) -> Result<()> {
+    async fn rows(
+        &mut self,
+        spec: &StageSpec,
+        out: &Outlets,
+        msg: Msg,
+        input: &str,
+        credits: u32,
+        out_ordered: bool,
+        reorder_column: bool,
+    ) -> Result<()> {
         let (ctx, n) = (self.ctx.clone(), msg.batch.num_rows());
         if n == 0 {
+            if credits > 0 {
+                self.ask(credits);
+            }
             return Ok(());
         }
         self.end.rows_in += n as u64;
@@ -616,11 +723,11 @@ impl Loop {
                         pieces: vec![Piece {
                             ids: msg.batch.column_by_name("_id").cloned(),
                             task: None,
-                            done: Some(Ok(prod)),
+                            done: Some(Ok((prod, 0))),
                         }],
                         order: None,
                         fresh: false,
-                        ask: true,
+                        ask: BatchAsk::direct(credits),
                     });
                     return Ok(());
                 }
@@ -643,7 +750,9 @@ impl Loop {
                         fragment: msg.fragment,
                     },
                 });
-                self.ask(1);
+                if credits > 0 {
+                    self.ask(credits);
+                }
                 return Ok(());
             }
         }
@@ -665,12 +774,228 @@ impl Loop {
         let mut order = vec![(0usize, 0usize); n];
         if let (Some(k), Some(op)) = (&self.keying, &spec.op) {
             keys = self::keys(&ctx, &spec.node, &k.args, &batch, &k.values, k.key_base)?;
+            if k.probe && spec.shape == Shape::Expand {
+                let cache = ctx.op_cache(&op.name)?;
+                let all_addrs = cache.probe_addrs(&keys, true).await?;
+                let slice: BTreeSet<&str> = ctx
+                    .plan
+                    .slices
+                    .get(&op.name)
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str)
+                    .collect();
+                let ids = strings(&batch, "_id");
+                let hit_counts: Vec<usize> = (0..n)
+                    .map(|i| {
+                        if !all_addrs[i].is_empty()
+                            && !ids[i].as_deref().is_some_and(|id| slice.contains(id))
+                        {
+                            all_addrs[i].len()
+                        } else {
+                            0
+                        }
+                    })
+                    .collect();
+                let expand_hit_cap = if out_ordered {
+                    fg_store::tables::read::TAKE_ROWS_CHUNK
+                } else {
+                    fg_store::tables::read::TAKE_ROWS_CHUNK * 8
+                };
+                let parent_slices = expand_parent_slices(&hit_counts, expand_hit_cap);
+                let last_slice = parent_slices.len().saturating_sub(1);
+                let split_expand = matches!(spec.output, Output::Table(_) | Output::Yields(_))
+                    && !out_ordered;
+                for (slice_i, (s, e)) in parent_slices.into_iter().enumerate() {
+                    let slice_credits = if slice_i == last_slice { credits } else { 0 };
+                    let sub_batch = if s == 0 && e == n {
+                        batch.clone()
+                    } else {
+                        batch.slice(s, e - s)
+                    };
+                    let sub_n = e - s;
+                    let (hits, sub_miss): (Vec<u32>, Vec<u32>) =
+                        (0..sub_n as u32).partition(|j| hit_counts[s + *j as usize] > 0);
+                    let mut sub_pieces: Vec<Piece> = Vec::new();
+                    if !hits.is_empty() {
+                        let hit_rows = if hits.len() == sub_n {
+                            sub_batch.clone()
+                        } else {
+                            take_rows(&sub_batch, &hits)?
+                        };
+                        let hit_keys: Vec<StoredKey> = hits
+                            .iter()
+                            .map(|j| keys[s + *j as usize])
+                            .collect();
+                        let hit_addrs: Vec<Vec<u64>> = hits
+                            .iter()
+                            .map(|j| all_addrs[s + *j as usize].clone())
+                            .collect();
+                        let prods = self
+                            .variant
+                            .hits_from_addrs(&ctx, &cache, &hit_rows, &hit_keys, &hit_addrs)
+                            .await?;
+                        self.end.cached += hits.len() as u64;
+                        ctx.count(
+                            &self.name,
+                            Progress {
+                                cached: hits.len() as u64,
+                                ..Default::default()
+                            },
+                        );
+                        let hit_ids = hit_rows.column_by_name("_id").cloned();
+                        if sub_miss.is_empty() {
+                            if prods.is_empty() {
+                                let seq = self.take_seq();
+                                self.queue.push_back(Queued::Batch {
+                                    seq,
+                                    fragment: msg.fragment,
+                                    pieces: vec![Piece {
+                                        ids: hit_ids,
+                                        task: None,
+                                        done: Some(Ok((Produced::empty(), 0))),
+                                    }],
+                                    order: None,
+                                    fresh: false,
+                                    ask: BatchAsk::direct(slice_credits),
+                                });
+                            } else {
+                                let last_p = prods.len() - 1;
+                                for (pi, prod) in prods.into_iter().enumerate() {
+                                    let is_last_p = pi == last_p;
+                                    let seq = self.take_seq();
+                                    self.queue.push_back(Queued::Batch {
+                                        seq,
+                                        fragment: msg.fragment,
+                                        pieces: vec![Piece {
+                                            ids: is_last_p.then(|| hit_ids.clone()).flatten(),
+                                            task: None,
+                                            done: Some(Ok((prod, 0))),
+                                        }],
+                                        order: None,
+                                        fresh: false,
+                                        ask: if is_last_p {
+                                            BatchAsk::direct(slice_credits)
+                                        } else {
+                                            BatchAsk::None
+                                        },
+                                    });
+                                }
+                            }
+                            while self.queue.front().is_some_and(Queued::ready) {
+                                let q = self.queue.pop_front().expect("checked");
+                                self.finish(q, spec, out, reorder_column).await?;
+                            }
+                            continue;
+                        }
+                        if prods.is_empty() {
+                            sub_pieces.push(Piece {
+                                ids: hit_ids,
+                                task: None,
+                                done: Some(Ok((Produced::empty(), 0))),
+                            });
+                        } else {
+                            let last_p = prods.len() - 1;
+                            for (pi, prod) in prods.into_iter().enumerate() {
+                                sub_pieces.push(Piece {
+                                    ids: (pi == last_p).then(|| hit_ids.clone()).flatten(),
+                                    task: None,
+                                    done: Some(Ok((prod, 0))),
+                                });
+                            }
+                        }
+                    }
+                    let rows = if sub_miss.len() == sub_n {
+                        sub_batch
+                    } else {
+                        take_rows(&sub_batch, &sub_miss)?
+                    };
+                    let mkeys: Vec<StoredKey> = sub_miss
+                        .iter()
+                        .map(|j| keys[s + *j as usize])
+                        .collect();
+                    let mut step = if self.per_row {
+                        self.chunks.rows()
+                    } else {
+                        rows.num_rows()
+                    };
+                    let ramp = self.per_row && step == 1 && self.chunks.max > 1;
+                    let mut at = 0;
+                    let mut unit_i = 0usize;
+                    let mut split_batches: Vec<Vec<Piece>> = Vec::new();
+                    while at < rows.num_rows() {
+                        if ramp && unit_i >= 4 {
+                            step = (step * 2).min(self.chunks.max);
+                        }
+                        let len = step.max(1).min(rows.num_rows() - at);
+                        unit_i += 1;
+                        let ck = mkeys[at..at + len].to_vec();
+                        let units = self.variant.misses(&ctx, &rows.slice(at, len), &ck).await?;
+                        if split_expand {
+                            for u in units {
+                                split_batches.push(self.spawn(vec![u]));
+                            }
+                        } else {
+                            for u in units {
+                                sub_pieces.extend(self.spawn(vec![u]));
+                            }
+                        }
+                        at += len;
+                    }
+                    if split_expand {
+                        if !sub_pieces.is_empty() {
+                            let seq = self.take_seq();
+                            self.queue.push_back(Queued::Batch {
+                                seq,
+                                fragment: msg.fragment,
+                                pieces: sub_pieces,
+                                order: None,
+                                fresh: false,
+                                ask: BatchAsk::None,
+                            });
+                        }
+                        if split_batches.is_empty() {
+                            if slice_credits > 0 {
+                                self.ask(slice_credits);
+                            }
+                        } else {
+                            let shared = (slice_credits > 0)
+                                .then(|| SplitCredit::new(split_batches.len(), slice_credits));
+                            for chunk_pieces in split_batches {
+                                let seq = self.take_seq();
+                                let ask = match &shared {
+                                    Some(c) => BatchAsk::Split(c.clone()),
+                                    None => BatchAsk::None,
+                                };
+                                self.queue.push_back(Queued::Batch {
+                                    seq,
+                                    fragment: msg.fragment,
+                                    pieces: chunk_pieces,
+                                    order: None,
+                                    fresh: true,
+                                    ask,
+                                });
+                            }
+                        }
+                    } else if !sub_pieces.is_empty() {
+                        let seq = self.take_seq();
+                        self.queue.push_back(Queued::Batch {
+                            seq,
+                            fragment: msg.fragment,
+                            pieces: sub_pieces,
+                            order: None,
+                            fresh: true,
+                            ask: BatchAsk::direct(slice_credits),
+                        });
+                    } else if slice_credits > 0 {
+                        self.ask(slice_credits);
+                    }
+                }
+                return Ok(());
+            }
             if k.probe {
                 let cache = ctx.op_cache(&op.name)?;
-                let p = match spec.shape {
-                    Shape::Expand => cache.probe_all(&keys).await?,
-                    _ => cache.probe(&keys).await?,
-                };
+                let p = cache.probe(&keys).await?;
                 let slice: BTreeSet<&str> = ctx
                     .plan
                     .slices
@@ -711,19 +1036,24 @@ impl Loop {
                     pieces.push(Piece {
                         ids: rows.column_by_name("_id").cloned(),
                         task: None,
-                        done,
+                        done: done.map(|r| r.map(|p| (p, 0))),
                     });
                 }
                 miss = rest;
             }
         }
         let (fresh, mut in_order) = (!miss.is_empty(), true);
-        if !fresh {
-            self.ask(1);
+        if !fresh && credits > 0 {
+            self.ask(credits);
         }
         let split_column = fresh
             && pieces.is_empty()
             && matches!(spec.output, Output::Column { .. });
+        let split_expand = fresh
+            && spec.shape == Shape::Expand
+            && matches!(spec.output, Output::Table(_) | Output::Yields(_))
+            && !out_ordered;
+        let split_pieces = split_column || split_expand;
         if fresh {
             let rows = if miss.len() == n {
                 batch.clone()
@@ -754,7 +1084,7 @@ impl Loop {
                 } else {
                     mkeys[at..at + len].to_vec()
                 };
-                if split_column {
+                if split_pieces {
                     let units = self.variant.misses(&ctx, &rows.slice(at, len), &ck).await?;
                     for u in units {
                         split_batches.push(self.spawn(vec![u]));
@@ -775,21 +1105,39 @@ impl Loop {
                 }
                 at += len;
             }
-            if split_column {
-                let last = split_batches.len().saturating_sub(1);
-                if split_batches.is_empty() {
-                    self.ask(1);
-                }
-                for (idx, chunk_pieces) in split_batches.into_iter().enumerate() {
+            if split_pieces {
+                if !pieces.is_empty() {
                     let seq = self.take_seq();
                     self.queue.push_back(Queued::Batch {
                         seq,
                         fragment: msg.fragment,
-                        pieces: chunk_pieces,
+                        pieces,
                         order: None,
-                        fresh: true,
-                        ask: idx == last,
+                        fresh: false,
+                        ask: BatchAsk::None,
                     });
+                }
+                if split_batches.is_empty() {
+                    if credits > 0 {
+                        self.ask(credits);
+                    }
+                } else {
+                    let shared = (credits > 0).then(|| SplitCredit::new(split_batches.len(), credits));
+                    for chunk_pieces in split_batches {
+                        let seq = self.take_seq();
+                        let ask = match &shared {
+                            Some(c) => BatchAsk::Split(c.clone()),
+                            None => BatchAsk::None,
+                        };
+                        self.queue.push_back(Queued::Batch {
+                            seq,
+                            fragment: msg.fragment,
+                            pieces: chunk_pieces,
+                            order: None,
+                            fresh: true,
+                            ask,
+                        });
+                    }
                 }
                 return Ok(());
             }
@@ -803,28 +1151,36 @@ impl Loop {
                 pieces,
                 order,
                 fresh,
-                ask: fresh,
+                ask: if fresh {
+                    BatchAsk::direct(credits)
+                } else {
+                    BatchAsk::None
+                },
             });
+        } else if fresh && credits > 0 {
+            self.ask(credits);
         }
         Ok(())
     }
 
     fn spawn(&self, units: Vec<Unit>) -> Vec<Piece> {
         let spawn_one = |u: Unit| {
-            let (ctx, variant, chunks, per_row) = (
+            let (ctx, variant, chunks, per_row, op_name) = (
                 self.ctx.clone(),
                 self.variant.clone(),
                 self.chunks.clone(),
                 self.per_row,
+                self.name.clone(),
             );
             if has_blob_field(&u.rows.schema()) {
                 let (pctx, op, rows) = (ctx.clone(), self.name.clone(), u.rows.clone());
                 tokio::spawn(async move { prefetch(&pctx, &op, &rows).await });
             }
             let ids = u.rows.column_by_name("_id").cloned();
+            let err_ids = ids.clone();
             let task = tokio::spawn(async move {
                 let (n, started) = (u.rows.num_rows(), Instant::now());
-                let p = variant.call(&ctx, u).await?;
+                let mut p = variant.call(&ctx, u).await?;
                 if per_row {
                     chunks.finished(
                         n,
@@ -835,7 +1191,28 @@ impl Loop {
                         started.elapsed(),
                     );
                 }
-                Ok(p)
+                // Cache entries and row errors are order-independent: publish them as soon as
+                // this piece finishes so slow earlier pieces cannot hold back cache durability
+                // or fg.errors visibility.
+                let mut published_early = false;
+                if let Some(entries) = p.entries.take().filter(|e| e.num_rows() > 0) {
+                    ctx.publisher.add_cache_entries(&op_name, entries);
+                    published_early = true;
+                }
+                let early_failed = if !p.errors.is_empty() {
+                    let id_vec = err_ids.as_ref().map(id_strings).unwrap_or_default();
+                    report_errors(&ctx, &op_name, p.call.as_deref(), &id_vec, &p.errors);
+                    let count = p.errors.len() as u64;
+                    p.errors.clear();
+                    published_early = true;
+                    count
+                } else {
+                    0
+                };
+                if published_early && p.seconds > ctx.config.commit_interval.as_secs_f64() {
+                    ctx.publisher.trigger(Trigger::SlowRow);
+                }
+                Ok((p, early_failed))
             });
             Piece {
                 ids,
@@ -1002,8 +1379,9 @@ impl Loop {
                 fresh,
                 ask,
             } => {
-                if ask {
-                    self.ask(1);
+                let credits = ask.take();
+                if credits > 0 {
+                    self.ask(credits);
                 }
                 let (column, count, mut joined) = (
                     matches!(spec.output, Output::Column { .. }),
@@ -1018,15 +1396,16 @@ impl Loop {
                 let mut expand_deletes: Vec<PosRange> = Vec::new();
                 let mut expand_given = false;
                 for piece in pieces {
-                    let mut p = match (piece.done, piece.task) {
+                    let (mut p, early_failed) = match (piece.done, piece.task) {
                         (Some(r), _) => r?,
                         (None, Some(t)) => t
                             .await
                             .map_err(|e| Error::Worker(format!("{}: {e}", self.name)))??,
-                        (None, None) => Produced::empty(),
+                        (None, None) => (Produced::empty(), 0),
                     };
-                    if !p.errors.is_empty() {
-                        self.end.failed += p.errors.len() as u64;
+                    let failed_count = p.errors.len() as u64 + early_failed;
+                    if failed_count > 0 {
+                        self.end.failed += failed_count;
                         self.failed_fragments.extend(fragment);
                     }
                     let need_ids = spec.shape == Shape::Expand || !p.errors.is_empty();
@@ -1194,10 +1573,27 @@ impl Loop {
     }
 }
 
-async fn next(input: &mut Receiver, by: bool, rows: usize) -> Result<Option<Msg>> {
+fn node_slots(ctx: &Ctx, op: &OpSpec) -> usize {
+    let worker = ctx
+        .graph
+        .workers
+        .iter()
+        .find(|w| w.ops.iter().any(|o| o == &op.name))
+        .map_or(fg_protocol::DEFAULT_WORKER, |w| w.name.as_str());
+    let procs: usize = ctx
+        .lease
+        .placement
+        .iter()
+        .filter(|p| p.worker == worker && p.node == ctx.node && p.unplaced.is_none())
+        .map(|p| p.count as usize)
+        .sum();
+    procs.max(1) * op.options.concurrency.max(1) as usize
+}
+
+async fn next(input: &mut Receiver, by: bool, rows: usize) -> Result<Option<(Msg, u32)>> {
     match by {
         true => joined(input, rows, 1 << 20, Duration::from_millis(1)).await,
-        false => input.recv_batch(rows).await,
+        false => input.recv_batch_counted(rows).await,
     }
 }
 
@@ -1718,17 +2114,7 @@ impl Outlets {
             }
         }
         if let Some(entries) = p.entries.filter(|e| e.num_rows() > 0) {
-            self.publisher.add(
-                new_part(
-                    &format!("cache:{op}"),
-                    PartKind::Append,
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                ),
-                Some(entries),
-                None,
-            );
+            self.publisher.add_cache_entries(&op, entries);
         }
         if p.seconds > self.ctx.config.commit_interval.as_secs_f64() {
             self.due(true).await?;
@@ -2598,6 +2984,12 @@ pub struct Attempt<R> {
     pub rows: Vec<u32>,
 }
 
+const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+
+fn retry_delay(backoff: Duration, elapsed: Duration) -> Duration {
+    backoff.max(elapsed / 2).min(MAX_RETRY_BACKOFF)
+}
+
 /// kept: `E/stages/mod.rs:127-174`: failed rows (and transient/worker crashes) again after a
 /// doubling backoff, up to `retries` attempts.
 pub async fn with_retries<R, F, Fut>(
@@ -2624,8 +3016,8 @@ where
             Ok(r) => r,
             Err(e @ (Error::Worker(_) | Error::Transient { .. })) if tries < max_tries => {
                 tracing::warn!("attempt {tries}/{max_tries} failed transiently: {e}");
-                tokio::time::sleep(backoff.max(started.elapsed() / 2)).await;
-                (backoff, started) = (backoff * 2, Instant::now());
+                tokio::time::sleep(retry_delay(backoff, started.elapsed())).await;
+                (backoff, started) = ((backoff * 2).min(MAX_RETRY_BACKOFF), Instant::now());
                 continue;
             }
             Err(e) => return Err(e),
@@ -2653,22 +3045,22 @@ where
         if rows.is_empty() || tries >= max_tries {
             break;
         }
-        tokio::time::sleep(backoff.max(started.elapsed() / 2)).await;
-        (backoff, started) = (backoff * 2, Instant::now());
+        tokio::time::sleep(retry_delay(backoff, started.elapsed())).await;
+        (backoff, started) = ((backoff * 2).min(MAX_RETRY_BACKOFF), Instant::now());
     }
     Ok((attempts, failures))
 }
 
 // plan gap: `Receiver` has no public peek, so the 1 ms `wait` cannot hold back a message;
-// this joins what `recv_batch` finds queued (≤ `max_rows`, ≤ its 1 MiB).
+// this joins what `recv_batch_counted` finds queued (≤ `max_rows`, ≤ its 1 MiB).
 pub async fn joined(
     rx: &mut Receiver,
     max_rows: usize,
     max_bytes: usize,
     wait: Duration,
-) -> Result<Option<Msg>> {
+) -> Result<Option<(Msg, u32)>> {
     let _ = (max_bytes, wait);
-    rx.recv_batch(max_rows).await
+    rx.recv_batch_counted(max_rows).await
 }
 
 pub async fn blocking<T: Send + 'static>(
@@ -2957,6 +3349,37 @@ const CHUNK_TIME: Duration = Duration::from_millis(100);
 
 pub(crate) const FAILED: &str = "__fg_failed:";
 
+/// Partitions parent rows `0..hit_counts.len()` into contiguous `[start..end)` slices such
+/// that each multi-parent slice holds at most `max_children` cached child entries, while any
+/// single parent with more than `max_children` entries is isolated into its own 1-parent slice.
+fn expand_parent_slices(hit_counts: &[usize], max_children: usize) -> Vec<(usize, usize)> {
+    let n = hit_counts.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let cap = max_children.max(1);
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut acc = 0usize;
+    for (i, &c) in hit_counts.iter().enumerate() {
+        if i > start && (acc + c > cap || c > cap) {
+            out.push((start, i));
+            start = i;
+            acc = 0;
+        }
+        acc += c;
+        if c > cap {
+            out.push((start, i + 1));
+            start = i + 1;
+            acc = 0;
+        }
+    }
+    if start < n {
+        out.push((start, n));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3110,5 +3533,53 @@ mod tests {
         );
         h.add(1, 1, 1, Some(Key([2; 32])));
         assert!(h.0.lock().as_ref().unwrap().many);
+    }
+
+    #[test]
+    fn retry_delay_is_capped_after_long_queue_wait_or_timeout() {
+        assert_eq!(
+            retry_delay(Duration::from_millis(100), Duration::from_secs(1)),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            retry_delay(Duration::from_millis(100), Duration::from_secs(3 * 3600)),
+            MAX_RETRY_BACKOFF
+        );
+        assert_eq!(
+            retry_delay(Duration::from_secs(60), Duration::ZERO),
+            MAX_RETRY_BACKOFF
+        );
+    }
+
+    #[test]
+    fn split_credit_releases_coalesced_credits_once_at_halfway_despite_stragglers() {
+        let credit = SplitCredit::new(10, 4);
+        let mut released = Vec::new();
+        for _ in 0..10 {
+            released.push(credit.finish_one());
+        }
+        assert_eq!(released, vec![0, 0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        assert_eq!(released.iter().sum::<u32>(), 4);
+
+        let single = SplitCredit::new(1, 3);
+        assert_eq!(single.finish_one(), 3);
+        assert_eq!(single.finish_one(), 0);
+    }
+
+    #[test]
+    fn expand_parent_slices_bounds_children_and_isolates_mega_parents() {
+        // All misses or within cap: single slice.
+        assert_eq!(expand_parent_slices(&[0, 0, 0, 0], 100), vec![(0, 4)]);
+        assert_eq!(expand_parent_slices(&[30, 0, 70], 100), vec![(0, 3)]);
+        // Multiple parents exceeding cap: contiguous slices each <= cap.
+        assert_eq!(
+            expand_parent_slices(&[60, 50, 40, 30, 80], 100),
+            vec![(0, 1), (1, 3), (3, 4), (4, 5)]
+        );
+        // Single mega-parent (> cap) is isolated in its own 1-parent slice.
+        assert_eq!(
+            expand_parent_slices(&[20, 500, 30, 0, 60], 100),
+            vec![(0, 1), (1, 2), (2, 5)]
+        );
     }
 }

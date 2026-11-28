@@ -63,6 +63,9 @@ struct Router {
     tap: Option<Tap>,
     closed_tx: Arc<watch::Sender<bool>>,
     closed: watch::Receiver<bool>,
+    /// Incremented whenever one path or bulk socket drops while the peer stays open so
+    /// ordered `PipeSend` streams resend any frame/chunk that may have been lost on it.
+    socket_drops: watch::Sender<u64>,
 }
 
 /// One fg peer: reply routing by seq over m path connections plus bulk connections.
@@ -267,6 +270,7 @@ impl Router {
         self.incoming.lock().take();
         self.waiting.lock().clear();
         self.acks.lock().clear();
+        self.chunks.lock().clear();
         let path: Vec<Tx> = self
             .path
             .write()
@@ -295,11 +299,20 @@ impl Router {
         let mut aborted = this.closed.clone();
         tokio::spawn(async move {
             let mut incoming_closed = false;
+            let mut protocol_error = false;
             let reading = async {
-                while let Some(f) = this.read(&mut rx, kind).await.unwrap_or_else(|e| {
-                    tracing::debug!("connection read failed: {e}");
-                    None
-                }) {
+                while let Some(f) = match this.read(&mut rx, kind).await {
+                    Ok(frame) => frame,
+                    Err(e @ Error::Protocol(_)) => {
+                        tracing::warn!("connection read failed: {e}");
+                        protocol_error = true;
+                        None
+                    }
+                    Err(e) => {
+                        tracing::debug!("connection read failed: {e}");
+                        None
+                    }
+                } {
                     if !this.route(f).await {
                         incoming_closed = true;
                         break;
@@ -310,7 +323,7 @@ impl Router {
                 _ = reading => {}
                 _ = aborted.wait_for(|c| *c) => { return; }
             }
-            if incoming_closed {
+            if incoming_closed || protocol_error {
                 this.close();
                 return;
             }
@@ -328,8 +341,19 @@ impl Router {
             if let Some(tx) = removed {
                 tx.close().await;
             }
-            if this.path.read().is_empty() {
+            let remaining_path = this.path.read().len();
+            if remaining_path == 0 {
                 this.close();
+            } else {
+                let remaining_bulk = this.bulk.read().len();
+                tracing::warn!(
+                    conn_id,
+                    is_bulk,
+                    remaining_path,
+                    remaining_bulk,
+                    "peer socket closed; notifying in-flight streams to resend"
+                );
+                this.socket_drops.send_modify(|n| *n = n.wrapping_add(1));
             }
         });
     }
@@ -370,6 +394,7 @@ impl Peer {
             tap,
             closed_tx: Arc::new(closed_tx),
             closed,
+            socket_drops: watch::channel(0).0,
         });
         let peer = Peer {
             rtt: Mutex::default(),
@@ -648,6 +673,11 @@ impl Peer {
         let _ = c.wait_for(|c| *c).await;
     }
 
+    /// Fires whenever a path or bulk socket drops while the peer stays open on other sockets.
+    pub fn socket_drops(&self) -> watch::Receiver<u64> {
+        self.router.socket_drops.subscribe()
+    }
+
     /// Close our sending sides.
     pub async fn close(&self) {
         for tx in self.path().into_iter().chain(self.bulk()) {
@@ -825,4 +855,69 @@ async fn send_chunks(conns: &[Tx], start: usize, chunks: Vec<(Chunk, Bytes)>) ->
         }
     });
     futures::future::try_join_all(sends).await.map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hello() -> Message {
+        Message::Hello {
+            process: "test".into(),
+            role: "test".into(),
+            project: String::new(),
+            worker: None,
+            ops: vec![],
+            language: "rust".into(),
+            resources: crate::Resources::default(),
+            transports: vec![],
+            host: String::new(),
+            labels: vec![],
+            listen: None,
+            token: None,
+            code: Default::default(),
+            graphs: vec![],
+            protocol: crate::PROTOCOL,
+            process_start: 1,
+            leases: vec![],
+            session: None,
+            bulk: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn secondary_socket_drop_notifies_socket_drops_without_closing_peer() {
+        let (c1, s1) = tokio::io::duplex(64 << 10);
+        let (c2, s2) = tokio::io::duplex(64 << 10);
+        let (client, _client_in) = Peer::start(
+            vec![
+                Conn::over_stream(c1, TransportKind::Tcp),
+                Conn::over_stream(c2, TransportKind::Tcp),
+            ],
+            hello(),
+        );
+        let (server, mut server_in) = Peer::start(
+            vec![Conn::over_stream(s1, TransportKind::Tcp)],
+            hello(),
+        );
+        // Dropping `s2` closes the second client path socket while `s1` stays alive.
+        let mut drops = client.socket_drops();
+        drop(s2);
+        tokio::time::timeout(Duration::from_secs(2), drops.changed())
+            .await
+            .expect("client must observe secondary socket drop")
+            .expect("socket_drops sender stays alive");
+        assert!(!client.is_closed(), "peer must stay open on surviving path socket");
+        // Frames still flow cleanly over the remaining socket.
+        client
+            .send_message(Message::Ack { pipe: 42, key: 7 })
+            .await
+            .unwrap();
+        let mut acked = server.acked(42);
+        tokio::time::timeout(Duration::from_secs(2), acked.wait_for(|k| *k == 7))
+            .await
+            .expect("ack must arrive on surviving socket")
+            .unwrap();
+        let _ = server_in.try_recv();
+    }
 }

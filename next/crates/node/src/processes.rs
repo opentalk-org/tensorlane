@@ -56,6 +56,9 @@ pub(crate) struct Proc {
     pub feeds: Mutex<HashMap<u64, Arc<dyn StreamFeed>>>,
     pub calls: AtomicU32,
     pub declared: Mutex<Declared>,
+    pub draining: AtomicBool,
+    pub fast_restart: AtomicBool,
+    pub orphaned: AtomicU32,
 }
 
 #[derive(Clone)]
@@ -101,7 +104,8 @@ impl Proc {
             batches: Mutex::default(), logs: Arc::default(), assigned: Mutex::default(), ended: Mutex::default(),
             wanted, hand_started, admitted: AtomicU64::new(0), devices: Mutex::default(), uses: Mutex::default(),
             waiting: Mutex::default(), container: Mutex::default(), running: Mutex::default(), exit: Default::default(),
-            feeds: Mutex::default(), calls: AtomicU32::new(0), declared: Mutex::default() };
+            feeds: Mutex::default(), calls: AtomicU32::new(0), declared: Mutex::default(),
+            draining: AtomicBool::new(false), fast_restart: AtomicBool::new(false), orphaned: AtomicU32::new(0) };
         p
     }
 
@@ -141,6 +145,16 @@ impl Proc {
                 tracing::warn!("stopping a worker container: {e}");
             }
         });
+    }
+
+    pub fn kill_fast(&self) {
+        self.fast_restart.store(true, Ordering::SeqCst);
+        self.draining.store(true, Ordering::SeqCst);
+        if let Some(peer) = self.peer.lock().take() {
+            *self.batches.lock() = None;
+            peer.abort();
+        }
+        self.kill();
     }
 
     pub fn connected(&self) -> Option<Arc<Peer>> {
@@ -294,7 +308,7 @@ pub(crate) async fn blob_path(
         }
         return Err(e.into());
     }
-    reserved.keep();
+    reserved.keep_at(dest.clone());
     Ok(dest)
 }
 
@@ -697,6 +711,10 @@ impl NodeHost {
                 if !proc.wanted.load(Ordering::SeqCst) {
                     break;
                 }
+                if proc.fast_restart.swap(false, Ordering::SeqCst) {
+                    attempt = 1;
+                    continue;
+                }
                 if started.elapsed() > Duration::from_secs(10) {
                     attempt = 1;
                 }
@@ -970,7 +988,8 @@ impl NodeHost {
                 .iter()
                 .all(|(j, c)| j == job && of_calls(c, calls));
             if !p.hand_started && only_this {
-                p.kill();
+                p.kill_fast();
+                continue;
             }
             if let Some(peer) = p.connected() {
                 let m = Message::Cancel {
@@ -1091,6 +1110,8 @@ impl NodeHost {
             .iter()
             .any(|j| spec.ops.iter().any(|o| op_timeout(j, o)));
         proc.assigned.lock().clear();
+        proc.draining.store(false, Ordering::SeqCst);
+        proc.orphaned.store(0, Ordering::SeqCst);
         *proc.batches.lock() = Some(worker_pipe(peer.clone(), timeout));
         *proc.peer.lock() = Some(peer.clone());
         self.report_worker(&proc, transport, WorkerStatus::Running, None);
@@ -1390,15 +1411,11 @@ impl NodeHost {
             )?);
         }
         let pn = self.project_of(project).await?;
+        let refs: Vec<&Path> = safe.iter().map(PathBuf::as_path).collect();
         if job.remote {
-            let mut out = Vec::with_capacity(safe.len());
-            for s in &safe {
-                out.push(put_blob_remote(&pn, s).await?);
-            }
-            return Ok(out);
+            return put_blobs_remote(&pn, &refs).await;
         }
         let add = |rows: RecordBatch| pn.runtime.add_blobs(&job.job, job.generation_or_0(), rows);
-        let refs: Vec<&Path> = safe.iter().map(PathBuf::as_path).collect();
         put_blobs_with(&pn.blobs, &refs, &add).await
     }
 
@@ -1477,9 +1494,13 @@ pub(crate) async fn put_blob_with(blobs: &Blobs, path: &Path, add: &AddBlobs<'_>
     Ok(keys.pop().expect("one path"))
 }
 
-/// Multiple blob files into the store (spec 5.37): small files (`<= INLINE_BLOB`) are deduplicated
-/// in one `known()` batch and sent inline as `(hash, bytes)` so the coordinator packs them into
-/// one `.pack` object per cycle; larger files stream via `put_file`.
+/// Multiple blob files into the store (spec 5.37) with bounded memory: stats all paths first
+/// (metadata only). Small inline-eligible batches (every packable blob `<= INLINE_BLOB` and total
+/// `<= INLINE_BLOB_BATCH_MAX`) ride inline as `(hash, bytes)` for coordinator packing; larger
+/// batches partition files `<= PACK_BLOB_MAX` (4 MiB) into `SMALL_PACK` (32 MiB) groups and stream
+/// at most `MAX_CONCURRENT_PACKS` groups concurrently via `Blobs::pack_permit()` so peak node RAM
+/// stays bounded even when a single 1→N op returns tens of thousands of files. Files above
+/// `PACK_BLOB_MAX` stream concurrently via `put_file`.
 pub(crate) async fn put_blobs_with(
     blobs: &Blobs,
     paths: &[&Path],
@@ -1487,73 +1508,204 @@ pub(crate) async fn put_blobs_with(
 ) -> Result<Vec<Key>> {
     use arrow::array::{ArrayRef, FixedSizeBinaryArray, LargeBinaryArray};
     use arrow::datatypes::{DataType, Field, Schema};
+    use bytes::Bytes;
+    use futures::stream::{self, StreamExt, TryStreamExt};
+
+    const INLINE_BLOB_BATCH_MAX: u64 = 2 << 20;
+    const PACK_CONCURRENCY: usize = fg_store::blobs::PACK_CONCURRENCY;
+    const MAX_CONCURRENT_PACKS: usize = fg_store::blobs::MAX_CONCURRENT_PACKS;
 
     if paths.is_empty() {
         return Ok(Vec::new());
     }
-    let mut keys: Vec<Option<Key>> = vec![None; paths.len()];
-    let mut small: Vec<(Key, Vec<u8>)> = Vec::new();
+    let owned: Vec<(usize, PathBuf)> = paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (i, p.to_path_buf()))
+        .collect();
+    let mut sizes: Vec<(usize, PathBuf, u64)> = stream::iter(owned)
+        .map(|(i, path)| async move {
+            let size = tokio::fs::metadata(&path).await?.len();
+            Ok::<_, Error>((i, path, size))
+        })
+        .buffer_unordered(PACK_CONCURRENCY)
+        .try_collect()
+        .await?;
+    sizes.sort_unstable_by_key(|(i, _, _)| *i);
+
+    let mut small: Vec<(usize, PathBuf, u64)> = Vec::new();
     let mut large: Vec<usize> = Vec::new();
-    for (i, &path) in paths.iter().enumerate() {
-        let size = tokio::fs::metadata(path).await?.len();
-        if size <= fg_store::blobs::INLINE_BLOB {
-            let bytes = tokio::fs::read(path).await?;
-            let key = Key::of(&bytes);
-            keys[i] = Some(key);
-            small.push((key, bytes));
+    let mut small_total: u64 = 0;
+    let mut all_inline = true;
+    for (i, path, size) in sizes {
+        if size <= fg_store::blobs::PACK_BLOB_MAX {
+            if size > fg_store::blobs::INLINE_BLOB {
+                all_inline = false;
+            }
+            small_total = small_total.saturating_add(size);
+            small.push((i, path, size));
         } else {
             large.push(i);
         }
     }
+
+    let mut keys: Vec<Option<Key>> = vec![None; paths.len()];
+
     if !small.is_empty() {
-        let mut unique: Vec<(Key, Vec<u8>)> = Vec::new();
-        let mut seen = HashSet::new();
-        for (k, b) in small {
-            if seen.insert(k) {
-                unique.push((k, b));
+        if all_inline && small_total <= INLINE_BLOB_BATCH_MAX {
+            let read: Vec<(usize, Key, Vec<u8>)> = stream::iter(small)
+                .map(|(i, path, _)| async move {
+                    let bytes = tokio::fs::read(&path).await?;
+                    let key = Key::of(&bytes);
+                    Ok::<_, Error>((i, key, bytes))
+                })
+                .buffer_unordered(16)
+                .try_collect()
+                .await?;
+            let mut unique: Vec<(Key, Vec<u8>)> = Vec::with_capacity(read.len());
+            let mut seen = HashSet::with_capacity(read.len());
+            for (i, k, b) in read {
+                keys[i] = Some(k);
+                if seen.insert(k) {
+                    unique.push((k, b));
+                }
             }
-        }
-        let probe: Vec<Key> = unique.iter().map(|(k, _)| *k).collect();
-        let known = blobs.known(&probe).await?;
-        let mut missing_keys: Vec<[u8; 32]> = Vec::new();
-        let mut missing_bytes: Vec<Vec<u8>> = Vec::new();
-        for ((k, b), is_known) in unique.into_iter().zip(known) {
-            let _ = blobs.cache(&k, &b).await;
-            if !is_known {
-                missing_keys.push(k.0);
-                missing_bytes.push(b);
+            let probe: Vec<Key> = unique.iter().map(|(k, _)| *k).collect();
+            let known = blobs.known(&probe).await?;
+            let mut missing_keys: Vec<[u8; 32]> = Vec::new();
+            let mut missing_bytes: Vec<Vec<u8>> = Vec::new();
+            for ((k, b), is_known) in unique.into_iter().zip(known) {
+                let _ = blobs.cache(&k, &b).await;
+                if !is_known {
+                    missing_keys.push(k.0);
+                    missing_bytes.push(b);
+                }
             }
-        }
-        if !missing_keys.is_empty() {
-            let schema = Arc::new(Schema::new(vec![
-                Field::new("hash", DataType::FixedSizeBinary(32), false),
-                Field::new("bytes", DataType::LargeBinary, false),
-            ]));
-            let hash_col: ArrayRef = Arc::new(
-                FixedSizeBinaryArray::try_from_iter(missing_keys.iter()).map_err(Error::storage)?,
-            );
-            let bytes_col: ArrayRef = Arc::new(LargeBinaryArray::from_iter_values(
-                missing_bytes.iter().map(|b| b.as_slice()),
-            ));
-            let batch =
-                RecordBatch::try_new(schema, vec![hash_col, bytes_col]).map_err(Error::storage)?;
-            add(batch)?;
+            if !missing_keys.is_empty() {
+                let schema = Arc::new(Schema::new(vec![
+                    Field::new("hash", DataType::FixedSizeBinary(32), false),
+                    Field::new("bytes", DataType::LargeBinary, false),
+                ]));
+                let hash_col: ArrayRef = Arc::new(
+                    FixedSizeBinaryArray::try_from_iter(missing_keys.iter())
+                        .map_err(Error::storage)?,
+                );
+                let bytes_col: ArrayRef = Arc::new(LargeBinaryArray::from_iter_values(
+                    missing_bytes.iter().map(|b| b.as_slice()),
+                ));
+                let batch = RecordBatch::try_new(schema, vec![hash_col, bytes_col])
+                    .map_err(Error::storage)?;
+                add(batch)?;
+            }
+        } else {
+            let mut groups: Vec<Vec<(usize, PathBuf)>> = Vec::new();
+            let mut cur: Vec<(usize, PathBuf)> = Vec::new();
+            let mut cur_bytes: u64 = 0;
+            for (i, path, size) in small {
+                if !cur.is_empty() && cur_bytes + size > fg_store::blobs::SMALL_PACK {
+                    groups.push(std::mem::take(&mut cur));
+                    cur_bytes = 0;
+                }
+                cur.push((i, path));
+                cur_bytes += size;
+            }
+            if !cur.is_empty() {
+                groups.push(cur);
+            }
+
+            let mut results = stream::iter(groups)
+                .map(|group| async move {
+                    let _permit = blobs.pack_permit().await;
+                    let read: Vec<(usize, Key, Vec<u8>)> = stream::iter(group)
+                        .map(|(i, path)| async move {
+                            let bytes = tokio::fs::read(&path).await?;
+                            let key = Key::of(&bytes);
+                            Ok::<_, Error>((i, key, bytes))
+                        })
+                        .buffer_unordered(16)
+                        .try_collect()
+                        .await?;
+                    let mut group_keys = Vec::with_capacity(read.len());
+                    let mut unique: Vec<(Key, Vec<u8>)> = Vec::with_capacity(read.len());
+                    let mut seen = HashSet::with_capacity(read.len());
+                    for (i, k, b) in read {
+                        group_keys.push((i, k));
+                        if seen.insert(k) {
+                            unique.push((k, b));
+                        }
+                    }
+                    let probe: Vec<Key> = unique.iter().map(|(k, _)| *k).collect();
+                    let known = blobs.known(&probe).await?;
+                    let mut entries: Vec<(Key, u64, u64)> = Vec::new();
+                    let mut pack_buf: Vec<u8> = Vec::new();
+                    for ((k, b), is_known) in unique.into_iter().zip(known) {
+                        let _ = blobs.cache(&k, &b).await;
+                        if is_known {
+                            continue;
+                        }
+                        let offset = pack_buf.len() as u64;
+                        let len = b.len() as u64;
+                        pack_buf.extend_from_slice(&b);
+                        entries.push((k, offset, len));
+                    }
+                    let rows = if entries.is_empty() {
+                        None
+                    } else {
+                        let (_pack, rows) =
+                            blobs.put_pack_bytes(&entries, Bytes::from(pack_buf)).await?;
+                        Some(rows)
+                    };
+                    Ok::<_, Error>((group_keys, rows))
+                })
+                .buffer_unordered(MAX_CONCURRENT_PACKS);
+
+            while let Some((group_keys, rows)) = results.try_next().await? {
+                for (i, k) in group_keys {
+                    keys[i] = Some(k);
+                }
+                if let Some(rows) = rows
+                    && rows.num_rows() > 0
+                {
+                    blobs.learn(&rows);
+                    add(rows)?;
+                }
+            }
         }
     }
-    for i in large {
-        let (key, _pack, rows) = blobs.put_file(paths[i]).await?;
-        keys[i] = Some(key);
-        if rows.num_rows() > 0 {
-            blobs.learn(&rows);
-            add(rows)?;
+    if large.len() <= 1 {
+        for i in large {
+            let _permit = blobs.pack_permit().await;
+            let (key, _pack, rows) = blobs.put_file(paths[i]).await?;
+            keys[i] = Some(key);
+            if rows.num_rows() > 0 {
+                blobs.learn(&rows);
+                add(rows)?;
+            }
+        }
+    } else {
+        let mut uploaded = stream::iter(large)
+            .map(|i| async move {
+                let _permit = blobs.pack_permit().await;
+                let (key, _pack, rows) = blobs.put_file(paths[i]).await?;
+                Ok::<_, Error>((i, key, rows))
+            })
+            .buffer_unordered(MAX_CONCURRENT_PACKS);
+        while let Some((i, key, rows)) = uploaded.try_next().await? {
+            keys[i] = Some(key);
+            if rows.num_rows() > 0 {
+                blobs.learn(&rows);
+                add(rows)?;
+            }
         }
     }
     Ok(keys.into_iter().map(|k| k.expect("filled")).collect())
 }
 
-async fn put_blob_remote(pn: &ProjectNode, path: &Path) -> Result<Key> {
-    let (key, _pack, rows) = pn.blobs.put_file(path).await?;
-    if rows.num_rows() > 0 {
+async fn put_blobs_remote(pn: &ProjectNode, paths: &[&Path]) -> Result<Vec<Key>> {
+    let (keys, _packs, rows) = pn.blobs.put_files(paths).await?;
+    if let Some(rows) = rows
+        && rows.num_rows() > 0
+    {
         pn.blobs.learn(&rows);
         let mut body = fg_protocol::Body::builder();
         let idx = body.push(fg_protocol::ipc_bytes(&rows)?);
@@ -1567,7 +1719,12 @@ async fn put_blob_remote(pn: &ProjectNode, path: &Path) -> Result<Key> {
             .call("blob_rows", args, Some(body.finish()))
             .await?;
     }
-    Ok(key)
+    Ok(keys)
+}
+
+async fn put_blob_remote(pn: &ProjectNode, path: &Path) -> Result<Key> {
+    let mut keys = put_blobs_remote(pn, &[path]).await?;
+    Ok(keys.pop().expect("one path"))
 }
 
 /// A local worker's `value`, `secret` and `put_blob` (spec 3.33, 6.47), answered from the
@@ -1632,6 +1789,19 @@ pub(crate) async fn blob_reply(
     reply.unwrap_or_else(|e| Frame::new(Message::error(seq, &e)))
 }
 
+fn listed_ops(job: &JobState) -> HashSet<&str> {
+    let listed: HashSet<&str> = job.plan.listed.iter().map(String::as_str).collect();
+    job.graph
+        .nodes
+        .iter()
+        .filter(|n| listed.contains(n.id.as_str()))
+        .filter_map(|n| match &n.kind {
+            fg_protocol::NodeKind::Call { op, .. } => Some(op.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
 pub(crate) async fn send_assigns(p: &Proc, job: &JobState, host: Option<&str>) -> Result<()> {
     let (Some(peer), Some(spec)) = (p.connected(), job.specs.iter().find(|s| s.name == p.worker))
     else {
@@ -1640,6 +1810,7 @@ pub(crate) async fn send_assigns(p: &Proc, job: &JobState, host: Option<&str>) -
     if is_cancelled(job) || p.assigned.lock().iter().any(|(j, _)| j == &job.job) {
         return Ok(());
     }
+    let active_ops = listed_ops(job);
     let code = job.plan.code.as_ref();
     let workdir = code.zip(host).map(|(c, host)| {
         json!({"root": c.root, "paths": c.paths, "local": c.host == host && Path::new(&c.root).is_dir()}).to_string()
@@ -1648,6 +1819,9 @@ pub(crate) async fn send_assigns(p: &Proc, job: &JobState, host: Option<&str>) -
         .and_then(|c| Key::from_hex(&c.entry))
         .unwrap_or(Key([0; 32]));
     for op in &spec.ops {
+        if !active_ops.contains(op.as_str()) {
+            continue;
+        }
         let Some(o) = job.graph.op(op) else {
             continue;
         };
@@ -1781,6 +1955,15 @@ pub(crate) fn stop_processes(procs: Vec<Arc<Proc>>) {
                             })
                             .unwrap_or(false))
             };
+            if p.orphaned.load(Ordering::SeqCst) > 0 || p.draining.load(Ordering::SeqCst) {
+                if let Some(peer) = peer {
+                    peer.abort();
+                }
+                if alive() {
+                    p.kill();
+                }
+                return;
+            }
             if let Some(peer) = peer {
                 peer.close().await;
                 let until = tokio::time::Instant::now() + STOP_GRACE;
@@ -1983,5 +2166,112 @@ mod tests {
             std::fs::read_to_string(dir.path().join("pids")).unwrap(),
             ""
         );
+    }
+
+    #[tokio::test]
+    async fn medium_blobs_above_inline_threshold_pack_together() {
+        use arrow::array::AsArray;
+        use std::collections::HashSet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = fg_store::Store::open(
+            dir.path().join("store").to_str().unwrap(),
+            None,
+            fg_store::BlockCache::open(&dir.path().join("cache"), 64 << 20).unwrap(),
+        )
+        .await
+        .unwrap();
+        let blobs = fg_store::Blobs::new(Arc::new(store), None);
+
+        // 4 distinct 300 KiB files: > INLINE_BLOB (256 KiB) and <= PACK_BLOB_MAX (4 MiB).
+        let files: Vec<PathBuf> = (0u8..4)
+            .map(|i| {
+                let p = dir.path().join(format!("blob_{i}.flac"));
+                let mut buf = vec![i.wrapping_add(1); 300 * 1024];
+                buf[0] = i;
+                std::fs::write(&p, &buf).unwrap();
+                p
+            })
+            .collect();
+        let refs: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+        let batches: Mutex<Vec<RecordBatch>> = Mutex::default();
+        let add = |b: RecordBatch| {
+            batches.lock().push(b);
+            Ok(())
+        };
+
+        let keys = put_blobs_with(&blobs, &refs, &add).await.unwrap();
+        assert_eq!(keys.len(), 4);
+        let recorded = batches.lock();
+        assert_eq!(recorded.len(), 1, "all 4 medium blobs should land in 1 pack");
+        let b = &recorded[0];
+        assert_eq!(b.num_rows(), 4);
+        let packs: HashSet<&str> = b
+            .column_by_name("pack")
+            .unwrap()
+            .as_string::<i32>()
+            .iter()
+            .flatten()
+            .collect();
+        assert_eq!(packs.len(), 1, "expected 1 shared pack object, got {packs:?}");
+    }
+
+    #[tokio::test]
+    async fn streaming_pack_splits_across_small_pack_boundary_and_dedups() {
+        use arrow::array::AsArray;
+        use std::collections::HashSet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = fg_store::Store::open(
+            dir.path().join("store").to_str().unwrap(),
+            None,
+            fg_store::BlockCache::open(&dir.path().join("cache"), 128 << 20).unwrap(),
+        )
+        .await
+        .unwrap();
+        let blobs = fg_store::Blobs::new(Arc::new(store), None);
+
+        // 10 distinct 4 MiB files (= 40 MiB > SMALL_PACK 32 MiB) + 1 duplicate of file 0.
+        let mut files: Vec<PathBuf> = (0u8..10)
+            .map(|i| {
+                let p = dir.path().join(format!("clip_{i}.flac"));
+                let mut buf = vec![i.wrapping_add(1); 4 * 1024 * 1024];
+                buf[0] = i;
+                std::fs::write(&p, &buf).unwrap();
+                p
+            })
+            .collect();
+        files.push(files[0].clone());
+        let refs: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+        let batches: Mutex<Vec<RecordBatch>> = Mutex::default();
+        let add = |b: RecordBatch| {
+            batches.lock().push(b);
+            Ok(())
+        };
+
+        let keys = put_blobs_with(&blobs, &refs, &add).await.unwrap();
+        assert_eq!(keys.len(), 11);
+        assert_eq!(keys[0], keys[10], "duplicate file should return identical key");
+
+        let recorded = batches.lock();
+        assert_eq!(recorded.len(), 2, "40 MiB should stream into 2 packs (32 MiB + 8 MiB)");
+        let total_rows: usize = recorded.iter().map(|b| b.num_rows()).sum();
+        assert!(
+            total_rows == 10 || total_rows == 11,
+            "expected 10 unique rows (or 11 if duplicate raced in another group), got {total_rows}"
+        );
+        let packs: HashSet<String> = recorded
+            .iter()
+            .flat_map(|b| {
+                b.column_by_name("pack")
+                    .unwrap()
+                    .as_string::<i32>()
+                    .iter()
+                    .flatten()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(packs.len(), 2, "expected 2 distinct pack objects, got {packs:?}");
     }
 }

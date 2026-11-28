@@ -116,8 +116,15 @@ impl Local {
 }
 
 pub(crate) fn new_tokio() -> PyResult<Arc<tokio::runtime::Runtime>> {
+    new_tokio_threads(fg_core::tokio_worker_threads())
+}
+
+pub(crate) fn new_tokio_threads(threads: usize) -> PyResult<Arc<tokio::runtime::Runtime>> {
+    let threads = threads.max(1);
     let mut b = tokio::runtime::Builder::new_multi_thread();
     b.enable_all()
+        .worker_threads(threads)
+        .max_blocking_threads(threads.max(4))
         .thread_name("fg-runtime")
         .thread_stack_size(fg_core::thread_stack().unwrap_or(2 << 20));
     Ok(Arc::new(b.build().map_err(|e| to_py(Error::Io(e)))?))

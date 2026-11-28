@@ -555,6 +555,30 @@ impl<S: PipeSend> Pipe<S> {
             .collect()
     }
 
+    /// Stops the pipe immediately, aborting all in-flight tasks and failing pending waiters.
+    /// Safe to call through `Arc<Pipe<S>>` when other handles still exist.
+    pub fn close(&self) {
+        let mut st = self.inner.state.lock();
+        st.closed = true;
+        let (mut released_bytes, mut released_count) = (0u64, 0usize);
+        for f in st.in_flight.iter_mut() {
+            if let Some(t) = f.task.take() {
+                t.abort();
+                released_bytes = released_bytes.saturating_add(f.bytes);
+                released_count += 1;
+                if let Some(h) = &self.inner.shared {
+                    h.release(f.bytes as usize);
+                }
+            }
+        }
+        st.win.in_flight = st.win.in_flight.saturating_sub(released_bytes);
+        st.win.count = st.win.count.saturating_sub(released_count);
+        st.waiting.clear();
+        drop(st);
+        self.inner.ready.notify_waiters();
+        self.inner.dial_done.notify_waiters();
+    }
+
     /// The current window in bytes (u64::MAX for a Count window).
     pub fn limit(&self) -> u64 {
         self.inner.state.lock().win.limit
@@ -611,13 +635,7 @@ impl<S: PipeSend> Pipe<S> {
 
 impl<S: PipeSend> Drop for Pipe<S> {
     fn drop(&mut self) {
-        let mut st = self.inner.state.lock();
-        st.closed = true;
-        st.in_flight
-            .iter_mut()
-            .filter_map(|f| f.task.take())
-            .for_each(|t| t.abort());
-        st.waiting.clear();
+        self.close();
     }
 }
 
@@ -929,8 +947,11 @@ impl<M> PipeRecv<M> {
         while let Some(e) = self.held.first_entry().filter(|e| *e.key() < self.next) {
             self.held_bytes = self.held_bytes.saturating_sub(e.remove().1);
         }
-        if key >= self.next
-            && !self.held.contains_key(&key)
+        if key < self.next {
+            // Sender resent an already-released key whose previous Ack was lost: trigger a re-ack
+            // on the next ack tick without delivering a duplicate.
+            self.since_ack = self.since_ack.max(1);
+        } else if !self.held.contains_key(&key)
             && (key == self.next || self.held.len() < MAX_HELD_ENTRIES)
         {
             self.held.insert(key, (msg, bytes));
@@ -1034,6 +1055,12 @@ impl Reassembly {
         Self::default()
     }
 
+    /// Drops all buffered incomplete frames and resets the byte counter.
+    pub fn clear(&mut self) {
+        self.parts.clear();
+        self.total_bytes = 0;
+    }
+
     fn evict_stale(&mut self, now: Instant) {
         let mut removed = 0usize;
         self.parts.retain(|_, p| {
@@ -1064,7 +1091,15 @@ impl Reassembly {
             if (is_new && self.parts.len() >= MAX_PENDING_REASSEMBLY)
                 || self.total_bytes.saturating_add(add_len) > MAX_PENDING_BYTES
             {
-                return Err(Error::Protocol("reassembly buffer limit exceeded".into()));
+                return Err(Error::Protocol(format!(
+                    "reassembly buffer limit exceeded (buffered={} bytes across {} frames, incoming={} bytes for pipe={} key={} count={})",
+                    self.total_bytes,
+                    self.parts.len(),
+                    add_len,
+                    c.pipe,
+                    c.key,
+                    c.count
+                )));
             }
         }
         let entry = self.parts.entry(id).or_insert_with(|| PendingReassembly {
@@ -1370,5 +1405,86 @@ mod tests {
         assert_eq!(p.next().await.unwrap().unwrap(), 1);
         assert_eq!(p.next().await.unwrap().unwrap(), 2);
         assert!(p.next().await.is_none());
+    }
+
+    #[test]
+    fn reassembly_clear_releases_pending_bytes() {
+        let mut r = Reassembly::new();
+        let c = Chunk {
+            pipe: 7,
+            key: 1,
+            index: 0,
+            count: 2,
+        };
+        assert!(r.add(c, Bytes::from(vec![0u8; 1024])).unwrap().is_none());
+        assert_eq!(r.total_bytes, 1024);
+        assert_eq!(r.parts.len(), 1);
+        r.clear();
+        assert_eq!(r.total_bytes, 0);
+        assert!(r.parts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pipe_close_aborts_in_flight_and_wakes_waiters() {
+        let opts = PipeOpts {
+            window: Window::Count(1),
+            retry: Retry::PUBLISH,
+            start: None,
+            stripe: false,
+            link: "PublishLink",
+        };
+        let (p, _) = pipe(10, 1e9, Duration::from_secs(30), opts);
+        let p = Arc::new(p);
+        assert_eq!(p.push(1).await.unwrap(), 1);
+        let waiter = {
+            let p = p.clone();
+            tokio::spawn(async move { p.push(2).await })
+        };
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        p.close();
+        assert!(matches!(waiter.await.unwrap(), Err(Error::Cancelled)));
+        assert!(matches!(p.push(3).await, Err(Error::Cancelled)));
+    }
+
+    #[test]
+    fn pipe_recv_reacks_resent_delivered_keys_without_duplicating() {
+        let mut r = PipeRecv::new();
+        let t0 = Instant::now();
+        assert_eq!(r.accept(1, 1, "a", 1), vec!["a"]);
+        assert_eq!(r.accept(2, 1, "b", 1), vec!["b"]);
+        assert_eq!(r.ack_due(AckCredit::Every100ms, true, t0), Some(2));
+        assert_eq!(r.ack_due(AckCredit::Every100ms, true, t0), None);
+        // Sender resends an already-delivered key after a dropped Ack: no duplicate delivery,
+        // and the next ack tick re-acks the released watermark so the sender stops retrying.
+        assert!(r.accept(1, 1, "a", 1).is_empty());
+        assert_eq!(r.ack_due(AckCredit::Every100ms, true, t0), Some(2));
+    }
+
+    #[tokio::test]
+    async fn pipe_drop_releases_shared_holder_bytes() {
+        let budget = PipeBudget::new(100_000_000);
+        let opts = || PipeOpts {
+            window: Window::Bytes {
+                floor: CONTROL_FLOOR,
+                cap: u64::MAX,
+            },
+            retry: Retry::PUBLISH,
+            start: None,
+            stripe: false,
+            link: "PublishLink",
+        };
+        let (p1, _) = pipe(CONTROL_FLOOR, 1e9, Duration::from_secs(30), opts());
+        let p1 = p1.with_shared(budget.publish_holder());
+        assert_eq!(p1.push(1).await.unwrap(), 1);
+        // Drop `p1` while its full-budget request is in flight without calling `close()`.
+        drop(p1);
+        let (p2, _) = pipe(CONTROL_FLOOR / 2, 1e9, Duration::from_millis(1), opts());
+        let p2 = p2.with_shared(budget.publish_holder());
+        // First request takes floor; second requires shared budget freed by `p1`'s Drop.
+        assert_eq!(p2.push(1).await.unwrap(), 1);
+        let second = tokio::time::timeout(Duration::from_secs(1), p2.push(2))
+            .await
+            .expect("dropping p1 must release shared holder bytes");
+        assert_eq!(second.unwrap(), 2);
     }
 }

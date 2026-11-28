@@ -387,7 +387,7 @@ fn cluster_ca() -> Result<String> {
 
 /// This machine's CPUs and GPUs, and the node's memory limit.
 fn machine_resources(memory_bytes: u64) -> fg_protocol::Resources {
-    let cpu = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+    let cpu = fg_core::machine_cpus() as f64;
     let gpu_memory = fg_core::machine_gpus();
     // The node replaces `memory_free` with its own nvidia-smi query at join.
     let gpus = gpu_memory
@@ -471,11 +471,12 @@ pub fn main(args: Vec<OsString>) -> Result<()> {
             .exec();
         bail!("restarting fg with its memory settings: {err}");
     }
-    // Each thread keeps memory it freed for reuse; blocking threads (Lance's local IO) are
-    // capped at one per core so that kept memory does not grow with a run's length.
-    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    // Each thread keeps memory it freed for reuse; worker and blocking threads are capped to
+    // cgroup-aware cores (or `TOKIO_WORKER_THREADS`) so high-core hosts never explode pids.max.
+    let cores = fg_core::tokio_worker_threads();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .worker_threads(cores)
         .max_blocking_threads(cores)
         .build()?
         .block_on(run(args))

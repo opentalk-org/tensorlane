@@ -1563,3 +1563,277 @@ def test_a_rerun_after_an_append_reads_only_the_new_rows(p, module):
     docs["score"] = fg.op(m2.score)(docs.text)
     changed = progress(p.run(docs.score).wait())["score"]
     assert (changed["rows_in"], changed["done"]) == (60, 60), "a changed op reads every row"
+
+
+def test_gc_reclaims_old_versions_of_a_dropped_table(p):
+    # `p.drop` removes a table from `fg.tables` while leaving its Lance dataset on disk;
+    # `fg gc <name>` and retention GC must still visit it and reclaim its old versions.
+    t = p.table("dropped_src", [{"id": f"r{i}", "payload": "x" * 2048} for i in range(40)])
+    t.append([{"id": f"r{i}", "payload": "y" * 2048} for i in range(40, 80)])
+    p.drop("dropped_src")
+    assert rows(p, "SELECT name FROM fg.tables WHERE name = 'dropped_src'") == []
+    out = fg_cli(p, "gc", "dropped_src").stdout
+    assert "0 versions" not in out, out
+    out2 = fg_cli(p, "gc", "dropped_src").stdout
+    assert "0 versions" in out2, out2
+
+
+def test_cache_recast_after_null_to_struct_widen_with_constant_ints(p):
+    # Reproduces a shifted field-ID collision when `recast_file` rewrites a narrower
+    # cache batch onto a cache whose `value` column widened from Null (sentinel) to a
+    # struct holding Utf8 and constant-encoded Int64 fields.
+    def fetch_clips(label: str, mode: str) -> Iterator[dict]:
+        if mode == "empty":
+            return
+        if mode == "full":
+            for i in range(4):
+                yield {
+                    "id": f"{label}:{i}",
+                    "codec": "OPUS",
+                    "container": "OGG",
+                    "sample_rate": 48000,
+                    "channels": 1,
+                    "text": f"hello {i}",
+                    "bundle": 1,
+                }
+        else:
+            for i in range(4):
+                yield {
+                    "id": f"{label}:{i}",
+                    "codec": "OPUS",
+                    "container": "OGG",
+                    "sample_rate": 48000,
+                    "channels": 1,
+                    "text": None,
+                    "bundle": 1,
+                }
+
+    src = p.table("src", [{"id": "d0", "label": "d0", "mode": "empty"}])
+    clips = p.table("clips", fg.op(fetch_clips, name="fetch_clips", key="id")(src.label, src.mode))
+    assert p.run(clips).wait().status == "succeeded"
+
+    src.append([{"id": "d1", "label": "d1", "mode": "full"}])
+    assert p.run(clips).wait().status == "succeeded"
+
+    src.append([{"id": "d2", "label": "d2", "mode": "partial"}])
+    j = p.run(clips).wait()
+    assert j.status == "succeeded", j._error
+    assert len(rows(p, "SELECT _id FROM clips")) == 8
+    assert len(rows(p, 'SELECT _id FROM "cache:fetch_clips"')) == 9
+
+
+def test_partial_expand_with_retries_finishes_and_records_fg_errors(p):
+    """A 1→N op with retries=2 where 5 rows fail and 5 succeed finishes as partial with 5 fg.errors."""
+
+    def half_fail(x: int) -> Iterator[dict]:
+        if x % 2 == 1:
+            raise ValueError(f"odd {x}")
+        yield {"id": f"k{x}", "v": x}
+
+    src = p.table("src", [{"id": f"r{i}", "x": i} for i in range(10)])
+    out = p.table("out", fg.op(half_fail, name="half_fail", key="id", retries=2)(src.x))
+    j = p.run(out).wait(60)
+    assert j.status == "partial", j._error
+    st = progress(j)["half_fail"]
+    assert (st["done"], st["failed"]) == (5, 5), st
+    errs = rows(p, "SELECT _id, error_type FROM fg.errors WHERE job = ?", [j.id])
+    assert len(errs) == 5, errs
+
+
+def test_large_small_blob_burst_packs_directly_and_commits_cleanly(p, tmp_path):
+    """A burst of >2 MiB of small (<=256 KiB) blobs packs directly on the node without blowing
+    the inline Publish frame cap."""
+
+    def emit_many(n: int) -> Iterator[dict]:
+        import pathlib
+        import tempfile
+
+        d = pathlib.Path(tempfile.mkdtemp(prefix="fg_burst_"))
+        for i in range(n):
+            f = d / f"clip_{i}.bin"
+            # 128 KiB each (<= 256 KiB INLINE_BLOB); 30 clips = 3.75 MiB (> 2 MiB direct-pack threshold).
+            f.write_bytes(bytes([(i * 31 + j) & 0xFF for j in range(128)]) * 1024)
+            yield {"id": f"clip_{i}", "audio": f}
+
+    src = p.table("src", [{"id": "s0", "n": 30}])
+    clips = p.table("clips", fg.op(emit_many, name="emit_many", key="id")(src.n))
+    j = p.run(clips).wait(120)
+    assert j.status == "succeeded", j._error
+    got = rows(p, "SELECT _id, audio FROM clips ORDER BY _id")
+    assert len(got) == 30
+    sample = pathlib.Path(p.get(got[0]["audio"])).read_bytes()
+    assert len(sample) == 128 * 1024
+    j2 = p.run(clips).wait(60)
+    assert j2.status == "succeeded", j2._error
+
+
+def test_expand_over_unstored_view_after_prior_drop_keeps_cached_parents_and_cleans_real_orphans(p):
+    """When a view was previously stored and dropped before becoming `store=False`, a 1→N op
+    reading it must never open the stale 0-row dropped dataset during orphan cleanup and wipe
+    cached parents when the underlying table grows; real deletes must still clean orphans."""
+
+    def expand_items(label: str) -> Iterator[dict]:
+        for i in range(3):
+            yield {"id": f"{label}:{i}", "v": i}
+
+    ds = p.table("ds", [{"id": "d1", "label": "a"}, {"id": "d2", "label": "b"}])
+    # First create `allowed` as store=True and run it, then drop it so catalog holds a Drop v2 (0 rows).
+    allowed_stored = p.view("allowed", "SELECT * FROM ds WHERE label <> 'blocked'", store=True)
+    assert p.run(allowed_stored).wait(60).status == "succeeded"
+    p.drop("allowed")
+
+    # Redefine `allowed` as store=False and expand from it into `items`.
+    allowed = p.view("allowed", "SELECT * FROM ds WHERE label <> 'blocked'", store=False)
+    items = p.table("items", fg.op(expand_items, name="expand_items", key="id")(allowed.label))
+    j1 = p.run(items).wait(60)
+    assert j1.status == "succeeded", j1._error
+    assert len(rows(p, "SELECT _id FROM items")) == 6
+
+    # Append 2 new parent rows; all 4 parents (2 cached + 2 new) must be present in `items`.
+    ds.append([{"id": "d3", "label": "c"}, {"id": "d4", "label": "d"}])
+    j2 = p.run(items).wait(60)
+    assert j2.status == "succeeded", j2._error
+    parents_after_append = sorted(
+        {r["_parent"] for r in rows(p, "SELECT _parent FROM items")}
+    )
+    assert parents_after_append == ["d1", "d2", "d3", "d4"]
+    assert len(rows(p, "SELECT _id FROM items")) == 12
+
+    # Real delete of d1 must remove d1's orphans while keeping d2, d3, d4 intact.
+    ds.delete("d1")
+    j3 = p.run(items).wait(60)
+    assert j3.status == "succeeded", j3._error
+    parents_after_delete = sorted(
+        {r["_parent"] for r in rows(p, "SELECT _parent FROM items")}
+    )
+    assert parents_after_delete == ["d2", "d3", "d4"]
+    assert len(rows(p, "SELECT _id FROM items")) == 9
+
+
+def test_expand_shrink_over_unstored_view_deletes_stale_tail_rows_on_miss_and_hit(p, module):
+    """When a 1→N op reading a `store=False` view changes code and shrinks a parent's child
+    count (e.g. 3→2, 2→1, 2→0) — or reverts to an earlier smaller cached version — stale tail
+    children must be deleted."""
+    v1_code = (
+        "from collections.abc import Iterator\n"
+        "def discover(label: str) -> Iterator[dict]:\n"
+        "    counts = {'a': 3, 'b': 2, 'c': 2}\n"
+        "    for i in range(counts[label]):\n"
+        "        yield {'id': f'{label}:{i:05d}', 'k': f'v1:{i}'}\n"
+    )
+    v2_code = (
+        "from collections.abc import Iterator\n"
+        "def discover(label: str) -> Iterator[dict]:\n"
+        "    counts = {'a': 2, 'b': 1, 'c': 0}\n"
+        "    for i in range(counts[label]):\n"
+        "        yield {'id': f'{label}:{i:05d}', 'k': f'v2:{i}'}\n"
+    )
+
+    p.table(
+        "ds",
+        [
+            {"id": "a", "label": "a", "enabled": True},
+            {"id": "b", "label": "b", "enabled": True},
+            {"id": "c", "label": "c", "enabled": True},
+        ],
+    )
+    enabled = p.view("ds_enabled", "SELECT * FROM ds WHERE enabled", store=False)
+
+    # Run v1 (3 + 2 + 2 = 7 rows).
+    m = module(v1_code)
+    shards = p.table("shards", fg.op(m.discover, name="discover", key="id")(enabled.label))
+    assert p.run(shards).wait(60).status == "succeeded"
+    assert sorted(r["id"] for r in rows(p, "SELECT id FROM shards")) == [
+        "a:00000",
+        "a:00001",
+        "a:00002",
+        "b:00000",
+        "b:00001",
+        "c:00000",
+        "c:00001",
+    ]
+
+    # Edit code to v2 (cache MISS: a shrinks 3→2, b shrinks 2→1, c shrinks 2→0 => 3 rows).
+    m = module(v2_code)
+    shards = p.table("shards", fg.op(m.discover, name="discover", key="id")(enabled.label))
+    j2 = p.run(shards).wait(60)
+    assert j2.status == "succeeded", j2._error
+    assert sorted(r["id"] for r in rows(p, "SELECT id FROM shards")) == [
+        "a:00000",
+        "a:00001",
+        "b:00000",
+    ]
+
+    # Switch back to v1 (cache HIT: grows back to 7 rows), then back to v2 (cache HIT: shrinks 7→3).
+    m = module(v1_code)
+    shards = p.table("shards", fg.op(m.discover, name="discover", key="id")(enabled.label))
+    assert p.run(shards).wait(60).status == "succeeded"
+    assert len(rows(p, "SELECT id FROM shards")) == 7
+
+    m = module(v2_code)
+    shards = p.table("shards", fg.op(m.discover, name="discover", key="id")(enabled.label))
+    j4 = p.run(shards).wait(60)
+    assert j4.status == "succeeded", j4._error
+    assert sorted(r["id"] for r in rows(p, "SELECT id FROM shards")) == [
+        "a:00000",
+        "a:00001",
+        "b:00000",
+    ]
+
+
+def test_expand_large_cache_hit_and_mega_parent_chunks_without_overflow(p):
+    """A 1→N op whose cache hits exceed TAKE_ROWS_CHUNK (8,192) — both across many parents and
+    within a single mega-parent — must chunk cache reads and materialization cleanly, preserve
+    exact child counts/ordering, and never emit false shrink ranges on multi-batch mega-parents."""
+
+    def big_expand(tag: str, count: int) -> Iterator[dict]:
+        for i in range(count):
+            yield {"id": f"{tag}:{i:05d}", "payload": f"p-{tag}-{i}"}
+
+    # 10 parents * 1,000 children + 1 mega-parent * 9,000 children = 19,000 children (> 2 * 8,192).
+    parent_rows = [{"id": f"p{k:02d}", "tag": f"p{k:02d}", "count": 1000} for k in range(10)]
+    parent_rows.insert(5, {"id": "mega", "tag": "mega", "count": 9000})
+    parents = p.table("big_parents", parent_rows)
+    kids = p.table(
+        "big_kids",
+        fg.op(big_expand, name="big_expand", key="id")(parents.tag, parents.count),
+    )
+
+    j1 = p.run(kids).wait(120)
+    assert j1.status == "succeeded", j1._error
+    assert rows(p, "SELECT count(*) AS n FROM big_kids")[0]["n"] == 19_000
+
+    # Update one parent (forces cache probe across all 11 parents in the same fragment: 10 hits
+    # spanning 18,000 cached children including the 9,000-child mega-parent + 1 miss).
+    parents.update("p09", count=50)
+    j2 = p.run(kids).wait(120)
+    assert j2.status == "succeeded", j2._error
+    assert progress(j2)["big_expand"]["cached"] == 10
+    assert progress(j2)["big_expand"]["done"] == 1
+    assert rows(p, "SELECT count(*) AS n FROM big_kids")[0]["n"] == 18_050
+    assert rows(p, "SELECT count(*) AS n FROM big_kids WHERE _parent = 'mega'")[0]["n"] == 9_000
+    assert rows(p, "SELECT count(*) AS n FROM big_kids WHERE _parent = 'p09'")[0]["n"] == 50
+
+    # Drop only the output table (keeping cache:big_expand) and re-run: all 11 parents must
+    # reconstruct all 18,050 children strictly from cache in bounded chunks with exact ordering.
+    p.drop("big_kids")
+    kids = p.table(
+        "big_kids",
+        fg.op(big_expand, name="big_expand", key="id")(parents.tag, parents.count),
+    )
+    j3 = p.run(kids).wait(120)
+    assert j3.status == "succeeded", j3._error
+    assert progress(j3)["big_expand"]["cached"] == 11
+    assert progress(j3)["big_expand"]["done"] == 0
+    assert rows(p, "SELECT count(*) AS n FROM big_kids")[0]["n"] == 18_050
+    assert rows(p, "SELECT count(*) AS n FROM big_kids WHERE _parent = 'mega'")[0]["n"] == 9_000
+    edge = rows(
+        p,
+        "SELECT id FROM big_kids WHERE _parent = 'mega' ORDER BY _pos LIMIT 1",
+    )
+    tail = rows(
+        p,
+        "SELECT id FROM big_kids WHERE _parent = 'mega' ORDER BY _pos DESC LIMIT 1",
+    )
+    assert edge[0]["id"] == "mega:00000"
+    assert tail[0]["id"] == "mega:08999"

@@ -58,11 +58,19 @@ Each rule below cost a benchmark run when it was missed:
 - **Time a small sample of every phase first**, about 100 files and one pass, before
   moving a whole dataset. Through a cluster on an R2 store, `append` with files costs about
   200 ms per new file (one store lookup each), against 2 ms on a local store.
+- **Check stage granularity if RX and TX don't overlap.** If network RX is busy while TX is 0
+  (or vice versa), a coarse 1→N op is buffering an entire dataset before uploading. Split it
+  into `discover_shards → fetch_shard → 1→1 transform` ([pipeline.md](pipeline.md)) so
+  download, compute, and S3/R2 upload run simultaneously.
 - **On an R2 or S3 store, name the table holding the files with `disk_cache=True`**
   (`p.table("clips", disk_cache=True)`, for appended rows and op outputs alike). Its files
   and blobs stay on the machines that read them: a second pass fetched 0 of 2,956 files
   from R2, against all 2,956 again without it. The setting is kept with the table. A
   view over the table does not inherit it: set it on the view the job reads too.
+- **Size `FG_DISK_CACHE` and `disk_cache=True` to the host disk.** `FG_DISK_CACHE` defaults
+  to 64 GiB on `fg node`; set it explicitly (e.g. `FG_DISK_CACHE=8GB`) on disk-tight ingest
+  hosts so blob caching does not starve `/tmp` downloads, and only set `disk_cache=True` on
+  tables actually re-read on that host.
 - **Count fetches before calling a run warm.** With `FG_LOG=fg_node=info`, a node logs
   `blob from the object store` for each blob it fetches. Host network counters include
   every other process on the machine (105 MB/s on a shared host with no run going).

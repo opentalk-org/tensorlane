@@ -25,15 +25,17 @@ pub const STORED_WINDOW: usize = 64 << 20;
 /// environment does not set already): the allocators and Lance read them only at start.
 /// Workers do not inherit them.
 /// - `LANCE_MEM_POOL_SIZE`: bytes a Lance index build sorts in memory before it spills.
-///   Its default, 150 MB per core, made a node's peak grow with the rows of the op cache it
-///   indexes.
+///   Its upstream default, 150 MB per core, made a node's peak grow with the rows of the op cache
+///   it indexes, whereas 64 MB exhausted DataFusion's non-spillable `ExternalSorterMerge` during
+///   multi-hundred-thousand-row BTree tier merges. 512 MB keeps peak memory bounded while giving
+///   `ExternalSorter` + `ExternalSorterMerge` ample headroom.
 /// - mimalloc (release builds) returns freed pages to the system only after a delay (1 s
 ///   in the version `fg` builds in), and glibc (debug builds) raises its mmap threshold up
 ///   to 32 MB as large buffers are freed, keeping them in per-thread arenas after that. With either default, a coordinator's anonymous
 ///   memory peaked at 3–4x its heap peak (benches/README.md, "Allocator and memory at
 ///   volume").
 pub const MEMORY_SETTINGS: &[(&str, &str)] = &[
-    ("LANCE_MEM_POOL_SIZE", "67108864"),
+    ("LANCE_MEM_POOL_SIZE", "536870912"),
     #[cfg(not(debug_assertions))]
     ("MIMALLOC_PURGE_DELAY", "0"),
     #[cfg(debug_assertions)]
@@ -97,6 +99,89 @@ fn nvidia_smi(args: &[&str]) -> Option<String> {
     let mut out = String::new();
     std::io::Read::read_to_string(&mut child.stdout.take()?, &mut out).ok()?;
     Some(out)
+}
+
+/// The CPUs available to this process: `std::thread::available_parallelism()` clamped by any
+/// cgroup v2 (`cpu.max`) or cgroup v1 (`cpu.cfs_quota_us` / `cpu.cfs_period_us`) CPU quota.
+pub fn machine_cpus() -> usize {
+    let host = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .max(1);
+    let mut limit = host;
+    if let Some(v2) = cgroup_v2_cpu_quota() {
+        limit = limit.min(v2);
+    }
+    if let Some(v1) = cgroup_v1_cpu_quota() {
+        limit = limit.min(v1);
+    }
+    limit.max(1)
+}
+
+/// Tokio worker thread count: `TOKIO_WORKER_THREADS` when set to a positive integer, else
+/// [`machine_cpus`].
+pub fn tokio_worker_threads() -> usize {
+    std::env::var("TOKIO_WORKER_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(machine_cpus)
+}
+
+fn parse_cpu_max(s: &str) -> Option<usize> {
+    let mut parts = s.split_whitespace();
+    let quota = parts.next()?.parse::<u64>().ok()?;
+    let period = parts.next()?.parse::<u64>().ok()?;
+    if quota == 0 || period == 0 {
+        return None;
+    }
+    Some((quota.div_ceil(period) as usize).max(1))
+}
+
+fn cgroup_v2_cpu_quota() -> Option<usize> {
+    let rel = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("0::").map(str::to_string))
+        })
+        .unwrap_or_default();
+    let mut cur = std::path::PathBuf::from("/sys/fs/cgroup");
+    let trimmed = rel.trim().trim_matches('/');
+    if !trimmed.is_empty() {
+        cur.push(trimmed);
+    }
+    let root = std::path::Path::new("/sys/fs/cgroup");
+    let mut min_cpus: Option<usize> = None;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(cur.join("cpu.max"))
+            && let Some(n) = parse_cpu_max(&text)
+        {
+            min_cpus = Some(min_cpus.map_or(n, |m| m.min(n)));
+        }
+        if cur == root || !cur.pop() || !cur.starts_with(root) {
+            break;
+        }
+    }
+    min_cpus
+}
+
+fn cgroup_v1_cpu_quota() -> Option<usize> {
+    for dir in ["/sys/fs/cgroup/cpu", "/sys/fs/cgroup/cpu,cpuacct"] {
+        let base = std::path::Path::new(dir);
+        let Ok(q) = std::fs::read_to_string(base.join("cpu.cfs_quota_us")) else {
+            continue;
+        };
+        let Ok(p) = std::fs::read_to_string(base.join("cpu.cfs_period_us")) else {
+            continue;
+        };
+        let (Ok(quota), Ok(period)) = (q.trim().parse::<i64>(), p.trim().parse::<i64>()) else {
+            continue;
+        };
+        if quota > 0 && period > 0 {
+            return Some(((quota as u64).div_ceil(period as u64) as usize).max(1));
+        }
+    }
+    None
 }
 
 /// The memory of the machine a node runs on: its cgroup's `memory.max` when set, else
@@ -438,5 +523,16 @@ mod tests {
         h.release(500);
         assert_eq!(h.held(), 0);
         assert_eq!(b.used(), 0);
+    }
+
+    #[test]
+    fn parse_cpu_max_handles_quotas_and_max() {
+        assert_eq!(parse_cpu_max("max 100000\n"), None);
+        assert_eq!(parse_cpu_max("4900000 100000\n"), Some(49));
+        assert_eq!(parse_cpu_max("50000 100000\n"), Some(1));
+        assert_eq!(parse_cpu_max("250000 100000\n"), Some(3));
+        assert_eq!(parse_cpu_max("0 100000\n"), None);
+        assert_eq!(parse_cpu_max("bad"), None);
+        assert!(machine_cpus() >= 1);
     }
 }

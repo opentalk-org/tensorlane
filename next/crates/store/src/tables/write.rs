@@ -187,57 +187,7 @@ pub async fn resolve_deletes(
             add_addrs(&mut out, &addrs);
         }
         DeleteRows::Pos(r) => {
-            // plan gap: the coordinator's `_pos` bounds map (6.1) is not reachable here; the
-            // bounds are read with `read::pos_bounds` (block cache first).
-            let ids: Vec<u64> = ds.manifest().fragments.iter().map(|f| f.id).collect();
-            for (id, first, last) in crate::tables::read::pos_bounds(ds, &ids).await? {
-                if first >= r.hi || last < r.lo {
-                    continue;
-                }
-                let frag = ds
-                    .get_fragment(id as usize)
-                    .ok_or_else(|| Error::Storage(format!("no fragment {id}")))?;
-                let physical = frag.metadata().physical_rows.unwrap_or(0) as u32;
-                if r.call.is_none() && first >= r.lo && last < r.hi {
-                    out.entry(FragmentRef::Id(id))
-                        .or_default()
-                        .extend(0..physical);
-                    continue;
-                }
-                let cols: &[&str] = if r.call.is_some() {
-                    &["_pos", "_call"]
-                } else {
-                    &["_pos"]
-                };
-                let b = read_physical(ds, id, cols).await?;
-                out.entry(FragmentRef::Id(id))
-                    .or_default()
-                    .extend(in_range(&b, r));
-            }
-            for t in earlier {
-                if let Some(b) = &t.inline {
-                    if let Some(f) = t.part.files.first() {
-                        out.entry(f.fragment).or_default().extend(in_range(b, r));
-                    }
-                    continue;
-                }
-                for f in &t.part.files {
-                    if let Some((first, last)) = &f.pos
-                        && (*first >= r.hi || *last < r.lo)
-                    {
-                        continue;
-                    }
-                    let Some(base) = f
-                        .files
-                        .iter()
-                        .find(|w| w.columns.iter().any(|c| c == "_pos"))
-                    else {
-                        continue;
-                    };
-                    let b = pos_and_call(head, base, f.rows).await?;
-                    out.entry(f.fragment).or_default().extend(in_range(&b, r));
-                }
-            }
+            return resolve_pos_deletes(head, earlier, std::slice::from_ref(r)).await;
         }
         DeleteRows::Keys(keys) => {
             // Op caches key on `__fg_key`; `blobs.lance` on `hash` (spec 5.38).
@@ -265,12 +215,14 @@ pub async fn resolve_deletes(
                 s.filter(&format!("{col} = '{}'", v.replace('\'', "''")))
                     .map_err(lance_err)?;
                 s.with_row_address();
-                let b = s.try_into_batch().await.map_err(lance_err)?;
-                if let Some(a) = b.column_by_name(lance_core::ROW_ADDR) {
-                    add_addrs(
-                        &mut out,
-                        a.as_primitive::<arrow::datatypes::UInt64Type>().values(),
-                    );
+                let mut stream = s.try_into_stream().await.map_err(lance_err)?;
+                while let Some(b) = stream.try_next().await.map_err(lance_err)? {
+                    if let Some(a) = b.column_by_name(lance_core::ROW_ADDR) {
+                        add_addrs(
+                            &mut out,
+                            a.as_primitive::<arrow::datatypes::UInt64Type>().values(),
+                        );
+                    }
                 }
             }
         }
@@ -286,25 +238,195 @@ pub async fn resolve_deletes(
         .collect())
 }
 
-/// Row offsets of `b` whose `_pos` lies in [lo, hi) (and `_call` = call when set).
-fn in_range(b: &RecordBatch, r: &PosRange) -> Vec<u32> {
-    let Some(pos) = b.column_by_name("_pos").map(|c| c.as_list::<i32>().clone()) else {
+/// Resolves many `PosRange` deletes in a single pass over overlapping fragments:
+/// merges overlapping/adjacent ranges, reads each overlapping fragment at most once,
+/// and matches rows with zero-alloc slice binary search in O((N + R) log R).
+pub async fn resolve_pos_deletes(
+    head: &Head,
+    earlier: &[TakenPart],
+    ranges: &[PosRange],
+) -> Result<Vec<FragmentDeletes>> {
+    if ranges.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (plain, by_call) = prepare_pos_ranges(ranges);
+    if plain.is_empty() && by_call.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ds = &head.dataset;
+    let mut out: HashMap<FragmentRef, Vec<u32>> = HashMap::new();
+    let ids: Vec<u64> = ds.manifest().fragments.iter().map(|f| f.id).collect();
+    for (id, first, last) in crate::tables::read::pos_bounds(ds, &ids).await? {
+        let covers_all = range_covers_all(&plain, &first, &last);
+        if covers_all {
+            let frag = ds
+                .get_fragment(id as usize)
+                .ok_or_else(|| Error::Storage(format!("no fragment {id}")))?;
+            let physical = frag.metadata().physical_rows.unwrap_or(0) as u32;
+            out.entry(FragmentRef::Id(id))
+                .or_default()
+                .extend(0..physical);
+            continue;
+        }
+        let plain_hits = range_overlaps(&plain, &first, &last);
+        let call_hits = by_call
+            .values()
+            .any(|rs| range_overlaps(rs, &first, &last));
+        if !plain_hits && !call_hits {
+            continue;
+        }
+        let cols: &[&str] = if call_hits {
+            &["_pos", "_call"]
+        } else {
+            &["_pos"]
+        };
+        let b = read_physical(ds, id, cols).await?;
+        let matched = in_pos_ranges(&b, &plain, &by_call);
+        if !matched.is_empty() {
+            out.entry(FragmentRef::Id(id)).or_default().extend(matched);
+        }
+    }
+    for t in earlier {
+        if let Some(b) = &t.inline {
+            if let Some(f) = t.part.files.first() {
+                let matched = in_pos_ranges(b, &plain, &by_call);
+                if !matched.is_empty() {
+                    out.entry(f.fragment).or_default().extend(matched);
+                }
+            }
+            continue;
+        }
+        for f in &t.part.files {
+            if let Some((first, last)) = &f.pos {
+                let plain_hits = range_overlaps(&plain, first, last);
+                let call_hits = by_call.values().any(|rs| range_overlaps(rs, first, last));
+                if !plain_hits && !call_hits {
+                    continue;
+                }
+            }
+            let Some(base) = f
+                .files
+                .iter()
+                .find(|w| w.columns.iter().any(|c| c == "_pos"))
+            else {
+                continue;
+            };
+            let b = pos_and_call(head, base, f.rows).await?;
+            let matched = in_pos_ranges(&b, &plain, &by_call);
+            if !matched.is_empty() {
+                out.entry(f.fragment).or_default().extend(matched);
+            }
+        }
+    }
+    Ok(out
+        .into_iter()
+        .map(|(fragment, mut offsets)| {
+            offsets.sort_unstable();
+            offsets.dedup();
+            FragmentDeletes { fragment, offsets }
+        })
+        .filter(|d| !d.offsets.is_empty())
+        .collect())
+}
+
+type MergedRanges = Vec<(Vec<i64>, Vec<i64>)>;
+
+fn merge_intervals(mut raw: MergedRanges) -> MergedRanges {
+    raw.retain(|(lo, hi)| lo < hi);
+    if raw.len() <= 1 {
+        return raw;
+    }
+    raw.sort_unstable();
+    let mut merged: MergedRanges = Vec::with_capacity(raw.len());
+    for (lo, hi) in raw {
+        if let Some((_, cur_hi)) = merged.last_mut()
+            && lo <= *cur_hi
+        {
+            if hi > *cur_hi {
+                *cur_hi = hi;
+            }
+            continue;
+        }
+        merged.push((lo, hi));
+    }
+    merged
+}
+
+fn prepare_pos_ranges(ranges: &[PosRange]) -> (MergedRanges, HashMap<&str, MergedRanges>) {
+    let mut plain_raw = Vec::new();
+    let mut by_call_raw: HashMap<&str, MergedRanges> = HashMap::new();
+    for r in ranges {
+        if r.lo >= r.hi {
+            continue;
+        }
+        match r.call.as_deref() {
+            None => plain_raw.push((r.lo.clone(), r.hi.clone())),
+            Some(c) => by_call_raw
+                .entry(c)
+                .or_default()
+                .push((r.lo.clone(), r.hi.clone())),
+        }
+    }
+    let plain = merge_intervals(plain_raw);
+    let by_call = by_call_raw
+        .into_iter()
+        .map(|(c, rs)| (c, merge_intervals(rs)))
+        .filter(|(_, rs)| !rs.is_empty())
+        .collect();
+    (plain, by_call)
+}
+
+fn range_contains(merged: &MergedRanges, p: &[i64]) -> bool {
+    let idx = merged.partition_point(|(_, hi)| hi.as_slice() <= p);
+    idx < merged.len() && merged[idx].0.as_slice() <= p
+}
+
+fn range_overlaps(merged: &MergedRanges, first: &[i64], last: &[i64]) -> bool {
+    let idx = merged.partition_point(|(_, hi)| hi.as_slice() <= first);
+    idx < merged.len() && merged[idx].0.as_slice() <= last
+}
+
+fn range_covers_all(merged: &MergedRanges, first: &[i64], last: &[i64]) -> bool {
+    let idx = merged.partition_point(|(_, hi)| hi.as_slice() <= first);
+    idx < merged.len() && merged[idx].0.as_slice() <= first && merged[idx].1.as_slice() > last
+}
+
+/// Row offsets of `b` whose `_pos` lies in any of `plain` (or `by_call` matching `_call`).
+/// Operates directly on the flat Int64 values slice with zero per-row allocations.
+fn in_pos_ranges(
+    b: &RecordBatch,
+    plain: &MergedRanges,
+    by_call: &HashMap<&str, MergedRanges>,
+) -> Vec<u32> {
+    let Some(pos) = b.column_by_name("_pos").map(|c| c.as_list::<i32>()) else {
         return vec![];
     };
-    let call = b
-        .column_by_name("_call")
-        .and_then(|c| c.as_string_opt::<i32>().cloned());
-    (0..b.num_rows())
-        .filter(|&i| {
-            let p = pos_at(&pos, i);
-            let call_ok = r.call.as_ref().is_none_or(|want| {
-                call.as_ref()
-                    .is_some_and(|c| c.is_valid(i) && c.value(i) == want)
-            });
-            p >= r.lo && p < r.hi && call_ok
+    let values = pos
+        .values()
+        .as_primitive::<arrow::datatypes::Int64Type>()
+        .values();
+    let offsets = pos.value_offsets();
+    let call = (!by_call.is_empty())
+        .then(|| {
+            b.column_by_name("_call")
+                .and_then(|c| c.as_string_opt::<i32>())
         })
-        .map(|i| i as u32)
-        .collect()
+        .flatten();
+    let mut matched = Vec::new();
+    for i in 0..b.num_rows() {
+        let lo = offsets[i] as usize;
+        let hi = offsets[i + 1] as usize;
+        let p = &values[lo..hi];
+        let hit = (!plain.is_empty() && range_contains(plain, p))
+            || call
+                .filter(|c| c.is_valid(i))
+                .and_then(|c| by_call.get(c.value(i)))
+                .is_some_and(|rs| range_contains(rs, p));
+        if hit {
+            matched.push(i as u32);
+        }
+    }
+    matched
 }
 
 /// The stored value of rows not yet done, read by `__fg_key_<c>` (spec 5.6
@@ -479,8 +601,8 @@ pub async fn write_edit(
                     cols.push(
                         arrow::compute::take(c.as_ref(), &take, None).map_err(Error::storage)?,
                     );
-                    let orig = head
-                        .schema
+                    let orig = old
+                        .schema()
                         .field_with_name(n)
                         .map(|f| f.clone().with_nullable(true))
                         .unwrap_or_else(|_| Field::new(n, c.data_type().clone(), true));
@@ -808,13 +930,11 @@ async fn put_rows(
     ))
 }
 
-/// One lance-file v2.2 file of `batch`, PUT whole at `path`.
-/// plan gap: `disk::put_object` (multipart over 16 MiB) takes `&Arc<Store>`, these writers
-/// get `&Store`: every file is one `Whole` PUT through `Store::put`.
+/// One lance-file v2.2 file of `batch`, uploaded at `path` (multipart in 16 MiB parts past `BLOCK`).
 async fn write_file(store: &Store, path: &Path, batch: RecordBatch) -> Result<WireDataFile> {
     let bytes = encode_file(&batch).await?;
     let size = bytes.len() as u64;
-    store.put(path, bytes.clone(), PutMode::Overwrite).await?;
+    store.put_object(path, bytes.clone()).await?;
     if store.local.is_none() {
         store.cache.know_size(path.as_ref(), size);
         if store.cache.is_priority(path.as_ref()) || size <= store.cache.limit() / 4 {
@@ -908,8 +1028,14 @@ async fn pos_and_call(head: &Head, file: &WireDataFile, rows: u64) -> Result<Rec
         .filter(|c| file_schema.field(c).is_some())
         .collect();
     let proj = file_schema.project(&want).map_err(lance_err)?;
-    let parts: Vec<RecordBatch> = ff
-        .read_physical_slice(0..rows, &proj, 8192)
+    // Open with `proj` directly so shifted field IDs on `ds.manifest.schema` cannot collide
+    // with `file_schema.set_field_id(None)`.
+    let reader = ff
+        .open(&proj, lance::dataset::fragment::FragReadConfig::default())
+        .await
+        .map_err(lance_err)?;
+    let parts: Vec<RecordBatch> = reader
+        .read_all(8192)
         .await
         .map_err(lance_err)?
         .buffered(1)
@@ -1113,5 +1239,54 @@ mod tests {
             Some((7, 3))
         );
         assert_eq!(parse_job_file(&data_file_name(&FragmentRef::Id(1))), None);
+    }
+
+    #[test]
+    fn in_pos_ranges_handles_many_single_row_ranges_and_calls() {
+        use arrow::array::{Int64Builder, ListBuilder};
+        use arrow_schema::DataType;
+
+        let n = 50_000usize;
+        let mut lb = ListBuilder::new(Int64Builder::new());
+        let mut calls = Vec::with_capacity(n);
+        for i in 0..n {
+            lb.values().append_value(i as i64);
+            lb.append(true);
+            calls.push(if i % 2 == 0 { "c1" } else { "c2" });
+        }
+        let pos_arr: ArrayRef = Arc::new(lb.finish());
+        let call_arr: ArrayRef = Arc::new(StringArray::from(calls));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "_pos",
+                DataType::List(Arc::new(Field::new("item", DataType::Int64, true))),
+                false,
+            ),
+            Field::new("_call", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(schema, vec![pos_arr, call_arr]).unwrap();
+
+        // 49,998 single-row plain ranges (leaving only rows 0 and 1, mimicking limit=2 on 50k rows)
+        // plus one call-scoped range hitting row 0 ("c1") and missing row 1 ("c2").
+        let mut ranges: Vec<PosRange> = (2..n as i64)
+            .map(|i| PosRange {
+                lo: vec![i],
+                hi: vec![i + 1],
+                call: None,
+            })
+            .collect();
+        ranges.push(PosRange {
+            lo: vec![0],
+            hi: vec![2],
+            call: Some("c1".into()),
+        });
+
+        let (plain, by_call) = prepare_pos_ranges(&ranges);
+        assert_eq!(plain.len(), 1, "contiguous single-row ranges should merge into 1 interval");
+        let matched = in_pos_ranges(&batch, &plain, &by_call);
+        assert_eq!(matched.len(), n - 1);
+        assert_eq!(matched[0], 0);
+        assert_eq!(matched[1], 2);
+        assert_eq!(*matched.last().unwrap(), (n - 1) as u32);
     }
 }

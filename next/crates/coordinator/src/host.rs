@@ -1299,7 +1299,7 @@ impl ProjectHost {
             .collect();
         let mut total = fg_store::gc::Collected::default();
         for pass in 0..3 {
-            let open_fragments = self.publisher.open_fragments();
+            let open_fragments = self.publisher.open_fragments().await;
             let idle = self.jobs.is_empty() && self.publisher.is_idle();
             let live = fg_store::gc::Collect {
                 live_versions: live_versions.clone(),
@@ -2096,10 +2096,32 @@ pub async fn draw(sql: &SqlEngine, graph: &GraphSpec, rows: usize) -> Result<Val
 }
 
 fn json_of(d: &Described) -> Value {
-    let boxes: Vec<Value> = d.diagram.boxes.iter().map(|b| json!({
-        "key": b.key, "kind": if b.kind == BoxKind::Table { "table" } else { "op" }, "title": b.title, "notes": b.notes,
-        "columns": b.columns, "rows": b.rows, "counters": d.counters.get(&b.key), "status": b.status.map(|s| s.as_str()),
-    })).collect();
+    let boxes: Vec<Value> = d
+        .diagram
+        .boxes
+        .iter()
+        .map(|b| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("key".into(), json!(b.key));
+            obj.insert(
+                "kind".into(),
+                json!(if b.kind == BoxKind::Table { "table" } else { "op" }),
+            );
+            obj.insert("title".into(), json!(b.title));
+            obj.insert("notes".into(), json!(b.notes));
+            obj.insert("columns".into(), json!(b.columns));
+            obj.insert("rows".into(), json!(b.rows));
+            obj.insert("counters".into(), json!(d.counters.get(&b.key)));
+            obj.insert("status".into(), json!(b.status.map(|s| s.as_str())));
+            if let Some(doc) = &b.doc {
+                obj.insert("doc".into(), json!(doc));
+            }
+            if let Some(sql) = &b.sql {
+                obj.insert("sql".into(), json!(sql));
+            }
+            Value::Object(obj)
+        })
+        .collect();
     let edges: Vec<Value> = d
         .diagram
         .edges

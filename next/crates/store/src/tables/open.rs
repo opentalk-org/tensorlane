@@ -647,6 +647,32 @@ pub(crate) fn decode_manifest_file(b: &[u8]) -> Result<(Manifest, BTreeMap<Strin
     ))
 }
 
+/// Index segment UUIDs decoded directly from a whole manifest file's `index_section` bytes
+/// (0 extra object-store GETs).
+pub(crate) fn decode_manifest_indices(b: &[u8], m: &Manifest) -> Vec<String> {
+    let Some(pos) = m.index_section else {
+        return Vec::new();
+    };
+    let Some(len_end) = pos.checked_add(4).filter(|e| *e <= b.len()) else {
+        return Vec::new();
+    };
+    let Ok(len_bytes) = <[u8; 4]>::try_from(&b[pos..len_end]) else {
+        return Vec::new();
+    };
+    let len = u32::from_le_bytes(len_bytes) as usize;
+    let Some(slice) = b.get(len_end..len_end.saturating_add(len)) else {
+        return Vec::new();
+    };
+    let Ok(sec) = pb::IndexSection::decode(slice) else {
+        return Vec::new();
+    };
+    sec.indices
+        .into_iter()
+        .filter_map(|idx| lance_table::format::IndexMetadata::try_from(idx).ok())
+        .map(|meta| meta.uuid.to_string())
+        .collect()
+}
+
 /// V2 path of `version`'s manifest of the table at `rel`.
 fn manifest_path(store: &Store, rel: &str, version: u64) -> Path {
     ManifestNamingScheme::V2.manifest_path(&store.path(rel), version)

@@ -581,11 +581,12 @@ class _Code:
 
     def __init__(self, link: _native.WorkerLink, blobs: _BlobPaths):
         self.link, self.blobs = link, blobs
+        self.lock = threading.RLock()
         self.current = threading.local()
         self.entries: dict[str, dict[str, Any]] = {}
         self.jobs: dict[str, str] = {}
         self.op_keys: dict[tuple[str, str], str] = {}
-        self.pending: dict[str, dict[str, Any]] = {}
+        self.assigns: dict[str, dict[str, Any]] = {}
         self.paths: set[str] = set()
         self.active_paths: list[str] = []
         self.bundle_hash: str | None = None
@@ -618,12 +619,23 @@ class _Code:
 
     def use(self, job: str) -> None:
         """Make the call sites of `job` the ones this thread looks up."""
-        if job in self.refused:
-            raise RuntimeError(f"cannot load the code of job {job}: {self.refused[job]}")
-        if job not in self.jobs and job in self.pending:
-            self.load(self.pending[job])
+        with self.lock:
+            if job in self.refused:
+                raise RuntimeError(f"cannot load the code of job {job}: {self.refused[job]}")
+            assign = self.assigns.get(job)
+            entry = self.jobs.get(job, "")
+            wanted_bundle = (assign.get("bundle") or "") if assign is not None else ""
+            needs_load = assign is not None and (
+                not entry
+                or entry not in self.entries
+                or (bool(wanted_bundle) and self.bundle_hash is not None and wanted_bundle != self.bundle_hash)
+            )
+            if needs_load:
+                self.load(assign)
+                entry = self.jobs.get(job, "")
+            nodes = self.entries.get(entry, {})
         self.current.job = job
-        self.current.nodes = self.entries.get(self.jobs.get(job, ""), {})
+        self.current.nodes = nodes
 
     def sites(self) -> dict[str, Any]:
         """Call sites of the job this thread works for."""
@@ -636,77 +648,82 @@ class _Code:
         job = self.job()
         return self.op_keys.get((job, op_name)) if job is not None else None
 
-    def load(self, assign: dict[str, Any]) -> None:
-        job = assign["job"]
-        if assign.get("op") and assign.get("op_key"):
-            self.op_keys[(job, assign["op"])] = assign["op_key"]
-        self.pending[job] = assign
-        bundle_hash = assign.get("bundle") or ""
-        where = json.loads(assign["workdir"]) if assign.get("workdir") else None
-        paths: list[str] = []
-        if where is not None:
-            if where["local"]:
-                paths = where["paths"]
-            else:
-                dest = _cache_dir() / bundle_hash
-                if not (dest / ".fg-unpacked").exists():
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    tmp = pathlib.Path(tempfile.mkdtemp(dir=dest.parent, prefix=f".{bundle_hash}."))
-                    try:
-                        with tarfile.open(self.blobs.path(bundle_hash, self.link.fetch)) as tar:
-                            tar.extractall(tmp, filter="data")
-                        (tmp / ".fg-unpacked").touch()
+    def load(self, assign: dict[str, Any], *, defer_if_bundle_changed: bool = False) -> bool:
+        with self.lock:
+            job = assign["job"]
+            if assign.get("op") and assign.get("op_key"):
+                self.op_keys[(job, assign["op"])] = assign["op_key"]
+            if len(self.assigns) >= 256 and job not in self.assigns:
+                self.assigns.pop(next(iter(self.assigns)))
+            self.assigns[job] = assign
+            bundle_hash = assign.get("bundle") or ""
+            bundle_changed = (
+                bool(bundle_hash)
+                and self.bundle_hash is not None
+                and bundle_hash != self.bundle_hash
+            )
+            if defer_if_bundle_changed and bundle_changed:
+                return False
+            where = json.loads(assign["workdir"]) if assign.get("workdir") else None
+            paths: list[str] = []
+            if where is not None:
+                if where["local"]:
+                    paths = where["paths"]
+                else:
+                    dest = _cache_dir() / bundle_hash
+                    if not (dest / ".fg-unpacked").exists():
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        tmp = pathlib.Path(tempfile.mkdtemp(dir=dest.parent, prefix=f".{bundle_hash}."))
                         try:
-                            os.replace(tmp, dest)
-                        except OSError:  # another thread or process unpacked it first
+                            with tarfile.open(self.blobs.path(bundle_hash, self.link.fetch)) as tar:
+                                tar.extractall(tmp, filter="data")
+                            (tmp / ".fg-unpacked").touch()
+                            try:
+                                os.replace(tmp, dest)
+                            except OSError:  # another thread or process unpacked it first
+                                shutil.rmtree(tmp, ignore_errors=True)
+                                if not (dest / ".fg-unpacked").exists():
+                                    raise
+                        except BaseException:
                             shutil.rmtree(tmp, ignore_errors=True)
-                            if not (dest / ".fg-unpacked").exists():
-                                raise
-                    except BaseException:
-                        shutil.rmtree(tmp, ignore_errors=True)
+                            raise
+                    root = pathlib.Path(where["root"])
+                    paths = [
+                        str(dest / pathlib.Path(p).relative_to(root))
+                        for p in where["paths"]
+                        if pathlib.Path(p).is_relative_to(root)
+                    ]
+            if bundle_changed and (tensors.PROCESS_WORKER or (where is not None and not where["local"])):
+                evict_roots = [*self.active_paths, *paths]
+                if where is not None and not where["local"]:
+                    evict_roots.append(str(_cache_dir()))
+                for old_p in self.active_paths:
+                    while old_p in sys.path:
+                        sys.path.remove(old_p)
+                    self.paths.discard(old_p)
+                self._evict_modules(evict_roots)
+                self.entries.clear()
+            if paths:
+                for p in reversed(paths):
+                    if p not in self.paths:
+                        sys.path.insert(0, p)
+                        self.paths.add(p)
+                self.active_paths = list(paths)
+            if bundle_hash:
+                self.bundle_hash = bundle_hash
+            entry = assign["entry"]
+            if entry and entry not in self.entries:
+                with open(self.blobs.path(entry, self.link.fetch), "rb") as f:
+                    try:
+                        self.entries[entry] = bundle.load_sites(
+                            f, _NodeEnvUnpickler if os.environ.get("FG_HOST_POLICY") else pickle.Unpickler
+                        )
+                    except Exception as e:  # every batch of the job reports it
+                        self.refused[job] = str(e)
+                        self.assigns.pop(job, None)
                         raise
-                root = pathlib.Path(where["root"])
-                paths = [
-                    str(dest / pathlib.Path(p).relative_to(root))
-                    for p in where["paths"]
-                    if pathlib.Path(p).is_relative_to(root)
-                ]
-        bundle_changed = (
-            bool(bundle_hash)
-            and self.bundle_hash is not None
-            and bundle_hash != self.bundle_hash
-        )
-        if bundle_changed and (tensors.PROCESS_WORKER or (where is not None and not where["local"])):
-            evict_roots = [*self.active_paths, *paths]
-            if where is not None and not where["local"]:
-                evict_roots.append(str(_cache_dir()))
-            for old_p in self.active_paths:
-                while old_p in sys.path:
-                    sys.path.remove(old_p)
-                self.paths.discard(old_p)
-            self._evict_modules(evict_roots)
-            self.entries.clear()
-        if paths:
-            for p in reversed(paths):
-                if p not in self.paths:
-                    sys.path.insert(0, p)
-                    self.paths.add(p)
-            self.active_paths = list(paths)
-        if bundle_hash:
-            self.bundle_hash = bundle_hash
-        entry = assign["entry"]
-        if entry and entry not in self.entries:
-            with open(self.blobs.path(entry, self.link.fetch), "rb") as f:
-                try:
-                    self.entries[entry] = bundle.load_sites(
-                        f, _NodeEnvUnpickler if os.environ.get("FG_HOST_POLICY") else pickle.Unpickler
-                    )
-                except Exception as e:  # every batch of the job reports it
-                    self.refused[job] = str(e)
-                    self.pending.pop(job, None)
-                    raise
-        self.jobs[job] = entry
-        self.pending.pop(job, None)
+            self.jobs[job] = entry
+            return True
 
 
 class _LinkFeed:
@@ -735,6 +752,7 @@ class Worker:
         # Running generator calls by call seq: (queue of Read requests, run, job, call id).
         self.calls: dict[int, tuple[queue.Queue, _Run, str, str | None]] = {}
         self.calls_lock = threading.Lock()
+        self.cancelled_jobs: set[str] = set()
         worker = os.environ.get("FG_WORKER_NAME", "default")
         host = os.environ.get("FG_HOST_ID") or socket.gethostname()
         self.name = f"{worker}@{host}:{os.getpid()}"
@@ -780,7 +798,8 @@ class Worker:
 
     def assign(self, msg: dict) -> None:
         try:
-            self.code.load(msg)
+            if not self.code.load(msg, defer_if_bundle_changed=True):
+                return
             # A class op loads once per process, when the process first serves it.
             self.code.use(msg["job"])
             for site in self.code.sites().values():
@@ -791,6 +810,8 @@ class Worker:
 
     def batch(self, msg: dict, body: Any) -> None:
         seq, job, op, mode = msg["seq"], msg["job"], msg["op"], msg["mode"]
+        if mode in ("rows", "expand", "costs") and job in self.cancelled_jobs:
+            return
         try:
             self.code.use(job)
             if mode in ("stream", "source"):
@@ -833,6 +854,10 @@ class Worker:
         """Close the named calls, or every call of the job without `calls`."""
         names = msg.get("calls")
         with self.calls_lock:
+            if names is None:
+                if len(self.cancelled_jobs) > 1024:
+                    self.cancelled_jobs.clear()
+                self.cancelled_jobs.add(msg["job"])
             hit = [
                 (q, run)
                 for q, run, job, call_id in self.calls.values()
@@ -897,7 +922,11 @@ class Worker:
     def _secret(self, name: str) -> str:
         if name in os.environ:
             return os.environ[name]
-        value = json.loads(self.link.request("secret", json.dumps({"name": name})))
+        args: dict[str, Any] = {"name": name}
+        job = self.code.job()
+        if job is not None:
+            args["job"] = job
+        value = json.loads(self.link.request("secret", json.dumps(args)))
         if value is None:
             raise SecretNotSet(
                 f"secret {name!r} is unresolved: set env var {name} on the worker or run `fg secret set {name}`"
@@ -1167,11 +1196,17 @@ class Worker:
                                 errors.append(_failure(e).row(idx))
                                 values[idx] = None
                 return values, errors
-        for i, kwargs in enumerate(_rows_kwargs(node, consts, cols, streams, n)):
+        for i in range(n):
             try:
+                raw = _row_kwargs(consts, cols, i)
+                kwargs = {**(raw if plain else _annotated(node, raw, cols)), **streams}
                 values[i] = self._timed(node, lambda kw=kwargs, s=seeds[i]: self._call(fn, node, kw, s))
             except _Failure as f:
                 errors.append(f.row(i))
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException as e:  # noqa: BLE001
+                errors.append(_failure(e).row(i))
         return values, errors
 
     def _async_rows(
@@ -1187,12 +1222,13 @@ class Worker:
         values: list[Any] = [None] * n
         errors: list[tuple[int, int, str, str, str, bool]] = []
         sem_size = node.op._concurrency
-        row_kwargs = list(_rows_kwargs(node, consts, cols, streams, n))
+        plain = not any("#" in k for k in cols) and not any(_dataclass_param(node, k) for k in cols)
 
         async def one(i: int, sem: asyncio.Semaphore) -> None:
-            kwargs = row_kwargs[i]
             async with sem:
                 try:
+                    raw = _row_kwargs(consts, cols, i)
+                    kwargs = {**(raw if plain else _annotated(node, raw, cols)), **streams}
                     # Each row is its own task, so its generators are its own.
                     with seeded(seeds[i]):
                         coro = _invoke(fn, node, kwargs)
@@ -1309,12 +1345,16 @@ class Worker:
             else:
                 consts, fn = setup
                 for i in range(n):
-                    kwargs = {**_annotated(node, _row_kwargs(consts, cols, i), cols), **streams}
                     try:
+                        kwargs = {**_annotated(node, _row_kwargs(consts, cols, i), cols), **streams}
                         items = self._timed(node, lambda kw=kwargs, s=seeds[i]: one(fn, kw, s))
                         records.extend(self._records(node, items, i))
                     except _Failure as f:
                         errors.append(f.row(i))
+                    except (KeyboardInterrupt, SystemExit):
+                        raise
+                    except BaseException as e:  # noqa: BLE001
+                        errors.append(_failure(e).row(i))
         return self._safe_yield_batch(node, records, errors), errors, logs, time.perf_counter() - started, clock.stop()
 
     # ── generator calls ─────────────────────────────────────────────────────
@@ -1922,25 +1962,6 @@ def _row_kwargs(consts: dict[str, Any], cols: dict[str, list[Any]], i: int) -> d
     for base, values in slots.items():
         out[base] = fill(consts[base], values)
     return out
-
-
-def _rows_kwargs(
-    node: Any, consts: dict[str, Any], cols: dict[str, list[Any]], streams: dict[str, Any], n: int
-) -> Iterator[dict[str, Any]]:
-    """The arguments of each row of a per-row call. Plain columns (no list/dict slots, no
-    parameter annotated with a dataclass) zip straight into the constants."""
-    plain = not any("#" in k for k in cols) and not any(_dataclass_param(node, k) for k in cols)
-    if not plain:
-        for i in range(n):
-            yield {**_annotated(node, _row_kwargs(consts, cols, i), cols), **streams}
-        return
-    names = list(cols)
-    for row in zip(*cols.values(), strict=True) if names else ((),) * n:
-        kwargs = consts.copy()
-        kwargs.update(zip(names, row, strict=True))
-        if streams:
-            kwargs.update(streams)
-        yield kwargs
 
 
 def _dataclass_param(node: Any, param: str) -> bool:

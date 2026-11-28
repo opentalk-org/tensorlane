@@ -29,6 +29,8 @@ pub struct NodeBox {
     /// Step status of an op box (spec 4.7): `describe` leaves None; the coordinator fills it
     /// from coverage and `PlanError::Stale`.
     pub status: Option<StepStatus>,
+    pub doc: Option<String>,
+    pub sql: Option<String>,
 }
 
 /// "current" | "data behind" (coverage has uncovered rows) | "code behind" (in
@@ -353,16 +355,19 @@ impl<'a> Builder<'a> {
                 let names: Vec<&str> = writers.iter().map(|w| w.name.as_str()).collect();
                 marks.push(format!("writers {}", names.join(", ")));
             }
+            let mut view_sql: Option<String> = None;
+            let box_doc = t.doc.clone().filter(|s| !s.trim().is_empty());
             let (title, sample) = match (&t.source, producer) {
                 (TableSource::Editable, _) => (format!("editable table `{}`", t.name), rows),
                 (TableSource::Existing, _) => (format!("table `{}`", t.name), rows),
-                (_, Some(NodeKind::View { store, .. })) => {
+                (_, Some(NodeKind::View { store, sql, .. })) => {
                     let set_based =
                         producer_id.is_some_and(|id| self.ix.view(id).set_based.is_some());
                     marks.push(if set_based { "set-based" } else { "row-local" }.to_string());
                     if !store {
                         marks.push("not stored".into());
                     }
+                    view_sql = Some(sql.clone());
                     let sample = if *store {
                         rows
                     } else {
@@ -409,7 +414,10 @@ impl<'a> Builder<'a> {
             for m in marks {
                 self.mark(&key, m);
             }
-            self.boxes[self.by_key[&key]].columns = vec!["_id".into()];
+            let bx = &mut self.boxes[self.by_key[&key]];
+            bx.columns = vec!["_id".into()];
+            bx.doc = box_doc;
+            bx.sql = view_sql;
             self.table_box.insert(t.name.clone(), key);
         }
         for n in &self.spec.nodes {
@@ -422,6 +430,12 @@ impl<'a> Builder<'a> {
                 let title = format!("value `{op}`");
                 let key = self.anonymous(title.clone());
                 let key = self.add(key, BoxKind::Op, title, Sample::None);
+                self.boxes[self.by_key[&key]].doc = self
+                    .ix
+                    .op(op)
+                    .ok()
+                    .and_then(|o| o.doc.clone())
+                    .filter(|s| !s.trim().is_empty());
                 self.counters.insert(key.clone(), op.clone());
                 self.value_box.insert(n.id.clone(), key);
             }
@@ -505,6 +519,12 @@ impl<'a> Builder<'a> {
                 continue;
             };
             let key = self.add(key, BoxKind::Op, format!("op `{op}`"), sample);
+            self.boxes[self.by_key[&key]].doc = self
+                .ix
+                .op(op)
+                .ok()
+                .and_then(|o| o.doc.clone())
+                .filter(|s| !s.trim().is_empty());
             let shape_line = shape_label(*shape, self.result_read.contains(&n.id));
             for l in [
                 self.call_text(n),
@@ -867,9 +887,17 @@ pub fn merge(jobs: Vec<Described>) -> Described {
         out.diagram.edges.retain(|e| !keys.contains(e.to.as_str()));
         out.flows.retain(|f| !keys.contains(f.downstream.as_str()));
         out.flows.extend(d.flows);
-        for b in d.diagram.boxes {
+        for mut b in d.diagram.boxes {
             match out.diagram.boxes.iter_mut().find(|o| o.key == b.key) {
-                Some(o) => *o = b,
+                Some(o) => {
+                    if b.doc.is_none() {
+                        b.doc = o.doc.take();
+                    }
+                    if b.sql.is_none() && b.title.starts_with("view `") {
+                        b.sql = o.sql.take();
+                    }
+                    *o = b;
+                }
                 None => out.diagram.boxes.push(b),
             }
         }
@@ -1252,5 +1280,91 @@ mod tests {
             .map(|e| (e.from.as_str(), e.to.as_str()))
             .collect();
         assert_eq!(edges, [("c", "b")]);
+    }
+
+    #[test]
+    fn box_doc_and_view_sql_are_populated_and_preserved_across_merge() {
+        use serde_json::json;
+        let spec: GraphSpec = serde_json::from_value(json!({
+            "ops": [{
+                "name": "score",
+                "op_key": "0".repeat(64),
+                "code_hash": "",
+                "packages": {},
+                "reaches": [],
+                "init": "",
+                "doc": "Score each sample.",
+                "is_class": false,
+                "is_async": false,
+                "is_generator": false,
+                "params": [],
+                "options": {
+                    "batch": null,
+                    "by": null,
+                    "key": "id",
+                    "store": true,
+                    "concurrency": 1,
+                    "retries": 3,
+                    "timeout": null,
+                    "resume": null
+                }
+            }],
+            "nodes": [
+                {
+                    "id": "samples.score",
+                    "kind": "call",
+                    "op": "score",
+                    "shape": "row",
+                    "key_base": "1".repeat(64),
+                    "row_table": "samples",
+                    "args": [{"param": "text", "arg": "column", "table": "samples", "column": "text", "fields": []}]
+                },
+                {
+                    "id": "top_samples",
+                    "kind": "view",
+                    "sql": "SELECT _id, score FROM samples WHERE score > 0.5",
+                    "params": {},
+                    "store": true,
+                    "inputs": ["samples"]
+                }
+            ],
+            "tables": [
+                {
+                    "name": "samples",
+                    "doc": "Raw input samples.",
+                    "source": "editable",
+                    "named": true,
+                    "columns": [{"name": "score", "node": "samples.score", "stored": true}]
+                },
+                {
+                    "name": "top_samples",
+                    "doc": "High-scoring samples.",
+                    "source": "node",
+                    "node": "top_samples",
+                    "named": true,
+                    "columns": []
+                }
+            ]
+        }))
+        .unwrap();
+        let d = describe(&spec, &facts(&spec, true, true), None).unwrap();
+        let by_key = |k: &str| d.diagram.boxes.iter().find(|b| b.key == k).unwrap();
+        assert_eq!(by_key("samples").doc.as_deref(), Some("Raw input samples."));
+        assert_eq!(by_key("samples").sql.as_deref(), None);
+        assert_eq!(by_key("op:samples.score").doc.as_deref(), Some("Score each sample."));
+        assert_eq!(by_key("top_samples").doc.as_deref(), Some("High-scoring samples."));
+        assert_eq!(
+            by_key("top_samples").sql.as_deref(),
+            Some("SELECT _id, score FROM samples WHERE score > 0.5")
+        );
+
+        let newer = described(&[("top_samples", "view `top_samples`")], &[]);
+        let merged = merge(vec![d, newer]).diagram;
+        let top = merged.boxes.iter().find(|b| b.key == "top_samples").unwrap();
+        assert_eq!(top.doc.as_deref(), Some("High-scoring samples."));
+        assert_eq!(
+            top.sql.as_deref(),
+            Some("SELECT _id, score FROM samples WHERE score > 0.5")
+        );
     }
 }

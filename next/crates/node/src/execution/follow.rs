@@ -58,13 +58,11 @@ async fn send_ids(out: &Outlets, ds: &Dataset, ids: &[&str], deleted: bool) -> R
     let columns: Vec<String> = ds.schema().fields.iter().map(|f| f.name.clone()).collect();
     let mut n = 0;
     for chunk in ids.chunks(ID_BATCH) {
-        n += send(
-            out,
-            read::by_ids(ds, &StringArray::from(chunk.to_vec()), &columns).await?,
-            true,
-            None,
-        )
-        .await?;
+        for (batch, _) in
+            read::by_ids_batches(ds, &StringArray::from(chunk.to_vec()), &columns).await?
+        {
+            n += send(out, batch, true, None).await?;
+        }
     }
     Ok(n)
 }
@@ -93,11 +91,9 @@ async fn send_fresh_ids(out: &Outlets, ds: &Dataset, ids: &[&str]) -> Result<u64
         let mut frows = 0u64;
         for chunk in entries.chunks(ID_BATCH) {
             let addrs: Vec<u64> = chunk.iter().map(|(_, addr)| *addr).collect();
-            let batch = ds
-                .take_rows(&addrs, proj.clone())
-                .await
-                .map_err(Error::storage)?;
-            frows += send(out, batch, false, Some(fragment)).await?;
+            for batch in read::take_rows_batches(ds, &addrs, &proj).await? {
+                frows += send(out, batch, false, Some(fragment)).await?;
+            }
         }
         total += frows;
         if frows > 0 {

@@ -389,11 +389,17 @@ impl Receiver {
 
     /// The next message joined with the like row messages queued behind it (≤ `max_rows`, `COALESCE_MAX_BYTES`).
     pub async fn recv_batch(&mut self, max_rows: usize) -> Result<Option<Msg>> {
+        Ok(self.recv_batch_counted(max_rows).await?.map(|(m, _)| m))
+    }
+
+    /// Like [`Self::recv_batch`], also returning how many raw messages were coalesced into the result
+    /// so paced stages return every `Pace` credit consumed by the joined chunks.
+    pub async fn recv_batch_counted(&mut self, max_rows: usize) -> Result<Option<(Msg, u32)>> {
         let Some(first) = self.recv().await? else {
             return Ok(None);
         };
         if !matches!(first.kind, Kind::Fresh | Kind::Replayed) {
-            return Ok(Some(first));
+            return Ok(Some((first, 1)));
         }
         let (mut rows, mut bytes) = (first.batch.num_rows(), batch_bytes(&first.batch));
         let mut last_pos = batch_pos_at(&first.batch, first.batch.num_rows().saturating_sub(1));
@@ -423,16 +429,20 @@ impl Receiver {
             );
             parts.push(next.batch);
         }
+        let count = parts.len() as u32;
         let batch = if parts.len() == 1 {
             parts.pop().expect("one part")
         } else {
             arrow::compute::concat_batches(&parts[0].schema(), &parts).map_err(Error::storage)?
         };
-        Ok(Some(Msg {
-            batch,
-            kind: first.kind,
-            fragment: first.fragment,
-        }))
+        Ok(Some((
+            Msg {
+                batch,
+                kind: first.kind,
+                fragment: first.fragment,
+            },
+            count,
+        )))
     }
 }
 
@@ -712,12 +722,52 @@ impl PipeSend for EdgePush {
             } else {
                 Lane::Path
             };
-            let sent = self.peer.send(Frame { message, body }, lane, env).await;
-            sent.map_err(|e| Error::transient(None, e.text()))?;
-            let got = acked.wait_for(|k| *k >= key).await;
-            got.map_err(|_| Error::transient(None, "edge peer closed before its ack"))?;
-            *self.health.waiting_since.lock() = None;
-            Ok(())
+            loop {
+                let mut drops = self.peer.socket_drops();
+                let sent = self
+                    .peer
+                    .send(
+                        Frame {
+                            message: message.clone(),
+                            body: body.clone(),
+                        },
+                        lane,
+                        env,
+                    )
+                    .await;
+                if let Err(e) = sent {
+                    if e.is_transient() && !self.peer.is_closed() {
+                        tokio::select! {
+                            biased;
+                            r = acked.wait_for(|k| *k >= key) => {
+                                r.map_err(|_| Error::transient(None, "edge peer closed before its ack"))?;
+                                *self.health.waiting_since.lock() = None;
+                                return Ok(());
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                        }
+                    }
+                    return Err(Error::transient(None, e.text()));
+                }
+                tokio::select! {
+                    biased;
+                    r = acked.wait_for(|k| *k >= key) => {
+                        r.map_err(|_| Error::transient(None, "edge peer closed before its ack"))?;
+                        *self.health.waiting_since.lock() = None;
+                        return Ok(());
+                    }
+                    r = drops.changed() => {
+                        if r.is_err() {
+                            return Err(Error::transient(None, "edge peer closed before its ack"));
+                        }
+                        tracing::warn!(
+                            pipe = self.pipe,
+                            key,
+                            "peer socket dropped while edge push in flight; resending"
+                        );
+                    }
+                }
+            }
         })
     }
 }
@@ -1247,6 +1297,28 @@ mod tests {
             1
         );
         assert!(rx.recv_batch(100).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn recv_batch_counted_reports_number_of_coalesced_messages() {
+        let budget = Budget::new(1 << 30);
+        let (tx, mut rx) = edge(EdgeKind::Stored, &budget);
+        for i in 0..5 {
+            tx.send(msg(i)).await.unwrap();
+        }
+        tx.send(Msg::deleted(vec!["a".into()])).await.unwrap();
+        tx.send(msg(5)).await.unwrap();
+        drop(tx);
+        let (first, count) = rx.recv_batch_counted(100).await.unwrap().unwrap();
+        assert_eq!(first.batch.num_rows(), 5);
+        assert_eq!(count, 5);
+        let (del, del_count) = rx.recv_batch_counted(100).await.unwrap().unwrap();
+        assert_eq!(del.kind, Kind::Deleted);
+        assert_eq!(del_count, 1);
+        let (last, last_count) = rx.recv_batch_counted(100).await.unwrap().unwrap();
+        assert_eq!(last.batch.num_rows(), 1);
+        assert_eq!(last_count, 1);
+        assert!(rx.recv_batch_counted(100).await.unwrap().is_none());
     }
 
     fn rows(pos: &[u64]) -> Msg {

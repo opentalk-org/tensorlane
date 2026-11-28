@@ -424,14 +424,8 @@ impl Tables {
                 .unwrap_or("")
                 .trim_start_matches('/');
             let bytes = from.get_range(&o.location, 0..o.size).await?;
-            // plan gap: `dest` is `&Store`, so larger objects go as one Whole PUT, not
-            // `disk::put_object` (which takes `&Arc<Store>`).
-            dest.put(
-                &dest.path(&format!("{rel}/{tail}")),
-                bytes,
-                PutMode::Overwrite,
-            )
-            .await?;
+            dest.put_object(&dest.path(&format!("{rel}/{tail}")), bytes)
+                .await?;
         }
         let uri = format!("{}/{rel}", dest.root.trim_end_matches('/'));
         let b = DatasetBuilder::from_uri(&uri).with_session(dest.lance.session());
@@ -484,11 +478,7 @@ impl Tables {
                         .trim_start_matches('/');
                     let bytes = store.get_range(&o.location, 0..o.size).await?;
                     store
-                        .put(
-                            &store.path(&format!("{new_rel}/{tail}")),
-                            bytes,
-                            PutMode::Overwrite,
-                        )
+                        .put_object(&store.path(&format!("{new_rel}/{tail}")), bytes)
                         .await?;
                 }
                 let _ = store

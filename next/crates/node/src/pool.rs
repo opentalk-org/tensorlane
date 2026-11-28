@@ -340,7 +340,17 @@ pub(crate) fn op_timeout(job: &JobState, op: &str) -> bool {
 }
 fn try_claim(p: &Proc, job: &str, max: usize) -> bool {
     let mut running = p.running.lock();
-    let room = running.iter().filter(|(_, c)| c.is_none()).count() < max;
+    let mut batch_count = 0usize;
+    let mut same_job = true;
+    for (j, c) in running.iter() {
+        if c.is_none() {
+            batch_count += 1;
+            if j != job {
+                same_job = false;
+            }
+        }
+    }
+    let room = batch_count < max && (batch_count == 0 || same_job);
     if room {
         running.push((job.to_string(), None));
     }
@@ -448,6 +458,7 @@ impl JobPool {
 
     fn serves(&self, job: &JobState, p: &Proc, op: &str, code: Option<&str>) -> bool {
         p.project == job.project
+            && !p.draining.load(Ordering::Acquire)
             && workers_of(job, op).contains(&p.worker)
             && p.assigned
                 .lock()
@@ -965,6 +976,71 @@ impl JobPool {
         if shared {
             proc.calls.fetch_sub(1, Ordering::SeqCst);
         }
+        if proc.orphaned.load(Ordering::Acquire) > 0 && proc.running.lock().is_empty() {
+            self.retire_orphaned(proc);
+        }
+        self.notify().notify_waiters();
+    }
+
+    fn retire_orphaned(&self, proc: &Proc) {
+        match &self.host {
+            PoolHost::Node(_) => {
+                if !proc.hand_started {
+                    proc.kill_fast();
+                }
+            }
+            PoolHost::InProcess(i) => {
+                proc.draining.store(true, Ordering::SeqCst);
+                {
+                    let mut slots = i.slots.lock();
+                    if slots
+                        .get(&proc.id)
+                        .is_some_and(|s| std::ptr::eq(Arc::as_ptr(s), proc))
+                    {
+                        slots.remove(&proc.id);
+                    }
+                }
+                if let Some(peer) = proc.peer.lock().take() {
+                    *proc.batches.lock() = None;
+                    peer.abort();
+                }
+            }
+        }
+    }
+
+    fn mark_orphaned(&self, proc: &Proc, job: &str) {
+        if proc.connected().is_none() {
+            return;
+        }
+        proc.orphaned.fetch_add(1, Ordering::SeqCst);
+        let solo = proc.running.lock().iter().all(|(j, _)| j == job);
+        match &self.host {
+            PoolHost::Node(_) => {
+                if !proc.hand_started {
+                    if solo {
+                        proc.kill_fast();
+                    } else {
+                        proc.draining.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            PoolHost::InProcess(i) => {
+                proc.draining.store(true, Ordering::SeqCst);
+                {
+                    let mut slots = i.slots.lock();
+                    if slots
+                        .get(&proc.id)
+                        .is_some_and(|s| std::ptr::eq(Arc::as_ptr(s), proc))
+                    {
+                        slots.remove(&proc.id);
+                    }
+                }
+                if solo && let Some(peer) = proc.peer.lock().take() {
+                    *proc.batches.lock() = None;
+                    peer.abort();
+                }
+            }
+        }
         self.notify().notify_waiters();
     }
 
@@ -1031,10 +1107,37 @@ impl JobPool {
         if let Some(f) = feed {
             proc.feeds.lock().insert(seq, f.clone());
         }
-        let r = if is_cancelled(job) {
+        struct InFlight<'a> {
+            pool: &'a JobPool,
+            proc: &'a Proc,
+            job: &'a str,
+            done: bool,
+        }
+        impl Drop for InFlight<'_> {
+            fn drop(&mut self) {
+                if !self.done {
+                    self.pool.mark_orphaned(self.proc, self.job);
+                }
+            }
+        }
+        let mut cancel_rx = job.cancelled.subscribe();
+        let r = if *cancel_rx.borrow() {
             Err(Error::Cancelled)
         } else {
-            pipe.call(req).await
+            let mut guard = InFlight {
+                pool: self,
+                proc,
+                job: &job.job,
+                done: false,
+            };
+            tokio::select! {
+                biased;
+                res = pipe.call(req) => {
+                    guard.done = true;
+                    res
+                }
+                Ok(_) = cancel_rx.wait_for(|c| *c) => Err(Error::Cancelled),
+            }
         };
         if feed.is_some() && (!keep || r.is_err()) {
             proc.feeds.lock().remove(&seq);
@@ -2358,7 +2461,7 @@ impl StreamCall for GenCall {
             if let Some(t) = &self.taken {
                 let solo = !t.proc.hand_started && t.proc.running.lock().len() <= 1;
                 if solo {
-                    t.proc.kill();
+                    t.proc.kill_fast();
                     self.end();
                 } else {
                     if let Some(peer) = t.proc.connected() {
@@ -2375,7 +2478,28 @@ impl StreamCall for GenCall {
                             )
                             .await;
                     }
-                    self.close().await;
+                    let Some(taken) = self.taken.take() else {
+                        return;
+                    };
+                    let (pool, link, msg, of, call) = (
+                        self.pool.clone(),
+                        self.link.clone(),
+                        self.read(0),
+                        self.of.clone(),
+                        self.call,
+                    );
+                    tokio::spawn(async move {
+                        let exited = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            pool.pull(&taken.proc, &link, msg, &of),
+                        )
+                        .await
+                        .is_ok();
+                        taken.proc.feeds.lock().remove(&call);
+                        if !exited {
+                            pool.mark_orphaned(&taken.proc, &taken.job);
+                        }
+                    });
                 }
             }
         })

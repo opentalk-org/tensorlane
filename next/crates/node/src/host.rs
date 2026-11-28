@@ -56,6 +56,24 @@ pub struct NodeOptions {
     pub worker_idle: Duration,
 }
 
+/// Bounded queue capacity between the coordinator `incoming` loop and sequential control execution.
+/// Matches the coordinator's `push_tx` bound so slow WAN I/O in `on_lease` / `on_committed`
+/// never stalls `Message::Ack` or `Message::Published` delivery while bounding queued frames.
+const CONTROL_QUEUE_CAP: usize = 256;
+
+enum ControlWork {
+    Control {
+        epoch: u64,
+        frame: Box<Frame>,
+    },
+    IndexPages {
+        project: String,
+        table: String,
+        pages: IndexPages,
+        body: Body,
+    },
+}
+
 pub struct NodeHost {
     pub(crate) opts: NodeOptions,
     pub(crate) id: String,
@@ -64,6 +82,8 @@ pub struct NodeHost {
     pub(crate) identity: Identity,
     pub(crate) seal_key: Mutex<[u8; 32]>,
     pub(crate) link: Arc<NodeLink>,
+    control_tx: mpsc::Sender<ControlWork>,
+    control_epoch: AtomicU64,
     pub(crate) projects: tokio::sync::Mutex<HashMap<String, Arc<ProjectNode>>>,
     pub(crate) jobs: Arc<Jobs>,
     pub(crate) graphs: Mutex<HashMap<Key, Arc<GraphSpec>>>,
@@ -105,6 +125,9 @@ pub(crate) struct ProjectNode {
     pub actors: Arc<crate::execution::Actors>,
     pub refs: Arc<crate::peers::JobRefs>,
     pub disk_cached: Arc<Mutex<HashSet<String>>>,
+    /// Per-table coalesced background `sync_disk_cache`: key present means a sync task is
+    /// running for that table, value is the newest queued version to re-sync after it finishes.
+    pub disk_sync: Arc<Mutex<HashMap<String, Option<u64>>>>,
 }
 
 pub(crate) struct JobState {
@@ -191,6 +214,9 @@ impl Jobs {
             let job_id = spec.job.clone();
             *slot = Some((spec, body));
             j.lease_active.store(true, Ordering::SeqCst);
+            // A prior generation may have received `Cancel { lease: Some(old) }` on reconnect
+            // before this newer generation arrived; clear the shared flag so the new lease runs.
+            j.cancelled.send_replace(false);
             drop(slot);
             drop(map);
             self.record_generation(&job_id, gen_num);
@@ -638,12 +664,39 @@ impl PipeSend for Uplink {
             if let Message::Progress { env: e, .. } = &mut m {
                 *e = env;
             }
-            self.peer.send(Frame::new(m), Lane::Path, Some(env)).await?;
-            acked
-                .wait_for(|k| *k >= key)
-                .await
-                .map_err(|_| Error::transient(None, "coordinator closed"))?;
-            Ok(())
+            loop {
+                let mut drops = self.peer.socket_drops();
+                if let Err(e) = self.peer.send(Frame::new(m.clone()), Lane::Path, Some(env)).await {
+                    if e.is_transient() && !self.peer.is_closed() {
+                        tokio::select! {
+                            biased;
+                            r = acked.wait_for(|k| *k >= key) => {
+                                r.map_err(|_| Error::transient(None, "coordinator closed"))?;
+                                return Ok(());
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                        }
+                    }
+                    return Err(e);
+                }
+                tokio::select! {
+                    biased;
+                    r = acked.wait_for(|k| *k >= key) => {
+                        r.map_err(|_| Error::transient(None, "coordinator closed"))?;
+                        return Ok(());
+                    }
+                    r = drops.changed() => {
+                        if r.is_err() {
+                            return Err(Error::transient(None, "coordinator closed"));
+                        }
+                        tracing::debug!(
+                            pipe = self.pipe,
+                            key,
+                            "peer socket dropped while uplink in flight; resending"
+                        );
+                    }
+                }
+            }
         }
         .boxed()
     }
@@ -719,13 +772,18 @@ impl CoordLink {
 
     pub(crate) fn end_lease(&self, job: &str, generation: u64) {
         let key = (job.to_string(), generation);
-        self.publishes.lock().remove(&key);
+        if let Some(pipe) = self.publishes.lock().remove(&key) {
+            pipe.close();
+        }
         self.progress.lock().remove(&key);
     }
 
     /// Coordinator restart (spec 3.20).
     pub(crate) fn end_all(&self) {
-        self.publishes.lock().clear();
+        let pipes: Vec<_> = self.publishes.lock().drain().map(|(_, p)| p).collect();
+        for pipe in pipes {
+            pipe.close();
+        }
         self.progress.lock().clear();
     }
 
@@ -1109,6 +1167,7 @@ impl NodeHost {
                 }
             }
         });
+        let (control_tx, mut control_rx) = mpsc::channel::<ControlWork>(CONTROL_QUEUE_CAP);
         let memory = fg_core::Budget::new(buffers(opts.resources.memory_bytes, 0) as usize);
         let node = Arc::new(NodeHost {
             id: joined.node.clone(),
@@ -1116,6 +1175,8 @@ impl NodeHost {
             identity: joined.identity.clone(),
             seal_key: Mutex::new(joined.seal_key),
             link,
+            control_tx,
+            control_epoch: AtomicU64::new(0),
             cache,
             slice,
             overlay,
@@ -1138,6 +1199,28 @@ impl NodeHost {
             remote_feeds: Arc::default(),
             remote_calls: Mutex::default(),
             opts,
+        });
+        let ctrl_node = node.clone();
+        tokio::spawn(async move {
+            while let Some(item) = control_rx.recv().await {
+                match item {
+                    ControlWork::Control { epoch, frame } => {
+                        if epoch == ctrl_node.control_epoch.load(Ordering::Acquire) {
+                            ctrl_node.on_control(*frame).await;
+                        }
+                    }
+                    ControlWork::IndexPages {
+                        project,
+                        table,
+                        pages,
+                        body,
+                    } => {
+                        ctrl_node
+                            .on_index_pages(&project, &table, pages, body)
+                            .await;
+                    }
+                }
+            }
         });
         let me = node.clone();
         let h = hello(&node.opts, process_start, None, None, vec![], vec![]);
@@ -1286,6 +1369,7 @@ impl NodeHost {
                 Ok((peer, incoming, joined)) => {
                     *self.seal_key.lock() = joined.seal_key;
                     if self.link.replace(peer.clone(), coordinator_start(&peer)) {
+                        self.control_epoch.fetch_add(1, Ordering::AcqRel);
                         tracing::warn!("the coordinator restarted: ending every lease here");
                         for pn in self.projects.lock().await.values() {
                             pn.runtime.stop(None);
@@ -1306,78 +1390,13 @@ impl NodeHost {
     }
 
     async fn on_frame(self: &Arc<Self>, frame: Frame) {
-        match &frame.message {
-            Message::Cancel { env: None, .. } => self.on_control(frame).await,
-            m @ (Message::Lease { .. }
-            | Message::Peers { .. }
-            | Message::Cancel { .. }
-            | Message::JobDone { .. }
-            | Message::Committed { .. }
-            | Message::SecretRevoked { .. }
-            | Message::Shrink { .. }) => {
-                let env = m.env().expect("node-control messages have an env");
-                let bytes = frame
-                    .body
-                    .as_ref()
-                    .map_or(0, |b| b.get_array_memory_size() as u64);
-                for f in self.link.accept(env, frame, bytes) {
-                    self.on_control(f).await;
-                }
-            }
-            Message::IndexPages {
-                project,
-                table,
-                pages,
-            } => match frame.body.clone().map(Body::from_batch).transpose() {
-                Ok(b) => {
-                    self.on_index_pages(
-                        project,
-                        table,
-                        pages.clone(),
-                        b.unwrap_or_else(Body::empty),
-                    )
-                    .await
-                }
-                Err(e) => tracing::warn!("IndexPages: {e}"),
-            },
-            Message::Published { pipe, key, ack } => {
-                if let Some(l) = self
-                    .link
-                    .publish_links
-                    .lock()
-                    .get(pipe)
-                    .and_then(Weak::upgrade)
-                {
-                    l.published(*key, Ok(ack.clone()));
-                }
-            }
-            Message::Error {
-                seq: 0,
-                ids: Some(ids),
-                ..
-            } if ids.len() >= 2 => {
-                if let (Ok(pipe), Ok(key), Some(err)) = (
-                    ids[0].parse::<u64>(),
-                    ids[1].parse::<u64>(),
-                    frame.message.as_error(),
-                ) && let Some(l) = self
-                    .link
-                    .publish_links
-                    .lock()
-                    .get(&pipe)
-                    .and_then(Weak::upgrade)
-                {
-                    l.published(key, Err(err));
-                }
-            }
-            Message::Request {
-                seq, method, args, ..
-            } => {
-                let (seq, method, args) = (
-                    *seq,
-                    method.clone(),
-                    parse_args::<Value>(args).unwrap_or_default(),
-                );
+        let epoch = self.control_epoch.load(Ordering::Acquire);
+        dispatch_incoming_frame(
+            &self.link,
+            &self.control_tx,
+            epoch,
+            frame,
+            |seq, method, args| {
                 let me = self.clone();
                 tokio::spawn(async move {
                     let project = args["project"].as_str().unwrap_or_default();
@@ -1402,9 +1421,9 @@ impl NodeHost {
                     };
                     let _ = me.link.current().reply(seq, r).await;
                 });
-            }
-            _ => {}
-        }
+            },
+        )
+        .await;
     }
 
     async fn on_control(self: &Arc<Self>, frame: Frame) {
@@ -1634,17 +1653,20 @@ impl NodeHost {
             };
         starter.abort();
         let _ = starter.await;
-        {
+        let still_current = {
             let slot = job.lease.lock();
             if slot
                 .as_ref()
                 .is_some_and(|(s, _)| s.generation == generation)
             {
                 job.lease_active.store(false, Ordering::SeqCst);
+                true
+            } else {
+                false
             }
-        }
+        };
         pn.link.end_lease(&job.job, generation);
-        if end == LeaseEnd::Cancelled {
+        if end == LeaseEnd::Cancelled && still_current {
             self.jobs.remove(&job.job);
             self.clone()
                 .reap_later(job.project.clone(), self.idle_after(&job.graph));
@@ -1677,10 +1699,11 @@ impl NodeHost {
         if lease.is_some_and(|g| j.generation() != Some(g)) {
             return;
         }
+        // Kill solo workers while `p.running` still lists `job`, before waking stage tasks.
+        self.cancel(job, calls.as_deref()).await;
         if calls.is_none() {
             j.cancelled.send_replace(true);
         }
-        self.cancel(job, calls.as_deref()).await;
     }
 
     /// `JobDone`: a still-running (fenced) lease ends `Moved`; warm workers stay `worker_idle`.
@@ -1745,18 +1768,13 @@ impl NodeHost {
             }
         }
         if c.table == "blobs.lance" && c.version > pn.blobs_version.load(Ordering::Acquire) {
-            crate::peers::ensure_blobs_head(&pn).await;
+            let pn_bg = pn.clone();
+            tokio::spawn(async move {
+                crate::peers::ensure_blobs_head(&pn_bg).await;
+            });
         }
         if pn.disk_cached.lock().contains(&c.table) {
-            sync_disk_cache(
-                &pn.store,
-                &pn.tables,
-                &pn.blobs,
-                &pn.link,
-                &c.table,
-                Some(c.version),
-            )
-            .await;
+            schedule_disk_sync(&pn, c.table.clone(), c.version);
         }
         pn.refs.committed(&c);
         // plan gap: `NodePublisher::schema_changed` must see `c.schema`, but the publishers
@@ -1906,6 +1924,7 @@ impl NodeHost {
             actors,
             refs,
             disk_cached,
+            disk_sync: Arc::default(),
         });
         projects.insert(name.to_string(), p.clone());
         Ok(p)
@@ -1922,8 +1941,13 @@ impl NodeHost {
                     if j.remote {
                         continue;
                     }
+                    // Keep sending liveness Progress until `JobDone` removes `j`, even after
+                    // `lease_active` turns false while the coordinator commits the final Publish.
+                    let gen_id = j
+                        .generation()
+                        .or_else(|| j.lease.lock().as_ref().map(|(s, _)| s.generation));
                     let (Some(generation), Some(pn)) = (
-                        j.generation(),
+                        gen_id,
                         projects.iter().find(|p| p.name == j.project),
                     ) else {
                         continue;
@@ -2406,6 +2430,41 @@ pub(crate) fn random_u64() -> u64 {
 }
 
 /// Ensures every data file of `table` (`disk_cache=True`) is in the local `BlockCache` and
+/// Coalesces `sync_disk_cache` per table off the coordinator control loop so R2 scans never
+/// stall incoming control frames or heartbeat acks.
+fn schedule_disk_sync(pn: &Arc<ProjectNode>, table: String, version: u64) {
+    {
+        let mut sync = pn.disk_sync.lock();
+        if let Some(pending) = sync.get_mut(&table) {
+            *pending = Some(pending.map_or(version, |v| v.max(version)));
+            return;
+        }
+        sync.insert(table.clone(), None);
+    }
+    let pn = pn.clone();
+    tokio::spawn(async move {
+        let mut cur = version;
+        loop {
+            sync_disk_cache(&pn.store, &pn.tables, &pn.blobs, &pn.link, &table, Some(cur)).await;
+            let next = {
+                let mut sync = pn.disk_sync.lock();
+                match sync.get_mut(&table).and_then(Option::take) {
+                    Some(v) => Some(v),
+                    None => {
+                        sync.remove(&table);
+                        None
+                    }
+                }
+            };
+            match next {
+                Some(v) => cur = v,
+                None => break,
+            }
+        }
+    });
+}
+
+/// Fills the local disk cache with all data files of a `disk_cache=True` table and
 /// marks any blob hashes its rows reference as kept across jobs.
 async fn sync_disk_cache(
     store: &fg_store::Store,
@@ -2545,6 +2604,105 @@ fn keep_cached_value_blobs(store: &fg_store::Store, blobs: &fg_store::Blobs) {
     }
 }
 
+/// Routes one frame from the coordinator `incoming` loop without awaiting control handlers inline:
+/// `NodeLink::accept` (which triggers `Message::Ack`) and `Message::Published` run immediately,
+/// while control work is queued onto the bounded `control_tx` to execute sequentially in FIFO order.
+async fn dispatch_incoming_frame(
+    link: &NodeLink,
+    control_tx: &mpsc::Sender<ControlWork>,
+    epoch: u64,
+    frame: Frame,
+    on_request: impl FnOnce(u64, String, Value),
+) {
+    match &frame.message {
+        Message::Cancel { env: None, .. } => {
+            let _ = control_tx
+                .send(ControlWork::Control {
+                    epoch,
+                    frame: Box::new(frame),
+                })
+                .await;
+        }
+        m @ (Message::Lease { .. }
+        | Message::Peers { .. }
+        | Message::Cancel { .. }
+        | Message::JobDone { .. }
+        | Message::Committed { .. }
+        | Message::SecretRevoked { .. }
+        | Message::Shrink { .. }) => {
+            let env = m.env().expect("node-control messages have an env");
+            let bytes = frame
+                .body
+                .as_ref()
+                .map_or(0, |b| b.get_array_memory_size() as u64);
+            for f in link.accept(env, frame, bytes) {
+                let _ = control_tx
+                    .send(ControlWork::Control {
+                        epoch,
+                        frame: Box::new(f),
+                    })
+                    .await;
+            }
+        }
+        Message::IndexPages {
+            project,
+            table,
+            pages,
+        } => match frame.body.clone().map(Body::from_batch).transpose() {
+            Ok(b) => {
+                // Advisory cache pre-warm: drop if the bounded control queue is full rather than
+                // stalling ACKs or Published delivery.
+                let _ = control_tx.try_send(ControlWork::IndexPages {
+                    project: project.clone(),
+                    table: table.clone(),
+                    pages: pages.clone(),
+                    body: b.unwrap_or_else(Body::empty),
+                });
+            }
+            Err(e) => tracing::warn!("IndexPages: {e}"),
+        },
+        Message::Published { pipe, key, ack } => {
+            if let Some(l) = link
+                .publish_links
+                .lock()
+                .get(pipe)
+                .and_then(Weak::upgrade)
+            {
+                l.published(*key, Ok(ack.clone()));
+            }
+        }
+        Message::Error {
+            seq: 0,
+            ids: Some(ids),
+            ..
+        } if ids.len() >= 2 => {
+            if let (Ok(pipe), Ok(key), Some(err)) = (
+                ids[0].parse::<u64>(),
+                ids[1].parse::<u64>(),
+                frame.message.as_error(),
+            ) && let Some(l) = link
+                .publish_links
+                .lock()
+                .get(&pipe)
+                .and_then(Weak::upgrade)
+            {
+                l.published(key, Err(err));
+            }
+        }
+        Message::Request {
+            seq, method, args, ..
+        } => {
+            let (seq, method, args) = (
+                *seq,
+                method.clone(),
+                parse_args::<Value>(args).unwrap_or_default(),
+            );
+            on_request(seq, method, args);
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2604,5 +2762,177 @@ mod tests {
                 .to_string()
                 .contains("not granted")
         );
+    }
+
+    #[tokio::test]
+    async fn slow_control_handling_preserves_order_without_blocking_ack_or_published() {
+        use fg_protocol::transport::{Conn, TransportKind};
+        use fg_protocol::{Env, Message, PipeSend, Publish, PublishAck};
+
+        let hello = Message::Hello {
+            process: "test".into(),
+            role: "node".into(),
+            project: String::new(),
+            worker: None,
+            ops: vec![],
+            language: "rust".into(),
+            resources: fg_protocol::Resources::default(),
+            transports: vec![],
+            host: String::new(),
+            labels: vec![],
+            listen: None,
+            token: None,
+            code: Default::default(),
+            graphs: vec![],
+            protocol: fg_protocol::PROTOCOL,
+            process_start: 1,
+            leases: vec![],
+            session: None,
+            bulk: false,
+        };
+        let (c, s) = tokio::io::duplex(256 << 10);
+        let (coord_peer, mut coord_in) = Peer::start(
+            vec![Conn::over_stream(s, TransportKind::Tcp)],
+            hello.clone(),
+        );
+        let (node_peer, mut node_in) =
+            Peer::start(vec![Conn::over_stream(c, TransportKind::Tcp)], hello);
+
+        let link = NodeLink::new(1, node_peer.clone(), 1);
+        let pub_pipe_id = 77u64;
+        let pub_link = Arc::new(PublishLink::with_pipe(node_peer.clone(), pub_pipe_id));
+        link.publish_links
+            .lock()
+            .insert(pub_pipe_id, Arc::downgrade(&pub_link));
+
+        let (control_tx, mut control_rx) = mpsc::channel::<ControlWork>(CONTROL_QUEUE_CAP);
+        assert_eq!(control_tx.capacity(), CONTROL_QUEUE_CAP);
+        let first_started = Arc::new(Notify::new());
+        let release_first = Arc::new(Notify::new());
+        let all_done = Arc::new(Notify::new());
+        let processed: Arc<Mutex<Vec<u64>>> = Arc::default();
+
+        let (fs, rf, done_n, proc_log) = (
+            first_started.clone(),
+            release_first.clone(),
+            all_done.clone(),
+            processed.clone(),
+        );
+        let ctrl_task = tokio::spawn(async move {
+            while let Some(item) = control_rx.recv().await {
+                if let ControlWork::Control { frame, .. } = item {
+                    let key = frame.message.env().map_or(0, |e| e.key);
+                    if key == 1 {
+                        fs.notify_one();
+                        rf.notified().await;
+                    }
+                    let mut log = proc_log.lock();
+                    log.push(key);
+                    if log.len() == 3 {
+                        done_n.notify_one();
+                    }
+                }
+            }
+        });
+
+        let link_in = link.clone();
+        let ctx_in = control_tx.clone();
+        let recv_task = tokio::spawn(async move {
+            while let Some(frame) = node_in.recv().await {
+                dispatch_incoming_frame(&link_in, &ctx_in, 0, frame, |_, _, _| {}).await;
+            }
+        });
+
+        let ctrl_pipe = 55u64;
+        let mut acked = coord_peer.acked(ctrl_pipe);
+        for key in 1..=3u64 {
+            coord_peer
+                .send_message(Message::JobDone {
+                    env: Env {
+                        pipe: ctrl_pipe,
+                        key,
+                        from: 1,
+                    },
+                    job: format!("job-{key}"),
+                })
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(2), first_started.notified())
+            .await
+            .expect("first control frame must start");
+
+        // While control frame 1 is blocked, frames 2 & 3 must still be ACKed promptly.
+        tokio::time::timeout(Duration::from_secs(2), acked.wait_for(|&k| k >= 3))
+            .await
+            .expect("control ACKs must not block behind slow control handling")
+            .unwrap();
+
+        // While control frame 1 is still blocked, Message::Published must still deliver immediately.
+        let req = crate::execution::publish::PublishReq {
+            publish: Publish {
+                job: "job-pub".into(),
+                generation: 1,
+                node: "n".into(),
+                parts: vec![],
+                ranges: vec![],
+                calls: vec![],
+                covered: vec![],
+                first_errors: vec![],
+                lease_done: false,
+                now: true,
+                error: None,
+                shrunk: None,
+            },
+            inline: Arc::new(vec![]),
+            body: Arc::new(Body::empty()),
+            spilled: None,
+        };
+        let pl = pub_link.clone();
+        let send_fut = tokio::spawn(async move { pl.send(42, &req).await });
+        let got = tokio::time::timeout(Duration::from_secs(2), coord_in.recv())
+            .await
+            .expect("coordinator must receive Publish")
+            .expect("coord incoming open");
+        let Message::Publish { env, .. } = got.message else {
+            panic!("expected Publish");
+        };
+        assert_eq!((env.pipe, env.key), (pub_pipe_id, 42));
+        coord_peer
+            .send_message(Message::Published {
+                pipe: env.pipe,
+                key: env.key,
+                ack: PublishAck {
+                    versions: vec![Some(7)],
+                    budget_full: false,
+                    errors: vec![None],
+                },
+            })
+            .await
+            .unwrap();
+        let ack = tokio::time::timeout(Duration::from_secs(2), send_fut)
+            .await
+            .expect("Published reply must not block behind slow control handling")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ack.versions, vec![Some(7)]);
+
+        // Control frames 2 & 3 must not have run out of order before frame 1 finished.
+        assert!(
+            processed.lock().is_empty(),
+            "control frames must stay strictly ordered behind frame 1"
+        );
+
+        release_first.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), all_done.notified())
+            .await
+            .expect("all control frames must drain");
+        assert_eq!(*processed.lock(), vec![1, 2, 3]);
+
+        drop(control_tx);
+        coord_peer.close().await;
+        node_peer.close().await;
+        let _ = recv_task.await;
+        let _ = ctrl_task.await;
     }
 }

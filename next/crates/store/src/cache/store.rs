@@ -9,7 +9,7 @@ use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, StringArray, UInt32Arr
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use fg_core::{Error, Result, StoredKey};
 use fg_protocol::{Body, BodyIdx, CacheHead, IndexPages};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use lance::Dataset;
 use lance::deps::datafusion::common::ScalarValue;
 use lance::index::DatasetIndexExt;
@@ -33,8 +33,9 @@ pub(crate) const ENTRY_INDEX: &str = "__fg_index";
 /// Keys per page of the key index: a page is ~10 KB, one round trip.
 pub const KEYS_PER_PAGE: u64 = 512;
 
-const CACHE_VALUES: &[&str] = &["value", ENTRY_INDEX];
+const CACHE_VALUES: &[&str] = &[CACHE_KEY, "value", ENTRY_INDEX];
 const BLOB_VALUES: &[&str] = &["pack", "offset", "len"];
+const UNINDEXED_SCAN_CONCURRENCY: usize = 16;
 
 /// Compact in-memory lookup table for a cache's immutable `head.unindexed` fragments so
 /// repeated batch probes scan unindexed fragments once per lease instead of once per batch.
@@ -70,71 +71,114 @@ impl UnindexedKeys {
                 _ => UnindexedKeys::Var(Vec::new()),
             });
         }
-        let mut sc = ds.scan();
-        sc.with_fragments(frags);
-        sc.project(&[column]).map_err(lance_err)?;
-        sc.with_row_address();
-        let mut stream = sc.try_into_stream().await.map_err(lance_err)?;
         match dt {
             DataType::FixedSizeBinary(16) => {
-                let mut rows = Vec::with_capacity(est);
-                while let Some(b) = stream.try_next().await.map_err(lance_err)? {
-                    let col = b
-                        .column_by_name(column)
-                        .ok_or_else(|| Error::Storage(format!("scan of {column}")))?
-                        .as_fixed_size_binary();
-                    let addrs = b
-                        .column_by_name("_rowaddr")
-                        .ok_or_else(|| Error::Storage("scan without row addresses".into()))?
-                        .as_primitive::<arrow::datatypes::UInt64Type>();
-                    for i in 0..b.num_rows() {
-                        if !col.is_null(i)
-                            && let Ok(k) = <[u8; 16]>::try_from(col.value(i))
-                        {
-                            rows.push((k, addrs.value(i)));
+                let parts: Vec<Vec<([u8; 16], u64)>> = futures::stream::iter(frags)
+                    .map(|frag| async move {
+                        let mut sc = ds.scan();
+                        sc.with_fragments(vec![frag]);
+                        sc.project(&[column]).map_err(lance_err)?;
+                        sc.with_row_address();
+                        let mut stream = sc.try_into_stream().await.map_err(lance_err)?;
+                        let mut out = Vec::new();
+                        while let Some(b) = stream.try_next().await.map_err(lance_err)? {
+                            let col = b
+                                .column_by_name(column)
+                                .ok_or_else(|| Error::Storage(format!("scan of {column}")))?
+                                .as_fixed_size_binary();
+                            let addrs = b
+                                .column_by_name("_rowaddr")
+                                .ok_or_else(|| Error::Storage("scan without row addresses".into()))?
+                                .as_primitive::<arrow::datatypes::UInt64Type>();
+                            for i in 0..b.num_rows() {
+                                if !col.is_null(i)
+                                    && let Ok(k) = <[u8; 16]>::try_from(col.value(i))
+                                {
+                                    out.push((k, addrs.value(i)));
+                                }
+                            }
                         }
-                    }
+                        Ok::<_, Error>(out)
+                    })
+                    .buffer_unordered(UNINDEXED_SCAN_CONCURRENCY)
+                    .try_collect()
+                    .await?;
+                let mut rows = Vec::with_capacity(est);
+                for part in parts {
+                    rows.extend(part);
                 }
                 rows.sort_unstable_by_key(|(k, _)| *k);
                 Ok(UnindexedKeys::Fixed16(rows))
             }
             DataType::FixedSizeBinary(32) => {
-                let mut rows = Vec::with_capacity(est);
-                while let Some(b) = stream.try_next().await.map_err(lance_err)? {
-                    let col = b
-                        .column_by_name(column)
-                        .ok_or_else(|| Error::Storage(format!("scan of {column}")))?
-                        .as_fixed_size_binary();
-                    let addrs = b
-                        .column_by_name("_rowaddr")
-                        .ok_or_else(|| Error::Storage("scan without row addresses".into()))?
-                        .as_primitive::<arrow::datatypes::UInt64Type>();
-                    for i in 0..b.num_rows() {
-                        if !col.is_null(i)
-                            && let Ok(k) = <[u8; 32]>::try_from(col.value(i))
-                        {
-                            rows.push((k, addrs.value(i)));
+                let parts: Vec<Vec<([u8; 32], u64)>> = futures::stream::iter(frags)
+                    .map(|frag| async move {
+                        let mut sc = ds.scan();
+                        sc.with_fragments(vec![frag]);
+                        sc.project(&[column]).map_err(lance_err)?;
+                        sc.with_row_address();
+                        let mut stream = sc.try_into_stream().await.map_err(lance_err)?;
+                        let mut out = Vec::new();
+                        while let Some(b) = stream.try_next().await.map_err(lance_err)? {
+                            let col = b
+                                .column_by_name(column)
+                                .ok_or_else(|| Error::Storage(format!("scan of {column}")))?
+                                .as_fixed_size_binary();
+                            let addrs = b
+                                .column_by_name("_rowaddr")
+                                .ok_or_else(|| Error::Storage("scan without row addresses".into()))?
+                                .as_primitive::<arrow::datatypes::UInt64Type>();
+                            for i in 0..b.num_rows() {
+                                if !col.is_null(i)
+                                    && let Ok(k) = <[u8; 32]>::try_from(col.value(i))
+                                {
+                                    out.push((k, addrs.value(i)));
+                                }
+                            }
                         }
-                    }
+                        Ok::<_, Error>(out)
+                    })
+                    .buffer_unordered(UNINDEXED_SCAN_CONCURRENCY)
+                    .try_collect()
+                    .await?;
+                let mut rows = Vec::with_capacity(est);
+                for part in parts {
+                    rows.extend(part);
                 }
                 rows.sort_unstable_by_key(|(k, _)| *k);
                 Ok(UnindexedKeys::Fixed32(rows))
             }
             _ => {
-                let mut rows = Vec::with_capacity(est);
-                while let Some(b) = stream.try_next().await.map_err(lance_err)? {
-                    let col = b
-                        .column_by_name(column)
-                        .ok_or_else(|| Error::Storage(format!("scan of {column}")))?;
-                    let addrs = b
-                        .column_by_name("_rowaddr")
-                        .ok_or_else(|| Error::Storage("scan without row addresses".into()))?
-                        .as_primitive::<arrow::datatypes::UInt64Type>();
-                    for i in 0..b.num_rows() {
-                        if let Some(k) = key_bytes(col.as_ref(), i) {
-                            rows.push((k, addrs.value(i)));
+                let parts: Vec<Vec<(Vec<u8>, u64)>> = futures::stream::iter(frags)
+                    .map(|frag| async move {
+                        let mut sc = ds.scan();
+                        sc.with_fragments(vec![frag]);
+                        sc.project(&[column]).map_err(lance_err)?;
+                        sc.with_row_address();
+                        let mut stream = sc.try_into_stream().await.map_err(lance_err)?;
+                        let mut out = Vec::new();
+                        while let Some(b) = stream.try_next().await.map_err(lance_err)? {
+                            let col = b
+                                .column_by_name(column)
+                                .ok_or_else(|| Error::Storage(format!("scan of {column}")))?;
+                            let addrs = b
+                                .column_by_name("_rowaddr")
+                                .ok_or_else(|| Error::Storage("scan without row addresses".into()))?
+                                .as_primitive::<arrow::datatypes::UInt64Type>();
+                            for i in 0..b.num_rows() {
+                                if let Some(k) = key_bytes(col.as_ref(), i) {
+                                    out.push((k, addrs.value(i)));
+                                }
+                            }
                         }
-                    }
+                        Ok::<_, Error>(out)
+                    })
+                    .buffer_unordered(UNINDEXED_SCAN_CONCURRENCY)
+                    .try_collect()
+                    .await?;
+                let mut rows = Vec::with_capacity(est);
+                for part in parts {
+                    rows.extend(part);
                 }
                 rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
                 Ok(UnindexedKeys::Var(rows))
@@ -296,12 +340,36 @@ impl OpCache {
         self.probe_rows(&raw, true).await
     }
 
+    /// Matching row addresses for `keys` without taking value columns yet.
+    /// Allows 1→N callers to chunk value materialization by child row count so a single Arrow
+    /// `RecordBatch` never overflows 32-bit offsets.
+    pub async fn probe_addrs(&self, keys: &[StoredKey], all: bool) -> Result<Vec<Vec<u64>>> {
+        let raw: Vec<&[u8]> = keys.iter().map(|k| &k.0[..]).collect();
+        self.probe_addrs_raw(&raw, all).await
+    }
+
+    /// Reads `columns` (filtered to those present in the dataset) at `rows` as bounded batches
+    /// without concatenating them into one `RecordBatch`.
+    pub async fn take_row_batches(&self, rows: &[u64], columns: &[&str]) -> Result<Vec<RecordBatch>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ds = self.dataset().await?;
+        let cols: Vec<&str> = columns
+            .iter()
+            .copied()
+            .filter(|c| ds.schema().field(c).is_some())
+            .collect();
+        let proj = ds.schema().project(&cols).map_err(lance_err)?;
+        crate::tables::read::take_rows_batches(ds, rows, &proj).await
+    }
+
     /// `probe` over raw keys (32 B blob hashes for `blobs.lance`).
     pub(crate) async fn probe_raw(&self, keys: &[&[u8]]) -> Result<Probe> {
         self.probe_rows(keys, false).await
     }
 
-    async fn probe_rows(&self, keys: &[&[u8]], all: bool) -> Result<Probe> {
+    async fn probe_addrs_raw(&self, keys: &[&[u8]], all: bool) -> Result<Vec<Vec<u64>>> {
         let ds = self.dataset().await?;
         let tail_frags: HashSet<u64> = self.head.tail.iter().map(|t| t.fragment).collect();
         let tail_hit = keys.iter().any(|k| self.tail.contains(*k));
@@ -331,13 +399,18 @@ impl OpCache {
                 }
             }
         }
-        let addrs: Vec<Vec<u64>> = found
+        Ok(found
             .into_iter()
             .map(|mut a| {
                 a.truncate(if all { usize::MAX } else { 1 });
                 a
             })
-            .collect();
+            .collect())
+    }
+
+    async fn probe_rows(&self, keys: &[&[u8]], all: bool) -> Result<Probe> {
+        let ds = self.dataset().await?;
+        let addrs = self.probe_addrs_raw(keys, all).await?;
         let mut rows: Vec<u64> = addrs.iter().flatten().copied().collect();
         rows.sort_unstable();
         rows.dedup();
@@ -725,21 +798,28 @@ pub(crate) async fn probe_index_all(
             _ => true,
         });
     }
-    // The index may hold other keys at those rows (AtMost results): read the key column.
+    // The index may hold other keys at those rows (AtMost results): read the key column in
+    // bounded chunks so large index hits never overflow Arrow's 32-bit offset limit.
     if !found.is_empty() {
         let proj = ds.schema().project(&[column]).map_err(lance_err)?;
-        let b = ds.take_rows(&found, proj).await.map_err(lance_err)?;
-        let col = b
-            .column_by_name(column)
-            .ok_or_else(|| Error::Storage(format!("take of {column}")))?;
-        for (i, addr) in found.iter().enumerate() {
-            if let Some(k) = key_bytes(col.as_ref(), i)
-                && let Some(slots) = want.get(k.as_slice())
-            {
-                for s in slots {
-                    out[*s].push(*addr);
+        let batches = crate::tables::read::take_rows_batches(ds, &found, &proj).await?;
+        let mut off = 0usize;
+        for b in batches {
+            let col = b
+                .column_by_name(column)
+                .ok_or_else(|| Error::Storage(format!("take of {column}")))?;
+            let n = b.num_rows();
+            let slice = &found[off..(off + n).min(found.len())];
+            for (i, addr) in slice.iter().enumerate() {
+                if let Some(k) = key_bytes(col.as_ref(), i)
+                    && let Some(slots) = want.get(k.as_slice())
+                {
+                    for s in slots {
+                        out[*s].push(*addr);
+                    }
                 }
             }
+            off += slice.len();
         }
     }
     // Unindexed fragments plus any AtLeast fallback fragments: one scan of the key column.
@@ -829,11 +909,16 @@ async fn take_values(ds: &Dataset, rows: &[u64], columns: &[&str]) -> Result<Rec
         .filter(|c| ds.schema().field(c).is_some())
         .collect();
     let proj = ds.schema().project(&cols).map_err(lance_err)?;
+    let schema = Arc::new(Schema::from(&proj));
     if rows.is_empty() {
-        let schema: Schema = (&proj).into();
-        return Ok(RecordBatch::new_empty(Arc::new(schema)));
+        return Ok(RecordBatch::new_empty(schema));
     }
-    ds.take_rows(rows, proj).await.map_err(lance_err)
+    let mut parts = crate::tables::read::take_rows_batches(ds, rows, &proj).await?;
+    match parts.len() {
+        0 => Ok(RecordBatch::new_empty(schema)),
+        1 => Ok(parts.pop().expect("one")),
+        _ => arrow::compute::concat_batches(&schema, &parts).map_err(Error::storage),
+    }
 }
 
 /// A whole segment is read when probes exceed its pages / 8 (spec 5.32).

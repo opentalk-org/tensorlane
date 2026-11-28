@@ -109,7 +109,9 @@ impl WorkerLink {
                 (Address::parse(&address).map_err(to_py)?, Some(tls))
             }
         };
-        let rt = crate::runtime::new_tokio()?;
+        // A single worker process only drives one control/data link to its local node; keep its
+        // Tokio pool tiny so containers with many workers never exhaust `pids.max`.
+        let rt = crate::runtime::new_tokio_threads(2)?;
         let mut hello = fg_protocol::transport::client_hello("worker", &project, token, "python");
         if let Message::Hello {
             worker: w,

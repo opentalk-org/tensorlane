@@ -196,8 +196,6 @@ const TICKET_TTL: Duration = Duration::from_secs(60);
 const MAX_CONN_UPLOAD_BYTES: usize = 256 << 20;
 const RESTARTED: &str =
     "the coordinator restarted before it stored the job's request; run it again";
-const CONTROL_PIPE: u64 = 1; // plan gap: `Env` needs a pipe id; a node has one control stream, so it is fixed
-
 pub(crate) fn rejoin_grace() -> Duration {
     Duration::from_millis(
         std::env::var("FG_REJOIN_GRACE_MS")
@@ -277,6 +275,9 @@ impl StoreResolver for CoordStoreResolver {
 pub(crate) struct NodeControl {
     // changed: pub(crate) fields (nodes.rs `join` builds it)
     pub(crate) peer: Arc<Peer>,
+    /// Unique per-`NodeEntry` pipe id so a node reconnecting after `node_lost` resets its
+    /// `PipeRecv` instead of dropping fresh `key=1..` control pushes as stale duplicates.
+    pub(crate) pipe: u64,
     // plan gap: `Pipe` has no non-blocking push, so the 64 MiB hold rule is not applied.
     pub(crate) held: Mutex<BTreeMap<(String, String), Committed>>,
 }
@@ -321,9 +322,9 @@ impl PipeSend for NodeControl {
 
     fn send<'a>(&'a self, key: u64, req: &'a ControlPush) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let mut acked = self.peer.acked(CONTROL_PIPE);
+            let mut acked = self.peer.acked(self.pipe);
             let env = Env {
-                pipe: CONTROL_PIPE,
+                pipe: self.pipe,
                 key,
                 from: *acked.borrow() + 1,
             };
@@ -366,21 +367,51 @@ impl PipeSend for NodeControl {
                     None,
                 ),
             };
-            self.peer
-                .send(
-                    Frame {
-                        message,
-                        body: body.map(Body::into_batch),
-                    },
-                    Lane::Path,
-                    Some(env),
-                )
-                .await?;
-            acked
-                .wait_for(|k| *k >= key)
-                .await
-                .map_err(|_| Error::transient(None, "the node closed its control stream"))?;
-            Ok(())
+            let body = body.map(Body::into_batch);
+            loop {
+                let mut drops = self.peer.socket_drops();
+                if let Err(e) = self
+                    .peer
+                    .send(
+                        Frame {
+                            message: message.clone(),
+                            body: body.clone(),
+                        },
+                        Lane::Path,
+                        Some(env),
+                    )
+                    .await
+                {
+                    if e.is_transient() && !self.peer.is_closed() {
+                        tokio::select! {
+                            biased;
+                            r = acked.wait_for(|k| *k >= key) => {
+                                r.map_err(|_| Error::transient(None, "the node closed its control stream"))?;
+                                return Ok(());
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                        }
+                    }
+                    return Err(e);
+                }
+                tokio::select! {
+                    biased;
+                    r = acked.wait_for(|k| *k >= key) => {
+                        r.map_err(|_| Error::transient(None, "the node closed its control stream"))?;
+                        return Ok(());
+                    }
+                    r = drops.changed() => {
+                        if r.is_err() {
+                            return Err(Error::transient(None, "the node closed its control stream"));
+                        }
+                        tracing::warn!(
+                            pipe = self.pipe,
+                            key,
+                            "peer socket dropped while node control in flight; resending"
+                        );
+                    }
+                }
+            }
         })
     }
 }
@@ -398,7 +429,11 @@ pub(crate) struct ConnCtx {
     // plan gap: the node sends `join`'s `process_start`, `leases`, `graphs`, `protocol` in its Hello; merged in.
     join_hello: Map<String, Value>,
     uploads: Mutex<HashMap<u64, PipeRecv<(u64, UploadChunk)>>>,
+    publish_submit_tail: Mutex<HashMap<u64, tokio::sync::oneshot::Receiver<()>>>,
     publish_tail: Mutex<HashMap<u64, tokio::sync::oneshot::Receiver<()>>>,
+    /// Replies already sent for `(pipe, key)`, pruned as `env.from` advances, so a resend after a
+    /// dropped socket gets its `Published`/`Error` reply back without re-submitting to `Publisher`.
+    publish_replies: Mutex<HashMap<u64, BTreeMap<u64, Message>>>,
 }
 
 pub(crate) enum UplinkMsg {
@@ -447,7 +482,7 @@ pub(crate) async fn inline_ids(
     Ok((p, b.finish()))
 }
 
-fn random_u64() -> u64 {
+pub(crate) fn random_u64() -> u64 {
     let mut b = [0u8; 8];
     let read =
         File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b));
@@ -918,7 +953,8 @@ impl Server {
             join.as_object().cloned().unwrap_or_default(),
             protocol == 0 || protocol == PROTOCOL,
         );
-        let (node, publishes, uplink, uploads, publish_tail) = Default::default();
+        let (node, publishes, uplink, uploads, publish_submit_tail, publish_tail, publish_replies) =
+            Default::default();
         let cx = Arc::new(ConnCtx {
             role,
             project,
@@ -930,7 +966,9 @@ impl Server {
             uplink,
             join_hello,
             uploads,
+            publish_submit_tail,
             publish_tail,
+            publish_replies,
         });
         if !protocol_ok {
             let e = Error::Protocol(format!(
@@ -1384,11 +1422,31 @@ impl Server {
                 .await;
             return;
         };
-        let (ready, last) = {
+        let (ready, last, duplicate_reply) = {
             let mut all = cx.publishes.lock().unwrap();
             let rx = all.entry(env.pipe).or_default();
-            (rx.accept(env.key, env.from, (p, body), 0), rx.released())
+            let already_released = env.key <= rx.released();
+            let ready = rx.accept(env.key, env.from, (p, body), 0);
+            let last = rx.released();
+            let mut replies = cx.publish_replies.lock().unwrap();
+            let dup = if let Some(per_pipe) = replies.get_mut(&env.pipe) {
+                if env.from > 1 {
+                    *per_pipe = per_pipe.split_off(&env.from);
+                }
+                if already_released {
+                    per_pipe.get(&env.key).cloned()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (ready, last, dup)
         };
+        if let Some(m) = duplicate_reply {
+            let _ = cx.peer.send_message(m).await;
+            return;
+        }
         for (key, (p, body)) in (last + 1 - ready.len() as u64..).zip(ready) {
             let (job, generation, done, error, shrunk) = (
                 p.job.clone(),
@@ -1397,38 +1455,14 @@ impl Server {
                 p.error.clone(),
                 p.shrunk.clone(),
             );
-            let owner = self.jobs.with(&job, |s| {
-                (
-                    s.project.clone(),
-                    s.leases.get(&generation).map(|l| l.node.clone()),
-                )
-            });
-            let host = match owner {
-                Some((project, lease_node)) => match cx.access.check(&project) {
-                    Err(e) => Err(e),
-                    Ok(()) if lease_node.as_deref() != Some(cx_node.as_str()) => {
-                        Err(Error::PermissionDenied(format!(
-                            "node {cx_node} does not own generation {generation} of job {job}"
-                        )))
-                    }
-                    Ok(()) => self.project(&project).await,
-                },
-                None => Err(Error::Fenced),
-            };
-            let decode = |i: BodyIdx| {
-                body.get(i)
-                    .and_then(|b| ipc_decode(Buffer::from_vec(b.to_vec())))
-            };
-            let inline: Result<Vec<Option<RecordBatch>>> = p
-                .parts
-                .iter()
-                .map(|part| part.inline.map(decode).transpose())
-                .collect();
-            let ack = match (host, inline) {
-                (Ok(host), Ok(inline)) => inline_ids(&host.tables, p, body)
-                    .await
-                    .map(|(p, body)| host.publisher.submit(p, inline, body)),
-                (Err(e), _) | (_, Err(e)) => Err(e),
+            let (sub_done_tx, sub_done_rx) = tokio::sync::oneshot::channel();
+            let prev_submit = {
+                let mut tails = cx.publish_submit_tail.lock().unwrap();
+                if done {
+                    tails.remove(&env.pipe)
+                } else {
+                    tails.insert(env.pipe, sub_done_rx)
+                }
             };
             let (done_tx, done_rx) = tokio::sync::oneshot::channel();
             let prev = {
@@ -1439,9 +1473,49 @@ impl Server {
                     tails.insert(env.pipe, done_rx)
                 }
             };
-            let (me, cx) = (self.clone(), cx.clone());
+            let (me, cx, cx_node) = (self.clone(), cx.clone(), cx_node.clone());
+            // Offload `project()`, IPC decode, and S3/R2 `inline_ids()` GETs from the connection
+            // loop so a slow object-store read never stalls incoming heartbeats or acks.
             tokio::spawn(async move {
                 let _done = done_tx;
+                let owner = me.jobs.with(&job, |s| {
+                    (
+                        s.project.clone(),
+                        s.leases.get(&generation).map(|l| l.node.clone()),
+                    )
+                });
+                let host = match owner {
+                    Some((project, lease_node)) => match cx.access.check(&project) {
+                        Err(e) => Err(e),
+                        Ok(()) if lease_node.as_deref() != Some(cx_node.as_str()) => {
+                            Err(Error::PermissionDenied(format!(
+                                "node {cx_node} does not own generation {generation} of job {job}"
+                            )))
+                        }
+                        Ok(()) => me.project(&project).await,
+                    },
+                    None => Err(Error::Fenced),
+                };
+                let decode = |i: BodyIdx| {
+                    body.get(i)
+                        .and_then(|b| ipc_decode(Buffer::from_vec(b.to_vec())))
+                };
+                let inline: Result<Vec<Option<RecordBatch>>> = p
+                    .parts
+                    .iter()
+                    .map(|part| part.inline.map(decode).transpose())
+                    .collect();
+                let prepared = match (host, inline) {
+                    (Ok(host), Ok(inline)) => inline_ids(&host.tables, p, body)
+                        .await
+                        .map(|(p, body)| (host, p, inline, body)),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                };
+                if let Some(prev_sub) = prev_submit {
+                    let _ = prev_sub.await;
+                }
+                let ack = prepared.map(|(host, p, inline, body)| host.publisher.submit(p, inline, body));
+                drop(sub_done_tx);
                 let ack: Result<PublishAck> = match ack {
                     Ok(rx) => rx.await.unwrap_or(Err(Error::Cancelled)),
                     Err(e) => Err(e),
@@ -1464,6 +1538,12 @@ impl Server {
                         ids: Some(vec![env.pipe.to_string(), key.to_string()]),
                     },
                 };
+                cx.publish_replies
+                    .lock()
+                    .unwrap()
+                    .entry(env.pipe)
+                    .or_default()
+                    .insert(key, m.clone());
                 let _ = cx.peer.send_message(m).await;
                 if !ok {
                     return;

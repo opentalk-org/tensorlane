@@ -23,7 +23,8 @@ use fg_store::commit::{
     CommitBatch, Committer, Maintenance, ReadFragment, Records, RewriteGroup, UpdatePart,
 };
 use fg_store::tables::write::{
-    DeleteRows, Edit, FragmentDeletes, TakenPart, resolve_deletes, write_fragment,
+    DeleteRows, Edit, FragmentDeletes, TakenPart, resolve_deletes, resolve_pos_deletes,
+    write_fragment,
 };
 use fg_store::{CatalogTx, Head, VersionFiles, VersionKind, VersionRow};
 use lance::index::DatasetIndexExt;
@@ -96,6 +97,9 @@ struct State {
     budget: u64,
     blobs_indexing: bool,
     blobs_index_dirty: bool,
+    blobs_indexed_once: bool,
+    blobs_unindexed_rows: u64,
+    blobs_unindexed_frags: usize,
     blobs_index_done: Arc<Notify>,
     calls_moving: bool,
     calls_move_dirty: bool,
@@ -139,6 +143,11 @@ struct TableState {
     compact_dirty: bool,
     upkeeping: bool,
     upkeep_dirty: bool,
+    cache_indexing: bool,
+    cache_index_dirty: bool,
+    cache_indexed_once: bool,
+    cache_unindexed_rows: u64,
+    cache_unindexed_frags: usize,
     index_specs: Option<Vec<IndexSpec>>,
 }
 
@@ -315,6 +324,7 @@ struct Built {
     keys: Vec<[u8; 32]>,
     bytes: Vec<Vec<u8>>,
     seen: HashSet<Key>,
+    blob_batches: Vec<RecordBatch>,
     partial_cells: HashMap<(u64, Vec<String>), RecordBatch>,
 }
 
@@ -348,6 +358,9 @@ impl Publisher {
             budget,
             blobs_indexing: false,
             blobs_index_dirty: false,
+            blobs_indexed_once: false,
+            blobs_unindexed_rows: 0,
+            blobs_unindexed_frags: 0,
             blobs_index_done: Arc::new(Notify::new()),
             calls_moving: false,
             calls_move_dirty: false,
@@ -1009,46 +1022,14 @@ impl Publisher {
             .iter()
             .map(|f| f.id)
             .collect();
-        let mut open = BTreeSet::new();
+        let refs = Committer::job_refs(head);
         let st = self.state.lock().unwrap();
         let cov = self.deps.coverage.lock().unwrap();
-        for jp in st.jobs.values() {
-            for (t, col, base) in &jp.column_writers {
-                if t != table {
-                    continue;
-                }
-                match base {
-                    Some(b) => {
-                        open.extend(cov.uncovered(table, col, b, head.version, &all_frags));
-                    }
-                    None => {
-                        open.extend(all_frags.iter().copied());
-                    }
-                }
-            }
-        }
-        if let Some(ts) = st.tables.get(table) {
-            for q in ts.queues.values() {
-                for qp in &q.parts {
-                    if qp.part.kind == PartKind::OpFiles {
-                        for f in &qp.part.files {
-                            if let FragmentRef::Id(fid) = f.fragment {
-                                open.insert(fid);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        open
+        open_fragments_in(&st, &cov, table, head.version, &all_frags, &refs)
     }
 
     pub(crate) fn maybe_compact(self: &Arc<Self>, table: &str) {
-        if table.starts_with("fg.")
-            || table == CALLS_RECENT
-            || table == BLOBS
-            || table.starts_with("cache:")
-        {
+        if table.starts_with("fg.") || table == CALLS_RECENT || table.starts_with("cache:") {
             return;
         }
         {
@@ -1077,6 +1058,9 @@ impl Publisher {
                 let Ok(head) = me.deps.tables.head(&table).await else {
                     continue;
                 };
+                if table == BLOBS && head.dataset.manifest().fragments.len() < 32 {
+                    continue;
+                }
                 let open = me.open_fragments_for(&table, &head);
                 match fg_store::tables::compact::compact(&me.deps.tables, &table, &open).await {
                     Ok(groups) if !groups.is_empty() => {
@@ -1192,10 +1176,62 @@ impl Publisher {
                 }
                 match fg_store::tables::indexes::index_blobs(&me.deps.tables).await {
                     Ok(Some(batch)) => {
-                        let _ = me.submit_batch(batch).await;
+                        if me.submit_batch(batch).await.is_ok() {
+                            // Re-check once so a delta that pushed segments past MAX_SEGMENTS
+                            // triggers a size-tiered merge without waiting for another 65k rows.
+                            let mut st = me.state.lock().unwrap();
+                            st.blobs_indexed_once = true;
+                            st.blobs_unindexed_rows = 0;
+                            st.blobs_unindexed_frags = 0;
+                            st.blobs_index_dirty = true;
+                        }
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        let mut st = me.state.lock().unwrap();
+                        st.blobs_indexed_once = true;
+                        st.blobs_unindexed_rows = 0;
+                        st.blobs_unindexed_frags = 0;
+                    }
                     Err(e) => warn!("blobs hash_idx: {e}"),
+                }
+            }
+        });
+    }
+
+    fn spawn_cache_index(self: &Arc<Self>, table: String) {
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                {
+                    let mut st = me.state.lock().unwrap();
+                    let ts = table_mut(&mut st, &table);
+                    if !ts.cache_index_dirty {
+                        ts.cache_indexing = false;
+                        return;
+                    }
+                    ts.cache_index_dirty = false;
+                }
+                match fg_store::tables::indexes::index_cache(&me.deps.tables, &table).await {
+                    Ok(Some(batch)) => {
+                        if me.submit_batch(batch).await.is_ok() {
+                            // Re-check once so multi-segment initial catchup (<= MAX_MERGE_ROWS
+                            // per build) or post-delta tier merge finishes automatically.
+                            let mut st = me.state.lock().unwrap();
+                            let ts = table_mut(&mut st, &table);
+                            ts.cache_indexed_once = true;
+                            ts.cache_unindexed_rows = 0;
+                            ts.cache_unindexed_frags = 0;
+                            ts.cache_index_dirty = true;
+                        }
+                    }
+                    Ok(None) => {
+                        let mut st = me.state.lock().unwrap();
+                        let ts = table_mut(&mut st, &table);
+                        ts.cache_indexed_once = true;
+                        ts.cache_unindexed_rows = 0;
+                        ts.cache_unindexed_frags = 0;
+                    }
+                    Err(e) => warn!(table = %table, "cache __fg_key_idx: {e}"),
                 }
             }
         });
@@ -1329,22 +1365,45 @@ impl Publisher {
         }
     }
 
-    pub(crate) fn open_fragments(&self) -> HashMap<String, BTreeSet<u64>> {
-        let st = self.state.lock().unwrap();
-        let mut out: HashMap<String, BTreeSet<u64>> = HashMap::new();
-        for jp in st.jobs.values() {
-            for (g, frags) in &jp.lease_fragments {
-                if jp
-                    .leases
-                    .get(g)
-                    .is_some_and(|(s, _)| *s == GenState::Running)
-                {
-                    for (t, ids) in frags {
-                        out.entry(t.clone()).or_default().extend(ids.iter().copied());
+    pub(crate) async fn open_fragments(&self) -> HashMap<String, BTreeSet<u64>> {
+        let (mut out, candidates) = {
+            let st = self.state.lock().unwrap();
+            let mut out: HashMap<String, BTreeSet<u64>> = HashMap::new();
+            let mut candidates: BTreeSet<String> = BTreeSet::new();
+            for jp in st.jobs.values() {
+                for (t, _, _) in &jp.column_writers {
+                    candidates.insert(t.clone());
+                }
+                for (g, (state, writers)) in &jp.leases {
+                    if *state == GenState::Running {
+                        for t in writers {
+                            candidates.insert(t.clone());
+                        }
+                        if let Some(frags) = jp.lease_fragments.get(g) {
+                            for (t, ids) in frags {
+                                candidates.insert(t.clone());
+                                out.entry(t.clone()).or_default().extend(ids.iter().copied());
+                            }
+                        }
                     }
                 }
             }
+            for (t, ts) in &st.tables {
+                if ts.queues.values().any(|q| !q.parts.is_empty()) {
+                    candidates.insert(t.clone());
+                }
+            }
+            (out, candidates)
+        };
+        for table in candidates {
+            if let Ok(head) = self.deps.tables.head(&table).await {
+                let frags = self.open_fragments_for(&table, &head);
+                if !frags.is_empty() {
+                    out.entry(table).or_default().extend(frags);
+                }
+            }
         }
+        out.retain(|_, ids| !ids.is_empty());
         out
     }
 
@@ -1643,7 +1702,7 @@ impl Publisher {
                     .is_some_and(|b| b.column_by_name("_pos").is_some()));
         let put = rows
             .clone()
-            .filter(|_| !failed && !deferred && !(table == BLOBS && part.pack.is_none()))
+            .filter(|_| !failed && !deferred && table != BLOBS)
             .map(|b| self.inline_put(&table, declare_lock, generation, &part, b));
         let (waits, bytes) = (
             waits_of(st, &table, job, generation, &part, rows.as_ref()),
@@ -1905,7 +1964,7 @@ impl Publisher {
             at_once |= p.now
                 || p.forced
                 || ts.waiting
-                || table == BLOBS
+                || (table == BLOBS && p.part.pack.is_none())
                 || (p.lease_done && !other_running(st, &p.job, p.generation, table));
         }
         let records_delay = interval.min(RECORDS_COALESCE_MAX);
@@ -2050,8 +2109,15 @@ impl Publisher {
             if !b.rewrites.is_empty()
                 && let Some(h) = &head
             {
-                b.rewrites
-                    .retain(|g| Committer::group_still_valid(h, g));
+                let open = if table == CALLS_RECENT {
+                    BTreeSet::new()
+                } else {
+                    self.open_fragments_for(&table, h)
+                };
+                b.rewrites.retain(|g| {
+                    Committer::group_still_valid(h, g)
+                        && !g.old.iter().any(|o| open.contains(&o.id))
+                });
                 if b.rewrites.is_empty()
                     && b.appends.is_empty()
                     && b.op_files.is_empty()
@@ -2271,6 +2337,7 @@ impl Publisher {
             keys: Vec::new(),
             bytes: Vec::new(),
             seen: HashSet::new(),
+            blob_batches: Vec::new(),
             partial_cells: HashMap::new(),
         };
         for mut q in std::mem::take(&mut c.parts) {
@@ -2449,8 +2516,24 @@ impl Publisher {
                 .blobs
                 .put_pack(&hashes, &LargeBinaryArray::from_iter_values(x.bytes.iter()))
                 .await?;
+            x.blob_batches.push(rows);
+        }
+        if !x.blob_batches.is_empty() {
+            let combined = if x.blob_batches.len() == 1 {
+                x.blob_batches.pop().unwrap()
+            } else {
+                let mut aligned = Vec::with_capacity(x.blob_batches.len());
+                for batch in x.blob_batches.drain(..) {
+                    aligned.push(fg_store::tables::schema::align_to_schema(
+                        &batch,
+                        &head.schema,
+                    )?);
+                }
+                datafusion::arrow::compute::concat_batches(&head.schema, &aligned)
+                    .map_err(Error::storage)?
+            };
             b.appends.push(
-                write_fragment(&store, BLOBS, &head.schema, FragmentRef::Id(0), rows)
+                write_fragment(&store, BLOBS, &head.schema, FragmentRef::Id(0), combined)
                     .await?
                     .0,
             );
@@ -2738,6 +2821,7 @@ impl Publisher {
             return Err(Error::BlobGone { ids: gone });
         }
         let packed = table == BLOBS && q.part.pack.is_none() && q.inline.is_some();
+        let blob_meta = table == BLOBS && q.part.pack.is_some() && q.inline.is_some();
         let (mut files, mut widened, mut written_schema) =
             (q.part.files.clone(), None, None::<SchemaRef>);
         let op_frag_id = (q.part.kind == PartKind::OpFiles).then(|| {
@@ -2775,6 +2859,7 @@ impl Publisher {
             written_schema = Some(w.clone().unwrap_or_else(|| head.schema.clone()));
             (files, widened) = (vec![file], w);
         } else if !packed
+            && !blob_meta
             && let Some(h) = q.put.take().or_else(|| {
                 q.inline.clone().map(|r| {
                     self.inline_put(&table, self.declare_lock(&table), q.generation, &q.part, r)
@@ -2848,17 +2933,8 @@ impl Publisher {
             }
         }
         let mut dels = q.noop.clone();
-        for r in &q.part.deletes {
-            dels.extend(
-                resolve_deletes(
-                    head,
-                    &x.earlier,
-                    &DeleteRows::Pos(r.clone()),
-                    self.deps.id_pages.as_deref(),
-                    &HashMap::new(),
-                )
-                .await?,
-            );
+        if !q.part.deletes.is_empty() {
+            dels.extend(resolve_pos_deletes(head, &x.earlier, &q.part.deletes).await?);
         }
         dels.extend(q.upserts.iter().map(|p| place_delete(*p)));
         let col = |n: &str| {
@@ -2881,7 +2957,12 @@ impl Publisher {
                 }
             }
         }
-        if packed {
+        if blob_meta
+            && let Some(rows) = q.inline.as_ref().filter(|r| r.num_rows() > 0)
+        {
+            x.blob_batches.push(rows.clone());
+        }
+        if packed || blob_meta {
             files.clear()
         }
         push_part(b, q.part.kind, files.clone(), dels);
@@ -3120,18 +3201,39 @@ impl Publisher {
         // ack latency is never stalled behind SQLite/Postgres lock contention.
         // Track `catalog_open` so `settle(job)` waits for `write_catalog` (calls/versions/coverage)
         // before `finish_inner` marks the job succeeded and wakes `job.wait()`.
-        let (spawn_blobs_index, catalog_jobs) = {
+        let (spawn_blobs_index, spawn_cache_index, catalog_jobs) = {
             let mut st = self.state.lock().unwrap();
-            let spawn_blobs_index = if table == BLOBS
-                && c.kind != Some(VersionKind::Index)
-                && head
-                    .as_ref()
-                    .is_some_and(|h| h.rows >= fg_store::tables::indexes::DELTA_ROWS)
-            {
-                st.blobs_index_dirty = true;
-                if !st.blobs_indexing {
-                    st.blobs_indexing = true;
-                    true
+            let spawn_blobs_index = if table == BLOBS {
+                if c.kind == Some(VersionKind::Index) {
+                    st.blobs_indexed_once = true;
+                    st.blobs_unindexed_rows = 0;
+                    st.blobs_unindexed_frags = 0;
+                    false
+                } else if let Some(h) = &head {
+                    let old_rows = c.old.as_ref().map_or(0, |o| o.rows);
+                    st.blobs_unindexed_rows = st
+                        .blobs_unindexed_rows
+                        .saturating_add(h.rows.saturating_sub(old_rows));
+                    st.blobs_unindexed_frags = st
+                        .blobs_unindexed_frags
+                        .saturating_add(c.new_fragments.len().max(1));
+                    let due = h.rows >= fg_store::tables::indexes::DELTA_ROWS
+                        && (!st.blobs_indexed_once
+                            || matches!(c.kind, Some(VersionKind::Compact | VersionKind::Gc))
+                            || st.blobs_unindexed_rows >= fg_store::tables::indexes::DELTA_ROWS
+                            || st.blobs_unindexed_frags
+                                >= fg_store::tables::indexes::MAX_UNINDEXED_FRAGS);
+                    if due {
+                        st.blobs_index_dirty = true;
+                        if !st.blobs_indexing {
+                            st.blobs_indexing = true;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 }
@@ -3139,6 +3241,43 @@ impl Publisher {
                 false
             };
             let ts = table_mut(&mut st, &table);
+            let spawn_cache_index = if table.starts_with("cache:") {
+                if c.kind == Some(VersionKind::Index) {
+                    ts.cache_indexed_once = true;
+                    ts.cache_unindexed_rows = 0;
+                    ts.cache_unindexed_frags = 0;
+                    false
+                } else if let Some(h) = &head {
+                    let old_rows = c.old.as_ref().map_or(0, |o| o.rows);
+                    ts.cache_unindexed_rows = ts
+                        .cache_unindexed_rows
+                        .saturating_add(h.rows.saturating_sub(old_rows));
+                    ts.cache_unindexed_frags = ts
+                        .cache_unindexed_frags
+                        .saturating_add(c.new_fragments.len().max(1));
+                    let due = h.rows >= fg_store::tables::indexes::DELTA_ROWS
+                        && (!ts.cache_indexed_once
+                            || matches!(c.kind, Some(VersionKind::Compact | VersionKind::Gc))
+                            || ts.cache_unindexed_rows >= fg_store::tables::indexes::DELTA_ROWS
+                            || ts.cache_unindexed_frags
+                                >= fg_store::tables::indexes::MAX_UNINDEXED_FRAGS);
+                    if due {
+                        ts.cache_index_dirty = true;
+                        if !ts.cache_indexing {
+                            ts.cache_indexing = true;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
             (ts.in_flight, ts.flight, ts.flight_parts) = (false, Vec::new(), Vec::new());
             let mut jobs: Vec<String> = c.jobs.clone();
             jobs.extend(
@@ -3160,10 +3299,13 @@ impl Publisher {
             std::iter::once(&table)
                 .chain(&woken)
                 .for_each(|t| self.maybe_start(&mut st, t));
-            (spawn_blobs_index, catalog_jobs)
+            (spawn_blobs_index, spawn_cache_index, catalog_jobs)
         };
         if spawn_blobs_index {
             self.spawn_blobs_index();
+        }
+        if spawn_cache_index {
+            self.spawn_cache_index(table.clone());
         }
         let r = match self.deps.catalog.begin().await {
             Ok(tx) => {
@@ -3199,16 +3341,16 @@ impl Publisher {
             && table != CALLS_RECENT
             && table != BLOBS
             && !table.starts_with("cache:");
-        if user_table {
-            if !matches!(
+        if (user_table || table == BLOBS)
+            && !matches!(
                 c.kind,
                 Some(VersionKind::Compact | VersionKind::Index | VersionKind::Records)
-            ) {
-                self.maybe_compact(&table);
-            }
-            if c.kind != Some(VersionKind::Index) {
-                self.maybe_upkeep(&table, c.kind == Some(VersionKind::Widen));
-            }
+            )
+        {
+            self.maybe_compact(&table);
+        }
+        if user_table && c.kind != Some(VersionKind::Index) {
+            self.maybe_upkeep(&table, c.kind == Some(VersionKind::Widen));
         }
     }
 
@@ -4721,6 +4863,53 @@ fn add_n(v: &mut Vec<(u32, u32)>, n: u32) {
         .collect();
 }
 
+fn open_fragments_in(
+    st: &State,
+    cov: &fg_store::coverage::Coverage,
+    table: &str,
+    head_version: u64,
+    all_frags: &[u64],
+    job_refs: &HashMap<(u64, u32), u64>,
+) -> BTreeSet<u64> {
+    let mut open = BTreeSet::new();
+    for jp in st.jobs.values() {
+        for (t, col, base) in &jp.column_writers {
+            if t != table {
+                continue;
+            }
+            match base {
+                Some(b) => {
+                    open.extend(cov.uncovered(table, col, b, head_version, all_frags));
+                }
+                None => {
+                    open.extend(all_frags.iter().copied());
+                }
+            }
+        }
+    }
+    if let Some(ts) = st.tables.get(table) {
+        for q in ts.queues.values() {
+            for qp in &q.parts {
+                if qp.part.kind == PartKind::OpFiles {
+                    for f in &qp.part.files {
+                        match f.fragment {
+                            FragmentRef::Id(fid) => {
+                                open.insert(fid);
+                            }
+                            FragmentRef::Job { generation, n } => {
+                                if let Some(&fid) = job_refs.get(&(generation, n)) {
+                                    open.insert(fid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    open
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4815,6 +5004,9 @@ mod tests {
             budget: 1 << 20,
             blobs_indexing: false,
             blobs_index_dirty: false,
+            blobs_indexed_once: false,
+            blobs_unindexed_rows: 0,
+            blobs_unindexed_frags: 0,
             blobs_index_done: Arc::new(Notify::new()),
             calls_moving: false,
             calls_move_dirty: false,
@@ -4925,6 +5117,9 @@ mod tests {
             budget: 1 << 20,
             blobs_indexing: false,
             blobs_index_dirty: false,
+            blobs_indexed_once: false,
+            blobs_unindexed_rows: 0,
+            blobs_unindexed_frags: 0,
             blobs_index_done: Arc::new(Notify::new()),
             calls_moving: false,
             calls_move_dirty: false,
@@ -4990,6 +5185,9 @@ mod tests {
             budget: 1 << 20,
             blobs_indexing: false,
             blobs_index_dirty: false,
+            blobs_indexed_once: false,
+            blobs_unindexed_rows: 0,
+            blobs_unindexed_frags: 0,
             blobs_index_done: Arc::new(Notify::new()),
             calls_moving: false,
             calls_move_dirty: false,
@@ -5014,5 +5212,106 @@ mod tests {
             shrunk: None,
         };
         assert!(matches!(resend(&st, &p), Some(Err(ack)) if ack.versions.is_empty()));
+    }
+
+    #[test]
+    fn open_fragments_protects_column_writers_and_queued_op_files() {
+        let mut st = State {
+            tables: HashMap::new(),
+            jobs: HashMap::new(),
+            acks: HashMap::new(),
+            next_ack: 0,
+            deleted: HashSet::new(),
+            inline_bytes: 0,
+            budget: 1 << 20,
+            blobs_indexing: false,
+            blobs_index_dirty: false,
+            blobs_indexed_once: false,
+            blobs_unindexed_rows: 0,
+            blobs_unindexed_frags: 0,
+            blobs_index_done: Arc::new(Notify::new()),
+            calls_moving: false,
+            calls_move_dirty: false,
+            calls_moved_pending: 0,
+            test_mode: false,
+        };
+        let cov = fg_store::coverage::Coverage::default();
+        let all_frags = vec![10, 11, 12, 13];
+        let job_refs = HashMap::from([((100, 1), 10), ((300, 1), 13)]);
+
+        let mut op_part = dummy_part("t1", 1);
+        op_part.kind = PartKind::OpFiles;
+        op_part.files = vec![
+            FileRef {
+                fragment: FragmentRef::Id(11),
+                rows: 10,
+                pos: None,
+                files: vec![],
+            },
+            FileRef {
+                fragment: FragmentRef::Job {
+                    generation: 300,
+                    n: 1,
+                },
+                rows: 10,
+                pos: None,
+                files: vec![],
+            },
+        ];
+        table_mut(&mut st, "t1")
+            .queues
+            .entry(300)
+            .or_default()
+            .parts
+            .push_back(QueuedPart {
+                ack: 1,
+                index: 0,
+                job: "j1".into(),
+                generation: 300,
+                part: op_part,
+                inline: None,
+                ids: None,
+                schema: None,
+                known: vec![],
+                put: None,
+                upserts: vec![],
+                noop: vec![],
+                waits: vec![],
+                checking: false,
+                forced: false,
+                taken: false,
+                now: false,
+                lease_done: false,
+                bytes: 0,
+            });
+
+        // Queued OpFiles protect both Id and Job fragment refs even with no column_writers entry.
+        let open = open_fragments_in(&st, &cov, "t1", 5, &all_frags, &job_refs);
+        assert_eq!(open, BTreeSet::from([11, 13]));
+
+        // An active column_writer protects all uncovered fragments (including newly appended ones).
+        let mut jp = JobPub::default();
+        jp.column_writers.push(("t1".into(), "fetched".into(), None));
+        st.jobs.insert("j1".into(), jp);
+        let open_with_col = open_fragments_in(&st, &cov, "t1", 5, &all_frags, &job_refs);
+        assert_eq!(open_with_col, BTreeSet::from([10, 11, 12, 13]));
+
+        // With a coverage base, uncovered fragments stay open and covered fragments become closed.
+        let base = Key([7u8; 32]);
+        let mut cov_with_hit = fg_store::coverage::Coverage::default();
+        cov_with_hit.record(&[Covered {
+            table: "t1".into(),
+            consumer: "fetched".into(),
+            fragment: FragmentRef::Id(10),
+            base: base.to_hex(),
+            digest: Key([1u8; 32]).to_hex(),
+            version: 5,
+            spec: serde_json::Value::Null,
+        }]);
+        st.jobs.get_mut("j1").unwrap().column_writers =
+            vec![("t1".into(), "fetched".into(), Some(base))];
+        let open_partial = open_fragments_in(&st, &cov_with_hit, "t1", 5, &all_frags, &job_refs);
+        assert_eq!(open_partial, BTreeSet::from([11, 12, 13]));
+        assert!(!open_partial.contains(&10), "covered fragment may be compacted");
     }
 }

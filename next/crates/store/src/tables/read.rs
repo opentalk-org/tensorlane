@@ -56,6 +56,118 @@ pub const DIFF_ROWS: usize = 1 << 18;
 /// Passes of `DIFF_ROWS` pairs per version before `TooMany` (spec 5.64).
 const DIFF_PASSES: usize = 4;
 const BATCH: u32 = 8192;
+/// Max rows per Lance `take_rows` / `take` call so Arrow 32-bit offsets stay well below `i32::MAX`.
+pub const TAKE_ROWS_CHUNK: usize = 8_192;
+
+fn is_offset_overflow(err: &lance::Error) -> bool {
+    matches!(err, lance::Error::Arrow { message, .. } if message.contains("Offset overflow"))
+        || err.to_string().contains("Offset overflow")
+}
+
+/// Max concurrent chunked Lance takes in `take_rows_batches` / `take_batches`.
+const TAKE_CONCURRENCY: usize = 8;
+
+async fn take_ranges_adaptive<F, Fut>(
+    len: usize,
+    chunk_rows: usize,
+    fetch: F,
+) -> Result<Vec<RecordBatch>>
+where
+    F: Fn(std::ops::Range<usize>) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<RecordBatch, lance::Error>>,
+{
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let step = chunk_rows.max(1);
+    let mut initial: Vec<std::ops::Range<usize>> = Vec::with_capacity(len.div_ceil(step));
+    let mut start = 0;
+    while start < len {
+        let end = (start + step).min(len);
+        initial.push(start..end);
+        start = end;
+    }
+    // Fetch independent chunks concurrently in exact input order, then adaptively bisect any
+    // chunk that still hits Arrow's 2 GiB 32-bit offset limit.
+    let results: Vec<(std::ops::Range<usize>, std::result::Result<RecordBatch, lance::Error>)> =
+        futures::stream::iter(initial)
+            .map(|r| {
+                let fut = fetch(r.clone());
+                async move { (r, fut.await) }
+            })
+            .buffered(TAKE_CONCURRENCY)
+            .collect()
+            .await;
+    let mut out = Vec::with_capacity(results.len());
+    for (range, res) in results {
+        match res {
+            Ok(batch) => {
+                if batch.num_rows() > 0 {
+                    out.push(batch);
+                }
+            }
+            Err(err) if is_offset_overflow(&err) && (range.end - range.start) > 1 => {
+                let mid = range.start + (range.end - range.start) / 2;
+                let mut stack = vec![mid..range.end, range.start..mid];
+                while let Some(sub) = stack.pop() {
+                    let n = sub.end - sub.start;
+                    match fetch(sub.clone()).await {
+                        Ok(batch) => {
+                            if batch.num_rows() > 0 {
+                                out.push(batch);
+                            }
+                        }
+                        Err(e) if is_offset_overflow(&e) && n > 1 => {
+                            let m = sub.start + n / 2;
+                            stack.push(m..sub.end);
+                            stack.push(sub.start..m);
+                        }
+                        Err(e) => return Err(lance_err(e)),
+                    }
+                }
+            }
+            Err(err) => return Err(lance_err(err)),
+        }
+    }
+    Ok(out)
+}
+
+/// Like `Dataset::take_rows`, chunked to `TAKE_ROWS_CHUNK` rows and adaptively bisected if a
+/// slice still overflows Arrow's 2 GiB 32-bit offset limit. Preserves exact `addrs` order.
+pub async fn take_rows_batches(
+    ds: &Dataset,
+    addrs: &[u64],
+    proj: &lance::datatypes::Schema,
+) -> Result<Vec<RecordBatch>> {
+    take_rows_batches_with_chunk(ds, addrs, proj, TAKE_ROWS_CHUNK).await
+}
+
+async fn take_rows_batches_with_chunk(
+    ds: &Dataset,
+    addrs: &[u64],
+    proj: &lance::datatypes::Schema,
+    chunk_rows: usize,
+) -> Result<Vec<RecordBatch>> {
+    take_ranges_adaptive(addrs.len(), chunk_rows, |r| {
+        let proj = proj.clone();
+        async move { ds.take_rows(&addrs[r], proj).await }
+    })
+    .await
+}
+
+/// Like `Dataset::take`, chunked to `TAKE_ROWS_CHUNK` rows and adaptively bisected on Arrow
+/// 32-bit offset overflow. Preserves exact `indices` order.
+pub async fn take_batches(
+    ds: &Dataset,
+    indices: &[u64],
+    proj: &lance::datatypes::Schema,
+) -> Result<Vec<RecordBatch>> {
+    take_ranges_adaptive(indices.len(), TAKE_ROWS_CHUNK, |r| {
+        let proj = proj.clone();
+        async move { ds.take(&indices[r], proj).await }
+    })
+    .await
+}
 
 /// Columns (all when empty), an SQL filter and an order → a stream. `Order::Pos` merges the
 /// table's fragment chains by `_pos` (fragments of a chain follow each other without
@@ -119,10 +231,42 @@ pub fn scan(
     Ok(Box::pin(RecordBatchStreamAdapter::new(out, merged)))
 }
 
-/// `cache::store::probe_index` on `__fg_id_idx`, then a take of `columns` at the hits.
+/// `cache::store::probe_index` on `__fg_id_idx`, then chunked takes of `columns` at the hits.
 pub async fn by_ids(ds: &Dataset, ids: &StringArray, columns: &[String]) -> Result<RecordBatch> {
     let (batch, _) = by_ids_with_addrs(ds, ids, columns).await?;
     Ok(batch)
+}
+
+/// Like [`by_ids_with_addrs`], returning bounded batches without concatenating them into one
+/// `RecordBatch`.
+pub async fn by_ids_batches(
+    ds: &Dataset,
+    ids: &StringArray,
+    columns: &[String],
+) -> Result<Vec<(RecordBatch, Vec<u64>)>> {
+    let keys: Vec<&[u8]> = (0..ids.len())
+        .filter(|i| ids.is_valid(*i))
+        .map(|i| ids.value(i).as_bytes())
+        .collect();
+    let addrs: Vec<u64> = probe_ids_of(ds, &keys)
+        .await?
+        .into_iter()
+        .flatten()
+        .collect();
+    if addrs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let proj = ds.schema().project(columns).map_err(lance_err)?;
+    let batches = take_rows_batches(ds, &addrs, &proj).await?;
+    let mut out = Vec::with_capacity(batches.len());
+    let mut off = 0usize;
+    for batch in batches {
+        let len = batch.num_rows();
+        let end = (off + len).min(addrs.len());
+        out.push((batch, addrs[off..end].to_vec()));
+        off = end;
+    }
+    Ok(out)
 }
 
 /// Like [`by_ids`], also returning each matched row's Lance `_rowaddr` (`frag_id = addr >> 32`).
@@ -141,7 +285,13 @@ pub async fn by_ids_with_addrs(
         .flatten()
         .collect();
     let proj = ds.schema().project(columns).map_err(lance_err)?;
-    let batch = ds.take_rows(&addrs, proj).await.map_err(lance_err)?;
+    let mut parts = take_rows_batches(ds, &addrs, &proj).await?;
+    let batch = match parts.len() {
+        0 => RecordBatch::new_empty(Arc::new(ArrowSchema::from(&proj))),
+        1 => parts.pop().expect("one"),
+        _ => arrow::compute::concat_batches(&Arc::new(ArrowSchema::from(&proj)), &parts)
+            .map_err(Error::storage)?,
+    };
     Ok((batch, addrs))
 }
 
@@ -162,30 +312,34 @@ pub async fn existing_rows(ds: &Dataset, ids: &[&str]) -> Result<HashMap<String,
         .into_iter()
         .filter(|c| ds.schema().field(c).is_some())
         .collect();
-    let b = ds
-        .take_rows(&addrs, ds.schema().project(&cols).map_err(lance_err)?)
-        .await
-        .map_err(lance_err)?;
-    let id = string_col(&b, "_id")?;
-    let pos = b.column_by_name("_pos").map(|c| c.as_list::<i32>().clone());
-    let job = b
-        .column_by_name("_job")
-        .and_then(|c| c.as_string_opt::<i32>().cloned());
-    let parent = b
-        .column_by_name("_parent")
-        .and_then(|c| c.as_string_opt::<i32>().cloned());
-    let opt = |c: &Option<StringArray>, i: usize| {
-        c.as_ref()
-            .filter(|c| c.is_valid(i))
-            .map(|c| c.value(i).to_string())
-    };
-    for (i, addr) in addrs.iter().enumerate().take(b.num_rows()) {
-        let origin = Origin {
-            pos: pos.as_ref().map(|p| pos_at(p, i)).unwrap_or_default(),
-            job: opt(&job, i),
-            parent: opt(&parent, i),
+    let proj = ds.schema().project(&cols).map_err(lance_err)?;
+    let batches = take_rows_batches(ds, &addrs, &proj).await?;
+    let mut off = 0usize;
+    for b in batches {
+        let id = string_col(&b, "_id")?;
+        let pos = b.column_by_name("_pos").map(|c| c.as_list::<i32>().clone());
+        let job = b
+            .column_by_name("_job")
+            .and_then(|c| c.as_string_opt::<i32>().cloned());
+        let parent = b
+            .column_by_name("_parent")
+            .and_then(|c| c.as_string_opt::<i32>().cloned());
+        let opt = |c: &Option<StringArray>, i: usize| {
+            c.as_ref()
+                .filter(|c| c.is_valid(i))
+                .map(|c| c.value(i).to_string())
         };
-        out.insert(id.value(i).to_string(), (*addr, origin));
+        let n = b.num_rows();
+        let slice = &addrs[off..(off + n).min(addrs.len())];
+        for (i, addr) in slice.iter().enumerate() {
+            let origin = Origin {
+                pos: pos.as_ref().map(|p| pos_at(p, i)).unwrap_or_default(),
+                job: opt(&job, i),
+                parent: opt(&parent, i),
+            };
+            out.insert(id.value(i).to_string(), (*addr, origin));
+        }
+        off += slice.len();
     }
     Ok(out)
 }
@@ -713,4 +867,90 @@ fn pos_merge(
         Some((Ok(out), srcs))
     });
     Box::pin(RecordBatchStreamAdapter::new(schema, merged))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::Int64Array;
+    use arrow_schema::{DataType, Field};
+    use lance::dataset::WriteParams;
+
+    #[tokio::test]
+    async fn take_ranges_adaptive_bisects_offset_overflow_and_preserves_order() {
+        let vals: Vec<i64> = (0..10).collect();
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let batches = take_ranges_adaptive(vals.len(), 6, |r| {
+            let schema = schema.clone();
+            let slice = vals[r].to_vec();
+            async move {
+                // Simulate Arrow 32-bit offset overflow whenever a slice exceeds 2 rows.
+                if slice.len() > 2 {
+                    return Err(lance::Error::from(
+                        arrow::error::ArrowError::OffsetOverflowError(2_147_523_330),
+                    ));
+                }
+                Ok(RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(slice))]).unwrap())
+            }
+        })
+        .await
+        .unwrap();
+        let got: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().iter().copied())
+            .collect();
+        assert_eq!(got, vals);
+        assert!(batches.iter().all(|b| b.num_rows() <= 2));
+    }
+
+    #[tokio::test]
+    async fn take_rows_batches_chunks_multi_fragment_dataset_in_exact_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uri = tmp.path().join("t.lance").to_string_lossy().to_string();
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("_id", DataType::Utf8, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let mk = |lo: i64, hi: i64| {
+            let ids = StringArray::from((lo..hi).map(|i| format!("r{i}")).collect::<Vec<_>>());
+            let vs = Int64Array::from((lo..hi).collect::<Vec<_>>());
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(ids), Arc::new(vs)]).unwrap()
+        };
+        let reader = arrow::record_batch::RecordBatchIterator::new(vec![Ok(mk(0, 7))], schema.clone());
+        let _ds = Dataset::write(reader, &uri, Some(WriteParams::default()))
+            .await
+            .unwrap();
+        let reader2 = arrow::record_batch::RecordBatchIterator::new(vec![Ok(mk(7, 15))], schema.clone());
+        let ds = Dataset::write(
+            reader2,
+            &uri,
+            Some(WriteParams {
+                mode: lance::dataset::WriteMode::Append,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        drop(ds);
+        let ds = Dataset::open(&uri).await.unwrap();
+        let mut addrs = Vec::new();
+        for f in ds.manifest().fragments.iter() {
+            for off in 0..f.physical_rows.unwrap_or(0) as u64 {
+                addrs.push((f.id << 32) | off);
+            }
+        }
+        addrs.reverse();
+        let proj = ds.schema().project(&["_id", "v"]).unwrap();
+        let batches = take_rows_batches_with_chunk(&ds, &addrs, &proj, 4)
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 4);
+        assert!(batches.iter().all(|b| b.num_rows() <= 4));
+        let got: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| b.column(1).as_primitive::<Int64Type>().values().iter().copied())
+            .collect();
+        let expected: Vec<i64> = (0..15).rev().collect();
+        assert_eq!(got, expected);
+    }
 }

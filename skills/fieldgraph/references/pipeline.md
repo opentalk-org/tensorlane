@@ -162,6 +162,43 @@ p.drop("long_words")
   memory with zero storage) or fold small cleanups into one op / one SQL expression. Never
   create a stored table just to tweak one column or filter.
 
+### 2b. Design pipelined stages, not "python xyz.py" in one op
+Avoid schema sprawl (30 per-source tables), **not** real execution boundaries. Putting an
+entire bulk ingestion script (`list → download → unpack → ffmpeg → ThreadPoolExecutor`) inside
+one coarse 1→N op (1 row = 1 whole dataset) defeats Fieldgraph: RX and TX never overlap, one
+worker gets pinned to a 50 GB corpus, a failure near the end discards everything, RAM and
+`/tmp` explode, and `keep=`/`refresh=` cannot be used.
+
+Split bulk ingestion + compute into 3 pipelined stages so Fieldgraph owns fan-out, pipelining,
+retries, and caching:
+
+```text
+┌─────────┐   1→N metadata    ┌────────┐   1→N bounded     ┌───────────┐   1→1 enriched   ┌───────────────┐
+│ sources │ ────────────────▶ │ shards │ ────────────────▶ │ raw items │ ───────────────▶ │ canonical col │
+└─────────┘  discover_shards  └────────┘    fetch_shard    └───────────┘   process_clip   └───────────────┘
+             (~1 s, 0 blobs)              (~50–500 MB)                    (fg.Batch / keep=)
+```
+
+1. **`discover_shards` (1→N, metadata only, zero blobs, ~1 s/source):** `sources → shards`
+   with 1 row per Parquet shard, archive file, URL, or fixed-size batch of ~50–500 items.
+2. **`fetch_shard` (1→N, bounded unit ~50–500 MB / 100–1,000 rows, or 1→1 per file):**
+   downloads/unpacks one shard into raw items/files. Small enough that `list(...)` stays
+   low-RAM, `/tmp` stays `< 1 GB`, failures retry a single shard, and network RX overlaps with
+   downstream CPU/TX.
+3. **`process_clip` (1→1, `t["audio"] = op(...)` or canonical table writer):**
+   transcodes/probes/embeds one clip (or `fg.Batch`), running across `p.worker(..., count=N)`
+   while upstream workers keep fetching new shards. Supports `keep=[op]` and
+   `refresh={op: slice}`.
+
+**Anti-patterns to avoid:**
+- ❌ **1 row = 1 whole 50 GB dataset** inside a single 1→N op.
+- ❌ **Internal `ThreadPoolExecutor` / `ProcessPoolExecutor`** inside ops to compensate for
+  coarse rows — let Fieldgraph schedule across shards + `p.worker(count=N)` or
+  `async def` + `concurrency=`, so `fg.edges`, per-item retries, caching, and worker
+  `memory=` limits stay accurate.
+- ❌ **Mixing network download + heavy CPU/GPU transcode** in the same op — it prevents
+  overlapping RX, CPU, and object-store TX across separate worker pools.
+
 ### 3. Throughput and execution efficiency
 - **I/O-bound ops (HTTP, scraping, downloads):** write `async def` with `concurrency=32..128`
   and non-blocking I/O (`httpx`/`aiohttp`, `asyncio.create_subprocess_exec`). Never block
@@ -173,11 +210,22 @@ p.drop("long_words")
 - **CPU-bound Python ops:** scale with `p.worker(..., count=N)` (set
   `OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1` on `fg node`) plus `batch=fg.Batch(...)` to
   amortize IPC/Python overhead.
-- **Stream with `yield`, give stable `id`s.** In 1→N / N→M ops, `yield` rows as they arrive
-  instead of buffering a full list so downstream stages run in parallel with bounded memory.
-  Give yielded rows deterministic `id`s so reruns preserve downstream caches.
-- **Never fetch blobs you don't read**, and set `disk_cache=True` on tables/views whose
-  blobs are read repeatedly on the same machine.
-- **Iterate cheaply:** validate edits with `limit=20` (those 20 cells stay cached for the
-  full run), use `keep=[op]` when speeding up an op without changing outputs, and use
+- **Know 1→N buffering vs N→M streaming, and give stable `id`s.** Only N→M / source
+  generator ops stream mid-call; a 1→N op collects every yield for a parent row into a
+  `list` before encoding records, hashing blobs, or emitting anything downstream. Bound each
+  1→N parent row's fan-out (tens–hundreds of MB / hundreds–a few thousand rows — never 50k
+  files or 50 GB in one parent call), and give yielded rows deterministic `id`s so reruns
+  preserve downstream caches.
+- **Manage `Path` / `fg.File` temp-file lifecycles explicitly.** Returned `Path`s are read
+  and hashed only *after* the call returns (after a 1→N op finishes yielding all rows for the
+  parent). Never unlink returned paths inside the same call's `finally:`. For long-lived
+  class ops, write each call's outputs into a per-call subdir and clean the *previous* call's
+  output subdir at the start of the next `__call__` (and in `close()`), or return `bytes`
+  for small payloads to avoid unbounded `/tmp` growth.
+- **Never fetch blobs you don't read**, and set `disk_cache=True` only on tables/views whose
+  blobs are actually re-read on the same machine (not blindly on write-once ingest tables on
+  disk-constrained hosts).
+- **Iterate cheaply (1→1 ops):** validate edits with `limit=20` (those 20 cells stay cached
+  for the full run), use `keep=[op]` when speeding up an op without changing outputs, and use
   `refresh={op: slice_view}` with `keep=[op]` to recompute only an affected subset.
+  `keep=[op]` and `refresh={op: slice}` apply to **1→1 ops only**.

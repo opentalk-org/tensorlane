@@ -291,6 +291,7 @@ impl Server {
             self.rejoin(&id, &j.leases, changed).await;
         } else {
             let (push_tx, mut push_rx) = tokio::sync::mpsc::channel::<ControlPush>(256);
+            let control_pipe = crate::server::random_u64().max(1);
             let entry = Arc::new_cyclic(|me: &std::sync::Weak<NodeEntry>| {
                 let me = me.clone();
                 let connect: Arc<
@@ -309,6 +310,7 @@ impl Server {
                             .clone();
                         Ok(Arc::new(NodeControl {
                             peer,
+                            pipe: control_pipe,
                             held: Mutex::default(),
                         })) // changed: needs pub(crate) fields
                     })

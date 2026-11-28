@@ -1840,3 +1840,26 @@ def test_rename_table_and_view(p):
         {"_id": "b", "y": 12},
         {"_id": "c", "y": 20},
     ]
+
+
+@dataclasses.dataclass
+class Lang:
+    code: str
+
+
+def test_partial_update_preserves_nested_struct_columns(p):
+    """Partial `table.update` must copy unchanged nested Struct/dataclass columns without
+    mismatching `lance:field_id` metadata on child fields."""
+    t = p.table(
+        "sources",
+        [
+            {"id": "s1", "enabled": True, "lang": Lang("en")},
+            {"id": "s2", "enabled": True, "lang": Lang("fr")},
+        ],
+    )
+    t.update("s1", enabled=False)
+    assert rows(p, "SELECT _id, enabled, lang.code AS code FROM sources ORDER BY _pos") == [
+        {"_id": "s1", "enabled": False, "code": "en"},
+        {"_id": "s2", "enabled": True, "code": "fr"},
+    ]
+    assert p.get(t.lang) == [Lang("en"), Lang("fr")]

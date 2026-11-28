@@ -2706,13 +2706,13 @@ def test_the_plan_is_the_same_whatever_mode_the_node_runs_in(tmp_path, monkeypat
 
 
 def test_fg_sets_its_memory_settings_and_its_workers_do_not_inherit_them(cluster, monkeypatch, module):
-    # An index build of a cache or `_id` column sorts in 64 MB and spills the rest; the
+    # An index build of a cache or `_id` column sorts in 512 MB and spills the rest; the
     # debug build's glibc returns large buffers to the system when they are freed.
     cluster.node("h1")
     procs = [cluster.server, *cluster.nodes.values()]
     for proc in procs:
         env = pathlib.Path(f"/proc/{proc.p.pid}/environ").read_bytes().split(b"\0")
-        assert b"LANCE_MEM_POOL_SIZE=67108864" in env
+        assert b"LANCE_MEM_POOL_SIZE=536870912" in env
         assert b"MALLOC_MMAP_THRESHOLD_=131072" in env
         # It sets them by executing itself again, under its own name.
         assert pathlib.Path(f"/proc/{proc.p.pid}/comm").read_text().strip() == FG.name
@@ -2727,6 +2727,31 @@ def test_fg_sets_its_memory_settings_and_its_workers_do_not_inherit_them(cluster
     j = p.run(t.s).wait(120)
     assert j.status == "succeeded", j._error
     assert rows(p, "SELECT s FROM t")[0]["s"] == ""
+
+
+def test_worker_tokio_runtime_caps_threads(cluster, monkeypatch, module):
+    """Each worker's `WorkerLink` uses a small Tokio pool (2 workers, 4 blocking) instead of
+    host `nproc`, so containers with many workers never exhaust `pids.max`."""
+    cluster.node("h1")
+    m = module("""
+        import glob
+        def fg_threads(x: int) -> int:
+            out = 0
+            for p in glob.glob("/proc/self/task/*/comm"):
+                try:
+                    if open(p).read().strip() == "fg-runtime":
+                        out += 1
+                except OSError:
+                    pass
+            return out
+    """)
+    p = cluster.project(monkeypatch)
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["n"] = fg.op(m.fg_threads)(t.x)
+    j = p.run(t.n).wait(120)
+    assert j.status == "succeeded", j._error
+    n = rows(p, "SELECT n FROM t")[0]["n"]
+    assert 1 <= n <= 6, f"expected <= 6 fg-runtime threads in worker, got {n}"
 
 
 def test_fg_node_check_lists_what_the_machine_lacks():
@@ -2863,3 +2888,178 @@ def test_worker_process_stdin_is_devnull(cluster, monkeypatch):
     j = p.run(t.out).wait(120)
     assert j.status == "succeeded", j._error
     assert rows(p, "SELECT out FROM nums") == [{"out": "False:0:1"}]
+
+
+def test_cancelling_a_blocking_sync_expand_op_frees_worker_for_next_job(p, tmp_path):
+    """Cancelling a job stuck inside a blocking 1→N sync op frees its count=1 worker promptly."""
+    from collections.abc import Iterator
+
+    started = tmp_path / "started"
+
+    def fetch(kind: str) -> Iterator[dict]:
+        import pathlib
+        import time
+
+        if kind == "block":
+            pathlib.Path(str(started)).touch()
+            time.sleep(30)
+            yield {"id": "never", "v": 0}
+        else:
+            yield {"id": "ok", "v": 42}
+
+    fetch_op = fg.op(fetch, name="blocking_fetch", key="id")
+    p.worker("solo", ops=[fetch_op], count=1)
+
+    t_a = p.table("in_a", [{"id": "a0", "kind": "block"}])
+    out_a = p.table("out_a", fetch_op(t_a.kind))
+    t_b = p.table("in_b", [{"id": "b0", "kind": "fast"}])
+    out_b = p.table("out_b", fetch_op(t_b.kind))
+
+    job_a = p.run(out_a)
+    wait_for(started.exists, 30, "job A to enter the blocking op")
+    t0 = time.monotonic()
+    job_a.cancel()
+    job_b = p.run(out_b)
+    assert job_a.wait(15).status == "cancelled"
+    assert job_b.wait(15).status == "succeeded", job_b._error
+    elapsed = time.monotonic() - t0
+    assert elapsed < 15, f"job B was starved by cancelled job A ({elapsed:.1f}s)"
+    assert rows(p, "SELECT v FROM out_b") == [{"v": 42}]
+
+
+def test_completed_expand_pieces_keep_cache_and_errors_across_server_restart(tmp_path, monkeypatch, module):
+    """Completed pieces of a 1→N op commit cache entries and fg.errors without waiting on a slow
+    earlier piece, so a mid-job coordinator restart preserves cache hits on resume."""
+    gate = tmp_path / "gate"
+    m = module(
+        f"""
+        import pathlib, time
+        from collections.abc import Iterator
+
+        def slow_first(x: int) -> Iterator[dict]:
+            if x == 0:
+                deadline = time.monotonic() + 120
+                while not pathlib.Path({str(gate)!r}).exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                yield {{"id": "c0", "v": 0}}
+            elif x < 0:
+                raise ValueError(f"bad row {{x}}")
+            else:
+                yield {{"id": f"c{{x}}", "v": x * 10}}
+        """
+    )
+    c = Cluster(tmp_path, FG_REJOIN_GRACE_MS="2000")
+    try:
+        c.node("h1")
+        p = c.project(monkeypatch)
+        src = p.table(
+            "src",
+            [
+                {"id": "r0", "x": 0},
+                {"id": "r1", "x": 1},
+                {"id": "r2", "x": 2},
+                {"id": "r3", "x": 3},
+                {"id": "r4", "x": -1},
+            ],
+        )
+        op = fg.op(m.slow_first, name="slow_first", key="id")
+        out = p.table("out", op(src.x))
+        p.worker("io", ops=[op], count=4)
+        job = p.run(out)
+
+        def cache_and_errors_ready() -> bool:
+            try:
+                c_n = rows(p, 'SELECT count(*) AS n FROM "cache:slow_first"')[0]["n"]
+            except Exception:
+                c_n = 0
+            e_n = rows(p, "SELECT count(*) AS n FROM fg.errors WHERE job = ?", [job.id])[0]["n"]
+            return c_n >= 3 and e_n >= 1
+
+        wait_for(cache_and_errors_ready, 60, "cache entries and fg.errors to commit while row 0 blocks")
+        # Simulate coordinator crash & restart mid-job; cancel old job and rerun cleanly.
+        c.kill_server()
+        c.start_server()
+        p2 = fg.project(p.name, cluster=c.address)
+        p2.job(job.id).cancel()
+        assert p2.job(job.id).wait(30).status == "cancelled"
+
+        gate.touch()
+        src2 = p2.table("src")
+        out2 = p2.table("out", op(src2.x))
+        p2.worker("io", ops=[op], count=4)
+        j2 = p2.run(out2).wait(60)
+        assert j2.status == "partial", j2._error
+        st = progress(j2)["slow_first"]
+        assert st["cached"] == 3, st
+        assert st["done"] == 1, st
+        assert st["failed"] == 1, st
+    finally:
+        c.close()
+
+
+def test_concurrent_jobs_with_different_bundles_on_shared_worker_keep_their_nodes(
+    cluster, monkeypatch, tmp_path
+):
+    """Submitting a second job with a different code bundle to an existing worker running another
+    job must not wipe either job's call-site entries (`KeyError: unknown node ...`)."""
+    import importlib
+
+    cluster.node("h1")
+    proj = tmp_path / "proj"
+    pkg = proj / "dualpkg"
+    pkg.mkdir(parents=True)
+    (proj / "pyproject.toml").write_text('[project]\nname = "dualpkg"\nversion = "0.0.1"\n')
+    (pkg / "__init__.py").write_text("")
+    gate = tmp_path / "gate"
+    started = tmp_path / "started"
+    mod_file = pkg / "ops.py"
+    mod_file.write_text(
+        "import pathlib, time\n"
+        "from collections.abc import Iterator\n"
+        "TAG = 'v1'\n"
+        "def job_a(x: int) -> Iterator[dict]:\n"
+        f"    pathlib.Path({str(started)!r}).touch()\n"
+        "    deadline = time.monotonic() + 60\n"
+        f"    while not pathlib.Path({str(gate)!r}).exists() and time.monotonic() < deadline:\n"
+        "        time.sleep(0.05)\n"
+        "    yield {'id': f'a{x}', 'v': f'{TAG}:{x}'}\n"
+        "def job_b(x: int) -> Iterator[dict]:\n"
+        "    yield {'id': f'b{x}', 'v': f'{TAG}:{x}'}\n"
+    )
+    monkeypatch.syspath_prepend(str(proj))
+    monkeypatch.chdir(proj)
+    try:
+        ops1 = importlib.import_module("dualpkg.ops")
+        p = cluster.project(monkeypatch)
+        op_a = fg.op(ops1.job_a, name="job_a", key="id")
+        op_b1 = fg.op(ops1.job_b, name="job_b", key="id")
+        ta = p.table("ta", [{"id": "r0", "x": 0}])
+        out_a = p.table("out_a", op_a(ta.x))
+        p.worker("io_bulk", ops=[op_a, op_b1], count=2)
+        ja = p.run(out_a)
+        wait_for(started.exists, 30, "job A to start on io_bulk")
+
+        # Edit module so job B has a distinct bundle hash, then submit to the same io_bulk workers.
+        mod_file.write_text(mod_file.read_text().replace("TAG = 'v1'", "TAG = 'v2'"))
+        for k in list(sys.modules):
+            if k == "dualpkg" or k.startswith("dualpkg."):
+                sys.modules.pop(k, None)
+        importlib.invalidate_caches()
+        ops2 = importlib.import_module("dualpkg.ops")
+        p2 = fg.project(p.name, cluster=cluster.address)
+        op_a2 = fg.op(ops2.job_a, name="job_a", key="id")
+        op_b2 = fg.op(ops2.job_b, name="job_b", key="id")
+        tb = p2.table("tb", [{"id": f"r{i}", "x": i} for i in range(4)])
+        out_b = p2.table("out_b", op_b2(tb.x))
+        p2.worker("io_bulk", ops=[op_a2, op_b2], count=2)
+        jb = p2.run(out_b)
+        assert jb.wait(60).status == "succeeded", jb._error
+
+        gate.touch()
+        assert ja.wait(60).status == "succeeded", ja._error
+        assert sorted(r["v"] for r in rows(p2, "SELECT v FROM out_b")) == [f"v2:{i}" for i in range(4)]
+        assert sorted(r["v"] for r in rows(p2, "SELECT v FROM out_a")) == ["v1:0"]
+    finally:
+        for k in list(sys.modules):
+            if k == "dualpkg" or k.startswith("dualpkg."):
+                sys.modules.pop(k, None)

@@ -434,8 +434,25 @@ impl Committer {
                 let _ = self.tables.ensure(&table, kind, || create_schema).await?;
             }
         }
+        let transient_started = Instant::now();
+        let transient_deadline = Retry::STORE.deadline.unwrap_or(std::time::Duration::MAX);
+        let mut transient_attempt = 0u32;
         loop {
-            let mut head = self.tables.head(&table).await?;
+            let mut head = match self.tables.head(&table).await {
+                Ok(h) => h,
+                Err(e) if matches!(e, Error::Transient { .. }) => {
+                    transient_attempt += 1;
+                    let wait = Retry::STORE.delay(transient_attempt);
+                    if transient_started.elapsed() + wait > transient_deadline {
+                        return Err(self.fail(&table, &batch, e).await);
+                    }
+                    tracing::warn!(table, attempt = transient_attempt, "commit head read failed, retrying: {e}");
+                    self.tables.forget_head(&table);
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+                Err(e) => return Err(self.fail(&table, &batch, e).await),
+            };
             if rebuilt {
                 // On conflict retry: drop rewrites whose inputs changed.
                 batch
@@ -447,6 +464,17 @@ impl Committer {
             reconcile_deletes(&head, &mut batch);
             let (pre_merge, txn) = match self.build(&store, &head, &batch, &base).await {
                 Ok(t) => t,
+                Err(e) if matches!(e, Error::Transient { .. }) => {
+                    transient_attempt += 1;
+                    let wait = Retry::STORE.delay(transient_attempt);
+                    if transient_started.elapsed() + wait > transient_deadline {
+                        return Err(self.fail(&table, &batch, e).await);
+                    }
+                    tracing::warn!(table, attempt = transient_attempt, "commit build transient error, retrying: {e}");
+                    self.tables.forget_head(&table);
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
                 Err(e) => return Err(self.fail(&table, &batch, e).await),
             };
             // If both new_fields AND removed fragments/rewrites are present, commit the
@@ -1156,9 +1184,26 @@ impl Committer {
             .execute(txn)
             .await
             .map_err(|e| (fail_kind(&e), lance_err(e)))?;
-        let new = new_head(store, ds, head, schema_changed)
-            .await
-            .map_err(|e| (FailKind::Fatal, e))?;
+        // The manifest is already committed on object storage; retry transient reads of the new
+        // head here so we never fail or double-execute an already-committed transaction.
+        let started = Instant::now();
+        let deadline = Retry::STORE.deadline.unwrap_or(std::time::Duration::MAX);
+        let mut attempt = 0u32;
+        let new = loop {
+            attempt += 1;
+            match new_head(store, ds.clone(), head, schema_changed).await {
+                Ok(h) => break h,
+                Err(e) if matches!(e, Error::Transient { .. }) => {
+                    let wait = Retry::STORE.delay(attempt);
+                    if started.elapsed() + wait > deadline {
+                        return Err((FailKind::Fatal, e));
+                    }
+                    tracing::warn!(attempt, "committed manifest read failed, retrying: {e}");
+                    tokio::time::sleep(wait).await;
+                }
+                Err(e) => return Err((FailKind::Fatal, e)),
+            }
+        };
         let path = new.dataset.manifest_location().path.clone();
         if keep && let Err(e) = store.cache.keep(path.as_ref(), &new.manifest) {
             tracing::warn!("keeping the manifest copy {path}: {e}");
@@ -1281,8 +1326,17 @@ pub async fn recast_file(
     )];
     frag.physical_rows = Some(file_ref.rows as usize);
     let ff = lance::dataset::fragment::FileFragment::new(Arc::new(ds.clone()), frag);
-    let parts: Vec<arrow::array::RecordBatch> = ff
-        .read_physical_slice(0..file_ref.rows, &file_schema, 16384)
+    // Open with `file_schema` directly: `read_physical_slice` scans through `ds.manifest.schema`,
+    // whose field IDs diverge from `file_schema.set_field_id(None)` after any column widen/drop.
+    let reader = ff
+        .open(
+            &file_schema,
+            lance::dataset::fragment::FragReadConfig::default(),
+        )
+        .await
+        .map_err(lance_err)?;
+    let parts: Vec<arrow::array::RecordBatch> = reader
+        .read_all(16384)
         .await
         .map_err(lance_err)?
         .buffered(1)

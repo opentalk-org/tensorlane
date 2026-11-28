@@ -10,7 +10,7 @@ use arrow_array::Array;
 use arrow_array::cast::AsArray;
 use arrow_schema::Schema;
 use fg_core::{Error, Key, Result, StoredKey};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use lance::Dataset;
 use lance::index::DatasetIndexExt;
 use lance_table::format::Fragment;
@@ -38,6 +38,12 @@ const DEFAULT_RETENTION: Duration = Duration::from_secs(7 * 86_400);
 /// so an in-flight node PUT that has not yet reached `Publish` is never deleted under
 /// `fg gc <table>` (`older = now`).
 const UNCOMMITTED_GRACE: Duration = Duration::from_secs(60);
+/// Cap on untagged version retention for internal non-time-travel tables (`blobs.lance` and
+/// `cache:*`): active readers are already pinned via `live.live_versions`, and user queries
+/// never run `FOR VERSION AS OF` on these tables.
+const INTERNAL_VERSION_RETENTION: Duration = Duration::from_secs(300);
+/// Bounded concurrency for reading kept manifests during GC.
+const GC_MANIFEST_CONCURRENCY: usize = 32;
 /// The system tables holding per-job rows (`DeleteRows::Job`).
 const JOB_ROWS: [&str; 3] = ["fg.calls", "fg.errors", "fg.logs"];
 
@@ -356,7 +362,13 @@ pub async fn collect(
             tagged.extend(version);
             tag_versions.push((tag, version));
         }
-        let window = if zero { Duration::ZERO } else { keep };
+        let window = if zero {
+            Duration::ZERO
+        } else if is_cache || name == "blobs.lance" {
+            keep.min(INTERNAL_VERSION_RETENTION)
+        } else {
+            keep
+        };
         // Read ALL catalog versions BEFORE calling `tx.forget_versions` so `named_files`
         // sees the complete history of every kept (tagged + in-window) version!
         let all_versions = catalog.versions(project, Some(name)).await?;
@@ -904,6 +916,11 @@ async fn collect_table_live_files(
     let mut records = KeySet::new(KEYSET_CAP);
     let mut idbloom = KeySet::new(KEYSET_CAP);
     let mut index_segments = BTreeSet::new();
+    // Deduplicate identical Lance fragments across `head` and all kept versions: an immutable
+    // fragment with the same `(id, data_files, deletion_file_id)` holds the exact same live rows
+    // in every version that references it, so scanning it once avoids O(kept_versions * table_rows).
+    let mut seen_blob_frags: HashSet<FragSig> = HashSet::new();
+    let mut seen_cell_frags: HashSet<FragSig> = HashSet::new();
 
     fn add_manifest(
         m: &lance_table::format::Manifest,
@@ -946,48 +963,117 @@ async fn collect_table_live_files(
         index_segments.insert(seg);
     }
     if table != "blobs.lance" {
-        crate::blobs::blobs_of_dataset(&head.dataset, live_blobs).await?;
-        if !table.starts_with("cache:") {
-            cell_keys_of(&head.dataset, live_cells).await?;
+        let head_frags = head.dataset.fragments();
+        if !crate::blobs::blob_columns(&head.schema).is_empty() {
+            crate::blobs::blobs_of_fragments(
+                &head.dataset,
+                head_frags.as_ref().clone(),
+                live_blobs,
+            )
+            .await?;
+            seen_blob_frags.extend(head_frags.iter().map(frag_sig));
+        }
+        if !table.starts_with("cache:") && !cell_key_columns(&head.dataset.schema()).is_empty() {
+            cell_keys_of_fragments(&head.dataset, head_frags.as_ref().clone(), live_cells).await?;
+            seen_cell_frags.extend(head_frags.iter().map(frag_sig));
         }
     }
 
-    // 2. Walk every OTHER kept version's manifest to guarantee exact data/deletion/index/
-    //    record/blob liveness across all kept (tagged + in-window) versions.
+    // 2. Walk every OTHER kept version's manifest in bounded parallel batches to guarantee exact
+    //    data/deletion/index/record/blob liveness across all kept (tagged + in-window) versions.
     let sizes: HashMap<u64, u64> = all_versions
         .iter()
         .map(|v| (v.version, v.manifest_size))
         .collect();
     let rel = tables.rel(table);
     let base = store.path(&rel);
+    let other_versions: Vec<(u64, u64)> = kept_versions
+        .iter()
+        .copied()
+        .filter(|&v| v != head.version)
+        .map(|v| (v, sizes.get(&v).copied().unwrap_or(0)))
+        .collect();
+    let fetched: Vec<(u64, u64, Option<bytes::Bytes>)> = futures::stream::iter(other_versions)
+        .map(|(v, sz)| {
+            let mpath = ManifestNamingScheme::V2.manifest_path(&base, v);
+            async move {
+                let mbytes = if sz > 0 {
+                    store.get_range(&mpath, 0..sz).await.ok()
+                } else {
+                    crate::tables::open::get_whole(store, &mpath).await.ok().flatten()
+                };
+                (v, sz, mbytes)
+            }
+        })
+        .buffer_unordered(GC_MANIFEST_CONCURRENCY)
+        .collect()
+        .await;
     let mut unreadable = BTreeSet::new();
-    for &v in kept_versions.iter().filter(|&&v| v != head.version) {
-        let sz = sizes.get(&v).copied().unwrap_or(0);
-        let mpath = ManifestNamingScheme::V2.manifest_path(&base, v);
-        let mbytes = if sz > 0 {
-            store.get_range(&mpath, 0..sz).await.ok()
-        } else {
-            crate::tables::open::get_whole(store, &mpath).await.ok().flatten()
-        };
+    for (v, sz, mbytes) in fetched {
+        let mut decoded_ok = false;
+        let mut need_blobs = table != "blobs.lance";
+        let mut need_cells = table != "blobs.lance" && !table.starts_with("cache:");
         if let Some(bytes) = mbytes
             && let Ok((m, props)) = crate::tables::open::decode_manifest_file(&bytes)
         {
+            decoded_ok = true;
             add_manifest(&m, &props, &mut data, &mut deletions, &mut records)?;
+            for seg in crate::tables::open::decode_manifest_indices(&bytes, &m) {
+                idbloom.push(file_key(&format!("{seg}.bin")))?;
+                index_segments.insert(seg);
+            }
+            if need_blobs {
+                let arrow_schema = crate::tables::open::arrow_schema(&m.schema);
+                need_blobs = !crate::blobs::blob_columns(&arrow_schema).is_empty()
+                    && m.fragments
+                        .iter()
+                        .any(|f| !seen_blob_frags.contains(&frag_sig(f)));
+            }
+            if need_cells {
+                need_cells = !cell_key_columns(&m.schema).is_empty()
+                    && m.fragments
+                        .iter()
+                        .any(|f| !seen_cell_frags.contains(&frag_sig(f)));
+            }
         } else {
             unreadable.insert(v);
         }
-        if let Ok(ds) = tables.at(table, v, sz).await {
-            if let Ok(idxs) = ds.load_indices().await {
-                for idx in idxs.iter() {
-                    let seg = idx.uuid.to_string();
-                    idbloom.push(file_key(&format!("{seg}.bin")))?;
-                    index_segments.insert(seg);
+        // Only open the historical Dataset when we still need its index list or have unseen
+        // blob/cell fragments to scan — avoids re-opening and re-scanning unchanged fragments.
+        if !decoded_ok || need_blobs || need_cells {
+            if let Ok(ds) = tables.at(table, v, sz).await {
+                if !decoded_ok
+                    && let Ok(idxs) = ds.load_indices().await
+                {
+                    for idx in idxs.iter() {
+                        let seg = idx.uuid.to_string();
+                        idbloom.push(file_key(&format!("{seg}.bin")))?;
+                        index_segments.insert(seg);
+                    }
                 }
-            }
-            if table != "blobs.lance" {
-                crate::blobs::blobs_of_dataset(&ds, live_blobs).await?;
-                if !table.starts_with("cache:") {
-                    cell_keys_of(&ds, live_cells).await?;
+                if need_blobs && !crate::blobs::blob_columns(&Schema::from(ds.schema())).is_empty() {
+                    let unseen: Vec<lance_table::format::Fragment> = ds
+                        .fragments()
+                        .iter()
+                        .filter(|f| !seen_blob_frags.contains(&frag_sig(f)))
+                        .cloned()
+                        .collect();
+                    if !unseen.is_empty() {
+                        crate::blobs::blobs_of_fragments(&ds, unseen.clone(), live_blobs).await?;
+                        seen_blob_frags.extend(unseen.iter().map(frag_sig));
+                    }
+                }
+                if need_cells && !cell_key_columns(ds.schema()).is_empty() {
+                    let unseen: Vec<lance_table::format::Fragment> = ds
+                        .fragments()
+                        .iter()
+                        .filter(|f| !seen_cell_frags.contains(&frag_sig(f)))
+                        .cloned()
+                        .collect();
+                    if !unseen.is_empty() {
+                        cell_keys_of_fragments(&ds, unseen.clone(), live_cells).await?;
+                        seen_cell_frags.extend(unseen.iter().map(frag_sig));
+                    }
                 }
             }
         }
@@ -1623,6 +1709,9 @@ async fn dataset_names(catalog: &Catalog, project: &str) -> Result<Vec<String>> 
             .into_iter()
             .map(|o| format!("cache:{}", o.name)),
     );
+    // Dropped tables/views leave their Lance datasets (empty head + old versions) on disk
+    // until retention reclaims them, so GC and `fg gc <dropped>` must still visit them.
+    names.extend(catalog.drops(project).await?.into_keys());
     Ok(names.into_iter().collect())
 }
 
@@ -1677,19 +1766,38 @@ async fn list_tags(store: &Store, rel: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-/// The keys of the computed cells of a dataset (`__fg_key` and `__fg_key_<c>` columns).
-async fn cell_keys_of(ds: &Dataset, out: &mut Vec<StoredKey>) -> Result<()> {
-    let cols: Vec<String> = ds
-        .schema()
+type FragSig = (u64, Vec<String>, Option<u64>);
+
+fn frag_sig(f: &lance_table::format::Fragment) -> FragSig {
+    let files = f.files.iter().map(|d| d.path.clone()).collect();
+    let del = f.deletion_file.as_ref().map(|d| d.id);
+    (f.id, files, del)
+}
+
+fn cell_key_columns(schema: &lance::datatypes::Schema) -> Vec<String> {
+    schema
         .fields
         .iter()
         .map(|f| f.name.clone())
         .filter(|n| n == crate::tables::columns::KEY_COLUMN || n.starts_with("__fg_key_"))
-        .collect();
+        .collect()
+}
+
+/// The keys of the computed cells of `fragments` in `ds` (`__fg_key` and `__fg_key_<c>` columns).
+async fn cell_keys_of_fragments(
+    ds: &Dataset,
+    fragments: Vec<lance_table::format::Fragment>,
+    out: &mut Vec<StoredKey>,
+) -> Result<()> {
+    if fragments.is_empty() {
+        return Ok(());
+    }
+    let cols = cell_key_columns(ds.schema());
     if cols.is_empty() {
         return Ok(());
     }
     let mut s = ds.scan();
+    s.with_fragments(fragments);
     s.project(&cols).map_err(lance_err)?;
     let mut stream = s.try_into_stream().await.map_err(lance_err)?;
     while let Some(b) = stream.try_next().await.map_err(lance_err)? {
@@ -1738,5 +1846,81 @@ mod tests {
         assert_eq!(parse_retention("7d").unwrap(), DEFAULT_RETENTION);
         assert!(parse_retention("1w").is_err());
         assert_eq!(retention(None).unwrap(), DEFAULT_RETENTION);
+    }
+
+    #[tokio::test]
+    async fn collect_table_live_files_dedups_unchanged_fragments_across_kept_versions() {
+        use crate::commit::{CommitBatch, Committer};
+        use crate::tables::write::write_fragment;
+        use arrow::array::StringArray;
+        use arrow_schema::{DataType, Field};
+        use fg_protocol::FragmentRef;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache =
+            crate::disk::BlockCache::open(&dir.path().join("cache"), 64 << 20).unwrap();
+        let store = Arc::new(
+            Store::open(dir.path().join("store").to_str().unwrap(), None, cache)
+                .await
+                .unwrap(),
+        );
+        let tables = Arc::new(Tables::new(store.clone()));
+        let committer = Committer::new(tables.clone());
+        let blob_field = Field::new("audio", DataType::Utf8, false)
+            .with_metadata(HashMap::from([("fg.blob".to_string(), "1".to_string())]));
+        let schema = Arc::new(Schema::new(vec![blob_field]));
+        tables
+            .declare("cache:demo", schema.clone(), crate::tables::TableKind::Cache)
+            .await
+            .unwrap();
+
+        let mut expected = Vec::new();
+        let mut kept = BTreeSet::new();
+        for i in 1u32..=4 {
+            let k = Key::of(&i.to_le_bytes());
+            expected.push(k);
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(StringArray::from(vec![k.to_hex()]))],
+            )
+            .unwrap();
+            let (f, _) = write_fragment(&store, "cache:demo", &schema, FragmentRef::Id(0), batch)
+                .await
+                .unwrap();
+            let mut cb = CommitBatch::new("cache:demo", VersionKind::Job, vec![]);
+            cb.appends.push(f);
+            let v = committer.commit(cb, vec![]).await.unwrap();
+            kept.insert(v);
+        }
+
+        let head = tables.head("cache:demo").await.unwrap();
+        // Cap KeySet at 5: scanning 4 versions without dedup pushes 1+2+3+4 = 10 hashes (2 spills),
+        // while deduplicating unchanged fragments pushes exactly 4 hashes (0 spills).
+        let mut live_blobs = KeySet::new(5);
+        let mut live_cells = Vec::new();
+        collect_table_live_files(
+            &tables,
+            &store,
+            "cache:demo",
+            &head,
+            &[],
+            &kept,
+            &mut live_blobs,
+            &mut live_cells,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            live_blobs.runs(),
+            0,
+            "unchanged fragments must be scanned once across all kept versions"
+        );
+        let mut sorted = live_blobs.into_sorted().unwrap();
+        let mut got = Vec::new();
+        while let Some(k) = sorted.next_key().unwrap() {
+            got.push(k);
+        }
+        expected.sort();
+        assert_eq!(got, expected);
     }
 }

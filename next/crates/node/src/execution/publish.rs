@@ -114,23 +114,56 @@ impl PipeSend for PublishLink {
                 part.inline = rows.as_ref().map(|r| fg_protocol::ipc_bytes(r).map(|x| b.push(x))).transpose()?.or(part.inline);
             }
             let body = b.finish().into_batch();
-            let (tx, rx) = oneshot::channel();
+            let (tx, mut rx) = oneshot::channel();
             let from = {
                 let from = (self.acked.lock().0 + 1).min(key);
                 self.waiting.lock().insert(key, tx);
                 from
             };
+            struct WaitGuard<'a>(&'a PublishLink, u64);
+            impl Drop for WaitGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.waiting.lock().remove(&self.1);
+                }
+            }
+            let _guard = WaitGuard(self, key);
+            // Keep `env` fixed across resends on this peer so chunked frames stay byte-identical.
             let env = Env { pipe: self.pipe, key, from };
             let lane = if crate::execution::util::batch_bytes(&body) > 256 << 10 { Lane::Bulk } else { Lane::Path };
-            let frame = Frame { message: Message::Publish { env, publish }, body: Some(body) };
-            let out = match self.peer.send(frame, lane, Some(env)).await {
-                Err(e) => Err(e),
-                Ok(()) => tokio::select! {
-                    r = rx => r.unwrap_or_else(|_| Err(Error::transient(None, "publish link closed"))),
-                    _ = self.peer.wait_closed() => Err(Error::transient(None, "coordinator connection closed")),
-                },
+            let out = loop {
+                let mut drops = self.peer.socket_drops();
+                let frame = Frame {
+                    message: Message::Publish { env, publish: publish.clone() },
+                    body: Some(body.clone()),
+                };
+                if let Err(e) = self.peer.send(frame, lane, Some(env)).await {
+                    if e.is_transient() && !self.peer.is_closed() {
+                        tokio::select! {
+                            biased;
+                            r = &mut rx => break r.unwrap_or_else(|_| Err(Error::transient(None, "publish link closed"))),
+                            _ = self.peer.wait_closed() => break Err(Error::transient(None, "coordinator connection closed")),
+                            _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                        }
+                    }
+                    break Err(e);
+                }
+                tokio::select! {
+                    biased;
+                    r = &mut rx => break r.unwrap_or_else(|_| Err(Error::transient(None, "publish link closed"))),
+                    _ = self.peer.wait_closed() => break Err(Error::transient(None, "coordinator connection closed")),
+                    r = drops.changed() => {
+                        if r.is_err() {
+                            break Err(Error::transient(None, "coordinator connection closed"));
+                        }
+                        tracing::warn!(
+                            pipe = self.pipe,
+                            key,
+                            "peer socket dropped while publish in flight; resending"
+                        );
+                    }
+                }
             };
-            self.waiting.lock().remove(&key);
+            drop(_guard);
             if matches!(&out, Ok(_) | Err(Error::Fenced)) {
                 self.mark_acked(key);
             }
@@ -197,6 +230,7 @@ struct Inner {
     /// Where `Ids::File` files go (spec 3.27).
     tables: Arc<Tables>,
     fenced: watch::Sender<bool>,
+    failed: watch::Sender<Option<WireError>>,
     stopped: AtomicBool,
     uid: AtomicU64,
 }
@@ -308,6 +342,7 @@ impl NodePublisher {
             disk,
             tables,
             fenced: watch::channel(false).0,
+            failed: watch::channel(None).0,
             stopped: AtomicBool::new(false),
             uid: AtomicU64::new(1),
         });
@@ -332,6 +367,27 @@ impl NodePublisher {
                 ids,
                 schema: None,
                 known: Vec::new(),
+                yielded: None,
+            },
+        ) {
+            self.inner.fail(&e);
+        }
+    }
+
+    /// Publishes `cache:<op>` entries with all blob hashes referenced by `entries` in `known`
+    /// so `add_with` attaches `DependsOn::BlobPack` for every pack written by this lease and
+    /// prevents cache rows from ever committing ahead of (or after a failed) `blobs.lance` commit.
+    pub fn add_cache_entries(&self, op: &str, entries: RecordBatch) {
+        let mut known = Vec::new();
+        fg_store::refs::batch_blobs(&entries, &mut known);
+        let part = part_of(&format!("cache:{op}"), PartKind::Append, None);
+        if let Err(e) = self.add_with(
+            part,
+            PartBody {
+                inline: Some(entries),
+                ids: None,
+                schema: None,
+                known,
                 yielded: None,
             },
         ) {
@@ -423,13 +479,53 @@ impl NodePublisher {
         );
     }
 
-    /// Small blobs (`<= INLINE_BLOB`, spec 5.37) sent inline as `(hash, bytes)` for coordinator packing.
+    /// Small blobs (`<= INLINE_BLOB`, spec 5.37) sent inline as `(hash, bytes)` for coordinator
+    /// packing, sliced to `<= MAX_BODY` so no single inline publish exceeds the frame cap.
     pub fn add_inline_blobs(&self, rows: RecordBatch) {
-        self.add(
-            part_of("blobs.lance", PartKind::Append, None),
-            Some(rows),
-            None,
-        );
+        let n = rows.num_rows();
+        if n == 0 {
+            return;
+        }
+        let Some(col) = rows
+            .column_by_name("bytes")
+            .and_then(|c| c.as_binary_opt::<i64>())
+        else {
+            self.add(
+                part_of("blobs.lance", PartKind::Append, None),
+                Some(rows),
+                None,
+            );
+            return;
+        };
+        let offsets = col.value_offsets();
+        let total = (offsets[n] - offsets[0]) as u64 + n as u64 * 64;
+        if total <= MAX_BODY {
+            self.add(
+                part_of("blobs.lance", PartKind::Append, None),
+                Some(rows),
+                None,
+            );
+            return;
+        }
+        let mut start = 0usize;
+        while start < n {
+            let mut end = start + 1;
+            let mut chunk = (offsets[end] - offsets[start]) as u64 + 64;
+            while end < n {
+                let next = (offsets[end + 1] - offsets[end]) as u64 + 64;
+                if chunk + next > MAX_BODY {
+                    break;
+                }
+                chunk += next;
+                end += 1;
+            }
+            self.add(
+                part_of("blobs.lance", PartKind::Append, None),
+                Some(rows.slice(start, end - start)),
+                None,
+            );
+            start = end;
+        }
     }
 
     pub fn ranges(&self, r: ProducerRange) {
@@ -593,6 +689,10 @@ impl NodePublisher {
 
     pub fn fenced(&self) -> watch::Receiver<bool> {
         self.inner.fenced.subscribe()
+    }
+
+    pub fn failed(&self) -> watch::Receiver<Option<WireError>> {
+        self.inner.failed.subscribe()
     }
 
     /// The last publish (spec 7.1, 6.20): waits for every ack; a fence is Ok (the lease ends `Moved`).
@@ -875,10 +975,12 @@ impl Inner {
     }
 
     fn fail(&self, e: &Error) {
-        self.state
-            .lock()
-            .error
-            .get_or_insert_with(|| WireError::from(e));
+        let we = WireError::from(e);
+        let first = {
+            let mut st = self.state.lock();
+            st.error.get_or_insert_with(|| we.clone()).clone()
+        };
+        self.failed.send_replace(Some(first));
         self.acked.notify_waiters();
     }
 
@@ -1220,7 +1322,16 @@ impl Inner {
                     }
                     run_rows += batch.num_rows();
                     run_batches.push(batch);
-                    run_deps.extend(p.part.depends_on);
+                    for d in p.part.depends_on {
+                        let dup_pack = matches!(
+                            &d,
+                            DependsOn::BlobPack { pack }
+                                if run_deps.iter().any(|x| matches!(x, DependsOn::BlobPack { pack: p } if p == pack))
+                        );
+                        if !dup_pack {
+                            run_deps.push(d);
+                        }
+                    }
                     run_known.extend(p.known);
                 }
                 flush_cache_run(
@@ -1509,10 +1620,11 @@ impl Inner {
                 out
             }
         };
-        if let Some(e) = error {
-            st.error.get_or_insert(e);
-        }
+        let first_err = error.map(|e| st.error.get_or_insert(e).clone());
         drop(st);
+        if let Some(e) = first_err {
+            self.failed.send_replace(Some(e));
+        }
         if fenced {
             self.fenced.send_replace(true);
             self.clear();
@@ -1974,5 +2086,212 @@ mod tests {
         assert!(st.first_errors[0].message.len() <= 1024);
         assert_eq!(st.first_errors[1].op, "b");
         assert_eq!(st.first_errors[1].message, "boom");
+    }
+
+    #[tokio::test]
+    async fn add_cache_entries_attaches_blob_pack_dep_and_failed_watch_notifies() {
+        use arrow::array::{FixedSizeBinaryArray, Int64Array, UInt64Array};
+        use fg_protocol::{DependsOn, PublishAck, WireError};
+
+        let dir = tempfile::tempdir().unwrap();
+        let disk = BlockCache::open(&dir.path().join("cache"), 64 << 20).unwrap();
+        let store = Arc::new(
+            fg_store::layout::Store::open(
+                dir.path().join("store").to_str().unwrap(),
+                None,
+                disk.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        let tables = Arc::new(Tables::new(store));
+        let p = NodePublisher {
+            inner: Arc::new(Inner {
+                job: "job-1".into(),
+                generation: 1,
+                node: "node-1".into(),
+                to: Mutex::new(None),
+                commit_interval: Duration::from_secs(60),
+                schema_versions: Mutex::new(BTreeMap::new()),
+                state: Mutex::new(State::default()),
+                wake: Notify::new(),
+                acked: Notify::new(),
+                spill: Mutex::new(SpillFile::new(&disk.dir("spill"), &disk).unwrap()),
+                disk,
+                tables,
+                fenced: watch::channel(false).0,
+                failed: watch::channel(None).0,
+                stopped: AtomicBool::new(false),
+                uid: AtomicU64::new(1),
+            }),
+        };
+
+        let hash = Key::of(b"audio-bytes");
+        let pack = "blobs/0/pack-1.pack".to_string();
+        let blobs_batch = RecordBatch::try_new(
+            fg_store::blobs::blobs_schema(),
+            vec![
+                Arc::new(FixedSizeBinaryArray::try_from_iter([hash.0].iter()).unwrap()),
+                Arc::new(StringArray::from(vec![pack.as_str()])),
+                Arc::new(UInt64Array::from(vec![0u64])),
+                Arc::new(UInt64Array::from(vec![11u64])),
+                Arc::new(Int64Array::from(vec![1i64])),
+            ],
+        )
+        .unwrap();
+        p.add_blobs(blobs_batch, pack.clone());
+
+        let blob_field = Field::new("audio", DataType::Utf8, false)
+            .with_metadata(HashMap::from([("fg.blob".to_string(), "1".to_string())]));
+        let entries = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![blob_field])),
+            vec![Arc::new(StringArray::from(vec![hash.to_hex()]))],
+        )
+        .unwrap();
+        p.add_cache_entries("fetch_r2", entries);
+
+        {
+            let st = p.inner.state.lock();
+            let cache_parts = st.pending.get("cache:fetch_r2").expect("cache part queued");
+            assert_eq!(cache_parts.len(), 1);
+            assert!(
+                cache_parts[0]
+                    .part
+                    .depends_on
+                    .iter()
+                    .any(|d| matches!(d, DependsOn::BlobPack { pack: pk } if pk == &pack)),
+                "cache:* part must depend on its lease's blob pack"
+            );
+        }
+
+        let mut failed_rx = p.failed();
+        assert!(failed_rx.borrow().is_none());
+        p.inner.apply(
+            vec![("blobs.lance".into(), 1)],
+            Ok(PublishAck {
+                versions: vec![None],
+                budget_full: false,
+                errors: vec![Some(WireError::from(&Error::Storage(
+                    "commit of blobs.lance failed".into(),
+                )))],
+            }),
+        );
+        assert!(failed_rx.changed().await.is_ok());
+        assert_eq!(
+            failed_rx.borrow().as_ref().unwrap().message,
+            "commit of blobs.lance failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_link_resends_after_secondary_socket_drop_and_completes() {
+        use fg_protocol::transport::{Conn, Peer, TransportKind};
+        use fg_protocol::{Body, Message, PipeSend, Publish, PublishAck};
+
+        let hello = Message::Hello {
+            process: "test".into(),
+            role: "node".into(),
+            project: String::new(),
+            worker: None,
+            ops: vec![],
+            language: "rust".into(),
+            resources: fg_protocol::Resources::default(),
+            transports: vec![],
+            host: String::new(),
+            labels: vec![],
+            listen: None,
+            token: None,
+            code: Default::default(),
+            graphs: vec![],
+            protocol: fg_protocol::PROTOCOL,
+            process_start: 1,
+            leases: vec![],
+            session: None,
+            bulk: false,
+        };
+        let (c1, s1) = tokio::io::duplex(256 << 10);
+        let (c2, s2) = tokio::io::duplex(256 << 10);
+        let (client_peer, mut client_in) = Peer::start(
+            vec![
+                Conn::over_stream(c1, TransportKind::Tcp),
+                Conn::over_stream(c2, TransportKind::Tcp),
+            ],
+            hello.clone(),
+        );
+        let (server_peer, mut server_in) = Peer::start(
+            vec![Conn::over_stream(s1, TransportKind::Tcp)],
+            hello,
+        );
+        let link = Arc::new(PublishLink::with_pipe(client_peer.clone(), 99));
+        let link_rx = link.clone();
+        let client_router = tokio::spawn(async move {
+            while let Some(frame) = client_in.recv().await {
+                if let Message::Published { pipe, key, ack } = frame.message
+                    && pipe == link_rx.pipe_id()
+                {
+                    link_rx.published(key, Ok(ack));
+                }
+            }
+        });
+        // Multi-chunk path payload (> CHUNK_PAYLOAD=14 KiB, <= PATH_MAX=256 KiB) striped across
+        // both client path sockets: the chunk routed to `c2` is lost because `s2` never reads it.
+        let mut b = Body::builder();
+        b.push(bytes::Bytes::from(vec![7u8; 32 << 10]));
+        let req = PublishReq {
+            publish: Publish {
+                job: "job-1".into(),
+                generation: 1,
+                node: "node-1".into(),
+                parts: vec![],
+                ranges: vec![],
+                calls: vec![],
+                covered: vec![],
+                lease_done: false,
+                now: true,
+                error: None,
+                first_errors: vec![],
+                shrunk: None,
+            },
+            inline: Arc::new(vec![]),
+            body: Arc::new(b.finish()),
+            spilled: None,
+        };
+        let send_task = {
+            let link = link.clone();
+            tokio::spawn(async move { link.send(1, &req).await })
+        };
+        // Give the initial chunked send time to stripe across c1 + c2, then drop s2 so the
+        // chunk on c2 is lost and client_peer notifies socket_drops.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(s2);
+        // Server must now receive the resent complete Publish on the surviving socket s1.
+        let got = tokio::time::timeout(Duration::from_secs(3), server_in.recv())
+            .await
+            .expect("server must receive resent Publish after secondary socket drop")
+            .expect("server incoming open");
+        let Message::Publish { env, .. } = got.message else {
+            panic!("expected Publish");
+        };
+        assert_eq!((env.pipe, env.key), (99, 1));
+        assert!(!client_peer.is_closed(), "peer stays open on surviving socket");
+        server_peer
+            .send_message(Message::Published {
+                pipe: env.pipe,
+                key: env.key,
+                ack: PublishAck {
+                    versions: vec![Some(42)],
+                    budget_full: false,
+                    errors: vec![None],
+                },
+            })
+            .await
+            .unwrap();
+        let ack = tokio::time::timeout(Duration::from_secs(3), send_task)
+            .await
+            .expect("PublishLink::send must complete after resend")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ack.versions, vec![Some(42)]);
+        client_router.abort();
     }
 }

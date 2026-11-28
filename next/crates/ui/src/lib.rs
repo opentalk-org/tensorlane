@@ -237,8 +237,18 @@ impl Cluster {
         }
     }
 
+    async fn data_peer(&self) -> Result<Arc<Peer>> {
+        if self.coord.is_closed() {
+            return Err(Error::Transient {
+                status: None,
+                message: "coordinator connection closed".into(),
+            });
+        }
+        self.data.get().await
+    }
+
     async fn data_call(&self, method: &str, args: Value) -> Result<Value> {
-        self.data.get().await?.call(method, &args).await
+        self.data_peer().await?.call(method, &args).await
     }
 }
 
@@ -263,7 +273,7 @@ impl Backend for Cluster {
                 let frame = self.coord.call_frame("sql", &args, None).await?;
                 return decode_body_batches(frame.body);
             }
-            let peer = self.data.get().await?;
+            let peer = self.data_peer().await?;
             let args = fg_protocol::to_raw(&json!({"query": query, "sql_params": sql_params}))?;
             let msg = Message::Request {
                 seq: peer.seq(),
@@ -298,7 +308,7 @@ impl Backend for Cluster {
     fn blob(&self, hash: String) -> BoxFuture<'_, Result<Vec<u8>>> {
         Box::pin(async move {
             let path = fg_protocol::transport::fetch_to(
-                self.data.get().await?,
+                self.data_peer().await?,
                 &blob_key(&hash)?,
                 &self.cache,
             )

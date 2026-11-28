@@ -1004,11 +1004,17 @@ impl ViewOp {
                     .iter()
                     .map(|f| f.name.clone())
                     .collect();
-                let old_rows =
-                    read::by_ids(&ds, &StringArray::from(del_ids.clone()), &all_cols).await?;
-                if old_rows.num_rows() > 0 {
-                    out.send(Msg::deleted_rows(old_rows), None).await?;
-                } else {
+                let old_batches =
+                    read::by_ids_batches(&ds, &StringArray::from(del_ids.clone()), &all_cols)
+                        .await?;
+                let mut sent_any = false;
+                for (old_rows, _) in old_batches {
+                    if old_rows.num_rows() > 0 {
+                        out.send(Msg::deleted_rows(old_rows), None).await?;
+                        sent_any = true;
+                    }
+                }
+                if !sent_any {
                     out.send(Msg::deleted(del_ids.clone()), None).await?;
                 }
             }

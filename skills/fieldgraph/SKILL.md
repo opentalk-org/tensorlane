@@ -29,12 +29,17 @@ signature.
    (`WHERE domain = 'speech'`), and unnamed intermediate op calls so cheap steps fuse in
    memory. Only `store=True` at expensive checkpoints, reused set-based aggregations
    (`GROUP BY`/`DISTINCT`), or views that hold op columns.
-8. Design ops for cache reuse and speed: pass only the exact columns/fields and `init`
-   params that change the output (never whole rows or global configs), keep op modules
-   pure and isolated from unrelated imports, return typed primitives/dataclasses (not
-   JSON strings), `yield` in 1→N/N→M ops to stream, use class `__init__` + `fg.Batch`
-   for GPU/vectorized work, and `async def` + `concurrency=` for I/O-bound ops
-   ([pipeline.md](references/pipeline.md)).
+8. Design ops for cache reuse, pipelining, and speed: pass only the exact columns/fields
+   and `init` params that change the output (never whole rows or global configs), keep op
+   modules pure and isolated from unrelated imports, and return typed primitives/dataclasses
+   (not JSON strings). Keep every op call small and single-purpose so Fieldgraph—not an
+   internal `ThreadPoolExecutor`—owns parallelism, pipelining, retries, and caching. 1→N ops
+   buffer each parent row's yields into a `list` before emitting (only N→M / source ops
+   stream mid-call), and 1→N ops cannot use `keep=` / `refresh=`: keep 1→N ops thin
+   (metadata discovery, shard/chunk splitting, small bounded fetches) and put heavy or
+   frequently-tuned work (decoding, transcoding, inference, scoring) in 1→1 ops
+   (`t["col"] = op(...)`) where `keep=`, `refresh=`, `fg.Batch`, class `__init__`, and
+   `async def` + `concurrency=` work ([pipeline.md](references/pipeline.md)).
 9. Keep data in tables, never in `fg.secret`. `fg.secret("NAME")` is strictly for
    credentials (API keys, tokens, passwords) — never serialize a table, proxy list or
    dataset into a secret or write side-channel sync scripts (`--sync-secret`) to smuggle
@@ -99,4 +104,5 @@ Orient with one query, act with one script, verify, stop.
 | `is not shared with organization` | Check the `org.project.table` name first: a missing project or table gives the same answer. If it is right, the owning organization runs `fg share P.T --to <your org>` ([sql.md](references/sql.md)). |
 | `need … GB, more than the … GB its memory limit leaves for workers` | Each process reserves `memory=` (default 4GB): give `p.worker(..., memory=...)` its real peak. |
 | `RecipeConflict` | Another running job writes a different recipe to the same column. Wait for it or cancel it before running the new definition. |
+| `keep= names op …, which is not a per-row (1→1) op` | Only 1→1 ops support `keep=`/`refresh=`. Split heavy or frequently-tuned transforms into a 1→1 op downstream of a thin 1→N splitter instead of putting everything in one 1→N op. |
 | `store …: no _fieldgraph.json` | A per-table `store=` URI on a cluster must point to an initialized store root (or a local directory in test mode). |

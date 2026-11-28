@@ -596,9 +596,12 @@ pub async fn null_file(
     field: &Field,
     rows: u64,
 ) -> Result<WireDataFile> {
-    // plan gap: the table's directory under the root is taken from `Store::table_uri`
-    // (widening concerns user tables only).
-    let uri = store.table_uri(table);
+    let uri = match (table, crate::system::system_table(table)) {
+        ("blobs.lance", _) => store.blobs_uri(),
+        (t, _) if t.starts_with("cache:") => store.cache_uri(&t["cache:".len()..]),
+        (_, Some(s)) => store.system_uri(s),
+        (t, None) => store.table_uri(t),
+    };
     let dir = uri
         .strip_prefix(store.root.trim_end_matches('/'))
         .unwrap_or(&uri)

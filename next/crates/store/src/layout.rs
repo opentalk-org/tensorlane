@@ -274,6 +274,12 @@ impl Store {
         }
     }
 
+    /// Writes an object at `path`, using 16 MiB multipart uploads when larger than `BLOCK` and
+    /// the store supports multipart.
+    pub async fn put_object(&self, path: &Path, bytes: Bytes) -> Result<u64> {
+        crate::disk::put_object_ref(self, path, bytes).await
+    }
+
     /// One ranged read through the block cache (a point read, exact range kept).
     pub async fn get_range(&self, path: &Path, range: Range<u64>) -> Result<Bytes> {
         self.cache
@@ -561,11 +567,27 @@ pub(crate) fn transient(e: &(dyn std::error::Error + 'static)) -> Option<Option<
             .unwrap_or_default();
         for (status, words) in [
             (429u16, ["429", "Too Many Requests"]),
+            (500, ["500", "Internal Server Error"]),
+            (502, ["502", "Bad Gateway"]),
             (503, ["503", "Service Unavailable"]),
+            (504, ["504", "Gateway Timeout"]),
         ] {
             if words.iter().any(|w| text.contains(w)) {
                 return Some(Some(status));
             }
+        }
+        let lower = text.to_ascii_lowercase();
+        if [
+            "body error",
+            "connection reset",
+            "broken pipe",
+            "unexpected end of file",
+            "timed out",
+        ]
+        .iter()
+        .any(|w| lower.contains(w))
+        {
+            return Some(None);
         }
         src = s.source();
     }

@@ -706,6 +706,30 @@ def test_a_hanging_row_holds_up_no_other_row(p, count):
     assert not late, f"rows {late} waited for the hanging row's attempts"
 
 
+def expand_hangs_on_0(x: int) -> Iterator[dict]:
+    if x == 0:
+        time.sleep(30)
+    yield {"val": x}
+
+
+def test_slow_expand_parent_does_not_hold_back_other_parents(p):
+    # Unordered 1->N expand splits per-parent pieces and drains ready ones out of order so a
+    # slow/hanging parent never blocks other parents' downstream delivery or stalls Pace credits.
+    t = p.table("parents", [{"id": f"p{i:02d}", "x": i} for i in range(10)])
+    exp = fg.op(expand_hangs_on_0, timeout=1.5, retries=2)
+    c = p.table("children", exp(t.x))
+    c["at"] = fg.op(stamp)(c.val)
+    p.worker("w", ops=[exp], count=2)
+    j = p.run(c, c.at).wait()
+    assert j.status == "partial", j._error
+    [failed] = rows(p, "SELECT attempts, time FROM fg.errors WHERE job = ? AND _id = 'p00'", [j.id])
+    assert failed["attempts"] == 2
+    got = rows(p, "SELECT val, at FROM children WHERE at IS NOT NULL ORDER BY val")
+    assert [r["val"] for r in got] == list(range(1, 10))
+    late = [r["val"] for r in got if r["at"] >= failed["time"].timestamp()]
+    assert not late, f"expand parents {late} waited behind slow parent p00"
+
+
 def numbers(n: int) -> Iterator[dict]:
     for i in range(n):
         yield {"id": f"r{i}", "v": i}

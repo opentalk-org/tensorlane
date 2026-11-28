@@ -790,6 +790,45 @@ def test_a_node_lost_during_cancel_does_not_re_lease_the_job(tmp_path, monkeypat
         c.close()
 
 
+def test_a_node_evicted_by_watch_leases_recovers_on_reconnect_without_eviction_loop(
+    tmp_path, monkeypatch, module, counter
+):
+    """A node process evicted by `node_lost` while holding a lease that later resumes and
+    reconnects to the same coordinator gets a fresh control pipe so its `PipeRecv` resets
+    and accepts/acks new pushes instead of dropping `key=1..` in an eviction loop."""
+    c = Cluster(tmp_path, FG_REJOIN_GRACE_MS="1000")
+    try:
+        a = c.node("a")
+        m = ops(module, counter)
+        p = c.project(monkeypatch)
+        t = p.table("before", [{"id": f"r{i}", "x": i} for i in range(40)])
+        t["d"] = fg.op(m.slowly)(t.x, delay=0.05)
+        job = p.run(t.d)
+        wait_for(lambda: any(e["op"] == "slowly" for e in counter()), 60, "node a computing")
+        os.killpg(a.p.pid, signal.SIGSTOP)
+        try:
+            wait_for(
+                lambda: not any(
+                    r["alive"] for r in rows(p, "SELECT alive FROM fg.nodes WHERE host = 'a'")
+                ),
+                30,
+                "watch_leases evicting paused node",
+            )
+        finally:
+            os.killpg(a.p.pid, signal.SIGCONT)
+        assert job.wait(60).status == "succeeded", job._error
+        assert rows(p, "SELECT count(*) AS n FROM before WHERE d = 2 * x")[0]["n"] == 40
+        u = p.table("after", [{"id": "0", "x": 2}, {"id": "1", "x": 3}])
+        u["d"] = fg.op(m.double)(u.x)
+        assert p.run(u.d).wait(30).status == "succeeded"
+        assert rows(p, "SELECT x, d FROM after ORDER BY x") == [
+            {"x": 2, "d": 4},
+            {"x": 3, "d": 6},
+        ]
+    finally:
+        c.close()
+
+
 # ── spec 6.38: external views ──────────────────────────────────────────────────
 
 

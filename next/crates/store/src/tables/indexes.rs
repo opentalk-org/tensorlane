@@ -31,8 +31,15 @@ pub const ID_INDEX_MIN_ROWS: u64 = 50_000;
 pub const ZONE_ROWS: u64 = FRAGMENT_ROWS;
 /// Delta threshold (spec 5.28, 5.31).
 pub const DELTA_ROWS: u64 = 65_536;
-/// `merge(k)` tiers keep at most this many live segments (risks-lance R14).
+/// Safety bound on unindexed fragment count so probes never scan hundreds of tiny fragments.
+pub const MAX_UNINDEXED_FRAGS: usize = 64;
+/// `merge(k)` tiers keep at most this many sub-top-tier live segments (risks-lance R14).
 pub const MAX_SEGMENTS: usize = 8;
+/// Row cap for a single `merge_tier` build so DataFusion's non-spillable `ExternalSorterMerge`
+/// stays well within `LANCE_MEM_POOL_SIZE` (512 MiB) even on multi-million-row tables.
+/// Segments at or above `MAX_MERGE_ROWS / 2` are top-tier and left untouched by tier merges.
+pub const MAX_MERGE_ROWS: u64 = 2_000_000;
+const FROZEN_SEGMENT_ROWS: u64 = MAX_MERGE_ROWS / 2;
 const BTREE_PREFIX: &str = "__fg_btree_";
 const ZONE_PREFIX: &str = "__fg_zone_";
 /// Bits per id and hashes per id of an `IdFilter` (≈ 1% false positives).
@@ -91,8 +98,9 @@ pub async fn index_ids(tables: &Tables, table: &str) -> Result<Option<CommitBatc
     )))
 }
 
-/// `hash_idx` on `blobs.lance`: created on the first pack, then a delta per unindexed
-/// fragment, and a tier merge past `MAX_SEGMENTS`.
+/// `hash_idx` on `blobs.lance`: created once `blobs.lance` reaches `DELTA_ROWS` (or on initial
+/// call), then a delta once unindexed rows reach `DELTA_ROWS` (or `MAX_UNINDEXED_FRAGS`
+/// fragments), and a size-tiered merge past `MAX_SEGMENTS`.
 pub async fn index_blobs(tables: &Tables) -> Result<Option<CommitBatch>> {
     let head = match tables.head("blobs.lance").await {
         Ok(h) => h,
@@ -108,13 +116,68 @@ pub async fn index_blobs(tables: &Tables) -> Result<Option<CommitBatch>> {
         .await
         .map_err(lance_err)?;
     let d = if segs.is_empty() {
-        Some(build(ds, BLOB_HASH_INDEX, "hash", None).await?)
-    } else if !unindexed(ds, &segs).is_empty() {
-        Some(delta(ds, BLOB_HASH_INDEX, "hash").await?)
+        let frags = ds.manifest().fragments.as_slice();
+        let batch = select_unindexed_batch(frags, MAX_MERGE_ROWS);
+        if batch.len() == frags.len() {
+            Some(build(ds, BLOB_HASH_INDEX, "hash", None).await?)
+        } else {
+            Some(build(ds, BLOB_HASH_INDEX, "hash", Some(batch)).await?)
+        }
     } else {
-        merge_tier(ds, BLOB_HASH_INDEX).await?
+        let un = unindexed(ds, &segs);
+        let un_rows: u64 = un
+            .iter()
+            .map(|f| f.physical_rows.unwrap_or(0) as u64)
+            .sum();
+        if !un.is_empty() && (un_rows >= DELTA_ROWS || un.len() >= MAX_UNINDEXED_FRAGS) {
+            Some(delta(ds, BLOB_HASH_INDEX, "hash").await?)
+        } else {
+            merge_tier(ds, BLOB_HASH_INDEX).await?
+        }
     };
     Ok(d.map(|d| CommitBatch::maintenance("blobs.lance", Maintenance::CreateIndex(d))))
+}
+
+/// `__fg_key_idx` on `cache:<op>`: created once the cache reaches `DELTA_ROWS` in bounded
+/// `<= MAX_MERGE_ROWS` segments so multi-million-row caches never OOM during initial catchup,
+/// then a delta once unindexed rows reach `DELTA_ROWS` (or `MAX_UNINDEXED_FRAGS` fragments),
+/// and a size-tiered merge past `MAX_SEGMENTS`.
+pub async fn index_cache(tables: &Tables, table: &str) -> Result<Option<CommitBatch>> {
+    let head = match tables.head(table).await {
+        Ok(h) => h,
+        Err(Error::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let ds = &head.dataset;
+    let col = crate::cache::store::CACHE_KEY;
+    let idx = crate::cache::store::CACHE_INDEX;
+    if head.rows < DELTA_ROWS || ds.schema().field(col).is_none() {
+        return Ok(None);
+    }
+    let segs = ds.load_indices_by_name(idx).await.map_err(lance_err)?;
+    let d = if segs.is_empty() {
+        let frags = ds.manifest().fragments.as_slice();
+        let batch = select_unindexed_batch(frags, MAX_MERGE_ROWS);
+        if batch.is_empty() {
+            None
+        } else if batch.len() == frags.len() {
+            Some(build(ds, idx, col, None).await?)
+        } else {
+            Some(build(ds, idx, col, Some(batch)).await?)
+        }
+    } else {
+        let un = unindexed(ds, &segs);
+        let un_rows: u64 = un
+            .iter()
+            .map(|f| f.physical_rows.unwrap_or(0) as u64)
+            .sum();
+        if !un.is_empty() && (un_rows >= DELTA_ROWS || un.len() >= MAX_UNINDEXED_FRAGS) {
+            Some(delta(ds, idx, col).await?)
+        } else {
+            merge_tier(ds, idx).await?
+        }
+    };
+    Ok(d.map(|d| CommitBatch::maintenance(table, Maintenance::CreateIndex(d))))
 }
 
 /// A blocked Bloom filter over one `__fg_id_idx` segment's ids: 10 bits per id, 7 hashes in
@@ -469,26 +532,97 @@ async fn build(
     })
 }
 
+/// Selects a bounded prefix of unindexed fragments whose total rows stay `<= max_rows`
+/// (always taking at least one fragment) so a single B-tree index build never OOMs.
+fn select_unindexed_batch(unindexed: &[Fragment], max_rows: u64) -> Vec<u32> {
+    let mut ids = Vec::new();
+    let mut sum = 0u64;
+    for f in unindexed {
+        let rows = f.physical_rows.unwrap_or(0) as u64;
+        if !ids.is_empty() && sum.saturating_add(rows) > max_rows {
+            break;
+        }
+        ids.push(f.id as u32);
+        sum = sum.saturating_add(rows);
+    }
+    ids
+}
+
 /// A delta segment over the index's unindexed fragments (`OptimizeOptions::append()`'s
-/// shape: no existing segment is merged).
+/// shape: no existing segment is merged), capped at `MAX_MERGE_ROWS` per build.
 async fn delta(ds: &Dataset, index: &str, column: &str) -> Result<IndexDelta> {
     let segs = ds.load_indices_by_name(index).await.map_err(lance_err)?;
-    let ids: Vec<u32> = unindexed(ds, &segs).iter().map(|f| f.id as u32).collect();
+    let un = unindexed(ds, &segs);
+    let ids = select_unindexed_batch(&un, MAX_MERGE_ROWS);
     build(ds, index, column, Some(ids)).await
 }
 
-/// Past `MAX_SEGMENTS` segments: one segment over every fragment the index covers.
+/// Picks how many of the smallest sorted sub-top-tier segments (`rows_asc`, each
+/// `< max_merge_rows / 2`) to merge so the resulting segment stays `<= max_merge_rows` without
+/// re-scanning a much larger tier (LSM size-tiered compaction).
+fn select_merge_tier(rows_asc: &[u64], max_segments: usize, max_merge_rows: u64) -> usize {
+    if rows_asc.len() <= max_segments {
+        return 0;
+    }
+    let min_pick = (rows_asc.len() - max_segments + 1).max(2).min(rows_asc.len());
+    let mut pick = 2.min(rows_asc.len());
+    let mut sum: u64 = rows_asc[..pick].iter().copied().sum();
+    while pick < rows_asc.len() {
+        let next = rows_asc[pick];
+        if sum.saturating_add(next) > max_merge_rows {
+            break;
+        }
+        if pick < min_pick || sum == 0 || next <= sum.saturating_mul(4) {
+            sum = sum.saturating_add(next);
+            pick += 1;
+        } else {
+            break;
+        }
+    }
+    pick
+}
+
+/// Past `MAX_SEGMENTS` sub-top-tier segments: size-tiered merge of the smallest segments capped
+/// at `MAX_MERGE_ROWS` so top-tier segments (`>= FROZEN_SEGMENT_ROWS`) are never rebuilt and
+/// BTree sort memory stays bounded at any table size.
 async fn merge_tier(ds: &Dataset, index: &str) -> Result<Option<IndexDelta>> {
     let segs = ds.load_indices_by_name(index).await.map_err(lance_err)?;
     if segs.len() <= MAX_SEGMENTS {
         return Ok(None);
     }
-    let live: BTreeSet<u32> = ds.fragments().iter().map(|f| f.id as u32).collect();
-    let covered: BTreeSet<u32> = segs
+    let frag_rows: HashMap<u32, u64> = ds
+        .fragments()
         .iter()
-        .filter_map(|s| s.fragment_bitmap.as_ref())
-        .flat_map(|b| b.iter())
-        .filter(|id| live.contains(id))
+        .map(|f| (f.id as u32, f.physical_rows.unwrap_or(0) as u64))
+        .collect();
+    let mut ranked: Vec<(&IndexMetadata, Vec<u32>, u64)> = segs
+        .iter()
+        .map(|s| {
+            let frags: Vec<u32> = s
+                .fragment_bitmap
+                .as_ref()
+                .into_iter()
+                .flat_map(|b| b.iter())
+                .filter(|id| frag_rows.contains_key(id))
+                .collect();
+            let rows: u64 = frags.iter().map(|id| frag_rows[id]).sum();
+            (s, frags, rows)
+        })
+        .filter(|(_, _, rows)| *rows < FROZEN_SEGMENT_ROWS)
+        .collect();
+    if ranked.len() <= MAX_SEGMENTS {
+        return Ok(None);
+    }
+    ranked.sort_by_key(|(s, _, rows)| (*rows, s.uuid));
+    let rows_asc: Vec<u64> = ranked.iter().map(|(_, _, r)| *r).collect();
+    let pick = select_merge_tier(&rows_asc, MAX_SEGMENTS, MAX_MERGE_ROWS);
+    if pick == 0 {
+        return Ok(None);
+    }
+    let chosen = &ranked[..pick];
+    let covered: BTreeSet<u32> = chosen
+        .iter()
+        .flat_map(|(_, frags, _)| frags.iter().copied())
         .collect();
     if covered.is_empty() {
         return Ok(None);
@@ -500,7 +634,7 @@ async fn merge_tier(ds: &Dataset, index: &str) -> Result<Option<IndexDelta>> {
         Some(covered.into_iter().collect()),
     )
     .await?;
-    merged.removed = segs.iter().map(|s| s.uuid.to_string()).collect();
+    merged.removed = chosen.iter().map(|(s, _, _)| s.uuid.to_string()).collect();
     Ok(Some(merged))
 }
 
@@ -575,5 +709,216 @@ mod tests {
         let g = IdFilter::from_bytes("seg", f.to_bytes()).unwrap();
         assert!(g.may_contain("r7"));
         assert!(IdFilter::from_bytes("seg", Bytes::from_static(b"abc")).is_err());
+    }
+
+    #[test]
+    fn select_merge_tier_caps_merged_rows_and_skips_frozen_tiers() {
+        // 9 × 65k delta segments (585k total <= MAX_MERGE_ROWS): merge all 9 into one mid-tier.
+        let deltas = vec![DELTA_ROWS; MAX_SEGMENTS + 1];
+        assert_eq!(
+            select_merge_tier(&deltas, MAX_SEGMENTS, MAX_MERGE_ROWS),
+            MAX_SEGMENTS + 1
+        );
+
+        // Mixed deltas + 524k mid-tier segments (total 2.42M > MAX_MERGE_ROWS): cap the merge
+        // at <= MAX_MERGE_ROWS (5 × 65k + 3 × 524k = 1.90M) instead of overflowing the sorter.
+        let mut mixed = vec![DELTA_ROWS; 5];
+        mixed.extend(std::iter::repeat_n(524_288, 4));
+        let pick = select_merge_tier(&mixed, MAX_SEGMENTS, MAX_MERGE_ROWS);
+        assert_eq!(pick, 8);
+        assert!(mixed[..pick].iter().sum::<u64>() <= MAX_MERGE_ROWS);
+
+        // Burst of 12 × 600k segments: merges 3 (1.8M <= 2M) per pass without exceeding cap.
+        let burst = vec![600_000; 12];
+        assert_eq!(select_merge_tier(&burst, MAX_SEGMENTS, MAX_MERGE_ROWS), 3);
+
+        // At or below MAX_SEGMENTS sub-top-tier segments: nothing to merge.
+        assert_eq!(
+            select_merge_tier(&vec![DELTA_ROWS; MAX_SEGMENTS], MAX_SEGMENTS, MAX_MERGE_ROWS),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn index_blobs_skips_small_deltas_and_decodes_manifest_indices() {
+        use crate::blobs::blobs_schema;
+        use crate::commit::{CommitBatch, Committer};
+        use crate::layout::Store;
+        use crate::tables::write::write_fragment;
+        use arrow::array::{FixedSizeBinaryArray, Int64Array, StringArray, UInt64Array};
+        use fg_core::Key;
+        use fg_protocol::FragmentRef;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache =
+            crate::disk::BlockCache::open(&dir.path().join("cache"), 64 << 20).unwrap();
+        let store = Arc::new(
+            Store::open(dir.path().join("store").to_str().unwrap(), None, cache)
+                .await
+                .unwrap(),
+        );
+        let tables = Arc::new(Tables::new(store.clone()));
+        let committer = Committer::new(tables.clone());
+        let schema = blobs_schema();
+        tables
+            .declare("blobs.lance", schema.clone(), crate::tables::TableKind::Blobs)
+            .await
+            .unwrap();
+
+        let make_batch = |start: u32, count: u32| -> RecordBatch {
+            let hashes: Vec<[u8; 32]> = (start..start + count)
+                .map(|i| Key::of(&i.to_le_bytes()).0)
+                .collect();
+            let packs: Vec<String> = (0..count).map(|_| "blobs/0/p.pack".to_string()).collect();
+            let offs: Vec<u64> = (0..count).map(|i| u64::from(i) * 16).collect();
+            let lens: Vec<u64> = vec![16; count as usize];
+            let writtens: Vec<i64> = vec![1; count as usize];
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(FixedSizeBinaryArray::try_from_iter(hashes.iter()).unwrap()),
+                    Arc::new(StringArray::from(packs)),
+                    Arc::new(UInt64Array::from(offs)),
+                    Arc::new(UInt64Array::from(lens)),
+                    Arc::new(Int64Array::from(writtens)),
+                ],
+            )
+            .unwrap()
+        };
+
+        // 1. Append first small batch and build initial hash_idx.
+        let (f1, _) = write_fragment(&store, "blobs.lance", &schema, FragmentRef::Id(0), make_batch(0, 10))
+            .await
+            .unwrap();
+        let mut cb = CommitBatch::new("blobs.lance", crate::catalog::db::VersionKind::Job, vec![]);
+        cb.appends.push(f1);
+        committer.commit(cb, vec![]).await.unwrap();
+
+        let idx_batch = index_blobs(&tables).await.unwrap().expect("initial hash_idx");
+        committer.commit(idx_batch, vec![]).await.unwrap();
+
+        // Verify decode_manifest_indices extracts the live segment UUID directly from manifest bytes.
+        let head = tables.head("blobs.lance").await.unwrap();
+        let (m, _) = crate::tables::open::decode_manifest_file(&head.manifest).unwrap();
+        let decoded = crate::tables::open::decode_manifest_indices(&head.manifest, &m);
+        let expected: Vec<String> = head
+            .dataset
+            .load_indices()
+            .await
+            .unwrap()
+            .iter()
+            .map(|i| i.uuid.to_string())
+            .collect();
+        assert_eq!(decoded, expected);
+        assert_eq!(decoded.len(), 1);
+
+        // 2. Append another small batch (< DELTA_ROWS): index_blobs must NOT create a delta commit.
+        let (f2, _) = write_fragment(&store, "blobs.lance", &schema, FragmentRef::Id(0), make_batch(10, 20))
+            .await
+            .unwrap();
+        let mut cb2 = CommitBatch::new("blobs.lance", crate::catalog::db::VersionKind::Job, vec![]);
+        cb2.appends.push(f2);
+        committer.commit(cb2, vec![]).await.unwrap();
+
+        assert!(
+            index_blobs(&tables).await.unwrap().is_none(),
+            "small blobs.lance append below DELTA_ROWS must not trigger an index commit"
+        );
+    }
+
+    #[test]
+    fn select_unindexed_batch_caps_at_max_merge_rows() {
+        let mk = |id: u64, rows: usize| {
+            let mut f = Fragment::new(id);
+            f.physical_rows = Some(rows);
+            f
+        };
+        let frags = [mk(0, 800_000), mk(1, 900_000), mk(2, 700_000), mk(3, 500_000)];
+        // 800k + 900k = 1.7M <= 2M, adding 700k would exceed 2M -> stops at [0, 1].
+        assert_eq!(select_unindexed_batch(&frags, MAX_MERGE_ROWS), vec![0, 1]);
+        // Single fragment larger than cap still makes forward progress (takes at least 1).
+        let huge = [mk(9, 3_500_000), mk(10, 100)];
+        assert_eq!(select_unindexed_batch(&huge, MAX_MERGE_ROWS), vec![9]);
+    }
+
+    #[tokio::test]
+    async fn index_cache_skips_small_and_indexes_at_delta_threshold() {
+        use std::sync::Arc;
+        use arrow::array::Int64Array;
+        use fg_core::StoredKey;
+        use fg_protocol::FragmentRef;
+        use crate::cache::store::{CACHE_INDEX, CACHE_KEY};
+        use crate::commit::Committer;
+        use crate::disk::BlockCache;
+        use crate::layout::Store;
+        use crate::tables::columns::key_array_values;
+        use crate::tables::write::write_fragment;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = BlockCache::open(&dir.path().join("disk"), 64 << 20).unwrap();
+        let store = Arc::new(
+            Store::open(&dir.path().join("store").to_string_lossy(), None, cache)
+                .await
+                .unwrap(),
+        );
+        let tables = Arc::new(Tables::new(store.clone()));
+        let committer = Committer::new(tables.clone());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(CACHE_KEY, crate::tables::columns::key_type(), false),
+            Field::new("value", DataType::Int64, true),
+        ]));
+        tables
+            .declare("cache:demo", schema.clone(), TableKind::Cache)
+            .await
+            .unwrap();
+        let mk_batch = |lo: usize, hi: usize| {
+            let keys: Vec<StoredKey> = (lo..hi)
+                .map(|i| {
+                    let mut b = [0u8; 16];
+                    b[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                    StoredKey(b)
+                })
+                .collect();
+            let vals: Vec<i64> = (lo..hi).map(|i| i as i64).collect();
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![key_array_values(&keys), Arc::new(Int64Array::from(vals))],
+            )
+            .unwrap()
+        };
+
+        // Below DELTA_ROWS: index_cache returns None.
+        let (f1, _) = write_fragment(&store, "cache:demo", &schema, FragmentRef::Id(0), mk_batch(0, 100))
+            .await
+            .unwrap();
+        let mut cb = CommitBatch::new("cache:demo", crate::catalog::db::VersionKind::Job, vec![]);
+        cb.appends.push(f1);
+        committer.commit(cb, vec![]).await.unwrap();
+        assert!(index_cache(&tables, "cache:demo").await.unwrap().is_none());
+
+        // Cross DELTA_ROWS: index_cache builds `__fg_key_idx` and subsequent call is a no-op.
+        let (f2, _) = write_fragment(
+            &store,
+            "cache:demo",
+            &schema,
+            FragmentRef::Id(0),
+            mk_batch(100, DELTA_ROWS as usize + 100),
+        )
+        .await
+        .unwrap();
+        let mut cb2 = CommitBatch::new("cache:demo", crate::catalog::db::VersionKind::Job, vec![]);
+        cb2.appends.push(f2);
+        committer.commit(cb2, vec![]).await.unwrap();
+        let idx_cb = index_cache(&tables, "cache:demo")
+            .await
+            .unwrap()
+            .expect("cache past DELTA_ROWS must build __fg_key_idx");
+        committer.commit(idx_cb, vec![]).await.unwrap();
+
+        let head = tables.head("cache:demo").await.unwrap();
+        let segs = head.dataset.load_indices_by_name(CACHE_INDEX).await.unwrap();
+        assert_eq!(segs.len(), 1);
+        assert!(index_cache(&tables, "cache:demo").await.unwrap().is_none());
     }
 }

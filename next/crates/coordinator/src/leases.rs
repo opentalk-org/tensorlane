@@ -1346,15 +1346,24 @@ impl Server {
                     .lock()
                     .unwrap()
                     .is_some_and(|t| now.saturating_sub(t) > rejoin_grace());
-                let silent = [Some(*n.last_frame.lock().unwrap()), oldest]
-                    .into_iter()
-                    .flatten()
-                    .any(|t| now.saturating_sub(t) > late);
+                let last_age = now.saturating_sub(*n.last_frame.lock().unwrap());
+                let unacked_age = oldest.map(|t| now.saturating_sub(t));
+                let silent = node_is_silent(last_age, unacked_age, late);
                 let (lost, me) = (
                     closed || (silent && !self.jobs.leases_of(&n.id).is_empty()),
                     self.clone(),
                 );
                 if lost {
+                    let last_age_ms = last_age.as_millis();
+                    let unacked_age_ms = unacked_age.map(|d| d.as_millis());
+                    warn!(
+                        node = %n.id,
+                        closed,
+                        silent,
+                        last_age_ms,
+                        ?unacked_age_ms,
+                        "watch_leases evicting node"
+                    );
                     tokio::spawn(async move { me.node_lost(&n.id).await });
                 }
             }
@@ -1470,6 +1479,11 @@ impl Server {
         let Some(entry) = self.nodes.lock().unwrap().remove(node) else {
             return;
         };
+        let peer = entry.peer.lock().unwrap().clone();
+        entry.control.close();
+        // Close the underlying TCP session so a still-running node sees EOF and rejoins
+        // instead of staying connected as an orphaned zombie.
+        peer.abort();
         self.depart(&entry);
         warn!(%node, "node lost (node left)");
         for (job, _) in self.jobs.leases_of(node) {
@@ -1614,6 +1628,15 @@ impl Server {
     }
 }
 
+/// Grace multiplier on unacked control pushes while the node is still actively sending frames
+/// (`last_age <= late`): absorbs transient WAN/startup stalls without evicting live nodes,
+/// while still evicting a genuinely wedged control loop.
+const CONTROL_ACK_GRACE_FACTOR: u32 = 3;
+
+fn node_is_silent(last_age: Duration, unacked_age: Option<Duration>, late: Duration) -> bool {
+    last_age > late || unacked_age.is_some_and(|age| age > late * CONTROL_ACK_GRACE_FACTOR)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1676,5 +1699,39 @@ mod tests {
         assert_eq!((r.get("a"), r["c"]), (None, (10, 19)));
         give(&mut r, "b", 10, 14);
         assert_eq!((r["b"], r["c"]), ((10, 19), (0, 9)));
+    }
+
+    #[test]
+    fn watch_leases_eviction_requires_wider_unacked_grace_while_node_is_active() {
+        let late = Duration::from_secs(20);
+        // Active nodes with transient control ACK lag just over `late` are not evicted.
+        assert!(!node_is_silent(
+            Duration::from_millis(1826),
+            Some(Duration::from_millis(20_086)),
+            late,
+        ));
+        assert!(!node_is_silent(
+            Duration::from_millis(303),
+            Some(Duration::from_millis(20_010)),
+            late,
+        ));
+        assert!(!node_is_silent(
+            Duration::from_secs(1),
+            Some(Duration::from_secs(59)),
+            late,
+        ));
+        // A genuinely wedged control loop past 3 * late is still evicted even if heartbeats arrive.
+        assert!(node_is_silent(
+            Duration::from_millis(500),
+            Some(Duration::from_secs(61)),
+            late,
+        ));
+        // A truly silent node is still evicted immediately once `last_age > late`.
+        assert!(node_is_silent(Duration::from_secs(21), None, late));
+        assert!(node_is_silent(
+            Duration::from_secs(21),
+            Some(Duration::from_secs(5)),
+            late,
+        ));
     }
 }

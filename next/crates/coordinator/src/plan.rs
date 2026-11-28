@@ -729,11 +729,16 @@ impl ProjectHost {
             .collect();
         read.extend(orphans.iter().cloned());
         read.extend(
+            expand_calls(&index, plan)
+                .into_iter()
+                .map(|(_, (_, children))| children),
+        );
+        read.extend(
             plan.incremental_views
                 .iter()
                 .filter_map(|id| index.table_of(id).map(str::to_string)),
         );
-        read.retain(|t| store_table(t));
+        read.retain(|t| store_table(t) && !index.producers(t).iter().any(|p| !index.stored(p)));
         let writes = outputs(&index, plan);
         let all_tables: BTreeSet<String> = read.union(&writes).cloned().collect();
         let heads_fut = self.read_heads(&all_tables, Some(&pinned));
@@ -2229,45 +2234,56 @@ impl ProjectHost {
                 continue;
             };
             let inputs: Value = serde_json::from_str(&row.inputs).unwrap_or_default();
-            let read = inputs.get(&parent).and_then(|v| v.as_u64()).unwrap_or(0);
-            let edited = self.catalog.versions(&self.name, Some(&parent)).await?;
-            let has_edit = edited.iter().any(|v| {
-                v.version > read && matches!(v.kind, VersionKind::Edit | VersionKind::Drop)
-            });
-            if !has_edit {
-                continue;
-            }
-            // A pure append adds new fragments without altering or deleting any existing
-            // fragment of `parent`; only actual deletes/updates/drops can orphan children.
-            let pure_append = if read > 0
-                && !edited
-                    .iter()
-                    .any(|v| v.version > read && v.kind == VersionKind::Drop)
-                && let Ok(cur_head) = self.tables.head(&parent).await
-            {
-                let size = edited
-                    .iter()
-                    .rev()
-                    .find(|v| v.version == read)
-                    .map_or(0, |v| v.manifest_size);
-                if let Ok(old_ds) = self.tables.at(&parent, read, size).await {
-                    let cur_frags: BTreeMap<u64, Option<u64>> = cur_head
-                        .dataset
-                        .manifest()
-                        .fragments
+            // When the immediate parent is a `store=False` view (or other unstored producer),
+            // never inspect stale historical versions under the view's own name (e.g. a prior
+            // Drop from when it used to be `store=True`); check its stored ancestor tables instead.
+            let stored_parents = stored_ancestors(index, &parent);
+            let mut needs_orphan_scan = false;
+            for src in stored_parents {
+                let read = inputs.get(&src).and_then(|v| v.as_u64()).unwrap_or(0);
+                let edited = self.catalog.versions(&self.name, Some(&src)).await?;
+                let has_edit = edited.iter().any(|v| {
+                    v.version > read && matches!(v.kind, VersionKind::Edit | VersionKind::Drop)
+                });
+                if !has_edit {
+                    continue;
+                }
+                // A pure append adds new fragments without altering or deleting any existing
+                // fragment of `src`; only actual deletes/updates/drops can orphan children.
+                let pure_append = if read > 0
+                    && !edited
                         .iter()
-                        .map(|f| (f.id, f.deletion_file.as_ref().map(|d| d.id)))
-                        .collect();
-                    old_ds.manifest().fragments.iter().all(|f| {
-                        cur_frags.get(&f.id) == Some(&f.deletion_file.as_ref().map(|d| d.id))
-                    })
+                        .any(|v| v.version > read && v.kind == VersionKind::Drop)
+                    && let Ok(cur_head) = self.tables.head(&src).await
+                {
+                    let size = edited
+                        .iter()
+                        .rev()
+                        .find(|v| v.version == read)
+                        .map_or(0, |v| v.manifest_size);
+                    if let Ok(old_ds) = self.tables.at(&src, read, size).await {
+                        let cur_frags: BTreeMap<u64, Option<u64>> = cur_head
+                            .dataset
+                            .manifest()
+                            .fragments
+                            .iter()
+                            .map(|f| (f.id, f.deletion_file.as_ref().map(|d| d.id)))
+                            .collect();
+                        old_ds.manifest().fragments.iter().all(|f| {
+                            cur_frags.get(&f.id) == Some(&f.deletion_file.as_ref().map(|d| d.id))
+                        })
+                    } else {
+                        false
+                    }
                 } else {
                     false
+                };
+                if !pure_append {
+                    needs_orphan_scan = true;
+                    break;
                 }
-            } else {
-                false
-            };
-            if !pure_append {
+            }
+            if needs_orphan_scan {
                 out.insert(children);
             }
         }
@@ -2469,6 +2485,13 @@ impl ProjectHost {
     // changed: async, no body, None without a cache. plan gap: no memory of tail keys; `tail` empty.
     async fn cache_head(&self, op: &str) -> Result<Option<(CacheHead, Bytes)>> {
         let name = format!("cache:{op}");
+        if self.test_mode
+            && let Some(held) = self.tables.held(&name)
+            && let Ok(vs) = self.tables.versions(&name).await
+            && vs.iter().any(|v| v.version > held.version)
+        {
+            self.tables.forget_head(&name);
+        }
         let head = match self.tables.held(&name) {
             Some(h) => h,
             None => {
@@ -3300,6 +3323,32 @@ fn expand_calls(index: &GraphIndex<'_>, plan: &JobPlan) -> Vec<(String, (String,
     out
 }
 
+/// Stored tables feeding `table`: `[table]` when stored, else walks upstream through any
+/// unstored producers (`store=False` views / unnamed ops).
+fn stored_ancestors(index: &GraphIndex<'_>, table: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![table.to_string()];
+    while let Some(t) = stack.pop() {
+        if !seen.insert(t.clone()) {
+            continue;
+        }
+        let prods = index.producers(&t);
+        if prods.iter().any(|p| !index.stored(p)) {
+            for p in prods {
+                if !index.stored(p) {
+                    for inp in index.inputs(p) {
+                        stack.push(inp.table);
+                    }
+                }
+            }
+        } else {
+            out.push(t);
+        }
+    }
+    out
+}
+
 // changed: free fn over the index. plan gap (5.19): every parent fragment counts once children exist.
 fn replace_children(
     index: &GraphIndex<'_>,
@@ -3308,10 +3357,21 @@ fn replace_children(
 ) -> BTreeMap<String, Vec<u64>> {
     let mut out = BTreeMap::new();
     for (op, (parent, children)) in expand_calls(index, plan) {
-        if let (Some(p), Some(c)) = (heads.get(&parent), heads.get(&children))
-            && c.rows > 0
+        if !heads.get(&children).is_some_and(|c| c.rows > 0) {
+            continue;
+        }
+        let parent_live = index
+            .producers(&parent)
+            .iter()
+            .any(|p| !index.stored(p) || plan.listed.contains(p));
+        if !parent_live
+            && let Some(p) = heads.get(&parent)
         {
             out.insert(op, fragment_ids(p));
+        } else {
+            // Unstored view or live-produced parent: batches have no static FragmentRef::Id,
+            // so signal `ExpandOp` (`empty vec`) to emit `[P, P⁺)` deletes on recomputed parents.
+            out.insert(op, Vec::new());
         }
     }
     out

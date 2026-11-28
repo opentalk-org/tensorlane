@@ -12,20 +12,39 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 
 pub(crate) const DEAD_PEER: Duration = Duration::from_secs(10);
+/// Remote (non-loopback) TCP liveness timeout: tolerates transient WAN congestion / packet-loss
+/// bursts without kernel `ETIMEDOUT` drops while still failing dead remote hosts in 30 s.
+const REMOTE_DEAD_PEER: Duration = Duration::from_secs(30);
+
+/// `(TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT, TCP_USER_TIMEOUT_MS)` for a socket.
+fn tcp_liveness(is_loopback: bool) -> (libc::c_int, libc::c_int, libc::c_int, libc::c_int) {
+    if is_loopback {
+        let secs = DEAD_PEER.as_secs() as libc::c_int;
+        (
+            secs / 5,
+            secs / 5,
+            4,
+            DEAD_PEER.as_millis() as libc::c_int,
+        )
+    } else {
+        (
+            10,
+            5,
+            4,
+            REMOTE_DEAD_PEER.as_millis() as libc::c_int,
+        )
+    }
+}
 
 pub(crate) fn watch(s: &TcpStream) -> std::io::Result<()> {
     let fd = s.as_raw_fd();
-    let secs = DEAD_PEER.as_secs() as libc::c_int;
+    let is_loopback = s.peer_addr().is_ok_and(|a| a.ip().is_loopback());
+    let (idle, intvl, cnt, user_ms) = tcp_liveness(is_loopback);
     set(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1)?;
-    set(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, secs / 5)?;
-    set(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, secs / 5)?;
-    set(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 4)?;
-    set(
-        fd,
-        libc::IPPROTO_TCP,
-        libc::TCP_USER_TIMEOUT,
-        DEAD_PEER.as_millis() as libc::c_int,
-    )
+    set(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, idle)?;
+    set(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, intvl)?;
+    set(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, cnt)?;
+    set(fd, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, user_ms)
 }
 
 fn set(
@@ -49,5 +68,16 @@ fn set(
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tcp_liveness_keeps_fast_loopback_and_widens_wan_timeout() {
+        assert_eq!(tcp_liveness(true), (2, 2, 4, 10_000));
+        assert_eq!(tcp_liveness(false), (10, 5, 4, 30_000));
     }
 }

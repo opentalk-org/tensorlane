@@ -1090,6 +1090,41 @@ def test_recomputing_an_op_twice_keeps_its_cache_size(tmp_path, monkeypatch, mod
     assert progress(p.run(t.y).wait(600))["y"]["done"] == 0
 
 
+def test_gc_preserves_expand_op_cache_entries_referenced_by_output_table(tmp_path, monkeypatch, module):
+    """1->N output tables keep `__fg_key` so GC with FG_RETENTION=0 does not wipe live `cache:<op>` rows."""
+    m = module(
+        """
+        from collections.abc import Iterator
+        from dataclasses import dataclass
+
+        @dataclass
+        class Chunk:
+            val: int
+
+        def split_two(x: int) -> Iterator[Chunk]:
+            yield Chunk(val=x)
+            yield Chunk(val=x + 1)
+        """
+    )
+    p = tm_project(tmp_path, monkeypatch)
+    t = p.table("parents", [{"id": f"p{i}", "x": i} for i in range(10)])
+    op = fg.op(m.split_two, name="split_two")
+    out = p.table("children", op(t.x))
+    j1 = p.run(out).wait(60)
+    assert j1.status == "succeeded", j1._error
+    assert dataset(p, "split_two", "cache").count_rows() == 20
+    # Two GC passes with retention=0 must keep every live 1->N cache entry intact.
+    fg_cli(p, "gc", FG_RETENTION="0")
+    fg_cli(p, "gc", FG_RETENTION="0")
+    assert dataset(p, "split_two", "cache").count_rows() == 20
+    # Re-running with a new output table hits the preserved 1->N cache with 0 recomputes.
+    out2 = p.table("children2", op(t.x))
+    j2 = p.run(out2).wait(60)
+    assert j2.status == "succeeded", j2._error
+    assert progress(j2)["split_two"]["done"] == 0
+    assert progress(j2)["split_two"]["cached"] == 10
+
+
 # ── positions (5.53) ────────────────────────────────────────────────────────────
 
 
@@ -1350,3 +1385,30 @@ def test_postgres_catalog_keeps_every_row_of_5000_concurrent_appends(tmp_path, m
         assert peak[0] <= 4 * len(hosts) + 1, f"{peak[0]} connections (the sampler's own psql is one)"
     finally:
         c.close()
+
+
+def test_gc_during_running_column_op_does_not_compact_uncovered_fragments(tmp_path, monkeypatch, module):
+    """Hourly/manual GC must not compact newly appended uncovered fragments while a running
+    job's column op (OpFiles) has not covered them yet."""
+    m = gated(module, tmp_path)
+    monkeypatch.setenv("FG_RETENTION", "0")
+    p = tm_project(tmp_path, monkeypatch)
+    t = p.table("t", [{"id": "r0", "x": 0}])
+    t["y"] = fg.op(m.held)(t.x)
+    job = p.run(t, t.y)
+    try:
+        wait_for(lambda: (tmp_path / "started").exists(), what="the op under way")
+        # Append 15 new fragments after lease start (absent from static lease_fragments).
+        for i in range(1, 16):
+            t.append([{"id": f"r{i}", "x": i}])
+        before = fragment_ids(p, "t")
+        assert len(before) == 16, before
+        p.gc()
+        assert fragment_ids(p, "t") == before, "gc compacted uncovered fragments of a running column writer"
+        assert "gc" not in {k for k, *_ in version_rows(tm_catalog(p), "t")}
+        (tmp_path / "gate").touch()
+        assert job.wait(120).status == "succeeded", job._error
+    finally:
+        (tmp_path / "gate").touch()
+    assert rows(p, "SELECT count(*) AS n FROM t WHERE y = x + 1") == [{"n": 16}]
+

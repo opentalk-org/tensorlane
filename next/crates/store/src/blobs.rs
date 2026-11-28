@@ -34,8 +34,16 @@ use crate::tables::write::FragmentDeletes;
 use crate::{new_uuid, store_err};
 
 pub const SMALL_PACK: u64 = 32 << 20;
-/// Blobs ≤ this ride inline (§4.4).
+/// Blobs ≤ this ride inline over coordinator TCP (§4.4).
 pub const INLINE_BLOB: u64 = 256 << 10;
+/// Blobs ≤ this are packed together into `SMALL_PACK` objects on batched uploads rather than
+/// uploading one S3/R2 object per blob (keeps 200 KB–4 MB files at full line rate).
+pub const PACK_BLOB_MAX: u64 = 4 << 20;
+/// Concurrent stat / small I/O fan-out per batch.
+pub const PACK_CONCURRENCY: usize = 32;
+/// Maximum `SMALL_PACK` (32 MiB) buffers held in flight node-wide per `Blobs` instance
+/// (16 × 32 MiB = 512 MiB cap, preventing OOM when 1→N ops return tens of thousands of files).
+pub const MAX_CONCURRENT_PACKS: usize = 16;
 const HASH: &str = "hash";
 const PACK: &str = "pack";
 const OFFSET: &str = "offset";
@@ -85,6 +93,7 @@ pub struct Blobs {
     locate_queue: Mutex<LocateQueue>,
     read_queue: Mutex<ReadQueue>,
     read_slots: Arc<Semaphore>,
+    pack_slots: Arc<Semaphore>,
 }
 
 pub struct PackFile {
@@ -134,7 +143,16 @@ impl Blobs {
             locate_queue: Mutex::default(),
             read_queue: Mutex::default(),
             read_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_READS)),
+            pack_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_PACKS)),
         }
+    }
+
+    /// Acquires one node-wide pack upload slot (caps concurrent 32 MiB pack buffers in RAM).
+    pub async fn pack_permit(&self) -> tokio::sync::OwnedSemaphorePermit {
+        Arc::clone(&self.pack_slots)
+            .acquire_owned()
+            .await
+            .expect("pack semaphore open")
     }
 
     /// The `blobs.lance` version and unindexed fragments to probe.
@@ -177,10 +195,19 @@ impl Blobs {
             let at = offsets[i] as u64 - start as u64;
             entries.push((Key(k), at, offsets[i + 1] as u64 - offsets[i] as u64));
         }
+        self.put_pack_bytes(&entries, bytes).await
+    }
+
+    /// Uploads one pre-assembled pack buffer `(entries: (key, offset, len), bytes)`.
+    pub async fn put_pack_bytes(
+        &self,
+        entries: &[(Key, u64, u64)],
+        bytes: Bytes,
+    ) -> Result<(PackFile, RecordBatch)> {
         let name = new_uuid();
         let path = self.store.pack_path(&name);
         let written = put_object(&self.store, path.clone(), bytes).await?;
-        let batch = rows(path.as_ref(), &entries, now_ms())?;
+        let batch = rows(path.as_ref(), entries, now_ms())?;
         self.learn_written(&batch);
         let pack = PackFile {
             name,
@@ -271,14 +298,16 @@ impl Blobs {
         ))
     }
 
-    /// Puts a batch of files: small files (`<= INLINE_BLOB`) are deduplicated with one
-    /// `known` probe and packed together into pack objects up to `SMALL_PACK` via `put_pack`;
-    /// larger files stream through `put_file`. Returns keys in input order, written packs,
-    /// and the concatenated `blobs.lance` rows when any new blobs were written.
+    /// Puts a batch of files with bounded memory: stats all paths first (metadata only), partitions
+    /// files ≤ `PACK_BLOB_MAX` into `SMALL_PACK` (32 MiB) groups, and streams at most
+    /// `MAX_CONCURRENT_PACKS` groups concurrently (reading, hashing, deduplicating, uploading, and
+    /// freeing each 32 MiB buffer before moving on). Larger files stream through `put_file`.
     pub async fn put_files(
         &self,
         paths: &[&Path],
     ) -> Result<(Vec<Key>, Vec<PackFile>, Option<RecordBatch>)> {
+        use futures::stream::{self, StreamExt};
+
         if paths.is_empty() {
             return Ok((Vec::new(), Vec::new(), None));
         }
@@ -288,78 +317,121 @@ impl Blobs {
             let packs = if has_rows { vec![pack] } else { Vec::new() };
             return Ok((vec![k], packs, has_rows.then_some(batch)));
         }
-        let mut keys: Vec<Option<Key>> = vec![None; paths.len()];
-        let mut small: Vec<(Key, Bytes)> = Vec::new();
+
+        let owned: Vec<(usize, PathBuf)> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i, p.to_path_buf()))
+            .collect();
+        let mut sizes: Vec<(usize, PathBuf, u64)> = stream::iter(owned)
+            .map(|(i, p)| async move {
+                let size = tokio::fs::metadata(&p).await?.len();
+                Ok::<_, Error>((i, p, size))
+            })
+            .buffer_unordered(PACK_CONCURRENCY)
+            .try_collect()
+            .await?;
+        sizes.sort_unstable_by_key(|(i, _, _)| *i);
+
+        let mut small_groups: Vec<Vec<(usize, PathBuf)>> = Vec::new();
+        let mut cur_group: Vec<(usize, PathBuf)> = Vec::new();
+        let mut cur_bytes: u64 = 0;
         let mut large: Vec<usize> = Vec::new();
-        for (i, &p) in paths.iter().enumerate() {
-            let size = tokio::fs::metadata(p).await?.len();
-            if size <= INLINE_BLOB {
-                let bytes = Bytes::from(tokio::fs::read(p).await?);
-                let k = Key::of(&bytes);
-                keys[i] = Some(k);
-                small.push((k, bytes));
+        for (i, p, size) in sizes {
+            if size <= PACK_BLOB_MAX {
+                if !cur_group.is_empty() && cur_bytes + size > SMALL_PACK {
+                    small_groups.push(std::mem::take(&mut cur_group));
+                    cur_bytes = 0;
+                }
+                cur_group.push((i, p));
+                cur_bytes += size;
             } else {
                 large.push(i);
             }
         }
+        if !cur_group.is_empty() {
+            small_groups.push(cur_group);
+        }
+
+        let mut keys: Vec<Option<Key>> = vec![None; paths.len()];
         let mut packs: Vec<PackFile> = Vec::new();
         let mut batches: Vec<RecordBatch> = Vec::new();
-        if !small.is_empty() {
-            let mut unique: Vec<(Key, Bytes)> = Vec::new();
-            let mut seen: std::collections::HashSet<Key> = std::collections::HashSet::new();
-            for (k, b) in small {
-                if seen.insert(k) {
-                    unique.push((k, b));
+
+        if !small_groups.is_empty() {
+            let results: Vec<(Vec<(usize, Key)>, Option<(PackFile, RecordBatch)>)> =
+                stream::iter(small_groups)
+                    .map(|group| async move {
+                        let _permit = self.pack_permit().await;
+                        let read: Vec<(usize, Key, Vec<u8>)> = stream::iter(group)
+                            .map(|(i, p)| async move {
+                                let bytes = tokio::fs::read(&p).await?;
+                                let k = Key::of(&bytes);
+                                Ok::<_, Error>((i, k, bytes))
+                            })
+                            .buffer_unordered(16)
+                            .try_collect()
+                            .await?;
+
+                        let mut group_keys = Vec::with_capacity(read.len());
+                        let mut unique: Vec<(Key, Vec<u8>)> = Vec::with_capacity(read.len());
+                        let mut seen = HashSet::with_capacity(read.len());
+                        for (i, k, b) in read {
+                            group_keys.push((i, k));
+                            if seen.insert(k) {
+                                unique.push((k, b));
+                            }
+                        }
+                        let probe_keys: Vec<Key> = unique.iter().map(|(k, _)| *k).collect();
+                        let known = self.known(&probe_keys).await?;
+                        let mut entries: Vec<(Key, u64, u64)> = Vec::new();
+                        let mut pack_buf: Vec<u8> = Vec::new();
+                        for ((k, b), is_known) in unique.into_iter().zip(known) {
+                            let _ = self.cache(&k, &b).await;
+                            if is_known {
+                                continue;
+                            }
+                            let offset = pack_buf.len() as u64;
+                            let len = b.len() as u64;
+                            pack_buf.extend_from_slice(&b);
+                            entries.push((k, offset, len));
+                        }
+                        let uploaded = if entries.is_empty() {
+                            None
+                        } else {
+                            Some(self.put_pack_bytes(&entries, Bytes::from(pack_buf)).await?)
+                        };
+                        Ok::<_, Error>((group_keys, uploaded))
+                    })
+                    .buffer_unordered(MAX_CONCURRENT_PACKS)
+                    .try_collect()
+                    .await?;
+
+            for (group_keys, uploaded) in results {
+                for (i, k) in group_keys {
+                    keys[i] = Some(k);
                 }
-            }
-            let probe_keys: Vec<Key> = unique.iter().map(|(k, _)| *k).collect();
-            let known = self.known(&probe_keys).await?;
-            let mut pack_keys: Vec<Key> = Vec::new();
-            let mut pack_vals: Vec<Bytes> = Vec::new();
-            let mut held = 0u64;
-            for ((k, b), is_known) in unique.into_iter().zip(known) {
-                if is_known {
-                    continue;
-                }
-                let len = b.len() as u64;
-                if !pack_keys.is_empty() && held + len > SMALL_PACK {
-                    let hashes = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
-                        pack_keys.iter().map(|k| Some(k.0)),
-                        32,
-                    )
-                    .map_err(Error::storage)?;
-                    let vals =
-                        LargeBinaryArray::from_iter_values(pack_vals.iter().map(|b| b.as_ref()));
-                    let (pf, batch) = self.put_pack(&hashes, &vals).await?;
+                if let Some((pf, batch)) = uploaded {
                     packs.push(pf);
                     batches.push(batch);
-                    pack_keys.clear();
-                    pack_vals.clear();
-                    held = 0;
                 }
-                pack_keys.push(k);
-                pack_vals.push(b);
-                held += len;
-            }
-            if !pack_keys.is_empty() {
-                let hashes = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
-                    pack_keys.iter().map(|k| Some(k.0)),
-                    32,
-                )
-                .map_err(Error::storage)?;
-                let vals =
-                    LargeBinaryArray::from_iter_values(pack_vals.iter().map(|b| b.as_ref()));
-                let (pf, batch) = self.put_pack(&hashes, &vals).await?;
-                packs.push(pf);
-                batches.push(batch);
             }
         }
-        for i in large {
-            let (k, pf, batch) = self.put_file(paths[i]).await?;
-            keys[i] = Some(k);
-            if batch.num_rows() > 0 {
-                packs.push(pf);
-                batches.push(batch);
+        if !large.is_empty() {
+            let uploaded: Vec<(usize, Key, PackFile, RecordBatch)> = stream::iter(large)
+                .map(|i| async move {
+                    let _permit = self.pack_permit().await;
+                    let (k, pf, batch) = self.put_file(paths[i]).await?;
+                    Ok::<_, Error>((i, k, pf, batch))
+                })
+                .buffer_unordered(MAX_CONCURRENT_PACKS)
+                .try_collect()
+                .await?;
+            for (i, k, pf, batch) in uploaded {
+                keys[i] = Some(k);
+                if batch.num_rows() > 0 {
+                    packs.push(pf);
+                    batches.push(batch);
+                }
             }
         }
         let keys = keys.into_iter().map(|k| k.expect("filled")).collect();
@@ -586,7 +658,7 @@ impl Blobs {
     pub async fn path(&self, hash: &Key) -> Result<PathBuf> {
         let p = self.blob_dir().join(hash.to_hex());
         if tokio::fs::try_exists(&p).await? {
-            let _ = crate::disk::touch(&p);
+            self.store.cache.touch_file(&p);
             Ok(p)
         } else {
             Err(Error::NotFound(format!("blob {hash} in the disk cache")))
@@ -598,7 +670,7 @@ impl Blobs {
         let dir = self.blob_dir();
         let p = dir.join(hash.to_hex());
         if tokio::fs::try_exists(&p).await? {
-            let _ = crate::disk::touch(&p);
+            self.store.cache.touch_file(&p);
             return Ok(p);
         }
         let reserved = self.store.cache.reserve(bytes.len() as u64).await?;
@@ -606,7 +678,7 @@ impl Blobs {
         let tmp = dir.join(format!(".{}.{}", hash.to_hex(), new_uuid()));
         tokio::fs::write(&tmp, bytes).await?;
         tokio::fs::rename(&tmp, &p).await?;
-        reserved.keep();
+        reserved.keep_at(p.clone());
         Ok(p)
     }
 
@@ -615,7 +687,7 @@ impl Blobs {
         let dir = self.blob_dir();
         let p = dir.join(hash.to_hex());
         if tokio::fs::try_exists(&p).await? {
-            let _ = crate::disk::touch(&p);
+            self.store.cache.touch_file(&p);
             return Ok(p);
         }
         let size = tokio::fs::metadata(src).await?.len();
@@ -632,7 +704,7 @@ impl Blobs {
             }
             return Err(e.into());
         }
-        reserved.keep();
+        reserved.keep_at(p.clone());
         Ok(p)
     }
 
@@ -664,6 +736,7 @@ impl Blobs {
             }
             match std::fs::remove_file(&path) {
                 Ok(()) => {
+                    self.store.cache.forget_file(&path);
                     freed += meta.len();
                     let mut unpacked = path.as_os_str().to_owned();
                     unpacked.push(".d");
@@ -756,7 +829,7 @@ impl Blobs {
                 continue;
             };
             if tokio::fs::rename(&tmp, &dest).await.is_ok() {
-                reserved.keep();
+                reserved.keep_at(dest.clone());
                 return Some(dest);
             }
             let _ = tokio::fs::remove_file(&tmp).await;
@@ -1346,20 +1419,33 @@ async fn flush(
     Ok(Some(batch))
 }
 
-/// Scans only the blob-bearing columns of `ds` and pushes every referenced blob hash into `out`.
-/// Tables without blob columns cost zero scans.
-pub(crate) async fn blobs_of_dataset(ds: &Dataset, out: &mut KeySet) -> Result<()> {
-    let schema = Schema::from(ds.schema());
-    let cols: Vec<String> = schema
+/// Columns of `schema` that hold blob references (directly or nested inside Struct/List).
+pub(crate) fn blob_columns(schema: &Schema) -> Vec<String> {
+    schema
         .fields()
         .iter()
         .filter(|f| !crate::tables::columns::is_internal(f.name()) && crate::refs::has_blob_fields(f))
         .map(|f| f.name().clone())
-        .collect();
+        .collect()
+}
+
+/// Scans only the blob-bearing columns of `fragments` in `ds` and pushes every referenced blob
+/// hash into `out`. Tables without blob columns or with no fragments cost zero scans.
+pub(crate) async fn blobs_of_fragments(
+    ds: &Dataset,
+    fragments: Vec<lance_table::format::Fragment>,
+    out: &mut KeySet,
+) -> Result<()> {
+    if fragments.is_empty() {
+        return Ok(());
+    }
+    let schema = Schema::from(ds.schema());
+    let cols = blob_columns(&schema);
     if cols.is_empty() {
         return Ok(());
     }
     let mut scan = ds.scan();
+    scan.with_fragments(fragments);
     scan.project(&cols).map_err(lance_err)?;
     let mut stream = scan.try_into_stream().await.map_err(lance_err)?;
     let mut batch_keys = Vec::new();
@@ -1371,6 +1457,12 @@ pub(crate) async fn blobs_of_dataset(ds: &Dataset, out: &mut KeySet) -> Result<(
         }
     }
     Ok(())
+}
+
+/// Scans only the blob-bearing columns of `ds` and pushes every referenced blob hash into `out`.
+/// Tables without blob columns cost zero scans.
+pub(crate) async fn blobs_of_dataset(ds: &Dataset, out: &mut KeySet) -> Result<()> {
+    blobs_of_fragments(ds, ds.fragments().as_ref().clone(), out).await
 }
 
 fn empty_pack() -> PackFile {

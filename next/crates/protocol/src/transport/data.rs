@@ -328,6 +328,7 @@ impl PipeSend for Upload {
             let frame = Frame::with_body(message, body.finish().into_batch());
             if req.end {
                 let res = async {
+                    let mut drops = self.peer.socket_drops();
                     let mut replies = self.peer.request_on(frame, Lane::Bulk).await?;
                     tokio::select! {
                         biased;
@@ -345,6 +346,9 @@ impl PipeSend for Upload {
                         _ = self.peer.wait_closed() => {
                             Err(Error::transient(None, "peer closed during upload"))
                         }
+                        _ = drops.changed() => {
+                            Err(Error::transient(None, "peer socket dropped during upload"))
+                        }
                     }
                 }
                 .await;
@@ -354,35 +358,64 @@ impl PipeSend for Upload {
                 return res;
             }
             let (mut seq_rx, _guard) = self.peer.watch_seq(seq);
-            if let Err(e) = self.peer.send(frame, Lane::Bulk, Some(env)).await {
-                self.note_failure(&e);
-                return Err(e);
-            }
-            tokio::select! {
-                biased;
-                r = acked.wait_for(|k| *k >= key) => {
-                    r.map_err(|_| Error::transient(None, "peer closed during upload"))?;
-                    Ok(())
-                }
-                msg = seq_rx.recv() => {
-                    if let Some(f) = msg {
-                        if let Some(e) = f.message.as_error() {
-                            self.note_failure(&e);
-                            return Err(e);
+            let body_batch = frame.body;
+            let message = frame.message;
+            loop {
+                let mut drops = self.peer.socket_drops();
+                let f = Frame {
+                    message: message.clone(),
+                    body: body_batch.clone(),
+                };
+                if let Err(e) = self.peer.send(f, Lane::Bulk, Some(env)).await {
+                    if e.is_transient() && !self.peer.is_closed() {
+                        tokio::select! {
+                            biased;
+                            r = acked.wait_for(|k| *k >= key) => {
+                                r.map_err(|_| Error::transient(None, "peer closed during upload"))?;
+                                return Ok(());
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
                         }
+                    }
+                    self.note_failure(&e);
+                    return Err(e);
+                }
+                tokio::select! {
+                    biased;
+                    r = acked.wait_for(|k| *k >= key) => {
+                        r.map_err(|_| Error::transient(None, "peer closed during upload"))?;
                         return Ok(());
                     }
-                    Err(Error::transient(None, "peer closed during upload"))
-                }
-                res = failed_rx.wait_for(|f| f.is_some()) => {
-                    let msg = res
-                        .ok()
-                        .and_then(|r| r.clone())
-                        .unwrap_or_else(|| "upload failed".into());
-                    Err(Error::transient(None, msg))
-                }
-                _ = self.peer.wait_closed() => {
-                    Err(Error::transient(None, "peer closed during upload"))
+                    msg = seq_rx.recv() => {
+                        if let Some(f) = msg {
+                            if let Some(e) = f.message.as_error() {
+                                self.note_failure(&e);
+                                return Err(e);
+                            }
+                            return Ok(());
+                        }
+                        return Err(Error::transient(None, "peer closed during upload"));
+                    }
+                    res = failed_rx.wait_for(|f| f.is_some()) => {
+                        let msg = res
+                            .ok()
+                            .and_then(|r| r.clone())
+                            .unwrap_or_else(|| "upload failed".into());
+                        return Err(Error::transient(None, msg));
+                    }
+                    _ = self.peer.wait_closed() => {
+                        return Err(Error::transient(None, "peer closed during upload"));
+                    }
+                    r = drops.changed() => {
+                        if r.is_err() {
+                            return Err(Error::transient(None, "peer closed during upload"));
+                        }
+                        tracing::warn!(
+                            pipe = self.pipe,
+                            key,
+                            "peer socket dropped while upload chunk in flight; resending"
+                        );
+                    }
                 }
             }
         })

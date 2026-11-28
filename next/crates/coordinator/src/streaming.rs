@@ -18,7 +18,8 @@ use fg_protocol::{
 use fg_store::catalog::records::CallRow;
 use fg_store::tables::Head;
 use fg_store::tables::read::{
-    Changes, Order, by_ids, changed_ids, existing_rows, last_yield_of_type, pos_bounds, scan,
+    Changes, Order, by_ids_batches, changed_ids, existing_rows, last_yield_of_type, pos_bounds,
+    scan,
 };
 use futures::TryStreamExt;
 use lance::Dataset;
@@ -845,11 +846,12 @@ impl ProjectHost {
 
                     if !deleted.is_empty() {
                         let del_arr = StringArray::from(deleted.clone());
-                        let batch = by_ids(&old_ds, &del_arr, &cols).await?;
-                        if let Some((ids, _, buckets)) = batch_id_pos_bucket(&batch, by_col) {
-                            for (id_s, b) in ids.into_iter().zip(buckets) {
-                                affected.insert(b);
-                                bad_by_bucket.entry(b).or_default().insert(id_s);
+                        for (batch, _) in by_ids_batches(&old_ds, &del_arr, &cols).await? {
+                            if let Some((ids, _, buckets)) = batch_id_pos_bucket(&batch, by_col) {
+                                for (id_s, b) in ids.into_iter().zip(buckets) {
+                                    affected.insert(b);
+                                    bad_by_bucket.entry(b).or_default().insert(id_s);
+                                }
                             }
                         }
                     }
@@ -859,26 +861,33 @@ impl ProjectHost {
                         if !in_old.is_empty() {
                             let old_ids: Vec<String> = in_old.keys().cloned().collect();
                             let old_arr = StringArray::from(old_ids);
-                            let batch = by_ids(&old_ds, &old_arr, &cols).await?;
-                            if let Some((ids, _, buckets)) = batch_id_pos_bucket(&batch, by_col) {
-                                for (id_s, b) in ids.into_iter().zip(buckets) {
-                                    affected.insert(b);
-                                    bad_by_bucket.entry(b).or_default().insert(id_s);
+                            for (batch, _) in by_ids_batches(&old_ds, &old_arr, &cols).await? {
+                                if let Some((ids, _, buckets)) = batch_id_pos_bucket(&batch, by_col)
+                                {
+                                    for (id_s, b) in ids.into_iter().zip(buckets) {
+                                        affected.insert(b);
+                                        bad_by_bucket.entry(b).or_default().insert(id_s);
+                                    }
                                 }
                             }
                         }
                         let chg_arr = StringArray::from(changed.clone());
-                        let batch = by_ids(&now_head.dataset, &chg_arr, &cols).await?;
-                        if let Some((ids, poss, buckets)) = batch_id_pos_bucket(&batch, by_col) {
-                            for ((id_s, pos), b) in ids.into_iter().zip(poss).zip(buckets) {
-                                affected.insert(b);
-                                if in_old.contains_key(&id_s) {
-                                    bad_by_bucket.entry(b).or_default().insert(id_s);
-                                } else {
-                                    grew_buckets.insert(b);
-                                    let entry = min_ins_by_bucket.entry(b).or_insert_with(|| pos.clone());
-                                    if pos < *entry {
-                                        *entry = pos;
+                        for (batch, _) in by_ids_batches(&now_head.dataset, &chg_arr, &cols).await?
+                        {
+                            if let Some((ids, poss, buckets)) = batch_id_pos_bucket(&batch, by_col)
+                            {
+                                for ((id_s, pos), b) in ids.into_iter().zip(poss).zip(buckets) {
+                                    affected.insert(b);
+                                    if in_old.contains_key(&id_s) {
+                                        bad_by_bucket.entry(b).or_default().insert(id_s);
+                                    } else {
+                                        grew_buckets.insert(b);
+                                        let entry = min_ins_by_bucket
+                                            .entry(b)
+                                            .or_insert_with(|| pos.clone());
+                                        if pos < *entry {
+                                            *entry = pos;
+                                        }
                                     }
                                 }
                             }

@@ -1063,7 +1063,11 @@ impl NodeRuntime {
         mut of_tasks: Tasks,
     ) -> Result<LeaseEnd> {
         let ctx = &run.ctx;
-        let (mut stop, mut fenced) = (run.stop.subscribe(), ctx.publisher.fenced());
+        let (mut stop, mut fenced, mut pub_failed) = (
+            run.stop.subscribe(),
+            ctx.publisher.fenced(),
+            ctx.publisher.failed(),
+        );
         let (mut first, mut moved) = (None::<(String, Error)>, false);
         let mut drain_deadline: Option<tokio::time::Instant> = None;
         let classify = |r: Option<
@@ -1126,6 +1130,15 @@ impl NodeRuntime {
                     moved = true;
                     tasks.abort_all();
                     of_tasks.abort_all();
+                }
+                r = pub_failed.wait_for(|e| e.is_some()), if !moved && first.is_none() => {
+                    if let Ok(v) = r
+                        && let Some(we) = v.clone()
+                    {
+                        first = Some((String::new(), we.to_error()));
+                        tasks.abort_all();
+                        of_tasks.abort_all();
+                    }
                 }
             }
         }

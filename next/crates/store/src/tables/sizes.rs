@@ -11,7 +11,6 @@ use arrow::datatypes::UInt64Type;
 use fg_core::{Error, Key, Result};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance::Dataset;
-use lance::dataset::ProjectionRequest;
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -349,11 +348,9 @@ impl Tables {
                         .collect()
                 };
                 let names: Vec<String> = columns.unwrap_or_else(all);
-                let batch = ds
-                    .take(&at, ProjectionRequest::from_columns(&names, ds.schema()))
-                    .await
-                    .map_err(lance_err)?;
-                (Some(rows), vec![batch])
+                let proj = ds.schema().project(&names).map_err(lance_err)?;
+                let batches = crate::tables::read::take_batches(&ds, &at, &proj).await?;
+                (Some(rows), batches)
             }
         };
         let mut w = arrow::json::ArrayWriter::new(Vec::new());
@@ -411,21 +408,19 @@ impl Tables {
         let rows = live_rows(ds.manifest());
         let n = rows.min(BLOB_SAMPLE as u64);
         let at: Vec<u64> = (0..n).map(|i| i * rows / n.max(1)).collect();
-        let batch = ds
-            .take(&at, ProjectionRequest::from_columns(&names, ds.schema()))
-            .await
-            .map_err(lance_err)?;
-        let per_column: Vec<(String, Vec<Key>)> = batch
-            .schema()
-            .fields()
+        let proj = ds.schema().project(&names).map_err(lance_err)?;
+        let batches = crate::tables::read::take_batches(ds, &at, &proj).await?;
+        let mut per_column: Vec<(String, Vec<Key>)> = names
             .iter()
-            .enumerate()
-            .map(|(i, f)| {
-                let mut keys = Vec::new();
-                crate::refs::blob_hashes(batch.column(i), f, &mut keys);
-                (f.name().clone(), keys)
-            })
+            .map(|name| ((*name).to_string(), Vec::new()))
             .collect();
+        for batch in &batches {
+            for (i, f) in batch.schema().fields().iter().enumerate() {
+                if let Some((_, keys)) = per_column.get_mut(i) {
+                    crate::refs::blob_hashes(batch.column(i), f, keys);
+                }
+            }
+        }
         let mut all: Vec<Key> = per_column
             .iter()
             .flat_map(|(_, k)| k.iter().copied())
@@ -476,24 +471,23 @@ impl Tables {
         if addrs.is_empty() {
             return Ok(out);
         }
-        let batch = blobs
-            .take_rows(
-                &addrs,
-                ProjectionRequest::from_columns(["hash", "len"], blobs.schema()),
-            )
-            .await
-            .map_err(lance_err)?;
-        let hash = batch
-            .column(0)
-            .as_fixed_size_binary_opt()
-            .ok_or_else(|| Error::Storage("blobs.lance: hash is not FixedSizeBinary(32)".into()))?;
-        let len = batch
-            .column(1)
-            .as_primitive_opt::<UInt64Type>()
-            .ok_or_else(|| Error::Storage("blobs.lance: len is not UInt64".into()))?;
-        for i in 0..batch.num_rows() {
-            if let Ok(h) = <[u8; 32]>::try_from(hash.value(i)) {
-                out.entry(h).or_insert(len.value(i));
+        let proj = blobs.schema().project(&["hash", "len"]).map_err(lance_err)?;
+        let batches = crate::tables::read::take_rows_batches(&blobs, &addrs, &proj).await?;
+        for batch in batches {
+            let hash = batch
+                .column(0)
+                .as_fixed_size_binary_opt()
+                .ok_or_else(|| {
+                    Error::Storage("blobs.lance: hash is not FixedSizeBinary(32)".into())
+                })?;
+            let len = batch
+                .column(1)
+                .as_primitive_opt::<UInt64Type>()
+                .ok_or_else(|| Error::Storage("blobs.lance: len is not UInt64".into()))?;
+            for i in 0..batch.num_rows() {
+                if let Ok(h) = <[u8; 32]>::try_from(hash.value(i)) {
+                    out.entry(h).or_insert(len.value(i));
+                }
             }
         }
         Ok(out)
