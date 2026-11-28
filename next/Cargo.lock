@@ -2500,9 +2500,9 @@ dependencies = [
  "fg-node",
  "fg-protocol",
  "fg-store",
- "fg-ui",
  "futures",
  "mimalloc",
+ "parking_lot",
  "serde_json",
  "tokio",
 ]
@@ -2743,21 +2743,6 @@ dependencies = [
  "url",
  "xxhash-rust",
  "zstd 0.13.3",
-]
-
-[[package]]
-name = "fg-ui"
-version = "0.4.22"
-dependencies = [
- "arrow",
- "fg-coordinator",
- "fg-core",
- "fg-protocol",
- "fg-store",
- "futures",
- "parking_lot",
- "serde_json",
- "tokio",
 ]
 
 [[package]]

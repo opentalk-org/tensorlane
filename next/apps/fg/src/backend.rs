@@ -1,53 +1,26 @@
-//! `fg ui`: the graph `fg graph` prints, as a page with live counters per op (docs/features/ui.md).
+//! Local and cluster query backends for `fg sql` and `fg graph`.
 
-mod http;
-
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use fg_core::{Error, Key, Result};
+use fg_core::{Error, Result};
 use fg_protocol::transport::{Address, DataConn, Peer};
-use fg_protocol::{Body, BodyIdx, CacheHead, Frame, InputHead, Message, Params, VersionRef};
+use fg_protocol::{Body, BodyIdx, Frame, InputHead, Message, Params, VersionRef};
 use fg_store::auth::registry::Access;
-use fg_store::blobs::BlobRange;
 use fg_store::sql::refs;
 use fg_store::system::{Definitions, Fleet};
 use fg_store::{Catalog, CatalogView, SqlContext, SqlEngine, Tables};
 use futures::TryStreamExt;
 use futures::future::BoxFuture;
-use parking_lot::RwLock;
 use serde_json::{Value, json};
 
-pub use http::{Reach, serve, token};
-
-pub(crate) const SAMPLE_ROWS: usize = 3;
-
-pub trait Backend: Send + Sync {
+pub(crate) trait Backend: Send + Sync {
     fn graph<'a>(&'a self, job: Option<&'a str>, rows: usize) -> BoxFuture<'a, Result<Value>>;
     fn progress(&self, job: String) -> BoxFuture<'_, Result<Value>>;
-    fn sql(&self, query: String, params: Value) -> BoxFuture<'_, Result<Vec<RecordBatch>>>;
-    fn sizes(&self, tables: Vec<String>) -> BoxFuture<'_, Result<Value>>;
-    fn storage(&self) -> BoxFuture<'_, Result<Value>>;
-    fn sample(&self, table: String, columns: Option<Vec<String>>) -> BoxFuture<'_, Result<Value>>;
-    fn blob(&self, hash: String) -> BoxFuture<'_, Result<Vec<u8>>>;
+    fn sql(&self, query: String) -> BoxFuture<'_, Result<Vec<RecordBatch>>>;
 }
 
-fn params(v: Value) -> Result<Params> {
-    match v {
-        Value::Null => Ok(Params::Positional(vec![])),
-        Value::Array(a) => Ok(Params::Positional(a)),
-        Value::Object(o) => Ok(Params::Named(o.into_iter().collect())),
-        _ => Err(Error::Sql("params must be a list or a dict".into())),
-    }
-}
-
-fn blob_key(hash: &str) -> Result<Key> {
-    Key::from_hex(hash).ok_or_else(|| Error::NotFound(format!("not a blob hash: {hash}")))
-}
-
-/// Decodes a coordinator catalog-only `sql` reply body (one Arrow IPC stream per body row).
 fn decode_body_batches(batch: Option<RecordBatch>) -> Result<Vec<RecordBatch>> {
     let Some(batch) = batch else {
         return Ok(Vec::new());
@@ -68,58 +41,43 @@ fn decode_body_batches(batch: Option<RecordBatch>) -> Result<Vec<RecordBatch>> {
     Ok(out)
 }
 
-pub struct Local {
+pub(crate) struct Local {
     catalog: Arc<Catalog>,
     project: String,
-    tables: Arc<Tables>,
     sql: Arc<SqlEngine>,
-    local_catalog: Option<Arc<LocalCatalog>>,
+    local_catalog: Arc<LocalCatalog>,
 }
 
 impl Local {
-    pub fn new(
-        catalog: Arc<Catalog>,
-        project: String,
-        tables: Arc<Tables>,
-        sql: Arc<SqlEngine>,
-    ) -> Local {
-        Local {
-            catalog,
-            project,
-            tables,
-            sql,
-            local_catalog: None,
-        }
-    }
-
-    pub async fn open(
+    pub(crate) async fn open(
         catalog: Arc<Catalog>,
         project: String,
         tables: Arc<Tables>,
     ) -> Result<Local> {
-        let (local_catalog, sql) =
-            LocalCatalog::new(catalog.clone(), tables.clone(), &project).await?;
+        let defs = LocalCatalog::load_definitions(&catalog, &project).await?;
+        let local_catalog = Arc::new(LocalCatalog {
+            catalog: catalog.clone(),
+            tables: tables.clone(),
+            project: project.clone(),
+            definitions: RwLock::new(defs),
+        });
+        let sql = Arc::new(
+            SqlEngine::new(tables, local_catalog.clone(), &project)
+                .with_system(catalog.clone(), local_catalog.clone()),
+        );
         Ok(Local {
             catalog,
             project,
-            tables,
-            sql: Arc::new(sql),
-            local_catalog: Some(local_catalog),
+            sql,
+            local_catalog,
         })
-    }
-
-    async fn refresh(&self) -> Result<()> {
-        if let Some(cat) = &self.local_catalog {
-            cat.refresh().await?;
-        }
-        Ok(())
     }
 }
 
 impl Backend for Local {
     fn graph<'a>(&'a self, job: Option<&'a str>, rows: usize) -> BoxFuture<'a, Result<Value>> {
         Box::pin(async move {
-            self.refresh().await?;
+            self.local_catalog.refresh().await?;
             fg_coordinator::graph(&self.catalog, &self.project, &self.sql, job, rows).await
         })
     }
@@ -140,91 +98,26 @@ impl Backend for Local {
         })
     }
 
-    fn sql(&self, query: String, p: Value) -> BoxFuture<'_, Result<Vec<RecordBatch>>> {
+    fn sql(&self, query: String) -> BoxFuture<'_, Result<Vec<RecordBatch>>> {
         Box::pin(async move {
-            self.refresh().await?;
+            self.local_catalog.refresh().await?;
             self.sql
-                .sql_with(&query, &params(p)?, &SqlContext::local())
+                .sql_with(&query, &Params::Positional(vec![]), &SqlContext::local())
                 .await?
                 .try_collect()
                 .await
                 .map_err(Error::storage)
         })
     }
-
-    fn sizes(&self, tables: Vec<String>) -> BoxFuture<'_, Result<Value>> {
-        Box::pin(async move { self.tables.sizes(&tables).await })
-    }
-
-    fn storage(&self) -> BoxFuture<'_, Result<Value>> {
-        Box::pin(async move { self.tables.storage().await })
-    }
-
-    fn sample(&self, table: String, columns: Option<Vec<String>>) -> BoxFuture<'_, Result<Value>> {
-        Box::pin(async move { self.tables.sample(&table, columns).await })
-    }
-
-    fn blob(&self, hash: String) -> BoxFuture<'_, Result<Vec<u8>>> {
-        Box::pin(async move {
-            let key = blob_key(&hash)?;
-            let blobs = Arc::new(fg_store::Blobs::new(self.tables.store().clone(), None));
-            if let Ok(path) = blobs.path(&key).await {
-                return Ok(tokio::fs::read(path).await?);
-            }
-            for refresh in [false, true] {
-                if refresh {
-                    self.tables.forget_head("blobs.lance");
-                }
-                let Ok(bh) = self.tables.head("blobs.lance").await else {
-                    break;
-                };
-                let unindexed: Vec<u64> = bh
-                    .dataset
-                    .manifest()
-                    .fragments
-                    .iter()
-                    .map(|f| f.id)
-                    .collect();
-                let ch = CacheHead {
-                    version: bh.version,
-                    manifest_size: bh.manifest.len() as u64,
-                    unindexed,
-                    tail: Vec::new(),
-                    manifest: None,
-                };
-                blobs.set_head(&ch, &Body::empty())?;
-                if let Some(loc) = blobs.locate(&[key]).await?.pop().flatten() {
-                    let bytes = blobs
-                        .fetch(&[])
-                        .call(BlobRange {
-                            hash: key,
-                            loc: Some(loc.clone()),
-                            offset: 0,
-                            len: loc.len,
-                        })
-                        .await?;
-                    return Ok(bytes.to_vec());
-                }
-            }
-            Err(Error::NotFound(format!("blob {hash}")))
-        })
-    }
 }
 
-pub struct Cluster {
+pub(crate) struct Cluster {
     coord: Arc<Peer>,
     data: DataConn,
-    cache: PathBuf,
 }
 
 impl Cluster {
-    pub fn new(
-        coord: Arc<Peer>,
-        address: Address,
-        ca: String,
-        project: String,
-        cache: PathBuf,
-    ) -> Cluster {
+    pub(crate) fn new(coord: Arc<Peer>, address: Address, ca: String, project: String) -> Cluster {
         Cluster {
             data: DataConn::new(
                 Arc::new(parking_lot::Mutex::new(coord.clone())),
@@ -233,7 +126,6 @@ impl Cluster {
                 project,
             ),
             coord,
-            cache,
         }
     }
 
@@ -245,10 +137,6 @@ impl Cluster {
             });
         }
         self.data.get().await
-    }
-
-    async fn data_call(&self, method: &str, args: Value) -> Result<Value> {
-        self.data_peer().await?.call(method, &args).await
     }
 }
 
@@ -265,9 +153,9 @@ impl Backend for Cluster {
         Box::pin(async move { self.coord.call("progress", &json!({"job": job})).await })
     }
 
-    fn sql(&self, query: String, p: Value) -> BoxFuture<'_, Result<Vec<RecordBatch>>> {
+    fn sql(&self, query: String) -> BoxFuture<'_, Result<Vec<RecordBatch>>> {
         Box::pin(async move {
-            let sql_params = params(p)?;
+            let sql_params = Params::Positional(vec![]);
             if fg_store::sql::catalog_only(&fg_store::sql::parse(&query)?) {
                 let args = json!({"query": query, "sql_params": sql_params, "recipes": []});
                 let frame = self.coord.call_frame("sql", &args, None).await?;
@@ -292,30 +180,6 @@ impl Backend for Cluster {
             }
         })
     }
-
-    fn sizes(&self, tables: Vec<String>) -> BoxFuture<'_, Result<Value>> {
-        Box::pin(self.data_call("sizes", json!({"tables": tables})))
-    }
-
-    fn storage(&self) -> BoxFuture<'_, Result<Value>> {
-        Box::pin(self.data_call("storage", json!({})))
-    }
-
-    fn sample(&self, table: String, columns: Option<Vec<String>>) -> BoxFuture<'_, Result<Value>> {
-        Box::pin(self.data_call("sample", json!({"table": table, "columns": columns})))
-    }
-
-    fn blob(&self, hash: String) -> BoxFuture<'_, Result<Vec<u8>>> {
-        Box::pin(async move {
-            let path = fg_protocol::transport::fetch_to(
-                self.data_peer().await?,
-                &blob_key(&hash)?,
-                &self.cache,
-            )
-            .await?;
-            Ok(tokio::fs::read(path).await?)
-        })
-    }
 }
 
 fn edges_schema() -> SchemaRef {
@@ -337,12 +201,11 @@ fn edges_schema() -> SchemaRef {
     ]))
 }
 
-pub struct LocalCatalog {
+struct LocalCatalog {
     catalog: Arc<Catalog>,
     tables: Arc<Tables>,
     project: String,
     definitions: RwLock<Arc<Definitions>>,
-    refresh_on_read: bool,
 }
 
 impl LocalCatalog {
@@ -354,43 +217,10 @@ impl LocalCatalog {
         }))
     }
 
-    pub async fn refresh(&self) -> Result<()> {
+    async fn refresh(&self) -> Result<()> {
         let defs = Self::load_definitions(&self.catalog, &self.project).await?;
-        *self.definitions.write() = defs;
+        *self.definitions.write().expect("lock") = defs;
         Ok(())
-    }
-
-    pub async fn new(
-        catalog: Arc<Catalog>,
-        tables: Arc<Tables>,
-        project: &str,
-    ) -> Result<(Arc<LocalCatalog>, SqlEngine)> {
-        let defs = Self::load_definitions(&catalog, project).await?;
-        let me = Arc::new(LocalCatalog {
-            catalog: catalog.clone(),
-            tables: tables.clone(),
-            project: project.into(),
-            definitions: RwLock::new(defs),
-            refresh_on_read: false,
-        });
-        let engine = SqlEngine::new(tables, me.clone(), project).with_system(catalog, me.clone());
-        Ok((me, engine))
-    }
-
-    pub async fn engine(
-        catalog: Arc<Catalog>,
-        tables: Arc<Tables>,
-        project: &str,
-    ) -> Result<SqlEngine> {
-        let defs = Self::load_definitions(&catalog, project).await?;
-        let me = Arc::new(LocalCatalog {
-            catalog: catalog.clone(),
-            tables: tables.clone(),
-            project: project.into(),
-            definitions: RwLock::new(defs),
-            refresh_on_read: true,
-        });
-        Ok(SqlEngine::new(tables, me.clone(), project).with_system(catalog, me))
     }
 }
 
@@ -474,16 +304,6 @@ impl Fleet for LocalCatalog {
         fg_store::system::nodes_batch(&[])
     }
     fn definitions(&self, _: &Access, _: &str) -> Arc<Definitions> {
-        if self.refresh_on_read
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-            && let Ok(defs) = tokio::task::block_in_place(|| {
-                handle.block_on(Self::load_definitions(&self.catalog, &self.project))
-            })
-        {
-            *self.definitions.write() = defs.clone();
-            return defs;
-        }
-        self.definitions.read().clone()
+        self.definitions.read().expect("lock").clone()
     }
 }

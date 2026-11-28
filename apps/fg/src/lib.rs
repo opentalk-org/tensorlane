@@ -119,24 +119,6 @@ enum Command {
         #[arg(long)]
         timeout: Option<f64>,
     },
-    /// Serve the graph `fg graph` prints as a page, with live counters, estimated rows/s
-    /// and cache hits per op, and what the store holds. It prints the page's URL with a
-    /// token every request needs. The store, cluster and project default as for
-    /// `fg graph`.
-    Ui {
-        #[arg(long, conflicts_with = "cluster")]
-        store: Option<String>,
-        #[arg(long)]
-        cluster: Option<String>,
-        #[arg(long)]
-        project: Option<String>,
-        #[arg(long, default_value_t = 7766)]
-        port: u16,
-        /// The address to listen on; another than 127.0.0.1 (`0.0.0.0` for every interface)
-        /// serves other machines, over plain HTTP, the token guarding every request.
-        #[arg(long, default_value = "127.0.0.1")]
-        listen: std::net::IpAddr,
-    },
     /// Credentials (shared clusters).
     Token {
         #[command(subcommand)]
@@ -464,58 +446,6 @@ async fn wait(
     }
 }
 
-/// `fg ui`: the page for a local store, or for the cluster's coordinator.
-async fn ui(
-    store: Option<String>,
-    cluster: Option<String>,
-    project: Option<String>,
-    port: u16,
-    listen: std::net::IpAddr,
-) -> Result<()> {
-    let backend: Arc<dyn fg_ui::Backend> = match cluster_of(&store, cluster) {
-        None => {
-            let (tables, catalog) = local_project(project, store).await?;
-            let tables = Arc::new(tables);
-            let engine = SqlEngine::new(
-                tables.clone(),
-                catalog.clone(),
-                fg_core::Budget::of_machine(),
-            );
-            Arc::new(fg_ui::Local::new(catalog, tables, Arc::new(engine)))
-        }
-        Some(address) => {
-            let name = project_name(project)?;
-            let coord = cluster_client(&address, Some(name.clone())).await?;
-            let addr = fg_protocol::transport::Address::parse(&address)?;
-            Arc::new(fg_ui::Cluster::new(coord, addr, cluster_ca()?, name))
-        }
-    };
-    let listener = tokio::net::TcpListener::bind((listen, port))
-        .await
-        .with_context(|| format!("cannot listen on {listen}:{port}: pick a port with --port"))?;
-    let port = listener.local_addr()?.port();
-    let token = fg_ui::token()?;
-    let (reach, host) = match listen.is_loopback() {
-        true => (fg_ui::Reach::Loopback, listen.to_string()),
-        false if listen.is_unspecified() => (fg_ui::Reach::Network, machine_name()),
-        false => (fg_ui::Reach::Network, listen.to_string()),
-    };
-    let host = match host.contains(':') {
-        true => format!("[{host}]"),
-        false => host,
-    };
-    println!("http://{host}:{port}/?t={token}");
-    fg_ui::serve(listener, backend, token, reach).await?;
-    Ok(())
-}
-
-/// This machine's host name, for a URL other machines open.
-fn machine_name() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .map(|h| h.trim().to_string())
-        .unwrap_or_else(|_| "localhost".into())
-}
-
 fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()))
 }
@@ -735,13 +665,6 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 _ => println!("{}", arrow::util::pretty::pretty_format_batches(&batches)?),
             }
         }
-        Command::Ui {
-            store,
-            cluster,
-            project,
-            port,
-            listen,
-        } => ui(store, cluster, project, port, listen).await?,
         Command::Graph {
             job,
             store,

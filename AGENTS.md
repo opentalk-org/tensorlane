@@ -1,347 +1,65 @@
-Fieldgraph is a streaming dataflow and ML pipeline framework: ordered, versioned tables;
-Python and SQL nodes that turn tables into tables; a per-cell cache; SQL over everything.
-The runtime is Rust; Python appears only in the client API, the op-key hasher and the
-worker that calls user functions. The design is in `docs/design.md`, the frozen end-user
-API in `docs/api/fieldgraph.pyi`.
+Fieldgraph is a streaming dataflow and ML pipeline framework: ordered, versioned Lance tables; Python and SQL nodes that turn tables into tables; a per-cell cache; SQL over everything. The runtime is Rust; Python appears only in the client API, op-key hashing, and workers.
 
-Status: partly implemented; the Status paragraph at the top of [docs/design.md](docs/design.md)
-lists what runs and what does not. The layout below is
-the layout to build; create a directory when its first code lands, and keep this list in
-sync with the tree.
+Read [docs/design.md](docs/design.md), [docs/architecture.md](docs/architecture.md), and the frozen API stub [docs/api/fieldgraph.pyi](docs/api/fieldgraph.pyi).
 
-## Repository layout
+## Repository Layout
 
-The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates/*`
-(the shared layers and one crate per process, see "Code structure: by process") and
-`apps/*` (binaries and bindings).
+The active v2 workspace is rooted at `next/Cargo.toml` (with shared dependency dylib crates at `crates/deps` and `crates/deps-dylib`):
 
-- `crates/core/` (`fg-core`) - The foundation: ids (`_id`, `_pos`), BLAKE3 hashing, error types, config, logging, memory sizes, the blob chunk size, `fg update` (`update.rs`). No feature logic
-- `crates/deps/` (`fg-deps`) - Every third-party crate of `[workspace.dependencies]` but pyo3, re-exported. No feature logic
-- `crates/deps-dylib/` (`fg-deps-dylib`) - `fg-deps` as one Rust dylib that debug builds link (outside the workspace members, see "One checkout and shared caches"); `rpath.rs`, the build script of `fg` and `fg-py`
-- `crates/protocol/` (`fg-protocol`) - FGP message types and framing (`Batch`, `Result`, `Yield`, `Return`, …), shared by every process and by non-Rust workers; `transport/`: direct call, shared-memory Arrow arena, Unix socket, TCP with TLS (§6), and the data connection a client or node opens to a node runtime (blob chunks, uploads); QUIC is not implemented
-- `crates/graph/` (`fg-graph`) - Definitions the client sends: ops, views, `@fg.graph`, shapes from signatures, `RecipeConflict`, and their boxes and edges for `fg graph` (§2, §3.1, §3.6); `streaming/`: the parts of streaming calls that do not depend on a running job: the live log a first pass reads, read positions, and the resume rule (hit, continue, rewind, new call) (§3.5, §3.10, §5)
-- `crates/store/` (`fg-store`) - Everything that reads or writes stored data: Lance datasets and the object store (S3, R2, GCS, local dir for test mode); blob packs in `blobs.lance` and the disk cache. One module per feature:
-  - `crates/store/src/catalog/` - Coordinator metadata: schema and migrations for Postgres, and SQLite locally
-  - `crates/store/src/auth/` - Tokens, the organization boundary (`PermissionDenied`), organization and project names, host policies, `fg store set` (§6)
-  - `crates/store/src/tables/` - Ordered versioned tables: positions, commits, versions, `FOR VERSION AS OF`, editable tables, the reading contract (design §3.3, §8)
-  - `crates/store/src/cache/` - Cell keys, the cache probe merge, `store=`, `refresh=`, `job.pin`, `fg gc` (§4)
-  - `crates/store/src/sql/` - DataFusion over tables and system tables, `p.view`, `p.sql`, `fg sql`, external Iceberg/Delta/Parquet snapshots (§3.7); table writers, `writers.rs`
-  - `crates/store/src/system/` - System tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers`, `fg.recipes`, `fg.edges`, `fg.projects`, `fg.nodes` (§2)
-  - `crates/store/src/partitions/` - Scale-out: partition leases, per-machine commit logs, `by=` routing, fencing (§7)
-- `crates/testing/` (`fg-testing`) - Test harness: in-process cluster, temp stores, fixtures
-- `crates/coordinator/` (`fg-coordinator`) - The run rule (live vs job-start versions), job planning, status, progress, logs, cancel, continuous `follow=True` jobs (§3.4); the coordinator process `fg server`: placement and leases; `secrets`: `fg.secret`, resolved on the worker, never hashed; `fg secret set` values stored sealed
-- `crates/node/` (`fg-node`) - Worker definitions, uv and `docker://` environments, deployment modes `process`/`docker`/`k3s`, restarts, the node runtime process `fg node` (§3.8, §7); the per-machine commit log (`commit_log.rs`); `execution/`: the node runtime's pipeline: read → probe → queue → `Batch` → `Result` → commit; bounded queues, the reorder buffer, per-row commits (§7); its stages (`src/stages/`) include the ones that run streaming calls and DDP groups (`stream.rs`), feedback loops (`loop_rows.rs`) and actors (`actor.rs`, §3.11); `batching.rs`: `fg.Batch` dynamic batching: cost-sorted windows, OOM split and retry (§7)
-- `crates/ui/` (`fg-ui`) - `fg ui`: the pipeline graph as a page on 127.0.0.1, with live counters and throughput estimates
-- `apps/fg/` - The `fg` CLI dispatch, a library the `fg` binary and the Python package's `fg` script (`fieldgraph._native.cli`) both run: `server` (coordinator), `node` (node runtime), `worker`, `sql`, `gc`, `graph`, `ui`, `token`, `store`, `share`, `secret`, `project`, `update`. It composes features; it holds no feature logic
-- `apps/py/` - PyO3 extension `fieldgraph._native`: the FGP client, Arrow and shared memory for the Python package, and the `fg` CLI
-- `python/` - The `fieldgraph` Python package (built with maturin from `apps/py`)
-  - `python/fieldgraph/__init__.pyi` - The end-user API: a byte-for-byte copy of `docs/api/fieldgraph.pyi` (a test checks it)
-  - `python/fieldgraph/<feature>/` - The Python side of a feature, under the feature's name: `graph/` (building nodes from the API), `cache/` (op keys from reached code and `uv.lock`), `tables/` (Python values <-> Arrow columns), `workers/` (the worker loop calling user functions, generators and classes, and actors' instances; the worker process `python -m fieldgraph.workers`; code bundles), `streaming/` (the actor handle `Actor` and its `Future`)
-  - `python/fieldgraph/project.py` - The client: `Project`, `Job`, `Result`, wiring the features to `fieldgraph._native`
-  - `python/fieldgraph/cli.py` - The package's `fg` script: runs the `fg` CLI through `fieldgraph._native.cli`
-- `tests/` - End-to-end acceptance tests in Python, against test mode (`fg.project(store=<dir>)`) and a local cluster (the tests of design §12)
-- `benches/` - Benchmarks behind every performance claim
-- `examples/minimal.py` - The minimal program
-- `examples/actor/` - Step-API training against an actor, with a CPU stand-in trainer (`train.py --store DIR` or `--cluster ADDR`)
-- `examples/tour/` - A tour that runs and checks every feature on one machine, in test mode or on a local cluster (`tour.py test|cluster`)
-- `examples/speech/` - The acceptance project: the full speech pipeline, async RL, the framework-free `library/` with its CPU tests, worker `envs/`
-- `deploy/k3s/` - Kubernetes manifests: the coordinator Deployment and the node runtime DaemonSet
-- `deploy/systemd/` - User units that restart `fg server` and `fg node` after a crash or reboot; the node unit runs `fg node --check` first
-- `deploy/docker/` - The image of `fg` (coordinator, node and its workers): the CUDA 12 runtime, Python 3.12 and the fieldgraph wheel
-- `.github/workflows/release.yml` - Builds the wheel and the image; a `v*` tag publishes them to PyPI and ghcr.io
-- `skills/fieldgraph/` - The agent skill: `SKILL.md` (rules, one orient query, a task table, errors and what to do) loads when it triggers; `references/` holds one use case per file (new data, editing an op, pipelines, training, human review, debugging, a slow job, SQL), each a short story and code. `tests/test_sql.py` runs every block of every file
-- `docs/` - Design, architecture, API stub, comparisons (see "Docs" below)
+- `next/crates/core/` (`fg-core`) — ids, BLAKE3 keys, errors, config, memory budgets, `fg update`
+- `next/crates/protocol/` (`fg-protocol`) — FGP framing, pipes, shared-memory/Unix/TCP-TLS transport, WAN/loopback TCP liveness
+- `next/crates/graph/` (`fg-graph`) — graph specs, shapes, `RecipeConflict`, streaming resume rules
+- `next/crates/store/` (`fg-store`) — Lance tables, object store (`BlockCache`, multipart `StorePut`), catalog (Postgres/SQLite), auth, op caches, DataFusion SQL, system tables, size-tiered indexes, GC, partitions
+- `next/crates/coordinator/` (`fg-coordinator`) — `fg server`: planning, leases, commit sequencing, background compaction/indexing/GC, secrets
+- `next/crates/node/` (`fg-node`) — `fg node`: stage pipelines, `ExpandOp`, `Batch` dynamic batching, worker pool (`process`/`docker`/`k3s`), `NodePublisher`
+- `next/apps/fg/` — `fg` CLI binary (`fg-next`) dispatching `server`, `node`, `worker`, `sql`, `graph`, `wait`, `gc`, `token`, `store`, `share`, `secret`, `project`, `update`
+- `next/apps/py/` + `next/python/` — PyO3 extension `fieldgraph._native` and Python package (`__init__.pyi` mirrors `docs/api/fieldgraph.pyi`)
+- `next/tests/` — end-to-end acceptance tests (test mode `[tm]` and local cluster `[lc]`)
+- `skills/fieldgraph/` — agent skill (`SKILL.md` + `references/`; code blocks tested by `test_sql.py`)
+- `deploy/`, `examples/`, `benches/`, `docs/`
 
-## Requirements
+Dependencies point strictly one way: `apps` -> `coordinator`, `node` -> `store` -> `graph` -> `protocol` -> `core`. `node` never depends on `coordinator` or vice versa.
 
-These are the owner's requirements. Every design and code change must keep all of them.
-A change that breaks one is wrong, however much simpler it makes something else.
+## Core Requirements
 
-Functional:
-1. Store metrics.
-2. Store checkpoints.
-3. Store the history of runs, training and processing: what ran, checkpoint, step,
-   config, code (git commit), and what data it read.
-4. Serve data with SQL queries.
-5. Process data with a smart cache and smart networking (local processing, other
-   machines, parallel processing), using any Python function, stateless or stateful.
-6. Run jobs: training and data processing.
-7. Ultrafast: Rust everywhere it can be.
-8. Resilient to failures.
-9. Batching, dynamic batching and collating.
-10. Smart reprocessing of data, processing more data, and streaming.
-11. Training returns outputs of any type while it runs (metrics, checkpoints, …). There
-    are no special functions or features for training. Training loads its data as a stream.
-12. Scales to 10–100 machines and 50M–1B objects.
-13. Data stream first: the full pipeline streams, never step by step.
-14. Designed around generalization: no predefined fields (for training or anything
-    else) in the library; using existing features is natural.
+1. Store metrics, checkpoints, and complete run history (code, config, inputs, outputs).
+2. Serve data with SQL (`DataFusion`) over tables and system tables.
+3. Smart per-cell cache and smart networking across local and remote nodes for stateless or stateful Python functions (1→1, 1→N, N→M, N→1, actors, feedback loops).
+4. Ultrafast (Rust everywhere possible), resilient to failures, dynamic batching with OOM split/retry, end-to-end streaming, scaling to 10–100 machines and 50M–1B objects.
+5. Stable, minimal, general API (`docs/api/fieldgraph.pyi`): no predefined training schemas, no artificial primitives, SQL over Python helpers, client never materializes full tables (except `p.get` and `Future.result`).
+6. Automatic op keys from reached code and package versions; placement/batching options never invalidate cache.
+7. Runs as plain processes, Docker containers, or k3s pods sharing a uv cache.
+8. Markdown diagrams use box drawings, never Mermaid.
 
-Design:
-15. A stable API. It never changes to fit a use case. A use case that does not fit
-    exposes a limit of the generalization, and the fix goes into the model, not the API.
-16. Simple: no thousands of APIs, and no artificially added primitives (things like
-    `fg.latest`, snapshot or `at` parameters, explode or group nodes).
-17. SQL over Python helpers wherever SQL can express it.
-18. Simple internals too. Internal complexity causes performance problems and makes
-    optimization a nightmare.
-19. Every worker is a process speaking one shared protocol. Under it, each connection
-    picks the network or a more efficient local transport.
-20. Workers are defined in code, not one per GPU or CPU slot.
-21. The client never materializes data; `p.get` and an actor's `Future.result` are the
-    explicit exceptions.
-22. Functions are 1→1, 1→N, N→M and N→1, from their signature.
-23. Nodes group into one input → output node.
-24. A run computes only what is asked: new audio before finetuning needs the processing
-    listed; a changed training config reruns only training; data someone else added is
-    not used unless its processing is listed.
-25. What is cached is controllable, adding new data keeps the cache valid, and reruns do
-    not store N copies.
-26. Changes that cannot change results (batch size, placement, unrelated code, the
-    environment of unrelated packages) never invalidate the cache. Op versions follow the
-    code and package versions automatically; nobody writes a version by hand.
-27. Long-lived nodes that talk in both directions (agents), and feedback loops
-    (`train_A(A, B)` with `train_B(A, B)`; RL players with a trainer).
-28. Libraries of Fieldgraph nodes are ordinary Python packages.
-29. Hosted training: a client calls `train_tts()` from their own code while it runs on
-    the owner's infrastructure, through one coordinator. Data lives in the client's
-    bucket or the owner's.
-30. Runs as plain processes, Docker containers or k3s pods, sharing a uv cache.
-31. Diagrams in markdown are drawn with boxes, never Mermaid.
-32. Acceptance workflows, all with the same API:
-    - scrape YouTube search → channels → rate videos → download audio → Parakeet ASR →
-      diarize → cut → 3 ASRs → denoise → MOS → style and voice classifiers → LLM prompt
-      processing → phonemization → subset → TTS training and evaluation; plus ASR
-      features → ASR training → WER/CER evaluation → export;
-    - many Hugging Face audio datasets, each converted to the common format and reusing
-      the same pipeline with their extra source data;
-    - training a model, finetuning it, evaluating it;
-    - preparing a dataset with a pipeline, with and without a human in the loop;
-    - processing on the training host vs distributed.
-
-## Architecture
-
-Processes, each speaking FGP (Fieldgraph Protocol):
-
-```
-┌────────────┐   graphs, status,    ┌──────────────────────┐   leases,   ┌──────────────────────┐
-│ client     │   SQL results  <──>  │ coordinator          │  <───────>  │ node runtime         │
-│ (Python)   │                      │ `fg server`, Rust    │   commits   │ `fg node`, Rust,     │
-│ never holds│                      │ Postgres / SQLite    │             │ one per machine      │
-│ table data │                      │ no per-row state     │             └──────────┬───────────┘
-└────────────┘                      └──────────────────────┘                        │ FGP over shm,
-                                                                                    │ socket or TCP
-                       ┌──────────────────────────────────────┐          ┌──────────┴───────────┐
-                       │ object store: Lance tables, blobs    │  <────── │ workers (Python or   │
-                       │ (S3, R2, GCS, local dir)             │          │ any language)        │
-                       └──────────────────────────────────────┘          └──────────────────────┘
-```
-
-- **Client** (`python/fieldgraph`): builds graphs from the API, computes op keys from the
-  code each op reaches, sends graphs, receives status, logs and `p.sql` results. An
-  actor's handle (`p.actor`) sends its calls straight to the node holding rank 0.
-- **Coordinator** (`apps/fg server`; `crates/coordinator`, over `crates/graph` and
-  `crates/store`): projects, recipes, op keys, versions, jobs, calls, leases. Every commit gets
-  the next number in one sequence. It stores nothing per row and serves no client data: a
-  client's queries, uploads and downloads go to a node runtime it picks; it answers only
-  queries of its catalog-backed system tables (`fg.jobs`, `fg.ops`, …) itself. It applies the rows
-  that commit-log entries and edits carry into Lance. It relays the data connection
-  (queries, uploads, blobs, actor calls) of a client that cannot reach a node runtime,
-  passing its bytes on, TLS-encrypted end to end with the node, without reading them.
-- **Node runtime** (`apps/fg node`; `crates/node`: `execution`, `batching`, the worker
-  processes and the commit log, over `crates/graph`, `crates/store` and
-  `crates/protocol`): runs each node as a pipeline of bounded queues,
-  starts workers in the machine's deployment mode, commits outputs, cache entries and read
-  positions to Lance.
-- **Workers** (`python/fieldgraph/workers`, or any process speaking FGP): call user
-  functions on batches. They talk only to their node runtime; a worker started by hand on
-  another machine (`fg worker start --connect fg://`) asks the coordinator once for its
-  certificate.
-- **Storage** (`crates/store`, its `tables` module): Lance datasets at
-  `store/tables/<t>.lance`, blobs by hash, readable by other tools under the reading
-  contract.
-
-A row's path: source op → commit → read by the next node → cache probe → misses batched to
-a worker → `Result` → commit. Stored outputs buffer on disk; unstored edges are bounded
-in-memory queues. Details and diagrams: `docs/architecture.md`.
-
-## Code structure: by process
-
-- Rust code is organized by the process that runs it, over shared layers: `crates/core`
-  (foundation), `crates/protocol` (messages and transports), `crates/graph` (definitions
-  and their shapes), `crates/store` (everything that reads or writes stored data: object
-  store, catalog, tables, cache, SQL, system tables, partitions), then one crate per
-  process: `crates/coordinator` (`fg server`), `crates/node` (`fg node`), `crates/ui`
-  (`fg ui`).
-- A feature is a module of the crate of the process or layer it runs in, under the
-  feature's name (`fg_store::tables`, `fg_node::batching`), with its doc in
-  `docs/features/<name>.md` and its Python in `python/fieldgraph/<name>/`. A feature used
-  by both the coordinator and a node lives in a shared layer.
-- Dependencies point one way: `apps` → `coordinator`, `node`, `ui` → `store` → `graph` →
-  `protocol` → `core`. `node` never depends on `coordinator`, nor `coordinator` on `node`.
-  Needing a cycle means the code is in the wrong crate.
-- A crate's public surface is what its `lib.rs` and module files export. Keep it small;
-  everything else is `pub(crate)`.
-- `apps/fg` only wires the crates together and parses the CLI.
-
-## Cargo
-
-- Edition 2024; the toolchain is pinned in `rust-toolchain.toml`.
-- Crate names are `fg-<dir name>`; the binary is `fg`.
-- Dependency versions live once in `[workspace.dependencies]`; members write
-  `x.workspace = true`. Lints live in `[workspace.lints]`; members write
-  `lints.workspace = true`.
-- Core dependencies: `lance`, `arrow`, `datafusion`, `object_store`, `blake3`, `tokio`,
-  `sqlx`, `pyo3`. Adding a dependency is a last resort: inline trivial utilities, and
-  every dependency must have a concrete consumer.
-- Library crates use `thiserror`; only `apps/` may use `anyhow`.
-- `unsafe` only in `crates/protocol` (shared memory) and `apps/py` (FFI), each block
-  with a `// SAFETY:` comment.
-
-## Building and testing
+## Building and Testing
 
 ```sh
-cargo build                                            # debug build of the workspace
-cargo test --workspace                                 # unit and feature tests
+cd next
+cargo build
+cargo test -p fg-protocol -p fg-store -p fg-node -p fg-coordinator
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
-uv sync --project python                               # builds fieldgraph._native with maturin
-uv run --project python pytest tests                   # acceptance tests
-uv run --project python pytest -n 4 --dist worksteal tests  # the same, on 4 processes
+uv sync --project python                                   # builds fieldgraph._native (never run concurrently with cargo!)
+uv run --project python pytest -n 4 --dist worksteal tests # acceptance tests
 uv run --project python ruff check . && uv run --project python ruff format --check .
 ```
 
-- Unit tests sit in the file they test (`#[cfg(test)] mod tests`). Feature integration
-  tests go in `crates/<crate>/tests/<feature>.rs`, one file per feature; more of them are
-  modules of that file (`tests/<feature>/<part>.rs`). End-to-end behavior goes in `tests/`.
-- Cargo links one debug binary per test target (up to 350 MB), so test targets are few:
-  one per crate with unit tests, plus one per feature integration file. A crate without
-  unit tests sets `test = false` on its lib or bin. Every lib sets `doctest = false`: doc
-  comments hold no Rust doctests (examples go in ```` ```text ```` fences or in tests).
-  There is no workspace-wide test crate: unit tests reach `pub(crate)` items that it
-  cannot see.
-- Add a test to the existing file for the code you change; create a file only for a new
-  feature.
-- Acceptance tests run in test mode (`fg.project(store=<tmp dir>)`), the same semantics as
-  production, in one process.
-- `pytest -n 4 --dist worksteal` (pytest-xdist) spreads the tests over 4 processes, each
-  with its own temporary stores and clusters. On a 6-core host it runs `test_workers.py`
-  in 95 s instead of 298 s and `test_streaming.py` in 89 s instead of 377 s; the longest
-  test, `test_a_slow_first_row_holds_back_delivery_but_not_memory` (about 70–125 s), bounds
-  a run. `-n auto` works too, with less margin for the tests that assert timings.
-- Tests marked `sim` run on simulated machines (`benches/cluster_sim.py`) and take
-  minutes. They are skipped by default; `pytest -m sim tests` runs them.
-- The speech example's tests: `cd examples/speech && python -m unittest discover -s tests`.
+- **Never use git worktrees.** Work in the single checkout on `main` or a `claude/` branch.
+- **Never run `cargo` and `uv sync`/maturin concurrently.**
+- **Do not set `CARGO_HOME` or `RUSTC_WRAPPER`.** Debug builds link third-party crates via `libfg_deps_dylib.so` with `mold`.
+- When running `[lc]` pytest tests on a host with `~/.fieldgraph/credentials`, override `HOME=/tmp/fg-test-home XDG_CACHE_HOME=~/.cache UV_CACHE_DIR=~/.cache/uv` so local clusters do not pick up production tokens.
+- Keep unit tests in `#[cfg(test)] mod tests` beside the code; acceptance tests go in `next/tests/`.
 
-## One checkout and shared caches
+## Coding Rules
 
-**Never use git worktrees.** All work happens in the repository's one checkout, on `main` or
-on a `claude/` branch in it. Never run `git worktree add`, and never start an agent in a
-worktree (`isolation: "worktree"`): a worktree is a second copy of the code that drifts from
-`main` (a benchmark ran for days on a worktree's uncommitted code), costs tens of GB of
-`target/`, and is deleted from under the sessions that use it.
-
-- **Cargo downloads** (`~/.cargo/registry`, `~/.cargo/git`) are shared by default. Do not
-  set `CARGO_HOME`.
-- **Builds run rustc without sccache** (`rustc-wrapper = ""` in `.cargo/config.toml`; leave
-  `RUSTC_WRAPPER` unset): a shared sccache server hung every build.
-- **`mold` links** (`.cargo/config.toml`); dependencies build without debug info, and the
-  `lance*` crates as in a release build (`Cargo.toml`, `[profile.dev.package.lance*]`).
-- **Debug builds link the third-party crates as one dylib.** With `debug_assertions` on,
-  `fg-core` links `libfg_deps_dylib.so` (`crates/deps-dylib`), so every binary, test and
-  `_native` links it and `libstd.so` instead of its own copy of lance, DataFusion and
-  arrow: a debug `fg` is 107 MB beside a 517 MB dylib, and rebuilding it after a change
-  to `apps/fg` takes 1.5 s.
-  `fg` and `_native` start outside Cargo and find both libraries through the RUNPATH that
-  `crates/deps-dylib/rpath.rs` sets. Release builds link statically. A new third-party
-  crate goes into `[workspace.dependencies]` and `crates/deps`: `fg-deps` then pins its
-  features in every build, so `-p <crate>`, `--workspace` and maturin share one dylib.
-- **Python packages** come from the uv cache (`~/.cache/uv`), shared by default; the
-  checkout's `.venv` holds its build of `fieldgraph._native`.
-- **Worker environments** of a local node are keyed by the hash of their `uv.lock`. Keep
-  the default env cache.
-- **Models and datasets** of node workers go under the node's machine cache (`<FG_CACHE_ROOT>/hf`, `torch`), within its `FG_DISK_CACHE` budget, unless the node's environment sets `HF_HOME` or `TORCH_HOME`; test mode and clients use the default Hugging Face cache.
-- **Test stores** are temporary directories, never inside the repo and never shared.
-
-## Coding rules
-
-1. **Branch names must start with `claude/`.** This is a requirement for the CI to work.
-2. **If you need a paragraph-long comment to justify why the workaround is OK, the code is
-   wrong. Fix the code.**
-3. After every code comment you write, ask yourself: "Is this information the next Claude
-   would spend multiple tool calls trying to understand?" If the answer isn't clearly yes,
-   the comment is noise. Delete it.
-4. **The API is frozen.** Never add, rename or remove a public name, parameter, CLI
-   command or system column without the owner's approval. When approved, change
-   `docs/api/fieldgraph.pyi` and `docs/design.md` in the same change.
-5. **A use case is never fixed with a new option.** Express it with the existing rules
-   (`docs/design.md` §1, §9). If it cannot be, report the limit to the owner.
-6. **Results depend only on what was read.** Placement and speed options never enter an
-   op key or change an output.
-7. **No per-row state in the coordinator.** Every queue is bounded. Nothing loads a whole
-   table into memory.
-8. **Do each piece of work once, and count the copies.** Arrow batches cross processes
-   without copying. Rows never go one by one through Python when a batch works.
-9. **The common case pays zero for rare features.** Decide once at setup, not per row.
-10. **Make invalid states unrepresentable.** Use enums over bools and pairs of `Option`s,
-    and `Option` over sentinels.
-11. **Every option does what it claims or fails loudly,** at definition time, before any
-    work starts.
-12. **No toggles, legacy flags or compatibility shims.** The project has no users yet: a
-    rename or a change of behavior happens everywhere at once.
-13. **Performance claims need numbers** from `benches/`, before and after, for every
-    input class measured.
-14. **All changes are tested.** A test for a bug must fail without the fix. Never wait with
-    `sleep`: wait for the condition, with a deadline.
-15. **Follow the neighboring code:** its naming, idioms and comment density.
-16. **Be humble and honest.** Never overstate what you did or what works, in commits, PRs
-    or messages. If a test failed or a step was skipped, say so.
-
-## Cleaning up
-
-- Delete dead code, unused parameters, commented-out code and stale TODOs in the same
-  change that makes them dead.
-- When an approach changes mid-task, remove all of the old one: code, tests, docs and
-  comments.
-- Scratch files, logs and test outputs live outside the repo. Nothing temporary is
-  committed.
-- No debug prints or temporary logging left behind.
-- No empty directories or placeholder files. A directory exists when its code does.
-- Before finishing: `cargo fmt`, `cargo clippy`, `ruff`, the relevant tests, and a
-  `git status` with no stray files.
-
-## Docs
-
-`docs/` holds:
-- `docs/design.md` - What Fieldgraph does: the model, semantics, cache contract, protocol,
-  execution, use cases, limits, build order. The spec that code is checked against.
-- `docs/architecture.md` - The same design as box diagrams, and use cases line by line.
-- `docs/api/fieldgraph.pyi` - The frozen end-user API, the single source of truth for every
-  public name and signature.
-- `docs/comparisons/` - Comparisons with other systems.
-- `docs/features/<name>.md` - Internals of one feature, only when code comments are not
-  enough.
-
-Rules:
-- **Write the current design as if it had always been this way.** No "now", "new",
-  "previously", "changed", "v2" or history. History lives in git.
-- **Sweep the same change for everything describing the old state:** docs, comments,
-  this file's layout list, CLI help, error hints, examples and the API stub. A doc that
-  contradicts the code is a bug, not a nit.
-- **One fact, one place.** Link to it instead of repeating it. Names and signatures come
-  from the API stub; `docs/design.md` refers to it.
-- **Verify every claim by running it.** Run snippets as written; check option names and
-  defaults against the code; check that links resolve.
-- **Status is honest.** Mark what is not implemented. No performance claim without a
-  measurement.
-- **Removed means removed.** A dropped feature disappears from the docs; it is listed in
-  `docs/design.md` §10 only if it was deliberately left out.
-- **Voice:**
-  - short sentences, one point each, with the actor named in active voice
-  - present tense
-  - lists over long paragraphs
-  - concrete numbers
-  - no "easy", "simple", "just" or marketing words
-- **Diagrams are box drawings** in fenced code blocks, with columns aligned. Never
-  Mermaid.
-- Every doc opens with a paragraph saying what it covers.
+1. **Branch names for CI PRs start with `claude/`.**
+2. **If a workaround needs a paragraph-long comment, fix the code instead.** Keep comments only when they save multiple tool calls of investigation.
+3. **The API is frozen.** Never add, rename, or remove a public name, parameter, CLI command, or system column without owner approval; when approved, update `docs/api/fieldgraph.pyi` and `docs/design.md` together.
+4. **Never fix a use case with a new option.** Generalize the model instead.
+5. **Results depend only on what was read.** Placement and speed options never enter an op key.
+6. **No per-row state in the coordinator.** Every queue is bounded. Nothing loads a whole table into memory.
+7. **Do each piece of work once, and count copies.** Arrow batches cross processes without copying; prefer batches over row-by-row Python.
+8. **Make invalid states unrepresentable** (enums over bools/nested Options). Fail loudly at definition time. No legacy shims.
+9. **Test every change.** A bug test must fail without the fix. Never wait with `sleep` — wait for the condition with a deadline.
+10. **Be humble and honest.** Never overstate what works or skip reporting failures.
+11. **Keep docs concise and present-tense.** One fact in one place; delete dead code, dead tests, and stale docs in the same change.

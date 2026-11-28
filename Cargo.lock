@@ -2500,7 +2500,6 @@ dependencies = [
  "fg-node",
  "fg-protocol",
  "fg-store",
- "fg-ui",
  "futures",
  "mimalloc",
  "serde_json",
@@ -2746,20 +2745,6 @@ name = "fg-testing"
 version = "0.4.22"
 dependencies = [
  "tempfile",
-]
-
-[[package]]
-name = "fg-ui"
-version = "0.4.22"
-dependencies = [
- "arrow",
- "fg-coordinator",
- "fg-core",
- "fg-protocol",
- "fg-store",
- "futures",
- "serde_json",
- "tokio",
 ]
 
 [[package]]

@@ -3,6 +3,8 @@
 
 #![recursion_limit = "256"]
 
+mod backend;
+
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -117,24 +119,6 @@ enum Command {
         project: Option<String>,
         #[arg(long)]
         timeout: Option<f64>,
-    },
-    /// Serve the graph `fg graph` prints as a page, with live counters, estimated rows/s
-    /// and cache hits per op, and what the store holds. It prints the page's URL with a
-    /// token every request needs. The store, cluster and project default as for
-    /// `fg graph`.
-    Ui {
-        #[arg(long, conflicts_with = "cluster")]
-        store: Option<String>,
-        #[arg(long)]
-        cluster: Option<String>,
-        #[arg(long)]
-        project: Option<String>,
-        #[arg(long, default_value_t = 7766)]
-        port: u16,
-        /// The address to listen on; another than 127.0.0.1 (`0.0.0.0` for every interface)
-        /// serves other machines, over plain HTTP, the token guarding every request.
-        #[arg(long, default_value = "127.0.0.1")]
-        listen: std::net::IpAddr,
     },
     /// Credentials (shared clusters).
     Token {
@@ -361,13 +345,6 @@ fn cluster_of(store: &Option<String>, cluster: Option<String>) -> Option<String>
     }
 }
 
-/// This machine's host name, for a URL other machines open.
-fn machine_name() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .map(|h| h.trim().to_string())
-        .unwrap_or_else(|_| "localhost".into())
-}
-
 fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()))
 }
@@ -527,13 +504,6 @@ async fn run(args: Vec<OsString>) -> Result<()> {
             project,
             timeout,
         } => cmd_wait(job, store, cluster, project, timeout).await?,
-        Command::Ui {
-            store,
-            cluster,
-            project,
-            port,
-            listen,
-        } => cmd_ui(store, cluster, project, port, listen).await?,
         Command::Token {
             action:
                 TokenAction::Create {
@@ -856,11 +826,11 @@ async fn cmd_secret_rm(name: String) -> Result<()> {
     Ok(())
 }
 
-/// Result batches of `fg sql`, through the same backends as `fg ui` (spec 8.2).
+/// Result batches of `fg sql`.
 async fn query(sql: &str) -> Result<Vec<arrow::array::RecordBatch>> {
     Ok(backend(None, None, None)
         .await?
-        .sql(sql.to_string(), Value::Null)
+        .sql(sql.to_string())
         .await?)
 }
 
@@ -952,27 +922,25 @@ async fn cmd_gc(target: Option<String>) -> Result<()> {
     Ok(())
 }
 
-/// The ui backend of a local store or of a cluster, as `fg ui` and `fg graph` use it.
+/// Local or cluster backend for `fg sql` and `fg graph`.
 async fn backend(
     store: Option<String>,
     cluster: Option<String>,
     project: Option<String>,
-) -> Result<Arc<dyn fg_ui::Backend>> {
+) -> Result<Arc<dyn backend::Backend>> {
     Ok(match cluster_of(&store, cluster) {
         None => {
             let (project, tables, catalog) = local_project(project, store).await?;
-            Arc::new(fg_ui::Local::open(catalog, project, Arc::new(tables)).await?)
+            Arc::new(backend::Local::open(catalog, project, Arc::new(tables)).await?)
         }
         Some(address) => {
             let name = project_name(project)?;
             let coord = cluster_client(&address, Some(name.clone())).await?;
-            let cache = project_cache(&name).join("blobs");
-            Arc::new(fg_ui::Cluster::new(
+            Arc::new(backend::Cluster::new(
                 coord,
                 Address::parse(&address)?,
                 cluster_ca()?,
                 name,
-                cache,
             ))
         }
     })
@@ -1057,34 +1025,6 @@ async fn cmd_wait(
     }
 }
 
-/// `fg ui`: the page for a local store, or for the cluster's coordinator.
-async fn cmd_ui(
-    store: Option<String>,
-    cluster: Option<String>,
-    project: Option<String>,
-    port: u16,
-    listen: std::net::IpAddr,
-) -> Result<()> {
-    let backend = backend(store, cluster, project).await?;
-    let listener = tokio::net::TcpListener::bind((listen, port))
-        .await
-        .with_context(|| format!("cannot listen on {listen}:{port}: pick a port with --port"))?;
-    let port = listener.local_addr()?.port();
-    let token = fg_ui::token()?;
-    let (reach, host) = match listen.is_loopback() {
-        true => (fg_ui::Reach::Loopback, listen.to_string()),
-        false if listen.is_unspecified() => (fg_ui::Reach::Network, machine_name()),
-        false => (fg_ui::Reach::Network, listen.to_string()),
-    };
-    let host = match host.contains(':') {
-        true => format!("[{host}]"),
-        false => host,
-    };
-    println!("http://{host}:{port}/?t={token}");
-    fg_ui::serve(listener, backend, token, reach).await?;
-    Ok(())
-}
-
 /// `fg token create`: a client, node or owner token, written to the state directory.
 fn cmd_token_create(
     org: Option<String>,
@@ -1154,10 +1094,13 @@ async fn cmd_store_set(
     // Legacy org-only syntax: `fg store set ORG --role ARN`.
     if !target.contains("://") {
         let role = role.ok_or_else(|| {
-            anyhow::anyhow!("fg store set {target} needs --role ARN (or pass a URI like s3://bucket)")
+            anyhow::anyhow!(
+                "fg store set {target} needs --role ARN (or pass a URI like s3://bucket)"
+            )
         })?;
-        return Ok(fg_store::auth::registry::Registry::at(&state_dir())
-            .set_store_role(&target, &role)?);
+        return Ok(
+            fg_store::auth::registry::Registry::at(&state_dir()).set_store_role(&target, &role)?
+        );
     }
     let read_secret = secret_key_stdin || access_key.is_some();
     let secret_access_key = if read_secret && role.is_none() {
@@ -1216,8 +1159,9 @@ async fn cmd_store_ls(org: Option<String>) -> Result<()> {
 async fn cmd_store_unset(target: String, org: Option<String>) -> Result<()> {
     if !target.contains("://") {
         let projects = fg_coordinator::known_stores(&state_dir())?;
-        return Ok(fg_store::auth::registry::Registry::at(&state_dir())
-            .unset_store(&target, &projects)?);
+        return Ok(
+            fg_store::auth::registry::Registry::at(&state_dir()).unset_store(&target, &projects)?
+        );
     }
     if let Ok(address) = std::env::var("FG_CLUSTER") {
         let _: Value = coordinator(&address, "client", String::new())

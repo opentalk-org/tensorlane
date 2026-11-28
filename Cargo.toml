@@ -15,7 +15,6 @@ fg-protocol = { path = "crates/protocol" }
 fg-store = { path = "crates/store" }
 fg-testing = { path = "crates/testing" }
 fg-graph = { path = "crates/graph" }
-fg-ui = { path = "crates/ui" }
 fg-coordinator = { path = "crates/coordinator" }
 fg-node = { path = "crates/node" }
 fg = { path = "apps/fg" }
