@@ -13,7 +13,6 @@ use arrow_array::{
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
 use fg_core::{Error, Key, Result};
-use futures::{StreamExt, TryStreamExt};
 use fg_protocol::{
     Added, Body, CallRecord, Committed, Covered, DependsOn, FileRef, FirstError, FragmentRef, Ids,
     IndexKind, IndexSpec, LeasedRange, Notice, Part, PartKind, ProducerRange, Publish, PublishAck,
@@ -27,6 +26,7 @@ use fg_store::tables::write::{
     write_fragment,
 };
 use fg_store::{CatalogTx, Head, VersionFiles, VersionKind, VersionRow};
+use futures::{StreamExt, TryStreamExt};
 use lance::index::DatasetIndexExt;
 use tokio::sync::{Notify, broadcast, oneshot};
 use tokio::task::JoinHandle;
@@ -180,6 +180,7 @@ struct QueuedPart {
     now: bool,
     lease_done: bool,
     bytes: u64,
+    max_pos: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -525,11 +526,12 @@ impl Publisher {
         }
         let mut tables: BTreeSet<String> = p.parts.iter().map(|x| x.table.clone()).collect();
         let rows = inline.into_iter().chain(std::iter::repeat(None));
+        let mut any_new_waits = false;
         for (index, ((part, rows), dec)) in p.parts.into_iter().zip(rows).zip(decoded).enumerate() {
             if skip[index] {
                 continue;
             }
-            me.enqueue(
+            any_new_waits |= me.enqueue(
                 &mut st,
                 (ack, index),
                 &p.job,
@@ -588,7 +590,11 @@ impl Publisher {
             me.maybe_spawn_final_tags(&mut st, std::slice::from_ref(&p.job));
         }
         ack_due(&mut st, ack);
-        let woken = mark_ready(&mut st, std::slice::from_ref(&p.job));
+        let woken = if new_count == 0 || p.lease_done || any_new_waits {
+            mark_ready(&mut st, std::slice::from_ref(&p.job))
+        } else {
+            Vec::new()
+        };
         tables
             .iter()
             .chain(&woken)
@@ -661,7 +667,7 @@ impl Publisher {
             let ts = table_mut(&mut st, table);
             ts.next_seq += 1;
             (part.seq, part.table) = (ts.next_seq, table.to_string());
-            me.enqueue(
+            let _ = me.enqueue(
                 &mut st,
                 (ack, index),
                 &job,
@@ -819,10 +825,11 @@ impl Publisher {
                         serde_json::from_str::<Vec<(String, String, String, bool)>>(raw)
                 {
                     for (j, part, code, lim) in entries {
-                        recovered_codes
-                            .entry(j.clone())
-                            .or_default()
-                            .push((table.clone(), part, code));
+                        recovered_codes.entry(j.clone()).or_default().push((
+                            table.clone(),
+                            part,
+                            code,
+                        ));
                         if lim {
                             recovered_limited.insert(j);
                         }
@@ -864,10 +871,7 @@ impl Publisher {
                 merge_range(by_jp.entry((job, producer)).or_default(), lo..hi);
             }
             for ((job, producer), merged) in by_jp {
-                let hi = merged
-                    .first()
-                    .filter(|r| r.start == 0)
-                    .map_or(0, |r| r.end);
+                let hi = merged.first().filter(|r| r.start == 0).map_or(0, |r| r.end);
                 prefixes.push((job, table.clone(), producer, hi));
             }
         }
@@ -898,8 +902,7 @@ impl Publisher {
             let mut updates: Vec<(String, String)> = Vec::new();
             for (j, mut map) in by_job {
                 if let Ok(Some(jr)) = self.deps.catalog.job(&self.deps.project, &j).await {
-                    if let Ok(existing) =
-                        serde_json::from_str::<BTreeMap<String, u64>>(&jr.outputs)
+                    if let Ok(existing) = serde_json::from_str::<BTreeMap<String, u64>>(&jr.outputs)
                     {
                         for (t, v) in existing {
                             map.entry(t)
@@ -1176,7 +1179,7 @@ impl Publisher {
                 }
                 match fg_store::tables::indexes::index_blobs(&me.deps.tables).await {
                     Ok(Some(batch)) => {
-                        if me.submit_batch(batch).await.is_ok() {
+                        if matches!(me.submit_batch(batch).await, Ok(Ok(_))) {
                             // Re-check once so a delta that pushed segments past MAX_SEGMENTS
                             // triggers a size-tiered merge without waiting for another 65k rows.
                             let mut st = me.state.lock().unwrap();
@@ -1213,7 +1216,7 @@ impl Publisher {
                 }
                 match fg_store::tables::indexes::index_cache(&me.deps.tables, &table).await {
                     Ok(Some(batch)) => {
-                        if me.submit_batch(batch).await.is_ok() {
+                        if matches!(me.submit_batch(batch).await, Ok(Ok(_))) {
                             // Re-check once so multi-segment initial catchup (<= MAX_MERGE_ROWS
                             // per build) or post-delta tier merge finishes automatically.
                             let mut st = me.state.lock().unwrap();
@@ -1299,7 +1302,10 @@ impl Publisher {
         let mut batches: Vec<RecordBatch> = Vec::with_capacity(raw_batches.len() + 1);
         for b in raw_batches {
             if b.num_rows() > 0 {
-                batches.push(fg_store::tables::schema::align_to_schema(&b, &target_schema)?);
+                batches.push(fg_store::tables::schema::align_to_schema(
+                    &b,
+                    &target_schema,
+                )?);
             }
         }
         if let Some(pb) = pending_batch
@@ -1342,10 +1348,7 @@ impl Publisher {
         let mut del = CommitBatch::new(CALLS_RECENT, VersionKind::Move, Vec::new());
         del.rewrites = rewrites;
         self.state.lock().unwrap().calls_moved_pending = pending_len;
-        let res = self
-            .submit_batch(del)
-            .await
-            .map_err(|_| Error::Cancelled)?;
+        let res = self.submit_batch(del).await.map_err(|_| Error::Cancelled)?;
         if res.is_err() {
             self.state.lock().unwrap().calls_moved_pending = 0;
         }
@@ -1382,7 +1385,9 @@ impl Publisher {
                         if let Some(frags) = jp.lease_fragments.get(g) {
                             for (t, ids) in frags {
                                 candidates.insert(t.clone());
-                                out.entry(t.clone()).or_default().extend(ids.iter().copied());
+                                out.entry(t.clone())
+                                    .or_default()
+                                    .extend(ids.iter().copied());
                             }
                         }
                     }
@@ -1421,10 +1426,9 @@ impl Publisher {
             .jobs
             .values()
             .any(|jp| jp.leases.values().any(|(s, _)| *s == GenState::Running));
-        let any_inflight = st
-            .tables
-            .values()
-            .any(|ts| ts.in_flight || !ts.extras.is_empty() || ts.queues.values().any(|q| !q.parts.is_empty()));
+        let any_inflight = st.tables.values().any(|ts| {
+            ts.in_flight || !ts.extras.is_empty() || ts.queues.values().any(|q| !q.parts.is_empty())
+        });
         !any_running_lease && !any_inflight
     }
 
@@ -1498,7 +1502,12 @@ impl Publisher {
                     let still_alive = me
                         .upgrade()
                         .is_some_and(|p| p.state.lock().unwrap().jobs.contains_key(&job));
-                    if still_alive && tx.set_job_status(&project, &job, "running", None).await.is_ok() {
+                    if still_alive
+                        && tx
+                            .set_job_status(&project, &job, "running", None)
+                            .await
+                            .is_ok()
+                    {
                         let _ = tx.commit().await;
                     }
                 }
@@ -1682,7 +1691,7 @@ impl Publisher {
         rows: Option<RecordBatch>,
         (ids, schema, known): Decoded,
         (now, lease_done): (bool, bool),
-    ) {
+    ) -> bool {
         let table = part.table.clone();
         let ts = table_mut(st, &table);
         let declare_lock = ts.declare_lock.clone();
@@ -1704,11 +1713,13 @@ impl Publisher {
             .clone()
             .filter(|_| !failed && !deferred && table != BLOBS)
             .map(|b| self.inline_put(&table, declare_lock, generation, &part, b));
+        let max_pos = part_max_pos(&part, rows.as_ref());
         let (waits, bytes) = (
-            waits_of(st, &table, job, generation, &part, rows.as_ref()),
+            waits_of(st, &table, job, generation, &part, max_pos),
             rows.as_ref()
                 .map_or(0, |b| b.get_array_memory_size() as u64),
         );
+        let has_waits = !waits.is_empty();
         let mut q = QueuedPart {
             ack,
             index,
@@ -1729,13 +1740,15 @@ impl Publisher {
             now,
             lease_done,
             bytes,
+            max_pos,
         };
         st.inline_bytes += bytes;
         if let Some(jp) = st.jobs.get_mut(job) {
             jp.open += 1
         }
         if failed {
-            return drop_parts(st, vec![q]);
+            drop_parts(st, vec![q]);
+            return false;
         }
         if let Some(ids) = &q.ids {
             let frags: Vec<FragmentRef> = if q.part.files.is_empty() && q.inline.is_some() {
@@ -1756,7 +1769,10 @@ impl Publisher {
                         ));
                     }
                 }
-                Err(e) => return fail_part(st, q, &e),
+                Err(e) => {
+                    fail_part(st, q, &e);
+                    return false;
+                }
             }
         }
         for t in q.waits.iter().filter_map(wait_table) {
@@ -1776,6 +1792,7 @@ impl Publisher {
                 .unwrap_or(lq.parts.len());
             lq.parts.insert(pos, q);
         }
+        has_waits
     }
 
     async fn id_task(
@@ -1825,12 +1842,15 @@ impl Publisher {
                 })
             }
         });
-        match r {
+        let need_mark_ready = match r {
             Ok((u, n)) => {
                 if let Some(q) = find_part(&mut st, &table, generation, seq) {
                     q.upserts.extend(u);
                     q.noop.extend(n);
                     q.checking = false;
+                    !q.waits.is_empty()
+                } else {
+                    false
                 }
             }
             Err(e) => {
@@ -1846,9 +1866,14 @@ impl Publisher {
                 {
                     fail_part(&mut st, q, &e)
                 }
+                true
             }
-        }
-        let woken = mark_ready(&mut st, std::slice::from_ref(&job));
+        };
+        let woken = if need_mark_ready {
+            mark_ready(&mut st, std::slice::from_ref(&job))
+        } else {
+            Vec::new()
+        };
         std::iter::once(&table)
             .chain(&woken)
             .for_each(|t| self.maybe_start(&mut st, t));
@@ -1986,9 +2011,7 @@ impl Publisher {
             (_, _, Some(g)) => g,
             _ => return,
         };
-        if !at_once
-            && let Some((t, d)) = ts.probe
-        {
+        if !at_once && let Some((t, d)) = ts.probe {
             at = at.max(t + d)
         }
         if at <= now {
@@ -2101,11 +2124,12 @@ impl Publisher {
             self.deps.tables.forget_head(&table);
         }
         if let Some(mut b) = c.batch.take() {
-            let head = if table == CALLS_RECENT || matches!(b.maintenance, Some(Maintenance::Records)) {
-                Some(self.ensure_head(&table, None).await?)
-            } else {
-                self.deps.tables.head(&table).await.ok()
-            };
+            let head =
+                if table == CALLS_RECENT || matches!(b.maintenance, Some(Maintenance::Records)) {
+                    Some(self.ensure_head(&table, None).await?)
+                } else {
+                    self.deps.tables.head(&table).await.ok()
+                };
             if !b.rewrites.is_empty()
                 && let Some(h) = &head
             {
@@ -2145,8 +2169,7 @@ impl Publisher {
             );
             (c.old, c.moves, c.files.added) = (
                 head,
-                table == CALLS_RECENT
-                    && (b.kind == VersionKind::Move || !b.appends.is_empty()),
+                table == CALLS_RECENT && (b.kind == VersionKind::Move || !b.appends.is_empty()),
                 paths(&b.appends),
             );
             b.properties
@@ -2187,37 +2210,30 @@ impl Publisher {
                 }
             };
             if missing {
-                    let mut surviving = Vec::with_capacity(c.parts.len());
-                    let mut schema_opt: Option<SchemaRef> = None;
-                    let mut needs_widen = false;
-                    let mut b = CommitBatch::new(
-                        &table,
-                        c.kind.unwrap_or(VersionKind::Job),
-                        c.jobs.clone(),
-                    );
-                    b.tags = c.last_of.clone();
-                    for q in std::mem::take(&mut c.parts) {
-                        let gone: Vec<String> = {
-                            let st = self.state.lock().unwrap();
-                            q.known
-                                .iter()
-                                .filter(|k| st.deleted.contains(*k))
-                                .map(|k| k.to_hex())
-                                .collect()
-                        };
-                        if !gone.is_empty() {
-                            c.failed.push((q, Error::BlobGone { ids: gone }));
-                            continue;
-                        }
-                        let ps = q.schema.clone().expect("checked");
-                        match &schema_opt {
-                            None => schema_opt = Some(ps.clone()),
-                            Some(cur) => match fg_store::tables::schema::unify_part(
-                                &table,
-                                cur,
-                                &ps,
-                                &[],
-                            ) {
+                let mut surviving = Vec::with_capacity(c.parts.len());
+                let mut schema_opt: Option<SchemaRef> = None;
+                let mut needs_widen = false;
+                let mut b =
+                    CommitBatch::new(&table, c.kind.unwrap_or(VersionKind::Job), c.jobs.clone());
+                b.tags = c.last_of.clone();
+                for q in std::mem::take(&mut c.parts) {
+                    let gone: Vec<String> = {
+                        let st = self.state.lock().unwrap();
+                        q.known
+                            .iter()
+                            .filter(|k| st.deleted.contains(*k))
+                            .map(|k| k.to_hex())
+                            .collect()
+                    };
+                    if !gone.is_empty() {
+                        c.failed.push((q, Error::BlobGone { ids: gone }));
+                        continue;
+                    }
+                    let ps = q.schema.clone().expect("checked");
+                    match &schema_opt {
+                        None => schema_opt = Some(ps.clone()),
+                        Some(cur) => {
+                            match fg_store::tables::schema::unify_part(&table, cur, &ps, &[]) {
                                 Ok(u) => {
                                     if !u.widen.is_empty() {
                                         needs_widen = true;
@@ -2234,90 +2250,90 @@ impl Publisher {
                                     }
                                     continue;
                                 }
-                            },
-                        }
-                        for f in &q.part.files {
-                            for w in &f.files {
-                                let key = w.path.strip_prefix("data/").unwrap_or(&w.path);
-                                b.file_schemas.insert(key.to_string(), ps.clone());
                             }
                         }
-                        b.appends.extend(q.part.files.clone());
-                        surviving.push(q);
                     }
-                    c.parts = surviving;
-                    if !needs_widen
-                        && let Some(create_schema) = schema_opt
+                    for f in &q.part.files {
+                        for w in &f.files {
+                            let key = w.path.strip_prefix("data/").unwrap_or(&w.path);
+                            b.file_schemas.insert(key.to_string(), ps.clone());
+                        }
+                    }
+                    b.appends.extend(q.part.files.clone());
+                    surviving.push(q);
+                }
+                c.parts = surviving;
+                if !needs_widen && let Some(create_schema) = schema_opt {
+                    let kind = if table.starts_with("cache:") {
+                        fg_store::TableKind::Cache
+                    } else {
+                        self.deps
+                            .tables
+                            .kind(&table)
+                            .unwrap_or(fg_store::TableKind::Output)
+                    };
+                    self.deps.tables.set_kind(&table, kind);
+                    c.old = None;
+                    b.create_schema = Some(create_schema);
+                    let mut cycle_refs: HashMap<(u64, u32), u64> = HashMap::new();
+                    for (idx, f) in b.appends.iter().enumerate() {
+                        if let FragmentRef::Job { generation, n } = f.fragment {
+                            cycle_refs.insert((generation, n), idx as u64);
+                        }
+                    }
                     {
-                        let kind = if table.starts_with("cache:") {
-                            fg_store::TableKind::Cache
-                        } else {
-                            self.deps
-                                .tables
-                                .kind(&table)
-                                .unwrap_or(fg_store::TableKind::Output)
-                        };
-                        self.deps.tables.set_kind(&table, kind);
-                        c.old = None;
-                        b.create_schema = Some(create_schema);
-                        let mut cycle_refs: HashMap<(u64, u32), u64> = HashMap::new();
-                        for (idx, f) in b.appends.iter().enumerate() {
-                            if let FragmentRef::Job { generation, n } = f.fragment {
-                                cycle_refs.insert((generation, n), idx as u64);
+                        let st = self.state.lock().unwrap();
+                        let mut valid_whole = Vec::with_capacity(c.whole.len());
+                        for ack in std::mem::take(&mut c.whole) {
+                            let Some(pa) = st.acks.get(&ack) else {
+                                continue;
+                            };
+                            if !pa.dropped
+                                && !pa.failed
+                                && !c.failed.iter().any(|(q, _)| q.ack == ack)
+                            {
+                                c.records.calls.extend(pa.calls.iter().cloned());
+                                c.records.covered.extend(pa.covered.iter().cloned());
+                                c.ranges.extend(pa.ranges.iter().cloned());
+                                valid_whole.push(ack);
                             }
                         }
-                        {
-                            let st = self.state.lock().unwrap();
-                            let mut valid_whole = Vec::with_capacity(c.whole.len());
-                            for ack in std::mem::take(&mut c.whole) {
-                                let Some(pa) = st.acks.get(&ack) else {
-                                    continue;
-                                };
-                                if !pa.dropped
-                                    && !pa.failed
-                                    && !c.failed.iter().any(|(q, _)| q.ack == ack)
-                                {
-                                    c.records.calls.extend(pa.calls.iter().cloned());
-                                    c.records.covered.extend(pa.covered.iter().cloned());
-                                    c.ranges.extend(pa.ranges.iter().cloned());
-                                    valid_whole.push(ack);
+                        c.whole = valid_whole;
+                        for cv in c.records.covered.iter_mut() {
+                            if let FragmentRef::Job { generation, n } = cv.fragment {
+                                let resolved = st
+                                    .tables
+                                    .get(&cv.table)
+                                    .and_then(|t| t.refs.ids.get(&(generation, n)).copied())
+                                    .or_else(|| {
+                                        (cv.table == table)
+                                            .then(|| cycle_refs.get(&(generation, n)).copied())
+                                            .flatten()
+                                    });
+                                if let Some(id) = resolved {
+                                    cv.fragment = FragmentRef::Id(id);
                                 }
                             }
-                            c.whole = valid_whole;
-                            for cv in c.records.covered.iter_mut() {
-                                if let FragmentRef::Job { generation, n } = cv.fragment {
-                                    let resolved = st
-                                        .tables
-                                        .get(&cv.table)
-                                        .and_then(|t| t.refs.ids.get(&(generation, n)).copied())
-                                        .or_else(|| {
-                                            (cv.table == table)
-                                                .then(|| cycle_refs.get(&(generation, n)).copied())
-                                                .flatten()
-                                        });
-                                    if let Some(id) = resolved {
-                                        cv.fragment = FragmentRef::Id(id);
-                                    }
-                                }
-                            }
-                            b.properties.extend(properties(&st, c));
                         }
-                        b.records = Records {
-                            calls: [c.records.calls.clone(), c.hit_calls.clone()].concat(),
-                            covered: c.records.covered.clone(),
-                        };
-                        c.files.added = paths(&b.appends);
-                        return Ok(Some(b));
+                        b.properties.extend(properties(&st, c));
                     }
-                    if c.parts.is_empty() {
-                        return Ok(None);
-                    }
+                    b.records = Records {
+                        calls: [c.records.calls.clone(), c.hit_calls.clone()].concat(),
+                        covered: c.records.covered.clone(),
+                    };
+                    c.files.added = paths(&b.appends);
+                    return Ok(Some(b));
+                }
+                if c.parts.is_empty() {
+                    return Ok(None);
+                }
             }
         }
-        let hint_schema = c
-            .parts
-            .iter()
-            .find_map(|q| q.schema.clone().or_else(|| q.inline.as_ref().map(|b| b.schema())));
+        let hint_schema = c.parts.iter().find_map(|q| {
+            q.schema
+                .clone()
+                .or_else(|| q.inline.as_ref().map(|b| b.schema()))
+        });
         let mut head = self.ensure_head(&table, hint_schema.as_ref()).await?;
         let store = self.store_for(&table)?;
         let history = {
@@ -2416,10 +2432,8 @@ impl Publisher {
                                 )
                                 .await?;
                                 if let Some(ps) = &schema {
-                                    self.apply_part_schema(
-                                        &table, &mut head, &mut b, &mut x, ps,
-                                    )
-                                    .await?;
+                                    self.apply_part_schema(&table, &mut head, &mut b, &mut x, ps)
+                                        .await?;
                                 }
                                 if let Some(d) = &del {
                                     dels.extend(
@@ -2433,7 +2447,8 @@ impl Publisher {
                                         .await?,
                                     );
                                 }
-                                let written_schema = schema.clone().unwrap_or_else(|| head.schema.clone());
+                                let written_schema =
+                                    schema.clone().unwrap_or_else(|| head.schema.clone());
                                 for f in &part.files {
                                     for w in &f.files {
                                         let key = w.path.strip_prefix("data/").unwrap_or(&w.path);
@@ -2457,10 +2472,8 @@ impl Publisher {
                                 )
                                 .await?;
                                 if let Some(ps) = &schema {
-                                    self.apply_part_schema(
-                                        &table, &mut head, &mut b, &mut x, ps,
-                                    )
-                                    .await?;
+                                    self.apply_part_schema(&table, &mut head, &mut b, &mut x, ps)
+                                        .await?;
                                 }
                                 let dels = match &del {
                                     Some(d) => {
@@ -2475,7 +2488,8 @@ impl Publisher {
                                     }
                                     None => Vec::new(),
                                 };
-                                let written_schema = schema.clone().unwrap_or_else(|| head.schema.clone());
+                                let written_schema =
+                                    schema.clone().unwrap_or_else(|| head.schema.clone());
                                 for f in &part.files {
                                     for w in &f.files {
                                         let key = w.path.strip_prefix("data/").unwrap_or(&w.path);
@@ -2595,10 +2609,7 @@ impl Publisher {
         // coverage rows resolve before being written into the Lance records sidecar.
         let m = head.dataset.manifest();
         let by_frags = m.fragments.iter().map(|f| f.id + 1).max().unwrap_or(0);
-        let next_frag = m
-            .max_fragment_id
-            .map_or(0, |m| m as u64 + 1)
-            .max(by_frags);
+        let next_frag = m.max_fragment_id.map_or(0, |m| m as u64 + 1).max(by_frags);
         let mut cycle_refs: HashMap<(u64, u32), u64> = HashMap::new();
         for (idx, f) in b
             .appends
@@ -2619,10 +2630,7 @@ impl Publisher {
                 let Some(pa) = st.acks.get(&ack) else {
                     continue;
                 };
-                if !pa.dropped
-                    && !pa.failed
-                    && !c.failed.iter().any(|(q, _)| q.ack == ack)
-                {
+                if !pa.dropped && !pa.failed && !c.failed.iter().any(|(q, _)| q.ack == ack) {
                     c.records.calls.extend(pa.calls.iter().cloned());
                     c.records.covered.extend(pa.covered.iter().cloned());
                     c.ranges.extend(pa.ranges.iter().cloned());
@@ -2722,16 +2730,17 @@ impl Publisher {
             .field_with_name(col_name)
             .is_ok_and(fg_store::tables::schema::is_no_values);
         let col_fid = head.dataset.schema().field(col_name).map(|f| f.id);
-        let one_schema = Arc::new(arrow_schema::Schema::new(vec![w.clone().with_nullable(true)]));
+        let one_schema = Arc::new(arrow_schema::Schema::new(vec![
+            w.clone().with_nullable(true),
+        ]));
         let mut files = Vec::new();
         for frag in head.dataset.manifest().fragments.iter() {
             let nrows = frag.physical_rows.unwrap_or(0) as u64;
             if nrows == 0 {
                 continue;
             }
-            let has_col = col_fid.is_some_and(|fid| {
-                frag.files.iter().any(|df| df.fields.contains(&fid))
-            });
+            let has_col =
+                col_fid.is_some_and(|fid| frag.files.iter().any(|df| df.fields.contains(&fid)));
             let wire = if is_none_col || !has_col {
                 fg_store::tables::schema::null_file(&store, table, w, nrows).await?
             } else {
@@ -2824,8 +2833,8 @@ impl Publisher {
         let blob_meta = table == BLOBS && q.part.pack.is_some() && q.inline.is_some();
         let (mut files, mut widened, mut written_schema) =
             (q.part.files.clone(), None, None::<SchemaRef>);
-        let op_frag_id = (q.part.kind == PartKind::OpFiles).then(|| {
-            match q.part.files.first().map(|f| f.fragment) {
+        let op_frag_id = (q.part.kind == PartKind::OpFiles)
+            .then(|| match q.part.files.first().map(|f| f.fragment) {
                 Some(FragmentRef::Id(id)) => Some(id),
                 Some(FragmentRef::Job { generation, n }) => self
                     .state
@@ -2835,8 +2844,8 @@ impl Publisher {
                     .get(&table)
                     .and_then(|t| t.refs.ids.get(&(generation, n)).copied()),
                 None => None,
-            }
-        }).flatten();
+            })
+            .flatten();
         if q.part.kind == PartKind::OpFiles
             && let Some(rows) = q
                 .inline
@@ -2957,9 +2966,7 @@ impl Publisher {
                 }
             }
         }
-        if blob_meta
-            && let Some(rows) = q.inline.as_ref().filter(|r| r.num_rows() > 0)
-        {
+        if blob_meta && let Some(rows) = q.inline.as_ref().filter(|r| r.num_rows() > 0) {
             x.blob_batches.push(rows.clone());
         }
         if packed || blob_meta {
@@ -3036,7 +3043,9 @@ impl Publisher {
                     }
                     jp.packs_done.extend(q.part.pack.clone());
                     if matches!(q.part.kind, PartKind::Append | PartKind::Update)
-                        && let Some(hi) = part_max_pos(&q.part, q.inline.as_ref())
+                        && let Some(hi) = q
+                            .max_pos
+                            .or_else(|| part_max_pos(&q.part, q.inline.as_ref()))
                     {
                         let entry = jp.table_max_pos.entry(table.clone()).or_insert(0);
                         if hi > *entry {
@@ -3474,15 +3483,16 @@ impl Publisher {
             .filter(|&s| s > 0);
         let size = match held_size {
             Some(s) => s,
-            None => self
-                .deps
-                .tables
-                .versions(table)
-                .await?
-                .into_iter()
-                .find(|v| v.version == version)
-                .ok_or_else(|| Error::VersionGone(format!("version {version} of {table}")))?
-                .manifest_size,
+            None => {
+                self.deps
+                    .tables
+                    .versions(table)
+                    .await?
+                    .into_iter()
+                    .find(|v| v.version == version)
+                    .ok_or_else(|| Error::VersionGone(format!("version {version} of {table}")))?
+                    .manifest_size
+            }
         };
         self.deps.tables.tag_put(table, job, version, size).await
     }
@@ -3597,7 +3607,8 @@ async fn merge_partial_cells(
         })
         .collect();
     let placed = RecordBatch::try_new(schema, cols?).map_err(Error::storage)?;
-    let merged = fg_store::tables::write::merged_with_old(&head.dataset, id, &fields, placed).await?;
+    let merged =
+        fg_store::tables::write::merged_with_old(&head.dataset, id, &fields, placed).await?;
     let keep: Vec<usize> = (0..merged.num_columns())
         .filter(|&i| merged.schema().field(i).name() != "_pos")
         .collect();
@@ -3708,11 +3719,15 @@ async fn ensure_table_head(
     // `head` itself; calling `declare` directly avoids a duplicate LIST round trip on create.
     let fixed = match table {
         BLOBS => Some((fg_store::blobs::blobs_schema(), fg_store::TableKind::Blobs)),
-        "fg.errors" => Some((fg_store::system::errors_schema(), fg_store::TableKind::System)),
+        "fg.errors" => Some((
+            fg_store::system::errors_schema(),
+            fg_store::TableKind::System,
+        )),
         "fg.logs" => Some((fg_store::system::logs_schema(), fg_store::TableKind::System)),
-        "fg.calls" | CALLS_RECENT => {
-            Some((fg_store::system::calls_schema(), fg_store::TableKind::System))
-        }
+        "fg.calls" | CALLS_RECENT => Some((
+            fg_store::system::calls_schema(),
+            fg_store::TableKind::System,
+        )),
         _ => None,
     };
     if let Some((schema, kind)) = fixed {
@@ -3751,10 +3766,9 @@ fn same_data_type_shape(a: &arrow_schema::DataType, b: &arrow_schema::DataType) 
         }
         (D::Struct(fa), D::Struct(fb)) => {
             fa.len() == fb.len()
-                && fa
-                    .iter()
-                    .zip(fb.iter())
-                    .all(|(x, y)| x.name() == y.name() && same_data_type_shape(x.data_type(), y.data_type()))
+                && fa.iter().zip(fb.iter()).all(|(x, y)| {
+                    x.name() == y.name() && same_data_type_shape(x.data_type(), y.data_type())
+                })
         }
         (D::Map(fa, sa), D::Map(fb, sb)) => {
             sa == sb && same_data_type_shape(fa.data_type(), fb.data_type())
@@ -4085,13 +4099,23 @@ fn apply_ranges(st: &mut State, ack: u64) {
     let Some(jp) = st.jobs.get_mut(&pa.job) else {
         return;
     };
+    let mut touched: BTreeSet<(String, String)> = BTreeSet::new();
     for r in &pa.ranges {
-        let p = jp
-            .prefixes
-            .entry((r.table.clone(), r.producer.clone()))
-            .or_default();
-        merge_range(&mut p.committed, r.lo..r.hi);
-        p.prefix = prefix_of(&p.leased, &p.committed);
+        if r.lo < r.hi {
+            let key = (r.table.clone(), r.producer.clone());
+            jp.prefixes
+                .entry(key.clone())
+                .or_default()
+                .committed
+                .push(r.lo..r.hi);
+            touched.insert(key);
+        }
+    }
+    for key in touched {
+        if let Some(p) = jp.prefixes.get_mut(&key) {
+            coalesce_ranges(&mut p.committed);
+            p.prefix = prefix_of(&p.leased, &p.committed);
+        }
     }
 }
 
@@ -4136,7 +4160,7 @@ fn waits_of(
     job: &str,
     generation: u64,
     part: &Part,
-    inline: Option<&RecordBatch>,
+    max_pos: Option<u64>,
 ) -> Vec<WaitKey> {
     let mut out = Vec::new();
     for d in &part.depends_on {
@@ -4166,7 +4190,7 @@ fn waits_of(
     }
     if matches!(part.kind, PartKind::Append | PartKind::Update)
         && let Some(base) = st.jobs.get(job).and_then(|jp| jp.of_bases.get(table))
-        && let Some(pos) = part_max_pos(part, inline)
+        && let Some(pos) = max_pos
     {
         out.push(WaitKey::BasePos {
             job: job.to_string(),
@@ -4268,158 +4292,411 @@ fn wait_table(w: &WaitKey) -> Option<String> {
     }
 }
 
-fn carries_fields(
-    (job, part_table): (&str, &str),
-    part_kind: PartKind,
-    part_files: &[FileRef],
-    part_pack: Option<&str>,
-    max_pos: Option<u64>,
-    pa: Option<&PendingAck>,
-    w: &WaitKey,
-) -> bool {
-    let files = |kind: PartKind, frag: &FragmentRef, col: Option<&String>| {
-        part_kind == kind
-            && part_files.iter().any(|f| {
-                f.fragment == *frag
-                    && col.is_none_or(|c| f.files.iter().any(|w| w.columns.contains(c)))
-            })
-    };
-    match w {
-        WaitKey::Rows {
-            job: wjob,
-            table,
-            producer,
-            pos,
-        } => {
-            job == *wjob
-                && pa.is_some_and(|a| {
-                    a.ranges.iter().any(|r| {
-                        r.table == *table && r.producer == *producer && r.lo <= *pos && *pos < r.hi
-                    })
-                })
+/// Indexed lookup of which queued/in-flight parts carry each `WaitKey`, avoiding O(M^2) scans
+/// inside `mark_ready` and `drain` when thousands of parts queue behind a busy table.
+#[derive(Default)]
+struct WaitProviders<'a> {
+    by_pack: HashMap<&'a str, Vec<usize>>,
+    by_call: HashMap<&'a str, Vec<usize>>,
+    by_cells: HashMap<(&'a str, &'a str, FragmentRef), Vec<usize>>,
+    by_append: HashMap<(&'a str, u64, u32), Vec<usize>>,
+    /// Keyed by `(job, table, producer)`: `(lo, hi, node_id)` sorted by `lo`, with prefix-max `hi`.
+    by_rows: HashMap<(&'a str, &'a str, &'a str), (Vec<(u64, u64, usize)>, Vec<u64>)>,
+    /// Keyed by `(job, table)`: alive `(max_pos, node_id)` pairs.
+    by_base_pos: HashMap<(&'a str, &'a str), BTreeSet<(u64, usize)>>,
+}
+
+impl<'a> WaitProviders<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn add_part(
+        &mut self,
+        id: usize,
+        job: &'a str,
+        table: &'a str,
+        kind: PartKind,
+        files: &'a [FileRef],
+        pack: Option<&'a str>,
+        max_pos: Option<u64>,
+        pa: Option<&'a PendingAck>,
+    ) {
+        if let Some(p) = pack {
+            self.by_pack.entry(p).or_default().push(id);
         }
-        WaitKey::Call { call } => pa.is_some_and(|a| a.calls.iter().any(|c| c.id == *call)),
-        WaitKey::Cells {
-            table,
-            column,
-            fragment,
-        } => part_table == *table && files(PartKind::OpFiles, fragment, Some(column)),
-        WaitKey::BlobPack { pack } => part_pack == Some(pack.as_str()),
-        WaitKey::Append {
-            table,
-            generation,
-            n,
-        } => {
-            part_table == *table
-                && files(
-                    PartKind::Append,
-                    &FragmentRef::Job {
-                        generation: *generation,
-                        n: *n,
-                    },
-                    None,
-                )
+        if let Some(a) = pa {
+            for c in &a.calls {
+                self.by_call.entry(c.id.as_str()).or_default().push(id);
+            }
+            for r in &a.ranges {
+                if r.lo < r.hi {
+                    self.by_rows
+                        .entry((job, r.table.as_str(), r.producer.as_str()))
+                        .or_default()
+                        .0
+                        .push((r.lo, r.hi, id));
+                }
+            }
         }
-        WaitKey::BasePos {
-            job: wjob,
-            table,
-            pos,
-        } => {
-            job == *wjob
-                && part_table == *table
-                && matches!(part_kind, PartKind::Append | PartKind::Update)
-                && max_pos.is_some_and(|hi| hi >= *pos)
+        match kind {
+            PartKind::OpFiles => {
+                for f in files {
+                    for w in &f.files {
+                        for col in &w.columns {
+                            self.by_cells
+                                .entry((table, col.as_str(), f.fragment))
+                                .or_default()
+                                .push(id);
+                        }
+                    }
+                }
+            }
+            PartKind::Append => {
+                for f in files {
+                    if let FragmentRef::Job { generation, n } = f.fragment {
+                        self.by_append
+                            .entry((table, generation, n))
+                            .or_default()
+                            .push(id);
+                    }
+                }
+                if let Some(hi) = max_pos {
+                    self.by_base_pos
+                        .entry((job, table))
+                        .or_default()
+                        .insert((hi, id));
+                }
+            }
+            PartKind::Update => {
+                if let Some(hi) = max_pos {
+                    self.by_base_pos
+                        .entry((job, table))
+                        .or_default()
+                        .insert((hi, id));
+                }
+            }
+            PartKind::Delete => {}
         }
     }
-}
 
-fn carries(q: &QueuedPart, pa: Option<&PendingAck>, w: &WaitKey) -> bool {
-    carries_fields(
-        (&q.job, &q.part.table),
-        q.part.kind,
-        &q.part.files,
-        q.part.pack.as_deref(),
-        part_max_pos(&q.part, q.inline.as_ref()),
-        pa,
-        w,
-    )
-}
+    fn finalize(&mut self) {
+        for (ranges, pref_hi) in self.by_rows.values_mut() {
+            ranges.sort_unstable_by_key(|&(lo, hi, id)| (lo, hi, id));
+            pref_hi.clear();
+            pref_hi.reserve(ranges.len());
+            let mut max_hi = 0u64;
+            for &(_, hi, _) in ranges.iter() {
+                max_hi = max_hi.max(hi);
+                pref_hi.push(max_hi);
+            }
+        }
+    }
 
-fn flight_carries(f: &FlightPart, pa: Option<&PendingAck>, w: &WaitKey) -> bool {
-    carries_fields(
-        (&f.job, &f.table),
-        f.kind,
-        &f.files,
-        f.pack.as_deref(),
-        f.max_pos,
-        pa,
-        w,
-    )
+    /// Appends all provider node ids satisfying `w` (for non-`BasePos` waits), deduplicated.
+    fn collect_non_base(&self, w: &WaitKey, out: &mut Vec<usize>) {
+        out.clear();
+        match w {
+            WaitKey::BlobPack { pack } => {
+                if let Some(v) = self.by_pack.get(pack.as_str()) {
+                    out.extend_from_slice(v);
+                }
+            }
+            WaitKey::Call { call } => {
+                if let Some(v) = self.by_call.get(call.as_str()) {
+                    out.extend_from_slice(v);
+                }
+            }
+            WaitKey::Cells {
+                table,
+                column,
+                fragment,
+            } => {
+                if let Some(v) = self
+                    .by_cells
+                    .get(&(table.as_str(), column.as_str(), *fragment))
+                {
+                    out.extend_from_slice(v);
+                }
+            }
+            WaitKey::Append {
+                table,
+                generation,
+                n,
+            } => {
+                if let Some(v) = self.by_append.get(&(table.as_str(), *generation, *n)) {
+                    out.extend_from_slice(v);
+                }
+            }
+            WaitKey::Rows {
+                job,
+                table,
+                producer,
+                pos,
+            } => {
+                if let Some((ranges, pref_hi)) =
+                    self.by_rows
+                        .get(&(job.as_str(), table.as_str(), producer.as_str()))
+                {
+                    let mut i = ranges.partition_point(|&(lo, _, _)| lo <= *pos);
+                    while i > 0 {
+                        i -= 1;
+                        if pref_hi[i] <= *pos {
+                            break;
+                        }
+                        if ranges[i].1 > *pos {
+                            out.push(ranges[i].2);
+                        }
+                    }
+                }
+            }
+            WaitKey::BasePos { .. } => {}
+        }
+        if out.len() > 1 {
+            out.sort_unstable();
+            out.dedup();
+        }
+    }
+
+    fn has_any(&self, w: &WaitKey) -> bool {
+        match w {
+            WaitKey::BlobPack { pack } => self.by_pack.contains_key(pack.as_str()),
+            WaitKey::Call { call } => self.by_call.contains_key(call.as_str()),
+            WaitKey::Cells {
+                table,
+                column,
+                fragment,
+            } => self
+                .by_cells
+                .contains_key(&(table.as_str(), column.as_str(), *fragment)),
+            WaitKey::Append {
+                table,
+                generation,
+                n,
+            } => self
+                .by_append
+                .contains_key(&(table.as_str(), *generation, *n)),
+            WaitKey::Rows {
+                job,
+                table,
+                producer,
+                pos,
+            } => {
+                if let Some((ranges, pref_hi)) =
+                    self.by_rows
+                        .get(&(job.as_str(), table.as_str(), producer.as_str()))
+                {
+                    let i = ranges.partition_point(|&(lo, _, _)| lo <= *pos);
+                    i > 0 && pref_hi[i - 1] > *pos
+                } else {
+                    false
+                }
+            }
+            WaitKey::BasePos { job, table, pos } => self
+                .by_base_pos
+                .get(&(job.as_str(), table.as_str()))
+                .and_then(|s| s.last())
+                .is_some_and(|&(hi, _)| hi >= *pos),
+        }
+    }
 }
 
 /// 6.16. changed: takes the jobs to look at (empty: all) and returns the tables to wake.
 fn mark_ready(st: &mut State, jobs: &[String]) -> Vec<String> {
-    let (mut woken, mut blocked, mut gone) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+    let mut woken: BTreeSet<String> = BTreeSet::new();
+    let mut blocked: BTreeSet<String> = BTreeSet::new();
+    // Single pass: collect only parts that actually have met waits (by direct queue index,
+    // avoiding O(M^2) `find_part` rescans) and jobs with at least one unchecking blocked part.
+    let mut met_updates: Vec<(String, u64, usize, Vec<WaitKey>)> = Vec::new();
     for (t, ts) in &st.tables {
-        for (g, p) in ts
-            .queues
-            .iter()
-            .flat_map(|(g, q)| q.parts.iter().map(move |p| (g, p)))
+        for (&g, q) in &ts.queues {
+            for (idx, p) in q.parts.iter().enumerate() {
+                if p.waits.is_empty() || (!jobs.is_empty() && !jobs.contains(&p.job)) {
+                    continue;
+                }
+                let mut met_now: Vec<WaitKey> = Vec::new();
+                let mut unmet = 0usize;
+                for w in &p.waits {
+                    if met(st, w) {
+                        met_now.push(w.clone());
+                    } else {
+                        unmet += 1;
+                    }
+                }
+                if !met_now.is_empty() {
+                    met_updates.push((t.clone(), g, idx, met_now));
+                }
+                if unmet > 0 && !p.checking {
+                    blocked.insert(p.job.clone());
+                }
+            }
+        }
+    }
+    for (t, g, idx, met_now) in met_updates {
+        if let Some(p) = st
+            .tables
+            .get_mut(&t)
+            .and_then(|ts| ts.queues.get_mut(&g)?.parts.get_mut(idx))
         {
-            if !p.waits.is_empty() && (jobs.is_empty() || jobs.contains(&p.job)) {
-                gone.push((
-                    t.clone(),
-                    *g,
-                    p.part.seq,
-                    p.waits
-                        .iter()
-                        .filter(|w| met(st, w))
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                ));
+            p.waits.retain(|w| !met_now.contains(w));
+            if p.waits.is_empty() {
+                woken.insert(t);
             }
         }
     }
-    for (t, g, seq, met_now) in gone {
-        let Some(p) = find_part(st, &t, g, seq) else {
-            continue;
-        };
-        p.waits.retain(|w| !met_now.contains(w));
-        if p.waits.is_empty() {
-            woken.insert(t)
-        } else {
-            blocked.insert(p.job.clone())
-        };
-    }
+    // Cycle detection (spec 6.16): find the maximal subset of unchecking blocked parts of `job`
+    // where every member is at queue index 0 or immediately behind another member, and every wait
+    // of every member is carried by some member. Computed in O((M + E) log M) via reverse-edge
+    // worklist peeling instead of O(M^3) repeated quadratic scans.
     for job in blocked {
-        let mut set: Vec<(String, u64, usize)> = Vec::new();
-        for (t, ts) in &st.tables {
-            for (g, q) in &ts.queues {
-                set.extend(
-                    q.parts
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, p)| p.job == job && !p.checking && !p.waits.is_empty())
-                        .map(|(i, _)| (t.clone(), *g, i)),
-                );
+        let forced_nodes: Vec<(String, u64, usize)> = {
+            let mut nodes: Vec<(&str, u64, usize)> = Vec::new();
+            let mut queue_ok: Vec<bool> = Vec::new();
+            let mut next_node: Vec<Option<usize>> = Vec::new();
+            let mut providers = WaitProviders::default();
+            for (t, ts) in &st.tables {
+                for (&g, q) in &ts.queues {
+                    let mut prev_added: Option<(usize, usize)> = None;
+                    for (i, p) in q.parts.iter().enumerate() {
+                        if p.job != job || p.checking || p.waits.is_empty() {
+                            continue;
+                        }
+                        let id = nodes.len();
+                        nodes.push((t.as_str(), g, i));
+                        next_node.push(None);
+                        let ok = if i == 0 {
+                            true
+                        } else if let Some((prev_i, prev_id)) = prev_added
+                            && prev_i + 1 == i
+                        {
+                            next_node[prev_id] = Some(id);
+                            true
+                        } else {
+                            false
+                        };
+                        queue_ok.push(ok);
+                        prev_added = Some((i, id));
+                        providers.add_part(
+                            id,
+                            &p.job,
+                            &p.part.table,
+                            p.part.kind,
+                            &p.part.files,
+                            p.part.pack.as_deref(),
+                            p.max_pos,
+                            st.acks.get(&p.ack),
+                        );
+                    }
+                }
             }
-        }
-        loop {
-            let at: HashSet<(String, u64, usize)> = set.iter().cloned().collect();
-            let part = |(t, g, i): &(String, u64, usize)| &st.tables[t].queues[g].parts[*i];
-            let before = set.len();
-            set.retain(|m| {
-                (m.2 == 0 || at.contains(&(m.0.clone(), m.1, m.2 - 1)))
-                    && part(m).waits.iter().all(|w| {
-                        at.iter()
-                            .any(|o| carries(part(o), st.acks.get(&part(o).ack), w))
-                    })
-            });
-            if set.len() == before {
-                break;
+            let m = nodes.len();
+            if m == 0 {
+                Vec::new()
+            } else {
+                providers.finalize();
+                let mut alive = vec![true; m];
+                let mut dead_q: VecDeque<usize> = VecDeque::new();
+                let mut wait_counts: Vec<Vec<usize>> = vec![Vec::new(); m];
+                let mut dependents: Vec<Vec<(usize, usize)>> = vec![Vec::new(); m];
+                let mut base_pos_waiters: HashMap<(&str, &str), Vec<(u64, usize)>> = HashMap::new();
+                let mut scratch: Vec<usize> = Vec::new();
+                for (u, &(t, g, i)) in nodes.iter().enumerate() {
+                    if !queue_ok[u] {
+                        alive[u] = false;
+                        dead_q.push_back(u);
+                        continue;
+                    }
+                    let p = &st.tables[t].queues[&g].parts[i];
+                    for w in &p.waits {
+                        if let WaitKey::BasePos {
+                            job: wj,
+                            table: wt,
+                            pos,
+                        } = w
+                        {
+                            let max_hi = providers
+                                .by_base_pos
+                                .get(&(wj.as_str(), wt.as_str()))
+                                .and_then(|s| s.last())
+                                .map(|&(hi, _)| hi);
+                            if max_hi.is_none_or(|hi| hi < *pos) {
+                                alive[u] = false;
+                                dead_q.push_back(u);
+                                break;
+                            }
+                            base_pos_waiters
+                                .entry((wj.as_str(), wt.as_str()))
+                                .or_default()
+                                .push((*pos, u));
+                        } else {
+                            providers.collect_non_base(w, &mut scratch);
+                            if scratch.is_empty() {
+                                alive[u] = false;
+                                dead_q.push_back(u);
+                                break;
+                            }
+                            let slot = wait_counts[u].len();
+                            wait_counts[u].push(scratch.len());
+                            for &prov in &scratch {
+                                dependents[prov].push((u, slot));
+                            }
+                        }
+                    }
+                }
+                let mut base_pos_cursors: HashMap<(&str, &str), (Vec<(u64, usize)>, usize)> =
+                    base_pos_waiters
+                        .into_iter()
+                        .map(|(k, mut v)| {
+                            v.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                            (k, (v, 0usize))
+                        })
+                        .collect();
+                while let Some(d) = dead_q.pop_front() {
+                    if let Some(nxt) = next_node[d]
+                        && alive[nxt]
+                    {
+                        alive[nxt] = false;
+                        dead_q.push_back(nxt);
+                    }
+                    for &(u, slot) in &dependents[d] {
+                        if wait_counts[u][slot] > 0 {
+                            wait_counts[u][slot] -= 1;
+                            if wait_counts[u][slot] == 0 && alive[u] {
+                                alive[u] = false;
+                                dead_q.push_back(u);
+                            }
+                        }
+                    }
+                    let (dt, dg, di) = nodes[d];
+                    let dp = &st.tables[dt].queues[&dg].parts[di];
+                    if matches!(dp.part.kind, PartKind::Append | PartKind::Update)
+                        && let Some(hi) = dp.max_pos
+                    {
+                        let key = (dp.job.as_str(), dp.part.table.as_str());
+                        if let Some(set) = providers.by_base_pos.get_mut(&key) {
+                            set.remove(&(hi, d));
+                            let new_max = set.last().map(|&(p, _)| p);
+                            if let Some((waiters, cursor)) = base_pos_cursors.get_mut(&key) {
+                                while *cursor < waiters.len()
+                                    && new_max.is_none_or(|m| waiters[*cursor].0 > m)
+                                {
+                                    let u = waiters[*cursor].1;
+                                    *cursor += 1;
+                                    if alive[u] {
+                                        alive[u] = false;
+                                        dead_q.push_back(u);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                nodes
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(u, _)| alive[*u])
+                    .map(|(_, (t, g, i))| (t.to_string(), g, i))
+                    .collect()
             }
-        }
-        for (t, g, i) in set {
+        };
+        for (t, g, i) in forced_nodes {
             if let Some(p) = st
                 .tables
                 .get_mut(&t)
@@ -4452,56 +4729,89 @@ fn drain(st: &mut State, job: &str) {
         return;
     }
     loop {
-        let lost = |st: &State, w: &WaitKey| {
-            let queued = st
-                .tables
-                .values()
-                .flat_map(|ts| ts.queues.values())
-                .flat_map(|q| &q.parts)
-                .any(|p| carries(p, st.acks.get(&p.ack), w));
-            let in_flight = st
-                .tables
-                .values()
-                .flat_map(|ts| &ts.flight_parts)
-                .any(|f| flight_carries(f, st.acks.get(&f.ack), w));
-            !queued
-                && !in_flight
-                && match w {
-                    WaitKey::Append { generation, .. }
-                    | WaitKey::Cells {
-                        fragment: FragmentRef::Job { generation, .. },
-                        ..
-                    } => fenced.contains(generation),
-                    WaitKey::Cells { table, .. } | WaitKey::BasePos { table, .. } => {
-                        !st.jobs.get(job).is_some_and(|j| {
-                            j.leases
-                                .values()
-                                .any(|(s, w)| *s == GenState::Running && w.contains(table))
-                        })
+        let hits: Vec<(String, u64, u64)> = {
+            let mut providers = WaitProviders::default();
+            let mut id = 0usize;
+            for ts in st.tables.values() {
+                for q in ts.queues.values() {
+                    for p in &q.parts {
+                        providers.add_part(
+                            id,
+                            &p.job,
+                            &p.part.table,
+                            p.part.kind,
+                            &p.part.files,
+                            p.part.pack.as_deref(),
+                            p.max_pos,
+                            st.acks.get(&p.ack),
+                        );
+                        id += 1;
                     }
-                    WaitKey::Rows {
-                        table, producer, ..
-                    } => !st
-                        .jobs
-                        .get(job)
-                        .and_then(|j| j.prefixes.get(&(table.clone(), producer.clone())))
-                        .is_some_and(|p| p.holders.iter().any(|g| running.contains(g))),
-                    WaitKey::Call { .. } | WaitKey::BlobPack { .. } => running.is_empty(),
                 }
+                for f in &ts.flight_parts {
+                    providers.add_part(
+                        id,
+                        &f.job,
+                        &f.table,
+                        f.kind,
+                        &f.files,
+                        f.pack.as_deref(),
+                        f.max_pos,
+                        st.acks.get(&f.ack),
+                    );
+                    id += 1;
+                }
+            }
+            providers.finalize();
+            let lost = |w: &WaitKey| -> bool {
+                !providers.has_any(w)
+                    && match w {
+                        WaitKey::Append { generation, .. }
+                        | WaitKey::Cells {
+                            fragment: FragmentRef::Job { generation, .. },
+                            ..
+                        } => fenced.contains(generation),
+                        WaitKey::Cells { table, .. } | WaitKey::BasePos { table, .. } => {
+                            !st.jobs.get(job).is_some_and(|j| {
+                                j.leases
+                                    .values()
+                                    .any(|(s, w)| *s == GenState::Running && w.contains(table))
+                            })
+                        }
+                        WaitKey::Rows {
+                            table, producer, ..
+                        } => !st
+                            .jobs
+                            .get(job)
+                            .and_then(|j| j.prefixes.get(&(table.clone(), producer.clone())))
+                            .is_some_and(|p| p.holders.iter().any(|g| running.contains(g))),
+                        WaitKey::Call { .. } | WaitKey::BlobPack { .. } => running.is_empty(),
+                    }
+            };
+            let mut found = Vec::new();
+            for (t, ts) in &st.tables {
+                for (&g, q) in &ts.queues {
+                    if let Some(p) = q
+                        .parts
+                        .iter()
+                        .find(|p| p.job == job && p.waits.iter().any(&lost))
+                    {
+                        found.push((t.clone(), g, p.part.seq));
+                    }
+                }
+            }
+            found
         };
-        let hit = st.tables.iter().find_map(|(t, ts)| {
-            ts.queues.iter().find_map(|(g, q)| {
-                q.parts
-                    .iter()
-                    .find(|p| p.job == job && p.waits.iter().any(|w| lost(st, w)))
-                    .map(|p| (t.clone(), *g, p.part.seq))
-            })
-        });
-        let Some((t, g, seq)) = hit else { break };
-        let lq = table_mut(st, &t).queues.entry(g).or_default();
-        let (gone, keep): (Vec<_>, Vec<_>) = lq.parts.drain(..).partition(|p| p.part.seq >= seq);
-        lq.parts = keep.into();
-        drop_parts(st, gone);
+        if hits.is_empty() {
+            break;
+        }
+        for (t, g, seq) in hits {
+            let lq = table_mut(st, &t).queues.entry(g).or_default();
+            let (gone, keep): (Vec<_>, Vec<_>) =
+                lq.parts.drain(..).partition(|p| p.part.seq >= seq);
+            lq.parts = keep.into();
+            drop_parts(st, gone);
+        }
     }
 }
 
@@ -4517,8 +4827,7 @@ fn take(st: &mut State, table: &str) -> Option<Cycle> {
         if let Some(Extra::Batch(..)) = ts.extras.front()
             && let Some(Extra::Batch(b, r)) = ts.extras.pop_front()
         {
-            (c.kind, c.jobs, c.batch, c.replies) =
-                (Some(b.kind), b.jobs.clone(), Some(b), vec![r]);
+            (c.kind, c.jobs, c.batch, c.replies) = (Some(b.kind), b.jobs.clone(), Some(b), vec![r]);
             return Some(c);
         }
         for q in ts.queues.values_mut() {
@@ -4538,7 +4847,7 @@ fn take(st: &mut State, table: &str) -> Option<Cycle> {
                     kind: p.part.kind,
                     files: p.part.files.clone(),
                     pack: p.part.pack.clone(),
-                    max_pos: part_max_pos(&p.part, p.inline.as_ref()),
+                    max_pos: p.max_pos,
                     ack: p.ack,
                 });
                 c.parts.push(p);
@@ -4642,15 +4951,20 @@ fn properties(st: &State, c: &Cycle) -> BTreeMap<String, String> {
     for (j, jp) in jobs {
         for ((t, producer), p) in jp.prefixes.iter().filter(|((t, _), _)| *t == c.table) {
             let mut committed = p.committed.clone();
-            let whole = c
+            let before_len = committed.len();
+            for r in c
                 .whole
                 .iter()
                 .filter_map(|a| st.acks.get(a))
                 .filter(|pa| pa.job == *j)
-                .flat_map(|pa| &pa.ranges);
-            whole
-                .filter(|r| r.table == *t && r.producer == *producer)
-                .for_each(|r| merge_range(&mut committed, r.lo..r.hi));
+                .flat_map(|pa| &pa.ranges)
+                .filter(|r| r.table == *t && r.producer == *producer && r.lo < r.hi)
+            {
+                committed.push(r.lo..r.hi);
+            }
+            if committed.len() > before_len {
+                coalesce_ranges(&mut committed);
+            }
             list.extend(
                 committed
                     .into_iter()
@@ -4671,7 +4985,9 @@ fn properties(st: &State, c: &Cycle) -> BTreeMap<String, String> {
         st.tables
             .get(&c.table)
             .and_then(|t| t.pending_from)
-            .or_else(|| (!c.hit_calls.is_empty()).then(|| c.old.as_ref().map_or(1, |h| h.version + 1)))
+            .or_else(|| {
+                (!c.hit_calls.is_empty()).then(|| c.old.as_ref().map_or(1, |h| h.version + 1))
+            })
     };
     if let Some(f) = from.filter(|_| c.table == CALLS_RECENT) {
         out.insert("fg.pending_from".to_string(), f.to_string());
@@ -4826,19 +5142,26 @@ fn keys_of(zipped: &[u8]) -> Result<Vec<Key>> {
         .collect())
 }
 
-fn merge_range(v: &mut Vec<Range<u64>>, r: Range<u64>) {
-    if r.start < r.end {
-        v.push(r)
-    }
+fn coalesce_ranges(v: &mut Vec<Range<u64>>) {
     v.sort_by_key(|r| r.start);
     let mut out: Vec<Range<u64>> = Vec::with_capacity(v.len());
     for r in v.drain(..) {
+        if r.start >= r.end {
+            continue;
+        }
         match out.last_mut() {
             Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
             _ => out.push(r),
         }
     }
     *v = out;
+}
+
+fn merge_range(v: &mut Vec<Range<u64>>, r: Range<u64>) {
+    if r.start < r.end {
+        v.push(r);
+        coalesce_ranges(v);
+    }
 }
 
 fn prefix_of(leased: &[Range<u64>], committed: &[Range<u64>]) -> u64 {
@@ -5067,6 +5390,7 @@ mod tests {
                 now: false,
                 lease_done: false,
                 bytes: 0,
+                max_pos: None,
             });
         // Waiting part on t2 waiting for t1 rows
         table_mut(&mut st, "t2")
@@ -5099,6 +5423,7 @@ mod tests {
                 now: false,
                 lease_done: false,
                 bytes: 0,
+                max_pos: None,
             });
         let woken = mark_ready(&mut st, &["j1".into()]);
         assert!(woken.is_empty());
@@ -5129,7 +5454,10 @@ mod tests {
         let mut jp = JobPub::default();
         jp.leases.insert(
             1,
-            (GenState::Fenced(FenceWhy::Relet), BTreeSet::from(["t1".into()])),
+            (
+                GenState::Fenced(FenceWhy::Relet),
+                BTreeSet::from(["t1".into()]),
+            ),
         );
         st.jobs.insert("j1".into(), jp);
         let a = new_ack(
@@ -5168,9 +5496,13 @@ mod tests {
                 now: false,
                 lease_done: false,
                 bytes: 0,
+                max_pos: None,
             });
         let c = take(&mut st, "t1").unwrap();
-        assert!(c.last_of.is_empty(), "Relet drain must not write final output tag");
+        assert!(
+            c.last_of.is_empty(),
+            "Relet drain must not write final output tag"
+        );
     }
 
     #[test]
@@ -5283,6 +5615,7 @@ mod tests {
                 now: false,
                 lease_done: false,
                 bytes: 0,
+                max_pos: None,
             });
 
         // Queued OpFiles protect both Id and Job fragment refs even with no column_writers entry.
@@ -5291,7 +5624,8 @@ mod tests {
 
         // An active column_writer protects all uncovered fragments (including newly appended ones).
         let mut jp = JobPub::default();
-        jp.column_writers.push(("t1".into(), "fetched".into(), None));
+        jp.column_writers
+            .push(("t1".into(), "fetched".into(), None));
         st.jobs.insert("j1".into(), jp);
         let open_with_col = open_fragments_in(&st, &cov, "t1", 5, &all_frags, &job_refs);
         assert_eq!(open_with_col, BTreeSet::from([10, 11, 12, 13]));
@@ -5312,6 +5646,288 @@ mod tests {
             vec![("t1".into(), "fetched".into(), Some(base))];
         let open_partial = open_fragments_in(&st, &cov_with_hit, "t1", 5, &all_frags, &job_refs);
         assert_eq!(open_partial, BTreeSet::from([11, 12, 13]));
-        assert!(!open_partial.contains(&10), "covered fragment may be compacted");
+        assert!(
+            !open_partial.contains(&10),
+            "covered fragment may be compacted"
+        );
+    }
+
+    fn empty_state() -> State {
+        State {
+            tables: HashMap::new(),
+            jobs: HashMap::new(),
+            acks: HashMap::new(),
+            next_ack: 0,
+            deleted: HashSet::new(),
+            inline_bytes: 0,
+            budget: 1 << 20,
+            blobs_indexing: false,
+            blobs_index_dirty: false,
+            blobs_indexed_once: false,
+            blobs_unindexed_rows: 0,
+            blobs_unindexed_frags: 0,
+            blobs_index_done: Arc::new(Notify::new()),
+            calls_moving: false,
+            calls_move_dirty: false,
+            calls_moved_pending: 0,
+            test_mode: false,
+        }
+    }
+
+    fn dummy_queued(
+        ack: u64,
+        job: &str,
+        generation: u64,
+        part: Part,
+        waits: Vec<WaitKey>,
+        max_pos: Option<u64>,
+    ) -> QueuedPart {
+        QueuedPart {
+            ack,
+            index: 0,
+            job: job.into(),
+            generation,
+            part,
+            inline: None,
+            ids: None,
+            schema: None,
+            known: vec![],
+            put: None,
+            upserts: vec![],
+            noop: vec![],
+            waits,
+            checking: false,
+            forced: false,
+            taken: false,
+            now: false,
+            lease_done: false,
+            bytes: 0,
+            max_pos,
+        }
+    }
+
+    #[test]
+    fn mark_ready_detects_mutual_wait_cycle_and_skips_non_cycles() {
+        let mut st = empty_state();
+        st.jobs.insert("j1".into(), JobPub::default());
+
+        // Mutual cycle: t1[0] waits on t2's BasePos(10), t2[0] waits on t1's BlobPack("p1").
+        let a1 = new_ack(
+            &mut st,
+            PendingAck {
+                job: "j1".into(),
+                versions: vec![None],
+                errors: vec![None],
+                left: 1,
+                unclaimed: 1,
+                ..Default::default()
+            },
+        );
+        let a2 = new_ack(
+            &mut st,
+            PendingAck {
+                job: "j1".into(),
+                versions: vec![None],
+                errors: vec![None],
+                left: 1,
+                unclaimed: 1,
+                ..Default::default()
+            },
+        );
+        let mut p1 = dummy_part("t1", 1);
+        p1.pack = Some("p1".into());
+        let p2 = dummy_part("t2", 1);
+
+        table_mut(&mut st, "t1")
+            .queues
+            .entry(1)
+            .or_default()
+            .parts
+            .push_back(dummy_queued(
+                a1,
+                "j1",
+                1,
+                p1,
+                vec![WaitKey::BasePos {
+                    job: "j1".into(),
+                    table: "t2".into(),
+                    pos: 10,
+                }],
+                None,
+            ));
+        table_mut(&mut st, "t2")
+            .queues
+            .entry(1)
+            .or_default()
+            .parts
+            .push_back(dummy_queued(
+                a2,
+                "j1",
+                1,
+                p2,
+                vec![WaitKey::BlobPack { pack: "p1".into() }],
+                Some(10),
+            ));
+        // A third part on t3 waits on a pack nobody in the blocked set carries -> NOT forced.
+        let a3 = new_ack(
+            &mut st,
+            PendingAck {
+                job: "j1".into(),
+                versions: vec![None],
+                errors: vec![None],
+                left: 1,
+                unclaimed: 1,
+                ..Default::default()
+            },
+        );
+        table_mut(&mut st, "t3")
+            .queues
+            .entry(1)
+            .or_default()
+            .parts
+            .push_back(dummy_queued(
+                a3,
+                "j1",
+                1,
+                dummy_part("t3", 1),
+                vec![WaitKey::BlobPack {
+                    pack: "missing".into(),
+                }],
+                None,
+            ));
+
+        let woken = mark_ready(&mut st, &["j1".into()]);
+        assert_eq!(woken, vec!["t1".to_string(), "t2".to_string()]);
+        assert!(st.tables["t1"].queues[&1].parts[0].forced);
+        assert!(st.tables["t2"].queues[&1].parts[0].forced);
+        assert!(!st.tables["t3"].queues[&1].parts[0].forced);
+    }
+
+    #[test]
+    fn mark_ready_scales_linearly_with_thousands_of_blocked_parts() {
+        let mut st = empty_state();
+        st.jobs.insert("j1".into(), JobPub::default());
+        // Simulate 2,000 blob packs queued behind blobs.lance with corresponding blocked parts
+        // on cache:upstream_fetch and upstream_clips (4,000 blocked parts total).
+        let n = 2_000u64;
+        for seq in 1..=n {
+            let pack = format!("blobs/0/p{seq}.pack");
+            let a_blob = new_ack(
+                &mut st,
+                PendingAck {
+                    job: "j1".into(),
+                    versions: vec![None],
+                    errors: vec![None],
+                    left: 1,
+                    unclaimed: 1,
+                    ..Default::default()
+                },
+            );
+            let mut bp = dummy_part(BLOBS, seq);
+            bp.pack = Some(pack.clone());
+            table_mut(&mut st, BLOBS)
+                .queues
+                .entry(1)
+                .or_default()
+                .parts
+                .push_back(dummy_queued(a_blob, "j1", 1, bp, vec![], None));
+
+            for tbl in ["cache:upstream_fetch", "upstream_clips"] {
+                let a = new_ack(
+                    &mut st,
+                    PendingAck {
+                        job: "j1".into(),
+                        versions: vec![None],
+                        errors: vec![None],
+                        left: 1,
+                        unclaimed: 1,
+                        ..Default::default()
+                    },
+                );
+                table_mut(&mut st, tbl)
+                    .queues
+                    .entry(1)
+                    .or_default()
+                    .parts
+                    .push_back(dummy_queued(
+                        a,
+                        "j1",
+                        1,
+                        dummy_part(tbl, seq),
+                        vec![WaitKey::BlobPack { pack: pack.clone() }],
+                        Some(seq * 10),
+                    ));
+            }
+        }
+        let started = Instant::now();
+        for _ in 0..20 {
+            let woken = mark_ready(&mut st, &["j1".into()]);
+            assert!(woken.is_empty());
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "20x mark_ready over 4,000 blocked parts took {:?} (expected O(M))",
+            started.elapsed()
+        );
+        assert!(
+            !st.tables["upstream_clips"].queues[&1].parts[0].forced,
+            "parts waiting on unblocked blobs.lance must not be forced"
+        );
+    }
+
+    #[test]
+    fn drain_drops_cascading_lost_waits_in_linear_time() {
+        let mut st = empty_state();
+        let mut jp = JobPub::default();
+        jp.leases.insert(
+            1,
+            (
+                GenState::Fenced(FenceWhy::Relet),
+                BTreeSet::from(["t1".into(), "t2".into()]),
+            ),
+        );
+        st.jobs.insert("j1".into(), jp);
+
+        // 500 parts on t2 waiting on a fenced generation's lost Append fragment.
+        for seq in 1..=500u64 {
+            let a = new_ack(
+                &mut st,
+                PendingAck {
+                    job: "j1".into(),
+                    versions: vec![None],
+                    errors: vec![None],
+                    left: 1,
+                    unclaimed: 1,
+                    ..Default::default()
+                },
+            );
+            let mut p = dummy_part("t2", seq);
+            p.kind = PartKind::OpFiles;
+            table_mut(&mut st, "t2")
+                .queues
+                .entry(1)
+                .or_default()
+                .parts
+                .push_back(dummy_queued(
+                    a,
+                    "j1",
+                    1,
+                    p,
+                    vec![WaitKey::Append {
+                        table: "t1".into(),
+                        generation: 1,
+                        n: seq as u32,
+                    }],
+                    None,
+                ));
+        }
+        let started = Instant::now();
+        drain(&mut st, "j1");
+        assert!(st.tables["t2"].queues[&1].parts.is_empty());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "drain over 500 lost parts took {:?}",
+            started.elapsed()
+        );
     }
 }

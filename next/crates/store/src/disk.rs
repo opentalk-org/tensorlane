@@ -65,7 +65,7 @@ pub struct BlockCache {
     priority: Mutex<HashSet<String>>,
     sizes: Mutex<HashMap<String, u64>>,
     pieces: Mutex<HashMap<String, Vec<Piece>>>,
-    kept: Mutex<BTreeSet<String>>,
+    kept: Mutex<KeptSet>,
     /// In-memory LRU index of `EVICTABLE` files so eviction is O(k log N) without scanning
     /// hundreds of thousands of files on disk.
     lru: Mutex<LruIndex>,
@@ -73,8 +73,55 @@ pub struct BlockCache {
     evict_gate: tokio::sync::Mutex<()>,
     /// Serializes `evict` itself across sync (`put_range`) and async (`reserve`/`sweep`) callers.
     evict_sync: Mutex<()>,
+    /// True after `evict()` found nothing evictable (all cached files are pinned/kept); cleared
+    /// when a new evictable file is cached or any pin/keep is released, preventing O(N) disk
+    /// rescans on every `put_range()` once `kept` exceeds `limit`.
+    evict_empty: AtomicBool,
     waiting: AtomicBool,
     freed: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct KeptSet {
+    paths: BTreeSet<String>,
+    names: HashMap<String, usize>,
+}
+
+impl KeptSet {
+    fn insert(&mut self, path: String) -> bool {
+        if !self.paths.insert(path.clone()) {
+            return false;
+        }
+        *self.names.entry(name(&path)).or_insert(0) += 1;
+        true
+    }
+
+    fn remove(&mut self, path: &str) -> bool {
+        if !self.paths.remove(path) {
+            return false;
+        }
+        let n = name(path);
+        if let Some(c) = self.names.get_mut(&n) {
+            *c -= 1;
+            if *c == 0 {
+                self.names.remove(&n);
+            }
+        }
+        true
+    }
+
+    fn contains_name(&self, n: &str) -> bool {
+        self.names.contains_key(n)
+    }
+
+    fn names_snapshot(&self) -> HashSet<String> {
+        self.names.keys().cloned().collect()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.paths.len()
+    }
 }
 
 struct LruEntry {
@@ -255,13 +302,10 @@ impl BlockCache {
                     .then(|| parse_piece(&file))
                     .flatten()
                     .map(|(n, range)| {
-                        pieces
-                            .entry(n.clone())
-                            .or_default()
-                            .push(Piece {
-                                range,
-                                file: path.clone(),
-                            });
+                        pieces.entry(n.clone()).or_default().push(Piece {
+                            range,
+                            file: path.clone(),
+                        });
                         n
                     });
                 let len = meta.len();
@@ -277,12 +321,11 @@ impl BlockCache {
             lru.insert(path, len, prio, piece);
         }
         held += dir_bytes(&root.join("spill"));
-        let kept = std::fs::read_to_string(root.join("kept")).unwrap_or_default();
-        let kept = kept
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect();
+        let kept_raw = std::fs::read_to_string(root.join("kept")).unwrap_or_default();
+        let mut kept = KeptSet::default();
+        for line in kept_raw.lines().filter(|l| !l.is_empty()) {
+            kept.insert(line.to_string());
+        }
         Ok(Arc::new(BlockCache {
             root: root.to_path_buf(),
             limit,
@@ -296,6 +339,7 @@ impl BlockCache {
             lru: Mutex::new(lru),
             evict_gate: tokio::sync::Mutex::new(()),
             evict_sync: Mutex::new(()),
+            evict_empty: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
             freed: tokio::sync::Notify::new(),
         }))
@@ -330,11 +374,20 @@ impl BlockCache {
 
     /// The coordinator's durable pin of a whole object (spec 5.2, dedup C19).
     pub fn keep(&self, path: &str, bytes: &[u8]) -> Result<()> {
-        self.put_range(path, 0, bytes)?;
+        let added = {
+            let mut kept = self.kept.lock();
+            kept.insert(path.to_string())
+        };
+        if let Err(e) = self.put_range(path, 0, bytes) {
+            if added {
+                self.kept.lock().remove(path);
+            }
+            return Err(e);
+        }
         self.know_size(path, bytes.len() as u64);
-        let mut kept = self.kept.lock();
-        if kept.insert(path.to_string()) {
-            self.save_kept(&kept)?;
+        if added {
+            let kept = self.kept.lock();
+            self.save_kept(&kept.paths)?;
         }
         Ok(())
     }
@@ -343,7 +396,8 @@ impl BlockCache {
     pub fn release(&self, path: &str) {
         let mut kept = self.kept.lock();
         if kept.remove(path) {
-            warn(self.save_kept(&kept));
+            self.evict_empty.store(false, Ordering::Relaxed);
+            warn(self.save_kept(&kept.paths));
         }
     }
 
@@ -372,6 +426,7 @@ impl BlockCache {
     /// Registers a file written under `EVICTABLE` in the in-memory LRU index.
     pub fn note_file(&self, path: PathBuf, len: u64) {
         self.lru.lock().insert(path, len, false, None);
+        self.evict_empty.store(false, Ordering::Relaxed);
     }
 
     /// Marks an already-cached file as most recently used in memory.
@@ -399,7 +454,7 @@ impl BlockCache {
         }
         let over =
             (self.held.load(Ordering::Relaxed) + bytes.len() as u64).saturating_sub(self.limit);
-        if over > 0 {
+        if over > 0 && !self.evict_empty.load(Ordering::Relaxed) {
             self.evict(over.max(self.limit / 16))?;
         }
         let prio = self
@@ -416,6 +471,7 @@ impl BlockCache {
         self.write_file("blocks", &file, bytes)?;
         let file = self.root.join("blocks").join(file);
         let len = bytes.len() as u64;
+        let is_kept = self.kept.lock().contains_name(&n);
         let mut pieces = self.pieces.lock();
         let entry = pieces.entry(n.clone()).or_default();
         if !entry.iter().any(|p| p.range == range) {
@@ -425,6 +481,9 @@ impl BlockCache {
             });
             drop(pieces);
             self.lru.lock().insert(file, len, prio, Some(n));
+            if !is_kept {
+                self.evict_empty.store(false, Ordering::Relaxed);
+            }
             self.held.fetch_add(len, Ordering::Relaxed);
         }
         Ok(())
@@ -489,13 +548,10 @@ impl BlockCache {
 
     pub fn has_range(&self, key: &str, range: &Range<u64>) -> bool {
         let n = name(key);
-        self.pieces
-            .lock()
-            .get(&n)
-            .is_some_and(|ps| {
-                ps.iter()
-                    .any(|p| p.range.start <= range.start && p.range.end >= range.end)
-            })
+        self.pieces.lock().get(&n).is_some_and(|ps| {
+            ps.iter()
+                .any(|p| p.range.start <= range.start && p.range.end >= range.end)
+        })
     }
 
     pub fn unhold(&self, bytes: u64) {
@@ -796,14 +852,11 @@ impl BlockCache {
         }
         let _sync = self.evict_sync.lock();
         let pins: HashSet<PathBuf> = self.pins.lock().keys().cloned().collect();
-        let kept: HashSet<String> = self.kept.lock().iter().map(|p| name(p)).collect();
+        let kept: HashSet<String> = self.kept.lock().names_snapshot();
         let mut freed = 0u64;
         let mut rescanned = false;
         while freed < need {
-            let candidates = self
-                .lru
-                .lock()
-                .pop_evictable(need - freed, &pins, &kept);
+            let candidates = self.lru.lock().pop_evictable(need - freed, &pins, &kept);
             if candidates.is_empty() {
                 if rescanned {
                     break;
@@ -827,6 +880,9 @@ impl BlockCache {
                     ps.retain(|p| p.file != path);
                 }
             }
+        }
+        if freed == 0 {
+            self.evict_empty.store(true, Ordering::Relaxed);
         }
         self.release_held(freed);
         Ok(freed)
@@ -955,6 +1011,7 @@ impl Drop for Pin {
             }
         };
         if removed {
+            self.cache.evict_empty.store(false, Ordering::Relaxed);
             self.cache.freed.notify_waiters();
         }
     }
@@ -1122,8 +1179,7 @@ impl ObjectStore for Cached {
         locations
             .flat_map(move |item| match item {
                 Ok(p) if is_txn_path(&p) => futures::stream::once(async move { Ok(p) }).boxed(),
-                other => inner
-                    .delete_stream(futures::stream::once(async move { other }).boxed()),
+                other => inner.delete_stream(futures::stream::once(async move { other }).boxed()),
             })
             .boxed()
     }
@@ -1465,7 +1521,10 @@ pub fn store_pipes(
         PUT_WINDOW_FLOOR,
         "StorePut",
     );
-    (pipe(StoreRead { store: raw, cache }, BLOCK, "StoreRead"), puts)
+    (
+        pipe(StoreRead { store: raw, cache }, BLOCK, "StoreRead"),
+        puts,
+    )
 }
 
 /// Writes one object with a unique name: ≤ 16 MiB or no multipart client → one
@@ -1493,7 +1552,11 @@ pub async fn put_object_ref(store: &Store, path: &ObjectPath, bytes: Bytes) -> R
             if std::mem::replace(&mut self.done, true) {
                 return;
             }
-            if let Err(e) = self.multipart.abort_multipart(&self.path, &self.upload).await {
+            if let Err(e) = self
+                .multipart
+                .abort_multipart(&self.path, &self.upload)
+                .await
+            {
                 tracing::warn!("aborting the multipart upload of {}: {e}", self.path);
             }
         }
@@ -2058,7 +2121,10 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl MultipartStore for RecordingMultipart {
-            async fn create_multipart(&self, path: &ObjectPath) -> object_store::Result<MultipartId> {
+            async fn create_multipart(
+                &self,
+                path: &ObjectPath,
+            ) -> object_store::Result<MultipartId> {
                 self.inner.create_multipart(path).await
             }
             async fn put_part(
@@ -2189,7 +2255,10 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl MultipartStore for BlockingPart {
-            async fn create_multipart(&self, path: &ObjectPath) -> object_store::Result<MultipartId> {
+            async fn create_multipart(
+                &self,
+                path: &ObjectPath,
+            ) -> object_store::Result<MultipartId> {
                 self.inner.create_multipart(path).await
             }
             async fn put_part(
@@ -2264,5 +2333,31 @@ mod tests {
 
         release.notify_one();
         big.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn keep_over_limit_skips_repeated_empty_evict_and_resumes_on_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = BlockCache::open(dir.path(), 4096).unwrap();
+        // Fill past the 4 KiB limit with durably kept manifests.
+        for i in 0..32 {
+            cache
+                .keep(&format!("blobs.lance/_versions/{i}.manifest"), &[7u8; 512])
+                .unwrap();
+        }
+        assert!(
+            cache.evict_empty.load(Ordering::Relaxed),
+            "once all cached items are kept past limit, evict_empty must short-circuit rescans"
+        );
+        // Releasing a kept manifest clears evict_empty so subsequent writes evict it.
+        cache.release("blobs.lance/_versions/0.manifest");
+        assert!(!cache.evict_empty.load(Ordering::Relaxed));
+        cache
+            .put_range("tables/t.lance/data/a.lance", 0, &[9u8; 1024])
+            .unwrap();
+        assert!(
+            !cache.has_range("blobs.lance/_versions/0.manifest", &(0..512)),
+            "released manifest should be evicted once evict_empty clears"
+        );
     }
 }

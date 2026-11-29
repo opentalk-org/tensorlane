@@ -125,10 +125,7 @@ pub async fn index_blobs(tables: &Tables) -> Result<Option<CommitBatch>> {
         }
     } else {
         let un = unindexed(ds, &segs);
-        let un_rows: u64 = un
-            .iter()
-            .map(|f| f.physical_rows.unwrap_or(0) as u64)
-            .sum();
+        let un_rows: u64 = un.iter().map(|f| f.physical_rows.unwrap_or(0) as u64).sum();
         if !un.is_empty() && (un_rows >= DELTA_ROWS || un.len() >= MAX_UNINDEXED_FRAGS) {
             Some(delta(ds, BLOB_HASH_INDEX, "hash").await?)
         } else {
@@ -167,10 +164,7 @@ pub async fn index_cache(tables: &Tables, table: &str) -> Result<Option<CommitBa
         }
     } else {
         let un = unindexed(ds, &segs);
-        let un_rows: u64 = un
-            .iter()
-            .map(|f| f.physical_rows.unwrap_or(0) as u64)
-            .sum();
+        let un_rows: u64 = un.iter().map(|f| f.physical_rows.unwrap_or(0) as u64).sum();
         if !un.is_empty() && (un_rows >= DELTA_ROWS || un.len() >= MAX_UNINDEXED_FRAGS) {
             Some(delta(ds, idx, col).await?)
         } else {
@@ -564,7 +558,9 @@ fn select_merge_tier(rows_asc: &[u64], max_segments: usize, max_merge_rows: u64)
     if rows_asc.len() <= max_segments {
         return 0;
     }
-    let min_pick = (rows_asc.len() - max_segments + 1).max(2).min(rows_asc.len());
+    let min_pick = (rows_asc.len() - max_segments + 1)
+        .max(2)
+        .min(rows_asc.len());
     let mut pick = 2.min(rows_asc.len());
     let mut sum: u64 = rows_asc[..pick].iter().copied().sum();
     while pick < rows_asc.len() {
@@ -645,6 +641,9 @@ fn column_of(index: &str) -> String {
     }
     if index == BLOB_HASH_INDEX {
         return "hash".to_string();
+    }
+    if index == crate::cache::store::CACHE_INDEX {
+        return crate::cache::store::CACHE_KEY.to_string();
     }
     index
         .strip_prefix(BTREE_PREFIX)
@@ -734,7 +733,11 @@ mod tests {
 
         // At or below MAX_SEGMENTS sub-top-tier segments: nothing to merge.
         assert_eq!(
-            select_merge_tier(&vec![DELTA_ROWS; MAX_SEGMENTS], MAX_SEGMENTS, MAX_MERGE_ROWS),
+            select_merge_tier(
+                &vec![DELTA_ROWS; MAX_SEGMENTS],
+                MAX_SEGMENTS,
+                MAX_MERGE_ROWS
+            ),
             0
         );
     }
@@ -751,8 +754,7 @@ mod tests {
         use std::sync::Arc;
 
         let dir = tempfile::tempdir().unwrap();
-        let cache =
-            crate::disk::BlockCache::open(&dir.path().join("cache"), 64 << 20).unwrap();
+        let cache = crate::disk::BlockCache::open(&dir.path().join("cache"), 64 << 20).unwrap();
         let store = Arc::new(
             Store::open(dir.path().join("store").to_str().unwrap(), None, cache)
                 .await
@@ -762,7 +764,11 @@ mod tests {
         let committer = Committer::new(tables.clone());
         let schema = blobs_schema();
         tables
-            .declare("blobs.lance", schema.clone(), crate::tables::TableKind::Blobs)
+            .declare(
+                "blobs.lance",
+                schema.clone(),
+                crate::tables::TableKind::Blobs,
+            )
             .await
             .unwrap();
 
@@ -788,14 +794,23 @@ mod tests {
         };
 
         // 1. Append first small batch and build initial hash_idx.
-        let (f1, _) = write_fragment(&store, "blobs.lance", &schema, FragmentRef::Id(0), make_batch(0, 10))
-            .await
-            .unwrap();
+        let (f1, _) = write_fragment(
+            &store,
+            "blobs.lance",
+            &schema,
+            FragmentRef::Id(0),
+            make_batch(0, 10),
+        )
+        .await
+        .unwrap();
         let mut cb = CommitBatch::new("blobs.lance", crate::catalog::db::VersionKind::Job, vec![]);
         cb.appends.push(f1);
         committer.commit(cb, vec![]).await.unwrap();
 
-        let idx_batch = index_blobs(&tables).await.unwrap().expect("initial hash_idx");
+        let idx_batch = index_blobs(&tables)
+            .await
+            .unwrap()
+            .expect("initial hash_idx");
         committer.commit(idx_batch, vec![]).await.unwrap();
 
         // Verify decode_manifest_indices extracts the live segment UUID directly from manifest bytes.
@@ -814,9 +829,15 @@ mod tests {
         assert_eq!(decoded.len(), 1);
 
         // 2. Append another small batch (< DELTA_ROWS): index_blobs must NOT create a delta commit.
-        let (f2, _) = write_fragment(&store, "blobs.lance", &schema, FragmentRef::Id(0), make_batch(10, 20))
-            .await
-            .unwrap();
+        let (f2, _) = write_fragment(
+            &store,
+            "blobs.lance",
+            &schema,
+            FragmentRef::Id(0),
+            make_batch(10, 20),
+        )
+        .await
+        .unwrap();
         let mut cb2 = CommitBatch::new("blobs.lance", crate::catalog::db::VersionKind::Job, vec![]);
         cb2.appends.push(f2);
         committer.commit(cb2, vec![]).await.unwrap();
@@ -834,7 +855,12 @@ mod tests {
             f.physical_rows = Some(rows);
             f
         };
-        let frags = [mk(0, 800_000), mk(1, 900_000), mk(2, 700_000), mk(3, 500_000)];
+        let frags = [
+            mk(0, 800_000),
+            mk(1, 900_000),
+            mk(2, 700_000),
+            mk(3, 500_000),
+        ];
         // 800k + 900k = 1.7M <= 2M, adding 700k would exceed 2M -> stops at [0, 1].
         assert_eq!(select_unindexed_batch(&frags, MAX_MERGE_ROWS), vec![0, 1]);
         // Single fragment larger than cap still makes forward progress (takes at least 1).
@@ -844,16 +870,16 @@ mod tests {
 
     #[tokio::test]
     async fn index_cache_skips_small_and_indexes_at_delta_threshold() {
-        use std::sync::Arc;
-        use arrow::array::Int64Array;
-        use fg_core::StoredKey;
-        use fg_protocol::FragmentRef;
         use crate::cache::store::{CACHE_INDEX, CACHE_KEY};
         use crate::commit::Committer;
         use crate::disk::BlockCache;
         use crate::layout::Store;
         use crate::tables::columns::key_array_values;
         use crate::tables::write::write_fragment;
+        use arrow::array::Int64Array;
+        use fg_core::StoredKey;
+        use fg_protocol::FragmentRef;
+        use std::sync::Arc;
 
         let dir = tempfile::tempdir().unwrap();
         let cache = BlockCache::open(&dir.path().join("disk"), 64 << 20).unwrap();
@@ -889,9 +915,15 @@ mod tests {
         };
 
         // Below DELTA_ROWS: index_cache returns None.
-        let (f1, _) = write_fragment(&store, "cache:demo", &schema, FragmentRef::Id(0), mk_batch(0, 100))
-            .await
-            .unwrap();
+        let (f1, _) = write_fragment(
+            &store,
+            "cache:demo",
+            &schema,
+            FragmentRef::Id(0),
+            mk_batch(0, 100),
+        )
+        .await
+        .unwrap();
         let mut cb = CommitBatch::new("cache:demo", crate::catalog::db::VersionKind::Job, vec![]);
         cb.appends.push(f1);
         committer.commit(cb, vec![]).await.unwrap();
@@ -917,8 +949,24 @@ mod tests {
         committer.commit(idx_cb, vec![]).await.unwrap();
 
         let head = tables.head("cache:demo").await.unwrap();
-        let segs = head.dataset.load_indices_by_name(CACHE_INDEX).await.unwrap();
+        let segs = head
+            .dataset
+            .load_indices_by_name(CACHE_INDEX)
+            .await
+            .unwrap();
         assert_eq!(segs.len(), 1);
         assert!(index_cache(&tables, "cache:demo").await.unwrap().is_none());
+    }
+
+    #[test]
+    fn column_of_maps_cache_index_to_cache_key() {
+        assert_eq!(column_of(ID_INDEX), "_id");
+        assert_eq!(column_of(BLOB_HASH_INDEX), "hash");
+        assert_eq!(
+            column_of(crate::cache::store::CACHE_INDEX),
+            crate::cache::store::CACHE_KEY
+        );
+        assert_eq!(column_of("__fg_btree_score"), "score");
+        assert_eq!(column_of("__fg_zone_ts"), "ts");
     }
 }
