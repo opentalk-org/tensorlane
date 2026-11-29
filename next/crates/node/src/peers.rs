@@ -389,6 +389,9 @@ impl NodeHost {
                     read_range(&path, offset, len).await?,
                 ));
             }
+            if let Ok(Some(bytes)) = p.blobs.read_known_range(hash, offset, len).await {
+                return Ok(blob_frame(seq, *hash, offset, bytes));
+            }
         }
         Err(Error::NotFound(format!("blob {hash} is not cached here")))
     }
@@ -1182,6 +1185,37 @@ impl fg_store::blobs::BlobPeer for PeerBlobs {
     }
 }
 
+/// Single-flight background refresh of `blobs.lance` head so rapid commits never spawn
+/// overlapping manifest/index opens.
+pub(crate) fn schedule_blobs_head(pn: &Arc<ProjectNode>) {
+    use std::sync::atomic::Ordering;
+    pn.blobs_refresh_dirty.store(true, Ordering::Release);
+    if pn
+        .blobs_refreshing
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let pn = Arc::clone(pn);
+    tokio::spawn(async move {
+        struct Reset<'a>(&'a ProjectNode);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.blobs_refreshing.store(false, Ordering::Release);
+            }
+        }
+        let _reset = Reset(&pn);
+        loop {
+            pn.blobs_refresh_dirty.store(false, Ordering::Release);
+            ensure_blobs_head(&pn).await;
+            if !pn.blobs_refresh_dirty.load(Ordering::Acquire) {
+                break;
+            }
+        }
+    });
+}
+
 pub(crate) async fn ensure_blobs_head(pn: &ProjectNode) {
     let Ok((head, body)) = ControlPlane::head(&*pn.link, "blobs.lance", None).await else {
         return;
@@ -1191,7 +1225,7 @@ pub(crate) async fn ensure_blobs_head(pn: &ProjectNode) {
     {
         return;
     }
-    let unindexed = match pn.tables.open("blobs.lance", &head, &body).await {
+    let opened = match pn.tables.open("blobs.lance", &head, &body).await {
         Ok(ds) => {
             use lance::index::DatasetIndexExt;
             let indexed: std::collections::HashSet<u64> = ds
@@ -1202,13 +1236,19 @@ pub(crate) async fn ensure_blobs_head(pn: &ProjectNode) {
                 .filter(|m| m.name == "hash_idx")
                 .flat_map(|m| m.fragment_bitmap.iter().flat_map(|b| b.iter().map(u64::from)))
                 .collect();
-            ds.get_fragments()
+            let unindexed = ds
+                .get_fragments()
                 .into_iter()
                 .map(|f| f.id() as u64)
                 .filter(|id| !indexed.contains(id))
-                .collect()
+                .collect();
+            Some((ds, unindexed))
         }
-        Err(_) => vec![],
+        Err(_) => None,
+    };
+    let (ds, unindexed) = match opened {
+        Some((ds, u)) => (Some(ds), u),
+        None => (None, vec![]),
     };
     let ch = fg_protocol::CacheHead {
         version: head.version,
@@ -1217,7 +1257,11 @@ pub(crate) async fn ensure_blobs_head(pn: &ProjectNode) {
         tail: vec![],
         manifest: None,
     };
-    if pn.blobs.set_head(&ch, &Body::empty()).is_ok() {
+    let ok = match ds {
+        Some(ds) => pn.blobs.set_head_with_dataset(&ch, ds).is_ok(),
+        None => pn.blobs.set_head(&ch, &Body::empty()).is_ok(),
+    };
+    if ok {
         pn.blobs_version
             .fetch_max(head.version, std::sync::atomic::Ordering::Release);
     }

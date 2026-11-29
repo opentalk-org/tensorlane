@@ -118,6 +118,70 @@ fn row_error(e: WireError) -> RowError {
     r
 }
 
+/// Determines whether packed remote-store blobs produced by `node`/`op` in `job` should be
+/// mirrored into local `BlockCache/blobs/<hash>`: yes when the output table is `disk_cache=True`,
+/// has an active downstream consumer in this job, or is a non-table `Value` producer; otherwise
+/// skip mirroring remote packs so bulk leaf ingestion does not thrash `BlockCache`.
+fn cache_on_write_for(
+    job: &JobState,
+    node: Option<&str>,
+    op: &str,
+) -> fg_store::blobs::CacheOnWrite {
+    use fg_store::blobs::CacheOnWrite;
+
+    let Ok(index) = fg_graph::GraphIndex::new(&job.graph) else {
+        return CacheOnWrite::Yes;
+    };
+    let node_ids: Vec<&str> = match node {
+        Some(n) => vec![n],
+        None => job
+            .graph
+            .nodes
+            .iter()
+            .filter(|n| {
+                matches!(&n.kind, fg_protocol::NodeKind::Call { op: o, .. } if o == op)
+            })
+            .map(|n| n.id.as_str())
+            .collect(),
+    };
+    if node_ids.is_empty() {
+        return CacheOnWrite::Yes;
+    }
+    let disk_cached = index.disk_cached();
+    let lease_stages: HashSet<String> = job
+        .lease
+        .lock()
+        .as_ref()
+        .map(|(l, _)| {
+            l.sets
+                .iter()
+                .flat_map(|s| s.stages.iter().cloned())
+                .collect()
+        })
+        .unwrap_or_default();
+    for nid in node_ids {
+        let Some(table) = index
+            .table_of(nid)
+            .or_else(|| index.column_of(nid).map(|(t, _)| t))
+        else {
+            // Value-producing op (no output table): keep locally for downstream value reads.
+            return CacheOnWrite::Yes;
+        };
+        if disk_cached.contains(table) {
+            return CacheOnWrite::Yes;
+        }
+        let has_downstream = job.graph.nodes.iter().any(|n| {
+            n.id != nid
+                && (job.plan.listed.contains(&n.id) || lease_stages.contains(&n.id))
+                && index.inputs(&n.id).iter().any(|i| i.table == table)
+        });
+        if has_downstream {
+            return CacheOnWrite::Yes;
+        }
+    }
+    CacheOnWrite::SkipRemotePacks
+}
+
 /// A made blob's file in a local worker's reply: an absolute path (a hash is 64 hex digits).
 fn made_path(s: &str) -> bool {
     s.starts_with('/') && Key::from_hex(s).is_none()
@@ -1120,6 +1184,11 @@ impl JobPool {
                 }
             }
         }
+        let node_id = match &req.msg {
+            Message::Batch { node, .. } => Some(node.clone()),
+            _ => None,
+        };
+        let cache_mode = cache_on_write_for(job, node_id.as_deref(), &of.1);
         let mut cancel_rx = job.cancelled.subscribe();
         let r = if *cancel_rx.borrow() {
             Err(Error::Cancelled)
@@ -1143,7 +1212,7 @@ impl JobPool {
             proc.feeds.lock().remove(&seq);
         }
         let mut reply = r?;
-        self.put_made_blobs(job, peer.kind == TransportKind::Tcp, &mut reply)
+        self.put_made_blobs(job, peer.kind == TransportKind::Tcp, cache_mode, &mut reply)
             .await?;
         Ok((reply, proc.take_logs(of)))
     }
@@ -1156,6 +1225,7 @@ impl JobPool {
         &self,
         job: &JobState,
         remote: bool,
+        cache_mode: fg_store::blobs::CacheOnWrite,
         reply: &mut BatchReply,
     ) -> Result<()> {
         let Some(body) = reply.body.as_ref().filter(|_| !remote) else {
@@ -1180,7 +1250,7 @@ impl JobPool {
         paths.sort();
         paths.dedup();
         let path_refs: Vec<&Path> = paths.iter().map(|p| Path::new(p.as_str())).collect();
-        let keys = self.put_made_many(job, &path_refs).await?;
+        let keys = self.put_made_many(job, &path_refs, cache_mode).await?;
         let hashes: HashMap<String, String> = paths
             .into_iter()
             .zip(keys)
@@ -1200,13 +1270,18 @@ impl JobPool {
     }
 
     /// Multiple made blob files into the job's store and lease publish (batched).
-    async fn put_made_many(&self, job: &JobState, paths: &[&Path]) -> Result<Vec<Key>> {
+    async fn put_made_many(
+        &self,
+        job: &JobState,
+        paths: &[&Path],
+        cache_mode: fg_store::blobs::CacheOnWrite,
+    ) -> Result<Vec<Key>> {
         match &self.host {
-            PoolHost::Node(h) => h.put_blob_files(&job.project, job, paths).await,
+            PoolHost::Node(h) => h.put_blob_files(&job.project, job, paths, cache_mode).await,
             PoolHost::InProcess(_) => {
                 let ctx = self.ctx_of(&job.job)?;
                 let add = |rows: RecordBatch| Ok(publish_blobs(&ctx.publisher, rows));
-                crate::processes::put_blobs_with(&ctx.blobs(), paths, &add).await
+                crate::processes::put_blobs_with_cache(&ctx.blobs(), paths, &add, cache_mode).await
             }
         }
     }
@@ -1346,8 +1421,14 @@ impl JobPool {
         // A stream's `Yield`/`Return` body names made blobs as a batch reply does (spec 7.23).
         if reply.body.is_some() {
             let job = self.job(&of.0)?;
-            self.put_made_blobs(&job, peer.kind == TransportKind::Tcp, &mut reply)
-                .await?;
+            let cache_mode = cache_on_write_for(&job, None, &of.1);
+            self.put_made_blobs(
+                &job,
+                peer.kind == TransportKind::Tcp,
+                cache_mode,
+                &mut reply,
+            )
+            .await?;
         }
         Ok((reply, proc.take_logs(of)))
     }

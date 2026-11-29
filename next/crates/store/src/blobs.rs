@@ -25,7 +25,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{Semaphore, oneshot};
 
 use crate::cache::keyset::{KEYSET_CAP, KeySet, missing_from};
-use crate::cache::store::OpCache;
+use crate::cache::store::{HashFilterCache, OpCache, UnindexedFragCache};
 use crate::disk::{BLOCK, MultipartPut, put_object};
 use crate::lance_err;
 use crate::layout::Store;
@@ -44,6 +44,22 @@ pub const PACK_CONCURRENCY: usize = 32;
 /// Maximum `SMALL_PACK` (32 MiB) buffers held in flight node-wide per `Blobs` instance
 /// (16 × 32 MiB = 512 MiB cap, preventing OOM when 1→N ops return tens of thousands of files).
 pub const MAX_CONCURRENT_PACKS: usize = 16;
+/// Maximum multi-pack worker batches actively interleaving on `pack_slots` at once so a burst
+/// of workers drains individual batches to completion instead of starving every worker behind
+/// a global round-robin FIFO queue.
+pub const MAX_CONCURRENT_MULTI_PACK_BATCHES: usize = 4;
+
+/// Whether uploaded pack blobs should also be mirrored into local `BlockCache/blobs/<hash>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheOnWrite {
+    /// Mirror every uploaded blob into local `BlockCache/blobs/<hash>` (used when a downstream
+    /// stage in the job may read it, the table is `disk_cache=True`, or the store is local).
+    Yes,
+    /// Skip writing packed blobs back to local `BlockCache/blobs/<hash>` on remote stores once
+    /// uploaded (they are already on object storage and recorded in `locations`, avoiding 2×
+    /// local disk writes, flat-dir bloat, and `BlockCache` eviction of index blocks).
+    SkipRemotePacks,
+}
 const HASH: &str = "hash";
 const PACK: &str = "pack";
 const OFFSET: &str = "offset";
@@ -76,6 +92,12 @@ struct LocateQueue {
     running: bool,
 }
 
+#[derive(Default)]
+struct KnownQueue {
+    pending: Vec<(Vec<Key>, oneshot::Sender<Result<Arc<HashSet<Key>>>>)>,
+    running: bool,
+}
+
 type BlobIndexEntry = (u64, Vec<u64>, Arc<OpCache>);
 
 pub struct Blobs {
@@ -85,15 +107,21 @@ pub struct Blobs {
     locations: Mutex<HashMap<Key, BlobLoc>>,
     /// the `blobs.lance` version to probe, as the shared `OpCache` form
     index: Mutex<Option<BlobIndexEntry>>,
+    /// shared across `blobs.lance` head bumps so unindexed fragments are scanned incrementally
+    unindexed_cache: Arc<UnindexedFragCache>,
+    /// shared per-segment `HashFilter` Bloom filter cache for `blobs.lance` `hash_idx`
+    hash_filters: Arc<HashFilterCache>,
     /// node-to-node fetch (fg-node implements it)
     peer: Option<Arc<dyn BlobPeer>>,
     /// hashes kept across jobs (`disk_cache=True` tables, call values, code bundles);
     /// still evictable LRU under `FG_DISK_CACHE`, skipped by `release_transient`.
     kept: Mutex<HashSet<Key>>,
     locate_queue: Mutex<LocateQueue>,
+    known_queue: Mutex<KnownQueue>,
     read_queue: Mutex<ReadQueue>,
     read_slots: Arc<Semaphore>,
     pack_slots: Arc<Semaphore>,
+    batch_slots: Arc<Semaphore>,
 }
 
 pub struct PackFile {
@@ -134,17 +162,27 @@ pub struct PrunePlan {
 
 impl Blobs {
     pub fn new(store: Arc<Store>, peer: Option<Arc<dyn BlobPeer>>) -> Self {
+        let hash_filters = HashFilterCache::new(Arc::clone(&store));
         Blobs {
             store,
             locations: Mutex::new(HashMap::new()),
             index: Mutex::new(None),
+            unindexed_cache: Arc::new(UnindexedFragCache::default()),
+            hash_filters,
             peer,
             kept: Mutex::default(),
             locate_queue: Mutex::default(),
+            known_queue: Mutex::default(),
             read_queue: Mutex::default(),
             read_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_READS)),
             pack_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_PACKS)),
+            batch_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_MULTI_PACK_BATCHES)),
         }
+    }
+
+    /// True when the backing store is a local filesystem directory (not S3/GCS/R2).
+    pub fn is_local_store(&self) -> bool {
+        self.store.local.is_some()
     }
 
     /// Acquires one node-wide pack upload slot (caps concurrent 32 MiB pack buffers in RAM).
@@ -155,8 +193,32 @@ impl Blobs {
             .expect("pack semaphore open")
     }
 
+    /// Acquires a multi-pack batch slot so bursts of workers finish individual batches promptly
+    /// instead of round-robin starving every worker behind a global pack FIFO queue.
+    pub async fn batch_permit(&self) -> tokio::sync::OwnedSemaphorePermit {
+        Arc::clone(&self.batch_slots)
+            .acquire_owned()
+            .await
+            .expect("batch semaphore open")
+    }
+
     /// The `blobs.lance` version and unindexed fragments to probe.
     pub fn set_head(&self, head: &CacheHead, body: &Body) -> Result<()> {
+        self.set_head_inner(head, body, None)
+    }
+
+    /// Like [`Blobs::set_head`], reusing an already-opened `blobs.lance` `Dataset` to avoid
+    /// re-reading the manifest on every commit notification.
+    pub fn set_head_with_dataset(&self, head: &CacheHead, ds: Dataset) -> Result<()> {
+        self.set_head_inner(head, &Body::empty(), Some(ds))
+    }
+
+    fn set_head_inner(
+        &self,
+        head: &CacheHead,
+        body: &Body,
+        preopened: Option<Dataset>,
+    ) -> Result<()> {
         let mut slot = self.index.lock();
         if slot
             .as_ref()
@@ -164,7 +226,15 @@ impl Blobs {
         {
             return Ok(());
         }
-        let c = OpCache::open(&self.store, "blobs.lance", head, body)?;
+        let c = OpCache::open_with_shared(
+            &self.store,
+            "blobs.lance",
+            head,
+            body,
+            preopened,
+            Some(Arc::clone(&self.unindexed_cache)),
+            Some(Arc::clone(&self.hash_filters)),
+        )?;
         *slot = Some((head.version, head.unindexed.clone(), Arc::new(c)));
         Ok(())
     }
@@ -221,9 +291,20 @@ impl Blobs {
     /// spec 5.59: one file → one pack; one read both hashes and streams. A known hash ends
     /// with an empty `PackFile` and a 0-row batch (the multipart is aborted).
     pub async fn put_file(&self, path: &Path) -> Result<(Key, PackFile, RecordBatch)> {
+        self.put_file_with_cache(path, CacheOnWrite::Yes).await
+    }
+
+    /// Like [`Blobs::put_file`], letting callers skip mirroring packed remote-store blobs back
+    /// into local `BlockCache/blobs/<hash>` when no local downstream stage will read them.
+    pub async fn put_file_with_cache(
+        &self,
+        path: &Path,
+        cache_mode: CacheOnWrite,
+    ) -> Result<(Key, PackFile, RecordBatch)> {
         let name = new_uuid();
         let dest = self.store.pack_path(&name);
         let size = tokio::fs::metadata(path).await?.len();
+        let cache_remote = cache_mode == CacheOnWrite::Yes;
         let (key, written) = if let Some(local) = &self.store.local {
             // A local store takes the file by hard link (or a copy across devices).
             let p = path.to_path_buf();
@@ -248,10 +329,18 @@ impl Blobs {
             }
             let _ = self.cache_file(&key, &file).await;
             (key, size)
-        } else if size <= BLOCK || self.store.multipart.is_none() {
-            let bytes = Bytes::from(tokio::fs::read(path).await?);
-            let key = Key::of(&bytes);
-            let _ = self.cache(&key, &bytes).await;
+        } else if size <= SMALL_PACK || self.store.multipart.is_none() {
+            let p = path.to_path_buf();
+            let (key, bytes) = tokio::task::spawn_blocking(move || -> Result<(Key, Bytes)> {
+                let b = std::fs::read(&p)?;
+                let k = Key::of(&b);
+                Ok((k, Bytes::from(b)))
+            })
+            .await
+            .map_err(|e| Error::Storage(format!("reading {}: {e}", path.display())))??;
+            if cache_remote {
+                let _ = self.cache(&key, &bytes).await;
+            }
             if self.known(&[key]).await?.first().copied().unwrap_or(false) {
                 return Ok((key, empty_pack(), rows("", &[], 0)?));
             }
@@ -277,7 +366,9 @@ impl Blobs {
                 up.part(Bytes::from(buf));
             }
             let key = Key(*h.finalize().as_bytes());
-            let _ = self.cache_file(&key, path).await;
+            if cache_remote {
+                let _ = self.cache_file(&key, path).await;
+            }
             if self.known(&[key]).await?.first().copied().unwrap_or(false) {
                 up.abort().await;
                 return Ok((key, empty_pack(), rows("", &[], 0)?));
@@ -306,13 +397,22 @@ impl Blobs {
         &self,
         paths: &[&Path],
     ) -> Result<(Vec<Key>, Vec<PackFile>, Option<RecordBatch>)> {
+        self.put_files_with_cache(paths, CacheOnWrite::Yes).await
+    }
+
+    /// Like [`Blobs::put_files`] with explicit local disk-cache policy for packed remote uploads.
+    pub async fn put_files_with_cache(
+        &self,
+        paths: &[&Path],
+        cache_mode: CacheOnWrite,
+    ) -> Result<(Vec<Key>, Vec<PackFile>, Option<RecordBatch>)> {
         use futures::stream::{self, StreamExt};
 
         if paths.is_empty() {
             return Ok((Vec::new(), Vec::new(), None));
         }
         if paths.len() == 1 {
-            let (k, pack, batch) = self.put_file(paths[0]).await?;
+            let (k, pack, batch) = self.put_file_with_cache(paths[0], cache_mode).await?;
             let has_rows = batch.num_rows() > 0;
             let packs = if has_rows { vec![pack] } else { Vec::new() };
             return Ok((vec![k], packs, has_rows.then_some(batch)));
@@ -356,21 +456,31 @@ impl Blobs {
         let mut keys: Vec<Option<Key>> = vec![None; paths.len()];
         let mut packs: Vec<PackFile> = Vec::new();
         let mut batches: Vec<RecordBatch> = Vec::new();
+        let should_cache = self.store.local.is_some() || cache_mode == CacheOnWrite::Yes;
 
         if !small_groups.is_empty() {
+            let _batch_permit = if small_groups.len() > 1 {
+                Some(self.batch_permit().await)
+            } else {
+                None
+            };
             let results: Vec<(Vec<(usize, Key)>, Option<(PackFile, RecordBatch)>)> =
                 stream::iter(small_groups)
                     .map(|group| async move {
                         let _permit = self.pack_permit().await;
-                        let read: Vec<(usize, Key, Vec<u8>)> = stream::iter(group)
-                            .map(|(i, p)| async move {
-                                let bytes = tokio::fs::read(&p).await?;
-                                let k = Key::of(&bytes);
-                                Ok::<_, Error>((i, k, bytes))
-                            })
-                            .buffer_unordered(16)
-                            .try_collect()
-                            .await?;
+                        let read: Vec<(usize, Key, Vec<u8>)> = tokio::task::spawn_blocking(
+                            move || -> Result<Vec<(usize, Key, Vec<u8>)>> {
+                                let mut out = Vec::with_capacity(group.len());
+                                for (i, p) in group {
+                                    let bytes = std::fs::read(&p)?;
+                                    let k = Key::of(&bytes);
+                                    out.push((i, k, bytes));
+                                }
+                                Ok(out)
+                            },
+                        )
+                        .await
+                        .map_err(|e| Error::Storage(format!("reading blob pack: {e}")))??;
 
                         let mut group_keys = Vec::with_capacity(read.len());
                         let mut unique: Vec<(Key, Vec<u8>)> = Vec::with_capacity(read.len());
@@ -383,10 +493,23 @@ impl Blobs {
                         }
                         let probe_keys: Vec<Key> = unique.iter().map(|(k, _)| *k).collect();
                         let known = self.known(&probe_keys).await?;
+                        if should_cache {
+                            let to_cache: Vec<&(Key, Vec<u8>)> = unique.iter().collect();
+                            stream::iter(to_cache)
+                                .for_each_concurrent(16, |(k, b)| async move {
+                                    let _ = self.cache(k, b).await;
+                                })
+                                .await;
+                        }
+                        let total_unknown: usize = unique
+                            .iter()
+                            .zip(&known)
+                            .filter(|(_, is_known)| !**is_known)
+                            .map(|((_, b), _)| b.len())
+                            .sum();
                         let mut entries: Vec<(Key, u64, u64)> = Vec::new();
-                        let mut pack_buf: Vec<u8> = Vec::new();
+                        let mut pack_buf: Vec<u8> = Vec::with_capacity(total_unknown);
                         for ((k, b), is_known) in unique.into_iter().zip(known) {
-                            let _ = self.cache(&k, &b).await;
                             if is_known {
                                 continue;
                             }
@@ -417,10 +540,15 @@ impl Blobs {
             }
         }
         if !large.is_empty() {
+            let _batch_permit = if large.len() > 1 {
+                Some(self.batch_permit().await)
+            } else {
+                None
+            };
             let uploaded: Vec<(usize, Key, PackFile, RecordBatch)> = stream::iter(large)
                 .map(|i| async move {
                     let _permit = self.pack_permit().await;
-                    let (k, pf, batch) = self.put_file(paths[i]).await?;
+                    let (k, pf, batch) = self.put_file_with_cache(paths[i], cache_mode).await?;
                     Ok::<_, Error>((i, k, pf, batch))
                 })
                 .buffer_unordered(MAX_CONCURRENT_PACKS)
@@ -446,7 +574,8 @@ impl Blobs {
         Ok((keys, packs, batch))
     }
 
-    /// Which hashes are already committed (UD052, UD056). Checks in-memory locations first.
+    /// Which hashes are already committed (UD052, UD056). Checks in-memory locations first,
+    /// then coalesces concurrent callers into one existence-only `blobs.lance` probe.
     pub async fn known(&self, hashes: &[Key]) -> Result<Vec<bool>> {
         let mut out: Vec<bool> = {
             let cache = self.locations.lock();
@@ -456,15 +585,130 @@ impl Blobs {
         if missing.is_empty() {
             return Ok(out);
         }
-        let Some(index) = self.index.lock().as_ref().map(|(_, _, c)| c.clone()) else {
+        if self.index.lock().is_none() {
             return Ok(out);
+        }
+        let missing_keys: Vec<Key> = missing.iter().map(|i| hashes[*i]).collect();
+        struct ResetKnown<'a>(&'a Mutex<KnownQueue>);
+        impl Drop for ResetKnown<'_> {
+            fn drop(&mut self) {
+                let mut q = self.0.lock();
+                if q.running {
+                    q.running = false;
+                    q.pending.clear();
+                }
+            }
+        }
+        let hits = loop {
+            let (tx, rx) = oneshot::channel();
+            let leader = {
+                let mut q = self.known_queue.lock();
+                q.pending.push((missing_keys.clone(), tx));
+                if !q.running {
+                    q.running = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if leader {
+                let _reset = ResetKnown(&self.known_queue);
+                tokio::task::yield_now().await;
+                if self.store.local.is_none() {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                loop {
+                    let batch = {
+                        let mut q = self.known_queue.lock();
+                        if q.pending.is_empty() {
+                            q.running = false;
+                            break;
+                        }
+                        std::mem::take(&mut q.pending)
+                    };
+                    let mut unique: Vec<Key> = Vec::new();
+                    let mut local_hits: HashSet<Key> = HashSet::new();
+                    {
+                        let cache = self.locations.lock();
+                        for (ks, _) in &batch {
+                            for &k in ks {
+                                if cache.contains_key(&k) {
+                                    local_hits.insert(k);
+                                } else {
+                                    unique.push(k);
+                                }
+                            }
+                        }
+                    }
+                    unique.sort_unstable();
+                    unique.dedup();
+                    let index = self.index.lock().as_ref().map(|(_, _, c)| c.clone());
+                    let res: Result<Arc<HashSet<Key>>> = match (unique.is_empty(), index) {
+                        (true, _) | (_, None) => Ok(Arc::new(local_hits)),
+                        (false, Some(index)) => {
+                            let raw: Vec<&[u8]> = unique.iter().map(|k| &k.0[..]).collect();
+                            match index.probe_exists_raw(&raw).await {
+                                Ok(exists) => {
+                                    for (key, hit) in unique.into_iter().zip(exists) {
+                                        if hit {
+                                            local_hits.insert(key);
+                                        }
+                                    }
+                                    Ok(Arc::new(local_hits))
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                    };
+                    match res {
+                        Ok(found) => {
+                            for (_, wtx) in batch {
+                                let _ = wtx.send(Ok(Arc::clone(&found)));
+                            }
+                        }
+                        Err(e) => {
+                            for (_, wtx) in batch {
+                                let _ = wtx.send(Err(clone_store_err(&e)));
+                            }
+                        }
+                    }
+                }
+            }
+            match rx.await {
+                Ok(res) => break res?,
+                Err(_) => continue,
+            }
         };
-        let raw: Vec<&[u8]> = missing.iter().map(|i| &hashes[*i].0[..]).collect();
-        let p = index.probe_raw(&raw).await?;
-        for (i, hit) in missing.into_iter().zip(p.hits) {
-            out[i] = hit.is_some();
+        for i in missing {
+            out[i] = hits.contains(&hashes[i]);
         }
         Ok(out)
+    }
+
+    /// Reads a byte range of `hash` directly from its already-known pack location (in-memory
+    /// `locations` only, no `blobs.lance` probe). Used by peer serving when a packed blob was
+    /// not mirrored into the local disk cache.
+    pub async fn read_known_range(
+        self: &Arc<Self>,
+        hash: &Key,
+        offset: u64,
+        len: Option<u64>,
+    ) -> Result<Option<Bytes>> {
+        let Some(loc) = self.locations.lock().get(hash).cloned() else {
+            return Ok(None);
+        };
+        if offset >= loc.len {
+            return Ok(Some(Bytes::new()));
+        }
+        let want = len.map_or(loc.len - offset, |n| n.min(loc.len - offset));
+        if want == 0 {
+            return Ok(Some(Bytes::new()));
+        }
+        let start = loc.offset + offset;
+        let bytes = self
+            .get_coalesced(ObjectPath::from(loc.pack), start..start + want)
+            .await?;
+        Ok(Some(bytes))
     }
 
     /// Where each blob is: the location cache, else one coalesced `probe_raw` for all missing.
@@ -1476,4 +1720,247 @@ fn empty_pack() -> PackFile {
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::db::VersionKind;
+    use crate::commit::{CommitBatch, Committer};
+    use crate::disk::{BlockCache, store_pipes};
+    use crate::tables::{TableKind, Tables, indexes::index_blobs, write::write_fragment};
+    use fg_protocol::{Body, CacheHead, FragmentRef};
+    use lance::index::DatasetIndexExt;
+
+    fn make_blobs_batch(start: u32, count: u32) -> RecordBatch {
+        let entries: Vec<(Key, u64, u64)> = (start..start + count)
+            .map(|i| (Key::of(&i.to_le_bytes()), u64::from(i) * 16, 16))
+            .collect();
+        rows("blobs/0/p.pack", &entries, 1).unwrap()
+    }
+
+    #[tokio::test]
+    async fn known_coalesces_uses_hash_filter_and_incremental_unindexed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = BlockCache::open(&dir.path().join("cache"), 64 << 20).unwrap();
+        let store = Arc::new(
+            Store::open(dir.path().join("store").to_str().unwrap(), None, cache)
+                .await
+                .unwrap(),
+        );
+        let tables = Arc::new(Tables::new(Arc::clone(&store)));
+        let committer = Committer::new(Arc::clone(&tables));
+        tables
+            .declare("blobs.lance", blobs_schema(), TableKind::Blobs)
+            .await
+            .unwrap();
+
+        // 1. Commit fragment 0 (keys 0..20) and build hash_idx (writes _fg/hashbloom/<seg>.bin).
+        let (f0, _) = write_fragment(
+            &store,
+            "blobs.lance",
+            &blobs_schema(),
+            FragmentRef::Id(0),
+            make_blobs_batch(0, 20),
+        )
+        .await
+        .unwrap();
+        let mut cb0 = CommitBatch::new("blobs.lance", VersionKind::Job, vec![]);
+        cb0.appends.push(f0);
+        committer.commit(cb0, vec![]).await.unwrap();
+        let idx_cb = index_blobs(&tables).await.unwrap().expect("hash_idx");
+        committer.commit(idx_cb, vec![]).await.unwrap();
+
+        // Also delete the sidecar to verify legacy-segment fallback builds & caches HashFilter!
+        let head1 = tables.head("blobs.lance").await.unwrap();
+        let seg_uuid = head1
+            .dataset
+            .load_indices()
+            .await
+            .unwrap()
+            .first()
+            .unwrap()
+            .uuid
+            .to_string();
+        let sidecar = store.path(&format!("blobs.lance/_fg/hashbloom/{seg_uuid}.bin"));
+        store.delete(vec![sidecar]).await.unwrap();
+
+        // 2. Append unindexed fragment 1 (keys 20..35).
+        let (f1, _) = write_fragment(
+            &store,
+            "blobs.lance",
+            &blobs_schema(),
+            FragmentRef::Id(0),
+            make_blobs_batch(20, 15),
+        )
+        .await
+        .unwrap();
+        let mut cb1 = CommitBatch::new("blobs.lance", VersionKind::Job, vec![]);
+        cb1.appends.push(f1);
+        committer.commit(cb1, vec![]).await.unwrap();
+
+        let head2 = tables.head("blobs.lance").await.unwrap();
+        let indexed: HashSet<u64> = head2
+            .dataset
+            .load_indices()
+            .await
+            .unwrap()
+            .iter()
+            .flat_map(|m| m.fragment_bitmap.iter().flat_map(|b| b.iter().map(u64::from)))
+            .collect();
+        let unindexed1: Vec<u64> = head2
+            .dataset
+            .get_fragments()
+            .into_iter()
+            .map(|f| f.id() as u64)
+            .filter(|id| !indexed.contains(id))
+            .collect();
+        assert_eq!(unindexed1.len(), 1);
+
+        let blobs = Arc::new(Blobs::new(Arc::clone(&store), None));
+        let ch1 = CacheHead {
+            version: head2.version,
+            manifest_size: head2.manifest.len() as u64,
+            unindexed: unindexed1.clone(),
+            tail: vec![],
+            manifest: None,
+        };
+        blobs
+            .set_head_with_dataset(&ch1, head2.dataset.clone())
+            .unwrap();
+
+        // 3. Fire 16 concurrent coalesced `known()` calls mixing indexed hits, unindexed hits,
+        //    and misses.
+        let tasks = (0u32..16).map(|t| {
+            let b = Arc::clone(&blobs);
+            async move {
+                let probe = vec![
+                    Key::of(&(t % 20).to_le_bytes()),        // indexed hit
+                    Key::of(&(20 + (t % 15)).to_le_bytes()), // unindexed hit
+                    Key::of(&(1000 + t).to_le_bytes()),      // miss
+                ];
+                b.known(&probe).await
+            }
+        });
+        let all = futures::future::try_join_all(tasks).await.unwrap();
+        for res in all {
+            assert_eq!(res, vec![true, true, false]);
+        }
+
+        // Wait for background legacy HashFilter builder to finish and persist locally.
+        blobs.hash_filters.wait_idle().await;
+        let local_bloom = dir
+            .path()
+            .join("cache")
+            .join("hashbloom")
+            .join(format!("{seg_uuid}.bin"));
+        assert!(
+            local_bloom.exists(),
+            "legacy segment HashFilter should be persisted in local cache"
+        );
+        assert_eq!(blobs.unindexed_cache.cached_fragments(), 1);
+
+        // Probe again with HashFilter warm in RAM.
+        let warm = blobs
+            .known(&[
+                Key::of(&3u32.to_le_bytes()),
+                Key::of(&25u32.to_le_bytes()),
+                Key::of(&9999u32.to_le_bytes()),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(warm, vec![true, true, false]);
+
+        // 4. Append unindexed fragment 2 (keys 35..50) and advance head via set_head_with_dataset:
+        //    incremental cache must retain fragment 1 and add fragment 2.
+        let (f2, _) = write_fragment(
+            &store,
+            "blobs.lance",
+            &blobs_schema(),
+            FragmentRef::Id(0),
+            make_blobs_batch(35, 15),
+        )
+        .await
+        .unwrap();
+        let mut cb2 = CommitBatch::new("blobs.lance", VersionKind::Job, vec![]);
+        cb2.appends.push(f2);
+        committer.commit(cb2, vec![]).await.unwrap();
+
+        let head3 = tables.head("blobs.lance").await.unwrap();
+        let unindexed2: Vec<u64> = head3
+            .dataset
+            .get_fragments()
+            .into_iter()
+            .map(|f| f.id() as u64)
+            .filter(|id| !indexed.contains(id))
+            .collect();
+        assert_eq!(unindexed2.len(), 2);
+        let ch2 = CacheHead {
+            version: head3.version,
+            manifest_size: head3.manifest.len() as u64,
+            unindexed: unindexed2,
+            tail: vec![],
+            manifest: None,
+        };
+        blobs.set_head(&ch2, &Body::empty()).unwrap();
+        let after = blobs
+            .known(&[
+                Key::of(&5u32.to_le_bytes()),
+                Key::of(&25u32.to_le_bytes()),
+                Key::of(&45u32.to_le_bytes()),
+                Key::of(&8888u32.to_le_bytes()),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(after, vec![true, true, true, false]);
+        assert_eq!(blobs.unindexed_cache.cached_fragments(), 2);
+    }
+
+    #[tokio::test]
+    async fn skip_remote_packs_omits_disk_cache_but_keeps_locations_and_read_known_range() {
+        use object_store::memory::InMemory;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = BlockCache::open(&dir.path().join("cache"), 64 << 20).unwrap();
+        let mem: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let (reads, puts) = store_pipes(Arc::clone(&mem), None, Arc::clone(&cache));
+        let mut store = Store::open(dir.path().join("store").to_str().unwrap(), None, cache)
+            .await
+            .unwrap();
+        // Simulate a remote object store (local = None).
+        store.local = None;
+        store.object_store = mem;
+        store.reads = reads;
+        store.puts = puts;
+        let blobs = Arc::new(Blobs::new(Arc::new(store), None));
+
+        let f1 = dir.path().join("clip1.opus");
+        let f2 = dir.path().join("clip2.opus");
+        let b1 = vec![0x11u8; 300 * 1024];
+        let b2 = vec![0x22u8; 300 * 1024];
+        std::fs::write(&f1, &b1).unwrap();
+        std::fs::write(&f2, &b2).unwrap();
+
+        let (keys, packs, batch) = blobs
+            .put_files_with_cache(&[&f1, &f2], CacheOnWrite::SkipRemotePacks)
+            .await
+            .unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(packs.len(), 1);
+        assert_eq!(batch.unwrap().num_rows(), 2);
+
+        // Blobs must NOT be written into local BlockCache/blobs/ when SkipRemotePacks is set.
+        assert!(blobs.path(&keys[0]).await.is_err());
+        assert!(blobs.path(&keys[1]).await.is_err());
+        // Yet locations knows them immediately and read_known_range serves exact bytes.
+        assert_eq!(blobs.known(&keys).await.unwrap(), vec![true, true]);
+        assert_eq!(
+            blobs.read_known_range(&keys[0], 0, None).await.unwrap().unwrap(),
+            Bytes::from(b1)
+        );
+        assert_eq!(
+            blobs.read_known_range(&keys[1], 100, Some(50)).await.unwrap().unwrap(),
+            Bytes::from(vec![0x22u8; 50])
+        );
+    }
 }

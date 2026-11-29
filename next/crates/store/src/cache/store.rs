@@ -1,12 +1,14 @@
 //! Op caches and `blobs.lance` as indexed key tables (spec 5.31, 5.32, 5.38, dedup D21), and
 //! the one index probe every keyed read uses (dedup D18).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, StringArray, UInt32Array};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use bytes::Bytes;
 use fg_core::{Error, Result, StoredKey};
 use fg_protocol::{Body, BodyIdx, CacheHead, IndexPages};
 use futures::{StreamExt, TryStreamExt};
@@ -15,13 +17,14 @@ use lance::deps::datafusion::common::ScalarValue;
 use lance::index::DatasetIndexExt;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
+use object_store::GetOptions;
 
 use crate::commit::{CommitBatch, IndexDelta, Maintenance};
 use crate::disk::IdPages;
 use crate::lance_err;
 use crate::layout::Store;
 use crate::tables::columns::{key_at, key_type};
-use crate::tables::indexes::{DELTA_ROWS, MAX_SEGMENTS};
+use crate::tables::indexes::{DELTA_ROWS, HashFilter, MAX_SEGMENTS};
 
 pub const CACHE_KEY: &str = "__fg_key";
 pub const CACHE_INDEX: &str = "__fg_key_idx";
@@ -36,6 +39,217 @@ pub const KEYS_PER_PAGE: u64 = 512;
 const CACHE_VALUES: &[&str] = &[CACHE_KEY, "value", ENTRY_INDEX];
 const BLOB_VALUES: &[&str] = &["pack", "offset", "len"];
 const UNINDEXED_SCAN_CONCURRENCY: usize = 16;
+/// Max in-memory bytes for cached `blobs.lance` per-segment `HashFilter`s (256 MiB ≈ 134M blobs).
+const HASH_FILTER_MEM_CAP: usize = 256 << 20;
+/// Max concurrent one-time `hash` column scans when building `HashFilter`s for legacy segments.
+const HASH_FILTER_BUILD_CONCURRENCY: usize = 4;
+
+/// Incremental per-fragment cache of 32-byte unindexed keys for `blobs.lance`, shared across
+/// `blobs.set_head()` version bumps so adding one fragment never re-scans all up-to-64
+/// unindexed fragments.
+#[derive(Default)]
+pub(crate) struct UnindexedFragCache {
+    /// fragment_id -> (deletion_file_read_version, keys + rowaddrs of that fragment)
+    frags: parking_lot::Mutex<HashMap<u64, (Option<u64>, Vec<([u8; 32], u64)>)>>,
+}
+
+impl UnindexedFragCache {
+    #[cfg(test)]
+    pub(crate) fn cached_fragments(&self) -> usize {
+        self.frags.lock().len()
+    }
+}
+
+#[derive(Default)]
+struct HashFilterLru {
+    next_seq: u64,
+    bytes: usize,
+    by_seq: BTreeMap<u64, String>,
+    entries: HashMap<String, (Arc<HashFilter>, u64)>,
+}
+
+impl HashFilterLru {
+    fn get(&mut self, seg: &str) -> Option<Arc<HashFilter>> {
+        let (f, seq) = self.entries.get_mut(seg)?;
+        let old = *seq;
+        let next = self.next_seq;
+        self.next_seq += 1;
+        *seq = next;
+        let out = Arc::clone(f);
+        self.by_seq.remove(&old);
+        self.by_seq.insert(next, seg.to_string());
+        Some(out)
+    }
+
+    fn insert(&mut self, seg: String, filter: Arc<HashFilter>) {
+        let len = filter.byte_len();
+        if let Some((old_f, old_seq)) = self.entries.remove(&seg) {
+            self.bytes = self.bytes.saturating_sub(old_f.byte_len());
+            self.by_seq.remove(&old_seq);
+        }
+        while self.bytes.saturating_add(len) > HASH_FILTER_MEM_CAP && !self.by_seq.is_empty() {
+            if let Some((&oldest_seq, oldest_seg)) = self.by_seq.iter().next() {
+                let oldest_seg = oldest_seg.clone();
+                self.by_seq.remove(&oldest_seq);
+                if let Some((evicted, _)) = self.entries.remove(&oldest_seg) {
+                    self.bytes = self.bytes.saturating_sub(evicted.byte_len());
+                }
+            }
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.bytes = self.bytes.saturating_add(len);
+        self.by_seq.insert(seq, seg.clone());
+        self.entries.insert(seg, (filter, seq));
+    }
+}
+
+/// Bounded in-memory + disk cache of per-segment `HashFilter`s for `blobs.lance` `hash_idx`.
+/// Loads `_fg/hashbloom/<seg>.bin` on first probe; for legacy segments lacking a sidecar,
+/// builds the filter once in the background from the segment's `hash` column and persists it
+/// under `<cache_root>/hashbloom/<seg>.bin`.
+pub(crate) struct HashFilterCache {
+    store: Arc<Store>,
+    lru: parking_lot::Mutex<HashFilterLru>,
+    loading: parking_lot::Mutex<HashSet<String>>,
+    build_slots: Arc<tokio::sync::Semaphore>,
+    done: tokio::sync::Notify,
+}
+
+impl HashFilterCache {
+    pub(crate) fn new(store: Arc<Store>) -> Arc<Self> {
+        Arc::new(HashFilterCache {
+            store,
+            lru: parking_lot::Mutex::default(),
+            loading: parking_lot::Mutex::default(),
+            build_slots: Arc::new(tokio::sync::Semaphore::new(HASH_FILTER_BUILD_CONCURRENCY)),
+            done: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn dir(&self) -> PathBuf {
+        let idpages = self.store.cache.dir("idpages");
+        idpages
+            .parent()
+            .map(|p| p.join("hashbloom"))
+            .unwrap_or_else(|| idpages.join("hashbloom"))
+    }
+
+    /// Returns the cached filter if ready in RAM, otherwise kicks off a single-flight background
+    /// load/build for `meta` and returns `None` immediately so probes never stall on startup.
+    pub(crate) fn get_or_spawn(
+        self: &Arc<Self>,
+        ds: &Dataset,
+        meta: &lance_table::format::IndexMetadata,
+    ) -> Option<Arc<HashFilter>> {
+        let seg = meta.uuid.to_string();
+        if let Some(f) = self.lru.lock().get(&seg) {
+            return Some(f);
+        }
+        {
+            let mut loading = self.loading.lock();
+            if !loading.insert(seg.clone()) {
+                return None;
+            }
+        }
+        let me = Arc::clone(self);
+        let ds = ds.clone();
+        let fragments: Option<Vec<u64>> = meta
+            .fragment_bitmap
+            .as_ref()
+            .map(|bm| bm.iter().map(u64::from).collect());
+        tokio::spawn(async move {
+            struct Clear<'a>(&'a HashFilterCache, String);
+            impl Drop for Clear<'_> {
+                fn drop(&mut self) {
+                    self.0.loading.lock().remove(&self.1);
+                    self.0.done.notify_waiters();
+                }
+            }
+            let _clear = Clear(&me, seg.clone());
+            if let Some(filter) = me.load_or_build(&ds, &seg, fragments.as_deref()).await {
+                me.lru.lock().insert(seg, Arc::new(filter));
+            }
+        });
+        None
+    }
+
+    async fn load_or_build(
+        &self,
+        ds: &Dataset,
+        seg: &str,
+        fragments: Option<&[u64]>,
+    ) -> Option<HashFilter> {
+        let local_path = self.dir().join(format!("{seg}.bin"));
+        if let Ok(bytes) = tokio::fs::read(&local_path).await
+            && let Ok(f) = HashFilter::from_bytes(seg, Bytes::from(bytes))
+        {
+            return Some(f);
+        }
+        let obj_path = self
+            .store
+            .path(&format!("blobs.lance/_fg/hashbloom/{seg}.bin"));
+        match self
+            .store
+            .object_store
+            .get_opts(&obj_path, GetOptions::default())
+            .await
+        {
+            Ok(resp) => {
+                if let Ok(bytes) = resp.bytes().await
+                    && let Ok(f) = HashFilter::from_bytes(seg, bytes.clone())
+                {
+                    let _ = persist_filter_file(&local_path, &bytes).await;
+                    return Some(f);
+                }
+            }
+            Err(object_store::Error::NotFound { .. }) => {
+                // Legacy segment built before hashbloom existed: scan its `hash` column once.
+                let frags = fragments?;
+                let _permit = self.build_slots.clone().acquire_owned().await.ok()?;
+                match crate::tables::indexes::read_hashes(ds, frags).await {
+                    Ok(hashes) => {
+                        let f = HashFilter::build(seg, &hashes);
+                        let _ = persist_filter_file(&local_path, &f.to_bytes()).await;
+                        return Some(f);
+                    }
+                    Err(e) => {
+                        tracing::debug!(segment = %seg, "building blobs hash filter: {e}");
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::debug!(segment = %seg, "loading blobs hash filter: {e}");
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_idle(&self) {
+        loop {
+            let notified = self.done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.loading.lock().is_empty() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+async fn persist_filter_file(dest: &PathBuf, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = dest.parent() {
+        tokio::fs::create_dir_all(dir).await?;
+        let tmp = dir.join(format!(".{}.tmp", crate::new_uuid()));
+        tokio::fs::write(&tmp, bytes).await?;
+        if tokio::fs::rename(&tmp, dest).await.is_err() {
+            let _ = tokio::fs::remove_file(&tmp).await;
+        }
+    }
+    Ok(())
+}
 
 /// Compact in-memory lookup table for a cache's immutable `head.unindexed` fragments so
 /// repeated batch probes scan unindexed fragments once per lease instead of once per batch.
@@ -46,7 +260,12 @@ enum UnindexedKeys {
 }
 
 impl UnindexedKeys {
-    async fn load(ds: &Dataset, column: &str, frag_ids: &[u64]) -> Result<Self> {
+    async fn load(
+        ds: &Dataset,
+        column: &str,
+        frag_ids: &[u64],
+        frag_cache: Option<&UnindexedFragCache>,
+    ) -> Result<Self> {
         let want: HashSet<u64> = frag_ids.iter().copied().collect();
         let frags: Vec<_> = ds
             .manifest()
@@ -65,6 +284,9 @@ impl UnindexedKeys {
             .map(|f| f.physical_rows.unwrap_or(0))
             .sum();
         if frags.is_empty() {
+            if let Some(c) = frag_cache {
+                c.frags.lock().clear();
+            }
             return Ok(match dt {
                 DataType::FixedSizeBinary(16) => UnindexedKeys::Fixed16(Vec::new()),
                 DataType::FixedSizeBinary(32) => UnindexedKeys::Fixed32(Vec::new()),
@@ -111,39 +333,73 @@ impl UnindexedKeys {
                 Ok(UnindexedKeys::Fixed16(rows))
             }
             DataType::FixedSizeBinary(32) => {
-                let parts: Vec<Vec<([u8; 32], u64)>> = futures::stream::iter(frags)
-                    .map(|frag| async move {
-                        let mut sc = ds.scan();
-                        sc.with_fragments(vec![frag]);
-                        sc.project(&[column]).map_err(lance_err)?;
-                        sc.with_row_address();
-                        let mut stream = sc.try_into_stream().await.map_err(lance_err)?;
-                        let mut out = Vec::new();
-                        while let Some(b) = stream.try_next().await.map_err(lance_err)? {
-                            let col = b
-                                .column_by_name(column)
-                                .ok_or_else(|| Error::Storage(format!("scan of {column}")))?
-                                .as_fixed_size_binary();
-                            let addrs = b
-                                .column_by_name("_rowaddr")
-                                .ok_or_else(|| Error::Storage("scan without row addresses".into()))?
-                                .as_primitive::<arrow::datatypes::UInt64Type>();
-                            for i in 0..b.num_rows() {
-                                if !col.is_null(i)
-                                    && let Ok(k) = <[u8; 32]>::try_from(col.value(i))
-                                {
-                                    out.push((k, addrs.value(i)));
-                                }
-                            }
-                        }
-                        Ok::<_, Error>(out)
-                    })
-                    .buffer_unordered(UNINDEXED_SCAN_CONCURRENCY)
-                    .try_collect()
-                    .await?;
                 let mut rows = Vec::with_capacity(est);
-                for part in parts {
-                    rows.extend(part);
+                let mut to_scan = Vec::new();
+                if let Some(c) = frag_cache {
+                    let mut map = c.frags.lock();
+                    map.retain(|id, _| want.contains(id));
+                    for frag in frags {
+                        let del_ver = frag.deletion_file.as_ref().map(|d| d.read_version);
+                        if let Some((cached_del, cached_rows)) = map.get(&frag.id)
+                            && *cached_del == del_ver
+                        {
+                            rows.extend_from_slice(cached_rows);
+                        } else {
+                            to_scan.push((frag, del_ver));
+                        }
+                    }
+                } else {
+                    for frag in frags {
+                        let del_ver = frag.deletion_file.as_ref().map(|d| d.read_version);
+                        to_scan.push((frag, del_ver));
+                    }
+                }
+                if !to_scan.is_empty() {
+                    let parts: Vec<(u64, Option<u64>, Vec<([u8; 32], u64)>)> =
+                        futures::stream::iter(to_scan)
+                            .map(|(frag, del_ver)| async move {
+                                let fid = frag.id;
+                                let mut sc = ds.scan();
+                                sc.with_fragments(vec![frag]);
+                                sc.project(&[column]).map_err(lance_err)?;
+                                sc.with_row_address();
+                                let mut stream = sc.try_into_stream().await.map_err(lance_err)?;
+                                let mut out = Vec::new();
+                                while let Some(b) = stream.try_next().await.map_err(lance_err)? {
+                                    let col = b
+                                        .column_by_name(column)
+                                        .ok_or_else(|| Error::Storage(format!("scan of {column}")))?
+                                        .as_fixed_size_binary();
+                                    let addrs = b
+                                        .column_by_name("_rowaddr")
+                                        .ok_or_else(|| {
+                                            Error::Storage("scan without row addresses".into())
+                                        })?
+                                        .as_primitive::<arrow::datatypes::UInt64Type>();
+                                    for i in 0..b.num_rows() {
+                                        if !col.is_null(i)
+                                            && let Ok(k) = <[u8; 32]>::try_from(col.value(i))
+                                        {
+                                            out.push((k, addrs.value(i)));
+                                        }
+                                    }
+                                }
+                                Ok::<_, Error>((fid, del_ver, out))
+                            })
+                            .buffer_unordered(UNINDEXED_SCAN_CONCURRENCY)
+                            .try_collect()
+                            .await?;
+                    if let Some(c) = frag_cache {
+                        let mut map = c.frags.lock();
+                        for (fid, del_ver, part) in parts {
+                            rows.extend_from_slice(&part);
+                            map.insert(fid, (del_ver, part));
+                        }
+                    } else {
+                        for (_, _, part) in parts {
+                            rows.extend(part);
+                        }
+                    }
                 }
                 rows.sort_unstable_by_key(|(k, _)| *k);
                 Ok(UnindexedKeys::Fixed32(rows))
@@ -249,6 +505,10 @@ pub struct OpCache {
     store: Arc<Store>,
     ds: tokio::sync::OnceCell<Dataset>,
     unindexed_keys: tokio::sync::OnceCell<UnindexedKeys>,
+    /// Shared per-fragment cache for `blobs.lance` unindexed fragments across head bumps.
+    unindexed_cache: Option<Arc<UnindexedFragCache>>,
+    /// Shared per-segment `HashFilter` cache for `blobs.lance` `hash_idx` pruning.
+    hash_filters: Option<Arc<HashFilterCache>>,
     /// plan gap: "no delta of this cache in flight" (spec 5.31) needs a flag; kept here.
     delta_running: AtomicBool,
 }
@@ -264,6 +524,18 @@ pub struct Probe {
 impl OpCache {
     /// `name` picks index, key column and value columns as above.
     pub fn open(store: &Arc<Store>, name: &str, head: &CacheHead, body: &Body) -> Result<Self> {
+        Self::open_with_shared(store, name, head, body, None, None, None)
+    }
+
+    pub(crate) fn open_with_shared(
+        store: &Arc<Store>,
+        name: &str,
+        head: &CacheHead,
+        body: &Body,
+        preopened: Option<Dataset>,
+        unindexed_cache: Option<Arc<UnindexedFragCache>>,
+        hash_filters: Option<Arc<HashFilterCache>>,
+    ) -> Result<Self> {
         let (uri, index, key_column, values, key_len) = if name == "blobs.lance" {
             (store.blobs_uri(), "hash_idx", "hash", BLOB_VALUES, 32)
         } else if let Some(op) = name.strip_prefix("cache:") {
@@ -308,6 +580,10 @@ impl OpCache {
             }
             tail.extend(raw.chunks(key_len).map(<[u8]>::to_vec));
         }
+        let ds = match preopened {
+            Some(d) => tokio::sync::OnceCell::from(d),
+            None => tokio::sync::OnceCell::new(),
+        };
         Ok(OpCache {
             name: name.to_string(),
             uri,
@@ -317,8 +593,10 @@ impl OpCache {
             head: head.clone(),
             tail,
             store: store.clone(),
-            ds: tokio::sync::OnceCell::new(),
+            ds,
             unindexed_keys: tokio::sync::OnceCell::new(),
+            unindexed_cache,
+            hash_filters,
             delta_running: AtomicBool::new(false),
         })
     }
@@ -369,6 +647,12 @@ impl OpCache {
         self.probe_rows(keys, false).await
     }
 
+    /// Existence-only probe over raw keys (skips `take_values` completely).
+    pub(crate) async fn probe_exists_raw(&self, keys: &[&[u8]]) -> Result<Vec<bool>> {
+        let addrs = self.probe_addrs_raw(keys, false).await?;
+        Ok(addrs.into_iter().map(|a| !a.is_empty()).collect())
+    }
+
     async fn probe_addrs_raw(&self, keys: &[&[u8]], all: bool) -> Result<Vec<Vec<u64>>> {
         let ds = self.dataset().await?;
         let tail_frags: HashSet<u64> = self.head.tail.iter().map(|t| t.fragment).collect();
@@ -383,12 +667,27 @@ impl OpCache {
             .filter(|f| tail_hit || !tail_frags.contains(f))
             .collect();
         tracing::debug!(cache = %self.name, keys = keys.len(), whole = whole_segment(keys.len(), 1), "probe");
-        let mut found =
-            probe_index_all(ds, self.index, self.key_column, keys, &[], None).await?;
+        let mut found = probe_index_all_with(
+            ds,
+            self.index,
+            self.key_column,
+            keys,
+            &[],
+            None,
+            self.hash_filters.as_ref(),
+        )
+        .await?;
         if !unindexed.is_empty() {
             let mem = self
                 .unindexed_keys
-                .get_or_try_init(|| UnindexedKeys::load(ds, self.key_column, &self.head.unindexed))
+                .get_or_try_init(|| {
+                    UnindexedKeys::load(
+                        ds,
+                        self.key_column,
+                        &self.head.unindexed,
+                        self.unindexed_cache.as_deref(),
+                    )
+                })
                 .await?;
             let allowed: HashSet<u64> = unindexed.into_iter().collect();
             mem.lookup_into(keys, &allowed, &mut found);
@@ -687,6 +986,18 @@ pub(crate) async fn probe_index_all(
     unindexed: &[u64],
     pages: Option<&IdPages>,
 ) -> Result<Vec<Vec<u64>>> {
+    probe_index_all_with(ds, index, column, keys, unindexed, pages, None).await
+}
+
+async fn probe_index_all_with(
+    ds: &Dataset,
+    index: &str,
+    column: &str,
+    keys: &[&[u8]],
+    unindexed: &[u64],
+    pages: Option<&IdPages>,
+    hash_filters: Option<&Arc<HashFilterCache>>,
+) -> Result<Vec<Vec<u64>>> {
     use lance::index::scalar::open_scalar_index;
     use lance_index::metrics::NoOpMetricsCollector;
     use lance_index::scalar::{SargableQuery, SearchResult};
@@ -724,8 +1035,10 @@ pub(crate) async fn probe_index_all(
             p.segments(table).into_iter().collect()
         })
         .unwrap_or_default();
+    let use_hash_filters = hash_filters.filter(|_| column == "hash");
 
-    // Index segments, in parallel; segments ruled out by `IdPages` Bloom filters are skipped.
+    // Index segments, in parallel; segments ruled out by `IdPages` or `HashFilter` Bloom
+    // filters are skipped without opening any BTree index files.
     let indices = ds.load_indices().await.map_err(lance_err)?;
     let segments: Vec<_> = indices.iter().filter(|i| i.name == index).collect();
     let mut found: Vec<u64> = Vec::new();
@@ -740,7 +1053,17 @@ pub(crate) async fn probe_index_all(
                     .filter(|k| std::str::from_utf8(k).is_ok_and(|s| filter.may_contain(s)))
                     .map(|k| scalar(k))
                     .collect(),
-                None => want.keys().map(|k| scalar(k)).collect(),
+                None => match use_hash_filters.and_then(|hf| hf.get_or_spawn(ds, meta)) {
+                    Some(filter) => want
+                        .keys()
+                        .filter(|k| {
+                            <[u8; 32]>::try_from(**k)
+                                .map_or(true, |arr| filter.may_contain(&arr))
+                        })
+                        .map(|k| scalar(k))
+                        .collect(),
+                    None => want.keys().map(|k| scalar(k)).collect(),
+                },
             };
             if seg_keys.is_empty() {
                 continue;

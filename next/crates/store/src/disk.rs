@@ -41,6 +41,9 @@ use crate::tables::indexes::IdFilter;
 pub const BLOCK: u64 = 16 << 20;
 /// `FG_DISK_CACHE` default.
 pub const DEFAULT_LIMIT: u64 = 64 << 30;
+/// Cap extra eviction headroom per `evict()` call so a 64 GiB cache never stalls unlinking 4 GiB
+/// of tiny files in a single burst.
+const MAX_EVICT_HEADROOM: u64 = 256 << 20;
 /// Data-file tail prefetch (§9.3 rule 3, spec 5.46).
 const TAIL: u64 = 64 << 10;
 /// Lance inlines a transaction of at most this many bytes in its manifest
@@ -455,13 +458,14 @@ impl BlockCache {
         let over =
             (self.held.load(Ordering::Relaxed) + bytes.len() as u64).saturating_sub(self.limit);
         if over > 0 && !self.evict_empty.load(Ordering::Relaxed) {
-            self.evict(over.max(self.limit / 16))?;
+            self.evict(evict_need(over, self.limit))?;
         }
-        let prio = self
-            .priority
-            .lock()
-            .iter()
-            .any(|p| path.starts_with(p.as_str()));
+        let prio = is_metadata_path(path)
+            || self
+                .priority
+                .lock()
+                .iter()
+                .any(|p| path.starts_with(p.as_str()));
         let file = format!(
             "{}{n}.{}-{}",
             if prio { "p" } else { "" },
@@ -643,7 +647,7 @@ impl BlockCache {
             }
             let held = self.held.load(Ordering::Acquire);
             let over = (held + bytes).saturating_sub(self.limit);
-            let need = over.max(self.limit / 16);
+            let need = evict_need(over, self.limit);
             let cache = self.clone();
             let freed = tokio::task::spawn_blocking(move || cache.evict(need))
                 .await
@@ -660,7 +664,7 @@ impl BlockCache {
             }
             // Retry eviction once after recounting in case untracked files were discovered.
             let over = (actual + bytes).saturating_sub(self.limit);
-            let need = over.max(self.limit / 16);
+            let need = evict_need(over, self.limit);
             let cache = self.clone();
             let freed = tokio::task::spawn_blocking(move || cache.evict(need))
                 .await
@@ -698,7 +702,7 @@ impl BlockCache {
 
     /// The one "block cache, else GET, keep" path (dedup H11, H22).
     pub(crate) async fn fill(
-        &self,
+        self: &Arc<Self>,
         store: &Arc<dyn ObjectStore>,
         path: &ObjectPath,
         range: Range<u64>,
@@ -711,7 +715,7 @@ impl BlockCache {
 
     /// `fill` keeping object_store's own errors (`Cached` returns them to Lance).
     async fn fill_os(
-        &self,
+        self: &Arc<Self>,
         store: &Arc<dyn ObjectStore>,
         path: &ObjectPath,
         range: Range<u64>,
@@ -749,7 +753,7 @@ impl BlockCache {
     /// One ranged GET, its bytes kept as a piece (a failed keep is logged, not raised).
     /// Retries transient HTTP / response-body errors under `Retry::STORE`.
     async fn get_keep(
-        &self,
+        self: &Arc<Self>,
         store: &Arc<dyn ObjectStore>,
         path: &ObjectPath,
         range: Range<u64>,
@@ -791,7 +795,13 @@ impl BlockCache {
                 Err(e) => return Err(e),
             }
         };
-        warn(self.put_range(path.as_ref(), start, &b));
+        let cache = Arc::clone(self);
+        let key = path.to_string();
+        let keep = b.clone();
+        if let Ok(r) = tokio::task::spawn_blocking(move || cache.put_range(&key, start, &keep)).await
+        {
+            warn(r);
+        }
         Ok(b)
     }
 
@@ -870,9 +880,11 @@ impl BlockCache {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                     r => r?,
                 }
-                let mut unpacked = path.as_os_str().to_owned();
-                unpacked.push(".d");
-                let _ = std::fs::remove_dir_all(PathBuf::from(unpacked));
+                if piece.is_none() {
+                    let mut unpacked = path.as_os_str().to_owned();
+                    unpacked.push(".d");
+                    let _ = std::fs::remove_dir_all(PathBuf::from(unpacked));
+                }
                 freed += len;
                 if let Some(n) = piece
                     && let Some(ps) = self.pieces.lock().get_mut(&n)
@@ -922,6 +934,17 @@ impl BlockCache {
             self.freed.notify_waiters();
         }
     }
+}
+
+/// Index and manifest blocks stay priority in `BlockCache` so transient data/blobs never evict
+/// `blobs.lance` or `cache:*` index pages.
+fn is_metadata_path(path: &str) -> bool {
+    path.contains(".lance/_indices/")
+        || (path.contains(".lance/_versions/") && path.ends_with(".manifest"))
+}
+
+fn evict_need(over: u64, limit: u64) -> u64 {
+    over.max((limit / 16).min(MAX_EVICT_HEADROOM))
 }
 
 /// A pin key: a local file path as is, an object path by its piece name.
@@ -1484,9 +1507,12 @@ fn multipart_of(store: &Store) -> Result<Arc<dyn MultipartStore>> {
         .ok_or_else(|| Error::Storage(format!("{root}: the store takes no multipart uploads")))
 }
 
-/// Minimum byte window for `StorePut` (4 × 16 MiB = 64 MiB) so a single 16 MiB multipart
-/// part cannot fill the window and stall concurrent small foreground commits.
-pub(crate) const PUT_WINDOW_FLOOR: u64 = 4 * BLOCK;
+/// Minimum byte window for `StorePut` (8 × 16 MiB = 128 MiB) so 4 × 32 MiB packs or 8 × 16 MiB
+/// multipart parts start in flight immediately without stalling small foreground commits.
+pub(crate) const PUT_WINDOW_FLOOR: u64 = 8 * BLOCK;
+/// Objects up to `2 * BLOCK` (32 MiB = `SMALL_PACK`) go as one HTTP `PUT` (1 request / 1 RTT
+/// instead of 4-request multipart). Larger objects stream in concurrent 16 MiB multipart parts.
+pub(crate) const SINGLE_PUT_MAX: u64 = 2 * BLOCK;
 
 /// A store pipe over one sender (spec §3 "Links": unbounded byte window, retry `STORE`, striped).
 fn pipe<S: PipeSend + 'static>(sender: S, floor: u64, link: &'static str) -> Pipe<S> {
@@ -1527,11 +1553,11 @@ pub fn store_pipes(
     )
 }
 
-/// Writes one object with a unique name: ≤ 16 MiB or no multipart client → one
-/// `Whole{Overwrite}`; else concurrent 16 MiB multipart parts through `store.puts`. Bytes written.
+/// Writes one object with a unique name: ≤ 32 MiB (`SINGLE_PUT_MAX`) or no multipart client →
+/// one `Whole{Overwrite}`; else concurrent 16 MiB multipart parts through `store.puts`. Bytes written.
 pub async fn put_object_ref(store: &Store, path: &ObjectPath, bytes: Bytes) -> Result<u64> {
     let len = bytes.len() as u64;
-    if len <= BLOCK || store.multipart.is_none() {
+    if len <= SINGLE_PUT_MAX || store.multipart.is_none() {
         store.put(path, bytes, PutMode::Overwrite).await?;
         return Ok(len);
     }
@@ -2358,6 +2384,173 @@ mod tests {
         assert!(
             !cache.has_range("blobs.lance/_versions/0.manifest", &(0..512)),
             "released manifest should be evicted once evict_empty clears"
+        );
+    }
+
+    #[test]
+    fn block_cache_prioritizes_lance_indices_and_manifests_over_transient_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = BlockCache::open(dir.path(), 4096).unwrap();
+        // Write index page + manifest first (oldest in LRU order), then transient data/blobs.
+        cache
+            .put_range("blobs.lance/_indices/seg1/page_data.lance", 0, &[1u8; 1024])
+            .unwrap();
+        cache
+            .put_range("blobs.lance/_versions/1.manifest", 0, &[2u8; 1024])
+            .unwrap();
+        cache
+            .put_range("tables/t.lance/data/f1.lance", 0, &[3u8; 1024])
+            .unwrap();
+        cache
+            .put_range("tables/t.lance/data/f2.lance", 0, &[4u8; 1024])
+            .unwrap();
+        // Adding one more 1024 B data block forces eviction: non-priority data must go first,
+        // leaving index and manifest blocks intact despite being older.
+        cache
+            .put_range("tables/t.lance/data/f3.lance", 0, &[5u8; 1024])
+            .unwrap();
+        assert!(cache.has_range("blobs.lance/_indices/seg1/page_data.lance", &(0..1024)));
+        assert!(cache.has_range("blobs.lance/_versions/1.manifest", &(0..1024)));
+        assert!(
+            !cache.has_range("tables/t.lance/data/f1.lance", &(0..1024)),
+            "oldest non-priority data block should be evicted before index/manifest"
+        );
+    }
+
+    #[tokio::test]
+    async fn put_object_ref_single_puts_32mib_pack_and_multiparts_above() {
+        use object_store::ObjectStoreExt;
+        use object_store::memory::InMemory;
+        use object_store::multipart::MultipartStore;
+
+        #[derive(Debug)]
+        struct CountingStore {
+            inner: InMemory,
+            whole_puts: std::sync::atomic::AtomicUsize,
+            multipart_starts: std::sync::atomic::AtomicUsize,
+        }
+        impl std::fmt::Display for CountingStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "CountingStore")
+            }
+        }
+        #[async_trait::async_trait]
+        impl ObjectStore for CountingStore {
+            async fn put_opts(
+                &self,
+                location: &ObjectPath,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                self.whole_puts.fetch_add(1, Ordering::SeqCst);
+                self.inner.put_opts(location, payload, opts).await
+            }
+            async fn put_multipart_opts(
+                &self,
+                location: &ObjectPath,
+                opts: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+            async fn get_opts(
+                &self,
+                location: &ObjectPath,
+                options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                self.inner.get_opts(location, options).await
+            }
+            fn delete_stream(
+                &self,
+                locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+            ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+                self.inner.delete_stream(locations)
+            }
+            fn list(
+                &self,
+                prefix: Option<&ObjectPath>,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                self.inner.list(prefix)
+            }
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&ObjectPath>,
+            ) -> object_store::Result<ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+            async fn copy_opts(
+                &self,
+                from: &ObjectPath,
+                to: &ObjectPath,
+                options: CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+        }
+        #[async_trait::async_trait]
+        impl MultipartStore for CountingStore {
+            async fn create_multipart(
+                &self,
+                path: &ObjectPath,
+            ) -> object_store::Result<MultipartId> {
+                self.multipart_starts.fetch_add(1, Ordering::SeqCst);
+                self.inner.create_multipart(path).await
+            }
+            async fn put_part(
+                &self,
+                path: &ObjectPath,
+                id: &MultipartId,
+                part_idx: usize,
+                data: PutPayload,
+            ) -> object_store::Result<PartId> {
+                self.inner.put_part(path, id, part_idx, data).await
+            }
+            async fn complete_multipart(
+                &self,
+                path: &ObjectPath,
+                id: &MultipartId,
+                parts: Vec<PartId>,
+            ) -> object_store::Result<PutResult> {
+                self.inner.complete_multipart(path, id, parts).await
+            }
+            async fn abort_multipart(
+                &self,
+                path: &ObjectPath,
+                id: &MultipartId,
+            ) -> object_store::Result<()> {
+                self.inner.abort_multipart(path, id).await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = BlockCache::open(dir.path(), 64 << 20).unwrap();
+        let cs = Arc::new(CountingStore {
+            inner: InMemory::new(),
+            whole_puts: std::sync::atomic::AtomicUsize::new(0),
+            multipart_starts: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let raw: Arc<dyn ObjectStore> = cs.clone();
+        let mp: Arc<dyn MultipartStore> = cs.clone();
+        let (reads, puts) = store_pipes(raw.clone(), Some(mp.clone()), cache.clone());
+        let mut store = Store::open(dir.path().to_str().unwrap(), None, cache)
+            .await
+            .unwrap();
+        store.object_store = raw;
+        store.multipart = Some(mp);
+        store.reads = reads;
+        store.puts = puts;
+
+        // Exactly 32 MiB (SMALL_PACK) -> single PUT, 0 multipart requests.
+        let p32 = ObjectPath::from("blobs/0/pack32.pack");
+        let n = store
+            .put_object(&p32, Bytes::from(vec![0xABu8; SINGLE_PUT_MAX as usize]))
+            .await
+            .unwrap();
+        assert_eq!(n, SINGLE_PUT_MAX);
+        assert_eq!(cs.whole_puts.load(Ordering::SeqCst), 1);
+        assert_eq!(cs.multipart_starts.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            cs.inner.get(&p32).await.unwrap().bytes().await.unwrap().len(),
+            SINGLE_PUT_MAX as usize
         );
     }
 }

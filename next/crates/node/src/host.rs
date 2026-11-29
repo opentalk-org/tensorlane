@@ -118,6 +118,8 @@ pub(crate) struct ProjectNode {
     pub tables: Arc<fg_store::Tables>,
     pub blobs: Arc<fg_store::Blobs>,
     pub blobs_version: AtomicU64,
+    pub blobs_refreshing: std::sync::atomic::AtomicBool,
+    pub blobs_refresh_dirty: std::sync::atomic::AtomicBool,
     pub sql: Arc<fg_store::SqlEngine>,
     pub link: Arc<CoordLink>,
     pub runtime: Arc<NodeRuntime>,
@@ -1768,10 +1770,7 @@ impl NodeHost {
             }
         }
         if c.table == "blobs.lance" && c.version > pn.blobs_version.load(Ordering::Acquire) {
-            let pn_bg = pn.clone();
-            tokio::spawn(async move {
-                crate::peers::ensure_blobs_head(&pn_bg).await;
-            });
+            crate::peers::schedule_blobs_head(&pn);
         }
         if pn.disk_cached.lock().contains(&c.table) {
             schedule_disk_sync(&pn, c.table.clone(), c.version);
@@ -1917,6 +1916,8 @@ impl NodeHost {
             tables,
             blobs,
             blobs_version: AtomicU64::new(0),
+            blobs_refreshing: std::sync::atomic::AtomicBool::new(false),
+            blobs_refresh_dirty: std::sync::atomic::AtomicBool::new(false),
             sql,
             link,
             runtime,

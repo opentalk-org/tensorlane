@@ -45,6 +45,9 @@ const ZONE_PREFIX: &str = "__fg_zone_";
 /// Bits per id and hashes per id of an `IdFilter` (≈ 1% false positives).
 const BITS_PER_ID: usize = 10;
 const HASHES: usize = 7;
+/// Bits per blob hash and probe count of a `HashFilter` (≈ 0.045% false positives, 2 B/blob).
+const BITS_PER_HASH: usize = 16;
+const HASH_PROBES: usize = 11;
 /// Bytes of one filter block (512 bits).
 const BLOCK_BYTES: usize = 64;
 
@@ -132,7 +135,18 @@ pub async fn index_blobs(tables: &Tables) -> Result<Option<CommitBatch>> {
             merge_tier(ds, BLOB_HASH_INDEX).await?
         }
     };
-    Ok(d.map(|d| CommitBatch::maintenance("blobs.lance", Maintenance::CreateIndex(d))))
+    let Some(delta) = d else { return Ok(None) };
+    let store = tables.store_for("blobs.lance")?;
+    let hashes = read_hashes(ds, &delta.fragments).await?;
+    let filter = HashFilter::build(&delta.segment, &hashes);
+    let path = store.path(&format!("blobs.lance/_fg/hashbloom/{}.bin", delta.segment));
+    if let Err(e) = store.put(&path, filter.to_bytes(), PutMode::Overwrite).await {
+        tracing::warn!(segment = %delta.segment, "writing blobs hashbloom: {e}");
+    }
+    Ok(Some(CommitBatch::maintenance(
+        "blobs.lance",
+        Maintenance::CreateIndex(delta),
+    )))
 }
 
 /// `__fg_key_idx` on `cache:<op>`: created once the cache reaches `DELTA_ROWS` in bounded
@@ -227,6 +241,70 @@ impl IdFilter {
             )));
         }
         Ok(IdFilter {
+            segment: segment.to_string(),
+            blocks: bytes,
+        })
+    }
+}
+
+/// A blocked Bloom filter over one `blobs.lance` `hash_idx` segment's 32-byte BLAKE3 hashes:
+/// 16 bits/hash, 11 probes in one 512-bit cache line (≈ 0.045% false positives, zero hashing
+/// overhead since the keys are already cryptographic BLAKE3 digests).
+pub struct HashFilter {
+    segment: String,
+    blocks: Bytes,
+}
+
+impl HashFilter {
+    pub fn build(segment: &str, keys: &[[u8; 32]]) -> HashFilter {
+        let nblocks = (keys.len() * BITS_PER_HASH)
+            .div_ceil(BLOCK_BYTES * 8)
+            .max(1);
+        let mut blocks = vec![0u8; nblocks * BLOCK_BYTES];
+        for h in keys {
+            let (b, bits) = hash_block_bits(h);
+            let base = (b % nblocks) * BLOCK_BYTES;
+            for bit in bits {
+                blocks[base + bit as usize / 8] |= 1 << (bit % 8);
+            }
+        }
+        HashFilter {
+            segment: segment.to_string(),
+            blocks: Bytes::from(blocks),
+        }
+    }
+
+    pub fn may_contain(&self, hash: &[u8; 32]) -> bool {
+        let nblocks = self.blocks.len() / BLOCK_BYTES;
+        if nblocks == 0 {
+            return true;
+        }
+        let (b, bits) = hash_block_bits(hash);
+        let base = (b % nblocks) * BLOCK_BYTES;
+        bits.iter()
+            .all(|bit| self.blocks[base + *bit as usize / 8] & (1 << (bit % 8)) != 0)
+    }
+
+    pub fn segment(&self) -> &str {
+        &self.segment
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.blocks.len()
+    }
+
+    pub fn to_bytes(&self) -> Bytes {
+        self.blocks.clone()
+    }
+
+    pub fn from_bytes(segment: &str, bytes: Bytes) -> Result<HashFilter> {
+        if bytes.is_empty() || !bytes.len().is_multiple_of(BLOCK_BYTES) {
+            return Err(Error::Storage(format!(
+                "hash filter of segment {segment}: {} bytes, not a whole number of {BLOCK_BYTES}-byte blocks",
+                bytes.len()
+            )));
+        }
+        Ok(HashFilter {
             segment: segment.to_string(),
             blocks: bytes,
         })
@@ -680,6 +758,52 @@ async fn read_ids(ds: &Dataset, fragments: &[u64]) -> Result<StringArray> {
         .clone())
 }
 
+/// The `hash` column of `fragments`, for a `blobs.lance` `hash_idx` segment's filter.
+pub(crate) async fn read_hashes(ds: &Dataset, fragments: &[u64]) -> Result<Vec<[u8; 32]>> {
+    let want: std::collections::HashSet<u64> = fragments.iter().copied().collect();
+    let frags: Vec<Fragment> = ds
+        .fragments()
+        .iter()
+        .filter(|f| want.contains(&f.id))
+        .cloned()
+        .collect();
+    if frags.is_empty() {
+        return Ok(Vec::new());
+    }
+    let est: usize = frags.iter().map(|f| f.physical_rows.unwrap_or(0)).sum();
+    let mut scan = ds.scan();
+    scan.with_fragments(frags);
+    scan.project(&["hash"]).map_err(lance_err)?;
+    let mut stream = scan.try_into_stream().await.map_err(lance_err)?;
+    let mut out = Vec::with_capacity(est);
+    while let Some(b) = stream.try_next().await.map_err(lance_err)? {
+        let col = b.column(0).as_fixed_size_binary();
+        for i in 0..b.num_rows() {
+            if !col.is_null(i)
+                && let Ok(k) = <[u8; 32]>::try_from(col.value(i))
+            {
+                out.push(k);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Block and 11 nine-bit positions derived directly from a 32-byte BLAKE3 hash.
+fn hash_block_bits(h: &[u8; 32]) -> (usize, [u16; HASH_PROBES]) {
+    let block = u64::from_le_bytes(h[0..8].try_into().expect("8 bytes")) as usize;
+    let w0 = u64::from_le_bytes(h[8..16].try_into().expect("8 bytes"));
+    let w1 = u64::from_le_bytes(h[16..24].try_into().expect("8 bytes"));
+    let mut bits = [0u16; HASH_PROBES];
+    for (i, b) in bits[..7].iter_mut().enumerate() {
+        *b = ((w0 >> (9 * i)) & 0x1ff) as u16;
+    }
+    for (i, b) in bits[7..].iter_mut().enumerate() {
+        *b = ((w1 >> (9 * i)) & 0x1ff) as u16;
+    }
+    (block, bits)
+}
+
 /// Block and bit positions of an id: the block from one xxh3, 7 nine-bit positions from
 /// another.
 fn hashes(id: &str) -> (usize, [u16; 7]) {
@@ -708,6 +832,23 @@ mod tests {
         let g = IdFilter::from_bytes("seg", f.to_bytes()).unwrap();
         assert!(g.may_contain("r7"));
         assert!(IdFilter::from_bytes("seg", Bytes::from_static(b"abc")).is_err());
+    }
+
+    #[test]
+    fn hash_filter_holds_its_hashes_and_round_trips() {
+        let keys: Vec<[u8; 32]> = (0u32..2_000)
+            .map(|i| fg_core::Key::of(&i.to_le_bytes()).0)
+            .collect();
+        let f = HashFilter::build("seg-h", &keys);
+        assert!(keys.iter().all(|k| f.may_contain(k)));
+        let false_pos = (2_000u32..22_000)
+            .filter(|i| f.may_contain(&fg_core::Key::of(&i.to_le_bytes()).0))
+            .count();
+        // At 16 bits/hash, expected FP rate is ~0.045% (~9 out of 20,000).
+        assert!(false_pos < 60, "{false_pos} false positives out of 20,000");
+        let g = HashFilter::from_bytes("seg-h", f.to_bytes()).unwrap();
+        assert!(g.may_contain(&keys[42]));
+        assert!(HashFilter::from_bytes("seg-h", Bytes::from_static(b"abc")).is_err());
     }
 
     #[test]
@@ -827,6 +968,19 @@ mod tests {
             .collect();
         assert_eq!(decoded, expected);
         assert_eq!(decoded.len(), 1);
+        // Verify index_blobs wrote `_fg/hashbloom/<segment>.bin` alongside the segment.
+        let bloom_path = store.path(&format!("blobs.lance/_fg/hashbloom/{}.bin", decoded[0]));
+        let bloom_bytes = store
+            .object_store
+            .get_opts(&bloom_path, object_store::GetOptions::default())
+            .await
+            .expect("hashbloom sidecar exists")
+            .bytes()
+            .await
+            .unwrap();
+        let hf = HashFilter::from_bytes(&decoded[0], bloom_bytes).unwrap();
+        assert!(hf.may_contain(&Key::of(&0u32.to_le_bytes()).0));
+        assert!(hf.may_contain(&Key::of(&9u32.to_le_bytes()).0));
 
         // 2. Append another small batch (< DELTA_ROWS): index_blobs must NOT create a delta commit.
         let (f2, _) = write_fragment(

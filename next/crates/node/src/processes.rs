@@ -1361,7 +1361,11 @@ impl NodeHost {
                 self.opts.policy.is_some(),
             )?;
             if job.remote {
-                return Ok(json!(put_blob_remote(&pn, &safe).await?.to_hex()));
+                return Ok(json!(
+                    put_blob_remote(&pn, &safe, fg_store::blobs::CacheOnWrite::Yes)
+                        .await?
+                        .to_hex()
+                ));
             }
             let add =
                 |rows: RecordBatch| pn.runtime.add_blobs(&job.job, job.generation_or_0(), rows);
@@ -1400,23 +1404,23 @@ impl NodeHost {
         project: &str,
         job: &JobState,
         paths: &[&Path],
+        cache_mode: fg_store::blobs::CacheOnWrite,
     ) -> Result<Vec<Key>> {
-        let mut safe = Vec::with_capacity(paths.len());
-        for p in paths {
-            safe.push(validate_put_blob_path(
-                p,
-                &self.opts.run_dir,
-                &self.opts.cache_root,
-                self.opts.policy.is_some(),
-            )?);
-        }
+        let owned: Vec<PathBuf> = paths.iter().map(|p| p.to_path_buf()).collect();
+        let safe = validate_put_blob_paths(
+            owned,
+            self.opts.run_dir.clone(),
+            self.opts.cache_root.clone(),
+            self.opts.policy.is_some(),
+        )
+        .await?;
         let pn = self.project_of(project).await?;
         let refs: Vec<&Path> = safe.iter().map(PathBuf::as_path).collect();
         if job.remote {
-            return put_blobs_remote(&pn, &refs).await;
+            return put_blobs_remote(&pn, &refs, cache_mode).await;
         }
         let add = |rows: RecordBatch| pn.runtime.add_blobs(&job.job, job.generation_or_0(), rows);
-        put_blobs_with(&pn.blobs, &refs, &add).await
+        put_blobs_with_cache(&pn.blobs, &refs, &add, cache_mode).await
     }
 
     /// A blob file a worker of `job` made, put into the project's store and published with
@@ -1435,7 +1439,7 @@ impl NodeHost {
         )?;
         let pn = self.project_of(project).await?;
         if job.remote {
-            return put_blob_remote(&pn, &safe).await;
+            return put_blob_remote(&pn, &safe, fg_store::blobs::CacheOnWrite::Yes).await;
         }
         let add = |rows: RecordBatch| pn.runtime.add_blobs(&job.job, job.generation_or_0(), rows);
         put_blob_with(&pn.blobs, &safe, &add).await
@@ -1506,6 +1510,15 @@ pub(crate) async fn put_blobs_with(
     paths: &[&Path],
     add: &AddBlobs<'_>,
 ) -> Result<Vec<Key>> {
+    put_blobs_with_cache(blobs, paths, add, fg_store::blobs::CacheOnWrite::Yes).await
+}
+
+pub(crate) async fn put_blobs_with_cache(
+    blobs: &Blobs,
+    paths: &[&Path],
+    add: &AddBlobs<'_>,
+    cache_mode: fg_store::blobs::CacheOnWrite,
+) -> Result<Vec<Key>> {
     use arrow::array::{ArrayRef, FixedSizeBinaryArray, LargeBinaryArray};
     use arrow::datatypes::{DataType, Field, Schema};
     use bytes::Bytes;
@@ -1550,18 +1563,24 @@ pub(crate) async fn put_blobs_with(
     }
 
     let mut keys: Vec<Option<Key>> = vec![None; paths.len()];
+    let cache_packs =
+        blobs.is_local_store() || cache_mode == fg_store::blobs::CacheOnWrite::Yes;
 
     if !small.is_empty() {
         if all_inline && small_total <= INLINE_BLOB_BATCH_MAX {
-            let read: Vec<(usize, Key, Vec<u8>)> = stream::iter(small)
-                .map(|(i, path, _)| async move {
-                    let bytes = tokio::fs::read(&path).await?;
-                    let key = Key::of(&bytes);
-                    Ok::<_, Error>((i, key, bytes))
-                })
-                .buffer_unordered(16)
-                .try_collect()
-                .await?;
+            let read: Vec<(usize, Key, Vec<u8>)> = tokio::task::spawn_blocking(
+                move || -> Result<Vec<(usize, Key, Vec<u8>)>> {
+                    let mut out = Vec::with_capacity(small.len());
+                    for (i, path, _) in small {
+                        let bytes = std::fs::read(&path)?;
+                        let key = Key::of(&bytes);
+                        out.push((i, key, bytes));
+                    }
+                    Ok(out)
+                },
+            )
+            .await
+            .map_err(|e| Error::Storage(format!("reading inline blobs: {e}")))??;
             let mut unique: Vec<(Key, Vec<u8>)> = Vec::with_capacity(read.len());
             let mut seen = HashSet::with_capacity(read.len());
             for (i, k, b) in read {
@@ -1572,10 +1591,15 @@ pub(crate) async fn put_blobs_with(
             }
             let probe: Vec<Key> = unique.iter().map(|(k, _)| *k).collect();
             let known = blobs.known(&probe).await?;
+            let to_cache: Vec<&(Key, Vec<u8>)> = unique.iter().collect();
+            stream::iter(to_cache)
+                .for_each_concurrent(16, |(k, b)| async move {
+                    let _ = blobs.cache(k, b).await;
+                })
+                .await;
             let mut missing_keys: Vec<[u8; 32]> = Vec::new();
             let mut missing_bytes: Vec<Vec<u8>> = Vec::new();
             for ((k, b), is_known) in unique.into_iter().zip(known) {
-                let _ = blobs.cache(&k, &b).await;
                 if !is_known {
                     missing_keys.push(k.0);
                     missing_bytes.push(b);
@@ -1613,18 +1637,27 @@ pub(crate) async fn put_blobs_with(
                 groups.push(cur);
             }
 
+            let _batch_permit = if groups.len() > 1 {
+                Some(blobs.batch_permit().await)
+            } else {
+                None
+            };
             let mut results = stream::iter(groups)
                 .map(|group| async move {
                     let _permit = blobs.pack_permit().await;
-                    let read: Vec<(usize, Key, Vec<u8>)> = stream::iter(group)
-                        .map(|(i, path)| async move {
-                            let bytes = tokio::fs::read(&path).await?;
-                            let key = Key::of(&bytes);
-                            Ok::<_, Error>((i, key, bytes))
-                        })
-                        .buffer_unordered(16)
-                        .try_collect()
-                        .await?;
+                    let read: Vec<(usize, Key, Vec<u8>)> = tokio::task::spawn_blocking(
+                        move || -> Result<Vec<(usize, Key, Vec<u8>)>> {
+                            let mut out = Vec::with_capacity(group.len());
+                            for (i, path) in group {
+                                let bytes = std::fs::read(&path)?;
+                                let key = Key::of(&bytes);
+                                out.push((i, key, bytes));
+                            }
+                            Ok(out)
+                        },
+                    )
+                    .await
+                    .map_err(|e| Error::Storage(format!("reading blob pack: {e}")))??;
                     let mut group_keys = Vec::with_capacity(read.len());
                     let mut unique: Vec<(Key, Vec<u8>)> = Vec::with_capacity(read.len());
                     let mut seen = HashSet::with_capacity(read.len());
@@ -1636,10 +1669,23 @@ pub(crate) async fn put_blobs_with(
                     }
                     let probe: Vec<Key> = unique.iter().map(|(k, _)| *k).collect();
                     let known = blobs.known(&probe).await?;
+                    if cache_packs {
+                        let to_cache: Vec<&(Key, Vec<u8>)> = unique.iter().collect();
+                        stream::iter(to_cache)
+                            .for_each_concurrent(16, |(k, b)| async move {
+                                let _ = blobs.cache(k, b).await;
+                            })
+                            .await;
+                    }
+                    let total_unknown: usize = unique
+                        .iter()
+                        .zip(&known)
+                        .filter(|(_, is_known)| !**is_known)
+                        .map(|((_, b), _)| b.len())
+                        .sum();
                     let mut entries: Vec<(Key, u64, u64)> = Vec::new();
-                    let mut pack_buf: Vec<u8> = Vec::new();
+                    let mut pack_buf: Vec<u8> = Vec::with_capacity(total_unknown);
                     for ((k, b), is_known) in unique.into_iter().zip(known) {
-                        let _ = blobs.cache(&k, &b).await;
                         if is_known {
                             continue;
                         }
@@ -1675,7 +1721,7 @@ pub(crate) async fn put_blobs_with(
     if large.len() <= 1 {
         for i in large {
             let _permit = blobs.pack_permit().await;
-            let (key, _pack, rows) = blobs.put_file(paths[i]).await?;
+            let (key, _pack, rows) = blobs.put_file_with_cache(paths[i], cache_mode).await?;
             keys[i] = Some(key);
             if rows.num_rows() > 0 {
                 blobs.learn(&rows);
@@ -1683,10 +1729,11 @@ pub(crate) async fn put_blobs_with(
             }
         }
     } else {
+        let _batch_permit = blobs.batch_permit().await;
         let mut uploaded = stream::iter(large)
             .map(|i| async move {
                 let _permit = blobs.pack_permit().await;
-                let (key, _pack, rows) = blobs.put_file(paths[i]).await?;
+                let (key, _pack, rows) = blobs.put_file_with_cache(paths[i], cache_mode).await?;
                 Ok::<_, Error>((i, key, rows))
             })
             .buffer_unordered(MAX_CONCURRENT_PACKS);
@@ -1701,8 +1748,12 @@ pub(crate) async fn put_blobs_with(
     Ok(keys.into_iter().map(|k| k.expect("filled")).collect())
 }
 
-async fn put_blobs_remote(pn: &ProjectNode, paths: &[&Path]) -> Result<Vec<Key>> {
-    let (keys, _packs, rows) = pn.blobs.put_files(paths).await?;
+async fn put_blobs_remote(
+    pn: &ProjectNode,
+    paths: &[&Path],
+    cache_mode: fg_store::blobs::CacheOnWrite,
+) -> Result<Vec<Key>> {
+    let (keys, _packs, rows) = pn.blobs.put_files_with_cache(paths, cache_mode).await?;
     if let Some(rows) = rows
         && rows.num_rows() > 0
     {
@@ -1722,8 +1773,12 @@ async fn put_blobs_remote(pn: &ProjectNode, paths: &[&Path]) -> Result<Vec<Key>>
     Ok(keys)
 }
 
-async fn put_blob_remote(pn: &ProjectNode, path: &Path) -> Result<Key> {
-    let mut keys = put_blobs_remote(pn, &[path]).await?;
+async fn put_blob_remote(
+    pn: &ProjectNode,
+    path: &Path,
+    cache_mode: fg_store::blobs::CacheOnWrite,
+) -> Result<Key> {
+    let mut keys = put_blobs_remote(pn, &[path], cache_mode).await?;
     Ok(keys.pop().expect("one path"))
 }
 
@@ -2007,6 +2062,81 @@ pub(crate) fn strip_sensitive_env(cmd: &mut std::process::Command) {
     }
 }
 
+/// Batch path validation on a blocking thread, canonicalizing `run_dir` and policy prefixes
+/// once per batch instead of once per file on the Tokio async runtime.
+pub(crate) async fn validate_put_blob_paths(
+    paths: Vec<PathBuf>,
+    run_dir: PathBuf,
+    cache_root: PathBuf,
+    under_policy: bool,
+) -> Result<Vec<PathBuf>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    tokio::task::spawn_blocking(move || -> Result<Vec<PathBuf>> {
+        let denied_prefixes = ["/etc", "/proc", "/sys", "/root/.ssh", "/var/run/secrets"];
+        let home_denied: Vec<PathBuf> = std::env::var("HOME")
+            .ok()
+            .map(|home| {
+                let home = PathBuf::from(home);
+                [".ssh", ".aws", ".gnupg", ".kube", ".config/gcloud"]
+                    .into_iter()
+                    .map(|sub| home.join(sub))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let forbidden_run: Vec<PathBuf> = std::fs::canonicalize(&run_dir)
+            .ok()
+            .map(|rd| vec![rd.join("identity.json"), rd.join("pids")])
+            .unwrap_or_default();
+        let allowed: Vec<PathBuf> = if under_policy {
+            [std::env::temp_dir(), cache_root, run_dir]
+                .into_iter()
+                .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut out = Vec::with_capacity(paths.len());
+        for path in paths {
+            let canon = std::fs::canonicalize(&path).map_err(|e| {
+                Error::PermissionDenied(format!(
+                    "put_blob path {} is not readable: {e}",
+                    path.display()
+                ))
+            })?;
+            if denied_prefixes.iter().any(|p| canon.starts_with(p)) {
+                return Err(Error::PermissionDenied(format!(
+                    "put_blob refuses system path {}",
+                    canon.display()
+                )));
+            }
+            if home_denied.iter().any(|p| canon.starts_with(p)) {
+                return Err(Error::PermissionDenied(format!(
+                    "put_blob refuses credential path {}",
+                    canon.display()
+                )));
+            }
+            if forbidden_run.iter().any(|p| canon == *p) {
+                return Err(Error::PermissionDenied(format!(
+                    "put_blob refuses node state file {}",
+                    canon.display()
+                )));
+            }
+            if under_policy && !allowed.iter().any(|a| canon.starts_with(a)) {
+                return Err(Error::PermissionDenied(format!(
+                    "put_blob refuses path {} outside worker directories",
+                    canon.display()
+                )));
+            }
+            out.push(canon);
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| Error::Storage(format!("validating put_blob paths: {e}")))?
+}
+
 /// Validates a worker-supplied `put_blob { path }`, rejecting sensitive system/node files
 /// and (under `--policy`) paths outside worker temp/cache/work directories.
 pub(crate) fn validate_put_blob_path(
@@ -2273,5 +2403,43 @@ mod tests {
             })
             .collect();
         assert_eq!(packs.len(), 2, "expected 2 distinct pack objects, got {packs:?}");
+    }
+
+    #[tokio::test]
+    async fn validate_put_blob_paths_accepts_temp_files_and_rejects_system_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let f1 = dir.path().join("a.opus");
+        let f2 = dir.path().join("b.opus");
+        std::fs::write(&f1, b"hello").unwrap();
+        std::fs::write(&f2, b"world").unwrap();
+        let ok = validate_put_blob_paths(
+            vec![f1.clone(), f2.clone()],
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok.len(), 2);
+        let err = validate_put_blob_paths(
+            vec![PathBuf::from("/proc/self/cmdline")],
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::PermissionDenied(_)));
+        let id_file = dir.path().join("identity.json");
+        std::fs::write(&id_file, b"{}").unwrap();
+        let err2 = validate_put_blob_paths(
+            vec![id_file],
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err2, Error::PermissionDenied(_)));
     }
 }

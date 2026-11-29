@@ -443,11 +443,16 @@ pub async fn collect(
         } else {
             older_than.min(grace_cutoff)
         };
+        let bloom_subdir = if name == "blobs.lance" {
+            "_fg/hashbloom"
+        } else {
+            "_fg/idbloom"
+        };
         for (subdir, named) in [
             ("data", live_set.data),
             ("_deletions", live_set.deletions),
             ("_fg/records", live_set.records),
-            ("_fg/idbloom", live_set.idbloom),
+            (bloom_subdir, live_set.idbloom),
             ("_fg/ids", KeySet::new(1)),
         ] {
             let unnamed =
