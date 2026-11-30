@@ -1,0 +1,72 @@
+use super::*;
+use arrow_schema::{DataType, Field, Schema};
+use lance::deps::datafusion::datasource::MemTable;
+use std::sync::Arc;
+
+fn context() -> SessionContext {
+    let ctx = SessionContext::new();
+    let fields = ["_id", "_parent", "x", "g"].map(|n| Field::new(n, DataType::Utf8, true));
+    let schema = Arc::new(Schema::new(fields.to_vec()));
+    for name in ["t", "u", "fixed"] {
+        let table = MemTable::try_new(schema.clone(), vec![vec![]]).unwrap();
+        ctx.register_table(name, Arc::new(table)).unwrap();
+    }
+    ctx
+}
+
+#[tokio::test]
+async fn classifier_table() {
+    let ctx = context();
+    let row = |d: &[&str], l: &[&str]| ViewClass::RowLocal {
+        driving: d.iter().map(|s| s.to_string()).collect(),
+        lookups: l.iter().map(|s| s.to_string()).collect(),
+    };
+    let set = |g: &[&str]| ViewClass::SetBased { groups: g.iter().map(|s| s.to_string()).collect() };
+    let cases = [
+        ("SELECT _id, upper(x) AS y FROM t WHERE x <> 'a'", row(&["t"], &[])),
+        ("SELECT * FROM (SELECT _id, x FROM t) s WHERE s.x IS NOT NULL", row(&["t"], &[])),
+        ("SELECT _id, x FROM t UNION ALL SELECT _id, x FROM u", row(&["t", "u"], &[])),
+        ("SELECT c._id, p.x FROM u c JOIN t p ON c._parent = p._id", row(&["u"], &["t"])),
+        ("SELECT t._id, f.g FROM t LEFT JOIN fixed f ON t.x = f.x", row(&["t"], &["fixed"])),
+        ("SELECT _id, x FROM t ORDER BY x", row(&["t"], &[])),
+        ("SELECT g, count(*) AS n FROM t GROUP BY g", set(&["g"])),
+        ("SELECT DISTINCT g FROM t", set(&["g"])),
+        ("SELECT _id, row_number() OVER (PARTITION BY g ORDER BY x) FROM t", set(&["g"])),
+        ("SELECT _id FROM t ORDER BY x LIMIT 3", set(&[])),
+        ("SELECT _id, x FROM t UNION SELECT _id, x FROM u", set(&["_id", "x"])),
+        ("SELECT t._id FROM t FULL JOIN u ON t.x = u.x", set(&[])),
+        ("SELECT _id FROM t WHERE x IN (SELECT x FROM u)", set(&[])),
+        ("SELECT 1 AS one", ViewClass::Refused("a view reads no table".into())),
+    ];
+    for (sql, want) in cases {
+        let plan = ctx.state().create_logical_plan(sql).await.unwrap();
+        assert_eq!(classify(&plan), want, "{sql}");
+    }
+    let reads = view_reads("SELECT * FROM t JOIN fg.jobs j ON true UNION ALL SELECT * FROM u", &ctx).unwrap();
+    assert_eq!(reads, ["t".to_owned(), "u".to_owned()].into(), "system tables are not inputs");
+    assert!(view_reads("SELEC nope", &ctx).is_err());
+}
+
+#[test]
+fn view_key_normalizes_formatting() {
+    let p = serde_json::json!({"n": 1});
+    let key = view_key("SELECT x FROM t WHERE n = :n", &p).unwrap();
+    let spaced = "SELECT   x\n  FROM t -- the input\n WHERE /* only */ n = :n";
+    assert_eq!(view_key(spaced, &p).unwrap(), key, "whitespace and comments");
+    assert_ne!(
+        view_key("SELECT x FROM t WHERE n = :n", &serde_json::json!({"n": 2})).unwrap(),
+        key,
+        "params"
+    );
+    assert_ne!(view_key("SELECT y FROM t WHERE n = :n", &p).unwrap(), key, "text");
+    let (ab, ba) = (
+        serde_json::json!({"a": 1, "b": {"c": 2, "d": 3}}),
+        serde_json::json!({"b": {"d": 3, "c": 2}, "a": 1}),
+    );
+    assert_eq!(view_key("SELECT 1", &ab).unwrap(), view_key("SELECT 1", &ba).unwrap(), "param key order");
+    assert_ne!(
+        view_key("SELECT 'a  b'", &p).unwrap(),
+        view_key("SELECT 'a b'", &p).unwrap(),
+        "string literals"
+    );
+}

@@ -19,7 +19,6 @@ use fg_model::record::{TableKind, Time};
 use fg_model::{Error, Result};
 use lance::deps::datafusion;
 use serde_json::{Map, Value};
-use sqlx::{Column, Row, TypeInfo, ValueRef};
 use std::sync::Arc;
 
 /// `(name, columns, catalog query)`. Columns are `name type`, `?` marking nullable ones.
@@ -47,7 +46,7 @@ const TABLES: &[(&str, &str, &str)] = &[
                AND f.column_name = r.column_name AND f.op_key = r.op_key ORDER BY version DESC LIMIT 1)))
             FROM recipes r WHERE r.table_id = t.id AND r.defined = (SELECT max(defined) FROM recipes
               WHERE table_id = r.table_id AND column_name = r.column_name)),
-           (SELECT sum(rows) FROM versions v WHERE v.table_id = t.id), NULL,
+           (SELECT CAST(sum(rows) AS BIGINT) FROM versions v WHERE v.table_id = t.id), NULL,
            (SELECT job FROM recipes WHERE table_id = t.id ORDER BY defined DESC LIMIT 1),
            t.defined, 'local', 'local', '[]'
          FROM tables t WHERE t.name <> 'fg.errors' ORDER BY t.name",
@@ -59,6 +58,44 @@ const TABLES: &[(&str, &str, &str)] = &[
         "SELECT id, name, status, submitted, started, finished, git_commit, git_dirty_hash, bundle,
            client_host, NULL, pinned, NULL FROM jobs ORDER BY submitted",
     ),
+    (
+        "ops",
+        "name utf8, op_key utf8, code_hash utf8, packages utf8?, reaches list?, init utf8?, args utf8?,
+         defined_in_job utf8?, doc utf8?, current bool, keeps utf8?",
+        "SELECT o.name, o.op_key, o.code_hash, o.packages, o.reaches, o.init, o.args, o.defined_in_job, o.doc,
+           EXISTS (SELECT 1 FROM recipes r WHERE r.op_key = o.op_key AND r.removed IS NULL AND r.defined =
+             (SELECT max(defined) FROM recipes WHERE table_id = r.table_id AND column_name = r.column_name))
+           OR (NOT EXISTS (SELECT 1 FROM recipes r WHERE r.op_key = o.op_key)
+             AND o.defined = (SELECT max(defined) FROM ops WHERE name = o.name)),
+           (SELECT kept_key FROM keeps k WHERE k.op_key = o.op_key ORDER BY k.defined DESC LIMIT 1)
+         FROM ops o ORDER BY o.name, o.defined",
+    ),
+    (
+        "workers",
+        "name utf8, process utf8, host utf8?, env utf8?, cpu f64?, gpu f64?, memory utf8?, ops list?,
+         transport utf8?, started ts?, alive bool, status utf8, reason utf8?",
+        "SELECT w.name, CAST(w.process AS TEXT), n.host, w.env, w.cpu, w.gpu, w.memory, w.ops, w.transport,
+           w.started, w.alive, w.status, w.reason
+         FROM workers w LEFT JOIN nodes n ON n.id = w.node_id ORDER BY w.name, w.process",
+    ),
+    (
+        "edges",
+        "job utf8, upstream utf8?, downstream utf8, op utf8?, label list?, rows_in u64?, queued u64?,
+         read u64?, starved_s f64?, saturated_s f64?, blocked_s f64?",
+        "SELECT job, upstream, downstream, op, label, rows_in, queued, read, starved_s, saturated_s, blocked_s
+         FROM edges ORDER BY job, upstream, downstream",
+    ),
+    (
+        "projects",
+        "name utf8, org utf8, store utf8, created ts?, opened ts?",
+        "SELECT name, org, store, created, opened FROM projects ORDER BY org, name",
+    ),
+    (
+        "nodes",
+        "id utf8, host utf8, labels list?, cpu f64?, gpu f64?, memory utf8?, budget utf8?, started ts?,
+         alive bool, leases leases?, version utf8?",
+        "SELECT id, host, labels, cpu, gpu, memory, budget, started, alive, NULL, version FROM nodes ORDER BY id",
+    ),
 ];
 
 fn data_type(name: &str) -> DataType {
@@ -67,6 +104,7 @@ fn data_type(name: &str) -> DataType {
     match name {
         "utf8" => DataType::Utf8,
         "i64" => DataType::Int64,
+        "f64" => DataType::Float64,
         "u32" => DataType::UInt32,
         "u64" => DataType::UInt64,
         "bool" => DataType::Boolean,
@@ -85,6 +123,26 @@ fn data_type(name: &str) -> DataType {
                 parts.map(|n| field(n, if n == "version" { DataType::UInt64 } else { DataType::Utf8 }, true));
             DataType::List(Arc::new(Field::new_list_field(
                 DataType::Struct(Fields::from(parts.to_vec())),
+                true,
+            )))
+        }
+        "leases" => {
+            let set = ["set", "lo", "hi"]
+                .map(|n| field(n, if n == "set" { DataType::Utf8 } else { DataType::UInt32 }, false));
+            let sets = DataType::List(Arc::new(Field::new_list_field(
+                DataType::Struct(Fields::from(set.to_vec())),
+                true,
+            )));
+            let lease = [
+                ("org", DataType::Utf8, false),
+                ("project", DataType::Utf8, false),
+                ("job", DataType::Utf8, false),
+                ("generation", DataType::UInt64, true),
+                ("sets", sets, true),
+            ];
+            let lease = lease.map(|(n, t, null)| field(n, t, null));
+            DataType::List(Arc::new(Field::new_list_field(
+                DataType::Struct(Fields::from(lease.to_vec())),
                 true,
             )))
         }
@@ -117,30 +175,16 @@ pub async fn rows(catalog: &Catalog, name: &str) -> Result<Option<RecordBatch>> 
         return Ok(None);
     };
     let schema = Arc::new(schema(columns));
-    let rows = sqlx::query(*sql).fetch_all(catalog.pool()).await.ctx("system table")?;
     let mut objects = vec![];
-    for row in &rows {
+    for row in catalog.json_rows(sql).await? {
         let mut object = Map::new();
-        for (c, field) in row.columns().iter().zip(schema.fields()) {
-            let raw = row.try_get_raw(c.ordinal()).ctx("system table")?;
-            let value = match raw.type_info().name() {
-                _ if raw.is_null() => Value::Null,
-                "INTEGER" | "BOOLEAN" => {
-                    match (row.try_get::<i64, _>(c.ordinal()).ctx("system table")?, field.data_type()) {
-                        (n, DataType::Boolean) => Value::Bool(n != 0),
-                        (n, _) => Value::from(n),
-                    }
+        for (value, field) in row.into_iter().zip(schema.fields()) {
+            let value = match (value, field.data_type()) {
+                (Value::Number(n), DataType::Boolean) => Value::Bool(n.as_i64() != Some(0)),
+                (Value::String(text), DataType::List(_) | DataType::Struct(_)) => {
+                    serde_json::from_str(&text).ctx("system table")?
                 }
-                "REAL" => Value::from(row.try_get::<f64, _>(c.ordinal()).ctx("system table")?),
-                _ => {
-                    let text: String = row.try_get(c.ordinal()).ctx("system table")?;
-                    match field.data_type() {
-                        DataType::List(_) | DataType::Struct(_) => {
-                            serde_json::from_str(&text).ctx("system table")?
-                        }
-                        _ => Value::String(text),
-                    }
-                }
+                (value, _) => value,
             };
             object.insert(field.name().clone(), value);
         }

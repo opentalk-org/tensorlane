@@ -1,21 +1,162 @@
-//! View classification: row-local, set-based or refused. Owner: S-cat.
+//! View classification, over DataFusion's logical plan before optimization. A view is
+//! **row-local** when each output row comes from one row of a driving input: projections,
+//! filters, `UNION ALL` arms (one driving input per arm), unnests, `ORDER BY` without a limit
+//! (applied at read), and inner or left equi-joins whose right side is a plain lookup (a parent or
+//! `_id` join, or a fixed table). Everything that needs its inputs complete is **set-based**:
+//! aggregates, `DISTINCT` and `UNION`, windows, limits, other joins and subqueries; `groups` names
+//! the grouping columns its Z-set state is kept by. A plan without a table, or that is no query,
+//! is refused. Whether a lookup side is fixed is the planner's call, from `lookups`.
+//!
+//! The view key hashes the SQL tokens without whitespace or comments, and the canonical params.
 
-use fg_model::Result;
-use lance::deps::datafusion::logical_expr::LogicalPlan;
+use fg_model::ids::{Domain, Key};
+use fg_model::{Error, Result};
+use lance::deps::datafusion::common::tree_node::TreeNode;
+use lance::deps::datafusion::logical_expr::{Distinct, Expr, JoinType, LogicalPlan};
 use lance::deps::datafusion::prelude::SessionContext;
+use lance::deps::datafusion::sql::sqlparser::dialect::GenericDialect;
+use lance::deps::datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 use std::collections::BTreeSet;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ViewClass {
-    RowLocal { driving: String },
-    SetBased { groups: Vec<String> },
+    /// `driving` has one table per `UNION ALL` arm; `lookups` are the right sides of joins.
+    RowLocal {
+        driving: Vec<String>,
+        lookups: Vec<String>,
+    },
+    SetBased {
+        groups: Vec<String>,
+    },
     Refused(String),
 }
 
-pub fn classify(_plan: &LogicalPlan) -> ViewClass {
-    todo!("S-cat")
+fn set(groups: Vec<String>) -> ViewClass {
+    ViewClass::SetBased { groups }
 }
 
-/// The tables a view's SQL reads.
-pub fn view_reads(_sql: &str, _ctx: &SessionContext) -> Result<BTreeSet<String>> {
-    todo!("S-cat")
+/// The table a lookup side scans: a scan under projections, filters and aliases only.
+fn lookup(plan: &LogicalPlan) -> Option<String> {
+    match plan {
+        LogicalPlan::TableScan(s) => Some(s.table_name.table().to_owned()),
+        LogicalPlan::Projection(p) => lookup(&p.input),
+        LogicalPlan::SubqueryAlias(a) => lookup(&a.input),
+        LogicalPlan::Filter(f) if !has_subquery(&f.predicate) => lookup(&f.input),
+        _ => None,
+    }
 }
+
+fn has_subquery(e: &Expr) -> bool {
+    let sub = |e: &Expr| Ok(matches!(e, Expr::InSubquery(_) | Expr::Exists(_) | Expr::ScalarSubquery(_)));
+    e.exists(sub).unwrap_or(true)
+}
+
+fn name(e: &Expr) -> String {
+    match e {
+        Expr::Column(c) => c.name.clone(),
+        Expr::Alias(a) => a.name.clone(),
+        e => e.schema_name().to_string(),
+    }
+}
+
+/// The partition columns of a window expression.
+fn partitions(e: &Expr) -> Vec<String> {
+    match e {
+        Expr::Alias(a) => partitions(&a.expr),
+        Expr::WindowFunction(w) => w.params.partition_by.iter().map(name).collect(),
+        _ => vec![],
+    }
+}
+
+pub fn classify(plan: &LogicalPlan) -> ViewClass {
+    use LogicalPlan as P;
+    match plan {
+        P::TableScan(s) => {
+            ViewClass::RowLocal { driving: vec![s.table_name.table().to_owned()], lookups: vec![] }
+        }
+        P::Projection(p) => classify(&p.input),
+        P::SubqueryAlias(a) => classify(&a.input),
+        P::Unnest(u) => classify(&u.input),
+        P::Repartition(r) => classify(&r.input),
+        P::Filter(f) if has_subquery(&f.predicate) => set(vec![]),
+        P::Filter(f) => classify(&f.input),
+        P::Sort(s) if s.fetch.is_none() => classify(&s.input),
+        P::Sort(_) | P::Limit(_) => set(vec![]),
+        P::Aggregate(a) => {
+            set(a.schema.fields()[..a.group_expr.len()].iter().map(|f| f.name().clone()).collect())
+        }
+        P::Distinct(Distinct::All(input)) => {
+            set(input.schema().fields().iter().map(|f| f.name().clone()).collect())
+        }
+        P::Distinct(Distinct::On(on)) => set(on.on_expr.iter().map(name).collect()),
+        P::Window(w) => {
+            set(w.window_expr.iter().flat_map(partitions).collect::<BTreeSet<_>>().into_iter().collect())
+        }
+        P::Union(u) => {
+            let (mut driving, mut lookups) = (vec![], vec![]);
+            for arm in &u.inputs {
+                match classify(arm) {
+                    ViewClass::RowLocal { driving: d, lookups: l } => {
+                        (driving.extend(d), lookups.extend(l)).1
+                    }
+                    ViewClass::SetBased { .. } => return set(vec![]),
+                    refused => return refused,
+                }
+            }
+            ViewClass::RowLocal { driving, lookups }
+        }
+        P::Join(j) => match (j.join_type, classify(&j.left), lookup(&j.right)) {
+            (JoinType::Inner | JoinType::Left, ViewClass::RowLocal { driving, mut lookups }, Some(right))
+                if !j.on.is_empty() || j.filter.is_some() =>
+            {
+                lookups.push(right);
+                ViewClass::RowLocal { driving, lookups }
+            }
+            (_, refused @ ViewClass::Refused(_), _) => refused,
+            _ => set(vec![]),
+        },
+        P::EmptyRelation(_) | P::Values(_) => ViewClass::Refused("a view reads no table".into()),
+        P::RecursiveQuery(_) => ViewClass::Refused("recursive views are not supported".into()),
+        other => ViewClass::Refused(format!("a view must be a query, not {}", other.display())),
+    }
+}
+
+/// The user tables a view's SQL reads (`fg.*` system tables are not inputs).
+pub fn view_reads(sql: &str, ctx: &SessionContext) -> Result<BTreeSet<String>> {
+    let bad = |e: &dyn std::fmt::Display| Error::Invalid(format!("view {sql:?}: {e}"));
+    let state = ctx.state();
+    let dialect = state.config().options().sql_parser.dialect;
+    let statement = state.sql_to_statement(sql, &dialect).map_err(|e| bad(&e))?;
+    let tables = state.resolve_table_references(&statement).map_err(|e| bad(&e))?;
+    let user = tables.iter().filter(|t| t.schema().is_none_or(|s| s != "fg"));
+    Ok(user.map(|t| t.table().to_owned()).collect())
+}
+
+/// `v` with object keys sorted at every level, whatever order `serde_json` keeps.
+fn canonical(v: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match v {
+        Value::Object(m) => {
+            let mut fields: Vec<_> = m.iter().collect();
+            fields.sort_by(|a, b| a.0.cmp(b.0));
+            Value::Object(fields.into_iter().map(|(k, v)| (k.clone(), canonical(v))).collect())
+        }
+        Value::Array(a) => Value::Array(a.iter().map(canonical).collect()),
+        v => v.clone(),
+    }
+}
+
+/// The key of a view: its SQL tokens without whitespace or comments, and its params as canonical
+/// JSON (keys sorted).
+pub fn view_key(sql: &str, params: &serde_json::Value) -> Result<Key> {
+    let tokens =
+        Tokenizer::new(&GenericDialect {}, sql).tokenize().map_err(|e| Error::Invalid(e.to_string()))?;
+    let solid = tokens.iter().filter(|t| !matches!(t, Token::Whitespace(_)));
+    let text: Vec<String> = solid.map(|t| t.to_string()).collect();
+    let params = canonical(params).to_string();
+    Ok(Key::derive(Domain::Op, &[b"view", text.join(" ").as_bytes(), params.as_bytes()]))
+}
+
+#[cfg(test)]
+#[path = "tests/classify.rs"]
+mod tests;

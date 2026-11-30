@@ -1,0 +1,80 @@
+//! The store lease `_coordinator.lock` and catalog snapshots, on a `FaultStore` with a fake clock.
+use fg_model::{Error, Result};
+use fg_store::catalog::Catalog;
+use fg_store::lease::{Holder, MARGIN, RENEW, StoreLease, TTL, acquire};
+use fg_store::objstore::Store;
+use fg_store::snapshot::{restore, snapshot};
+use fg_testkit::{Action, FakeClock, FaultStore, Op, eventually};
+use object_store::memory::InMemory;
+use std::sync::Arc;
+use std::time::Duration;
+
+fn store() -> (Store, FaultStore) {
+    let faults = FaultStore::new(Arc::new(InMemory::new()));
+    (Store::new(Arc::new(faults.clone()), "memory:///").unwrap(), faults)
+}
+
+async fn take(store: &Store, clock: &FakeClock, id: &str, force: bool) -> Result<StoreLease> {
+    let clock = clock.clone();
+    let holder = Holder { id: id.into(), addr: format!("{id}:7000"), clock: Arc::new(move || clock.now()) };
+    acquire(store, holder, force).await
+}
+
+fn denied<T>(r: Result<T>) -> bool {
+    matches!(r, Err(Error::Denied(_)))
+}
+
+#[tokio::test]
+async fn store_lease_by_conditional_put() -> Result<()> {
+    let (store, faults) = store();
+    let clock = FakeClock::default();
+    clock.advance(Duration::from_secs(1000));
+    let a = take(&store, &clock, "a", false).await?;
+    a.check()?;
+    let refused = take(&store, &clock, "b", false).await.err().unwrap().to_string();
+    assert!(refused.contains("coordinator a") && refused.contains("a:7000"), "names the holder: {refused}");
+    clock.advance(RENEW);
+    a.renew().await?;
+    clock.advance(TTL - MARGIN - Duration::from_secs(1));
+    a.check()?;
+    clock.advance(Duration::from_secs(1));
+    assert!(denied(a.check()), "stops committing at TTL - 5 s");
+    assert!(denied(take(&store, &clock, "b", false).await), "not expired yet");
+    clock.advance(MARGIN);
+    let b = take(&store, &clock, "b", false).await?;
+    assert!(denied(a.renew().await) && denied(a.check()), "a stale writer is refused");
+    faults.inject(Op::Put, "_coordinator.lock", Action::Unavailable);
+    assert!(matches!(b.renew().await, Err(Error::Transient(_))), "a heartbeat failure is reported");
+    b.check()?;
+    faults.clear("_coordinator.lock");
+    b.renew().await?;
+    let c = take(&store, &clock, "c", true).await?;
+    assert!(denied(b.renew().await), "a forced takeover fences the old holder");
+    c.release().await?;
+    b.release().await?;
+    take(&store, &clock, "d", false).await?.check()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn snapshot_holds_no_write_lock_during_upload() -> Result<()> {
+    let (store, faults) = store();
+    let dir = tempfile::tempdir().unwrap();
+    let cat = Catalog::open(dir.path().join("c.sqlite").to_str().unwrap()).await?;
+    cat.create_table("before").await?;
+    faults.inject(Op::Put, "_catalog/snapshots", Action::Block);
+    let upload = tokio::spawn({
+        let (cat, store) = (cat.clone(), store.clone());
+        async move { snapshot(&cat, &store, 1).await }
+    });
+    eventually(Duration::from_secs(5), async || faults.blocked() > 0).await;
+    let during = tokio::time::timeout(Duration::from_secs(5), cat.create_table("during")).await;
+    assert!(during.is_ok_and(|r| r.is_ok()), "commits proceed while the upload is blocked");
+    faults.clear("_catalog/snapshots");
+    upload.await.unwrap()?;
+    let restored = tempfile::tempdir().unwrap();
+    let back = Catalog::open(restore(&store, restored.path()).await?.unwrap().to_str().unwrap()).await?;
+    let names = (back.table_id("before").await?.is_some(), back.table_id("during").await?.is_some());
+    assert_eq!(names, (true, false), "the snapshot is the catalog when it started");
+    Ok(())
+}

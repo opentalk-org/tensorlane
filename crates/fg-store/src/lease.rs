@@ -1,17 +1,221 @@
-//! The store lease `_coordinator.lock`. Owner: S-cat.
+//! The store lease `_coordinator.lock` (architecture §98): one coordinator owns a store. It is
+//! taken by conditional PUT (create when missing, replace at the read version when expired or
+//! forced) and records the holder, its host and pid, `started_at`, `renewed_at` and `ttl_s`.
+//! The holder renews every `RENEW` by a conditional PUT at the version it last wrote, outside any
+//! commit lock; a renewal that loses the race marks the lease lost. A holder commits only while
+//! `check` passes: the lease is not lost and less than `TTL − MARGIN` has passed since the last
+//! renewal, so it stops before another coordinator may take over. Release deletes the lock.
+//!
+//! Stores without conditional replace (the local file system) fall back to plain overwrites:
+//! local mode has one coordinator per store by its socket.
 
 use crate::objstore::Store;
-use fg_model::Result;
+use bytes::Bytes;
+use fg_model::{Error, Result};
+use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, UpdateVersion};
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub const TTL: Duration = Duration::from_secs(30);
+pub const RENEW: Duration = Duration::from_secs(10);
+/// How long before expiry a holder stops committing.
+pub const MARGIN: Duration = Duration::from_secs(5);
+
+/// Time since some fixed origin, shared by every holder of a store (tests pass a fake clock).
+pub type Clock = Arc<dyn Fn() -> Duration + Send + Sync>;
+
+/// The wall clock.
+pub fn wall() -> Clock {
+    Arc::new(|| std::time::SystemTime::UNIX_EPOCH.elapsed().expect("clock after 1970"))
+}
 
 /// Who holds `_coordinator.lock`.
 pub struct Holder {
     pub id: String,
     pub addr: String,
+    pub clock: Clock,
 }
 
-/// A held store lease (TTL 30 s), renewed until dropped.
-pub struct StoreLease {}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Lock {
+    coordinator_id: String,
+    host: String,
+    addr: String,
+    pid: u32,
+    started_at: u64,
+    renewed_at: u64,
+    ttl_s: u64,
+}
 
-pub async fn acquire(_store: &Store, _holder: Holder, _force: bool) -> Result<StoreLease> {
-    todo!("S-cat")
+/// A held store lease.
+pub struct StoreLease {
+    store: Arc<dyn ObjectStore>,
+    clock: Clock,
+    state: Mutex<State>,
+}
+
+struct State {
+    lock: Lock,
+    version: Option<UpdateVersion>,
+    lost: Option<String>,
+}
+
+fn path() -> Path {
+    Path::from("_coordinator.lock")
+}
+
+fn failed(e: object_store::Error) -> Error {
+    Error::Transient(format!("store lease: {e}"))
+}
+
+fn micros(d: Duration) -> u64 {
+    d.as_micros() as u64
+}
+
+/// Writes `bytes` to `path` if the object is still at `prev` (missing when `None`); `Ok(None)` when
+/// another writer got there first.
+pub(crate) async fn put_if(
+    store: &dyn ObjectStore,
+    path: &Path,
+    bytes: Bytes,
+    prev: Option<&UpdateVersion>,
+) -> Result<Option<UpdateVersion>> {
+    let mode = prev.map_or(PutMode::Create, |v| PutMode::Update(v.clone()));
+    let put = store.put_opts(path, bytes.clone().into(), PutOptions::from(mode)).await;
+    let put = match put {
+        Err(object_store::Error::NotImplemented { .. }) => store.put(path, bytes.into()).await,
+        put => put,
+    };
+    match put {
+        Ok(r) => Ok(Some(UpdateVersion { e_tag: r.e_tag, version: r.version })),
+        Err(object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. }) => Ok(None),
+        Err(e) => Err(failed(e)),
+    }
+}
+
+/// The bytes of `path` and their version; `None` when missing.
+pub(crate) async fn read_tagged(
+    store: &dyn ObjectStore,
+    path: &Path,
+) -> Result<Option<(Bytes, UpdateVersion)>> {
+    let got = match store.get(path).await {
+        Err(object_store::Error::NotFound { .. }) => return Ok(None),
+        got => got.map_err(failed)?,
+    };
+    let version = UpdateVersion { e_tag: got.meta.e_tag.clone(), version: got.meta.version.clone() };
+    Ok(Some((got.bytes().await.map_err(failed)?, version)))
+}
+
+async fn put(
+    store: &dyn ObjectStore,
+    lock: &Lock,
+    prev: Option<&UpdateVersion>,
+) -> Result<Option<UpdateVersion>> {
+    put_if(store, &path(), Bytes::from(serde_json::to_vec(lock).expect("locks serialize")), prev).await
+}
+
+async fn read(store: &dyn ObjectStore) -> Result<Option<(Lock, UpdateVersion)>> {
+    let Some((bytes, version)) = read_tagged(store, &path()).await? else { return Ok(None) };
+    let lock =
+        serde_json::from_slice(&bytes).map_err(|e| Error::Corrupt(format!("_coordinator.lock: {e}")))?;
+    Ok(Some((lock, version)))
+}
+
+/// Takes the store lease. A live lease of another holder is refused with its identity unless
+/// `force`, which takes it over (the old holder's next renewal fails, so it stops committing).
+pub async fn acquire(store: &Store, holder: Holder, force: bool) -> Result<StoreLease> {
+    let inner = store.lance().inner.clone();
+    let now = micros((holder.clock)());
+    let host = std::env::var("HOSTNAME").unwrap_or_default();
+    let lock = Lock {
+        coordinator_id: holder.id,
+        host,
+        addr: holder.addr,
+        pid: std::process::id(),
+        started_at: now,
+        renewed_at: now,
+        ttl_s: TTL.as_secs(),
+    };
+    let prev = match read(inner.as_ref()).await? {
+        None => None,
+        Some((old, v)) => {
+            let live = now < old.renewed_at + old.ttl_s * 1_000_000;
+            if live && !force && old.coordinator_id != lock.coordinator_id {
+                let (id, host, addr) = (old.coordinator_id, old.host, old.addr);
+                return Err(Error::Denied(format!(
+                    "the store is owned by coordinator {id} on {host} ({addr})"
+                )));
+            }
+            Some(v)
+        }
+    };
+    let Some(version) = put(inner.as_ref(), &lock, prev.as_ref()).await? else {
+        return Err(Error::Denied("another coordinator took the store lease first".into()));
+    };
+    let state = Mutex::new(State { lock, version: Some(version), lost: None });
+    Ok(StoreLease { store: inner, clock: holder.clock, state })
+}
+
+impl StoreLease {
+    /// Renews the lease at the version this holder last wrote; losing the race loses the lease.
+    pub async fn renew(&self) -> Result<()> {
+        let (lock, prev) = {
+            let mut s = self.state.lock().unwrap();
+            if let Some(why) = &s.lost {
+                return Err(Error::Denied(why.clone()));
+            }
+            s.lock.renewed_at = micros((self.clock)());
+            (s.lock.clone(), s.version.clone())
+        };
+        let written = put(self.store.as_ref(), &lock, prev.as_ref()).await;
+        let mut s = self.state.lock().unwrap();
+        match written {
+            Ok(Some(v)) => {
+                (s.lock, s.version) = (lock, Some(v));
+                Ok(())
+            }
+            Ok(None) => {
+                let why = "the store lease was taken over".to_owned();
+                s.lost = Some(why.clone());
+                Err(Error::Denied(why))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Fails unless this holder may commit now.
+    pub fn check(&self) -> Result<()> {
+        let s = self.state.lock().unwrap();
+        if let Some(why) = &s.lost {
+            return Err(Error::Denied(why.clone()));
+        }
+        let age = micros((self.clock)()).saturating_sub(s.lock.renewed_at);
+        if age >= micros(TTL - MARGIN) {
+            return Err(Error::Denied("the store lease is about to expire".into()));
+        }
+        Ok(())
+    }
+
+    /// Renews every `RENEW` until a renewal is refused; transient failures retry at the next tick.
+    pub async fn heartbeat(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(RENEW);
+        loop {
+            tick.tick().await;
+            if let Err(Error::Denied(_)) = self.renew().await {
+                return;
+            }
+        }
+    }
+
+    /// Releases the lease (clean shutdown): deletes the lock if this holder still owns it.
+    pub async fn release(self) -> Result<()> {
+        let mine = read(self.store.as_ref()).await?;
+        let id = self.state.lock().unwrap().lock.coordinator_id.clone();
+        match mine {
+            Some((lock, _)) if lock.coordinator_id == id => self.store.delete(&path()).await.map_err(failed),
+            _ => Ok(()),
+        }
+    }
 }

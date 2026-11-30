@@ -2,6 +2,7 @@
 //! VERSION AS OF v` becomes the table reference `"t@v"`, and parameters become literals. Tables
 //! resolve through the overlay provider, so SQL and `get` see the same recipe visibility; `fg.*`
 //! resolves through the system provider. Only queries run; `functions` adds what DataFusion lacks.
+//! Results stream batch by batch (`stream`); `query` collects them for callers that want all.
 
 use crate::catalog::Catalog;
 use crate::objstore::Store;
@@ -21,6 +22,8 @@ use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer, Word};
 use fg_model::ids::{JobId, TableId};
 use fg_model::{Error, Result};
+use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
 use lance::deps::datafusion;
 use serde_json::Value;
 use std::ops::ControlFlow;
@@ -187,7 +190,18 @@ pub async fn query_with(
     q: &str,
     params: &Params,
 ) -> Result<Vec<RecordBatch>> {
-    plan(store, catalog, q, params).await?.collect().await.ctx("sql")
+    stream(store, catalog, q, params).await?.try_collect().await
+}
+
+/// Runs a query, yielding each batch as DataFusion produces it: nothing collects the result.
+pub async fn stream(
+    store: &Store,
+    catalog: &Catalog,
+    q: &str,
+    params: &Params,
+) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+    let batches = plan(store, catalog, q, params).await?.execute_stream().await.ctx("sql")?;
+    Ok(batches.map(|b| b.ctx("sql")).boxed())
 }
 
 /// The planned query; only queries plan.

@@ -1,15 +1,22 @@
-//! The catalog over `sqlx`: SQLite (WAL) now, with the schema files and row types of `fg-model`.
-//! The head of each table is the visibility point; one transaction advances every head of a round,
-//! with its versions, files and coverage, or none of them.
+//! The catalog over `sqlx`, on SQLite (WAL) or Postgres, with the schema files and row types of
+//! `fg-model`. Every statement is written once in SQL both accept (`$n` parameters, `ON CONFLICT`
+//! upserts, `RETURNING`) and runs on either pool through `on!`. The head of each table is the
+//! visibility point; one transaction advances every head of a round, with its versions, files,
+//! coverage and call records, or none of them.
 
 use crate::Ctx;
+use crate::records::{Values, bind_values, upsert};
+use fg_model::fleet::{Chain, LinkRow, Pack, Run, ValueRow};
 use fg_model::ids::{FileId, JobId, Key, TableId};
 use fg_model::record::{
-    Args, Coverage, File, Head, Job, Recipe, SQLITE_SCHEMA, Table, TableKind, Time, Version,
+    Args, Coverage, File, Head, Job, POSTGRES_SCHEMA, Recipe, SQLITE_SCHEMA, Table, TableKind, Time, Version,
+    VersionKind,
 };
 use fg_model::{Error, Result};
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 use sqlx::{query, query_as, raw_sql};
+use std::str::FromStr;
 use std::time::SystemTime;
 
 /// One table's step in a commit round: its head moves from `from` (no head yet: `None`) to `to`.
@@ -18,6 +25,9 @@ pub struct Advance {
     pub table: TableId,
     pub from: Option<u64>,
     pub to: u64,
+    /// The Lance version under `to`; `None` when the round wrote no manifest (O-D1).
+    pub lance: Option<u64>,
+    pub kind: VersionKind,
     /// Rows the version adds.
     pub rows: u64,
     pub job: Option<JobId>,
@@ -25,9 +35,40 @@ pub struct Advance {
     pub coverage: Vec<Coverage>,
 }
 
+/// One round's catalog record: table advances and the stateful-call, value, pack and run rows
+/// it commits, and the files it retires (each at its table's new version).
+#[derive(Clone, Debug, Default)]
+pub struct RoundRecord {
+    pub round: u64,
+    pub advances: Vec<Advance>,
+    pub chains: Vec<Chain>,
+    pub links: Vec<LinkRow>,
+    pub values: Vec<ValueRow>,
+    pub packs: Vec<Pack>,
+    pub swaps: Vec<Run>,
+    pub retired: Vec<(TableId, FileId)>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Pool {
+    Lite(SqlitePool),
+    Pg(PgPool),
+}
+
+/// Runs `$body` with `$p` bound to the concrete pool: the statements are generic over the backend.
+macro_rules! on {
+    ($cat:expr, $p:ident => $body:expr) => {
+        match &$cat.pool {
+            $crate::catalog::Pool::Lite($p) => $body,
+            $crate::catalog::Pool::Pg($p) => $body,
+        }
+    };
+}
+pub(crate) use on;
+
 #[derive(Clone, Debug)]
 pub struct Catalog {
-    pool: SqlitePool,
+    pub(crate) pool: Pool,
 }
 
 pub(crate) fn now() -> Time {
@@ -35,9 +76,15 @@ pub(crate) fn now() -> Time {
     Time(d.as_micros() as i64)
 }
 
-fn i(n: u64) -> i64 {
+pub(crate) fn i(n: u64) -> i64 {
     i64::try_from(n).expect("catalog numbers fit i64")
 }
+
+const COUNTER: &str = "INSERT INTO counters (name, next) VALUES ($1, 1 + $2) ON CONFLICT (name)
+    DO UPDATE SET next = counters.next + excluded.next - 1 RETURNING next";
+const CURRENT: &str = "removed IS NULL AND defined = (SELECT max(defined) FROM recipes
+    WHERE table_id = r.table_id AND column_name = r.column_name)";
+const LIVE: &str = "version <= $2 AND (retired IS NULL OR retired > $2)";
 
 impl Catalog {
     /// Opens (or creates) the SQLite catalog at `path`.
@@ -46,176 +93,271 @@ impl Catalog {
         let opts = opts.journal_mode(SqliteJournalMode::Wal);
         let pool = SqlitePoolOptions::new().max_connections(8).connect_with(opts).await.ctx("catalog")?;
         raw_sql(SQLITE_SCHEMA).execute(&pool).await.ctx("catalog schema")?;
-        Ok(Catalog { pool })
+        Ok(Catalog { pool: Pool::Lite(pool) })
     }
 
-    pub(crate) fn pool(&self) -> &SqlitePool {
-        &self.pool
+    /// `sqlite://<path>` or `postgres://…`; the schema is created when missing.
+    pub async fn connect(url: &str) -> Result<Catalog> {
+        if let Some(path) = url.strip_prefix("sqlite://") {
+            return Catalog::open(path).await;
+        }
+        if !url.starts_with("postgres://") && !url.starts_with("postgresql://") {
+            return Err(Error::Invalid(format!("catalog url {url:?}: want sqlite:// or postgres://")));
+        }
+        let opts = PgConnectOptions::from_str(url).ctx("catalog url")?;
+        let pool = PgPoolOptions::new().max_connections(16).connect_with(opts).await.ctx("catalog")?;
+        raw_sql(POSTGRES_SCHEMA).execute(&pool).await.ctx("catalog schema")?;
+        Ok(Catalog { pool: Pool::Pg(pool) })
     }
 
     /// A new editable table; names are unique.
     pub async fn create_table(&self, name: &str) -> Result<TableId> {
-        let mut tx = self.pool.begin().await.ctx("catalog")?;
-        let taken = query("SELECT 1 FROM tables WHERE name = ?").bind(name).fetch_optional(&mut *tx);
-        if taken.await.ctx("catalog")?.is_some() {
+        if self.table_id(name).await?.is_some() {
             return Err(Error::Invalid(format!("table {name:?} exists")));
         }
-        let insert = "INSERT INTO tables (name, kind, defined) VALUES (?, ?, ?) RETURNING id";
-        let q = query_as::<_, (TableId,)>(insert).bind(name).bind(TableKind::Editable).bind(now());
-        let (id,) = q.fetch_one(&mut *tx).await.ctx("catalog")?;
-        tx.commit().await.ctx("catalog")?;
-        Ok(id)
+        self.insert_table(name, TableKind::Editable).await
     }
 
     /// Table `name` of `kind`, created when missing; an existing table of another kind is refused.
     pub async fn table(&self, name: &str, kind: TableKind) -> Result<TableId> {
-        let q = query_as::<_, Table>("SELECT * FROM tables WHERE name = ?").bind(name);
-        match q.fetch_optional(&self.pool).await.ctx("catalog")? {
+        let sql = "SELECT * FROM tables WHERE name = $1 AND dropped IS NULL";
+        match on!(self, p => query_as::<_, Table>(sql).bind(name).fetch_optional(p).await).ctx("catalog")? {
             Some(t) if t.kind == kind => Ok(t.id),
             Some(t) => Err(Error::Invalid(format!("table {name:?} is {:?}, not {kind:?}", t.kind))),
-            None => {
-                let insert = "INSERT INTO tables (name, kind, defined) VALUES (?, ?, ?) RETURNING id";
-                let q = query_as::<_, (TableId,)>(insert).bind(name).bind(kind).bind(now());
-                Ok(q.fetch_one(&self.pool).await.ctx("catalog")?.0)
-            }
+            None => self.insert_table(name, kind).await,
         }
+    }
+
+    async fn insert_table(&self, name: &str, kind: TableKind) -> Result<TableId> {
+        let id = TableId(self.reserve("tables", 1).await?.start);
+        let sql = "INSERT INTO tables (id, name, kind, defined) VALUES ($1, $2, $3, $4)";
+        on!(self, p => query(sql).bind(id).bind(name).bind(kind).bind(now()).execute(p).await.map(drop))
+            .ctx("catalog")?;
+        Ok(id)
     }
 
     pub async fn table_id(&self, name: &str) -> Result<Option<TableId>> {
-        let q = query_as::<_, (TableId,)>("SELECT id FROM tables WHERE name = ?").bind(name);
-        Ok(q.fetch_optional(&self.pool).await.ctx("catalog")?.map(|r| r.0))
+        let sql = "SELECT id FROM tables WHERE name = $1 AND dropped IS NULL";
+        let row = on!(self, p => query_as::<_, (TableId,)>(sql).bind(name).fetch_optional(p).await);
+        Ok(row.ctx("catalog")?.map(|r| r.0))
     }
 
     pub async fn tables(&self) -> Result<Vec<Table>> {
-        let q = query_as("SELECT * FROM tables ORDER BY id");
-        q.fetch_all(&self.pool).await.ctx("catalog")
+        let sql = "SELECT * FROM tables WHERE dropped IS NULL ORDER BY id";
+        on!(self, p => query_as(sql).fetch_all(p).await).ctx("catalog")
     }
 
     pub async fn head(&self, t: TableId) -> Result<Option<u64>> {
-        let q = query_as::<_, Head>("SELECT * FROM heads WHERE table_id = ?").bind(t);
-        Ok(q.fetch_optional(&self.pool).await.ctx("catalog")?.map(|h| h.version))
+        Ok(self.head_row(t).await?.map(|h| h.version))
+    }
+
+    /// The head with the Lance version under it (O-D1).
+    pub async fn head_row(&self, t: TableId) -> Result<Option<Head>> {
+        let sql = "SELECT * FROM heads WHERE table_id = $1";
+        on!(self, p => query_as(sql).bind(t).fetch_optional(p).await).ctx("catalog")
     }
 
     pub async fn versions(&self, t: TableId) -> Result<Vec<Version>> {
-        let q = query_as("SELECT * FROM versions WHERE table_id = ? ORDER BY version").bind(t);
-        q.fetch_all(&self.pool).await.ctx("catalog")
+        let sql = "SELECT * FROM versions WHERE table_id = $1 ORDER BY version";
+        on!(self, p => query_as(sql).bind(t).fetch_all(p).await).ctx("catalog")
     }
 
-    /// Makes `op_key` the current recipe of `column`, reading the columns `args`.
+    /// Makes `op_key` the current recipe of `column`, reading the columns `args`. Definitions
+    /// order strictly, even within one clock tick.
     pub async fn set_recipe(&self, t: TableId, column: &str, op_key: Key, args: &Args) -> Result<()> {
-        let sql = "INSERT OR REPLACE INTO recipes (table_id, column_name, op_key, job, defined, args) VALUES (?, ?, ?, NULL,
-            max(?, coalesce((SELECT max(defined) + 1 FROM recipes), 0)), ?)";
-        let q = query(sql).bind(t).bind(column).bind(op_key).bind(now()).bind(args);
-        q.execute(&self.pool).await.ctx("catalog").map(drop)
+        let sql = "INSERT INTO recipes (table_id, column_name, op_key, job, defined, args, recipe)
+            VALUES ($1, $2, $3, NULL, $4, $5, $3) ON CONFLICT (table_id, column_name, op_key)
+            DO UPDATE SET defined = excluded.defined, args = excluded.args, removed = NULL";
+        let last = "SELECT max(defined) FROM recipes";
+        on!(self, p => {
+            let mut tx = p.begin().await.ctx("catalog")?;
+            let (last,) = query_as::<_, (Option<i64>,)>(last).fetch_one(&mut *tx).await.ctx("catalog")?;
+            let defined = Time(now().0.max(last.map_or(0, |l| l + 1)));
+            let q = query(sql).bind(t).bind(column).bind(op_key).bind(defined).bind(args);
+            q.execute(&mut *tx).await.ctx("catalog")?;
+            tx.commit().await.ctx("catalog")
+        })
     }
 
-    /// The current recipe of each computed column: its latest definition.
+    /// The current recipe of each computed column: its latest definition, unless removed.
     pub async fn recipes(&self, t: TableId) -> Result<Vec<Recipe>> {
-        let sql = "SELECT * FROM recipes r WHERE table_id = ? AND defined =
-            (SELECT max(defined) FROM recipes WHERE table_id = r.table_id AND column_name = r.column_name)
-            ORDER BY column_name";
-        query_as(sql).bind(t).fetch_all(&self.pool).await.ctx("catalog")
+        let sql = format!("SELECT * FROM recipes r WHERE table_id = $1 AND {CURRENT} ORDER BY column_name");
+        on!(self, p => query_as(sqlx::AssertSqlSafe(&*sql)).bind(t).fetch_all(p).await).ctx("catalog")
     }
 
-    /// The files of `t` committed at or before `version`, oldest first.
+    /// The files of `t` live at `version`, oldest first.
     pub async fn files(&self, t: TableId, version: u64) -> Result<Vec<File>> {
-        let sql = "SELECT * FROM files WHERE table_id = ? AND version <= ? ORDER BY version, id";
-        let q = query_as(sql).bind(t).bind(i(version));
-        q.fetch_all(&self.pool).await.ctx("catalog")
+        let sql = format!("SELECT * FROM files WHERE table_id = $1 AND {LIVE} ORDER BY version, id");
+        let sql = sqlx::AssertSqlSafe(&*sql);
+        on!(self, p => query_as(sql).bind(t).bind(i(version)).fetch_all(p).await).ctx("catalog")
     }
 
-    /// Committed cell runs of any table under one of `op_keys`: the runs a cache probe searches.
+    /// Committed, live cell runs of any table under one of `op_keys`: the runs a cache probe
+    /// searches, newest first.
     pub async fn cell_runs(&self, op_keys: &[Key]) -> Result<Vec<File>> {
-        let marks = vec!["?"; op_keys.len()].join(", ");
+        let marks: Vec<String> = (1..=op_keys.len()).map(|n| format!("${n}")).collect();
         let sql = format!(
             "SELECT f.* FROM files f JOIN heads h ON h.table_id = f.table_id
-            WHERE f.version <= h.version AND f.op_key IN ({marks}) ORDER BY f.version DESC, f.id DESC"
+            WHERE f.version <= h.version AND (f.retired IS NULL OR f.retired > h.version)
+            AND f.op_key IN ({}) ORDER BY f.version DESC, f.id DESC",
+            marks.join(", ")
         );
-        let q = op_keys.iter().fold(query_as(sqlx::AssertSqlSafe(sql)), |q, k| q.bind(*k));
-        q.fetch_all(&self.pool).await.ctx("catalog")
+        on!(self, p => {
+            let q = op_keys.iter().fold(query_as(sqlx::AssertSqlSafe(&*sql)), |q, k| q.bind(*k));
+            q.fetch_all(p).await
+        })
+        .ctx("catalog")
     }
 
     pub async fn coverage(&self, t: TableId) -> Result<Vec<Coverage>> {
-        let q = query_as("SELECT * FROM coverage WHERE table_id = ? ORDER BY fragment, column_name");
-        q.bind(t).fetch_all(&self.pool).await.ctx("catalog")
+        let sql = "SELECT * FROM coverage WHERE table_id = $1 ORDER BY fragment, column_name";
+        on!(self, p => query_as(sql).bind(t).fetch_all(p).await).ctx("catalog")
     }
 
     pub async fn put_job(&self, j: &Job) -> Result<()> {
-        let sql = "INSERT OR REPLACE INTO jobs (id, name, status, submitted, started, finished, git_commit, git_dirty_hash, bundle, client_host, pinned) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
-        let q = query(sql).bind(j.id).bind(&j.name).bind(j.status).bind(j.submitted).bind(j.started);
-        let q = q.bind(j.finished).bind(&j.git_commit).bind(&j.git_dirty_hash).bind(j.bundle);
-        let q = q.bind(&j.client_host).bind(j.pinned);
-        q.execute(&self.pool).await.ctx("catalog").map(drop)
+        self.put(std::slice::from_ref(j)).await
     }
 
     pub async fn job(&self, id: JobId) -> Result<Option<Job>> {
-        let q = query_as("SELECT * FROM jobs WHERE id = ?").bind(id);
-        q.fetch_optional(&self.pool).await.ctx("catalog")
+        let sql = "SELECT * FROM jobs WHERE id = $1";
+        on!(self, p => query_as(sql).bind(id).fetch_optional(p).await).ctx("catalog")
     }
 
-    /// One transaction: every head moves from its `from`, or nothing changes.
-    pub async fn commit(&self, round: &[Advance]) -> Result<()> {
-        let mut tx = self.pool.begin().await.ctx("catalog")?;
+    /// One transaction: every head moves from its `from`, with the round's rows, or nothing
+    /// changes.
+    pub async fn commit(&self, round: &RoundRecord) -> Result<()> {
         let committed = now();
-        for a in round {
-            let moved = match a.from {
-                None => query(
-                    "INSERT INTO heads (table_id, version) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM heads WHERE table_id = ?)",
-                )
-                .bind(a.table)
-                .bind(i(a.to))
-                .bind(a.table),
-                Some(from) => query("UPDATE heads SET version = ? WHERE table_id = ? AND version = ?")
-                    .bind(i(a.to))
+        let r = i(round.round);
+        on!(self, p => {
+            let mut tx = p.begin().await.ctx("catalog")?;
+            for a in &round.advances {
+                let (to, lance) = (i(a.to), a.lance.map(i));
+                let moved = match a.from {
+                    None => query_as::<_, (i64,)>(
+                        "INSERT INTO heads (table_id, version, lance) VALUES ($1, $2, coalesce($3, 0))
+                        ON CONFLICT (table_id) DO NOTHING RETURNING lance",
+                    )
                     .bind(a.table)
+                    .bind(to)
+                    .bind(lance),
+                    Some(from) => query_as(
+                        "UPDATE heads SET version = $2, lance = coalesce($3, lance)
+                        WHERE table_id = $1 AND version = $4 RETURNING lance",
+                    )
+                    .bind(a.table)
+                    .bind(to)
+                    .bind(lance)
                     .bind(i(from)),
-            };
-            if moved.execute(&mut *tx).await.ctx("catalog")?.rows_affected() != 1 {
-                let (t, from) = (a.table.0, a.from);
-                return Err(Error::Failed(format!("table {t}: head is not {from:?}")));
+                };
+                let Some((lance,)) = moved.fetch_optional(&mut *tx).await.ctx("catalog")? else {
+                    let (t, from) = (a.table.0, a.from);
+                    return Err(Error::Failed(format!("table {t}: head is not {from:?}")));
+                };
+                let sql = "INSERT INTO versions (table_id, version, job, committed, rows, lance, kind, round)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)";
+                let q = query(sql).bind(a.table).bind(to).bind(a.job).bind(committed).bind(i(a.rows));
+                q.bind(lance).bind(a.kind).bind(r).execute(&mut *tx).await.ctx("catalog")?;
+                for f in &a.files {
+                    bind_values!(upsert::<File, _>(), f.values()).execute(&mut *tx).await.ctx("catalog")?;
+                }
+                for c in &a.coverage {
+                    bind_values!(upsert::<Coverage, _>(), c.values()).execute(&mut *tx).await.ctx("catalog")?;
+                }
             }
-            let version =
-                "INSERT INTO versions (table_id, version, job, committed, rows) VALUES (?, ?, ?, ?, ?)";
-            let q = query(version).bind(a.table).bind(i(a.to)).bind(a.job).bind(committed).bind(i(a.rows));
-            q.execute(&mut *tx).await.ctx("catalog")?;
-            for f in &a.files {
-                let q = query("INSERT INTO files (table_id, id, fragment, column_name, op_key, value_type, version, rows, tail_start, tail_end) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-                    .bind(f.table_id)
-                    .bind(f.id);
-                let q = q.bind(f.fragment).bind(&f.column_name).bind(f.op_key).bind(&f.value_type);
-                let q = q.bind(i(f.version)).bind(i(f.rows)).bind(i(f.tail_start)).bind(i(f.tail_end));
-                q.execute(&mut *tx).await.ctx("catalog")?;
+            for (t, f) in &round.retired {
+                let Some(a) = round.advances.iter().find(|a| a.table == *t) else {
+                    return Err(Error::Invalid(format!("retired file {} of table {} without an advance", f.0, t.0)));
+                };
+                let q = query("UPDATE files SET retired = $1 WHERE id = $2 AND table_id = $3");
+                q.bind(i(a.to)).bind(*f).bind(*t).execute(&mut *tx).await.ctx("catalog")?;
             }
-            for c in &a.coverage {
-                let q = query("INSERT OR REPLACE INTO coverage (table_id, fragment, column_name, op_key, files_read, sample) VALUES (?, ?, ?, ?, ?, ?)").bind(c.table_id);
-                let q = q.bind(c.fragment).bind(&c.column_name).bind(c.op_key).bind(&c.files_read);
-                q.bind(&c.sample).execute(&mut *tx).await.ctx("catalog")?;
+            macro_rules! rows {
+                ($($rows:expr => $t:ty),+) => {$(
+                    for row in &$rows {
+                        bind_values!(upsert::<$t, _>(), row.values()).execute(&mut *tx).await.ctx("catalog")?;
+                    }
+                )+};
             }
-        }
-        tx.commit().await.ctx("catalog")
+            rows!(round.chains => Chain, round.links => LinkRow, round.values => ValueRow);
+            rows!(round.packs => Pack, round.swaps => Run);
+            tx.commit().await.ctx("catalog")
+        })
     }
 
     /// Fails every queued or running job: its run ended with the process that hosted it.
     pub async fn fail_unfinished(&self) -> Result<()> {
-        let sql = "UPDATE jobs SET status = 'failed', finished = ? WHERE status IN ('queued', 'running')";
-        query(sql).bind(now()).execute(&self.pool).await.ctx("catalog").map(drop)
+        let sql = "UPDATE jobs SET status = 'failed', finished = $1 WHERE status IN ('queued', 'running')";
+        on!(self, p => query(sql).bind(now()).execute(p).await.map(drop)).ctx("catalog")
     }
 
     /// Reserves the next `n` values of counter `name`, which starts at 1: the reservation is
     /// durable before it returns, so no value is handed out twice.
     pub async fn reserve(&self, name: &str, n: u64) -> Result<std::ops::Range<u64>> {
-        let sql = "INSERT INTO counters VALUES (?, 1 + ?) ON CONFLICT (name)
-            DO UPDATE SET next = next + excluded.next - 1 RETURNING next";
-        let q = query_as::<_, (i64,)>(sql).bind(name).bind(i(n));
-        let (end,) = q.fetch_one(&self.pool).await.ctx("catalog")?;
+        let (end,) = on!(self, p => query_as::<_, (i64,)>(COUNTER).bind(name).bind(i(n)).fetch_one(p).await)
+            .ctx("catalog")?;
         let end = end as u64;
         Ok(end - n..end)
     }
 
+    /// The versions of `t` after `v`, oldest first.
+    pub async fn versions_after(&self, t: TableId, v: u64) -> Result<Vec<Version>> {
+        let sql = "SELECT * FROM versions WHERE table_id = $1 AND version > $2 ORDER BY version";
+        on!(self, p => query_as(sql).bind(t).bind(i(v)).fetch_all(p).await).ctx("catalog")
+    }
+
+    /// `del t[column]`: the column has no current recipe and no coverage.
+    pub async fn remove_recipe(&self, t: TableId, column: &str) -> Result<()> {
+        let removed =
+            "UPDATE recipes SET removed = $3 WHERE table_id = $1 AND column_name = $2 AND removed IS NULL";
+        let uncovered = "DELETE FROM coverage WHERE table_id = $1 AND column_name = $2";
+        on!(self, p => {
+            let mut tx = p.begin().await.ctx("catalog")?;
+            query(removed).bind(t).bind(column).bind(now()).execute(&mut *tx).await.ctx("catalog")?;
+            query(uncovered).bind(t).bind(column).execute(&mut *tx).await.ctx("catalog")?;
+            tx.commit().await.ctx("catalog")
+        })
+    }
+
+    /// Renames column `old` of `t` in its recipes, coverage and cell runs.
+    pub async fn rename_column(&self, t: TableId, old: &str, new: &str) -> Result<()> {
+        on!(self, p => {
+            let mut tx = p.begin().await.ctx("catalog")?;
+            for table in ["recipes", "coverage", "files"] {
+                let sql = format!("UPDATE {table} SET column_name = $3 WHERE table_id = $1 AND column_name = $2");
+                let q = query(sqlx::AssertSqlSafe(sql)).bind(t).bind(old).bind(new);
+                q.execute(&mut *tx).await.ctx("catalog")?;
+            }
+            tx.commit().await.ctx("catalog")
+        })
+    }
+
+    /// Renames table `old`; the new name must be free.
+    pub async fn rename_table(&self, old: &str, new: &str) -> Result<()> {
+        if self.table_id(new).await?.is_some() {
+            return Err(Error::Invalid(format!("table {new:?} exists")));
+        }
+        let sql = "UPDATE tables SET name = $2 WHERE name = $1 AND dropped IS NULL";
+        let n = on!(self, p => query(sql).bind(old).bind(new).execute(p).await.map(|r| r.rows_affected()));
+        match n.ctx("catalog")? {
+            0 => Err(Error::NotFound(format!("table {old:?}"))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Drops table `name`: its row stays, marked, so ids and history remain.
+    pub async fn drop_table(&self, name: &str) -> Result<()> {
+        let sql = "UPDATE tables SET dropped = $2 WHERE name = $1 AND dropped IS NULL";
+        let n = on!(self, p => query(sql).bind(name).bind(now()).execute(p).await.map(|r| r.rows_affected()));
+        match n.ctx("catalog")? {
+            0 => Err(Error::NotFound(format!("table {name:?}"))),
+            _ => Ok(()),
+        }
+    }
+
     /// Drops coverage of `column` (its recipe changed or the column was dropped).
     pub async fn drop_coverage(&self, t: TableId, column: &str) -> Result<()> {
-        let q = query("DELETE FROM coverage WHERE table_id = ? AND column_name = ?").bind(t).bind(column);
-        q.execute(&self.pool).await.ctx("catalog").map(drop)
+        let sql = "DELETE FROM coverage WHERE table_id = $1 AND column_name = $2";
+        on!(self, p => query(sql).bind(t).bind(column).execute(p).await.map(drop)).ctx("catalog")
     }
 }
 
@@ -223,52 +365,6 @@ impl Catalog {
 pub fn file_list(files: &[FileId]) -> String {
     let names = files.iter().map(|f| format!("f{}", f.0));
     names.collect::<Vec<_>>().join(",")
-}
-
-/// One round's catalog record: table advances and the stateful-call, value, pack and run rows
-/// it commits, and the files it retires. `Catalog::commit` takes it once S-cat switches.
-pub struct RoundRecord {
-    pub round: u64,
-    pub advances: Vec<Advance>,
-    pub chains: Vec<fg_model::fleet::Chain>,
-    pub links: Vec<fg_model::fleet::LinkRow>,
-    pub values: Vec<fg_model::fleet::ValueRow>,
-    pub packs: Vec<fg_model::fleet::Pack>,
-    pub swaps: Vec<fg_model::fleet::Run>,
-    pub retired: Vec<(TableId, FileId)>,
-}
-
-impl Catalog {
-    /// `sqlite://…` or `postgres://…`.
-    pub async fn connect(_url: &str) -> Result<Catalog> {
-        todo!("S-cat")
-    }
-    /// F3: the chains of `keys`, in one query.
-    pub async fn chains(&self, _keys: &[Key]) -> Result<Vec<fg_model::fleet::Chain>> {
-        todo!("S-cat")
-    }
-    /// F4: the link of chain `call` that read `pos` of `producer`.
-    pub async fn link_at(
-        &self,
-        _call: Key,
-        _producer: u32,
-        _pos: &fg_model::ids::Pos,
-    ) -> Result<Option<fg_model::fleet::LinkRow>> {
-        todo!("S-cat")
-    }
-    pub async fn keeps(&self, _op: Key) -> Result<Vec<Key>> {
-        todo!("S-cat")
-    }
-    /// Allocates or gets the rank of writer `writer` of `t`.
-    pub async fn rank(&self, _t: TableId, _writer: &str) -> Result<i64> {
-        todo!("S-cat")
-    }
-    pub async fn rows<R: fg_model::record::Record>(&self, _q: fg_model::record::Query) -> Result<Vec<R>> {
-        todo!("S-cat")
-    }
-    pub async fn put<R: fg_model::record::Record>(&self, _rows: &[R]) -> Result<()> {
-        todo!("S-cat")
-    }
 }
 
 #[cfg(test)]

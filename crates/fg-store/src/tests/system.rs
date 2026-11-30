@@ -44,7 +44,7 @@ async fn system_provider_rows_from_catalog() -> Result<()> {
         RecordBatch::from(list.as_struct())
     };
     let versions = table("versions").await;
-    let added = [["t", "t"], ["2", "3"], ["2", "0"], ["job-1", "job-1"]];
+    let added = [["t", "t"], ["1", "2"], ["2", "0"], ["job-1", "job-1"]];
     assert_eq!(get(&versions, &["table_name", "version", "rows", "job"]), added, "rows each one added");
     let tables = table("tables").await;
     assert_eq!(get(&tables, &["name", "kind"]), [["t", "u"], ["editable", "editable"]]);
@@ -54,9 +54,11 @@ async fn system_provider_rows_from_catalog() -> Result<()> {
     let recipes = table("recipes").await;
     assert_eq!(text(&recipes, "op_key"), [k1.to_string(), k2.to_string()]);
     assert_eq!(text(&recipes, "current"), ["false", "true"]);
-    let no_cells = "the current recipe has no cells";
-    assert_eq!(text(&first_columns(&table("tables").await), "type"), ["NULL"], "{no_cells}");
+    assert_eq!(text(&first_columns(&table("tables").await), "type"), ["NULL"], "no cells of the recipe");
     assert!(rows(&catalog, "nope").await?.is_none());
+    for name in ["ops", "workers", "edges", "projects", "nodes"] {
+        assert_eq!(table(name).await.num_rows(), 0, "{name} reads an empty catalog");
+    }
     let q = "SELECT count(*) FROM fg.tables WHERE kind = 'editable'";
     assert_eq!(text(&crate::sql::query(&store, &catalog, q).await?[0], "count(*)"), ["2"]);
     Ok(())
@@ -71,10 +73,8 @@ async fn failure_records_are_the_errors_dataset() -> Result<()> {
     let names = |b: &RecordBatch| b.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
     let contract = "job,op,call,attempts,error_type,message,traceback,time,_id";
     let none = crate::sql::plan(&store, &catalog, "SELECT * FROM fg.errors", &Default::default()).await?;
-    assert_eq!(
-        none.schema().fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>().join(","),
-        contract
-    );
+    let fields: Vec<_> = none.schema().fields().iter().map(|f| f.name().clone()).collect();
+    assert_eq!(fields.join(","), contract);
     let strings = |v: &[&str]| Arc::new(StringArray::from(v.to_vec())) as ArrayRef;
     let records = RecordBatch::try_from_iter([
         ("_id", strings(&["r1", "r2"])),
@@ -86,8 +86,8 @@ async fn failure_records_are_the_errors_dataset() -> Result<()> {
     let t = errors_table(&catalog).await?;
     let rows = error_rows(&records, fg_model::ids::JobId(7), |c| Some(format!("{c}_op")), 1, Time(5))?;
     let f = crate::tables::write_fragment(&store, t, FileId(16), &rows).await?;
-    let job = Some(fg_model::ids::JobId(7));
-    commit(&store, &catalog, &[Change { table: t, files: vec![f], deletes: vec![], job }]).await?;
+    let change = Change { table: t, files: vec![f], deletes: vec![], job: Some(fg_model::ids::JobId(7)) };
+    commit(&store, &catalog, &[change]).await?;
     let all = q("SELECT * FROM fg.errors ORDER BY _pos").await;
     assert_eq!(names(&all[0]).join(","), contract);
     let got = |c: &str| text(&all[0], c);
