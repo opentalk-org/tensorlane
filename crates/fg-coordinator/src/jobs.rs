@@ -359,6 +359,7 @@ impl Shared {
             let mut lease = Lease::new(job, generation, t, Work::Graph(ir), first);
             let block = self.blocks.block(t).await?;
             (lease.heads, lease.blocks) = (heads.clone(), block..block + 1);
+            lease.lance = facts::lance(&self.catalog, &heads).await?;
             let columns = columns.unwrap_or_default();
             lease.state = facts::lease_state(&self.catalog, t, &heads, &columns, &op_keys).await?;
             (lease.ttl_ms, lease.env, lease.inputs) = (self.config.lease_ttl.as_millis() as u64, env, inputs);

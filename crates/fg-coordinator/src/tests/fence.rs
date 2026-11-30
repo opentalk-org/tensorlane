@@ -65,6 +65,7 @@ async fn silent_node_is_fenced_with_its_frontier_and_relet() {
     let q = Rpc::Sql {
         query: "SELECT CAST(leases[1]['generation'] AS BIGINT) FROM fg.nodes WHERE id = 'n1'".into(),
         params: String::new(),
+        ir: None,
     };
     let rows = c.control(q, vec![]).await.unwrap().rows;
     use arrow_array::cast::AsArray;

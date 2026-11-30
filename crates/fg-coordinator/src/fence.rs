@@ -163,6 +163,7 @@ impl Shared {
         for (_, t, v) in &mut lease.heads {
             *v = self.catalog.head(*t).await?;
         }
+        lease.lance = facts::lance(&self.catalog, &lease.heads).await?;
         let block = self.blocks.block(lease.table).await?;
         lease.blocks = block..block + 1;
         if let Work::Graph(ir) = &lease.work {

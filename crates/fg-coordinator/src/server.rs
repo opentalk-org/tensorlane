@@ -206,8 +206,16 @@ async fn hello(s: &Arc<Shared>, node: u64, stream: Stream) {
                 }
             }
             Msg::Beat(beat) => {
-                if let Some(n) = s.fleet.lock().unwrap().nodes.get_mut(&node) {
-                    (n.seen, n.load, n.silent) = (std::time::Instant::now(), beat.load, false);
+                let idle = match s.fleet.lock().unwrap().nodes.get_mut(&node) {
+                    Some(n) => {
+                        (n.seen, n.load, n.silent) = (std::time::Instant::now(), beat.load, false);
+                        n.leases.is_empty() && !n.draining
+                    }
+                    None => false,
+                };
+                // An idle node takes work from the largest lease.
+                if idle {
+                    s.spread().await;
                 }
             }
             _ => return stream.fail("the node stream carries Hello and Beat").await,

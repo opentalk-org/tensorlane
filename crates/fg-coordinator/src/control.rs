@@ -61,8 +61,8 @@ pub fn params(json: &str) -> Result<Params> {
 /// The SQL and parameters of a client query (`Rpc::Sql`, `Rpc::Get`); `None` for other requests.
 pub(crate) fn query_of(rpc: &Rpc) -> Option<Result<(String, Params)>> {
     match rpc {
-        Rpc::Sql { query, params: p } => Some(params(p).map(|p| (query.clone(), p))),
-        Rpc::Get { table, column } => {
+        Rpc::Sql { query, params: p, .. } => Some(params(p).map(|p| (query.clone(), p))),
+        Rpc::Get { table, column, .. } => {
             Some(Ok((format!("SELECT {} FROM {} ORDER BY _pos", quote(column), quote(table)), Params::None)))
         }
         _ => None,

@@ -113,7 +113,8 @@ async fn warm_rerun_makes_no_lease_and_no_store_request() {
         }
         got
     };
-    let got = ask(1, Rpc::Sql { query: "SELECT x FROM t WHERE x > $1".into(), params: "[1]".into() }).await;
+    let query = "SELECT x FROM t WHERE x > $1".into();
+    let got = ask(1, Rpc::Sql { query, params: "[1]".into(), ir: None }).await;
     assert!(
         matches!(&got[..], [Msg::Reply(Reply::Done), Msg::Batch(b), Msg::Mark(Mark::End)] if b.num_rows() == 1)
     );

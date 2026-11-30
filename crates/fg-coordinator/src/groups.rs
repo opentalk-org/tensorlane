@@ -93,6 +93,16 @@ impl Shared {
     pub(crate) fn stolen(self: &Arc<Self>, s: Stolen) -> BoxFuture<'static, ()> {
         let this = self.clone();
         Box::pin(async move {
+            let g = s.generation;
+            this.take_stolen(s).await;
+            // Only now, with `gave` placed, may an idle node ask this gen again.
+            this.fleet.lock().unwrap().stealing.remove(&g);
+        })
+    }
+
+    async fn take_stolen(self: &Arc<Self>, s: Stolen) {
+        let this = self;
+        {
             let old = {
                 let mut fleet = this.fleet.lock().unwrap();
                 let held = fleet.leases.get_mut(&s.generation).filter(|_| !nothing(&s.gave));
@@ -108,16 +118,18 @@ impl Shared {
                 Ok(lease) => this.grant_group(vec![lease]).await,
                 Err(e) => this.fail(old.job, format!("steal from gen {}: {e}", s.generation.0)).await,
             }
-        })
+        }
     }
 
     /// A node with no lease joined: it takes half of the largest fragment-partitioned lease.
     pub(crate) async fn spread(&self) {
         let take = {
-            let fleet = self.fleet.lock().unwrap();
+            let mut fleet = self.fleet.lock().unwrap();
             let size = |h: &&Held| h.lease.region.fragments.as_ref().map_or(0, Vec::len);
-            let largest = fleet.leases.values().max_by_key(size);
-            largest.and_then(|h| Some((h.lease.generation, half(&h.lease.region)?)))
+            let free = fleet.leases.values().filter(|h| !fleet.stealing.contains(&h.lease.generation));
+            let largest = free.max_by_key(size);
+            let take = largest.and_then(|h| Some((h.lease.generation, half(&h.lease.region)?)));
+            take.inspect(|(g, _)| _ = fleet.stealing.insert(*g))
         };
         if let Some((g, take)) = take {
             self.steal(g, take).await;

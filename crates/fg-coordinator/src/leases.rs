@@ -54,6 +54,8 @@ pub(crate) struct Fleet {
     pub(crate) waiting: VecDeque<Vec<Lease>>,
     /// The gens of each rank group with a placed lease.
     pub(crate) groups: Vec<Vec<GenId>>,
+    /// Gens asked to `Steal` that have not answered: never asked twice.
+    pub(crate) stealing: BTreeSet<GenId>,
     publish: HashMap<StreamId, Arc<Stream>>,
     /// Lost gens waiting for a relet, with the latest round started when they were fenced.
     pub(crate) relets: Vec<(GenId, u64)>,

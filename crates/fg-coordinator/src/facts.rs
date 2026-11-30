@@ -149,6 +149,29 @@ pub fn columns_of(graph: &fg_logic::ir::GraphSpec, names: &[Name]) -> Option<Vec
     names.iter().map(column).collect()
 }
 
+/// The Lance version under each head (O-D1): a round that writes cells only moves the catalog
+/// version, not the Lance one, so a reader opens the dataset at this version, not at the head.
+pub async fn lance(
+    catalog: &Catalog,
+    heads: &[(String, TableId, Option<u64>)],
+) -> Result<Vec<(TableId, u64)>> {
+    let mut out = vec![];
+    for (_, t, v) in heads {
+        let Some(v) = *v else { continue };
+        let lance = match catalog.head_row(*t).await? {
+            Some(h) if h.version == v => Some(h.lance),
+            _ => catalog
+                .versions_after(*t, v.saturating_sub(1))
+                .await?
+                .into_iter()
+                .find(|r| r.version == v)
+                .map(|r| r.lance),
+        };
+        out.extend(lance.map(|l| (*t, l)));
+    }
+    Ok(out)
+}
+
 /// The op keys of the computed columns a lease writes: cell runs are stored and found by op key.
 pub fn op_keys(graph: &fg_logic::ir::GraphSpec, names: &[Name]) -> Vec<Key> {
     let op = |n: &Name| match graph.nodes.get(n)? {
