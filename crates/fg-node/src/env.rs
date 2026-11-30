@@ -186,6 +186,17 @@ impl Envs {
     }
 }
 
+/// The bundle a lease's workers load and where it is stored; a bundle with no location fails.
+pub(crate) fn placed(env: &fg_model::wire::Env) -> Result<Option<(&str, [u8; 16])>> {
+    match (&env.bundle, env.bundle_at) {
+        (None, _) => Ok(None),
+        (Some(hash), Some(at)) => Ok(Some((hash, at))),
+        (Some(hash), None) => {
+            Err(Error::Invalid(format!("the lease names bundle {hash} but not where it is")))
+        }
+    }
+}
+
 /// A staging entry `.<name>.<pid>` of a process still running.
 fn staged(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy();

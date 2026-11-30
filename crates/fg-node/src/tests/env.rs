@@ -6,8 +6,7 @@ use fg_model::ids::FileId;
 async fn bundle_is_fetched_once_checked_and_held_against_gc() {
     let (s, dir) = (fg_testkit::TempStore::default(), tempfile::tempdir().unwrap());
     let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
-    let bytes = b"a canonical zstd tar".to_vec();
-    let hash = fg_store::blobs::hash(&bytes);
+    let (bytes, hash) = (b"a zstd tar".to_vec(), fg_store::blobs::hash(b"a zstd tar"));
     let mut pack = fg_store::blobs::PackWriter::new(FileId(3));
     pack.push(fg_store::blobs::key(&hash).unwrap(), bytes.clone().into());
     pack.finish(&store).await.unwrap();
@@ -20,9 +19,10 @@ async fn bundle_is_fetched_once_checked_and_held_against_gc() {
     );
     std::fs::remove_dir_all(s.dir.path()).unwrap(); // a second ask reads nothing
     assert_eq!(envs.bundle(&store, &hash, at).await.unwrap(), path);
-    let wrong = "0".repeat(64);
-    assert!(envs.bundle(&store, &wrong, at).await.is_err(), "the bytes must match the hash");
-    assert!(envs.bundle(&store, "../x", at).await.is_err());
+    let wrong = envs.bundle(&store, &"0".repeat(64), at).await.is_err(); // the bytes must match the hash
+    assert!(wrong && envs.bundle(&store, "../x", at).await.is_err());
+    let env = fg_model::wire::Env { bundle: Some(hash.clone()), ..Default::default() };
+    assert!(placed(&env).is_err_and(|e| e.to_string().contains("but not where it is")), "no bundle_at");
     let unpacked = dir.path().join(format!("bundles/{hash}"));
     std::fs::create_dir_all(&unpacked).unwrap(); // the worker's unpacked copy
     std::fs::create_dir_all(dir.path().join("bundles/.x.1")).unwrap(); // a staging dir of a live pid (1)
