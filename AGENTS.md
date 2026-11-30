@@ -4,21 +4,11 @@ Read [docs/design.md](docs/design.md), [docs/architecture.md](docs/architecture.
 
 ## Repository Layout
 
-The active v2 workspace is rooted at `next/Cargo.toml` (with shared dependency dylib crates at `crates/deps` and `crates/deps-dylib`):
+The runtime is being rewritten from scratch at the repository root, MVP by MVP ([docs/plan.md](docs/plan.md)). The old code is outside the repository and is not a reference. Only `docs/` defines behaviour:
 
-- `next/crates/core/` (`fg-core`) — ids, BLAKE3 keys, errors, config, memory budgets, `fg update`
-- `next/crates/protocol/` (`fg-protocol`) — FGP framing, pipes, shared-memory/Unix/TCP-TLS transport, WAN/loopback TCP liveness
-- `next/crates/graph/` (`fg-graph`) — graph specs, shapes, `RecipeConflict`, streaming resume rules
-- `next/crates/store/` (`fg-store`) — Lance tables, object store (`BlockCache`, multipart `StorePut`), catalog (Postgres/SQLite), auth, op caches, DataFusion SQL, system tables, size-tiered indexes, GC, partitions
-- `next/crates/coordinator/` (`fg-coordinator`) — `fg server`: planning, leases, commit sequencing, background compaction/indexing/GC, secrets
-- `next/crates/node/` (`fg-node`) — `fg node`: stage pipelines, `ExpandOp`, `Batch` dynamic batching, worker pool (`process`/`docker`/`k3s`), `NodePublisher`
-- `next/apps/fg/` — `fg` CLI binary (`fg-next`) dispatching `server`, `node`, `worker`, `sql`, `graph`, `wait`, `gc`, `token`, `store`, `share`, `secret`, `project`, `update`
-- `next/apps/py/` + `next/python/` — PyO3 extension `fieldgraph._native` and Python package (`__init__.pyi` mirrors `docs/api/fieldgraph.pyi`)
-- `next/tests/` — end-to-end acceptance tests (test mode `[tm]` and local cluster `[lc]`)
-- `skills/fieldgraph/` — agent skill (`SKILL.md` + `references/`; code blocks tested by `test_sql.py`)
-- `deploy/`, `examples/`, `benches/`, `docs/`
-
-Dependencies point strictly one way: `apps` -> `coordinator`, `node` -> `store` -> `graph` -> `protocol` -> `core`. `node` never depends on `coordinator` or vice versa.
+- `docs/api/fieldgraph.pyi`: the frozen API; `docs/contract/`: required behaviour; `docs/design.md`, `docs/architecture.md`, `docs/invariants.md`: requirements.
+- `docs/core-model.md`: target design, crate layout and line budgets. `docs/plan.md`: MVP order and rules.
+- `docs/reduction/`: inventories of the old code, redesign proposals and reviews (history, not requirements).
 
 ## Core Requirements
 
@@ -28,27 +18,18 @@ Dependencies point strictly one way: `apps` -> `coordinator`, `node` -> `store` 
 4. Ultrafast (Rust everywhere possible), resilient to failures, dynamic batching with OOM split/retry, end-to-end streaming, scaling to 10–100 machines and 50M–1B objects.
 5. Stable, minimal, general API (`docs/api/fieldgraph.pyi`): no predefined training schemas, no artificial primitives, SQL over Python helpers, client never materializes full tables (except `p.get` and `Future.result`).
 6. Automatic op keys from reached code and package versions; placement/batching options never invalidate cache.
-7. Runs as plain processes, Docker containers, or k3s pods sharing a uv cache.
+7. Workers are plain processes; Docker and k3s only package `fg node`. Processes share a uv cache.
 8. Markdown diagrams use box drawings, never Mermaid.
 
 ## Building and Testing
 
-```sh
-cd next
-cargo build
-cargo test -p fg-protocol -p fg-store -p fg-node -p fg-coordinator
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --check
-uv sync --project python                                   # builds fieldgraph._native (never run concurrently with cargo!)
-uv run --project python pytest -n 4 --dist worksteal tests # acceptance tests
-uv run --project python ruff check . && uv run --project python ruff format --check .
-```
+Commands are added here as the new workspace is created (MVP 1).
 
 - **Never use git worktrees.** Work in the single checkout on `main` or a `claude/` branch.
 - **Never run `cargo` and `uv sync`/maturin concurrently.**
-- **Do not set `CARGO_HOME` or `RUSTC_WRAPPER`.** Debug builds link third-party crates via `libfg_deps_dylib.so` with `mold`.
-- When running `[lc]` pytest tests on a host with `~/.fieldgraph/credentials`, override `HOME=/tmp/fg-test-home XDG_CACHE_HOME=~/.cache UV_CACHE_DIR=~/.cache/uv` so local clusters do not pick up production tokens.
-- Keep unit tests in `#[cfg(test)] mod tests` beside the code; acceptance tests go in `next/tests/`.
+- **Do not set `CARGO_HOME` or `RUSTC_WRAPPER`.**
+- **TDD with integration and unit tests**, always before the code: integration tests for the whole MVP first (`tests/` through the public API, `crates/*/tests/` across crates), then unit tests (`#[cfg(test)] mod tests` beside the module) before each module. See [docs/plan.md](docs/plan.md).
+- **Hard cap: 50,000 product lines** (tests excluded), max 400 lines per file. An overrun stops work for a simplification; the cap never rises.
 
 ## Coding Rules
 

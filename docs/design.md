@@ -1,60 +1,75 @@
 # Fieldgraph Design
 
-This document defines Fieldgraph's data model, execution semantics, cache contract, SQL surface, auth model, and CLI. Every public Python name and signature lives in [api/fieldgraph.pyi](api/fieldgraph.pyi).
+This document defines the required behavior, including requested changes that are not yet implemented. The [contract](contract/README.md) and [Python API stub](api/fieldgraph.pyi) describe the current API. Runtime structure is in [architecture.md](architecture.md); validation requirements are in [benchmarks.md](benchmarks.md).
 
 ## 1. Model
 
-Fieldgraph is a streaming dataflow and ML pipeline framework. Its runtime is Rust; Python appears only in the client API, op-key hashing, and workers that execute user functions.
+Fieldgraph is a streaming dataflow and ML pipeline framework with ordered, versioned Lance tables, Python and SQL operations, per-cell caching, and SQL over data and run history. The runtime is Rust; Python defines graphs, computes op identities, and executes user functions.
 
-- **Ordered, versioned tables** stored as Lance datasets in an object store (S3, R2, GCS, or local directory in test mode). Every row carries `_id`, `_pos`, `_job`, and optional `_parent`, `_call`, `_cursor`, `_source`.
-- **Ops** are ordinary Python functions, generators, async functions, or classes decorated with `@fg.op`. Shapes come from the Python signature:
-  - **1→1** (`def f(x) -> Y`): adds a computed column `t["y"] = op(t.x)`.
-  - **1→N** (`def f(x) -> Iterator[Y]`): expands each parent row into child rows of a new table `p.table("kids", op(t.x))`.
-  - **N→M / N→1** (`def f(rows: fg.Stream[...]) -> Iterator[Y] | Y`): consumes a streaming table (training, evaluation, aggregation) and yields outputs (metrics, checkpoints, predictions) as it runs.
-  - **Source** (`def f() -> Iterator[Y]`): produces rows with no input table.
-  - **Actors** (`@fg.op(actor=True)`): long-lived stateful instances reachable bidirectionally via `p.actor(...)` and `Future.result()`.
-- **Views** (`p.view(name, sql, store=False|True)`) express filters, joins, projections, and aggregations in DataFusion SQL.
-- **Multi-writer tables** (`p.table("recordings", writer)`) normalize multiple sources into one canonical schema, tracked by `_source`.
-- **Grouping** (`@fg.graph`) composes nodes into reusable input → output subgraphs.
+Users work with ordinary functions, dataclasses, and `pathlib.Path`. Storage and deployment do not require new user-facing data types. `_id` identifies a row; `_pos` orders it. `_job`, `_parent`, `_call`, `_cursor`, and `_source` record attribution and lineage where applicable.
 
-## 2. Execution & Run Rule
+| Shape | Meaning |
+| --- | --- |
+| 1→1 | Compute a column for each input row. |
+| 1→N | Yield children for each parent row. |
+| N→1 / N→M | Consume streams and return a value or yield rows. |
+| Source | Yield rows without an input table. |
+| Actor | Keep class state across recorded method calls. |
 
-- **Run only what is listed:** `p.run(t.y, model)` computes only the listed targets and their uncomputed prerequisites. Adding rows to an upstream table does not invalidate unrelated targets unless listed.
-- **Streaming end to end:** Every stage runs as a bounded pipeline (`read → probe → batch → worker → commit`). Stored outputs commit incrementally; unstored edges (`store=False` views or unnamed ops) stream through bounded in-memory queues.
-- **Dynamic batching:** `fg.Batch` groups rows by cost budget (`max_items`, `max_cost`), splits on OOM, and retries failed rows without discarding succeeded siblings.
-- **Failures & retries:** Raising an exception retries the failed row (capped backoff) and records it in `fg.errors` without caching it. A job finishes `succeeded` (0 failed rows), `partial` (some rows failed, rest committed), or `failed` (every row of an op failed or fatal error).
-- **Continuous jobs & loops:** `p.run(..., follow=True)` follows live upstream edits and feedback loops (`train_A(A, B)` ↔ `train_B(A, B)`).
-- **Resume:** Streaming calls checkpoint read cursors and resume from the last valid yield on restart, rewinding automatically if an upstream edit invalidated prior reads.
+Views express SQL transformations. Multi-writer tables share a schema and retain writer lineage. Graphs compose nodes without mutating their input tables. Reference binding follows the same rules for direct arguments, nested containers, and `**kwargs`, subject to shape validation. The remaining read and result consistency rules are in [api-consistency.md](api-consistency.md).
 
-## 3. Caching & Op Keys
+## 2. Execution and recovery
 
-- **Automatic op keys:** The client hashes the op's reached Python AST/bytecode, resolved constant arguments, and locked package versions (`uv.lock` / installed packages). Placement, batch size, concurrency, and unrelated code never enter an op key.
-- **Per-cell cache (`cache:<op>`):** Stores keyed outputs alongside `__fg_key`, `__fg_index`, `_id`, and `_job`, indexed by size-tiered `__fg_key_idx` B-tree segments.
-- **Fragment coverage:** Completed fragments are recorded in the catalog `coverage` table so unchanged reruns skip covered fragments with zero row reads.
-- **Control:** `keep=[op]` retains previous cells across code changes; `refresh=[op]` recomputes; `job.pin()` protects a job's versions from GC; `fg gc` reclaims unpinned expired versions, dead cache entries, and unreferenced blobs.
-- **Blobs:** Large binary/file outputs are content-addressed (BLAKE3), packed into `blobs.lance` / `.pack` objects via concurrent 16 MiB multipart uploads, and cached on disk within `FG_DISK_CACHE`.
+`p.run` executes selected targets, required unnamed dependencies, graph groups, and feedback components. Unlisted stored producers are read as committed; they do not catch up automatically. Input versions and complete job history are retained.
 
-## 4. SQL & System Tables
+Every execution edge is bounded. A 1→N generator emits chunks while its parent call runs, with backpressure and durable chunk progress. Expanding a 40 GB archive must not buffer all children or lose all completed chunks on interruption. Child identity, ordering, completion, retry, and invalid output tails follow the [streaming requirements](contract/streaming.md#expansion-requirements).
 
-Every table and system table is queryable via `p.sql(...)` and `fg sql` (DataFusion), including time travel (`FOR VERSION AS OF <version | job | tag>`) and external Iceberg/Delta/Parquet snapshots.
+`keep=`, sliced `refresh=`, and async `concurrency=` apply consistently to per-input-row operations, including 1→N. Batches split on OOM and retain successful siblings. Failures remain failures, not cached error values. Jobs publish incrementally; cancellation does not undo committed output or external side effects.
 
-System tables:
-- `fg.tables`, `fg.ops`, `fg.recipes`, `fg.views`, `fg.jobs`, `fg.calls`, `fg.errors`, `fg.logs`, `fg.edges`, `fg.workers`, `fg.nodes`, `fg.projects`, `fg.versions`.
+Failure, cancellation, job end, or a `no lease` response stops affected queued and in-flight work promptly. The coordinator broadcasts cancellation to nodes and workers; obsolete work cannot continue filling upload queues. The node owns per-call temporary directories and removes them after cancellation or worker death, independently of Python cleanup.
 
-## 5. Placement, Workers & Deployment
+Before assigning leases, submission preflight checks that required secrets decrypt, required worker environments have healthy capacity or a clear warning, and each node's working directory exists and remains valid for the job. Secret failures must be reported before worker launch, with a target below one second.
 
-- Workers are defined in code (`p.worker(name, env=..., cpu=..., gpu=..., memory=...)`) and run in `process`, `docker`, or `k3s` mode sharing a uv cache.
-- Nodes advertise resources and labels; the coordinator places stages and leases fragment/row partitions across nodes with generation fencing and automatic rebalance on node loss.
-- **Secrets:** `fg.secret("NAME")` values are stored sealed (`fg secret set`), resolved only on workers, and never hashed into op keys.
+## 3. Identity and cache reuse
 
-## 6. Auth & Multi-Tenant Clusters
+Op keys combine reached code, relevant constants and initialization values, data actually read, and the resolved worker environment's lockfile. The submitter's unrelated installed packages must not change keys. Explicitly using the client environment as the worker environment still makes that resolved environment relevant.
 
-- Tokens (`fg token create`) scope access to an organization (`org.project.table`).
-- Cross-organization table reads require explicit sharing (`fg share P.T --to <org>`).
-- Per-table or per-project stores (`fg store set`) allow data to live in a client's bucket while running through one coordinator.
+Placement, profiles, worker count for independent per-row work, batching, concurrency, and storage location do not change results or keys. A streaming rank count can change computation semantics and is distinct from placement.
 
-## 7. CLI (`fg`)
+For 1→N, `keep=[op]` reuses all cached children of completed unchanged parents and runs new code for new parents. `refresh={op: slice}` selects parents and replaces their child outputs, including removal of obsolete children. Partial parents are not complete cache hits. See [cache requirements](contract/cache.md#per-parent-cache-requirements).
 
-`fg server`, `fg node`, `fg worker`, `fg sql`, `fg graph`, `fg wait`, `fg gc`, `fg token`, `fg store`, `fg share`, `fg secret`, `fg project`, `fg update`.
+Both SQL and `p.get(column)` must apply the same local recipe visibility. Blob decoding and result ordering can differ; freshness cannot. Retention protects pinned jobs and necessary versions while collecting expired versions, cache entries, and unreferenced blobs.
 
-Visualization and interactive monitoring use `metrics-viewer` (over SQL and the Fieldgraph client) and `fg graph`.
+## 4. Files and storage
+
+Blob values remain `pathlib.Path` compatible. Workers read requested byte ranges without downloading the whole file. Passing a file through unchanged preserves its content hash without downloading, hashing, or uploading again. Libraries requiring a real filename can materialize it once; optional read-only FUSE supports range reads through filenames and `mmap` where available. Unprivileged Docker and rented containers must work without FUSE.
+
+The [storage contract](contract/storage.md#file-access-requirements) defines file operations and compatibility. The [architecture](architecture.md#5-storage-layout-and-tables) defines range transport, block caching, and pack layout. Buffer thresholds, packs, fragments, and multipart parts remain different sizes.
+
+A store has one active coordinator, enforced by a renewable conditional-write lease. Catalog snapshots upload in the background and allow a fresh host to recover without manually copying SQLite or auth files. Lease renewal, snapshots, telemetry, and diagnostics stay off the commit path: no added sequential network request per commit and no ingest throughput regression. Recovery must cover the state needed to reopen the store, including access and job metadata, without publishing plaintext secret keys.
+
+## 5. Local and cloud execution
+
+Plain Python runs locally through `fg.project(...)`, with an embedded coordinator/node lifecycle. The intended connection selection accepts `FG_CLUSTER` when no explicit cluster is supplied; explicit settings win. The current Python factory still uses its explicit `cluster` argument, as recorded in [definitions](contract/definitions.md).
+
+Nodes run as processes, Docker containers, or k3s pods sharing a uv cache. A join token carries the server address, authentication, CA SPKI pin, and optional encrypted secret-key bootstrap. SSH-managed nodes install missing dependencies, keep tunnels alive and reconnect, write bulk data directly to object storage, and drain before removal. They hold no authoritative catalog state.
+
+Nodes must run without writable user cgroups. When cgroup limits are readable, sizing uses fractional CPU quota and the tightest ancestor memory limits, including cgroup v1 and v2. Without enforcement privileges, process-tree monitoring still enforces worker memory; a kill is reported as `OutOfMemory` and follows the same split/retry path.
+
+`profile="io" | "cpu" | "gpu"` is an approved placement hint for ops. Explicit `p.worker(...)` assignments always win. Nodes size implicit workers from their own available CPU, GPU, and memory after other placements; profile changes never enter op keys. Exact sizing rules are in [workers](contract/workers.md#resource-sizing-requirements). Requested per-run resource overrides and pool/count spellings require coordinated API implementation; they are not current callable signatures.
+
+RSS above 80% of the memory budget, temporary-disk usage above 80%, or excessive blob-ingest queue depth limits new concurrency. Live scaling adds capacity or drains excess workers without killing calls already running. Idle workers stay attached to a job only on nodes where that job places them.
+
+## 6. Observation and control
+
+Users diagnose a stalled job from normal commands rather than inspecting `/proc`, SQLite, or temporary files. Coordinator/node metrics feed SQL and CLI views without blocking commits. Progress shows total known upstream rows from the start, separately from prefetched rows; unknown live totals are not fabricated. Successful, cached, pending, and failed work remain distinct.
+
+Status includes rolling 5- and 15-minute throughput, measured ETA, error groups, worker activity, upload queue depth and wait times, commit rate and latency, last-commit age, effective CPU and throttling, memory, disk, cache, and network traffic. An active table without a commit for 60 seconds emits `STALL DETECTED`. The live display refreshes every two seconds; read commands support `--json`.
+
+The [CLI reference](contract/cli.md) separates available commands from the required control surface: status/top, cancellation, selective retry, nodes/leases, diagnostics, cache cleanup, cluster management, and worker scaling. `Project.cancel(job)` is the requested Python counterpart to `fg cancel`; `Job.cancel()` remains the existing entry point. Monitoring does not introduce predefined training schemas.
+
+## 7. Access and delivery
+
+Tokens scope access to organizations. Cross-organization reads require explicit sharing. Per-project and per-table stores can belong to users while computation shares a coordinator. Join/bootstrap and catalog recovery preserve these boundaries.
+
+Delivery order is correctness and observation first: stop dead work, clean temporary data, and expose useful metrics. Next come partial blob reads, then coordinator leases/catalog recovery, then cloud setup, resource profiles, live scaling, selective retry, and cache cleanup. Each feature needs regression and integration coverage. Reusable, optional load benchmarks compare equivalent plain scripts and report hardware-based targets; they are not mandatory on every test run.

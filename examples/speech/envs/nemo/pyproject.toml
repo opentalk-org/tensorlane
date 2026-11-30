@@ -1,9 +1,0 @@
-# Worker env for Parakeet and the NeMo ASR model (asr_3): NeMo pins its own torch stack.
-[project]
-name = "speech-env-nemo"
-version = "0"
-requires-python = ">=3.11,<3.13"
-dependencies = ["torch>=2.5", "numpy", "soundfile", "huggingface_hub", "nemo_toolkit[asr]"]
-
-[tool.uv]
-package = false

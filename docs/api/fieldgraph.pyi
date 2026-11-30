@@ -1,218 +1,220 @@
-"""Fieldgraph end-user API, frozen surface (see docs/design.md).
+"""Fieldgraph Python API.
 
-Model (docs/design.md section 1):
-1. One kind of data: an ordered, versioned table. A column is a projection of a table, a
-   single value is a 1-row table.
-2. One kind of node: a function (Python or SQL) from input tables to an output table.
-3. Versions are data: every committed state of a table is addressable in SQL
-   (FOR VERSION AS OF '<job or call>').
-4. One run rule: p.run runs the listed nodes; they read unlisted steps as stored, at the
-   version committed when the job starts, and listed nodes and listed editable tables
-   live. Nothing upstream runs unasked; a step whose code changed since it computed its
-   rows fails the run. Editable tables are read at their latest version. A feedback loop
-   runs as one node.
-5. Results depend only on what was read, never on how it ran. Options that only affect
-   speed or placement (batch, by, concurrency, store, workers, fusion) never change results;
-   `count` on a streaming op without `by` is a group size (like a DDP world size) and part
-   of its key. Reads of live inputs are recorded (_cursor).
+Signatures describe the current implementation. Required additions (including profile,
+Project.cancel, and resource overrides) are specified in docs/design.md and must land
+with matching runtime support; they are not accepted parameters in this stub.
 
-Stability rule: names and meanings below never change. Evolution is additive only: new
-keyword-only options, new methods, new columns in system tables. Every option is
-keyword-only, and unknown keywords are errors, so additions never break existing code.
-"""
-from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence, TypeVar
+Tables are ordered and versioned. Columns and Values are lazy references.
+Calling an Op builds a graph; Project.run submits selected work. Unlisted stored
+producers are read at their selected committed versions, not run automatically.
+Unstored dependencies, graph groups, and feedback loops expand target selection.
 
-import pyarrow
+Results are cached by the op definition and data read. Placement and batching do
+not invalidate per-cell results. Streaming count without by is a rank-group size
+and affects identity. Jobs commit incrementally; failure/cancellation is not rollback.
+
+See docs/contract/README.md for behavior, examples, and limitations. Signatures
+below describe the public surface; public API changes require owner approval."""
+
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from typing import Any, TypeVar
+
 import pandas
+import pyarrow
 
 T = TypeVar("T")
 
-
 # ── module level ────────────────────────────────────────────────────────────────
 
-def project(name: str, *, store: str | None = None, cluster: str | None = None) -> "Project":
-    """Open or create a project.
+def project(name: str, *, store: str | None = None, cluster: str | None = None) -> Project:
+    """Open or create a project; name must be nonempty and contain no '/'.
 
-    name: the project, within the organization of the cluster token (an owner token names
-    "org.project"; a cluster without tokens and test mode use the organization "local").
-    store: object store/dir for tables and blobs (None = ~/.fieldgraph/<name>).
-    cluster: coordinator address "fg://host:port" (None = start a local one on this machine;
-    with a local `store`, everything runs in-process: test mode, same semantics).
-    Credentials for a shared cluster come from FG_TOKEN or ~/.fieldgraph/credentials.
-    """
+    Without cluster, run locally in this process; store defaults to ~/.fieldgraph/<name>.
+    With cluster, connect to that coordinator; a supplied store selects project storage.
+    Opening creates a local cache and can contact storage/the cluster. Cluster credentials
+    use FG_TOKEN or ~/.fieldgraph/credentials; CA selection is FG_CA, credentials' ca,
+    then ~/.fieldgraph/ca.pem. Names are organization-scoped; an owner can use org.project."""
 
+def op(
+    fn: Callable,
+    *,
+    name: str | None = None,  # stable readable name; default fn.__qualname__; unique per project
+    init: Mapping[str, Any]
+    | None = None,  # class only: __init__ kwargs, once per worker process; may hold Values
+    batch: Batch | None = None,  # 1→1 ops only: receive lists, return a list of equal length
+    by: str | None = None,  # stream ops: all rows with equal values of this column go to the same process
+    key: str
+    | None = "id",  # field of yielded records used as _id; missing field or None = parent _id + index
+    stream: Sequence[str] = (),  # parameter names to treat as streams (for unannotated functions)
+    concurrency: int = 1,  # async def only: calls in flight per worker process
+    retries: int = 3,  # attempts per row/call before it is recorded as an error
+    timeout: float | None = None,  # seconds per row/batch/call attempt
+    resume: str
+    | None = None,  # generator: annotated parameter replaced by its last yielded value of that type
+) -> Op:
+    """Wrap a callable without running it; use fg.op(fn, options...) or bare @fg.op.
 
-def op(fn: Callable, *,
-       name: str | None = None,          # stable readable name; default fn.__qualname__; unique per project
-       init: Mapping[str, Any] | None = None,   # class only: __init__ kwargs, once per worker process; may hold Values
-       batch: "Batch | None" = None,     # 1→1 ops only: receive lists, return a list of equal length
-       by: str | None = None,            # stream ops: all rows with equal values of this column go to the same process
-       key: str | None = "id",           # field of yielded records used as _id; missing field or None = parent _id + index
-       stream: Sequence[str] = (),       # parameter names to treat as streams (for unannotated functions)
-       concurrency: int = 1,             # async def only: calls in flight per worker process
-       retries: int = 3,                 # attempts per row/call before it is recorded as an error
-       timeout: float | None = None,     # seconds per row/batch/call attempt
-       resume: str | None = None,        # generator: annotated parameter replaced by its last yielded value of that type
-       ) -> "Op":
-    """Wrap a function, async function, generator or class. Its signature decides its shape:
+    Shape depends on the callable and arguments bound when the returned Op is called:
+    row inputs: normal return -> Column, yield -> Table;
+    stream inputs only: normal return -> Value, yield -> Table;
+    row plus stream inputs: Column/Table, with a stream pass per row outside feedback;
+    constants/Values only: normal return -> Value, yield -> source Table.
+    Iterable/iterator annotations and stream= mark streams. Each iter() starts a new pass.
+    A generator's eligible Table.result refers to its return value, separate from yields.
 
-    def f(x: A) -> B                          1→1   calling it gives a Column
-    def f(x: A) -> Iterator[B]  (yield)       1→N   calling it gives a Table (rows get _parent)
-    def f(xs: Iterable[A]) -> Iterator[B]     N→M   calling it gives a Table
-    def f(xs: Iterable[A]) -> B               N→1   calling it gives a Value
-    def f(x: A, xs: Iterable[C]) -> B         1→1   a Column; the stream is read in full per row
-    def f(x: A, xs: Iterable[C]) -> Iterator[B]  1→N  a Table; the stream is read in full per row
-    (inside a feedback loop, streams are read live instead of in full)
-    Any function that yields is a generator; if it also returns, .result is the return value.
-    Each iter() over a stream parameter is a new pass from the start.
-    Classes: same rules applied to __call__; an instance's close(), if any, runs before its
-    worker process exits (5 min after its project's last job on the node). Errors: batch with yield or stream params;
-    by without a stream param; resume naming an unannotated param; duplicate names.
-    The op's version is automatic: the code it reaches plus the versions of the packages
-    that code imports (from the env's uv.lock). Formatting, comments and code no op
-    reaches never change it; code reached only dynamically (getattr, eval) gives a warning.
-    """
-
+    init is class-only. batch forbids yield/stream parameters; by needs a stream.
+    concurrency > 1 requires async; retries is total attempts including the first (>= 1).
+    timeout must be positive. resume names an annotated generator parameter, or a class
+    constructor parameter for actor state. Nondefault key requires a generator.
+    Wrapping/binding validates options and hashes reached code and relevant packages.
+    Dynamic dependencies can produce warnings. Class cleanup runs on orderly teardown;
+    abrupt process death cannot guarantee close(). See docs/contract/definitions.md."""
 
 def graph(fn: Callable) -> Callable:
-    """Decorator: a function wiring ops becomes one named node, e.g. a pipeline stage.
+    """Wrap a Python wiring function as a graph group.
 
-    Refs in, refs out (a Column, Table, Value, or a dict/tuple of them). It may create and
-    name its own tables and columns, but never adds columns to tables passed in; the caller
-    names results. Running one of its outputs runs the steps inside that it reads, stored
-    or not, and no others. Served by one worker = fused: same results and storage, steps
-    hand data over in memory.
-    """
-
+    Calling the wrapper runs the wiring function immediately and returns its result.
+    Selecting an output includes its dependencies within the group. Newly added computed
+    column names on passed-in tables are removed and rejected; replacement of an existing
+    column and arbitrary Python side effects are not prevented. Co-located graph steps
+    can pass data in memory. See docs/contract/definitions.md."""
 
 class Batch:
-    def __init__(self, *, max_items: int = 32, max_cost: float | None = None,
-                 cost: str | Callable[..., float] | None = None,   # column name or fn(**row)
-                 max_wait_ms: int = 50) -> None: ...
-
+    def __init__(
+        self,
+        *,
+        max_items: int = 32,
+        max_cost: float | None = None,
+        cost: str | Callable[..., float] | None = None,  # column name or fn(**row)
+        max_wait_ms: int = 50,
+    ) -> None:
+        """Configure per-row batching. max_items is a positive int; max_cost is positive
+        and requires cost when supplied. cost is a column name or callable; max_wait_ms >= 0.
+        OOM or wholly failed batches can split; successful siblings are retained.
+        Batch composition does not enter cell keys."""
 
 def secret(name: str) -> Any:
-    """Argument placeholder resolved on the worker (env var or `fg secret set`).
-
-    Never stored, logged or hashed; only its name enters cache keys and history.
-    """
-
+    """Create a placeholder for a nonempty secret name; resolve its value on workers.
+    Only the name enters cache identity/history. Rotation alone does not invalidate
+    cached outputs. User functions can still expose a resolved value by returning/logging it."""
 
 # ── project ─────────────────────────────────────────────────────────────────────
 
 class Project:
     name: str
 
-    def table(self, name: str, source: "Iterable[Mapping | Any] | Table | Column | None" = None, *,
-              store: bool | str | None = None,
-              index: Sequence[str] = (), doc: str | None = None,
-              disk_cache: bool | None = None) -> "Table":
-        """Name a table. source = literal rows (an editable table; _id from their `id`),
-        None (an empty editable table filled by append; a table or view the project already
-        has under that name, as it is defined), or a writer of its rows: an op's output
-        Table, a table or view, or a Column (the rows of its table with it as `value`).
-        Each call with a writer adds it; the table holds the rows of every writer. A writer
-        is named by the table it reads (an op's first table or column argument; an op
-        reading no table: the op's name); one of the same name replaces it, and writers
-        other scripts added stay. A writer's rows have _id "<writer>:<id>" and
-        _source = writer; a copied row's _parent is the _id it copies; columns match by name, a missing one is NULL, and types that do
-        not unify fail, naming both writers. Rows are in the order writers were first
-        added, each writer's rows in its own order. p.run(t) runs every writer the script
-        defines and every column (docs/design.md 3.3).
-        A table declared with None can later be given a writer under the same name; nodes
-        that read it before then form a feedback loop (docs/design.md 3.10).
-        An op's outputs are stored, cached and versioned exactly when one is named (a table,
-        a column of a stored table, a t.of(T)), or the op has resume=, is a DDP group or an
-        actor; an unnamed output runs inside whoever reads it (docs/design.md 4).
-        store: a URI keeps the table, its blobs, and the outputs and cache of the op it names
-        in that store root instead of the project's (False is an error: a named table is
-        stored). Placement only: moving a table keeps its results and cache (docs/design.md 8).
-        disk_cache: True: machines keep its data files and the blobs it names on local disk
-        for later reads; other downloads pass through (docs/design.md 7). Placement only.
-        A definition (rows, a writer) sets it, False when None; p.table(name)
-        keeps the setting given before unless one is given.
-        index: columns that get a BTREE for exact lookups (`WHERE col = x`); every other
-        number, string, boolean or timestamp column has a zone map. Speed only: changing it
-        builds or drops indexes and never changes a key or a result (docs/design.md 8).
-        doc: what the table holds, shown in fg.tables (an op's output defaults to the op's
-        docstring). In no key; None keeps the doc given before."""
+    def table(
+        self,
+        name: str,
+        source: Iterable[Mapping | Any] | Table | Column | None = None,
+        *,
+        store: bool | str | None = None,
+        index: Sequence[str] = (),
+        doc: str | None = None,
+        disk_cache: bool | None = None,
+    ) -> Table:
+        """Name editable rows, reopen a table, or define a writer; return a Table.
 
-    def view(self, name: str, sql: str, *, params: Mapping[str, Any] | None = None,
-             store: bool | str = True, index: Sequence[str] = (),
-             doc: str | None = None, disk_cache: bool = False) -> "Table":
-        """A SQL node: any SQL (DataFusion dialect) over other tables, including
-        `t FOR VERSION AS OF '<job or call>'`. Must select a unique _id; `*` means _id plus
-        user columns. Stored and versioned like any node. Filters, projections, UNION ALL,
-        joins on _id/_parent and joins against a fixed version stream; GROUP BY, DISTINCT,
-        windows, ORDER BY, joins of two live inputs and a live input on the inner side of
-        an outer join (except a listed editable table, read once complete) compute when
-        inputs are complete.
-        :name placeholders are bound from params (values enter the cache key).
-        System tables (fg.jobs, fg.errors, ...) are ordinary inputs. External Iceberg/Delta/
-        Parquet tables are readable with a snapshot: `FOR VERSION AS OF <snapshot>`.
-        `project.table` reads a table of another project of the organization, and
-        `org.project.table` one another organization shares (fg share), read-only.
-        index: as for p.table; a view with index= stores its rows. store: as for p.table, or
-        False: computed for its readers, never kept, with its columns. doc, disk_cache: as
-        for p.table (disk_cache needs stored rows)."""
+        Literal rows are collected in Python, encoded, and synchronized immediately. Each
+        needs a non-null id; _id is its string form. Identical literals preserve the version.
+        None declares an editable table or reopens existing output/view data. Table/Column
+        sources add a writer definition; a Value is rejected. Columns write as value.
+        Writer names derive from the first table/column input or source op name. The same
+        writer name replaces that writer; other writers remain. Writer rows have qualified
+        ids and _source. Incompatible schemas and direct self-copy chains fail.
+        A name-only declaration can later acquire writers; literal rows declared in this
+        script cannot simply be replaced with a writer definition. Computation waits for run.
 
-    def worker(self, name: str, *, ops: Sequence["Op | Callable | str"], env: str | None = None,
-               cpu: float = 1, gpu: float = 0, memory: str = "4GB", count: int = 1,
-               hosts: str | Sequence[str] = "*") -> None:
-        """Define a kind of worker process. ops: Op objects, graphs or op names (for ops
-        created inside a graph). Ops on no worker run on the implicit CPU 'default' worker.
-        count: processes; for a streaming op without `by`, one call with `count` ranks (DDP).
-        A @graph listed here runs fused in each process.
-        env: a directory with pyproject.toml + uv.lock, relative to the client project (a uv
-        environment of third-party packages; project code ships in the job bundle), a
-        "docker://<image>@sha256:..." image, or None (the client project's lockfile). The
-        same env runs as a process, a Docker container or a k3s pod, chosen per machine
-        (`fg node --runtime`), with the same keys."""
+        Names are nonempty, contain no '.', and do not start with '_'. store is None, True,
+        or a nonempty URI/path; False is rejected. Cluster per-table local paths are absolute.
+        disk_cache is bool or None; reopening preserves the setting unless supplied.
+        index is a sequence of distinct nonempty column names, not a string; an empty index
+        argument does not clear a previous in-memory index list. doc is None or nonblank text.
+        Store/index/cache placement does not change result identity. See docs/contract/storage.md."""
 
-    def run(self, *targets: "Column | Table | Value", follow: bool = False,
-            refresh: Sequence["Op"] | Mapping["Op", "Table"] = (), keep: Sequence["Op"] = (),
-            limit: int | None = None, name: str | None = None) -> "Job":
-        """Run the nodes that produced the targets. Nothing else runs. A Table is the whole
-        dataset: the node producing its rows and every current column. A Column is its op.
+    def view(
+        self,
+        name: str,
+        sql: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        store: bool | str = True,
+        index: Sequence[str] = (),
+        doc: str | None = None,
+        disk_cache: bool = False,
+    ) -> Table:
+        """Define a SQL node and return its lazy Table. Must select unique _id values.
 
-        Listed nodes stream into each other. Everything they read from unlisted nodes is
-        read as stored, at the version committed when the job starts (recorded in
-        fg.jobs.inputs): nothing upstream runs unasked. Editable tables are read at their
-        latest version; a listed one, or any in a continuous job, live (rows written during
-        the job flow in). Unstored nodes run inside whoever reads them. Within each node,
-        only rows/calls whose cache key is missing compute; streaming calls continue, rewind
-        or start new (docs/design.md 3.5).
-        A listed column this script did not define, or such a column of a listed table, runs
-        its current recipe as the job that defined it stored it (its op and arguments); it
-        fails if that op's code changed since.
-        follow: a continuous job: listed nodes keep consuming new rows, on the cluster,
-        across client exit and restarts, until job.cancel(); never-ending sources make
-        schedules and sensors. refresh: ignore cache for these
-        ops; {op: slice}: only on the slice's rows (a p.view of _ids, evaluated when the job
-        starts), with the cells that read them, other rows hit (a streaming, N→1 or 1→N op
-        refreshes whole); the replaced cache entries go, so another table holding them
-        misses when it runs; with keep=[op], its other rows keep their cells. keep: these ops' code changed without changing results (e.g. made faster): their
-        rows computed by the code they last ran with stay cached, in this and later runs,
-        until their code changes again (fg.ops.keeps); a DDP group op cannot be kept. limit: at most N rows from each root the run reads (listed sources, editable
-        tables; dev runs); a run without limit never reads its sample (docs/design.md 3.9).
-        Feedback loops: listing any node runs the whole loop; it ends when its returning
-        calls have returned (docs/design.md 3.10).
-        Planning errors: a step upstream whose definition here differs from the one that
-        computed its stored rows, that holds a limit= sample, or a stored column of a table
-        with rows that no job computed, naming each step, an upper
-        bound of the rows to redo and the run that fixes it (FOR VERSION AS OF reads and
-        steps reading no table are exempt); a listed editable table read only by unlisted
-        nodes; a node waiting for complete input downstream of a followed node; a listed
-        node reading a listed table both directly and via an unlisted per-row node."""
+        store=True defers computation to a run. store=False registers the view immediately
+        and computes for its readers; index and disk_cache=True are rejected with store=False.
+        A store URI selects its storage root. Stored now()/current_timestamp queries are
+        rejected. params binds :name values after JSON conversion; values affect identity.
+        Filters/projections and supported joins stream; complete-input operations depend on
+        the selected live/fixed input plan. Stored external reads require a snapshot.
+        SQL reads are read-only; cross-project/organization names require access/sharing.
+        See docs/contract/sql.md for time travel, live queries, and errors."""
 
-    def diagram(self, *targets: "Column | Table | Value") -> dict:
-        """The nodes p.run(*targets) would run, as `fg graph` prints them, without running
-        anything: no job, no worker, no model loads. A dict: `boxes` (a table or view box
-        per table, an op box per call; the tables already committed show their first rows),
-        `edges` and `groups` (one per @fg.graph call). The metrics viewer draws them."""
+    def worker(
+        self,
+        name: str,
+        *,
+        ops: Sequence[Op | Callable | str],
+        env: str | None = None,
+        cpu: float = 1,
+        gpu: float = 0,
+        memory: str = "4GB",
+        count: int = 1,
+        hosts: str | Sequence[str] = "*",
+    ) -> None:
+        """Save a worker definition without starting processes. The same name replaces it.
 
-    def job(self, id: str) -> "Job":
-        """Attach to an existing job."""
+        ops accepts Ops, graph wrappers, or op-name strings. Unassigned ops use default workers.
+        count >= 1, cpu >= 0, gpu >= 0; hosts is a pattern or sequence of patterns. A narrower
+        op/graph listing wins; equally narrow assignments with different envs are rejected.
+        env is an environment directory, docker://<image>@sha256:<64 lowercase hex>, or None
+        for the client environment. Project functions ship separately from dependencies.
+        For a stream without by, count is one rank group's size and affects identity.
+        Process/docker/k3s mode is selected on the node. See docs/contract/workers.md."""
+
+    def run(
+        self,
+        *targets: Column | Table | Value,
+        follow: bool = False,
+        refresh: Sequence[Op] | Mapping[Op, Table] = (),
+        keep: Sequence[Op] = (),
+        limit: int | None = None,
+        name: str | None = None,
+    ) -> Job:
+        """Submit selected targets and return a Job after obtaining its id.
+
+        At least one target is required. A column selects its op; a table selects its row
+        production and current computed columns; a Value selects its call. Unstored inputs,
+        graph groups, typed-yield projections, and feedback loops expand selection as needed.
+        Unlisted stored producers do not execute. Fixed input versions are recorded in
+        fg.jobs.inputs. Listed inputs stream; editable inputs are live when listed, followed,
+        or handled as limited roots. Stored column recipes can reopen from saved definitions.
+
+        follow keeps consuming live inputs until cancellation/failure. refresh contains Ops
+        that this job runs; mapping form requires views selecting string _ids. keep applies
+        to every op shape (per-row, expansion, stream, by=, rank group, actor) with an earlier
+        different stored key for the same output. Sequence refresh and keep cannot name the same op; sliced refresh
+        has separate handling. Kept key mappings persist for the corresponding new definition.
+        limit is a positive int capping root reads, not every output count. Full runs reject
+        stored samples as complete inputs. name labels the job.
+
+        Planning rejects incompatible recipes, stale producing definitions, missing computed
+        inputs, unread listed editable tables, incompatible writers, and completion waits
+        under unsuitable live/loop inputs. New rows alone do not run unlisted producers.
+        Outputs commit incrementally; cancellation/failure can leave committed results.
+        See docs/contract/execution.md and docs/contract/cache.md."""
+
+    def diagram(self, *targets: Column | Table | Value) -> dict:
+        """Draw selected targets with two preview rows, without submitting a job or starting
+        model workers. Requires targets; can read metadata/previews and fail graph validation.
+        Returns graph boxes, edges, groups, and preview data as a dict."""
+
+    def job(self, id: str) -> Job:
+        """Check the job id and attach to it without submitting new work."""
 
     def drop(self, name: str) -> None:
         """Remove a table or view from the definitions: it leaves fg.tables, its recipes and
@@ -227,10 +229,11 @@ class Project:
         comes from it.
         name "cache:<op>": the op's cache entries go; its next readers compute again."""
 
-    def rename(self, old: str, new: str) -> "Table":
-        """Rename a table or view in storage and catalog, returning the renamed Table.
-        Fails while any job runs, while a current view or table reads `old`, or if `new`
-        already exists."""
+    def rename(self, old: str, new: str) -> Table:
+        """Rename a table/view and return a reopened handle under the new name.
+        Rejects active jobs/publication, missing source, occupied destination, invalid names,
+        and dependent views/source tables. Previously held Python references are not renamed.
+        Storage and catalog updates are not a whole-operation rollback transaction."""
 
     def gc(self, target: str | None = None) -> dict:
         """Remove old data now, as `fg gc` does. target None: retention now: versions and
@@ -242,141 +245,163 @@ class Project:
         jobs_forgotten, versions_removed, bytes_removed, cache_entries_removed,
         blobs_removed, copies_removed, workers_removed, columns_dropped."""
 
-    def sql(self, query: str, params: Sequence[Any] | Mapping[str, Any] | None = None) -> "Result":
-        """Read-only query over committed data, streamed back (time travel: FOR VERSION AS OF).
-        Names tables as p.view does. Never starts computation; missing values are NULL;
-        blobs come back as hashes."""
+    def sql(self, query: str, params: Sequence[Any] | Mapping[str, Any] | None = None) -> Result:
+        """Return a read-only query Result over committed data; never starts op computation.
 
-    def get(self, ref: "Value | Column | str") -> Any:
-        """Explicitly bring a value to the client (e.g. a final checkpoint). Blobs inside
-        are downloaded into the local cache and returned as Paths. A str is a blob hash."""
+        Parameter validation/conversion and local recipe capture happen now. Query execution
+        starts when the Result is consumed. Each consumption starts a new query, so it can
+        observe newer data. Sequences bind positional parameters; mappings bind named ones.
+        Non-JSON parameter values are converted to strings. Missing/incompatible computed
+        cells can read as NULL; unknown tables/columns can fail. Blobs are hashes.
+        Use ORDER BY _pos for table order. See docs/contract/sql.md."""
 
-    def actor(self, name: str, op: "Op", *, idle: str | None = "10m") -> "Actor":
-        """A long-lived instance of a class op, driven by method calls from the client
-        (docs/design.md 3.11). Starts nothing: the first call starts it. Calls run in order;
-        every call and its reply are rows of the table `name` (the call log), so a rerun
-        script gets logged replies back without running them, and a diverging call rewinds.
-        With the op's worker at count=k it is one DDP group: every call runs on all k ranks,
-        rank 0 replies. idle: stop after this long without a call ("90s", "10m", "2h"),
-        freeing its processes; None never stops on idle. Placement only, in no key.
-        Errors here: an op that is not a class; batch, by, stream or
-        concurrency > 1 on it; a public generator method; a public `stop`, `__enter__` or
-        `__exit__` on the class; a malformed idle; a name already used by a table that is
-        not an actor's call log."""
+    def get(self, ref: Value | Column | str) -> Any:
+        """Materialize a committed Value, entire stored Column, or blob hash on the client.
 
+        Value reads do not run their producer; an uncomputed result raises LookupError.
+        Column reads return decoded values in _pos order and require a stored named column;
+        they do not apply the local recipe overlay used by sql(). A string is a blob hash,
+        returned as pathlib.Path. Nested blobs are downloaded and decoded as local paths."""
+
+    def actor(self, name: str, op: Op, *, idle: str | None = "10m") -> Actor:
+        """Create a lazy handle to a class instance that keeps state across method calls.
+
+        Validates metadata but starts execution on the first call. Calls run in order and
+        are recorded with replies in the named log table. Matching histories reuse replies;
+        divergence rewinds. Replay can execute functions again, including external side effects.
+        count=k runs each call on all ranks; rank zero replies. idle accepts nonnegative
+        seconds/minutes/hours strings such as '90s', '10m', '2h'; None disables idle stopping.
+        Rejects non-class ops, batch/by/explicit stream/concurrency > 1, public generator
+        methods, class stop/__enter__/__exit__, and conflicting table names/local handles.
+        See docs/contract/actors.md."""
 
 # ── refs ────────────────────────────────────────────────────────────────────────
 
 class Column:
-    """A typed column of some table. Attribute access selects struct fields."""
-    def __getattr__(self, field: str) -> "Column": ...
-
+    """A lazy typed column reference. Attribute access projects struct fields; it does
+    not validate stored columns or read values. Truth testing raises TypeError."""
+    def __getattr__(self, field: str) -> Column: ...
 
 class Table:
-    """An ordered, versioned table. Every row has _id and a position (_pos)."""
+    """A lazy ordered-table reference. _pos is a list of positions. Truth testing returns
+    True regardless of row count; use SQL to inspect data. Attributes select columns."""
+
     name: str | None
 
     def __getattr__(self, column: str) -> Column: ...
     def __getitem__(self, column: str) -> Column: ...
     def __setitem__(self, column: str, value: Column) -> None:
-        """Name a computed column (a persistent recipe on this table)."""
+        """Name a direct row-op Column on this same table; field projections and reserved
+        underscore names are rejected. One expression cannot be named twice. Changes the local
+        definition without computing it; persisted recipes are recorded through execution."""
     def __delitem__(self, column: str) -> None:
         """Remove a computed column's recipe (cached values stay until GC), or drop an input column on an editable table."""
     def rename(self, old: str, new: str) -> None:
         """Rename a column in place (metadata-only; cached values stay valid)."""
-    def of(self, type_: type) -> "Table":
+    def of(self, type_: type) -> Table:
         """Yields of exactly this type; its fields (dict: keys) become columns."""
 
     # Editable tables only (p.table with literal rows or None):
-    def append(self, rows: Iterable[Mapping | Any]) -> None: ...
-    def update(self, row_id: str, **values: Any) -> None: ...
-    def delete(self, row_id: str) -> None: ...
+    def append(self, rows: Iterable[Mapping | Any]) -> None:
+        """Collect and encode the iterable, then append immediately. Empty input is a no-op.
+        Only named editable tables accept edits; records require non-null id values."""
+    def update(self, row_id: str, **values: Any) -> None:
+        """Update one editable row immediately; at least one value is required.
+        A missing row fails without creating a version."""
+    def delete(self, row_id: str) -> None:
+        """Delete one editable row immediately. A missing row fails without a version change."""
 
     @property
-    def result(self) -> "Value":
-        """Return value of the one generator call that produced this table (an error for
-        tables made by many calls). If that call is in the same job, consumers wait for it;
-        otherwise its committed value is read."""
-
+    def result(self) -> Value:
+        """Lazy return value of one source/stream generator call. Rejects expansion, multiple
+        writers, and by-partitioned calls. Consumers in the same job wait for the return;
+        otherwise they read its committed value."""
 
 class Value:
-    """A single lazy value: a 1-row table (N→1 output, a call result)."""
-    def __getattr__(self, field: str) -> "Value": ...
-
+    """A lazy call-result reference. Attribute access projects fields; truth testing
+    raises TypeError. Use p.get to materialize the committed value."""
+    def __getattr__(self, field: str) -> Value: ...
 
 class Op:
     name: str
-    def __call__(self, *args: Any, **kwargs: Any) -> "Column | Table | Value": ...
-
+    def __call__(self, *args: Any, **kwargs: Any) -> Column | Table | Value:
+        """Bind arguments and defaults and return a lazy Column, Table, or Value.
+        Row inputs must belong to one table object; streams take Table/Column refs.
+        *args parameters are unsupported; **kwargs takes plain values. Nested list/tuple/dict
+        arguments may contain Columns, but not Tables or Values. No user function runs here."""
 
 # ── jobs and results ────────────────────────────────────────────────────────────
 
 class Job:
     id: str
-    status: str            # "queued" | "running" | "succeeded" | "partial" | "failed" | "cancelled"
-                           # partial: some rows failed (fg.errors); failed: also when every row
-                           # of an op failed
-
-    def wait(self, timeout: float | None = None) -> "Job":
-        """Return once the job ended (or after `timeout` seconds). A job that ended with
-        failed rows prints, per op, its rows computed, cached and failed to stderr."""
-    def cancel(self) -> None: ...
-    def progress(self) -> "Result":
-        """Per op: rows done, cached, pending, failed; throughput; workers."""
-    def logs(self, *, op: "Op | str | None" = None, follow: bool = False) -> Iterator[str]:
-        """Worker stdout/stderr lines, optionally for one op."""
+    status: str  # "queued" | "running" | "succeeded" | "partial" | "failed" | "cancelled"
+    # partial: some rows failed (fg.errors); failed: also when every row
+    # of an op failed
+    def wait(self, timeout: float | None = None) -> Job:
+        """Wait until terminal state or timeout and return this same Job. Timeout does not
+        raise TimeoutError or cancel the job. Inspect status. Failed/partial row summaries
+        print to stderr once per handle; user row exceptions are recorded in fg.errors."""
+    def cancel(self) -> None:
+        """Request cancellation. Does not roll back committed output; use wait for completion."""
+    def progress(self) -> Result:
+        """Capture current per-op counters as a Result: op, rows_in, done, cached, pending,
+        failed, throughput, workers. pending=max(0, rows_in-done-cached-failed); throughput is
+        done divided by elapsed job seconds, not an instantaneous rate."""
+    def logs(self, *, op: Op | str | None = None, follow: bool = False) -> Iterator[str]:
+        """Yield stdout/stderr lines in timestamp order, optionally for one op.
+        follow polls until terminal state. Later arrivals at the last-seen timestamp can be
+        missed because the cursor advances by timestamp."""
     def pin(self) -> None:
         """Keep this job's outputs and history regardless of retention."""
 
-
 class Actor:
     """Handle of p.actor. Any public method of the class is called through it."""
-    def __getattr__(self, method: str) -> Callable[..., "Future"]:
-        """t.method(*args, **kwargs) sends the call and returns its Future at once; it
-        blocks only while the handle's bounded queue of unanswered calls is full."""
+    def __getattr__(self, method: str) -> Callable[..., Future]:
+        """Return a callable for a public class method. Calling it binds/encodes arguments,
+        opens the actor if needed, and returns Future. Upload/connection work can block;
+        64 unanswered calls and a retained-argument budget also impose backpressure."""
     def stop(self) -> None:
         """Stop the actor after the calls already sent and free its processes; a later
         call restarts it from its last `resume=` value (any user type), replaying the
         logged calls after it."""
-    def __enter__(self) -> "Actor": ...
+    def __enter__(self) -> Actor: ...
     def __exit__(self, *exc: Any) -> None:
         """Calls stop()."""
-
 
 class Future:
     """The reply of one actor call."""
     def result(self, timeout: float | None = None) -> Any:
-        """Wait for the reply and return it (files as Paths, like p.get). Re-raises the
-        method's exception; raises TimeoutError after `timeout` seconds, leaving the call
-        running."""
-
+        """Wait for a reply and return decoded values with blobs as local Paths.
+        Cache successful results on this Future. Re-raise the remote exception when possible,
+        otherwise RuntimeError with its details. TimeoutError leaves the call running."""
 
 class Result:
-    """Streamed query result. Iterating yields pyarrow.RecordBatch."""
+    """A reader-backed result. Iteration yields pyarrow.RecordBatch.
+    SQL results open a new query on each consumption; progress results retain a snapshot.
+    Conversion helpers materialize all rows in client memory."""
     def __iter__(self) -> Iterator[pyarrow.RecordBatch]: ...
-    def to_arrow(self) -> pyarrow.Table: ...
-    def to_pandas(self) -> pandas.DataFrame: ...
-    def to_pylist(self) -> list[dict]: ...
-
+    def to_arrow(self) -> pyarrow.Table:
+        """Materialize all rows as a pyarrow.Table."""
+    def to_pandas(self) -> pandas.DataFrame:
+        """Materialize all rows and convert to pandas.DataFrame."""
+    def to_pylist(self) -> list[dict]:
+        """Materialize all rows as a list of dictionaries."""
 
 class RecipeConflict(Exception):
     """Two running jobs define different recipes for one column."""
 
-
 class VersionGone(Exception):
     """The version a query or view names was removed by retention and `fg gc`."""
 
-
 class PermissionDenied(Exception):
     """The token does not give access to that organization, project, job, table or blob."""
-
 
 # ── system tables (SQL), columns frozen; new columns may be added ───────────────
 #
 # fg.jobs      id, name, status, submitted, started, finished, git_commit, git_dirty_hash,
 #              bundle (blob hash of the job's packed project source; p.get(bundle) reads it),
 #              client_host, targets, pinned,
-#              inputs (list of {node, table/value, version} read from unlisted nodes)
+#              inputs (list of {node, table, version, value} read from unlisted nodes)
 # fg.calls     id, job, op, op_key, call_key, partition, worker, attempt, started, finished,
 #              status, rows_in, rows_out, rows_cached, cursor, gpu_seconds,
 #              wait_s, blob_s, worker_s, transfer_s, bytes_in, bytes_out (a per-row batch:
@@ -385,7 +410,7 @@ class PermissionDenied(Exception):
 #              args (map<utf8, utf8> of the call site's arguments: args['lr'])
 # fg.ops       name, op_key, code_hash, packages, reaches ("name=hash" per qualified name
 #              followed), init, args, defined_in_job, doc (from the docstring), current
-#              (the latest version of its name, and it still writes what it wrote),
+#              (latest by name, with a current recipe or no recipe ownership),
 #              keeps (the op_key whose cached rows this version uses: p.run(keep=))
 # fg.errors    job, op, call, _id, attempts, error_type, message, traceback, time (one row
 #              per failed row or call, after its last attempt)
@@ -396,11 +421,11 @@ class PermissionDenied(Exception):
 # fg.recipes   table_name, column, op_key, job, defined, current (the column's latest recipe,
 #              not removed by del)
 # fg.versions  table_name, version, job (that committed it; NULL for an edit outside a
-#              job), committed, rows (rows the commit wrote): every version of each table,
+#              job), committed, rows (rows attributed to the version): job/edit/restore user-table versions,
 #              read one with FOR VERSION AS OF '<job>'; _id is "table@version"
-# fg.tables    name, kind ("editable" | "op" | "view"), doc, op (whose yields are its rows),
-#              columns (list of {name, type, op, doc}), rows, bytes, defined_in_job (NULL for
-#              an editable table no job named yet), defined, project, org, shared
+# fg.tables    name, kind ("editable" | "op" | "view"), doc, op (first recorded writer name when available),
+#              columns (list of {name, type, op, doc}), rows, bytes, defined_in_job (job of the latest current recipe,
+#              NULL when unavailable), defined, project, org, shared
 #              (organizations it is shared with; "public": every one): each named table and
 #              view of the current definitions
 # fg.edges     job, upstream (the table, view or value read; NULL for a box nothing flows into),
@@ -417,62 +442,47 @@ class PermissionDenied(Exception):
 #              last connected); _id is "org.name"
 # fg.nodes     id, host (as in fg.workers.host), labels, cpu, gpu, memory (the machine's),
 #              budget (fg node --memory), started, alive,
-#              leases (list of {org, project, job, generation, lo, hi}: a job's home, lo/hi NULL,
-#              or a partition lease over partitions lo..hi), version (the fieldgraph it runs)
+#              leases (list of {org, project, job, generation, sets: [{set, lo, hi}]}), version (the fieldgraph it runs)
 #              fg.projects and fg.nodes show the projects of the caller's organization and the
 #              nodes serving it; every project and node for a cluster without tokens, test
 #              mode, or an owner token
-# Every table has: _id, _pos (order), _job (job that committed the row; NULL for rows that
+# Data tables have: _id, _pos (list<int64> order), _job (job that committed the row; NULL for rows that
 #   p.table, append, update and delete write outside a job).
 # Op-output tables also have: _parent (1→N), _call (producing call), _cursor (input read positions).
 # Tables with sources also have: _source (the name of the source a row comes from).
-# Stored tables are Lance datasets readable without fieldgraph (docs/design.md 8, reading contract).
+# Stored tables are Lance datasets readable without fieldgraph.
+# System tables expose _id and _pos but do not uniformly have _job; see
+# docs/contract/system-tables.md for types, nullability, and nested fields.
 #
 # ── CLI ─────────────────────────────────────────────────────────────────────────
 #
-# fg server [--store URL]                 coordinator
-# fg node --connect fg://host:port [--runtime process|docker|k3s]
-#                                         node runtime (one per machine; starts defined workers)
-# fg worker start --connect fg://host:port NAME
-#                                         start one worker process by hand
-# fg worker stop NAME                     stop worker NAME's processes on every node now
-# fg secret set NAME                      store a secret for fg.secret(NAME)
-# fg secret rm NAME                       remove it; calls that name it fail as if never set
-# fg project rm P                         remove project P: its tables, caches, blobs, secrets
-#                                         and system table rows; fails while a job of it runs
-#                                         (node disk caches age out on their own)
-# fg sql "SELECT ..."                     query from a shell
-# fg gc [TARGET]                          apply retention now; TARGET (a table or view,
-#                                         cache:<op>, or a job, dropped first) with no window:
-#                                         every version of it but the latest and those of
-#                                         pinned or running jobs goes now
-# fg graph [--store DIR | --cluster URL] [--project P] [JOB] [--rows N]
-#                                         the project's graph as JSON (what the metrics
-#                                         viewer draws), each op's latest run (null: never
-#                                         ran); with JOB, what that job ran, its status,
-#                                         error and per-op counters
-# fg wait JOB [--timeout S]               wait until JOB ends; print its status as JSON;
-#                                         exit 0 succeeded, 1 failed or cancelled, 2 running,
-#                                         3 partial
-# fg ui [--store DIR | --cluster URL] [--project P] [--port N]
-#                                         the same graph as a page on 127.0.0.1, with live
-#                                         counters, estimated rows/s and cache hits per op
-# fg token create (--org O | --node [--org O] --hosts H [--policy F] | --owner)
-#                                         credentials (shared clusters): a client of every
-#                                         project of O; a node for O, or for every organization;
-#                                         --owner: a client of every organization that sees the
-#                                         whole cluster
-# fg token revoke ID                      the token (fgt_ID_…) and its node certificates stop
-#                                         working for new connections
-# fg node --policy FILE                   ops and envs this host accepts
-# fg node --memory SIZE|PERCENT          the node's memory budget (buffers and workers)
-# fg node --check                        list this machine's missing system dependencies
-#                                         (C compiler, Python headers, open-file limit, nvrtc
-#                                         when it has GPUs); exit 1 when one is missing
-# fg store set ORG --role ARN             use a client-owned bucket as the organization's store
-# fg store unset ORG                      use the cluster's store again; the bucket keeps its data
-# fg share P.T --to ORG|public [--revoke] let organization ORG (public: every one) read table T
-#                                         of project P in SQL as <org>.P.T; --revoke takes it back
-# fg update VERSION|latest                the cluster runs fieldgraph VERSION (owner token): the
-#                                         coordinator installs it and restarts; each node does once
-#                                         it holds no work, and gets no new work until then
+# fg server [--store URL]
+# fg node [--connect ADDRESS] [--runtime process|docker|k3s] [--policy FILE]
+#         [--memory SIZE|PERCENT] [--check]
+# fg worker start NAME --connect ADDRESS
+# fg worker stop NAME                    refuses workers held by jobs
+# fg project rm PROJECT                  refuses queued/running jobs
+# fg secret set NAME                     reads value from stdin
+# fg secret rm NAME
+# fg sql QUERY                           FG_SQL_FORMAT=table|csv|json (default table)
+# fg gc [TARGET]                         retention or targeted collection
+# fg graph [JOB] [--store DIR | --cluster URL] [--project P] [--rows N]
+#                                        graph JSON; default preview rows = 2
+# fg wait JOB [--store DIR | --cluster URL] [--project P] [--timeout SECONDS]
+#                                        JSON job/status/error; exits 0 succeeded,
+#                                        1 failed/cancelled, 2 running, 3 partial
+# fg token create [--org O] [--node] [--owner] [--hosts H] [--policy FILE]
+#                                        client/node/owner grant combinations validated
+# fg token revoke ID
+# fg share TABLE --to ORG|public [--revoke]
+# fg store set TARGET [--org O] [--role ARN] [--endpoint URL] [--region R]
+#                     [--access-key K] [--secret-key-stdin] [--allow-http] [--default]
+#                                        TARGET: organization role or store URI prefix
+# fg store ls [--org O]                   JSON entries, without secret keys
+# fg store unset TARGET [--org O]         registration removed; bucket data stays
+# fg update VERSION|latest               owner-authorized cluster update
+#
+# Project/location defaults: FG_PROJECT, FG_CLUSTER, FG_STORE; credentials: FG_TOKEN,
+# FG_CA or local credentials. --store and --cluster conflict on graph/wait.
+# node --check exits 1 for missing dependencies. SQL output collects query batches.
+# See docs/contract/cli.md for command behavior.

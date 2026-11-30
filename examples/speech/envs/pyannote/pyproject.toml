@@ -1,9 +1,0 @@
-# Worker env for diarization.
-[project]
-name = "speech-env-pyannote"
-version = "0"
-requires-python = ">=3.11,<3.13"
-dependencies = ["torch>=2.5", "numpy", "soundfile", "huggingface_hub", "pyannote.audio>=4,<5"]
-
-[tool.uv]
-package = false
