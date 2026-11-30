@@ -197,6 +197,19 @@ pub(crate) async fn run(s: &Arc<Shared>) {
                 s.kick(crate::round::Trigger::Now);
             }
         }
+        // A pack GC retired since the writer used it: the writer writes those parts again.
+        Err(fg_model::Error::Transient(why)) => {
+            for (id, parts) in &kept {
+                let from = parts.iter().map(|p| p.part.seq).min().unwrap_or(1);
+                let later = s.intake.lock().unwrap().rewind(*id, from);
+                let Some(stream) = s.fleet.lock().unwrap().publish_stream(*id) else { continue };
+                for seq in parts.iter().map(|p| p.part.seq).chain(later) {
+                    let kind = fg_model::wire::ErrorKind::Transient;
+                    let refused = fg_model::wire::Refused { seq, kind, why: why.clone() };
+                    let _ = stream.send(fg_model::wire::Msg::Refused(refused)).await;
+                }
+            }
+        }
         // Store faults were retried below; what reaches here is permanent.
         Err(e) => {
             let failed: BTreeSet<JobId> = kept.iter().map(|(id, _)| jobs[id]).collect();
@@ -215,10 +228,11 @@ pub(crate) async fn commit_round(
     catalog: &fg_store::catalog::Catalog,
     blocks: &crate::blocks::Blocks,
     changes: &[Change],
+    packs: Vec<fg_model::fleet::Pack>,
 ) -> Result<u64> {
     let round = blocks.round().await?;
-    // `commit_with` and the round's `RoundRecord` once fg-store exports it (requested of S-data).
-    tables::commit(store, catalog, changes).await?;
+    let record = fg_store::catalog::RoundRecord { round, packs, ..Default::default() };
+    tables::commit_with(store, catalog, changes, record).await?;
     Ok(round)
 }
 
@@ -251,7 +265,19 @@ async fn commit_parts(
         return Ok(BTreeMap::new());
     }
     let _guards = s.locks.lock(tables.iter().copied()).await;
-    let round = commit_round(&s.store, &s.catalog, &s.blocks, &changes).await?;
+    // The blob packs the parts name (new or reused): the round pins them against GC.
+    let pack = |(t, f): (TableId, &fg_model::part::PackFile)| fg_model::fleet::Pack {
+        id: f.id,
+        table_id: Some(t),
+        size: f.size,
+        tail_start: f.tail.start,
+        tail_end: f.tail.end,
+        version: 0,
+    };
+    let packs = kept
+        .iter()
+        .flat_map(|(id, ps)| ps.iter().flat_map(move |p| p.part.packs.iter().map(move |f| (id.1, f))));
+    let round = commit_round(&s.store, &s.catalog, &s.blocks, &changes, packs.map(pack).collect()).await?;
     s.round.fetch_max(round, std::sync::atomic::Ordering::Relaxed);
     let mut heads = BTreeMap::new();
     for t in tables {

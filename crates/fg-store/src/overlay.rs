@@ -71,23 +71,26 @@ pub(crate) struct OverlayTable {
 }
 
 impl OverlayTable {
-    /// Table `t` at catalog version `version`, or at its head.
+    /// Table `t` at catalog version `version`, or at its head, with one query's `pending`
+    /// recipes (`keep::pending`).
     pub(crate) async fn open(
         store: &Store,
         catalog: &Catalog,
         t: TableId,
         version: Option<u64>,
+        pending: &[(String, Key)],
     ) -> Result<OverlayTable> {
+        let with = |current| crate::keep::pending(current, t, pending);
         let version = match version {
             Some(v) => Some(v),
             None => catalog.head(t).await?,
         };
         let Some(v) = version else {
-            return OverlayTable::new(store, t, None, vec![], catalog.recipes(t).await?).await;
+            return OverlayTable::new(store, t, None, vec![], with(catalog.recipes(t).await?)).await;
         };
         let ((lance, jobs), files, recipes) =
             futures::try_join!(lance_version(catalog, t, v), catalog.files(t, v), catalog.recipes(t))?;
-        Ok(OverlayTable { jobs, ..OverlayTable::new(store, t, Some(lance), files, recipes).await? })
+        Ok(OverlayTable { jobs, ..OverlayTable::new(store, t, Some(lance), files, with(recipes)).await? })
     }
 
     /// Table `t` at Lance version `lance` (`None` before its first commit) with its committed

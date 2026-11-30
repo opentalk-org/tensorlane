@@ -59,14 +59,46 @@ pub fn params(json: &str) -> Result<Params> {
 }
 
 /// The SQL and parameters of a client query (`Rpc::Sql`, `Rpc::Get`); `None` for other requests.
-pub(crate) fn query_of(rpc: &Rpc) -> Option<Result<(String, Params)>> {
+pub(crate) fn query_of(rpc: &Rpc) -> Option<Result<Query>> {
     match rpc {
-        Rpc::Sql { query, params: p, .. } => Some(params(p).map(|p| (query.clone(), p))),
-        Rpc::Get { table, column, .. } => {
-            Some(Ok((format!("SELECT {} FROM {} ORDER BY _pos", quote(column), quote(table)), Params::None)))
+        Rpc::Sql { query, params: p, ir } => {
+            Some(params(p).map(|p| Query { sql: query.clone(), p, ir: ir.clone() }))
+        }
+        Rpc::Get { table, column, ir } => {
+            let sql = format!("SELECT {} FROM {} ORDER BY _pos", quote(column), quote(table));
+            Some(Ok(Query { sql, p: Params::None, ir: ir.clone() }))
         }
         _ => None,
     }
+}
+
+/// A client query: its SQL, parameters, and the client handle's pending definitions (`ir`).
+pub(crate) struct Query {
+    pub(crate) sql: String,
+    pub(crate) p: Params,
+    pub(crate) ir: Option<Vec<u8>>,
+}
+
+/// The pending column definitions of `ir`, `(table, column, op key)`, on tables that exist: read
+/// as current recipes by one query only.
+async fn pending(
+    catalog: &fg_store::catalog::Catalog,
+    ir: Option<&[u8]>,
+) -> Result<Vec<(TableId, String, fg_model::ids::Key)>> {
+    let Some(ir) = ir else { return Ok(vec![]) };
+    let graph = fg_logic::ir::GraphSpec::decode(ir)?;
+    let mut out = vec![];
+    for (name, node) in &graph.nodes {
+        let (fg_logic::ir::Name::Column { table, column }, fg_logic::ir::Node::Column { op, .. }) =
+            (name, node)
+        else {
+            continue;
+        };
+        if let Some(t) = catalog.table_id(table).await? {
+            out.push((t, column.clone(), op.op_key));
+        }
+    }
+    Ok(out)
 }
 
 fn quote(n: &str) -> String {
@@ -129,8 +161,8 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             reply(Reply::Done)
         }
         rpc @ (Rpc::Sql { .. } | Rpc::Get { .. }) => {
-            let (q, p) = query_of(&rpc).expect("a query")?;
-            rows(s.serve_query(&q, &p).await?.try_collect().await?)
+            let q = query_of(&rpc).expect("a query")?;
+            rows(s.serve_query(&q).await?.try_collect().await?)
         }
         // K15: local mode has one project.
         Rpc::Open { project, .. } => {
@@ -238,16 +270,13 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
 impl Shared {
     /// A client query through the serve layer, authorized and scoped by the link's grant, as a
     /// stream. Links carry no token yet, so every link is the local owner.
-    pub(crate) async fn serve_query(
-        &self,
-        q: &str,
-        p: &Params,
-    ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+    pub(crate) async fn serve_query(&self, q: &Query) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         let grant =
             Grant { id: "local".into(), kind: TokenKind::Owner, org: None, hosts: vec![], policy: None };
         let org = fg_store::serve::org(&self.catalog).await?;
         let leases = self.fleet.lock().unwrap().node_leases(&org, "local");
-        fg_store::serve::serve_sql(&self.store, &self.catalog, &grant, q, p, &leases).await
+        let pending = pending(&self.catalog, q.ir.as_deref()).await?;
+        fg_store::serve::serve_sql(&self.store, &self.catalog, &grant, &q.sql, &q.p, &leases, &pending).await
     }
 
     pub(crate) async fn table(&self, name: &str) -> Result<TableId> {

@@ -12,7 +12,7 @@ use bytes::Bytes;
 use fg_model::Result;
 use fg_model::fleet::Project;
 use fg_model::formats::Span;
-use fg_model::ids::JobId;
+use fg_model::ids::{JobId, Key, TableId};
 use fg_model::record::Query;
 use fg_model::rpc::TokenKind;
 use futures::StreamExt;
@@ -54,14 +54,18 @@ pub struct LeaseSet {
 }
 
 /// What a SQL session sees: `org` scopes the fleet tables (`None`: no token or an owner token,
-/// which see everything); `leases` fill `fg.nodes.leases`.
+/// which see everything); `leases` fill `fg.nodes.leases`; `pending` are the client's pending
+/// column definitions, `(table, column, op key)`, read as current recipes by this query only.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Session {
     pub(crate) org: Option<String>,
     pub(crate) leases: Vec<NodeLease>,
+    pub(crate) pending: Vec<(TableId, String, Key)>,
 }
 
-/// Runs `q` for `grant`, streaming its batches; `leases` are the coordinator's live ones.
+/// Runs `q` for `grant`, streaming its batches; `leases` are the coordinator's live ones. A
+/// column of a `pending` recipe reads its stored cells of that op key and null elsewhere;
+/// nothing is written to the catalog.
 pub async fn serve_sql(
     store: &Store,
     cat: &Catalog,
@@ -69,10 +73,12 @@ pub async fn serve_sql(
     q: &str,
     p: &Params,
     leases: &[NodeLease],
+    pending: &[(TableId, String, Key)],
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
     authorize(grant, &Access::Sql { org: &org(cat).await?, shared: &[] })?;
     let org = grant.org.clone().filter(|_| grant.kind != TokenKind::Owner);
-    sql::stream_as(store, cat, &Session { org, leases: leases.to_vec() }, q, p).await
+    let session = Session { org, leases: leases.to_vec(), pending: pending.to_vec() };
+    sql::stream_as(store, cat, &session, q, p).await
 }
 
 /// Bytes `r` of the blob at `at` (its pack location, O-D3), for `grant` reading as `org`;

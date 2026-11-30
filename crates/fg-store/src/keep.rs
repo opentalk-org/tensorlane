@@ -1,8 +1,8 @@
 //! `keep=` key sets and recipe masks of the overlay. A `keep` is one catalog alias row: the new
 //! op key accepts the cells of the keys it keeps, so nothing is rewritten and recording it is O(1).
 
-use fg_model::ids::Key;
-use fg_model::record::Recipe;
+use fg_model::ids::{Key, TableId};
+use fg_model::record::{Args, Recipe, Time};
 use std::collections::BTreeMap;
 
 /// Per computed column (by name), the op keys whose cells the overlay shows: the current
@@ -14,6 +14,19 @@ pub fn mask(recipes: &[Recipe], keeps: &BTreeMap<Key, Vec<Key>>) -> Vec<(String,
         std::iter::once(r.op_key).chain(kept.copied()).collect()
     };
     live.map(|r| (r.column_name.clone(), keys(r))).collect()
+}
+
+/// `recipes` with one query's pending definitions: column `c` of each `(c, op key)` reads the
+/// cells of that key only, as if its recipe were current. Nothing is stored.
+pub fn pending(mut recipes: Vec<Recipe>, t: TableId, pending: &[(String, Key)]) -> Vec<Recipe> {
+    for (column, op_key) in pending {
+        recipes.retain(|r| &r.column_name != column);
+        let (job, defined, args, removed) = (None, Time(0), Args::default(), None);
+        let (table_id, column_name, recipe) = (t, column.clone(), *op_key);
+        recipes.push(Recipe { table_id, column_name, op_key: *op_key, job, defined, args, recipe, removed });
+    }
+    recipes.sort_by(|a, b| a.column_name.cmp(&b.column_name));
+    recipes
 }
 
 #[cfg(test)]

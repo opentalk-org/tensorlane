@@ -66,7 +66,12 @@ pub async fn commit_with(
     let tags = |c: &Change| Some((record.round, c.job, tables.clone().count()));
     let steps =
         try_join_all(round.iter().map(|c| step(store, catalog, c, retired(c.table), tags(c)))).await?;
-    let (advances, heads): (Vec<Advance>, Vec<Option<Arc<Manifest>>>) = steps.into_iter().unzip();
+    let (mut advances, mut heads, mut record) = (vec![], vec![], record);
+    for (advance, head, gone) in steps {
+        record.retired.extend(gone.into_iter().map(|f| (advance.table, f)));
+        advances.push(advance);
+        heads.push(head);
+    }
     catalog.commit(&RoundRecord { advances: [record.advances.clone(), advances].concat(), ..record }).await?;
     for (c, m) in round.iter().zip(heads) {
         m.into_iter().for_each(|m| store.committed(c.table, m));
@@ -218,7 +223,7 @@ async fn step(
     c: &Change,
     replaced: Vec<FileId>,
     tags: Tags,
-) -> Result<(Advance, Option<Arc<Manifest>>)> {
+) -> Result<(Advance, Option<Arc<Manifest>>, Vec<FileId>)> {
     let (head, recipes) = futures::try_join!(catalog.head_row(c.table), catalog.recipes(c.table))?;
     let base = Path::from(store.table_path(c.table));
     let fragments: Vec<&FileRef> = c.files.iter().filter(|f| f.kind == FileKind::Fragment).collect();
@@ -269,7 +274,11 @@ async fn step(
     let kind = if c.job.is_some() { VersionKind::Job } else { VersionKind::Edit };
     let (from, lance) = (head.map(|h| h.version), manifest.as_ref().map(|m| m.version));
     let advance = Advance { table: c.table, from, to, lance, kind, rows, job: c.job, files, coverage };
-    Ok((advance, manifest))
+    // A fragment whose every row is deleted leaves the Lance version, so it leaves the live files.
+    let kept = |id: &u64| manifest.as_ref().is_none_or(|m| m.fragments.iter().any(|f| f.id == *id));
+    let old_ids = old.iter().flat_map(|o| o.fragments.iter().map(|f| f.id));
+    let gone = old_ids.filter(|id| !kept(id)).map(FileId).filter(|id| !replaced.contains(id)).collect();
+    Ok((advance, manifest, gone))
 }
 
 /// The catalog row of written file `f` of `t`, committed at `version`.

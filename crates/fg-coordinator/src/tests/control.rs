@@ -122,6 +122,13 @@ async fn warm_rerun_makes_no_lease_and_no_store_request() {
     assert!(matches!(&got[..], [Msg::Failed(f)] if f.kind == ErrorKind::NotFound));
     let got = ask(3, Rpc::Status { job }).await;
     assert!(matches!(&got[..], [Msg::Reply(Reply::Status { state: JobState::Succeeded, error: None }), _]));
+    // A handle's pending definition is a column of its query only, null until it has cells.
+    g.column("t", "z", &fg_logic::ir::OpSpec::new("g", fg_model::ids::Key([9; 16]), "python", "m:g"), &["x"]);
+    let query = "SELECT count(*) AS n, count(z) AS z FROM t".into();
+    let got = ask(4, Rpc::Sql { query, params: "[]".into(), ir: Some(g.encode()) }).await;
+    let [Msg::Reply(Reply::Done), Msg::Batch(b), Msg::Mark(Mark::End)] = &got[..] else { panic!("{got:?}") };
+    let z = b.column_by_name("z").unwrap();
+    assert_eq!(z.as_any().downcast_ref::<arrow_array::Int64Array>().unwrap().value(0), 0, "{b:?}");
 }
 
 #[tokio::test]

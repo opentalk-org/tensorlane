@@ -93,8 +93,8 @@ pub enum Rpc {
                                                  // (M1 embed: the client side of fg-embed/fg-py does the same)
     Run { ir: Vec<u8> },                         // [have] → [chg] Run(Submit)
     Wait { job: JobId },                         // [have] → [chg] + timeout_ms: Option<u64>
-    Sql { query: String },                       // [have] → [chg] + params: String (JSON: null | array | object)
-    Get { table: String, column: String },       // [have] `_rt.get_column`
+    Sql { query: String, params: String /* JSON: null | array | object */, ir: Option<Vec<u8>> },
+    Get { table: String, column: String, ir: Option<Vec<u8>> }, // `ir`: the handle's pending definitions (as Submit.ir), planned as unstored recipes for this query only
     Open { project: String, store: Option<String> },                   // [add] M1 first request of a client link
     Declare { table: String, options: TableOptions },                  // [add] M1 p.table(name) / None
     DefineWriter { table: String, source: String, column: Option<String>, options: TableOptions }, // [add] M3
@@ -169,7 +169,7 @@ pub struct Lease {                                                   // [have] M
     inputs: Vec<LiveInput>, env: Env, ttl_ms: u64,                   // [add] M2
 }
 pub enum Work { Graph(Vec<u8> /* fg-logic LeaseIr bytes */), System(SystemOp) }   // System: M5
-pub struct Region { fragments: Option<Vec<FileId>>, bucket: Option<(u32, u32)>, rank: Option<(u32, u32)>,
+pub struct Region { fragments: Option<Vec<FileId>>, bucket: Option<(u32, u32)>, rank: Option<(u32, u32)>, peers: Vec<String> /* with rank: each rank's node data address, by rank; fresh at relet */,
                     session: Option<String>, only: Option<String> /* spill-run path for fg retry */ }
 pub struct LeaseOptions { follow: bool, limit: Option<u64>, keep: Vec<(Key, Vec<Key>)>, refresh: Vec<Key>,
                           slice: Vec<(Key, Vec<String>)>, sample: Option<String>,
@@ -324,7 +324,8 @@ pub enum Param {
 pub enum Store { Stored, Unstored }                             // [have]
 pub enum Target { Column { table: String, column: String }, Table(String), Value(String) } // [have]
 pub struct OpSpec { name: String, op_key: Key, lang: String, entry: String,  // [have]
-                    exec: Exec }                                // [add] M3
+                    exec: Exec,                                 // [add] M3
+                    init: BTreeMap<String, Param> }             // [add] M3 class op init args (omitted when empty); the node sends them as `Init`, `Call.instance` = cell_key(op_key, init constants)
 pub struct Exec { retries: u32, timeout_ms: Option<u64>, concurrency: u32, batch: Option<BatchSpec>,
                   profile: Option<String> }                      // never keyed
 pub struct BatchSpec { max_items: u32, max_cost: Option<f64>, cost: Option<String>, max_wait_ms: u32 }
@@ -458,7 +459,7 @@ pub fn view_reads(sql: &str, ctx: &SessionContext) -> Result<BTreeSet<String>>;
 // auth.rs, seal.rs, serve.rs (S-cat, M2)
 pub fn authorize(grant: &Grant, req: &Access) -> Result<()>;   // Grant{id, kind, org, hosts, policy}; Access: Connect{cert, host} | Sql{org, shared} | Job{org} | Blob{org, shared} | Actor{org} | Write{org, owner} | Run{org, op} | Admin
 pub fn seal(key: &[u8; 32], plain: &[u8]) -> Vec<u8>;  pub fn unseal(key: &[u8; 32], sealed: &[u8]) -> Result<Vec<u8>>;
-pub async fn serve_sql(store: &Store, cat: &Catalog, grant: &Grant, q: &str, p: &Params, leases: &[NodeLease]) -> Result<BoxStream<'static, Result<RecordBatch>>>; // scopes fg.projects/fg.nodes to a non-owner grant's org
+pub async fn serve_sql(store: &Store, cat: &Catalog, grant: &Grant, q: &str, p: &Params, leases: &[NodeLease], pending: &[(TableId, String, Key)]) -> Result<BoxStream<'static, Result<RecordBatch>>>; // scopes fg.projects/fg.nodes to a non-owner grant's org; pending (table, column, op key): unstored client definitions, current for this query only
 pub struct NodeLease { pub node: String, pub org: String, pub project: String, pub job: JobId, pub generation: u64, pub sets: Vec<LeaseSet> } // serve.rs: C's live leases, fill fg.nodes.leases, never stored
 pub struct LeaseSet { pub set: String, pub lo: u32, pub hi: u32 }
 pub async fn serve_blob(store: &Store, grant: &Grant, org: &str, at: Span, r: Range<u64>) -> Result<BoxStream<'static, Result<Bytes>>>; // at: the pack span (O-D3)
@@ -655,7 +656,7 @@ C0 also creates every listed new file as a stub, and declares it in its crate's 
 | 3 | **S-cat: catalog and serve** | fg-store `lib.rs catalog.rs sql.rs functions.rs system.rs` + new `classify.rs auth.rs seal.rs serve.rs snapshot.rs lease.rs`; `fg-store/tests/{postgres,ownership}.rs` | schema, Record → Catalog (both backends), SQL, system tables, auth, store lease, snapshots | 1–5 | auth.rs, seal.rs, serve.rs, classify.rs, snapshot.rs; py `test_auth`, `test_recovery` | 3,747 |
 | 4 | **C: coordinator** | all of `crates/fg-coordinator/src/**` + new `leases.rs fence.rs groups.rs facts.rs server.rs control.rs preflight.rs metrics.rs`; `fg-embed/tests/{fencing,maintenance}.rs` | Lease/Part/Notice, Catalog, logic → `Coordinator` API | 1–5 | leases.rs, fence.rs, groups.rs, metrics.rs, preflight.rs, control.rs; py `test_cluster`, `test_writers`, `test_cache_options`, `test_admin`, `test_control`, `test_use_cases` | 6,019 |
 | 5 | **N-cell: engine, Cell driver, feeds** | fg-node `engine.rs cell.rs publish.rs upload.rs` + new `feed.rs batcher.rs expand.rs stamp.rs`; `fg-embed/tests/oom.rs` | Lease, Part, edges, `Slots` → `Driver`, `Sink`, feeds | 1–3 | feed.rs, batcher.rs, expand.rs; py `test_expand`, `test_failures`, `test_batch`, `test_edits_during_runs` | 4,300 |
-| 6 | **N-chain: Range driver** | fg-node new `range.rs chain.rs bucket.rs group.rs actor.rs loops.rs`; `fg-embed/tests/{streams,loops}.rs` | `Driver`, links, worker messages → sources, streams, `by=`, ranks, actors, loops | 3–4 | range.rs, actor.rs; py `test_streams`, `test_by`, `test_ranks`, `test_actors`, `test_loops` | 3,500 |
+| 6 | **N-chain: Range driver** | fg-node new `range.rs chain.rs bucket.rs actor.rs loops.rs`; `fg-embed/tests/{streams,loops}.rs` | `Driver`, links, worker messages → sources, streams, `by=`, ranks, actors, loops | 3–4 | range.rs, actor.rs; py `test_streams`, `test_by`, `test_ranks`, `test_actors`, `test_loops` | 3,500 |
 | 7 | **N-view: views and joins** | fg-node new `view.rs zset.rs aggregate.rs join.rs`; `fg-embed/tests/{joins,follow}.rs` | `Driver`, `classify`, `take` → row-local/set views, Z-sets, spill joins | 3–4 | view.rs; py `test_views`, `test_follow` | 2,600 |
 | 8 | **N-host: node server and workers** | fg-node `lib.rs procs.rs` + new `host.rs env.rs serve.rs budget.rs tmpdir.rs gpu.rs control.rs` | wire node/blob/actor routing, launcher → `Node::serve`, `Slots`, budgets, CUDA IPC | 1–5 | budget.rs, tmpdir.rs, gpu.rs, procs.rs; py `test_workers`, `test_gpu` | 4,880 |
 | 9 | **A: transport and apps** | all of fg-link (+ new `carrier_tcp.rs`, `relay.rs`); fg-embed `src/**`; fg-py `src/**`; `crates/fg/src/**`; `fg-embed/tests/{commit,foreign_worker}.rs`; `fg-link/tests/**` | wire, all role APIs → `Embed`, `_native`, `fg` CLI from `rpc::TABLE` | 1–5 | carrier_tcp.rs, tcp.rs, cli.rs, fg-py errors.rs; py `test_cli` | 2,835 |
@@ -671,7 +672,7 @@ C0 also creates every listed new file as a stub, and declares it in its crate's 
 
 - Each figure is the sum of the file headers in docs/tests.md (15,071 in all), mapped by the rule above plus: store tests by product file; `test_auth`, `test_stores`, `test_gc` → S-cat; `test_blobs` → S-data; `test_cluster`, `test_failures`, `test_edits_during_runs`, `test_recovery`, `test_admin`, `fg-embed/tests/{fencing,maintenance}` → C; `test_expand`, `test_batch`, `test_cache_options`, `test_writers` → N-cell; streams, loops, `by`, ranks, actors → N-chain; views, follow, joins → N-view; `test_workers`, `test_gpu`, `test_control` and node host units → N-host; fg-link, fg-py, fg, `fg-embed/tests/{commit,foreign_worker,requests*}`, `test_cli`, `test_use_cases`, `test_requests` and `benches/speed/*` → A; `python/tests/*`, `test_graphs` → P.
 - C0 took 63 lines of the reserve at landing: fg-testkit +30 (request counts, requests.md parser), `keys.rs` +29 (derived-key goldens), `wire.rs` +2, `config.rs` +1, `refuse.rs` +1.
-- Reserve grants after landing (C0 steward): `refuse.rs` +14 (golden list of the MVP 2–5 `PlanError`s), `ir.rs` +11 (groups, expansion deps), `python/tests/conftest.py` +9 (`native` fixture), S-data +13 (gc, objstore, compact over its own cuts), S-cat +7 (serve, system, snapshot over its own cuts), `test_worker_streams.py` +12 (P R10, by the lead), `test_bundle.py` +16 (P R12, after 44 from P's own files), N-host +26 (fg-node `tests/serve.rs`), S-data +10 (`tables.rs`), fg-testkit +7 (S-data 14), ir +4 (P R11), `CellRun.recipe` literals +9, S-data 21 +71 (lance_files +22, gc +40, tables +8, objstore +1), n-view +30 (`fg-node` tests/view.rs).
+- Reserve grants after landing (C0 steward): `refuse.rs` +14 (golden list of the MVP 2–5 `PlanError`s), `ir.rs` +11 (groups, expansion deps), `python/tests/conftest.py` +9 (`native` fixture), S-data +13 (gc, objstore, compact over its own cuts), S-cat +7 (serve, system, snapshot over its own cuts), `test_worker_streams.py` +12 (P R10, by the lead), `test_bundle.py` +16 (P R12, after 44 from P's own files), N-host +26 (fg-node `tests/serve.rs`), S-data +10 (`tables.rs`), fg-testkit +7 (S-data 14), ir +4 (P R11), `CellRun.recipe` literals +9, S-data 21 +71 (lance_files +22, gc +40, tables +8, objstore +1), n-view +30 (`fg-node` tests/view.rs), `Rpc::Sql`/`Get` ir literals +2 (C tests), `test_bundle.py` +35 (P R14, 95; a duplicate stale entry dropped), N-chain R21 +33 (`range.rs`), ir +2 (`OpSpec.init`), over the 303 by 8.
 - The reserve is the only slack. C0 grants it through the change protocol (§7.3), and a package that overruns takes it from its own files first.
 - C0 adds every new third-party dependency now, so `Cargo.lock` changes once: `rustls`, `tokio-rustls`, `rcgen`, `socket2`, `sha2`, `chacha20poly1305`, `zstd`, `base64`, `clap`, `pyo3`, the `object_store` `aws` feature, and optional `fuser`.
 
@@ -687,7 +688,7 @@ Every mechanism of core-model §1.1 has one owner. The files are in §7.1.
 | S-cat | catalog on both backends, F1–F4 queries, round records (`catalog.rs`); DataFusion SQL, system provider (`sql.rs`, `functions.rs`, `system.rs`); view classifier (`classify.rs`); tokens, grants (`auth.rs`); sealed secrets (`seal.rs`); serve layer (`serve.rs`); store lease (`lease.rs`); snapshots, reconcile with HEAD checks (`snapshot.rs`) |
 | C | intake, `Ids` validation (`intake.rs`, `round.rs`); blocks (`blocks.rs`); edits (`edits.rs`); jobs, errors change (`jobs.rs`); leases, `LeaseState`, placement, liveness, relet, steal, followers (`leases.rs`); idempotent fences (`fence.rs`); rank groups (`groups.rs`); fact phases (`facts.rs`); server, notices, relay (`server.rs`); retry, scale, drain, doctor (`control.rs`); preflight (`preflight.rs`); metrics (`metrics.rs`) |
 | N-cell | stage loop, `Driver`, `lease_deadline` (`engine.rs`); Cell driver, hits as refs (`cell.rs`); batcher, OOM split (`batcher.rs`); 1→N chunks (`expand.rs`); `__fg_h` stamps (`stamp.rs`); feeds and pushes to followers (`feed.rs`); `Part`, `Ids`, `Landed` (`publish.rs`); upload window (`upload.rs`) |
-| N-chain | Range driver (`range.rs`); chains (`chain.rs`); `by=` buckets (`bucket.rs`); `count=N` (`group.rs`); actor sessions (`actor.rs`); loop components (`loops.rs`) |
+| N-chain | Range driver (`range.rs`); chains (`chain.rs`); `by=` buckets (`bucket.rs`); `count=N` ranks (one lease per rank; the coordinator closes group links); actor sessions (`actor.rs`); loop components (`loops.rs`) |
 | N-view | row-local views (`view.rs`); Z-sets (`zset.rs`); aggregates (`aggregate.rs`); fixed-side spill joins (`join.rs`) |
 | N-host | node server: Hello, Beat, lease dispatch (`host.rs`); data endpoint (`serve.rs`); process table and launchers (`procs.rs`); uv envs and bundles (`env.rs`); cgroup budget, memory monitor, `profile=` (`budget.rs`); per-call `TMPDIR` (`tmpdir.rs`); CUDA IPC (`gpu.rs`); `fg cache gc`, scale, drain (`control.rs`) |
 | A | carriers incl. TCP+TLS, stripes, device-ref accounting (fg-link `carrier_*.rs`, `stream.rs`); relay (`relay.rs`); local wiring (fg-embed `src/**`); `_native` (fg-py `src/**`); CLI and `fg update` (`crates/fg/src/**`) |

@@ -130,10 +130,10 @@ async fn rpc(s: &Arc<Shared>, stream: Stream) {
 
 /// A client query: `Reply::Done`, then each batch as the serve layer yields it, then the end;
 /// or one `Failed`.
-async fn serve_query(s: &Arc<Shared>, stream: &Stream, query: Result<(String, fg_store::sql::Params)>) {
+async fn serve_query(s: &Arc<Shared>, stream: &Stream, query: Result<crate::control::Query>) {
     use futures::StreamExt;
     let batches = match query {
-        Ok((q, p)) => s.serve_query(&q, &p).await,
+        Ok(q) => s.serve_query(&q).await,
         Err(e) => Err(e),
     };
     let sent = async {

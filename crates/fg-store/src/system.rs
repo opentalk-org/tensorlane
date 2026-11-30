@@ -335,7 +335,7 @@ impl Fg {
         let Some((t, v)) = head else {
             return Ok(Arc::new(MemTable::try_new(all, vec![vec![]]).ctx(name)?));
         };
-        let overlay = Arc::new(OverlayTable::open(&self.store, &self.catalog, t, Some(v)).await?);
+        let overlay = Arc::new(OverlayTable::open(&self.store, &self.catalog, t, Some(v), &[]).await?);
         let null = |f: &Field| ScalarValue::try_from(f.data_type()).map(|n| lit(n).alias(f.name()));
         let exprs = all.fields().iter().map(|f| match UNSTORED.contains(&f.name().as_str()) {
             true => null(f),

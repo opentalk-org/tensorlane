@@ -234,6 +234,16 @@ impl Intake {
         s.pending.splice(0..0, parts);
     }
 
+    /// The stream takes parts again from `from`: its queued parts at or after it are dropped (their
+    /// seqs are returned) and a part `from` is the next it accepts.
+    pub(crate) fn rewind(&mut self, (g_id, table): StreamId, from: u64) -> Vec<u64> {
+        let Some(s) = self.gens.get_mut(&g_id).and_then(|g| g.streams.get_mut(&table)) else { return vec![] };
+        let dropped = s.pending.iter().map(|p| p.part.seq).filter(|q| *q >= from).collect();
+        s.pending.retain(|p| p.part.seq < from);
+        s.received = s.received.min(from - 1);
+        dropped
+    }
+
     /// Bytes of uncommitted files of `g_id`.
     pub fn pending_bytes(&self, g_id: GenId) -> u64 {
         let Some(g) = self.gens.get(&g_id) else { return 0 };

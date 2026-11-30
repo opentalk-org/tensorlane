@@ -64,3 +64,16 @@ fn acks_are_cumulative_with_id_refills() {
     i.accept(part(1, 7, 5, &[25])).unwrap();
     assert!(!i.committed(GenId(1), TableId(7), 5, &[FileId(25)]).refill);
 }
+
+#[test]
+fn a_rewound_stream_takes_its_parts_again() {
+    // A round's commit found a retired pack: the stream takes parts again from the first refused one.
+    let mut i = intake();
+    for seq in [1, 2, 3] {
+        assert_eq!(i.accept(part(1, 7, seq, &[15 + seq])), Ok(Answer::Queued));
+    }
+    assert_eq!(i.rewind((GenId(1), TableId(7)), 2), [2, 3], "queued parts from 2 are dropped");
+    assert_eq!(i.accept(part(1, 7, 3, &[18])), Err(Refusal::Gap { seq: 3, next: 2 }));
+    assert_eq!(i.accept(part(1, 7, 2, &[17])), Ok(Answer::Queued));
+    assert_eq!(i.received(GenId(1)), [(TableId(7), 2)].into());
+}
