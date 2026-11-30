@@ -24,8 +24,8 @@ impl Env {
     async fn fragment(&self, t: TableId, id: u64, block: i64, ids: &[&str]) -> FileRef {
         let pos = (0..ids.len() as i64).map(|i| Some(vec![Some(block), Some(i)]));
         let pos: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(pos));
-        let id: ArrayRef = Arc::new(StringArray::from(ids.to_vec()));
-        let rows = RecordBatch::try_from_iter([("_id", id), ("_pos", pos)]);
+        let ids: ArrayRef = Arc::new(StringArray::from(ids.to_vec()));
+        let rows = RecordBatch::try_from_iter([("_id", ids), ("_pos", pos)]);
         let write = tables::write_fragment(&self.store, t, FileId(id), &rows.unwrap());
         write.await.unwrap()
     }

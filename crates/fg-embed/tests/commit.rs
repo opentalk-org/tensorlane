@@ -160,7 +160,7 @@ async fn hit_reads_its_value_from_another_tables_file() {
     let reads = e.s.faults.take_requests();
     // `stamp` never returns a value twice, so equal values are hits.
     assert_eq!(e.get("b", "y").await, e.get("a", "y").await);
-    let from_a = |r: &&Request| r.op == Op::Get && r.path.starts_with(&a);
+    let from_a = |r: &Request| r.op == Op::Get && r.path.starts_with(&a);
     assert!(reads.iter().any(from_a), "{reads:?}");
 }
 
