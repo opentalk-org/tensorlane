@@ -70,7 +70,7 @@ pub(crate) async fn exchange(
     timeout: Option<Duration>,
 ) -> Result<Vec<Msg>, Fault> {
     let run = async {
-        let stream = slots.open(call).await.map_err(Fault::of)?;
+        let stream = slots.call(call).await.map_err(Fault::of)?;
         let mut replies = vec![];
         while let Some(m) = stream.recv().await.map_err(Fault::of)? {
             match m {

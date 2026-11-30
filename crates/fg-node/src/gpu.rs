@@ -14,6 +14,7 @@ use std::sync::Mutex;
 
 /// Who reads a device column.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(test), expect(dead_code, reason = "CUDA IPC, P codec"))]
 pub(crate) enum Reader {
     /// A worker process on this machine.
     Local(u32),
@@ -42,8 +43,10 @@ struct Pin {
 
 /// The device refs this node routes, by id.
 #[derive(Default)]
+#[cfg_attr(not(test), expect(dead_code, reason = "CUDA IPC, P codec"))]
 pub(crate) struct Pins(Mutex<BTreeMap<u64, Pin>>);
 
+#[cfg_attr(not(test), expect(dead_code, reason = "CUDA IPC, P codec"))]
 impl Pins {
     /// A `Device` message from `producer`.
     pub(crate) fn add(&self, producer: u32, device: DeviceRef) {

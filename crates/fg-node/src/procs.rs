@@ -8,9 +8,9 @@
 //! its workers' sessions. Idle workers are reused across leases and exit after `idle`. A stage's
 //! `Slots` and their call streams are in `tmpdir`.
 
-use crate::budget::Gate;
+use crate::budget::{Disk, Gate};
 use crate::env::Launch;
-pub(crate) use crate::tmpdir::{CallStream, Slots, Spawn, Start};
+pub(crate) use crate::tmpdir::{CallStream, Slots, Start};
 use fg_link::{Carrier, Link, Listener};
 use fg_model::wire::WorkerState;
 use fg_model::{Error, Result};
@@ -80,8 +80,8 @@ pub(crate) struct Shared {
     pub(crate) tags: Mutex<Vec<Weak<Tag>>>,
     /// The sessions of spawned workers (each worker leads its own) that may still hold a process.
     pub(crate) sessions: Mutex<BTreeSet<u32>>,
-    /// The node's memory budget (0: none) and the gate its RSS readings feed.
-    pub(crate) budget: Mutex<(u64, Gate)>,
+    /// The node's memory budget (0: none), the gate its readings feed and its temporary disk.
+    pub(crate) budget: Mutex<(u64, Gate, Option<Disk>)>,
 }
 
 impl Procs {

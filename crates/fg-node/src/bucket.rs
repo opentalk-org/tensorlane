@@ -1,1 +1,219 @@
-//! `by=` buckets. Owner: package N-chain.
+//! `by=` buckets (core-model §5): each row goes to bucket `hash(by value) mod P`, decided per row
+//! (shards are never assumed aligned). Each bucket is its own chain (call key
+//! `keys::bucket_key(call, b)`), started at its own decision, positioned `[input pos of the last
+//! row read] ++ [bucket, i]` and never cut off early: its positions come from its input, so a
+//! restart voids everything above the restart link. P is fixed, so keys never depend on the
+//! worker count; bucket b runs on process `b mod count`.
+//!
+//! Also the drivers' side of the node: the worker calls they make (`Host`, `Reply`) and how
+//! N-cell's engine feeds them (`Driver`, `engine::Sink`).
+#![allow(dead_code)] // Wired by N-cell's `engine::build` (request R3).
+
+use crate::chain::{Event, Out, Sink, Spec, Start, Stream, column};
+use crate::engine::{self, Driver, InputSpec};
+use crate::procs::CallStream;
+use crate::range::Range;
+use arrow_array::{ArrayRef, LargeBinaryArray, RecordBatch, UInt32Array};
+use arrow_schema::{DataType, Field, Schema};
+use fg_logic::keys::{bucket_key, value_keys};
+use fg_model::Error;
+use fg_model::Result;
+use fg_model::formats::Loc;
+use fg_model::ids::Key;
+use fg_model::record::ChainKind;
+use fg_model::wire::{Call, Init, Mark, Msg};
+use futures::future::BoxFuture;
+use lance::deps::datafusion::arrow::compute::take_record_batch;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// Buckets per `by=` call.
+pub(crate) const P: u32 = 64;
+
+/// Stand-in for `fg_logic::loops::bucket_of` (still `todo!()` there).
+fn bucket_of(key: &Key) -> u32 {
+    u32::from_le_bytes(key.0[..4].try_into().expect("16-byte keys")) % P
+}
+
+/// The buckets of one `by=` call; a bucket starts on its first row.
+pub(crate) struct Buckets {
+    spec: Spec,
+    host: Arc<dyn Host>,
+    call_key: Key,
+    by: String,
+    block: i64,
+    /// Stored decisions by bucket call key.
+    starts: BTreeMap<Key, Start>,
+    ranges: BTreeMap<u32, Range>,
+}
+
+impl Buckets {
+    /// `starts` are the decisions of buckets with stored links; the others start fresh in `block`.
+    pub fn new(
+        spec: Spec,
+        host: Arc<dyn Host>,
+        call_key: Key,
+        by: &str,
+        block: i64,
+        starts: Vec<Start>,
+    ) -> Buckets {
+        let starts = starts.into_iter().map(|s| (s.call_key, s)).collect();
+        let (by, ranges) = (by.to_owned(), BTreeMap::new());
+        Buckets { spec: Spec { kind: ChainKind::Bucket, ..spec }, host, call_key, by, block, starts, ranges }
+    }
+
+    fn range(&mut self, b: u32) -> &mut Range {
+        self.ranges.entry(b).or_insert_with(|| {
+            let call_key = bucket_key(&self.call_key, b);
+            let start = self.starts.remove(&call_key).unwrap_or(Start {
+                call_key,
+                block: self.block,
+                ..Start::default()
+            });
+            let mut r = Range::new(self.spec.clone(), self.host.clone(), start);
+            r.chain.bucket = Some(b);
+            r
+        })
+    }
+
+    /// Routes rows to their buckets in table order; an end reaches every started bucket.
+    pub async fn feed(&mut self, ev: Event, sink: &mut dyn Sink) -> Result<()> {
+        let Event::Rows { input, batch, file } = ev else {
+            for r in self.ranges.values_mut() {
+                r.feed(ev.clone(), sink).await?;
+            }
+            return Ok(());
+        };
+        let mut rows: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for (i, k) in value_keys(column(&batch, &self.by)?)?.iter().enumerate() {
+            rows.entry(bucket_of(k)).or_default().push(i as u32);
+        }
+        for (b, take) in rows {
+            let batch: RecordBatch = take_record_batch(&batch, &UInt32Array::from(take))?;
+            self.range(b).feed(Event::Rows { input, batch, file }, sink).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn round(&mut self, sink: &mut dyn Sink) -> Result<()> {
+        for r in self.ranges.values_mut() {
+            r.round(sink).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn finish(&mut self, sink: &mut dyn Sink) -> Result<()> {
+        for r in self.ranges.values_mut() {
+            r.finish(sink).await?;
+        }
+        Ok(())
+    }
+}
+
+impl Driver for Buckets {
+    fn inputs(&self) -> Vec<InputSpec> {
+        inputs(&self.spec)
+    }
+    fn event<'a>(&'a mut self, ev: engine::Event, sink: &'a mut engine::Sink) -> BoxFuture<'a, Result<()>> {
+        match event(&self.spec, ev) {
+            Some(ev) => Box::pin(self.feed(ev, sink)),
+            None => Box::pin(std::future::ready(Ok(()))),
+        }
+    }
+    fn round<'a>(&'a mut self, sink: &'a mut engine::Sink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(Buckets::round(self, sink))
+    }
+    fn finish<'a>(&'a mut self, sink: &'a mut engine::Sink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(Buckets::finish(self, sink))
+    }
+}
+
+/// Calls on the op's slots (N-host `Slots::call`), and checkpoint bytes by blob hash.
+pub(crate) trait Host: Send + Sync {
+    fn call(&self, call: Call) -> BoxFuture<'_, Result<Box<dyn Reply>>>;
+    fn blob<'a>(&'a self, hash: &'a str) -> BoxFuture<'a, Result<Vec<u8>>>;
+    /// Opens an actor stream on a slot and sends `init` on it (request R9).
+    fn actor(&self, _init: Init) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
+        Box::pin(async { Err(Error::Invalid("actor streams need N-host's slots (request R9)".into())) })
+    }
+}
+
+/// One call's stream: `recv` gives replies, `None` after `Mark::End`, an error when it broke.
+pub(crate) trait Reply: Send + Sync {
+    fn send(&self, m: Msg) -> BoxFuture<'_, Result<()>>;
+    fn recv(&self) -> BoxFuture<'_, Result<Option<Msg>>>;
+}
+
+impl Reply for CallStream {
+    fn send(&self, m: Msg) -> BoxFuture<'_, Result<()>> {
+        Box::pin(CallStream::send(self, m))
+    }
+    fn recv(&self) -> BoxFuture<'_, Result<Option<Msg>>> {
+        Box::pin(CallStream::recv(self))
+    }
+}
+
+impl Sink for engine::Sink {
+    fn rows(&mut self, batch: RecordBatch) -> BoxFuture<'_, Result<Loc>> {
+        let n = batch.num_rows() as u32;
+        Box::pin(async move { Ok(Loc { file: engine::Sink::rows(self, &batch).await?, row: 0, n }) })
+    }
+    fn blob(&mut self, _: Vec<u8>) -> BoxFuture<'_, Result<String>> {
+        Box::pin(async { Err(Error::Invalid("checkpoints need `Sink::checkpoint` (request R2)".into())) })
+    }
+    fn put(&mut self, out: Out) {
+        match out {
+            Out::Void(f, offsets) => self.void(f, offsets),
+            Out::Read(files) => engine::Sink::read(self, &files),
+            Out::Link(r) => self.link(r),
+            Out::Chain(r) => self.chain(r),
+            Out::Value(r) => self.value(r),
+            Out::Error(b) => self.error(b),
+        }
+    }
+}
+
+/// The engine inputs of a call: its stream tables, in `_pos` order.
+pub(crate) fn inputs(spec: &Spec) -> Vec<InputSpec> {
+    let input = |s: &Stream| InputSpec { table: s.id, ordered: true, columns: s.columns.clone() };
+    spec.streams.iter().map(input).collect()
+}
+
+/// An engine event as an input event of `spec`'s streams; voids and marks other than the end
+/// are dropped.
+pub(crate) fn event(spec: &Spec, ev: engine::Event) -> Option<Event> {
+    let input = spec.streams.iter().position(|s| s.id == ev.table)? as u32;
+    match ev.msg {
+        Msg::Rows { batch, file } => Some(Event::Rows { input, batch, file }),
+        Msg::Mark(Mark::End) => Some(Event::End { input }),
+        _ => None,
+    }
+}
+
+impl Driver for Range {
+    fn inputs(&self) -> Vec<InputSpec> {
+        inputs(&self.spec)
+    }
+    fn event<'a>(&'a mut self, ev: engine::Event, sink: &'a mut engine::Sink) -> BoxFuture<'a, Result<()>> {
+        match event(&self.spec, ev) {
+            Some(ev) => Box::pin(self.feed(ev, sink)),
+            None => Box::pin(std::future::ready(Ok(()))),
+        }
+    }
+    fn round<'a>(&'a mut self, sink: &'a mut engine::Sink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(Range::round(self, sink))
+    }
+    fn finish<'a>(&'a mut self, sink: &'a mut engine::Sink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(Range::finish(self, sink))
+    }
+}
+
+/// `args` with `__fg_resume`, the bytes of checkpoint blob `state`, when there is one.
+pub(crate) async fn resumed(args: &RecordBatch, host: &dyn Host, state: Option<&str>) -> Result<RecordBatch> {
+    let Some(hash) = state else { return Ok(args.clone()) };
+    let bytes = host.blob(hash).await?;
+    let mut fields = args.schema().fields().to_vec();
+    fields.push(Arc::new(Field::new("__fg_resume", DataType::LargeBinary, false)));
+    let resume: ArrayRef = Arc::new(LargeBinaryArray::from_vec(vec![&bytes[..]]));
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), [args.columns(), &[resume]].concat())?)
+}

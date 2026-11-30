@@ -12,6 +12,7 @@ use fg_model::wire::{Call, Mark, Msg};
 use fg_model::{Error, Result};
 use futures::future::BoxFuture;
 use std::collections::BTreeSet;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -90,32 +91,23 @@ fn failed(path: &Path, e: &std::io::Error) -> Error {
     Error::Failed(format!("temporary directory {}: {e}", path.display()))
 }
 
-/// Starts a slot's worker: its call stream and, for a process, the process.
-pub(crate) type Spawn<'a> =
-    Box<dyn Fn() -> BoxFuture<'a, Result<(Stream, Option<Worker>)>> + Send + Sync + 'a>;
-
 /// Starts a worker for a slot (K2).
 pub(crate) type Start = Box<dyn Fn() -> BoxFuture<'static, Result<Worker>> + Send + Sync>;
-
-/// How a lost slot gets a new worker; `Stream` goes once the engine starts slots with `Start`.
-enum Respawn<'a> {
-    Stream(Spawn<'a>),
-    Worker(Start),
-}
 
 /// Node-local call stream numbers (`call/<n>`).
 static CALLS: AtomicU64 = AtomicU64::new(0);
 
-/// A stage's worker slots. `open` (K2) gives each call its own stream on the next slot with room,
-/// at most `depth` per slot. A slot whose worker was lost gets a new one from `spawn` before its next call, and its old one is killed; when that
-/// start fails, the slot stays down rather than retrying. A draining slot takes no new call.
+/// A stage's worker slots. `call` (K2) gives each call its own stream on the next slot with room,
+/// at most `depth` per slot. A slot whose worker was lost gets a new one from `spawn` before its next call, and its old one is
+/// killed; when that start fails, the slot stays down rather than retrying. A draining slot takes no new call.
 pub(crate) struct Slots<'a> {
     slots: Vec<(Arc<Semaphore>, tokio::sync::Mutex<Slot>)>,
-    spawn: Option<Respawn<'a>>,
+    spawn: Option<Start>,
     next: AtomicUsize,
     depth: u32,
     tmp: Option<Arc<Tmp>>,
     gate: Option<Gate>,
+    _borrow: PhantomData<&'a ()>,
 }
 
 struct Slot {
@@ -134,24 +126,21 @@ impl Slot {
 }
 
 impl<'a> Slots<'a> {
-    pub(crate) fn new(started: Vec<(Stream, Option<Worker>)>, spawn: Option<Spawn<'a>>) -> Slots<'a> {
-        Slots::of(started.into_iter().map(|(_, w)| Slot::new(None, w)), spawn.map(Respawn::Stream))
-    }
-
     /// Slots over started workers; `start` replaces a lost one.
     pub(crate) fn start(workers: Vec<Worker>, start: Start) -> Slots<'a> {
-        Slots::of(workers.into_iter().map(|w| Slot::new(None, Some(w))), Some(Respawn::Worker(start)))
+        Slots::of(workers.into_iter().map(|w| Slot::new(None, Some(w))), Some(start))
     }
 
     /// Slots over worker links with no process, such as test fakes.
+    #[cfg(test)]
     pub(crate) fn over(links: Vec<Link>) -> Slots<'a> {
         Slots::of(links.into_iter().map(|l| Slot::new(Some(Arc::new(l)), None)), None)
     }
 
-    fn of(slots: impl Iterator<Item = Slot>, spawn: Option<Respawn<'a>>) -> Slots<'a> {
+    fn of(slots: impl Iterator<Item = Slot>, spawn: Option<Start>) -> Slots<'a> {
         let slot = |s| (Arc::new(Semaphore::new(IN_FLIGHT)), tokio::sync::Mutex::new(s));
         let (slots, next) = (slots.map(slot).collect(), AtomicUsize::new(0));
-        Slots { slots, spawn, next, depth: IN_FLIGHT as u32, tmp: None, gate: None }
+        Slots { slots, spawn, next, depth: IN_FLIGHT as u32, tmp: None, gate: None, _borrow: PhantomData }
     }
 
     /// At most `n` open calls per slot: the op's `concurrency` × 4.
@@ -173,8 +162,8 @@ impl<'a> Slots<'a> {
         self
     }
 
-    /// Opens `call`'s stream on the next slot with room and sends it. Contract name: `call` (R2).
-    pub(crate) async fn open(&self, mut call: Call) -> Result<CallStream> {
+    /// Opens `call`'s stream on the next slot with room and sends it.
+    pub(crate) async fn call(&self, mut call: Call) -> Result<CallStream> {
         if let Some(gate) = &self.gate {
             gate.admit().await;
         }
@@ -230,12 +219,8 @@ impl<'a> Slots<'a> {
         if slot.down {
             return;
         }
-        let worker = match spawn {
-            Respawn::Stream(spawn) => spawn().await.map(|s| s.1),
-            Respawn::Worker(start) => start().await.map(Some),
-        };
-        let Ok(worker) = worker else { return slot.down = true };
-        if let Some(w) = std::mem::replace(slot, Slot::new(None, worker)).worker {
+        let Ok(worker) = spawn().await else { return slot.down = true };
+        if let Some(w) = std::mem::replace(slot, Slot::new(None, Some(worker))).worker {
             tokio::spawn(w.kill());
         }
     }

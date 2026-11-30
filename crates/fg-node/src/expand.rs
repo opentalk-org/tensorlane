@@ -6,8 +6,9 @@
 //! large parent streams in bounded memory. Up to `PARENTS` parents run at once, each with its own
 //! queue of `AHEAD` chunks; chunks are taken in parent order, so the output stays in `_pos` order
 //! (an ordered reader's cursor never passes a parent still running). The last chunk records
-//! `done(n)`. An input `Void` of a running parent stops its call, voids the children it sent and
-//! passes downstream (its ranges hold the children's positions too). A child is `_id` (its `key=` field, else the parent `_id`, `/`, its index),
+//! `done(n)`. An input `Void` of a parent voids its children and passes downstream (its ranges
+//! hold the children's positions too): a running parent stops, a parent that ended in the lease
+//! voids the chunks it sent, and children committed before the lease are found by a scan. A child is `_id` (its `key=` field, else the parent `_id`, `/`, its index),
 //! `_pos = P ++ [i]`, `_parent` and `__fg_h = H(parent call key, i)` (`stamp::children`).
 //!
 //! A failed parent is called again up to `retries` attempts. The retry reconciles with what was
@@ -20,7 +21,7 @@ use crate::batcher::{self, Failure, Fault, Policy};
 use crate::cell::ADDR;
 use crate::engine::{Driver, Event, InputSpec, Sink};
 use crate::procs::Slots;
-use crate::stamp::{self, Chunker, mismatch, records};
+use crate::stamp::{self, Chunker, Head, mismatch, records};
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array};
@@ -29,8 +30,9 @@ use fg_model::formats::Row;
 use fg_model::ids::{FileId, Key, Pos, PosRange, RowAddr, TableId};
 use fg_model::wire::{Mark, Msg, ParentRecord, ParentStatus, Round};
 use fg_model::{Error, Result};
+use futures::StreamExt;
 use futures::future::BoxFuture;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::{AbortHandle, JoinSet};
@@ -71,28 +73,6 @@ struct Parents {
     policy: Policy,
 }
 
-/// A parent row: its `_id`, `_pos`, call key and address.
-struct Head {
-    id: String,
-    pos: Pos,
-    call: Key,
-    at: Row,
-}
-
-impl Head {
-    fn of(spec: &Spec, row: &RecordBatch) -> Result<Head> {
-        let column =
-            |c: &str| row.column_by_name(c).ok_or_else(|| Error::Invalid(format!("rows without {c}")));
-        let call = stamp::cell_keys(&spec.op.op_key, &spec.constants, &spec.params, row)?[0];
-        let id =
-            lance::deps::datafusion::arrow::compute::cast(column("_id")?, &arrow_schema::DataType::Utf8)?;
-        let id = id.as_string::<i32>().value(0).to_owned();
-        let pos = Pos::from_arrow(column("_pos")?.as_list::<i32>())?.remove(0);
-        let addr = column(ADDR)?.as_primitive::<UInt64Type>().value(0);
-        Ok(Head { id, pos, call, at: Row { file: FileId(addr >> 32), row: addr as u32 } })
-    }
-}
-
 /// A parent whose outputs are not all taken: its queue and the chunks it sent (first child,
 /// fragment, rows).
 struct Open {
@@ -101,9 +81,11 @@ struct Open {
     at: Row,
     rx: mpsc::Receiver<Out>,
     task: AbortHandle,
-    chunks: Vec<(u64, FileId, u32)>,
+    chunks: Chunks,
 }
 
+/// The chunks a parent sent: first child, fragment, rows.
+type Chunks = Vec<(u64, FileId, u32)>;
 /// The 1→N driver.
 pub(crate) struct Expand {
     parents: Arc<Parents>,
@@ -111,6 +93,10 @@ pub(crate) struct Expand {
     tasks: JoinSet<Result<()>>,
     /// Parents in input order.
     open: VecDeque<Open>,
+    /// Parents that ended in this lease, with the chunks they sent.
+    ended: Vec<(Pos, Chunks)>,
+    /// The output table and its Lance version at the lease start: children committed before.
+    output: Option<(TableId, u64)>,
 }
 
 /// The next output of the first open parent; `None` once it ended.
@@ -122,7 +108,7 @@ async fn front(open: &mut VecDeque<Open>) -> Option<Out> {
 }
 
 impl Expand {
-    pub(crate) fn new(spec: Spec, slots: Slots<'static>) -> Expand {
+    pub(crate) fn new(spec: Spec, slots: Slots<'static>, output: Option<(TableId, u64)>) -> Expand {
         let policy = Policy {
             retries: spec.op.exec.retries.max(1),
             timeout: spec.op.exec.timeout_ms.map(std::time::Duration::from_millis),
@@ -130,13 +116,13 @@ impl Expand {
         };
         let parents = Arc::new(Parents { spec, slots, policy });
         let (permits, tasks, open) = (Arc::new(Semaphore::new(PARENTS)), JoinSet::new(), VecDeque::new());
-        Expand { parents, permits, tasks, open }
+        Expand { parents, permits, tasks, open, ended: vec![], output }
     }
 
     /// Takes an output of the first open parent; `None` closes it.
     async fn take(&mut self, out: Option<Out>, sink: &mut Sink) -> Result<()> {
         let (Some(out), Some(o)) = (out, self.open.front_mut()) else {
-            self.open.pop_front();
+            self.ended.extend(self.open.pop_front().map(|o| (o.pos, o.chunks)));
             return Ok(());
         };
         match out {
@@ -171,16 +157,42 @@ impl Expand {
         Ok(())
     }
 
-    /// Stops the running parents within `ranges` and voids what they sent.
-    fn void(&mut self, ranges: &[PosRange], sink: &mut Sink) {
-        self.open.retain(|o| {
-            let gone = ranges.iter().any(|r| r.contains(&o.pos));
-            if gone {
-                o.task.abort();
-                o.chunks.iter().filter(|c| c.2 > 0).for_each(|c| sink.void(c.1, (0..c.2).collect()));
+    /// Voids the children of the parents within `ranges`: a running one stops and voids what it
+    /// sent, one that ended in this lease voids its chunks, and children committed before the lease
+    /// are found by a scan of the output from each range's start.
+    async fn void(&mut self, ranges: &[PosRange], sink: &mut Sink) -> Result<()> {
+        let within = |p: &Pos| ranges.iter().any(|r| r.contains(p));
+        let mut chunks = vec![];
+        for o in std::mem::take(&mut self.open) {
+            match within(&o.pos) {
+                true => (o.task.abort(), chunks.extend(o.chunks)).1,
+                false => self.open.push_back(o),
             }
-            !gone
-        });
+        }
+        let (gone, kept) = std::mem::take(&mut self.ended).into_iter().partition(|e| within(&e.0));
+        self.ended = kept;
+        chunks.extend(gone.into_iter().flat_map(|e: (Pos, Vec<_>)| e.1));
+        chunks.iter().filter(|c| c.2 > 0).for_each(|c| sink.void(c.1, (0..c.2).collect()));
+        let Some((t, v)) = self.output else { return Ok(()) };
+        for range in ranges {
+            let mut rows =
+                fg_store::tables::scan_after(&sink.store, t, v, Some(&range.lo), &[ADDR, "_pos"]).await?;
+            let mut gone: BTreeMap<FileId, Vec<u32>> = BTreeMap::new();
+            'scan: while let Some(batch) = rows.next().await {
+                let (batch, bad) = (batch?, || Error::Invalid("a scan without _rowaddr or _pos".into()));
+                let (addrs, pos) = (batch.column_by_name(ADDR), batch.column_by_name("_pos"));
+                let (addrs, pos) = addrs.zip(pos).ok_or_else(bad)?;
+                let addrs = addrs.as_primitive::<UInt64Type>().values();
+                for (a, p) in addrs.iter().zip(Pos::from_arrow(pos.as_list::<i32>())?) {
+                    if !range.contains(&p) {
+                        break 'scan;
+                    }
+                    gone.entry(FileId(a >> 32)).or_default().push(*a as u32);
+                }
+            }
+            gone.into_iter().for_each(|(f, offsets)| sink.void(f, offsets));
+        }
+        Ok(())
     }
 
     /// Takes what the parents handed over, in parent order; with `all`, until every parent ended.
@@ -226,7 +238,7 @@ impl Driver for Expand {
                 Msg::Rows { batch, file } => (batch, file),
                 Msg::Void(ranges) => {
                     self.drain(sink, false).await?;
-                    self.void(&ranges, sink);
+                    self.void(&ranges, sink).await?;
                     sink.downstream(Msg::Void(ranges)).await;
                     return Ok(());
                 }
@@ -313,7 +325,7 @@ async fn attempt(
     let spec = &parents.spec;
     let args = stamp::args(&spec.params, row, &[0])?;
     let c = stamp::call(&spec.op, *call, args);
-    let stream = match parents.slots.open(c).await {
+    let stream = match parents.slots.call(c).await {
         Ok(s) => s,
         Err(e) => {
             return Ok(Some(match e {

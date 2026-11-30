@@ -22,6 +22,7 @@ pub mod procs;
 pub mod publish;
 mod range;
 mod serve;
+mod spill;
 mod stamp;
 mod tmpdir;
 pub mod upload;

@@ -206,6 +206,43 @@ impl Pressure {
     }
 }
 
+/// The temporary disk the throttle reads: of the space free under `root` when the node started,
+/// how much is used since. The whole filesystem is not the target: a disk already 90% full when
+/// the node starts would otherwise throttle it from the first call.
+#[derive(Clone, Debug)]
+pub(crate) struct Disk {
+    root: PathBuf,
+    free: u64,
+}
+
+impl Disk {
+    pub(crate) fn open(root: &Path) -> Result<Disk> {
+        Ok(Disk { root: root.to_owned(), free: free(root)? })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn at(root: &Path, free: u64) -> Disk {
+        Disk { root: root.to_owned(), free }
+    }
+
+    /// (used, target) in bytes.
+    pub(crate) fn reading(&self) -> (u64, u64) {
+        (self.free.saturating_sub(free(&self.root).unwrap_or(self.free)), self.free)
+    }
+}
+
+/// The bytes an unprivileged process may still write under `root`.
+fn free(root: &Path) -> Result<u64> {
+    let c = std::ffi::CString::new(root.as_os_str().as_encoded_bytes())
+        .map_err(|_| Error::Invalid(format!("{} holds a NUL", root.display())))?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(Error::Failed(format!("free space of {}: {e}", root.display())));
+    }
+    Ok(st.f_bavail as u64 * st.f_frsize as u64)
+}
+
 /// Admits new concurrency while the node is under its targets; calls already running continue.
 #[derive(Clone)]
 pub(crate) struct Gate(Arc<watch::Sender<Option<String>>>);
@@ -250,8 +287,9 @@ pub(crate) async fn watch(shared: Weak<Shared>) {
         let pids: Vec<u32> = tags.iter().map(|t| t.pid).collect();
         let rss = if pids.is_empty() { BTreeMap::new() } else { session_rss(&pids) };
         let limits = tags.iter().map(|t| (t.pid, t.limit.load(Relaxed))).collect();
-        let (budget, gate) = shared.budget.lock().unwrap().clone();
-        gate.set(&Pressure { rss: rss.values().sum(), budget, ..Pressure::default() });
+        let (budget, gate, disk) = shared.budget.lock().unwrap().clone();
+        let (disk_used, disk_total) = disk.as_ref().map_or((0, 0), Disk::reading);
+        gate.set(&Pressure { rss: rss.values().sum(), budget, disk_used, disk_total, ..Pressure::default() });
         for pid in victims(&rss, &limits, budget) {
             tags.iter().filter(|t| t.pid == pid).for_each(|t| t.oom.store(true, Relaxed));
             unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };

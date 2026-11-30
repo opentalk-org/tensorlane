@@ -14,7 +14,7 @@ async fn call_tmpdir_lifecycle() {
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "swept at startup");
     let (node, worker) = fg_link::pair(fg_link::Carrier::Mem(Default::default())).await.unwrap();
     let slots = Slots::over(vec![node]).tmp(tmp.clone());
-    let (one, s) = (slots.open(call()).await.unwrap(), worker.accept().await.unwrap());
+    let (one, s) = (slots.call(call()).await.unwrap(), worker.accept().await.unwrap());
     let Some(Msg::Call(c)) = s.recv().await.unwrap() else { panic!("a call") };
     let path = PathBuf::from(&c.tmpdir);
     assert!(path.starts_with(&root) && std::fs::write(path.join("f"), b"x").is_ok(), "one dir per call");
@@ -24,7 +24,7 @@ async fn call_tmpdir_lifecycle() {
     assert!(one.recv().await.unwrap().is_none() && path.exists(), "Mark::End; kept until closed");
     drop(one);
     assert!(!path.exists(), "removed when its stream closes");
-    let two = slots.open(call()).await.unwrap();
+    let two = slots.call(call()).await.unwrap();
     drop((worker, s));
     assert!(matches!(two.recv().await, Err(Error::Transient(_))), "a lost worker is transient");
 }

@@ -5,7 +5,7 @@
 //! which kills the run's worker processes and removes their call directories. A lease failure
 //! never fails the node.
 
-use crate::budget::{Gate, Limits};
+use crate::budget::{Disk, Gate, Limits};
 use crate::env::{EnvSpec, Envs, Held, Launch};
 use crate::procs::{Slots, Start};
 use crate::tmpdir::Tmp;
@@ -58,9 +58,10 @@ pub(crate) struct Host {
     labels: Vec<String>,
     pub(crate) limits: Limits,
     pub(crate) budget: u64,
-    pub(crate) dir: PathBuf,
     pub(crate) tmp: Arc<Tmp>,
     pub(crate) gate: Gate,
+    /// The temporary disk the gate reads.
+    pub(crate) disk: Disk,
     /// The data endpoint peers dial, once `serve_data` listens.
     pub(crate) data: Mutex<String>,
     /// Running gens and the sender of their live edge events (`serve_data` routes `edge/`).
@@ -78,14 +79,15 @@ impl Host {
         }
         let budget = config.memory.unwrap_or(limits.memory).min(limits.memory.max(1));
         let tmp = Arc::new(Tmp::open(config.dir.join("tmp").join(&config.id))?);
+        let disk = Disk::open(tmp.root())?;
         Ok(Host {
             id: config.id.clone(),
             labels: config.labels.clone(),
             limits,
             budget,
-            dir: config.dir.clone(),
             tmp,
             gate: Gate::default(),
+            disk,
             data: Mutex::default(),
             gens: Mutex::default(),
             envs: Arc::new(Envs::new(&config.dir)),
@@ -140,8 +142,8 @@ impl Node {
     /// Serves the coordinator link: `node`, `lease/*`, `publish/*` and `notice`. Returns when the
     /// coordinator goes away; the node's runs stop with it.
     pub async fn serve(self: Arc<Self>, coordinator: Link) -> Result<()> {
-        let host = self.host()?;
-        *self.procs.shared.budget.lock().unwrap() = (host.budget, host.gate.clone());
+        let host = self.host.clone();
+        *self.procs.shared.budget.lock().unwrap() = (host.budget, host.gate.clone(), Some(host.disk.clone()));
         let link = Arc::new(coordinator);
         let node = link.open("node").await?;
         node.send(Msg::Hello(host.hello())).await?;
@@ -177,25 +179,8 @@ impl Node {
 
     /// Serves peers: `edge/`, `blob/`, `actor/` and `rpc/` SQL.
     pub async fn serve_data(self: Arc<Self>, peers: Listener) -> Result<()> {
-        let host = self.host()?;
+        let host = self.host.clone();
         crate::serve::serve(self, host, peers).await
-    }
-
-    /// The host state; until R1 gives `Node` its own, one built from the node's defaults.
-    fn host(&self) -> Result<Arc<Host>> {
-        static HOSTS: Mutex<Vec<(usize, Arc<Host>)>> = Mutex::new(vec![]);
-        let me = self as *const Node as usize;
-        let mut hosts = HOSTS.lock().unwrap();
-        if let Some((_, h)) = hosts.iter().find(|(n, _)| *n == me) {
-            return Ok(h.clone());
-        }
-        let home = std::env::var_os("HOME").map_or_else(std::env::temp_dir, PathBuf::from);
-        let runtime = Config::from_env(fg_model::config::Mode::Normal, |_| None)?;
-        let mut config = NodeConfig::new(self.store.clone(), vec![], home.join(".fieldgraph/node"), runtime);
-        config.id = format!("{}-{}-{}", config.id, std::process::id(), hosts.len());
-        let host = Arc::new(Host::new(&config)?);
-        hosts.push((me, host.clone()));
-        Ok(host)
     }
 }
 
@@ -204,7 +189,7 @@ impl Node {
     /// at most `concurrency` × 4 open calls each, a `TMPDIR` per call, new calls held while the
     /// node is over its budget, and a lost worker replaced.
     pub(crate) async fn worker_slots(&self, env: &Env, op: &OpSpec, n: usize) -> Result<Slots<'static>> {
-        let host = self.host()?;
+        let host = self.host.clone();
         let client = self.procs.interpreter(&op.lang);
         let (launch, held) = host.launch(env, op, &client).await?;
         let (procs, lang, held) = (self.procs.clone(), op.lang.clone(), held.map(Arc::new));
@@ -272,7 +257,7 @@ async fn lease(
     host: Arc<Host>,
     link: Arc<Link>,
     stream: Stream,
-    _notices: broadcast::Receiver<Notice>,
+    notices: broadcast::Receiver<Notice>,
 ) {
     let Ok(Some(Msg::Lease(lease))) = stream.recv().await else { return };
     let (generation, table) = (lease.generation, lease.table);
@@ -281,31 +266,53 @@ async fn lease(
     host.gens.lock().unwrap().insert(generation, live);
     let (out, mut computed) = mpsc::channel(QUEUE);
     tokio::spawn(async move { while computed.recv().await.is_some() {} });
+    let (control, orders) = mpsc::channel(QUEUE);
     let run = async {
         let publish = link.open(&format!("publish/{}/{}", generation.0, table.0)).await?;
-        node.run(*lease, events, publish, out).await
+        node.run_lease(*lease, events, orders, publish, out).await
     };
     let outcome = tokio::select! {
         done = run => match done {
-            Ok(()) => Some(Outcome::Done),
-            Err(e) => Some(Outcome::Failed(e.failure())),
+            Ok(last) => Some((last, Outcome::Done)),
+            Err(e) => Some((vec![], Outcome::Failed(e.failure()))),
         },
-        () = fenced(&stream, generation) => None,
+        () = listen(&stream, generation, notices, control) => None,
     };
     host.gens.lock().unwrap().remove(&generation);
-    if let Some(outcome) = outcome {
-        let ended = Ended { generation, last: vec![], outcome };
-        drop(stream.send(Msg::Ended(ended)).await);
+    if let Some((last, outcome)) = outcome {
+        drop(stream.send(Msg::Ended(Ended { generation, last, outcome })).await);
     }
 }
 
-/// Returns once the gen is fenced or its lease stream is gone.
-async fn fenced(stream: &Stream, generation: GenId) {
+/// Passes the gen's `Followers` and `Steal` and every notice to the run; returns once the gen
+/// is fenced or its lease stream is gone. A notice is dropped when the run is behind: notices
+/// only ever prune work early.
+async fn listen(
+    stream: &Stream,
+    generation: GenId,
+    notices: broadcast::Receiver<Notice>,
+    control: mpsc::Sender<Msg>,
+) {
+    let mut notices = Some(notices);
     loop {
-        match stream.recv().await {
-            Ok(Some(Msg::Fence(f))) if f.generation == generation => return,
-            Ok(Some(_)) => {}
-            Ok(None) | Err(_) => return,
+        let next = async {
+            match notices.as_mut() {
+                Some(n) => n.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            msg = stream.recv() => match msg {
+                Ok(Some(Msg::Fence(f))) if f.generation == generation => return,
+                Ok(Some(m @ (Msg::Followers(_) | Msg::Steal(_)))) => drop(control.send(m).await),
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => return,
+            },
+            notice = next => match notice {
+                Ok(n) => drop(control.try_send(Msg::Notice(n))),
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => notices = None,
+            },
         }
     }
 }
@@ -325,6 +332,7 @@ async fn scale(node: &Node, _host: &Host, worker: &str, count: u32) {
 }
 
 /// `fg cache gc` on this node: what it removed.
+#[expect(dead_code, reason = "R5: the fg cache gc message")]
 pub(crate) fn gc(host: &Host) -> Vec<PathBuf> {
     let swept = host.tmp.sweep();
     let mut gone = host.envs.gc();
