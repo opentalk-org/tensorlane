@@ -10,7 +10,7 @@ import pytest
 import fieldgraph as fg
 
 pytestmark = pytest.mark.skip(
-    reason="MVP 3: chains run once C sends chain starts (N-chain R1) and N-cell builds Range drivers (R3)"
+    reason="MVP 3: reruns wait on stored chain starts (N-chain R24), the ordered feed (R23) and checkpoint reads (R22)"
 )
 
 

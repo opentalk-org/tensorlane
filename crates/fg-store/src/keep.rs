@@ -1,8 +1,8 @@
 //! `keep=` key sets and recipe masks of the overlay. A `keep` is one catalog alias row: the new
 //! op key accepts the cells of the keys it keeps, so nothing is rewritten and recording it is O(1).
 
-use fg_model::ids::{Key, TableId};
-use fg_model::record::{Args, Recipe, Time};
+use fg_model::ids::{FileId, Key, TableId};
+use fg_model::record::{Args, File, Recipe, Time};
 use std::collections::BTreeMap;
 
 /// Per computed column (by name), the op keys whose cells the overlay shows: the current
@@ -27,6 +27,25 @@ pub fn pending(mut recipes: Vec<Recipe>, t: TableId, pending: &[(String, Key)]) 
     }
     recipes.sort_by(|a, b| a.column_name.cmp(&b.column_name));
     recipes
+}
+
+/// What a cell of `column` on `fragment` reads, as coverage `files_read`: the fragment, then the
+/// runs the overlay shows on it of the computed columns `column`'s recipe reads, by id. `files` are
+/// those live at the version read; coverage holds while this is unchanged, so a new run of an input
+/// column re-opens its readers (results depend only on what was read).
+pub fn reads(column: &str, fragment: FileId, recipes: &[Recipe], files: &[File]) -> String {
+    let masks = mask(recipes, &BTreeMap::new());
+    let recipe = recipes.iter().find(|r| r.column_name == column && r.removed.is_none());
+    let args = recipe.map_or(&[][..], |r| &r.args.0[..]);
+    let shown = |f: &&File| {
+        let (Some(c), Some(k)) = (&f.column_name, f.op_key) else { return false };
+        args.contains(c) && masks.iter().any(|(m, keys)| m == c && keys.contains(&k))
+    };
+    let mut runs: Vec<u64> =
+        files.iter().filter(|f| f.fragment == fragment).filter(shown).map(|f| f.id.0).collect();
+    runs.sort_unstable();
+    let names = std::iter::once(format!("f{}", fragment.0)).chain(runs.iter().map(|r| format!("c{r}")));
+    names.collect::<Vec<_>>().join(",")
 }
 
 #[cfg(test)]

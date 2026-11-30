@@ -17,8 +17,9 @@ use arrow_array::RecordBatch;
 use fg_link::Stream;
 use fg_logic::ir::LeaseIr;
 use fg_model::formats::CellRun;
-use fg_model::ids::{FileId, Key, TableId};
-use fg_model::wire::{ChainRecord, LinkRecord, Msg, ParentRecord, Round, ValueRecord, Work};
+use fg_model::ids::{FileId, GenId, Key, TableId};
+use fg_model::wire::{ChainRecord, Follower, LinkRecord, Msg, ParentRecord, Region, Round, Stolen};
+use fg_model::wire::{ValueRecord, Work};
 use fg_model::{Error, Result};
 use fg_store::cellrun_io::Ref;
 use fg_store::objstore::Store;
@@ -71,6 +72,9 @@ pub(crate) struct Sink {
     tick: tokio::time::Interval,
     /// The first input's fragments of a stealable lease, and the last one a driver started.
     fragments: Option<(TableId, Queue, Option<FileId>)>,
+    /// Set while an event holds a fragment's first batch: a driver that computes it later takes
+    /// it and calls `started` once computed; else the fragment counts as started on delivery.
+    pub(crate) starting: Option<Queue>,
 }
 
 impl Sink {
@@ -81,7 +85,7 @@ impl Sink {
         interval: Duration,
     ) -> Sink {
         let tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
-        Sink { store, publisher, out, tick, fragments: None }
+        Sink { store, publisher, out, tick, fragments: None, starting: None }
     }
 
     /// Writes `batch` (`_id`, `_pos`, …) as a fragment of the next part.
@@ -223,7 +227,7 @@ impl Node {
         p.probed(lease.heads.iter().find(|h| h.1 == lease.table).and_then(|h| h.2).unwrap_or(0));
         p.index = lease.options.index.clone();
         let ms = |a: &AtomicU64| Duration::from_millis(a.load(Relaxed));
-        if let Some((mut actor, asks)) = crate::drivers::actor(self, &lease, &ir).await? {
+        if let Some((mut actor, asks)) = crate::calls::actor(self, &lease, &ir).await? {
             let mut sink = Sink::new(self.store.clone(), p, out, ms(&self.interval));
             actor.serve(asks, &mut sink).await?;
             sink.publish(Round::Now).await?;
@@ -240,7 +244,7 @@ impl Node {
         drop(followers.try_send(lease.followers.clone()));
         let mut sink = Sink::new(self.store.clone(), p, rows, ms(&self.interval));
         sink.fragments = gated.then(|| (first, queue.clone(), None));
-        let control = tokio::spawn(crate::feed::control(control, at, queue, replies, followers));
+        let control = tokio::spawn(answer(control, at, queue, replies, followers));
         let done = drive(drivers, feed, sink, (&outbox, ms(&self.deadline))).await;
         control.abort();
         drop(push.await);
@@ -263,7 +267,7 @@ pub(crate) async fn build(
         let v = lease.lance.iter().find(|l| l.0 == lease.table).map(|l| (lease.table, l.1));
         drivers.push(Box::new(crate::expand::Expand::new(spec, slots, v)));
     }
-    drivers.extend(crate::drivers::chains(node, lease, ir).await?);
+    drivers.extend(crate::calls::chains(node, lease, ir).await?);
     drivers.extend(crate::drivers::view(node, lease, ir, dir).await?);
     drivers.extend(crate::drivers::writer(lease, ir)?);
     let mut columns = vec![];
@@ -309,12 +313,12 @@ async fn stages(
             ev = feed.recv() => match ev {
                 Some(ev) => {
                     let ev = ev?;
-                    let started = sink.started(&ev);
+                    sink.starting = sink.started(&ev);
                     let to = (0..drivers.len()).filter(|i| reads[*i].contains(&ev.table));
                     for i in to.collect::<Vec<_>>() {
                         drivers[i].event(ev.clone(), sink).await?;
                     }
-                    if let Some(q) = started {
+                    if let Some(q) = sink.starting.take() {
                         q.started();
                     }
                 }
@@ -339,3 +343,26 @@ async fn stages(
 #[cfg(test)]
 #[path = "tests/engine.rs"]
 pub(crate) mod tests;
+
+/// Answers the lease's control messages while its drivers work: a new follower set goes to the
+/// push, a steal of gen `generation` gives up the fragments not opened yet and answers `Stolen` on
+/// `replies`. `Notice`s name committed parts, not files, so they prune no dep (deps are only extra).
+pub(crate) async fn answer(
+    mut control: mpsc::Receiver<Msg>,
+    (generation, table): (GenId, TableId),
+    queue: Queue,
+    replies: Option<mpsc::Sender<Msg>>,
+    followers: mpsc::Sender<Vec<Follower>>,
+) {
+    while let Some(msg) = control.recv().await {
+        match (msg, &replies) {
+            (Msg::Followers(f), _) if f.table == table => drop(followers.try_send(f.followers)),
+            (Msg::Steal(s), Some(replies)) if s.generation == generation => {
+                let gave = queue.steal(&s.take.fragments.unwrap_or_default());
+                let gave = Region { fragments: Some(gave), ..Region::default() };
+                drop(replies.send(Msg::Stolen(Stolen { generation, gave, read_to: vec![] })).await);
+            }
+            _ => {}
+        }
+    }
+}

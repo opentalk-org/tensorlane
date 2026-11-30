@@ -99,3 +99,31 @@ async fn written_rows_carry_their_row_stamp() {
     }
     assert_eq!(pos.len(), 3);
 }
+
+#[tokio::test]
+async fn client_rows_must_widen_to_the_stored_types() {
+    let s = fg_testkit::TempStore::default();
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    let catalog = Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
+    let cx = Ctx { store: &store, catalog: &catalog, blocks: &Blocks::new(catalog.clone()) };
+    define(&cx, "t", &rows(&["a"], &[("x", &[1])])).await.unwrap();
+    let one = |ids: &[&str], x: ArrayRef| {
+        RecordBatch::try_from_iter([("_id", Arc::new(StringArray::from(ids.to_vec())) as ArrayRef), ("x", x)])
+    };
+    let (int32, float) = (arrow_array::Int32Array::from(vec![2]), arrow_array::Float64Array::from(vec![0.5]));
+    append(&cx, "t", &one(&["b"], Arc::new(int32)).unwrap()).await.expect("Int32 widens to Int64");
+    let (t, text) = (catalog.table_id("t").await.unwrap().unwrap(), Arc::new(StringArray::from(vec!["one"])));
+    let (head, text) = (catalog.head(t).await.unwrap(), |id: &str| one(&[id], text.clone()).unwrap());
+    let wrong = [
+        define(&cx, "t", &text("a")).await,
+        append(&cx, "t", &text("c")).await,
+        update(&cx, "t", "a", &text("a")).await,
+        append(&cx, "t", &one(&["c"], Arc::new(float)).unwrap()).await,
+    ];
+    for w in wrong {
+        assert!(matches!(&w, Err(Error::Invalid(e)) if e.contains("column x")), "{w:?}");
+    }
+    let same = one(&["a", "b"], Arc::new(arrow_array::Int32Array::from(vec![1, 2]))).unwrap();
+    define(&cx, "t", &same).await.expect("the same values as Int32 are no change");
+    assert_eq!(catalog.head(t).await.unwrap(), head, "nothing written");
+}

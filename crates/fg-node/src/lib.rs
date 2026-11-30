@@ -7,6 +7,7 @@ mod aggregate;
 mod batcher;
 mod bucket;
 mod budget;
+mod calls;
 pub mod cell;
 mod chain;
 mod drivers;

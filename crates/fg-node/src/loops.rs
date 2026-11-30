@@ -4,7 +4,7 @@
 //! each commit round that saw a member checkpoint. Its input digest covers only external inputs,
 //! so retractions inside the loop never invalidate it, and its state is a blob of every resumable
 //! member's latest checkpoint. A restart starts every member from the loop's last link.
-#![allow(dead_code)] // Wired by N-cell's `engine::build` (request R3).
+#![allow(dead_code)] // Wired by the loop driver (request R26).
 
 use crate::chain::{Chain, Start};
 use crate::range::{Out, Sink};

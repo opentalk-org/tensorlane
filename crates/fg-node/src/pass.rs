@@ -46,18 +46,18 @@ impl Range {
         (self.run, self.cutoff) = (None, None);
         let held = self.held.replace((VecDeque::new(), 0));
         let fed = std::mem::replace(&mut self.seen, self.chain.after().clone());
-        if self.spec.streams.is_empty() {
-            self.start().await?;
-        }
+        self.start().await?;
         let Some((held, _)) = held else { return self.replay(fed, sink).await };
         let mut ends = self.ended.clone();
+        ends.retain(|i| self.mark.get(i).is_none_or(|m| m.0 == 0));
         for ev in held {
             if let Event::End { input } = ev {
                 ends.remove(&input);
             }
             Box::pin(self.feed(ev, sink)).await?;
         }
-        // Inputs that ended in a closed link end again for the new call.
+        // Inputs that ended in a closed link end again for the new call; a pass ≥ 1 reopens from
+        // the store with its own end.
         for input in ends {
             Box::pin(self.feed(Event::End { input }, sink)).await?;
         }

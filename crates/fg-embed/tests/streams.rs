@@ -122,8 +122,7 @@ impl Env {
             panic!("run answers a job")
         };
         let state = tokio::time::timeout(DEADLINE, self.p.wait(&job)).await.map(Result::unwrap);
-        let status = self.p.rpc(Rpc::Status { job }, vec![]).await.unwrap().0;
-        assert_eq!(state, Ok(JobState::Succeeded), "{status:?}");
+        assert_eq!(state, Ok(JobState::Succeeded), "{:?}", self.p.rpc(Rpc::Status { job }, vec![]).await);
     }
     /// `pos|id|y|t` per row of `o`, in table order (`t`: when it was yielded; stamps are not in SQL).
     async fn chain_rows(&self) -> Vec<[String; 4]> {

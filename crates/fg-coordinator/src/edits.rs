@@ -249,8 +249,8 @@ async fn editable(cx: &Ctx<'_>, table: &str) -> Result<TableId> {
 
 /// Defines `table` as the literal `rows`, or syncs it to them.
 pub async fn define(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()> {
-    let rows = &keyed(rows)?;
     let t = cx.catalog.table(table, TableKind::Editable).await?;
+    let rows = &crate::validate::typed(cx.store, cx.catalog, (t, table), &keyed(rows)?).await?;
     let old = read(cx, t, None).await?;
     let Some(k) = first_difference(&old, rows) else { return Ok(()) };
     let suffix = positioned(&rows.slice(k, rows.num_rows() - k), cx.blocks.block(t).await?)?;
@@ -260,8 +260,8 @@ pub async fn define(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()>
 
 /// Appends `rows`; an `_id` that exists replaces its row.
 pub async fn append(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()> {
-    let rows = &keyed(rows)?;
     let t = editable(cx, table).await?;
+    let rows = &crate::validate::typed(cx.store, cx.catalog, (t, table), &keyed(rows)?).await?;
     let new = positioned(rows, cx.blocks.block(t).await?)?;
     let old = read(cx, t, Some(&ids(rows)?)).await?;
     write(cx, t, &old, new).await
@@ -272,7 +272,8 @@ pub async fn update(cx: &Ctx<'_>, table: &str, id: &str, row: &RecordBatch) -> R
     let t = editable(cx, table).await?;
     let old = read(cx, t, Some(&[id])).await?;
     found(&[id.to_owned()], &old)?;
-    let new = merge(&stored(&old)?, row)?;
+    let row = crate::validate::typed(cx.store, cx.catalog, (t, table), row).await?;
+    let new = merge(&stored(&old)?, &row)?;
     write(cx, t, &old, new).await
 }
 

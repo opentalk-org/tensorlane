@@ -8,7 +8,7 @@ import pytest
 
 import fieldgraph as fg
 
-pytestmark = pytest.mark.skip(reason="MVP 4: by= runs once N-cell builds bucket drivers (N-chain R3, R8)")
+pytestmark = pytest.mark.skip(reason="MVP 4: by= reruns and restarts wait on N-chain R22-R24")
 
 
 @dataclasses.dataclass

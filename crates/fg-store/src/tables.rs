@@ -114,7 +114,7 @@ fn normalize(batch: &RecordBatch) -> Result<RecordBatch> {
     };
     let list =
         batch.column(i).as_list_opt::<i32>().ok_or_else(|| Error::Invalid("_pos is not a list".into()))?;
-    let item = Arc::new(Field::new_list_field(DataType::Int64, false));
+    let item = Arc::new(Field::new_list_field(DataType::Int64, true));
     let (_, offsets, values, nulls) = list.clone().into_parts();
     let list: ArrayRef = Arc::new(ListArray::try_new(item, offsets, values, nulls)?);
     let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();

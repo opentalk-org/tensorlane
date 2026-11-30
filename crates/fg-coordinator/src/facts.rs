@@ -5,17 +5,16 @@
 //!   table it commits; an edit forgets it. Planning over cached heads reads no store object, so a
 //!   warm rerun costs one catalog transaction (docs/requests.md `run.warm`).
 //! - A table's lease is skipped when every live fragment has coverage of every column the lease
-//!   writes under its op key (`fg_logic::commit::per_row` decides `Covered` from the same rows on a
-//!   node).
+//!   writes under its recipe key, computed from the files the column reads now (`keep::reads`; a
+//!   node decides the same from the same rows).
 //! - `LeaseState` is everything a lease's stages read from the catalog at V, in one batched read.
 
 use crate::jobs::ControlError;
 use arrow_array::cast::AsArray;
-use fg_logic::commit::{Decision, per_row};
 use fg_logic::ir::{GraphSpec, Name, Node, Selection};
 use fg_logic::refuse::{self, Facts, Recorded};
 use fg_model::ids::{FileId, JobId, Key, TableId};
-use fg_model::record::{Coverage, File, Job, JobState};
+use fg_model::record::{Coverage, File, Job, JobState, Recipe};
 use fg_model::rpc::{Submit, WorkerDef};
 use fg_model::wire::{Env, LeaseState, LiveInput, RunRef};
 use fg_model::{Error, Result};
@@ -181,23 +180,18 @@ pub fn op_keys(graph: &fg_logic::ir::GraphSpec, names: &[Name]) -> Vec<Key> {
     names.iter().filter_map(op).collect()
 }
 
-/// Whether every live fragment of a table has coverage of each `(column, recipe key)`.
-pub fn covered(files: &[File], coverage: &[Coverage], columns: &[(String, Key)]) -> bool {
+/// Whether every live fragment of a table has coverage of each `(column, recipe key)`, computed
+/// from what the column reads now (`keep::reads`).
+pub fn covered(files: &[File], coverage: &[Coverage], columns: &[(String, Key)], recipes: &[Recipe]) -> bool {
     let fragments = files.iter().filter(|f| f.column_name.is_none()).map(|f| f.id);
     let by: HashMap<(FileId, &str), &Coverage> =
         coverage.iter().map(|c| ((c.fragment, c.column_name.as_str()), c)).collect();
     fragments.into_iter().all(|f| {
         columns.iter().all(|(column, key)| {
             let Some(c) = by.get(&(f, column.as_str())) else { return false };
-            let files_read: Vec<FileId> = c.files_read.split(',').filter_map(file_id).collect();
-            per_row(Some((c.recipe, &files_read)), &[f], &[*key], None) == Decision::Covered
+            c.recipe == *key && c.files_read == fg_store::keep::reads(column, f, recipes, files)
         })
     })
-}
-
-/// `f<n>` as a file id.
-fn file_id(name: &str) -> Option<FileId> {
-    name.strip_prefix('f')?.parse().ok().map(FileId)
 }
 
 /// What the stages of a lease on `table` read at V: the files and recipes of every input, the

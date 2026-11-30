@@ -13,9 +13,9 @@ use arrow_array::cast::AsArray;
 use arrow_array::{BooleanArray, RecordBatch};
 use fg_logic::ir::{self, LeaseIr, Name, Node, OpSpec, Param};
 use fg_logic::keys;
-use fg_model::ids::{FileId, GenId, Key, Pos, TableId};
+use fg_model::ids::{FileId, Key, Pos, TableId};
 use fg_model::record::{Coverage, File};
-use fg_model::wire::{Follower, Mark, Msg, Region, RunRef, Stolen};
+use fg_model::wire::{Mark, Msg, RunRef};
 use fg_model::{Error, Result};
 use fg_store::objstore::Store;
 use futures::stream::BoxStream;
@@ -85,7 +85,8 @@ pub(crate) fn stages(lease: &Lease, ir: &LeaseIr) -> Result<Vec<Stage>> {
     }
     let state = &lease.state;
     let keeps = |k: Key| state.keeps.iter().chain(&lease.options.keep).filter(move |(n, _)| *n == k);
-    let mut stages = vec![];
+    let files: Vec<File> = state.files.iter().filter(|f| f.table_id == lease.table).cloned().collect();
+    let mut stages: Vec<Stage> = vec![];
     for name in names {
         let (Name::Column { column, .. }, Some(Node::Column { op, params, constants, store })) =
             (name, ir.graph.nodes.get(name))
@@ -97,6 +98,14 @@ pub(crate) fn stages(lease: &Lease, ir: &LeaseIr) -> Result<Vec<Stage>> {
         (st.constants, st.store) = (constants.0.to_vec(), *store);
         st.keys.extend(keeps(op.op_key).flat_map(|(_, kept)| kept.iter().copied()));
         st.coverage = state.coverage.iter().filter(|c| c.table_id == lease.table).cloned().collect();
+        // Coverage holds while what the column read is current and no stage it reads reruns there.
+        let mut read = vec![];
+        crate::stamp::leaves(&st.params, &mut read);
+        let upstream = stages.iter().filter(|u: &&Stage| read.iter().any(|r| r.0 == u.column));
+        let upstream: Vec<BTreeSet<FileId>> = upstream.map(crate::stamp::covered).collect();
+        let now = |c: &Coverage| fg_store::keep::reads(&c.column_name, c.fragment, &state.recipes, &files);
+        let open = |c: &Coverage| upstream.iter().any(|u| !u.contains(&c.fragment)) || c.files_read != now(c);
+        st.coverage.retain(|c| c.column_name != *column || !open(c));
         let runs = state.cache.iter().filter(|(k, _)| st.keys.contains(k));
         st.cache = runs.flat_map(|(k, runs)| runs.iter().map(|r| cache_file(r, *k, column))).collect();
         let workers = lease.env.workers.iter().find(|w| w.ops.iter().any(|l| l.op == op.name));
@@ -228,29 +237,6 @@ impl Fragments {
     }
 }
 
-/// Answers the lease's control messages while its drivers work: a new follower set goes to the
-/// push, a steal of gen `generation` gives up the fragments not opened yet and answers `Stolen` on
-/// `replies`. `Notice`s name committed parts, not files, so they prune no dep (deps are only extra).
-pub(crate) async fn control(
-    mut control: mpsc::Receiver<Msg>,
-    (generation, table): (GenId, TableId),
-    queue: Queue,
-    replies: Option<mpsc::Sender<Msg>>,
-    followers: mpsc::Sender<Vec<Follower>>,
-) {
-    while let Some(msg) = control.recv().await {
-        match (msg, &replies) {
-            (Msg::Followers(f), _) if f.table == table => drop(followers.try_send(f.followers)),
-            (Msg::Steal(s), Some(replies)) if s.generation == generation => {
-                let gave = queue.steal(&s.take.fragments.unwrap_or_default());
-                let gave = Region { fragments: Some(gave), ..Region::default() };
-                drop(replies.send(Msg::Stolen(Stolen { generation, gave, read_to: vec![] })).await);
-            }
-            _ => {}
-        }
-    }
-}
-
 fn committed(
     store: Store,
     lease: &Lease,
@@ -289,7 +275,6 @@ fn committed(
 /// A pass over one input from its start, for drivers that read it again (`iter()` per pass): its
 /// committed rows at the lease version in `_pos` order, then `Mark::End`. Rows committed after the
 /// lease version reach a pass through the live edge only, once. `region`: the lease's region applies.
-#[cfg_attr(not(test), expect(dead_code, reason = "the Range driver's second pass reads it (N-chain R7)"))]
 pub(crate) struct Rescan {
     store: Store,
     lease: Arc<Lease>,
@@ -297,7 +282,6 @@ pub(crate) struct Rescan {
     region: bool,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the Range driver's second pass reads it (N-chain R7)"))]
 impl Rescan {
     pub(crate) fn new(store: Store, lease: Arc<Lease>, spec: &InputSpec, region: bool) -> Rescan {
         let columns = listed(spec);

@@ -152,8 +152,7 @@ async fn run(w: &Arc<Worker>, start: Start, retries: u32, (chunk, hold): (usize,
             tokio::task::yield_now().await;
         }
     }
-    r.feed(Event::End { input: 0 }, &mut s).await.unwrap();
-    r.finish(&mut s).await.unwrap();
+    r.finish(&mut s).await.unwrap(); // ends the input
     s
 }
 #[tokio::test]
@@ -206,6 +205,7 @@ async fn actor_route_calls_retry_per_the_ops_retries() {
         assert!(reply.contains(want), "{fails} raises, {retries} attempts: {reply}");
         assert_eq!(sink.links().len(), ok as usize, "a checkpoint reply is in before the reply resolves");
         assert_eq!(sink.2, [1].repeat(ok as usize), "committed with the call's log row before replying");
+        assert!(sink.0.iter().all(|b| b.column_by_name("_id").is_some()), "log rows have an _id");
     }
 }
 #[tokio::test]
@@ -219,7 +219,7 @@ async fn links_hold_the_rows_the_worker_consumed() {
 async fn second_passes_and_restarts_past_the_hold_read_the_store_again() {
     let ys =
         |s: &Sunk| s.0.iter().map(|b| b.column(0).as_primitive::<Int64Type>().value(0)).collect::<Vec<_>>();
-    let s = run(&Arc::new(Worker(Mutex::default(), None, 0, true)), Start::default(), 0, (1, HOLD)).await;
+    let s = run(&Arc::new(Worker(Mutex::default(), Some(9), 1, true)), Start::default(), 1, (1, HOLD)).await;
     assert_eq!(ys(&s), [1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6].map(|x| 10 * x), "pass 1 from the store");
     assert!(s.outs("Chain")[0].contains("Returned"));
     // Holding nothing, the restart after link 0 reads rows 3.. from the store, and live rows it

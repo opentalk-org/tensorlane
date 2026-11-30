@@ -1,0 +1,178 @@
+//! The chain and actor drivers of a lease: a `Range` per source or stream call, `Buckets` per
+//! `by=` call, a `Rank` per `count=N` rank, and the actor an actor lease hosts.
+
+use crate::actor::{Actor, Asks};
+use crate::bucket::{self, Buckets};
+use crate::chain::{Spec as ChainSpec, Start, Stream as ChainStream};
+use crate::drivers::slots;
+use crate::engine::{Driver, Event, InputSpec, Lease, Node, Sink};
+use crate::range::Range;
+use arrow_array::{RecordBatch, RecordBatchOptions, UInt32Array};
+use arrow_schema::Schema;
+use fg_logic::ir::{LeaseIr, Name, Node as IrNode, Param};
+use fg_logic::keys;
+use fg_model::ids::Key;
+use fg_model::record::ChainKind;
+use fg_model::rpc::WorkerDef;
+use fg_model::wire::Msg;
+use fg_model::{Error, Result};
+use futures::future::BoxFuture;
+use lance::deps::datafusion::arrow::compute::take_record_batch;
+use std::sync::Arc;
+
+/// The actor an actor lease hosts, and the calls routed to it (`actor/<name>/<seq>/<ticket>`,
+/// the ticket being the lease's `region.session`). Its chain is keyed by its init call
+/// (`cell_key(op_key, constants, [])`) and starts where the lease's stored chain says. `resume` is
+/// not in the IR yet: the session runs without it.
+pub(crate) async fn actor(node: &Node, lease: &Lease, ir: &LeaseIr) -> Result<Option<(Actor, Asks)>> {
+    for name in &ir.run {
+        let (Name::Actor(named), Some(IrNode::Actor { op, params, constants })) =
+            (name, ir.graph.nodes.get(name))
+        else {
+            continue;
+        };
+        let params: Vec<(String, Param)> = params.clone().into_iter().collect();
+        let one = RecordBatchOptions::new().with_row_count(Some(1));
+        let row = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &one)?;
+        let init = crate::stamp::args(&params, &row, &[0])?;
+        let call_key = keys::cell_key(&op.op_key, &constants.0, &[]);
+        let host = Arc::new(calls_on(node, lease, op).await?);
+        let actor = Actor::new(op.clone(), init, false, host, start(lease, call_key));
+        let ticket = lease.region.session.clone().unwrap_or_default();
+        return Ok(Some((actor, node.host.actors.open(named, lease.generation, &ticket))));
+    }
+    Ok(None)
+}
+
+/// Rank `r` of a `count=N` group, the lease's region: input row j in table order goes to rank
+/// `j mod N`, so this rank's chain reads rows `j ≡ r`. The ranks' group links are not closed here:
+/// each rank runs in a lease of its own.
+struct Rank {
+    range: Range,
+    r: u32,
+    n: u32,
+    /// Input rows seen: the next row's j.
+    next: u64,
+}
+
+impl Driver for Rank {
+    fn inputs(&self) -> Vec<InputSpec> {
+        Driver::inputs(&self.range)
+    }
+    fn event<'a>(&'a mut self, mut ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        if let Msg::Rows { batch, .. } = &mut ev.msg {
+            let (j, n, r) = (self.next, self.n as u64, self.r as u64);
+            let mine: Vec<u32> =
+                (0..batch.num_rows() as u64).filter(|i| (j + i) % n == r).map(|i| i as u32).collect();
+            self.next += batch.num_rows() as u64;
+            match take_record_batch(batch, &UInt32Array::from(mine)) {
+                Ok(b) => *batch = b,
+                Err(e) => return Box::pin(std::future::ready(Err(e.into()))),
+            }
+        }
+        Driver::event(&mut self.range, ev, sink)
+    }
+    fn round<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        Driver::round(&mut self.range, sink)
+    }
+    fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        Driver::finish(&mut self.range, sink)
+    }
+}
+
+/// The chain drivers of a lease: a `Range` per source or stream call (a value op, or a
+/// row-producing op with no row input) and `Buckets` per `by=` call. Each starts fresh at link 0:
+/// the lease carries no stored link decisions yet.
+pub(crate) async fn chains(node: &Node, lease: &Lease, ir: &LeaseIr) -> Result<Vec<Box<dyn Driver>>> {
+    let mut drivers: Vec<Box<dyn Driver>> = vec![];
+    for (spec, call_key, split) in calls(lease, ir)? {
+        let host: Arc<dyn bucket::Host> = Arc::new(calls_on(node, lease, &spec.op).await?);
+        let range = |spec| Range::new(spec, host.clone(), start(lease, call_key));
+        let starts = || lease.state.chains.iter().cloned().map(Into::into).collect();
+        drivers.push(match split {
+            Split::One => Box::new(range(spec)),
+            Split::By(by) => {
+                Box::new(Buckets::new(spec, host.clone(), call_key, &by, lease.blocks.start, starts()))
+            }
+            Split::Rank(r, n) => Box::new(Rank { range: range(spec), r, n, next: 0 }),
+        });
+    }
+    Ok(drivers)
+}
+
+/// The host of a chain driver of `op` in `lease`.
+async fn calls_on(node: &Node, lease: &Lease, op: &fg_logic::ir::OpSpec) -> Result<crate::upload::Calls> {
+    let (store, lease) = (node.store.clone(), Arc::new(lease.clone()));
+    Ok(crate::upload::Calls { slots: slots(node, &lease.env, op, 1).await?, store, lease })
+}
+
+/// Where call `call_key` starts: its stored start in the lease, else fresh at link 0 of the lease's block.
+pub(crate) fn start(lease: &Lease, call_key: Key) -> Start {
+    let stored = lease.state.chains.iter().find(|s| s.call_key == call_key).cloned().map(Into::into);
+    stored.unwrap_or(Start { call_key, block: lease.blocks.start, ..Default::default() })
+}
+
+/// How a chain call splits its input.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Split {
+    One,
+    /// `by=` buckets on the column.
+    By(String),
+    /// Rank r of a `count=N` group (r, N).
+    Rank(u32, u32),
+}
+
+/// The chain calls of a lease: their spec, call key and split.
+pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<(ChainSpec, Key, Split)>> {
+    let mut calls = vec![];
+    for name in &ir.run {
+        let (op, params, constants, by, value) = match (name, ir.graph.nodes.get(name)) {
+            (Name::Value(v), Some(IrNode::Value { op, params, constants })) => {
+                (op, params, constants, None, Some(v))
+            }
+            (_, Some(IrNode::Rows { op, params, constants, over: None, by, .. })) => {
+                (op, params, constants, by.as_ref(), None)
+            }
+            _ => continue,
+        };
+        let head = |t: &str| lease.heads.iter().find(|h| h.0 == t);
+        let (mut streams, mut others, mut keys) = (vec![], vec![], vec![]);
+        for (param, p) in params {
+            let Param::Stream { table, column, .. } = p else {
+                others.push((param.clone(), p.clone()));
+                continue;
+            };
+            let h = head(table.as_str())
+                .ok_or_else(|| Error::Invalid(format!("the lease has no head of {table}")))?;
+            keys.push(keys::stream_key(h.1, column.as_deref()));
+            let (param, table, columns) = (param.clone(), table.clone(), column.iter().cloned().collect());
+            streams.push(ChainStream { param, table, id: h.1, columns });
+        }
+        let one = RecordBatchOptions::new().with_row_count(Some(1));
+        let args = crate::stamp::args(
+            &others,
+            &RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &one)?,
+            &[0],
+        )?;
+        let mut call_key = keys::cell_key(&op.op_key, &constants.0, &keys);
+        let mut split = by.cloned().map_or(Split::One, Split::By);
+        let lists = |w: &&WorkerDef| w.ops.iter().any(|l| l.op == op.name);
+        let n = lease.env.workers.iter().filter(lists).map(|w| w.count).max().unwrap_or(1);
+        if n > 1 && split == Split::One && !streams.is_empty() && value.is_none() {
+            let (r, of) =
+                lease.region.rank.ok_or_else(|| Error::Invalid("a count=N lease has no rank".into()))?;
+            (call_key, split) = (keys::bucket_key(&keys::group_key(&call_key, of), r), Split::Rank(r, of));
+        }
+        let read_version =
+            streams.first().and_then(|s| head(s.table.as_str())).and_then(|h| h.2).unwrap_or(0);
+        let kind = match (&split, streams.is_empty()) {
+            (Split::Rank(..), _) => ChainKind::Group,
+            (_, true) => ChainKind::Source,
+            (_, false) => ChainKind::Stream,
+        };
+        let (op, value, retries) = (op.clone(), value.cloned(), op.exec.retries);
+        let spec = ChainSpec { op, kind, streams, args, read_version, value, retries };
+        calls.push((spec, call_key, split));
+    }
+    Ok(calls)
+}

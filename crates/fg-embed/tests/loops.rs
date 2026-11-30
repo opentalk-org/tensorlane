@@ -1,14 +1,12 @@
 use arrow_array::{ArrayRef, Int64Array, LargeBinaryArray, RecordBatch, cast::AsArray, types::Int64Type};
 use fg_embed::{Config, Embed};
-use fg_link::{Link, Stream};
 use fg_logic::ir::{GraphSpec, Name, Node, OpSpec, Param, Target};
-use fg_model::wire::{Checkpoint, Input, Mark, Msg, Pass, Yield};
-use fg_model::{fleet::LinkRow, ids::Key, record::JobState, record::Query};
+use fg_model::{fleet::LinkRow, ids::Key, record::JobState, record::Query, rpc::Rpc, wire::*};
 use fg_store::{catalog::Catalog, objstore::Store};
 use fg_testkit::TempStore;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 /// `trainer`: policy 0, then a policy and a checkpoint per sample, up to 6; `actor`: a sample per policy.
-async fn serve(s: Stream, trainer: bool) {
+async fn serve(s: fg_link::Stream, trainer: bool) {
     let batch = |name: &str, a: ArrayRef| RecordBatch::try_from_iter([(name, a)]).unwrap();
     let y = |name: &str, v: i64| {
         Msg::Yield(Yield { row: 0, read: vec![], body: batch(name, Arc::new(Int64Array::from(vec![v]))) })
@@ -24,7 +22,7 @@ async fn serve(s: Stream, trainer: bool) {
         }
         let next = if done { None } else { s.recv().await.ok().flatten() };
         let Some(Msg::Input(Input { end, body, .. })) = next else { return };
-        for v in body.column(0).as_primitive::<Int64Type>().values() {
+        for v in body.columns().first().map_or(&[][..], |c| c.as_primitive::<Int64Type>().values()) {
             n += 1;
             out.extend(if trainer { vec![y("p", n), ckpt(n)] } else { vec![y("s", *v)] });
         }
@@ -34,7 +32,7 @@ async fn serve(s: Stream, trainer: bool) {
 }
 async fn worker() {
     let Ok(path) = std::env::var(fg_link::WORKER_ENV) else { return };
-    let link = Link::dial(path.as_ref()).await.unwrap();
+    let link = fg_link::Link::dial(path.as_ref()).await.unwrap();
     while let Some(s) = link.accept().await {
         tokio::spawn(async move {
             if let Ok(Some(Msg::Call(call))) = s.recv().await {
@@ -65,8 +63,8 @@ async fn run_loop(test: &str) -> (Embed, Catalog, String, TempStore) {
     }
     let job = p.run(&g).await.unwrap();
     let state = tokio::time::timeout(Duration::from_secs(20), p.wait(&job)).await.map(Result::unwrap);
-    let status = p.rpc(fg_model::rpc::Rpc::Status { job }, vec![]).await.unwrap().0;
-    assert_eq!(state, Ok(JobState::Succeeded), "the loop ends when the trainer returns: {status:?}");
+    let why = p.rpc(Rpc::Status { job }, vec![]).await;
+    assert_eq!(state, Ok(JobState::Succeeded), "the loop ends when the trainer returns: {why:?}");
     (p, cat, job.to_string(), s)
 }
 #[tokio::test]

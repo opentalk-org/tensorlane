@@ -107,9 +107,6 @@ impl Range {
     /// Handles one input event: hashed and sent to the worker, or only hashed while a stored
     /// link is checked for a cutoff.
     pub async fn feed(&mut self, ev: Event, sink: &mut dyn Sink) -> Result<()> {
-        if let Event::Rows { batch, .. } = &ev {
-            eprintln!("DBG feed rows {:?}", crate::chain::positions(batch).map(|p| p.len()));
-        }
         if self.status != ChainStatus::Open {
             return Ok(());
         }
@@ -255,10 +252,6 @@ impl Range {
     }
 
     async fn reply(&mut self, msg: Result<Option<Msg>>, sink: &mut dyn Sink) -> Result<()> {
-        eprintln!(
-            "DBG reply {:?}",
-            msg.as_ref().map(|m| m.as_ref().map(|m| format!("{m:?}").chars().take(60).collect::<String>()))
-        );
         match msg {
             Ok(Some(Msg::Pass(p))) => {
                 let i = self.spec.streams.iter().position(|s| s.param == p.param);
@@ -364,14 +357,10 @@ impl Range {
         }
     }
 
-    /// A source starts at the first round; then ready replies are handled.
+    /// The call starts by the first round, before any input (a loop member yields first); then
+    /// ready replies are handled.
     pub async fn round(&mut self, sink: &mut dyn Sink) -> Result<()> {
-        eprintln!("DBG round");
-        if self.spec.streams.is_empty()
-            && self.run.is_none()
-            && self.cutoff.is_none()
-            && self.status == ChainStatus::Open
-        {
+        if self.run.is_none() && self.cutoff.is_none() && self.status == ChainStatus::Open {
             self.start().await?;
         }
         self.replies(sink, None).await.map(drop)
@@ -379,7 +368,6 @@ impl Range {
 
     /// Every input ended: ends those not ended yet and waits for the call's end.
     pub async fn finish(&mut self, sink: &mut dyn Sink) -> Result<()> {
-        eprintln!("DBG finish");
         for i in 0..self.spec.streams.len() as u32 {
             if !self.ended.contains(&i) {
                 self.feed(Event::End { input: i }, sink).await?;

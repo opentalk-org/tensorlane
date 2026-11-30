@@ -324,13 +324,8 @@ impl crate::bucket::Host for Calls {
     fn actor(&self, init: fg_model::wire::Init) -> BoxFuture<'_, Result<Box<dyn crate::bucket::Reply>>> {
         Box::pin(async move { Ok(Box::new(self.slots.actor(init).await?) as Box<dyn crate::bucket::Reply>) })
     }
-}
-
-impl Calls {
-    /// A second pass over input `table`: its committed rows at the lease version, then `Mark::End`
-    /// (N-chain R7: `Host::rescan` forwards here once the trait has it).
-    #[expect(dead_code, reason = "N-chain's Range calls it through `Host::rescan` (R7)")]
-    pub(crate) fn rescan(&self, table: TableId) -> futures::stream::BoxStream<'static, Result<Msg>> {
+    /// A second pass over input `table`: its committed rows at the lease version, then `Mark::End`.
+    fn rescan(&self, table: TableId) -> futures::stream::BoxStream<'static, Result<Msg>> {
         let spec = crate::engine::InputSpec { table, ordered: true, columns: vec![] };
         crate::feed::Rescan::new(self.store.clone(), self.lease.clone(), &spec, false).pass()
     }

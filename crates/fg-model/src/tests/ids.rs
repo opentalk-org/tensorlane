@@ -61,12 +61,13 @@ fn pos_rows_order_lexicographically() {
     let sorted = ps(". i -5,3 -1 0 0,i 0,-1 0,0 0,0,7 0,1 2 M");
     let list = Pos::to_arrow(&sorted);
     assert_eq!(list.data_type(), &pos_type());
+    assert!(matches!(pos_type(), DataType::List(f) if f.is_nullable()), "items are nullable, as specified");
     let rows = Pos::rows(&list).unwrap();
     for (i, w) in sorted.windows(2).enumerate() {
         assert!(w[0] < w[1] && rows.row(i) < rows.row(i + 1), "{w:?}");
     }
     assert_eq!(Pos::from_arrow(&list).unwrap(), sorted);
-    let nulls = ListArray::new_null(Arc::new(Field::new_list_field(DataType::Int64, false)), 1);
+    let nulls = ListArray::new_null(Arc::new(Field::new_list_field(DataType::Int64, true)), 1);
     assert!(Pos::from_arrow(&nulls).is_err());
 }
 

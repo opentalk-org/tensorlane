@@ -8,9 +8,9 @@
 
 use crate::Ctx;
 use crate::catalog::{Advance, Catalog, RoundRecord, on};
-use crate::cellrun_io;
 use crate::objstore::Store;
 use crate::tables::{FileKind, FileRef, VERSION, deletions, write_fragment};
+use crate::{cellrun_io, keep};
 use arrow_array::RecordBatch;
 use fg_model::formats::CellRun;
 use fg_model::ids::{FileId, JobId, RowAddr, TableId};
@@ -153,10 +153,9 @@ async fn put_manifest(
     Ok(manifest)
 }
 
-/// The Lance operation of `c` over `old`: new fragments and deletion vectors, the vectors read
-/// and written in parallel (inline ones cost no request).
 /// The Lance operation of `c` over `old`: a rewrite when it replaces fragments (`replaced`, a
-/// compaction), else an append, or an update when it deletes rows.
+/// compaction), else an append, or an update when it deletes rows (vectors read and written in
+/// parallel; inline ones cost no request).
 async fn operation(
     store: &Store,
     c: &Change,
@@ -269,6 +268,14 @@ async fn step(
         let rows = rows_of(f.fragment()).map(|r| r as u64);
         let covered = rows.zip(recipe).and_then(|(rows, r)| cellrun_io::coverage(c.table, f, rows, r, None));
         coverage.extend(covered);
+    }
+    if !coverage.is_empty() {
+        let before = if let Some(h) = &head { catalog.files(c.table, h.version).await? } else { vec![] };
+        let live = before.into_iter().chain(files.clone()).filter(|f| !replaced.contains(&f.fragment));
+        let live: Vec<_> = live.collect();
+        for v in &mut coverage {
+            v.files_read = keep::reads(&v.column_name, v.fragment, &recipes, &live);
+        }
     }
     let rows = fragments.iter().map(|f| f.rows).sum();
     let kind = if c.job.is_some() { VersionKind::Job } else { VersionKind::Edit };

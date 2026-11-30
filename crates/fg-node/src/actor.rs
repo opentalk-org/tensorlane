@@ -226,7 +226,8 @@ impl Actor {
         self.host.actor(Init { instance, entry, seed, body }).await
     }
 
-    /// One log row at `[block, seq]`: method, and args and reply as Arrow IPC bytes.
+    /// One log row at `[block, seq]`, `_id` `<call key>/<block>.<seq>` like a chain yield's: method,
+    /// and args and reply as Arrow IPC bytes.
     async fn log(
         &mut self,
         seq: u64,
@@ -241,6 +242,7 @@ impl Actor {
         let ipc = |b: Option<&RecordBatch>| b.map(crate::range::ipc).transpose();
         let bytes = |b: Option<Vec<u8>>| Arc::new(BinaryArray::from_opt_vec(vec![b.as_deref()])) as ArrayRef;
         let cols = [
+            ("_id", text(Some(format!("{}/{}.{seq}", self.chain.call_key, self.chain.block)))),
             ("seq", Arc::new(Int64Array::from(vec![seq as i64])) as ArrayRef),
             ("method", text(Some(method.to_owned()))),
             ("args", bytes(ipc(Some(args))?)),

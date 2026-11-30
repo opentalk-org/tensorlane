@@ -8,9 +8,7 @@ import pytest
 
 import fieldgraph as fg
 
-pytestmark = pytest.mark.skip(
-    reason="MVP 4: loops run once C plans loop components and N-cell drives them (R3)"
-)
+pytestmark = pytest.mark.skip(reason="MVP 4: loops run once a loop driver routes members' rows (N-chain R26)")
 
 
 @dataclasses.dataclass

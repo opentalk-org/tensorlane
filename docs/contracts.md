@@ -400,7 +400,7 @@ System tables are generic-provider queries over these rows (`system.rs` `TABLES`
 | Column | Arrow type |
 | --- | --- |
 | `_id` | utf8 |
-| `_pos` | list<int64> |
+| `_pos` | list<int64> (nullable items, as `pa.list_(pa.int64())`; values never null) |
 | `_job` | utf8 |
 | `_parent` | utf8 (parent `_id`) |
 | `_call` | utf8 |

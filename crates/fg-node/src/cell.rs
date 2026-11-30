@@ -330,12 +330,14 @@ impl Driver for Cell {
             match ev.msg {
                 Msg::Rows { batch, file } => {
                     sink.read(&[file]);
+                    let start = sink.starting.take();
                     let work = {
                         let shared = shared.clone();
                         async move { shared.compute(batch).await }
                     };
                     self.order.spawn(permit, work, move |stages| {
                         Box::pin(async move {
+                            start.inspect(|q| q.started());
                             let batch = shared.release(stages)?;
                             if batch.num_rows() > 0 {
                                 drop(edge.send(Msg::Rows { batch, file }).await);

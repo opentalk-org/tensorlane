@@ -261,14 +261,14 @@ impl PosRange {
 
 /// The Arrow type of `_pos`.
 pub fn pos_type() -> DataType {
-    DataType::List(Arc::new(Field::new_list_field(DataType::Int64, false)))
+    DataType::List(Arc::new(Field::new_list_field(DataType::Int64, true)))
 }
 
 impl Pos {
     pub fn to_arrow(positions: &[Pos]) -> ListArray {
         let offsets = OffsetBuffer::from_lengths(positions.iter().map(|p| p.0.len()));
         let values = Int64Array::from_iter_values(positions.iter().flat_map(|p| p.0.clone()));
-        let item = Arc::new(Field::new_list_field(DataType::Int64, false));
+        let item = Arc::new(Field::new_list_field(DataType::Int64, true));
         ListArray::new(item, offsets, Arc::new(values), None)
     }
 

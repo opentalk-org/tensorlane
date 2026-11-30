@@ -62,11 +62,8 @@ async fn silent_node_is_fenced_with_its_frontier_and_relet() {
     let _beats = hello(&n, "n1", false).await;
     run(&c).await;
     let (stream, l) = lease(&n).await;
-    let q = Rpc::Sql {
-        query: "SELECT CAST(leases[1]['generation'] AS BIGINT) FROM fg.nodes WHERE id = 'n1'".into(),
-        params: String::new(),
-        ir: None,
-    };
+    let query = "SELECT CAST(leases[1]['generation'] AS BIGINT) FROM fg.nodes WHERE id = 'n1'".into();
+    let q = Rpc::Sql { query, params: String::new(), ir: None };
     let rows = c.control(q, vec![]).await.unwrap().rows;
     use arrow_array::cast::AsArray;
     let listed = rows[0].column(0).as_primitive::<arrow_array::types::Int64Type>().value(0);
@@ -85,12 +82,9 @@ async fn a_failed_lease_fails_its_job() {
     let (c, _store) = coordinator().await;
     let job = run(&c).await;
     let (stream, l) = lease(&node(&c).await).await;
-    let failure = fg_model::wire::Failure { kind: fg_model::wire::ErrorKind::Arrow, message: "boom".into() };
-    let ended = fg_model::wire::Ended {
-        generation: l.generation,
-        last: vec![],
-        outcome: fg_model::wire::Outcome::Failed(failure),
-    };
+    use fg_model::wire::{Ended, ErrorKind, Failure, Outcome};
+    let outcome = Outcome::Failed(Failure { kind: ErrorKind::Arrow, message: "boom".into() });
+    let ended = Ended { generation: l.generation, last: vec![], outcome };
     stream.send(Msg::Ended(ended)).await.unwrap();
     let (state, why) = c.0.status(job, crate::control::Wait::End).await.unwrap();
     assert!(state == fg_model::record::JobState::Failed && why.unwrap().contains("boom"), "not Succeeded");
@@ -102,21 +96,25 @@ async fn a_round_naming_a_retired_pack_is_refused_for_a_rewrite() {
     run(&c).await;
     let n = node(&c).await;
     let (_lease, l) = lease(&n).await;
-    // A pack nothing names: a whole GC sweep marks it, and a round naming it is refused.
-    c.0.put_blobs(&[crate::leases::tests::blob_rows(b"spare")]).await.unwrap();
-    let at = c.0.blob_at(&fg_store::blobs::hash(b"spare")).await.unwrap().unwrap();
-    let (id, table, generation) = (fg_model::formats::blob_span(&at).pack, l.table, l.generation);
+    // A writer's pack that no file names: a whole GC sweep marks it, and a round naming it is refused.
+    use fg_store::blobs::{PackWriter, hash, key};
+    let (mut pack, (table, generation)) = (PackWriter::new(FileId(7777)), (l.table, l.generation));
+    pack.push(key(&hash(b"x")).unwrap(), fg_deps_dylib::fg_deps::bytes::Bytes::from_static(b"x"));
+    let packs = vec![pack.finish(&c.0.store).await.unwrap()];
+    let publish = n.open(&format!("publish/{}/{}", generation.0, table.0)).await.unwrap();
+    let part = |seq| Part { generation, table, seq, packs: packs.clone(), ..Part::default() };
+    let answer = async |seq| {
+        publish.send(Msg::Part(Box::new(part(seq)))).await.unwrap();
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), publish.recv()).await;
+        got.unwrap().unwrap().unwrap()
+    };
+    // Reusing a live pack, again and again, commits.
+    assert!(matches!(answer(1).await, Msg::Ack { seq: 1, .. }));
+    assert!(matches!(answer(2).await, Msg::Ack { seq: 2, .. }));
     let plan = fg_store::gc::GcPlan { grace: u64::MAX / 2, ..Default::default() };
     fg_store::gc::sweep(&c.0.store, &c.0.catalog, &plan).await.unwrap();
-    let publish = n.open(&format!("publish/{}/{}", generation.0, table.0)).await.unwrap();
-    let packs = vec![fg_model::part::PackFile { id, size: 1, tail: 0..1 }];
-    let part = |seq| Part { generation, table, seq, packs: packs.clone(), ..Part::default() };
-    publish.send(Msg::Part(Box::new(part(1)))).await.unwrap();
-    let got = tokio::time::timeout(std::time::Duration::from_secs(5), publish.recv()).await;
-    let Ok(Ok(Some(Msg::Refused(r)))) = got else { panic!("a refusal: {got:?}") };
-    assert_eq!((r.seq, r.kind), (1, fg_model::wire::ErrorKind::Transient), "{r:?}");
-    // The writer sends it again: the stream takes seq 1 again, and (still marked) refuses it again.
-    publish.send(Msg::Part(Box::new(part(1)))).await.unwrap();
-    let got = tokio::time::timeout(std::time::Duration::from_secs(5), publish.recv()).await;
-    assert!(matches!(got, Ok(Ok(Some(Msg::Refused(ref r)))) if r.seq == 1), "{got:?}");
+    let Msg::Refused(r) = answer(3).await else { panic!("a refusal") };
+    assert_eq!((r.seq, r.kind), (3, fg_model::wire::ErrorKind::Transient), "{r:?}");
+    // The writer sends it again: the stream takes seq 3 again, and (still marked) refuses it again.
+    assert!(matches!(answer(3).await, Msg::Refused(r) if r.seq == 3));
 }

@@ -299,7 +299,8 @@ impl Procs {
             _ = exited.readable() => {
                 drop(tokio::time::timeout(EXIT_WAIT, async { if let Some(e) = err { drop(e.await) } }).await);
                 let tail = Vec::from(tail.lock().unwrap().clone()).join("\n");
-                Err(failed(&format!("exited before dialing; its stderr ended:\n{tail}")))
+                let status = child.try_wait().ok().flatten().map_or("exited".into(), |s| s.to_string());
+                Err(failed(&format!("{status} before dialing; its stderr ended:\n{tail}")))
             }
         };
         drop(std::fs::remove_file(&socket));

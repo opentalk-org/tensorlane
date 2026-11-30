@@ -166,6 +166,42 @@ fn types(parts: &[(JobId, &Part)]) -> Vec<(JobId, String)> {
     failed
 }
 
+/// `rows` with each column the table stores cast to its stored type (none before its first rows). A column whose type does
+/// not widen to it (the rule job outputs follow), or widens past it (a fragment column keeps its
+/// type), fails naming the column.
+pub(crate) async fn typed(
+    store: &Store,
+    catalog: &Catalog,
+    (t, table): (TableId, &str),
+    rows: &arrow_array::RecordBatch,
+) -> Result<arrow_array::RecordBatch> {
+    if catalog.head(t).await?.is_none() {
+        return Ok(rows.clone());
+    }
+    let ctx = fg_store::sql::context(store, catalog).await?;
+    let provider = ctx.table_provider(table).await.map_err(|e| Error::Failed(format!("table {table}: {e}")));
+    let stored = provider?.schema();
+    let (mut fields, mut columns) = (vec![], vec![]);
+    for (f, c) in rows.schema().fields().iter().zip(rows.columns()) {
+        let (n, t, name) = (f.name(), f.data_type(), fg_store::schema::type_name);
+        let have = match stored.field_with_name(n) {
+            Ok(have) if name(have.data_type()) != name(t) => have.data_type(),
+            _ => {
+                fields.push(f.clone());
+                columns.push(c.clone());
+                continue;
+            }
+        };
+        if &fg_store::schema::widen(n, have, t)? != have {
+            return Err(Error::Invalid(format!("column {n} is {have}: {t} values do not fit")));
+        }
+        columns.push(fg_store::schema::cast(n, c, have)?);
+        fields.push(std::sync::Arc::new(f.as_ref().clone().with_data_type(have.clone())));
+    }
+    let schema = Schema::new_with_metadata(fields, rows.schema().metadata().clone());
+    Ok(arrow_array::RecordBatch::try_new(std::sync::Arc::new(schema), columns)?)
+}
+
 pub fn value_type(t: &str) -> Result<DataType> {
     t.parse().map_err(|e| Error::Corrupt(format!("column type {t}: {e}")))
 }

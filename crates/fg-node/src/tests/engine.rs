@@ -165,7 +165,7 @@ async fn a_steal_gives_up_the_fragments_not_started() {
     assert!(ahead.is_err(), "5 opens only once a driver started 4");
     let ((control, rx), (replies, mut stolen)) = (mpsc::channel(1), mpsc::channel(1));
     let at = (GenId(1), TableId(1));
-    tokio::spawn(crate::feed::control(rx, at, queue.clone(), Some(replies), mpsc::channel(1).0));
+    tokio::spawn(answer(rx, at, queue.clone(), Some(replies), mpsc::channel(1).0));
     let take = Region { fragments: Some(vec![FileId(4), FileId(6), FileId(7)]), ..Region::default() };
     control.send(Msg::Steal(fg_model::wire::Steal { generation: GenId(1), take })).await.unwrap();
     let Some(Msg::Stolen(s)) = stolen.recv().await else { panic!("Stolen") };
