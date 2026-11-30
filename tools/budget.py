@@ -25,8 +25,7 @@ def is_test(p: Path) -> bool:
         p.name == "tests.rs"
         or p.name.endswith("_tests.rs")
         or "/tests/" in f"/{r}"
-        or r.startswith("crates/fg-testkit/")
-        or r.startswith("benches/")
+        or r.startswith(("crates/fg-testkit/", "benches/"))
         or (p.suffix == ".py" and p.name.startswith("test_"))
         or p.name == "conftest.py"
     )
@@ -43,9 +42,9 @@ def group(p: Path) -> str | None:
 
 def test_budgets() -> dict[str, int]:
     text = (ROOT / "docs/tests.md").read_text()
-    pairs = re.findall(r"^`([^`]+\.(?:rs|py))` — \*\*([\d,]+) lines\*\*", text, re.M)
+    pairs = re.findall(r"^`([^`]+\.(?:rs|py))` — \*\*([\d,]+) lines\*\*", text, re.MULTILINE)
     helpers = text.split("## Shared helpers", 1)[1].split("\n## ", 1)[0]
-    pairs += re.findall(r"^\| `([^`]+)`[^|]*\| [^|]+ \| ([\d,]+) \|", helpers, re.M)
+    pairs += re.findall(r"^\| `([^`]+)`[^|]*\| [^|]+ \| ([\d,]+) \|", helpers, re.MULTILINE)
     out: dict[str, int] = {}
     for path, n in pairs:
         out[path] = out.get(path, 0) + int(n.replace(",", ""))
