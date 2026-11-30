@@ -16,6 +16,13 @@ fg-coordinator = { path = "crates/fg-coordinator" }
 fg-node = { path = "crates/fg-node" }
 fg-embed = { path = "crates/fg-embed" }
 fg-testkit = { path = "crates/fg-testkit" }
+arrow-array = "59.2"
+async-trait = "0.1.92"
+futures = "0.3.34"
+lance = { version = "15.0.0", default-features = false }
+object_store = "0.14.2"
+tempfile = "3.27"
+tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -1,0 +1,184 @@
+//! Commit rounds through the whole local stack, with `stamp` served by this binary as a worker.
+
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use arrow_array::{cast::AsArray, types::Int64Type};
+use fg_embed::{Config, Embed};
+use fg_link::{Fault, Link};
+use fg_logic::ir::{GraphSpec, OpSpec};
+use fg_model::{key::Key, record::JobState, wire::Msg};
+use fg_node::Launcher;
+use fg_store::{catalog::Catalog, objstore::Store};
+use fg_testkit::{Op, Request, TempStore, eventually};
+use std::{sync::Arc, time::Duration, time::SystemTime};
+
+const DEADLINE: Duration = Duration::from_secs(10);
+const ROUND: Duration = Duration::from_millis(50);
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// Serves `stamp` (the time each row is computed) and exits, when re-executed as a worker.
+async fn worker() {
+    let path = std::env::var(fg_link::WORKER_ENV);
+    let Ok(path) = path else { return };
+    let link = Link::dial(path.as_ref()).await.unwrap();
+    while let Some(stream) = link.accept().await {
+        tokio::spawn(async move {
+            while let Some(Msg::Call(call)) = stream.recv().await.unwrap() {
+                let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos() as i64;
+                let y = (0..call.args.num_rows() as i64).map(|i| now + i);
+                let y: ArrayRef = Arc::new(Int64Array::from_iter_values(y));
+                let y = RecordBatch::try_from_iter([("y", y)]).unwrap();
+                stream.send(Msg::Batch(y)).await.unwrap();
+            }
+        });
+    }
+    std::process::exit(0);
+}
+struct Env {
+    s: TempStore,
+    cat: Catalog,
+    store: Store,
+    p: Embed,
+}
+/// A local project whose `rust-test` workers re-execute `test`.
+async fn open(test: &str, commit_interval: Duration) -> Env {
+    worker().await;
+    let s = TempStore::default();
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    let path = s.dir.path().join("catalog.sqlite");
+    let cat = Catalog::open(path.to_str().unwrap()).await.unwrap();
+    let mut config = Config::new(store.clone(), cat.clone());
+    let exe = std::env::current_exe().unwrap().display().to_string();
+    let argv = vec![exe, "--exact".into(), test.into(), "--nocapture".into()];
+    let lang = "rust-test".to_owned();
+    config.launchers = vec![Launcher { lang, argv }];
+    config.commit_interval = commit_interval;
+    let p = Embed::open(config).await.unwrap();
+    Env { s, cat, store, p }
+}
+/// A graph with column `y = stamp(x)` on `table`.
+fn stamp(table: &str) -> GraphSpec {
+    let mut g = GraphSpec::default();
+    let op = OpSpec {
+        name: "stamp".into(),
+        op_key: Key([5; 16]),
+        lang: "rust-test".into(),
+        entry: "stamp".into(),
+    };
+    g.column(table, "y", &op, &["x"]);
+    g
+}
+fn rows(rows: &[(&str, i64)]) -> RecordBatch {
+    let id: ArrayRef = Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0)));
+    let x: ArrayRef = Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1)));
+    RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap()
+}
+impl Env {
+    async fn define(&self, table: &str, r: &[(&str, i64)]) {
+        self.p.define(table, rows(r)).await.unwrap();
+    }
+    async fn sql(&self, q: &str) -> Vec<String> {
+        let mut out = vec![];
+        for b in self.p.sql(q).await.unwrap() {
+            let col = b.column(0).as_string::<i32>();
+            out.extend(col.iter().map(|v| v.unwrap_or("-").to_owned()));
+        }
+        out
+    }
+    async fn get(&self, table: &str, column: &str) -> Vec<Option<i64>> {
+        let values = self.p.get(table, column).await.unwrap();
+        values.as_primitive::<Int64Type>().iter().collect()
+    }
+    async fn dir(&self, table: &str) -> String {
+        let t = self.cat.table_id(table).await.unwrap().unwrap();
+        format!("{}/", self.store.table_path(t))
+    }
+}
+
+#[tokio::test]
+async fn multi_table_round_commits_together() {
+    // One round at job end commits all three views.
+    let e = open("multi_table_round_commits_together", HOUR).await;
+    e.define("t", &[("a", 1), ("b", 2)]).await;
+    let mut g = GraphSpec::default();
+    let views = ["v1", "v2", "v3"];
+    for v in views {
+        g.view(v, "SELECT _id, x FROM t");
+    }
+    let job = e.p.run(&g).await.unwrap();
+    let tables = "CAST(count(DISTINCT table_name) AS VARCHAR)";
+    let q = format!("SELECT {tables} FROM fg.versions WHERE job = '{job}'");
+    let all_or_none = eventually(DEADLINE, async || {
+        let seen = e.sql(&q).await;
+        assert!(seen == ["0"] || seen == ["3"], "{seen:?}");
+        seen == ["3"]
+    });
+    let (state, ()) = tokio::join!(e.p.wait(&job), all_or_none);
+    assert_eq!(state.unwrap(), JobState::Succeeded);
+    let dirs = futures::future::join_all(views.map(|v| e.dir(v))).await;
+    // The node writes data files; the coordinator writes manifests and deletions, reading no data.
+    for r in e.s.faults.take_requests() {
+        let file = dirs.iter().find_map(|d| r.path.strip_prefix(d));
+        let Some(file) = file else { continue };
+        let dir = file.split('/').next().unwrap();
+        let read_data = r.op == Op::Get && dir == "data" && !r.range.is_empty();
+        assert!(!read_data, "{r:?}");
+        let put_ok = ["data", "_versions", "_deletions"].contains(&dir);
+        assert!(r.op != Op::Put || put_ok, "{r:?}");
+    }
+}
+
+#[tokio::test]
+async fn stale_inflight_cell_after_update_is_never_visible() {
+    let e = open("stale_inflight_cell_after_update_is_never_visible", ROUND).await;
+    e.define("t", &[("a", 1), ("b", 2), ("c", 3)]).await;
+    let g = stamp("t");
+    e.p.links().inject("publish/stamp/", Fault::Hold);
+    let job = e.p.run(&g).await.unwrap();
+    eventually(DEADLINE, async || e.p.links().held("publish/stamp/") > 0).await;
+    // b's cell is computed for x = 2 and lands after b was re-inserted with x = 5.
+    e.p.update("t", "b", rows(&[("b", 5)])).await.unwrap();
+    e.p.links().clear("publish/stamp/");
+    assert_eq!(e.p.wait(&job).await.unwrap(), JobState::Succeeded);
+    let q = "SELECT CASE WHEN y IS NULL THEN '-' ELSE 'y' END FROM t ORDER BY _pos";
+    assert_eq!(e.sql(q).await, ["y", "-", "y"]);
+    let y = e.get("t", "y").await;
+    assert!(y[0].is_some() && y[1].is_none() && y[2].is_some(), "{y:?}");
+}
+
+#[tokio::test]
+async fn hit_reads_its_value_from_another_tables_file() {
+    let e = open("hit_reads_its_value_from_another_tables_file", ROUND).await;
+    for t in ["a", "b"] {
+        e.define(t, &[("r", 1), ("s", 2)]).await;
+    }
+    let first = e.p.run(&stamp("a")).await.unwrap();
+    assert_eq!(e.p.wait(&first).await.unwrap(), JobState::Succeeded);
+    let a = e.dir("a").await;
+    e.s.faults.take_requests();
+    let second = e.p.run(&stamp("b")).await.unwrap();
+    assert_eq!(e.p.wait(&second).await.unwrap(), JobState::Succeeded);
+    let reads = e.s.faults.take_requests();
+    // `stamp` never returns a value twice, so equal values are hits.
+    assert_eq!(e.get("b", "y").await, e.get("a", "y").await);
+    let from_a = |r: &&Request| r.op == Op::Get && r.path.starts_with(&a);
+    assert!(reads.iter().any(from_a), "{reads:?}");
+}
+
+#[tokio::test]
+async fn late_round_orders_by_position() {
+    let e = open("late_round_orders_by_position", ROUND).await;
+    e.define("a", &[("1", 1), ("2", 2)]).await;
+    e.define("b", &[("3", 3), ("4", 4)]).await;
+    let mut g = GraphSpec::default();
+    g.write("merged", "a");
+    g.write("merged", "b");
+    // a's rows rank first, but its part is held until b's part has committed.
+    e.p.links().inject("publish/a/", Fault::Hold);
+    let job = e.p.run(&g).await.unwrap();
+    let count = "SELECT CAST(count(*) AS VARCHAR) FROM merged";
+    eventually(DEADLINE, async || e.sql(count).await == ["2"]).await;
+    e.p.links().clear("publish/a/");
+    assert_eq!(e.p.wait(&job).await.unwrap(), JobState::Succeeded);
+    let x = e.get("merged", "x").await;
+    assert_eq!(x, [1, 2, 3, 4].map(Some));
+}

@@ -8,5 +8,12 @@ license.workspace = true
 fg-model.workspace = true
 fg-logic.workspace = true
 
+[dev-dependencies]
+fg-testkit.workspace = true
+arrow-array.workspace = true
+futures.workspace = true
+lance.workspace = true
+tokio.workspace = true
+
 [lints]
 workspace = true

@@ -7,6 +7,11 @@ publish = false
 
 [dependencies]
 fg-model.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+object_store.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

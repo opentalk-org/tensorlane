@@ -1,0 +1,108 @@
+//! Updates and literal sync re-insert rows into a new fragment and carry their cells there as one
+//! run, in the same version as the delete. Which cells are carried is `edit_rules`.
+
+use arrow_array::{ArrayRef, Int64Array, ListArray, RecordBatch, StringArray};
+use arrow_array::{cast::AsArray, types::Int64Type};
+use fg_model::{cellrun::CellRun, ids::FileId, ids::RowAddr, ids::TableId, key::Key};
+use fg_store::tables::{self, Carry, Change, FileKind, Reinsert};
+use fg_store::{catalog::Catalog, cellrun_io, objstore::Store, sql};
+use fg_testkit::TempStore;
+use std::sync::Arc;
+
+/// Rows `(_id, _pos, x)`.
+fn rows(rows: &[(&str, [i64; 2], i64)]) -> RecordBatch {
+    let id: ArrayRef = Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0)));
+    let pos = rows.iter().map(|r| Some(r.1.map(Some)));
+    let pos: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(pos));
+    let x: ArrayRef = Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2)));
+    RecordBatch::try_from_iter([("_id", id), ("_pos", pos), ("x", x)]).unwrap()
+}
+
+struct Env(TempStore, Store, Catalog, TableId);
+
+/// Table `t`: fragment 16 holds `ids` at `[1, i]` with `x = i + 1`, and run 17 holds committed
+/// cells `w = 100 (i + 1)` of a recipe that does not read `x`.
+async fn table(ids: &[&str]) -> Env {
+    let s = TempStore::default();
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    let path = s.dir.path().join("catalog.sqlite");
+    let catalog = Catalog::open(path.to_str().unwrap()).await.unwrap();
+    let t = catalog.create_table("t").await.unwrap();
+    let mut data = vec![];
+    for (i, id) in (0..).zip(ids) {
+        data.push((*id, [1, i], i + 1));
+    }
+    let n = data.len() as i64;
+    let run = CellRun {
+        fragment: FileId(16),
+        column: "w".into(),
+        op_key: Key([7; 16]),
+        offsets: (0..n as u32).collect(),
+        keys: (0..n).map(|i| Key([i as u8; 16])).collect(),
+        failed: vec![],
+        values: Arc::new(Int64Array::from_iter_values((1..=n).map(|x| 100 * x))),
+    };
+    catalog.set_recipe(t, "w", run.op_key).await.unwrap();
+    let data = tables::write_fragment(&store, t, FileId(16), &rows(&data)).await;
+    let cells = cellrun_io::write(&store, t, FileId(17), &run).await;
+    let change = Change {
+        table: t,
+        files: vec![data.unwrap(), cells.unwrap()],
+        deletes: vec![],
+    };
+    tables::commit(&store, &catalog, &[change]).await.unwrap();
+    Env(s, store, catalog, t)
+}
+
+/// Re-inserts `rows` for rows `delete` of fragment 16, carrying `w` of `(old offset, new row)`.
+/// Checks that it makes one version and writes fragment 19 and one cell run on it.
+async fn reinsert(e: &Env, delete: &[u32], rows: RecordBatch, carry: &[(u32, u32)]) {
+    let before = e.2.head(e.3).await.unwrap().unwrap();
+    let at = |offset| RowAddr::new(FileId(16), offset);
+    let (delete, ids) = (delete.iter().map(|&o| at(o)).collect(), 19..30);
+    let mut edit = Reinsert {
+        table: e.3,
+        delete,
+        rows,
+        carry: vec![],
+        ids,
+    };
+    for &(o, to) in carry {
+        let (from, column) = (at(o), "w".to_owned());
+        edit.carry.push(Carry { from, to, column });
+    }
+    let written = tables::reinsert(&e.1, &e.2, edit).await.unwrap();
+    assert_eq!(e.2.head(e.3).await.unwrap(), Some(before + 1));
+    let [data, cells] = &written[..] else {
+        panic!("{written:?}")
+    };
+    assert!(matches!(data.kind, FileKind::Fragment));
+    assert_eq!((data.id, cells.fragment()), (FileId(19), FileId(19)));
+}
+
+async fn rows_now(e: &Env) -> Vec<String> {
+    let q = "SELECT concat(_id, ':', x, ':', w) FROM t ORDER BY _pos";
+    let mut out = vec![];
+    for b in sql::query(&e.1, &e.2, q).await.unwrap() {
+        let col = b.column(0).as_string::<i32>();
+        out.extend(col.iter().map(|v| v.unwrap().to_owned()));
+    }
+    out
+}
+
+#[tokio::test]
+async fn update_reinserts_carried_cells_in_one_version() {
+    let e = table(&["a", "b", "c"]).await;
+    reinsert(&e, &[1], rows(&[("b", [1, 1], 5)]), &[(1, 0)]).await;
+    assert_eq!(rows_now(&e).await, ["a:1:100", "b:5:200", "c:3:300"]);
+}
+
+#[tokio::test]
+async fn literal_sync_reinserts_the_suffix_in_one_version() {
+    let e = table(&["a", "b", "c", "d"]).await;
+    // The literal becomes a, b, X, c, d: rows from k = 2 on are deleted and re-inserted after b.
+    let suffix = rows(&[("X", [2, 0], 9), ("c", [2, 1], 3), ("d", [2, 2], 4)]);
+    reinsert(&e, &[2, 3], suffix, &[(2, 1), (3, 2)]).await;
+    let after = ["a:1:100", "b:2:200", "X:9:", "c:3:300", "d:4:400"];
+    assert_eq!(rows_now(&e).await, after);
+}

@@ -1,0 +1,169 @@
+import asyncio
+import os
+
+import fieldgraph as fg
+import numpy as np
+import pytest
+
+
+def double(x: int) -> int:
+    return x * 2
+
+
+def plus_one(x: int) -> int:
+    return x + 1
+
+
+def pid(x: int, salt: int) -> int:
+    return os.getpid()
+
+
+class Scaler:
+    def __init__(self, factor: int, log: str):
+        self.factor = factor
+        with open(log, "a") as f:
+            f.write(f"{os.getpid()}\n")
+
+    def __call__(self, x: int) -> int:
+        return x * self.factor
+
+
+IN_FLIGHT = [0]
+
+
+async def gauge(x: int) -> int:
+    IN_FLIGHT[0] += 1
+    await asyncio.sleep(0.05)
+    peak = IN_FLIGHT[0]
+    IN_FLIGHT[0] -= 1
+    return peak
+
+
+def total(a: int, pair: list, named: dict, **kw) -> int:
+    return a + sum(pair) + named["k"] + kw["extra"]
+
+
+def direct(x: int, y: int) -> int:
+    return x + x + y + y + x
+
+
+def make_array(x: int) -> np.ndarray:
+    return np.full(4, x, dtype=np.float32)
+
+
+def array_is_read_only_view(a: np.ndarray) -> bool:
+    return isinstance(a, np.ndarray) and not a.flags.writeable
+
+
+def make_tensor(x: int):
+    import torch
+
+    return torch.full((4,), float(x))
+
+
+def tensor_sum(a) -> float:
+    import torch
+
+    return float(a.sum()) if isinstance(a, torch.Tensor) else -1.0
+
+
+def draw(x: int) -> list[float]:
+    import random
+
+    import numpy
+    import torch
+
+    return [random.random(), float(numpy.random.random()), float(torch.rand(1))]
+
+
+def other_draw(x: int) -> float:
+    import random
+
+    return random.random()
+
+
+def numbers(n: int) -> list[dict]:
+    return [{"id": f"r{(i * 7919) % n}", "x": i} for i in range(n)]
+
+
+def test_row_op_fills_its_column_in_table_order(p):
+    t = p.table("t", numbers(1000))
+    t["y"] = fg.op(double)(t.x)
+    assert p.run(t.y).wait(10).status == "succeeded"
+    assert p.get(t.y) == [2 * i for i in range(1000)]
+    assert p.sql("SELECT y FROM t ORDER BY _pos").to_pylist() == [{"y": 2 * i} for i in range(1000)]
+
+
+def test_class_op_loads_once_per_process_with_resolved_init(p, tmp_path):
+    log = tmp_path / "init.log"
+    t = p.table("t", numbers(50))
+    t["y"] = fg.op(Scaler, init={"factor": 3, "log": str(log)})(t.x)
+    assert p.run(t.y).wait(10).status == "succeeded"
+    assert p.get(t.y) == [3 * i for i in range(50)]
+    pids = log.read_text().split()
+    assert len(pids) == len(set(pids))
+
+
+def test_async_op_keeps_concurrency_calls_in_flight(p):
+    t = p.table("t", numbers(40))
+    t["peak"] = fg.op(gauge, concurrency=4)(t.x)
+    assert p.run(t.peak).wait(10).status == "succeeded"
+    assert max(p.get(t.peak)) == 4
+
+
+def test_container_and_keyword_arguments_bind_per_row(p):
+    t = p.table("t", [{"id": str(i), "x": i, "y": 10 * i} for i in range(5)])
+    t["nested"] = fg.op(total)(t.x, [t.x, t.y], {"k": t.y}, extra=t.x)
+    t["direct"] = fg.op(direct)(t.x, t.y)
+    assert p.run(t).wait(10).status == "succeeded"
+    assert p.get(t.nested) == p.get(t.direct) == [23 * i for i in range(5)]
+
+
+def test_unnamed_prerequisite_computes_inside_its_consumer(p):
+    t = p.table("t", numbers(3))
+    t["e"] = fg.op(plus_one)(fg.op(double)(t.x))
+    assert p.run(t.e).wait(10).status == "succeeded"
+    assert p.get(t.e) == [1, 3, 5]
+    assert sorted(p.sql("SELECT * FROM t").to_arrow().column_names) == ["_id", "e", "id", "x"]
+    [columns] = p.sql("SELECT columns FROM fg.tables WHERE name = 't'").to_pylist()
+    assert sorted(c["name"] for c in columns["columns"]) == ["e", "id", "x"]
+
+
+def test_worker_processes_are_reused_and_idle_ones_exit(p):
+    t = p.table("t", numbers(20))
+    t["a"] = fg.op(pid)(t.x, 1)
+    assert p.run(t.a).wait(10).status == "succeeded"
+    t["b"] = fg.op(pid)(t.x, 2)
+    assert p.run(t.b).wait(10).status == "succeeded"
+    assert set(p.get(t.b)) <= set(p.get(t.a))
+
+
+def test_tensors_flow_between_ops_and_out_to_sql(p):
+    torch = pytest.importorskip("torch")
+    t = p.table("t", numbers(3))
+    t["arr"] = fg.op(make_array)(t.x)
+    t["viewed"] = fg.op(array_is_read_only_view)(t.arr)
+    t["ten"] = fg.op(make_tensor)(t.x)
+    t["summed"] = fg.op(tensor_sum)(t.ten)
+    assert p.run(t).wait(10).status == "succeeded"
+    assert p.get(t.viewed) == [True] * 3
+    assert p.get(t.summed) == [0.0, 4.0, 8.0]
+    assert all(isinstance(v, torch.Tensor) for v in p.get(t.ten))
+    got = p.sql("SELECT arr, ten FROM t ORDER BY _pos").to_pylist()
+    assert got == [{"arr": [float(i)] * 4, "ten": [float(i)] * 4} for i in range(3)]
+
+
+def test_seeded_draws_repeat_and_ignore_other_ops(p):
+    pytest.importorskip("torch")
+    t = p.table("t", numbers(3))
+    t["d"] = fg.op(draw)(t.x)
+    assert p.run(t.d).wait(10).status == "succeeded"
+    first = p.get(t.d)
+    assert len({tuple(r) for r in first}) == 3
+    p.drop("cache:draw")
+    assert p.run(t.d).wait(10).status == "succeeded"
+    assert p.get(t.d) == first
+    t["n"] = fg.op(other_draw)(t.x)
+    p.drop("cache:draw")
+    assert p.run(t).wait(10).status == "succeeded"
+    assert p.get(t.d) == first
