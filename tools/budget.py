@@ -76,7 +76,12 @@ def main() -> int:
     warnings: list[str] = []
     files = [
         p
-        for p in [*ROOT.glob("crates/**/*.rs"), *ROOT.glob("python/**/*.py"), *ROOT.glob("tests/**/*.py"), *ROOT.glob("benches/**/*.py")]
+        for p in [
+            *ROOT.glob("crates/**/*.rs"),
+            *ROOT.glob("python/**/*.py"),
+            *ROOT.glob("tests/**/*.py"),
+            *ROOT.glob("benches/**/*.py"),
+        ]
         if "target" not in p.parts and ".venv" not in p.parts
     ]
     errors: list[str] = []
@@ -92,8 +97,10 @@ def main() -> int:
             errors.append(f"{rel}: {n} lines > {cfg['file_max']} per file")
         if is_test(p):
             tests_total += n
-            key = rel if rel in planned else next(
-                (k for k in planned if rel.endswith("/" + k) or rel.startswith(k + "/")), None
+            key = (
+                rel
+                if rel in planned
+                else next((k for k in planned if rel.endswith("/" + k) or rel.startswith(k + "/")), None)
             )
             if key is None:
                 errors.append(f"{rel}: test file not planned in docs/tests.md")
