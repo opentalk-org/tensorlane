@@ -130,6 +130,7 @@ class Walk:
     code: bytes
     packages: tuple[str, ...]
     reaches: tuple[str, ...]
+    modules: tuple[str, ...] = ()  # project modules whose code it reached: the bundle's roots
 
 
 def walk(fn, init=None) -> Walk:
@@ -138,7 +139,8 @@ def walk(fn, init=None) -> Walk:
     if init is not None:
         w.const(init)
     code = blake3.blake3("\n".join(w.pieces).encode()).digest()
-    return Walk(code, tuple(sorted(w.packages)), tuple(f"{q}={h}" for q, h in w.reaches.items()))
+    reaches = tuple(f"{q}={h}" for q, h in w.reaches.items())
+    return Walk(code, tuple(sorted(w.packages)), reaches, tuple(sorted(w.modules)))
 
 
 class _Walker:
@@ -147,6 +149,7 @@ class _Walker:
         self.packages: set[str] = set()
         self.reaches: dict[str, str] = {}
         self.seen: set[int] = set()
+        self.modules: set[str] = set()
 
     def reached(self, qual: str, start: int) -> None:
         self.reaches.setdefault(qual, blake3.blake3("\n".join(self.pieces[start:]).encode()).hexdigest()[:16])
@@ -189,6 +192,7 @@ class _Walker:
         if id(obj) in self.seen:
             return
         self.seen.add(id(obj))
+        self.modules.add(obj.__module__)
         start = len(self.pieces)
         tree, scope = _tree(obj), vars(sys.modules[obj.__module__])
         if hasattr(tree, "decorator_list"):  # `@fg.op` wraps; it is not the op's code

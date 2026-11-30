@@ -31,10 +31,8 @@ def test_graph_rejects_input_mutation(p):
 
     @fg.graph
     def raises_later(table):
-        try:
+        with pytest.raises(ValueError):
             table["z"] = fg.op(double)(table.x)
-        except ValueError:
-            pass
         raise KeyError("later")
 
     with pytest.raises(KeyError):
@@ -52,9 +50,10 @@ def test_graph_returns_the_wiring_result(p):
         return {"y": fg.op(double)(table.x), "inner": inner}, (k,)
 
     (out, rest) = wiring(fg.Table(p, name="t", editable=True), k=3)
-    assert rest == (3,) and isinstance(out["y"], fg.Column) and "y" in out["inner"]._columns
-    assert wiring._fg_graph and wiring.__name__ == "wiring"
+    assert rest == (3,) and isinstance(out["y"], fg.Column) and wiring._fg_graph and wiring.__name__ == "wiring"  # fmt: skip
     g, col = json.loads(ir.graph_ir([out["inner"].z], None)), lambda c: {"Column": {"table": "inner", "column": c}}  # fmt: skip
-    assert g["groups"] == [[wiring.__qualname__, [col("y"), col("z")]]], "every node its wiring defined"
+    assert g["groups"] == [[f"{wiring.__qualname__}#1", [col("y"), col("z")]]], "every node it defined"
     assert [n for n, _ in g["nodes"]] == [col("y"), col("z")], "a member enters with the group"
     assert "groups" not in json.loads(ir.graph_ir([fg.Table(p, name="u")], None)), "omitted when empty"
+    again = wiring(fg.Table(p, name="t", editable=True))[0]["inner"].z  # each call is its own group
+    assert json.loads(ir.graph_ir([again], None))["groups"][0][0] == f"{wiring.__qualname__}#2"

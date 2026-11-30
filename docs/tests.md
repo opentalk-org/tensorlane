@@ -329,7 +329,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `rows_are_pushed_to_each_follower_on_its_edge` (O-D5) — `Push` opens `edge/<writer>/<table>/<follower>`; a follower that leaves is closed.
 - `a_follower_that_never_reads_is_failed_and_the_output_goes_on` (O-D5) — a full edge fails, so the follower replays from the store.
 
-`crates/fg-node/src/tests/procs.rs` — **78 lines**
+`crates/fg-node/src/tests/procs.rs` — **81 lines**
 - `spawn_sets_session_deathsig_and_oom_score` — `setsid`, `PDEATHSIG` and `oom_score_adj=1000` are set; the node is the subreaper.
 - `slots_are_reused_and_idle_ones_exit` — the process table reuses slots across jobs and reaps idle ones.
 
@@ -589,6 +589,9 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `graph_rejects_input_mutation` — adding, replacing or deleting an input column fails and leaves the table unchanged, even when the wiring function raises later (api-consistency §2).
 - `graph_returns_the_wiring_result` — the result is unchanged, and tables created inside still work.
 
+`python/tests/test_bundle.py` — **60 lines** (from P's unused Python test headroom)
+- `bundle_holds_reached_modules_and_is_reproducible` — same code gives the same bytes and hash; imports of reached modules are included; `__main__` loads as `__fg_main__` on the worker.
+
 `python/tests/test_worker_streams.py` — **72 lines**
 - `each_iter_opens_a_pass` — the worker records a pass per `iter()` with consumed offsets.
 - `checkpoint_is_the_last_yield_of_the_resume_type` — a later yield of another type does not replace it.
@@ -774,7 +777,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `fg_worker_scale_grows_and_drains_without_killing_calls` — scaling 2→4→1 during a job adds processes, then drains the excess; every call has one attempt and every row commits once (benchmarks.md "Scale 32→52 and 56→32", scaled).
 - `fg_cluster_rm_drains_and_disconnects_a_node` — the node gets no new lease, its leases move, every row commits once, then it disconnects and its token is refused.
 
-`tests/test_gpu.py` — **140 lines** (`@requires_gpu`)
+`tests/test_gpu.py` — **113 lines** (`@requires_gpu`)
 - `cuda_tensors_pass_between_local_ops_by_ipc` — a CUDA tensor from one op reaches the next op on the same machine as a tensor on the same device, with no device-to-host copy counted; an unstored column never leaves the GPU.
 - `stored_and_remote_reads_get_one_host_copy` — the stored cell, SQL and a reader on another node get equal host values from one copy per value.
 - `device_refs_release_and_never_leak` — after the job, and after a reader crashes mid-call, the producer's GPU memory returns to its baseline; a producer killed before its reader opens the ref makes the reader retry and succeed.
@@ -827,7 +830,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `profile_sizing_table` — io: 2 per CPU, ≤ 128, ≤ 2 GB; cpu: 1 per CPU, ≤ 4 GB; gpu: 1 per GPU; implicit workers share the memory other workers left; thread-pool variables follow the worker's CPUs.
 - `throttle_at_80_percent` — RSS, temp disk or ingest queue depth over target blocks new concurrency, and in-flight calls continue.
 
-`crates/fg-node/src/tests/tmpdir.rs` — **30 lines**
+`crates/fg-node/src/tests/tmpdir.rs` — **54 lines**
 - `call_tmpdir_lifecycle` — created per call, removed when its stream closes, swept at startup, active dirs protected.
 
 `crates/fg-coordinator/src/tests/metrics.rs` — **32 lines** (`FakeClock`)

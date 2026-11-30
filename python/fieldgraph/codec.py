@@ -30,7 +30,7 @@ import numpy as np
 import pyarrow as pa
 
 from fieldgraph import tensor
-from fieldgraph.blob import Blob
+from fieldgraph.blob import MAIN, Blob
 from fieldgraph.walker import CELL, derive
 
 TAG, DEVICE = b"fg", b"fg.device"
@@ -53,9 +53,10 @@ def ipc(batch: pa.RecordBatch) -> bytes:
 
 def type_tag(cls: type) -> str:
     """The record type of a yield, as `Table.of` selects it (K13)."""
+    module = "__main__" if cls.__module__ == MAIN else cls.__module__
     if dataclasses.is_dataclass(cls):
-        return f"record:{cls.__module__}:{cls.__qualname__}"
-    return cls.__qualname__ if cls.__module__ == "builtins" else f"{cls.__module__}:{cls.__qualname__}"
+        return f"record:{module}:{cls.__qualname__}"
+    return cls.__qualname__ if module == "builtins" else f"{module}:{cls.__qualname__}"
 
 
 def encode(columns: Mapping[str, list | np.ndarray], blobs: dict | None = None,

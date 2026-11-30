@@ -8,6 +8,7 @@ read, not run.
 """
 
 import functools
+import itertools
 import json
 from collections.abc import Callable
 
@@ -23,17 +24,18 @@ def _order(n: tuple) -> tuple:
 
 
 def graph(fn: Callable) -> Callable:
-    """`fg.graph`: one group per wrapper (by qualified name); tables passed in are read-only
-    while the wiring function runs (api-consistency §2)."""
+    """`fg.graph`: each call is one group, `<qualname>#<k>` for the k-th call; tables passed in
+    are read-only while the wiring function runs (api-consistency §2)."""
     if not callable(fn):
         raise TypeError("fg.graph wraps a callable")
+    calls = itertools.count(1)
 
     @functools.wraps(fn)
     def run(*args, **kwargs):
         passed = [a for a in [*args, *kwargs.values()] if isinstance(a, Table) and not a._frozen]
         for t in passed:
             t._set(_frozen=fn.__qualname__)
-        bind.WIRING.append(bind.Group(fn.__qualname__))
+        bind.WIRING.append(bind.Group(f"{fn.__qualname__}#{next(calls)}"))
         try:
             return fn(*args, **kwargs)
         finally:
@@ -67,7 +69,14 @@ def exec_spec(o: Op, cost: str | None) -> dict:
 
 class _Graph:
     def __init__(self, lock: dict[str, str] | None):
-        self.lock, self.nodes, self.targets, self.groups, self.wired = lock, {}, set(), {}, set()
+        self.lock, self.nodes, self.targets, self.groups, self.wired, self.ops = (
+            lock,
+            {},
+            set(),
+            {},
+            set(),
+            {},
+        )
 
     def add(self, name: tuple, body: dict, groups: tuple[bind.Group, ...]) -> None:
         """A node; one an `fg.graph` defined brings its group's other members along (not run)."""
@@ -88,7 +97,7 @@ class _Graph:
             self.add_column(self.table(m[0]), m[1], m[0]._columns[m[1]]._node, "Stored")
 
     def op(self, node: _Node, cost: str | None = None) -> dict:
-        o = node.op
+        o = self.ops[o.name] = node.op
         return {"name": o.name, "op_key": o.key(self.lock).hex(), "lang": "python", "entry": o.entry,
                 "exec": exec_spec(o, cost)}  # fmt: skip
 
@@ -198,11 +207,12 @@ class _Graph:
         return _json(out)
 
 
-def graph_ir(targets: list, lock: dict[str, str] | None) -> bytes:
-    """The IR of `p.run` and `p.diagram` over the targets."""
+def graph_ir(targets: list, lock: dict[str, str] | None, ops: list[Op] | None = None) -> bytes:
+    """The IR of `p.run` and `p.diagram` over the targets; `ops` collects the ops it runs."""
     g = _Graph(lock)
     for t in targets:
         g.target(t)
+    (ops if ops is not None else []).extend(g.ops.values())
     return g.encode()
 
 

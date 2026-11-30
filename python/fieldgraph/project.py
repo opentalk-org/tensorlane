@@ -12,7 +12,7 @@ from typing import Any, Self
 
 import pyarrow as pa
 
-from fieldgraph import codec, ir
+from fieldgraph import blob, codec, ir
 from fieldgraph.bind import Column, Op, Table, Value
 
 _DOCKER = re.compile(r"docker://[^@\s]+@sha256:[0-9a-f]{64}")
@@ -159,8 +159,11 @@ class Project:
         options = {"follow": follow, "refresh": [] if sliced else [o.name for o in refresh],
                    "slices": slices, "keep": [o.name for o in keep], "limit": limit, "name": name}  # fmt: skip
         meta = {"targets": [repr(t) for t in targets], "client_host": socket.gethostname()}
-        graph = ir.graph_ir([*targets, *self._yields(targets)], None)
-        return Job(self, self._rt.run(graph, _workers(self._workers), options, meta))
+        graph = ir.graph_ir([*targets, *self._yields(targets)], None, ops := [])
+        meta["bundle"], path = blob.bundle(ops)
+        return Job(
+            self, self._rt.run(graph, _workers(self._workers), options, meta, {meta["bundle"]: str(path)})
+        )
 
     def _yields(self, targets) -> list[Table]:
         """Named tables writing the yields of a listed `.result`'s call: listing it fills them."""

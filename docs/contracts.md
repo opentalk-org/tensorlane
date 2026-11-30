@@ -46,8 +46,7 @@ Every stream is bidirectional: the opener's messages are marked →, the peer's 
 | `publish/<gen>/<table>` | node or writing client, coordinator | → `Part`*, `Landed`*; ← `Ack`*, `Refused` | M1 (`Landed` M3) |
 | `edge/<writer gen>/<table>/<follower gen>` | writer (node or client), follower's node (O-D5) | → `Push`, `Rows`*, `Void`*, `Mark`*; ← nothing (credit only) | M2 (M1: in-process) |
 | `feed/<producer gen>/<table>/<consumer gen>` | consumer after a relet, producer's node | → `Feed`; ← `Rows`, `Void`, `Mark` (replay from `after`) | M2 |
-| `call/<node-local n>` | node, worker | → `Call`, `Input`*, `Device`*; ← `Batch`/`Yield`/`Checkpoint`/`Return`/`Pass`/`Stats`/`Device`* then `Mark::End`, or `Error` | M1 |
-| `init/<instance key>` | node, worker | → `Init` (body); ← `Mark::End` or `Error` | M3 |
+| `call/<node-local n>` | node, worker | → `Init`* (instances the process lacks, body: init row), then `Call` or `ActorCall`*, `Input`*, `Device`*; ← `Batch`/`Yield`/`Checkpoint`/`Return`/`Pass`/`Stats`/`Device`* then `Mark::End`, or `Error` | M1 |
 | `blob/<n>` | client/worker, node | → `BlobGet`/`BlobPut` (+ `Batch`*); ← `BlobInfo`, `Batch`*, `Mark::End` | M2 |
 | `actor/<name>/<seq>` | client, node (relay: coordinator) | → `ActorCall` (body); ← `Batch` or `Error` | M4 |
 
@@ -251,7 +250,7 @@ pub struct Landed { seq: u64, files: Vec<FileId> }                              
 pub struct Feed { table: TableId, consumer: GenId, after: Option<Pos>, columns: Vec<String> } // [add] M2
 ```
 
-**Live edges are pushed by the writer** (O-D5): a node writing a table, or a client appending to one, opens `edge/` to each follower; `feed/` only replays after a relet. Followers drop positions at or below their read position, so a push racing a replay is harmless. `Rows.batch` columns: `_rowaddr` u64 (memory only), `_id`, `_pos`, `__fg_h`, then the columns read; `Rows.file` is the nearest stored file (the dep). For each void row a Z-set reader read, `Void` is followed by `Rows` with `__fg_weight` = −1 and the old read columns (M3). `Mark::Advanced(pos)` goes out at least once per commit interval; `Mark::End` ends a finite producer. An input with `LiveInput.ordered = false` reads in arrival order.
+**Live edges are pushed by the writer** (O-D5): a node writing a table, or a client appending to one, opens `edge/` to each follower; `feed/` only replays after a relet. Followers drop positions at or below their read position, so a push racing a replay is harmless. `Rows.batch` columns: `_rowaddr` u64 (memory only), `_id`, `_pos`, `__fg_h`, then the columns read; `Rows.file` is the nearest stored file (the dep). **Retractions into a view** (M3): a deleted or updated row a view read travels as `Rows` whose batch holds the old read columns, `_pos` and `__fg_weight` = −1 (Int8), `file` = its fragment; an update is that −1 batch, then the new rows at +1. The feed builds it with one `tables::take` of the voided addresses at the old version (O(change)); upstream views send −1 rows as they are. A bare `Void(ranges)` stays valid only into a single-input filter/projection view, and fails loudly elsewhere. `Mark::Advanced(pos)` goes out at least once per commit interval; `Mark::End` ends a finite producer. An input with `LiveInput.ordered = false` reads in arrival order.
 
 ### 2.7 Worker protocol (language-neutral) `[have]`/`[add]`
 
@@ -267,7 +266,7 @@ pub struct Pass { param: String }                                    // [add] M3
 pub struct Input { param: String, pass: u32, end: bool }             // [add] M3 body: rows of that pass
 pub struct Yield { row: u32, read: Vec<u64> }      // [add] M3 body: records yielded for arg row; read: rows consumed so far in this pass, per stream param in Call.streams order
 pub struct Checkpoint { row: u32, read: Vec<u64> } // [add] M3 body: [state: large_binary]; read as in Yield: the link holds exactly these rows
-pub struct Return { row: u32 }                                       // [add] M3 body: [value]
+pub struct Return { row: u32, read: Vec<u64> }     // [add] M3 body: [value]; read as in Yield
 pub struct CallStats { worker_s: f64, gpu_seconds: f64 }             // [add] M3 (gpu_seconds > 0 from M5)
 pub struct BlobGet { hash: String, at: Option<[u8; 16]>, range: Range<u64> }    // [add] M2; `at`: O-D3, no probe
 pub struct BlobInfo { hash: String, at: [u8; 16], len: u64 }                    // [add] M2
@@ -467,7 +466,6 @@ pub async fn acquire(store: &Store, holder: Holder, force: bool) -> Result<Store
 pub async fn snapshot(cat: &Catalog, store: &Store, seq: u64) -> Result<()>;
 pub async fn restore(store: &Store, dir: &std::path::Path) -> Result<Option<std::path::PathBuf>>;
 pub async fn reconcile(store: &Store, cat: &Catalog) -> Result<u64 /* rounds re-adopted */>; // reconcile.rs; O-D11: HEADs every file of each adopted round; a missing file stops adoption at that round
-pub async fn log_round(store: &Store, round: &RoundRecord) -> Result<()>; // reconcile.rs; S-data calls it in commit_with before catalog.commit when an advance has lance None: one PUT of _catalog/rounds/<round>.json, so reconcile re-adopts cell-only rounds
 impl Store { pub async fn head(&self, path: &Path) -> Result<Option<u64 /* size */>>; }   // [add] M2 objstore.rs (S-data)
 ```
 
@@ -637,6 +635,8 @@ Native code raises `fieldgraph.project.RecipeConflict`, `VersionGone` and `Permi
 | object layout | `tables/<id>/data/f<n>.lance` and `c<n>.lance`; `blobs/p<n>.pack`; `maps/<map>/r<n>.km`; `system/<name>/`; `_catalog/snapshots/<seq>.sqlite.zst`, `_catalog/head.json`, `_coordinator.lock`, `_fieldgraph.json` | `objstore.rs` | `lance_files.rs` | have / add |
 | manifest properties | `fg.job`, `fg.round` on every Lance manifest, for reconcile | `commit.rs` | `snapshot.rs` | add M2 |
 | PlanError texts | golden | `refuse.rs` | `plan_errors.txt` | have |
+
+**Bundle** `[add]` M2 (`blob.bundle`, `test_bundle.py`). The job's code is one blob: a tar of the project modules the job's op keys reached, the project modules those import, their packages' `__init__.py`, and the nearest `uv.lock` (as `uv.lock`). The tar is canonical (sorted paths, mtime 0, uid/gid 0, mode 0644) and zstd-compressed. Paths are module paths (`a/b.py`, `a/__init__.py`), and a `__main__` script is `__fg_main__.py`. Its BLAKE3 hex hash goes in `JobMeta.bundle` (`fg.jobs.bundle`), and the client uploads it through `run(..., blobs={hash: path})`. The node fetches it once per hash, unpacks it into `<dir>/bundles/<hash>`, and sets `FG_BUNDLE`. The worker puts that directory first on `sys.path` and loads `__main__:` entries from `__fg_main__`.
 
 ## 7. Ownership and work packages
 

@@ -118,6 +118,7 @@ def remote_error(type_name: str, message: str, traceback: str) -> BaseException:
 @functools.cache
 def _load(entry: str) -> Op:
     module, qualname = entry.split(":")
+    module = codec.MAIN if module == "__main__" else module  # its body's `__main__` guard stays off
     found = functools.reduce(getattr, qualname.split("."), importlib.import_module(module))
     return found if isinstance(found, Op) else op(found)
 
@@ -331,10 +332,18 @@ def detach_stdin() -> None:
     os.close(fd)
 
 
+def bundle_path() -> None:
+    """Op modules import from the job's unpacked bundle (`FG_BUNDLE`), ahead of anything else."""
+    path = os.environ.get("FG_BUNDLE")
+    if path and path not in sys.path:
+        sys.path.insert(0, path)
+
+
 def main() -> None:
     from fieldgraph import _native
 
     detach_stdin()
+    bundle_path()
     link = _native.worker_link()
 
     def accept():

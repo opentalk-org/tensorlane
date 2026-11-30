@@ -9,9 +9,19 @@ A path derived from it (`parent`, `/`) is a plain Path.
 import io
 import os
 import pathlib
+import sys
+import tarfile
+import tempfile
+import types
 from collections.abc import Callable
 
+import blake3
+import pyarrow as pa
+
+from fieldgraph import walker
+
 READ_AHEAD = 256 << 10
+MAIN = "__fg_main__"  # a client's `__main__` script, as the bundle holds it
 _Base = type(pathlib.Path())
 
 Fetch = Callable[[str, bytes | None, int, int], tuple[bytes, int]]  # (hash, at, start, end) → data, len
@@ -83,3 +93,41 @@ class Blob(_Base):
             os.replace(path + ".part", path)
             self._filled = True
         return path
+
+
+def bundle(ops) -> tuple[str, pathlib.Path]:
+    """The job's code as one blob: the project modules the ops' code reached, the project modules
+    those import (so the worker's import succeeds), their packages' `__init__.py`, and the nearest
+    `uv.lock`, as a canonical tar (sorted paths, mtime 0, uid/gid 0) compressed with zstd. Paths
+    are module paths, so the unpacked directory goes on `sys.path`; `__main__` is `__fg_main__.py`.
+    Returns its BLAKE3 hex hash and a local file holding it."""
+    files, todo = {}, [sys.modules[m] for o in ops for m in o.walk.modules if m in sys.modules]
+    while todo:
+        mod = todo.pop()
+        path, name = getattr(mod, "__file__", None), MAIN if mod.__name__ == "__main__" else mod.__name__
+        if not path or not path.endswith(".py") or walker._kind(mod) != "project" or path in files.values():
+            continue
+        files[name.replace(".", "/") + ("/__init__.py" if path.endswith("__init__.py") else ".py")] = path
+        parent = name.rpartition(".")[0]
+        refs = [
+            getattr(v, "__module__", None) for v in vars(mod).values() if not isinstance(v, types.ModuleType)
+        ]
+        todo += [v for v in vars(mod).values() if isinstance(v, types.ModuleType)]
+        todo += [sys.modules[r] for r in {parent, *refs} if r and r in sys.modules]
+    lock = next((d / "uv.lock" for d in [pathlib.Path.cwd(), *pathlib.Path.cwd().parents] if (d / "uv.lock").is_file()), None)  # fmt: skip
+    files.update({"uv.lock": str(lock)} if lock else {})
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        for name in sorted(files):
+            data = pathlib.Path(files[name]).read_bytes()
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(data), 0o644
+            tar.addfile(info, io.BytesIO(data))
+    data = pa.compress(buf.getvalue(), codec="zstd", asbytes=True)
+    digest = blake3.blake3(data).hexdigest()
+    out = pathlib.Path(tempfile.gettempdir()) / "fieldgraph-bundles" / f"{digest}.tar.zst"
+    if not out.exists():
+        out.parent.mkdir(parents=True, exist_ok=True)
+        (tmp := out.with_suffix(f".{os.getpid()}")).write_bytes(data)
+        tmp.replace(out)
+    return digest, out
