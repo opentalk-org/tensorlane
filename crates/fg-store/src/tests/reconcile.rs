@@ -1,4 +1,5 @@
 use super::*;
+use crate::commit::commit_with;
 use crate::snapshot::{restore, snapshot};
 use crate::tables::{Change, commit, write_fragment};
 use arrow_array::{ArrayRef, RecordBatch, StringArray};
@@ -19,11 +20,7 @@ async fn reconcile_overwrites_lance_past_the_head() -> Result<()> {
     for round in 1..4u64 {
         let file = write_fragment(&store, t, FileId(15 + round), &rows).await?;
         last = Some(file.path.clone());
-        commit(&store, &cat, &change(t, file)).await?;
-        let path = manifest_path(&store, t, round); // until S-data writes fg.round
-        let mut m = read_manifest(store.lance(), &path, None).await.ctx("read")?;
-        m.table_metadata.insert("fg.round".into(), round.to_string());
-        write_manifest_file_to_path(store.lance(), &mut m, None, &path, None).await.ctx("tag")?;
+        commit_with(&store, &cat, &change(t, file), RoundRecord { round, ..Default::default() }).await?;
         snapshot(&cat, &store, 4 - round).await?; // only round 1's snapshot becomes the head
     }
     let late = cat.create_table("late").await?;
