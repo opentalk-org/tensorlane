@@ -2,8 +2,8 @@
 //!
 //! **Cell runs**: the computed cells of one column on one fragment, tagged `(column, op_key)`. A
 //! run is one Arrow batch `[__fg_key: fixed_size_binary(16), <column>, __fg_failed: bool]`, one
-//! row per entry; the schema metadata `fg.cellrun` holds `{fragment, op_key, column, ranges}` as
-//! JSON, `ranges` being the row offsets as `[start, end)` pairs. A failed entry's value is null.
+//! row per entry; the schema metadata `fg.cellrun` holds `{fragment, op_key, recipe, column, ranges}`
+//! as JSON, `ranges` being the row offsets as `[start, end)` pairs. A failed entry's value is null.
 //!
 //! **Key-map runs**: sorted unique 16-byte keys with fixed-width payloads. Hand-written because a
 //! prober must reach any key with two small range reads and no index load, which no Arrow or Lance
@@ -30,6 +30,7 @@ pub struct CellRun {
     pub fragment: FileId,
     pub column: String,
     pub op_key: Key,
+    pub recipe: Key,
     /// Row offsets in the fragment, strictly increasing.
     pub offsets: Vec<u32>,
     /// The cell key of each entry.
@@ -41,7 +42,7 @@ pub struct CellRun {
 
 impl PartialEq for CellRun {
     fn eq(&self, o: &CellRun) -> bool {
-        let tag = |r: &CellRun| (r.fragment, r.column.clone(), r.op_key);
+        let tag = |r: &CellRun| (r.fragment, r.column.clone(), r.op_key, r.recipe);
         let entries = |r: &CellRun| (r.offsets.clone(), r.keys.clone(), r.failed.clone());
         tag(self) == tag(o) && entries(self) == entries(o) && self.values.to_data() == o.values.to_data()
     }
@@ -52,6 +53,7 @@ impl PartialEq for CellRun {
 struct Meta {
     fragment: FileId,
     op_key: Key,
+    recipe: Key,
     column: String,
     ranges: Vec<(u32, u32)>,
 }
@@ -82,8 +84,8 @@ impl CellRun {
             return Err(Error::Invalid(format!("cell run {column}: {counts}")));
         }
         let ranges = self.ranges().into_iter().map(|r| (r.start, r.end)).collect();
-        let (fragment, op_key) = (self.fragment, self.op_key);
-        let meta = Meta { fragment, op_key, column: column.clone(), ranges };
+        let (fragment, op_key, recipe) = (self.fragment, self.op_key, self.recipe);
+        let meta = Meta { fragment, op_key, recipe, column: column.clone(), ranges };
         let meta = serde_json::to_string(&meta).expect("cell run metadata serializes");
         let schema = Schema::new(vec![
             Field::new(KEY_COLUMN, DataType::FixedSizeBinary(WIDTH as i32), false),
@@ -118,9 +120,9 @@ impl CellRun {
         let keys = keys.collect::<Option<_>>().ok_or_else(|| corrupt("null key"))?;
         let failed = offsets.iter().zip(failed).filter(|(_, f)| *f == Some(true));
         let failed = failed.map(|(&o, _)| o).collect();
-        let (fragment, column, op_key) = (meta.fragment, meta.column, meta.op_key);
+        let (fragment, column, op_key, recipe) = (meta.fragment, meta.column, meta.op_key, meta.recipe);
         let values = batch.column(1).clone();
-        Ok(CellRun { fragment, column, op_key, offsets, keys, failed, values })
+        Ok(CellRun { fragment, column, op_key, recipe, offsets, keys, failed, values })
     }
 }
 
@@ -132,13 +134,11 @@ pub fn row_column(name: &str) -> Option<DataType> {
         "_id" | "_job" | "_parent" | "_call" | "_source" | "__fg_type" => utf8,
         "_pos" => crate::ids::pos_type(),
         "__fg_h" => DataType::FixedSizeBinary(WIDTH as i32),
-        "_cursor" => DataType::Struct(
-            [("table", utf8), ("version", DataType::UInt64), ("pass", DataType::UInt32)]
-                .into_iter()
-                .chain([("offset", DataType::UInt64)])
-                .map(|(n, t)| Field::new(n, t, false))
-                .collect(),
-        ),
+        "_cursor" => {
+            let fields = [("table", utf8), ("version", DataType::UInt64), ("pass", DataType::UInt32)];
+            let fields = fields.into_iter().chain([("offset", DataType::UInt64)]);
+            DataType::Struct(fields.map(|(n, t)| Field::new(n, t, false)).collect())
+        }
         "_rowaddr" => DataType::UInt64,
         "__fg_weight" => DataType::Int8,
         _ => return None,
@@ -156,11 +156,9 @@ pub fn ids_schema() -> Schema {
 
 /// A blob column's `at` (O-D3): pack id u32 LE ‖ offset u48 LE ‖ length u48 LE.
 pub fn blob_at(span: Span) -> [u8; 16] {
-    let mut at = [0; 16];
-    at[..4].copy_from_slice(&(span.pack.0 as u32).to_le_bytes());
-    at[4..10].copy_from_slice(&span.off.to_le_bytes()[..6]);
-    at[10..].copy_from_slice(&span.len.to_le_bytes()[..6]);
-    at
+    let (pack, off, len) =
+        ((span.pack.0 as u32).to_le_bytes(), span.off.to_le_bytes(), span.len.to_le_bytes());
+    [&pack[..], &off[..6], &len[..6]].concat().try_into().unwrap()
 }
 
 pub fn blob_span(at: &[u8; 16]) -> Span {
@@ -213,8 +211,7 @@ fn u32_at(b: &[u8], at: usize) -> u32 {
 impl Payload for Row {
     const WIDTH: usize = 12;
     fn put(self, out: &mut Vec<u8>) {
-        out.extend(self.file.0.to_le_bytes());
-        out.extend(self.row.to_le_bytes());
+        out.extend([&self.file.0.to_le_bytes()[..], &self.row.to_le_bytes()].concat());
     }
     fn get(b: &[u8]) -> Row {
         Row { file: FileId(u64_at(b, 0)), row: u32_at(b, 8) }
@@ -224,9 +221,7 @@ impl Payload for Row {
 impl Payload for Loc {
     const WIDTH: usize = 16;
     fn put(self, out: &mut Vec<u8>) {
-        out.extend(self.file.0.to_le_bytes());
-        out.extend(self.row.to_le_bytes());
-        out.extend(self.n.to_le_bytes());
+        out.extend([&self.file.0.to_le_bytes()[..], &self.row.to_le_bytes(), &self.n.to_le_bytes()].concat());
     }
     fn get(b: &[u8]) -> Loc {
         Loc { file: FileId(u64_at(b, 0)), row: u32_at(b, 8), n: u32_at(b, 12) }

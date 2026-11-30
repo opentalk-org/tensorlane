@@ -48,49 +48,29 @@ pub enum Error {
     Denied(String),
 }
 
-impl Error {
-    /// The wire form of an error answer (`Msg::Failed`).
-    pub fn failure(&self) -> wire::Failure {
-        let kind = match self {
-            Error::Invalid(_) => wire::ErrorKind::Invalid,
-            Error::NotFound(_) => wire::ErrorKind::NotFound,
-            Error::Oom(_) => wire::ErrorKind::Oom,
-            Error::Transient(_) => wire::ErrorKind::Transient,
-            Error::Failed(_) => wire::ErrorKind::Failed,
-            Error::Corrupt(_) => wire::ErrorKind::Corrupt,
-            Error::Arrow(_) => wire::ErrorKind::Arrow,
-            Error::Plan(_) => wire::ErrorKind::Plan,
-            Error::Conflict(_) => wire::ErrorKind::Conflict,
-            Error::Gone(_) => wire::ErrorKind::Gone,
-            Error::Denied(_) => wire::ErrorKind::Denied,
-        };
-        let message = match self {
-            Error::Arrow(e) => e.to_string(),
-            Error::Invalid(m) | Error::NotFound(m) | Error::Oom(m) | Error::Transient(m) => m.clone(),
-            Error::Failed(m) | Error::Corrupt(m) | Error::Plan(m) | Error::Conflict(m) => m.clone(),
-            Error::Gone(m) | Error::Denied(m) => m.clone(),
-        };
-        wire::Failure { kind, message }
-    }
-}
-
-impl From<wire::Failure> for Error {
-    fn from(f: wire::Failure) -> Error {
-        use wire::ErrorKind as K;
-        let m = f.message;
-        match f.kind {
-            K::Invalid => Error::Invalid(m),
-            K::NotFound => Error::NotFound(m),
-            K::Oom => Error::Oom(m),
-            K::Transient => Error::Transient(m),
-            K::Failed | K::Arrow => Error::Failed(m),
-            K::Corrupt => Error::Corrupt(m),
-            K::Plan => Error::Plan(m),
-            K::Conflict => Error::Conflict(m),
-            K::Gone => Error::Gone(m),
-            K::Denied => Error::Denied(m),
+/// `Error` ↔ `wire::ErrorKind`: each message variant maps to its namesake; `Arrow` arrives as `Failed`.
+macro_rules! kinds {
+    ($($v:ident),*) => {
+        impl Error {
+            /// The wire form of an error answer (`Msg::Failed`).
+            pub fn failure(&self) -> wire::Failure {
+                let (kind, message) = match self {
+                    Error::Arrow(e) => (wire::ErrorKind::Arrow, e.to_string()),
+                    $(Error::$v(m) => (wire::ErrorKind::$v, m.clone()),)*
+                };
+                wire::Failure { kind, message }
+            }
         }
-    }
+        impl From<wire::Failure> for Error {
+            fn from(f: wire::Failure) -> Error {
+                match f.kind {
+                    wire::ErrorKind::Arrow => Error::Failed(f.message),
+                    $(wire::ErrorKind::$v => Error::$v(f.message),)*
+                }
+            }
+        }
+    };
 }
+kinds!(Invalid, NotFound, Oom, Transient, Failed, Corrupt, Plan, Conflict, Gone, Denied);
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

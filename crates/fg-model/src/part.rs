@@ -2,7 +2,7 @@
 //! and the chain, link, parent and value records of stateful calls.
 
 use crate::formats::{Loc, Row};
-use crate::ids::{FileId, Key, Pos, TableId};
+use crate::ids::{FileId, GenId, Key, Pos, TableId};
 use crate::record::{ChainKind, ChainStatus};
 use crate::wire::empty;
 use arrow_array::RecordBatch;
@@ -12,7 +12,7 @@ use std::ops::Range;
 /// One part of the publish stream `(generation, table)`, identified by `seq` alone.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Part {
-    pub generation: crate::ids::GenId,
+    pub generation: GenId,
     pub table: TableId,
     pub seq: u64,
     pub cells: Vec<CellFile>,
@@ -41,11 +41,9 @@ pub struct Part {
 
 impl Default for Part {
     fn default() -> Part {
-        let (generation, table, round, errors) = (crate::ids::GenId(0), TableId(0), Round::Interval, empty());
-        let (cells, files, voids, deps, packs) = (vec![], vec![], vec![], vec![], vec![]);
-        let (chains, links, parents, values, sample, pending) =
-            (vec![], vec![], vec![], vec![], None, vec![]);
-        let seq = 0;
+        let (generation, table, seq, round, errors) = (GenId(0), TableId(0), 0, Round::Interval, empty());
+        let (cells, files, voids, deps, packs, chains, links, parents, values, sample, pending) =
+            Default::default();
         Part {
             generation,
             table,

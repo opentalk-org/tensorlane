@@ -2,6 +2,7 @@
 //! followers of a written table (O-D5). Streams `node`, `lease/<gen>` and `notice`.
 
 use crate::ids::{FileId, GenId, JobId, Key, Pos, TableId};
+use crate::part::LinkRecord;
 use crate::record::{Coverage, File, JobState, Recipe};
 use crate::rpc::WorkerDef;
 use crate::wire::Failure;
@@ -37,10 +38,8 @@ pub struct Lease {
 impl Lease {
     /// A lease with no catalog state, followers, region, options, live inputs or environment.
     pub fn new(job: JobId, generation: GenId, table: TableId, work: Work, ids: Range<u64>) -> Lease {
-        let (heads, lance, state, followers) = (vec![], vec![], LeaseState::default(), vec![]);
-        let (region, options, inputs, env) =
-            (Region::default(), LeaseOptions::default(), vec![], Env::default());
-        let (blocks, ttl_ms) = (0..0, 0);
+        let (heads, lance, state, followers, blocks, region, options, inputs, env, ttl_ms) =
+            Default::default();
         Lease {
             job,
             generation,
@@ -99,6 +98,8 @@ pub struct LiveInput {
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct Env {
     pub bundle: Option<String>,
+    /// Where the bundle blob sits (`formats::blob_at`), so the node reads it in one ranged GET.
+    pub bundle_at: Option<[u8; 16]>,
     pub lock: Option<Key>,
     pub workers: Vec<WorkerDef>,
     pub seed_ranks: bool,
@@ -126,6 +127,19 @@ pub struct LeaseState {
     /// `_id` runs of `table` at V, for the node's probe.
     pub id_runs: Vec<RunRef>,
     pub keeps: Vec<(Key, Vec<Key>)>,
+    /// Where each stored chain restarts; a call absent here starts fresh under a `Lease.blocks` block.
+    pub chains: Vec<ChainStart>,
+}
+
+/// A chain's restart point: decide's `From(from)`; `links` are its stored links `k >= from - 1`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ChainStart {
+    pub call_key: Key,
+    pub block: i64,
+    pub from: u64,
+    pub links: Vec<LinkRecord>,
+    /// Where the restart state (`links[0].state`) sits, as `Env.bundle_at`.
+    pub state_at: Option<[u8; 16]>,
 }
 
 /// A key-map run: the tail bytes of a file.

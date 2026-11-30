@@ -9,6 +9,7 @@ fn run(offsets: &[u32], failed: &[u32]) -> CellRun {
         fragment: FileId(16),
         column: "y".into(),
         op_key: Key([9; 16]),
+        recipe: Key([3; 16]),
         offsets: offsets.to_vec(),
         keys: offsets.iter().map(|&o| Key([o as u8; 16])).collect(),
         failed: failed.to_vec(),
@@ -26,7 +27,8 @@ fn cell_run_round_trip() {
     assert_eq!(r.ranges(), [0..3, 5..7, 9..10]);
     let batch = r.to_batch().unwrap();
     let ranges = r#""ranges":[[0,3],[5,7],[9,10]]"#;
-    let golden = format!(r#"{{"fragment":16,"op_key":"{}","column":"y",{ranges}}}"#, "09".repeat(16));
+    let (op, recipe) = ("09".repeat(16), "03".repeat(16));
+    let golden = format!(r#"{{"fragment":16,"op_key":"{op}","recipe":"{recipe}","column":"y",{ranges}}}"#);
     assert_eq!(meta(&batch), golden);
     let schema = batch.schema();
     let names = schema.fields().iter().map(|f| f.name());

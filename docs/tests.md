@@ -44,7 +44,7 @@ One helper per level. Nothing else defines fixtures.
 | Helper | Level | Lines | Provides |
 | --- | --- | ---: | --- |
 | `tests/conftest.py` | Python integration | 240 | `p` fixture over `embed`/`cluster` modes; `@requires_gpu`; `Cluster` (start/kill/`SIGSTOP`/restart server and nodes, tokens, Postgres when `FG_TEST_PG`); local S3 server (moto) with byte counters and request counters by method; the requests.md parser; `wait_until`; `run_script` (a fresh interpreter in another directory); `fake_cgroup` tree |
-| `crates/fg-testkit` (dev-dependency, depends on `fg-model` only) | Rust unit and integration | 260 | `FaultStore` (an `object_store` wrapper that counts bytes and requests by kind — GET, HEAD, PUT including multipart parts, LIST, DELETE — and can fail, block or delay by path prefix); `FakeClock`; `eventually(deadline, cond)`; temporary store roots; `cases!` table macro |
+| `crates/fg-testkit` (dev-dependency, depends on `fg-model` only) | Rust unit and integration | 267 | `FaultStore` (an `object_store` wrapper that counts bytes and requests by kind — GET, HEAD, PUT including multipart parts, LIST, DELETE — and can fail, report not-found, block or delay by path prefix, deletes included); `FakeClock`; `eventually(deadline, cond)`; temporary store roots; `cases!` table macro |
 | `python/tests/conftest.py` | Python unit | 59 | a fake lockfile and a tmp package tree for the code walker; golden key vectors shared with `fg-logic`; autouse `native`: `fieldgraph._native`, or a stand-in with `PlanningError` when unbuilt |
 | `benches/speed/_kit.py` | Speed | 135 | 150 ms latency proxy (netem when `CAP_NET_ADMIN`, otherwise a userspace TCP proxy); floor measurement (raw TCP, raw PUT, memcpy, plain-script baseline); RTT counting from elapsed time ÷ 150 ms; result record with assumptions |
 
@@ -131,13 +131,13 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 
 ### MVP 1 · Integration, Rust (`crates/*/tests/`) — 615 lines, 13 tests
 
-`crates/fg-store/tests/lance_files.rs` — **140 lines** (risk 1; written first)
+`crates/fg-store/tests/lance_files.rs` — **141 lines** (risk 1; written first)
 - `assigned_fragment_ids_survive_commit` — Lance keeps the fragment ids fieldgraph assigns (`with_max_retries(0)`).
 - `ids_commit_out_of_numeric_order` — fragment 9 commits before fragment 5, and both read back in `_pos` order.
 - `tail_run_reads_by_range` — a key-map run in a Lance global buffer is read by a byte range without opening the data.
 - `round_is_invisible_until_every_put_lands` — with one manifest PUT failing in `FaultStore`, the catalog head and SQL stay at the old version.
 
-`crates/fg-store/tests/edits.rs` — **108 lines**
+`crates/fg-store/tests/edits.rs` — **109 lines**
 - `update_reinserts_carried_cells_in_one_version` — the re-insert writes the carried cells as one run on the new fragment, in the same version as the delete. (Which cells are carried is `edit_rules`.)
 - `literal_sync_reinserts_the_suffix_in_one_version` — a change at row k deletes and re-inserts rows k.., with cell carry-over, as one version.
 
@@ -206,7 +206,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `backoff_schedule` — starts at 100 ms, caps, stops at the deadline, and accounts elapsed attempt time.
 - `config_from_env` — `FG_COMMIT_INTERVAL_MS` (10 s, 200 ms in test mode), `FG_RETENTION` (seconds or s/m/h/d, 0 allowed) and `FG_DISK_CACHE` parse; bad values fail and name the variable.
 
-`crates/fg-logic/src/tests/ir.rs` — **107 lines**
+`crates/fg-logic/src/tests/ir.rs` — **111 lines**
 - `selection_expands_unstored_and_stops_at_stored` — table: column, table and value targets; unstored prerequisites are included; unlisted stored producers are read, not run; an expansion reads the columns of its `over` table; inside a listed member's `fg.graph` group the stored steps run.
 - `ir_is_canonical` — one graph built in two orders gives the same IR bytes; call sites carry their bound parameters and constants digest, and equal the golden `ir.json` that `python/tests` also checks; a lease IR decodes back to itself.
 
@@ -254,17 +254,17 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `lru_plain_files_within_budget` — never above `FG_DISK_CACHE`; evicts least recent; survives a restart as plain files.
 - `sink_streams_parts_past_the_window` — a streaming upload larger than the window sends its parts while writing, within a deadline.
 
-`crates/fg-store/src/tests/tables.rs` — **146 lines**
+`crates/fg-store/src/tests/tables.rs` — **147 lines**
 - `scan_in_pos_order_across_fragments` — out-of-order fragment ids scan in `_pos` order.
 - `version_diff_deletes_carry_address_and_position` (§4 #24) — a diff yields each deleted row's `(fragment, offset)` and its `_pos`.
 - `a_failed_round_can_be_retried` — after a round fails with some manifests landed (one table's first), the same round commits.
 
-`crates/fg-store/src/tests/cellrun_io.rs` — **151 lines**
+`crates/fg-store/src/tests/cellrun_io.rs` — **153 lines**
 - `writer_flushes_per_fragment_per_round_or_32mib` — one run per fragment per round, plus a flush at 32 MiB.
 - `failed_rows_set_the_bitmap_not_values` — failed offsets are marked failed and read as not computed.
 - `coverage_rules` (§4 #18) — table: covered when every row has a cell for the key set; failed rows keep it open; another op's cells do not disturb it; a dropped column loses it; a sample records its provenance.
 
-`crates/fg-store/src/tests/keymap.rs` — **102 lines**
+`crates/fg-store/src/tests/keymap.rs` — **103 lines**
 - `lsm_merge_streams_with_fan_in_8` — merges are size-tiered and memory stays O(runs × page).
 - `commit_registers_tail_runs` — runs in file tails become probeable when the round's transaction lands.
 
@@ -280,7 +280,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 `crates/fg-store/src/tests/functions.rs` — **38 lines**
 - `extra_functions` — table: `map_concat`, `any_value`, an IN-subquery inside CASE, `array_has` over an all-null list, and JSON `->`/`->>` on string columns.
 
-`crates/fg-store/src/tests/system.rs` — **116 lines**
+`crates/fg-store/src/tests/system.rs` — **117 lines**
 - `system_provider_rows_from_catalog` — `fg.versions`, `fg.tables` (kind, columns, op) and `fg.recipes` rows derive from catalog records.
 
 `crates/fg-coordinator/src/tests/intake.rs` — **66 lines**
@@ -310,7 +310,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `hits_are_never_reemitted` — a producer's hits never re-enter downstream edges.
 - `a_steal_gives_up_the_fragments_not_started` — `Stolen` names the stolen fragments still queued; read ones stay.
 
-`crates/fg-node/src/tests/cell.rs` — **125 lines**
+`crates/fg-node/src/tests/cell.rs` — **126 lines**
 - `one_to_one_is_one_to_n_with_n_1` — the sink writes at the parent's address.
 - `coverage_before_probe` — covered fragments are skipped before any probe.
 
@@ -750,7 +750,7 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 
 Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; progress, status and top; preflight; `profile=` sizing; the memory monitor; per-call temp dirs; `p.diagram`; join tokens and SSH-managed nodes; optional FUSE; the control commands (`fg cancel`, `fg retry`, `fg doctor`, `fg cache gc`, `fg worker scale` and live scaling, `fg cluster rm`); CUDA IPC handles and `gpu_seconds`. This MVP also adds the use-case suite from invariants.md.
 
-### MVP 5 · Integration, Python — 917 lines, 36 tests
+### MVP 5 · Integration, Python — 904 lines, 36 tests
 
 `tests/test_gc.py` — **195 lines**
 - `gc_retention_keeps_latest_pinned_running_and_window` — `p.gc()` with `FG_RETENTION=0` keeps the latest versions, pinned and running jobs' needs, and returns every report key.
@@ -760,7 +760,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `gc_drops_removed_columns_and_their_cells` — switching back to the old recipe afterwards recomputes and never reads another recipe's value.
 - `fg_gc_and_project_rm_on_a_cluster` — `fg gc` applies retention on the coordinator; `fg project rm` removes a project and refuses one with running jobs.
 
-`tests/test_admin.py` — **134 lines**
+`tests/test_admin.py` — **121 lines**
 - `progress_shows_known_totals_before_prefetch` — 8,192 done of 23,112 known rows; unknown live totals stay NULL; rolling rates and ETA are filled.
 - `status_top_nodes_leases_errors_are_sql_views` — each command prints its view and `--json` equals the SQL it runs; `fg errors --group-by exception|dataset --limit N` groups failures.
 - `preflight_fails_before_launch` — a missing secret fails in < 1 s with no worker started; a removed working directory fails at preflight, not at env install.
@@ -812,12 +812,12 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `store_lease_by_conditional_put` — table: acquire, renew every 10 s, stop committing at TTL − 5 s, an expired lease taken over, a heartbeat failure, a stale writer refused, clean release.
 - `snapshot_holds_no_write_lock_during_upload` — commits proceed while a blocked snapshot upload is in flight.
 
-### MVP 5 · Unit, Rust — 781 lines, 17 tests
+### MVP 5 · Unit, Rust — 794 lines, 17 tests
 
 `crates/fg-store/src/tests/gc.rs` — **109 lines**
 - `gc_eligibility_table` — table: retention window, pinned jobs, running inputs, cursors, open leases, latest versions, `FG_RETENTION=0`, targeted table, cache and job collection.
 
-`crates/fg-store/src/tests/compact.rs` — **52 lines**
+`crates/fg-store/src/tests/compact.rs` — **53 lines**
 - `compaction_plan_folds_runs_and_sizes_fragments` — fold once a fragment has more than 8 runs; 2M-row targets, rising to 4M past 200 kB manifests, under the 256 MiB estimate.
 
 `crates/fg-store/src/tests/snapshot.rs` — **21 lines**
@@ -853,7 +853,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 `crates/fg-node/src/tests/gpu.rs` — **48 lines**
 - `device_refs_route_local_and_copy_otherwise` — table: a reader on the same machine gets the `DeviceRef`; a stored cell, a remote reader and SQL get the one host copy; a hit carries no ref; pins release on the last local release or on a reader's death; a dead producer turns an unopened ref into a transient error.
 
-`crates/fg-coordinator/src/tests/control.rs` — **281 lines** (36 of them MVP 1, 46 MVP 2)
+`crates/fg-coordinator/src/tests/control.rs` — **294 lines** (36 of them MVP 1, 46 MVP 2)
 - `warm_rerun_makes_no_lease_and_no_store_request` (MVP 1) — a covered rerun ends at once with one notice, no lease and no store request.
 - `client_append_by_write_grant` (MVP 2, O-D5, O-D7) — `Append` with no rows gets a writer gen, ids, one block and a PUT target per file; its part is acked after its round, and closing its publish stream ends the gen.
 - `tokens_are_checked_minted_and_revoked` (MVP 2) — hosts and a policy only on node tokens, an owner with no organization, a policy that parses; a minted secret opens its stored token until it is revoked.
@@ -1145,9 +1145,9 @@ Tests and lines per MVP and level. The lines are the file budgets above. Python 
 | 2. Cluster | 55 · 1,265 | 10 · 440 | — | 20 · 749 | 7 · 335 | 92 · 2,789 |
 | 3. All op shapes | 69 · 1,402 | 8 · 385 | 5 · 120 | 26 · 885 | 3 · 90 | 111 · 2,882 |
 | 4. Continuous | 42 · 1,020 | 4 · 160 | 1 · 50 | 11 · 303 | 3 · 70 | 61 · 1,603 |
-| 5. Operations | 36 · 917 | 6 · 280 | — | 17 · 781 | 3 · 80 | 62 · 2,058 |
+| 5. Operations | 36 · 904 | 6 · 280 | — | 17 · 794 | 3 · 80 | 62 · 2,058 |
 | Shared helpers | 225 | 200 (`fg-testkit`) | 40 | (in `fg-testkit`) | 120 | 585 |
-| **Total** | **261 · 6,164** | **41 · 2,080** | **22 · 690** | **159 · 5,336** | **16 · 695** | **499 · 15,067** |
+| **Total** | **261 · 6,151** | **41 · 2,080** | **22 · 690** | **159 · 5,349** | **16 · 695** | **499 · 15,067** |
 
 Cells read "tests · lines". The helper row has lines only.
 

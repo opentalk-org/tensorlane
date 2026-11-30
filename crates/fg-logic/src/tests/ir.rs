@@ -4,12 +4,13 @@ fn op(name: &str) -> OpSpec {
     OpSpec::new(name, Key([name.len() as u8; 16]), "py", name)
 }
 
-/// `t.c` is a column, `m<t` a writer, `=v` a value, any other word a view.
+/// `t.c` is a column, `m<t` a writer, `=v` a value, `*r` an op's rows, any other word a view.
 fn name(s: &str) -> Name {
-    match (s.split_once('.'), s.split_once('<'), s.strip_prefix('=')) {
+    match (s.split_once('.'), s.split_once('<'), s.strip_prefix('='), s.strip_prefix('*')) {
         (Some((t, c)), ..) => Name::Column { table: t.into(), column: c.into() },
-        (_, Some((t, src)), _) => Name::Writer { table: t.into(), source: src.into() },
-        (.., Some(v)) => Name::Value(v.into()),
+        (_, Some((t, src)), ..) => Name::Writer { table: t.into(), source: src.into() },
+        (_, _, Some(v), _) => Name::Value(v.into()),
+        (.., Some(r)) => Name::Rows(r.into()),
         _ => Name::View(s.into()),
     }
 }
@@ -39,6 +40,11 @@ fn selection_expands_unstored_and_stops_at_stored() {
     defs.value("v", &op("total"), &["t"]);
     defs.write("m", "t");
     defs.view("w", "SELECT _id, x FROM t");
+    let (col, d) = (|c: &str| Param::Column { column: c.into(), fields: vec![] }, Key::default());
+    let params = [("a".into(), col("d")), ("b".into(), col("u"))].into();
+    let (over, id_field) = (Some("t".into()), String::new());
+    let rows = Node::Rows { op: op("ex"), params, constants: d, over, id_field, by: None };
+    defs.nodes.insert(name("*r"), rows);
     let cases = [
         // targets, run, read
         ("t.d", "t.d", ""),
@@ -48,6 +54,7 @@ fn selection_expands_unstored_and_stops_at_stored() {
         ("t", "t.d t.e t.f t.u", ""),
         ("m w", "m<t w", "t.d t.e t.f"),
         ("=v", "=v", "t.d t.e t.f"),
+        ("r", "*r t.u", "t.d"), // an expansion reads the columns of its `over` table
     ];
     for (targets, run, read) in cases {
         let mut g = defs.clone();
@@ -55,6 +62,14 @@ fn selection_expands_unstored_and_stops_at_stored() {
         let (sel, want) = (g.select(), (set(run, name), set(read, name)));
         assert_eq!((sel.run, sel.read), want, "{targets}");
     }
+    let mut g = defs.clone();
+    (g.targets, g.groups) = (set("t.e", target), [("g".into(), set("t.d t.e", name))].into());
+    assert_eq!((g.select().run, g.select().read), (set("t.d t.e", name), set("", name)), "inner steps run");
+    assert_eq!(GraphSpec::decode(&g.encode()).unwrap(), g);
+    g.column("m", "y", &op("double"), &["x"]);
+    (g.targets, g.groups) = (set("m.y", target), [("g".into(), set("m.y m<t", name))].into());
+    let want = (set("m<t m.y", name), set("t.d t.e t.f", name));
+    assert_eq!((g.select().run, g.select().read), want, "a member column runs its table's member writer");
 }
 
 #[test]

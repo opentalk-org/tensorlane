@@ -5,3 +5,17 @@ t.e reads t.d, which is neither an input column nor computed
 table t is listed, but nothing listed reads it
 v reads live table t directly and through m, which is not listed; list m in run()
 t.y waits on value v, which reads its own table t
+op double is both kept and refreshed; keep= and refresh= exclude each other
+keep names op double, which this run does not run
+op double has no earlier code that wrote the same output to keep
+refresh names op double, which this run does not run
+refresh of op double maps to something that is not a view selecting _id values
+y.result() needs one call's return value, but y is written by an expansion
+op cost batches by cost column n, which its table does not have
+the writers of m give column x different types
+table a copies itself through its writers
+view v uses LIMIT over endless op output, which never completes
+val waits for s to complete, but s is endless here (follow=True or a loop)
+r streams its own live output
+e expands its own rows live
+a is initialized from value val, which waits on endless input

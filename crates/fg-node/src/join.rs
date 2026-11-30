@@ -209,19 +209,25 @@ impl Joined {
 
     /// Input `k` has sent every row below `pos`: drops the rows of `_parent` joins that can match
     /// nothing more.
-    pub(crate) fn advanced(&mut self, k: usize, pos: &Pos) -> Result<()> {
-        let parents_gone = |p: &Pos| PosRange::children(p.clone()).hi.is_some_and(|hi| hi <= *pos);
-        let children_gone = |c: &Pos| c.0.len() > 1 && Pos(c.0[..c.0.len() - 1].to_vec()) < *pos;
+    pub(crate) async fn advanced(&mut self, k: usize, pos: &Pos) -> Result<()> {
         for e in &mut self.edges {
             for s in 0..2 {
                 let (this, other) = (e.sides[s].family, e.sides[1 - s].family);
                 if e.sides[s].input != k {
                     continue;
                 }
-                let rows = &mut e.sides[1 - s].rows;
+                let (rows, pos) = (&mut e.sides[1 - s].rows, pos.clone());
                 match (this, other) {
-                    (Some(true), Some(false)) => rows.retain(|c| !children_gone(c))?,
-                    (Some(false), Some(true)) => rows.retain(|p| !parents_gone(p))?,
+                    // A child of P leaves once P has come.
+                    (Some(true), Some(false)) => {
+                        rows.retain(move |c| c.0.len() < 2 || Pos(c.0[..c.0.len() - 1].to_vec()) >= pos)
+                            .await?
+                    }
+                    // A parent at P leaves once every child below P has come.
+                    (Some(false), Some(true)) => {
+                        rows.retain(move |p| PosRange::children(p.clone()).hi.is_none_or(|hi| hi > pos))
+                            .await?
+                    }
                     _ => {}
                 }
             }
@@ -237,11 +243,6 @@ impl Joined {
     /// Rows of input `k` held in memory.
     pub(crate) fn held(&self, k: usize) -> usize {
         self.edges.iter().flat_map(|e| &e.sides).filter(|s| s.input == k).map(|s| s.rows.held()).sum()
-    }
-
-    /// No joins and no `UNION ALL`: each output row is its input row's image at its `_pos`.
-    pub(crate) fn plain(&self) -> bool {
-        self.edges.is_empty() && !self.linear.union()
     }
 
     /// Rows the plan ran over at the last delta: the delta and the rows its joins found.
@@ -269,7 +270,7 @@ impl Version {
     /// The visible rows of fragment `f`, columns `columns` (computed ones overlaid), and `_rowaddr`.
     async fn fragment(&self, store: &Store, f: FileId, columns: &[&str]) -> Result<Vec<RecordBatch>> {
         let (files, recipes) = (self.files.clone(), self.recipes.clone());
-        let rows = tables::fragment_rows(store, self.table, self.lance, f, files, recipes).await?;
+        let rows = tables::fragment_rows(store, self.table, self.lance, f, files, recipes, None).await?;
         let pick = |b: RecordBatch| -> Result<RecordBatch> {
             let idx = columns.iter().chain(&["_rowaddr"]).map(|c| b.schema().index_of(c));
             Ok(b.project(&idx.collect::<std::result::Result<Vec<_>, _>>()?)?)

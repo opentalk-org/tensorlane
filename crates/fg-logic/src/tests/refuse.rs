@@ -86,6 +86,20 @@ fn plan_error_texts_are_golden() {
         PlanError::UnreadTable { table: s("t") },
         PlanError::Diamond { consumer: s("v"), table: s("t"), via: s("m") },
         PlanError::WaitsOnOwnTable { column: s("t.y"), value: s("v"), table: s("t") },
+        PlanError::KeepWithRefresh { op: s("double") },
+        PlanError::KeepNotRun { op: s("double") },
+        PlanError::NothingToKeep { op: s("double") },
+        PlanError::RefreshNotRun { op: s("double") },
+        PlanError::SliceNotView { op: s("double") },
+        PlanError::ResultOfRows { table: s("y"), why: s("an expansion") },
+        PlanError::UnknownCost { op: s("cost"), column: s("n") },
+        PlanError::WriterTypes { table: s("m"), column: s("x") },
+        PlanError::SelfCopy { table: s("a") },
+        PlanError::EndlessView { view: s("v"), what: s("LIMIT") },
+        PlanError::CompletionWait { name: s("val"), table: s("s") },
+        PlanError::OwnStream { table: s("r") },
+        PlanError::OwnTableLive { table: s("e") },
+        PlanError::InitWaits { name: s("a"), value: s("val") },
     ];
     let texts = Vec::from_iter(all.iter().map(PlanError::to_string)).join("\n");
     assert_eq!(texts, include_str!("testdata/plan_errors.txt").trim_end());

@@ -91,6 +91,8 @@ pub enum Msg {
     Followers(Followers),
     Landed(Landed),
     Ids(Ids),
+    /// On `node`: run `fg cache gc` (temp dirs, env dirs and bundles nothing holds).
+    Gc,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -192,6 +194,8 @@ pub struct Input {
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Yield {
     pub row: u32,
+    /// Rows consumed so far in the current pass of each stream parameter, in `Call.streams` order.
+    pub read: Vec<u64>,
     #[serde(skip, default = "empty")]
     pub body: RecordBatch,
 }
@@ -200,6 +204,8 @@ pub struct Yield {
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Checkpoint {
     pub row: u32,
+    /// As `Yield.read`, at the checkpoint: the link holds exactly these rows.
+    pub read: Vec<u64>,
     #[serde(skip, default = "empty")]
     pub body: RecordBatch,
 }
@@ -208,6 +214,9 @@ pub struct Checkpoint {
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Return {
     pub row: u32,
+    /// As `Yield.read`, when the call returns; absent from a worker that does not report it.
+    #[serde(default)]
+    pub read: Vec<u64>,
     #[serde(skip, default = "empty")]
     pub body: RecordBatch,
 }

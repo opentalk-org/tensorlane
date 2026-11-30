@@ -203,6 +203,7 @@ fn per_row_decisions() {
         fragment: FileId(4),
         column: "y".into(),
         op_key: op,
+        recipe: Default::default(),
         offsets: vec![0, 1, 2, 3],
         keys: vec![k(2), k(1), k(3), k(1)],
         failed: vec![2],

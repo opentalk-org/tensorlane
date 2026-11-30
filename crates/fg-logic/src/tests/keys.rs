@@ -33,11 +33,11 @@ fn keys_match_golden_vectors_shared_with_python() {
 }
 
 /// Each golden argument column, as IPC streams in several encodings and chunkings, keys to the same
-/// vector; so does each batch's column sliced past its first row.
+/// vector; so does each batch's column sliced past its first row. A blob cell keys by its hash only.
 #[test]
 fn value_keys_ignore_encoding_layout_and_chunking() {
-    let values = golden("value");
-    assert!(values.len() >= 8, "{}", values.len());
+    let values = [golden("value"), golden("blob")].concat();
+    assert!(values.len() >= 9, "{}", values.len());
     for (v, line) in &values {
         let want = Vec::from_iter(line["keys"].as_array().unwrap().iter().map(key));
         for ipc in v["ipc"].as_array().unwrap() {

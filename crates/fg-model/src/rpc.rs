@@ -10,7 +10,7 @@ use std::ops::Range;
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub enum Rpc {
-    Define { table: String },
+    Define { table: String, options: TableOptions },
     Append { table: String },
     Update { table: String, id: String },
     Delete { table: String, ids: Vec<String> },
@@ -32,7 +32,7 @@ pub enum Rpc {
     GetValue { name: String, fields: Vec<String> },
     GetBlob { hash: String },
     Logs { job: JobId, op: Option<String>, follow: bool },
-    ActorOpen { name: String, ir: Vec<u8>, idle_s: Option<u64> },
+    ActorOpen { name: String, ir: Vec<u8>, idle_s: Option<u64>, bundle: Option<String> },
     ActorStop { name: String },
     TokenCreate { kind: TokenKind, org: Option<String>, hosts: Vec<String>, policy: Option<String> },
     TokenRevoke { id: String },

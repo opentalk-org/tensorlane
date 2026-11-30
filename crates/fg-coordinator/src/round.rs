@@ -94,7 +94,8 @@ fn change(s: &Shared, table: TableId, parts: &[(JobId, &Part)], upserts: &[RowAd
             let schema = Arc::new(Schema::new(fields.collect::<Result<Vec<_>>>()?));
             let (id, kind, path, tail) =
                 (f.id, FileKind::Fragment, path(format!("f{}", f.id.0)), f.tail.clone());
-            change.files.push(FileRef { id, kind, path, tail, rows: f.rows, size: f.size, schema });
+            let (extra, rows, size) = (f.extra.clone(), f.rows, f.size);
+            change.files.push(FileRef { id, kind, path, tail, extra, rows, size, schema });
         }
         for c in &p.cells {
             let (fragment, column, op_key, failed) = (c.fragment, c.column.clone(), c.op_key, c.failed);
@@ -102,7 +103,8 @@ fn change(s: &Shared, table: TableId, parts: &[(JobId, &Part)], upserts: &[RowAd
             let schema = Arc::new(Schema::new(vec![Field::new(&c.column, value_type(&c.value_type)?, true)]));
             let (id, path, tail, rows, size) =
                 (c.id, path(format!("c{}", c.id.0)), c.tail.clone(), c.rows, c.size);
-            change.files.push(FileRef { id, kind, path, tail, rows, size, schema });
+            let extra = c.extra.clone();
+            change.files.push(FileRef { id, kind, path, tail, extra, rows, size, schema });
         }
         for (fragment, offsets) in &p.voids {
             change.deletes.extend(offsets.iter().map(|o| RowAddr::new(*fragment, *o)));
@@ -206,6 +208,20 @@ pub(crate) async fn run(s: &Arc<Shared>) {
     s.relet_ready(n).await;
 }
 
+/// Commits `changes` as the next round; returns its number. Every commit takes a round, so each
+/// manifest names the round it belongs to (restore reads it).
+pub(crate) async fn commit_round(
+    store: &fg_store::objstore::Store,
+    catalog: &fg_store::catalog::Catalog,
+    blocks: &crate::blocks::Blocks,
+    changes: &[Change],
+) -> Result<u64> {
+    let round = blocks.round().await?;
+    // `commit_with` and the round's `RoundRecord` once fg-store exports it (requested of S-data).
+    tables::commit(store, catalog, changes).await?;
+    Ok(round)
+}
+
 /// Commits the kept parts and the round's failure records in one commit; returns the tables.
 async fn commit_parts(
     s: &Shared,
@@ -235,7 +251,8 @@ async fn commit_parts(
         return Ok(BTreeMap::new());
     }
     let _guards = s.locks.lock(tables.iter().copied()).await;
-    tables::commit(&s.store, &s.catalog, &changes).await?;
+    let round = commit_round(&s.store, &s.catalog, &s.blocks, &changes).await?;
+    s.round.fetch_max(round, std::sync::atomic::Ordering::Relaxed);
     let mut heads = BTreeMap::new();
     for t in tables {
         heads.extend(s.catalog.head(t).await?.map(|v| (t, v)));
@@ -279,7 +296,7 @@ async fn committed(
         // A node gone before its ack learns the committed seq on resend.
         s.ack(g, t, ack.seq, ids).await;
     }
-    s.notify_round(heads, streams.into_iter().flatten().collect()).await;
+    s.notify_round(heads, streams.into_iter().flatten().collect());
     s.end_drained().await;
 }
 

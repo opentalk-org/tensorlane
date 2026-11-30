@@ -60,19 +60,7 @@ impl Config {
             Some(v) => number(&v, units).ok_or_else(|| Error::Invalid(format!("{name}: bad value {v:?}"))),
         };
         let time = [("", 1), ("s", 1), ("m", 60), ("h", 3600), ("d", 86_400)];
-        let (k, m, g, t) = (1 << 10, 1 << 20, 1 << 30, 1 << 40);
-        let size = [
-            ("", 1),
-            ("B", 1),
-            ("K", k),
-            ("KB", k),
-            ("M", m),
-            ("MB", m),
-            ("G", g),
-            ("GB", g),
-            ("T", t),
-            ("TB", t),
-        ];
+        let size = [("", 1), ("K", 1 << 10), ("M", 1 << 20), ("G", 1 << 30), ("T", 1 << 40)];
         Ok(Config {
             commit_interval: Duration::from_millis(get("FG_COMMIT_INTERVAL_MS", interval, &[("", 1)])?),
             retention: Duration::from_secs(get("FG_RETENTION", 7 * 86_400, &time)?),
@@ -82,10 +70,11 @@ impl Config {
     }
 }
 
-/// `<digits><unit>` for one of `units`, scaled by its factor.
+/// `<digits><unit>` for one of `units`, scaled by its factor; a size unit may end in `B`.
 fn number(v: &str, units: &[(&str, u64)]) -> Option<u64> {
     let digits = v.find(|c: char| !c.is_ascii_digit()).unwrap_or(v.len());
     let (n, unit) = v.split_at(digits);
+    let unit = unit.strip_suffix('B').filter(|_| units.iter().any(|u| u.0 == "K")).unwrap_or(unit);
     let factor = units.iter().find(|u| u.0 == unit)?.1;
     n.parse::<u64>().ok()?.checked_mul(factor)
 }

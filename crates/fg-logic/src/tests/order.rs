@@ -149,6 +149,7 @@ fn overlay_newest_run_per_offset() {
         fragment: FileId(9),
         column: "y".into(),
         op_key,
+        recipe: Default::default(),
         offsets: offsets.to_vec(),
         keys: vec![Key::default(); offsets.len()],
         failed: failed.to_vec(),

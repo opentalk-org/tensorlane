@@ -77,19 +77,9 @@ fn bad(s: &str) -> Error {
     Error::Invalid(format!("not an id: {s:?}"))
 }
 
-macro_rules! text_id {
-    ($t:ident, $prefix:literal) => {
-        impl fmt::Display for $t {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                write!(f, concat!($prefix, "{}"), self.0)
-            }
-        }
-        impl FromStr for $t {
-            type Err = Error;
-            fn from_str(s: &str) -> Result<$t> {
-                s.strip_prefix($prefix).and_then(number).map($t).ok_or_else(|| bad(s))
-            }
-        }
+/// Serde through the text form.
+macro_rules! text_serde {
+    ($t:ident) => {
         impl From<$t> for String {
             fn from(id: $t) -> String {
                 id.to_string()
@@ -103,17 +93,35 @@ macro_rules! text_id {
         }
     };
 }
+
+macro_rules! text_id {
+    ($t:ident, $prefix:literal) => {
+        impl fmt::Display for $t {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                write!(f, concat!($prefix, "{}"), self.0)
+            }
+        }
+        impl FromStr for $t {
+            type Err = Error;
+            fn from_str(s: &str) -> Result<$t> {
+                s.strip_prefix($prefix).and_then(number).map($t).ok_or_else(|| bad(s))
+            }
+        }
+        text_serde!($t);
+    };
+}
 text_id!(JobId, "job-");
 text_id!(CallId, "call-");
 text_id!(GenId, "g");
 
 impl fmt::Display for FileName {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            FileName::Fragment(id) => write!(f, "f{}", id.0),
-            FileName::Cells(id) => write!(f, "c{}", id.0),
-            FileName::Pack(id) => write!(f, "p{}", id.0),
-        }
+        let (kind, id) = match self {
+            FileName::Fragment(id) => ('f', id),
+            FileName::Cells(id) => ('c', id),
+            FileName::Pack(id) => ('p', id),
+        };
+        write!(f, "{kind}{}", id.0)
     }
 }
 
@@ -156,17 +164,11 @@ pub enum Domain {
 }
 
 impl Domain {
+    /// The tags in variant order.
     pub fn tag(self) -> &'static [u8] {
-        match self {
-            Domain::Op => b"fg-op",
-            Domain::Cell => b"fg-cell",
-            Domain::Id => b"fg-id",
-            Domain::Stamp => b"fg-stamp",
-            Domain::Link => b"fg-link",
-            Domain::Input => b"fg-input",
-            Domain::Index => b"fg-index",
-            Domain::Recipe => b"fg-recipe",
-        }
+        let tags: [&[u8]; 8] =
+            [b"fg-op", b"fg-cell", b"fg-id", b"fg-stamp", b"fg-link", b"fg-input", b"fg-index", b"fg-recipe"];
+        tags[self as usize]
     }
 }
 
@@ -191,36 +193,16 @@ impl fmt::Display for Key {
     }
 }
 
+/// 32 lowercase hex digits only, so each key has one text form.
 impl FromStr for Key {
     type Err = Error;
     fn from_str(s: &str) -> Result<Key> {
-        let hex = |b: u8| match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            _ => None,
-        };
-        let bad = || Error::Invalid(format!("not a key: {s:?}"));
-        let digits: [u8; 2 * WIDTH] = s.as_bytes().try_into().map_err(|_| bad())?;
-        let mut key = [0; WIDTH];
-        for (k, d) in key.iter_mut().zip(digits.chunks(2)) {
-            *k = hex(d[0]).ok_or_else(bad)? << 4 | hex(d[1]).ok_or_else(bad)?;
-        }
-        Ok(Key(key))
+        let hex = s.len() == 2 * WIDTH && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let byte = |i: usize| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).expect("hex digits");
+        hex.then(|| Key(std::array::from_fn(byte))).ok_or_else(|| Error::Invalid(format!("not a key: {s:?}")))
     }
 }
-
-impl From<Key> for String {
-    fn from(k: Key) -> String {
-        k.to_string()
-    }
-}
-
-impl TryFrom<String> for Key {
-    type Error = Error;
-    fn try_from(s: String) -> Result<Key> {
-        s.parse()
-    }
-}
+text_serde!(Key);
 
 pub const NEG_INF: i64 = i64::MIN;
 

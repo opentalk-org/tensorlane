@@ -159,6 +159,9 @@ pub struct GraphSpec {
     #[serde(with = "pairs")]
     pub nodes: BTreeMap<Name, Node>,
     pub targets: BTreeSet<Target>,
+    /// `fg.graph` groups: name → the nodes its wiring defined; omitted when empty. Not keyed.
+    #[serde(with = "pairs", default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub groups: BTreeMap<String, BTreeSet<Name>>,
 }
 
 /// What one lease runs and reads: the job's graph and node names. `wire::Work::Graph` carries
@@ -297,34 +300,37 @@ impl GraphSpec {
         stored.map(|(n, _)| n)
     }
 
-    /// The nodes of this graph that `name` reads. A view's inputs come from SQL planning.
+    /// The nodes of this graph that `name` reads. A view's inputs come from SQL planning. A column
+    /// reads the columns and values it names; an expansion also the rows of its `over` table.
     pub fn deps(&self, name: &Name) -> Vec<Name> {
-        let tables: Vec<&str> = match (name, self.nodes.get(name)) {
-            (Name::Column { table, .. }, Some(node)) => {
-                let arg = |a: &Param| match a {
-                    Param::Value { value, .. } => Name::Value(value.clone()),
-                    Param::Column { column, .. } => {
-                        Name::Column { table: table.clone(), column: column.clone() }
-                    }
-                    _ => unreachable!("leaves are columns and values"),
-                };
-                let mut deps: Vec<Name> = vec![];
-                for n in node.leaves().into_iter().map(arg) {
-                    if self.nodes.contains_key(&n) && !deps.contains(&n) {
-                        deps.push(n);
-                    }
-                }
-                return deps;
-            }
-            (Name::Writer { source, .. }, _) => vec![source],
-            (_, Some(node)) => node.streams(),
-            _ => vec![],
+        let node = self.nodes.get(name);
+        let (tables, over): (Vec<&str>, Option<&String>) = match (name, node) {
+            (Name::Column { table, .. }, Some(_)) => (vec![], Some(table)),
+            (Name::Writer { source, .. }, _) => (vec![source], None),
+            (_, Some(n @ Node::Rows { over: Some(t), .. })) => (n.streams(), Some(t)),
+            (_, Some(n)) => (n.streams(), None),
+            _ => (vec![], None),
         };
-        tables.into_iter().flat_map(|t| self.rows_of(t)).cloned().collect()
+        let mut deps: Vec<Name> = tables.into_iter().flat_map(|t| self.rows_of(t)).cloned().collect();
+        let (Some(table), Some(node)) = (over, node) else { return deps };
+        if !matches!(name, Name::Column { .. }) {
+            deps.extend(self.rows_of(table).filter(|n| !matches!(n, Name::Column { .. })).cloned());
+        }
+        for leaf in node.leaves() {
+            let n = match leaf {
+                Param::Value { value, .. } => Name::Value(value.clone()),
+                Param::Column { column, .. } => Name::Column { table: table.clone(), column: column.clone() },
+                _ => unreachable!("leaves are columns and values"),
+            };
+            if self.nodes.contains_key(&n) && !deps.contains(&n) {
+                deps.push(n);
+            }
+        }
+        deps
     }
 
     /// Targets run; unstored prerequisites run inside their consumers; unlisted stored producers
-    /// are read, not run.
+    /// are read, not run, except inside a listed member's group (`view::expand_groups`).
     pub fn select(&self) -> Selection {
         let names = |t: &Target| match t {
             Target::Column { table, column } => {
@@ -345,6 +351,7 @@ impl GraphSpec {
                 stack.extend(self.deps(&name));
             }
         }
+        crate::view::expand_groups(self, &self.groups, &mut sel);
         sel
     }
 }

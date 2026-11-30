@@ -15,7 +15,9 @@
 //!   `+s(<len>:<name><tag>,…)` and a map `+m(<key>,<value>)`. `bytes` are a fixed-width value's
 //!   little-endian bytes (a bool is one byte; floats keep their bits, so -0.0 and each NaN payload
 //!   differ), a string's or binary's bytes, a list's element keys, a struct's field keys in order,
-//!   and a map's entries as key key ‖ value key, sorted. Hand-written: a key must not change with
+//!   and a map's entries as key key ‖ value key, sorted. A blob cell (O-D3, the struct
+//!   `{hash: utf8, at: fixed_size_binary(16)}`) is keyed as the struct `{hash}`: `at` says where
+//!   one copy sits, not what the value is. Hand-written: a key must not change with
 //!   the Arrow version, and Python computes it too (`fieldgraph.codec.value_keys`).
 //! - `seed(key)`: the first 8 bytes, little-endian, of `BLAKE3("fg-seed" ‖ key)`, unframed. A row
 //!   call is seeded by its cell key, a chain by its call key and then by each closed link's key.
@@ -118,6 +120,7 @@ fn tag(t: &DataType) -> Result<String> {
             let field = |f: &arrow_schema::FieldRef| {
                 Ok(format!("{}:{}{}", f.name().len(), f.name(), tag(f.data_type())?))
             };
+            let fs = &fs[..keyed_fields(t)];
             format!("+s({})", fs.iter().map(field).collect::<Result<Vec<_>>>()?.join(","))
         }
         DataType::Map(f, _) => {
@@ -180,8 +183,8 @@ pub fn value_keys(col: &dyn Array) -> Result<Vec<Key>> {
             })
         }
         DataType::Struct(_) => {
-            let fields: Vec<Vec<Key>> =
-                col.as_struct().columns().iter().map(|c| value_keys(c)).collect::<Result<_>>()?;
+            let columns = &col.as_struct().columns()[..keyed_fields(col.data_type())];
+            let fields: Vec<Vec<Key>> = columns.iter().map(|c| value_keys(c)).collect::<Result<_>>()?;
             keyed(col, &t, |r, o| fields.iter().for_each(|f| o.extend(f[r].0)))
         }
         DataType::Map(..) => {
@@ -203,6 +206,16 @@ pub fn value_keys(col: &dyn Array) -> Result<Vec<Key>> {
         }
         _ => unreachable!("tag refuses the other types"),
     })
+}
+
+/// How many leading fields of a struct its key covers: a blob keys by `hash` only.
+fn keyed_fields(t: &DataType) -> usize {
+    let DataType::Struct(fs) = t else { unreachable!("called on structs") };
+    let blob = [("hash", DataType::Utf8), ("at", DataType::FixedSizeBinary(16))];
+    match fs.iter().map(|f| (f.name().as_str(), f.data_type().clone())).eq(blob) {
+        true => 1,
+        false => fs.len(),
+    }
 }
 
 fn null(tag: &str) -> Key {

@@ -36,18 +36,28 @@ pub fn inputs(g: &GraphSpec, sel: &Selection, view: &str, view_reads: &ViewReads
     out
 }
 
-/// `fg.graph` groups (R6): a listed member's deps inside its group run, even stored ones; deps outside
-/// keep `GraphSpec::select`'s rule, so a group's other outputs never run. `groups`: name → members.
+/// `fg.graph` groups (R6): a listed member's deps inside its group run, even stored ones, and so do
+/// a member column's own table writers in the group; deps outside keep `GraphSpec::select`'s rule,
+/// so a group's other outputs never run. `groups`: name → members.
 pub fn expand_groups(g: &GraphSpec, groups: &BTreeMap<String, BTreeSet<Name>>, sel: &mut Selection) {
     let mut stack: Vec<(Name, &BTreeSet<Name>)> = vec![];
     for members in groups.values() {
         stack.extend(sel.run.iter().filter(|n| members.contains(*n)).map(|n| (n.clone(), members)));
     }
     while let Some((name, members)) = stack.pop() {
-        for dep in g.deps(&name).into_iter().filter(|d| members.contains(d)) {
-            sel.read.remove(&dep);
-            if sel.run.insert(dep.clone()) {
-                stack.push((dep, members));
+        let column = matches!(name, Name::Column { .. });
+        let own = |n: &&Name| column && !matches!(n, Name::Column { .. }) && n.table() == name.table();
+        let writers: Vec<Name> =
+            g.nodes.keys().filter(own).filter(|n| members.contains(*n)).cloned().collect();
+        for dep in g.deps(&name).into_iter().chain(writers) {
+            let unstored = matches!(g.nodes.get(&dep), Some(Node::Column { store: Store::Unstored, .. }));
+            if members.contains(&dep) || unstored {
+                sel.read.remove(&dep);
+                if sel.run.insert(dep.clone()) {
+                    stack.push((dep, members));
+                }
+            } else if !sel.run.contains(&dep) {
+                sel.read.insert(dep);
             }
         }
     }

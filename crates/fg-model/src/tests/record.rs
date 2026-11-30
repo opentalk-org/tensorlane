@@ -24,11 +24,11 @@ async fn catalog_rows_round_trip() {
     let mut db = SqliteConnection::connect("sqlite::memory:").await.unwrap();
     raw_sql(SQLITE_SCHEMA).execute(&mut db).await.unwrap();
     let (t, one) = (Time(5), TableId(1));
-    let job = (JobId(3), Some("train".to_owned()), JobState::Partial, Some(t), Some(Key([1; 16])), true);
+    let job = (JobId(3), Some("train".to_owned()), JobState::Partial, Some(t), Some("ab".repeat(32)), true);
     let insert = "INSERT INTO jobs (id, name, status, submitted, finished, bundle, pinned) VALUES (?, ?, ?, ?, ?, ?, ?)";
     let q = query(insert).bind(job.0).bind(&job.1);
     let q = q.bind(job.2).bind(t).bind(job.3);
-    let q = q.bind(job.4).bind(job.5);
+    let q = q.bind(job.4.clone()).bind(job.5);
     q.execute(&mut db).await.unwrap();
     let rows = "INSERT INTO tables (id, name, kind, defined) VALUES (1, 't', 'editable', 5);
         INSERT INTO heads (table_id, version) VALUES (1, 4);

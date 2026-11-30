@@ -167,7 +167,8 @@ pub struct Job {
     pub finished: Option<Time>,
     pub git_commit: Option<String>,
     pub git_dirty_hash: Option<String>,
-    pub bundle: Option<Key>,
+    /// The bundle's blob hash (64 hex), as `JobMeta.bundle` and `Env.bundle`.
+    pub bundle: Option<String>,
     pub client_host: Option<String>,
     pub pinned: bool,
     pub project_id: i64,

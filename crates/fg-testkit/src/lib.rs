@@ -19,11 +19,13 @@ pub enum Op {
     Delete,
     Head,
 }
-/// Fail transiently (a 503 callers retry), fail for good, wait until `clear`, or delay.
+/// Fail transiently (a 503 callers retry), fail for good, report a missing object, wait until
+/// `clear`, or delay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Unavailable,
     Deny,
+    NotFound,
     Block,
     Delay(Duration),
 }
@@ -41,7 +43,7 @@ struct Shared {
     blocked: AtomicUsize,
 }
 /// An `ObjectStore` that logs requests and fails, blocks or delays them by op and path prefix,
-/// relative to the store root. Copies count as `Put`; lists and deletes are only logged.
+/// relative to the store root. Copies count as `Put`; lists are only logged.
 #[derive(Clone, Debug)]
 pub struct FaultStore {
     inner: Arc<dyn ObjectStore>,
@@ -99,6 +101,7 @@ impl FaultStore {
             }
             Some(Action::Unavailable) => Some(Error::Generic { store, source }),
             Some(Action::Deny) => Some(Error::PermissionDenied { path: p, source }),
+            Some(Action::NotFound) => Some(Error::NotFound { path: p, source }),
         };
         if let Some(error) = error {
             self.record(op, path, 0..0);
@@ -135,8 +138,15 @@ impl ObjectStore for FaultStore {
     }
     fn delete_stream(&self, paths: Paths) -> Paths {
         let this = self.clone();
-        let logged = paths.inspect_ok(move |p| this.record(Op::Delete, p, 0..0));
-        self.inner.delete_stream(logged.boxed())
+        let one = move |p: Path| {
+            let this = this.clone();
+            async move {
+                let mut delete = this.inner.delete_stream(futures::stream::iter([Ok(p.clone())]).boxed());
+                let run = async { delete.next().await.unwrap_or(Ok(p.clone())) };
+                this.call(Op::Delete, &p, run, |_| 0..0).await
+            }
+        };
+        paths.and_then(one).boxed()
     }
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
         self.record(Op::List, &prefix.cloned().unwrap_or_default(), 0..0);

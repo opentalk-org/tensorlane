@@ -99,7 +99,6 @@ pub(crate) fn stages(lease: &Lease, ir: &LeaseIr) -> Result<Vec<Stage>> {
         st.coverage = state.coverage.iter().filter(|c| c.table_id == lease.table).cloned().collect();
         let runs = state.cache.iter().filter(|(k, _)| st.keys.contains(k));
         st.cache = runs.flat_map(|(k, runs)| runs.iter().map(|r| cache_file(r, *k, column))).collect();
-        eprintln!("DBGS keys {:?} cache {:?} state {:?}", st.keys, st.cache.len(), state.cache.iter().map(|c| (c.0, c.1.len())).collect::<Vec<_>>());
         let workers = lease.env.workers.iter().find(|w| w.ops.iter().any(|l| l.op == op.name));
         st.slots = workers.map_or(1, |w| w.count.max(1) as usize);
         stages.push(st);
