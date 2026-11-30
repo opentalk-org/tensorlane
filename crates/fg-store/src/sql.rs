@@ -7,6 +7,7 @@
 use crate::catalog::Catalog;
 use crate::objstore::Store;
 use crate::overlay::OverlayTable;
+use crate::serve::Session;
 use crate::{Ctx, functions, system};
 use arrow_array::RecordBatch;
 use async_trait::async_trait;
@@ -171,15 +172,14 @@ impl SchemaProvider for Tables {
 
 /// A session over the store: user tables, `fg.*` and the extra functions.
 pub async fn context(store: &Store, catalog: &Catalog) -> Result<SessionContext> {
-    context_as(store, catalog, None).await
+    context_as(store, catalog, &Session::default()).await
 }
 
-/// `context` for a session of `org` (`None`: no token or an owner token): `fg.projects` and
-/// `fg.nodes` show only what it may see.
+/// `context` for `session`: `fg.projects` and `fg.nodes` show only what it may see.
 pub(crate) async fn context_as(
     store: &Store,
     catalog: &Catalog,
-    org: Option<&str>,
+    session: &Session,
 ) -> Result<SessionContext> {
     // Strings stay `Utf8`, as stored and as clients read them.
     let config = SessionConfig::new().set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false);
@@ -190,10 +190,7 @@ pub(crate) async fn context_as(
     let default = ctx.catalog("datafusion").expect("the default catalog exists");
     default.register_schema("public", Arc::new(tables)).ctx("sql")?;
     default
-        .register_schema(
-            "fg",
-            Arc::new(system::Fg::new(store.clone(), catalog.clone(), org.map(str::to_owned))),
-        )
+        .register_schema("fg", Arc::new(system::Fg::new(store.clone(), catalog.clone(), session.clone())))
         .ctx("sql")?;
     functions::register(&mut ctx)?;
     Ok(ctx)
@@ -220,18 +217,18 @@ pub async fn stream(
     q: &str,
     params: &Params,
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
-    stream_as(store, catalog, None, q, params).await
+    stream_as(store, catalog, &Session::default(), q, params).await
 }
 
-/// `stream` in a session of `org` (`context_as`).
+/// `stream` in `session` (`context_as`).
 pub(crate) async fn stream_as(
     store: &Store,
     catalog: &Catalog,
-    org: Option<&str>,
+    session: &Session,
     q: &str,
     params: &Params,
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
-    let batches = plan(store, catalog, org, q, params).await?.execute_stream().await.ctx("sql")?;
+    let batches = plan(store, catalog, session, q, params).await?.execute_stream().await.ctx("sql")?;
     Ok(batches.map(|b| b.ctx("sql")).boxed())
 }
 
@@ -239,11 +236,11 @@ pub(crate) async fn stream_as(
 pub(crate) async fn plan(
     store: &Store,
     catalog: &Catalog,
-    org: Option<&str>,
+    session: &Session,
     q: &str,
     params: &Params,
 ) -> Result<DataFrame> {
-    let ctx = context_as(store, catalog, org).await?;
+    let ctx = context_as(store, catalog, session).await?;
     let only_queries =
         SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
     let invalid = |e: DataFusionError| Error::Invalid(e.to_string());

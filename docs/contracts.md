@@ -210,7 +210,9 @@ pub struct Landed { seq: u64, files: Vec<FileId> }                              
         coverage: Vec<CoverageRow>,     // coverage of each (table, column, recipe) this lease writes
         cache: Vec<(Key, Vec<RunRef>)>, // per op_key the lease runs (and each kept key): `cache:<op>` key-map runs
         id_runs: Vec<RunRef>,           // `_id` runs of `table` at V, for the node's probe
-        keeps: Vec<(Key, Vec<Key>)> }
+        keeps: Vec<(Key, Vec<Key>)>,
+        chains: Vec<ChainStart> }       // [add] M3 restart point of each stored chain; absent = fresh under a `Lease.blocks` block
+    pub struct ChainStart { call_key: Key, block: i64, from: u64 /* decide's From(j) */, links: Vec<LinkRecord> /* stored links k >= from-1 */ }
     pub struct RunRef { table: TableId, file: FileId, tail: Range<u64> }
     ```
 - **K7: liveness.** Beat every `beat_ms`: 5 s, or 200 ms in test mode. With no Beat for `lease_ttl_ms` (3 beats), the node's gens are fenced. TCP keepalive (architecture §4) is only a hint; a `SIGSTOP`ped node still answers probes.
@@ -263,8 +265,8 @@ pub struct Call { op_key: Key, call_key: Key, seed: u64, lang: String, entry: St
 pub struct Init { instance: Key, entry: String, seed: u64 }          // [add] M3 body: 1 row of init args (+ __fg_resume)
 pub struct Pass { param: String }                                    // [add] M3 worker: a new iter() over `param`
 pub struct Input { param: String, pass: u32, end: bool }             // [add] M3 body: rows of that pass
-pub struct Yield { row: u32 }                                        // [add] M3 body: records yielded for arg row
-pub struct Checkpoint { row: u32 }                                   // [add] M3 body: [state: large_binary]
+pub struct Yield { row: u32, read: Vec<u64> }      // [add] M3 body: records yielded for arg row; read: rows consumed so far in this pass, per stream param in Call.streams order
+pub struct Checkpoint { row: u32, read: Vec<u64> } // [add] M3 body: [state: large_binary]; read as in Yield: the link holds exactly these rows
 pub struct Return { row: u32 }                                       // [add] M3 body: [value]
 pub struct CallStats { worker_s: f64, gpu_seconds: f64 }             // [add] M3 (gpu_seconds > 0 from M5)
 pub struct BlobGet { hash: String, at: Option<[u8; 16]>, range: Range<u64> }    // [add] M2; `at`: O-D3, no probe
@@ -368,7 +370,7 @@ Types: `I` is INTEGER (SQLite) or BIGINT (Postgres), `T` is TEXT, `B` is BOOLEAN
 | `jobs` | **id** T, name?, status, submitted, started?, finished?, git_commit?, git_dirty_hash?, bundle?, client_host?, pinned; + project_id I, ir T (blob hash of `Submit`), targets T, inputs T, options T, workers T (JSON), error T? | have / add | 1 |
 | `files` | **id** (global), table_id, fragment, column_name?, op_key?, value_type?, version, rows, tail_start, tail_end; + size I, retired I? (first version without it), extra T (JSON `TailRun`s) | have / add | 1 / 2/3/5 |
 | `coverage` | **table_id, fragment, column_name**, op_key, files_read, sample?; + recipe T: coverage holds for a recipe key, not an op key | have / chg | 1 |
-| `counters` | **name**, next: `jobs`, `gens`, `files`, `block:<table>`; + `rounds`, `calls` | have / add | 1/2 |
+| `counters` | **name**, next: `jobs`, `gens`, `files`, `blocks/<table id>`; + `rounds`, `calls`, `tables` | have / add | 1/2 |
 | `projects` | **id** I, org T, name T, store T, created I, opened I?; unique(org, name) | add | 2 |
 | `ops` | **op_key**, name, code_hash, packages?, reaches?, init?, args?, defined_in_job?, doc?, defined | add | 1 |
 | `keeps` | **op_key, kept_key**, defined | add | 3 |
@@ -456,13 +458,16 @@ pub fn view_reads(sql: &str, ctx: &SessionContext) -> Result<BTreeSet<String>>;
 // auth.rs, seal.rs, serve.rs (S-cat, M2)
 pub fn authorize(grant: &Grant, req: &Access) -> Result<()>;   // Grant{id, kind, org, hosts, policy}; Access: Connect{cert, host} | Sql{org, shared} | Job{org} | Blob{org, shared} | Actor{org} | Write{org, owner} | Run{org, op} | Admin
 pub fn seal(key: &[u8; 32], plain: &[u8]) -> Vec<u8>;  pub fn unseal(key: &[u8; 32], sealed: &[u8]) -> Result<Vec<u8>>;
-pub async fn serve_sql(store: &Store, cat: &Catalog, grant: &Grant, q: &str, p: &Params) -> Result<BoxStream<'static, Result<RecordBatch>>>;
+pub async fn serve_sql(store: &Store, cat: &Catalog, grant: &Grant, q: &str, p: &Params, leases: &[NodeLease]) -> Result<BoxStream<'static, Result<RecordBatch>>>; // scopes fg.projects/fg.nodes to a non-owner grant's org
+pub struct NodeLease { pub node: String, pub org: String, pub project: String, pub job: JobId, pub generation: u64, pub sets: Vec<LeaseSet> } // serve.rs: C's live leases, fill fg.nodes.leases, never stored
+pub struct LeaseSet { pub set: String, pub lo: u32, pub hi: u32 }
 pub async fn serve_blob(store: &Store, grant: &Grant, org: &str, at: Span, r: Range<u64>) -> Result<BoxStream<'static, Result<Bytes>>>; // at: the pack span (O-D3)
 // lease.rs, snapshot.rs (S-cat, M5)
 pub async fn acquire(store: &Store, holder: Holder, force: bool) -> Result<StoreLease>;  // _coordinator.lock, TTL 30 s; Holder{id, addr, clock}
 pub async fn snapshot(cat: &Catalog, store: &Store, seq: u64) -> Result<()>;
 pub async fn restore(store: &Store, dir: &std::path::Path) -> Result<Option<std::path::PathBuf>>;
-pub async fn reconcile(store: &Store, cat: &Catalog) -> Result<u64 /* rounds re-adopted */>; // O-D11: HEADs every file of each adopted round; a missing file stops adoption at that round
+pub async fn reconcile(store: &Store, cat: &Catalog) -> Result<u64 /* rounds re-adopted */>; // reconcile.rs; O-D11: HEADs every file of each adopted round; a missing file stops adoption at that round
+pub async fn log_round(store: &Store, round: &RoundRecord) -> Result<()>; // reconcile.rs; S-data calls it in commit_with before catalog.commit when an advance has lance None: one PUT of _catalog/rounds/<round>.json, so reconcile re-adopts cell-only rounds
 impl Store { pub async fn head(&self, path: &Path) -> Result<Option<u64 /* size */>>; }   // [add] M2 objstore.rs (S-data)
 ```
 
@@ -665,7 +670,7 @@ C0 also creates every listed new file as a stub, and declares it in its crate's 
 
 - Each figure is the sum of the file headers in docs/tests.md (15,071 in all), mapped by the rule above plus: store tests by product file; `test_auth`, `test_stores`, `test_gc` → S-cat; `test_blobs` → S-data; `test_cluster`, `test_failures`, `test_edits_during_runs`, `test_recovery`, `test_admin`, `fg-embed/tests/{fencing,maintenance}` → C; `test_expand`, `test_batch`, `test_cache_options`, `test_writers` → N-cell; streams, loops, `by`, ranks, actors → N-chain; views, follow, joins → N-view; `test_workers`, `test_gpu`, `test_control` and node host units → N-host; fg-link, fg-py, fg, `fg-embed/tests/{commit,foreign_worker,requests*}`, `test_cli`, `test_use_cases`, `test_requests` and `benches/speed/*` → A; `python/tests/*`, `test_graphs` → P.
 - C0 took 63 lines of the reserve at landing: fg-testkit +30 (request counts, requests.md parser), `keys.rs` +29 (derived-key goldens), `wire.rs` +2, `config.rs` +1, `refuse.rs` +1.
-- Reserve grants after landing (C0 steward): `refuse.rs` +14 (golden list of the MVP 2–5 `PlanError`s), `ir.rs` +11 (groups, expansion deps), `python/tests/conftest.py` +9 (`native` fixture), S-data +13 (gc, objstore, compact over its own cuts), S-cat +7 (serve, system, snapshot over its own cuts).
+- Reserve grants after landing (C0 steward): `refuse.rs` +14 (golden list of the MVP 2–5 `PlanError`s), `ir.rs` +11 (groups, expansion deps), `python/tests/conftest.py` +9 (`native` fixture), S-data +13 (gc, objstore, compact over its own cuts), S-cat +7 (serve, system, snapshot over its own cuts), `test_worker_streams.py` +12 (P R10, by the lead).
 - The reserve is the only slack. C0 grants it through the change protocol (§7.3), and a package that overruns takes it from its own files first.
 - C0 adds every new third-party dependency now, so `Cargo.lock` changes once: `rustls`, `tokio-rustls`, `rcgen`, `socket2`, `sha2`, `chacha20poly1305`, `zstd`, `base64`, `clap`, `pyo3`, the `object_store` `aws` feature, and optional `fuser`.
 
@@ -720,8 +725,6 @@ Every mechanism of core-model §1.1 has one owner. The files are in §7.1.
 ## 9. Pending (contract change requests)
 
 Waiting on the fg-model budget (2702 / 2670) and the lead's answer on literals in other packages' files:
-- `LeaseState.chains: Vec<ChainStart { call_key, block, from, links: Vec<LinkRecord> }>` M3 (N-chain R1).
-- `Yield.read`, `Checkpoint.read: Vec<u64>`: rows consumed per stream parameter in the current pass M3 (N-chain R6).
 - `CellRun.recipe: Key` M1, written as cell-run metadata `recipe` (S-data 8, N-cell 7).
 - `LeaseState.blobs: Vec<RunRef>`: the `blob` key-map runs at V, so a node can locate a blob by hash (`Calls::blob`, `Env.bundle`) M2 (N-cell, N-host R6).
 - `tests/conftest.py` `cluster` fixture (`.nodes[i].pid`, `.restart(i)`), with the MVP 2 `Cluster` helper (N-view).

@@ -79,7 +79,7 @@ async fn failure_records_are_the_errors_dataset() -> Result<()> {
     let logs = "job,op,worker,process,time,stream,line,_id";
     for (name, columns) in [("errors", contract), ("calls", calls), ("logs", logs)] {
         let q = format!("SELECT * FROM fg.{name}");
-        let none = crate::sql::plan(&store, &catalog, None, &q, &Params::None).await?;
+        let none = crate::sql::plan(&store, &catalog, &Default::default(), &q, &Params::None).await?;
         let fields: Vec<_> = none.schema().fields().iter().map(|f| f.name().clone()).collect();
         assert_eq!(fields.join(","), columns, "fg.{name}, empty");
     }

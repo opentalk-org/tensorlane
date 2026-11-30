@@ -12,10 +12,12 @@ use bytes::Bytes;
 use fg_model::Result;
 use fg_model::fleet::Project;
 use fg_model::formats::Span;
+use fg_model::ids::JobId;
 use fg_model::record::Query;
 use fg_model::rpc::TokenKind;
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use serde::Serialize;
 use std::ops::Range;
 
 /// The organization of a store without a `projects` row (local mode).
@@ -31,17 +33,46 @@ pub async fn org(cat: &Catalog) -> Result<String> {
     Ok(project.map_or_else(|| LOCAL_ORG.to_owned(), |p| p.org))
 }
 
-/// Runs `q` for `grant`, streaming its batches.
+/// One lease a node holds, as `fg.nodes.leases` lists it: the coordinator's live leases, passed
+/// in when it serves SQL and never stored.
+#[derive(Clone, Debug, Serialize)]
+pub struct NodeLease {
+    #[serde(skip)]
+    pub node: String,
+    pub org: String,
+    pub project: String,
+    pub job: JobId,
+    pub generation: u64,
+    pub sets: Vec<LeaseSet>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LeaseSet {
+    pub set: String,
+    pub lo: u32,
+    pub hi: u32,
+}
+
+/// What a SQL session sees: `org` scopes the fleet tables (`None`: no token or an owner token,
+/// which see everything); `leases` fill `fg.nodes.leases`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Session {
+    pub(crate) org: Option<String>,
+    pub(crate) leases: Vec<NodeLease>,
+}
+
+/// Runs `q` for `grant`, streaming its batches; `leases` are the coordinator's live ones.
 pub async fn serve_sql(
     store: &Store,
     cat: &Catalog,
     grant: &Grant,
     q: &str,
     p: &Params,
+    leases: &[NodeLease],
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
     authorize(grant, &Access::Sql { org: &org(cat).await?, shared: &[] })?;
-    let scope = (grant.kind != TokenKind::Owner).then_some(grant.org.as_deref()).flatten();
-    sql::stream_as(store, cat, scope, q, p).await
+    let org = grant.org.clone().filter(|_| grant.kind != TokenKind::Owner);
+    sql::stream_as(store, cat, &Session { org, leases: leases.to_vec() }, q, p).await
 }
 
 /// Bytes `r` of the blob at `at` (its pack location, O-D3), for `grant` reading as `org`;

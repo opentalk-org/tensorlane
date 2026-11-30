@@ -20,7 +20,7 @@ use std::str::FromStr;
 use std::time::SystemTime;
 
 /// One table's step in a commit round: its head moves from `from` (no head yet: `None`) to `to`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Advance {
     pub table: TableId,
     pub from: Option<u64>,

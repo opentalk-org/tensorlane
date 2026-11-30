@@ -15,10 +15,10 @@ async fn serve_streams_arrow_and_bytes_after_auth() -> Result<()> {
     let (ok, other) = (grant(TokenKind::Client, LOCAL_ORG), grant(TokenKind::Client, "other"));
     let q = "SELECT * FROM unnest(range(0, 100000)) AS t(n)";
     let batches: Vec<RecordBatch> =
-        serve_sql(&store, &cat, &ok, q, &Params::None).await?.try_collect().await?;
+        serve_sql(&store, &cat, &ok, q, &Params::None, &[]).await?.try_collect().await?;
     assert!(batches.len() > 1, "results arrive as several batches");
     assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 100_000);
-    let denied = serve_sql(&store, &cat, &other, q, &Params::None).await.map(drop);
+    let denied = serve_sql(&store, &cat, &other, q, &Params::None, &[]).await.map(drop);
     assert!(matches!(denied, Err(Error::Denied(_))), "another org gets only an error");
     let bytes: Vec<u8> = (0..=255).cycle().take(1 << 20).collect();
     let span = Span { pack: FileId(5), off: 1000, len: 600_000 };
@@ -33,7 +33,7 @@ async fn serve_streams_arrow_and_bytes_after_auth() -> Result<()> {
     assert!(matches!(read(other, 0..10).await, Err(Error::Denied(_))));
     let node = grant(TokenKind::Node, LOCAL_ORG);
     assert!(
-        serve_sql(&store, &cat, &node, q, &Params::None).await.is_err(),
+        serve_sql(&store, &cat, &node, q, &Params::None, &[]).await.is_err(),
         "nodes serve, they do not query"
     );
     Ok(())
@@ -50,17 +50,28 @@ async fn fleet_tables_scope_by_token() -> Result<()> {
           ('t1', 'node', NULL, '[]', NULL, '', 1, NULL), ('t2', 'node', 'other', '[]', NULL, '', 1, NULL);
         INSERT INTO nodes SELECT 'n' || substr(id, 2), 'h', '[]', 1, 0, '1G', '1G', 'v', id, 1, 1, 1 FROM tokens";
     sqlx::raw_sql(fleet).execute(pool).await.unwrap();
+    let lease = |node: &str, org: &str| NodeLease {
+        node: node.into(),
+        org: org.into(),
+        project: "p".into(),
+        job: fg_model::ids::JobId(1),
+        generation: 3,
+        sets: vec![LeaseSet { set: "s".into(), lo: 0, hi: 4 }],
+    };
+    let leases = [lease("n0", LOCAL_ORG), lease("n1", "other")];
     let first = async |g: &Grant, q: &str| -> Result<Vec<String>> {
-        let b: Vec<RecordBatch> = serve_sql(&store, &cat, g, q, &Params::None).await?.try_collect().await?;
+        let b: Vec<RecordBatch> =
+            serve_sql(&store, &cat, g, q, &Params::None, &leases).await?.try_collect().await?;
         Ok(b.iter()
             .flat_map(|b| b.column(0).as_string::<i32>().iter().map(|v| v.unwrap().to_owned()))
             .collect())
     };
     let (q, owner) = ("SELECT * FROM fg.projects", Grant { org: None, ..grant(TokenKind::Owner, "") });
     assert_eq!(first(&owner, q).await?, ["p1", "p2"]);
-    assert_eq!(first(&owner, "SELECT * FROM fg.nodes").await?, ["n0", "n1", "n2"]);
+    let nodes = "SELECT concat(id, ':', coalesce(leases[1]['job'], '-'), cardinality(leases)) FROM fg.nodes";
+    assert_eq!(first(&owner, nodes).await?, ["n0:job-11", "n1:job-11", "n2:-0"]);
     assert_eq!(first(&grant(TokenKind::Client, LOCAL_ORG), q).await?, ["p1"]);
-    let nodes = first(&grant(TokenKind::Client, LOCAL_ORG), "SELECT * FROM fg.nodes").await?;
-    assert_eq!(nodes, ["n0", "n1"], "the org's nodes and fleet-wide ones");
+    let nodes = first(&grant(TokenKind::Client, LOCAL_ORG), nodes).await?;
+    assert_eq!(nodes, ["n0:job-11", "n1:-0"], "the org's nodes and fleet-wide ones, with the org's leases");
     Ok(())
 }

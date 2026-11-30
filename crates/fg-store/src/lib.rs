@@ -19,6 +19,7 @@ pub mod keymap;
 pub mod lease;
 pub mod objstore;
 mod overlay;
+pub mod reconcile;
 pub mod records;
 pub mod schema;
 pub mod seal;

@@ -9,6 +9,7 @@ use crate::Ctx;
 use crate::catalog::{Catalog, on};
 use crate::objstore::Store;
 use crate::overlay::OverlayTable;
+use crate::serve::Session;
 use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, RecordBatch, StringArray, TimestampMicrosecondArray, new_null_array};
 use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
@@ -180,12 +181,12 @@ pub fn schema(columns: &str) -> Schema {
 
 /// The rows of system table `name`.
 pub async fn rows(catalog: &Catalog, name: &str) -> Result<Option<RecordBatch>> {
-    rows_as(catalog, name, None).await
+    rows_as(catalog, name, &Session::default()).await
 }
 
-/// The rows of `name` as a session of `org` sees them (`None`: no token or an owner token, which
-/// see everything): the org's projects, and the nodes of its tokens or of fleet-wide ones.
-async fn rows_as(catalog: &Catalog, name: &str, org: Option<&str>) -> Result<Option<RecordBatch>> {
+/// The rows of `name` as `session` sees them: the org's projects, the nodes of its tokens or of
+/// fleet-wide ones, and on each node the org's leases.
+async fn rows_as(catalog: &Catalog, name: &str, session: &Session) -> Result<Option<RecordBatch>> {
     let Some((_, columns, sql)) = TABLES.iter().find(|t| t.0 == name) else {
         return Ok(None);
     };
@@ -205,6 +206,7 @@ async fn rows_as(catalog: &Catalog, name: &str, org: Option<&str>) -> Result<Opt
         }
         objects.push(object);
     }
+    let org = session.org.as_deref();
     if let Some(org) = org {
         let sql =
             "SELECT n.id FROM nodes n JOIN tokens t ON t.id = n.token WHERE t.org IS NULL OR t.org = $1";
@@ -217,6 +219,11 @@ async fn rows_as(catalog: &Catalog, name: &str, org: Option<&str>) -> Result<Opt
             "nodes" => nodes.iter().any(|n| o["id"] == n.as_str()),
             _ => true,
         });
+    }
+    for node in objects.iter_mut().filter(|_| name == "nodes") {
+        let id = node["id"].clone();
+        let held = session.leases.iter().filter(|l| id == l.node.as_str() && org.is_none_or(|o| o == l.org));
+        node.insert("leases".into(), serde_json::to_value(held.collect::<Vec<_>>()).ctx("fg.nodes")?);
     }
     let mut decoder = arrow_json::ReaderBuilder::new(schema.clone()).build_decoder()?;
     decoder.serialize(&objects)?;
@@ -304,17 +311,17 @@ pub fn error_rows(
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
 
-/// The `fg` schema, as a session of `org` sees it (`rows_as`).
+/// The `fg` schema, as `session` sees it (`rows_as`).
 #[derive(Debug)]
 pub(crate) struct Fg {
     store: Store,
     catalog: Catalog,
-    org: Option<String>,
+    session: Session,
 }
 
 impl Fg {
-    pub(crate) fn new(store: Store, catalog: Catalog, org: Option<String>) -> Fg {
-        Fg { store, catalog, org }
+    pub(crate) fn new(store: Store, catalog: Catalog, session: Session) -> Fg {
+        Fg { store, catalog, session }
     }
 
     /// Dataset `name` through the overlay, with its unstored columns as nulls; no rows before
@@ -351,7 +358,7 @@ impl SchemaProvider for Fg {
         if DATASETS.iter().any(|d| d.0.strip_prefix("fg.") == Some(name)) {
             return self.dataset(&format!("fg.{name}")).await.map(Some).map_err(external);
         }
-        let Some(batch) = rows_as(&self.catalog, name, self.org.as_deref()).await.map_err(external)? else {
+        let Some(batch) = rows_as(&self.catalog, name, &self.session).await.map_err(external)? else {
             return Ok(None);
         };
         Ok(Some(Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]])?)))
