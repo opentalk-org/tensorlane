@@ -18,9 +18,7 @@ fn batch(values: impl IntoIterator<Item = i64>) -> Msg {
 
 /// The values of a received batch.
 async fn recv(s: &Stream) -> Vec<i64> {
-    let Some(Msg::Batch(b)) = s.recv().await.unwrap() else {
-        panic!("expected a batch")
-    };
+    let Some(Msg::Batch(b)) = s.recv().await.unwrap() else { panic!("expected a batch") };
     b.column(0).as_primitive::<Int64Type>().values().to_vec()
 }
 
@@ -91,11 +89,7 @@ async fn memfd_ref_crosses_processes_without_copy() {
     let s = link.open("edge/big").await.unwrap();
     let n = (8 * MIB / 8) as i64;
     s.send(batch(0..n)).await.unwrap();
-    assert_eq!(
-        recv(&s).await,
-        [n * (n - 1) / 2, 0],
-        "the child's sum, copied bytes"
-    );
+    assert_eq!(recv(&s).await, [n * (n - 1) / 2, 0], "the child's sum, copied bytes");
     assert!(s.recv().await.unwrap().is_none());
     assert!(child.wait().unwrap().success());
 }

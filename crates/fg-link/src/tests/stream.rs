@@ -1,0 +1,80 @@
+use super::*;
+use crate::{Carrier, Fault, pair};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, cast::AsArray, types::Int64Type};
+
+fn batch(values: impl IntoIterator<Item = i64>) -> Msg {
+    let x: ArrayRef = Arc::new(Int64Array::from_iter_values(values));
+    Msg::Batch(RecordBatch::try_from_iter([("x", x)]).unwrap())
+}
+fn first(msg: Option<Msg>) -> i64 {
+    let Some(Msg::Batch(b)) = msg else { panic!() };
+    b.column(0).as_primitive::<Int64Type>().value(0)
+}
+async fn error(s: &Stream) -> String {
+    s.recv().await.unwrap_err().to_string()
+}
+#[tokio::test]
+async fn credit_bounds_bytes_in_flight() {
+    let (a, b) = pair(Carrier::Mem(Faults::default())).await.unwrap();
+    let big = batch(0..1 << 20);
+    let (cost, mut total) = (a.core.out.pack(big.clone()).unwrap().cost(), 0);
+    for i in 0..5 {
+        let tx = a.open(&format!("s{i}")).await.unwrap();
+        while tx.credit() >= cost {
+            tx.send(big.clone()).await.unwrap();
+            total += cost;
+        }
+        assert!(total <= (i + 1) * STREAM_CREDIT && total <= LINK_CREDIT);
+        let mut blocked = Box::pin(tx.send(big.clone()));
+        assert!(futures::poll!(&mut blocked).is_pending(), "out of credit");
+        if i == 4 {
+            assert!(total + cost > LINK_CREDIT, "the link's credit binds");
+            b.accept().await.unwrap().recv().await.unwrap();
+            blocked.await.unwrap();
+        }
+    }
+}
+#[test]
+fn seq_makes_resends_exactly_once_in_order() {
+    let (mut inbox, mut got) = (Inbox::default(), vec![]);
+    let msg = |s: u64| Item::Msg(batch([s as i64]), 1);
+    [1, 0, 1].into_iter().for_each(|s| inbox.put(s, msg(s)));
+    inbox.put(3, Item::End(End::Closed));
+    [0, 2, 2].into_iter().for_each(|s| inbox.put(s, msg(s)));
+    while let Some(Ok(Some((m, _)))) = inbox.take() {
+        got.push(first(Some(m)));
+    }
+    assert_eq!(got, [0, 1, 2]);
+    assert!(matches!(inbox.take(), Some(Ok(None))), "stays closed");
+}
+#[tokio::test]
+async fn close_and_error_reach_the_peer() {
+    let faults = Faults::default();
+    let (a, b) = pair(Carrier::Mem(faults.clone())).await.unwrap();
+    let (tx, dropped, cut) = (a.open("t").await, a.open("d").await, a.open("c").await);
+    let (tx, cut) = (tx.unwrap(), cut.unwrap());
+    let (rx, rd, rc) = (b.accept().await.unwrap(), b.accept().await.unwrap(), b.accept().await.unwrap());
+    tx.send(batch([1])).await.unwrap();
+    tx.close().await;
+    assert!(tx.send(batch([2])).await.is_err(), "closed for sending");
+    assert_eq!(first(rx.recv().await.unwrap()), 1);
+    assert!(rx.recv().await.unwrap().is_none() && rx.recv().await.unwrap().is_none());
+    drop(dropped);
+    assert!(error(&rd).await.contains("dropped"));
+    faults.inject("c", Fault::Cut);
+    assert!(cut.send(batch([3])).await.is_err() && error(&rc).await.contains("cut"));
+    faults.inject("t", Fault::Hold);
+    let held = b.open("t2").await.unwrap();
+    let mut send = Box::pin(held.send(batch([4])));
+    assert!(futures::poll!(&mut send).is_pending() && faults.held("t") == 1);
+    faults.clear("t");
+    send.await.unwrap();
+    // Once one end is gone, the other's sends and reads fail, and accept ends.
+    let huge = batch(0..4 << 20);
+    held.send(huge.clone()).await.unwrap();
+    let mut stuck = Box::pin(held.send(huge));
+    assert!(futures::poll!(&mut stuck).is_pending(), "out of credit");
+    drop((a, tx, cut));
+    assert!(stuck.await.is_err() && error(&held).await.contains("link"));
+    assert!(b.accept().await.is_none());
+}

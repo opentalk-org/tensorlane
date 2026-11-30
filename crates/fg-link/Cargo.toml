@@ -6,6 +6,10 @@ license.workspace = true
 
 [dependencies]
 fg-model.workspace = true
+arrow-array.workspace = true
+arrow-buffer.workspace = true
+libc.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt"] }
 
 [dev-dependencies]
 fg-testkit.workspace = true
