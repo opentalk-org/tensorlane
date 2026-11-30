@@ -8,13 +8,13 @@
 //! `lease_deadline` with no answer fails; a failure of the lease never fails the node.
 
 use crate::cell::Cell;
-use crate::host::NodeConfig;
-use crate::procs::{Procs, Slots, Spawn};
+use crate::host::{Host, NodeConfig};
+use crate::procs::Procs;
 use crate::publish::Publisher;
 use crate::upload::{Outbox, Window};
 use arrow_array::RecordBatch;
 use fg_link::Stream;
-use fg_logic::ir::{LeaseIr, OpSpec};
+use fg_logic::ir::LeaseIr;
 use fg_model::formats::CellRun;
 use fg_model::ids::{FileId, Key, TableId};
 use fg_model::wire::{ChainRecord, LinkRecord, Msg, ParentRecord, Round, ValueRecord, Work};
@@ -68,6 +68,8 @@ pub(crate) struct Sink {
     publisher: Publisher,
     out: mpsc::Sender<Msg>,
     tick: tokio::time::Interval,
+    /// The lease's control messages: `Notice`, `Followers`, `Steal`.
+    control: Option<mpsc::Receiver<Msg>>,
 }
 
 impl Sink {
@@ -78,7 +80,7 @@ impl Sink {
         interval: Duration,
     ) -> Sink {
         let tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
-        Sink { store, publisher, out, tick }
+        Sink { store, publisher, out, tick, control: None }
     }
 
     /// Writes `batch` (`_id`, `_pos`, …) as a fragment of the next part.
@@ -93,6 +95,17 @@ impl Sink {
 
     pub(crate) fn void(&mut self, fragment: FileId, offsets: Vec<u32>) {
         self.publisher.void(fragment, offsets)
+    }
+
+    /// A control message of the lease. `Notice`s name committed parts, not files, so deps stay
+    /// until a notice can show them (they are only ever extra). Followers and steals are not
+    /// handled yet: rows reach followers through `out`, and the lease keeps its whole region.
+    fn control(&mut self, _msg: Msg) {}
+
+    #[expect(dead_code, reason = "the Range driver's blob sink calls it (N-chain R2)")]
+    /// A checkpoint of blob `hash` (64 hex): see `Publisher::checkpoint`.
+    pub(crate) async fn checkpoint(&mut self, hash: &str, bytes: Vec<u8>) -> Result<FileId> {
+        self.publisher.checkpoint(&self.store, hash, bytes).await
     }
 
     pub(crate) fn link(&mut self, r: LinkRecord) {
@@ -149,6 +162,7 @@ impl Sink {
 pub struct Node {
     pub(crate) store: Store,
     pub(crate) procs: Arc<Procs>,
+    pub(crate) host: Arc<Host>,
     pub(crate) window: Window,
     /// The commit interval and the lease deadline, in ms.
     interval: AtomicU64,
@@ -158,12 +172,13 @@ pub struct Node {
 impl Node {
     /// A node with the commit interval and lease deadline of `config.runtime`.
     pub fn new(config: NodeConfig) -> Result<Node> {
+        let host = Arc::new(Host::new(&config)?);
         let env = &config.runtime;
         let window = Window::new(fg_store::objstore::window(0));
         let procs = Arc::new(Procs::new(config.launchers, IDLE)?);
         let ms = |d: Duration| AtomicU64::new(d.as_millis() as u64);
         let (interval, deadline) = (ms(env.commit_interval), ms(env.lease_deadline));
-        Ok(Node { store: config.store, procs, window, interval, deadline })
+        Ok(Node { store: config.store, procs, host, window, interval, deadline })
     }
 
     /// One part per `d`: the coordinator's commit interval.
@@ -177,16 +192,18 @@ impl Node {
     }
 
     /// Runs `lease` over the committed rows of its input at the lease version, then the live edge
-    /// events of `input`, publishing on `publish` and sending computed rows to `out`. Returns once
-    /// every part is committed. Worker failures become failure records; an error here fails the
-    /// lease, never the node.
-    pub(crate) async fn run(
+    /// events of `input`, publishing on `publish` and sending computed rows to `out`; `control`
+    /// carries the lease's `Notice`, `Followers` and `Steal`. Returns `Ended.last` once every part
+    /// is committed. Worker failures become failure records; an error here fails the lease, never
+    /// the node.
+    pub(crate) async fn run_lease(
         &self,
         lease: Lease,
         input: mpsc::Receiver<Msg>,
+        control: mpsc::Receiver<Msg>,
         publish: Stream,
         out: mpsc::Sender<Msg>,
-    ) -> Result<()> {
+    ) -> Result<Vec<(TableId, u64)>> {
         let Work::Graph(bytes) = &lease.work else {
             return Err(Error::Invalid("system ops run from MVP 5 on".into()));
         };
@@ -198,55 +215,38 @@ impl Node {
         let drivers = build(self, &lease, &ir).await?;
         let feed = crate::feed::feed(self.store.clone(), &lease, &drivers, input)?;
         let ms = |a: &AtomicU64| Duration::from_millis(a.load(Relaxed));
-        let sink = Sink::new(self.store.clone(), p, out, ms(&self.interval));
+        let mut sink = Sink::new(self.store.clone(), p, out, ms(&self.interval));
+        sink.control = Some(control);
         let done = drive(drivers, feed, sink, (&outbox, ms(&self.deadline))).await;
         self.procs.reap().await;
-        done
-    }
-
-    /// Starts workers for `op`: each call stream on an idle or new process of its language.
-    pub(crate) fn spawn(&self, op: &OpSpec) -> Spawn<'static> {
-        let (procs, lang, name) = (self.procs.clone(), op.lang.clone(), crate::cell::stream(op));
-        Box::new(move || {
-            let (procs, lang, name) = (procs.clone(), lang.clone(), name.clone());
-            Box::pin(async move {
-                let w = procs.take(&lang).await?;
-                match w.link().open(&name).await {
-                    Ok(stream) => Ok((stream, Some(w))),
-                    Err(e) => (w.kill().await, Err(e)).1,
-                }
-            })
-        })
-    }
-
-    /// `n` worker slots for `op`, each respawned when it dies in the lease.
-    pub(crate) async fn slots(&self, op: &OpSpec, n: usize) -> Result<Slots<'static>> {
-        let spawn = self.spawn(op);
-        let mut started = vec![];
-        for _ in 0..n.max(1) {
-            match spawn().await {
-                Ok(slot) => started.push(slot),
-                Err(e) => {
-                    let started = started.into_iter().filter_map(|s| s.1);
-                    futures::future::join_all(started.map(crate::procs::Worker::kill)).await;
-                    return Err(e);
-                }
-            }
-        }
-        Ok(Slots::new(started, Some(spawn)))
+        Ok(vec![(lease.table, done?)])
     }
 }
 
-/// The drivers of a lease: the Cell driver for its 1→1 ops, and the 1→N driver.
+/// Calls on an op's worker slots, for the chain drivers.
+pub(crate) struct Calls(pub(crate) crate::procs::Slots<'static>);
+
+impl crate::bucket::Host for Calls {
+    fn call(&self, call: fg_model::wire::Call) -> BoxFuture<'_, Result<Box<dyn crate::bucket::Reply>>> {
+        Box::pin(async move { Ok(Box::new(self.0.call(call).await?) as Box<dyn crate::bucket::Reply>) })
+    }
+    fn blob<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(async { Err(Error::Invalid("checkpoint reads need the lease's blob runs".into())) })
+    }
+}
+
+/// The drivers of a lease: the 1→N driver, the chain drivers, and the Cell driver for its 1→1 ops.
 pub(crate) async fn build(node: &Node, lease: &Lease, ir: &LeaseIr) -> Result<Vec<Box<dyn Driver>>> {
     let mut drivers: Vec<Box<dyn Driver>> = vec![];
     if let Some(spec) = crate::feed::expansion(lease, ir)? {
-        let slots = node.slots(&spec.op, 1).await?;
-        drivers.push(Box::new(crate::expand::Expand::new(spec, slots)));
+        let slots = node.worker_slots(&lease.env, &spec.op, 1).await?;
+        let v = lease.lance.iter().find(|l| l.0 == lease.table).map(|l| (lease.table, l.1));
+        drivers.push(Box::new(crate::expand::Expand::new(spec, slots, v)));
     }
+    drivers.extend(crate::feed::chains(node, lease, ir).await?);
     let mut columns = vec![];
     for stage in crate::feed::stages(lease, ir)? {
-        let slots = node.slots(&stage.op, stage.slots).await?;
+        let slots = node.worker_slots(&lease.env, &stage.op, stage.slots).await?;
         columns.push(crate::cell::Column::new(stage, node.store.clone(), slots));
     }
     if !columns.is_empty() {
@@ -258,14 +258,14 @@ pub(crate) async fn build(node: &Node, lease: &Lease, ir: &LeaseIr) -> Result<Ve
     }
 }
 
-/// The stage loop of one lease; returns once the feed closed and every part is committed. It
-/// fails once a wait on the coordinator goes `stall.1` without an answer.
+/// The stage loop of one lease; returns the last part's seq once the feed closed and every part
+/// is committed. It fails once a wait on the coordinator goes `stall.1` without an answer.
 pub(crate) async fn drive(
     mut drivers: Vec<Box<dyn Driver>>,
     feed: mpsc::Receiver<Result<Event>>,
     mut sink: Sink,
     stall: (&Outbox, Duration),
-) -> Result<()> {
+) -> Result<u64> {
     let deadline = stall.1;
     tokio::select! {
         done = stages(&mut drivers, feed, &mut sink) => done,
@@ -279,7 +279,8 @@ async fn stages(
     drivers: &mut [Box<dyn Driver>],
     mut feed: mpsc::Receiver<Result<Event>>,
     sink: &mut Sink,
-) -> Result<()> {
+) -> Result<u64> {
+    let mut control = sink.control.take().unwrap_or_else(|| mpsc::channel(1).1);
     let reads: Vec<Vec<TableId>> =
         drivers.iter().map(|d| d.inputs().into_iter().map(|i| i.table).collect()).collect();
     loop {
@@ -300,14 +301,15 @@ async fn stages(
                 }
                 sink.publish(Round::Interval).await?;
             }
+            Some(msg) = control.recv() => sink.control(msg),
         }
     }
     for d in drivers.iter_mut() {
         d.finish(sink).await?;
     }
     sink.publish(Round::Now).await?;
-    sink.publisher.settled().await;
-    Ok(())
+    sink.publisher.settled().await?;
+    Ok(sink.publisher.seq())
 }
 
 /// Work released in arrival order: tasks run concurrently, at most `n` at once, and each one's

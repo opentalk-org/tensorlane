@@ -1,6 +1,7 @@
 //! Row and call identities (contracts §6): the cell key of each row's call, the argument batch a
 //! call sends (K10), and the `__fg_h` row stamps and child `_id`/`_pos` of 1→N output, cut into
-//! chunks and reconciled with what a failed attempt sent.
+//! chunks and reconciled with what a failed attempt sent; and where cells are already: coverage
+//! and the cache's hits.
 //!
 //! A call's arguments are one column per IR parameter, in name order, named by the parameter: a
 //! `Column` leaf is the input column (or a field path into it), a `Constant` is its one-row value
@@ -13,14 +14,22 @@ use arrow_array::{
     Array, ArrayRef, FixedSizeBinaryArray, RecordBatch, StringArray, StructArray, UInt32Array,
 };
 use arrow_schema::{DataType, Field, Fields};
+use fg_logic::commit::{Decision, per_row};
 use fg_logic::ir::Param;
 use fg_logic::keys;
-use fg_model::ids::{Key, Pos};
+use fg_model::formats::{CellRun, Loc, Row};
+use fg_model::ids::{FileId, FileName, Key, Pos};
+use fg_model::record::{Coverage, File};
 use fg_model::{Error, Result};
+use fg_store::cellrun_io::{self, Ref};
+use fg_store::keymap::{self, Run};
+use fg_store::objstore::Store;
 use lance::deps::datafusion::arrow::compute::{concat_batches, take};
 use lance::deps::datafusion::arrow::ipc::reader::StreamReader;
 use std::collections::HashMap;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
+use std::sync::Mutex;
 
 /// The template metadata key of struct argument columns.
 const TEMPLATE: &str = "fg.template";
@@ -175,6 +184,27 @@ pub(crate) fn children(
     ])
 }
 
+/// A parent row: its `_id`, `_pos`, call key and address.
+pub(crate) struct Head {
+    pub(crate) id: String,
+    pub(crate) pos: Pos,
+    pub(crate) call: Key,
+    pub(crate) at: Row,
+}
+
+impl Head {
+    pub(crate) fn of(spec: &crate::expand::Spec, row: &RecordBatch) -> Result<Head> {
+        let column =
+            |c: &str| row.column_by_name(c).ok_or_else(|| Error::Invalid(format!("rows without {c}")));
+        let call = cell_keys(&spec.op.op_key, &spec.constants, &spec.params, row)?[0];
+        let id = lance::deps::datafusion::arrow::compute::cast(column("_id")?, &DataType::Utf8)?;
+        let id = id.as_string::<i32>().value(0).to_owned();
+        let pos = Pos::from_arrow(column("_pos")?.as_list::<i32>())?.remove(0);
+        let addr = column(crate::cell::ADDR)?.as_primitive::<arrow_array::types::UInt64Type>().value(0);
+        Ok(Head { id, pos, call, at: Row { file: FileId(addr >> 32), row: addr as u32 } })
+    }
+}
+
 /// Rows a 1→N chunk holds at most; it also closes once it holds `CHUNK_BYTES`.
 pub(crate) const CHUNK_ROWS: usize = 1024;
 pub(crate) const CHUNK_BYTES: usize = 8 << 20;
@@ -230,6 +260,83 @@ pub(crate) fn records(body: RecordBatch) -> Result<RecordBatch> {
     match (body.num_columns(), body.column_by_name("value").map(|v| v.data_type().is_nested())) {
         (1, Some(true)) => Ok(RecordBatch::from(body.column(0).as_struct().clone())),
         _ => Ok(body),
+    }
+}
+
+/// Bytes of cell values a stage keeps of the runs it read for hits.
+const HIT_BUDGET: usize = 64 << 20;
+
+/// What `covered` reads of a coverage row: the fragment ids in `files_read`.
+fn fragment(name: &str) -> Option<FileId> {
+    match name.parse() {
+        Ok(FileName::Fragment(id)) => Some(id),
+        _ => None,
+    }
+}
+
+/// The fragments where every row has a cell of the stage's recipe (or a kept one).
+pub(crate) fn covered(stage: &crate::feed::Stage) -> BTreeSet<FileId> {
+    let recipes: Vec<Key> = stage.keys.iter().map(|k| keys::recipe_key(k, &stage.constants)).collect();
+    let ours = |c: &&Coverage| c.column_name == stage.column && recipes.contains(&c.recipe);
+    let covered = stage.coverage.iter().filter(ours).filter(|c| {
+        let read: Vec<FileId> = c.files_read.split(',').filter_map(fragment).collect();
+        per_row(Some((c.op_key, &read)), &[c.fragment], &stage.keys, None) == Decision::Covered
+    });
+    covered.map(|c| c.fragment).collect()
+}
+
+/// A stage's cache: its key-map runs, and the cell runs it read for hits, least recent first,
+/// holding at most `budget` bytes of values (one run at least).
+pub(crate) struct Hits {
+    cache: Vec<File>,
+    runs: Vec<Run>,
+    pub(crate) read: Mutex<VecDeque<(FileId, Arc<CellRun>)>>,
+    pub(crate) budget: usize,
+}
+
+impl Hits {
+    pub(crate) fn new(store: &Store, cache: &[File]) -> Hits {
+        let run = |f: &File| Run {
+            path: format!("{}/data/c{}.lance", store.table_path(f.table_id), f.id.0).into(),
+            tail: f.tail_start..f.tail_end,
+        };
+        let (runs, cache) = (cache.iter().map(run).collect(), cache.to_vec());
+        Hits { cache, runs, read: Mutex::default(), budget: HIT_BUDGET }
+    }
+
+    /// Where each key's value is, if a run holds it.
+    pub(crate) async fn probe(&self, store: &Store, keys: &[Key]) -> Result<Vec<Option<Loc>>> {
+        match self.runs.is_empty() || keys.is_empty() {
+            true => Ok(vec![None; keys.len()]),
+            false => keymap::lookup::<Loc>(store, &self.runs, keys).await,
+        }
+    }
+
+    /// A hit's value from its cell run, and where that run holds it.
+    pub(crate) async fn get(&self, store: &Store, loc: Loc) -> Result<(ArrayRef, Ref)> {
+        let f = self.cache.iter().find(|f| f.id == loc.file);
+        let f = f.ok_or_else(|| Error::Corrupt(format!("cache entry in unknown file c{}", loc.file.0)))?;
+        let at = Ref { table: f.table_id, file: f.id, row: loc.row };
+        let cached = {
+            let mut read = self.read.lock().unwrap();
+            let at = read.iter().position(|r| r.0 == loc.file);
+            at.and_then(|i| read.remove(i)).inspect(|r| read.push_back(r.clone())).map(|r| r.1)
+        };
+        let run = match cached {
+            Some(run) => run,
+            None => {
+                let run = Arc::new(cellrun_io::read(store, f).await?);
+                let mut read = self.read.lock().unwrap();
+                read.push_back((loc.file, run.clone()));
+                let size = |r: &(FileId, Arc<CellRun>)| r.1.values.get_array_memory_size();
+                let mut held: usize = read.iter().map(size).sum();
+                while held > self.budget && read.len() > 1 {
+                    held -= read.pop_front().as_ref().map_or(0, size);
+                }
+                run
+            }
+        };
+        Ok((run.values.slice(loc.row as usize, loc.n as usize), at))
     }
 }
 

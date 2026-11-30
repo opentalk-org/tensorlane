@@ -109,3 +109,20 @@ async fn deps_stamp_through_unstored_stages() {
     let part = next(&coordinator.accept().await.unwrap()).await;
     assert_eq!((part.deps, part.cells.len()), (vec![FileId(9)], 1), "one run, for z");
 }
+
+#[tokio::test]
+async fn a_checkpoint_publishes_before_its_put_lands() {
+    let ((mut p, coordinator, _node), s) = (publisher().await, fg_testkit::TempStore::default());
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    s.faults.inject(fg_testkit::Op::Put, "", fg_testkit::Action::Block);
+    let hash = "ab".repeat(32);
+    let pack = p.checkpoint(&store, &hash, b"state".to_vec()).await.unwrap();
+    p.publish(Round::Interval).await.unwrap();
+    let stream = coordinator.accept().await.unwrap();
+    let part = next(&stream).await;
+    assert_eq!((part.pending, part.packs[0].id), (vec![pack], pack), "named before the PUT lands");
+    s.faults.clear("");
+    p.land(true).await.unwrap();
+    let landed = stream.recv().await.unwrap();
+    assert_eq!(landed, Some(Msg::Landed(Landed { seq: 1, files: vec![pack] })));
+}

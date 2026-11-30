@@ -7,7 +7,8 @@
 //! Its deps are the files read live since the last part that no notice has shown committed. Its
 //! files hold their bytes of the upload window until the ack (`upload`). A part with new rows is
 //! preceded by `Msg::Ids`: their `_id` hashes, sorted and deduplicated. The gen's first part asks
-//! for a round at once (O-D4). Acks arrive on the same stream and are applied by a reader task.
+//! for a round at once (O-D4). A checkpoint's pack is named pending by its part while its PUT
+//! runs, and `Landed` follows (O-R9). Acks arrive on the same stream and are applied by a reader task.
 
 use crate::cell::{ADDR, Computed};
 use crate::upload::{Held, Outbox};
@@ -15,12 +16,14 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{ArrayRef, FixedSizeBinaryArray, RecordBatch, UInt32Array, UInt64Array};
 use fg_link::Stream;
-use fg_model::Result;
-use fg_model::formats::{CellRun, ids_schema};
+use fg_model::formats::{self, CellRun, Span, ids_schema};
 use fg_model::ids::{FileId, GenId, Key, Pos, TableId};
 use fg_model::wire::{
-    CellFile, ChainRecord, DataFile, Ids, LinkRecord, Msg, ParentRecord, Part, Round, ValueRecord,
+    CellFile, ChainRecord, DataFile, Ids, Landed, LinkRecord, Msg, PackFile, ParentRecord, Part, Round,
+    ValueRecord,
 };
+use fg_model::{Error, Result};
+use fg_store::blobs::PackWriter;
 use fg_store::cellrun_io::CellWriter;
 use fg_store::cellrun_io::Ref;
 use fg_store::objstore::Store;
@@ -30,6 +33,7 @@ use lance::deps::datafusion::arrow::compute::take;
 use std::collections::BTreeMap;
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
+use tokio::task::JoinHandle;
 
 pub struct Publisher {
     generation: GenId,
@@ -48,6 +52,8 @@ pub struct Publisher {
     committed: BTreeSet<FileId>,
     /// Sent parts not yet acked, each with its `Ids`, for a resend.
     unacked: VecDeque<(Option<Ids>, Part)>,
+    /// Checkpoint packs whose PUT runs: the seq of the part naming them (0 before it is sent).
+    landing: Vec<(u64, FileId, JoinHandle<Result<PackFile>>)>,
 }
 
 impl Publisher {
@@ -60,7 +66,7 @@ impl Publisher {
                 ackd.ack(seq, ids);
             }
         });
-        let (ids, held, errors, read, committed, unacked) = Default::default();
+        let (ids, held, errors, read, committed, unacked, landing) = Default::default();
         let (seq, probed, next) = (0, 0, Part::default());
         Publisher {
             generation,
@@ -76,6 +82,7 @@ impl Publisher {
             read,
             committed,
             unacked,
+            landing,
         }
     }
 
@@ -91,6 +98,7 @@ impl Publisher {
             p.links.is_empty() && p.chains.is_empty() && p.parents.is_empty() && p.values.is_empty();
         p.cells.is_empty()
             && p.files.is_empty()
+            && p.packs.is_empty()
             && p.voids.is_empty()
             && records
             && self.errors.is_empty()
@@ -175,6 +183,41 @@ impl Publisher {
         }
     }
 
+    /// Packs checkpoint `bytes` (blob `hash`, 64 hex) as a pack of its own, named by the next part
+    /// as pending while its PUT runs (O-R9); `Landed` follows the PUT (`land`). Returns the pack.
+    pub async fn checkpoint(&mut self, store: &Store, hash: &str, bytes: Vec<u8>) -> Result<FileId> {
+        let (key, len) = (fg_store::blobs::key(hash)?, bytes.len() as u64);
+        let id = self.room(len).await?;
+        let run = formats::encode(&[(key, Span { pack: id, off: 0, len })])?;
+        let size = len + run.len() as u64;
+        self.next.packs.push(PackFile { id, size, tail: len..size });
+        self.next.pending.push(id);
+        let store = store.clone();
+        let put = tokio::spawn(async move {
+            let mut pack = PackWriter::new(id);
+            pack.push(key, bytes.into());
+            pack.finish(&store).await
+        });
+        self.landing.push((0, id, put));
+        Ok(id)
+    }
+
+    /// Sends `Landed` for the packs of sent parts whose PUT finished; with `all`, waits for them.
+    pub async fn land(&mut self, all: bool) -> Result<()> {
+        let done = |l: &(u64, FileId, JoinHandle<Result<PackFile>>)| l.0 > 0 && (all || l.2.is_finished());
+        let (done, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.landing).into_iter().partition(done);
+        self.landing = rest;
+        let mut landed: BTreeMap<u64, Vec<FileId>> = BTreeMap::new();
+        for (seq, id, put) in done {
+            put.await.map_err(|e| Error::Failed(format!("a checkpoint PUT failed: {e}")))??;
+            landed.entry(seq).or_default().push(id);
+        }
+        for (seq, files) in landed {
+            self.outbox.waiting(self.stream.send(Msg::Landed(Landed { seq, files }))).await?;
+        }
+        Ok(())
+    }
+
     pub fn link(&mut self, r: LinkRecord) {
         self.next.links.push(r);
     }
@@ -218,7 +261,9 @@ impl Publisher {
         let acked = self.outbox.acked();
         self.unacked.retain(|p| p.1.seq > acked);
         self.unacked.push_back((ids.clone(), part.clone()));
+        self.landing.iter_mut().filter(|l| l.0 == 0).for_each(|l| l.0 = self.seq);
         self.send(ids, part).await?;
+        self.land(false).await?;
         Ok(self.seq)
     }
 
@@ -238,9 +283,16 @@ impl Publisher {
         Ok(())
     }
 
-    /// Waits until every sent part is committed.
-    pub async fn settled(&self) {
-        self.outbox.settled(self.seq).await
+    /// The seq of the last part sent.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// Waits until every checkpoint PUT landed and every sent part is committed.
+    pub async fn settled(&mut self) -> Result<()> {
+        self.land(true).await?;
+        self.outbox.settled(self.seq).await;
+        Ok(())
     }
 }
 

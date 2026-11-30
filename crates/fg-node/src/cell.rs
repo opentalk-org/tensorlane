@@ -22,7 +22,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array, new_null_array};
 use arrow_schema::DataType;
-use fg_logic::ir::{self, OpSpec};
+use fg_logic::ir;
 use fg_model::ids::{FileId, Key, TableId};
 use fg_model::wire::{Msg, Round};
 use fg_model::{Error, Result};
@@ -39,11 +39,6 @@ const IN_FLIGHT: usize = 8;
 /// The address column of input rows.
 pub const ADDR: &str = "_rowaddr";
 
-/// The stream name of a stage's worker link.
-pub(crate) fn stream(op: &OpSpec) -> String {
-    format!("call/{}", op.name)
-}
-
 pub use crate::feed::Stage;
 
 /// Where a row's value comes from: its input, a hit, or row `j` of call `i`.
@@ -59,7 +54,7 @@ pub(crate) struct Column<'a> {
     store: Store,
     slots: Slots<'a>,
     covered: BTreeSet<FileId>,
-    pub(crate) hits: crate::feed::Hits,
+    pub(crate) hits: crate::stamp::Hits,
     policy: Policy,
     pub(crate) limit: Limit,
 }
@@ -80,8 +75,8 @@ pub(crate) struct Computed {
 impl<'a> Column<'a> {
     /// Drives `stage` on the calls of `slots`.
     pub(crate) fn new(stage: Stage, store: Store, slots: Slots<'a>) -> Column<'a> {
-        let covered = crate::feed::covered(&stage);
-        let hits = crate::feed::Hits::new(&store, &stage.cache);
+        let covered = crate::stamp::covered(&stage);
+        let hits = crate::stamp::Hits::new(&store, &stage.cache);
         let (policy, limit) =
             (stage.policy(), Limit::new(stage.slots * stage.op.exec.concurrency.max(1) as usize));
         Column { stage, store, slots, covered, hits, policy, limit }
@@ -295,8 +290,9 @@ impl Cell {
 impl Driver for Cell {
     fn inputs(&self) -> Vec<InputSpec> {
         let shared = self.shared();
-        let mut columns = vec![ADDR.to_owned(), "_id".to_owned()];
+        let mut columns = vec![ADDR.to_owned(), "_id".to_owned(), "_pos".to_owned()];
         for c in &shared.columns {
+            columns.push(c.stage.column.clone());
             let mut leaves = vec![];
             stamp::leaves(&c.stage.params, &mut leaves);
             columns.extend(leaves.into_iter().map(|l| l.0.to_owned()));

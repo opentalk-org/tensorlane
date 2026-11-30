@@ -1,5 +1,6 @@
 use super::*;
 use crate::cell::{Column, Stage, tests::rows};
+use crate::procs::Slots;
 use arrow_array::{ArrayRef, Int64Array, cast::AsArray, types::Int64Type};
 use fg_link::{Carrier, Fault, Faults, Link, pair};
 use fg_model::wire::{Mark, Round};
@@ -44,7 +45,7 @@ pub(crate) fn column(mut st: Stage, links: Vec<Link>, store: Store) -> Column<'s
 /// How long a lease of these tests waits on the coordinator.
 const DEADLINE: Duration = Duration::from_millis(200);
 
-type Started = (mpsc::Sender<Msg>, mpsc::Receiver<Msg>, Link, tokio::task::JoinHandle<Result<()>>);
+type Started = (mpsc::Sender<Msg>, mpsc::Receiver<Msg>, Link, tokio::task::JoinHandle<Result<u64>>);
 
 /// Drives stages over their worker links in the background: the input, the output edge, the
 /// coordinator's end of the publish link and the lease's outcome.
@@ -55,7 +56,7 @@ pub(crate) async fn start(stages: Vec<(Stage, Vec<Link>)>, store: Store) -> Star
     let columns = stages.into_iter().map(|(st, links)| column(st, links, store.clone())).collect();
     let drivers: Vec<Box<dyn Driver>> = vec![Box::new(Cell::new(TableId(1), columns, None))];
     let ((tx, input), (out, rx), (events, feed)) = (mpsc::channel(8), mpsc::channel(8), mpsc::channel(8));
-    tokio::spawn(crate::feed::follow(TableId(1), None, input, events));
+    tokio::spawn(crate::feed::follow(TableId(1), None, input, events, None));
     let sink = Sink::new(store, p, out, Duration::from_secs(3600));
     let done = tokio::spawn(async move {
         let _node = node;

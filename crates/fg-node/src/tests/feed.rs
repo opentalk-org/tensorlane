@@ -11,7 +11,7 @@ fn rows(ids: &[&str], pos: &[i64]) -> RecordBatch {
     let id: ArrayRef = Arc::new(StringArray::from(ids.to_vec()));
     let pos: ArrayRef = Arc::new(Pos::to_arrow(&pos.iter().map(|p| Pos(vec![*p])).collect::<Vec<_>>()));
     let x: ArrayRef = Arc::new(Int64Array::from_iter_values(pos_values(pos.as_ref())));
-    RecordBatch::try_from_iter([("_id", id), ("_pos", pos), ("x", x)]).unwrap()
+    RecordBatch::try_from_iter([("_id", id), ("_pos", pos), ("x", x.clone()), ("unread", x)]).unwrap()
 }
 
 fn pos_values(pos: &dyn arrow_array::Array) -> Vec<i64> {
@@ -37,7 +37,7 @@ async fn feed_reads_committed_then_live_dropping_at_or_below_cursor() {
     let column = crate::engine::tests::column(Stage::new("y", op, vec!["x".into()]), vec![], store.clone());
     let drivers: Vec<Box<dyn Driver>> = vec![Box::new(Cell::new(t, vec![column], None))];
     let (live, input) = mpsc::channel(8);
-    let mut events = feed(store, &lease, &drivers, input).unwrap();
+    let mut events = feed(store.clone(), &lease, &drivers, input).unwrap();
     // Live rows at positions 2 (read already, committed) and 3 race the committed read.
     live.send(Msg::Rows { batch: rows(&["b", "c"], &[2, 3]), file: FileId(17) }).await.unwrap();
     live.send(Msg::Mark(Mark::End)).await.unwrap();
@@ -49,6 +49,7 @@ async fn feed_reads_committed_then_live_dropping_at_or_below_cursor() {
         match ev.msg {
             Msg::Rows { batch, file } => {
                 assert!(batch.column_by_name(crate::cell::ADDR).is_some() || file == FileId(17));
+                assert!(batch.column_by_name("unread").is_none(), "only the columns the drivers read");
                 seen.extend(
                     pos_values(batch.column_by_name("_pos").unwrap().as_ref())
                         .into_iter()
@@ -59,6 +60,9 @@ async fn feed_reads_committed_then_live_dropping_at_or_below_cursor() {
         }
     }
     assert_eq!(seen, [(1, 16), (2, 16), (3, 17)], "no position is read twice across the switch");
+    let spec = InputSpec { table: t, ordered: true, columns: vec!["x".into()] };
+    let pass: Vec<Msg> = Rescan::new(store, Arc::new(lease), &spec, true).pass().try_collect().await.unwrap();
+    assert!(matches!(&pass[..], [Msg::Rows { .. }, Msg::Mark(Mark::End)]), "a second pass from the start");
 }
 
 #[test]
@@ -78,4 +82,21 @@ fn stages_follow_what_they_read() {
     let names: Vec<&str> = stages.iter().map(|s| s.column.as_str()).collect();
     assert_eq!(names, ["y", "z"], "z reads y");
     assert_eq!(stages[0].keys, [op("f").op_key, Key([9; 16])], "kept keys are accepted");
+}
+
+#[test]
+fn chain_calls_key_by_their_streams_and_constants() {
+    let op = OpSpec::new("train", Key([3; 16]), "t", "train");
+    let stream = Param::Stream { table: "t".into(), column: None, fields: vec![] };
+    let mut g = GraphSpec::default();
+    let params = [("rows".to_owned(), stream)].into();
+    g.nodes.insert(Name::Value("model".into()), Node::Value { op, params, constants: Key([4; 16]) });
+    let ir = LeaseIr { graph: g, run: vec![Name::Value("model".into())], read: vec![] };
+    let mut lease = Lease::new(JobId(1), GenId(1), TableId(9), Work::Graph(ir.encode()), 1..9);
+    lease.heads = vec![("t".into(), TableId(1), Some(5))];
+    let [(spec, key, None)] = &calls(&lease, &ir).unwrap()[..] else { panic!("one Range call") };
+    let streams: Vec<_> = spec.streams.iter().map(|s| (s.param.as_str(), s.id)).collect();
+    assert_eq!((streams, spec.kind, spec.read_version), (vec![("rows", TableId(1))], ChainKind::Stream, 5));
+    let stream_key = fg_logic::keys::stream_key(TableId(1), None);
+    assert_eq!(*key, fg_logic::keys::cell_key(&Key([3; 16]), &[4; 16], &[stream_key]));
 }

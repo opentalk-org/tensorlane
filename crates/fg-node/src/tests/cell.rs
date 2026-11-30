@@ -2,6 +2,7 @@ use super::*;
 use crate::engine::tests::{cache, column, double, store, worker};
 use arrow_array::{ArrayRef, Int64Array, StringArray, UInt64Array, cast::AsArray, types::Int64Type};
 use fg_link::Faults;
+use fg_logic::ir::OpSpec;
 use fg_model::formats::CellRun;
 use fg_model::ids::{Pos, RowAddr};
 use fg_model::record::Coverage;

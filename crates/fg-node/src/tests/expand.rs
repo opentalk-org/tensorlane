@@ -7,6 +7,8 @@ use arrow_array::{Int64Array, StringArray};
 use fg_link::{Carrier, Faults, Link, pair};
 use fg_model::ids::GenId;
 use fg_model::wire::{Part, Yield};
+use fg_store::catalog::Catalog;
+use fg_store::objstore::Store;
 use std::time::Duration;
 
 fn n(rows: usize) -> RecordBatch {
@@ -65,12 +67,12 @@ async fn expander(per: usize) -> Link {
 }
 
 /// A sink publishing to a fake coordinator link, and its downstream edge.
-async fn sink() -> (Sink, Link, mpsc::Receiver<Msg>, (Arc<Outbox>, Link)) {
+async fn sink(store: Store) -> (Sink, Link, mpsc::Receiver<Msg>, (Arc<Outbox>, Link)) {
     let (node, coordinator) = pair(Carrier::Mem(Faults::default())).await.unwrap();
     let outbox = Outbox::new(Window::new(1 << 30), 1..99);
     let p = Publisher::new(GenId(1), TableId(2), node.open("publish").await.unwrap(), outbox.clone());
     let (out, downstream) = mpsc::channel(64);
-    (Sink::new(store(), p, out, Duration::from_secs(3600)), coordinator, downstream, (outbox, node))
+    (Sink::new(store, p, out, Duration::from_secs(3600)), coordinator, downstream, (outbox, node))
 }
 
 /// The first part the coordinator gets.
@@ -90,9 +92,9 @@ async fn parents_stream_chunks_in_order_and_a_retry_rewrites_nothing_it_sent() {
     (op.exec.retries, op.exec.timeout_ms) = (2, None);
     let spec = Spec { op, params: st.params, constants: vec![], id_field: "id".into(), over: TableId(1) };
     let drivers: Vec<Box<dyn Driver>> =
-        vec![Box::new(Expand::new(spec, Slots::over(vec![expander(1100).await])))];
+        vec![Box::new(Expand::new(spec, Slots::over(vec![expander(1100).await]), None))];
     let ((sink, coordinator, mut downstream, (outbox, _node)), (events, feed)) =
-        (sink().await, mpsc::channel(8));
+        (sink(store()).await, mpsc::channel(8));
     let rows = Msg::Rows { batch: input, file: FileId(5) };
     events.send(Ok(Event { table: TableId(1), msg: rows })).await.unwrap();
     drop(events);
@@ -113,21 +115,35 @@ async fn parents_stream_chunks_in_order_and_a_retry_rewrites_nothing_it_sent() {
 }
 
 #[tokio::test]
-async fn a_deleted_running_parent_stops_and_voids_what_it_sent() {
+async fn a_deleted_parent_voids_its_children_running_ended_or_committed() {
+    let s = fg_testkit::TempStore::default();
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    let catalog = Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
+    let t = catalog.create_table("out").await.unwrap();
+    let pos: Vec<Pos> = [[1, 0], [2, 7], [3, 0], [4, 0]].iter().map(|p| Pos(p.to_vec())).collect();
+    let ids: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c", "d"]));
+    let rows =
+        RecordBatch::try_from_iter([("_id", ids), ("_pos", Arc::new(Pos::to_arrow(&pos)) as ArrayRef)]);
+    let f = fg_store::tables::write_fragment(&store, t, FileId(16), &rows.unwrap()).await.unwrap();
+    let change = fg_store::tables::Change { table: t, files: vec![f], deletes: vec![], job: None };
+    fg_store::tables::commit(&store, &catalog, &[change]).await.unwrap();
+    let v = catalog.head(t).await.unwrap().unwrap();
     let (st, _) = crate::cell::tests::rows(&[]);
-    let spec =
-        Spec { op: st.op, params: st.params, constants: vec![], id_field: "id".into(), over: TableId(1) };
-    let (mut sink, coordinator, _downstream, _outbox) = sink().await;
-    let mut e = Expand::new(spec, Slots::over(vec![]));
+    let (op, params, id_field) = (st.op, st.params, "id".into());
+    let spec = Spec { op, params, constants: vec![], id_field, over: TableId(1) };
+    let (mut sink, coordinator, _downstream, _outbox) = sink(store).await;
+    let mut e = Expand::new(spec, Slots::over(vec![]), Some((t, v)));
     for (p, file) in [(1, 30), (2, 31)] {
         let (_tx, rx) = mpsc::channel(1);
         let task = e.tasks.spawn(std::future::pending());
         let (pos, call, at) = (Pos(vec![p]), Key([p as u8; 16]), Row { file: FileId(5), row: p as u32 });
         e.open.push_back(Open { pos, call, at, rx, task, chunks: vec![(0, FileId(file), 3)] });
     }
-    e.void(&[PosRange { lo: Pos(vec![2]), hi: Some(Pos(vec![3])) }], &mut sink);
+    e.ended.push((Pos(vec![3]), vec![(0, FileId(32), 2)]));
+    e.void(&[PosRange { lo: Pos(vec![2]), hi: Some(Pos(vec![4])) }], &mut sink).await.unwrap();
     assert_eq!(e.open.iter().map(|o| o.pos.0[0]).collect::<Vec<_>>(), [1]);
     tokio::spawn(async move { sink.publish(Round::Now).await });
-    assert_eq!(part(&coordinator).await.voids, [(FileId(31), vec![0, 1, 2])]);
-    assert!(e.tasks.join_next().await.unwrap().unwrap_err().is_cancelled(), "its call stops");
+    let voids = part(&coordinator).await.voids;
+    assert_eq!(voids, [(FileId(31), vec![0, 1, 2]), (FileId(32), vec![0, 1]), (FileId(16), vec![1, 2])]);
+    assert!(e.tasks.join_next().await.unwrap().unwrap_err().is_cancelled(), "a running call stops");
 }
