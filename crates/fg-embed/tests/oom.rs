@@ -1,0 +1,75 @@
+//! Out of memory over real workers: this test binary, re-executed under the `rust-test` tag.
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray, cast::AsArray, types::Int64Type};
+use fg_embed::{Config, Embed};
+use fg_logic::ir::{BatchSpec, GraphSpec, OpSpec};
+use fg_model::{ids::Key, record::JobState, wire::Mark, wire::Msg};
+use fg_store::{catalog::Catalog, objstore::Store};
+use std::{io::Write, process::Command, sync::Arc};
+const TEST: &str = "oom_sources_classify_alike";
+const SIZES: &str = "FG_TEST_OOM_SIZES";
+/// Serves `2x` for one row but 4; a call of more rows, or of row 4, runs out of memory as its entry says.
+async fn serve(link: fg_link::Link) {
+    while let Some(s) = link.accept().await {
+        let Ok(Some(Msg::Call(call))) = s.recv().await else { continue };
+        let x = call.args.column(0).as_primitive::<Int64Type>().values().to_vec();
+        let mut log = std::fs::OpenOptions::new().append(true).open(std::env::var(SIZES).unwrap()).unwrap();
+        writeln!(log, "{}", x.iter().map(i64::to_string).collect::<Vec<_>>().join(",")).unwrap();
+        let oom = |type_name: &str, message: &str| {
+            let (type_name, message, traceback) = (type_name.into(), message.into(), String::new());
+            Msg::Error { type_name, message, traceback }
+        };
+        let reply = match (x[..] != [4] && x.len() == 1, &*call.entry) {
+            (true, _) => Msg::Batch(
+                RecordBatch::try_from_iter([("y", Arc::new(Int64Array::from(vec![2 * x[0]])) as ArrayRef)])
+                    .unwrap(),
+            ),
+            (_, "memory_error") => oom("MemoryError", ""),
+            (_, "cuda") => oom("RuntimeError", "CUDA out of memory. Tried to allocate 2.00 GiB"),
+            // As the kernel's or the cgroup's OOM killer does.
+            _ => return drop(Command::new("kill").args(["-KILL", &std::process::id().to_string()]).status()),
+        };
+        let end = matches!(reply, Msg::Batch(_));
+        s.send(reply).await.unwrap();
+        if end {
+            s.send(Msg::Mark(Mark::End)).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn oom_sources_classify_alike() {
+    if let Ok(path) = std::env::var(fg_link::WORKER_ENV) {
+        return serve(fg_link::Link::dial(path.as_ref()).await.unwrap()).await;
+    }
+    for entry in ["memory_error", "cuda", "sigkill"] {
+        let s = fg_testkit::TempStore::default();
+        let sizes = s.dir.path().join("sizes");
+        std::fs::write(&sizes, "").unwrap();
+        unsafe { std::env::set_var(SIZES, &sizes) }; // the workers inherit it
+        let catalog = Catalog::open(s.dir.path().join("catalog.sqlite").to_str().unwrap()).await.unwrap();
+        let mut config = Config::new(Store::new(Arc::new(s.faults.clone()), &s.url).unwrap(), catalog);
+        let exe = std::env::current_exe().unwrap().display().to_string();
+        let argv = vec![exe, "--exact".into(), TEST.into()];
+        config.launchers = vec![fg_node::Launcher { lang: "rust-test".into(), argv }];
+        let p = Embed::open(config).await.unwrap();
+        let (id, x): (ArrayRef, ArrayRef) = (
+            Arc::new(StringArray::from(vec!["a", "b", "c", "d"])),
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+        );
+        p.define("t", RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap()).await.unwrap();
+        let mut op = OpSpec::new("double", Key([7; 16]), "rust-test", entry);
+        op.exec.batch = Some(BatchSpec { max_items: 4, max_cost: None, cost: None, max_wait_ms: 0 });
+        let mut g = GraphSpec::default();
+        g.column("t", "y", &op, &["x"]);
+        let job = p.run(&g).await.unwrap();
+        assert_eq!(p.wait(&job).await.unwrap(), JobState::Partial, "{entry}");
+        let agg = async |q: &str| p.sql(q).await.unwrap()[0].column(0).as_string::<i64>().value(0).to_owned();
+        let y = "SELECT string_agg(coalesce(CAST(y AS VARCHAR), '-'), ' ' ORDER BY _pos) FROM t";
+        assert_eq!(agg(y).await, "2 4 6 -", "{entry}: the batch splits and its siblings keep their values");
+        let error = agg("SELECT string_agg(concat(_id, ' ', error_type), ',') FROM fg.errors").await;
+        assert_eq!(error, "d MemoryError", "{entry}");
+        let calls = std::fs::read_to_string(&sizes).unwrap();
+        assert_eq!(calls.lines().next(), Some("1,2,3,4"), "{entry}: the whole batch is called first");
+        assert_eq!(calls.lines().filter(|c| *c == "4").count(), 1, "{entry}: a single row's OOM is final");
+    }
+}

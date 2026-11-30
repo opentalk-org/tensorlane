@@ -17,9 +17,9 @@ use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::row::{OwnedRow, RowConverter, SortField};
 use fg_logic::keys::value_keys;
+use fg_model::Result;
 use fg_model::formats::{Loc, encode};
 use fg_model::ids::{FileId, Key, Pos, WIDTH};
-use fg_model::{Error, Result};
 use fg_store::keymap::{Run, lookup, tiers};
 use fg_store::objstore::Store;
 use futures::future::try_join_all;
@@ -78,6 +78,8 @@ struct Spilled {
     /// The first row of each page.
     starts: Vec<u32>,
     rows: u64,
+    /// The greatest `_pos` the run holds, when its rows have one.
+    last: Option<Pos>,
 }
 
 /// A run being written: pages stream to the store, the key map is written at the end.
@@ -89,6 +91,7 @@ struct Writer {
     starts: Vec<u32>,
     index: Vec<(Key, Loc)>,
     at: u32,
+    last: Option<Pos>,
 }
 
 impl Writer {
@@ -101,6 +104,9 @@ impl Writer {
             self.sink.write(&w.into_inner()?).await?;
             self.pages.push(self.sink.len());
             self.starts.push(self.at);
+            if page.column_by_name(POS).is_some() {
+                self.last = self.last.take().max(positions(&page)?.into_iter().max());
+            }
             let k = page.column_by_name(KEY).ok_or_else(|| df("unkeyed page"))?;
             for i in 0..page.num_rows() {
                 let key = key_at(k, i)?;
@@ -119,8 +125,9 @@ impl Writer {
         let run = encode(&self.index)?;
         let (path, tail) = (Path::from(format!("{dir}/s{}.km", self.n)), 0..run.len() as u64);
         store.put(&path, run.into()).await?;
-        let (data, pages, starts, rows) = (self.data, self.pages, self.starts, self.at as u64);
-        Ok(Spilled { keys: Run { path, tail }, data, pages, starts, rows })
+        let (data, pages, starts, rows, last) =
+            (self.data, self.pages, self.starts, self.at as u64, self.last);
+        Ok(Spilled { keys: Run { path, tail }, data, pages, starts, rows, last })
     }
 }
 
@@ -134,6 +141,21 @@ pub(crate) struct Keyed {
     bytes: usize,
     runs: Vec<Spilled>,
     written: u64,
+    /// Rows by `_pos` that can match nothing more (`retain`); spilled ones leave at a probe or merge.
+    keep: Option<Keep>,
+}
+
+type Keep = Arc<dyn Fn(&Pos) -> bool + Send + Sync>;
+
+/// `rows` without those whose `_pos` fails `keep`.
+fn kept(rows: RecordBatch, keep: &Option<Keep>) -> Result<RecordBatch> {
+    match keep {
+        Some(keep) if rows.column_by_name(POS).is_some() => {
+            let mask: Vec<bool> = positions(&rows)?.iter().map(|p| keep(p)).collect();
+            Ok(filter_record_batch(&rows, &mask.into())?)
+        }
+        _ => Ok(rows),
+    }
 }
 
 impl Keyed {
@@ -141,14 +163,16 @@ impl Keyed {
     pub(crate) fn new(spill: &Spill, name: &str) -> Keyed {
         let spill = Spill { dir: format!("{}/{name}", spill.dir), ..spill.clone() };
         let (schema, mem, keys, index, runs) = Default::default();
-        Keyed { spill, schema, mem, keys, index, bytes: 0, runs, written: 0 }
+        Keyed { spill, schema, mem, keys, index, bytes: 0, runs, written: 0, keep: None }
     }
 
+    #[cfg(test)]
     /// Rows held in memory.
     pub(crate) fn held(&self) -> usize {
         self.mem.iter().map(RecordBatch::num_rows).sum()
     }
 
+    #[cfg(test)]
     /// Spilled runs.
     pub(crate) fn runs(&self) -> usize {
         self.runs.len()
@@ -197,11 +221,17 @@ impl Keyed {
         if let Some(group) = tiers(&sizes).into_iter().next() {
             let inputs: Vec<Spilled> = group.iter().rev().map(|&i| self.runs.remove(i)).collect();
             let merged = self.merge(&inputs).await?;
-            let gone = inputs.iter().flat_map(|r| [r.keys.path.clone(), r.data.clone()]).collect();
-            self.spill.store.delete(gone).await?;
-            self.runs.push(merged);
+            self.delete(&inputs).await?;
+            self.runs.extend(merged);
         }
         Ok(())
+    }
+
+    async fn delete(&self, runs: &[Spilled]) -> Result<()> {
+        self.spill
+            .store
+            .delete(runs.iter().flat_map(|r| [r.keys.path.clone(), r.data.clone()]).collect())
+            .await
     }
 
     /// A writer of the next run.
@@ -209,7 +239,8 @@ impl Keyed {
         self.written += 1;
         let data = Path::from(format!("{}/s{}.arrow", self.spill.dir, self.written));
         let sink = self.spill.store.sink(data.clone());
-        Writer { n: self.written, data, sink, pages: vec![0], starts: vec![], index: vec![], at: 0 }
+        let (pages, starts, index) = (vec![0], vec![], vec![]);
+        Writer { n: self.written, data, sink, pages, starts, index, at: 0, last: None }
     }
 
     /// Page `p` of run `r`, with `__fg_k`.
@@ -219,8 +250,12 @@ impl Keyed {
         Ok(reader.next().ok_or_else(|| df("an empty spilled page"))??)
     }
 
-    /// Merges `inputs` into one run, one page per input in memory; cancelled rows leave.
-    async fn merge(&mut self, inputs: &[Spilled]) -> Result<Spilled> {
+    /// Merges `inputs` into runs, one page per input in memory; cancelled rows and rows `retain`
+    /// dropped leave. An output run ends once its key map holds `budget / 32` keys, so the key map
+    /// in memory stays within the budget.
+    async fn merge(&mut self, inputs: &[Spilled]) -> Result<Vec<Spilled>> {
+        let cap = (self.spill.budget / 32).max(PAGE);
+        let mut done = vec![];
         let mut heads: Vec<(usize, RecordBatch, usize)> = vec![];
         for r in inputs.iter().filter(|r| r.rows > 0) {
             heads.push((0, self.page(r, 0).await?, 0));
@@ -241,14 +276,20 @@ impl Keyed {
             let page_done = heads[i].2 == heads[i].1.num_rows();
             if out.len() == PAGE || page_done {
                 let batches: Vec<&RecordBatch> = heads.iter().map(|h| &h.1).collect();
-                w.push(&consolidate(&interleave_record_batch(&batches, &std::mem::take(&mut out))?)?).await?;
+                let rows = consolidate(&interleave_record_batch(&batches, &std::mem::take(&mut out))?)?;
+                w.push(&kept(rows, &self.keep)?).await?;
+                if w.index.len() >= cap {
+                    let full = std::mem::replace(&mut w, self.writer());
+                    done.push(full.finish(&self.spill.store, &self.spill.dir).await?);
+                }
             }
             if page_done && heads[i].0 + 2 < inputs[i].pages.len() {
                 heads[i].0 += 1;
                 heads[i] = (heads[i].0, self.page(inputs[i], heads[i].0).await?, 0);
             }
         }
-        w.finish(&self.spill.store, &self.spill.dir).await
+        done.push(w.finish(&self.spill.store, &self.spill.dir).await?);
+        Ok(done)
     }
 
     /// The rows held under any of `keys`, consolidated; `None` when none are.
@@ -276,7 +317,7 @@ impl Keyed {
             by_page.into_iter().map(move |(p, idx)| async move {
                 let page = self.page(r, p).await?;
                 let page = take_record_batch(&page, &UInt32Array::from(idx))?;
-                Ok::<_, Error>(page.project(&(0..page.num_columns() - 1).collect::<Vec<_>>())?)
+                kept(page.project(&(0..page.num_columns() - 1).collect::<Vec<_>>())?, &self.keep)
             })
         });
         found.extend(try_join_all(reads).await?);
@@ -288,15 +329,24 @@ impl Keyed {
         }
     }
 
-    /// Drops the rows in memory whose `_pos` fails `keep`; spilled rows stay.
-    pub(crate) fn retain(&mut self, keep: impl Fn(&Pos) -> bool) -> Result<()> {
+    /// Drops the rows whose `_pos` fails `keep`, which must only ever drop more as positions grow
+    /// (a `_parent` join's: every row sits at `P ++ [i]`): from memory at once, a whole run once its
+    /// greatest `_pos` fails, the other spilled rows at the next probe or merge.
+    pub(crate) async fn retain(&mut self, keep: impl Fn(&Pos) -> bool + Send + Sync + 'static) -> Result<()> {
+        let keep: Keep = Arc::new(keep);
+        let (gone, runs): (Vec<_>, Vec<_>) = std::mem::take(&mut self.runs)
+            .into_iter()
+            .partition(|r| r.last.as_ref().is_some_and(|p| !keep(p)));
+        self.runs = runs;
+        self.delete(&gone).await?;
+        self.keep = Some(keep.clone());
         let (mem, keys) = (std::mem::take(&mut self.mem), std::mem::take(&mut self.keys));
         (self.index, self.bytes) = Default::default();
         for (rows, k) in mem.into_iter().zip(keys) {
             if rows.column_by_name(POS).is_none() {
                 return Err(df("retain needs _pos"));
             }
-            let mask: Vec<bool> = positions(&rows)?.iter().map(&keep).collect();
+            let mask: Vec<bool> = positions(&rows)?.iter().map(|p| keep(p)).collect();
             let k: Vec<Key> = k.into_iter().zip(&mask).filter(|e| *e.1).map(|e| e.0).collect();
             let rows = filter_record_batch(&rows, &mask.into())?;
             if rows.num_rows() > 0 {

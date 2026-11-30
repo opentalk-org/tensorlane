@@ -9,24 +9,26 @@
 //! - **Set-based** (GROUP BY, DISTINCT): the aggregate's input is row-local, then per-group state
 //!   sends upserts as −old/+new (`aggregate`).
 //!
-//! A void of a row-local view's input is resolved to the view's own rows by position (`resolve`).
-
-#![allow(dead_code)] // until N-cell's `engine::build` runs `View` as a `Driver`
+//! Deletes and updates reach a view as −1 rows; `ViewDriver` stores the view's rows by `_id`.
 
 use crate::aggregate::{Aggregate, Source};
 use crate::engine::{Driver, Event, InputSpec, Sink};
 use crate::join::{Joined, scans};
-use crate::spill::Spill;
-use crate::zset::{Linear, df, weighted, weights};
-use arrow_array::RecordBatch;
+use crate::spill::{Keyed, Spill, consolidate, keys_of};
+use crate::zset::{Linear, WEIGHT, df, weighted, weights};
+use arrow_array::cast::AsArray;
+use arrow_array::types::{UInt32Type, UInt64Type};
+use arrow_array::{ArrayRef, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::{Field, Schema, SchemaRef};
 use fg_model::Result;
-use fg_model::ids::{Pos, PosRange, TableId};
+use fg_model::ids::{FileId, Key, Pos, TableId};
 use fg_model::wire::{Mark, Msg};
 use futures::future::BoxFuture;
 use futures::stream::StreamExt;
 use lance::deps::datafusion::arrow::compute::cast;
+use lance::deps::datafusion::arrow::compute::filter_record_batch;
 use lance::deps::datafusion::prelude::SessionContext;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Bytes of join and group state a view holds in memory before it spills.
@@ -70,9 +72,12 @@ impl View {
             true => plan,
             false => Linear::plan(&ctx, sql, &inputs).await?,
         };
+        // Output rows take the `_pos` of the first live table the SQL reads.
+        let first = scans(&plan).into_iter().find_map(|t| live.iter().position(|l| l.0 == t));
+        let driving = first.unwrap_or_default();
         let shape = match crate::zset::aggregate(&plan).is_some() {
-            true => Shape::Set(Box::new(Aggregate::new(&ctx, plan, &inputs, block, spill)?)),
-            false => Shape::Linear(Joined::new(plan, &inputs, 0, spill)?),
+            true => Shape::Set(Box::new(Aggregate::new(&ctx, plan, &inputs, (block, driving), spill)?)),
+            false => Shape::Linear(Joined::new(plan, &inputs, driving, spill)?),
         };
         let mut view = View { ctx, inputs, live: live.len(), shape, source: None };
         if let Some(k) = view.joined().changing().into_iter().find(|k| *k < live.len()) {
@@ -96,11 +101,13 @@ impl View {
         }
     }
 
+    #[allow(dead_code)] // N-cell's follow feed calls it (requests/N-cell.md)
     /// Where a set-based view reads its first input's current rows for recomputes.
     pub(crate) fn source(&mut self, source: Box<dyn Source>) {
         self.source = Some(source);
     }
 
+    #[allow(dead_code)] // N-cell's follow feed calls it (requests/N-cell.md)
     /// The input reading table `name`.
     pub(crate) fn input(&self, name: &str) -> Option<usize> {
         self.inputs.iter().position(|i| i.0 == name)
@@ -124,27 +131,30 @@ impl View {
     }
 
     /// Input `k` has sent every row below `pos`.
-    pub(crate) fn advanced(&mut self, k: usize, pos: &Pos) -> Result<()> {
-        self.joined().advanced(k, pos)
+    pub(crate) async fn advanced(&mut self, k: usize, pos: &Pos) -> Result<()> {
+        self.joined().advanced(k, pos).await
     }
 
+    #[cfg(test)]
     /// Rows of input `k` held in memory for joins.
     pub(crate) fn held(&mut self, k: usize) -> usize {
         self.joined().held(k)
     }
 
+    #[cfg(test)]
     /// Rows the plan ran over at the last delta.
     pub(crate) fn bound(&mut self) -> usize {
         self.joined().bound()
     }
 
+    #[cfg(test)]
     /// Runs of join state spilled.
     pub(crate) fn runs(&mut self) -> usize {
         self.joined().runs()
     }
 
     /// One edge event of input `k`, as the messages the view sends on: its rows (weighted) and
-    /// marks. Voids of a row-local view's input are resolved by the caller (`resolve`).
+    /// marks.
     pub(crate) async fn event(&mut self, k: usize, msg: Msg) -> Result<Vec<Msg>> {
         Ok(match msg {
             Msg::Rows { batch, file } => match self.rows(k, &batch).await? {
@@ -152,7 +162,7 @@ impl View {
                 None => vec![],
             },
             Msg::Mark(Mark::Advanced(pos)) => {
-                self.advanced(k, &pos)?;
+                self.advanced(k, &pos).await?;
                 vec![Msg::Mark(Mark::Advanced(pos))]
             }
             Msg::Mark(mark) => vec![Msg::Mark(mark)],
@@ -161,18 +171,24 @@ impl View {
     }
 }
 
-/// A view as an engine driver (contracts §5.3): it reads its live inputs' edges by table id and
-/// streams its weighted rows and marks downstream at once. It writes nothing: a stored view's rows
-/// are not written yet. A void of a filter or projection's input voids the same positions of the
-/// view (rows inherit their driving row's `_pos`); other voids need the old rows' values, which
-/// edges do not carry yet, and fail.
+/// A view as an engine driver (contracts §5.3): it reads its live inputs' edges by table id,
+/// streams its weighted rows and marks downstream at once, and stores its rows: +1 rows are written
+/// as fragments of the view's table, and a −1 row voids the address its `_id` was written at
+/// (`written`: `_id` → `(file, row)`, a spilling `Keyed` index, so memory stays bounded). Deletes
+/// and updates reach a view as −1 rows that carry the old values (a bare void of positions names no
+/// `_id`, so it fails).
 pub(crate) struct ViewDriver {
-    pub view: View,
+    view: View,
     /// The table of each live input.
-    pub tables: Vec<TableId>,
+    tables: Vec<TableId>,
+    written: Keyed,
 }
 
 impl ViewDriver {
+    pub(crate) fn new(view: View, tables: Vec<TableId>, spill: &Spill) -> ViewDriver {
+        ViewDriver { view, tables, written: Keyed::new(spill, "written") }
+    }
+
     async fn on(&mut self, ev: Event, sink: &mut Sink) -> Result<()> {
         let k = self.tables.iter().position(|t| *t == ev.table).ok_or_else(|| df("an event of no input"))?;
         let msgs = match ev.msg {
@@ -180,18 +196,63 @@ impl ViewDriver {
                 sink.read(&[file]);
                 self.view.event(k, ev.msg).await?
             }
-            Msg::Void(ranges) => match &self.view.shape {
-                Shape::Linear(j) if j.plain() => vec![Msg::Void(ranges)],
-                _ => {
-                    return Err(df("a void of a view with joins, arms or groups needs the old rows' values"));
-                }
-            },
+            Msg::Void(ranges) if ranges.is_empty() => vec![],
+            Msg::Void(_) => return Err(df("a void of a view's input must carry the old rows (−1 rows)")),
             msg => self.view.event(k, msg).await?,
         };
         for m in msgs {
+            let m = match m {
+                Msg::Rows { batch, file } => {
+                    Msg::Rows { file: self.store(&batch, sink).await?.unwrap_or(file), batch }
+                }
+                m => m,
+            };
             sink.downstream(m).await;
         }
         Ok(())
+    }
+
+    /// Stores the view's weighted rows `out`: voids the −1 rows' addresses, then writes the +1 rows
+    /// as one fragment, which it returns.
+    async fn store(&mut self, out: &RecordBatch, sink: &mut Sink) -> Result<Option<FileId>> {
+        let out = consolidate(out)?;
+        let w = weights(&out)?;
+        let ids = out.column_by_name("_id").ok_or_else(|| df("a stored view must select _id"))?;
+        let keys = keys_of(ids.as_ref())?;
+        let gone: Vec<Option<Key>> = keys.iter().zip(&w).map(|(k, w)| k.filter(|_| *w < 0)).collect();
+        let wanted = gone.iter().flatten().count();
+        if wanted > 0 {
+            let at = self.written.probe(&gone).await?.ok_or_else(|| df("a −1 row the view never wrote"))?;
+            if at.num_rows() != wanted {
+                return Err(df("a −1 row of an _id the view did not write in this lease"));
+            }
+            let (files, rows) =
+                (at.column(1).as_primitive::<UInt64Type>(), at.column(2).as_primitive::<UInt32Type>());
+            let mut by_file: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+            files
+                .values()
+                .iter()
+                .zip(rows.values())
+                .for_each(|(f, r)| by_file.entry(*f).or_default().push(*r));
+            by_file.into_iter().for_each(|(f, offsets)| sink.void(FileId(f), offsets));
+            self.written
+                .insert(&keys_of(at.column(0).as_ref())?, &weighted(&at, &vec![-1; at.num_rows()])?)
+                .await?;
+        }
+        let plus = filter_record_batch(&out, &w.iter().map(|w| *w > 0).collect::<Vec<_>>().into())?;
+        if plus.num_rows() == 0 {
+            return Ok(None);
+        }
+        let data: Vec<usize> =
+            (0..plus.num_columns()).filter(|&i| plus.schema().field(i).name() != WEIGHT).collect();
+        let file = sink.rows(&plus.project(&data)?).await?;
+        let ids = plus.column_by_name("_id").expect("selected").clone();
+        let n = plus.num_rows();
+        let files: ArrayRef = Arc::new(UInt64Array::from(vec![file.0; n]));
+        let rows: ArrayRef = Arc::new(UInt32Array::from_iter_values(0..n as u32));
+        let index = RecordBatch::try_from_iter([("_id", ids.clone()), ("file", files), ("row", rows)])?;
+        self.written.insert(&keys_of(ids.as_ref())?, &index).await?;
+        Ok(Some(file))
     }
 }
 
@@ -221,17 +282,6 @@ fn conform(delta: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     let fields: Vec<Arc<Field>> =
         schema.fields().iter().map(|f| Arc::new(f.as_ref().clone().with_nullable(true))).collect();
     weighted(&RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?, &weights(delta)?)
-}
-
-/// The addresses of a row-local view's rows that a void of input positions `ranges` removes:
-/// rows at `P` (no `UNION ALL`), or at `P ++ [arm]` for the void of arm `arm`'s input, `P` in `ranges`.
-pub(crate) fn resolve(ranges: &[PosRange], arm: Option<i64>, rows: &[(Pos, u64)]) -> Vec<u64> {
-    let input = |p: &Pos| match arm {
-        None => Some(p.clone()),
-        Some(k) => (p.0.last() == Some(&k)).then(|| Pos(p.0[..p.0.len() - 1].to_vec())),
-    };
-    let hit = |p: &Pos| input(p).is_some_and(|q| ranges.iter().any(|r| r.contains(&q)));
-    rows.iter().filter(|(p, _)| hit(p)).map(|r| r.1).collect()
 }
 
 #[cfg(test)]

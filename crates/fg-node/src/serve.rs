@@ -2,7 +2,9 @@
 //! An `edge/<writer>/<table>/<follower>` stream starts with `Push` and carries the writer's
 //! `Rows`, `Void` and `Mark`s into the follower gen's live input (O-D5). A `blob/<n>` stream
 //! answers a `BlobGet` that names its pack location (`at`, O-D3) with `BlobInfo` and the range's
-//! bytes as `Batch [data: binary]` pieces, then `Mark::End`. Any other stream gets one `Failed`.
+//! bytes as `Batch [data: binary]` pieces, then `Mark::End`. An `actor/<name>/<seq>/<ticket>`
+//! stream carries a client's `ActorCall`s to the actor this node hosts, when the ticket is the one
+//! its lease names (`Region.session`), and its replies back. Any other stream gets one `Failed`.
 
 use crate::Node;
 use crate::host::Host;
@@ -10,10 +12,12 @@ use arrow_array::{ArrayRef, BinaryArray, RecordBatch};
 use fg_link::{Link, Listener, Stream};
 use fg_model::formats::blob_span;
 use fg_model::ids::GenId;
-use fg_model::wire::{BlobGet, BlobInfo, Mark, Msg};
+use fg_model::wire::{ActorCall, BlobGet, BlobInfo, Mark, Msg};
 use fg_model::{Error, Result};
 use lance::deps::datafusion::arrow::buffer::{Buffer, OffsetBuffer};
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{mpsc, oneshot};
 
 /// Bytes per `Batch` of a blob range.
 const PIECE: u64 = 1 << 20;
@@ -33,6 +37,7 @@ async fn peer(node: Arc<Node>, host: Arc<Host>, link: Link) {
             let answer = match stream.name().split('/').next() {
                 Some("edge") => edge(&host, &stream).await,
                 Some("blob") => blob(&node, &stream).await,
+                Some("actor") => actor(&host.actors, &stream).await,
                 _ => Err(Error::NotFound(format!("stream {}: this node does not serve it", stream.name()))),
             };
             match answer {
@@ -101,3 +106,62 @@ async fn blob(node: &Node, stream: &Stream) -> Result<()> {
     }
     Ok(())
 }
+
+/// One client call of a hosted actor and where its reply goes.
+pub(crate) type ActorAsk = (ActorCall, oneshot::Sender<Msg>);
+
+/// The actors this node hosts, by name. The actor lease's driver opens one and answers its calls
+/// inside the lease, which writes the call log; the lease's end or Fence closes it, and the
+/// driver sees its queue close (`Actor::cancel`).
+#[derive(Default)]
+pub(crate) struct Actors(Mutex<BTreeMap<String, Hosted>>);
+
+/// A hosted actor: its lease gen, its ticket and its call queue.
+type Hosted = (GenId, String, mpsc::Sender<ActorAsk>);
+
+impl Actors {
+    /// Opens `name` for its lease `generation`, replacing an older one of that name.
+    #[cfg_attr(not(test), expect(dead_code, reason = "R12: N-chain's actor driver opens it"))]
+    pub(crate) fn open(&self, name: &str, generation: GenId, ticket: &str) -> mpsc::Receiver<ActorAsk> {
+        let (asks, queue) = mpsc::channel(crate::actor::CALLS);
+        self.0.lock().unwrap().insert(name.to_owned(), (generation, ticket.to_owned(), asks));
+        queue
+    }
+
+    /// Closes the actors of a gen that ended or was fenced.
+    pub(crate) fn close(&self, generation: GenId) {
+        self.0.lock().unwrap().retain(|_, a| a.0 != generation);
+    }
+}
+
+/// Forwards one client's `ActorCall`s, in order, to the hosted actor and its replies back.
+async fn actor(actors: &Actors, stream: &Stream) -> Result<()> {
+    let (name, ticket) = match stream.name().split('/').collect::<Vec<_>>()[..] {
+        ["actor", name, _seq, ticket] => (name.to_owned(), ticket.to_owned()),
+        _ => {
+            return Err(Error::Invalid(format!(
+                "stream {}: expected actor/<name>/<seq>/<ticket>",
+                stream.name()
+            )));
+        }
+    };
+    let gone = || Error::NotFound(format!("actor {name}: not hosted on this node"));
+    while let Some(msg) = stream.recv().await? {
+        let Msg::ActorCall(call) = msg else {
+            return Err(Error::Invalid("actor streams take ActorCall".into()));
+        };
+        let hosted = actors.0.lock().unwrap().get(&name).map(|a| (a.1 == ticket, a.2.clone()));
+        let asks = match hosted.ok_or_else(gone)? {
+            (true, asks) => asks,
+            (false, _) => return Err(Error::Invalid(format!("actor {name}: wrong ticket"))),
+        };
+        let (reply, answer) = oneshot::channel();
+        asks.send((call, reply)).await.map_err(|_| gone())?;
+        stream.send(answer.await.map_err(|_| gone())?).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "tests/serve.rs"]
+mod tests;

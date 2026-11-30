@@ -9,21 +9,16 @@
 //! metadata `fg.template`) that the worker's codec rebuilds. Only leaves enter the cell key;
 //! constants enter through the IR node's `constants` digest.
 
-use crate::chain::{Spec as ChainSpec, Stream as ChainStream};
-use crate::engine::Lease;
-use arrow_array::RecordBatchOptions;
 use arrow_array::cast::AsArray;
 use arrow_array::{
     Array, ArrayRef, FixedSizeBinaryArray, RecordBatch, StringArray, StructArray, UInt32Array,
 };
-use arrow_schema::Schema;
 use arrow_schema::{DataType, Field, Fields};
 use fg_logic::commit::{Decision, per_row};
-use fg_logic::ir::{LeaseIr, Name, Node, Param};
+use fg_logic::ir::Param;
 use fg_logic::keys;
 use fg_model::formats::{CellRun, Loc, Row};
 use fg_model::ids::{FileId, FileName, Key, Pos};
-use fg_model::record::ChainKind;
 use fg_model::record::{Coverage, File};
 use fg_model::{Error, Result};
 use fg_store::cellrun_io::{self, Ref};
@@ -343,49 +338,6 @@ impl Hits {
         };
         Ok((run.values.slice(loc.row as usize, loc.n as usize), at))
     }
-}
-
-/// The chain calls of a lease: their spec, call key and `by=` column.
-pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<(ChainSpec, Key, Option<String>)>> {
-    let mut calls = vec![];
-    for name in &ir.run {
-        let (op, params, constants, by, value) = match (name, ir.graph.nodes.get(name)) {
-            (Name::Value(v), Some(Node::Value { op, params, constants })) => {
-                (op, params, constants, None, Some(v))
-            }
-            (_, Some(Node::Rows { op, params, constants, over: None, by, .. })) => {
-                (op, params, constants, by.as_ref(), None)
-            }
-            _ => continue,
-        };
-        let head = |t: &str| lease.heads.iter().find(|h| h.0 == t);
-        let (mut streams, mut others, mut keys) = (vec![], vec![], vec![]);
-        for (param, p) in params {
-            let Param::Stream { table, column, .. } = p else {
-                others.push((param.clone(), p.clone()));
-                continue;
-            };
-            let h = head(table.as_str())
-                .ok_or_else(|| Error::Invalid(format!("the lease has no head of {table}")))?;
-            keys.push(keys::stream_key(h.1, column.as_deref()));
-            let (param, table, columns) = (param.clone(), table.clone(), column.iter().cloned().collect());
-            streams.push(ChainStream { param, table, id: h.1, columns });
-        }
-        let one = RecordBatchOptions::new().with_row_count(Some(1));
-        let args = args(
-            &others,
-            &RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &one)?,
-            &[0],
-        )?;
-        let call_key = keys::cell_key(&op.op_key, &constants.0, &keys);
-        let read_version =
-            streams.first().and_then(|s| head(s.table.as_str())).and_then(|h| h.2).unwrap_or(0);
-        let kind = if streams.is_empty() { ChainKind::Source } else { ChainKind::Stream };
-        let (op, value, retries) = (op.clone(), value.cloned(), op.exec.retries);
-        let spec = ChainSpec { op, kind, streams, args, read_version, value, retries };
-        calls.push((spec, call_key, by.cloned()));
-    }
-    Ok(calls)
 }
 
 #[cfg(test)]

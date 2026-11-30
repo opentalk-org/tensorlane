@@ -1,6 +1,6 @@
 use super::*;
 use crate::cell::Cell;
-use crate::stamp::calls;
+use crate::drivers::{Split, calls};
 use arrow_array::{ArrayRef, Int64Array, StringArray};
 use fg_logic::ir::{GraphSpec, OpSpec};
 use fg_model::ids::{GenId, JobId};
@@ -88,17 +88,29 @@ fn stages_follow_what_they_read() {
 
 #[test]
 fn chain_calls_key_by_their_streams_and_constants() {
-    let op = OpSpec::new("train", Key([3; 16]), "t", "train");
-    let stream = Param::Stream { table: "t".into(), column: None, fields: vec![] };
+    let (op, constants) = (OpSpec::new("train", Key([3; 16]), "t", "train"), Key([4; 16]));
+    let params: std::collections::BTreeMap<_, _> =
+        [("rows".to_owned(), Param::Stream { table: "t".into(), column: None, fields: vec![] })].into();
+    let (value, rows) = (Name::Value("model".into()), Name::Rows("out".into()));
     let mut g = GraphSpec::default();
-    let params = [("rows".to_owned(), stream)].into();
-    g.nodes.insert(Name::Value("model".into()), Node::Value { op, params, constants: Key([4; 16]) });
-    let ir = LeaseIr { graph: g, run: vec![Name::Value("model".into())], read: vec![] };
+    g.nodes.insert(value.clone(), Node::Value { op: op.clone(), params: params.clone(), constants });
+    let id_field = String::new();
+    g.nodes.insert(rows.clone(), Node::Rows { op, params, constants, over: None, id_field, by: None });
+    let mut ir = LeaseIr { graph: g, run: vec![value], read: vec![] };
     let mut lease = Lease::new(JobId(1), GenId(1), TableId(9), Work::Graph(ir.encode()), 1..9);
     lease.heads = vec![("t".into(), TableId(1), Some(5))];
-    let [(spec, key, None)] = &calls(&lease, &ir).unwrap()[..] else { panic!("one Range call") };
+    let [(spec, key, Split::One)] = &calls(&lease, &ir).unwrap()[..] else { panic!("one Range call") };
     let streams: Vec<_> = spec.streams.iter().map(|s| (s.param.as_str(), s.id)).collect();
     assert_eq!((streams, spec.kind, spec.read_version), (vec![("rows", TableId(1))], ChainKind::Stream, 5));
     let stream_key = fg_logic::keys::stream_key(TableId(1), None);
-    assert_eq!(*key, fg_logic::keys::cell_key(&Key([3; 16]), &[4; 16], &[stream_key]));
+    let call = fg_logic::keys::cell_key(&Key([3; 16]), &[4; 16], &[stream_key]);
+    assert_eq!(*key, call);
+    // `count=2`, the op's worker count: the lease of a stream call runs its region's rank.
+    let ops = vec![fg_model::rpc::Listing { op: "train".into(), graph: None }];
+    let (name, memory, hosts, env) = (String::new(), String::new(), vec![], None);
+    let w = fg_model::rpc::WorkerDef { name, ops, env, cpu: 1.0, gpu: 0.0, memory, count: 2, hosts };
+    (lease.env.workers, lease.region.rank, ir.run) = (vec![w], Some((1, 2)), vec![rows]);
+    let [(spec, key, Split::Rank(1, 2))] = &calls(&lease, &ir).unwrap()[..] else { panic!("rank 1 of 2") };
+    let group = fg_logic::keys::group_key(&call, 2);
+    assert_eq!((*key, spec.kind), (fg_logic::keys::bucket_key(&group, 1), ChainKind::Group));
 }

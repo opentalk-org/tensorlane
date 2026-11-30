@@ -4,11 +4,16 @@
 //! shares the directory and uv's package cache, a build goes to a temporary directory and is
 //! renamed into place, and concurrent requests for one digest share one build. `env=None` runs the
 //! launcher's own interpreter (the client lock). `docker://` envs are refused: Docker only packages
-//! `fg node` itself. `gc` also removes unpacked bundles under `<dir>/bundles` that nothing holds.
+//! `fg node` itself. A job's bundle (contracts §6) is read from the store once per hash into
+//! `<dir>/bundles/<hash>.tar.zst`, which `FG_BUNDLE` names; the worker unpacks it once into
+//! `<dir>/bundles/<hash>/`. `gc` removes bundles and envs nothing holds, never a live process's
+//! staging entry (`.<name>.<pid>`).
 
+use fg_model::formats::blob_span;
 use fg_model::ids::{Domain, Key};
 use fg_model::rpc::WorkerDef;
 use fg_model::{Error, Result};
+use fg_store::objstore::Store;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -120,6 +125,36 @@ impl Envs {
         built.clone().map(|env| env.join("bin/python")).map_err(Error::Failed)
     }
 
+    /// The bundle blob `hash` (stored at `at`) as a local file, read once per hash and checked.
+    pub(crate) async fn bundle(&self, store: &Store, hash: &str, at: [u8; 16]) -> Result<PathBuf> {
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::Invalid(format!("bundle hash {hash:?}")));
+        }
+        let target = self.dir.join("bundles").join(format!("{hash}.tar.zst"));
+        let cell = self.builds.lock().unwrap().entry(format!("bundle:{hash}")).or_default().clone();
+        let fetch = async {
+            if target.exists() {
+                return Ok(target.clone());
+            }
+            let bytes =
+                fg_store::blobs::read(store, blob_span(&at), 0..u64::MAX).await.map_err(|e| e.to_string())?;
+            if fg_store::blobs::hash(&bytes) != hash {
+                return Err(format!("bundle {hash}: the stored bytes have another hash"));
+            }
+            let tmp = staging(&target).map_err(|e| e.to_string())?.join("b");
+            std::fs::write(&tmp, &bytes)
+                .and_then(|()| std::fs::rename(&tmp, &target))
+                .map_err(|e| e.to_string())?;
+            drop(std::fs::remove_dir(tmp.parent().expect("a staging dir")));
+            Ok(target.clone())
+        };
+        let got = cell.get_or_init(|| fetch).await.clone().map_err(Error::Failed);
+        if got.is_err() {
+            self.builds.lock().unwrap().remove(&format!("bundle:{hash}")); // the next lease retries
+        }
+        got
+    }
+
     /// Holds `dir` against `gc` until the returned guard drops.
     pub(crate) fn hold(self: &Arc<Self>, dir: PathBuf) -> Held {
         *self.used.lock().unwrap().entry(dir.clone()).or_default() += 1;
@@ -129,20 +164,33 @@ impl Envs {
     /// Removes env and bundle directories no running lease holds, and failed builds' leftovers;
     /// returns the removed paths.
     pub(crate) fn gc(&self) -> Vec<PathBuf> {
-        let used: BTreeSet<PathBuf> = self.used.lock().unwrap().keys().cloned().collect();
-        let (mut gone, mine) = (vec![], format!(".{}", std::process::id()));
+        // A bundle's tar and its unpacked directory share the name before `.tar.zst`.
+        let stem = |p: &Path| p.to_string_lossy().trim_end_matches(".tar.zst").to_owned();
+        let used: BTreeSet<String> = self.used.lock().unwrap().keys().map(|p| stem(p)).collect();
+        let mut gone = vec![];
         for kind in ["envs", "bundles"] {
             let entries = std::fs::read_dir(self.dir.join(kind)).into_iter().flatten().flatten();
-            let building = |e: &std::fs::DirEntry| e.file_name().to_string_lossy().ends_with(&mine);
-            for e in entries.filter(|e| !building(e) && !used.iter().any(|u| u.starts_with(e.path()))) {
-                if std::fs::remove_dir_all(e.path()).is_ok() {
-                    gone.push(e.path());
+            for path in entries.map(|e| e.path()).filter(|p| !staged(p)) {
+                if used.iter().any(|u| Path::new(u).starts_with(stem(&path))) {
+                    continue;
                 }
+                let removed = match path.is_dir() {
+                    true => std::fs::remove_dir_all(&path),
+                    false => std::fs::remove_file(&path),
+                };
+                gone.extend(removed.ok().map(|()| path));
             }
         }
         self.builds.lock().unwrap().retain(|_, cell| cell.get().is_none()); // builds still running
         gone
     }
+}
+
+/// A staging entry `.<name>.<pid>` of a process still running.
+fn staged(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let pid = name.rsplit('.').next().and_then(|p| p.parse::<u32>().ok());
+    name.starts_with('.') && pid.is_some_and(|p| Path::new(&format!("/proc/{p}")).exists())
 }
 
 /// An env or bundle directory in use.
@@ -238,3 +286,7 @@ pub(crate) fn check() -> Vec<String> {
     }
     missing
 }
+
+#[cfg(test)]
+#[path = "tests/env.rs"]
+mod tests;

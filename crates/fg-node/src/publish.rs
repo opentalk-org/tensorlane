@@ -149,7 +149,7 @@ impl Publisher {
             self.ids.extend(keys.into_iter().zip(positions).zip(at).map(|((k, p), (f, r))| (k, p, f, r)));
         }
         let columns = f.schema.fields().iter().map(|c| (c.name().clone(), c.data_type().to_string()));
-        let (rows, size, tail, columns, extra) = (f.rows, f.size, f.tail, columns.collect(), vec![]);
+        let (rows, size, tail, columns, extra) = (f.rows, f.size, f.tail, columns.collect(), f.extra);
         self.next.files.push(DataFile { id, rows, size, tail, columns, extra });
         Ok(id)
     }

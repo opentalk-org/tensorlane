@@ -60,6 +60,7 @@ pub(crate) struct Host {
     pub(crate) budget: u64,
     pub(crate) tmp: Arc<Tmp>,
     pub(crate) gate: Gate,
+    pub(crate) actors: crate::serve::Actors,
     /// The temporary disk the gate reads.
     pub(crate) disk: Disk,
     /// The data endpoint peers dial, once `serve_data` listens.
@@ -87,6 +88,7 @@ impl Host {
             budget,
             tmp,
             gate: Gate::default(),
+            actors: Default::default(),
             disk,
             data: Mutex::default(),
             gens: Mutex::default(),
@@ -97,20 +99,31 @@ impl Host {
 
     /// How `op`'s workers start under a lease's `env`: its worker definition's env (built once
     /// per machine), its `memory=`, or for an unassigned `profile=` op the sized thread pools.
-    /// `client` is the launcher's interpreter.
+    /// `client` is the launcher's interpreter. The job's bundle, read once from `store`, goes to
+    /// the worker as `FG_BUNDLE`; a lease that names no bundle location runs without one.
     pub(crate) async fn launch(
         &self,
+        store: &Store,
         env: &Env,
         op: &OpSpec,
         client: &str,
-    ) -> Result<(Launch, Option<Held>)> {
+    ) -> Result<(Launch, Vec<Held>)> {
         let def = crate::env::select(&env.workers, &op.name)?;
         let python = match EnvSpec::parse(def.and_then(|d| d.env.as_deref()))? {
             EnvSpec::Client => None,
             spec => Some(self.envs.python(&spec, client).await?),
         };
-        let held = python.as_ref().and_then(|p| Some(self.envs.hold(p.parent()?.parent()?.to_owned())));
+        let mut held: Vec<Held> = python
+            .as_ref()
+            .and_then(|p| Some(self.envs.hold(p.parent()?.parent()?.to_owned())))
+            .into_iter()
+            .collect();
         let mut launch = Launch { python, name: def.map(|d| d.name.clone()), ..Launch::default() };
+        if let (Some(hash), Some(at)) = (&env.bundle, env.bundle_at) {
+            let bundle = self.envs.bundle(store, hash, at).await?;
+            launch.vars.push(("FG_BUNDLE".into(), bundle.display().to_string()));
+            held.push(self.envs.hold(bundle));
+        }
         match (def, &op.exec.profile) {
             (Some(d), _) => launch.memory = crate::env::bytes(&d.memory)?,
             (None, Some(profile)) => {
@@ -184,6 +197,7 @@ impl Node {
 
     /// Serves peers: `edge/`, `blob/`, `actor/` and `rpc/` SQL.
     pub async fn serve_data(self: Arc<Self>, peers: Listener) -> Result<()> {
+        *self.host.data.lock().unwrap() = peers.addr(); // `Hello.data`: start this before `serve`
         let host = self.host.clone();
         crate::serve::serve(self, host, peers).await
     }
@@ -196,8 +210,8 @@ impl Node {
     pub(crate) async fn worker_slots(&self, env: &Env, op: &OpSpec, n: usize) -> Result<Slots<'static>> {
         let host = self.host.clone();
         let client = self.procs.interpreter(&op.lang);
-        let (launch, held) = host.launch(env, op, &client).await?;
-        let (procs, lang, held) = (self.procs.clone(), op.lang.clone(), held.map(Arc::new));
+        let (launch, held) = host.launch(&self.store, env, op, &client).await?;
+        let (procs, lang, held) = (self.procs.clone(), op.lang.clone(), Arc::new(held));
         let start: Start = Box::new(move || {
             let (procs, lang, launch, _held) = (procs.clone(), lang.clone(), launch.clone(), held.clone());
             Box::pin(async move { procs.take_in(&lang, &launch).await })
@@ -288,6 +302,7 @@ async fn lease(
         () = listen(&stream, generation, notices, (control, answers)) => None,
     };
     host.gens.lock().unwrap().remove(&generation);
+    host.actors.close(generation);
     if let Some((last, outcome)) = outcome {
         drop(stream.send(Msg::Ended(Ended { generation, last, outcome })).await);
     }

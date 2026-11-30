@@ -7,8 +7,6 @@
 //! product of the weights its rows came from. An output row's `_pos` is the `_pos` of its row of
 //! the first input in its schema (the driving one); arm `k` of a top-level `UNION ALL` appends `k`.
 
-#![allow(dead_code)] // until N-cell's `engine::build` runs `view::View`
-
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int8Type, UInt32Type};
 use arrow_array::{ArrayRef, Int8Array, RecordBatch, UInt32Array};
@@ -198,11 +196,6 @@ impl Linear {
         };
         let arms = arms.into_iter().map(carry).collect::<Result<_>>()?;
         Ok(Linear { arms, inputs, union, driving: 0 })
-    }
-
-    /// The plan is a top-level `UNION ALL`: arm `k`'s rows sit at `_pos ++ [k]`.
-    pub(crate) fn union(&self) -> bool {
-        self.union
     }
 
     /// Output rows take the `_pos` of input `k`'s rows when they read it.

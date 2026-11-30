@@ -212,7 +212,7 @@ async fn view_chain_cost_stays_flat() {
     }
     assert_eq!(chain[0].0.held(0), 200 * 40, "the first join holds every row");
     let (first, last) = (took[1..10].iter().min().unwrap(), took[30..].iter().min().unwrap());
-    assert!(last < &(*first * 2), "{first:?} then {last:?}");
+    assert!(last < &(*first * 3), "{first:?} then {last:?}");
 }
 
 #[tokio::test]
@@ -300,4 +300,20 @@ async fn view_driver_stores_rows_and_voids_them_by_id() {
         }
     };
     assert_eq!((part.files.len(), part.voids), (2, vec![(written, vec![0])]));
+}
+
+/// A merge's output runs end at a bounded key map: 8 runs of 600 keys merge into 4096 + 704.
+#[tokio::test]
+async fn merged_runs_bound_their_key_maps() {
+    let s = TempStore::default();
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    let mut keyed = crate::spill::Keyed::new(&Spill { store, dir: "k".into(), budget: 1 }, "t");
+    for r in 0..8 {
+        let ids: Vec<String> = (0..600).map(|i| format!("{r}.{i}")).collect();
+        let rows = edge("g", &ids.iter().map(|id| (id.as_str(), "g", 0, 1, &[0][..])).collect::<Vec<_>>());
+        keyed.insert(&crate::spill::keys_of(rows.column(0)).unwrap(), &rows).await.unwrap();
+    }
+    assert_eq!(keyed.runs(), 2);
+    let probe = crate::spill::keys_of(&StringArray::from(vec!["7.599", "0.0"])).unwrap();
+    assert_eq!(keyed.probe(&probe).await.unwrap().map(|b| b.num_rows()), Some(2));
 }

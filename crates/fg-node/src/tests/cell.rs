@@ -90,6 +90,7 @@ async fn the_hit_cache_holds_runs_within_its_budget() {
             fragment: FileId(4),
             column: "y".into(),
             op_key: st.op.op_key,
+            recipe: Default::default(),
             offsets: vec![0],
             keys: vec![keys[i]],
             failed: vec![],

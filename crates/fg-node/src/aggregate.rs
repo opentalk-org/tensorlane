@@ -13,8 +13,6 @@
 //! order of first emission. Past the memory budget, groups leave memory as rows of spill runs
 //! (`groups::Cold`) and come back when a delta touches them.
 
-#![allow(dead_code)] // until N-cell's `engine::build` runs `view::View`
-
 use crate::groups;
 
 use crate::join::Joined;
@@ -68,15 +66,18 @@ pub(crate) struct Aggregate {
     suffix: Linear,
     block: i64,
     next: i64,
+    /// The input whose current rows a `Source` gives for recomputes.
+    driving: usize,
 }
 
 impl Aggregate {
-    /// `plan` (from `Linear::plan`, holding an aggregate) over live `inputs`; group rows at `[block, i]`.
+    /// `plan` (from `Linear::plan`, holding an aggregate) over `inputs`; group rows at `[block, i]`;
+    /// input `driving`'s rows give the prefix's rows their `_pos`, and a `Source` gives its rows.
     pub(crate) fn new(
         ctx: &SessionContext,
         plan: LogicalPlan,
         inputs: &[(String, SchemaRef)],
-        block: i64,
+        (block, driving): (i64, usize),
         spill: &Spill,
     ) -> Result<Aggregate> {
         let a = crate::zset::aggregate(&plan).ok_or_else(|| df("no aggregate"))?.clone();
@@ -117,7 +118,7 @@ impl Aggregate {
         let out = Arc::new(Schema::new(fields));
         let groups_input = [(GROUPS.to_owned(), out.clone())];
         let suffix = Linear::new(swap_aggregate(plan.clone(), &a, GROUPS, &out)?, &groups_input)?;
-        let prefix = Joined::new(Arc::unwrap_or_clone(a.input), inputs, 0, spill)?;
+        let prefix = Joined::new(Arc::unwrap_or_clone(a.input), inputs, driving, spill)?;
         let (state, cold, cap) = (HashMap::new(), Cold::new(spill), spill.budget / GROUP);
         Ok(Aggregate {
             prefix,
@@ -133,6 +134,7 @@ impl Aggregate {
             suffix,
             block,
             next: 0,
+            driving,
         })
     }
 
@@ -253,7 +255,7 @@ impl Aggregate {
         let mut scan = source.scan().await?;
         while let Some(rows) = scan.next().await {
             let rows = rows?;
-            let Some(b) = self.prefix.apply(ctx, 0, &rows, false).await? else { continue };
+            let Some(b) = self.prefix.apply(ctx, self.driving, &rows, false).await? else { continue };
             let (_, keys) = self.keys(&b)?;
             let args = self.args(&b)?;
             for row in stale {

@@ -11,8 +11,6 @@
 //! stays small: a child sits at `P ++ [i]` below its parent `P`, so a parent leaves memory once the
 //! children's `Advanced` passes `P`'s last child, and a child once the parents' `Advanced` passes `P`.
 
-#![allow(dead_code)] // until N-cell's `engine::build` runs `view::View`
-
 use crate::aggregate::Source;
 use crate::spill::{Keyed, Spill, consolidate, keys_of};
 use crate::zset::{Chunk, Linear, df, weighted, weights};
@@ -240,16 +238,19 @@ impl Joined {
         self.edges.iter().filter_map(|e| e.kept.map(|s| e.sides[1 - s].input)).collect()
     }
 
+    #[cfg(test)]
     /// Rows of input `k` held in memory.
     pub(crate) fn held(&self, k: usize) -> usize {
         self.edges.iter().flat_map(|e| &e.sides).filter(|s| s.input == k).map(|s| s.rows.held()).sum()
     }
 
+    #[cfg(test)]
     /// Rows the plan ran over at the last delta: the delta and the rows its joins found.
     pub(crate) fn bound(&self) -> usize {
         self.bound
     }
 
+    #[cfg(test)]
     /// Spilled runs of every side.
     pub(crate) fn runs(&self) -> usize {
         self.edges.iter().flat_map(|e| &e.sides).map(|s| s.rows.runs()).sum()
@@ -259,6 +260,7 @@ impl Joined {
 /// A version of a stored table as a view reads it: its id, Lance version, and the catalog files
 /// and recipes of its computed columns at that version.
 #[derive(Clone)]
+#[allow(dead_code)] // N-cell's follow feed calls it (requests/N-cell.md)
 pub(crate) struct Version {
     pub table: TableId,
     pub lance: u64,
@@ -279,6 +281,7 @@ impl Version {
     }
 }
 
+#[allow(dead_code)] // N-cell's follow feed calls it (requests/N-cell.md)
 /// The edits of a table from `old` to `new`, columns `columns`, as one consolidated delta: rows
 /// deleted or replaced at −1 with their old values, added rows at +1, and the rows of fragments
 /// `cells` (whose computed columns changed) as −old/+new, so that only rows that changed remain.
@@ -324,6 +327,7 @@ pub(crate) async fn edits(
     Ok(Some(delta).filter(|d| d.num_rows() > 0))
 }
 
+#[allow(dead_code)] // N-cell's follow feed calls it (requests/N-cell.md)
 /// A recompute's source: the stored rows of a table at a version (`scan_after`), then the rows a
 /// live tail holds.
 pub(crate) struct Stored {

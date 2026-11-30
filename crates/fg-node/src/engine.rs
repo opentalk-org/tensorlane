@@ -346,7 +346,6 @@ async fn stages(
     Ok(sink.publisher.seq())
 }
 
-
 #[cfg(test)]
 #[path = "tests/engine.rs"]
 pub(crate) mod tests;
