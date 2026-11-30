@@ -7,13 +7,42 @@ op-output tables (`Rows`, named by their call site) and `Table.of` views. Other 
 read, not run.
 """
 
+import functools
 import json
+from collections.abc import Callable
 
-from fieldgraph import walker
+from fieldgraph import bind, walker
 from fieldgraph.bind import Column, Const, Op, Table, Value, _Node, _param, _Secret
 
 _NAMES = {"Column": 0, "Writer": 1, "View": 2, "Value": 3, "Rows": 4, "Actor": 5}
 _TARGETS = {"Column": 0, "Table": 1, "Value": 2}
+
+
+def _order(n: tuple) -> tuple:
+    return (_NAMES[n[0]], *n[1:])
+
+
+def graph(fn: Callable) -> Callable:
+    """`fg.graph`: one group per wrapper (by qualified name); tables passed in are read-only
+    while the wiring function runs (api-consistency §2)."""
+    if not callable(fn):
+        raise TypeError("fg.graph wraps a callable")
+
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        passed = [a for a in [*args, *kwargs.values()] if isinstance(a, Table) and not a._frozen]
+        for t in passed:
+            t._set(_frozen=fn.__qualname__)
+        bind.WIRING.append(bind.Group(fn.__qualname__))
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            bind.WIRING.pop()
+            for t in passed:
+                t._set(_frozen=None)
+
+    run._fg_graph = True
+    return run
 
 
 def _json(v) -> bytes:
@@ -38,7 +67,25 @@ def exec_spec(o: Op, cost: str | None) -> dict:
 
 class _Graph:
     def __init__(self, lock: dict[str, str] | None):
-        self.lock, self.nodes, self.targets = lock, {}, set()
+        self.lock, self.nodes, self.targets, self.groups, self.wired = lock, {}, set(), {}, set()
+
+    def add(self, name: tuple, body: dict, groups: tuple[bind.Group, ...]) -> None:
+        """A node; one an `fg.graph` defined brings its group's other members along (not run)."""
+        self.nodes[name] = body
+        for g in groups:
+            self.groups.setdefault(g.name, set()).add(name)
+            if id(g) not in self.wired:
+                self.wired.add(id(g))
+                for m in g.members:
+                    self.define(m)
+
+    def define(self, m) -> None:
+        if isinstance(m, Table):
+            self.define_table(m)
+        elif isinstance(m, Value):
+            self.value(m._node)
+        elif m[1] in m[0]._columns:
+            self.add_column(self.table(m[0]), m[1], m[0]._columns[m[1]]._node, "Stored")
 
     def op(self, node: _Node, cost: str | None = None) -> dict:
         o = node.op
@@ -93,7 +140,7 @@ class _Graph:
         cost = None if node.cost is None else self.column(table, node.cost)
         body = {"op": self.op(node, cost), "params": self.params(table, node),
                 "constants": node.constants.hex(), "store": store}  # fmt: skip
-        self.nodes["Column", table, name] = {"Column": body}
+        self.add(("Column", table, name), {"Column": body}, node.groups)
 
     def table(self, t: Table) -> str:
         """A table's name; an unnamed op output or `Table.of` view enters under a derived one."""
@@ -103,42 +150,52 @@ class _Graph:
             src, tag = self.table(t._of[0]), t._of[1]
             name = "_" + walker.derive(b"fg-of", src.encode(), tag.encode()).hex()
             sql = f"SELECT * FROM {src} WHERE __fg_type = '{tag}'"  # K13
-            self.nodes["View", name] = {"View": {"sql": sql, "params": "{}"}}
+            self.add(("View", name), {"View": {"sql": sql, "params": "{}"}}, t._groups)
             return name
         node, over = t._node, t._over and self.table(t._over)
         name = self.derived(b"fg-rows", node, over)
         body = {"op": self.op(node), "params": self.params(over, node), "constants": node.constants.hex(),
                 "over": over, "id_field": node.op.id_field or "", "by": node.op.by}  # fmt: skip
-        self.nodes["Rows", name] = {"Rows": body}
+        self.add(("Rows", name), {"Rows": body}, t._groups)
         return name
 
-    def target(self, t: Column | Table | Value) -> None:
-        if isinstance(t, Value) and t._table is None:
-            node = t._node
-            body = {"op": self.op(node), "params": self.params(None, node), "constants": node.constants.hex()}
-            self.nodes["Value", node.op.name] = {"Value": body}
-            self.targets.add(("Value", node.op.name))
-            return
-        if isinstance(t, Column):
-            table = self.table(t._table)
-            self.add_column(table, t._name, t._table._columns[t._name]._node, "Stored")
-            self.targets.add(("Column", table, t._name))
-            return
-        t = t if isinstance(t, Table) else t._table
+    def value(self, node: _Node) -> str:
+        body = {"op": self.op(node), "params": self.params(None, node), "constants": node.constants.hex()}
+        self.add(("Value", node.op.name), {"Value": body}, node.groups)
+        return node.op.name
+
+    def define_table(self, t: Table) -> str:
         name = self.table(t)
         for column, c in t._columns.items():
             self.add_column(name, column, c._node, "Stored")
         if t._view is not None:
-            self.nodes["View", name] = {"View": {"sql": t._view, "params": _json(t._params).decode()}}
+            self.add(
+                ("View", name), {"View": {"sql": t._view, "params": _json(t._params).decode()}}, t._groups
+            )
         for source, (ref, column) in t._writers.items():
             self.table(ref) if isinstance(ref, Table) else self.column(self.table(ref._table), ref)
-            self.nodes["Writer", name, source] = {"Writer": {"column": column}}
-        self.targets.add(("Table", name))
+            self.add(("Writer", name, source), {"Writer": {"column": column}}, t._groups)
+        return name
+
+    def target(self, t: Column | Table | Value) -> None:
+        if isinstance(t, Value) and t._table is None:
+            self.targets.add(("Value", self.value(t._node)))
+        elif isinstance(t, Column):
+            table = self.table(t._table)
+            self.add_column(table, t._name, t._table._columns[t._name]._node, "Stored")
+            self.targets.add(("Column", table, t._name))
+        else:
+            self.targets.add(("Table", self.define_table(t if isinstance(t, Table) else t._table)))
 
     def encode(self) -> bytes:
-        pairs = [[_tagged(*n), self.nodes[n]] for n in sorted(self.nodes, key=lambda n: (_NAMES[n[0]], *n[1:]))]  # fmt: skip
+        pairs = [[_tagged(*n), self.nodes[n]] for n in sorted(self.nodes, key=_order)]
         order = sorted(self.targets, key=lambda n: (_TARGETS[n[0]], *n[1:]))
-        return _json({"nodes": pairs, "targets": [_tagged(*n) for n in order]})
+        out = {"nodes": pairs, "targets": [_tagged(*n) for n in order]}
+        if self.groups:  # `fg.graph` groups, by name; members in Name order
+            out["groups"] = [
+                [k, [_tagged(*n) for n in sorted(v, key=_order)]] for k, v in sorted(self.groups.items())
+            ]
+        return _json(out)
 
 
 def graph_ir(targets: list, lock: dict[str, str] | None) -> bytes:

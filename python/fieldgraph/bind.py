@@ -6,7 +6,6 @@ Value whose shape follows the callable's form and the bound references. Nothing 
 """
 
 import dataclasses
-import functools
 import inspect
 import typing
 from collections import abc
@@ -27,6 +26,21 @@ _SHAPES = {  # (row inputs, stream inputs, yields) → shape
     (False, False, True): "source",
 }
 _PROFILES = (None, "io", "cpu", "gpu")
+WIRING: list["Group"] = []  # the `fg.graph` calls running now, outermost first
+
+
+@dataclasses.dataclass(eq=False)
+class Group:
+    """One `fg.graph` call: the tables, `(table, column)` assignments and values its wiring defined."""
+
+    name: str
+    members: list = dataclasses.field(default_factory=list)
+
+
+def _wired(member) -> tuple["Group", ...]:
+    for g in WIRING:
+        g.members.append(member)
+    return tuple(WIRING)
 
 
 def planning_error(message: str) -> Exception:
@@ -155,7 +169,9 @@ class Op:
             raise ValueError(f"{self.name}: row inputs come from one table, not {len(tables)}")
         constants = walker.value_hash(hashed)
         params = {k: v if k in self.streams else _param(v, k) for k, v in values.items()}
-        node = _Node(self, values, constants, _SHAPES[bool(tables), streams, self.yields], params)
+        node = _Node(
+            self, values, constants, _SHAPES[bool(tables), streams, self.yields], params, None, tuple(WIRING)
+        )
         table = next(iter(tables.values()), None)
         if self.batch is not None and callable(self.batch.cost) and table is not None:
             cost = Op(self.batch.cost, **{**_DEFAULTS, "name": f"{self.name}.cost"})
@@ -164,7 +180,10 @@ class Op:
             node.cost = cost(**{k: v for k, v in values.items() if wide or k in takes})
         if self.yields:
             return Table(None, node=node, over=table)
-        return Column(table, None, node) if table is not None else Value(node)
+        if table is not None:
+            return Column(table, None, node)
+        _wired(value := Value(node))
+        return value
 
 
 def op(fn: Callable, *, name: str | None = None, init: Mapping[str, Any] | None = None, batch: Batch | None = None,
@@ -175,26 +194,6 @@ def op(fn: Callable, *, name: str | None = None, init: Mapping[str, Any] | None 
 
 
 _DEFAULTS = {k: p.default for k, p in inspect.signature(op).parameters.items() if k != "fn"}
-
-
-def graph(fn: Callable) -> Callable:
-    if not callable(fn):
-        raise TypeError("fg.graph wraps a callable")
-
-    @functools.wraps(fn)
-    def run(*args, **kwargs):
-        """Tables passed in are read-only while the wiring function runs (api-consistency §2)."""
-        passed = [a for a in [*args, *kwargs.values()] if isinstance(a, Table) and not a._frozen]
-        for t in passed:
-            t._set(_frozen=fn.__qualname__)
-        try:
-            return fn(*args, **kwargs)
-        finally:
-            for t in passed:
-                t._set(_frozen=None)
-
-    run._fg_graph = True
-    return run
 
 
 class _ColumnKind:
@@ -259,6 +258,7 @@ class _Node:
     shape: str
     params: dict[str, Any]
     cost: "Column | None" = None
+    groups: tuple[Group, ...] = ()
 
 
 def _dunder(name: str) -> None:
@@ -313,6 +313,7 @@ class Table(_Ref):
                  existing: bool = False, over: "Table | None" = None):  # fmt: skip
         self._set(_project=project, name=name, _node=node, _editable=editable, _existing=existing)
         self._set(_columns={}, _view=None, _params={}, _over=over, _writers={}, _of=None, _frozen=None)
+        self._set(_groups=_wired(self))
 
     def _change(self) -> None:
         if self._frozen:
@@ -343,6 +344,7 @@ class Table(_Ref):
                 f"{column!r}: name a direct row-op Column of this table, once, without a leading _"
             )
         self._columns[column] = Column(self, column, value._node)
+        _wired((self, column))
 
     def __delitem__(self, column: str) -> None:
         self._change()

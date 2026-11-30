@@ -1,6 +1,7 @@
 """Fieldgraph: ordered, versioned tables; Python and SQL ops; a per-cell cache. API: __init__.pyi."""
 
-from fieldgraph.bind import Batch, Column, Op, Table, Value, graph, op, secret
+from fieldgraph.bind import Batch, Column, Op, Table, Value, op, secret
+from fieldgraph.ir import graph
 from fieldgraph.project import (
     Actor,
     Future,
