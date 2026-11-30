@@ -26,10 +26,7 @@ fn cell_run_round_trip() {
     assert_eq!(r.ranges(), [0..3, 5..7, 9..10]);
     let batch = r.to_batch().unwrap();
     let ranges = r#""ranges":[[0,3],[5,7],[9,10]]"#;
-    let golden = format!(
-        r#"{{"fragment":16,"op_key":"{}","column":"y",{ranges}}}"#,
-        "09".repeat(16)
-    );
+    let golden = format!(r#"{{"fragment":16,"op_key":"{}","column":"y",{ranges}}}"#, "09".repeat(16));
     assert_eq!(meta(&batch), golden);
     let schema = batch.schema();
     let names = schema.fields().iter().map(|f| f.name());
@@ -38,7 +35,6 @@ fn cell_run_round_trip() {
     assert!(CellRun::from_batch(&batch.slice(0, 5)).is_err());
     let mut keys = run(&[1, 2], &[]);
     keys.keys.pop();
-    #[rustfmt::skip]
     let bad = [run(&[1, 1], &[]), run(&[2, 1], &[]), run(&[1, 2], &[3]), keys];
     for bad in bad {
         assert!(bad.to_batch().is_err(), "{:?}", (bad.offsets, bad.failed));

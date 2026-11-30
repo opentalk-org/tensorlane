@@ -46,11 +46,7 @@ async fn table(ids: &[&str]) -> Env {
     catalog.set_recipe(t, "w", run.op_key).await.unwrap();
     let data = tables::write_fragment(&store, t, FileId(16), &rows(&data)).await;
     let cells = cellrun_io::write(&store, t, FileId(17), &run).await;
-    let change = Change {
-        table: t,
-        files: vec![data.unwrap(), cells.unwrap()],
-        deletes: vec![],
-    };
+    let change = Change { table: t, files: vec![data.unwrap(), cells.unwrap()], deletes: vec![] };
     tables::commit(&store, &catalog, &[change]).await.unwrap();
     Env(s, store, catalog, t)
 }
@@ -61,22 +57,14 @@ async fn reinsert(e: &Env, delete: &[u32], rows: RecordBatch, carry: &[(u32, u32
     let before = e.2.head(e.3).await.unwrap().unwrap();
     let at = |offset| RowAddr::new(FileId(16), offset);
     let (delete, ids) = (delete.iter().map(|&o| at(o)).collect(), 19..30);
-    let mut edit = Reinsert {
-        table: e.3,
-        delete,
-        rows,
-        carry: vec![],
-        ids,
-    };
+    let mut edit = Reinsert { table: e.3, delete, rows, carry: vec![], ids };
     for &(o, to) in carry {
         let (from, column) = (at(o), "w".to_owned());
         edit.carry.push(Carry { from, to, column });
     }
     let written = tables::reinsert(&e.1, &e.2, edit).await.unwrap();
     assert_eq!(e.2.head(e.3).await.unwrap(), Some(before + 1));
-    let [data, cells] = &written[..] else {
-        panic!("{written:?}")
-    };
+    let [data, cells] = &written[..] else { panic!("{written:?}") };
     assert!(matches!(data.kind, FileKind::Fragment));
     assert_eq!((data.id, cells.fragment()), (FileId(19), FileId(19)));
 }

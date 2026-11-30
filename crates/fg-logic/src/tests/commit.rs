@@ -27,14 +27,8 @@ fn closure_takes_longest_satisfied_prefix() {
         part(vec![File(9, 9)], vec![File(1, 2)]), // never provided: the stream is cut here
         part(vec![], vec![File(1, 3)]),
     ];
-    let s1 = [
-        part(vec![File(1, 1)], vec![File(2, 1)]),
-        part(vec![File(1, 2)], vec![File(2, 2)]),
-    ];
-    let s2 = [
-        part(vec![File(2, 1)], vec![]),
-        part(vec![File(2, 2)], vec![]),
-    ]; // cut by s1's cut
+    let s1 = [part(vec![File(1, 1)], vec![File(2, 1)]), part(vec![File(1, 2)], vec![File(2, 2)])];
+    let s2 = [part(vec![File(2, 1)], vec![]), part(vec![File(2, 2)], vec![])]; // cut by s1's cut
     let s3 = [part(vec![File(3, 1)], vec![])];
     assert_eq!(closure(&[&s0, &s1, &s2, &s3], none), [1, 1, 1, 0]);
     let committed = |d: &D| matches!(d, File(9, 9) | File(3, 1));
@@ -53,9 +47,7 @@ fn closure_keeps_cycles() {
 
 #[test]
 fn d_hop_chain_commits_in_one_round() {
-    let hops: Vec<[Part<D>; 1]> = (0..50)
-        .map(|k| [part(vec![File(k, 0)], vec![File(k + 1, 0)])])
-        .collect();
+    let hops: Vec<[Part<D>; 1]> = (0..50).map(|k| [part(vec![File(k, 0)], vec![File(k + 1, 0)])]).collect();
     let streams: Vec<&[Part<D>]> = hops.iter().rev().map(|h| &h[..]).collect();
     let root = |d: &D| *d == File(0, 0);
     assert_eq!(closure(&streams, root), [1; 50]);
@@ -69,17 +61,9 @@ fn readdressable_dep_is_met_by_any_gen_of_the_region() {
     let relet = [part(vec![], vec![Cells("t.y@f3"), File(2, 4)])];
     assert_eq!(closure(&[&consumer, &relet], none), [1, 1]);
     assert_eq!(closure(&[&consumer], none), [0]);
-    assert_eq!(
-        closure(&[&consumer], |d| *d == Cells("t.y@f3")),
-        [1],
-        "committed by any gen"
-    );
+    assert_eq!(closure(&[&consumer], |d| *d == Cells("t.y@f3")), [1], "committed by any gen");
     let fixed = [part(vec![File(1, 4)], vec![])];
-    assert_eq!(
-        closure(&[&fixed, &relet], none),
-        [0, 1],
-        "a [block, i] file is met only by itself"
-    );
+    assert_eq!(closure(&[&fixed, &relet], none), [0, 1], "a [block, i] file is met only by itself");
 }
 
 /// Sides as `(job, [(id byte, position)])`.
@@ -96,13 +80,11 @@ fn ids(v: &[(u8, i64)]) -> Vec<(Key, Pos)> {
 #[test]
 fn id_merge_join_outcomes() {
     let (a, b, up) = (JobId(1), JobId(2), Verdict::Upsert { old: p(0) });
-    #[rustfmt::skip]
     let dup = |first, second| Verdict::Fail(Fail::Duplicate { id: Key([1; 16]), first, second });
-    #[rustfmt::skip]
     let cases: [JoinCase; 5] = [
         (&[(a, &[(1, 0), (1, 1), (2, 2)])], vec![Verdict::Drop(p(1))]), // within a part
         (&[(a, &[(1, 0)]), (a, &[(1, 5)])], vec![dup(p(0), p(5))]),     // same job, two parts
-        (&[(b, &[(1, 0)]), (a, &[(1, 5)])], vec![up.clone()]),           // another job's id
+        (&[(b, &[(1, 0)]), (a, &[(1, 5)])], vec![up.clone()]),          // another job's id
         (&[(b, &[(1, 0)]), (a, &[(1, 5)]), (a, &[(1, 7)])], vec![up, dup(p(5), p(7))]),
         (&[(b, &[(1, 0), (3, 1)]), (a, &[(2, 5)])], vec![]),
     ];
@@ -118,7 +100,6 @@ fn id_merge_join_outcomes() {
     assert_eq!(widened, None, "Null widens");
     let (first, second) = ((DataType::Int64, p(0)), (DataType::Utf8, p(3)));
     let conflict = types(&[(&null, p(9)), (&int, p(0)), (&text, p(3))]);
-    #[rustfmt::skip]
     assert_eq!(conflict, Some(Fail::Type { column: "x".into(), first, second }));
 }
 
@@ -135,10 +116,12 @@ fn emit_dedupe_and_commit_share_one_compare() {
 }
 
 thread_local!(static READS: RefCell<Vec<Range<u64>>> = const { RefCell::new(vec![]) });
-#[rustfmt::skip]
-fn key(i: u64) -> Key { Key::derive(Domain::Id, &[&i.to_le_bytes()]) }
-#[rustfmt::skip]
-fn loc(i: u64) -> Loc { Loc { file: FileId(i), row: i as u32, n: 1 } }
+fn key(i: u64) -> Key {
+    Key::derive(Domain::Id, &[&i.to_le_bytes()])
+}
+fn loc(i: u64) -> Loc {
+    Loc { file: FileId(i), row: i as u32, n: 1 }
+}
 
 /// A run's bytes and footer.
 fn run(entries: &BTreeMap<Key, Loc>) -> (Vec<u8>, Footer) {
@@ -194,29 +177,25 @@ fn probe_and_merge_match_btreemap_fuzz() {
 /// The fragment's coverage, the probe result and the decision.
 type RowCase<'a> = (Option<(Key, &'a [FileId])>, Option<Loc>, Decision);
 
-#[rustfmt::skip]
-fn cell(row: u32) -> Loc { Loc { file: FileId(8), row, n: 1 } }
+fn cell(row: u32) -> Loc {
+    Loc { file: FileId(8), row, n: 1 }
+}
 
 #[test]
 fn per_row_decisions() {
     let (op, kept, old) = (Key([1; 16]), Key([2; 16]), Key([3; 16]));
     let (keys, read, hit) = ([op, kept], [FileId(4), FileId(5)], Decision::Hit(cell(2)));
-    #[rustfmt::skip]
     let cases: [RowCase; 7] = [
         (Some((op, &read)), None, Decision::Covered),
         (Some((kept, &read)), Some(cell(2)), Decision::Covered), // a kept key covers too
         (Some((old, &read)), Some(cell(2)), hit),                // another recipe's coverage
-        (Some((op, &read[..1])), None, Decision::New),          // other files read
+        (Some((op, &read[..1])), None, Decision::New),           // other files read
         (Some((op, &[FileId(4), FileId(6)])), Some(cell(2)), hit),
         (None, Some(cell(2)), hit),
         (None, None, Decision::New),
     ];
     for (coverage, probe, want) in cases {
-        assert_eq!(
-            per_row(coverage, &read, &keys, probe),
-            want,
-            "{coverage:?} {probe:?}"
-        );
+        assert_eq!(per_row(coverage, &read, &keys, probe), want, "{coverage:?} {probe:?}");
     }
     // A failed row is never a hit: its key never enters the key map.
     let k = |i: u8| Key([10 + i; 16]);
@@ -230,15 +209,8 @@ fn per_row_decisions() {
         values: Arc::new(Int64Array::from(vec![Some(1), Some(2), None, Some(2)])),
     };
     let entries = entries(&run, FileId(8));
-    assert_eq!(
-        entries,
-        [(k(1), cell(1)), (k(2), cell(0))],
-        "sorted; the first of equal keys"
-    );
+    assert_eq!(entries, [(k(1), cell(1)), (k(2), cell(0))], "sorted; the first of equal keys");
     let probe = |key| entries.iter().find(|e| e.0 == key).map(|e| e.1);
     assert_eq!(per_row(None, &read, &keys, probe(k(3))), Decision::New);
-    assert_eq!(
-        per_row(None, &read, &keys, probe(k(2))),
-        Decision::Hit(cell(0))
-    );
+    assert_eq!(per_row(None, &read, &keys, probe(k(2))), Decision::Hit(cell(0)));
 }

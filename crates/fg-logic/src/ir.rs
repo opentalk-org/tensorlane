@@ -103,9 +103,7 @@ impl Name {
     /// The table whose rows or cells this node writes.
     pub fn table(&self) -> Option<&str> {
         match self {
-            Name::Column { table, .. } | Name::Writer { table, .. } | Name::View(table) => {
-                Some(table)
-            }
+            Name::Column { table, .. } | Name::Writer { table, .. } | Name::View(table) => Some(table),
             Name::Value(_) => None,
         }
     }
@@ -116,15 +114,8 @@ impl GraphSpec {
     pub fn column(&mut self, table: &str, column: &str, op: &OpSpec, args: &[&str]) {
         let (table, column) = (table.to_owned(), column.to_owned());
         let args = args.iter().map(|a| Arg::Column(a.to_string())).collect();
-        let node = Node::Column {
-            op: op.clone(),
-            args,
-            store: Store::Stored,
-        };
-        let target = Target::Column {
-            table: table.clone(),
-            column: column.clone(),
-        };
+        let node = Node::Column { op: op.clone(), args, store: Store::Stored };
+        let target = Target::Column { table: table.clone(), column: column.clone() };
         self.list(Name::Column { table, column }, node, target);
     }
     /// Lists a stored view.
@@ -134,19 +125,13 @@ impl GraphSpec {
     }
     /// Lists a writer of `table` copying `source`.
     pub fn write(&mut self, table: &str, source: &str) {
-        let name = Name::Writer {
-            table: table.into(),
-            source: source.into(),
-        };
+        let name = Name::Writer { table: table.into(), source: source.into() };
         self.list(name, Node::Writer, Target::Table(table.into()));
     }
     /// Lists a value `name = op(reads)` over whole tables.
     pub fn value(&mut self, name: &str, op: &OpSpec, reads: &[&str]) {
         let reads = reads.iter().map(|t| t.to_string()).collect();
-        let node = Node::Value {
-            op: op.clone(),
-            reads,
-        };
+        let node = Node::Value { op: op.clone(), reads };
         self.list(Name::Value(name.into()), node, Target::Value(name.into()));
     }
     fn list(&mut self, name: Name, node: Node, target: Target) {
@@ -169,19 +154,8 @@ impl GraphSpec {
 
     /// The stored nodes reading `table` reads: its writers, view and stored columns.
     fn rows_of<'a>(&'a self, table: &'a str) -> impl Iterator<Item = &'a Name> {
-        let unstored = |node: &Node| {
-            matches!(
-                node,
-                Node::Column {
-                    store: Store::Unstored,
-                    ..
-                }
-            )
-        };
-        let stored = self
-            .nodes
-            .iter()
-            .filter(move |(n, node)| n.table() == Some(table) && !unstored(node));
+        let unstored = |node: &Node| matches!(node, Node::Column { store: Store::Unstored, .. });
+        let stored = self.nodes.iter().filter(move |(n, node)| n.table() == Some(table) && !unstored(node));
         stored.map(|(n, _)| n)
     }
 
@@ -190,10 +164,7 @@ impl GraphSpec {
         let tables: Vec<&str> = match (name, self.nodes.get(name)) {
             (Name::Column { table, .. }, Some(Node::Column { args, .. })) => {
                 let arg = |a: &Arg| match a {
-                    Arg::Column(c) => Name::Column {
-                        table: table.clone(),
-                        column: c.clone(),
-                    },
+                    Arg::Column(c) => Name::Column { table: table.clone(), column: c.clone() },
                     Arg::Value(v) => Name::Value(v.clone()),
                 };
                 let args = args.iter().map(arg);
@@ -203,11 +174,7 @@ impl GraphSpec {
             (_, Some(Node::Value { reads, .. })) => reads.iter().map(String::as_str).collect(),
             _ => vec![],
         };
-        tables
-            .into_iter()
-            .flat_map(|t| self.rows_of(t))
-            .cloned()
-            .collect()
+        tables.into_iter().flat_map(|t| self.rows_of(t)).cloned().collect()
     }
 
     /// Targets run; unstored prerequisites run inside their consumers; unlisted stored producers
@@ -215,17 +182,9 @@ impl GraphSpec {
     pub fn select(&self) -> Selection {
         let names = |t: &Target| match t {
             Target::Column { table, column } => {
-                vec![Name::Column {
-                    table: table.clone(),
-                    column: column.clone(),
-                }]
+                vec![Name::Column { table: table.clone(), column: column.clone() }]
             }
-            Target::Table(t) => self
-                .nodes
-                .keys()
-                .filter(|n| n.table() == Some(t))
-                .cloned()
-                .collect(),
+            Target::Table(t) => self.nodes.keys().filter(|n| n.table() == Some(t)).cloned().collect(),
             Target::Value(v) => vec![Name::Value(v.clone())],
         };
         let listed: BTreeSet<Name> = self.targets.iter().flat_map(names).collect();
@@ -233,13 +192,7 @@ impl GraphSpec {
         let mut stack: Vec<Name> = listed.iter().cloned().collect();
         while let Some(name) = stack.pop() {
             let node = self.nodes.get(&name);
-            let unstored = matches!(
-                node,
-                Some(Node::Column {
-                    store: Store::Unstored,
-                    ..
-                })
-            );
+            let unstored = matches!(node, Some(Node::Column { store: Store::Unstored, .. }));
             if !(listed.contains(&name) || unstored) {
                 sel.read.insert(name);
             } else if sel.run.insert(name.clone()) {
@@ -262,12 +215,7 @@ mod pairs {
         s.collect_seq(m)
     }
 
-    pub fn deserialize<
-        'de,
-        D: Deserializer<'de>,
-        K: Deserialize<'de> + Ord,
-        V: Deserialize<'de>,
-    >(
+    pub fn deserialize<'de, D: Deserializer<'de>, K: Deserialize<'de> + Ord, V: Deserialize<'de>>(
         d: D,
     ) -> Result<BTreeMap<K, V>, D::Error> {
         Ok(Vec::<(K, V)>::deserialize(d)?.into_iter().collect())
@@ -285,10 +233,7 @@ pub fn cell_key(op_key: &Key, constants: &[u8], args: &[Key]) -> Key {
 }
 
 pub fn seed(key: &Key) -> u64 {
-    let hash = blake3::Hasher::new()
-        .update(b"fg-seed")
-        .update(&key.0)
-        .finalize();
+    let hash = blake3::Hasher::new().update(b"fg-seed").update(&key.0).finalize();
     u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap())
 }
 

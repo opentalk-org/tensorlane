@@ -30,9 +30,7 @@ fn frames_and_messages_round_trip() {
         assert_eq!(Msg::decode(Buffer::from(bytes)).unwrap(), msg);
     }
     let bytes = Buffer::from(Msg::Batch(batch).encode().unwrap());
-    let Msg::Batch(b) = Msg::decode(bytes.clone()).unwrap() else {
-        panic!()
-    };
+    let Msg::Batch(b) = Msg::decode(bytes.clone()).unwrap() else { panic!() };
     let values = b.column(0).to_data().buffers()[0].as_ptr();
     assert!(bytes.as_slice().as_ptr_range().contains(&values), "no copy");
     let no_batch = Buffer::from(b"\x07\0\0\0\"Batch\"".to_vec());

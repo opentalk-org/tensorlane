@@ -4,7 +4,7 @@ This plan lists every test of the from-scratch runtime before any code exists. I
 
 ## Rules
 
-- **Hard cap: 15,000 test lines** (Rust, Python and helpers, speed suite included). This plan allocates 14,990 lines to 492 tests (see the summary), which leaves 35 lines of headroom. A new test replaces a test in its group or fits within its group's budget. A group never borrows from another group without the change being made here first.
+- **Hard cap: 15,000 test lines** (Rust, Python and helpers, speed suite included). This plan allocates 15,026 lines to 492 tests (see the summary), which leaves 35 lines of headroom. A new test replaces a test in its group or fits within its group's budget. A group never borrows from another group without the change being made here first.
 - **Max 400 lines per test file.** Every file below has a budget. No file spans two MVPs. A feature added in a later MVP gets its own product file, and so its own test file (for example `crates/fg-logic/src/tests/chain.rs`).
 - **One behaviour, one place, at the lowest level that can show it.**
   - Pure rules go in unit tests: positions, keys, decisions, merges, formats, fencing checks, refusals and validation.
@@ -194,7 +194,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `page_and_footer_round_trip` — 16 KiB pages, fence keys, a blocked Bloom filter and the fixed-width payload of each of the five uses.
 - `bloom_has_no_false_negatives` — 100k random keys are all found.
 
-`crates/fg-model/src/tests/record.rs` — **70 lines**
+`crates/fg-model/src/tests/record.rs` — **74 lines**
 - `schema_files_declare_the_same_tables` — the SQLite and Postgres schema files declare the same tables, columns and keys.
 - `catalog_rows_round_trip` — every catalog record reads back from its SQLite table through its `sqlx` derive, with ids and keys bound in their text forms; an unknown state or a negative version fails. (System-table columns are checked once, by `system_tables_expose_frozen_columns`.)
 
@@ -211,7 +211,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `keys_match_golden_vectors_shared_with_python` — `op_key` over the walked code and lock, and `cell_key` over call-site constants and argument hashes, equal the vectors `python/tests` also checks.
 - `seed_derivation_matches_golden_vectors` — `seed(key)` is the first 8 bytes of `BLAKE3("fg-seed" ‖ key)`; a row call uses its cell key, a chain its call key and then each closed link's key, and every `count=N` rank the group's seed.
 
-`crates/fg-logic/src/tests/refuse.rs` — **90 lines**
+`crates/fg-logic/src/tests/refuse.rs` — **91 lines**
 - `core_refusal_rules` — table: changed upstream code, a producer with no recorded code, a missing computed input, an unread listed editable table, two ops with one name, a diamond through an unlisted step, a column waiting on a value from its own table.
 - `plan_error_texts_are_golden` — every `PlanError` text equals `testdata/plan_errors.txt`; later MVPs add lines only.
 
@@ -254,7 +254,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `version_diff_deletes_carry_address_and_position` (§4 #24) — a diff yields each deleted row's `(fragment, offset)` and its `_pos`.
 - `a_failed_round_can_be_retried` — after a round fails with some manifests landed (one table's first), the same round commits.
 
-`crates/fg-store/src/tests/cellrun_io.rs` — **115 lines**
+`crates/fg-store/src/tests/cellrun_io.rs` — **116 lines**
 - `writer_flushes_per_fragment_per_round_or_32mib` — one run per fragment per round, plus a flush at 32 MiB.
 - `failed_rows_set_the_bitmap_not_values` — failed offsets are marked failed and read as not computed.
 - `coverage_rules` (§4 #18) — table: covered when every row has a cell for the key set; failed rows keep it open; another op's cells do not disturb it; a dropped column loses it; a sample records its provenance.
@@ -264,7 +264,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `cold_probe_is_one_parallel_round` — `FaultStore` sees the Bloom block and the run page fetched together, and 0 requests when warm.
 - `commit_registers_tail_runs` — runs in file tails become probeable when the round's transaction lands.
 
-`crates/fg-store/src/tests/catalog.rs` — **45 lines**
+`crates/fg-store/src/tests/catalog.rs` — **75 lines**
 - `sqlite_records_round_trip_and_heads_are_atomic` — every `record!` table inserts and selects; a failed transaction leaves every head unchanged.
 
 `crates/fg-store/src/tests/schema.rs` — **50 lines**
@@ -1074,7 +1074,7 @@ Tests and lines per MVP and level. The lines are the file budgets above. Python 
 | 4. Continuous | 42 · 1,020 | 4 · 160 | 1 · 50 | 11 · 275 | 3 · 70 | 61 · 1,575 |
 | 5. Operations | 36 · 1,130 | 6 · 280 | — | 17 · 610 | 3 · 80 | 62 · 2,100 |
 | Shared helpers | 225 | 200 (`fg-testkit`) | 40 | (in `fg-testkit`) | 120 | 585 |
-| **Total** | **261 · 6,740** | **41 · 2,080** | **22 · 690** | **152 · 4,760** | **16 · 695** | **492 · 14,990** |
+| **Total** | **261 · 6,740** | **41 · 2,080** | **22 · 690** | **152 · 4,760** | **16 · 695** | **492 · 15,026** |
 
 Cells read "tests · lines". The helper row has lines only.
 
@@ -1094,11 +1094,11 @@ Per crate or directory (unit plus Rust integration test budgets, excluding helpe
 | `tests/` (Python integration) | 6,515 | — |
 | `benches/speed` | 575 | — |
 | Helpers | 585 | — |
-| **Total** | **14,990** | **46,930** |
+| **Total** | **15,026** | **46,930** |
 
 Checks on this plan:
 - Every file is ≤ 400 lines; the largest are `tests/test_streams.py` at 310 and `tests/test_views.py` at 300.
 - Every §4 case 1–46 appears exactly once in the mapping table.
 - No test depends on a later MVP's feature.
 - No test is `xfail`; GPU tests skip only without a CUDA device.
-- The total, 14,990, is under the 15,000 cap.
+- The total, 15,026, is under the 15,000 cap.

@@ -42,11 +42,7 @@ pub struct CellWriter {
 
 impl CellWriter {
     pub fn new(column: &str, op_key: Key) -> CellWriter {
-        CellWriter {
-            column: column.into(),
-            op_key,
-            pending: BTreeMap::new(),
-        }
+        CellWriter { column: column.into(), op_key, pending: BTreeMap::new() }
     }
 
     /// Adds cells at `offsets` of `fragment`; returns the fragment's run once it reaches 32 MiB.
@@ -71,22 +67,11 @@ impl CellWriter {
     }
 
     fn flush(&mut self, fragment: FileId) -> Result<CellRun> {
-        let p = self
-            .pending
-            .remove(&fragment)
-            .expect("flushed fragments are pending");
+        let p = self.pending.remove(&fragment).expect("flushed fragments are pending");
         let values: Vec<&dyn Array> = p.values.iter().map(|v| v.as_ref()).collect();
         let (column, op_key) = (self.column.clone(), self.op_key);
         let (offsets, keys, failed, values) = (p.offsets, p.keys, p.failed, concat(&values)?);
-        Ok(CellRun {
-            fragment,
-            column,
-            op_key,
-            offsets,
-            keys,
-            failed,
-            values,
-        })
+        Ok(CellRun { fragment, column, op_key, offsets, keys, failed, values })
     }
 
     /// The round ends: one run per fragment with buffered cells.
@@ -105,22 +90,9 @@ pub async fn write(store: &Store, t: TableId, id: FileId, run: &CellRun) -> Resu
     crate::keymap::remember::<Loc>(store, &path, range.start, &tail)?;
     let tail = range;
     let (fragment, column, op_key) = (run.fragment, run.column.clone(), run.op_key);
-    let kind = FileKind::Cells {
-        fragment,
-        column,
-        op_key,
-        failed: run.failed.len() as u64,
-    };
+    let kind = FileKind::Cells { fragment, column, op_key, failed: run.failed.len() as u64 };
     let rows = batch.num_rows() as u64;
-    Ok(FileRef {
-        id,
-        kind,
-        path,
-        tail,
-        rows,
-        size,
-        schema: batch.schema(),
-    })
+    Ok(FileRef { id, kind, path, tail, rows, size, schema: batch.schema() })
 }
 
 /// Reads a committed cell run whole.
@@ -137,10 +109,8 @@ pub async fn read(store: &Store, f: &File) -> Result<CellRun> {
         .await
         .ctx("cell run")?;
     let all = ReadBatchParams::RangeFull;
-    let stream = reader
-        .read_stream(all, 64 * 1024, 4, FilterExpression::no_filter())
-        .await
-        .ctx("cell run")?;
+    let stream =
+        reader.read_stream(all, 64 * 1024, 4, FilterExpression::no_filter()).await.ctx("cell run")?;
     let batches: Vec<RecordBatch> = stream.try_collect().await.ctx("cell run")?;
     let schema = Arc::new(arrow_schema::Schema::from(reader.schema().as_ref()));
     CellRun::from_batch(&concat_batches(&schema, &batches)?)
@@ -163,12 +133,12 @@ pub fn gather(
 ) -> Result<CellRun> {
     let values: Vec<&dyn Array> = runs.iter().map(|r| r.values.as_ref()).collect();
     let values = interleave(&values, &picked.iter().map(|p| p.1).collect::<Vec<_>>())?;
-    let failed = picked
-        .iter()
-        .filter(|(_, (r, e))| runs[*r].failed.binary_search(&runs[*r].offsets[*e]).is_ok());
-    #[rustfmt::skip]
+    let failed =
+        picked.iter().filter(|(_, (r, e))| runs[*r].failed.binary_search(&runs[*r].offsets[*e]).is_ok());
     let run = CellRun {
-        fragment, column: column.into(), op_key,
+        fragment,
+        column: column.into(),
+        op_key,
         offsets: picked.iter().map(|p| p.0).collect(),
         keys: picked.iter().map(|(_, (r, e))| runs[*r].keys[*e]).collect(),
         failed: failed.map(|p| p.0).collect(),
@@ -180,19 +150,16 @@ pub fn gather(
 /// The coverage a committed cell file gives its fragment of `rows` rows: some when it holds a
 /// successful cell for every row. `sample` names a sampled run's provenance.
 pub fn coverage(t: TableId, f: &FileRef, rows: u64, sample: Option<&str>) -> Option<Coverage> {
-    let FileKind::Cells {
-        fragment,
-        column,
-        op_key,
-        failed: 0,
-    } = &f.kind
-    else {
+    let FileKind::Cells { fragment, column, op_key, failed: 0 } = &f.kind else {
         return None;
     };
-    #[rustfmt::skip]
     let covered = Coverage {
-        table_id: t, fragment: *fragment, column_name: column.clone(), op_key: *op_key,
-        files_read: format!("f{}", fragment.0), sample: sample.map(str::to_owned),
+        table_id: t,
+        fragment: *fragment,
+        column_name: column.clone(),
+        op_key: *op_key,
+        files_read: format!("f{}", fragment.0),
+        sample: sample.map(str::to_owned),
     };
     (f.rows == rows).then_some(covered)
 }

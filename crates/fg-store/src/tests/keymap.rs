@@ -11,7 +11,6 @@ fn key(i: u64) -> Key {
     Key::derive(Domain::Cell, &[&i.to_le_bytes()])
 }
 
-#[rustfmt::skip]
 #[tokio::test]
 async fn lsm_merge_streams_with_fan_in_8() -> Result<()> {
     let p = PAGE as u64;
@@ -45,16 +44,21 @@ async fn lsm_merge_streams_with_fan_in_8() -> Result<()> {
 }
 
 /// Writes cell run 17 of `t`: keys 1 and 2 at offsets 0 and 1 of fragment 16.
-#[rustfmt::skip]
 async fn cells(store: &Store, t: TableId) -> Result<FileRef> {
     let values = Arc::new(Int64Array::from(vec![1, 2]));
     let (fragment, offsets) = (FileId(16), vec![0, 1]);
-    let run = CellRun { fragment, column: "y".into(), op_key: key(0), offsets,
-        keys: vec![key(1), key(2)], failed: vec![], values };
+    let run = CellRun {
+        fragment,
+        column: "y".into(),
+        op_key: key(0),
+        offsets,
+        keys: vec![key(1), key(2)],
+        failed: vec![],
+        values,
+    };
     crate::cellrun_io::write(store, t, FileId(17), &run).await
 }
 
-#[rustfmt::skip]
 #[tokio::test]
 async fn cold_probe_is_one_parallel_round() -> Result<()> {
     let s = TempStore::default();
@@ -78,7 +82,6 @@ async fn cold_probe_is_one_parallel_round() -> Result<()> {
     Ok(())
 }
 
-#[rustfmt::skip]
 #[tokio::test]
 async fn commit_registers_tail_runs() -> Result<()> {
     let s = TempStore::default();

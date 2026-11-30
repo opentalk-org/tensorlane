@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 
-#[rustfmt::skip]
 #[tokio::test]
 async fn rewrite_versions_and_params() {
     let named = json!({"n": 3, "who": "o'k", "on": true});

@@ -4,15 +4,9 @@ use arrow_array::{Int32Array, Int64Array, UInt64Array, cast::AsArray};
 use arrow_schema::DataType::*;
 
 fn st(fields: &[(&str, DataType)]) -> DataType {
-    Struct(
-        fields
-            .iter()
-            .map(|(n, t)| Field::new(*n, t.clone(), true))
-            .collect(),
-    )
+    Struct(fields.iter().map(|(n, t)| Field::new(*n, t.clone(), true)).collect())
 }
 
-#[rustfmt::skip]
 #[test]
 fn widening_rules() {
     let (a, ab) = (st(&[("a", Int64)]), st(&[("a", Int64), ("b", Utf8)]));

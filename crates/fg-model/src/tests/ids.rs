@@ -1,10 +1,7 @@
 use super::*;
 
 fn check<T: FromStr + fmt::Display + PartialEq + fmt::Debug>(id: T, text: &str) {
-    assert_eq!(
-        (id.to_string(), text.parse::<T>().ok()),
-        (text.into(), Some(id))
-    );
+    assert_eq!((id.to_string(), text.parse::<T>().ok()), (text.into(), Some(id)));
 }
 
 #[test]
@@ -40,38 +37,17 @@ fn key_layout_is_bit_stable() {
     let golden = include_str!("testdata/cell_ab.hex").trim();
     assert_eq!(key.to_string(), golden, "computed with Python's blake3");
     let json = serde_json::to_string(&key).unwrap();
-    assert_eq!(
-        (golden.parse::<Key>().unwrap(), json),
-        (key, format!("\"{golden}\""))
-    );
-    assert_ne!(
-        Key::derive(Domain::Id, &[b"ab", b""]),
-        key,
-        "domains separate"
-    );
-    assert_ne!(
-        Key::derive(Domain::Cell, &[b"a", b"b"]),
-        key,
-        "parts are framed"
-    );
-    for bad in [
-        "",
-        "00",
-        &"0".repeat(31),
-        &"A".repeat(32),
-        &"g".repeat(32),
-        &"0".repeat(33),
-    ] {
+    assert_eq!((golden.parse::<Key>().unwrap(), json), (key, format!("\"{golden}\"")));
+    assert_ne!(Key::derive(Domain::Id, &[b"ab", b""]), key, "domains separate");
+    assert_ne!(Key::derive(Domain::Cell, &[b"a", b"b"]), key, "parts are framed");
+    for bad in ["", "00", &"0".repeat(31), &"A".repeat(32), &"g".repeat(32), &"0".repeat(33)] {
         assert!(bad.parse::<Key>().is_err(), "{bad}");
     }
 }
 
 /// `"1,i"` is `[1, −∞]`, `M` is `i64::MAX`, and `"."` is `[]`.
 fn p(s: &str) -> Pos {
-    let x = |e: &str| {
-        e.parse()
-            .unwrap_or(if e == "M" { i64::MAX } else { NEG_INF })
-    };
+    let x = |e: &str| e.parse().unwrap_or(if e == "M" { i64::MAX } else { NEG_INF });
     Pos(s.split(',').filter(|e| *e != ".").map(x).collect())
 }
 

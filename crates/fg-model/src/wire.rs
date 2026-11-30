@@ -8,12 +8,13 @@
 //! payload length from the fixed head before the payload arrives, and an inline body or batch is a
 //! slice of the received buffer, not a copy.
 
-use crate::ids::{FileId, JobId, Key, Pos, PosRange};
+use crate::ids::{FileId, GenId, JobId, Key, Pos, PosRange, TableId};
 use crate::{Error, Result, record::JobState};
 use arrow_array::RecordBatch;
 use arrow_buffer::Buffer;
 use arrow_ipc::{reader::StreamDecoder, writer::StreamWriter};
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
 
 pub const HEAD: usize = 21;
 
@@ -55,26 +56,14 @@ impl Frame {
     pub fn encode(&self) -> Vec<u8> {
         let (kind, stream, n, payload): (u8, u64, u64, &[u8]) = match self {
             Frame::Open { stream, name } => (1, *stream, 0, name.as_bytes()),
-            Frame::Data {
-                stream,
-                seq,
-                body: Body::Inline(b),
-            } => (2, *stream, *seq, b.as_slice()),
-            Frame::Data {
-                stream,
-                seq,
-                body: Body::Ref { offset, len },
-            } => {
+            Frame::Data { stream, seq, body: Body::Inline(b) } => (2, *stream, *seq, b.as_slice()),
+            Frame::Data { stream, seq, body: Body::Ref { offset, len } } => {
                 let r = [offset.to_le_bytes(), len.to_le_bytes()].concat();
                 return [&head(3, *stream, *seq, 16)[..], &r].concat();
             }
             Frame::Credit { stream, bytes } => (4, *stream, *bytes, &[]),
             Frame::Close { stream, seq } => (5, *stream, *seq, &[]),
-            Frame::Fail {
-                stream,
-                seq,
-                reason,
-            } => (6, *stream, *seq, reason.as_bytes()),
+            Frame::Fail { stream, seq, reason } => (6, *stream, *seq, reason.as_bytes()),
         };
         [&head(kind, stream, n, payload.len())[..], payload].concat()
     }
@@ -91,36 +80,17 @@ impl Frame {
         let len = r.u32()? as usize;
         let payload = r.take(len)?;
         r.end()?;
-        let text =
-            || String::from_utf8(payload.to_vec()).map_err(|_| Error::Corrupt("frame text".into()));
+        let text = || String::from_utf8(payload.to_vec()).map_err(|_| Error::Corrupt("frame text".into()));
         Ok(match kind {
-            1 => Frame::Open {
-                stream,
-                name: text()?,
-            },
-            2 => Frame::Data {
-                stream,
-                seq: n,
-                body: Body::Inline(frame.slice(HEAD)),
-            },
+            1 => Frame::Open { stream, name: text()? },
+            2 => Frame::Data { stream, seq: n, body: Body::Inline(frame.slice(HEAD)) },
             3 => {
                 let mut r = Reader::new(payload, "arena ref");
-                Frame::Data {
-                    stream,
-                    seq: n,
-                    body: Body::Ref {
-                        offset: r.u64()?,
-                        len: r.u64()?,
-                    },
-                }
+                Frame::Data { stream, seq: n, body: Body::Ref { offset: r.u64()?, len: r.u64()? } }
             }
             4 => Frame::Credit { stream, bytes: n },
             5 => Frame::Close { stream, seq: n },
-            6 => Frame::Fail {
-                stream,
-                seq: n,
-                reason: text()?,
-            },
+            6 => Frame::Fail { stream, seq: n, reason: text()? },
             k => return Err(Error::Corrupt(format!("frame kind {k}"))),
         })
     }
@@ -128,13 +98,7 @@ impl Frame {
 
 fn head(kind: u8, stream: u64, n: u64, len: usize) -> [u8; HEAD] {
     let len = u32::try_from(len).expect("frame payload under 4 GiB");
-    let head = [
-        &[kind][..],
-        &stream.to_le_bytes(),
-        &n.to_le_bytes(),
-        &len.to_le_bytes(),
-    ]
-    .concat();
+    let head = [&[kind][..], &stream.to_le_bytes(), &n.to_le_bytes(), &len.to_le_bytes()].concat();
     head.try_into().unwrap()
 }
 
@@ -167,6 +131,54 @@ pub enum Msg {
     Release(u64),
     Rpc(Rpc),
     Reply(Reply),
+    /// A publish part, node to coordinator; its failure records are the body.
+    Part(Part),
+    /// Coordinator to node: the stream's parts up to `seq` are committed, and `ids` refills the
+    /// gen's file-id block (empty for none).
+    Ack {
+        seq: u64,
+        ids: Range<u64>,
+    },
+}
+
+/// One part of the publish stream `(generation, table)`, identified by `seq` alone.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Part {
+    pub generation: GenId,
+    pub table: TableId,
+    pub seq: u64,
+    pub cells: Vec<CellFile>,
+    /// Retracted rows, resolved by the node: `(fragment, offsets)`.
+    pub voids: Vec<(FileId, Vec<u32>)>,
+    /// Files read live that the last notice had not shown committed.
+    pub deps: Vec<FileId>,
+    pub round: Round,
+    /// Failure records: `_id`, `column`, `error_type`, `message`, `traceback`.
+    #[serde(skip, default = "empty")]
+    pub errors: RecordBatch,
+}
+
+/// A written cell run `c<id>`: `column` under `op_key` on `fragment`; `value_type` is the Arrow
+/// type's text form and `tail` the bytes of its key-map run.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct CellFile {
+    pub id: FileId,
+    pub fragment: FileId,
+    pub column: String,
+    pub op_key: Key,
+    pub value_type: String,
+    pub rows: u64,
+    pub failed: u64,
+    pub size: u64,
+    pub tail: Range<u64>,
+}
+
+/// When a part wants its round.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Round {
+    Interval,
+    /// The node's upload window is full, or its job ended.
+    Now,
 }
 
 /// A worker call, for any language.
@@ -255,7 +267,10 @@ fn empty() -> RecordBatch {
 impl Msg {
     fn batch_mut(&mut self) -> Option<&mut RecordBatch> {
         match self {
-            Msg::Call(Call { args: b, .. }) | Msg::Batch(b) | Msg::Rows { batch: b, .. } => Some(b),
+            Msg::Call(Call { args: b, .. })
+            | Msg::Batch(b)
+            | Msg::Rows { batch: b, .. }
+            | Msg::Part(Part { errors: b, .. }) => Some(b),
             _ => None,
         }
     }
@@ -265,8 +280,10 @@ impl Msg {
         let mut out = (meta.len() as u32).to_le_bytes().to_vec();
         out.extend(meta);
         out.resize(out.len().next_multiple_of(ALIGN), 0);
-        let (Msg::Call(Call { args: batch, .. }) | Msg::Batch(batch) | Msg::Rows { batch, .. }) =
-            self
+        let (Msg::Call(Call { args: batch, .. })
+        | Msg::Batch(batch)
+        | Msg::Rows { batch, .. }
+        | Msg::Part(Part { errors: batch, .. })) = self
         else {
             return Ok(out);
         };
@@ -286,9 +303,7 @@ impl Msg {
             return Ok(msg);
         };
         let mut body = buf.slice((4 + len).next_multiple_of(ALIGN).min(buf.len()));
-        *slot = StreamDecoder::new()
-            .decode(&mut body)?
-            .ok_or_else(|| corrupt(&"no batch"))?;
+        *slot = StreamDecoder::new().decode(&mut body)?.ok_or_else(|| corrupt(&"no batch"))?;
         Ok(msg)
     }
 }
@@ -304,10 +319,7 @@ impl<'a> Reader<'a> {
         Reader { b, what }
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let (head, rest) = self
-            .b
-            .split_at_checked(n)
-            .ok_or_else(|| self.corrupt("short"))?;
+        let (head, rest) = self.b.split_at_checked(n).ok_or_else(|| self.corrupt("short"))?;
         self.b = rest;
         Ok(head)
     }

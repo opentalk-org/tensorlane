@@ -15,11 +15,7 @@ pub struct Backoff {
 impl Default for Backoff {
     fn default() -> Backoff {
         let s = Duration::from_secs;
-        Backoff {
-            first: Duration::from_millis(100),
-            cap: s(10),
-            deadline: s(120),
-        }
+        Backoff { first: Duration::from_millis(100), cap: s(10), deadline: s(120) }
     }
 }
 
@@ -27,10 +23,7 @@ impl Backoff {
     /// The wait before retry `n` (from 0), given the time since the first attempt started
     /// (attempts included); `None` once the deadline is reached.
     pub fn wait(&self, n: u32, elapsed: Duration) -> Option<Duration> {
-        let left = self
-            .deadline
-            .checked_sub(elapsed)
-            .filter(|left| !left.is_zero())?;
+        let left = self.deadline.checked_sub(elapsed).filter(|left| !left.is_zero())?;
         let wait = self.first.saturating_mul(1 << n.min(31)).min(self.cap);
         Some(wait.min(left))
     }
@@ -62,9 +55,7 @@ impl Config {
         };
         let get = |name: &str, default: u64, units: &[(&str, u64)]| match var(name) {
             None => Ok(default),
-            Some(v) => {
-                number(&v, units).ok_or_else(|| Error::Invalid(format!("{name}: bad value {v:?}")))
-            }
+            Some(v) => number(&v, units).ok_or_else(|| Error::Invalid(format!("{name}: bad value {v:?}"))),
         };
         let time = [("", 1), ("s", 1), ("m", 60), ("h", 3600), ("d", 86_400)];
         let (k, m, g, t) = (1 << 10, 1 << 20, 1 << 30, 1 << 40);
@@ -81,11 +72,7 @@ impl Config {
             ("TB", t),
         ];
         Ok(Config {
-            commit_interval: Duration::from_millis(get(
-                "FG_COMMIT_INTERVAL_MS",
-                interval,
-                &[("", 1)],
-            )?),
+            commit_interval: Duration::from_millis(get("FG_COMMIT_INTERVAL_MS", interval, &[("", 1)])?),
             retention: Duration::from_secs(get("FG_RETENTION", 7 * 86_400, &time)?),
             disk_cache: get("FG_DISK_CACHE", 10 << 30, &size)?,
         })

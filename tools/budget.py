@@ -86,6 +86,8 @@ def main() -> int:
     test_used: dict[str, int] = {}
     for p in sorted(files):
         n, rel = lines(p), p.relative_to(ROOT).as_posix()
+        if p.suffix == ".rs" and "rustfmt::skip" in p.read_text():
+            errors.append(f"{rel}: #[rustfmt::skip] is not allowed (rustfmt.toml sets the one style)")
         if n > cfg["file_max"]:
             errors.append(f"{rel}: {n} lines > {cfg['file_max']} per file")
         if is_test(p):

@@ -37,12 +37,8 @@ pub fn closure<D: Ord>(streams: &[&[Part<D>]], committed: impl Fn(&D) -> bool) -
         let taken = || streams.iter().zip(&take).flat_map(|(s, &n)| &s[..n]);
         let provided: BTreeSet<&D> = taken().flat_map(|p| &p.provides).collect();
         let met = |d: &D| committed(d) || provided.contains(d);
-        let cut = |(s, &n): (&&[Part<D>], &usize)| {
-            s[..n]
-                .iter()
-                .position(|p| !p.deps.iter().all(met))
-                .unwrap_or(n)
-        };
+        let cut =
+            |(s, &n): (&&[Part<D>], &usize)| s[..n].iter().position(|p| !p.deps.iter().all(met)).unwrap_or(n);
         let next: Vec<usize> = streams.iter().zip(&take).map(cut).collect();
         if next == take {
             return take;
@@ -73,7 +69,11 @@ pub enum Verdict {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Fail {
     /// One job wrote the id in two parts.
-    Duplicate { id: Key, first: Pos, second: Pos },
+    Duplicate {
+        id: Key,
+        first: Pos,
+        second: Pos,
+    },
     Type {
         column: String,
         first: (DataType, Pos),
@@ -82,10 +82,7 @@ pub enum Fail {
 }
 
 pub fn join(sides: &[Side]) -> Vec<Verdict> {
-    let ids = sides
-        .iter()
-        .map(|s| s.ids.iter().map(|(k, p)| (k, p)))
-        .collect();
+    let ids = sides.iter().map(|s| s.ids.iter().map(|(k, p)| (k, p))).collect();
     let mut out = vec![];
     let mut prev: Option<(&Key, usize, &Pos)> = None;
     for (id, s, pos) in kway(ids) {
@@ -96,11 +93,7 @@ pub fn join(sides: &[Side]) -> Vec<Verdict> {
             }
             Some((k, side, first)) if k == id && sides[side].job == sides[s].job => {
                 let (first, second) = (first.clone(), pos.clone());
-                out.push(Verdict::Fail(Fail::Duplicate {
-                    id: *id,
-                    first,
-                    second,
-                }));
+                out.push(Verdict::Fail(Fail::Duplicate { id: *id, first, second }));
             }
             Some((k, _, old)) if k == id => out.push(Verdict::Upsert { old: old.clone() }),
             _ => {}
@@ -125,21 +118,12 @@ pub fn dedupe(ids: &mut Vec<(Key, Pos)>) {
 /// with its schema and its first row's position.
 pub fn types(parts: &[(&Schema, Pos)]) -> Option<Fail> {
     let mut seen: BTreeMap<&str, (&DataType, &Pos)> = BTreeMap::new();
-    let fields = parts
-        .iter()
-        .flat_map(|(s, pos)| s.fields().iter().map(move |f| (f, pos)));
+    let fields = parts.iter().flat_map(|(s, pos)| s.fields().iter().map(move |f| (f, pos)));
     for (f, pos) in fields.filter(|(f, _)| *f.data_type() != DataType::Null) {
         let (t, first) = *seen.entry(f.name()).or_insert((f.data_type(), pos));
         if t != f.data_type() {
-            let (first, second) = (
-                (t.clone(), first.clone()),
-                (f.data_type().clone(), pos.clone()),
-            );
-            return Some(Fail::Type {
-                column: f.name().clone(),
-                first,
-                second,
-            });
+            let (first, second) = ((t.clone(), first.clone()), (f.data_type().clone(), pos.clone()));
+            return Some(Fail::Type { column: f.name().clone(), first, second });
         }
     }
     None
@@ -205,11 +189,7 @@ pub fn per_row(
 pub fn entries(run: &CellRun, file: FileId) -> Vec<(Key, Loc)> {
     let cells = run.offsets.iter().zip(&run.keys).enumerate();
     let ok = cells.filter(|(_, (o, _))| run.failed.binary_search(o).is_err());
-    let loc = |row: usize| Loc {
-        file,
-        row: row as u32,
-        n: 1,
-    };
+    let loc = |row: usize| Loc { file, row: row as u32, n: 1 };
     let mut out: Vec<(Key, Loc)> = ok.map(|(row, (_, k))| (*k, loc(row))).collect();
     out.sort_by_key(|e| e.0);
     out.dedup_by_key(|e| e.0);

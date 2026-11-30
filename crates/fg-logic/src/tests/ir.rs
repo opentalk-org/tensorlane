@@ -1,13 +1,11 @@
 use super::*;
 use serde_json::Value;
 
-#[rustfmt::skip]
 fn op(name: &str) -> OpSpec {
     OpSpec { name: name.into(), op_key: Key([name.len() as u8; 16]), lang: "py".into(), entry: name.into() }
 }
 
 /// `t.c` is a column, `m<t` a writer, `=v` a value, any other word a view.
-#[rustfmt::skip]
 fn name(s: &str) -> Name {
     match (s.split_once('.'), s.split_once('<'), s.strip_prefix('=')) {
         (Some((t, c)), ..) => Name::Column { table: t.into(), column: c.into() },
@@ -36,14 +34,13 @@ fn selection_expands_unstored_and_stops_at_stored() {
     defs.column("t", "d", &op("double"), &["x"]);
     defs.column("t", "e", &op("plus"), &["d"]);
     defs.column("t", "f", &op("f"), &["u"]);
-    #[rustfmt::skip]
     let u = Node::Column { op: op("u"), args: vec![Arg::Column("x".into())], store: Store::Unstored };
     defs.nodes.insert(name("t.u"), u);
     defs.value("v", &op("total"), &["t"]);
     defs.write("m", "t");
     defs.view("w", "SELECT _id, x FROM t");
-    #[rustfmt::skip]
-    let cases = [ // targets, run, read
+    let cases = [
+        // targets, run, read
         ("t.d", "t.d", ""),
         ("t.e", "t.e", "t.d"),
         ("t.f", "t.f t.u", ""), // the unstored prerequisite runs inside its consumer
@@ -83,17 +80,12 @@ fn ir_is_canonical() {
 fn golden(kind: &str) -> Vec<(Value, Value)> {
     let lines = include_str!("testdata/keys.jsonl").lines();
     let lines = lines.map(|l| serde_json::from_str::<Value>(l).unwrap());
-    lines
-        .filter_map(|l| Some((l.get(kind)?.clone(), l)))
-        .collect()
+    lines.filter_map(|l| Some((l.get(kind)?.clone(), l))).collect()
 }
 
 fn hex(v: &Value) -> Vec<u8> {
     let s = v.as_str().unwrap();
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-        .collect()
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
 }
 
 fn key(v: &Value) -> Key {
@@ -110,10 +102,7 @@ fn keys_match_golden_vectors_shared_with_python() {
     }
     for (i, line) in &cells {
         let args = Vec::from_iter(i["args"].as_array().unwrap().iter().map(key));
-        assert_eq!(
-            cell_key(&key(&i["op_key"]), &hex(&i["constants"]), &args),
-            key(&line["key"])
-        );
+        assert_eq!(cell_key(&key(&i["op_key"]), &hex(&i["constants"]), &args), key(&line["key"]));
     }
     assert_ne!(op(&ops[0].0), op(&ops[1].0), "the lock enters the key");
 }
@@ -123,11 +112,7 @@ fn seed_derivation_matches_golden_vectors() {
     let seeds = golden("seed");
     assert_eq!(seeds.len(), 5);
     for (i, line) in &seeds {
-        assert_eq!(
-            seed(&key(&i["key"])),
-            line["seed_value"].as_u64().unwrap(),
-            "{line}"
-        );
+        assert_eq!(seed(&key(&i["key"])), line["seed_value"].as_u64().unwrap(), "{line}");
     }
     // A row call is seeded by its cell key; a chain by its call key, then each closed link's key;
     // every `count=N` rank by its group's one seed. All are `seed` of a different key.

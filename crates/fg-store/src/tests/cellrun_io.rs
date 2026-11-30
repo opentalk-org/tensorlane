@@ -13,7 +13,6 @@ fn ints(v: impl IntoIterator<Item = i64>) -> ArrayRef {
     Arc::new(Int64Array::from_iter_values(v))
 }
 
-#[rustfmt::skip]
 #[test]
 fn writer_flushes_per_fragment_per_round_or_32mib() -> Result<()> {
     let mut w = CellWriter::new("y", key(0));
@@ -36,12 +35,13 @@ fn writer_flushes_per_fragment_per_round_or_32mib() -> Result<()> {
 /// A table whose fragment 16 holds three rows; `.0` keeps the store root alive.
 struct Env(#[allow(dead_code)] TempStore, Store, Catalog, TableId);
 
-#[rustfmt::skip]
 impl Env {
     async fn new() -> Result<Env> {
         let s = TempStore::default();
-        let (store, catalog) = (Store::new(Arc::new(s.faults.clone()), &s.url)?, Catalog::open(
-            s.dir.path().join("c.sqlite").to_str().unwrap()).await?);
+        let (store, catalog) = (
+            Store::new(Arc::new(s.faults.clone()), &s.url)?,
+            Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await?,
+        );
         let t = catalog.create_table("t").await?;
         let ids: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
         let pos: ArrayRef = Arc::new(Pos::to_arrow(&[Pos(vec![0]), Pos(vec![1]), Pos(vec![2])]));
@@ -57,9 +57,15 @@ impl Env {
 
     /// Writes and commits run `id` of cells under `op` at `offsets`, `failed` failing.
     async fn cells(&self, id: u64, op: u32, offsets: &[u32], failed: &[u32]) -> Result<FileRef> {
-        let run = CellRun { fragment: FileId(16), column: "y".into(), op_key: key(op),
-            offsets: offsets.to_vec(), keys: offsets.iter().map(|o| key(100 + o)).collect(),
-            failed: failed.to_vec(), values: ints(offsets.iter().map(|&o| o as i64 * 10)) };
+        let run = CellRun {
+            fragment: FileId(16),
+            column: "y".into(),
+            op_key: key(op),
+            offsets: offsets.to_vec(),
+            keys: offsets.iter().map(|o| key(100 + o)).collect(),
+            failed: failed.to_vec(),
+            values: ints(offsets.iter().map(|&o| o as i64 * 10)),
+        };
         let f = write(&self.1, self.3, FileId(id), &run).await?;
         self.commit(f.clone()).await?;
         Ok(f)
@@ -71,7 +77,6 @@ impl Env {
     }
 }
 
-#[rustfmt::skip]
 #[tokio::test]
 async fn failed_rows_set_the_bitmap_not_values() -> Result<()> {
     let e = Env::new().await?;
@@ -93,10 +98,7 @@ async fn failed_rows_set_the_bitmap_not_values() -> Result<()> {
 async fn coverage_rules() -> Result<()> {
     let e = Env::new().await?;
     e.cells(20, 1, &[0, 1], &[]).await?;
-    assert!(
-        e.covered().await.is_empty(),
-        "a row without a cell keeps it open"
-    );
+    assert!(e.covered().await.is_empty(), "a row without a cell keeps it open");
     e.cells(21, 1, &[0, 1, 2], &[2]).await?;
     assert!(e.covered().await.is_empty(), "a failed row keeps it open");
     e.cells(22, 1, &[0, 1, 2], &[]).await?;

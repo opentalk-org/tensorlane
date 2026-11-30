@@ -29,10 +29,7 @@ pub struct Run {
 
 impl From<&FileRef> for Run {
     fn from(f: &FileRef) -> Run {
-        Run {
-            path: f.path.clone(),
-            tail: f.tail.clone(),
-        }
+        Run { path: f.path.clone(), tail: f.tail.clone() }
     }
 }
 
@@ -41,56 +38,32 @@ fn name(path: &Path, start: u64) -> String {
 }
 
 /// Keeps the footer of a run just written, so probing it needs no footer read.
-pub(crate) fn remember<P: Payload>(
-    store: &Store,
-    path: &Path,
-    start: u64,
-    run: &[u8],
-) -> Result<()> {
+pub(crate) fn remember<P: Payload>(store: &Store, path: &Path, start: u64, run: &[u8]) -> Result<()> {
     let footer = Arc::new(Footer::decode::<P>(run)?);
-    store
-        .footers
-        .lock()
-        .unwrap()
-        .insert(name(path, start), footer);
+    store.footers.lock().unwrap().insert(name(path, start), footer);
     Ok(())
 }
 
 /// The footer of `run`: from memory, else from the run's end.
 async fn footer<P: Payload>(store: &Store, run: &Run) -> Result<Arc<Footer>> {
-    if let Some(footer) = store
-        .footers
-        .lock()
-        .unwrap()
-        .get(&name(&run.path, run.tail.start))
-    {
+    if let Some(footer) = store.footers.lock().unwrap().get(&name(&run.path, run.tail.start)) {
         return Ok(footer.clone());
     }
     let mut want = (PAGE as u64).min(run.tail.end - run.tail.start);
     let footer = loop {
-        let end = store
-            .get(&run.path, run.tail.end - want..run.tail.end)
-            .await?;
+        let end = store.get(&run.path, run.tail.end - want..run.tail.end).await?;
         let len = Footer::len(&end)? as u64;
         if len <= want {
             break Arc::new(Footer::decode::<P>(&end)?);
         }
         want = len.max(TRAILER as u64);
     };
-    store
-        .footers
-        .lock()
-        .unwrap()
-        .insert(name(&run.path, run.tail.start), footer.clone());
+    store.footers.lock().unwrap().insert(name(&run.path, run.tail.start), footer.clone());
     Ok(footer)
 }
 
 /// Looks each of `keys` up in `runs`, newest first: the newest run holding a key wins.
-pub async fn lookup<P: Payload>(
-    store: &Store,
-    runs: &[Run],
-    keys: &[Key],
-) -> Result<Vec<Option<P>>> {
+pub async fn lookup<P: Payload>(store: &Store, runs: &[Run], keys: &[Key]) -> Result<Vec<Option<P>>> {
     let footers = try_join_all(runs.iter().map(|r| footer::<P>(store, r))).await?;
     let footers: Vec<Footer> = footers.iter().map(|f| f.as_ref().clone()).collect();
     let mut need: Vec<(usize, Range<u64>)> = vec![];
@@ -105,13 +78,10 @@ pub async fn lookup<P: Payload>(
     need.dedup();
     let fetch = need.iter().map(|(r, range)| async move {
         let at = runs[*r].tail.start;
-        let bytes = store
-            .get(&runs[*r].path, at + range.start..at + range.end)
-            .await?;
+        let bytes = store.get(&runs[*r].path, at + range.start..at + range.end).await?;
         Ok::<_, Error>(((*r, range.clone()), bytes))
     });
-    let bytes: HashMap<(usize, Range<u64>), Bytes> =
-        try_join_all(fetch).await?.into_iter().collect();
+    let bytes: HashMap<(usize, Range<u64>), Bytes> = try_join_all(fetch).await?.into_iter().collect();
     keys.iter()
         .map(|k| fg_logic::commit::probe::<P>(&footers, k, |r, range| bytes[&(r, range)].to_vec()))
         .collect()
@@ -119,12 +89,7 @@ pub async fn lookup<P: Payload>(
 
 /// Cell-cache probe: where each cell key's value is stored.
 pub async fn probe(store: &Store, runs: &[&FileRef], keys: &[Key]) -> Result<Vec<Option<Loc>>> {
-    lookup::<Loc>(
-        store,
-        &runs.iter().map(|f| Run::from(*f)).collect::<Vec<_>>(),
-        keys,
-    )
-    .await
+    lookup::<Loc>(store, &runs.iter().map(|f| Run::from(*f)).collect::<Vec<_>>(), keys).await
 }
 
 /// The committed cache runs of cells under `op_keys`, newest first.
@@ -133,12 +98,7 @@ pub async fn cache_runs(store: &Store, catalog: &Catalog, op_keys: &[Key]) -> Re
         path: file_path(store, f.table_id, &format!("c{}", f.id.0)),
         tail: f.tail_start..f.tail_end,
     };
-    Ok(catalog
-        .cell_runs(op_keys)
-        .await?
-        .into_iter()
-        .map(run)
-        .collect())
+    Ok(catalog.cell_runs(op_keys).await?.into_iter().map(run).collect())
 }
 
 /// Groups of `FAN_IN` runs to merge, by index into `sizes` (oldest first). A run's tier is the
@@ -146,10 +106,7 @@ pub async fn cache_runs(store: &Store, catalog: &Catalog, op_keys: &[Key]) -> Re
 pub fn tiers(sizes: &[u64]) -> Vec<Vec<usize>> {
     let tier = |s: u64| (s / PAGE as u64).max(1).ilog(4);
     let mut by_tier: std::collections::BTreeMap<u32, Vec<usize>> = Default::default();
-    sizes
-        .iter()
-        .enumerate()
-        .for_each(|(i, s)| by_tier.entry(tier(*s)).or_default().push(i));
+    sizes.iter().enumerate().for_each(|(i, s)| by_tier.entry(tier(*s)).or_default().push(i));
     let full = by_tier.into_values().flat_map(|runs| {
         let (groups, _) = runs.as_chunks::<FAN_IN>();
         groups.iter().map(|g| g.to_vec()).collect::<Vec<_>>()
@@ -185,27 +142,13 @@ pub async fn merge<P: Payload>(store: &Store, runs: &[Run], path: Path) -> Resul
     let footers = try_join_all(runs.iter().map(|r| footer::<P>(store, r))).await?;
     let mut cursors: Vec<Cursor<P>> = footers
         .iter()
-        .map(|f| Cursor {
-            footer: f.clone(),
-            next: 0,
-            page: vec![].into_iter(),
-            head: None,
-        })
+        .map(|f| Cursor { footer: f.clone(), next: 0, page: vec![].into_iter(), head: None })
         .collect();
-    try_join_all(
-        cursors
-            .iter_mut()
-            .zip(runs)
-            .map(|(c, r)| c.advance(store, r)),
-    )
-    .await?;
+    try_join_all(cursors.iter_mut().zip(runs).map(|(c, r)| c.advance(store, r))).await?;
     let mut encoder = Encoder::new::<P>(footers.iter().map(|f| f.count).sum());
     let mut sink = store.sink(path.clone());
-    while let Some((_, (key, payload))) = cursors
-        .iter()
-        .enumerate()
-        .filter_map(|(r, c)| Some((r, c.head?)))
-        .min_by_key(|(r, (k, _))| (*k, *r))
+    while let Some((_, (key, payload))) =
+        cursors.iter().enumerate().filter_map(|(r, c)| Some((r, c.head?))).min_by_key(|(r, (k, _))| (*k, *r))
     {
         sink.write(&encoder.push(key, payload)?).await?;
         for (c, run) in cursors.iter_mut().zip(runs) {

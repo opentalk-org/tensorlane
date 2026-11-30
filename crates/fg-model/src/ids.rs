@@ -86,10 +86,7 @@ macro_rules! text_id {
         impl FromStr for $t {
             type Err = Error;
             fn from_str(s: &str) -> Result<$t> {
-                s.strip_prefix($prefix)
-                    .and_then(number)
-                    .map($t)
-                    .ok_or_else(|| bad(s))
+                s.strip_prefix($prefix).and_then(number).map($t).ok_or_else(|| bad(s))
             }
         }
         impl From<$t> for String {
@@ -133,9 +130,7 @@ impl FromStr for FileName {
 
 pub const WIDTH: usize = 16;
 
-#[derive(
-    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, Serialize, Deserialize,
-)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, Serialize, Deserialize)]
 #[serde(into = "String", try_from = "String")]
 pub struct Key(pub [u8; WIDTH]);
 
@@ -163,11 +158,7 @@ impl Domain {
 fn framing(domain: Domain, parts: &[&[u8]]) -> Vec<u8> {
     let mut out = vec![];
     for part in [domain.tag()].iter().chain(parts) {
-        out.extend(
-            u32::try_from(part.len())
-                .expect("part under 4 GiB")
-                .to_le_bytes(),
-        );
+        out.extend(u32::try_from(part.len()).expect("part under 4 GiB").to_le_bytes());
         out.extend(*part);
     }
     out
@@ -175,9 +166,7 @@ fn framing(domain: Domain, parts: &[&[u8]]) -> Vec<u8> {
 
 impl Key {
     pub fn derive(domain: Domain, parts: &[&[u8]]) -> Key {
-        Key(blake3::hash(&framing(domain, parts)).as_bytes()[..WIDTH]
-            .try_into()
-            .unwrap())
+        Key(blake3::hash(&framing(domain, parts)).as_bytes()[..WIDTH].try_into().unwrap())
     }
 }
 
@@ -252,10 +241,7 @@ impl PosRange {
     }
     /// `P++[n..)`.
     pub fn tail(p: Pos, n: i64) -> PosRange {
-        PosRange {
-            lo: p.child(n),
-            hi: p.successor(),
-        }
+        PosRange { lo: p.child(n), hi: p.successor() }
     }
     /// `[block, >k]`: `prefix ++ [i]` for every `i > k`, and the positions below them.
     pub fn after(prefix: Pos, k: i64) -> PosRange {
@@ -270,14 +256,8 @@ impl PosRange {
             Some(hi) if hi < at => hi.clone(),
             _ => at.clone(),
         };
-        let below = PosRange {
-            lo: self.lo.clone(),
-            hi: Some(below_hi),
-        };
-        let above = PosRange {
-            lo: self.lo.max(at.clone()),
-            hi: self.hi,
-        };
+        let below = PosRange { lo: self.lo.clone(), hi: Some(below_hi) };
+        let above = PosRange { lo: self.lo.max(at.clone()), hi: self.hi };
         (below, above)
     }
 }
@@ -301,9 +281,7 @@ impl Pos {
         }
         let values = list.values().as_primitive::<Int64Type>().values();
         let offsets = list.value_offsets().windows(2);
-        Ok(offsets
-            .map(|w| Pos(values[w[0] as usize..w[1] as usize].to_vec()))
-            .collect())
+        Ok(offsets.map(|w| Pos(values[w[0] as usize..w[1] as usize].to_vec())).collect())
     }
 
     /// Sort keys of a `_pos` column whose byte order is `Pos` order; memory only.

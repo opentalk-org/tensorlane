@@ -4,7 +4,6 @@ use crate::ir::OpSpec;
 /// A change to the base plan.
 type Change = fn(&mut GraphSpec, &mut Facts);
 
-#[rustfmt::skip]
 fn op(name: &str, k: u8) -> OpSpec {
     OpSpec { name: name.into(), op_key: Key([k; 16]), lang: "python".into(), entry: name.into() }
 }
@@ -15,10 +14,9 @@ fn t(c: &str) -> (String, String) {
 
 /// Adds an argument to column `t.c`.
 fn arg(g: &mut GraphSpec, c: &str, arg: Arg) {
-    let Some(Node::Column { args, .. }) = g.nodes.get_mut(&Name::Column {
-        table: "t".into(),
-        column: c.into(),
-    }) else {
+    let Some(Node::Column { args, .. }) =
+        g.nodes.get_mut(&Name::Column { table: "t".into(), column: c.into() })
+    else {
         panic!()
     };
     args.push(arg);
@@ -26,25 +24,42 @@ fn arg(g: &mut GraphSpec, c: &str, arg: Arg) {
 
 #[test]
 fn core_refusal_rules() {
-    #[rustfmt::skip]
     let cases: [(Change, &str); 9] = [
         (|_, _| {}, ""),
-        (|_, f| _ = f.columns.insert(t("d"), Recorded::Computed(Key([9; 16]))), "t.d was stored by other code than op double"),
+        (
+            |_, f| _ = f.columns.insert(t("d"), Recorded::Computed(Key([9; 16]))),
+            "t.d was stored by other code than op double",
+        ),
         (|_, f| _ = f.columns.remove(&t("d")), "t.d has no recorded code or stored output"),
         (|g, _| g.column("t", "z", &op("z", 3), &["nope"]), "t.z reads t.nope, which is neither"),
-        (|g, _| _ = g.targets.insert(Target::Table("s".into())), "table s is listed, but nothing listed reads it"),
-        (|g, _| { g.targets.insert(Target::Table("s".into())); g.write("m", "s") }, ""),
+        (
+            |g, _| _ = g.targets.insert(Target::Table("s".into())),
+            "table s is listed, but nothing listed reads it",
+        ),
+        (
+            |g, _| {
+                g.targets.insert(Target::Table("s".into()));
+                g.write("m", "s")
+            },
+            "",
+        ),
         (|g, _| g.column("t", "y", &op("double", 7), &["x"]), "two different ops are named \"double\""),
-        (|g, _| {
-            g.targets.insert(Target::Table("t".into())); // t is live, m's writer from t is not listed
-            g.nodes.insert(Name::Writer { table: "m".into(), source: "t".into() }, Node::Writer);
-            g.value("v", &op("total", 4), &["t", "m"]);
-        }, "v reads live table t directly and through m, which is not listed"),
-        (|g, _| {
-            g.value("v", &op("total", 4), &["t"]);
-            g.column("t", "y", &op("y", 5), &[]);
-            arg(g, "y", Arg::Value("v".into()));
-        }, "t.y waits on value v, which reads its own table t"),
+        (
+            |g, _| {
+                g.targets.insert(Target::Table("t".into())); // t is live, m's writer from t is not listed
+                g.nodes.insert(Name::Writer { table: "m".into(), source: "t".into() }, Node::Writer);
+                g.value("v", &op("total", 4), &["t", "m"]);
+            },
+            "v reads live table t directly and through m, which is not listed",
+        ),
+        (
+            |g, _| {
+                g.value("v", &op("total", 4), &["t"]);
+                g.column("t", "y", &op("y", 5), &[]);
+                arg(g, "y", Arg::Value("v".into()));
+            },
+            "t.y waits on value v, which reads its own table t",
+        ),
     ];
     for (i, (change, want)) in cases.iter().enumerate() {
         // `t.d = double(x)` is stored and recorded; `t.e = plus(d)` is listed.
@@ -52,27 +67,16 @@ fn core_refusal_rules() {
         g.column("t", "d", &op("double", 1), &["x"]);
         g.column("t", "e", &op("plus", 2), &["d"]);
         g.targets.pop_first();
-        facts.columns = [
-            (t("x"), Recorded::Input),
-            (t("d"), Recorded::Computed(Key([1; 16]))),
-        ]
-        .into();
+        facts.columns = [(t("x"), Recorded::Input), (t("d"), Recorded::Computed(Key([1; 16])))].into();
         change(&mut g, &mut facts);
-        let got = check(&g, &g.select(), &facts)
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
-        assert!(
-            got.starts_with(want) && got.is_empty() == want.is_empty(),
-            "case {i}: {got:?}"
-        );
+        let got = check(&g, &g.select(), &facts).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(got.starts_with(want) && got.is_empty() == want.is_empty(), "case {i}: {got:?}");
     }
 }
 
 #[test]
 fn plan_error_texts_are_golden() {
     let s = |x: &str| x.to_owned();
-    #[rustfmt::skip]
     let all = [
         PlanError::NameClash { name: s("clash") },
         PlanError::ChangedUpstream { column: s("t.d"), op: s("double") },

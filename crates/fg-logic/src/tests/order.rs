@@ -14,7 +14,6 @@ fn pos(v: &[i64]) -> Pos {
 fn pos_rules_by_writer_kind() {
     let input = [pos(&[0]), pos(&[1, 0]), pos(&[1, 1]), pos(&[3])];
     let by = |q: &Pos| Yields::new(bucket(Some(q), 2)).take(2);
-    #[rustfmt::skip]
     let kinds: [Rule; 6] = [
         ("1→N", &|q| Yields::new(q.clone()).take(3)),
         ("arm", &|q| (0..3).map(|k| q.child(k)).collect()),
@@ -26,21 +25,12 @@ fn pos_rules_by_writer_kind() {
     for (kind, f) in kinds {
         let out: Vec<Pos> = input.iter().flat_map(f).collect();
         let increasing = out.windows(2).all(|w| w[0] < w[1]);
-        assert!(
-            increasing,
-            "{kind}: collides or inverts input order: {out:?}"
-        );
+        assert!(increasing, "{kind}: collides or inverts input order: {out:?}");
     }
-    assert!(
-        copy(0, &input[3]) < copy(1, &input[0]),
-        "ranks never interleave"
-    );
+    assert!(copy(0, &input[3]) < copy(1, &input[0]), "ranks never interleave");
     let before = Yields::new(bucket(None, 2)).take(1);
     assert_eq!(before, [pos(&[NEG_INF, 2, 0])]);
-    assert!(
-        before[0] < by(&input[0])[0],
-        "yields before the first read sort first"
-    );
+    assert!(before[0] < by(&input[0])[0], "yields before the first read sort first");
 }
 
 #[test]
@@ -61,11 +51,7 @@ fn positions_ignore_read_timing_and_batches() {
         out.sort();
         out
     };
-    assert_eq!(
-        calls([0, 1, 2]),
-        calls([2, 0, 1]),
-        "arrival order never enters"
-    );
+    assert_eq!(calls([0, 1, 2]), calls([2, 0, 1]), "arrival order never enters");
 }
 
 #[test]
@@ -74,10 +60,7 @@ fn writer_voids_are_rank_prefixes() {
     assert_eq!(void, PosRange::children(pos(&[1])));
     for q in [pos(&[0]), pos(&[4, 2]), pos(&[i64::MAX]), pos(&[NEG_INF])] {
         assert!(void.contains(&copy(1, &q)), "{q:?}");
-        assert!(
-            !void.contains(&copy(0, &q)) && !void.contains(&copy(2, &q)),
-            "{q:?}"
-        );
+        assert!(!void.contains(&copy(0, &q)) && !void.contains(&copy(2, &q)), "{q:?}");
     }
 }
 
@@ -94,8 +77,9 @@ impl Spill<u32> for Mem {
         self.0 += 1;
         rows
     }
-    #[rustfmt::skip]
-    fn load(&mut self, run: Self::Run) -> Self::Run { run }
+    fn load(&mut self, run: Self::Run) -> Self::Run {
+        run
+    }
 }
 
 fn drain(m: &mut Merge<u32, Mem>, out: &mut Vec<Pos>) {
@@ -181,7 +165,6 @@ fn overlay_newest_run_per_offset() {
         run(a, &[6], &[]),
     ];
     let runs: Vec<&CellRun> = runs.iter().collect();
-    #[rustfmt::skip]
     let want = [(0, 0, 0), (1, 2, 0), (2, 3, 0), (3, 4, 0), (5, 3, 1), (6, 7, 0)];
     assert_eq!(overlay(&runs, &[a, kept]), want);
     assert_eq!(overlay(&runs, &[]), []);

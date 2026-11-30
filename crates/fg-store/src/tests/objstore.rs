@@ -5,7 +5,6 @@ fn store(s: &TempStore) -> Store {
     Store::new(Arc::new(s.faults.clone()), &s.url).unwrap()
 }
 
-#[rustfmt::skip]
 #[tokio::test]
 async fn put_or_multipart_by_size() {
     let mib = 1 << 20;
@@ -24,7 +23,6 @@ async fn put_or_multipart_by_size() {
     }
 }
 
-#[rustfmt::skip]
 #[tokio::test]
 async fn transient_errors_retry_on_the_backoff_schedule() {
     let s = TempStore::default();
@@ -47,7 +45,6 @@ async fn transient_errors_retry_on_the_backoff_schedule() {
     assert_eq!(&retry(&backoff, get).await.unwrap()[..], b"abc");
 }
 
-#[rustfmt::skip]
 #[test]
 fn lru_plain_files_within_budget() {
     let dir = tempfile::tempdir().unwrap();
@@ -84,8 +81,6 @@ async fn sink_streams_parts_past_the_window() {
         sink.finish().await.unwrap()
     };
     let deadline = std::time::Duration::from_secs(60);
-    let len = tokio::time::timeout(deadline, write)
-        .await
-        .expect("no deadlock");
+    let len = tokio::time::timeout(deadline, write).await.expect("no deadlock");
     assert_eq!(len, WINDOW_FLOOR + 4 * PART as u64);
 }

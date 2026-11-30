@@ -68,3 +68,9 @@ CREATE TABLE IF NOT EXISTS coverage (
     sample TEXT,
     PRIMARY KEY (table_id, fragment, column_name)
 );
+
+CREATE TABLE IF NOT EXISTS counters (
+    name TEXT NOT NULL,
+    next INTEGER NOT NULL,
+    PRIMARY KEY (name)
+);

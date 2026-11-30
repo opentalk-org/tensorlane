@@ -72,10 +72,7 @@ impl ScalarUDFImpl for MapConcat {
             offsets.push(picks.len() as i32);
         }
         let column = |f: fn(&MapArray) -> &ArrayRef| -> DfResult<ArrayRef> {
-            Ok(interleave(
-                &maps.iter().map(|m| f(m).as_ref()).collect::<Vec<_>>(),
-                &picks,
-            )?)
+            Ok(interleave(&maps.iter().map(|m| f(m).as_ref()).collect::<Vec<_>>(), &picks)?)
         };
         let DataType::Map(field, sorted) = a.return_field.data_type().clone() else {
             unreachable!("map_concat returns a map")
@@ -83,11 +80,8 @@ impl ScalarUDFImpl for MapConcat {
         let DataType::Struct(fields) = field.data_type().clone() else {
             unreachable!("map entries are structs")
         };
-        let entries = StructArray::try_new(
-            fields,
-            vec![column(MapArray::keys)?, column(MapArray::values)?],
-            None,
-        )?;
+        let entries =
+            StructArray::try_new(fields, vec![column(MapArray::keys)?, column(MapArray::values)?], None)?;
         let offsets = arrow_buffer::OffsetBuffer::new(offsets.into());
         let map = MapArray::try_new(field, offsets, entries, Some(nulls.into()), sorted)?;
         Ok(ColumnarValue::Array(Arc::new(map)))
@@ -145,23 +139,15 @@ impl ScalarUDFImpl for JsonGet {
 struct JsonArrows;
 
 impl ExprPlanner for JsonArrows {
-    fn plan_binary_op(
-        &self,
-        e: RawBinaryExpr,
-        schema: &DFSchema,
-    ) -> DfResult<PlannerResult<RawBinaryExpr>> {
-        let text = matches!(
-            e.left.get_type(schema)?,
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-        );
+    fn plan_binary_op(&self, e: RawBinaryExpr, schema: &DFSchema) -> DfResult<PlannerResult<RawBinaryExpr>> {
+        let text =
+            matches!(e.left.get_type(schema)?, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
         let udf = match (&e.op, text) {
             (BinaryOperator::Arrow, true) => JsonGet::Json,
             (BinaryOperator::LongArrow, true) => JsonGet::Text,
             _ => return Ok(PlannerResult::Original(e)),
         };
-        Ok(PlannerResult::Planned(
-            ScalarUDF::from(udf).call(vec![e.left, e.right]),
-        ))
+        Ok(PlannerResult::Planned(ScalarUDF::from(udf).call(vec![e.left, e.right])))
     }
 }
 
@@ -178,29 +164,17 @@ impl AnalyzerRule for InListOfSubquery {
 
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> DfResult<LogicalPlan> {
         let rewrite = |e: Expr| -> DfResult<Transformed<Expr>> {
-            let Expr::InSubquery(InSubquery {
-                expr,
-                subquery,
-                negated,
-            }) = e
-            else {
+            let Expr::InSubquery(InSubquery { expr, subquery, negated }) = e else {
                 return Ok(Transformed::no(e));
             };
             if !subquery.outer_ref_columns.is_empty() {
-                return Ok(Transformed::no(Expr::InSubquery(InSubquery {
-                    expr,
-                    subquery,
-                    negated,
-                })));
+                return Ok(Transformed::no(Expr::InSubquery(InSubquery { expr, subquery, negated })));
             }
             let values = Expr::Column(Column::from(subquery.subquery.schema().qualified_field(0)));
             let list = LogicalPlanBuilder::from(subquery.subquery.as_ref().clone())
                 .aggregate(Vec::<Expr>::new(), vec![array_agg(values)])?
                 .build()?;
-            let list = Expr::ScalarSubquery(Subquery {
-                subquery: Arc::new(list),
-                ..subquery
-            });
+            let list = Expr::ScalarSubquery(Subquery { subquery: Arc::new(list), ..subquery });
             let has = array_has(list, *expr);
             Ok(Transformed::yes(if negated { !has } else { has }))
         };
@@ -208,11 +182,9 @@ impl AnalyzerRule for InListOfSubquery {
             LogicalPlan::Projection(_) => {
                 let same_name = |e: Expr| {
                     let name = e.schema_name().to_string();
-                    e.transform_up(rewrite)?
-                        .map_data(|new| new.alias_if_changed(name))
+                    e.transform_up(rewrite)?.map_data(|new| new.alias_if_changed(name))
                 };
-                node.map_expressions(same_name)?
-                    .map_data(|p| p.recompute_schema())
+                node.map_expressions(same_name)?.map_data(|p| p.recompute_schema())
             }
             node => Ok(Transformed::no(node)),
         };

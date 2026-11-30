@@ -8,7 +8,6 @@ use lance::deps::datafusion::arrow::compute::concat_batches;
 
 struct Env(TempStore, Store, Catalog, TableId);
 
-#[rustfmt::skip]
 impl Env {
     async fn new() -> Env {
         let s = TempStore::default();
@@ -44,8 +43,7 @@ fn p_(v: &[i64]) -> Pos {
 async fn scan_in_pos_order_across_fragments() -> Result<()> {
     let e = Env::new().await;
     // Children of rows of both fragments interleave across them.
-    e.put(40, &["a0", "b0", "c"], &[&[1, 0], &[2, 0], &[3]])
-        .await?;
+    e.put(40, &["a0", "b0", "c"], &[&[1, 0], &[2, 0], &[3]]).await?;
     e.put(17, &["a1", "b1"], &[&[1, 1], &[2, 1]]).await?;
     let batches: Vec<RecordBatch> = scan(&e.1, &e.2, e.3).await?.try_collect().await?;
     let all = concat_batches(&batches[0].schema(), &batches)?;
@@ -57,8 +55,7 @@ async fn scan_in_pos_order_across_fragments() -> Result<()> {
 #[tokio::test]
 async fn version_diff_deletes_carry_address_and_position() -> Result<()> {
     let e = Env::new().await;
-    e.put(16, &["a", "b", "c"], &[&[1, 0], &[1, 1], &[1, 2]])
-        .await?;
+    e.put(16, &["a", "b", "c"], &[&[1, 0], &[1, 1], &[1, 2]]).await?;
     let from = e.2.head(e.3).await?.unwrap();
     let at = |offset| RowAddr::new(FileId(16), offset);
     e.commit(vec![], vec![at(2), at(0)]).await?;
@@ -70,14 +67,15 @@ async fn version_diff_deletes_carry_address_and_position() -> Result<()> {
     Ok(())
 }
 
-#[rustfmt::skip]
 #[tokio::test]
 async fn a_failed_round_can_be_retried() -> Result<()> {
     let e = Env::new().await;
     e.put(16, &["a"], &[&[1]]).await?;
     let u = e.2.create_table("u").await?;
-    let round = [Change { table: e.3, files: vec![e.write(e.3, 17, &["b"], &[&[2]]).await?], deletes: vec![] },
-        Change { table: u, files: vec![e.write(u, 16, &["c"], &[&[1]]).await?], deletes: vec![] }];
+    let round = [
+        Change { table: e.3, files: vec![e.write(e.3, 17, &["b"], &[&[2]]).await?], deletes: vec![] },
+        Change { table: u, files: vec![e.write(u, 16, &["c"], &[&[1]]).await?], deletes: vec![] },
+    ];
     // t's manifest and u's first (empty) one land; u's second does not.
     let second = format!("{}/_versions/{}.manifest", e.1.table_path(u), u64::MAX - 2);
     e.0.faults.inject(fg_testkit::Op::Put, &second, fg_testkit::Action::Deny);

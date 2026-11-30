@@ -66,8 +66,7 @@ fn data_type(name: &str) -> DataType {
         "ts" => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
         "list" => DataType::List(utf8()),
         "columns" => {
-            let names =
-                ["name", "type", "op", "doc"].map(|n| field(n, DataType::Utf8, n != "name"));
+            let names = ["name", "type", "op", "doc"].map(|n| field(n, DataType::Utf8, n != "name"));
             DataType::List(Arc::new(Field::new_list_field(
                 DataType::Struct(Fields::from(names.to_vec())),
                 true,
@@ -75,17 +74,8 @@ fn data_type(name: &str) -> DataType {
         }
         "inputs" => {
             let parts = ["node", "table", "version", "value"];
-            let parts = parts.map(|n| {
-                field(
-                    n,
-                    if n == "version" {
-                        DataType::UInt64
-                    } else {
-                        DataType::Utf8
-                    },
-                    true,
-                )
-            });
+            let parts =
+                parts.map(|n| field(n, if n == "version" { DataType::UInt64 } else { DataType::Utf8 }, true));
             DataType::List(Arc::new(Field::new_list_field(
                 DataType::Struct(Fields::from(parts.to_vec())),
                 true,
@@ -120,10 +110,7 @@ pub async fn rows(catalog: &Catalog, name: &str) -> Result<Option<RecordBatch>> 
         return Ok(None);
     };
     let schema = Arc::new(schema(columns));
-    let rows = sqlx::query(*sql)
-        .fetch_all(catalog.pool())
-        .await
-        .ctx("system table")?;
+    let rows = sqlx::query(*sql).fetch_all(catalog.pool()).await.ctx("system table")?;
     let mut objects = vec![];
     for row in &rows {
         let mut object = Map::new();
@@ -131,13 +118,12 @@ pub async fn rows(catalog: &Catalog, name: &str) -> Result<Option<RecordBatch>> 
             let raw = row.try_get_raw(c.ordinal()).ctx("system table")?;
             let value = match raw.type_info().name() {
                 _ if raw.is_null() => Value::Null,
-                "INTEGER" | "BOOLEAN" => match (
-                    row.try_get::<i64, _>(c.ordinal()).ctx("system table")?,
-                    field.data_type(),
-                ) {
-                    (n, DataType::Boolean) => Value::Bool(n != 0),
-                    (n, _) => Value::from(n),
-                },
+                "INTEGER" | "BOOLEAN" => {
+                    match (row.try_get::<i64, _>(c.ordinal()).ctx("system table")?, field.data_type()) {
+                        (n, DataType::Boolean) => Value::Bool(n != 0),
+                        (n, _) => Value::from(n),
+                    }
+                }
                 "REAL" => Value::from(row.try_get::<f64, _>(c.ordinal()).ctx("system table")?),
                 _ => {
                     let text: String = row.try_get(c.ordinal()).ctx("system table")?;
@@ -155,9 +141,7 @@ pub async fn rows(catalog: &Catalog, name: &str) -> Result<Option<RecordBatch>> 
     }
     let mut decoder = arrow_json::ReaderBuilder::new(schema.clone()).build_decoder()?;
     decoder.serialize(&objects)?;
-    let batch = decoder
-        .flush()?
-        .unwrap_or_else(|| RecordBatch::new_empty(schema));
+    let batch = decoder.flush()?.unwrap_or_else(|| RecordBatch::new_empty(schema));
     Ok(Some(batch))
 }
 
@@ -184,10 +168,7 @@ impl SchemaProvider for Fg {
         let Some(batch) = rows(&self.catalog, name).await.map_err(external)? else {
             return Ok(None);
         };
-        Ok(Some(Arc::new(MemTable::try_new(
-            batch.schema(),
-            vec![vec![batch]],
-        )?)))
+        Ok(Some(Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]])?)))
     }
 
     fn table_exist(&self, name: &str) -> bool {

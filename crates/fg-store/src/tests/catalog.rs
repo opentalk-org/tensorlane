@@ -1,7 +1,6 @@
 use super::*;
 use fg_model::record::JobState;
 
-#[rustfmt::skip]
 #[tokio::test]
 async fn sqlite_records_round_trip_and_heads_are_atomic() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
@@ -15,18 +14,50 @@ async fn sqlite_records_round_trip_and_heads_are_atomic() -> Result<()> {
     let recipes = c.recipes(a).await?.into_iter();
     let recipes: Vec<_> = recipes.map(|r| (r.column_name, r.op_key)).collect();
     assert_eq!(recipes, [("y".into(), k2)]);
-    let job = Job { id: JobId(3), name: None, status: JobState::Running, submitted: Time(1),
-        started: None, finished: None, git_commit: None, git_dirty_hash: None, bundle: None,
-        client_host: None, pinned: false };
+    let job = Job {
+        id: JobId(3),
+        name: None,
+        status: JobState::Running,
+        submitted: Time(1),
+        started: None,
+        finished: None,
+        git_commit: None,
+        git_dirty_hash: None,
+        bundle: None,
+        client_host: None,
+        pinned: false,
+    };
     c.put_job(&job).await?;
     assert_eq!(c.job(JobId(3)).await?, Some(job));
-    let file = File { table_id: a, id: FileId(17), fragment: FileId(16), version: 2, rows: 3,
-        column_name: Some("y".into()), op_key: Some(k2), value_type: Some("Int64".into()),
-        tail_start: 10, tail_end: 20 };
-    let cov = Coverage { table_id: a, fragment: FileId(16), column_name: "y".into(), op_key: k2,
-        files_read: "f16".into(), sample: None };
+    let file = File {
+        table_id: a,
+        id: FileId(17),
+        fragment: FileId(16),
+        version: 2,
+        rows: 3,
+        column_name: Some("y".into()),
+        op_key: Some(k2),
+        value_type: Some("Int64".into()),
+        tail_start: 10,
+        tail_end: 20,
+    };
+    let cov = Coverage {
+        table_id: a,
+        fragment: FileId(16),
+        column_name: "y".into(),
+        op_key: k2,
+        files_read: "f16".into(),
+        sample: None,
+    };
     let advance = |table, from, to| Advance {
-        table, from, to, rows: 1, job: Some(JobId(3)), files: vec![], coverage: vec![] };
+        table,
+        from,
+        to,
+        rows: 1,
+        job: Some(JobId(3)),
+        files: vec![],
+        coverage: vec![],
+    };
     let mut first = advance(a, None, 2);
     (first.files, first.coverage) = (vec![file.clone()], vec![cov.clone()]);
     c.commit(&[first, advance(b, None, 1)]).await?;

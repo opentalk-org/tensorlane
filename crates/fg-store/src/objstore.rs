@@ -37,10 +37,7 @@ pub fn window(configured: u64) -> u64 {
 pub fn pieces(len: usize) -> Vec<Range<usize>> {
     match len <= SINGLE_PUT {
         true => std::iter::once(0..len).collect(),
-        false => (0..len)
-            .step_by(PART)
-            .map(|s| s..(s + PART).min(len))
-            .collect(),
+        false => (0..len).step_by(PART).map(|s| s..(s + PART).min(len)).collect(),
     }
 }
 
@@ -53,10 +50,7 @@ fn store_error(e: object_store::Error) -> Error {
 }
 
 /// Runs `f` until it succeeds, fails for good, or the schedule's deadline passes.
-pub async fn retry<T, F: Future<Output = Result<T>>>(
-    b: &Backoff,
-    mut f: impl FnMut() -> F,
-) -> Result<T> {
+pub async fn retry<T, F: Future<Output = Result<T>>>(b: &Backoff, mut f: impl FnMut() -> F) -> Result<T> {
     let start = tokio::time::Instant::now();
     let mut n = 0;
     loop {
@@ -87,17 +81,8 @@ impl Store {
     /// `inner` is rooted at `url`, the store's location.
     pub fn new(inner: Arc<dyn ObjectStore>, url: &str) -> Result<Store> {
         let url = Url::parse(url).map_err(|e| Error::Invalid(format!("store url {url:?}: {e}")))?;
-        let lance = lance::io::ObjectStore::new(
-            inner.clone(),
-            url.clone(),
-            None,
-            None,
-            false,
-            true,
-            64,
-            3,
-            None,
-        );
+        let lance =
+            lance::io::ObjectStore::new(inner.clone(), url.clone(), None, None, false, true, 64, 3, None);
         Ok(Store {
             inner,
             url,
@@ -129,39 +114,25 @@ impl Store {
         url.set_path(&self.table_path(t));
         let handler = Arc::new(ConditionalPutCommitHandler);
         #[allow(deprecated)]
-        let builder = DatasetBuilder::from_uri(url.as_str()).with_object_store(
-            self.inner.clone(),
-            url,
-            handler,
-        );
-        let builder = builder
-            .with_session(self.session.clone())
-            .with_version(version);
+        let builder =
+            DatasetBuilder::from_uri(url.as_str()).with_object_store(self.inner.clone(), url, handler);
+        let builder = builder.with_session(self.session.clone()).with_version(version);
         builder.load().await.ctx("open table")
     }
 
     pub async fn put(&self, path: &Path, bytes: Bytes) -> Result<()> {
         let held = (bytes.len() as u64).min(WINDOW_FLOOR) as u32;
-        let _permit = self
-            .window
-            .acquire_many(held)
-            .await
-            .expect("window never closes");
+        let _permit = self.window.acquire_many(held).await.expect("window never closes");
         let b = Backoff::default();
         match &pieces(bytes.len())[..] {
             [_] => retry(&b, || async {
-                self.inner
-                    .put(path, PutPayload::from(bytes.clone()))
-                    .await
-                    .map_err(store_error)
+                self.inner.put(path, PutPayload::from(bytes.clone())).await.map_err(store_error)
             })
             .await
             .map(drop),
             parts => {
                 let mut upload = self.inner.put_multipart(path).await.map_err(store_error)?;
-                let sent = parts
-                    .iter()
-                    .map(|r| upload.put_part(PutPayload::from(bytes.slice(r.clone()))));
+                let sent = parts.iter().map(|r| upload.put_part(PutPayload::from(bytes.slice(r.clone()))));
                 let sent = try_join_all(sent).await.map_err(store_error);
                 match sent {
                     Ok(_) => upload.complete().await.map(drop).map_err(store_error),
@@ -177,14 +148,7 @@ impl Store {
     /// A streaming upload to `path`: one PUT if it ends within 32 MiB, else 16 MiB parts sent as
     /// they fill.
     pub fn sink(&self, path: Path) -> Sink {
-        Sink {
-            store: self.clone(),
-            path,
-            buf: vec![],
-            upload: None,
-            parts: vec![],
-            len: 0,
-        }
+        Sink { store: self.clone(), path, buf: vec![], upload: None, parts: vec![], len: 0 }
     }
 
     /// The bytes `r` of `path`; a cached range costs no request. Callers fetch in parallel.
@@ -231,43 +195,29 @@ impl Sink {
         }
         let upload = match &mut self.upload {
             Some(u) => u,
-            None => self.upload.insert(
-                self.store
-                    .inner
-                    .put_multipart(&self.path)
-                    .await
-                    .map_err(store_error)?,
-            ),
+            None => {
+                self.upload.insert(self.store.inner.put_multipart(&self.path).await.map_err(store_error)?)
+            }
         };
         while self.buf.len() > PART {
             let rest = self.buf.split_off(PART);
-            let window = self
-                .store
-                .window
-                .clone()
-                .acquire_many_owned(PART as u32)
-                .await;
+            let window = self.store.window.clone().acquire_many_owned(PART as u32).await;
             let part = upload.put_part(PutPayload::from(std::mem::replace(&mut self.buf, rest)));
-            self.parts
-                .push(tokio::spawn(async move { (part.await, drop(window)).0 }));
+            self.parts.push(tokio::spawn(async move { (part.await, drop(window)).0 }));
         }
         Ok(())
     }
 
     pub async fn finish(mut self) -> Result<u64> {
         let Some(mut upload) = self.upload.take() else {
-            self.store
-                .put(&self.path, Bytes::from(std::mem::take(&mut self.buf)))
-                .await?;
+            self.store.put(&self.path, Bytes::from(std::mem::take(&mut self.buf))).await?;
             return Ok(self.len);
         };
         let last = upload.put_part(PutPayload::from(std::mem::take(&mut self.buf)));
         self.parts.push(tokio::spawn(last));
         let sent = try_join_all(std::mem::take(&mut self.parts)).await;
-        let sent = sent
-            .expect("upload parts do not panic")
-            .into_iter()
-            .collect::<object_store::Result<Vec<_>>>();
+        let sent =
+            sent.expect("upload parts do not panic").into_iter().collect::<object_store::Result<Vec<_>>>();
         match sent {
             Ok(_) => upload.complete().await.map_err(store_error)?,
             Err(e) => {
@@ -308,15 +258,8 @@ impl DiskCache {
             files.push((meta.modified().ctx("disk cache")?, name, meta.len()));
         }
         files.sort();
-        let index = files
-            .into_iter()
-            .zip(0..)
-            .map(|((_, name, len), n)| (name, (n, len)));
-        let cache = DiskCache {
-            dir: dir.to_owned(),
-            budget,
-            index: Arc::new(Mutex::new(index.collect())),
-        };
+        let index = files.into_iter().zip(0..).map(|((_, name, len), n)| (name, (n, len)));
+        let cache = DiskCache { dir: dir.to_owned(), budget, index: Arc::new(Mutex::new(index.collect())) };
         cache.evict(0);
         Ok(cache)
     }
@@ -340,10 +283,7 @@ impl DiskCache {
         let bytes = std::fs::read(&path).ok()?;
         self.touch(&name);
         let now = std::time::SystemTime::now();
-        let _ = std::fs::File::options()
-            .write(true)
-            .open(&path)
-            .and_then(|f| f.set_modified(now));
+        let _ = std::fs::File::options().write(true).open(&path).and_then(|f| f.set_modified(now));
         Some(Bytes::from(bytes))
     }
 

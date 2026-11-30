@@ -4,7 +4,6 @@ use arrow_schema::DataType;
 use lance::deps::datafusion::arrow::compute::cast;
 use std::sync::Arc;
 
-#[rustfmt::skip]
 #[tokio::test]
 async fn extra_functions() {
     let s = fg_testkit::TempStore::default();
@@ -27,9 +26,13 @@ async fn extra_functions() {
     for (q, want) in cases {
         let batches = query(&store, &catalog, &q).await.unwrap_or_else(|e| panic!("{q}: {e}"));
         let first = |b: &arrow_array::RecordBatch| cast(b.column(0), &DataType::Utf8).unwrap();
-        let got: Vec<String> = batches.iter().map(first).flat_map(|c| {
-            c.as_string::<i32>().iter().map(|v| v.unwrap_or("NULL").to_owned()).collect::<Vec<_>>()
-        }).collect();
+        let got: Vec<String> = batches
+            .iter()
+            .map(first)
+            .flat_map(|c| {
+                c.as_string::<i32>().iter().map(|v| v.unwrap_or("NULL").to_owned()).collect::<Vec<_>>()
+            })
+            .collect();
         assert_eq!(got.join(","), want, "{q}");
     }
 }

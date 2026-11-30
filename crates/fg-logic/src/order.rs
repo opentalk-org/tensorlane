@@ -40,9 +40,7 @@ pub fn copy(rank: i64, source: &Pos) -> Pos {
 /// The prefix of a `by=` bucket's yields: the input position of the last row read (`[−∞]` before
 /// the first read), then the bucket.
 pub fn bucket(last_read: Option<&Pos>, bucket: i64) -> Pos {
-    last_read
-        .map_or(Pos(vec![NEG_INF]), Pos::clone)
-        .child(bucket)
+    last_read.map_or(Pos(vec![NEG_INF]), Pos::clone).child(bucket)
 }
 
 /// What dropping or redefining the writer of `rank` voids: the prefix `[rank]`.
@@ -57,9 +55,7 @@ pub fn kway<K: Ord, T, I: Iterator<Item = (K, T)>>(
     let mut heads: Vec<Option<T>> = sources.iter().map(|_| None).collect();
     let mut heap = BinaryHeap::new();
     let mut advance = move |s: usize, heads: &mut Vec<Option<T>>, heap: &mut BinaryHeap<_>| {
-        let next = sources[s]
-            .next()
-            .map(|(k, t)| (heads[s] = Some(t), heap.push(Reverse((k, s)))));
+        let next = sources[s].next().map(|(k, t)| (heads[s] = Some(t), heap.push(Reverse((k, s)))));
         next.is_some()
     };
     (0..heads.len()).for_each(|s| _ = advance(s, &mut heads, &mut heap));
@@ -105,11 +101,7 @@ impl<T, R> Input<T, R> {
     }
     fn in_memory(&self) -> usize {
         let rows = |s: &Seg<T, R>| {
-            if let Seg::Mem(rows) = s {
-                rows.len()
-            } else {
-                0
-            }
+            if let Seg::Mem(rows) = s { rows.len() } else { 0 }
         };
         self.segs.iter().map(rows).sum()
     }
@@ -127,16 +119,8 @@ pub struct Merge<T, S: Spill<T>> {
 impl<T, S: Spill<T>> Merge<T, S> {
     /// `budget` is the number of rows held in memory before spilling.
     pub fn new(producers: usize, budget: usize, spill: S) -> Self {
-        let input = || Input {
-            segs: VecDeque::new(),
-            frontier: Frontier::Any,
-        };
-        Merge {
-            inputs: (0..producers).map(|_| input()).collect(),
-            held: 0,
-            budget,
-            spill,
-        }
+        let input = || Input { segs: VecDeque::new(), frontier: Frontier::Any };
+        Merge { inputs: (0..producers).map(|_| input()).collect(), held: 0, budget, spill }
     }
 
     pub fn push(&mut self, producer: usize, pos: Pos, item: T) {
@@ -144,9 +128,7 @@ impl<T, S: Spill<T>> Merge<T, S> {
         input.frontier = Frontier::Above(pos.clone());
         match input.segs.back_mut() {
             Some(Seg::Mem(rows)) => rows.push_back((pos, item)),
-            _ => input
-                .segs
-                .push_back(Seg::Mem(VecDeque::from([(pos, item)]))),
+            _ => input.segs.push_back(Seg::Mem(VecDeque::from([(pos, item)]))),
         }
         self.held += 1;
         while self.held > self.budget {
@@ -156,18 +138,10 @@ impl<T, S: Spill<T>> Merge<T, S> {
 
     /// Spills the newest in-memory rows of the producer holding the most.
     fn spill_one(&mut self) {
-        let input = self
-            .inputs
-            .iter_mut()
-            .max_by_key(|i| i.in_memory())
-            .unwrap();
+        let input = self.inputs.iter_mut().max_by_key(|i| i.in_memory()).unwrap();
         let mut segs = input.segs.iter_mut().rev();
-        let seg = segs
-            .find(|s| matches!(s, Seg::Mem(r) if !r.is_empty()))
-            .expect("held rows");
-        let Seg::Mem(rows) = mem::replace(seg, Seg::Mem(VecDeque::new())) else {
-            unreachable!()
-        };
+        let seg = segs.find(|s| matches!(s, Seg::Mem(r) if !r.is_empty())).expect("held rows");
+        let Seg::Mem(rows) = mem::replace(seg, Seg::Mem(VecDeque::new())) else { unreachable!() };
         self.held -= rows.len();
         *seg = Seg::Spilled(rows[0].0.clone(), self.spill.spill(rows.into()));
     }
@@ -197,16 +171,12 @@ impl<T, S: Spill<T>> Merge<T, S> {
         }
         let segs = &mut self.inputs[i].segs;
         if let Some(Seg::Spilled(..)) = segs.front() {
-            let Some(Seg::Spilled(_, run)) = segs.pop_front() else {
-                unreachable!()
-            };
+            let Some(Seg::Spilled(_, run)) = segs.pop_front() else { unreachable!() };
             let rows: VecDeque<_> = self.spill.load(run).into();
             self.held += rows.len();
             segs.push_front(Seg::Mem(rows));
         }
-        let Some(Seg::Mem(rows)) = segs.front_mut() else {
-            unreachable!()
-        };
+        let Some(Seg::Mem(rows)) = segs.front_mut() else { unreachable!() };
         let row = rows.pop_front();
         if rows.is_empty() {
             segs.pop_front();
@@ -229,13 +199,8 @@ impl<T, S: Spill<T>> Merge<T, S> {
 /// The newest entry per offset among `runs` (oldest first) whose op key is in `keys`, as
 /// `(offset, run, entry)` by offset. A failed entry wins like any other.
 pub fn overlay(runs: &[&CellRun], keys: &[Key]) -> Vec<(u32, usize, usize)> {
-    let newest_first = runs
-        .iter()
-        .enumerate()
-        .rev()
-        .filter(|(_, r)| keys.contains(&r.op_key));
-    let entries =
-        newest_first.map(|(i, r)| r.offsets.iter().enumerate().map(move |(e, &o)| (o, (i, e))));
+    let newest_first = runs.iter().enumerate().rev().filter(|(_, r)| keys.contains(&r.op_key));
+    let entries = newest_first.map(|(i, r)| r.offsets.iter().enumerate().map(move |(e, &o)| (o, (i, e))));
     let mut out: Vec<(u32, usize, usize)> = vec![];
     for (o, _, (i, e)) in kway(entries.collect()) {
         if out.last().is_none_or(|last| last.0 != o) {

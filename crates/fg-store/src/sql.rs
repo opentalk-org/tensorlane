@@ -48,11 +48,9 @@ fn keyword(t: &Token, k: Keyword) -> bool {
 
 /// Rewrites version clauses and binds `params`.
 pub fn rewrite(sql: &str, params: &Params) -> Result<String> {
-    let tokens = Tokenizer::new(&GenericDialect {}, sql)
-        .tokenize()
-        .map_err(|e| Error::Invalid(e.to_string()))?;
-    let solid =
-        |from: usize| (from..tokens.len()).find(|&j| !matches!(tokens[j], Token::Whitespace(_)));
+    let tokens =
+        Tokenizer::new(&GenericDialect {}, sql).tokenize().map_err(|e| Error::Invalid(e.to_string()))?;
+    let solid = |from: usize| (from..tokens.len()).find(|&j| !matches!(tokens[j], Token::Whitespace(_)));
     let mut next = 0;
     let mut param = |name: &str| -> Result<Token> {
         let value = match (params, name.parse::<usize>()) {
@@ -61,28 +59,14 @@ pub fn rewrite(sql: &str, params: &Params) -> Result<String> {
             (Params::Named(m), Err(_)) => m.get(name),
             _ => None,
         };
-        value
-            .map(literal)
-            .ok_or_else(|| Error::Invalid(format!("no value for parameter {name}")))
+        value.map(literal).ok_or_else(|| Error::Invalid(format!("no value for parameter {name}")))
     };
     let (mut out, mut i): (Vec<Token>, usize) = (vec![], 0);
     while i < tokens.len() {
-        let clause = [
-            Keyword::FOR,
-            Keyword::VERSION,
-            Keyword::AS,
-            Keyword::OF,
-            Keyword::NoKeyword,
-        ];
-        let at: Vec<usize> = clause
-            .iter()
-            .scan(Some(i), |j, _| (*j).map(|at| (*j = solid(at + 1), at).1))
-            .collect();
-        let is_clause = at.len() == 5
-            && clause[..4]
-                .iter()
-                .zip(&at)
-                .all(|(k, &j)| keyword(&tokens[j], *k));
+        let clause = [Keyword::FOR, Keyword::VERSION, Keyword::AS, Keyword::OF, Keyword::NoKeyword];
+        let at: Vec<usize> =
+            clause.iter().scan(Some(i), |j, _| (*j).map(|at| (*j = solid(at + 1), at).1)).collect();
+        let is_clause = at.len() == 5 && clause[..4].iter().zip(&at).all(|(k, &j)| keyword(&tokens[j], *k));
         match &tokens[i] {
             _ if is_clause => {
                 let version = match &tokens[at[4]] {
@@ -110,9 +94,7 @@ pub fn rewrite(sql: &str, params: &Params) -> Result<String> {
                 if !matches!(out.last(), Some(Token::Colon))
                     && matches!(tokens.get(i + 1), Some(Token::Word(_))) =>
             {
-                let Some(Token::Word(w)) = tokens.get(i + 1) else {
-                    unreachable!()
-                };
+                let Some(Token::Word(w)) = tokens.get(i + 1) else { unreachable!() };
                 out.push(param(&w.value)?);
                 i += 1;
             }
@@ -137,9 +119,7 @@ struct Tables {
 
 impl Tables {
     async fn open(&self, name: &str) -> Result<Option<OverlayTable>> {
-        let (name, version) = name
-            .split_once('@')
-            .map_or((name, None), |(n, v)| (n, Some(v)));
+        let (name, version) = name.split_once('@').map_or((name, None), |(n, v)| (n, Some(v)));
         let Some(t) = self.catalog.table_id(name).await? else {
             return Ok(None);
         };
@@ -147,9 +127,7 @@ impl Tables {
             None => None,
             Some(v) => Some(self.version(t, v).await?),
         };
-        OverlayTable::open(&self.store, &self.catalog, t, version)
-            .await
-            .map(Some)
+        OverlayTable::open(&self.store, &self.catalog, t, version).await.map(Some)
     }
 
     async fn version(&self, t: TableId, v: &str) -> Result<u64> {
@@ -159,9 +137,7 @@ impl Tables {
             (_, Ok(job)) => versions.iter().rfind(|r| r.job == Some(job)),
             _ => None,
         };
-        found
-            .map(|r| r.version)
-            .ok_or_else(|| Error::NotFound(format!("version {v}")))
+        found.map(|r| r.version).ok_or_else(|| Error::NotFound(format!("version {v}")))
     }
 }
 
@@ -172,46 +148,25 @@ impl SchemaProvider for Tables {
     }
 
     async fn table(&self, name: &str) -> DfResult<Option<Arc<dyn TableProvider>>> {
-        let table = self
-            .open(name)
-            .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let table = self.open(name).await.map_err(|e| DataFusionError::External(Box::new(e)))?;
         Ok(table.map(|t| Arc::new(t) as Arc<dyn TableProvider>))
     }
 
     fn table_exist(&self, name: &str) -> bool {
-        self.names
-            .iter()
-            .any(|n| n == name.split('@').next().unwrap_or(name))
+        self.names.iter().any(|n| n == name.split('@').next().unwrap_or(name))
     }
 }
 
 /// A session over the store: user tables, `fg.*` and the extra functions.
 pub async fn context(store: &Store, catalog: &Catalog) -> Result<SessionContext> {
     // Strings stay `Utf8`, as stored and as clients read them.
-    let config =
-        SessionConfig::new().set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false);
+    let config = SessionConfig::new().set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false);
     let mut ctx = SessionContext::new_with_config(config);
-    let names = catalog
-        .tables()
-        .await?
-        .into_iter()
-        .map(|t| t.name)
-        .collect();
-    let tables = Tables {
-        store: store.clone(),
-        catalog: catalog.clone(),
-        names,
-    };
-    let default = ctx
-        .catalog("datafusion")
-        .expect("the default catalog exists");
-    default
-        .register_schema("public", Arc::new(tables))
-        .ctx("sql")?;
-    default
-        .register_schema("fg", Arc::new(system::Fg::new(catalog.clone())))
-        .ctx("sql")?;
+    let names = catalog.tables().await?.into_iter().map(|t| t.name).collect();
+    let tables = Tables { store: store.clone(), catalog: catalog.clone(), names };
+    let default = ctx.catalog("datafusion").expect("the default catalog exists");
+    default.register_schema("public", Arc::new(tables)).ctx("sql")?;
+    default.register_schema("fg", Arc::new(system::Fg::new(catalog.clone()))).ctx("sql")?;
     functions::register(&mut ctx)?;
     Ok(ctx)
 }
@@ -228,13 +183,9 @@ pub async fn query_with(
     params: &Params,
 ) -> Result<Vec<RecordBatch>> {
     let ctx = context(store, catalog).await?;
-    let only_queries = SQLOptions::new()
-        .with_allow_ddl(false)
-        .with_allow_dml(false)
-        .with_allow_statements(false);
-    let df = ctx
-        .sql_with_options(&rewrite(q, params)?, only_queries)
-        .await;
+    let only_queries =
+        SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
+    let df = ctx.sql_with_options(&rewrite(q, params)?, only_queries).await;
     let df = df.map_err(|e| Error::Invalid(e.to_string()))?;
     df.collect().await.ctx("sql")
 }

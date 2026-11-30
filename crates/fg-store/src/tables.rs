@@ -79,11 +79,7 @@ struct Upload {
 }
 
 impl tokio::io::AsyncWrite for Upload {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        _: &mut Context,
-        b: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
+    fn poll_write(mut self: Pin<&mut Self>, _: &mut Context, b: &[u8]) -> Poll<std::io::Result<usize>> {
         self.pending.extend_from_slice(b);
         Poll::Ready(Ok(b.len()))
     }
@@ -99,9 +95,7 @@ impl tokio::io::AsyncWrite for Upload {
 impl lance_io::traits::Writer for Upload {
     async fn tell(&mut self) -> lance::Result<usize> {
         let sink = self.sink.as_mut().expect("tell before shutdown");
-        sink.write(&std::mem::take(&mut self.pending))
-            .await
-            .map_err(|e| lance::Error::io(e.to_string()))?;
+        sink.write(&std::mem::take(&mut self.pending)).await.map_err(|e| lance::Error::io(e.to_string()))?;
         Ok(sink.len() as usize)
     }
     async fn shutdown(&mut self) -> lance::Result<WriteResult> {
@@ -120,18 +114,13 @@ pub(crate) async fn write_lance(
     tail: &[u8],
 ) -> Result<(Range<u64>, u64)> {
     let schema = lance::datatypes::Schema::try_from(batch.schema().as_ref()).ctx("schema")?;
-    let upload = Upload {
-        sink: Some(store.sink(path)),
-        pending: vec![],
-    };
+    let upload = Upload { sink: Some(store.sink(path)), pending: vec![] };
     let options = Default::default();
-    let mut w = lance_file::versions::create_writer(VERSION, Box::new(upload), schema, options)
-        .ctx("write")?;
+    let mut w =
+        lance_file::versions::create_writer(VERSION, Box::new(upload), schema, options).ctx("write")?;
     w.write_batch(batch).await.ctx("write")?;
     let start = w.tell().await.ctx("write")?;
-    w.add_global_buffer(Bytes::copy_from_slice(tail))
-        .await
-        .ctx("write")?;
+    w.add_global_buffer(Bytes::copy_from_slice(tail)).await.ctx("write")?;
     let size = w.finish().await.ctx("write")?.size_bytes;
     Ok((start..start + tail.len() as u64, size))
 }
@@ -140,11 +129,7 @@ pub(crate) async fn write_lance(
 pub fn id_keys(ids: &dyn Array) -> Result<Vec<Key>> {
     let text = cast(ids, &DataType::Utf8)?;
     let key = |v: Option<&str>| v.map(|v| Key::derive(Domain::Id, &[v.as_bytes()]));
-    let keys = text
-        .as_string::<i32>()
-        .iter()
-        .map(key)
-        .collect::<Option<Vec<_>>>();
+    let keys = text.as_string::<i32>().iter().map(key).collect::<Option<Vec<_>>>();
     keys.ok_or_else(|| Error::Invalid("_id is null".into()))
 }
 
@@ -154,10 +139,8 @@ fn normalize(batch: &RecordBatch) -> Result<RecordBatch> {
     let Ok(i) = schema.index_of("_pos") else {
         return Ok(batch.clone());
     };
-    let list = batch
-        .column(i)
-        .as_list_opt::<i32>()
-        .ok_or_else(|| Error::Invalid("_pos is not a list".into()))?;
+    let list =
+        batch.column(i).as_list_opt::<i32>().ok_or_else(|| Error::Invalid("_pos is not a list".into()))?;
     let item = Arc::new(Field::new_list_field(DataType::Int64, false));
     let (_, offsets, values, nulls) = list.clone().into_parts();
     let list: ArrayRef = Arc::new(ListArray::try_new(item, offsets, values, nulls)?);
@@ -165,10 +148,7 @@ fn normalize(batch: &RecordBatch) -> Result<RecordBatch> {
     fields[i] = Field::new("_pos", pos_type(), false);
     let mut columns = batch.columns().to_vec();
     columns[i] = list;
-    Ok(RecordBatch::try_new(
-        Arc::new(Schema::new(fields)),
-        columns,
-    )?)
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
 
 /// Writes rows `(_id, _pos, ...)`, in `_pos` order, as fragment `id` of `t`, with its `_id` run.
@@ -185,9 +165,7 @@ pub fn write_fragment(
             return Err(Error::Invalid("fragment id 0 is Lance's to assign".into()));
         }
         let rows = normalize(&rows)?;
-        let ids = rows
-            .column_by_name("_id")
-            .ok_or_else(|| Error::Invalid("rows without _id".into()))?;
+        let ids = rows.column_by_name("_id").ok_or_else(|| Error::Invalid("rows without _id".into()))?;
         let keys = id_keys(ids)?.into_iter().zip(0..);
         let mut run: Vec<(Key, Row)> = keys.map(|(k, row)| (k, Row { file: id, row })).collect();
         run.sort_by_key(|e| e.0);
@@ -197,15 +175,7 @@ pub fn write_fragment(
         let (tail, size) = write_lance(&store, path.clone(), &rows, &run).await?;
         crate::keymap::remember::<Row>(&store, &path, tail.start, &run)?;
         let (kind, n) = (FileKind::Fragment, rows.num_rows() as u64);
-        Ok(FileRef {
-            id,
-            kind,
-            path,
-            tail,
-            rows: n,
-            size,
-            schema: rows.schema(),
-        })
+        Ok(FileRef { id, kind, path, tail, rows: n, size, schema: rows.schema() })
     }
 }
 
@@ -218,9 +188,7 @@ pub async fn scan(
     let ctx = SessionContext::new();
     let table = overlay::OverlayTable::open(store, catalog, t, None).await?;
     let df = ctx.read_table(Arc::new(table)).ctx("scan")?;
-    let df = df
-        .sort_by(vec![lance::deps::datafusion::prelude::col("_pos")])
-        .ctx("scan")?;
+    let df = df.sort_by(vec![lance::deps::datafusion::prelude::col("_pos")]).ctx("scan")?;
     let stream = df.execute_stream().await.ctx("scan")?;
     Ok(stream.map_err(|e| Error::Failed(e.to_string())).boxed())
 }
@@ -231,8 +199,7 @@ pub async fn diff(store: &Store, t: TableId, from: u64, to: u64) -> Result<Vec<(
     let mut gone: Vec<u64> = vec![];
     for f in old.get_fragments() {
         let deleted = |dv: Option<Arc<lance_core::utils::deletion::DeletionVector>>| {
-            dv.map(|dv| dv.to_sorted_iter().collect::<Vec<u32>>())
-                .unwrap_or_default()
+            dv.map(|dv| dv.to_sorted_iter().collect::<Vec<u32>>()).unwrap_or_default()
         };
         let before = deleted(f.get_deletion_vector().await.ctx("diff")?);
         let after = match new.get_fragment(f.id()) {
@@ -240,12 +207,7 @@ pub async fn diff(store: &Store, t: TableId, from: u64, to: u64) -> Result<Vec<(
             None => (0..f.physical_rows().await.ctx("diff")? as u32).collect(),
         };
         let addr = |o: u32| u64::from(RowAddr::new(FileId(f.id() as u64), o));
-        gone.extend(
-            after
-                .into_iter()
-                .filter(|o| before.binary_search(o).is_err())
-                .map(addr),
-        );
+        gone.extend(after.into_iter().filter(|o| before.binary_search(o).is_err()).map(addr));
     }
     if gone.is_empty() {
         return Ok(vec![]);
@@ -253,9 +215,7 @@ pub async fn diff(store: &Store, t: TableId, from: u64, to: u64) -> Result<Vec<(
     let projection = old.schema().project(&["_pos"]).ctx("diff")?;
     let batch = old.take_rows(&gone, projection).await.ctx("diff")?;
     let pos = Pos::from_arrow(batch.column(0).as_list::<i32>())?;
-    let addrs = gone
-        .into_iter()
-        .map(|a| RowAddr::new(FileId(a >> 32), a as u32));
+    let addrs = gone.into_iter().map(|a| RowAddr::new(FileId(a >> 32), a as u32));
     Ok(addrs.zip(pos).collect())
 }
 

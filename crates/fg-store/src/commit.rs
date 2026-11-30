@@ -51,9 +51,7 @@ async fn put_manifest(
     current: Option<&lance::table::format::Manifest>,
 ) -> Result<u64> {
     let config = ManifestBuildConfig::new().with_disable_transaction_file(true);
-    let (mut manifest, indices) = tx
-        .build_manifest(current, vec![], "", &config)
-        .ctx("manifest")?;
+    let (mut manifest, indices) = tx.build_manifest(current, vec![], "", &config).ctx("manifest")?;
     let put = UnsafeCommitHandler.commit(
         &mut manifest,
         Some(indices),
@@ -63,8 +61,7 @@ async fn put_manifest(
         ManifestNamingScheme::V2,
         None,
     );
-    put.await
-        .map_err(|e| Error::Failed(format!("manifest: {e:?}")))?;
+    put.await.map_err(|e| Error::Failed(format!("manifest: {e:?}")))?;
     Ok(manifest.version)
 }
 
@@ -91,18 +88,14 @@ async fn manifest(store: &Store, catalog: &Catalog, c: &Change) -> Result<Advanc
         }
     };
     let ds = store.dataset(c.table, read).await?;
-    let new = fragments
-        .map(|f| data_file(ds.schema(), f))
-        .collect::<Result<Vec<_>>>()?;
+    let new = fragments.map(|f| data_file(ds.schema(), f)).collect::<Result<Vec<_>>>()?;
     let mut deletes: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
     for a in &c.deletes {
         deletes.entry(a.file().0).or_default().push(a.offset());
     }
     let (mut updated, mut removed) = (vec![], vec![]);
     for (id, offsets) in deletes {
-        let f = ds
-            .get_fragment(id as usize)
-            .ok_or_else(|| Error::NotFound(format!("fragment {id}")))?;
+        let f = ds.get_fragment(id as usize).ok_or_else(|| Error::NotFound(format!("fragment {id}")))?;
         let old = f.get_deletion_vector().await.ctx("deletions")?;
         let old = old.iter().flat_map(|dv| dv.to_sorted_iter());
         let dv: DeletionVector = old.chain(offsets).collect();
@@ -130,22 +123,10 @@ async fn manifest(store: &Store, catalog: &Catalog, c: &Change) -> Result<Advanc
             updated_fragment_offsets: None,
         },
     };
-    let to = put_manifest(
-        store,
-        &base,
-        Transaction::new(read, op, None),
-        Some(ds.manifest()),
-    )
-    .await?;
+    let to = put_manifest(store, &base, Transaction::new(read, op, None), Some(ds.manifest())).await?;
     let rows_of = |id: FileId| {
-        let new = new
-            .iter()
-            .find(|f| f.id == id.0)
-            .and_then(|f| f.physical_rows);
-        new.or_else(|| {
-            ds.get_fragment(id.0 as usize)
-                .and_then(|f| f.metadata().physical_rows)
-        })
+        let new = new.iter().find(|f| f.id == id.0).and_then(|f| f.physical_rows);
+        new.or_else(|| ds.get_fragment(id.0 as usize).and_then(|f| f.metadata().physical_rows))
     };
     let mut files = vec![];
     let mut coverage = vec![];
@@ -154,30 +135,25 @@ async fn manifest(store: &Store, catalog: &Catalog, c: &Change) -> Result<Advanc
             FileKind::Fragment => (None, None),
             FileKind::Cells { column, op_key, .. } => (Some(column.clone()), Some(*op_key)),
         };
-        let value_type = column.as_ref().map(|c| {
-            f.schema
-                .field_with_name(c)
-                .map(|f| f.data_type().to_string())
-        });
-        #[rustfmt::skip]
+        let value_type =
+            column.as_ref().map(|c| f.schema.field_with_name(c).map(|f| f.data_type().to_string()));
         files.push(File {
-            table_id: c.table, id: f.id, fragment: f.fragment(), column_name: column,
-            op_key, value_type: value_type.transpose()?, version: to, rows: f.rows,
-            tail_start: f.tail.start, tail_end: f.tail.end,
+            table_id: c.table,
+            id: f.id,
+            fragment: f.fragment(),
+            column_name: column,
+            op_key,
+            value_type: value_type.transpose()?,
+            version: to,
+            rows: f.rows,
+            tail_start: f.tail.start,
+            tail_end: f.tail.end,
         });
         let rows = rows_of(f.fragment()).map(|r| r as u64);
         coverage.extend(rows.and_then(|rows| cellrun_io::coverage(c.table, f, rows, None)));
     }
     let rows = new.iter().filter_map(|f| f.physical_rows).sum::<usize>() as u64;
-    Ok(Advance {
-        table: c.table,
-        from: head,
-        to,
-        rows,
-        job: None,
-        files,
-        coverage,
-    })
+    Ok(Advance { table: c.table, from: head, to, rows, job: None, files, coverage })
 }
 
 /// The Lance fragment of a written data file, its fields mapped to the table's field ids.
@@ -186,9 +162,7 @@ fn data_file(table: &Schema, f: &FileRef) -> Result<Fragment> {
     let names = |s: &Schema| s.fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
     if names(&schema) != names(table) {
         let (have, want) = (names(&schema), names(table));
-        return Err(Error::Invalid(format!(
-            "fragment columns {have:?}, table columns {want:?}"
-        )));
+        return Err(Error::Invalid(format!("fragment columns {have:?}, table columns {want:?}")));
     }
     let (fields, columns) = lance_file::versions::data_file_columns(VERSION, table);
     let name = f.path.filename().expect("file paths have names");
@@ -222,16 +196,10 @@ pub struct Reinsert {
 pub async fn reinsert(store: &Store, catalog: &Catalog, e: Reinsert) -> Result<Vec<FileRef>> {
     let t = e.table;
     let mut ids = e.ids.map(FileId);
-    let mut next = || {
-        ids.next()
-            .ok_or_else(|| Error::Invalid("re-insert: out of file ids".into()))
-    };
+    let mut next = || ids.next().ok_or_else(|| Error::Invalid("re-insert: out of file ids".into()));
     let fragment = next()?;
     let mut written = vec![write_fragment(store, t, fragment, &e.rows).await?];
-    let head = catalog
-        .head(t)
-        .await?
-        .ok_or_else(|| Error::NotFound(format!("table {}", t.0)))?;
+    let head = catalog.head(t).await?.ok_or_else(|| Error::NotFound(format!("table {}", t.0)))?;
     let (recipes, files) = (catalog.recipes(t).await?, catalog.files(t, head).await?);
     let mut columns: BTreeMap<&str, Vec<&Carry>> = BTreeMap::new();
     for c in &e.carry {
@@ -239,20 +207,13 @@ pub async fn reinsert(store: &Store, catalog: &Catalog, e: Reinsert) -> Result<V
     }
     for (column, mut carry) in columns {
         let recipe = recipes.iter().find(|r| r.column_name == column);
-        let op_key = recipe
-            .ok_or_else(|| Error::Invalid(format!("no recipe for {column}")))?
-            .op_key;
+        let op_key = recipe.ok_or_else(|| Error::Invalid(format!("no recipe for {column}")))?.op_key;
         carry.sort_by_key(|c| c.to);
         let sources: Vec<FileId> = carry.iter().map(|c| c.from.file()).collect();
-        let runs = files
-            .iter()
-            .filter(|f| sources.contains(&f.fragment) && f.id != f.fragment);
-        let runs =
-            runs.filter(|f| f.column_name.as_deref() == Some(column) && f.op_key == Some(op_key));
+        let runs = files.iter().filter(|f| sources.contains(&f.fragment) && f.id != f.fragment);
+        let runs = runs.filter(|f| f.column_name.as_deref() == Some(column) && f.op_key == Some(op_key));
         let runs: Vec<CellRun> = try_join_all(runs.map(|f| cellrun_io::read(store, f))).await?;
-        let picked = carry
-            .iter()
-            .map(|c| (c.to, cellrun_io::cell(&runs, c.from, op_key)));
+        let picked = carry.iter().map(|c| (c.to, cellrun_io::cell(&runs, c.from, op_key)));
         let picked: Vec<_> = picked.filter_map(|(to, cell)| Some((to, cell?))).collect();
         if picked.is_empty() {
             continue;
@@ -260,11 +221,7 @@ pub async fn reinsert(store: &Store, catalog: &Catalog, e: Reinsert) -> Result<V
         let run = cellrun_io::gather(fragment, column, op_key, &runs, &picked)?;
         written.push(cellrun_io::write(store, t, next()?, &run).await?);
     }
-    let change = Change {
-        table: t,
-        files: written.clone(),
-        deletes: e.delete,
-    };
+    let change = Change { table: t, files: written.clone(), deletes: e.delete };
     commit(store, catalog, &[change]).await?;
     Ok(written)
 }

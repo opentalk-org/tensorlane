@@ -30,11 +30,7 @@ pub fn widen(column: &str, a: &DataType, b: &DataType) -> Result<DataType> {
                     Some(g) => {
                         *g = Field::new(
                             f.name(),
-                            widen(
-                                &format!("{column}.{}", f.name()),
-                                g.data_type(),
-                                f.data_type(),
-                            )?,
+                            widen(&format!("{column}.{}", f.name()), g.data_type(), f.data_type())?,
                             true,
                         )
                     }
@@ -51,9 +47,7 @@ pub fn widen(column: &str, a: &DataType, b: &DataType) -> Result<DataType> {
             Struct(Fields::from(fields.collect::<Vec<_>>()))
         }
         (a, b) => {
-            return Err(Error::Invalid(format!(
-                "column {column}: {a} and {b} do not widen to one type"
-            )));
+            return Err(Error::Invalid(format!("column {column}: {a} and {b} do not widen to one type")));
         }
     })
 }
@@ -61,35 +55,18 @@ pub fn widen(column: &str, a: &DataType, b: &DataType) -> Result<DataType> {
 /// `values` as `to`, a widening of their type; a value that does not fit fails naming it.
 pub fn cast(column: &str, values: &dyn Array, to: &DataType) -> Result<ArrayRef> {
     if let (DataType::Struct(from), DataType::Struct(fields)) = (values.data_type(), to) {
-        let s = values
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .expect("struct type");
+        let s = values.as_any().downcast_ref::<StructArray>().expect("struct type");
         let field = |f: &Arc<Field>| match from.find(f.name()) {
-            Some((i, _)) => cast(
-                &format!("{column}.{}", f.name()),
-                s.column(i),
-                f.data_type(),
-            ),
+            Some((i, _)) => cast(&format!("{column}.{}", f.name()), s.column(i), f.data_type()),
             None => Ok(new_null_array(f.data_type(), s.len())),
         };
         let columns = fields.iter().map(field).collect::<Result<Vec<_>>>()?;
-        return Ok(Arc::new(StructArray::try_new(
-            fields.clone(),
-            columns,
-            s.nulls().cloned(),
-        )?));
+        return Ok(Arc::new(StructArray::try_new(fields.clone(), columns, s.nulls().cloned())?));
     }
-    let strict = CastOptions {
-        safe: false,
-        ..Default::default()
-    };
+    let strict = CastOptions { safe: false, ..Default::default() };
     let out = cast_with_options(values, to, &strict);
     out.map_err(|e| {
-        Error::Invalid(format!(
-            "column {column}: a {} value does not fit {to}: {e}",
-            values.data_type()
-        ))
+        Error::Invalid(format!("column {column}: a {} value does not fit {to}: {e}", values.data_type()))
     })
 }
 

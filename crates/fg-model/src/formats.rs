@@ -43,9 +43,7 @@ impl PartialEq for CellRun {
     fn eq(&self, o: &CellRun) -> bool {
         let tag = |r: &CellRun| (r.fragment, r.column.clone(), r.op_key);
         let entries = |r: &CellRun| (r.offsets.clone(), r.keys.clone(), r.failed.clone());
-        tag(self) == tag(o)
-            && entries(self) == entries(o)
-            && self.values.to_data() == o.values.to_data()
+        tag(self) == tag(o) && entries(self) == entries(o) && self.values.to_data() == o.values.to_data()
     }
 }
 
@@ -71,7 +69,6 @@ impl CellRun {
         out
     }
 
-    #[rustfmt::skip]
     pub fn to_batch(&self) -> Result<RecordBatch> {
         let (n, column) = (self.offsets.len(), &self.column);
         let increasing = |v: &[u32]| v.is_sorted_by(|a, b| a < b);
@@ -101,7 +98,6 @@ impl CellRun {
         Ok(RecordBatch::try_new(Arc::new(schema), columns)?)
     }
 
-    #[rustfmt::skip]
     pub fn from_batch(batch: &RecordBatch) -> Result<CellRun> {
         let schema = batch.schema();
         let corrupt = |why: &str| Error::Corrupt(format!("cell run: {why}"));
@@ -177,10 +173,7 @@ impl Payload for Row {
         out.extend(self.row.to_le_bytes());
     }
     fn get(b: &[u8]) -> Row {
-        Row {
-            file: FileId(u64_at(b, 0)),
-            row: u32_at(b, 8),
-        }
+        Row { file: FileId(u64_at(b, 0)), row: u32_at(b, 8) }
     }
 }
 
@@ -192,29 +185,17 @@ impl Payload for Loc {
         out.extend(self.n.to_le_bytes());
     }
     fn get(b: &[u8]) -> Loc {
-        Loc {
-            file: FileId(u64_at(b, 0)),
-            row: u32_at(b, 8),
-            n: u32_at(b, 12),
-        }
+        Loc { file: FileId(u64_at(b, 0)), row: u32_at(b, 8), n: u32_at(b, 12) }
     }
 }
 
 impl Payload for Span {
     const WIDTH: usize = 24;
     fn put(self, out: &mut Vec<u8>) {
-        out.extend(
-            [self.pack.0, self.off, self.len]
-                .map(u64::to_le_bytes)
-                .concat(),
-        );
+        out.extend([self.pack.0, self.off, self.len].map(u64::to_le_bytes).concat());
     }
     fn get(b: &[u8]) -> Span {
-        Span {
-            pack: FileId(u64_at(b, 0)),
-            off: u64_at(b, 8),
-            len: u64_at(b, 16),
-        }
+        Span { pack: FileId(u64_at(b, 0)), off: u64_at(b, 8), len: u64_at(b, 16) }
     }
 }
 
@@ -230,10 +211,7 @@ fn mix(x: u64) -> u64 {
 /// are remixed because `index=` keys start with an order-preserving prefix.
 fn bloom_bits(key: &Key, blocks: u32) -> (usize, [u8; 8]) {
     let h = mix(u64_at(&key.0, 0) ^ mix(u64_at(&key.0, 8)));
-    (
-        ((h as u128 * blocks as u128) >> 64) as usize,
-        mix(h).to_le_bytes(),
-    )
+    (((h as u128 * blocks as u128) >> 64) as usize, mix(h).to_le_bytes())
 }
 
 /// Encodes a sorted run whole.
@@ -258,7 +236,6 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    #[rustfmt::skip]
     pub fn new<P: Payload>(most: u64) -> Encoder {
         let blocks = (most as usize * 10).div_ceil(BLOCK * 8).max(1) as u32;
         let bloom = vec![0u8; blocks as usize * BLOCK];
@@ -268,9 +245,7 @@ impl Encoder {
 
     pub fn push<P: Payload>(&mut self, key: Key, payload: P) -> Result<Vec<u8>> {
         if self.last.replace(key).is_some_and(|last| last >= key) {
-            return Err(Error::Invalid(
-                "key-map run: keys not sorted and unique".into(),
-            ));
+            return Err(Error::Invalid("key-map run: keys not sorted and unique".into()));
         }
         let mut done = vec![];
         if self.count.is_multiple_of((PAGE / self.entry) as u64) {
@@ -294,24 +269,13 @@ impl Encoder {
         let pages = (self.fences.len() / WIDTH) as u32;
         let trailer = [pages, self.blocks, (self.entry - WIDTH) as u32].map(u32::to_le_bytes);
         let count = self.count.to_le_bytes();
-        [
-            self.page,
-            self.bloom,
-            self.fences,
-            count.to_vec(),
-            trailer.concat(),
-            MAGIC.to_vec(),
-        ]
-        .concat()
+        [self.page, self.bloom, self.fences, count.to_vec(), trailer.concat(), MAGIC.to_vec()].concat()
     }
 }
 
 pub fn decode_page<P: Payload>(page: &[u8]) -> Result<Vec<(Key, P)>> {
     if !page.len().is_multiple_of(WIDTH + P::WIDTH) {
-        return Err(Error::Corrupt(format!(
-            "key-map page of {} bytes",
-            page.len()
-        )));
+        return Err(Error::Corrupt(format!("key-map page of {} bytes", page.len())));
     }
     let entry = |e: &[u8]| (Key(e[..WIDTH].try_into().unwrap()), P::get(&e[WIDTH..]));
     Ok(page.chunks(WIDTH + P::WIDTH).map(entry).collect())
@@ -320,8 +284,7 @@ pub fn decode_page<P: Payload>(page: &[u8]) -> Result<Vec<(Key, P)>> {
 /// Whether the Bloom block may hold `key`.
 pub fn bloom_has(block: &[u8], key: &Key) -> bool {
     let (_, bits) = bloom_bits(key, 1);
-    bits.iter()
-        .all(|&bit| block[bit as usize / 8] >> (bit % 8) & 1 == 1)
+    bits.iter().all(|&bit| block[bit as usize / 8] >> (bit % 8) & 1 == 1)
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -336,9 +299,7 @@ pub struct Footer {
 impl Footer {
     /// The footer length, from bytes that end with the trailer.
     pub fn len(end: &[u8]) -> Result<usize> {
-        let trailer = end
-            .get(end.len().saturating_sub(TRAILER)..)
-            .filter(|t| t.len() == TRAILER);
+        let trailer = end.get(end.len().saturating_sub(TRAILER)..).filter(|t| t.len() == TRAILER);
         match trailer {
             Some(t) if &t[20..] == MAGIC => Ok(u32_at(t, 8) as usize * WIDTH + TRAILER),
             _ => Err(Error::Corrupt("key-map run: no trailer".into())),
@@ -353,19 +314,12 @@ impl Footer {
         let (t, width) = (&footer[footer.len() - TRAILER..], P::WIDTH);
         if u32_at(t, 16) as usize != width {
             let found = u32_at(t, 16);
-            return Err(Error::Corrupt(format!(
-                "key-map payload width {found}, not {width}"
-            )));
+            return Err(Error::Corrupt(format!("key-map payload width {found}, not {width}")));
         }
         let fences = footer[..footer.len() - TRAILER].chunks(WIDTH);
         let fences = fences.map(|k| Key(k.try_into().unwrap())).collect();
         let (count, bloom_blocks) = (u64_at(t, 0), u32_at(t, 12));
-        Ok(Footer {
-            count,
-            fences,
-            bloom_blocks,
-            entry: WIDTH + P::WIDTH,
-        })
+        Ok(Footer { count, fences, bloom_blocks, entry: WIDTH + P::WIDTH })
     }
 
     /// The byte range of page `i`.
@@ -378,11 +332,7 @@ impl Footer {
 
     /// The byte range of the Bloom block for `key`.
     pub fn bloom_block(&self, key: &Key) -> Range<u64> {
-        let bloom = self
-            .fences
-            .len()
-            .checked_sub(1)
-            .map_or(0, |last| self.page(last).end);
+        let bloom = self.fences.len().checked_sub(1).map_or(0, |last| self.page(last).end);
         let start = bloom + (bloom_bits(key, self.bloom_blocks).0 * BLOCK) as u64;
         start..start + BLOCK as u64
     }

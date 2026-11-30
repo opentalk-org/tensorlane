@@ -30,11 +30,7 @@ impl Env {
         write.await.unwrap()
     }
     async fn commit(&self, round: Vec<(TableId, Vec<FileRef>)>) -> fg_model::Result<()> {
-        let round = round.into_iter().map(|(table, files)| Change {
-            table,
-            files,
-            deletes: vec![],
-        });
+        let round = round.into_iter().map(|(table, files)| Change { table, files, deletes: vec![] });
         tables::commit(&self.store, &self.catalog, &round.collect::<Vec<_>>()).await
     }
     async fn query(&self, q: &str) -> Vec<String> {
@@ -52,9 +48,7 @@ impl Env {
     }
 }
 fn text(batches: &[RecordBatch]) -> Vec<String> {
-    let col = batches
-        .iter()
-        .flat_map(|b| b.column(0).as_string::<i32>().iter());
+    let col = batches.iter().flat_map(|b| b.column(0).as_string::<i32>().iter());
     col.map(|v| v.unwrap_or("-").to_owned()).collect()
 }
 #[tokio::test]

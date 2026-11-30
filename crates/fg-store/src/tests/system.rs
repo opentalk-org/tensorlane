@@ -6,18 +6,10 @@ use fg_model::formats::CellRun;
 use fg_model::ids::{Domain, FileId, Key, Pos};
 
 fn text(b: &RecordBatch, column: &str) -> Vec<String> {
-    let c = lance::deps::datafusion::arrow::compute::cast(
-        b.column_by_name(column).unwrap(),
-        &DataType::Utf8,
-    );
-    c.unwrap()
-        .as_string::<i32>()
-        .iter()
-        .map(|v| v.unwrap_or("NULL").to_owned())
-        .collect()
+    let c = lance::deps::datafusion::arrow::compute::cast(b.column_by_name(column).unwrap(), &DataType::Utf8);
+    c.unwrap().as_string::<i32>().iter().map(|v| v.unwrap_or("NULL").to_owned()).collect()
 }
 
-#[rustfmt::skip]
 #[tokio::test]
 async fn system_provider_rows_from_catalog() -> Result<()> {
     let s = fg_testkit::TempStore::default();
@@ -30,8 +22,15 @@ async fn system_provider_rows_from_catalog() -> Result<()> {
     let f = crate::tables::write_fragment(&store, t, FileId(16), &data);
     let (k1, k2) = (Key::derive(Domain::Op, &[b"1"]), Key::derive(Domain::Op, &[b"2"]));
     catalog.set_recipe(t, "y", k1).await?;
-    let run = CellRun { fragment: FileId(16), column: "y".into(), op_key: k1, offsets: vec![0, 1],
-        keys: vec![k1, k2], failed: vec![], values: Arc::new(Int64Array::from(vec![1, 2])) };
+    let run = CellRun {
+        fragment: FileId(16),
+        column: "y".into(),
+        op_key: k1,
+        offsets: vec![0, 1],
+        keys: vec![k1, k2],
+        failed: vec![],
+        values: Arc::new(Int64Array::from(vec![1, 2])),
+    };
     let cells = crate::cellrun_io::write(&store, t, FileId(17), &run).await?;
     for files in [vec![f.await?], vec![cells]] {
         commit(&store, &catalog, &[Change { table: t, files, deletes: vec![] }]).await?;
