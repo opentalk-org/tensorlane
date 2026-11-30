@@ -1,6 +1,6 @@
 use super::*;
 use crate::cell::Cell;
-use crate::drivers::{Split, calls};
+use crate::drivers::{Split, calls, start};
 use arrow_array::{ArrayRef, Int64Array, StringArray};
 use fg_logic::ir::{GraphSpec, OpSpec};
 use fg_model::ids::{GenId, JobId};
@@ -105,6 +105,14 @@ fn chain_calls_key_by_their_streams_and_constants() {
     let stream_key = fg_logic::keys::stream_key(TableId(1), None);
     let call = fg_logic::keys::cell_key(&Key([3; 16]), &[4; 16], &[stream_key]);
     assert_eq!(*key, call);
+    let stored =
+        fg_model::wire::ChainStart { call_key: call, block: 7, from: 3, links: vec![], state_at: None };
+    (lease.state.chains, lease.blocks) = (vec![stored], 1..2);
+    assert_eq!(
+        (start(&lease, call).block, start(&lease, Key([1; 16])).block),
+        (7, 1),
+        "a stored start, else fresh"
+    );
     // `count=2`, the op's worker count: the lease of a stream call runs its region's rank.
     let ops = vec![fg_model::rpc::Listing { op: "train".into(), graph: None }];
     let (name, memory, hosts, env) = (String::new(), String::new(), vec![], None);
