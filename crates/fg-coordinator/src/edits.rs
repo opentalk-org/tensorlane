@@ -25,7 +25,7 @@ use fg_model::{Error, Result};
 use fg_store::tables::{self, Carry, Change, Reinsert};
 use fg_store::{catalog::Catalog, objstore::Store};
 use futures::TryStreamExt;
-use lance::deps::datafusion::arrow::compute::{concat_batches, take_record_batch};
+use lance::deps::datafusion::arrow::compute::{cast, concat_batches, take_record_batch};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -43,6 +43,26 @@ fn ids(rows: &RecordBatch) -> Result<Vec<&str>> {
     let col = rows.column_by_name("_id").ok_or_else(|| Error::Invalid("rows need an _id".into()))?;
     let col = col.as_string_opt::<i32>().ok_or_else(|| Error::Invalid("_id must be strings".into()))?;
     col.iter().map(|v| v.ok_or_else(|| Error::Invalid("_id is null".into()))).collect()
+}
+
+/// `rows` with `_id`, the string form of each row's `id`, first; rows that carry `_id` stay.
+pub fn keyed(rows: &RecordBatch) -> Result<RecordBatch> {
+    if rows.column_by_name("_id").is_some() || rows.num_rows() == 0 {
+        return Ok(rows.clone());
+    }
+    let id = rows.column_by_name("id").ok_or_else(|| Error::Invalid("each row needs an id".into()))?;
+    let text = cast(id, &DataType::Utf8).map_err(|e| Error::Invalid(format!("id: {e}")))?;
+    let mut seen = HashMap::new();
+    for (i, v) in text.as_string::<i32>().iter().enumerate() {
+        let v = v.ok_or_else(|| Error::Invalid(format!("row {i} has a null id")))?;
+        if let Some(j) = seen.insert(v, i) {
+            return Err(Error::Invalid(format!("rows {j} and {i} have the same id {v:?}")));
+        }
+    }
+    let mut fields = vec![Arc::new(Field::new("_id", DataType::Utf8, false))];
+    fields.extend(rows.schema().fields().iter().cloned());
+    let columns = [vec![text.clone()], rows.columns().to_vec()].concat();
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
 
 /// Fails naming the first of `wanted` that `rows` lacks.
@@ -212,6 +232,7 @@ async fn editable(cx: &Ctx<'_>, table: &str) -> Result<TableId> {
 
 /// Defines `table` as the literal `rows`, or syncs it to them.
 pub async fn define(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()> {
+    let rows = &keyed(rows)?;
     let t = cx.catalog.table(table, TableKind::Editable).await?;
     let old = read(cx, t, None).await?;
     let Some(k) = first_difference(&old, rows) else { return Ok(()) };
@@ -222,6 +243,7 @@ pub async fn define(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()>
 
 /// Appends `rows`; an `_id` that exists replaces its row.
 pub async fn append(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()> {
+    let rows = &keyed(rows)?;
     let t = editable(cx, table).await?;
     let new = positioned(rows, cx.blocks.block(t).await?)?;
     let old = read(cx, t, Some(&ids(rows)?)).await?;

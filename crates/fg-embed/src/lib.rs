@@ -57,6 +57,28 @@ impl Config {
         Config { store, catalog, launchers, commit_interval, nodes: 1, socket: None }
     }
 
+    /// Project `name`'s store (default `~/.fieldgraph/<name>`), with its cache directory
+    /// `$XDG_CACHE_HOME/fieldgraph/<name>` created and, unless `FG_NO_REGISTRY=1`, a best-effort
+    /// `name<TAB>location` line in `~/.fieldgraph/projects`.
+    pub async fn project(name: &str, store: Option<&str>) -> Result<Config> {
+        let var = |k: &str| std::env::var(k).ok();
+        let home = PathBuf::from(var("HOME").unwrap_or_default());
+        let fallback = || home.join(".fieldgraph").join(name).display().to_string();
+        let location = store.map_or_else(fallback, str::to_owned);
+        let cache = var("XDG_CACHE_HOME").map_or_else(|| home.join(".cache"), PathBuf::from);
+        let cache = cache.join("fieldgraph").join(name);
+        std::fs::create_dir_all(&cache).map_err(|e| Error::Failed(format!("{}: {e}", cache.display())))?;
+        if var("FG_NO_REGISTRY").as_deref() != Some("1") {
+            let (path, line) = (home.join(".fieldgraph/projects"), format!("{name}\t{location}"));
+            let known = std::fs::read_to_string(&path).unwrap_or_default();
+            if !known.lines().any(|l| l == line) {
+                let _ = std::fs::create_dir_all(home.join(".fieldgraph"));
+                let _ = std::fs::write(&path, format!("{known}{line}\n"));
+            }
+        }
+        Config::at(&location).await
+    }
+
     /// The store at `location` (a directory or a URL), its catalog, and the socket the processes
     /// of this machine share it by.
     ///

@@ -20,6 +20,11 @@ async fn serve_streams_arrow_and_bytes_after_auth() -> Result<()> {
     assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 100_000);
     let denied = serve_sql(&store, &cat, &other, q, &Params::None, &[]).await.map(drop);
     assert!(matches!(denied, Err(Error::Denied(_))), "another org gets only an error");
+    let none: Vec<RecordBatch> = serve_sql(&store, &cat, &ok, "SELECT 1 AS x LIMIT 0", &Params::None, &[])
+        .await?
+        .try_collect()
+        .await?;
+    assert_eq!(none[0].schema().field(0).name(), "x", "an empty result keeps its schema");
     let bytes: Vec<u8> = (0..=255).cycle().take(1 << 20).collect();
     let span = Span { pack: FileId(5), off: 1000, len: 600_000 };
     store.put(&pack_path(span.pack), bytes.clone().into()).await?;

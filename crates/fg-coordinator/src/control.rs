@@ -105,7 +105,10 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             s.facts.forget(t);
             rows(vec![])
         }
-        Rpc::Run(submit) => reply(Reply::Job(s.submit(&submit).await?)),
+        Rpc::Run(submit) => {
+            s.put_blobs(&batches).await?;
+            reply(Reply::Job(s.submit(&submit).await?))
+        }
         Rpc::Wait { job, timeout_ms } => {
             let wait = timeout_ms.map_or(Wait::End, |ms| Wait::AtMost(Duration::from_millis(ms)));
             let (state, _) = s.status(job, wait).await?;
@@ -130,7 +133,10 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             rows(s.serve_query(&q, &p).await?.try_collect().await?)
         }
         // K15: local mode has one project.
-        Rpc::Open { .. } => reply(Reply::Opened { project: 1 }),
+        Rpc::Open { project, .. } => {
+            fg_store::lease::claim(&s.store, &project).await?;
+            reply(Reply::Opened { project: 1 })
+        }
         Rpc::Declare { table, .. } => {
             if s.catalog.table_id(&table).await?.is_none() {
                 s.catalog.table(&table, TableKind::Editable).await?;

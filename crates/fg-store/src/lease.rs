@@ -219,3 +219,23 @@ impl StoreLease {
         }
     }
 }
+
+/// Claims the store root for `project`: the marker `_fieldgraph.json` records the layout version
+/// (4) and the one project the root holds; another project fails naming the owner.
+pub async fn claim(store: &Store, project: &str) -> Result<()> {
+    let marker = Path::from("_fieldgraph.json");
+    let Some(len) = store.head(&marker).await? else {
+        let mine = serde_json::json!({ "layout": 4, "project": project });
+        return store.put(&marker, Bytes::from(mine.to_string())).await;
+    };
+    let found: serde_json::Value = serde_json::from_slice(&store.get(&marker, 0..len).await?)
+        .map_err(|e| Error::Invalid(format!("_fieldgraph.json: {e}")))?;
+    match found["project"].as_str() == Some(project) {
+        true => Ok(()),
+        false => Err(Error::Invalid(format!("this store holds project {}", found["project"]))),
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/lease.rs"]
+mod tests;

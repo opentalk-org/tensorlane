@@ -38,10 +38,8 @@ impl Runtime {
     #[pyo3(signature = (name, store=None))]
     fn new(py: Python<'_>, name: String, store: Option<String>) -> PyResult<Runtime> {
         let python: String = py.import("sys")?.getattr("executable")?.extract()?;
-        let home = std::env::var("HOME").unwrap_or_default();
-        let location = store.clone().unwrap_or_else(|| format!("{home}/.fieldgraph/{name}"));
         let local = block(py, async {
-            let mut config = Config::at(&location).await?;
+            let mut config = Config::project(&name, store.as_deref()).await?;
             config.launchers = vec![fg_embed::Launcher::python(&python)];
             let local = Embed::open(config).await?;
             local.rpc(Rpc::Open { project: name, store }, vec![]).await?;

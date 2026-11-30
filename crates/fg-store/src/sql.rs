@@ -229,7 +229,21 @@ pub(crate) async fn stream_as(
     params: &Params,
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
     let batches = plan(store, catalog, session, q, params).await?.execute_stream().await.ctx("sql")?;
-    Ok(batches.map(|b| b.ctx("sql")).boxed())
+    // A result with no rows still sends one empty batch, so the reader learns its schema.
+    let empty = Some(RecordBatch::new_empty(batches.schema()));
+    let batches = batches.map(|b| b.ctx("sql").map(Some)).chain(futures::stream::iter([Ok(None)]));
+    let once = batches.scan(empty, |empty, b| {
+        let out = match b {
+            Ok(None) => empty.take().map(Ok),
+            Ok(Some(b)) => {
+                *empty = None;
+                Some(Ok(b))
+            }
+            Err(e) => Some(Err(e)),
+        };
+        futures::future::ready(Some(out))
+    });
+    Ok(once.filter_map(futures::future::ready).boxed())
 }
 
 /// The planned query; only queries plan.

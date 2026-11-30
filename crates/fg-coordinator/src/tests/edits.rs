@@ -42,6 +42,11 @@ fn edit_rules() {
     let (y, w, c) = (args(&["x"]), args(&["z"]), args(&[]));
     let recipes = [("y", &y[..]), ("w", &w[..]), ("c", &c[..])];
     assert_eq!(carried(recipes, &changed), ["w", "c"]);
+    // `_id` is the string form of a literal's `id`; a null or repeated id fails naming it.
+    let lit = |id: ArrayRef| keyed(&RecordBatch::try_from_iter([("id", id)]).unwrap());
+    assert_eq!(lit(Arc::new(Int64Array::from(vec![7]))).unwrap().column(0).as_string::<i32>().value(0), "7");
+    let dup = lit(Arc::new(StringArray::from(vec!["d", "e", "d"])));
+    assert!(matches!(dup, Err(Error::Invalid(e)) if e.contains("\"d\"")), "dup");
 }
 
 #[tokio::test]
