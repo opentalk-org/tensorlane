@@ -37,7 +37,7 @@ use object_store::path::Path;
 use std::ops::Range;
 use std::sync::Arc;
 
-pub use crate::commit::{Carry, Change, Reinsert, commit, reinsert, rename_field};
+pub use crate::commit::{Carry, Change, Reinsert, commit, commit_with, reinsert, rename_field};
 
 /// The Lance file version of every file fieldgraph writes.
 pub(crate) const VERSION: ConcreteFileVersion = ConcreteFileVersion::V2_2;
