@@ -41,7 +41,7 @@ Every stream is bidirectional: the opener's messages are marked →, the peer's 
 | --- | --- | --- | --- |
 | `rpc/<n>` | client, coordinator | → `Rpc`, body `Batch`*; ← `Reply`, `Batch`*, `Mark::End` | M1 |
 | `notice` | node or client, coordinator | → `Subscribe`; ← `Notice`* | M1 |
-| `node` | node, coordinator | → `Hello`, `Beat`*; ← `Welcome`, `Drain`, `Scale` | M2 (M1 embed sends `Hello` too) |
+| `node` | node, coordinator | → `Hello`, `Beat`*; ← `Welcome`, `Drain`, `Scale`, `Gc` (M5: the node runs `fg cache gc`) | M2 (M1 embed sends `Hello` too) |
 | `lease/<gen>` | coordinator, node | → `Lease`, `Fence`, `Steal`; ← `Stolen`, `Ended` | M1 |
 | `publish/<gen>/<table>` | node or writing client, coordinator | → `Part`*, `Landed`*; ← `Ack`*, `Refused` | M1 (`Landed` M3) |
 | `edge/<writer gen>/<table>/<follower gen>` | writer (node or client), follower's node (O-D5) | → `Push`, `Rows`*, `Void`*, `Mark`*; ← nothing (credit only) | M2 (M1: in-process) |
@@ -71,7 +71,7 @@ pub enum Msg {
     Init(Init), Input(Input), Pass(Pass), Yield(Yield),           // [add] M3 (Init/Input/Yield: body)
     Checkpoint(Checkpoint), Return(Return), Stats(CallStats),     // [add] M3 (Checkpoint/Return: body)
     ActorCall(ActorCall),                                         // [add] M4 (body)
-    Drain(Drain), Scale(Scale),                                   // [add] M5
+    Drain(Drain), Scale(Scale), Gc,                               // [add] M5 (Gc: unit, JSON "Gc")
     Push(Push), Followers(Followers),                             // [add] M2 O-D5 peer-to-peer rows
     Landed(Landed),                                               // [add] M3 O-R9
     Ids(Ids),                                                     // [add] M1 body: sorted `_id` hashes of part `seq`
@@ -87,7 +87,7 @@ There is one variant per `_rt.*` method that `python/fieldgraph` calls (S26 gene
 
 ```rust
 pub enum Rpc {
-    Define { table: String },                    // [have] M1 literal sync (`_rt.sync`); body: rows
+    Define { table: String, options: TableOptions }, // [chg] M1 literal sync (`_rt.sync`); body: rows
     Append { table: String }, Update { table: String, id: String }, Delete { table: String, ids: Vec<String> }, // [have]
                                                  // Append [chg] M2 O-D5: no rows follow; → Reply::Write, then
                                                  // the client pushes edges, writes f<id>, sends Part on publish/
@@ -294,7 +294,8 @@ pub struct ActorCall { seq: u64, method: String }       // [add] M4 body: args
 ## 3. Graph IR (fg-logic `ir.rs`) — the bytes of `Rpc::Run`/`Diagram`/`ActorOpen`
 
 ```rust
-pub struct GraphSpec { nodes: BTreeMap<Name, Node> /* JSON: [name, node] pairs */, targets: BTreeSet<Target> } // [have]
+pub struct GraphSpec { nodes: BTreeMap<Name, Node> /* JSON: [name, node] pairs */, targets: BTreeSet<Target>, // [have]
+                       groups: BTreeMap<String, BTreeSet<Name>> } // [add] M3 fg.graph groups; JSON [[name, [members…]]…] after targets, omitted when empty
 pub enum Name { Column { table: String, column: String }, Writer { table: String, source: String },
                 View(String), Value(String),                     // [have]
                 Rows(String),                                    // [add] M3 output table of a row-producing op
@@ -329,6 +330,8 @@ pub struct LeaseIr { graph: GraphSpec, run: Vec<Name>, read: Vec<Name> } // [add
 ```
 
 **Canonical bytes.** `encode` writes serde_json; `decode` refuses non-canonical bytes `[have]`. Map keys sort by UTF-8 bytes, which is the order of Python's `sorted()` on `str`. Python's `_NAMES` order is Column 0, Writer 1, View 2, Value 3, Rows 4, Actor 5, matching the derived `Ord`. An unstored column is named `"_" + hex(derive("fg-unstored", op_key, constants, canonical params JSON))` `[have]`, the params JSON taken with each `Constant` reduced to `{"Constant":{"hash":…}}` so that `value` (K11) never enters a name. P lands this with `value`; today `value` is `""` and the name hashes it. Golden: `fg-logic/src/tests/testdata/ir.json` `[have]`. A Rust test writes it, and `python/tests/test_bind.py` compares its own bytes to it; C0 adds a vector for each new variant.
+
+**Selection** (`GraphSpec::select`) `[have]`: targets run; an unstored prerequisite runs inside its consumer; an unlisted stored producer is read. `deps` of a column: the columns and values it names; of a writer: the rows of its source; of an expansion `Rows{over: Some(t)}`: the writers and view of `t`, the columns of `t` and values it names, and its stream tables `[chg]` M3; of any other op: its stream tables. `[add]` M3 **groups**: inside the group of a selected member, its deps run even when stored (`view::expand_groups`); a group's other outputs do not run. `diagram` reads the groups from the IR.
 
 **Choices.** **K11: constant values in the IR.** The worker needs the constant values: the bundle holds code, not call-site values. `value` is the codec's IPC encoding of a one-row column, and it never enters a key: `hash` does. **K12: callable `cost=`.** The client rewrites it as an unstored column, and `BatchSpec.cost` names that column. **K13: `Table.of(T)`.** The client sends `View{sql: "SELECT * FROM <t> WHERE __fg_type = '<codec tag>'"}`. `__fg_type` is the internal column the node fills from each yield's record type. **K14: rank count.** `count=N` is the `WorkerDef.count` of the op's worker when the op has stream params and no `by`. The coordinator folds N into the group key (§6).
 
@@ -420,11 +423,11 @@ impl Catalog {
     pub async fn connect(url: &str) -> Result<Catalog>;                     // [add] M2 sqlite://… | postgres://…
     pub async fn commit(&self, round: &RoundRecord) -> Result<()>;          // [chg] M2 Advance list → RoundRecord
     pub async fn chains(&self, keys: &[Key]) -> Result<Vec<Chain>>;         // [add] M3 F3, one query
-    pub async fn link_at(&self, call: Key, producer: u32, pos: &Pos) -> Result<Option<LinkRow>>; // [add] M3 F4
+    pub async fn link_at(&self, call: Key, producer: u32, pos: &Pos) -> Result<Option<LinkRow>>; // [add] M3 F4; links.read_end = records::pos_key(pos)
     pub async fn keeps(&self, op: Key) -> Result<Vec<Key>>;                 // [add] M3
     pub async fn rank(&self, t: TableId, writer: &str) -> Result<i64>;      // [add] M3 allocate-or-get
-    pub async fn rows<R: Record>(&self, q: Query) -> Result<Vec<R>>;        // [add] M2 generic S1 read for fleet/tokens/…
-    pub async fn put<R: Record>(&self, rows: &[R]) -> Result<()>;           // [add] M2 generic upsert
+    pub async fn rows<R: records::Row>(&self, q: Query) -> Result<Vec<R>>;  // [add] M2 generic S1 read; Row = Record + Values + FromRow (both backends)
+    pub async fn put<R: records::Row>(&self, rows: &[R]) -> Result<()>;     // [add] M2 generic upsert
 }
 pub struct RoundRecord { round: u64, advances: Vec<Advance>, chains: Vec<Chain>, links: Vec<LinkRow>,
     values: Vec<ValueRow>, packs: Vec<Pack>, swaps: Vec<Swap>, retired: Vec<(TableId, FileId)> } // [add] M2–M5
@@ -432,8 +435,8 @@ pub struct RoundRecord { round: u64, advances: Vec<Advance>, chains: Vec<Chain>,
 pub async fn take(store: &Store, t: TableId, v: u64, rows: &[RowAddr], columns: &[&str]) -> Result<RecordBatch>; // [add] M3 Z-set −1, by= routing
 pub async fn scan_after(store: &Store, t: TableId, v: u64, after: Option<&Pos>, columns: &[&str])
     -> Result<BoxStream<'static, Result<RecordBatch>>>;                     // [add] M2 feeds (committed part)
-pub async fn version_diff(store: &Store, t: TableId, from: u64, to: u64) -> Result<VersionDiff>; // [add] M3 F4
-pub struct VersionDiff { deleted: Vec<(RowAddr, Pos)>, added: Vec<FileId>, cells: Vec<FileId> }
+pub async fn version_diff(store: &Store, t: TableId, from: u64, to: u64) -> Result<VersionDiff>; // [add] M3 F4; from/to are Lance versions
+pub struct VersionDiff { deleted: Vec<(RowAddr, Pos)>, added: Vec<FileId> } // cell runs between two versions come from LeaseState.files (O-D1: not in Lance manifests)
 // blobs.rs (S-data, M2)
 pub struct PackWriter;  impl PackWriter { pub fn new(id: FileId) -> Self;
     pub fn push(&mut self, hash: Key, bytes: Bytes) -> Option<Bytes /* own pack if > 4 MiB */>;
@@ -443,20 +446,20 @@ pub async fn read(store: &Store, span: Span, range: Range<u64>) -> Result<Bytes>
 // keep.rs (S-data, M3): overlay key sets and recipe masks
 pub fn mask(recipes: &[Recipe], keeps: &BTreeMap<Key, Vec<Key>>) -> Vec<(String, Vec<Key>)>;
 // compact.rs, index.rs, gc.rs (S-data, M5)
-pub async fn compact(store: &Store, t: TableId, v: u64, frags: &[File], ids: Range<u64>) -> Result<Compacted>;
-pub fn index_keys(col: &dyn Array) -> Result<Vec<Key>>;
+pub async fn compact(store: &Store, t: TableId, v: u64, frags: &[File], ids: Range<u64>) -> Result<Compacted>; // Compacted{written: Vec<FileRef>, replaced}; C commits Change{files: written} with RoundRecord.retired = replaced, and that round's manifest is a Lance Rewrite
+pub fn index_keys(col: &dyn Array) -> Result<Vec<Option<Key>>>; // None: a null, not indexed; index::find looks keys up (no range queries)
 pub async fn sweep(store: &Store, catalog: &Catalog, plan: &GcPlan) -> Result<GcReport>;
 pub fn merge_iter<P: Payload>(store: &Store, runs: Vec<Run>) -> BoxStream<'static, Result<(Key, P)>>;  // keymap.rs [add]
 // classify.rs (S-cat, M3)
-pub fn classify(plan: &LogicalPlan) -> ViewClass;  // RowLocal{driving} | SetBased{groups} | Refused(String)
+pub fn classify(plan: &LogicalPlan) -> ViewClass;  // RowLocal{driving: Vec<String> (one per UNION ALL arm), lookups: Vec<String>} | SetBased{groups} | Refused(String)
 pub fn view_reads(sql: &str, ctx: &SessionContext) -> Result<BTreeSet<String>>;
 // auth.rs, seal.rs, serve.rs (S-cat, M2)
-pub fn authorize(grant: &Grant, req: &Access) -> Result<()>;   // Grant{kind, org, hosts, policy}
+pub fn authorize(grant: &Grant, req: &Access) -> Result<()>;   // Grant{id, kind, org, hosts, policy}; Access: Connect{cert, host} | Sql{org, shared} | Job{org} | Blob{org, shared} | Actor{org} | Write{org, owner} | Run{org, op} | Admin
 pub fn seal(key: &[u8; 32], plain: &[u8]) -> Vec<u8>;  pub fn unseal(key: &[u8; 32], sealed: &[u8]) -> Result<Vec<u8>>;
 pub async fn serve_sql(store: &Store, cat: &Catalog, grant: &Grant, q: &str, p: &Params) -> Result<BoxStream<'static, Result<RecordBatch>>>;
-pub async fn serve_blob(store: &Store, grant: &Grant, hash: &str, r: Range<u64>) -> Result<BoxStream<'static, Result<Bytes>>>;
+pub async fn serve_blob(store: &Store, grant: &Grant, org: &str, at: Span, r: Range<u64>) -> Result<BoxStream<'static, Result<Bytes>>>; // at: the pack span (O-D3)
 // lease.rs, snapshot.rs (S-cat, M5)
-pub async fn acquire(store: &Store, holder: Holder, force: bool) -> Result<StoreLease>;  // _coordinator.lock, TTL 30 s
+pub async fn acquire(store: &Store, holder: Holder, force: bool) -> Result<StoreLease>;  // _coordinator.lock, TTL 30 s; Holder{id, addr, clock}
 pub async fn snapshot(cat: &Catalog, store: &Store, seq: u64) -> Result<()>;
 pub async fn restore(store: &Store, dir: &std::path::Path) -> Result<Option<std::path::PathBuf>>;
 pub async fn reconcile(store: &Store, cat: &Catalog) -> Result<u64 /* rounds re-adopted */>; // O-D11: HEADs every file of each adopted round; a missing file stops adoption at that round
@@ -540,6 +543,8 @@ pub async fn serve(c: Coordinator, clients: Listener, nodes: Listener) -> Result
 
 `publish` and `ended` become `pub(crate)` `[chg]`; `Out` and `Grant` are removed (K6).
 
+**K22: the seal key** `[add]` M2. `Config.seal_key: [u8; 32]` seals secrets and store credentials (`seal.rs`). `fg server` and fg-embed (A) read it from the file `FG_SEAL_KEY_FILE`, default `$XDG_CONFIG_HOME/fieldgraph/seal.key` (`~/.config/…`), and create it (32 random bytes, mode 0600) when missing. It never enters the store, the catalog or a snapshot (design.md: recovery publishes no plaintext secret key); a new coordinator host gets it from the operator or a join token's encrypted bootstrap. Owner may override.
+
 **Failure records in the round** `[chg]` M1. `round.rs` calls `jobs::errors(store, catalog, blocks, &[(JobId, &RecordBatch)], op)` `[have]` on the round's `Part.errors` bodies before `tables::commit`, and pushes the `Change` it returns (the `errors` system table) into the same commit. A round's errors become visible with its data, or not at all. `control::{retry, scale, drain, doctor}` are M5 and `pub(crate)`, reached through `control`.
 
 ### 5.5 fg-embed (pinned by `crates/fg-embed/tests/*.rs`)
@@ -615,7 +620,7 @@ Native code raises `fieldgraph.project.RecipeConflict`, `VersionGone` and `Permi
 | row stamp `__fg_h` | editable/append: derive(Stamp, [block i64, i u64]); 1→N child: derive(Stamp, [parent call key, i]); chain yield: derive(Stamp, [prev link key, running input digest, i]); a 1→1 cell is named by its cell key | `keys.rs` | `keys.jsonl` | add M1 / M3 |
 | `_id` hash | derive(Id, [utf8 id]) | `tables::id_keys` (move to `keys.rs`) | `keys.jsonl` | have |
 | seed | first 8 B LE of BLAKE3(`fg-seed` ‖ key), unframed; rules in core-model §5 | `keys.rs`, `worker.seed_all` | `keys.jsonl` | have |
-| blob column | O-D3: stored as struct<hash: utf8, at: fixed_size_binary(16)>, field metadata `fg=blob`. SQL and `get` show `hash`. `at` = pack id u32 LE ‖ offset u48 LE ‖ length u48 LE, filled by whoever packs the blob (node, or client append via `BlobInfo.at`) | `formats.rs`, `codec.py` | `keys.jsonl` `blob` | add M2 |
+| blob column | O-D3: stored as struct<hash: utf8, at: fixed_size_binary(16)>, field metadata `fg=blob`. SQL and `get` show `hash`. `at` = pack id u32 LE ‖ offset u48 LE ‖ length u48 LE, filled by whoever packs the blob (node, or client append via `BlobInfo.at`). `value_keys` keys a blob cell as the struct `{hash}` (tag `+s(4:hashu)`): `at` never enters a key | `formats.rs`, `codec.py` | `keys.jsonl` `blob` | add M2 |
 | literal digest | O-D9: derive(Cell, [`literal`, then per column in schema order: its name and the `value_keys` of its values, `_id` first]) | `keys.rs` | `keys.jsonl` | add M1 |
 | blob hash | BLAKE3 hex (64) of content; key-map key = first 16 B; a directory is a canonical tar (sorted paths, mtime 0, uid/gid 0) **K21** | `codec._blob`, `blobs.rs` | `keys.jsonl` `blob` | have / add M2 |
 | `index=` key | 8 B order-preserving prefix (ints sign-flipped BE, floats total-order BE, bytes zero-padded) ‖ first 8 B of the value key | `index.rs` | `keys.jsonl` | add M5 |
@@ -660,6 +665,7 @@ C0 also creates every listed new file as a stub, and declares it in its crate's 
 
 - Each figure is the sum of the file headers in docs/tests.md (15,071 in all), mapped by the rule above plus: store tests by product file; `test_auth`, `test_stores`, `test_gc` → S-cat; `test_blobs` → S-data; `test_cluster`, `test_failures`, `test_edits_during_runs`, `test_recovery`, `test_admin`, `fg-embed/tests/{fencing,maintenance}` → C; `test_expand`, `test_batch`, `test_cache_options`, `test_writers` → N-cell; streams, loops, `by`, ranks, actors → N-chain; views, follow, joins → N-view; `test_workers`, `test_gpu`, `test_control` and node host units → N-host; fg-link, fg-py, fg, `fg-embed/tests/{commit,foreign_worker,requests*}`, `test_cli`, `test_use_cases`, `test_requests` and `benches/speed/*` → A; `python/tests/*`, `test_graphs` → P.
 - C0 took 63 lines of the reserve at landing: fg-testkit +30 (request counts, requests.md parser), `keys.rs` +29 (derived-key goldens), `wire.rs` +2, `config.rs` +1, `refuse.rs` +1.
+- Reserve grants after landing (C0 steward): `refuse.rs` +14 (golden list of the MVP 2–5 `PlanError`s), `ir.rs` +11 (groups, expansion deps), `python/tests/conftest.py` +9 (`native` fixture), S-data +13 (gc, objstore, compact over its own cuts), S-cat +7 (serve, system, snapshot over its own cuts).
 - The reserve is the only slack. C0 grants it through the change protocol (§7.3), and a package that overruns takes it from its own files first.
 - C0 adds every new third-party dependency now, so `Cargo.lock` changes once: `rustls`, `tokio-rustls`, `rcgen`, `socket2`, `sha2`, `chacha20poly1305`, `zstd`, `base64`, `clap`, `pyo3`, the `object_store` `aws` feature, and optional `fuser`.
 
@@ -707,9 +713,15 @@ Every mechanism of core-model §1.1 has one owner. The files are in §7.1.
 - **Dependencies.** `object_store` uses `aws-base`, `reqwest` and `ring` (not `aws`), so no aws-lc builds. `reqwest` 0.13 uses `rustls-no-provider` and `rustls` has only `ring`: the first TLS client in a process may need `rustls::crypto::ring::default_provider().install_default()` (A, S-data). `pyo3` 0.29 (abi3-py311) is the version `arrow-pyarrow` 59 needs; `fg-py` has the `extension-module` feature, which maturin enables. `fuser` is optional (`fuse` feature of fg-node and fg-deps). `tools/budget.py` leaves `arrow-pyarrow` out of fg-deps with pyo3.
 - **Deferred `[chg]` signatures**, landed by their owner's first PR: `Coordinator::open` still returns the `Out` receiver (C); `Node::new` keeps `(store, launchers, interval, backoff)`, and `NodeConfig` sits in `host.rs` (N-host); the MVP-1 row structs lack their new columns (S-cat); `Catalog::commit` still takes `&[Advance]` beside the new `RoundRecord` (S-cat); the cell-run metadata `recipe` (§6) is not landed (S-data); `Part.ids` stays beside `Msg::Ids` (C, N-cell).
 - **Choices where this file was silent:** `NodeConfig.policy: Option<String>`; `RoundRecord.swaps: Vec<fleet::Run>`; `Param::Constant.value` is `""` until P fills it; `Exec::default()` is `fg.op`'s (retries 3, concurrency 1); `Lease::new`, `OpSpec::new` and `Default` for `Part`, `CellFile`, `DataFile`; `Embed::update` and `Embed::links` (pinned by `fg-embed/tests/commit.rs`).
-- **Not landed by C0:** goldens for the new IR variants (Rows, Actor, Stream/Result/Secret, `BatchSpec`, `LeaseIr`) beyond the Python-shared `ir.json`; a `keymap.hex` golden; a `blob` line in `keys.jsonl`; a Link-message tally in fg-testkit (A exposes the Mem carrier's message log for `requests.rs`); the `tests/conftest.py` moto counters (MVP 2).
+- **Not landed by C0:** goldens for the new IR variants (Rows, Actor, Stream/Result/Secret, `BatchSpec`, `LeaseIr`) beyond the Python-shared `ir.json`; a `keymap.hex` golden; a Link-message tally in fg-testkit (A exposes the Mem carrier's message log for `requests.rs`); the `tests/conftest.py` moto counters (MVP 2).
+- **zstd in debug builds.** `libfg_deps_dylib.so` exports Rust symbols only, so zstd's generic stream API (`encode_all`, `decode_all`, `stream::*`), instantiated in a downstream crate, calls C symbols the dylib keeps local and fails to link. Use `zstd::bulk`, whose functions are compiled inside the dylib.
 - **Build trap.** earlyoom kills the opt-3 `lance` compile at full parallelism on 21 GB machines: build cold with `-j 2`. Never build `fg-deps-dylib` by `--manifest-path` (it makes its own lock file and target).
 
 ## 9. Pending (contract change requests)
 
-None.
+Waiting on the fg-model budget (2702 / 2670) and the lead's answer on literals in other packages' files:
+- `LeaseState.chains: Vec<ChainStart { call_key, block, from, links: Vec<LinkRecord> }>` M3 (N-chain R1).
+- `Yield.read`, `Checkpoint.read: Vec<u64>`: rows consumed per stream parameter in the current pass M3 (N-chain R6).
+- `CellRun.recipe: Key` M1, written as cell-run metadata `recipe` (S-data 8, N-cell 7).
+- `LeaseState.blobs: Vec<RunRef>`: the `blob` key-map runs at V, so a node can locate a blob by hash (`Calls::blob`, `Env.bundle`) M2 (N-cell, N-host R6).
+- `tests/conftest.py` `cluster` fixture (`.nodes[i].pid`, `.restart(i)`), with the MVP 2 `Cluster` helper (N-view).

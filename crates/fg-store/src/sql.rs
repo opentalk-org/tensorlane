@@ -21,6 +21,7 @@ use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer, Word};
 use fg_model::ids::{JobId, TableId};
+use fg_model::record::TableKind;
 use fg_model::{Error, Result};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
@@ -156,6 +157,9 @@ impl SchemaProvider for Tables {
     }
 
     async fn table(&self, name: &str) -> DfResult<Option<Arc<dyn TableProvider>>> {
+        if !self.table_exist(name) {
+            return Ok(None);
+        }
         let table = self.open(name).await.map_err(|e| DataFusionError::External(Box::new(e)))?;
         Ok(table.map(|t| Arc::new(t) as Arc<dyn TableProvider>))
     }
@@ -167,14 +171,30 @@ impl SchemaProvider for Tables {
 
 /// A session over the store: user tables, `fg.*` and the extra functions.
 pub async fn context(store: &Store, catalog: &Catalog) -> Result<SessionContext> {
+    context_as(store, catalog, None).await
+}
+
+/// `context` for a session of `org` (`None`: no token or an owner token): `fg.projects` and
+/// `fg.nodes` show only what it may see.
+pub(crate) async fn context_as(
+    store: &Store,
+    catalog: &Catalog,
+    org: Option<&str>,
+) -> Result<SessionContext> {
     // Strings stay `Utf8`, as stored and as clients read them.
     let config = SessionConfig::new().set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false);
     let mut ctx = SessionContext::new_with_config(config);
-    let names = catalog.tables().await?.into_iter().map(|t| t.name).filter(|n| n != system::ERRORS).collect();
+    let tables = catalog.tables().await?.into_iter();
+    let names = tables.filter(|t| t.kind != TableKind::System).map(|t| t.name).collect();
     let tables = Tables { store: store.clone(), catalog: catalog.clone(), names };
     let default = ctx.catalog("datafusion").expect("the default catalog exists");
     default.register_schema("public", Arc::new(tables)).ctx("sql")?;
-    default.register_schema("fg", Arc::new(system::Fg::new(store.clone(), catalog.clone()))).ctx("sql")?;
+    default
+        .register_schema(
+            "fg",
+            Arc::new(system::Fg::new(store.clone(), catalog.clone(), org.map(str::to_owned))),
+        )
+        .ctx("sql")?;
     functions::register(&mut ctx)?;
     Ok(ctx)
 }
@@ -200,13 +220,30 @@ pub async fn stream(
     q: &str,
     params: &Params,
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
-    let batches = plan(store, catalog, q, params).await?.execute_stream().await.ctx("sql")?;
+    stream_as(store, catalog, None, q, params).await
+}
+
+/// `stream` in a session of `org` (`context_as`).
+pub(crate) async fn stream_as(
+    store: &Store,
+    catalog: &Catalog,
+    org: Option<&str>,
+    q: &str,
+    params: &Params,
+) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+    let batches = plan(store, catalog, org, q, params).await?.execute_stream().await.ctx("sql")?;
     Ok(batches.map(|b| b.ctx("sql")).boxed())
 }
 
 /// The planned query; only queries plan.
-pub(crate) async fn plan(store: &Store, catalog: &Catalog, q: &str, params: &Params) -> Result<DataFrame> {
-    let ctx = context(store, catalog).await?;
+pub(crate) async fn plan(
+    store: &Store,
+    catalog: &Catalog,
+    org: Option<&str>,
+    q: &str,
+    params: &Params,
+) -> Result<DataFrame> {
+    let ctx = context_as(store, catalog, org).await?;
     let only_queries =
         SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
     let invalid = |e: DataFusionError| Error::Invalid(e.to_string());

@@ -1,4 +1,5 @@
 use super::*;
+use arrow_array::cast::AsArray;
 use fg_model::{Error, formats::Span, ids::FileId, rpc::TokenKind};
 use futures::TryStreamExt;
 
@@ -35,5 +36,31 @@ async fn serve_streams_arrow_and_bytes_after_auth() -> Result<()> {
         serve_sql(&store, &cat, &node, q, &Params::None).await.is_err(),
         "nodes serve, they do not query"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn fleet_tables_scope_by_token() -> Result<()> {
+    let s = fg_testkit::TempStore::default();
+    let store = Store::new(std::sync::Arc::new(s.faults.clone()), &s.url)?;
+    let cat = Catalog::open(s.dir.path().join("c").to_str().unwrap()).await?;
+    let crate::catalog::Pool::Lite(pool) = &cat.pool else { unreachable!() };
+    let fleet = "INSERT INTO projects VALUES (1, 'local', 'p1', 's', 1, NULL), (2, 'other', 'p2', 's', 1, NULL);
+        INSERT INTO tokens VALUES ('t0', 'node', 'local', '[]', NULL, '', 1, NULL),
+          ('t1', 'node', NULL, '[]', NULL, '', 1, NULL), ('t2', 'node', 'other', '[]', NULL, '', 1, NULL);
+        INSERT INTO nodes SELECT 'n' || substr(id, 2), 'h', '[]', 1, 0, '1G', '1G', 'v', id, 1, 1, 1 FROM tokens";
+    sqlx::raw_sql(fleet).execute(pool).await.unwrap();
+    let first = async |g: &Grant, q: &str| -> Result<Vec<String>> {
+        let b: Vec<RecordBatch> = serve_sql(&store, &cat, g, q, &Params::None).await?.try_collect().await?;
+        Ok(b.iter()
+            .flat_map(|b| b.column(0).as_string::<i32>().iter().map(|v| v.unwrap().to_owned()))
+            .collect())
+    };
+    let (q, owner) = ("SELECT * FROM fg.projects", Grant { org: None, ..grant(TokenKind::Owner, "") });
+    assert_eq!(first(&owner, q).await?, ["p1", "p2"]);
+    assert_eq!(first(&owner, "SELECT * FROM fg.nodes").await?, ["n0", "n1", "n2"]);
+    assert_eq!(first(&grant(TokenKind::Client, LOCAL_ORG), q).await?, ["p1"]);
+    let nodes = first(&grant(TokenKind::Client, LOCAL_ORG), "SELECT * FROM fg.nodes").await?;
+    assert_eq!(nodes, ["n0", "n1"], "the org's nodes and fleet-wide ones");
     Ok(())
 }

@@ -13,6 +13,7 @@ use fg_model::Result;
 use fg_model::fleet::Project;
 use fg_model::formats::Span;
 use fg_model::record::Query;
+use fg_model::rpc::TokenKind;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use std::ops::Range;
@@ -39,7 +40,8 @@ pub async fn serve_sql(
     p: &Params,
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
     authorize(grant, &Access::Sql { org: &org(cat).await?, shared: &[] })?;
-    sql::stream(store, cat, q, p).await
+    let scope = (grant.kind != TokenKind::Owner).then_some(grant.org.as_deref()).flatten();
+    sql::stream_as(store, cat, scope, q, p).await
 }
 
 /// Bytes `r` of the blob at `at` (its pack location, O-D3), for `grant` reading as `org`;

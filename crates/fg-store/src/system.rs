@@ -1,11 +1,12 @@
-//! System tables (`fg.*`). `fg.errors` is a dataset of the store, read through the overlay; the
-//! others come through one generic catalog provider. Each table is its Arrow schema and
+//! System tables (`fg.*`). `fg.errors`, `fg.calls` and `fg.logs` are datasets of the store (tables
+//! of kind `system`), read through the overlay; the others come through one generic catalog
+//! provider, `fg.projects` and `fg.nodes` scoped to the session's org. Each table is its Arrow schema and
 //! one catalog query whose columns come in schema order; nested columns come as JSON text. Rows
 //! become Arrow through `arrow-json`, so no table has code of its own. Queries collect the rows
 //! before an outer filter or limit applies (system-tables.md).
 
 use crate::Ctx;
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, on};
 use crate::objstore::Store;
 use crate::overlay::OverlayTable;
 use arrow_array::cast::AsArray;
@@ -14,11 +15,14 @@ use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
 use async_trait::async_trait;
 use datafusion::catalog::{MemTable, SchemaProvider, TableProvider};
 use datafusion::error::{DataFusionError, Result as DfResult};
+use datafusion::prelude::{SessionContext, ident, lit};
+use datafusion::scalar::ScalarValue;
 use fg_model::ids::{JobId, Pos, TableId, pos_type};
 use fg_model::record::{TableKind, Time};
 use fg_model::{Error, Result};
 use lance::deps::datafusion;
 use serde_json::{Map, Value};
+use sqlx::query_scalar;
 use std::sync::Arc;
 
 /// `(name, columns, catalog query)`. Columns are `name type`, `?` marking nullable ones.
@@ -27,7 +31,7 @@ const TABLES: &[(&str, &str, &str)] = &[
         "versions",
         "table_name utf8, version i64, job utf8?, committed ts?, rows i64",
         "SELECT t.name, v.version, v.job, v.committed, v.rows FROM versions v
-         JOIN tables t ON t.id = v.table_id WHERE t.name <> 'fg.errors' ORDER BY t.name, v.version",
+         JOIN tables t ON t.id = v.table_id WHERE t.kind <> 'system' ORDER BY t.name, v.version",
     ),
     (
         "recipes",
@@ -41,15 +45,15 @@ const TABLES: &[(&str, &str, &str)] = &[
         "name utf8, kind utf8, doc utf8?, op utf8?, columns columns?, rows u64?, bytes u64?,
          defined_in_job utf8?, defined ts?, project utf8, org utf8, shared list",
         "SELECT t.name, t.kind, NULL, NULL,
-           (SELECT json_group_array(json_object('name', r.column_name, 'type',
+           coalesce((SELECT json_group_array(json_object('name', r.column_name, 'type',
               (SELECT value_type FROM files f WHERE f.table_id = r.table_id
                AND f.column_name = r.column_name AND f.op_key = r.op_key ORDER BY version DESC LIMIT 1)))
             FROM recipes r WHERE r.table_id = t.id AND r.defined = (SELECT max(defined) FROM recipes
-              WHERE table_id = r.table_id AND column_name = r.column_name)),
+              WHERE table_id = r.table_id AND column_name = r.column_name)), '[]'),
            (SELECT CAST(sum(rows) AS BIGINT) FROM versions v WHERE v.table_id = t.id), NULL,
            (SELECT job FROM recipes WHERE table_id = t.id ORDER BY defined DESC LIMIT 1),
            t.defined, 'local', 'local', '[]'
-         FROM tables t WHERE t.name <> 'fg.errors' ORDER BY t.name",
+         FROM tables t WHERE t.kind <> 'system' AND t.dropped IS NULL ORDER BY t.name",
     ),
     (
         "jobs",
@@ -109,6 +113,11 @@ fn data_type(name: &str) -> DataType {
         "u64" => DataType::UInt64,
         "bool" => DataType::Boolean,
         "ts" => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+        "map" => {
+            let entries =
+                Fields::from(vec![field("key", DataType::Utf8, false), field("value", DataType::Utf8, true)]);
+            DataType::Map(Arc::new(Field::new("entries", DataType::Struct(entries), false)), false)
+        }
         "list" => DataType::List(utf8()),
         "columns" => {
             let names = ["name", "type", "op", "doc"].map(|n| field(n, DataType::Utf8, n != "name"));
@@ -171,6 +180,12 @@ pub fn schema(columns: &str) -> Schema {
 
 /// The rows of system table `name`.
 pub async fn rows(catalog: &Catalog, name: &str) -> Result<Option<RecordBatch>> {
+    rows_as(catalog, name, None).await
+}
+
+/// The rows of `name` as a session of `org` sees them (`None`: no token or an owner token, which
+/// see everything): the org's projects, and the nodes of its tokens or of fleet-wide ones.
+async fn rows_as(catalog: &Catalog, name: &str, org: Option<&str>) -> Result<Option<RecordBatch>> {
     let Some((_, columns, sql)) = TABLES.iter().find(|t| t.0 == name) else {
         return Ok(None);
     };
@@ -190,22 +205,66 @@ pub async fn rows(catalog: &Catalog, name: &str) -> Result<Option<RecordBatch>> 
         }
         objects.push(object);
     }
+    if let Some(org) = org {
+        let sql =
+            "SELECT n.id FROM nodes n JOIN tokens t ON t.id = n.token WHERE t.org IS NULL OR t.org = $1";
+        let nodes: Vec<String> = match name {
+            "nodes" => on!(catalog, p => query_scalar(sql).bind(org).fetch_all(p).await).ctx("fg.nodes")?,
+            _ => vec![],
+        };
+        objects.retain(|o| match name {
+            "projects" => o["org"] == org,
+            "nodes" => nodes.iter().any(|n| o["id"] == n.as_str()),
+            _ => true,
+        });
+    }
     let mut decoder = arrow_json::ReaderBuilder::new(schema.clone()).build_decoder()?;
     decoder.serialize(&objects)?;
     let batch = decoder.flush()?.unwrap_or_else(|| RecordBatch::new_empty(schema));
     Ok(Some(batch))
 }
 
-/// The catalog table of the `fg.errors` dataset: failure records committed in rounds like any
-/// table's files (core-model §2 "Call records"), and never a user table.
+/// The system datasets: call records committed in rounds like any table's files (core-model §2
+/// "Call records"), never user tables. Failure records stay in the Part body (`error_rows`);
+/// calls and logs come as files on the publish stream of their table (contracts K9).
 pub const ERRORS: &str = "fg.errors";
+pub const CALLS: &str = "fg.calls";
+pub const LOGS: &str = "fg.logs";
 
-/// The columns of `fg.errors` before `_id` and `_pos`, as its dataset stores them.
-const ERROR_COLUMNS: &str = "job utf8?, op utf8?, call utf8?, attempts u32?, error_type utf8?, message utf8?, traceback utf8?, time ts?";
+/// `(name, columns before _id and _pos)`; a dataset stores all but `UNSTORED`.
+const DATASETS: [(&str, &str); 3] = [
+    (ERRORS, "job utf8?, op utf8?, call utf8?, attempts u32?, error_type utf8?, message utf8?, traceback utf8?, time ts?"),
+    (
+        CALLS,
+        "id utf8?, job utf8?, op utf8?, op_key utf8?, call_key utf8?, partition u32?, worker utf8?, attempt u32?,
+         started ts?, finished ts?, status utf8?, rows_in u64?, rows_out u64?, rows_cached u64?, cursor utf8?,
+         gpu_seconds f64?, wait_s f64?, blob_s f64?, worker_s f64?, transfer_s f64?, bytes_in u64?, bytes_out u64?,
+         args map?",
+    ),
+    (LOGS, "job utf8?, op utf8?, worker utf8?, process utf8?, time ts?, stream utf8?, line utf8?"),
+];
+const UNSTORED: &[&str] = &["cursor"];
 
-/// The `fg.errors` dataset's table, created on first use.
+fn columns(name: &str) -> &'static str {
+    DATASETS.iter().find(|d| d.0 == name).expect("a system dataset").1
+}
+
+/// The schema dataset `name` stores (all its columns but `UNSTORED` ones).
+pub fn stored_schema(name: &str) -> Schema {
+    let all = schema(columns(name));
+    Schema::new(
+        all.fields().iter().filter(|f| !UNSTORED.contains(&f.name().as_str())).cloned().collect::<Fields>(),
+    )
+}
+
+/// The table of system dataset `name` (`ERRORS`, `CALLS`, `LOGS`), created on first use.
+pub async fn system_table(catalog: &Catalog, name: &str) -> Result<TableId> {
+    columns(name);
+    catalog.table(name, TableKind::System).await
+}
+
 pub async fn errors_table(catalog: &Catalog) -> Result<TableId> {
-    catalog.table(ERRORS, TableKind::Op).await
+    system_table(catalog, ERRORS).await
 }
 
 /// Rows of `fg.errors` from the failure records of job `job` (`_id`, `column`, `error_type`,
@@ -240,57 +299,66 @@ pub fn error_rows(
         Arc::new(column("_id")?.clone()),
         Arc::new(Pos::to_arrow(&pos)),
     ]);
-    let mut fields = schema(ERROR_COLUMNS).fields().to_vec();
+    let mut fields = schema(self::columns(ERRORS)).fields().to_vec();
     fields[columns.len() - 1] = Arc::new(Field::new("_pos", pos_type(), true));
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
 
-/// The `fg` schema.
+/// The `fg` schema, as a session of `org` sees it (`rows_as`).
 #[derive(Debug)]
 pub(crate) struct Fg {
     store: Store,
     catalog: Catalog,
+    org: Option<String>,
 }
 
 impl Fg {
-    pub(crate) fn new(store: Store, catalog: Catalog) -> Fg {
-        Fg { store, catalog }
+    pub(crate) fn new(store: Store, catalog: Catalog, org: Option<String>) -> Fg {
+        Fg { store, catalog, org }
     }
 
-    /// `fg.errors`: its dataset through the overlay, or no rows before the first failure.
-    async fn errors(&self) -> Result<Arc<dyn TableProvider>> {
-        let t = self.catalog.table_id(ERRORS).await?;
-        let head = match t {
+    /// Dataset `name` through the overlay, with its unstored columns as nulls; no rows before
+    /// its first commit.
+    async fn dataset(&self, name: &str) -> Result<Arc<dyn TableProvider>> {
+        let all = Arc::new(schema(columns(name)));
+        let head = match self.catalog.table_id(name).await? {
             Some(t) => self.catalog.head(t).await?.map(|v| (t, v)),
             None => None,
         };
         let Some((t, v)) = head else {
-            let schema = Arc::new(schema(ERROR_COLUMNS));
-            return Ok(Arc::new(MemTable::try_new(schema, vec![vec![]]).ctx("fg.errors")?));
+            return Ok(Arc::new(MemTable::try_new(all, vec![vec![]]).ctx(name)?));
         };
-        Ok(Arc::new(OverlayTable::open(&self.store, &self.catalog, t, Some(v)).await?))
+        let overlay = Arc::new(OverlayTable::open(&self.store, &self.catalog, t, Some(v)).await?);
+        let null = |f: &Field| ScalarValue::try_from(f.data_type()).map(|n| lit(n).alias(f.name()));
+        let exprs = all.fields().iter().map(|f| match UNSTORED.contains(&f.name().as_str()) {
+            true => null(f),
+            false => Ok(ident(f.name())),
+        });
+        let frame = SessionContext::new().read_table(overlay).ctx(name)?;
+        Ok(frame.select(exprs.collect::<DfResult<Vec<_>>>().ctx(name)?).ctx(name)?.into_view())
     }
 }
 
 #[async_trait]
 impl SchemaProvider for Fg {
     fn table_names(&self) -> Vec<String> {
-        TABLES.iter().map(|t| t.0.to_owned()).chain(["errors".to_owned()]).collect()
+        let datasets = DATASETS.iter().map(|d| d.0.trim_start_matches("fg.").to_owned());
+        TABLES.iter().map(|t| t.0.to_owned()).chain(datasets).collect()
     }
 
     async fn table(&self, name: &str) -> DfResult<Option<Arc<dyn TableProvider>>> {
         let external = |e: Error| DataFusionError::External(Box::new(e));
-        if name == "errors" {
-            return self.errors().await.map(Some).map_err(external);
+        if DATASETS.iter().any(|d| d.0.strip_prefix("fg.") == Some(name)) {
+            return self.dataset(&format!("fg.{name}")).await.map(Some).map_err(external);
         }
-        let Some(batch) = rows(&self.catalog, name).await.map_err(external)? else {
+        let Some(batch) = rows_as(&self.catalog, name, self.org.as_deref()).await.map_err(external)? else {
             return Ok(None);
         };
         Ok(Some(Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]])?)))
     }
 
     fn table_exist(&self, name: &str) -> bool {
-        name == "errors" || TABLES.iter().any(|t| t.0 == name)
+        self.table_names().iter().any(|n| n == name)
     }
 }
 

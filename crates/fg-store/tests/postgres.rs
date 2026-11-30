@@ -24,9 +24,14 @@ fn advance(table: TableId, from: Option<u64>) -> Advance {
     Advance { table, from, to, lance: Some(to), kind, rows: 1, job, files, coverage }
 }
 
+/// The rows of `b` as text, without its timestamps (each backend stamps its own clock).
+fn content(b: arrow_array::RecordBatch) -> String {
+    let at = |i: &usize| !matches!(b.column(*i).data_type(), arrow_schema::DataType::Timestamp(..));
+    format!("{:?}", b.project(&(0..b.num_columns()).filter(at).collect::<Vec<_>>()).unwrap())
+}
+
 async fn exercise(c: &Catalog) -> Result<String> {
-    let t = c.create_table("t").await?;
-    let (k1, k2) = (Key([1; 16]), Key([2; 16]));
+    let (t, k1, k2) = (c.create_table("t").await?, Key([1; 16]), Key([2; 16]));
     let (kind, status, job, op_key) = (ChainKind::Source, ChainStatus::Open, JobId(3), k2);
     let chain = Chain { call_key: k1, table_id: t, op_key, block: 0, kind, status, links: 2, job, seed: 7 };
     let link = |k: u64, hi: i64, end: bool| LinkRow {
@@ -43,11 +48,10 @@ async fn exercise(c: &Catalog) -> Result<String> {
         job,
         committed: Time(1),
     };
-    let (chains, links) = (vec![chain], vec![link(0, 9, false), link(1, 19, true)]);
-    let advances = vec![advance(t, None)];
-    c.commit(&RoundRecord { round: 1, advances, chains, links, ..Default::default() }).await?;
-    let (org, name, created) = ("o".to_owned(), "s".to_owned(), Time(2));
-    let secret = Secret { org, name, sealed: vec![0, 255], version: 1, created };
+    let (links, advances) = (vec![link(0, 9, false), link(1, 19, true)], vec![advance(t, None)]);
+    c.commit(&RoundRecord { round: 1, advances, chains: vec![chain], links, ..Default::default() }).await?;
+    let secret =
+        Secret { org: "o".into(), name: "s".into(), sealed: vec![0, 255], version: 1, created: Time(2) };
     c.put(&[secret.clone(), Secret { name: "z".into(), ..secret }]).await?;
     let filter = Some("org = ? AND name <> '?'".into());
     let q = Query { filter, binds: vec!["o".into()], ..Default::default() };
@@ -57,7 +61,7 @@ async fn exercise(c: &Catalog) -> Result<String> {
         (c.chains(&[k1, k2]).await?, at(3).await, at(10).await, at(40).await, ranks, c.keeps(k1).await?);
     let names = ["versions", "recipes", "tables", "jobs", "ops", "workers", "edges", "projects", "nodes"];
     let system = try_join_all(names.map(|n| fg_store::system::rows(c, n))).await?;
-    let system: Vec<_> = system.iter().map(|b| b.as_ref().map(|b| b.num_rows())).collect();
+    let system: Vec<_> = system.into_iter().flatten().map(content).collect();
     Ok(format!("{:?} {reads:?} {:?} {system:?}", c.rows::<Secret>(q).await?, c.head_row(t).await?))
 }
 
@@ -90,11 +94,7 @@ async fn postgres_keeps_every_row_of_5000_concurrent_appends() -> Result<()> {
     ids.sort();
     assert_eq!(ids, (1..=5000).collect::<Vec<_>>(), "counters hand out each id once");
     for t in tables {
-        assert_eq!(
-            (c.versions(t).await?.len(), c.head(t).await?),
-            (1250, Some(1250)),
-            "none lost or doubled"
-        );
+        assert_eq!((c.versions(t).await?.len(), c.head(t).await?), (1250, Some(1250)), "lost or doubled");
     }
     Ok(())
 }
