@@ -25,6 +25,7 @@ use fg_model::{Error, Result};
 use fg_store::cellrun_io::Ref;
 use fg_store::objstore::Store;
 use futures::future::BoxFuture;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
@@ -222,21 +223,10 @@ impl Node {
 
     /// Runs `lease` over the committed rows of its input at the lease version, then the live edge
     /// events of `input`, publishing on `publish` and sending computed rows to `out`; `control`
-    /// carries the lease's `Notice`, `Followers` and `Steal`. Returns `Ended.last` once every part
+    /// carries the lease's `Notice`, `Followers` and `Steal`, and steals answer `Stolen` on `replies`.
+    /// Returns `Ended.last` once every part
     /// is committed. Worker failures become failure records; an error here fails the lease, never
     /// the node.
-    pub(crate) async fn run_lease(
-        &self,
-        lease: Lease,
-        input: mpsc::Receiver<Msg>,
-        control: mpsc::Receiver<Msg>,
-        publish: Stream,
-        out: mpsc::Sender<Msg>,
-    ) -> Result<Vec<(TableId, u64)>> {
-        self.run_replying(lease, input, (control, None), publish, out).await
-    }
-
-    /// `run_lease` whose steals answer `Stolen` on `replies`.
     pub(crate) async fn run_replying(
         &self,
         lease: Lease,
@@ -253,7 +243,8 @@ impl Node {
         let mut p = Publisher::new(lease.generation, lease.table, publish, outbox.clone());
         p.notice(&lease.state.files.iter().map(|f| f.id).collect::<Vec<_>>());
         p.probed(lease.heads.iter().find(|h| h.1 == lease.table).and_then(|h| h.2).unwrap_or(0));
-        let drivers = build(self, &lease, &ir).await?;
+        let dir = self.host.tmp.call()?;
+        let drivers = build(self, &lease, &ir, dir.path()).await?;
         let (feed, queue) = crate::feed::feed(self.store.clone(), &lease, &drivers, input)?;
         let ms = |a: &AtomicU64| Duration::from_millis(a.load(Relaxed));
         let ((rows, pushed), (followers, set)) = (mpsc::channel(QUEUE), mpsc::channel(QUEUE));
@@ -270,36 +261,23 @@ impl Node {
     }
 }
 
-/// The chain drivers of a lease: a `Range` per source or stream call (a value op, or a
-/// row-producing op with no row input) and `Buckets` per `by=` call. Each starts fresh at link 0:
-/// the lease carries no stored link decisions yet.
-pub(crate) async fn chains(node: &Node, lease: &Lease, ir: &LeaseIr) -> Result<Vec<Box<dyn Driver>>> {
-    let mut drivers: Vec<Box<dyn Driver>> = vec![];
-    for (spec, call_key, by) in crate::feed::calls(lease, ir)? {
-        let host: Arc<dyn crate::bucket::Host> =
-            Arc::new(crate::upload::Calls(node.worker_slots(&lease.env, &spec.op, 1).await?));
-        let block = lease.blocks.start;
-        drivers.push(match by {
-            Some(by) => Box::new(crate::bucket::Buckets::new(spec, host, call_key, &by, block, vec![])),
-            None => Box::new(crate::range::Range::new(
-                spec,
-                host,
-                crate::chain::Start { call_key, block, ..Default::default() },
-            )),
-        });
-    }
-    Ok(drivers)
-}
-
-/// The drivers of a lease: the 1→N driver, the chain drivers, and the Cell driver for its 1→1 ops.
-pub(crate) async fn build(node: &Node, lease: &Lease, ir: &LeaseIr) -> Result<Vec<Box<dyn Driver>>> {
+/// The drivers of a lease: the 1→N driver, the chain drivers, a view's or writer's, and the Cell
+/// driver for its 1→1 ops.
+pub(crate) async fn build(
+    node: &Node,
+    lease: &Lease,
+    ir: &LeaseIr,
+    dir: &Path,
+) -> Result<Vec<Box<dyn Driver>>> {
     let mut drivers: Vec<Box<dyn Driver>> = vec![];
     if let Some(spec) = crate::feed::expansion(lease, ir)? {
         let slots = node.worker_slots(&lease.env, &spec.op, 1).await?;
         let v = lease.lance.iter().find(|l| l.0 == lease.table).map(|l| (lease.table, l.1));
         drivers.push(Box::new(crate::expand::Expand::new(spec, slots, v)));
     }
-    drivers.extend(chains(node, lease, ir).await?);
+    drivers.extend(crate::drivers::chains(node, lease, ir).await?);
+    drivers.extend(crate::drivers::view(node, lease, ir, dir).await?);
+    drivers.extend(crate::drivers::writer(lease, ir)?);
     let mut columns = vec![];
     for stage in crate::feed::stages(lease, ir)? {
         let slots = node.worker_slots(&lease.env, &stage.op, stage.slots).await?;
@@ -367,6 +345,7 @@ async fn stages(
     sink.publisher.settled().await?;
     Ok(sink.publisher.seq())
 }
+
 
 #[cfg(test)]
 #[path = "tests/engine.rs"]

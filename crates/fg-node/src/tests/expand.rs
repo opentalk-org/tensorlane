@@ -57,7 +57,7 @@ async fn expander(per: usize) -> Link {
                         start as i64..(start + per).min(x * 1000) as i64,
                     ));
                     let body = RecordBatch::try_from_iter([("v", v)]).unwrap();
-                    s.send(Msg::Yield(Yield { row: 0, body })).await.unwrap();
+                    s.send(Msg::Yield(Yield { row: 0, read: vec![], body })).await.unwrap();
                 }
                 drop(s.send(Msg::Mark(Mark::End)).await);
             });

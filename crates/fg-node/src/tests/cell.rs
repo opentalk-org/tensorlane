@@ -109,3 +109,17 @@ async fn the_hit_cache_holds_runs_within_its_budget() {
         assert_eq!(cached, [held], "one run fits the budget");
     }
 }
+
+#[tokio::test]
+async fn an_all_null_output_column_takes_the_computed_type() {
+    let (st, input) = rows(&[(5, 0, 1)]);
+    let y: ArrayRef = arrow_array::new_null_array(&arrow_schema::DataType::Null, 1);
+    let mut fields: Vec<_> = input.schema().fields().iter().map(|f| (**f).clone()).collect();
+    fields.push(arrow_schema::Field::new("y", arrow_schema::DataType::Null, true));
+    let mut columns = input.columns().to_vec();
+    columns.push(y);
+    let input = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns).unwrap();
+    let d = column(st, vec![worker(&Faults::default(), double).await], store());
+    let done = d.compute(input).await.unwrap();
+    assert_eq!(done.batch.column_by_name("y").unwrap().as_primitive::<Int64Type>().value(0), 2);
+}

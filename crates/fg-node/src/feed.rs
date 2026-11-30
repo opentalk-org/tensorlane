@@ -7,17 +7,13 @@
 //! across the switch.
 
 use crate::batcher::Policy;
-use crate::chain::{Spec as ChainSpec, Stream as ChainStream};
 use crate::engine::{Driver, Event, InputSpec, Lease};
 use crate::expand::Spec;
-use arrow_array::RecordBatchOptions;
 use arrow_array::cast::AsArray;
 use arrow_array::{BooleanArray, RecordBatch};
-use arrow_schema::Schema;
 use fg_logic::ir::{self, LeaseIr, Name, Node, OpSpec, Param};
 use fg_logic::keys;
 use fg_model::ids::{FileId, Key, Pos, TableId};
-use fg_model::record::ChainKind;
 use fg_model::record::{Coverage, File};
 use fg_model::wire::{Mark, Msg, RunRef};
 use fg_model::{Error, Result};
@@ -103,54 +99,12 @@ pub(crate) fn stages(lease: &Lease, ir: &LeaseIr) -> Result<Vec<Stage>> {
         st.coverage = state.coverage.iter().filter(|c| c.table_id == lease.table).cloned().collect();
         let runs = state.cache.iter().filter(|(k, _)| st.keys.contains(k));
         st.cache = runs.flat_map(|(k, runs)| runs.iter().map(|r| cache_file(r, *k, column))).collect();
+        eprintln!("DBGS keys {:?} cache {:?} state {:?}", st.keys, st.cache.len(), state.cache.iter().map(|c| (c.0, c.1.len())).collect::<Vec<_>>());
         let workers = lease.env.workers.iter().find(|w| w.ops.iter().any(|l| l.op == op.name));
         st.slots = workers.map_or(1, |w| w.count.max(1) as usize);
         stages.push(st);
     }
     Ok(stages)
-}
-
-/// The chain calls of a lease: their spec, call key and `by=` column.
-pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<(ChainSpec, Key, Option<String>)>> {
-    let mut calls = vec![];
-    for name in &ir.run {
-        let (op, params, constants, by, value) = match (name, ir.graph.nodes.get(name)) {
-            (Name::Value(v), Some(Node::Value { op, params, constants })) => {
-                (op, params, constants, None, Some(v))
-            }
-            (_, Some(Node::Rows { op, params, constants, over: None, by, .. })) => {
-                (op, params, constants, by.as_ref(), None)
-            }
-            _ => continue,
-        };
-        let head = |t: &str| lease.heads.iter().find(|h| h.0 == t);
-        let (mut streams, mut others, mut keys) = (vec![], vec![], vec![]);
-        for (param, p) in params {
-            let Param::Stream { table, column, .. } = p else {
-                others.push((param.clone(), p.clone()));
-                continue;
-            };
-            let h = head(table.as_str())
-                .ok_or_else(|| Error::Invalid(format!("the lease has no head of {table}")))?;
-            keys.push(keys::stream_key(h.1, column.as_deref()));
-            let (param, table, columns) = (param.clone(), table.clone(), column.iter().cloned().collect());
-            streams.push(ChainStream { param, table, id: h.1, columns });
-        }
-        let one = RecordBatchOptions::new().with_row_count(Some(1));
-        let args = crate::stamp::args(
-            &others,
-            &RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &one)?,
-            &[0],
-        )?;
-        let call_key = keys::cell_key(&op.op_key, &constants.0, &keys);
-        let read_version =
-            streams.first().and_then(|s| head(s.table.as_str())).and_then(|h| h.2).unwrap_or(0);
-        let kind = if streams.is_empty() { ChainKind::Source } else { ChainKind::Stream };
-        let (op, value, retries) = (op.clone(), value.cloned(), op.exec.retries);
-        let spec = ChainSpec { op, kind, streams, args, read_version, value, retries };
-        calls.push((spec, call_key, by.cloned()));
-    }
-    Ok(calls)
 }
 
 /// The 1→N op of a lease, if it runs one: a row-producing op over a driving table.
@@ -264,7 +218,7 @@ fn committed(
         let (store, files, recipes, columns) =
             (store.clone(), files.clone(), recipes.clone(), columns.clone());
         async move {
-            let rows = fg_store::tables::fragment_rows(&store, t, v, f, files, recipes).await?;
+            let rows = fg_store::tables::fragment_rows(&store, t, v, f, files, recipes, None).await?;
             Ok::<_, Error>(rows.map(move |b| Ok((f, project(b?, &columns)?))))
         }
     });

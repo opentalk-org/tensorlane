@@ -1,8 +1,10 @@
 use super::*;
 use crate::cell::Cell;
+use crate::stamp::calls;
 use arrow_array::{ArrayRef, Int64Array, StringArray};
 use fg_logic::ir::{GraphSpec, OpSpec};
 use fg_model::ids::{GenId, JobId};
+use fg_model::record::ChainKind;
 use fg_model::wire::{Mark, Work};
 use fg_store::catalog::Catalog;
 use std::sync::Arc;

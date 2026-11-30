@@ -120,10 +120,21 @@ async fn parent_index_evicts_on_advanced() {
     assert_eq!(show(v.rows(0, &children).await.unwrap()), ["c0,1:1@[0, 0]"]);
     assert_eq!((v.held(0), v.held(1)), (1, 2));
     // Every child below [1] has arrived, so p0 can match nothing more; p1 can.
-    v.advanced(0, &Pos(vec![1])).unwrap();
+    v.advanced(0, &Pos(vec![1])).await.unwrap();
     assert_eq!(v.held(1), 1);
-    v.advanced(1, &Pos(vec![1])).unwrap();
+    v.advanced(1, &Pos(vec![1])).await.unwrap();
     assert_eq!(v.held(0), 0);
+    // Spilled: p0's run leaves whole, p1 is filtered out of the run it shares with p2.
+    let (mut v, _s) = view(sql, &[("c", "_parent"), ("p", "g")]).await;
+    let p2 = ("p2", "", 3, 1, &[2][..]);
+    for ps in [vec![("p0", "", 1, 1, &[0][..])], vec![("p1", "", 2, 1, &[1]), p2]] {
+        v.rows(1, &edge("g", &ps)).await.unwrap();
+    }
+    let runs = v.runs();
+    v.advanced(0, &Pos(vec![2])).await.unwrap();
+    assert_eq!(v.runs(), runs - 1);
+    let late = [("c9", "p0", 0, 1, &[0, 9][..]), ("c8", "p1", 0, 1, &[1, 8]), ("c2", "p2", 0, 1, &[2, 0])];
+    assert_eq!(show(v.rows(0, &edge("_parent", &late)).await.unwrap()), ["c2,3:1@[2, 0]"]);
 }
 
 #[tokio::test]
@@ -251,40 +262,42 @@ async fn stored_edits_rejoin_only_the_rows_they_touch() {
 }
 
 #[tokio::test]
-async fn view_driver_streams_rows_and_voids_downstream() {
+async fn view_driver_stores_rows_and_voids_them_by_id() {
     use crate::engine::{Event, Sink};
-    let (node, _coordinator) = fg_link::pair(fg_link::Carrier::Mem(Default::default())).await.unwrap();
+    use fg_model::ids::FileId;
+    let (node, coordinator) = fg_link::pair(fg_link::Carrier::Mem(Default::default())).await.unwrap();
     let outbox = crate::upload::Outbox::new(crate::upload::Window::new(1 << 20), 1..99);
-    let p = crate::publish::Publisher::new(
-        fg_model::ids::GenId(1),
-        TableId(2),
-        node.open("publish").await.unwrap(),
-        outbox,
-    );
-    let ((out, mut down), (v, s)) =
-        (tokio::sync::mpsc::channel(8), view("SELECT _id FROM t WHERE x > 1", &[("t", "g")]).await);
-    let mut sink = Sink::new(
-        Store::new(Arc::new(s.faults.clone()), &s.url).unwrap(),
-        p,
-        out,
-        std::time::Duration::from_secs(3600),
-    );
-    let mut d = ViewDriver { view: v, tables: vec![TableId(1)] };
-    let batch = edge("g", &[("a", "g", 1, 1, &[0]), ("b", "g", 2, 1, &[1])]);
-    let rows = Msg::Rows { batch, file: fg_model::ids::FileId(16) };
-    d.on(Event { table: TableId(1), msg: rows }, &mut sink).await.unwrap();
-    let Some(Msg::Rows { batch, .. }) = down.recv().await else { panic!("no rows") };
-    assert_eq!(show(Some(batch)), ["b:1@[1]"]);
-    let void = Msg::Void(vec![PosRange::children(Pos(vec![]))]);
-    d.on(Event { table: TableId(1), msg: void.clone() }, &mut sink).await.unwrap();
-    assert_eq!(format!("{:?}", down.recv().await), format!("{:?}", Some(void)));
-}
-
-#[test]
-fn arm_void_resolves_to_addresses() {
-    let rows: Vec<_> =
-        [[0, 0], [0, 1], [1, 0], [1, 1], [2, 1]].map(|p| Pos(p.to_vec())).into_iter().zip(10..).collect();
-    let void = [PosRange { lo: Pos(vec![1]), hi: Some(Pos(vec![2])) }];
-    assert_eq!(resolve(&void, Some(1), &rows), [13]);
-    assert_eq!(resolve(&void, None, &rows), [12, 13]);
+    let publish = node.open("publish").await.unwrap();
+    let p = crate::publish::Publisher::new(fg_model::ids::GenId(1), TableId(2), publish, outbox);
+    let (v, s) = view("SELECT _id, x FROM t WHERE x > 1", &[("t", "g")]).await;
+    let ((out, mut down), store) =
+        (tokio::sync::mpsc::channel(8), Store::new(Arc::new(s.faults.clone()), &s.url));
+    let mut sink = Sink::new(store.unwrap(), p, out, std::time::Duration::from_secs(3600));
+    let spill =
+        Spill { store: Store::new(Arc::new(s.faults.clone()), &s.url).unwrap(), dir: "w".into(), budget: 1 };
+    let mut d = ViewDriver::new(v, vec![TableId(1)], &spill);
+    let mut send = async |rows: &[Row<'_>]| {
+        let msg = Msg::Rows { batch: edge("g", rows), file: FileId(16) };
+        d.on(Event { table: TableId(1), msg }, &mut sink).await?;
+        let Some(Msg::Rows { batch, file }) = down.recv().await else { panic!("no rows") };
+        Ok::<_, fg_model::Error>((show(Some(batch)), file))
+    };
+    let (got, written) =
+        send(&[("a", "g", 1, 1, &[0]), ("b", "g", 2, 1, &[1]), ("c", "g", 3, 1, &[2])]).await.unwrap();
+    assert_eq!(got, ["b,2:1@[1]", "c,3:1@[2]"]);
+    // An update of b: −1 old, +1 new; a's −1 is filtered out before it reaches the store.
+    let got =
+        send(&[("b", "g", 2, -1, &[1]), ("b", "g", 5, 1, &[1]), ("a", "g", 1, -1, &[0])]).await.unwrap().0;
+    assert_eq!(got, ["b,2:-1@[1]", "b,5:1@[1]"]);
+    assert!(send(&[("z", "g", 9, -1, &[9])]).await.is_err(), "a −1 of a row never written");
+    let void = Msg::Void(vec![fg_model::ids::PosRange::children(Pos(vec![]))]);
+    assert!(d.on(Event { table: TableId(1), msg: void }, &mut sink).await.is_err());
+    sink.publish(fg_model::wire::Round::Now).await.unwrap();
+    let link = coordinator.accept().await.unwrap();
+    let part = loop {
+        if let Some(Msg::Part(p)) = link.recv().await.unwrap() {
+            break *p;
+        }
+    };
+    assert_eq!((part.files.len(), part.voids), (2, vec![(written, vec![0])]));
 }

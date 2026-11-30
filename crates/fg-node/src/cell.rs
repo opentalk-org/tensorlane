@@ -29,6 +29,7 @@ use fg_model::wire::{Msg, Round};
 use fg_model::{Error, Result};
 use fg_store::cellrun_io::Ref;
 use fg_store::objstore::Store;
+use fg_store::schema;
 use futures::future::BoxFuture;
 use lance::deps::datafusion::arrow::compute::{interleave, take, take_record_batch};
 use std::collections::{BTreeMap, BTreeSet};
@@ -145,22 +146,34 @@ impl<'a> Column<'a> {
     ) -> Result<Computed> {
         let (n, column) = (batch.num_rows(), self.stage.column.clone());
         let input = batch.column_by_name(&column).cloned();
-        let hit = sources.iter().filter_map(|s| match s {
+        let hits = sources.iter().filter_map(|s| match s {
             Source::Hit((a, _)) => Some(a.data_type()),
             _ => None,
         });
         let called = replies.iter().filter_map(|r| r.as_ref().ok().map(|a| a.data_type()));
-        let ty = called.chain(hit).chain(input.iter().map(|a| a.data_type())).next();
-        let ty = ty.cloned().unwrap_or(DataType::Null);
-        let mut arrays = vec![input.unwrap_or_else(|| new_null_array(&ty, n)), new_null_array(&ty, 1)];
+        let mut ty = DataType::Null;
+        for t in input.iter().map(|a| a.data_type()).chain(called).chain(hits) {
+            ty = schema::widen(&column, &ty, t)?;
+        }
+        let as_ty = |a: ArrayRef| match a.data_type() == &ty {
+            true => Ok(a),
+            false => schema::cast(&column, &a, &ty),
+        };
+        let input = match input {
+            Some(a) => as_ty(a)?,
+            None => new_null_array(&ty, n),
+        };
+        let mut arrays = vec![input, new_null_array(&ty, 1)];
         let first = arrays.len();
-        arrays.extend(replies.iter().map(|r| r.as_ref().map_or_else(|_| new_null_array(&ty, 0), Arc::clone)));
+        for r in &replies {
+            arrays.push(r.as_ref().map_or_else(|_| Ok(new_null_array(&ty, 0)), |a| as_ty(Arc::clone(a)))?);
+        }
         let (mut at, mut computed, mut refs) = (vec![], vec![], BTreeMap::new());
         for (r, s) in sources.into_iter().enumerate() {
             at.push(match s {
                 Source::Covered => (0, r),
                 Source::Hit((a, to)) => {
-                    arrays.push(a);
+                    arrays.push(as_ty(a)?);
                     refs.insert(r, to);
                     (arrays.len() - 1, 0)
                 }
