@@ -174,6 +174,22 @@ async fn client_append_by_write_grant() {
         fg_model::wire::Part { generation: w.generation, table: w.table, seq: 1, ..Default::default() };
     publish.send(Msg::Part(Box::new(part))).await.unwrap();
     assert!(matches!(publish.recv().await, Ok(Some(Msg::Ack { seq: 1, .. }))), "acked after its round");
+    // A fragment that types a stored column otherwise is refused, naming the column.
+    let (id, pos) =
+        (fg_model::ids::FileId(w.ids.start), fg_store::schema::type_name(&fg_model::ids::pos_type()));
+    let columns = [("_id", "Utf8"), ("_pos", &pos[..]), ("__fg_h", "FixedSizeBinary(16)"), ("x", "Utf8")];
+    let columns = columns.map(|(n, t)| (n.to_owned(), t.to_owned())).to_vec();
+    let file = fg_model::part::DataFile { id, rows: 1, size: 1, tail: 0..1, columns, extra: vec![] };
+    let part = fg_model::wire::Part {
+        generation: w.generation,
+        table: w.table,
+        seq: 2,
+        files: vec![file],
+        ..Default::default()
+    };
+    publish.send(Msg::Part(Box::new(part))).await.unwrap();
+    let got = publish.recv().await;
+    assert!(matches!(&got, Ok(Some(Msg::Refused(r))) if r.why.contains("column x")), "{got:?}");
     publish.close().await;
     let ended = async || {
         c.0.writers.lock().unwrap().is_empty() && c.0.intake.lock().unwrap().job(w.generation).is_none()
