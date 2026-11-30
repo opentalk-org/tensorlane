@@ -35,7 +35,7 @@ async fn texts(p: &Embed, q: &str) -> Vec<String> {
 }
 
 #[tokio::test]
-#[ignore = "red until views run on nodes: needs S-cat classify, S-data take/scan_after, C view leases"]
+#[ignore = "red: the view lease has no head of a table a writer of the same job fills (requests/N-cell.md)"]
 async fn fixed_side_join_spills_to_a_node_run() {
     let (_s, p) = open().await;
     // 200k fixed rows: more than a view's in-memory build side, so the node spills them.
@@ -57,7 +57,7 @@ async fn fixed_side_join_spills_to_a_node_run() {
 }
 
 #[tokio::test]
-#[ignore = "red until views run on nodes: needs S-cat classify, S-data take/scan_after, C view leases"]
+#[ignore = "red: the view lease has no head of a table a writer of the same job fills (requests/N-cell.md)"]
 async fn live_join_waits_for_both_sides() {
     let (_s, p) = open().await;
     p.define("a", rows(["1", "2", "3", "4"].map(String::from).into_iter(), 1..5)).await.unwrap();

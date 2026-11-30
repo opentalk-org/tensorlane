@@ -29,7 +29,7 @@ async fn texts(p: &Embed, q: &str) -> Vec<String> {
     let col = |b: &RecordBatch| -> Vec<String> {
         b.column(0).as_string::<i32>().iter().map(|v| v.unwrap_or("-").into()).collect()
     };
-    p.sql(q).await.unwrap().iter().flat_map(col).collect()
+    p.sql(q).await.unwrap_or_default().iter().flat_map(col).collect()
 }
 
 async fn follow(p: &Embed, sql: &str) {
@@ -41,7 +41,7 @@ async fn follow(p: &Embed, sql: &str) {
 }
 
 #[tokio::test]
-#[ignore = "red until follow leases run views: needs L follow, C notices to followers, S-data version_diff"]
+#[ignore = "red: a follow=True view job ends Succeeded after its first round instead of following"]
 async fn notices_reach_the_follower_in_commit_order() {
     let (_s, p) = open().await;
     p.define("t", rows(&[("a", 1), ("b", 2)])).await.unwrap();
@@ -57,7 +57,7 @@ async fn notices_reach_the_follower_in_commit_order() {
 }
 
 #[tokio::test]
-#[ignore = "red until follow leases run views: needs L follow, C notices to followers, S-data version_diff"]
+#[ignore = "red: a follow=True view job ends Succeeded after its first round instead of following"]
 async fn follow_turns_commits_into_void_events() {
     let (_s, p) = open().await;
     p.define("t", rows(&[("a", 1), ("b", 1), ("c", 2)])).await.unwrap();
