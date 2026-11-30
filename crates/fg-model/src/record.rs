@@ -3,7 +3,7 @@
 //! their text forms (`TableId` as an integer) and times as microseconds since the epoch, so a
 //! generic provider can serve them as SQL. Unsigned columns are `BIGINT` read through `i64`.
 
-use crate::ids::{JobId, Key, TableId};
+use crate::ids::{FileId, JobId, Key, TableId};
 use serde::{Deserialize, Serialize};
 use sqlx::{Database, Decode, Encode, Type, encode::IsNull, error::BoxDynError};
 
@@ -74,6 +74,7 @@ macro_rules! stored_as {
 
 stored_as! {
     TableId: i64, |t| Ok(i64::try_from(t.0)?), |i| Ok(TableId(u64::try_from(i)?));
+    FileId: i64, |f| Ok(i64::try_from(f.0)?), |i| Ok(FileId(u64::try_from(i)?));
     JobId: String, |j| Ok(j.to_string()), |s| Ok(s.parse()?);
     Key: String, |k| Ok(k.to_string()), |s| Ok(s.parse()?);
 }
@@ -127,6 +128,39 @@ pub struct Job {
     pub bundle: Option<Key>,
     pub client_host: Option<String>,
     pub pinned: bool,
+}
+
+/// A committed file: a fragment (`fragment == id`) or a cell run of `column_name` under `op_key`
+/// on `fragment`, with the byte range of its key-map run.
+#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
+pub struct File {
+    pub table_id: TableId,
+    pub id: FileId,
+    pub fragment: FileId,
+    pub column_name: Option<String>,
+    pub op_key: Option<Key>,
+    /// The Arrow type of a cell run's values, in its text form.
+    pub value_type: Option<String>,
+    #[sqlx(try_from = "i64")]
+    pub version: u64,
+    #[sqlx(try_from = "i64")]
+    pub rows: u64,
+    #[sqlx(try_from = "i64")]
+    pub tail_start: u64,
+    #[sqlx(try_from = "i64")]
+    pub tail_end: u64,
+}
+
+/// Every row of `fragment` has a cell of `column_name` under `op_key`, computed from `files_read`
+/// (file names, comma-separated); `sample` names the provenance of a sampled run.
+#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
+pub struct Coverage {
+    pub table_id: TableId,
+    pub fragment: FileId,
+    pub column_name: String,
+    pub op_key: Key,
+    pub files_read: String,
+    pub sample: Option<String>,
 }
 
 #[cfg(test)]

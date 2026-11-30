@@ -1,0 +1,114 @@
+use super::*;
+use crate::catalog::Catalog;
+use crate::commit::{Change, commit};
+use arrow_array::{Int64Array, StringArray};
+use fg_model::ids::{Domain, Pos};
+use fg_testkit::TempStore;
+
+fn key(i: u32) -> Key {
+    Key::derive(Domain::Cell, &[&i.to_le_bytes()])
+}
+
+fn ints(v: impl IntoIterator<Item = i64>) -> ArrayRef {
+    Arc::new(Int64Array::from_iter_values(v))
+}
+
+#[rustfmt::skip]
+#[test]
+fn writer_flushes_per_fragment_per_round_or_32mib() -> Result<()> {
+    let mut w = CellWriter::new("y", key(0));
+    let k: Vec<Key> = (0..4).map(key).collect();
+    assert!(w.push(FileId(16), &[0, 1], &k[..2], &[], ints([1, 2]))?.is_none());
+    assert!(w.push(FileId(17), &[0], &k[..1], &[], ints([3]))?.is_none());
+    assert!(w.push(FileId(16), &[2, 3], &k[2..], &[3], ints([4, 0]))?.is_none());
+    let runs = w.round()?;
+    let runs: Vec<_> = runs.into_iter().map(|r| (r.fragment, r.offsets, r.failed)).collect();
+    assert_eq!(runs, [(FileId(16), vec![0, 1, 2, 3], vec![3]), (FileId(17), vec![0], vec![])]);
+    assert!(w.round()?.is_empty(), "a round flushes everything");
+    // 32 MiB of one fragment's cells flush before the round ends.
+    let n = FLUSH_BYTES / 8;
+    let offsets: Vec<u32> = (0..n as u32).collect();
+    let big = w.push(FileId(18), &offsets, &vec![key(9); n], &[], ints(0..n as i64))?;
+    assert_eq!(big.map(|r| r.offsets.len()), Some(n));
+    Ok(())
+}
+
+/// A table whose fragment 16 holds three rows; `.0` keeps the store root alive.
+struct Env(#[allow(dead_code)] TempStore, Store, Catalog, TableId);
+
+#[rustfmt::skip]
+impl Env {
+    async fn new() -> Result<Env> {
+        let s = TempStore::default();
+        let (store, catalog) = (Store::new(Arc::new(s.faults.clone()), &s.url)?, Catalog::open(
+            s.dir.path().join("c.sqlite").to_str().unwrap()).await?);
+        let t = catalog.create_table("t").await?;
+        let ids: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
+        let pos: ArrayRef = Arc::new(Pos::to_arrow(&[Pos(vec![0]), Pos(vec![1]), Pos(vec![2])]));
+        let rows = RecordBatch::try_from_iter([("_id", ids), ("_pos", pos), ("x", ints(0..3))])?;
+        let e = Env(s, store, catalog, t);
+        e.commit(crate::tables::write_fragment(&e.1, t, FileId(16), &rows).await?).await?;
+        Ok(e)
+    }
+
+    async fn commit(&self, f: FileRef) -> Result<()> {
+        commit(&self.1, &self.2, &[Change { table: self.3, files: vec![f], deletes: vec![] }]).await
+    }
+
+    /// Writes and commits run `id` of cells under `op` at `offsets`, `failed` failing.
+    async fn cells(&self, id: u64, op: u32, offsets: &[u32], failed: &[u32]) -> Result<FileRef> {
+        let run = CellRun { fragment: FileId(16), column: "y".into(), op_key: key(op),
+            offsets: offsets.to_vec(), keys: offsets.iter().map(|o| key(100 + o)).collect(),
+            failed: failed.to_vec(), values: ints(offsets.iter().map(|&o| o as i64 * 10)) };
+        let f = write(&self.1, self.3, FileId(id), &run).await?;
+        self.commit(f.clone()).await?;
+        Ok(f)
+    }
+
+    async fn covered(&self) -> Vec<(String, Key)> {
+        let rows = self.2.coverage(self.3).await.unwrap().into_iter();
+        rows.map(|c| (c.column_name, c.op_key)).collect()
+    }
+}
+
+#[rustfmt::skip]
+#[tokio::test]
+async fn failed_rows_set_the_bitmap_not_values() -> Result<()> {
+    let e = Env::new().await?;
+    e.2.set_recipe(e.3, "y", key(1)).await?;
+    e.cells(20, 1, &[0, 1, 2], &[1]).await?;
+    let files = e.2.files(e.3, e.2.head(e.3).await?.unwrap()).await?;
+    let back = read(&e.1, files.iter().find(|f| f.id == FileId(20)).unwrap()).await?;
+    assert_eq!(back.failed, [1]);
+    assert_eq!(cell(&[back], RowAddr::new(FileId(16), 1), key(1)), Some((0, 1)), "it has an entry");
+    let count = crate::sql::query(&e.1, &e.2, "SELECT count(*) FROM t").await?;
+    assert_eq!(count[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 3);
+    let y = crate::sql::query(&e.1, &e.2, "SELECT y FROM t").await?;
+    let y = y[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+    assert_eq!(y.iter().collect::<Vec<_>>(), [Some(0), None, Some(20)], "it reads as null");
+    Ok(())
+}
+
+#[tokio::test]
+async fn coverage_rules() -> Result<()> {
+    let e = Env::new().await?;
+    e.cells(20, 1, &[0, 1], &[]).await?;
+    assert!(
+        e.covered().await.is_empty(),
+        "a row without a cell keeps it open"
+    );
+    e.cells(21, 1, &[0, 1, 2], &[2]).await?;
+    assert!(e.covered().await.is_empty(), "a failed row keeps it open");
+    e.cells(22, 1, &[0, 1, 2], &[]).await?;
+    assert_eq!(e.covered().await, [("y".into(), key(1))]);
+    e.cells(23, 2, &[0], &[]).await?;
+    let other = "another op's cells do not disturb it";
+    assert_eq!(e.covered().await, [("y".into(), key(1))], "{other}");
+    e.2.drop_coverage(e.3, "y").await?;
+    assert!(e.covered().await.is_empty(), "a dropped column loses it");
+    let f = e.cells(24, 1, &[0, 1, 2], &[]).await?;
+    let sampled = coverage(e.3, &f, 3, Some("sample(0.1, seed=7)")).unwrap();
+    let provenance = (sampled.files_read.as_str(), sampled.sample.as_deref());
+    assert_eq!(provenance, ("f16", Some("sample(0.1, seed=7)")));
+    Ok(())
+}

@@ -1,0 +1,102 @@
+use super::*;
+use crate::commit::{Change, commit};
+use crate::objstore::DiskCache;
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use fg_model::formats::{CellRun, encode};
+use fg_model::ids::{Domain, FileId, Pos, TableId};
+use fg_testkit::{Action, Op, TempStore};
+use std::time::{Duration, Instant};
+
+fn key(i: u64) -> Key {
+    Key::derive(Domain::Cell, &[&i.to_le_bytes()])
+}
+
+#[rustfmt::skip]
+#[tokio::test]
+async fn lsm_merge_streams_with_fan_in_8() -> Result<()> {
+    let p = PAGE as u64;
+    assert!(tiers(&[p; 7]).is_empty(), "a tier merges at 8 runs");
+    let mixed = [p, 64 * p, p, p, p, p, p, p, 64 * p, p];
+    assert_eq!(tiers(&mixed), [vec![0, 2, 3, 4, 5, 6, 7, 9]], "the big runs are another tier");
+    let s = TempStore::default();
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url)?;
+    // Run r (0 is oldest) holds keys r*500 .. r*500+2000, several pages each; newer runs win.
+    let mut runs = vec![];
+    for r in 0..FAN_IN as u64 {
+        let loc = |i: u64| (key(i), Loc { file: FileId(r + 16), row: i as u32, n: 1 });
+        let mut entries: Vec<(Key, Loc)> = (r * 500..r * 500 + 2000).map(loc).collect();
+        entries.sort_by_key(|e| e.0);
+        let (bytes, path) = (encode(&entries)?, Path::from(format!("keymap/r{r}")));
+        store.put(&path, bytes.clone().into()).await?;
+        runs.insert(0, Run { path, tail: 0..bytes.len() as u64 });
+    }
+    s.faults.take_requests();
+    let merged = merge::<Loc>(&store, &runs, Path::from("keymap/m")).await?;
+    for r in s.faults.take_requests().iter().filter(|r| r.op == Op::Get) {
+        assert!(r.range.end - r.range.start <= p, "one page at a time: {r:?}");
+    }
+    let keys: Vec<Key> = (0..7 * 500 + 2000).map(key).collect();
+    let got = lookup::<Loc>(&store, &[merged], &keys).await?;
+    for (i, loc) in got.iter().enumerate() {
+        let newest = FileId((i as u64 / 500).min(FAN_IN as u64 - 1) + 16);
+        assert_eq!(loc.map(|l| (l.file, l.row)), Some((newest, i as u32)), "key {i}");
+    }
+    Ok(())
+}
+
+/// Writes cell run 17 of `t`: keys 1 and 2 at offsets 0 and 1 of fragment 16.
+#[rustfmt::skip]
+async fn cells(store: &Store, t: TableId) -> Result<FileRef> {
+    let values = Arc::new(Int64Array::from(vec![1, 2]));
+    let (fragment, offsets) = (FileId(16), vec![0, 1]);
+    let run = CellRun { fragment, column: "y".into(), op_key: key(0), offsets,
+        keys: vec![key(1), key(2)], failed: vec![], values };
+    crate::cellrun_io::write(store, t, FileId(17), &run).await
+}
+
+#[rustfmt::skip]
+#[tokio::test]
+async fn cold_probe_is_one_parallel_round() -> Result<()> {
+    let s = TempStore::default();
+    let cache = DiskCache::open(&s.dir.path().join("cache"), 1 << 20)?;
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url)?.with_disk_cache(cache);
+    let run = cells(&store, TableId(1)).await?;
+    s.faults.take_requests();
+    s.faults.inject(Op::Get, run.path.as_ref(), Action::Block);
+    let (st, r) = (store.clone(), run.clone());
+    let probe = tokio::spawn(async move { super::probe(&st, &[&r], &[key(2)]).await });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while s.faults.blocked() < 2 {
+        assert!(Instant::now() < deadline, "the Bloom block and the page are fetched together");
+        tokio::task::yield_now().await;
+    }
+    s.faults.clear(run.path.as_ref());
+    assert_eq!(probe.await.unwrap()?[0].map(|l| (l.file, l.row)), Some((FileId(17), 1)));
+    assert_eq!(s.faults.take_requests().len(), 2, "no footer read: it is in memory");
+    super::probe(&store, &[&run], &[key(2)]).await?;
+    assert!(s.faults.take_requests().is_empty(), "a warm probe makes no request");
+    Ok(())
+}
+
+#[rustfmt::skip]
+#[tokio::test]
+async fn commit_registers_tail_runs() -> Result<()> {
+    let s = TempStore::default();
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url)?;
+    let catalog = Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await?;
+    let t = catalog.create_table("t").await?;
+    let ids: ArrayRef = Arc::new(StringArray::from(vec!["a", "b"]));
+    let pos: ArrayRef = Arc::new(Pos::to_arrow(&[Pos(vec![0]), Pos(vec![1])]));
+    let rows = RecordBatch::try_from_iter([("_id", ids), ("_pos", pos)])?;
+    let data = crate::tables::write_fragment(&store, t, FileId(16), &rows).await?;
+    let files = vec![data, cells(&store, t).await?];
+    assert!(cache_runs(&store, &catalog, &[key(0)]).await?.is_empty(), "not before the round");
+    commit(&store, &catalog, &[Change { table: t, files: files.clone(), deletes: vec![] }]).await?;
+    let runs = cache_runs(&store, &catalog, &[key(0)]).await?;
+    assert_eq!(runs, [Run::from(&files[1])]);
+    // A fresh store, as on another node, reads the footer from the tail.
+    let fresh = Store::new(Arc::new(s.faults.clone()), &s.url)?;
+    let hit = lookup::<Loc>(&fresh, &runs, &[key(1)]).await?;
+    assert_eq!(hit[0].map(|l| (l.file, l.row)), Some((FileId(17), 0)));
+    Ok(())
+}

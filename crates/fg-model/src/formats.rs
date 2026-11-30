@@ -71,34 +71,22 @@ impl CellRun {
         out
     }
 
+    #[rustfmt::skip]
     pub fn to_batch(&self) -> Result<RecordBatch> {
         let (n, column) = (self.offsets.len(), &self.column);
         let increasing = |v: &[u32]| v.is_sorted_by(|a, b| a < b);
-        let subset = self
-            .failed
-            .iter()
-            .all(|o| self.offsets.binary_search(o).is_ok());
+        let subset = self.failed.iter().all(|o| self.offsets.binary_search(o).is_ok());
         if !(increasing(&self.offsets) && increasing(&self.failed) && subset) {
-            return Err(Error::Invalid(format!(
-                "cell run {column}: offsets out of order"
-            )));
+            return Err(Error::Invalid(format!("cell run {column}: offsets out of order")));
         }
         if self.keys.len() != n || self.values.len() != n {
             let (keys, values) = (self.keys.len(), self.values.len());
-            return Err(Error::Invalid(format!(
-                "cell run {column}: {n} offsets, {keys} keys, {values} values"
-            )));
+            let counts = format!("{n} offsets, {keys} keys, {values} values");
+            return Err(Error::Invalid(format!("cell run {column}: {counts}")));
         }
-        let meta = Meta {
-            fragment: self.fragment,
-            op_key: self.op_key,
-            column: column.clone(),
-            ranges: self
-                .ranges()
-                .into_iter()
-                .map(|r| (r.start, r.end))
-                .collect(),
-        };
+        let ranges = self.ranges().into_iter().map(|r| (r.start, r.end)).collect();
+        let (fragment, op_key) = (self.fragment, self.op_key);
+        let meta = Meta { fragment, op_key, column: column.clone(), ranges };
         let meta = serde_json::to_string(&meta).expect("cell run metadata serializes");
         let schema = Schema::new(vec![
             Field::new(KEY_COLUMN, DataType::FixedSizeBinary(WIDTH as i32), false),
@@ -107,26 +95,17 @@ impl CellRun {
         ])
         .with_metadata(HashMap::from([(CELLRUN_META.into(), meta)]));
         let keys = FixedSizeBinaryArray::try_from_iter(self.keys.iter().map(|k| k.0))?;
-        let failed = self
-            .offsets
-            .iter()
-            .map(|o| self.failed.binary_search(o).is_ok());
+        let failed = self.offsets.iter().map(|o| self.failed.binary_search(o).is_ok());
         let failed = BooleanArray::from(failed.collect::<Vec<_>>());
-        let columns = vec![
-            Arc::new(keys) as ArrayRef,
-            self.values.clone(),
-            Arc::new(failed),
-        ];
+        let columns = vec![Arc::new(keys) as ArrayRef, self.values.clone(), Arc::new(failed)];
         Ok(RecordBatch::try_new(Arc::new(schema), columns)?)
     }
 
+    #[rustfmt::skip]
     pub fn from_batch(batch: &RecordBatch) -> Result<CellRun> {
         let schema = batch.schema();
         let corrupt = |why: &str| Error::Corrupt(format!("cell run: {why}"));
-        let meta = schema
-            .metadata()
-            .get(CELLRUN_META)
-            .ok_or_else(|| corrupt("no metadata"))?;
+        let meta = schema.metadata().get(CELLRUN_META).ok_or_else(|| corrupt("no metadata"))?;
         let meta: Meta = serde_json::from_str(meta).map_err(|e| corrupt(&e.to_string()))?;
         let offsets: Vec<u32> = meta.ranges.iter().flat_map(|&(lo, hi)| lo..hi).collect();
         let names = schema.fields().iter().map(|f| f.name().as_str());
@@ -135,27 +114,17 @@ impl CellRun {
             (true, true) => (batch.column(0), batch.column(2)),
             _ => return Err(corrupt("batch does not match its metadata")),
         };
-        let keys = keys
-            .as_fixed_size_binary_opt()
-            .filter(|k| k.value_length() == WIDTH as i32);
+        let keys = keys.as_fixed_size_binary_opt().filter(|k| k.value_length() == WIDTH as i32);
         let (Some(keys), Some(failed)) = (keys, failed.as_boolean_opt()) else {
             return Err(corrupt("column types"));
         };
         let keys = keys.iter().map(|k| k.map(|k| Key(k.try_into().unwrap())));
-        let keys = keys
-            .collect::<Option<_>>()
-            .ok_or_else(|| corrupt("null key"))?;
+        let keys = keys.collect::<Option<_>>().ok_or_else(|| corrupt("null key"))?;
         let failed = offsets.iter().zip(failed).filter(|(_, f)| *f == Some(true));
         let failed = failed.map(|(&o, _)| o).collect();
-        Ok(CellRun {
-            fragment: meta.fragment,
-            column: meta.column,
-            op_key: meta.op_key,
-            offsets,
-            keys,
-            failed,
-            values: batch.column(1).clone(),
-        })
+        let (fragment, column, op_key) = (meta.fragment, meta.column, meta.op_key);
+        let values = batch.column(1).clone();
+        Ok(CellRun { fragment, column, op_key, offsets, keys, failed, values })
     }
 }
 
@@ -267,42 +236,74 @@ fn bloom_bits(key: &Key, blocks: u32) -> (usize, [u8; 8]) {
     )
 }
 
+/// Encodes a sorted run whole.
 pub fn encode<P: Payload>(entries: &[(Key, P)]) -> Result<Vec<u8>> {
-    if !entries.is_sorted_by(|a, b| a.0 < b.0) {
-        return Err(Error::Invalid(
-            "key-map run: keys not sorted and unique".into(),
-        ));
-    }
-    let per_page = PAGE / (WIDTH + P::WIDTH);
-    let mut out = Vec::with_capacity(entries.len() * (WIDTH + P::WIDTH) + PAGE);
-    let mut fences = vec![];
-    for (i, page) in entries.chunks(per_page).enumerate() {
-        out.resize(i * PAGE, 0);
-        fences.extend(page[0].0.0);
-        for &(key, payload) in page {
-            out.extend(key.0);
-            payload.put(&mut out);
-        }
-    }
-    let blocks = (entries.len() * 10).div_ceil(BLOCK * 8).max(1) as u32;
-    let mut bloom = vec![0u8; blocks as usize * BLOCK];
-    for (key, _) in entries {
-        let (block, bits) = bloom_bits(key, blocks);
-        for bit in bits {
-            bloom[block * BLOCK + bit as usize / 8] |= 1 << (bit % 8);
-        }
-    }
-    out.extend(bloom);
-    out.extend(fences);
-    out.extend((entries.len() as u64).to_le_bytes());
-    let pages = (
-        entries.len().div_ceil(per_page) as u32,
-        blocks,
-        P::WIDTH as u32,
-    );
-    out.extend([pages.0, pages.1, pages.2].map(u32::to_le_bytes).concat());
-    out.extend(MAGIC);
+    let mut e = Encoder::new::<P>(entries.len() as u64);
+    let pages = entries.iter().map(|&(key, payload)| e.push(key, payload));
+    let mut out = pages.collect::<Result<Vec<_>>>()?.concat();
+    out.extend(e.finish());
     Ok(out)
+}
+
+/// Encodes a run streaming: `push` returns each full page once the next one starts, padded;
+/// `finish` returns the last page and the rest. The Bloom filter is sized for `most` entries.
+pub struct Encoder {
+    entry: usize,
+    last: Option<Key>,
+    count: u64,
+    page: Vec<u8>,
+    fences: Vec<u8>,
+    blocks: u32,
+    bloom: Vec<u8>,
+}
+
+impl Encoder {
+    #[rustfmt::skip]
+    pub fn new<P: Payload>(most: u64) -> Encoder {
+        let blocks = (most as usize * 10).div_ceil(BLOCK * 8).max(1) as u32;
+        let bloom = vec![0u8; blocks as usize * BLOCK];
+        let (entry, page, fences) = (WIDTH + P::WIDTH, vec![], vec![]);
+        Encoder { entry, last: None, count: 0, page, fences, blocks, bloom }
+    }
+
+    pub fn push<P: Payload>(&mut self, key: Key, payload: P) -> Result<Vec<u8>> {
+        if self.last.replace(key).is_some_and(|last| last >= key) {
+            return Err(Error::Invalid(
+                "key-map run: keys not sorted and unique".into(),
+            ));
+        }
+        let mut done = vec![];
+        if self.count.is_multiple_of((PAGE / self.entry) as u64) {
+            if self.count > 0 {
+                done = std::mem::take(&mut self.page);
+                done.resize(PAGE, 0);
+            }
+            self.fences.extend(key.0);
+        }
+        self.count += 1;
+        self.page.extend(key.0);
+        payload.put(&mut self.page);
+        let (block, bits) = bloom_bits(&key, self.blocks);
+        for bit in bits {
+            self.bloom[block * BLOCK + bit as usize / 8] |= 1 << (bit % 8);
+        }
+        Ok(done)
+    }
+
+    pub fn finish(self) -> Vec<u8> {
+        let pages = (self.fences.len() / WIDTH) as u32;
+        let trailer = [pages, self.blocks, (self.entry - WIDTH) as u32].map(u32::to_le_bytes);
+        let count = self.count.to_le_bytes();
+        [
+            self.page,
+            self.bloom,
+            self.fences,
+            count.to_vec(),
+            trailer.concat(),
+            MAGIC.to_vec(),
+        ]
+        .concat()
+    }
 }
 
 pub fn decode_page<P: Payload>(page: &[u8]) -> Result<Vec<(Key, P)>> {

@@ -1,0 +1,98 @@
+//! Schema widening: the one type two writes of a column agree on, and the cast into it.
+//!
+//! - `Null` widens to any type.
+//! - Integers widen to `Int64` and, mixed with floats, to `Float64`; floats never narrow back.
+//! - Structs widen field by field; a field only one side has is nullable.
+//! - Anything else (string vs int) conflicts.
+
+use arrow_array::{Array, ArrayRef, StructArray, new_null_array};
+use arrow_schema::{DataType, Field, Fields};
+use fg_model::{Error, Result};
+use lance::deps::datafusion::arrow::compute::{CastOptions, cast_with_options};
+use std::sync::Arc;
+
+fn int(t: &DataType) -> bool {
+    t.is_integer()
+}
+
+/// The type both `a` and `b` read as.
+pub fn widen(column: &str, a: &DataType, b: &DataType) -> Result<DataType> {
+    use DataType::*;
+    Ok(match (a, b) {
+        (a, b) if a == b => a.clone(),
+        (Null, t) | (t, Null) => t.clone(),
+        (a, b) if int(a) && int(b) => Int64,
+        (a, b) if (int(a) || a.is_floating()) && (int(b) || b.is_floating()) => Float64,
+        (Struct(a), Struct(b)) => {
+            let mut fields: Vec<Field> = vec![];
+            for f in a.iter().chain(b.iter()) {
+                match fields.iter_mut().find(|g| g.name() == f.name()) {
+                    Some(g) => {
+                        *g = Field::new(
+                            f.name(),
+                            widen(
+                                &format!("{column}.{}", f.name()),
+                                g.data_type(),
+                                f.data_type(),
+                            )?,
+                            true,
+                        )
+                    }
+                    None => fields.push(Field::new(f.name(), f.data_type().clone(), true)),
+                }
+            }
+            let both = |f: &Field| a.find(f.name()).is_some() && b.find(f.name()).is_some();
+            let fields = fields.into_iter().map(|f| {
+                let nullable = !both(&f)
+                    || a.find(f.name()).unwrap().1.is_nullable()
+                    || b.find(f.name()).unwrap().1.is_nullable();
+                f.with_nullable(nullable)
+            });
+            Struct(Fields::from(fields.collect::<Vec<_>>()))
+        }
+        (a, b) => {
+            return Err(Error::Invalid(format!(
+                "column {column}: {a} and {b} do not widen to one type"
+            )));
+        }
+    })
+}
+
+/// `values` as `to`, a widening of their type; a value that does not fit fails naming it.
+pub fn cast(column: &str, values: &dyn Array, to: &DataType) -> Result<ArrayRef> {
+    if let (DataType::Struct(from), DataType::Struct(fields)) = (values.data_type(), to) {
+        let s = values
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .expect("struct type");
+        let field = |f: &Arc<Field>| match from.find(f.name()) {
+            Some((i, _)) => cast(
+                &format!("{column}.{}", f.name()),
+                s.column(i),
+                f.data_type(),
+            ),
+            None => Ok(new_null_array(f.data_type(), s.len())),
+        };
+        let columns = fields.iter().map(field).collect::<Result<Vec<_>>>()?;
+        return Ok(Arc::new(StructArray::try_new(
+            fields.clone(),
+            columns,
+            s.nulls().cloned(),
+        )?));
+    }
+    let strict = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let out = cast_with_options(values, to, &strict);
+    out.map_err(|e| {
+        Error::Invalid(format!(
+            "column {column}: a {} value does not fit {to}: {e}",
+            values.data_type()
+        ))
+    })
+}
+
+#[cfg(test)]
+#[path = "tests/schema.rs"]
+mod tests;

@@ -1702,12 +1702,20 @@ dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-ipc",
+ "arrow-json",
  "arrow-row",
  "arrow-schema",
  "async-trait",
  "blake3",
+ "bytes",
  "futures",
  "lance",
+ "lance-core",
+ "lance-encoding",
+ "lance-file",
+ "lance-io",
+ "lance-table",
+ "libc",
  "object_store 0.14.2",
  "serde",
  "serde_json",
@@ -1715,6 +1723,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -1745,9 +1754,11 @@ name = "fg-link"
 version = "0.5.0"
 dependencies = [
  "arrow-array",
+ "arrow-buffer",
  "fg-model",
  "fg-testkit",
  "futures",
+ "libc",
  "tempfile",
  "tokio",
 ]
@@ -1808,12 +1819,29 @@ name = "fg-store"
 version = "0.5.0"
 dependencies = [
  "arrow-array",
+ "arrow-buffer",
+ "arrow-json",
+ "arrow-schema",
+ "async-trait",
+ "blake3",
+ "bytes",
+ "fg-deps-dylib",
  "fg-logic",
  "fg-model",
  "fg-testkit",
  "futures",
  "lance",
+ "lance-core",
+ "lance-encoding",
+ "lance-file",
+ "lance-io",
+ "lance-table",
+ "object_store 0.14.2",
+ "serde_json",
+ "sqlx",
+ "tempfile",
  "tokio",
+ "url",
 ]
 
 [[package]]

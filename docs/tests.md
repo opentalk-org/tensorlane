@@ -4,7 +4,7 @@ This plan lists every test of the from-scratch runtime before any code exists. I
 
 ## Rules
 
-- **Hard cap: 15,000 test lines** (Rust, Python and helpers, speed suite included). This plan allocates 14,920 lines to 490 tests (see the summary), which leaves 80 lines of headroom. A new test replaces a test in its group or fits within its group's budget. A group never borrows from another group without the change being made here first.
+- **Hard cap: 15,000 test lines** (Rust, Python and helpers, speed suite included). This plan allocates 14,965 lines to 492 tests (see the summary), which leaves 35 lines of headroom. A new test replaces a test in its group or fits within its group's budget. A group never borrows from another group without the change being made here first.
 - **Max 400 lines per test file.** Every file below has a budget. No file spans two MVPs. A feature added in a later MVP gets its own product file, and so its own test file (for example `crates/fg-logic/src/tests/chain.rs`).
 - **One behaviour, one place, at the lowest level that can show it.**
   - Pure rules go in unit tests: positions, keys, decisions, merges, formats, fencing checks, refusals and validation.
@@ -180,7 +180,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `exceptions_cross_with_type_message_and_traceback` — a raised exception is serialized with its type, message and traceback; an unpicklable one falls back to text; stdin is `/dev/null`; fd capture marks of concurrent calls may arrive in any order.
 - `worker_seeds_generators_from_the_call_seed` — table: `random`, the legacy `numpy.random` global (seed mod 2³²) and `torch` are seeded only once imported; a module imported later is seeded at import; a `Batch` call takes its first row's seed.
 
-### MVP 1 · Unit, Rust — 2,420 lines, 77 tests
+### MVP 1 · Unit, Rust — 2,465 lines, 79 tests
 
 `crates/fg-model/src/tests/ids.rs` — **120 lines**
 - `id_formats_round_trip` — job, call, generation and file ids (`f<id>`, `c<id>`) encode, parse and order.
@@ -243,40 +243,40 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 `crates/fg-link/src/tests/carrier_unix.rs` — **40 lines**
 - `memfd_arena_refs_release_and_backpressure` — refs free on drop; a full arena blocks the writer until a release.
 
-`crates/fg-store/src/tests/objstore.rs` — **60 lines**
+`crates/fg-store/src/tests/objstore.rs` — **95 lines**
 - `put_or_multipart_by_size` — ≤ 32 MiB is one PUT; larger is 16 MiB parts; the window floor is 128 MiB.
 - `transient_errors_retry_on_the_backoff_schedule` — `FaultStore` 503s are retried until the deadline, then surface.
-
-`crates/fg-store/src/tests/disk_cache.rs` — **40 lines**
 - `lru_plain_files_within_budget` — never above `FG_DISK_CACHE`; evicts least recent; survives a restart as plain files.
+- `sink_streams_parts_past_the_window` — a streaming upload larger than the window sends its parts while writing, within a deadline.
 
-`crates/fg-store/src/tests/tables.rs` — **70 lines**
+`crates/fg-store/src/tests/tables.rs` — **95 lines**
 - `scan_in_pos_order_across_fragments` — out-of-order fragment ids scan in `_pos` order.
 - `version_diff_deletes_carry_address_and_position` (§4 #24) — a diff yields each deleted row's `(fragment, offset)` and its `_pos`.
+- `a_failed_round_can_be_retried` — after a round fails with some manifests landed (one table's first), the same round commits.
 
-`crates/fg-store/src/tests/cellrun_io.rs` — **50 lines**
+`crates/fg-store/src/tests/cellrun_io.rs` — **115 lines**
 - `writer_flushes_per_fragment_per_round_or_32mib` — one run per fragment per round, plus a flush at 32 MiB.
 - `failed_rows_set_the_bitmap_not_values` — failed offsets are marked failed and read as not computed.
-
-`crates/fg-store/src/tests/coverage.rs` — **60 lines**
 - `coverage_rules` (§4 #18) — table: covered when every row has a cell for the key set; failed rows keep it open; another op's cells do not disturb it; a dropped column loses it; a sample records its provenance.
 
-`crates/fg-store/src/tests/keymap.rs` — **80 lines**
+`crates/fg-store/src/tests/keymap.rs` — **105 lines**
 - `lsm_merge_streams_with_fan_in_8` — merges are size-tiered and memory stays O(runs × page).
 - `cold_probe_is_one_parallel_round` — `FaultStore` sees the Bloom block and the run page fetched together, and 0 requests when warm.
 - `commit_registers_tail_runs` — runs in file tails become probeable when the round's transaction lands.
 
-`crates/fg-store/src/tests/catalog.rs` — **50 lines**
+`crates/fg-store/src/tests/catalog.rs` — **45 lines**
 - `sqlite_records_round_trip_and_heads_are_atomic` — every `record!` table inserts and selects; a failed transaction leaves every head unchanged.
 
-`crates/fg-store/src/tests/schema.rs` — **60 lines**
+`crates/fg-store/src/tests/schema.rs` — **50 lines**
 - `widening_rules` — table: int→float widens once; null→struct; a struct field added later reads null before; string vs int conflicts; an int out of range gives a clear error.
 
-`crates/fg-store/src/tests/sql.rs` — **80 lines**
+`crates/fg-store/src/tests/sql.rs` — **35 lines**
 - `rewrite_versions_and_params` — table: numeric, `job-`, `call-` and tag versions; `:name` and positional params as literals; non-queries are rejected.
+
+`crates/fg-store/src/tests/functions.rs` — **40 lines**
 - `extra_functions` — table: `map_concat`, `any_value`, an IN-subquery inside CASE, `array_has` over an all-null list, and JSON `->`/`->>` on string columns.
 
-`crates/fg-store/src/tests/system.rs` — **50 lines**
+`crates/fg-store/src/tests/system.rs` — **65 lines**
 - `system_provider_rows_from_catalog` — `fg.versions`, `fg.tables` (kind, columns, op) and `fg.recipes` rows derive from catalog records.
 
 `crates/fg-coordinator/src/tests/intake.rs` — **70 lines**
@@ -1068,13 +1068,13 @@ Tests and lines per MVP and level. The lines are the file budgets above. Python 
 
 | MVP | Integration, Python | Integration, Rust | Unit, Python | Unit, Rust | Speed | Total |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1. Local core | 59 · 1,380 | 13 · 615 | 16 · 480 | 77 · 2,420 | — | 165 · 4,895 |
+| 1. Local core | 59 · 1,380 | 13 · 615 | 16 · 480 | 79 · 2,465 | — | 167 · 4,940 |
 | 2. Cluster | 55 · 1,265 | 10 · 440 | — | 19 · 595 | 7 · 335 | 91 · 2,635 |
 | 3. All op shapes | 69 · 1,720 | 8 · 385 | 5 · 120 | 26 · 815 | 3 · 90 | 111 · 3,130 |
 | 4. Continuous | 42 · 1,020 | 4 · 160 | 1 · 50 | 11 · 275 | 3 · 70 | 61 · 1,575 |
 | 5. Operations | 36 · 1,130 | 6 · 280 | — | 17 · 610 | 3 · 80 | 62 · 2,100 |
 | Shared helpers | 225 | 200 (`fg-testkit`) | 40 | (in `fg-testkit`) | 120 | 585 |
-| **Total** | **261 · 6,740** | **41 · 2,080** | **22 · 690** | **150 · 4,715** | **16 · 695** | **490 · 14,920** |
+| **Total** | **261 · 6,740** | **41 · 2,080** | **22 · 690** | **152 · 4,760** | **16 · 695** | **492 · 14,965** |
 
 Cells read "tests · lines". The helper row has lines only.
 
@@ -1085,7 +1085,7 @@ Per crate or directory (unit plus Rust integration test budgets, excluding helpe
 | `fg-model` | 360 | 2,670 |
 | `fg-logic` | 1,280 | 3,480 |
 | `fg-link` | 400 | 2,130 |
-| `fg-store` | 1,590 | 10,280 |
+| `fg-store` | 1,635 | 10,280 |
 | `fg-coordinator` | 675 | 7,500 |
 | `fg-node` | 1,060 | 14,575 |
 | `fg-embed` (cross-crate integration) | 1,150 | 150 |
@@ -1094,11 +1094,11 @@ Per crate or directory (unit plus Rust integration test budgets, excluding helpe
 | `tests/` (Python integration) | 6,515 | — |
 | `benches/speed` | 575 | — |
 | Helpers | 585 | — |
-| **Total** | **14,920** | **46,930** |
+| **Total** | **14,965** | **46,930** |
 
 Checks on this plan:
 - Every file is ≤ 400 lines; the largest are `tests/test_streams.py` at 310 and `tests/test_views.py` at 300.
 - Every §4 case 1–46 appears exactly once in the mapping table.
 - No test depends on a later MVP's feature.
 - No test is `xfail`; GPU tests skip only without a CUDA device.
-- The total, 14,920, is under the 15,000 cap.
+- The total, 14,965, is under the 15,000 cap.

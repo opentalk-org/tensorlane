@@ -1,0 +1,200 @@
+//! System tables (`fg.*`) through one generic catalog provider. Each table is its Arrow schema and
+//! one catalog query whose columns come in schema order; nested columns come as JSON text. Rows
+//! become Arrow through `arrow-json`, so no table has code of its own. Queries collect the rows
+//! before an outer filter or limit applies (system-tables.md).
+
+use crate::Ctx;
+use crate::catalog::Catalog;
+use arrow_array::RecordBatch;
+use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
+use async_trait::async_trait;
+use datafusion::catalog::{MemTable, SchemaProvider, TableProvider};
+use datafusion::error::{DataFusionError, Result as DfResult};
+use fg_model::{Error, Result};
+use lance::deps::datafusion;
+use serde_json::{Map, Value};
+use sqlx::{Column, Row, TypeInfo, ValueRef};
+use std::sync::Arc;
+
+/// `(name, columns, catalog query)`. Columns are `name type`, `?` marking nullable ones.
+const TABLES: &[(&str, &str, &str)] = &[
+    (
+        "versions",
+        "table_name utf8, version i64, job utf8?, committed ts?, rows i64",
+        "SELECT t.name, v.version, v.job, v.committed, v.rows FROM versions v
+         JOIN tables t ON t.id = v.table_id ORDER BY t.name, v.version",
+    ),
+    (
+        "recipes",
+        "table_name utf8, column utf8, op_key utf8?, job utf8?, defined ts?, current bool",
+        "SELECT t.name, r.column_name, r.op_key, r.job, r.defined, r.defined =
+           (SELECT max(defined) FROM recipes WHERE table_id = r.table_id AND column_name = r.column_name)
+         FROM recipes r JOIN tables t ON t.id = r.table_id ORDER BY t.name, r.column_name, r.defined",
+    ),
+    (
+        "tables",
+        "name utf8, kind utf8, doc utf8?, op utf8?, columns columns?, rows u64?, bytes u64?,
+         defined_in_job utf8?, defined ts?, project utf8, org utf8, shared list",
+        "SELECT t.name, t.kind, NULL, NULL,
+           (SELECT json_group_array(json_object('name', r.column_name, 'type',
+              (SELECT value_type FROM files f WHERE f.table_id = r.table_id
+               AND f.column_name = r.column_name AND f.op_key = r.op_key ORDER BY version DESC LIMIT 1)))
+            FROM recipes r WHERE r.table_id = t.id AND r.defined = (SELECT max(defined) FROM recipes
+              WHERE table_id = r.table_id AND column_name = r.column_name)),
+           (SELECT sum(rows) FROM versions v WHERE v.table_id = t.id), NULL,
+           (SELECT job FROM recipes WHERE table_id = t.id ORDER BY defined DESC LIMIT 1),
+           t.defined, 'local', 'local', '[]'
+         FROM tables t ORDER BY t.name",
+    ),
+    (
+        "jobs",
+        "id utf8, name utf8?, status utf8, submitted ts?, started ts?, finished ts?, git_commit utf8?,
+         git_dirty_hash utf8?, bundle utf8?, client_host utf8?, targets list?, pinned bool, inputs inputs?",
+        "SELECT id, name, status, submitted, started, finished, git_commit, git_dirty_hash, bundle,
+           client_host, NULL, pinned, NULL FROM jobs ORDER BY submitted",
+    ),
+];
+
+fn data_type(name: &str) -> DataType {
+    let utf8 = || Arc::new(Field::new_list_field(DataType::Utf8, true));
+    let field = |n: &str, t: DataType, null: bool| Field::new(n, t, null);
+    match name {
+        "utf8" => DataType::Utf8,
+        "i64" => DataType::Int64,
+        "u64" => DataType::UInt64,
+        "bool" => DataType::Boolean,
+        "ts" => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+        "list" => DataType::List(utf8()),
+        "columns" => {
+            let names =
+                ["name", "type", "op", "doc"].map(|n| field(n, DataType::Utf8, n != "name"));
+            DataType::List(Arc::new(Field::new_list_field(
+                DataType::Struct(Fields::from(names.to_vec())),
+                true,
+            )))
+        }
+        "inputs" => {
+            let parts = ["node", "table", "version", "value"];
+            let parts = parts.map(|n| {
+                field(
+                    n,
+                    if n == "version" {
+                        DataType::UInt64
+                    } else {
+                        DataType::Utf8
+                    },
+                    true,
+                )
+            });
+            DataType::List(Arc::new(Field::new_list_field(
+                DataType::Struct(Fields::from(parts.to_vec())),
+                true,
+            )))
+        }
+        t => unreachable!("system column type {t}"),
+    }
+}
+
+/// The schema of `columns`, plus the nullable provider identity `_id` and `_pos`.
+pub fn schema(columns: &str) -> Schema {
+    let mut fields: Vec<Field> = columns
+        .split(',')
+        .map(|c| {
+            let (name, ty) = c.trim().split_once(' ').expect("`name type`");
+            let (ty, null) = ty.strip_suffix('?').map_or((ty, false), |t| (t, true));
+            Field::new(name, data_type(ty), null)
+        })
+        .collect();
+    fields.push(Field::new("_id", DataType::Utf8, true));
+    fields.push(Field::new(
+        "_pos",
+        DataType::List(Arc::new(Field::new_list_field(DataType::Int64, true))),
+        true,
+    ));
+    Schema::new(fields)
+}
+
+/// The rows of system table `name`.
+pub async fn rows(catalog: &Catalog, name: &str) -> Result<Option<RecordBatch>> {
+    let Some((_, columns, sql)) = TABLES.iter().find(|t| t.0 == name) else {
+        return Ok(None);
+    };
+    let schema = Arc::new(schema(columns));
+    let rows = sqlx::query(*sql)
+        .fetch_all(catalog.pool())
+        .await
+        .ctx("system table")?;
+    let mut objects = vec![];
+    for row in &rows {
+        let mut object = Map::new();
+        for (c, field) in row.columns().iter().zip(schema.fields()) {
+            let raw = row.try_get_raw(c.ordinal()).ctx("system table")?;
+            let value = match raw.type_info().name() {
+                _ if raw.is_null() => Value::Null,
+                "INTEGER" | "BOOLEAN" => match (
+                    row.try_get::<i64, _>(c.ordinal()).ctx("system table")?,
+                    field.data_type(),
+                ) {
+                    (n, DataType::Boolean) => Value::Bool(n != 0),
+                    (n, _) => Value::from(n),
+                },
+                "REAL" => Value::from(row.try_get::<f64, _>(c.ordinal()).ctx("system table")?),
+                _ => {
+                    let text: String = row.try_get(c.ordinal()).ctx("system table")?;
+                    match field.data_type() {
+                        DataType::List(_) | DataType::Struct(_) => {
+                            serde_json::from_str(&text).ctx("system table")?
+                        }
+                        _ => Value::String(text),
+                    }
+                }
+            };
+            object.insert(field.name().clone(), value);
+        }
+        objects.push(object);
+    }
+    let mut decoder = arrow_json::ReaderBuilder::new(schema.clone()).build_decoder()?;
+    decoder.serialize(&objects)?;
+    let batch = decoder
+        .flush()?
+        .unwrap_or_else(|| RecordBatch::new_empty(schema));
+    Ok(Some(batch))
+}
+
+/// The `fg` schema.
+#[derive(Debug)]
+pub(crate) struct Fg {
+    catalog: Catalog,
+}
+
+impl Fg {
+    pub(crate) fn new(catalog: Catalog) -> Fg {
+        Fg { catalog }
+    }
+}
+
+#[async_trait]
+impl SchemaProvider for Fg {
+    fn table_names(&self) -> Vec<String> {
+        TABLES.iter().map(|t| t.0.to_owned()).collect()
+    }
+
+    async fn table(&self, name: &str) -> DfResult<Option<Arc<dyn TableProvider>>> {
+        let external = |e: Error| DataFusionError::External(Box::new(e));
+        let Some(batch) = rows(&self.catalog, name).await.map_err(external)? else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(MemTable::try_new(
+            batch.schema(),
+            vec![vec![batch]],
+        )?)))
+    }
+
+    fn table_exist(&self, name: &str) -> bool {
+        TABLES.iter().any(|t| t.0 == name)
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/system.rs"]
+mod tests;

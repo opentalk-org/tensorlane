@@ -5,15 +5,32 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+fg-deps-dylib.workspace = true
 fg-model.workspace = true
 fg-logic.workspace = true
+arrow-array.workspace = true
+arrow-buffer.workspace = true
+arrow-json.workspace = true
+arrow-schema.workspace = true
+async-trait.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+futures.workspace = true
+lance.workspace = true
+lance-core.workspace = true
+lance-encoding.workspace = true
+lance-file.workspace = true
+lance-io.workspace = true
+lance-table.workspace = true
+object_store.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 fg-testkit.workspace = true
-arrow-array.workspace = true
-futures.workspace = true
-lance.workspace = true
-tokio.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -1,0 +1,33 @@
+use super::*;
+use serde_json::json;
+
+#[rustfmt::skip]
+#[tokio::test]
+async fn rewrite_versions_and_params() {
+    let named = json!({"n": 3, "who": "o'k", "on": true});
+    let named = Params::Named(named.as_object().unwrap().clone());
+    let positional = Params::Positional(vec![json!(1.5), json!(null)]);
+    let none = &Params::None;
+    let cases = [
+        ("SELECT * FROM t FOR VERSION AS OF 3", none, r#"SELECT * FROM "t@3""#),
+        ("select x from t for version as of 'job-7'", none, r#"select x from "t@job-7""#),
+        ("SELECT * FROM t FOR VERSION AS OF 'call-9' , u", none, r#"SELECT * FROM "t@call-9" , u"#),
+        ("SELECT * FROM t FOR VERSION AS OF 'best'", none, r#"SELECT * FROM "t@best""#),
+        ("SELECT n = :n AND who = :who AND :on", &named, "SELECT n = 3 AND who = 'o''k' AND TRUE"),
+        ("SELECT $1, $2", &positional, "SELECT 1.5, NULL"),
+        ("SELECT ?, ?", &positional, "SELECT 1.5, NULL"),
+        ("SELECT x::int, 'a''b'", none, "SELECT x::int, 'a''b'"),
+    ];
+    for (sql, params, want) in cases {
+        assert_eq!(rewrite(sql, params).unwrap(), want, "{sql}");
+    }
+    assert!(rewrite("SELECT :missing", &named).is_err());
+    assert!(rewrite("SELECT * FROM t FOR VERSION AS OF x", none).is_err());
+    let s = fg_testkit::TempStore::default();
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    let catalog = Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
+    for q in ["CREATE TABLE z (a INT)", "INSERT INTO t VALUES (1)", "SET x = 1"] {
+        let err = query(&store, &catalog, q).await.unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "non-queries are rejected: {q}: {err}");
+    }
+}

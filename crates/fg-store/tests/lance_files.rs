@@ -75,7 +75,7 @@ async fn ids_commit_out_of_numeric_order() -> fg_model::Result<()> {
     let early = e.fragment(t, 5, 1, &["a", "b"]).await;
     e.commit(vec![(t, vec![late])]).await?;
     e.commit(vec![(t, vec![early])]).await?;
-    assert_eq!(e.lance(t).await.0, [9, 5]);
+    assert_eq!(e.lance(t).await.0, [5, 9], "Lance lists fragments by id");
     let scan = tables::scan(&e.store, &e.catalog, t).await?;
     let batches: Vec<RecordBatch> = scan.try_collect().await?;
     assert_eq!(text(&batches), ["a", "b", "c", "d"], "`_id` comes first");
@@ -99,7 +99,7 @@ async fn tail_run_reads_by_range() -> fg_model::Result<()> {
     e.catalog.set_recipe(t, "y", op_key).await?;
     e.commit(vec![(t, vec![data, cells.clone()])]).await?;
     e.s.faults.take_requests();
-    let hits = keymap::probe(&e.store, &[cells.clone()], &[keys[1], Key([0; 16])]).await?;
+    let hits = keymap::probe(&e.store, &[&cells], &[keys[1], Key([0; 16])]).await?;
     let hit = hits[0].expect("a key in the run hits");
     assert_eq!((hit.file, hit.row, hit.n), (FileId(17), 1, 1));
     assert_eq!(hits[1], None);

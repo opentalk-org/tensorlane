@@ -1,0 +1,48 @@
+use super::*;
+use arrow_array::types::{Float64Type, Int64Type};
+use arrow_array::{Int32Array, Int64Array, UInt64Array, cast::AsArray};
+use arrow_schema::DataType::*;
+
+fn st(fields: &[(&str, DataType)]) -> DataType {
+    Struct(
+        fields
+            .iter()
+            .map(|(n, t)| Field::new(*n, t.clone(), true))
+            .collect(),
+    )
+}
+
+#[rustfmt::skip]
+#[test]
+fn widening_rules() {
+    let (a, ab) = (st(&[("a", Int64)]), st(&[("a", Int64), ("b", Utf8)]));
+    let ok = [
+        (Int32, Int64, Int64),
+        (Int64, Float64, Float64),
+        (Float64, Int64, Float64), // once widened, it stays float
+        (Float32, Float64, Float64),
+        (Null, a.clone(), a.clone()),
+        (a.clone(), ab.clone(), ab),
+        (st(&[("a", Int32)]), st(&[("a", Float64)]), st(&[("a", Float64)])),
+    ];
+    for (a, b, want) in ok {
+        assert_eq!(widen("x", &a, &b).unwrap(), want, "{a} + {b}");
+    }
+    let conflict = widen("x", &Utf8, &Int64).unwrap_err().to_string();
+    assert!(conflict.contains("column x") && conflict.contains("Utf8"), "{conflict}");
+    let nested = widen("x", &st(&[("a", Utf8)]), &a).unwrap_err().to_string();
+    assert!(nested.contains("x.a"), "{nested}");
+
+    // A struct field added later reads null before it existed.
+    let values = Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef;
+    let old = StructArray::from(vec![(Arc::new(Field::new("a", Int64, true)), values)]);
+    let new = cast("x", &old, &st(&[("a", Float64), ("b", Utf8)])).unwrap();
+    assert_eq!(new.as_struct().column(0).as_primitive::<Float64Type>().values(), &[1.0, 2.0]);
+    assert_eq!(new.as_struct().column(1).null_count(), 2);
+
+    // Ints widen to Int64; one that does not fit fails, naming the column.
+    let seven = cast("x", &Int32Array::from(vec![7]), &Int64).unwrap();
+    assert_eq!(seven.as_primitive::<Int64Type>().values(), &[7]);
+    let big = cast("x", &UInt64Array::from(vec![u64::MAX]), &Int64).unwrap_err().to_string();
+    assert!(big.contains("column x") && big.contains("UInt64"), "{big}");
+}

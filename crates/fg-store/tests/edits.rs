@@ -18,6 +18,7 @@ fn rows(rows: &[(&str, [i64; 2], i64)]) -> RecordBatch {
     RecordBatch::try_from_iter([("_id", id), ("_pos", pos), ("x", x)]).unwrap()
 }
 
+#[allow(dead_code)] // `.0` keeps the temp dir alive.
 struct Env(TempStore, Store, Catalog, TableId);
 
 /// Table `t`: fragment 16 holds `ids` at `[1, i]` with `x = i + 1`, and run 17 holds committed

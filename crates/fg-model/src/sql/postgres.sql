@@ -44,3 +44,27 @@ CREATE TABLE IF NOT EXISTS jobs (
     pinned BOOLEAN NOT NULL,
     PRIMARY KEY (id)
 );
+
+CREATE TABLE IF NOT EXISTS files (
+    table_id BIGINT NOT NULL,
+    id BIGINT NOT NULL,
+    fragment BIGINT NOT NULL,
+    column_name TEXT,
+    op_key TEXT,
+    value_type TEXT,
+    version BIGINT NOT NULL,
+    rows BIGINT NOT NULL,
+    tail_start BIGINT NOT NULL,
+    tail_end BIGINT NOT NULL,
+    PRIMARY KEY (table_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS coverage (
+    table_id BIGINT NOT NULL,
+    fragment BIGINT NOT NULL,
+    column_name TEXT NOT NULL,
+    op_key TEXT NOT NULL,
+    files_read TEXT NOT NULL,
+    sample TEXT,
+    PRIMARY KEY (table_id, fragment, column_name)
+);
