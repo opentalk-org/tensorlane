@@ -1,0 +1,201 @@
+import datetime
+import os
+import time
+
+import fieldgraph as fg
+import pytest
+
+from conftest import wait_until
+
+pytestmark = pytest.mark.skip(
+    reason="MVP 3: views run on nodes once C, L, S-cat and N-cell wire them (N-view)"
+)
+
+
+def rows(p, query: str, params=None) -> list[dict]:
+    return p.sql(query, params).to_pylist()
+
+
+def gated(x: int, gate: str, last: int = -1) -> int:
+    while x >= last and not os.path.exists(gate):
+        time.sleep(0.01)
+    return x
+
+
+def double(x: int) -> int:
+    return x * 2
+
+
+def boom(x: int) -> int:
+    raise ValueError(f"no {x}")
+
+
+def nums(n: int, start: int = 0, g=lambda i: f"g{i % 3}") -> list[dict]:
+    return [{"id": f"r{i}", "x": i, "g": g(i)} for i in range(start, start + n)]
+
+
+def test_view_definition_rules_at_run(p):
+    t = p.table("t", nums(3))
+    dup = p.view("dup", "SELECT 'same' AS _id, x FROM t")
+    assert p.run(dup).wait(10).status == "failed"
+    with pytest.raises(ValueError, match="now"):
+        p.view("stamped", "SELECT _id, now() AS at FROM t")
+    live = p.view("live", "SELECT _id, x + 1 AS y FROM t", store=False)
+    assert rows(p, "SELECT y FROM live ORDER BY _pos") == [{"y": 1}, {"y": 2}, {"y": 3}]
+    t.append(nums(1, 3))
+    assert rows(p, "SELECT count(*) AS n FROM live") == [{"n": 4}]
+    with pytest.raises(Exception, match="live"):
+        p.drop("t")
+    assert live.name == "live"
+
+
+def test_row_local_view_streams_and_inherits_positions(p, tmp_path):
+    gate = tmp_path / "gate"
+    t = p.table("t", nums(4))
+    t["y"] = fg.op(gated)(t.x, str(gate), last=3)
+    both = p.view(
+        "both", "SELECT _id, y FROM t WHERE x < 2 UNION ALL SELECT _id || '!' AS _id, y FROM t WHERE x < 2"
+    )
+    job = p.run(t.y, both)
+    # Only the last row waits for the gate, so the view's rows commit before the input ends.
+    wait_until(lambda: rows(p, "SELECT count(*) AS n FROM both")[0]["n"] == 4)
+    gate.touch()
+    assert job.wait(10).status == "succeeded"
+    got = rows(p, "SELECT _id, _pos FROM both ORDER BY _pos")
+    base = {r["_id"]: r["_pos"] for r in rows(p, "SELECT _id, _pos FROM t")}
+    assert got == [
+        {"_id": i + s, "_pos": base[i] + [k]} for i in ("r0", "r1") for k, s in ((0, ""), (1, "!"))
+    ]
+
+
+def test_order_by_view_positions_follow_query_order(p):
+    p.table("t", nums(5))
+    v = p.view("v", "SELECT _id, x FROM t ORDER BY x DESC")
+    assert p.run(v).wait(10).status == "succeeded"
+    assert [r["x"] for r in rows(p, "SELECT x FROM v ORDER BY _pos")] == [4, 3, 2, 1, 0]
+
+
+def test_set_based_view_reads_committed_input_then_the_live_tail(p):
+    t = p.table("t", nums(30))
+    t["y"] = fg.op(double)(t.x)
+    agg = p.view("agg", "SELECT g AS _id, sum(y) AS s, count(*) AS n FROM t GROUP BY g")
+    assert p.run(t.y, agg).wait(20).status == "succeeded"
+    want = rows(p, "SELECT g AS _id, sum(y) AS s, count(*) AS n FROM t GROUP BY g ORDER BY g")
+    assert rows(p, "SELECT _id, s, n FROM agg ORDER BY _id") == want
+
+
+def test_set_view_applies_deletes_and_updates_as_deltas(p, tmp_path):
+    gate = tmp_path / "gate"
+    t = p.table("t", nums(9))
+    t["y"] = fg.op(gated)(t.x, str(gate))
+    agg = p.view("agg", "SELECT g AS _id, sum(x) AS s, count(*) AS n FROM t GROUP BY g")
+    job = p.run(t.y, agg)
+    t.update("r1", x=100)
+    t.delete("r2")
+    gate.touch()
+    assert job.wait(20).status == "succeeded"
+    want = rows(p, "SELECT g AS _id, sum(x) AS s, count(*) AS n FROM t GROUP BY g ORDER BY g")
+    assert rows(p, "SELECT _id, s, n FROM agg ORDER BY _id") == want
+    g0 = rows(p, "SELECT _pos FROM agg WHERE _id = 'g0'")
+    assert len(g0) == 1  # an untouched group keeps its one row
+
+
+def test_min_max_survive_deleting_the_extreme(p):
+    t = p.table("t", nums(9))
+    agg = p.view("mm", "SELECT g AS _id, min(x) AS lo, max(x) AS hi FROM t GROUP BY g")
+    assert p.run(agg).wait(10).status == "succeeded"
+    t.delete("r8")  # g2's max
+    t.delete("r0")  # g0's min
+    assert p.run(agg).wait(10).status == "succeeded"
+    got = rows(p, "SELECT _id, lo, hi FROM mm ORDER BY _id")
+    assert got == [
+        {"_id": "g0", "lo": 3, "hi": 6},
+        {"_id": "g1", "lo": 1, "hi": 7},
+        {"_id": "g2", "lo": 2, "hi": 5},
+    ]
+
+
+def test_duplicate_view_ids_fail_and_are_recorded(p):
+    t = p.table("t", nums(3))
+    v = p.view("v", "SELECT g AS _id, x FROM t")
+    assert p.run(v).wait(10).status == "succeeded"
+    t.append([{"id": "r9", "x": 9, "g": "g0"}])
+    job = p.run(v).wait(10)
+    assert job.status == "failed"
+    errors = rows(p, "SELECT message FROM fg.errors WHERE job = ?", [job.id])
+    assert any("g0" in e["message"] for e in errors)
+
+
+def test_parent_and_id_joins_of_live_inputs_stream(p):
+    parents = p.table("parents", [{"id": f"p{i}", "x": i} for i in range(3)])
+    kids = p.table("kids", [{"id": "k0", "parent": "p0"}, {"id": "k1", "parent": "p2"}])
+    copies = p.table("copies", kids)
+    parents["y"] = fg.op(double)(parents.x)
+    joined = p.view(
+        "joined",
+        "SELECT p._id, p.y, c._id AS kid FROM parents p LEFT JOIN copies c ON c._parent = p._id",
+    )
+    assert p.run(parents.y, copies, joined).wait(20).status == "succeeded"
+    got = rows(p, "SELECT _id, y, kid FROM joined ORDER BY _pos")
+    assert got == [
+        {"_id": "p0", "y": 0, "kid": "kids.k0"},
+        {"_id": "p1", "y": 2, "kid": None},
+        {"_id": "p2", "y": 4, "kid": "kids.k1"},
+    ]
+
+
+def test_lookup_join_rejoins_only_changed_ids(p):
+    names = p.table("names", [{"id": "a", "name": "A"}, {"id": "b", "name": "B"}])
+    t = p.table("t", [{"id": "1", "k": "a"}, {"id": "2", "k": "b"}])
+    v = p.view("v", "SELECT t._id, n.name FROM t JOIN names n ON n._id = t.k")
+    assert p.run(v).wait(10).status == "succeeded"
+    before = {r["_id"]: r["_pos"] for r in rows(p, "SELECT _id, _pos FROM v")}
+    names.update("a", name="AA")
+    t.update("1", k="a")
+    assert p.run(v).wait(10).status == "succeeded"
+    got = rows(p, "SELECT _id, name, _pos FROM v ORDER BY _id")
+    assert [(r["_id"], r["name"]) for r in got] == [("1", "AA"), ("2", "B")]
+    assert got[1]["_pos"] == before["2"]
+
+
+def test_view_params_enter_the_key_and_bind_dates(p):
+    p.table("t", [{"id": "a", "d": "2024-01-02"}, {"id": "b", "d": "2024-03-04"}])
+    since = "SELECT _id FROM t WHERE d >= :since"
+    v = p.view("v", since, params={"since": datetime.date(2024, 2, 1)})
+    assert p.run(v).wait(10).status == "succeeded"
+    assert rows(p, "SELECT _id FROM v") == [{"_id": "b"}]
+    v = p.view("v", since, params={"since": datetime.date(2024, 1, 1)})
+    assert p.run(v).wait(10).status == "succeeded"
+    assert rows(p, "SELECT _id FROM v ORDER BY _pos") == [{"_id": "a"}, {"_id": "b"}]
+
+
+def test_unknown_view_column_fails_before_any_op_runs(p, tmp_path):
+    t = p.table("t", nums(2))
+    t["y"] = fg.op(boom)(t.x)
+    v = p.view("v", "SELECT _id, nope FROM t")
+    with pytest.raises(ValueError, match="nope"):
+        p.run(t.y, v)
+    assert rows(p, "SELECT count(*) AS n FROM fg.calls") == [{"n": 0}]
+
+
+def test_views_over_system_tables(p):
+    t = p.table("t", nums(2))
+    t["y"] = fg.op(boom)(t.x)
+    p.run(t.y).wait(10)
+    failures = p.view("failures", "SELECT _id, message FROM fg.errors")
+    calls = p.view("ops_called", "SELECT op AS _id, count(*) AS n FROM fg.calls GROUP BY op")
+    assert p.run(failures, calls).wait(10).status == "succeeded"
+    assert rows(p, "SELECT count(*) AS n FROM failures") == [{"n": 2}]
+    assert rows(p, "SELECT _id FROM ops_called") == [{"_id": "boom"}]
+
+
+def test_reformatting_a_view_is_not_a_change(p):
+    p.table("t", nums(2))
+    v = p.view("v", "SELECT _id, x FROM t")
+    first = p.run(v).wait(10)
+    v = p.view("v", "-- Rows of t.\nSELECT _id,\n       x  FROM t  -- all of them\n")
+    second = p.run(v).wait(10)
+    assert first.status == second.status == "succeeded"
+    versions = rows(p, "SELECT job FROM fg.versions WHERE table_name = 'v'")
+    assert second.id not in [r["job"] for r in versions]
+    assert rows(p, "SELECT doc FROM fg.tables WHERE name = 'v'") == [{"doc": "Rows of t."}]
