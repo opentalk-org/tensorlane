@@ -305,13 +305,14 @@ pub(crate) fn dial(addr: String) -> BoxFuture<'static, Result<Link>> {
     })
 }
 
-/// Calls on an op's worker slots, for the chain drivers.
-/// A chain driver's host: its op's worker slots, checkpoints of the lease's stored chains, and
-/// second passes over its inputs (`rescan`).
+/// A chain driver's host: its op's worker slots, checkpoints of the lease's stored chains and of
+/// its own (`packed`), and second passes over its inputs (`rescan`).
 pub(crate) struct Calls {
     pub(crate) slots: crate::procs::Slots<'static>,
     pub(crate) store: Store,
     pub(crate) lease: Arc<crate::engine::Lease>,
+    pub(crate) packed: crate::publish::Packed,
+    pub(crate) inputs: Vec<crate::engine::InputSpec>,
 }
 
 impl crate::bucket::Host for Calls {
@@ -319,15 +320,25 @@ impl crate::bucket::Host for Calls {
         Box::pin(async move { Ok(Box::new(self.slots.call(call).await?) as Box<dyn crate::bucket::Reply>) })
     }
     fn blob<'a>(&'a self, hash: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
-        Box::pin(checkpoint(&self.store, &self.lease.state.chains, hash))
+        let packed = self.packed.lock().unwrap().get(hash).cloned();
+        Box::pin(async move {
+            let Some((span, put)) = packed else {
+                return checkpoint(&self.store, &self.lease.state.chains, hash).await;
+            };
+            put.await.map_err(|e| Error::Failed(format!("checkpoint {hash}: {e}")))?;
+            Ok(fg_store::blobs::read(&self.store, span, 0..span.len).await?.to_vec())
+        })
     }
     fn actor(&self, init: fg_model::wire::Init) -> BoxFuture<'_, Result<Box<dyn crate::bucket::Reply>>> {
         Box::pin(async move { Ok(Box::new(self.slots.actor(init).await?) as Box<dyn crate::bucket::Reply>) })
     }
-    /// A second pass over input `table`: its committed rows at the lease version, then `Mark::End`.
+    /// A second pass over input `table`: its committed rows at the lease version, with the
+    /// columns its first pass reads, then `Mark::End`; the lease's region applies to the first.
     fn rescan(&self, table: TableId) -> futures::stream::BoxStream<'static, Result<Msg>> {
-        let spec = crate::engine::InputSpec { table, ordered: true, columns: vec![] };
-        crate::feed::Rescan::new(self.store.clone(), self.lease.clone(), &spec, false).pass()
+        let spec = self.inputs.iter().find(|i| i.table == table).cloned();
+        let spec = spec.unwrap_or(crate::engine::InputSpec { table, ordered: true, columns: vec![] });
+        let region = self.inputs.first().is_some_and(|i| i.table == table);
+        crate::feed::Rescan::new(self.store.clone(), self.lease.clone(), &spec, region).pass()
     }
 }
 

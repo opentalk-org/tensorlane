@@ -180,3 +180,16 @@ fn chain_calls_key_by_their_streams_and_constants() {
     let group = fg_logic::keys::group_key(&call, 2);
     assert_eq!((*key, spec.kind), (fg_logic::keys::bucket_key(&group, 1), ChainKind::Group));
 }
+
+#[tokio::test]
+async fn ordered_reads_merge_fragments_by_position() {
+    // Fragment 17 holds rows re-inserted at old positions (an update) between those of 16.
+    let frag =
+        |f: u64, pos: &[i64]| futures::stream::iter([Ok((FileId(f), rows(&vec!["r"; pos.len()], pos)))]);
+    let read = merge::by_pos(vec![frag(16, &[1, 2, 4, 6]).boxed(), frag(17, &[3, 5]).boxed()]);
+    let read: Vec<(FileId, RecordBatch)> = read.try_collect().await.unwrap();
+    let seen: Vec<_> =
+        read.iter().flat_map(|(f, b)| pos_values(b["_pos"].as_ref()).into_iter().map(|p| (p, f.0))).collect();
+    assert_eq!(seen, [(1, 16), (2, 16), (3, 17), (4, 16), (5, 17), (6, 16)]);
+    assert_eq!(read.len(), 5, "runs below the other fragment's next position go as one slice");
+}

@@ -10,7 +10,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use fg_logic::ir::{LeaseIr, Name};
 use fg_model::ids::{Pos, TableId, pos_type};
 use fg_model::record::{File, Recipe};
-use fg_model::wire::Msg;
+use fg_model::wire::{Mark, Msg};
 use fg_model::{Error, Result};
 use fg_store::objstore::Store;
 use futures::StreamExt;
@@ -100,7 +100,14 @@ impl LazyView {
                 Msg::Rows { batch, .. } => Some(batch),
                 _ => None,
             };
-            p.live[k].1.get_or_insert_with(|| rows.map_or_else(ids, |b| b.schema()));
+            let schema = match (rows, &ev.msg) {
+                (Some(b), _) => Some(b.schema()),
+                (None, Msg::Mark(Mark::End)) => Some(ids()),
+                _ => None,
+            };
+            if let (None, Some(s)) = (&p.live[k].1, schema) {
+                p.live[k].1 = Some(s);
+            }
             p.held.1 += rows.map_or(0, |b| b.get_array_memory_size());
             if p.held.1 > HELD {
                 return Err(Error::Invalid("a view's inputs have no schema after 64 MiB of rows".into()));

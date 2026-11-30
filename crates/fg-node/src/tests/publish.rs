@@ -4,6 +4,7 @@ use crate::upload::Window;
 use arrow_array::{Array, ArrayRef, Int64Array, StringArray};
 use fg_link::{Carrier, Faults, Link, pair};
 use fg_model::ids::{GenId, Key, TableId};
+use fg_model::wire::{ErrorKind, Landed, Refused};
 use fg_store::cellrun_io::CellWriter;
 
 /// A publisher of table 3 under gen 1; the coordinator's and the node's ends of its link.
@@ -25,15 +26,15 @@ fn run(offsets: &[u32], cuts: &[usize]) -> CellRun {
 }
 
 async fn next(s: &Stream) -> Part {
-    let Some(Msg::Part(part)) = s.recv().await.unwrap() else { panic!("a part") };
+    let got = tokio::time::timeout(std::time::Duration::from_secs(5), s.recv()).await.expect("no part");
+    let Ok(Some(Msg::Part(part))) = got else { panic!("a part") };
     *part
 }
 
 #[tokio::test]
 async fn parts_carry_refs_voids_records_and_open_deps() {
     let (mut p, coordinator, _node) = publisher().await;
-    p.read(&[FileId(2), FileId(4)]);
-    p.notice(&[FileId(2)]);
+    let ((), ()) = (p.read(&[FileId(2), FileId(4)]), p.notice(&[FileId(2)]));
     let hit = Ref { table: TableId(1), file: FileId(40), row: 0 };
     p.write(&store(), run(&[0, 1, 2], &[]), &[(1, hit)], Key([2; 16])).await.unwrap();
     p.void(FileId(5), vec![7]);
@@ -46,9 +47,10 @@ async fn parts_carry_refs_voids_records_and_open_deps() {
     assert_eq!((part.generation, part.table, part.seq), (GenId(1), TableId(3), 1));
     assert_eq!(part.round, Round::Now, "a gen's first part asks for a round at once");
     let [c] = &part.cells[..] else { panic!("one run") };
+    let ty = fg_store::schema::field_of("y", Some(&c.value_type)).unwrap();
     assert_eq!(
-        (c.id, c.fragment, &*c.column, c.rows, &*c.value_type),
-        (FileId(1), FileId(5), "y", 3, "Int64")
+        (c.id, c.fragment, c.rows, ty.data_type()),
+        (FileId(1), FileId(5), 3, &arrow_schema::DataType::Int64)
     );
     assert_eq!((c.refs, c.recipe, &c.reads[..]), (1, Key([2; 16]), &[FileId(5)][..]));
     assert_eq!((&part.voids, &part.errors), (&vec![(FileId(5), vec![7])], &errors));
@@ -60,26 +62,24 @@ async fn parts_carry_refs_voids_records_and_open_deps() {
 #[tokio::test]
 async fn new_rows_are_files_and_their_ids_go_before_the_part() {
     let (mut p, coordinator, _node) = publisher().await;
-    p.probed(7);
+    let ((), ()) = (p.probed(7), p.index = vec!["k".into()]); // the table's `index=`
     let id: ArrayRef = Arc::new(StringArray::from(vec!["b", "a", "b"]));
     let pos: ArrayRef = Arc::new(Pos::to_arrow(&[Pos(vec![1, 0]), Pos(vec![1, 1]), Pos(vec![1, 2])]));
     let k: ArrayRef = Arc::new(StringArray::from(vec!["x", "y", "x"]));
     let rows = RecordBatch::try_from_iter([("_id", id), ("_pos", pos), ("k", k)]).unwrap();
-    p.index = vec!["k".into()]; // the table's `index=`
-    let f = p.rows(&store(), &rows).await.unwrap();
-    p.publish(Round::Interval).await.unwrap();
+    let (f, _) = (p.rows(&store(), &rows).await.unwrap(), p.publish(Round::Interval).await.unwrap());
     let s = coordinator.accept().await.unwrap();
     let Some(Msg::Ids(ids)) = s.recv().await.unwrap() else { panic!("ids first") };
     let part = next(&s).await;
     assert_eq!((ids.seq, ids.probed, ids.body.schema().as_ref()), (1, 7, &ids_schema()));
     let hashes = ids.body.column(0).as_any().downcast_ref::<FixedSizeBinaryArray>().unwrap();
+    let hashes: Vec<_> = hashes.iter().map(|h| h.unwrap()).collect();
     let mut want = [fg_logic::keys::id_hash("a").0, fg_logic::keys::id_hash("b").0];
     want.sort();
-    assert_eq!(hashes.iter().map(|h| h.unwrap()).collect::<Vec<_>>(), want, "sorted, one per id");
+    assert_eq!(hashes, want, "sorted, one per id: emit dedupe drops the second b");
     let [file] = &part.files[..] else { panic!("one fragment") };
     assert_eq!((file.id, file.rows, part.cells.len()), (f, 3, 0));
     assert!(file.columns.iter().any(|c| c.0 == "_pos") && file.extra.len() == 1, "{:?}", file.extra);
-    assert_eq!(hashes.len(), 2, "emit dedupe drops the second b");
 }
 
 #[tokio::test]
@@ -89,11 +89,7 @@ async fn parts_are_identified_by_gen_table_seq_only() {
         let (mut p, coordinator, _node) = publisher().await;
         p.write(&store(), run(&[0, 1, 2], cuts), &[], Key([2; 16])).await.unwrap();
         p.publish(Round::Interval).await.unwrap();
-        let s = coordinator.accept().await.unwrap();
-        let first = next(&s).await;
-        p.resend().await.unwrap();
-        assert_eq!(next(&s).await, first, "a resend is the same part");
-        parts.push(first);
+        parts.push(next(&coordinator.accept().await.unwrap()).await);
     }
     assert_eq!(parts[0], parts[1], "batch boundaries do not enter a part");
 }
@@ -106,8 +102,7 @@ async fn deps_stamp_through_unstored_stages() {
     y.store = fg_logic::ir::Store::Unstored;
     let z = crate::cell::Stage::new("z", y.op.clone(), vec!["y".into()]);
     let (tx, _out, coordinator, _) = start(vec![(y, vec![w().await]), (z, vec![w().await])], store()).await;
-    tx.send(Msg::Rows { batch: input, file: FileId(9) }).await.unwrap();
-    drop(tx);
+    let ((), ()) = (tx.send(Msg::Rows { batch: input, file: FileId(9) }).await.unwrap(), drop(tx));
     let part = next(&coordinator.accept().await.unwrap()).await;
     assert_eq!((part.deps, part.cells.len()), (vec![FileId(9)], 1), "one run, for z");
 }
@@ -115,16 +110,25 @@ async fn deps_stamp_through_unstored_stages() {
 #[tokio::test]
 async fn a_checkpoint_publishes_before_its_put_lands() {
     let ((mut p, coordinator, _node), s) = (publisher().await, fg_testkit::TempStore::default());
-    let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    let (store, hash) = (Store::new(Arc::new(s.faults.clone()), &s.url).unwrap(), "ab".repeat(32));
     s.faults.inject(fg_testkit::Op::Put, "", fg_testkit::Action::Block);
-    let hash = "ab".repeat(32);
     let pack = p.checkpoint(&store, &hash, b"state".to_vec()).await.unwrap();
     p.publish(Round::Interval).await.unwrap();
     let stream = coordinator.accept().await.unwrap();
     let part = next(&stream).await;
     assert_eq!((part.pending, part.packs[0].id), (vec![pack], pack), "named before the PUT lands");
-    s.faults.clear("");
-    p.land(true).await.unwrap();
-    let landed = stream.recv().await.unwrap();
-    assert_eq!(landed, Some(Msg::Landed(Landed { seq: 1, files: vec![pack] })));
+    let ((), ()) = (s.faults.clear(""), p.land(true).await.unwrap());
+    assert_eq!(stream.recv().await.unwrap(), Some(Msg::Landed(Landed { seq: 1, files: vec![pack] })));
+    // A GC marked the pack: parts 1 and 2 are refused, and come again in order with a new pack.
+    p.publish(Round::Interval).await.unwrap();
+    assert_eq!(next(&stream).await.seq, 2);
+    let refused = |seq| Msg::Refused(Refused { seq, kind: ErrorKind::Transient, why: "gc".into() });
+    let ((), ()) = (stream.send(refused(1)).await.unwrap(), stream.send(refused(2)).await.unwrap());
+    let (packed, settled) = (p.packed.clone(), tokio::spawn(async move { p.settled().await }));
+    let (one, two) = (next(&stream).await, next(&stream).await);
+    let (new, span) = (one.packs[0].id, packed.lock().unwrap()[&hash].0);
+    assert_eq!((one.seq, two.seq, one.pending.len(), span.pack, new != pack), (1, 2, 0, new, true));
+    assert_eq!(&fg_store::blobs::read(&store, span, 0..9).await.unwrap()[..], b"state");
+    stream.send(Msg::Ack { seq: 2, ids: 0..0, blocks: 0..0 }).await.unwrap();
+    settled.await.unwrap().unwrap();
 }

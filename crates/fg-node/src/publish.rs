@@ -16,14 +16,12 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{ArrayRef, FixedSizeBinaryArray, RecordBatch, UInt32Array, UInt64Array};
 use fg_link::Stream;
-use fg_model::formats::{self, CellRun, Span, ids_schema};
+use fg_model::Result;
+use fg_model::formats::{CellRun, ids_schema};
 use fg_model::ids::{FileId, GenId, Key, Pos, TableId};
 use fg_model::wire::{
-    CellFile, ChainRecord, DataFile, Ids, Landed, LinkRecord, Msg, PackFile, ParentRecord, Part, Round,
-    ValueRecord,
+    CellFile, ChainRecord, DataFile, Ids, LinkRecord, Msg, ParentRecord, Part, Refused, Round, ValueRecord,
 };
-use fg_model::{Error, Result};
-use fg_store::blobs::PackWriter;
 use fg_store::cellrun_io::CellWriter;
 use fg_store::cellrun_io::Ref;
 use fg_store::objstore::Store;
@@ -33,7 +31,7 @@ use lance::deps::datafusion::arrow::compute::take;
 use std::collections::BTreeMap;
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
-use tokio::task::JoinHandle;
+use tokio::sync::mpsc;
 
 pub struct Publisher {
     generation: GenId,
@@ -53,7 +51,13 @@ pub struct Publisher {
     /// Sent parts not yet acked, each with its `Ids`, for a resend.
     unacked: VecDeque<(Option<Ids>, Part)>,
     /// Checkpoint packs whose PUT runs: the seq of the part naming them (0 before it is sent).
-    landing: Vec<(u64, FileId, JoinHandle<Result<PackFile>>)>,
+    landing: Vec<(u64, FileId, Put)>,
+    /// This lease's checkpoints, shared with its chain hosts, and the store they are in.
+    pub(crate) packed: Packed,
+    store: Option<Store>,
+    /// Refusals of sent parts, and the seqs a rewind refuses after the first (`refusal`).
+    refused: mpsc::Receiver<Refused>,
+    stale: BTreeSet<u64>,
     /// The table's `index=` columns: each fragment gets an index run per column.
     pub index: Vec<String>,
 }
@@ -62,13 +66,22 @@ impl Publisher {
     /// Publishes on `stream` and applies the acks that come back on it to `outbox`.
     pub fn new(generation: GenId, table: TableId, stream: Stream, outbox: Arc<Outbox>) -> Publisher {
         let stream = Arc::new(stream);
-        let (acks, ackd) = (stream.clone(), outbox.clone());
+        let (acks, ackd, (refusals, refused)) = (stream.clone(), outbox.clone(), mpsc::channel(64));
         tokio::spawn(async move {
-            while let Ok(Some(Msg::Ack { seq, ids, .. })) = acks.recv().await {
-                ackd.ack(seq, ids);
+            while let Ok(Some(msg)) = acks.recv().await {
+                match msg {
+                    Msg::Ack { seq, ids, .. } => ackd.ack(seq, ids),
+                    Msg::Refused(r) => {
+                        if refusals.send(r).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
             }
         });
         let (ids, held, errors, read, committed, unacked, landing) = Default::default();
+        let (packed, store, stale) = Default::default();
         let (seq, probed, next) = (0, 0, Part::default());
         Publisher {
             generation,
@@ -85,6 +98,10 @@ impl Publisher {
             committed,
             unacked,
             landing,
+            packed,
+            store,
+            refused,
+            stale,
             index: vec![],
         }
     }
@@ -122,11 +139,12 @@ impl Publisher {
     /// Room in the window and a file id for a file of `bytes`. When the window is full, the
     /// pending part is sent first, asking for a round now; when the id block is used up, so is it.
     async fn room(&mut self, bytes: u64) -> Result<FileId> {
+        let (outbox, ids) = (self.outbox.clone(), self.outbox.clone());
         let held = match self.outbox.try_hold(bytes) {
             Some(held) => held,
             None => {
                 self.publish(Round::Now).await?;
-                self.outbox.hold(bytes).await
+                self.awaiting(async move { outbox.hold(bytes).await }).await?
             }
         };
         self.held.push(held);
@@ -134,7 +152,7 @@ impl Publisher {
             Some(id) => Ok(id),
             None => {
                 self.publish(Round::Now).await?;
-                Ok(self.outbox.id().await)
+                self.awaiting(async move { ids.id().await }).await
             }
         }
     }
@@ -151,8 +169,7 @@ impl Publisher {
             let at = (0..).map(|row| (id, row));
             self.ids.extend(keys.into_iter().zip(positions).zip(at).map(|((k, p), (f, r))| (k, p, f, r)));
         }
-        let columns =
-            f.schema.fields().iter().map(|c| (c.name().clone(), fg_store::schema::type_name(c.data_type())));
+        let columns = f.schema.fields().iter().map(|c| (c.name().clone(), fg_store::schema::field_text(c)));
         let (rows, size, tail, columns, extra) = (f.rows, f.size, f.tail, columns.collect(), f.extra);
         self.next.files.push(DataFile { id, rows, size, tail, columns, extra });
         Ok(id)
@@ -187,41 +204,6 @@ impl Publisher {
         }
     }
 
-    /// Packs checkpoint `bytes` (blob `hash`, 64 hex) as a pack of its own, named by the next part
-    /// as pending while its PUT runs (O-R9); `Landed` follows the PUT (`land`). Returns the pack.
-    pub async fn checkpoint(&mut self, store: &Store, hash: &str, bytes: Vec<u8>) -> Result<FileId> {
-        let (key, len) = (fg_store::blobs::key(hash)?, bytes.len() as u64);
-        let id = self.room(len).await?;
-        let run = formats::encode(&[(key, Span { pack: id, off: 0, len })])?;
-        let size = len + run.len() as u64;
-        self.next.packs.push(PackFile { id, size, tail: len..size });
-        self.next.pending.push(id);
-        let store = store.clone();
-        let put = tokio::spawn(async move {
-            let mut pack = PackWriter::new(id);
-            pack.push(key, bytes.into());
-            pack.finish(&store).await
-        });
-        self.landing.push((0, id, put));
-        Ok(id)
-    }
-
-    /// Sends `Landed` for the packs of sent parts whose PUT finished; with `all`, waits for them.
-    pub async fn land(&mut self, all: bool) -> Result<()> {
-        let done = |l: &(u64, FileId, JoinHandle<Result<PackFile>>)| l.0 > 0 && (all || l.2.is_finished());
-        let (done, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.landing).into_iter().partition(done);
-        self.landing = rest;
-        let mut landed: BTreeMap<u64, Vec<FileId>> = BTreeMap::new();
-        for (seq, id, put) in done {
-            put.await.map_err(|e| Error::Failed(format!("a checkpoint PUT failed: {e}")))??;
-            landed.entry(seq).or_default().push(id);
-        }
-        for (seq, files) in landed {
-            self.outbox.waiting(self.stream.send(Msg::Landed(Landed { seq, files }))).await?;
-        }
-        Ok(())
-    }
-
     pub fn link(&mut self, r: LinkRecord) {
         self.next.links.push(r);
     }
@@ -241,6 +223,9 @@ impl Publisher {
     /// Sends the next part, even an empty one, after its `Ids` when it has new rows; returns its
     /// seq. The first part asks for a round now.
     pub async fn publish(&mut self, round: Round) -> Result<u64> {
+        while let Ok(r) = self.refused.try_recv() {
+            self.refusal(r).await?;
+        }
         let errors = match &self.errors[..] {
             [] => RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty())),
             [first, ..] => concat_batches(&first.schema(), &self.errors)?,
@@ -278,15 +263,6 @@ impl Publisher {
         self.outbox.waiting(self.stream.send(Msg::Part(Box::new(part)))).await
     }
 
-    /// Sends every unacked part again, unchanged.
-    pub async fn resend(&self) -> Result<()> {
-        let acked = self.outbox.acked();
-        for (ids, part) in self.unacked.iter().filter(|p| p.1.seq > acked) {
-            self.send(ids.clone(), part.clone()).await?;
-        }
-        Ok(())
-    }
-
     /// The seq of the last part sent.
     pub fn seq(&self) -> u64 {
         self.seq
@@ -295,8 +271,8 @@ impl Publisher {
     /// Waits until every checkpoint PUT landed and every sent part is committed.
     pub async fn settled(&mut self) -> Result<()> {
         self.land(true).await?;
-        self.outbox.settled(self.seq).await;
-        Ok(())
+        let (outbox, seq) = (self.outbox.clone(), self.seq);
+        self.awaiting(async move { outbox.settled(seq).await }).await
     }
 }
 
@@ -376,10 +352,15 @@ fn cell_file(f: &FileRef) -> Result<CellFile> {
     let FileKind::Cells { fragment, column, op_key, failed } = f.kind.clone() else {
         unreachable!("cellrun_io writes cell runs")
     };
-    let value_type = fg_store::schema::type_name(f.schema.field_with_name(&column)?.data_type());
+    let value_type = fg_store::schema::field_text(f.schema.field_with_name(&column)?);
     let (id, rows, size, tail) = (f.id, f.rows, f.size, f.tail.clone());
     Ok(CellFile { id, fragment, column, op_key, value_type, rows, failed, size, tail, ..Default::default() })
 }
+
+#[path = "packs.rs"]
+mod packs;
+pub(crate) use packs::Packed;
+use packs::Put;
 
 #[cfg(test)]
 #[path = "tests/publish.rs"]

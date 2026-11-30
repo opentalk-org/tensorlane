@@ -6,6 +6,7 @@ use crate::bucket::{self, Buckets};
 use crate::chain::{Spec as ChainSpec, Start, Stream as ChainStream};
 use crate::drivers::slots;
 use crate::engine::{Driver, Event, InputSpec, Lease, Node, Sink};
+use crate::publish::Packed;
 use crate::range::Range;
 use arrow_array::{RecordBatch, RecordBatchOptions, UInt32Array};
 use arrow_schema::Schema;
@@ -24,7 +25,12 @@ use std::sync::Arc;
 /// the ticket being the lease's `region.session`). Its chain is keyed by its init call
 /// (`cell_key(op_key, constants, [])`) and starts where the lease's stored chain says. `resume` is
 /// not in the IR yet: the session runs without it.
-pub(crate) async fn actor(node: &Node, lease: &Lease, ir: &LeaseIr) -> Result<Option<(Actor, Asks)>> {
+pub(crate) async fn actor(
+    node: &Node,
+    lease: &Lease,
+    ir: &LeaseIr,
+    packed: &Packed,
+) -> Result<Option<(Actor, Asks)>> {
     for name in &ir.run {
         let (Name::Actor(named), Some(IrNode::Actor { op, params, constants })) =
             (name, ir.graph.nodes.get(name))
@@ -36,7 +42,7 @@ pub(crate) async fn actor(node: &Node, lease: &Lease, ir: &LeaseIr) -> Result<Op
         let row = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &one)?;
         let init = crate::stamp::args(&params, &row, &[0])?;
         let call_key = keys::cell_key(&op.op_key, &constants.0, &[]);
-        let host = Arc::new(calls_on(node, lease, op).await?);
+        let host = Arc::new(calls_on(node, lease, op, (packed, vec![])).await?);
         let actor = Actor::new(op.clone(), init, false, host, start(lease, call_key));
         let ticket = lease.region.session.clone().unwrap_or_default();
         return Ok(Some((actor, node.host.actors.open(named, lease.generation, &ticket))));
@@ -83,10 +89,16 @@ impl Driver for Rank {
 /// The chain drivers of a lease: a `Range` per source or stream call (a value op, or a
 /// row-producing op with no row input) and `Buckets` per `by=` call. Each starts fresh at link 0:
 /// the lease carries no stored link decisions yet.
-pub(crate) async fn chains(node: &Node, lease: &Lease, ir: &LeaseIr) -> Result<Vec<Box<dyn Driver>>> {
+pub(crate) async fn chains(
+    node: &Node,
+    lease: &Lease,
+    ir: &LeaseIr,
+    packed: &Packed,
+) -> Result<Vec<Box<dyn Driver>>> {
     let mut drivers: Vec<Box<dyn Driver>> = vec![];
     for (spec, call_key, split) in calls(lease, ir)? {
-        let host: Arc<dyn bucket::Host> = Arc::new(calls_on(node, lease, &spec.op).await?);
+        let host: Arc<dyn bucket::Host> =
+            Arc::new(calls_on(node, lease, &spec.op, (packed, bucket::inputs(&spec))).await?);
         let range = |spec| Range::new(spec, host.clone(), start(lease, call_key));
         let starts = || lease.state.chains.iter().cloned().map(Into::into).collect();
         drivers.push(match split {
@@ -101,9 +113,16 @@ pub(crate) async fn chains(node: &Node, lease: &Lease, ir: &LeaseIr) -> Result<V
 }
 
 /// The host of a chain driver of `op` in `lease`.
-async fn calls_on(node: &Node, lease: &Lease, op: &fg_logic::ir::OpSpec) -> Result<crate::upload::Calls> {
-    let (store, lease) = (node.store.clone(), Arc::new(lease.clone()));
-    Ok(crate::upload::Calls { slots: slots(node, &lease.env, op, 1).await?, store, lease })
+/// `inputs`: its streams as the feed reads them, for second passes.
+async fn calls_on(
+    node: &Node,
+    lease: &Lease,
+    op: &fg_logic::ir::OpSpec,
+    (packed, inputs): (&Packed, Vec<InputSpec>),
+) -> Result<crate::upload::Calls> {
+    let (store, lease, packed) = (node.store.clone(), Arc::new(lease.clone()), packed.clone());
+    let slots = slots(node, &lease.env, op, 1).await?;
+    Ok(crate::upload::Calls { slots, store, lease, packed, inputs })
 }
 
 /// Where call `call_key` starts: its stored start in the lease, else fresh at link 0 of the lease's block.

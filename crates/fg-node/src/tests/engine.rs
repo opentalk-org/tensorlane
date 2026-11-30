@@ -173,3 +173,44 @@ async fn a_steal_gives_up_the_fragments_not_started() {
     queue.started();
     assert_eq!((queue.next().await, queue.left()), (Some(FileId(5)), 0));
 }
+
+/// A driver of table 1 that is done once it saw an event.
+struct Once(bool);
+impl Driver for Once {
+    fn inputs(&self) -> Vec<InputSpec> {
+        vec![InputSpec { table: TableId(1), ordered: true, columns: vec![] }]
+    }
+    fn event<'a>(&'a mut self, _: Event, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        self.0 = true;
+        Box::pin(std::future::ready(Ok(())))
+    }
+    fn round<'a>(&'a mut self, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+    fn finish<'a>(&'a mut self, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+    fn done(&self) -> bool {
+        self.0
+    }
+}
+
+#[tokio::test]
+async fn a_lease_ends_once_its_drivers_are_done_though_its_input_is_open() {
+    let (node, _coordinator) = pair(Carrier::Mem(Faults::default())).await.unwrap();
+    let outbox = Outbox::new(Window::new(1 << 20), 1..99);
+    let p = Publisher::new(GenId(1), TableId(1), node.open("publish").await.unwrap(), outbox.clone());
+    let sink = Sink::new(store(), p, mpsc::channel(8).0, Duration::from_secs(3600));
+    let (feed, events) = mpsc::channel(8);
+    let (batch, file) = (rows(&[(5, 0, 1)]).1, FileId(5));
+    feed.send(Ok(Event { table: TableId(1), msg: Msg::Rows { batch, file } })).await.unwrap();
+    let ended = tokio::time::timeout(
+        DEADLINE * 10,
+        drive(vec![Box::new(Once(false))], events, sink, (&outbox, DEADLINE)),
+    );
+    assert!(
+        ended.await.is_ok(),
+        "a loop member that returned ends its lease (its reader's input never ends)"
+    );
+    drop(feed);
+}

@@ -62,6 +62,14 @@ pub(crate) trait Driver: Send {
     fn round<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>>;
     /// Every input ended: finish and flush everything.
     fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>>;
+    /// Whether a steal may take the fragments it has not started; a chain reads its inputs whole.
+    fn stealable(&self) -> bool {
+        true
+    }
+    /// Whether it has nothing left to do whatever its inputs bring: a chain that returned or failed.
+    fn done(&self) -> bool {
+        false
+    }
 }
 
 /// Where drivers put what they produce: files and records go into the next part, rows downstream.
@@ -111,6 +119,12 @@ impl Sink {
             *last = Some(*file);
             queue.clone()
         })
+    }
+
+    /// Waits until every part sent is committed.
+    #[expect(dead_code, reason = "N-chain's `Sink::commit` calls it (R19)")]
+    pub(crate) async fn settled(&mut self) -> Result<()> {
+        self.publisher.settled().await
     }
 
     /// A checkpoint: its blob hash (64 hex) and pack, see `Publisher::checkpoint`.
@@ -227,7 +241,7 @@ impl Node {
         p.probed(lease.heads.iter().find(|h| h.1 == lease.table).and_then(|h| h.2).unwrap_or(0));
         p.index = lease.options.index.clone();
         let ms = |a: &AtomicU64| Duration::from_millis(a.load(Relaxed));
-        if let Some((mut actor, asks)) = crate::calls::actor(self, &lease, &ir).await? {
+        if let Some((mut actor, asks)) = crate::calls::actor(self, &lease, &ir, &p.packed).await? {
             let mut sink = Sink::new(self.store.clone(), p, out, ms(&self.interval));
             actor.serve(asks, &mut sink).await?;
             sink.publish(Round::Now).await?;
@@ -235,8 +249,8 @@ impl Node {
             return Ok(vec![(lease.table, sink.publisher.seq())]);
         }
         let dir = self.host.tmp.call()?;
-        let drivers = build(self, &lease, &ir, dir.path()).await?;
-        let gated = replies.is_some();
+        let drivers = build(self, &lease, &ir, (dir.path(), &p.packed)).await?;
+        let gated = replies.is_some() && drivers.iter().all(|d| d.stealable());
         let (feed, (first, queue)) = crate::feed::feed(self.store.clone(), &lease, &drivers, (input, gated))?;
         let ((rows, pushed), (followers, set)) = (mpsc::channel(QUEUE), mpsc::channel(QUEUE));
         let at = (lease.generation, lease.table);
@@ -259,7 +273,7 @@ pub(crate) async fn build(
     node: &Node,
     lease: &Lease,
     ir: &LeaseIr,
-    dir: &Path,
+    (dir, packed): (&Path, &crate::publish::Packed),
 ) -> Result<Vec<Box<dyn Driver>>> {
     let mut drivers: Vec<Box<dyn Driver>> = vec![];
     if let Some(spec) = crate::feed::expansion(lease, ir)? {
@@ -267,7 +281,7 @@ pub(crate) async fn build(
         let v = lease.lance.iter().find(|l| l.0 == lease.table).map(|l| (lease.table, l.1));
         drivers.push(Box::new(crate::expand::Expand::new(spec, slots, v)));
     }
-    drivers.extend(crate::calls::chains(node, lease, ir).await?);
+    drivers.extend(crate::calls::chains(node, lease, ir, packed).await?);
     drivers.extend(crate::drivers::view(node, lease, ir, dir).await?);
     drivers.extend(crate::drivers::writer(lease, ir)?);
     let mut columns = vec![];
@@ -308,7 +322,7 @@ async fn stages(
 ) -> Result<u64> {
     let reads: Vec<Vec<TableId>> =
         drivers.iter().map(|d| d.inputs().into_iter().map(|i| i.table).collect()).collect();
-    loop {
+    while !drivers.iter().all(|d| d.done()) {
         tokio::select! {
             ev = feed.recv() => match ev {
                 Some(ev) => {

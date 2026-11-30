@@ -22,7 +22,7 @@ use fg_model::Result;
 use fg_model::formats::Loc;
 use fg_model::ids::{FileId, Key, TableId};
 use fg_model::part::{ChainRecord, LinkRecord, ValueRecord};
-use fg_model::record::ChainKind;
+use fg_model::record::{ChainKind, ChainStatus};
 use fg_model::wire::{Call, Init, Mark, Msg};
 use futures::future::BoxFuture;
 use futures::stream::{BoxStream, StreamExt};
@@ -121,8 +121,16 @@ impl Driver for Buckets {
     fn round<'a>(&'a mut self, sink: &'a mut engine::Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(Buckets::round(self, sink))
     }
+    /// Finishes the call, then ends the output edge for live readers.
     fn finish<'a>(&'a mut self, sink: &'a mut engine::Sink) -> BoxFuture<'a, Result<()>> {
-        Box::pin(Buckets::finish(self, sink))
+        Box::pin(async move {
+            Buckets::finish(self, sink).await?;
+            sink.downstream(Msg::Mark(Mark::End)).await;
+            Ok(())
+        })
+    }
+    fn stealable(&self) -> bool {
+        false
     }
 }
 
@@ -170,7 +178,11 @@ impl Reply for CallStream {
 impl Sink for engine::Sink {
     fn rows(&mut self, batch: RecordBatch) -> BoxFuture<'_, Result<Loc>> {
         let n = batch.num_rows() as u32;
-        Box::pin(async move { Ok(Loc { file: engine::Sink::rows(self, &batch).await?, row: 0, n }) })
+        Box::pin(async move {
+            let file = engine::Sink::rows(self, &batch).await?;
+            self.downstream(Msg::Rows { batch, file }).await;
+            Ok(Loc { file, row: 0, n })
+        })
     }
     fn blob(&mut self, bytes: Vec<u8>) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move { Ok(self.checkpoint(bytes).await?.0) })
@@ -187,8 +199,8 @@ impl Sink for engine::Sink {
     }
     fn commit(&mut self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            // Waiting until it is committed needs `engine::Sink::settled` (request R18).
-            self.publish(fg_model::part::Round::Now).await
+            self.publish(fg_model::part::Round::Now).await?;
+            self.settled().await
         })
     }
 }
@@ -223,8 +235,19 @@ impl Driver for Range {
     fn round<'a>(&'a mut self, sink: &'a mut engine::Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(Range::round(self, sink))
     }
+    /// Finishes the call, then ends the output edge for live readers.
     fn finish<'a>(&'a mut self, sink: &'a mut engine::Sink) -> BoxFuture<'a, Result<()>> {
-        Box::pin(Range::finish(self, sink))
+        Box::pin(async move {
+            Range::finish(self, sink).await?;
+            sink.downstream(Msg::Mark(Mark::End)).await;
+            Ok(())
+        })
+    }
+    fn stealable(&self) -> bool {
+        false
+    }
+    fn done(&self) -> bool {
+        self.status != ChainStatus::Open
     }
 }
 

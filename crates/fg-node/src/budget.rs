@@ -305,8 +305,10 @@ pub(crate) async fn watch(shared: Weak<Shared>) {
             window.as_ref().map_or((0, 0), |w| ((w.depth() * 1e6) as u64, 1_000_000));
         gate.set(&Pressure { rss: rss.values().sum(), budget, disk_used, disk_total, queued, queue_target });
         for pid in victims(&rss, &limits, budget) {
-            tags.iter().filter(|t| t.pid == pid).for_each(|t| t.oom.store(true, Relaxed));
-            unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+            for t in tags.iter().filter(|t| t.pid == pid) {
+                t.oom.store(true, Relaxed);
+                t.signal(libc::SIGKILL);
+            }
         }
     }
 }

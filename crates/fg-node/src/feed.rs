@@ -1,8 +1,7 @@
 //! What a lease reads (core-model §5 "One feed by read position"): its stages, from the IR and
 //! the catalog state the lease carries, and the feed of its input.
 //!
-//! A feed reads the committed fragments of the input at the lease version, in fragment and `_pos`
-//! order, with the computed columns overlaid as SQL sees them, then the live edge events. A live
+//! A feed reads the committed fragments of the input at the lease version, in `_pos` order, with the computed columns overlaid as SQL sees them, then the live edge events. A live
 //! row at or below the last committed position read is dropped, so no position is read twice
 //! across the switch.
 
@@ -193,9 +192,6 @@ fn project(batch: RecordBatch, columns: &Option<BTreeSet<String>>) -> Result<Rec
     Ok(batch.project(&keep)?)
 }
 
-/// The committed rows of input `i` at the lease version: in fragment and `_pos` order when it is
-/// read in order, else up to `UNORDERED` fragments at once in arrival order. The lease's region
-/// applies to the first input.
 /// The fragments of the first input not yet read. The feed opens the next one only once a driver
 /// took the first batch of the one before (`started`), so it reads at most one fragment ahead, and
 /// a steal can take every fragment no driver started.
@@ -237,6 +233,9 @@ impl Fragments {
     }
 }
 
+/// The committed rows of input `i` at the lease version: merged in `_pos` order when it is read in
+/// order (`merge`), in fragment order when it is the first input of a gated feed, else up to
+/// `UNORDERED` fragments at once in arrival order. The lease's region applies to the first input.
 fn committed(
     store: Store,
     lease: &Lease,
@@ -265,9 +264,13 @@ fn committed(
             Ok::<_, Error>(rows.map(move |b| Ok((f, project(b?, &columns)?))))
         }
     });
-    let rows = match i.ordered {
-        true => open.buffered(1).try_flatten().boxed(),
-        false => open.buffered(UNORDERED).try_flatten_unordered(UNORDERED).boxed(),
+    let rows = match (i.ordered, first && gated) {
+        (true, false) => {
+            let all = open.buffered(UNORDERED).map_ok(StreamExt::boxed).try_collect::<Vec<_>>();
+            futures::stream::once(all).map_ok(merge::by_pos).try_flatten().boxed()
+        }
+        (true, true) => open.buffered(1).try_flatten().boxed(),
+        (false, _) => open.buffered(UNORDERED).try_flatten_unordered(UNORDERED).boxed(),
     };
     (rows, queue)
 }
@@ -336,7 +339,8 @@ pub(crate) fn feed(
     Ok((rx, (first, queue)))
 }
 
-/// Forwards the live events of `t` with only `columns`, dropping rows at or below `cursor`.
+/// Forwards the live events of `t` with only `columns`, dropping rows at or below `cursor`, up to
+/// the producer's `Mark::End`.
 pub(crate) async fn follow(
     t: TableId,
     cursor: Option<Pos>,
@@ -355,7 +359,8 @@ pub(crate) async fn follow(
             },
             (msg, _) => Ok(msg),
         };
-        if tx.send(msg.map(|msg| Event { table: t, msg })).await.is_err() {
+        let end = matches!(msg, Ok(Msg::Mark(Mark::End)));
+        if tx.send(msg.map(|msg| Event { table: t, msg })).await.is_err() || end {
             return;
         }
     }
@@ -383,6 +388,8 @@ fn above(batch: &RecordBatch, cursor: &Pos) -> Result<RecordBatch> {
     Ok(filter_record_batch(batch, &keep)?)
 }
 
+#[path = "merge.rs"]
+mod merge;
 #[cfg(test)]
 #[path = "tests/feed.rs"]
 mod tests;
