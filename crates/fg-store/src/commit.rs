@@ -1,18 +1,20 @@
-//! The commit round. For each table, one Lance manifest is built from the catalog head (Lance keeps
-//! the assigned fragment ids and resolves no conflicts: the coordinator is the only committer) and
-//! written by plain PUT, with no transaction file; deletions are inline in the manifest. The
-//! manifests go out in parallel, then one catalog transaction moves every head, so a round whose
-//! PUTs do not all land is never visible, and its retry overwrites the manifests that did land.
+//! The commit round. For each table, one Lance manifest is built from the head this store knows
+//! (Lance keeps the assigned fragment ids and resolves no conflicts: the coordinator is the only
+//! committer) and written by plain PUT, with no transaction file; deletions are inline in the
+//! manifest. A table whose change is only cell runs gets no manifest (O-D1): its catalog version
+//! moves and its Lance version stays. The manifests go out in parallel, then one catalog
+//! transaction moves every head, so a round whose PUTs do not all land is never visible, and its
+//! retry overwrites the manifests that did land.
 
 use crate::Ctx;
-use crate::catalog::{Advance, Catalog};
+use crate::catalog::{Advance, Catalog, RoundRecord};
 use crate::cellrun_io;
 use crate::objstore::Store;
 use crate::tables::{FileKind, FileRef, VERSION, deletions, write_fragment};
 use arrow_array::RecordBatch;
 use fg_model::formats::CellRun;
 use fg_model::ids::{FileId, JobId, RowAddr, TableId};
-use fg_model::record::File;
+use fg_model::record::{File, Head, VersionKind};
 use fg_model::{Error, Result};
 use futures::future::try_join_all;
 use lance::dataset::transaction::{Operation, Transaction};
@@ -44,10 +46,23 @@ pub struct Change {
 /// Commits every change of the round in one catalog transaction. The manifests build on the heads
 /// this store knows, so a commit reads none back.
 pub async fn commit(store: &Store, catalog: &Catalog, round: &[Change]) -> Result<()> {
-    let steps = try_join_all(round.iter().map(|c| manifest(store, catalog, c))).await?;
-    let (advances, heads): (Vec<Advance>, Vec<Arc<Manifest>>) = steps.into_iter().unzip();
-    catalog.commit(&advances).await?;
-    round.iter().zip(heads).for_each(|(c, m)| store.committed(c.table, m));
+    commit_with(store, catalog, round, RoundRecord::default()).await
+}
+
+/// `commit`, with the round's other catalog rows (`record`: chains, links, values, packs, run
+/// swaps, retired files) in the same transaction; the advances are added here.
+pub async fn commit_with(
+    store: &Store,
+    catalog: &Catalog,
+    round: &[Change],
+    record: RoundRecord,
+) -> Result<()> {
+    let steps = try_join_all(round.iter().map(|c| step(store, catalog, c))).await?;
+    let (advances, heads): (Vec<Advance>, Vec<Option<Arc<Manifest>>>) = steps.into_iter().unzip();
+    catalog.commit(&RoundRecord { advances: [record.advances.clone(), advances].concat(), ..record }).await?;
+    for (c, m) in round.iter().zip(heads) {
+        m.into_iter().for_each(|m| store.committed(c.table, m));
+    }
     Ok(())
 }
 
@@ -58,7 +73,17 @@ async fn put_manifest(
     current: Option<&Manifest>,
 ) -> Result<Manifest> {
     let config = ManifestBuildConfig::new().with_disable_transaction_file(true);
+    let ids: Vec<u64> = match &tx.operation {
+        Operation::Overwrite { fragments, .. } => fragments.iter().map(|f| f.id).collect(),
+        _ => vec![],
+    };
     let (mut manifest, indices) = tx.build_manifest(current, vec![], "", &config).ctx("manifest")?;
+    if !ids.is_empty() {
+        // An overwrite renumbers its fragments; a first version keeps the ids we assigned.
+        let fragments = Arc::make_mut(&mut manifest.fragments);
+        fragments.iter_mut().zip(ids).for_each(|(f, id)| f.id = id);
+        manifest.update_max_fragment_id();
+    }
     let put = UnsafeCommitHandler.commit(
         &mut manifest,
         Some(indices),
@@ -72,53 +97,40 @@ async fn put_manifest(
     Ok(manifest)
 }
 
-/// Writes the manifest of `c` and returns its catalog step and the new head.
-async fn manifest(store: &Store, catalog: &Catalog, c: &Change) -> Result<(Advance, Arc<Manifest>)> {
-    let head = catalog.head(c.table).await?;
-    let base = Path::from(store.table_path(c.table));
-    let fragments = c.files.iter().filter(|f| f.kind == FileKind::Fragment);
-    let old = match head {
-        Some(v) => store.manifest(c.table, v).await?,
-        None => {
-            let first = fragments
-                .clone()
-                .next()
-                .ok_or_else(|| Error::Invalid("a new table needs a fragment".into()))?;
-            let schema = Schema::try_from(first.schema.as_ref()).ctx("schema")?;
-            let op = Operation::Overwrite {
-                fragments: vec![],
-                schema,
-                config_upsert_values: None,
-                initial_bases: None,
-            };
-            Arc::new(put_manifest(store, &base, Transaction::new(0, op, None), None).await?)
-        }
-    };
-    let (read, fragment) = (old.version, |id: u64| old.fragments.iter().find(|f| f.id == id));
-    let new = fragments.map(|f| data_file(&old.schema, f)).collect::<Result<Vec<_>>>()?;
+/// The Lance operation of `c` over `old`: new fragments and deletion vectors, the vectors read
+/// and written in parallel (inline ones cost no request).
+async fn operation(store: &Store, c: &Change, old: &Manifest, new: Vec<Fragment>) -> Result<Operation> {
     let mut deletes: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
     for a in &c.deletes {
         deletes.entry(a.file().0).or_default().push(a.offset());
     }
-    let (mut updated, mut removed) = (vec![], vec![]);
-    for (id, offsets) in deletes {
-        let mut meta = fragment(id).ok_or_else(|| Error::NotFound(format!("fragment {id}")))?.clone();
-        let old = deletions(store, c.table, &meta).await?;
-        let dv: DeletionVector = old.iter().flat_map(|dv| dv.to_sorted_iter()).chain(offsets).collect();
-        if Some(dv.len()) == meta.physical_rows {
-            removed.push(id);
-            continue;
+    let base = Path::from(store.table_path(c.table));
+    let vectors = deletes.into_iter().map(|(id, offsets)| {
+        let base = base.clone();
+        async move {
+            let fragment = old.fragments.iter().find(|f| f.id == id);
+            let mut meta = fragment.ok_or_else(|| Error::NotFound(format!("fragment {id}")))?.clone();
+            let had = deletions(store, c.table, &meta).await?;
+            let dv: DeletionVector = had.iter().flat_map(|dv| dv.to_sorted_iter()).chain(offsets).collect();
+            if Some(dv.len()) == meta.physical_rows {
+                return Ok::<_, Error>(Err(id));
+            }
+            let file =
+                write_deletion_file(&base, id, old.version, &dv, store.lance(), INLINE_DELETIONS).await;
+            meta.deletion_file = file.ctx("deletions")?;
+            Ok(Ok(meta))
         }
-        let file = write_deletion_file(&base, id, read, &dv, store.lance(), INLINE_DELETIONS).await;
-        meta.deletion_file = file.ctx("deletions")?;
-        updated.push(meta);
-    }
-    let op = match (updated.is_empty() && removed.is_empty(), new.clone()) {
-        (true, fragments) => Operation::Append { fragments },
-        (false, new_fragments) => Operation::Update {
+    });
+    let (updated, removed): (Vec<_>, Vec<_>) =
+        try_join_all(vectors).await?.into_iter().partition(|v| v.is_ok());
+    let (updated, removed): (Vec<Fragment>, Vec<u64>) =
+        (updated.into_iter().flatten().collect(), removed.into_iter().filter_map(|r| r.err()).collect());
+    Ok(match updated.is_empty() && removed.is_empty() {
+        true => Operation::Append { fragments: new },
+        false => Operation::Update {
             removed_fragment_ids: removed,
             updated_fragments: updated,
-            new_fragments,
+            new_fragments: new,
             fields_modified: vec![],
             compacted_sstables: vec![],
             mem_wal_dir_id: None,
@@ -127,40 +139,80 @@ async fn manifest(store: &Store, catalog: &Catalog, c: &Change) -> Result<(Advan
             inserted_rows_filter: None,
             updated_fragment_offsets: None,
         },
+    })
+}
+
+/// Writes the manifest of `c` unless it holds only cell runs, and returns its catalog step and
+/// the new Lance head.
+async fn step(store: &Store, catalog: &Catalog, c: &Change) -> Result<(Advance, Option<Arc<Manifest>>)> {
+    let (head, recipes) = futures::try_join!(catalog.head_row(c.table), catalog.recipes(c.table))?;
+    let base = Path::from(store.table_path(c.table));
+    let fragments: Vec<&FileRef> = c.files.iter().filter(|f| f.kind == FileKind::Fragment).collect();
+    let cells_only = fragments.is_empty() && c.deletes.is_empty();
+    let (old, manifest) = match head {
+        Some(Head { version, lance, .. }) if cells_only => {
+            (Some(store.manifest(c.table, if lance == 0 { version } else { lance }).await?), None)
+        }
+        Some(Head { version, lance, .. }) => {
+            let old = store.manifest(c.table, if lance == 0 { version } else { lance }).await?;
+            let new = fragments.iter().map(|f| data_file(&old.schema, f)).collect::<Result<Vec<_>>>()?;
+            let op = operation(store, c, &old, new).await?;
+            let m = put_manifest(store, &base, Transaction::new(old.version, op, None), Some(&old)).await?;
+            (Some(old), Some(Arc::new(m)))
+        }
+        None => {
+            let first =
+                fragments.first().ok_or_else(|| Error::Invalid("a new table needs a fragment".into()))?;
+            let mut schema = Schema::try_from(first.schema.as_ref()).ctx("schema")?;
+            schema.set_field_id(None);
+            let fragments = fragments.iter().map(|f| data_file(&schema, f)).collect::<Result<Vec<_>>>()?;
+            let (config_upsert_values, initial_bases) = (None, None);
+            let op = Operation::Overwrite { fragments, schema, config_upsert_values, initial_bases };
+            (None, Some(Arc::new(put_manifest(store, &base, Transaction::new(0, op, None), None).await?)))
+        }
     };
-    let head_manifest = put_manifest(store, &base, Transaction::new(read, op, None), Some(&old)).await?;
-    let to = head_manifest.version;
-    let rows_of = |id: FileId| {
-        let new = new.iter().find(|f| f.id == id.0).and_then(|f| f.physical_rows);
-        new.or_else(|| fragment(id.0).and_then(|f| f.physical_rows))
-    };
-    let mut files = vec![];
-    let mut coverage = vec![];
+    let to = head.as_ref().map_or(1, |h| h.version + 1);
+    let lance_head = manifest.as_ref().or(old.as_ref()).expect("a table with a head has a manifest");
+    let rows_of =
+        |id: FileId| lance_head.fragments.iter().find(|f| f.id == id.0).and_then(|f| f.physical_rows);
+    let (mut files, mut coverage) = (vec![], vec![]);
     for f in &c.files {
-        let (column, op_key) = match &f.kind {
-            FileKind::Fragment => (None, None),
-            FileKind::Cells { column, op_key, .. } => (Some(column.clone()), Some(*op_key)),
-        };
-        let value_type =
-            column.as_ref().map(|c| f.schema.field_with_name(c).map(|f| f.data_type().to_string()));
-        files.push(File {
-            table_id: c.table,
-            id: f.id,
-            fragment: f.fragment(),
-            column_name: column,
-            op_key,
-            value_type: value_type.transpose()?,
-            version: to,
-            rows: f.rows,
-            tail_start: f.tail.start,
-            tail_end: f.tail.end,
-        });
+        files.push(file_row(c.table, f, to)?);
+        // Cells of an op key that is no current recipe's still cover under that key.
+        let current = recipes
+            .iter()
+            .find(|r| Some(&r.column_name) == f.column().as_ref() && Some(r.op_key) == f.op_key());
+        let recipe = current.map(|r| r.recipe).or(f.op_key());
         let rows = rows_of(f.fragment()).map(|r| r as u64);
-        coverage.extend(rows.and_then(|rows| cellrun_io::coverage(c.table, f, rows, None)));
+        let covered = rows.zip(recipe).and_then(|(rows, r)| cellrun_io::coverage(c.table, f, rows, r, None));
+        coverage.extend(covered);
     }
-    let rows = new.iter().filter_map(|f| f.physical_rows).sum::<usize>() as u64;
-    let advance = Advance { table: c.table, from: head, to, rows, job: c.job, files, coverage };
-    Ok((advance, Arc::new(head_manifest)))
+    let rows = fragments.iter().map(|f| f.rows).sum();
+    let kind = if c.job.is_some() { VersionKind::Job } else { VersionKind::Edit };
+    let (from, lance) = (head.map(|h| h.version), manifest.as_ref().map(|m| m.version));
+    let advance = Advance { table: c.table, from, to, lance, kind, rows, job: c.job, files, coverage };
+    Ok((advance, manifest))
+}
+
+/// The catalog row of written file `f` of `t`, committed at `version`.
+pub(crate) fn file_row(t: TableId, f: &FileRef, version: u64) -> Result<File> {
+    let column = f.column();
+    let value_type = column.as_ref().map(|c| f.schema.field_with_name(c).map(|f| f.data_type().to_string()));
+    Ok(File {
+        table_id: t,
+        id: f.id,
+        fragment: f.fragment(),
+        op_key: f.op_key(),
+        column_name: column,
+        value_type: value_type.transpose()?,
+        version,
+        rows: f.rows,
+        tail_start: f.tail.start,
+        tail_end: f.tail.end,
+        size: f.size,
+        retired: None,
+        extra: "[]".to_owned(),
+    })
 }
 
 /// The Lance fragment of a written data file, its fields mapped to the table's field ids.
@@ -199,35 +251,53 @@ pub struct Reinsert {
     pub ids: Range<u64>,
 }
 
-/// Returns the written files: the fragment, then one cell run per carried column.
+/// Returns the written files: the fragment, then one cell run per carried column. The carried
+/// cells are read in one parallel step, only the entries carried; the fragment and the runs are
+/// then written in parallel.
 pub async fn reinsert(store: &Store, catalog: &Catalog, e: Reinsert) -> Result<Vec<FileRef>> {
     let t = e.table;
-    let mut ids = e.ids.map(FileId);
+    let mut ids = e.ids.clone().map(FileId);
     let mut next = || ids.next().ok_or_else(|| Error::Invalid("re-insert: out of file ids".into()));
     let fragment = next()?;
-    let mut written = vec![write_fragment(store, t, fragment, &e.rows).await?];
     let head = catalog.head(t).await?.ok_or_else(|| Error::NotFound(format!("table {}", t.0)))?;
-    let (recipes, files) = (catalog.recipes(t).await?, catalog.files(t, head).await?);
+    let (recipes, files) = futures::try_join!(catalog.recipes(t), catalog.files(t, head))?;
     let mut columns: BTreeMap<&str, Vec<&Carry>> = BTreeMap::new();
     for c in &e.carry {
         columns.entry(&c.column).or_default().push(c);
     }
-    for (column, mut carry) in columns {
-        let recipe = recipes.iter().find(|r| r.column_name == column);
+    let mut reads = vec![];
+    for (column, carry) in &columns {
+        let recipe = recipes.iter().find(|r| r.column_name == *column);
         let op_key = recipe.ok_or_else(|| Error::Invalid(format!("no recipe for {column}")))?.op_key;
-        carry.sort_by_key(|c| c.to);
-        let sources: Vec<FileId> = carry.iter().map(|c| c.from.file()).collect();
-        let runs = files.iter().filter(|f| sources.contains(&f.fragment) && f.id != f.fragment);
-        let runs = runs.filter(|f| f.column_name.as_deref() == Some(column) && f.op_key == Some(op_key));
-        let runs: Vec<CellRun> = try_join_all(runs.map(|f| cellrun_io::read(store, f))).await?;
-        let picked = carry.iter().map(|c| (c.to, cellrun_io::cell(&runs, c.from, op_key)));
-        let picked: Vec<_> = picked.filter_map(|(to, cell)| Some((to, cell?))).collect();
-        if picked.is_empty() {
-            continue;
+        let on = |f: &&File| {
+            f.column_name.as_deref() == Some(*column) && f.op_key == Some(op_key) && f.id != f.fragment
+        };
+        for f in files.iter().filter(on) {
+            let offsets: Vec<u32> =
+                carry.iter().filter(|c| c.from.file() == f.fragment).map(|c| c.from.offset()).collect();
+            if !offsets.is_empty() {
+                reads.push(async move {
+                    Ok::<_, Error>((*column, cellrun_io::read_at(store, f, &offsets).await?))
+                });
+            }
         }
-        let run = cellrun_io::gather(fragment, column, op_key, &runs, &picked)?;
-        written.push(cellrun_io::write(store, t, next()?, &run).await?);
     }
+    let read: Vec<(&str, CellRun)> = try_join_all(reads).await?;
+    let mut writes = vec![];
+    for (column, mut carry) in columns {
+        let runs: Vec<CellRun> = read.iter().filter(|r| r.0 == column).map(|r| r.1.clone()).collect();
+        let op_key = runs.first().map(|r| r.op_key);
+        carry.sort_by_key(|c| c.to);
+        let picked = carry.iter().filter_map(|c| Some((c.to, cellrun_io::cell(&runs, c.from, op_key?)?)));
+        let picked: Vec<_> = picked.collect();
+        if let (Some(op_key), false) = (op_key, picked.is_empty()) {
+            let run = cellrun_io::gather(fragment, column, op_key, &runs, &picked)?;
+            let id = next()?;
+            writes.push(async move { cellrun_io::write(store, t, id, &run).await });
+        }
+    }
+    let (data, runs) = futures::try_join!(write_fragment(store, t, fragment, &e.rows), try_join_all(writes))?;
+    let written: Vec<FileRef> = std::iter::once(data).chain(runs).collect();
     let change = Change { table: t, files: written.clone(), deletes: e.delete, job: None };
     commit(store, catalog, &[change]).await?;
     Ok(written)

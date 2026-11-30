@@ -4,8 +4,7 @@ use crate::objstore::DiskCache;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use fg_model::formats::{CellRun, encode};
 use fg_model::ids::{Domain, FileId, Pos, TableId};
-use fg_testkit::{Action, Op, TempStore};
-use std::time::{Duration, Instant};
+use fg_testkit::{Op, TempStore};
 
 fn key(i: u64) -> Key {
     Key::derive(Domain::Cell, &[&i.to_le_bytes()])
@@ -34,6 +33,11 @@ async fn lsm_merge_streams_with_fan_in_8() -> Result<()> {
     for r in s.faults.take_requests().iter().filter(|r| r.op == Op::Get) {
         assert!(r.range.end - r.range.start <= p, "one page at a time: {r:?}");
     }
+    let all: Vec<(Key, Loc)> = merge_iter(&store, runs[6..].to_vec()).try_collect().await?;
+    assert_eq!(all.len(), 4000, "merge_iter keeps every entry");
+    let (k, older) = (key(600), FileId(16));
+    let both: Vec<FileId> = all.iter().filter(|e| e.0 == k).map(|e| e.1.file).collect();
+    assert_eq!(both, [FileId(17), older], "the newer run first");
     let keys: Vec<Key> = (0..7 * 500 + 2000).map(key).collect();
     let got = lookup::<Loc>(&store, &[merged], &keys).await?;
     for (i, loc) in got.iter().enumerate() {
@@ -62,22 +66,15 @@ async fn cells(store: &Store, t: TableId) -> Result<FileRef> {
 #[tokio::test]
 async fn cold_probe_is_one_parallel_round() -> Result<()> {
     let s = TempStore::default();
+    let run = cells(&Store::new(Arc::new(s.faults.clone()), &s.url)?, TableId(1)).await?;
+    // A fresh store, as on another node: no footer in memory.
     let cache = DiskCache::open(&s.dir.path().join("cache"), 1 << 20)?;
     let store = Store::new(Arc::new(s.faults.clone()), &s.url)?.with_disk_cache(cache);
-    let run = cells(&store, TableId(1)).await?;
     s.faults.take_requests();
-    s.faults.inject(Op::Get, run.path.as_ref(), Action::Block);
-    let (st, r) = (store.clone(), run.clone());
-    let probe = tokio::spawn(async move { super::probe(&st, &[&r], &[key(2)]).await });
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while s.faults.blocked() < 2 {
-        assert!(Instant::now() < deadline, "the Bloom block and the page are fetched together");
-        tokio::task::yield_now().await;
-    }
-    s.faults.clear(run.path.as_ref());
-    assert_eq!(probe.await.unwrap()?[0].map(|l| (l.file, l.row)), Some((FileId(17), 1)));
-    assert_eq!(s.faults.take_requests().len(), 2, "no footer read: it is in memory");
-    super::probe(&store, &[&run], &[key(2)]).await?;
+    let hit = super::probe(&store, &[&run], &[key(2)]).await?;
+    assert_eq!(hit[0].map(|l| (l.file, l.row)), Some((FileId(17), 1)));
+    assert_eq!(s.faults.take_requests().len(), 1, "a small run's footer, Bloom and page in one GET");
+    super::probe(&store, &[&run], &[key(2), key(1)]).await?;
     assert!(s.faults.take_requests().is_empty(), "a warm probe makes no request");
     Ok(())
 }

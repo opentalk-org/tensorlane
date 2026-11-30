@@ -67,13 +67,18 @@ async fn assigned_fragment_ids_survive_commit() -> fg_model::Result<()> {
 async fn ids_commit_out_of_numeric_order() -> fg_model::Result<()> {
     let (e, t) = Env::new().await;
     let late = e.fragment(t, 9, 2, &["c", "d"]).await;
-    let early = e.fragment(t, 5, 1, &["a", "b"]).await;
+    let (early, tail) = (e.fragment(t, 5, 1, &["a", "b"]).await, late.tail.clone());
     e.commit(vec![(t, vec![late])]).await?;
     e.commit(vec![(t, vec![early])]).await?;
     assert_eq!(e.lance(t).await.0, [5, 9], "Lance lists fragments by id");
     let scan = tables::scan(&e.store, &e.catalog, t).await?;
     let batches: Vec<RecordBatch> = scan.try_collect().await?;
     assert_eq!(text(&batches), ["a", "b", "c", "d"], "`_id` comes first");
+    e.s.faults.take_requests();
+    assert_eq!(e.query("SELECT _id FROM t WHERE _id IN ('a', 'zz')").await, ["a"]);
+    for r in e.s.faults.take_requests().into_iter().filter(|r| r.path.ends_with("f9.lance")) {
+        assert!(tail.start <= r.range.start && r.range.end <= tail.end, "f9: its `_id` run only: {r:?}");
+    }
     Ok(())
 }
 #[tokio::test]

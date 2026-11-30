@@ -61,10 +61,17 @@ async fn version_diff_deletes_carry_address_and_position() -> Result<()> {
     let at = |offset| RowAddr::new(FileId(16), offset);
     e.commit(vec![], vec![at(2), at(0)]).await?;
     let to = e.2.head(e.3).await?.unwrap();
-    let mut got = diff(&e.1, e.3, from, to).await?;
+    let mut got = version_diff(&e.1, e.3, from, to).await?.deleted;
     got.sort_by_key(|d| d.0);
     assert_eq!(got, [(at(0), p_(&[1, 0])), (at(2), p_(&[1, 2]))]);
-    assert!(diff(&e.1, e.3, to, to).await?.is_empty());
+    e.put(17, &["d"], &[&[2]]).await?;
+    let diff = version_diff(&e.1, e.3, to, to + 1).await?;
+    assert_eq!((diff.deleted, diff.added), (vec![], vec![FileId(17)]));
+    let taken = take(&e.1, e.3, to + 1, &[RowAddr::new(FileId(17), 0), at(1)], &["_id"]).await?;
+    assert_eq!(taken.column(0).as_string::<i32>().iter().flatten().collect::<Vec<_>>(), ["d", "b"]);
+    let after: Vec<RecordBatch> =
+        scan_after(&e.1, e.3, to + 1, Some(&p_(&[1, 1])), &["_id"]).await?.try_collect().await?;
+    assert_eq!(after.iter().map(|b| b.num_rows()).sum::<usize>(), 1, "only d is after [1, 1]");
     Ok(())
 }
 
@@ -73,17 +80,13 @@ async fn a_failed_round_can_be_retried() -> Result<()> {
     let e = Env::new().await;
     e.put(16, &["a"], &[&[1]]).await?;
     let u = e.2.create_table("u").await?;
+    let change = |table, f| Change { table, files: vec![f], deletes: vec![], job: None };
     let round = [
-        Change {
-            table: e.3,
-            files: vec![e.write(e.3, 17, &["b"], &[&[2]]).await?],
-            deletes: vec![],
-            job: None,
-        },
-        Change { table: u, files: vec![e.write(u, 18, &["c"], &[&[1]]).await?], deletes: vec![], job: None },
+        change(e.3, e.write(e.3, 17, &["b"], &[&[2]]).await?),
+        change(u, e.write(u, 18, &["c"], &[&[1]]).await?),
     ];
-    // t's manifest and u's first (empty) one land; u's second does not.
-    let second = format!("{}/_versions/{}.manifest", e.1.table_path(u), u64::MAX - 2);
+    // t's manifest lands; u's first does not.
+    let second = format!("{}/_versions/{}.manifest", e.1.table_path(u), u64::MAX - 1);
     e.0.faults.inject(fg_testkit::Op::Put, &second, fg_testkit::Action::Deny);
     assert!(commit(&e.1, &e.2, &round).await.is_err());
     e.0.faults.clear(&second);
@@ -91,20 +94,6 @@ async fn a_failed_round_can_be_retried() -> Result<()> {
     let q = "SELECT _id FROM t UNION ALL SELECT _id FROM u ORDER BY _id";
     let ids = crate::sql::query(&e.1, &e.2, q).await?;
     assert_eq!(ids[0].column(0).as_string::<i32>().iter().flatten().collect::<Vec<_>>(), ["a", "b", "c"]);
-    Ok(())
-}
-
-#[tokio::test]
-async fn commits_read_no_manifest_they_know() -> Result<()> {
-    let e = Env::new().await;
-    let (f, g) = (e.write(e.3, 16, &["a"], &[&[1]]).await?, e.write(e.3, 17, &["b"], &[&[2]]).await?);
-    e.0.faults.take_requests();
-    // The first commit writes an empty version and then the fragment's; the second deletes a row.
-    e.commit(vec![f], vec![]).await?;
-    e.commit(vec![g], vec![RowAddr::new(FileId(16), 0)]).await?;
-    let requests: Vec<_> = e.0.faults.take_requests().into_iter().map(|r| (r.op, r.path)).collect();
-    let manifest = |v: u64| (fg_testkit::Op::Put, format!("tables/1/_versions/{}.manifest", u64::MAX - v));
-    assert_eq!(requests, [manifest(1), manifest(2), manifest(3)]);
     Ok(())
 }
 
@@ -124,10 +113,18 @@ async fn fragment_rows_carry_addresses_and_cells_without_a_catalog() -> Result<(
     };
     e.2.set_recipe(e.3, "y", op, &Default::default()).await?;
     let cells = crate::cellrun_io::write(&e.1, e.3, FileId(17), &run).await?;
-    e.commit(vec![cells], vec![RowAddr::new(FileId(16), 1)]).await?;
-    let v = e.2.head(e.3).await?.unwrap();
-    let (files, recipes) = (e.2.files(e.3, v).await?, e.2.recipes(e.3).await?);
-    let rows = fragment_rows(&e.1, e.3, v, FileId(16), files, recipes).await?;
+    e.0.faults.take_requests();
+    e.commit(vec![cells], vec![]).await?;
+    let puts = e.0.faults.take_requests().into_iter().filter(|r| r.op == fg_testkit::Op::Put).count();
+    let h = e.2.head_row(e.3).await?.unwrap();
+    assert_eq!((puts, h.version, h.lance), (0, 2, 1), "O-D1: a cell-only round writes no manifest");
+    e.commit(vec![], vec![RowAddr::new(FileId(16), 1)]).await?;
+    let log: Vec<_> = e.0.faults.take_requests().into_iter().map(|r| (r.op, r.path)).collect();
+    let manifest = format!("tables/1/_versions/{}.manifest", u64::MAX - 2);
+    assert_eq!(log, [(fg_testkit::Op::Put, manifest)], "a commit reads no manifest back");
+    let h = e.2.head_row(e.3).await?.unwrap();
+    let (files, recipes) = (e.2.files(e.3, h.version).await?, e.2.recipes(e.3).await?);
+    let rows = fragment_rows(&e.1, e.3, h.lance, FileId(16), files, recipes).await?;
     let rows: Vec<RecordBatch> = rows.try_collect().await?;
     let rows = concat_batches(&rows[0].schema(), &rows)?;
     let names: Vec<String> = rows.schema().fields().iter().map(|f| f.name().clone()).collect();

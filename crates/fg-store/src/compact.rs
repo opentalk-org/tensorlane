@@ -1,10 +1,31 @@
-//! Fragment compaction. Owner: S-data.
+//! Fragment compaction, a system op (core-model §3). The live rows of small fragments are
+//! rewritten into fragments of up to 2M rows, and every computed column's cell runs on them are
+//! folded to one run per column and op key, newest cell per row. The new files carry their key-map
+//! runs in their tails (`_id`, and the cache entries with the same cell keys), so a compacted value
+//! still hits and the round's catalog swap is the whole remap.
 
+use crate::cellrun_io;
+use crate::commit::file_row;
 use crate::objstore::Store;
-use fg_model::Result;
-use fg_model::ids::{FileId, TableId};
+use crate::overlay::OverlayTable;
+use crate::tables::write_fragment;
+use arrow_array::RecordBatch;
+use arrow_array::cast::AsArray;
+use arrow_array::types::UInt64Type;
+use fg_model::formats::CellRun;
+use fg_model::ids::{FileId, Key, RowAddr, TableId};
 use fg_model::record::File;
+use fg_model::{Error, Result};
+use futures::TryStreamExt;
+use futures::future::try_join_all;
+use lance::deps::datafusion::arrow::compute::concat_batches;
+use std::collections::BTreeMap;
 use std::ops::Range;
+
+/// Rows per compacted fragment, at most.
+pub const TARGET: usize = 2_000_000;
+/// A fragment with more cell runs than this on one column is worth folding.
+pub const FOLD: usize = 8;
 
 /// The fragments a compaction wrote and the ones it replaces.
 pub struct Compacted {
@@ -12,12 +33,76 @@ pub struct Compacted {
     pub replaced: Vec<FileId>,
 }
 
+/// Rewrites fragments `frags` of `t` at Lance version `v` (their fragment rows and cell runs) into
+/// new files with ids from `ids`, fragments first. The `written` rows carry version 0: the round
+/// that swaps them in sets it.
 pub async fn compact(
-    _store: &Store,
-    _t: TableId,
-    _v: u64,
-    _frags: &[File],
-    _ids: Range<u64>,
+    store: &Store,
+    t: TableId,
+    v: u64,
+    frags: &[File],
+    ids: Range<u64>,
 ) -> Result<Compacted> {
-    todo!("S-data")
+    let table = OverlayTable::new(store, t, Some(v), vec![], vec![]).await?;
+    let fragments: Vec<&File> = frags.iter().filter(|f| f.id == f.fragment).collect();
+    let reads =
+        fragments.iter().map(|f| async { table.read(f.id, true, None).await?.try_collect::<Vec<_>>().await });
+    let batches: Vec<RecordBatch> = try_join_all(reads).await?.into_iter().flatten().collect();
+    let Some(first) = batches.first() else {
+        return Ok(Compacted { written: vec![], replaced: frags.iter().map(|f| f.id).collect() });
+    };
+    let rows = concat_batches(&first.schema(), &batches)?;
+    let addr_at = rows.num_columns() - 1;
+    let old: Vec<RowAddr> = rows
+        .column(addr_at)
+        .as_primitive::<UInt64Type>()
+        .values()
+        .iter()
+        .map(|a| RowAddr::new(FileId(a >> 32), *a as u32))
+        .collect();
+    let data = rows.project(&(0..addr_at).collect::<Vec<_>>())?;
+    let mut next = ids.clone();
+    let mut id = || {
+        next.next().map(FileId).ok_or_else(|| Error::Invalid(format!("compaction ran out of ids {ids:?}")))
+    };
+    let chunks: Vec<(FileId, Range<usize>)> = (0..data.num_rows())
+        .step_by(TARGET)
+        .map(|s| Ok((id()?, s..(s + TARGET).min(data.num_rows()))))
+        .collect::<Result<_>>()?;
+    // The folded runs: per (column, op key), the committed runs oldest first.
+    let mut cell_files: Vec<&File> = frags.iter().filter(|f| f.id != f.fragment).collect();
+    cell_files.sort_by_key(|f| f.id.0);
+    let runs = try_join_all(cell_files.into_iter().map(|f| cellrun_io::read_cached(store, f))).await?;
+    let mut by_op: BTreeMap<(String, Key), Vec<CellRun>> = BTreeMap::new();
+    for r in &runs {
+        by_op.entry((r.column.clone(), r.op_key)).or_default().push(CellRun::clone(r));
+    }
+    let mut cells = vec![];
+    for (fragment, range) in &chunks {
+        for ((column, op), runs) in &by_op {
+            let picked: Vec<(u32, (usize, usize))> = range
+                .clone()
+                .filter_map(|i| Some(((i - range.start) as u32, cellrun_io::cell(runs, old[i], *op)?)))
+                .collect();
+            if !picked.is_empty() {
+                cells.push((id()?, cellrun_io::gather(*fragment, column, *op, runs, &picked)?));
+            }
+        }
+    }
+    let written = chunks.iter().map(|(f, r)| write_fragment(store, t, *f, &data.slice(r.start, r.len())));
+    let folded = cells.iter().map(|(id, run)| cellrun_io::write(store, t, *id, run));
+    let (written, folded) = futures::try_join!(try_join_all(written), try_join_all(folded))?;
+    let written = written.iter().chain(&folded).map(|f| file_row(t, f, 0)).collect::<Result<_>>()?;
+    Ok(Compacted { written, replaced: frags.iter().map(|f| f.id).collect() })
 }
+
+/// Whether the fragment whose files are `files` is worth compacting: too many runs on a column.
+pub fn worth(files: &[File]) -> bool {
+    let mut per: BTreeMap<&str, usize> = BTreeMap::new();
+    files.iter().filter_map(|f| f.column_name.as_deref()).for_each(|c| *per.entry(c).or_default() += 1);
+    per.values().any(|n| *n > FOLD)
+}
+
+#[cfg(test)]
+#[path = "tests/compact.rs"]
+mod tests;

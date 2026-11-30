@@ -32,6 +32,7 @@ async fn transient_errors_retry_on_the_backoff_schedule() {
     let st = store(&s);
     let a = Path::from("a");
     st.put(&a, Bytes::from_static(b"abc")).await.unwrap();
+    assert_eq!((st.head(&a).await.unwrap(), st.head(&"none".into()).await.unwrap()), (Some(3), None));
     let ms = std::time::Duration::from_millis;
     let backoff = Backoff { first: ms(1), cap: ms(4), deadline: ms(60) };
     let get = || st.get(&a, 0..3);
@@ -46,6 +47,8 @@ async fn transient_errors_retry_on_the_backoff_schedule() {
     assert_eq!(s.faults.take_requests().len(), 1, "a permanent error is not retried");
     s.faults.clear("a");
     assert_eq!(&retry(&backoff, get).await.unwrap()[..], b"abc");
+    st.delete(vec!["none".into(), a.clone()]).await.unwrap();
+    assert_eq!(st.head(&a).await.unwrap(), None, "a missing object stops no delete");
 }
 
 #[test]

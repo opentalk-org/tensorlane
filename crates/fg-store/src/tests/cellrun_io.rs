@@ -108,7 +108,7 @@ async fn coverage_rules() -> Result<()> {
     e.2.drop_coverage(e.3, "y").await?;
     assert!(e.covered().await.is_empty(), "a dropped column loses it");
     let f = e.cells(24, 1, &[0, 1, 2], &[]).await?;
-    let sampled = coverage(e.3, &f, 3, Some("sample(0.1, seed=7)")).unwrap();
+    let sampled = coverage(e.3, &f, 3, key(1), Some("sample(0.1, seed=7)")).unwrap();
     let provenance = (sampled.files_read.as_str(), sampled.sample.as_deref());
     assert_eq!(provenance, ("f16", Some("sample(0.1, seed=7)")));
     Ok(())
@@ -136,13 +136,13 @@ async fn hits_reference_their_values_in_any_tables_run() -> Result<()> {
     let at = |row| Ref { table: e.3, file: FileId(20), row };
     let f = write_with_refs(&e.1, u, FileId(31), &run, &[(1, at(1)), (2, at(2))]).await?;
     let (table, files, deletes, job) = (u, vec![fragment, f.clone()], vec![], None);
-    commit(&e.1, &e.2, &[Change { table, files, deletes, job }]).await?;
     e.2.set_recipe(u, "y", key(1), &Default::default()).await?;
+    commit(&e.1, &e.2, &[Change { table, files, deletes, job }]).await?;
     let y = crate::sql::query(&e.1, &e.2, "SELECT y FROM u ORDER BY _pos").await?;
     let y = y[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap();
     assert_eq!(y.values(), &[7, 10, 20], "hits read t's values");
     assert_eq!(e.2.coverage(u).await?.len(), 1, "hits count toward coverage");
-    let stored = crate::tables::read_file(&e.1, &f.path, lance_io::ReadBatchParams::RangeFull).await?;
+    let stored = crate::tables::read_file(&e.1, &f.path, 0, lance_io::ReadBatchParams::RangeFull).await?;
     assert_eq!(stored.column_by_name("y").unwrap().null_count(), 2, "u's run stores no hit value");
     let probed = crate::keymap::probe(&e.1, &[&f, &source], &[key(7), key(101)]).await?;
     let files: Vec<_> = probed.iter().map(|l| l.map(|l| l.file.0)).collect();

@@ -1,10 +1,21 @@
-//! `keep=` key sets and recipe masks of the overlay. Owner: S-data.
+//! `keep=` key sets and recipe masks of the overlay. A `keep` is one catalog alias row: the new
+//! op key accepts the cells of the keys it keeps, so nothing is rewritten and recording it is O(1).
 
 use fg_model::ids::Key;
 use fg_model::record::Recipe;
 use std::collections::BTreeMap;
 
-/// Per column, the recipe keys whose cells the overlay shows.
-pub fn mask(_recipes: &[Recipe], _keeps: &BTreeMap<Key, Vec<Key>>) -> Vec<(String, Vec<Key>)> {
-    todo!("S-data")
+/// Per computed column (by name), the op keys whose cells the overlay shows: the current
+/// recipe's key, then the keys it keeps. A removed recipe shows nothing.
+pub fn mask(recipes: &[Recipe], keeps: &BTreeMap<Key, Vec<Key>>) -> Vec<(String, Vec<Key>)> {
+    let live = recipes.iter().filter(|r| r.removed.is_none());
+    let keys = |r: &Recipe| {
+        let kept = keeps.get(&r.op_key).into_iter().flatten().filter(|k| **k != r.op_key);
+        std::iter::once(r.op_key).chain(kept.copied()).collect()
+    };
+    live.map(|r| (r.column_name.clone(), keys(r))).collect()
 }
+
+#[cfg(test)]
+#[path = "tests/keep.rs"]
+mod tests;

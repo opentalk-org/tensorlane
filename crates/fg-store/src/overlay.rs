@@ -1,32 +1,40 @@
 //! The one table provider of SQL, `scan` and `get`: a table version's fragments, one partition each
 //! in `_pos` order, with each computed column overlaid from its cell runs. Per offset the newest run
 //! under the recipe's key set wins (`fg_logic::order::overlay`); a failed cell, a run under another
-//! key or no run reads as null.
+//! key or no run reads as null. A partition reads its columns' cell runs and its data in parallel.
+//! `_id = …` and `_id IN (…)` filters are pushed down: the `_id` key-map runs in the fragment tails
+//! are probed in one parallel round, and only the rows found are taken.
 
 use crate::catalog::Catalog;
 use crate::cellrun_io;
+use crate::keymap;
 use crate::objstore::Store;
+use crate::tables::lance_version;
 use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, UInt64Array, new_null_array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::arrow::compute::interleave;
 use datafusion::catalog::{Session, TableProvider};
+use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result as DfResult};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::logical_expr::{Expr, TableType};
+use datafusion::logical_expr::{BinaryExpr, Expr, Operator, TableProviderFilterPushDown, TableType};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use fg_model::formats::CellRun;
-use fg_model::ids::{FileId, Key, TableId};
+use fg_model::ids::{FileId, Key, RowAddr, TableId};
 use fg_model::record::{self, File};
 use fg_model::{Error, Result};
+use futures::future::try_join_all;
+use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance::Dataset;
 use lance::deps::datafusion;
 use lance::table::format::Fragment;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// A computed column: its name and its recipe's key set.
@@ -39,6 +47,7 @@ struct Recipe {
 #[derive(Debug)]
 pub(crate) struct OverlayTable {
     store: Store,
+    t: TableId,
     /// `None` before the first commit.
     ds: Option<Arc<Dataset>>,
     schema: SchemaRef,
@@ -49,7 +58,7 @@ pub(crate) struct OverlayTable {
 }
 
 impl OverlayTable {
-    /// Table `t` at `version`, or at its head.
+    /// Table `t` at catalog version `version`, or at its head.
     pub(crate) async fn open(
         store: &Store,
         catalog: &Catalog,
@@ -60,23 +69,24 @@ impl OverlayTable {
             Some(v) => Some(v),
             None => catalog.head(t).await?,
         };
-        let files = match version {
-            Some(v) => catalog.files(t, v).await?,
-            None => vec![],
+        let Some(v) = version else {
+            return OverlayTable::new(store, t, None, vec![], catalog.recipes(t).await?).await;
         };
-        OverlayTable::new(store, t, version, files, catalog.recipes(t).await?).await
+        let (lance, files, recipes) =
+            futures::try_join!(lance_version(catalog, t, v), catalog.files(t, v), catalog.recipes(t))?;
+        OverlayTable::new(store, t, Some(lance), files, recipes).await
     }
 
-    /// Table `t` at `version` (`None` before its first commit) with its committed `files` and
-    /// current `recipes`: no catalog.
-    async fn new(
+    /// Table `t` at Lance version `lance` (`None` before its first commit) with its committed
+    /// `files` and current `recipes`: no catalog.
+    pub(crate) async fn new(
         store: &Store,
         t: TableId,
-        version: Option<u64>,
+        lance: Option<u64>,
         files: Vec<File>,
         current: Vec<record::Recipe>,
     ) -> Result<OverlayTable> {
-        let ds = match version {
+        let ds = match lance {
             Some(v) => Some(Arc::new(store.dataset(t, v).await?)),
             None => None,
         };
@@ -89,22 +99,29 @@ impl OverlayTable {
         };
         let data = fields.len();
         let mut recipes = vec![];
-        for r in current {
-            let typed = files
-                .iter()
-                .rev()
-                .find(|f| f.column_name.as_ref() == Some(&r.column_name) && f.op_key == Some(r.op_key));
+        for (column, keys) in crate::keep::mask(&current, &Default::default()) {
+            let typed = files.iter().rev().find(|f| {
+                f.column_name.as_ref() == Some(&column) && f.op_key.is_some_and(|k| keys.contains(&k))
+            });
             let ty = typed.and_then(|f| f.value_type.as_deref()).unwrap_or("Null");
             let ty: DataType = ty.parse().map_err(|e| Error::Corrupt(format!("cell type {ty}: {e}")))?;
-            fields.push(Field::new(&r.column_name, ty, true));
-            recipes.push(Recipe { column: r.column_name, keys: vec![r.op_key] });
+            fields.push(Field::new(&column, ty, true));
+            recipes.push(Recipe { column, keys });
         }
         let schema = Arc::new(Schema::new(fields));
-        Ok(OverlayTable { store: store.clone(), ds, schema, data, recipes, files: Arc::new(files) })
+        let (store, files) = (store.clone(), Arc::new(files));
+        Ok(OverlayTable { store, t, ds, schema, data, recipes, files })
     }
 
-    /// One fragment's partition over the columns `projection`, with `_rowaddr` last when `addr`.
-    fn part(&self, f: Fragment, projection: Vec<usize>, addr: bool) -> DfResult<Part> {
+    /// One fragment's partition over the columns `projection`, with `_rowaddr` last when `addr`,
+    /// over its rows `rows` (all when `None`).
+    fn part(
+        &self,
+        f: Fragment,
+        projection: Vec<usize>,
+        addr: bool,
+        rows: Option<Vec<u32>>,
+    ) -> DfResult<Part> {
         let mut fields = self.schema.project(&projection)?.fields().to_vec();
         if addr {
             fields.push(Arc::new(Field::new(ADDR, DataType::UInt64, false)));
@@ -113,29 +130,62 @@ impl OverlayTable {
         let (store, files, data, recipes) =
             (self.store.clone(), self.files.clone(), self.data, self.recipes.clone());
         let schema = Arc::new(Schema::new(fields));
-        Ok(Part { store, ds, fragment: f, files, data, recipes, projection, schema, addr })
+        Ok(Part { store, ds, fragment: f, files, data, recipes, projection, schema, addr, rows })
     }
+
+    /// The rows `rows` (all when `None`) of fragment `id`, every column or the data columns only,
+    /// with `_rowaddr` last.
+    pub(crate) async fn read(
+        &self,
+        id: FileId,
+        data_only: bool,
+        rows: Option<Vec<u32>>,
+    ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+        let ds = self.ds.as_ref().ok_or_else(|| Error::NotFound(format!("table {}", self.t.0)))?;
+        let f = ds.fragments().iter().find(|f| f.id == id.0);
+        let f = f.ok_or_else(|| Error::NotFound(format!("fragment {} of table {}", id.0, self.t.0)))?;
+        let n = if data_only { self.data } else { self.schema.fields().len() };
+        let part = self.part(f.clone(), (0..n).collect(), true, rows).map_err(df_error)?;
+        Ok(part.stream().await?.map_err(df_error).boxed())
+    }
+
+    /// The live offsets per fragment of the rows whose `_id` is one of `ids`.
+    pub(crate) async fn find(&self, ids: &[String]) -> Result<BTreeMap<FileId, Vec<u32>>> {
+        let Some(ds) = &self.ds else { return Ok(BTreeMap::new()) };
+        keymap::find_ids(&self.store, self.t, ds, &self.files, ids).await
+    }
+}
+
+pub(crate) fn df_error(e: DataFusionError) -> Error {
+    Error::Failed(format!("scan: {e}"))
 }
 
 const ADDR: &str = "_rowaddr";
 
-/// The rows of `fragment` of `t` at `version` with their addresses: every column, computed ones
-/// overlaid from `files` under `recipes`, then `_rowaddr`.
-pub(crate) async fn fragment(
-    store: &Store,
-    t: TableId,
-    version: u64,
-    fragment: FileId,
-    files: Vec<File>,
-    recipes: Vec<record::Recipe>,
-) -> Result<impl futures::Stream<Item = Result<RecordBatch>> + use<>> {
-    let table = OverlayTable::new(store, t, Some(version), files, recipes).await?;
-    let ds = table.ds.as_ref().expect("a version has a dataset");
-    let f = ds.fragments().iter().find(|f| f.id == fragment.0);
-    let f = f.ok_or_else(|| Error::NotFound(format!("fragment {} of table {}", fragment.0, t.0)))?;
-    let all = (0..table.schema.fields().len()).collect();
-    let part = table.part(f.clone(), all, true).map_err(|e| Error::Failed(e.to_string()))?;
-    Ok(part.stream().await?.map_err(|e| Error::Failed(e.to_string())))
+/// The `_id` values an `_id = …` or `_id IN (…)` filter names.
+fn ids_of(e: &Expr) -> Option<Vec<String>> {
+    let id = |e: &Expr| matches!(e, Expr::Column(c) if c.name == "_id");
+    let text = |e: &Expr| match e {
+        Expr::Literal(
+            ScalarValue::Utf8(Some(v)) | ScalarValue::LargeUtf8(Some(v)) | ScalarValue::Utf8View(Some(v)),
+            _,
+        ) => Some(v.clone()),
+        _ => None,
+    };
+    match e {
+        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) if id(left) => {
+            Some(vec![text(right)?])
+        }
+        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) if id(right) => {
+            Some(vec![text(left)?])
+        }
+        Expr::InList(l) if !l.negated && id(&l.expr) => l.list.iter().map(text).collect(),
+        // DataFusion turns short `IN` lists into `OR`s.
+        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Or, right }) => {
+            Some([ids_of(left)?, ids_of(right)?].concat())
+        }
+        _ => None,
+    }
 }
 
 #[async_trait]
@@ -148,19 +198,41 @@ impl TableProvider for OverlayTable {
         TableType::Base
     }
 
+    fn supports_filters_pushdown(&self, filters: &[&Expr]) -> DfResult<Vec<TableProviderFilterPushDown>> {
+        let pushed = |f: &&Expr| match ids_of(f) {
+            Some(_) => TableProviderFilterPushDown::Inexact,
+            None => TableProviderFilterPushDown::Unsupported,
+        };
+        Ok(filters.iter().map(pushed).collect())
+    }
+
     async fn scan(
         &self,
         _: &dyn Session,
         projection: Option<&Vec<usize>>,
-        _: &[Expr],
+        filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
         let all: Vec<usize> = (0..self.schema.fields().len()).collect();
         let projection = projection.unwrap_or(&all).clone();
         let schema = Arc::new(self.schema.project(&projection)?);
         let fragments = self.ds.as_ref().map(|ds| ds.fragments().to_vec()).unwrap_or_default();
-        let part = |f| Ok(Arc::new(self.part(f, projection.clone(), false)?) as Arc<dyn PartitionStream>);
-        let parts = fragments.into_iter().map(part).collect::<DfResult<_>>()?;
+        // Several `_id` filters are a conjunction: the rows that match each.
+        let mut rows: Option<BTreeMap<FileId, Vec<u32>>> = None;
+        for ids in filters.iter().filter_map(ids_of) {
+            let found = self.find(&ids).await.map_err(|e| DataFusionError::External(Box::new(e)))?;
+            rows = Some(match rows {
+                None => found,
+                Some(had) => had.into_iter().filter(|(f, o)| found.get(f).is_some_and(|g| g == o)).collect(),
+            });
+        }
+        let parts = fragments.into_iter().filter_map(|f| match &rows {
+            None => Some(self.part(f, projection.clone(), false, None)),
+            Some(rows) => {
+                rows.get(&FileId(f.id)).map(|r| self.part(f, projection.clone(), false, Some(r.clone())))
+            }
+        });
+        let parts = parts.map(|p| Ok(Arc::new(p?) as Arc<dyn PartitionStream>)).collect::<DfResult<_>>()?;
         let pos = schema
             .index_of("_pos")
             .ok()
@@ -183,56 +255,82 @@ struct Part {
     schema: SchemaRef,
     /// `_rowaddr` comes last.
     addr: bool,
+    /// The offsets read, all when `None`.
+    rows: Option<Vec<u32>>,
 }
 
 /// A computed column's cells on one fragment: its runs and the newest entry per offset.
 struct Cells {
-    runs: Vec<CellRun>,
+    runs: Vec<Arc<CellRun>>,
     newest: Vec<(u32, usize, usize)>,
 }
 
+type Batches = BoxStream<'static, DfResult<RecordBatch>>;
+
 impl Part {
     async fn cells(&self, r: &Recipe) -> Result<Cells> {
-        let id = fg_model::ids::FileId(self.fragment.id);
+        let id = FileId(self.fragment.id);
         let on = |f: &&File| f.fragment == id && f.id != id && f.column_name.as_ref() == Some(&r.column);
         let files = self.files.iter().filter(on).filter(|f| f.op_key.is_some_and(|k| r.keys.contains(&k)));
-        let runs: Vec<CellRun> =
-            futures::future::try_join_all(files.map(|f| cellrun_io::read(&self.store, f))).await?;
-        let newest = fg_logic::order::overlay(&runs.iter().collect::<Vec<_>>(), &r.keys);
+        let runs = try_join_all(files.map(|f| cellrun_io::read_cached(&self.store, f))).await?;
+        let newest = fg_logic::order::overlay(&runs.iter().map(|r| r.as_ref()).collect::<Vec<_>>(), &r.keys);
         Ok(Cells { runs, newest })
     }
 
-    async fn stream(&self) -> Result<impl futures::Stream<Item = DfResult<RecordBatch>> + use<>> {
+    /// The data columns of the projection with `_rowaddr` last.
+    async fn data(&self) -> Result<Batches> {
         let names = |i: &usize| self.ds.schema().fields[*i].name.clone();
         let data: Vec<String> = self.projection.iter().filter(|i| **i < self.data).map(names).collect();
-        let mut cells = vec![];
-        for &i in self.projection.iter().filter(|i| **i >= self.data) {
-            cells.push((i, Arc::new(self.cells(&self.recipes[i - self.data]).await?)));
-        }
-        let mut scan = self.ds.scan();
-        let scan = scan.with_fragments(vec![self.fragment.clone()]).project(&data).ctx_df()?;
-        let rows = scan.with_row_address().try_into_stream().await.ctx_df()?;
+        let Some(rows) = &self.rows else {
+            let mut scan = self.ds.scan();
+            let scan =
+                scan.with_fragments(vec![self.fragment.clone()]).project(&data).map_err(lance_error)?;
+            let rows = scan.with_row_address().try_into_stream().await.map_err(lance_error)?;
+            return Ok(rows.map_err(|e| DataFusionError::External(Box::new(e))).boxed());
+        };
+        let addrs: Vec<u64> =
+            rows.iter().map(|o| u64::from(RowAddr::new(FileId(self.fragment.id), *o))).collect();
+        let projection = self.ds.schema().project(&data).map_err(lance_error)?;
+        let taken = self.ds.take_rows(&addrs, projection).await.map_err(lance_error)?;
+        let mut columns: Vec<(String, ArrayRef)> =
+            taken.schema().fields().iter().map(|f| f.name().clone()).zip(taken.columns().to_vec()).collect();
+        columns.push((ADDR.into(), Arc::new(UInt64Array::from(addrs))));
+        let batch = RecordBatch::try_from_iter(columns)?;
+        Ok(stream::once(async { Ok(batch) }).boxed())
+    }
+
+    /// Reads every computed column's runs and the data in parallel.
+    async fn stream(&self) -> Result<Batches> {
+        let computed: Vec<usize> = self.projection.iter().copied().filter(|i| *i >= self.data).collect();
+        let cells = computed.iter().map(|&i| async move {
+            Ok::<_, Error>((i, Arc::new(self.cells(&self.recipes[i - self.data]).await?)))
+        });
+        let (cells, rows) = futures::try_join!(try_join_all(cells), self.data())?;
         let (schema, projection, with_addr) = (self.schema.clone(), self.projection.clone(), self.addr);
-        Ok(rows.map(move |b| {
-            let b = b?;
-            let addr = b.column_by_name(ADDR).expect("scanned with row addresses");
-            let addr = addr.as_any().downcast_ref::<UInt64Array>().expect("row addresses are u64");
-            let mut columns: Vec<ArrayRef> = vec![];
-            let mut next_data = 0;
-            for i in &projection {
-                match cells.iter().find(|c| c.0 == *i) {
-                    Some((_, c)) => columns.push(column(c, addr, schema.field(columns.len()).data_type())?),
-                    None => {
-                        columns.push(b.column(next_data).clone());
-                        next_data += 1;
+        Ok(rows
+            .map(move |b| {
+                let b = b?;
+                let addr = b.column_by_name(ADDR).expect("read with row addresses");
+                let addr = addr.as_any().downcast_ref::<UInt64Array>().expect("row addresses are u64");
+                let mut columns: Vec<ArrayRef> = vec![];
+                let mut next_data = 0;
+                for i in &projection {
+                    match cells.iter().find(|c| c.0 == *i) {
+                        Some((_, c)) => {
+                            columns.push(column(c, addr, schema.field(columns.len()).data_type())?)
+                        }
+                        None => {
+                            columns.push(b.column(next_data).clone());
+                            next_data += 1;
+                        }
                     }
                 }
-            }
-            if with_addr {
-                columns.push(Arc::new(addr.clone()));
-            }
-            Ok(RecordBatch::try_new_with_options(schema.clone(), columns, &counted(b.num_rows()))?)
-        }))
+                if with_addr {
+                    columns.push(Arc::new(addr.clone()));
+                }
+                Ok(RecordBatch::try_new_with_options(schema.clone(), columns, &counted(b.num_rows()))?)
+            })
+            .boxed())
     }
 }
 
@@ -257,14 +355,8 @@ fn column(c: &Cells, addr: &UInt64Array, ty: &DataType) -> DfResult<ArrayRef> {
     Ok(interleave(&sources, &indices)?)
 }
 
-trait CtxDf<T> {
-    fn ctx_df(self) -> Result<T>;
-}
-
-impl<T> CtxDf<T> for lance::Result<T> {
-    fn ctx_df(self) -> Result<T> {
-        self.map_err(|e| Error::Failed(format!("scan: {e}")))
-    }
+fn lance_error(e: lance::Error) -> Error {
+    Error::Failed(format!("scan: {e}"))
 }
 
 impl PartitionStream for Part {

@@ -7,12 +7,14 @@
 //! - Lance sees the same store, rooted at `tables/<id>`.
 
 use crate::Ctx;
+use crate::cellrun_io::{MEMO, Memo};
 use bytes::Bytes;
 use fg_model::config::Backoff;
-use fg_model::formats::Footer;
+use fg_model::formats::{CellRun, Footer};
 use fg_model::ids::TableId;
 use fg_model::{Error, Result};
 use futures::future::try_join_all;
+use futures::StreamExt;
 use lance::dataset::builder::DatasetBuilder;
 use lance::table::format::Manifest;
 use lance::{Dataset, session::Session};
@@ -73,6 +75,8 @@ pub struct Store {
     /// Each table's head manifest as last committed or read here, so a commit builds on it
     /// without reading it back.
     heads: Arc<Mutex<HashMap<TableId, Arc<Manifest>>>>,
+    /// Committed cell runs read here, decoded.
+    pub(crate) runs: Arc<Memo<Arc<CellRun>>>,
     inner: Arc<dyn ObjectStore>,
     url: Url,
     lance: Arc<lance::io::ObjectStore>,
@@ -82,11 +86,6 @@ pub struct Store {
 }
 
 impl Store {
-    /// An object's size, or `None` when it does not exist.
-    pub async fn head(&self, _path: &Path) -> Result<Option<u64>> {
-        todo!("S-data")
-    }
-
     /// `inner` is rooted at `url`, the store's location.
     pub fn new(inner: Arc<dyn ObjectStore>, url: &str) -> Result<Store> {
         let url = Url::parse(url).map_err(|e| Error::Invalid(format!("store url {url:?}: {e}")))?;
@@ -101,6 +100,7 @@ impl Store {
             cache: None,
             footers: Arc::default(),
             heads: Arc::default(),
+            runs: Arc::new(Memo { budget: MEMO, held: Mutex::default() }),
         })
     }
 
@@ -177,15 +177,45 @@ impl Store {
 
     /// The bytes `r` of `path`; a cached range costs no request. Callers fetch in parallel.
     pub async fn get(&self, path: &Path, r: Range<u64>) -> Result<Bytes> {
-        let key = format!("{path}@{}-{}", r.start, r.end);
-        if let Some(hit) = self.cache.as_ref().and_then(|c| c.get(&key)) {
+        if let Some(hit) = self.cached(path, r.clone()) {
             return Ok(hit);
         }
-        let bytes = self.inner.get_range(path, r).await.map_err(store_error)?;
-        if let Some(c) = &self.cache {
-            c.put(&key, &bytes);
-        }
+        let bytes = self.fetch(path, r.clone()).await?;
+        self.cache(path, r, &bytes);
         Ok(bytes)
+    }
+
+    /// The bytes `r` of `path` from the store, bypassing the disk cache.
+    pub(crate) async fn fetch(&self, path: &Path, r: Range<u64>) -> Result<Bytes> {
+        self.inner.get_range(path, r).await.map_err(store_error)
+    }
+
+    pub(crate) fn cached(&self, path: &Path, r: Range<u64>) -> Option<Bytes> {
+        self.cache.as_ref()?.get(&format!("{path}@{}-{}", r.start, r.end))
+    }
+
+    /// Keeps `bytes`, the range `r` of `path` read as part of a larger read, in the disk cache.
+    pub(crate) fn cache(&self, path: &Path, r: Range<u64>, bytes: &[u8]) {
+        if let Some(c) = &self.cache {
+            c.put(&format!("{path}@{}-{}", r.start, r.end), bytes);
+        }
+    }
+
+    /// Deletes `paths` with DeleteObjects calls of up to 1,000 keys; a missing object is no error.
+    pub async fn delete(&self, paths: Vec<Path>) -> Result<()> {
+        let paths = futures::stream::iter(paths.into_iter().map(Ok)).boxed();
+        let gone: Vec<_> = self.inner.delete_stream(paths).collect().await;
+        let failed = gone.into_iter().filter_map(|r| r.err().map(store_error));
+        failed.filter(|e| !matches!(e, Error::NotFound(_))).map(Err).next().unwrap_or(Ok(()))
+    }
+
+    /// An object's size, or `None` when it does not exist.
+    pub async fn head(&self, path: &Path) -> Result<Option<u64>> {
+        match self.inner.head(path).await.map_err(store_error) {
+            Ok(meta) => Ok(Some(meta.size)),
+            Err(Error::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 }
 
