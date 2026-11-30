@@ -1,0 +1,12 @@
+[package]
+name = "fg-testkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+fg-model.workspace = true
+
+[lints]
+workspace = true

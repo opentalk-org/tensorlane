@@ -1,0 +1,12 @@
+[package]
+name = "fg-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fg-model.workspace = true
+fg-logic.workspace = true
+
+[lints]
+workspace = true

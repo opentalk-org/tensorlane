@@ -23,7 +23,18 @@ The runtime is being rewritten from scratch at the repository root, MVP by MVP (
 
 ## Building and Testing
 
-Commands are added here as the new workspace is created (MVP 1).
+```sh
+cargo build
+cargo test                                       # unit (--lib) and Rust integration (--tests)
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --check
+python3 tools/budget.py                          # line budgets: budget.toml and docs/tests.md
+uv sync --project python                         # builds fieldgraph._native (never concurrently with cargo)
+uv run --project python pytest -n 4 tests        # Python integration
+uv run --project python ruff check . && uv run --project python ruff format --check .
+```
+
+Layout: `crates/fg-*` (see docs/core-model.md §1.1), `crates/fg-testkit` (test helpers), `python/fieldgraph` (client and worker), `tests/` (Python integration), `benches/speed/` (opt-in speed suite).
 
 - **Never use git worktrees.** Work in the single checkout on `main` or a `claude/` branch.
 - **Never run `cargo` and `uv sync`/maturin concurrently.**

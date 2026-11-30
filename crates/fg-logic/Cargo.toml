@@ -1,0 +1,11 @@
+[package]
+name = "fg-logic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fg-model.workspace = true
+
+[lints]
+workspace = true

@@ -4,5 +4,4 @@ __pycache__/
 *.pyc
 .ruff_cache/
 .pytest_cache/
-/.claude/worktrees/
 *.so

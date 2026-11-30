@@ -1,0 +1,16 @@
+# Line budgets (all lines, tests excluded). Source: docs/core-model.md §7 (v4.3).
+# Test file budgets come from docs/tests.md. Checked by tools/budget.py.
+cap = 50000
+target = 45000
+file_max = 400
+test_cap = 15000
+
+[product]
+fg-model = 2670
+fg-logic = 3480
+fg-link = 2130
+fg-store = 10280
+fg-coordinator = 7500
+fg-node = 14575
+apps = 1780      # fg, fg-py, fg-embed
+python = 4515    # python/fieldgraph client and worker

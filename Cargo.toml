@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.5.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+fg-model = { path = "crates/fg-model" }
+fg-logic = { path = "crates/fg-logic" }
+fg-link = { path = "crates/fg-link" }
+fg-store = { path = "crates/fg-store" }
+fg-coordinator = { path = "crates/fg-coordinator" }
+fg-node = { path = "crates/fg-node" }
+fg-embed = { path = "crates/fg-embed" }
+fg-testkit = { path = "crates/fg-testkit" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }

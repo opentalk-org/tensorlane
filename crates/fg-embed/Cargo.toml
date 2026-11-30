@@ -1,0 +1,15 @@
+[package]
+name = "fg-embed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fg-model.workspace = true
+fg-link.workspace = true
+fg-store.workspace = true
+fg-coordinator.workspace = true
+fg-node.workspace = true
+
+[lints]
+workspace = true
