@@ -19,7 +19,7 @@ def first_v1(x: int, log: str) -> int:
 
 def first_v2(x: int, log: str) -> int:
     note(log, "first")
-    return x + 2
+    return x + 10  # no value of v1's, so every reader cell is new
 
 
 def reader(a: int, log: str) -> int:
@@ -56,7 +56,6 @@ def test_rerun_executes_nothing_and_stores_no_copy(p, tmp_path):
     job = p.run(t).wait(10)
     assert job.status == "succeeded"
     assert counts(log) == before
-    assert set(column(p, f"SELECT \"read\" FROM fg.edges WHERE job = '{job.id}' AND op IS NOT NULL")) == {0}
     assert column(p, "SELECT bytes FROM fg.tables WHERE name = 't'") == size
 
 
@@ -67,7 +66,7 @@ def test_code_change_recomputes_only_dependents(p, tmp_path):
     t["a"] = fg.op(first_v2, name="first")(t.x, str(log))
     assert p.run(t).wait(10).status == "succeeded"
     assert counts(log) - before == Counter(first=3, reader=3)
-    assert column(p, "SELECT b FROM t ORDER BY _pos") == [20, 30, 40]
+    assert column(p, "SELECT b FROM t ORDER BY _pos") == [100, 110, 120]
 
 
 def test_edited_row_recomputes_alone(p, tmp_path):
@@ -85,9 +84,17 @@ def test_appended_rows_compute_alone(p, tmp_path):
     t = table(p, log)
     before = counts(log)
     t.append([{"id": "3", "x": 3, "z": 0}, {"id": "4", "x": 4, "z": 0}])
-    job = p.run(t.a).wait(10)
-    assert job.status == "succeeded"
+    assert p.run(t.a).wait(10).status == "succeeded"
     assert counts(log) - before == Counter(first=2)
+
+
+@pytest.mark.mvp(5)  # fg.edges rows (contracts.md `edges`)
+def test_edges_count_what_reruns_and_appends_read(p, tmp_path):
+    t = table(p, tmp_path / "calls.log")
+    rerun = p.run(t).wait(10)
+    assert set(column(p, f"SELECT \"read\" FROM fg.edges WHERE job = '{rerun.id}' AND op IS NOT NULL")) == {0}
+    t.append([{"id": "3", "x": 3, "z": 0}, {"id": "4", "x": 4, "z": 0}])
+    job = p.run(t.a).wait(10)
     assert column(p, f"SELECT \"read\" FROM fg.edges WHERE job = '{job.id}' AND op = 'first'") == [2]
 
 
@@ -97,7 +104,7 @@ def test_sql_and_get_share_recipe_visibility(p, tmp_path):
     t["a"] = fg.op(first_v2, name="first")(t.x, str(log))
     assert column(p, "SELECT a FROM t ORDER BY _pos") == p.get(t.a) == [None] * 3
     assert p.run(t.a).wait(10).status == "succeeded"
-    assert column(p, "SELECT a FROM t ORDER BY _pos") == p.get(t.a) == [2, 3, 4]
+    assert column(p, "SELECT a FROM t ORDER BY _pos") == p.get(t.a) == [10, 11, 12]
 
 
 def test_uncomputed_recipe_reads_null(p, tmp_path):

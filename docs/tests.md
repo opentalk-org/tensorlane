@@ -98,10 +98,11 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `seeded_draws_repeat_and_ignore_other_ops` — a 1→1 op drawing from `random`, `numpy.random` and `torch` draws the same numbers after `drop cache:<op>` and a rerun, different numbers per row, and the same numbers when another op draws first or runs in the same worker.
 
 `tests/test_cache.py` — **200 lines**
-- `rerun_executes_nothing_and_stores_no_copy` — the second run calls no user code, `fg.edges.read` is 0, and the store's byte count does not grow.
+- `rerun_executes_nothing_and_stores_no_copy` — the second run calls no user code, and the store's byte count does not grow.
 - `code_change_recomputes_only_dependents` — changing one op recomputes it and its readers, not its siblings.
 - `edited_row_recomputes_alone` — updating one row recomputes that row's cells only; a column whose arguments did not change is not recomputed.
-- `appended_rows_compute_alone` — after an append, the rerun computes and reads only the new fragment.
+- `appended_rows_compute_alone` — after an append, the rerun computes only the new rows.
+- `edges_count_what_reruns_and_appends_read` (MVP 5) — `fg.edges.read` is 0 for a rerun and the appended rows' count after an append.
 - `sql_and_get_share_recipe_visibility` — after a function change, SQL and `p.get` show the same values before and after the rerun (api-consistency §1).
 - `uncomputed_recipe_reads_null` — a recipe no job has computed reads NULL, never another recipe's value.
 - `drop_cache_makes_the_next_reader_compute` — after `p.drop("cache:<op>")`, the rerun calls the op again.

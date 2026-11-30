@@ -175,7 +175,6 @@ impl<'a> Slots<'a> {
     }
 
     /// Registers the instance that calls naming `key` run on (a class op's `Init`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "R9: the actor and class-op host (N-chain, N-cell)"))]
     pub(crate) fn instance(&self, key: Key, init: Init) {
         self.instances.lock().unwrap().insert(key, init);
     }
