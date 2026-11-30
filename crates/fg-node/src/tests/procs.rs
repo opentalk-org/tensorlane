@@ -60,6 +60,7 @@ async fn slots_are_reused_and_idle_ones_exit() {
     fg_testkit::eventually(Duration::from_secs(5), async || state(pid) == 'Z').await;
     w.kill().await; // reaped by the node first, as when a respawn races a sibling call's stream
     assert!(tag.killed_elsewhere().await, "a foreign SIGKILL is an OOM kill");
+    assert!(!tag.signal(libc::SIGTERM), "no signal once reaped: its pid may be a new worker's");
 }
 
 #[tokio::test]
@@ -94,9 +95,8 @@ async fn worker_output_is_captured_by_call_and_never_reaches_the_terminal() {
         got.iter().any(|l| l.2 == "out")
     })
     .await;
-    let k = || Some("K".to_owned());
-    for line in [(k(), "stdout", "hello"), (k(), "stderr", "oops"), (None, "stdout", "out")] {
-        assert!(got.contains(&(line.0, line.1, line.2.into(), true)), "{got:?}");
+    for line in [(Some("K"), "stdout", "hello"), (Some("K"), "stderr", "oops"), (None, "stdout", "out")] {
+        assert!(got.contains(&(line.0.map(String::from), line.1, line.2.into(), true)), "{got:?}");
     }
     assert!(!got.iter().any(|l| l.2.contains("\x1ffg")), "markers are not log lines");
     w.kill().await;

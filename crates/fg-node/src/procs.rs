@@ -76,9 +76,31 @@ pub(crate) struct Tag {
     exit: OwnedFd,
     /// Its last stderr lines.
     tail: Arc<Mutex<VecDeque<String>>>,
+    /// The process was reaped: its pid (and group id) may belong to another process now. Signals
+    /// and the reap hold this lock, so no signal goes out after the reap.
+    reaped: Mutex<bool>,
 }
 
 impl Tag {
+    /// Sends `sig` to the worker (through its pidfd) and its process group, unless it was reaped;
+    /// whether it was sent.
+    pub(crate) fn signal(&self, sig: i32) -> bool {
+        let reaped = self.reaped.lock().unwrap();
+        if !*reaped {
+            let fd = self.exit.as_raw_fd();
+            unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd, sig, std::ptr::null::<()>(), 0) };
+            unsafe { libc::kill(-(self.pid as i32), sig) }; // unreaped, the group id is still its own
+        }
+        !*reaped
+    }
+
+    /// Reaps the worker once it exited; true when it was.
+    fn reap(&self, child: &mut Child) -> bool {
+        let mut reaped = self.reaped.lock().unwrap();
+        *reaped |= !matches!(child.try_wait(), Ok(None));
+        *reaped
+    }
+
     /// The worker's last stderr lines, for an error message.
     pub(crate) fn tail(&self) -> String {
         let tail = self.tail.lock().unwrap();
@@ -309,8 +331,21 @@ impl Procs {
         let limit = launch.memory.into();
         let (oom, draining, killed, foreign) = Default::default();
         let exit = exited.get_ref().try_clone().map_err(|e| failed(&e))?;
-        let tag =
-            Arc::new(Tag { name, lang, launch, pid, seq, limit, oom, draining, killed, foreign, exit, tail });
+        let tag = Arc::new(Tag {
+            name,
+            lang,
+            launch,
+            pid,
+            seq,
+            limit,
+            oom,
+            draining,
+            killed,
+            foreign,
+            exit,
+            tail,
+            reaped: Mutex::new(false),
+        });
         self.shared.tags.lock().unwrap().push(Arc::downgrade(&tag));
         Ok(Worker { child, exited, link: Arc::new(link?), tag })
     }
@@ -327,27 +362,32 @@ impl Worker {
 
     /// SIGTERM to the worker's process group, then SIGKILL after the grace time; reaps it.
     pub async fn kill(mut self) {
-        let group = -(self.pid() as i32);
         if self.tag.kill_mark() {
-            unsafe { libc::kill(group, libc::SIGTERM) };
+            self.tag.signal(libc::SIGTERM);
         }
         if tokio::time::timeout(GRACE, self.exited.readable()).await.is_err() {
-            unsafe { libc::kill(group, libc::SIGKILL) };
+            self.tag.signal(libc::SIGKILL);
             drop(self.exited.readable().await);
         }
-        drop(self.child.wait());
+        self.tag.reap(&mut self.child);
     }
 }
 
 /// A worker dropped without `kill`, as when a fence drops its run, dies at once and is reaped.
 impl Drop for Worker {
     fn drop(&mut self) {
-        if self.tag.kill_mark() && matches!(self.child.try_wait(), Ok(None)) {
-            let pid = self.pid() as i32;
-            unsafe { libc::kill(-pid, libc::SIGKILL) };
-            std::thread::spawn(move || unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) });
-        } else {
-            drop(self.child.try_wait());
+        let ours = self.tag.kill_mark(); // false once it exited or the node already killed it
+        if !self.tag.reap(&mut self.child) && ours {
+            self.tag.signal(libc::SIGKILL);
+            let tag = self.tag.clone();
+            std::thread::spawn(move || {
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                let (fd, flags) = (tag.exit.as_raw_fd() as libc::id_t, libc::WEXITED | libc::WNOWAIT);
+                unsafe { libc::waitid(libc::P_PIDFD, fd, &mut info, flags) }; // exited, not reaped
+                let mut reaped = tag.reaped.lock().unwrap();
+                unsafe { libc::waitpid(tag.pid as i32, std::ptr::null_mut(), libc::WNOHANG) };
+                *reaped = true;
+            });
         }
     }
 }
