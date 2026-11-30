@@ -1,0 +1,148 @@
+import threading
+from collections.abc import Iterable, Iterator
+
+import pytest
+
+import fieldgraph as fg
+from fieldgraph import bind
+
+
+# fmt: off
+def row(x, k=1): return x
+def gen(x): yield x
+def red(xs: Iterator[int]): return 1
+def sgen(xs: Iterable[int]): yield 1
+def rs(x, xs: Iterator[int]): return x
+def rsgen(x, xs): yield x
+def star(*xs): return 1
+async def aio(x): return x
+class Model:
+    def __init__(self, w, state: dict | None = None): self.w = w
+    def __call__(self, x): return x
+# fmt: on
+
+
+@pytest.fixture
+def p():
+    return fg.Project("p", None)
+
+
+def test_shape_follows_callable_and_bindings(p):
+    t, u = fg.Table(p, name="t", editable=True), fg.Table(p, name="u", editable=True)
+    cases = [
+        (fg.op(row)(t.x), fg.Column, "row"),
+        (fg.op(gen)(t.x), fg.Table, "expand"),
+        (fg.op(red)(u), fg.Value, "reduce"),
+        (fg.op(sgen)(u.y), fg.Table, "stream"),
+        (fg.op(rs)(t.x, u), fg.Column, "row_stream"),
+        (fg.op(rsgen, stream=["xs"])(t.x, u), fg.Table, "expand_stream"),
+        (fg.op(row)(3, k=fg.op(red)(u)), fg.Value, "value"),
+        (fg.op(gen)(3), fg.Table, "source"),
+        (fg.op(row)([t.x, {"k": t.y}]), fg.Column, "row"),
+    ]
+    for ref, kind, shape in cases:
+        assert type(ref) is kind and ref._node.shape == shape, shape
+
+
+# fmt: off
+OPTIONS = [
+    (row, {"init": {"w": 1}}, ValueError), (gen, {"batch": fg.Batch()}, ValueError),
+    (red, {"batch": fg.Batch()}, ValueError), (row, {"batch": 32}, TypeError), (row, {"by": "x"}, ValueError),
+    (row, {"key": "name"}, ValueError), (red, {"stream": "xs"}, TypeError), (row, {"stream": ["no"]}, ValueError),
+    (row, {"concurrency": 2}, ValueError), (aio, {"concurrency": 0}, ValueError), (row, {"retries": 0}, ValueError),
+    (row, {"timeout": 0}, ValueError), (gen, {"resume": "nope"}, ValueError), (gen, {"resume": "x"}, ValueError),
+    (star, {}, TypeError), (3, {}, TypeError),
+]
+# fmt: on
+
+
+@pytest.mark.parametrize(("fn", "options", "error"), OPTIONS)
+def test_op_option_validation(fn, options, error):
+    with pytest.raises(error):
+        fg.op(fn, **options)
+
+
+def test_reference_rules(p):
+    t, u = fg.Table(p, name="t", editable=True), fg.Table(p, name="u", editable=True)
+    assert (t.x._name, t["x"]._name, t.x.a.b._fields) == ("x", "x", ("a", "b"))
+    v = fg.op(red)(t)
+    assert v.field._fields == ("field",) and bool(t) is True
+    for bad in (lambda: t.__nope__, lambda: t.x.__nope__, lambda: v.__nope__):
+        pytest.raises(AttributeError, bad)
+    for ref in (t.x, v):
+        pytest.raises(TypeError, bool, ref)
+        pytest.raises(AttributeError, setattr, ref, "a", 1)
+    pytest.raises(AttributeError, setattr, t, "a", 1)
+    col = fg.op(row)(t.x)
+    t["y"] = col
+    assert t.y._node is col._node
+    for name, value in [
+        ("z", t.x.a),
+        ("z", t.x),
+        ("z", fg.op(row)(u.x)),
+        ("_z", fg.op(row)(t.x)),
+        ("z", col),
+    ]:
+        pytest.raises(ValueError, t.__setitem__, name, value)
+
+
+def test_binding_rules(p):
+    t, u = fg.Table(p, name="t", editable=True), fg.Table(p, name="u", editable=True)
+    with pytest.raises(ValueError, match="one table"):
+        fg.op(row)(t.x, u.x)
+    for bad in ([t], {"a": fg.op(red)(t)}):
+        with pytest.raises(TypeError, match="'x'"):
+            fg.op(row)(bad)
+    with pytest.raises(TypeError, match="lock"):
+        fg.op(row)(t.x, k=threading.Lock())
+    kw = fg.op(lambda x, **kw: x, name="kw")
+    args = kw(t.x, y=t.y)._node.args
+    assert {k: c._name for k, c in args.items()} == {"x": "x", "y": "y"}, "**kwargs bind as named"
+    double = fg.op(row, name="double")
+    t["y"] = double(t.x)
+    view = p.view("v", "SELECT _id, y FROM t")
+    key = double.key(None).hex()
+    want = (
+        (
+            '{"nodes":[[{"Column":{"table":"t","column":"y"}},{"Column":{"op":{"name":"double","op_key":"KEY",'
+            '"lang":"python","entry":"MOD:row"},"args":[{"Column":"x"}],"store":"Stored"}}],'
+            '[{"View":"v"},{"View":{"sql":"SELECT _id, y FROM t"}}]],'
+            '"targets":[{"Column":{"table":"t","column":"y"}},{"Table":"v"}]}'
+        )
+        .replace("KEY", key)
+        .replace("MOD", __name__)
+    )
+    assert bind.graph_ir([view, t.y], None) == want.encode()
+
+
+def test_entry_point_validation(p):
+    t, op, cls = fg.Table(p, name="t", editable=True), fg.op(row), fg.op(Model, init={"w": 1})
+    assert (op.name, fg.op(row, name="").name, fg.op(row, name="r").name) == ("row", "row", "r")
+    # fmt: off
+    cases = {
+        TypeError: [
+            lambda: fg.project(1), lambda: fg.op(row, name=3), lambda: p.table("a", fg.op(red)(t)),
+            lambda: p.table("a", index="xy"), lambda: p.table("a", disk_cache="yes"), lambda: p.run(3),
+            lambda: p.run(t, limit=1.5), lambda: p.run(t, refresh={op: t}), lambda: p.worker("w", ops=[3]),
+            lambda: fg.Batch(max_items=1.5), lambda: fg.Batch(cost=3), lambda: fg.secret(1), lambda: p.actor("a", op),
+        ],
+        ValueError: [
+            lambda: fg.project(""), lambda: fg.project("a/b"), lambda: p.table(""), lambda: p.table("a.b"),
+            lambda: p.table("_a"), lambda: p.table("a", store=False), lambda: p.table("a", store=""),
+            lambda: p.table("a", index=["x", "x"]), lambda: p.table("a", index=[""]), lambda: p.table("a", doc=" "),
+            lambda: p.view("v", ""), lambda: p.view("v", "SELECT now() AS _id"),
+            lambda: p.view("v", "SELECT 1", store=False, index=["a"]),
+            lambda: p.view("v", "SELECT 1", store=False, disk_cache=True), lambda: p.run(),
+            lambda: p.run(t, limit=0), lambda: p.run(t, refresh=[op], keep=[op]),
+            lambda: p.worker("w", ops=[op], count=0), lambda: p.worker("w", ops=[op], cpu=-1),
+            lambda: p.worker("w", ops=[op], gpu=-1), lambda: p.worker("w", ops=[op], env="docker://img:latest"),
+            lambda: fg.Batch(max_items=0), lambda: fg.Batch(max_cost=1.0), lambda: fg.Batch(max_wait_ms=-1),
+            lambda: fg.Batch(max_cost=0, cost="c"), lambda: fg.secret(""), lambda: p.actor("a", cls, idle="5x"),
+            lambda: p.actor("a", cls, idle="-1m"), lambda: p.actor("a", cls, idle=""),
+        ],
+    }
+    # fmt: on
+    for error, calls in cases.items():
+        for call in calls:
+            pytest.raises(error, call)
+    assert p.worker("w", ops=[op, "row"], hosts="h1") is None and p.actor("a", cls, idle=None)

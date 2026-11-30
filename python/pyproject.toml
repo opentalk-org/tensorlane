@@ -6,7 +6,7 @@ build-backend = "maturin"
 name = "fieldgraph"
 version = "0.5.0"
 requires-python = ">=3.11"
-dependencies = ["pyarrow>=18", "numpy>=2"]
+dependencies = ["pyarrow>=18", "numpy>=2", "blake3>=1"]
 
 [dependency-groups]
 dev = ["pytest>=8", "pytest-xdist>=3", "ruff>=0.8"]
@@ -20,7 +20,10 @@ features = []
 [tool.ruff]
 line-length = 110
 target-version = "py311"
-extend-exclude = ["fieldgraph/__init__.pyi"]
+extend-exclude = ["**/fieldgraph/__init__.pyi"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["fieldgraph"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "../tests"]

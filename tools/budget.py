@@ -90,7 +90,9 @@ def main() -> int:
             errors.append(f"{rel}: {n} lines > {cfg['file_max']} per file")
         if is_test(p):
             tests_total += n
-            key = next((k for k in planned if rel == k or rel.endswith("/" + k) or rel.startswith(k + "/")), None)
+            key = rel if rel in planned else next(
+                (k for k in planned if rel.endswith("/" + k) or rel.startswith(k + "/")), None
+            )
             if key is None:
                 errors.append(f"{rel}: test file not planned in docs/tests.md")
             else:

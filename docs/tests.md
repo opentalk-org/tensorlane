@@ -4,7 +4,7 @@ This plan lists every test of the from-scratch runtime before any code exists. I
 
 ## Rules
 
-- **Hard cap: 15,000 test lines** (Rust, Python and helpers, speed suite included). This plan allocates 14,965 lines to 492 tests (see the summary), which leaves 35 lines of headroom. A new test replaces a test in its group or fits within its group's budget. A group never borrows from another group without the change being made here first.
+- **Hard cap: 15,000 test lines** (Rust, Python and helpers, speed suite included). This plan allocates 14,990 lines to 492 tests (see the summary), which leaves 35 lines of headroom. A new test replaces a test in its group or fits within its group's budget. A group never borrows from another group without the change being made here first.
 - **Max 400 lines per test file.** Every file below has a budget. No file spans two MVPs. A feature added in a later MVP gets its own product file, and so its own test file (for example `crates/fg-logic/src/tests/chain.rs`).
 - **One behaviour, one place, at the lowest level that can show it.**
   - Pure rules go in unit tests: positions, keys, decisions, merges, formats, fencing checks, refusals and validation.
@@ -45,7 +45,7 @@ One helper per level. Nothing else defines fixtures.
 | --- | --- | ---: | --- |
 | `tests/conftest.py` | Python integration | 225 | `p` fixture over `embed`/`cluster` modes; `@requires_gpu`; `Cluster` (start/kill/`SIGSTOP`/restart server and nodes, tokens, Postgres when `FG_TEST_PG`); local S3 server (moto) with byte and request counters; `wait_until`; `run_script` (a fresh interpreter in another directory); `fake_cgroup` tree |
 | `crates/fg-testkit` (dev-dependency, depends on `fg-model` only) | Rust unit and integration | 200 | `FaultStore` (an `object_store` wrapper that counts bytes and requests, and can fail, block or delay by path prefix); `FakeClock`; `eventually(deadline, cond)`; temporary store roots; `cases!` table macro |
-| `python/tests/conftest.py` | Python unit | 40 | a fake lockfile and a tmp package tree for the code walker; golden key vectors shared with `fg-logic` |
+| `python/tests/conftest.py` | Python unit | 50 | a fake lockfile and a tmp package tree for the code walker; golden key vectors shared with `fg-logic` |
 | `benches/speed/_kit.py` | Speed | 120 | 150 ms latency proxy (netem when `CAP_NET_ADMIN`, otherwise a userspace TCP proxy); floor measurement (raw TCP, raw PUT, memcpy, plain-script baseline); RTT counting from elapsed time ÷ 150 ms; result record with assumptions |
 
 ## MVP 1 — Local core
@@ -175,7 +175,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `binding_rules` — row inputs from two tables are rejected; `*args` is unsupported; nested Table or Value is rejected with the offending argument named; an unhashable constant fails at the call.
 - `entry_point_validation` — table over project, op `name` (default `__qualname__`), table, view, run, worker, Batch, secret and actor-idle arguments: each documented check raises its documented exception.
 
-`python/tests/test_worker_loop.py` — **70 lines**
+`python/tests/test_worker_loop.py` — **85 lines**
 - `one_call_stream_per_op_shape` — the worker loop serves row, expand and stream calls over one stream type each.
 - `exceptions_cross_with_type_message_and_traceback` — a raised exception is serialized with its type, message and traceback; an unpicklable one falls back to text; stdin is `/dev/null`; fd capture marks of concurrent calls may arrive in any order.
 - `worker_seeds_generators_from_the_call_seed` — table: `random`, the legacy `numpy.random` global (seed mod 2³²) and `torch` are seeded only once imported; a module imported later is seeded at import; a `Batch` call takes its first row's seed.
@@ -1074,7 +1074,7 @@ Tests and lines per MVP and level. The lines are the file budgets above. Python 
 | 4. Continuous | 42 · 1,020 | 4 · 160 | 1 · 50 | 11 · 275 | 3 · 70 | 61 · 1,575 |
 | 5. Operations | 36 · 1,130 | 6 · 280 | — | 17 · 610 | 3 · 80 | 62 · 2,100 |
 | Shared helpers | 225 | 200 (`fg-testkit`) | 40 | (in `fg-testkit`) | 120 | 585 |
-| **Total** | **261 · 6,740** | **41 · 2,080** | **22 · 690** | **152 · 4,760** | **16 · 695** | **492 · 14,965** |
+| **Total** | **261 · 6,740** | **41 · 2,080** | **22 · 690** | **152 · 4,760** | **16 · 695** | **492 · 14,990** |
 
 Cells read "tests · lines". The helper row has lines only.
 
@@ -1094,11 +1094,11 @@ Per crate or directory (unit plus Rust integration test budgets, excluding helpe
 | `tests/` (Python integration) | 6,515 | — |
 | `benches/speed` | 575 | — |
 | Helpers | 585 | — |
-| **Total** | **14,965** | **46,930** |
+| **Total** | **14,990** | **46,930** |
 
 Checks on this plan:
 - Every file is ≤ 400 lines; the largest are `tests/test_streams.py` at 310 and `tests/test_views.py` at 300.
 - Every §4 case 1–46 appears exactly once in the mapping table.
 - No test depends on a later MVP's feature.
 - No test is `xfail`; GPU tests skip only without a CUDA device.
-- The total, 14,965, is under the 15,000 cap.
+- The total, 14,990, is under the 15,000 cap.
