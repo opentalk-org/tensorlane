@@ -1,8 +1,9 @@
 use super::*;
-use crate::zset::session;
+use crate::zset::{session, weights};
 use arrow_array::{ArrayRef, Int8Array, Int64Array, StringArray};
+use fg_store::objstore::Store;
 use fg_testkit::TempStore;
-use futures::{future::BoxFuture, stream::BoxStream};
+use futures::{TryStreamExt, future::BoxFuture, stream::BoxStream};
 use lance::deps::datafusion::arrow::util::display::array_value_to_string;
 use std::sync::{Arc, Mutex};
 
@@ -28,15 +29,33 @@ fn show(b: Option<RecordBatch>) -> Vec<String> {
     (0..b.num_rows()).map(|i| format!("{}:{}@{:?}", value(i), w[i], pos[i].0)).collect()
 }
 
-/// A view over `inputs` (table, name of its `g` column) and the fixed table `f`, spilling it.
-async fn view(sql: &str, inputs: &[(&str, &str)]) -> (View, TempStore) {
+/// A view over `inputs` (table, name of its `g` column) and the fixed table `f`, spilling past
+/// `budget` bytes.
+async fn view_in(sql: &str, inputs: &[(&str, &str)], budget: usize) -> (View, TempStore) {
+    view_of(sql, inputs.iter().map(|(t, g)| (t.to_string(), edge(g, &[]).schema())).collect(), budget, None)
+        .await
+}
+
+/// With `s`, a fixed table `s` too.
+async fn view_of(
+    sql: &str,
+    inputs: Vec<(String, SchemaRef)>,
+    budget: usize,
+    s: Option<RecordBatch>,
+) -> (View, TempStore) {
     let ctx = session();
     let f = arrow_array::record_batch!(("k", Utf8, ["g", "h"]), ("name", Utf8, ["G", "H"])).unwrap();
     ctx.register_batch("f", f).unwrap();
-    let inputs = inputs.iter().map(|(t, g)| (t.to_string(), edge(g, &[]).schema())).collect();
+    if let Some(s) = s {
+        ctx.register_batch("s", s).unwrap();
+    }
     let s = TempStore::default();
     let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
-    (View::new(ctx, sql, inputs, 7, &Spill { store, dir: "spill".into(), budget: 1 }).await.unwrap(), s)
+    (View::new(ctx, sql, inputs, 7, &Spill { store, dir: "spill".into(), budget }).await.unwrap(), s)
+}
+
+async fn view(sql: &str, inputs: &[(&str, &str)]) -> (View, TempStore) {
+    view_in(sql, inputs, 1).await
 }
 
 #[tokio::test]
@@ -52,7 +71,7 @@ async fn zset_weights_through_linear_ops_and_aggregates() {
             vec![vec!["g,2,4,2.0,2.0:1@[7, 0]"], vec!["g,2,4,2.0,2.0:-1@[7, 0]", "g,2,6,3.0,8.0:1@[7, 0]"], vec!["g,2,6,3.0,8.0:-1@[7, 0]"]]),
     } {
         let (mut v, _s) = view(sql, &[("t", "g")]).await;
-        assert_eq!(v.spilled(), sql.contains("JOIN"));
+        assert_eq!(v.runs() > 0, sql.contains("JOIN"));
         for (chunk, want) in chunks.iter().zip(want) {
             assert_eq!(show(v.rows(0, &edge("g", chunk)).await.unwrap()), want);
         }
@@ -94,7 +113,7 @@ async fn min_max_recompute_only_when_the_extreme_goes() {
 #[tokio::test]
 async fn parent_index_evicts_on_advanced() {
     let sql = "SELECT c._id, p.x FROM c JOIN p ON c._parent = p._id";
-    let (mut v, _s) = view(sql, &[("c", "_parent"), ("p", "g")]).await;
+    let (mut v, _s) = view_in(sql, &[("c", "_parent"), ("p", "g")], BUDGET).await;
     let parents = edge("g", &[("p0", "", 1, 1, &[0]), ("p1", "", 2, 1, &[1])]);
     assert!(v.rows(1, &parents).await.unwrap().is_none());
     let children = edge("_parent", &[("c0", "p0", 0, 1, &[0, 0])]);
@@ -105,6 +124,160 @@ async fn parent_index_evicts_on_advanced() {
     assert_eq!(v.held(1), 1);
     v.advanced(1, &Pos(vec![1])).unwrap();
     assert_eq!(v.held(0), 0);
+}
+
+#[tokio::test]
+async fn live_join_is_symmetric_and_spills() {
+    let sql = "SELECT t._id, u._id AS o FROM t JOIN u ON t.g = u.g";
+    let (b, c, d) = (("b", "g", 0, 1, &[1][..]), ("c", "g", 0, 1, &[0][..]), ("d", "h", 0, 1, &[1][..]));
+    let deltas =
+        [(0, vec![("a", "g", 0, 1, &[0][..]), b]), (1, vec![c, d]), (0, vec![("b", "g", 0, -1, &[1])])];
+    let want = [vec![], vec!["a,c:1@[0]", "b,c:1@[1]"], vec!["b,c:-1@[1]"]];
+    for budget in [1, BUDGET] {
+        let (mut v, _s) = view_in(sql, &[("t", "g"), ("u", "g")], budget).await;
+        for ((k, rows), want) in deltas.iter().zip(&want) {
+            let mut got = show(v.rows(*k, &edge("g", rows)).await.unwrap());
+            got.sort();
+            assert_eq!(got, *want);
+        }
+        // Spilled runs merge: 20 more `h` rows on u, then one on t meets all 21.
+        let ids: Vec<String> = (0..20).map(|i| format!("u{i}")).collect();
+        for (i, id) in ids.iter().enumerate() {
+            v.rows(1, &edge("g", &[(id, "h", 0, 1, &[i as i64 + 2])])).await.unwrap();
+        }
+        let got = v.rows(0, &edge("g", &[("e", "h", 0, 1, &[9])])).await.unwrap();
+        assert_eq!(got.map(|b| b.num_rows()), Some(21));
+        assert_eq!((1..16).contains(&v.runs()), budget == 1, "{} runs", v.runs());
+    }
+    // An aggregate over the join takes the deltas of both sides.
+    let sql = "SELECT t.g, count(*) AS n FROM t JOIN u ON t.g = u.g GROUP BY t.g";
+    let (mut v, _s) = view(sql, &[("t", "g"), ("u", "g")]).await;
+    assert!(v.rows(0, &edge("g", &deltas[0].1)).await.unwrap().is_none());
+    assert_eq!(show(v.rows(1, &edge("g", &[c])).await.unwrap()), ["g,2:1@[7, 0]"]);
+    let got = show(v.rows(1, &edge("g", &[("e", "g", 0, 1, &[3])])).await.unwrap());
+    assert_eq!(got, ["g,2:-1@[7, 0]", "g,4:1@[7, 0]"]);
+}
+
+#[tokio::test]
+async fn fixed_edit_rejoins_only_its_keys() {
+    let (mut v, _s) = view("SELECT t._id, f.name FROM t JOIN f ON f.k = t.g", &[("t", "g")]).await;
+    let rows = [("a", "g", 0, 1, &[0][..]), ("b", "h", 0, 1, &[1][..])];
+    assert_eq!(show(v.rows(0, &edge("g", &rows)).await.unwrap()), ["a,G:1@[0]", "b,H:1@[1]"]);
+    let edit = arrow_array::record_batch!(
+        ("k", Utf8, ["g", "g"]),
+        ("name", Utf8, ["G", "G2"]),
+        ("__fg_weight", Int8, [-1, 1])
+    );
+    let edit = edit.unwrap();
+    let f = v.input("f").unwrap();
+    assert_eq!(show(v.rows(f, &edit).await.unwrap()), ["a,G:-1@[0]", "a,G2:1@[0]"]);
+}
+
+/// A chain of 50 views (fixed-side joins and sums) streams each commit of 200 rows through at a
+/// cost that does not grow with the commits before it, though the joins hold every row seen.
+#[tokio::test]
+async fn view_chain_cost_stays_flat() {
+    let (mut chain, mut took): (Vec<(View, TempStore)>, _) = (vec![], vec![]);
+    let ids: Vec<String> = (0..200).map(|i| i.to_string()).collect();
+    for n in 0..40i64 {
+        let start = std::time::Instant::now();
+        let pos = [n];
+        let mut rows =
+            edge("g", &ids.iter().map(|id| (id.as_str(), "g", n, 1, &pos[..])).collect::<Vec<_>>());
+        for i in 0..50 {
+            if chain.len() == i {
+                let sql = [
+                    "SELECT t.g, t.x + 1 AS x FROM t JOIN f ON f.k = t.g",
+                    "SELECT g, sum(x) AS x FROM t GROUP BY g",
+                ];
+                chain.push(view_of(sql[i % 2], vec![("t".into(), rows.schema())], BUDGET, None).await);
+            }
+            let n_in = rows.num_rows();
+            rows = chain[i].0.rows(0, &rows).await.unwrap().unwrap();
+            assert!(chain[i].0.bound() <= n_in + 1, "a join hop ran over more than the delta and its match");
+        }
+        took.push(start.elapsed());
+        assert_eq!(rows.num_rows(), if n == 0 { 1 } else { 2 });
+    }
+    assert_eq!(chain[0].0.held(0), 200 * 40, "the first join holds every row");
+    let (first, last) = (took[1..10].iter().min().unwrap(), took[30..].iter().min().unwrap());
+    assert!(last < &(*first * 2), "{first:?} then {last:?}");
+}
+
+#[tokio::test]
+async fn stored_edits_rejoin_only_the_rows_they_touch() {
+    use crate::join::{Stored, Version, edits};
+    use fg_store::tables::{Change, commit, write_fragment};
+    let s = TempStore::default();
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    let catalog =
+        fg_store::catalog::Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
+    let t = catalog.create_table("f").await.unwrap();
+    let mut versions = vec![];
+    for (f, rows, deletes) in
+        [(16, [("a", "A", 0), ("b", "B", 1)], vec![]), (17, [("b", "B2", 1), ("c", "C", 2)], vec![1])]
+    {
+        let b = edge("name", &rows.map(|(id, n, p)| (id, n, 0, 1, &[[0], [1], [2]][p as usize][..])));
+        let file = write_fragment(&store, t, fg_model::ids::FileId(f), &b.project(&[0, 1, 3]).unwrap())
+            .await
+            .unwrap();
+        let deletes =
+            deletes.into_iter().map(|o| fg_model::ids::RowAddr::new(fg_model::ids::FileId(16), o)).collect();
+        commit(&store, &catalog, &[Change { table: t, files: vec![file], deletes, job: None }])
+            .await
+            .unwrap();
+        let lance = catalog.head(t).await.unwrap().unwrap();
+        versions.push(Version {
+            table: t,
+            lance,
+            files: catalog.files(t, lance).await.unwrap(),
+            recipes: vec![],
+        });
+    }
+    let delta = edits(&store, &versions[0], &versions[1], &[], &["name", "_id", "_pos"]).await.unwrap();
+    assert_eq!(show(delta.clone()), ["B,b:-1@[1]", "B2,b:1@[1]", "C,c:1@[2]"]);
+    let columns = vec!["_id".into(), "name".into()];
+    let stored = Stored { store, version: versions[0].clone(), columns, tail: None };
+    let rows: Vec<RecordBatch> = stored.scan().await.unwrap().try_collect().await.unwrap();
+    let rows = lance::deps::datafusion::arrow::compute::concat_batches(&rows[0].schema(), &rows).unwrap();
+    assert_eq!(rows.num_rows(), 2);
+    // The stored rows as a fixed side: its edits rejoin only the live rows they touch.
+    let sql = "SELECT t._id, s.name FROM t JOIN s ON s._id = t.g";
+    let (mut v, _t) = view_of(sql, vec![("t".into(), edge("g", &[]).schema())], 1, Some(rows)).await;
+    let live = edge("g", &[("x", "b", 0, 1, &[5]), ("y", "a", 0, 1, &[6])]);
+    assert_eq!(show(v.rows(0, &live).await.unwrap()), ["x,B:1@[5]", "y,A:1@[6]"]);
+    let k = v.input("s").unwrap();
+    assert_eq!(show(v.rows(k, &delta.unwrap()).await.unwrap()), ["x,B:-1@[5]", "x,B2:1@[5]"]);
+}
+
+#[tokio::test]
+async fn view_driver_streams_rows_and_voids_downstream() {
+    use crate::engine::{Event, Sink};
+    let (node, _coordinator) = fg_link::pair(fg_link::Carrier::Mem(Default::default())).await.unwrap();
+    let outbox = crate::upload::Outbox::new(crate::upload::Window::new(1 << 20), 1..99);
+    let p = crate::publish::Publisher::new(
+        fg_model::ids::GenId(1),
+        TableId(2),
+        node.open("publish").await.unwrap(),
+        outbox,
+    );
+    let ((out, mut down), (v, s)) =
+        (tokio::sync::mpsc::channel(8), view("SELECT _id FROM t WHERE x > 1", &[("t", "g")]).await);
+    let mut sink = Sink::new(
+        Store::new(Arc::new(s.faults.clone()), &s.url).unwrap(),
+        p,
+        out,
+        std::time::Duration::from_secs(3600),
+    );
+    let mut d = ViewDriver { view: v, tables: vec![TableId(1)] };
+    let batch = edge("g", &[("a", "g", 1, 1, &[0]), ("b", "g", 2, 1, &[1])]);
+    let rows = Msg::Rows { batch, file: fg_model::ids::FileId(16) };
+    d.on(Event { table: TableId(1), msg: rows }, &mut sink).await.unwrap();
+    let Some(Msg::Rows { batch, .. }) = down.recv().await else { panic!("no rows") };
+    assert_eq!(show(Some(batch)), ["b:1@[1]"]);
+    let void = Msg::Void(vec![PosRange::children(Pos(vec![]))]);
+    d.on(Event { table: TableId(1), msg: void.clone() }, &mut sink).await.unwrap();
+    assert_eq!(format!("{:?}", down.recv().await), format!("{:?}", Some(void)));
 }
 
 #[test]

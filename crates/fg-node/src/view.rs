@@ -1,162 +1,146 @@
-//! Views on nodes (core-model §5, "Set-based views"). One `View` runs one view's SQL over its live
-//! inputs' edge chunks and gives back the view's weighted rows at once, without waiting for a
-//! commit (`zset`). The shape decides the state:
+//! Views on nodes (core-model §5, "Set-based views"). One `View` runs one view's SQL over its
+//! inputs' Z-set deltas and gives back the view's weighted rows at once, without waiting for a
+//! commit (`zset`). Every table the SQL reads is an input: live inputs send edge chunks, and the
+//! other tables (fixed sides) are read once into their join state, then send only their edits.
 //!
-//! - **Row-local** (filter, project, `UNION ALL`, fixed-side joins): no state. Output rows take the
-//!   driving row's `_pos`; arm `k` of a `UNION ALL` takes `_pos ++ [k]`.
-//! - **Set-based** (GROUP BY, DISTINCT): per-group state, upserts as −old/+new (`aggregate`).
-//! - **Live join** of two live inputs: each input's rows so far, bounded for `_parent` joins
-//!   (`join::Live`).
+//! - **Row-local** (filter, project, `UNION ALL`, joins): the plan runs per delta over the delta and
+//!   the rows its joins find (`join::Joined`). Output rows take the driving row's `_pos`; arm `k`
+//!   of a `UNION ALL` takes `_pos ++ [k]`.
+//! - **Set-based** (GROUP BY, DISTINCT): the aggregate's input is row-local, then per-group state
+//!   sends upserts as −old/+new (`aggregate`).
 //!
-//! Fixed-side joins probe the fixed side per chunk (`join::Fixed`). A void of a row-local view's
-//! input is resolved to the view's own rows by position (`resolve`).
+//! A void of a row-local view's input is resolved to the view's own rows by position (`resolve`).
 
 #![allow(dead_code)] // until N-cell's `engine::build` runs `View` as a `Driver`
 
 use crate::aggregate::{Aggregate, Source};
-use crate::join::{Fixed, Live, fixed_joins, joins, parent_join, scans};
-use crate::zset::{Chunk, Linear, df, weights};
+use crate::engine::{Driver, Event, InputSpec, Sink};
+use crate::join::{Joined, scans};
+use crate::spill::Spill;
+use crate::zset::{Linear, df, weighted, weights};
 use arrow_array::RecordBatch;
-use arrow_schema::SchemaRef;
+use arrow_schema::{Field, Schema, SchemaRef};
 use fg_model::Result;
-use fg_model::ids::{Pos, PosRange};
+use fg_model::ids::{Pos, PosRange, TableId};
 use fg_model::wire::{Mark, Msg};
-use fg_store::objstore::Store;
-use futures::stream::{StreamExt, TryStreamExt};
-use lance::deps::datafusion::logical_expr::{JoinType, LogicalPlan};
+use futures::future::BoxFuture;
+use futures::stream::StreamExt;
+use lance::deps::datafusion::arrow::compute::cast;
 use lance::deps::datafusion::prelude::SessionContext;
-use std::collections::HashMap;
+use std::sync::Arc;
 
-/// Bytes of a fixed side a view holds in memory before it spills.
-pub(crate) const FIXED_BUDGET: usize = 64 << 20;
-
-/// Where fixed sides spill: a node-local store, a directory in it, and the in-memory budget.
-pub(crate) struct Spill {
-    pub store: Store,
-    pub dir: String,
-    pub budget: usize,
-}
+/// Bytes of join and group state a view holds in memory before it spills.
+pub(crate) const BUDGET: usize = 64 << 20;
 
 enum Shape {
-    Linear(Linear),
+    Linear(Joined),
     Set(Box<Aggregate>),
-    Live(Linear, Live),
-}
-
-/// A probed fixed side: the plan of its live key, and the side.
-struct Probe {
-    table: String,
-    key: Linear,
-    fixed: Fixed,
 }
 
 pub(crate) struct View {
     ctx: SessionContext,
+    /// Live inputs, then fixed tables.
     inputs: Vec<(String, SchemaRef)>,
+    live: usize,
     shape: Shape,
-    probes: Vec<Probe>,
     source: Option<Box<dyn Source>>,
 }
 
 impl View {
-    /// Plans `sql` over live `inputs` (table name, edge schema). Tables `ctx` holds are fixed sides;
-    /// they are read once here. Group rows of a set-based view sit at `[block, i]`.
+    /// Plans `sql` over `live` inputs (table name, edge schema). The other tables `ctx` holds are
+    /// fixed sides, read once here. Group rows of a set-based view sit at `[block, i]`.
     pub(crate) async fn new(
         ctx: SessionContext,
         sql: &str,
-        inputs: Vec<(String, SchemaRef)>,
+        live: Vec<(String, SchemaRef)>,
         block: i64,
         spill: &Spill,
     ) -> Result<View> {
-        let plan = Linear::plan(&ctx, sql, &inputs).await?;
-        let live: Vec<String> = inputs.iter().map(|i| i.0.clone()).collect();
-        let mut probes = vec![];
-        for (n, j) in fixed_joins(&plan, &live)?.into_iter().enumerate() {
-            let table = ctx.table(j.table.as_str()).await.map_err(df)?;
-            let schema = table.schema().inner().clone();
-            let rows = table.execute_stream().await.map_err(df)?.map_err(df).boxed();
-            let dir = format!("{}/{n}", spill.dir);
-            let fixed = Fixed::build(schema, rows, &j.key, spill.budget, &spill.store, &dir).await?;
-            probes.push(Probe { table: j.table, key: Linear::new(j.probe, &inputs)?, fixed });
-        }
-        let is_live = |p: &LogicalPlan| scans(p).iter().any(|t| live.contains(t));
-        let live_live: Vec<_> =
-            joins(&plan).into_iter().filter(|j| is_live(&j.left) && is_live(&j.right)).collect();
-        for j in &live_live {
-            let (l, r) = (scans(&j.left), scans(&j.right));
-            if let Some(t) = l.iter().find(|t| live.contains(t) && r.contains(t)) {
-                return Err(df(format!("a join of live table {t} with itself")));
-            }
-            if j.join_type != JoinType::Inner {
-                return Err(df(format!("a {} join of two live inputs", j.join_type)));
+        let spill = &Spill { dir: format!("{}/v{block}", spill.dir), ..spill.clone() };
+        let plan = Linear::plan(&ctx, sql, &live).await?;
+        let (mut inputs, mut fixed) = (live.clone(), vec![]);
+        for t in scans(&plan) {
+            if !inputs.iter().any(|i| i.0 == t) {
+                let provider = ctx.table_provider(t.as_str()).await.map_err(df)?;
+                inputs.push((t, provider.schema()));
+                fixed.push((inputs.len() - 1, provider));
             }
         }
-        let shape = match (crate::zset::aggregate(&plan).is_some(), live_live.is_empty()) {
-            (true, false) => return Err(df("an aggregate over a join of two live inputs")),
-            (true, true) => Shape::Set(Box::new(Aggregate::new(&ctx, plan, &inputs, block)?)),
-            (false, true) => Shape::Linear(Linear::new(plan, &inputs)?),
-            (false, false) => {
-                let parent = parent_join(&plan, &live);
-                Shape::Live(Linear::new(plan, &inputs)?, Live::new(inputs.len(), parent))
-            }
+        let plan = match fixed.is_empty() {
+            true => plan,
+            false => Linear::plan(&ctx, sql, &inputs).await?,
         };
-        Ok(View { ctx, inputs, shape, probes, source: None })
+        let shape = match crate::zset::aggregate(&plan).is_some() {
+            true => Shape::Set(Box::new(Aggregate::new(&ctx, plan, &inputs, block, spill)?)),
+            false => Shape::Linear(Joined::new(plan, &inputs, 0, spill)?),
+        };
+        let mut view = View { ctx, inputs, live: live.len(), shape, source: None };
+        if let Some(k) = view.joined().changing().into_iter().find(|k| *k < live.len()) {
+            return Err(df(format!("a join keeps unmatched rows while live {} changes", view.inputs[k].0)));
+        }
+        for (k, provider) in fixed {
+            let mut rows = view.ctx.read_table(provider).map_err(df)?.execute_stream().await.map_err(df)?;
+            while let Some(b) = rows.next().await {
+                let ctx = view.ctx.clone();
+                let b = conform(&b.map_err(df)?, &view.inputs[k].1)?;
+                view.joined().load(&ctx, k, &b).await?;
+            }
+        }
+        Ok(view)
     }
 
-    /// Where a set-based view reads the current rows of its input for recomputes.
+    fn joined(&mut self) -> &mut Joined {
+        match &mut self.shape {
+            Shape::Linear(j) => j,
+            Shape::Set(a) => a.prefix(),
+        }
+    }
+
+    /// Where a set-based view reads its first input's current rows for recomputes.
     pub(crate) fn source(&mut self, source: Box<dyn Source>) {
         self.source = Some(source);
     }
 
-    /// The view's weighted rows for a chunk of input `k`'s edge rows.
+    /// The input reading table `name`.
+    pub(crate) fn input(&self, name: &str) -> Option<usize> {
+        self.inputs.iter().position(|i| i.0 == name)
+    }
+
+    /// The view's weighted rows for a delta of input `k`: edge rows of a live input, edits of a
+    /// fixed one.
     pub(crate) async fn rows(&mut self, k: usize, rows: &RecordBatch) -> Result<Option<RecordBatch>> {
-        let w = weights(rows)?;
-        let mut chunks: Vec<Option<Chunk>> = self.inputs.iter().map(|_| None).collect();
-        chunks[k] = Some(Chunk { rows, weights: &w });
-        let mut fixed = HashMap::new();
-        for p in &self.probes {
-            let probed = match p.key.run(&self.ctx, &chunks, &HashMap::new()).await? {
-                Some(keys) => p.fixed.probe(keys.column(0).as_ref()).await?,
-                None => RecordBatch::new_empty(p.fixed.schema().clone()),
-            };
-            fixed.insert(p.table.clone(), (p.fixed.schema().clone(), vec![probed]));
-        }
-        match &mut self.shape {
-            Shape::Linear(linear) => linear.run(&self.ctx, &chunks, &fixed).await,
-            Shape::Set(agg) => agg.apply(&self.ctx, &chunks, &fixed, self.source.as_deref()).await,
-            Shape::Live(linear, live) => {
-                let others: Vec<_> =
-                    (0..self.inputs.len()).map(|j| live.held(j).filter(|_| j != k)).collect();
-                for (j, held) in others.into_iter().enumerate() {
-                    if let Some((rows, weights)) = held {
-                        chunks[j] = Some(Chunk { rows, weights });
-                    }
-                }
-                let out = linear.run(&self.ctx, &chunks, &fixed).await?;
-                live.add(k, rows)?;
-                Ok(out)
+        let conformed;
+        let rows = match k < self.live {
+            true => rows,
+            false => {
+                conformed = conform(rows, &self.inputs[k].1)?;
+                &conformed
             }
+        };
+        match &mut self.shape {
+            Shape::Linear(j) => j.apply(&self.ctx, k, rows, true).await,
+            Shape::Set(agg) => agg.apply(&self.ctx, k, rows, self.source.as_deref()).await,
         }
     }
 
     /// Input `k` has sent every row below `pos`.
     pub(crate) fn advanced(&mut self, k: usize, pos: &Pos) -> Result<()> {
-        match &mut self.shape {
-            Shape::Live(_, live) => live.advanced(k, pos),
-            _ => Ok(()),
-        }
+        self.joined().advanced(k, pos)
     }
 
-    /// Rows held for live joins, per input.
-    pub(crate) fn held(&self, k: usize) -> usize {
-        match &self.shape {
-            Shape::Live(_, live) => live.held(k).map_or(0, |h| h.0.num_rows()),
-            _ => 0,
-        }
+    /// Rows of input `k` held in memory for joins.
+    pub(crate) fn held(&mut self, k: usize) -> usize {
+        self.joined().held(k)
     }
 
-    pub(crate) fn spilled(&self) -> bool {
-        self.probes.iter().any(|p| p.fixed.spilled())
+    /// Rows the plan ran over at the last delta.
+    pub(crate) fn bound(&mut self) -> usize {
+        self.joined().bound()
+    }
+
+    /// Runs of join state spilled.
+    pub(crate) fn runs(&mut self) -> usize {
+        self.joined().runs()
     }
 
     /// One edge event of input `k`, as the messages the view sends on: its rows (weighted) and
@@ -175,6 +159,68 @@ impl View {
             other => return Err(df(format!("{other:?} on a view's edge"))),
         })
     }
+}
+
+/// A view as an engine driver (contracts §5.3): it reads its live inputs' edges by table id and
+/// streams its weighted rows and marks downstream at once. It writes nothing: a stored view's rows
+/// are not written yet. A void of a filter or projection's input voids the same positions of the
+/// view (rows inherit their driving row's `_pos`); other voids need the old rows' values, which
+/// edges do not carry yet, and fail.
+pub(crate) struct ViewDriver {
+    pub view: View,
+    /// The table of each live input.
+    pub tables: Vec<TableId>,
+}
+
+impl ViewDriver {
+    async fn on(&mut self, ev: Event, sink: &mut Sink) -> Result<()> {
+        let k = self.tables.iter().position(|t| *t == ev.table).ok_or_else(|| df("an event of no input"))?;
+        let msgs = match ev.msg {
+            Msg::Rows { file, .. } => {
+                sink.read(&[file]);
+                self.view.event(k, ev.msg).await?
+            }
+            Msg::Void(ranges) => match &self.view.shape {
+                Shape::Linear(j) if j.plain() => vec![Msg::Void(ranges)],
+                _ => {
+                    return Err(df("a void of a view with joins, arms or groups needs the old rows' values"));
+                }
+            },
+            msg => self.view.event(k, msg).await?,
+        };
+        for m in msgs {
+            sink.downstream(m).await;
+        }
+        Ok(())
+    }
+}
+
+impl Driver for ViewDriver {
+    fn inputs(&self) -> Vec<InputSpec> {
+        self.tables.iter().map(|&table| InputSpec { table, ordered: true, columns: vec![] }).collect()
+    }
+    fn event<'a>(&'a mut self, ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.on(ev, sink))
+    }
+    fn round<'a>(&'a mut self, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+    fn finish<'a>(&'a mut self, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
+/// An edit delta of a fixed table as the table's rows were loaded: its columns, in order and cast to
+/// their types, then the weights.
+fn conform(delta: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
+    let column = |f: &Arc<Field>| {
+        let c = delta.column_by_name(f.name()).ok_or_else(|| df(format!("an edit without {}", f.name())))?;
+        Ok(cast(c, f.data_type())?)
+    };
+    let columns = schema.fields().iter().map(column).collect::<Result<Vec<_>>>()?;
+    let fields: Vec<Arc<Field>> =
+        schema.fields().iter().map(|f| Arc::new(f.as_ref().clone().with_nullable(true))).collect();
+    weighted(&RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?, &weights(delta)?)
 }
 
 /// The addresses of a row-local view's rows that a void of input positions `ranges` removes:

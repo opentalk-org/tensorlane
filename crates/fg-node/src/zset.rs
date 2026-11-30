@@ -163,6 +163,8 @@ pub(crate) struct Linear {
     /// Per input `k`: its table name and SQL schema.
     inputs: Vec<(String, SchemaRef)>,
     union: bool,
+    /// The input whose `_pos` output rows take, when they read it.
+    driving: usize,
 }
 
 impl Linear {
@@ -195,18 +197,27 @@ impl Linear {
             plan => (vec![plan], false),
         };
         let arms = arms.into_iter().map(carry).collect::<Result<_>>()?;
-        Ok(Linear { arms, inputs, union })
+        Ok(Linear { arms, inputs, union, driving: 0 })
     }
 
-    /// The output rows for `chunks` (one per input; `None` is empty), weighted and positioned.
-    /// `fixed` binds other tables of the plan to given rows (probed fixed sides).
-    pub(crate) async fn run(
+    /// The plan is a top-level `UNION ALL`: arm `k`'s rows sit at `_pos ++ [k]`.
+    pub(crate) fn union(&self) -> bool {
+        self.union
+    }
+
+    /// Output rows take the `_pos` of input `k`'s rows when they read it.
+    pub(crate) fn driving(mut self, k: usize) -> Linear {
+        self.driving = k;
+        self
+    }
+
+    /// The plan's rows for `chunks` (one per input; `None` is empty), with their row columns, per arm.
+    async fn raw(
         &self,
         ctx: &SessionContext,
         chunks: &[Option<Chunk<'_>>],
-        fixed: &Bound,
-    ) -> Result<Option<RecordBatch>> {
-        let mut rows = fixed.clone();
+    ) -> Result<Vec<(i64, RecordBatch)>> {
+        let mut rows = Bound::new();
         for ((name, schema), chunk) in self.inputs.iter().zip(chunks) {
             let batches = match chunk {
                 Some(c) => vec![sql_batch(c.rows, schema)?],
@@ -218,14 +229,40 @@ impl Linear {
         for (arm, plan) in self.arms.iter().enumerate() {
             let plan = bind(plan, &rows)?;
             let batches = ctx.execute_logical_plan(plan).await.map_err(df)?.collect().await.map_err(df)?;
-            for b in batches.iter().filter(|b| b.num_rows() > 0) {
-                out.push(self.finish(b, chunks, self.union.then_some(arm as i64))?);
-            }
+            out.extend(batches.into_iter().filter(|b| b.num_rows() > 0).map(|b| (arm as i64, b)));
+        }
+        Ok(out)
+    }
+
+    /// The output rows for `chunks` (one per input; `None` is empty), weighted and positioned.
+    pub(crate) async fn run(
+        &self,
+        ctx: &SessionContext,
+        chunks: &[Option<Chunk<'_>>],
+    ) -> Result<Option<RecordBatch>> {
+        let mut out = vec![];
+        for (arm, b) in self.raw(ctx, chunks).await? {
+            out.push(self.finish(&b, chunks, self.union.then_some(arm))?);
         }
         match out.first() {
             Some(first) => Ok(Some(concat_batches(&first.schema(), &out)?)),
             None => Ok(None),
         }
+    }
+
+    /// The first output column, and the row of input `k` each output row read.
+    pub(crate) async fn keyed(
+        &self,
+        ctx: &SessionContext,
+        chunks: &[Option<Chunk<'_>>],
+        k: usize,
+    ) -> Result<Vec<(ArrayRef, UInt32Array)>> {
+        let mut out = vec![];
+        for (_, b) in self.raw(ctx, chunks).await? {
+            let rows = b.column_by_name(&row_col(k)).ok_or_else(|| df("a key that reads no driving row"))?;
+            out.push((b.column(0).clone(), rows.as_primitive::<UInt32Type>().clone()));
+        }
+        Ok(out)
     }
 
     /// Drops the row columns, and adds `_pos` and the weight they give.
@@ -247,7 +284,8 @@ impl Linear {
                 w[i] *= r.map_or(1, |r| chunk.weights[r as usize]);
             }
         }
-        let (k, idx) = rows.first().ok_or_else(|| df("an output row reads no live input"))?;
+        let driving = rows.iter().find(|r| r.0 == self.driving).or(rows.first());
+        let (k, idx) = driving.ok_or_else(|| df("an output row reads no live input"))?;
         let chunk = chunks[*k].as_ref().ok_or_else(|| df("the driving input sent no rows"))?;
         let driving = chunk.rows.column_by_name(POS).ok_or_else(|| df("rows without _pos"))?;
         let mut pos = Pos::from_arrow(take(driving, idx, None)?.as_list::<i32>())?;

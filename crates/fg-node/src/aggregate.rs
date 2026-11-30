@@ -10,19 +10,24 @@
 //! group only when a −1 removes its last occurrence. The others (MEDIAN, ARRAY_AGG, UDAFs)
 //! recompute each touched group. A recompute reads the input's current rows from a `Source` once
 //! per chunk. A group whose rows all go becomes a delete. Group rows sit at `[block, i]`, `i` in
-//! order of first emission. Group state stays in memory; spilling it to key-map runs is not done.
+//! order of first emission. Past the memory budget, groups leave memory as rows of spill runs
+//! (`groups::Cold`) and come back when a delta touches them.
 
 #![allow(dead_code)] // until N-cell's `engine::build` runs `view::View`
 
-use crate::zset::{Bound, Chunk, Linear, POS, df, swap_aggregate, weighted};
+use crate::groups;
+
+use crate::join::Joined;
+use crate::spill::Spill;
+use crate::zset::{Chunk, Linear, POS, df, swap_aggregate, weighted};
 use arrow_array::{ArrayRef, RecordBatch, UInt32Array};
 use arrow_schema::{Field, Schema, SchemaRef};
-use datafusion::arrow::compute::{cast, take};
+use datafusion::arrow::compute::cast;
 use datafusion::arrow::row::{OwnedRow, RowConverter, SortField};
 use datafusion::common::{DFSchemaRef, ScalarValue};
 use datafusion::execution::context::ExecutionProps;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion::logical_expr::{Accumulator, LogicalPlan, lit};
+use datafusion::logical_expr::{LogicalPlan, lit};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::aggregate::{AggregateFunctionExpr, LoweredAggregateBuilder};
 use datafusion::prelude::SessionContext;
@@ -30,12 +35,15 @@ use fg_model::Result;
 use fg_model::ids::{Pos, pos_type};
 use futures::future::BoxFuture;
 use futures::stream::{BoxStream, StreamExt};
+use groups::{Acc, Cold, Group, new_acc, pick};
 use lance::deps::datafusion;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 /// The table the suffix reads group rows from.
 const GROUPS: &str = "__fg_groups";
+/// Bytes a group is taken to hold in memory.
+const GROUP: usize = 256;
 
 /// The live input's current rows (stored rows, then the live tail, this chunk applied), for
 /// recomputes.
@@ -43,33 +51,8 @@ pub(crate) trait Source: Send + Sync {
     fn scan(&self) -> BoxFuture<'_, Result<BoxStream<'static, Result<RecordBatch>>>>;
 }
 
-enum Acc {
-    Retract(Box<dyn Accumulator>),
-    /// MIN (`max` false) or MAX: the extreme and how many rows hold it.
-    Extreme {
-        max: bool,
-        value: ScalarValue,
-        count: i64,
-        stale: bool,
-    },
-    Recompute {
-        acc: Box<dyn Accumulator>,
-        stale: bool,
-    },
-}
-
-struct Group {
-    key: Vec<ScalarValue>,
-    i: i64,
-    /// The sum of its rows' weights.
-    n: i64,
-    accs: Vec<Acc>,
-    /// The values last sent; `None` before the first.
-    last: Option<Vec<ScalarValue>>,
-}
-
 pub(crate) struct Aggregate {
-    prefix: Linear,
+    prefix: Joined,
     /// The aggregate's input schema: what its expressions read.
     input: DFSchemaRef,
     groups: Vec<Arc<dyn PhysicalExpr>>,
@@ -77,6 +60,9 @@ pub(crate) struct Aggregate {
     aggs: Vec<Arc<AggregateFunctionExpr>>,
     rows: RowConverter,
     state: HashMap<OwnedRow, Group>,
+    cold: Cold,
+    /// Groups held in memory at most.
+    cap: usize,
     /// Group rows as the suffix reads them: `c0, c1, …`, then `_pos`.
     out: SchemaRef,
     suffix: Linear,
@@ -91,6 +77,7 @@ impl Aggregate {
         plan: LogicalPlan,
         inputs: &[(String, SchemaRef)],
         block: i64,
+        spill: &Spill,
     ) -> Result<Aggregate> {
         let a = crate::zset::aggregate(&plan).ok_or_else(|| df("no aggregate"))?.clone();
         let input = a.input.schema().clone();
@@ -130,20 +117,39 @@ impl Aggregate {
         let out = Arc::new(Schema::new(fields));
         let groups_input = [(GROUPS.to_owned(), out.clone())];
         let suffix = Linear::new(swap_aggregate(plan.clone(), &a, GROUPS, &out)?, &groups_input)?;
-        let prefix = Linear::new(Arc::unwrap_or_clone(a.input), inputs)?;
-        let state = HashMap::new();
-        Ok(Aggregate { prefix, input, groups, keyed, aggs, rows, state, out, suffix, block, next: 0 })
+        let prefix = Joined::new(Arc::unwrap_or_clone(a.input), inputs, 0, spill)?;
+        let (state, cold, cap) = (HashMap::new(), Cold::new(spill), spill.budget / GROUP);
+        Ok(Aggregate {
+            prefix,
+            input,
+            groups,
+            keyed,
+            aggs,
+            rows,
+            state,
+            cold,
+            cap,
+            out,
+            suffix,
+            block,
+            next: 0,
+        })
     }
 
-    /// Applies one chunk of input `k` (of `inputs`): the view's −old/+new rows, if any changed.
+    /// The joins of the aggregate's input.
+    pub(crate) fn prefix(&mut self) -> &mut Joined {
+        &mut self.prefix
+    }
+
+    /// Applies a delta of input `k`: the view's −old/+new rows, if any changed.
     pub(crate) async fn apply(
         &mut self,
         ctx: &SessionContext,
-        chunks: &[Option<Chunk<'_>>],
-        fixed: &Bound,
+        k: usize,
+        delta: &RecordBatch,
         source: Option<&dyn Source>,
     ) -> Result<Option<RecordBatch>> {
-        let Some(b) = self.prefix.run(ctx, chunks, fixed).await? else { return Ok(None) };
+        let Some(b) = self.prefix.apply(ctx, k, delta, true).await? else { return Ok(None) };
         let w = crate::zset::weights(&b)?;
         let (keys, rows) = self.keys(&b)?;
         let mut touched: Vec<OwnedRow> = vec![];
@@ -156,6 +162,10 @@ impl Aggregate {
             }
         }
         let args: Vec<Vec<ArrayRef>> = self.args(&b)?;
+        let away: Vec<&OwnedRow> = touched.iter().filter(|r| !self.state.contains_key(*r)).collect();
+        if !away.is_empty() {
+            self.state.extend(self.cold.take(&away, &self.rows.parser(), &self.aggs).await?);
+        }
         for row in &touched {
             let (plus, minus) = &split[row];
             if !self.state.contains_key(row) {
@@ -178,19 +188,19 @@ impl Aggregate {
         }
         let stale: Vec<OwnedRow> =
             touched.iter().filter(|r| self.state[*r].accs.iter().any(Acc::stale)).cloned().collect();
-        if !stale.is_empty() && !fixed.is_empty() {
-            return Err(df("recomputing an aggregate over a fixed-side join is not supported"));
-        }
         if !stale.is_empty() {
             self.recompute(ctx, &stale, source.ok_or_else(|| df("a recompute needs the input's rows"))?)
                 .await?;
         }
         let upserts = self.upserts(&touched)?;
+        if self.state.len() > self.cap {
+            self.cold.put(self.state.drain().collect(), self.keyed).await?;
+        }
         if upserts.num_rows() == 0 {
             return Ok(None);
         }
         let w = crate::zset::weights(&upserts)?;
-        self.suffix.run(ctx, &[Some(Chunk { rows: &upserts, weights: &w })], &HashMap::new()).await
+        self.suffix.run(ctx, &[Some(Chunk { rows: &upserts, weights: &w })]).await
     }
 
     /// The group columns of the prefix's rows, and their group keys.
@@ -243,12 +253,7 @@ impl Aggregate {
         let mut scan = source.scan().await?;
         while let Some(rows) = scan.next().await {
             let rows = rows?;
-            let w = vec![1; rows.num_rows()];
-            let Some(b) =
-                self.prefix.run(ctx, &[Some(Chunk { rows: &rows, weights: &w })], &HashMap::new()).await?
-            else {
-                continue;
-            };
+            let Some(b) = self.prefix.apply(ctx, 0, &rows, false).await? else { continue };
             let (_, keys) = self.keys(&b)?;
             let args = self.args(&b)?;
             for row in stale {
@@ -302,92 +307,5 @@ impl Aggregate {
         }
         columns.push(Arc::new(Pos::to_arrow(&pos)));
         weighted(&RecordBatch::try_new(self.out.clone(), columns)?, &w)
-    }
-}
-
-/// Rows `idx` of each argument column.
-fn pick(args: &[ArrayRef], idx: &UInt32Array) -> Result<Vec<ArrayRef>> {
-    Ok(args.iter().map(|a| take(a, idx, None)).collect::<std::result::Result<_, _>>()?)
-}
-
-fn new_acc(agg: &Arc<AggregateFunctionExpr>) -> Result<Acc> {
-    let name = agg.fun().name().to_ascii_lowercase();
-    if !agg.is_distinct() && (name == "min" || name == "max") {
-        let value = ScalarValue::try_from(agg.field().data_type()).map_err(df)?;
-        return Ok(Acc::Extreme { max: name == "max", value, count: 0, stale: false });
-    }
-    let sliding = agg.create_sliding_accumulator().map_err(df)?;
-    Ok(match sliding.supports_retract_batch() {
-        true => Acc::Retract(sliding),
-        false => Acc::Recompute { acc: agg.create_accumulator().map_err(df)?, stale: false },
-    })
-}
-
-impl Acc {
-    fn stale(&self) -> bool {
-        matches!(self, Acc::Extreme { stale: true, .. } | Acc::Recompute { stale: true, .. })
-    }
-
-    /// Marked stale, so a recompute feeds it every row of its group.
-    fn reset(mut self) -> Acc {
-        match &mut self {
-            Acc::Extreme { stale, .. } | Acc::Recompute { stale, .. } => *stale = true,
-            Acc::Retract(_) => {}
-        }
-        self
-    }
-
-    fn fresh(&mut self) {
-        if let Acc::Extreme { stale, .. } | Acc::Recompute { stale, .. } = self {
-            *stale = false;
-        }
-    }
-
-    fn apply(&mut self, plus: &[ArrayRef], minus: &[ArrayRef]) -> Result<()> {
-        let n = |a: &[ArrayRef]| a.first().map_or(0, |a| a.len());
-        match self {
-            Acc::Retract(acc) => {
-                acc.update_batch(plus).map_err(df)?;
-                if n(minus) > 0 {
-                    acc.retract_batch(minus).map_err(df)?;
-                }
-            }
-            Acc::Recompute { acc, stale } => match *stale {
-                true => acc.update_batch(plus).map_err(df)?,
-                false => *stale = n(plus) + n(minus) > 0,
-            },
-            Acc::Extreme { max, value, count, stale } => {
-                for (arrays, sign) in [(plus, 1), (minus, -1)] {
-                    let Some(a) = arrays.first() else { continue };
-                    for i in 0..a.len() {
-                        let v = ScalarValue::try_from_array(a, i).map_err(df)?;
-                        if v.is_null() {
-                            continue;
-                        }
-                        let order = v.partial_cmp(value).filter(|_| !value.is_null());
-                        let better = order.is_none_or(|o| {
-                            o == if *max { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less }
-                        });
-                        match (sign, better, order == Some(std::cmp::Ordering::Equal)) {
-                            (1, true, false) => (*value, *count) = (v, 1),
-                            (1, _, true) => *count += 1,
-                            (-1, _, true) => {
-                                *count -= 1;
-                                *stale |= *count == 0;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn value(&mut self) -> Result<ScalarValue> {
-        match self {
-            Acc::Retract(acc) | Acc::Recompute { acc, .. } => acc.evaluate().map_err(df),
-            Acc::Extreme { value, .. } => Ok(value.clone()),
-        }
     }
 }
