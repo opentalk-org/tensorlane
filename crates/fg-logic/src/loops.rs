@@ -1,1 +1,149 @@
-//! Loops: strongly connected components of a graph. Owner: package L.
+//! Loop components and `count=N` / `by=` rules (core-model §2, §5).
+//!
+//! A loop component is a strongly connected component of the graph's read edges with a cycle.
+//! Selecting a member runs the whole component; it runs as one stage set and one chain, whose key
+//! covers its members and its external inputs only, so a retraction between members never
+//! invalidates the loop (§4 #15). Every row written inside it gets `[block, i]` (`shape::plan`).
+//!
+//! A `count=N` group closes link m once every rank has yielded checkpoint m; the link's state
+//! digest is over the ranks' digests in rank order. `by=` routes each row by `hash(key) mod P`.
+
+use crate::chain::Change;
+use crate::ir::{GraphSpec, Name, Node, Selection, Store};
+use fg_model::ids::{Domain, Key, Pos, PosRange};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The tables each view reads, from SQL planning.
+pub type ViewReads = BTreeMap<String, BTreeSet<String>>;
+
+/// The nodes `name` reads: its IR deps, the rows an expansion runs over, and a view's tables.
+pub fn reads(g: &GraphSpec, name: &Name, view_reads: &ViewReads) -> Vec<Name> {
+    let tables: Vec<&str> = match (name, g.nodes.get(name)) {
+        (Name::View(v), _) => view_reads.get(v).into_iter().flatten().map(String::as_str).collect(),
+        (Name::Column { table, .. }, _) => vec![table],
+        (_, Some(Node::Rows { over: Some(t), .. })) => vec![t],
+        _ => vec![],
+    };
+    let unstored = |n: &Node| matches!(n, Node::Column { store: Store::Unstored, .. });
+    let rows = |n: &Name| !matches!(n, Name::Column { .. }) || !matches!(name, Name::Column { .. });
+    let of =
+        |(n, node): &(&Name, &Node)| tables.contains(&n.table().unwrap_or("")) && !unstored(node) && rows(n);
+    let mut out = g.deps(name);
+    out.extend(g.nodes.iter().filter(of).map(|(n, _)| n.clone()));
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The loop components, members sorted, in name order of their first member.
+pub fn components(g: &GraphSpec, view_reads: &ViewReads) -> Vec<Vec<Name>> {
+    let reach = |from: &Name| {
+        let (mut seen, mut stack) = (BTreeSet::new(), reads(g, from, view_reads));
+        while let Some(n) = stack.pop() {
+            if g.nodes.contains_key(&n) && seen.insert(n.clone()) {
+                stack.extend(reads(g, &n, view_reads));
+            }
+        }
+        seen
+    };
+    let reached: BTreeMap<&Name, BTreeSet<Name>> = g.nodes.keys().map(|n| (n, reach(n))).collect();
+    let mut out: Vec<Vec<Name>> = vec![];
+    for (n, r) in &reached {
+        let comp: Vec<Name> = r.iter().filter(|m| reached[m].contains(*n)).cloned().collect();
+        if comp.contains(n) && !out.iter().any(|c| c.contains(n)) {
+            out.push(comp);
+        }
+    }
+    out
+}
+
+/// Selecting a member runs its whole component.
+pub fn include(sel: &mut Selection, components: &[Vec<Name>]) {
+    let touched: Vec<&Vec<Name>> =
+        components.iter().filter(|c| c.iter().any(|m| sel.run.contains(m))).collect();
+    for comp in touched {
+        comp.iter().for_each(|m| _ = sel.read.remove(m));
+        sel.run.extend(comp.iter().cloned());
+    }
+}
+
+/// The tables a component reads that no member writes, sorted: a loop link's `ReadSpan.producer`
+/// indexes them.
+pub fn inputs(g: &GraphSpec, component: &[Name], view_reads: &ViewReads) -> Vec<String> {
+    let mut read = BTreeSet::new();
+    for name in component {
+        let node = g.nodes.get(name);
+        match (name, node) {
+            (Name::View(v), _) => read.extend(view_reads.get(v).into_iter().flatten().map(String::as_str)),
+            (Name::Column { table, .. } | Name::Writer { source: table, .. }, _) => {
+                _ = read.insert(table.as_str())
+            }
+            (_, Some(Node::Rows { over: Some(t), .. })) => _ = read.insert(t.as_str()),
+            _ => {}
+        }
+        read.extend(node.map(Node::streams).unwrap_or_default());
+    }
+    let written: BTreeSet<&str> = component.iter().filter_map(Name::table).collect();
+    read.difference(&written).map(|t| t.to_string()).collect()
+}
+
+/// A loop chain's F4 changes, per changed table: those of its inputs; a member's rows never count.
+pub fn changes(inputs: &[String], changed: &[(String, Pos)]) -> Vec<Change> {
+    let producer = |t: &String| inputs.iter().position(|i| i == t).map(|p| p as u32);
+    let ours = changed.iter().filter_map(|(t, at)| Some(Change { producer: producer(t)?, at: at.clone() }));
+    ours.collect()
+}
+
+/// The loop's call key: every member's identity (op key and constants, view SQL and params, writer)
+/// and the keys of its external inputs. Placement and speed options never enter.
+pub fn loop_key(g: &GraphSpec, component: &[Name], inputs: &[Key]) -> Key {
+    let mut parts: Vec<Vec<u8>> = vec![b"loop".to_vec()];
+    for name in component {
+        parts.push(serde_json::to_vec(name).expect("names serialize"));
+        parts.extend(match g.nodes.get(name).expect("members are in the graph") {
+            Node::Column { op, constants, .. }
+            | Node::Value { op, constants, .. }
+            | Node::Actor { op, constants, .. } => {
+                vec![op.op_key.0.to_vec(), constants.0.to_vec()]
+            }
+            Node::Rows { op, constants, over, .. } => {
+                vec![
+                    op.op_key.0.to_vec(),
+                    constants.0.to_vec(),
+                    over.clone().unwrap_or_default().into_bytes(),
+                ]
+            }
+            Node::View { sql, params } => vec![sql.clone().into_bytes(), params.clone().into_bytes()],
+            Node::Writer { column } => vec![column.clone().unwrap_or_default().into_bytes()],
+        });
+    }
+    parts.extend(inputs.iter().map(|k| k.0.to_vec()));
+    Key::derive(Domain::Cell, &parts.iter().map(Vec::as_slice).collect::<Vec<_>>())
+}
+
+/// The state digests of a group's closed links: link m closes once every rank yielded checkpoint
+/// m, and its digest is over the ranks' digests in rank order.
+pub fn group_links(ranks: &[Vec<Key>]) -> Vec<Key> {
+    let closed = ranks.iter().map(Vec::len).min().unwrap_or(0);
+    let link = |m: usize| {
+        let parts: Vec<&[u8]> =
+            [&b"group"[..]].into_iter().chain(ranks.iter().map(|r| &r[m].0[..])).collect();
+        Key::derive(Domain::Link, &parts)
+    };
+    (0..closed).map(link).collect()
+}
+
+/// Restarting a group at link `j`: every rank's rows from link `j` on.
+pub fn group_voids(blocks: &[i64], j: u64) -> Vec<PosRange> {
+    blocks.iter().map(|&b| crate::voids::from_link(b, j)).collect()
+}
+
+/// The bucket of a row whose `by=` value hashes to `key`: per row, never per shard.
+pub fn bucket_of(key: &Key, buckets: u32) -> u32 {
+    let hash = u64::from_le_bytes(key.0[..8].try_into().unwrap());
+    (hash % u64::from(buckets)) as u32
+}
+
+#[cfg(test)]
+#[path = "tests/loops.rs"]
+mod tests;

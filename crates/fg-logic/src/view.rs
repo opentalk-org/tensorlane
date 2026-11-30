@@ -1,1 +1,91 @@
-//! Z-set view plans. Owner: package L.
+//! View plans (core-model §5 "Set-based views"): which inputs a view reads live, and the Z-set
+//! rules its node driver applies.
+//!
+//! A view reads the live edges of the producers this job runs and the committed state of every
+//! other table it reads. Every row on an edge has a weight: `Rows` are +1, a `Void` of a row the
+//! view read is −1. Linear operators pass the weight through. Each aggregate keeps the state
+//! its kind needs: one weighted running value; the running extreme, recomputed when a −1 removes
+//! it; DataFusion's own value set for COUNT DISTINCT; or the touched groups recomputed from stored
+//! rows. Each touched group becomes one upsert of its row, sent on as −old/+new.
+
+use crate::ir::{GraphSpec, Name, Node, Selection, Store};
+use crate::loops::ViewReads;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// What a view reads.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Inputs {
+    /// Producers this job runs: the view follows their edges.
+    pub live: Vec<Name>,
+    /// Tables whose rows nothing in this job writes: read at the lease version.
+    pub committed: Vec<String>,
+}
+
+pub fn inputs(g: &GraphSpec, sel: &Selection, view: &str, view_reads: &ViewReads) -> Inputs {
+    let mut out = Inputs::default();
+    let unstored = |node: &Node| matches!(node, Node::Column { store: Store::Unstored, .. });
+    for t in view_reads.get(view).into_iter().flatten() {
+        let writes = |(n, node): &(&Name, &Node)| n.table() == Some(t) && !unstored(node);
+        let running: Vec<&Name> =
+            g.nodes.iter().filter(writes).map(|(n, _)| n).filter(|n| sel.run.contains(n)).collect();
+        if running.iter().all(|n| matches!(n, Name::Column { .. })) {
+            out.committed.push(t.clone());
+        }
+        out.live.extend(running.into_iter().cloned());
+    }
+    out
+}
+
+/// `fg.graph` groups (R6): a listed member's deps inside its group run, even stored ones; deps outside
+/// keep `GraphSpec::select`'s rule, so a group's other outputs never run. `groups`: name → members.
+pub fn expand_groups(g: &GraphSpec, groups: &BTreeMap<String, BTreeSet<Name>>, sel: &mut Selection) {
+    let mut stack: Vec<(Name, &BTreeSet<Name>)> = vec![];
+    for members in groups.values() {
+        stack.extend(sel.run.iter().filter(|n| members.contains(*n)).map(|n| (n.clone(), members)));
+    }
+    while let Some((name, members)) = stack.pop() {
+        for dep in g.deps(&name).into_iter().filter(|d| members.contains(d)) {
+            sel.read.remove(&dep);
+            if sel.run.insert(dep.clone()) {
+                stack.push((dep, members));
+            }
+        }
+    }
+}
+
+/// The state an aggregate keeps under ±1 weights.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Agg {
+    /// One weighted running value: COUNT, SUM, AVG, VAR, STDDEV, COVAR, CORR, REGR, BIT_XOR.
+    Weighted,
+    /// MIN and MAX: the running extreme; a −1 that removes it recomputes the group.
+    Extreme,
+    /// COUNT DISTINCT: DataFusion's value set.
+    Distinct,
+    /// Anything else (MEDIAN, ARRAY_AGG, UDAFs): touched groups recompute from stored rows.
+    Recompute,
+}
+
+/// The kind of aggregate function `name` (any case); `distinct` for `f(DISTINCT x)`.
+pub fn agg(name: &str, distinct: bool) -> Agg {
+    match name.to_ascii_lowercase().as_str() {
+        "count" if distinct => Agg::Distinct,
+        "min" | "max" => Agg::Extreme,
+        "count" | "sum" | "avg" | "mean" | "bit_xor" | "corr" => Agg::Weighted,
+        n if ["var", "stddev", "covar", "regr_"].iter().any(|p| n.starts_with(p)) => Agg::Weighted,
+        _ => Agg::Recompute,
+    }
+}
+
+/// The deltas a touched group sends on: −1 for its old row, +1 for its new one; a group whose
+/// weight fell to 0 has no new row (a delete), an unchanged row sends nothing.
+pub fn upsert<R: PartialEq>(old: Option<R>, new: Option<R>) -> Vec<(R, i8)> {
+    match (old, new) {
+        (Some(o), Some(n)) if o == n => vec![],
+        (old, new) => old.map(|o| (o, -1)).into_iter().chain(new.map(|n| (n, 1))).collect(),
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/view.rs"]
+mod tests;

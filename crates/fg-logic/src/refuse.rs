@@ -24,6 +24,34 @@ pub enum PlanError {
     Diamond { consumer: String, table: String, via: String },
     #[error("{column} waits on value {value}, which reads its own table {table}")]
     WaitsOnOwnTable { column: String, value: String, table: String },
+    #[error("op {op} is both kept and refreshed; keep= and refresh= exclude each other")]
+    KeepWithRefresh { op: String },
+    #[error("keep names op {op}, which this run does not run")]
+    KeepNotRun { op: String },
+    #[error("op {op} has no earlier code that wrote the same output to keep")]
+    NothingToKeep { op: String },
+    #[error("refresh names op {op}, which this run does not run")]
+    RefreshNotRun { op: String },
+    #[error("refresh of op {op} maps to something that is not a view selecting _id values")]
+    SliceNotView { op: String },
+    #[error("{table}.result() needs one call's return value, but {table} is written by {why}")]
+    ResultOfRows { table: String, why: String },
+    #[error("op {op} batches by cost column {column}, which its table does not have")]
+    UnknownCost { op: String, column: String },
+    #[error("the writers of {table} give column {column} different types")]
+    WriterTypes { table: String, column: String },
+    #[error("table {table} copies itself through its writers")]
+    SelfCopy { table: String },
+    #[error("view {view} uses {what} over endless op output, which never completes")]
+    EndlessView { view: String, what: String },
+    #[error("{name} waits for {table} to complete, but {table} is endless here (follow=True or a loop)")]
+    CompletionWait { name: String, table: String },
+    #[error("{table} streams its own live output")]
+    OwnStream { table: String },
+    #[error("{table} expands its own rows live")]
+    OwnTableLive { table: String },
+    #[error("{name} is initialized from value {value}, which waits on endless input")]
+    InitWaits { name: String, value: String },
 }
 
 /// What the catalog records for a column.
@@ -40,6 +68,10 @@ pub struct Facts {
     pub columns: BTreeMap<(String, String), Recorded>,
     /// The tables each view reads, from SQL planning.
     pub view_reads: BTreeMap<String, BTreeSet<String>>,
+    /// The op key that last wrote each output: a column, or `Rows(table)` (for `keep=`).
+    pub outputs: BTreeMap<Name, Key>,
+    /// Column names and Arrow type text forms of each table writers copy.
+    pub schemas: BTreeMap<String, Vec<(String, String)>>,
 }
 
 /// The first refusal of a plan.
