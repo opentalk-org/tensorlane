@@ -3,12 +3,19 @@
 //! variants (`Msg::batch`) send their batch as the IPC body. A message encodes to segments
 //! (`Encoded`) whose IPC buffers share the batch's memory, so a carrier writes them straight to
 //! their destination; decoding a 64-byte-aligned buffer does not copy the batch.
+//!
+//! Streams (docs/contracts.md §2.2): `rpc/<n>`, `notice`, `node`, `lease/<gen>`,
+//! `publish/<gen>/<table>`, `edge/<writer>/<table>/<follower>`, `feed/<producer>/<table>/<consumer>`,
+//! `call/<n>`, `init/<instance>`, `blob/<n>`, `actor/<name>/<seq>`. Variants and fields are only
+//! appended, so `tests/testdata/messages.jsonl` only grows.
 
-use crate::formats::Row;
 use crate::frame::Reader;
 pub use crate::frame::{Body, Encoded, Frame, HEAD};
-use crate::ids::{FileId, GenId, JobId, Key, Pos, PosRange, TableId};
-use crate::{Error, Result, record::JobState};
+use crate::ids::{FileId, GenId, Key, Pos, PosRange, TableId};
+pub use crate::lease::*;
+pub use crate::part::*;
+pub use crate::rpc::{Reply, Rpc};
+use crate::{Error, Result};
 use arrow_array::RecordBatch;
 use arrow_buffer::Buffer;
 use arrow_ipc::{reader::StreamDecoder, writer::StreamEncoder};
@@ -20,7 +27,7 @@ const ALIGN: usize = 64;
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub enum Msg {
     /// A worker call; the arguments are the body.
-    Call(Call),
+    Call(Box<Call>),
     /// Arguments, results, yields and query rows.
     Batch(#[serde(skip, default = "empty")] RecordBatch),
     /// A user error: type name, message and traceback text.
@@ -45,119 +52,45 @@ pub enum Msg {
     Rpc(Rpc),
     Reply(Reply),
     /// A publish part, node to coordinator; its failure records are the body.
-    Part(Part),
-    /// Coordinator to node: the stream's parts up to `seq` are committed, and `ids` refills the
-    /// gen's file-id block (empty for none).
+    Part(Box<Part>),
+    /// Coordinator to writer: the stream's parts up to `seq` are committed; `ids` and `blocks`
+    /// refill the gen's file-id and position blocks (empty for none).
     Ack {
         seq: u64,
         ids: Range<u64>,
+        blocks: Range<i64>,
     },
-    /// Coordinator to node: run a lease.
-    Lease(Lease),
-    /// Node to coordinator: the lease ended after publishing `last` parts on its stream.
+    Lease(Box<Lease>),
     Ended(Ended),
-    /// Coordinator to node: stop the generation; its job was cancelled or failed.
-    Fence(GenId),
-}
-
-/// One generation's lease: the graph nodes it runs, which all write `table`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct Lease {
-    pub job: JobId,
-    pub generation: GenId,
-    pub table: TableId,
-    /// fg-logic's canonical lease IR: the graph and the names of the nodes this lease runs.
-    pub ir: Vec<u8>,
-    /// Fixed input versions: each existing table the graph names, its id and its head.
-    pub heads: Vec<(String, TableId, Option<u64>)>,
-    /// A `[block, i]` position block of `table`, persisted before the grant.
-    pub block: i64,
-    /// The generation's first file-id block.
-    pub ids: Range<u64>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct Ended {
-    pub generation: GenId,
-    pub table: TableId,
-    pub last: u64,
-}
-
-/// One part of the publish stream `(generation, table)`, identified by `seq` alone.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
-pub struct Part {
-    pub generation: GenId,
-    pub table: TableId,
-    pub seq: u64,
-    pub cells: Vec<CellFile>,
-    /// Data files (fragments) written.
-    pub files: Vec<DataFile>,
-    /// The `_id` hashes of a user-keyed table's new rows, sorted and deduplicated within the part.
-    pub ids: Vec<IdRow>,
-    /// Retracted rows, resolved by the node: `(fragment, offsets)`.
-    pub voids: Vec<(FileId, Vec<u32>)>,
-    /// Files read live that the last notice had not shown committed.
-    pub deps: Vec<FileId>,
-    pub round: Round,
-    /// Failure records: `_id`, `column`, `error_type`, `message`, `traceback`.
-    #[serde(skip, default = "empty")]
-    pub errors: RecordBatch,
-}
-
-/// A written cell run `c<id>`: `column` under `op_key` on `fragment`; `value_type` is the Arrow
-/// type's text form and `tail` the bytes of its key-map run.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct CellFile {
-    pub id: FileId,
-    pub fragment: FileId,
-    pub column: String,
-    pub op_key: Key,
-    pub value_type: String,
-    pub rows: u64,
-    pub failed: u64,
-    pub size: u64,
-    pub tail: Range<u64>,
-}
-
-/// A written fragment `f<id>`; `columns` are its fields' names and Arrow type text forms.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct DataFile {
-    pub id: FileId,
-    pub rows: u64,
-    pub size: u64,
-    pub tail: Range<u64>,
-    pub columns: Vec<(String, String)>,
-}
-
-/// One new row's `_id` hash, its position (evidence for a failed job) and its address (deleted by
-/// a later job's upsert).
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct IdRow {
-    pub id: Key,
-    pub pos: Pos,
-    pub at: Row,
-}
-
-/// When a part wants its round.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub enum Round {
-    Interval,
-    /// The node's upload window is full, or its job ended.
-    Now,
-}
-
-/// A worker call, for any language.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
-pub struct Call {
-    pub op_key: Key,
-    pub call_key: Key,
-    pub seed: u64,
-    /// The launcher's language tag.
-    pub lang: String,
-    /// The symbol in the bundle.
-    pub entry: String,
-    #[serde(skip, default = "empty")]
-    pub args: RecordBatch,
+    Fence(Fence),
+    /// An error answer to a request stream.
+    Failed(Failure),
+    Notice(Notice),
+    Subscribe(Subscribe),
+    Hello(Hello),
+    Welcome(Welcome),
+    Beat(Beat),
+    Feed(Feed),
+    Steal(Steal),
+    Stolen(Stolen),
+    Refused(Refused),
+    BlobGet(BlobGet),
+    BlobPut(BlobPut),
+    BlobInfo(BlobInfo),
+    Init(Init),
+    Input(Input),
+    Pass(Pass),
+    Yield(Yield),
+    Checkpoint(Checkpoint),
+    Return(Return),
+    Stats(CallStats),
+    ActorCall(ActorCall),
+    Drain(Drain),
+    Scale(Scale),
+    Push(Push),
+    Followers(Followers),
+    Landed(Landed),
+    Ids(Ids),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -184,59 +117,173 @@ pub struct DeviceRef {
     pub strides: Vec<i64>,
 }
 
-/// Client requests. Rows follow a request as `Batch` messages on its stream, and query results
-/// come back the same way.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub enum Rpc {
-    Define {
-        table: String,
-    },
-    Append {
-        table: String,
-    },
-    Update {
-        table: String,
-        id: String,
-    },
-    Delete {
-        table: String,
-        ids: Vec<String>,
-    },
-    /// Submit the graph IR (fg-logic's canonical bytes).
-    Run {
-        ir: Vec<u8>,
-    },
-    Wait {
-        job: JobId,
-    },
-    Sql {
-        query: String,
-    },
-    Get {
-        table: String,
-        column: String,
-    },
+/// The `fg_model::Error` variant of an error answer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum ErrorKind {
+    Invalid,
+    NotFound,
+    Oom,
+    Transient,
+    Failed,
+    Corrupt,
+    Arrow,
+    Plan,
+    Conflict,
+    Gone,
+    Denied,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub enum Reply {
-    Done,
-    Job(JobId),
-    State(JobState),
+pub struct Failure {
+    pub kind: ErrorKind,
+    pub message: String,
 }
 
-fn empty() -> RecordBatch {
+/// A worker call, for any language.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Call {
+    pub op_key: Key,
+    pub call_key: Key,
+    pub seed: u64,
+    /// The launcher's language tag.
+    pub lang: String,
+    /// The symbol in the bundle.
+    pub entry: String,
+    /// One column per IR param, in name order.
+    #[serde(skip, default = "empty")]
+    pub args: RecordBatch,
+    /// The `Init` a class op or actor call runs on.
+    pub instance: Option<Key>,
+    /// An actor method.
+    pub method: Option<String>,
+    /// Stream parameters the worker may `Pass` over.
+    pub streams: Vec<String>,
+    /// Per-call `TMPDIR`; empty before MVP 5.
+    pub tmpdir: String,
+}
+
+/// Body: one row of init arguments (and `__fg_resume`).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Init {
+    pub instance: Key,
+    pub entry: String,
+    pub seed: u64,
+    #[serde(skip, default = "empty")]
+    pub body: RecordBatch,
+}
+
+/// Worker to node: a new `iter()` over stream parameter `param`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Pass {
+    pub param: String,
+}
+
+/// Node to worker, body: rows of pass `pass` of `param`.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Input {
+    pub param: String,
+    pub pass: u32,
+    pub end: bool,
+    #[serde(skip, default = "empty")]
+    pub body: RecordBatch,
+}
+
+/// Body: records yielded for arg row `row`.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Yield {
+    pub row: u32,
+    #[serde(skip, default = "empty")]
+    pub body: RecordBatch,
+}
+
+/// Body: `[state: large_binary]`, the codec bytes of the state after the last yield.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Checkpoint {
+    pub row: u32,
+    #[serde(skip, default = "empty")]
+    pub body: RecordBatch,
+}
+
+/// Body: `[value]`, a generator's or reduce's return value.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Return {
+    pub row: u32,
+    #[serde(skip, default = "empty")]
+    pub body: RecordBatch,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub struct CallStats {
+    pub worker_s: f64,
+    pub gpu_seconds: f64,
+}
+
+/// `at` (O-D3): the blob's pack location, so a cold read needs no probe.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct BlobGet {
+    pub hash: String,
+    pub at: Option<[u8; 16]>,
+    pub range: Range<u64>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct BlobInfo {
+    pub hash: String,
+    pub at: [u8; 16],
+    pub len: u64,
+}
+
+/// `Batch [data: binary]*` follow; none when the hash is known.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct BlobPut {
+    pub hash: Option<String>,
+    pub len: u64,
+}
+
+/// Body: the call's arguments.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct ActorCall {
+    pub seq: u64,
+    pub method: String,
+    #[serde(skip, default = "empty")]
+    pub body: RecordBatch,
+}
+
+/// A consumer after a relet asks a producer's node to replay `table` after `after`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Feed {
+    pub table: TableId,
+    pub consumer: GenId,
+    pub after: Option<Pos>,
+    pub columns: Vec<String>,
+}
+
+/// The first message of `edge/`: `writer` pushes rows of `table` (O-D5).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Push {
+    pub table: TableId,
+    pub writer: GenId,
+}
+
+pub(crate) fn empty() -> RecordBatch {
     RecordBatch::new_empty(std::sync::Arc::new(arrow_schema::Schema::empty()))
 }
 
 /// The one list of batch-carrying variants, for `&` and `&mut` alike.
 macro_rules! batch_of {
-    ($msg:expr) => {
+    ($msg:expr, $($m:tt)?) => {
         match $msg {
-            Msg::Call(Call { args: b, .. })
-            | Msg::Batch(b)
+            Msg::Part(p) => Some(&$($m)? p.errors),
+            Msg::Call(c) => Some(&$($m)? c.args),
+            Msg::Batch(b)
             | Msg::Rows { batch: b, .. }
-            | Msg::Part(Part { errors: b, .. }) => Some(b),
+            | Msg::Ids(Ids { body: b, .. })
+            | Msg::Init(Init { body: b, .. })
+            | Msg::Input(Input { body: b, .. })
+            | Msg::Yield(Yield { body: b, .. })
+            | Msg::Checkpoint(Checkpoint { body: b, .. })
+            | Msg::Return(Return { body: b, .. })
+            | Msg::ActorCall(ActorCall { body: b, .. }) => Some(b),
             _ => None,
         }
     };
@@ -245,11 +292,11 @@ macro_rules! batch_of {
 impl Msg {
     /// The batch a batch-carrying message sends as its body.
     pub fn batch(&self) -> Option<&RecordBatch> {
-        batch_of!(self)
+        batch_of!(self,)
     }
 
     fn batch_mut(&mut self) -> Option<&mut RecordBatch> {
-        batch_of!(self)
+        batch_of!(self, mut)
     }
 
     /// Encodes without copying the batch.

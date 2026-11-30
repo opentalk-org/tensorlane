@@ -58,12 +58,7 @@ async fn open(test: &str, commit_interval: Duration) -> Env {
 /// A graph with column `y = stamp(x)` on `table`.
 fn stamp(table: &str) -> GraphSpec {
     let mut g = GraphSpec::default();
-    let op = OpSpec {
-        name: "stamp".into(),
-        op_key: Key([5; 16]),
-        lang: "rust-test".into(),
-        entry: "stamp".into(),
-    };
+    let op = OpSpec::new("stamp", Key([5; 16]), "rust-test", "stamp");
     g.column(table, "y", &op, &["x"]);
     g
 }

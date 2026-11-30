@@ -332,6 +332,39 @@ pub async fn diff(store: &Store, t: TableId, from: u64, to: u64) -> Result<Vec<(
     Ok(addrs.zip(pos).collect())
 }
 
+/// Rows by address at version `v`: Z-set −1 rows and `by=` routing.
+pub async fn take(
+    _store: &Store,
+    _t: TableId,
+    _v: u64,
+    _rows: &[RowAddr],
+    _columns: &[&str],
+) -> Result<RecordBatch> {
+    todo!("S-data")
+}
+
+/// The committed rows of `t` at `v` after `after`, for feeds.
+pub async fn scan_after(
+    _store: &Store,
+    _t: TableId,
+    _v: u64,
+    _after: Option<&Pos>,
+    _columns: &[&str],
+) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+    todo!("S-data")
+}
+
+/// What changed between two versions (F4).
+pub struct VersionDiff {
+    pub deleted: Vec<(RowAddr, Pos)>,
+    pub added: Vec<FileId>,
+    pub cells: Vec<FileId>,
+}
+
+pub async fn version_diff(_store: &Store, _t: TableId, _from: u64, _to: u64) -> Result<VersionDiff> {
+    todo!("S-data")
+}
+
 #[cfg(test)]
 #[path = "tests/tables.rs"]
 mod tests;

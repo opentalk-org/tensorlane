@@ -46,7 +46,11 @@ pub struct Facts {
 pub fn check(g: &GraphSpec, sel: &Selection, facts: &Facts) -> Result<(), PlanError> {
     let mut ops: BTreeMap<&str, &Key> = BTreeMap::new();
     for node in g.nodes.values() {
-        let (Node::Column { op, .. } | Node::Value { op, .. }) = node else {
+        let (Node::Column { op, .. }
+        | Node::Value { op, .. }
+        | Node::Rows { op, .. }
+        | Node::Actor { op, .. }) = node
+        else {
             continue;
         };
         if *ops.entry(&op.name).or_insert(&op.op_key) != &op.op_key {
@@ -118,7 +122,8 @@ fn arg_rule(
         }
         Param::Value { value: v, .. } => {
             let value = Name::Value(v.clone());
-            let own = matches!(g.nodes.get(&value), Some(Node::Value { reads, .. }) if reads.iter().any(|t| t == table));
+            let own =
+                matches!(g.nodes.get(&value), Some(n @ Node::Value { .. }) if n.streams().contains(&table));
             if own && sel.run.contains(&value) {
                 let (column, value, table) = (label(name), v.clone(), table.into());
                 return Err(PlanError::WaitsOnOwnTable { column, value, table });
@@ -134,7 +139,7 @@ fn tables_read<'a>(g: &'a GraphSpec, name: &'a Name, facts: &'a Facts) -> BTreeS
     match (name, g.nodes.get(name)) {
         (Name::Column { table, .. }, _) | (Name::Writer { source: table, .. }, _) => [table.as_str()].into(),
         (Name::View(v), _) => facts.view_reads.get(v).into_iter().flatten().map(String::as_str).collect(),
-        (_, Some(Node::Value { reads, .. })) => reads.iter().map(String::as_str).collect(),
+        (_, Some(node)) => node.streams().into_iter().collect(),
         _ => BTreeSet::new(),
     }
 }
@@ -144,6 +149,7 @@ fn label(name: &Name) -> String {
     match name {
         Name::Column { table, column } => format!("{table}.{column}"),
         Name::Writer { table, .. } | Name::View(table) | Name::Value(table) => table.clone(),
+        Name::Rows(table) | Name::Actor(table) => table.clone(),
     }
 }
 

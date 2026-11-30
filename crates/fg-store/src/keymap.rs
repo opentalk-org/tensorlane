@@ -165,6 +165,14 @@ pub async fn merge<P: Payload>(store: &Store, runs: &[Run], path: Path) -> Resul
     Ok(run)
 }
 
+/// The entries of `runs` in key order, newest run first on equal keys, streamed page by page.
+pub fn merge_iter<P: Payload + Send + 'static>(
+    _store: &Store,
+    _runs: Vec<Run>,
+) -> futures::stream::BoxStream<'static, Result<(Key, P)>> {
+    todo!("S-data")
+}
+
 #[cfg(test)]
 #[path = "tests/keymap.rs"]
 mod tests;

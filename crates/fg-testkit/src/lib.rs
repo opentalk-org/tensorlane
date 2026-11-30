@@ -17,6 +17,7 @@ pub enum Op {
     Put,
     List,
     Delete,
+    Head,
 }
 /// Fail transiently (a 503 callers retry), fail for good, wait until `clear`, or delay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,14 +124,14 @@ impl ObjectStore for FaultStore {
         self.call(Op::Put, path, put, |_| 0..len).await
     }
     async fn put_multipart_opts(&self, path: &Path, opts: PutMultipartOptions) -> Result<Upload> {
-        let upload = self.inner.put_multipart_opts(path, opts);
-        self.call(Op::Put, path, upload, |_| 0..0).await
+        let upload = self.call(Op::Put, path, self.inner.put_multipart_opts(path, opts), |_| 0..0).await?;
+        Ok(Box::new(Parts(upload, self.clone(), path.clone())))
     }
     async fn get_opts(&self, path: &Path, options: GetOptions) -> Result<GetResult> {
         let head = options.head;
         let get = self.inner.get_opts(path, options);
         let range = move |r: &GetResult| if head { 0..0 } else { r.range.clone() };
-        self.call(Op::Get, path, get, range).await
+        self.call([Op::Get, Op::Head][usize::from(head)], path, get, range).await
     }
     fn delete_stream(&self, paths: Paths) -> Paths {
         let this = self.clone();
@@ -151,6 +152,62 @@ impl ObjectStore for FaultStore {
     }
 }
 
+/// Logs each part and the completion of a multipart upload as a PUT.
+#[derive(Debug)]
+struct Parts(Upload, FaultStore, Path);
+#[async_trait]
+impl MultipartUpload for Parts {
+    fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
+        self.1.record(Op::Put, &self.2, 0..data.content_length() as u64);
+        self.0.put_part(data)
+    }
+    async fn complete(&mut self) -> Result<PutResult> {
+        self.1.record(Op::Put, &self.2, 0..0);
+        self.0.complete().await
+    }
+    async fn abort(&mut self) -> Result<()> {
+        self.0.abort().await
+    }
+}
+/// Requests by kind, and the `target` column of a docs/requests.md row (`G2 P3 tx1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub get: u32,
+    pub put: u32,
+    pub list: u32,
+    pub delete: u32,
+    pub head: u32,
+    pub tx: u32,
+}
+impl Counts {
+    pub fn of(log: &[Request]) -> Counts {
+        let mut c = Counts::default();
+        for r in log {
+            *[&mut c.get, &mut c.put, &mut c.list, &mut c.delete, &mut c.head][r.op as usize] += 1;
+        }
+        c
+    }
+    /// The target counts of row `id` of docs/requests.md.
+    pub fn target(id: &str) -> Counts {
+        let doc = include_str!("../../../docs/requests.md");
+        let row = doc.lines().find(|l| l.starts_with(&format!("| `{id}` |"))).expect("a requests.md row");
+        let mut c = Counts::default();
+        for w in row.split('|').nth(4).unwrap().split_whitespace() {
+            let (k, n) = w.split_at(w.find(|c: char| c.is_ascii_digit()).unwrap_or(w.len()));
+            let slot = match k {
+                "G" => &mut c.get,
+                "P" => &mut c.put,
+                "L" => &mut c.list,
+                "D" => &mut c.delete,
+                "H" => &mut c.head,
+                "tx" => &mut c.tx,
+                _ => continue,
+            };
+            *slot = n.parse().unwrap_or(0);
+        }
+        c
+    }
+}
 /// A local store root (`file://` `url`) in a temp `dir` that also holds the catalog.
 pub struct TempStore {
     pub dir: tempfile::TempDir,

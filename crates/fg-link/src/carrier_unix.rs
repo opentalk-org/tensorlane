@@ -37,7 +37,9 @@ impl Mode {
         match carrier {
             Carrier::Unix => Ok(Mode::Inline),
             Carrier::Memfd => Ok(Mode::Arena),
-            Carrier::Mem(_) => Err(Error::Invalid("a socket needs a socket carrier".into())),
+            Carrier::Mem(_) | Carrier::Tcp(_) => {
+                Err(Error::Invalid("a socket needs a socket carrier".into()))
+            }
         }
     }
 }

@@ -10,9 +10,13 @@
 //!
 //! TCP+TLS (MVP 2) is one more socket carrier under the same streams.
 
+mod carrier_tcp;
 mod carrier_unix;
+mod relay;
 mod stream;
 
+pub use carrier_tcp::{Peer, Tls};
+pub use relay::relay;
 pub use stream::Stream;
 
 use arrow_buffer::{Buffer, MutableBuffer};
@@ -47,6 +51,8 @@ pub enum Carrier {
     Unix,
     /// A unix socket with bodies in memfd arenas.
     Memfd,
+    /// TCP with TLS, striped over several connections.
+    Tcp(Tls),
 }
 
 /// Two connected ends.

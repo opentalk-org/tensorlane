@@ -21,6 +21,7 @@ fn config_from_env() {
         let got = match Config::from_env(mode, var) {
             Ok(c) if f[1] == "FG_RETENTION" => c.retention.as_secs(),
             Ok(c) if f[1] == "FG_DISK_CACHE" => c.disk_cache,
+            Ok(c) if f[1] == "FG_LEASE_DEADLINE" => c.lease_deadline.as_secs(),
             Ok(c) => c.commit_interval.as_millis() as u64,
             Err(e) if e.to_string().contains(f[1]) => u64::MAX,
             Err(e) => panic!("{e}"),

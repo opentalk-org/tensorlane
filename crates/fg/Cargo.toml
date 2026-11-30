@@ -15,6 +15,11 @@ fg-link.workspace = true
 fg-store.workspace = true
 fg-coordinator.workspace = true
 fg-node.workspace = true
+fg-embed.workspace = true
+base64.workspace = true
+clap.workspace = true
+rcgen.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

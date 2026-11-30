@@ -15,7 +15,7 @@ fn tables(schema: &'static str) -> Vec<Vec<&'static str>> {
 fn schema_files_declare_the_same_tables() {
     let sqlite = tables(SQLITE_SCHEMA);
     assert_eq!(sqlite, tables(POSTGRES_SCHEMA));
-    assert_eq!(sqlite.len(), 8);
+    assert_eq!(sqlite.len(), 25, "24 tables and the links index");
 }
 
 /// Every record decodes from its SQLite table; ids and keys bind and read back in text forms.
@@ -37,14 +37,16 @@ async fn catalog_rows_round_trip() {
         client_host: None,
         pinned: true,
     };
-    let insert = "INSERT INTO jobs VALUES (?, ?, ?, ?, NULL, ?, NULL, NULL, ?, NULL, ?)";
+    let insert = "INSERT INTO jobs (id, name, status, submitted, finished, bundle, pinned) VALUES (?, ?, ?, ?, ?, ?, ?)";
     let q = query(insert).bind(job.id).bind(&job.name);
     let q = q.bind(job.status).bind(t).bind(job.finished);
     let q = q.bind(job.bundle).bind(job.pinned);
     q.execute(&mut db).await.unwrap();
-    let rows = "INSERT INTO tables VALUES (1, 't', 'editable', 5); INSERT INTO heads VALUES (1, 4);
-        INSERT INTO versions VALUES (1, 4, NULL, 5, 2);
-        INSERT INTO recipes VALUES (1, 'y', '02020202020202020202020202020202', 'job-3', 5, '[\"x\"]');";
+    let rows = "INSERT INTO tables (id, name, kind, defined) VALUES (1, 't', 'editable', 5);
+        INSERT INTO heads (table_id, version) VALUES (1, 4);
+        INSERT INTO versions (table_id, version, committed, rows) VALUES (1, 4, 5, 2);
+        INSERT INTO recipes (table_id, column_name, op_key, job, defined, args)
+        VALUES (1, 'y', '02020202020202020202020202020202', 'job-3', 5, '[\"x\"]');";
     raw_sql(rows).execute(&mut db).await.unwrap();
     macro_rules! read {
         ($r:ty, $table:literal) => {{
@@ -66,7 +68,7 @@ async fn catalog_rows_round_trip() {
     let bad = "UPDATE jobs SET status = 'done'; UPDATE heads SET version = -1";
     raw_sql(bad).execute(&mut db).await.unwrap();
     assert_eq!((read!(Job, "jobs"), read!(Head, "heads")), (None, None));
-    let file = "INSERT INTO files VALUES (?, 9, 9, NULL, NULL, NULL, 4, 2, 0, 0)";
+    let file = "INSERT INTO files (table_id, id, fragment, version, rows, tail_start, tail_end) VALUES (?, 9, 9, 4, 2, 0, 0)";
     query(file).bind(1).execute(&mut db).await.unwrap();
     assert!(query(file).bind(2).execute(&mut db).await.is_err(), "file ids are global");
 }

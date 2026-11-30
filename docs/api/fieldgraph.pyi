@@ -17,7 +17,7 @@ See docs/contract/README.md for behavior, examples, and limitations. Signatures
 below describe the public surface; public API changes require owner approval."""
 
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 import pandas
 import pyarrow
@@ -51,6 +51,8 @@ def op(
     timeout: float | None = None,  # seconds per row/batch/call attempt
     resume: str
     | None = None,  # generator: annotated parameter replaced by its last yielded value of that type
+    profile: Literal["io", "cpu", "gpu"]
+    | None = None,  # placement hint for implicit workers; never enters the op key
 ) -> Op:
     """Wrap a callable without running it; use fg.op(fn, options...) or bare @fg.op.
 

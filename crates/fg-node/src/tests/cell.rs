@@ -7,7 +7,7 @@ use fg_model::ids::{RowAddr, TableId};
 
 /// Rows `(fragment, offset, x)` with `_id` `r<x>`, and the stage `y = double(x)` under `Key([7; 16])`.
 pub(crate) fn rows(rows: &[(u64, u32, i64)]) -> (Stage, RecordBatch) {
-    let op = OpSpec { name: "f".into(), op_key: Key([7; 16]), lang: "t".into(), entry: "f".into() };
+    let op = OpSpec::new("f", Key([7; 16]), "t", "f");
     let addr = rows.iter().map(|r| u64::from(RowAddr::new(FileId(r.0), r.1)));
     let addr: ArrayRef = Arc::new(UInt64Array::from_iter_values(addr));
     let id: ArrayRef = Arc::new(StringArray::from_iter_values(rows.iter().map(|r| format!("r{}", r.2))));

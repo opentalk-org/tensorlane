@@ -103,7 +103,7 @@ impl Catalog {
 
     /// Makes `op_key` the current recipe of `column`, reading the columns `args`.
     pub async fn set_recipe(&self, t: TableId, column: &str, op_key: Key, args: &Args) -> Result<()> {
-        let sql = "INSERT OR REPLACE INTO recipes VALUES (?, ?, ?, NULL,
+        let sql = "INSERT OR REPLACE INTO recipes (table_id, column_name, op_key, job, defined, args) VALUES (?, ?, ?, NULL,
             max(?, coalesce((SELECT max(defined) + 1 FROM recipes), 0)), ?)";
         let q = query(sql).bind(t).bind(column).bind(op_key).bind(now()).bind(args);
         q.execute(&self.pool).await.ctx("catalog").map(drop)
@@ -141,7 +141,7 @@ impl Catalog {
     }
 
     pub async fn put_job(&self, j: &Job) -> Result<()> {
-        let sql = "INSERT OR REPLACE INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        let sql = "INSERT OR REPLACE INTO jobs (id, name, status, submitted, started, finished, git_commit, git_dirty_hash, bundle, client_host, pinned) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         let q = query(sql).bind(j.id).bind(&j.name).bind(j.status).bind(j.submitted).bind(j.started);
         let q = q.bind(j.finished).bind(&j.git_commit).bind(&j.git_dirty_hash).bind(j.bundle);
         let q = q.bind(&j.client_host).bind(j.pinned);
@@ -160,7 +160,7 @@ impl Catalog {
         for a in round {
             let moved = match a.from {
                 None => query(
-                    "INSERT INTO heads SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM heads WHERE table_id = ?)",
+                    "INSERT INTO heads (table_id, version) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM heads WHERE table_id = ?)",
                 )
                 .bind(a.table)
                 .bind(i(a.to))
@@ -174,11 +174,12 @@ impl Catalog {
                 let (t, from) = (a.table.0, a.from);
                 return Err(Error::Failed(format!("table {t}: head is not {from:?}")));
             }
-            let version = "INSERT INTO versions VALUES (?, ?, ?, ?, ?)";
+            let version =
+                "INSERT INTO versions (table_id, version, job, committed, rows) VALUES (?, ?, ?, ?, ?)";
             let q = query(version).bind(a.table).bind(i(a.to)).bind(a.job).bind(committed).bind(i(a.rows));
             q.execute(&mut *tx).await.ctx("catalog")?;
             for f in &a.files {
-                let q = query("INSERT INTO files VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+                let q = query("INSERT INTO files (table_id, id, fragment, column_name, op_key, value_type, version, rows, tail_start, tail_end) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
                     .bind(f.table_id)
                     .bind(f.id);
                 let q = q.bind(f.fragment).bind(&f.column_name).bind(f.op_key).bind(&f.value_type);
@@ -186,7 +187,7 @@ impl Catalog {
                 q.execute(&mut *tx).await.ctx("catalog")?;
             }
             for c in &a.coverage {
-                let q = query("INSERT OR REPLACE INTO coverage VALUES (?, ?, ?, ?, ?, ?)").bind(c.table_id);
+                let q = query("INSERT OR REPLACE INTO coverage (table_id, fragment, column_name, op_key, files_read, sample) VALUES (?, ?, ?, ?, ?, ?)").bind(c.table_id);
                 let q = q.bind(c.fragment).bind(&c.column_name).bind(c.op_key).bind(&c.files_read);
                 q.bind(&c.sample).execute(&mut *tx).await.ctx("catalog")?;
             }
@@ -222,6 +223,52 @@ impl Catalog {
 pub fn file_list(files: &[FileId]) -> String {
     let names = files.iter().map(|f| format!("f{}", f.0));
     names.collect::<Vec<_>>().join(",")
+}
+
+/// One round's catalog record: table advances and the stateful-call, value, pack and run rows
+/// it commits, and the files it retires. `Catalog::commit` takes it once S-cat switches.
+pub struct RoundRecord {
+    pub round: u64,
+    pub advances: Vec<Advance>,
+    pub chains: Vec<fg_model::fleet::Chain>,
+    pub links: Vec<fg_model::fleet::LinkRow>,
+    pub values: Vec<fg_model::fleet::ValueRow>,
+    pub packs: Vec<fg_model::fleet::Pack>,
+    pub swaps: Vec<fg_model::fleet::Run>,
+    pub retired: Vec<(TableId, FileId)>,
+}
+
+impl Catalog {
+    /// `sqlite://…` or `postgres://…`.
+    pub async fn connect(_url: &str) -> Result<Catalog> {
+        todo!("S-cat")
+    }
+    /// F3: the chains of `keys`, in one query.
+    pub async fn chains(&self, _keys: &[Key]) -> Result<Vec<fg_model::fleet::Chain>> {
+        todo!("S-cat")
+    }
+    /// F4: the link of chain `call` that read `pos` of `producer`.
+    pub async fn link_at(
+        &self,
+        _call: Key,
+        _producer: u32,
+        _pos: &fg_model::ids::Pos,
+    ) -> Result<Option<fg_model::fleet::LinkRow>> {
+        todo!("S-cat")
+    }
+    pub async fn keeps(&self, _op: Key) -> Result<Vec<Key>> {
+        todo!("S-cat")
+    }
+    /// Allocates or gets the rank of writer `writer` of `t`.
+    pub async fn rank(&self, _t: TableId, _writer: &str) -> Result<i64> {
+        todo!("S-cat")
+    }
+    pub async fn rows<R: fg_model::record::Record>(&self, _q: fg_model::record::Query) -> Result<Vec<R>> {
+        todo!("S-cat")
+    }
+    pub async fn put<R: fg_model::record::Record>(&self, _rows: &[R]) -> Result<()> {
+        todo!("S-cat")
+    }
 }
 
 #[cfg(test)]

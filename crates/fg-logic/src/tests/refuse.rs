@@ -5,7 +5,7 @@ use crate::ir::OpSpec;
 type Change = fn(&mut GraphSpec, &mut Facts);
 
 fn op(name: &str, k: u8) -> OpSpec {
-    OpSpec { name: name.into(), op_key: Key([k; 16]), lang: "python".into(), entry: name.into() }
+    OpSpec::new(name, Key([k; 16]), "python", name)
 }
 
 fn t(c: &str) -> (String, String) {
@@ -47,7 +47,8 @@ fn core_refusal_rules() {
         (
             |g, _| {
                 g.targets.insert(Target::Table("t".into())); // t is live, m's writer from t is not listed
-                g.nodes.insert(Name::Writer { table: "m".into(), source: "t".into() }, Node::Writer);
+                let writer = Name::Writer { table: "m".into(), source: "t".into() };
+                g.nodes.insert(writer, Node::Writer { column: None });
                 g.value("v", &op("total", 4), &["t", "m"]);
             },
             "v reads live table t directly and through m, which is not listed",

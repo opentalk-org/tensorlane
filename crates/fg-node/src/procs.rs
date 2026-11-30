@@ -284,7 +284,7 @@ impl Caller {
         let (replies, sending, reading) = (stream.clone(), up.clone(), up.clone());
         tokio::spawn(async move {
             while let Some((call, reply)) = queued.recv().await {
-                match stream.send(Msg::Call(call)).await {
+                match stream.send(Msg::Call(Box::new(call))).await {
                     Ok(()) => sent.send(reply).await.expect("the reply reader outlives the sender"),
                     Err(e) => {
                         sending.store(false, Relaxed);

@@ -6,7 +6,7 @@ use fg_model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct OpSpec {
     pub name: String,
     pub op_key: Key,
@@ -14,6 +14,42 @@ pub struct OpSpec {
     pub lang: String,
     /// The symbol in the bundle.
     pub entry: String,
+    pub exec: Exec,
+}
+
+impl OpSpec {
+    /// An op with default `Exec`.
+    pub fn new(name: &str, op_key: Key, lang: &str, entry: &str) -> OpSpec {
+        let (name, lang, entry, exec) = (name.into(), lang.into(), entry.into(), Exec::default());
+        OpSpec { name, op_key, lang, entry, exec }
+    }
+}
+
+/// How an op runs; never keyed.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Exec {
+    pub retries: u32,
+    pub timeout_ms: Option<u64>,
+    pub concurrency: u32,
+    pub batch: Option<BatchSpec>,
+    /// A `profile=` budget profile name.
+    pub profile: Option<String>,
+}
+
+/// `fg.op`'s defaults: 3 attempts, one call in flight.
+impl Default for Exec {
+    fn default() -> Exec {
+        Exec { retries: 3, timeout_ms: None, concurrency: 1, batch: None, profile: None }
+    }
+}
+
+/// `cost` names the unstored column a callable `cost=` was rewritten to (K12).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct BatchSpec {
+    pub max_items: u32,
+    pub max_cost: Option<f64>,
+    pub cost: Option<String>,
+    pub max_wait_ms: u32,
 }
 
 /// A node's output.
@@ -30,6 +66,9 @@ pub enum Name {
     },
     View(String),
     Value(String),
+    /// The output table of a row-producing op.
+    Rows(String),
+    Actor(String),
 }
 
 /// A bound parameter of a call.
@@ -43,18 +82,32 @@ pub enum Param {
     List(Vec<Param>),
     /// A dict holding columns.
     Map(BTreeMap<String, Param>),
-    /// Anything else, by its digest.
-    Constant(Key),
+    /// Anything else: its digest, and the codec's IPC encoding of a one-row column in hex (K11),
+    /// which never enters a key.
+    Constant { hash: Key, value: String },
+    /// A whole table (or one column of it) the call iterates.
+    Stream { table: String, column: Option<String>, fields: Vec<String> },
+    /// `Table.result()`.
+    Result { table: String, fields: Vec<String> },
+    /// `fg.secret(name)`.
+    Secret(String),
 }
 
 impl Param {
+    fn stream_table(&self) -> Option<&str> {
+        match self {
+            Param::Stream { table, .. } | Param::Result { table, .. } => Some(table),
+            _ => None,
+        }
+    }
+
     /// The columns and values read, in order: the order of a call's argument hashes.
     fn leaves<'a>(&'a self, out: &mut Vec<&'a Param>) {
         match self {
             Param::Column { .. } | Param::Value { .. } => out.push(self),
             Param::List(ps) => ps.iter().for_each(|p| p.leaves(out)),
             Param::Map(ps) => ps.values().for_each(|p| p.leaves(out)),
-            Param::Constant(_) => {}
+            Param::Constant { .. } | Param::Stream { .. } | Param::Result { .. } | Param::Secret(_) => {}
         }
     }
 }
@@ -66,25 +119,28 @@ pub enum Store {
     Unstored,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub enum Node {
     /// A per-row op over its table's columns and values: its parameters by name and its call-site
     /// constants digest, which `cell_key` takes.
-    Column {
+    Column { op: OpSpec, params: BTreeMap<String, Param>, constants: Key, store: Store },
+    /// A writer of its table; `column` for a column writer.
+    Writer { column: Option<String> },
+    /// `params`: canonical JSON.
+    View { sql: String, params: String },
+    /// One call over whole tables (its `Stream` params).
+    Value { op: OpSpec, params: BTreeMap<String, Param>, constants: Key },
+    /// A row-producing op: `over` drives its row params, `id_field` is `key=`, `by` buckets.
+    Rows {
         op: OpSpec,
         params: BTreeMap<String, Param>,
         constants: Key,
-        store: Store,
+        over: Option<String>,
+        id_field: String,
+        by: Option<String>,
     },
-    Writer,
-    View {
-        sql: String,
-    },
-    /// One call over whole tables.
-    Value {
-        op: OpSpec,
-        reads: Vec<String>,
-    },
+    /// An actor; `params` are its init arguments.
+    Actor { op: OpSpec, params: BTreeMap<String, Param>, constants: Key },
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
@@ -98,29 +154,30 @@ pub enum Target {
     Value(String),
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct GraphSpec {
     #[serde(with = "pairs")]
     pub nodes: BTreeMap<Name, Node>,
     pub targets: BTreeSet<Target>,
 }
 
-/// What one lease runs: the job's graph and the names of its nodes. `wire::Lease` carries it as
-/// canonical bytes.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct LeaseSpec {
+/// What one lease runs and reads: the job's graph and node names. `wire::Work::Graph` carries
+/// it as canonical bytes.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct LeaseIr {
     pub graph: GraphSpec,
-    pub names: Vec<Name>,
+    pub run: Vec<Name>,
+    pub read: Vec<Name>,
 }
 
-impl LeaseSpec {
+impl LeaseIr {
     pub fn encode(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("the IR serializes")
     }
     /// Refuses bytes that are not the canonical encoding.
-    pub fn decode(bytes: &[u8]) -> Result<LeaseSpec> {
+    pub fn decode(bytes: &[u8]) -> Result<LeaseIr> {
         let bad = |why: &dyn std::fmt::Display| Error::Invalid(format!("lease IR: {why}"));
-        let l: LeaseSpec = serde_json::from_slice(bytes).map_err(|e| bad(&e))?;
+        let l: LeaseIr = serde_json::from_slice(bytes).map_err(|e| bad(&e))?;
         match l.encode() == bytes {
             true => Ok(l),
             false => Err(bad(&"not canonical")),
@@ -136,13 +193,26 @@ pub struct Selection {
 }
 
 impl Node {
-    /// The columns and values a column op reads, parameters in name order.
+    /// The columns and values an op reads, parameters in name order.
     pub fn leaves(&self) -> Vec<&Param> {
         let mut out = vec![];
-        if let Node::Column { params, .. } = self {
-            params.values().for_each(|p| p.leaves(&mut out));
-        }
+        self.params().values().for_each(|p| p.leaves(&mut out));
         out
+    }
+
+    /// The whole tables an op streams over, parameters in name order.
+    pub fn streams(&self) -> Vec<&str> {
+        self.params().values().filter_map(Param::stream_table).collect()
+    }
+
+    /// An op node's parameters; none for writers and views.
+    pub fn params(&self) -> &BTreeMap<String, Param> {
+        static NONE: BTreeMap<String, Param> = BTreeMap::new();
+        match self {
+            Node::Column { params, .. } | Node::Value { params, .. } => params,
+            Node::Rows { params, .. } | Node::Actor { params, .. } => params,
+            Node::Writer { .. } | Node::View { .. } => &NONE,
+        }
     }
 
     /// The columns a column op reads, each once, in leaf order.
@@ -164,7 +234,8 @@ impl Name {
     pub fn table(&self) -> Option<&str> {
         match self {
             Name::Column { table, .. } | Name::Writer { table, .. } | Name::View(table) => Some(table),
-            Name::Value(_) => None,
+            Name::Rows(table) => Some(table),
+            Name::Value(_) | Name::Actor(_) => None,
         }
     }
 }
@@ -182,18 +253,23 @@ impl GraphSpec {
     }
     /// Lists a stored view.
     pub fn view(&mut self, name: &str, sql: &str) {
-        let node = Node::View { sql: sql.into() };
+        let node = Node::View { sql: sql.into(), params: "null".into() };
         self.list(Name::View(name.into()), node, Target::Table(name.into()));
     }
     /// Lists a writer of `table` copying `source`.
     pub fn write(&mut self, table: &str, source: &str) {
         let name = Name::Writer { table: table.into(), source: source.into() };
-        self.list(name, Node::Writer, Target::Table(table.into()));
+        self.list(name, Node::Writer { column: None }, Target::Table(table.into()));
     }
-    /// Lists a value `name = op(reads)` over whole tables.
+    /// Lists a value `name = op(reads)` over whole tables, each a stream parameter of its name.
     pub fn value(&mut self, name: &str, op: &OpSpec, reads: &[&str]) {
-        let reads = reads.iter().map(|t| t.to_string()).collect();
-        let node = Node::Value { op: op.clone(), reads };
+        let stream =
+            |t: &&str| (t.to_string(), Param::Stream { table: t.to_string(), column: None, fields: vec![] });
+        let node = Node::Value {
+            op: op.clone(),
+            params: reads.iter().map(stream).collect(),
+            constants: Key::default(),
+        };
         self.list(Name::Value(name.into()), node, Target::Value(name.into()));
     }
     fn list(&mut self, name: Name, node: Node, target: Target) {
@@ -241,7 +317,7 @@ impl GraphSpec {
                 return deps;
             }
             (Name::Writer { source, .. }, _) => vec![source],
-            (_, Some(Node::Value { reads, .. })) => reads.iter().map(String::as_str).collect(),
+            (_, Some(node)) => node.streams(),
             _ => vec![],
         };
         tables.into_iter().flat_map(|t| self.rows_of(t)).cloned().collect()

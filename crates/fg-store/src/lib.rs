@@ -4,14 +4,25 @@
 #[cfg(debug_assertions)]
 extern crate fg_deps_dylib;
 
+pub mod auth;
+pub mod blobs;
 pub mod catalog;
 pub mod cellrun_io;
+pub mod classify;
 mod commit;
+pub mod compact;
 mod functions;
+pub mod gc;
+pub mod index;
+pub mod keep;
 pub mod keymap;
+pub mod lease;
 pub mod objstore;
 mod overlay;
 pub mod schema;
+pub mod seal;
+pub mod serve;
+pub mod snapshot;
 pub mod sql;
 pub mod system;
 pub mod tables;

@@ -11,7 +11,7 @@ pub const SQLITE_SCHEMA: &str = include_str!("sql/sqlite.sql");
 pub const POSTGRES_SCHEMA: &str = include_str!("sql/postgres.sql");
 
 /// Microseconds since the epoch, UTC.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Type)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Type, Serialize, Deserialize)]
 #[sqlx(transparent)]
 pub struct Time(pub i64);
 
@@ -81,7 +81,7 @@ stored_as! {
 }
 
 /// The argument columns a recipe reads, stored as a JSON list.
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct Args(pub Vec<String>);
 
 #[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
@@ -111,7 +111,7 @@ pub struct Version {
     pub rows: u64,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Recipe {
     pub table_id: TableId,
     pub column_name: String,
@@ -138,7 +138,7 @@ pub struct Job {
 
 /// A committed file: a fragment (`fragment == id`) or a cell run of `column_name` under `op_key`
 /// on `fragment`, with the byte range of its key-map run.
-#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, sqlx::FromRow)]
 pub struct File {
     pub table_id: TableId,
     pub id: FileId,
@@ -159,7 +159,7 @@ pub struct File {
 
 /// Every row of `fragment` has a cell of `column_name` under `op_key`, computed from `files_read`
 /// (file names, comma-separated); `sample` names the provenance of a sampled run.
-#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Coverage {
     pub table_id: TableId,
     pub fragment: FileId,
@@ -167,6 +167,66 @@ pub struct Coverage {
     pub op_key: Key,
     pub files_read: String,
     pub sample: Option<String>,
+}
+
+/// What a stateful call is (catalog `chains.kind`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "text", rename_all = "lowercase")]
+pub enum ChainKind {
+    Source,
+    Stream,
+    Bucket,
+    Group,
+    Loop,
+    Actor,
+    View,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "text", rename_all = "lowercase")]
+pub enum ChainStatus {
+    Open,
+    Returned,
+    Failed,
+}
+
+/// A catalog row type that `Catalog::rows` and `Catalog::put` read and upsert generically.
+pub trait Record: Send + Unpin + 'static {
+    const TABLE: &'static str;
+    /// The primary key columns.
+    const KEY: &'static [&'static str];
+}
+
+/// A generic read: `SELECT * FROM <table> WHERE <filter> ORDER BY <order> LIMIT <limit>`, the
+/// filter's `?` bound in order to `binds` (JSON scalars).
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Query {
+    pub filter: Option<String>,
+    pub binds: Vec<serde_json::Value>,
+    pub order: Option<String>,
+    pub limit: Option<u64>,
+}
+
+macro_rules! records {
+    ($($t:ty: $table:literal [$($k:literal),+];)+) => {$(
+        impl Record for $t {
+            const TABLE: &'static str = $table;
+            const KEY: &'static [&'static str] = &[$($k),+];
+        }
+    )+};
+}
+pub(crate) use records;
+
+records! {
+    Table: "tables" ["id"];
+    Head: "heads" ["table_id"];
+    Version: "versions" ["table_id", "version"];
+    Recipe: "recipes" ["table_id", "column_name", "op_key"];
+    Job: "jobs" ["id"];
+    File: "files" ["id"];
+    Coverage: "coverage" ["table_id", "fragment", "column_name"];
 }
 
 #[cfg(test)]

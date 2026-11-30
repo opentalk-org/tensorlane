@@ -4,8 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-# Every third-party crate of `[workspace.dependencies]` but pyo3, whose Python symbols only the
-# extension resolves. Checked by tools/budget.py.
+# Every third-party crate of `[workspace.dependencies]` but pyo3 and arrow-pyarrow, whose Python
+# symbols only the extension resolves. Checked by tools/budget.py.
 [dependencies]
 arrow-array.workspace = true
 arrow-buffer.workspace = true
@@ -14,24 +14,38 @@ arrow-json.workspace = true
 arrow-row.workspace = true
 arrow-schema.workspace = true
 async-trait.workspace = true
+base64.workspace = true
 blake3.workspace = true
 bytes.workspace = true
+chacha20poly1305.workspace = true
+clap.workspace = true
+fuser = { workspace = true, optional = true }
 futures.workspace = true
-libc.workspace = true
 lance.workspace = true
 lance-core.workspace = true
 lance-encoding.workspace = true
 lance-file.workspace = true
 lance-io.workspace = true
 lance-table.workspace = true
+libc.workspace = true
 object_store.workspace = true
+rcgen.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+socket2.workspace = true
 sqlx.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 url.workspace = true
+zstd.workspace = true
+
+[features]
+fuse = ["dep:fuser"]
 
 [lints]
 workspace = true

@@ -82,6 +82,11 @@ pub struct Store {
 }
 
 impl Store {
+    /// An object's size, or `None` when it does not exist.
+    pub async fn head(&self, _path: &Path) -> Result<Option<u64>> {
+        todo!("S-data")
+    }
+
     /// `inner` is rooted at `url`, the store's location.
     pub fn new(inner: Arc<dyn ObjectStore>, url: &str) -> Result<Store> {
         let url = Url::parse(url).map_err(|e| Error::Invalid(format!("store url {url:?}: {e}")))?;

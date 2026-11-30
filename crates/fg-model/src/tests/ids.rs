@@ -12,6 +12,7 @@ fn id_formats_round_trip() {
     check(GenId(4), "g4");
     check(FileName::Fragment(FileId(16)), "f16");
     check(FileName::Cells(FileId(17)), "c17");
+    check(FileName::Pack(FileId(18)), "p18");
     for s in "job- job-07 job-+7 job--1 call-x g f x16 f1. c-1".split(' ') {
         let (job, call) = (s.parse::<JobId>().is_ok(), s.parse::<CallId>().is_ok());
         let (generation, file) = (s.parse::<GenId>().is_ok(), s.parse::<FileName>().is_ok());

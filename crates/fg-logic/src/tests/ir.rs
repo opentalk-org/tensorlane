@@ -1,7 +1,7 @@
 use super::*;
 
 fn op(name: &str) -> OpSpec {
-    OpSpec { name: name.into(), op_key: Key([name.len() as u8; 16]), lang: "py".into(), entry: name.into() }
+    OpSpec::new(name, Key([name.len() as u8; 16]), "py", name)
 }
 
 /// `t.c` is a column, `m<t` a writer, `=v` a value, any other word a view.
@@ -90,7 +90,7 @@ fn ir_is_canonical() {
     let Some(Node::Column { constants: c, .. }) = other.nodes.get_mut(&name("t.y")) else { panic!() };
     (c.0[0] ^= 1, assert!(params.len() == 5 && constants != c));
     assert_ne!(other.encode(), g.encode(), "calls that differ only in a constant differ");
-    assert_eq!(g.deps(&name("t.u")), [name("t._fff071e8a7bb5123b754040b77ab8d46")]);
-    let lease = LeaseSpec { graph: g, names: vec![name("t.y")] };
-    assert_eq!(LeaseSpec::decode(&lease.encode()).unwrap(), lease);
+    assert_eq!(g.deps(&name("t.u")), [name("t._7b7d9a14c8932bc35f9642b88022cabb")]);
+    let lease = LeaseIr { graph: g, run: vec![name("t.y")], read: vec![name("t.u")] };
+    assert_eq!(LeaseIr::decode(&lease.encode()).unwrap(), lease);
 }

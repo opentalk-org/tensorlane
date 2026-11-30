@@ -44,7 +44,7 @@ One helper per level. Nothing else defines fixtures.
 | Helper | Level | Lines | Provides |
 | --- | --- | ---: | --- |
 | `tests/conftest.py` | Python integration | 240 | `p` fixture over `embed`/`cluster` modes; `@requires_gpu`; `Cluster` (start/kill/`SIGSTOP`/restart server and nodes, tokens, Postgres when `FG_TEST_PG`); local S3 server (moto) with byte counters and request counters by method; the requests.md parser; `wait_until`; `run_script` (a fresh interpreter in another directory); `fake_cgroup` tree |
-| `crates/fg-testkit` (dev-dependency, depends on `fg-model` only) | Rust unit and integration | 230 | `FaultStore` (an `object_store` wrapper that counts bytes and requests by kind — GET, HEAD, PUT including multipart parts, LIST, DELETE — and can fail, block or delay by path prefix); `FakeClock`; `eventually(deadline, cond)`; temporary store roots; `cases!` table macro |
+| `crates/fg-testkit` (dev-dependency, depends on `fg-model` only) | Rust unit and integration | 260 | `FaultStore` (an `object_store` wrapper that counts bytes and requests by kind — GET, HEAD, PUT including multipart parts, LIST, DELETE — and can fail, block or delay by path prefix); `FakeClock`; `eventually(deadline, cond)`; temporary store roots; `cases!` table macro |
 | `python/tests/conftest.py` | Python unit | 50 | a fake lockfile and a tmp package tree for the code walker; golden key vectors shared with `fg-logic` |
 | `benches/speed/_kit.py` | Speed | 135 | 150 ms latency proxy (netem when `CAP_NET_ADMIN`, otherwise a userspace TCP proxy); floor measurement (raw TCP, raw PUT, memcpy, plain-script baseline); RTT counting from elapsed time ÷ 150 ms; result record with assumptions |
 
@@ -199,10 +199,10 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `schema_files_declare_the_same_tables` — the SQLite and Postgres schema files declare the same tables, columns and keys.
 - `catalog_rows_round_trip` — every catalog record reads back from its SQLite table through its `sqlx` derive, with ids and keys bound in their text forms; an unknown state or a negative version fails; two tables cannot hold the same file id. (System-table columns are checked once, by `system_tables_expose_frozen_columns`.)
 
-`crates/fg-model/src/tests/wire.rs` — **40 lines**
+`crates/fg-model/src/tests/wire.rs` — **42 lines**
 - `frames_and_messages_round_trip` — every FGP frame, Link message (worker calls with language tag and seed, `DeviceRef` and release), `Rpc` variant and reply, and `Rows`, `Void` and `Mark` round-trip.
 
-`crates/fg-model/src/tests/config.rs` — **30 lines**
+`crates/fg-model/src/tests/config.rs` — **31 lines**
 - `backoff_schedule` — starts at 100 ms, caps, stops at the deadline, and accounts elapsed attempt time.
 - `config_from_env` — `FG_COMMIT_INTERVAL_MS` (10 s, 200 ms in test mode), `FG_RETENTION` (seconds or s/m/h/d, 0 allowed) and `FG_DISK_CACHE` parse; bad values fail and name the variable.
 
@@ -210,12 +210,12 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `selection_expands_unstored_and_stops_at_stored` — table: column, table and value targets; unstored prerequisites are included; unlisted stored producers are read, not run.
 - `ir_is_canonical` — one graph built in two orders gives the same IR bytes; call sites carry their bound parameters and constants digest, and equal the golden `ir.json` that `python/tests` also checks; a lease IR decodes back to itself.
 
-`crates/fg-logic/src/tests/keys.rs` — **71 lines**
+`crates/fg-logic/src/tests/keys.rs` — **100 lines**
 - `keys_match_golden_vectors_shared_with_python` — `op_key` over the walked code and lock, and `cell_key` over call-site constants and argument hashes, equal the vectors `python/tests` also checks.
 - `seed_derivation_matches_golden_vectors` — `seed(key)` is the first 8 bytes of `BLAKE3("fg-seed" ‖ key)`; a row call uses its cell key, a chain its call key and then each closed link's key, and every `count=N` rank the group's seed.
 - `value_keys_ignore_encoding_layout_and_chunking` — each golden argument column, as IPC streams in several encodings (string, large and view types, dictionaries, list layouts) and chunkings, and sliced past its first row, keys to the vector `python/tests` also checks; nested lists, structs and maps are keyed, map entries in any order.
 
-`crates/fg-logic/src/tests/refuse.rs` — **91 lines**
+`crates/fg-logic/src/tests/refuse.rs` — **92 lines**
 - `core_refusal_rules` — table: changed upstream code, a producer with no recorded code, a missing computed input, an unread listed editable table, two ops with one name, a diamond through an unlisted step, a column waiting on a value from its own table.
 - `plan_error_texts_are_golden` — every `PlanError` text equals `testdata/plan_errors.txt`; later MVPs add lines only.
 

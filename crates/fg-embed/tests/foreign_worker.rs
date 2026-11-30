@@ -53,12 +53,7 @@ async fn a_non_python_worker_serves_calls() {
     let rows = RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap();
     p.define("t", rows).await.unwrap();
     let mut g = GraphSpec::default();
-    let op = OpSpec {
-        name: "double".into(),
-        op_key: Key([7; 16]),
-        lang: "rust-test".into(),
-        entry: "double".into(),
-    };
+    let op = OpSpec::new("double", Key([7; 16]), "rust-test", "double");
     g.column("t", "y", &op, &["x"]);
     let job = p.run(&g).await.unwrap();
     assert_eq!(p.wait(&job).await.unwrap(), JobState::Partial);

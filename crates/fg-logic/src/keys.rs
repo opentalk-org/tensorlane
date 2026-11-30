@@ -1,4 +1,5 @@
-//! Op keys, cell keys, argument value hashes and call seeds.
+//! Op keys, cell keys, recipe keys, stream, bucket and group keys, row stamps, `_id` hashes,
+//! literal digests, argument value hashes and call seeds (docs/contracts.md §6).
 //!
 //! Python computes the same keys (golden: `tests/testdata/keys.jsonl`):
 //! - `op_key = Key::derive(Op, [code, lock, shape])`: the walker's code digest (reached code,
@@ -20,13 +21,68 @@
 //!   call is seeded by its cell key, a chain by its call key and then by each closed link's key.
 
 use arrow_array::cast::AsArray;
-use arrow_array::{Array, OffsetSizeTrait};
+use arrow_array::{Array, OffsetSizeTrait, RecordBatch};
 use arrow_schema::{DataType, TimeUnit};
-use fg_model::ids::{Domain, Key};
+use fg_model::ids::{Domain, Key, TableId};
 use fg_model::{Error, Result};
 
 pub fn op_key(code: &[u8], lock: &[u8], shape: &[u8]) -> Key {
     Key::derive(Domain::Op, &[code, lock, shape])
+}
+
+/// The identity of a recipe, its coverage and its cell runs: an op key under its constants.
+pub fn recipe_key(op_key: &Key, constants: &[u8]) -> Key {
+    Key::derive(Domain::Recipe, &[&op_key.0, constants])
+}
+
+/// A stream parameter's key: the table, and the column or empty (K19).
+pub fn stream_key(table: TableId, column: Option<&str>) -> Key {
+    let column = column.unwrap_or("").as_bytes();
+    Key::derive(Domain::Cell, &[b"table", &table.0.to_le_bytes(), column])
+}
+
+/// The call key of bucket `b` of a `by=` call (K19).
+pub fn bucket_key(call: &Key, b: u32) -> Key {
+    Key::derive(Domain::Cell, &[&call.0, b"bucket", &b.to_le_bytes()])
+}
+
+/// The call key of an `n`-rank group (K19).
+pub fn group_key(call: &Key, n: u32) -> Key {
+    Key::derive(Domain::Cell, &[&call.0, b"ranks", &n.to_le_bytes()])
+}
+
+/// `__fg_h` of row `i` of an editable or appended block.
+pub fn row_stamp(block: i64, i: u64) -> Key {
+    Key::derive(Domain::Stamp, &[&block.to_le_bytes(), &i.to_le_bytes()])
+}
+
+/// `__fg_h` of child `i` of a 1→N call.
+pub fn child_stamp(parent_call: &Key, i: u64) -> Key {
+    Key::derive(Domain::Stamp, &[&parent_call.0, &i.to_le_bytes()])
+}
+
+/// `__fg_h` of yield `i` of a chain link, after the previous link and the running input digest.
+pub fn yield_stamp(prev_link: &Key, input_digest: &[u8; 16], i: u64) -> Key {
+    Key::derive(Domain::Stamp, &[&prev_link.0, input_digest, &i.to_le_bytes()])
+}
+
+/// The `_id` hash of a user-keyed row.
+pub fn id_hash(id: &str) -> Key {
+    Key::derive(Domain::Id, &[id.as_bytes()])
+}
+
+/// O-D9: a literal table's digest: per column in schema order (`_id` first), its name and the
+/// value keys of its values.
+pub fn literal_digest(batch: &RecordBatch) -> Result<Key> {
+    let schema = batch.schema();
+    let mut order: Vec<usize> = (0..batch.num_columns()).collect();
+    order.sort_by_key(|&i| schema.field(i).name() != "_id");
+    let mut parts: Vec<Vec<u8>> = vec![b"literal".to_vec()];
+    for i in order {
+        parts.push(schema.field(i).name().as_bytes().to_vec());
+        parts.push(value_keys(batch.column(i))?.iter().flat_map(|k| k.0).collect());
+    }
+    Ok(Key::derive(Domain::Cell, &parts.iter().map(Vec::as_slice).collect::<Vec<_>>()))
 }
 
 pub fn cell_key(op_key: &Key, constants: &[u8], args: &[Key]) -> Key {

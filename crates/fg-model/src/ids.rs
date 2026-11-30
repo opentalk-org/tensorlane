@@ -1,7 +1,7 @@
 //! Ids, keys and positions.
 //!
-//! - Ids. Text forms: `job-<n>`, `call-<n>`, `g<n>`, fragments `f<n>`, cell runs `c<n>`, with `n`
-//!   in decimal without leading zeros; ids order by number.
+//! - Ids. Text forms: `job-<n>`, `call-<n>`, `g<n>`, fragments `f<n>`, cell runs `c<n>`, blob packs
+//!   `p<n>`, with `n` in decimal without leading zeros; ids order by number.
 //! - Keys of ops, cells, `_id` hashes and row stamps: the first 16 bytes of BLAKE3 over the domain
 //!   tag and then each part, each framed as a u32 LE length and its bytes. Text form: 32 lowercase
 //!   hex digits.
@@ -20,7 +20,7 @@ use std::{fmt, str::FromStr, sync::Arc};
 pub struct TableId(pub u64);
 
 /// A file id from a generation's id block; one id space for fragments, cell runs and packs.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, Serialize, Deserialize)]
 pub struct FileId(pub u64);
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
@@ -40,6 +40,7 @@ pub struct GenId(pub u64);
 pub enum FileName {
     Fragment(FileId),
     Cells(FileId),
+    Pack(FileId),
 }
 
 /// A row address: Lance's `fragment << 32 | offset`.
@@ -111,6 +112,7 @@ impl fmt::Display for FileName {
         match self {
             FileName::Fragment(id) => write!(f, "f{}", id.0),
             FileName::Cells(id) => write!(f, "c{}", id.0),
+            FileName::Pack(id) => write!(f, "p{}", id.0),
         }
     }
 }
@@ -123,6 +125,7 @@ impl FromStr for FileName {
         match kind {
             "f" => Ok(FileName::Fragment(id)),
             "c" => Ok(FileName::Cells(id)),
+            "p" => Ok(FileName::Pack(id)),
             _ => Err(bad(s)),
         }
     }
@@ -142,6 +145,14 @@ pub enum Domain {
     Id,
     /// Row stamps `__fg_h`.
     Stamp,
+    /// Chain link keys and state digests.
+    Link,
+    /// Input digests of chain links.
+    Input,
+    /// `index=` value keys.
+    Index,
+    /// Recipe keys: an op key under its call-site constants.
+    Recipe,
 }
 
 impl Domain {
@@ -151,6 +162,10 @@ impl Domain {
             Domain::Cell => b"fg-cell",
             Domain::Id => b"fg-id",
             Domain::Stamp => b"fg-stamp",
+            Domain::Link => b"fg-link",
+            Domain::Input => b"fg-input",
+            Domain::Index => b"fg-index",
+            Domain::Recipe => b"fg-recipe",
         }
     }
 }

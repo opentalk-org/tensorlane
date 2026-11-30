@@ -12,10 +12,18 @@
 extern crate fg_deps_dylib;
 
 pub mod blocks;
+mod control;
 pub mod edits;
+mod facts;
+mod fence;
+mod groups;
 pub mod intake;
 pub mod jobs;
+mod leases;
+mod metrics;
+mod preflight;
 pub mod round;
+mod server;
 
 use arrow_array::RecordBatch;
 use blocks::Blocks;
@@ -44,12 +52,16 @@ pub struct Config {
     pub commit_interval: Duration,
     /// A generation's pending bytes that start a round at once: the node's outbox window.
     pub window: u64,
+    /// How often nodes beat (K7): 5 s, 200 ms in test mode.
+    pub beat: Duration,
+    /// A node silent this long has its generations fenced: 3 beats.
+    pub lease_ttl: Duration,
 }
 
 /// What the coordinator sends to nodes.
 #[derive(Debug)]
 pub enum Out {
-    Lease(Lease),
+    Lease(Box<Lease>),
     /// The stream `(generation, table)` is committed up to `seq`; `ids` refills (empty: none).
     Ack {
         generation: GenId,
@@ -157,16 +169,19 @@ impl Coordinator {
                 edits::delete(&cx, &table, &ids).await?;
                 done(vec![])
             }
-            Rpc::Run { ir } => Ok(ControlAnswer { reply: Reply::Job(s.submit(&ir).await?), rows: vec![] }),
-            Rpc::Wait { job } => {
+            Rpc::Run(submit) => {
+                Ok(ControlAnswer { reply: Reply::Job(s.submit(&submit.ir).await?), rows: vec![] })
+            }
+            Rpc::Wait { job, .. } => {
                 Ok(ControlAnswer { reply: Reply::State(self.wait(job).await?), rows: vec![] })
             }
-            Rpc::Sql { query } => done(sql::query(&s.store, &s.catalog, &query).await?),
+            Rpc::Sql { query, .. } => done(sql::query(&s.store, &s.catalog, &query).await?),
             Rpc::Get { table, column } => {
                 let quote = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
                 let q = format!("SELECT {} FROM {} ORDER BY _pos", quote(&column), quote(&table));
                 done(sql::query(&s.store, &s.catalog, &q).await?)
             }
+            _ => todo!("C"),
         }
     }
 
@@ -194,15 +209,35 @@ impl Coordinator {
     }
 
     /// A generation's lease ended after publishing `last` parts; its job ends once they commit.
-    pub fn ended(&self, Ended { generation, table, last }: Ended) {
-        self.0.intake.lock().unwrap().end(generation, [(table, last)].into());
+    pub fn ended(&self, Ended { generation, last, .. }: Ended) {
+        self.0.intake.lock().unwrap().end(generation, last.into_iter().collect());
         self.0.kick(Trigger::JobEnd);
+    }
+
+    /// Serves one client link: `rpc/*` and `notice` streams.
+    pub async fn serve_client(&self, _link: fg_link::Link) -> Result<()> {
+        todo!("C")
+    }
+
+    /// Serves one node link: `node`, `lease/*`, `publish/*` and `notice` streams.
+    pub async fn serve_node(&self, _link: fg_link::Link) -> Result<()> {
+        todo!("C")
+    }
+
+    /// Stops rounds and releases the store lease.
+    pub async fn shutdown(self) -> Result<()> {
+        todo!("C")
     }
 
     /// Cancels a job: fences its generations; committed output stays.
     pub async fn cancel(&self, job: JobId) {
         self.0.stop(job, Event::Cancel).await;
     }
+}
+
+/// `fg server`: serves client and node links until the listeners close.
+pub async fn serve(_c: Coordinator, _clients: fg_link::Listener, _nodes: fg_link::Listener) -> Result<()> {
+    todo!("C")
 }
 
 /// The rows of a request as one batch.

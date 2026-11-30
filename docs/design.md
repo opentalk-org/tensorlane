@@ -56,7 +56,7 @@ Nodes run as processes, Docker containers, or k3s pods sharing a uv cache. A joi
 
 Nodes must run without writable user cgroups. When cgroup limits are readable, sizing uses fractional CPU quota and the tightest ancestor memory limits, including cgroup v1 and v2. Without enforcement privileges, process-tree monitoring still enforces worker memory; a kill is reported as `OutOfMemory` and follows the same split/retry path.
 
-`profile="io" | "cpu" | "gpu"` is an approved placement hint for ops. Explicit `p.worker(...)` assignments always win. Nodes size implicit workers from their own available CPU, GPU, and memory after other placements; profile changes never enter op keys. Exact sizing rules are in [workers](contract/workers.md#resource-sizing-requirements). Requested per-run resource overrides and pool/count spellings require coordinated API implementation; they are not current callable signatures.
+`fg.op(..., profile="io" | "cpu" | "gpu")` is an approved placement hint for ops; it travels in the IR as `Exec.profile`. Explicit `p.worker(...)` assignments always win. Nodes size implicit workers from their own available CPU, GPU, and memory after other placements; profile changes never enter op keys. Exact sizing rules are in [workers](contract/workers.md#resource-sizing-requirements). Requested per-run resource overrides and pool/count spellings require coordinated API implementation; they are not current callable signatures.
 
 RSS above 80% of the memory budget, temporary-disk usage above 80%, or excessive blob-ingest queue depth limits new concurrency. Live scaling adds capacity or drains excess workers without killing calls already running. Idle workers stay attached to a job only on nodes where that job places them.
 

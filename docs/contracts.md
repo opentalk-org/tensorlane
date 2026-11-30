@@ -27,7 +27,7 @@ Status: frozen 2026-11-30 for MVPs 2–5. Read from HEAD `05cfd237`, which holds
 
 ## 2. Wire messages (fg-model `frame.rs` `[have]`, `wire.rs`, `rpc.rs` `[add]`)
 
-`wire.rs` holds `Msg` and the node, worker and edge messages; the new `rpc.rs` holds `Rpc`, `Reply`, `RunOptions`, `WorkerDef`, `JobMeta` and `JoinToken`. Each file stays ≤ 400 lines.
+`wire.rs` holds `Msg`, the worker and edge messages, `Failure` and `ErrorKind`; `lease.rs` holds the node ↔ coordinator messages (§2.5); `part.rs` holds `Part` and its records; `rpc.rs` holds `Rpc`, `Reply`, `RunOptions`, `WorkerDef`, `JobMeta`, `JoinToken` and `TABLE`. `wire.rs` re-exports the others. Body variants keep their batch in a skipped field (`Call.args`, `Part.errors`, the rest `body`). `Msg::Lease` holds a `Box<Lease>` (same JSON). Each file stays ≤ 400 lines.
 
 ### 2.1 Frames and envelope `[have]` M1
 
@@ -112,7 +112,7 @@ pub enum Rpc {
     TokenRevoke { id: String }, SecretSet { name: String }, SecretRm { name: String },  // [add] M2 (value: body)
     StoreSet { target: String, org: Option<String>, opts: StoreOptions }, StoreLs { org: Option<String> },
     StoreUnset { target: String, org: Option<String> }, ProjectRm { project: String },  // [add] M2
-    WorkerStop { name: String }, Update { version: String },           // [add] M2
+    WorkerStop { name: String }, Upgrade { version: String },          // [add] M2 (`fg update`; `Update` names the row edit)
     Gc { target: Option<String> }, Diagram { ir: Vec<u8> }, Progress { job: JobId },  // [add] M5
     Retry { job: JobId, only_errors: bool, workers: Option<u32>, filter: Option<String> }, // [add] M5
     Doctor, CacheGc, WorkerScale { name: String, count: u32 }, ClusterRm { node: String }, ClusterToken, // [add] M5
@@ -137,13 +137,15 @@ pub struct JobMeta { bundle: Option<String>, lock: Option<Key>, git_commit: Opti
 pub struct TableOptions { store: Option<String>, index: Vec<String>, doc: Option<String>, disk_cache: Option<bool> }
 pub struct ActorRoute { node: String, addr: String, generation: GenId, ticket: String }      // M4
 pub struct WriteGrant { table: TableId, generation: GenId, blocks: Range<i64>, ids: Range<u64>,
-                        followers: Vec<Follower>, store: Option<StoreCreds> }  // [add] M2 O-D5 (store: cluster clients)
+                        followers: Vec<Follower>, puts: Vec<(String, String)> }  // [add] M2 O-D5, O-D7
 pub struct GcReport { jobs_collected: u64, jobs_forgotten: u64, versions_removed: u64, bytes_removed: u64,
     cache_entries_removed: u64, blobs_removed: u64, copies_removed: u64, workers_removed: u64,
     columns_dropped: Vec<String> }                                  // keys from storage.md, M5
 pub struct JoinToken { server: String, ca_spki_sha256: String, token: String, sealed_key: Option<String> } // M5
 ```
 
+- **O-D7: client writes.** A client never gets raw store credentials. `WriteGrant.puts` holds one presigned PUT URL (local mode: a plain path) per file name the grant allows, `f<id>` and `p<id>` for each id in `ids`. A presigned URL takes one whole-file PUT, so the client writes the file, then uploads it (no multipart). `Ack` refills no URLs: a client that needs more ids sends another `Append`. Nodes still get `StoreCreds` in `Welcome`.
+- **Helper types** `[add]`: `TokenKind {Client, Node, Owner}`; `StoreOptions {endpoint, region, access_key, allow_http, default}` (secret key: body); `Check {name, ok, detail}`; `StoreCreds {target, endpoint, region, access_key, secret, allow_http}`; `NodeLoad {cpu, gpu, memory, budget_used}`, `LeaseLoad {generation, rows, queued}`, `WorkerState {name, process, alive, status}`. `Lease::new(job, generation, table, work, ids)` fills the rest with empties.
 - **K4.** A join URI is `fg-join:` + base64url(serde_json(JoinToken)).
 - **K5.** Request rows follow as `Batch` messages. Results come back as `Reply`, then `Batch`* and `Mark::End`. Large results stream with credit, and the client never collects a whole table unless it called `get` or `to_*`.
 
@@ -326,7 +328,7 @@ pub struct BatchSpec { max_items: u32, max_cost: Option<f64>, cost: Option<Strin
 pub struct LeaseIr { graph: GraphSpec, run: Vec<Name>, read: Vec<Name> } // [add] M1
 ```
 
-**Canonical bytes.** `encode` writes serde_json; `decode` refuses non-canonical bytes `[have]`. Map keys sort by UTF-8 bytes, which is the order of Python's `sorted()` on `str`. Python's `_NAMES` order is Column 0, Writer 1, View 2, Value 3, Rows 4, Actor 5, matching the derived `Ord`. An unstored column is named `"_" + hex(derive("fg-unstored", op_key, constants, canonical params JSON))` `[have]`. Golden: `fg-logic/src/tests/testdata/ir.json` `[have]`. A Rust test writes it, and `python/tests/test_bind.py` compares its own bytes to it; C0 adds a vector for each new variant.
+**Canonical bytes.** `encode` writes serde_json; `decode` refuses non-canonical bytes `[have]`. Map keys sort by UTF-8 bytes, which is the order of Python's `sorted()` on `str`. Python's `_NAMES` order is Column 0, Writer 1, View 2, Value 3, Rows 4, Actor 5, matching the derived `Ord`. An unstored column is named `"_" + hex(derive("fg-unstored", op_key, constants, canonical params JSON))` `[have]`, the params JSON taken with each `Constant` reduced to `{"Constant":{"hash":…}}` so that `value` (K11) never enters a name. P lands this with `value`; today `value` is `""` and the name hashes it. Golden: `fg-logic/src/tests/testdata/ir.json` `[have]`. A Rust test writes it, and `python/tests/test_bind.py` compares its own bytes to it; C0 adds a vector for each new variant.
 
 **Choices.** **K11: constant values in the IR.** The worker needs the constant values: the bundle holds code, not call-site values. `value` is the codec's IPC encoding of a one-row column, and it never enters a key: `hash` does. **K12: callable `cost=`.** The client rewrites it as an unstored column, and `BatchSpec.cost` names that column. **K13: `Table.of(T)`.** The client sends `View{sql: "SELECT * FROM <t> WHERE __fg_type = '<codec tag>'"}`. `__fg_type` is the internal column the node fills from each yield's record type. **K14: rank count.** `count=N` is the `WorkerDef.count` of the op's worker when the op has stream params and no `by`. The coordinator folds N into the group key (§6).
 
@@ -369,7 +371,7 @@ Types: `I` is INTEGER (SQLite) or BIGINT (Postgres), `T` is TEXT, `B` is BOOLEAN
 | `keeps` | **op_key, kept_key**, defined | add | 3 |
 | `writers` | **table_id, name**, rank I (unique per table, never reused), source T, column T?, defined, dropped I? | add | 3 |
 | `chains` | **call_key**, table_id, op_key, block I, kind T (source\|stream\|bucket\|group\|loop\|actor\|view), status T (open\|returned\|failed), links I, job, seed I | add | 3 |
-| `links` | **call_key, k**, key, prev_state, state? (checkpoint blob), input_digest, read_version, reads T (JSON `[{producer, lo, hi, end}]`), rows T (JSON `[{file,row,n}]`), job, committed; index(call_key, read end) | add | 3 |
+| `links` | **call_key, k**, key, prev_state, state? (checkpoint blob), input_digest, read_version, read_end T (last position read), reads T (JSON `[{producer, lo, hi, end}]`), rows T (JSON `[{file,row,n}]`), job, committed; index(call_key, read_end) | add | 3 |
 | `values` | **project_id, name**, op_key, call_key, blob T, job, committed | add | 3 |
 | `packs` | **id** I, table_id I?, size, tail_start, tail_end, version | add | 2 |
 | `runs` | **map** T (`id:<t>` \| `cache:<op>` \| `blob` \| `index:<t>.<col>`), **id**, tier I, keys I, tail_start, tail_end, retired? | add | 5 |
@@ -380,6 +382,8 @@ Types: `I` is INTEGER (SQLite) or BIGINT (Postgres), `T` is TEXT, `B` is BOOLEAN
 | `stores` | **org, target**, endpoint?, region?, access_key?, secret_sealed?, allow_http B, is_default B | add | 2 |
 | `edges` | **job, upstream, downstream**, op?, label T, rows_in, queued, read, starved_s, saturated_s, blocked_s | add | 5 |
 | `meta` | **key** T, value T: snapshot seq, owner id, cluster version | add | 5 |
+
+Rows of the new tables are in fg-model `fleet.rs` (`Project`, `Op`, `Keep`, `Writer`, `Chain`, `LinkRow`, `ValueRow`, `Pack`, `Run`, `Node`, `Worker`, `Token`, `Secret`, `StoreRow`, `Edge`, `Meta`). Every row type implements `record::Record {TABLE, KEY}`; `record::Query {filter, binds, order, limit}` is the generic read. New columns of the MVP-1 tables have defaults, and the MVP-1 row structs gain their fields when their owner switches behaviour.
 
 **Lance system datasets.** Each is a table of kind `system` written through publish: `calls` (fg.calls columns minus `cursor`), M3; `logs` (fg.logs), M3; `errors` (fg.errors), M1. `errors` is read by the system provider `[add]`: `fg-embed/tests/foreign_worker.rs` already queries `fg.errors`.
 
@@ -547,12 +551,14 @@ impl Config { pub fn new(store: Store, catalog: Catalog) -> Config; }
 impl Embed {
     pub async fn open(config: Config) -> Result<Embed>;                      // first opener hosts; later ones dial the socket
     pub async fn define(&self, table: &str, rows: RecordBatch) -> Result<()>;
+    pub async fn update(&self, table: &str, id: &str, row: RecordBatch) -> Result<()>; // pinned by tests/commit.rs
     pub async fn sql(&self, q: &str) -> Result<Vec<RecordBatch>>;
     pub async fn get(&self, table: &str, column: &str) -> Result<ArrayRef>;
     pub async fn run(&self, g: &GraphSpec) -> Result<JobId>;
     pub async fn wait(&self, job: &JobId) -> Result<JobState>;
     pub async fn rpc(&self, rpc: Rpc, rows: Vec<RecordBatch>) -> Result<(Reply, Vec<RecordBatch>)>; // [add] M1
     pub fn faults(&self, node: usize) -> Faults;                             // [add] M2 cut one node's link
+    pub fn links(&self) -> Faults;                                           // pinned by tests/commit.rs (M1 node link)
 }
 ```
 
@@ -650,9 +656,10 @@ C0 also creates every listed new file as a stub, and declares it in its crate's 
 
 | Package | C0 | L | S-data | S-cat | C | N-cell | N-chain | N-view | N-host | A | P | Reserve (C0) | **Total** |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Test lines | 531 | 1,136 | 1,310 | 1,718 | 2,487 | 1,773 | 1,520 | 840 | 828 | 1,950 | 978 | 429 | **15,500** |
+| Test lines | 594 | 1,136 | 1,310 | 1,718 | 2,487 | 1,773 | 1,520 | 840 | 828 | 1,950 | 978 | 366 | **15,500** |
 
 - Each figure is the sum of the file headers in docs/tests.md (15,071 in all), mapped by the rule above plus: store tests by product file; `test_auth`, `test_stores`, `test_gc` → S-cat; `test_blobs` → S-data; `test_cluster`, `test_failures`, `test_edits_during_runs`, `test_recovery`, `test_admin`, `fg-embed/tests/{fencing,maintenance}` → C; `test_expand`, `test_batch`, `test_cache_options`, `test_writers` → N-cell; streams, loops, `by`, ranks, actors → N-chain; views, follow, joins → N-view; `test_workers`, `test_gpu`, `test_control` and node host units → N-host; fg-link, fg-py, fg, `fg-embed/tests/{commit,foreign_worker,requests*}`, `test_cli`, `test_use_cases`, `test_requests` and `benches/speed/*` → A; `python/tests/*`, `test_graphs` → P.
+- C0 took 63 lines of the reserve at landing: fg-testkit +30 (request counts, requests.md parser), `keys.rs` +29 (derived-key goldens), `wire.rs` +2, `config.rs` +1, `refuse.rs` +1.
 - The reserve is the only slack. C0 grants it through the change protocol (§7.3), and a package that overruns takes it from its own files first.
 - C0 adds every new third-party dependency now, so `Cargo.lock` changes once: `rustls`, `tokio-rustls`, `rcgen`, `socket2`, `sha2`, `chacha20poly1305`, `zstd`, `base64`, `clap`, `pyo3`, the `object_store` `aws` feature, and optional `fuser`.
 
@@ -684,15 +691,24 @@ Every mechanism of core-model §1.1 has one owner. The files are in §7.1.
 2. Each package then works only in its own files. The two N-* packages that drive work (N-chain, N-view) start with stub `Driver`s against `engine.rs` as frozen in §5.3.
 3. **Contract change protocol.** A package that finds a gap writes one line into a "Pending" list at the end of this file and pauses that item. C0 batches the changes into one PR per day.
 
-## 8. Decisions the owner must make
+## 8. Owner decisions (2026-11-30)
 
-1. **`Project.cancel(job)`** (core-model §6): cli.md and design.md name it, but it is not in the pyi. The Python path is `p.job(id).cancel()` until then.
-2. **CLI argument spellings** (core-model §6): `fg worker scale NAME COUNT`, `fg cluster rm NODE`, and `fg retry --filter` as a SQL predicate over `fg.errors`.
-3. **Budget**: 46,930 > 45,000. Choose among the seven cuts in core-model §7. The package budgets above assume no cuts.
-4. **`profile=`** is approved in workers.md, but `fg.op` in the pyi lacks it. Placing it in `Exec.profile` (§3) needs the pyi to add the parameter.
-5. **Constants the codec cannot encode** (K11): a callable or a model object passed as a call-site constant. The options are a Python-only pickle tag in the codec (the worker protocol stays language-neutral for every other value), or a refusal at bind.
-6. **Confirm K16**: chains and links as catalog rows (bounded by checkpoints), and per-batch call timing in the Lance `calls` dataset. core-model names `calls` as a dataset, yet requires F3/F4 on the local catalog.
-7. **Client store access under O-D5.** `WriteGrant.store` hands a cluster client store credentials so it can write its own files. With a shared bucket, that client could read other orgs' data, against the org isolation in `test_auth`. Options: scoped or presigned PUTs per file id, a node writing on the client's behalf (one more hop for appends), or accepting it for trusted clients.
+1. No `Project.cancel`: `p.job(id).cancel()`.
+2. CLI spellings: `fg worker scale NAME COUNT`, `fg cluster rm NODE`, `fg retry --filter "<SQL predicate over fg.errors>"`.
+3. No line cuts now; package budgets stand under the 50,000 hard cap.
+4. `profile=` is approved: `fg.op(..., profile="io" | "cpu" | "gpu")`, carried as `Exec.profile`, never keyed.
+5. A call-site constant the codec cannot encode (callable, model object) is refused at bind with a `PlanningError` naming the parameter. No pickle.
+6. K16 confirmed.
+7. O-D7: no raw store credentials for clients; presigned per-file PUTs (§2.4).
+
+## 8a. C0 landing notes (2026-11-30)
+
+- **Boxed variants** (JSON unchanged, patterns change): `Msg::Call(Box<Call>)`, `Msg::Part(Box<Part>)`, `Msg::Lease(Box<Lease>)`, `Rpc::Run(Box<Submit>)`; the coordinator's internal `Out::Lease` too. They keep `Msg` small enough for clippy's `large_enum_variant`.
+- **Dependencies.** `object_store` uses `aws-base`, `reqwest` and `ring` (not `aws`), so no aws-lc builds. `reqwest` 0.13 uses `rustls-no-provider` and `rustls` has only `ring`: the first TLS client in a process may need `rustls::crypto::ring::default_provider().install_default()` (A, S-data). `pyo3` 0.29 (abi3-py311) is the version `arrow-pyarrow` 59 needs; `fg-py` has the `extension-module` feature, which maturin enables. `fuser` is optional (`fuse` feature of fg-node and fg-deps). `tools/budget.py` leaves `arrow-pyarrow` out of fg-deps with pyo3.
+- **Deferred `[chg]` signatures**, landed by their owner's first PR: `Coordinator::open` still returns the `Out` receiver (C); `Node::new` keeps `(store, launchers, interval, backoff)`, and `NodeConfig` sits in `host.rs` (N-host); the MVP-1 row structs lack their new columns (S-cat); `Catalog::commit` still takes `&[Advance]` beside the new `RoundRecord` (S-cat); the cell-run metadata `recipe` (§6) is not landed (S-data); `Part.ids` stays beside `Msg::Ids` (C, N-cell).
+- **Choices where this file was silent:** `NodeConfig.policy: Option<String>`; `RoundRecord.swaps: Vec<fleet::Run>`; `Param::Constant.value` is `""` until P fills it; `Exec::default()` is `fg.op`'s (retries 3, concurrency 1); `Lease::new`, `OpSpec::new` and `Default` for `Part`, `CellFile`, `DataFile`; `Embed::update` and `Embed::links` (pinned by `fg-embed/tests/commit.rs`).
+- **Not landed by C0:** goldens for the new IR variants (Rows, Actor, Stream/Result/Secret, `BatchSpec`, `LeaseIr`) beyond the Python-shared `ir.json`; a `keymap.hex` golden; a `blob` line in `keys.jsonl`; a Link-message tally in fg-testkit (A exposes the Mem carrier's message log for `requests.rs`); the `tests/conftest.py` moto counters (MVP 2).
+- **Build trap.** earlyoom kills the opt-3 `lance` compile at full parallelism on 21 GB machines: build cold with `-j 2`. Never build `fg-deps-dylib` by `--manifest-path` (it makes its own lock file and target).
 
 ## 9. Pending (contract change requests)
 

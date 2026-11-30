@@ -13,7 +13,7 @@ import sys
 import typing
 from collections import abc
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 from fieldgraph import walker
 
@@ -65,7 +65,7 @@ def _is_stream(p: inspect.Parameter) -> bool:
 
 
 class Op:
-    def __init__(self, fn, *, name, init, batch, by, key, stream, concurrency, retries, timeout, resume):
+    def __init__(self, fn, *, name, init, batch, by, key, stream, concurrency, retries, timeout, resume, profile):  # fmt: skip
         if not callable(fn) or (name is not None and not isinstance(name, str)):
             raise TypeError("fg.op wraps a callable; name is a str")
         if isinstance(stream, str) or (batch is not None and not isinstance(batch, Batch)):
@@ -114,7 +114,7 @@ class Op:
             timeout,
             resume,
         )
-        self.params, self.is_class, self.yields = params, is_class, yields
+        self.params, self.is_class, self.yields, self.profile = params, is_class, yields, profile
         self.signature = inspect.Signature(params)
         self.walk = walker.walk(fn, None if init is None else dict(init))
         form = ["class"] * is_class + ["expand" if yields else "row"] + [f"key={key}"] * yields
@@ -165,9 +165,9 @@ class Op:
 
 def op(fn: Callable, *, name: str | None = None, init: Mapping[str, Any] | None = None, batch: Batch | None = None,
        by: str | None = None, key: str | None = "id", stream: Sequence[str] = (), concurrency: int = 1,
-       retries: int = 3, timeout: float | None = None, resume: str | None = None) -> Op:  # fmt: skip
-    return Op(fn, name=name, init=init, batch=batch, by=by, key=key, stream=stream, concurrency=concurrency,
-              retries=retries, timeout=timeout, resume=resume)  # fmt: skip
+       retries: int = 3, timeout: float | None = None, resume: str | None = None,
+       profile: Literal["io", "cpu", "gpu"] | None = None) -> Op:  # fmt: skip
+    return Op(**locals())
 
 
 def graph(fn: Callable) -> Callable:
@@ -338,8 +338,9 @@ class Table(_Ref):
         return f"Table({self.name})"
 
 
-_NAMES = {"Column": 0, "Writer": 1, "View": 2, "Value": 3}
+_NAMES = {"Column": 0, "Writer": 1, "View": 2, "Value": 3, "Rows": 4, "Actor": 5}
 _TARGETS = {"Column": 0, "Table": 1, "Value": 2}
+_EXEC = {"retries": 0, "timeout_ms": None, "concurrency": 1, "batch": None, "profile": None}
 
 
 def _tagged(kind: str, *fields: str):
@@ -366,7 +367,7 @@ def graph_ir(targets: list, lock: dict[str, str] | None) -> bytes:
             return {"List": [param(table, x) for x in v]}
         if isinstance(v, dict) and _refs(_template(v, "", [])):
             return {"Map": {k: param(table, x) for k, x in sorted(v.items())}}
-        return {"Constant": walker.value_hash(v).hex()}
+        return {"Constant": {"hash": walker.value_hash(v).hex(), "value": ""}}
 
     def params(table: str, node: _Node) -> dict:
         return {k: param(table, v) for k, v in sorted(node.args.items())}
@@ -382,10 +383,9 @@ def graph_ir(targets: list, lock: dict[str, str] | None) -> bytes:
 
     def column(table: str, name: str, node: _Node, store: str, ps: dict | None = None) -> None:
         o = node.op
-        op = {"name": o.name, "op_key": o.key(lock).hex(), "lang": "python", "entry": o.entry}
+        op = {"name": o.name, "op_key": o.key(lock).hex(), "lang": "python", "entry": o.entry, "exec": _EXEC}
         ps = params(table, node) if ps is None else ps
-        call = {"op": op, "params": ps, "constants": node.constants.hex(), "store": store}
-        nodes["Column", table, name] = {"Column": call}
+        nodes["Column", table, name] = {"Column": {"op": op, "params": ps, "constants": node.constants.hex(), "store": store}}  # fmt: skip
 
     for t in targets:
         table = t if isinstance(t, Table) else t._table
@@ -393,7 +393,7 @@ def graph_ir(targets: list, lock: dict[str, str] | None) -> bytes:
         for name, c in named:
             column(table.name, name, c._node, "Stored")
         if isinstance(t, Table) and table._view is not None:
-            nodes["View", table.name] = {"View": {"sql": table._view}}
+            nodes["View", table.name] = {"View": {"sql": table._view, "params": _json(table._params).decode()}}  # fmt: skip
         listed.add(("Table", table.name) if isinstance(t, Table) else ("Column", table.name, t._name))
     pairs = [[_tagged(*n), nodes[n]] for n in sorted(nodes, key=lambda n: (_NAMES[n[0]], *n[1:]))]
     order = sorted(listed, key=lambda n: (_TARGETS[n[0]], *n[1:]))

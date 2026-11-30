@@ -44,6 +44,8 @@ pub struct Config {
     pub retention: Duration,
     /// `FG_DISK_CACHE`: bytes, or `<n>K|M|G|T` with an optional `B`, powers of 1024; 10 GiB.
     pub disk_cache: u64,
+    /// `FG_LEASE_DEADLINE`: how long a lease waits on the coordinator before failing; 120 s.
+    pub lease_deadline: Duration,
 }
 
 impl Config {
@@ -75,6 +77,7 @@ impl Config {
             commit_interval: Duration::from_millis(get("FG_COMMIT_INTERVAL_MS", interval, &[("", 1)])?),
             retention: Duration::from_secs(get("FG_RETENTION", 7 * 86_400, &time)?),
             disk_cache: get("FG_DISK_CACHE", 10 << 30, &size)?,
+            lease_deadline: Duration::from_secs(get("FG_LEASE_DEADLINE", 120, &time)?),
         })
     }
 }

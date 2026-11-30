@@ -12,19 +12,11 @@ fn main() {
         return;
     }
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
-    let deps = out_dir
-        .ancestors()
-        .nth(3)
-        .expect("target/<profile>/build/<pkg>/out")
-        .join("deps");
+    let deps = out_dir.ancestors().nth(3).expect("target/<profile>/build/<pkg>/out").join("deps");
     let libdir = Command::new(env::var_os("RUSTC").expect("RUSTC"))
         .args(["--print", "target-libdir"])
         .output()
         .expect("rustc --print target-libdir");
     let libdir = String::from_utf8(libdir.stdout).expect("UTF-8 libdir");
-    println!(
-        "cargo::rustc-link-arg=-Wl,-rpath,{}:{}",
-        deps.display(),
-        libdir.trim()
-    );
+    println!("cargo::rustc-link-arg=-Wl,-rpath,{}:{}", deps.display(), libdir.trim());
 }

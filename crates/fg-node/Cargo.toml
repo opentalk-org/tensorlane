@@ -13,10 +13,15 @@ arrow-array.workspace = true
 arrow-schema.workspace = true
 lance.workspace = true
 futures.workspace = true
+fuser = { workspace = true, optional = true }
 libc.workspace = true
+serde_json.workspace = true
 object_store.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["net"] }
+
+[features]
+fuse = ["dep:fuser"]
 
 [dev-dependencies]
 fg-testkit.workspace = true

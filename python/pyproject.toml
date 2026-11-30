@@ -15,7 +15,7 @@ dev = ["pytest>=8", "pytest-xdist>=3", "ruff>=0.8"]
 manifest-path = "../crates/fg-py/Cargo.toml"
 module-name = "fieldgraph._native"
 python-source = "."
-features = []
+features = ["extension-module"]
 
 [tool.ruff]
 line-length = 110

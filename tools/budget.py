@@ -63,11 +63,11 @@ def build_scripts() -> set[Path]:
 
 def missing_deps() -> list[str]:
     """Third-party workspace dependencies (no `path`) that crates/fg-deps does not list; pyo3 is
-    left out on purpose."""
+    and arrow-pyarrow are left out on purpose."""
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["dependencies"]
     third_party = {n for n, d in workspace.items() if not (isinstance(d, dict) and "path" in d)}
     listed = tomllib.loads((ROOT / "crates/fg-deps/Cargo.toml").read_text())["dependencies"]
-    return sorted(third_party - {"pyo3"} - set(listed))
+    return sorted(third_party - {"pyo3", "arrow-pyarrow"} - set(listed))
 
 
 def main() -> int:

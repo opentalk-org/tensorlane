@@ -13,12 +13,15 @@ async fn put_or_multipart_by_size() {
     assert_eq!(window(64 * mib as u64), 128 << 20);
     let s = TempStore::default();
     let st = store(&s);
-    // A multipart upload logs its start; its parts go to the inner store.
-    for (name, len, logged) in [("small", 1000, 0..1000), ("big", SINGLE_PUT + 1, 0..0)] {
+    // A multipart upload logs its start, each part and its completion as PUTs.
+    let parts = pieces(SINGLE_PUT + 1).into_iter().map(|r| 0..(r.end - r.start) as u64);
+    let (none, small) = (std::iter::once(0..0), std::iter::once(0..1000));
+    let big: Vec<_> = none.clone().chain(parts).chain(none).collect();
+    for (name, len, logged) in [("small", 1000, small.collect()), ("big", SINGLE_PUT + 1, big)] {
         s.faults.take_requests();
         st.put(&name.into(), Bytes::from(vec![7u8; len])).await.unwrap();
         let log: Vec<_> = s.faults.take_requests().into_iter().map(|r| (r.op, r.range)).collect();
-        assert_eq!(log, [(Op::Put, logged)]);
+        assert_eq!(log, logged.into_iter().map(|r| (Op::Put, r)).collect::<Vec<_>>());
         assert_eq!(&st.get(&name.into(), len as u64 - 2..len as u64).await.unwrap()[..], &[7, 7]);
     }
 }

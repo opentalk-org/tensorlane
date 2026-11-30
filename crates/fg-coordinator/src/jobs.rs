@@ -15,11 +15,11 @@ use crate::{Out, Run, Shared};
 use arrow_array::RecordBatch;
 use datafusion::common::config::Dialect;
 use datafusion::prelude::SessionContext;
-use fg_logic::ir::{GraphSpec, LeaseSpec, Name, Node, Selection};
+use fg_logic::ir::{GraphSpec, LeaseIr, Name, Node, Selection};
 use fg_logic::refuse::{self, Facts, PlanError, Recorded};
 use fg_model::ids::{FileId, JobId, Key, Pos, TableId};
 use fg_model::record::{Args, Job, JobState, TableKind, Time};
-use fg_model::wire::Lease;
+use fg_model::wire::{Lease, Work};
 use fg_model::{Error, Result};
 use fg_store::tables::{self, Change};
 use fg_store::{catalog::Catalog, objstore::Store, sql, system};
@@ -202,8 +202,8 @@ pub async fn plan(store: &Store, catalog: &Catalog, ir: &[u8]) -> Result<Plan, C
         names.extend(name.table().map(String::from));
         match (name, node) {
             (Name::Writer { source, .. }, _) => drop(names.insert(source.clone())),
-            (_, Node::Value { reads, .. }) => names.extend(reads.iter().cloned()),
-            (Name::View(v), Node::View { sql }) => {
+            (_, n @ Node::Value { .. }) => names.extend(n.streams().into_iter().map(String::from)),
+            (Name::View(v), Node::View { sql, .. }) => {
                 let reads = view_reads(&ctx, sql)?;
                 names.extend(reads.iter().cloned());
                 facts.view_reads.insert(v.clone(), reads);
@@ -287,7 +287,7 @@ impl Shared {
         }
         for (lease, ids) in grants {
             self.intake.lock().unwrap().lease(lease.generation, job, ids);
-            if self.out.send(Out::Lease(lease)).await.is_err() {
+            if self.out.send(Out::Lease(Box::new(lease))).await.is_err() {
                 self.stop(job, Event::Fail("no node takes leases".into())).await;
                 break;
             }
@@ -335,9 +335,11 @@ impl Shared {
             }
             let (generation, mut ids) = (self.blocks.generation().await?, IdGrant::default());
             let first = self.blocks.ids(&mut ids).await?;
-            let ir = LeaseSpec { graph: graph.clone(), names }.encode();
-            let (heads, block) = (heads.clone(), self.blocks.block(t).await?);
-            grants.push((Lease { job, generation, table: t, ir, heads, block, ids: first }, ids));
+            let ir = LeaseIr { graph: graph.clone(), run: names, read: vec![] }.encode();
+            let (mut lease, block) =
+                (Lease::new(job, generation, t, Work::Graph(ir), first), self.blocks.block(t).await?);
+            (lease.heads, lease.blocks) = (heads.clone(), block..block + 1);
+            grants.push((lease, ids));
         }
         self.catalog.put_job(&record(job, JobState::Running, submitted)).await?;
         Ok(grants)

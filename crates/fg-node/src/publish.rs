@@ -43,7 +43,7 @@ impl Publisher {
         let stream = Arc::new(stream);
         let (acks, ackd) = (stream.clone(), outbox.clone());
         tokio::spawn(async move {
-            while let Ok(Some(Msg::Ack { seq, ids })) = acks.recv().await {
+            while let Ok(Some(Msg::Ack { seq, ids, .. })) = acks.recv().await {
                 ackd.ack(seq, ids);
             }
         });
@@ -130,13 +130,25 @@ impl Publisher {
         let (cells, voids) = (std::mem::take(&mut self.cells), std::mem::take(&mut self.voids));
         let deps = std::mem::take(&mut self.read).into_iter().collect();
         let (files, ids) = (vec![], vec![]);
-        let part = Part { generation, table, seq, cells, files, ids, voids, deps, round, errors };
+        let part = Part {
+            generation,
+            table,
+            seq,
+            cells,
+            files,
+            ids,
+            voids,
+            deps,
+            round,
+            errors,
+            ..Default::default()
+        };
         self.errors.clear();
         self.outbox.sent(self.seq, std::mem::take(&mut self.held));
         let acked = self.outbox.acked();
         self.unacked.retain(|p| p.seq > acked);
         self.unacked.push_back(part.clone());
-        self.stream.send(Msg::Part(part)).await?;
+        self.stream.send(Msg::Part(Box::new(part))).await?;
         Ok(self.seq)
     }
 
@@ -144,7 +156,7 @@ impl Publisher {
     pub async fn resend(&self) -> Result<()> {
         let acked = self.outbox.acked();
         for part in self.unacked.iter().filter(|p| p.seq > acked) {
-            self.stream.send(Msg::Part(part.clone())).await?;
+            self.stream.send(Msg::Part(Box::new(part.clone()))).await?;
         }
         Ok(())
     }
@@ -161,7 +173,7 @@ fn cell_file(f: &FileRef) -> Result<CellFile> {
     };
     let value_type = f.schema.field_with_name(&column)?.data_type().to_string();
     let (id, rows, size, tail) = (f.id, f.rows, f.size, f.tail.clone());
-    Ok(CellFile { id, fragment, column, op_key, value_type, rows, failed, size, tail })
+    Ok(CellFile { id, fragment, column, op_key, value_type, rows, failed, size, tail, ..Default::default() })
 }
 
 #[cfg(test)]

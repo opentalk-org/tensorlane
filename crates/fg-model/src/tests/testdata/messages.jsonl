@@ -1,4 +1,4 @@
-{"Call":{"op_key":"07070707070707070707070707070707","call_key":"08080808080808080808080808080808","seed":42,"lang":"python","entry":"m:f"}}
+{"Call":{"op_key":"07070707070707070707070707070707","call_key":"08080808080808080808080808080808","seed":42,"lang":"python","entry":"m:f","instance":"0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b","method":"step","streams":["xs"],"tmpdir":"/tmp/c1"}}
 "Batch"
 {"Error":{"type_name":"ValueError","message":"x is 3","traceback":"tb"}}
 {"Rows":{"file":16}}
@@ -12,15 +12,92 @@
 {"Rpc":{"Append":{"table":"t"}}}
 {"Rpc":{"Update":{"table":"t","id":"b"}}}
 {"Rpc":{"Delete":{"table":"t","ids":["a"]}}}
-{"Rpc":{"Run":{"ir":[1,2]}}}
-{"Rpc":{"Wait":{"job":"job-3"}}}
-{"Rpc":{"Sql":{"query":"SELECT 1"}}}
+{"Rpc":{"Run":{"ir":[1,2],"options":{"follow":false,"refresh":["embed"],"slices":[{"op":"embed","sql":"SELECT * FROM t WHERE x > ?","params":"[1]"}],"keep":["old"],"limit":5,"name":"nightly"},"workers":[{"name":"gpu","ops":[{"op":"embed","graph":null},{"op":"train","graph":"g"}],"env":"env.lock","cpu":2.5,"gpu":1.0,"memory":"8G","count":2,"hosts":["h1"]}],"meta":{"bundle":"b1","lock":"02020202020202020202020202020202","git_commit":"abc","git_dirty_hash":null,"client_host":"laptop","targets":["t"]}}}}
+{"Rpc":{"Wait":{"job":"job-3","timeout_ms":1500}}}
+{"Rpc":{"Sql":{"query":"SELECT ?","params":"[1]"}}}
 {"Rpc":{"Get":{"table":"t","column":"y"}}}
 {"Reply":"Done"}
 {"Reply":{"Job":"job-3"}}
 {"Reply":{"State":"succeeded"}}
-{"Part":{"generation":1,"table":3,"seq":2,"cells":[{"id":17,"fragment":16,"column":"y","op_key":"09090909090909090909090909090909","value_type":"Int64","rows":3,"failed":1,"size":900,"tail":{"start":800,"end":880}}],"files":[{"id":16,"rows":3,"size":700,"tail":{"start":600,"end":650},"columns":[["_id","Utf8"],["x","Int64"]]}],"ids":[{"id":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","pos":[1,0],"at":{"file":16,"row":0}}],"voids":[[5,[7]]],"deps":[4],"round":"Now"}}
-{"Ack":{"seq":2,"ids":{"start":16,"end":32}}}
-{"Lease":{"job":"job-3","generation":1,"table":3,"ir":[123,125],"heads":[["t",3,7],["u",4,null]],"block":5,"ids":{"start":16,"end":32}}}
-{"Ended":{"generation":1,"table":3,"last":2}}
-{"Fence":1}
+{"Part":{"generation":1,"table":3,"seq":2,"cells":[{"id":17,"fragment":16,"column":"y","op_key":"09090909090909090909090909090909","value_type":"Int64","rows":3,"failed":1,"size":900,"tail":{"start":800,"end":880},"recipe":"0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c","refs":1,"reads":[16],"extra":[{"map":{"Cache":"09090909090909090909090909090909"},"range":{"start":1,"end":2}}]}],"files":[{"id":16,"rows":3,"size":700,"tail":{"start":600,"end":650},"columns":[["_id","Utf8"],["x","Int64"]],"extra":[{"map":{"Id":3},"range":{"start":1,"end":2}},{"map":"Blob","range":{"start":1,"end":2}},{"map":{"Index":{"table":3,"column":"x"}},"range":{"start":1,"end":2}}]}],"ids":[{"id":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","pos":[1,0],"at":{"file":16,"row":0}}],"voids":[[5,[7]]],"deps":[4],"round":"Now","packs":[{"id":18,"size":64,"tail":{"start":32,"end":64}}],"chains":[{"call_key":"0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d","op_key":"09090909090909090909090909090909","block":5,"kind":"stream","status":"open","links":1,"seed":7}],"links":[{"call_key":"0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d","k":0,"key":"0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e","prev_state":"0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d","state":"abababababababababababababababababababababababababababababababab","input_digest":"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f","read_version":4,"reads":[{"producer":0,"lo":[1,0],"hi":[1,9],"end":false}],"rows":[{"file":16,"row":0,"n":3}]}],"parents":[{"call_key":"0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d","parent":{"file":16,"row":1},"status":{"Partial":2}},{"call_key":"0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d","parent":{"file":16,"row":2},"status":{"Done":3}}],"values":[{"name":"total","op_key":"09090909090909090909090909090909","call_key":"0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d","blob":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}],"sample":"limit=10","pending":[18]}}
+{"Ack":{"seq":2,"ids":{"start":16,"end":32},"blocks":{"start":6,"end":7}}}
+{"Lease":{"job":"job-3","generation":1,"table":3,"work":{"Graph":[123,125]},"heads":[["t",3,7],["u",4,null]],"lance":[[3,6]],"state":{"files":[{"table_id":3,"id":16,"fragment":16,"column_name":null,"op_key":null,"value_type":null,"version":7,"rows":3,"tail_start":600,"tail_end":650}],"recipes":[{"table_id":3,"column_name":"y","op_key":"09090909090909090909090909090909","job":"job-2","defined":5,"args":["x"]}],"coverage":[{"table_id":3,"fragment":16,"column_name":"y","op_key":"09090909090909090909090909090909","files_read":"f16","sample":null}],"cache":[["09090909090909090909090909090909",[{"table":3,"file":17,"tail":{"start":800,"end":880}}]]],"id_runs":[{"table":3,"file":16,"tail":{"start":600,"end":650}}],"keeps":[["09090909090909090909090909090909",["01010101010101010101010101010101"]]]},"followers":[{"generation":2,"node":"n2","addr":"10.0.0.2:7000"}],"blocks":{"start":5,"end":6},"ids":{"start":16,"end":32},"region":{"fragments":[16],"bucket":[0,4],"rank":null,"session":null,"only":null},"options":{"follow":true,"limit":10,"keep":[["09090909090909090909090909090909",["01010101010101010101010101010101"]]],"refresh":["09090909090909090909090909090909"],"slice":[["09090909090909090909090909090909",["_id"]]],"sample":"limit=10"},"inputs":[{"table":4,"ordered":false,"producers":[[2,"10.0.0.2:7000"]]}],"env":{"bundle":"b1","lock":"02020202020202020202020202020202","workers":[{"name":"gpu","ops":[{"op":"embed","graph":null},{"op":"train","graph":"g"}],"env":"env.lock","cpu":2.5,"gpu":1.0,"memory":"8G","count":2,"hosts":["h1"]}],"seed_ranks":true},"ttl_ms":15000}}
+{"Ended":{"generation":1,"last":[[3,2],[4,1]],"outcome":"Done"}}
+{"Fence":{"generation":1,"frontier":[[3,2]]}}
+{"Rpc":{"Open":{"project":"p","store":null}}}
+{"Rpc":{"Declare":{"table":"t","options":{"store":"s3://b","index":["x"],"doc":"d","disk_cache":false}}}}
+{"Rpc":{"DefineWriter":{"table":"m","source":"t","column":null,"options":{"store":"s3://b","index":["x"],"doc":"d","disk_cache":false}}}}
+{"Rpc":{"DefineView":{"name":"v","sql":"SELECT 1","params":"{}"}}}
+{"Rpc":{"DeleteRecipe":{"table":"t","column":"y"}}}
+{"Rpc":{"RenameColumn":{"table":"t","old":"y","new":"z"}}}
+{"Rpc":{"Rename":{"old":"t","new":"u"}}}
+{"Rpc":{"Drop":{"name":"cache:embed"}}}
+{"Rpc":{"Status":{"job":"job-3"}}}
+{"Rpc":{"Cancel":{"job":"job-3"}}}
+{"Rpc":{"Pin":{"job":"job-3"}}}
+{"Rpc":{"GetValue":{"name":"total","fields":["n"]}}}
+{"Rpc":{"GetBlob":{"hash":"abababababababababababababababababababababababababababababababab"}}}
+{"Rpc":{"Logs":{"job":"job-3","op":"embed","follow":true}}}
+{"Rpc":{"ActorOpen":{"name":"a","ir":[1],"idle_s":60}}}
+{"Rpc":{"ActorStop":{"name":"a"}}}
+{"Rpc":{"TokenCreate":{"kind":"client","org":"o","hosts":["h1"],"policy":null}}}
+{"Rpc":{"TokenRevoke":{"id":"tok-1"}}}
+{"Rpc":{"SecretSet":{"name":"HF"}}}
+{"Rpc":{"SecretRm":{"name":"HF"}}}
+{"Rpc":{"StoreSet":{"target":"s3://b","org":null,"opts":{"endpoint":null,"region":"eu","access_key":"AK","allow_http":false,"default":true}}}}
+{"Rpc":{"StoreLs":{"org":"o"}}}
+{"Rpc":{"StoreUnset":{"target":"s3://b","org":null}}}
+{"Rpc":{"ProjectRm":{"project":"p"}}}
+{"Rpc":{"WorkerStop":{"name":"gpu"}}}
+{"Rpc":{"Upgrade":{"version":"0.6.0"}}}
+{"Rpc":{"Gc":{"target":null}}}
+{"Rpc":{"Diagram":{"ir":[1]}}}
+{"Rpc":{"Progress":{"job":"job-3"}}}
+{"Rpc":{"Retry":{"job":"job-3","only_errors":true,"workers":2,"filter":"error_type = 'OOM'"}}}
+{"Rpc":"Doctor"}
+{"Rpc":"CacheGc"}
+{"Rpc":{"WorkerScale":{"name":"gpu","count":4}}}
+{"Rpc":{"ClusterRm":{"node":"n2"}}}
+{"Rpc":"ClusterToken"}
+{"Reply":{"Opened":{"project":1}}}
+{"Reply":{"Status":{"state":"failed","error":"boom"}}}
+{"Reply":{"Write":{"table":3,"generation":2,"blocks":{"start":5,"end":6},"ids":{"start":16,"end":18},"followers":[{"generation":2,"node":"n2","addr":"10.0.0.2:7000"}],"puts":[["f16","https://b.s3/f16?X-Amz-Signature=x"],["p16","https://b.s3/p16?X-Amz-Signature=y"]]}}}
+{"Reply":{"Blob":{"hash":"abababababababababababababababababababababababababababababababab","at":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"len":10}}}
+{"Reply":{"Token":{"id":"tok-1","secret":"s"}}}
+{"Reply":{"Actor":{"node":"n2","addr":"10.0.0.2:7000","generation":4,"ticket":"t"}}}
+{"Reply":{"Gc":{"jobs_collected":1,"jobs_forgotten":2,"versions_removed":3,"bytes_removed":4,"cache_entries_removed":5,"blobs_removed":6,"copies_removed":7,"workers_removed":8,"columns_dropped":["t.y"]}}}
+{"Reply":{"Diagram":"t.y <- t.x"}}
+{"Reply":{"Doctor":[{"name":"store","ok":true,"detail":"reachable"}]}}
+{"Reply":{"Json":"[]"}}
+{"Failed":{"kind":"Plan","message":"t.y waits on itself"}}
+{"Notice":{"round":9,"heads":[[3,8]],"committed":[{"generation":1,"table":3,"seq":2,"low":null,"above":[4]}],"jobs":[["job-3","running"]],"fences":[{"generation":5,"frontier":null}],"lance":[[3,6]]}}
+{"Subscribe":{"from_round":9,"tables":[3],"jobs":[]}}
+{"Hello":{"node":"n1","host":"h1","version":"0.5.0","labels":["gpu"],"cpu":8.0,"gpu":1.0,"memory":34359738368,"budget":17179869184,"data":"10.0.0.1:7000","runtime":"python3.12"}}
+{"Welcome":{"node":"n1","cluster_version":"0.5.0","commit_interval_ms":10000,"beat_ms":5000,"lease_ttl_ms":15000,"stores":[{"target":"s3://b","endpoint":"http://minio:9000","region":"us-east-1","access_key":"AK","secret":"SK","allow_http":true}]}}
+{"Beat":{"load":{"cpu":0.5,"gpu":0.0,"memory":1024,"budget_used":512},"leases":[{"generation":1,"rows":10,"queued":2}],"workers":[{"name":"gpu","process":4242,"alive":true,"status":"busy"}]}}
+{"Feed":{"table":3,"consumer":2,"after":[1,4],"columns":["x"]}}
+{"Steal":{"generation":1,"take":{"fragments":null,"bucket":[2,4],"rank":null,"session":null,"only":null}}}
+{"Stolen":{"generation":1,"gave":{"fragments":[17],"bucket":null,"rank":null,"session":null,"only":null},"read_to":[[3,[1,4]]]}}
+{"Refused":{"seq":3,"why":"duplicate _id"}}
+{"BlobGet":{"hash":"abababababababababababababababababababababababababababababababab","at":null,"range":{"start":0,"end":1024}}}
+{"BlobPut":{"hash":null,"len":10}}
+{"BlobInfo":{"hash":"abababababababababababababababababababababababababababababababab","at":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"len":10}}
+{"Init":{"instance":"0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b","entry":"m:Model","seed":3}}
+{"Input":{"param":"xs","pass":0,"end":false}}
+{"Pass":{"param":"xs"}}
+{"Yield":{"row":0}}
+{"Checkpoint":{"row":0}}
+{"Return":{"row":0}}
+{"Stats":{"worker_s":1.5,"gpu_seconds":0.25}}
+{"ActorCall":{"seq":1,"method":"step"}}
+{"Drain":{"node":"n2"}}
+{"Scale":{"worker":"gpu","count":3}}
+{"Push":{"table":3,"writer":1}}
+{"Followers":{"table":3,"followers":[{"generation":2,"node":"n2","addr":"10.0.0.2:7000"}]}}
+{"Landed":{"seq":2,"files":[18]}}
+{"Ids":{"seq":2,"probed":7}}
+{"Lease":{"job":"job-3","generation":1,"table":3,"work":{"System":{"Compact":{"fragments":[16,17]}}},"heads":[["t",3,7],["u",4,null]],"lance":[[3,6]],"state":{"files":[{"table_id":3,"id":16,"fragment":16,"column_name":null,"op_key":null,"value_type":null,"version":7,"rows":3,"tail_start":600,"tail_end":650}],"recipes":[{"table_id":3,"column_name":"y","op_key":"09090909090909090909090909090909","job":"job-2","defined":5,"args":["x"]}],"coverage":[{"table_id":3,"fragment":16,"column_name":"y","op_key":"09090909090909090909090909090909","files_read":"f16","sample":null}],"cache":[["09090909090909090909090909090909",[{"table":3,"file":17,"tail":{"start":800,"end":880}}]]],"id_runs":[{"table":3,"file":16,"tail":{"start":600,"end":650}}],"keeps":[["09090909090909090909090909090909",["01010101010101010101010101010101"]]]},"followers":[{"generation":2,"node":"n2","addr":"10.0.0.2:7000"}],"blocks":{"start":5,"end":6},"ids":{"start":16,"end":32},"region":{"fragments":[16],"bucket":[0,4],"rank":null,"session":null,"only":null},"options":{"follow":true,"limit":10,"keep":[["09090909090909090909090909090909",["01010101010101010101010101010101"]]],"refresh":["09090909090909090909090909090909"],"slice":[["09090909090909090909090909090909",["_id"]]],"sample":"limit=10"},"inputs":[{"table":4,"ordered":false,"producers":[[2,"10.0.0.2:7000"]]}],"env":{"bundle":"b1","lock":"02020202020202020202020202020202","workers":[{"name":"gpu","ops":[{"op":"embed","graph":null},{"op":"train","graph":"g"}],"env":"env.lock","cpu":2.5,"gpu":1.0,"memory":"8G","count":2,"hosts":["h1"]}],"seed_ranks":true},"ttl_ms":15000}}
+{"Lease":{"job":"job-3","generation":1,"table":3,"work":{"System":{"MergeRuns":{"map":"id:3","runs":[16]}}},"heads":[["t",3,7],["u",4,null]],"lance":[[3,6]],"state":{"files":[{"table_id":3,"id":16,"fragment":16,"column_name":null,"op_key":null,"value_type":null,"version":7,"rows":3,"tail_start":600,"tail_end":650}],"recipes":[{"table_id":3,"column_name":"y","op_key":"09090909090909090909090909090909","job":"job-2","defined":5,"args":["x"]}],"coverage":[{"table_id":3,"fragment":16,"column_name":"y","op_key":"09090909090909090909090909090909","files_read":"f16","sample":null}],"cache":[["09090909090909090909090909090909",[{"table":3,"file":17,"tail":{"start":800,"end":880}}]]],"id_runs":[{"table":3,"file":16,"tail":{"start":600,"end":650}}],"keeps":[["09090909090909090909090909090909",["01010101010101010101010101010101"]]]},"followers":[{"generation":2,"node":"n2","addr":"10.0.0.2:7000"}],"blocks":{"start":5,"end":6},"ids":{"start":16,"end":32},"region":{"fragments":[16],"bucket":[0,4],"rank":null,"session":null,"only":null},"options":{"follow":true,"limit":10,"keep":[["09090909090909090909090909090909",["01010101010101010101010101010101"]]],"refresh":["09090909090909090909090909090909"],"slice":[["09090909090909090909090909090909",["_id"]]],"sample":"limit=10"},"inputs":[{"table":4,"ordered":false,"producers":[[2,"10.0.0.2:7000"]]}],"env":{"bundle":"b1","lock":"02020202020202020202020202020202","workers":[{"name":"gpu","ops":[{"op":"embed","graph":null},{"op":"train","graph":"g"}],"env":"env.lock","cpu":2.5,"gpu":1.0,"memory":"8G","count":2,"hosts":["h1"]}],"seed_ranks":true},"ttl_ms":15000}}
+{"Lease":{"job":"job-3","generation":1,"table":3,"work":{"System":{"BuildIndex":{"column":"x"}}},"heads":[["t",3,7],["u",4,null]],"lance":[[3,6]],"state":{"files":[{"table_id":3,"id":16,"fragment":16,"column_name":null,"op_key":null,"value_type":null,"version":7,"rows":3,"tail_start":600,"tail_end":650}],"recipes":[{"table_id":3,"column_name":"y","op_key":"09090909090909090909090909090909","job":"job-2","defined":5,"args":["x"]}],"coverage":[{"table_id":3,"fragment":16,"column_name":"y","op_key":"09090909090909090909090909090909","files_read":"f16","sample":null}],"cache":[["09090909090909090909090909090909",[{"table":3,"file":17,"tail":{"start":800,"end":880}}]]],"id_runs":[{"table":3,"file":16,"tail":{"start":600,"end":650}}],"keeps":[["09090909090909090909090909090909",["01010101010101010101010101010101"]]]},"followers":[{"generation":2,"node":"n2","addr":"10.0.0.2:7000"}],"blocks":{"start":5,"end":6},"ids":{"start":16,"end":32},"region":{"fragments":[16],"bucket":[0,4],"rank":null,"session":null,"only":null},"options":{"follow":true,"limit":10,"keep":[["09090909090909090909090909090909",["01010101010101010101010101010101"]]],"refresh":["09090909090909090909090909090909"],"slice":[["09090909090909090909090909090909",["_id"]]],"sample":"limit=10"},"inputs":[{"table":4,"ordered":false,"producers":[[2,"10.0.0.2:7000"]]}],"env":{"bundle":"b1","lock":"02020202020202020202020202020202","workers":[{"name":"gpu","ops":[{"op":"embed","graph":null},{"op":"train","graph":"g"}],"env":"env.lock","cpu":2.5,"gpu":1.0,"memory":"8G","count":2,"hosts":["h1"]}],"seed_ranks":true},"ttl_ms":15000}}
+{"Lease":{"job":"job-3","generation":1,"table":3,"work":{"System":{"Sweep":{"before":100}}},"heads":[["t",3,7],["u",4,null]],"lance":[[3,6]],"state":{"files":[{"table_id":3,"id":16,"fragment":16,"column_name":null,"op_key":null,"value_type":null,"version":7,"rows":3,"tail_start":600,"tail_end":650}],"recipes":[{"table_id":3,"column_name":"y","op_key":"09090909090909090909090909090909","job":"job-2","defined":5,"args":["x"]}],"coverage":[{"table_id":3,"fragment":16,"column_name":"y","op_key":"09090909090909090909090909090909","files_read":"f16","sample":null}],"cache":[["09090909090909090909090909090909",[{"table":3,"file":17,"tail":{"start":800,"end":880}}]]],"id_runs":[{"table":3,"file":16,"tail":{"start":600,"end":650}}],"keeps":[["09090909090909090909090909090909",["01010101010101010101010101010101"]]]},"followers":[{"generation":2,"node":"n2","addr":"10.0.0.2:7000"}],"blocks":{"start":5,"end":6},"ids":{"start":16,"end":32},"region":{"fragments":[16],"bucket":[0,4],"rank":null,"session":null,"only":null},"options":{"follow":true,"limit":10,"keep":[["09090909090909090909090909090909",["01010101010101010101010101010101"]]],"refresh":["09090909090909090909090909090909"],"slice":[["09090909090909090909090909090909",["_id"]]],"sample":"limit=10"},"inputs":[{"table":4,"ordered":false,"producers":[[2,"10.0.0.2:7000"]]}],"env":{"bundle":"b1","lock":"02020202020202020202020202020202","workers":[{"name":"gpu","ops":[{"op":"embed","graph":null},{"op":"train","graph":"g"}],"env":"env.lock","cpu":2.5,"gpu":1.0,"memory":"8G","count":2,"hosts":["h1"]}],"seed_ranks":true},"ttl_ms":15000}}
+{"Ended":{"generation":1,"last":[],"outcome":{"Failed":{"kind":"Oom","message":"worker killed"}}}}

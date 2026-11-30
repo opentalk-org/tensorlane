@@ -124,6 +124,50 @@ impl CellRun {
     }
 }
 
+/// Row columns of user tables, typed once. `_rowaddr` (u64) and `__fg_weight` (i8) never reach
+/// storage.
+pub fn row_column(name: &str) -> Option<DataType> {
+    let utf8 = DataType::Utf8;
+    Some(match name {
+        "_id" | "_job" | "_parent" | "_call" | "_source" | "__fg_type" => utf8,
+        "_pos" => crate::ids::pos_type(),
+        "__fg_h" => DataType::FixedSizeBinary(WIDTH as i32),
+        "_cursor" => DataType::Struct(
+            [("table", utf8), ("version", DataType::UInt64), ("pass", DataType::UInt32)]
+                .into_iter()
+                .chain([("offset", DataType::UInt64)])
+                .map(|(n, t)| Field::new(n, t, false))
+                .collect(),
+        ),
+        "_rowaddr" => DataType::UInt64,
+        "__fg_weight" => DataType::Int8,
+        _ => return None,
+    })
+}
+
+/// The body of `Msg::Ids`: a part's `_id` hashes, sorted by `id`.
+pub fn ids_schema() -> Schema {
+    let pos = Field::new("pos", crate::ids::pos_type(), false);
+    let id = Field::new("id", DataType::FixedSizeBinary(WIDTH as i32), false);
+    let (file, row) =
+        (Field::new("file", DataType::UInt64, false), Field::new("row", DataType::UInt32, false));
+    Schema::new(vec![id, pos, file, row])
+}
+
+/// A blob column's `at` (O-D3): pack id u32 LE ‖ offset u48 LE ‖ length u48 LE.
+pub fn blob_at(span: Span) -> [u8; 16] {
+    let mut at = [0; 16];
+    at[..4].copy_from_slice(&(span.pack.0 as u32).to_le_bytes());
+    at[4..10].copy_from_slice(&span.off.to_le_bytes()[..6]);
+    at[10..].copy_from_slice(&span.len.to_le_bytes()[..6]);
+    at
+}
+
+pub fn blob_span(at: &[u8; 16]) -> Span {
+    let n = |r: Range<usize>| at[r].iter().rev().fold(0u64, |n, &b| n << 8 | u64::from(b));
+    Span { pack: FileId(n(0..4)), off: n(4..10), len: n(10..16) }
+}
+
 pub const PAGE: usize = 16 * 1024;
 pub const TRAILER: usize = 24;
 const BLOCK: usize = 32;
@@ -143,7 +187,7 @@ pub struct Row {
 }
 
 /// Cell cache: `n` rows of `file` from `row`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Loc {
     pub file: FileId,
     pub row: u32,

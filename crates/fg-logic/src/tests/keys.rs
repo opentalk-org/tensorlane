@@ -69,3 +69,32 @@ fn seed_derivation_matches_golden_vectors() {
     assert!(links.iter().all(|s| *s != seed(&cell)) && links[0] != links[1]);
     assert_eq!(seed(&cell), seed(&cell), "deterministic");
 }
+
+/// Each `derive` golden line (computed by Python's `walker.derive`) names its function and args.
+#[test]
+fn derived_keys_match_golden_vectors() {
+    let derived = golden("derive");
+    assert_eq!(derived.len(), 10);
+    for (i, line) in &derived {
+        let a: Vec<&str> = i["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
+        let n = |s: &str| s.parse::<u64>().unwrap();
+        let got = match i["fn"].as_str().unwrap() {
+            "recipe" => recipe_key(&a[0].parse().unwrap(), &hex(&i["args"][1])),
+            "stream" => stream_key(TableId(n(a[0])), Some(a[1]).filter(|c| !c.is_empty())),
+            "bucket" => bucket_key(&a[0].parse().unwrap(), n(a[1]) as u32),
+            "group" => group_key(&a[0].parse().unwrap(), n(a[1]) as u32),
+            "row_stamp" => row_stamp(a[0].parse().unwrap(), n(a[1])),
+            "child_stamp" => child_stamp(&a[0].parse().unwrap(), n(a[1])),
+            "yield_stamp" => yield_stamp(&a[0].parse().unwrap(), &a[1].parse::<Key>().unwrap().0, n(a[2])),
+            "id" => id_hash(a[0]),
+            _ => {
+                let ids: arrow_array::ArrayRef =
+                    std::sync::Arc::new(arrow_array::StringArray::from(vec!["a", "b"]));
+                let x: arrow_array::ArrayRef =
+                    std::sync::Arc::new(arrow_array::Int64Array::from(vec![Some(1), None]));
+                literal_digest(&RecordBatch::try_from_iter([("x", x), ("_id", ids)]).unwrap()).unwrap()
+            }
+        };
+        assert_eq!(got, key(&line["key"]), "{line}");
+    }
+}

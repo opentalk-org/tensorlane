@@ -212,7 +212,8 @@ impl<'a> Driver<'a> {
         };
         let op = &self.stage.op;
         let (op_key, seed, lang, entry) = (op.op_key, keys::seed(&key), op.lang.clone(), op.entry.clone());
-        let call = Call { op_key, call_key: key, seed, lang, entry, args };
+        let (instance, method, streams, tmpdir) = (None, None, vec![], String::new());
+        let call = Call { op_key, call_key: key, seed, lang, entry, args, instance, method, streams, tmpdir };
         match self.slots.call(call).await {
             Ok(Msg::Batch(b)) if b.num_rows() == rows.len() && b.num_columns() > 0 => Ok(b.column(0).clone()),
             Ok(Msg::Batch(b)) => {

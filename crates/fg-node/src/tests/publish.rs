@@ -26,7 +26,7 @@ fn run(offsets: &[u32], cuts: &[usize]) -> CellRun {
 
 async fn next(s: &Stream) -> Part {
     let Some(Msg::Part(part)) = s.recv().await.unwrap() else { panic!("a part") };
-    part
+    *part
 }
 
 #[tokio::test]
@@ -50,8 +50,8 @@ async fn parts_carry_refs_voids_records_and_open_deps() {
     );
     assert_eq!((&part.voids, &part.errors), (&vec![(FileId(5), vec![7])], &errors));
     assert_eq!(part.deps, [FileId(4)], "only files no notice showed committed");
-    let wire = Msg::decode(Msg::Part(part.clone()).encode().unwrap().into()).unwrap();
-    assert_eq!(wire, Msg::Part(part));
+    let wire = Msg::decode(Msg::Part(Box::new(part.clone())).encode().unwrap().into()).unwrap();
+    assert_eq!(wire, Msg::Part(Box::new(part)));
 }
 
 #[tokio::test]
