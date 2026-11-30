@@ -229,8 +229,9 @@ type Edges = Vec<(GenId, Stream)>;
 
 /// Pushes the lease's output to the followers of its table (O-D5), then forwards it to `out`. Each
 /// follower gets an `edge/<writer>/<table>/<follower>` stream that starts with `Push`; `followers`
-/// replaces the set, closing the streams of followers that left. A follower whose stream fails is
-/// dropped: it replays from the store.
+/// replaces the set, closing the streams of followers that left. A follower's queue is its edge's
+/// credit (bytes sent and not yet read): a message that does not fit fails the edge, and so does a
+/// failed send, so a slow follower never stalls the output; it replays from the store.
 pub(crate) async fn push(
     (writer, table): (GenId, TableId),
     dial: Dial,
@@ -245,8 +246,10 @@ pub(crate) async fn push(
                 let Some(msg) = msg else { break };
                 let mut kept = vec![];
                 for (f, edge) in edges {
-                    if edge.send(msg.clone()).await.is_ok() {
+                    if fits(&edge, &msg) && edge.send(msg.clone()).await.is_ok() {
                         kept.push((f, edge));
+                    } else {
+                        edge.fail("the follower fell behind: replay from the store").await;
                     }
                 }
                 edges = kept;
@@ -279,6 +282,15 @@ pub(crate) async fn push(
     for (_, edge) in edges {
         edge.close().await;
     }
+}
+
+/// Whether `msg` fits the edge's credit: a batch's bytes plus room for its framing.
+fn fits(edge: &Stream, msg: &Msg) -> bool {
+    let bytes = match msg {
+        Msg::Rows { batch, .. } => batch.get_array_memory_size() as u64,
+        _ => 0,
+    };
+    edge.credit() >= bytes + (64 << 10)
 }
 
 /// Dials a peer's data address: a unix socket path. TCP peers need the node's TLS (N-host).

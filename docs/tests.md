@@ -4,7 +4,7 @@ This plan lists every test of the from-scratch runtime before any code exists. I
 
 ## Rules
 
-- **Hard cap: 15,500 test lines** (Rust, Python and helpers, speed suite included). This plan allocates 15,067 lines to 498 tests (see the summary), which leaves 35 lines of headroom. A new test replaces a test in its group or fits within its group's budget. A group never borrows from another group without the change being made here first.
+- **Hard cap: 15,500 test lines** (Rust, Python and helpers, speed suite included). This plan allocates 15,067 lines to 499 tests (see the summary), which leaves 35 lines of headroom. A new test replaces a test in its group or fits within its group's budget. A group never borrows from another group without the change being made here first.
 - **Max 400 lines per test file.** Every file below has a budget. No file spans two MVPs. A feature added in a later MVP gets its own product file, and so its own test file (for example `crates/fg-logic/src/tests/chain.rs`).
 - **One behaviour, one place, at the lowest level that can show it.**
   - Pure rules go in unit tests: positions, keys, decisions, merges, formats, fencing checks, refusals and validation.
@@ -181,7 +181,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `exceptions_cross_with_type_message_and_traceback` — a raised exception is serialized with its type, message and traceback; an unpicklable one falls back to text; stdin is `/dev/null`; fd capture marks of concurrent calls may arrive in any order.
 - `worker_seeds_generators_from_the_call_seed` — table: `random`, the legacy `numpy.random` global (seed mod 2³²) and `torch` are seeded only once imported; a module imported later is seeded at import; a `Batch` call takes its first row's seed.
 
-### MVP 1 · Unit, Rust — 2,576 lines, 83 tests
+### MVP 1 · Unit, Rust — 2,603 lines, 84 tests
 
 `crates/fg-model/src/tests/ids.rs` — **120 lines**
 - `id_formats_round_trip` — job, call, generation and file ids (`f<id>`, `c<id>`) encode, parse and order.
@@ -324,9 +324,10 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `arguments_are_one_column_per_parameter_and_constants_key_the_cell` — K10 argument batch; constants enter every cell key.
 - `children_get_ids_positions_parents_and_stamps` — `key=` else parent `_id/i`; `_pos = P++[i]`; `__fg_h`.
 
-`crates/fg-node/src/tests/upload.rs` — **65 lines**
+`crates/fg-node/src/tests/upload.rs` — **92 lines**
 - `upload_window_is_the_outbox` — a full window asks for a `now` round; there is no second queue; `depth` is the share held.
 - `rows_are_pushed_to_each_follower_on_its_edge` (O-D5) — `Push` opens `edge/<writer>/<table>/<follower>`; a follower that leaves is closed.
+- `a_follower_that_never_reads_is_failed_and_the_output_goes_on` (O-D5) — a full edge fails, so the follower replays from the store.
 
 `crates/fg-node/src/tests/procs.rs` — **78 lines**
 - `spawn_sets_session_deathsig_and_oom_score` — `setsid`, `PDEATHSIG` and `oom_score_adj=1000` are set; the node is the subreaper.
@@ -474,9 +475,9 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 
 Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart after an edit, early cutoff, crash restart) and `_cursor`; `Table.of` and `.result`; `Batch` and OOM split; retries and failed rows; `keep=`, `refresh=` and `limit=`; row-local and set-based views; live joins; edits during runs; multi-writer tables; graphs; `Value` arguments.
 
-### MVP 3 · Integration, Python — 1,429 lines, 69 tests
+### MVP 3 · Integration, Python — 1,402 lines, 69 tests
 
-`tests/test_expand.py` — **140 lines**
+`tests/test_expand.py` — **113 lines**
 - `children_ids_parents_and_order` — `key=` gives `_id`; without it `_id` is the parent `_id` plus an index; `_parent` and `_pos = P++[i]` follow parent order.
 - `deleting_a_parent_removes_its_children` — and the children's downstream cells.
 - `duplicate_child_id_fails_the_job_with_a_reason` — duplicates across parents, or a new parent yielding an existing id, fail naming both; a deleted parent's ids are free again. Conformance "Duplicate identity", generated half.
@@ -1122,13 +1123,13 @@ Tests and lines per MVP and level. The lines are the file budgets above. Python 
 
 | MVP | Integration, Python | Integration, Rust | Unit, Python | Unit, Rust | Speed | Total |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1. Local core | 59 · 1,335 | 13 · 615 | 16 · 480 | 84 · 2,591 | — | 172 · 5,021 |
+| 1. Local core | 59 · 1,335 | 13 · 615 | 16 · 480 | 85 · 2,618 | — | 173 · 5,048 |
 | 2. Cluster | 55 · 1,265 | 10 · 440 | — | 20 · 720 | 7 · 335 | 92 · 2,760 |
-| 3. All op shapes | 69 · 1,429 | 8 · 385 | 5 · 120 | 26 · 885 | 3 · 90 | 111 · 2,909 |
+| 3. All op shapes | 69 · 1,402 | 8 · 385 | 5 · 120 | 26 · 885 | 3 · 90 | 111 · 2,882 |
 | 4. Continuous | 42 · 1,020 | 4 · 160 | 1 · 50 | 11 · 303 | 3 · 70 | 61 · 1,603 |
 | 5. Operations | 36 · 1,003 | 6 · 280 | — | 17 · 724 | 3 · 80 | 62 · 2,087 |
 | Shared helpers | 225 | 200 (`fg-testkit`) | 40 | (in `fg-testkit`) | 120 | 585 |
-| **Total** | **261 · 6,277** | **41 · 2,080** | **22 · 690** | **158 · 5,223** | **16 · 695** | **498 · 15,067** |
+| **Total** | **261 · 6,250** | **41 · 2,080** | **22 · 690** | **159 · 5,250** | **16 · 695** | **499 · 15,067** |
 
 Cells read "tests · lines". The helper row has lines only.
 
@@ -1141,11 +1142,11 @@ Per crate or directory (unit plus Rust integration test budgets, excluding helpe
 | `fg-link` | 400 | 2,130 |
 | `fg-store` | 1,635 | 10,280 |
 | `fg-coordinator` | 675 | 7,500 |
-| `fg-node` | 1,313 | 14,575 |
+| `fg-node` | 1,340 | 14,575 |
 | `fg-embed` (cross-crate integration) | 1,150 | 150 |
 | `fg`, `fg-py` | 80 | 1,630 |
 | `python/tests` (client and worker units) | 650 | 4,515 |
-| `tests/` (Python integration) | 6,262 | — |
+| `tests/` (Python integration) | 6,235 | — |
 | `benches/speed` | 575 | — |
 | Helpers | 585 | — |
 | **Total** | **15,067** | **46,930** |

@@ -1,4 +1,5 @@
 use super::*;
+use fg_link::Stream;
 use fg_model::wire::Follower;
 use fg_model::wire::Round;
 use futures::FutureExt;
@@ -41,25 +42,51 @@ async fn ids_come_from_the_block_and_refill_on_acks() {
     assert_eq!(next.await, FileId(7));
 }
 
-#[tokio::test]
-async fn rows_are_pushed_to_each_follower_on_its_edge() {
+type Pushing = (mpsc::Sender<Msg>, mpsc::Sender<Vec<Follower>>, mpsc::Receiver<Msg>, Stream);
+
+/// A push from gen 1 of table 2 with follower gen 7 on its edge.
+async fn pushing() -> (Pushing, tokio::task::JoinHandle<()>) {
     let (mine, theirs) = fg_link::pair(fg_link::Carrier::Mem(Default::default())).await.unwrap();
     let mine = std::sync::Mutex::new(Some(mine));
-    let dial: Dial = Arc::new(move |_| {
-        let link = mine.lock().unwrap().take().expect("one dial per address");
-        Box::pin(async move { Ok(link) })
-    });
-    let ((rows, pushed), (set, followers), (out, mut forwarded)) =
-        (mpsc::channel(4), mpsc::channel(4), mpsc::channel(4));
-    tokio::spawn(push((GenId(1), TableId(2)), dial, pushed, followers, out));
-    let f = |g| Follower { generation: GenId(g), node: "n".into(), addr: "a".into() };
-    set.send(vec![f(7)]).await.unwrap();
-    let edge = theirs.accept().await.unwrap();
+    let dial: Dial =
+        Arc::new(move |_| Box::pin(std::future::ready(Ok(mine.lock().unwrap().take().unwrap()))));
+    let ((rows, pushed), (set, followers), (out, forwarded)) =
+        (mpsc::channel(1), mpsc::channel(1), mpsc::channel(1));
+    let push = tokio::spawn(push((GenId(1), TableId(2)), dial, pushed, followers, out));
+    set.send(vec![Follower { generation: GenId(7), node: "n".into(), addr: "a".into() }]).await.unwrap();
+    ((rows, set, forwarded, theirs.accept().await.unwrap()), push)
+}
+
+#[tokio::test]
+async fn rows_are_pushed_to_each_follower_on_its_edge() {
+    let ((rows, set, mut forwarded, edge), _) = pushing().await;
     assert_eq!(edge.name(), "edge/1/2/7");
     assert_eq!(edge.recv().await.unwrap(), Some(Msg::Push(Push { table: TableId(2), writer: GenId(1) })));
-    rows.send(Msg::Mark(fg_model::wire::Mark::End)).await.unwrap();
-    assert_eq!(edge.recv().await.unwrap(), Some(Msg::Mark(fg_model::wire::Mark::End)));
-    assert_eq!(forwarded.recv().await, Some(Msg::Mark(fg_model::wire::Mark::End)), "and to `out`");
+    let end = Msg::Mark(fg_model::wire::Mark::End);
+    rows.send(end.clone()).await.unwrap();
+    assert_eq!(edge.recv().await.unwrap(), Some(end.clone()));
+    assert_eq!(forwarded.recv().await, Some(end), "and to `out`");
     set.send(vec![]).await.unwrap();
     assert_eq!(edge.recv().await.unwrap(), None, "a follower that left is closed");
+}
+
+#[tokio::test]
+async fn a_follower_that_never_reads_is_failed_and_the_output_goes_on() {
+    let ((rows, _set, mut forwarded, edge), push) = pushing().await;
+    let column = Arc::new(arrow_array::UInt64Array::from(vec![0u64; 1 << 20])) as _;
+    let batch = arrow_array::RecordBatch::try_from_iter([("b", column)]).unwrap();
+    let sends = 2 * fg_link::STREAM_CREDIT / (8 << 20);
+    let feed = async move {
+        for _ in 0..sends {
+            rows.send(Msg::Rows { batch: batch.clone(), file: FileId(1) }).await.unwrap();
+        }
+    };
+    let drain = async { while forwarded.recv().await.is_some() {} };
+    let done = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(feed, drain, push) });
+    assert!(done.await.is_ok(), "a follower that never reads stalls the output");
+    let (mut got, mut end) = (0, edge.recv().await);
+    while let Ok(Some(_)) = end {
+        (got, end) = (got + 1, edge.recv().await);
+    }
+    assert!(end.is_err() && got <= sends, "its edge fails early, so it replays from the store");
 }
