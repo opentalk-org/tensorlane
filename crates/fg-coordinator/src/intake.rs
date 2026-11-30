@@ -11,8 +11,9 @@
 //!   earlier one: at most an outbox window. No state grows with the rows or parts committed.
 
 use crate::blocks::IdGrant;
-use fg_model::ids::{FileId, GenId, JobId, TableId};
-use fg_model::wire::Part;
+use crate::validate::At;
+use fg_model::ids::{FileId, GenId, JobId, Key, TableId};
+use fg_model::wire::{Committed, Part};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
@@ -44,12 +45,27 @@ pub struct Ack {
 /// A publish stream `(gen, table)`.
 pub type StreamId = (GenId, TableId);
 
+/// A received part with its `_id` hashes (`Msg::Ids`, sorted) and the `_id` version its writer
+/// probed.
+#[derive(Clone, Debug)]
+pub struct Pending {
+    pub part: Part,
+    pub ids: Vec<(Key, At)>,
+    pub probed: u64,
+}
+
+impl From<Part> for Pending {
+    fn from(part: Part) -> Pending {
+        Pending { part, ids: vec![], probed: 0 }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Stream {
     pub(crate) committed: u64,
     received: u64,
     /// Received, uncommitted parts in seq order.
-    pub(crate) pending: Vec<Part>,
+    pub(crate) pending: Vec<Pending>,
 }
 
 /// Committed file ids of one generation: every granted id below `low` (in grant order), plus
@@ -87,7 +103,9 @@ impl Intake {
         self.gens.insert(g_id, g);
     }
 
-    pub fn accept(&mut self, part: Part) -> Result<Answer, Refusal> {
+    pub fn accept(&mut self, p: impl Into<Pending>) -> Result<Answer, Refusal> {
+        let p = p.into();
+        let part = &p.part;
         let g = self.gens.get_mut(&part.generation).ok_or(Refusal::Unknown(part.generation))?;
         let s = g.streams.get(&part.table);
         let (committed, received) = s.map_or((0, 0), |s| (s.committed, s.received));
@@ -105,15 +123,20 @@ impl Intake {
         }
         let s = g.streams.entry(part.table).or_default();
         s.received = part.seq;
-        s.pending.push(part);
+        s.pending.push(p);
         Ok(Answer::Queued)
     }
 
-    /// Refuses the generation's parts beyond what it has received.
-    pub fn fence(&mut self, g_id: GenId) {
-        if let Some(g) = self.gens.get_mut(&g_id) {
-            g.fenced = true;
-        }
+    /// Refuses the generation's parts beyond what it has received. Returns the frontier, the
+    /// received seq of each stream, the first time only: a gen is fenced once.
+    pub fn fence(&mut self, g_id: GenId) -> Option<Vec<(TableId, u64)>> {
+        let g = self.gens.get_mut(&g_id).filter(|g| !g.fenced)?;
+        g.fenced = true;
+        Some(g.streams.iter().map(|(t, s)| (*t, s.received)).collect())
+    }
+
+    pub fn fenced(&self, g_id: GenId) -> bool {
+        self.gens.get(&g_id).is_some_and(|g| g.fenced)
     }
 
     pub fn job(&self, g_id: GenId) -> Option<JobId> {
@@ -165,15 +188,36 @@ impl Intake {
     }
 
     /// Removes the first `n` pending parts of `stream`.
-    pub(crate) fn take(&mut self, (g_id, table): StreamId, n: usize) -> Vec<Part> {
+    pub(crate) fn take(&mut self, (g_id, table): StreamId, n: usize) -> Vec<Pending> {
         let s = self.gens.get_mut(&g_id).and_then(|g| g.streams.get_mut(&table));
         s.map(|s| s.pending.drain(..n).collect()).unwrap_or_default()
+    }
+
+    /// Drops the parts a fenced gen published that could not close.
+    pub(crate) fn drop_pending(&mut self, g_id: GenId) {
+        for s in self.gens.get_mut(&g_id).into_iter().flat_map(|g| g.streams.values_mut()) {
+            s.pending.clear();
+        }
+    }
+
+    /// The committed state of stream `(g, table)`, for notices.
+    pub(crate) fn state(&self, g_id: GenId, table: TableId) -> Option<Committed> {
+        let g = self.gens.get(&g_id)?;
+        let (seq, low, above) =
+            (g.streams.get(&table)?.committed, g.files.low, g.files.above.iter().copied().collect());
+        Some(Committed { generation: g_id, table, seq, low, above })
+    }
+
+    /// Puts parts a round took and did not commit back in front of their stream.
+    pub(crate) fn untake(&mut self, (g_id, table): StreamId, parts: Vec<Pending>) {
+        let Some(s) = self.gens.get_mut(&g_id).and_then(|g| g.streams.get_mut(&table)) else { return };
+        s.pending.splice(0..0, parts);
     }
 
     /// Bytes of uncommitted files of `g_id`.
     pub fn pending_bytes(&self, g_id: GenId) -> u64 {
         let Some(g) = self.gens.get(&g_id) else { return 0 };
-        g.streams.values().flat_map(|s| &s.pending).map(part_bytes).sum()
+        g.streams.values().flat_map(|s| &s.pending).map(|p| part_bytes(&p.part)).sum()
     }
 
     /// Records the last seq of each stream of an ended lease.

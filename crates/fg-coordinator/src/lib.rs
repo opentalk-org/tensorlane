@@ -1,12 +1,12 @@
-//! Coordinator role: planning, leases with blocks and id blocks, commit rounds, edits, jobs and
-//! the one control handler that local mode (`fg-embed`) and the server call.
+//! Coordinator role: planning, leases with blocks and id blocks, commit rounds, edits, jobs,
+//! fences, notices and the one control handler that local mode (`fg-embed`) and the server call.
 //!
-//! The logic sits behind plain async functions and bounded channels, with no Link:
-//! - `control` answers a client `Rpc` (rows ride along as batches, both ways);
-//! - `publish` and `ended` take what a node sends; `Out` carries what goes to nodes: leases,
-//!   acks and fences, as the wire messages the caller sends over Link.
+//! - `serve_client` answers `rpc/<n>` streams through `control` and serves `notice`;
+//! - `serve_node` takes a node's `node`, `publish/*` and `notice` streams, and opens a
+//!   `lease/<gen>` stream on the node's link for each lease it places there (`leases`);
+//! - rows never pass through the coordinator except for edits and SQL (O-D5).
 //!
-//! State is per job, generation and stream, never per row. One background task runs rounds.
+//! State is per job, generation, node and stream, never per row. One background task runs rounds.
 
 #[cfg(debug_assertions)]
 extern crate fg_deps_dylib;
@@ -24,27 +24,28 @@ mod metrics;
 mod preflight;
 pub mod round;
 mod server;
+pub mod validate;
 
 use arrow_array::RecordBatch;
 use blocks::Blocks;
+use fg_model::Result;
 use fg_model::ids::{GenId, JobId, Key, TableId};
-use fg_model::record::{JobState, TableKind, Time};
-use fg_model::wire::{Ended, Lease, Part, Reply, Rpc};
-use fg_model::{Error, Result};
-use fg_store::{catalog::Catalog, objstore::Store, sql};
-use intake::{Answer, Intake, Refusal};
+use fg_model::record::{JobState, Time};
+use fg_model::wire::{Ended, Notice, Reply, Rpc};
+use fg_store::{catalog::Catalog, objstore::Store};
+use intake::{Answer, Intake, Pending, Refusal};
 pub use jobs::ControlError;
 use jobs::{Count, Event, Jobs};
-use lance::deps::datafusion::arrow::compute::concat_batches;
-use round::{Flight, Locks, Recent, Trigger};
+use round::{Flight, Locks, Trigger};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, broadcast};
 
-/// Messages to nodes in flight; senders wait beyond this.
-const OUT: usize = 1024;
+/// Notices kept for slow subscribers; one that falls further behind resubscribes.
+const NOTICES: usize = 256;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -58,21 +59,6 @@ pub struct Config {
     pub lease_ttl: Duration,
 }
 
-/// What the coordinator sends to nodes.
-#[derive(Debug)]
-pub enum Out {
-    Lease(Box<Lease>),
-    /// The stream `(generation, table)` is committed up to `seq`; `ids` refills (empty: none).
-    Ack {
-        generation: GenId,
-        table: TableId,
-        seq: u64,
-        ids: Range<u64>,
-    },
-    /// Stop the generation: its job was cancelled or failed.
-    Fence(GenId),
-}
-
 /// A control answer: the reply and, for SQL and `get`, its rows.
 #[derive(Debug)]
 pub struct ControlAnswer {
@@ -83,7 +69,10 @@ pub struct ControlAnswer {
 pub(crate) struct Run {
     submitted: Time,
     counts: BTreeMap<String, Count>,
+    /// Generations not yet drained, relets included.
     open: usize,
+    /// The op name of each column the job computes, for its failure records.
+    ops: BTreeMap<String, String>,
 }
 
 pub(crate) struct Shared {
@@ -93,14 +82,20 @@ pub(crate) struct Shared {
     jobs: Jobs,
     intake: Mutex<Intake>,
     flight: Mutex<Flight>,
-    recent: Mutex<Recent>,
     runs: Mutex<HashMap<JobId, Run>>,
     /// The columns running jobs define: `(table, column) → (job, op key)`.
     claims: Mutex<HashMap<(TableId, String), (JobId, Key)>>,
     locks: Locks,
-    out: mpsc::Sender<Out>,
+    fleet: Mutex<leases::Fleet>,
+    notices: broadcast::Sender<Notice>,
+    facts: facts::HeadCache,
     asked: Mutex<Option<Trigger>>,
     wake: Arc<Notify>,
+    closed: AtomicBool,
+    /// Rounds started, for relets.
+    started: AtomicU64,
+    /// The latest committed round's number, for notices.
+    round: AtomicU64,
     config: Config,
 }
 
@@ -108,125 +103,65 @@ pub(crate) struct Shared {
 pub struct Coordinator(Arc<Shared>);
 
 impl Coordinator {
-    /// Starts the coordinator over a store and catalog; the receiver yields what goes to nodes.
-    /// Jobs a previous host left queued or running are failed first.
-    pub async fn open(
-        store: Store,
-        catalog: Catalog,
-        config: Config,
-    ) -> Result<(Coordinator, mpsc::Receiver<Out>)> {
+    /// Starts the coordinator over a store and catalog. Jobs a previous host left queued or
+    /// running are failed first.
+    pub async fn open(store: Store, catalog: Catalog, config: Config) -> Result<Coordinator> {
         catalog.fail_unfinished().await?;
-        let (out, rx) = mpsc::channel(OUT);
         let blocks = Blocks::new(catalog.clone());
-        let (intake, flight, runs, claims) =
-            (Mutex::default(), Mutex::default(), Mutex::default(), Mutex::default());
-        let (asked, wake, jobs, locks) =
-            (Mutex::default(), Arc::default(), Jobs::default(), Locks::default());
         let s = Arc::new(Shared {
             store,
             catalog,
             blocks,
-            jobs,
-            intake,
-            flight,
-            recent: Mutex::default(),
-            runs,
-            claims,
-            locks,
-            out,
-            asked,
-            wake,
+            jobs: Jobs::default(),
+            intake: Mutex::default(),
+            flight: Mutex::default(),
+            runs: Mutex::default(),
+            claims: Mutex::default(),
+            locks: Locks::default(),
+            fleet: Mutex::default(),
+            notices: broadcast::channel(NOTICES).0,
+            facts: facts::HeadCache::default(),
+            asked: Mutex::default(),
+            wake: Arc::default(),
+            closed: AtomicBool::new(false),
+            started: AtomicU64::new(0),
+            round: AtomicU64::new(0),
             config,
         });
         tokio::spawn(rounds(Arc::downgrade(&s), s.wake.clone()));
-        Ok((Coordinator(s), rx))
+        Ok(Coordinator(s))
     }
 
     /// The one control handler: a client request and the rows that came with it.
     pub async fn control(&self, rpc: Rpc, rows: Vec<RecordBatch>) -> Result<ControlAnswer, ControlError> {
-        let s = &self.0;
-        let done = |rows| Ok(ControlAnswer { reply: Reply::Done, rows });
-        let cx = edits::Ctx { store: &s.store, catalog: &s.catalog, blocks: &s.blocks };
-        match rpc {
-            Rpc::Define { table } => {
-                let t = s.catalog.table(&table, TableKind::Editable).await?;
-                let _lock = s.locks.lock([t]).await;
-                edits::define(&cx, &table, &one(rows)?).await?;
-                done(vec![])
-            }
-            Rpc::Append { table } => {
-                let _lock = s.locks.lock([s.table(&table).await?]).await;
-                edits::append(&cx, &table, &one(rows)?).await?;
-                done(vec![])
-            }
-            Rpc::Update { table, id } => {
-                let _lock = s.locks.lock([s.table(&table).await?]).await;
-                edits::update(&cx, &table, &id, &one(rows)?).await?;
-                done(vec![])
-            }
-            Rpc::Delete { table, ids } => {
-                let _lock = s.locks.lock([s.table(&table).await?]).await;
-                edits::delete(&cx, &table, &ids).await?;
-                done(vec![])
-            }
-            Rpc::Run(submit) => {
-                Ok(ControlAnswer { reply: Reply::Job(s.submit(&submit.ir).await?), rows: vec![] })
-            }
-            Rpc::Wait { job, .. } => {
-                Ok(ControlAnswer { reply: Reply::State(self.wait(job).await?), rows: vec![] })
-            }
-            Rpc::Sql { query, .. } => done(sql::query(&s.store, &s.catalog, &query).await?),
-            Rpc::Get { table, column } => {
-                let quote = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
-                let q = format!("SELECT {} FROM {} ORDER BY _pos", quote(&column), quote(&table));
-                done(sql::query(&s.store, &s.catalog, &q).await?)
-            }
-            _ => todo!("C"),
-        }
+        control::control(&self.0, rpc, rows).await
     }
 
     /// The job's terminal state: from memory while this coordinator holds it, else the catalog.
     pub async fn wait(&self, job: JobId) -> Result<JobState> {
-        if let Some(status) = self.0.jobs.wait(job).await {
-            return Ok(status.state);
-        }
-        let record = self.0.catalog.job(job).await?;
-        Ok(record.ok_or_else(|| Error::NotFound(format!("{job}")))?.status)
+        Ok(self.0.status(job, control::Wait::End).await?.0)
     }
 
-    /// Takes a part from a node; the ack follows the round that commits it.
-    pub fn publish(&self, part: Part) -> Result<Answer, Refusal> {
-        let s = &self.0;
-        let mut intake = s.intake.lock().unwrap();
-        let pending = intake.pending_bytes(part.generation) + intake::part_bytes(&part);
-        let ask = round::trigger(&part, pending, s.config.window);
-        let answer = intake.accept(part)?;
-        drop(intake);
-        if let (Answer::Queued, Some(why)) = (answer, ask) {
-            s.kick(why);
-        }
-        Ok(answer)
+    /// Serves one client link: `rpc/*` and `notice` streams, until the client is gone.
+    pub async fn serve_client(&self, link: fg_link::Link) -> Result<()> {
+        server::serve_client(&self.0, link).await
     }
 
-    /// A generation's lease ended after publishing `last` parts; its job ends once they commit.
-    pub fn ended(&self, Ended { generation, last, .. }: Ended) {
-        self.0.intake.lock().unwrap().end(generation, last.into_iter().collect());
-        self.0.kick(Trigger::JobEnd);
+    /// Serves one node link: `node`, `publish/*` and `notice` streams; leases go out on it.
+    pub async fn serve_node(&self, link: fg_link::Link) -> Result<()> {
+        server::serve_node(&self.0, link).await
     }
 
-    /// Serves one client link: `rpc/*` and `notice` streams.
-    pub async fn serve_client(&self, _link: fg_link::Link) -> Result<()> {
-        todo!("C")
-    }
-
-    /// Serves one node link: `node`, `lease/*`, `publish/*` and `notice` streams.
-    pub async fn serve_node(&self, _link: fg_link::Link) -> Result<()> {
-        todo!("C")
-    }
-
-    /// Stops rounds and releases the store lease.
+    /// Stops starting rounds, and fences every lease (no frontier).
     pub async fn shutdown(self) -> Result<()> {
-        todo!("C")
+        let s = self.0;
+        s.closed.store(true, Relaxed);
+        s.wake.notify_one();
+        let gens = s.fleet.lock().unwrap().gens();
+        for g in gens {
+            s.fence(g, fence::Why::Cancel).await;
+        }
+        Ok(())
     }
 
     /// Cancels a job: fences its generations; committed output stays.
@@ -236,21 +171,15 @@ impl Coordinator {
 }
 
 /// `fg server`: serves client and node links until the listeners close.
-pub async fn serve(_c: Coordinator, _clients: fg_link::Listener, _nodes: fg_link::Listener) -> Result<()> {
-    todo!("C")
-}
-
-/// The rows of a request as one batch.
-fn one(rows: Vec<RecordBatch>) -> Result<RecordBatch> {
-    let first = rows.first().ok_or_else(|| Error::Invalid("the request has no rows".into()))?;
-    Ok(concat_batches(&first.schema(), &rows)?)
+pub async fn serve(c: Coordinator, clients: fg_link::Listener, nodes: fg_link::Listener) -> Result<()> {
+    server::serve(c, clients, nodes).await
 }
 
 /// Runs rounds while the coordinator lives.
 async fn rounds(s: Weak<Shared>, wake: Arc<Notify>) {
     let mut last = Instant::now();
     loop {
-        let Some(s) = s.upgrade() else { return };
+        let Some(s) = s.upgrade().filter(|s| !s.closed.load(Relaxed)) else { return };
         let asked = s.asked.lock().unwrap().take();
         let interval = s.config.commit_interval;
         if round::due(asked, last.elapsed(), interval).is_some() {
@@ -273,8 +202,23 @@ impl Shared {
         self.wake.notify_one();
     }
 
-    async fn table(&self, name: &str) -> Result<TableId> {
-        self.catalog.table_id(name).await?.ok_or_else(|| Error::NotFound(format!("table {name:?}")))
+    /// Takes a part from a writer; the ack follows the round that commits it.
+    pub(crate) fn publish(&self, part: Pending) -> Result<Answer, Refusal> {
+        let mut intake = self.intake.lock().unwrap();
+        let pending = intake.pending_bytes(part.part.generation) + intake::part_bytes(&part.part);
+        let ask = round::trigger(&part.part, pending, self.config.window);
+        let answer = intake.accept(part)?;
+        drop(intake);
+        if let (Answer::Queued, Some(why)) = (answer, ask) {
+            self.kick(why);
+        }
+        Ok(answer)
+    }
+
+    /// A generation's lease ended after publishing `last` parts; its job ends once they commit.
+    pub(crate) fn ended(&self, Ended { generation, last, .. }: Ended) {
+        self.intake.lock().unwrap().end(generation, last.into_iter().collect());
+        self.kick(Trigger::JobEnd);
     }
 
     /// A new id block for `generation`, granted on an ack.
@@ -288,7 +232,8 @@ impl Shared {
     /// Ends every job whose generations have all committed their last parts.
     pub(crate) async fn end_drained(&self) {
         let drained = self.intake.lock().unwrap().drained();
-        for (_, job) in drained {
+        for (g, job) in drained {
+            self.release(g).await;
             let counts = {
                 let mut runs = self.runs.lock().unwrap();
                 let Some(run) = runs.get_mut(&job) else { continue };
@@ -305,26 +250,27 @@ impl Shared {
         self.stop(job, Event::Fail(why)).await;
     }
 
-    /// Fences the job's generations and ends it.
-    async fn stop(&self, job: JobId, event: Event) {
+    /// Fences the job's generations (once each, no frontier) and ends it.
+    pub(crate) async fn stop(&self, job: JobId, event: Event) {
         let gens = self.intake.lock().unwrap().gens_of(job);
         for g in gens {
-            {
-                let mut intake = self.intake.lock().unwrap();
-                intake.fence(g);
-                intake.end(g, BTreeMap::new());
-            }
-            let _ = self.out.send(Out::Fence(g)).await;
+            self.fence(g, fence::Why::Cancel).await;
+            self.intake.lock().unwrap().end(g, BTreeMap::new());
         }
         self.finish(job, event).await;
     }
 
     /// Records the job's terminal state; `wait` reports a record that could not be stored.
-    async fn finish(&self, job: JobId, event: Event) {
+    pub(crate) async fn finish(&self, job: JobId, event: Event) {
         let Some(run) = self.runs.lock().unwrap().remove(&job) else { return };
         self.claims.lock().unwrap().retain(|_, (j, _)| *j != job);
         let state = jobs::next(self.jobs.state(job).unwrap_or(JobState::Running), &event);
         let stored = self.catalog.put_job(&jobs::record(job, state, run.submitted)).await;
-        self.jobs.settle(job, state, stored);
+        let reason = match &event {
+            Event::Fail(why) => Some(why.clone()),
+            _ => None,
+        };
+        let state = self.jobs.settle(job, state, reason, stored);
+        self.notify(Notice { jobs: vec![(job, state)], ..Notice::default() });
     }
 }

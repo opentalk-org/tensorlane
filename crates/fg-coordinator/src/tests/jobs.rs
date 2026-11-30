@@ -29,8 +29,8 @@ async fn job_state_machine() {
     let jobs = Jobs::default();
     let (a, b) = (JobId(1), JobId(2));
     [a, b].into_iter().for_each(|j| jobs.begin(j));
-    jobs.settle(a, Succeeded, Ok(()));
-    jobs.settle(b, Succeeded, Err(fg_model::Error::Failed("disk full".into())));
+    jobs.settle(a, Succeeded, None, Ok(()));
+    jobs.settle(b, Succeeded, None, Err(fg_model::Error::Failed("disk full".into())));
     let (sa, sb) = (jobs.wait(a).await.unwrap(), jobs.wait(b).await.unwrap());
     assert_eq!((sa.state, sa.reason), (Succeeded, None));
     assert!(sb.state == Failed && sb.reason.unwrap().contains("disk full"));
@@ -39,7 +39,7 @@ async fn job_state_machine() {
     let c = JobId(3);
     jobs.begin(c);
     let waiter = jobs.wait(c);
-    jobs.settle(c, Partial, Ok(()));
+    jobs.settle(c, Partial, None, Ok(()));
     assert_eq!(waiter.await.unwrap().state, Partial);
     // A new host fails the jobs that a killed one left queued or running.
     let dir = tempfile::tempdir().unwrap();
@@ -71,7 +71,7 @@ async fn failure_records_become_one_errors_change() {
     let change = errors(&store, &catalog, &blocks, &[(job, &records)], op).await.unwrap().unwrap();
     fg_store::tables::commit(&store, &catalog, &[change]).await.unwrap();
     let q = "SELECT concat(job, ' ', op, ' ', message) FROM fg.errors";
-    let got = sql::query(&store, &catalog, q).await.unwrap();
+    let got = fg_store::sql::query(&store, &catalog, q).await.unwrap();
     assert_eq!(
         got[0].column(0).as_any().downcast_ref::<arrow_array::StringArray>().unwrap().value(0),
         "job-3 y_op x is 3"

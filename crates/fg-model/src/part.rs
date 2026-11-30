@@ -18,8 +18,6 @@ pub struct Part {
     pub cells: Vec<CellFile>,
     /// Data files (fragments) written.
     pub files: Vec<DataFile>,
-    /// Replaced by `Msg::Ids` before the part; removed when the coordinator switches.
-    pub ids: Vec<IdRow>,
     /// Retracted rows, resolved by the node: `(fragment, offsets)`.
     pub voids: Vec<(FileId, Vec<u32>)>,
     /// Files read live that the last notice had not shown committed.
@@ -44,7 +42,7 @@ pub struct Part {
 impl Default for Part {
     fn default() -> Part {
         let (generation, table, round, errors) = (crate::ids::GenId(0), TableId(0), Round::Interval, empty());
-        let (cells, files, ids, voids, deps, packs) = (vec![], vec![], vec![], vec![], vec![], vec![]);
+        let (cells, files, voids, deps, packs) = (vec![], vec![], vec![], vec![], vec![]);
         let (chains, links, parents, values, sample, pending) =
             (vec![], vec![], vec![], vec![], None, vec![]);
         let seq = 0;
@@ -54,7 +52,6 @@ impl Default for Part {
             seq,
             cells,
             files,
-            ids,
             voids,
             deps,
             round,
@@ -100,14 +97,6 @@ pub struct DataFile {
     pub tail: Range<u64>,
     pub columns: Vec<(String, String)>,
     pub extra: Vec<TailRun>,
-}
-
-/// One new row's `_id` hash, its position and its address.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct IdRow {
-    pub id: Key,
-    pub pos: Pos,
-    pub at: Row,
 }
 
 /// When a part wants its round.

@@ -27,6 +27,8 @@ pub enum Counter {
     Gen,
     /// `[block, i]` position blocks of one table.
     Block(TableId),
+    /// Commit rounds, for notices.
+    Round,
 }
 
 impl Counter {
@@ -35,6 +37,7 @@ impl Counter {
             Counter::Job => "jobs".into(),
             Counter::Gen => "gens".into(),
             Counter::Block(t) => format!("blocks/{}", t.0),
+            Counter::Round => "rounds".into(),
         }
     }
 }

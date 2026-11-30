@@ -1,31 +1,25 @@
-//! Jobs: planning a submitted graph IR, the job state machine, and the in-memory states that
-//! `wait` reads.
-//!
-//! Planning decodes the IR, selects what runs and what is read, fetches the facts refusals need
-//! (the recorded recipe or input of each column of the graph's tables, the tables each view
-//! reads) in one pass over the catalog and head cache, and applies `fg_logic::refuse`. A refusal
-//! is a typed `PlanError`, so callers raise it as a planning error; no job row exists for it.
+//! Jobs: submitting a planned graph (`facts::plan`) as leases, the job state machine, and the
+//! in-memory states that `wait` reads. A refusal is a typed `PlanError`, so callers raise it as a
+//! planning error; no job row exists for it.
 //!
 //! States: queued → running → succeeded, partial, failed or cancelled; terminal states never
 //! change. An op whose every row failed fails the job; some failed rows make it partial. A job
 //! record that cannot be stored fails the job, and `wait` reports why.
 
 use crate::blocks::{Blocks, IdGrant};
-use crate::{Out, Run, Shared};
+use crate::facts;
+use crate::{Run, Shared};
 use arrow_array::RecordBatch;
-use datafusion::common::config::Dialect;
-use datafusion::prelude::SessionContext;
-use fg_logic::ir::{GraphSpec, LeaseIr, Name, Node, Selection};
-use fg_logic::refuse::{self, Facts, PlanError, Recorded};
+use fg_logic::ir::{LeaseIr, Name, Node};
+use fg_logic::refuse::PlanError;
 use fg_model::ids::{FileId, JobId, Key, Pos, TableId};
-use fg_model::record::{Args, Job, JobState, TableKind, Time};
+use fg_model::record::{Args, Job, JobState, Recipe, TableKind, Time};
 use fg_model::wire::{Lease, Work};
 use fg_model::{Error, Result};
 use fg_store::tables::{self, Change};
-use fg_store::{catalog::Catalog, objstore::Store, sql, system};
-use lance::deps::datafusion;
+use fg_store::{catalog::Catalog, objstore::Store, system};
 use lance::deps::datafusion::arrow::compute::concat_batches;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use tokio::sync::watch;
@@ -100,23 +94,31 @@ impl Jobs {
         self.0.lock().unwrap().states.insert(job, watch::channel(status).0);
     }
 
-    /// Ends `job` in `state` once `stored` tells whether its record was stored.
-    pub fn settle(&self, job: JobId, state: JobState, stored: Result<()>) {
+    /// Ends `job` in `state` (failed for `reason`) once `stored` tells whether its record was
+    /// stored; returns the state it ends in.
+    pub fn settle(
+        &self,
+        job: JobId,
+        state: JobState,
+        reason: Option<String>,
+        stored: Result<()>,
+    ) -> JobState {
         let status = match stored {
-            Ok(()) => Status { state, reason: None },
+            Ok(()) => Status { state, reason },
             Err(e) => {
                 let reason = Some(format!("the job record could not be stored: {e}"));
                 Status { state: JobState::Failed, reason }
             }
         };
-        let mut inner = self.0.lock().unwrap();
-        let Some(tx) = inner.states.get(&job) else { return };
+        let (mut inner, state) = (self.0.lock().unwrap(), status.state);
+        let Some(tx) = inner.states.get(&job) else { return state };
         tx.send_replace(status);
         inner.ended.push_back(job);
         while inner.ended.len() > KEPT {
             let old = inner.ended.pop_front().expect("over KEPT");
             inner.states.remove(&old);
         }
+        state
     }
 
     pub fn state(&self, job: JobId) -> Option<JobState> {
@@ -128,6 +130,11 @@ impl Jobs {
         let mut rx = self.0.lock().unwrap().states.get(&job)?.subscribe();
         let status = rx.wait_for(|s| terminal(s.state)).await.ok()?;
         Some(status.clone())
+    }
+
+    /// The status of `job` now; `None` when this coordinator does not hold it.
+    pub fn status(&self, job: JobId) -> Option<Status> {
+        self.0.lock().unwrap().states.get(&job).map(|tx| tx.borrow().clone())
     }
 }
 
@@ -152,6 +159,13 @@ pub fn record(id: JobId, status: JobState, submitted: Time) -> Job {
         bundle: None,
         client_host: None,
         pinned: false,
+        project_id: 1,
+        ir: None,
+        targets: "[]".into(),
+        inputs: "[]".into(),
+        options: "{}".into(),
+        workers: "[]".into(),
+        error: None,
     }
 }
 
@@ -183,61 +197,6 @@ pub async fn errors(
     Ok(Some(Change { table: t, files: vec![file], deletes: vec![], job: Some(first.0) }))
 }
 
-/// A planned job: what runs, what is read, and the fixed input versions.
-#[derive(Debug)]
-pub struct Plan {
-    pub graph: GraphSpec,
-    pub selection: Selection,
-    /// Each existing table the graph names, with its head at planning.
-    pub heads: BTreeMap<String, (TableId, Option<u64>)>,
-}
-
-pub async fn plan(store: &Store, catalog: &Catalog, ir: &[u8]) -> Result<Plan, ControlError> {
-    let graph = GraphSpec::decode(ir)?;
-    let selection = graph.select();
-    let ctx = sql::context(store, catalog).await?;
-    let mut facts = Facts::default();
-    let mut names = BTreeSet::new();
-    for (name, node) in &graph.nodes {
-        names.extend(name.table().map(String::from));
-        match (name, node) {
-            (Name::Writer { source, .. }, _) => drop(names.insert(source.clone())),
-            (_, n @ Node::Value { .. }) => names.extend(n.streams().into_iter().map(String::from)),
-            (Name::View(v), Node::View { sql, .. }) => {
-                let reads = view_reads(&ctx, sql)?;
-                names.extend(reads.iter().cloned());
-                facts.view_reads.insert(v.clone(), reads);
-            }
-            _ => {}
-        }
-    }
-    let mut heads = BTreeMap::new();
-    for name in names {
-        let Some(t) = catalog.table_id(&name).await? else { continue };
-        heads.insert(name.clone(), (t, catalog.head(t).await?));
-        for r in catalog.recipes(t).await? {
-            facts.columns.insert((name.clone(), r.column_name), Recorded::Computed(r.op_key));
-        }
-        let table = ctx.table_provider(name.as_str()).await;
-        let table = table.map_err(|e| Error::Failed(format!("table {name}: {e}")))?;
-        for f in table.schema().fields() {
-            facts.columns.entry((name.clone(), f.name().clone())).or_insert(Recorded::Input);
-        }
-    }
-    refuse::check(&graph, &selection, &facts)?;
-    Ok(Plan { graph, selection, heads })
-}
-
-/// The user tables a view's SQL names.
-fn view_reads(ctx: &SessionContext, sql: &str) -> Result<BTreeSet<String>> {
-    let bad = |e: &dyn std::fmt::Display| Error::Invalid(format!("view {sql:?}: {e}"));
-    let state = ctx.state();
-    let statement = state.sql_to_statement(sql, &Dialect::Generic).map_err(|e| bad(&e))?;
-    let tables = state.resolve_table_references(&statement).map_err(|e| bad(&e))?;
-    let user = tables.iter().filter(|t| t.schema().is_none_or(|s| s != "fg"));
-    Ok(user.map(|t| t.table().to_owned()).collect())
-}
-
 /// An output table of a job: the nodes writing it and the recipes they define.
 struct Target {
     table: String,
@@ -247,31 +206,35 @@ struct Target {
 }
 
 impl Shared {
-    /// Plans `ir`, records the job and its recipes, and grants one lease per output table.
-    pub(crate) async fn submit(&self, ir: &[u8]) -> Result<JobId, ControlError> {
-        let plan = plan(&self.store, &self.catalog, ir).await?;
+    /// Plans `ir`, records the job and its changed recipes, and grants one lease per output
+    /// table that coverage does not already hold. A job with nothing to compute ends at once.
+    pub(crate) async fn submit(self: &Arc<Self>, ir: &[u8]) -> Result<JobId, ControlError> {
+        let plan = facts::plan(&self.store, &self.catalog, &self.facts, ir).await?;
         let mut outputs: BTreeMap<String, Vec<Name>> = BTreeMap::new();
         for name in &plan.selection.run {
             let table = name.table().ok_or_else(|| Error::Invalid("values run from MVP 3 on".into()))?;
             outputs.entry(table.to_owned()).or_default().push(name.clone());
         }
         let mut targets = vec![];
+        let mut ops = BTreeMap::new();
         for (table, names) in outputs {
             let t = self.output(&table, &names).await?;
             let recipe = |n: &Name| match (n, plan.graph.nodes.get(n)) {
                 (Name::Column { column, .. }, Some(node @ Node::Column { op, .. })) => {
                     let args = node.columns().into_iter().map(String::from).collect();
-                    Some((column.clone(), op.op_key, Args(args)))
+                    Some((column.clone(), op.op_key, Args(args), op.name.clone()))
                 }
                 _ => None,
             };
-            let recipes = names.iter().filter_map(recipe).collect();
+            let recipes: Vec<_> = names.iter().filter_map(recipe).collect();
+            ops.extend(recipes.iter().map(|r| (r.0.clone(), r.3.clone())));
+            let recipes = recipes.into_iter().map(|(c, k, a, _)| (c, k, a)).collect();
             targets.push(Target { table, t, names, recipes });
         }
         let job = self.blocks.job().await?;
         self.claim(job, &targets)?;
         let submitted = now();
-        let grants = match self.start(job, submitted, plan.graph, plan.heads, targets).await {
+        let grants = match self.start(job, submitted, &plan, targets).await {
             Ok(grants) => grants,
             Err(e) => {
                 self.claims.lock().unwrap().retain(|_, (j, _)| *j != job);
@@ -280,17 +243,20 @@ impl Shared {
             }
         };
         self.jobs.begin(job);
-        let run = Run { submitted, counts: BTreeMap::new(), open: grants.len() };
-        self.runs.lock().unwrap().insert(job, run);
         if grants.is_empty() {
-            self.finish(job, Event::End(vec![])).await;
+            self.claims.lock().unwrap().retain(|_, (j, _)| *j != job);
+            self.jobs.settle(job, JobState::Succeeded, None, Ok(()));
+            self.notify(fg_model::wire::Notice {
+                jobs: vec![(job, JobState::Succeeded)],
+                ..Default::default()
+            });
+            return Ok(job);
         }
+        let run = Run { submitted, counts: BTreeMap::new(), open: grants.len(), ops };
+        self.runs.lock().unwrap().insert(job, run);
         for (lease, ids) in grants {
             self.intake.lock().unwrap().lease(lease.generation, job, ids);
-            if self.out.send(Out::Lease(Box::new(lease))).await.is_err() {
-                self.stop(job, Event::Fail("no node takes leases".into())).await;
-                break;
-            }
+            self.grant(lease).await;
         }
         Ok(job)
     }
@@ -316,32 +282,46 @@ impl Shared {
         Ok(())
     }
 
-    /// Records the job, its recipes and its grants: blocks and id blocks persisted first.
+    /// Records the changed recipes, then the job with its grants (blocks and id blocks persisted
+    /// first), or the job as succeeded when coverage holds every output.
     async fn start(
         &self,
         job: JobId,
         submitted: Time,
-        graph: GraphSpec,
-        heads: BTreeMap<String, (TableId, Option<u64>)>,
+        plan: &facts::Plan,
         targets: Vec<Target>,
     ) -> Result<Vec<(Lease, IdGrant)>> {
-        self.catalog.put_job(&record(job, JobState::Queued, submitted)).await?;
         let heads: Vec<(String, TableId, Option<u64>)> =
-            heads.into_iter().map(|(n, (t, v))| (n, t, v)).collect();
+            plan.heads.iter().map(|(n, (t, v))| (n.clone(), *t, *v)).collect();
         let mut grants = vec![];
         for Target { t, names, recipes, .. } in targets {
+            let current = self.catalog.recipes(t).await?;
             for (column, op_key, args) in &recipes {
-                self.catalog.set_recipe(t, column, *op_key, args).await?;
+                let same = |r: &&Recipe| &r.column_name == column && r.op_key == *op_key && &r.args == args;
+                if !current.iter().any(|r| same(&r)) {
+                    self.catalog.set_recipe(t, column, *op_key, args).await?;
+                }
+            }
+            let columns = facts::columns_of(&plan.graph, &names);
+            let head = heads.iter().find(|h| h.1 == t).and_then(|h| h.2);
+            if let (Some(columns), Some(head)) = (&columns, head) {
+                let files = self.catalog.files(t, head).await?;
+                if facts::covered(&files, &self.catalog.coverage(t).await?, columns) {
+                    continue;
+                }
             }
             let (generation, mut ids) = (self.blocks.generation().await?, IdGrant::default());
             let first = self.blocks.ids(&mut ids).await?;
-            let ir = LeaseIr { graph: graph.clone(), run: names, read: vec![] }.encode();
-            let (mut lease, block) =
-                (Lease::new(job, generation, t, Work::Graph(ir), first), self.blocks.block(t).await?);
+            let ir = LeaseIr { graph: plan.graph.clone(), run: names, read: vec![] }.encode();
+            let mut lease = Lease::new(job, generation, t, Work::Graph(ir), first);
+            let block = self.blocks.block(t).await?;
             (lease.heads, lease.blocks) = (heads.clone(), block..block + 1);
+            lease.state = facts::lease_state(&self.catalog, t, &heads, &columns.unwrap_or_default()).await?;
+            lease.ttl_ms = self.config.lease_ttl.as_millis() as u64;
             grants.push((lease, ids));
         }
-        self.catalog.put_job(&record(job, JobState::Running, submitted)).await?;
+        let state = if grants.is_empty() { JobState::Succeeded } else { JobState::Running };
+        self.catalog.put_job(&record(job, state, submitted)).await?;
         Ok(grants)
     }
 
@@ -351,7 +331,9 @@ impl Shared {
         match names.iter().find(|n| !matches!(n, Name::Column { .. })) {
             Some(Name::View(_)) => self.catalog.table(table, TableKind::View).await,
             Some(_) => self.catalog.table(table, TableKind::Op).await,
-            None => self.table(table).await,
+            None => {
+                self.catalog.table_id(table).await?.ok_or_else(|| Error::NotFound(format!("table {table:?}")))
+            }
         }
     }
 }

@@ -1,1 +1,243 @@
-//! The coordinator server: client and node links, notices, relay. Owner: package C.
+//! The coordinator server: client and node links, the publish intake and notices.
+//!
+//! - `rpc/<n>` (client): `Rpc`, then its rows as `Batch`* up to `Mark::End` (or the client's
+//!   close); the answer is `Reply`, `Batch`*, `Mark::End`, or one `Failed`.
+//! - `node` (node): `Hello` is answered by `Welcome`; `Beat`s keep the node alive (K7).
+//! - `publish/<gen>/<table>` (node or writing client): `Ids` then `Part` for each seq, and
+//!   `Landed`; `Ack`s and `Refused` go back on the same stream.
+//! - `notice` (anyone): `Subscribe`, then a `Notice` per committed round, job end or fence. A
+//!   subscriber more than `NOTICES` behind has its stream failed and subscribes again.
+
+use crate::Shared;
+use crate::intake::{Answer, Pending};
+use crate::validate::id_rows;
+use fg_link::{Link, Listener, Stream};
+use fg_model::ids::{GenId, TableId};
+use fg_model::wire::{Committed, ErrorKind, Failure, Mark, Msg, Notice, Refused, Subscribe, Welcome};
+use fg_model::{Error, Result};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+use tokio::sync::broadcast::error::RecvError;
+
+pub(crate) async fn serve_client(s: &Arc<Shared>, link: Link) -> Result<()> {
+    let link = Arc::new(link);
+    while let Some(stream) = link.accept().await {
+        let s = s.clone();
+        tokio::spawn(async move { route(&s, stream).await });
+    }
+    Ok(())
+}
+
+pub(crate) async fn serve_node(s: &Arc<Shared>, link: Link) -> Result<()> {
+    let link = Arc::new(link);
+    let node = s.fleet.lock().unwrap().join(link.clone());
+    s.place_waiting().await;
+    while let Some(stream) = link.accept().await {
+        let s = s.clone();
+        tokio::spawn(async move {
+            match stream.name() {
+                "node" => hello(&s, node, stream).await,
+                _ => route(&s, stream).await,
+            }
+        });
+    }
+    s.node_lost(node).await;
+    Ok(())
+}
+
+/// `fg server`: one task per link, until a listener fails.
+pub(crate) async fn serve(c: crate::Coordinator, clients: Listener, nodes: Listener) -> Result<()> {
+    let node_side = c.clone();
+    let nodes = tokio::spawn(async move {
+        loop {
+            let link = nodes.accept().await?;
+            let c = node_side.clone();
+            tokio::spawn(async move { c.serve_node(link).await });
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), Error>(())
+    });
+    let served = async {
+        loop {
+            let link = clients.accept().await?;
+            let c = c.clone();
+            tokio::spawn(async move { c.serve_client(link).await });
+        }
+    };
+    let out: Result<()> = served.await;
+    nodes.abort();
+    out
+}
+
+/// Streams any peer may open.
+async fn route(s: &Arc<Shared>, stream: Stream) {
+    let name = stream.name().to_owned();
+    match name.split('/').collect::<Vec<_>>()[..] {
+        ["rpc", _] => rpc(s, stream).await,
+        ["notice"] => notices(s, stream).await,
+        ["publish", g, t] => match (g.parse(), t.parse()) {
+            (Ok(g), Ok(t)) => publish(s, (GenId(g), TableId(t)), stream).await,
+            _ => stream.fail(&format!("bad stream name {name}")).await,
+        },
+        _ => stream.fail(&format!("the coordinator serves no stream {name}")).await,
+    }
+}
+
+async fn rpc(s: &Arc<Shared>, stream: Stream) {
+    let Ok(Some(Msg::Rpc(rpc))) = stream.recv().await else {
+        return stream.fail("an rpc stream starts with Rpc").await;
+    };
+    let mut rows = vec![];
+    loop {
+        match stream.recv().await {
+            Ok(Some(Msg::Batch(b))) => rows.push(b),
+            Ok(Some(Msg::Mark(Mark::End)) | None) => break,
+            Ok(Some(_)) => return stream.fail("request rows are Batch messages").await,
+            Err(_) => return,
+        }
+    }
+    let answer: futures::future::BoxFuture<_> = Box::pin(crate::control::control(s, rpc, rows));
+    let answer = answer.await;
+    let sent = async {
+        match answer {
+            Ok(a) => {
+                stream.send(Msg::Reply(a.reply)).await?;
+                for b in a.rows {
+                    stream.send(Msg::Batch(b)).await?;
+                }
+                stream.send(Msg::Mark(Mark::End)).await
+            }
+            Err(e) => {
+                let failure = match &e {
+                    crate::ControlError::Plan(_) => Failure { kind: ErrorKind::Plan, message: e.to_string() },
+                    crate::ControlError::RecipeConflict { .. } => {
+                        Failure { kind: ErrorKind::Conflict, message: e.to_string() }
+                    }
+                    crate::ControlError::Fault(e) => e.failure(),
+                };
+                stream.send(Msg::Failed(failure)).await
+            }
+        }
+    };
+    if sent.await.is_ok() {
+        stream.close().await;
+    }
+}
+
+/// A node's `node` stream: `Hello` → `Welcome`, then beats.
+async fn hello(s: &Arc<Shared>, node: u64, stream: Stream) {
+    while let Ok(Some(msg)) = stream.recv().await {
+        match msg {
+            Msg::Hello(h) => {
+                let name = h.node.clone();
+                if let Some(n) = s.fleet.lock().unwrap().nodes.get_mut(&node) {
+                    n.hello = Some(h);
+                }
+                let ms = |d: std::time::Duration| d.as_millis() as u64;
+                let welcome = Welcome {
+                    node: name,
+                    cluster_version: crate::leases::VERSION.into(),
+                    commit_interval_ms: ms(s.config.commit_interval),
+                    beat_ms: ms(s.config.beat),
+                    lease_ttl_ms: ms(s.config.lease_ttl),
+                    stores: vec![],
+                };
+                if stream.send(Msg::Welcome(welcome)).await.is_err() {
+                    return;
+                }
+                s.place_waiting().await;
+            }
+            Msg::Beat(_) => {
+                if let Some(n) = s.fleet.lock().unwrap().nodes.get_mut(&node) {
+                    n.seen = std::time::Instant::now();
+                }
+            }
+            _ => return stream.fail("the node stream carries Hello and Beat").await,
+        }
+    }
+}
+
+/// One writer's publish stream: parts into the intake; committed resends and refusals answered
+/// at once, other acks after their round.
+async fn publish(s: &Arc<Shared>, id: (GenId, TableId), stream: Stream) {
+    let stream = Arc::new(stream);
+    s.fleet.lock().unwrap().publish(id, stream.clone());
+    let mut ids = None;
+    while let Ok(Some(msg)) = stream.recv().await {
+        let part = match msg {
+            Msg::Ids(i) => {
+                ids = Some(i);
+                continue;
+            }
+            Msg::Part(p) => *p,
+            // O-R9 late checkpoint PUTs come with MVP 3.
+            Msg::Landed(_) => continue,
+            _ => {
+                stream.fail("publish streams carry Ids, Part and Landed").await;
+                break;
+            }
+        };
+        let seq = part.seq;
+        let pending = match ids
+            .take()
+            .filter(|i: &fg_model::wire::Ids| i.seq == seq)
+            .map(|i| (id_rows(&i), i.probed))
+        {
+            None => Ok(Pending::from(part)),
+            Some((Ok(rows), probed)) => Ok(Pending { part, ids: rows, probed }),
+            Some((Err(e), _)) => Err(e.to_string()),
+        };
+        let answer = pending.and_then(|p| s.publish(p).map_err(|r| r.to_string()));
+        let sent = match answer {
+            Ok(Answer::Queued) => Ok(()),
+            Ok(Answer::Committed(seq)) => stream.send(Msg::Ack { seq, ids: 0..0, blocks: 0..0 }).await,
+            Err(why) => stream.send(Msg::Refused(Refused { seq, why })).await,
+        };
+        if sent.is_err() {
+            break;
+        }
+    }
+    s.fleet.lock().unwrap().unpublish(id, &stream);
+}
+
+/// Whether a subscriber wants `n`: its tables or jobs, or everything when it named none.
+pub(crate) fn wanted(sub: &Subscribe, n: &Notice) -> bool {
+    let tables = sub.tables.is_empty() || n.heads.iter().any(|(t, _)| sub.tables.contains(t));
+    let jobs = sub.jobs.is_empty() || n.jobs.iter().any(|(j, _)| sub.jobs.contains(j));
+    n.round >= sub.from_round && ((tables && jobs) || !n.fences.is_empty())
+}
+
+async fn notices(s: &Arc<Shared>, stream: Stream) {
+    let Ok(Some(Msg::Subscribe(sub))) = stream.recv().await else {
+        return stream.fail("a notice stream starts with Subscribe").await;
+    };
+    let mut rx = s.notices.subscribe();
+    loop {
+        tokio::select! {
+            n = rx.recv() => match n {
+                Ok(n) if !wanted(&sub, &n) => {}
+                Ok(n) => if stream.send(Msg::Notice(n)).await.is_err() { return },
+                Err(RecvError::Lagged(_)) => return stream.fail("notices lagged; subscribe again").await,
+                Err(RecvError::Closed) => return stream.close().await,
+            },
+            m = stream.recv() => if !matches!(m, Ok(Some(_))) { return },
+        }
+    }
+}
+
+impl Shared {
+    /// Sends a notice to every subscriber, numbered with the latest round.
+    pub(crate) fn notify(&self, mut n: Notice) {
+        n.round = self.round.load(Relaxed);
+        let _ = self.notices.send(n);
+    }
+
+    /// The notice of a committed round: the new heads and the committed streams.
+    pub(crate) async fn notify_round(&self, heads: BTreeMap<TableId, u64>, committed: Vec<Committed>) {
+        let round = self.blocks.next(crate::blocks::Counter::Round).await.unwrap_or(0);
+        self.round.fetch_max(round, Relaxed);
+        let n = Notice { round, heads: heads.into_iter().collect(), committed, ..Notice::default() };
+        let _ = self.notices.send(n);
+    }
+}

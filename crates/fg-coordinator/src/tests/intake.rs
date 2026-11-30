@@ -12,8 +12,8 @@ pub(crate) fn part(g: u64, t: u64, seq: u64, files: &[u64]) -> Part {
     };
     let errors = RecordBatch::new_empty(std::sync::Arc::new(arrow_schema::Schema::empty()));
     let (generation, table, voids, deps, round) = (GenId(g), TableId(t), vec![], vec![], Round::Interval);
-    let (cells, ids) = (files.iter().map(cell).collect(), vec![]);
-    Part { generation, table, seq, cells, ids, voids, deps, round, errors, ..Default::default() }
+    let cells = files.iter().map(cell).collect();
+    Part { generation, table, seq, cells, voids, deps, round, errors, ..Default::default() }
 }
 
 fn intake() -> Intake {

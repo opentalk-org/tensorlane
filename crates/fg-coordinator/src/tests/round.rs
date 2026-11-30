@@ -2,13 +2,8 @@ use super::*;
 use crate::blocks::IdGrant;
 use fg_model::formats::Row;
 use fg_model::ids::{FileId, GenId, JobId, Key, Pos, TableId};
-use fg_model::wire::{IdRow, Part, Round};
+use fg_model::wire::{Part, Round};
 use std::time::Duration;
-
-/// The closure with no stream limits.
-fn closure(i: &Intake, f: &Flight) -> Vec<(StreamId, usize)> {
-    super::closure(i, &BTreeMap::new(), f)
-}
 
 /// Part 1 of stream `(1, t)` providing cell run `file` and reading `deps` live.
 fn part(t: u64, file: u64, deps: &[u64], round: Round) -> Part {
@@ -75,17 +70,16 @@ fn stream_state_is_low_water_plus_window() {
 
 #[test]
 fn id_join_fails_same_job_duplicates_and_upserts_across_jobs() {
+    use crate::validate::{At, Ids, ids};
     let row = |file: u64| Row { file: FileId(file), row: 0 };
-    let part = |id: u8, file: u64| {
-        let ids = vec![IdRow { id: Key([id; 16]), pos: Pos(vec![file as i64]), at: row(file) }];
-        Part { ids, ..crate::intake::tests::part(1, 7, 1, &[]) }
-    };
-    let (a, b, committed) = (JobId(1), JobId(2), [(Key([1; 16]), (Pos(vec![3]), row(3)))]);
-    let recent = [(a, &committed[..])];
-    let upsert = ids(&recent, &[(b, &part(1, 20)), (b, &part(2, 21))]);
+    let id =
+        |id: u8, file: u64| -> Vec<(Key, At)> { vec![(Key([id; 16]), (Pos(vec![file as i64]), row(file)))] };
+    let (a, b, committed) = (JobId(1), JobId(2), id(1, 3));
+    let hits = [(a, &committed[..])];
+    let upsert = ids(&hits, &[(b, &id(1, 20)), (b, &id(2, 21))]);
     assert_eq!(upsert, Ids { deletes: vec![RowAddr::new(FileId(3), 0)], ..Ids::default() });
-    let dup = ids(&recent, &[(a, &part(1, 20))]);
+    let dup = ids(&hits, &[(a, &id(1, 20))]);
     assert!(dup.failed.len() == 1 && dup.failed[0].0 == a && dup.failed[0].1.contains("[3] and [20]"));
-    let same_round = ids(&[], &[(a, &part(1, 20)), (b, &part(1, 21))]);
+    let same_round = ids(&[], &[(a, &id(1, 20)), (b, &id(1, 21))]);
     assert_eq!(same_round, Ids { defer: [1].into(), ..Ids::default() }, "upserts in the next round");
 }
