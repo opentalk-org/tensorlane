@@ -1,7 +1,8 @@
 use super::*;
 use fg_link::Stream;
-use fg_model::wire::Follower;
+use fg_model::ids::Key;
 use fg_model::wire::Round;
+use fg_model::wire::{Follower, LinkRecord};
 use futures::FutureExt;
 
 #[tokio::test]
@@ -89,4 +90,23 @@ async fn a_follower_that_never_reads_is_failed_and_the_output_goes_on() {
         (got, end) = (got + 1, edge.recv().await);
     }
     assert!(end.is_err() && got <= sends, "its edge fails early, so it replays from the store");
+}
+
+#[tokio::test]
+async fn a_stored_checkpoint_is_read_from_its_span() {
+    let s = fg_testkit::TempStore::default();
+    let store = fg_store::objstore::Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    let (bytes, hash) = (b"state".to_vec(), fg_store::blobs::hash(b"state"));
+    let mut pack = fg_store::blobs::PackWriter::new(FileId(3));
+    pack.push(fg_store::blobs::key(&hash).unwrap(), bytes.clone().into());
+    pack.finish(&store).await.unwrap();
+    let span = fg_model::formats::Span { pack: FileId(3), off: 0, len: 5 };
+    let (call_key, k, key, prev_state, input_digest) =
+        (Key([1; 16]), 0, Key([2; 16]), Key::default(), Key::default());
+    let (state, read_version, reads, rows) = (Some(hash.clone()), 0, vec![], vec![]);
+    let link = LinkRecord { call_key, k, key, prev_state, state, input_digest, read_version, reads, rows };
+    let state_at = Some(fg_model::formats::blob_at(span));
+    let start = fg_model::wire::ChainStart { call_key, block: 0, from: 1, links: vec![link], state_at };
+    assert_eq!(checkpoint(&store, &[start], &hash).await.unwrap(), bytes);
+    assert!(checkpoint(&store, &[], &hash).await.is_err(), "a state the lease does not place");
 }

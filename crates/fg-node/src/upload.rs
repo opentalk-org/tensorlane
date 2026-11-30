@@ -12,8 +12,10 @@
 
 use fg_link::{Link, Stream};
 use fg_model::ids::{FileId, GenId, TableId};
+use fg_model::wire::ChainStart;
 use fg_model::wire::{Follower, Msg, Push, Round};
 use fg_model::{Error, Result};
+use fg_store::objstore::Store;
 use futures::future::BoxFuture;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -304,15 +306,42 @@ pub(crate) fn dial(addr: String) -> BoxFuture<'static, Result<Link>> {
 }
 
 /// Calls on an op's worker slots, for the chain drivers.
-pub(crate) struct Calls(pub(crate) crate::procs::Slots<'static>);
+/// A chain driver's host: its op's worker slots, checkpoints of the lease's stored chains, and
+/// second passes over its inputs (`rescan`).
+pub(crate) struct Calls {
+    pub(crate) slots: crate::procs::Slots<'static>,
+    pub(crate) store: Store,
+    pub(crate) lease: Arc<crate::engine::Lease>,
+}
 
 impl crate::bucket::Host for Calls {
     fn call(&self, call: fg_model::wire::Call) -> BoxFuture<'_, Result<Box<dyn crate::bucket::Reply>>> {
-        Box::pin(async move { Ok(Box::new(self.0.call(call).await?) as Box<dyn crate::bucket::Reply>) })
+        Box::pin(async move { Ok(Box::new(self.slots.call(call).await?) as Box<dyn crate::bucket::Reply>) })
     }
-    fn blob<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
-        Box::pin(async { Err(Error::Invalid("checkpoint reads need the lease's blob runs".into())) })
+    fn blob<'a>(&'a self, hash: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(checkpoint(&self.store, &self.lease.state.chains, hash))
     }
+    fn actor(&self, init: fg_model::wire::Init) -> BoxFuture<'_, Result<Box<dyn crate::bucket::Reply>>> {
+        Box::pin(async move { Ok(Box::new(self.slots.actor(init).await?) as Box<dyn crate::bucket::Reply>) })
+    }
+}
+
+impl Calls {
+    /// A second pass over input `table`: its committed rows at the lease version, then `Mark::End`
+    /// (N-chain R7: `Host::rescan` forwards here once the trait has it).
+    #[expect(dead_code, reason = "N-chain's Range calls it through `Host::rescan` (R7)")]
+    pub(crate) fn rescan(&self, table: TableId) -> futures::stream::BoxStream<'static, Result<Msg>> {
+        let spec = crate::engine::InputSpec { table, ordered: true, columns: vec![] };
+        crate::feed::Rescan::new(self.store.clone(), self.lease.clone(), &spec, false).pass()
+    }
+}
+
+/// The bytes of checkpoint `hash`, a stored chain's restart state, read from where `chains` place it.
+pub(crate) async fn checkpoint(store: &Store, chains: &[ChainStart], hash: &str) -> Result<Vec<u8>> {
+    let placed = chains.iter().find(|c| c.links.first().and_then(|l| l.state.as_deref()) == Some(hash));
+    let at = placed.and_then(|c| c.state_at).ok_or_else(|| Error::NotFound(format!("checkpoint {hash}")))?;
+    let span = fg_model::formats::blob_span(&at);
+    Ok(fg_store::blobs::read(store, span, 0..span.len).await?.to_vec())
 }
 
 #[cfg(test)]

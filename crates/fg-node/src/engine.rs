@@ -243,10 +243,18 @@ impl Node {
         let mut p = Publisher::new(lease.generation, lease.table, publish, outbox.clone());
         p.notice(&lease.state.files.iter().map(|f| f.id).collect::<Vec<_>>());
         p.probed(lease.heads.iter().find(|h| h.1 == lease.table).and_then(|h| h.2).unwrap_or(0));
+        p.index = lease.options.index.clone();
+        let ms = |a: &AtomicU64| Duration::from_millis(a.load(Relaxed));
+        if let Some((mut actor, asks)) = crate::drivers::actor(self, &lease, &ir).await? {
+            let mut sink = Sink::new(self.store.clone(), p, out, ms(&self.interval));
+            actor.serve(asks, &mut sink).await?;
+            sink.publish(Round::Now).await?;
+            sink.publisher.settled().await?;
+            return Ok(vec![(lease.table, sink.publisher.seq())]);
+        }
         let dir = self.host.tmp.call()?;
         let drivers = build(self, &lease, &ir, dir.path()).await?;
         let (feed, queue) = crate::feed::feed(self.store.clone(), &lease, &drivers, input)?;
-        let ms = |a: &AtomicU64| Duration::from_millis(a.load(Relaxed));
         let ((rows, pushed), (followers, set)) = (mpsc::channel(QUEUE), mpsc::channel(QUEUE));
         let at = (lease.generation, lease.table);
         let push = tokio::spawn(crate::upload::push(at, Arc::new(crate::upload::dial), pushed, set, out));

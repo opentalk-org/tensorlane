@@ -54,6 +54,8 @@ pub struct Publisher {
     unacked: VecDeque<(Option<Ids>, Part)>,
     /// Checkpoint packs whose PUT runs: the seq of the part naming them (0 before it is sent).
     landing: Vec<(u64, FileId, JoinHandle<Result<PackFile>>)>,
+    /// The table's `index=` columns: each fragment gets an index run per column.
+    pub index: Vec<String>,
 }
 
 impl Publisher {
@@ -83,6 +85,7 @@ impl Publisher {
             committed,
             unacked,
             landing,
+            index: vec![],
         }
     }
 
@@ -140,7 +143,7 @@ impl Publisher {
     /// `_id` run in the tail; their `_id` hashes go to the part's `Ids`.
     pub async fn rows(&mut self, store: &Store, rows: &RecordBatch) -> Result<FileId> {
         let id = self.room(rows.get_array_memory_size() as u64).await?;
-        let f = fg_store::tables::write_fragment(store, self.table, id, rows).await?;
+        let f = fg_store::tables::write_indexed(store, self.table, id, rows, &self.index).await?;
         let keys = rows.column_by_name("_id").map(|c| fg_store::tables::id_keys(c)).transpose()?;
         let list = rows.column_by_name("_pos").and_then(|p| p.as_any().downcast_ref());
         let positions = list.map(Pos::from_arrow).transpose()?;

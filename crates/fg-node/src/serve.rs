@@ -121,7 +121,6 @@ type Hosted = (GenId, String, mpsc::Sender<ActorAsk>);
 
 impl Actors {
     /// Opens `name` for its lease `generation`, replacing an older one of that name.
-    #[cfg_attr(not(test), expect(dead_code, reason = "R12: N-chain's actor driver opens it"))]
     pub(crate) fn open(&self, name: &str, generation: GenId, ticket: &str) -> mpsc::Receiver<ActorAsk> {
         let (asks, queue) = mpsc::channel(crate::actor::CALLS);
         self.0.lock().unwrap().insert(name.to_owned(), (generation, ticket.to_owned(), asks));

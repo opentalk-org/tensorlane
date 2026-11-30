@@ -63,7 +63,9 @@ async fn new_rows_are_files_and_their_ids_go_before_the_part() {
     p.probed(7);
     let id: ArrayRef = Arc::new(StringArray::from(vec!["b", "a", "b"]));
     let pos: ArrayRef = Arc::new(Pos::to_arrow(&[Pos(vec![1, 0]), Pos(vec![1, 1]), Pos(vec![1, 2])]));
-    let rows = RecordBatch::try_from_iter([("_id", id), ("_pos", pos)]).unwrap();
+    let k: ArrayRef = Arc::new(StringArray::from(vec!["x", "y", "x"]));
+    let rows = RecordBatch::try_from_iter([("_id", id), ("_pos", pos), ("k", k)]).unwrap();
+    p.index = vec!["k".into()]; // the table's `index=`
     let f = p.rows(&store(), &rows).await.unwrap();
     p.publish(Round::Interval).await.unwrap();
     let s = coordinator.accept().await.unwrap();
@@ -76,7 +78,7 @@ async fn new_rows_are_files_and_their_ids_go_before_the_part() {
     assert_eq!(hashes.iter().map(|h| h.unwrap()).collect::<Vec<_>>(), want, "sorted, one per id");
     let [file] = &part.files[..] else { panic!("one fragment") };
     assert_eq!((file.id, file.rows, part.cells.len()), (f, 3, 0));
-    assert!(file.columns.iter().any(|c| c.0 == "_pos"));
+    assert!(file.columns.iter().any(|c| c.0 == "_pos") && file.extra.len() == 1, "{:?}", file.extra);
     assert_eq!(hashes.len(), 2, "emit dedupe drops the second b");
 }
 

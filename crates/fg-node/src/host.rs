@@ -100,7 +100,7 @@ impl Host {
     /// How `op`'s workers start under a lease's `env`: its worker definition's env (built once
     /// per machine), its `memory=`, or for an unassigned `profile=` op the sized thread pools.
     /// `client` is the launcher's interpreter. The job's bundle, read once from `store`, goes to
-    /// the worker as `FG_BUNDLE`; a lease that names no bundle location runs without one.
+    /// the worker as `FG_BUNDLE`.
     pub(crate) async fn launch(
         &self,
         store: &Store,
@@ -119,7 +119,7 @@ impl Host {
             .into_iter()
             .collect();
         let mut launch = Launch { python, name: def.map(|d| d.name.clone()), ..Launch::default() };
-        if let (Some(hash), Some(at)) = (&env.bundle, env.bundle_at) {
+        if let Some((hash, at)) = crate::env::placed(env)? {
             let bundle = self.envs.bundle(store, hash, at).await?;
             launch.vars.push(("FG_BUNDLE".into(), bundle.display().to_string()));
             held.push(self.envs.hold(bundle));
