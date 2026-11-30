@@ -1,15 +1,25 @@
 """The Python worker: `python -m fieldgraph.worker`.
 
-It speaks the language-neutral Link messages of crates/fg-model `wire.rs`; the native Link carries
-them. A message is a u32 LE length, JSON meta (serde_json's form), zero padding to a multiple of
-64 bytes, then the Arrow IPC stream of its batch, if it has one.
+It speaks the language-neutral Link messages of crates/fg-model `wire.rs` (contracts.md §2.7,
+framed by `link.py`); the native Link carries them.
 
-One stream per call: `Call` (the arguments as its batch), then for stream parameters `Batch` rows
-up to `Mark::End`. The reply is `Batch` messages of a `value` column (≤1,024 rows each) and
-`Mark::End`, or one `Error` with type name, message and traceback text. Each call is seeded from
-its seed: `random`, the legacy `numpy.random` global (seed mod 2³²) and `torch`, each only once
-imported; a module imported later is seeded at import. Calls write capture marks
-(`\\x1ffg <call key> start|end`) to fds 1 and 2 so the node can attribute captured output.
+One call stream each: optional `Init`s (an instance for later calls: a class op or an actor),
+then a `Call` or `ActorCall`s. The reply, ending with `Stats` and `Mark::End`, or one `Error`:
+- a function, or a `Batch` call over lists: `Batch` of a `value` column (≤1,024 rows each);
+- a non-generator with stream parameters: `Return{row}` per argument row;
+- a generator: `Yield{row}` batches of consecutive records of one type (schema metadata `fg.type`,
+  K13), and after a yield of the `resume=` type `Checkpoint{row}` with its codec bytes; then
+  `Return{row}` when it returns a value;
+- an actor call: `Return{row: 0}` with its reply, then `Checkpoint` for a `resume=`-type reply.
+A stream parameter's `iter()` sends `Pass{param}` and reads `Input{param, pass, end}`. Blob
+arguments read by `BlobGet` (`BlobInfo`, then `Batch [data]`* and `Mark::End`); a new path in a
+reply goes up first as `BlobPut{hash: null, len}` and `Batch [data]`*. CUDA tensors cross as
+`Device` refs, released with `Release(id)`. A call runs with its `TMPDIR`.
+
+Seeds: each call or `Init` from its seed, and after each checkpoint from `link_seed`: `random`,
+the legacy `numpy.random` global (seed mod 2³²) and `torch`, each only once imported; a module
+imported later is seeded at import. Calls write capture marks (`\\x1ffg <call key> start|end`) to
+fds 1 and 2 so the node can attribute captured output.
 """
 
 import asyncio
@@ -17,42 +27,24 @@ import functools
 import importlib
 import importlib.abc
 import inspect
-import json
 import os
 import random
 import sys
+import tempfile
+import time
 import traceback
+import typing
 
+import blake3
 import pyarrow as pa
 
-from fieldgraph import codec
+from fieldgraph import codec, tensor, walker
 from fieldgraph.bind import Op, op
+from fieldgraph.link import END, Inbox, Stream, decode, encode, state_bytes, state_value
 
-ALIGN, CHUNK = 64, 1024
-_END = {"Mark": "End"}
+CHUNK = 1024
 _instances: dict[str, object] = {}
 _current = [0]
-
-
-def encode(meta, batch: pa.RecordBatch | None = None) -> bytes:
-    text = json.dumps(meta, separators=(",", ":"), ensure_ascii=False).encode()
-    head = len(text).to_bytes(4, "little") + text
-    head += bytes(-len(head) % ALIGN)
-    if batch is None:
-        return head
-    sink = pa.BufferOutputStream()
-    with pa.ipc.new_stream(sink, batch.schema) as w:
-        w.write_batch(batch)
-    return head + sink.getvalue().to_pybytes()
-
-
-def decode(buf: bytes) -> tuple:
-    """The meta and the batch (None without one); the batch is a view of `buf`."""
-    n = int.from_bytes(buf[:4], "little")
-    start = -(-(4 + n) // ALIGN) * ALIGN
-    if start >= len(buf):
-        return json.loads(buf[4 : 4 + n]), None
-    return json.loads(buf[4 : 4 + n]), pa.ipc.open_stream(pa.py_buffer(buf)[start:]).read_next_batch()
 
 
 def _seed(name: str) -> None:
@@ -92,6 +84,12 @@ def seed_all(seed: int) -> None:
         sys.meta_path.insert(0, _HOOK)
 
 
+def link_seed(call_key: str, state: bytes) -> int:
+    """The seed after a checkpoint: derive(fg-link, [call key, state digest]), the state digest
+    being the first 16 bytes of the checkpoint blob's hash. A restart after it gets this seed."""
+    return walker.seed(walker.derive(b"fg-link", bytes.fromhex(call_key), blake3.blake3(state).digest()[:16]))
+
+
 def _error(e: BaseException) -> dict:
     t = type(e)
     type_name = t.__qualname__ if t.__module__ == "builtins" else f"{t.__module__}.{t.__qualname__}"
@@ -99,13 +97,8 @@ def _error(e: BaseException) -> dict:
         message = str(e)
     except Exception:  # noqa: BLE001 (any user __str__)
         message = f"<{type_name}: str() failed; args {e.args!r}>"
-    return {
-        "Error": {
-            "type_name": type_name,
-            "message": message,
-            "traceback": "".join(traceback.format_exception(e)),
-        }
-    }
+    tb = "".join(traceback.format_exception(e))
+    return {"Error": {"type_name": type_name, "message": message, "traceback": tb}}
 
 
 def remote_error(type_name: str, message: str, traceback: str) -> BaseException:
@@ -121,30 +114,125 @@ def remote_error(type_name: str, message: str, traceback: str) -> BaseException:
     return err if isinstance(err, BaseException) else RuntimeError(f"{type_name}: {message}\n{traceback}")
 
 
-def _load(entry: str, op_key: str) -> tuple[Op, object]:
-    """The op of an entry `module:qualname`, and its function or class instance (one per process)."""
+@functools.cache
+def _load(entry: str) -> Op:
     module, qualname = entry.split(":")
     found = functools.reduce(getattr, qualname.split("."), importlib.import_module(module))
-    o = found if isinstance(found, Op) else op(found)
-    if o.is_class and op_key not in _instances:
-        _instances[op_key] = o.fn(**(o.init or {}))
-    return o, _instances[op_key] if o.is_class else o.fn
+    return found if isinstance(found, Op) else op(found)
 
 
-def _stream(recv):
-    """The rows of `Batch` messages up to `Mark::End`: values of a `value` column, else dicts."""
-    while (msg := decode(recv()))[0] != _END:
-        rows = codec.decode(msg[1])
-        yield from ([r["value"] for r in rows] if msg[1].schema.names == ["value"] else rows)
+def _resume_type(o: Op):
+    if o.resume is None:
+        return None
+    hints = typing.get_type_hints(o.fn.__init__ if o.is_class else o.fn)
+    return typing.get_origin(hints[o.resume]) or hints[o.resume]
 
 
-async def _invoke(fn, kwargs: dict) -> list:
+class _Yields:
+    """A generator's yields for one argument row, sent in batches of consecutive records of one
+    type, flushed before each checkpoint."""
+
+    def __init__(self, inbox: Inbox, row: int, resume, call_key: str):
+        self.inbox, self.row, self.resume, self.call_key, self.kind, self.items = inbox, row, resume, call_key, None, []  # fmt: skip
+
+    def __call__(self, v) -> None:
+        if self.items and (type(v) is not self.kind or len(self.items) >= CHUNK):
+            self.flush()
+        self.kind = type(v)
+        self.items.append(v)
+        if self.resume is not None and isinstance(v, self.resume):
+            self.flush()
+            checkpoint(self.inbox, self.row, v, self.call_key)
+
+    def flush(self) -> None:
+        if self.items:
+            records = self.kind is dict or hasattr(self.items[0], "__dataclass_fields__")
+            columns = codec.columns(self.items) if records else {"value": self.items}
+            tag = {b"fg.type": codec.type_tag(self.kind).encode()}
+            self.inbox.reply({"Yield": {"row": self.row}}, columns, tag)
+            self.items = []
+
+
+def checkpoint(inbox: Inbox, row: int, state, call_key: str) -> None:
+    data = state_bytes(state)
+    inbox.send(encode({"Checkpoint": {"row": row}}, pa.record_batch({"state": pa.array([data], pa.large_binary())})))  # fmt: skip
+    seed_all(link_seed(call_key, data))
+
+
+async def _invoke(fn, kwargs: dict, emit):
+    """Calls `fn`; each yield goes to `emit`. Returns its (or the generator's) return value."""
     out = fn(**kwargs)
     if inspect.isawaitable(out):
         out = await out
     if inspect.isasyncgen(out):
-        return [x async for x in out]
-    return list(out) if inspect.isgenerator(out) else [out]
+        async for x in out:
+            emit(x)
+        return None
+    if inspect.isgenerator(out):
+        while True:
+            try:
+                emit(next(out))
+            except StopIteration as stop:
+                return stop.value
+    return out
+
+
+def _construct(o: Op, init: dict, seed: int):
+    seed_all(seed)
+    if (state := init.pop("__fg_resume", None)) is not None:
+        init[o.resume] = state_value(state)
+    return o.fn(**init)
+
+
+def _instance(inbox: Inbox, call: dict, o: Op):
+    key = call.get("instance") or call["op_key"]
+    if key not in _instances:
+        _instances[key] = _construct(o, dict(o.init or {}), call["seed"])
+    inst = _instances[key]
+    return getattr(inst, call["method"]) if call.get("method") else inst
+
+
+async def _call(inbox: Inbox, call: dict, args) -> None:
+    o = _load(call["entry"])
+    fn = _instance(inbox, call, o) if o.is_class else o.fn
+    seed_all(call["seed"])
+    rows, resume = inbox.rows(args) or [{}], _resume_type(o)
+    streams = {s: Stream(inbox, s) for s in call.get("streams", o.streams)}
+    for r in rows:
+        r.pop("__fg_rank", None)
+        if (state := r.pop("__fg_resume", None)) is not None:
+            r[o.resume] = state_value(state)
+    if o.batch is not None:  # one call over lists, seeded from the first row
+        values = await _invoke(fn, {k: [r[k] for r in rows] for k in rows[0]}, None)
+    else:
+        values = []
+        for i, r in enumerate(rows):
+            yields = _Yields(inbox, i, resume, call["call_key"])
+            value = await _invoke(fn, {**r, **streams}, yields)
+            yields.flush()
+            if o.yields or streams:
+                if value is not None or not o.yields:
+                    inbox.reply({"Return": {"row": i}}, {"value": [value]})
+            else:
+                values.append(value)
+    if not (o.yields or streams):
+        for i in range(0, max(len(values), 1), CHUNK):
+            inbox.reply("Batch", {"value": values[i : i + CHUNK]})
+
+
+async def _actor(inbox: Inbox, o: Op, inst, meta, body, call_key: str) -> None:
+    """Serves `ActorCall`s in order until the client ends the stream."""
+    resume = _resume_type(o)
+    while meta is not None and meta != END:
+        try:
+            kwargs = (inbox.rows(body) or [{}])[0]
+            value = await _invoke(getattr(inst, meta["ActorCall"]["method"]), kwargs, None)
+            inbox.reply({"Return": {"row": 0}}, {"value": [value]})
+            if resume is not None and isinstance(value, resume):
+                checkpoint(inbox, 0, value, call_key)
+        except Exception as e:  # noqa: BLE001 (a failed call answers with its error)
+            inbox.send(encode(_error(e)))
+        meta, body = inbox.take()
 
 
 def _mark(call_key: str, event: str) -> None:
@@ -153,27 +241,73 @@ def _mark(call_key: str, event: str) -> None:
         os.write(fd, f"\x1ffg {call_key} {event}\n".encode())
 
 
-async def serve_stream(recv, send) -> None:
-    """Serves one call stream: `recv()` returns the next message, `send(bytes)` replies."""
-    meta, args = decode(recv())
-    call = meta["Call"]
+async def _serve(inbox: Inbox) -> None:
+    meta, body = inbox.take()
+    inst = None
+    while isinstance(meta, dict) and "Init" in meta:
+        init = meta["Init"]
+        o = _load(init["entry"])
+        args = (inbox.rows(body) or [dict(o.init or {})])[0]
+        inst = _instances[init["instance"]] = _construct(o, args, init["seed"])
+        meta, body = inbox.take()
+    if isinstance(meta, dict) and "ActorCall" in meta:
+        if inst is None:
+            raise RuntimeError("an actor stream starts with Init")
+        return await _actor(inbox, o, inst, meta, body, init["instance"])
+    if not (isinstance(meta, dict) and "Call" in meta):
+        return
+    call, tmpdir, saved = (
+        meta["Call"],
+        meta["Call"].get("tmpdir"),
+        (os.environ.get("TMPDIR"), tempfile.tempdir),
+    )
+    if tmpdir:
+        os.environ["TMPDIR"] = tempfile.tempdir = inbox.tmp = tmpdir
     _mark(call["call_key"], "start")
+    start, gpu = time.perf_counter(), tensor.gpu_clock()
     try:
-        o, fn = _load(call["entry"], call["op_key"])
-        seed_all(call["seed"])
-        rows = codec.decode(args) or [{}]
-        streams = {s: _stream(recv) for s in o.streams}
-        if o.batch is not None:  # one call over lists, seeded from the first row
-            results = (await _invoke(fn, {k: [r[k] for r in rows] for k in rows[0]}))[0]
-        else:
-            results = [v for r in rows for v in await _invoke(fn, {**r, **streams})]
-        for i in range(0, max(len(results), 1), CHUNK):
-            send(encode("Batch", codec.encode({"value": results[i : i + CHUNK]})))
-        send(encode(_END))
-    except Exception as e:  # noqa: BLE001 (user errors cross as Error messages)
-        send(encode(_error(e)))
+        await _call(inbox, call, body)
     finally:
         _mark(call["call_key"], "end")
+        if tmpdir:
+            os.environ.pop("TMPDIR") if saved[0] is None else os.environ.update(TMPDIR=saved[0])
+            tempfile.tempdir = saved[1]
+    inbox.close()  # device refs are released before Stats, which comes last
+    inbox.send(encode({"Stats": {"worker_s": time.perf_counter() - start, "gpu_seconds": gpu()}}))
+
+
+def _is_async(buf) -> bool:
+    meta, _ = decode(buf)
+    if not (isinstance(meta, dict) and "Call" in meta):
+        return True
+    o = _load(meta["Call"]["entry"])
+    fn = getattr(o.fn, meta["Call"].get("method") or "__call__") if o.is_class else o.fn
+    return inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn)
+
+
+async def serve_stream(recv, send) -> None:
+    """Serves one call stream: `recv()` returns the next message (None once closed), `send(bytes)`
+    replies. Sync user code runs on a thread, so its blocking stream reads hold up no other call."""
+    first = recv()
+    if first is None:
+        return
+    pending = [first]
+    inbox = Inbox(lambda: pending.pop() if pending else recv(), send)
+
+    async def run() -> None:
+        try:
+            await _serve(inbox)
+            end = END
+        except Exception as e:  # noqa: BLE001 (user errors cross as Error messages)
+            end = _error(e)
+        inbox.close()
+        send(encode(end))
+
+    try:
+        threaded = not _is_async(first)
+    except Exception:  # noqa: BLE001 (a load error is answered by run())
+        threaded = False
+    await (asyncio.to_thread(asyncio.run, run()) if threaded else run())
 
 
 async def serve(accept) -> None:
@@ -196,7 +330,13 @@ def main() -> None:
     from fieldgraph import _native
 
     detach_stdin()
-    asyncio.run(serve(_native.worker_link().accept))
+    link = _native.worker_link()
+
+    def accept():
+        stream = link.accept()
+        return stream and (stream.recv, stream.send)
+
+    asyncio.run(serve(accept))
 
 
 if __name__ == "__main__":

@@ -1,11 +1,14 @@
+import sys
 import threading
+import types
 from collections.abc import Iterable, Iterator
 
+import pyarrow as pa
 import pytest
 from conftest import ROOT
 
 import fieldgraph as fg
-from fieldgraph import bind
+from fieldgraph import bind, codec, ir
 
 
 # fmt: off
@@ -24,6 +27,12 @@ class Model:
 # fmt: on
 
 
+@pytest.fixture(autouse=True)
+def native(monkeypatch):  # `fieldgraph._native` where the extension is not built
+    monkeypatch.setitem(sys.modules, "fieldgraph._native", sys.modules.get("fieldgraph._native", types.SimpleNamespace(PlanningError=type("PlanningError", (ValueError,), {}))))  # fmt: skip
+    return sys.modules["fieldgraph._native"]
+
+
 @pytest.fixture
 def p():
     return fg.Project("p", None)
@@ -31,30 +40,25 @@ def p():
 
 def test_shape_follows_callable_and_bindings(p):
     t, u = fg.Table(p, name="t", editable=True), fg.Table(p, name="u", editable=True)
-    cases = [
-        (fg.op(row)(t.x), fg.Column, "row"),
-        (fg.op(gen)(t.x), fg.Table, "expand"),
-        (fg.op(red)(u), fg.Value, "reduce"),
-        (fg.op(sgen)(u.y), fg.Table, "stream"),
-        (fg.op(rs)(t.x, u), fg.Column, "row_stream"),
-        (fg.op(rsgen, stream=["xs"])(t.x, u), fg.Table, "expand_stream"),
-        (fg.op(row)(3, k=fg.op(red)(u)), fg.Value, "value"),
-        (fg.op(gen)(3), fg.Table, "source"),
-        (fg.op(row)([t.x, {"k": t.y}]), fg.Column, "row"),
-    ]
+    # fmt: off
+    cases = [(fg.op(row)(t.x), fg.Column, "row"), (fg.op(gen)(t.x), fg.Table, "expand"),
+             (fg.op(red)(u), fg.Value, "reduce"), (fg.op(sgen)(u.y), fg.Table, "stream"),
+             (fg.op(rs)(t.x, u), fg.Column, "row_stream"), (fg.op(rsgen, stream=["xs"])(t.x, u), fg.Table, "expand_stream"),
+             (fg.op(row)(3, k=fg.op(red)(u)), fg.Value, "value"), (fg.op(gen)(3), fg.Table, "source"),
+             (fg.op(row)([t.x, {"k": t.y}]), fg.Column, "row")]
+    # fmt: on
     for ref, kind, shape in cases:
         assert type(ref) is kind and ref._node.shape == shape, shape
 
 
 # fmt: off
 OPTIONS = [
-    (row, {"init": {"w": 1}}, ValueError), (gen, {"batch": fg.Batch()}, ValueError),
-    (red, {"batch": fg.Batch()}, ValueError), (row, {"batch": 32}, TypeError), (row, {"by": "x"}, ValueError),
-    (row, {"key": "name"}, ValueError), (red, {"stream": "xs"}, TypeError), (row, {"stream": ["no"]}, ValueError),
-    (row, {"concurrency": 2}, ValueError), (aio, {"concurrency": 0}, ValueError), (row, {"retries": 0}, ValueError),
-    (row, {"timeout": 0}, ValueError), (gen, {"resume": "nope"}, ValueError), (gen, {"resume": "x"}, ValueError),
-    (star, {}, TypeError), (3, {}, TypeError),
-]
+    (row, {"init": {"w": 1}}, ValueError), (gen, {"batch": fg.Batch()}, ValueError), (red, {"batch": fg.Batch()}, ValueError),
+    (row, {"batch": 32}, TypeError), (row, {"by": "x"}, ValueError), (row, {"key": "name"}, ValueError),
+    (red, {"stream": "xs"}, TypeError), (row, {"stream": ["no"]}, ValueError), (row, {"concurrency": 2}, ValueError),
+    (aio, {"concurrency": 0}, ValueError), (row, {"retries": 0}, ValueError), (row, {"timeout": 0}, ValueError),
+    (gen, {"resume": "nope"}, ValueError), (gen, {"resume": "x"}, ValueError), (star, {}, TypeError), (3, {}, TypeError),
+    (row, {"profile": "tpu"}, ValueError)]
 # fmt: on
 
 
@@ -88,33 +92,34 @@ def test_reference_rules(p):
         pytest.raises(ValueError, t.__setitem__, name, value)
 
 
-def test_binding_rules(p):
+def test_binding_rules(p, native):
     t, u = fg.Table(p, name="t", editable=True), fg.Table(p, name="u", editable=True)
-    with pytest.raises(ValueError, match="one table"):
-        fg.op(row)(t.x, u.x)
+    pytest.raises(ValueError, fg.op(row), t.x, u.x).match("one table")
     for bad in ([t], {"a": fg.op(red)(t)}):
-        with pytest.raises(TypeError, match="'x'"):
-            fg.op(row)(bad)
-    with pytest.raises(TypeError, match="lock"):
-        fg.op(row)(t.x, k=threading.Lock())
+        pytest.raises(TypeError, fg.op(row), bad).match("'x'")
+    pytest.raises(TypeError, fg.op(row), t.x, k=threading.Lock()).match("lock")
+    pytest.raises(native.PlanningError, fg.op(row), t.x, k=lambda v: v).match("'k'")
     kw = fg.op(lambda x, **kw: x, name="kw")
-    args = kw(t.x, y=t.y)._node.args
-    assert {k: c._name for k, c in args.items()} == {"x": "x", "y": "y"}, "**kwargs bind as named"
-    with pytest.raises(TypeError, match="str keys"):
-        fg.op(row)({1: t.x})
-    calls = [kw(t.x, w=t.y, k=3), kw(t.x, k=3, w=t.y)]
-    assert calls[0]._node.constants == calls[1]._node.constants, "**kwargs in any order"
+    assert {k: c._name for k, c in kw(t.x, y=t.y)._node.args.items()} == {"x": "x", "y": "y"}, "**kwargs bind as named"  # fmt: skip
+    pytest.raises(TypeError, fg.op(row), {1: t.x}).match("str keys")
+    assert kw(t.x, w=t.y, k=3)._node.constants == kw(t.x, k=3, w=t.y)._node.constants, "**kwargs in any order"
 
 
 def test_graph_ir_matches_golden_shared_with_rust(p, monkeypatch):
     monkeypatch.setattr(bind.Op, "key", lambda self, lock: bytes([len(self.name)]) * 16)
     monkeypatch.setattr(bind.Op, "entry", property(lambda self: f"m:{self.name}"))
-    t = fg.Table(p, name="t", editable=True)
+    t, p._rt = fg.Table(p, name="t", editable=True), types.SimpleNamespace(define_writer=lambda *a: None)
     total = fg.op(red, name="total")(t)
     t["y"] = fg.op(call, name="call")(t.x.a, [t["é"], 2], {"k": t.z}, k=5, w=total.n)
     t["u"] = fg.op(row, name="double")(fg.op(row, name="inc")(t.x, k=2))
-    ir = bind.graph_ir([p.view("v", "SELECT _id, y FROM t"), t], None)
-    assert ir == (ROOT / "crates/fg-logic/src/tests/testdata/ir.json").read_bytes().rstrip()
+    t["r"] = fg.op(row, name="r")(t.x, k=fg.op(gen, name="src")(3).result)  # Rows, Result
+    m = p.table("m", fg.op(gen, name="kids", key=None)(t.x).of(dict))  # Rows over t, .of view, writer
+    c = p.table("c", fg.op(row, name="c", batch=fg.Batch(max_cost=2, cost=row), timeout=1.5, profile="gpu")(t.x, k=fg.secret("HF")))  # fmt: skip
+    s = fg.op(sgen, name="s", by="y")(m)  # Stream, by=
+    got = ir.graph_ir([p.view("v", "SELECT _id, y FROM t"), t, m, c, s], None)
+    assert got == (ROOT / "crates/fg-logic/src/tests/testdata/ir.json").read_bytes().rstrip()
+    k = pa.ipc.open_stream(bytes.fromhex(t.y._node.params["k"].value)).read_next_batch()  # K11
+    assert codec.decode(k) == [{"k": 5}], "the worker reads a constant from its IPC bytes"
 
 
 def test_entry_point_validation(p):
@@ -123,28 +128,23 @@ def test_entry_point_validation(p):
     # fmt: off
     cases = {
         TypeError: [
-            lambda: fg.project(1), lambda: fg.op(row, name=3), lambda: p.table("a", fg.op(red)(t)),
-            lambda: p.table("a", index="xy"), lambda: p.table("a", disk_cache="yes"), lambda: p.run(3),
-            lambda: p.run(t, limit=1.5), lambda: p.run(t, refresh={op: t}), lambda: p.worker("w", ops=[3]),
-            lambda: fg.Batch(max_items=1.5), lambda: fg.Batch(cost=3), lambda: fg.secret(1), lambda: p.actor("a", op),
-        ],
+            lambda: fg.project(1), lambda: fg.op(row, name=3), lambda: p.table("a", fg.op(red)(t)), lambda: p.run(3),
+            lambda: p.table("a", index="xy"), lambda: p.table("a", disk_cache="yes"), lambda: p.run(t, limit=1.5),
+            lambda: p.run(t, refresh={op: t}), lambda: p.worker("w", ops=[3]), lambda: fg.Batch(max_items=1.5),
+            lambda: fg.Batch(cost=3), lambda: fg.secret(1), lambda: p.actor("a", op)],
         ValueError: [
-            lambda: fg.project(""), lambda: fg.project("a/b"), lambda: p.table(""), lambda: p.table("a.b"),
-            lambda: p.table("_a"), lambda: p.table("a", store=False), lambda: p.table("a", store=""),
+            lambda: fg.project(""), lambda: fg.project("a/b"), lambda: p.table(""), lambda: p.table("a.b"), lambda: p.run(),
+            lambda: p.table("_a"), lambda: p.table("a", store=False), lambda: p.table("a", store=""), lambda: p.view("v", ""),
             lambda: p.table("a", index=["x", "x"]), lambda: p.table("a", index=[""]), lambda: p.table("a", doc=" "),
-            lambda: p.view("v", ""), lambda: p.view("v", "SELECT now() AS _id"),
-            lambda: p.view("v", "SELECT 1", store=False, index=["a"]),
-            lambda: p.view("v", "SELECT 1", store=False, disk_cache=True), lambda: p.run(),
-            lambda: p.run(t, limit=0), lambda: p.run(t, refresh=[op], keep=[op]),
-            lambda: p.worker("w", ops=[op], count=0), lambda: p.worker("w", ops=[op], cpu=-1),
-            lambda: p.worker("w", ops=[op], gpu=-1), lambda: p.worker("w", ops=[op], env="docker://img:latest"),
-            lambda: fg.Batch(max_items=0), lambda: fg.Batch(max_cost=1.0), lambda: fg.Batch(max_wait_ms=-1),
-            lambda: fg.Batch(max_cost=0, cost="c"), lambda: fg.secret(""), lambda: p.actor("a", cls, idle="5x"),
-            lambda: p.actor("a", cls, idle="-1m"), lambda: p.actor("a", cls, idle=""),
-        ],
+            lambda: p.view("v", "SELECT now() AS _id"), lambda: p.view("v", "SELECT 1", store=False, index=["a"]),
+            lambda: p.view("v", "SELECT 1", store=False, disk_cache=True), lambda: p.run(t, limit=0),
+            lambda: p.run(t, refresh=[op], keep=[op]), lambda: p.worker("w", ops=[op], count=0),
+            lambda: p.worker("w", ops=[op], cpu=-1), lambda: p.worker("w", ops=[op], gpu=-1),
+            lambda: p.worker("w", ops=[op], env="docker://img:latest"), lambda: fg.Batch(max_items=0),
+            lambda: fg.Batch(max_cost=1.0), lambda: fg.Batch(max_wait_ms=-1), lambda: fg.Batch(max_cost=0, cost="c"),
+            lambda: fg.secret(""), lambda: p.actor("a", cls, idle="5x"), lambda: p.actor("a", cls, idle="-1m"),
+            lambda: p.actor("a", cls, idle="")],
     }
     # fmt: on
-    for error, calls in cases.items():
-        for call in calls:
-            pytest.raises(error, call)
+    [pytest.raises(error, call) for error, calls in cases.items() for call in calls]
     assert p.worker("w", ops=[op, "row"], hosts="h1") is None and p.actor("a", cls, idle=None)

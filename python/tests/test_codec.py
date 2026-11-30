@@ -9,6 +9,7 @@ import pytest
 from conftest import KEYS
 
 from fieldgraph import codec
+from fieldgraph.blob import Blob
 
 TORCH = importlib.util.find_spec("torch") is not None
 
@@ -32,7 +33,7 @@ CASES = [  # value, Arrow type
     (None, pa.null()), (dt.datetime(2024, 1, 2, 3, tzinfo=dt.UTC), pa.timestamp("us", tz="UTC")),
     (dt.date(2024, 1, 2), pa.date32()), ([1, 2], pa.list_(pa.int64())),
     ({"a": 1, "b": 2}, pa.map_(pa.string(), pa.int64())), (Outer("o", Inner(0.5), ["t"]), None),
-    (np.arange(6).reshape(2, 3), TENSOR), (pa.scalar(7, pa.int8()), pa.int8()), (Path(__file__), pa.string()),
+    (np.arange(6).reshape(2, 3), TENSOR), (pa.scalar(7, pa.int8()), pa.int8()), (Path(__file__), codec.BLOB),
 ]
 # fmt: on
 if TORCH:
@@ -45,7 +46,7 @@ if TORCH:
 def test_codec_round_trip_table(value, arrow):
     blobs = {}
     batch = codec.encode({"v": [value]}, blobs)
-    back = codec.decode(batch, blob=lambda h: blobs[h])[0]["v"]
+    back = codec.decode(batch, blob=lambda h, at: blobs[h])[0]["v"]
     if arrow is not None:
         assert batch.schema.field("v").type == arrow
     if isinstance(value, np.ndarray):
@@ -56,10 +57,12 @@ def test_codec_round_trip_table(value, arrow):
         assert torch.equal(back, value)
     else:
         assert back == value and type(back) is type(value)
-    if isinstance(value, Outer):
-        assert pa.types.is_struct(batch.schema.field("v").type)
-    if isinstance(value, Path):  # a blob ref: the content hash, read back through the store
-        assert list(blobs) == batch.column(0).to_pylist() and blobs[batch.column(0)[0].as_py()] == value
+    assert not isinstance(value, Outer) or pa.types.is_struct(batch.schema.field("v").type)
+    if isinstance(value, Path):  # a blob: its content hash and pack location; untouched, never read again
+        ((digest, path),) = blobs.items()
+        assert batch.column(0).to_pylist() == [{"hash": digest, "at": None}] and path == value
+        kept = Blob.at("/nonexistent", "ab" * 32, b"\x01" * 16, fetch=None)
+        assert codec.encode({"v": [kept]}).column(0).to_pylist() == [{"hash": "ab" * 32, "at": b"\x01" * 16}]
 
 
 def test_cell_key_ignores_encoding_path_and_layout():
@@ -90,14 +93,9 @@ def test_value_keys_match_golden_vectors_shared_with_rust():
             assert [k.hex() for k in codec.value_keys(col.slice(1))] == line["keys"][1:]
 
 
-@pytest.mark.parametrize(
-    ("columns", "named"),
-    [
-        ({"v": [object()]}, "object in v"),
-        ({"v": [{"a": [1, {2, 3}]}]}, "set in v"),
-        ({"v": [1, "x"]}, "str in v"),
-    ],
-)
+UNSUPPORTED = [({"v": [object()]}, "object in v"), ({"v": [{"a": [1, {2, 3}]}]}, "set in v"), ({"v": [1, "x"]}, "str in v")]  # fmt: skip
+
+
+@pytest.mark.parametrize(("columns", "named"), UNSUPPORTED)
 def test_unsupported_values_fail_naming_their_type(columns, named):
-    with pytest.raises(TypeError, match=named):
-        codec.encode(columns)
+    pytest.raises(TypeError, codec.encode, columns).match(named)

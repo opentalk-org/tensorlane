@@ -90,7 +90,7 @@ fn ir_is_canonical() {
     let Some(Node::Column { constants: c, .. }) = other.nodes.get_mut(&name("t.y")) else { panic!() };
     (c.0[0] ^= 1, assert!(params.len() == 5 && constants != c));
     assert_ne!(other.encode(), g.encode(), "calls that differ only in a constant differ");
-    assert_eq!(g.deps(&name("t.u")), [name("t._7b7d9a14c8932bc35f9642b88022cabb")]);
+    assert_eq!(g.deps(&name("t.u")), [name("t._8c8d5c34efef9ddeee182727b5cbea36")]);
     let lease = LeaseIr { graph: g, run: vec![name("t.y")], read: vec![name("t.u")] };
     assert_eq!(LeaseIr::decode(&lease.encode()).unwrap(), lease);
 }
