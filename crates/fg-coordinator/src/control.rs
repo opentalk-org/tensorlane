@@ -7,9 +7,13 @@ use crate::{ControlAnswer, Shared};
 use arrow_array::RecordBatch;
 use fg_model::ids::{JobId, TableId};
 use fg_model::record::{JobState, TableKind};
+use fg_model::rpc::TokenKind;
 use fg_model::wire::{Reply, Rpc};
 use fg_model::{Error, Result};
+use fg_store::auth::Grant;
 use fg_store::sql::{self, Params};
+use futures::TryStreamExt;
+use futures::stream::BoxStream;
 use lance::deps::datafusion::arrow::compute::concat_batches;
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,6 +58,17 @@ pub fn params(json: &str) -> Result<Params> {
     }
 }
 
+/// The SQL and parameters of a client query (`Rpc::Sql`, `Rpc::Get`); `None` for other requests.
+pub(crate) fn query_of(rpc: &Rpc) -> Option<Result<(String, Params)>> {
+    match rpc {
+        Rpc::Sql { query, params: p } => Some(params(p).map(|p| (query.clone(), p))),
+        Rpc::Get { table, column } => {
+            Some(Ok((format!("SELECT {} FROM {} ORDER BY _pos", quote(column), quote(table)), Params::None)))
+        }
+        _ => None,
+    }
+}
+
 fn quote(n: &str) -> String {
     format!("\"{}\"", n.replace('"', "\"\""))
 }
@@ -61,16 +76,14 @@ fn quote(n: &str) -> String {
 pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>) -> Answer {
     let cx = crate::edits::Ctx { store: &s.store, catalog: &s.catalog, blocks: &s.blocks };
     match rpc {
-        Rpc::Define { table } => {
+        Rpc::Define { table, .. } => {
             let t = s.catalog.table(&table, TableKind::Editable).await?;
             let _lock = s.locks.lock([t]).await;
             crate::edits::define(&cx, &table, &one(batches)?).await?;
             s.facts.forget(t);
             rows(vec![])
         }
-        Rpc::Append { table } if batches.is_empty() => {
-            later(&format!("appending to {table} by write grant"), 2)
-        }
+        Rpc::Append { table } if batches.is_empty() => reply(Reply::Write(s.write_grant(&table).await?)),
         Rpc::Append { table } => {
             let t = s.table(&table).await?;
             let _lock = s.locks.lock([t]).await;
@@ -92,7 +105,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             s.facts.forget(t);
             rows(vec![])
         }
-        Rpc::Run(submit) => reply(Reply::Job(s.submit(&submit.ir).await?)),
+        Rpc::Run(submit) => reply(Reply::Job(s.submit(&submit).await?)),
         Rpc::Wait { job, timeout_ms } => {
             let wait = timeout_ms.map_or(Wait::End, |ms| Wait::AtMost(Duration::from_millis(ms)));
             let (state, _) = s.status(job, wait).await?;
@@ -112,12 +125,9 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             s.catalog.put_job(&record).await?;
             reply(Reply::Done)
         }
-        Rpc::Sql { query, params: p } => {
-            rows(sql::query_with(&s.store, &s.catalog, &query, &params(&p)?).await?)
-        }
-        Rpc::Get { table, column } => {
-            let q = format!("SELECT {} FROM {} ORDER BY _pos", quote(&column), quote(&table));
-            rows(sql::query(&s.store, &s.catalog, &q).await?)
+        rpc @ (Rpc::Sql { .. } | Rpc::Get { .. }) => {
+            let (q, p) = query_of(&rpc).expect("a query")?;
+            rows(s.serve_query(&q, &p).await?.try_collect().await?)
         }
         // K15: local mode has one project.
         Rpc::Open { .. } => reply(Reply::Opened { project: 1 }),
@@ -127,33 +137,150 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             }
             reply(Reply::Done)
         }
-        Rpc::DeleteRecipe { table, .. } => later(&format!("deleting a column of {table}"), 1),
-        Rpc::RenameColumn { table, .. } => later(&format!("renaming a column of {table}"), 1),
-        Rpc::Rename { old, .. } => later(&format!("renaming {old}"), 1),
-        Rpc::Drop { name } => later(&format!("dropping {name}"), 1),
+        Rpc::DeleteRecipe { table, column } => {
+            let t = s.idle(&table).await?;
+            s.computed(t, &table, &column).await?;
+            s.catalog.remove_recipe(t, &column).await?;
+            s.facts.forget(t);
+            reply(Reply::Done)
+        }
+        Rpc::RenameColumn { table, old, new } => {
+            let t = s.idle(&table).await?;
+            if old != new {
+                s.computed(t, &table, &old).await?;
+                let heads = s.catalog.head(t).await?;
+                let ctx = sql::context(&s.store, &s.catalog).await?;
+                let taken = s.facts.columns(&ctx, t, &table, heads).await?.contains(&new)
+                    || s.catalog.recipes(t).await?.iter().any(|r| r.column_name == new);
+                if taken || new.starts_with('_') {
+                    return Err(Error::Invalid(format!("column {table}.{new} exists or is reserved")).into());
+                }
+                s.catalog.rename_column(t, &old, &new).await?;
+                s.facts.forget(t);
+            }
+            reply(Reply::Done)
+        }
+        Rpc::Rename { old, new } => {
+            let t = s.idle(&old).await?;
+            s.catalog.rename_table(&old, &new).await?;
+            s.facts.forget(t);
+            reply(Reply::Done)
+        }
+        Rpc::Drop { name } if name.starts_with("cache:") || name.parse::<u64>().is_ok() => {
+            later("dropping a cache or a job", 5)
+        }
+        Rpc::Drop { name } => {
+            let t = s.idle(&name).await?;
+            s.catalog.drop_table(&name).await?;
+            s.facts.forget(t);
+            reply(Reply::Done)
+        }
         Rpc::DefineWriter { .. } | Rpc::DefineView { .. } => later("writers and stored views", 3),
         Rpc::GetValue { .. } | Rpc::Logs { .. } => later("values and logs", 3),
         Rpc::GetBlob { .. } => later("blobs", 2),
         Rpc::ActorOpen { .. } | Rpc::ActorStop { .. } => later("actors", 4),
-        Rpc::TokenCreate { .. } | Rpc::TokenRevoke { .. } | Rpc::SecretSet { .. } | Rpc::SecretRm { .. } => {
-            later("tokens and secrets", 2)
+        Rpc::TokenCreate { kind, org, hosts, policy } => {
+            let (id, secret) = s.create_token(kind, org.as_deref(), &hosts, policy.as_deref()).await?;
+            reply(Reply::Token { id, secret })
         }
+        Rpc::TokenRevoke { id } => {
+            s.revoke_token(&id).await?;
+            reply(Reply::Done)
+        }
+        // Sealing needs the coordinator's key, which no config carries yet (requested).
+        Rpc::SecretSet { .. } | Rpc::SecretRm { .. } => later("secrets", 2),
         Rpc::StoreSet { .. } | Rpc::StoreLs { .. } | Rpc::StoreUnset { .. } | Rpc::ProjectRm { .. } => {
             later("stores and projects", 2)
         }
         Rpc::WorkerStop { .. } | Rpc::Upgrade { .. } => later("worker control and updates", 2),
-        Rpc::Gc { .. } | Rpc::Diagram { .. } | Rpc::Progress { .. } | Rpc::Retry { .. } | Rpc::Doctor => {
-            later("gc, diagrams, progress, retry and doctor", 5)
+        Rpc::Progress { job } => rows(s.progress(job).into_iter().collect()),
+        Rpc::Diagram { ir } => {
+            let plan = crate::facts::plan(&s.store, &s.catalog, &s.facts, &ir).await?;
+            let tables = s.catalog.tables().await?.into_iter().map(|t| t.name).collect();
+            let groups = Default::default();
+            let d = fg_logic::diagram::diagram(&plan.graph, &plan.selection, &plan.views, &tables, &groups);
+            reply(Reply::Diagram(d.to_json()))
         }
-        Rpc::CacheGc | Rpc::WorkerScale { .. } | Rpc::ClusterRm { .. } | Rpc::ClusterToken => {
+        Rpc::Gc { target }
+            if target.as_deref().is_some_and(|t| t.starts_with("cache:") || t.parse::<u64>().is_ok()) =>
+        {
+            later("collecting a cache or a job", 5)
+        }
+        Rpc::Gc { target } => reply(Reply::Gc(s.gc(target).await?)),
+        Rpc::Retry { job, only_errors, workers, filter } => {
+            reply(Reply::Job(s.retry(job, only_errors, workers, filter.as_deref()).await?))
+        }
+        Rpc::Doctor => reply(Reply::Doctor(s.doctor().await)),
+        Rpc::ClusterRm { node } => {
+            s.remove_node(&node).await?;
+            reply(Reply::Done)
+        }
+        Rpc::CacheGc | Rpc::WorkerScale { .. } | Rpc::ClusterToken => {
             later("cache gc, scaling and cluster membership", 5)
         }
     }
 }
 
 impl Shared {
+    /// A client query through the serve layer, authorized and scoped by the link's grant, as a
+    /// stream. Links carry no token yet, so every link is the local owner.
+    pub(crate) async fn serve_query(
+        &self,
+        q: &str,
+        p: &Params,
+    ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+        let grant =
+            Grant { id: "local".into(), kind: TokenKind::Owner, org: None, hosts: vec![], policy: None };
+        let org = fg_store::serve::org(&self.catalog).await?;
+        let leases = self.fleet.lock().unwrap().node_leases(&org, "local");
+        fg_store::serve::serve_sql(&self.store, &self.catalog, &grant, q, p, &leases).await
+    }
+
     pub(crate) async fn table(&self, name: &str) -> Result<TableId> {
         self.catalog.table_id(name).await?.ok_or_else(|| Error::NotFound(format!("table {name:?}")))
+    }
+
+    /// Table `name`, which no running job writes.
+    async fn idle(&self, name: &str) -> Result<TableId> {
+        let t = self.table(name).await?;
+        match self.claims.lock().unwrap().iter().find(|((c, _), _)| *c == t) {
+            Some((_, (job, _))) => Err(Error::Conflict(format!("running job {job} writes {name}"))),
+            None => Ok(t),
+        }
+    }
+
+    /// Fails unless `column` of `t` is a computed column (system and input columns live in the
+    /// Lance schema, which these edits do not change).
+    async fn computed(&self, t: TableId, table: &str, column: &str) -> Result<()> {
+        if column.starts_with('_') {
+            return Err(Error::Invalid(format!("{table}.{column} is a system column")));
+        }
+        match self.catalog.recipes(t).await?.iter().any(|r| r.column_name == column) {
+            true => Ok(()),
+            false => Err(Error::NotFound(format!("computed column {table}.{column}"))),
+        }
+    }
+
+    /// `fg progress` rows of a running job, one per op; none once it ended.
+    fn progress(&self, job: JobId) -> Option<RecordBatch> {
+        let runs = self.runs.lock().unwrap();
+        let run = runs.get(&job)?;
+        let (now, idle) = (run.since.elapsed(), crate::metrics::Meter::default());
+        let ops = run.ops.iter().map(|(column, op)| {
+            let (count, meter) =
+                (run.counts.get(column).copied().unwrap_or_default(), run.meters.get(column));
+            let meter = meter.unwrap_or(&idle);
+            let stalled = meter.stalled(now, std::time::Duration::ZERO, run.open > 0);
+            crate::metrics::Progress {
+                op,
+                done: count.done,
+                failed: count.failed,
+                total: None,
+                meter,
+                stalled,
+            }
+        });
+        Some(crate::metrics::rows(now, &ops.collect::<Vec<_>>()))
     }
 
     /// A job's state and why it failed, after waiting as `wait` says for a terminal state.

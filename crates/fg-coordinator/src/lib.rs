@@ -11,6 +11,7 @@
 #[cfg(debug_assertions)]
 extern crate fg_deps_dylib;
 
+mod admin;
 pub mod blocks;
 mod control;
 pub mod edits;
@@ -30,8 +31,8 @@ use arrow_array::RecordBatch;
 use blocks::Blocks;
 use fg_model::Result;
 use fg_model::ids::{GenId, JobId, Key, TableId};
-use fg_model::record::{JobState, Time};
-use fg_model::wire::{Ended, Notice, Reply, Rpc};
+use fg_model::record::JobState;
+use fg_model::wire::{Ended, Notice, Outcome, Reply, Rpc};
 use fg_store::{catalog::Catalog, objstore::Store};
 use intake::{Answer, Intake, Pending, Refusal};
 pub use jobs::ControlError;
@@ -67,12 +68,15 @@ pub struct ControlAnswer {
 }
 
 pub(crate) struct Run {
-    submitted: Time,
+    /// The job's record, rewritten with its terminal state.
+    record: fg_model::record::Job,
     counts: BTreeMap<String, Count>,
     /// Generations not yet drained, relets included.
     open: usize,
     /// The op name of each column the job computes, for its failure records.
     ops: BTreeMap<String, String>,
+    since: Instant,
+    meters: BTreeMap<String, metrics::Meter>,
 }
 
 pub(crate) struct Shared {
@@ -85,6 +89,8 @@ pub(crate) struct Shared {
     runs: Mutex<HashMap<JobId, Run>>,
     /// The columns running jobs define: `(table, column) → (job, op key)`.
     claims: Mutex<HashMap<(TableId, String), (JobId, Key)>>,
+    /// Client writer gens and their tags, while their publish streams are open.
+    writers: Mutex<HashMap<GenId, JobId>>,
     locks: Locks,
     fleet: Mutex<leases::Fleet>,
     notices: broadcast::Sender<Notice>,
@@ -117,6 +123,7 @@ impl Coordinator {
             flight: Mutex::default(),
             runs: Mutex::default(),
             claims: Mutex::default(),
+            writers: Mutex::default(),
             locks: Locks::default(),
             fleet: Mutex::default(),
             notices: broadcast::channel(NOTICES).0,
@@ -129,6 +136,7 @@ impl Coordinator {
             config,
         });
         tokio::spawn(rounds(Arc::downgrade(&s), s.wake.clone()));
+        tokio::spawn(watch(Arc::downgrade(&s)));
         Ok(Coordinator(s))
     }
 
@@ -196,6 +204,24 @@ async fn rounds(s: Weak<Shared>, wake: Arc<Notify>) {
     }
 }
 
+/// Fences the leases of every node silent for the lease TTL, checking once per beat. The node
+/// stays: once it beats again it takes leases.
+async fn watch(s: Weak<Shared>) {
+    let every = s.upgrade().map_or(Duration::from_secs(1), |s| s.config.beat);
+    let mut tick = tokio::time::interval(every);
+    loop {
+        tick.tick().await;
+        let Some(s) = s.upgrade().filter(|s| !s.closed.load(Relaxed)) else { return };
+        let lost = s.fleet.lock().unwrap().silence(Instant::now(), s.config.lease_ttl);
+        for g in &lost {
+            s.fence(*g, fence::Why::Lost).await;
+        }
+        if !lost.is_empty() {
+            s.kick(Trigger::Now);
+        }
+    }
+}
+
 impl Shared {
     pub(crate) fn kick(&self, why: Trigger) {
         self.asked.lock().unwrap().get_or_insert(why);
@@ -216,9 +242,19 @@ impl Shared {
     }
 
     /// A generation's lease ended after publishing `last` parts; its job ends once they commit.
-    pub(crate) fn ended(&self, Ended { generation, last, .. }: Ended) {
-        self.intake.lock().unwrap().end(generation, last.into_iter().collect());
-        self.kick(Trigger::JobEnd);
+    /// A lease ended. A failed one fails its job; a done one drains once its last parts commit.
+    pub(crate) async fn ended(&self, Ended { generation, last, outcome }: Ended) {
+        let job = {
+            let mut intake = self.intake.lock().unwrap();
+            intake.end(generation, last.into_iter().collect());
+            intake.job(generation)
+        };
+        match (outcome, job) {
+            (Outcome::Failed(f), Some(job)) => {
+                self.fail(job, format!("gen {}: {}", generation.0, f.message)).await
+            }
+            _ => self.kick(Trigger::JobEnd),
+        }
     }
 
     /// A new id block for `generation`, granted on an ack.
@@ -247,6 +283,7 @@ impl Shared {
     }
 
     pub(crate) async fn fail(&self, job: JobId, why: String) {
+        self.refuse_writer(job, &why).await;
         self.stop(job, Event::Fail(why)).await;
     }
 
@@ -265,11 +302,13 @@ impl Shared {
         let Some(run) = self.runs.lock().unwrap().remove(&job) else { return };
         self.claims.lock().unwrap().retain(|_, (j, _)| *j != job);
         let state = jobs::next(self.jobs.state(job).unwrap_or(JobState::Running), &event);
-        let stored = self.catalog.put_job(&jobs::record(job, state, run.submitted)).await;
         let reason = match &event {
             Event::Fail(why) => Some(why.clone()),
             _ => None,
         };
+        let finished = Some(jobs::now());
+        let record = fg_model::record::Job { status: state, finished, error: reason.clone(), ..run.record };
+        let stored = self.catalog.put_job(&record).await;
         let state = self.jobs.settle(job, state, reason, stored);
         self.notify(Notice { jobs: vec![(job, state)], ..Notice::default() });
     }

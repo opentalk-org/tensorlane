@@ -266,6 +266,8 @@ async fn committed(
                 let count = run.counts.entry(c.column.clone()).or_insert(Count::default());
                 count.done += c.rows - c.failed;
                 count.failed += c.failed;
+                let (done, now) = (count.done, run.since.elapsed());
+                run.meters.entry(c.column.clone()).or_default().sample(now, done);
             }
         }
     }

@@ -7,13 +7,14 @@
 //! record that cannot be stored fails the job, and `wait` reports why.
 
 use crate::blocks::{Blocks, IdGrant};
-use crate::facts;
 use crate::{Run, Shared};
+use crate::{facts, preflight};
 use arrow_array::RecordBatch;
 use fg_logic::ir::{LeaseIr, Name, Node};
 use fg_logic::refuse::PlanError;
 use fg_model::ids::{FileId, JobId, Key, Pos, TableId};
 use fg_model::record::{Args, Job, JobState, Recipe, TableKind, Time};
+use fg_model::rpc::{Submit, WorkerDef};
 use fg_model::wire::{Lease, Work};
 use fg_model::{Error, Result};
 use fg_store::tables::{self, Change};
@@ -208,8 +209,8 @@ struct Target {
 impl Shared {
     /// Plans `ir`, records the job and its changed recipes, and grants one lease per output
     /// table that coverage does not already hold. A job with nothing to compute ends at once.
-    pub(crate) async fn submit(self: &Arc<Self>, ir: &[u8]) -> Result<JobId, ControlError> {
-        let plan = facts::plan(&self.store, &self.catalog, &self.facts, ir).await?;
+    pub(crate) async fn submit(self: &Arc<Self>, submit: &Submit) -> Result<JobId, ControlError> {
+        let plan = facts::plan(&self.store, &self.catalog, &self.facts, &submit.ir).await?;
         let mut outputs: BTreeMap<String, Vec<Name>> = BTreeMap::new();
         for name in &plan.selection.run {
             let table = name.table().ok_or_else(|| Error::Invalid("values run from MVP 3 on".into()))?;
@@ -231,14 +232,18 @@ impl Shared {
             let recipes = recipes.into_iter().map(|(c, k, a, _)| (c, k, a)).collect();
             targets.push(Target { table, t, names, recipes });
         }
+        self.preflight(&plan.graph, &submit.workers).await?;
         let job = self.blocks.job().await?;
         self.claim(job, &targets)?;
-        let submitted = now();
-        let grants = match self.start(job, submitted, &plan, targets).await {
+        let names: Vec<&Name> = targets.iter().flat_map(|t| &t.names).collect();
+        let mut record = facts::describe(job, submit, &plan, &names);
+        let grants = match self.start(&mut record, &plan, targets, submit).await {
             Ok(grants) => grants,
             Err(e) => {
                 self.claims.lock().unwrap().retain(|_, (j, _)| *j != job);
-                let _ = self.catalog.put_job(&record(job, JobState::Failed, submitted)).await;
+                (record.status, record.finished, record.error) =
+                    (JobState::Failed, Some(now()), Some(e.to_string()));
+                let _ = self.catalog.put_job(&record).await;
                 return Err(e.into());
             }
         };
@@ -252,13 +257,28 @@ impl Shared {
             });
             return Ok(job);
         }
-        let run = Run { submitted, counts: BTreeMap::new(), open: grants.len(), ops };
+        let open = grants.iter().map(Vec::len).sum();
+        let (since, meters) = (std::time::Instant::now(), BTreeMap::new());
+        let run = Run { record, counts: BTreeMap::new(), open, ops, since, meters };
         self.runs.lock().unwrap().insert(job, run);
-        for (lease, ids) in grants {
-            self.intake.lock().unwrap().lease(lease.generation, job, ids);
-            self.grant(lease).await;
+        for group in grants {
+            let leases = group.into_iter().map(|(lease, ids)| {
+                self.intake.lock().unwrap().lease(lease.generation, job, ids);
+                lease
+            });
+            self.grant_group(leases.collect()).await;
         }
         Ok(job)
+    }
+
+    /// Fails a job that cannot run, before it has a record or a lease.
+    async fn preflight(&self, graph: &fg_logic::ir::GraphSpec, workers: &[WorkerDef]) -> Result<()> {
+        let secrets = self.catalog.rows::<fg_model::fleet::Secret>(Default::default()).await?;
+        let nodes = self.fleet.lock().unwrap().capacities();
+        let facts = preflight::Facts { secrets: secrets.into_iter().map(|s| s.name).collect(), nodes };
+        let dir = |d: &str| std::path::Path::new(d).is_dir();
+        let findings = preflight::check(graph, workers, &facts, crate::leases::VERSION, dir);
+        preflight::failures(&findings).map_or(Ok(()), |why| Err(Error::Invalid(why)))
     }
 
     /// Claims the columns `job` defines; a running job defining one with other code refuses it.
@@ -286,14 +306,16 @@ impl Shared {
     /// first), or the job as succeeded when coverage holds every output.
     async fn start(
         &self,
-        job: JobId,
-        submitted: Time,
+        record: &mut Job,
         plan: &facts::Plan,
         targets: Vec<Target>,
-    ) -> Result<Vec<(Lease, IdGrant)>> {
+        submit: &Submit,
+    ) -> Result<Vec<Vec<(Lease, IdGrant)>>> {
+        let job = record.id;
         let heads: Vec<(String, TableId, Option<u64>)> =
             plan.heads.iter().map(|(n, (t, v))| (n.clone(), *t, *v)).collect();
         let mut grants = vec![];
+        let outputs: BTreeMap<String, TableId> = targets.iter().map(|t| (t.table.clone(), t.t)).collect();
         for Target { t, names, recipes, .. } in targets {
             let current = self.catalog.recipes(t).await?;
             for (column, op_key, args) in &recipes {
@@ -312,16 +334,25 @@ impl Shared {
             }
             let (generation, mut ids) = (self.blocks.generation().await?, IdGrant::default());
             let first = self.blocks.ids(&mut ids).await?;
+            let env = facts::env(&plan.graph, &names, submit);
+            let inputs = facts::live_inputs(&plan.graph, &names, &outputs, t);
+            let slice =
+                facts::slices(&self.store, &self.catalog, &submit.options.slices, &plan.graph, &names)
+                    .await?;
+            let n = crate::groups::size(&plan.graph, &names, &env.workers);
             let ir = LeaseIr { graph: plan.graph.clone(), run: names, read: vec![] }.encode();
             let mut lease = Lease::new(job, generation, t, Work::Graph(ir), first);
             let block = self.blocks.block(t).await?;
             (lease.heads, lease.blocks) = (heads.clone(), block..block + 1);
             lease.state = facts::lease_state(&self.catalog, t, &heads, &columns.unwrap_or_default()).await?;
-            lease.ttl_ms = self.config.lease_ttl.as_millis() as u64;
-            grants.push((lease, ids));
+            (lease.ttl_ms, lease.env, lease.inputs) = (self.config.lease_ttl.as_millis() as u64, env, inputs);
+            lease.options.slice = slice;
+            grants.push(self.ranks(lease, ids, n).await?);
         }
-        let state = if grants.is_empty() { JobState::Succeeded } else { JobState::Running };
-        self.catalog.put_job(&record(job, state, submitted)).await?;
+        if grants.is_empty() {
+            (record.status, record.finished) = (JobState::Succeeded, Some(now()));
+        }
+        self.catalog.put_job(record).await?;
         Ok(grants)
     }
 

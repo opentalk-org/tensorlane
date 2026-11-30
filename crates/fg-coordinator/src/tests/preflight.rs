@@ -1,0 +1,38 @@
+use super::*;
+use crate::leases::VERSION;
+use fg_logic::ir::{Node, OpSpec};
+use fg_model::ids::Key;
+
+/// `t.y = f(x)`, passing secret `api` inside a list.
+fn graph() -> GraphSpec {
+    let mut g = GraphSpec::default();
+    g.column("t", "y", &OpSpec::new("f", Key([1; 16]), "python", "m:f"), &["x"]);
+    let Some(Node::Column { params, .. }) = g.nodes.values_mut().next() else { panic!() };
+    params.insert("key".into(), Param::List(vec![Param::Secret("api".into())]));
+    g
+}
+
+#[test]
+fn preflight_checks() {
+    let w = |gpu: f64, env: Option<&str>| {
+        let json = serde_json::json!({"name": "w", "ops": [], "env": env, "cpu": 1.0, "gpu": gpu,
+            "memory": "1GB", "count": 1, "hosts": []});
+        serde_json::from_value::<WorkerDef>(json).unwrap()
+    };
+    let node = Offer { cpu: 4.0, gpu: 1.0, memory: 8 << 30, labels: vec![], version: VERSION.into() };
+    let facts = |s: &[&str], nodes| Facts { secrets: s.iter().map(|s| s.to_string()).collect(), nodes };
+    let run = |workers: &[WorkerDef], f: &Facts| check(&graph(), workers, f, VERSION, |d| d == "/here");
+    // Every check runs in the one pass: a missing secret and a worker no node holds both fail.
+    let all = run(&[w(2.0, None)], &facts(&[], vec![node.clone()]));
+    assert!(all.len() == 2 && failures(&all).unwrap().contains("secret \"api\""), "{all:?}");
+    assert_eq!(run(&[w(1.0, Some("/here"))], &facts(&["api"], vec![node.clone()])), []);
+    let none = run(&[w(2.0, None)], &facts(&["api"], vec![]));
+    assert!(matches!(&none[..], [Finding::Warn(_)]) && failures(&none).is_none(), "no node yet: a warning");
+    let gone = run(&[w(1.0, Some("/gone"))], &facts(&["api"], vec![node]));
+    assert!(failures(&gone).unwrap().contains("/gone"));
+    let submit = fg_model::rpc::Submit { ir: graph().encode(), ..Default::default() };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (c, _store) = rt.block_on(crate::leases::tests::coordinator());
+    let err = rt.block_on(c.control(fg_model::rpc::Rpc::Run(Box::new(submit)), vec![])).unwrap_err();
+    assert!(err.to_string().contains("secret \"api\"") && c.0.fleet.lock().unwrap().gens().is_empty());
+}

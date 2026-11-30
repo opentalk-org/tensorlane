@@ -10,12 +10,14 @@
 //! - `LeaseState` is everything a lease's stages read from the catalog at V, in one batched read.
 
 use crate::jobs::ControlError;
+use arrow_array::cast::AsArray;
 use fg_logic::commit::{Decision, per_row};
 use fg_logic::ir::{GraphSpec, Name, Node, Selection};
 use fg_logic::refuse::{self, Facts, Recorded};
-use fg_model::ids::{FileId, Key, TableId};
-use fg_model::record::{Coverage, File};
-use fg_model::wire::{LeaseState, RunRef};
+use fg_model::ids::{FileId, JobId, Key, TableId};
+use fg_model::record::{Coverage, File, Job, JobState};
+use fg_model::rpc::{Submit, WorkerDef};
+use fg_model::wire::{Env, LeaseState, LiveInput, RunRef};
 use fg_model::{Error, Result};
 use fg_store::catalog::Catalog;
 use fg_store::tables::Change;
@@ -32,6 +34,8 @@ pub struct Plan {
     pub selection: Selection,
     /// Each existing table the graph names, with its head at planning.
     pub heads: BTreeMap<String, (TableId, Option<u64>)>,
+    /// The user tables each view reads.
+    pub views: BTreeMap<String, BTreeSet<String>>,
 }
 
 pub async fn plan(
@@ -71,7 +75,7 @@ pub async fn plan(
         }
     }
     refuse::check(&graph, &selection, &facts)?;
-    Ok(Plan { graph, selection, heads })
+    Ok(Plan { graph, selection, heads, views: facts.view_reads })
 }
 
 /// The user tables a view's SQL names.
@@ -185,4 +189,89 @@ pub async fn lease_state(
         state.cache.push((key, catalog.cell_runs(&[key]).await?.into_iter().map(run).collect()));
     }
     Ok(state)
+}
+/// The `fg.jobs` record of a running job: its code, inputs at their lease versions, targets,
+/// options and workers.
+pub fn describe(id: JobId, submit: &Submit, plan: &Plan, names: &[&Name]) -> Job {
+    let json = |v: serde_json::Value| v.to_string();
+    let meta = &submit.meta;
+    let named = names.iter().map(|n| match n {
+        Name::Column { table, column } => format!("{table}.{column}"),
+        n => n.table().unwrap_or_default().to_owned(),
+    });
+    let wanted = if meta.targets.is_empty() { named.collect() } else { meta.targets.clone() };
+    let inputs = plan.heads.iter().map(|(n, (_, v))| serde_json::json!({"table": n, "version": v}));
+    Job {
+        name: submit.options.name.clone(),
+        git_commit: meta.git_commit.clone(),
+        git_dirty_hash: meta.git_dirty_hash.clone(),
+        bundle: meta.bundle.as_deref().and_then(|b| b.parse().ok()),
+        client_host: meta.client_host.clone(),
+        ir: String::from_utf8(submit.ir.clone()).ok(),
+        targets: json(wanted.into()),
+        inputs: json(inputs.collect()),
+        options: json(serde_json::to_value(&submit.options).unwrap_or_default()),
+        workers: json(serde_json::to_value(&submit.workers).unwrap_or_default()),
+        ..crate::jobs::record(id, JobState::Running, crate::jobs::now())
+    }
+}
+
+/// The tables a lease running `names` streams that another lease of its job writes: read live,
+/// in order, from writers the grant names (O-D5).
+pub fn live_inputs(
+    graph: &GraphSpec,
+    names: &[Name],
+    outputs: &BTreeMap<String, TableId>,
+    own: TableId,
+) -> Vec<LiveInput> {
+    let streamed: BTreeSet<&str> =
+        names.iter().filter_map(|n| graph.nodes.get(n)).flat_map(|n| n.streams()).collect();
+    let live = streamed.into_iter().filter_map(|t| outputs.get(t)).filter(|t| **t != own);
+    live.map(|&table| LiveInput { table, ordered: true, producers: vec![] }).collect()
+}
+
+/// The rows each `Slice` of an op the lease runs selects, as `LeaseOptions.slice`: the first
+/// column of its SQL, as text.
+pub async fn slices(
+    store: &Store,
+    catalog: &Catalog,
+    slices: &[fg_model::rpc::Slice],
+    graph: &GraphSpec,
+    names: &[Name],
+) -> Result<Vec<(Key, Vec<String>)>> {
+    let mut out = vec![];
+    for name in names {
+        let op = match graph.nodes.get(name) {
+            Some(Node::Column { op, .. } | Node::Rows { op, .. } | Node::Value { op, .. }) => op,
+            _ => continue,
+        };
+        for slice in slices.iter().filter(|s| s.op == op.name) {
+            let params = crate::control::params(&slice.params)?;
+            let batches = sql::query_with(store, catalog, &slice.sql, &params).await?;
+            let mut values = vec![];
+            for b in batches.iter().filter(|b| b.num_columns() > 0) {
+                let text = lance::deps::datafusion::arrow::compute::cast(
+                    b.column(0),
+                    &arrow_schema::DataType::Utf8,
+                )?;
+                values.extend(text.as_string::<i32>().iter().flatten().map(String::from));
+            }
+            out.push((op.op_key, values));
+        }
+    }
+    Ok(out)
+}
+
+/// A lease's environment: the job's bundle and lock, and the workers that list one of its ops.
+pub fn env(graph: &fg_logic::ir::GraphSpec, names: &[Name], submit: &Submit) -> Env {
+    let op = |n: &Name| match graph.nodes.get(n)? {
+        Node::Column { op, .. } | Node::Value { op, .. } | Node::Rows { op, .. } | Node::Actor { op, .. } => {
+            Some(op.name.as_str())
+        }
+        Node::Writer { .. } | Node::View { .. } => None,
+    };
+    let ops: Vec<&str> = names.iter().filter_map(op).collect();
+    let runs = |w: &&WorkerDef| w.ops.iter().any(|l| ops.contains(&l.op.as_str()));
+    let workers = submit.workers.iter().filter(runs).cloned().collect();
+    Env { bundle: submit.meta.bundle.clone(), lock: submit.meta.lock, workers, seed_ranks: false }
 }

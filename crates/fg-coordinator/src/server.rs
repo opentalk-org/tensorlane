@@ -13,7 +13,7 @@ use crate::intake::{Answer, Pending};
 use crate::validate::id_rows;
 use fg_link::{Link, Listener, Stream};
 use fg_model::ids::{GenId, TableId};
-use fg_model::wire::{Committed, ErrorKind, Failure, Mark, Msg, Notice, Refused, Subscribe, Welcome};
+use fg_model::wire::{Committed, ErrorKind, Failure, Mark, Msg, Notice, Refused, Reply, Subscribe, Welcome};
 use fg_model::{Error, Result};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -97,6 +97,9 @@ async fn rpc(s: &Arc<Shared>, stream: Stream) {
             Err(_) => return,
         }
     }
+    if let Some(query) = crate::control::query_of(&rpc) {
+        return serve_query(s, &stream, query).await;
+    }
     let answer: futures::future::BoxFuture<_> = Box::pin(crate::control::control(s, rpc, rows));
     let answer = answer.await;
     let sent = async {
@@ -125,12 +128,62 @@ async fn rpc(s: &Arc<Shared>, stream: Stream) {
     }
 }
 
+/// A client query: `Reply::Done`, then each batch as the serve layer yields it, then the end;
+/// or one `Failed`.
+async fn serve_query(s: &Arc<Shared>, stream: &Stream, query: Result<(String, fg_store::sql::Params)>) {
+    use futures::StreamExt;
+    let batches = match query {
+        Ok((q, p)) => s.serve_query(&q, &p).await,
+        Err(e) => Err(e),
+    };
+    let sent = async {
+        let mut batches = match batches {
+            Ok(b) => b,
+            Err(e) => return stream.send(Msg::Failed(e.failure())).await,
+        };
+        stream.send(Msg::Reply(Reply::Done)).await?;
+        while let Some(b) = batches.next().await {
+            match b {
+                Ok(b) => stream.send(Msg::Batch(b)).await?,
+                Err(e) => return stream.send(Msg::Failed(e.failure())).await,
+            }
+        }
+        stream.send(Msg::Mark(Mark::End)).await
+    };
+    if sent.await.is_ok() {
+        stream.close().await;
+    }
+}
+
+/// The `fg.nodes` row of a node that said `h`.
+pub(crate) fn node_row(h: &fg_model::wire::Hello, alive: bool) -> fg_model::fleet::Node {
+    let now = crate::jobs::now();
+    let json = |v: &Vec<String>| serde_json::to_string(v).expect("labels serialize");
+    fg_model::fleet::Node {
+        id: h.node.clone(),
+        host: h.host.clone(),
+        labels: json(&h.labels),
+        cpu: h.cpu,
+        gpu: h.gpu,
+        memory: h.memory.to_string(),
+        budget: h.budget.to_string(),
+        version: h.version.clone(),
+        token: String::new(),
+        started: now,
+        seen: now,
+        alive,
+    }
+}
+
 /// A node's `node` stream: `Hello` → `Welcome`, then beats.
 async fn hello(s: &Arc<Shared>, node: u64, stream: Stream) {
     while let Ok(Some(msg)) = stream.recv().await {
         match msg {
             Msg::Hello(h) => {
                 let name = h.node.clone();
+                if let Err(e) = s.catalog.put(&[node_row(&h, true)]).await {
+                    return stream.fail(&format!("recording node {name}: {e}")).await;
+                }
                 if let Some(n) = s.fleet.lock().unwrap().nodes.get_mut(&node) {
                     n.hello = Some(h);
                 }
@@ -147,10 +200,14 @@ async fn hello(s: &Arc<Shared>, node: u64, stream: Stream) {
                     return;
                 }
                 s.place_waiting().await;
+                let idle = s.fleet.lock().unwrap().nodes.get(&node).is_some_and(|n| n.leases.is_empty());
+                if idle {
+                    s.spread().await;
+                }
             }
-            Msg::Beat(_) => {
+            Msg::Beat(beat) => {
                 if let Some(n) = s.fleet.lock().unwrap().nodes.get_mut(&node) {
-                    n.seen = std::time::Instant::now();
+                    (n.seen, n.load, n.silent) = (std::time::Instant::now(), beat.load, false);
                 }
             }
             _ => return stream.fail("the node stream carries Hello and Beat").await,
@@ -199,6 +256,7 @@ async fn publish(s: &Arc<Shared>, id: (GenId, TableId), stream: Stream) {
         }
     }
     s.fleet.lock().unwrap().unpublish(id, &stream);
+    s.writer_closed(id.0).await;
 }
 
 /// Whether a subscriber wants `n`: its tables or jobs, or everything when it named none.

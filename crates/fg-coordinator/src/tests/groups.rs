@@ -1,0 +1,83 @@
+use super::*;
+use crate::leases::{VERSION, tests::*};
+use fg_logic::ir::{OpSpec, Param};
+use fg_model::{ids::Key, wire::Msg};
+
+#[test]
+fn count_n_grants_all_slots_or_none() {
+    let w = |count: u32, gpu: f64| {
+        let json = serde_json::json!({"name": "w", "ops": [{"op": "src", "graph": null}], "env": null,
+            "cpu": 1.0, "gpu": gpu, "memory": "", "count": count, "hosts": []});
+        serde_json::from_value::<WorkerDef>(json).unwrap()
+    };
+    let stream = Param::Stream { table: "t".into(), column: None, fields: vec![] };
+    let (op, params) = (OpSpec::new("src", Key([3; 16]), "python", "m:src"), [("s".to_owned(), stream)]);
+    let (constants, over, id_field) = (Key::default(), None, "k".to_owned());
+    let rows = |by: Option<&str>| {
+        let (op, params, id_field, by) =
+            (op.clone(), params.clone().into(), id_field.clone(), by.map(Into::into));
+        Node::Rows { op, params, constants, over: over.clone(), id_field, by }
+    };
+    let (mut g, names) = (GraphSpec::default(), [Name::Rows("u".into())]);
+    for (by, n) in [(None, 3), (Some("k"), 1)] {
+        g.nodes.insert(names[0].clone(), rows(by));
+        assert_eq!(size(&g, &names, &[w(3, 0.0)]), n, "K14: the worker's count, unless by= buckets");
+    }
+    // Three ranks of one GPU each on two one-GPU nodes: nothing starts.
+    let one = Offer { cpu: 8.0, gpu: 1.0, memory: u64::MAX, labels: vec![], version: VERSION.into() };
+    let (offers, gpu) = ([(one.clone(), 0), (one, 0)], [w(3, 1.0)]);
+    assert_eq!(place_all(&offers, &[&gpu, &gpu, &gpu], VERSION), None);
+    assert_eq!(place_all(&offers, &[&gpu, &gpu], VERSION).map(|p| p.len()), Some(2));
+}
+
+#[tokio::test]
+async fn count_member_fences_its_group() {
+    let (c, _store) = coordinator().await;
+    let job = run(&c).await;
+    let first = c.0.fleet.lock().unwrap().waiting.pop_front().unwrap().remove(0);
+    let ids = c.0.intake.lock().unwrap().grant(first.generation).unwrap().clone();
+    let ranks = c.0.ranks(first, ids, 2).await.unwrap();
+    assert!(ranks[0].0.blocks != ranks[1].0.blocks && ranks[1].0.region.rank == Some((1, 2)));
+    for (l, ids) in &ranks[1..] {
+        c.0.intake.lock().unwrap().lease(l.generation, job, ids.clone());
+    }
+    let leases: Vec<Lease> = ranks.into_iter().map(|r| r.0).collect();
+    let n = node(&c).await;
+    c.0.grant_group(leases.clone()).await;
+    let ((a, _), (b, _)) = (lease(&n).await, lease(&n).await);
+    c.0.fence(leases[0].generation, crate::fence::Why::Lost).await;
+    for s in [a, b] {
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), s.recv()).await;
+        assert!(matches!(got, Ok(Ok(Some(Msg::Fence(f)))) if f.frontier.is_some()), "both ranks");
+    }
+    let (r0, r1) = (lease(&n).await.1, lease(&n).await.1);
+    assert_eq!((r0.region.rank, r1.region.rank), (Some((0, 2)), Some((1, 2))), "relet together");
+}
+
+#[tokio::test]
+async fn steals_spread_to_a_joining_node_and_empty_a_removed_one() {
+    let frags = |f: &[u64]| Some(f.iter().map(|i| fg_model::ids::FileId(*i)).collect::<Vec<_>>());
+    let (c, _store) = coordinator().await;
+    run(&c).await;
+    let mut first = c.0.fleet.lock().unwrap().waiting.pop_front().unwrap();
+    first[0].region.fragments = frags(&[1, 2, 3, 4]);
+    let a = node(&c).await;
+    let _a = hello(&a, "a", true).await;
+    c.0.grant_group(first).await;
+    let (sa, la) = lease(&a).await;
+    let b = node(&c).await;
+    let _b = hello(&b, "b", true).await;
+    // An idle node joins: it takes half of the lease by steal, which is not a fence.
+    let give = async |take: Vec<u64>| {
+        let Ok(Some(Msg::Steal(st))) = sa.recv().await else { panic!("a steal") };
+        assert_eq!(st.take.fragments, frags(&take));
+        let stolen = fg_model::wire::Stolen { generation: la.generation, gave: st.take, read_to: vec![] };
+        sa.send(Msg::Stolen(stolen)).await.unwrap();
+        let (_s, l) = lease(&b).await;
+        assert!(l.generation > la.generation && l.region.fragments == frags(&take) && l.work == la.work);
+    };
+    give(vec![3, 4]).await;
+    // `cluster rm a`: no new leases go to it, and what it holds is stolen whole.
+    c.control(fg_model::rpc::Rpc::ClusterRm { node: "a".into() }, vec![]).await.unwrap();
+    give(vec![1, 2]).await;
+}

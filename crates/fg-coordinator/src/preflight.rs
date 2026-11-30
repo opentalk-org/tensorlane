@@ -1,1 +1,88 @@
-//! Preflight checks of a submitted graph. Owner: package C.
+//! Preflight: checks of a submitted job that run in one pass before any lease, so a job that
+//! cannot run fails in well under a second with no worker started.
+//!
+//! - Every `fg.secret(name)` the graph passes is set and opens with the coordinator's key.
+//! - Every worker definition fits one node's capacity (cpu, gpu, memory, host patterns). With no
+//!   node connected yet this is only a warning: one may still join.
+//! - A worker whose environment is pinned to a local working directory names one that exists.
+
+use crate::leases::{Offer, fits};
+use fg_logic::ir::{GraphSpec, Param};
+use fg_model::rpc::WorkerDef;
+use std::collections::BTreeSet;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Finding {
+    Fail(String),
+    Warn(String),
+}
+
+/// What preflight reads: the secrets that are set and open, and the nodes' total capacities.
+#[derive(Clone, Debug, Default)]
+pub struct Facts {
+    pub secrets: BTreeSet<String>,
+    pub nodes: Vec<Offer>,
+}
+
+/// The secrets a parameter passes.
+fn secrets<'a>(p: &'a Param, out: &mut BTreeSet<&'a str>) {
+    match p {
+        Param::Secret(name) => _ = out.insert(name),
+        Param::List(ps) => ps.iter().for_each(|p| secrets(p, out)),
+        Param::Map(ps) => ps.values().for_each(|p| secrets(p, out)),
+        _ => {}
+    }
+}
+
+/// Every finding of one pass over the job.
+pub fn check(
+    graph: &GraphSpec,
+    workers: &[WorkerDef],
+    facts: &Facts,
+    version: &str,
+    dir_exists: impl Fn(&str) -> bool,
+) -> Vec<Finding> {
+    let mut out = vec![];
+    let mut used = BTreeSet::new();
+    graph.nodes.values().flat_map(|n| n.params().values()).for_each(|p| secrets(p, &mut used));
+    for name in used.into_iter().filter(|n| !facts.secrets.contains(*n)) {
+        out.push(Finding::Fail(format!(
+            "secret {name:?} is not set, or does not open with this cluster's key"
+        )));
+    }
+    for w in workers {
+        let fit = facts.nodes.iter().any(|n| fits(n, std::slice::from_ref(w), version));
+        match (fit, facts.nodes.is_empty()) {
+            (true, _) => {}
+            (false, true) => {
+                out.push(Finding::Warn(format!("no node is connected yet to run worker {:?}", w.name)))
+            }
+            (false, false) => out.push(Finding::Fail(format!(
+                "worker {:?} needs cpu {}, gpu {}, memory {:?}, hosts {:?}: no node has that",
+                w.name, w.cpu, w.gpu, w.memory, w.hosts
+            ))),
+        }
+        if let Some(dir) = w.env.as_deref().filter(|e| e.starts_with('/'))
+            && !dir_exists(dir)
+        {
+            out.push(Finding::Fail(format!("worker {:?} is pinned to {dir}, which does not exist", w.name)));
+        }
+    }
+    out
+}
+
+/// The failures of `findings` as one error text, or `None`.
+pub fn failures(findings: &[Finding]) -> Option<String> {
+    let fails: Vec<&str> = findings
+        .iter()
+        .filter_map(|f| match f {
+            Finding::Fail(why) => Some(why.as_str()),
+            Finding::Warn(_) => None,
+        })
+        .collect();
+    (!fails.is_empty()).then(|| format!("preflight: {}", fails.join("; ")))
+}
+
+#[cfg(test)]
+#[path = "tests/preflight.rs"]
+mod tests;

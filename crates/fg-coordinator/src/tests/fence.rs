@@ -1,9 +1,10 @@
 use super::*;
 use crate::intake::{Pending, StreamId};
-use crate::leases::tests::{coordinator, lease, node, run};
+use crate::leases::tests::{coordinator, hello, lease, node, run};
 use crate::validate::{Hits, plan};
 use fg_model::formats::Row;
 use fg_model::ids::{FileId, Key, Pos, TableId};
+use fg_model::rpc::Rpc;
 use fg_model::wire::{CellFile, Part};
 
 #[tokio::test]
@@ -52,4 +53,44 @@ fn validation_error_fails_the_job_not_fenced() {
     let taken = [part(1, 5, 16, "Int64"), part(3, 6, 18, "Utf8")];
     let p = plan(&taken, job, &Hits::new());
     assert!(p.keep == [1, 0] && p.failed[0].0 == JobId(3) && p.failed[0].1.contains("Int64 and Utf8"));
+}
+
+#[tokio::test]
+async fn silent_node_is_fenced_with_its_frontier_and_relet() {
+    let (c, _store) = coordinator().await;
+    let n = node(&c).await;
+    let _beats = hello(&n, "n1", false).await;
+    run(&c).await;
+    let (stream, l) = lease(&n).await;
+    let q = Rpc::Sql {
+        query: "SELECT CAST(leases[1]['generation'] AS BIGINT) FROM fg.nodes WHERE id = 'n1'".into(),
+        params: String::new(),
+    };
+    let rows = c.control(q, vec![]).await.unwrap().rows;
+    use arrow_array::cast::AsArray;
+    let listed = rows[0].column(0).as_primitive::<arrow_array::types::Int64Type>().value(0);
+    assert_eq!(listed as u64, l.generation.0, "fg.nodes lists the node's live lease");
+    // No Beat for the lease TTL (600 ms): the node's gen is fenced as lost, keeping its frontier.
+    let fence = tokio::time::timeout(std::time::Duration::from_secs(5), stream.recv()).await.unwrap();
+    let Ok(Some(Msg::Fence(f))) = fence else { panic!("a fence") };
+    assert_eq!((f.generation, f.frontier.is_some()), (l.generation, true));
+    let other = node(&c).await;
+    let (_s, relet) = lease(&other).await;
+    assert!(relet.generation > l.generation && relet.work == l.work, "its work is relet");
+}
+
+#[tokio::test]
+async fn a_failed_lease_fails_its_job() {
+    let (c, _store) = coordinator().await;
+    let job = run(&c).await;
+    let (stream, l) = lease(&node(&c).await).await;
+    let failure = fg_model::wire::Failure { kind: fg_model::wire::ErrorKind::Arrow, message: "boom".into() };
+    let ended = fg_model::wire::Ended {
+        generation: l.generation,
+        last: vec![],
+        outcome: fg_model::wire::Outcome::Failed(failure),
+    };
+    stream.send(Msg::Ended(ended)).await.unwrap();
+    let (state, why) = c.0.status(job, crate::control::Wait::End).await.unwrap();
+    assert!(state == fg_model::record::JobState::Failed && why.unwrap().contains("boom"), "not Succeeded");
 }

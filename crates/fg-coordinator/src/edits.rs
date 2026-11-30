@@ -13,12 +13,14 @@
 //! - Rows are found through the `_id` key map, one page per run, and only they are read; literal
 //!   sync alone reads the whole table, to compare it with the literal.
 
-use crate::blocks::Blocks;
+use crate::blocks::{Blocks, IdGrant};
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, UInt32Array};
 use arrow_schema::{DataType, Field, Schema};
-use fg_model::ids::{FileId, Pos, RowAddr, TableId};
+use fg_model::ids::{FileId, GenId, JobId, Pos, RowAddr, TableId};
 use fg_model::record::TableKind;
+use fg_model::rpc::WriteGrant;
+use fg_model::wire::{Msg, Refused};
 use fg_model::{Error, Result};
 use fg_store::tables::{self, Carry, Change, Reinsert};
 use fg_store::{catalog::Catalog, objstore::Store};
@@ -242,6 +244,61 @@ pub async fn delete(cx: &Ctx<'_>, table: &str, ids: &[String]) -> Result<()> {
     found(ids, &old)?;
     let change = Change { table: t, files: vec![], deletes: addrs(&old), job: None };
     tables::commit(cx.store, cx.catalog, &[change]).await
+}
+
+impl crate::Shared {
+    /// `Append` with no rows (O-D5, O-D7): a writer gen for the client, with its first ids and
+    /// block, the table's followers, and one PUT target per file name it may write. The client
+    /// writes `f<id>`, pushes to the followers, and publishes on `publish/<gen>/<table>`; closing
+    /// that stream ends the gen. Its tag is a fresh job id with no record, so a duplicate `_id`
+    /// within one append fails it, and an `_id` already stored is an upsert.
+    pub(crate) async fn write_grant(&self, table: &str) -> Result<WriteGrant> {
+        let t = self.table(table).await?;
+        let (tag, generation) = (self.blocks.job().await?, self.blocks.generation().await?);
+        let mut grant = IdGrant::default();
+        let ids = self.blocks.ids(&mut grant).await?;
+        let block = self.blocks.block(t).await?;
+        self.intake.lock().unwrap().lease(generation, tag, grant);
+        self.writers.lock().unwrap().insert(generation, tag);
+        let followers = self.fleet.lock().unwrap().followers(t);
+        // Local mode: the store path. Presigned URLs need `Store` support (requested from S-data).
+        let put = |name: String| {
+            let path = tables::file_path(&self.store, t, &name).to_string();
+            (name, path)
+        };
+        let puts = ids.clone().flat_map(|i| [format!("f{i}"), format!("p{i}")]).map(put).collect();
+        Ok(WriteGrant { table: t, generation, blocks: block..block + 1, ids, followers, puts })
+    }
+
+    /// A client writer's publish stream closed: its gen ends at the last part it sent.
+    pub(crate) async fn writer_closed(&self, g: GenId) {
+        if self.writers.lock().unwrap().remove(&g).is_none() {
+            return;
+        }
+        {
+            let mut intake = self.intake.lock().unwrap();
+            let last = intake.received(g);
+            intake.end(g, last);
+        }
+        self.end_drained().await;
+    }
+
+    /// Refuses the parts of client writer `tag` that failed validation.
+    pub(crate) async fn refuse_writer(&self, tag: JobId, why: &str) {
+        let gens: Vec<GenId> = {
+            let writers = self.writers.lock().unwrap();
+            writers.iter().filter(|(_, j)| **j == tag).map(|(g, _)| *g).collect()
+        };
+        for g in gens {
+            let received = self.intake.lock().unwrap().received(g);
+            for (t, seq) in received {
+                let stream = self.fleet.lock().unwrap().publish_stream((g, t));
+                if let Some(stream) = stream {
+                    let _ = stream.send(Msg::Refused(Refused { seq, why: why.to_owned() })).await;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

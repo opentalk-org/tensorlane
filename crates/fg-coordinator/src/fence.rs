@@ -12,6 +12,7 @@
 use crate::Shared;
 use crate::facts;
 use crate::round::Trigger;
+use fg_logic::fence::{Dep, Producer, cascade};
 use fg_logic::ir::LeaseIr;
 use fg_model::Result;
 use fg_model::ids::{GenId, JobId};
@@ -32,6 +33,14 @@ pub(crate) fn message(g: GenId, why: Why, received: Vec<(fg_model::ids::TableId,
     Fence { generation: g, frontier: (why == Why::Lost).then_some(received) }
 }
 
+/// How the files of `lease` are addressed: a per-row lease's cell runs are recomputed at the
+/// same addresses by any gen; every other lease writes `[block, i]` files.
+fn producer(lease: &Lease) -> Producer {
+    let Work::Graph(ir) = &lease.work else { return Producer::Block };
+    let per_row = LeaseIr::decode(ir).is_ok_and(|ir| facts::columns_of(&ir.graph, &ir.run).is_some());
+    if per_row { Producer::Readdressable } else { Producer::Block }
+}
+
 /// Whether a gen fenced while round `fenced_at` was the latest started may be relet now that
 /// round `ended` has ended: that round took every part that could close.
 pub(crate) fn relet_due(fenced_at: u64, ended: u64) -> bool {
@@ -39,8 +48,42 @@ pub(crate) fn relet_due(fenced_at: u64, ended: u64) -> bool {
 }
 
 impl Shared {
-    /// Fences `g` once; later calls do nothing.
+    /// Fences `g` and every gen the cascade reaches from it, each once: its rank group and the
+    /// readers of its files beyond its frontier. The group, and the job's own gens under a cancel,
+    /// share `why`; other readers are lost and relet.
     pub(crate) async fn fence(&self, g: GenId, why: Why) {
+        for (h, why) in self.cascade(g, why) {
+            self.fence_one(h, why).await;
+        }
+    }
+
+    fn cascade(&self, g: GenId, why: Why) -> Vec<(GenId, Why)> {
+        let deps = self.intake.lock().unwrap().deps();
+        let (deps, groups) = {
+            let fleet = self.fleet.lock().unwrap();
+            let kind = |p: GenId| fleet.leases.get(&p).map_or(Producer::Block, |h| producer(&h.lease));
+            let deps = deps.into_iter().map(|(consumer, producer, file)| Dep {
+                consumer,
+                producer,
+                file,
+                kind: kind(producer),
+            });
+            (deps.collect::<Vec<_>>(), fleet.groups.clone())
+        };
+        let intake = self.intake.lock().unwrap();
+        let within = |p: GenId, f| match (p == g, why) {
+            (true, Why::Cancel) => intake.is_committed(f),
+            _ => intake.within(p, f),
+        };
+        let job = intake.job(g);
+        let kin = |h: GenId| groups.iter().any(|m| m.contains(&g) && m.contains(&h));
+        let reached = cascade(&[g], &deps, &groups, within).into_iter();
+        let same = |h: GenId| h == g || kin(h) || (why == Why::Cancel && intake.job(h) == job);
+        reached.map(|h| (h, if same(h) { why } else { Why::Lost })).collect()
+    }
+
+    /// Fences one gen once; later calls do nothing.
+    async fn fence_one(&self, g: GenId, why: Why) {
         let Some(received) = self.intake.lock().unwrap().fence(g) else { return };
         let fence = message(g, why, received);
         if why == Why::Lost {
@@ -48,18 +91,23 @@ impl Shared {
             self.fleet.lock().unwrap().relets.push((g, at));
         }
         if let Some(stream) = self.lease_stream(g) {
-            let _ = stream.send(Msg::Fence(fence.clone())).await;
+            // A silent node may hold no credit: the notice carries the fence too.
+            let send = stream.send(Msg::Fence(fence.clone()));
+            let _ = tokio::time::timeout(self.config.beat, send).await;
         }
         self.notify(Notice { fences: vec![fence], ..Notice::default() });
     }
 
     /// A node's link is gone: its gens are fenced with their frontiers and wait for relets.
     pub(crate) async fn node_lost(self: &Arc<Self>, node: u64) {
-        let gens: Vec<GenId> = {
+        let (gens, hello): (Vec<GenId>, _) = {
             let mut fleet = self.fleet.lock().unwrap();
             let gone = fleet.nodes.remove(&node);
-            gone.map(|n| n.leases.into_iter().collect()).unwrap_or_default()
+            gone.map(|n| (n.leases.into_iter().collect(), n.hello)).unwrap_or_default()
         };
+        if let Some(h) = hello {
+            let _ = self.catalog.put(&[crate::server::node_row(&h, false)]).await;
+        }
         for g in gens {
             self.fence(g, Why::Lost).await;
         }
@@ -75,6 +123,8 @@ impl Shared {
             fleet.relets = wait;
             due.into_iter().map(|(g, _)| (g, fleet.leases.get(&g).map(|h| h.lease.clone()))).collect()
         };
+        let groups = self.fleet.lock().unwrap().groups.clone();
+        let mut fresh = vec![];
         for (g, lease) in due {
             let job = {
                 let mut intake = self.intake.lock().unwrap();
@@ -85,19 +135,28 @@ impl Shared {
             };
             let open = |j: &JobId| self.runs.lock().unwrap().get_mut(j).map(|r| r.open += 1).is_some();
             let Some(job) = job.filter(open) else { continue };
-            if let Some(lease) = lease
-                && let Err(e) = self.relet(lease).await
-            {
-                self.fail(job, format!("relet of gen {}: {e}", g.0)).await;
+            let Some(lease) = lease else { continue };
+            match self.relet(lease).await {
+                Ok(new) => fresh.push((g, new)),
+                Err(e) => self.fail(job, format!("relet of gen {}: {e}", g.0)).await,
             }
+        }
+        // The ranks of one group go out together, in rank order.
+        while let Some((g, lease)) = fresh.pop() {
+            let kin = groups.iter().find(|m| m.contains(&g)).cloned().unwrap_or_default();
+            let (mut group, rest) = fresh.into_iter().partition::<Vec<_>, _>(|(h, _)| kin.contains(h));
+            fresh = rest;
+            group.push((g, lease));
+            group.sort_by_key(|(_, l)| l.region.rank);
+            self.grant_group(group.into_iter().map(|(_, l)| l).collect()).await;
         }
         if ended > 0 {
             self.end_drained().await;
         }
     }
 
-    /// Grants `old`'s work again under a new gen, at the current heads.
-    async fn relet(self: &Arc<Self>, old: Lease) -> Result<()> {
+    /// `old`'s work under a new gen at the current heads, its intake open, ready to grant.
+    pub(crate) async fn relet(&self, old: Lease) -> Result<Lease> {
         let (generation, mut ids) = (self.blocks.generation().await?, crate::blocks::IdGrant::default());
         let first = self.blocks.ids(&mut ids).await?;
         let mut lease = Lease { generation, ids: first, ..old };
@@ -106,13 +165,13 @@ impl Shared {
         }
         let block = self.blocks.block(lease.table).await?;
         lease.blocks = block..block + 1;
-        let Work::Graph(ir) = &lease.work else { return Ok(()) };
-        let ir = LeaseIr::decode(ir)?;
-        let columns = facts::columns_of(&ir.graph, &ir.run).unwrap_or_default();
-        lease.state = facts::lease_state(&self.catalog, lease.table, &lease.heads, &columns).await?;
+        if let Work::Graph(ir) = &lease.work {
+            let ir = LeaseIr::decode(ir)?;
+            let columns = facts::columns_of(&ir.graph, &ir.run).unwrap_or_default();
+            lease.state = facts::lease_state(&self.catalog, lease.table, &lease.heads, &columns).await?;
+        }
         self.intake.lock().unwrap().lease(generation, lease.job, ids);
-        self.grant(lease).await;
-        Ok(())
+        Ok(lease)
     }
 }
 

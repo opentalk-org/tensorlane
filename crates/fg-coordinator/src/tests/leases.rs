@@ -21,7 +21,7 @@ pub(crate) async fn coordinator() -> (Coordinator, fg_testkit::TempStore) {
     let (id, x): (ArrayRef, ArrayRef) =
         (Arc::new(StringArray::from(vec!["a", "b"])), Arc::new(Int64Array::from(vec![1, 2])));
     let rows = RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap();
-    c.control(Rpc::Define { table: "t".into() }, vec![rows]).await.unwrap();
+    c.control(Rpc::Define { table: "t".into(), options: Default::default() }, vec![rows]).await.unwrap();
     (c, s)
 }
 
@@ -33,10 +33,39 @@ pub(crate) async fn node(c: &Coordinator) -> Link {
     b
 }
 
+/// Says Hello as `name` (data address `name:1`), then beats every 100 ms when `beat`.
+pub(crate) async fn hello(node: &Link, name: &str, beat: bool) -> Arc<Stream> {
+    let hello = Hello {
+        node: name.into(),
+        host: "h".into(),
+        version: VERSION.into(),
+        labels: vec![],
+        cpu: 8.0,
+        gpu: 0.0,
+        memory: 1 << 34,
+        budget: 1 << 34,
+        data: format!("{name}:1"),
+        runtime: String::new(),
+    };
+    let s = Arc::new(node.open("node").await.unwrap());
+    s.send(Msg::Hello(hello)).await.unwrap();
+    assert!(matches!(s.recv().await, Ok(Some(Msg::Welcome(_)))));
+    let beats = s.clone();
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    tokio::spawn(async move {
+        while beat && beats.send(Msg::Beat(Default::default())).await.is_ok() {
+            tick.tick().await;
+        }
+    });
+    s
+}
+
 pub(crate) async fn run(c: &Coordinator) -> JobId {
     let mut g = GraphSpec::default();
     g.column("t", "y", &OpSpec::new("f", Key([7; 16]), "python", "m:f"), &["x"]);
-    let submit = Submit { ir: g.encode(), ..Submit::default() };
+    let meta = fg_model::rpc::JobMeta { git_commit: Some("abc".into()), ..Default::default() };
+    let options = fg_model::rpc::RunOptions { name: Some("nightly".into()), ..Default::default() };
+    let submit = Submit { ir: g.encode(), meta, options, ..Submit::default() };
     let Reply::Job(job) = c.control(Rpc::Run(Box::new(submit)), vec![]).await.unwrap().reply else {
         panic!()
     };
@@ -62,6 +91,8 @@ async fn lease_generation_rules() {
             && l1.state.id_runs.len() == 1
             && l1.blocks.end == l1.blocks.start + 1
     );
+    let progress = c.control(Rpc::Progress { job }, vec![]).await.unwrap().rows;
+    assert_eq!(progress[0].num_rows(), 1, "one progress row per op of a running job");
     // The node is lost before it ends: its gen is fenced and relet under a new gen elsewhere.
     drop((stream, first));
     let second = node(&c).await;
@@ -80,13 +111,8 @@ fn placement_fits() {
             "memory": memory, "count": 1, "hosts": hosts});
         serde_json::from_value::<WorkerDef>(json).unwrap()
     };
-    let offer = |memory: u64, labels: Vec<String>, version: &str| Offer {
-        cpu: 8.0,
-        gpu: 2.0,
-        memory,
-        labels,
-        version: version.into(),
-    };
+    let offer =
+        |memory, labels, version: &str| Offer { cpu: 8.0, gpu: 2.0, memory, labels, version: version.into() };
     let node = offer(16_000_000_000, vec!["gpu-a1".into()], VERSION);
     fg_testkit::cases!(for (want, fit) in {
         "cpu over" => (w(9.0, 0.0, "", &[]), false),
@@ -106,4 +132,28 @@ fn placement_fits() {
         (offers[i].0.gpu, offers[i].1) = (offers[i].0.gpu - 1.8, offers[i].1 + 1);
     }
     assert_eq!(place(&offers, &gpu, VERSION), None);
+}
+
+#[tokio::test]
+async fn followers_reach_every_writer() {
+    let (c, _store) = coordinator().await;
+    let l = |g: u64, table: u64, reads: Option<u64>| {
+        let mut l = Lease::new(JobId(1), GenId(g), TableId(table), fg_model::wire::Work::Graph(vec![]), 0..0);
+        let input = |t| fg_model::wire::LiveInput { table: TableId(t), ordered: true, producers: vec![] };
+        l.inputs = reads.map(input).into_iter().collect();
+        vec![l]
+    };
+    let n = node(&c).await;
+    c.0.grant_group(l(100, 5, None)).await;
+    let (writer, _) = lease(&n).await;
+    c.0.grant_group(l(101, 6, Some(5))).await;
+    let (_reader, r) = lease(&n).await;
+    assert_eq!(r.inputs[0].producers.iter().map(|p| p.0).collect::<Vec<_>>(), [GenId(100)], "its writers");
+    let Ok(Some(Msg::Followers(f))) = writer.recv().await else { panic!("followers") };
+    assert_eq!((f.table, f.followers[0].generation), (TableId(5), GenId(101)));
+    c.0.grant_group(l(102, 5, None)).await;
+    assert_eq!(lease(&n).await.1.followers[0].generation, GenId(101), "a later writer's lease has them");
+    c.0.release(GenId(101)).await;
+    let Ok(Some(Msg::Followers(f))) = writer.recv().await else { panic!("followers") };
+    assert!(f.followers.is_empty(), "a released follower is gone");
 }

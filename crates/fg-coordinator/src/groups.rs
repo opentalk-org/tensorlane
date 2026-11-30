@@ -1,1 +1,192 @@
-//! Rank groups (`count=N`). Owner: package C.
+//! How leases split: rank groups and steals.
+//!
+//! Rank groups (`count=N`, K14): a `Rows` op with stream params, no `by`, and a worker whose
+//! `count` N is above 1 runs as N leases, one per rank (`Region.rank = (r, N)`), each with its
+//! own gen, ids and block, all persisted before the grant.
+//!
+//! - A group is placed all at once or not at all: with room for N − 1 ranks nothing starts, and
+//!   the group waits whole. A single lease is a group of one.
+//! - Fencing one rank fences all N (`fence.rs`, through `fg_logic::fence::cascade`); the ranks
+//!   are relet together.
+//!
+//! Steals (shrink, not a fence): `Steal{take}` asks a node to give up the part of `take` it has
+//! not started; it answers `Stolen{gave}` (`gave.fragments == Some([])`: nothing) and keeps the
+//! rest, ending the lease once its in-flight parts are published when nothing is left. The held
+//! lease keeps its region less `gave`, and `gave` goes out under a new gen.
+//!
+//! - A joining node with no lease takes half of the largest fragment-partitioned lease.
+//! - `fg cluster rm NODE` marks the node draining (no new leases) and steals each of its leases
+//!   whole; a whole steal of an unpartitioned lease gives all of it.
+
+use crate::Shared;
+use crate::blocks::IdGrant;
+use crate::leases::{Held, NodeRef, Offer, bytes, place};
+use fg_logic::ir::{GraphSpec, Name, Node};
+use fg_model::ids::TableId;
+use fg_model::ids::{GenId, JobId};
+use fg_model::rpc::WorkerDef;
+use fg_model::wire::Lease;
+use fg_model::wire::{Msg, Region, Steal, Stolen};
+use fg_model::{Error, Result};
+use futures::future::BoxFuture;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+/// K14: the rank count of a lease running `names` with `workers`.
+pub fn size(graph: &GraphSpec, names: &[Name], workers: &[WorkerDef]) -> u32 {
+    let ranked = |n: &Name| match graph.nodes.get(n)? {
+        node @ Node::Rows { op, by: None, .. } if !node.streams().is_empty() => Some(op.name.as_str()),
+        _ => None,
+    };
+    let lists = |op: &str, w: &WorkerDef| w.ops.iter().any(|l| l.op == op);
+    let counts = names.iter().filter_map(ranked).flat_map(|op| workers.iter().filter(move |w| lists(op, w)));
+    counts.map(|w| w.count).max().unwrap_or(1).max(1)
+}
+
+/// The offer index for each lease of a group (`each`: its workers), all or none.
+pub fn place_all(offers: &[(Offer, usize)], each: &[&[WorkerDef]], version: &str) -> Option<Vec<usize>> {
+    let mut offers = offers.to_vec();
+    let mut picks = vec![];
+    for workers in each {
+        let i = place(&offers, workers, version)?;
+        let (o, n) = &mut offers[i];
+        for w in *workers {
+            (o.cpu, o.gpu) = (o.cpu - w.cpu, o.gpu - w.gpu);
+            o.memory = o.memory.saturating_sub(bytes(&w.memory).unwrap_or(0));
+        }
+        *n += 1;
+        picks.push(i);
+    }
+    Some(picks)
+}
+
+/// Whether a region gives nothing: an empty fragment list.
+pub fn nothing(r: &Region) -> bool {
+    r.fragments.as_ref().is_some_and(Vec::is_empty)
+}
+
+/// The second half of a region of two or more fragments.
+pub fn half(r: &Region) -> Option<Region> {
+    let f = r.fragments.as_ref().filter(|f| f.len() >= 2)?;
+    Some(Region { fragments: Some(f[f.len() / 2..].to_vec()), ..r.clone() })
+}
+
+/// `r` less `gave`; nothing is left when `gave` names no fragments (it was all of `r`).
+pub fn less(r: &Region, gave: &Region) -> Region {
+    let left = match (&r.fragments, &gave.fragments) {
+        (Some(f), Some(g)) => f.iter().filter(|x| !g.contains(x)).copied().collect(),
+        _ => vec![],
+    };
+    Region { fragments: Some(left), ..r.clone() }
+}
+
+impl Shared {
+    /// Asks the node of gen `g` to give up `take`.
+    pub(crate) async fn steal(&self, g: GenId, take: Region) {
+        if let Some(stream) = self.lease_stream(g) {
+            let _ = stream.send(Msg::Steal(Steal { generation: g, take })).await;
+        }
+    }
+
+    /// A node gave up `gave` of its gen: the rest stays, `gave` goes out under a new gen. Boxed:
+    /// the new lease's reader (`lease_stream`) is what calls this.
+    pub(crate) fn stolen(self: &Arc<Self>, s: Stolen) -> BoxFuture<'static, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            let old = {
+                let mut fleet = this.fleet.lock().unwrap();
+                let held = fleet.leases.get_mut(&s.generation).filter(|_| !nothing(&s.gave));
+                let Some(held) = held else { return };
+                held.lease.region = less(&held.lease.region, &s.gave);
+                held.lease.clone()
+            };
+            let open = |j: &JobId| this.runs.lock().unwrap().get_mut(j).map(|r| r.open += 1).is_some();
+            if !open(&old.job) {
+                return;
+            }
+            match this.relet(Lease { region: s.gave, ..old.clone() }).await {
+                Ok(lease) => this.grant_group(vec![lease]).await,
+                Err(e) => this.fail(old.job, format!("steal from gen {}: {e}", s.generation.0)).await,
+            }
+        })
+    }
+
+    /// A node with no lease joined: it takes half of the largest fragment-partitioned lease.
+    pub(crate) async fn spread(&self) {
+        let take = {
+            let fleet = self.fleet.lock().unwrap();
+            let size = |h: &&Held| h.lease.region.fragments.as_ref().map_or(0, Vec::len);
+            let largest = fleet.leases.values().max_by_key(size);
+            largest.and_then(|h| Some((h.lease.generation, half(&h.lease.region)?)))
+        };
+        if let Some((g, take)) = take {
+            self.steal(g, take).await;
+        }
+    }
+
+    /// `fg cluster rm NODE`: no new leases go to it, and each of its leases is stolen whole.
+    pub(crate) async fn remove_node(&self, name: &str) -> Result<()> {
+        let leases = {
+            let mut fleet = self.fleet.lock().unwrap();
+            let named = |n: &&mut NodeRef| n.hello.as_ref().is_some_and(|h| h.node == name);
+            let node = fleet
+                .nodes
+                .values_mut()
+                .find(named)
+                .ok_or_else(|| Error::NotFound(format!("node {name:?}")))?;
+            node.draining = true;
+            let gens: Vec<GenId> = node.leases.iter().copied().collect();
+            gens.into_iter()
+                .filter_map(|g| Some((g, fleet.leases.get(&g)?.lease.region.clone())))
+                .collect::<Vec<_>>()
+        };
+        for (g, region) in leases {
+            self.steal(g, region).await;
+        }
+        Ok(())
+    }
+
+    /// Splits `lease` into `n` ranks: rank 0 keeps its gen; each other rank gets a new gen, ids
+    /// and block.
+    pub(crate) async fn ranks(&self, lease: Lease, ids: IdGrant, n: u32) -> Result<Vec<(Lease, IdGrant)>> {
+        let mut out = vec![];
+        for r in 0..n {
+            let (mut rank, ids) = match r {
+                0 => (lease.clone(), ids.clone()),
+                _ => {
+                    let (generation, mut ids) = (self.blocks.generation().await?, IdGrant::default());
+                    let first = self.blocks.ids(&mut ids).await?;
+                    let block = self.blocks.block(lease.table).await?;
+                    (Lease { generation, ids: first, blocks: block..block + 1, ..lease.clone() }, ids)
+                }
+            };
+            rank.region.rank = Some((r, n));
+            out.push((rank, ids));
+        }
+        Ok(out)
+    }
+
+    /// Places every lease of a group and sends them, or queues the whole group.
+    pub(crate) async fn grant_group(self: &Arc<Self>, mut leases: Vec<Lease>) {
+        let links = {
+            let mut fleet = self.fleet.lock().unwrap();
+            let Some(nodes) = fleet.pick_all(&leases) else {
+                fleet.waiting.push_back(leases);
+                return;
+            };
+            if leases.len() > 1 {
+                fleet.groups.push(leases.iter().map(|l| l.generation).collect());
+            }
+            nodes.iter().zip(&mut leases).map(|(n, l)| fleet.hold(*n, l)).collect::<Vec<_>>()
+        };
+        let read: BTreeSet<TableId> = leases.iter().flat_map(|l| &l.inputs).map(|i| i.table).collect();
+        for (link, lease) in links.into_iter().zip(leases) {
+            self.send_lease(link, lease).await;
+        }
+        self.send_followers(&read).await;
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/groups.rs"]
+mod tests;

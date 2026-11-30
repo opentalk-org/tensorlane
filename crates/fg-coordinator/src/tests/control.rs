@@ -1,9 +1,12 @@
 use super::*;
+use crate::admin::retention;
 use crate::leases::tests::{coordinator, run};
 use fg_link::{Carrier, Faults, pair};
 use fg_model::ids::FileId;
 use fg_model::record::{Coverage, File, VersionKind};
 use fg_model::wire::{ErrorKind, Mark, Msg, Subscribe};
+use fg_model::{fleet::Token, record::Query, rpc::TokenKind};
+use fg_store::auth;
 use fg_store::catalog::{Advance, RoundRecord};
 
 /// Records that every fragment of `t` has `y` under the op key `run` uses, as a round would.
@@ -77,6 +80,9 @@ async fn warm_rerun_makes_no_lease_and_no_store_request() {
         panic!("a notice")
     };
     assert_eq!(n.jobs, [(job, JobState::Succeeded)]);
+    let r = c.0.catalog.job(job).await.unwrap().unwrap();
+    assert_eq!((r.name.as_deref(), r.git_commit.as_deref()), (Some("nightly"), Some("abc")), "job metadata");
+    assert!(r.targets.contains("t.y") && r.inputs.contains("\"t\"") && r.ir.is_some(), "{r:?}");
     // Answers on rpc streams: rows then the end, or one failure with its kind.
     let ask = async |n: u32, rpc: Rpc| {
         let s = link.open(&format!("rpc/{n}")).await.unwrap();
@@ -96,4 +102,120 @@ async fn warm_rerun_makes_no_lease_and_no_store_request() {
     assert!(matches!(&got[..], [Msg::Failed(f)] if f.kind == ErrorKind::NotFound));
     let got = ask(3, Rpc::Status { job }).await;
     assert!(matches!(&got[..], [Msg::Reply(Reply::Status { state: JobState::Succeeded, error: None }), _]));
+}
+
+#[tokio::test]
+async fn column_and_table_renames_drops_and_deletes() {
+    let (c, _store) = coordinator().await;
+    let (s, t) = (&c.0, c.0.table("t").await.unwrap());
+    let args = fg_model::record::Args(vec!["x".into()]);
+    s.catalog.set_recipe(t, "y", fg_model::ids::Key([7; 16]), &args).await.unwrap();
+    let ask = async |rpc| c.control(rpc, vec![]).await.map(|a| a.reply);
+    let rename =
+        |old: &str, new: &str| Rpc::RenameColumn { table: "t".into(), old: old.into(), new: new.into() };
+    assert!(ask(rename("nope", "z")).await.is_err(), "a missing column");
+    assert!(ask(rename("y", "_id")).await.is_err(), "a system column");
+    ask(rename("y", "z")).await.unwrap();
+    assert_eq!(s.catalog.recipes(t).await.unwrap()[0].column_name, "z");
+    ask(Rpc::DeleteRecipe { table: "t".into(), column: "z".into() }).await.unwrap();
+    assert!(s.catalog.recipes(t).await.unwrap().is_empty());
+    s.claims.lock().unwrap().insert((t, "w".into()), (JobId(9), fg_model::ids::Key([1; 16])));
+    let busy = ask(Rpc::Rename { old: "t".into(), new: "u".into() }).await;
+    assert!(matches!(busy, Err(ControlError::Fault(Error::Conflict(_)))), "a running job writes t");
+    s.claims.lock().unwrap().clear();
+    ask(Rpc::Rename { old: "t".into(), new: "u".into() }).await.unwrap();
+    ask(Rpc::Drop { name: "u".into() }).await.unwrap();
+    assert_eq!(s.catalog.table_id("u").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn client_append_by_write_grant() {
+    let (c, _store) = coordinator().await;
+    let Reply::Write(w) = c.control(Rpc::Append { table: "t".into() }, vec![]).await.unwrap().reply else {
+        panic!("a write grant")
+    };
+    let f = format!("f{}", w.ids.start);
+    assert!(
+        w.puts.iter().any(|(n, put)| *n == f && put.ends_with(&format!("/{f}.lance")))
+            && w.blocks.end == w.blocks.start + 1
+    );
+    let (client, link) = pair(Carrier::Mem(Faults::default())).await.unwrap();
+    let served = c.clone();
+    tokio::spawn(async move { served.serve_client(client).await });
+    let publish = link.open(&format!("publish/{}/{}", w.generation.0, w.table.0)).await.unwrap();
+    let part =
+        fg_model::wire::Part { generation: w.generation, table: w.table, seq: 1, ..Default::default() };
+    publish.send(Msg::Part(Box::new(part))).await.unwrap();
+    assert!(matches!(publish.recv().await, Ok(Some(Msg::Ack { seq: 1, .. }))), "acked after its round");
+    publish.close().await;
+    let ended = async || {
+        c.0.writers.lock().unwrap().is_empty() && c.0.intake.lock().unwrap().job(w.generation).is_none()
+    };
+    fg_testkit::eventually(std::time::Duration::from_secs(5), ended).await;
+}
+
+#[tokio::test]
+async fn tokens_are_checked_minted_and_revoked() {
+    let (c, _store) = coordinator().await;
+    let ask = async |kind, org: Option<&str>, policy: Option<&str>| {
+        let (org, policy) = (org.map(Into::into), policy.map(Into::into));
+        c.control(Rpc::TokenCreate { kind, org, hosts: vec![], policy }, vec![]).await.map(|a| a.reply)
+    };
+    assert!(ask(TokenKind::Owner, Some("acme"), None).await.is_err(), "an owner has no organization");
+    assert!(ask(TokenKind::Client, None, Some("{}")).await.is_err(), "a policy is for nodes");
+    assert!(ask(TokenKind::Node, None, Some(r#"{"ops": 1}"#)).await.is_err(), "a policy that does not parse");
+    let Ok(Reply::Token { id, secret }) = ask(TokenKind::Node, Some("acme"), Some(r#"{"ops": ["f"]}"#)).await
+    else {
+        panic!("a token")
+    };
+    let stored = async || c.0.catalog.rows::<Token>(Query::default()).await.unwrap().pop().unwrap();
+    assert!(auth::open(&stored().await, &secret).is_ok());
+    c.control(Rpc::TokenRevoke { id }, vec![]).await.unwrap();
+    assert!(auth::open(&stored().await, &secret).is_err(), "revoked");
+}
+
+#[tokio::test]
+async fn diagram_gc_and_retention() {
+    let secs = |text| retention(text).map(|d| d.as_secs()).ok();
+    assert_eq!(
+        [secs(None), secs(Some("90m")), secs(Some("0")), secs(Some("1w"))],
+        [Some(604_800), Some(5_400), Some(0), None]
+    );
+    let (c, _store) = coordinator().await;
+    let mut g = fg_logic::ir::GraphSpec::default();
+    g.column("t", "y", &fg_logic::ir::OpSpec::new("f", fg_model::ids::Key([7; 16]), "python", "m:f"), &["x"]);
+    let Reply::Diagram(d) = c.control(Rpc::Diagram { ir: g.encode() }, vec![]).await.unwrap().reply else {
+        panic!()
+    };
+    assert!(d.contains("\"t\"") || d.contains("t.y"), "{d}");
+    let t = c.0.table("t").await.unwrap();
+    c.control(Rpc::Delete { table: "t".into(), ids: vec!["a".into()] }, vec![]).await.unwrap();
+    let Reply::Gc(report) = c.control(Rpc::Gc { target: Some("t".into()) }, vec![]).await.unwrap().reply
+    else {
+        panic!()
+    };
+    assert!(report.versions_removed >= 1, "a target table is collected without the age window: {report:?}");
+    assert_eq!(c.0.catalog.versions(t).await.unwrap().len(), 1, "the latest version stays");
+}
+
+#[tokio::test]
+async fn retry_selection_and_doctor_checks() {
+    let (c, _store) = coordinator().await;
+    let job = run(&c).await;
+    let retry = Rpc::Retry { job, only_errors: true, workers: Some(2), filter: Some("attempts > 1".into()) };
+    let Reply::Job(again) = c.control(retry, vec![]).await.unwrap().reply else { panic!("a job") };
+    let (old, new) =
+        (c.0.catalog.job(job).await.unwrap().unwrap(), c.0.catalog.job(again).await.unwrap().unwrap());
+    assert!(again != job && new.ir == old.ir && new.git_commit == old.git_commit, "from the job record");
+    let slice = {
+        let fleet = c.0.fleet.lock().unwrap();
+        fleet.waiting.iter().flatten().find(|l| l.job == again).unwrap().options.slice.clone()
+    };
+    assert_eq!(slice, [(fg_model::ids::Key([7; 16]), vec![])], "fg.errors has no call to rerun");
+    let Reply::Doctor(checks) = c.control(Rpc::Doctor, vec![]).await.unwrap().reply else { panic!("checks") };
+    let ok = |name: &str| checks.iter().find(|c| c.name == name).map(|c| c.ok);
+    assert_eq!(
+        [ok("nodes"), ok("budget"), ok("stall"), ok("catalog")],
+        [Some(false), Some(true), Some(true), Some(true)]
+    );
 }

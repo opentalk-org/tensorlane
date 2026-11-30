@@ -182,6 +182,26 @@ impl Intake {
         g.files.above.contains(&id.0) || g.files.low.is_none_or(|l| id.0 < l)
     }
 
+    /// Every live dep of a pending part on another open gen's file: `(consumer, producer, file)`.
+    pub(crate) fn deps(&self) -> Vec<(GenId, GenId, FileId)> {
+        let mut out = vec![];
+        for (c, g) in &self.gens {
+            for f in g.streams.values().flat_map(|s| &s.pending).flat_map(|p| &p.part.deps) {
+                let producer = self.gens.iter().find(|(p, pg)| *p != c && pg.grant.holds(*f));
+                out.extend(producer.map(|(p, _)| (*c, *p, *f)));
+            }
+        }
+        out
+    }
+
+    /// Whether file `f` of gen `g` is inside its frontier: committed, or received in a part.
+    pub(crate) fn within(&self, g_id: GenId, f: FileId) -> bool {
+        let Some(g) = self.gens.get(&g_id) else { return true };
+        let mut parts = g.streams.values().flat_map(|s| &s.pending).map(|p| &p.part);
+        self.is_committed(f)
+            || parts.any(|p| p.cells.iter().any(|c| c.id == f) || p.files.iter().any(|d| d.id == f))
+    }
+
     pub(crate) fn streams(&self) -> impl Iterator<Item = (StreamId, &Stream)> {
         let streams = self.gens.iter().flat_map(|(id, g)| g.streams.iter().map(move |(t, s)| ((*id, *t), s)));
         streams.filter(|(_, s)| !s.pending.is_empty())
@@ -218,6 +238,12 @@ impl Intake {
     pub fn pending_bytes(&self, g_id: GenId) -> u64 {
         let Some(g) = self.gens.get(&g_id) else { return 0 };
         g.streams.values().flat_map(|s| &s.pending).map(|p| part_bytes(&p.part)).sum()
+    }
+
+    /// The last seq received on each stream of `g_id`.
+    pub(crate) fn received(&self, g_id: GenId) -> BTreeMap<TableId, u64> {
+        let streams = self.gens.get(&g_id).into_iter().flat_map(|g| &g.streams);
+        streams.map(|(t, s)| (*t, s.received)).collect()
     }
 
     /// Records the last seq of each stream of an ended lease.
