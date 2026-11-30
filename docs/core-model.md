@@ -67,7 +67,7 @@ Hard rules: only ops crash (the coordinator is written not to crash; nodes vanis
 
 ### 1.1 Crates
 
-The workspace sits at the repository root. Pure crates define every layout and rule once, with no I/O. I/O crates sit above them, then the two roles, which never depend on each other, then the apps. **Local mode** (`fg.project` local, test mode) is `fg-embed`: the same coordinator and node crates wired in one process over in-memory Link carriers. It is not a second implementation.
+The workspace sits at the repository root. Pure crates define every layout and rule once, with no I/O. I/O crates sit above them, then the two roles, which never depend on each other, then the apps. **Local mode** (`fg.project` local, test mode) is `fg-embed`: the same coordinator and node crates wired in one process over in-memory Link carriers. It is not a second implementation. One coordinator per store runs any number of jobs at once: the first process to open a local store hosts it, and later processes connect over a unix socket. When the host exits, its running jobs fail and the next opener hosts.
 
 ```text
 ┌───────────── apps ─────────────────────────────────────────────┐   python/fieldgraph

@@ -50,7 +50,7 @@ A store has one active coordinator, enforced by a renewable conditional-write le
 
 ## 5. Local and cloud execution
 
-Plain Python runs locally through `fg.project(...)`, with an embedded coordinator/node lifecycle. The intended connection selection accepts `FG_CLUSTER` when no explicit cluster is supplied; explicit settings win. The current Python factory still uses its explicit `cluster` argument, as recorded in [definitions](contract/definitions.md).
+Plain Python runs locally through `fg.project(...)`, with an embedded coordinator/node lifecycle. A store has one coordinator, which runs any number of jobs at once. The first process to open a local store hosts it; later processes on the machine connect to it over a local socket and share it. When the host process exits, its running jobs fail and the next opener becomes the host. The intended connection selection accepts `FG_CLUSTER` when no explicit cluster is supplied; explicit settings win. The current Python factory still uses its explicit `cluster` argument, as recorded in [definitions](contract/definitions.md).
 
 Nodes run as processes, Docker containers, or k3s pods sharing a uv cache. A join token carries the server address, authentication, CA SPKI pin, and optional encrypted secret-key bootstrap. SSH-managed nodes install missing dependencies, keep tunnels alive and reconnect, write bulk data directly to object storage, and drain before removal. They hold no authoritative catalog state.
 

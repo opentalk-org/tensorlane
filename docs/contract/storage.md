@@ -51,5 +51,5 @@ Paths accepted by the codec become content-addressed blobs. SQL returns stored b
 | `Column` | Reads the entire named stored column ordered by `_pos`, combines chunks, and decodes it into Python values. An unnamed unpersisted expression is rejected. |
 | Other | `TypeError`. |
 
-Column `get` uses a direct native query with an empty recipe overlay, whereas `Project.sql` sends this handle's local recipes. Do not assume those paths apply identical local-definition masking. `get`, SQL conversion helpers, and actor reply decoding intentionally materialize data in the client.
+Column `get` and `Project.sql` apply the same local recipe visibility. `get`, SQL conversion helpers, and actor reply decoding intentionally materialize data in the client.
 

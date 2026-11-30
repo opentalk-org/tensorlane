@@ -4,7 +4,7 @@
 
 The client hashes reached callable code, relevant constants and initialization arguments, and package versions in the selected worker environment. Op shape metadata includes the yielded identity field, stream-parameter names, generator/class form, and resume parameter. Call identity includes bound constant hashes and argument kinds. Whole-stream call sites also include input table identities so continuation can track growing inputs; per-row call bases avoid table identity to allow reuse through slices/views.
 
-Fieldgraph combines call/code identity with data read by the computation. A stored cell's identity and its recipe version are distinct. SQL hides cells incompatible with the local recipe. `Project.get(Column)` currently bypasses that local overlay and can return older values; see [SQL](sql.md).
+Fieldgraph combines call/code identity with data read by the computation. A stored cell's identity and its recipe version are distinct. SQL and `Project.get(Column)` both hide cells incompatible with the local recipe; see [SQL](sql.md).
 
 Batch packing, worker placement, CPU/GPU/memory requests, async concurrency, store location, disk caching, and indexes are not result inputs. Worker environment package changes can change keys. Streaming `count` without `by` denotes a rank group and affects identity; it is not merely a throughput knob.
 

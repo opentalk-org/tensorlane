@@ -260,7 +260,7 @@ class Project:
 
         Value reads do not run their producer; an uncomputed result raises LookupError.
         Column reads return decoded values in _pos order and require a stored named column;
-        they do not apply the local recipe overlay used by sql(). A string is a blob hash,
+        they apply the same local recipe visibility as sql(). A string is a blob hash,
         returned as pathlib.Path. Nested blobs are downloaded and decoded as local paths."""
 
     def actor(self, name: str, op: Op, *, idle: str | None = "10m") -> Actor:
@@ -327,8 +327,8 @@ class Op:
     def __call__(self, *args: Any, **kwargs: Any) -> Column | Table | Value:
         """Bind arguments and defaults and return a lazy Column, Table, or Value.
         Row inputs must belong to one table object; streams take Table/Column refs.
-        *args parameters are unsupported; **kwargs takes plain values. Nested list/tuple/dict
-        arguments may contain Columns, but not Tables or Values. No user function runs here."""
+        *args parameters are unsupported; **kwargs binds like named parameters. Nested
+        list/tuple/dict arguments may contain Columns, but not Tables or Values. No user function runs here."""
 
 # ── jobs and results ────────────────────────────────────────────────────────────
 

@@ -8,7 +8,7 @@ Each `Result.__iter__`, `to_arrow`, `to_pandas`, or `to_pylist` opens a new read
 
 Iteration yields `pyarrow.RecordBatch` objects. `to_arrow()` calls `read_all()`; `to_pandas()` and `to_pylist()` materialize through that Arrow table. There is no implicit row limit. Use SQL `LIMIT` for previews.
 
-`Project.get(Column)` does not pass the local recipe overlay used by `Project.sql`. After redefining an op, `get` can return stored values that SQL hides as incompatible. Blob decoding and ordering also differ: `get` decodes blobs and orders by `_pos`; SQL returns hashes and requires explicit ordering.
+`Project.get(Column)` applies the same local recipe visibility as `Project.sql`, so after redefining an op both hide incompatible stored values. Blob decoding and ordering differ: `get` decodes blobs and orders by `_pos`; SQL returns hashes and requires explicit ordering.
 
 ## Query language and parameters
 

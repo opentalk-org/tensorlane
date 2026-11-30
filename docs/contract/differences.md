@@ -14,7 +14,6 @@ Literal table definitions and `append()` collect their input iterable in Python.
 
 Each consumption of a SQL `Result` starts a new query and can observe newer data. A progress `Result` instead retains the counters captured when `progress()` was called.
 
-`Project.get(Column)` reads stored column values without the local recipe overlay sent by `Project.sql`. The two methods can therefore differ after a local definition changes.
 
 System-table queries can collect catalog rows before applying an outer filter or limit. `LIMIT` bounds the returned rows, not necessarily the memory required to prepare them.
 

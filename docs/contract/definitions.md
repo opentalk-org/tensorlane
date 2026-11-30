@@ -29,7 +29,7 @@ The required connection model also uses `FG_CLUSTER` when no explicit cluster is
 
 The approved `profile=` placement hint is specified in [worker requirements](workers.md#resource-sizing-requirements); it is not yet an accepted option in this signature.
 
-`Op.__call__` binds arguments and applies defaults. `*args` in the wrapped signature is unsupported. `**kwargs` accepts plain values but rejects direct `Column`, `Table`, or `Value` entries. Normal list/tuple/dict arguments can contain nested `Column` references, expanded through templates; nested `Table` or `Value` references are rejected.
+`Op.__call__` binds arguments and applies defaults. `*args` in the wrapped signature is unsupported. `**kwargs` entries bind exactly like named parameters, including `Column`, `Table` and `Value` references. Normal list/tuple/dict arguments can contain nested `Column` references, expanded through templates; nested `Table` or `Value` references are rejected.
 
 Non-stream row arguments must belong to the same table object. Stream arguments accept a `Table` or `Column`; a non-reference non-`None` stream argument fails. Constants are hashed during binding. Shape depends on both callable form and bound references:
 
