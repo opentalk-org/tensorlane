@@ -14,25 +14,12 @@ async fn cover(s: &Shared) {
     let (t, ctx) = (s.table("t").await.unwrap(), sql::context(&s.store, &s.catalog).await.unwrap());
     let v = s.catalog.head(t).await.unwrap().unwrap();
     s.facts.columns(&ctx, t, "t", Some(v)).await.unwrap();
-    let fragment = s.catalog.files(t, v).await.unwrap()[0].id;
+    let first = s.catalog.files(t, v).await.unwrap().remove(0);
+    let fragment = first.id;
     let (column_name, op_key) = ("y".to_owned(), fg_model::ids::Key([7; 16]));
     let (column, key) = (Some(column_name.clone()), Some(op_key));
     let (id, version, files_read) = (FileId(900), v + 1, format!("f{}", fragment.0));
-    let file = File {
-        table_id: t,
-        id,
-        fragment,
-        column_name: column,
-        op_key: key,
-        value_type: None,
-        version,
-        rows: 2,
-        tail_start: 0,
-        tail_end: 0,
-        size: 0,
-        retired: None,
-        extra: "[]".into(),
-    };
+    let file = File { id, column_name: column, op_key: key, version, retired: None, ..first };
     let coverage = vec![Coverage {
         table_id: t,
         fragment,
@@ -170,24 +157,17 @@ async fn client_append_by_write_grant() {
     let served = c.clone();
     tokio::spawn(async move { served.serve_client(client).await });
     let publish = link.open(&format!("publish/{}/{}", w.generation.0, w.table.0)).await.unwrap();
+    let (generation, table) = (w.generation, w.table);
     let part =
-        fg_model::wire::Part { generation: w.generation, table: w.table, seq: 1, ..Default::default() };
-    publish.send(Msg::Part(Box::new(part))).await.unwrap();
+        |seq, files| Box::new(fg_model::wire::Part { generation, table, seq, files, ..Default::default() });
+    publish.send(Msg::Part(part(1, vec![]))).await.unwrap();
     assert!(matches!(publish.recv().await, Ok(Some(Msg::Ack { seq: 1, .. }))), "acked after its round");
     // A fragment that types a stored column otherwise is refused, naming the column.
-    let (id, pos) =
-        (fg_model::ids::FileId(w.ids.start), fg_store::schema::type_name(&fg_model::ids::pos_type()));
-    let columns = [("_id", "Utf8"), ("_pos", &pos[..]), ("__fg_h", "FixedSizeBinary(16)"), ("x", "Utf8")];
-    let columns = columns.map(|(n, t)| (n.to_owned(), t.to_owned())).to_vec();
+    let utf8 =
+        serde_json::to_string(&arrow_schema::Field::new("x", arrow_schema::DataType::Utf8, true)).unwrap();
+    let (id, columns) = (fg_model::ids::FileId(w.ids.start), vec![("x".into(), utf8)]);
     let file = fg_model::part::DataFile { id, rows: 1, size: 1, tail: 0..1, columns, extra: vec![] };
-    let part = fg_model::wire::Part {
-        generation: w.generation,
-        table: w.table,
-        seq: 2,
-        files: vec![file],
-        ..Default::default()
-    };
-    publish.send(Msg::Part(Box::new(part))).await.unwrap();
+    publish.send(Msg::Part(part(2, vec![file]))).await.unwrap();
     let got = publish.recv().await;
     assert!(matches!(&got, Ok(Some(Msg::Refused(r))) if r.why.contains("column x")), "{got:?}");
     publish.close().await;
@@ -233,16 +213,12 @@ async fn diagram_gc_and_retention() {
     let (c, _store) = coordinator().await;
     let mut g = fg_logic::ir::GraphSpec::default();
     g.column("t", "y", &fg_logic::ir::OpSpec::new("f", fg_model::ids::Key([7; 16]), "python", "m:f"), &["x"]);
-    let Reply::Diagram(d) = c.control(Rpc::Diagram { ir: g.encode() }, vec![]).await.unwrap().reply else {
-        panic!()
-    };
+    let ask = async |rpc| c.control(rpc, vec![]).await.unwrap().reply;
+    let Reply::Diagram(d) = ask(Rpc::Diagram { ir: g.encode() }).await else { panic!() };
     assert!(d.contains("\"t\"") || d.contains("t.y"), "{d}");
     let t = c.0.table("t").await.unwrap();
-    c.control(Rpc::Delete { table: "t".into(), ids: vec!["a".into()] }, vec![]).await.unwrap();
-    let Reply::Gc(report) = c.control(Rpc::Gc { target: Some("t".into()) }, vec![]).await.unwrap().reply
-    else {
-        panic!()
-    };
+    ask(Rpc::Delete { table: "t".into(), ids: vec!["a".into()] }).await;
+    let Reply::Gc(report) = ask(Rpc::Gc { target: Some("t".into()) }).await else { panic!() };
     assert!(report.versions_removed >= 1, "a target table is collected without the age window: {report:?}");
     assert_eq!(c.0.catalog.versions(t).await.unwrap().len(), 1, "the latest version stays");
 }
@@ -263,7 +239,9 @@ async fn retry_selection_and_doctor_checks() {
     let op = |_: JobId, _: &str| Some("f".to_owned());
     let change =
         crate::jobs::errors(&c.0.store, &c.0.catalog, &c.0.blocks, &parts, op).await.unwrap().unwrap();
-    crate::round::commit_round(&c.0.store, &c.0.catalog, &c.0.blocks, &[change], vec![]).await.unwrap();
+    crate::round::commit_round(&c.0.store, &c.0.catalog, &c.0.blocks, &[change], Default::default())
+        .await
+        .unwrap();
     let filter = Some("message LIKE 'x is%'".into());
     let retry = Rpc::Retry { job, only_errors: true, workers: Some(2), filter };
     let Reply::Job(again) = c.control(retry, vec![]).await.unwrap().reply else { panic!("a job") };

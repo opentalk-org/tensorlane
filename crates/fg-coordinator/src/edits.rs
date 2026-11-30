@@ -157,11 +157,14 @@ fn positioned(rows: &RecordBatch, block: i64) -> Result<RecordBatch> {
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
 
-/// `rows` with `__fg_h = row_stamp(block, i)` of each `_pos = [block, i]`, right after `_pos`.
-fn stamped(rows: RecordBatch) -> Result<RecordBatch> {
-    let Some(pos) = rows.column_by_name("_pos") else { return Ok(rows) };
-    let stamp = |p: &Pos| fg_logic::keys::row_stamp(p.0[0], p.0.get(1).map_or(0, |i| *i as u64)).0;
-    let h = FixedSizeBinaryArray::try_from_iter(Pos::from_arrow(pos.as_list::<i32>())?.iter().map(stamp))?;
+/// `rows` with `__fg_h = row_stamp(block, i)` of row `i` of write block `block`, right after
+/// `_pos`: an update keeps its row's position but gets a new block, so its stamp changes.
+fn stamped(rows: RecordBatch, block: i64) -> Result<RecordBatch> {
+    if rows.column_by_name("_pos").is_none() {
+        return Ok(rows);
+    }
+    let stamp = |i: usize| fg_logic::keys::row_stamp(block, i as u64).0;
+    let h = FixedSizeBinaryArray::try_from_iter((0..rows.num_rows()).map(stamp))?;
     let (schema, mut fields, mut columns) = (rows.schema(), vec![], vec![]);
     for (f, c) in schema.fields().iter().zip(rows.columns()).filter(|(f, _)| f.name() != "__fg_h") {
         fields.push(f.as_ref().clone());
@@ -214,8 +217,8 @@ fn stored(rows: &RecordBatch) -> Result<RecordBatch> {
 
 /// Deletes the rows `old` (with `_rowaddr`) and inserts `new` (with `_pos`) in one version,
 /// carrying the cells of rows whose `_id` is in both.
-async fn write(cx: &Ctx<'_>, t: TableId, old: &RecordBatch, new: RecordBatch) -> Result<()> {
-    let (delete, new) = (addrs(old), stamped(new)?);
+async fn write(cx: &Ctx<'_>, t: TableId, old: &RecordBatch, (new, block): (RecordBatch, i64)) -> Result<()> {
+    let (delete, new) = (addrs(old), stamped(new, block)?);
     let head = cx.catalog.head(t).await?;
     if new.num_rows() == 0 || head.is_none() {
         let mut files = vec![];
@@ -253,18 +256,20 @@ pub async fn define(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()>
     let rows = &crate::validate::typed(cx.store, cx.catalog, (t, table), &keyed(rows)?).await?;
     let old = read(cx, t, None).await?;
     let Some(k) = first_difference(&old, rows) else { return Ok(()) };
-    let suffix = positioned(&rows.slice(k, rows.num_rows() - k), cx.blocks.block(t).await?)?;
+    let block = cx.blocks.block(t).await?;
+    let suffix = positioned(&rows.slice(k, rows.num_rows() - k), block)?;
     let old = old.slice(k.min(old.num_rows()), old.num_rows() - k.min(old.num_rows()));
-    write(cx, t, &old, suffix).await
+    write(cx, t, &old, (suffix, block)).await
 }
 
 /// Appends `rows`; an `_id` that exists replaces its row.
 pub async fn append(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()> {
     let t = editable(cx, table).await?;
     let rows = &crate::validate::typed(cx.store, cx.catalog, (t, table), &keyed(rows)?).await?;
-    let new = positioned(rows, cx.blocks.block(t).await?)?;
+    let block = cx.blocks.block(t).await?;
+    let new = positioned(rows, block)?;
     let old = read(cx, t, Some(&ids(rows)?)).await?;
-    write(cx, t, &old, new).await
+    write(cx, t, &old, (new, block)).await
 }
 
 /// Sets the values `row` names on the row `id`, keeping its position.
@@ -274,12 +279,12 @@ pub async fn update(cx: &Ctx<'_>, table: &str, id: &str, row: &RecordBatch) -> R
     found(&[id.to_owned()], &old)?;
     let row = crate::validate::typed(cx.store, cx.catalog, (t, table), row).await?;
     let new = merge(&stored(&old)?, &row)?;
-    write(cx, t, &old, new).await
+    write(cx, t, &old, (new, cx.blocks.block(t).await?)).await
 }
 
 /// Commits an edit as a round of its own.
 async fn commit(cx: &Ctx<'_>, change: Change) -> Result<()> {
-    crate::round::commit_round(cx.store, cx.catalog, cx.blocks, &[change], vec![]).await.map(drop)
+    crate::round::commit_round(cx.store, cx.catalog, cx.blocks, &[change], Default::default()).await.map(drop)
 }
 
 pub async fn delete(cx: &Ctx<'_>, table: &str, ids: &[String]) -> Result<()> {

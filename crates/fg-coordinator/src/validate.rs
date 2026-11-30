@@ -12,7 +12,7 @@
 use crate::intake::{Pending, StreamId};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt32Type, UInt64Type};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{Field, Schema};
 use fg_logic::commit::{self, Fail, Side, Verdict};
 use fg_model::formats::Row;
 use fg_model::ids::{FileId, JobId, Key, Pos, RowAddr, TableId};
@@ -140,14 +140,24 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &[(StreamId, Vec<Pend
 }
 
 /// The jobs failed by type validation, with the evidence.
-fn types(parts: &[(JobId, &Part)]) -> Vec<(JobId, String)> {
+fn types(parts: &[(JobId, &Part)], stored: &Stored) -> Vec<(JobId, String)> {
     let mut seen: BTreeMap<TableId, Schema> = BTreeMap::new();
     let mut failed = vec![];
     for (job, p) in parts {
+        // A written fragment keeps its types: each stored column must be written as stored.
+        let name = fg_store::schema::type_name;
+        let stored = p.files.iter().flat_map(|f| &f.columns).filter_map(|(n, t)| {
+            let have = stored.get(&p.table)?.field_with_name(n).ok()?.data_type();
+            let t = value_type(n, t).ok()?.data_type().clone();
+            (name(have) != name(&t)).then(|| format!("column {n} is {have}; the part writes {t}"))
+        });
+        if let Some(why) = stored.into_iter().next() {
+            failed.push((*job, why));
+            continue;
+        }
         let cells = p.cells.iter().map(|c| (&c.column, &c.value_type));
         let columns = cells.chain(p.files.iter().flat_map(|f| f.columns.iter().map(|(n, t)| (n, t))));
-        let fields: Result<Vec<Field>> =
-            columns.map(|(n, t)| Ok(Field::new(n, value_type(t)?, true))).collect();
+        let fields: Result<Vec<Field>> = columns.map(|(n, t)| value_type(n, t)).collect();
         let schema = match fields {
             Ok(f) => Schema::new(f),
             Err(e) => {
@@ -202,8 +212,11 @@ pub(crate) async fn typed(
     Ok(arrow_array::RecordBatch::try_new(std::sync::Arc::new(schema), columns)?)
 }
 
-pub fn value_type(t: &str) -> Result<DataType> {
-    t.parse().map_err(|e| Error::Corrupt(format!("column type {t}: {e}")))
+/// Column `name`'s type as `DataFile.columns`, `CellFile.value_type` and `files.value_type` hold it: its
+/// Arrow field as JSON, with its metadata at every depth.
+pub fn value_type(name: &str, t: &str) -> Result<Field> {
+    let f: Field = serde_json::from_str(t).map_err(|e| Error::Corrupt(format!("column type {t}: {e}")))?;
+    Ok(f.with_name(name))
 }
 
 /// The files a part writes.
@@ -223,7 +236,29 @@ pub struct Plan {
 /// Validates the taken parts (`job` names each stream's job): the closure within them,
 /// recomputed without each failed job, and without each deferred part and its stream's rest.
 /// Deps outside the taken parts were committed when they were taken.
-pub fn plan(taken: &[(StreamId, Vec<Pending>)], job: impl Fn(StreamId) -> JobId, hits: &Hits) -> Plan {
+/// The stored schemas of the tables a round writes fragments to.
+pub type Stored = BTreeMap<TableId, arrow_schema::SchemaRef>;
+
+/// The stored schemas of the tables with rows that `taken` writes fragments to.
+pub(crate) async fn stored(s: &crate::Shared, taken: &[(StreamId, Vec<Pending>)]) -> Result<Stored> {
+    let mut out = Stored::new();
+    for (id, ps) in taken {
+        if !out.contains_key(&id.1)
+            && ps.iter().any(|p| !p.part.files.is_empty())
+            && s.catalog.head(id.1).await?.is_some()
+        {
+            out.insert(id.1, s.facts.stored(&s.store, &s.catalog, id.1).await?);
+        }
+    }
+    Ok(out)
+}
+
+pub fn plan(
+    taken: &[(StreamId, Vec<Pending>)],
+    job: impl Fn(StreamId) -> JobId,
+    hits: &Hits,
+    stored: &Stored,
+) -> Plan {
     let mut limits: Vec<usize> = taken.iter().map(|(_, ps)| ps.len()).collect();
     let mut failed: Vec<(JobId, String)> = vec![];
     let all: BTreeSet<FileId> =
@@ -249,7 +284,7 @@ pub fn plan(taken: &[(StreamId, Vec<Pending>)], job: impl Fn(StreamId) -> JobId,
             }
         }
         let flat: Vec<(JobId, &Part)> = parts.values().flatten().map(|p| (p.2, &p.3.part)).collect();
-        let (mut fail, mut defer, mut deletes) = (types(&flat), vec![], BTreeMap::new());
+        let (mut fail, mut defer, mut deletes) = (types(&flat, stored), vec![], BTreeMap::new());
         for (t, ps) in &parts {
             let committed: Vec<(JobId, &[(Key, At)])> =
                 hits.get(t).into_iter().flatten().map(|(j, ids)| (*j, &ids[..])).collect();

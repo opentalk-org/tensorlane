@@ -87,6 +87,20 @@ pub fn type_name(t: &DataType) -> String {
     bare(t).to_string()
 }
 
+/// A column's type as a part message and `files.value_type` carry it: its Arrow field as JSON,
+/// codec tags (`fg` field metadata) kept at every depth.
+pub fn field_text(f: &Field) -> String {
+    serde_json::to_string(f).expect("fields serialize")
+}
+
+/// The field `field_text` wrote, named `column`; `Null` before any value has a type.
+pub fn field_of(column: &str, text: Option<&str>) -> Result<Field> {
+    let Some(text) = text else { return Ok(Field::new(column, DataType::Null, true)) };
+    let f: Field = serde_json::from_str(text)
+        .map_err(|e| Error::Corrupt(format!("column {column} type {text}: {e}")))?;
+    Ok(f.with_name(column))
+}
+
 #[cfg(test)]
 #[path = "tests/schema.rs"]
 mod tests;

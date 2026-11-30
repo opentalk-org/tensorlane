@@ -1,7 +1,7 @@
 //! Fact phases of planning (core-model §5, F1 and F2): what refusals, the coverage decision and a
 //! lease's `LeaseState` read, from the catalog and the head cache, never from row data.
 //!
-//! - The head cache holds each table's head and column names. A round advances the entry of each
+//! - The head cache holds each table's head and stored schema. A round advances the entry of each
 //!   table it commits; an edit forgets it. Planning over cached heads reads no store object, so a
 //!   warm rerun costs one catalog transaction (docs/requests.md `run.warm`).
 //! - A table's lease is skipped when every live fragment has coverage of every column the lease
@@ -11,6 +11,7 @@
 
 use crate::jobs::ControlError;
 use arrow_array::cast::AsArray;
+use arrow_schema::{Schema, SchemaRef};
 use fg_logic::ir::{GraphSpec, Name, Node, Selection};
 use fg_logic::refuse::{self, Facts, Recorded};
 use fg_model::ids::{FileId, JobId, Key, TableId};
@@ -24,7 +25,7 @@ use fg_store::{objstore::Store, sql};
 use lance::deps::datafusion::common::config::Dialect;
 use lance::deps::datafusion::prelude::SessionContext;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// A planned job: what runs, what is read, and the fixed input versions.
 #[derive(Debug)]
@@ -92,9 +93,9 @@ fn view_reads(ctx: &SessionContext, sql: &str) -> Result<BTreeSet<String>> {
     Ok(user.map(|t| t.table().to_owned()).collect())
 }
 
-/// Head and column names per table.
+/// Head and stored schema per table.
 #[derive(Default)]
-pub struct HeadCache(Mutex<HashMap<TableId, (u64, BTreeSet<String>)>>);
+pub struct HeadCache(Mutex<HashMap<TableId, (u64, SchemaRef)>>);
 
 impl HeadCache {
     /// The columns of `name` at `head`: cached, or read once through the SQL provider.
@@ -105,29 +106,53 @@ impl HeadCache {
         name: &str,
         head: Option<u64>,
     ) -> Result<BTreeSet<String>> {
-        if let Some((v, cols)) = self.0.lock().unwrap().get(&t)
-            && Some(*v) == head
-        {
-            return Ok(cols.clone());
+        let cached = self.0.lock().unwrap().get(&t).filter(|(v, _)| Some(*v) == head).map(|e| e.1.clone());
+        let schema = match cached {
+            Some(schema) => schema,
+            None => self.read(ctx, t, name, head).await?,
+        };
+        Ok(schema.fields().iter().map(|f| f.name().clone()).collect())
+    }
+
+    /// The stored schema of `t` (a table with rows): cached, which rounds and edits keep
+    /// current, or read once through the SQL provider.
+    pub async fn stored(&self, store: &Store, catalog: &Catalog, t: TableId) -> Result<SchemaRef> {
+        if let Some((_, schema)) = self.0.lock().unwrap().get(&t) {
+            return Ok(schema.clone());
         }
+        let tables = catalog.tables().await?;
+        let name =
+            &tables.iter().find(|x| x.id == t).ok_or_else(|| Error::NotFound(format!("table {t:?}")))?.name;
+        self.read(&sql::context(store, catalog).await?, t, name, catalog.head(t).await?).await
+    }
+
+    async fn read(
+        &self,
+        ctx: &SessionContext,
+        t: TableId,
+        name: &str,
+        head: Option<u64>,
+    ) -> Result<SchemaRef> {
         let table =
             ctx.table_provider(name).await.map_err(|e| Error::Failed(format!("table {name}: {e}")))?;
-        let cols: BTreeSet<String> = table.schema().fields().iter().map(|f| f.name().clone()).collect();
         if let Some(v) = head {
-            self.0.lock().unwrap().insert(t, (v, cols.clone()));
+            self.0.lock().unwrap().insert(t, (v, table.schema()));
         }
-        Ok(cols)
+        Ok(table.schema())
     }
 
     /// A round committed `changes`, moving each table to the head in `heads`.
     pub fn committed(&self, changes: &[Change], heads: &BTreeMap<TableId, u64>) {
         let mut cache = self.0.lock().unwrap();
         for c in changes {
-            let (Some((v, cols)), Some(head)) = (cache.get_mut(&c.table), heads.get(&c.table)) else {
+            let (Some((v, schema)), Some(head)) = (cache.get_mut(&c.table), heads.get(&c.table)) else {
                 continue;
             };
-            *v = *head;
-            cols.extend(c.files.iter().flat_map(|f| f.schema.fields().iter().map(|f| f.name().clone())));
+            let schemas = c.files.iter().map(|f| f.schema.as_ref().clone());
+            match Schema::try_merge(std::iter::once(schema.as_ref().clone()).chain(schemas)) {
+                Ok(merged) => (*v, *schema) = (*head, Arc::new(merged)),
+                Err(_) => _ = cache.remove(&c.table),
+            }
         }
     }
 
@@ -171,10 +196,10 @@ pub async fn lance(
     Ok(out)
 }
 
-/// The op keys of the computed columns a lease writes: cell runs are stored and found by op key.
+/// The op keys of the columns and rows a lease writes: cell runs and stored chains are found by op key.
 pub fn op_keys(graph: &fg_logic::ir::GraphSpec, names: &[Name]) -> Vec<Key> {
     let op = |n: &Name| match graph.nodes.get(n)? {
-        Node::Column { op, .. } => Some(op.op_key),
+        Node::Column { op, .. } | Node::Rows { op, .. } => Some(op.op_key),
         _ => None,
     };
     names.iter().filter_map(op).collect()
@@ -224,6 +249,16 @@ pub async fn lease_state(
     }
     Ok(state)
 }
+/// The `fg.ops` rows of the ops `submit` runs, as its client walked them, defined now by `job`.
+pub fn ops(submit: &Submit, job: JobId) -> Vec<fg_model::fleet::Op> {
+    let row = |o: &fg_model::fleet::Op| fg_model::fleet::Op {
+        defined_in_job: Some(job),
+        defined: crate::jobs::now(),
+        ..o.clone()
+    };
+    submit.meta.ops.iter().map(row).collect()
+}
+
 /// The `fg.jobs` record of a running job: its code, inputs at their lease versions, targets,
 /// options and workers.
 pub fn describe(id: JobId, submit: &Submit, plan: &Plan, names: &[&Name]) -> Job {

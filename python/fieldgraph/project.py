@@ -162,6 +162,7 @@ class Project:
         meta = {"targets": [repr(t) for t in targets], "client_host": socket.gethostname()}
         graph = ir.graph_ir([*targets, *self._yields(targets)], None, ops := [])
         meta["bundle"], path = blob.bundle(ops)
+        meta["ops"] = list({o.key(None): _op_row(o) for o in ops}.values())
         meta["git_commit"], meta["git_dirty_hash"] = blob.git_state()
         for node, _ in json.loads(graph)["nodes"]:  # what this run submits is no longer pending
             col = node.get("Column", {})
@@ -237,6 +238,13 @@ class Project:
         if idle is not None and m is None:
             raise ValueError(f"idle {idle!r}: nonnegative seconds, minutes or hours, as '90s', '10m', '2h'")
         return Actor(self, name, op, m and int(m[1]) * {"s": 1, "m": 60, "h": 3600}[m[2]])
+
+
+def _op_row(o: Op) -> dict:
+    """The `fg.ops` row of an op this run submits, from its walk."""
+    w = o.walk
+    return {"name": o.name, "op_key": o.key(None).hex(), "code_hash": w.code.hex(), "doc": inspect.getdoc(o.fn),
+            "packages": json.dumps(list(w.packages)), "reaches": json.dumps(list(w.reaches))}  # fmt: skip
 
 
 class Job:

@@ -19,7 +19,11 @@ async fn sqlite_records_round_trip_and_heads_are_atomic() -> Result<()> {
         fragment: FileId(16),
         column_name: Some("y".into()),
         op_key: Some(k2),
-        value_type: Some("Int64".into()),
+        value_type: Some(crate::schema::field_text(&arrow_schema::Field::new(
+            "y",
+            arrow_schema::DataType::Int64,
+            true,
+        ))),
         version: 2,
         rows: 3,
         tail_start: 10,

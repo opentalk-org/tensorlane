@@ -250,7 +250,8 @@ async fn dead_packs(store: &Store, catalog: &Catalog, packs: Vec<Pack>) -> Resul
 
 /// The columns of `f` that can hold blob cells, or `None` when it has none.
 async fn blob_cells(store: &Store, f: &File) -> Result<Option<arrow_array::RecordBatch>> {
-    if f.id != f.fragment && !f.value_type.as_deref().is_some_and(|t| t.contains("FixedSizeBinary(16)")) {
+    let typed = |t: &str| crate::schema::field_of("", Some(t)).is_ok_and(|c| holds_blobs(c.data_type()));
+    if f.id != f.fragment && !f.value_type.as_deref().is_some_and(typed) {
         return Ok(None);
     }
     let name = format!("{}{}", if f.id == f.fragment { "f" } else { "c" }, f.id.0);

@@ -205,12 +205,14 @@ job.wait()
 def test_jobs_of_a_killed_local_client_end_failed(store, tmp_path):
     reopen = f"import fieldgraph as fg\n\np = fg.project('killed', store={str(store)!r})\n"
     started = tmp_path / "started"
-    client = start_script(
-        reopen + KILLED_CLIENT.format(gate=str(tmp_path / "gate"), started=str(started)), tmp_path / "c"
-    )
-    job_id = within(client.stdout.readline).strip()
-    wait_until(started.exists)
-    client.send_signal(signal.SIGKILL)
-    client.wait(10)
+    gate = tmp_path / "gate"
+    client = start_script(reopen + KILLED_CLIENT.format(gate=str(gate), started=str(started)), tmp_path / "c")
+    try:
+        job_id = within(client.stdout.readline).strip()
+        wait_until(started.exists)
+    finally:  # never leak the client, even when the test fails before the kill
+        client.send_signal(signal.SIGKILL)
+        client.wait(10)
+        gate.touch()
     script = reopen + f"print(p.job({job_id!r}).wait(10).status)\n"
     assert run_script(script, tmp_path / "reopen").split() == ["failed"]

@@ -94,8 +94,10 @@ async fn written_rows_carry_their_row_stamp() {
     let all = read(&cx, t, None).await.unwrap();
     let pos = Pos::from_arrow(all.column_by_name("_pos").unwrap().as_list::<i32>()).unwrap();
     let h = all.column_by_name("__fg_h").expect("__fg_h is stored").as_fixed_size_binary();
+    let ids = all.column_by_name("_id").unwrap().as_string::<i32>();
     for (i, p) in pos.iter().enumerate() {
-        assert_eq!(h.value(i), fg_logic::keys::row_stamp(p.0[0], p.0[1] as u64).0, "row {i} at {p:?}");
+        let at = h.value(i) == fg_logic::keys::row_stamp(p.0[0], p.0[1] as u64).0;
+        assert_eq!(at, ids.value(i) != "a", "row {i} at {p:?}: an update keeps the position, not the stamp");
     }
     assert_eq!(pos.len(), 3);
 }

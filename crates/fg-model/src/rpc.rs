@@ -123,6 +123,8 @@ pub struct JobMeta {
     pub git_dirty_hash: Option<String>,
     pub client_host: Option<String>,
     pub targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ops: Vec<crate::fleet::Op>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]

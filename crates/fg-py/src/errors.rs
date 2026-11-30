@@ -117,6 +117,28 @@ pub(crate) fn job_meta(d: &Bound<PyDict>) -> PyResult<JobMeta> {
         git_dirty_hash: item(d, "git_dirty_hash")?,
         client_host: item(d, "client_host")?,
         targets: item::<Option<Vec<String>>>(d, "targets")?.unwrap_or_default(),
+        ops: item::<Option<Vec<Bound<PyDict>>>>(d, "ops")?
+            .unwrap_or_default()
+            .iter()
+            .map(op)
+            .collect::<PyResult<_>>()?,
+    })
+}
+
+/// An `fg.ops` row from the client's walk: `name`, `op_key`, `code_hash`, `packages` and `reaches`
+/// (JSON) and `doc`; the coordinator sets `defined` and the job.
+fn op(d: &Bound<PyDict>) -> PyResult<fg_model::fleet::Op> {
+    Ok(fg_model::fleet::Op {
+        op_key: item::<String>(d, "op_key")?.parse().py()?,
+        name: item(d, "name")?,
+        code_hash: item(d, "code_hash")?,
+        packages: item(d, "packages")?,
+        reaches: item(d, "reaches")?,
+        init: None,
+        args: None,
+        defined_in_job: None,
+        doc: item(d, "doc")?,
+        defined: fg_model::record::Time(0),
     })
 }
 

@@ -22,7 +22,7 @@ use crate::intake::{Intake, Pending, StreamId};
 use crate::jobs::{self, Count};
 use crate::validate::{self, provides, value_type};
 use arrow_array::RecordBatch;
-use arrow_schema::{Field, Schema};
+use arrow_schema::Schema;
 use fg_logic::commit;
 use fg_model::Result;
 use fg_model::ids::{FileId, JobId, RowAddr, TableId};
@@ -90,7 +90,7 @@ fn change(s: &Shared, table: TableId, parts: &[(JobId, &Part)], upserts: &[RowAd
     for (job, p) in parts {
         change.job = change.job.filter(|j| j == job);
         for f in &p.files {
-            let fields = f.columns.iter().map(|(n, t)| Ok(Field::new(n, value_type(t)?, true)));
+            let fields = f.columns.iter().map(|(n, t)| value_type(n, t));
             let schema = Arc::new(Schema::new(fields.collect::<Result<Vec<_>>>()?));
             let (id, kind, path, tail) =
                 (f.id, FileKind::Fragment, path(format!("f{}", f.id.0)), f.tail.clone());
@@ -100,7 +100,7 @@ fn change(s: &Shared, table: TableId, parts: &[(JobId, &Part)], upserts: &[RowAd
         for c in &p.cells {
             let (fragment, column, op_key, failed) = (c.fragment, c.column.clone(), c.op_key, c.failed);
             let kind = FileKind::Cells { fragment, column, op_key, failed };
-            let schema = Arc::new(Schema::new(vec![Field::new(&c.column, value_type(&c.value_type)?, true)]));
+            let schema = Arc::new(Schema::new(vec![value_type(&c.column, &c.value_type)?]));
             let (id, path, tail, rows, size) =
                 (c.id, path(format!("c{}", c.id.0)), c.tail.clone(), c.rows, c.size);
             let extra = c.extra.clone();
@@ -157,10 +157,16 @@ pub(crate) async fn run(s: &Arc<Shared>) {
         let intake = s.intake.lock().unwrap();
         taken.iter().map(|(id, _)| (*id, intake.job(id.0).unwrap_or(JobId(0)))).collect()
     };
-    let plan = match validate::hits(&s.store, &s.catalog, &taken).await {
-        Ok(hits) => validate::plan(&taken, |id| jobs[&id], &hits),
+    let facts = async {
+        Ok::<_, fg_model::Error>((
+            validate::hits(&s.store, &s.catalog, &taken).await?,
+            validate::stored(s, &taken).await?,
+        ))
+    };
+    let plan = match facts.await {
+        Ok((hits, stored)) => validate::plan(&taken, |id| jobs[&id], &hits, &stored),
         Err(e) => {
-            let failed = jobs.values().map(|j| (*j, format!("_id lookup: {e}"))).collect();
+            let failed = jobs.values().map(|j| (*j, format!("validation: {e}"))).collect();
             validate::Plan { keep: vec![0; taken.len()], failed, ..Default::default() }
         }
     };
@@ -228,10 +234,10 @@ pub(crate) async fn commit_round(
     catalog: &fg_store::catalog::Catalog,
     blocks: &crate::blocks::Blocks,
     changes: &[Change],
-    packs: Vec<fg_model::fleet::Pack>,
+    record: fg_store::catalog::RoundRecord,
 ) -> Result<u64> {
     let round = blocks.round().await?;
-    let record = fg_store::catalog::RoundRecord { round, packs, ..Default::default() };
+    let record = fg_store::catalog::RoundRecord { round, ..record };
     tables::commit_with(store, catalog, changes, record).await?;
     Ok(round)
 }
@@ -273,12 +279,20 @@ async fn commit_parts(
     let packs = kept
         .iter()
         .flat_map(|(id, ps)| ps.iter().flat_map(move |p| p.part.packs.iter().map(move |f| (id.1, f))));
-    let packs: Vec<_> = packs.map(pack).collect();
-    if changes.is_empty() && packs.is_empty() {
+    let mut record =
+        fg_store::catalog::RoundRecord { packs: packs.map(pack).collect(), ..Default::default() };
+    for (id, ps) in kept {
+        for p in ps {
+            let (chains, links) = crate::chains::rows(id.1, jobs[id], &p.part, crate::jobs::now())?;
+            record.chains.extend(chains);
+            record.links.extend(links);
+        }
+    }
+    if changes.is_empty() && record.packs.is_empty() && record.chains.is_empty() && record.links.is_empty() {
         return Ok(BTreeMap::new());
     }
     let _guards = s.locks.lock(tables.iter().copied()).await;
-    let round = commit_round(&s.store, &s.catalog, &s.blocks, &changes, packs).await?;
+    let round = commit_round(&s.store, &s.catalog, &s.blocks, &changes, record).await?;
     s.round.fetch_max(round, std::sync::atomic::Ordering::Relaxed);
     let mut heads = BTreeMap::new();
     for t in tables {

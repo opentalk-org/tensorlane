@@ -16,7 +16,7 @@ pub struct Project {
 }
 
 /// An op definition; `packages`, `reaches`, `init` and `args` are JSON.
-#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
+#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow, serde::Serialize, serde::Deserialize)]
 pub struct Op {
     pub op_key: Key,
     pub name: String,

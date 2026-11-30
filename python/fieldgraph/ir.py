@@ -98,8 +98,11 @@ class _Graph:
 
     def op(self, node: _Node, cost: str | None = None) -> dict:
         o = self.ops[o.name] = node.op
-        return {"name": o.name, "op_key": o.key(self.lock).hex(), "lang": "python", "entry": o.entry,
+        spec = {"name": o.name, "op_key": o.key(self.lock).hex(), "lang": "python", "entry": o.entry,
                 "exec": exec_spec(o, cost)}  # fmt: skip
+        if o.is_class and o.init:  # sent once per worker process as its `Init`
+            spec["init"] = {k: self.param(None, _param(v, k)) for k, v in sorted(o.init.items())}
+        return spec
 
     def param(self, table: str | None, v, keyed: bool = False) -> dict:
         """A bound argument: a column or value with its field path, a result, a secret, a template

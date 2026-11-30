@@ -369,6 +369,7 @@ impl Shared {
             lease.state = facts::lease_state(&self.catalog, t, &heads, &columns, &op_keys).await?;
             (lease.ttl_ms, lease.env, lease.inputs) = (self.config.lease_ttl.as_millis() as u64, env, inputs);
             lease.options = facts::lease_options(&self.catalog, t, &submit.options, slice).await?;
+            lease.state.chains = crate::chains::starts(self, &lease, &op_keys).await?;
             lease.region.fragments = fragments.filter(|_| n == 1 && !submit.options.follow);
             grants.push(self.ranks(lease, ids, n).await?);
         }
@@ -376,6 +377,7 @@ impl Shared {
             (record.status, record.finished) = (JobState::Succeeded, Some(now()));
         }
         self.catalog.put_job(record).await?;
+        self.catalog.put(&facts::ops(submit, record.id)).await?;
         Ok(grants)
     }
 

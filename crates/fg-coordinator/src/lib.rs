@@ -14,6 +14,7 @@ extern crate fg_deps_dylib;
 mod admin;
 pub use admin::sealing_key;
 pub mod blocks;
+mod chains;
 mod control;
 pub mod edits;
 mod facts;

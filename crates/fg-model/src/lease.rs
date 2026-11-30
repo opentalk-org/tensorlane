@@ -72,8 +72,7 @@ pub struct Region {
     /// With `rank`: every rank's node data address, by rank (`PEERS`), fresh at each relet.
     pub peers: Vec<String>,
     pub session: Option<String>,
-    /// A spill-run path, for `fg retry`.
-    pub only: Option<String>,
+    pub only: Option<String>, // a spill-run path, for `fg retry`
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]

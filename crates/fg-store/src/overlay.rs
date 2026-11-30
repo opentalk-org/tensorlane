@@ -119,9 +119,8 @@ impl OverlayTable {
             let typed = files.iter().rev().find(|f| {
                 f.column_name.as_ref() == Some(&column) && f.op_key.is_some_and(|k| keys.contains(&k))
             });
-            let ty = typed.and_then(|f| f.value_type.as_deref()).unwrap_or("Null");
-            let ty: DataType = ty.parse().map_err(|e| Error::Corrupt(format!("cell type {ty}: {e}")))?;
-            fields.push(Field::new(&column, ty, true));
+            let typed = typed.and_then(|f| f.value_type.as_deref());
+            fields.push(crate::schema::field_of(&column, typed)?.with_nullable(true));
             recipes.push(Recipe { column, keys });
         }
         fields.push(Field::new(JOB, DataType::Utf8, true));

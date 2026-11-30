@@ -172,6 +172,7 @@ impl Shared {
             let op_keys = facts::op_keys(&ir.graph, &ir.run);
             lease.state =
                 facts::lease_state(&self.catalog, lease.table, &lease.heads, &columns, &op_keys).await?;
+            lease.state.chains = crate::chains::starts(self, &lease, &op_keys).await?;
         }
         self.intake.lock().unwrap().lease(generation, lease.job, ids);
         Ok(lease)

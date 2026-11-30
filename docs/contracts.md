@@ -369,7 +369,7 @@ Types: `I` is INTEGER (SQLite) or BIGINT (Postgres), `T` is TEXT, `B` is BOOLEAN
 | `versions` | **table_id, version**, job T?, committed, rows; + lance I (O-D1); + kind T (job\|edit\|restore\|system), round I? | have / add | 1 / 2 |
 | `recipes` | **table_id, column_name, op_key**, job T?, defined, args T (JSON); + recipe T (recipe key, §6); key becomes **table_id, column_name, recipe**; + removed I? (`del t[c]`, drop) | have / chg / add | 1 |
 | `jobs` | **id** T, name?, status, submitted, started?, finished?, git_commit?, git_dirty_hash?, bundle? (blob hash, 64 hex), client_host?, pinned; + project_id I, ir T (blob hash of `Submit`), targets T, inputs T, options T, workers T (JSON), error T? | have / add | 1 |
-| `files` | **id** (global), table_id, fragment, column_name?, op_key?, value_type?, version, rows, tail_start, tail_end; + size I, retired I? (first version without it), extra T (JSON `TailRun`s) | have / add | 1 / 2/3/5 |
+| `files` | **id** (global), table_id, fragment, column_name?, op_key?, value_type? (the Arrow Field as JSON, arrow-schema `serde`: metadata at every depth; `DataFile.columns` and `CellFile.value_type` likewise; parsed by `validate::value_type`), version, rows, tail_start, tail_end; + size I, retired I? (first version without it), extra T (JSON `TailRun`s) | have / add | 1 / 2/3/5 |
 | `coverage` | **table_id, fragment, column_name**, op_key, files_read, sample?; + recipe T: coverage holds for a recipe key, not an op key | have / chg | 1 |
 | `counters` | **name**, next: `jobs`, `gens`, `files`, `blocks/<table id>`; + `rounds`, `calls`, `tables` | have / add | 1/2 |
 | `projects` | **id** I, org T, name T, store T, created I, opened I?; unique(org, name) | add | 2 |

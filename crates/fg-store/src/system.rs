@@ -47,7 +47,7 @@ const TABLES: &[(&str, &str, &str)] = &[
          defined_in_job utf8?, defined ts?, project utf8, org utf8, shared list",
         "SELECT t.name, t.kind, NULL, NULL,
            coalesce((SELECT json_group_array(json_object('name', r.column_name, 'type',
-              (SELECT value_type FROM files f WHERE f.table_id = r.table_id
+              (SELECT json_extract(value_type, '$.data_type') || '' FROM files f WHERE f.table_id = r.table_id
                AND f.column_name = r.column_name AND f.op_key = r.op_key ORDER BY version DESC LIMIT 1)))
             FROM recipes r WHERE r.table_id = t.id AND r.defined = (SELECT max(defined) FROM recipes
               WHERE table_id = r.table_id AND column_name = r.column_name)), '[]'),

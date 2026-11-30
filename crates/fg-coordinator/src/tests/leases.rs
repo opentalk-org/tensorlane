@@ -3,6 +3,7 @@ use crate::{Config, Coordinator};
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use fg_link::{Carrier, Faults, pair};
 use fg_logic::ir::{GraphSpec, OpSpec};
+use fg_model::fleet::Op;
 use fg_model::ids::{JobId, Key};
 use fg_model::record::JobState;
 use fg_model::rpc::{Reply, Rpc, Submit};
@@ -77,7 +78,10 @@ pub(crate) async fn run(c: &Coordinator) -> JobId {
     let mut g = GraphSpec::default();
     g.column("t", "y", &OpSpec::new("f", Key([7; 16]), "python", "m:f"), &["x"]);
     let bundle = Some(bundle());
-    let meta = fg_model::rpc::JobMeta { git_commit: Some("abc".into()), bundle, ..Default::default() };
+    let op = r#"{"op_key": "07070707070707070707070707070707", "name": "f", "code_hash": "c0de", "doc": "F.",
+        "packages": null, "reaches": "[\"m.f=1\"]", "init": null, "args": null, "defined_in_job": null, "defined": 0}"#;
+    let ops = vec![serde_json::from_str(op).unwrap()];
+    let meta = fg_model::rpc::JobMeta { git_commit: Some("abc".into()), bundle, ops, ..Default::default() };
     let options = fg_model::rpc::RunOptions { name: Some("nightly".into()), ..Default::default() };
     let submit = Submit { ir: g.encode(), meta, options, ..Submit::default() };
     let Reply::Job(job) = c.control(Rpc::Run(Box::new(submit)), vec![blob_rows(BUNDLE)]).await.unwrap().reply
@@ -98,6 +102,9 @@ pub(crate) async fn lease(node: &Link) -> (Stream, Lease) {
 async fn lease_generation_rules() {
     let (c, _store) = coordinator().await;
     let job = run(&c).await;
+    let ops = c.0.catalog.rows::<Op>(Default::default()).await.unwrap();
+    let named: Vec<_> = ops.iter().map(|o| (o.name.as_str(), o.defined_in_job, o.doc.as_deref())).collect();
+    assert_eq!(named, [("f", Some(job), Some("F."))], "submit records the job's ops (fg.ops)");
     // No node yet: the lease waits, then goes to the first node that joins.
     let first = node(&c).await;
     let (stream, l1) = lease(&first).await;

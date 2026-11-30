@@ -291,8 +291,7 @@ async fn step(
 /// The catalog row of written file `f` of `t`, committed at `version`.
 pub(crate) fn file_row(t: TableId, f: &FileRef, version: u64) -> Result<File> {
     let column = f.column();
-    let value_type =
-        column.as_ref().map(|c| f.schema.field_with_name(c).map(|f| crate::schema::type_name(f.data_type())));
+    let value_type = column.as_ref().map(|c| f.schema.field_with_name(c).map(crate::schema::field_text));
     Ok(File {
         table_id: t,
         id: f.id,

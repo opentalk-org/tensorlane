@@ -189,8 +189,7 @@ pub struct File {
     pub fragment: FileId,
     pub column_name: Option<String>,
     pub op_key: Option<Key>,
-    /// The Arrow type of a cell run's values, in its text form.
-    pub value_type: Option<String>,
+    pub value_type: Option<String>, // as `CellFile.value_type`
     #[sqlx(try_from = "i64")]
     pub version: u64,
     #[sqlx(try_from = "i64")]

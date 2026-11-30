@@ -65,8 +65,8 @@ impl Default for Part {
     }
 }
 
-/// A written cell run `c<id>`: `column` under `op_key` on `fragment`; `value_type` is the Arrow
-/// type's text form and `tail` the bytes of its key-map run.
+/// A written cell run `c<id>`: `column` under `op_key` on `fragment`; `value_type` is its Arrow field
+/// as JSON (metadata included) and `tail` the bytes of its key-map run.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct CellFile {
     pub id: FileId,
@@ -86,7 +86,7 @@ pub struct CellFile {
     pub extra: Vec<TailRun>,
 }
 
-/// A written fragment `f<id>`; `columns` are its fields' names and Arrow type text forms.
+/// A written fragment `f<id>`; `columns` are its fields' names and Arrow fields as JSON.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct DataFile {
     pub id: FileId,

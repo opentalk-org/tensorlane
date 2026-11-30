@@ -69,7 +69,7 @@ async fn failure_records_become_one_errors_change() {
     let empty = records.slice(0, 0);
     assert!(errors(&store, &catalog, &blocks, &[(job, &empty)], op).await.unwrap().is_none());
     let change = errors(&store, &catalog, &blocks, &[(job, &records)], op).await.unwrap().unwrap();
-    crate::round::commit_round(&store, &catalog, &blocks, &[change], vec![]).await.unwrap();
+    crate::round::commit_round(&store, &catalog, &blocks, &[change], Default::default()).await.unwrap();
     let q = "SELECT concat(job, ' ', op, ' ', message) FROM fg.errors";
     let got = fg_store::sql::query(&store, &catalog, q).await.unwrap();
     assert_eq!(

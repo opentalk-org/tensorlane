@@ -23,7 +23,7 @@ use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use fg_model::fleet::Token;
 use fg_model::fleet::{Secret, StoreRow};
-use fg_model::ids::JobId;
+use fg_model::ids::{JobId, TableId};
 use fg_model::record::Query;
 use fg_model::rpc::StoreOptions;
 use fg_model::rpc::{Check, JobMeta, RunOptions, Slice, Submit, TokenKind, WorkerDef};
@@ -151,12 +151,17 @@ impl Shared {
 
     /// Where blob `hash` sits among the client packs (no table), newest first.
     pub(crate) async fn blob_at(&self, hash: &str) -> Result<Option<[u8; 16]>> {
+        self.blob_in(hash, None).await
+    }
+
+    /// Where blob `hash` sits among the packs of `table` (client packs: `None`), newest first.
+    pub(crate) async fn blob_in(&self, hash: &str, table: Option<TableId>) -> Result<Option<[u8; 16]>> {
         use fg_store::blobs;
         if let Some(at) = self.blobs.lock().unwrap().get(hash) {
             return Ok(Some(*at));
         }
         let q = Query {
-            filter: Some("table_id IS NULL".into()),
+            filter: Some(table.map_or("table_id IS NULL".into(), |t| format!("table_id = {}", t.0))),
             order: Some("id DESC".into()),
             ..Query::default()
         };
@@ -329,6 +334,7 @@ impl Shared {
             client_host: record.client_host,
             targets: serde_json::from_str(&record.targets).unwrap_or_default(),
             lock: None,
+            ops: vec![],
         };
         let submit = Submit { ir: ir.into_bytes(), options, workers: defs, meta };
         self.submit(&submit).await

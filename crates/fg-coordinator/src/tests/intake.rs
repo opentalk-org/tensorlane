@@ -7,7 +7,9 @@ use fg_model::wire::{CellFile, Round};
 pub(crate) fn part(g: u64, t: u64, seq: u64, files: &[u64]) -> Part {
     let cell = |id: &u64| {
         let (id, fragment, op_key) = (FileId(*id), FileId(1), Key([1; 16]));
-        let (column, value_type) = ("y".into(), "Int64".into());
+        let value_type =
+            serde_json::to_string(&arrow_schema::Field::new("y", arrow_schema::DataType::Int64, true));
+        let (column, value_type) = ("y".into(), value_type.unwrap());
         CellFile { id, fragment, column, op_key, value_type, rows: 1, size: 10, ..Default::default() }
     };
     let errors = RecordBatch::new_empty(std::sync::Arc::new(arrow_schema::Schema::empty()));
