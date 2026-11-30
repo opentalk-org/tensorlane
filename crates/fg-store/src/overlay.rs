@@ -11,7 +11,9 @@ use crate::cellrun_io;
 use crate::index;
 use crate::objstore::Store;
 use crate::tables::{Jobs, lance_version};
-use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, StringArray, UInt64Array, new_null_array};
+use arrow_array::{
+    Array, ArrayRef, RecordBatch, RecordBatchOptions, StringArray, UInt64Array, new_null_array,
+};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::arrow::compute::{cast, interleave};
@@ -23,6 +25,7 @@ use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use fg_model::formats::CellRun;
@@ -238,16 +241,17 @@ impl TableProvider for OverlayTable {
         for (column, values) in lookups {
             let found =
                 self.find(&column, values).await.map_err(|e| DataFusionError::External(Box::new(e)))?;
-            rows = Some(match rows {
-                None => found,
-                Some(had) => index::both(had, &found),
-            });
+            rows = Some(rows.map(|had| index::both(had, &found)).unwrap_or(found));
         }
         let parts = fragments.into_iter().filter_map(|f| match &rows {
             None => Some(self.part(f, columns.clone(), addr, None)),
             Some(rows) => rows.get(&FileId(f.id)).map(|r| self.part(f, columns.clone(), addr, r.clone())),
         });
-        let parts = parts.map(|p| Ok(Arc::new(p?) as Arc<dyn PartitionStream>)).collect::<DfResult<_>>()?;
+        let parts: Vec<_> =
+            parts.map(|p| Ok(Arc::new(p?) as Arc<dyn PartitionStream>)).collect::<DfResult<_>>()?;
+        if parts.is_empty() {
+            return Ok(Arc::new(EmptyExec::new(schema)));
+        }
         let pos = schema
             .index_of("_pos")
             .ok()
@@ -348,18 +352,13 @@ impl Part {
                         }
                     }
                 }
-                if with_addr {
-                    columns.push(Arc::new(addr.clone()));
-                }
-                Ok(RecordBatch::try_new_with_options(schema.clone(), columns, &counted(b.num_rows()))?)
+                columns.extend(with_addr.then(|| Arc::new(addr.clone()) as ArrayRef));
+                // `count(*)` projects no column, so batches carry their row count.
+                let counted = RecordBatchOptions::new().with_row_count(Some(b.num_rows()));
+                Ok(RecordBatch::try_new_with_options(schema.clone(), columns, &counted)?)
             })
             .boxed())
     }
-}
-
-/// `count(*)` projects no column, so batches carry their row count.
-fn counted(n: usize) -> RecordBatchOptions {
-    RecordBatchOptions::new().with_row_count(Some(n))
 }
 
 /// The column of `c` at the rows `addr`; rows without a successful cell are null.

@@ -182,7 +182,9 @@ pub(crate) async fn context_as(
     session: &Session,
 ) -> Result<SessionContext> {
     // Strings stay `Utf8`, as stored and as clients read them.
-    let config = SessionConfig::new().set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false);
+    let config = SessionConfig::new()
+        .set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false)
+        .with_information_schema(true);
     let mut ctx = SessionContext::new_with_config(config);
     let tables = catalog.tables().await?.into_iter();
     let names = tables.filter(|t| t.kind != TableKind::System).map(|t| t.name).collect();
@@ -261,18 +263,33 @@ pub(crate) async fn plan(
     let state = ctx.state();
     let dialect = state.config().options().sql_parser.dialect;
     let mut statement = state.sql_to_statement(&rewrite(q, params)?, &dialect).map_err(invalid)?;
-    let read_only = |what: &dyn std::fmt::Display| Error::Invalid(format!("SQL is read-only: {what}"));
-    match &mut statement {
-        DfStatement::Statement(s) if matches!(**s, Statement::Query(_)) => {
-            let _ = s.visit(&mut Hide::default());
-        }
-        DfStatement::Statement(s) if matches!(**s, Statement::ShowTables { .. } | Statement::ShowColumns { .. }) => {}
-        DfStatement::Statement(_) => return Err(read_only(&"only queries run")),
-        _ => {}
-    }
+    gate(&mut statement)?;
     let plan = state.statement_to_plan(statement).await.map_err(invalid)?;
     only_queries.verify_plan(&plan).map_err(|e| read_only(&e))?;
     ctx.execute_logical_plan(plan).await.map_err(invalid)
+}
+
+fn read_only(what: &dyn std::fmt::Display) -> Error {
+    Error::Invalid(format!("SQL is read-only: {what}"))
+}
+
+/// Lets queries, `EXPLAIN` of them, `SHOW` and `DESCRIBE` through, with `*` over stored tables
+/// hiding their system columns. Other statements are planned and `verify_plan` refuses writes.
+fn gate(statement: &mut DfStatement) -> Result<()> {
+    match statement {
+        DfStatement::Explain(e) => gate(&mut e.statement),
+        DfStatement::Statement(s) => match **s {
+            Statement::Query(_) => {
+                let _ = s.visit(&mut Hide::default());
+                Ok(())
+            }
+            Statement::ShowTables { .. } | Statement::ShowColumns { .. } | Statement::ExplainTable { .. } => {
+                Ok(())
+            }
+            _ => Err(read_only(&"only queries run")),
+        },
+        _ => Ok(()),
+    }
 }
 
 /// The system columns `*` leaves out of a data table and of a system table (sql.md); they are read
@@ -322,7 +339,8 @@ impl Hide {
         let hidden = match &name.0[..] {
             [n] if self.ctes.contains(&n.to_string()) => &[][..],
             [_] => HIDDEN,
-            _ => HIDDEN_SYSTEM,
+            [s, _] if s.to_string() == "fg" => HIDDEN_SYSTEM,
+            _ => &[],
         };
         Some((alias.as_ref().map_or_else(|| name.to_string(), |a| a.name.to_string()), hidden))
     }
@@ -348,7 +366,10 @@ impl Hide {
                 SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o) => {
                     let hidden = relations.iter().find(|r| r.0 == n.to_string()).map_or(&[][..], |r| r.1);
                     let o = hide(o, hidden);
-                    items.push(SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o))
+                    items.push(SelectItem::QualifiedWildcard(
+                        SelectItemQualifiedWildcardKind::ObjectName(n),
+                        o,
+                    ))
                 }
                 item => items.push(item),
             }
@@ -364,16 +385,10 @@ fn hide(mut o: WildcardAdditionalOptions, hidden: &[&str]) -> WildcardAdditional
         Some(ExcludeSelectItem::Single(n)) => vec![n],
         Some(ExcludeSelectItem::Multiple(v)) => v,
     };
-    for h in hidden.iter().map(|h| ObjectName::from(vec![Ident::new(*h)])) {
-        if !names.contains(&h) {
-            names.push(h);
-        }
-    }
-    o.opt_exclude = match names.len() {
-        0 => None,
-        1 => names.pop().map(ExcludeSelectItem::Single),
-        _ => Some(ExcludeSelectItem::Multiple(names)),
-    };
+    let hidden = hidden.iter().map(|h| ObjectName::from(vec![Ident::new(*h)]));
+    let hidden: Vec<ObjectName> = hidden.filter(|h| !names.contains(h)).collect();
+    names.extend(hidden);
+    o.opt_exclude = (!names.is_empty()).then_some(ExcludeSelectItem::Multiple(names));
     o
 }
 

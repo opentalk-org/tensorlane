@@ -103,9 +103,8 @@ async fn a_failed_round_can_be_retried() -> Result<()> {
     assert_eq!(keys.map(|k| tags(&mu, k)), ["7", "", "2"].map(String::from), "an edit names no job");
     let q = "SELECT _id, _job FROM t UNION ALL SELECT _id, _job FROM u ORDER BY _id";
     let ids = crate::sql::query(&e.1, &e.2, q).await?;
-    assert_eq!(ids[0].column(0).as_string::<i32>().iter().flatten().collect::<Vec<_>>(), ["a", "b", "c"]);
-    let jobs: Vec<_> = ids[0].column(1).as_string::<i32>().iter().collect();
-    assert_eq!(jobs, [None, Some("job-3"), None], "_job: the job that committed each fragment");
+    let col = |i| ids[0].column(i).as_string::<i32>().iter().map(|v| v.unwrap_or("-")).collect::<Vec<_>>();
+    assert_eq!([col(0), col(1)], [["a", "b", "c"], ["-", "job-3", "-"]], "_job: the job of each fragment");
     Ok(())
 }
 

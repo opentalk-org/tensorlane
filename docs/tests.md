@@ -206,7 +206,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `backoff_schedule` — starts at 100 ms, caps, stops at the deadline, and accounts elapsed attempt time.
 - `config_from_env` — `FG_COMMIT_INTERVAL_MS` (10 s, 200 ms in test mode), `FG_RETENTION` (seconds or s/m/h/d, 0 allowed) and `FG_DISK_CACHE` parse; bad values fail and name the variable.
 
-`crates/fg-logic/src/tests/ir.rs` — **111 lines**
+`crates/fg-logic/src/tests/ir.rs` — **113 lines**
 - `selection_expands_unstored_and_stops_at_stored` — table: column, table and value targets; unstored prerequisites are included; unlisted stored producers are read, not run; an expansion reads the columns of its `over` table; inside a listed member's `fg.graph` group the stored steps run.
 - `ir_is_canonical` — one graph built in two orders gives the same IR bytes; call sites carry their bound parameters and constants digest, and equal the golden `ir.json` that `python/tests` also checks; a lease IR decodes back to itself.
 
@@ -254,7 +254,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `lru_plain_files_within_budget` — never above `FG_DISK_CACHE`; evicts least recent; survives a restart as plain files.
 - `sink_streams_parts_past_the_window` — a streaming upload larger than the window sends its parts while writing, within a deadline.
 
-`crates/fg-store/src/tests/tables.rs` — **155 lines**
+`crates/fg-store/src/tests/tables.rs` — **156 lines**
 - `scan_in_pos_order_across_fragments` — out-of-order fragment ids scan in `_pos` order.
 - `version_diff_deletes_carry_address_and_position` (§4 #24) — a diff yields each deleted row's `(fragment, offset)` and its `_pos`.
 - `a_failed_round_can_be_retried` — after a round fails with some manifests landed (one table's first), the same round commits.
@@ -274,7 +274,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 `crates/fg-store/src/tests/schema.rs` — **42 lines**
 - `widening_rules` — table: int→float widens once; null→struct; a struct field added later reads null before; string vs int conflicts; an int out of range gives a clear error.
 
-`crates/fg-store/src/tests/sql.rs` — **48 lines**
+`crates/fg-store/src/tests/sql.rs` — **55 lines**
 - `rewrite_versions_and_params` — table: numeric, `job-`, `call-` and tag versions; `:name` and positional params as literals; non-queries are rejected.
 
 `crates/fg-store/src/tests/functions.rs` — **38 lines**
@@ -383,7 +383,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `client_upload_commits_blob_rows_before_returning` — `append` of a path returns after its row is committed and readable.
 - `node_prefetches_blobs_of_rows_ahead` — a batch's blobs are requested together, before the worker opens them.
 
-`tests/test_stores.py` — **150 lines**
+`tests/test_stores.py` — **142 lines**
 - `s3_store_round_trips_the_conformance_example` — the conformance example on the local S3 server.
 - `table_in_another_store_keeps_its_rows_cache_and_files_there` — `store=` places data, cells and blobs under that root.
 - `moving_a_table_keeps_results_versions_and_cache` — a new `store=` moves the table; moving while a job writes it is refused.
