@@ -48,15 +48,18 @@ async fn spawn_sets_session_deathsig_and_oom_score() {
 #[tokio::test]
 async fn slots_are_reused_and_idle_ones_exit() {
     let procs = procs(Duration::ZERO);
-    let w = procs.take("t").await.unwrap();
-    let pid = w.pid();
-    procs.give(w);
+    let pid = procs.take("t").await.map(|w| (w.pid(), procs.give(w)).0).unwrap();
     let w = procs.take("t").await.unwrap();
     assert_eq!(w.pid(), pid, "an idle slot is reused");
     procs.give(w);
     procs.reap().await;
     assert_eq!(state(pid), 'X', "reaped");
-    procs.take("t").await.unwrap().kill().await;
+    let w = procs.take("t").await.unwrap();
+    let (pid, tag) = (w.pid(), w.tag.clone());
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) }; // as the kernel or cgroup OOM killer does
+    fg_testkit::eventually(Duration::from_secs(5), async || state(pid) == 'Z').await;
+    w.kill().await; // reaped by the node first, as when a respawn races a sibling call's stream
+    assert!(tag.killed_elsewhere().await, "a foreign SIGKILL is an OOM kill");
 }
 
 #[tokio::test]

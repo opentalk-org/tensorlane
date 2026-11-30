@@ -5,7 +5,7 @@
 //! which kills the run's worker processes and removes their call directories. A lease failure
 //! never fails the node.
 
-use crate::budget::{Disk, Gate, Limits};
+use crate::budget::{Disk, Gate, Limits, Watched};
 use crate::env::{EnvSpec, Envs, Held, Launch};
 use crate::procs::{Slots, Start};
 use crate::tmpdir::Tmp;
@@ -143,7 +143,12 @@ impl Node {
     /// coordinator goes away; the node's runs stop with it.
     pub async fn serve(self: Arc<Self>, coordinator: Link) -> Result<()> {
         let host = self.host.clone();
-        *self.procs.shared.budget.lock().unwrap() = (host.budget, host.gate.clone(), Some(host.disk.clone()));
+        *self.procs.shared.watched.lock().unwrap() = Watched {
+            budget: host.budget,
+            gate: host.gate.clone(),
+            disk: Some(host.disk.clone()),
+            window: Some(self.window.clone()),
+        };
         let link = Arc::new(coordinator);
         let node = link.open("node").await?;
         node.send(Msg::Hello(host.hello())).await?;
@@ -206,7 +211,7 @@ impl Node {
     }
 }
 
-/// The `node` stream: Welcome starts the beats; Drain and Scale go to the control module.
+/// The `node` stream: Welcome starts the beats; Drain, Scale and Gc are control commands.
 async fn control(node: Arc<Node>, host: Arc<Host>, stream: Stream) {
     let stream = Arc::new(stream);
     let mut beats: Option<tokio::task::JoinHandle<()>> = None;
@@ -219,6 +224,10 @@ async fn control(node: Arc<Node>, host: Arc<Host>, stream: Stream) {
             }
             Msg::Drain(_) => drain(&node, &host).await,
             Msg::Scale(s) => scale(&node, &host, &s.worker, s.count).await,
+            Msg::Gc => {
+                let host = host.clone();
+                drop(tokio::task::spawn_blocking(move || gc(&host)).await);
+            }
             _ => {}
         }
     }
@@ -266,17 +275,17 @@ async fn lease(
     host.gens.lock().unwrap().insert(generation, live);
     let (out, mut computed) = mpsc::channel(QUEUE);
     tokio::spawn(async move { while computed.recv().await.is_some() {} });
-    let (control, orders) = mpsc::channel(QUEUE);
+    let ((control, orders), (replies, answers)) = (mpsc::channel(QUEUE), mpsc::channel(QUEUE));
     let run = async {
         let publish = link.open(&format!("publish/{}/{}", generation.0, table.0)).await?;
-        node.run_lease(*lease, events, orders, publish, out).await
+        node.run_replying(*lease, events, (orders, Some(replies)), publish, out).await
     };
     let outcome = tokio::select! {
         done = run => match done {
             Ok(last) => Some((last, Outcome::Done)),
             Err(e) => Some((vec![], Outcome::Failed(e.failure()))),
         },
-        () = listen(&stream, generation, notices, control) => None,
+        () = listen(&stream, generation, notices, (control, answers)) => None,
     };
     host.gens.lock().unwrap().remove(&generation);
     if let Some((last, outcome)) = outcome {
@@ -284,14 +293,14 @@ async fn lease(
     }
 }
 
-/// Passes the gen's `Followers` and `Steal` and every notice to the run; returns once the gen
-/// is fenced or its lease stream is gone. A notice is dropped when the run is behind: notices
-/// only ever prune work early.
+/// Passes the gen's `Followers` and `Steal` and every notice to the run, and its `Stolen` answers
+/// back; returns once the gen is fenced or its lease stream is gone. A notice is dropped when the
+/// run is behind: notices only ever prune work early.
 async fn listen(
     stream: &Stream,
     generation: GenId,
     notices: broadcast::Receiver<Notice>,
-    control: mpsc::Sender<Msg>,
+    (control, mut answers): (mpsc::Sender<Msg>, mpsc::Receiver<Msg>),
 ) {
     let mut notices = Some(notices);
     loop {
@@ -308,6 +317,7 @@ async fn listen(
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => return,
             },
+            Some(answer) = answers.recv() => drop(stream.send(answer).await),
             notice = next => match notice {
                 Ok(n) => drop(control.try_send(Msg::Notice(n))),
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
@@ -332,7 +342,6 @@ async fn scale(node: &Node, _host: &Host, worker: &str, count: u32) {
 }
 
 /// `fg cache gc` on this node: what it removed.
-#[expect(dead_code, reason = "R5: the fg cache gc message")]
 pub(crate) fn gc(host: &Host) -> Vec<PathBuf> {
     let swept = host.tmp.sweep();
     let mut gone = host.envs.gc();

@@ -8,10 +8,11 @@
 use crate::budget::Gate;
 use crate::procs::{Tag, Worker};
 use fg_link::{Link, Stream};
-use fg_model::wire::{Call, Mark, Msg};
+use fg_model::ids::Key;
+use fg_model::wire::{Call, Init, Mark, Msg};
 use fg_model::{Error, Result};
 use futures::future::BoxFuture;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -107,6 +108,8 @@ pub(crate) struct Slots<'a> {
     depth: u32,
     tmp: Option<Arc<Tmp>>,
     gate: Option<Gate>,
+    /// The instances calls may name (`Call.instance`), sent as `Init` once per process.
+    instances: Mutex<BTreeMap<Key, Init>>,
     _borrow: PhantomData<&'a ()>,
 }
 
@@ -116,12 +119,14 @@ struct Slot {
     lost: Arc<AtomicBool>,
     /// A respawn failed, or its worker drained.
     down: bool,
+    /// The instances its process holds; a new process starts with none.
+    held: Arc<Mutex<BTreeSet<Key>>>,
 }
 
 impl Slot {
     fn new(link: Option<Arc<Link>>, worker: Option<Worker>) -> Slot {
         let link = link.or_else(|| worker.as_ref().map(|w| w.link.clone()));
-        Slot { link, worker, lost: Arc::default(), down: false }
+        Slot { link, worker, lost: Arc::default(), down: false, held: Arc::default() }
     }
 }
 
@@ -140,7 +145,8 @@ impl<'a> Slots<'a> {
     fn of(slots: impl Iterator<Item = Slot>, spawn: Option<Start>) -> Slots<'a> {
         let slot = |s| (Arc::new(Semaphore::new(IN_FLIGHT)), tokio::sync::Mutex::new(s));
         let (slots, next) = (slots.map(slot).collect(), AtomicUsize::new(0));
-        Slots { slots, spawn, next, depth: IN_FLIGHT as u32, tmp: None, gate: None, _borrow: PhantomData }
+        let (instances, _borrow) = (Mutex::default(), PhantomData);
+        Slots { slots, spawn, next, depth: IN_FLIGHT as u32, tmp: None, gate: None, instances, _borrow }
     }
 
     /// At most `n` open calls per slot: the op's `concurrency` × 4.
@@ -162,28 +168,55 @@ impl<'a> Slots<'a> {
         self
     }
 
-    /// Opens `call`'s stream on the next slot with room and sends it.
+    /// Registers the instance that calls naming `key` run on (a class op's `Init`).
+    #[cfg_attr(not(test), expect(dead_code, reason = "R9: the actor and class-op host (N-chain, N-cell)"))]
+    pub(crate) fn instance(&self, key: Key, init: Init) {
+        self.instances.lock().unwrap().insert(key, init);
+    }
+
+    /// Opens `call`'s stream on the next slot with room and sends it, after the `Init` of its
+    /// instance when the slot's process does not hold that yet.
     pub(crate) async fn call(&self, mut call: Call) -> Result<CallStream> {
         if let Some(gate) = &self.gate {
             gate.admit().await;
         }
-        let (i, permit) = self.room().await?;
         let dir = self.tmp.as_ref().map(|t| t.call()).transpose()?;
         call.tmpdir = dir.as_ref().map(|d| d.path().display().to_string()).unwrap_or_default();
-        let (link, lost, tag) = {
+        let init = call.instance.and_then(|k| Some((k, self.instances.lock().unwrap().get(&k)?.clone())));
+        let mut stream = self.open(init, Some(Msg::Call(Box::new(call)))).await?;
+        stream._dir = dir;
+        Ok(stream)
+    }
+
+    /// Opens an actor's stream and sends its `Init`; its `ActorCall`s follow on it, and a raised
+    /// method call does not end it.
+    #[cfg_attr(not(test), expect(dead_code, reason = "R9: the actor and class-op host (N-chain, N-cell)"))]
+    pub(crate) async fn actor(&self, init: Init) -> Result<CallStream> {
+        let mut stream = self.open(Some((init.instance, init)), None).await?;
+        stream.actor = true;
+        Ok(stream)
+    }
+
+    async fn open(&self, init: Option<(Key, Init)>, call: Option<Msg>) -> Result<CallStream> {
+        let (i, permit) = self.room().await?;
+        let (link, lost, tag, held) = {
             let mut slot = self.slots[i].1.lock().await;
             if slot.lost.load(Relaxed) {
                 self.respawn(&mut slot).await;
             }
             let link = slot.link.clone().filter(|_| !slot.down);
             let link = link.ok_or_else(|| Error::Transient("the slot's worker could not start".into()))?;
-            (link, slot.lost.clone(), slot.worker.as_ref().map(|w| w.tag.clone()))
+            (link, slot.lost.clone(), slot.worker.as_ref().map(|w| w.tag.clone()), slot.held.clone())
         };
+        let init = init.filter(|(k, _)| call.is_none() || held.lock().unwrap().insert(*k));
         let lose =
             |e: Error| (lost.store(true, Relaxed), Error::Transient(format!("the worker is lost: {e}"))).1;
         let stream = link.open(&format!("call/{}", CALLS.fetch_add(1, Relaxed))).await.map_err(lose)?;
-        stream.send(Msg::Call(Box::new(call))).await.map_err(lose)?;
-        Ok(CallStream { stream, lost, tag, done: AtomicBool::new(false), _permit: permit, _dir: dir })
+        for m in init.map(|i| Msg::Init(i.1)).into_iter().chain(call) {
+            stream.send(m).await.map_err(lose)?;
+        }
+        let done = AtomicBool::new(false);
+        Ok(CallStream { stream, lost, tag, done, actor: false, _permit: permit, _dir: None })
     }
 
     /// The first slot from the round-robin start that has room, else a wait on the start slot.
@@ -243,13 +276,18 @@ pub(crate) struct CallStream {
     lost: Arc<AtomicBool>,
     tag: Option<Arc<Tag>>,
     done: AtomicBool,
+    /// An actor stream: only `Mark::End` or a close ends it.
+    actor: bool,
     _permit: OwnedSemaphorePermit,
     _dir: Option<CallDir>,
 }
 
 impl CallStream {
     pub(crate) async fn send(&self, m: Msg) -> Result<()> {
-        self.stream.send(m).await.map_err(|e| self.lose(e))
+        match self.stream.send(m).await {
+            Ok(()) => Ok(()),
+            Err(e) => Err(self.lose(e).await),
+        }
     }
 
     pub(crate) async fn recv(&self) -> Result<Option<Msg>> {
@@ -259,17 +297,32 @@ impl CallStream {
         let gone = Error::Transient("the worker closed the call stream before its end".into());
         match self.stream.recv().await {
             Ok(Some(Msg::Mark(Mark::End))) => (self.done.store(true, Relaxed), Ok(None)).1,
-            Ok(Some(m @ Msg::Error { .. })) => (self.done.store(true, Relaxed), Ok(Some(m))).1,
+            Ok(Some(m @ Msg::Error { .. })) if !self.actor => (self.done.store(true, Relaxed), Ok(Some(m))).1,
             Ok(Some(m)) => Ok(Some(m)),
-            Ok(None) => Err(self.lose(gone)),
-            Err(e) => Err(self.lose(e)),
+            Ok(None) => Err(self.lose(gone).await),
+            Err(e) => Err(self.lose(e).await),
         }
     }
 
-    /// Marks the slot's worker lost; the error is `Oom` when the memory monitor killed it.
-    fn lose(&self, e: Error) -> Error {
+    /// Gives up on an unfinished call, as at its timeout: the slot replaces its worker before its
+    /// next call, since a sync worker stuck in the call would hold up every later one. The other
+    /// calls open on that worker fail as transient.
+    #[expect(dead_code, reason = "N-cell: the call timeout")]
+    pub(crate) fn abandon(self) {
+        if !self.done.load(Relaxed) {
+            self.lost.store(true, Relaxed);
+        }
+    }
+
+    /// Marks the slot's worker lost; the error is `Oom` when the memory monitor, the kernel or the
+    /// cgroup killed it.
+    async fn lose(&self, e: Error) -> Error {
         self.lost.store(true, Relaxed);
-        match self.tag.as_ref().is_some_and(|t| t.oom.load(Relaxed)) {
+        let oom = match &self.tag {
+            Some(t) => t.oom.load(Relaxed) || t.killed_elsewhere().await,
+            None => false,
+        };
+        match oom {
             true => Error::Oom(format!("the worker went over its memory limit: {e}")),
             false => Error::Transient(format!("the worker is lost: {e}")),
         }

@@ -130,16 +130,17 @@ impl Envs {
     /// returns the removed paths.
     pub(crate) fn gc(&self) -> Vec<PathBuf> {
         let used: BTreeSet<PathBuf> = self.used.lock().unwrap().keys().cloned().collect();
-        let mut gone = vec![];
+        let (mut gone, mine) = (vec![], format!(".{}", std::process::id()));
         for kind in ["envs", "bundles"] {
             let entries = std::fs::read_dir(self.dir.join(kind)).into_iter().flatten().flatten();
-            for e in entries.filter(|e| !used.iter().any(|u| u.starts_with(e.path()))) {
+            let building = |e: &std::fs::DirEntry| e.file_name().to_string_lossy().ends_with(&mine);
+            for e in entries.filter(|e| !building(e) && !used.iter().any(|u| u.starts_with(e.path()))) {
                 if std::fs::remove_dir_all(e.path()).is_ok() {
                     gone.push(e.path());
                 }
             }
         }
-        self.builds.lock().unwrap().clear();
+        self.builds.lock().unwrap().retain(|_, cell| cell.get().is_none()); // builds still running
         gone
     }
 }

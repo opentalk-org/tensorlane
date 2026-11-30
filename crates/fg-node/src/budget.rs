@@ -8,6 +8,7 @@
 //! `Error::Oom` like a kernel OOM kill.
 
 use crate::procs::{Shared, Tag};
+use crate::upload::Window;
 use fg_model::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -195,11 +196,12 @@ impl Pressure {
     fn why(&self) -> Option<String> {
         let over = |used: u64, target: u64| target > 0 && used as f64 > THROTTLE * target as f64;
         let (rss, disk) = (over(self.rss, self.budget), over(self.disk_used, self.disk_total));
+        let queue = over(self.queued, self.queue_target);
         match () {
             _ if rss => Some(format!("memory: {} of {} bytes in use", self.rss, self.budget)),
             _ if disk => Some(format!("temporary disk: {} of {} bytes", self.disk_used, self.disk_total)),
-            _ if self.queue_target > 0 && self.queued > self.queue_target => {
-                Some(format!("ingest queue: {} over its target of {}", self.queued, self.queue_target))
+            _ if queue => {
+                Some(format!("ingest queue: {} of {} bytes unacked", self.queued, self.queue_target))
             }
             _ => None,
         }
@@ -241,6 +243,16 @@ fn free(root: &Path) -> Result<u64> {
         return Err(Error::Failed(format!("free space of {}: {e}", root.display())));
     }
     Ok(st.f_bavail as u64 * st.f_frsize as u64)
+}
+
+/// What the monitor reads: the node's memory budget (0: none), the gate its readings feed, the
+/// temporary disk and the upload window (the ingest queue: bytes of files not yet acked).
+#[derive(Clone, Default)]
+pub(crate) struct Watched {
+    pub(crate) budget: u64,
+    pub(crate) gate: Gate,
+    pub(crate) disk: Option<Disk>,
+    pub(crate) window: Option<Window>,
 }
 
 /// Admits new concurrency while the node is under its targets; calls already running continue.
@@ -287,9 +299,11 @@ pub(crate) async fn watch(shared: Weak<Shared>) {
         let pids: Vec<u32> = tags.iter().map(|t| t.pid).collect();
         let rss = if pids.is_empty() { BTreeMap::new() } else { session_rss(&pids) };
         let limits = tags.iter().map(|t| (t.pid, t.limit.load(Relaxed))).collect();
-        let (budget, gate, disk) = shared.budget.lock().unwrap().clone();
+        let Watched { budget, gate, disk, window } = shared.watched.lock().unwrap().clone();
         let (disk_used, disk_total) = disk.as_ref().map_or((0, 0), Disk::reading);
-        gate.set(&Pressure { rss: rss.values().sum(), budget, disk_used, disk_total, ..Pressure::default() });
+        let (queued, queue_target) =
+            window.as_ref().map_or((0, 0), |w| ((w.depth() * 1e6) as u64, 1_000_000));
+        gate.set(&Pressure { rss: rss.values().sum(), budget, disk_used, disk_total, queued, queue_target });
         for pid in victims(&rss, &limits, budget) {
             tags.iter().filter(|t| t.pid == pid).for_each(|t| t.oom.store(true, Relaxed));
             unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };

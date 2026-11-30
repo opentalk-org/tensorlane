@@ -8,14 +8,14 @@
 //! its workers' sessions. Idle workers are reused across leases and exit after `idle`. A stage's
 //! `Slots` and their call streams are in `tmpdir`.
 
-use crate::budget::{Disk, Gate};
+use crate::budget::Watched;
 use crate::env::Launch;
 pub(crate) use crate::tmpdir::{CallStream, Slots, Start};
 use fg_link::{Carrier, Link, Listener};
 use fg_model::wire::WorkerState;
 use fg_model::{Error, Result};
 use std::collections::BTreeSet;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 use std::sync::atomic::AtomicBool;
@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 use tokio::io::unix::AsyncFd;
 /// Time a stopped worker gets between SIGTERM and SIGKILL.
 const GRACE: Duration = Duration::from_secs(2);
+/// How long a lost call waits for its worker's exit status (the stream closes as it exits).
+const EXIT_WAIT: Duration = Duration::from_millis(500);
 
 /// One row of the launcher table.
 #[derive(Clone, Debug)]
@@ -63,6 +65,45 @@ pub(crate) struct Tag {
     pub(crate) oom: AtomicBool,
     /// It takes no new call and exits after its open ones (live scaling).
     pub(crate) draining: AtomicBool,
+    /// The node signalled it (stop, drop, drain); any other SIGKILL is an OOM kill.
+    killed: AtomicBool,
+    /// It died of a SIGKILL the node did not send.
+    foreign: AtomicBool,
+    /// A pidfd of the process, for its exit status.
+    exit: OwnedFd,
+}
+
+impl Tag {
+    /// The worker died of a SIGKILL the node did not send: the kernel's or the cgroup's OOM killer.
+    /// Waits a moment for the exit, since a call stream closes as its process exits.
+    pub(crate) async fn killed_elsewhere(&self) -> bool {
+        let fd = self.exit.try_clone().ok().and_then(|fd| unsafe { AsyncFd::register(fd) }.ok());
+        if let Some(fd) = fd.filter(|_| !self.foreign.load(Relaxed)) {
+            drop(tokio::time::timeout(EXIT_WAIT, fd.readable()).await);
+            self.settle();
+        }
+        self.foreign.load(Relaxed)
+    }
+
+    /// Reads the exit status without reaping, once the process exited, and records a foreign
+    /// SIGKILL; false while it runs (or once reaped).
+    fn settle(&self) -> bool {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let (id, flags) =
+            (self.exit.as_raw_fd() as libc::id_t, libc::WEXITED | libc::WNOWAIT | libc::WNOHANG);
+        if unsafe { libc::waitid(libc::P_PIDFD, id, &mut info, flags) } != 0 || unsafe { info.si_pid() } == 0
+        {
+            return false;
+        }
+        let sigkill = info.si_code == libc::CLD_KILLED && unsafe { info.si_status() } == libc::SIGKILL;
+        self.foreign.fetch_or(sigkill && !self.killed.load(Relaxed), Relaxed);
+        true
+    }
+
+    /// Before the node signals it: false when it already died, and then how is recorded.
+    fn kill_mark(&self) -> bool {
+        !self.settle() && !self.killed.swap(true, Relaxed)
+    }
 }
 
 pub struct Procs {
@@ -80,8 +121,7 @@ pub(crate) struct Shared {
     pub(crate) tags: Mutex<Vec<Weak<Tag>>>,
     /// The sessions of spawned workers (each worker leads its own) that may still hold a process.
     pub(crate) sessions: Mutex<BTreeSet<u32>>,
-    /// The node's memory budget (0: none), the gate its readings feed and its temporary disk.
-    pub(crate) budget: Mutex<(u64, Gate, Option<Disk>)>,
+    pub(crate) watched: Mutex<Watched>,
 }
 
 impl Procs {
@@ -205,8 +245,9 @@ impl Procs {
         let (pid, seq, lang, launch) =
             (child.id(), self.spawned.load(Relaxed), lang.to_owned(), launch.clone());
         let (name, limit) = (launch.name.clone().unwrap_or_else(|| lang.clone()), launch.memory.into());
-        let (oom, draining) = Default::default();
-        let tag = Arc::new(Tag { name, lang, launch, pid, seq, limit, oom, draining });
+        let (oom, draining, killed, foreign) = Default::default();
+        let exit = exited.get_ref().try_clone().map_err(|e| failed(&e))?;
+        let tag = Arc::new(Tag { name, lang, launch, pid, seq, limit, oom, draining, killed, foreign, exit });
         self.shared.tags.lock().unwrap().push(Arc::downgrade(&tag));
         Ok(Worker { child, exited, link: Arc::new(link?), tag })
     }
@@ -224,7 +265,9 @@ impl Worker {
     /// SIGTERM to the worker's process group, then SIGKILL after the grace time; reaps it.
     pub async fn kill(mut self) {
         let group = -(self.pid() as i32);
-        unsafe { libc::kill(group, libc::SIGTERM) };
+        if self.tag.kill_mark() {
+            unsafe { libc::kill(group, libc::SIGTERM) };
+        }
         if tokio::time::timeout(GRACE, self.exited.readable()).await.is_err() {
             unsafe { libc::kill(group, libc::SIGKILL) };
             drop(self.exited.readable().await);
@@ -236,10 +279,12 @@ impl Worker {
 /// A worker dropped without `kill`, as when a fence drops its run, dies at once and is reaped.
 impl Drop for Worker {
     fn drop(&mut self) {
-        if let Ok(None) = self.child.try_wait() {
+        if self.tag.kill_mark() && matches!(self.child.try_wait(), Ok(None)) {
             let pid = self.pid() as i32;
             unsafe { libc::kill(-pid, libc::SIGKILL) };
             std::thread::spawn(move || unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) });
+        } else {
+            drop(self.child.try_wait());
         }
     }
 }
