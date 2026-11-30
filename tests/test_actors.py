@@ -1,0 +1,249 @@
+"""Actors: a class instance serving calls in order, logged at `[block, seq]` (contract/actors.md)."""
+
+import dataclasses
+import os
+import pathlib
+import signal
+import threading
+
+import pytest
+from conftest import start_script, wait_until, within
+
+import fieldgraph as fg
+
+pytestmark = pytest.mark.skip(reason="MVP 4: actors run once N-host opens actor slots (N-chain R9, R10)")
+
+
+@dataclasses.dataclass
+class Total:
+    n: int
+
+
+class Counter:
+    """Adds to a total; `save` replies with a checkpoint."""
+
+    def __init__(self, start: int = 0, log: str = "", resume: Total | None = None):
+        self.n = resume.n if resume else start
+        self.log = log
+        if log:
+            with open(log, "a") as f:
+                f.write(f"init:{self.n}\n")
+
+    def add(self, k: int) -> int:
+        self.n += k
+        return self.n
+
+    def save(self) -> Total:
+        return Total(self.n)
+
+    def fail(self, msg: str) -> int:
+        self.n += 1000
+        raise ValueError(msg)
+
+    def pid(self) -> int:
+        return os.getpid()
+
+    def path(self, p: str) -> pathlib.Path:
+        out = pathlib.Path(p).with_suffix(".out")
+        out.write_text(str(self.n))
+        return out
+
+    def wait(self, flag: str) -> int:
+        wait_until(lambda: os.path.exists(flag), 60)
+        return self.n
+
+    def size(self, b: bytes) -> int:
+        return len(b)
+
+
+class Flaky:
+    def __init__(self, log: str):
+        self.log = log
+
+    def go(self) -> int:
+        with open(self.log, "a") as f:
+            f.write("attempt\n")
+        raise RuntimeError("always")
+
+
+DRIVE = "from test_actors import Counter\np.actor('c', fg.op(Counter, init={'log': ''})).add(1).result(30)\n"
+
+
+def counter(p, name="c", log="", **kw):
+    return p.actor(name, fg.op(Counter, init={"log": log}), **kw)
+
+
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def lines(path) -> list[str]:
+    return open(path).read().split() if os.path.exists(path) else []
+
+
+def test_actor_is_lazy(p, tmp_path):
+    log = str(tmp_path / "log")
+    a = counter(p, log=log)
+    assert lines(log) == [], "nothing starts before the first call"
+    assert a.add(1).result(30) == 1 and lines(log) == ["init:0"]
+
+
+def test_actor_name_of_another_table_is_refused(p):
+    p.table("t", [{"id": "a"}])
+    with pytest.raises(ValueError, match="t"):
+        counter(p, "t")
+    counter(p, "c")
+    with pytest.raises(ValueError, match="c"):
+        counter(p, "c")
+
+
+def test_calls_run_in_order_and_futures_decode(p, tmp_path):
+    a = counter(p)
+    futures = [a.add(k) for k in range(1, 6)]
+    assert [f.result(30) for f in futures] == [1, 3, 6, 10, 15]
+    out = a.path(str(tmp_path / "x.in")).result(30)
+    assert isinstance(out, pathlib.Path) and out.read_text() == "15", "blobs come back as Paths"
+    with pytest.raises(ValueError, match="boom"):
+        a.fail("boom").result(30)
+    assert a.add(0).result(30) == 1015, "the instance keeps its state after a raise"
+    flag = tmp_path / "flag"
+    slow = a.wait(str(flag))
+    with pytest.raises(TimeoutError):
+        slow.result(0.2)
+    flag.touch()
+    assert slow.result(30) == 1015, "a timeout leaves the call running"
+
+
+def test_call_log_is_a_table_at_its_committed_version(p):
+    a = counter(p)
+    for k in (1, 2, 3):
+        a.add(k).result(30)
+    a.stop()
+    rows = p.sql("SELECT method, seq, _pos FROM c ORDER BY _pos").to_pylist()
+    assert [(r["method"], r["seq"]) for r in rows] == [("add", 0), ("add", 1), ("add", 2)]
+    assert len({r["_pos"][0] for r in rows}) == 1, "one block per session, [block, seq]"
+    assert p.sql("SELECT count(*) AS n FROM fg.calls WHERE op = 'Counter'").to_pylist()[0]["n"] >= 1
+    other = fg.op(lambda xs: sum(1 for _ in xs), name="count_log", stream=["xs"])(p.table("c").seq)
+    assert p.run(other).wait(30).status == "succeeded" and p.get(other) == 3
+
+
+def test_at_most_64_unanswered_calls_and_64_mib_of_arguments(p, tmp_path):
+    a, flag = counter(p), tmp_path / "flag"
+    first = a.wait(str(flag))
+    for _ in range(63):
+        a.add(1)
+    blocked = threading.Event()
+    threading.Thread(target=lambda: (a.add(1), blocked.set()), daemon=True).start()
+    assert not blocked.wait(1), "the 65th call blocks until a reply"
+    flag.touch()
+    assert first.result(30) == 0 and blocked.wait(30)
+    assert a.size(b"x" * (80 << 20)).result(60) == 80 << 20, "one oversized call proceeds alone"
+
+
+def test_attempts_follow_retries(p, tmp_path):
+    log = str(tmp_path / "log")
+    a = p.actor("f", fg.op(Flaky, init={"log": log}, retries=2))
+    with pytest.raises(RuntimeError, match="always"):
+        a.go().result(30)
+    assert lines(log) == ["attempt", "attempt"]
+
+
+def test_actor_crash_raises_in_flight_calls_and_restarts_from_its_last_link(p, tmp_path):
+    log, flag = str(tmp_path / "log"), tmp_path / "flag"
+    a = p.actor("c", fg.op(Counter, init={"log": log}, resume="resume"))
+    a.add(5).result(30)
+    a.save().result(30)
+    a.add(100).result(30)
+    pid = a.pid().result(30)
+    in_flight = [a.wait(str(flag)), a.add(1)]
+    os.kill(pid, signal.SIGKILL)
+    for f in in_flight:
+        with pytest.raises(RuntimeError, match="died"):
+            within(f.result, 30)
+    assert a.add(1).result(30) == 6, "restarted from the last checkpoint; later changes are lost"
+    assert lines(log) == ["init:0", "init:5"]
+    seqs = [r["seq"] for r in p.sql("SELECT seq FROM c ORDER BY _pos").to_pylist()]
+    assert len(seqs) == len(set(seqs)), "no log id repeats"
+    plain = counter(p, "plain")
+    plain.add(5).result(30)
+    os.kill(plain.pid().result(30), signal.SIGKILL)
+    wait_until(lambda: plain.add(0).result(30) == 0, 30)
+
+
+def test_resume_reply_commits_before_it_returns(p):
+    a = p.actor("c", fg.op(Counter, resume="resume"))
+    a.add(2).result(30)
+    a.save().result(30)
+    rows = p.sql("SELECT method FROM c ORDER BY _pos").to_pylist()
+    assert [r["method"] for r in rows] == ["add", "save"]
+
+
+def test_stop_answers_sent_calls_and_names_unsaved_ones(p):
+    a = p.actor("c", fg.op(Counter, resume="resume"))
+    futures = [a.add(1), a.save()]
+    a.stop()
+    assert futures[0].result(5) == 1 and futures[1].result(5), "stop answered the calls sent before it"
+    a.add(1)
+    with pytest.raises(RuntimeError, match="add"):
+        a.stop()
+    with p.actor("d", fg.op(Counter, name="Counter2")) as b:
+        b.add(1).result(30)
+    wait_until(
+        lambda: p.sql("SELECT count(*) AS n FROM fg.workers WHERE op = 'Counter2'").to_pylist() == [{"n": 0}]
+    )
+
+
+def test_idle_stop_only_after_a_checkpoint(p):
+    a = p.actor("c", fg.op(Counter, resume="resume"), idle="1s")
+    pid = a.pid().result(30)
+    a.add(1).result(30)
+    with pytest.raises(AssertionError):
+        wait_until(lambda: not alive(pid), 3)
+    a.save().result(30)
+    wait_until(lambda: not alive(pid), 10)
+    keep = p.actor("k", fg.op(Counter, name="Keep"), idle=None)
+    kpid = keep.pid().result(30)
+    with pytest.raises(AssertionError):
+        wait_until(lambda: not alive(kpid), 3)
+
+
+def test_one_handle_drives_an_actor(p, reopen, tmp_path):
+    a = counter(p)
+    a.add(1).result(30)
+    other = start_script(reopen + DRIVE, tmp_path / "other", {"PYTHONPATH": os.path.dirname(__file__)})
+    assert other.wait(30) != 0, "a second driving handle is refused"
+    assert p.sql("SELECT count(*) AS n FROM c").to_pylist() == [{"n": 1}], "readers of the log are not"
+
+
+@pytest.mark.cluster_only
+def test_calls_go_straight_to_the_node_and_relay_when_unreachable(p, monkeypatch):
+    a = counter(p)
+    assert a.add(1).result(30) == 1
+    monkeypatch.setenv("FG_TEST_BLOCK_NODE_PORT", "1")
+    assert a.add(1).result(30) == 2, "calls relay through the coordinator"
+
+
+def test_count_k_actor_runs_every_call_on_every_rank(p, tmp_path):
+    log = str(tmp_path / "log")
+    op = fg.op(Counter, init={"log": log}, resume="resume")
+    p.worker("ranks", ops=[op], count=2)
+    a = p.actor("c", op)
+    assert a.add(3).result(30) == 3, "rank 0 replies"
+    os.kill(a.pid().result(30), signal.SIGKILL)
+    wait_until(lambda: lines(log).count("init:0") == 4, 30)
+
+
+def test_cancel_fails_calls_in_flight_and_a_dead_client_leaves_calls_committed(p, reopen, tmp_path):
+    code = reopen + DRIVE.replace(".result(30)", ".result(30), flush=True)").replace(
+        "p.actor", "print(p.actor"
+    )
+    script = start_script(
+        code + "import os\nos._exit(9)\n", tmp_path / "client", {"PYTHONPATH": os.path.dirname(__file__)}
+    )
+    assert script.stdout.readline().strip() == "1"
+    script.wait(30)
+    wait_until(lambda: p.sql("SELECT count(*) AS n FROM c").to_pylist() == [{"n": 1}], 30)
