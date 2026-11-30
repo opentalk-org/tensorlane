@@ -1,1 +1,2 @@
 extend = "python/pyproject.toml"
+extend-exclude = ["docs"]
