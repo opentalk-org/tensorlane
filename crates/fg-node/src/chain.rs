@@ -9,7 +9,6 @@
 //! Closing link k replaces the stored link k: its rows are voided. When the closed state digest
 //! equals the one the stored link k+1 started from, that link is a cutoff candidate: if the reads
 //! that follow hash to its input digest, it hits and keeps its rows (early cutoff; never `by=`).
-#![allow(dead_code)] // Wired by N-cell's `engine::build` (request R3).
 
 pub(crate) use crate::bucket::{Event, Out, Sink, Spec, Stream, ipc, state};
 use arrow_array::builder::{FixedSizeBinaryBuilder, StringBuilder};

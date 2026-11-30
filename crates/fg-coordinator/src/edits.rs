@@ -15,7 +15,7 @@
 
 use crate::blocks::{Blocks, IdGrant};
 use arrow_array::cast::AsArray;
-use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, UInt32Array};
+use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray, ListArray, RecordBatch, UInt32Array};
 use arrow_schema::{DataType, Field, Schema};
 use fg_model::ids::{FileId, GenId, JobId, Pos, RowAddr, TableId};
 use fg_model::record::TableKind;
@@ -157,6 +157,23 @@ fn positioned(rows: &RecordBatch, block: i64) -> Result<RecordBatch> {
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
 
+/// `rows` with `__fg_h = row_stamp(block, i)` of each `_pos = [block, i]`, right after `_pos`.
+fn stamped(rows: RecordBatch) -> Result<RecordBatch> {
+    let Some(pos) = rows.column_by_name("_pos") else { return Ok(rows) };
+    let stamp = |p: &Pos| fg_logic::keys::row_stamp(p.0[0], p.0.get(1).map_or(0, |i| *i as u64)).0;
+    let h = FixedSizeBinaryArray::try_from_iter(Pos::from_arrow(pos.as_list::<i32>())?.iter().map(stamp))?;
+    let (schema, mut fields, mut columns) = (rows.schema(), vec![], vec![]);
+    for (f, c) in schema.fields().iter().zip(rows.columns()).filter(|(f, _)| f.name() != "__fg_h") {
+        fields.push(f.as_ref().clone());
+        columns.push(c.clone());
+        if f.name() == "_pos" {
+            fields.push(Field::new("__fg_h", h.data_type().clone(), false));
+            columns.push(Arc::new(h.clone()) as ArrayRef);
+        }
+    }
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
+}
+
 /// Every visible row of `t` with `_rowaddr`, in `_pos` order (no rows and no columns before the
 /// table's first version), or with `ids`, only the rows of those `_id`s, found through the `_id`
 /// key map.
@@ -198,7 +215,7 @@ fn stored(rows: &RecordBatch) -> Result<RecordBatch> {
 /// Deletes the rows `old` (with `_rowaddr`) and inserts `new` (with `_pos`) in one version,
 /// carrying the cells of rows whose `_id` is in both.
 async fn write(cx: &Ctx<'_>, t: TableId, old: &RecordBatch, new: RecordBatch) -> Result<()> {
-    let delete = addrs(old);
+    let (delete, new) = (addrs(old), stamped(new)?);
     let head = cx.catalog.head(t).await?;
     if new.num_rows() == 0 || head.is_none() {
         let mut files = vec![];

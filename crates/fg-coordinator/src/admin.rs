@@ -4,6 +4,9 @@
 //!   its CA, mode 0600, made on first start and read on every later one (a restored coordinator
 //!   too). Snapshots never hold it: losing the file loses every sealed secret and store key.
 //! - `secret set` and `store set --secret-key-stdin` seal their one-row body (column `value`).
+//! - `run(..., blobs=)` sends its files (the bundle) as request rows `hash`, `bytes`: each blob not
+//!   stored yet becomes a pack of its own with a `packs` row (no table), so GC keeps it and a lease's
+//!   `Env.bundle_at` points at it.
 //! - A token's hosts and policy belong to node tokens, an owner token has no organization, and a
 //!   policy must parse: `fg_store::auth` reads an unparseable one as no policy.
 //! - `gc` keeps the latest versions, pinned jobs' versions, what leases read, and (with no target)
@@ -28,6 +31,9 @@ use fg_model::{Error, Result};
 use fg_store::auth;
 use fg_store::seal::{seal, unseal};
 use std::time::Duration;
+
+/// Client blob locations kept in memory; a rerun's bundle is found without a store read.
+const BLOBS: usize = 1024;
 
 /// The sealing key in `dir` (`seal.key`), made with mode 0600 when the file does not exist yet.
 pub fn sealing_key(dir: &std::path::Path) -> Result<[u8; 32]> {
@@ -108,6 +114,74 @@ fn token_rules(kind: TokenKind, org: Option<&str>, hosts: &[String], policy: Opt
 }
 
 impl Shared {
+    /// Stores the blobs of a run's request rows (`hash` text, `bytes` binary) that no pack holds.
+    pub(crate) async fn put_blobs(&self, rows: &[RecordBatch]) -> Result<()> {
+        use fg_deps_dylib::fg_deps::bytes::Bytes;
+        use fg_store::blobs::{self, PackWriter};
+        for b in rows.iter().filter(|b| b.num_rows() > 0) {
+            let hashes = b.column_by_name("hash").and_then(|c| c.as_string_opt::<i32>());
+            let bytes = b.column_by_name("bytes").and_then(|c| c.as_binary_opt::<i64>());
+            let (Some(hashes), Some(bytes)) = (hashes, bytes) else {
+                return Err(Error::Invalid(
+                    "run blobs are rows of `hash` utf8 and `bytes` large_binary".into(),
+                ));
+            };
+            for (hash, data) in hashes.iter().zip(bytes.iter()) {
+                let (Some(hash), Some(data)) = (hash, data) else { continue };
+                if blobs::hash(data) != hash {
+                    return Err(Error::Invalid(format!("blob {hash} does not hash to its name")));
+                }
+                if self.blob_at(hash).await?.is_some() {
+                    continue;
+                }
+                let id = fg_model::ids::FileId(self.blocks.files(1).await?.start);
+                let mut pack = PackWriter::new(id);
+                pack.push(blobs::key(hash)?, Bytes::copy_from_slice(data));
+                let p = pack.finish(&self.store).await?;
+                let (size, tail_start, tail_end) = (p.size, p.tail.start, p.tail.end);
+                let row =
+                    fg_model::fleet::Pack { id, table_id: None, size, tail_start, tail_end, version: 0 };
+                self.catalog.put(&[row]).await?;
+                let span = fg_model::formats::Span { pack: id, off: 0, len: data.len() as u64 };
+                self.remember_blob(hash, fg_model::formats::blob_at(span));
+            }
+        }
+        Ok(())
+    }
+
+    /// Where blob `hash` sits among the client packs (no table), newest first.
+    pub(crate) async fn blob_at(&self, hash: &str) -> Result<Option<[u8; 16]>> {
+        use fg_store::blobs;
+        if let Some(at) = self.blobs.lock().unwrap().get(hash) {
+            return Ok(Some(*at));
+        }
+        let q = Query {
+            filter: Some("table_id IS NULL".into()),
+            order: Some("id DESC".into()),
+            ..Query::default()
+        };
+        let packs = self.catalog.rows::<fg_model::fleet::Pack>(q).await?;
+        let run = |p: &fg_model::fleet::Pack| {
+            blobs::run(&fg_model::part::PackFile { id: p.id, size: p.size, tail: p.tail_start..p.tail_end })
+        };
+        let runs: Vec<_> = packs.iter().map(run).collect();
+        if runs.is_empty() {
+            return Ok(None);
+        }
+        let span = blobs::locate(&self.store, &runs, &[blobs::key(hash)?]).await?.pop().flatten();
+        let at = span.map(fg_model::formats::blob_at);
+        at.inspect(|at| self.remember_blob(hash, *at));
+        Ok(at)
+    }
+
+    fn remember_blob(&self, hash: &str, at: [u8; 16]) {
+        let mut known = self.blobs.lock().unwrap();
+        if known.len() >= BLOBS {
+            known.clear();
+        }
+        known.insert(hash.to_owned(), at);
+    }
+
     fn key(&self) -> Result<&[u8; 32]> {
         self.key
             .get()

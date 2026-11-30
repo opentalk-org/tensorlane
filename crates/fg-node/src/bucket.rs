@@ -7,7 +7,6 @@
 //!
 //! Also the drivers' side of the node: the worker calls they make (`Host`, `Reply`) and how
 //! N-cell's engine feeds them (`Driver`, `engine::Sink`).
-#![allow(dead_code)] // Wired by N-cell's `engine::build` (request R3).
 
 use crate::chain::{Start, column};
 use crate::engine::{self, Driver, InputSpec};
@@ -169,6 +168,12 @@ impl Sink for engine::Sink {
             Out::Error(b) => self.error(b),
         }
     }
+    fn commit(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            // Waiting until it is committed needs `engine::Sink::settled` (request R18).
+            self.publish(fg_model::part::Round::Now).await
+        })
+    }
 }
 
 /// The engine inputs of a call: its stream tables, in `_pos` order.
@@ -223,6 +228,10 @@ pub(crate) trait Sink: Send {
     /// Packs `bytes` as a blob that publishes before its PUT lands (O-R9); returns its hash.
     fn blob(&mut self, bytes: Vec<u8>) -> BoxFuture<'_, Result<String>>;
     fn put(&mut self, out: Out);
+    /// Publishes what the sink holds as a part and waits until it is committed.
+    fn commit(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
 }
 
 /// What a driver sinks besides rows and blobs.

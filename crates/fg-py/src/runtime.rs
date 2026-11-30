@@ -2,12 +2,13 @@
 //! cluster). Each method is one `Rpc`; option dicts arrive in the JSON shapes of `fg_model::rpc`.
 
 use crate::block;
-use crate::errors::{FieldgraphError, Raise};
+use crate::errors::{FieldgraphError, Raise, job_meta, run_options, table_options, worker};
 use arrow_array::RecordBatch;
 use arrow_pyarrow::{FromPyArrow, PyArrowType, ToPyArrow};
 use fg_embed::{Answer, Client as Rpcs, Config, Embed, unexpected};
-use fg_model::ids::{JobId, Key};
-use fg_model::rpc::{JobMeta, Listing, RunOptions, Slice, Submit, TableOptions, WorkerDef};
+use fg_model::ids::JobId;
+use fg_model::record::JobState;
+use fg_model::rpc::Submit;
 use fg_model::wire::{Reply, Rpc};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
@@ -123,7 +124,7 @@ impl Runtime {
         self.done(py, Rpc::Drop { name }, vec![])
     }
 
-    /// `blobs` (`{hash: path}`): local files that `Path` constants in `ir` name (MVP 2 uploads).
+    /// `blobs` (`{hash: path}`): the job's bundle and the files its `Path` constants name, uploaded with it.
     #[pyo3(signature = (ir, workers, options, meta, blobs=None))]
     fn run(
         &self,
@@ -134,10 +135,10 @@ impl Runtime {
         meta: &Bound<PyDict>,
         blobs: Option<&Bound<PyDict>>,
     ) -> PyResult<String> {
-        let _ = blobs;
         let workers = workers.iter().map(|w| worker(w.cast()?)).collect::<PyResult<_>>()?;
         let submit = Submit { ir, options: run_options(options)?, workers, meta: job_meta(meta)? };
-        match self.call(py, Rpc::Run(Box::new(submit)))? {
+        let rows = crate::blob_rows(blobs)?;
+        match block(py, self.client().rpc(Rpc::Run(Box::new(submit)), rows)).py()?.0 {
             Reply::Job(job) => Ok(job.to_string()),
             other => Err(unexpected(&other)).py(),
         }
@@ -161,6 +162,13 @@ impl Runtime {
     fn wait(&self, py: Python<'_>, id: &str, timeout: Option<f64>) -> PyResult<String> {
         let timeout_ms = timeout.map(|t| (t.max(0.0) * 1000.0) as u64);
         match self.call(py, Rpc::Wait { job: job(id)?, timeout_ms })? {
+            Reply::State(JobState::Failed) => {
+                if let Reply::Status { error: Some(e), .. } = self.call(py, Rpc::Status { job: job(id)? })? {
+                    let stderr = py.import("sys")?.getattr("stderr")?;
+                    stderr.call_method1("write", (format!("job {id} failed: {e}\n"),))?;
+                }
+                Ok("failed".into())
+            }
             Reply::State(state) => Ok(format!("{state:?}").to_lowercase()),
             other => Err(unexpected(&other)).py(),
         }
@@ -215,11 +223,9 @@ impl Runtime {
         let rows = self.rows(py, Rpc::Get { table, column })?;
         let chunks =
             rows.iter().map(|b| b.column(0).to_data().to_pyarrow(py)).collect::<PyResult<Vec<_>>>()?;
-        let pa = py.import("pyarrow")?;
-        let kind = match rows.first() {
-            Some(b) => b.schema().field(0).data_type().clone().to_pyarrow(py)?,
-            None => pa.call_method0("null")?,
-        };
+        let (pa, first) =
+            (py.import("pyarrow")?, rows.first().map(|b| b.schema().field(0).data_type().clone()));
+        let kind = first.map_or_else(|| pa.call_method0("null"), |t| t.to_pyarrow(py))?;
         pa.call_method1("chunked_array", (chunks, kind))
     }
 
@@ -328,8 +334,9 @@ impl Lines {
     }
 }
 
+/// A job id; text that is not one names no job (`KeyError`).
 fn job(id: &str) -> PyResult<JobId> {
-    id.parse::<JobId>().py()
+    id.parse::<JobId>().map_err(|_| pyo3::exceptions::PyKeyError::new_err(format!("job {id:?}")))
 }
 
 /// Canonical JSON of a JSON-able value (`separators=(",", ":")`, `ensure_ascii=False`).
@@ -338,59 +345,4 @@ fn json(value: &Bound<PyAny>) -> PyResult<String> {
     kwargs.set_item("separators", (",", ":"))?;
     kwargs.set_item("ensure_ascii", false)?;
     value.py().import("json")?.call_method("dumps", (value,), Some(&kwargs))?.extract()
-}
-
-/// A dict item; a missing key reads as `None`.
-fn item<'py, T: FromPyObjectOwned<'py>>(d: &Bound<'py, PyDict>, key: &str) -> PyResult<T> {
-    let value = d.get_item(key)?.unwrap_or_else(|| d.py().None().into_bound(d.py()));
-    value.extract().map_err(Into::into)
-}
-
-fn table_options(d: &Bound<PyDict>) -> PyResult<TableOptions> {
-    let store = d.get_item("store")?.and_then(|s| s.extract::<String>().ok());
-    let index = item::<Option<Vec<String>>>(d, "index")?.unwrap_or_default();
-    Ok(TableOptions { store, index, doc: item(d, "doc")?, disk_cache: item(d, "disk_cache")? })
-}
-
-fn run_options(d: &Bound<PyDict>) -> PyResult<RunOptions> {
-    let list = |k| item::<Option<Vec<String>>>(d, k).map(Option::unwrap_or_default);
-    let slices = item::<Option<Vec<Bound<PyDict>>>>(d, "slices")?.unwrap_or_default();
-    let slice = |s: Bound<PyDict>| {
-        Ok(Slice { op: item(&s, "op")?, sql: item(&s, "sql")?, params: item(&s, "params")? })
-    };
-    Ok(RunOptions {
-        follow: item::<Option<bool>>(d, "follow")?.unwrap_or_default(),
-        refresh: list("refresh")?,
-        slices: slices.into_iter().map(slice).collect::<PyResult<_>>()?,
-        keep: list("keep")?,
-        limit: item(d, "limit")?,
-        name: item(d, "name")?,
-    })
-}
-
-fn worker(d: &Bound<PyDict>) -> PyResult<WorkerDef> {
-    let ops = item::<Vec<Bound<PyDict>>>(d, "ops")?;
-    let listing = |o: Bound<PyDict>| Ok(Listing { op: item(&o, "op")?, graph: item(&o, "graph")? });
-    Ok(WorkerDef {
-        name: item(d, "name")?,
-        ops: ops.into_iter().map(listing).collect::<PyResult<_>>()?,
-        env: item(d, "env")?,
-        cpu: item(d, "cpu")?,
-        gpu: item(d, "gpu")?,
-        memory: item(d, "memory")?,
-        count: item(d, "count")?,
-        hosts: item(d, "hosts")?,
-    })
-}
-
-fn job_meta(d: &Bound<PyDict>) -> PyResult<JobMeta> {
-    let lock = item::<Option<String>>(d, "lock")?.map(|k| k.parse::<Key>()).transpose().py()?;
-    Ok(JobMeta {
-        bundle: item(d, "bundle")?,
-        lock,
-        git_commit: item(d, "git_commit")?,
-        git_dirty_hash: item(d, "git_dirty_hash")?,
-        client_host: item(d, "client_host")?,
-        targets: item::<Option<Vec<String>>>(d, "targets")?.unwrap_or_default(),
-    })
 }

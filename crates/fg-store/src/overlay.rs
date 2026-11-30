@@ -10,8 +10,8 @@ use crate::catalog::Catalog;
 use crate::cellrun_io;
 use crate::index;
 use crate::objstore::Store;
-use crate::tables::lance_version;
-use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, UInt64Array, new_null_array};
+use crate::tables::{Jobs, lance_version};
+use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, StringArray, UInt64Array, new_null_array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::arrow::compute::{cast, interleave};
@@ -60,10 +60,11 @@ pub(crate) struct OverlayTable {
     /// `None` before the first commit.
     ds: Option<Arc<Dataset>>,
     schema: SchemaRef,
-    /// The data columns come first; then one column per recipe.
+    /// The data columns come first; then one column per recipe, then `_job`.
     data: usize,
     recipes: Vec<Recipe>,
     files: Arc<Vec<File>>,
+    jobs: Jobs,
 }
 
 impl OverlayTable {
@@ -81,13 +82,13 @@ impl OverlayTable {
         let Some(v) = version else {
             return OverlayTable::new(store, t, None, vec![], catalog.recipes(t).await?).await;
         };
-        let (lance, files, recipes) =
+        let ((lance, jobs), files, recipes) =
             futures::try_join!(lance_version(catalog, t, v), catalog.files(t, v), catalog.recipes(t))?;
-        OverlayTable::new(store, t, Some(lance), files, recipes).await
+        Ok(OverlayTable { jobs, ..OverlayTable::new(store, t, Some(lance), files, recipes).await? })
     }
 
     /// Table `t` at Lance version `lance` (`None` before its first commit) with its committed
-    /// `files` and current `recipes`: no catalog.
+    /// `files` and current `recipes`: no catalog, so `_job` reads null.
     pub(crate) async fn new(
         store: &Store,
         t: TableId,
@@ -117,9 +118,10 @@ impl OverlayTable {
             fields.push(Field::new(&column, ty, true));
             recipes.push(Recipe { column, keys });
         }
+        fields.push(Field::new(JOB, DataType::Utf8, true));
         let schema = Arc::new(Schema::new(fields));
         let (store, files) = (store.clone(), Arc::new(files));
-        Ok(OverlayTable { store, t, ds, schema, data, recipes, files })
+        Ok(OverlayTable { store, t, ds, schema, data, recipes, files, jobs: Jobs::new() })
     }
 
     /// The same table with each row's address as its last column, `_rowaddr`.
@@ -147,7 +149,9 @@ impl OverlayTable {
         let (store, files, data, recipes) =
             (self.store.clone(), self.files.clone(), self.data, self.recipes.clone());
         let schema = Arc::new(Schema::new(fields));
-        Ok(Part { store, ds, fragment: f, files, data, recipes, projection, schema, addr, rows })
+        let file = self.files.iter().find(|x| x.id.0 == f.id && x.fragment == x.id);
+        let job = file.and_then(|x| self.jobs.get(&x.version)).map(|j| j.to_string());
+        Ok(Part { store, ds, fragment: f, files, data, recipes, job, projection, schema, addr, rows })
     }
 
     /// The rows `rows` (all when `None`) of fragment `id`: the columns `columns` (`Data`: the
@@ -188,6 +192,8 @@ pub(crate) fn df_error(e: DataFusionError) -> Error {
 }
 
 const ADDR: &str = "_rowaddr";
+/// Each fragment's rows take the job of the version that committed it, never stored per row.
+const JOB: &str = "_job";
 
 #[async_trait]
 impl TableProvider for OverlayTable {
@@ -218,7 +224,7 @@ impl TableProvider for OverlayTable {
         let projection = projection.unwrap_or(&all).clone();
         let schema = Arc::new(self.schema.project(&projection)?);
         // `_rowaddr` (`with_addr`) comes from the scan, last.
-        let at = self.data + self.recipes.len();
+        let at = self.data + self.recipes.len() + 1;
         let columns: Vec<usize> = projection.iter().copied().filter(|i| *i != at).collect();
         let addr = columns.len() < projection.len();
         if addr && projection.last() != Some(&at) {
@@ -260,6 +266,7 @@ struct Part {
     files: Arc<Vec<File>>,
     data: usize,
     recipes: Vec<Recipe>,
+    job: Option<String>,
     projection: Vec<usize>,
     schema: SchemaRef,
     /// `_rowaddr` comes last.
@@ -310,12 +317,15 @@ impl Part {
 
     /// Reads every computed column's runs and the data in parallel.
     async fn stream(&self) -> Result<Batches> {
-        let computed: Vec<usize> = self.projection.iter().copied().filter(|i| *i >= self.data).collect();
+        let job_at = self.data + self.recipes.len();
+        let computed = self.projection.iter().copied().filter(|i| (self.data..job_at).contains(i));
+        let computed: Vec<usize> = computed.collect();
         let cells = computed.iter().map(|&i| async move {
             Ok::<_, Error>((i, Arc::new(self.cells(&self.recipes[i - self.data]).await?)))
         });
         let (cells, rows) = futures::try_join!(try_join_all(cells), self.data())?;
         let (schema, projection, with_addr) = (self.schema.clone(), self.projection.clone(), self.addr);
+        let job = self.job.clone();
         Ok(rows
             .map(move |b| {
                 let b = b?;
@@ -324,6 +334,10 @@ impl Part {
                 let mut columns: Vec<ArrayRef> = vec![];
                 let mut next_data = 0;
                 for i in &projection {
+                    if *i == job_at {
+                        columns.push(Arc::new(StringArray::from(vec![job.as_deref(); b.num_rows()])));
+                        continue;
+                    }
                     match cells.iter().find(|c| c.0 == *i) {
                         Some((_, c)) => {
                             columns.push(column(c, addr, schema.field(columns.len()).data_type())?)

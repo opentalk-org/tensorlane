@@ -342,8 +342,14 @@ impl Shared {
             }
             let (generation, mut ids) = (self.blocks.generation().await?, IdGrant::default());
             let first = self.blocks.ids(&mut ids).await?;
-            let env = facts::env(&plan.graph, &names, submit);
-            let inputs = facts::live_inputs(&plan.graph, &names, &outputs, t);
+            let mut env = facts::env(&plan.graph, &names, submit);
+            if let Some(hash) = &env.bundle {
+                let at = self.blob_at(hash).await?;
+                env.bundle_at = Some(
+                    at.ok_or_else(|| Error::Invalid(format!("bundle {hash} was not sent with the run")))?,
+                );
+            }
+            let inputs = facts::live_inputs(plan, &names, &outputs, t);
             let slice =
                 facts::slices(&self.store, &self.catalog, &submit.options.slices, &plan.graph, &names)
                     .await?;
@@ -356,7 +362,7 @@ impl Shared {
             let columns = columns.unwrap_or_default();
             lease.state = facts::lease_state(&self.catalog, t, &heads, &columns, &op_keys).await?;
             (lease.ttl_ms, lease.env, lease.inputs) = (self.config.lease_ttl.as_millis() as u64, env, inputs);
-            lease.options.slice = slice;
+            lease.options = facts::lease_options(&self.catalog, t, &submit.options, slice).await?;
             lease.region.fragments = fragments.filter(|_| n == 1 && !submit.options.follow);
             grants.push(self.ranks(lease, ids, n).await?);
         }

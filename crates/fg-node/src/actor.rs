@@ -8,13 +8,12 @@
 //! every call in flight fails at once; the actor restarts by itself from the last checkpoint
 //! (`Class(**init, resume=…)`, or fresh without `resume=`) under a new generation, `seq`
 //! continues, and no later call carries the crash.
-#![allow(dead_code)] // Wired by N-host's `actor/` route (request R3).
 
 use crate::chain::{Chain, Start};
 use crate::range::{Host, Out, Reply, Sink};
 use arrow_array::{ArrayRef, BinaryArray, Int64Array, RecordBatch, StringArray};
 use fg_logic::ir::OpSpec;
-use fg_model::ids::{Key, Pos};
+use fg_model::ids::Pos;
 use fg_model::record::ChainKind;
 use fg_model::wire::{ActorCall, Init, Msg, Return};
 use fg_model::{Error, Result};
@@ -25,6 +24,7 @@ use tokio::sync::oneshot;
 /// Unanswered calls per actor.
 pub(crate) const CALLS: usize = 64;
 /// Retained argument bytes per actor.
+#[cfg_attr(not(test), expect(dead_code, reason = "admission waits on the route queue (N-host R12)"))]
 pub(crate) const BYTES: usize = 64 << 20;
 
 type Answer = oneshot::Sender<Result<RecordBatch>>;
@@ -60,11 +60,13 @@ impl Session {
     }
 
     /// The next call's log seq.
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by tests only"))]
     pub fn seq(&self) -> u64 {
         self.seq
     }
 
     /// Whether a call with `bytes` of arguments may be sent now.
+    #[cfg_attr(not(test), expect(dead_code, reason = "admission waits on the route queue (N-host R12)"))]
     pub fn admit(&self, bytes: usize) -> bool {
         self.pending.len() < CALLS && (self.pending.is_empty() || self.bytes + bytes <= BYTES)
     }
@@ -103,11 +105,13 @@ impl Session {
     }
 
     /// An idle stop is allowed: nothing pending and nothing answered since the last checkpoint.
+    #[cfg_attr(not(test), expect(dead_code, reason = "idle stops wait on the lease idle timer (N-host R12)"))]
     pub fn idle_stop(&self) -> bool {
         self.pending.is_empty() && self.since.is_empty()
     }
 
     /// An explicit stop: with `resume=`, calls answered after the last checkpoint are named.
+    #[cfg_attr(not(test), expect(dead_code, reason = "Actor.stop waits on its route (N-host R12)"))]
     pub fn stop(&self) -> std::result::Result<(), Vec<(u64, String)>> {
         match self.resume && !self.since.is_empty() {
             true => Err(self.since.clone()),
@@ -145,63 +149,67 @@ impl Actor {
     }
 
     /// Runs the oldest pending call, up to `retries` attempts while it raises, then logs it at
-    /// `[block, seq]` and answers it. A reply ends at `Stats`, after its `Checkpoint` if any, so a
-    /// checkpoint reply is in the log before its future resolves. A dead process fails every
+    /// `[block, seq]` and answers it. A reply ends at `Stats`, after its `Checkpoint` if any; the
+    /// checkpoint's link closes after the log row, so it holds the call. Returns whether it did. A dead process fails every
     /// pending call, and the next call opens a new generation from the last checkpoint.
-    pub async fn next(&mut self, args: RecordBatch, sink: &mut dyn Sink) -> Result<()> {
+    pub async fn next(&mut self, args: RecordBatch, sink: &mut dyn Sink) -> Result<bool> {
         let Some((seq, method)) = self.session.pending.front().map(|p| (p.0, p.1.clone())) else {
-            return Ok(());
+            return Ok(false);
         };
         let mut attempt = 1;
-        let reply = loop {
-            match self.attempt(seq, &method, &args, sink).await {
-                Ok(Err(_)) if attempt < self.op.exec.retries => attempt += 1,
+        let (reply, state) = loop {
+            match self.attempt(seq, &method, &args).await {
+                Ok((Err(_), _)) if attempt < self.op.exec.retries => attempt += 1,
                 Ok(reply) => break reply,
                 Err(_) => {
                     self.stream = None;
                     self.chain.state = self.session.crashed().resume;
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         };
         let error = reply.as_ref().err().map(|e| e.to_string());
         self.log(seq, &method, &args, reply.as_ref().ok(), error, sink).await?;
         self.session.answered(reply);
-        Ok(())
+        if let Some(state) = &state {
+            self.checkpoint(state, sink).await?;
+        }
+        Ok(state.is_some())
     }
 
-    /// One attempt of a call: its reply or raised error; `Err` when the stream broke.
+    /// One attempt of a call: its reply or raised error, and the state it checkpointed; `Err`
+    /// when the stream broke.
     async fn attempt(
         &mut self,
         seq: u64,
         method: &str,
         args: &RecordBatch,
-        sink: &mut dyn Sink,
-    ) -> Result<Result<RecordBatch>> {
+    ) -> Result<(Result<RecordBatch>, Option<RecordBatch>)> {
         if self.stream.is_none() {
             self.stream = Some(self.open().await?.into());
         }
         let stream = self.stream.clone().expect("an open actor stream");
         let body = args.clone();
         stream.send(Msg::ActorCall(ActorCall { seq, method: method.to_owned(), body })).await?;
-        let mut reply = None;
+        let (mut reply, mut state) = (None, None);
         loop {
             match stream.recv().await? {
                 Some(Msg::Return(r)) => reply = Some(r.body),
                 Some(Msg::Stats(_)) => {
-                    return reply.map(Ok).ok_or_else(|| Error::Invalid("Stats before Return".into()));
+                    let reply = reply.ok_or_else(|| Error::Invalid("Stats before Return".into()))?;
+                    return Ok((Ok(reply), state));
                 }
                 Some(Msg::Error { type_name, message, traceback }) => {
-                    return Ok(Err(Error::Failed(format!("{type_name}\n{message}\n{traceback}"))));
+                    return Ok((Err(Error::Failed(format!("{type_name}\n{message}\n{traceback}"))), None));
                 }
-                Some(Msg::Checkpoint(c)) => self.checkpoint(&c.body, sink).await?,
+                Some(Msg::Checkpoint(c)) => state = Some(c.body),
                 Some(_) => {}
                 None => return Err(Error::Transient("the actor stream ended".into())),
             }
         }
     }
 
-    /// The last answered call checkpointed: a link of the session's chain.
+    /// The last answered call checkpointed: a link of the session's chain, holding its log row.
     async fn checkpoint(&mut self, body: &RecordBatch, sink: &mut dyn Sink) -> Result<()> {
         let hash = sink.blob(crate::range::state(body)?).await?;
         self.session.checkpointed(hash.clone());
@@ -247,11 +255,14 @@ impl Actor {
 
     /// Serves the actor route's calls (N-host `host.actors.open`) in order until its queue
     /// closes (the lease ended or was fenced), then cancels. A raised call answers with its type,
-    /// message and traceback; a crash or cancel with `FieldgraphError`.
+    /// message and traceback; a crash or cancel with `FieldgraphError`. A call that checkpointed
+    /// commits its part (log row and link) before it is answered, so the actor commits as it goes.
     pub async fn serve(&mut self, mut asks: Asks, sink: &mut dyn Sink) -> Result<()> {
         while let Some((call, tx)) = asks.recv().await {
             let reply = self.session.send(&call.method, call.body.get_array_memory_size());
-            self.next(call.body, sink).await?;
+            if self.next(call.body, sink).await? {
+                sink.commit().await?;
+            }
             let msg = match reply.await.unwrap_or_else(|_| Err(Error::Failed("the call was dropped".into())))
             {
                 Ok(body) => Msg::Return(Return { row: 0, read: vec![], body }),
@@ -278,9 +289,6 @@ impl Actor {
         self.session.cancel();
     }
 
-    pub fn instance(&self) -> Key {
-        self.chain.call_key
-    }
 }
 
 #[cfg(test)]

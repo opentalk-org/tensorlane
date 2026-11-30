@@ -12,7 +12,7 @@ use crate::overlay::{self, Columns, OverlayTable, df_error};
 use arrow_array::{Array, ArrayRef, BooleanArray, ListArray, RecordBatch, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use fg_model::formats::{self, Row};
-use fg_model::ids::{Domain, FileId, Key, Pos, RowAddr, TableId, pos_type};
+use fg_model::ids::{Domain, FileId, JobId, Key, Pos, RowAddr, TableId, pos_type};
 use fg_model::part::{MapKind, TailRun};
 use fg_model::record::{File, Recipe};
 use fg_model::{Error, Result};
@@ -232,15 +232,22 @@ pub async fn by_id(
 }
 
 /// The Lance version under catalog version `v` of `t` (O-D1: a round of cell runs only moves the
-/// catalog version); versions before O-D1 record none and are their own.
-pub(crate) async fn lance_version(catalog: &Catalog, t: TableId, v: u64) -> Result<u64> {
-    let sql = "SELECT lance FROM versions WHERE table_id = $1 AND version = $2";
-    let lance = crate::catalog::on!(catalog, p => {
-        sqlx::query_as::<_, (i64,)>(sql).bind(t).bind(v as i64).fetch_optional(p).await
+/// catalog version; versions before O-D1 record none and are their own), and the job of each
+/// version that committed a fragment live at `v` (`_job`).
+pub(crate) async fn lance_version(catalog: &Catalog, t: TableId, v: u64) -> Result<(u64, Jobs)> {
+    let sql = "SELECT version, lance, job FROM versions WHERE table_id = $1 AND (version = $2
+        OR job IS NOT NULL AND version IN (SELECT version FROM files WHERE table_id = $1 AND id = fragment
+        AND version <= $2 AND (retired IS NULL OR retired > $2)))";
+    let rows = crate::catalog::on!(catalog, p => {
+        sqlx::query_as::<_, (i64, i64, Option<JobId>)>(sql).bind(t).bind(v as i64).fetch_all(p).await
     });
-    let lance = lance.ctx("catalog")?;
-    Ok(lance.map(|l| l.0 as u64).filter(|l| *l > 0).unwrap_or(v))
+    let rows = rows.ctx("catalog")?;
+    let lance = rows.iter().find(|r| r.0 as u64 == v).map(|r| r.1 as u64).filter(|l| *l > 0);
+    Ok((lance.unwrap_or(v), rows.into_iter().filter_map(|(v, _, job)| Some((v as u64, job?))).collect()))
 }
+
+/// The job that committed each version, for the versions that have one.
+pub(crate) type Jobs = std::collections::BTreeMap<u64, JobId>;
 
 /// The visible rows of `t` at its head with their addresses (`_rowaddr`), data columns only, in
 /// fragment order; for literal sync, which compares the whole table.
@@ -250,7 +257,7 @@ pub async fn addressed(
     t: TableId,
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
     let Some(v) = catalog.head(t).await? else { return Ok(futures::stream::empty().boxed()) };
-    let ds = store.dataset(t, lance_version(catalog, t, v).await?).await?;
+    let ds = store.dataset(t, lance_version(catalog, t, v).await?.0).await?;
     let rows = ds.scan().with_row_address().try_into_stream().await.ctx("scan")?;
     Ok(rows.map_err(|e| Error::Failed(format!("scan: {e}"))).boxed())
 }

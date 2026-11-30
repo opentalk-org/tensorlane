@@ -25,13 +25,17 @@ async fn rewrite_versions_and_params() {
     let s = fg_testkit::TempStore::default();
     let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
     let catalog = Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
-    for q in ["CREATE TABLE z (a INT)", "INSERT INTO t VALUES (1)", "SET x = 1"] {
-        let err = query(&store, &catalog, q).await.unwrap_err();
-        assert!(matches!(err, Error::Invalid(_)), "non-queries are rejected: {q}: {err}");
+    for q in ["CREATE TABLE z AS SELECT 1", "INSERT INTO t VALUES (1, 2)", "DELETE FROM t", "SET x = 1"] {
+        let err = query(&store, &catalog, q).await.unwrap_err().to_string();
+        assert!(err.contains("SQL is read-only"), "non-queries are rejected: {q}: {err}");
     }
     catalog.create_table("t").await.unwrap();
+    let err = query(&store, &catalog, "EXPLAIN DELETE FROM t").await.unwrap_err().to_string();
+    assert!(err.contains("SQL is read-only"), "{err}");
     let cases = [
         ("SELECT * FROM t", "_id"),
+        ("SELECT _job, * FROM t", "_job,_id"),
+        ("EXPLAIN SELECT * FROM t", "plan_type,plan"),
         ("SELECT *, _pos FROM t AS a ORDER BY _pos", "_id,_pos"),
         ("SELECT a.* FROM t a JOIN fg.tables USING (_id)", "_id"),
         ("WITH t AS (SELECT _pos FROM t) SELECT * FROM t", "_pos"),

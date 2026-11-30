@@ -233,18 +233,36 @@ pub fn describe(id: JobId, submit: &Submit, plan: &Plan, names: &[&Name]) -> Job
     }
 }
 
-/// The tables a lease running `names` streams that another lease of its job writes: read live,
-/// in order, from writers the grant names (O-D5).
+/// The tables a lease running `names` streams or views that another lease of its job writes: read
+/// live, in order, from writers the grant names (O-D5).
 pub fn live_inputs(
-    graph: &GraphSpec,
+    plan: &Plan,
     names: &[Name],
     outputs: &BTreeMap<String, TableId>,
     own: TableId,
 ) -> Vec<LiveInput> {
-    let streamed: BTreeSet<&str> =
-        names.iter().filter_map(|n| graph.nodes.get(n)).flat_map(|n| n.streams()).collect();
+    let streams = names.iter().filter_map(|n| plan.graph.nodes.get(n)).flat_map(|n| n.streams());
+    // A view reads the tables its SQL names: an output of this job is followed from its writer.
+    let views = names.iter().filter_map(|n| match n {
+        Name::View(v) => plan.views.get(v),
+        _ => None,
+    });
+    let streamed: BTreeSet<&str> = streams.chain(views.flatten().map(String::as_str)).collect();
     let live = streamed.into_iter().filter_map(|t| outputs.get(t)).filter(|t| **t != own);
     live.map(|&table| LiveInput { table, ordered: true, producers: vec![] }).collect()
+}
+
+/// A lease's options: the run's `follow` and `limit`, its slices, and table `t`'s `index=` columns.
+pub async fn lease_options(
+    catalog: &Catalog,
+    t: TableId,
+    run: &fg_model::rpc::RunOptions,
+    slice: Vec<(Key, Vec<String>)>,
+) -> Result<fg_model::lease::LeaseOptions> {
+    let table = catalog.tables().await?.into_iter().find(|x| x.id == t);
+    let index = table.map(|x| serde_json::from_str(&x.index_cols).unwrap_or_default()).unwrap_or_default();
+    let (follow, limit) = (run.follow, run.limit);
+    Ok(fg_model::lease::LeaseOptions { follow, limit, slice, index, ..Default::default() })
 }
 
 /// The rows each `Slice` of an op the lease runs selects, as `LeaseOptions.slice`: the first

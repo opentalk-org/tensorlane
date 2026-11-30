@@ -60,17 +60,28 @@ pub(crate) async fn hello(node: &Link, name: &str, beat: bool) -> Arc<Stream> {
     s
 }
 
-/// A bundle's BLAKE3-256 hash: 64 hex.
-pub(crate) const BUNDLE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+/// A bundle's bytes and its BLAKE3-256 hash (64 hex).
+pub(crate) const BUNDLE: &[u8] = b"a bundle";
+pub(crate) fn bundle() -> String {
+    fg_store::blobs::hash(BUNDLE)
+}
+
+/// The request rows of `run(..., blobs=)`: `hash`, `bytes`.
+pub(crate) fn blob_rows(data: &[u8]) -> RecordBatch {
+    let hash: ArrayRef = Arc::new(StringArray::from(vec![fg_store::blobs::hash(data)]));
+    let bytes: ArrayRef = Arc::new(arrow_array::LargeBinaryArray::from(vec![data]));
+    RecordBatch::try_from_iter([("hash", hash), ("bytes", bytes)]).unwrap()
+}
 
 pub(crate) async fn run(c: &Coordinator) -> JobId {
     let mut g = GraphSpec::default();
     g.column("t", "y", &OpSpec::new("f", Key([7; 16]), "python", "m:f"), &["x"]);
-    let bundle = Some(BUNDLE.to_owned());
+    let bundle = Some(bundle());
     let meta = fg_model::rpc::JobMeta { git_commit: Some("abc".into()), bundle, ..Default::default() };
     let options = fg_model::rpc::RunOptions { name: Some("nightly".into()), ..Default::default() };
     let submit = Submit { ir: g.encode(), meta, options, ..Submit::default() };
-    let Reply::Job(job) = c.control(Rpc::Run(Box::new(submit)), vec![]).await.unwrap().reply else {
+    let Reply::Job(job) = c.control(Rpc::Run(Box::new(submit)), vec![blob_rows(BUNDLE)]).await.unwrap().reply
+    else {
         panic!()
     };
     job
@@ -95,6 +106,17 @@ async fn lease_generation_rules() {
             && l1.state.id_runs.len() == 1
             && l1.blocks.end == l1.blocks.start + 1
     );
+    // The bundle sent with the run is where the lease says, so the node reads it in one GET.
+    let at = fg_model::formats::blob_span(&l1.env.bundle_at.expect("bundle_at"));
+    let read = fg_store::blobs::read(&c.0.store, at, 0..at.len).await.unwrap();
+    assert_eq!(&read[..], BUNDLE);
+    let mut g = GraphSpec::default();
+    g.column("t", "z", &OpSpec::new("g", Key([8; 16]), "python", "m:g"), &["x"]);
+    let meta =
+        fg_model::rpc::JobMeta { bundle: Some(fg_store::blobs::hash(b"unsent")), ..Default::default() };
+    let unsent = Submit { ir: g.encode(), meta, ..Submit::default() };
+    let why = c.control(Rpc::Run(Box::new(unsent)), vec![]).await.unwrap_err().to_string();
+    assert!(why.contains("was not sent with the run"), "{why}");
     let progress = c.control(Rpc::Progress { job }, vec![]).await.unwrap().rows;
     assert_eq!(progress[0].num_rows(), 1, "one progress row per op of a running job");
     // The node is lost before it ends: its gen is fenced and relet under a new gen elsewhere.
@@ -192,4 +214,36 @@ async fn leases_hold_heads_of_every_table_their_ops_read() {
             assert!(heads.contains(&t), "lease of {:?} has no head of {t}: {heads:?}", l.table);
         }
     }
+}
+
+#[tokio::test]
+async fn a_view_follows_a_table_its_job_writes() {
+    let (c, _store) = coordinator().await;
+    let mut g = GraphSpec::default();
+    g.write("events", "t");
+    g.view("joined", "SELECT e._id, e.x FROM events e");
+    let submit = Submit { ir: g.encode(), ..Submit::default() };
+    let Reply::Job(job) = c.control(Rpc::Run(Box::new(submit)), vec![]).await.unwrap().reply else {
+        panic!()
+    };
+    let events = c.0.catalog.table_id("events").await.unwrap().unwrap();
+    let fleet = c.0.fleet.lock().unwrap();
+    let view = fleet.waiting.iter().flatten().find(|l| l.job == job && l.table != events).unwrap();
+    assert!(view.heads.iter().any(|h| h.0 == "events"), "a head of events");
+    assert!(view.inputs.iter().any(|i| i.table == events), "events is live, from its writer");
+}
+
+#[tokio::test]
+async fn a_follow_run_leases_with_follow_and_limit() {
+    let (c, _store) = coordinator().await;
+    let mut g = GraphSpec::default();
+    g.view("v", "SELECT _id, x * 10 AS y FROM t");
+    let options = fg_model::rpc::RunOptions { follow: true, limit: Some(5), ..Default::default() };
+    let submit = Submit { ir: g.encode(), options, ..Submit::default() };
+    let Reply::Job(job) = c.control(Rpc::Run(Box::new(submit)), vec![]).await.unwrap().reply else {
+        panic!()
+    };
+    let (stream, l) = lease(&node(&c).await).await;
+    assert!(l.options.follow && l.options.limit == Some(5), "{:?}", l.options);
+    drop((stream, job));
 }

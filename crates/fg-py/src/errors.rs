@@ -1,12 +1,14 @@
 //! Native errors as Python exceptions (docs/contract/errors.md): `Plan` → `PlanningError` (a
 //! `ValueError`), `Invalid` → `ValueError`, `NotFound` → `KeyError`, `Conflict`, `Gone` and
 //! `Denied` → `fieldgraph.project.RecipeConflict`, `VersionGone`, `PermissionDenied`; the rest →
-//! `FieldgraphError`.
+//! `FieldgraphError`. Also the Python dict arguments of `Runtime` as their Rust types.
 
 use fg_model::Error;
+use fg_model::ids::Key;
+use fg_model::rpc::{JobMeta, Listing, RunOptions, Slice, TableOptions, WorkerDef};
 use pyo3::exceptions::{PyException, PyKeyError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyType;
+use pyo3::types::{PyDict, PyType};
 
 pyo3::create_exception!(_native, PlanningError, PyValueError);
 pyo3::create_exception!(_native, FieldgraphError, PyException);
@@ -61,6 +63,61 @@ impl<T> Raise<T> for fg_model::Result<T> {
     fn py(self) -> PyResult<T> {
         self.map_err(py_err)
     }
+}
+
+/// A dict item; a missing key reads as `None`.
+fn item<'py, T: FromPyObjectOwned<'py>>(d: &Bound<'py, PyDict>, key: &str) -> PyResult<T> {
+    let value = d.get_item(key)?.unwrap_or_else(|| d.py().None().into_bound(d.py()));
+    value.extract().map_err(Into::into)
+}
+
+pub(crate) fn table_options(d: &Bound<PyDict>) -> PyResult<TableOptions> {
+    let store = d.get_item("store")?.and_then(|s| s.extract::<String>().ok());
+    let index = item::<Option<Vec<String>>>(d, "index")?.unwrap_or_default();
+    Ok(TableOptions { store, index, doc: item(d, "doc")?, disk_cache: item(d, "disk_cache")? })
+}
+
+pub(crate) fn run_options(d: &Bound<PyDict>) -> PyResult<RunOptions> {
+    let list = |k| item::<Option<Vec<String>>>(d, k).map(Option::unwrap_or_default);
+    let slices = item::<Option<Vec<Bound<PyDict>>>>(d, "slices")?.unwrap_or_default();
+    let slice = |s: Bound<PyDict>| {
+        Ok(Slice { op: item(&s, "op")?, sql: item(&s, "sql")?, params: item(&s, "params")? })
+    };
+    Ok(RunOptions {
+        follow: item::<Option<bool>>(d, "follow")?.unwrap_or_default(),
+        refresh: list("refresh")?,
+        slices: slices.into_iter().map(slice).collect::<PyResult<_>>()?,
+        keep: list("keep")?,
+        limit: item(d, "limit")?,
+        name: item(d, "name")?,
+    })
+}
+
+pub(crate) fn worker(d: &Bound<PyDict>) -> PyResult<WorkerDef> {
+    let ops = item::<Vec<Bound<PyDict>>>(d, "ops")?;
+    let listing = |o: Bound<PyDict>| Ok(Listing { op: item(&o, "op")?, graph: item(&o, "graph")? });
+    Ok(WorkerDef {
+        name: item(d, "name")?,
+        ops: ops.into_iter().map(listing).collect::<PyResult<_>>()?,
+        env: item(d, "env")?,
+        cpu: item(d, "cpu")?,
+        gpu: item(d, "gpu")?,
+        memory: item(d, "memory")?,
+        count: item(d, "count")?,
+        hosts: item(d, "hosts")?,
+    })
+}
+
+pub(crate) fn job_meta(d: &Bound<PyDict>) -> PyResult<JobMeta> {
+    let lock = item::<Option<String>>(d, "lock")?.map(|k| k.parse::<Key>()).transpose().py()?;
+    Ok(JobMeta {
+        bundle: item(d, "bundle")?,
+        lock,
+        git_commit: item(d, "git_commit")?,
+        git_dirty_hash: item(d, "git_dirty_hash")?,
+        client_host: item(d, "client_host")?,
+        targets: item::<Option<Vec<String>>>(d, "targets")?.unwrap_or_default(),
+    })
 }
 
 #[cfg(test)]

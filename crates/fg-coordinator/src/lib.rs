@@ -106,6 +106,8 @@ pub(crate) struct Shared {
     config: Config,
     /// The sealing key (`admin::sealing_key`), set once by the host.
     key: std::sync::OnceLock<[u8; 32]>,
+    /// Where client blobs (bundles) sit, by hash: at most `admin::BLOBS` entries.
+    blobs: Mutex<HashMap<String, [u8; 16]>>,
 }
 
 #[derive(Clone)]
@@ -143,6 +145,7 @@ impl Coordinator {
             round: AtomicU64::new(0),
             config,
             key: std::sync::OnceLock::new(),
+            blobs: Mutex::default(),
         });
         tokio::spawn(rounds(Arc::downgrade(&s), s.wake.clone()));
         tokio::spawn(watch(Arc::downgrade(&s)));

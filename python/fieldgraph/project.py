@@ -208,7 +208,7 @@ class Project:
         if ref._name is None or ref._table.name is None:
             raise ValueError("p.get reads a stored named column, not an unnamed expression")
         chunks = self._rt.get_column(ref._table.name, ref._name).chunks
-        return [v for c in chunks for v in self._decode(_column_batch(c))]
+        return [r["value"] for c in chunks for r in self._decode(_column_batch(c))]
 
     def actor(self, name: str, op: Op, *, idle: str | None = "10m") -> "Actor":
         _name(name, "actor name")

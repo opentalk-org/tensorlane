@@ -30,8 +30,17 @@ def pytest_configure(config):
     for marker in (
         "embed_only: observes this process; runs only in embed mode",
         "cluster_only: needs several processes; runs only in cluster mode",
+        "mvp(n): needs MVP n; skipped while n > FG_MVP (default 1)",
     ):
         config.addinivalue_line("markers", marker)
+
+
+def pytest_collection_modifyitems(config, items):
+    reached = int(os.environ.get("FG_MVP", "1"))
+    for item in items:
+        mark = item.get_closest_marker("mvp")
+        if mark and mark.args[0] > reached:
+            item.add_marker(pytest.mark.skip(reason=f"needs MVP {mark.args[0]}"))
 
 
 def pytest_generate_tests(metafunc):

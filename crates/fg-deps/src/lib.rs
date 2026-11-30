@@ -7,6 +7,7 @@ pub use arrow_ipc;
 pub use arrow_json;
 pub use arrow_row;
 pub use arrow_schema;
+pub use arrow_select;
 pub use async_trait;
 pub use base64;
 pub use blake3;

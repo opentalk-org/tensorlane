@@ -126,8 +126,7 @@ impl CellRun {
     }
 }
 
-/// Row columns of user tables, typed once. `_rowaddr` (u64) and `__fg_weight` (i8) never reach
-/// storage.
+/// Row columns of user tables, typed once; `_rowaddr` (u64) and `__fg_weight` (i8) are never stored.
 pub fn row_column(name: &str) -> Option<DataType> {
     let utf8 = DataType::Utf8;
     Some(match name {

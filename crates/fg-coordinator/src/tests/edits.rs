@@ -80,3 +80,22 @@ async fn single_row_edits_read_only_their_rows_fragment() {
     let all = fg_store::sql::query(&store, &catalog, q).await.unwrap();
     assert_eq!(all[0].column(0).as_string::<i32>().value(0), "a1,b2,c9");
 }
+
+#[tokio::test]
+async fn written_rows_carry_their_row_stamp() {
+    let s = fg_testkit::TempStore::default();
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    let catalog = Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
+    let cx = Ctx { store: &store, catalog: &catalog, blocks: &Blocks::new(catalog.clone()) };
+    define(&cx, "t", &rows(&["a", "b"], &[("x", &[1, 2])])).await.unwrap();
+    append(&cx, "t", &rows(&["c"], &[("x", &[3])])).await.unwrap();
+    update(&cx, "t", "a", &rows(&["a"], &[("x", &[9])])).await.unwrap();
+    let t = catalog.table_id("t").await.unwrap().unwrap();
+    let all = read(&cx, t, None).await.unwrap();
+    let pos = Pos::from_arrow(all.column_by_name("_pos").unwrap().as_list::<i32>()).unwrap();
+    let h = all.column_by_name("__fg_h").expect("__fg_h is stored").as_fixed_size_binary();
+    for (i, p) in pos.iter().enumerate() {
+        assert_eq!(h.value(i), fg_logic::keys::row_stamp(p.0[0], p.0[1] as u64).0, "row {i} at {p:?}");
+    }
+    assert_eq!(pos.len(), 3);
+}

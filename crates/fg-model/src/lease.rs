@@ -4,8 +4,7 @@
 use crate::ids::{FileId, GenId, JobId, Key, Pos, TableId};
 use crate::part::LinkRecord;
 use crate::record::{Coverage, File, JobState, Recipe};
-use crate::rpc::WorkerDef;
-use crate::wire::Failure;
+use crate::wire::{ErrorKind, Failure};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
@@ -85,6 +84,7 @@ pub struct LeaseOptions {
     pub refresh: Vec<Key>,
     pub slice: Vec<(Key, Vec<String>)>,
     pub sample: Option<String>,
+    pub index: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -101,7 +101,7 @@ pub struct Env {
     /// Where the bundle blob sits (`formats::blob_at`), so the node reads it in one ranged GET.
     pub bundle_at: Option<[u8; 16]>,
     pub lock: Option<Key>,
-    pub workers: Vec<WorkerDef>,
+    pub workers: Vec<crate::rpc::WorkerDef>,
     pub seed_ranks: bool,
 }
 
@@ -186,10 +186,11 @@ pub struct Stolen {
     pub read_to: Vec<(TableId, Pos)>,
 }
 
-/// The intake refused part `seq`.
+/// The intake refused part `seq`: `Transient` means write it again, any other kind rejects it.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Refused {
     pub seq: u64,
+    pub kind: ErrorKind,
     pub why: String,
 }
 

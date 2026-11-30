@@ -9,15 +9,13 @@
 //! open link are sent again). A crash, OOM or error restarts after the last closed link the same
 //! way; OOM twice in one link, or more errors than `retries`, fails the call. A failed call keeps
 //! its closed links; its open tail is voided.
-#![allow(dead_code)] // Wired by N-cell's `engine::build` (request R3).
 
-pub(crate) use crate::bucket::{Host, Reply, event, inputs, resumed};
+pub(crate) use crate::bucket::{Host, Reply, resumed};
 use crate::chain::{Chain, Closed, Start};
 pub(crate) use crate::chain::{Event, Out, Sink, Spec, ipc, state};
 use arrow_array::{ArrayRef, RecordBatch, StringArray};
 use arrow_schema::Schema;
 use fg_model::formats::Loc;
-use fg_model::ids::Key;
 use fg_model::part::{LinkRecord, ValueRecord};
 use fg_model::record::ChainStatus;
 use fg_model::wire::{Call, Input, Msg};
@@ -53,18 +51,17 @@ pub(crate) struct Range {
     cutoff: Option<LinkRecord>,
     attempts: u32,
     ooms: u32,
-    /// Restarts so far, and the keys of the links closed in this lease.
+    /// Restarts so far.
     pub(crate) restarts: u32,
-    keys: Vec<(u64, Key)>,
     pub(crate) status: ChainStatus,
 }
 
 impl Range {
     pub fn new(spec: Spec, host: Arc<dyn Host>, start: Start) -> Range {
         let chain = Chain::open(spec.op.op_key, spec.kind, spec.read_version, start);
-        let (held, status, keys) = (Some((VecDeque::new(), 0)), ChainStatus::Open, vec![]);
+        let (held, status) = (Some((VecDeque::new(), 0)), ChainStatus::Open);
         let (run, cutoff, attempts, ooms, restarts) = (None, None, 0, 0, 0);
-        Range { spec, host, chain, run, held, cutoff, attempts, ooms, restarts, keys, status }
+        Range { spec, host, chain, run, held, cutoff, attempts, ooms, restarts, status }
     }
 
     /// Handles one input event: hashed and sent to the worker, or only hashed while a stored
@@ -310,7 +307,6 @@ impl Range {
     }
 
     async fn closed(&mut self, closed: Closed, sink: &mut dyn Sink) -> Result<()> {
-        self.keys.push((closed.link.k, closed.link.key));
         sink.put(Out::Link(closed.link));
         self.void(closed.voids, sink);
         // Rows sent but not consumed belong to the next link: held for a replay.
@@ -336,11 +332,6 @@ impl Range {
         run.read = read.unwrap_or(std::mem::take(&mut run.read));
         run.sent = self.chain.consume(std::mem::take(&mut run.sent), &mut run.taken, &run.read)?;
         Ok(())
-    }
-
-    /// The key of link `k`, if it closed in this lease.
-    pub(crate) fn closed_key(&self, k: u64) -> Option<Key> {
-        self.keys.iter().find(|l| l.0 == k).map(|l| l.1)
     }
 
     fn done(&mut self, status: ChainStatus, sink: &mut dyn Sink) {

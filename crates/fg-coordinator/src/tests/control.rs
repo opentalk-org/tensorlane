@@ -67,6 +67,7 @@ async fn warm_rerun_makes_no_lease_and_no_store_request() {
     let notices = link.open("notice").await.unwrap();
     notices.send(Msg::Subscribe(Subscribe::default())).await.unwrap();
     cover(&c.0).await;
+    c.0.put_blobs(&[crate::leases::tests::blob_rows(crate::leases::tests::BUNDLE)]).await.unwrap();
     store.faults.take_requests();
     let job = run(&c).await;
     let ten = std::time::Duration::from_secs(10);
@@ -84,7 +85,7 @@ async fn warm_rerun_makes_no_lease_and_no_store_request() {
     assert_eq!((r.name.as_deref(), r.git_commit.as_deref()), (Some("nightly"), Some("abc")), "job metadata");
     assert_eq!(
         r.bundle.as_deref(),
-        Some(crate::leases::tests::BUNDLE),
+        Some(crate::leases::tests::bundle().as_str()),
         "fg.jobs.bundle keeps the 64-hex hash"
     );
     assert!(r.targets.contains("t.y") && r.inputs.contains("\"t\"") && r.ir.is_some(), "{r:?}");

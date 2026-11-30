@@ -10,7 +10,7 @@ import pytest
 import fieldgraph as fg
 
 pytestmark = pytest.mark.skip(
-    reason="MVP 4: rank groups run once N-cell builds group drivers (N-chain R3, R8)"
+    reason="MVP 4: one lease per rank; waits on C closing group links and N-host setting the rank env"
 )
 
 ENV = ("RANK", "WORLD_SIZE", "LOCAL_RANK", "PEERS", "MASTER_ADDR", "MASTER_PORT", "PATH")
