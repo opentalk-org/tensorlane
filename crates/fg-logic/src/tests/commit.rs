@@ -79,7 +79,7 @@ fn ids(v: &[(u8, i64)]) -> Vec<(Key, Pos)> {
 
 #[test]
 fn id_merge_join_outcomes() {
-    let (a, b, up) = (JobId(1), JobId(2), Verdict::Upsert { old: p(0) });
+    let (a, b, up) = (JobId(1), JobId(2), Verdict::Upsert { old: p(0), new: p(5) });
     let dup = |first, second| Verdict::Fail(Fail::Duplicate { id: Key([1; 16]), first, second });
     let cases: [JoinCase; 5] = [
         (&[(a, &[(1, 0), (1, 1), (2, 2)])], vec![Verdict::Drop(p(1))]), // within a part

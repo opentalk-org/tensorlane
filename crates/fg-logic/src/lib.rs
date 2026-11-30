@@ -3,5 +3,6 @@
 
 pub mod commit;
 pub mod ir;
+pub mod keys;
 pub mod order;
 pub mod refuse;

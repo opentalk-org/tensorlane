@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS files (
     rows INTEGER NOT NULL,
     tail_start INTEGER NOT NULL,
     tail_end INTEGER NOT NULL,
-    PRIMARY KEY (table_id, id)
+    PRIMARY KEY (id)
 );
 
 CREATE TABLE IF NOT EXISTS coverage (

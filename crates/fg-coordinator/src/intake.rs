@@ -170,11 +170,10 @@ impl Intake {
         s.map(|s| s.pending.drain(..n).collect()).unwrap_or_default()
     }
 
-    /// Bytes of uncommitted cell files of `g_id`.
+    /// Bytes of uncommitted files of `g_id`.
     pub fn pending_bytes(&self, g_id: GenId) -> u64 {
         let Some(g) = self.gens.get(&g_id) else { return 0 };
-        let parts = g.streams.values().flat_map(|s| &s.pending);
-        parts.flat_map(|p| &p.cells).map(|c| c.size).sum()
+        g.streams.values().flat_map(|s| &s.pending).map(part_bytes).sum()
     }
 
     /// Records the last seq of each stream of an ended lease.
@@ -198,6 +197,11 @@ impl Intake {
     pub(crate) fn files(&self, g_id: GenId) -> &Files {
         &self.gens[&g_id].files
     }
+}
+
+/// Bytes of the files a part writes.
+pub fn part_bytes(p: &Part) -> u64 {
+    p.cells.iter().map(|c| c.size).chain(p.files.iter().map(|f| f.size)).sum()
 }
 
 #[cfg(test)]

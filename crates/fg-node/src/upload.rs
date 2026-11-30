@@ -4,13 +4,19 @@
 //! the part that published it, so the window bounds both uploads and unacked parts with no second
 //! queue. When a file does not fit, the pending part asks for a round `now`, whose ack frees room.
 //! A gen's file ids come from its id blocks: the lease grants the first, acks refill.
+//!
+//! Every wait here (window room, id refills, acks) is on the coordinator, so the outbox clocks it:
+//! `stalled` resolves once a wait has gone a deadline with no ack, and the engine then fails the
+//! lease (a lost coordinator never hangs a lease).
 
 use fg_model::ids::FileId;
 use fg_model::wire::Round;
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 
 /// The node-wide upload window; clones share it.
 #[derive(Clone)]
@@ -58,6 +64,22 @@ struct State {
     acked: u64,
     /// A file waited for room since the last part was sent.
     full: bool,
+    /// Waits on the coordinator in progress, and since when they have had no ack.
+    waits: usize,
+    since: Option<Instant>,
+}
+
+/// One wait on the coordinator; it ends when dropped, so a cancelled wait ends too.
+struct Wait<'a>(&'a Outbox);
+
+impl Drop for Wait<'_> {
+    fn drop(&mut self) {
+        let mut s = self.0.state();
+        s.waits -= 1;
+        if s.waits == 0 {
+            s.since = None;
+        }
+    }
 }
 
 impl Outbox {
@@ -78,7 +100,27 @@ impl Outbox {
     }
 
     pub async fn hold(&self, bytes: u64) -> Held {
+        let _wait = self.wait();
         self.window.hold(bytes).await
+    }
+
+    fn wait(&self) -> Wait<'_> {
+        let mut s = self.state();
+        s.waits += 1;
+        s.since.get_or_insert_with(Instant::now);
+        Wait(self)
+    }
+
+    /// Resolves once a wait has gone `deadline` with no ack: the coordinator is lost.
+    pub async fn stalled(&self, deadline: Duration) {
+        loop {
+            let since = self.state().since;
+            match since.map(|t| deadline.saturating_sub(t.elapsed())) {
+                Some(left) if left.is_zero() => return,
+                Some(left) => tokio::time::sleep(left).await,
+                None => tokio::time::sleep(deadline).await,
+            }
+        }
     }
 
     /// When the next part wants its round.
@@ -102,6 +144,9 @@ impl Outbox {
         let rest = s.held.split_off(&(seq + 1));
         drop(std::mem::replace(&mut s.held, rest));
         s.acked = s.acked.max(seq);
+        if s.waits > 0 {
+            s.since = Some(Instant::now());
+        }
         if !ids.is_empty() {
             s.ids.push_back(ids);
         }
@@ -115,6 +160,7 @@ impl Outbox {
 
     /// Waits until parts up to `seq` are committed.
     pub async fn settled(&self, seq: u64) {
+        let _wait = self.wait();
         loop {
             let acked = self.acked.notified();
             if self.acked() >= seq {
@@ -137,6 +183,7 @@ impl Outbox {
 
     /// The next file id, waiting for a refill once the blocks are used up.
     pub async fn id(&self) -> FileId {
+        let _wait = self.wait();
         loop {
             let refilled = self.acked.notified();
             if let Some(id) = self.try_id() {

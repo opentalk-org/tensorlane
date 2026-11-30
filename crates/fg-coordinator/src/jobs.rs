@@ -10,17 +10,21 @@
 //! change. An op whose every row failed fails the job; some failed rows make it partial. A job
 //! record that cannot be stored fails the job, and `wait` reports why.
 
-use crate::blocks::IdGrant;
-use crate::{Grant, Out, Run, Shared};
+use crate::blocks::{Blocks, IdGrant};
+use crate::{Out, Run, Shared};
+use arrow_array::RecordBatch;
 use datafusion::common::config::Dialect;
 use datafusion::prelude::SessionContext;
-use fg_logic::ir::{Arg, GraphSpec, Name, Node, Selection};
+use fg_logic::ir::{GraphSpec, LeaseSpec, Name, Node, Selection};
 use fg_logic::refuse::{self, Facts, PlanError, Recorded};
-use fg_model::ids::{JobId, Key, TableId};
+use fg_model::ids::{FileId, JobId, Key, Pos, TableId};
 use fg_model::record::{Args, Job, JobState, TableKind, Time};
+use fg_model::wire::Lease;
 use fg_model::{Error, Result};
-use fg_store::{catalog::Catalog, objstore::Store, sql};
+use fg_store::tables::{self, Change};
+use fg_store::{catalog::Catalog, objstore::Store, sql, system};
 use lance::deps::datafusion;
+use lance::deps::datafusion::arrow::compute::concat_batches;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -151,6 +155,34 @@ pub fn record(id: JobId, status: JobState, submitted: Time) -> Job {
     }
 }
 
+/// The failure records of a round's parts, `(job, Part.errors)`, as one change of the `fg.errors`
+/// dataset: one fragment, written here and committed in the round with the parts (core-model §2
+/// "Call records"). `op` names the op of a job's column. `None` when no part failed a row.
+pub async fn errors(
+    store: &Store,
+    catalog: &Catalog,
+    blocks: &Blocks,
+    parts: &[(JobId, &RecordBatch)],
+    op: impl Fn(JobId, &str) -> Option<String>,
+) -> Result<Option<Change>> {
+    let failed: Vec<&(JobId, &RecordBatch)> = parts.iter().filter(|p| p.1.num_rows() > 0).collect();
+    let Some(first) = failed.first() else { return Ok(None) };
+    let t = system::errors_table(catalog).await?;
+    let (block, time) = (blocks.block(t).await?, now());
+    let rows: Vec<RecordBatch> = failed
+        .iter()
+        .map(|(job, r)| system::error_rows(r, *job, |c| op(*job, c), block, time))
+        .collect::<Result<_>>()?;
+    let rows = concat_batches(&rows[0].schema(), &rows)?;
+    let pos: Vec<Pos> = (0..rows.num_rows() as i64).map(|i| Pos(vec![block, i])).collect();
+    let mut columns = rows.columns().to_vec();
+    columns[rows.schema().index_of("_pos")?] = Arc::new(Pos::to_arrow(&pos));
+    let rows = RecordBatch::try_new(rows.schema(), columns)?;
+    let id = FileId(blocks.files(1).await?.start);
+    let file = tables::write_fragment(store, t, id, &rows).await?;
+    Ok(Some(Change { table: t, files: vec![file], deletes: vec![], job: Some(first.0) }))
+}
+
 /// A planned job: what runs, what is read, and the fixed input versions.
 #[derive(Debug)]
 pub struct Plan {
@@ -227,12 +259,9 @@ impl Shared {
         for (table, names) in outputs {
             let t = self.output(&table, &names).await?;
             let recipe = |n: &Name| match (n, plan.graph.nodes.get(n)) {
-                (Name::Column { column, .. }, Some(Node::Column { op, args, .. })) => {
-                    let args = args.iter().filter_map(|a| match a {
-                        Arg::Column(c) => Some(c.clone()),
-                        Arg::Value(_) => None,
-                    });
-                    Some((column.clone(), op.op_key, Args(args.collect())))
+                (Name::Column { column, .. }, Some(node @ Node::Column { op, .. })) => {
+                    let args = node.columns().into_iter().map(String::from).collect();
+                    Some((column.clone(), op.op_key, Args(args)))
                 }
                 _ => None,
             };
@@ -256,9 +285,9 @@ impl Shared {
         if grants.is_empty() {
             self.finish(job, Event::End(vec![])).await;
         }
-        for (grant, ids) in grants {
-            self.intake.lock().unwrap().lease(grant.generation, job, ids);
-            if self.out.send(Out::Grant(grant)).await.is_err() {
+        for (lease, ids) in grants {
+            self.intake.lock().unwrap().lease(lease.generation, job, ids);
+            if self.out.send(Out::Lease(lease)).await.is_err() {
                 self.stop(job, Event::Fail("no node takes leases".into())).await;
                 break;
             }
@@ -295,9 +324,10 @@ impl Shared {
         graph: GraphSpec,
         heads: BTreeMap<String, (TableId, Option<u64>)>,
         targets: Vec<Target>,
-    ) -> Result<Vec<(Grant, IdGrant)>> {
+    ) -> Result<Vec<(Lease, IdGrant)>> {
         self.catalog.put_job(&record(job, JobState::Queued, submitted)).await?;
-        let (graph, heads) = (Arc::new(graph), Arc::new(heads));
+        let heads: Vec<(String, TableId, Option<u64>)> =
+            heads.into_iter().map(|(n, (t, v))| (n, t, v)).collect();
         let mut grants = vec![];
         for Target { t, names, recipes, .. } in targets {
             for (column, op_key, args) in &recipes {
@@ -305,8 +335,9 @@ impl Shared {
             }
             let (generation, mut ids) = (self.blocks.generation().await?, IdGrant::default());
             let first = self.blocks.ids(&mut ids).await?;
-            let (graph, heads, block) = (graph.clone(), heads.clone(), self.blocks.block(t).await?);
-            grants.push((Grant { job, generation, table: t, names, graph, heads, block, ids: first }, ids));
+            let ir = LeaseSpec { graph: graph.clone(), names }.encode();
+            let (heads, block) = (heads.clone(), self.blocks.block(t).await?);
+            grants.push((Lease { job, generation, table: t, ir, heads, block, ids: first }, ids));
         }
         self.catalog.put_job(&record(job, JobState::Running, submitted)).await?;
         Ok(grants)

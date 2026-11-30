@@ -48,31 +48,32 @@ pub fn closure<D: Ord>(streams: &[&[Part<D>]], committed: impl Fn(&D) -> bool) -
 }
 
 /// One side of the join, oldest first: a committed `_id` run newer than the head the node probed,
-/// or a part. `ids` are sorted by hash.
-pub struct Side<'a> {
+/// or a part. `ids` are sorted by hash; `T` says where each row is (its position, or more).
+pub struct Side<'a, T = Pos> {
     pub job: JobId,
-    pub ids: &'a [(Key, Pos)],
+    pub ids: &'a [(Key, T)],
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub enum Verdict {
+pub enum Verdict<T = Pos> {
     /// The id again within one side: emit dedupe drops this row.
-    Drop(Pos),
+    Drop(T),
     /// Another job wrote the id before: its old row is deleted in the same round.
     Upsert {
-        old: Pos,
+        old: T,
+        new: T,
     },
-    Fail(Fail),
+    Fail(Fail<T>),
 }
 
 /// Fails the job, with both sides as evidence.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub enum Fail {
+pub enum Fail<T = Pos> {
     /// One job wrote the id in two parts.
     Duplicate {
         id: Key,
-        first: Pos,
-        second: Pos,
+        first: T,
+        second: T,
     },
     Type {
         column: String,
@@ -81,10 +82,10 @@ pub enum Fail {
     },
 }
 
-pub fn join(sides: &[Side]) -> Vec<Verdict> {
+pub fn join<T: Clone>(sides: &[Side<T>]) -> Vec<Verdict<T>> {
     let ids = sides.iter().map(|s| s.ids.iter().map(|(k, p)| (k, p))).collect();
     let mut out = vec![];
-    let mut prev: Option<(&Key, usize, &Pos)> = None;
+    let mut prev: Option<(&Key, usize, &T)> = None;
     for (id, s, pos) in kway(ids) {
         match prev {
             Some((k, side, _)) if k == id && side == s => {
@@ -95,7 +96,7 @@ pub fn join(sides: &[Side]) -> Vec<Verdict> {
                 let (first, second) = (first.clone(), pos.clone());
                 out.push(Verdict::Fail(Fail::Duplicate { id: *id, first, second }));
             }
-            Some((k, _, old)) if k == id => out.push(Verdict::Upsert { old: old.clone() }),
+            Some((k, _, old)) if k == id => out.push(Verdict::Upsert { old: old.clone(), new: pos.clone() }),
             _ => {}
         }
         prev = Some((id, s, pos));

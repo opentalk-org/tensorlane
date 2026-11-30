@@ -114,12 +114,12 @@ async fn round_is_invisible_until_every_put_lands() -> fg_model::Result<()> {
     let (e, a) = Env::new().await;
     let b = e.catalog.create_table("b").await?;
     let oa = e.fragment(a, 16, 1, &["old"]).await;
-    let ob = e.fragment(b, 16, 1, &["old"]).await;
+    let ob = e.fragment(b, 18, 1, &["old"]).await;
     e.commit(vec![(a, vec![oa]), (b, vec![ob])]).await?;
     let q = "SELECT _id FROM t UNION ALL SELECT _id FROM b ORDER BY _id";
     let before = e.heads(a, b).await;
     let fa = e.fragment(a, 17, 2, &["new"]).await;
-    let fb = e.fragment(b, 17, 2, &["new"]).await;
+    let fb = e.fragment(b, 19, 2, &["new"]).await;
     let manifests = format!("{}/_versions", e.store.table_path(b));
     e.s.faults.inject(Op::Put, &manifests, Action::Block);
     // Manifests are written in parallel: a's may land while b's is blocked; it must not show.

@@ -10,8 +10,8 @@
 //!   in-flight cell lands on the deleted address and is never visible.
 //! - Literal sync keeps the supplied order: it deletes and re-inserts the suffix from the first
 //!   row that differs. An unchanged literal, and an edit naming a missing `_id`, make no version.
-//! - Rows are found by a filtered scan of `_id` that returns their addresses; an edit reads only
-//!   the rows it names, except literal sync, which compares the whole literal.
+//! - Rows are found through the `_id` key map, one page per run, and only they are read; literal
+//!   sync alone reads the whole table, to compare it with the literal.
 
 use crate::blocks::Blocks;
 use arrow_array::cast::AsArray;
@@ -135,27 +135,29 @@ fn positioned(rows: &RecordBatch, block: i64) -> Result<RecordBatch> {
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
 
-/// The visible rows of `t` matching `filter`, with `_rowaddr`, in `_pos` order; no rows and no
-/// columns before the table's first version.
-async fn read(cx: &Ctx<'_>, t: TableId, filter: Option<&str>) -> Result<RecordBatch> {
+/// Every visible row of `t` with `_rowaddr`, in `_pos` order (no rows and no columns before the
+/// table's first version), or with `ids`, only the rows of those `_id`s, found through the `_id`
+/// key map.
+async fn read(cx: &Ctx<'_>, t: TableId, ids: Option<&[&str]>) -> Result<RecordBatch> {
     let none = RecordBatch::new_empty(Arc::new(Schema::empty()));
-    let Some(_) = cx.catalog.head(t).await? else { return Ok(none) };
-    let batches: Vec<RecordBatch> =
-        tables::addressed(cx.store, cx.catalog, t, filter).await?.try_collect().await?;
-    let Some(first) = batches.first() else { return Ok(none) };
-    let all = concat_batches(&first.schema(), &batches)?;
+    let all = match ids {
+        Some(ids) => tables::by_id(cx.store, cx.catalog, t, ids).await?,
+        None => {
+            let batches: Vec<RecordBatch> =
+                tables::addressed(cx.store, cx.catalog, t).await?.try_collect().await?;
+            match batches.first() {
+                Some(first) => Some(concat_batches(&first.schema(), &batches)?),
+                None => None,
+            }
+        }
+    };
+    let Some(all) = all.filter(|a| a.num_rows() > 0) else { return Ok(none) };
     let pos = all.column_by_name("_pos").and_then(|p| p.as_list_opt::<i32>());
     let pos: &ListArray = pos.ok_or_else(|| Error::Corrupt("rows without _pos".into()))?;
     let keys = Pos::rows(pos)?;
     let mut order: Vec<u32> = (0..all.num_rows() as u32).collect();
     order.sort_by(|a, b| keys.row(*a as usize).cmp(&keys.row(*b as usize)));
     Ok(take_record_batch(&all, &UInt32Array::from(order))?)
-}
-
-/// `filter` selecting `ids`.
-fn id_filter(ids: &[&str]) -> String {
-    let quoted: Vec<String> = ids.iter().map(|id| format!("'{}'", id.replace('\'', "''"))).collect();
-    format!("_id IN ({})", quoted.join(", "))
 }
 
 fn addrs(rows: &RecordBatch) -> Vec<RowAddr> {
@@ -220,14 +222,14 @@ pub async fn define(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()>
 pub async fn append(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()> {
     let t = editable(cx, table).await?;
     let new = positioned(rows, cx.blocks.block(t).await?)?;
-    let old = read(cx, t, Some(&id_filter(&ids(rows)?))).await?;
+    let old = read(cx, t, Some(&ids(rows)?)).await?;
     write(cx, t, &old, new).await
 }
 
 /// Sets the values `row` names on the row `id`, keeping its position.
 pub async fn update(cx: &Ctx<'_>, table: &str, id: &str, row: &RecordBatch) -> Result<()> {
     let t = editable(cx, table).await?;
-    let old = read(cx, t, Some(&id_filter(&[id]))).await?;
+    let old = read(cx, t, Some(&[id])).await?;
     found(&[id.to_owned()], &old)?;
     let new = merge(&stored(&old)?, row)?;
     write(cx, t, &old, new).await
@@ -236,7 +238,7 @@ pub async fn update(cx: &Ctx<'_>, table: &str, id: &str, row: &RecordBatch) -> R
 pub async fn delete(cx: &Ctx<'_>, table: &str, ids: &[String]) -> Result<()> {
     let t = editable(cx, table).await?;
     let wanted: Vec<&str> = ids.iter().map(String::as_str).collect();
-    let old = read(cx, t, Some(&id_filter(&wanted))).await?;
+    let old = read(cx, t, Some(&wanted)).await?;
     found(ids, &old)?;
     let change = Change { table: t, files: vec![], deletes: addrs(&old), job: None };
     tables::commit(cx.store, cx.catalog, &[change]).await

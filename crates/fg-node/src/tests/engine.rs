@@ -2,6 +2,7 @@ use super::*;
 use crate::cell::{cell_keys, tests::rows};
 use arrow_array::{ArrayRef, Int64Array, cast::AsArray, types::Int64Type};
 use fg_link::{Carrier, Fault, Faults, Link, pair};
+use fg_logic::ir::OpSpec;
 use fg_model::{record::File, wire::Mark};
 use std::sync::Arc;
 
@@ -27,22 +28,47 @@ pub(crate) fn double(x: &[i64]) -> Msg {
     }
 }
 
+/// Slots over worker links, respawning with `spawn`.
+pub(crate) async fn slots<'a>(links: &[Link], op: &OpSpec, spawn: Option<Spawn<'a>>) -> Slots<'a> {
+    let mut started = vec![];
+    for l in links {
+        started.push((l.open(&Driver::stream(op)).await.unwrap(), None));
+    }
+    Slots::new(started, spawn)
+}
+
 type Edges = (mpsc::Sender<Msg>, mpsc::Receiver<Msg>, Link);
+
+/// How long a lease of these tests waits on the coordinator.
+const DEADLINE: Duration = Duration::from_millis(200);
 
 /// Drives stages over their worker links in the background: the input, the output edge and the
 /// coordinator's end of the publish link.
 pub(crate) async fn start(stages: Vec<(Stage, Vec<Link>)>, store: Store) -> Edges {
+    let (tx, rx, coordinator, _) = lease(stages, store).await;
+    (tx, rx, coordinator)
+}
+
+/// `start`, with the lease's outcome.
+async fn lease(
+    stages: Vec<(Stage, Vec<Link>)>,
+    store: Store,
+) -> (mpsc::Sender<Msg>, mpsc::Receiver<Msg>, Link, tokio::task::JoinHandle<Result<()>>) {
     let (node, coordinator) = pair(Carrier::Mem(Faults::default())).await.unwrap();
     let outbox = Outbox::new(Window::new(1 << 20), 1..99);
-    let p = Publisher::new(GenId(1), TableId(1), node.open("publish").await.unwrap(), outbox);
+    let p = Publisher::new(GenId(1), TableId(1), node.open("publish").await.unwrap(), outbox.clone());
     let mut drivers = vec![];
     for (st, links) in stages {
-        drivers.push(Driver::new(st, store.clone(), &links).await.unwrap());
+        let slots = slots(&links, &st.op, None).await;
+        drivers.push(Driver::new(st, store.clone(), slots));
     }
     let ((tx, input), (out, rx)) = (mpsc::channel(8), mpsc::channel(8));
     let hour = Duration::from_secs(3600);
-    tokio::spawn(async move { (drive(store, &drivers, input, p, out, hour).await, node) });
-    (tx, rx, coordinator)
+    let done = tokio::spawn(async move {
+        let _node = node;
+        drive(store, &drivers, input, p, out, hour, (&outbox, DEADLINE)).await
+    });
+    (tx, rx, coordinator, done)
 }
 
 /// The `x` of the next output, or `[-1]` for a void.
@@ -108,4 +134,15 @@ async fn hits_are_never_reemitted() {
     tx.send(Msg::Rows { batch: input, file: FileId(5) }).await.unwrap();
     tx.send(Msg::Mark(Mark::End)).await.unwrap();
     assert_eq!(next(&mut out).await, [2], "only the computed row goes downstream");
+}
+
+#[tokio::test]
+async fn a_lease_the_coordinator_never_acks_fails_at_its_deadline() {
+    let (st, input) = rows(&[(5, 0, 1)]);
+    let (tx, _out, _held, done) =
+        lease(vec![(st, vec![worker(&Faults::default(), double).await])], store()).await;
+    tx.send(Msg::Rows { batch: input, file: FileId(5) }).await.unwrap();
+    drop(tx);
+    let failed = tokio::time::timeout(Duration::from_secs(5), done).await.expect("no hang").unwrap();
+    assert!(matches!(failed, Err(fg_model::Error::Failed(e)) if e.contains("coordinator")));
 }

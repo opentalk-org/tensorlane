@@ -4,7 +4,7 @@ use arrow_array::{ArrayRef, Int64Array, RecordBatch, cast::AsArray, types::Int64
 #[tokio::test]
 async fn memfd_arena_refs_release_and_backpressure() {
     let x: ArrayRef = Arc::new(Int64Array::from_iter_values(0..200));
-    let bytes = Msg::Batch(RecordBatch::try_from_iter([("x", x)]).unwrap()).encode();
+    let bytes = Msg::Batch(RecordBatch::try_from_iter([("x", x)]).unwrap()).encoded();
     let (bytes, (ctl, mut released)) = (bytes.unwrap(), tokio::sync::mpsc::unbounded_channel());
     let len = bytes.len() as u64;
     let cap = 2 * len.next_multiple_of(ALIGN) + ALIGN;
@@ -21,10 +21,18 @@ async fn memfd_arena_refs_release_and_backpressure() {
     assert_eq!(values[199], 199);
     assert!(released.try_recv().is_err(), "held while the batch lives");
     drop(msg);
-    let release = Some(released.try_recv().unwrap());
-    let Some(Frame::Data { stream: 0, body: Body::Ref { offset, .. }, .. }) = release else {
-        panic!("a release: {release:?}")
-    };
+    let Ok(Frame::Release { offset }) = released.try_recv() else { panic!("a release") };
     arena.free(offset);
     assert_eq!(third.await.unwrap(), a, "the freed range is reused");
+}
+
+#[tokio::test]
+async fn memfd_batch_send_copies_nothing() {
+    let (a, b) = crate::pair(Carrier::Memfd).await.unwrap();
+    let (tx, rx) = (a.open("big").await.unwrap(), b.accept().await.unwrap());
+    let x: ArrayRef = Arc::new(Int64Array::from_iter_values(0..1 << 17));
+    let before = crate::copied_bytes();
+    tx.send(Msg::Batch(RecordBatch::try_from_iter([("x", x)]).unwrap())).await.unwrap();
+    let Some(Msg::Batch(got)) = rx.recv().await.unwrap() else { panic!("a batch") };
+    assert_eq!((got.num_rows(), crate::copied_bytes() - before), (1 << 17, 0), "rows, bytes copied");
 }

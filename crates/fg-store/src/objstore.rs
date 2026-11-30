@@ -14,6 +14,7 @@ use fg_model::ids::TableId;
 use fg_model::{Error, Result};
 use futures::future::try_join_all;
 use lance::dataset::builder::DatasetBuilder;
+use lance::table::format::Manifest;
 use lance::{Dataset, session::Session};
 use lance_table::io::commit::ConditionalPutCommitHandler;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload, path::Path};
@@ -69,6 +70,9 @@ pub async fn retry<T, F: Future<Output = Result<T>>>(b: &Backoff, mut f: impl Fn
 pub struct Store {
     /// Key-map footers of the runs probed so far, by path: the fence keys stay in memory.
     pub(crate) footers: Arc<Mutex<HashMap<String, Arc<Footer>>>>,
+    /// Each table's head manifest as last committed or read here, so a commit builds on it
+    /// without reading it back.
+    heads: Arc<Mutex<HashMap<TableId, Arc<Manifest>>>>,
     inner: Arc<dyn ObjectStore>,
     url: Url,
     lance: Arc<lance::io::ObjectStore>,
@@ -91,6 +95,7 @@ impl Store {
             window: Arc::new(Semaphore::new(WINDOW_FLOOR as usize)),
             cache: None,
             footers: Arc::default(),
+            heads: Arc::default(),
         })
     }
 
@@ -118,6 +123,20 @@ impl Store {
             DatasetBuilder::from_uri(url.as_str()).with_object_store(self.inner.clone(), url, handler);
         let builder = builder.with_session(self.session.clone()).with_version(version);
         builder.load().await.ctx("open table")
+    }
+
+    /// The manifest of `t` at `version`: the one this store last committed, or read once.
+    pub(crate) async fn manifest(&self, t: TableId, version: u64) -> Result<Arc<Manifest>> {
+        let known = self.heads.lock().unwrap().get(&t).filter(|m| m.version == version).cloned();
+        match known {
+            Some(m) => Ok(m),
+            None => Ok(Arc::new(self.dataset(t, version).await?.manifest().clone())),
+        }
+    }
+
+    /// `m` is the head of `t` now.
+    pub(crate) fn committed(&self, t: TableId, m: Arc<Manifest>) {
+        self.heads.lock().unwrap().insert(t, m);
     }
 
     pub async fn put(&self, path: &Path, bytes: Bytes) -> Result<()> {

@@ -1,7 +1,7 @@
 //! Refusals before execution: rules over the IR, its selection and recorded facts. Every text is
 //! pinned by `tests/testdata/plan_errors.txt`.
 
-use crate::ir::{Arg, GraphSpec, Name, Node, Selection, Target};
+use crate::ir::{GraphSpec, Name, Node, Param, Selection, Target};
 use fg_model::ids::Key;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -60,8 +60,8 @@ pub fn check(g: &GraphSpec, sel: &Selection, facts: &Facts) -> Result<(), PlanEr
     let producing = sel.run.iter().filter(|n| matches!(n, Name::Writer { .. } | Name::View(_)));
     let live: BTreeSet<&str> = producing.filter_map(Name::table).chain(listed.clone()).collect();
     for name in &sel.run {
-        if let (Name::Column { table, .. }, Some(Node::Column { args, .. })) = (name, g.nodes.get(name)) {
-            for arg in args {
+        if let (Name::Column { table, .. }, Some(node)) = (name, g.nodes.get(name)) {
+            for arg in node.leaves() {
                 arg_rule(g, sel, facts, name, table, arg)?;
             }
         }
@@ -107,16 +107,16 @@ fn arg_rule(
     facts: &Facts,
     name: &Name,
     table: &str,
-    arg: &Arg,
+    arg: &Param,
 ) -> Result<(), PlanError> {
     match arg {
-        Arg::Column(c) => {
+        Param::Column { column: c, .. } => {
             let defined = g.nodes.contains_key(&Name::Column { table: table.into(), column: c.clone() });
             if !defined && !facts.columns.contains_key(&(table.into(), c.clone())) {
                 return Err(PlanError::MissingInput { column: format!("{table}.{c}"), by: label(name) });
             }
         }
-        Arg::Value(v) => {
+        Param::Value { value: v, .. } => {
             let value = Name::Value(v.clone());
             let own = matches!(g.nodes.get(&value), Some(Node::Value { reads, .. }) if reads.iter().any(|t| t == table));
             if own && sel.run.contains(&value) {
@@ -124,6 +124,7 @@ fn arg_rule(
                 return Err(PlanError::WaitsOnOwnTable { column, value, table });
             }
         }
+        _ => unreachable!("leaves are columns and values"),
     }
     Ok(())
 }

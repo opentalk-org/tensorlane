@@ -1,5 +1,6 @@
 use super::*;
 use arrow_array::{ArrayRef, Int64Array, StringArray};
+use fg_store::{catalog::Catalog, objstore::Store};
 use std::sync::Arc;
 
 /// `_id` and int columns.
@@ -41,4 +42,36 @@ fn edit_rules() {
     let (y, w, c) = (args(&["x"]), args(&["z"]), args(&[]));
     let recipes = [("y", &y[..]), ("w", &w[..]), ("c", &c[..])];
     assert_eq!(carried(recipes, &changed), ["w", "c"]);
+}
+
+#[tokio::test]
+async fn single_row_edits_read_only_their_rows_fragment() {
+    let s = fg_testkit::TempStore::default();
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    let catalog = Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
+    let cx = Ctx { store: &store, catalog: &catalog, blocks: &Blocks::new(catalog.clone()) };
+    define(&cx, "t", &rows(&["a", "b"], &[("x", &[1, 2])])).await.unwrap();
+    for (id, x) in [("c", 3), ("d", 4)] {
+        append(&cx, "t", &rows(&[id], &[("x", &[x])])).await.unwrap();
+    }
+    let t = catalog.table_id("t").await.unwrap().unwrap();
+    let files = catalog.files(t, catalog.head(t).await.unwrap().unwrap()).await.unwrap();
+    let (c, tails): (_, Vec<_>) =
+        (files[1].id, files.iter().map(|f| (f.id, f.tail_start..f.tail_end)).collect());
+    s.faults.take_requests();
+    update(&cx, "t", "c", &rows(&["c"], &[("x", &[9])])).await.unwrap();
+    delete(&cx, "t", &["d".into()]).await.unwrap();
+    // Other fragments are probed in their `_id` runs, in their tails; only the rows' own are read.
+    let d = files[2].id;
+    for r in s.faults.take_requests().iter().filter(|r| r.op == fg_testkit::Op::Get) {
+        let Some((id, tail)) = tails.iter().find(|(id, _)| r.path.ends_with(&format!("/f{}.lance", id.0)))
+        else {
+            continue;
+        };
+        let in_tail = tail.start <= r.range.start && r.range.end <= tail.end;
+        assert!(in_tail || *id == c || *id == d, "{r:?}");
+    }
+    let q = "SELECT CAST(string_agg(concat(_id, x), ',' ORDER BY _pos) AS VARCHAR) FROM t";
+    let all = fg_store::sql::query(&store, &catalog, q).await.unwrap();
+    assert_eq!(all[0].column(0).as_string::<i32>().value(0), "a1,b2,c9");
 }

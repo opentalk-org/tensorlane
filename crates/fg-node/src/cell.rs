@@ -1,7 +1,7 @@
 //! The Cell driver for 1→1 ops (core-model §5: PerRow / Cell / Cells / Worker).
 //!
 //! Per input batch: rows of covered fragments are skipped before any probe; the others get their
-//! cell keys (`fg_logic::ir::cell_key` over the hashes of the argument values), which are probed in
+//! cell keys (`fg_logic::keys::cell_key` over the hashes of the argument values), which are probed in
 //! the op's cache key map. A hit reads its value from the cell run that holds it. Misses are packed
 //! into calls of `max_items` rows (the batcher) and spread over the op's worker slots; a call
 //! carries the cell key of its first row and that key's seed. A failed call fails each of its rows
@@ -9,22 +9,19 @@
 //! failure is a record, never a cached cell. A 1→1 cell is a 1→N call with n = 1 whose sink writes
 //! at its parent row's address.
 //!
-//! Argument hashes are hand-written (`value_keys`): a cache key needs bytes that stay stable across
-//! Arrow versions, which `arrow-row` (in-memory only) does not promise and per-row IPC is too slow.
-//!
 //! Input rows carry `_rowaddr` (Lance's `fragment << 32 | offset`), `_id`, the argument columns and
 //! the committed values of earlier columns.
 
-use crate::procs::Caller;
+use crate::procs::{Slots, Worker};
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{Array, ArrayRef, RecordBatch, StringArray, UInt32Array, new_null_array};
 use arrow_schema::DataType;
-use fg_link::Link;
 use fg_logic::commit::{Decision, per_row};
 use fg_logic::ir::{self, OpSpec};
+use fg_logic::keys;
 use fg_model::formats::{CellRun, Loc};
-use fg_model::ids::{Domain, FileId, FileName, Key};
+use fg_model::ids::{FileId, FileName, Key};
 use fg_model::record::{Coverage, File};
 use fg_model::wire::{Call, Msg};
 use fg_model::{Error, Result};
@@ -32,9 +29,11 @@ use fg_store::cellrun_io::{self, CellWriter};
 use fg_store::keymap::{self, Run};
 use fg_store::objstore::Store;
 use lance::deps::datafusion::arrow::compute::{interleave, take, take_record_batch};
-use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
+
+/// Bytes of cell values a stage keeps of the runs it read for hits.
+const HIT_BUDGET: usize = 64 << 20;
 
 /// The address column of input rows.
 pub const ADDR: &str = "_rowaddr";
@@ -88,15 +87,16 @@ enum Source {
     Call(usize, usize),
 }
 
-pub(crate) struct Driver {
+pub(crate) struct Driver<'a> {
     pub(crate) stage: Stage,
     store: Store,
-    callers: Vec<Caller>,
-    next: AtomicUsize,
+    slots: Slots<'a>,
     covered: BTreeSet<FileId>,
     runs: Vec<Run>,
-    /// Cell runs read for hits.
-    read: Mutex<HashMap<FileId, Arc<CellRun>>>,
+    /// Cell runs read for hits, least recent first, holding at most `hit_budget` bytes of values
+    /// (one run at least).
+    pub(crate) read: Mutex<VecDeque<(FileId, Arc<CellRun>)>>,
+    pub(crate) hit_budget: usize,
 }
 
 /// One input batch through one stage.
@@ -112,17 +112,9 @@ pub(crate) struct Computed {
     column: String,
 }
 
-impl Driver {
-    /// Opens one call stream on each worker link.
-    pub(crate) async fn new<'a>(
-        stage: Stage,
-        store: Store,
-        links: impl IntoIterator<Item = &'a Link>,
-    ) -> Result<Driver> {
-        let mut callers = vec![];
-        for link in links {
-            callers.push(Caller::open(link.open(&format!("call/{}", stage.op.name)).await?));
-        }
+impl<'a> Driver<'a> {
+    /// Drives `stage` on the call streams of `slots`.
+    pub(crate) fn new(stage: Stage, store: Store, slots: Slots<'a>) -> Driver<'a> {
         let covered = stage.coverage.iter().filter(|c| c.column_name == stage.column).filter(|c| {
             let read: Vec<FileId> = c.files_read.split(',').filter_map(fragment).collect();
             per_row(Some((c.op_key, &read)), &[c.fragment], &stage.keys, None) == Decision::Covered
@@ -133,8 +125,13 @@ impl Driver {
             tail: f.tail_start..f.tail_end,
         };
         let runs = stage.cache.iter().map(run).collect();
-        let (next, read) = Default::default();
-        Ok(Driver { stage, store, callers, next, covered, runs, read })
+        let (read, hit_budget) = (Default::default(), HIT_BUDGET);
+        Driver { stage, store, slots, covered, runs, read, hit_budget }
+    }
+
+    /// The stream name of the stage's calls.
+    pub(crate) fn stream(op: &OpSpec) -> String {
+        format!("call/{}", op.name)
     }
 
     pub(crate) async fn compute(&self, batch: RecordBatch) -> Result<Computed> {
@@ -170,14 +167,18 @@ impl Driver {
         self.assemble(batch, sources, open.iter().map(|r| (*r, keys[*r])).collect(), replies)
     }
 
-    /// Whether each worker slot's call stream still works.
-    pub(crate) fn up(&self) -> impl Iterator<Item = bool> + '_ {
-        self.callers.iter().map(|c| c.up())
+    /// The stage's worker processes, each with whether its call stream still works.
+    pub(crate) fn into_workers(self) -> impl Iterator<Item = (Worker, bool)> + use<'a> {
+        self.slots.into_workers()
     }
 
     /// The value at `loc`, from its cell run.
     async fn value(&self, loc: Loc) -> Result<ArrayRef> {
-        let cached = self.read.lock().unwrap().get(&loc.file).cloned();
+        let cached = {
+            let mut read = self.read.lock().unwrap();
+            let at = read.iter().position(|r| r.0 == loc.file);
+            at.and_then(|i| read.remove(i)).inspect(|r| read.push_back(r.clone())).map(|r| r.1)
+        };
         let run = match cached {
             Some(run) => run,
             None => {
@@ -185,7 +186,13 @@ impl Driver {
                 let f =
                     f.ok_or_else(|| Error::Corrupt(format!("cache entry in unknown file c{}", loc.file.0)))?;
                 let run = Arc::new(cellrun_io::read(&self.store, f).await?);
-                self.read.lock().unwrap().insert(loc.file, run.clone());
+                let mut read = self.read.lock().unwrap();
+                read.push_back((loc.file, run.clone()));
+                let size = |r: &(FileId, Arc<CellRun>)| r.1.values.get_array_memory_size();
+                let mut held: usize = read.iter().map(size).sum();
+                while held > self.hit_budget && read.len() > 1 {
+                    held -= read.pop_front().as_ref().map_or(0, size);
+                }
                 run
             }
         };
@@ -204,10 +211,9 @@ impl Driver {
             }
         };
         let op = &self.stage.op;
-        let (op_key, seed, lang, entry) = (op.op_key, ir::seed(&key), op.lang.clone(), op.entry.clone());
+        let (op_key, seed, lang, entry) = (op.op_key, keys::seed(&key), op.lang.clone(), op.entry.clone());
         let call = Call { op_key, call_key: key, seed, lang, entry, args };
-        let caller = &self.callers[self.next.fetch_add(1, Relaxed) % self.callers.len()];
-        match caller.call(call).await {
+        match self.slots.call(call).await {
             Ok(Msg::Batch(b)) if b.num_rows() == rows.len() && b.num_columns() > 0 => Ok(b.column(0).clone()),
             Ok(Msg::Batch(b)) => {
                 Err(lost(&format!("{} rows replied to a call of {}", b.num_rows(), rows.len())))
@@ -336,40 +342,9 @@ fn fragment(name: &str) -> Option<FileId> {
 pub(crate) fn cell_keys(stage: &Stage, batch: &RecordBatch) -> Result<Vec<Key>> {
     let missing = |a: &String| Error::Invalid(format!("rows without argument column {a}"));
     let args = stage.args.iter().map(|a| batch.column_by_name(a).ok_or_else(|| missing(a)));
-    let args: Vec<Vec<Key>> = args.map(|a| value_keys(a?.as_ref())).collect::<Result<_>>()?;
+    let args: Vec<Vec<Key>> = args.map(|a| keys::value_keys(a?.as_ref())).collect::<Result<_>>()?;
     let row = |r: usize| args.iter().map(|a| a[r]).collect::<Vec<Key>>();
-    Ok((0..batch.num_rows()).map(|r| ir::cell_key(&stage.op.op_key, &stage.constants, &row(r))).collect())
-}
-
-/// The hash of each value of `col`, tagged by its Arrow type: fixed-width values hash their
-/// little-endian bytes, strings and binaries their bytes. Nested types are not keyed yet.
-fn value_keys(col: &dyn Array) -> Result<Vec<Key>> {
-    let data = col.to_data();
-    Ok(match col.data_type() {
-        t if t.is_primitive() => {
-            let w = t.primitive_width().expect("primitive types have a width");
-            let values = &data.buffers()[0].as_slice()[data.offset() * w..];
-            keyed(col, |r| &values[r * w..(r + 1) * w])
-        }
-        DataType::Null => keyed(col, |_| b""),
-        DataType::Boolean => keyed(col, |r| if col.as_boolean().value(r) { b"1" } else { b"0" }),
-        DataType::Utf8 => keyed(col, |r| col.as_string::<i32>().value(r).as_bytes()),
-        DataType::LargeUtf8 => keyed(col, |r| col.as_string::<i64>().value(r).as_bytes()),
-        DataType::Utf8View => keyed(col, |r| col.as_string_view().value(r).as_bytes()),
-        DataType::Binary => keyed(col, |r| col.as_binary::<i32>().value(r)),
-        DataType::LargeBinary => keyed(col, |r| col.as_binary::<i64>().value(r)),
-        DataType::BinaryView => keyed(col, |r| col.as_binary_view().value(r)),
-        t => return Err(Error::Invalid(format!("arguments of type {t} cannot be keyed yet"))),
-    })
-}
-
-fn keyed<'a>(col: &'a dyn Array, bytes: impl Fn(usize) -> &'a [u8]) -> Vec<Key> {
-    let ty = col.data_type().to_string();
-    let key = |r: usize| match col.is_null(r) {
-        true => Key::derive(Domain::Cell, &[b"value", ty.as_bytes(), b"null"]),
-        false => Key::derive(Domain::Cell, &[b"value", ty.as_bytes(), b"=", bytes(r)]),
-    };
-    (0..col.len()).map(key).collect()
+    Ok((0..batch.num_rows()).map(|r| keys::cell_key(&stage.op.op_key, &stage.constants, &row(r))).collect())
 }
 
 #[cfg(test)]

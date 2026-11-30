@@ -4,7 +4,7 @@
 //! the body mode; in arena mode the sender's arena fd rides along (SCM_RIGHTS). The dialer takes
 //! the acceptor's mode. Each side writes its outgoing bodies into its own arena and sends `Ref`s,
 //! and the peer maps that arena read-only and decodes in place. Once the reader has dropped every
-//! buffer of a `Ref`, it sends the `Ref` back on stream 0, which frees the range. Arena space is a
+//! buffer of a `Ref`, it sends a `Release` frame for it, which frees the range. Arena space is a
 //! ring of 64-byte-aligned ranges, freed in any order; a full arena makes the writer wait until a
 //! release, or until the peer is gone.
 //! Hand-written over libc: no crate in the workspace passes fds or maps a memfd.
@@ -12,7 +12,7 @@
 use crate::stream::{Event, Inlet};
 use crate::{Carrier, Faults, Link, Out, Writer, lost, read_frame};
 use arrow_buffer::Buffer;
-use fg_model::wire::{Body, Frame, Msg};
+use fg_model::wire::{Body, Encoded, Frame, Msg};
 use fg_model::{Error, Result};
 use std::collections::{BTreeMap, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -82,7 +82,7 @@ async fn read(
     }
 }
 
-/// A frame as a link event; a release on stream 0 frees its range instead.
+/// A frame as a link event; a release frees its range instead.
 fn event(
     frame: Frame,
     mine: Option<&Arena>,
@@ -90,14 +90,15 @@ fn event(
     inlet: &Inlet,
 ) -> Result<Option<Event>> {
     let corrupt = || Error::Corrupt("arena ref without an arena".into());
-    let Frame::Data { stream, seq, body } = frame else {
-        return Ok(Some(Event::Frame(frame)));
-    };
-    let (cost, buf) = match body {
-        Body::Ref { offset, .. } if stream == 0 => {
+    let (stream, seq, body) = match frame {
+        Frame::Data { stream, seq, body } => (stream, seq, body),
+        Frame::Release { offset } => {
             mine.ok_or_else(corrupt)?.free(offset);
             return Ok(None);
         }
+        frame => return Ok(Some(Event::Frame(frame))),
+    };
+    let (cost, buf) = match body {
         Body::Ref { offset, len } => {
             let theirs = theirs.ok_or_else(corrupt)?;
             (len, theirs.lease(offset, len, inlet.ctl().clone())?)
@@ -247,18 +248,14 @@ impl Arena {
         Ok(Arena { map, ring, freed })
     }
 
-    /// A body in the arena, or inline when it is bigger than the arena.
-    pub(crate) async fn body(&self, bytes: Vec<u8>) -> Result<Body> {
-        if bytes.len() > self.map.len {
-            return Ok(Body::Inline(Buffer::from_vec(bytes)));
-        }
-        let offset = self.put(&bytes).await?;
-        Ok(Body::Ref { offset, len: bytes.len() as u64 })
+    /// Whether a message of `len` bytes can go in the arena.
+    pub(crate) fn fits(&self, len: usize) -> bool {
+        len <= self.map.len
     }
 
-    /// Copies `bytes` into a free range, waiting for one, and returns its offset.
-    pub(crate) async fn put(&self, bytes: &[u8]) -> Result<u64> {
-        let len = bytes.len() as u64;
+    /// Writes the message into a free range, waiting for one, and returns its offset.
+    pub(crate) async fn put(&self, e: &Encoded) -> Result<u64> {
+        let len = e.len() as u64;
         loop {
             let freed = self.freed.notified();
             let at = match self.ring.lock().unwrap().as_mut() {
@@ -268,7 +265,7 @@ impl Arena {
             if let Some(at) = at {
                 // SAFETY: the range is in the mapping and no reader holds it until we send it.
                 let to = unsafe { self.map.ptr.as_ptr().add(at as usize) };
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to, bytes.len()) };
+                e.copy_to(unsafe { std::slice::from_raw_parts_mut(to, e.len()) });
                 return Ok(at);
             }
             freed.await;
@@ -341,8 +338,7 @@ impl Mapped {
         }
         // SAFETY: the range is inside the mapping, which the lease keeps alive.
         let ptr = unsafe { self.0.ptr.add(offset as usize) };
-        let body = Body::Ref { offset, len };
-        let release = Frame::Data { stream: 0, seq: 0, body };
+        let release = Frame::Release { offset };
         let (_map, ctl) = (self.clone(), AssertUnwindSafe(ctl));
         let lease = Lease { _map, release, ctl };
         // SAFETY: the writer leaves the range unchanged until the lease's release frees it.

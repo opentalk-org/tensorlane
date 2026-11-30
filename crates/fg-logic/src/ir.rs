@@ -1,16 +1,7 @@
-//! The graph IR: what a client submits (`Rpc::Run`), as canonical bytes, and target selection;
-//! op keys, cell keys and call seeds.
-//!
-//! Python computes the same keys (golden: `tests/testdata/keys.jsonl`):
-//! - `op_key = Key::derive(Op, [code, lock, shape])`: the walker's code digest (reached code,
-//!   constants, init arguments), the worker lockfile digest and the op shape metadata, each opaque
-//!   bytes from the client. Placement options never enter.
-//! - `cell_key = Key::derive(Cell, [op_key, constants, arg_0, …, arg_n])`: the call-site constants
-//!   and argument kinds as one opaque digest, then the hash of each argument value read.
-//! - `seed(key)`: the first 8 bytes, little-endian, of `BLAKE3("fg-seed" ‖ key)`, unframed. A row
-//!   call is seeded by its cell key, a chain by its call key and then by each closed link's key.
+//! The graph IR: what a client submits (`Rpc::Run`), as canonical bytes, and target selection.
+//! Python's `bind.graph_ir` writes the same bytes (golden: `tests/testdata/ir.json`).
 
-use fg_model::ids::{Domain, Key};
+use fg_model::ids::Key;
 use fg_model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,11 +32,31 @@ pub enum Name {
     Value(String),
 }
 
-/// An argument of a column op: a column of its own table, or a value.
+/// A bound parameter of a call.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub enum Arg {
-    Column(String),
-    Value(String),
+pub enum Param {
+    /// A column of the call's table, or a field path into it.
+    Column { column: String, fields: Vec<String> },
+    /// A value, or a field path into it.
+    Value { value: String, fields: Vec<String> },
+    /// A list or tuple holding columns.
+    List(Vec<Param>),
+    /// A dict holding columns.
+    Map(BTreeMap<String, Param>),
+    /// Anything else, by its digest.
+    Constant(Key),
+}
+
+impl Param {
+    /// The columns and values read, in order: the order of a call's argument hashes.
+    fn leaves<'a>(&'a self, out: &mut Vec<&'a Param>) {
+        match self {
+            Param::Column { .. } | Param::Value { .. } => out.push(self),
+            Param::List(ps) => ps.iter().for_each(|p| p.leaves(out)),
+            Param::Map(ps) => ps.values().for_each(|p| p.leaves(out)),
+            Param::Constant(_) => {}
+        }
+    }
 }
 
 /// An unstored column is an unnamed prerequisite: it runs inside its consumers.
@@ -57,10 +68,12 @@ pub enum Store {
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Node {
-    /// A per-row op over its table's columns and values.
+    /// A per-row op over its table's columns and values: its parameters by name and its call-site
+    /// constants digest, which `cell_key` takes.
     Column {
         op: OpSpec,
-        args: Vec<Arg>,
+        params: BTreeMap<String, Param>,
+        constants: Key,
         store: Store,
     },
     Writer,
@@ -92,11 +105,58 @@ pub struct GraphSpec {
     pub targets: BTreeSet<Target>,
 }
 
+/// What one lease runs: the job's graph and the names of its nodes. `wire::Lease` carries it as
+/// canonical bytes.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct LeaseSpec {
+    pub graph: GraphSpec,
+    pub names: Vec<Name>,
+}
+
+impl LeaseSpec {
+    pub fn encode(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("the IR serializes")
+    }
+    /// Refuses bytes that are not the canonical encoding.
+    pub fn decode(bytes: &[u8]) -> Result<LeaseSpec> {
+        let bad = |why: &dyn std::fmt::Display| Error::Invalid(format!("lease IR: {why}"));
+        let l: LeaseSpec = serde_json::from_slice(bytes).map_err(|e| bad(&e))?;
+        match l.encode() == bytes {
+            true => Ok(l),
+            false => Err(bad(&"not canonical")),
+        }
+    }
+}
+
 /// What a job runs, and the stored outputs of unlisted producers it reads instead of running.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Selection {
     pub run: BTreeSet<Name>,
     pub read: BTreeSet<Name>,
+}
+
+impl Node {
+    /// The columns and values a column op reads, parameters in name order.
+    pub fn leaves(&self) -> Vec<&Param> {
+        let mut out = vec![];
+        if let Node::Column { params, .. } = self {
+            params.values().for_each(|p| p.leaves(&mut out));
+        }
+        out
+    }
+
+    /// The columns a column op reads, each once, in leaf order.
+    pub fn columns(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = vec![];
+        for p in self.leaves() {
+            if let Param::Column { column, .. } = p
+                && !out.contains(&column.as_str())
+            {
+                out.push(column);
+            }
+        }
+        out
+    }
 }
 
 impl Name {
@@ -110,11 +170,13 @@ impl Name {
 }
 
 impl GraphSpec {
-    /// Lists a stored column `table.column = op(args)`.
+    /// Lists a stored column `table.column = op(args)`, each argument a parameter of its name,
+    /// with no constants.
     pub fn column(&mut self, table: &str, column: &str, op: &OpSpec, args: &[&str]) {
         let (table, column) = (table.to_owned(), column.to_owned());
-        let args = args.iter().map(|a| Arg::Column(a.to_string())).collect();
-        let node = Node::Column { op: op.clone(), args, store: Store::Stored };
+        let param = |a: &&str| (a.to_string(), Param::Column { column: a.to_string(), fields: vec![] });
+        let (params, constants) = (args.iter().map(param).collect(), Key::default());
+        let node = Node::Column { op: op.clone(), params, constants, store: Store::Stored };
         let target = Target::Column { table: table.clone(), column: column.clone() };
         self.list(Name::Column { table, column }, node, target);
     }
@@ -162,13 +224,21 @@ impl GraphSpec {
     /// The nodes of this graph that `name` reads. A view's inputs come from SQL planning.
     pub fn deps(&self, name: &Name) -> Vec<Name> {
         let tables: Vec<&str> = match (name, self.nodes.get(name)) {
-            (Name::Column { table, .. }, Some(Node::Column { args, .. })) => {
-                let arg = |a: &Arg| match a {
-                    Arg::Column(c) => Name::Column { table: table.clone(), column: c.clone() },
-                    Arg::Value(v) => Name::Value(v.clone()),
+            (Name::Column { table, .. }, Some(node)) => {
+                let arg = |a: &Param| match a {
+                    Param::Value { value, .. } => Name::Value(value.clone()),
+                    Param::Column { column, .. } => {
+                        Name::Column { table: table.clone(), column: column.clone() }
+                    }
+                    _ => unreachable!("leaves are columns and values"),
                 };
-                let args = args.iter().map(arg);
-                return args.filter(|n| self.nodes.contains_key(n)).collect();
+                let mut deps: Vec<Name> = vec![];
+                for n in node.leaves().into_iter().map(arg) {
+                    if self.nodes.contains_key(&n) && !deps.contains(&n) {
+                        deps.push(n);
+                    }
+                }
+                return deps;
             }
             (Name::Writer { source, .. }, _) => vec![source],
             (_, Some(Node::Value { reads, .. })) => reads.iter().map(String::as_str).collect(),
@@ -220,21 +290,6 @@ mod pairs {
     ) -> Result<BTreeMap<K, V>, D::Error> {
         Ok(Vec::<(K, V)>::deserialize(d)?.into_iter().collect())
     }
-}
-
-pub fn op_key(code: &[u8], lock: &[u8], shape: &[u8]) -> Key {
-    Key::derive(Domain::Op, &[code, lock, shape])
-}
-
-pub fn cell_key(op_key: &Key, constants: &[u8], args: &[Key]) -> Key {
-    let parts = [&op_key.0[..], constants].into_iter();
-    let parts: Vec<&[u8]> = parts.chain(args.iter().map(|a| &a.0[..])).collect();
-    Key::derive(Domain::Cell, &parts)
-}
-
-pub fn seed(key: &Key) -> u64 {
-    let hash = blake3::Hasher::new().update(b"fg-seed").update(&key.0).finalize();
-    u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap())
 }
 
 #[cfg(test)]

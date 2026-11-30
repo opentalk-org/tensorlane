@@ -58,3 +58,21 @@ async fn slots_are_reused_and_idle_ones_exit() {
     assert_eq!(state(pid), 'X', "reaped");
     procs.take("t").await.unwrap().kill().await;
 }
+
+#[tokio::test]
+async fn orphans_of_killed_workers_are_reaped() {
+    let exe = std::env::current_exe().unwrap().display().to_string();
+    let script = format!("sleep 600 & exec \"$0\" --exact {WORKER} --test-threads=1");
+    let argv = ["sh", "-c", &script, &exe].map(str::to_owned).to_vec();
+    let procs = Procs::new(vec![Launcher { lang: "t".into(), argv }], Duration::from_secs(60)).unwrap();
+    let w = procs.take("t").await.unwrap();
+    let children = format!("/proc/{0}/task/{0}/children", w.pid());
+    let mut orphan = 0;
+    fg_testkit::eventually(Duration::from_secs(5), async || {
+        orphan = std::fs::read_to_string(&children).unwrap_or_default().trim().parse().unwrap_or(0);
+        orphan != 0
+    })
+    .await;
+    w.kill().await;
+    fg_testkit::eventually(Duration::from_secs(5), async || state(orphan) == 'X').await;
+}

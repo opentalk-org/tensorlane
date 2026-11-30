@@ -29,4 +29,20 @@ async fn rewrite_versions_and_params() {
         let err = query(&store, &catalog, q).await.unwrap_err();
         assert!(matches!(err, Error::Invalid(_)), "non-queries are rejected: {q}: {err}");
     }
+    catalog.create_table("t").await.unwrap();
+    let cases = [
+        ("SELECT * FROM t", "_id"),
+        ("SELECT *, _pos FROM t AS a ORDER BY _pos", "_id,_pos"),
+        ("SELECT a.* FROM t a JOIN fg.tables USING (_id)", "_id"),
+        ("WITH t AS (SELECT _pos FROM t) SELECT * FROM t", "_pos"),
+        (
+            "SELECT * FROM (SELECT * FROM fg.versions) EXCEPT SELECT * FROM fg.versions",
+            "table_name,version,job,committed,rows,_id",
+        ),
+    ];
+    for (q, want) in cases {
+        let df = plan(&store, &catalog, q, none).await.unwrap();
+        let fields: Vec<&str> = df.schema().fields().iter().map(|f| f.name().as_str()).collect();
+        assert_eq!(fields.join(","), want, "{q}");
+    }
 }

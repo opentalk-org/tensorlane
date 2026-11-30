@@ -1,7 +1,7 @@
 use super::*;
 use crate::catalog::Catalog;
 use crate::commit::{Change, commit};
-use arrow_array::{Int64Array, StringArray};
+use arrow_array::{Int64Array, RecordBatch, StringArray};
 use fg_model::ids::{Domain, Pos};
 use fg_testkit::TempStore;
 
@@ -111,5 +111,41 @@ async fn coverage_rules() -> Result<()> {
     let sampled = coverage(e.3, &f, 3, Some("sample(0.1, seed=7)")).unwrap();
     let provenance = (sampled.files_read.as_str(), sampled.sample.as_deref());
     assert_eq!(provenance, ("f16", Some("sample(0.1, seed=7)")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn hits_reference_their_values_in_any_tables_run() -> Result<()> {
+    let e = Env::new().await?;
+    let source = e.cells(20, 1, &[0, 1, 2], &[]).await?;
+    // Table u's run on its fragment 30 computes row 0 and references rows 1 and 2 of t's run 20.
+    let u = e.2.create_table("u").await?;
+    let ids: ArrayRef = Arc::new(StringArray::from(vec!["p", "q", "r"]));
+    let pos: ArrayRef = Arc::new(Pos::to_arrow(&[Pos(vec![0]), Pos(vec![1]), Pos(vec![2])]));
+    let rows = RecordBatch::try_from_iter([("_id", ids), ("_pos", pos), ("x", ints(0..3))])?;
+    let fragment = crate::tables::write_fragment(&e.1, u, FileId(30), &rows).await?;
+    let run = CellRun {
+        fragment: FileId(30),
+        column: "y".into(),
+        op_key: key(1),
+        offsets: vec![0, 1, 2],
+        keys: vec![key(7), key(101), key(102)],
+        failed: vec![],
+        values: ints([7, 0, 0]),
+    };
+    let at = |row| Ref { table: e.3, file: FileId(20), row };
+    let f = write_with_refs(&e.1, u, FileId(31), &run, &[(1, at(1)), (2, at(2))]).await?;
+    let (table, files, deletes, job) = (u, vec![fragment, f.clone()], vec![], None);
+    commit(&e.1, &e.2, &[Change { table, files, deletes, job }]).await?;
+    e.2.set_recipe(u, "y", key(1), &Default::default()).await?;
+    let y = crate::sql::query(&e.1, &e.2, "SELECT y FROM u ORDER BY _pos").await?;
+    let y = y[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+    assert_eq!(y.values(), &[7, 10, 20], "hits read t's values");
+    assert_eq!(e.2.coverage(u).await?.len(), 1, "hits count toward coverage");
+    let stored = crate::tables::read_file(&e.1, &f.path, lance_io::ReadBatchParams::RangeFull).await?;
+    assert_eq!(stored.column_by_name("y").unwrap().null_count(), 2, "u's run stores no hit value");
+    let probed = crate::keymap::probe(&e.1, &[&f, &source], &[key(7), key(101)]).await?;
+    let files: Vec<_> = probed.iter().map(|l| l.map(|l| l.file.0)).collect();
+    assert_eq!(files, [Some(31), Some(20)], "a hit key stays served by the run that holds its value");
     Ok(())
 }

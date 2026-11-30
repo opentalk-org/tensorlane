@@ -136,7 +136,7 @@ pub trait Payload: Copy {
 }
 
 /// `_id` of user-keyed tables, `index=` entries and join spill runs: a row of a file.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Row {
     pub file: FileId,
     pub row: u32,

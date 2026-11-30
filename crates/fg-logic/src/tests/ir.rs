@@ -1,5 +1,4 @@
 use super::*;
-use serde_json::Value;
 
 fn op(name: &str) -> OpSpec {
     OpSpec { name: name.into(), op_key: Key([name.len() as u8; 16]), lang: "py".into(), entry: name.into() }
@@ -34,7 +33,8 @@ fn selection_expands_unstored_and_stops_at_stored() {
     defs.column("t", "d", &op("double"), &["x"]);
     defs.column("t", "e", &op("plus"), &["d"]);
     defs.column("t", "f", &op("f"), &["u"]);
-    let u = Node::Column { op: op("u"), args: vec![Arg::Column("x".into())], store: Store::Unstored };
+    let x = [("x".into(), Param::Column { column: "x".into(), fields: vec![] })].into();
+    let u = Node::Column { op: op("u"), params: x, constants: Key::default(), store: Store::Unstored };
     defs.nodes.insert(name("t.u"), u);
     defs.value("v", &op("total"), &["t"]);
     defs.write("m", "t");
@@ -74,51 +74,23 @@ fn ir_is_canonical() {
     let spaced = [b" ", &a.encode()[..]].concat();
     assert!(GraphSpec::decode(&spaced).is_err(), "only canonical bytes");
     assert!(GraphSpec::decode(b"{}").is_err());
-}
-
-/// The golden lines of one kind (`op`, `cell` or `seed`): its inputs and the whole line.
-fn golden(kind: &str) -> Vec<(Value, Value)> {
-    let lines = include_str!("testdata/keys.jsonl").lines();
-    let lines = lines.map(|l| serde_json::from_str::<Value>(l).unwrap());
-    lines.filter_map(|l| Some((l.get(kind)?.clone(), l))).collect()
-}
-
-fn hex(v: &Value) -> Vec<u8> {
-    let s = v.as_str().unwrap();
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
-}
-
-fn key(v: &Value) -> Key {
-    v.as_str().unwrap().parse().unwrap()
-}
-
-#[test]
-fn keys_match_golden_vectors_shared_with_python() {
-    let (ops, cells) = (golden("op"), golden("cell"));
-    assert_eq!((ops.len(), cells.len()), (4, 4));
-    let op = |i: &Value| op_key(&hex(&i["code"]), &hex(&i["lock"]), &hex(&i["shape"]));
-    for (i, line) in &ops {
-        assert_eq!(op(i), key(&line["key"]), "{line}");
-    }
-    for (i, line) in &cells {
-        let args = Vec::from_iter(i["args"].as_array().unwrap().iter().map(key));
-        assert_eq!(cell_key(&key(&i["op_key"]), &hex(&i["constants"]), &args), key(&line["key"]));
-    }
-    assert_ne!(op(&ops[0].0), op(&ops[1].0), "the lock enters the key");
-}
-
-#[test]
-fn seed_derivation_matches_golden_vectors() {
-    let seeds = golden("seed");
-    assert_eq!(seeds.len(), 5);
-    for (i, line) in &seeds {
-        assert_eq!(seed(&key(&i["key"])), line["seed_value"].as_u64().unwrap(), "{line}");
-    }
-    // A row call is seeded by its cell key; a chain by its call key, then each closed link's key;
-    // every `count=N` rank by its group's one seed. All are `seed` of a different key.
-    let (op, call) = (Key([1; 16]), Key([2; 16]));
-    let cell = cell_key(&op, b"", &[Key([3; 16])]);
-    let links = [call, Key([4; 16]), Key([5; 16])].map(|k| seed(&k));
-    assert!(links.iter().all(|s| *s != seed(&cell)) && links[0] != links[1]);
-    assert_eq!(seed(&cell), seed(&cell), "deterministic");
+    // Python's `bind.graph_ir` writes the same bytes; a call keeps its parameters and constants.
+    let golden = include_str!("testdata/ir.json").trim_end().as_bytes();
+    let g = GraphSpec::decode(golden).unwrap();
+    let Some(Node::Column { params, constants, .. }) = g.nodes.get(&name("t.y")) else { panic!() };
+    let path = |p: &Param| match p {
+        Param::Column { column: c, fields } | Param::Value { value: c, fields } => {
+            [std::slice::from_ref(c), &fields[..]].concat()
+        }
+        _ => vec![],
+    };
+    let read: Vec<String> = g.nodes[&name("t.y")].leaves().into_iter().map(|p| path(p).join(".")).collect();
+    assert_eq!(read, ["x.a", "é", "z", "total.n"]);
+    let mut other = g.clone();
+    let Some(Node::Column { constants: c, .. }) = other.nodes.get_mut(&name("t.y")) else { panic!() };
+    (c.0[0] ^= 1, assert!(params.len() == 5 && constants != c));
+    assert_ne!(other.encode(), g.encode(), "calls that differ only in a constant differ");
+    assert_eq!(g.deps(&name("t.u")), [name("t._fff071e8a7bb5123b754040b77ab8d46")]);
+    let lease = LeaseSpec { graph: g, names: vec![name("t.y")] };
+    assert_eq!(LeaseSpec::decode(&lease.encode()).unwrap(), lease);
 }

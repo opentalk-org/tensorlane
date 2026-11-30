@@ -12,14 +12,14 @@ fn t(c: &str) -> (String, String) {
     ("t".into(), c.into())
 }
 
-/// Adds an argument to column `t.c`.
-fn arg(g: &mut GraphSpec, c: &str, arg: Arg) {
-    let Some(Node::Column { args, .. }) =
+/// Adds a parameter `p` to column `t.c`.
+fn arg(g: &mut GraphSpec, c: &str, arg: Param) {
+    let Some(Node::Column { params, .. }) =
         g.nodes.get_mut(&Name::Column { table: "t".into(), column: c.into() })
     else {
         panic!()
     };
-    args.push(arg);
+    params.insert("p".into(), arg);
 }
 
 #[test]
@@ -56,7 +56,7 @@ fn core_refusal_rules() {
             |g, _| {
                 g.value("v", &op("total", 4), &["t"]);
                 g.column("t", "y", &op("y", 5), &[]);
-                arg(g, "y", Arg::Value("v".into()));
+                arg(g, "y", Param::Value { value: "v".into(), fields: vec![] });
             },
             "t.y waits on value v, which reads its own table t",
         ),

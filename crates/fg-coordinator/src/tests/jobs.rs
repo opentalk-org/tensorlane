@@ -48,3 +48,32 @@ async fn job_state_machine() {
     catalog.fail_unfinished().await.unwrap();
     assert_eq!(catalog.job(c).await.unwrap().unwrap().status, Failed);
 }
+
+#[tokio::test]
+async fn failure_records_become_one_errors_change() {
+    let s = fg_testkit::TempStore::default();
+    let store = Store::new(std::sync::Arc::new(s.faults.clone()), &s.url).unwrap();
+    let catalog = Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
+    let blocks = crate::blocks::Blocks::new(catalog.clone());
+    let (job, op) = (JobId(3), |_: JobId, c: &str| Some(format!("{c}_op")));
+    let text =
+        |v: &str| std::sync::Arc::new(arrow_array::StringArray::from(vec![v])) as arrow_array::ArrayRef;
+    let columns = [
+        ("_id", "r3"),
+        ("column", "y"),
+        ("error_type", "ValueError"),
+        ("message", "x is 3"),
+        ("traceback", "tb"),
+    ];
+    let records = arrow_array::RecordBatch::try_from_iter(columns.map(|(c, v)| (c, text(v)))).unwrap();
+    let empty = records.slice(0, 0);
+    assert!(errors(&store, &catalog, &blocks, &[(job, &empty)], op).await.unwrap().is_none());
+    let change = errors(&store, &catalog, &blocks, &[(job, &records)], op).await.unwrap().unwrap();
+    fg_store::tables::commit(&store, &catalog, &[change]).await.unwrap();
+    let q = "SELECT concat(job, ' ', op, ' ', message) FROM fg.errors";
+    let got = sql::query(&store, &catalog, q).await.unwrap();
+    assert_eq!(
+        got[0].column(0).as_any().downcast_ref::<arrow_array::StringArray>().unwrap().value(0),
+        "job-3 y_op x is 3"
+    );
+}

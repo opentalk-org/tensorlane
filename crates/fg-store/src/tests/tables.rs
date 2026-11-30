@@ -2,6 +2,7 @@ use super::*;
 use crate::catalog::Catalog;
 use crate::commit::commit;
 use arrow_array::{Int64Array, StringArray, cast::AsArray};
+use fg_model::ids::Key;
 use fg_testkit::TempStore;
 use futures::TryStreamExt;
 use lance::deps::datafusion::arrow::compute::concat_batches;
@@ -79,7 +80,7 @@ async fn a_failed_round_can_be_retried() -> Result<()> {
             deletes: vec![],
             job: None,
         },
-        Change { table: u, files: vec![e.write(u, 16, &["c"], &[&[1]]).await?], deletes: vec![], job: None },
+        Change { table: u, files: vec![e.write(u, 18, &["c"], &[&[1]]).await?], deletes: vec![], job: None },
     ];
     // t's manifest and u's first (empty) one land; u's second does not.
     let second = format!("{}/_versions/{}.manifest", e.1.table_path(u), u64::MAX - 2);
@@ -90,5 +91,49 @@ async fn a_failed_round_can_be_retried() -> Result<()> {
     let q = "SELECT _id FROM t UNION ALL SELECT _id FROM u ORDER BY _id";
     let ids = crate::sql::query(&e.1, &e.2, q).await?;
     assert_eq!(ids[0].column(0).as_string::<i32>().iter().flatten().collect::<Vec<_>>(), ["a", "b", "c"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn commits_read_no_manifest_they_know() -> Result<()> {
+    let e = Env::new().await;
+    let (f, g) = (e.write(e.3, 16, &["a"], &[&[1]]).await?, e.write(e.3, 17, &["b"], &[&[2]]).await?);
+    e.0.faults.take_requests();
+    // The first commit writes an empty version and then the fragment's; the second deletes a row.
+    e.commit(vec![f], vec![]).await?;
+    e.commit(vec![g], vec![RowAddr::new(FileId(16), 0)]).await?;
+    let requests: Vec<_> = e.0.faults.take_requests().into_iter().map(|r| (r.op, r.path)).collect();
+    let manifest = |v: u64| (fg_testkit::Op::Put, format!("tables/1/_versions/{}.manifest", u64::MAX - v));
+    assert_eq!(requests, [manifest(1), manifest(2), manifest(3)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fragment_rows_carry_addresses_and_cells_without_a_catalog() -> Result<()> {
+    let e = Env::new().await;
+    e.put(16, &["a", "b", "c"], &[&[1], &[2], &[3]]).await?;
+    let op = Key([7; 16]);
+    let run = fg_model::formats::CellRun {
+        fragment: FileId(16),
+        column: "y".into(),
+        op_key: op,
+        offsets: vec![0, 2],
+        keys: vec![Key([1; 16]), Key([2; 16])],
+        failed: vec![],
+        values: Arc::new(Int64Array::from(vec![10, 30])),
+    };
+    e.2.set_recipe(e.3, "y", op, &Default::default()).await?;
+    let cells = crate::cellrun_io::write(&e.1, e.3, FileId(17), &run).await?;
+    e.commit(vec![cells], vec![RowAddr::new(FileId(16), 1)]).await?;
+    let v = e.2.head(e.3).await?.unwrap();
+    let (files, recipes) = (e.2.files(e.3, v).await?, e.2.recipes(e.3).await?);
+    let rows = fragment_rows(&e.1, e.3, v, FileId(16), files, recipes).await?;
+    let rows: Vec<RecordBatch> = rows.try_collect().await?;
+    let rows = concat_batches(&rows[0].schema(), &rows)?;
+    let names: Vec<String> = rows.schema().fields().iter().map(|f| f.name().clone()).collect();
+    assert_eq!(names.join(","), "_id,_pos,x,y,_rowaddr");
+    let addr = rows.column(4).as_primitive::<arrow_array::types::UInt64Type>().values().to_vec();
+    assert_eq!(addr, [0, 2].map(|o| u64::from(RowAddr::new(FileId(16), o))), "the deleted row is gone");
+    assert_eq!(rows.column(3).as_primitive::<arrow_array::types::Int64Type>().values(), &[10, 30]);
     Ok(())
 }

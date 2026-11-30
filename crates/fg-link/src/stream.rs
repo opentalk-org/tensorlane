@@ -1,7 +1,7 @@
 //! Streams over any carrier.
 //!
 //! Stream ids carry the opener's side in the low bit, so both ends open without colliding; id 0 is
-//! the link's own. Each direction of a stream numbers its data, close and failure by `seq`, and the
+//! never a stream. Each direction of a stream numbers its data, close and failure by `seq`, and the
 //! reader delivers them once, in seq order. A sender takes credit for each message's bytes from its
 //! stream (`STREAM_CREDIT`) and its link (`LINK_CREDIT`); the reader grants it back when the
 //! application receives the message. Credit grants and arena releases come from sync contexts
@@ -129,7 +129,9 @@ impl Inlet {
             Event::Frame(Frame::Fail { stream, seq, reason }) => {
                 (stream, seq, Item::End(End::Failed(reason)))
             }
-            Event::Frame(Frame::Data { .. }) => unreachable!("carriers deliver data as Event::Msg"),
+            Event::Frame(Frame::Data { .. } | Frame::Release { .. }) => {
+                unreachable!("carriers deliver data as Event::Msg and free released refs")
+            }
         };
         let halves = core.halves.lock().unwrap();
         match (halves.get(&stream), item) {

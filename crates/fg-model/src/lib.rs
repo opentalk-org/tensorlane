@@ -6,6 +6,7 @@ extern crate fg_deps_dylib;
 
 pub mod config;
 pub mod formats;
+pub mod frame;
 pub mod ids;
 pub mod record;
 pub mod wire;

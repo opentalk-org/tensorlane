@@ -200,24 +200,7 @@ Every crate may use any crate below it. `fg-py` also links `fg-model`, `fg-logic
 6. **Ownership has three levels.** Store: `_coordinator.lock` by conditional PUT, 30 s TTL, renewed every 10 s off the commit path. The owner stops committing at TTL − 5 s, and a new owner waits one TTL. Table: a write token. Editable tables are owned by organization tokens. Lease: the generation.
 7. **Restart and restore are one reconcile.** Load the newest snapshot (possibly empty), then re-adopt every complete round newer than it from the `{job, round}` properties on manifests. Overwrite a Lance version past the reconciled head with the head's content. Running jobs are failed (owner decision). SQLite is snapshotted every 60 s with online backup and zstd to `_catalog/snapshots/`, and a conditional write advances `head.json`.
 
-**Round trips at 150 ms per hop** (one RTT = 150 ms; a one-way hop counts ½). The catalog is local to the coordinator (SQLite, or Postgres on its LAN). A remote Postgres adds +1 to every round and fact phase, outside the floor.
-
-| Path | Sequential RTT | Floor | Ratio |
-| --- | ---: | ---: | ---: |
-| Submit → job id (bundle inline ≤1 MiB) | 1 | 1 | 100% |
-| Hit-only rerun: 4 batched fact phases on the local catalog and head cache, no lease | 1 | 1 | 100% |
-| Node part durable: data PUT (run in tail) 1, publish ½, manifest and deletion PUTs 1 | 2.5 | 2 | 80% |
-| D-hop in-job chain, last hop durable | 2.5 | 2 | 80% |
-| First committed output: submit 1, lease ½, read 1, probe 1, PUT 1, publish ½, commit 1 | 6 + compute + interval | 5 | 83% |
-| `append`, small: client→coordinator 1; data, manifest and deletion PUTs together 1 | 2 | 2 | 100% |
-| `update`/`delete` by id: coordinator 1, `_id` page 0 warm / 1 cold, take of the old row and its carried cells 1, PUTs 1 | 3 / 4 | 3 / 4 | 100% |
-| Cache probe, new rows: Bloom block and run page in parallel 0 warm / 1 cold, value take 1 | 1 / 2 | 1 / 2 | 100% |
-| SQL warm / cold (footers in the head cache, parallel page GETs) | 1 / 2 | 1 / 2 | 100% |
-| Actor call (direct to the node, 64 pipelined) | 1 | 1 | 100% |
-| Actor call with a checkpoint reply (+ PUT, publish, manifest, ack) | 4 | 3 | 75%; risk 9 |
-| Follow: edit → derived row durable | 6 + compute + interval | 5 | 83% |
-| Relet consumer back to the live tail | +1 round | — | recovery only |
-| Blob range: cached / peer / cold | <1 ms / 1 / 1 | 0 / 1 / 1 | ≥80% |
+**Requests and round trips** per action, against a plain script and the minimum, are in [requests.md](requests.md).
 
 ## 4. Failure cases from reviews A–H → v4.2
 

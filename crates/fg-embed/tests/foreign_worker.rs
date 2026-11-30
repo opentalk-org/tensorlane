@@ -2,7 +2,7 @@
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_array::{cast::AsArray, types::Int64Type};
 use fg_embed::{Config, Embed};
-use fg_logic::ir::{self as opkey, GraphSpec, OpSpec};
+use fg_logic::ir::{GraphSpec, OpSpec};
 use fg_model::{ids::Key, record::JobState, wire::Msg};
 use fg_store::{catalog::Catalog, objstore::Store};
 use fg_testkit::TempStore;
@@ -14,7 +14,7 @@ async fn serve(link: fg_link::Link) {
         tokio::spawn(async move {
             while let Some(Msg::Call(call)) = s.recv().await.unwrap() {
                 assert_eq!((call.op_key, &*call.entry), (Key([7; 16]), "double"));
-                assert_eq!(call.seed, opkey::seed(&call.call_key));
+                assert_eq!(call.seed, fg_logic::keys::seed(&call.call_key));
                 let x = call.args.column(0).as_primitive::<Int64Type>().values();
                 let y: ArrayRef = Arc::new(Int64Array::from_iter_values(x.iter().map(|x| 2 * x)));
                 let reply = match x.contains(&3) {

@@ -5,22 +5,36 @@
 //! run, in the same version as the delete (`commit::reinsert`).
 
 use crate::catalog::Catalog;
+use crate::keymap::{self, Run};
 use crate::objstore::{Sink, Store};
 use crate::{Ctx, overlay};
-use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, cast::AsArray};
+use arrow_array::{
+    Array, ArrayRef, ListArray, RecordBatch, StringArray, UInt32Array, UInt64Array, cast::AsArray,
+};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use bytes::Bytes;
 use fg_model::formats::{self, Row};
 use fg_model::ids::{Domain, FileId, Key, Pos, RowAddr, TableId, pos_type};
+use fg_model::record::{File, Recipe};
 use fg_model::{Error, Result};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
-use lance::deps::datafusion::arrow::compute::cast;
+use lance::deps::datafusion::arrow::compute::{cast, concat_batches};
 use lance::deps::datafusion::prelude::SessionContext;
+use lance::table::format::Fragment;
+use lance_core::cache::LanceCache;
+use lance_core::utils::deletion::DeletionVector;
+use lance_encoding::decoder::FilterExpression;
+use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_file::version::ConcreteFileVersion;
+use lance_io::ReadBatchParams;
 use lance_io::object_writer::WriteResult;
+use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::utils::CachedFileSize;
+use lance_table::io::deletion::read_deletion_file;
 use object_store::path::Path;
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -193,22 +207,103 @@ pub async fn scan(
     Ok(stream.map_err(|e| Error::Failed(e.to_string())).boxed())
 }
 
+/// The visible rows of fragment `fragment` of `t` at `version`, in `_pos` order: every column, the
+/// computed ones overlaid from the committed `files` under the current `recipes` as SQL reads them,
+/// then the row addresses (`_rowaddr`). It needs no catalog: a lease carries the rest.
+pub async fn fragment_rows(
+    store: &Store,
+    t: TableId,
+    version: u64,
+    fragment: FileId,
+    files: Vec<File>,
+    recipes: Vec<Recipe>,
+) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+    Ok(overlay::fragment(store, t, version, fragment, files, recipes).await?.boxed())
+}
+
 /// The visible rows of `t` at its head with their addresses (`_rowaddr`), data columns only, in
-/// fragment order, filtered by a Lance SQL predicate; for edits.
+/// fragment order; for literal sync, which compares the whole table.
 pub async fn addressed(
     store: &Store,
     catalog: &Catalog,
     t: TableId,
-    filter: Option<&str>,
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
     let Some(v) = catalog.head(t).await? else { return Ok(futures::stream::empty().boxed()) };
     let ds = store.dataset(t, v).await?;
-    let mut scan = ds.scan();
-    if let Some(f) = filter {
-        scan.filter(f).ctx("scan")?;
-    }
-    let rows = scan.with_row_address().try_into_stream().await.ctx("scan")?;
+    let rows = ds.scan().with_row_address().try_into_stream().await.ctx("scan")?;
     Ok(rows.map_err(|e| Error::Failed(format!("scan: {e}"))).boxed())
+}
+
+/// The visible rows of `t` at its head whose `_id` is one of `ids`, data columns and `_rowaddr`,
+/// by fragment; `None` before the first version. Each id is probed in the fragments' `_id`
+/// key-map runs, newest first, and only the rows found are read: no `_id` column is scanned.
+pub async fn by_id(
+    store: &Store,
+    catalog: &Catalog,
+    t: TableId,
+    ids: &[&str],
+) -> Result<Option<RecordBatch>> {
+    let Some(v) = catalog.head(t).await? else { return Ok(None) };
+    let manifest = store.manifest(t, v).await?;
+    let fragment = |id: FileId| manifest.fragments.iter().find(|f| f.id == id.0);
+    let files = catalog.files(t, v).await?;
+    let runs = files.iter().rev().filter(|f| f.id == f.fragment && fragment(f.id).is_some());
+    let run =
+        |f: &File| Run { path: file_path(store, t, &format!("f{}", f.id.0)), tail: f.tail_start..f.tail_end };
+    let runs: Vec<Run> = runs.map(run).collect();
+    let keys = id_keys(&StringArray::from_iter_values(ids))?;
+    let mut found: BTreeMap<FileId, Vec<u32>> = BTreeMap::new();
+    for row in keymap::lookup::<Row>(store, &runs, &keys).await?.into_iter().flatten() {
+        found.entry(row.file).or_default().push(row.row);
+    }
+    let mut batches = vec![];
+    for (id, mut offsets) in found {
+        let deleted = deletions(store, t, fragment(id).expect("probed runs are live")).await?;
+        offsets.retain(|o| !deleted.as_ref().is_some_and(|d| d.contains(*o)));
+        offsets.sort();
+        if offsets.is_empty() {
+            continue;
+        }
+        let path = file_path(store, t, &format!("f{}", id.0));
+        let rows =
+            read_file(store, &path, ReadBatchParams::Indices(UInt32Array::from(offsets.clone()))).await?;
+        let addr = offsets.iter().map(|o| u64::from(RowAddr::new(id, *o)));
+        let mut columns: Vec<(String, ArrayRef)> = rows
+            .schema()
+            .fields()
+            .iter()
+            .zip(rows.columns())
+            .map(|(f, c)| (f.name().clone(), c.clone()))
+            .collect();
+        columns.push(("_rowaddr".into(), Arc::new(UInt64Array::from_iter_values(addr))));
+        batches.push(RecordBatch::try_from_iter(columns)?);
+    }
+    match batches.first() {
+        Some(b) => Ok(Some(concat_batches(&b.schema(), &batches)?)),
+        None => Ok(Some(RecordBatch::new_empty(Arc::new(Schema::empty())))),
+    }
+}
+
+/// The deleted rows of fragment `f` of `t`; inline deletion vectors cost no request.
+pub(crate) async fn deletions(store: &Store, t: TableId, f: &Fragment) -> Result<Option<DeletionVector>> {
+    let Some(file) = &f.deletion_file else { return Ok(None) };
+    let base = Path::from(store.table_path(t));
+    Ok(Some(read_deletion_file(f.id, file, &base, store.lance()).await.ctx("deletions")?))
+}
+
+/// The rows `params` of the Lance file at `path`, all columns.
+pub(crate) async fn read_file(store: &Store, path: &Path, params: ReadBatchParams) -> Result<RecordBatch> {
+    let lance = store.lance().clone();
+    let config = SchedulerConfig::max_bandwidth(&lance);
+    let file =
+        ScanScheduler::new(lance, config).open_file(path, &CachedFileSize::unknown()).await.ctx("read")?;
+    let options = FileReaderOptions::default();
+    let cache = LanceCache::no_cache();
+    let reader = FileReader::try_open(file, None, Arc::default(), &cache, options).await.ctx("read")?;
+    let stream = reader.read_stream(params, 64 * 1024, 4, FilterExpression::no_filter()).await.ctx("read")?;
+    let batches: Vec<RecordBatch> = stream.try_collect().await.ctx("read")?;
+    let schema = Arc::new(Schema::from(reader.schema().as_ref()));
+    Ok(concat_batches(&schema, &batches)?)
 }
 
 /// The rows deleted between versions `from` and `to` of `t`: each address and its `_pos`.

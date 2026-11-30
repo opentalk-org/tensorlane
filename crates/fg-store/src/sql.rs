@@ -11,7 +11,11 @@ use arrow_array::RecordBatch;
 use async_trait::async_trait;
 use datafusion::catalog::{SchemaProvider, TableProvider};
 use datafusion::error::{DataFusionError, Result as DfResult};
-use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
+use datafusion::prelude::{DataFrame, SQLOptions, SessionConfig, SessionContext};
+use datafusion::sql::parser::Statement as DfStatement;
+use datafusion::sql::sqlparser::ast::{ExcludeSelectItem, Ident, ObjectName, Query, Select, SelectItem};
+use datafusion::sql::sqlparser::ast::{SelectItemQualifiedWildcardKind, SetExpr, TableFactor};
+use datafusion::sql::sqlparser::ast::{VisitMut, VisitorMut, WildcardAdditionalOptions};
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer, Word};
@@ -19,6 +23,7 @@ use fg_model::ids::{JobId, TableId};
 use fg_model::{Error, Result};
 use lance::deps::datafusion;
 use serde_json::Value;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 /// Query parameters, bound as literals.
@@ -162,11 +167,11 @@ pub async fn context(store: &Store, catalog: &Catalog) -> Result<SessionContext>
     // Strings stay `Utf8`, as stored and as clients read them.
     let config = SessionConfig::new().set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false);
     let mut ctx = SessionContext::new_with_config(config);
-    let names = catalog.tables().await?.into_iter().map(|t| t.name).collect();
+    let names = catalog.tables().await?.into_iter().map(|t| t.name).filter(|n| n != system::ERRORS).collect();
     let tables = Tables { store: store.clone(), catalog: catalog.clone(), names };
     let default = ctx.catalog("datafusion").expect("the default catalog exists");
     default.register_schema("public", Arc::new(tables)).ctx("sql")?;
-    default.register_schema("fg", Arc::new(system::Fg::new(catalog.clone()))).ctx("sql")?;
+    default.register_schema("fg", Arc::new(system::Fg::new(store.clone(), catalog.clone()))).ctx("sql")?;
     functions::register(&mut ctx)?;
     Ok(ctx)
 }
@@ -182,12 +187,118 @@ pub async fn query_with(
     q: &str,
     params: &Params,
 ) -> Result<Vec<RecordBatch>> {
+    plan(store, catalog, q, params).await?.collect().await.ctx("sql")
+}
+
+/// The planned query; only queries plan.
+pub(crate) async fn plan(store: &Store, catalog: &Catalog, q: &str, params: &Params) -> Result<DataFrame> {
     let ctx = context(store, catalog).await?;
     let only_queries =
         SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
-    let df = ctx.sql_with_options(&rewrite(q, params)?, only_queries).await;
-    let df = df.map_err(|e| Error::Invalid(e.to_string()))?;
-    df.collect().await.ctx("sql")
+    let invalid = |e: DataFusionError| Error::Invalid(e.to_string());
+    let state = ctx.state();
+    let dialect = state.config().options().sql_parser.dialect;
+    let mut statement = state.sql_to_statement(&rewrite(q, params)?, &dialect).map_err(invalid)?;
+    if let DfStatement::Statement(s) = &mut statement {
+        let _ = s.visit(&mut Hide::default());
+    }
+    let plan = state.statement_to_plan(statement).await.map_err(invalid)?;
+    only_queries.verify_plan(&plan).map_err(invalid)?;
+    ctx.execute_logical_plan(plan).await.map_err(invalid)
+}
+
+/// The system columns `*` leaves out of a stored table (sql.md); they are read by name.
+const HIDDEN: &str = "_pos";
+
+/// Rewrites `*` and `t.*` over stored tables to leave out `HIDDEN`. Names a `WITH` defines are
+/// not stored tables.
+#[derive(Default)]
+struct Hide {
+    ctes: Vec<String>,
+}
+
+impl VisitorMut for Hide {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+        let ctes = q.with.iter().flat_map(|w| &w.cte_tables).map(|c| c.alias.name.value.clone());
+        self.ctes.extend(ctes);
+        self.body(&mut q.body);
+        ControlFlow::Continue(())
+    }
+}
+
+impl Hide {
+    fn body(&self, body: &mut SetExpr) {
+        match body {
+            SetExpr::Select(s) => self.select(s),
+            SetExpr::SetOperation { left, right, .. } => {
+                self.body(left);
+                self.body(right);
+            }
+            _ => {}
+        }
+    }
+
+    /// The name `*` qualifies a relation by, and whether it is a stored table.
+    fn relation(&self, r: &TableFactor) -> Option<(String, bool)> {
+        let TableFactor::Table { name, alias, .. } = r else {
+            let alias = match r {
+                TableFactor::Derived { alias, .. } => alias.as_ref(),
+                _ => None,
+            };
+            return Some((alias?.name.to_string(), false));
+        };
+        let cte = matches!(&name.0[..], [n] if self.ctes.contains(&n.to_string()));
+        Some((alias.as_ref().map_or_else(|| name.to_string(), |a| a.name.to_string()), !cte))
+    }
+
+    fn select(&self, s: &mut Select) {
+        let from = s
+            .from
+            .iter()
+            .flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)));
+        let relations: Option<Vec<(String, bool)>> = from.map(|r| self.relation(r)).collect();
+        let Some(relations) = relations.filter(|r| r.iter().any(|r| r.1)) else { return };
+        let mut items = vec![];
+        for item in s.projection.drain(..) {
+            match item {
+                SelectItem::Wildcard(o) if relations.len() == 1 => items.push(SelectItem::Wildcard(hide(o))),
+                SelectItem::Wildcard(o) => items.extend(relations.iter().map(|(q, stored)| {
+                    let o = if *stored { hide(o.clone()) } else { o.clone() };
+                    let name = ObjectName::from(vec![Ident::new(q)]);
+                    SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), o)
+                })),
+                SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o)
+                    if relations.iter().any(|r| r.1 && r.0 == n.to_string()) =>
+                {
+                    items.push(SelectItem::QualifiedWildcard(
+                        SelectItemQualifiedWildcardKind::ObjectName(n),
+                        hide(o),
+                    ))
+                }
+                item => items.push(item),
+            }
+        }
+        s.projection = items;
+    }
+}
+
+/// `o` excluding `HIDDEN` too.
+fn hide(mut o: WildcardAdditionalOptions) -> WildcardAdditionalOptions {
+    let hidden = ObjectName::from(vec![Ident::new(HIDDEN)]);
+    o.opt_exclude = Some(match o.opt_exclude.take() {
+        None => ExcludeSelectItem::Single(hidden),
+        Some(ExcludeSelectItem::Single(n)) if n == hidden => ExcludeSelectItem::Single(n),
+        Some(ExcludeSelectItem::Single(n)) => ExcludeSelectItem::Multiple(vec![n, hidden]),
+        Some(ExcludeSelectItem::Multiple(mut v)) => {
+            if !v.contains(&hidden) {
+                v.push(hidden);
+            }
+            ExcludeSelectItem::Multiple(v)
+        }
+    });
+    o
 }
 
 #[cfg(test)]

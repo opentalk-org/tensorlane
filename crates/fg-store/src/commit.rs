@@ -8,7 +8,7 @@ use crate::Ctx;
 use crate::catalog::{Advance, Catalog};
 use crate::cellrun_io;
 use crate::objstore::Store;
-use crate::tables::{FileKind, FileRef, VERSION, write_fragment};
+use crate::tables::{FileKind, FileRef, VERSION, deletions, write_fragment};
 use arrow_array::RecordBatch;
 use fg_model::formats::CellRun;
 use fg_model::ids::{FileId, JobId, RowAddr, TableId};
@@ -17,7 +17,7 @@ use fg_model::{Error, Result};
 use futures::future::try_join_all;
 use lance::dataset::transaction::{Operation, Transaction};
 use lance::datatypes::Schema;
-use lance::table::format::{DataFile, Fragment, ManifestBuildConfig};
+use lance::table::format::{DataFile, Fragment, Manifest, ManifestBuildConfig};
 use lance_core::utils::deletion::DeletionVector;
 use lance_table::io::commit::write_manifest_file_to_path;
 use lance_table::io::commit::{CommitHandler, ManifestNamingScheme, UnsafeCommitHandler};
@@ -26,6 +26,7 @@ use object_store::path::Path;
 use std::collections::BTreeMap;
 use std::num::NonZero;
 use std::ops::Range;
+use std::sync::Arc;
 
 /// Deletion vectors up to this size live in the manifest, so they cost no PUT.
 const INLINE_DELETIONS: usize = 64 << 10;
@@ -40,18 +41,22 @@ pub struct Change {
     pub job: Option<JobId>,
 }
 
-/// Commits every change of the round in one catalog transaction.
+/// Commits every change of the round in one catalog transaction. The manifests build on the heads
+/// this store knows, so a commit reads none back.
 pub async fn commit(store: &Store, catalog: &Catalog, round: &[Change]) -> Result<()> {
-    let advances = try_join_all(round.iter().map(|c| manifest(store, catalog, c))).await?;
-    catalog.commit(&advances).await
+    let steps = try_join_all(round.iter().map(|c| manifest(store, catalog, c))).await?;
+    let (advances, heads): (Vec<Advance>, Vec<Arc<Manifest>>) = steps.into_iter().unzip();
+    catalog.commit(&advances).await?;
+    round.iter().zip(heads).for_each(|(c, m)| store.committed(c.table, m));
+    Ok(())
 }
 
 async fn put_manifest(
     store: &Store,
     base: &Path,
     tx: Transaction,
-    current: Option<&lance::table::format::Manifest>,
-) -> Result<u64> {
+    current: Option<&Manifest>,
+) -> Result<Manifest> {
     let config = ManifestBuildConfig::new().with_disable_transaction_file(true);
     let (mut manifest, indices) = tx.build_manifest(current, vec![], "", &config).ctx("manifest")?;
     let put = UnsafeCommitHandler.commit(
@@ -64,16 +69,16 @@ async fn put_manifest(
         None,
     );
     put.await.map_err(|e| Error::Failed(format!("manifest: {e:?}")))?;
-    Ok(manifest.version)
+    Ok(manifest)
 }
 
-/// Writes the manifest of `c` and returns its catalog step.
-async fn manifest(store: &Store, catalog: &Catalog, c: &Change) -> Result<Advance> {
+/// Writes the manifest of `c` and returns its catalog step and the new head.
+async fn manifest(store: &Store, catalog: &Catalog, c: &Change) -> Result<(Advance, Arc<Manifest>)> {
     let head = catalog.head(c.table).await?;
     let base = Path::from(store.table_path(c.table));
     let fragments = c.files.iter().filter(|f| f.kind == FileKind::Fragment);
-    let read = match head {
-        Some(v) => v,
+    let old = match head {
+        Some(v) => store.manifest(c.table, v).await?,
         None => {
             let first = fragments
                 .clone()
@@ -86,22 +91,20 @@ async fn manifest(store: &Store, catalog: &Catalog, c: &Change) -> Result<Advanc
                 config_upsert_values: None,
                 initial_bases: None,
             };
-            put_manifest(store, &base, Transaction::new(0, op, None), None).await?
+            Arc::new(put_manifest(store, &base, Transaction::new(0, op, None), None).await?)
         }
     };
-    let ds = store.dataset(c.table, read).await?;
-    let new = fragments.map(|f| data_file(ds.schema(), f)).collect::<Result<Vec<_>>>()?;
+    let (read, fragment) = (old.version, |id: u64| old.fragments.iter().find(|f| f.id == id));
+    let new = fragments.map(|f| data_file(&old.schema, f)).collect::<Result<Vec<_>>>()?;
     let mut deletes: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
     for a in &c.deletes {
         deletes.entry(a.file().0).or_default().push(a.offset());
     }
     let (mut updated, mut removed) = (vec![], vec![]);
     for (id, offsets) in deletes {
-        let f = ds.get_fragment(id as usize).ok_or_else(|| Error::NotFound(format!("fragment {id}")))?;
-        let old = f.get_deletion_vector().await.ctx("deletions")?;
-        let old = old.iter().flat_map(|dv| dv.to_sorted_iter());
-        let dv: DeletionVector = old.chain(offsets).collect();
-        let mut meta = f.metadata().clone();
+        let mut meta = fragment(id).ok_or_else(|| Error::NotFound(format!("fragment {id}")))?.clone();
+        let old = deletions(store, c.table, &meta).await?;
+        let dv: DeletionVector = old.iter().flat_map(|dv| dv.to_sorted_iter()).chain(offsets).collect();
         if Some(dv.len()) == meta.physical_rows {
             removed.push(id);
             continue;
@@ -125,10 +128,11 @@ async fn manifest(store: &Store, catalog: &Catalog, c: &Change) -> Result<Advanc
             updated_fragment_offsets: None,
         },
     };
-    let to = put_manifest(store, &base, Transaction::new(read, op, None), Some(ds.manifest())).await?;
+    let head_manifest = put_manifest(store, &base, Transaction::new(read, op, None), Some(&old)).await?;
+    let to = head_manifest.version;
     let rows_of = |id: FileId| {
         let new = new.iter().find(|f| f.id == id.0).and_then(|f| f.physical_rows);
-        new.or_else(|| ds.get_fragment(id.0 as usize).and_then(|f| f.metadata().physical_rows))
+        new.or_else(|| fragment(id.0).and_then(|f| f.physical_rows))
     };
     let mut files = vec![];
     let mut coverage = vec![];
@@ -155,7 +159,8 @@ async fn manifest(store: &Store, catalog: &Catalog, c: &Change) -> Result<Advanc
         coverage.extend(rows.and_then(|rows| cellrun_io::coverage(c.table, f, rows, None)));
     }
     let rows = new.iter().filter_map(|f| f.physical_rows).sum::<usize>() as u64;
-    Ok(Advance { table: c.table, from: head, to, rows, job: c.job, files, coverage })
+    let advance = Advance { table: c.table, from: head, to, rows, job: c.job, files, coverage };
+    Ok((advance, Arc::new(head_manifest)))
 }
 
 /// The Lance fragment of a written data file, its fields mapped to the table's field ids.

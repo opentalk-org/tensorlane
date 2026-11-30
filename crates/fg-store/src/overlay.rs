@@ -20,8 +20,8 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use fg_model::formats::CellRun;
-use fg_model::ids::{Key, TableId};
-use fg_model::record::File;
+use fg_model::ids::{FileId, Key, TableId};
+use fg_model::record::{self, File};
 use fg_model::{Error, Result};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance::Dataset;
@@ -60,9 +60,25 @@ impl OverlayTable {
             Some(v) => Some(v),
             None => catalog.head(t).await?,
         };
-        let (ds, files) = match version {
-            Some(v) => (Some(Arc::new(store.dataset(t, v).await?)), catalog.files(t, v).await?),
-            None => (None, vec![]),
+        let files = match version {
+            Some(v) => catalog.files(t, v).await?,
+            None => vec![],
+        };
+        OverlayTable::new(store, t, version, files, catalog.recipes(t).await?).await
+    }
+
+    /// Table `t` at `version` (`None` before its first commit) with its committed `files` and
+    /// current `recipes`: no catalog.
+    async fn new(
+        store: &Store,
+        t: TableId,
+        version: Option<u64>,
+        files: Vec<File>,
+        current: Vec<record::Recipe>,
+    ) -> Result<OverlayTable> {
+        let ds = match version {
+            Some(v) => Some(Arc::new(store.dataset(t, v).await?)),
+            None => None,
         };
         let mut fields: Vec<Field> = match &ds {
             Some(ds) => Schema::from(ds.schema()).fields.iter().map(|f| f.as_ref().clone()).collect(),
@@ -73,7 +89,7 @@ impl OverlayTable {
         };
         let data = fields.len();
         let mut recipes = vec![];
-        for r in catalog.recipes(t).await? {
+        for r in current {
             let typed = files
                 .iter()
                 .rev()
@@ -86,6 +102,40 @@ impl OverlayTable {
         let schema = Arc::new(Schema::new(fields));
         Ok(OverlayTable { store: store.clone(), ds, schema, data, recipes, files: Arc::new(files) })
     }
+
+    /// One fragment's partition over the columns `projection`, with `_rowaddr` last when `addr`.
+    fn part(&self, f: Fragment, projection: Vec<usize>, addr: bool) -> DfResult<Part> {
+        let mut fields = self.schema.project(&projection)?.fields().to_vec();
+        if addr {
+            fields.push(Arc::new(Field::new(ADDR, DataType::UInt64, false)));
+        }
+        let ds = self.ds.clone().expect("fragments come from a dataset");
+        let (store, files, data, recipes) =
+            (self.store.clone(), self.files.clone(), self.data, self.recipes.clone());
+        let schema = Arc::new(Schema::new(fields));
+        Ok(Part { store, ds, fragment: f, files, data, recipes, projection, schema, addr })
+    }
+}
+
+const ADDR: &str = "_rowaddr";
+
+/// The rows of `fragment` of `t` at `version` with their addresses: every column, computed ones
+/// overlaid from `files` under `recipes`, then `_rowaddr`.
+pub(crate) async fn fragment(
+    store: &Store,
+    t: TableId,
+    version: u64,
+    fragment: FileId,
+    files: Vec<File>,
+    recipes: Vec<record::Recipe>,
+) -> Result<impl futures::Stream<Item = Result<RecordBatch>> + use<>> {
+    let table = OverlayTable::new(store, t, Some(version), files, recipes).await?;
+    let ds = table.ds.as_ref().expect("a version has a dataset");
+    let f = ds.fragments().iter().find(|f| f.id == fragment.0);
+    let f = f.ok_or_else(|| Error::NotFound(format!("fragment {} of table {}", fragment.0, t.0)))?;
+    let all = (0..table.schema.fields().len()).collect();
+    let part = table.part(f.clone(), all, true).map_err(|e| Error::Failed(e.to_string()))?;
+    Ok(part.stream().await?.map_err(|e| Error::Failed(e.to_string())))
 }
 
 #[async_trait]
@@ -109,14 +159,8 @@ impl TableProvider for OverlayTable {
         let projection = projection.unwrap_or(&all).clone();
         let schema = Arc::new(self.schema.project(&projection)?);
         let fragments = self.ds.as_ref().map(|ds| ds.fragments().to_vec()).unwrap_or_default();
-        let part = |f: Fragment| -> Arc<dyn PartitionStream> {
-            let (projection, schema) = (projection.clone(), schema.clone());
-            let ds = self.ds.clone().expect("fragments come from a dataset");
-            let (store, files, data) = (self.store.clone(), self.files.clone(), self.data);
-            let recipes = self.recipes.clone();
-            Arc::new(Part { store, ds, fragment: f, files, data, recipes, projection, schema })
-        };
-        let parts = fragments.into_iter().map(part).collect();
+        let part = |f| Ok(Arc::new(self.part(f, projection.clone(), false)?) as Arc<dyn PartitionStream>);
+        let parts = fragments.into_iter().map(part).collect::<DfResult<_>>()?;
         let pos = schema
             .index_of("_pos")
             .ok()
@@ -137,6 +181,8 @@ struct Part {
     recipes: Vec<Recipe>,
     projection: Vec<usize>,
     schema: SchemaRef,
+    /// `_rowaddr` comes last.
+    addr: bool,
 }
 
 /// A computed column's cells on one fragment: its runs and the newest entry per offset.
@@ -166,10 +212,10 @@ impl Part {
         let mut scan = self.ds.scan();
         let scan = scan.with_fragments(vec![self.fragment.clone()]).project(&data).ctx_df()?;
         let rows = scan.with_row_address().try_into_stream().await.ctx_df()?;
-        let (schema, projection) = (self.schema.clone(), self.projection.clone());
+        let (schema, projection, with_addr) = (self.schema.clone(), self.projection.clone(), self.addr);
         Ok(rows.map(move |b| {
             let b = b?;
-            let addr = b.column_by_name("_rowaddr").expect("scanned with row addresses");
+            let addr = b.column_by_name(ADDR).expect("scanned with row addresses");
             let addr = addr.as_any().downcast_ref::<UInt64Array>().expect("row addresses are u64");
             let mut columns: Vec<ArrayRef> = vec![];
             let mut next_data = 0;
@@ -181,6 +227,9 @@ impl Part {
                         next_data += 1;
                     }
                 }
+            }
+            if with_addr {
+                columns.push(Arc::new(addr.clone()));
             }
             Ok(RecordBatch::try_new_with_options(schema.clone(), columns, &counted(b.num_rows()))?)
         }))

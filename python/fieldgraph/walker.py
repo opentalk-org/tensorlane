@@ -1,5 +1,5 @@
 """Op-key inputs: the code an op reaches, its constants and package versions; and the key
-derivations of crates/fg-model `ids.rs` and fg-logic `ir.rs` (golden: fg-logic `keys.jsonl`).
+derivations of crates/fg-model `ids.rs` and fg-logic `keys.rs` (golden: fg-logic `keys.jsonl`).
 
 - Code is hashed as normalized syntax: no comments, docstrings, formatting or local variable names.
   Code is named by qualname, not module, so moving a file keeps its keys.

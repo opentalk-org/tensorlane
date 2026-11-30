@@ -2,6 +2,7 @@ import threading
 from collections.abc import Iterable, Iterator
 
 import pytest
+from conftest import ROOT
 
 import fieldgraph as fg
 from fieldgraph import bind
@@ -15,6 +16,7 @@ def sgen(xs: Iterable[int]): yield 1
 def rs(x, xs: Iterator[int]): return x
 def rsgen(x, xs): yield x
 def star(*xs): return 1
+def call(a, b, c, k=1, **kw): return a
 async def aio(x): return x
 class Model:
     def __init__(self, w, state: dict | None = None): self.w = w
@@ -98,21 +100,21 @@ def test_binding_rules(p):
     kw = fg.op(lambda x, **kw: x, name="kw")
     args = kw(t.x, y=t.y)._node.args
     assert {k: c._name for k, c in args.items()} == {"x": "x", "y": "y"}, "**kwargs bind as named"
-    double = fg.op(row, name="double")
-    t["y"] = double(t.x)
-    view = p.view("v", "SELECT _id, y FROM t")
-    key = double.key(None).hex()
-    want = (
-        (
-            '{"nodes":[[{"Column":{"table":"t","column":"y"}},{"Column":{"op":{"name":"double","op_key":"KEY",'
-            '"lang":"python","entry":"MOD:row"},"args":[{"Column":"x"}],"store":"Stored"}}],'
-            '[{"View":"v"},{"View":{"sql":"SELECT _id, y FROM t"}}]],'
-            '"targets":[{"Column":{"table":"t","column":"y"}},{"Table":"v"}]}'
-        )
-        .replace("KEY", key)
-        .replace("MOD", __name__)
-    )
-    assert bind.graph_ir([view, t.y], None) == want.encode()
+    with pytest.raises(TypeError, match="str keys"):
+        fg.op(row)({1: t.x})
+    calls = [kw(t.x, w=t.y, k=3), kw(t.x, k=3, w=t.y)]
+    assert calls[0]._node.constants == calls[1]._node.constants, "**kwargs in any order"
+
+
+def test_graph_ir_matches_golden_shared_with_rust(p, monkeypatch):
+    monkeypatch.setattr(bind.Op, "key", lambda self, lock: bytes([len(self.name)]) * 16)
+    monkeypatch.setattr(bind.Op, "entry", property(lambda self: f"m:{self.name}"))
+    t = fg.Table(p, name="t", editable=True)
+    total = fg.op(red, name="total")(t)
+    t["y"] = fg.op(call, name="call")(t.x.a, [t["é"], 2], {"k": t.z}, k=5, w=total.n)
+    t["u"] = fg.op(row, name="double")(fg.op(row, name="inc")(t.x, k=2))
+    ir = bind.graph_ir([p.view("v", "SELECT _id, y FROM t"), t], None)
+    assert ir == (ROOT / "crates/fg-logic/src/tests/testdata/ir.json").read_bytes().rstrip()
 
 
 def test_entry_point_validation(p):

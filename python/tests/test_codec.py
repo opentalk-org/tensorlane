@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import pyarrow as pa
 import pytest
+from conftest import KEYS
 
 from fieldgraph import codec
 
@@ -77,6 +78,16 @@ def test_cell_key_ignores_encoding_path_and_layout():
         for other in same[1:]:
             assert codec.encode(other).equals(first, check_metadata=True)
             assert codec.encode(other).schema == first.schema
+
+
+def test_value_keys_match_golden_vectors_shared_with_rust():
+    lines = [x for x in KEYS if "value" in x]
+    assert len(lines) >= 8
+    for line in lines:  # each encoding and chunking, and a slice past the first row
+        for ipc in line["value"]["ipc"]:
+            col = pa.ipc.open_stream(bytes.fromhex(ipc)).read_all().column(0)
+            assert [k.hex() for k in codec.value_keys(col)] == line["keys"]
+            assert [k.hex() for k in codec.value_keys(col.slice(1))] == line["keys"][1:]
 
 
 @pytest.mark.parametrize(

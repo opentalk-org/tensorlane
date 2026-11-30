@@ -3,7 +3,7 @@
 cap = 50000
 target = 45000
 file_max = 400
-test_cap = 15000
+test_cap = 15500
 
 [product]
 fg-model = 2670

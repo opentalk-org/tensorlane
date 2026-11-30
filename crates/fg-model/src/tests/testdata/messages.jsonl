@@ -19,3 +19,8 @@
 {"Reply":"Done"}
 {"Reply":{"Job":"job-3"}}
 {"Reply":{"State":"succeeded"}}
+{"Part":{"generation":1,"table":3,"seq":2,"cells":[{"id":17,"fragment":16,"column":"y","op_key":"09090909090909090909090909090909","value_type":"Int64","rows":3,"failed":1,"size":900,"tail":{"start":800,"end":880}}],"files":[{"id":16,"rows":3,"size":700,"tail":{"start":600,"end":650},"columns":[["_id","Utf8"],["x","Int64"]]}],"ids":[{"id":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","pos":[1,0],"at":{"file":16,"row":0}}],"voids":[[5,[7]]],"deps":[4],"round":"Now"}}
+{"Ack":{"seq":2,"ids":{"start":16,"end":32}}}
+{"Lease":{"job":"job-3","generation":1,"table":3,"ir":[123,125],"heads":[["t",3,7],["u",4,null]],"block":5,"ids":{"start":16,"end":32}}}
+{"Ended":{"generation":1,"table":3,"last":2}}
+{"Fence":1}

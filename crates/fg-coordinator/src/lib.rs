@@ -3,8 +3,8 @@
 //!
 //! The logic sits behind plain async functions and bounded channels, with no Link:
 //! - `control` answers a client `Rpc` (rows ride along as batches, both ways);
-//! - `publish` and `ended` take what a node sends; `Out` carries what goes to nodes: grants,
-//!   acks and fences.
+//! - `publish` and `ended` take what a node sends; `Out` carries what goes to nodes: leases,
+//!   acks and fences, as the wire messages the caller sends over Link.
 //!
 //! State is per job, generation and stream, never per row. One background task runs rounds.
 
@@ -19,17 +19,16 @@ pub mod round;
 
 use arrow_array::RecordBatch;
 use blocks::Blocks;
-use fg_logic::ir::{GraphSpec, Name};
 use fg_model::ids::{GenId, JobId, Key, TableId};
 use fg_model::record::{JobState, TableKind, Time};
-use fg_model::wire::{Part, Reply, Rpc};
+use fg_model::wire::{Ended, Lease, Part, Reply, Rpc};
 use fg_model::{Error, Result};
 use fg_store::{catalog::Catalog, objstore::Store, sql};
 use intake::{Answer, Intake, Refusal};
 pub use jobs::ControlError;
 use jobs::{Count, Event, Jobs};
 use lance::deps::datafusion::arrow::compute::concat_batches;
-use round::{Flight, Locks, Trigger};
+use round::{Flight, Locks, Recent, Trigger};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, Weak};
@@ -47,26 +46,10 @@ pub struct Config {
     pub window: u64,
 }
 
-/// One generation's lease: the graph nodes it runs, which all write `table`.
-#[derive(Clone, Debug)]
-pub struct Grant {
-    pub job: JobId,
-    pub generation: GenId,
-    pub table: TableId,
-    pub names: Vec<Name>,
-    pub graph: Arc<GraphSpec>,
-    /// Fixed input versions: each existing table the graph names and its head at planning.
-    pub heads: Arc<BTreeMap<String, (TableId, Option<u64>)>>,
-    /// A `[block, i]` position block of `table`, persisted before this grant.
-    pub block: i64,
-    /// The generation's first file-id block.
-    pub ids: Range<u64>,
-}
-
 /// What the coordinator sends to nodes.
 #[derive(Debug)]
 pub enum Out {
-    Grant(Grant),
+    Lease(Lease),
     /// The stream `(generation, table)` is committed up to `seq`; `ids` refills (empty: none).
     Ack {
         generation: GenId,
@@ -98,6 +81,7 @@ pub(crate) struct Shared {
     jobs: Jobs,
     intake: Mutex<Intake>,
     flight: Mutex<Flight>,
+    recent: Mutex<Recent>,
     runs: Mutex<HashMap<JobId, Run>>,
     /// The columns running jobs define: `(table, column) → (job, op key)`.
     claims: Mutex<HashMap<(TableId, String), (JobId, Key)>>,
@@ -133,6 +117,7 @@ impl Coordinator {
             jobs,
             intake,
             flight,
+            recent: Mutex::default(),
             runs,
             claims,
             locks,
@@ -198,7 +183,7 @@ impl Coordinator {
     pub fn publish(&self, part: Part) -> Result<Answer, Refusal> {
         let s = &self.0;
         let mut intake = s.intake.lock().unwrap();
-        let pending = intake.pending_bytes(part.generation) + part.cells.iter().map(|c| c.size).sum::<u64>();
+        let pending = intake.pending_bytes(part.generation) + intake::part_bytes(&part);
         let ask = round::trigger(&part, pending, s.config.window);
         let answer = intake.accept(part)?;
         drop(intake);
@@ -209,7 +194,7 @@ impl Coordinator {
     }
 
     /// A generation's lease ended after publishing `last` parts; its job ends once they commit.
-    pub fn ended(&self, generation: GenId, table: TableId, last: u64) {
+    pub fn ended(&self, Ended { generation, table, last }: Ended) {
         self.0.intake.lock().unwrap().end(generation, [(table, last)].into());
         self.0.kick(Trigger::JobEnd);
     }

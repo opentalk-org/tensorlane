@@ -66,4 +66,7 @@ async fn catalog_rows_round_trip() {
     let bad = "UPDATE jobs SET status = 'done'; UPDATE heads SET version = -1";
     raw_sql(bad).execute(&mut db).await.unwrap();
     assert_eq!((read!(Job, "jobs"), read!(Head, "heads")), (None, None));
+    let file = "INSERT INTO files VALUES (?, 9, 9, NULL, NULL, NULL, 4, 2, 0, 0)";
+    query(file).bind(1).execute(&mut db).await.unwrap();
+    assert!(query(file).bind(2).execute(&mut db).await.is_err(), "file ids are global");
 }

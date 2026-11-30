@@ -5,4 +5,5 @@
 - [design.md](design.md) — Required data model, execution, caching, deployment, file access, and observation behavior.
 - [architecture.md](architecture.md) — Runtime structure, storage sizes, and required recovery, transport, and resource mechanisms.
 - [benchmarks.md](benchmarks.md) — Acceptance checks and optional reusable load benchmarks against equivalent plain scripts.
+- [requests.md](requests.md) — Requests and sequential round trips per action against the theoretical minimum and a plain script.
 - [api/fieldgraph.pyi](api/fieldgraph.pyi) — Frozen Python API stub (source of truth for every public name and signature).

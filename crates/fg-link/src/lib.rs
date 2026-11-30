@@ -4,7 +4,9 @@
 //! - In memory, messages pass by value, so a batch is never encoded or copied. This carrier can
 //!   hold, cut or delay streams by name (`Faults`) for tests.
 //! - Over a unix socket, FGP frames (`fg_model::wire`) carry each body inline, or as a `Ref` into
-//!   the sender's memfd arena, which the peer maps read-only and decodes in place.
+//!   the sender's memfd arena, which the peer maps read-only and decodes in place. A message is
+//!   encoded straight into the arena or the socket from its segments, so its batch is not copied
+//!   on the way.
 //!
 //! TCP+TLS (MVP 2) is one more socket carrier under the same streams.
 
@@ -15,7 +17,7 @@ pub use stream::Stream;
 
 use arrow_buffer::{Buffer, MutableBuffer};
 use carrier_unix::{Arena, Mode};
-use fg_model::wire::{Body, Call, Frame, HEAD, Msg, Part};
+use fg_model::wire::{Body, Encoded, Frame, HEAD, Msg};
 use fg_model::{Error, Result};
 use std::sync::{Arc, Mutex, MutexGuard, atomic::AtomicU64, atomic::Ordering::Relaxed};
 use std::{path::Path, time::Duration};
@@ -107,8 +109,9 @@ impl Listener {
 
 static COPIED: AtomicU64 = AtomicU64::new(0);
 
-/// Message-body bytes this process copied in fg-link: encoded bodies written to a socket or an
-/// arena, and inline bodies read from a socket. Reading an arena `Ref` copies nothing.
+/// Message-body bytes this process copied in fg-link beyond the one write of an encoded message
+/// into an arena or a socket: inline bodies read from a socket. Reading an arena `Ref` copies
+/// nothing.
 pub fn copied_bytes() -> u64 {
     COPIED.load(Relaxed)
 }
@@ -130,14 +133,14 @@ pub(crate) enum Out {
 /// A message ready for its carrier, and its credit cost.
 pub(crate) enum Packed {
     Value(Msg, u64),
-    Bytes(Vec<u8>),
+    Encoded(Encoded),
 }
 
 impl Packed {
     pub(crate) fn cost(&self) -> u64 {
         match self {
             Packed::Value(_, cost) => *cost,
-            Packed::Bytes(b) => b.len() as u64,
+            Packed::Encoded(e) => e.len() as u64,
         }
     }
 }
@@ -154,7 +157,7 @@ impl Out {
                 let cost = 64 + batch_bytes(&msg);
                 Packed::Value(msg, cost)
             }
-            Out::Socket(_) => Packed::Bytes(msg.encode()?),
+            Out::Socket(_) => Packed::Encoded(msg.encoded()?),
         })
     }
 
@@ -164,7 +167,7 @@ impl Out {
                 let event = Event::Msg(stream, seq, msg, cost);
                 tx.send(event).await.map_err(|_| lost("closed"))
             }
-            (Out::Socket(w), Packed::Bytes(bytes)) => w.data(stream, seq, bytes).await,
+            (Out::Socket(w), Packed::Encoded(e)) => w.data(stream, seq, e).await,
             _ => unreachable!("packed by this carrier"),
         }
     }
@@ -179,13 +182,7 @@ impl Out {
 
 /// The memory of a message's batch.
 fn batch_bytes(msg: &Msg) -> u64 {
-    match msg {
-        Msg::Call(Call { args: b, .. })
-        | Msg::Batch(b)
-        | Msg::Rows { batch: b, .. }
-        | Msg::Part(Part { errors: b, .. }) => b.get_array_memory_size() as u64,
-        _ => 0,
-    }
+    msg.batch().map_or(0, |b| b.get_array_memory_size() as u64)
 }
 
 /// Writes frames to a byte stream; holding the lock across a write keeps each frame whole.
@@ -205,14 +202,19 @@ impl Writer {
         self.w.lock().await.write_all(&bytes).await.map_err(lost)
     }
 
-    /// Sends an encoded message through the arena, if there is one.
-    async fn data(&self, stream: u64, seq: u64, bytes: Vec<u8>) -> Result<()> {
-        copied(bytes.len());
-        let body = match &self.arena {
-            Some(arena) => arena.body(bytes).await?,
-            None => Body::Inline(Buffer::from_vec(bytes)),
-        };
-        self.frame(&Frame::Data { stream, seq, body }).await
+    /// Sends an encoded message as a `Ref` into the arena when it fits there, else inline after
+    /// its frame head.
+    async fn data(&self, stream: u64, seq: u64, e: Encoded) -> Result<()> {
+        if let Some(arena) = self.arena.as_ref().filter(|a| a.fits(e.len())) {
+            let body = Body::Ref { offset: arena.put(&e).await?, len: e.len() as u64 };
+            return self.frame(&Frame::Data { stream, seq, body }).await;
+        }
+        let mut w = self.w.lock().await;
+        w.write_all(&Frame::data_head(stream, seq, e.len())).await.map_err(lost)?;
+        for part in e.parts() {
+            w.write_all(part).await.map_err(lost)?;
+        }
+        Ok(())
     }
 }
 

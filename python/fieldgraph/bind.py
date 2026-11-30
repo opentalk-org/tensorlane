@@ -140,7 +140,7 @@ class Op:
         values = {}
         for p in self.params:
             got = bound.arguments.get(p.name)
-            values.update(got if p.kind is p.VAR_KEYWORD else {p.name: got})
+            values.update(sorted(got.items()) if p.kind is p.VAR_KEYWORD else {p.name: got})
         hashed, tables, streams = [], {}, False
         for name, v in values.items():
             if name in self.streams:
@@ -208,8 +208,17 @@ def _template(v, name: str, cols: list):
     if isinstance(v, list | tuple):
         return type(v)(_template(x, name, cols) for x in v)
     if isinstance(v, dict):
-        return {k: _template(x, name, cols) for k, x in v.items()}
+        out = {k: _template(x, name, cols) for k, x in v.items()}
+        if not all(isinstance(k, str) for k in v) and _refs(out):
+            raise TypeError(f"argument {name!r}: a dict holding columns has str keys only")
+        return out
     return v
+
+
+def _refs(v) -> bool:
+    """Whether a bound template holds a column marker."""
+    items = v.values() if isinstance(v, dict) else v if isinstance(v, list | tuple) else ()
+    return isinstance(v, _ColumnKind) or any(map(_refs, items))
 
 
 @dataclasses.dataclass(eq=False)
@@ -337,30 +346,46 @@ def _tagged(kind: str, *fields: str):
     return {kind: {"table": fields[0], "column": fields[1]}} if kind == "Column" else {kind: fields[0]}
 
 
+def _json(v) -> bytes:
+    return json.dumps(v, separators=(",", ":"), ensure_ascii=False).encode()
+
+
 def graph_ir(targets: list, lock: dict[str, str] | None) -> bytes:
     """The canonical bytes of fg-logic's `GraphSpec` for the targets: serde_json of the nodes as
-    `[name, node]` pairs and of the targets, both in the order of the Rust enums' derived `Ord`."""
+    `[name, node]` pairs and of the targets, both in the order of the Rust enums' derived `Ord`;
+    parameters and dict templates by name."""
     nodes, listed = {}, set()
+
+    def param(table: str, v) -> dict:
+        """A column or value with its field path, a template holding columns, or a constant digest."""
+        if isinstance(v, Column):
+            return {"Column": {"column": arg(table, v), "fields": list(v._fields)}}
+        if isinstance(v, Value):
+            return {"Value": {"value": v._node.op.name, "fields": list(v._fields)}}
+        if isinstance(v, list | tuple) and _refs(_template(v, "", [])):
+            return {"List": [param(table, x) for x in v]}
+        if isinstance(v, dict) and _refs(_template(v, "", [])):
+            return {"Map": {k: param(table, x) for k, x in sorted(v.items())}}
+        return {"Constant": walker.value_hash(v).hex()}
+
+    def params(table: str, node: _Node) -> dict:
+        return {k: param(table, v) for k, v in sorted(node.args.items())}
 
     def arg(table: str, c: Column) -> str:
         """The column an argument names; an unnamed one is an unstored prerequisite, named by its recipe."""
-        if c._name is None:
-            n = c._node
-            ids = [arg(table, a).encode() for a in n.args.values() if isinstance(a, Column)]
-            name = "_" + walker.derive(b"fg-unstored", n.op.key(lock), n.constants, *ids).hex()
-            column(table, name, n, "Unstored")
-            c = Column(c._table, name, n, c._fields)
-        return ".".join([c._name, *c._fields])
+        if c._name is not None:
+            return c._name
+        n, ps = c._node, params(table, c._node)
+        name = "_" + walker.derive(b"fg-unstored", n.op.key(lock), n.constants, _json(ps)).hex()
+        column(table, name, n, "Unstored", ps)
+        return name
 
-    def column(table: str, name: str, node: _Node, store: str) -> None:
-        args = [{"Column": arg(table, v)} for v in node.args.values() if isinstance(v, Column)]
-        spec = {
-            "name": node.op.name,
-            "op_key": node.op.key(lock).hex(),
-            "lang": "python",
-            "entry": node.op.entry,
-        }
-        nodes["Column", table, name] = {"Column": {"op": spec, "args": args, "store": store}}
+    def column(table: str, name: str, node: _Node, store: str, ps: dict | None = None) -> None:
+        o = node.op
+        op = {"name": o.name, "op_key": o.key(lock).hex(), "lang": "python", "entry": o.entry}
+        ps = params(table, node) if ps is None else ps
+        call = {"op": op, "params": ps, "constants": node.constants.hex(), "store": store}
+        nodes["Column", table, name] = {"Column": call}
 
     for t in targets:
         table = t if isinstance(t, Table) else t._table
@@ -372,5 +397,4 @@ def graph_ir(targets: list, lock: dict[str, str] | None) -> bytes:
         listed.add(("Table", table.name) if isinstance(t, Table) else ("Column", table.name, t._name))
     pairs = [[_tagged(*n), nodes[n]] for n in sorted(nodes, key=lambda n: (_NAMES[n[0]], *n[1:]))]
     order = sorted(listed, key=lambda n: (_TARGETS[n[0]], *n[1:]))
-    spec = {"nodes": pairs, "targets": [_tagged(*n) for n in order]}
-    return json.dumps(spec, separators=(",", ":"), ensure_ascii=False).encode()
+    return _json({"nodes": pairs, "targets": [_tagged(*n) for n in order]})

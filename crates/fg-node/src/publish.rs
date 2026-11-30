@@ -129,7 +129,8 @@ impl Publisher {
         let (generation, table, seq) = (self.generation, self.table, self.seq);
         let (cells, voids) = (std::mem::take(&mut self.cells), std::mem::take(&mut self.voids));
         let deps = std::mem::take(&mut self.read).into_iter().collect();
-        let part = Part { generation, table, seq, cells, voids, deps, round, errors };
+        let (files, ids) = (vec![], vec![]);
+        let part = Part { generation, table, seq, cells, files, ids, voids, deps, round, errors };
         self.errors.clear();
         self.outbox.sent(self.seq, std::mem::take(&mut self.held));
         let acked = self.outbox.acked();

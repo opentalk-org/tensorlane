@@ -1,106 +1,19 @@
-//! FGP frames and Link messages.
-//!
-//! A frame is a 21-byte head (kind u8, stream u64, seq or credit bytes u64, payload length u32,
-//! little-endian) and its payload: the stream name, an inline body, an arena ref (offset u64,
-//! len u64) or a failure reason. A message body is a u32 LE length, JSON meta (language-neutral),
-//! zero padding to a multiple of 64 bytes, then the Arrow IPC stream of its batch, if it has one.
-//! Batch-carrying variants send their batch as the IPC body. Hand-written: a reader learns the
-//! payload length from the fixed head before the payload arrives, and an inline body or batch is a
-//! slice of the received buffer, not a copy.
+//! Link messages. A message body is a u32 LE length, JSON meta (language-neutral), zero padding to
+//! a multiple of 64 bytes, then the Arrow IPC stream of its batch, if it has one. Batch-carrying
+//! variants (`Msg::batch`) send their batch as the IPC body. A message encodes to segments
+//! (`Encoded`) whose IPC buffers share the batch's memory, so a carrier writes them straight to
+//! their destination; decoding a 64-byte-aligned buffer does not copy the batch.
 
+use crate::formats::Row;
+use crate::frame::Reader;
+pub use crate::frame::{Body, Encoded, Frame, HEAD};
 use crate::ids::{FileId, GenId, JobId, Key, Pos, PosRange, TableId};
 use crate::{Error, Result, record::JobState};
 use arrow_array::RecordBatch;
 use arrow_buffer::Buffer;
-use arrow_ipc::{reader::StreamDecoder, writer::StreamWriter};
+use arrow_ipc::{reader::StreamDecoder, writer::StreamEncoder};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
-
-pub const HEAD: usize = 21;
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum Frame {
-    Open {
-        stream: u64,
-        name: String,
-    },
-    Data {
-        stream: u64,
-        seq: u64,
-        body: Body,
-    },
-    /// The receiver grants `bytes` more.
-    Credit {
-        stream: u64,
-        bytes: u64,
-    },
-    Close {
-        stream: u64,
-        seq: u64,
-    },
-    Fail {
-        stream: u64,
-        seq: u64,
-        reason: String,
-    },
-}
-
-/// A message body: inline bytes, or a range of the carrier's shared arena.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum Body {
-    Inline(Buffer),
-    Ref { offset: u64, len: u64 },
-}
-
-impl Frame {
-    pub fn encode(&self) -> Vec<u8> {
-        let (kind, stream, n, payload): (u8, u64, u64, &[u8]) = match self {
-            Frame::Open { stream, name } => (1, *stream, 0, name.as_bytes()),
-            Frame::Data { stream, seq, body: Body::Inline(b) } => (2, *stream, *seq, b.as_slice()),
-            Frame::Data { stream, seq, body: Body::Ref { offset, len } } => {
-                let r = [offset.to_le_bytes(), len.to_le_bytes()].concat();
-                return [&head(3, *stream, *seq, 16)[..], &r].concat();
-            }
-            Frame::Credit { stream, bytes } => (4, *stream, *bytes, &[]),
-            Frame::Close { stream, seq } => (5, *stream, *seq, &[]),
-            Frame::Fail { stream, seq, reason } => (6, *stream, *seq, reason.as_bytes()),
-        };
-        [&head(kind, stream, n, payload.len())[..], payload].concat()
-    }
-
-    /// The payload length that follows a head.
-    pub fn payload_len(head: &[u8; HEAD]) -> usize {
-        u32::from_le_bytes(head[17..].try_into().unwrap()) as usize
-    }
-
-    /// Decodes a head and its payload; an inline body is a slice of `frame`, not a copy.
-    pub fn decode(frame: Buffer) -> Result<Frame> {
-        let mut r = Reader::new(&frame, "frame");
-        let (kind, stream, n) = (r.take(1)?[0], r.u64()?, r.u64()?);
-        let len = r.u32()? as usize;
-        let payload = r.take(len)?;
-        r.end()?;
-        let text = || String::from_utf8(payload.to_vec()).map_err(|_| Error::Corrupt("frame text".into()));
-        Ok(match kind {
-            1 => Frame::Open { stream, name: text()? },
-            2 => Frame::Data { stream, seq: n, body: Body::Inline(frame.slice(HEAD)) },
-            3 => {
-                let mut r = Reader::new(payload, "arena ref");
-                Frame::Data { stream, seq: n, body: Body::Ref { offset: r.u64()?, len: r.u64()? } }
-            }
-            4 => Frame::Credit { stream, bytes: n },
-            5 => Frame::Close { stream, seq: n },
-            6 => Frame::Fail { stream, seq: n, reason: text()? },
-            k => return Err(Error::Corrupt(format!("frame kind {k}"))),
-        })
-    }
-}
-
-fn head(kind: u8, stream: u64, n: u64, len: usize) -> [u8; HEAD] {
-    let len = u32::try_from(len).expect("frame payload under 4 GiB");
-    let head = [&[kind][..], &stream.to_le_bytes(), &n.to_le_bytes(), &len.to_le_bytes()].concat();
-    head.try_into().unwrap()
-}
 
 const ALIGN: usize = 64;
 
@@ -139,6 +52,35 @@ pub enum Msg {
         seq: u64,
         ids: Range<u64>,
     },
+    /// Coordinator to node: run a lease.
+    Lease(Lease),
+    /// Node to coordinator: the lease ended after publishing `last` parts on its stream.
+    Ended(Ended),
+    /// Coordinator to node: stop the generation; its job was cancelled or failed.
+    Fence(GenId),
+}
+
+/// One generation's lease: the graph nodes it runs, which all write `table`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Lease {
+    pub job: JobId,
+    pub generation: GenId,
+    pub table: TableId,
+    /// fg-logic's canonical lease IR: the graph and the names of the nodes this lease runs.
+    pub ir: Vec<u8>,
+    /// Fixed input versions: each existing table the graph names, its id and its head.
+    pub heads: Vec<(String, TableId, Option<u64>)>,
+    /// A `[block, i]` position block of `table`, persisted before the grant.
+    pub block: i64,
+    /// The generation's first file-id block.
+    pub ids: Range<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Ended {
+    pub generation: GenId,
+    pub table: TableId,
+    pub last: u64,
 }
 
 /// One part of the publish stream `(generation, table)`, identified by `seq` alone.
@@ -148,6 +90,10 @@ pub struct Part {
     pub table: TableId,
     pub seq: u64,
     pub cells: Vec<CellFile>,
+    /// Data files (fragments) written.
+    pub files: Vec<DataFile>,
+    /// The `_id` hashes of a user-keyed table's new rows, sorted and deduplicated within the part.
+    pub ids: Vec<IdRow>,
     /// Retracted rows, resolved by the node: `(fragment, offsets)`.
     pub voids: Vec<(FileId, Vec<u32>)>,
     /// Files read live that the last notice had not shown committed.
@@ -171,6 +117,25 @@ pub struct CellFile {
     pub failed: u64,
     pub size: u64,
     pub tail: Range<u64>,
+}
+
+/// A written fragment `f<id>`; `columns` are its fields' names and Arrow type text forms.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct DataFile {
+    pub id: FileId,
+    pub rows: u64,
+    pub size: u64,
+    pub tail: Range<u64>,
+    pub columns: Vec<(String, String)>,
+}
+
+/// One new row's `_id` hash, its position (evidence for a failed job) and its address (deleted by
+/// a later job's upsert).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct IdRow {
+    pub id: Key,
+    pub pos: Pos,
+    pub at: Row,
 }
 
 /// When a part wants its round.
@@ -264,32 +229,50 @@ fn empty() -> RecordBatch {
     RecordBatch::new_empty(std::sync::Arc::new(arrow_schema::Schema::empty()))
 }
 
-impl Msg {
-    fn batch_mut(&mut self) -> Option<&mut RecordBatch> {
-        match self {
+/// The one list of batch-carrying variants, for `&` and `&mut` alike.
+macro_rules! batch_of {
+    ($msg:expr) => {
+        match $msg {
             Msg::Call(Call { args: b, .. })
             | Msg::Batch(b)
             | Msg::Rows { batch: b, .. }
             | Msg::Part(Part { errors: b, .. }) => Some(b),
             _ => None,
         }
+    };
+}
+
+impl Msg {
+    /// The batch a batch-carrying message sends as its body.
+    pub fn batch(&self) -> Option<&RecordBatch> {
+        batch_of!(self)
     }
 
-    pub fn encode(&self) -> Result<Vec<u8>> {
+    fn batch_mut(&mut self) -> Option<&mut RecordBatch> {
+        batch_of!(self)
+    }
+
+    /// Encodes without copying the batch.
+    pub fn encoded(&self) -> Result<Encoded> {
         let meta = serde_json::to_vec(self).expect("messages serialize");
-        let mut out = (meta.len() as u32).to_le_bytes().to_vec();
-        out.extend(meta);
-        out.resize(out.len().next_multiple_of(ALIGN), 0);
-        let (Msg::Call(Call { args: batch, .. })
-        | Msg::Batch(batch)
-        | Msg::Rows { batch, .. }
-        | Msg::Part(Part { errors: batch, .. })) = self
-        else {
-            return Ok(out);
-        };
-        let mut w = StreamWriter::try_new(out, &batch.schema())?;
-        w.write(batch)?;
-        Ok(w.into_inner()?)
+        let mut head = (meta.len() as u32).to_le_bytes().to_vec();
+        head.extend(meta);
+        head.resize(head.len().next_multiple_of(ALIGN), 0);
+        let mut parts = vec![Buffer::from_vec(head)];
+        if let Some(batch) = self.batch() {
+            let mut w = StreamEncoder::try_new(&batch.schema())?;
+            parts.extend(w.encode(batch)?);
+            parts.extend(w.finish()?);
+        }
+        Ok(Encoded(parts))
+    }
+
+    /// The encoded message in one buffer.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let e = self.encoded()?;
+        let mut out = vec![0; e.len()];
+        e.copy_to(&mut out);
+        Ok(out)
     }
 
     /// Decodes without copying the batch when `buf` is 64-byte aligned.
@@ -305,38 +288,6 @@ impl Msg {
         let mut body = buf.slice((4 + len).next_multiple_of(ALIGN).min(buf.len()));
         *slot = StreamDecoder::new().decode(&mut body)?.ok_or_else(|| corrupt(&"no batch"))?;
         Ok(msg)
-    }
-}
-
-/// Reads little-endian fields of a `what`; running out or bytes left over is `Corrupt`.
-struct Reader<'a> {
-    b: &'a [u8],
-    what: &'static str,
-}
-
-impl<'a> Reader<'a> {
-    fn new(b: &'a [u8], what: &'static str) -> Reader<'a> {
-        Reader { b, what }
-    }
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let (head, rest) = self.b.split_at_checked(n).ok_or_else(|| self.corrupt("short"))?;
-        self.b = rest;
-        Ok(head)
-    }
-    fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-    fn u64(&mut self) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
-    }
-    fn end(self) -> Result<()> {
-        match self.b.is_empty() {
-            true => Ok(()),
-            false => Err(self.corrupt("trailing bytes")),
-        }
-    }
-    fn corrupt(&self, why: &str) -> Error {
-        Error::Corrupt(format!("{}: {why}", self.what))
     }
 }
 
