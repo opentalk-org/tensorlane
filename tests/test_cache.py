@@ -3,6 +3,7 @@ from collections import Counter
 from pathlib import Path
 
 import fieldgraph as fg
+import pytest
 from conftest import run_script
 
 
@@ -107,6 +108,7 @@ def test_uncomputed_recipe_reads_null(p, tmp_path):
     assert column(p, "SELECT c FROM t ORDER BY _pos") == [None] * 3
 
 
+@pytest.mark.mvp(5)
 def test_drop_cache_makes_the_next_reader_compute(p, tmp_path):
     log = tmp_path / "calls.log"
     t = table(p, log)

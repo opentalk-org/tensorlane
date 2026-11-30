@@ -3,7 +3,7 @@ use crate::cell::{Column, Stage, tests::rows};
 use crate::procs::Slots;
 use arrow_array::{ArrayRef, Int64Array, cast::AsArray, types::Int64Type};
 use fg_link::{Carrier, Fault, Faults, Link, pair};
-use fg_model::wire::{Mark, Round};
+use fg_model::wire::{Mark, Region, Round};
 use fg_model::{ids::GenId, record::File};
 
 /// A worker link serving one call per stream: `f(x)` then `Mark::End`.
@@ -159,17 +159,17 @@ async fn a_lease_the_coordinator_never_acks_fails_at_its_deadline() {
 
 #[tokio::test]
 async fn a_steal_gives_up_the_fragments_not_started() {
-    let (node, _coordinator) = pair(Carrier::Mem(Faults::default())).await.unwrap();
-    let outbox = Outbox::new(Window::new(1 << 20), 1..99);
-    let p = Publisher::new(GenId(1), TableId(1), node.open("publish").await.unwrap(), outbox);
-    let mut sink = Sink::new(store(), p, mpsc::channel(1).0, Duration::from_secs(3600));
-    let (queue, (replies, mut stolen)) = (Queue::default(), mpsc::channel(1));
-    queue.lock().unwrap().extend([FileId(5), FileId(6), FileId(7)]);
-    (sink.lease, sink.steal) =
-        (Some((GenId(1), TableId(1), mpsc::channel(1).0)), Some((queue.clone(), replies)));
+    let queue = crate::feed::Fragments::new(vec![FileId(4), FileId(5), FileId(6), FileId(7)], true);
+    assert_eq!(queue.next().await, Some(FileId(4)));
+    let ahead = tokio::time::timeout(Duration::from_millis(50), queue.next()).await;
+    assert!(ahead.is_err(), "5 opens only once a driver started 4");
+    let ((control, rx), (replies, mut stolen)) = (mpsc::channel(1), mpsc::channel(1));
+    let at = (GenId(1), TableId(1));
+    tokio::spawn(crate::feed::control(rx, at, queue.clone(), Some(replies), mpsc::channel(1).0));
     let take = Region { fragments: Some(vec![FileId(4), FileId(6), FileId(7)]), ..Region::default() };
-    sink.control(Msg::Steal(fg_model::wire::Steal { generation: GenId(1), take }));
-    assert_eq!(*queue.lock().unwrap(), [FileId(5)]);
+    control.send(Msg::Steal(fg_model::wire::Steal { generation: GenId(1), take })).await.unwrap();
     let Some(Msg::Stolen(s)) = stolen.recv().await else { panic!("Stolen") };
-    assert_eq!(s.gave.fragments, Some(vec![FileId(6), FileId(7)]), "4 was read already: it stays");
+    assert_eq!(s.gave.fragments, Some(vec![FileId(6), FileId(7)]), "4 was opened already: it stays");
+    queue.started();
+    assert_eq!((queue.next().await, queue.left()), (Some(FileId(5)), 0));
 }

@@ -63,29 +63,115 @@ pub(crate) async fn view(
     let local = object_store::local::LocalFileSystem::new_with_prefix(dir).map_err(df)?;
     let store = Store::new(Arc::new(local), &format!("file://{}", dir.display()))?;
     let spill = Spill { store, dir: "spill".into(), budget: crate::view::BUDGET };
-    let view = View::new(ctx, sql, live, lease.blocks.start, &spill).await?;
-    Ok(Some(Box::new(ViewDriver::new(view, tables, &spill))))
+    let (sql, block, held) = (sql.clone(), lease.blocks.start, (vec![], 0));
+    let mut lazy =
+        LazyView { tables, pending: Some(Pending { ctx, sql, live, block, spill, held }), built: None };
+    lazy.build().await?; // no event held yet
+    Ok(Some(Box::new(lazy)))
 }
 
-/// The schema of table `t` as the feed reads it: its first live fragment's (one batch read), or
-/// `_id` and `_pos` while it has none. S-data's provider will give it without a read.
+/// A view whose live inputs' schemas come from their first rows when the lease starts before
+/// their first commit (a view over an output of the same job): events wait, up to `HELD` bytes,
+/// until every live input has one; an input that ends without rows reads as `_id`, `_pos`.
+struct LazyView {
+    tables: Vec<TableId>,
+    pending: Option<Pending>,
+    built: Option<ViewDriver>,
+}
+
+struct Pending {
+    ctx: lance::deps::datafusion::prelude::SessionContext,
+    sql: String,
+    live: Vec<(String, Option<SchemaRef>)>,
+    block: i64,
+    spill: Spill,
+    held: (Vec<Event>, usize),
+}
+
+/// Bytes of input events a view holds while it waits for its inputs' schemas.
+const HELD: usize = 64 << 20;
+
+impl LazyView {
+    /// Builds the view once every live input has a schema; returns the held events to replay.
+    async fn build(&mut self) -> Result<Vec<Event>> {
+        let Some(p) = self.pending.take_if(|p| p.live.iter().all(|l| l.1.is_some())) else {
+            return Ok(vec![]);
+        };
+        let live = p.live.into_iter().map(|(n, s)| (n, s.expect("known"))).collect();
+        let view = View::new(p.ctx, &p.sql, live, p.block, &p.spill).await?;
+        self.built = Some(ViewDriver::new(view, self.tables.clone(), &p.spill));
+        Ok(p.held.0)
+    }
+
+    async fn on(&mut self, ev: Event, sink: &mut Sink) -> Result<()> {
+        if let Some(p) = &mut self.pending {
+            let k =
+                self.tables.iter().position(|t| *t == ev.table).ok_or_else(|| df("an event of no input"))?;
+            let rows = match &ev.msg {
+                Msg::Rows { batch, .. } => Some(batch),
+                _ => None,
+            };
+            p.live[k].1.get_or_insert_with(|| rows.map_or_else(ids, |b| b.schema()));
+            p.held.1 += rows.map_or(0, |b| b.get_array_memory_size());
+            if p.held.1 > HELD {
+                return Err(Error::Invalid("a view's inputs have no schema after 64 MiB of rows".into()));
+            }
+            p.held.0.push(ev);
+            return self.replay(sink).await;
+        }
+        self.built.as_mut().expect("a view is built or pending").event(ev, sink).await
+    }
+
+    async fn replay(&mut self, sink: &mut Sink) -> Result<()> {
+        for ev in self.build().await? {
+            self.built.as_mut().expect("built").event(ev, sink).await?;
+        }
+        Ok(())
+    }
+}
+
+impl Driver for LazyView {
+    fn inputs(&self) -> Vec<InputSpec> {
+        self.tables.iter().map(|&table| InputSpec { table, ordered: true, columns: vec![] }).collect()
+    }
+    fn event<'a>(&'a mut self, ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.on(ev, sink))
+    }
+    fn round<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        match &mut self.built {
+            Some(v) => v.round(sink),
+            None => Box::pin(std::future::ready(Ok(()))),
+        }
+    }
+    fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if let Some(p) = &mut self.pending {
+                p.live.iter_mut().filter(|l| l.1.is_none()).for_each(|l| l.1 = Some(ids()));
+                self.replay(sink).await?;
+            }
+            self.built.as_mut().expect("built").finish(sink).await
+        })
+    }
+}
+
+/// The schema of a table with no rows yet: `_id`, `_pos`.
+fn ids() -> SchemaRef {
+    Arc::new(Schema::new(vec![Field::new("_id", DataType::Utf8, true), Field::new("_pos", pos_type(), true)]))
+}
+
+/// The schema of table `t` as the feed reads it: its first live fragment's (one batch read); `None`
+/// while it has none. S-data's provider will give it without a read.
 async fn schema(
     store: &Store,
     t: TableId,
     lance: Option<u64>,
     files: Vec<File>,
     r: Vec<Recipe>,
-) -> Result<SchemaRef> {
+) -> Result<Option<SchemaRef>> {
     let first = files.iter().find(|f| f.id == f.fragment && f.retired.is_none()).map(|f| f.id);
-    let empty = || {
-        Arc::new(Schema::new(vec![
-            Field::new("_id", DataType::Utf8, true),
-            Field::new("_pos", pos_type(), true),
-        ]))
-    };
-    let (Some(v), Some(first)) = (lance, first) else { return Ok(empty()) };
+    let (Some(v), Some(first)) = (lance, first) else { return Ok(None) };
     let mut rows = fg_store::tables::fragment_rows(store, t, v, first, files, r, None).await?;
-    Ok(rows.next().await.transpose()?.map_or_else(empty, |b| b.schema()))
+    Ok(rows.next().await.transpose()?.map(|b| b.schema()))
 }
 
 /// A fixed side of a view: table `t` as SQL reads it at the lease version.

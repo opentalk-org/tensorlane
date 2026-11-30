@@ -64,7 +64,9 @@ async fn run_loop(test: &str) -> (Embed, Catalog, String, TempStore) {
         g.targets.insert(Target::Table(out.into()));
     }
     let job = p.run(&g).await.unwrap();
-    assert_eq!(p.wait(&job).await.unwrap(), JobState::Succeeded, "the loop ends when the trainer returns");
+    let state = tokio::time::timeout(Duration::from_secs(20), p.wait(&job)).await.map(Result::unwrap);
+    let status = p.rpc(fg_model::rpc::Rpc::Status { job }, vec![]).await.unwrap().0;
+    assert_eq!(state, Ok(JobState::Succeeded), "the loop ends when the trainer returns: {status:?}");
     (p, cat, job.to_string(), s)
 }
 #[tokio::test]

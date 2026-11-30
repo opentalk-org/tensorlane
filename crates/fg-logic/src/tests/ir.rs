@@ -65,6 +65,8 @@ fn selection_expands_unstored_and_stops_at_stored() {
     let mut g = defs.clone();
     (g.targets, g.groups) = (set("t.e", target), [("g".into(), set("t.d t.e", name))].into());
     assert_eq!((g.select().run, g.select().read), (set("t.d t.e", name), set("", name)), "inner steps run");
+    let Some(Node::Column { op: class, .. }) = g.nodes.get_mut(&name("t.d")) else { unreachable!() };
+    class.init = [("k".into(), Param::Secret("s".into()))].into(); // a class op's init arguments travel
     assert_eq!(GraphSpec::decode(&g.encode()).unwrap(), g);
     g.column("m", "y", &op("double"), &["x"]);
     (g.targets, g.groups) = (set("m.y", target), [("g".into(), set("m.y m<t", name))].into());

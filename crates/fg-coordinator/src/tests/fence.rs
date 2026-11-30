@@ -95,3 +95,28 @@ async fn a_failed_lease_fails_its_job() {
     let (state, why) = c.0.status(job, crate::control::Wait::End).await.unwrap();
     assert!(state == fg_model::record::JobState::Failed && why.unwrap().contains("boom"), "not Succeeded");
 }
+
+#[tokio::test]
+async fn a_round_naming_a_retired_pack_is_refused_for_a_rewrite() {
+    let (c, _store) = coordinator().await;
+    run(&c).await;
+    let n = node(&c).await;
+    let (_lease, l) = lease(&n).await;
+    // A pack nothing names: a whole GC sweep marks it, and a round naming it is refused.
+    c.0.put_blobs(&[crate::leases::tests::blob_rows(b"spare")]).await.unwrap();
+    let at = c.0.blob_at(&fg_store::blobs::hash(b"spare")).await.unwrap().unwrap();
+    let (id, table, generation) = (fg_model::formats::blob_span(&at).pack, l.table, l.generation);
+    let plan = fg_store::gc::GcPlan { grace: u64::MAX / 2, ..Default::default() };
+    fg_store::gc::sweep(&c.0.store, &c.0.catalog, &plan).await.unwrap();
+    let publish = n.open(&format!("publish/{}/{}", generation.0, table.0)).await.unwrap();
+    let packs = vec![fg_model::part::PackFile { id, size: 1, tail: 0..1 }];
+    let part = |seq| Part { generation, table, seq, packs: packs.clone(), ..Part::default() };
+    publish.send(Msg::Part(Box::new(part(1)))).await.unwrap();
+    let got = tokio::time::timeout(std::time::Duration::from_secs(5), publish.recv()).await;
+    let Ok(Ok(Some(Msg::Refused(r)))) = got else { panic!("a refusal: {got:?}") };
+    assert_eq!((r.seq, r.kind), (1, fg_model::wire::ErrorKind::Transient), "{r:?}");
+    // The writer sends it again: the stream takes seq 1 again, and (still marked) refuses it again.
+    publish.send(Msg::Part(Box::new(part(1)))).await.unwrap();
+    let got = tokio::time::timeout(std::time::Duration::from_secs(5), publish.recv()).await;
+    assert!(matches!(got, Ok(Ok(Some(Msg::Refused(ref r)))) if r.seq == 1), "{got:?}");
+}

@@ -17,10 +17,8 @@ use arrow_array::RecordBatch;
 use fg_link::Stream;
 use fg_logic::ir::LeaseIr;
 use fg_model::formats::CellRun;
-use fg_model::ids::{FileId, GenId, Key, TableId};
-use fg_model::wire::{
-    ChainRecord, Follower, LinkRecord, Msg, ParentRecord, Region, Round, Stolen, ValueRecord, Work,
-};
+use fg_model::ids::{FileId, Key, TableId};
+use fg_model::wire::{ChainRecord, LinkRecord, Msg, ParentRecord, Round, ValueRecord, Work};
 use fg_model::{Error, Result};
 use fg_store::cellrun_io::Ref;
 use fg_store::objstore::Store;
@@ -71,11 +69,8 @@ pub(crate) struct Sink {
     publisher: Publisher,
     out: mpsc::Sender<Msg>,
     tick: tokio::time::Interval,
-    /// The lease's control messages: `Notice`, `Followers`, `Steal`.
-    control: Option<mpsc::Receiver<Msg>>,
-    /// The follower sets for the push, the fragments a steal can take and where `Stolen` goes.
-    lease: Option<(GenId, TableId, mpsc::Sender<Vec<Follower>>)>,
-    steal: Option<(Queue, mpsc::Sender<Msg>)>,
+    /// The first input's fragments of a stealable lease, and the last one a driver started.
+    fragments: Option<(TableId, Queue, Option<FileId>)>,
 }
 
 impl Sink {
@@ -86,7 +81,7 @@ impl Sink {
         interval: Duration,
     ) -> Sink {
         let tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
-        Sink { store, publisher, out, tick, control: None, lease: None, steal: None }
+        Sink { store, publisher, out, tick, fragments: None }
     }
 
     /// Writes `batch` (`_id`, `_pos`, …) as a fragment of the next part.
@@ -103,31 +98,15 @@ impl Sink {
         self.publisher.void(fragment, offsets)
     }
 
-    /// A control message of the lease: a new follower set goes to the push; a steal gives up the
-    /// fragments of its region not started yet and answers `Stolen` (without a reply channel the
-    /// lease keeps its region). `Notice`s name committed parts, not files, so they prune no dep
-    /// (deps are only ever extra).
-    fn control(&mut self, msg: Msg) {
-        match (msg, &self.lease, &self.steal) {
-            (Msg::Followers(f), Some((_, table, push)), _) if f.table == *table => {
-                drop(push.try_send(f.followers))
-            }
-            (Msg::Steal(s), Some((generation, ..)), Some((queue, replies)))
-                if s.generation == *generation =>
-            {
-                let take = s.take.fragments.unwrap_or_default();
-                let mut queue = queue.lock().unwrap();
-                let gave: Vec<FileId> = queue.iter().filter(|f| take.contains(f)).copied().collect();
-                queue.retain(|f| !gave.contains(f));
-                let gave = Region { fragments: Some(gave), ..Region::default() };
-                drop(replies.try_send(Msg::Stolen(Stolen {
-                    generation: s.generation,
-                    gave,
-                    read_to: vec![],
-                })));
-            }
-            _ => {}
-        }
+    /// The fragment queue, when `ev` holds the first batch of a fragment of the first input: once
+    /// the drivers took it, the feed may open the next fragment.
+    fn started(&mut self, ev: &Event) -> Option<Queue> {
+        let (first, queue, last) = self.fragments.as_mut()?;
+        let Msg::Rows { file, .. } = &ev.msg else { return None };
+        (ev.table == *first && *last != Some(*file)).then(|| {
+            *last = Some(*file);
+            queue.clone()
+        })
     }
 
     /// A checkpoint: its blob hash (64 hex) and pack, see `Publisher::checkpoint`.
@@ -253,15 +232,17 @@ impl Node {
         }
         let dir = self.host.tmp.call()?;
         let drivers = build(self, &lease, &ir, dir.path()).await?;
-        let (feed, queue) = crate::feed::feed(self.store.clone(), &lease, &drivers, input)?;
+        let gated = replies.is_some();
+        let (feed, (first, queue)) = crate::feed::feed(self.store.clone(), &lease, &drivers, (input, gated))?;
         let ((rows, pushed), (followers, set)) = (mpsc::channel(QUEUE), mpsc::channel(QUEUE));
         let at = (lease.generation, lease.table);
         let push = tokio::spawn(crate::upload::push(at, Arc::new(crate::upload::dial), pushed, set, out));
         drop(followers.try_send(lease.followers.clone()));
         let mut sink = Sink::new(self.store.clone(), p, rows, ms(&self.interval));
-        (sink.control, sink.lease) = (Some(control), Some((at.0, at.1, followers)));
-        sink.steal = replies.map(|r| (queue, r));
+        sink.fragments = gated.then(|| (first, queue.clone(), None));
+        let control = tokio::spawn(crate::feed::control(control, at, queue, replies, followers));
         let done = drive(drivers, feed, sink, (&outbox, ms(&self.deadline))).await;
+        control.abort();
         drop(push.await);
         self.procs.reap().await;
         Ok(vec![(lease.table, done?)])
@@ -321,7 +302,6 @@ async fn stages(
     mut feed: mpsc::Receiver<Result<Event>>,
     sink: &mut Sink,
 ) -> Result<u64> {
-    let mut control = sink.control.take().unwrap_or_else(|| mpsc::channel(1).1);
     let reads: Vec<Vec<TableId>> =
         drivers.iter().map(|d| d.inputs().into_iter().map(|i| i.table).collect()).collect();
     loop {
@@ -329,9 +309,13 @@ async fn stages(
             ev = feed.recv() => match ev {
                 Some(ev) => {
                     let ev = ev?;
+                    let started = sink.started(&ev);
                     let to = (0..drivers.len()).filter(|i| reads[*i].contains(&ev.table));
                     for i in to.collect::<Vec<_>>() {
                         drivers[i].event(ev.clone(), sink).await?;
+                    }
+                    if let Some(q) = started {
+                        q.started();
                     }
                 }
                 None => break,
@@ -342,7 +326,6 @@ async fn stages(
                 }
                 sink.publish(Round::Interval).await?;
             }
-            Some(msg) = control.recv() => sink.control(msg),
         }
     }
     for d in drivers.iter_mut() {

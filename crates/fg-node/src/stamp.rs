@@ -35,17 +35,21 @@ use std::sync::Mutex;
 const TEMPLATE: &str = "fg.template";
 
 /// The column a `Column` or `Value` leaf reads, through its field path.
-fn leaf(batch: &RecordBatch, column: &str, fields: &[String]) -> Result<ArrayRef> {
+/// The leaf's column with its field metadata (the codec's tag).
+fn leaf(batch: &RecordBatch, column: &str, fields: &[String]) -> Result<(Meta, ArrayRef)> {
     let missing = || Error::Invalid(format!("rows without argument column {column}"));
-    let mut array = batch.column_by_name(column).ok_or_else(missing)?.clone();
+    let i = batch.schema().index_of(column).map_err(|_| missing())?;
+    let (mut meta, mut array) = (batch.schema().field(i).metadata().clone(), batch.column(i).clone());
     for f in fields {
         let s = array.as_struct_opt().ok_or_else(|| Error::Invalid(format!("{column}.{f}: not a struct")))?;
-        let field =
-            s.column_by_name(f).ok_or_else(|| Error::Invalid(format!("{column} has no field {f}")))?;
-        array = field.clone();
+        let no_field = || Error::Invalid(format!("{column} has no field {f}"));
+        let (i, field) = s.fields().find(f).ok_or_else(no_field)?;
+        (meta, array) = (field.metadata().clone(), s.column(i).clone());
     }
-    Ok(array)
+    Ok((meta, array))
 }
+
+type Meta = HashMap<String, String>;
 
 /// The columns and values each call reads, in parameter name order, then template order.
 pub(crate) fn leaves<'a>(params: &'a [(String, Param)], out: &mut Vec<(&'a str, &'a [String])>) {
@@ -71,60 +75,66 @@ pub(crate) fn cell_keys(
 ) -> Result<Vec<Key>> {
     let mut read = vec![];
     leaves(params, &mut read);
-    let args = read.into_iter().map(|(c, f)| keys::value_keys(leaf(batch, c, f)?.as_ref()));
+    let args = read.into_iter().map(|(c, f)| keys::value_keys(leaf(batch, c, f)?.1.as_ref()));
     let args: Vec<Vec<Key>> = args.collect::<Result<_>>()?;
     let row = |r: usize| args.iter().map(|a| a[r]).collect::<Vec<Key>>();
     Ok((0..batch.num_rows()).map(|r| keys::cell_key(op_key, constants, &row(r))).collect())
 }
 
-/// The argument batch of a call over `rows` of `batch`.
+/// The argument batch of a call over `rows` of `batch`; each argument keeps its column's field
+/// metadata, the codec's tag.
 pub(crate) fn args(params: &[(String, Param)], batch: &RecordBatch, rows: &[usize]) -> Result<RecordBatch> {
     let picked = UInt32Array::from_iter_values(rows.iter().map(|r| *r as u32));
-    let columns: Vec<(String, ArrayRef)> =
-        params.iter().map(|(name, p)| Ok((name.clone(), arg(p, batch, &picked)?))).collect::<Result<_>>()?;
-    if columns.is_empty() {
-        let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(rows.len()));
-        return Ok(RecordBatch::try_new_with_options(
-            Arc::new(arrow_schema::Schema::empty()),
-            vec![],
-            &options,
-        )?);
-    }
-    Ok(RecordBatch::try_from_iter(columns)?)
+    let (fields, columns): (Vec<Field>, Vec<ArrayRef>) = params
+        .iter()
+        .map(|(name, p)| arg(name, p, batch, &picked))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .unzip();
+    let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(rows.len()));
+    let schema = Arc::new(arrow_schema::Schema::new(fields));
+    Ok(RecordBatch::try_new_with_options(schema, columns, &options)?)
 }
 
-fn arg(p: &Param, batch: &RecordBatch, rows: &UInt32Array) -> Result<ArrayRef> {
-    let template = |kind: &str, named: Vec<(String, ArrayRef)>| -> Result<ArrayRef> {
-        let meta = HashMap::from([(TEMPLATE.to_owned(), kind.to_owned())]);
-        let fields: Fields = (named.iter())
-            .map(|(n, a)| Field::new(n, a.data_type().clone(), true).with_metadata(meta.clone()))
-            .collect();
-        let arrays = named.into_iter().map(|n| n.1).collect();
-        match fields.is_empty() {
-            true => Ok(Arc::new(StructArray::new_empty_fields(rows.len(), None))),
-            false => Ok(Arc::new(StructArray::try_new(fields, arrays, None)?)),
-        }
+fn arg(name: &str, p: &Param, batch: &RecordBatch, rows: &UInt32Array) -> Result<(Field, ArrayRef)> {
+    let field =
+        |meta: Meta, a: ArrayRef| (Field::new(name, a.data_type().clone(), true).with_metadata(meta), a);
+    let template = |kind: &str, named: Vec<(Field, ArrayRef)>| -> Result<(Field, ArrayRef)> {
+        let mark = |f: Field| {
+            let mut meta = f.metadata().clone();
+            meta.insert(TEMPLATE.to_owned(), kind.to_owned());
+            f.with_metadata(meta)
+        };
+        let (fields, arrays): (Vec<Field>, Vec<ArrayRef>) =
+            named.into_iter().map(|(f, a)| (mark(f), a)).unzip();
+        let array: ArrayRef = match fields.is_empty() {
+            true => Arc::new(StructArray::new_empty_fields(rows.len(), None)),
+            false => Arc::new(StructArray::try_new(Fields::from(fields), arrays, None)?),
+        };
+        Ok(field(Meta::new(), array))
     };
     match p {
-        Param::Column { column, fields } => Ok(take(&leaf(batch, column, fields)?, rows, None)?),
+        Param::Column { column, fields } => {
+            let (meta, array) = leaf(batch, column, fields)?;
+            Ok(field(meta, take(&array, rows, None)?))
+        }
         Param::Constant { value, hash } => {
-            let one = constant(value).map_err(|e| Error::Invalid(format!("constant {hash}: {e}")))?;
-            Ok(take(&one, &UInt32Array::from(vec![0; rows.len()]), None)?)
+            let (meta, one) = constant(value).map_err(|e| Error::Invalid(format!("constant {hash}: {e}")))?;
+            Ok(field(meta, take(&one, &UInt32Array::from(vec![0; rows.len()]), None)?))
         }
         Param::List(ps) => {
-            let named = ps.iter().enumerate().map(|(i, p)| Ok((i.to_string(), arg(p, batch, rows)?)));
+            let named = ps.iter().enumerate().map(|(i, p)| arg(&i.to_string(), p, batch, rows));
             template("list", named.collect::<Result<_>>()?)
         }
         Param::Map(ps) => {
-            let named = ps.iter().map(|(k, p)| Ok((k.clone(), arg(p, batch, rows)?)));
-            template("map", named.collect::<Result<_>>()?)
+            template("map", ps.iter().map(|(k, p)| arg(k, p, batch, rows)).collect::<Result<_>>()?)
         }
         other => Err(Error::Invalid(format!("per-row calls cannot take {other:?} yet"))),
     }
 }
 
 /// A constant's one-row column from the codec's IPC encoding, in hex (K11).
-fn constant(hex: &str) -> std::result::Result<ArrayRef, String> {
+fn constant(hex: &str) -> std::result::Result<(Meta, ArrayRef), String> {
     let digit = |c: u8| (c as char).to_digit(16).ok_or("not hex");
     let pairs = hex.as_bytes().chunks(2);
     let byte = |p: &[u8]| Ok((digit(p[0])? * 16 + digit(*p.get(1).ok_or("odd hex")?)?) as u8);
@@ -132,7 +142,7 @@ fn constant(hex: &str) -> std::result::Result<ArrayRef, String> {
     let mut reader = StreamReader::try_new(std::io::Cursor::new(bytes), None).map_err(|e| e.to_string())?;
     let batch = reader.next().ok_or("no value")?.map_err(|e| e.to_string())?;
     match (batch.num_rows(), batch.num_columns()) {
-        (1, 1) => Ok(batch.column(0).clone()),
+        (1, 1) => Ok((batch.schema().field(0).metadata().clone(), batch.column(0).clone())),
         _ => Err("not a one-row column".into()),
     }
 }

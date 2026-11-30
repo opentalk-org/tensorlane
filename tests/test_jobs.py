@@ -110,6 +110,7 @@ def test_progress_snapshot_counts_add_up(p, reopen, tmp_path):
     assert {k: other[k] for k in COUNTS} == {k: row[k] for k in COUNTS}
 
 
+@pytest.mark.mvp(3)
 def test_logs_capture_stdout_stderr_and_logging_per_op(p, tmp_path):
     t, gate, _ = gated_table(p, tmp_path)
     quiet_op = fg.op(quiet)

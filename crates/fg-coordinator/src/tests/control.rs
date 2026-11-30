@@ -247,7 +247,7 @@ async fn retry_selection_and_doctor_checks() {
     let op = |_: JobId, _: &str| Some("f".to_owned());
     let change =
         crate::jobs::errors(&c.0.store, &c.0.catalog, &c.0.blocks, &parts, op).await.unwrap().unwrap();
-    fg_store::tables::commit(&c.0.store, &c.0.catalog, &[change]).await.unwrap();
+    crate::round::commit_round(&c.0.store, &c.0.catalog, &c.0.blocks, &[change], vec![]).await.unwrap();
     let filter = Some("message LIKE 'x is%'".into());
     let retry = Rpc::Retry { job, only_errors: true, workers: Some(2), filter };
     let Reply::Job(again) = c.control(retry, vec![]).await.unwrap().reply else { panic!("a job") };

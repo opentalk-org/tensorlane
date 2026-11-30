@@ -13,9 +13,9 @@ use arrow_array::cast::AsArray;
 use arrow_array::{BooleanArray, RecordBatch};
 use fg_logic::ir::{self, LeaseIr, Name, Node, OpSpec, Param};
 use fg_logic::keys;
-use fg_model::ids::{FileId, Key, Pos, TableId};
+use fg_model::ids::{FileId, GenId, Key, Pos, TableId};
 use fg_model::record::{Coverage, File};
-use fg_model::wire::{Mark, Msg, RunRef};
+use fg_model::wire::{Follower, Mark, Msg, Region, RunRef, Stolen};
 use fg_model::{Error, Result};
 use fg_store::objstore::Store;
 use futures::stream::BoxStream;
@@ -187,14 +187,75 @@ fn project(batch: RecordBatch, columns: &Option<BTreeSet<String>>) -> Result<Rec
 /// The committed rows of input `i` at the lease version: in fragment and `_pos` order when it is
 /// read in order, else up to `UNORDERED` fragments at once in arrival order. The lease's region
 /// applies to the first input.
-/// The fragments of an input not yet started: a steal takes them from the queue.
-pub(crate) type Queue = Arc<Mutex<VecDeque<FileId>>>;
+/// The fragments of the first input not yet read. The feed opens the next one only once a driver
+/// took the first batch of the one before (`started`), so it reads at most one fragment ahead, and
+/// a steal can take every fragment no driver started.
+pub(crate) struct Fragments {
+    left: Mutex<VecDeque<FileId>>,
+    room: tokio::sync::Semaphore,
+}
+
+pub(crate) type Queue = Arc<Fragments>;
+type Events = mpsc::Receiver<Result<Event>>;
+
+impl Fragments {
+    pub(crate) fn new(left: Vec<FileId>, gated: bool) -> Queue {
+        let room = tokio::sync::Semaphore::new(if gated { 1 } else { tokio::sync::Semaphore::MAX_PERMITS });
+        Arc::new(Fragments { left: Mutex::new(left.into()), room })
+    }
+
+    pub(crate) async fn next(&self) -> Option<FileId> {
+        self.room.acquire().await.ok()?.forget();
+        self.left.lock().unwrap().pop_front()
+    }
+
+    /// A driver took the first batch of a fragment: the feed may open the next.
+    pub(crate) fn started(&self) {
+        self.room.add_permits(1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn left(&self) -> usize {
+        self.left.lock().unwrap().len()
+    }
+
+    /// Gives up those of `take` not opened yet.
+    pub(crate) fn steal(&self, take: &[FileId]) -> Vec<FileId> {
+        let mut left = self.left.lock().unwrap();
+        let gave: Vec<FileId> = left.iter().filter(|f| take.contains(f)).copied().collect();
+        left.retain(|f| !gave.contains(f));
+        gave
+    }
+}
+
+/// Answers the lease's control messages while its drivers work: a new follower set goes to the
+/// push, a steal of gen `generation` gives up the fragments not opened yet and answers `Stolen` on
+/// `replies`. `Notice`s name committed parts, not files, so they prune no dep (deps are only extra).
+pub(crate) async fn control(
+    mut control: mpsc::Receiver<Msg>,
+    (generation, table): (GenId, TableId),
+    queue: Queue,
+    replies: Option<mpsc::Sender<Msg>>,
+    followers: mpsc::Sender<Vec<Follower>>,
+) {
+    while let Some(msg) = control.recv().await {
+        match (msg, &replies) {
+            (Msg::Followers(f), _) if f.table == table => drop(followers.try_send(f.followers)),
+            (Msg::Steal(s), Some(replies)) if s.generation == generation => {
+                let gave = queue.steal(&s.take.fragments.unwrap_or_default());
+                let gave = Region { fragments: Some(gave), ..Region::default() };
+                drop(replies.send(Msg::Stolen(Stolen { generation, gave, read_to: vec![] })).await);
+            }
+            _ => {}
+        }
+    }
+}
 
 fn committed(
     store: Store,
     lease: &Lease,
     i: &Input,
-    first: bool,
+    (first, gated): (bool, bool),
 ) -> (BoxStream<'static, Result<(FileId, RecordBatch)>>, Queue) {
     let (t, state) = (i.table, &lease.state);
     let files: Vec<File> = state.files.iter().filter(|f| f.table_id == t).cloned().collect();
@@ -203,16 +264,13 @@ fn committed(
         _ => files.iter().filter(|f| f.id == f.fragment && f.retired.is_none()).map(|f| f.id).collect(),
     };
     let head = lease.heads.iter().find(|h| h.1 == t).and_then(|h| h.2);
-    let queue: Queue = Arc::new(Mutex::new(fragments.into()));
+    let queue = Fragments::new(fragments, gated && first);
     let Some(v) = lease.lance.iter().find(|l| l.0 == t).map(|l| l.1).or(head) else {
         return (futures::stream::empty().boxed(), queue);
     };
     let recipes = state.recipes.iter().filter(|r| r.table_id == t).cloned().collect::<Vec<_>>();
     let columns = i.columns.clone();
-    let next = |q: Queue| async move {
-        let f = q.lock().unwrap().pop_front();
-        f.map(|f| (f, q))
-    };
+    let next = |q: Queue| async move { q.next().await.map(|f| (f, q)) };
     let open = futures::stream::unfold(queue.clone(), next).map(move |f| {
         let (store, files, recipes, columns) =
             (store.clone(), files.clone(), recipes.clone(), columns.clone());
@@ -247,7 +305,7 @@ impl Rescan {
     }
 
     pub(crate) fn pass(&self) -> BoxStream<'static, Result<Msg>> {
-        let rows = committed(self.store.clone(), &self.lease, &self.input, self.region).0;
+        let rows = committed(self.store.clone(), &self.lease, &self.input, (self.region, false)).0;
         let rows = rows.map(|r| r.map(|(file, batch)| Msg::Rows { batch, file }));
         rows.chain(futures::stream::once(async { Ok(Msg::Mark(Mark::End)) })).boxed()
     }
@@ -255,16 +313,16 @@ impl Rescan {
 
 /// The feed of the drivers' inputs: the committed rows of each input table at the lease version,
 /// then `live` (the edge of the first input). An input with no live edge ends after its committed
-/// rows.
+/// rows. A `gated` feed opens the first input's fragments one at a time, see `Fragments`.
 pub(crate) fn feed(
     store: Store,
     lease: &Lease,
     drivers: &[Box<dyn Driver>],
-    live: mpsc::Receiver<Msg>,
-) -> Result<(mpsc::Receiver<Result<Event>>, Queue)> {
+    (live, gated): (mpsc::Receiver<Msg>, bool),
+) -> Result<(Events, (TableId, Queue))> {
     let inputs = inputs(drivers);
     let first = inputs.first().ok_or_else(|| Error::Invalid("the lease reads no table".into()))?.table;
-    let read = |i: &Input| (i.table, committed(store.clone(), lease, i, i.table == first));
+    let read = |i: &Input| (i.table, committed(store.clone(), lease, i, (i.table == first, gated)));
     let reads: Vec<_> = inputs.iter().map(read).collect();
     let queue = reads[0].1.1.clone();
     let reads: Vec<_> = reads.into_iter().map(|(t, (rows, _))| (t, rows)).collect();
@@ -291,7 +349,7 @@ pub(crate) fn feed(
         }
         follow(first, cursor, live, tx, columns).await
     });
-    Ok((rx, queue))
+    Ok((rx, (first, queue)))
 }
 
 /// Forwards the live events of `t` with only `columns`, dropping rows at or below `cursor`.

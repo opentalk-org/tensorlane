@@ -74,6 +74,7 @@ pub(crate) struct Range {
     /// Per input: the last position fed, whether it ended, and the pass and rows read in it at
     /// the last link.
     seen: BTreeMap<u32, Pos>,
+    replayed: BTreeSet<u32>,
     ended: BTreeSet<u32>,
     mark: BTreeMap<u32, (u32, u64)>,
 }
@@ -83,7 +84,7 @@ impl Range {
         let chain = Chain::open(spec.op.op_key, spec.kind, spec.read_version, start);
         let (held, status) = (Some((VecDeque::new(), 0)), ChainStatus::Open);
         let (run, cutoff, attempts, ooms, restarts) = (None, None, 0, 0, 0);
-        let (seen, ended, mark) = (chain.after(), BTreeSet::new(), BTreeMap::new());
+        let (seen, ended, mark) = (chain.after().clone(), BTreeSet::new(), BTreeMap::new());
         Range {
             spec,
             host,
@@ -97,6 +98,7 @@ impl Range {
             status,
             hold: HOLD,
             seen,
+            replayed: BTreeSet::new(),
             ended,
             mark,
         }
@@ -105,6 +107,9 @@ impl Range {
     /// Handles one input event: hashed and sent to the worker, or only hashed while a stored
     /// link is checked for a cutoff.
     pub async fn feed(&mut self, ev: Event, sink: &mut dyn Sink) -> Result<()> {
+        if let Event::Rows { batch, .. } = &ev {
+            eprintln!("DBG feed rows {:?}", crate::chain::positions(batch).map(|p| p.len()));
+        }
         if self.status != ChainStatus::Open {
             return Ok(());
         }
@@ -250,6 +255,10 @@ impl Range {
     }
 
     async fn reply(&mut self, msg: Result<Option<Msg>>, sink: &mut dyn Sink) -> Result<()> {
+        eprintln!(
+            "DBG reply {:?}",
+            msg.as_ref().map(|m| m.as_ref().map(|m| format!("{m:?}").chars().take(60).collect::<String>()))
+        );
         match msg {
             Ok(Some(Msg::Pass(p))) => {
                 let i = self.spec.streams.iter().position(|s| s.param == p.param);
@@ -357,6 +366,7 @@ impl Range {
 
     /// A source starts at the first round; then ready replies are handled.
     pub async fn round(&mut self, sink: &mut dyn Sink) -> Result<()> {
+        eprintln!("DBG round");
         if self.spec.streams.is_empty()
             && self.run.is_none()
             && self.cutoff.is_none()
@@ -367,8 +377,14 @@ impl Range {
         self.replies(sink, None).await.map(drop)
     }
 
-    /// Every input ended: waits for the call's end.
+    /// Every input ended: ends those not ended yet and waits for the call's end.
     pub async fn finish(&mut self, sink: &mut dyn Sink) -> Result<()> {
+        eprintln!("DBG finish");
+        for i in 0..self.spec.streams.len() as u32 {
+            if !self.ended.contains(&i) {
+                self.feed(Event::End { input: i }, sink).await?;
+            }
+        }
         self.round(sink).await?;
         while self.run.is_some() {
             self.replies(sink, Some(u32::MAX)).await?;

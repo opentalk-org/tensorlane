@@ -162,12 +162,9 @@ impl Runtime {
     fn wait(&self, py: Python<'_>, id: &str, timeout: Option<f64>) -> PyResult<String> {
         let timeout_ms = timeout.map(|t| (t.max(0.0) * 1000.0) as u64);
         match self.call(py, Rpc::Wait { job: job(id)?, timeout_ms })? {
-            Reply::State(JobState::Failed) => {
-                if let Reply::Status { error: Some(e), .. } = self.call(py, Rpc::Status { job: job(id)? })? {
-                    let stderr = py.import("sys")?.getattr("stderr")?;
-                    stderr.call_method1("write", (format!("job {id} failed: {e}\n"),))?;
-                }
-                Ok("failed".into())
+            Reply::State(state @ (JobState::Failed | JobState::Partial)) => {
+                self.summary(py, id)?;
+                Ok(format!("{state:?}").to_lowercase())
             }
             Reply::State(state) => Ok(format!("{state:?}").to_lowercase()),
             other => Err(unexpected(&other)).py(),
@@ -213,14 +210,29 @@ impl Runtime {
         Ok(d)
     }
 
-    #[pyo3(signature = (query, params=None))]
-    fn sql(&self, py: Python<'_>, query: String, params: Option<&Bound<PyAny>>) -> PyResult<Batches> {
+    /// `pending`: the IR of the handle's column definitions no run submitted; they read as
+    /// unstored recipes for this query only.
+    #[pyo3(signature = (query, params=None, pending=None))]
+    fn sql(
+        &self,
+        py: Python<'_>,
+        query: String,
+        params: Option<&Bound<PyAny>>,
+        pending: Option<Vec<u8>>,
+    ) -> PyResult<Batches> {
         let params = params.map(json).transpose()?.unwrap_or_else(|| "null".into());
-        self.batches(py, Rpc::Sql { query, params })
+        self.batches(py, Rpc::Sql { query, params, ir: pending })
     }
 
-    fn get_column<'py>(&self, py: Python<'py>, table: String, column: String) -> PyResult<Bound<'py, PyAny>> {
-        let rows = self.rows(py, Rpc::Get { table, column })?;
+    #[pyo3(signature = (table, column, pending=None))]
+    fn get_column<'py>(
+        &self,
+        py: Python<'py>,
+        table: String,
+        column: String,
+        pending: Option<Vec<u8>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let rows = self.rows(py, Rpc::Get { table, column, ir: pending })?;
         let chunks =
             rows.iter().map(|b| b.column(0).to_data().to_pyarrow(py)).collect::<PyResult<Vec<_>>>()?;
         let (pa, first) =
@@ -270,6 +282,25 @@ impl Runtime {
 impl Runtime {
     fn client(&self) -> &Rpcs {
         &self.local
+    }
+
+    /// A failed or partial job's summary on stderr (pyi `Job.wait`): its error, then each op's
+    /// first row error with the count of failed rows.
+    fn summary(&self, py: Python<'_>, id: &str) -> PyResult<()> {
+        let mut lines = vec![];
+        if let Reply::Status { error: Some(e), .. } = self.call(py, Rpc::Status { job: job(id)? })? {
+            lines.push(format!("job {id} failed: {e}"));
+        }
+        let q = format!(
+            "SELECT concat(op, ': ', CAST(count(*) AS VARCHAR), ' rows failed, first: ', min(concat(error_type, ': ', message))) FROM fg.errors WHERE job = '{id}' GROUP BY op ORDER BY op"
+        );
+        let (params, ir) = ("null".into(), None);
+        for b in self.rows(py, Rpc::Sql { query: q, params, ir })? {
+            let text = arrow_array::cast::AsArray::as_string_opt::<i32>(b.column(0));
+            lines.extend(text.into_iter().flat_map(|a| a.iter().flatten().map(|l| format!("job {id}: {l}"))));
+        }
+        let stderr = py.import("sys")?.getattr("stderr")?;
+        lines.iter().try_for_each(|l| stderr.call_method1("write", (format!("{l}\n"),)).map(drop))
     }
 
     fn done(&self, py: Python<'_>, rpc: Rpc, rows: Vec<RecordBatch>) -> PyResult<()> {

@@ -40,3 +40,14 @@ fn widening_rules() {
     let big = cast("x", &UInt64Array::from(vec![u64::MAX]), &Int64).unwrap_err().to_string();
     assert!(big.contains("column x") && big.contains("UInt64"), "{big}");
 }
+
+#[test]
+fn a_type_name_parses_back_without_field_metadata() {
+    let tag = std::collections::HashMap::from([("fg".to_owned(), "record:m:Point".to_owned())]);
+    let point = Field::new("corner", st(&[("x", Int64)]), true).with_metadata(tag);
+    let t = List(Arc::new(Field::new("item", Struct(vec![point].into()), true)));
+    assert_eq!(
+        type_name(&t).parse::<DataType>().unwrap(),
+        List(Arc::new(Field::new("item", st(&[("corner", st(&[("x", Int64)]))]), true)))
+    );
+}

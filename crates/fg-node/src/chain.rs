@@ -120,8 +120,8 @@ impl Chain {
     }
 
     /// The last position each producer had read at the restart link.
-    pub fn after(&self) -> BTreeMap<u32, Pos> {
-        self.after.clone()
+    pub fn after(&self) -> &BTreeMap<u32, Pos> {
+        &self.after
     }
 
     /// Hashes the rows of `batch` (with `_pos` and `__fg_h`) read from `producer`.

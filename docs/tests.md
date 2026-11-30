@@ -107,7 +107,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `drop_cache_makes_the_next_reader_compute` — after `p.drop("cache:<op>")`, the rerun calls the op again.
 - `same_code_and_lock_give_one_key_across_clients` — two clients with different unrelated packages produce equal `fg.ops.op_key` and hit each other's cells.
 
-`tests/test_jobs.py` — **215 lines**
+`tests/test_jobs.py` — **216 lines**
 - `wait_status_and_attach` — `wait` returns the same Job; a timeout returns a running job and raises nothing; `p.job(id)` attaches; an unknown id raises `KeyError`.
 - `cancel_stops_work_and_keeps_committed_rows` — after `cancel`, the status is `cancelled`, committed rows remain, and no worker process runs the job.
 - `progress_snapshot_counts_add_up` — the progress columns and types hold; `pending = max(0, rows_in-done-cached-failed)`; a consumed progress `Result` keeps its captured counters; another process attached with `p.job(id)` reads the same counters.
@@ -272,7 +272,8 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 `crates/fg-store/src/tests/catalog.rs` — **74 lines**
 - `sqlite_records_round_trip_and_heads_are_atomic` — every `record!` table inserts and selects; a failed transaction leaves every head unchanged.
 
-`crates/fg-store/src/tests/schema.rs` — **42 lines**
+`crates/fg-store/src/tests/schema.rs` — **53 lines**
+- `a_type_name_parses_back_without_field_metadata` — the column type a part or catalog row carries parses back, nested codec tags dropped.
 - `widening_rules` — table: int→float widens once; null→struct; a struct field added later reads null before; string vs int conflicts; an int out of range gives a clear error.
 
 `crates/fg-store/src/tests/sql.rs` — **55 lines**
@@ -415,13 +416,13 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `fg_token_create_and_revoke_validate_grants` — invalid client/node/owner combinations fail in the handler.
 - `fg_node_check_exits_1_when_dependencies_are_missing` — a missing dependency is listed and gives exit 1.
 
-### MVP 2 · Integration, Rust — 420 lines, 10 tests
+### MVP 2 · Integration, Rust — 395 lines, 10 tests
 
 `crates/fg-link/tests/tcp.rs` — **99 lines**
 - `striped_tls_stream_loses_nothing_when_its_end_arrives_first` — a 64-socket stripe with the end frame on a fast socket delivers every row.
 - `dial_falls_back_to_relay` — with the direct route blocked, the stream goes through the coordinator relay with the same semantics.
 
-`crates/fg-embed/tests/fencing.rs` — **230 lines** (several nodes in one process; carriers cut by the test)
+`crates/fg-embed/tests/fencing.rs` — **205 lines** (several nodes in one process; carriers cut by the test)
 - `readdressable_consumer_is_not_fenced_and_skips_read_positions` (§4 #37) — a consumer of a lost per-row producer keeps running, and the relet's recompute fills its address deps.
 - `relet_feed_redelivers_uncommitted_rows` (§4 #46) — the new holder reads committed rows to V, follows notices past the old high-water, and receives every row the predecessor had uncommitted.
 - `relet_waits_until_the_fenced_gen_has_no_pending_parts` — no relet while the old gen's parts can still close.
@@ -433,7 +434,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `postgres_keeps_every_row_of_5000_concurrent_appends` — no lost or duplicated rows.
 - `both_backends_answer_records_alike` — the same record operations give equal rows on SQLite and Postgres.
 
-### MVP 2 · Unit, Rust — 854 lines, 20 tests
+### MVP 2 · Unit, Rust — 879 lines, 20 tests
 
 `crates/fg-logic/src/tests/fence.rs` — **55 lines**
 - `fence_cascades_only_through_block_producers` (§4 #7) — a `[block, i]` consumer with a dep beyond the frontier is fenced; a consumer of a re-addressable producer is not.
@@ -470,11 +471,12 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `leases_hold_heads_of_every_table_their_ops_read` — stream params, a `Rows` node's `over` table and the job's own outputs (a loop) are in every lease's heads (R17).
 - `a_view_follows_a_table_its_job_writes`, `a_follow_run_leases_with_follow_and_limit` — a view reading an in-job output gets it as a live input; `follow` and `limit` reach the lease.
 
-`crates/fg-coordinator/src/tests/fence.rs` — **97 lines**
+`crates/fg-coordinator/src/tests/fence.rs` — **122 lines**
 - `fence_steps` — refuse later parts, fix the frontier at committed plus closable, relet only with no pending parts; cancel is a fence with no frontier.
 - `validation_error_fails_the_job_not_fenced` (§4 #45) — a duplicate id or type conflict fails the job once, and there is no relet loop.
 - `silent_node_is_fenced_with_its_frontier_and_relet` — a node that said Hello and sends no Beat for the lease TTL loses its gens (frontier kept), and the work is relet.
 - `a_failed_lease_fails_its_job` — an `Ended` with a failed outcome fails the job with the node's message; it never drains as a success.
+- `a_round_naming_a_retired_pack_is_refused_for_a_rewrite` — a part reusing a pack a GC sweep marked is refused `Transient`; the stream takes that seq again.
 
 `crates/fg-node/src/tests/feed.rs` — **124 lines**
 - `feed_reads_committed_then_live_dropping_at_or_below_cursor` — no position is read twice across the switch.
@@ -1154,12 +1156,12 @@ Tests and lines per MVP and level. The lines are the file budgets above. Python 
 | MVP | Integration, Python | Integration, Rust | Unit, Python | Unit, Rust | Speed | Total |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1. Local core | 59 · 1,335 | 13 · 615 | 16 · 480 | 87 · 2,687 | — | 175 · 5,117 |
-| 2. Cluster | 55 · 1,265 | 10 · 420 | — | 20 · 854 | 7 · 335 | 92 · 2,874 |
+| 2. Cluster | 55 · 1,265 | 10 · 395 | — | 20 · 879 | 7 · 335 | 92 · 2,874 |
 | 3. All op shapes | 69 · 1,311 | 8 · 390 | 5 · 120 | 26 · 885 | 3 · 90 | 111 · 2,796 |
 | 4. Continuous | 42 · 1,020 | 4 · 160 | 1 · 50 | 11 · 303 | 3 · 70 | 61 · 1,603 |
 | 5. Operations | 36 · 826 | 6 · 280 | — | 17 · 802 | 3 · 80 | 62 · 1,988 |
 | Shared helpers | 225 | 200 (`fg-testkit`) | 40 | (in `fg-testkit`) | 120 | 585 |
-| **Total** | **261 · 5,982** | **41 · 2,065** | **22 · 690** | **161 · 5,531** | **16 · 695** | **501 · 15,067** |
+| **Total** | **261 · 5,982** | **41 · 2,040** | **22 · 690** | **161 · 5,556** | **16 · 695** | **501 · 15,067** |
 
 Cells read "tests · lines". The helper row has lines only.
 

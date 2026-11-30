@@ -21,10 +21,17 @@ use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
 impl Range {
-    /// The rows of `batch` after the last position fed from `input`.
+    /// The rows of `batch` after the last position fed from `input`: rows of closed links, or
+    /// after a replay from the store rows it already sent, are dropped; others fail loudly, as
+    /// an ordered input comes in `_pos` order.
     pub(super) fn unseen(&mut self, input: u32, batch: &RecordBatch) -> Result<RecordBatch> {
         let pos = crate::chain::positions(batch)?;
-        let skip = self.seen.get(&input).map_or(0, |s| pos.iter().take_while(|p| *p <= s).count());
+        let below = |at: Option<&Pos>| at.map_or(0, |s| pos.iter().take_while(|p| *p <= s).count());
+        let skip = below(self.seen.get(&input));
+        if skip > below(self.chain.after().get(&input)) && !self.replayed.contains(&input) {
+            let table = &self.spec.streams[input as usize].table;
+            return Err(Error::Invalid(format!("rows of {table} reached the chain out of _pos order")));
+        }
         if let Some(last) = pos.last().filter(|_| skip < pos.len()) {
             self.seen.insert(input, last.clone());
         }
@@ -38,13 +45,21 @@ impl Range {
         self.void(open, sink);
         (self.run, self.cutoff) = (None, None);
         let held = self.held.replace((VecDeque::new(), 0));
-        let fed = std::mem::replace(&mut self.seen, self.chain.after());
+        let fed = std::mem::replace(&mut self.seen, self.chain.after().clone());
         if self.spec.streams.is_empty() {
             self.start().await?;
         }
         let Some((held, _)) = held else { return self.replay(fed, sink).await };
+        let mut ends = self.ended.clone();
         for ev in held {
+            if let Event::End { input } = ev {
+                ends.remove(&input);
+            }
             Box::pin(self.feed(ev, sink)).await?;
+        }
+        // Inputs that ended in a closed link end again for the new call.
+        for input in ends {
+            Box::pin(self.feed(Event::End { input }, sink)).await?;
         }
         Ok(())
     }
@@ -54,6 +69,7 @@ impl Range {
     async fn replay(&mut self, fed: BTreeMap<u32, Pos>, sink: &mut dyn Sink) -> Result<()> {
         for (i, s) in self.spec.streams.clone().into_iter().enumerate() {
             let i = i as u32;
+            self.replayed.insert(i);
             let mut rows = match self.mark.get(&i) {
                 Some((pass, _)) if *pass > 0 => continue,
                 _ => self.host.rescan(s.id),

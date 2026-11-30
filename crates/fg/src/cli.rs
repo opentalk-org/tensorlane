@@ -135,7 +135,7 @@ pub(crate) fn rpc(variant: &str, m: &ArgMatches) -> Result<Rpc> {
     let job = || req(m, "job")?.parse::<JobId>();
     Ok(match variant {
         "Wait" => Rpc::Wait { job: job()?, timeout_ms: num::<f64>(m, "timeout")?.map(|t| (t * 1e3) as u64) },
-        "Sql" => Rpc::Sql { query: req(m, "query")?, params: "null".into() },
+        "Sql" => Rpc::Sql { query: req(m, "query")?, params: "null".into(), ir: None },
         "Status" => Rpc::Status { job: job()? },
         "Cancel" => Rpc::Cancel { job: job()? },
         "Pin" => Rpc::Pin { job: job()? },

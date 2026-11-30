@@ -70,6 +70,23 @@ pub fn cast(column: &str, values: &dyn Array, to: &DataType) -> Result<ArrayRef>
     })
 }
 
+/// `t` in the form `DataType::from_str` parses: its fields' metadata (the codec's tags) dropped,
+/// as part messages and catalog rows carry a column type.
+pub fn type_name(t: &DataType) -> String {
+    fn bare(t: &DataType) -> DataType {
+        let field = |f: &Arc<Field>| Arc::new(Field::new(f.name(), bare(f.data_type()), f.is_nullable()));
+        match t {
+            DataType::Struct(fs) => DataType::Struct(fs.iter().map(field).collect()),
+            DataType::List(f) => DataType::List(field(f)),
+            DataType::LargeList(f) => DataType::LargeList(field(f)),
+            DataType::FixedSizeList(f, n) => DataType::FixedSizeList(field(f), *n),
+            DataType::Map(f, sorted) => DataType::Map(field(f), *sorted),
+            other => other.clone(),
+        }
+    }
+    bare(t).to_string()
+}
+
 #[cfg(test)]
 #[path = "tests/schema.rs"]
 mod tests;

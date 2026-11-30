@@ -8,7 +8,9 @@ import fieldgraph as fg
 import pyarrow as pa
 import pytest
 
-SYSTEM = (Path(__file__).resolve().parent.parent / "docs/contract/system-tables.md").read_text()
+# Workers import this module from the job's bundle, which holds modules only, not docs.
+DOC = Path(__file__).resolve().parent.parent / "docs/contract/system-tables.md"
+SYSTEM = DOC.read_text() if DOC.exists() else ""
 TABLES = {s.split("\n")[0]: s for s in SYSTEM.split("\n## fg.")[1:]}
 STRUCTS = dict(re.findall(r"^- `(\w+)`: `\{(.*)\}`", SYSTEM, re.MULTILINE))
 SCALARS = {

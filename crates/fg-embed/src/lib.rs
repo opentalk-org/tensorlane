@@ -284,13 +284,13 @@ impl Client {
     }
 
     pub async fn sql(&self, q: &str) -> Result<Vec<RecordBatch>> {
-        let rpc = Rpc::Sql { query: q.into(), params: "null".into() };
+        let rpc = Rpc::Sql { query: q.into(), params: "null".into(), ir: None };
         Ok(self.rpc(rpc, vec![]).await?.1)
     }
 
     /// A column in `_pos` order.
     pub async fn get(&self, table: &str, column: &str) -> Result<ArrayRef> {
-        let rpc = Rpc::Get { table: table.into(), column: column.into() };
+        let rpc = Rpc::Get { table: table.into(), column: column.into(), ir: None };
         let batches = self.rpc(rpc, vec![]).await?.1;
         let columns: Vec<&dyn arrow_array::Array> = batches.iter().map(|b| b.column(0).as_ref()).collect();
         match columns.is_empty() {

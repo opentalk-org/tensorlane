@@ -39,7 +39,7 @@ async fn feed_reads_committed_then_live_dropping_at_or_below_cursor() {
     let column = crate::engine::tests::column(Stage::new("y", op, vec!["x".into()]), vec![], store.clone());
     let drivers: Vec<Box<dyn Driver>> = vec![Box::new(Cell::new(t, vec![column], None))];
     let (live, input) = mpsc::channel(8);
-    let (mut events, _) = feed(store.clone(), &lease, &drivers, input).unwrap();
+    let (mut events, _) = feed(store.clone(), &lease, &drivers, (input, false)).unwrap();
     // Live rows at positions 2 (read already, committed) and 3 race the committed read.
     live.send(Msg::Rows { batch: rows(&["b", "c"], &[2, 3]), file: FileId(17) }).await.unwrap();
     live.send(Msg::Mark(Mark::End)).await.unwrap();

@@ -73,7 +73,8 @@ fn arguments_keep_the_codec_tag_of_their_column() {
     let x: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
     let batch = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(vec![field])), vec![x]).unwrap();
     let col = Param::Column { column: "x".into(), fields: vec![] };
-    let args = args(&[("v".into(), col.clone()), ("l".into(), Param::List(vec![col]))], &batch, &[1]).unwrap();
-    assert_eq!(args.schema().field(1).metadata(), &tag, "a column argument");
-    assert_eq!(args.column(0).as_struct().fields()[0].metadata()["fg"], "tensor:numpy", "inside a template");
+    let args =
+        args(&[("v".into(), col.clone()), ("l".into(), Param::List(vec![col]))], &batch, &[1]).unwrap();
+    assert_eq!(args.schema().field(0).metadata(), &tag, "a column argument");
+    assert_eq!(args.column(1).as_struct().fields()[0].metadata()["fg"], "tensor:numpy", "inside a template");
 }

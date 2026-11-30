@@ -14,8 +14,9 @@ import time
 import uuid
 from pathlib import Path
 
-import fieldgraph as fg
 import pytest
+
+import fieldgraph as fg
 
 MODES = ("embed", "cluster")
 UV_CACHE = os.environ.get("UV_CACHE_DIR", str(Path.home() / ".cache" / "uv"))

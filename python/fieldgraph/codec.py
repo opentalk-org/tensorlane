@@ -250,7 +250,8 @@ def _decode(arr: pa.Array, field: pa.Field, blob, device=None) -> list:
     if pa.types.is_struct(t):
         children = [_decode(c, f, blob) for c, f in zip(arr.flatten(), t, strict=True)]
         make = _record(tag) if tag.startswith("record:") else dict
-        template = (field.metadata or {}).get(b"fg.template")  # a List/Map argument (K10)
+        # A List/Map argument (K10): the node marks each field of its struct column.
+        template = next(((f.metadata or {}).get(b"fg.template") for f in t), None)
         if template == b"list":
             return [None if n else [c[i] for c in children] for i, n in enumerate(nulls)]
         return [

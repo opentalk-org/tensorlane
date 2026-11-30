@@ -2,9 +2,7 @@
 //! followers of a written table (O-D5). Streams `node`, `lease/<gen>` and `notice`.
 
 use crate::ids::{FileId, GenId, JobId, Key, Pos, TableId};
-use crate::part::LinkRecord;
 use crate::record::{Coverage, File, JobState, Recipe};
-use crate::wire::{ErrorKind, Failure};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
@@ -71,6 +69,8 @@ pub struct Region {
     pub fragments: Option<Vec<FileId>>,
     pub bucket: Option<(u32, u32)>,
     pub rank: Option<(u32, u32)>,
+    /// With `rank`: every rank's node data address, by rank (`PEERS`), fresh at each relet.
+    pub peers: Vec<String>,
     pub session: Option<String>,
     /// A spill-run path, for `fg retry`.
     pub only: Option<String>,
@@ -137,7 +137,7 @@ pub struct ChainStart {
     pub call_key: Key,
     pub block: i64,
     pub from: u64,
-    pub links: Vec<LinkRecord>,
+    pub links: Vec<crate::part::LinkRecord>,
     /// Where the restart state (`links[0].state`) sits, as `Env.bundle_at`.
     pub state_at: Option<[u8; 16]>,
 }
@@ -161,7 +161,7 @@ pub struct Ended {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Outcome {
     Done,
-    Failed(Failure),
+    Failed(crate::wire::Failure),
 }
 
 /// Stop the generation. `frontier: None` cancels; otherwise the gen keeps what it published up
@@ -190,7 +190,7 @@ pub struct Stolen {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Refused {
     pub seq: u64,
-    pub kind: ErrorKind,
+    pub kind: crate::wire::ErrorKind,
     pub why: String,
 }
 

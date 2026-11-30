@@ -15,13 +15,17 @@ pub struct OpSpec {
     /// The symbol in the bundle.
     pub entry: String,
     pub exec: Exec,
+    /// A class op's init arguments, sent once per process as `Init`; empty for a function. An
+    /// actor's are its node's `params`. Keyed through `op_key`; omitted when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub init: BTreeMap<String, Param>,
 }
 
 impl OpSpec {
     /// An op with default `Exec`.
     pub fn new(name: &str, op_key: Key, lang: &str, entry: &str) -> OpSpec {
         let (name, lang, entry, exec) = (name.into(), lang.into(), entry.into(), Exec::default());
-        OpSpec { name, op_key, lang, entry, exec }
+        OpSpec { name, op_key, lang, entry, exec, init: BTreeMap::new() }
     }
 }
 

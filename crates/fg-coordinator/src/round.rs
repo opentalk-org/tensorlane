@@ -261,10 +261,6 @@ async fn commit_parts(
         |job: JobId, column: &str| s.runs.lock().unwrap().get(&job).and_then(|r| r.ops.get(column).cloned());
     changes.extend(jobs::errors(&s.store, &s.catalog, &s.blocks, &errors, op).await?);
     let tables: Vec<TableId> = changes.iter().map(|c| c.table).collect();
-    if changes.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let _guards = s.locks.lock(tables.iter().copied()).await;
     // The blob packs the parts name (new or reused): the round pins them against GC.
     let pack = |(t, f): (TableId, &fg_model::part::PackFile)| fg_model::fleet::Pack {
         id: f.id,
@@ -277,7 +273,12 @@ async fn commit_parts(
     let packs = kept
         .iter()
         .flat_map(|(id, ps)| ps.iter().flat_map(move |p| p.part.packs.iter().map(move |f| (id.1, f))));
-    let round = commit_round(&s.store, &s.catalog, &s.blocks, &changes, packs.map(pack).collect()).await?;
+    let packs: Vec<_> = packs.map(pack).collect();
+    if changes.is_empty() && packs.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let _guards = s.locks.lock(tables.iter().copied()).await;
+    let round = commit_round(&s.store, &s.catalog, &s.blocks, &changes, packs).await?;
     s.round.fetch_max(round, std::sync::atomic::Ordering::Relaxed);
     let mut heads = BTreeMap::new();
     for t in tables {

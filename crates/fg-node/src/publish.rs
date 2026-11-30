@@ -151,7 +151,8 @@ impl Publisher {
             let at = (0..).map(|row| (id, row));
             self.ids.extend(keys.into_iter().zip(positions).zip(at).map(|((k, p), (f, r))| (k, p, f, r)));
         }
-        let columns = f.schema.fields().iter().map(|c| (c.name().clone(), c.data_type().to_string()));
+        let columns =
+            f.schema.fields().iter().map(|c| (c.name().clone(), fg_store::schema::type_name(c.data_type())));
         let (rows, size, tail, columns, extra) = (f.rows, f.size, f.tail, columns.collect(), f.extra);
         self.next.files.push(DataFile { id, rows, size, tail, columns, extra });
         Ok(id)
@@ -375,7 +376,7 @@ fn cell_file(f: &FileRef) -> Result<CellFile> {
     let FileKind::Cells { fragment, column, op_key, failed } = f.kind.clone() else {
         unreachable!("cellrun_io writes cell runs")
     };
-    let value_type = f.schema.field_with_name(&column)?.data_type().to_string();
+    let value_type = fg_store::schema::type_name(f.schema.field_with_name(&column)?.data_type());
     let (id, rows, size, tail) = (f.id, f.rows, f.size, f.tail.clone());
     Ok(CellFile { id, fragment, column, op_key, value_type, rows, failed, size, tail, ..Default::default() })
 }
