@@ -6,6 +6,14 @@ license.workspace = true
 
 [dependencies]
 fg-model.workspace = true
+arrow-schema.workspace = true
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+arrow-array.workspace = true
 
 [lints]
 workspace = true

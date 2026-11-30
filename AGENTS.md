@@ -55,3 +55,4 @@ Layout: `crates/fg-*` (see docs/core-model.md §1.1), `crates/fg-testkit` (test 
 9. **Test every change.** A bug test must fail without the fix. Never wait with `sleep` — wait for the condition with a deadline.
 10. **Be humble and honest.** Never overstate what works or skip reporting failures.
 11. **Keep docs concise and present-tense.** One fact in one place; delete dead code, dead tests, and stale docs in the same change.
+12. **Reuse a library before writing a format or codec** (Arrow, `arrow-row` in memory only, Lance, `sqlx`, `serde`). Hand-write one only when no library meets the speed or layout need, and say why in the module doc.
