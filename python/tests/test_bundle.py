@@ -1,7 +1,9 @@
 import dataclasses
 import io
+import json
 import os
 import pathlib
+import subprocess
 import sys
 import tarfile
 import types
@@ -14,14 +16,50 @@ import fieldgraph as fg
 from fieldgraph import codec, worker
 
 
+def fake():
+    p, calls = fg.Project("p", None), []
+    p._rt = types.SimpleNamespace(run=lambda ir, workers, options, meta, blobs: calls.append((meta, blobs)) or "job-1",
+                                  sql=lambda q, params, **kw: calls.append(kw) or [pa.record_batch({"n": [1]})],
+                                  get_column=lambda t, c, **kw: calls.append(kw) or pa.chunked_array([[2]]),
+                                  declare=lambda *a: None)  # fmt: skip
+    return p, calls
+
+
+def test_sql_and_get_send_the_definitions_no_run_has_submitted(module):
+    p, calls = fake()
+    t, f = p.table("t"), fg.op(module("def f(x):\n    return x\n").f)
+    t["d"] = f(t.x)
+    assert p.sql("SELECT d FROM t").to_pylist() == [{"n": 1}] and p.get(t.d) == [2]
+    assert calls[0] == calls[1] and json.loads(calls[0]["pending"])["targets"] == [{"Column": {"table": "t", "column": "d"}}]  # fmt: skip
+    p.run(t.d), p.sql("SELECT d FROM t").to_pylist()
+    t["e"] = f(t.d)
+    p.sql("SELECT 1").to_pylist()
+    assert calls[3] == {} and json.loads(calls[4]["pending"])["targets"] == [{"Column": {"table": "t", "column": "e"}}]  # fmt: skip
+
+
+def test_run_meta_names_the_git_commit_and_a_hash_of_uncommitted_changes(module, tmp_path, monkeypatch):
+    (repo := tmp_path / "repo").mkdir()
+    git = lambda *a: subprocess.run(["git", "-c", "user.name=u", "-c", "user.email=u@x", *a], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()  # fmt: skip
+    git("init", "-q"), (repo / "a.txt").write_text("a"), git("add", "."), git("commit", "-qm", "a")
+    monkeypatch.chdir(repo)
+    p, runs = fake()
+    t = p.table("t")
+    t["d"] = fg.op(module("def f(x):\n    return x\n").f)(t.x)
+    for text in (None, "1", "2"):
+        _ = text and (repo / "notes.txt").write_text(text)
+        p.run(t.d)
+    metas = [m for m, _ in runs]
+    assert {m["git_commit"] for m in metas} == {git("rev-parse", "HEAD")} and metas[0]["git_dirty_hash"] is None  # fmt: skip
+    assert None != metas[1]["git_dirty_hash"] != metas[2]["git_dirty_hash"], "untracked content counts"
+
+
 def test_run_uploads_the_reached_source_and_lockfile_as_one_canonical_tar_zst(module, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "uv.lock").write_text("version = 1\n")
     helper = module("def helper(x):\n    return x + 1\n")
     unused = module("X = 1\n")  # imported by the op's module, so the worker's import needs it
     m = module(f"import {helper.__name__}, {unused.__name__}\ndef f(x):\n    return {helper.__name__}.helper(x)\n")  # fmt: skip
-    p, runs = fg.Project("p", None), []
-    p._rt = types.SimpleNamespace(run=lambda ir, workers, options, meta, blobs: runs.append((meta, blobs)) or "job-1")  # fmt: skip
+    p, runs = fake()
     t = fg.Table(p, name="t", editable=True)
     t["y"] = fg.op(m.f)(t.x)
     p.run(t.y), p.run(t.y)

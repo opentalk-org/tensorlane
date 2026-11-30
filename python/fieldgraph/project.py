@@ -62,6 +62,7 @@ def project(name: str, *, store: str | None = None, cluster: str | None = None) 
 class Project:
     def __init__(self, name: str, store: str | None, *, cluster: str | None = None):
         self.name, self._store, self._cluster, self._workers, self._tables = name, store, cluster, {}, {}
+        self._sent: dict[tuple[str, str], object] = {}  # (table, column) → the node a run last submitted
 
     @functools.cached_property
     def _rt(self):
@@ -161,6 +162,12 @@ class Project:
         meta = {"targets": [repr(t) for t in targets], "client_host": socket.gethostname()}
         graph = ir.graph_ir([*targets, *self._yields(targets)], None, ops := [])
         meta["bundle"], path = blob.bundle(ops)
+        meta["git_commit"], meta["git_dirty_hash"] = blob.git_state()
+        for node, _ in json.loads(graph)["nodes"]:  # what this run submits is no longer pending
+            col = node.get("Column", {})
+            t = self._tables.get(col.get("table"))
+            if t is not None and col["column"] in t._columns:
+                self._sent[col["table"], col["column"]] = t._columns[col["column"]]._node
         return Job(
             self, self._rt.run(graph, _workers(self._workers), options, meta, {meta["bundle"]: str(path)})
         )
@@ -194,8 +201,14 @@ class Project:
     def sql(self, query: str, params: Sequence[Any] | Mapping[str, Any] | None = None) -> "Result":
         if isinstance(params, str):
             raise TypeError("params is a sequence or a mapping")
-        params = json.loads(json.dumps(params, default=str))
-        return Result(lambda: self._rt.sql(query, params))
+        params, pending = json.loads(json.dumps(params, default=str)), self._pending()
+        return Result(lambda: self._rt.sql(query, params, **pending))
+
+    def _pending(self) -> dict:
+        """`pending=`: the IR (as `run` sends it) of the columns assigned on this handle that no run
+        has submitted, which SQL and `get` read as recipes with no cells yet (definitions.md)."""
+        refs = [c for t in self._tables.values() for name, c in t._columns.items() if self._sent.get((t.name, name)) is not c._node]  # fmt: skip
+        return {"pending": ir.graph_ir(refs, None)} if refs else {}
 
     def get(self, ref: Value | Column | str) -> Any:
         if not isinstance(ref, Value | Column | str):
@@ -207,7 +220,7 @@ class Project:
             return self._decode(self._rt.get_value(name, list(ref._fields)))[0]["value"]
         if ref._name is None or ref._table.name is None:
             raise ValueError("p.get reads a stored named column, not an unnamed expression")
-        chunks = self._rt.get_column(ref._table.name, ref._name).chunks
+        chunks = self._rt.get_column(ref._table.name, ref._name, **self._pending()).chunks
         return [r["value"] for c in chunks for r in self._decode(_column_batch(c))]
 
     def actor(self, name: str, op: Op, *, idle: str | None = "10m") -> "Actor":

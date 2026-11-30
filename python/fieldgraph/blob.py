@@ -9,6 +9,7 @@ A path derived from it (`parent`, `/`) is a plain Path.
 import io
 import os
 import pathlib
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -131,3 +132,23 @@ def bundle(ops) -> tuple[str, pathlib.Path]:
         (tmp := out.with_suffix(f".{os.getpid()}")).write_bytes(data)
         tmp.replace(out)
     return digest, out
+
+
+def git_state() -> tuple[str | None, str | None]:
+    """The working directory's Git commit, and a hash of what is uncommitted (diff against HEAD
+    plus untracked files' names and contents; None when clean). Outside a repository: None, None."""
+
+    def git(*args: str) -> bytes:
+        return subprocess.run(["git", *args], capture_output=True, check=True).stdout
+
+    try:
+        commit = git("rev-parse", "HEAD").decode().strip()
+        if not git("status", "--porcelain", "--untracked-files=all"):
+            return commit, None
+        h = blake3.blake3(git("diff", "HEAD", "--binary"))
+        for name in sorted(git("ls-files", "-z", "--others", "--exclude-standard").split(b"\0")):
+            if name and os.path.isfile(name):
+                h.update(name + b"\0" + blake3.blake3(pathlib.Path(os.fsdecode(name)).read_bytes()).digest())
+        return commit, h.hexdigest()
+    except (OSError, subprocess.CalledProcessError):
+        return None, None
