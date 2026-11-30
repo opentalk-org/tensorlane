@@ -68,7 +68,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `missing_edit_target_fails_without_version` — `update` and `delete` of an absent id raise `KeyError`, and the version is unchanged. Conformance "Missing edit target".
 - `stored_recipe_runs_in_a_new_process` — a script in another directory runs a stored column without defining its function. Conformance "Stored recipes".
 
-`tests/test_project.py` — **80 lines**
+`tests/test_project.py` — **50 lines**
 - `local_project_uses_default_store_and_cache_dirs` — the store is `~/.fieldgraph/<name>` and the cache is `$XDG_CACHE_HOME/fieldgraph/<name>`; the registry is written unless `FG_NO_REGISTRY=1`.
 - `store_root_holds_one_project` — the root carries `_fieldgraph.json` with the layout version; opening another project there fails, naming the owner.
 - `one_definition_in_two_projects_is_no_clash` — one op name and one table name in two projects stay independent.
@@ -169,7 +169,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `value_keys_match_golden_vectors_shared_with_rust` — `codec.value_keys` over each golden argument column, in every encoding and chunking and sliced, equals fg-logic's vectors.
 - `unsupported_values_fail_naming_their_type` — an unsupported object fails encoding and names its type and field.
 
-`python/tests/test_bind.py` — **150 lines**
+`python/tests/test_bind.py` — **146 lines**
 - `shape_follows_callable_and_bindings` — table of the 4×2 shape grid in definitions.md (row, expand, reduce, stream, row_stream, expand_stream, value, source).
 - `op_option_validation` — table: `init` on a function, `batch` with yield or a stream, `by` without a stream, `key` on a non-generator, `stream` as a string or an unknown name, `concurrency>1` when sync, `retries<1`, `timeout<=0`, unknown or unannotated `resume`.
 - `reference_rules` — `t.x` and `t["x"]`; field paths; a dunder name raises `AttributeError`; `bool` raises for Column and Value and is True for Table; setting an attribute raises; `__setitem__` rejects field projections, other tables, `_` names and naming one expression twice.
@@ -357,7 +357,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `unplaceable_worker_fails_only_with_rows_to_compute` — a worker no host can hold fails its job only when its op has uncached rows.
 - `fg_nodes_show_leases_and_generations` — `fg.nodes.leases` lists each node's `{job, generation, sets}` while a job runs, and the lists empty when it ends.
 
-`tests/test_auth.py` — **190 lines** (`@cluster_only`)
+`tests/test_auth.py` — **215 lines** (`@cluster_only`)
 - `org_tokens_keep_organizations_apart` — another org's token gets `PermissionDenied` for SQL, history, jobs and blob reads.
 - `fleet_tables_scope_by_token` — `fg.projects` and `fg.nodes` show all with no tokens or an owner token, and only the org's projects and serving nodes with an org token.
 - `sql_reads_other_projects_of_the_same_org` — `project.table` and `org.project.table` resolve inside the org.
@@ -556,7 +556,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `limited_rerun_keeps_its_columns_and_a_full_run_reuses_hits` — per-row hits are reused; a whole-sample call is not a hit.
 - `cell_computed_on_a_slice_hits_for_the_full_table` — a cell computed through a view or limit is a hit for the full table.
 
-`tests/test_graphs.py` — **140 lines**
+`tests/test_graphs.py` — **130 lines**
 - `graph_output_runs_only_the_inner_steps_it_reads` — one branch, or one nested graph's output, runs only its chain.
 - `graph_returns_dicts_and_tuples_and_is_one_box` — `fg.ops` records the graph, and inner steps that changed recompute.
 - `op_in_a_graph_and_as_a_column_runs_once_per_row` — one cell per row across both uses.
@@ -596,6 +596,10 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `each_iter_opens_a_pass` — the worker records a pass per `iter()` with consumed offsets.
 - `checkpoint_is_the_last_yield_of_the_resume_type` — a later yield of another type does not replace it.
 - `worker_reseeds_at_each_closed_link` — after link k closes, and at a restart after link k, the worker reseeds from link k's key, before a user `resume=` restores its own generator state.
+
+`python/tests/test_bundle.py` — **60 lines**
+- `run_uploads_the_reached_source_and_lockfile_as_one_canonical_tar_zst` — `run` packs the reached source and the lockfile as one canonical tar.zst blob, named by its hash.
+- `worker_loads_a_main_script_from_the_bundle` — a worker started from an unpacked bundle imports ops defined in a `__main__` script.
 
 ### MVP 3 · Unit, Rust — 885 lines, 26 tests
 
@@ -819,8 +823,8 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 `crates/fg-store/src/tests/snapshot.rs` — **21 lines**
 - `head_advances_by_conditional_write_only` — a lost race on `head.json` keeps the winner's snapshot.
 
-`crates/fg-store/src/tests/reconcile.rs` — **67 lines**
-- `reconcile_overwrites_lance_past_the_head` — a version past the reconciled head is rewritten with the head's content; complete newer rounds are re-adopted from `{job, round}` properties; a logged cell-only round is re-adopted; the `files`, `rounds`, `tables` and `blocks/<t>` counters rise past every id the store holds, including an orphaned table's.
+`crates/fg-store/src/tests/reconcile.rs` — **42 lines**
+- `reconcile_overwrites_lance_past_the_head` — a version past the reconciled head is rewritten with the head's content; complete newer rounds are re-adopted from `{job, round}` properties; the `files`, `rounds`, `tables` and `blocks/<t>` counters rise past every id the store holds, including an orphaned table's.
 
 `crates/fg-store/src/tests/index.rs` — **37 lines**
 - `index_keys_order_for_eq_in_and_ranges` — an 8-byte order-preserving prefix plus an 8-byte hash answers `=`, `IN` and ranges, re-checking collisions.
