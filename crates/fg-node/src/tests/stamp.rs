@@ -48,3 +48,32 @@ fn children_get_ids_positions_parents_and_stamps() {
     let stamp = cols[3].1.as_any().downcast_ref::<FixedSizeBinaryArray>().unwrap().value(0).to_vec();
     assert_eq!(stamp, keys::child_stamp(&call, 2).0);
 }
+
+#[test]
+fn a_class_op_calls_run_on_its_init_instance() {
+    let mut op = fg_logic::ir::OpSpec::new("scale", Key([3; 16]), "python", "m:Scaler");
+    assert_eq!(
+        (
+            call(&op, Key([1; 16]), RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty()))).instance,
+            init(&op).unwrap()
+        ),
+        (None, None)
+    );
+    op.init = BTreeMap::from([("by".into(), Param::Constant { hash: Key([5; 16]), value: hex(7) })]);
+    let init = init(&op).unwrap().expect("a class op has an Init");
+    assert_eq!((init.instance, init.entry.as_str(), init.body.num_rows()), (op.op_key, "m:Scaler", 1));
+    assert_eq!(init.body.schema().field(0).name(), "by");
+    assert_eq!(call(&op, Key([1; 16]), init.body.clone()).instance, Some(op.op_key), "keyed through op_key");
+}
+
+#[test]
+fn arguments_keep_the_codec_tag_of_their_column() {
+    let tag = HashMap::from([("fg".to_owned(), "tensor:numpy".to_owned())]);
+    let field = arrow_schema::Field::new("x", arrow_schema::DataType::Int64, true).with_metadata(tag.clone());
+    let x: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
+    let batch = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(vec![field])), vec![x]).unwrap();
+    let col = Param::Column { column: "x".into(), fields: vec![] };
+    let args = args(&[("v".into(), col.clone()), ("l".into(), Param::List(vec![col]))], &batch, &[1]).unwrap();
+    assert_eq!(args.schema().field(1).metadata(), &tag, "a column argument");
+    assert_eq!(args.column(0).as_struct().fields()[0].metadata()["fg"], "tensor:numpy", "inside a template");
+}

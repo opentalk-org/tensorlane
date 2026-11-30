@@ -252,10 +252,24 @@ pub(crate) async fn chains(node: &Node, lease: &Lease, ir: &LeaseIr) -> Result<V
     Ok(drivers)
 }
 
+/// `n` worker slots of `op` under `env`; a class op's calls run on its `Init`.
+pub(crate) async fn slots(
+    node: &Node,
+    env: &fg_model::wire::Env,
+    op: &fg_logic::ir::OpSpec,
+    n: usize,
+) -> Result<crate::procs::Slots<'static>> {
+    let slots = node.worker_slots(env, op, n).await?;
+    if let Some(init) = crate::stamp::init(op)? {
+        slots.instance(init.instance, init);
+    }
+    Ok(slots)
+}
+
 /// The host of a chain driver of `op` in `lease`.
 async fn calls_on(node: &Node, lease: &Lease, op: &fg_logic::ir::OpSpec) -> Result<crate::upload::Calls> {
     let (store, lease) = (node.store.clone(), Arc::new(lease.clone()));
-    Ok(crate::upload::Calls { slots: node.worker_slots(&lease.env, op, 1).await?, store, lease })
+    Ok(crate::upload::Calls { slots: slots(node, &lease.env, op, 1).await?, store, lease })
 }
 
 /// Where call `call_key` starts: its stored start in the lease, else fresh at link 0 of the lease's block.

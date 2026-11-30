@@ -15,7 +15,6 @@ mod env;
 mod expand;
 mod feed;
 mod gpu;
-mod group;
 mod groups;
 pub mod host;
 mod join;

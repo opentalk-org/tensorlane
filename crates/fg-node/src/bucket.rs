@@ -25,6 +25,7 @@ use fg_model::part::{ChainRecord, LinkRecord, ValueRecord};
 use fg_model::record::ChainKind;
 use fg_model::wire::{Call, Init, Mark, Msg};
 use futures::future::BoxFuture;
+use futures::stream::{BoxStream, StreamExt};
 use lance::deps::datafusion::arrow::compute::take_record_batch;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -133,6 +134,22 @@ pub(crate) trait Host: Send + Sync {
     fn actor(&self, _init: Init) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
         Box::pin(async { Err(Error::Invalid("actor streams need N-host's slots (request R9)".into())) })
     }
+    /// A pass over input `table` from its start: its rows at the lease version, then `Mark::End`.
+    fn rescan(&self, table: TableId) -> BoxStream<'static, Result<Msg>> {
+        let e = Error::Invalid(format!("rescanning table {} needs the engine's feed (R7)", table.0));
+        futures::stream::once(std::future::ready(Err(e))).boxed()
+    }
+}
+
+/// The failure record of call `id` of column `column`: the error's type, message and traceback.
+pub(crate) fn error_row(id: &str, column: &str, e: &Error) -> Result<RecordBatch> {
+    let text = e.to_string();
+    let mut text = text.splitn(3, '\n').map(str::to_owned).collect::<Vec<_>>();
+    text.resize(3, String::new());
+    let col = |s: &str| Arc::new(arrow_array::StringArray::from(vec![s])) as ArrayRef;
+    let names = ["_id", "column", "error_type", "message", "traceback"];
+    let values = [id, column, &text[0], &text[1], &text[2]];
+    Ok(RecordBatch::try_from_iter(names.into_iter().zip(values.map(col)))?)
 }
 
 /// One call's stream: `recv` gives replies, `None` after `Mark::End`, an error when it broke.

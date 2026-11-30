@@ -4,7 +4,7 @@
 //! A chain starts at the link the decision names (`Start.from`), with the state of the link
 //! before it, and reads each producer after that link's spans. The open link hashes what it reads
 //! as it reads it (`fg_logic::chain::InputDigest`), numbers its yields `[block, k, i]` (or
-//! `[last input pos] ++ [bucket, i]` for `by=`) and stamps them `H(link_{k-1}, running input
+//! `[last input pos] ++ [bucket, i]` for `by=`), names them `<call key>/<pos>` and stamps them `H(link_{k-1}, running input
 //! digest, i)`. It closes only at a checkpoint, at the end of a pass or input, or at return.
 //! Closing link k replaces the stored link k: its rows are voided. When the closed state digest
 //! equals the one the stored link k+1 started from, that link is a cutoff candidate: if the reads
@@ -119,11 +119,9 @@ impl Chain {
         }
     }
 
-    /// The rows of `batch` (with `_pos`) after the restart link's reads of `producer`.
-    pub fn unread(&self, producer: u32, batch: &RecordBatch) -> Result<RecordBatch> {
-        let Some(after) = self.after.get(&producer) else { return Ok(batch.clone()) };
-        let skip = positions(batch)?.iter().take_while(|p| *p <= after).count();
-        Ok(batch.slice(skip, batch.num_rows() - skip))
+    /// The last position each producer had read at the restart link.
+    pub fn after(&self) -> BTreeMap<u32, Pos> {
+        self.after.clone()
     }
 
     /// Hashes the rows of `batch` (with `_pos` and `__fg_h`) read from `producer`.
@@ -218,6 +216,9 @@ impl Chain {
             fields.push(Arc::new(Field::new(name, col.data_type().clone(), false)));
             cols.push(col);
         };
+        let id = |p: &Pos| p.0.iter().map(i64::to_string).collect::<Vec<_>>().join(".");
+        let ids = pos.iter().map(|p| Some(format!("{}/{}", self.call_key, id(p))));
+        add("_id", Arc::new(arrow_array::StringArray::from_iter(ids)));
         add("_pos", Arc::new(Pos::to_arrow(&pos)));
         add("__fg_h", Arc::new(stamps.finish()));
         if let Some((table, pass)) = cursor {

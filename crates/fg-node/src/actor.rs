@@ -288,7 +288,6 @@ impl Actor {
         self.stream = None;
         self.session.cancel();
     }
-
 }
 
 #[cfg(test)]

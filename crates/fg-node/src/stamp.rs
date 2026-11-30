@@ -148,10 +148,24 @@ pub(crate) fn with_column(batch: &RecordBatch, column: &str, values: ArrayRef) -
     Ok(RecordBatch::try_from_iter(columns)?)
 }
 
+/// The `Init` a class op's calls run on (its init arguments, one row), keyed by its op key; `None`
+/// for a function.
+pub(crate) fn init(op: &fg_logic::ir::OpSpec) -> Result<Option<fg_model::wire::Init>> {
+    if op.init.is_empty() {
+        return Ok(None);
+    }
+    let params: Vec<(String, Param)> = op.init.clone().into_iter().collect();
+    let one = arrow_array::RecordBatchOptions::new().with_row_count(Some(1));
+    let row = RecordBatch::try_new_with_options(Arc::new(arrow_schema::Schema::empty()), vec![], &one)?;
+    let (instance, entry, seed) = (op.op_key, op.entry.clone(), keys::seed(&op.op_key));
+    Ok(Some(fg_model::wire::Init { instance, entry, seed, body: args(&params, &row, &[0])? }))
+}
+
 /// The call of `op` over `args`, keyed and seeded by `key`.
 pub(crate) fn call(op: &fg_logic::ir::OpSpec, key: Key, args: RecordBatch) -> fg_model::wire::Call {
     let (op_key, seed, lang, entry) = (op.op_key, keys::seed(&key), op.lang.clone(), op.entry.clone());
-    let (instance, method, streams, tmpdir) = (None, None, vec![], String::new());
+    let instance = (!op.init.is_empty()).then_some(op.op_key);
+    let (method, streams, tmpdir) = (None, vec![], String::new());
     fg_model::wire::Call { op_key, call_key: key, seed, lang, entry, args, instance, method, streams, tmpdir }
 }
 

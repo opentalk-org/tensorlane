@@ -130,7 +130,6 @@ impl Sink {
         }
     }
 
-    #[expect(dead_code, reason = "the Range driver's blob sink calls it (N-chain R2)")]
     /// A checkpoint: its blob hash (64 hex) and pack, see `Publisher::checkpoint`.
     pub(crate) async fn checkpoint(&mut self, bytes: Vec<u8>) -> Result<(String, FileId)> {
         let hash = fg_store::blobs::hash(&bytes);
@@ -279,7 +278,7 @@ pub(crate) async fn build(
 ) -> Result<Vec<Box<dyn Driver>>> {
     let mut drivers: Vec<Box<dyn Driver>> = vec![];
     if let Some(spec) = crate::feed::expansion(lease, ir)? {
-        let slots = node.worker_slots(&lease.env, &spec.op, 1).await?;
+        let slots = crate::drivers::slots(node, &lease.env, &spec.op, 1).await?;
         let v = lease.lance.iter().find(|l| l.0 == lease.table).map(|l| (lease.table, l.1));
         drivers.push(Box::new(crate::expand::Expand::new(spec, slots, v)));
     }
@@ -288,7 +287,7 @@ pub(crate) async fn build(
     drivers.extend(crate::drivers::writer(lease, ir)?);
     let mut columns = vec![];
     for stage in crate::feed::stages(lease, ir)? {
-        let slots = node.worker_slots(&lease.env, &stage.op, stage.slots).await?;
+        let slots = crate::drivers::slots(node, &lease.env, &stage.op, stage.slots).await?;
         columns.push(crate::cell::Column::new(stage, node.store.clone(), slots));
     }
     if !columns.is_empty() {

@@ -1,11 +1,11 @@
 use super::*;
 use crate::chain::Stream;
-use arrow_array::{Array, FixedSizeBinaryArray, Int64Array, LargeBinaryArray};
+use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray, Int64Array, LargeBinaryArray};
 use arrow_array::{cast::AsArray, types::Int64Type};
 use fg_logic::ir::OpSpec;
 use fg_model::ids::{FileId, Key, Pos, TableId};
 use fg_model::record::ChainKind;
-use fg_model::wire::{ActorCall, Mark, CallStats, Checkpoint, Init, Pass, Return, Yield};
+use fg_model::wire::{ActorCall, CallStats, Checkpoint, Init, Mark, Pass, Return, Yield};
 use futures::future::BoxFuture;
 use std::{sync::Mutex, time::Duration, time::Instant};
 
@@ -68,7 +68,7 @@ impl Host for Worker {
                 out.extend((n % 2 == 0).then(|| ckpt(read, n)));
             }
             match (i.end, twice && i.pass == 0) {
-                (true, true) => (read, out) = (0, [out, vec![pass()]].concat()),
+                (true, true) => (read, _) = (0, out.push(pass())),
                 (true, false) => out.push(ret(read, n)),
                 _ => {}
             }
@@ -159,14 +159,14 @@ async fn run(w: &Arc<Worker>, start: Start, retries: u32, (chunk, hold): (usize,
 #[tokio::test]
 async fn range_driver_closes_links_and_restarts_after_one() {
     let w = Arc::new(Worker(Mutex::default(), Some(6), 1, false));
-    let s = run(&w, Start { call_key: Key([1; 16]), block: 7, ..Start::default() }, 1, 1).await;
+    let s = run(&w, Start { call_key: Key([1; 16]), block: 7, ..Start::default() }, 1, (1, HOLD)).await;
     let links = s.links();
     // Row 6 died in link 2, which restarted after link 1; links close at checkpoints and the end.
     let shape: Vec<_> = links.iter().map(|l| (l.k, l.rows.len())).collect();
     assert_eq!(shape, [(0, 2), (1, 2), (2, 2), (3, 0)]);
     assert_eq!(s.outs("Void"), ["Void(FileId(5), [0])"], "the open link's first yield is voided");
     let pos: Vec<_> =
-        s.0.iter().map(|b| Pos::from_arrow(b.column(1).as_list()).unwrap()[0].0.clone()).collect();
+        s.0.iter().map(|b| Pos::from_arrow(b["_pos"].as_list()).unwrap()[0].0.clone()).collect();
     assert_eq!(pos[3..], [[7, 1, 1], [7, 2, 0], [7, 2, 0], [7, 2, 1]].map(Vec::from), "link 2 again");
     assert_eq!(w.0.lock().unwrap()[1].args.column(1).as_binary::<i64>().value(0), 4i64.to_le_bytes());
     // A later run from link 1 recomputes it to the same state; links 2 and 3 then hit.
@@ -217,7 +217,8 @@ async fn links_hold_the_rows_the_worker_consumed() {
 }
 #[tokio::test]
 async fn second_passes_and_restarts_past_the_hold_read_the_store_again() {
-    let ys = |s: &Sunk| s.0.iter().map(|b| b.column(0).as_primitive::<Int64Type>().value(0)).collect::<Vec<_>>();
+    let ys =
+        |s: &Sunk| s.0.iter().map(|b| b.column(0).as_primitive::<Int64Type>().value(0)).collect::<Vec<_>>();
     let s = run(&Arc::new(Worker(Mutex::default(), None, 0, true)), Start::default(), 0, (1, HOLD)).await;
     assert_eq!(ys(&s), [1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6].map(|x| 10 * x), "pass 1 from the store");
     assert!(s.outs("Chain")[0].contains("Returned"));
