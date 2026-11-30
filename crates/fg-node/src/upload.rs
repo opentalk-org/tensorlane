@@ -1,4 +1,5 @@
-//! The upload window, which is also the outbox (core-model §3, S23).
+//! The upload window, which is also the outbox (core-model §3, S23), and the push of output rows
+//! to followers (O-D5).
 //!
 //! A file holds its bytes of the node-wide window from before its write until the coordinator acks
 //! the part that published it, so the window bounds both uploads and unacked parts with no second
@@ -9,14 +10,17 @@
 //! `stalled` resolves once a wait has gone a deadline with no ack, and the engine then fails the
 //! lease (a lost coordinator never hangs a lease).
 
-use fg_model::ids::FileId;
-use fg_model::wire::Round;
+use fg_link::{Link, Stream};
+use fg_model::ids::{FileId, GenId, TableId};
+use fg_model::wire::{Follower, Msg, Push, Round};
+use fg_model::{Error, Result};
+use futures::future::BoxFuture;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::Instant;
 
 /// The node-wide upload window; clones share it.
@@ -43,6 +47,11 @@ impl Window {
 
     pub fn try_hold(&self, bytes: u64) -> Option<Held> {
         self.bytes.clone().try_acquire_many_owned(self.clamp(bytes)).ok().map(Held)
+    }
+
+    /// The share of the window held by unacked files, `0.0..=1.0`: the ingest queue's depth.
+    pub fn depth(&self) -> f64 {
+        1.0 - self.bytes.available_permits() as f64 / self.budget.max(1) as f64
     }
 
     pub async fn hold(&self, bytes: u64) -> Held {
@@ -210,6 +219,87 @@ impl Outbox {
             }
             refilled.await;
         }
+    }
+}
+
+/// Opens a link to a peer's data address.
+pub(crate) type Dial = Arc<dyn Fn(String) -> BoxFuture<'static, Result<Link>> + Send + Sync>;
+/// The open `edge/` streams, by follower gen.
+type Edges = Vec<(GenId, Stream)>;
+
+/// Pushes the lease's output to the followers of its table (O-D5), then forwards it to `out`. Each
+/// follower gets an `edge/<writer>/<table>/<follower>` stream that starts with `Push`; `followers`
+/// replaces the set, closing the streams of followers that left. A follower whose stream fails is
+/// dropped: it replays from the store.
+pub(crate) async fn push(
+    (writer, table): (GenId, TableId),
+    dial: Dial,
+    mut rows: mpsc::Receiver<Msg>,
+    mut followers: mpsc::Receiver<Vec<Follower>>,
+    out: mpsc::Sender<Msg>,
+) {
+    let (mut links, mut edges): (BTreeMap<String, Arc<Link>>, Edges) = Default::default();
+    loop {
+        tokio::select! {
+            msg = rows.recv() => {
+                let Some(msg) = msg else { break };
+                let mut kept = vec![];
+                for (f, edge) in edges {
+                    if edge.send(msg.clone()).await.is_ok() {
+                        kept.push((f, edge));
+                    }
+                }
+                edges = kept;
+                drop(out.send(msg).await);
+            }
+            Some(now) = followers.recv() => {
+                let (gone, kept) = edges.into_iter().partition(|e| !now.iter().any(|f| f.generation == e.0));
+                edges = kept;
+                for (_, edge) in gone as Edges {
+                    edge.close().await;
+                }
+                let new: Vec<Follower> = now.into_iter().filter(|f| !edges.iter().any(|e| e.0 == f.generation)).collect();
+                for f in new {
+                    let link = match links.get(&f.addr) {
+                        Some(link) => link.clone(),
+                        None => match dial(f.addr.clone()).await {
+                            Ok(link) => links.entry(f.addr.clone()).or_insert(Arc::new(link)).clone(),
+                            Err(_) => continue,
+                        },
+                    };
+                    let name = format!("edge/{}/{}/{}", writer.0, table.0, f.generation.0);
+                    let Ok(edge) = link.open(&name).await else { continue };
+                    if edge.send(Msg::Push(Push { table, writer })).await.is_ok() {
+                        edges.push((f.generation, edge));
+                    }
+                }
+            }
+        }
+    }
+    for (_, edge) in edges {
+        edge.close().await;
+    }
+}
+
+/// Dials a peer's data address: a unix socket path. TCP peers need the node's TLS (N-host).
+pub(crate) fn dial(addr: String) -> BoxFuture<'static, Result<Link>> {
+    Box::pin(async move {
+        match addr.strip_prefix("unix:").unwrap_or(&addr) {
+            path if path.starts_with('/') => Link::dial(std::path::Path::new(path)).await,
+            _ => Err(Error::Invalid(format!("peer {addr}: TCP peers need the node's TLS config"))),
+        }
+    })
+}
+
+/// Calls on an op's worker slots, for the chain drivers.
+pub(crate) struct Calls(pub(crate) crate::procs::Slots<'static>);
+
+impl crate::bucket::Host for Calls {
+    fn call(&self, call: fg_model::wire::Call) -> BoxFuture<'_, Result<Box<dyn crate::bucket::Reply>>> {
+        Box::pin(async move { Ok(Box::new(self.0.call(call).await?) as Box<dyn crate::bucket::Reply>) })
+    }
+    fn blob<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(async { Err(Error::Invalid("checkpoint reads need the lease's blob runs".into())) })
     }
 }
 

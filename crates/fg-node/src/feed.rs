@@ -7,11 +7,9 @@
 //! across the switch.
 
 use crate::batcher::Policy;
-use crate::bucket::{Buckets, Host};
-use crate::chain::{Spec as ChainSpec, Start, Stream};
-use crate::engine::{self, Driver, Event, InputSpec, Lease};
+use crate::chain::{Spec as ChainSpec, Stream as ChainStream};
+use crate::engine::{Driver, Event, InputSpec, Lease};
 use crate::expand::Spec;
-use crate::range::Range;
 use arrow_array::RecordBatchOptions;
 use arrow_array::cast::AsArray;
 use arrow_array::{BooleanArray, RecordBatch};
@@ -27,8 +25,8 @@ use fg_store::objstore::Store;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use lance::deps::datafusion::arrow::compute::filter_record_batch;
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 /// Fragments read at once for an input read in arrival order.
@@ -112,22 +110,6 @@ pub(crate) fn stages(lease: &Lease, ir: &LeaseIr) -> Result<Vec<Stage>> {
     Ok(stages)
 }
 
-/// The chain drivers of a lease: a `Range` per source or stream call (a value op, or a
-/// row-producing op with no row input) and `Buckets` per `by=` call. Each starts fresh at link 0:
-/// the lease carries no stored link decisions yet.
-pub(crate) async fn chains(node: &engine::Node, lease: &Lease, ir: &LeaseIr) -> Result<Vec<Box<dyn Driver>>> {
-    let mut drivers: Vec<Box<dyn Driver>> = vec![];
-    for (spec, call_key, by) in calls(lease, ir)? {
-        let host: Arc<dyn Host> = Arc::new(engine::Calls(node.worker_slots(&lease.env, &spec.op, 1).await?));
-        let block = lease.blocks.start;
-        drivers.push(match by {
-            Some(by) => Box::new(Buckets::new(spec, host, call_key, &by, block, vec![])),
-            None => Box::new(Range::new(spec, host, Start { call_key, block, ..Start::default() })),
-        });
-    }
-    Ok(drivers)
-}
-
 /// The chain calls of a lease: their spec, call key and `by=` column.
 pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<(ChainSpec, Key, Option<String>)>> {
     let mut calls = vec![];
@@ -152,7 +134,7 @@ pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<(ChainSpec, Key, 
                 .ok_or_else(|| Error::Invalid(format!("the lease has no head of {table}")))?;
             keys.push(keys::stream_key(h.1, column.as_deref()));
             let (param, table, columns) = (param.clone(), table.clone(), column.iter().cloned().collect());
-            streams.push(Stream { param, table, id: h.1, columns });
+            streams.push(ChainStream { param, table, id: h.1, columns });
         }
         let one = RecordBatchOptions::new().with_row_count(Some(1));
         let args = crate::stamp::args(
@@ -252,12 +234,15 @@ fn project(batch: RecordBatch, columns: &Option<BTreeSet<String>>) -> Result<Rec
 /// The committed rows of input `i` at the lease version: in fragment and `_pos` order when it is
 /// read in order, else up to `UNORDERED` fragments at once in arrival order. The lease's region
 /// applies to the first input.
+/// The fragments of an input not yet started: a steal takes them from the queue.
+pub(crate) type Queue = Arc<Mutex<VecDeque<FileId>>>;
+
 fn committed(
     store: Store,
     lease: &Lease,
     i: &Input,
     first: bool,
-) -> BoxStream<'static, Result<(FileId, RecordBatch)>> {
+) -> (BoxStream<'static, Result<(FileId, RecordBatch)>>, Queue) {
     let (t, state) = (i.table, &lease.state);
     let files: Vec<File> = state.files.iter().filter(|f| f.table_id == t).cloned().collect();
     let fragments: Vec<FileId> = match &lease.region.fragments {
@@ -265,12 +250,17 @@ fn committed(
         _ => files.iter().filter(|f| f.id == f.fragment && f.retired.is_none()).map(|f| f.id).collect(),
     };
     let head = lease.heads.iter().find(|h| h.1 == t).and_then(|h| h.2);
+    let queue: Queue = Arc::new(Mutex::new(fragments.into()));
     let Some(v) = lease.lance.iter().find(|l| l.0 == t).map(|l| l.1).or(head) else {
-        return futures::stream::empty().boxed();
+        return (futures::stream::empty().boxed(), queue);
     };
     let recipes = state.recipes.iter().filter(|r| r.table_id == t).cloned().collect::<Vec<_>>();
     let columns = i.columns.clone();
-    let open = futures::stream::iter(fragments).map(move |f| {
+    let next = |q: Queue| async move {
+        let f = q.lock().unwrap().pop_front();
+        f.map(|f| (f, q))
+    };
+    let open = futures::stream::unfold(queue.clone(), next).map(move |f| {
         let (store, files, recipes, columns) =
             (store.clone(), files.clone(), recipes.clone(), columns.clone());
         async move {
@@ -278,10 +268,11 @@ fn committed(
             Ok::<_, Error>(rows.map(move |b| Ok((f, project(b?, &columns)?))))
         }
     });
-    match i.ordered {
+    let rows = match i.ordered {
         true => open.buffered(1).try_flatten().boxed(),
         false => open.buffered(UNORDERED).try_flatten_unordered(UNORDERED).boxed(),
-    }
+    };
+    (rows, queue)
 }
 
 /// A pass over one input from its start, for drivers that read it again (`iter()` per pass): its
@@ -303,7 +294,7 @@ impl Rescan {
     }
 
     pub(crate) fn pass(&self) -> BoxStream<'static, Result<Msg>> {
-        let rows = committed(self.store.clone(), &self.lease, &self.input, self.region);
+        let rows = committed(self.store.clone(), &self.lease, &self.input, self.region).0;
         let rows = rows.map(|r| r.map(|(file, batch)| Msg::Rows { batch, file }));
         rows.chain(futures::stream::once(async { Ok(Msg::Mark(Mark::End)) })).boxed()
     }
@@ -317,11 +308,13 @@ pub(crate) fn feed(
     lease: &Lease,
     drivers: &[Box<dyn Driver>],
     live: mpsc::Receiver<Msg>,
-) -> Result<mpsc::Receiver<Result<Event>>> {
+) -> Result<(mpsc::Receiver<Result<Event>>, Queue)> {
     let inputs = inputs(drivers);
     let first = inputs.first().ok_or_else(|| Error::Invalid("the lease reads no table".into()))?.table;
     let read = |i: &Input| (i.table, committed(store.clone(), lease, i, i.table == first));
     let reads: Vec<_> = inputs.iter().map(read).collect();
+    let queue = reads[0].1.1.clone();
+    let reads: Vec<_> = reads.into_iter().map(|(t, (rows, _))| (t, rows)).collect();
     let columns = inputs.into_iter().next().and_then(|i| i.columns);
     let (tx, rx) = mpsc::channel(AHEAD);
     tokio::spawn(async move {
@@ -345,7 +338,7 @@ pub(crate) fn feed(
         }
         follow(first, cursor, live, tx, columns).await
     });
-    Ok(rx)
+    Ok((rx, queue))
 }
 
 /// Forwards the live events of `t` with only `columns`, dropping rows at or below `cursor`.

@@ -13,8 +13,9 @@
 //! `_rowaddr` (Lance's `fragment << 32 | offset`), `_id`, the argument columns and the committed
 //! values of earlier columns.
 
+use crate::batcher::Ordered;
 use crate::batcher::{self, Failure, Limit, Policy};
-use crate::engine::{Driver, Event, InputSpec, Ordered, Sink};
+use crate::engine::{Driver, Event, InputSpec, Sink};
 use crate::procs::{Procs, Slots};
 use crate::publish::{Flushed, Writer};
 use crate::stamp;

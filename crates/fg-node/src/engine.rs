@@ -8,6 +8,7 @@
 //! `lease_deadline` with no answer fails; a failure of the lease never fails the node.
 
 use crate::cell::Cell;
+use crate::feed::Queue;
 use crate::host::{Host, NodeConfig};
 use crate::procs::Procs;
 use crate::publish::Publisher;
@@ -16,24 +17,25 @@ use arrow_array::RecordBatch;
 use fg_link::Stream;
 use fg_logic::ir::LeaseIr;
 use fg_model::formats::CellRun;
-use fg_model::ids::{FileId, Key, TableId};
-use fg_model::wire::{ChainRecord, LinkRecord, Msg, ParentRecord, Round, ValueRecord, Work};
+use fg_model::ids::{FileId, GenId, Key, TableId};
+use fg_model::wire::{
+    ChainRecord, Follower, LinkRecord, Msg, ParentRecord, Region, Round, Stolen, ValueRecord, Work,
+};
 use fg_model::{Error, Result};
 use fg_store::cellrun_io::Ref;
 use fg_store::objstore::Store;
 use futures::future::BoxFuture;
-use std::collections::VecDeque;
-use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::sync::mpsc;
 
 pub use fg_model::wire::Lease;
 
 /// Idle workers exit after this long.
 const IDLE: Duration = Duration::from_secs(60);
+/// Messages queued for the follower push.
+const QUEUE: usize = 64;
 
 /// A table a driver reads: in `_pos` order or in arrival order, and the columns it needs.
 #[derive(Clone, Debug)]
@@ -70,6 +72,9 @@ pub(crate) struct Sink {
     tick: tokio::time::Interval,
     /// The lease's control messages: `Notice`, `Followers`, `Steal`.
     control: Option<mpsc::Receiver<Msg>>,
+    /// The follower sets for the push, the fragments a steal can take and where `Stolen` goes.
+    lease: Option<(GenId, TableId, mpsc::Sender<Vec<Follower>>)>,
+    steal: Option<(Queue, mpsc::Sender<Msg>)>,
 }
 
 impl Sink {
@@ -80,7 +85,7 @@ impl Sink {
         interval: Duration,
     ) -> Sink {
         let tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
-        Sink { store, publisher, out, tick, control: None }
+        Sink { store, publisher, out, tick, control: None, lease: None, steal: None }
     }
 
     /// Writes `batch` (`_id`, `_pos`, …) as a fragment of the next part.
@@ -97,15 +102,39 @@ impl Sink {
         self.publisher.void(fragment, offsets)
     }
 
-    /// A control message of the lease. `Notice`s name committed parts, not files, so deps stay
-    /// until a notice can show them (they are only ever extra). Followers and steals are not
-    /// handled yet: rows reach followers through `out`, and the lease keeps its whole region.
-    fn control(&mut self, _msg: Msg) {}
+    /// A control message of the lease: a new follower set goes to the push; a steal gives up the
+    /// fragments of its region not started yet and answers `Stolen` (without a reply channel the
+    /// lease keeps its region). `Notice`s name committed parts, not files, so they prune no dep
+    /// (deps are only ever extra).
+    fn control(&mut self, msg: Msg) {
+        match (msg, &self.lease, &self.steal) {
+            (Msg::Followers(f), Some((_, table, push)), _) if f.table == *table => {
+                drop(push.try_send(f.followers))
+            }
+            (Msg::Steal(s), Some((generation, ..)), Some((queue, replies)))
+                if s.generation == *generation =>
+            {
+                let take = s.take.fragments.unwrap_or_default();
+                let mut queue = queue.lock().unwrap();
+                let gave: Vec<FileId> = queue.iter().filter(|f| take.contains(f)).copied().collect();
+                queue.retain(|f| !gave.contains(f));
+                let gave = Region { fragments: Some(gave), ..Region::default() };
+                drop(replies.try_send(Msg::Stolen(Stolen {
+                    generation: s.generation,
+                    gave,
+                    read_to: vec![],
+                })));
+            }
+            _ => {}
+        }
+    }
 
     #[expect(dead_code, reason = "the Range driver's blob sink calls it (N-chain R2)")]
-    /// A checkpoint of blob `hash` (64 hex): see `Publisher::checkpoint`.
-    pub(crate) async fn checkpoint(&mut self, hash: &str, bytes: Vec<u8>) -> Result<FileId> {
-        self.publisher.checkpoint(&self.store, hash, bytes).await
+    /// A checkpoint: its blob hash (64 hex) and pack, see `Publisher::checkpoint`.
+    pub(crate) async fn checkpoint(&mut self, bytes: Vec<u8>) -> Result<(String, FileId)> {
+        let hash = fg_store::blobs::hash(&bytes);
+        let pack = self.publisher.checkpoint(&self.store, &hash, bytes).await?;
+        Ok((hash, pack))
     }
 
     pub(crate) fn link(&mut self, r: LinkRecord) {
@@ -204,6 +233,18 @@ impl Node {
         publish: Stream,
         out: mpsc::Sender<Msg>,
     ) -> Result<Vec<(TableId, u64)>> {
+        self.run_replying(lease, input, (control, None), publish, out).await
+    }
+
+    /// `run_lease` whose steals answer `Stolen` on `replies`.
+    pub(crate) async fn run_replying(
+        &self,
+        lease: Lease,
+        input: mpsc::Receiver<Msg>,
+        (control, replies): (mpsc::Receiver<Msg>, Option<mpsc::Sender<Msg>>),
+        publish: Stream,
+        out: mpsc::Sender<Msg>,
+    ) -> Result<Vec<(TableId, u64)>> {
         let Work::Graph(bytes) = &lease.work else {
             return Err(Error::Invalid("system ops run from MVP 5 on".into()));
         };
@@ -213,26 +254,41 @@ impl Node {
         p.notice(&lease.state.files.iter().map(|f| f.id).collect::<Vec<_>>());
         p.probed(lease.heads.iter().find(|h| h.1 == lease.table).and_then(|h| h.2).unwrap_or(0));
         let drivers = build(self, &lease, &ir).await?;
-        let feed = crate::feed::feed(self.store.clone(), &lease, &drivers, input)?;
+        let (feed, queue) = crate::feed::feed(self.store.clone(), &lease, &drivers, input)?;
         let ms = |a: &AtomicU64| Duration::from_millis(a.load(Relaxed));
-        let mut sink = Sink::new(self.store.clone(), p, out, ms(&self.interval));
-        sink.control = Some(control);
+        let ((rows, pushed), (followers, set)) = (mpsc::channel(QUEUE), mpsc::channel(QUEUE));
+        let at = (lease.generation, lease.table);
+        let push = tokio::spawn(crate::upload::push(at, Arc::new(crate::upload::dial), pushed, set, out));
+        drop(followers.try_send(lease.followers.clone()));
+        let mut sink = Sink::new(self.store.clone(), p, rows, ms(&self.interval));
+        (sink.control, sink.lease) = (Some(control), Some((at.0, at.1, followers)));
+        sink.steal = replies.map(|r| (queue, r));
         let done = drive(drivers, feed, sink, (&outbox, ms(&self.deadline))).await;
+        drop(push.await);
         self.procs.reap().await;
         Ok(vec![(lease.table, done?)])
     }
 }
 
-/// Calls on an op's worker slots, for the chain drivers.
-pub(crate) struct Calls(pub(crate) crate::procs::Slots<'static>);
-
-impl crate::bucket::Host for Calls {
-    fn call(&self, call: fg_model::wire::Call) -> BoxFuture<'_, Result<Box<dyn crate::bucket::Reply>>> {
-        Box::pin(async move { Ok(Box::new(self.0.call(call).await?) as Box<dyn crate::bucket::Reply>) })
+/// The chain drivers of a lease: a `Range` per source or stream call (a value op, or a
+/// row-producing op with no row input) and `Buckets` per `by=` call. Each starts fresh at link 0:
+/// the lease carries no stored link decisions yet.
+pub(crate) async fn chains(node: &Node, lease: &Lease, ir: &LeaseIr) -> Result<Vec<Box<dyn Driver>>> {
+    let mut drivers: Vec<Box<dyn Driver>> = vec![];
+    for (spec, call_key, by) in crate::feed::calls(lease, ir)? {
+        let host: Arc<dyn crate::bucket::Host> =
+            Arc::new(crate::upload::Calls(node.worker_slots(&lease.env, &spec.op, 1).await?));
+        let block = lease.blocks.start;
+        drivers.push(match by {
+            Some(by) => Box::new(crate::bucket::Buckets::new(spec, host, call_key, &by, block, vec![])),
+            None => Box::new(crate::range::Range::new(
+                spec,
+                host,
+                crate::chain::Start { call_key, block, ..Default::default() },
+            )),
+        });
     }
-    fn blob<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
-        Box::pin(async { Err(Error::Invalid("checkpoint reads need the lease's blob runs".into())) })
-    }
+    Ok(drivers)
 }
 
 /// The drivers of a lease: the 1→N driver, the chain drivers, and the Cell driver for its 1→1 ops.
@@ -243,7 +299,7 @@ pub(crate) async fn build(node: &Node, lease: &Lease, ir: &LeaseIr) -> Result<Ve
         let v = lease.lance.iter().find(|l| l.0 == lease.table).map(|l| (lease.table, l.1));
         drivers.push(Box::new(crate::expand::Expand::new(spec, slots, v)));
     }
-    drivers.extend(crate::feed::chains(node, lease, ir).await?);
+    drivers.extend(chains(node, lease, ir).await?);
     let mut columns = vec![];
     for stage in crate::feed::stages(lease, ir)? {
         let slots = node.worker_slots(&lease.env, &stage.op, stage.slots).await?;
@@ -310,65 +366,6 @@ async fn stages(
     sink.publish(Round::Now).await?;
     sink.publisher.settled().await?;
     Ok(sink.publisher.seq())
-}
-
-/// Work released in arrival order: tasks run concurrently, at most `n` at once, and each one's
-/// release step runs after the one before it released.
-pub(crate) struct Ordered {
-    permits: Arc<Semaphore>,
-    tail: Option<oneshot::Receiver<()>>,
-    tasks: VecDeque<JoinHandle<Result<()>>>,
-}
-
-impl Ordered {
-    pub(crate) fn new(n: usize) -> Ordered {
-        Ordered { permits: Arc::new(Semaphore::new(n)), tail: None, tasks: VecDeque::new() }
-    }
-
-    /// Room for one more task.
-    pub(crate) fn permit(&self) -> impl Future<Output = OwnedSemaphorePermit> + Send + 'static {
-        let permits = self.permits.clone();
-        async move { permits.acquire_owned().await.expect("the permits never close") }
-    }
-
-    /// Runs `work`, then `release` on its output once every earlier task released.
-    pub(crate) fn spawn<T: Send + 'static>(
-        &mut self,
-        permit: OwnedSemaphorePermit,
-        work: impl Future<Output = Result<T>> + Send + 'static,
-        release: impl FnOnce(T) -> BoxFuture<'static, Result<()>> + Send + 'static,
-    ) {
-        let (done, next) = oneshot::channel();
-        let before = self.tail.replace(next);
-        self.tasks.push_back(tokio::spawn(async move {
-            let out = work.await;
-            if let Some(before) = before {
-                drop(before.await);
-            }
-            let released = match out {
-                Ok(t) => release(t).await,
-                Err(e) => Err(e),
-            };
-            drop((done.send(()), permit));
-            released
-        }));
-    }
-
-    /// Takes the released tasks from the front, or waits for all of them when `all`; the first
-    /// error fails the lease.
-    pub(crate) async fn reap(&mut self, all: bool) -> Result<()> {
-        while self.tasks.front().is_some_and(|t| all || t.is_finished()) {
-            let task = self.tasks.pop_front().expect("a front task");
-            task.await.map_err(|e| Error::Failed(format!("a stage task failed: {e}")))??;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Ordered {
-    fn drop(&mut self) {
-        self.tasks.iter().for_each(JoinHandle::abort);
-    }
 }
 
 #[cfg(test)]

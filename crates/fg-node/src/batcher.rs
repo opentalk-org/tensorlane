@@ -8,6 +8,7 @@
 //!   isolated. A failed single row is called again up to `retries` attempts in all, after the
 //!   backoff of `fg_model::config::Backoff`; an OOM of a single row is final: it cannot fit alone.
 //!   A timeout is a failed attempt.
+//! - **Order.** `Ordered` runs work concurrently and releases it in arrival order.
 //! - **Concurrency.** Calls in flight are limited; an OOM halves the limit and each success grows
 //!   it by one, up to the op's maximum.
 
@@ -22,9 +23,12 @@ use fg_model::wire::{Call, Msg};
 use fg_model::{Error, Result};
 use futures::future::BoxFuture;
 use lance::deps::datafusion::arrow::compute::{cast, take};
+use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::task::JoinHandle;
 
 /// Why an attempt failed.
 #[derive(Clone, Debug, PartialEq)]
@@ -305,6 +309,65 @@ pub(crate) fn records(
         ("attempts", Arc::new(UInt32Array::from_iter_values(failed.iter().map(|f| f.2.attempts)))),
         ("time", Arc::new(time)),
     ])?))
+}
+
+/// Work released in arrival order: tasks run concurrently, at most `n` at once, and each one's
+/// release step runs after the one before it released.
+pub(crate) struct Ordered {
+    permits: Arc<Semaphore>,
+    tail: Option<oneshot::Receiver<()>>,
+    tasks: VecDeque<JoinHandle<Result<()>>>,
+}
+
+impl Ordered {
+    pub(crate) fn new(n: usize) -> Ordered {
+        Ordered { permits: Arc::new(Semaphore::new(n)), tail: None, tasks: VecDeque::new() }
+    }
+
+    /// Room for one more task.
+    pub(crate) fn permit(&self) -> impl Future<Output = OwnedSemaphorePermit> + Send + 'static {
+        let permits = self.permits.clone();
+        async move { permits.acquire_owned().await.expect("the permits never close") }
+    }
+
+    /// Runs `work`, then `release` on its output once every earlier task released.
+    pub(crate) fn spawn<T: Send + 'static>(
+        &mut self,
+        permit: OwnedSemaphorePermit,
+        work: impl Future<Output = Result<T>> + Send + 'static,
+        release: impl FnOnce(T) -> BoxFuture<'static, Result<()>> + Send + 'static,
+    ) {
+        let (done, next) = oneshot::channel();
+        let before = self.tail.replace(next);
+        self.tasks.push_back(tokio::spawn(async move {
+            let out = work.await;
+            if let Some(before) = before {
+                drop(before.await);
+            }
+            let released = match out {
+                Ok(t) => release(t).await,
+                Err(e) => Err(e),
+            };
+            drop((done.send(()), permit));
+            released
+        }));
+    }
+
+    /// Takes the released tasks from the front, or waits for all of them when `all`; the first
+    /// error fails the lease.
+    pub(crate) async fn reap(&mut self, all: bool) -> Result<()> {
+        while self.tasks.front().is_some_and(|t| all || t.is_finished()) {
+            let task = self.tasks.pop_front().expect("a front task");
+            task.await.map_err(|e| Error::Failed(format!("a stage task failed: {e}")))??;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Ordered {
+    fn drop(&mut self) {
+        self.tasks.iter().for_each(JoinHandle::abort);
+    }
 }
 
 #[cfg(test)]

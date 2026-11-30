@@ -156,3 +156,20 @@ async fn a_lease_the_coordinator_never_acks_fails_at_its_deadline() {
     let failed = tokio::time::timeout(Duration::from_secs(5), done).await.expect("no hang").unwrap();
     assert!(matches!(failed, Err(fg_model::Error::Failed(e)) if e.contains("coordinator")));
 }
+
+#[tokio::test]
+async fn a_steal_gives_up_the_fragments_not_started() {
+    let (node, _coordinator) = pair(Carrier::Mem(Faults::default())).await.unwrap();
+    let outbox = Outbox::new(Window::new(1 << 20), 1..99);
+    let p = Publisher::new(GenId(1), TableId(1), node.open("publish").await.unwrap(), outbox);
+    let mut sink = Sink::new(store(), p, mpsc::channel(1).0, Duration::from_secs(3600));
+    let (queue, (replies, mut stolen)) = (Queue::default(), mpsc::channel(1));
+    queue.lock().unwrap().extend([FileId(5), FileId(6), FileId(7)]);
+    (sink.lease, sink.steal) =
+        (Some((GenId(1), TableId(1), mpsc::channel(1).0)), Some((queue.clone(), replies)));
+    let take = Region { fragments: Some(vec![FileId(4), FileId(6), FileId(7)]), ..Region::default() };
+    sink.control(Msg::Steal(fg_model::wire::Steal { generation: GenId(1), take }));
+    assert_eq!(*queue.lock().unwrap(), [FileId(5)]);
+    let Some(Msg::Stolen(s)) = stolen.recv().await else { panic!("Stolen") };
+    assert_eq!(s.gave.fragments, Some(vec![FileId(6), FileId(7)]), "4 was read already: it stays");
+}
