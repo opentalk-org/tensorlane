@@ -9,6 +9,17 @@ fg-model.workspace = true
 fg-logic.workspace = true
 fg-link.workspace = true
 fg-store.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+lance.workspace = true
+futures.workspace = true
+libc.workspace = true
+object_store.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["net"] }
+
+[dev-dependencies]
+fg-testkit.workspace = true
 
 [lints]
 workspace = true

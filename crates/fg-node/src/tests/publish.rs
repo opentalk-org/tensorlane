@@ -1,0 +1,85 @@
+use super::*;
+use crate::engine::tests::{double, start, store, worker};
+use crate::upload::Window;
+use arrow_array::{ArrayRef, Int64Array, StringArray};
+use fg_link::{Carrier, Faults, Link, pair};
+use fg_model::ids::{GenId, Key, TableId};
+use fg_store::cellrun_io::CellWriter;
+
+/// A publisher of table 3 under gen 1; the coordinator's and the node's ends of its link.
+async fn publisher() -> (Publisher, Link, Link) {
+    let (node, coordinator) = pair(Carrier::Mem(Faults::default())).await.unwrap();
+    let outbox = Outbox::new(Window::new(1 << 20), 1..9);
+    (Publisher::new(GenId(1), TableId(3), node.open("publish").await.unwrap(), outbox), coordinator, node)
+}
+
+/// The run of `x * 10` for the offsets of fragment 5, pushed in batches cut at `cuts`.
+fn run(offsets: &[u32], cuts: &[usize]) -> CellRun {
+    let mut w = CellWriter::new("y", Key([1; 16]));
+    for part in offsets.chunk_by(|a, _| !cuts.contains(&(*a as usize + 1))) {
+        let values: ArrayRef = Arc::new(Int64Array::from_iter_values(part.iter().map(|&o| o as i64 * 10)));
+        let keys: Vec<Key> = part.iter().map(|&o| Key([o as u8; 16])).collect();
+        assert!(w.push(FileId(5), part, &keys, &[], values).unwrap().is_none());
+    }
+    w.round().unwrap().pop().unwrap()
+}
+
+async fn next(s: &Stream) -> Part {
+    let Some(Msg::Part(part)) = s.recv().await.unwrap() else { panic!("a part") };
+    part
+}
+
+#[tokio::test]
+async fn parts_carry_refs_voids_records_and_open_deps() {
+    let (mut p, coordinator, _node) = publisher().await;
+    p.read(&[FileId(2), FileId(4)]);
+    p.notice(&[FileId(2)]);
+    p.write(&store(), run(&[0, 1, 2], &[])).await.unwrap();
+    p.void(FileId(5), vec![7]);
+    let names = ["_id", "column", "error_type", "message", "traceback"];
+    let error = |c: &str| -> ArrayRef { Arc::new(StringArray::from(vec![c])) };
+    let errors = RecordBatch::try_from_iter(names.map(|n| (n, error(n)))).unwrap();
+    p.fail(errors.clone());
+    assert_eq!(p.publish(Round::Interval).await.unwrap(), 1);
+    let part = next(&coordinator.accept().await.unwrap()).await;
+    assert_eq!((part.generation, part.table, part.seq), (GenId(1), TableId(3), 1));
+    let [c] = &part.cells[..] else { panic!("one run") };
+    assert_eq!(
+        (c.id, c.fragment, &*c.column, c.rows, &*c.value_type),
+        (FileId(1), FileId(5), "y", 3, "Int64")
+    );
+    assert_eq!((&part.voids, &part.errors), (&vec![(FileId(5), vec![7])], &errors));
+    assert_eq!(part.deps, [FileId(4)], "only files no notice showed committed");
+    let wire = Msg::decode(Msg::Part(part.clone()).encode().unwrap().into()).unwrap();
+    assert_eq!(wire, Msg::Part(part));
+}
+
+#[tokio::test]
+async fn parts_are_identified_by_gen_table_seq_only() {
+    let mut parts = vec![];
+    for cuts in [&[1][..], &[2]] {
+        let (mut p, coordinator, _node) = publisher().await;
+        p.write(&store(), run(&[0, 1, 2], cuts)).await.unwrap();
+        p.publish(Round::Interval).await.unwrap();
+        let s = coordinator.accept().await.unwrap();
+        let first = next(&s).await;
+        p.resend().await.unwrap();
+        assert_eq!(next(&s).await, first, "a resend is the same part");
+        parts.push(first);
+    }
+    assert_eq!(parts[0], parts[1], "batch boundaries do not enter a part");
+}
+
+#[tokio::test]
+async fn deps_stamp_through_unstored_stages() {
+    // y is unstored; z = f(y) is stored. Rows read live from f9 reach z through y, still stamped f9.
+    let ((mut y, input), f) = (crate::cell::tests::rows(&[(5, 0, 1)]), Faults::default());
+    let w = || worker(&f, double);
+    y.store = fg_logic::ir::Store::Unstored;
+    let z = crate::cell::Stage::new("z", y.op.clone(), vec!["y".into()]);
+    let (tx, _out, coordinator) = start(vec![(y, vec![w().await]), (z, vec![w().await])], store()).await;
+    tx.send(Msg::Rows { batch: input, file: FileId(9) }).await.unwrap();
+    drop(tx);
+    let part = next(&coordinator.accept().await.unwrap()).await;
+    assert_eq!((part.deps, part.cells.len()), (vec![FileId(9)], 1), "one run, for z");
+}

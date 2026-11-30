@@ -4,7 +4,7 @@ This plan lists every test of the from-scratch runtime before any code exists. I
 
 ## Rules
 
-- **Hard cap: 15,000 test lines** (Rust, Python and helpers, speed suite included). This plan allocates 15,026 lines to 492 tests (see the summary), which leaves 35 lines of headroom. A new test replaces a test in its group or fits within its group's budget. A group never borrows from another group without the change being made here first.
+- **Hard cap: 15,000 test lines** (Rust, Python and helpers, speed suite included). This plan allocates 15,067 lines to 492 tests (see the summary), which leaves 35 lines of headroom. A new test replaces a test in its group or fits within its group's budget. A group never borrows from another group without the change being made here first.
 - **Max 400 lines per test file.** Every file below has a budget. No file spans two MVPs. A feature added in a later MVP gets its own product file, and so its own test file (for example `crates/fg-logic/src/tests/chain.rs`).
 - **One behaviour, one place, at the lowest level that can show it.**
   - Pure rules go in unit tests: positions, keys, decisions, merges, formats, fencing checks, refusals and validation.
@@ -299,7 +299,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 `crates/fg-coordinator/src/tests/jobs.rs` — **50 lines**
 - `job_state_machine` — table: queued → running → succeeded, partial, failed or cancelled; every row of an op failing gives failed; a bundle or end record that cannot be stored gives failed, and `wait` says so; there is no `cancelling` state.
 
-`crates/fg-node/src/tests/engine.rs` — **80 lines**
+`crates/fg-node/src/tests/engine.rs` — **111 lines**
 - `calls_complete_in_seq_order` — out-of-order finishes are released in seq order.
 - `deletes_queue_behind_inflight_batches` (§4 #5) — a delete arriving mid-batch is applied after that batch, in one FIFO.
 - `hits_are_never_reemitted` — a producer's hits never re-enter downstream edges.
@@ -308,7 +308,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `one_to_one_is_one_to_n_with_n_1` — the sink writes at the parent's address.
 - `coverage_before_probe` — covered fragments are skipped before any probe.
 
-`crates/fg-node/src/tests/publish.rs` — **75 lines**
+`crates/fg-node/src/tests/publish.rs` — **85 lines**
 - `parts_carry_refs_voids_records_and_open_deps` — deps name only files the last notice had not shown committed.
 - `deps_stamp_through_unstored_stages` (§4 #33) — rows through an unstored stage carry the nearest stored file ids.
 - `parts_are_identified_by_gen_table_seq_only` (§4 #35) — resending with other batch boundaries is the same part.
@@ -1074,7 +1074,7 @@ Tests and lines per MVP and level. The lines are the file budgets above. Python 
 | 4. Continuous | 42 · 1,020 | 4 · 160 | 1 · 50 | 11 · 275 | 3 · 70 | 61 · 1,575 |
 | 5. Operations | 36 · 1,130 | 6 · 280 | — | 17 · 610 | 3 · 80 | 62 · 2,100 |
 | Shared helpers | 225 | 200 (`fg-testkit`) | 40 | (in `fg-testkit`) | 120 | 585 |
-| **Total** | **261 · 6,740** | **41 · 2,080** | **22 · 690** | **152 · 4,760** | **16 · 695** | **492 · 15,026** |
+| **Total** | **261 · 6,740** | **41 · 2,080** | **22 · 690** | **152 · 4,760** | **16 · 695** | **492 · 15,067** |
 
 Cells read "tests · lines". The helper row has lines only.
 
@@ -1094,11 +1094,11 @@ Per crate or directory (unit plus Rust integration test budgets, excluding helpe
 | `tests/` (Python integration) | 6,515 | — |
 | `benches/speed` | 575 | — |
 | Helpers | 585 | — |
-| **Total** | **15,026** | **46,930** |
+| **Total** | **15,067** | **46,930** |
 
 Checks on this plan:
 - Every file is ≤ 400 lines; the largest are `tests/test_streams.py` at 310 and `tests/test_views.py` at 300.
 - Every §4 case 1–46 appears exactly once in the mapping table.
 - No test depends on a later MVP's feature.
 - No test is `xfail`; GPU tests skip only without a CUDA device.
-- The total, 15,026, is under the 15,000 cap.
+- The total, 15,067, is under the 15,000 cap.

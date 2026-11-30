@@ -1,0 +1,60 @@
+use super::*;
+
+const WORKER: &str = "procs::tests::spawn_sets_session_deathsig_and_oom_score";
+
+fn state(pid: u32) -> char {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    stat.rsplit(") ").next().unwrap().chars().next().unwrap_or('X')
+}
+
+fn procs(idle: Duration) -> Procs {
+    let exe = std::env::current_exe().unwrap().display().to_string();
+    let argv = vec![exe, "--exact".into(), WORKER.into(), "--test-threads=1".into()];
+    let launchers = ["t", "u"].map(|lang| Launcher { lang: lang.into(), argv: argv.clone() });
+    Procs::new(launchers.to_vec(), idle).unwrap()
+}
+
+#[tokio::test]
+async fn spawn_sets_session_deathsig_and_oom_score() {
+    if let Ok(path) = std::env::var(fg_link::WORKER_ENV) {
+        let link = Link::dial(path.as_ref()).await.unwrap();
+        while link.accept().await.is_some() {}
+        return std::future::pending().await; // only a signal ends a worker
+    }
+    let procs = procs(Duration::from_secs(60));
+    let w = procs.take("t").await.unwrap();
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", w.pid())).unwrap();
+    let session: u32 = stat.rsplit(") ").next().unwrap().split(' ').nth(3).unwrap().parse().unwrap();
+    assert_eq!(session, w.pid(), "setsid: the worker leads its own session");
+    assert_eq!(std::fs::read_to_string(format!("/proc/{}/oom_score_adj", w.pid())).unwrap(), "1000\n");
+    // PDEATHSIG: a worker dies with the thread that spawned it.
+    let pid = std::thread::scope(|s| {
+        let spawn = || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let pid = rt.block_on(async { procs.take("u").await.unwrap().pid() });
+            rt.shutdown_background();
+            pid
+        };
+        s.spawn(spawn).join().unwrap()
+    });
+    fg_testkit::eventually(Duration::from_secs(5), async || matches!(state(pid), 'X' | 'Z')).await;
+    let mut reaper = 0;
+    unsafe { libc::prctl(libc::PR_GET_CHILD_SUBREAPER, &mut reaper) };
+    assert_eq!(reaper, 1, "the node is the subreaper");
+    assert!(procs.take("cobol").await.is_err(), "no launcher row");
+    assert_eq!(Launcher::python("python3").argv[1..], ["-m", "fieldgraph.worker"]);
+}
+
+#[tokio::test]
+async fn slots_are_reused_and_idle_ones_exit() {
+    let procs = procs(Duration::ZERO);
+    let w = procs.take("t").await.unwrap();
+    let pid = w.pid();
+    procs.give(w);
+    let w = procs.take("t").await.unwrap();
+    assert_eq!(w.pid(), pid, "an idle slot is reused");
+    procs.give(w);
+    procs.reap().await;
+    assert_eq!(state(pid), 'X', "reaped");
+    procs.take("t").await.unwrap().kill().await;
+}
