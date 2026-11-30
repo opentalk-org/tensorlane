@@ -73,5 +73,6 @@ async fn blob_hash_locates_through_the_key_map() -> Result<()> {
     assert_eq!(found, [Some(Span { pack: FileId(4), off: 4200, len: 100 }), None]);
     assert_eq!(s.faults.take_requests().len(), 1, "one probe, no scan");
     assert_eq!(key(&"ab".repeat(32))?, Key([0xab; 16]));
+    assert_eq!(key(&hash(b"abc"))?.0[..4], [0x64, 0x37, 0xb3, 0xac], "BLAKE3, hex");
     Ok(())
 }

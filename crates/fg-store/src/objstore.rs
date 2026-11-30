@@ -13,8 +13,8 @@ use fg_model::config::Backoff;
 use fg_model::formats::{CellRun, Footer};
 use fg_model::ids::TableId;
 use fg_model::{Error, Result};
-use futures::future::try_join_all;
 use futures::StreamExt;
+use futures::future::try_join_all;
 use lance::dataset::builder::DatasetBuilder;
 use lance::table::format::Manifest;
 use lance::{Dataset, session::Session};
@@ -86,6 +86,20 @@ pub struct Store {
 }
 
 impl Store {
+    /// The store at `url` (`file://`, `s3://`, `gs://`, ...), with `options` such as `aws_endpoint`.
+    pub fn connect(url: &str, options: &[(&str, &str)]) -> Result<Store> {
+        // reqwest is built without a TLS crypto provider; the process needs one (an error means one is set).
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let parsed = Url::parse(url).map_err(|e| Error::Invalid(format!("store url {url:?}: {e}")))?;
+        let (inner, prefix) =
+            object_store::parse_url_opts(&parsed, options.iter().copied()).map_err(store_error)?;
+        let inner: Arc<dyn ObjectStore> = match prefix.as_ref().is_empty() {
+            true => inner.into(),
+            false => Arc::new(object_store::prefix::PrefixStore::new(inner, prefix)),
+        };
+        Store::new(inner, url)
+    }
+
     /// `inner` is rooted at `url`, the store's location.
     pub fn new(inner: Arc<dyn ObjectStore>, url: &str) -> Result<Store> {
         let url = Url::parse(url).map_err(|e| Error::Invalid(format!("store url {url:?}: {e}")))?;

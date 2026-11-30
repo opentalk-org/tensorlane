@@ -2,18 +2,19 @@
 //! in `_pos` order, with each computed column overlaid from its cell runs. Per offset the newest run
 //! under the recipe's key set wins (`fg_logic::order::overlay`); a failed cell, a run under another
 //! key or no run reads as null. A partition reads its columns' cell runs and its data in parallel.
-//! `_id = …` and `_id IN (…)` filters are pushed down: the `_id` key-map runs in the fragment tails
-//! are probed in one parallel round, and only the rows found are taken.
+//! `col = …` and `col IN (…)` filters on `_id` or an `index=` column are pushed down (`index::hits`):
+//! the key-map runs in the fragment tails are probed in one parallel round, and only the rows found
+//! are taken (DataFusion re-checks them).
 
 use crate::catalog::Catalog;
 use crate::cellrun_io;
-use crate::keymap;
+use crate::index;
 use crate::objstore::Store;
 use crate::tables::lance_version;
 use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, UInt64Array, new_null_array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
-use datafusion::arrow::compute::interleave;
+use datafusion::arrow::compute::{cast, interleave};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result as DfResult};
@@ -113,6 +114,14 @@ impl OverlayTable {
         Ok(OverlayTable { store, t, ds, schema, data, recipes, files })
     }
 
+    /// The same table with each row's address as its last column, `_rowaddr`.
+    pub(crate) fn with_addr(mut self) -> Self {
+        let mut fields = self.schema.fields().to_vec();
+        fields.push(Arc::new(Field::new(ADDR, DataType::UInt64, false)));
+        self.schema = Arc::new(Schema::new(fields));
+        self
+    }
+
     /// One fragment's partition over the columns `projection`, with `_rowaddr` last when `addr`,
     /// over its rows `rows` (all when `None`).
     fn part(
@@ -144,15 +153,17 @@ impl OverlayTable {
         let ds = self.ds.as_ref().ok_or_else(|| Error::NotFound(format!("table {}", self.t.0)))?;
         let f = ds.fragments().iter().find(|f| f.id == id.0);
         let f = f.ok_or_else(|| Error::NotFound(format!("fragment {} of table {}", id.0, self.t.0)))?;
-        let n = if data_only { self.data } else { self.schema.fields().len() };
+        let n = if data_only { self.data } else { self.data + self.recipes.len() };
         let part = self.part(f.clone(), (0..n).collect(), true, rows).map_err(df_error)?;
         Ok(part.stream().await?.map_err(df_error).boxed())
     }
 
-    /// The live offsets per fragment of the rows whose `_id` is one of `ids`.
-    pub(crate) async fn find(&self, ids: &[String]) -> Result<BTreeMap<FileId, Vec<u32>>> {
+    /// The live rows whose `column` is one of `values` (see `index::hits`).
+    pub(crate) async fn find(&self, column: &str, values: Vec<ScalarValue>) -> Result<index::Hits> {
         let Some(ds) = &self.ds else { return Ok(BTreeMap::new()) };
-        keymap::find_ids(&self.store, self.t, ds, &self.files, ids).await
+        let field = self.schema.field_with_name(column)?;
+        let values = cast(&ScalarValue::iter_to_array(values).map_err(df_error)?, field.data_type())?;
+        index::hits(&self.store, self.t, ds, &self.files, column, &values).await
     }
 }
 
@@ -162,27 +173,29 @@ pub(crate) fn df_error(e: DataFusionError) -> Error {
 
 const ADDR: &str = "_rowaddr";
 
-/// The `_id` values an `_id = …` or `_id IN (…)` filter names.
-fn ids_of(e: &Expr) -> Option<Vec<String>> {
-    let id = |e: &Expr| matches!(e, Expr::Column(c) if c.name == "_id");
-    let text = |e: &Expr| match e {
-        Expr::Literal(
-            ScalarValue::Utf8(Some(v)) | ScalarValue::LargeUtf8(Some(v)) | ScalarValue::Utf8View(Some(v)),
-            _,
-        ) => Some(v.clone()),
+/// The column and values of a `col = v`, `col IN (…)` or `col = v OR col = w …` filter.
+fn lookup_of(e: &Expr) -> Option<(String, Vec<ScalarValue>)> {
+    let lit = |e: &Expr| match e {
+        Expr::Literal(v, _) if !v.is_null() => Some(v.clone()),
+        _ => None,
+    };
+    let col = |e: &Expr| match e {
+        Expr::Column(c) => Some(c.name.clone()),
         _ => None,
     };
     match e {
-        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) if id(left) => {
-            Some(vec![text(right)?])
+        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) => match (col(left), col(right)) {
+            (Some(c), None) => Some((c, vec![lit(right)?])),
+            (None, Some(c)) => Some((c, vec![lit(left)?])),
+            _ => None,
+        },
+        Expr::InList(l) if !l.negated => {
+            Some((col(&l.expr)?, l.list.iter().map(lit).collect::<Option<_>>()?))
         }
-        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) if id(right) => {
-            Some(vec![text(left)?])
-        }
-        Expr::InList(l) if !l.negated && id(&l.expr) => l.list.iter().map(text).collect(),
         // DataFusion turns short `IN` lists into `OR`s.
         Expr::BinaryExpr(BinaryExpr { left, op: Operator::Or, right }) => {
-            Some([ids_of(left)?, ids_of(right)?].concat())
+            let ((a, x), (b, y)) = (lookup_of(left)?, lookup_of(right)?);
+            (a == b).then(|| (a, [x, y].concat()))
         }
         _ => None,
     }
@@ -199,9 +212,9 @@ impl TableProvider for OverlayTable {
     }
 
     fn supports_filters_pushdown(&self, filters: &[&Expr]) -> DfResult<Vec<TableProviderFilterPushDown>> {
-        let pushed = |f: &&Expr| match ids_of(f) {
-            Some(_) => TableProviderFilterPushDown::Inexact,
-            None => TableProviderFilterPushDown::Unsupported,
+        let pushed = |f: &&Expr| match lookup_of(f) {
+            Some((c, _)) if index::indexed(&self.files, &c) => TableProviderFilterPushDown::Inexact,
+            _ => TableProviderFilterPushDown::Unsupported,
         };
         Ok(filters.iter().map(pushed).collect())
     }
@@ -216,21 +229,28 @@ impl TableProvider for OverlayTable {
         let all: Vec<usize> = (0..self.schema.fields().len()).collect();
         let projection = projection.unwrap_or(&all).clone();
         let schema = Arc::new(self.schema.project(&projection)?);
+        // `_rowaddr` (`with_addr`) comes from the scan, last.
+        let at = self.data + self.recipes.len();
+        let columns: Vec<usize> = projection.iter().copied().filter(|i| *i != at).collect();
+        let addr = columns.len() < projection.len();
+        if addr && projection.last() != Some(&at) {
+            return Err(DataFusionError::Plan(format!("{ADDR} must be projected last")));
+        }
         let fragments = self.ds.as_ref().map(|ds| ds.fragments().to_vec()).unwrap_or_default();
-        // Several `_id` filters are a conjunction: the rows that match each.
-        let mut rows: Option<BTreeMap<FileId, Vec<u32>>> = None;
-        for ids in filters.iter().filter_map(ids_of) {
-            let found = self.find(&ids).await.map_err(|e| DataFusionError::External(Box::new(e)))?;
+        // Several lookups are a conjunction: the rows that match each.
+        let mut rows: Option<index::Hits> = None;
+        let lookups = filters.iter().filter_map(lookup_of).filter(|(c, _)| index::indexed(&self.files, c));
+        for (column, values) in lookups {
+            let found =
+                self.find(&column, values).await.map_err(|e| DataFusionError::External(Box::new(e)))?;
             rows = Some(match rows {
                 None => found,
-                Some(had) => had.into_iter().filter(|(f, o)| found.get(f).is_some_and(|g| g == o)).collect(),
+                Some(had) => index::both(had, &found),
             });
         }
         let parts = fragments.into_iter().filter_map(|f| match &rows {
-            None => Some(self.part(f, projection.clone(), false, None)),
-            Some(rows) => {
-                rows.get(&FileId(f.id)).map(|r| self.part(f, projection.clone(), false, Some(r.clone())))
-            }
+            None => Some(self.part(f, columns.clone(), addr, None)),
+            Some(rows) => rows.get(&FileId(f.id)).map(|r| self.part(f, columns.clone(), addr, r.clone())),
         });
         let parts = parts.map(|p| Ok(Arc::new(p?) as Arc<dyn PartitionStream>)).collect::<DfResult<_>>()?;
         let pos = schema

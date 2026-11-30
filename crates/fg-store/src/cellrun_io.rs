@@ -331,7 +331,7 @@ pub(crate) async fn refs(store: &Store, f: &File) -> Result<Vec<(TableId, FileId
     if reader.schema().field(REF_COLUMNS[0]).is_none() {
         return Ok(vec![]);
     }
-    let batch = tables::read(&reader, ReadBatchParams::RangeFull).await?;
+    let batch = tables::read_columns(&reader, &REF_COLUMNS[..2]).await?;
     let column = |n: &str| batch.column_by_name(n).expect("ref column").as_primitive::<UInt64Type>().clone();
     let (tables, files) = (column(REF_COLUMNS[0]), column(REF_COLUMNS[1]));
     let refs = tables.iter().zip(files.iter()).filter_map(|(t, f)| Some((TableId(t?), FileId(f?))));

@@ -6,20 +6,14 @@
 
 use crate::catalog::Catalog;
 use crate::objstore::Store;
-use crate::tables::{FileRef, deletions, file_path, id_keys};
-use arrow_array::StringArray;
+use crate::tables::{FileRef, file_path};
 use bytes::Bytes;
-use fg_model::formats::Row;
 use fg_model::formats::{Encoder, Footer, Loc, PAGE, Payload, decode_page};
 use fg_model::ids::Key;
-use fg_model::ids::{FileId, TableId};
-use fg_model::record::File;
 use fg_model::{Error, Result};
 use futures::future::try_join_all;
 use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
-use lance::Dataset;
 use object_store::path::Path;
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -59,7 +53,7 @@ type Suffix = Option<(u64, Bytes)>;
 
 /// The footer of `run`: from memory, else from the last `read` bytes of the run, which come back
 /// too so a small run needs no second read.
-async fn footer<P: Payload>(store: &Store, run: &Run, read: u64) -> Result<(Arc<Footer>, Suffix)> {
+pub(crate) async fn footer<P: Payload>(store: &Store, run: &Run, read: u64) -> Result<(Arc<Footer>, Suffix)> {
     if let Some(footer) = store.footers.lock().unwrap().get(&name(&run.path, run.tail.start)) {
         return Ok((footer.clone(), None));
     }
@@ -109,40 +103,6 @@ pub async fn lookup<P: Payload>(store: &Store, runs: &[Run], keys: &[Key]) -> Re
     keys.iter()
         .map(|k| fg_logic::commit::probe::<P>(&footers, k, |r, range| bytes[&(r, range)].to_vec()))
         .collect()
-}
-
-/// The live offsets per fragment of `ds` (table `t`) of the rows whose `_id` is one of `ids`: one
-/// parallel probe of the fragments' `_id` runs (in `files`), newest first, then their deletion
-/// vectors in parallel.
-pub(crate) async fn find_ids(
-    store: &Store,
-    t: TableId,
-    ds: &Dataset,
-    files: &[File],
-    ids: &[String],
-) -> Result<BTreeMap<FileId, Vec<u32>>> {
-    let live = |f: &&File| f.id == f.fragment && ds.fragments().iter().any(|g| g.id == f.id.0);
-    let path = |f: &File| file_path(store, t, &format!("f{}", f.id.0));
-    let runs: Vec<Run> = files
-        .iter()
-        .rev()
-        .filter(live)
-        .map(|f| Run { path: path(f), tail: f.tail_start..f.tail_end })
-        .collect();
-    let keys = id_keys(&StringArray::from_iter_values(ids))?;
-    let mut found: BTreeMap<FileId, Vec<u32>> = BTreeMap::new();
-    for row in lookup::<Row>(store, &runs, &keys).await?.into_iter().flatten() {
-        found.entry(row.file).or_default().push(row.row);
-    }
-    let live = found.into_iter().map(|(id, mut offsets)| async move {
-        let f = ds.fragments().iter().find(|f| f.id == id.0).expect("probed runs are live");
-        let deleted = deletions(store, t, f).await?;
-        offsets.retain(|o| !deleted.as_ref().is_some_and(|d| d.contains(*o)));
-        offsets.sort();
-        offsets.dedup();
-        Ok::<_, Error>((id, offsets))
-    });
-    Ok(try_join_all(live).await?.into_iter().filter(|f| !f.1.is_empty()).collect())
 }
 
 /// Cell-cache probe: where each cell key's value is stored.

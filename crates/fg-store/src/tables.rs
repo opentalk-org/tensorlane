@@ -21,6 +21,7 @@ use futures::{StreamExt, TryStreamExt};
 use lance::deps::datafusion::arrow::compute::{cast, concat_batches, filter_record_batch};
 use lance::deps::datafusion::prelude::SessionContext;
 use lance::deps::datafusion::prelude::col;
+use lance::deps::datafusion::scalar::ScalarValue;
 use lance::table::format::Fragment;
 use lance_core::cache::LanceCache;
 use lance_core::utils::deletion::DeletionVector;
@@ -35,7 +36,7 @@ use object_store::path::Path;
 use std::ops::Range;
 use std::sync::Arc;
 
-pub use crate::commit::{Carry, Change, Reinsert, commit, reinsert};
+pub use crate::commit::{Carry, Change, Reinsert, commit, reinsert, rename_field};
 
 /// The Lance file version of every file fieldgraph writes.
 pub(crate) const VERSION: ConcreteFileVersion = ConcreteFileVersion::V2_2;
@@ -188,11 +189,12 @@ pub async fn by_id(
         return Ok(None);
     }
     let table = OverlayTable::open(store, catalog, t, None).await?;
-    let found = table.find(&ids.iter().map(|s| s.to_string()).collect::<Vec<_>>()).await?;
+    let ids = ids.iter().map(|s| ScalarValue::Utf8(Some(s.to_string()))).collect();
+    let found = table.find("_id", ids).await?;
     let table = &table;
-    let read = found.into_iter().map(|(id, rows)| async move {
-        table.read(id, true, Some(rows)).await?.try_collect::<Vec<_>>().await
-    });
+    let read = found
+        .into_iter()
+        .map(|(id, rows)| async move { table.read(id, true, rows).await?.try_collect::<Vec<_>>().await });
     let batches: Vec<RecordBatch> = try_join_all(read).await?.into_iter().flatten().collect();
     match batches.first() {
         Some(b) => Ok(Some(concat_batches(&b.schema(), &batches)?)),
@@ -249,6 +251,18 @@ pub(crate) async fn read(reader: &FileReader, params: ReadBatchParams) -> Result
     Ok(concat_batches(&schema, &batches)?)
 }
 
+/// Columns `names` of every row of an open Lance file: only their pages are read.
+pub(crate) async fn read_columns(reader: &FileReader, names: &[&str]) -> Result<RecordBatch> {
+    let projection =
+        lance_file::versions::reader_projection_from_column_names(VERSION, reader.schema(), names)
+            .ctx("projection")?;
+    let schema = Arc::new(Schema::from(projection.schema.as_ref()));
+    let (all, filter) = (ReadBatchParams::RangeFull, FilterExpression::no_filter());
+    let stream = reader.read_stream_projected(all, 64 * 1024, 4, projection, filter).await.ctx("read")?;
+    let batches: Vec<RecordBatch> = stream.try_collect().await.ctx("read")?;
+    Ok(concat_batches(&schema, &batches)?)
+}
+
 /// The rows `params` of the Lance file at `path` of `size` bytes (0: unknown), all columns.
 pub(crate) async fn read_file(
     store: &Store,
@@ -275,7 +289,8 @@ pub async fn take(
 }
 
 /// The committed rows of `t` at Lance version `v` after position `after`, in `_pos` order, data
-/// columns `columns` (`_pos` is added when missing): what a feed replays.
+/// columns `columns`, `_rowaddr` among them when asked (`_pos` is added when missing): what a feed
+/// replays.
 pub async fn scan_after(
     store: &Store,
     t: TableId,
@@ -284,7 +299,7 @@ pub async fn scan_after(
     columns: &[&str],
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
     let ctx = SessionContext::new();
-    let table = overlay::OverlayTable::new(store, t, Some(v), vec![], vec![]).await?;
+    let table = overlay::OverlayTable::new(store, t, Some(v), vec![], vec![]).await?.with_addr();
     let mut columns: Vec<_> = columns.iter().map(|c| lance::deps::datafusion::prelude::col(*c)).collect();
     if !columns.iter().any(|c| c.schema_name().to_string() == "_pos") {
         columns.push(lance::deps::datafusion::prelude::col("_pos"));
@@ -303,13 +318,12 @@ pub async fn scan_after(
 }
 
 /// What changed between two Lance versions of a table (F4): the rows deleted, each with its
-/// address and `_pos`, and the fragments added. Cell runs are not in Lance manifests (O-D1), so
-/// `cells` is filled by callers from the catalog `files` they hold.
+/// address and `_pos`, and the fragments added. Cell runs are not in Lance manifests (O-D1): the
+/// catalog `files` (`LeaseState.files`) name them.
 #[derive(Debug, Default)]
 pub struct VersionDiff {
     pub deleted: Vec<(RowAddr, Pos)>,
     pub added: Vec<FileId>,
-    pub cells: Vec<FileId>,
 }
 
 pub async fn version_diff(store: &Store, t: TableId, from: u64, to: u64) -> Result<VersionDiff> {

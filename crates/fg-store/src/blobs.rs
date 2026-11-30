@@ -8,6 +8,9 @@
 
 use crate::keymap::{self, Run};
 use crate::objstore::Store;
+use arrow_array::Array;
+use arrow_array::cast::AsArray;
+use arrow_schema::{DataType, Fields};
 use bytes::{Bytes, BytesMut};
 use fg_model::formats::{self, Span};
 use fg_model::ids::{FileId, Key};
@@ -15,6 +18,7 @@ use fg_model::wire::PackFile;
 use fg_model::{Error, Result};
 use futures::future::try_join_all;
 use object_store::path::Path;
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 /// Blobs larger than this get a pack of their own.
@@ -79,6 +83,11 @@ pub fn run(pack: &PackFile) -> Run {
     Run { path: pack_path(pack.id), tail: pack.tail.clone() }
 }
 
+/// A blob's content hash: BLAKE3, 64 lowercase hex digits.
+pub fn hash(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
+}
+
 /// The key of a blob hash (64 hex digits): its first 16 bytes.
 pub fn key(hash: &str) -> Result<Key> {
     let bad = || Error::Invalid(format!("blob hash {hash:?}"));
@@ -128,6 +137,50 @@ pub async fn read(store: &Store, span: Span, range: Range<u64>) -> Result<Bytes>
     let mut out = BytesMut::with_capacity((range.end - range.start) as usize);
     held.into_iter().flatten().for_each(|b| out.extend_from_slice(&b));
     Ok(out.freeze().slice((range.start - first) as usize..(range.end - first) as usize))
+}
+
+/// Whether a struct is a blob cell: `struct<hash: utf8, at: fixed_size_binary(16)>` (O-D3).
+pub fn is_blob(fields: &Fields) -> bool {
+    let types: Vec<(&str, &DataType)> = fields.iter().map(|f| (f.name().as_str(), f.data_type())).collect();
+    types == [("hash", &DataType::Utf8), ("at", &DataType::FixedSizeBinary(16))]
+}
+
+/// Whether values of type `t` can hold blob cells.
+pub fn holds_blobs(t: &DataType) -> bool {
+    match t {
+        DataType::Struct(f) => is_blob(f) || f.iter().any(|f| holds_blobs(f.data_type())),
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) | DataType::Map(f, _) => {
+            holds_blobs(f.data_type())
+        }
+        _ => false,
+    }
+}
+
+/// The packs the blob cells in `a` point at, and the hashes of those without a location.
+pub(crate) fn refs(a: &dyn Array, packs: &mut BTreeSet<FileId>, hashes: &mut BTreeSet<String>) {
+    match a.data_type() {
+        DataType::Struct(f) if is_blob(f) => {
+            let (hash, at) = (a.as_struct().column(0).as_string::<i32>(), a.as_struct().column(1));
+            let at = at.as_fixed_size_binary();
+            for i in (0..a.len()).filter(|i| a.is_valid(*i)) {
+                match at.is_valid(i) {
+                    true => packs.insert(formats::blob_span(at.value(i).try_into().expect("16 bytes")).pack),
+                    false => hashes.insert(hash.value(i).to_owned()),
+                };
+            }
+        }
+        DataType::Struct(_) => a.as_struct().columns().iter().for_each(|c| refs(c, packs, hashes)),
+        DataType::List(_) => refs(a.as_list::<i32>().values(), packs, hashes),
+        DataType::LargeList(_) => refs(a.as_list::<i64>().values(), packs, hashes),
+        DataType::FixedSizeList(..) => refs(a.as_fixed_size_list().values(), packs, hashes),
+        DataType::Map(..) => refs(a.as_map().entries(), packs, hashes),
+        _ => {}
+    }
+}
+
+/// How many blobs pack `p` holds: its key-map footer's count.
+pub(crate) async fn count(store: &Store, p: &PackFile) -> Result<u64> {
+    Ok(keymap::footer::<Span>(store, &run(p), formats::PAGE as u64).await?.0.count)
 }
 
 #[cfg(test)]

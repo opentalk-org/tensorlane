@@ -17,7 +17,7 @@ use fg_model::ids::{FileId, JobId, RowAddr, TableId};
 use fg_model::record::{File, Head, VersionKind};
 use fg_model::{Error, Result};
 use futures::future::try_join_all;
-use lance::dataset::transaction::{Operation, Transaction};
+use lance::dataset::transaction::{Operation, RewriteGroup, Transaction};
 use lance::datatypes::Schema;
 use lance::table::format::{DataFile, Fragment, Manifest, ManifestBuildConfig};
 use lance_core::utils::deletion::DeletionVector;
@@ -57,7 +57,14 @@ pub async fn commit_with(
     round: &[Change],
     record: RoundRecord,
 ) -> Result<()> {
-    let steps = try_join_all(round.iter().map(|c| step(store, catalog, c))).await?;
+    let retired =
+        |t: TableId| record.retired.iter().filter(move |r| r.0 == t).map(|r| r.1).collect::<Vec<_>>();
+    let tables = round
+        .iter()
+        .filter(|c| c.files.iter().any(|f| f.kind == FileKind::Fragment) || !c.deletes.is_empty());
+    let tags = |c: &Change| Some((record.round, c.job, tables.clone().count()));
+    let steps =
+        try_join_all(round.iter().map(|c| step(store, catalog, c, retired(c.table), tags(c)))).await?;
     let (advances, heads): (Vec<Advance>, Vec<Option<Arc<Manifest>>>) = steps.into_iter().unzip();
     catalog.commit(&RoundRecord { advances: [record.advances.clone(), advances].concat(), ..record }).await?;
     for (c, m) in round.iter().zip(heads) {
@@ -66,11 +73,31 @@ pub async fn commit_with(
     Ok(())
 }
 
+/// Renames field `old` of `t` to `new` in a manifest over Lance version `lance`; returns its Lance
+/// version for the round's `Advance.lance`. Data files are untouched: Lance maps fields by id.
+pub async fn rename_field(store: &Store, t: TableId, lance: u64, old: &str, new: &str) -> Result<u64> {
+    let m = store.manifest(t, lance).await?;
+    let mut schema = m.schema.clone();
+    let id = schema.field_id(old).map_err(|_| Error::NotFound(format!("column {old}")))?;
+    if schema.field(new).is_some() {
+        return Err(Error::Invalid(format!("column {new} exists")));
+    }
+    schema.mut_field_by_id(id).expect("found by name").name = new.to_owned();
+    let op = Operation::Project { schema, preserves_nullability: true };
+    let base = Path::from(store.table_path(t));
+    Ok(put_manifest(store, &base, Transaction::new(m.version, op, None), Some(&m), None).await?.version)
+}
+
+/// The `fg.round`, `fg.job` and `fg.tables` keys of a manifest (snapshot reconcile reads them):
+/// the round, its job and how many tables it wrote manifests for. `None` drops them.
+type Tags = Option<(u64, Option<JobId>, usize)>;
+
 async fn put_manifest(
     store: &Store,
     base: &Path,
     tx: Transaction,
     current: Option<&Manifest>,
+    tags: Tags,
 ) -> Result<Manifest> {
     let config = ManifestBuildConfig::new().with_disable_transaction_file(true);
     let ids: Vec<u64> = match &tx.operation {
@@ -83,6 +110,13 @@ async fn put_manifest(
         let fragments = Arc::make_mut(&mut manifest.fragments);
         fragments.iter_mut().zip(ids).for_each(|(f, id)| f.id = id);
         manifest.update_max_fragment_id();
+    }
+    let meta = &mut manifest.table_metadata;
+    meta.retain(|k, _| !["fg.round", "fg.job", "fg.tables"].contains(&k.as_str()));
+    if let Some((round, job, tables)) = tags {
+        meta.insert("fg.round".into(), round.to_string());
+        meta.insert("fg.tables".into(), tables.to_string());
+        job.into_iter().for_each(|j| drop(meta.insert("fg.job".into(), j.to_string())));
     }
     let put = UnsafeCommitHandler.commit(
         &mut manifest,
@@ -99,7 +133,24 @@ async fn put_manifest(
 
 /// The Lance operation of `c` over `old`: new fragments and deletion vectors, the vectors read
 /// and written in parallel (inline ones cost no request).
-async fn operation(store: &Store, c: &Change, old: &Manifest, new: Vec<Fragment>) -> Result<Operation> {
+/// The Lance operation of `c` over `old`: a rewrite when it replaces fragments (`replaced`, a
+/// compaction), else an append, or an update when it deletes rows.
+async fn operation(
+    store: &Store,
+    c: &Change,
+    old: &Manifest,
+    new: Vec<Fragment>,
+    replaced: &[FileId],
+) -> Result<Operation> {
+    let old_fragments: Vec<Fragment> =
+        old.fragments.iter().filter(|f| replaced.contains(&FileId(f.id))).cloned().collect();
+    if !old_fragments.is_empty() {
+        if !c.deletes.is_empty() {
+            return Err(Error::Invalid("a round that replaces fragments deletes no rows".into()));
+        }
+        let groups = vec![RewriteGroup { old_fragments, new_fragments: new }];
+        return Ok(Operation::Rewrite { groups, rewritten_indices: vec![], frag_reuse_index: None });
+    }
     let mut deletes: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
     for a in &c.deletes {
         deletes.entry(a.file().0).or_default().push(a.offset());
@@ -144,7 +195,13 @@ async fn operation(store: &Store, c: &Change, old: &Manifest, new: Vec<Fragment>
 
 /// Writes the manifest of `c` unless it holds only cell runs, and returns its catalog step and
 /// the new Lance head.
-async fn step(store: &Store, catalog: &Catalog, c: &Change) -> Result<(Advance, Option<Arc<Manifest>>)> {
+async fn step(
+    store: &Store,
+    catalog: &Catalog,
+    c: &Change,
+    replaced: Vec<FileId>,
+    tags: Tags,
+) -> Result<(Advance, Option<Arc<Manifest>>)> {
     let (head, recipes) = futures::try_join!(catalog.head_row(c.table), catalog.recipes(c.table))?;
     let base = Path::from(store.table_path(c.table));
     let fragments: Vec<&FileRef> = c.files.iter().filter(|f| f.kind == FileKind::Fragment).collect();
@@ -156,8 +213,9 @@ async fn step(store: &Store, catalog: &Catalog, c: &Change) -> Result<(Advance, 
         Some(Head { version, lance, .. }) => {
             let old = store.manifest(c.table, if lance == 0 { version } else { lance }).await?;
             let new = fragments.iter().map(|f| data_file(&old.schema, f)).collect::<Result<Vec<_>>>()?;
-            let op = operation(store, c, &old, new).await?;
-            let m = put_manifest(store, &base, Transaction::new(old.version, op, None), Some(&old)).await?;
+            let op = operation(store, c, &old, new, &replaced).await?;
+            let m =
+                put_manifest(store, &base, Transaction::new(old.version, op, None), Some(&old), tags).await?;
             (Some(old), Some(Arc::new(m)))
         }
         None => {
@@ -168,7 +226,10 @@ async fn step(store: &Store, catalog: &Catalog, c: &Change) -> Result<(Advance, 
             let fragments = fragments.iter().map(|f| data_file(&schema, f)).collect::<Result<Vec<_>>>()?;
             let (config_upsert_values, initial_bases) = (None, None);
             let op = Operation::Overwrite { fragments, schema, config_upsert_values, initial_bases };
-            (None, Some(Arc::new(put_manifest(store, &base, Transaction::new(0, op, None), None).await?)))
+            (
+                None,
+                Some(Arc::new(put_manifest(store, &base, Transaction::new(0, op, None), None, tags).await?)),
+            )
         }
     };
     let to = head.as_ref().map_or(1, |h| h.version + 1);

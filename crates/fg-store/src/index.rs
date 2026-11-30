@@ -1,39 +1,52 @@
-//! `index=` key-map runs. Each row's key is an 8-byte order-preserving prefix of its value, then
-//! the first 8 bytes of its value key (`fg_logic::keys::value_keys`). Keys sort like the values up
-//! to their prefix, so one run answers `=` and `IN` (probe the whole key) and ranges (the keys
-//! between two prefixes); values that share a prefix are re-checked against the row read. The run
-//! travels in the tail of the file it indexes, like every key map.
+//! `index=` key-map runs. A row's key is an 8-byte order-preserving prefix of its value, then the
+//! first 8 bytes of its value key (`fg_logic::keys::value_keys`, so the key depends on the logical
+//! value only). A run answers `=` and `IN` (core-model §7 keeps ranges out of the index). Nulls are
+//! not indexed: no `=` matches them.
+//!
+//! A fragment's run sits in its tail after the postings it needs: a value on one row maps to
+//! `Span { off: row, len: 1 }`; a value on `n > 1` rows to `Span { off: d, len: n }`, its rows `n`
+//! u32 LE that end `d` bytes before the run starts. DataFusion re-checks the rows read
+//! (`Inexact`), so a prefix-and-hash collision costs a row, never a wrong answer.
+//!
+//! `hits` serves the overlay's pushdown of `col = v` and `col IN (…)` for `_id` and indexed columns.
 
+use crate::keymap::{self, Run};
+use crate::objstore::Store;
+use crate::tables::{deletions, file_path, id_keys};
+use arrow_array::Array;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float64Type, Int64Type, UInt64Type};
-use arrow_array::{Array, BooleanArray};
 use arrow_schema::DataType;
-use fg_model::ids::Key;
+use fg_model::formats::Row;
+use fg_model::formats::{self, Span};
+use fg_model::ids::TableId;
+use fg_model::ids::{FileId, Key};
+use fg_model::part::{MapKind, TailRun};
+use fg_model::record::File;
 use fg_model::{Error, Result};
+use futures::future::try_join_all;
+use lance::Dataset;
 use lance::deps::datafusion::arrow::compute::cast;
-use std::ops::RangeInclusive;
+use std::collections::BTreeMap;
+use std::ops::Range;
 
-/// The prefix of each value: integers (and dates and times, as their integers) sign-flipped
+/// The prefix of each value: integers (dates and times as their integers) sign-flipped
 /// big-endian, floats in IEEE total order big-endian, strings and bytes zero-padded, booleans one
-/// byte. A null's prefix is all zeros.
-fn prefixes(col: &dyn Array) -> Result<Vec<[u8; 8]>> {
-    let n = col.len();
+/// byte. `None` for a null.
+fn prefixes(col: &dyn Array) -> Result<Vec<Option<[u8; 8]>>> {
     let pad = |b: &[u8]| {
         let mut p = [0u8; 8];
-        let k = b.len().min(8);
-        p[..k].copy_from_slice(&b[..k]);
+        p[..b.len().min(8)].copy_from_slice(&b[..b.len().min(8)]);
         p
     };
-    let t = col.data_type();
-    let out: Vec<Option<[u8; 8]>> = match t {
+    Ok(match col.data_type() {
         DataType::Boolean => col.as_boolean().iter().map(|v| v.map(|v| pad(&[1 + v as u8]))).collect(),
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
             let text = cast(col, &DataType::Utf8)?;
             text.as_string::<i32>().iter().map(|v| v.map(|v| pad(v.as_bytes()))).collect()
         }
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
-            let bytes = cast(col, &DataType::Binary)?;
-            bytes.as_binary::<i32>().iter().map(|v| v.map(pad)).collect()
+            cast(col, &DataType::Binary)?.as_binary::<i32>().iter().map(|v| v.map(pad)).collect()
         }
         DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
             let v = cast(col, &DataType::UInt64)?;
@@ -53,33 +66,138 @@ fn prefixes(col: &dyn Array) -> Result<Vec<[u8; 8]>> {
             v.as_primitive::<Int64Type>().iter().map(|v| v.map(flip)).collect()
         }
         t => return Err(Error::Invalid(format!("index= over a {t} column"))),
-    };
-    debug_assert_eq!(out.len(), n);
-    Ok(out.into_iter().map(|p| p.unwrap_or([0; 8])).collect())
+    })
 }
 
-/// 8-byte order-preserving prefix ‖ first 8 bytes of the value key, per row.
-pub fn index_keys(col: &dyn Array) -> Result<Vec<Key>> {
+/// 8-byte order-preserving prefix ‖ first 8 bytes of the value key, per row; `None` for a null.
+pub fn index_keys(col: &dyn Array) -> Result<Vec<Option<Key>>> {
     let hashes = fg_logic::keys::value_keys(col)?;
-    let key = |(p, h): ([u8; 8], Key)| Key([p, h.0[..8].try_into().unwrap()].concat().try_into().unwrap());
+    let key = |(p, h): (Option<[u8; 8]>, Key)| {
+        p.map(|p| Key([p, h.0[..8].try_into().unwrap()].concat().try_into().unwrap()))
+    };
     Ok(prefixes(col)?.into_iter().zip(hashes).map(key).collect())
 }
 
-/// The keys of every value from `lo` to `hi` (one-row arrays of the column's type), inclusive:
-/// a superset, since values sharing a prefix with a bound are inside it.
-pub fn range(lo: &dyn Array, hi: &dyn Array) -> Result<RangeInclusive<Key>> {
-    let (lo, hi) = (prefixes(lo)?, prefixes(hi)?);
-    let (Some(lo), Some(hi)) = (lo.first(), hi.first()) else {
-        return Err(Error::Invalid("index range bounds are one value each".into()));
-    };
-    let bound = |p: &[u8; 8], fill: u8| Key([*p, [fill; 8]].concat().try_into().unwrap());
-    Ok(bound(lo, 0)..=bound(hi, 0xff))
+/// The tail bytes of column `col`'s run on fragment `file`: postings, then the run, which starts at
+/// the returned offset.
+pub fn encode(col: &dyn Array, file: FileId) -> Result<(Vec<u8>, usize)> {
+    let mut rows: BTreeMap<Key, Vec<u32>> = BTreeMap::new();
+    for (row, key) in (0..).zip(index_keys(col)?) {
+        key.into_iter().for_each(|k| rows.entry(k).or_default().push(row));
+    }
+    let mut postings: Vec<u8> = vec![];
+    let mut entries = Vec::with_capacity(rows.len());
+    for (key, rows) in &rows {
+        let (off, len) = match rows[..] {
+            [row] => (u64::from(row), 1),
+            _ => {
+                rows.iter().for_each(|r| postings.extend(r.to_le_bytes()));
+                (postings.len() as u64, rows.len() as u64)
+            }
+        };
+        entries.push((*key, Span { pack: file, off, len }));
+    }
+    // An entry's `off` so far counts to the end of its rows; make it the distance to the run start.
+    let end = postings.len() as u64;
+    entries.iter_mut().filter(|e| e.1.len > 1).for_each(|e| e.1.off = end - e.1.off + 4 * e.1.len);
+    let start = postings.len();
+    postings.extend(formats::encode(&entries)?);
+    Ok((postings, start))
 }
 
-/// Which of `values` equal `want` (one value): the re-check of rows a prefix matched.
-pub fn matches(values: &dyn Array, want: &dyn Array) -> Result<BooleanArray> {
-    let (keys, want) = (fg_logic::keys::value_keys(values)?, fg_logic::keys::value_keys(want)?);
-    Ok(keys.iter().map(|k| Some(Some(k) == want.first())).collect())
+/// The rows of the fragment whose run is `run` whose value has one of `keys`: one probe, then the
+/// postings of the values on several rows, in parallel.
+pub async fn find(store: &Store, run: &Run, keys: &[Key]) -> Result<Vec<u32>> {
+    let spans = keymap::lookup::<Span>(store, std::slice::from_ref(run), keys).await?;
+    let (one, many): (Vec<Span>, Vec<Span>) = spans.into_iter().flatten().partition(|s| s.len == 1);
+    let read = many.iter().map(|s| {
+        let at = run.tail.start - s.off;
+        async move { store.get(&run.path, at..at + 4 * s.len).await }
+    });
+    let mut rows: Vec<u32> = one.iter().map(|s| s.off as u32).collect();
+    for bytes in try_join_all(read).await? {
+        rows.extend(bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)));
+    }
+    rows.sort();
+    rows.dedup();
+    Ok(rows)
+}
+
+/// The rows a lookup found per fragment; `None` when the fragment has no run for the column, so
+/// every row of it may match.
+pub(crate) type Hits = BTreeMap<FileId, Option<Vec<u32>>>;
+
+/// The `index:` run of `column` in the tail of `f`, if it was written with one.
+fn index_run(f: &File, column: &str) -> Option<Range<u64>> {
+    let extra: Vec<TailRun> = serde_json::from_str(&f.extra).ok()?;
+    let mine = |r: &TailRun| matches!(&r.map, MapKind::Index { column: c, .. } if c == column);
+    extra.into_iter().find(mine).map(|r| r.range)
+}
+
+/// Whether a lookup on `column` skips rows: it is `_id`, or some file of `files` indexes it.
+pub(crate) fn indexed(files: &[File], column: &str) -> bool {
+    column == "_id" || files.iter().any(|f| index_run(f, column).is_some())
+}
+
+/// The live rows of `ds` (table `t`, files `files`) whose `column` is one of `values`: one parallel
+/// probe of the fragments' runs (`_id` runs newest first), then their deletion vectors in parallel.
+pub(crate) async fn hits(
+    store: &Store,
+    t: TableId,
+    ds: &Dataset,
+    files: &[File],
+    column: &str,
+    values: &dyn Array,
+) -> Result<Hits> {
+    let live = |f: &&File| f.id == f.fragment && ds.fragments().iter().any(|g| g.id == f.id.0);
+    let fragments: Vec<&File> = files.iter().filter(live).collect();
+    let path = |f: &File| file_path(store, t, &format!("f{}", f.id.0));
+    let found: Vec<(FileId, Option<Vec<u32>>)> = if column == "_id" {
+        let runs: Vec<Run> =
+            fragments.iter().rev().map(|f| Run { path: path(f), tail: f.tail_start..f.tail_end }).collect();
+        let mut found: BTreeMap<FileId, Vec<u32>> = BTreeMap::new();
+        for row in keymap::lookup::<Row>(store, &runs, &id_keys(values)?).await?.into_iter().flatten() {
+            found.entry(row.file).or_default().push(row.row);
+        }
+        found.into_iter().map(|(f, rows)| (f, Some(rows))).collect()
+    } else {
+        let keys: Vec<Key> = index_keys(values)?.into_iter().flatten().collect();
+        let probe = fragments.iter().map(|f| {
+            let (run, keys) = (index_run(f, column).map(|tail| Run { path: path(f), tail }), &keys);
+            async move {
+                let rows = match run {
+                    Some(run) => Some(find(store, &run, keys).await?),
+                    None => None,
+                };
+                Ok::<_, Error>((f.id, rows))
+            }
+        });
+        try_join_all(probe).await?
+    };
+    let live = found.into_iter().map(|(id, rows)| async move {
+        let Some(mut rows) = rows else { return Ok::<_, Error>((id, None)) };
+        let f = ds.fragments().iter().find(|f| f.id == id.0).expect("probed runs are live");
+        let deleted = deletions(store, t, f).await?;
+        rows.retain(|o| !deleted.as_ref().is_some_and(|d| d.contains(*o)));
+        rows.sort();
+        rows.dedup();
+        Ok((id, Some(rows)))
+    });
+    let found = try_join_all(live).await?.into_iter();
+    Ok(found.filter(|(_, rows)| rows.as_ref().is_none_or(|r| !r.is_empty())).collect())
+}
+
+/// The rows both lookups found (a conjunction of filters).
+pub(crate) fn both(a: Hits, b: &Hits) -> Hits {
+    let pick = |(f, x): (FileId, Option<Vec<u32>>)| {
+        let rows = match (x, b.get(&f)?) {
+            (x, None) => x,
+            (None, y) => y.clone(),
+            (Some(x), Some(y)) => Some(x.into_iter().filter(|o| y.binary_search(o).is_ok()).collect()),
+        };
+        rows.as_ref().is_none_or(|r: &Vec<u32>| !r.is_empty()).then_some((f, rows))
+    };
+    a.into_iter().filter_map(pick).collect()
 }
 
 #[cfg(test)]

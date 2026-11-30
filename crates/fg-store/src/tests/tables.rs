@@ -70,8 +70,11 @@ async fn version_diff_deletes_carry_address_and_position() -> Result<()> {
     let taken = take(&e.1, e.3, to + 1, &[RowAddr::new(FileId(17), 0), at(1)], &["_id"]).await?;
     assert_eq!(taken.column(0).as_string::<i32>().iter().flatten().collect::<Vec<_>>(), ["d", "b"]);
     let after: Vec<RecordBatch> =
-        scan_after(&e.1, e.3, to + 1, Some(&p_(&[1, 1])), &["_id"]).await?.try_collect().await?;
-    assert_eq!(after.iter().map(|b| b.num_rows()).sum::<usize>(), 1, "only d is after [1, 1]");
+        scan_after(&e.1, e.3, to + 1, Some(&p_(&[1, 1])), &["_rowaddr", "_pos"]).await?.try_collect().await?;
+    let addr = after
+        .iter()
+        .flat_map(|b| b.column(0).as_primitive::<arrow_array::types::UInt64Type>().values().to_vec());
+    assert_eq!(addr.collect::<Vec<_>>(), [u64::from(RowAddr::new(FileId(17), 0))], "only d is after [1, 1]");
     Ok(())
 }
 
@@ -80,17 +83,24 @@ async fn a_failed_round_can_be_retried() -> Result<()> {
     let e = Env::new().await;
     e.put(16, &["a"], &[&[1]]).await?;
     let u = e.2.create_table("u").await?;
-    let change = |table, f| Change { table, files: vec![f], deletes: vec![], job: None };
+    let change = |table, f, job| Change { table, files: vec![f], deletes: vec![], job };
     let round = [
-        change(e.3, e.write(e.3, 17, &["b"], &[&[2]]).await?),
-        change(u, e.write(u, 18, &["c"], &[&[1]]).await?),
+        change(e.3, e.write(e.3, 17, &["b"], &[&[2]]).await?, Some(fg_model::ids::JobId(3))),
+        change(u, e.write(u, 18, &["c"], &[&[1]]).await?, None),
     ];
     // t's manifest lands; u's first does not.
     let second = format!("{}/_versions/{}.manifest", e.1.table_path(u), u64::MAX - 1);
     e.0.faults.inject(fg_testkit::Op::Put, &second, fg_testkit::Action::Deny);
     assert!(commit(&e.1, &e.2, &round).await.is_err());
     e.0.faults.clear(&second);
-    commit(&e.1, &e.2, &round).await?;
+    let record = crate::catalog::RoundRecord { round: 7, ..Default::default() };
+    crate::commit::commit_with(&e.1, &e.2, &round, record).await?;
+    let tags =
+        |m: &lance::table::format::Manifest, k: &str| m.table_metadata.get(k).cloned().unwrap_or_default();
+    let (mt, mu) = (e.1.manifest(e.3, 2).await?, e.1.manifest(u, 1).await?);
+    let keys = ["fg.round", "fg.job", "fg.tables"];
+    assert_eq!(keys.map(|k| tags(&mt, k)), ["7", "job-3", "2"].map(String::from), "reconcile reads these");
+    assert_eq!(keys.map(|k| tags(&mu, k)), ["7", "", "2"].map(String::from), "an edit names no job");
     let q = "SELECT _id FROM t UNION ALL SELECT _id FROM u ORDER BY _id";
     let ids = crate::sql::query(&e.1, &e.2, q).await?;
     assert_eq!(ids[0].column(0).as_string::<i32>().iter().flatten().collect::<Vec<_>>(), ["a", "b", "c"]);

@@ -48,7 +48,7 @@ Every stream is bidirectional: the opener's messages are marked →, the peer's 
 | `feed/<producer gen>/<table>/<consumer gen>` | consumer after a relet, producer's node | → `Feed`; ← `Rows`, `Void`, `Mark` (replay from `after`) | M2 |
 | `call/<node-local n>` | node, worker | → `Init`* (instances the process lacks, body: init row), then `Call` or `ActorCall`*, `Input`*, `Device`*; ← `Batch`/`Yield`/`Checkpoint`/`Return`/`Pass`/`Stats`/`Device`* then `Mark::End`, or `Error` | M1 |
 | `blob/<n>` | client/worker, node | → `BlobGet`/`BlobPut` (+ `Batch`*); ← `BlobInfo`, `Batch`*, `Mark::End` | M2 |
-| `actor/<name>/<seq>` | client, node (relay: coordinator) | → `ActorCall` (body); ← `Batch` or `Error` | M4 |
+| `actor/<name>/<seq>/<ticket>` | client, node (relay: coordinator) | → `ActorCall` (body); ← `Batch` or `Error`. `ticket` is `ActorRoute.ticket`; the node refuses a stream whose ticket is not its actor lease's `Region.session` | M4 |
 
 **K2: one stream per worker call** `[chg]`. Today `procs::Caller` pipelines several calls on one `call/<op name>` stream, and a reply has no `Mark::End`. `worker.py` already serves one call per stream. Per-call streams give per-call `TMPDIR` lifetime ("removed when its stream closes", core-model §5), chunked yields and actor calls one shape. Pipelining becomes several open call streams per slot, at most the op's `concurrency` × 4. `fg-embed/tests/foreign_worker.rs` and `commit.rs` workers change with this.
 
@@ -105,7 +105,7 @@ pub enum Rpc {
     GetValue { name: String, fields: Vec<String> },                    // [add] M3
     GetBlob { hash: String },                                          // [add] M2 → Reply::Blob, then blob/ stream
     Logs { job: JobId, op: Option<String>, follow: bool },             // [add] M3 rows: time, stream, line
-    ActorOpen { name: String, ir: Vec<u8>, idle_s: Option<u64> },      // [add] M4 → Reply::Actor
+    ActorOpen { name: String, ir: Vec<u8>, idle_s: Option<u64>, bundle: Option<String> }, // [add] M4 → Reply::Actor; bundle: blob hash, as JobMeta.bundle
     ActorStop { name: String },                                        // [add] M4
     TokenCreate { kind: TokenKind, org: Option<String>, hosts: Vec<String>, policy: Option<String> }, // [add] M2
     TokenRevoke { id: String }, SecretSet { name: String }, SecretRm { name: String },  // [add] M2 (value: body)
@@ -174,7 +174,7 @@ pub struct Region { fragments: Option<Vec<FileId>>, bucket: Option<(u32, u32)>, 
 pub struct LeaseOptions { follow: bool, limit: Option<u64>, keep: Vec<(Key, Vec<Key>)>, refresh: Vec<Key>,
                           slice: Vec<(Key, Vec<String>)>, sample: Option<String> }
 pub struct LiveInput { table: TableId, ordered: bool, producers: Vec<(GenId, String /* node addr */)> }
-pub struct Env { bundle: Option<String>, lock: Option<Key>, workers: Vec<WorkerDef>, seed_ranks: bool }
+pub struct Env { bundle: Option<String>, bundle_at: Option<[u8; 16]> /* blob_at span, C reads it once per job */, lock: Option<Key>, workers: Vec<WorkerDef>, seed_ranks: bool }
 pub enum SystemOp { Compact { fragments: Vec<FileId> }, MergeRuns { map: String, runs: Vec<FileId> },
                     BuildIndex { column: String }, Sweep { before: u64 } }       // [add] M5
 pub struct Ended { generation: GenId, last: Vec<(TableId, u64)>, outcome: Outcome } // [chg] table/last → per table
@@ -211,7 +211,7 @@ pub struct Landed { seq: u64, files: Vec<FileId> }                              
         id_runs: Vec<RunRef>,           // `_id` runs of `table` at V, for the node's probe
         keeps: Vec<(Key, Vec<Key>)>,
         chains: Vec<ChainStart> }       // [add] M3 restart point of each stored chain; absent = fresh under a `Lease.blocks` block
-    pub struct ChainStart { call_key: Key, block: i64, from: u64 /* decide's From(j) */, links: Vec<LinkRecord> /* stored links k >= from-1 */ }
+    pub struct ChainStart { call_key: Key, block: i64, from: u64 /* decide's From(j) */, links: Vec<LinkRecord> /* stored links k >= from-1 */, state_at: Option<[u8; 16]> /* span of links[0].state */ }
     pub struct RunRef { table: TableId, file: FileId, tail: Range<u64> }
     ```
 - **K7: liveness.** Beat every `beat_ms`: 5 s, or 200 ms in test mode. With no Beat for `lease_ttl_ms` (3 beats), the node's gens are fenced. TCP keepalive (architecture §4) is only a hint; a `SIGSTOP`ped node still answers probes.
@@ -670,7 +670,7 @@ C0 also creates every listed new file as a stub, and declares it in its crate's 
 
 - Each figure is the sum of the file headers in docs/tests.md (15,071 in all), mapped by the rule above plus: store tests by product file; `test_auth`, `test_stores`, `test_gc` → S-cat; `test_blobs` → S-data; `test_cluster`, `test_failures`, `test_edits_during_runs`, `test_recovery`, `test_admin`, `fg-embed/tests/{fencing,maintenance}` → C; `test_expand`, `test_batch`, `test_cache_options`, `test_writers` → N-cell; streams, loops, `by`, ranks, actors → N-chain; views, follow, joins → N-view; `test_workers`, `test_gpu`, `test_control` and node host units → N-host; fg-link, fg-py, fg, `fg-embed/tests/{commit,foreign_worker,requests*}`, `test_cli`, `test_use_cases`, `test_requests` and `benches/speed/*` → A; `python/tests/*`, `test_graphs` → P.
 - C0 took 63 lines of the reserve at landing: fg-testkit +30 (request counts, requests.md parser), `keys.rs` +29 (derived-key goldens), `wire.rs` +2, `config.rs` +1, `refuse.rs` +1.
-- Reserve grants after landing (C0 steward): `refuse.rs` +14 (golden list of the MVP 2–5 `PlanError`s), `ir.rs` +11 (groups, expansion deps), `python/tests/conftest.py` +9 (`native` fixture), S-data +13 (gc, objstore, compact over its own cuts), S-cat +7 (serve, system, snapshot over its own cuts), `test_worker_streams.py` +12 (P R10, by the lead), `test_bundle.py` +16 (P R12, after 44 from P's own files).
+- Reserve grants after landing (C0 steward): `refuse.rs` +14 (golden list of the MVP 2–5 `PlanError`s), `ir.rs` +11 (groups, expansion deps), `python/tests/conftest.py` +9 (`native` fixture), S-data +13 (gc, objstore, compact over its own cuts), S-cat +7 (serve, system, snapshot over its own cuts), `test_worker_streams.py` +12 (P R10, by the lead), `test_bundle.py` +16 (P R12, after 44 from P's own files), N-host +26 (fg-node `tests/serve.rs`), S-data +10 (`tables.rs`).
 - The reserve is the only slack. C0 grants it through the change protocol (§7.3), and a package that overruns takes it from its own files first.
 - C0 adds every new third-party dependency now, so `Cargo.lock` changes once: `rustls`, `tokio-rustls`, `rcgen`, `socket2`, `sha2`, `chacha20poly1305`, `zstd`, `base64`, `clap`, `pyo3`, the `object_store` `aws` feature, and optional `fuser`.
 

@@ -5,10 +5,9 @@
 //! still hits and the round's catalog swap is the whole remap.
 
 use crate::cellrun_io;
-use crate::commit::file_row;
 use crate::objstore::Store;
 use crate::overlay::OverlayTable;
-use crate::tables::write_fragment;
+use crate::tables::{FileRef, write_fragment};
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
@@ -29,13 +28,13 @@ pub const FOLD: usize = 8;
 
 /// The fragments a compaction wrote and the ones it replaces.
 pub struct Compacted {
-    pub written: Vec<File>,
+    pub written: Vec<FileRef>,
     pub replaced: Vec<FileId>,
 }
 
 /// Rewrites fragments `frags` of `t` at Lance version `v` (their fragment rows and cell runs) into
-/// new files with ids from `ids`, fragments first. The `written` rows carry version 0: the round
-/// that swaps them in sets it.
+/// new files with ids from `ids`, fragments first. The round that commits `written` retires
+/// `replaced` (`RoundRecord.retired`), which makes its manifest a Lance rewrite.
 pub async fn compact(
     store: &Store,
     t: TableId,
@@ -92,7 +91,7 @@ pub async fn compact(
     let written = chunks.iter().map(|(f, r)| write_fragment(store, t, *f, &data.slice(r.start, r.len())));
     let folded = cells.iter().map(|(id, run)| cellrun_io::write(store, t, *id, run));
     let (written, folded) = futures::try_join!(try_join_all(written), try_join_all(folded))?;
-    let written = written.iter().chain(&folded).map(|f| file_row(t, f, 0)).collect::<Result<_>>()?;
+    let written = written.into_iter().chain(folded).collect();
     Ok(Compacted { written, replaced: frags.iter().map(|f| f.id).collect() })
 }
 

@@ -1,8 +1,9 @@
 use super::*;
 use crate::catalog::Catalog;
-use crate::commit::commit;
-use crate::tables::{Change, file_path};
-use arrow_array::{Array, ArrayRef, Int64Array, StringArray};
+use crate::catalog::RoundRecord;
+use crate::commit::{commit, commit_with};
+use crate::tables::Change;
+use arrow_array::{ArrayRef, Int64Array, StringArray};
 use fg_model::ids::Pos;
 use fg_testkit::TempStore;
 use std::sync::Arc;
@@ -33,16 +34,19 @@ async fn compaction_folds_live_rows_and_newest_cells() -> Result<()> {
     let files = catalog.files(t, head.version).await?;
     let done = compact(&store, t, head.lance, &files, 100..110).await?;
     assert_eq!(done.replaced, [FileId(16), FileId(17), FileId(18)]);
-    let ids: Vec<(u64, u64)> = done.written.iter().map(|f| (f.id.0, f.fragment.0)).collect();
+    let ids: Vec<(u64, u64)> = done.written.iter().map(|f| (f.id.0, f.fragment().0)).collect();
     assert_eq!(ids, [(100, 100), (101, 100)], "one fragment, one folded run on it");
-    let (all, f100) = (lance_io::ReadBatchParams::RangeFull, file_path(&store, t, "f100"));
-    let fragment = crate::tables::read_file(&store, &f100, 0, all).await?;
-    let text: Vec<_> = fragment.column(0).as_string::<i32>().iter().flatten().collect();
-    assert_eq!(text, ["a", "c"], "the deleted row is gone");
-    let folded = cellrun_io::read(&store, &done.written[1]).await?;
-    assert_eq!((folded.offsets, folded.keys), (vec![0, 1], vec![Key([4; 16]), Key([3; 16])]));
-    let values = folded.values.as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec();
-    assert_eq!(values, [11, 30], "the newest cell of each row");
-    assert!(!worth(&files) && worth(&vec![done.written[1].clone(); FOLD + 1]));
+    let probed = crate::keymap::probe(&store, &[&done.written[1]], &[Key([4; 16]), Key([3; 16])]).await?;
+    assert!(probed.iter().all(|l| l.is_some()), "cache entries move with their cells");
+    let record =
+        RoundRecord { retired: done.replaced.iter().map(|f| (t, *f)).collect(), ..Default::default() };
+    commit_with(&store, &catalog, &change(done.written, vec![]), record).await?;
+    let head = catalog.head_row(t).await?.unwrap();
+    let live: Vec<u64> = catalog.files(t, head.version).await?.iter().map(|f| f.id.0).collect();
+    assert_eq!(live, [100, 101], "the swap retires the replaced files");
+    let rows = crate::sql::query(&store, &catalog, "SELECT concat(_id, ':', y) FROM t ORDER BY _pos").await?;
+    let rows: Vec<_> = rows[0].column(0).as_string::<i32>().iter().flatten().collect();
+    assert_eq!(rows, ["a:11", "c:30"], "live rows, the newest cell of each");
+    assert!(!worth(&files) && worth(&vec![files[1].clone(); FOLD + 1]));
     Ok(())
 }

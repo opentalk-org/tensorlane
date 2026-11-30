@@ -41,7 +41,7 @@ async fn rewrite_versions_and_params() {
         ),
     ];
     for (q, want) in cases {
-        let df = plan(&store, &catalog, q, none).await.unwrap();
+        let df = plan(&store, &catalog, &Default::default(), q, none).await.unwrap();
         let fields: Vec<&str> = df.schema().fields().iter().map(|f| f.name().as_str()).collect();
         assert_eq!(fields.join(","), want, "{q}");
     }

@@ -90,3 +90,12 @@ async fn sink_streams_parts_past_the_window() {
     let len = tokio::time::timeout(deadline, write).await.expect("no deadlock");
     assert_eq!(len, WINDOW_FLOOR + 4 * PART as u64);
 }
+
+#[tokio::test]
+async fn connect_by_url_over_tls() {
+    let s = TempStore::default();
+    Store::connect(&s.url, &[]).unwrap().put(&"x".into(), Bytes::from_static(b"1")).await.unwrap();
+    assert_eq!(store(&s).head(&"x".into()).await.unwrap(), Some(1));
+    let r2 = [("aws_endpoint", "https://127.0.0.1:9"), ("aws_region", "auto")];
+    Store::connect("s3://bucket/root", &r2).expect("an HTTPS client needs a crypto provider");
+}
