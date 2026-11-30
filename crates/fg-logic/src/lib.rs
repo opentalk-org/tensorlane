@@ -1,11 +1,7 @@
-//! Pure shared rules: graph IR, op and cell keys, decisions, links, merge and position rules, probe search, commit validation.
+//! Pure shared rules: graph IR, op and cell keys, refusals, position and merge rules, commit
+//! closure and validation, probe search, decisions.
 
-pub mod decide;
-pub mod depgraph;
-pub mod idjoin;
+pub mod commit;
 pub mod ir;
-pub mod merge;
-pub mod opkey;
-pub mod positions;
-pub mod probe;
+pub mod order;
 pub mod refuse;

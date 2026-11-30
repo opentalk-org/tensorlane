@@ -1,0 +1,28 @@
+[package]
+name = "fg-deps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Every third-party crate of `[workspace.dependencies]` but pyo3, whose Python symbols only the
+# extension resolves. Checked by tools/budget.py.
+[dependencies]
+arrow-array.workspace = true
+arrow-buffer.workspace = true
+arrow-ipc.workspace = true
+arrow-row.workspace = true
+arrow-schema.workspace = true
+async-trait.workspace = true
+blake3.workspace = true
+futures.workspace = true
+lance.workspace = true
+object_store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

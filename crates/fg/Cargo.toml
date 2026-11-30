@@ -3,6 +3,7 @@ name = "fg"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+build = "../fg-deps-dylib/rpath.rs"
 
 [[bin]]
 name = "fg"

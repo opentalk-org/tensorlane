@@ -5,7 +5,7 @@ use arrow_array::{cast::AsArray, types::Int64Type};
 use fg_embed::{Config, Embed};
 use fg_link::{Fault, Link};
 use fg_logic::ir::{GraphSpec, OpSpec};
-use fg_model::{key::Key, record::JobState, wire::Msg};
+use fg_model::{ids::Key, record::JobState, wire::Msg};
 use fg_node::Launcher;
 use fg_store::{catalog::Catalog, objstore::Store};
 use fg_testkit::{Op, Request, TempStore, eventually};

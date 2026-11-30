@@ -2,8 +2,8 @@
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_array::{cast::AsArray, types::Int64Type};
 use fg_embed::{Config, Embed};
-use fg_logic::{ir::GraphSpec, ir::OpSpec, opkey};
-use fg_model::{key::Key, record::JobState, wire::Msg};
+use fg_logic::ir::{self as opkey, GraphSpec, OpSpec};
+use fg_model::{ids::Key, record::JobState, wire::Msg};
 use fg_store::{catalog::Catalog, objstore::Store};
 use fg_testkit::TempStore;
 use std::sync::Arc;

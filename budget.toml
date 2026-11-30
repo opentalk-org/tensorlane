@@ -12,5 +12,5 @@ fg-link = 2130
 fg-store = 10280
 fg-coordinator = 7500
 fg-node = 14575
-apps = 1780      # fg, fg-py, fg-embed
+apps = 1780      # fg, fg-py, fg-embed, fg-deps, fg-deps-dylib
 python = 4515    # python/fieldgraph client and worker

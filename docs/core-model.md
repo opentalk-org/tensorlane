@@ -63,7 +63,7 @@ Hard rules: only ops crash (the coordinator is written not to crash; nodes vanis
 | Worker | One plain OS process per slot, serving one op; one call stream per op shape | Talk to the store or the coordinator; run two ops chained |
 
 - Transport is one **Link**: credit-controlled, exactly-once, in-order streams over an in-memory carrier, unix with a memfd arena (zero-copy `Ref`), or TCP+TLS striped over up to 64 sockets. Every interaction is a stream: RPC, edge rows, publish, upload, blob range, SQL rows, worker call, feed, actor call.
-- **One schema definition.** A `record!` macro declares each catalog table once and generates DDL for both backends, the row codec, the system-table columns and the wire type. The `Rpc` enum generates dispatch, the PyO3 call table, Python method stubs and CLI subcommands (help from doc attributes; a golden test pins `--help` and error wording).
+- **One schema definition.** Each catalog table is one `CREATE TABLE` in each backend's schema file and one `sqlx::FromRow` struct in `fg-model`; a test keeps the two schema files alike. The `Rpc` enum generates dispatch, the PyO3 call table, Python method stubs and CLI subcommands (help from doc attributes; a golden test pins `--help` and error wording).
 
 ### 1.1 Crates
 
@@ -96,7 +96,7 @@ Every crate may use any crate below it. `fg-py` also links `fg-model`, `fg-logic
 
 | Crate | Owns (each defined nowhere else) |
 | --- | --- |
-| `fg-model` | Ids, `_pos` and position ranges, the op/cell key layout (width, domain tags, encoding), cell-run, manifest-property and key-map page formats, call and link records, Arrow schemas of system columns, FGP frames and Link messages (including the language-neutral worker messages and `DeviceRef`), `Rpc` and replies, `record!`, errors, config, the pure backoff schedule; encode/decode only |
+| `fg-model` | Ids, `_pos` and position ranges, the op/cell key layout (width, domain tags, encoding), cell-run, manifest-property and key-map page formats, call and link records, Arrow schemas of system columns, FGP frames and Link messages (including the language-neutral worker messages and `DeviceRef`), `Rpc` and replies, catalog rows and schema files, errors, config, the pure backoff schedule; encode/decode only |
 | `fg-logic` | Graph IR, selection, computing `op_key` (over the walked code and lockfile) and `cell_key`, refusals, the Decision pass (first missing link), link digests and call seeds; position and merge rules (k-way merge, marks, reorder, overlay newest-per-offset); cache-probe search over run pages; commit closure, fence cascade and `_id` merge-join validation; diagram |
 | `fg-link` | Carriers (in-memory, unix+memfd, TCP+TLS), streams and credit, dial, relay; `Ref` and `DeviceRef` release accounting |
 | `fg-store` | Disk cache, upload window, object store, store lease; Lance tables, cell runs, overlay provider, compaction, coverage; key-map, blob and GC I/O; catalog, auth, sealed secrets, reconcile; DataFusion, system provider, serve layer (returns Arrow and byte streams; the roles attach them to Link streams, so `fg-store` never depends on `fg-link`) |
@@ -129,7 +129,7 @@ Every crate may use any crate below it. `fg-py` also links `fg-model`, `fg-logic
 **Versions.** Every table is one Lance dataset under a stable table id, so a rename changes only the catalog; tests that open `tables/<name>.lance` change with architecture §5. The coordinator is the only committer, so Lance never resolves conflicts. The catalog row `heads(table → version)` is the visibility point. Leases, SQL plans and notices read heads from the coordinator's head cache, which also holds footers and fragment statistics.
 
 **Cells.**
-- A computed column is stored as **cell runs**: one format with sorted offsets (stored as ranges, so a dense run costs nothing extra), values, and a computed/failed bitmap, tagged `(column, op_key)`. A full column file is a dense run.
+- A computed column is stored as **cell runs**: one Arrow batch of cell keys, values and a failed flag, tagged `(column, op_key)`, with its sorted offsets stored as ranges in the schema metadata, so a dense run costs nothing extra. A full column file is a dense run.
 - A cell writer flushes one run per fragment per round, or at 32 MiB. Partial runs come from failed-row retries, sliced refresh, OOM halves and split leases, and are the normal case on streamed 1→1 output.
 - **`keep` for every shape.** `keeps(op_key)` names the key that last wrote the same output (column, or table for row-producing ops), so renamed or split functions can keep it. The key set `{op_key} ∪ keeps(op_key)` is accepted by cell probes, 1→N parent calls, link probes (a stream, `by=` bucket, rank or loop chain hits under the old key and continues with new code from the kept state) and actor checkpoint lookup. One alias row; O(1).
 - One provider overlays the newest run **per offset** for both SQL and `p.get`. It accepts the key set `{op_key} ∪ keeps(op_key)` and applies the recipe mask, so both see the same freshness. Compaction folds runs once a fragment has more than 8.

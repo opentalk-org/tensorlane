@@ -1,4 +1,5 @@
-"""Fail when a file, crate, product total or test file exceeds its budget.
+"""Fail when a file, crate, product total or test file exceeds its budget, or when fg-deps misses a
+third-party crate of the workspace. Warn on product files under the minimum size.
 
 Budgets: budget.toml (product) and docs/tests.md (one `path` — **N lines** entry per test file).
 """
@@ -9,7 +10,9 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-APPS = {"fg", "fg-py", "fg-embed"}
+APPS = {"fg", "fg-py", "fg-embed", "fg-deps", "fg-deps-dylib"}
+FILE_MIN = 150
+ENTRY_FILES = {"lib.rs", "main.rs", "build.rs", "__init__.py"}
 
 
 def lines(p: Path) -> int:
@@ -49,8 +52,28 @@ def test_budgets() -> dict[str, int]:
     return out
 
 
+def build_scripts() -> set[Path]:
+    out = set()
+    for manifest in ROOT.glob("crates/*/Cargo.toml"):
+        script = tomllib.loads(manifest.read_text())["package"].get("build")
+        if isinstance(script, str):
+            out.add((manifest.parent / script).resolve())
+    return out
+
+
+def missing_deps() -> list[str]:
+    """Third-party workspace dependencies (no `path`) that crates/fg-deps does not list; pyo3 is
+    left out on purpose."""
+    workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["dependencies"]
+    third_party = {n for n, d in workspace.items() if not (isinstance(d, dict) and "path" in d)}
+    listed = tomllib.loads((ROOT / "crates/fg-deps/Cargo.toml").read_text())["dependencies"]
+    return sorted(third_party - {"pyo3"} - set(listed))
+
+
 def main() -> int:
     cfg = tomllib.loads((ROOT / "budget.toml").read_text())
+    scripts = build_scripts()
+    warnings: list[str] = []
     files = [
         p
         for p in [*ROOT.glob("crates/**/*.rs"), *ROOT.glob("python/**/*.py"), *ROOT.glob("tests/**/*.py"), *ROOT.glob("benches/**/*.py")]
@@ -76,6 +99,8 @@ def main() -> int:
             if g not in cfg["product"]:
                 errors.append(f"{rel}: no budget for {g}")
             used[g] = used.get(g, 0) + n
+            if n < FILE_MIN and p.name not in ENTRY_FILES and p.resolve() not in scripts:
+                warnings.append(f"{rel}: {n} lines < {FILE_MIN}; merge it with a file of its topic")
     for k, n in test_used.items():
         if n > planned[k]:
             errors.append(f"{k}: {n} lines > {planned[k]} planned in docs/tests.md")
@@ -87,10 +112,13 @@ def main() -> int:
         errors.append(f"product total {total} > hard cap {cfg['cap']}")
     if tests_total > cfg["test_cap"]:
         errors.append(f"test total {tests_total} > cap {cfg['test_cap']}")
+    errors += [f"crates/fg-deps/Cargo.toml: does not list {d}" for d in missing_deps()]
     for g in cfg["product"]:
         print(f"{g:16} {used.get(g, 0):6} / {cfg['product'][g]}")
     print(f"{'product':16} {total:6} / {cfg['target']} target, {cfg['cap']} cap")
     print(f"{'tests':16} {tests_total:6} / {cfg['test_cap']}")
+    for w in warnings:
+        print("WARN", w)
     for e in errors:
         print("FAIL", e, file=sys.stderr)
     return 1 if errors else 0

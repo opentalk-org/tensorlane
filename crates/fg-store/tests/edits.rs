@@ -3,7 +3,7 @@
 
 use arrow_array::{ArrayRef, Int64Array, ListArray, RecordBatch, StringArray};
 use arrow_array::{cast::AsArray, types::Int64Type};
-use fg_model::{cellrun::CellRun, ids::FileId, ids::RowAddr, ids::TableId, key::Key};
+use fg_model::{formats::CellRun, ids::FileId, ids::Key, ids::RowAddr, ids::TableId};
 use fg_store::tables::{self, Carry, Change, FileKind, Reinsert};
 use fg_store::{catalog::Catalog, cellrun_io, objstore::Store, sql};
 use fg_testkit::TempStore;

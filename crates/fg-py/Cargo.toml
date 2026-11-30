@@ -3,6 +3,7 @@ name = "fg-py"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+build = "../fg-deps-dylib/rpath.rs"
 
 [lib]
 name = "_native"

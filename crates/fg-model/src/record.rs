@@ -1,0 +1,134 @@
+//! Catalog rows, read with `sqlx` (`FromRow`). The schema is two plain SQL files, `sql/sqlite.sql`
+//! and `sql/postgres.sql`, with the same tables and columns. Ids, keys and states are stored in
+//! their text forms (`TableId` as an integer) and times as microseconds since the epoch, so a
+//! generic provider can serve them as SQL. Unsigned columns are `BIGINT` read through `i64`.
+
+use crate::ids::{JobId, Key, TableId};
+use serde::{Deserialize, Serialize};
+use sqlx::{Database, Decode, Encode, Type, encode::IsNull, error::BoxDynError};
+
+pub const SQLITE_SCHEMA: &str = include_str!("sql/sqlite.sql");
+pub const POSTGRES_SCHEMA: &str = include_str!("sql/postgres.sql");
+
+/// Microseconds since the epoch, UTC.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Type)]
+#[sqlx(transparent)]
+pub struct Time(pub i64);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "text", rename_all = "lowercase")]
+pub enum JobState {
+    Queued,
+    Running,
+    Succeeded,
+    /// Some rows failed (`fg.errors`).
+    Partial,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "text", rename_all = "lowercase")]
+pub enum TableKind {
+    Editable,
+    Op,
+    View,
+}
+
+/// A catalog column type stored as `$repr`, converted with `$to` and `$from`.
+macro_rules! stored_as {
+    ($($t:ty: $repr:ty, $to:expr, $from:expr;)+) => {$(
+        impl<DB: Database> Type<DB> for $t
+        where
+            $repr: Type<DB>,
+        {
+            fn type_info() -> DB::TypeInfo {
+                <$repr as Type<DB>>::type_info()
+            }
+            fn compatible(ty: &DB::TypeInfo) -> bool {
+                <$repr as Type<DB>>::compatible(ty)
+            }
+        }
+        impl<'q, DB: Database> Encode<'q, DB> for $t
+        where
+            $repr: Encode<'q, DB>,
+        {
+            fn encode_by_ref(&self, buf: &mut DB::ArgumentBuffer) -> Result<IsNull, BoxDynError> {
+                let to: fn(&$t) -> Result<$repr, BoxDynError> = $to;
+                to(self)?.encode(buf)
+            }
+        }
+        impl<'r, DB: Database> Decode<'r, DB> for $t
+        where
+            $repr: Decode<'r, DB>,
+        {
+            fn decode(v: DB::ValueRef<'r>) -> Result<$t, BoxDynError> {
+                let from: fn($repr) -> Result<$t, BoxDynError> = $from;
+                from(<$repr>::decode(v)?)
+            }
+        }
+    )+};
+}
+
+stored_as! {
+    TableId: i64, |t| Ok(i64::try_from(t.0)?), |i| Ok(TableId(u64::try_from(i)?));
+    JobId: String, |j| Ok(j.to_string()), |s| Ok(s.parse()?);
+    Key: String, |k| Ok(k.to_string()), |s| Ok(s.parse()?);
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
+pub struct Table {
+    pub id: TableId,
+    pub name: String,
+    pub kind: TableKind,
+    pub defined: Time,
+}
+
+/// The visibility point: the committed version of each table.
+#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
+pub struct Head {
+    pub table_id: TableId,
+    #[sqlx(try_from = "i64")]
+    pub version: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
+pub struct Version {
+    pub table_id: TableId,
+    #[sqlx(try_from = "i64")]
+    pub version: u64,
+    pub job: Option<JobId>,
+    pub committed: Time,
+    #[sqlx(try_from = "i64")]
+    pub rows: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
+pub struct Recipe {
+    pub table_id: TableId,
+    pub column_name: String,
+    pub op_key: Key,
+    pub job: Option<JobId>,
+    pub defined: Time,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
+pub struct Job {
+    pub id: JobId,
+    pub name: Option<String>,
+    pub status: JobState,
+    pub submitted: Time,
+    pub started: Option<Time>,
+    pub finished: Option<Time>,
+    pub git_commit: Option<String>,
+    pub git_dirty_hash: Option<String>,
+    pub bundle: Option<Key>,
+    pub client_host: Option<String>,
+    pub pinned: bool,
+}
+
+#[cfg(test)]
+#[path = "tests/record.rs"]
+mod tests;

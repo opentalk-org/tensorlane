@@ -1,16 +1,17 @@
-//! Pure layouts defined once: ids, positions, keys, file formats, records, messages, errors, config. No I/O.
+//! Pure layouts defined once: ids, positions, keys, file formats, catalog rows, messages, errors,
+//! config. No I/O.
 
-pub mod backoff;
-pub mod cellrun;
+#[cfg(debug_assertions)]
+extern crate fg_deps_dylib;
+
+pub mod config;
+pub mod formats;
 pub mod ids;
-pub mod key;
-pub mod keymap_page;
-pub mod pos;
 pub mod record;
 pub mod wire;
 
-pub use backoff::{Config, Mode};
-pub use keymap_page::Loc;
+pub use config::{Config, Mode};
+pub use formats::Loc;
 
 /// What callers branch on: the user's mistake, a missing name, memory, a retryable fault, a
 /// permanent fault, or bytes that do not decode.
@@ -33,38 +34,3 @@ pub enum Error {
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
-
-/// Reads little-endian fields of a `what`; running out or bytes left over is `Corrupt`.
-pub(crate) struct Reader<'a> {
-    b: &'a [u8],
-    what: &'static str,
-}
-
-impl<'a> Reader<'a> {
-    pub(crate) fn new(b: &'a [u8], what: &'static str) -> Reader<'a> {
-        Reader { b, what }
-    }
-    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let (head, rest) = self
-            .b
-            .split_at_checked(n)
-            .ok_or_else(|| self.corrupt("short"))?;
-        self.b = rest;
-        Ok(head)
-    }
-    pub(crate) fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-    pub(crate) fn u64(&mut self) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
-    }
-    pub(crate) fn end(self) -> Result<()> {
-        match self.b.is_empty() {
-            true => Ok(()),
-            false => Err(self.corrupt("trailing bytes")),
-        }
-    }
-    pub(crate) fn corrupt(&self, why: &str) -> Error {
-        Error::Corrupt(format!("{}: {why}", self.what))
-    }
-}

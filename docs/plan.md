@@ -9,7 +9,7 @@ The runtime is written from scratch at the repository root, MVP by MVP, against 
 - **Max 400 lines per file.** Every file has a budget before it is written.
 - **TDD, two levels, tests always before code:**
   - **Integration tests** (`tests/`, Python through the public API, and Rust tests across crates in `crates/*/tests/`): written first for the whole MVP, from `docs/contract/conformance.md`, the contract and the use cases. They define when the MVP is done.
-  - **Unit tests** (`#[cfg(test)] mod tests` beside each module, pytest for pure Python modules): written before each module's code, for its rules and edge cases (positions, keys, decisions, merges, formats, fencing). Pure crates (`fg-model`, `fg-logic`) are covered almost entirely by unit tests.
+  - **Unit tests** (`src/tests/<file>.rs` for each product file, pytest for pure Python modules): written before each module's code, for its rules and edge cases (positions, keys, decisions, merges, formats, fencing). Pure crates (`fg-model`, `fg-logic`) are covered almost entirely by unit tests.
   - Red, then green, then simplify. Every bug fix starts with a failing test at the lowest level that shows it.
   - Tests never wait with `sleep`; they wait for a condition with a deadline.
 - Each MVP is built against the full target design, so later MVPs add code and never rebuild earlier code.

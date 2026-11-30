@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["crates/fg-deps-dylib"]
 
 [workspace.package]
 version = "0.5.0"
@@ -16,9 +17,11 @@ fg-coordinator = { path = "crates/fg-coordinator" }
 fg-node = { path = "crates/fg-node" }
 fg-embed = { path = "crates/fg-embed" }
 fg-testkit = { path = "crates/fg-testkit" }
+fg-deps-dylib = { path = "crates/fg-deps-dylib" }
 arrow-array = "59.2"
 arrow-buffer = "59.2"
 arrow-ipc = "59.2"
+arrow-row = "59.2"
 arrow-schema = "59.2"
 async-trait = "0.1.92"
 blake3 = "1.8.8"
@@ -27,6 +30,7 @@ lance = { version = "15.0.0", default-features = false }
 object_store = "0.14.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sqlx = { version = "0.9", default-features = false, features = ["derive", "postgres", "runtime-tokio", "sqlite-bundled"] }
 tempfile = "3.27"
 thiserror = "2.0.21"
 tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "sync", "time"] }
@@ -36,3 +40,115 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
+mod_module_files = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+# Lance runs as it does in a release build: its debug assertions reject states its release builds
+# handle (a take of a nested column's rows that span mini-block chunks schedules a zero-row read,
+# lance#10219), and tests should see what ships.
+
+[profile.dev.package.lance]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-arrow]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-bitpacking]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-core]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-datafusion]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-datafusion-exec]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-derive]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-encoding]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-file]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-index]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-index-core]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-io]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-jsonb]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-linalg]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-namespace]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-namespace-reqwest-client]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-select]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-table]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-table-runtime]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-tokenizer]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false

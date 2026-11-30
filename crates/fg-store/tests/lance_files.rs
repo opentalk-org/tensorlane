@@ -1,7 +1,7 @@
 //! Risk 1 (core-model §8): Lance keeps our fragment ids and file tails; a round lands whole.
 use arrow_array::{ArrayRef, Int64Array, ListArray, RecordBatch, StringArray};
 use arrow_array::{cast::AsArray, types::Int64Type};
-use fg_model::{cellrun::CellRun, ids::FileId, ids::TableId, key::Key};
+use fg_model::{formats::CellRun, ids::FileId, ids::Key, ids::TableId};
 use fg_store::tables::{self, Change, FileRef};
 use fg_store::{catalog::Catalog, cellrun_io, keymap, objstore::Store, sql};
 use fg_testkit::{Action, Op, TempStore, eventually};

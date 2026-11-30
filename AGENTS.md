@@ -39,7 +39,7 @@ Layout: `crates/fg-*` (see docs/core-model.md §1.1), `crates/fg-testkit` (test 
 - **Never use git worktrees.** Work in the single checkout on `main` or a `claude/` branch.
 - **Never run `cargo` and `uv sync`/maturin concurrently.**
 - **Do not set `CARGO_HOME` or `RUSTC_WRAPPER`.**
-- **TDD with integration and unit tests**, always before the code: integration tests for the whole MVP first (`tests/` through the public API, `crates/*/tests/` across crates), then unit tests (`#[cfg(test)] mod tests` beside the module) before each module. See [docs/plan.md](docs/plan.md).
+- **TDD with integration and unit tests**, always before the code: integration tests for the whole MVP first (`tests/` through the public API, `crates/*/tests/` across crates), then unit tests (`src/tests/<file>.rs` for each product file) before each module. See [docs/plan.md](docs/plan.md).
 - **Hard cap: 50,000 product lines** (tests excluded), max 400 lines per file. An overrun stops work for a simplification; the cap never rises.
 
 ## Coding Rules
@@ -56,3 +56,4 @@ Layout: `crates/fg-*` (see docs/core-model.md §1.1), `crates/fg-testkit` (test 
 10. **Be humble and honest.** Never overstate what works or skip reporting failures.
 11. **Keep docs concise and present-tense.** One fact in one place; delete dead code, dead tests, and stale docs in the same change.
 12. **Reuse a library before writing a format or codec** (Arrow, `arrow-row` in memory only, Lance, `sqlx`, `serde`). Hand-write one only when no library meets the speed or layout need, and say why in the module doc.
+13. **Files are 150–400 lines: merge small modules by topic; one `src/tests/` folder per crate; no `mod.rs`.**
