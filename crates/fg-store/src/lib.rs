@@ -26,6 +26,7 @@ pub mod seal;
 pub mod serve;
 pub mod snapshot;
 pub mod sql;
+mod sqltext;
 pub mod system;
 pub mod tables;
 

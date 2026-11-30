@@ -27,7 +27,7 @@ async fn rewrite_versions_and_params() {
     let catalog = Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
     catalog.create_table("t").await.unwrap();
     let writes = ["CREATE TABLE z AS SELECT 1", "INSERT INTO t VALUES (1, 2)", "DELETE FROM t", "SET x = 1"];
-    for q in writes.into_iter().chain(["EXPLAIN DELETE FROM t"]) {
+    for q in writes.into_iter().chain(["EXPLAIN DELETE FROM t", "SHOW TABLES", "DESCRIBE t"]) {
         let err = query(&store, &catalog, q).await.unwrap_err().to_string();
         assert!(err.contains("SQL is read-only"), "non-queries are rejected: {q}: {err}");
     }
@@ -36,9 +36,6 @@ async fn rewrite_versions_and_params() {
         ("SELECT * FROM t", "_id"),
         ("SELECT _job, * FROM t", "_job,_id"),
         ("EXPLAIN SELECT * FROM t", "plan_type,plan"),
-        ("SHOW TABLES", "table_catalog,table_schema,table_name,table_type"),
-        ("DESCRIBE t", "column_name,data_type,is_nullable"),
-        ("SELECT * FROM information_schema.tables", "table_catalog,table_schema,table_name,table_type"),
         ("SELECT *, _pos FROM t AS a ORDER BY _pos", "_id,_pos"),
         ("SELECT a.* FROM t a JOIN fg.tables USING (_id)", "_id"),
         ("WITH t AS (SELECT _pos FROM t) SELECT * FROM t", "_pos"),

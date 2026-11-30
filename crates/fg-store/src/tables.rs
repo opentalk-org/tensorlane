@@ -182,7 +182,7 @@ pub async fn scan(
     catalog: &Catalog,
     t: TableId,
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
-    let table = OverlayTable::open(store, catalog, t, None).await?;
+    let table = OverlayTable::open(store, catalog, t, None, &[]).await?;
     let df = SessionContext::new().read_table(Arc::new(table)).map_err(df_error)?;
     let df = df.sort_by(vec![col("_pos")]).map_err(df_error)?;
     Ok(df.execute_stream().await.map_err(df_error)?.map_err(df_error).boxed())
@@ -217,7 +217,7 @@ pub async fn by_id(
     if catalog.head(t).await?.is_none() {
         return Ok(None);
     }
-    let table = OverlayTable::open(store, catalog, t, None).await?;
+    let table = OverlayTable::open(store, catalog, t, None, &[]).await?;
     let ids = ids.iter().map(|s| ScalarValue::Utf8(Some(s.to_string()))).collect();
     let found = table.find("_id", ids).await?;
     let table = &table;

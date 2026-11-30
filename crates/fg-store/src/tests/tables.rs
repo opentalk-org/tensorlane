@@ -1,11 +1,12 @@
 use super::*;
 use crate::catalog::Catalog;
 use crate::commit::commit;
-use arrow_array::{Int64Array, StringArray, cast::AsArray};
+use arrow_array::{Int64Array, StringArray, cast::AsArray, types::Int64Type, types::UInt64Type};
 use fg_model::ids::Key;
 use fg_testkit::TempStore;
 use futures::TryStreamExt;
 use lance::deps::datafusion::arrow::compute::concat_batches;
+use lance::table::format::Manifest;
 
 struct Env(TempStore, Store, Catalog, TableId);
 
@@ -18,13 +19,13 @@ impl Env {
         Env(s, store, catalog, t)
     }
 
-    /// Writes fragment `id` of `t` with rows `ids` at `pos`, and `x` counting from 0.
+    /// Writes fragment `id` of `t` with rows `ids` at `pos`, and `x` and `_u` (an op's) counting from 0.
     async fn write(&self, t: TableId, id: u64, ids: &[&str], pos: &[&[i64]]) -> Result<FileRef> {
         let id_column: ArrayRef = Arc::new(StringArray::from(ids.to_vec()));
         let x: ArrayRef = Arc::new(Int64Array::from_iter_values(0..ids.len() as i64));
         let pos: ArrayRef = Arc::new(Pos::to_arrow(&pos.iter().map(|p| p_(p)).collect::<Vec<_>>()));
-        let rows = RecordBatch::try_from_iter([("_id", id_column), ("_pos", pos), ("x", x)])?;
-        write_fragment(&self.1, t, FileId(id), &rows).await
+        let rows = [("_id", id_column), ("_pos", pos), ("x", x.clone()), ("_u", x)];
+        write_fragment(&self.1, t, FileId(id), &RecordBatch::try_from_iter(rows)?).await
     }
 
     async fn put(&self, id: u64, ids: &[&str], pos: &[&[i64]]) -> Result<()> {
@@ -71,10 +72,19 @@ async fn version_diff_deletes_carry_address_and_position() -> Result<()> {
     assert_eq!(taken.column(0).as_string::<i32>().iter().flatten().collect::<Vec<_>>(), ["d", "b"]);
     let after: Vec<RecordBatch> =
         scan_after(&e.1, e.3, to + 1, Some(&p_(&[1, 1])), &["_rowaddr", "_pos"]).await?.try_collect().await?;
-    let addr = after
-        .iter()
-        .flat_map(|b| b.column(0).as_primitive::<arrow_array::types::UInt64Type>().values().to_vec());
+    let addr = after.iter().flat_map(|b| b.column(0).as_primitive::<UInt64Type>().values().to_vec());
     assert_eq!(addr.collect::<Vec<_>>(), [u64::from(RowAddr::new(FileId(17), 0))], "only d is after [1, 1]");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fragment_with_every_row_deleted_leaves_the_live_files() -> Result<()> {
+    let e = Env::new().await;
+    e.put(16, &["a"], &[&[1]]).await?;
+    e.put(17, &["b"], &[&[2]]).await?;
+    e.commit(vec![], vec![RowAddr::new(FileId(16), 0)]).await?;
+    let live = e.2.files(e.3, e.2.head(e.3).await?.unwrap()).await?;
+    assert_eq!(live.iter().map(|f| f.id).collect::<Vec<_>>(), [FileId(17)], "Lance removed fragment 16");
     Ok(())
 }
 
@@ -95,16 +105,17 @@ async fn a_failed_round_can_be_retried() -> Result<()> {
     e.0.faults.clear(&second);
     let record = crate::catalog::RoundRecord { round: 7, ..Default::default() };
     crate::commit::commit_with(&e.1, &e.2, &round, record).await?;
-    let tags =
-        |m: &lance::table::format::Manifest, k: &str| m.table_metadata.get(k).cloned().unwrap_or_default();
+    let tags = |m: &Manifest, k: &str| m.table_metadata.get(k).cloned().unwrap_or_default();
     let (mt, mu) = (e.1.manifest(e.3, 2).await?, e.1.manifest(u, 1).await?);
     let keys = ["fg.round", "fg.job", "fg.tables"];
     assert_eq!(keys.map(|k| tags(&mt, k)), ["7", "job-3", "2"].map(String::from), "reconcile reads these");
     assert_eq!(keys.map(|k| tags(&mu, k)), ["7", "", "2"].map(String::from), "an edit names no job");
-    let q = "SELECT _id, _job FROM t UNION ALL SELECT _id, _job FROM u ORDER BY _id";
+    let q = "SELECT *, _job FROM t UNION ALL SELECT *, _job FROM u ORDER BY _id";
     let ids = crate::sql::query(&e.1, &e.2, q).await?;
     let col = |i| ids[0].column(i).as_string::<i32>().iter().map(|v| v.unwrap_or("-")).collect::<Vec<_>>();
-    assert_eq!([col(0), col(1)], [["a", "b", "c"], ["-", "job-3", "-"]], "_job: the job of each fragment");
+    assert_eq!([col(0), col(2)], [["a", "b", "c"], ["-", "job-3", "-"]], "_job: the job of each fragment");
+    let names: Vec<_> = ids[0].schema().fields().iter().map(|f| f.name().clone()).collect();
+    assert_eq!(names, ["_id", "x", "_job"], "`*`: `_id` and user columns");
     Ok(())
 }
 
@@ -148,9 +159,9 @@ async fn fragment_rows_carry_addresses_and_cells_without_a_catalog() -> Result<(
     let rows: Vec<RecordBatch> = rows.try_collect().await?;
     let rows = concat_batches(&rows[0].schema(), &rows)?;
     let names: Vec<String> = rows.schema().fields().iter().map(|f| f.name().clone()).collect();
-    assert_eq!(names.join(","), "_id,_pos,x,y,_rowaddr");
-    let addr = rows.column(4).as_primitive::<arrow_array::types::UInt64Type>().values().to_vec();
+    assert_eq!(names.join(","), "_id,_pos,x,_u,y,_rowaddr");
+    let addr = rows.column(5).as_primitive::<UInt64Type>().values().to_vec();
     assert_eq!(addr, [0, 2].map(|o| u64::from(RowAddr::new(FileId(16), o))), "the deleted row is gone");
-    assert_eq!(rows.column(3).as_primitive::<arrow_array::types::Int64Type>().values(), &[10, 30]);
+    assert_eq!(rows.column(4).as_primitive::<Int64Type>().values(), &[10, 30]);
     Ok(())
 }
