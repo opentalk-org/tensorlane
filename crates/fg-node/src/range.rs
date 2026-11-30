@@ -34,6 +34,11 @@ struct Run {
     replies: mpsc::Receiver<Result<Option<Msg>>>,
     /// Inputs whose pass the worker opened, with its number.
     passes: BTreeMap<u32, u32>,
+    /// Events sent but not yet consumed by the worker, and rows consumed per input.
+    sent: VecDeque<Event>,
+    taken: BTreeMap<u32, u64>,
+    /// The worker's last `read` report (R6): what it consumed when it returns.
+    read: Vec<u64>,
 }
 
 /// The Range driver of one call.
@@ -80,7 +85,7 @@ impl Range {
             end => end,
         };
         if let Some((held, bytes)) = &mut self.held {
-            *bytes += if let Event::Rows { batch, .. } = &ev { batch.get_array_memory_size() } else { 0 };
+            *bytes += size(&ev);
             held.push_back(ev.clone());
             if *bytes > HOLD {
                 self.held = None;
@@ -109,11 +114,12 @@ impl Range {
         let Some(run) = &self.run else { return Ok(()) };
         let (call, pass, param) =
             (run.call.clone(), run.passes[&input], self.spec.streams[input as usize].param.clone());
+        if let Some(run) = &mut self.run {
+            run.sent.push_back(ev.clone());
+        }
         let (end, body) = match ev {
-            Event::Rows { batch, .. } => (false, (self.chain.read(input, &batch)?, batch).1),
-            Event::End { .. } => {
-                (true, (self.chain.end(input), RecordBatch::new_empty(Arc::new(Schema::empty()))).1)
-            }
+            Event::Rows { batch, .. } => (false, batch),
+            Event::End { .. } => (true, RecordBatch::new_empty(Arc::new(Schema::empty()))),
         };
         match call.send(Msg::Input(Input { param, pass, end, body })).await {
             Ok(()) => self.replies(sink, None).await.map(drop),
@@ -195,7 +201,8 @@ impl Range {
                 }
             }
         });
-        self.run = Some(Run { call, replies, passes: BTreeMap::new() });
+        let (sent, taken, read) = (VecDeque::new(), BTreeMap::new(), vec![]);
+        self.run = Some(Run { call, replies, passes: BTreeMap::new(), sent, taken, read });
         Ok(())
     }
 
@@ -233,6 +240,7 @@ impl Range {
                 }
             }
             Ok(Some(Msg::Yield(y))) => {
+                self.consume(Some(y.read))?;
                 let pass = self.run.as_ref().and_then(|r| r.passes.get(&0).copied()).unwrap_or(0);
                 let cursor = self.spec.streams.first().map(|s| (s.table.as_str(), pass));
                 let batch = self.chain.place(y.body, cursor)?;
@@ -240,12 +248,13 @@ impl Range {
                 self.chain.wrote(loc);
             }
             Ok(Some(Msg::Checkpoint(c))) => {
+                self.consume(Some(c.read))?;
                 let hash = sink.blob(state(&c.body)?).await?;
                 let closed = self.chain.close(Some(hash));
                 (self.ooms, self.attempts) = (0, 0);
                 self.closed(closed, sink).await?;
             }
-            Ok(Some(Msg::Return(r))) => self.returned(Some(r.body), sink).await?,
+            Ok(Some(Msg::Return(r))) => self.returned(Some((r.body, r.read)), sink).await?,
             Ok(None) => self.returned(None, sink).await?,
             Ok(Some(Msg::Error { type_name, message, .. })) if type_name == "MemoryError" => {
                 return self.failed(Error::Oom(message), sink).await;
@@ -261,11 +270,13 @@ impl Range {
         Ok(())
     }
 
-    async fn returned(&mut self, value: Option<RecordBatch>, sink: &mut dyn Sink) -> Result<()> {
+    async fn returned(&mut self, value: Option<(RecordBatch, Vec<u64>)>, sink: &mut dyn Sink) -> Result<()> {
         if self.status != ChainStatus::Open {
             return Ok(());
         }
-        if let (Some(body), Some(name)) = (value, self.spec.value.clone()) {
+        let (body, read) = value.unzip();
+        self.consume(read)?;
+        if let (Some(body), Some(name)) = (body, self.spec.value.clone()) {
             let blob = sink.blob(ipc(&body)?).await?;
             let (op_key, call_key) = (self.spec.op.op_key, self.chain.call_key);
             sink.put(Out::Value(ValueRecord { name, op_key, call_key, blob }));
@@ -302,13 +313,28 @@ impl Range {
         self.keys.push((closed.link.k, closed.link.key));
         sink.put(Out::Link(closed.link));
         self.void(closed.voids, sink);
-        (self.cutoff, self.held) = (closed.cutoff, Some((VecDeque::new(), 0)));
+        // Rows sent but not consumed belong to the next link: held for a replay.
+        let unread = self.run.as_ref().map(|r| r.sent.clone()).unwrap_or_default();
+        let bytes = unread.iter().map(size).sum();
+        (self.cutoff, self.held) = (closed.cutoff, Some((unread.clone(), bytes)));
         if self.cutoff.is_some() {
             self.run = None;
+            for ev in unread {
+                Box::pin(self.next(ev, sink)).await?;
+            }
             while self.cutoff.is_some() && self.spec.streams.is_empty() {
                 Box::pin(self.decide(sink)).await?;
             }
         }
+        Ok(())
+    }
+
+    /// Hashes the sent rows the worker consumed (`chain::Chain::consume`); without a report (the
+    /// call's end) the last one holds.
+    fn consume(&mut self, read: Option<Vec<u64>>) -> Result<()> {
+        let Some(run) = &mut self.run else { return Ok(()) };
+        run.read = read.unwrap_or(std::mem::take(&mut run.read));
+        run.sent = self.chain.consume(std::mem::take(&mut run.sent), &mut run.taken, &run.read)?;
         Ok(())
     }
 
@@ -355,3 +381,7 @@ impl Range {
 #[cfg(test)]
 #[path = "tests/range.rs"]
 mod tests;
+
+fn size(ev: &Event) -> usize {
+    if let Event::Rows { batch, .. } = ev { batch.get_array_memory_size() } else { 0 }
+}

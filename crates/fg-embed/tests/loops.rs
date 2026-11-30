@@ -11,10 +11,10 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 async fn serve(s: Stream, trainer: bool) {
     let batch = |name: &str, a: ArrayRef| RecordBatch::try_from_iter([(name, a)]).unwrap();
     let y = |name: &str, v: i64| {
-        Msg::Yield(Yield { row: 0, body: batch(name, Arc::new(Int64Array::from(vec![v]))) })
+        Msg::Yield(Yield { row: 0, read: vec![], body: batch(name, Arc::new(Int64Array::from(vec![v]))) })
     };
     let state = |n: i64| Arc::new(LargeBinaryArray::from_vec(vec![&n.to_le_bytes()[..]])) as ArrayRef;
-    let ckpt = |n| Msg::Checkpoint(Checkpoint { row: 0, body: batch("state", state(n)) });
+    let ckpt = |n| Msg::Checkpoint(Checkpoint { row: 0, read: vec![], body: batch("state", state(n)) });
     let mut out = if trainer { vec![y("p", 0)] } else { vec![] };
     out.push(Msg::Pass(Pass { param: if trainer { "samples" } else { "policy" }.into() }));
     let (mut n, mut done) = (0, false);

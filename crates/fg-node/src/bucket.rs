@@ -9,17 +9,20 @@
 //! N-cell's engine feeds them (`Driver`, `engine::Sink`).
 #![allow(dead_code)] // Wired by N-cell's `engine::build` (request R3).
 
-use crate::chain::{Event, Out, Sink, Spec, Start, Stream, column};
+use crate::chain::{Start, column};
 use crate::engine::{self, Driver, InputSpec};
 use crate::procs::CallStream;
 use crate::range::Range;
-use arrow_array::{ArrayRef, LargeBinaryArray, RecordBatch, UInt32Array};
+use arrow_array::{Array, ArrayRef, LargeBinaryArray, RecordBatch, UInt32Array, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema};
+use fg_logic::ir::OpSpec;
 use fg_logic::keys::{bucket_key, value_keys};
+use fg_logic::loops::bucket_of;
 use fg_model::Error;
 use fg_model::Result;
 use fg_model::formats::Loc;
-use fg_model::ids::Key;
+use fg_model::ids::{FileId, Key, TableId};
+use fg_model::part::{ChainRecord, LinkRecord, ValueRecord};
 use fg_model::record::ChainKind;
 use fg_model::wire::{Call, Init, Mark, Msg};
 use futures::future::BoxFuture;
@@ -29,11 +32,6 @@ use std::sync::Arc;
 
 /// Buckets per `by=` call.
 pub(crate) const P: u32 = 64;
-
-/// Stand-in for `fg_logic::loops::bucket_of` (still `todo!()` there).
-fn bucket_of(key: &Key) -> u32 {
-    u32::from_le_bytes(key.0[..4].try_into().expect("16-byte keys")) % P
-}
 
 /// The buckets of one `by=` call; a bucket starts on its first row.
 pub(crate) struct Buckets {
@@ -86,7 +84,7 @@ impl Buckets {
         };
         let mut rows: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
         for (i, k) in value_keys(column(&batch, &self.by)?)?.iter().enumerate() {
-            rows.entry(bucket_of(k)).or_default().push(i as u32);
+            rows.entry(bucket_of(k, P)).or_default().push(i as u32);
         }
         for (b, take) in rows {
             let batch: RecordBatch = take_record_batch(&batch, &UInt32Array::from(take))?;
@@ -158,8 +156,8 @@ impl Sink for engine::Sink {
         let n = batch.num_rows() as u32;
         Box::pin(async move { Ok(Loc { file: engine::Sink::rows(self, &batch).await?, row: 0, n }) })
     }
-    fn blob(&mut self, _: Vec<u8>) -> BoxFuture<'_, Result<String>> {
-        Box::pin(async { Err(Error::Invalid("checkpoints need `Sink::checkpoint` (request R2)".into())) })
+    fn blob(&mut self, bytes: Vec<u8>) -> BoxFuture<'_, Result<String>> {
+        Box::pin(async move { Ok(self.checkpoint(bytes).await?.0) })
     }
     fn put(&mut self, out: Out) {
         match out {
@@ -216,4 +214,82 @@ pub(crate) async fn resumed(args: &RecordBatch, host: &dyn Host, state: Option<&
     fields.push(Arc::new(Field::new("__fg_resume", DataType::LargeBinary, false)));
     let resume: ArrayRef = Arc::new(LargeBinaryArray::from_vec(vec![&bytes[..]]));
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), [args.columns(), &[resume]].concat())?)
+}
+
+/// What the call sinks: N-cell's `engine::Sink`, whose checkpoint blobs publish before they land.
+pub(crate) trait Sink: Send {
+    /// Writes yielded rows; returns where they landed.
+    fn rows(&mut self, batch: RecordBatch) -> BoxFuture<'_, Result<Loc>>;
+    /// Packs `bytes` as a blob that publishes before its PUT lands (O-R9); returns its hash.
+    fn blob(&mut self, bytes: Vec<u8>) -> BoxFuture<'_, Result<String>>;
+    fn put(&mut self, out: Out);
+}
+
+/// What a driver sinks besides rows and blobs.
+#[derive(Debug)]
+pub(crate) enum Out {
+    Void(FileId, Vec<u32>),
+    /// Files read live: the next part depends on them.
+    Read(Vec<FileId>),
+    Link(LinkRecord),
+    Chain(ChainRecord),
+    Value(ValueRecord),
+    Error(RecordBatch),
+}
+
+/// An input event, by input number (an index into `Spec.streams`).
+#[derive(Clone, Debug)]
+pub(crate) enum Event {
+    /// Rows with `_pos` and `__fg_h`, from `file`.
+    Rows {
+        input: u32,
+        batch: RecordBatch,
+        file: FileId,
+    },
+    End {
+        input: u32,
+    },
+}
+
+/// A stream parameter and the table it reads.
+#[derive(Clone, Debug)]
+pub(crate) struct Stream {
+    pub param: String,
+    pub table: String,
+    pub id: TableId,
+    pub columns: Vec<String>,
+}
+
+/// What one Range call runs.
+#[derive(Clone, Debug)]
+pub(crate) struct Spec {
+    pub op: OpSpec,
+    pub kind: ChainKind,
+    /// In `Call.streams` order.
+    pub streams: Vec<Stream>,
+    /// One row of the other arguments.
+    pub args: RecordBatch,
+    pub read_version: u64,
+    /// The Value a returning call stores, if any.
+    pub value: Option<String>,
+    pub retries: u32,
+}
+
+/// The bytes of a checkpoint body `[state: large_binary]` (or `binary`).
+pub(crate) fn state(body: &RecordBatch) -> Result<Vec<u8>> {
+    let col = column(body, "state")?;
+    let bytes = match col.data_type() {
+        DataType::LargeBinary => col.as_binary::<i64>().iter().next().flatten(),
+        DataType::Binary => col.as_binary::<i32>().iter().next().flatten(),
+        _ => None,
+    };
+    bytes.map(<[u8]>::to_vec).ok_or_else(|| Error::Invalid("a checkpoint is one binary state".into()))
+}
+
+/// A return value's bytes: one Arrow IPC stream.
+pub(crate) fn ipc(batch: &RecordBatch) -> Result<Vec<u8>> {
+    use lance::deps::datafusion::arrow::ipc::writer::StreamWriter;
+    let mut w = StreamWriter::try_new(vec![], &batch.schema())?;
+    w.write(batch)?;
+    Ok(w.into_inner()?)
 }

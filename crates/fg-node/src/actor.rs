@@ -16,7 +16,7 @@ use arrow_array::{ArrayRef, BinaryArray, Int64Array, RecordBatch, StringArray};
 use fg_logic::ir::OpSpec;
 use fg_model::ids::{Key, Pos};
 use fg_model::record::ChainKind;
-use fg_model::wire::{ActorCall, Init, Msg};
+use fg_model::wire::{ActorCall, Init, Msg, Return};
 use fg_model::{Error, Result};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -28,6 +28,8 @@ pub(crate) const CALLS: usize = 64;
 pub(crate) const BYTES: usize = 64 << 20;
 
 type Answer = oneshot::Sender<Result<RecordBatch>>;
+/// The actor route's queue: each call and where its reply goes.
+pub(crate) type Asks = tokio::sync::mpsc::Receiver<(ActorCall, oneshot::Sender<Msg>)>;
 
 /// The call log and limits of one actor, across its restarts.
 pub(crate) struct Session {
@@ -88,6 +90,18 @@ impl Session {
         (self.state, self.since) = (Some(state), vec![]);
     }
 
+    /// The job was cancelled: every call in flight fails now; answered calls stay logged.
+    pub fn cancel(&mut self) {
+        self.fail("the job was cancelled");
+    }
+
+    fn fail(&mut self, why: &str) {
+        for (seq, method, _, tx) in self.pending.drain(..) {
+            drop(tx.send(Err(Error::Failed(format!("{why} during call {seq} ({method})")))));
+        }
+        self.bytes = 0;
+    }
+
     /// An idle stop is allowed: nothing pending and nothing answered since the last checkpoint.
     pub fn idle_stop(&self) -> bool {
         self.pending.is_empty() && self.since.is_empty()
@@ -103,12 +117,8 @@ impl Session {
 
     /// The process died: every call in flight fails now, and the actor restarts.
     pub fn crashed(&mut self) -> Restart {
-        for (seq, method, _, tx) in self.pending.drain(..) {
-            drop(
-                tx.send(Err(Error::Failed(format!("the actor's process died during call {seq} ({method})")))),
-            );
-        }
-        (self.bytes, self.since, self.generation) = (0, vec![], self.generation + 1);
+        self.fail("the actor's process died");
+        (self.since, self.generation) = (vec![], self.generation + 1);
         Restart { generation: self.generation, resume: self.state.clone().filter(|_| self.resume) }
     }
 }
@@ -134,45 +144,61 @@ impl Actor {
         Actor { session, op, init, host, chain, stream: None }
     }
 
-    /// Runs the oldest pending call on the actor stream: logs it at `[block, seq]` and answers
-    /// it. A `Checkpoint` after a reply belongs to that reply's call (worker R5: no terminator per
-    /// call, so it is taken when it arrives). A dead process fails every pending call, and the
-    /// next call opens a new generation from the last checkpoint.
+    /// Runs the oldest pending call, up to `retries` attempts while it raises, then logs it at
+    /// `[block, seq]` and answers it. A reply ends at `Stats`, after its `Checkpoint` if any, so a
+    /// checkpoint reply is in the log before its future resolves. A dead process fails every
+    /// pending call, and the next call opens a new generation from the last checkpoint.
     pub async fn next(&mut self, args: RecordBatch, sink: &mut dyn Sink) -> Result<()> {
         let Some((seq, method)) = self.session.pending.front().map(|p| (p.0, p.1.clone())) else {
             return Ok(());
         };
-        let (mut reply, body) = (None, args.clone());
-        let ran: Result<()> = async {
-            if self.stream.is_none() {
-                self.stream = Some(self.open().await?.into());
-            }
-            let stream = self.stream.clone().expect("an open actor stream");
-            stream.send(Msg::ActorCall(ActorCall { seq, method: method.clone(), body })).await?;
-            while reply.is_none() {
-                match stream.recv().await? {
-                    Some(Msg::Return(r)) => reply = Some(Ok(r.body)),
-                    Some(Msg::Error { type_name, message, .. }) => {
-                        reply = Some(Err(Error::Failed(format!("{type_name}: {message}"))))
-                    }
-                    Some(Msg::Checkpoint(c)) => self.checkpoint(&c.body, sink).await?,
-                    Some(_) => {}
-                    None => return Err(Error::Transient("the actor stream ended".into())),
+        let mut attempt = 1;
+        let reply = loop {
+            match self.attempt(seq, &method, &args, sink).await {
+                Ok(Err(_)) if attempt < self.op.exec.retries => attempt += 1,
+                Ok(reply) => break reply,
+                Err(_) => {
+                    self.stream = None;
+                    self.chain.state = self.session.crashed().resume;
+                    return Ok(());
                 }
             }
-            Ok(())
-        }
-        .await;
-        let Some(reply) = reply.filter(|_| ran.is_ok()) else {
-            self.stream = None;
-            let restart = self.session.crashed();
-            self.chain.state = restart.resume;
-            return Ok(());
         };
         let error = reply.as_ref().err().map(|e| e.to_string());
         self.log(seq, &method, &args, reply.as_ref().ok(), error, sink).await?;
         self.session.answered(reply);
         Ok(())
+    }
+
+    /// One attempt of a call: its reply or raised error; `Err` when the stream broke.
+    async fn attempt(
+        &mut self,
+        seq: u64,
+        method: &str,
+        args: &RecordBatch,
+        sink: &mut dyn Sink,
+    ) -> Result<Result<RecordBatch>> {
+        if self.stream.is_none() {
+            self.stream = Some(self.open().await?.into());
+        }
+        let stream = self.stream.clone().expect("an open actor stream");
+        let body = args.clone();
+        stream.send(Msg::ActorCall(ActorCall { seq, method: method.to_owned(), body })).await?;
+        let mut reply = None;
+        loop {
+            match stream.recv().await? {
+                Some(Msg::Return(r)) => reply = Some(r.body),
+                Some(Msg::Stats(_)) => {
+                    return reply.map(Ok).ok_or_else(|| Error::Invalid("Stats before Return".into()));
+                }
+                Some(Msg::Error { type_name, message, traceback }) => {
+                    return Ok(Err(Error::Failed(format!("{type_name}\n{message}\n{traceback}"))));
+                }
+                Some(Msg::Checkpoint(c)) => self.checkpoint(&c.body, sink).await?,
+                Some(_) => {}
+                None => return Err(Error::Transient("the actor stream ended".into())),
+            }
+        }
     }
 
     /// The last answered call checkpointed: a link of the session's chain.
@@ -217,6 +243,39 @@ impl Actor {
         let loc = sink.rows(RecordBatch::try_from_iter(cols)?).await?;
         self.chain.wrote(loc);
         Ok(())
+    }
+
+    /// Serves the actor route's calls (N-host `host.actors.open`) in order until its queue
+    /// closes (the lease ended or was fenced), then cancels. A raised call answers with its type,
+    /// message and traceback; a crash or cancel with `FieldgraphError`.
+    pub async fn serve(&mut self, mut asks: Asks, sink: &mut dyn Sink) -> Result<()> {
+        while let Some((call, tx)) = asks.recv().await {
+            let reply = self.session.send(&call.method, call.body.get_array_memory_size());
+            self.next(call.body, sink).await?;
+            let msg = match reply.await.unwrap_or_else(|_| Err(Error::Failed("the call was dropped".into())))
+            {
+                Ok(body) => Msg::Return(Return { row: 0, read: vec![], body }),
+                Err(e) => {
+                    let text = e.to_string();
+                    let mut parts: Vec<String> = text.splitn(3, '\n').map(str::to_owned).collect();
+                    if parts.len() < 3 {
+                        parts = vec!["FieldgraphError".into(), text, String::new()];
+                    }
+                    let [type_name, message, traceback] =
+                        <[String; 3]>::try_from(parts).expect("three parts");
+                    Msg::Error { type_name, message, traceback }
+                }
+            };
+            drop(tx.send(msg));
+        }
+        self.cancel();
+        Ok(())
+    }
+
+    /// The job was cancelled: calls in flight fail, the process goes, the log stays.
+    pub fn cancel(&mut self) {
+        self.stream = None;
+        self.session.cancel();
     }
 
     pub fn instance(&self) -> Key {

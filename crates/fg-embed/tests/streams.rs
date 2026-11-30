@@ -35,7 +35,7 @@ async fn serve(s: Stream, call: Box<fg_model::wire::Call>) {
         let x = call.args.column_by_name("x").unwrap().as_primitive::<Int64Type>().value(0);
         let child = |i| batch(vec![("c", ints([100 * x + i])), ("t", ints([now()]))]);
         let mut i = 0;
-        while (x < 0 || i < x) && send(Msg::Yield(Yield { row: 0, body: child(i) })).await {
+        while (x < 0 || i < x) && send(Msg::Yield(Yield { row: 0, read: vec![], body: child(i) })).await {
             i += 1;
         }
     } else {
@@ -44,18 +44,19 @@ async fn serve(s: Stream, call: Box<fg_model::wire::Call>) {
             for x in body.column_by_name("x").unwrap().as_primitive::<Int64Type>().values() {
                 (n, sum) = (n + 1, sum + x);
                 let body = batch(vec![("y", ints([10 * x])), ("t", ints([now()]))]);
-                send(Msg::Yield(Yield { row: 0, body })).await;
+                send(Msg::Yield(Yield { row: 0, read: vec![], body })).await;
                 if n % 2 == 0 {
                     let state = [n.to_le_bytes(), if call.entry == "sum" { sum } else { 0 }.to_le_bytes()];
                     let state: ArrayRef = Arc::new(LargeBinaryArray::from_vec(vec![&state.concat()[..]]));
-                    send(Msg::Checkpoint(Checkpoint { row: 0, body: batch(vec![("state", state)]) })).await;
+                    let body = batch(vec![("state", state)]);
+                    send(Msg::Checkpoint(Checkpoint { row: 0, read: vec![], body })).await;
                 }
             }
             if end {
                 break;
             }
         }
-        send(Msg::Return(Return { row: 0, body: batch(vec![("value", ints([n]))]) })).await;
+        send(Msg::Return(Return { row: 0, read: vec![], body: batch(vec![("value", ints([n]))]) })).await;
     }
     send(Msg::Mark(Mark::End)).await;
 }

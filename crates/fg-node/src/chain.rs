@@ -11,22 +11,23 @@
 //! that follow hash to its input digest, it hits and keeps its rows (early cutoff; never `by=`).
 #![allow(dead_code)] // Wired by N-cell's `engine::build` (request R3).
 
+pub(crate) use crate::bucket::{Event, Out, Sink, Spec, Stream, ipc, state};
 use arrow_array::builder::{FixedSizeBinaryBuilder, StringBuilder};
 use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, RecordBatchOptions, StructArray};
 use arrow_array::{UInt32Array, UInt64Array, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema};
 use fg_logic::chain::{InputDigest, link_key, state_digest};
-use fg_logic::ir::OpSpec;
 use fg_model::formats::{Loc, row_column};
-use fg_model::ids::{Domain, FileId, Key, NEG_INF, Pos, TableId};
-use fg_model::part::{ChainRecord, LinkRecord, ReadSpan, ValueRecord};
+use fg_model::ids::{Domain, Key, NEG_INF, Pos};
+use fg_model::lease::ChainStart;
+use fg_model::part::{ChainRecord, LinkRecord, ReadSpan};
 use fg_model::record::{ChainKind, ChainStatus};
 use fg_model::{Error, Result};
-use futures::future::BoxFuture;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
-/// Stand-in for `LeaseState.chains` (request R1): where a chain starts in this lease.
+/// Where a chain starts in this lease: `LeaseState.chains` (`ChainStart`), or a fresh start of a
+/// chain with no stored links (`Start::default()` with its call key and block).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Start {
     pub call_key: Key,
@@ -36,6 +37,12 @@ pub(crate) struct Start {
     pub from: u64,
     /// Stored links `k >= from - 1`, in `k` order.
     pub links: Vec<LinkRecord>,
+}
+
+impl From<ChainStart> for Start {
+    fn from(s: ChainStart) -> Start {
+        Start { call_key: s.call_key, block: s.block, from: s.from, links: s.links }
+    }
 }
 
 /// A closed link: its record, the stored rows it replaces, and a cutoff candidate.
@@ -141,6 +148,41 @@ impl Chain {
     pub fn end(&mut self, producer: u32) {
         self.digest.end(producer, &self.last.get(&producer).cloned().unwrap_or_default());
         self.span(producer).end = true;
+    }
+
+    /// Hashes the rows of `sent` the worker consumed: `read` rows per input in this pass
+    /// (`Call.streams` order; `taken` counts those hashed). With no report (an empty `read`)
+    /// everything sent counts. An end counts once its rows did. Returns what is still unread.
+    pub fn consume(
+        &mut self,
+        sent: VecDeque<Event>,
+        taken: &mut BTreeMap<u32, u64>,
+        read: &[u64],
+    ) -> Result<VecDeque<Event>> {
+        let mut kept: VecDeque<Event> = VecDeque::new();
+        for ev in sent {
+            let (Event::Rows { input, .. } | Event::End { input }) = ev;
+            let blocked = kept
+                .iter()
+                .any(|e| matches!(e, Event::Rows { input: i, .. } | Event::End { input: i } if *i == input));
+            match ev {
+                Event::Rows { batch, file, .. } if !blocked => {
+                    let taken = taken.entry(input).or_default();
+                    let rows = batch.num_rows();
+                    let n = read
+                        .get(input as usize)
+                        .map_or(rows, |&n| (n.saturating_sub(*taken) as usize).min(rows));
+                    self.read(input, &batch.slice(0, n))?;
+                    *taken += n as u64;
+                    if n < rows {
+                        kept.push_back(Event::Rows { input, batch: batch.slice(n, rows - n), file });
+                    }
+                }
+                Event::End { .. } if !blocked => self.end(input),
+                ev => kept.push_back(ev),
+            }
+        }
+        Ok(kept)
     }
 
     /// Whether every span of stored link `c` is read.
@@ -281,84 +323,6 @@ impl Chain {
         let seed = fg_logic::keys::seed(&self.call_key);
         ChainRecord { call_key, op_key, block, kind, status, links, seed }
     }
-}
-
-/// What the call sinks: N-cell's `engine::Sink` plus checkpoint blobs (request R2).
-pub(crate) trait Sink: Send {
-    /// Writes yielded rows; returns where they landed.
-    fn rows(&mut self, batch: RecordBatch) -> BoxFuture<'_, Result<Loc>>;
-    /// Packs `bytes` as a blob that publishes before its PUT lands (O-R9); returns its hash.
-    fn blob(&mut self, bytes: Vec<u8>) -> BoxFuture<'_, Result<String>>;
-    fn put(&mut self, out: Out);
-}
-
-/// What a driver sinks besides rows and blobs.
-#[derive(Debug)]
-pub(crate) enum Out {
-    Void(FileId, Vec<u32>),
-    /// Files read live: the next part depends on them.
-    Read(Vec<FileId>),
-    Link(LinkRecord),
-    Chain(ChainRecord),
-    Value(ValueRecord),
-    Error(RecordBatch),
-}
-
-/// An input event, by input number (an index into `Spec.streams`).
-#[derive(Clone, Debug)]
-pub(crate) enum Event {
-    /// Rows with `_pos` and `__fg_h`, from `file`.
-    Rows {
-        input: u32,
-        batch: RecordBatch,
-        file: FileId,
-    },
-    End {
-        input: u32,
-    },
-}
-
-/// A stream parameter and the table it reads.
-#[derive(Clone, Debug)]
-pub(crate) struct Stream {
-    pub param: String,
-    pub table: String,
-    pub id: TableId,
-    pub columns: Vec<String>,
-}
-
-/// What one Range call runs.
-#[derive(Clone, Debug)]
-pub(crate) struct Spec {
-    pub op: OpSpec,
-    pub kind: ChainKind,
-    /// In `Call.streams` order.
-    pub streams: Vec<Stream>,
-    /// One row of the other arguments.
-    pub args: RecordBatch,
-    pub read_version: u64,
-    /// The Value a returning call stores, if any.
-    pub value: Option<String>,
-    pub retries: u32,
-}
-
-/// The bytes of a checkpoint body `[state: large_binary]` (or `binary`).
-pub(crate) fn state(body: &RecordBatch) -> Result<Vec<u8>> {
-    let col = column(body, "state")?;
-    let bytes = match col.data_type() {
-        DataType::LargeBinary => col.as_binary::<i64>().iter().next().flatten(),
-        DataType::Binary => col.as_binary::<i32>().iter().next().flatten(),
-        _ => None,
-    };
-    bytes.map(<[u8]>::to_vec).ok_or_else(|| Error::Invalid("a checkpoint is one binary state".into()))
-}
-
-/// A return value's bytes: one Arrow IPC stream.
-pub(crate) fn ipc(batch: &RecordBatch) -> Result<Vec<u8>> {
-    use lance::deps::datafusion::arrow::ipc::writer::StreamWriter;
-    let mut w = StreamWriter::try_new(vec![], &batch.schema())?;
-    w.write(batch)?;
-    Ok(w.into_inner()?)
 }
 
 pub(crate) fn column<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a ArrayRef> {

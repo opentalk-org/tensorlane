@@ -427,7 +427,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `postgres_keeps_every_row_of_5000_concurrent_appends` — no lost or duplicated rows.
 - `both_backends_answer_records_alike` — the same record operations give equal rows on SQLite and Postgres.
 
-### MVP 2 · Unit, Rust — 749 lines, 20 tests
+### MVP 2 · Unit, Rust — 760 lines, 20 tests
 
 `crates/fg-logic/src/tests/fence.rs` — **55 lines**
 - `fence_cascades_only_through_block_producers` (§4 #7) — a `[block, i]` consumer with a dep beyond the frontier is fenced; a consumer of a re-addressable producer is not.
@@ -464,10 +464,10 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `silent_node_is_fenced_with_its_frontier_and_relet` — a node that said Hello and sends no Beat for the lease TTL loses its gens (frontier kept), and the work is relet.
 - `a_failed_lease_fails_its_job` — an `Ended` with a failed outcome fails the job with the node's message; it never drains as a success.
 
-`crates/fg-node/src/tests/feed.rs` — **105 lines**
+`crates/fg-node/src/tests/feed.rs` — **116 lines**
 - `feed_reads_committed_then_live_dropping_at_or_below_cursor` — no position is read twice across the switch.
 - `relet_feed_follows_notices_to_the_old_high_water` — the switch to the live tail waits for each producer's committed high-water.
-- `chain_calls_key_by_their_streams_and_constants` — a source or stream call's spec, kind and call key from the lease IR.
+- `chain_calls_key_by_their_streams_and_constants` — a source or stream call's spec, kind and call key from the lease IR; with `count=N` (`WorkerDef.count`), the lease's region rank r runs as chain `bucket_key(group_key(call, N), r)`.
 
 `crates/fg/src/tests/cli.rs` — **50 lines**
 - `cli_help_and_errors_are_golden` — `fg --help`, every subcommand's help and the parse-error wording equal golden (S2).
@@ -477,9 +477,9 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 
 Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart after an edit, early cutoff, crash restart) and `_cursor`; `Table.of` and `.result`; `Batch` and OOM split; retries and failed rows; `keep=`, `refresh=` and `limit=`; row-local and set-based views; live joins; edits during runs; multi-writer tables; graphs; `Value` arguments.
 
-### MVP 3 · Integration, Python — 1,397 lines, 69 tests
+### MVP 3 · Integration, Python — 1,386 lines, 69 tests
 
-`tests/test_expand.py` — **108 lines**
+`tests/test_expand.py` — **97 lines**
 - `children_ids_parents_and_order` — `key=` gives `_id`; without it `_id` is the parent `_id` plus an index; `_parent` and `_pos = P++[i]` follow parent order.
 - `deleting_a_parent_removes_its_children` — and the children's downstream cells.
 - `duplicate_child_id_fails_the_job_with_a_reason` — duplicates across parents, or a new parent yielding an existing id, fail naming both; a deleted parent's ids are free again. Conformance "Duplicate identity", generated half.
@@ -645,7 +645,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `link_part_depends_on_everything_read` (§4 #8) — a link part names every live file its read ranges passed.
 - `retry_policy_by_split` — per-row failed rows retry up to `retries`; a stream restarts after its last committed link.
 
-`crates/fg-node/src/tests/view.rs` — **290 lines**
+`crates/fg-node/src/tests/view.rs` — **320 lines**
 - `parent_index_evicts_on_advanced` (§4 #31) — the children buffer drops entries once `Advanced` passes P, so it stays bounded.
 - `arm_void_resolves_to_addresses` — the void "prefix P, last element k" maps to row addresses.
 - `zset_weights_through_linear_ops_and_aggregates` — table: filter, project, `UNION ALL` and fixed-side joins pass weights; COUNT, SUM, AVG and VAR apply ±1; an update is −old/+new; a group at weight 0 becomes a delete; each touched group is one upsert per chunk.
@@ -1142,12 +1142,12 @@ Tests and lines per MVP and level. The lines are the file budgets above. Python 
 | MVP | Integration, Python | Integration, Rust | Unit, Python | Unit, Rust | Speed | Total |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1. Local core | 59 · 1,335 | 13 · 615 | 16 · 480 | 85 · 2,618 | — | 173 · 5,048 |
-| 2. Cluster | 55 · 1,265 | 10 · 440 | — | 20 · 749 | 7 · 335 | 92 · 2,789 |
-| 3. All op shapes | 69 · 1,397 | 8 · 390 | 5 · 120 | 26 · 885 | 3 · 90 | 111 · 2,882 |
+| 2. Cluster | 55 · 1,265 | 10 · 440 | — | 20 · 760 | 7 · 335 | 92 · 2,800 |
+| 3. All op shapes | 69 · 1,386 | 8 · 390 | 5 · 120 | 26 · 885 | 3 · 90 | 111 · 2,871 |
 | 4. Continuous | 42 · 1,020 | 4 · 160 | 1 · 50 | 11 · 303 | 3 · 70 | 61 · 1,603 |
 | 5. Operations | 36 · 904 | 6 · 280 | — | 17 · 794 | 3 · 80 | 62 · 2,058 |
 | Shared helpers | 225 | 200 (`fg-testkit`) | 40 | (in `fg-testkit`) | 120 | 585 |
-| **Total** | **261 · 6,146** | **41 · 2,085** | **22 · 690** | **159 · 5,349** | **16 · 695** | **499 · 15,067** |
+| **Total** | **261 · 6,135** | **41 · 2,085** | **22 · 690** | **159 · 5,360** | **16 · 695** | **499 · 15,067** |
 
 Cells read "tests · lines". The helper row has lines only.
 
@@ -1160,11 +1160,11 @@ Per crate or directory (unit plus Rust integration test budgets, excluding helpe
 | `fg-link` | 400 | 2,130 |
 | `fg-store` | 1,635 | 10,280 |
 | `fg-coordinator` | 675 | 7,500 |
-| `fg-node` | 1,270 | 14,575 |
+| `fg-node` | 1,281 | 14,575 |
 | `fg-embed` (cross-crate integration) | 1,225 | 150 |
 | `fg`, `fg-py` | 80 | 1,630 |
 | `python/tests` (client and worker units) | 650 | 4,515 |
-| `tests/` (Python integration) | 6,230 | — |
+| `tests/` (Python integration) | 6,219 | — |
 | `benches/speed` | 575 | — |
 | Helpers | 585 | — |
 | **Total** | **15,067** | **46,930** |

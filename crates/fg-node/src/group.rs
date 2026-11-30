@@ -10,7 +10,8 @@ use crate::engine::{self, Driver, InputSpec};
 use crate::range::{Event, Host, Out, Range, Sink, Spec};
 use arrow_array::UInt32Array;
 use fg_logic::keys::{bucket_key, group_key};
-use fg_model::ids::{Domain, Key};
+use fg_logic::loops::group_links;
+use fg_model::ids::Key;
 use fg_model::part::LinkRecord;
 use fg_model::record::{ChainKind, ChainStatus};
 use fg_model::{Error, Result};
@@ -118,10 +119,10 @@ impl Group {
         Ok(())
     }
 
-    /// Group link m: keyed over the ranks' link m keys in rank order.
+    /// Group link m: keyed over the ranks' link m keys in rank order (`loops::group_links`).
     fn link(&self, m: u64) -> LinkRecord {
-        let keys: Vec<Key> = self.ranks.iter().map(|r| r.closed_key(m).unwrap_or_default()).collect();
-        let key = Key::derive(Domain::Link, &keys.iter().map(|k| &k.0[..]).collect::<Vec<_>>());
+        let ranks: Vec<Vec<Key>> = self.ranks.iter().map(|r| r.closed_key(m).into_iter().collect()).collect();
+        let key = group_links(&ranks).first().copied().unwrap_or_default();
         let (call_key, prev_state, input_digest) = (self.call_key, Key::default(), Key::default());
         LinkRecord {
             call_key,
