@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "fieldgraph"
 version = "0.5.0"
-requires-python = ">=3.11"
+requires-python = ">=3.11.4"
 dependencies = ["pyarrow>=18", "numpy>=2", "blake3>=1"]
 
 [dependency-groups]

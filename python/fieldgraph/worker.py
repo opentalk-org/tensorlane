@@ -30,7 +30,9 @@ import importlib.abc
 import inspect
 import os
 import random
+import shutil
 import sys
+import tarfile
 import tempfile
 import time
 import traceback
@@ -333,10 +335,37 @@ def detach_stdin() -> None:
 
 
 def bundle_path() -> None:
-    """Op modules import from the job's unpacked bundle (`FG_BUNDLE`), ahead of anything else."""
-    path = os.environ.get("FG_BUNDLE")
-    if path and path not in sys.path:
-        sys.path.insert(0, path)
+    """Op modules import from the job's bundle (`FG_BUNDLE`: `<dir>/bundles/<hash>.tar.zst`, contracts
+    §6), unpacked once into `<dir>/bundles/<hash>/` and put first on `sys.path`. Workers unpacking
+    one hash at once each stage into `.<hash>.<pid>/` and rename it; a loser drops its copy."""
+    blob = os.environ.get("FG_BUNDLE")
+    if not blob:
+        return
+    out = blob.removesuffix(".tar.zst")
+    if not os.path.isdir(out):
+        stage = os.path.join(os.path.dirname(out), f".{os.path.basename(out)}.{os.getpid()}")
+        try:
+            with pa.OSFile(blob) as f, pa.CompressedInputStream(f, "zstd") as z, tarfile.open(fileobj=z, mode="r|") as tar:  # fmt: skip
+                tar.extractall(stage, filter=_member)
+            os.rename(stage, out)
+        except OSError:
+            if not os.path.isdir(out):
+                raise
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+    if out not in sys.path:
+        sys.path.insert(0, out)
+
+
+def _member(member: tarfile.TarInfo, dest: str) -> tarfile.TarInfo:
+    """A bundle holds regular files at relative paths; anything else is refused."""
+    if (
+        os.path.isabs(member.name)
+        or ".." in member.name.split("/")
+        or not (member.isfile() or member.isdir())
+    ):
+        raise ValueError(f"bundle member {member.name!r} is outside the bundle or not a file")
+    return tarfile.data_filter(member, dest)
 
 
 def main() -> None:
