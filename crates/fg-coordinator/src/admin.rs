@@ -1,24 +1,72 @@
-//! Operations: tokens, garbage collection, retry and doctor.
+//! Operations: the sealing key, secrets and stores, tokens, garbage collection, retry and doctor.
 //!
+//! - The sealing key is 32 random bytes in `seal.key` of the server's state directory, next to
+//!   its CA, mode 0600, made on first start and read on every later one (a restored coordinator
+//!   too). Snapshots never hold it: losing the file loses every sealed secret and store key.
+//! - `secret set` and `store set --secret-key-stdin` seal their one-row body (column `value`).
 //! - A token's hosts and policy belong to node tokens, an owner token has no organization, and a
 //!   policy must parse: `fg_store::auth` reads an unparseable one as no policy.
 //! - `gc` keeps the latest versions, pinned jobs' versions, what leases read, and (with no target)
 //!   everything younger than `FG_RETENTION`.
 //! - `fg retry` resubmits a job from its record: its IR, options, workers and code. With
-//!   `--only-errors` or `--filter`, each op runs only the calls `fg.errors` recorded for the job
-//!   (one slice per op); `--workers N` sets the workers' count, which no key holds.
+//!   `--only-errors` or `--filter`, each op runs only the rows (`_id`) `fg.errors` recorded for
+//!   the job (one slice per op); `--workers N` sets the workers' count, which no key holds.
 //! - `fg doctor` reads what exists (preflight, node budgets, stalls, a GC dry run) and writes
 //!   nothing.
 
 use crate::Shared;
 use crate::jobs::ControlError;
+use arrow_array::RecordBatch;
+use arrow_array::cast::AsArray;
 use fg_model::fleet::Token;
+use fg_model::fleet::{Secret, StoreRow};
 use fg_model::ids::JobId;
 use fg_model::record::Query;
+use fg_model::rpc::StoreOptions;
 use fg_model::rpc::{Check, JobMeta, RunOptions, Slice, Submit, TokenKind, WorkerDef};
 use fg_model::{Error, Result};
 use fg_store::auth;
+use fg_store::seal::{seal, unseal};
 use std::time::Duration;
+
+/// The sealing key in `dir` (`seal.key`), made with mode 0600 when the file does not exist yet.
+pub fn sealing_key(dir: &std::path::Path) -> Result<[u8; 32]> {
+    use fg_deps_dylib::fg_deps::chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::OsRng};
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join("seal.key");
+    let io = |e: std::io::Error| Error::Invalid(format!("sealing key {}: {e}", path.display()));
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            bytes.try_into().map_err(|_| Error::Invalid(format!("{} is not 32 bytes", path.display())))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let key: [u8; 32] = ChaCha20Poly1305::generate_key(&mut OsRng).into();
+            std::fs::create_dir_all(dir).map_err(io)?;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .map_err(io)?;
+            f.write_all(&key).and_then(|()| f.sync_all()).map_err(io)?;
+            Ok(key)
+        }
+        Err(e) => Err(io(e)),
+    }
+}
+
+/// The one value of a `SecretSet` or `StoreSet` body.
+fn body(rows: &[RecordBatch]) -> Result<String> {
+    let one = rows
+        .iter()
+        .find(|b| b.num_rows() > 0)
+        .filter(|_| rows.iter().map(RecordBatch::num_rows).sum::<usize>() == 1);
+    let value = one.and_then(|b| b.column_by_name("value")).and_then(|c| c.as_string_opt::<i32>());
+    value
+        .map(|v| v.value(0).to_owned())
+        .ok_or_else(|| Error::Invalid("the body is one row with a string `value`".into()))
+}
 
 /// `FG_RETENTION`: integer seconds, or an integer with `s`, `m`, `h` or `d`; seven days unset.
 pub fn retention(text: Option<&str>) -> Result<Duration> {
@@ -60,6 +108,83 @@ fn token_rules(kind: TokenKind, org: Option<&str>, hosts: &[String], policy: Opt
 }
 
 impl Shared {
+    fn key(&self) -> Result<&[u8; 32]> {
+        self.key
+            .get()
+            .ok_or_else(|| Error::Invalid("this coordinator has no sealing key (fg server sets one)".into()))
+    }
+
+    /// The names of the secrets that open with this coordinator's key.
+    pub(crate) async fn open_secrets(&self) -> Result<std::collections::BTreeSet<String>> {
+        let rows = self.catalog.rows::<Secret>(Query::default()).await?;
+        let Ok(key) = self.key() else { return Ok(Default::default()) };
+        Ok(rows.into_iter().filter(|s| unseal(key, &s.sealed).is_ok()).map(|s| s.name).collect())
+    }
+
+    pub(crate) async fn set_secret(&self, name: &str, rows: &[RecordBatch]) -> Result<()> {
+        if name.is_empty() {
+            return Err(Error::Invalid("a secret name is nonempty".into()));
+        }
+        let sealed = seal(self.key()?, body(rows)?.as_bytes());
+        let org = fg_store::serve::org(&self.catalog).await?;
+        let q = Query {
+            filter: Some("org = ? AND name = ?".into()),
+            binds: vec![org.clone().into(), name.into()],
+            ..Query::default()
+        };
+        let version = self.catalog.rows::<Secret>(q).await?.first().map_or(1, |s| s.version + 1);
+        let row = Secret { org, name: name.into(), sealed, version, created: crate::jobs::now() };
+        self.catalog.put(&[row]).await
+    }
+
+    pub(crate) async fn set_store(
+        &self,
+        target: &str,
+        org: Option<&str>,
+        o: StoreOptions,
+        rows: &[RecordBatch],
+    ) -> Result<()> {
+        let secret_sealed = match rows.is_empty() {
+            true => None,
+            false => Some(seal(self.key()?, body(rows)?.as_bytes())),
+        };
+        let org = match org {
+            Some(o) => o.to_owned(),
+            None => fg_store::serve::org(&self.catalog).await?,
+        };
+        let StoreOptions { endpoint, region, access_key, allow_http, default } = o;
+        let row = StoreRow {
+            org,
+            target: target.into(),
+            endpoint,
+            region,
+            access_key,
+            secret_sealed,
+            allow_http,
+            is_default: default,
+        };
+        self.catalog.put(&[row]).await
+    }
+
+    /// The stores of `org` (every org when `None`) as JSON, without their sealed keys.
+    pub(crate) async fn list_stores(&self, org: Option<&str>) -> Result<String> {
+        let q = match org {
+            Some(o) => Query {
+                filter: Some("org = ?".into()),
+                binds: vec![o.into()],
+                order: Some("org, target".into()),
+                ..Query::default()
+            },
+            None => Query { order: Some("org, target".into()), ..Query::default() },
+        };
+        let row = |r: StoreRow| {
+            serde_json::json!({"org": r.org, "target": r.target, "endpoint": r.endpoint, "region": r.region,
+                "access_key": r.access_key, "secret": r.secret_sealed.is_some(), "allow_http": r.allow_http, "default": r.is_default})
+        };
+        let rows: Vec<_> = self.catalog.rows::<StoreRow>(q).await?.into_iter().map(row).collect();
+        Ok(serde_json::Value::Array(rows).to_string())
+    }
+
     pub(crate) async fn create_token(
         &self,
         kind: TokenKind,
@@ -93,7 +218,8 @@ impl Shared {
             let heads = fleet.leases.values().flat_map(|h| &h.lease.heads);
             heads.filter_map(|(_, t, v)| Some((*t, (*v)?))).collect()
         };
-        let plan = fg_store::gc::GcPlan { target, before, pinned, reading };
+        let grace = self.config.lease_ttl.as_micros() as u64;
+        let plan = fg_store::gc::GcPlan { target, before, pinned, reading, grace };
         fg_store::gc::sweep(&self.store, &self.catalog, &plan).await
     }
 
@@ -117,13 +243,13 @@ impl Shared {
             let ops: std::collections::BTreeSet<String> = self.job_ops(&ir)?;
             let more = filter.map(|f| format!(" AND ({f})")).unwrap_or_default();
             let slice = |op: String| {
-                let sql = format!("SELECT call FROM fg.errors WHERE job = $1 AND op = $2{more}");
+                let sql = format!("SELECT _id FROM fg.errors WHERE job = $1 AND op = $2{more}");
                 Slice { params: serde_json::json!([job.to_string(), op]).to_string(), op, sql }
             };
             options.slices = ops.into_iter().map(slice).collect();
         }
         let meta = JobMeta {
-            bundle: record.bundle.map(|b| b.to_string()),
+            bundle: record.bundle,
             git_commit: record.git_commit,
             git_dirty_hash: record.git_dirty_hash,
             client_host: record.client_host,

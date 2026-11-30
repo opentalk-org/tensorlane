@@ -20,7 +20,7 @@ use arrow_schema::{DataType, Field, Schema};
 use fg_model::ids::{FileId, GenId, JobId, Pos, RowAddr, TableId};
 use fg_model::record::TableKind;
 use fg_model::rpc::WriteGrant;
-use fg_model::wire::{Msg, Refused};
+use fg_model::wire::{ErrorKind, Msg, Refused};
 use fg_model::{Error, Result};
 use fg_store::tables::{self, Carry, Change, Reinsert};
 use fg_store::{catalog::Catalog, objstore::Store};
@@ -187,7 +187,7 @@ async fn write(cx: &Ctx<'_>, t: TableId, old: &RecordBatch, new: RecordBatch) ->
             files.push(tables::write_fragment(cx.store, t, id, &new).await?);
         }
         let change = Change { table: t, files, deletes: delete, job: None };
-        return tables::commit(cx.store, cx.catalog, &[change]).await;
+        return commit(cx, change).await;
     }
     let recipes = cx.catalog.recipes(t).await?;
     let at: HashMap<&str, usize> = ids(old)?.into_iter().zip(0..).collect();
@@ -237,13 +237,18 @@ pub async fn update(cx: &Ctx<'_>, table: &str, id: &str, row: &RecordBatch) -> R
     write(cx, t, &old, new).await
 }
 
+/// Commits an edit as a round of its own.
+async fn commit(cx: &Ctx<'_>, change: Change) -> Result<()> {
+    crate::round::commit_round(cx.store, cx.catalog, cx.blocks, &[change]).await.map(drop)
+}
+
 pub async fn delete(cx: &Ctx<'_>, table: &str, ids: &[String]) -> Result<()> {
     let t = editable(cx, table).await?;
     let wanted: Vec<&str> = ids.iter().map(String::as_str).collect();
     let old = read(cx, t, Some(&wanted)).await?;
     found(ids, &old)?;
     let change = Change { table: t, files: vec![], deletes: addrs(&old), job: None };
-    tables::commit(cx.store, cx.catalog, &[change]).await
+    commit(cx, change).await
 }
 
 impl crate::Shared {
@@ -252,7 +257,42 @@ impl crate::Shared {
     /// writes `f<id>`, pushes to the followers, and publishes on `publish/<gen>/<table>`; closing
     /// that stream ends the gen. Its tag is a fresh job id with no record, so a duplicate `_id`
     /// within one append fails it, and an `_id` already stored is an upsert.
-    pub(crate) async fn write_grant(&self, table: &str) -> Result<WriteGrant> {
+    /// Makes `recipe` (op key under constants) the current recipe of `column`. Definitions order
+    /// strictly, even within one clock tick.
+    pub(crate) async fn define(
+        &self,
+        t: TableId,
+        column: &str,
+        op_key: fg_model::ids::Key,
+        recipe: fg_model::ids::Key,
+        args: &fg_model::record::Args,
+    ) -> Result<()> {
+        let q = fg_model::record::Query {
+            order: Some("defined DESC".into()),
+            limit: Some(1),
+            ..Default::default()
+        };
+        let last =
+            self.catalog.rows::<fg_model::record::Recipe>(q).await?.pop().map_or(0, |r| r.defined.0 + 1);
+        let defined = fg_model::record::Time(crate::jobs::now().0.max(last));
+        let (column_name, args, job, removed) = (column.to_owned(), args.clone(), None, None);
+        self.catalog
+            .put(&[fg_model::record::Recipe {
+                table_id: t,
+                column_name,
+                op_key,
+                job,
+                defined,
+                args,
+                recipe,
+                removed,
+            }])
+            .await
+    }
+
+    /// A client writer's grant. If no publish stream opens within the lease TTL, the writer's gen
+    /// ends with nothing, so it never holds intake open.
+    pub(crate) async fn write_grant(self: &Arc<Self>, table: &str) -> Result<WriteGrant> {
         let t = self.table(table).await?;
         let (tag, generation) = (self.blocks.job().await?, self.blocks.generation().await?);
         let mut grant = IdGrant::default();
@@ -260,6 +300,16 @@ impl crate::Shared {
         let block = self.blocks.block(t).await?;
         self.intake.lock().unwrap().lease(generation, tag, grant);
         self.writers.lock().unwrap().insert(generation, tag);
+        let weak = Arc::downgrade(self);
+        let ttl = self.config.lease_ttl;
+        tokio::spawn(async move {
+            tokio::time::sleep(ttl).await;
+            let Some(s) = weak.upgrade() else { return };
+            let opened = s.fleet.lock().unwrap().publish_stream((generation, t)).is_some();
+            if !opened && s.intake.lock().unwrap().received(generation).is_empty() {
+                s.writer_closed(generation).await;
+            }
+        });
         let followers = self.fleet.lock().unwrap().followers(t);
         // Local mode: the store path. Presigned URLs need `Store` support (requested from S-data).
         let put = |name: String| {
@@ -294,7 +344,8 @@ impl crate::Shared {
             for (t, seq) in received {
                 let stream = self.fleet.lock().unwrap().publish_stream((g, t));
                 if let Some(stream) = stream {
-                    let _ = stream.send(Msg::Refused(Refused { seq, why: why.to_owned() })).await;
+                    let refused = Refused { seq, kind: ErrorKind::Invalid, why: why.to_owned() };
+                    let _ = stream.send(Msg::Refused(refused)).await;
                 }
             }
         }

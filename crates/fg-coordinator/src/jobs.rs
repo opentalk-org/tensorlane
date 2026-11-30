@@ -13,7 +13,7 @@ use arrow_array::RecordBatch;
 use fg_logic::ir::{LeaseIr, Name, Node};
 use fg_logic::refuse::PlanError;
 use fg_model::ids::{FileId, JobId, Key, Pos, TableId};
-use fg_model::record::{Args, Job, JobState, Recipe, TableKind, Time};
+use fg_model::record::{Args, File, Job, JobState, Recipe, TableKind, Time};
 use fg_model::rpc::{Submit, WorkerDef};
 use fg_model::wire::{Lease, Work};
 use fg_model::{Error, Result};
@@ -203,7 +203,8 @@ struct Target {
     table: String,
     t: TableId,
     names: Vec<Name>,
-    recipes: Vec<(String, Key, Args)>,
+    /// `(column, op key, recipe key, args)`.
+    recipes: Vec<(String, Key, Key, Args)>,
 }
 
 impl Shared {
@@ -221,15 +222,16 @@ impl Shared {
         for (table, names) in outputs {
             let t = self.output(&table, &names).await?;
             let recipe = |n: &Name| match (n, plan.graph.nodes.get(n)) {
-                (Name::Column { column, .. }, Some(node @ Node::Column { op, .. })) => {
+                (Name::Column { column, .. }, Some(node @ Node::Column { op, constants, .. })) => {
                     let args = node.columns().into_iter().map(String::from).collect();
-                    Some((column.clone(), op.op_key, Args(args), op.name.clone()))
+                    let recipe = fg_logic::keys::recipe_key(&op.op_key, &constants.0);
+                    Some((column.clone(), op.op_key, recipe, Args(args), op.name.clone()))
                 }
                 _ => None,
             };
             let recipes: Vec<_> = names.iter().filter_map(recipe).collect();
-            ops.extend(recipes.iter().map(|r| (r.0.clone(), r.3.clone())));
-            let recipes = recipes.into_iter().map(|(c, k, a, _)| (c, k, a)).collect();
+            ops.extend(recipes.iter().map(|r| (r.0.clone(), r.4.clone())));
+            let recipes = recipes.into_iter().map(|(c, k, r, a, _)| (c, k, r, a)).collect();
             targets.push(Target { table, t, names, recipes });
         }
         self.preflight(&plan.graph, &submit.workers).await?;
@@ -273,9 +275,9 @@ impl Shared {
 
     /// Fails a job that cannot run, before it has a record or a lease.
     async fn preflight(&self, graph: &fg_logic::ir::GraphSpec, workers: &[WorkerDef]) -> Result<()> {
-        let secrets = self.catalog.rows::<fg_model::fleet::Secret>(Default::default()).await?;
+        let secrets = self.open_secrets().await?;
         let nodes = self.fleet.lock().unwrap().capacities();
-        let facts = preflight::Facts { secrets: secrets.into_iter().map(|s| s.name).collect(), nodes };
+        let facts = preflight::Facts { secrets, nodes };
         let dir = |d: &str| std::path::Path::new(d).is_dir();
         let findings = preflight::check(graph, workers, &facts, crate::leases::VERSION, dir);
         preflight::failures(&findings).map_or(Ok(()), |why| Err(Error::Invalid(why)))
@@ -285,7 +287,7 @@ impl Shared {
     fn claim(&self, job: JobId, targets: &[Target]) -> Result<(), ControlError> {
         let mut claims = self.claims.lock().unwrap();
         for t in targets {
-            for (column, key, _) in &t.recipes {
+            for (column, key, ..) in &t.recipes {
                 if let Some((other, k)) = claims.get(&(t.t, column.clone()))
                     && k != key
                 {
@@ -295,7 +297,7 @@ impl Shared {
             }
         }
         for t in targets {
-            for (column, key, _) in &t.recipes {
+            for (column, key, ..) in &t.recipes {
                 claims.insert((t.t, column.clone()), (job, *key));
             }
         }
@@ -312,25 +314,31 @@ impl Shared {
         submit: &Submit,
     ) -> Result<Vec<Vec<(Lease, IdGrant)>>> {
         let job = record.id;
-        let heads: Vec<(String, TableId, Option<u64>)> =
-            plan.heads.iter().map(|(n, (t, v))| (n.clone(), *t, *v)).collect();
-        let mut grants = vec![];
         let outputs: BTreeMap<String, TableId> = targets.iter().map(|t| (t.table.clone(), t.t)).collect();
+        // Every table a lease may read: the planned ones, and the outputs this job creates (no head).
+        let new = outputs.iter().filter(|o| !plan.heads.contains_key(o.0)).map(|(n, t)| (n, (*t, None)));
+        let heads = plan.heads.iter().map(|(n, (t, v))| (n, (*t, *v))).chain(new);
+        let heads: Vec<(String, TableId, Option<u64>)> = heads.map(|(n, (t, v))| (n.clone(), t, v)).collect();
+        let mut grants = vec![];
         for Target { t, names, recipes, .. } in targets {
             let current = self.catalog.recipes(t).await?;
-            for (column, op_key, args) in &recipes {
-                let same = |r: &&Recipe| &r.column_name == column && r.op_key == *op_key && &r.args == args;
+            for (column, op_key, recipe, args) in &recipes {
+                let same = |r: &&Recipe| &r.column_name == column && r.recipe == *recipe && &r.args == args;
                 if !current.iter().any(|r| same(&r)) {
-                    self.catalog.set_recipe(t, column, *op_key, args).await?;
+                    self.define(t, column, *op_key, *recipe, args).await?;
                 }
             }
             let columns = facts::columns_of(&plan.graph, &names);
             let head = heads.iter().find(|h| h.1 == t).and_then(|h| h.2);
+            let mut fragments = None;
             if let (Some(columns), Some(head)) = (&columns, head) {
                 let files = self.catalog.files(t, head).await?;
                 if facts::covered(&files, &self.catalog.coverage(t).await?, columns) {
                     continue;
                 }
+                // A per-row lease names its fragments, so an idle node can steal some.
+                let live = |f: &&File| f.column_name.is_none() && f.retired.is_none();
+                fragments = Some(files.iter().filter(live).map(|f| f.id).collect());
             }
             let (generation, mut ids) = (self.blocks.generation().await?, IdGrant::default());
             let first = self.blocks.ids(&mut ids).await?;
@@ -340,13 +348,16 @@ impl Shared {
                 facts::slices(&self.store, &self.catalog, &submit.options.slices, &plan.graph, &names)
                     .await?;
             let n = crate::groups::size(&plan.graph, &names, &env.workers);
+            let op_keys = facts::op_keys(&plan.graph, &names);
             let ir = LeaseIr { graph: plan.graph.clone(), run: names, read: vec![] }.encode();
             let mut lease = Lease::new(job, generation, t, Work::Graph(ir), first);
             let block = self.blocks.block(t).await?;
             (lease.heads, lease.blocks) = (heads.clone(), block..block + 1);
-            lease.state = facts::lease_state(&self.catalog, t, &heads, &columns.unwrap_or_default()).await?;
+            let columns = columns.unwrap_or_default();
+            lease.state = facts::lease_state(&self.catalog, t, &heads, &columns, &op_keys).await?;
             (lease.ttl_ms, lease.env, lease.inputs) = (self.config.lease_ttl.as_millis() as u64, env, inputs);
             lease.options.slice = slice;
+            lease.region.fragments = fragments.filter(|_| n == 1 && !submit.options.follow);
             grants.push(self.ranks(lease, ids, n).await?);
         }
         if grants.is_empty() {

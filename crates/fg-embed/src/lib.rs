@@ -155,9 +155,13 @@ impl Embed {
             let (launchers, dir) = (launchers.clone(), dir.join(format!("node-{i}")));
             let mut config = NodeConfig::new(store.clone(), launchers, dir, runtime.clone());
             config.id = format!("embed-{i}");
-            let node = Node::new(config)?;
+            let mkdir = |e: std::io::Error| Error::Failed(format!("{}: {e}", config.dir.display()));
+            std::fs::create_dir_all(&config.dir).map_err(mkdir)?;
+            let peers = Listener::bind(&config.dir.join("data.sock"), Carrier::Memfd).await?;
+            let node = Arc::new(Node::new(config)?);
             let (to_node, to_coordinator) = fg_link::pair(Carrier::Mem(faults.clone())).await?;
-            host.spawn(Arc::new(node).serve(to_coordinator));
+            host.spawn(node.clone().serve_data(peers));
+            host.spawn(node.serve(to_coordinator));
             let c = c.clone();
             host.spawn(async move { c.serve_node(to_node).await });
             host.nodes.push(faults);

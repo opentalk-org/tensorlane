@@ -249,7 +249,7 @@ async fn publish(s: &Arc<Shared>, id: (GenId, TableId), stream: Stream) {
         let sent = match answer {
             Ok(Answer::Queued) => Ok(()),
             Ok(Answer::Committed(seq)) => stream.send(Msg::Ack { seq, ids: 0..0, blocks: 0..0 }).await,
-            Err(why) => stream.send(Msg::Refused(Refused { seq, why })).await,
+            Err(why) => stream.send(Msg::Refused(Refused { seq, kind: ErrorKind::Invalid, why })).await,
         };
         if sent.is_err() {
             break;
@@ -291,10 +291,10 @@ impl Shared {
         let _ = self.notices.send(n);
     }
 
-    /// The notice of a committed round: the new heads and the committed streams.
-    pub(crate) async fn notify_round(&self, heads: BTreeMap<TableId, u64>, committed: Vec<Committed>) {
-        let round = self.blocks.next(crate::blocks::Counter::Round).await.unwrap_or(0);
-        self.round.fetch_max(round, Relaxed);
+    /// The notice of a committed round: the new heads and the committed streams, numbered with
+    /// the round the commit took.
+    pub(crate) fn notify_round(&self, heads: BTreeMap<TableId, u64>, committed: Vec<Committed>) {
+        let round = self.round.load(Relaxed);
         let n = Notice { round, heads: heads.into_iter().collect(), committed, ..Notice::default() };
         let _ = self.notices.send(n);
     }

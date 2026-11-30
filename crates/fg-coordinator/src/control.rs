@@ -187,10 +187,18 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             s.revoke_token(&id).await?;
             reply(Reply::Done)
         }
-        // Sealing needs the coordinator's key, which no config carries yet (requested).
-        Rpc::SecretSet { .. } | Rpc::SecretRm { .. } => later("secrets", 2),
-        Rpc::StoreSet { .. } | Rpc::StoreLs { .. } | Rpc::StoreUnset { .. } | Rpc::ProjectRm { .. } => {
-            later("stores and projects", 2)
+        Rpc::SecretSet { name } => {
+            s.set_secret(&name, &batches).await?;
+            reply(Reply::Done)
+        }
+        Rpc::StoreSet { target, org, opts } => {
+            s.set_store(&target, org.as_deref(), opts, &batches).await?;
+            reply(Reply::Done)
+        }
+        Rpc::StoreLs { org } => reply(Reply::Json(s.list_stores(org.as_deref()).await?)),
+        // Removing a row needs a catalog delete (requested of S-cat).
+        Rpc::SecretRm { .. } | Rpc::StoreUnset { .. } | Rpc::ProjectRm { .. } => {
+            later("removing secrets, stores and projects", 2)
         }
         Rpc::WorkerStop { .. } | Rpc::Upgrade { .. } => later("worker control and updates", 2),
         Rpc::Progress { job } => rows(s.progress(job).into_iter().collect()),

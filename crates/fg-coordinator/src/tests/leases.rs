@@ -60,10 +60,14 @@ pub(crate) async fn hello(node: &Link, name: &str, beat: bool) -> Arc<Stream> {
     s
 }
 
+/// A bundle's BLAKE3-256 hash: 64 hex.
+pub(crate) const BUNDLE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
 pub(crate) async fn run(c: &Coordinator) -> JobId {
     let mut g = GraphSpec::default();
     g.column("t", "y", &OpSpec::new("f", Key([7; 16]), "python", "m:f"), &["x"]);
-    let meta = fg_model::rpc::JobMeta { git_commit: Some("abc".into()), ..Default::default() };
+    let bundle = Some(BUNDLE.to_owned());
+    let meta = fg_model::rpc::JobMeta { git_commit: Some("abc".into()), bundle, ..Default::default() };
     let options = fg_model::rpc::RunOptions { name: Some("nightly".into()), ..Default::default() };
     let submit = Submit { ir: g.encode(), meta, options, ..Submit::default() };
     let Reply::Job(job) = c.control(Rpc::Run(Box::new(submit)), vec![]).await.unwrap().reply else {
@@ -156,4 +160,36 @@ async fn followers_reach_every_writer() {
     c.0.release(GenId(101)).await;
     let Ok(Some(Msg::Followers(f))) = writer.recv().await else { panic!("followers") };
     assert!(f.followers.is_empty(), "a released follower is gone");
+}
+
+#[tokio::test]
+async fn leases_hold_heads_of_every_table_their_ops_read() {
+    use fg_logic::ir::{Name, Node, Param, Target};
+    let (c, _store) = coordinator().await;
+    let mut g = GraphSpec::default();
+    // A loop (policy reads samples, samples reads policy) and a stream call over existing `t`.
+    for (out, reads, over) in
+        [("policy", "samples", None), ("samples", "policy", None), ("o", "t", Some("t"))]
+    {
+        let op = OpSpec::new(out, Key([out.len() as u8; 16]), "python", "m:f");
+        let read = Param::Stream { table: reads.into(), column: None, fields: vec![] };
+        let params = std::collections::BTreeMap::from([(reads.into(), read)]);
+        let (over, id_field) = (over.map(String::from), String::new());
+        let node = Node::Rows { op, params, constants: Key::default(), over, id_field, by: None };
+        g.nodes.insert(Name::Rows(out.into()), node);
+        g.targets.insert(Target::Table(out.into()));
+    }
+    let submit = Submit { ir: g.encode(), ..Submit::default() };
+    let Reply::Job(job) = c.control(Rpc::Run(Box::new(submit)), vec![]).await.unwrap().reply else {
+        panic!()
+    };
+    let fleet = c.0.fleet.lock().unwrap();
+    let leases: Vec<_> = fleet.waiting.iter().flatten().filter(|l| l.job == job).collect();
+    assert_eq!(leases.len(), 3);
+    for l in leases {
+        let heads: Vec<&str> = l.heads.iter().map(|h| h.0.as_str()).collect();
+        for t in ["policy", "samples", "t"] {
+            assert!(heads.contains(&t), "lease of {:?} has no head of {t}: {heads:?}", l.table);
+        }
+    }
 }

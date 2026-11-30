@@ -53,7 +53,12 @@ pub async fn plan(
         names.extend(name.table().map(String::from));
         match (name, node) {
             (Name::Writer { source, .. }, _) => drop(names.insert(source.clone())),
-            (_, n @ Node::Value { .. }) => names.extend(n.streams().into_iter().map(String::from)),
+            (_, n @ (Node::Value { .. } | Node::Rows { .. } | Node::Actor { .. })) => {
+                names.extend(n.streams().into_iter().map(String::from));
+                if let Node::Rows { over: Some(over), .. } = n {
+                    names.insert(over.clone());
+                }
+            }
             (Name::View(v), Node::View { sql, .. }) => {
                 let reads = view_reads(&ctx, sql)?;
                 names.extend(reads.iter().cloned());
@@ -133,16 +138,27 @@ impl HeadCache {
     }
 }
 
-/// The columns and op keys a lease writes, if it writes only computed columns.
+/// The columns and recipe keys a lease writes, if it writes only computed columns.
 pub fn columns_of(graph: &fg_logic::ir::GraphSpec, names: &[Name]) -> Option<Vec<(String, Key)>> {
     let column = |n: &Name| match (n, graph.nodes.get(n)?) {
-        (Name::Column { column, .. }, Node::Column { op, .. }) => Some((column.clone(), op.op_key)),
+        (Name::Column { column, .. }, Node::Column { op, constants, .. }) => {
+            Some((column.clone(), fg_logic::keys::recipe_key(&op.op_key, &constants.0)))
+        }
         _ => None,
     };
     names.iter().map(column).collect()
 }
 
-/// Whether every live fragment of a table has coverage of each `(column, op key)`.
+/// The op keys of the computed columns a lease writes: cell runs are stored and found by op key.
+pub fn op_keys(graph: &fg_logic::ir::GraphSpec, names: &[Name]) -> Vec<Key> {
+    let op = |n: &Name| match graph.nodes.get(n)? {
+        Node::Column { op, .. } => Some(op.op_key),
+        _ => None,
+    };
+    names.iter().filter_map(op).collect()
+}
+
+/// Whether every live fragment of a table has coverage of each `(column, recipe key)`.
 pub fn covered(files: &[File], coverage: &[Coverage], columns: &[(String, Key)]) -> bool {
     let fragments = files.iter().filter(|f| f.column_name.is_none()).map(|f| f.id);
     let by: HashMap<(FileId, &str), &Coverage> =
@@ -151,7 +167,7 @@ pub fn covered(files: &[File], coverage: &[Coverage], columns: &[(String, Key)])
         columns.iter().all(|(column, key)| {
             let Some(c) = by.get(&(f, column.as_str())) else { return false };
             let files_read: Vec<FileId> = c.files_read.split(',').filter_map(file_id).collect();
-            per_row(Some((c.op_key, &files_read)), &[f], &[*key], None) == Decision::Covered
+            per_row(Some((c.recipe, &files_read)), &[f], &[*key], None) == Decision::Covered
         })
     })
 }
@@ -168,6 +184,7 @@ pub async fn lease_state(
     table: TableId,
     heads: &[(String, TableId, Option<u64>)],
     columns: &[(String, Key)],
+    op_keys: &[Key],
 ) -> Result<LeaseState> {
     let mut state = LeaseState::default();
     for (_, t, v) in heads {
@@ -183,7 +200,7 @@ pub async fn lease_state(
         state.files.extend(files);
         state.recipes.extend(catalog.recipes(*t).await?);
     }
-    let keys: BTreeSet<Key> = columns.iter().map(|c| c.1).collect();
+    let keys: BTreeSet<Key> = op_keys.iter().copied().collect();
     for key in keys {
         let run = |f: File| RunRef { table: f.table_id, file: f.id, tail: f.tail_start..f.tail_end };
         state.cache.push((key, catalog.cell_runs(&[key]).await?.into_iter().map(run).collect()));
@@ -205,7 +222,7 @@ pub fn describe(id: JobId, submit: &Submit, plan: &Plan, names: &[&Name]) -> Job
         name: submit.options.name.clone(),
         git_commit: meta.git_commit.clone(),
         git_dirty_hash: meta.git_dirty_hash.clone(),
-        bundle: meta.bundle.as_deref().and_then(|b| b.parse().ok()),
+        bundle: meta.bundle.clone(),
         client_host: meta.client_host.clone(),
         ir: String::from_utf8(submit.ir.clone()).ok(),
         targets: json(wanted.into()),
@@ -273,5 +290,6 @@ pub fn env(graph: &fg_logic::ir::GraphSpec, names: &[Name], submit: &Submit) -> 
     let ops: Vec<&str> = names.iter().filter_map(op).collect();
     let runs = |w: &&WorkerDef| w.ops.iter().any(|l| ops.contains(&l.op.as_str()));
     let workers = submit.workers.iter().filter(runs).cloned().collect();
-    Env { bundle: submit.meta.bundle.clone(), lock: submit.meta.lock, workers, seed_ranks: false }
+    let (bundle, lock) = (submit.meta.bundle.clone(), submit.meta.lock);
+    Env { bundle, bundle_at: None, lock, workers, seed_ranks: false }
 }

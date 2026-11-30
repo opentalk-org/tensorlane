@@ -93,24 +93,24 @@ impl Env {
 
 #[tokio::test]
 async fn multi_table_round_commits_together() {
-    // One round at job end commits all three views.
     let e = open("multi_table_round_commits_together", HOUR).await;
     e.define("t", &[("a", 1), ("b", 2)]).await;
-    let mut g = GraphSpec::default();
-    let views = ["v1", "v2", "v3"];
-    for v in views {
-        g.view(v, "SELECT _id, x FROM t");
-    }
+    let (mut g, views, links) = (GraphSpec::default(), ["v1", "v2", "v3"], e.p.links());
+    views.iter().for_each(|v| g.view(v, "SELECT _id, x FROM t"));
+    links.inject("publish/", Fault::Hold);
     let job = e.p.run(&g).await.unwrap();
-    let tables = "CAST(count(DISTINCT table_name) AS VARCHAR)";
-    let q = format!("SELECT {tables} FROM fg.versions WHERE job = '{job}'");
+    eventually(DEADLINE, async || links.held("publish/") == 3).await;
+    links.clear("publish/");
+    let count =
+        |c: &str| format!("SELECT CAST(count(DISTINCT {c}) AS VARCHAR) FROM fg.versions WHERE job = '{job}'");
     let all_or_none = eventually(DEADLINE, async || {
-        let seen = e.sql(&q).await;
+        let seen = e.sql(&count("table_name")).await;
         assert!(seen == ["0"] || seen == ["3"], "{seen:?}");
         seen == ["3"]
     });
     let (state, ()) = tokio::join!(e.p.wait(&job), all_or_none);
     assert_eq!(state.unwrap(), JobState::Succeeded);
+    assert_eq!(e.sql(&count("committed")).await, ["1"], "one round");
     let dirs = futures::future::join_all(views.map(|v| e.dir(v))).await;
     // The node writes data files; the coordinator writes manifests and deletions, reading no data.
     for r in e.s.faults.take_requests() {
@@ -166,10 +166,10 @@ async fn late_round_orders_by_position() {
     let e = open("late_round_orders_by_position", ROUND).await;
     e.define("a", &[("1", 1), ("2", 2)]).await;
     e.define("b", &[("3", 3), ("4", 4)]).await;
-    let (mut from_a, mut from_b) = (GraphSpec::default(), GraphSpec::default());
-    (from_a.write("merged", "a"), from_b.write("merged", "b"));
+    let (mut from_a, mut from_b, links) = (GraphSpec::default(), GraphSpec::default(), e.p.links());
+    from_a.write("merged", "a");
+    from_b.write("merged", "b");
     // a's rows rank first, but its part (`publish/<gen>/<table>`) is held until b's commits.
-    let links = e.p.links();
     links.inject("publish/", Fault::Hold);
     let first = e.p.run(&from_a).await.unwrap();
     eventually(DEADLINE, async || links.held("publish/") > 0).await;

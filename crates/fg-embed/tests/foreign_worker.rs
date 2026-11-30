@@ -38,7 +38,7 @@ async fn serve(link: fg_link::Link) {
 async fn agg(p: &Embed, expr: &str, table: &str) -> String {
     let q = format!("SELECT string_agg({expr}, ' ' ORDER BY _pos) FROM {table}");
     let out = p.sql(&q).await.unwrap();
-    out[0].column(0).as_string::<i32>().value(0).to_owned()
+    out[0].column(0).as_string::<i64>().value(0).to_owned()
 }
 #[tokio::test]
 async fn a_non_python_worker_serves_calls() {

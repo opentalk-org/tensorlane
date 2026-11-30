@@ -40,7 +40,7 @@ async fn cover(s: &Shared) {
         op_key,
         files_read,
         sample: None,
-        recipe: op_key,
+        recipe: fg_logic::keys::recipe_key(&op_key, &[0; 16]),
     }];
     let advance = Advance {
         table: t,
@@ -82,7 +82,25 @@ async fn warm_rerun_makes_no_lease_and_no_store_request() {
     assert_eq!(n.jobs, [(job, JobState::Succeeded)]);
     let r = c.0.catalog.job(job).await.unwrap().unwrap();
     assert_eq!((r.name.as_deref(), r.git_commit.as_deref()), (Some("nightly"), Some("abc")), "job metadata");
+    assert_eq!(
+        r.bundle.as_deref(),
+        Some(crate::leases::tests::BUNDLE),
+        "fg.jobs.bundle keeps the 64-hex hash"
+    );
     assert!(r.targets.contains("t.y") && r.inputs.contains("\"t\"") && r.ir.is_some(), "{r:?}");
+    // The same op under other constants is another recipe: the coverage does not hold for it.
+    let mut g = fg_logic::ir::GraphSpec::default();
+    g.column("t", "y", &fg_logic::ir::OpSpec::new("f", fg_model::ids::Key([7; 16]), "python", "m:f"), &["x"]);
+    let Some(fg_logic::ir::Node::Column { constants, .. }) = g.nodes.values_mut().next() else { panic!() };
+    *constants = fg_model::ids::Key([1; 16]);
+    let submit = fg_model::rpc::Submit { ir: g.encode(), ..Default::default() };
+    let Reply::Job(other) = c.control(Rpc::Run(Box::new(submit)), vec![]).await.unwrap().reply else {
+        panic!()
+    };
+    assert!(
+        c.0.fleet.lock().unwrap().waiting.iter().flatten().any(|l| l.job == other),
+        "a lease to compute it"
+    );
     // Answers on rpc streams: rows then the end, or one failure with its kind.
     let ask = async |n: u32, rpc: Rpc| {
         let s = link.open(&format!("rpc/{n}")).await.unwrap();
@@ -152,6 +170,12 @@ async fn client_append_by_write_grant() {
         c.0.writers.lock().unwrap().is_empty() && c.0.intake.lock().unwrap().job(w.generation).is_none()
     };
     fg_testkit::eventually(std::time::Duration::from_secs(5), ended).await;
+    // A grant whose publish stream never opens ends within the lease TTL; it holds no intake.
+    let ask = || c.control(Rpc::Append { table: "t".into() }, vec![]);
+    let Reply::Write(unused) = ask().await.unwrap().reply else { panic!("a write grant") };
+    let held = async || c.0.intake.lock().unwrap().job(unused.generation).is_some();
+    fg_testkit::eventually(std::time::Duration::from_secs(5), async || !held().await).await;
+    assert!(!c.0.writers.lock().unwrap().contains_key(&unused.generation));
 }
 
 #[tokio::test]
@@ -202,7 +226,21 @@ async fn diagram_gc_and_retention() {
 async fn retry_selection_and_doctor_checks() {
     let (c, _store) = coordinator().await;
     let job = run(&c).await;
-    let retry = Rpc::Retry { job, only_errors: true, workers: Some(2), filter: Some("attempts > 1".into()) };
+    let text = |v: Vec<&str>| Arc::new(arrow_array::StringArray::from(v)) as arrow_array::ArrayRef;
+    let records = |ids, messages| {
+        let cols = [("_id", ids), ("column", vec!["y", "y"]), ("error_type", vec!["E", "E"])];
+        let cols = cols.into_iter().chain([("message", messages), ("traceback", vec!["", ""])]);
+        RecordBatch::try_from_iter(cols.map(|(c, v)| (c, text(v)))).unwrap()
+    };
+    let (mine, other) =
+        (records(vec!["r1", "r2"], vec!["x is 3", "boom"]), records(vec!["r8", "r9"], vec!["x is 4", "x"]));
+    let parts = [(job, &mine), (JobId(99), &other)];
+    let op = |_: JobId, _: &str| Some("f".to_owned());
+    let change =
+        crate::jobs::errors(&c.0.store, &c.0.catalog, &c.0.blocks, &parts, op).await.unwrap().unwrap();
+    fg_store::tables::commit(&c.0.store, &c.0.catalog, &[change]).await.unwrap();
+    let filter = Some("message LIKE 'x is%'".into());
+    let retry = Rpc::Retry { job, only_errors: true, workers: Some(2), filter };
     let Reply::Job(again) = c.control(retry, vec![]).await.unwrap().reply else { panic!("a job") };
     let (old, new) =
         (c.0.catalog.job(job).await.unwrap().unwrap(), c.0.catalog.job(again).await.unwrap().unwrap());
@@ -211,11 +249,46 @@ async fn retry_selection_and_doctor_checks() {
         let fleet = c.0.fleet.lock().unwrap();
         fleet.waiting.iter().flatten().find(|l| l.job == again).unwrap().options.slice.clone()
     };
-    assert_eq!(slice, [(fg_model::ids::Key([7; 16]), vec![])], "fg.errors has no call to rerun");
+    assert_eq!(
+        slice,
+        [(fg_model::ids::Key([7; 16]), vec!["r1".to_owned()])],
+        "the job's failed rows the filter keeps"
+    );
     let Reply::Doctor(checks) = c.control(Rpc::Doctor, vec![]).await.unwrap().reply else { panic!("checks") };
     let ok = |name: &str| checks.iter().find(|c| c.name == name).map(|c| c.ok);
     assert_eq!(
         [ok("nodes"), ok("budget"), ok("stall"), ok("catalog")],
         [Some(false), Some(true), Some(true), Some(true)]
     );
+}
+
+#[tokio::test]
+async fn secrets_and_store_keys_seal_under_the_state_key() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let key = crate::sealing_key(dir.path()).unwrap();
+    assert_eq!(crate::sealing_key(dir.path()).unwrap(), key, "a restart reads the same key");
+    let mode = std::fs::metadata(dir.path().join("seal.key")).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let (c, _store) = coordinator().await;
+    let value = |v: &str| {
+        let a: arrow_array::ArrayRef = Arc::new(arrow_array::StringArray::from(vec![v]));
+        vec![RecordBatch::try_from_iter([("value", a)]).unwrap()]
+    };
+    let set = || Rpc::SecretSet { name: "api".into() };
+    let keyless = c.control(set(), value("hunter2")).await.unwrap_err().to_string();
+    assert!(keyless.contains("no sealing key"), "{keyless}");
+    c.set_key(key).unwrap();
+    c.control(set(), value("hunter2")).await.unwrap();
+    let row = c.0.catalog.rows::<fg_model::fleet::Secret>(Query::default()).await.unwrap().pop().unwrap();
+    assert!(!row.sealed.windows(7).any(|w| w == b"hunter2"), "stored sealed");
+    assert_eq!(fg_store::seal::unseal(&key, &row.sealed).unwrap(), b"hunter2");
+    assert!(c.0.open_secrets().await.unwrap().contains("api"), "preflight sees it open");
+    let opts = fg_model::rpc::StoreOptions { access_key: Some("AK".into()), ..Default::default() };
+    let store = Rpc::StoreSet { target: "s3://b".into(), org: None, opts };
+    c.control(store, value("SK-secret")).await.unwrap();
+    let Reply::Json(ls) = c.control(Rpc::StoreLs { org: None }, vec![]).await.unwrap().reply else {
+        panic!()
+    };
+    assert!(ls.contains("s3://b") && ls.contains("\"secret\":true") && !ls.contains("SK-secret"), "{ls}");
 }

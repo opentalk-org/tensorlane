@@ -12,6 +12,7 @@
 extern crate fg_deps_dylib;
 
 mod admin;
+pub use admin::sealing_key;
 pub mod blocks;
 mod control;
 pub mod edits;
@@ -103,12 +104,19 @@ pub(crate) struct Shared {
     /// The latest committed round's number, for notices.
     round: AtomicU64,
     config: Config,
+    /// The sealing key (`admin::sealing_key`), set once by the host.
+    key: std::sync::OnceLock<[u8; 32]>,
 }
 
 #[derive(Clone)]
 pub struct Coordinator(Arc<Shared>);
 
 impl Coordinator {
+    /// Sets the key secrets and store keys are sealed with: `sealing_key(state dir)`. Once only.
+    pub fn set_key(&self, key: [u8; 32]) -> Result<()> {
+        self.0.key.set(key).map_err(|_| fg_model::Error::Invalid("the sealing key is already set".into()))
+    }
+
     /// Starts the coordinator over a store and catalog. Jobs a previous host left queued or
     /// running are failed first.
     pub async fn open(store: Store, catalog: Catalog, config: Config) -> Result<Coordinator> {
@@ -134,6 +142,7 @@ impl Coordinator {
             started: AtomicU64::new(0),
             round: AtomicU64::new(0),
             config,
+            key: std::sync::OnceLock::new(),
         });
         tokio::spawn(rounds(Arc::downgrade(&s), s.wake.clone()));
         tokio::spawn(watch(Arc::downgrade(&s)));

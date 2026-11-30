@@ -168,7 +168,9 @@ impl Shared {
         if let Work::Graph(ir) = &lease.work {
             let ir = LeaseIr::decode(ir)?;
             let columns = facts::columns_of(&ir.graph, &ir.run).unwrap_or_default();
-            lease.state = facts::lease_state(&self.catalog, lease.table, &lease.heads, &columns).await?;
+            let op_keys = facts::op_keys(&ir.graph, &ir.run);
+            lease.state =
+                facts::lease_state(&self.catalog, lease.table, &lease.heads, &columns, &op_keys).await?;
         }
         self.intake.lock().unwrap().lease(generation, lease.job, ids);
         Ok(lease)

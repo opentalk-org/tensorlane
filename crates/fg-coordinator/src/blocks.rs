@@ -120,6 +120,11 @@ impl Blocks {
         Ok(JobId(self.next(Counter::Job).await?))
     }
 
+    /// The next commit round: every commit, a round of parts or an edit, has its own.
+    pub async fn round(&self) -> Result<u64> {
+        self.next(Counter::Round).await
+    }
+
     pub async fn generation(&self) -> Result<GenId> {
         Ok(GenId(self.next(Counter::Gen).await?))
     }
