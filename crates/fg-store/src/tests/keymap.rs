@@ -92,11 +92,11 @@ async fn commit_registers_tail_runs() -> Result<()> {
     let pos: ArrayRef = Arc::new(Pos::to_arrow(&[Pos(vec![0]), Pos(vec![1])]));
     let rows = RecordBatch::try_from_iter([("_id", ids), ("_pos", pos)])?;
     let data = crate::tables::write_fragment(&store, t, FileId(16), &rows).await?;
-    let files = vec![data, cells(&store, t).await?];
+    let change = Change { table: t, files: vec![data, cells(&store, t).await?], deletes: vec![], job: None };
     assert!(cache_runs(&store, &catalog, &[key(0)]).await?.is_empty(), "not before the round");
-    commit(&store, &catalog, &[Change { table: t, files: files.clone(), deletes: vec![] }]).await?;
+    commit(&store, &catalog, std::slice::from_ref(&change)).await?;
     let runs = cache_runs(&store, &catalog, &[key(0)]).await?;
-    assert_eq!(runs, [Run::from(&files[1])]);
+    assert_eq!(runs, [Run::from(&change.files[1])]);
     // A fresh store, as on another node, reads the footer from the tail.
     let fresh = Store::new(Arc::new(s.faults.clone()), &s.url)?;
     let hit = lookup::<Loc>(&fresh, &runs, &[key(1)]).await?;

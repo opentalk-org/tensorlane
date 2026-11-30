@@ -21,7 +21,7 @@ async fn system_provider_rows_from_catalog() -> Result<()> {
     let data = RecordBatch::try_from_iter([("_id", ids), ("_pos", pos)])?;
     let f = crate::tables::write_fragment(&store, t, FileId(16), &data);
     let (k1, k2) = (Key::derive(Domain::Op, &[b"1"]), Key::derive(Domain::Op, &[b"2"]));
-    catalog.set_recipe(t, "y", k1).await?;
+    catalog.set_recipe(t, "y", k1, &Default::default()).await?;
     let run = CellRun {
         fragment: FileId(16),
         column: "y".into(),
@@ -33,7 +33,8 @@ async fn system_provider_rows_from_catalog() -> Result<()> {
     };
     let cells = crate::cellrun_io::write(&store, t, FileId(17), &run).await?;
     for files in [vec![f.await?], vec![cells]] {
-        commit(&store, &catalog, &[Change { table: t, files, deletes: vec![] }]).await?;
+        let job = Some(fg_model::ids::JobId(1));
+        commit(&store, &catalog, &[Change { table: t, files, deletes: vec![], job }]).await?;
     }
     let table = async |name| rows(&catalog, name).await.unwrap().unwrap();
     let get = |b: &RecordBatch, cs: &[&str]| cs.iter().map(|c| text(b, c)).collect::<Vec<_>>();
@@ -42,13 +43,13 @@ async fn system_provider_rows_from_catalog() -> Result<()> {
         RecordBatch::from(list.as_struct())
     };
     let versions = table("versions").await;
-    let added = [["t", "t"], ["2", "3"], ["2", "0"]];
-    assert_eq!(get(&versions, &["table_name", "version", "rows"]), added, "rows each one added");
+    let added = [["t", "t"], ["2", "3"], ["2", "0"], ["job-1", "job-1"]];
+    assert_eq!(get(&versions, &["table_name", "version", "rows", "job"]), added, "rows each one added");
     let tables = table("tables").await;
     assert_eq!(get(&tables, &["name", "kind"]), [["t", "u"], ["editable", "editable"]]);
     assert_eq!(text(&tables, "op"), ["NULL", "NULL"], "table ops come with MVP 2 sources");
     assert_eq!(get(&first_columns(&tables), &["name", "type"]), [["y"], ["Int64"]]);
-    catalog.set_recipe(t, "y", k2).await?;
+    catalog.set_recipe(t, "y", k2, &Default::default()).await?;
     let recipes = table("recipes").await;
     assert_eq!(text(&recipes, "op_key"), [k1.to_string(), k2.to_string()]);
     assert_eq!(text(&recipes, "current"), ["false", "true"]);

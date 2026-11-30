@@ -1,0 +1,205 @@
+//! Intake of publish parts. Each generation publishes one stream per table, `(gen, table)`, with
+//! `seq` 1, 2, … Parts wait here until a round commits a prefix of their stream.
+//!
+//! - A resend of a committed seq gets the committed answer before the generation check (D-n1), so
+//!   a node that lost an ack learns it even after its generation was fenced.
+//! - A fence fixes each stream's frontier at what it has received; later parts are refused.
+//! - Acks are cumulative per stream (`committed seq`), and say when the generation's id block is
+//!   half used, so the ack can carry the next block.
+//! - Committed files per generation are a low-water id plus the ids committed above it. Ids are
+//!   used in grant order, so the ids above the low water are those of parts committed ahead of an
+//!   earlier one: at most an outbox window. No state grows with the rows or parts committed.
+
+use crate::blocks::IdGrant;
+use fg_model::ids::{FileId, GenId, JobId, TableId};
+use fg_model::wire::Part;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Answer {
+    Queued,
+    /// The stream is committed up to this seq.
+    Committed(u64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
+pub enum Refusal {
+    #[error("generation {0} is fenced")]
+    Fenced(GenId),
+    #[error("generation {0} holds no lease")]
+    Unknown(GenId),
+    #[error("part {seq} out of order: the stream expects {next}")]
+    Gap { seq: u64, next: u64 },
+}
+
+/// A cumulative ack of one stream.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Ack {
+    pub seq: u64,
+    /// The generation's id block is half used: the ack carries a new block.
+    pub refill: bool,
+}
+
+/// A publish stream `(gen, table)`.
+pub type StreamId = (GenId, TableId);
+
+#[derive(Default)]
+pub(crate) struct Stream {
+    pub(crate) committed: u64,
+    received: u64,
+    /// Received, uncommitted parts in seq order.
+    pub(crate) pending: Vec<Part>,
+}
+
+/// Committed file ids of one generation: every granted id below `low` (in grant order), plus
+/// `above`; `low` is `None` once every granted id is committed.
+#[derive(Default)]
+pub(crate) struct Files {
+    pub(crate) low: Option<u64>,
+    pub(crate) above: BTreeSet<u64>,
+}
+
+struct Gen {
+    job: JobId,
+    fenced: bool,
+    grant: IdGrant,
+    files: Files,
+    /// The highest file id committed.
+    used: u64,
+    asking: bool,
+    streams: BTreeMap<TableId, Stream>,
+    /// The last seq of each stream, once the lease ended.
+    last: Option<BTreeMap<TableId, u64>>,
+}
+
+#[derive(Default)]
+pub struct Intake {
+    gens: HashMap<GenId, Gen>,
+}
+
+impl Intake {
+    /// Opens the streams of a new lease's generation.
+    pub fn lease(&mut self, g_id: GenId, job: JobId, grant: IdGrant) {
+        let files = Files { low: grant.first(), above: BTreeSet::new() };
+        let streams = BTreeMap::new();
+        let g = Gen { job, fenced: false, grant, files, used: 0, asking: false, streams, last: None };
+        self.gens.insert(g_id, g);
+    }
+
+    pub fn accept(&mut self, part: Part) -> Result<Answer, Refusal> {
+        let g = self.gens.get_mut(&part.generation).ok_or(Refusal::Unknown(part.generation))?;
+        let s = g.streams.get(&part.table);
+        let (committed, received) = s.map_or((0, 0), |s| (s.committed, s.received));
+        if part.seq <= committed {
+            return Ok(Answer::Committed(committed));
+        }
+        if part.seq <= received {
+            return Ok(Answer::Queued);
+        }
+        if g.fenced {
+            return Err(Refusal::Fenced(part.generation));
+        }
+        if part.seq != received + 1 {
+            return Err(Refusal::Gap { seq: part.seq, next: received + 1 });
+        }
+        let s = g.streams.entry(part.table).or_default();
+        s.received = part.seq;
+        s.pending.push(part);
+        Ok(Answer::Queued)
+    }
+
+    /// Refuses the generation's parts beyond what it has received.
+    pub fn fence(&mut self, g_id: GenId) {
+        if let Some(g) = self.gens.get_mut(&g_id) {
+            g.fenced = true;
+        }
+    }
+
+    pub fn job(&self, g_id: GenId) -> Option<JobId> {
+        self.gens.get(&g_id).map(|g| g.job)
+    }
+
+    pub fn gens_of(&self, job: JobId) -> Vec<GenId> {
+        self.gens.iter().filter(|(_, g)| g.job == job).map(|(id, _)| *id).collect()
+    }
+
+    /// Records that stream `(gen, table)` is committed up to `seq`, with `files`.
+    pub fn committed(&mut self, g_id: GenId, table: TableId, seq: u64, files: &[FileId]) -> Ack {
+        let g = self.gens.get_mut(&g_id).expect("a committed stream's generation is open");
+        g.streams.entry(table).or_default().committed = seq;
+        for f in files {
+            g.files.above.insert(f.0);
+            g.used = g.used.max(f.0);
+        }
+        while let Some(low) = g.files.low.filter(|l| g.files.above.remove(l)) {
+            g.files.low = g.grant.after(low);
+        }
+        let refill = !g.asking && g.grant.refill_due(FileId(g.used));
+        g.asking |= refill;
+        Ack { seq, refill }
+    }
+
+    /// Records the block an ack carried.
+    pub fn refilled(&mut self, g_id: GenId, ids: Range<u64>) {
+        let Some(g) = self.gens.get_mut(&g_id) else { return };
+        g.files.low = g.files.low.or(Some(ids.start));
+        g.grant.push(ids);
+        g.asking = false;
+    }
+
+    pub fn grant(&self, g_id: GenId) -> Option<&IdGrant> {
+        self.gens.get(&g_id).map(|g| &g.grant)
+    }
+
+    /// Whether file `id` is committed. An id no open generation holds is committed: a generation
+    /// is closed only once all its parts are.
+    pub fn is_committed(&self, id: FileId) -> bool {
+        let Some(g) = self.gens.values().find(|g| g.grant.holds(id)) else { return true };
+        g.files.above.contains(&id.0) || g.files.low.is_none_or(|l| id.0 < l)
+    }
+
+    pub(crate) fn streams(&self) -> impl Iterator<Item = (StreamId, &Stream)> {
+        let streams = self.gens.iter().flat_map(|(id, g)| g.streams.iter().map(move |(t, s)| ((*id, *t), s)));
+        streams.filter(|(_, s)| !s.pending.is_empty())
+    }
+
+    /// Removes the first `n` pending parts of `stream`.
+    pub(crate) fn take(&mut self, (g_id, table): StreamId, n: usize) -> Vec<Part> {
+        let s = self.gens.get_mut(&g_id).and_then(|g| g.streams.get_mut(&table));
+        s.map(|s| s.pending.drain(..n).collect()).unwrap_or_default()
+    }
+
+    /// Bytes of uncommitted cell files of `g_id`.
+    pub fn pending_bytes(&self, g_id: GenId) -> u64 {
+        let Some(g) = self.gens.get(&g_id) else { return 0 };
+        let parts = g.streams.values().flat_map(|s| &s.pending);
+        parts.flat_map(|p| &p.cells).map(|c| c.size).sum()
+    }
+
+    /// Records the last seq of each stream of an ended lease.
+    pub fn end(&mut self, g_id: GenId, last: BTreeMap<TableId, u64>) {
+        if let Some(g) = self.gens.get_mut(&g_id) {
+            g.last = Some(last);
+        }
+    }
+
+    /// Closes and returns every ended generation whose streams are committed to their last seq.
+    pub fn drained(&mut self) -> Vec<(GenId, JobId)> {
+        let done = |g: &Gen| {
+            let committed = |(t, seq): (&TableId, &u64)| g.streams.get(t).map_or(0, |s| s.committed) >= *seq;
+            g.last.as_ref().is_some_and(|last| last.iter().all(committed))
+        };
+        let ids: Vec<GenId> = self.gens.iter().filter(|(_, g)| done(g)).map(|(id, _)| *id).collect();
+        ids.into_iter().map(|id| (id, self.gens.remove(&id).expect("listed").job)).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn files(&self, g_id: GenId) -> &Files {
+        &self.gens[&g_id].files
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/intake.rs"]
+pub(crate) mod tests;

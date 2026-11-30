@@ -1,0 +1,65 @@
+use super::*;
+use arrow_array::RecordBatch;
+use fg_model::ids::Key;
+use fg_model::wire::{CellFile, Round};
+
+/// Part `seq` of stream `(g, t)` providing cell runs `files`.
+pub(crate) fn part(g: u64, t: u64, seq: u64, files: &[u64]) -> Part {
+    let cell = |id: &u64| {
+        let (id, fragment, op_key) = (FileId(*id), FileId(1), Key([1; 16]));
+        let (column, value_type) = ("y".into(), "Int64".into());
+        CellFile { id, fragment, column, op_key, value_type, rows: 1, failed: 0, size: 10, tail: 0..0 }
+    };
+    let errors = RecordBatch::new_empty(std::sync::Arc::new(arrow_schema::Schema::empty()));
+    let (generation, table, voids, deps, round) = (GenId(g), TableId(t), vec![], vec![], Round::Interval);
+    Part { generation, table, seq, cells: files.iter().map(cell).collect(), voids, deps, round, errors }
+}
+
+fn intake() -> Intake {
+    let (mut i, mut ids) = (Intake::default(), IdGrant::default());
+    ids.push(16..32);
+    i.lease(GenId(1), JobId(1), ids);
+    i
+}
+
+#[test]
+fn committed_resend_is_answered_before_the_gen_check() {
+    let mut i = intake();
+    for seq in [1, 2] {
+        assert_eq!(i.accept(part(1, 7, seq, &[15 + seq])), Ok(Answer::Queued));
+    }
+    i.committed(GenId(1), TableId(7), 2, &[FileId(16), FileId(17)]);
+    i.fence(GenId(1));
+    // The node lost the ack and resends: it gets the committed answer, though its gen is fenced.
+    assert_eq!(i.accept(part(1, 7, 2, &[17])), Ok(Answer::Committed(2)));
+    assert_eq!(i.accept(part(1, 7, 1, &[16])), Ok(Answer::Committed(2)));
+}
+
+#[test]
+fn late_parts_of_a_fenced_gen_are_refused() {
+    let mut i = intake();
+    assert_eq!(i.accept(part(1, 7, 1, &[16])), Ok(Answer::Queued));
+    i.fence(GenId(1));
+    assert_eq!(i.accept(part(1, 7, 1, &[16])), Ok(Answer::Queued), "received before the fence");
+    assert_eq!(i.accept(part(1, 7, 2, &[17])), Err(Refusal::Fenced(GenId(1))));
+    assert_eq!(i.accept(part(1, 8, 1, &[18])), Err(Refusal::Fenced(GenId(1))));
+    assert_eq!(i.accept(part(2, 7, 1, &[40])), Err(Refusal::Unknown(GenId(2))));
+    let mut i = intake();
+    assert_eq!(i.accept(part(1, 7, 2, &[16])), Err(Refusal::Gap { seq: 2, next: 1 }));
+}
+
+#[test]
+fn acks_are_cumulative_with_id_refills() {
+    let mut i = intake();
+    for seq in 1..=3 {
+        i.accept(part(1, 7, seq, &[15 + seq])).unwrap();
+    }
+    let ack = i.committed(GenId(1), TableId(7), 3, &[FileId(16), FileId(17), FileId(18)]);
+    assert_eq!(ack, Ack { seq: 3, refill: false }, "one ack for three parts");
+    i.accept(part(1, 7, 4, &[24])).unwrap();
+    let ack = i.committed(GenId(1), TableId(7), 4, &[FileId(24)]);
+    assert_eq!(ack, Ack { seq: 4, refill: true }, "half of 16..32 is used");
+    i.refilled(GenId(1), 32..64);
+    i.accept(part(1, 7, 5, &[25])).unwrap();
+    assert!(!i.committed(GenId(1), TableId(7), 5, &[FileId(25)]).refill);
+}

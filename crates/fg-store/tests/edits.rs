@@ -43,10 +43,10 @@ async fn table(ids: &[&str]) -> Env {
         failed: vec![],
         values: Arc::new(Int64Array::from_iter_values((1..=n).map(|x| 100 * x))),
     };
-    catalog.set_recipe(t, "w", run.op_key).await.unwrap();
+    catalog.set_recipe(t, "w", run.op_key, &Default::default()).await.unwrap();
     let data = tables::write_fragment(&store, t, FileId(16), &rows(&data)).await;
     let cells = cellrun_io::write(&store, t, FileId(17), &run).await;
-    let change = Change { table: t, files: vec![data.unwrap(), cells.unwrap()], deletes: vec![] };
+    let change = Change { table: t, files: vec![data.unwrap(), cells.unwrap()], deletes: vec![], job: None };
     tables::commit(&store, &catalog, &[change]).await.unwrap();
     Env(s, store, catalog, t)
 }

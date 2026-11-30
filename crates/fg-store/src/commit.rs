@@ -11,7 +11,7 @@ use crate::objstore::Store;
 use crate::tables::{FileKind, FileRef, VERSION, write_fragment};
 use arrow_array::RecordBatch;
 use fg_model::formats::CellRun;
-use fg_model::ids::{FileId, RowAddr, TableId};
+use fg_model::ids::{FileId, JobId, RowAddr, TableId};
 use fg_model::record::File;
 use fg_model::{Error, Result};
 use futures::future::try_join_all;
@@ -36,6 +36,8 @@ pub struct Change {
     pub table: TableId,
     pub files: Vec<FileRef>,
     pub deletes: Vec<RowAddr>,
+    /// The job whose output this is; `None` for edits.
+    pub job: Option<JobId>,
 }
 
 /// Commits every change of the round in one catalog transaction.
@@ -153,7 +155,7 @@ async fn manifest(store: &Store, catalog: &Catalog, c: &Change) -> Result<Advanc
         coverage.extend(rows.and_then(|rows| cellrun_io::coverage(c.table, f, rows, None)));
     }
     let rows = new.iter().filter_map(|f| f.physical_rows).sum::<usize>() as u64;
-    Ok(Advance { table: c.table, from: head, to, rows, job: None, files, coverage })
+    Ok(Advance { table: c.table, from: head, to, rows, job: c.job, files, coverage })
 }
 
 /// The Lance fragment of a written data file, its fields mapped to the table's field ids.
@@ -221,7 +223,7 @@ pub async fn reinsert(store: &Store, catalog: &Catalog, e: Reinsert) -> Result<V
         let run = cellrun_io::gather(fragment, column, op_key, &runs, &picked)?;
         written.push(cellrun_io::write(store, t, next()?, &run).await?);
     }
-    let change = Change { table: t, files: written.clone(), deletes: e.delete };
+    let change = Change { table: t, files: written.clone(), deletes: e.delete, job: None };
     commit(store, catalog, &[change]).await?;
     Ok(written)
 }

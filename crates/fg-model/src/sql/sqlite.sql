@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS recipes (
     op_key TEXT NOT NULL,
     job TEXT,
     defined INTEGER NOT NULL,
+    args TEXT NOT NULL,
     PRIMARY KEY (table_id, column_name, op_key)
 );
 

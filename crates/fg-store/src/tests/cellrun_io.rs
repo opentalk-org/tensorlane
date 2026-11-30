@@ -38,10 +38,8 @@ struct Env(#[allow(dead_code)] TempStore, Store, Catalog, TableId);
 impl Env {
     async fn new() -> Result<Env> {
         let s = TempStore::default();
-        let (store, catalog) = (
-            Store::new(Arc::new(s.faults.clone()), &s.url)?,
-            Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await?,
-        );
+        let store = Store::new(Arc::new(s.faults.clone()), &s.url)?;
+        let catalog = Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await?;
         let t = catalog.create_table("t").await?;
         let ids: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
         let pos: ArrayRef = Arc::new(Pos::to_arrow(&[Pos(vec![0]), Pos(vec![1]), Pos(vec![2])]));
@@ -52,7 +50,8 @@ impl Env {
     }
 
     async fn commit(&self, f: FileRef) -> Result<()> {
-        commit(&self.1, &self.2, &[Change { table: self.3, files: vec![f], deletes: vec![] }]).await
+        let (table, files, deletes, job) = (self.3, vec![f], vec![], None);
+        commit(&self.1, &self.2, &[Change { table, files, deletes, job }]).await
     }
 
     /// Writes and commits run `id` of cells under `op` at `offsets`, `failed` failing.
@@ -80,7 +79,7 @@ impl Env {
 #[tokio::test]
 async fn failed_rows_set_the_bitmap_not_values() -> Result<()> {
     let e = Env::new().await?;
-    e.2.set_recipe(e.3, "y", key(1)).await?;
+    e.2.set_recipe(e.3, "y", key(1), &Default::default()).await?;
     e.cells(20, 1, &[0, 1, 2], &[1]).await?;
     let files = e.2.files(e.3, e.2.head(e.3).await?.unwrap()).await?;
     let back = read(&e.1, files.iter().find(|f| f.id == FileId(20)).unwrap()).await?;

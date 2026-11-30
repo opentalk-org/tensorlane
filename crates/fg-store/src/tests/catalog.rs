@@ -8,9 +8,10 @@ async fn sqlite_records_round_trip_and_heads_are_atomic() -> Result<()> {
     let (a, b) = (c.create_table("a").await?, c.create_table("b").await?);
     assert_eq!((c.table_id("b").await?, c.table_id("x").await?), (Some(b), None));
     assert!(c.create_table("a").await.is_err(), "names are unique");
+    assert!(c.table("a", TableKind::Editable).await? == a && c.table("a", TableKind::View).await.is_err());
     let (k1, k2) = (Key([1; 16]), Key([2; 16]));
-    c.set_recipe(a, "y", k1).await?;
-    c.set_recipe(a, "y", k2).await?;
+    c.set_recipe(a, "y", k1, &Default::default()).await?;
+    c.set_recipe(a, "y", k2, &Default::default()).await?;
     let recipes = c.recipes(a).await?.into_iter();
     let recipes: Vec<_> = recipes.map(|r| (r.column_name, r.op_key)).collect();
     assert_eq!(recipes, [("y".into(), k2)]);

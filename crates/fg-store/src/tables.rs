@@ -66,7 +66,7 @@ impl FileRef {
     }
 }
 
-pub(crate) fn file_path(store: &Store, t: TableId, name: &str) -> Path {
+pub fn file_path(store: &Store, t: TableId, name: &str) -> Path {
     Path::from(format!("{}/data/{name}.lance", store.table_path(t)))
 }
 
@@ -191,6 +191,24 @@ pub async fn scan(
     let df = df.sort_by(vec![lance::deps::datafusion::prelude::col("_pos")]).ctx("scan")?;
     let stream = df.execute_stream().await.ctx("scan")?;
     Ok(stream.map_err(|e| Error::Failed(e.to_string())).boxed())
+}
+
+/// The visible rows of `t` at its head with their addresses (`_rowaddr`), data columns only, in
+/// fragment order, filtered by a Lance SQL predicate; for edits.
+pub async fn addressed(
+    store: &Store,
+    catalog: &Catalog,
+    t: TableId,
+    filter: Option<&str>,
+) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+    let Some(v) = catalog.head(t).await? else { return Ok(futures::stream::empty().boxed()) };
+    let ds = store.dataset(t, v).await?;
+    let mut scan = ds.scan();
+    if let Some(f) = filter {
+        scan.filter(f).ctx("scan")?;
+    }
+    let rows = scan.with_row_address().try_into_stream().await.ctx("scan")?;
+    Ok(rows.map_err(|e| Error::Failed(format!("scan: {e}"))).boxed())
 }
 
 /// The rows deleted between versions `from` and `to` of `t`: each address and its `_pos`.

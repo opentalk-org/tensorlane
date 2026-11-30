@@ -5,10 +5,22 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+fg-deps-dylib.workspace = true
 fg-model.workspace = true
 fg-logic.workspace = true
 fg-link.workspace = true
 fg-store.workspace = true
+arrow-array.workspace = true
+arrow-row.workspace = true
+arrow-schema.workspace = true
+futures.workspace = true
+lance.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+fg-testkit.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

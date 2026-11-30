@@ -4,7 +4,9 @@
 
 use crate::Ctx;
 use fg_model::ids::{FileId, JobId, Key, TableId};
-use fg_model::record::{Coverage, File, Head, Job, Recipe, SQLITE_SCHEMA, Table, TableKind, Time, Version};
+use fg_model::record::{
+    Args, Coverage, File, Head, Job, Recipe, SQLITE_SCHEMA, Table, TableKind, Time, Version,
+};
 use fg_model::{Error, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 use sqlx::{query, query_as, raw_sql};
@@ -65,6 +67,20 @@ impl Catalog {
         Ok(id)
     }
 
+    /// Table `name` of `kind`, created when missing; an existing table of another kind is refused.
+    pub async fn table(&self, name: &str, kind: TableKind) -> Result<TableId> {
+        let q = query_as::<_, Table>("SELECT * FROM tables WHERE name = ?").bind(name);
+        match q.fetch_optional(&self.pool).await.ctx("catalog")? {
+            Some(t) if t.kind == kind => Ok(t.id),
+            Some(t) => Err(Error::Invalid(format!("table {name:?} is {:?}, not {kind:?}", t.kind))),
+            None => {
+                let insert = "INSERT INTO tables (name, kind, defined) VALUES (?, ?, ?) RETURNING id";
+                let q = query_as::<_, (TableId,)>(insert).bind(name).bind(kind).bind(now());
+                Ok(q.fetch_one(&self.pool).await.ctx("catalog")?.0)
+            }
+        }
+    }
+
     pub async fn table_id(&self, name: &str) -> Result<Option<TableId>> {
         let q = query_as::<_, (TableId,)>("SELECT id FROM tables WHERE name = ?").bind(name);
         Ok(q.fetch_optional(&self.pool).await.ctx("catalog")?.map(|r| r.0))
@@ -85,11 +101,11 @@ impl Catalog {
         q.fetch_all(&self.pool).await.ctx("catalog")
     }
 
-    /// Makes `op_key` the current recipe of `column`.
-    pub async fn set_recipe(&self, t: TableId, column: &str, op_key: Key) -> Result<()> {
+    /// Makes `op_key` the current recipe of `column`, reading the columns `args`.
+    pub async fn set_recipe(&self, t: TableId, column: &str, op_key: Key, args: &Args) -> Result<()> {
         let sql = "INSERT OR REPLACE INTO recipes VALUES (?, ?, ?, NULL,
-            max(?, coalesce((SELECT max(defined) + 1 FROM recipes), 0)))";
-        let q = query(sql).bind(t).bind(column).bind(op_key).bind(now());
+            max(?, coalesce((SELECT max(defined) + 1 FROM recipes), 0)), ?)";
+        let q = query(sql).bind(t).bind(column).bind(op_key).bind(now()).bind(args);
         q.execute(&self.pool).await.ctx("catalog").map(drop)
     }
 
@@ -176,6 +192,12 @@ impl Catalog {
             }
         }
         tx.commit().await.ctx("catalog")
+    }
+
+    /// Fails every queued or running job: its run ended with the process that hosted it.
+    pub async fn fail_unfinished(&self) -> Result<()> {
+        let sql = "UPDATE jobs SET status = 'failed', finished = ? WHERE status IN ('queued', 'running')";
+        query(sql).bind(now()).execute(&self.pool).await.ctx("catalog").map(drop)
     }
 
     /// Reserves the next `n` values of counter `name`, which starts at 1: the reservation is

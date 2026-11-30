@@ -31,7 +31,7 @@ impl Env {
     }
 
     async fn commit(&self, files: Vec<FileRef>, deletes: Vec<RowAddr>) -> Result<()> {
-        commit(&self.1, &self.2, &[Change { table: self.3, files, deletes }]).await
+        commit(&self.1, &self.2, &[Change { table: self.3, files, deletes, job: None }]).await
     }
 }
 
@@ -73,8 +73,13 @@ async fn a_failed_round_can_be_retried() -> Result<()> {
     e.put(16, &["a"], &[&[1]]).await?;
     let u = e.2.create_table("u").await?;
     let round = [
-        Change { table: e.3, files: vec![e.write(e.3, 17, &["b"], &[&[2]]).await?], deletes: vec![] },
-        Change { table: u, files: vec![e.write(u, 16, &["c"], &[&[1]]).await?], deletes: vec![] },
+        Change {
+            table: e.3,
+            files: vec![e.write(e.3, 17, &["b"], &[&[2]]).await?],
+            deletes: vec![],
+            job: None,
+        },
+        Change { table: u, files: vec![e.write(u, 16, &["c"], &[&[1]]).await?], deletes: vec![], job: None },
     ];
     // t's manifest and u's first (empty) one land; u's second does not.
     let second = format!("{}/_versions/{}.manifest", e.1.table_path(u), u64::MAX - 2);

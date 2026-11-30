@@ -77,7 +77,12 @@ stored_as! {
     FileId: i64, |f| Ok(i64::try_from(f.0)?), |i| Ok(FileId(u64::try_from(i)?));
     JobId: String, |j| Ok(j.to_string()), |s| Ok(s.parse()?);
     Key: String, |k| Ok(k.to_string()), |s| Ok(s.parse()?);
+    Args: String, |a| Ok(serde_json::to_string(&a.0)?), |s| Ok(Args(serde_json::from_str(&s)?));
 }
+
+/// The argument columns a recipe reads, stored as a JSON list.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Args(pub Vec<String>);
 
 #[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
 pub struct Table {
@@ -113,6 +118,7 @@ pub struct Recipe {
     pub op_key: Key,
     pub job: Option<JobId>,
     pub defined: Time,
+    pub args: Args,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]

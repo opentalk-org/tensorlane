@@ -30,7 +30,8 @@ impl Env {
         write.await.unwrap()
     }
     async fn commit(&self, round: Vec<(TableId, Vec<FileRef>)>) -> fg_model::Result<()> {
-        let round = round.into_iter().map(|(table, files)| Change { table, files, deletes: vec![] });
+        let round =
+            round.into_iter().map(|(table, files)| Change { table, files, deletes: vec![], job: None });
         tables::commit(&self.store, &self.catalog, &round.collect::<Vec<_>>()).await
     }
     async fn query(&self, q: &str) -> Vec<String> {
@@ -90,7 +91,7 @@ async fn tail_run_reads_by_range() -> fg_model::Result<()> {
         values: Arc::new(Int64Array::from(vec![10, 20, 30])),
     };
     let cells = cellrun_io::write(&e.store, t, FileId(17), &run).await?;
-    e.catalog.set_recipe(t, "y", op_key).await?;
+    e.catalog.set_recipe(t, "y", op_key, &Default::default()).await?;
     e.commit(vec![(t, vec![data, cells.clone()])]).await?;
     e.s.faults.take_requests();
     let hits = keymap::probe(&e.store, &[&cells], &[keys[1], Key([0; 16])]).await?;

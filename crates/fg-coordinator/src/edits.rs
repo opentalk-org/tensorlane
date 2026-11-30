@@ -1,0 +1,247 @@
+//! Edits of editable tables: define (a literal, synced on redefinition), append, update and
+//! delete. They are the coordinator's own writes, one version each, made under the table's commit
+//! lock (the caller holds it).
+//!
+//! - New rows get `_pos = [block, i]` from a fresh block of the table, so they sort after older
+//!   rows. An update keeps the row's `_pos`.
+//! - An update, an upsert (an appended `_id` that exists) and literal sync delete the old row and
+//!   re-insert it into a new fragment through `fg_store::tables::reinsert`. The re-insert carries
+//!   each cell whose recipe's argument columns did not change; other cells are dropped, so a stale
+//!   in-flight cell lands on the deleted address and is never visible.
+//! - Literal sync keeps the supplied order: it deletes and re-inserts the suffix from the first
+//!   row that differs. An unchanged literal, and an edit naming a missing `_id`, make no version.
+//! - Rows are found by a filtered scan of `_id` that returns their addresses; an edit reads only
+//!   the rows it names, except literal sync, which compares the whole literal.
+
+use crate::blocks::Blocks;
+use arrow_array::cast::AsArray;
+use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, UInt32Array};
+use arrow_schema::{DataType, Field, Schema};
+use fg_model::ids::{FileId, Pos, RowAddr, TableId};
+use fg_model::record::TableKind;
+use fg_model::{Error, Result};
+use fg_store::tables::{self, Carry, Change, Reinsert};
+use fg_store::{catalog::Catalog, objstore::Store};
+use futures::TryStreamExt;
+use lance::deps::datafusion::arrow::compute::{concat_batches, take_record_batch};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+pub struct Ctx<'a> {
+    pub store: &'a Store,
+    pub catalog: &'a Catalog,
+    pub blocks: &'a Blocks,
+}
+
+/// The `_id` values of `rows`, as text; none for no rows (a scan that matched nothing).
+fn ids(rows: &RecordBatch) -> Result<Vec<&str>> {
+    if rows.num_rows() == 0 {
+        return Ok(vec![]);
+    }
+    let col = rows.column_by_name("_id").ok_or_else(|| Error::Invalid("rows need an _id".into()))?;
+    let col = col.as_string_opt::<i32>().ok_or_else(|| Error::Invalid("_id must be strings".into()))?;
+    col.iter().map(|v| v.ok_or_else(|| Error::Invalid("_id is null".into()))).collect()
+}
+
+/// Fails naming the first of `wanted` that `rows` lacks.
+pub fn found(wanted: &[String], rows: &RecordBatch) -> Result<()> {
+    let have: BTreeSet<&str> = ids(rows)?.into_iter().collect();
+    match wanted.iter().find(|w| !have.contains(w.as_str())) {
+        Some(id) => Err(Error::NotFound(format!("_id {id:?}"))),
+        None => Ok(()),
+    }
+}
+
+fn user(name: &str) -> bool {
+    !name.starts_with('_')
+}
+
+fn same(a: &dyn Array, i: usize, b: &dyn Array, j: usize) -> bool {
+    a.slice(i, 1).to_data() == b.slice(j, 1).to_data()
+}
+
+/// The one old row with the values `new` names; the columns it does not name keep theirs.
+pub fn merge(old: &RecordBatch, new: &RecordBatch) -> Result<RecordBatch> {
+    let schema = new.schema();
+    let named: Vec<&Arc<Field>> = schema.fields().iter().filter(|f| user(f.name())).collect();
+    if named.is_empty() {
+        return Err(Error::Invalid("an update needs a value".into()));
+    }
+    let mut columns = old.columns().to_vec();
+    for f in named {
+        let i = old.schema().index_of(f.name());
+        let i = i.map_err(|_| Error::Invalid(format!("no column {:?} to update", f.name())))?;
+        columns[i] = new.column_by_name(f.name()).expect("named by its schema").clone();
+    }
+    Ok(RecordBatch::try_new(old.schema(), columns)?)
+}
+
+/// The first row at which literal `new` differs from the stored `old` (in `_pos` order), on `_id`
+/// and the literal's columns; `None` when they are equal.
+pub fn first_difference(old: &RecordBatch, new: &RecordBatch) -> Option<usize> {
+    let names = |b: &RecordBatch| -> BTreeSet<String> {
+        let fields = b.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
+        fields.into_iter().filter(|n| n == "_id" || user(n)).collect()
+    };
+    if names(old) != names(new) {
+        return Some(0);
+    }
+    let columns: Vec<(&ArrayRef, &ArrayRef)> =
+        names(new).iter().map(|n| (old.column_by_name(n).unwrap(), new.column_by_name(n).unwrap())).collect();
+    let n = old.num_rows().min(new.num_rows());
+    let differs = (0..n).find(|&i| columns.iter().any(|(a, b)| !same(a, i, b, i)));
+    differs.or((old.num_rows() != new.num_rows()).then_some(n))
+}
+
+/// The user columns of row `j` of `new` whose values differ from row `i` of `old`.
+pub fn changed(old: &RecordBatch, i: usize, new: &RecordBatch, j: usize) -> BTreeSet<String> {
+    let schema = new.schema();
+    let cols = schema.fields().iter().enumerate().filter(|(_, f)| user(f.name()));
+    let differ = cols.filter(|(c, f)| match old.column_by_name(f.name()) {
+        Some(a) => !same(a, i, new.column(*c), j),
+        None => true,
+    });
+    differ.map(|(_, f)| f.name().clone()).collect()
+}
+
+/// The recipes (column, argument columns) whose cells a re-insert carries: those reading no
+/// changed column.
+pub fn carried<'a>(
+    recipes: impl IntoIterator<Item = (&'a str, &'a [String])>,
+    changed: &BTreeSet<String>,
+) -> Vec<&'a str> {
+    let keeps = |(_, args): &(&str, &[String])| !args.iter().any(|a| changed.contains(a));
+    recipes.into_iter().filter(keeps).map(|r| r.0).collect()
+}
+
+/// `rows` (`_id` and user columns) with `_pos = [block, i]` after `_id`, checking their ids.
+fn positioned(rows: &RecordBatch, block: i64) -> Result<RecordBatch> {
+    let ids = ids(rows)?;
+    if ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
+        return Err(Error::Invalid("rows repeat an _id".into()));
+    }
+    let pos: Vec<Pos> = (0..ids.len() as i64).map(|i| Pos(vec![block, i])).collect();
+    let pos: ArrayRef = Arc::new(Pos::to_arrow(&pos));
+    let schema = rows.schema();
+    let rest = schema.fields().iter().zip(rows.columns()).filter(|(f, _)| user(f.name()));
+    let (mut fields, mut columns) = (vec![Field::new("_id", DataType::Utf8, false)], vec![]);
+    columns.push(rows.column_by_name("_id").expect("ids checked").clone());
+    fields.push(Field::new("_pos", pos.data_type().clone(), false));
+    columns.push(pos);
+    for (f, c) in rest {
+        fields.push(f.as_ref().clone());
+        columns.push(c.clone());
+    }
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
+}
+
+/// The visible rows of `t` matching `filter`, with `_rowaddr`, in `_pos` order; no rows and no
+/// columns before the table's first version.
+async fn read(cx: &Ctx<'_>, t: TableId, filter: Option<&str>) -> Result<RecordBatch> {
+    let none = RecordBatch::new_empty(Arc::new(Schema::empty()));
+    let Some(_) = cx.catalog.head(t).await? else { return Ok(none) };
+    let batches: Vec<RecordBatch> =
+        tables::addressed(cx.store, cx.catalog, t, filter).await?.try_collect().await?;
+    let Some(first) = batches.first() else { return Ok(none) };
+    let all = concat_batches(&first.schema(), &batches)?;
+    let pos = all.column_by_name("_pos").and_then(|p| p.as_list_opt::<i32>());
+    let pos: &ListArray = pos.ok_or_else(|| Error::Corrupt("rows without _pos".into()))?;
+    let keys = Pos::rows(pos)?;
+    let mut order: Vec<u32> = (0..all.num_rows() as u32).collect();
+    order.sort_by(|a, b| keys.row(*a as usize).cmp(&keys.row(*b as usize)));
+    Ok(take_record_batch(&all, &UInt32Array::from(order))?)
+}
+
+/// `filter` selecting `ids`.
+fn id_filter(ids: &[&str]) -> String {
+    let quoted: Vec<String> = ids.iter().map(|id| format!("'{}'", id.replace('\'', "''"))).collect();
+    format!("_id IN ({})", quoted.join(", "))
+}
+
+fn addrs(rows: &RecordBatch) -> Vec<RowAddr> {
+    let Some(a) = rows.column_by_name("_rowaddr") else { return vec![] };
+    let a = a.as_primitive::<arrow_array::types::UInt64Type>();
+    a.values().iter().map(|a| RowAddr::new(FileId(a >> 32), *a as u32)).collect()
+}
+
+/// `rows` without `_rowaddr`.
+fn stored(rows: &RecordBatch) -> Result<RecordBatch> {
+    let keep: Vec<usize> =
+        (0..rows.num_columns()).filter(|&i| rows.schema().field(i).name() != "_rowaddr").collect();
+    Ok(rows.project(&keep)?)
+}
+
+/// Deletes the rows `old` (with `_rowaddr`) and inserts `new` (with `_pos`) in one version,
+/// carrying the cells of rows whose `_id` is in both.
+async fn write(cx: &Ctx<'_>, t: TableId, old: &RecordBatch, new: RecordBatch) -> Result<()> {
+    let delete = addrs(old);
+    let head = cx.catalog.head(t).await?;
+    if new.num_rows() == 0 || head.is_none() {
+        let mut files = vec![];
+        if new.num_rows() > 0 {
+            let id = FileId(cx.blocks.files(1).await?.start);
+            files.push(tables::write_fragment(cx.store, t, id, &new).await?);
+        }
+        let change = Change { table: t, files, deletes: delete, job: None };
+        return tables::commit(cx.store, cx.catalog, &[change]).await;
+    }
+    let recipes = cx.catalog.recipes(t).await?;
+    let at: HashMap<&str, usize> = ids(old)?.into_iter().zip(0..).collect();
+    let mut carry = vec![];
+    for (j, id) in ids(&new)?.into_iter().enumerate() {
+        let Some(&i) = at.get(id) else { continue };
+        let changed = changed(old, i, &new, j);
+        let recipes = recipes.iter().map(|r| (r.column_name.as_str(), &r.args.0[..]));
+        for column in carried(recipes, &changed) {
+            carry.push(Carry { from: delete[i], to: j as u32, column: column.into() });
+        }
+    }
+    let ids = cx.blocks.files(1 + recipes.len() as u64).await?;
+    let edit = Reinsert { table: t, delete, rows: new, carry, ids };
+    tables::reinsert(cx.store, cx.catalog, edit).await.map(drop)
+}
+
+async fn editable(cx: &Ctx<'_>, table: &str) -> Result<TableId> {
+    let t = cx.catalog.table_id(table).await?;
+    t.ok_or_else(|| Error::NotFound(format!("table {table:?}")))
+}
+
+/// Defines `table` as the literal `rows`, or syncs it to them.
+pub async fn define(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()> {
+    let t = cx.catalog.table(table, TableKind::Editable).await?;
+    let old = read(cx, t, None).await?;
+    let Some(k) = first_difference(&old, rows) else { return Ok(()) };
+    let suffix = positioned(&rows.slice(k, rows.num_rows() - k), cx.blocks.block(t).await?)?;
+    let old = old.slice(k.min(old.num_rows()), old.num_rows() - k.min(old.num_rows()));
+    write(cx, t, &old, suffix).await
+}
+
+/// Appends `rows`; an `_id` that exists replaces its row.
+pub async fn append(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()> {
+    let t = editable(cx, table).await?;
+    let new = positioned(rows, cx.blocks.block(t).await?)?;
+    let old = read(cx, t, Some(&id_filter(&ids(rows)?))).await?;
+    write(cx, t, &old, new).await
+}
+
+/// Sets the values `row` names on the row `id`, keeping its position.
+pub async fn update(cx: &Ctx<'_>, table: &str, id: &str, row: &RecordBatch) -> Result<()> {
+    let t = editable(cx, table).await?;
+    let old = read(cx, t, Some(&id_filter(&[id]))).await?;
+    found(&[id.to_owned()], &old)?;
+    let new = merge(&stored(&old)?, row)?;
+    write(cx, t, &old, new).await
+}
+
+pub async fn delete(cx: &Ctx<'_>, table: &str, ids: &[String]) -> Result<()> {
+    let t = editable(cx, table).await?;
+    let wanted: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let old = read(cx, t, Some(&id_filter(&wanted))).await?;
+    found(ids, &old)?;
+    let change = Change { table: t, files: vec![], deletes: addrs(&old), job: None };
+    tables::commit(cx.store, cx.catalog, &[change]).await
+}
+
+#[cfg(test)]
+#[path = "tests/edits.rs"]
+mod tests;

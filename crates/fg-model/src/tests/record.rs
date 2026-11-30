@@ -44,7 +44,7 @@ async fn catalog_rows_round_trip() {
     q.execute(&mut db).await.unwrap();
     let rows = "INSERT INTO tables VALUES (1, 't', 'editable', 5); INSERT INTO heads VALUES (1, 4);
         INSERT INTO versions VALUES (1, 4, NULL, 5, 2);
-        INSERT INTO recipes VALUES (1, 'y', '02020202020202020202020202020202', 'job-3', 5);";
+        INSERT INTO recipes VALUES (1, 'y', '02020202020202020202020202020202', 'job-3', 5, '[\"x\"]');";
     raw_sql(rows).execute(&mut db).await.unwrap();
     macro_rules! read {
         ($r:ty, $table:literal) => {{
@@ -52,17 +52,12 @@ async fn catalog_rows_round_trip() {
             query_as::<_, $r>(sql).fetch_one(&mut db).await.ok()
         }};
     }
+    let (column_name, op_key, args) = ("y".into(), Key([2; 16]), Args(vec!["x".into()]));
     let want = (
         Some(Table { id: one, name: "t".into(), kind: TableKind::Editable, defined: t }),
         Some(Head { table_id: one, version: 4 }),
         Some(Version { table_id: one, version: 4, job: None, committed: t, rows: 2 }),
-        Some(Recipe {
-            table_id: one,
-            column_name: "y".into(),
-            op_key: Key([2; 16]),
-            job: Some(JobId(3)),
-            defined: t,
-        }),
+        Some(Recipe { table_id: one, column_name, op_key, job: Some(JobId(3)), defined: t, args }),
     );
     let (tables, heads) = (read!(Table, "tables"), read!(Head, "heads"));
     let (versions, recipes) = (read!(Version, "versions"), read!(Recipe, "recipes"));
