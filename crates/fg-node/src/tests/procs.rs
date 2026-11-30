@@ -79,3 +79,25 @@ async fn orphans_of_killed_workers_are_reaped() {
     w.kill().await;
     fg_testkit::eventually(Duration::from_secs(5), async || state(orphan) == 'X').await;
 }
+
+#[tokio::test]
+async fn worker_output_is_captured_by_call_and_never_reaches_the_terminal() {
+    let exe = std::env::current_exe().unwrap().display().to_string();
+    let marks = r"printf '\037fg K start\nhello\n'; printf '\037fg K start\noops\n' >&2; printf '\037fg K end\nout\n'";
+    let script = format!("{marks}; exec \"$0\" --exact {WORKER} --test-threads=1");
+    let argv = ["sh", "-c", &script, &exe].map(str::to_owned).to_vec();
+    let procs = Procs::new(vec![Launcher { lang: "t".into(), argv }], Duration::from_secs(60)).unwrap();
+    let w = procs.take("t").await.unwrap();
+    let mut got = vec![];
+    fg_testkit::eventually(Duration::from_secs(5), async || {
+        got.extend(procs.logs().into_iter().map(|l| (l.call, l.stream, l.line, l.process == w.pid())));
+        got.iter().any(|l| l.2 == "out")
+    })
+    .await;
+    let k = || Some("K".to_owned());
+    for line in [(k(), "stdout", "hello"), (k(), "stderr", "oops"), (None, "stdout", "out")] {
+        assert!(got.contains(&(line.0, line.1, line.2.into(), true)), "{got:?}");
+    }
+    assert!(!got.iter().any(|l| l.2.contains("\x1ffg")), "markers are not log lines");
+    w.kill().await;
+}

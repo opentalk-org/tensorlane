@@ -3,22 +3,28 @@
 //! `TMPDIR`; the directory goes when the call's `CallDir` drops, which happens when its call stream
 //! closes or the call is cancelled. A node removes everything under its root at startup (no call is
 //! alive then), and `sweep` (`fg cache gc`) removes what no live call holds, such as the files of
-//! a worker that died while its node ran on.
+//! a worker that died while its node ran on. A worker's stdout and stderr are captured here too,
+//! line by line, attributed to the call its marks bracket them in (`fg.logs`).
 
 use crate::budget::Gate;
-use crate::procs::{Tag, Worker};
+use crate::procs::{Shared, Tag, Worker};
 use fg_link::{Link, Stream};
 use fg_model::ids::Key;
 use fg_model::wire::{Call, Init, Mark, Msg};
 use fg_model::{Error, Result};
 use futures::future::BoxFuture;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::marker::PhantomData;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+/// A longer worker output line is split.
+const LINE_MAX: u64 = 64 << 10;
+/// Stderr lines kept per worker for its spawn and loss errors.
+const TAIL: usize = 20;
 /// Open calls per slot unless `depth` says otherwise: concurrency 1 × 4 (K2).
 const IN_FLIGHT: usize = 4;
 
@@ -190,7 +196,6 @@ impl<'a> Slots<'a> {
 
     /// Opens an actor's stream and sends its `Init`; its `ActorCall`s follow on it, and a raised
     /// method call does not end it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "R9: the actor and class-op host (N-chain, N-cell)"))]
     pub(crate) async fn actor(&self, init: Init) -> Result<CallStream> {
         let mut stream = self.open(Some((init.instance, init)), None).await?;
         stream.actor = true;
@@ -324,8 +329,60 @@ impl CallStream {
         };
         match oom {
             true => Error::Oom(format!("the worker went over its memory limit: {e}")),
-            false => Error::Transient(format!("the worker is lost: {e}")),
+            false => Error::Transient(format!(
+                "the worker is lost: {e}{}",
+                self.tag.as_ref().map(|t| t.tail()).unwrap_or_default()
+            )),
         }
+    }
+}
+
+/// One line a worker wrote on stdout or stderr, attributed to the call its capture marks
+/// (`\x1ffg <call key> start|end`) bracket it in: an `fg.logs` row before job and op.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LogLine {
+    pub call: Option<String>,
+    pub worker: String,
+    pub process: u32,
+    /// Microseconds since the Unix epoch.
+    pub time: i64,
+    pub stream: &'static str,
+    pub line: String,
+}
+
+/// Reads one output pipe of a worker to its end, so the worker never blocks on it and nothing
+/// reaches the node's terminal: marks set the line's call, other lines go to `shared`'s log.
+pub(crate) async fn capture(
+    pipe: OwnedFd,
+    stream: &'static str,
+    (worker, process): (String, u32),
+    shared: Weak<Shared>,
+    tail: Arc<Mutex<VecDeque<String>>>,
+) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    let Ok(pipe) = tokio::net::unix::pipe::Receiver::from_owned_fd(pipe) else { return };
+    let (mut pipe, mut call, mut buf) = (tokio::io::BufReader::new(pipe), None, vec![]);
+    while matches!((&mut pipe).take(LINE_MAX).read_until(b'\n', &mut buf).await, Ok(1..)) {
+        let line = String::from_utf8_lossy(buf.strip_suffix(b"\n").unwrap_or(&buf)).into_owned();
+        buf.clear();
+        if let Some(mark) = line.strip_prefix("\x1ffg ") {
+            match mark.rsplit_once(' ') {
+                Some((key, "start")) => call = Some(key.to_owned()),
+                Some((_, "end")) => call = None,
+                _ => {}
+            }
+            continue;
+        }
+        if stream == "stderr" {
+            let mut tail = tail.lock().unwrap();
+            (tail.len() == TAIL).then(|| tail.pop_front());
+            tail.push_back(line.clone());
+        }
+        let Some(shared) = shared.upgrade() else { continue };
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_micros() as i64);
+        shared.log(LogLine { call: call.clone(), worker: worker.clone(), process, time, stream, line });
     }
 }
 

@@ -331,7 +331,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `rows_are_pushed_to_each_follower_on_its_edge` (O-D5) — `Push` opens `edge/<writer>/<table>/<follower>`; a follower that leaves is closed.
 - `a_follower_that_never_reads_is_failed_and_the_output_goes_on` (O-D5) — a full edge fails, so the follower replays from the store.
 
-`crates/fg-node/src/tests/procs.rs` — **81 lines**
+`crates/fg-node/src/tests/procs.rs` — **103 lines**
 - `spawn_sets_session_deathsig_and_oom_score` — `setsid`, `PDEATHSIG` and `oom_score_adj=1000` are set; the node is the subreaper.
 - `slots_are_reused_and_idle_ones_exit` — the process table reuses slots across jobs and reaps idle ones.
 
@@ -596,9 +596,6 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `graph_rejects_input_mutation` — adding, replacing or deleting an input column fails and leaves the table unchanged, even when the wiring function raises later (api-consistency §2).
 - `graph_returns_the_wiring_result` — the result is unchanged, and tables created inside still work.
 
-`python/tests/test_bundle.py` — **95 lines** (from P's unused Python test headroom)
-- `bundle_holds_reached_modules_and_is_reproducible` — same code gives the same bytes and hash; imports of reached modules are included; `__main__` loads as `__fg_main__` on the worker.
-
 `python/tests/test_worker_streams.py` — **72 lines**
 - `each_iter_opens_a_pass` — the worker records a pass per `iter()` with consumed offsets.
 - `checkpoint_is_the_last_yield_of_the_resume_type` — a later yield of another type does not replace it.
@@ -606,7 +603,9 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 
 `python/tests/test_bundle.py` — **95 lines**
 - `run_uploads_the_reached_source_and_lockfile_as_one_canonical_tar_zst` — `run` packs the reached source and the lockfile as one canonical tar.zst blob, named by its hash.
-- `worker_loads_a_main_script_from_the_bundle` — a worker started from an unpacked bundle imports ops defined in a `__main__` script.
+- `worker_unpacks_the_bundle_once_and_loads_a_main_script_from_it` — a worker unpacks a bundle once per hash and imports ops defined in a `__main__` script (as `__fg_main__`).
+- `sql_and_get_send_the_definitions_no_run_has_submitted` — `sql` and `get` carry the handle's pending IR (definitions.md:61).
+- `run_meta_names_the_git_commit_and_a_hash_of_uncommitted_changes` — `JobMeta.git_commit` and `git_dirty_hash` (fg.jobs).
 
 ### MVP 3 · Unit, Rust — 885 lines, 26 tests
 
@@ -647,7 +646,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `parents_stream_chunks_in_order_and_a_retry_rewrites_nothing_it_sent` — chunks leave in parent and `_pos` order.
 - `a_deleted_parent_voids_its_children_running_ended_or_committed` — a running call stops; ended and committed children are voided.
 
-`crates/fg-node/src/tests/range.rs` — **197 lines**
+`crates/fg-node/src/tests/range.rs` — **230 lines**
 - `range_driver_closes_links_and_restarts_after_one` — links close only at checkpoints, end of pass or end of input, never at batch boundaries; a restart in the job keeps its block, voids `[block, >k]` and continues at k+1.
 - `link_part_depends_on_everything_read` (§4 #8) — a link part names every live file its read ranges passed.
 - `retry_policy_by_split` — per-row failed rows retry up to `retries`; a stream restarts after its last committed link.
@@ -788,7 +787,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `fg_worker_scale_grows_and_drains_without_killing_calls` — scaling 2→4→1 during a job adds processes, then drains the excess; every call has one attempt and every row commits once (benchmarks.md "Scale 32→52 and 56→32", scaled).
 - `fg_cluster_rm_drains_and_disconnects_a_node` — the node gets no new lease, its leases move, every row commits once, then it disconnects and its token is refused.
 
-`tests/test_gpu.py` — **102 lines** (`@requires_gpu`)
+`tests/test_gpu.py` — **80 lines** (`@requires_gpu`)
 - `cuda_tensors_pass_between_local_ops_by_ipc` — a CUDA tensor from one op reaches the next op on the same machine as a tensor on the same device, with no device-to-host copy counted; an unstored column never leaves the GPU.
 - `stored_and_remote_reads_get_one_host_copy` — the stored cell, SQL and a reader on another node get equal host values from one copy per value.
 - `device_refs_release_and_never_leak` — after the job, and after a reader crashes mid-call, the producer's GPU memory returns to its baseline; a producer killed before its reader opens the ref makes the reader retry and succeed.

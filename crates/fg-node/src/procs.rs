@@ -10,14 +10,15 @@
 
 use crate::budget::Watched;
 use crate::env::Launch;
-pub(crate) use crate::tmpdir::{CallStream, Slots, Start};
+use crate::tmpdir::capture;
+pub(crate) use crate::tmpdir::{CallStream, LogLine, Slots, Start};
 use fg_link::{Carrier, Link, Listener};
 use fg_model::wire::WorkerState;
 use fg_model::{Error, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
@@ -25,6 +26,8 @@ use std::time::{Duration, Instant};
 use tokio::io::unix::AsyncFd;
 /// Time a stopped worker gets between SIGTERM and SIGKILL.
 const GRACE: Duration = Duration::from_secs(2);
+/// Captured log lines held for the engine; past this, lines are dropped and counted.
+const LOG_QUEUE: usize = 4096;
 /// How long a lost call waits for its worker's exit status (the stream closes as it exits).
 const EXIT_WAIT: Duration = Duration::from_millis(500);
 
@@ -71,9 +74,21 @@ pub(crate) struct Tag {
     foreign: AtomicBool,
     /// A pidfd of the process, for its exit status.
     exit: OwnedFd,
+    /// Its last stderr lines.
+    tail: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl Tag {
+    /// The worker's last stderr lines, for an error message.
+    pub(crate) fn tail(&self) -> String {
+        let tail = self.tail.lock().unwrap();
+        if tail.is_empty() {
+            String::new()
+        } else {
+            format!("; its stderr ended:\n{}", Vec::from(tail.clone()).join("\n"))
+        }
+    }
+
     /// The worker died of a SIGKILL the node did not send: the kernel's or the cgroup's OOM killer.
     /// Waits a moment for the exit, since a call stream closes as its process exits.
     pub(crate) async fn killed_elsewhere(&self) -> bool {
@@ -122,9 +137,37 @@ pub(crate) struct Shared {
     /// The sessions of spawned workers (each worker leads its own) that may still hold a process.
     pub(crate) sessions: Mutex<BTreeSet<u32>>,
     pub(crate) watched: Mutex<Watched>,
+    /// Captured output lines not yet taken, and how many were dropped since the last take.
+    logs: Mutex<(VecDeque<LogLine>, u64)>,
+}
+
+impl Shared {
+    pub(crate) fn log(&self, line: LogLine) {
+        let mut logs = self.logs.lock().unwrap();
+        match logs.0.len() < LOG_QUEUE {
+            true => logs.0.push_back(line),
+            false => logs.1 += 1,
+        }
+    }
 }
 
 impl Procs {
+    /// The captured worker output lines since the last call, oldest first; a gap of dropped lines
+    /// is one line saying how many.
+    #[cfg_attr(not(test), expect(dead_code, reason = "N-cell: the Sink publishes them to fg.logs"))]
+    pub(crate) fn logs(&self) -> Vec<LogLine> {
+        let (lines, dropped) = std::mem::take(&mut *self.shared.logs.lock().unwrap());
+        let gap = (dropped > 0).then(|| LogLine {
+            call: None,
+            worker: String::new(),
+            process: 0,
+            time: 0,
+            stream: "stderr",
+            line: format!("fieldgraph: {dropped} worker log lines dropped (the log queue was full)"),
+        });
+        gap.into_iter().chain(lines).collect()
+    }
+
     /// Makes this process the subreaper of the workers it spawns, and reaps their orphans every
     /// `REAP`; it needs a tokio runtime.
     pub fn new(launchers: Vec<Launcher>, idle: Duration) -> Result<Procs> {
@@ -227,9 +270,23 @@ impl Procs {
         let listener = Listener::bind(&socket, Carrier::Memfd).await?;
         let mut cmd = Command::new(launch.python.as_deref().unwrap_or(launcher.argv[0].as_ref()));
         cmd.args(&launcher.argv[1..]).envs(launch.vars.iter().cloned()).env(fg_link::WORKER_ENV, &socket);
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         unsafe { cmd.pre_exec(crate::budget::isolate) };
         let failed = |e: &dyn std::fmt::Display| Error::Failed(format!("worker {lang}: {e}"));
-        let child = cmd.spawn().map_err(|e| failed(&e))?;
+        let mut child = cmd.spawn().map_err(|e| failed(&e))?;
+        let (name, tail) =
+            (launch.name.clone().unwrap_or_else(|| lang.to_owned()), Arc::<Mutex<_>>::default());
+        let who = (name.clone(), child.id());
+        let out = child
+            .stdout
+            .take()
+            .map(|o| capture(o.into(), "stdout", who.clone(), Arc::downgrade(&self.shared), tail.clone()));
+        let err = child
+            .stderr
+            .take()
+            .map(|e| capture(e.into(), "stderr", who, Arc::downgrade(&self.shared), tail.clone()));
+        out.map(tokio::spawn);
+        let err = err.map(tokio::spawn);
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) };
         let fd = match fd >= 0 {
             true => unsafe { OwnedFd::from_raw_fd(fd as i32) },
@@ -239,15 +296,20 @@ impl Procs {
         let exited = unsafe { AsyncFd::register(fd) }.map_err(|e| failed(&e))?;
         let link = tokio::select! {
             link = listener.accept() => link,
-            _ = exited.readable() => Err(failed(&"exited before dialing")),
+            _ = exited.readable() => {
+                drop(tokio::time::timeout(EXIT_WAIT, async { if let Some(e) = err { drop(e.await) } }).await);
+                let tail = Vec::from(tail.lock().unwrap().clone()).join("\n");
+                Err(failed(&format!("exited before dialing; its stderr ended:\n{tail}")))
+            }
         };
         drop(std::fs::remove_file(&socket));
         let (pid, seq, lang, launch) =
             (child.id(), self.spawned.load(Relaxed), lang.to_owned(), launch.clone());
-        let (name, limit) = (launch.name.clone().unwrap_or_else(|| lang.clone()), launch.memory.into());
+        let limit = launch.memory.into();
         let (oom, draining, killed, foreign) = Default::default();
         let exit = exited.get_ref().try_clone().map_err(|e| failed(&e))?;
-        let tag = Arc::new(Tag { name, lang, launch, pid, seq, limit, oom, draining, killed, foreign, exit });
+        let tag =
+            Arc::new(Tag { name, lang, launch, pid, seq, limit, oom, draining, killed, foreign, exit, tail });
         self.shared.tags.lock().unwrap().push(Arc::downgrade(&tag));
         Ok(Worker { child, exited, link: Arc::new(link?), tag })
     }
