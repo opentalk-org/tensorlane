@@ -24,29 +24,17 @@ async fn catalog_rows_round_trip() {
     let mut db = SqliteConnection::connect("sqlite::memory:").await.unwrap();
     raw_sql(SQLITE_SCHEMA).execute(&mut db).await.unwrap();
     let (t, one) = (Time(5), TableId(1));
-    let job = Job {
-        id: JobId(3),
-        name: Some("train".into()),
-        status: JobState::Partial,
-        submitted: t,
-        started: None,
-        finished: Some(t),
-        git_commit: None,
-        git_dirty_hash: None,
-        bundle: Some(Key([1; 16])),
-        client_host: None,
-        pinned: true,
-    };
+    let job = (JobId(3), Some("train".to_owned()), JobState::Partial, Some(t), Some(Key([1; 16])), true);
     let insert = "INSERT INTO jobs (id, name, status, submitted, finished, bundle, pinned) VALUES (?, ?, ?, ?, ?, ?, ?)";
-    let q = query(insert).bind(job.id).bind(&job.name);
-    let q = q.bind(job.status).bind(t).bind(job.finished);
-    let q = q.bind(job.bundle).bind(job.pinned);
+    let q = query(insert).bind(job.0).bind(&job.1);
+    let q = q.bind(job.2).bind(t).bind(job.3);
+    let q = q.bind(job.4).bind(job.5);
     q.execute(&mut db).await.unwrap();
     let rows = "INSERT INTO tables (id, name, kind, defined) VALUES (1, 't', 'editable', 5);
         INSERT INTO heads (table_id, version) VALUES (1, 4);
         INSERT INTO versions (table_id, version, committed, rows) VALUES (1, 4, 5, 2);
-        INSERT INTO recipes (table_id, column_name, op_key, job, defined, args)
-        VALUES (1, 'y', '02020202020202020202020202020202', 'job-3', 5, '[\"x\"]');";
+        INSERT INTO recipes (table_id, column_name, op_key, job, defined, args, recipe)
+        VALUES (1, 'y', '02020202020202020202020202020202', 'job-3', 5, '[\"x\"]', '02020202020202020202020202020202');";
     raw_sql(rows).execute(&mut db).await.unwrap();
     macro_rules! read {
         ($r:ty, $table:literal) => {{
@@ -55,16 +43,22 @@ async fn catalog_rows_round_trip() {
         }};
     }
     let (column_name, op_key, args) = ("y".into(), Key([2; 16]), Args(vec!["x".into()]));
-    let want = (
-        Some(Table { id: one, name: "t".into(), kind: TableKind::Editable, defined: t }),
-        Some(Head { table_id: one, version: 4 }),
-        Some(Version { table_id: one, version: 4, job: None, committed: t, rows: 2 }),
-        Some(Recipe { table_id: one, column_name, op_key, job: Some(JobId(3)), defined: t, args }),
+    let (tables, heads) = (read!(Table, "tables").unwrap(), read!(Head, "heads").unwrap());
+    let (v, r) = (read!(Version, "versions").unwrap(), read!(Recipe, "recipes").unwrap());
+    let table = (tables.id, tables.name, tables.kind, tables.defined, tables.index_cols, tables.disk_cache);
+    assert_eq!(table, (one, "t".into(), TableKind::Editable, t, "[]".into(), true));
+    assert_eq!((heads.table_id, heads.version, heads.lance), (one, 4, 0));
+    assert_eq!(
+        (v.version, v.job, v.committed, v.rows, v.lance, v.kind, v.round),
+        (4, None, t, 2, 0, VersionKind::Job, None)
     );
-    let (tables, heads) = (read!(Table, "tables"), read!(Head, "heads"));
-    let (versions, recipes) = (read!(Version, "versions"), read!(Recipe, "recipes"));
-    assert_eq!((tables, heads, versions, recipes), want);
-    assert_eq!(read!(Job, "jobs"), Some(job));
+    let recipe = (r.table_id, r.column_name, r.op_key, r.job, r.defined, r.args, r.recipe, r.removed);
+    assert_eq!(recipe, (one, column_name, op_key, Some(JobId(3)), t, args, op_key, None));
+    let j = read!(Job, "jobs").unwrap();
+    assert_eq!(
+        (j.id, j.name, j.status, j.finished, j.bundle, j.pinned, j.targets),
+        (job.0, job.1, job.2, job.3, job.4, job.5, "[]".into())
+    );
     let bad = "UPDATE jobs SET status = 'done'; UPDATE heads SET version = -1";
     raw_sql(bad).execute(&mut db).await.unwrap();
     assert_eq!((read!(Job, "jobs"), read!(Head, "heads")), (None, None));

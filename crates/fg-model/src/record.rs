@@ -35,6 +35,20 @@ pub enum TableKind {
     Editable,
     Op,
     View,
+    /// A Lance system dataset written through publish (`fg.errors`, `fg.calls`, `fg.logs`).
+    System,
+}
+
+/// What made a table version (catalog `versions.kind`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize, Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "text", rename_all = "lowercase")]
+pub enum VersionKind {
+    #[default]
+    Job,
+    Edit,
+    Restore,
+    System,
 }
 
 /// A catalog column type stored as `$repr`, converted with `$to` and `$from`.
@@ -84,23 +98,37 @@ stored_as! {
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct Args(pub Vec<String>);
 
-#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
+/// A table, view or system dataset of project `project_id`; `index_cols` is a JSON list,
+/// `definition` the view SQL or actor op JSON, `literal` the digest of a literal table (O-D9).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, sqlx::FromRow)]
 pub struct Table {
     pub id: TableId,
     pub name: String,
     pub kind: TableKind,
     pub defined: Time,
+    pub project_id: i64,
+    pub store: Option<String>,
+    pub doc: Option<String>,
+    pub index_cols: String,
+    pub disk_cache: bool,
+    pub owner: Option<String>,
+    pub definition: Option<String>,
+    pub dropped: Option<Time>,
+    pub literal: Option<Key>,
 }
 
-/// The visibility point: the committed version of each table.
-#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
+/// The visibility point: the committed version of each table, and the Lance version under it
+/// (a round of cell runs only moves `version`, O-D1).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, sqlx::FromRow)]
 pub struct Head {
     pub table_id: TableId,
     #[sqlx(try_from = "i64")]
     pub version: u64,
+    #[sqlx(try_from = "i64")]
+    pub lance: u64,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, sqlx::FromRow)]
 pub struct Version {
     pub table_id: TableId,
     #[sqlx(try_from = "i64")]
@@ -109,6 +137,10 @@ pub struct Version {
     pub committed: Time,
     #[sqlx(try_from = "i64")]
     pub rows: u64,
+    #[sqlx(try_from = "i64")]
+    pub lance: u64,
+    pub kind: VersionKind,
+    pub round: Option<i64>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, sqlx::FromRow)]
@@ -119,9 +151,13 @@ pub struct Recipe {
     pub job: Option<JobId>,
     pub defined: Time,
     pub args: Args,
+    /// The recipe key (op key and constants).
+    pub recipe: Key,
+    pub removed: Option<Time>,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
+/// A job; `ir` is the blob hash of its `Submit`, `targets`, `inputs`, `options` and `workers` JSON.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, sqlx::FromRow)]
 pub struct Job {
     pub id: JobId,
     pub name: Option<String>,
@@ -134,6 +170,13 @@ pub struct Job {
     pub bundle: Option<Key>,
     pub client_host: Option<String>,
     pub pinned: bool,
+    pub project_id: i64,
+    pub ir: Option<String>,
+    pub targets: String,
+    pub inputs: String,
+    pub options: String,
+    pub workers: String,
+    pub error: Option<String>,
 }
 
 /// A committed file: a fragment (`fragment == id`) or a cell run of `column_name` under `op_key`
@@ -155,6 +198,12 @@ pub struct File {
     pub tail_start: u64,
     #[sqlx(try_from = "i64")]
     pub tail_end: u64,
+    #[sqlx(try_from = "i64")]
+    pub size: u64,
+    /// The first version without this file.
+    pub retired: Option<i64>,
+    /// JSON list of the file's other tail runs (`TailRun`).
+    pub extra: String,
 }
 
 /// Every row of `fragment` has a cell of `column_name` under `op_key`, computed from `files_read`
@@ -167,6 +216,7 @@ pub struct Coverage {
     pub op_key: Key,
     pub files_read: String,
     pub sample: Option<String>,
+    pub recipe: Key,
 }
 
 /// What a stateful call is (catalog `chains.kind`).
