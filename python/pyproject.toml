@@ -16,6 +16,7 @@ manifest-path = "../crates/fg-py/Cargo.toml"
 module-name = "fieldgraph._native"
 python-source = "."
 features = ["extension-module"]
+profile = "dev"
 
 [tool.ruff]
 line-length = 110
