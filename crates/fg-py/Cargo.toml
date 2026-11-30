@@ -17,6 +17,7 @@ fg-embed.workspace = true
 arrow-array.workspace = true
 arrow-pyarrow.workspace = true
 pyo3.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 
 [features]

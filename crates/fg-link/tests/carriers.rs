@@ -93,3 +93,16 @@ async fn memfd_ref_crosses_processes_without_copy() {
     assert!(s.recv().await.unwrap().is_none());
     assert!(child.wait().unwrap().success());
 }
+
+#[tokio::test]
+async fn device_refs_are_held_until_released_or_the_end() {
+    let (a, b) = pair(Carrier::Mem(Faults::default())).await.unwrap();
+    let tx = a.open("call/1").await.unwrap();
+    let rx = b.accept().await.unwrap();
+    [1, 2, 3].into_iter().for_each(|id| tx.hold_device(id));
+    rx.send(Msg::Release(2)).await.unwrap();
+    assert_eq!(tx.released().await, [2], "the reader released 2");
+    rx.close().await;
+    assert_eq!(tx.released().await, [1, 3], "closing releases the rest");
+    assert!(tx.released().await.is_empty() && tx.recv().await.unwrap().is_none());
+}

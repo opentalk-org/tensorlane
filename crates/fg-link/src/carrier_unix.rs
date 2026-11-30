@@ -59,7 +59,7 @@ pub(crate) async fn dial(socket: UnixStream) -> Result<Link> {
 fn start(socket: UnixStream, arena: Option<Arena>, theirs: Option<Arc<Mapped>>, side: u64) -> Link {
     let (r, w) = socket.into_split();
     let arena = arena.map(Arc::new);
-    let writer = Writer::new(Box::new(w), arena.clone());
+    let writer = Writer::new(vec![Box::new(w)], arena.clone());
     let (link, inlet) = Link::new(Out::Socket(writer), side, Faults::default());
     tokio::spawn(async move {
         let Err(e) = read(r, &inlet, arena.as_deref(), theirs).await;
@@ -70,7 +70,7 @@ fn start(socket: UnixStream, arena: Option<Arena>, theirs: Option<Arc<Mapped>>, 
 }
 
 /// Delivers frames until the socket ends or sends a bad frame.
-async fn read(
+pub(crate) async fn read(
     mut r: impl AsyncRead + Unpin,
     inlet: &Inlet,
     mine: Option<&Arena>,

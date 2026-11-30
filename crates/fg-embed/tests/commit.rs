@@ -5,7 +5,7 @@ use arrow_array::{cast::AsArray, types::Int64Type};
 use fg_embed::{Config, Embed};
 use fg_link::{Fault, Link};
 use fg_logic::ir::{GraphSpec, OpSpec};
-use fg_model::{ids::Key, record::JobState, wire::Msg};
+use fg_model::{ids::Key, record::JobState, wire::Mark, wire::Msg};
 use fg_node::Launcher;
 use fg_store::{catalog::Catalog, objstore::Store};
 use fg_testkit::{Op, Request, TempStore, eventually};
@@ -22,12 +22,14 @@ async fn worker() {
     let link = Link::dial(path.as_ref()).await.unwrap();
     while let Some(stream) = link.accept().await {
         tokio::spawn(async move {
-            while let Some(Msg::Call(call)) = stream.recv().await.unwrap() {
+            // K2: one call per stream, ended by `Mark::End`.
+            if let Ok(Some(Msg::Call(call))) = stream.recv().await {
                 let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos() as i64;
                 let y = (0..call.args.num_rows() as i64).map(|i| now + i);
                 let y: ArrayRef = Arc::new(Int64Array::from_iter_values(y));
                 let y = RecordBatch::try_from_iter([("y", y)]).unwrap();
                 stream.send(Msg::Batch(y)).await.unwrap();
+                stream.send(Msg::Mark(Mark::End)).await.unwrap();
             }
         });
     }
@@ -127,12 +129,12 @@ async fn stale_inflight_cell_after_update_is_never_visible() {
     let e = open("stale_inflight_cell_after_update_is_never_visible", ROUND).await;
     e.define("t", &[("a", 1), ("b", 2), ("c", 3)]).await;
     let g = stamp("t");
-    e.p.links().inject("publish/stamp/", Fault::Hold);
+    e.p.links().inject("publish/", Fault::Hold);
     let job = e.p.run(&g).await.unwrap();
-    eventually(DEADLINE, async || e.p.links().held("publish/stamp/") > 0).await;
+    eventually(DEADLINE, async || e.p.links().held("publish/") > 0).await;
     // b's cell is computed for x = 2 and lands after b was re-inserted with x = 5.
     e.p.update("t", "b", rows(&[("b", 5)])).await.unwrap();
-    e.p.links().clear("publish/stamp/");
+    e.p.links().clear("publish/");
     assert_eq!(e.p.wait(&job).await.unwrap(), JobState::Succeeded);
     let q = "SELECT CASE WHEN y IS NULL THEN '-' ELSE 'y' END FROM t ORDER BY _pos";
     assert_eq!(e.sql(q).await, ["y", "-", "y"]);
@@ -164,16 +166,20 @@ async fn late_round_orders_by_position() {
     let e = open("late_round_orders_by_position", ROUND).await;
     e.define("a", &[("1", 1), ("2", 2)]).await;
     e.define("b", &[("3", 3), ("4", 4)]).await;
-    let mut g = GraphSpec::default();
-    g.write("merged", "a");
-    g.write("merged", "b");
-    // a's rows rank first, but its part is held until b's part has committed.
-    e.p.links().inject("publish/a/", Fault::Hold);
-    let job = e.p.run(&g).await.unwrap();
-    let count = "SELECT CAST(count(*) AS VARCHAR) FROM merged";
-    eventually(DEADLINE, async || e.sql(count).await == ["2"]).await;
-    e.p.links().clear("publish/a/");
-    assert_eq!(e.p.wait(&job).await.unwrap(), JobState::Succeeded);
-    let x = e.get("merged", "x").await;
-    assert_eq!(x, [1, 2, 3, 4].map(Some));
+    let (mut from_a, mut from_b) = (GraphSpec::default(), GraphSpec::default());
+    (from_a.write("merged", "a"), from_b.write("merged", "b"));
+    // a's rows rank first, but its part (`publish/<gen>/<table>`) is held until b's commits.
+    let links = e.p.links();
+    links.inject("publish/", Fault::Hold);
+    let first = e.p.run(&from_a).await.unwrap();
+    eventually(DEADLINE, async || links.held("publish/") > 0).await;
+    let held = links.held_on("publish/").remove(0);
+    links.inject(&held, Fault::Hold);
+    links.clear("publish/");
+    let second = e.p.run(&from_b).await.unwrap();
+    assert_eq!(e.p.wait(&second).await.unwrap(), JobState::Succeeded);
+    assert_eq!(e.sql("SELECT CAST(count(*) AS VARCHAR) FROM merged").await, ["2"]);
+    links.clear(&held);
+    assert_eq!(e.p.wait(&first).await.unwrap(), JobState::Succeeded);
+    assert_eq!(e.get("merged", "x").await, [1, 2, 3, 4].map(Some));
 }

@@ -36,7 +36,7 @@ pub const STREAM_CREDIT: u64 = 64 << 20;
 const LINK_CREDIT: u64 = 256 << 20;
 /// The socket path a launched worker dials.
 pub const WORKER_ENV: &str = "FG_WORKER_LINK";
-/// Unaccepted streams per link.
+/// Unaccepted streams per link, and unaccepted links per listener.
 const ACCEPTS: usize = 64;
 /// In-memory messages in flight per direction; credit bounds their bytes.
 const QUEUE: usize = 1024;
@@ -69,6 +69,7 @@ pub async fn pair(carrier: Carrier) -> Result<(Link, Link)> {
 pub struct Link {
     core: Arc<Core>,
     accepts: tokio::sync::Mutex<mpsc::Receiver<Stream>>,
+    peer: Peer,
 }
 
 impl Link {
@@ -76,7 +77,7 @@ impl Link {
         let (tx, accepts) = mpsc::channel(ACCEPTS);
         let (core, inlet) = Core::new(out, side, faults, tx);
         let accepts = tokio::sync::Mutex::new(accepts);
-        (Link { core, accepts }, inlet)
+        (Link { core, accepts, peer: Peer::default() }, inlet)
     }
 
     /// Connects to a `Listener`; the listener's carrier applies.
@@ -94,22 +95,40 @@ impl Link {
     }
 }
 
-/// Accepts links on a unix socket.
-pub struct Listener {
-    socket: UnixListener,
-    mode: Mode,
+/// Accepts links on a unix socket, or on a TCP port (`bind_tcp`).
+pub struct Listener(Accept);
+
+enum Accept {
+    Unix(UnixListener, Mode),
+    Tcp(carrier_tcp::Gather),
 }
 
 impl Listener {
     pub async fn bind(path: &Path, carrier: Carrier) -> Result<Listener> {
         let mode = Mode::of(&carrier)?;
         let socket = UnixListener::bind(path).map_err(lost)?;
-        Ok(Listener { socket, mode })
+        Ok(Listener(Accept::Unix(socket, mode)))
     }
 
     pub async fn accept(&self) -> Result<Link> {
-        let (socket, _) = self.socket.accept().await.map_err(lost)?;
-        carrier_unix::accept(socket, self.mode).await
+        match &self.0 {
+            Accept::Unix(socket, mode) => {
+                let (socket, _) = socket.accept().await.map_err(lost)?;
+                carrier_unix::accept(socket, *mode).await
+            }
+            Accept::Tcp(gather) => gather.links.lock().await.recv().await.ok_or_else(|| lost("closed")),
+        }
+    }
+
+    /// The bound TCP address (`host:port`), or the socket path.
+    pub fn addr(&self) -> String {
+        match &self.0 {
+            Accept::Unix(socket, _) => {
+                socket.local_addr().ok().and_then(|a| a.as_pathname().map(|p| p.display().to_string()))
+            }
+            Accept::Tcp(gather) => Some(gather.addr.clone()),
+        }
+        .unwrap_or_default()
     }
 }
 
@@ -191,21 +210,39 @@ fn batch_bytes(msg: &Msg) -> u64 {
     msg.batch().map_or(0, |b| b.get_array_memory_size() as u64)
 }
 
-/// Writes frames to a byte stream; holding the lock across a write keeps each frame whole.
+type Sink = tokio::sync::Mutex<Box<dyn AsyncWrite + Send + Unpin>>;
+
+/// Writes frames to byte streams (stripes); holding a stripe's lock across a write keeps each
+/// frame whole. Frames other than data go to stripe 0, so a stream's `Open` precedes the frames
+/// that follow it there; data goes to the first idle stripe.
 pub(crate) struct Writer {
-    w: tokio::sync::Mutex<Box<dyn AsyncWrite + Send + Unpin>>,
+    stripes: Vec<Sink>,
+    next: std::sync::atomic::AtomicUsize,
     arena: Option<Arc<Arena>>,
 }
 
 impl Writer {
-    fn new(w: Box<dyn AsyncWrite + Send + Unpin>, arena: Option<Arc<Arena>>) -> Writer {
-        let w = tokio::sync::Mutex::new(w);
-        Writer { w, arena }
+    fn new(stripes: Vec<Box<dyn AsyncWrite + Send + Unpin>>, arena: Option<Arc<Arena>>) -> Writer {
+        let stripes = stripes.into_iter().map(tokio::sync::Mutex::new).collect();
+        Writer { stripes, next: Default::default(), arena }
     }
 
     async fn frame(&self, frame: &Frame) -> Result<()> {
         let bytes = frame.encode();
-        self.w.lock().await.write_all(&bytes).await.map_err(lost)
+        let mut w = self.stripes[0].lock().await;
+        w.write_all(&bytes).await.map_err(lost)?;
+        w.flush().await.map_err(lost)
+    }
+
+    /// An idle stripe, else the next in turn once it is free.
+    async fn stripe(&self) -> tokio::sync::MutexGuard<'_, Box<dyn AsyncWrite + Send + Unpin>> {
+        let n = self.stripes.len();
+        let first = self.next.fetch_add(1, Relaxed) % n;
+        let idle = (0..n).find_map(|i| self.stripes[(first + i) % n].try_lock().ok());
+        match idle {
+            Some(w) => w,
+            None => self.stripes[first].lock().await,
+        }
     }
 
     /// Sends an encoded message as a `Ref` into the arena when it fits there, else inline after
@@ -215,12 +252,12 @@ impl Writer {
             let body = Body::Ref { offset: arena.put(&e).await?, len: e.len() as u64 };
             return self.frame(&Frame::Data { stream, seq, body }).await;
         }
-        let mut w = self.w.lock().await;
+        let mut w = self.stripe().await;
         w.write_all(&Frame::data_head(stream, seq, e.len())).await.map_err(lost)?;
         for part in e.parts() {
             w.write_all(part).await.map_err(lost)?;
         }
-        Ok(())
+        w.flush().await.map_err(lost)
     }
 }
 
@@ -254,6 +291,8 @@ struct Rules {
     faults: Vec<(String, Fault)>,
     /// The streams of sends now held, once per send.
     held: Vec<String>,
+    /// Messages sent, by variant name (the kinds `count` names; the rest are `Other`).
+    sent: std::collections::BTreeMap<String, u64>,
 }
 
 impl Faults {
@@ -268,8 +307,36 @@ impl Faults {
 
     /// Sends now held on streams named with `prefix`.
     pub fn held(&self, prefix: &str) -> usize {
+        self.held_on(prefix).len()
+    }
+
+    /// The streams named with `prefix` whose sends are held now, once per held send.
+    pub fn held_on(&self, prefix: &str) -> Vec<String> {
         let rules = self.rules();
-        rules.held.iter().filter(|n| n.starts_with(prefix)).count()
+        rules.held.iter().filter(|n| n.starts_with(prefix)).cloned().collect()
+    }
+
+    /// Messages of variant `kind` (as `"Lease"`) sent on links with these faults so far.
+    pub fn sent(&self, kind: &str) -> u64 {
+        self.rules().sent.get(kind).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn count(&self, msg: &Msg) {
+        let kind = match msg {
+            Msg::Lease(_) => "Lease",
+            Msg::Part(_) => "Part",
+            Msg::Ids(_) => "Ids",
+            Msg::Ack { .. } => "Ack",
+            Msg::Notice(_) => "Notice",
+            Msg::Fence(_) => "Fence",
+            Msg::Ended(_) => "Ended",
+            Msg::Rows { .. } => "Rows",
+            Msg::Rpc(_) => "Rpc",
+            Msg::Reply(_) => "Reply",
+            Msg::Batch(_) => "Batch",
+            _ => "Other",
+        };
+        *self.rules().sent.entry(kind.to_owned()).or_default() += 1;
     }
 
     fn rules(&self) -> MutexGuard<'_, Rules> {

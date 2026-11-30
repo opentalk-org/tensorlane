@@ -3,7 +3,7 @@ use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_array::{cast::AsArray, types::Int64Type};
 use fg_embed::{Config, Embed};
 use fg_logic::ir::{GraphSpec, OpSpec};
-use fg_model::{ids::Key, record::JobState, wire::Msg};
+use fg_model::{ids::Key, record::JobState, wire::Mark, wire::Msg};
 use fg_store::{catalog::Catalog, objstore::Store};
 use fg_testkit::TempStore;
 use std::sync::Arc;
@@ -12,7 +12,8 @@ const TEST: &str = "a_non_python_worker_serves_calls";
 async fn serve(link: fg_link::Link) {
     while let Some(s) = link.accept().await {
         tokio::spawn(async move {
-            while let Some(Msg::Call(call)) = s.recv().await.unwrap() {
+            // K2: one call per stream, ended by `Mark::End` unless it fails.
+            if let Ok(Some(Msg::Call(call))) = s.recv().await {
                 assert_eq!((call.op_key, &*call.entry), (Key([7; 16]), "double"));
                 assert_eq!(call.seed, fg_logic::keys::seed(&call.call_key));
                 let x = call.args.column(0).as_primitive::<Int64Type>().values();
@@ -25,7 +26,11 @@ async fn serve(link: fg_link::Link) {
                     },
                     false => Msg::Batch(RecordBatch::try_from_iter([("y", y)]).unwrap()),
                 };
+                let end = matches!(reply, Msg::Batch(_));
                 s.send(reply).await.unwrap();
+                if end {
+                    s.send(Msg::Mark(Mark::End)).await.unwrap();
+                }
             }
         });
     }

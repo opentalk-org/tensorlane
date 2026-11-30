@@ -12,7 +12,9 @@ fg-coordinator.workspace = true
 fg-node.workspace = true
 fg-logic.workspace = true
 arrow-array.workspace = true
+arrow-select.workspace = true
 futures.workspace = true
+object_store.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
 
