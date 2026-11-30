@@ -1,7 +1,7 @@
 use super::*;
 use crate::engine::tests::{double, start, store, worker};
 use crate::upload::Window;
-use arrow_array::{ArrayRef, Int64Array, StringArray};
+use arrow_array::{Array, ArrayRef, Int64Array, StringArray};
 use fg_link::{Carrier, Faults, Link, pair};
 use fg_model::ids::{GenId, Key, TableId};
 use fg_store::cellrun_io::CellWriter;
@@ -34,7 +34,8 @@ async fn parts_carry_refs_voids_records_and_open_deps() {
     let (mut p, coordinator, _node) = publisher().await;
     p.read(&[FileId(2), FileId(4)]);
     p.notice(&[FileId(2)]);
-    p.write(&store(), run(&[0, 1, 2], &[])).await.unwrap();
+    let hit = Ref { table: TableId(1), file: FileId(40), row: 0 };
+    p.write(&store(), run(&[0, 1, 2], &[]), &[(1, hit)], Key([2; 16])).await.unwrap();
     p.void(FileId(5), vec![7]);
     let names = ["_id", "column", "error_type", "message", "traceback"];
     let error = |c: &str| -> ArrayRef { Arc::new(StringArray::from(vec![c])) };
@@ -43,11 +44,13 @@ async fn parts_carry_refs_voids_records_and_open_deps() {
     assert_eq!(p.publish(Round::Interval).await.unwrap(), 1);
     let part = next(&coordinator.accept().await.unwrap()).await;
     assert_eq!((part.generation, part.table, part.seq), (GenId(1), TableId(3), 1));
+    assert_eq!(part.round, Round::Now, "a gen's first part asks for a round at once");
     let [c] = &part.cells[..] else { panic!("one run") };
     assert_eq!(
         (c.id, c.fragment, &*c.column, c.rows, &*c.value_type),
         (FileId(1), FileId(5), "y", 3, "Int64")
     );
+    assert_eq!((c.refs, c.recipe, &c.reads[..]), (1, Key([2; 16]), &[FileId(5)][..]));
     assert_eq!((&part.voids, &part.errors), (&vec![(FileId(5), vec![7])], &errors));
     assert_eq!(part.deps, [FileId(4)], "only files no notice showed committed");
     let wire = Msg::decode(Msg::Part(Box::new(part.clone())).encode().unwrap().into()).unwrap();
@@ -55,11 +58,34 @@ async fn parts_carry_refs_voids_records_and_open_deps() {
 }
 
 #[tokio::test]
+async fn new_rows_are_files_and_their_ids_go_before_the_part() {
+    let (mut p, coordinator, _node) = publisher().await;
+    p.probed(7);
+    let id: ArrayRef = Arc::new(StringArray::from(vec!["b", "a", "b"]));
+    let pos: ArrayRef = Arc::new(Pos::to_arrow(&[Pos(vec![1, 0]), Pos(vec![1, 1]), Pos(vec![1, 2])]));
+    let rows = RecordBatch::try_from_iter([("_id", id), ("_pos", pos)]).unwrap();
+    let f = p.rows(&store(), &rows).await.unwrap();
+    p.publish(Round::Interval).await.unwrap();
+    let s = coordinator.accept().await.unwrap();
+    let Some(Msg::Ids(ids)) = s.recv().await.unwrap() else { panic!("ids first") };
+    let part = next(&s).await;
+    assert_eq!((ids.seq, ids.probed, ids.body.schema().as_ref()), (1, 7, &ids_schema()));
+    let hashes = ids.body.column(0).as_any().downcast_ref::<FixedSizeBinaryArray>().unwrap();
+    let mut want = [fg_logic::keys::id_hash("a").0, fg_logic::keys::id_hash("b").0];
+    want.sort();
+    assert_eq!(hashes.iter().map(|h| h.unwrap()).collect::<Vec<_>>(), want, "sorted, one per id");
+    let [file] = &part.files[..] else { panic!("one fragment") };
+    assert_eq!((file.id, file.rows, part.cells.len()), (f, 3, 0));
+    assert!(file.columns.iter().any(|c| c.0 == "_pos"));
+    assert_eq!(hashes.len(), 2, "emit dedupe drops the second b");
+}
+
+#[tokio::test]
 async fn parts_are_identified_by_gen_table_seq_only() {
     let mut parts = vec![];
     for cuts in [&[1][..], &[2]] {
         let (mut p, coordinator, _node) = publisher().await;
-        p.write(&store(), run(&[0, 1, 2], cuts)).await.unwrap();
+        p.write(&store(), run(&[0, 1, 2], cuts), &[], Key([2; 16])).await.unwrap();
         p.publish(Round::Interval).await.unwrap();
         let s = coordinator.accept().await.unwrap();
         let first = next(&s).await;
@@ -77,7 +103,7 @@ async fn deps_stamp_through_unstored_stages() {
     let w = || worker(&f, double);
     y.store = fg_logic::ir::Store::Unstored;
     let z = crate::cell::Stage::new("z", y.op.clone(), vec!["y".into()]);
-    let (tx, _out, coordinator) = start(vec![(y, vec![w().await]), (z, vec![w().await])], store()).await;
+    let (tx, _out, coordinator, _) = start(vec![(y, vec![w().await]), (z, vec![w().await])], store()).await;
     tx.send(Msg::Rows { batch: input, file: FileId(9) }).await.unwrap();
     drop(tx);
     let part = next(&coordinator.accept().await.unwrap()).await;

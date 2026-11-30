@@ -1,0 +1,133 @@
+use super::*;
+use crate::engine::tests::store;
+use crate::engine::{Sink, drive};
+use crate::publish::Publisher;
+use crate::upload::{Outbox, Window};
+use arrow_array::{Int64Array, StringArray};
+use fg_link::{Carrier, Faults, Link, pair};
+use fg_model::ids::GenId;
+use fg_model::wire::{Part, Yield};
+use std::time::Duration;
+
+fn n(rows: usize) -> RecordBatch {
+    let v: ArrayRef = Arc::new(Int64Array::from_iter_values(0..rows as i64));
+    RecordBatch::try_from_iter([("v", v)]).unwrap()
+}
+
+#[test]
+fn chunks_cap_at_1024_rows_or_8_mib() {
+    let mut c = Chunker::default();
+    assert!(c.push(n(1000)).unwrap().is_empty());
+    let sizes = |cs: Vec<RecordBatch>| cs.iter().map(|c| c.num_rows()).collect::<Vec<_>>();
+    assert_eq!(sizes(c.push(n(2100)).unwrap()), [1024, 1024, 1024], "the rest waits");
+    assert_eq!(c.take().unwrap().unwrap().num_rows(), 28);
+    let wide: ArrayRef = Arc::new(StringArray::from(vec!["x".repeat(9 << 20)]));
+    let wide = RecordBatch::try_from_iter([("v", wide)]).unwrap();
+    assert_eq!(sizes(c.push(wide).unwrap()), [1], "or once it holds 8 MiB");
+}
+
+#[test]
+fn one_to_n_retry_reconciles_from_first_mismatch() {
+    let k = |b: u8| Key([b; 16]);
+    let sent = [k(1), k(2), k(3)];
+    assert_eq!(mismatch(&sent, &[k(1), k(2)], 0), None, "committed children are skipped");
+    assert_eq!(mismatch(&sent, &[k(1), k(9), k(3)], 0), Some(1), "the tail from the mismatch is redone");
+    assert_eq!(mismatch(&sent, &[k(3), k(4)], 2), None, "a later chunk compares from its first child");
+}
+
+/// A worker yielding `x` records `{v: i}` per parent in batches of `per`; it fails a parent's
+/// first attempt after one batch when `x` is 2.
+async fn expander(per: usize) -> Link {
+    let (node, w) = pair(Carrier::Mem(Faults::default())).await.unwrap();
+    let tried = Arc::new(std::sync::Mutex::new(0));
+    tokio::spawn(async move {
+        while let Some(s) = w.accept().await {
+            let tried = tried.clone();
+            tokio::spawn(async move {
+                let Ok(Some(Msg::Call(c))) = s.recv().await else { return };
+                let x = c.args.column(0).as_primitive::<arrow_array::types::Int64Type>().value(0) as usize;
+                for (i, start) in (0..x * 1000).step_by(per).enumerate() {
+                    if x == 2 && i == 1 && std::mem::replace(&mut *tried.lock().unwrap(), 1) == 0 {
+                        let (type_name, message, traceback) = ("E".into(), "".into(), "".into());
+                        return drop(s.send(Msg::Error { type_name, message, traceback }).await);
+                    }
+                    let v: ArrayRef = Arc::new(Int64Array::from_iter_values(
+                        start as i64..(start + per).min(x * 1000) as i64,
+                    ));
+                    let body = RecordBatch::try_from_iter([("v", v)]).unwrap();
+                    s.send(Msg::Yield(Yield { row: 0, body })).await.unwrap();
+                }
+                drop(s.send(Msg::Mark(Mark::End)).await);
+            });
+        }
+    });
+    node
+}
+
+/// A sink publishing to a fake coordinator link, and its downstream edge.
+async fn sink() -> (Sink, Link, mpsc::Receiver<Msg>, (Arc<Outbox>, Link)) {
+    let (node, coordinator) = pair(Carrier::Mem(Faults::default())).await.unwrap();
+    let outbox = Outbox::new(Window::new(1 << 30), 1..99);
+    let p = Publisher::new(GenId(1), TableId(2), node.open("publish").await.unwrap(), outbox.clone());
+    let (out, downstream) = mpsc::channel(64);
+    (Sink::new(store(), p, out, Duration::from_secs(3600)), coordinator, downstream, (outbox, node))
+}
+
+/// The first part the coordinator gets.
+async fn part(coordinator: &Link) -> Part {
+    let s = coordinator.accept().await.unwrap();
+    loop {
+        if let Some(Msg::Part(p)) = s.recv().await.unwrap() {
+            return *p;
+        }
+    }
+}
+
+#[tokio::test]
+async fn parents_stream_chunks_in_order_and_a_retry_rewrites_nothing_it_sent() {
+    let (st, input) = crate::cell::tests::rows(&[(5, 0, 1), (5, 1, 2)]);
+    let mut op = st.op.clone();
+    (op.exec.retries, op.exec.timeout_ms) = (2, None);
+    let spec = Spec { op, params: st.params, constants: vec![], id_field: "id".into(), over: TableId(1) };
+    let drivers: Vec<Box<dyn Driver>> =
+        vec![Box::new(Expand::new(spec, Slots::over(vec![expander(1100).await])))];
+    let ((sink, coordinator, mut downstream, (outbox, _node)), (events, feed)) =
+        (sink().await, mpsc::channel(8));
+    let rows = Msg::Rows { batch: input, file: FileId(5) };
+    events.send(Ok(Event { table: TableId(1), msg: rows })).await.unwrap();
+    drop(events);
+    tokio::spawn(async move { drive(drivers, feed, sink, (&outbox, Duration::from_secs(5))).await });
+    let part = part(&coordinator).await;
+    let rows: Vec<u64> = part.files.iter().map(|f| f.rows).collect();
+    assert!(rows.iter().all(|r| *r <= 1024) && rows.iter().sum::<u64>() == 3000, "{rows:?}");
+    let done = part.parents.iter().filter(|p| matches!(p.status, ParentStatus::Done(_)));
+    let done: Vec<_> = done.map(|p| p.status).collect();
+    assert_eq!(done, [ParentStatus::Done(1000), ParentStatus::Done(2000)], "in parent order");
+    assert!(part.voids.is_empty(), "the retry matched what the failed attempt sent");
+    let mut parents = vec![];
+    while let Some(Msg::Rows { batch, .. }) = downstream.recv().await {
+        let pos = Pos::from_arrow(batch.column_by_name("_pos").unwrap().as_list::<i32>()).unwrap();
+        parents.extend(pos.iter().map(|p| p.0[0]));
+    }
+    assert!(parents.len() == 3000 && parents.is_sorted(), "children leave in _pos order");
+}
+
+#[tokio::test]
+async fn a_deleted_running_parent_stops_and_voids_what_it_sent() {
+    let (st, _) = crate::cell::tests::rows(&[]);
+    let spec =
+        Spec { op: st.op, params: st.params, constants: vec![], id_field: "id".into(), over: TableId(1) };
+    let (mut sink, coordinator, _downstream, _outbox) = sink().await;
+    let mut e = Expand::new(spec, Slots::over(vec![]));
+    for (p, file) in [(1, 30), (2, 31)] {
+        let (_tx, rx) = mpsc::channel(1);
+        let task = e.tasks.spawn(std::future::pending());
+        let (pos, call, at) = (Pos(vec![p]), Key([p as u8; 16]), Row { file: FileId(5), row: p as u32 });
+        e.open.push_back(Open { pos, call, at, rx, task, chunks: vec![(0, FileId(file), 3)] });
+    }
+    e.void(&[PosRange { lo: Pos(vec![2]), hi: Some(Pos(vec![3])) }], &mut sink);
+    assert_eq!(e.open.iter().map(|o| o.pos.0[0]).collect::<Vec<_>>(), [1]);
+    tokio::spawn(async move { sink.publish(Round::Now).await });
+    assert_eq!(part(&coordinator).await.voids, [(FileId(31), vec![0, 1, 2])]);
+    assert!(e.tasks.join_next().await.unwrap().unwrap_err().is_cancelled(), "its call stops");
+}

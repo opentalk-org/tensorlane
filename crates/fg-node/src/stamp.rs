@@ -1,1 +1,238 @@
-//! `__fg_h` row stamps. Owner: package N-cell.
+//! Row and call identities (contracts §6): the cell key of each row's call, the argument batch a
+//! call sends (K10), and the `__fg_h` row stamps and child `_id`/`_pos` of 1→N output, cut into
+//! chunks and reconciled with what a failed attempt sent.
+//!
+//! A call's arguments are one column per IR parameter, in name order, named by the parameter: a
+//! `Column` leaf is the input column (or a field path into it), a `Constant` is its one-row value
+//! repeated, and a `List`/`Map` template is a struct column (fields `0,1,…` or the map keys, field
+//! metadata `fg.template`) that the worker's codec rebuilds. Only leaves enter the cell key;
+//! constants enter through the IR node's `constants` digest.
+
+use arrow_array::cast::AsArray;
+use arrow_array::{
+    Array, ArrayRef, FixedSizeBinaryArray, RecordBatch, StringArray, StructArray, UInt32Array,
+};
+use arrow_schema::{DataType, Field, Fields};
+use fg_logic::ir::Param;
+use fg_logic::keys;
+use fg_model::ids::{Key, Pos};
+use fg_model::{Error, Result};
+use lance::deps::datafusion::arrow::compute::{concat_batches, take};
+use lance::deps::datafusion::arrow::ipc::reader::StreamReader;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// The template metadata key of struct argument columns.
+const TEMPLATE: &str = "fg.template";
+
+/// The column a `Column` or `Value` leaf reads, through its field path.
+fn leaf(batch: &RecordBatch, column: &str, fields: &[String]) -> Result<ArrayRef> {
+    let missing = || Error::Invalid(format!("rows without argument column {column}"));
+    let mut array = batch.column_by_name(column).ok_or_else(missing)?.clone();
+    for f in fields {
+        let s = array.as_struct_opt().ok_or_else(|| Error::Invalid(format!("{column}.{f}: not a struct")))?;
+        let field =
+            s.column_by_name(f).ok_or_else(|| Error::Invalid(format!("{column} has no field {f}")))?;
+        array = field.clone();
+    }
+    Ok(array)
+}
+
+/// The columns and values each call reads, in parameter name order, then template order.
+pub(crate) fn leaves<'a>(params: &'a [(String, Param)], out: &mut Vec<(&'a str, &'a [String])>) {
+    fn walk<'a>(p: &'a Param, out: &mut Vec<(&'a str, &'a [String])>) {
+        match p {
+            Param::Column { column, fields } => out.push((column, fields)),
+            Param::Value { value, fields } => out.push((value, fields)),
+            Param::List(ps) => ps.iter().for_each(|p| walk(p, out)),
+            Param::Map(ps) => ps.values().for_each(|p| walk(p, out)),
+            _ => {}
+        }
+    }
+    params.iter().for_each(|(_, p)| walk(p, out));
+}
+
+/// The cell key of each row of `batch`: the op key, the call-site constants and the hash of each
+/// leaf value.
+pub(crate) fn cell_keys(
+    op_key: &Key,
+    constants: &[u8],
+    params: &[(String, Param)],
+    batch: &RecordBatch,
+) -> Result<Vec<Key>> {
+    let mut read = vec![];
+    leaves(params, &mut read);
+    let args = read.into_iter().map(|(c, f)| keys::value_keys(leaf(batch, c, f)?.as_ref()));
+    let args: Vec<Vec<Key>> = args.collect::<Result<_>>()?;
+    let row = |r: usize| args.iter().map(|a| a[r]).collect::<Vec<Key>>();
+    Ok((0..batch.num_rows()).map(|r| keys::cell_key(op_key, constants, &row(r))).collect())
+}
+
+/// The argument batch of a call over `rows` of `batch`.
+pub(crate) fn args(params: &[(String, Param)], batch: &RecordBatch, rows: &[usize]) -> Result<RecordBatch> {
+    let picked = UInt32Array::from_iter_values(rows.iter().map(|r| *r as u32));
+    let columns: Vec<(String, ArrayRef)> =
+        params.iter().map(|(name, p)| Ok((name.clone(), arg(p, batch, &picked)?))).collect::<Result<_>>()?;
+    if columns.is_empty() {
+        let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(rows.len()));
+        return Ok(RecordBatch::try_new_with_options(
+            Arc::new(arrow_schema::Schema::empty()),
+            vec![],
+            &options,
+        )?);
+    }
+    Ok(RecordBatch::try_from_iter(columns)?)
+}
+
+fn arg(p: &Param, batch: &RecordBatch, rows: &UInt32Array) -> Result<ArrayRef> {
+    let template = |kind: &str, named: Vec<(String, ArrayRef)>| -> Result<ArrayRef> {
+        let meta = HashMap::from([(TEMPLATE.to_owned(), kind.to_owned())]);
+        let fields: Fields = (named.iter())
+            .map(|(n, a)| Field::new(n, a.data_type().clone(), true).with_metadata(meta.clone()))
+            .collect();
+        let arrays = named.into_iter().map(|n| n.1).collect();
+        match fields.is_empty() {
+            true => Ok(Arc::new(StructArray::new_empty_fields(rows.len(), None))),
+            false => Ok(Arc::new(StructArray::try_new(fields, arrays, None)?)),
+        }
+    };
+    match p {
+        Param::Column { column, fields } => Ok(take(&leaf(batch, column, fields)?, rows, None)?),
+        Param::Constant { value, hash } => {
+            let one = constant(value).map_err(|e| Error::Invalid(format!("constant {hash}: {e}")))?;
+            Ok(take(&one, &UInt32Array::from(vec![0; rows.len()]), None)?)
+        }
+        Param::List(ps) => {
+            let named = ps.iter().enumerate().map(|(i, p)| Ok((i.to_string(), arg(p, batch, rows)?)));
+            template("list", named.collect::<Result<_>>()?)
+        }
+        Param::Map(ps) => {
+            let named = ps.iter().map(|(k, p)| Ok((k.clone(), arg(p, batch, rows)?)));
+            template("map", named.collect::<Result<_>>()?)
+        }
+        other => Err(Error::Invalid(format!("per-row calls cannot take {other:?} yet"))),
+    }
+}
+
+/// A constant's one-row column from the codec's IPC encoding, in hex (K11).
+fn constant(hex: &str) -> std::result::Result<ArrayRef, String> {
+    let digit = |c: u8| (c as char).to_digit(16).ok_or("not hex");
+    let pairs = hex.as_bytes().chunks(2);
+    let byte = |p: &[u8]| Ok((digit(p[0])? * 16 + digit(*p.get(1).ok_or("odd hex")?)?) as u8);
+    let bytes = pairs.map(byte).collect::<std::result::Result<Vec<u8>, &str>>()?;
+    let mut reader = StreamReader::try_new(std::io::Cursor::new(bytes), None).map_err(|e| e.to_string())?;
+    let batch = reader.next().ok_or("no value")?.map_err(|e| e.to_string())?;
+    match (batch.num_rows(), batch.num_columns()) {
+        (1, 1) => Ok(batch.column(0).clone()),
+        _ => Err("not a one-row column".into()),
+    }
+}
+
+/// `batch` with `column` set to `values`, replaced in place or appended.
+pub(crate) fn with_column(batch: &RecordBatch, column: &str, values: ArrayRef) -> Result<RecordBatch> {
+    let mut columns: Vec<(String, ArrayRef)> = (batch.schema().fields().iter())
+        .zip(batch.columns())
+        .filter(|(f, _)| f.name() != column)
+        .map(|(f, c)| (f.name().clone(), c.clone()))
+        .collect();
+    columns.push((column.to_owned(), values));
+    Ok(RecordBatch::try_from_iter(columns)?)
+}
+
+/// The call of `op` over `args`, keyed and seeded by `key`.
+pub(crate) fn call(op: &fg_logic::ir::OpSpec, key: Key, args: RecordBatch) -> fg_model::wire::Call {
+    let (op_key, seed, lang, entry) = (op.op_key, keys::seed(&key), op.lang.clone(), op.entry.clone());
+    let (instance, method, streams, tmpdir) = (None, None, vec![], String::new());
+    fg_model::wire::Call { op_key, call_key: key, seed, lang, entry, args, instance, method, streams, tmpdir }
+}
+
+/// The 1→N children of a parent: `_id` (the `key=` field of each record; where it is missing or
+/// null, the parent `_id`, `/` and the child index), `_pos` (`P ++ [i]`), `_parent` and `__fg_h` (`H(parent call key, i)`), for
+/// children `first..first + n`.
+pub(crate) fn children(
+    parent: (&str, &Pos, &Key),
+    first: u64,
+    n: usize,
+    keyed: Option<&dyn Array>,
+) -> Result<Vec<(String, ArrayRef)>> {
+    let (id, pos, call) = parent;
+    let index = (first..first + n as u64).collect::<Vec<u64>>();
+    let keyed =
+        keyed.map(|k| lance::deps::datafusion::arrow::compute::cast(k, &DataType::Utf8)).transpose()?;
+    let keyed = keyed.as_ref().map(|k| k.as_string::<i32>());
+    let id_of = |j: usize, i: u64| match keyed.filter(|k| k.is_valid(j)) {
+        Some(k) => k.value(j).to_owned(),
+        None => format!("{id}/{i}"),
+    };
+    let ids: StringArray = index.iter().enumerate().map(|(j, i)| Some(id_of(j, *i))).collect();
+    let positions: Vec<Pos> = index.iter().map(|i| pos.child(*i as i64)).collect();
+    let stamps = index.iter().map(|i| keys::child_stamp(call, *i).0);
+    Ok(vec![
+        ("_id".into(), Arc::new(ids)),
+        ("_pos".into(), Arc::new(Pos::to_arrow(&positions))),
+        ("_parent".into(), Arc::new(StringArray::from(vec![id; n]))),
+        ("__fg_h".into(), Arc::new(FixedSizeBinaryArray::try_from_iter(stamps)?)),
+    ])
+}
+
+/// Rows a 1→N chunk holds at most; it also closes once it holds `CHUNK_BYTES`.
+pub(crate) const CHUNK_ROWS: usize = 1024;
+pub(crate) const CHUNK_BYTES: usize = 8 << 20;
+
+/// A parent's yields not yet in a chunk.
+#[derive(Default)]
+pub(crate) struct Chunker {
+    pending: Vec<RecordBatch>,
+    rows: usize,
+    bytes: usize,
+}
+
+impl Chunker {
+    /// Adds records; returns the chunks that reached a limit, each of at most `CHUNK_ROWS` rows.
+    pub(crate) fn push(&mut self, records: RecordBatch) -> Result<Vec<RecordBatch>> {
+        (self.rows, self.bytes) =
+            (self.rows + records.num_rows(), self.bytes + records.get_array_memory_size());
+        self.pending.push(records);
+        if self.rows < CHUNK_ROWS && self.bytes < CHUNK_BYTES {
+            return Ok(vec![]);
+        }
+        let all = self.take()?.expect("records are pending");
+        let mut chunks: Vec<RecordBatch> = (0..all.num_rows())
+            .step_by(CHUNK_ROWS)
+            .map(|i| all.slice(i, CHUNK_ROWS.min(all.num_rows() - i)))
+            .collect();
+        if chunks.len() > 1 && chunks.last().is_some_and(|c| c.num_rows() < CHUNK_ROWS) {
+            let rest = chunks.pop().expect("a last chunk");
+            (self.rows, self.bytes) = (rest.num_rows(), rest.get_array_memory_size());
+            self.pending.push(rest);
+        }
+        Ok(chunks)
+    }
+
+    /// The records pending, as one chunk.
+    pub(crate) fn take(&mut self) -> Result<Option<RecordBatch>> {
+        let pending = std::mem::take(&mut self.pending);
+        (self.rows, self.bytes) = (0, 0);
+        match pending.first() {
+            None => Ok(None),
+            Some(first) => Ok(Some(concat_batches(&first.schema(), &pending)?)),
+        }
+    }
+}
+
+/// Where a retry's children `again`, from index `from`, first differ from the `sent` ones.
+pub(crate) fn mismatch(sent: &[Key], again: &[Key], from: usize) -> Option<usize> {
+    sent.iter().skip(from).zip(again).position(|(a, b)| a != b).map(|i| from + i)
+}
+
+/// The records of a yield: the fields of a struct `value` column, else its columns.
+pub(crate) fn records(body: RecordBatch) -> Result<RecordBatch> {
+    match (body.num_columns(), body.column_by_name("value").map(|v| v.data_type().is_nested())) {
+        (1, Some(true)) => Ok(RecordBatch::from(body.column(0).as_struct().clone())),
+        _ => Ok(body),
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/stamp.rs"]
+mod tests;

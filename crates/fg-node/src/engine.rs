@@ -1,124 +1,234 @@
-//! The engine (core-model §5): runs a lease's stage set. MVP 1 has 1→1 ops only, each driven by
-//! the Cell driver (`cell`) in its own worker processes (`procs`).
+//! The engine (core-model §5): runs a lease's drivers over its feed.
 //!
-//! One stage loop with no per-shape branches: read → coverage → probe → batch → exec → sink →
-//! upload window. Every input event takes a place in one FIFO of at most `IN_FLIGHT` events and is
-//! released in that order, so calls complete in seq order and a void or mark that arrives behind a
-//! batch leaves behind it. Only computed rows go downstream: hits and covered rows are already
-//! stored, so a producer never re-emits them. Each round (the commit interval, or the input's end)
-//! flushes one cell run per fragment per stored stage and publishes them as one part.
+//! One stage loop with no per-shape branches: read → coverage → probe → batch → exec → `Sink` →
+//! upload window. The feed delivers each input's events (rows with `_rowaddr`, voids, marks); the
+//! engine hands each to the drivers reading that table, ends a round every commit interval (each
+//! driver flushes into the `Sink`, which publishes one part), and once the feed ends finishes the
+//! drivers and waits for every part to commit. A lease that waits on the coordinator for
+//! `lease_deadline` with no answer fails; a failure of the lease never fails the node.
 
-use crate::cell::{Computed, Driver, Stage};
-use crate::procs::{Launcher, Procs, Slots, Spawn, Worker};
+use crate::cell::Cell;
+use crate::host::NodeConfig;
+use crate::procs::{Procs, Slots, Spawn};
 use crate::publish::Publisher;
 use crate::upload::{Outbox, Window};
-use arrow_array::{RecordBatch, UInt32Array};
+use arrow_array::RecordBatch;
 use fg_link::Stream;
-use fg_logic::ir;
-use fg_model::config::Backoff;
-use fg_model::ids::{FileId, GenId, TableId};
-use fg_model::wire::{Msg, Round};
+use fg_logic::ir::{LeaseIr, OpSpec};
+use fg_model::formats::CellRun;
+use fg_model::ids::{FileId, Key, TableId};
+use fg_model::wire::{ChainRecord, LinkRecord, Msg, ParentRecord, Round, ValueRecord, Work};
 use fg_model::{Error, Result};
-use fg_store::cellrun_io::CellWriter;
+use fg_store::cellrun_io::Ref;
 use fg_store::objstore::Store;
-use futures::stream::{FuturesOrdered, StreamExt};
+use futures::future::BoxFuture;
+use std::collections::VecDeque;
 use std::future::Future;
-use std::ops::Range;
-use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::task::JoinHandle;
 
-/// Input events in flight per lease.
-const IN_FLIGHT: usize = 8;
+pub use fg_model::wire::Lease;
+
 /// Idle workers exit after this long.
 const IDLE: Duration = Duration::from_secs(60);
 
-/// What a node runs for one lease.
-pub struct Lease {
-    pub generation: GenId,
-    pub table: TableId,
-    /// In dependency order: a stage reads the columns of the stages before it.
-    pub stages: Vec<Stage>,
-    /// The gen's first file-id block.
-    pub ids: Range<u64>,
-    /// Files the lease's version holds: reading them adds no dep.
-    pub committed: Vec<FileId>,
+/// A table a driver reads: in `_pos` order or in arrival order, and the columns it needs.
+#[derive(Clone, Debug)]
+pub(crate) struct InputSpec {
+    pub(crate) table: TableId,
+    pub(crate) ordered: bool,
+    pub(crate) columns: Vec<String>,
+}
+
+/// One edge event of input `table`: `Msg::Rows`, `Msg::Void` or `Msg::Mark`.
+#[derive(Clone, Debug)]
+pub(crate) struct Event {
+    pub(crate) table: TableId,
+    pub(crate) msg: Msg,
+}
+
+/// Every driver: the Cell driver, the Range driver and views.
+pub(crate) trait Driver: Send {
+    /// Tables read, ordered flag, columns.
+    fn inputs(&self) -> Vec<InputSpec>;
+    /// One input event.
+    fn event<'a>(&'a mut self, ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>>;
+    /// The commit interval ended: flush what the round may publish.
+    fn round<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>>;
+    /// Every input ended: finish and flush everything.
+    fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>>;
+}
+
+/// Where drivers put what they produce: files and records go into the next part, rows downstream.
+pub(crate) struct Sink {
+    pub(crate) store: Store,
+    publisher: Publisher,
+    out: mpsc::Sender<Msg>,
+    tick: tokio::time::Interval,
+}
+
+impl Sink {
+    pub(crate) fn new(
+        store: Store,
+        publisher: Publisher,
+        out: mpsc::Sender<Msg>,
+        interval: Duration,
+    ) -> Sink {
+        let tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        Sink { store, publisher, out, tick }
+    }
+
+    /// Writes `batch` (`_id`, `_pos`, …) as a fragment of the next part.
+    pub(crate) async fn rows(&mut self, batch: &RecordBatch) -> Result<FileId> {
+        self.publisher.rows(&self.store, batch).await
+    }
+
+    /// A cell run of recipe `recipe`; its entries in `refs` are hits, stored as references.
+    pub(crate) async fn cells(&mut self, run: CellRun, refs: &[(usize, Ref)], recipe: Key) -> Result<()> {
+        self.publisher.write(&self.store, run, refs, recipe).await
+    }
+
+    pub(crate) fn void(&mut self, fragment: FileId, offsets: Vec<u32>) {
+        self.publisher.void(fragment, offsets)
+    }
+
+    pub(crate) fn link(&mut self, r: LinkRecord) {
+        self.publisher.link(r)
+    }
+
+    pub(crate) fn chain(&mut self, r: ChainRecord) {
+        self.publisher.chain(r)
+    }
+
+    pub(crate) fn parent(&mut self, r: ParentRecord) {
+        self.publisher.parent(r)
+    }
+
+    pub(crate) fn value(&mut self, r: ValueRecord) {
+        self.publisher.value(r)
+    }
+
+    /// Failure records: `_id`, `column`, `error_type`, `message`, `traceback`.
+    pub(crate) fn error(&mut self, batch: RecordBatch) {
+        self.publisher.fail(batch)
+    }
+
+    /// Rows of `files` were read live: the next part depends on them.
+    pub(crate) fn read(&mut self, files: &[FileId]) {
+        self.publisher.read(files)
+    }
+
+    /// Sends `msg` to the lease's followers; a follower gone is not an error.
+    pub(crate) async fn downstream(&mut self, msg: Msg) {
+        drop(self.out.send(msg).await)
+    }
+
+    /// The downstream edge, for work that emits in order on its own.
+    pub(crate) fn edge(&self) -> mpsc::Sender<Msg> {
+        self.out.clone()
+    }
+
+    /// Resolves at the end of the next commit interval.
+    pub(crate) async fn due(&mut self) {
+        self.tick.tick().await;
+    }
+
+    /// Publishes the next part: always for `Now`, when it holds anything for `Interval`.
+    pub(crate) async fn publish(&mut self, round: Round) -> Result<()> {
+        if round == Round::Now || !self.publisher.is_idle() {
+            self.publisher.publish(round).await?;
+        }
+        Ok(())
+    }
 }
 
 /// The node role: its store, process table and upload window.
 pub struct Node {
-    store: Store,
-    procs: Procs,
-    window: Window,
-    interval: Duration,
-    deadline: Duration,
+    pub(crate) store: Store,
+    pub(crate) procs: Arc<Procs>,
+    pub(crate) window: Window,
+    /// The commit interval and the lease deadline, in ms.
+    interval: AtomicU64,
+    deadline: AtomicU64,
 }
 
 impl Node {
-    /// `interval` is the commit interval: a part per round. A lease that waits on the coordinator
-    /// (acks, window room, id refills) for `backoff.deadline` with no ack fails.
-    pub fn new(store: Store, launchers: Vec<Launcher>, interval: Duration, backoff: Backoff) -> Result<Node> {
+    /// A node with the commit interval and lease deadline of `config.runtime`.
+    pub fn new(config: NodeConfig) -> Result<Node> {
+        let env = &config.runtime;
         let window = Window::new(fg_store::objstore::window(0));
-        let (procs, deadline) = (Procs::new(launchers, IDLE)?, backoff.deadline);
-        Ok(Node { store, procs, window, interval, deadline })
+        let procs = Arc::new(Procs::new(config.launchers, IDLE)?);
+        let ms = |d: Duration| AtomicU64::new(d.as_millis() as u64);
+        let (interval, deadline) = (ms(env.commit_interval), ms(env.lease_deadline));
+        Ok(Node { store: config.store, procs, window, interval, deadline })
     }
 
-    /// Runs `lease` over the edge events of `input` (rows with `_rowaddr`, `_id` and the columns
-    /// read; voids; marks) until it closes, publishing on `publish` and sending computed rows to
-    /// `out`. Returns once every part is committed. Worker failures become failure records; an
-    /// error here fails the lease, never the node.
-    pub async fn run(
+    /// One part per `d`: the coordinator's commit interval.
+    pub fn set_interval(&self, d: Duration) {
+        self.interval.store(d.as_millis().max(1) as u64, Relaxed);
+    }
+
+    /// A lease waiting on the coordinator for `d` with no answer fails.
+    pub fn set_deadline(&self, d: Duration) {
+        self.deadline.store(d.as_millis() as u64, Relaxed);
+    }
+
+    /// Runs `lease` over the committed rows of its input at the lease version, then the live edge
+    /// events of `input`, publishing on `publish` and sending computed rows to `out`. Returns once
+    /// every part is committed. Worker failures become failure records; an error here fails the
+    /// lease, never the node.
+    pub(crate) async fn run(
         &self,
         lease: Lease,
         input: mpsc::Receiver<Msg>,
         publish: Stream,
         out: mpsc::Sender<Msg>,
     ) -> Result<()> {
-        let outbox = Outbox::new(self.window.clone(), lease.ids);
+        let Work::Graph(bytes) = &lease.work else {
+            return Err(Error::Invalid("system ops run from MVP 5 on".into()));
+        };
+        let ir = LeaseIr::decode(bytes)?;
+        let outbox = Outbox::new(self.window.clone(), lease.ids.clone());
         let mut p = Publisher::new(lease.generation, lease.table, publish, outbox.clone());
-        p.notice(&lease.committed);
-        let mut drivers = vec![];
-        let ran = async {
-            for stage in lease.stages {
-                let slots = self.slots(&stage).await?;
-                drivers.push(Driver::new(stage, self.store.clone(), slots));
-            }
-            let stall = (&*outbox, self.deadline);
-            drive(self.store.clone(), &drivers, input, p, out, self.interval, stall).await
-        }
-        .await;
-        for (w, up) in drivers.into_iter().flat_map(Driver::into_workers) {
-            match ran.is_ok() && up {
-                true => self.procs.give(w),
-                false => w.kill().await,
-            }
-        }
+        p.notice(&lease.state.files.iter().map(|f| f.id).collect::<Vec<_>>());
+        p.probed(lease.heads.iter().find(|h| h.1 == lease.table).and_then(|h| h.2).unwrap_or(0));
+        let drivers = build(self, &lease, &ir).await?;
+        let feed = crate::feed::feed(self.store.clone(), &lease, &drivers, input)?;
+        let ms = |a: &AtomicU64| Duration::from_millis(a.load(Relaxed));
+        let sink = Sink::new(self.store.clone(), p, out, ms(&self.interval));
+        let done = drive(drivers, feed, sink, (&outbox, ms(&self.deadline))).await;
         self.procs.reap().await;
-        ran
+        done
     }
-}
 
-impl Node {
-    /// `stage.slots` workers of the stage's language, each respawned when it dies in the lease.
-    async fn slots<'a>(&'a self, stage: &Stage) -> Result<Slots<'a>> {
-        let (lang, name) = (stage.op.lang.clone(), Driver::stream(&stage.op));
-        let spawn: Spawn<'a> = Box::new(move || {
-            let (lang, name) = (lang.clone(), name.clone());
+    /// Starts workers for `op`: each call stream on an idle or new process of its language.
+    pub(crate) fn spawn(&self, op: &OpSpec) -> Spawn<'static> {
+        let (procs, lang, name) = (self.procs.clone(), op.lang.clone(), crate::cell::stream(op));
+        Box::new(move || {
+            let (procs, lang, name) = (procs.clone(), lang.clone(), name.clone());
             Box::pin(async move {
-                let w = self.procs.take(&lang).await?;
+                let w = procs.take(&lang).await?;
                 match w.link().open(&name).await {
                     Ok(stream) => Ok((stream, Some(w))),
                     Err(e) => (w.kill().await, Err(e)).1,
                 }
             })
-        });
+        })
+    }
+
+    /// `n` worker slots for `op`, each respawned when it dies in the lease.
+    pub(crate) async fn slots(&self, op: &OpSpec, n: usize) -> Result<Slots<'static>> {
+        let spawn = self.spawn(op);
         let mut started = vec![];
-        for _ in 0..stage.slots {
+        for _ in 0..n.max(1) {
             match spawn().await {
                 Ok(slot) => started.push(slot),
                 Err(e) => {
-                    futures::future::join_all(started.into_iter().filter_map(|s| s.1).map(Worker::kill))
-                        .await;
+                    let started = started.into_iter().filter_map(|s| s.1);
+                    futures::future::join_all(started.map(crate::procs::Worker::kill)).await;
                     return Err(e);
                 }
             }
@@ -127,38 +237,38 @@ impl Node {
     }
 }
 
-/// An input event's way through the stages.
-enum Done {
-    Rows { file: FileId, stages: Vec<Computed> },
-    Pass(Msg),
-}
-
-type Pending<'a> = Pin<Box<dyn Future<Output = Result<Done>> + Send + 'a>>;
-
-async fn compute(drivers: &[Driver<'_>], mut batch: RecordBatch, file: FileId) -> Result<Done> {
-    let mut stages = vec![];
-    for d in drivers {
-        let c = d.compute(batch).await?;
-        batch = c.batch.clone();
-        stages.push(c);
+/// The drivers of a lease: the Cell driver for its 1→1 ops, and the 1→N driver.
+pub(crate) async fn build(node: &Node, lease: &Lease, ir: &LeaseIr) -> Result<Vec<Box<dyn Driver>>> {
+    let mut drivers: Vec<Box<dyn Driver>> = vec![];
+    if let Some(spec) = crate::feed::expansion(lease, ir)? {
+        let slots = node.slots(&spec.op, 1).await?;
+        drivers.push(Box::new(crate::expand::Expand::new(spec, slots)));
     }
-    Ok(Done::Rows { file, stages })
+    let mut columns = vec![];
+    for stage in crate::feed::stages(lease, ir)? {
+        let slots = node.slots(&stage.op, stage.slots).await?;
+        columns.push(crate::cell::Column::new(stage, node.store.clone(), slots));
+    }
+    if !columns.is_empty() {
+        drivers.push(Box::new(Cell::new(lease.table, columns, Some(node.procs.clone()))));
+    }
+    match drivers.is_empty() {
+        true => Err(Error::Invalid("the lease runs no op this node drives".into())),
+        false => Ok(drivers),
+    }
 }
 
-/// The stage loop of one lease; returns once the input closed and every part is committed. It fails
-/// once a wait on the coordinator goes `stall.1` without an ack.
+/// The stage loop of one lease; returns once the feed closed and every part is committed. It
+/// fails once a wait on the coordinator goes `stall.1` without an answer.
 pub(crate) async fn drive(
-    store: Store,
-    drivers: &[Driver<'_>],
-    input: mpsc::Receiver<Msg>,
-    p: Publisher,
-    out: mpsc::Sender<Msg>,
-    interval: Duration,
+    mut drivers: Vec<Box<dyn Driver>>,
+    feed: mpsc::Receiver<Result<Event>>,
+    mut sink: Sink,
     stall: (&Outbox, Duration),
 ) -> Result<()> {
     let deadline = stall.1;
     tokio::select! {
-        done = stages(store, drivers, input, p, out, interval) => done,
+        done = stages(&mut drivers, feed, &mut sink) => done,
         _ = stall.0.stalled(deadline) => {
             Err(Error::Failed(format!("the coordinator sent no ack for {deadline:?}: the lease fails")))
         }
@@ -166,93 +276,97 @@ pub(crate) async fn drive(
 }
 
 async fn stages(
-    store: Store,
-    drivers: &[Driver<'_>],
-    mut input: mpsc::Receiver<Msg>,
-    mut p: Publisher,
-    out: mpsc::Sender<Msg>,
-    interval: Duration,
+    drivers: &mut [Box<dyn Driver>],
+    mut feed: mpsc::Receiver<Result<Event>>,
+    sink: &mut Sink,
 ) -> Result<()> {
-    let writer = |d: &Driver| match d.stage.store {
-        ir::Store::Stored => Some(CellWriter::new(&d.stage.column, d.stage.op.op_key)),
-        ir::Store::Unstored => None,
-    };
-    let mut writers: Vec<Option<CellWriter>> = drivers.iter().map(writer).collect();
-    let mut pending: FuturesOrdered<Pending> = FuturesOrdered::new();
-    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
-    let mut open = true;
-    while open || !pending.is_empty() {
+    let reads: Vec<Vec<TableId>> =
+        drivers.iter().map(|d| d.inputs().into_iter().map(|i| i.table).collect()).collect();
+    loop {
         tokio::select! {
-            event = input.recv(), if open && pending.len() < IN_FLIGHT => match event {
-                Some(Msg::Rows { batch, file }) => {
-                    p.read(&[file]);
-                    pending.push_back(Box::pin(compute(drivers, batch, file)));
+            ev = feed.recv() => match ev {
+                Some(ev) => {
+                    let ev = ev?;
+                    let to = (0..drivers.len()).filter(|i| reads[*i].contains(&ev.table));
+                    for i in to.collect::<Vec<_>>() {
+                        drivers[i].event(ev.clone(), sink).await?;
+                    }
                 }
-                Some(event) => pending.push_back(Box::pin(std::future::ready(Ok(Done::Pass(event))))),
-                None => open = false,
+                None => break,
             },
-            Some(done) = pending.next() => match done? {
-                Done::Pass(event) => drop(out.send(event).await),
-                Done::Rows { file, stages } => sink(&store, &mut writers, &mut p, &out, file, stages).await?,
-            },
-            _ = tick.tick() => round(&store, &mut writers, &mut p, Round::Interval).await?,
-        }
-    }
-    round(&store, &mut writers, &mut p, Round::Now).await?;
-    p.settled().await;
-    Ok(())
-}
-
-/// Writes the cells of one batch, records its failures and sends its computed rows downstream.
-async fn sink(
-    store: &Store,
-    writers: &mut [Option<CellWriter>],
-    p: &mut Publisher,
-    out: &mpsc::Sender<Msg>,
-    file: FileId,
-    stages: Vec<Computed>,
-) -> Result<()> {
-    let mut computed: Vec<u32> = vec![];
-    for (c, w) in stages.iter().zip(writers) {
-        if let Some(w) = w {
-            for run in c.sink(w)? {
-                p.write(store, run).await?;
+            _ = sink.due() => {
+                for d in drivers.iter_mut() {
+                    d.round(sink).await?;
+                }
+                sink.publish(Round::Interval).await?;
             }
         }
-        p.fail(c.errors.clone());
-        computed.extend(&c.computed);
     }
-    computed.sort();
-    computed.dedup();
-    let batch = &stages.last().expect("a lease has stages").batch;
-    let batch = match computed.len() == batch.num_rows() {
-        true => batch.clone(),
-        false => {
-            lance::deps::datafusion::arrow::compute::take_record_batch(batch, &UInt32Array::from(computed))?
-        }
-    };
-    if batch.num_rows() > 0 {
-        drop(out.send(Msg::Rows { batch, file }).await);
+    for d in drivers.iter_mut() {
+        d.finish(sink).await?;
     }
+    sink.publish(Round::Now).await?;
+    sink.publisher.settled().await;
     Ok(())
 }
 
-/// Ends a round: one run per fragment per stored stage, published as one part.
-async fn round(
-    store: &Store,
-    writers: &mut [Option<CellWriter>],
-    p: &mut Publisher,
-    round: Round,
-) -> Result<()> {
-    for w in writers.iter_mut().flatten() {
-        for run in w.round()? {
-            p.write(store, run).await?;
+/// Work released in arrival order: tasks run concurrently, at most `n` at once, and each one's
+/// release step runs after the one before it released.
+pub(crate) struct Ordered {
+    permits: Arc<Semaphore>,
+    tail: Option<oneshot::Receiver<()>>,
+    tasks: VecDeque<JoinHandle<Result<()>>>,
+}
+
+impl Ordered {
+    pub(crate) fn new(n: usize) -> Ordered {
+        Ordered { permits: Arc::new(Semaphore::new(n)), tail: None, tasks: VecDeque::new() }
+    }
+
+    /// Room for one more task.
+    pub(crate) fn permit(&self) -> impl Future<Output = OwnedSemaphorePermit> + Send + 'static {
+        let permits = self.permits.clone();
+        async move { permits.acquire_owned().await.expect("the permits never close") }
+    }
+
+    /// Runs `work`, then `release` on its output once every earlier task released.
+    pub(crate) fn spawn<T: Send + 'static>(
+        &mut self,
+        permit: OwnedSemaphorePermit,
+        work: impl Future<Output = Result<T>> + Send + 'static,
+        release: impl FnOnce(T) -> BoxFuture<'static, Result<()>> + Send + 'static,
+    ) {
+        let (done, next) = oneshot::channel();
+        let before = self.tail.replace(next);
+        self.tasks.push_back(tokio::spawn(async move {
+            let out = work.await;
+            if let Some(before) = before {
+                drop(before.await);
+            }
+            let released = match out {
+                Ok(t) => release(t).await,
+                Err(e) => Err(e),
+            };
+            drop((done.send(()), permit));
+            released
+        }));
+    }
+
+    /// Takes the released tasks from the front, or waits for all of them when `all`; the first
+    /// error fails the lease.
+    pub(crate) async fn reap(&mut self, all: bool) -> Result<()> {
+        while self.tasks.front().is_some_and(|t| all || t.is_finished()) {
+            let task = self.tasks.pop_front().expect("a front task");
+            task.await.map_err(|e| Error::Failed(format!("a stage task failed: {e}")))??;
         }
+        Ok(())
     }
-    if round == Round::Now || !p.is_idle() {
-        p.publish(round).await?;
+}
+
+impl Drop for Ordered {
+    fn drop(&mut self) {
+        self.tasks.iter().for_each(JoinHandle::abort);
     }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@
 use fg_model::ids::FileId;
 use fg_model::wire::Round;
 use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -102,6 +103,24 @@ impl Outbox {
     pub async fn hold(&self, bytes: u64) -> Held {
         let _wait = self.wait();
         self.window.hold(bytes).await
+    }
+
+    /// Runs `send` as a wait on the coordinator: a send blocked on credit counts toward the
+    /// deadline, and its credit is progress, like an ack.
+    pub async fn waiting<T>(&self, send: impl Future<Output = T>) -> T {
+        let wait = self.wait();
+        let done = send.await;
+        self.progress();
+        drop(wait);
+        done
+    }
+
+    /// The coordinator answered: waits in progress start their clock again.
+    fn progress(&self) {
+        let mut s = self.state();
+        if s.waits > 0 {
+            s.since = Some(Instant::now());
+        }
     }
 
     fn wait(&self) -> Wait<'_> {
