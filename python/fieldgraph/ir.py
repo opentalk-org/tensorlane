@@ -3,7 +3,8 @@
 serde_json of the nodes as `[name, node]` pairs and of the targets, both in the order of the Rust
 enums' derived `Ord`; parameters, dict templates and struct fields in serde's order. Only targets
 and what has no name of its own enter: unstored prerequisites (named by their recipe), unnamed
-op-output tables (`Rows`, named likewise) and `Table.of` views. Other producers are read, not run.
+op-output tables (`Rows`, named by their call site) and `Table.of` views. Other producers are
+read, not run.
 """
 
 import json
@@ -73,9 +74,12 @@ class _Graph:
                 for k, v in sorted(node.params.items()) if not (k in streams and v is None)}  # fmt: skip
 
     def derived(self, tag: bytes, node: _Node, table: str | None) -> str:
-        """The name of an unnamed node: its recipe, with constants by digest only (K11)."""
+        """The name of an unnamed node, with constants by digest only (K11). An unstored column is
+        its recipe (op key); an op-output table is its call site (input table, op name and
+        arguments), so a code edit continues the same chain."""
         keyed = _json(self.params(table, node, keyed=True))
-        return "_" + walker.derive(tag, node.op.key(self.lock), node.constants, keyed).hex()
+        who = node.op.key(self.lock) if tag == b"fg-unstored" else f"{table or ''}\0{node.op.name}".encode()
+        return "_" + walker.derive(tag, who, node.constants, keyed).hex()
 
     def column(self, table: str, c: Column) -> str:
         """The column an argument names; an unnamed one is an unstored prerequisite."""

@@ -84,11 +84,13 @@ def test_cell_key_ignores_encoding_path_and_layout():
 
 
 def test_value_keys_match_golden_vectors_shared_with_rust():
-    lines = [x for x in KEYS if "value" in x]
-    assert len(lines) >= 8
+    lines = [x for x in KEYS if "value" in x or "blob" in x]
+    assert len(lines) >= 9
     for line in lines:  # each encoding and chunking, and a slice past the first row
-        for ipc in line["value"]["ipc"]:
-            col = pa.ipc.open_stream(bytes.fromhex(ipc)).read_all().column(0)
+        for ipc in line.get("value", line.get("blob"))["ipc"]:
+            col = pa.ipc.open_stream(bytes.fromhex(ipc)).read_all().column(0).combine_chunks()
+            if "blob" in line:  # a blob keys by its hash: its pack location stays out
+                col = pa.StructArray.from_arrays([col.field("hash"), pa.array([b"\x01" * 16] * len(col), pa.binary(16))], ["hash", "at"], mask=col.is_null())  # fmt: skip
             assert [k.hex() for k in codec.value_keys(col)] == line["keys"]
             assert [k.hex() for k in codec.value_keys(col.slice(1))] == line["keys"][1:]
 

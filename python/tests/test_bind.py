@@ -1,4 +1,3 @@
-import sys
 import threading
 import types
 from collections.abc import Iterable, Iterator
@@ -14,6 +13,7 @@ from fieldgraph import bind, codec, ir
 # fmt: off
 def row(x, k=1): return x
 def gen(x): yield x
+def gen2(x): yield x + 1
 def red(xs: Iterator[int]): return 1
 def sgen(xs: Iterable[int]): yield 1
 def rs(x, xs: Iterator[int]): return x
@@ -25,12 +25,6 @@ class Model:
     def __init__(self, w, state: dict | None = None): self.w = w
     def __call__(self, x): return x
 # fmt: on
-
-
-@pytest.fixture(autouse=True)
-def native(monkeypatch):  # `fieldgraph._native` where the extension is not built
-    monkeypatch.setitem(sys.modules, "fieldgraph._native", sys.modules.get("fieldgraph._native", types.SimpleNamespace(PlanningError=type("PlanningError", (ValueError,), {}))))  # fmt: skip
-    return sys.modules["fieldgraph._native"]
 
 
 @pytest.fixture
@@ -49,6 +43,8 @@ def test_shape_follows_callable_and_bindings(p):
     # fmt: on
     for ref, kind, shape in cases:
         assert type(ref) is kind and ref._node.shape == shape, shape
+    sources = [ir.source(fg.op(f, name="g")(c))[0] for f, c in ((gen, t.x), (gen2, t.x), (gen, t.y))]
+    assert sources[0] == sources[1] != sources[2], "an unnamed source is named by its call site, not code"
 
 
 # fmt: off

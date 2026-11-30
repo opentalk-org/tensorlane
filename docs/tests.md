@@ -408,13 +408,13 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `fg_token_create_and_revoke_validate_grants` — invalid client/node/owner combinations fail in the handler.
 - `fg_node_check_exits_1_when_dependencies_are_missing` — a missing dependency is listed and gives exit 1.
 
-### MVP 2 · Integration, Rust — 327 lines, 10 tests
+### MVP 2 · Integration, Rust — 440 lines, 10 tests
 
 `crates/fg-link/tests/tcp.rs` — **110 lines**
 - `striped_tls_stream_loses_nothing_when_its_end_arrives_first` — a 64-socket stripe with the end frame on a fast socket delivers every row.
 - `dial_falls_back_to_relay` — with the direct route blocked, the stream goes through the coordinator relay with the same semantics.
 
-`crates/fg-embed/tests/fencing.rs` — **137 lines** (several nodes in one process; carriers cut by the test)
+`crates/fg-embed/tests/fencing.rs` — **250 lines** (several nodes in one process; carriers cut by the test)
 - `readdressable_consumer_is_not_fenced_and_skips_read_positions` (§4 #37) — a consumer of a lost per-row producer keeps running, and the relet's recompute fills its address deps.
 - `relet_feed_redelivers_uncommitted_rows` (§4 #46) — the new holder reads committed rows to V, follows notices past the old high-water, and receives every row the predecessor had uncommitted.
 - `relet_waits_until_the_fenced_gen_has_no_pending_parts` — no relet while the old gen's parts can still close.
@@ -474,7 +474,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 
 Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart after an edit, early cutoff, crash restart) and `_cursor`; `Table.of` and `.result`; `Batch` and OOM split; retries and failed rows; `keep=`, `refresh=` and `limit=`; row-local and set-based views; live joins; edits during runs; multi-writer tables; graphs; `Value` arguments.
 
-### MVP 3 · Integration, Python — 1,467 lines, 69 tests
+### MVP 3 · Integration, Python — 1,429 lines, 69 tests
 
 `tests/test_expand.py` — **140 lines**
 - `children_ids_parents_and_order` — `key=` gives `_id`; without it `_id` is the parent `_id` plus an index; `_parent` and `_pos = P++[i]` follow parent order.
@@ -544,7 +544,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `cost_packs_by_max_cost` — a column or callable cost, computed by the worker, packs within `max_cost`.
 - `cost_column_is_checked_against_schemas` — a cost naming no numeric column fails before any op runs; a column that is None so far runs.
 
-`tests/test_cache_options.py` — **160 lines**
+`tests/test_cache_options.py` — **122 lines**
 - `keep_maps_new_code_to_old_cells` — kept keys persist into later runs, survive a second change, and take the code that computed the cells.
 - `keep_works_for_every_shape_after_a_refactor` — table: per-row, 1→N, stream with `resume=`, `by=`, rank group, loop and actor; after renaming or splitting the function with the same output, `keep=` reuses every cell, link and checkpoint, and new input runs the new code from the kept state.
 - `refresh_recomputes_and_replaces_entries` — the old entries no longer hit.
@@ -586,7 +586,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `graph_rejects_input_mutation` — adding, replacing or deleting an input column fails and leaves the table unchanged, even when the wiring function raises later (api-consistency §2).
 - `graph_returns_the_wiring_result` — the result is unchanged, and tables created inside still work.
 
-`python/tests/test_worker_streams.py` — **60 lines**
+`python/tests/test_worker_streams.py` — **72 lines**
 - `each_iter_opens_a_pass` — the worker records a pass per `iter()` with consumed offsets.
 - `checkpoint_is_the_last_yield_of_the_resume_type` — a later yield of another type does not replace it.
 - `worker_reseeds_at_each_closed_link` — after link k closes, and at a restart after link k, the worker reseeds from link k's key, before a user `resume=` restores its own generator state.
@@ -740,7 +740,7 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 
 Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; progress, status and top; preflight; `profile=` sizing; the memory monitor; per-call temp dirs; `p.diagram`; join tokens and SSH-managed nodes; optional FUSE; the control commands (`fg cancel`, `fg retry`, `fg doctor`, `fg cache gc`, `fg worker scale` and live scaling, `fg cluster rm`); CUDA IPC handles and `gpu_seconds`. This MVP also adds the use-case suite from invariants.md.
 
-### MVP 5 · Integration, Python — 1,130 lines, 36 tests
+### MVP 5 · Integration, Python — 1,003 lines, 36 tests
 
 `tests/test_gc.py` — **195 lines**
 - `gc_retention_keeps_latest_pinned_running_and_window` — `p.gc()` with `FG_RETENTION=0` keeps the latest versions, pinned and running jobs' needs, and returns every report key.
@@ -750,7 +750,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `gc_drops_removed_columns_and_their_cells` — switching back to the old recipe afterwards recomputes and never reads another recipe's value.
 - `fg_gc_and_project_rm_on_a_cluster` — `fg gc` applies retention on the coordinator; `fg project rm` removes a project and refuses one with running jobs.
 
-`tests/test_admin.py` — **235 lines**
+`tests/test_admin.py` — **195 lines**
 - `progress_shows_known_totals_before_prefetch` — 8,192 done of 23,112 known rows; unknown live totals stay NULL; rolling rates and ETA are filled.
 - `status_top_nodes_leases_errors_are_sql_views` — each command prints its view and `--json` equals the SQL it runs; `fg errors --group-by exception|dataset --limit N` groups failures.
 - `preflight_fails_before_launch` — a missing secret fails in < 1 s with no worker started; a removed working directory fails at preflight, not at env install.
@@ -763,7 +763,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `fuse_mount_serves_filename_reads` (`@requires_fuse`) — ffmpeg seeks and `mmap` go through the range path.
 - `fg_update_moves_the_cluster_version` — the owner-authorized update restarts the coordinator; nodes update after their work drains.
 
-`tests/test_control.py` — **220 lines** (cli.md "Required control surface"; `@cluster_only` except `fg cache gc`)
+`tests/test_control.py` — **173 lines** (cli.md "Required control surface"; `@cluster_only` except `fg cache gc`)
 - `fg_cancel_matches_job_cancel` — `fg cancel JOB` leaves the job `cancelled`, committed rows stay, and no worker runs it.
 - `fg_retry_reruns_failed_work_only` — after a partial job, `fg retry JOB` recomputes only failed rows and every done row hits; `--only-errors` skips rows that never ran; `--filter "exception = 'TimeoutError'"` retries only matching calls; `--workers 1` runs one process and keeps every key.
 - `fg_doctor_reports_each_check` — one line per check (store access, coordinator ownership, secret decryption, TLS, cgroup limits, disk headroom, stale commits, orphaned caches); a revoked store credential fails its line and the exit code; `--json` holds the same lines.
@@ -784,15 +784,15 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `compaction_keeps_hits_order_and_coverage` — after compaction, reruns are all hits with nothing read, `ORDER BY _pos` is unchanged, and a deleted row stays deleted.
 - `index_serves_lookups_and_keeps_the_cache` — `index=` makes `=`, `IN` and range lookups touch one page; changing `index=` keeps keys; a bad column fails before work.
 
-`tests/test_use_cases.py` — **190 lines** (scaled happy stories from invariants.md)
+`tests/test_use_cases.py` — **150 lines** (scaled happy stories from invariants.md)
 - `speech_pipeline_recomputes_only_what_changed` — a scrape → download → transcribe → cut → score chain over fakes: adding a dataset, editing a row, and changing the scorer each recompute only their part.
 - `prepare_then_train_then_finetune_on_unread_rows` — a trainer streams a prepared table, checkpoints, and continues later on only the rows it never read.
 - `develop_and_debug_loop` — a failing row shows in `fg.errors`; a fix with `refresh=` recomputes it; `keep=` on a log-only change recomputes nothing.
 - `examples_and_skill_snippets_run_as_written` — every file in `examples/` and every code block in `skills/fieldgraph` runs against a fresh store.
 
-### MVP 5 · Integration, Rust — 228 lines, 6 tests
+### MVP 5 · Integration, Rust — 280 lines, 6 tests
 
-`crates/fg-embed/tests/maintenance.rs` — **118 lines**
+`crates/fg-embed/tests/maintenance.rs` — **170 lines**
 - `compaction_swaps_files_and_remaps_entries_in_one_txn` (§4 #43) — `_id`, cache, blob and `index=` entries hit through the new files in the same version; no entry points at a removed file.
 - `compaction_never_touches_a_fragment_under_an_open_lease` — the planner skips fragments with open cell writers; a later void still lands.
 - `system_ops_do_not_delay_user_leases` — compaction and run merges use their own slot budget (risk 12).
@@ -1123,12 +1123,12 @@ Tests and lines per MVP and level. The lines are the file budgets above. Python 
 | MVP | Integration, Python | Integration, Rust | Unit, Python | Unit, Rust | Speed | Total |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1. Local core | 59 · 1,335 | 13 · 615 | 16 · 480 | 84 · 2,591 | — | 172 · 5,021 |
-| 2. Cluster | 55 · 1,265 | 10 · 327 | — | 20 · 720 | 7 · 335 | 92 · 2,647 |
-| 3. All op shapes | 69 · 1,467 | 8 · 385 | 5 · 120 | 26 · 885 | 3 · 90 | 111 · 2,947 |
+| 2. Cluster | 55 · 1,265 | 10 · 440 | — | 20 · 720 | 7 · 335 | 92 · 2,760 |
+| 3. All op shapes | 69 · 1,429 | 8 · 385 | 5 · 120 | 26 · 885 | 3 · 90 | 111 · 2,909 |
 | 4. Continuous | 42 · 1,020 | 4 · 160 | 1 · 50 | 11 · 303 | 3 · 70 | 61 · 1,603 |
-| 5. Operations | 36 · 1,130 | 6 · 228 | — | 17 · 724 | 3 · 80 | 62 · 2,162 |
+| 5. Operations | 36 · 1,003 | 6 · 280 | — | 17 · 724 | 3 · 80 | 62 · 2,087 |
 | Shared helpers | 225 | 200 (`fg-testkit`) | 40 | (in `fg-testkit`) | 120 | 585 |
-| **Total** | **261 · 6,442** | **41 · 1,915** | **22 · 690** | **158 · 5,223** | **16 · 695** | **498 · 15,067** |
+| **Total** | **261 · 6,277** | **41 · 2,080** | **22 · 690** | **158 · 5,223** | **16 · 695** | **498 · 15,067** |
 
 Cells read "tests · lines". The helper row has lines only.
 

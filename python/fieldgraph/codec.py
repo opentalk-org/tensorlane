@@ -309,6 +309,8 @@ def value_keys(arr: pa.Array | pa.ChunkedArray) -> list[bytes]:
     t = arr.type
     if pa.types.is_dictionary(t):
         return value_keys(arr.dictionary_decode())
+    if t == BLOB:  # a blob keys by its hash; where it is packed stays out
+        return value_keys(pa.StructArray.from_arrays([arr.flatten()[0]], ["hash"], mask=arr.is_null()))
     tag, n, T = _value_tag(t).encode(), len(arr), pa.types
     if T.is_null(t):
         rows = [None] * n

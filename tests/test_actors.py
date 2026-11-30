@@ -247,3 +247,11 @@ def test_cancel_fails_calls_in_flight_and_a_dead_client_leaves_calls_committed(p
     assert script.stdout.readline().strip() == "1"
     script.wait(30)
     wait_until(lambda: p.sql("SELECT count(*) AS n FROM c").to_pylist() == [{"n": 1}], 30)
+    a, flag = counter(p, "d"), tmp_path / "flag"
+    assert a.add(1).result(30) == 1
+    slow = a.wait(str(flag))
+    [job] = p.sql("SELECT id FROM fg.jobs WHERE status = 'running'").to_pylist()
+    p.job(job["id"]).cancel()
+    with pytest.raises(RuntimeError, match="cancelled"):
+        within(slow.result, 30)
+    assert p.sql("SELECT method FROM d").to_pylist() == [{"method": "add"}], "answered calls stay"

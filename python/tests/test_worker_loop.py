@@ -44,7 +44,7 @@ def serve(m, *calls, seed=1):
 def test_one_call_stream_per_op_shape(module):
     rows = [encode({"Input": {"param": "xs", "pass": 0, "end": e}}, codec.encode({"value": v})) for v, e in (([1, 2], False), ([4], True))]  # fmt: skip
     got = serve(module(SRC), ("double", {"x": [1, 2]}), ("explode", {"x": [3]}), ("total", {}, *rows))
-    assert got[:2] == [[("Batch", [2, 4]), END], [({"Yield": {"row": 0}}, [0, 1, 2]), END]]
+    assert got[:2] == [[("Batch", [2, 4]), END], [({"Yield": {"row": 0, "read": []}}, [0, 1, 2]), END]]
     assert got[2] == [({"Pass": {"param": "xs"}}, None), ({"Return": {"row": 0}}, [7]), END]
 
 

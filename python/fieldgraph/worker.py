@@ -7,10 +7,11 @@ One call stream each: optional `Init`s (an instance for later calls: a class op 
 then a `Call` or `ActorCall`s. The reply, ending with `Stats` and `Mark::End`, or one `Error`:
 - a function, or a `Batch` call over lists: `Batch` of a `value` column (≤1,024 rows each);
 - a non-generator with stream parameters: `Return{row}` per argument row;
-- a generator: `Yield{row}` batches of consecutive records of one type (schema metadata `fg.type`,
-  K13), and after a yield of the `resume=` type `Checkpoint{row}` with its codec bytes; then
+- a generator: `Yield{row, read}` batches of consecutive records of one type (schema metadata `fg.type`,
+  K13), and after a yield of the `resume=` type `Checkpoint{row, read}` with its codec bytes
+  (`read`: rows consumed in each stream's current pass, `Call.streams` order); then
   `Return{row}` when it returns a value;
-- an actor call: `Return{row: 0}` with its reply, then `Checkpoint` for a `resume=`-type reply.
+- an actor call: `Return{row: 0}` with its reply, `Checkpoint` for a `resume=`-type reply, `Stats`.
 A stream parameter's `iter()` sends `Pass{param}` and reads `Input{param, pass, end}`. Blob
 arguments read by `BlobGet` (`BlobInfo`, then `Batch [data]`* and `Mark::End`); a new path in a
 reply goes up first as `BlobPut{hash: null, len}` and `Batch [data]`*. CUDA tensors cross as
@@ -149,13 +150,13 @@ class _Yields:
             records = self.kind is dict or hasattr(self.items[0], "__dataclass_fields__")
             columns = codec.columns(self.items) if records else {"value": self.items}
             tag = {b"fg.type": codec.type_tag(self.kind).encode()}
-            self.inbox.reply({"Yield": {"row": self.row}}, columns, tag)
+            self.inbox.reply({"Yield": {"row": self.row, "read": self.inbox.read()}}, columns, tag)
             self.items = []
 
 
 def checkpoint(inbox: Inbox, row: int, state, call_key: str) -> None:
     data = state_bytes(state)
-    inbox.send(encode({"Checkpoint": {"row": row}}, pa.record_batch({"state": pa.array([data], pa.large_binary())})))  # fmt: skip
+    inbox.send(encode({"Checkpoint": {"row": row, "read": inbox.read()}}, pa.record_batch({"state": pa.array([data], pa.large_binary())})))  # fmt: skip
     seed_all(link_seed(call_key, data))
 
 
@@ -197,7 +198,8 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
     fn = _instance(inbox, call, o) if o.is_class else o.fn
     seed_all(call["seed"])
     rows, resume = inbox.rows(args) or [{}], _resume_type(o)
-    streams = {s: Stream(inbox, s) for s in call.get("streams", o.streams)}
+    inbox.streams = list(call.get("streams", o.streams))
+    streams = {s: Stream(inbox, s) for s in inbox.streams}
     for r in rows:
         r.pop("__fg_rank", None)
         if (state := r.pop("__fg_resume", None)) is not None:
@@ -224,6 +226,7 @@ async def _actor(inbox: Inbox, o: Op, inst, meta, body, call_key: str) -> None:
     """Serves `ActorCall`s in order until the client ends the stream."""
     resume = _resume_type(o)
     while meta is not None and meta != END:
+        start = time.perf_counter()
         try:
             kwargs = (inbox.rows(body) or [{}])[0]
             value = await _invoke(getattr(inst, meta["ActorCall"]["method"]), kwargs, None)
@@ -232,6 +235,8 @@ async def _actor(inbox: Inbox, o: Op, inst, meta, body, call_key: str) -> None:
                 checkpoint(inbox, 0, value, call_key)
         except Exception as e:  # noqa: BLE001 (a failed call answers with its error)
             inbox.send(encode(_error(e)))
+        else:  # each call's reply ends with Stats, so a checkpoint after it is seen at once
+            inbox.send(encode({"Stats": {"worker_s": time.perf_counter() - start, "gpu_seconds": 0.0}}))
         meta, body = inbox.take()
 
 

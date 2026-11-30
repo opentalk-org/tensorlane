@@ -50,6 +50,7 @@ class Inbox:
 
     def __init__(self, recv, send):
         self.recv, self.send, self.pending, self.passes, self.devices = recv, send, [], {}, {}
+        self.streams, self.consumed = [], {}  # rows read in the current pass of each stream param
         self.tmp = tempfile.gettempdir()
 
     def take(self, want=lambda meta: True) -> tuple:
@@ -95,6 +96,11 @@ class Inbox:
             self.send(encode({"Device": ref}))
         self.send(encode(meta, batch.replace_schema_metadata(schema_meta) if schema_meta else batch))
 
+    def read(self) -> list[int]:
+        """Rows consumed so far in the current pass of each stream parameter, in `Call.streams`
+        order: where a link ends when the node sends input ahead (N-chain R6)."""
+        return [self.consumed.get(s, 0) for s in self.streams]
+
     def close(self) -> None:
         for ref_id, (_, dev) in self.devices.items():
             tensor.close_ref(dev)
@@ -112,13 +118,16 @@ class Stream:
         inbox, param = self.inbox, self.param
         n = inbox.passes[param] = inbox.passes.get(param, -1) + 1
         inbox.send(encode({"Pass": {"param": param}}))
+        inbox.consumed[param] = 0
         while True:
             meta, body = inbox.take(lambda m: isinstance(m, dict) and m.get("Input", {}).get("param") == param
                                     and m["Input"]["pass"] == n)  # fmt: skip
             if meta is None:
                 raise EOFError(f"stream {param!r} closed during pass {n}")
             rows = inbox.rows(body)
-            yield from ([r["value"] for r in rows] if body.schema.names == ["value"] else rows)
+            for r in [r["value"] for r in rows] if body.schema.names == ["value"] else rows:
+                inbox.consumed[param] += 1
+                yield r
             if meta["Input"]["end"]:
                 return
 

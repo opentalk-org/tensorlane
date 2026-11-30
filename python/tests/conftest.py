@@ -3,6 +3,7 @@ import itertools
 import json
 import sys
 import textwrap
+import types
 from pathlib import Path
 
 import pytest
@@ -48,3 +49,11 @@ def package(tmp_path, monkeypatch):
         return path
 
     return site, lock
+
+
+@pytest.fixture(autouse=True)
+def native(monkeypatch):
+    """`fieldgraph._native`, or a stand-in holding `PlanningError` where the extension is not built."""
+    fake = types.SimpleNamespace(PlanningError=type("PlanningError", (ValueError,), {}))
+    monkeypatch.setitem(sys.modules, "fieldgraph._native", sys.modules.get("fieldgraph._native", fake))
+    return sys.modules["fieldgraph._native"]
