@@ -1,10 +1,10 @@
 # Cross-crate contracts, MVPs 1–5
 
-Status: frozen 2026-11-30 for MVPs 2–5. Read from HEAD `4f984972` plus that day's uncommitted work, which is part of the contract. Design sources: [core-model.md](core-model.md) v4.3, [plan.md](plan.md), [tests.md](tests.md), [api/fieldgraph.pyi](api/fieldgraph.pyi), [contract/](contract/README.md).
+Status: frozen 2026-11-30 for MVPs 2–5. Read from HEAD `05cfd237`, which holds all the work that was uncommitted earlier that day. Design sources: [core-model.md](core-model.md) v4.3, [plan.md](plan.md), [tests.md](tests.md), [api/fieldgraph.pyi](api/fieldgraph.pyi), [contract/](contract/README.md).
 
 **Rule.** Everything one package's code reads from another package is listed here. A package that needs a field this file lacks stops and asks the contracts package (C0) to amend this file and the shared code. It never adds the field in its own files.
 
-**Markers.** `[have]` committed · `[wip]` uncommitted on 2026-11-30, keep it · `[add]` new, C0 lands it · `[chg]` exists, C0 changes it · `M1`…`M5` first MVP that needs it · **D*n*** a choice made here where the design docs are silent.
+**Markers.** `[have]` in code at `05cfd237` · `[add]` new, C0 lands it · `[chg]` exists, C0 changes it · `M1`…`M5` first MVP that needs it · **K*n*** a choice made here where the design docs are silent.
 
 **Owner decisions applied** (2026-11-30, flags from [requests.md](requests.md)). Each is tagged **O-*x*** where it lands below:
 
@@ -22,17 +22,18 @@ Status: frozen 2026-11-30 for MVPs 2–5. Read from HEAD `4f984972` plus that da
 
 - **Wire meta** is serde_json in serde's default externally tagged form, fields in struct order; Python writes the same bytes (`separators=(",", ":")`, `ensure_ascii=False`). Text forms: `Key` 32 lowercase hex; `JobId` `"job-<n>"`; `CallId` `"call-<n>"`; `GenId`, `TableId`, `FileId` JSON numbers; `Range` `{"start":…,"end":…}`; `Pos` an array of i64. Variants and fields are only appended, so golden files only grow.
 - **Errors.** `fg_model::Error` (`Invalid`, `NotFound`, `Oom`, `Transient`, `Failed`, `Corrupt`, `Arrow` `[have]`) gains `[add]` M1: `Plan` → `_native.PlanningError` (a `ValueError`), `Conflict` → `RecipeConflict`, `Gone` → `VersionGone`, `Denied` → `PermissionDenied`. `Invalid` → `ValueError`, `NotFound` → `KeyError`, the rest → `_native.FieldgraphError`. On the wire an error answer is `Msg::Failed(Failure { kind: ErrorKind, message })` `[add]` M1, `ErrorKind` being the variant name; `Stream::fail(reason)` stays for transport faults.
+- **Runtime config** (fg-model `config.rs`): `commit_interval`, `retention`, `disk_cache` `[have]`; `lease_deadline: Duration` `[add]` M1, from `FG_LEASE_DEADLINE`, default 120 s. It is how long a lease waits on the coordinator before failing, and it replaces the node's use of `Backoff.deadline`.
 - **Placement and speed options never enter a key** (CLAUDE.md rule 5): `Exec`, `WorkerDef`, `Region`, `TableOptions.store/index/disk_cache`.
 
-## 2. Wire messages (fg-model `frame.rs` `[wip]`, `wire.rs`, `rpc.rs` `[add]`)
+## 2. Wire messages (fg-model `frame.rs` `[have]`, `wire.rs`, `rpc.rs` `[add]`)
 
 `wire.rs` holds `Msg` and the node, worker and edge messages; the new `rpc.rs` holds `Rpc`, `Reply`, `RunOptions`, `WorkerDef`, `JobMeta` and `JoinToken`. Each file stays ≤ 400 lines.
 
-### 2.1 Frames and envelope `[wip]` M1
+### 2.1 Frames and envelope `[have]` M1
 
 The frame kinds are `Open`=1, `Data` inline=2, `Data` ref=3, `Credit`=4, `Close`=5, `Fail`=6 and `Release`=7. Each frame has a 21-byte head: kind u8, stream u64, seq/credit u64, len u32 (LE). A message is a u32 LE meta length, JSON meta, padding to 64 bytes, then the Arrow IPC stream of its batch. The batch-carrying variants are listed once in `batch_of!`; every variant below marked "body" joins that list `[chg]`. Golden files: `fg-model/src/tests/testdata/frames.hex` and `messages.jsonl`. Every new variant adds one line to `messages.jsonl` `[chg]`.
 
-### 2.2 Stream names (D1) `[add]`
+### 2.2 Stream names (K1) `[add]`
 
 Every stream is bidirectional: the opener's messages are marked →, the peer's ←. A request stream ends with `Mark::End` or `Failed`. `Faults` match these names as prefixes.
 
@@ -50,11 +51,7 @@ Every stream is bidirectional: the opener's messages are marked →, the peer's 
 | `blob/<n>` | client/worker, node | → `BlobGet`/`BlobPut` (+ `Batch`*); ← `BlobInfo`, `Batch`*, `Mark::End` | M2 |
 | `actor/<name>/<seq>` | client, node (relay: coordinator) | → `ActorCall` (body); ← `Batch` or `Error` | M4 |
 
-**D2: one stream per worker call** `[chg]`.
-- Today `procs::Caller` pipelines several calls on one `call/<op name>` stream, and a reply has no `Mark::End`. `worker.py` already serves one call per stream.
-- Per-call streams give per-call `TMPDIR` lifetime ("removed when its stream closes", core-model §5), chunked yields and actor calls one shape.
-- Pipelining becomes several open call streams per slot, at most the op's `concurrency` × 4.
-- `fg-embed/tests/foreign_worker.rs` and `commit.rs` workers change with this.
+**K2: one stream per worker call** `[chg]`. Today `procs::Caller` pipelines several calls on one `call/<op name>` stream, and a reply has no `Mark::End`. `worker.py` already serves one call per stream. Per-call streams give per-call `TMPDIR` lifetime ("removed when its stream closes", core-model §5), chunked yields and actor calls one shape. Pipelining becomes several open call streams per slot, at most the op's `concurrency` × 4. `fg-embed/tests/foreign_worker.rs` and `commit.rs` workers change with this.
 
 ### 2.3 `Msg` (wire.rs)
 
@@ -65,7 +62,7 @@ pub enum Msg {
     Device(DeviceRef), Release(u64),                                                                  // [have] M5
     Rpc(Rpc), Reply(Reply), Part(Part),                                                               // [have] M1
     Ack { seq: u64, ids: Range<u64>, blocks: Range<i64> },        // [chg] M3 adds `blocks` (refill)
-    Lease(Lease), Ended(Ended),                                    // [wip] M1, both [chg] below
+    Lease(Lease), Ended(Ended),                                    // [have] M1, both [chg] below
     Fence(Fence),                                                  // [chg] was Fence(GenId)
     Failed(Failure), Notice(Notice), Subscribe(Subscribe),        // [add] M1
     Hello(Hello), Welcome(Welcome), Beat(Beat),                   // [add] M2
@@ -77,6 +74,7 @@ pub enum Msg {
     Drain(Drain), Scale(Scale),                                   // [add] M5
     Push(Push), Followers(Followers),                             // [add] M2 O-D5 peer-to-peer rows
     Landed(Landed),                                               // [add] M3 O-R9
+    Ids(Ids),                                                     // [add] M1 body: sorted `_id` hashes of part `seq`
 }
 pub enum Mark { Advanced(Pos), End, Settled(u64) }               // [have]
 pub struct DeviceRef { id: u64, device: [u8; 16], handle: Vec<u8>, offset: u64, len: u64,
@@ -133,7 +131,7 @@ pub struct RunOptions { follow: bool, refresh: Vec<String>, slices: Vec<Slice>, 
 pub struct Slice { op: String, sql: String, params: String }       // refresh={op: view}
 pub struct WorkerDef { name: String, ops: Vec<Listing>, env: Option<String>, cpu: f64, gpu: f64,
                        memory: String, count: u32, hosts: Vec<String> }   // [add] M2 (M1: carried, ignored)
-pub struct Listing { op: String, graph: Option<String> }  // D3: the client expands graph listings; `graph` gives narrowness
+pub struct Listing { op: String, graph: Option<String> }  // K3: the client expands graph listings; `graph` gives narrowness
 pub struct JobMeta { bundle: Option<String>, lock: Option<Key>, git_commit: Option<String>,
                      git_dirty_hash: Option<String>, client_host: Option<String>, targets: Vec<String> } // [add] M1
 pub struct TableOptions { store: Option<String>, index: Vec<String>, doc: Option<String>, disk_cache: Option<bool> }
@@ -146,8 +144,8 @@ pub struct GcReport { jobs_collected: u64, jobs_forgotten: u64, versions_removed
 pub struct JoinToken { server: String, ca_spki_sha256: String, token: String, sealed_key: Option<String> } // M5
 ```
 
-- **D4.** A join URI is `fg-join:` + base64url(serde_json(JoinToken)).
-- **D5.** Request rows follow as `Batch` messages. Results come back as `Reply`, then `Batch`* and `Mark::End`. Large results stream with credit, and the client never collects a whole table unless it called `get` or `to_*`.
+- **K4.** A join URI is `fg-join:` + base64url(serde_json(JoinToken)).
+- **K5.** Request rows follow as `Batch` messages. Results come back as `Reply`, then `Batch`* and `Mark::End`. Large results stream with credit, and the client never collects a whole table unless it called `get` or `to_*`.
 
 ### 2.5 Node ↔ coordinator (wire.rs)
 
@@ -157,14 +155,15 @@ pub struct Hello { node: String, host: String, version: String, labels: Vec<Stri
 pub struct Welcome { node: String, cluster_version: String, commit_interval_ms: u64, beat_ms: u64,
                      lease_ttl_ms: u64, stores: Vec<StoreCreds> }        // [add] M2
 pub struct Beat { load: NodeLoad, leases: Vec<LeaseLoad>, workers: Vec<WorkerState> } // [add] M2; M5 adds metrics
-pub struct Lease {                                                   // [wip] M1
-    job: JobId, generation: GenId, table: TableId,                   // [wip]
+pub struct Lease {                                                   // [have] M1
+    job: JobId, generation: GenId, table: TableId,                   // [have]
     work: Work,                                                      // [chg] was `ir: Vec<u8>`
-    heads: Vec<(String, TableId, Option<u64>)>,                      // [wip] lease version V of each input
+    heads: Vec<(String, TableId, Option<u64>)>,                      // [have] lease version V of each input
     lance: Vec<(TableId, u64)>,                                      // [add] M1 O-D1 Lance version under each V
+    state: LeaseState,                                               // [add] M1 what the stages read at V (below)
     followers: Vec<Follower>,                                        // [add] M2 O-D5 who follows `table` now
     blocks: Range<i64>,                                              // [chg] was `block: i64`; M3 refills via Ack
-    ids: Range<u64>,                                                 // [wip]
+    ids: Range<u64>,                                                 // [have]
     region: Region, options: LeaseOptions,                           // [add] M2 / M3
     inputs: Vec<LiveInput>, env: Env, ttl_ms: u64,                   // [add] M2
 }
@@ -195,24 +194,27 @@ pub struct Push { table: TableId, writer: GenId }                               
 pub struct Landed { seq: u64, files: Vec<FileId> }                                // [add] M3 O-R9
 ```
 
-- **O-D5: followers.** The coordinator sends each writer its followers. A node gets them in `Lease.followers` and then in `Followers` on `lease/<gen>` whenever the set changes. A client gets them in `Reply::Write`.
-  - The writer pushes `Rows` on `edge/` to every follower while its PUT runs, then publishes. Followers dedupe by position (§2.6).
-  - The rows' `file` field names the file being written, so a follower's dep waits for the commit like any live edge.
-  - A follower that joins after the push replays the rows from the store, or over `feed/`.
-  - `Notice` carries only versions and file refs, never rows.
+- **O-D5: followers.** The coordinator sends each writer its followers. A node gets them in `Lease.followers` and then in `Followers` on `lease/<gen>` whenever the set changes. A client gets them in `Reply::Write`. The writer pushes `Rows` on `edge/` to every follower while its PUT runs, then publishes. Followers dedupe by position (§2.6). The rows' `file` field names the file being written, so a follower's dep waits for the commit like any live edge. A follower that joins after the push replays the rows from the store, or over `feed/`. `Notice` carries only versions and file refs, never rows. **K22: edits.** `update`, `delete` and literal sync stay coordinator-side (`edits.rs`). Followers learn them from the round's `Notice` and read the re-inserted rows and voids from the store; edits are rare, so they do not get a push path.
 - **O-D4.** A gen's first `Part` (seq 1) always has `round: Now`, so no new field is needed. The intake starts a round on it.
-- **O-R9: late checkpoint PUTs.** A `Part` may name files whose PUT has not landed yet: checkpoint blobs in `packs` and `links[].state`. It lists them in `pending: Vec<FileId>` `[add]` M3.
-  - The closure treats a pending file as an unmet dep until `Landed{seq, files}` names it.
-  - A gen fenced before `Landed` loses that part.
-- **O-D1: cell-only rounds.** A round whose table changes are only cell runs and coverage advances `heads.version` in the catalog and writes no Lance manifest, so `heads.lance` stays as it was.
-  - Readers open Lance at `lance` and take the cell runs from the catalog `files` at `version`.
-  - Restore from a snapshot loses cell-only rounds after it. Their cells recompute as cache misses.
+- **O-R9: late checkpoint PUTs.** A `Part` may name files whose PUT has not landed yet: checkpoint blobs in `packs` and `links[].state`. It lists them in `pending: Vec<FileId>` `[add]` M3. The closure treats a pending file as an unmet dep until `Landed{seq, files}` names it. A gen fenced before `Landed` loses that part.
+- **O-D1: cell-only rounds.** A round whose table changes are only cell runs and coverage advances `heads.version` in the catalog and writes no Lance manifest, so `heads.lance` stays as it was. Readers open Lance at `lance` and take the cell runs from the catalog `files` at `version`. Restore from a snapshot loses cell-only rounds after it. Their cells recompute as cache misses.
 
-- **D6: one lease type.** `fg-coordinator::Grant` and `Out` are removed. The coordinator builds `wire::Lease`, and the embed passes it by value over the Mem carrier.
-  - `Work::Graph` holds fg-logic's `LeaseIr { graph: GraphSpec, run: Vec<Name>, read: Vec<Name> }` `[add]`. fg-model cannot name fg-logic types, so these are canonical bytes.
-  - `engine::Lease.committed` is not sent: the node derives it from the manifests at `heads`.
-- **D7: liveness.** Beat every `beat_ms`: 5 s, or 200 ms in test mode. With no Beat for `lease_ttl_ms` (3 beats), the node's gens are fenced. TCP keepalive (architecture §4) is only a hint; a `SIGSTOP`ped node still answers probes.
-- **D8: deps.** Part deps stay `Vec<FileId>`. The coordinator classifies each id through the gen that granted it: a `[block, i]` producer, or a re-addressable region.
+- **K6: one lease type.** `fg-coordinator::Grant` and `Out` are removed. The coordinator builds `wire::Lease`, and the embed passes it by value over the Mem carrier. `Work::Graph` holds fg-logic's `LeaseIr { graph: GraphSpec, run: Vec<Name>, read: Vec<Name> }` `[add]`. fg-model cannot name fg-logic types, so these are canonical bytes. Nodes have no catalog access, so everything a stage reads from the catalog at V travels in `Lease.state` `[add]` M1 (one batched F1/F2 read at planning):
+    ```rust
+    pub struct LeaseState {
+        files: Vec<FileRow>,            // catalog `files` rows of every input table at V: fragments and cell runs with tails;
+                                        // this is `engine::Lease.committed` (cell runs are not in manifests, O-D1)
+        recipes: Vec<RecipeRow>,        // current recipes of input tables: overlay mask
+        coverage: Vec<CoverageRow>,     // coverage of each (table, column, recipe) this lease writes
+        cache: Vec<(Key, Vec<RunRef>)>, // per op_key the lease runs (and each kept key): `cache:<op>` key-map runs
+        id_runs: Vec<RunRef>,           // `_id` runs of `table` at V, for the node's probe
+        keeps: Vec<(Key, Vec<Key>)> }
+    pub struct RunRef { table: TableId, file: FileId, tail: Range<u64> }
+    ```
+- **K7: liveness.** Beat every `beat_ms`: 5 s, or 200 ms in test mode. With no Beat for `lease_ttl_ms` (3 beats), the node's gens are fenced. TCP keepalive (architecture §4) is only a hint; a `SIGSTOP`ped node still answers probes.
+- **Fences are idempotent per generation** `[add]` M1. The intake records each fenced gen, and the coordinator sends at most one `Fence` per gen; a second failure of the same job (two parallel rounds) is a no-op. A node ignores a `Fence` for a gen it does not hold or already stopped.
+- **`_id` validation without coordinator memory** `[chg]` M1 (core-model §3 step 4.2). `round::RECENT` (the last 8 rounds' `_id`s held per table) is removed: it is per-row state and is lost on restart. Instead: the node probes the `_id` key map at its lease's V (`LeaseState.id_runs`), refreshed from notices, and records that version in `Ids.probed`; each part's `_id` hashes travel sorted and deduplicated, as an Arrow batch (`Msg::Ids`, below); the round merge-joins the parts against each other, and against the `_id` runs registered after each part's `probed` version, streamed page by page through `keymap::merge_iter`. Nothing is held between rounds.
+- **K8: deps.** Part deps stay `Vec<FileId>`. The coordinator classifies each id through the gen that granted it: a `[block, i]` producer, or a re-addressable region.
 
 **Part** (one per `seq` on `publish/<gen>/<table>`):
 
@@ -220,9 +222,11 @@ pub struct Landed { seq: u64, files: Vec<FileId> }                              
 | --- | --- | --- | --- |
 | `generation`, `table`, `seq`, `round` | `GenId`, `TableId`, `u64`, `Round{Interval,Now}` | have | 1 |
 | `cells` | `Vec<CellFile{id, fragment, column, op_key, value_type, rows, failed, size, tail}>` | have | 1 |
+| `cells[].recipe`, `cells[].refs` | `Key` recipe key (§6); `u64` entries stored as references to other runs (hits) | add | 1 |
 | `cells[].reads` | `Vec<FileId>`: the fragment and cell runs read; goes to `coverage.files_read` | add | 1 |
-| `files` | `Vec<DataFile{id, rows, size, tail, columns}>` | wip | 1 |
-| `ids` | `Vec<IdRow{id: Key, pos: Pos, at: Row}>`, sorted and deduplicated | wip | 1 |
+| `files` | `Vec<DataFile{id, rows, size, tail, columns}>` | have | 1 |
+| `ids` | `Vec<IdRow{id: Key, pos: Pos, at: Row}>` in JSON meta | have → removed (chg) | 1 |
+| (before the part) | `Msg::Ids(Ids{seq, probed: u64})`, body `[id: fixed_size_binary(16), pos: list<int64>, file: uint64, row: uint32]` sorted by `id`, on the same publish stream just before `Part{seq}` | add | 1 |
 | `voids`, `deps` | `Vec<(FileId, Vec<u32>)>`, `Vec<FileId>` | have | 1 |
 | body `errors` | batch `_id, column, error_type, message, traceback` | have | 1 |
 | `errors` columns `op, call, attempts, time` | appended to the body schema (fg.errors) | add | 3 |
@@ -235,7 +239,7 @@ pub struct Landed { seq: u64, files: Vec<FileId> }                              
 | `sample` | `Option<String>` provenance of a `limit=` run | add | 3 |
 | `pending` | `Vec<FileId>` named here whose PUT has not landed (O-R9) | add | 3 |
 
-**D9: system datasets.** `calls` and `logs` rows travel as ordinary `files` on the publish stream of the system table (`TableId` of `fg.calls` / `fg.logs`), not as Part fields. `errors` stays in the Part body.
+**K9: system datasets.** `calls` and `logs` rows travel as ordinary `files` on the publish stream of the system table (`TableId` of `fg.calls` / `fg.logs`), not as Part fields. `errors` stays in the Part body.
 
 ### 2.6 Edges (wire.rs)
 
@@ -245,7 +249,7 @@ pub struct Feed { table: TableId, consumer: GenId, after: Option<Pos>, columns: 
 
 **Live edges are pushed by the writer** (O-D5): a node writing a table, or a client appending to one, opens `edge/` to each follower; `feed/` only replays after a relet. Followers drop positions at or below their read position, so a push racing a replay is harmless. `Rows.batch` columns: `_rowaddr` u64 (memory only), `_id`, `_pos`, `__fg_h`, then the columns read; `Rows.file` is the nearest stored file (the dep). For each void row a Z-set reader read, `Void` is followed by `Rows` with `__fg_weight` = −1 and the old read columns (M3). `Mark::Advanced(pos)` goes out at least once per commit interval; `Mark::End` ends a finite producer. An input with `LiveInput.ordered = false` reads in arrival order.
 
-### 2.7 Worker protocol (language-neutral) `[wip]`/`[add]`
+### 2.7 Worker protocol (language-neutral) `[have]`/`[add]`
 
 ```rust
 pub struct Call { op_key: Key, call_key: Key, seed: u64, lang: String, entry: String,      // [have] M1
@@ -267,7 +271,7 @@ pub struct BlobPut { hash: Option<String>, len: u64 }   // body: Batch [data: bi
 pub struct ActorCall { seq: u64, method: String }       // [add] M4 body: args
 ```
 
-**Args batch** (D10): one column per IR param, in name order, named by the parameter. The node projects `Column`/`Value` field paths and materialises a `Constant` from its `value`. A `List`/`Map` template is a struct column (fields `0,1,…` or the map keys, metadata `fg.template = list|map`) that the codec rebuilds. Reserved: `__fg_resume` (binary checkpoint, M3), `__fg_rank` (M4).
+**Args batch** (K10): one column per IR param, in name order, named by the parameter. The node projects `Column`/`Value` field paths and materialises a `Constant` from its `value`. A `List`/`Map` template is a struct column (fields `0,1,…` or the map keys, metadata `fg.template = list|map`) that the codec rebuilds. Reserved: `__fg_resume` (binary checkpoint, M3), `__fg_rank` (M4).
 
 **Reply shapes.** Each call stream ends with `Mark::End`, or with a single `Error`.
 
@@ -281,7 +285,7 @@ pub struct ActorCall { seq: u64, method: String }       // [add] M4 body: args
 
 `Stats` comes last, before `Mark::End`.
 
-**Process contract.** Environment `FG_WORKER_LINK` `[have]`, `FG_BUNDLE` (unpacked bundle dir, M2); `count=N` ranks add `RANK`, `WORLD_SIZE`, `LOCAL_RANK`, `PEERS`, `MASTER_ADDR`, `MASTER_PORT` (M4). Capture marks `\x1ffg <call_key> start|end\n` on fds 1 and 2 `[wip]` attribute log lines (fg.logs, M3). Seeds from `Call.seed` / `Init.seed` (§6) `[have]`.
+**Process contract.** Environment `FG_WORKER_LINK` `[have]`, `FG_BUNDLE` (unpacked bundle dir, M2); `count=N` ranks add `RANK`, `WORLD_SIZE`, `LOCAL_RANK`, `PEERS`, `MASTER_ADDR`, `MASTER_PORT` (M4). Capture marks `\x1ffg <call_key> start|end\n` on fds 1 and 2 `[have]` attribute log lines (fg.logs, M3). Seeds from `Call.seed` / `Init.seed` (§6) `[have]`.
 
 **Device refs** (M5): a tensor column holds `uint64` ref ids (field metadata `fg.device=1`); one `Device(DeviceRef)` per id precedes the batch on the same stream; the reader sends `Release(id)` when done, and closing the stream releases every ref.
 
@@ -294,20 +298,20 @@ pub enum Name { Column { table: String, column: String }, Writer { table: String
                 Rows(String),                                    // [add] M3 output table of a row-producing op
                 Actor(String) }                                  // [add] M4
 pub enum Node {
-    Column { op: OpSpec, params: BTreeMap<String, Param>, constants: Key, store: Store }, // [wip] Python; Rust [chg] from args
+    Column { op: OpSpec, params: BTreeMap<String, Param>, constants: Key, store: Store }, // [have] Python; Rust [chg] from args
     Writer { column: Option<String> },                           // [have] unit → [chg] M3 column writers
     View { sql: String, params: String /* canonical JSON */ },   // [have] sql → [chg] M3 params
-    Value { op: OpSpec, params: BTreeMap<String, Param>, constants: Key }, // [chg] M3 was `reads`
+    Value { op: OpSpec, params: BTreeMap<String, Param>, constants: Key }, // [chg] M3 was `reads`; constants as in Column
     Rows { op: OpSpec, params: BTreeMap<String, Param>, constants: Key,
            over: Option<String> /* driving table of row params */, id_field: String /* key= */,
            by: Option<String> },                                 // [add] M3 (by: M4)
     Actor { op: OpSpec, params: BTreeMap<String, Param> /* init */, constants: Key }, // [add] M4
 }
 pub enum Param {
-    Column { column: String, fields: Vec<String> },             // [wip] a column of the node's table
-    Value { value: String, fields: Vec<String> },               // [wip] a Value node
-    List(Vec<Param>), Map(BTreeMap<String, Param>),             // [wip] templates holding columns
-    Constant { hash: Key, value: String /* hex codec IPC */ },   // [chg] wip form is Constant(Key)
+    Column { column: String, fields: Vec<String> },             // [have] a column of the node's table
+    Value { value: String, fields: Vec<String> },               // [have] a Value node
+    List(Vec<Param>), Map(BTreeMap<String, Param>),             // [have] templates holding columns
+    Constant { hash: Key, value: String /* hex codec IPC */ },   // [chg] code has Constant(Key)
     Stream { table: String, column: Option<String>, fields: Vec<String> }, // [add] M3
     Result { table: String, fields: Vec<String> },              // [add] M3 Table.result()
     Secret(String),                                             // [add] M2 fg.secret(name)
@@ -322,18 +326,9 @@ pub struct BatchSpec { max_items: u32, max_cost: Option<f64>, cost: Option<Strin
 pub struct LeaseIr { graph: GraphSpec, run: Vec<Name>, read: Vec<Name> } // [add] M1
 ```
 
-**Canonical bytes.**
-- `encode` writes serde_json; `decode` refuses non-canonical bytes `[have]`.
-- Map keys sort by UTF-8 bytes, which is the order of Python's `sorted()` on `str`.
-- Python's `_NAMES` order is Column 0, Writer 1, View 2, Value 3, Rows 4, Actor 5, matching the derived `Ord`.
-- An unstored column is named `"_" + hex(derive("fg-unstored", op_key, constants, canonical params JSON))` `[wip]`.
-- Golden: `fg-logic/src/tests/testdata/ir.json` `[add]`. `ir.rs` cites it, but it does not exist. A Rust test writes it, and `python/tests/test_bind.py` compares its own bytes to it.
+**Canonical bytes.** `encode` writes serde_json; `decode` refuses non-canonical bytes `[have]`. Map keys sort by UTF-8 bytes, which is the order of Python's `sorted()` on `str`. Python's `_NAMES` order is Column 0, Writer 1, View 2, Value 3, Rows 4, Actor 5, matching the derived `Ord`. An unstored column is named `"_" + hex(derive("fg-unstored", op_key, constants, canonical params JSON))` `[have]`. Golden: `fg-logic/src/tests/testdata/ir.json` `[have]`. A Rust test writes it, and `python/tests/test_bind.py` compares its own bytes to it; C0 adds a vector for each new variant.
 
-**Choices.**
-- **D11: constant values in the IR.** The worker needs the constant values: the bundle holds code, not call-site values. `value` is the codec's IPC encoding of a one-row column, and it never enters a key: `hash` does.
-- **D12: callable `cost=`.** The client rewrites it as an unstored column, and `BatchSpec.cost` names that column.
-- **D13: `Table.of(T)`.** The client sends `View{sql: "SELECT * FROM <t> WHERE __fg_type = '<codec tag>'"}`. `__fg_type` is the internal column the node fills from each yield's record type.
-- **D14: rank count.** `count=N` is the `WorkerDef.count` of the op's worker when the op has stream params and no `by`. The coordinator folds N into the group key (§6).
+**Choices.** **K11: constant values in the IR.** The worker needs the constant values: the bundle holds code, not call-site values. `value` is the codec's IPC encoding of a one-row column, and it never enters a key: `hash` does. **K12: callable `cost=`.** The client rewrites it as an unstored column, and `BatchSpec.cost` names that column. **K13: `Table.of(T)`.** The client sends `View{sql: "SELECT * FROM <t> WHERE __fg_type = '<codec tag>'"}`. `__fg_type` is the internal column the node fills from each yield's record type. **K14: rank count.** `count=N` is the `WorkerDef.count` of the op's worker when the op has stream params and no `by`. The coordinator folds N into the group key (§6).
 
 | Op shape (definitions.md) | IR | Driver: split / region / cache / exec | MVP |
 | --- | --- | --- | --- |
@@ -356,26 +351,18 @@ pub struct LeaseIr { graph: GraphSpec, run: Vec<Name>, read: Vec<Name> } // [add
 
 Types: `I` is INTEGER (SQLite) or BIGINT (Postgres), `T` is TEXT, `B` is BOOLEAN; `?` marks a nullable column; times are µs `I`.
 
-- **D15: one catalog per coordinator.** Every name is scoped by `project_id`; local mode has one project row.
-- **D16: chains and links are catalog rows.** There is one row per stateful call and one per checkpoint; none is per data row. F3/F4 are then catalog queries. Per-batch call timing goes to the Lance `calls` dataset.
+- **K15: one catalog per coordinator.** Every name is scoped by `project_id`; local mode has one project row.
+- **K16: chains and links are catalog rows.** There is one row per stateful call and one per checkpoint; none is per data row. F3/F4 are then catalog queries. Per-batch call timing goes to the Lance `calls` dataset.
 
 | Table | Columns (key **bold**) | Status | MVP |
 | --- | --- | --- | --- |
-| `tables` | **id** I, name T, kind T, defined I | have | 1 |
-| ″ | + project_id I, store T?, doc T?, index_cols T (JSON), disk_cache B, owner T? (token id/org), definition T? (view SQL / actor op JSON), dropped I? | add | 1–2 |
-| ″ | + literal T? (O-D9 digest `keys::literal_digest`; an equal digest makes `table()` sync 0 G) | add | 1 |
-| `heads` | **table_id**, version | have | 1 |
-| ″ | + lance I (O-D1 the Lance version under `version`) | add | 1 |
-| `versions` | **table_id, version**, job T?, committed, rows | have | 1 |
-| ″ | + lance I (O-D1) | add | 1 |
-| ″ | + kind T (job\|edit\|restore\|system), round I? | add | 2 |
-| `recipes` | **table_id, column_name, op_key**, job T?, defined, args T (JSON) | have | 1 |
-| ″ | + removed I? (`del t[c]`, drop) | add | 1 |
-| `jobs` | **id** T, name?, status, submitted, started?, finished?, git_commit?, git_dirty_hash?, bundle?, client_host?, pinned | have | 1 |
-| ″ | + project_id I, ir T (blob hash of `Submit`), targets T, inputs T, options T, workers T (JSON), error T? | add | 1 |
-| `files` | **table_id, id**, fragment, column_name?, op_key?, value_type?, version, rows, tail_start, tail_end | have | 1 |
-| ″ | + size I, retired I? (first version without it), extra T (JSON `TailRun`s) | add | 2/3/5 |
-| `coverage` | **table_id, fragment, column_name**, op_key, files_read, sample? | have | 1 |
+| `tables` | **id** I, name T, kind T, defined I; + project_id I, store T?, doc T?, index_cols T (JSON), disk_cache B, owner T? (token id/org), definition T? (view SQL / actor op JSON), dropped I?; + literal T? (O-D9 digest `keys::literal_digest`; an equal digest makes `table()` sync 0 G) | have / add | 1 / 1–2 |
+| `heads` | **table_id**, version; + lance I (O-D1 the Lance version under `version`) | have / add | 1 |
+| `versions` | **table_id, version**, job T?, committed, rows; + lance I (O-D1); + kind T (job\|edit\|restore\|system), round I? | have / add | 1 / 2 |
+| `recipes` | **table_id, column_name, op_key**, job T?, defined, args T (JSON); + recipe T (recipe key, §6); key becomes **table_id, column_name, recipe**; + removed I? (`del t[c]`, drop) | have / chg / add | 1 |
+| `jobs` | **id** T, name?, status, submitted, started?, finished?, git_commit?, git_dirty_hash?, bundle?, client_host?, pinned; + project_id I, ir T (blob hash of `Submit`), targets T, inputs T, options T, workers T (JSON), error T? | have / add | 1 |
+| `files` | **id** (global), table_id, fragment, column_name?, op_key?, value_type?, version, rows, tail_start, tail_end; + size I, retired I? (first version without it), extra T (JSON `TailRun`s) | have / add | 1 / 2/3/5 |
+| `coverage` | **table_id, fragment, column_name**, op_key, files_read, sample?; + recipe T: coverage holds for a recipe key, not an op key | have / chg | 1 |
 | `counters` | **name**, next: `jobs`, `gens`, `files`, `block:<table>`; + `rounds`, `calls` | have / add | 1/2 |
 | `projects` | **id** I, org T, name T, store T, created I, opened I?; unique(org, name) | add | 2 |
 | `ops` | **op_key**, name, code_hash, packages?, reaches?, init?, args?, defined_in_job?, doc?, defined | add | 1 |
@@ -394,10 +381,7 @@ Types: `I` is INTEGER (SQLite) or BIGINT (Postgres), `T` is TEXT, `B` is BOOLEAN
 | `edges` | **job, upstream, downstream**, op?, label T, rows_in, queued, read, starved_s, saturated_s, blocked_s | add | 5 |
 | `meta` | **key** T, value T: snapshot seq, owner id, cluster version | add | 5 |
 
-**Lance system datasets.** Each is a table of kind `system` written through publish:
-- `calls` (fg.calls columns minus `cursor`), M3;
-- `logs` (fg.logs), M3;
-- `errors` (fg.errors), M1. `errors` is read by the system provider `[add]`: `fg-embed/tests/foreign_worker.rs` already queries `fg.errors`.
+**Lance system datasets.** Each is a table of kind `system` written through publish: `calls` (fg.calls columns minus `cursor`), M3; `logs` (fg.logs), M3; `errors` (fg.errors), M1. `errors` is read by the system provider `[add]`: `fg-embed/tests/foreign_worker.rs` already queries `fg.errors`.
 
 System tables are generic-provider queries over these rows (`system.rs` `TABLES` `[have]` for versions/recipes/tables/jobs). Adding the rest needs no pyi change: their columns are in `contract/system-tables.md`.
 
@@ -410,7 +394,7 @@ System tables are generic-provider queries over these rows (`system.rs` `TABLES`
 | `_job` | utf8 |
 | `_parent` | utf8 (parent `_id`) |
 | `_call` | utf8 |
-| `_cursor` | struct<table: utf8, version: uint64, pass: uint32, offset: uint64> **D17** |
+| `_cursor` | struct<table: utf8, version: uint64, pass: uint32, offset: uint64> **K17** |
 | `_source` | utf8 (writer name) |
 | `__fg_h` | fixed_size_binary(16) |
 | `__fg_type` | utf8 |
@@ -421,19 +405,10 @@ System tables are generic-provider queries over these rows (`system.rs` `TABLES`
 
 ### 5.1 fg-store
 
-Modules:
-- `[have]`: `objstore`, `tables`, `cellrun_io`, `keymap`, `catalog`, `sql`, `system`, `schema`, plus the private `commit`, `overlay`, `functions`.
-- New `[add]`: `blobs`, `keep`, `compact`, `index`, `gc`, `classify`, `auth`, `seal`, `serve`, `snapshot`, `lease`.
+Modules `[have]`: `objstore`, `tables`, `cellrun_io`, `keymap`, `catalog`, `sql`, `system`, `schema`, plus the private `commit`, `overlay`, `functions`. New `[add]`: `blobs`, `keep`, `compact`, `index`, `gc`, `classify`, `auth`, `seal`, `serve`, `snapshot`, `lease`.
 
-Kept as they are `[have]`/`[wip]`:
-- `Store::{new, with_disk_cache, table_path, put, sink, get}`, `retry`, `window`, `pieces`, `DiskCache`;
-- `write_fragment`, `scan`, `fragment_rows` (wip: no catalog, `_rowaddr`), `addressed`, `by_id` (wip: `_id` probes), `diff`, `id_keys`, `file_path`;
-- `commit(&Store, &Catalog, &[Change])`, `reinsert(..., Reinsert)` (`Carry`);
-- `CellWriter::{new, push, round}`, `cellrun_io::{write, read, cell, gather, coverage}`;
-- `keymap::{lookup, probe, cache_runs, tiers, merge}`;
-- `sql::{rewrite, context, query, query_with}`, `Params`;
-- `system::{schema, rows}`;
-- the `Catalog` methods listed in §4's MVP-1 rows.
+
+Kept as they are `[have]`: `Store::{new, with_disk_cache, table_path, put, sink, get}`, `retry`, `window`, `pieces`, `DiskCache`; `write_fragment`, `scan`, `fragment_rows` (wip: no catalog, `_rowaddr`), `addressed`, `by_id` (wip: `_id` probes), `diff`, `id_keys`, `file_path`; `commit(&Store, &Catalog, &[Change])`, `reinsert(..., Reinsert)` (`Carry`); `CellWriter::{new, push, round}`, `cellrun_io::{write, read, cell, gather, coverage}`; `keymap::{lookup, probe, cache_runs, tiers, merge}`; `sql::{rewrite, context, query, query_with}`, `Params`; `system::{schema, rows}`; the `Catalog` methods listed in §4's MVP-1 rows.
 
 ```rust
 // catalog.rs (S-cat)
@@ -516,7 +491,14 @@ pub fn check() -> Vec<String>;                         // [add] M2 `fg node --ch
 pub struct Launcher { pub lang: String, pub argv: Vec<String> }  impl Launcher { pub fn python(i: &str) -> Launcher } // [have]
 ```
 
-`Node::run(Lease, mpsc::Receiver<Msg>, Stream, mpsc::Sender<Msg>)` `[wip]` becomes `pub(crate)`.
+`Node::run(Lease, mpsc::Receiver<Msg>, Stream, mpsc::Sender<Msg>)` `[have]` becomes `pub(crate)`.
+
+**Node writes (N-cell, `publish.rs`)** `[chg]` M1:
+- `Publisher` is the only module that fills a `Part`. `Publisher::rows(store, batch)` writes a fragment with `tables::write_fragment` (its `_id` run in the tail), adds a `DataFile` to `files`, and adds the rows' `_id` hashes (`tables::id_keys`, sorted and deduplicated by `fg_logic::commit::dedupe`) to the part's `Msg::Ids` batch.
+- `Publisher::write(store, run, refs)` calls `cellrun_io::write_with_refs` `[have]`. A cache hit is stored as a `Ref { table, file, row }` to the run that holds the value, never as a copy of it.
+- The Cell driver (`cell.rs`) and the engine send `Computed` cells for misses and `Ref`s for hits; `Sink::cells` takes both. Hit values are read only when a downstream stage needs them.
+- `Lease`'s first part has `round: Now` (O-D4).
+- The lease gives up waiting on the coordinator (acks, window room, id refills) after `Config.lease_deadline` (§1), not `Backoff.deadline` `[chg]`.
 
 **Internal contracts between node packages** (frozen like the rest):
 
@@ -552,7 +534,9 @@ impl Coordinator {
 pub async fn serve(c: Coordinator, clients: Listener, nodes: Listener) -> Result<()>; // [add] M2 `fg server`
 ```
 
-`publish`, `ended`, `Out` and `Grant` become `pub(crate)` `[chg]` (D6). `control::{retry, scale, drain, doctor}` are M5 and `pub(crate)`, reached through `control`.
+`publish` and `ended` become `pub(crate)` `[chg]`; `Out` and `Grant` are removed (K6).
+
+**Failure records in the round** `[chg]` M1. `round.rs` calls `jobs::errors(store, catalog, blocks, &[(JobId, &RecordBatch)], op)` `[have]` on the round's `Part.errors` bodies before `tables::commit`, and pushes the `Change` it returns (the `errors` system table) into the same commit. A round's errors become visible with its data, or not at all. `control::{retry, scale, drain, doctor}` are M5 and `pub(crate)`, reached through `control`.
 
 ### 5.5 fg-embed (pinned by `crates/fg-embed/tests/*.rs`)
 
@@ -611,27 +595,28 @@ Native code raises `fieldgraph.project.RecipeConflict`, `VersionGone` and `Permi
 | Key | first 16 B of BLAKE3(tag, parts), each framed u32 LE len | `ids.rs`, `walker.derive` | `keys.jsonl` | have |
 | Domains | `fg-op`, `fg-cell`, `fg-id`, `fg-stamp`; + `fg-link`, `fg-input`, `fg-index` | `ids.rs` | `keys.jsonl` | have / add M3 |
 | `op_key` | derive(Op, [code digest, lock bytes, shape bytes]) | `keys.rs`, `walker.op_key` | `keys.jsonl` | have |
-| shape bytes | `[class ]row\|expand[ key=K][ stream=a,b][ resume=r]`, + ` by=<col>` **D18** (by changes results) | `bind.py` | `test_bind.py` | wip / add M4 |
+| shape bytes | `[class ]row\|expand[ key=K][ stream=a,b][ resume=r]`, + ` by=<col>` **K18** (by changes results) | `bind.py` | `test_bind.py` | have / add M4 |
 | lock bytes | sorted `name==version\n` of reached packages, from the worker lock | `walker.lock_bytes` | `test_walker.py` | have |
-| constants | `walker.value_hash([(param, marker)…])`, domain `fg-value` | `bind.py` | `test_bind.py` | wip |
-| argument hash | `value_keys` (logical value; module doc of `keys.rs`) | `keys.rs`, `codec.value_keys` | `keys.jsonl` `value` | wip |
-| `cell_key` / call key | derive(Cell, [op_key, constants, param keys in name order, template leaves in order]) | `keys.rs` | `keys.jsonl` | have |
-| stream param key | derive(Cell, [`table`, table id u64 LE, column or empty]) **D19** | `keys.rs` | `keys.jsonl` | add M3 |
-| bucket / group key | derive(Cell, [call key, `bucket`, b u32 LE]); derive(Cell, [call key, `ranks`, N u32 LE]) **D19** | `keys.rs` | `keys.jsonl` | add M4 |
+| constants | `walker.value_hash([(param, marker)…])`, domain `fg-value` | `bind.py` | `test_bind.py` | have |
+| argument hash | `value_keys` (logical value; module doc of `keys.rs`) | `keys.rs`, `codec.value_keys` | `keys.jsonl` `value` | have |
+| `cell_key` / call key | derive(Cell, [op_key, constants, param keys in name order, template leaves in order]); `constants` is the IR node's `constants`; `Stage.constants` `[have]` exists but `Stage::new` leaves it empty, so N-cell fills it from the lease IR `[chg]` | `keys.rs` | `keys.jsonl` | have |
+| recipe key | derive(Recipe `fg-recipe`, [op_key, constants]): identity of a recipe, its coverage and its cell runs (overlay mask). Changing a constant changes it; renaming an input column does not. With `keep`, the accepted set is the recipe key of each kept op key with the same constants | `keys.rs` | `keys.jsonl` | add M1 |
+| stream param key | derive(Cell, [`table`, table id u64 LE, column or empty]) **K19** | `keys.rs` | `keys.jsonl` | add M3 |
+| bucket / group key | derive(Cell, [call key, `bucket`, b u32 LE]); derive(Cell, [call key, `ranks`, N u32 LE]) **K19** | `keys.rs` | `keys.jsonl` | add M4 |
 | link key | derive(Link, [op_key, state digest of k−1 (link 0: call key), input digest]) | `chain.rs` | `keys.jsonl` | add M3 |
 | state digest | first 16 B of the checkpoint blob hash; no checkpoint: derive(Link, [`none`]) | `chain.rs` | `keys.jsonl` | add M3 |
-| input digest | BLAKE3 under `fg-input`, in read order: per row, producer u32 ‖ `__fg_h` ‖ read cell keys; per end, `0xFFFFFFFF` ‖ producer ‖ `_pos` i64s; then `limit` u64; first 16 B **D20** | `chain.rs` | `keys.jsonl` | add M3 |
+| input digest | BLAKE3 under `fg-input`, in read order: per row, producer u32 ‖ `__fg_h` ‖ read cell keys; per end, `0xFFFFFFFF` ‖ producer ‖ `_pos` i64s; then `limit` u64; first 16 B **K20** | `chain.rs` | `keys.jsonl` | add M3 |
 | row stamp `__fg_h` | editable/append: derive(Stamp, [block i64, i u64]); 1→N child: derive(Stamp, [parent call key, i]); chain yield: derive(Stamp, [prev link key, running input digest, i]); a 1→1 cell is named by its cell key | `keys.rs` | `keys.jsonl` | add M1 / M3 |
 | `_id` hash | derive(Id, [utf8 id]) | `tables::id_keys` (move to `keys.rs`) | `keys.jsonl` | have |
 | seed | first 8 B LE of BLAKE3(`fg-seed` ‖ key), unframed; rules in core-model §5 | `keys.rs`, `worker.seed_all` | `keys.jsonl` | have |
 | blob column | O-D3: stored as struct<hash: utf8, at: fixed_size_binary(16)>, field metadata `fg=blob`. SQL and `get` show `hash`. `at` = pack id u32 LE ‖ offset u48 LE ‖ length u48 LE, filled by whoever packs the blob (node, or client append via `BlobInfo.at`) | `formats.rs`, `codec.py` | `keys.jsonl` `blob` | add M2 |
 | literal digest | O-D9: derive(Cell, [`literal`, then per column in schema order: its name and the `value_keys` of its values, `_id` first]) | `keys.rs` | `keys.jsonl` | add M1 |
-| blob hash | BLAKE3 hex (64) of content; key-map key = first 16 B; a directory is a canonical tar (sorted paths, mtime 0, uid/gid 0) **D21** | `codec._blob`, `blobs.rs` | `keys.jsonl` `blob` | have / add M2 |
+| blob hash | BLAKE3 hex (64) of content; key-map key = first 16 B; a directory is a canonical tar (sorted paths, mtime 0, uid/gid 0) **K21** | `codec._blob`, `blobs.rs` | `keys.jsonl` `blob` | have / add M2 |
 | `index=` key | 8 B order-preserving prefix (ints sign-flipped BE, floats total-order BE, bytes zero-padded) ‖ first 8 B of the value key | `index.rs` | `keys.jsonl` | add M5 |
-| cell run | Arrow `[__fg_key, <column>, __fg_failed]` + metadata `fg.cellrun` | `formats.rs` | `cell_ab.hex` | have |
+| cell run | Arrow `[__fg_key, <column>, __fg_failed]` + metadata `fg.cellrun`; reference columns `__fg_ref_table`, `__fg_ref_file`, `__fg_ref_row` (null where the run holds the value) `[have]`; metadata gains `recipe` `[add]` M1 | `formats.rs`, `cellrun_io.rs` | `cell_ab.hex` | have / add |
 | key-map run | 16 KiB pages, Bloom, fences, trailer `FGKM` | `formats.rs` | `keymap.hex` | have (golden add) |
 | link / chain / parent records | structs in `wire.rs`; catalog rows in §4 | `wire.rs`, `record.rs` | `messages.jsonl` | add M3 |
-| frames, messages | §2.1 | `frame.rs`, `wire.rs` | `frames.hex`, `messages.jsonl` | wip |
+| frames, messages | §2.1 | `frame.rs`, `wire.rs` | `frames.hex`, `messages.jsonl` | have |
 | catalog schema | two SQL files with equal tables and columns | `record.rs` test | `tests/record.rs` | have |
 | object layout | `tables/<id>/data/f<n>.lance` and `c<n>.lance`; `blobs/p<n>.pack`; `maps/<map>/r<n>.km`; `system/<name>/`; `_catalog/snapshots/<seq>.sqlite.zst`, `_catalog/head.json`, `_coordinator.lock`, `_fieldgraph.json` | `objstore.rs` | `lance_files.rs` | have / add |
 | manifest properties | `fg.job`, `fg.round` on every Lance manifest, for reconcile | `commit.rs` | `snapshot.rs` | add M2 |
@@ -659,20 +644,16 @@ C0 also creates every listed new file as a stub, and declares it in its crate's 
 | 9 | **A: transport and apps** | all of fg-link (+ new `carrier_tcp.rs`, `relay.rs`); fg-embed `src/**`; fg-py `src/**`; `crates/fg/src/**`; `fg-embed/tests/{commit,foreign_worker}.rs`; `fg-link/tests/**` | wire, all role APIs → `Embed`, `_native`, `fg` CLI from `rpc::TABLE` | 1–5 | carrier_tcp.rs, tcp.rs, cli.rs, fg-py errors.rs; py `test_cli` | 2,835 |
 | 10 | **P: Python client and worker** | `python/fieldgraph/{bind,walker,codec,project,worker,__init__}.py` + new `blob.py tensor.py stubs.py`; `python/tests/**` except the conftest | IR, worker protocol, `_native` → client, codec, worker loop | 1–5 | python/tests/*; py `test_api_surface`, `test_project`, `test_graphs` | 2,952 |
 
-**C0 owns these files** (it lands first):
-- all of fg-model (`ids.rs formats.rs frame.rs wire.rs record.rs config.rs sql/*.sql` and the new `rpc.rs`);
-- fg-logic `ir.rs` and `keys.rs`;
-- the root `Cargo.toml` and `Cargo.lock`;
-- every crate's `Cargo.toml`;
-- fg-deps, fg-deps-dylib and fg-testkit;
-- `budget.toml` and `tools/budget.py`;
-- `docs/tests.md`, `docs/contracts.md` and `python/fieldgraph/__init__.pyi`;
-- `tests/conftest.py`, `python/tests/conftest.py` and every `testdata/` directory.
+**C0 owns these files** (it lands first): all of fg-model (`ids.rs formats.rs frame.rs wire.rs record.rs config.rs sql/*.sql` and the new `rpc.rs`); fg-logic `ir.rs` and `keys.rs`; the root `Cargo.toml` and `Cargo.lock`; every crate's `Cargo.toml`; fg-deps, fg-deps-dylib and fg-testkit; `budget.toml` and `tools/budget.py`; `docs/tests.md`, `docs/contracts.md` and `python/fieldgraph/__init__.pyi`; `tests/conftest.py`, `python/tests/conftest.py` and every `testdata/` directory.
 
-**C0 and the planned test files.**
-- The planned Python integration tests in `tests/` that are not assigned above belong to the package that makes them pass:
-  - `test_conformance`, `test_tables`, `test_ops`, `test_cache`, `test_jobs` and `test_sql` belong to S-cat and N-cell, which touch them only through C0.
-- Unit test files follow their product file.
+**Test budgets.** Each package owns the test files of its feature, and its budget is the sum of their budgets in docs/tests.md. Unit test files follow their product file. MVP 1 Python integration: `test_tables`, `test_sql` → S-cat; `test_ops`, `test_cache` → N-cell; `test_jobs`, `test_conformance` → C; `test_api_surface`, `test_project` → P. Shared helpers (conftests, fg-testkit) are C0's.
+
+| Package | C0 | L | S-data | S-cat | C | N-cell | N-chain | N-view | N-host | A | P | Reserve (C0) | **Total** |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Test lines | 531 | 1,136 | 1,310 | 1,718 | 2,487 | 1,773 | 1,520 | 840 | 828 | 1,950 | 978 | 429 | **15,500** |
+
+- Each figure is the sum of the file headers in docs/tests.md (15,071 in all), mapped by the rule above plus: store tests by product file; `test_auth`, `test_stores`, `test_gc` → S-cat; `test_blobs` → S-data; `test_cluster`, `test_failures`, `test_edits_during_runs`, `test_recovery`, `test_admin`, `fg-embed/tests/{fencing,maintenance}` → C; `test_expand`, `test_batch`, `test_cache_options`, `test_writers` → N-cell; streams, loops, `by`, ranks, actors → N-chain; views, follow, joins → N-view; `test_workers`, `test_gpu`, `test_control` and node host units → N-host; fg-link, fg-py, fg, `fg-embed/tests/{commit,foreign_worker,requests*}`, `test_cli`, `test_use_cases`, `test_requests` and `benches/speed/*` → A; `python/tests/*`, `test_graphs` → P.
+- The reserve is the only slack. C0 grants it through the change protocol (§7.3), and a package that overruns takes it from its own files first.
 - C0 adds every new third-party dependency now, so `Cargo.lock` changes once: `rustls`, `tokio-rustls`, `rcgen`, `socket2`, `sha2`, `chacha20poly1305`, `zstd`, `base64`, `clap`, `pyo3`, the `object_store` `aws` feature, and optional `fuser`.
 
 ### 7.2 Mechanism → owner
@@ -681,24 +662,25 @@ Every mechanism of core-model §1.1 has one owner. The files are in §7.1.
 
 | Package | Mechanisms it owns |
 | --- | --- |
-| C0 | message types, catalog rows, ids, formats and goldens (fg-model); IR, `LeaseIr`, keys, seeds, stamps, value hashes, literal digest (fg-logic `ir.rs`, `keys.rs`) |
-| L | commit closure, `_id` merge-join, probe search, k-way merge, newest-per-offset; fence cascade; first missing link, early cutoff, input digest; shape → `OpPlan`; voids; loops (SCC); follow refusals; diagram; `PlanError` texts |
-| S-data | object store, disk cache, `head`; Lance files, row-address reads, re-insert with cell carry-over; cell runs, overlay, `keep` key sets; key-map I/O and merges; blob packs and range reads; compaction, indexes, GC sweep |
-| S-cat | catalog on both backends, F1–F4 queries; DataFusion SQL, system provider, view classifier; tokens, grants, sealed secrets, serve layer; store lease, snapshots, reconcile with HEAD checks |
-| C | intake, rounds, blocks, edits, jobs; leases, placement, liveness, relet, steal, followers; fences; rank groups; fact phases; server, notices, relay; retry, scale, drain, doctor; preflight, metrics |
-| N-cell | stage loop and `Driver` trait; Cell driver, batcher, OOM split, 1→N chunks; feeds; pushing to followers; publish, `Landed`, upload window |
-| N-chain | Range driver and chains; `by=` buckets; `count=N`; actor sessions; loop components |
-| N-view | row-local and Z-set views, aggregates; fixed-side spill joins |
-| N-host | node server (Hello, Beat, lease dispatch); data endpoint; process table and launchers; uv envs and bundles; cgroup budget, memory monitor, `profile=`; per-call `TMPDIR`; CUDA IPC; `fg cache gc`, scale, drain |
-| A | carriers including TCP+TLS, stripes, relay, device-ref accounting (fg-link); local wiring (fg-embed); `_native` (fg-py); CLI and `fg update` (fg) |
-| P | walker, codec (blob struct column, tensors, CUDA IPC), bind, results, worker loop, client-side append pushes |
+| C0 | message types, catalog rows, ids, formats, goldens (fg-model `wire.rs rpc.rs record.rs ids.rs formats.rs frame.rs config.rs sql/*`); IR, `LeaseIr` (`ir.rs`); keys, seeds, stamps, value hashes, recipe key, literal digest (`keys.rs`) |
+| L | commit closure, `_id` merge-join, probe search, k-way merge, newest-per-offset (`commit.rs`, `order.rs`); fence cascade (`fence.rs`); first missing link, early cutoff, input digest (`chain.rs`); shape → `OpPlan` (`shape.rs`, `decide.rs`); voids (`voids.rs`); Z-set view plans (`view.rs`); loops/SCC (`loops.rs`); follow refusals (`follow.rs`, `refuse.rs`); diagram (`diagram.rs`) |
+| S-data | object store, disk cache, `head` (`objstore.rs`); Lance files, row-address reads, re-insert with cell carry-over (`tables.rs`, `commit.rs`); cell runs with refs, overlay (`cellrun_io.rs`, `overlay.rs`); `keep` sets (`keep.rs`); key-map I/O and streamed merges (`keymap.rs`); blob packs and 1-RTT range reads (`blobs.rs`); compaction (`compact.rs`), indexes (`index.rs`), GC sweep (`gc.rs`) |
+| S-cat | catalog on both backends, F1–F4 queries, round records (`catalog.rs`); DataFusion SQL, system provider (`sql.rs`, `functions.rs`, `system.rs`); view classifier (`classify.rs`); tokens, grants (`auth.rs`); sealed secrets (`seal.rs`); serve layer (`serve.rs`); store lease (`lease.rs`); snapshots, reconcile with HEAD checks (`snapshot.rs`) |
+| C | intake, `Ids` validation (`intake.rs`, `round.rs`); blocks (`blocks.rs`); edits (`edits.rs`); jobs, errors change (`jobs.rs`); leases, `LeaseState`, placement, liveness, relet, steal, followers (`leases.rs`); idempotent fences (`fence.rs`); rank groups (`groups.rs`); fact phases (`facts.rs`); server, notices, relay (`server.rs`); retry, scale, drain, doctor (`control.rs`); preflight (`preflight.rs`); metrics (`metrics.rs`) |
+| N-cell | stage loop, `Driver`, `lease_deadline` (`engine.rs`); Cell driver, hits as refs (`cell.rs`); batcher, OOM split (`batcher.rs`); 1→N chunks (`expand.rs`); `__fg_h` stamps (`stamp.rs`); feeds and pushes to followers (`feed.rs`); `Part`, `Ids`, `Landed` (`publish.rs`); upload window (`upload.rs`) |
+| N-chain | Range driver (`range.rs`); chains (`chain.rs`); `by=` buckets (`bucket.rs`); `count=N` (`group.rs`); actor sessions (`actor.rs`); loop components (`loops.rs`) |
+| N-view | row-local views (`view.rs`); Z-sets (`zset.rs`); aggregates (`aggregate.rs`); fixed-side spill joins (`join.rs`) |
+| N-host | node server: Hello, Beat, lease dispatch (`host.rs`); data endpoint (`serve.rs`); process table and launchers (`procs.rs`); uv envs and bundles (`env.rs`); cgroup budget, memory monitor, `profile=` (`budget.rs`); per-call `TMPDIR` (`tmpdir.rs`); CUDA IPC (`gpu.rs`); `fg cache gc`, scale, drain (`control.rs`) |
+| A | carriers incl. TCP+TLS, stripes, device-ref accounting (fg-link `carrier_*.rs`, `stream.rs`); relay (`relay.rs`); local wiring (fg-embed `src/**`); `_native` (fg-py `src/**`); CLI and `fg update` (`crates/fg/src/**`) |
+| P | walker (`walker.py`), codec with blob struct column (`codec.py`, `blob.py`), tensors and CUDA IPC (`tensor.py`), bind (`bind.py`), results and client appends with pushes (`project.py`), worker loop (`worker.py`) |
 
 ### 7.3 Landing rules
 
 1. C0 lands first. Its exit bar:
    - every type in §2–§6 compiles;
    - `messages.jsonl`, `keys.jsonl`, `ir.json` and `keymap.hex` hold one vector per new variant or rule;
-   - roles still pass the MVP 1 tests after mechanical renames: `Grant` → `Lease`, `Fence` struct, `Ended` map.
+   - the workspace compiles and MVP 1 stays green. C0 may edit any file, but only to keep the build compiling: renames, new fields defaulted, `Grant` → `Lease`, the `Fence` struct, the `Ended` map.
+   - Behaviour switches land as the first PR of their owner: `Msg::Ids` instead of `Part.ids` and round validation without `RECENT`, recipe-keyed `recipes`/`coverage`, idempotent fences, `jobs::errors` in the round, `Lease.state` (C); filling `Lease.state` into `Stage`, refs for hits, `Publisher` filling `files` and `Ids`, `lease_deadline` (N-cell); O-D1 cell-only rounds and O-D11 HEAD checks (S-cat, S-data `head`); client-side appends (P, A).
 2. Each package then works only in its own files. The two N-* packages that drive work (N-chain, N-view) start with stub `Driver`s against `engine.rs` as frozen in §5.3.
 3. **Contract change protocol.** A package that finds a gap writes one line into a "Pending" list at the end of this file and pauses that item. C0 batches the changes into one PR per day.
 
@@ -708,8 +690,9 @@ Every mechanism of core-model §1.1 has one owner. The files are in §7.1.
 2. **CLI argument spellings** (core-model §6): `fg worker scale NAME COUNT`, `fg cluster rm NODE`, and `fg retry --filter` as a SQL predicate over `fg.errors`.
 3. **Budget**: 46,930 > 45,000. Choose among the seven cuts in core-model §7. The package budgets above assume no cuts.
 4. **`profile=`** is approved in workers.md, but `fg.op` in the pyi lacks it. Placing it in `Exec.profile` (§3) needs the pyi to add the parameter.
-5. **Constants the codec cannot encode** (D11): a callable or a model object passed as a call-site constant. The options are a Python-only pickle tag in the codec (the worker protocol stays language-neutral for every other value), or a refusal at bind.
-6. **Confirm D16**: chains and links as catalog rows (bounded by checkpoints), and per-batch call timing in the Lance `calls` dataset. core-model names `calls` as a dataset, yet requires F3/F4 on the local catalog.
+5. **Constants the codec cannot encode** (K11): a callable or a model object passed as a call-site constant. The options are a Python-only pickle tag in the codec (the worker protocol stays language-neutral for every other value), or a refusal at bind.
+6. **Confirm K16**: chains and links as catalog rows (bounded by checkpoints), and per-batch call timing in the Lance `calls` dataset. core-model names `calls` as a dataset, yet requires F3/F4 on the local catalog.
+7. **Client store access under O-D5.** `WriteGrant.store` hands a cluster client store credentials so it can write its own files. With a shared bucket, that client could read other orgs' data, against the org isolation in `test_auth`. Options: scoped or presigned PUTs per file id, a node writing on the client's behalf (one more hop for appends), or accepting it for trusted clients.
 
 ## 9. Pending (contract change requests)
 
