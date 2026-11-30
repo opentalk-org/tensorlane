@@ -31,7 +31,7 @@ async fn spawn_sets_session_deathsig_and_oom_score() {
     let pid = std::thread::scope(|s| {
         let spawn = || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-            let pid = rt.block_on(async { procs.take("u").await.unwrap().pid() });
+            let pid = rt.block_on(procs.take("u")).map(|w| (w.pid(), std::mem::forget(w)).0).unwrap();
             rt.shutdown_background();
             pid
         };

@@ -1,6 +1,6 @@
-//! Node role: the engine and its Cell driver, publish, the upload window and the worker process
-//! table with its launcher table by language tag (MVP 1: 1→1 ops). Range driver, feeds and GPU
-//! handles come with later MVPs.
+//! Node role: the node server and data endpoint (`host`, `serve`), the engine and its drivers,
+//! publish, the upload window, the worker process table (`procs`), worker calls and their
+//! temporary directories (`tmpdir`), environments (`env`), budgets (`budget`) and GPU handles (`gpu`).
 
 mod actor;
 mod aggregate;
@@ -9,7 +9,6 @@ mod bucket;
 mod budget;
 pub mod cell;
 mod chain;
-mod control;
 pub mod engine;
 mod env;
 mod expand;

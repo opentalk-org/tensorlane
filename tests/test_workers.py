@@ -1,0 +1,194 @@
+"""Worker definitions, environments and placement (docs/contract/workers.md)."""
+
+import os
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import fieldgraph as fg
+import pytest
+from conftest import wait_until
+
+
+def pid(x: int) -> int:
+    return os.getpid()
+
+
+def interpreter(x: int) -> str:
+    return sys.executable
+
+
+def version(x: int) -> list[int]:
+    return list(sys.version_info[:3])
+
+
+def slow(x: int) -> str:
+    import socket
+    import time
+
+    time.sleep(0.05)
+    return socket.gethostname() + ":" + os.environ.get("FG_NODE_ID", "")
+
+
+def numbers(n: int) -> list[dict]:
+    return [{"id": str(i), "x": i} for i in range(n)]
+
+
+def env_dir(root: Path, extra: str = "") -> Path:
+    """A uv project with a lock: what a worker `env=` names."""
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "pyproject.toml").write_text(
+        textwrap.dedent(f"""\
+        [project]
+        name = "w"
+        version = "0"
+        requires-python = ">={sys.version_info.major}.{sys.version_info.minor}"
+        dependencies = [{extra}]
+        """)
+    )
+    subprocess.run(["uv", "lock", "--project", str(root)], check=True, capture_output=True)
+    return root
+
+
+def envs_built(store: Path) -> list[Path]:
+    """The env directories nodes built, wherever their node directory is."""
+    return [e for e in store.parent.rglob("envs/*") if (e / "bin" / "python").exists()]
+
+
+@pytest.mark.cluster_only
+def test_count_and_hosts_place_processes(p):
+    t = p.table("t", numbers(60))
+    t["h"] = fg.op(slow)(t.x)
+    p.worker("w", ops=[slow], count=3, hosts="node-b*")
+    assert p.run(t.h).wait(60).status == "succeeded"
+    rows = p.sql("SELECT host, alive FROM fg.workers WHERE name = 'w'").to_pylist()
+    assert len(rows) == 3 and all(r["host"].startswith("node-b") for r in rows)
+    assert {h.split(":")[1] for h in p.get(t.h)} <= {r["host"] for r in rows}
+
+
+def test_narrowest_assignment_wins_and_conflicting_envs_fail(p, tmp_path):
+    t = p.table("t", numbers(4))
+    op = fg.op(interpreter)
+
+    @fg.graph
+    def wiring(x):
+        return op(x)
+
+    t["i"] = wiring(t.x)
+    p.worker("broad", ops=[wiring], env=None)
+    p.worker("narrow", ops=[op], env=str(env_dir(tmp_path / "e1")))
+    assert p.run(t.i).wait(120).status == "succeeded"
+    assert all("/envs/" in i for i in p.get(t.i)), "the op listing beats the graph listing"
+    p.worker("rival", ops=[op], env=str(env_dir(tmp_path / "e2", '"six"')))
+    assert errors(p, p.run(t.i, refresh=[op]).wait(120)), "equal listings with different envs fail"
+
+
+def errors(p, job) -> str:
+    """The job's failure messages, which must name the env."""
+    assert job.status == "failed"
+    rows = p.sql(f"SELECT message FROM fg.errors WHERE job = '{job.id}'").to_pylist()
+    text = " ".join(r["message"] for r in rows)
+    assert "env" in text, text
+    return text
+
+
+def test_env_dir_builds_once_per_machine(p, tmp_path, store):
+    env = str(env_dir(tmp_path / "env"))
+    t = p.table("t", numbers(10))
+    t["a"] = fg.op(interpreter)(t.x)
+    t["b"] = fg.op(pid)(t.x)
+    p.worker("w", ops=["interpreter", "pid"], env=env)
+    assert p.run(t.a, t.b).wait(120).status == "succeeded"
+    [python] = set(p.get(t.a))
+    assert "/envs/" in python, "the op runs inside the env"
+    built = envs_built(store)
+    assert len(built) == 1
+    stamp = built[0].stat().st_mtime_ns
+    t["c"] = fg.op(interpreter, name="again")(t.x)
+    p.worker("w2", ops=["again"], env=env)
+    assert p.run(t.c).wait(60).status == "succeeded"
+    assert set(p.get(t.c)) == {python} and envs_built(store)[0].stat().st_mtime_ns == stamp
+
+
+def test_env_that_does_not_build_fails_the_job_with_the_reason(p, tmp_path):
+    env = env_dir(tmp_path / "bad")
+    (env / "uv.lock").write_text("not a lock\n")
+    t = p.table("t", numbers(2))
+    t["a"] = fg.op(pid)(t.x)
+    p.worker("w", ops=[pid], env=str(env))
+    text = errors(p, p.run(t.a).wait(120))
+    assert str(env) in text and "uv" in text
+
+
+def test_workers_run_the_client_python_version(p):
+    t = p.table("t", numbers(2))
+    t["v"] = fg.op(version)(t.x)
+    assert p.run(t.v).wait(30).status == "succeeded"
+    assert p.get(t.v) == [list(sys.version_info[:3])] * 2
+
+
+@pytest.mark.cluster_only
+def test_saturated_local_worker_overflows_to_a_remote_one(p):
+    t = p.table("t", numbers(200))
+    t["h"] = fg.op(slow)(t.x)
+    p.worker("w", ops=[slow], count=1, hosts="*")
+    assert p.run(t.h).wait(120).status == "succeeded"
+    assert len({h.split(":")[1] for h in p.get(t.h)}) >= 2, "rows ran on more than one node"
+
+
+def test_bundle_changes_reach_warm_workers(p, tmp_path, store):
+    src = tmp_path / "proj"
+    src.mkdir()
+    script = textwrap.dedent(f"""\
+        import fieldgraph as fg, sys
+        from helper import value
+        p = fg.project({p.name!r}, store={str(store)!r})
+        t = p.table("t", [{{"id": "a", "x": 1}}])
+        t[sys.argv[1]] = fg.op(value)(t.x)
+        assert p.run(t[sys.argv[1]]).wait(60).status == "succeeded"
+        print(p.get(t[sys.argv[1]]))
+        """)
+    (src / "s.py").write_text(script)
+    run = lambda col: (
+        subprocess.run(
+            [sys.executable, "s.py", col],
+            cwd=src,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    (src / "helper.py").write_text("def value(x):\n    return 'old'\n")
+    assert run("a") == "['old']\n"
+    (src / "helper.py").write_text("def value(x):\n    return 'new'\n")
+    assert run("b") == "['new']\n", "a warm worker reloads edited modules"
+    a = subprocess.Popen([sys.executable, "s.py", "c"], cwd=src, stdout=subprocess.PIPE, text=True)
+    (src / "helper.py").write_text("def value(x):\n    return 'third'\n")
+    b = subprocess.Popen([sys.executable, "s.py", "d"], cwd=src, stdout=subprocess.PIPE, text=True)
+    assert {a.communicate()[0], b.communicate()[0]} <= {"['new']\n", "['third']\n"}
+    assert b.returncode == 0 and "third" in run("e"), "concurrent jobs keep their own code"
+
+
+def test_fully_cached_op_builds_no_env(p, tmp_path, store):
+    t = p.table("t", numbers(5))
+    t["a"] = fg.op(pid)(t.x)
+    assert p.run(t.a).wait(30).status == "succeeded"
+    p.worker("w", ops=[pid], env=str(env_dir(tmp_path / "env")))
+    assert p.run(t.a).wait(30).status == "succeeded"
+    assert envs_built(store) == [], "every row hits: no env, no process"
+
+
+@pytest.mark.cluster_only
+def test_waiting_worker_says_why(p):
+    t = p.table("t", numbers(2))
+    t["a"] = fg.op(pid)(t.x)
+    p.worker("huge", ops=[pid], memory="100000GB")
+    job = p.run(t.a)
+
+    def reason():
+        rows = p.sql("SELECT status, reason FROM fg.workers WHERE name = 'huge'").to_pylist()
+        return rows and rows[0]["status"] == "waiting" and rows[0]["reason"]
+
+    assert wait_until(reason, 30).startswith("memory: needs")
+    job.cancel()
