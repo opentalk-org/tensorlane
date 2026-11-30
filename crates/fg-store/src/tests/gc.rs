@@ -8,6 +8,7 @@ use arrow_array::{ArrayRef, FixedSizeBinaryArray, Int64Array, RecordBatch, Strin
 use arrow_schema::{DataType, Field};
 use fg_model::formats::{CellRun, Span, blob_at};
 use fg_model::ids::{Key, Pos, RowAddr};
+use fg_model::wire::PackFile;
 use fg_testkit::{Op, TempStore};
 use std::sync::Arc;
 
@@ -15,7 +16,7 @@ fn run(op: u8, values: Vec<i64>) -> CellRun {
     let (n, fragment, column, op_key) = (values.len() as u32, FileId(16), "y".into(), Key([op; 16]));
     let keys = (0..n).map(|i| Key([op + i as u8 * 16; 16])).collect();
     let (offsets, values) = ((0..n).collect(), Arc::new(Int64Array::from(values)));
-    CellRun { fragment, column, op_key, offsets, keys, failed: vec![], values }
+    CellRun { fragment, column, op_key, recipe: Default::default(), offsets, keys, failed: vec![], values }
 }
 
 /// The catalog under test: Postgres when `FG_TEST_PG` names a server, else SQLite.
@@ -88,22 +89,61 @@ async fn sweep_keeps_what_kept_versions_name() -> Result<()> {
     let reading = GcPlan { before: i64::MAX as u64, reading: vec![(t, 2)], ..Default::default() };
     assert_eq!(removable(t, &versions, &reading), [1, 3, 4], "the head and read versions stay");
     s.faults.take_requests();
-    let report = sweep(&store, &catalog, &GcPlan { before: i64::MAX as u64, ..Default::default() }).await?;
-    assert_eq!((report.versions_removed, report.blobs_removed), (5, 1));
+    let plan = GcPlan { before: i64::MAX as u64, ..Default::default() };
+    let report = sweep(&store, &catalog, &plan).await?;
+    assert_eq!((report.versions_removed, report.blobs_removed), (5, 0), "pack 3 is only marked");
     let left: Vec<u64> = catalog.versions(t).await?.iter().map(|v| v.version).collect();
     assert_eq!(left, [5]);
     let deleted = s.faults.take_requests().into_iter().filter(|r| r.op == Op::Delete).map(|r| r.path);
     let mut deleted: Vec<String> = deleted.collect();
     deleted.sort();
     let manifest = |t: u8, v: u64| format!("tables/{t}/_versions/{}.manifest", u64::MAX - v);
-    assert_eq!(deleted[0], "blobs/p3.pack", "packs 1 and 2 are named by location and by hash");
-    assert!(deleted[1].starts_with("tables/1/_deletions/16-"), "Lance 2's deletion file: {deleted:?}");
+    // Lance 2's small deletion vector is inline in its manifest: no file to delete.
     assert_eq!(
-        deleted[2..],
+        deleted[..],
         [manifest(1, 2), manifest(1, 1), "tables/1/data/c22.lance".into(), manifest(2, 1)],
         "c20 stays: c21 hits it"
     );
     let y = crate::sql::query(&store, &catalog, "SELECT y FROM t ORDER BY _pos").await?;
     assert_eq!(y[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().values(), &[10]);
+    assert_eq!(sweep(&store, &catalog, &plan).await?.blobs_removed, 1, "marked a sweep ago, still unnamed");
+    let deleted: Vec<String> =
+        s.faults.take_requests().into_iter().filter(|r| r.op == Op::Delete).map(|r| r.path).collect();
+    assert_eq!(deleted, ["blobs/p3.pack"], "packs 1 and 2 are named by location and by hash");
+    Ok(())
+}
+
+async fn pack(store: &Store, id: u64) -> Result<(PackFile, Pack)> {
+    let mut w = PackWriter::new(FileId(id));
+    w.push(Key([9; 16]), bytes::Bytes::from_static(b"blob"));
+    let p = w.finish(store).await?;
+    let (size, tail_start, tail_end) = (p.size, p.tail.start, p.tail.end);
+    Ok((p.clone(), Pack { id: p.id, table_id: None, size, tail_start, tail_end, version: 1 }))
+}
+
+#[tokio::test]
+async fn a_pack_reused_during_a_sweep_survives_it() -> Result<()> {
+    let s = TempStore::default();
+    let (store, catalog) = (Store::new(Arc::new(s.faults.clone()), &s.url)?, catalog(&s).await?);
+    let (first, row) = pack(&store, 1).await?;
+    let packs = |row: &Pack| RoundRecord { packs: vec![row.clone()], ..Default::default() };
+    commit_with(&store, &catalog, &[], packs(&row)).await?;
+    // A writer finds its blob in pack 1 and pins the pack in its round; a sweep runs in between.
+    let span = crate::blobs::locate(&store, &[crate::blobs::run(&first)], &[Key([9; 16])]).await?[0].unwrap();
+    let plan = GcPlan { before: i64::MAX as u64, ..Default::default() };
+    sweep(&store, &catalog, &plan).await?;
+    let span = match commit_with(&store, &catalog, &[], packs(&row)).await {
+        Ok(()) => span,
+        // The pack is retired: the writer uploads the blob again.
+        Err(fg_model::Error::Transient(_)) => {
+            let (again, row) = pack(&store, 2).await?;
+            commit_with(&store, &catalog, &[], packs(&row)).await?;
+            crate::blobs::locate(&store, &[crate::blobs::run(&again)], &[Key([9; 16])]).await?[0].unwrap()
+        }
+        Err(e) => return Err(e),
+    };
+    sweep(&store, &catalog, &plan).await?;
+    assert_eq!(&crate::blobs::read(&store, span, 0..4).await?[..], b"blob", "the committed blob reads");
+    assert_eq!(store.head(&crate::blobs::pack_path(FileId(1))).await?, None, "pack 1 goes later");
     Ok(())
 }

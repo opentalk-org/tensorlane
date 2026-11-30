@@ -9,9 +9,10 @@ use fg_testkit::TempStore;
 use std::sync::Arc;
 
 fn run(offsets: Vec<u32>, keys: &[u8], values: Vec<i64>) -> CellRun {
-    let (fragment, column, op_key, failed) = (FileId(16), "y".into(), Key([7; 16]), vec![]);
+    let (fragment, column, op_key, recipe) = (FileId(16), "y".into(), Key([7; 16]), Key([8; 16]));
     let keys = keys.iter().map(|k| Key([*k; 16])).collect();
-    CellRun { fragment, column, op_key, offsets, keys, failed, values: Arc::new(Int64Array::from(values)) }
+    let (failed, values) = (vec![], Arc::new(Int64Array::from(values)));
+    CellRun { fragment, column, op_key, recipe, offsets, keys, failed, values }
 }
 
 #[tokio::test]

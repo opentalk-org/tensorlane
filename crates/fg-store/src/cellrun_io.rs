@@ -132,7 +132,7 @@ impl CellWriter {
         let values: Vec<&dyn Array> = p.values.iter().map(|v| v.as_ref()).collect();
         let (column, op_key) = (self.column.clone(), self.op_key);
         let (offsets, keys, failed, values) = (p.offsets, p.keys, p.failed, concat(&values)?);
-        Ok(CellRun { fragment, column, op_key, offsets, keys, failed, values })
+        Ok(CellRun { fragment, column, op_key, recipe: Default::default(), offsets, keys, failed, values })
     }
 
     /// The round ends: one run per fragment with buffered cells.
@@ -201,7 +201,7 @@ pub async fn write_with_refs(
     let (fragment, column, op_key) = (run.fragment, run.column.clone(), run.op_key);
     let kind = FileKind::Cells { fragment, column, op_key, failed: run.failed.len() as u64 };
     let rows = batch.num_rows() as u64;
-    Ok(FileRef { id, kind, path, tail, rows, size, schema: batch.schema() })
+    Ok(FileRef { id, kind, path, tail, extra: vec![], rows, size, schema: batch.schema() })
 }
 
 /// The bytes of decoded cell runs a store keeps in memory.
@@ -361,6 +361,7 @@ pub fn gather(
         fragment,
         column: column.into(),
         op_key,
+        recipe: Default::default(),
         offsets: picked.iter().map(|p| p.0).collect(),
         keys: picked.iter().map(|(_, (r, e))| runs[*r].keys[*e]).collect(),
         failed: failed.map(|p| p.0).collect(),

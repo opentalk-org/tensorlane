@@ -47,6 +47,7 @@ async fn transient_errors_retry_on_the_backoff_schedule() {
     assert_eq!(s.faults.take_requests().len(), 1, "a permanent error is not retried");
     s.faults.clear("a");
     assert_eq!(&retry(&backoff, get).await.unwrap()[..], b"abc");
+    s.faults.inject(Op::Delete, "none", Action::NotFound);
     st.delete(vec!["none".into(), a.clone()]).await.unwrap();
     assert_eq!(st.head(&a).await.unwrap(), None, "a missing object stops no delete");
 }

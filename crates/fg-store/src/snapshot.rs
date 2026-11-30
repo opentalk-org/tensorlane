@@ -13,7 +13,7 @@ use bytes::Bytes;
 use fg_model::{Error, Result};
 use object_store::path::Path;
 use serde::{Deserialize, Serialize};
-use sqlx::{Connection, SqliteConnection, query, query_as, query_scalar};
+use sqlx::{Connection, SqliteConnection, query, query_as};
 use std::path::{Path as FsPath, PathBuf};
 
 /// zstd level: fast, as architecture §100 asks (1–3).
@@ -75,9 +75,6 @@ pub async fn snapshot(cat: &Catalog, store: &Store, seq: u64) -> Result<()> {
     let nanos = std::time::SystemTime::UNIX_EPOCH.elapsed().expect("clock after 1970").as_nanos();
     let copy = std::env::temp_dir().join(format!("fg-snapshot-{}-{seq}-{nanos}.sqlite", std::process::id()));
     let into = copy.to_str().ok_or_else(|| Error::Invalid(format!("temp path {copy:?}")))?.to_owned();
-    // The rounds the copy holds, read before it: their logs go once it is the head.
-    let covered: Option<i64> =
-        query_scalar("SELECT max(round) FROM versions").fetch_one(pool).await.ctx("snapshot")?;
     query("VACUUM INTO $1").bind(into).execute(pool).await.ctx("snapshot")?;
     let bytes = blocking(move || {
         let raw = std::fs::read(&copy);
@@ -85,10 +82,7 @@ pub async fn snapshot(cat: &Catalog, store: &Store, seq: u64) -> Result<()> {
         zstd::bulk::compress(&raw?, LEVEL)
     });
     store.put(&snapshot_path(seq), Bytes::from(bytes.await?)).await?;
-    if advance(store, seq).await? {
-        crate::reconcile::forget_logs(store, covered.map_or(0, |r| r as u64)).await?;
-    }
-    Ok(())
+    advance(store, seq).await.map(drop)
 }
 
 /// Restores the head's snapshot into `dir` and checks it; `None` when the store has none.

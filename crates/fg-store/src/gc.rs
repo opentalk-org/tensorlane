@@ -6,7 +6,10 @@
 //!   neighbour of a removed manifest names it (a deletion file lives over a contiguous run of
 //!   versions, so its nearest kept versions are the only ones that can).
 //! - A whole sweep (no target) also removes the packs no kept file, value, link state or job
-//!   names: located cells point at their pack, the others are located by hash.
+//!   names: located cells point at their pack, the others are located by hash. A writer that
+//!   reuses a pack names it in its round (`RoundRecord.packs`), so a pack is first marked
+//!   (`MARK`), and goes in a later sweep only when it is still unnamed and its mark is older than
+//!   the lease deadline; a round that names a marked pack fails and its writer uploads again.
 //!
 //! Catalog rows go first, in one transaction, then the objects in DeleteObjects calls of 1,000
 //! keys; a crash between the two leaves unreferenced objects, never rows naming missing files.
@@ -27,7 +30,7 @@ use futures::future::try_join_all;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_table::io::deletion::deletion_file_path;
 use object_store::path::Path;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What a sweep keeps, decided by the coordinator.
 #[derive(Clone, Debug, Default)]
@@ -40,6 +43,49 @@ pub struct GcPlan {
     pub pinned: Vec<JobId>,
     /// Versions still read: running jobs' inputs, open leases, cursors and stored views.
     pub reading: Vec<(TableId, u64)>,
+    /// The lease deadline (µs): a pack goes only this long after a sweep marked it unnamed.
+    pub grace: u64,
+}
+
+/// A pack's mark in `meta`: `gc.pack.<id>` → the time (µs) a sweep found it unnamed, or `gone`.
+/// A round that names a marked pack fails (`commit_with`), so a mark older than any lease means
+/// no writer can still name it.
+pub(crate) const MARK: &str = "gc.pack.";
+
+async fn marks(catalog: &Catalog) -> Result<BTreeMap<u64, String>> {
+    let sql = "SELECT key, value FROM meta WHERE key LIKE 'gc.pack.%'";
+    let rows: Vec<(String, String)> =
+        on!(catalog, p => sqlx::query_as(sql).fetch_all(p).await).ctx("catalog")?;
+    Ok(rows.into_iter().filter_map(|(k, v)| Some((k.strip_prefix(MARK)?.parse().ok()?, v))).collect())
+}
+
+/// The statements that mark newly unnamed packs, unmark named ones, and forget `dead` (gone).
+fn remark(marked: &BTreeMap<u64, String>, unnamed: &[PackFile], dead: &[PackFile], now: u64) -> Vec<String> {
+    let unnamed: BTreeSet<u64> = unnamed.iter().map(|p| p.id.0).collect();
+    let key = |id: &u64| format!("'{MARK}{id}'");
+    let fresh = unnamed.iter().filter(|id| !marked.contains_key(id));
+    let mut sql: Vec<String> = fresh
+        .map(|id| {
+            format!(
+                "INSERT INTO meta (key, value) VALUES ({}, '{now}') ON CONFLICT (key) DO NOTHING",
+                key(id)
+            )
+        })
+        .collect();
+    let named: Vec<String> = marked
+        .iter()
+        .filter(|(id, v)| *v != "gone" && !unnamed.contains(id))
+        .map(|(id, _)| key(id))
+        .collect();
+    if !named.is_empty() {
+        sql.push(format!("DELETE FROM meta WHERE key IN ({})", named.join(",")));
+    }
+    if !dead.is_empty() {
+        let (ids, keys): (Vec<u64>, Vec<String>) = dead.iter().map(|p| (p.id.0, key(&p.id.0))).unzip();
+        sql.push(format!("DELETE FROM packs WHERE id IN ({})", list(ids.into_iter())));
+        sql.push(format!("UPDATE meta SET value = 'gone' WHERE key IN ({})", keys.join(",")));
+    }
+    sql
 }
 
 /// The versions of `t` (oldest first) that may go: not the latest, older than the retention
@@ -69,10 +115,15 @@ fn list(ids: impl Iterator<Item = u64>) -> String {
 }
 
 pub async fn sweep(store: &Store, catalog: &Catalog, plan: &GcPlan) -> Result<GcReport> {
-    // Packs first: a pack listed here committed with the files that name it.
-    let packs: Vec<Pack> = match plan.target {
-        Some(_) => vec![],
-        None => on!(catalog, p => sqlx::query_as("SELECT * FROM packs").fetch_all(p).await).ctx("catalog")?,
+    // Marks, then packs: a pack listed here committed with the files that name it.
+    let start = std::time::SystemTime::UNIX_EPOCH.elapsed().expect("after 1970").as_micros() as u64;
+    let (marked, packs): (_, Vec<Pack>) = match plan.target {
+        Some(_) => (BTreeMap::new(), vec![]),
+        None => {
+            let marked = marks(catalog).await?;
+            let sql = "SELECT * FROM packs";
+            (marked, on!(catalog, p => sqlx::query_as(sql).fetch_all(p).await).ctx("catalog")?)
+        }
     };
     let tables = catalog.tables().await?;
     let tables = tables.iter().filter(|t| plan.target.as_ref().is_none_or(|n| *n == t.name));
@@ -113,17 +164,16 @@ pub async fn sweep(store: &Store, catalog: &Catalog, plan: &GcPlan) -> Result<Gc
         paths.extend(old.into_iter().map(|l| manifest(store, t.id, l)));
     }
     transact(catalog, forget).await?;
-    let dead = dead_packs(store, catalog, packs).await?;
+    // An unnamed pack goes once a mark older than the lease deadline stands for it.
+    let unnamed = dead_packs(store, catalog, packs).await?;
+    let old = |p: &&PackFile| {
+        marked.get(&p.id.0).and_then(|v| v.parse::<u64>().ok()).is_some_and(|at| at + plan.grace <= start)
+    };
+    let dead: Vec<PackFile> = unnamed.iter().filter(old).cloned().collect();
     let counts = try_join_all(dead.iter().map(|p| blobs::count(store, p))).await?;
     report.blobs_removed = counts.iter().sum();
     report.bytes_removed += dead.iter().map(|p| p.size).sum::<u64>();
-    if !dead.is_empty() {
-        transact(
-            catalog,
-            vec![format!("DELETE FROM packs WHERE id IN ({})", list(dead.iter().map(|p| p.id.0)))],
-        )
-        .await?;
-    }
+    transact(catalog, remark(&marked, &unnamed, &dead, start)).await?;
     paths.extend(dead.iter().map(|p| blobs::pack_path(p.id)));
     store.delete(paths).await?;
     Ok(report)
@@ -137,7 +187,8 @@ async fn files(catalog: &Catalog, t: Option<TableId>) -> Result<Vec<File>> {
     on!(catalog, p => sqlx::query_as(sqlx::AssertSqlSafe(sql)).fetch_all(p).await).ctx("catalog")
 }
 
-/// The deletion files of removed Lance versions `old` that no kept neighbour (in `kept`) names.
+/// The deletion files of removed Lance versions `old` that no kept neighbour (in `kept`) names;
+/// a vector held inline in the manifest has none.
 async fn deletions(
     store: &Store,
     t: TableId,
@@ -151,10 +202,13 @@ async fn deletions(
         let base = base.clone();
         async move {
             let m = store.manifest(t, v).await?;
-            let named = m
-                .fragments
-                .iter()
-                .filter_map(|f| Some(deletion_file_path(&base, f.id, f.deletion_file.as_ref()?)));
+            let named = m.fragments.iter().filter_map(|f| {
+                Some(deletion_file_path(
+                    &base,
+                    f.id,
+                    f.deletion_file.as_ref().filter(|d| d.inline.is_none())?,
+                ))
+            });
             Ok::<_, fg_model::Error>(named.map(|p| p.to_string()).collect::<Vec<_>>())
         }
     };

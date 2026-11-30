@@ -28,6 +28,7 @@ async fn system_provider_rows_from_catalog() -> Result<()> {
         fragment: FileId(16),
         column: "y".into(),
         op_key: k1,
+        recipe: Default::default(),
         offsets: vec![0, 1],
         keys: vec![k1, k2],
         failed: vec![],

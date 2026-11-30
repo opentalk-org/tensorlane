@@ -131,7 +131,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 
 ### MVP 1 · Integration, Rust (`crates/*/tests/`) — 615 lines, 13 tests
 
-`crates/fg-store/tests/lance_files.rs` — **141 lines** (risk 1; written first)
+`crates/fg-store/tests/lance_files.rs` — **163 lines** (risk 1; written first)
 - `assigned_fragment_ids_survive_commit` — Lance keeps the fragment ids fieldgraph assigns (`with_max_retries(0)`).
 - `ids_commit_out_of_numeric_order` — fragment 9 commits before fragment 5, and both read back in `_pos` order.
 - `tail_run_reads_by_range` — a key-map run in a Lance global buffer is read by a byte range without opening the data.
@@ -248,13 +248,13 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `memfd_arena_refs_release_and_backpressure` — refs free on drop; a full arena blocks the writer until a release.
 - `memfd_batch_send_copies_nothing` — a batch is encoded straight into the arena: `copied_bytes` stays 0.
 
-`crates/fg-store/src/tests/objstore.rs` — **101 lines**
+`crates/fg-store/src/tests/objstore.rs` — **102 lines**
 - `put_or_multipart_by_size` — ≤ 32 MiB is one PUT; larger is 16 MiB parts; the window floor is 128 MiB.
 - `transient_errors_retry_on_the_backoff_schedule` — `FaultStore` 503s are retried until the deadline, then surface.
 - `lru_plain_files_within_budget` — never above `FG_DISK_CACHE`; evicts least recent; survives a restart as plain files.
 - `sink_streams_parts_past_the_window` — a streaming upload larger than the window sends its parts while writing, within a deadline.
 
-`crates/fg-store/src/tests/tables.rs` — **147 lines**
+`crates/fg-store/src/tests/tables.rs` — **155 lines**
 - `scan_in_pos_order_across_fragments` — out-of-order fragment ids scan in `_pos` order.
 - `version_diff_deletes_carry_address_and_position` (§4 #24) — a diff yields each deleted row's `(fragment, offset)` and its `_pos`.
 - `a_failed_round_can_be_retried` — after a round fails with some manifests landed (one table's first), the same round commits.
@@ -369,7 +369,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `secrets_resolve_on_workers_and_stay_sealed` — a secret resolves inside the op; its value is in no table, catalog file or snapshot; a printed value reaches the logs as printed; rotation alone does not change keys.
 - `unset_secret_fails_naming_it` — a job using an unset secret fails and names it.
 
-`tests/test_blobs.py` — **240 lines** (benchmarks.md "File access"; request counts of cached, peer and cold ranges and of `stat` are rows `blob.*` of [requests.md](requests.md))
+`tests/test_blobs.py` — **200 lines** (benchmarks.md "File access"; request counts of cached, peer and cold ranges and of `stat` are rows `blob.*` of [requests.md](requests.md))
 - `paths_become_blobs_and_come_back_as_paths` — file and directory paths store as hashes; SQL returns hashes; `p.get(hash)` and nested decoding give local `Path`s; `p.get(bundle)` of a `fg.jobs` row returns the project source.
 - `seek_in_a_10mb_blob_fetches_under_512kb` — bytes counted at the S3 server, not requests.
 - `small_blob_is_one_range_request_in_memory` — a blob under 256 KiB costs one request and no temporary file.
@@ -477,9 +477,9 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 
 Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart after an edit, early cutoff, crash restart) and `_cursor`; `Table.of` and `.result`; `Batch` and OOM split; retries and failed rows; `keep=`, `refresh=` and `limit=`; row-local and set-based views; live joins; edits during runs; multi-writer tables; graphs; `Value` arguments.
 
-### MVP 3 · Integration, Python — 1,402 lines, 69 tests
+### MVP 3 · Integration, Python — 1,397 lines, 69 tests
 
-`tests/test_expand.py` — **113 lines**
+`tests/test_expand.py` — **108 lines**
 - `children_ids_parents_and_order` — `key=` gives `_id`; without it `_id` is the parent `_id` plus an index; `_parent` and `_pos = P++[i]` follow parent order.
 - `deleting_a_parent_removes_its_children` — and the children's downstream cells.
 - `duplicate_child_id_fails_the_job_with_a_reason` — duplicates across parents, or a new parent yielding an existing id, fail naming both; a deleted parent's ids are free again. Conformance "Duplicate identity", generated half.
@@ -567,7 +567,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `append_then_view_and_n_to_1_never_read_a_null_cell` — consumers never see a row before its cells.
 - `listed_table_read_directly_and_through_an_unlisted_op_is_refused` — the planning error names both paths.
 
-### MVP 3 · Integration, Rust — 385 lines, 8 tests
+### MVP 3 · Integration, Rust — 390 lines, 8 tests
 
 `crates/fg-embed/tests/streams.rs` — **225 lines**
 - `parent_call_key_change_aborts_expansion_only_then` (§4 #6) — relabelling a parent mid-expansion keeps going; changing an argument column drops unsent chunks and voids after the sent ones.
@@ -580,8 +580,8 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `fixed_side_join_spills_to_a_node_run` (§4 #22) — a fixed side larger than memory is spilled to a node-local key-map run and probed.
 - `live_join_waits_for_both_sides` — a join of two live inputs emits only matched rows, in order.
 
-`crates/fg-node/tests/oom.rs` — **70 lines**
-- `oom_sources_classify_alike` — table over real worker processes: `MemoryError`, CUDA OOM text, a foreign SIGKILL and the RSS monitor killing a tree over `memory=` all give `Error::Oom` (risk 11).
+`crates/fg-embed/tests/oom.rs` — **75 lines**
+- `oom_sources_classify_alike` — table over real worker processes: `MemoryError`, CUDA OOM text and a foreign SIGKILL all split the batch (siblings keep their values) and fail a lone row once as `MemoryError` (risk 11). The RSS monitor over `memory=` is `budget.rs`'s unit test.
 
 ### MVP 3 · Unit, Python — 120 lines, 5 tests
 
@@ -752,7 +752,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 
 ### MVP 5 · Integration, Python — 904 lines, 36 tests
 
-`tests/test_gc.py` — **195 lines**
+`tests/test_gc.py` — **164 lines**
 - `gc_retention_keeps_latest_pinned_running_and_window` — `p.gc()` with `FG_RETENTION=0` keeps the latest versions, pinned and running jobs' needs, and returns every report key.
 - `gc_of_a_table_removes_its_old_versions_now` — a later `FOR VERSION AS OF` the old version raises `VersionGone`; versions pointed into by stored views stay.
 - `drop_and_gc_of_a_job` — `p.drop(job)` removes its history and is refused while it runs or owns a latest version; `p.gc(job)` then removes its versions.
@@ -814,7 +814,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 
 ### MVP 5 · Unit, Rust — 794 lines, 17 tests
 
-`crates/fg-store/src/tests/gc.rs` — **109 lines**
+`crates/fg-store/src/tests/gc.rs` — **149 lines**
 - `gc_eligibility_table` — table: retention window, pinned jobs, running inputs, cursors, open leases, latest versions, `FG_RETENTION=0`, targeted table, cache and job collection.
 
 `crates/fg-store/src/tests/compact.rs` — **53 lines**
@@ -1143,11 +1143,11 @@ Tests and lines per MVP and level. The lines are the file budgets above. Python 
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1. Local core | 59 · 1,335 | 13 · 615 | 16 · 480 | 85 · 2,618 | — | 173 · 5,048 |
 | 2. Cluster | 55 · 1,265 | 10 · 440 | — | 20 · 749 | 7 · 335 | 92 · 2,789 |
-| 3. All op shapes | 69 · 1,402 | 8 · 385 | 5 · 120 | 26 · 885 | 3 · 90 | 111 · 2,882 |
+| 3. All op shapes | 69 · 1,397 | 8 · 390 | 5 · 120 | 26 · 885 | 3 · 90 | 111 · 2,882 |
 | 4. Continuous | 42 · 1,020 | 4 · 160 | 1 · 50 | 11 · 303 | 3 · 70 | 61 · 1,603 |
 | 5. Operations | 36 · 904 | 6 · 280 | — | 17 · 794 | 3 · 80 | 62 · 2,058 |
 | Shared helpers | 225 | 200 (`fg-testkit`) | 40 | (in `fg-testkit`) | 120 | 585 |
-| **Total** | **261 · 6,151** | **41 · 2,080** | **22 · 690** | **159 · 5,349** | **16 · 695** | **499 · 15,067** |
+| **Total** | **261 · 6,146** | **41 · 2,085** | **22 · 690** | **159 · 5,349** | **16 · 695** | **499 · 15,067** |
 
 Cells read "tests · lines". The helper row has lines only.
 
@@ -1160,11 +1160,11 @@ Per crate or directory (unit plus Rust integration test budgets, excluding helpe
 | `fg-link` | 400 | 2,130 |
 | `fg-store` | 1,635 | 10,280 |
 | `fg-coordinator` | 675 | 7,500 |
-| `fg-node` | 1,340 | 14,575 |
-| `fg-embed` (cross-crate integration) | 1,150 | 150 |
+| `fg-node` | 1,270 | 14,575 |
+| `fg-embed` (cross-crate integration) | 1,225 | 150 |
 | `fg`, `fg-py` | 80 | 1,630 |
 | `python/tests` (client and worker units) | 650 | 4,515 |
-| `tests/` (Python integration) | 6,235 | — |
+| `tests/` (Python integration) | 6,230 | — |
 | `benches/speed` | 575 | — |
 | Helpers | 585 | — |
 | **Total** | **15,067** | **46,930** |

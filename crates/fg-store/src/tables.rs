@@ -8,11 +8,12 @@ use crate::Ctx;
 use crate::catalog::Catalog;
 use crate::cellrun_io::write_lance;
 use crate::objstore::Store;
-use crate::overlay::{self, OverlayTable, df_error};
+use crate::overlay::{self, Columns, OverlayTable, df_error};
 use arrow_array::{Array, ArrayRef, BooleanArray, ListArray, RecordBatch, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use fg_model::formats::{self, Row};
 use fg_model::ids::{Domain, FileId, Key, Pos, RowAddr, TableId, pos_type};
+use fg_model::part::{MapKind, TailRun};
 use fg_model::record::{File, Recipe};
 use fg_model::{Error, Result};
 use futures::future::try_join_all;
@@ -61,6 +62,8 @@ pub struct FileRef {
     pub path: Path,
     /// The bytes of its key-map run.
     pub tail: Range<u64>,
+    /// Its other key-map runs (`index:<t>.<col>`, 1→N cache runs), stored as `files.extra`.
+    pub extra: Vec<fg_model::part::TailRun>,
     pub rows: u64,
     pub size: u64,
     pub schema: SchemaRef,
@@ -129,23 +132,47 @@ pub fn write_fragment(
     id: FileId,
     rows: &RecordBatch,
 ) -> impl Future<Output = Result<FileRef>> + use<> {
-    let (store, rows) = (store.clone(), rows.clone());
+    write_indexed(store, t, id, rows, &[])
+}
+
+/// `write_fragment`, with an `index:` run per column of `index` (the table's `index=`) after the
+/// `_id` run in the tail (`FileRef.extra`).
+pub fn write_indexed(
+    store: &Store,
+    t: TableId,
+    id: FileId,
+    rows: &RecordBatch,
+    index: &[String],
+) -> impl Future<Output = Result<FileRef>> + use<> {
+    let (store, rows, index) = (store.clone(), rows.clone(), index.to_vec());
     async move {
         if id.0 == 0 {
             return Err(Error::Invalid("fragment id 0 is Lance's to assign".into()));
         }
         let rows = normalize(&rows)?;
-        let ids = rows.column_by_name("_id").ok_or_else(|| Error::Invalid("rows without _id".into()))?;
-        let keys = id_keys(ids)?.into_iter().zip(0..);
+        let column =
+            |c: &str| rows.column_by_name(c).ok_or_else(|| Error::Invalid(format!("rows without {c}")));
+        let keys = id_keys(column("_id")?)?.into_iter().zip(0..);
         let mut run: Vec<(Key, Row)> = keys.map(|(k, row)| (k, Row { file: id, row })).collect();
         run.sort_by_key(|e| e.0);
         run.dedup_by_key(|e| e.0);
+        let mut tail = formats::encode(&run)?;
+        let id_len = tail.len();
+        // Each index run: its column and its bytes in `tail`; postings come before it.
+        let mut runs = vec![];
+        for c in &index {
+            let (bytes, start) = crate::index::encode(column(c)?, id)?;
+            runs.push((c.clone(), tail.len() + start..tail.len() + bytes.len()));
+            tail.extend(bytes);
+        }
         let path = file_path(&store, t, &format!("f{}", id.0));
-        let run = formats::encode(&run)?;
-        let (tail, size) = write_lance(&store, path.clone(), &rows, &run).await?;
-        crate::keymap::remember::<Row>(&store, &path, tail.start, &run)?;
+        let (whole, size) = write_lance(&store, path.clone(), &rows, &tail).await?;
+        crate::keymap::remember::<Row>(&store, &path, whole.start, &tail[..id_len])?;
+        let at = |r: Range<usize>| whole.start + r.start as u64..whole.start + r.end as u64;
+        let index = |(column, r)| TailRun { map: MapKind::Index { table: t, column }, range: at(r) };
+        let (id_run, extra) = (at(0..id_len), runs.into_iter().map(index).collect());
         let (kind, n) = (FileKind::Fragment, rows.num_rows() as u64);
-        Ok(FileRef { id, kind, path, tail, rows: n, size, schema: rows.schema() })
+        Ok(FileRef { id, kind, path, tail: id_run, extra, rows: n, size, schema: rows.schema() })
     }
 }
 
@@ -163,8 +190,8 @@ pub async fn scan(
 
 /// The visible rows of fragment `fragment` of `t` at Lance version `lance`, in `_pos` order: every
 /// column, the computed ones overlaid from the committed `files` under the current `recipes` as
-/// SQL reads them, then the row addresses (`_rowaddr`). It needs no catalog: a lease carries the
-/// rest.
+/// SQL reads them, then the row addresses (`_rowaddr`); only `columns` of them when given. It needs
+/// no catalog: a lease carries the rest.
 pub async fn fragment_rows(
     store: &Store,
     t: TableId,
@@ -172,8 +199,10 @@ pub async fn fragment_rows(
     fragment: FileId,
     files: Vec<File>,
     recipes: Vec<Recipe>,
+    columns: Option<&[String]>,
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
-    OverlayTable::new(store, t, Some(lance), files, recipes).await?.read(fragment, false, None).await
+    let columns = columns.map_or(Columns::All, Columns::Named);
+    OverlayTable::new(store, t, Some(lance), files, recipes).await?.read(fragment, columns, None).await
 }
 
 /// The visible rows of `t` at its head whose `_id` is one of `ids`, data columns, then `_rowaddr`;
@@ -192,9 +221,9 @@ pub async fn by_id(
     let ids = ids.iter().map(|s| ScalarValue::Utf8(Some(s.to_string()))).collect();
     let found = table.find("_id", ids).await?;
     let table = &table;
-    let read = found
-        .into_iter()
-        .map(|(id, rows)| async move { table.read(id, true, rows).await?.try_collect::<Vec<_>>().await });
+    let read = found.into_iter().map(|(id, rows)| async move {
+        table.read(id, Columns::Data, rows).await?.try_collect::<Vec<_>>().await
+    });
     let batches: Vec<RecordBatch> = try_join_all(read).await?.into_iter().flatten().collect();
     match batches.first() {
         Some(b) => Ok(Some(concat_batches(&b.schema(), &batches)?)),

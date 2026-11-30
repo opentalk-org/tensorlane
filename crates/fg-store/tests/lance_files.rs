@@ -82,6 +82,28 @@ async fn ids_commit_out_of_numeric_order() -> fg_model::Result<()> {
     Ok(())
 }
 #[tokio::test]
+async fn index_runs_answer_eq_and_in() -> fg_model::Result<()> {
+    let (e, t) = Env::new().await;
+    let rows = |id: u64, ids: &[&str], x: Vec<i64>, index: &[String]| {
+        let pos = (0..ids.len() as i64).map(|i| Some(vec![Some(id as i64), Some(i)]));
+        let pos: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(pos));
+        let (ids, x): (ArrayRef, ArrayRef) =
+            (Arc::new(StringArray::from(ids.to_vec())), Arc::new(Int64Array::from(x)));
+        let rows = RecordBatch::try_from_iter([("_id", ids), ("_pos", pos), ("x", x)]).unwrap();
+        tables::write_indexed(&e.store, t, FileId(id), &rows, index)
+    };
+    let indexed = rows(16, &["a", "b", "c", "d"], vec![5, 7, 5, 9], &["x".into()]).await?;
+    let plain = rows(17, &["e", "f"], vec![5, 6], &[]).await?; // written before `index=`: scanned whole
+    let run = indexed.extra[0].range.clone();
+    e.commit(vec![(t, vec![indexed, plain])]).await?;
+    e.s.faults.take_requests();
+    assert_eq!(e.query("SELECT _id FROM t WHERE x = 5 ORDER BY _pos").await, ["a", "c", "e"]);
+    let probed = e.s.faults.take_requests().into_iter().filter(|r| r.path.ends_with("f16.lance"));
+    assert!(probed.into_iter().any(|r| run.start <= r.range.start && r.range.end <= run.end), "f16's run");
+    assert_eq!(e.query("SELECT _id FROM t WHERE x IN (7, 9, 8) ORDER BY _pos").await, ["b", "d"]);
+    Ok(())
+}
+#[tokio::test]
 async fn tail_run_reads_by_range() -> fg_model::Result<()> {
     let (e, t) = Env::new().await;
     let data = e.fragment(t, 16, 1, &["a", "b", "c"]).await;
@@ -90,6 +112,7 @@ async fn tail_run_reads_by_range() -> fg_model::Result<()> {
         fragment: FileId(16),
         column: "y".into(),
         op_key,
+        recipe: Default::default(),
         offsets: vec![0, 1, 2],
         keys: keys.clone(),
         failed: vec![],

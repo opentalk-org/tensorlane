@@ -27,6 +27,8 @@ use fg_model::{Error, Result};
 use futures::future::try_join_all;
 use lance::Dataset;
 use lance::deps::datafusion::arrow::compute::cast;
+use lance::deps::datafusion::common::ScalarValue;
+use lance::deps::datafusion::logical_expr::{BinaryExpr, Expr, Operator};
 use std::collections::BTreeMap;
 use std::ops::Range;
 
@@ -198,6 +200,34 @@ pub(crate) fn both(a: Hits, b: &Hits) -> Hits {
         rows.as_ref().is_none_or(|r: &Vec<u32>| !r.is_empty()).then_some((f, rows))
     };
     a.into_iter().filter_map(pick).collect()
+}
+
+/// The column and values of a `col = v`, `col IN (…)` or `col = v OR col = w …` filter.
+pub(crate) fn lookup_of(e: &Expr) -> Option<(String, Vec<ScalarValue>)> {
+    let lit = |e: &Expr| match e {
+        Expr::Literal(v, _) if !v.is_null() => Some(v.clone()),
+        _ => None,
+    };
+    let col = |e: &Expr| match e {
+        Expr::Column(c) => Some(c.name.clone()),
+        _ => None,
+    };
+    match e {
+        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) => match (col(left), col(right)) {
+            (Some(c), None) => Some((c, vec![lit(right)?])),
+            (None, Some(c)) => Some((c, vec![lit(left)?])),
+            _ => None,
+        },
+        Expr::InList(l) if !l.negated => {
+            Some((col(&l.expr)?, l.list.iter().map(lit).collect::<Option<_>>()?))
+        }
+        // DataFusion turns short `IN` lists into `OR`s.
+        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Or, right }) => {
+            let ((a, x), (b, y)) = (lookup_of(left)?, lookup_of(right)?);
+            (a == b).then(|| (a, [x, y].concat()))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

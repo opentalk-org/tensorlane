@@ -116,6 +116,7 @@ async fn fragment_rows_carry_addresses_and_cells_without_a_catalog() -> Result<(
         fragment: FileId(16),
         column: "y".into(),
         op_key: op,
+        recipe: Default::default(),
         offsets: vec![0, 2],
         keys: vec![Key([1; 16]), Key([2; 16])],
         failed: vec![],
@@ -134,7 +135,15 @@ async fn fragment_rows_carry_addresses_and_cells_without_a_catalog() -> Result<(
     assert_eq!(log, [(fg_testkit::Op::Put, manifest)], "a commit reads no manifest back");
     let h = e.2.head_row(e.3).await?.unwrap();
     let (files, recipes) = (e.2.files(e.3, h.version).await?, e.2.recipes(e.3).await?);
-    let rows = fragment_rows(&e.1, e.3, h.lance, FileId(16), files, recipes).await?;
+    let y = ["y".to_owned()];
+    let only =
+        fragment_rows(&e.1, e.3, h.lance, FileId(16), files.clone(), recipes.clone(), Some(&y)).await?;
+    let only: Vec<RecordBatch> = only.try_collect().await?;
+    assert_eq!(
+        only[0].schema().fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>(),
+        ["y", "_rowaddr"]
+    );
+    let rows = fragment_rows(&e.1, e.3, h.lance, FileId(16), files, recipes, None).await?;
     let rows: Vec<RecordBatch> = rows.try_collect().await?;
     let rows = concat_batches(&rows[0].schema(), &rows)?;
     let names: Vec<String> = rows.schema().fields().iter().map(|f| f.name().clone()).collect();

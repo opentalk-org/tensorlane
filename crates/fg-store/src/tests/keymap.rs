@@ -55,6 +55,7 @@ async fn cells(store: &Store, t: TableId) -> Result<FileRef> {
         fragment,
         column: "y".into(),
         op_key: key(0),
+        recipe: Default::default(),
         offsets,
         keys: vec![key(1), key(2)],
         failed: vec![],

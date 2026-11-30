@@ -6,7 +6,7 @@
 
 use crate::cellrun_io;
 use crate::objstore::Store;
-use crate::overlay::OverlayTable;
+use crate::overlay::{Columns, OverlayTable};
 use crate::tables::{FileRef, write_fragment};
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
@@ -44,8 +44,9 @@ pub async fn compact(
 ) -> Result<Compacted> {
     let table = OverlayTable::new(store, t, Some(v), vec![], vec![]).await?;
     let fragments: Vec<&File> = frags.iter().filter(|f| f.id == f.fragment).collect();
-    let reads =
-        fragments.iter().map(|f| async { table.read(f.id, true, None).await?.try_collect::<Vec<_>>().await });
+    let reads = fragments
+        .iter()
+        .map(|f| async { table.read(f.id, Columns::Data, None).await?.try_collect::<Vec<_>>().await });
     let batches: Vec<RecordBatch> = try_join_all(reads).await?.into_iter().flatten().collect();
     let Some(first) = batches.first() else {
         return Ok(Compacted { written: vec![], replaced: frags.iter().map(|f| f.id).collect() });

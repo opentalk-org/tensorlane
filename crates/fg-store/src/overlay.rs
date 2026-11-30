@@ -19,7 +19,7 @@ use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result as DfResult};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::logical_expr::{BinaryExpr, Expr, Operator, TableProviderFilterPushDown, TableType};
+use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::ExecutionPlan;
@@ -43,6 +43,14 @@ use std::sync::Arc;
 struct Recipe {
     column: String,
     keys: Vec<Key>,
+}
+
+/// Which columns `OverlayTable::read` returns.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Columns<'a> {
+    Data,
+    All,
+    Named(&'a [String]),
 }
 
 #[derive(Debug)]
@@ -142,19 +150,27 @@ impl OverlayTable {
         Ok(Part { store, ds, fragment: f, files, data, recipes, projection, schema, addr, rows })
     }
 
-    /// The rows `rows` (all when `None`) of fragment `id`, every column or the data columns only,
-    /// with `_rowaddr` last.
+    /// The rows `rows` (all when `None`) of fragment `id`: the columns `columns` (`Data`: the
+    /// data columns, `All`: every column, `Named`: those), with `_rowaddr` last.
     pub(crate) async fn read(
         &self,
         id: FileId,
-        data_only: bool,
+        columns: Columns<'_>,
         rows: Option<Vec<u32>>,
     ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         let ds = self.ds.as_ref().ok_or_else(|| Error::NotFound(format!("table {}", self.t.0)))?;
         let f = ds.fragments().iter().find(|f| f.id == id.0);
         let f = f.ok_or_else(|| Error::NotFound(format!("fragment {} of table {}", id.0, self.t.0)))?;
-        let n = if data_only { self.data } else { self.data + self.recipes.len() };
-        let part = self.part(f.clone(), (0..n).collect(), true, rows).map_err(df_error)?;
+        let projection = match columns {
+            Columns::Data => (0..self.data).collect(),
+            Columns::All => (0..self.data + self.recipes.len()).collect(),
+            Columns::Named(names) => names
+                .iter()
+                .filter(|n| *n != ADDR)
+                .map(|n| self.schema.index_of(n).map_err(|_| Error::NotFound(format!("column {n}"))))
+                .collect::<Result<_>>()?,
+        };
+        let part = self.part(f.clone(), projection, true, rows).map_err(df_error)?;
         Ok(part.stream().await?.map_err(df_error).boxed())
     }
 
@@ -173,34 +189,6 @@ pub(crate) fn df_error(e: DataFusionError) -> Error {
 
 const ADDR: &str = "_rowaddr";
 
-/// The column and values of a `col = v`, `col IN (…)` or `col = v OR col = w …` filter.
-fn lookup_of(e: &Expr) -> Option<(String, Vec<ScalarValue>)> {
-    let lit = |e: &Expr| match e {
-        Expr::Literal(v, _) if !v.is_null() => Some(v.clone()),
-        _ => None,
-    };
-    let col = |e: &Expr| match e {
-        Expr::Column(c) => Some(c.name.clone()),
-        _ => None,
-    };
-    match e {
-        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) => match (col(left), col(right)) {
-            (Some(c), None) => Some((c, vec![lit(right)?])),
-            (None, Some(c)) => Some((c, vec![lit(left)?])),
-            _ => None,
-        },
-        Expr::InList(l) if !l.negated => {
-            Some((col(&l.expr)?, l.list.iter().map(lit).collect::<Option<_>>()?))
-        }
-        // DataFusion turns short `IN` lists into `OR`s.
-        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Or, right }) => {
-            let ((a, x), (b, y)) = (lookup_of(left)?, lookup_of(right)?);
-            (a == b).then(|| (a, [x, y].concat()))
-        }
-        _ => None,
-    }
-}
-
 #[async_trait]
 impl TableProvider for OverlayTable {
     fn schema(&self) -> SchemaRef {
@@ -212,7 +200,7 @@ impl TableProvider for OverlayTable {
     }
 
     fn supports_filters_pushdown(&self, filters: &[&Expr]) -> DfResult<Vec<TableProviderFilterPushDown>> {
-        let pushed = |f: &&Expr| match lookup_of(f) {
+        let pushed = |f: &&Expr| match index::lookup_of(f) {
             Some((c, _)) if index::indexed(&self.files, &c) => TableProviderFilterPushDown::Inexact,
             _ => TableProviderFilterPushDown::Unsupported,
         };
@@ -239,7 +227,8 @@ impl TableProvider for OverlayTable {
         let fragments = self.ds.as_ref().map(|ds| ds.fragments().to_vec()).unwrap_or_default();
         // Several lookups are a conjunction: the rows that match each.
         let mut rows: Option<index::Hits> = None;
-        let lookups = filters.iter().filter_map(lookup_of).filter(|(c, _)| index::indexed(&self.files, c));
+        let lookups =
+            filters.iter().filter_map(index::lookup_of).filter(|(c, _)| index::indexed(&self.files, c));
         for (column, values) in lookups {
             let found =
                 self.find(&column, values).await.map_err(|e| DataFusionError::External(Box::new(e)))?;

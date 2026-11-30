@@ -38,6 +38,7 @@ async fn table(ids: &[&str]) -> Env {
         fragment: FileId(16),
         column: "w".into(),
         op_key: Key([7; 16]),
+        recipe: Default::default(),
         offsets: (0..n as u32).collect(),
         keys: (0..n).map(|i| Key([i as u8; 16])).collect(),
         failed: vec![],

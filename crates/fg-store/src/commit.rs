@@ -7,7 +7,7 @@
 //! retry overwrites the manifests that did land.
 
 use crate::Ctx;
-use crate::catalog::{Advance, Catalog, RoundRecord};
+use crate::catalog::{Advance, Catalog, RoundRecord, on};
 use crate::cellrun_io;
 use crate::objstore::Store;
 use crate::tables::{FileKind, FileRef, VERSION, deletions, write_fragment};
@@ -57,6 +57,7 @@ pub async fn commit_with(
     round: &[Change],
     record: RoundRecord,
 ) -> Result<()> {
+    retired_packs(catalog, &record).await?;
     let retired =
         |t: TableId| record.retired.iter().filter(move |r| r.0 == t).map(|r| r.1).collect::<Vec<_>>();
     let tables = round
@@ -71,6 +72,22 @@ pub async fn commit_with(
         m.into_iter().for_each(|m| store.committed(c.table, m));
     }
     Ok(())
+}
+
+/// Fails (retryably) when the round names a pack that a GC sweep marked: the sweep may delete it
+/// once no round can still name it, so the writer uploads the blobs again.
+async fn retired_packs(catalog: &Catalog, record: &RoundRecord) -> Result<()> {
+    if record.packs.is_empty() {
+        return Ok(());
+    }
+    let keys: Vec<String> = record.packs.iter().map(|p| format!("'{}{}'", crate::gc::MARK, p.id.0)).collect();
+    let sql = format!("SELECT key FROM meta WHERE key IN ({})", keys.join(","));
+    let marked: Vec<String> =
+        on!(catalog, p => sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).fetch_all(p).await).ctx("catalog")?;
+    match marked.first() {
+        Some(k) => Err(Error::Transient(format!("{k}: retired by GC; upload its blobs again"))),
+        None => Ok(()),
+    }
 }
 
 /// Renames field `old` of `t` to `new` in a manifest over Lance version `lance`; returns its Lance
@@ -272,7 +289,7 @@ pub(crate) fn file_row(t: TableId, f: &FileRef, version: u64) -> Result<File> {
         tail_end: f.tail.end,
         size: f.size,
         retired: None,
-        extra: "[]".to_owned(),
+        extra: serde_json::to_string(&f.extra).expect("tail runs serialize"),
     })
 }
 
