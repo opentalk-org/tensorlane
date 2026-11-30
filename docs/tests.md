@@ -4,7 +4,7 @@ This plan lists every test of the from-scratch runtime before any code exists. I
 
 ## Rules
 
-- **Hard cap: 15,500 test lines** (Rust, Python and helpers, speed suite included). This plan allocates 15,067 lines to 501 tests (see the summary), which leaves 35 lines of headroom. A new test replaces a test in its group or fits within its group's budget. A group never borrows from another group without the change being made here first.
+- **Hard cap: 40,000 test lines** (Rust, Python and helpers, speed suite included). Per-file budgets below are the plan; a file may grow past its plan when a test needs it, as long as the total stays under the cap and the change is recorded here.
 - **Max 400 lines per test file.** Every file below has a budget. No file spans two MVPs. A feature added in a later MVP gets its own product file, and so its own test file (for example `crates/fg-logic/src/tests/chain.rs`).
 - **One behaviour, one place, at the lowest level that can show it.**
   - Pure rules go in unit tests: positions, keys, decisions, merges, formats, fencing checks, refusals and validation.
@@ -436,7 +436,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `postgres_keeps_every_row_of_5000_concurrent_appends` — no lost or duplicated rows.
 - `both_backends_answer_records_alike` — the same record operations give equal rows on SQLite and Postgres.
 
-### MVP 2 · Unit, Rust — 877 lines, 20 tests
+### MVP 2 · Unit, Rust — 886 lines, 20 tests
 
 `crates/fg-logic/src/tests/fence.rs` — **55 lines**
 - `fence_cascades_only_through_block_producers` (§4 #7) — a `[block, i]` consumer with a dep beyond the frontier is fenced; a consumer of a re-addressable producer is not.
@@ -466,14 +466,14 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `fleet_tables_scope_by_token` — an org grant sees its org's projects, its own and fleet-wide nodes, and only its org's leases in `fg.nodes.leases`; an owner sees all.
 - `pending_recipes_override_one_query` — a pending `(table, column, op key)` reads that key's stored cells and null elsewhere for one query; nothing reaches the catalog.
 
-`crates/fg-coordinator/src/tests/leases.rs` — **256 lines**
-- `lease_generation_rules` — table: each relet gets a new gen; a stalled lease moves to an idle node; a node that stops reading is declared lost. Submit records the job's ops (`fg.ops`, `defined_in_job`).
+`crates/fg-coordinator/src/tests/leases.rs` — **262 lines**
+- `lease_generation_rules` — table: each relet gets a new gen; a stalled lease moves to an idle node; a node that stops reading is declared lost. Submit records the job's ops (`fg.ops`, `defined_in_job`) and the job of each recipe it defines.
 - `followers_reach_every_writer` (O-D5) — a writer's lease names the gens that follow its table, a follower's live input names its writers, and every held writer gets `Followers` when a follower is placed or released.
 - `placement_fits` — table: cpu, gpu, memory and host patterns; 3.6 GPU workers on 2 GPUs place two and queue one; nodes on another version are excluded.
 - `leases_hold_heads_of_every_table_their_ops_read` — stream params, a `Rows` node's `over` table and the job's own outputs (a loop) are in every lease's heads (R17).
 - `a_view_follows_a_table_its_job_writes`, `a_follow_run_leases_with_follow_and_limit` — a view reading an in-job output gets it as a live input; `follow` and `limit` reach the lease.
 
-`crates/fg-coordinator/src/tests/fence.rs` — **120 lines**
+`crates/fg-coordinator/src/tests/fence.rs` — **129 lines**
 - `fence_steps` — refuse later parts, fix the frontier at committed plus closable, relet only with no pending parts; cancel is a fence with no frontier.
 - `validation_error_fails_the_job_not_fenced` (§4 #45) — a duplicate id or type conflict fails the job once, and there is no relet loop.
 - `silent_node_is_fenced_with_its_frontier_and_relet` — a node that said Hello and sends no Beat for the lease TTL loses its gens (frontier kept), and the work is relet.
@@ -820,9 +820,9 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `develop_and_debug_loop` — a failing row shows in `fg.errors`; a fix with `refresh=` recomputes it; `keep=` on a log-only change recomputes nothing.
 - `examples_and_skill_snippets_run_as_written` — every file in `examples/` and every code block in `skills/fieldgraph` runs against a fresh store.
 
-### MVP 5 · Integration, Rust — 269 lines, 6 tests
+### MVP 5 · Integration, Rust — 260 lines, 6 tests
 
-`crates/fg-embed/tests/maintenance.rs` — **159 lines**
+`crates/fg-embed/tests/maintenance.rs` — **150 lines**
 - `compaction_swaps_files_and_remaps_entries_in_one_txn` (§4 #43) — `_id`, cache, blob and `index=` entries hit through the new files in the same version; no entry points at a removed file.
 - `compaction_never_touches_a_fragment_under_an_open_lease` — the planner skips fragments with open cell writers; a later void still lands.
 - `system_ops_do_not_delay_user_leases` — compaction and run merges use their own slot budget (risk 12).
@@ -1163,12 +1163,12 @@ Tests and lines per MVP and level. The lines are the file budgets above. Python 
 | MVP | Integration, Python | Integration, Rust | Unit, Python | Unit, Rust | Speed | Total |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1. Local core | 59 · 1,335 | 13 · 615 | 16 · 480 | 87 · 2,717 | — | 175 · 5,147 |
-| 2. Cluster | 55 · 1,265 | 10 · 328 | — | 20 · 877 | 7 · 335 | 92 · 2,805 |
+| 2. Cluster | 55 · 1,265 | 10 · 328 | — | 20 · 886 | 7 · 335 | 92 · 2,814 |
 | 3. All op shapes | 69 · 1,311 | 8 · 390 | 5 · 120 | 27 · 935 | 3 · 90 | 112 · 2,846 |
 | 4. Continuous | 42 · 1,020 | 4 · 160 | 1 · 50 | 11 · 303 | 3 · 70 | 61 · 1,603 |
-| 5. Operations | 36 · 826 | 6 · 269 | — | 17 · 802 | 3 · 80 | 62 · 1,977 |
+| 5. Operations | 36 · 826 | 6 · 260 | — | 17 · 802 | 3 · 80 | 62 · 1,968 |
 | Shared helpers | 225 | 200 (`fg-testkit`) | 40 | (in `fg-testkit`) | 120 | 585 |
-| **Total** | **261 · 5,982** | **41 · 1,962** | **22 · 690** | **162 · 5,634** | **16 · 695** | **502 · 15,067** |
+| **Total** | **261 · 5,982** | **41 · 1,953** | **22 · 690** | **162 · 5,643** | **16 · 695** | **502 · 15,067** |
 
 Cells read "tests · lines". The helper row has lines only.
 

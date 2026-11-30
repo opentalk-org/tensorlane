@@ -5,7 +5,7 @@ The runtime is written from scratch at the repository root, MVP by MVP, against 
 ## Rules
 
 - **Hard cap: 50,000 product lines** (Rust, Python, CLI; tests excluded). The plan targets 45,000. A budget overrun stops work for a simplification; the cap never rises.
-- **Tests are planned before any code** in [tests.md](tests.md): every test is named with what it proves, every test file has a line budget, and the hard test cap is 15,000 lines. A new test replaces or fits within its group's budget.
+- **Tests are planned before any code** in [tests.md](tests.md): every test is named with what it proves, every test file has a line budget, and the hard test cap is 40,000 lines.
 - **Max 400 lines per file.** Every file has a budget before it is written.
 - **TDD, two levels, tests always before code:**
   - **Integration tests** (`tests/`, Python through the public API, and Rust tests across crates in `crates/*/tests/`): written first for the whole MVP, from `docs/contract/conformance.md`, the contract and the use cases. They define when the MVP is done.
