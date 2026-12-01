@@ -138,6 +138,11 @@ pub async fn acquire(store: &Store, holder: Holder, force: bool) -> Result<Store
         renewed_at: now,
         ttl_s: TTL.as_secs(),
     };
+    // A released or never-held lock: one conditional create takes it.
+    if let Some(version) = put(inner.as_ref(), &lock, None).await? {
+        let state = Mutex::new(State { lock, version: Some(version), lost: None });
+        return Ok(StoreLease { store: inner, clock: holder.clock, state });
+    }
     let prev = match read(inner.as_ref()).await? {
         None => None,
         Some((old, v)) => {

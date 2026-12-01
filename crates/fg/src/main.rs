@@ -1,5 +1,7 @@
 //! The fg CLI: `fg server`, `fg node`, and the client commands of `rpc::TABLE` (cli.rs).
 
+#![recursion_limit = "256"] // restoring a catalog nests futures over lance reads deeper than 128
+
 mod cli;
 mod projects;
 mod tls;
@@ -186,9 +188,14 @@ async fn server(m: &ArgMatches) -> Result<()> {
     }
     let id = coordinator_id()?;
     let holder = fg_store::lease::Holder { id, addr: clients.addr(), clock: fg_store::lease::wall() };
-    // Nothing touches the store or the catalog before the lease is held.
-    let lease = std::sync::Arc::new(fg_store::lease::acquire(&config.store, holder, force).await?);
-    config.catalog = fg_store::snapshot::recover(config.catalog, &config.store).await?;
+    // Nothing changes the store or the catalog before the lease is held; the snapshot's seq is
+    // read meanwhile.
+    let (lease, newest) = futures::join!(
+        fg_store::lease::acquire(&config.store, holder, force),
+        fg_store::snapshot::newest(&config.store)
+    );
+    let lease = std::sync::Arc::new(lease?);
+    config.catalog = fg_store::snapshot::recover(config.catalog, &config.store, newest?).await?;
     let (cat, owned) = (config.catalog.clone(), config.store.clone());
     // Nodes beat at least once per commit interval, so a short test interval also shortens leases.
     let beat = config.commit_interval.min(std::time::Duration::from_secs(5));

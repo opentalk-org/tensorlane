@@ -77,12 +77,14 @@ def netem(home: str) -> dict:
     c, data, out = Cluster(Path(home) / "cluster", nodes=()), os.urandom(64 * CELL), {}
     try:
         c.project().table("t", [{"id": i, "b": data[i * CELL : (i + 1) * CELL]} for i in range(64)])
+        here = fg.project(c.name, cluster=c.clients)
+        local = timed(lambda: here.get(here.table("t").b), repeat=2)  # the get's own work, no delay
         for loss in ("0%", "0.5%"):  # 0.5% each way: about 1% of round trips lose a packet
             tc = f"tc qdisc replace dev lo root netem delay {int(RTT * 500)}ms loss {loss}"
             subprocess.run(tc.split(), check=True)
             q = fg.project(c.name, cluster=c.clients)
             out[loss] = {"link": timed(lambda q=q: q.get(q.table("t").b), repeat=2)}
-            out[loss]["tcp"] = len(data) / tcp_floor(discard(), n=len(data))
+            out[loss]["tcp"] = local + RTT + len(data) / tcp_floor(discard(), n=len(data))  # + the request
             subprocess.run(["tc", "qdisc", "del", "dev", "lo", "root"], check=True)
     finally:
         c.close()
@@ -91,7 +93,7 @@ def netem(home: str) -> dict:
 
 def test_link_reaches_line_rate_at_150ms(tmp_path):
     """TCP+TLS Link at 150 ms (netem, in a user namespace) at 0% and 1% loss vs raw TCP on the same
-    link. The old `Pipe` figure is not available here: raw TCP is the floor."""
+    link. Floor: the get without delay, one RTT for the request, and raw TCP for the bytes (no `Pipe`)."""
     cmd = ["unshare", "-rn", sys.executable, __file__, str(tmp_path)]
     run = subprocess.run(cmd, capture_output=True, text=True, timeout=100, check=False)
     lines = [x for x in run.stdout.splitlines() if x.startswith("{")]

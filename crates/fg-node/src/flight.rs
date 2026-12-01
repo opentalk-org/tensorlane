@@ -16,65 +16,96 @@ use tokio::task::JoinHandle;
 /// What a call over some rows gave.
 pub(crate) type Called<T> = Vec<(Vec<usize>, Result<T, Failure>)>;
 
-/// Runs `call` over each group of rows, under `limit`, splitting and retrying per `policy`.
-pub(crate) async fn attempt<'a, T: Send + 'a>(
-    groups: Vec<Vec<usize>>,
-    policy: &'a Policy,
-    limit: &'a Limit,
-    call: &'a Attempt<'a, T>,
-) -> Called<T> {
-    let runs = groups.into_iter().map(|rows| one(rows, 0, policy, limit, call));
-    futures::future::join_all(runs).await.into_iter().flatten().collect()
-}
-
-fn one<'a, T: Send + 'a>(
-    rows: Vec<usize>,
-    tried: u32,
-    policy: &'a Policy,
-    limit: &'a Limit,
-    call: &'a Attempt<'a, T>,
-) -> BoxFuture<'a, Called<T>> {
-    Box::pin(async move {
-        let (permit, started) = (limit.acquire().await, std::time::Instant::now());
-        let got = call(rows.clone()).await;
-        drop(permit);
-        let fault = match got {
-            Ok((_, mut bad)) if rows.len() == 1 && !bad.is_empty() => bad.swap_remove(0).1,
-            Ok((t, bad)) => {
-                limit.success();
-                limit.timed(rows.len(), started.elapsed());
-                // Rows that raised go again alone; their entries come later, so they win.
-                let alone = bad
-                    .into_iter()
-                    .map(|(i, f)| again(rows[i], tried, f, rows.len() > 1, policy, limit, call));
-                let alone = futures::future::join_all(alone).await.into_iter().flatten();
-                return std::iter::once((rows, Ok(t))).chain(alone).collect();
-            }
-            Err(fault) => fault,
-        };
-        if rows.len() > 1 && fault.timed_out() {
-            limit.restart(); // halves would each wait out a timeout: rows go alone
-            let alone = rows.into_iter().map(|r| one(vec![r], tried, policy, limit, call));
-            return futures::future::join_all(alone).await.into_iter().flatten().collect();
-        }
-        if rows.len() > 1 {
-            if matches!(fault, Fault::Oom(..)) {
-                limit.oom();
-            }
-            let (a, b) = rows.split_at(rows.len() / 2);
-            let halves =
-                [one(a.to_vec(), tried, policy, limit, call), one(b.to_vec(), tried, policy, limit, call)];
-            return futures::future::join_all(halves).await.into_iter().flatten().collect();
-        }
-        again(rows[0], tried, fault, false, policy, limit, call).await
-    })
-}
-
 /// What a call over some rows gave: its value and the rows (by index in the call) whose code raised.
 pub(crate) type Answer<T> = Result<(T, Vec<(usize, Fault)>), Fault>;
 
-/// A call over some rows.
-pub(crate) type Attempt<'a, T> = dyn Fn(Vec<usize>) -> BoxFuture<'a, Answer<T>> + Sync + 'a;
+/// A call over some rows; with a `Running`, the call claims each row as the worker reports it
+/// and gives back only the rows still its own (`Running::end`).
+pub(crate) type Attempt<'a, T> =
+    dyn Fn(Vec<usize>, Option<Arc<Running>>) -> BoxFuture<'a, Answer<T>> + Sync + 'a;
+
+/// How a stage's calls are attempted: `call` under `limit` per `policy`; `done` hears each row's
+/// last outcome as soon as it is known (with the rows of a value that raised, which go again);
+/// with `handoff`, a call of several rows whose running row passes `SLOW` hands the rows after
+/// it to calls of their own.
+pub(crate) struct Tries<'a, T> {
+    pub(crate) policy: &'a Policy,
+    pub(crate) limit: &'a Limit,
+    pub(crate) call: &'a Attempt<'a, T>,
+    pub(crate) done: &'a (dyn Fn(&[usize], &Result<T, Failure>, &[usize]) + Sync + 'a),
+    pub(crate) handoff: bool,
+}
+
+/// Runs `call` over each group of rows, splitting and retrying per `Tries`.
+pub(crate) async fn attempt<'a, T: Send + 'a>(groups: Vec<Vec<usize>>, t: &'a Tries<'a, T>) -> Called<T> {
+    let runs = groups.into_iter().map(|rows| one(rows, 0, t));
+    futures::future::join_all(runs).await.into_iter().flatten().collect()
+}
+
+fn one<'a, T: Send + 'a>(rows: Vec<usize>, tried: u32, t: &'a Tries<'a, T>) -> BoxFuture<'a, Called<T>> {
+    Box::pin(async move {
+        let run = (t.handoff && rows.len() > 1).then(|| Arc::new(Running::new(rows.len())));
+        let called = async {
+            let (permit, started) = (t.limit.acquire().await, std::time::Instant::now());
+            let got = (t.call)(rows.clone(), run.clone()).await;
+            drop(permit);
+            if let Some(r) = &run {
+                r.end(); // also when the call failed to start
+            }
+            (got, started)
+        };
+        let handed = async {
+            let Some(r) = &run else { return vec![] };
+            let alone =
+                rows[r.handed().await].iter().map(|&row| one(vec![row], tried, t)).collect::<Vec<_>>();
+            futures::future::join_all(alone).await.into_iter().flatten().collect()
+        };
+        let ((got, started), handed) = tokio::join!(called, handed);
+        let rows = run.map_or(rows.clone(), |r| rows[..r.end()].to_vec());
+        let mut out = outcome(rows, tried, got, started, t).await;
+        out.extend(handed);
+        out
+    })
+}
+
+/// What became of a call over `rows`: its value, its rows that raised going again, or the rows
+/// going again after the call failed.
+async fn outcome<'a, T: Send + 'a>(
+    rows: Vec<usize>,
+    tried: u32,
+    got: Answer<T>,
+    started: std::time::Instant,
+    t: &'a Tries<'a, T>,
+) -> Called<T> {
+    let fault = match got {
+        Ok((_, mut bad)) if rows.len() == 1 && !bad.is_empty() => bad.swap_remove(0).1,
+        Ok((value, bad)) => {
+            t.limit.success();
+            t.limit.timed(rows.len(), started.elapsed());
+            let entry = (rows, Ok(value));
+            (t.done)(&entry.0, &entry.1, &bad.iter().map(|b| b.0).collect::<Vec<_>>());
+            // Rows that raised go again alone; their entries come later, so they win.
+            let alone = bad.into_iter().map(|(i, f)| again(entry.0[i], tried, f, entry.0.len() > 1, t));
+            let alone = futures::future::join_all(alone.collect::<Vec<_>>()).await.into_iter().flatten();
+            return std::iter::once(entry).chain(alone).collect();
+        }
+        Err(fault) => fault,
+    };
+    if rows.len() > 1 && fault.timed_out() {
+        t.limit.restart(); // halves would each wait out a timeout: rows go alone
+        let alone = rows.into_iter().map(|r| one(vec![r], tried, t));
+        return futures::future::join_all(alone).await.into_iter().flatten().collect();
+    }
+    if rows.len() > 1 {
+        if matches!(fault, Fault::Oom(..)) {
+            t.limit.oom();
+        }
+        let (a, b) = rows.split_at(rows.len() / 2);
+        let halves = [one(a.to_vec(), tried, t), one(b.to_vec(), tried, t)];
+        return futures::future::join_all(halves).await.into_iter().flatten().collect();
+    }
+    again(rows[0], tried, fault, false, t).await
+}
 
 /// After `row` failed with `fault`: called again alone while attempts remain. An OOM in a call of
 /// several rows (`shared`) may fit alone, so it costs no attempt; alone it is final.
@@ -83,23 +114,25 @@ fn again<'a, T: Send + 'a>(
     tried: u32,
     fault: Fault,
     shared: bool,
-    policy: &'a Policy,
-    limit: &'a Limit,
-    call: &'a Attempt<'a, T>,
+    t: &'a Tries<'a, T>,
 ) -> BoxFuture<'a, Called<T>> {
     Box::pin(async move {
         let oom = matches!(fault, Fault::Oom(..));
         if oom {
-            limit.oom();
+            t.limit.oom();
         }
         let tried = tried + u32::from(!(oom && shared));
-        match (oom && !shared, tried < policy.retries) {
+        match (oom && !shared, tried < t.policy.retries) {
             (false, true) => {
-                let wait = policy.backoff.wait(tried.saturating_sub(1), Duration::ZERO).unwrap_or_default();
+                let wait = t.policy.backoff.wait(tried.saturating_sub(1), Duration::ZERO).unwrap_or_default();
                 tokio::time::sleep(wait).await;
-                one(vec![row], tried, policy, limit, call).await
+                one(vec![row], tried, t).await
             }
-            _ => vec![(vec![row], Err(Failure { fault, attempts: tried.max(1) }))],
+            _ => {
+                let entry = (vec![row], Err(Failure { fault, attempts: tried.max(1) }));
+                (t.done)(&entry.0, &entry.1, &[]);
+                vec![entry]
+            }
         }
     })
 }
@@ -138,6 +171,11 @@ impl Running {
             self.moved.notify_one();
         }
         true
+    }
+
+    /// How many rows are still the call's.
+    pub(crate) fn live(&self) -> usize {
+        self.state.lock().unwrap().1
     }
 
     /// The call ended: how many rows were still its own.

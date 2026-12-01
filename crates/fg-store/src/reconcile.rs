@@ -17,14 +17,15 @@
 //! key-map tail until compaction.
 
 use crate::catalog::{Advance, Catalog, RoundRecord};
+use crate::snapshot::{Past, manifest_path, past};
 use crate::tables::{self, file_path, open, read_columns};
 use crate::{Ctx, objstore::Store};
 use arrow_array::{cast::AsArray, types::Int64Type};
 use fg_model::Result;
-use fg_model::ids::{FileId, JobId, TableId};
+use fg_model::ids::{FileId, TableId};
 use fg_model::record::{File, Recipe, Table, VersionKind};
-use lance::table::format::{Fragment, Manifest};
-use lance_table::io::commit::{ManifestNamingScheme, write_manifest_file_to_path};
+use lance::table::format::Fragment;
+use lance_table::io::commit::write_manifest_file_to_path;
 use lance_table::io::manifest::read_manifest;
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
@@ -157,43 +158,6 @@ impl Catalog {
     }
 }
 
-/// A Lance version of `table` past its catalog head, with what its manifest records.
-struct Past {
-    table: TableId,
-    version: u64,
-    round: Option<u64>,
-    /// `fg.tables`: how many tables the round wrote a manifest for, when recorded.
-    tables: Option<usize>,
-    job: Option<JobId>,
-    /// `fg.catalog`: the catalog edits of the version, each with its table.
-    edits: Vec<(TableId, CatalogEdit)>,
-    manifest: Manifest,
-}
-
-fn manifest_path(store: &Store, t: TableId, v: u64) -> Path {
-    ManifestNamingScheme::V2.manifest_path(&Path::from(store.table_path(t)), v)
-}
-
-/// Every Lance version of `t` after `from`, in order.
-async fn past(store: &Store, t: TableId, from: u64) -> Result<Vec<Past>> {
-    let mut out = vec![];
-    for version in from + 1.. {
-        let path = manifest_path(store, t, version);
-        if store.head(&path).await?.is_none() {
-            return Ok(out);
-        }
-        let manifest = read_manifest(store.lance(), &path, None).await.ctx("manifest")?;
-        let meta = |k: &str| manifest.table_metadata.get(k).map(String::as_str);
-        let round = meta("fg.round").and_then(|r| r.parse().ok());
-        let (tables, job) =
-            (meta("fg.tables").and_then(|n| n.parse().ok()), meta("fg.job").and_then(|j| j.parse().ok()));
-        let edits = meta("fg.catalog").map(serde_json::from_str).transpose();
-        let edits = edits.map_err(|e| fg_model::Error::Corrupt(format!("{path}: fg.catalog: {e}")))?;
-        out.push(Past { table: t, version, round, tables, job, edits: edits.unwrap_or_default(), manifest });
-    }
-    unreachable!("versions are finite")
-}
-
 /// The catalog rows of version `p` over the fragments before it (`prev`) and the highest `_pos`
 /// block its new rows use, or `None` when one of its files is missing.
 async fn adopt(store: &Store, p: &Past, prev: &[Fragment], to: u64) -> Result<Option<Adopted>> {
@@ -258,23 +222,40 @@ pub async fn reconcile(store: &Store, cat: &Catalog) -> Result<u64> {
     let (mut stale, mut seen) = (vec![], BTreeMap::new());
     let known: BTreeSet<u64> = cat.tables().await?.iter().map(|t| t.id.0).collect();
     let mut logged = BTreeSet::new(); // tables the edit log creates
-    for (round, edits) in
-        crate::snapshot::logged(store, crate::snapshot::counter(cat, "edits").await?).await?
-    {
+    let from = crate::snapshot::counter(cat, "edits").await?;
+    let (log, listed) = futures::try_join!(crate::snapshot::logged(store, from), async {
+        store.lance().inner.list_with_delimiter(Some(&Path::from("tables"))).await.ctx("tables")
+    })?;
+    for (round, edits) in log {
         logged.extend(edits.iter().filter(|e| matches!(e.1, CatalogEdit::Table(_))).map(|e| e.0.0));
         raise(&mut seen, "rounds", Some(round));
         raise(&mut seen, "edits", Some(round));
         rounds.entry(round).or_default().logged = edits;
     }
-    let listed = store.lance().inner.list_with_delimiter(Some(&Path::from("tables"))).await.ctx("tables")?;
     let dirs = listed.common_prefixes.iter().filter_map(|p| p.filename()?.parse::<u64>().ok());
+    let mut ids = vec![];
     for id in dirs.collect::<BTreeSet<_>>().union(&known) {
-        let t = TableId(*id);
-        raise(&mut seen, "tables", Some(t.0));
-        let head =
-            if known.contains(id) { cat.head_row(t).await?.map(|h| (h.version, h.lance)) } else { None };
+        let head = match known.contains(id) {
+            true => cat.head_row(TableId(*id)).await?.map(|h| (h.version, h.lance)),
+            false => None,
+        };
+        ids.push((TableId(*id), head));
+    }
+    // Every table's versions past its head and its head manifest, read together.
+    let read = ids.iter().map(|(t, head)| async move {
         let lance = head.map_or(0, |h| h.1);
-        let mut all = past(store, t, lance).await?;
+        let manifest = async {
+            Ok(match lance {
+                0 => vec![],
+                v => store.manifest(*t, v).await?.fragments.to_vec(),
+            })
+        };
+        futures::try_join!(past(store, *t, lance), manifest)
+    });
+    let found = futures::future::try_join_all(read).await?;
+    for ((t, head), (mut all, fragments)) in ids.into_iter().zip(found) {
+        let id = &t.0;
+        raise(&mut seen, "tables", Some(t.0));
         for p in &all {
             let ids = p.manifest.fragments.iter().map(|f| f.id);
             raise(&mut seen, "files", ids.chain(p.manifest.max_fragment_id.map(u64::from)).max());
@@ -288,10 +269,6 @@ pub async fn reconcile(store: &Store, cat: &Catalog) -> Result<u64> {
         if !known.contains(id) && !created && !logged.contains(id) {
             continue;
         }
-        let fragments = match lance {
-            0 => vec![],
-            v => store.manifest(t, v).await?.fragments.to_vec(),
-        };
         let cut = all.iter().position(|p| p.round.is_none()).unwrap_or(all.len());
         stale.extend(all.iter().skip(cut).map(|p| (t, p.version)));
         for p in all.drain(..cut) {

@@ -109,10 +109,11 @@ impl Link {
     }
 
     /// A link to a cluster process at `addr`, trusting `FG_CA`, else `~/.fieldgraph/ca.pem`; the
-    /// hello carries `FG_TOKEN`.
+    /// hello carries `FG_TOKEN`. One stripe: whole messages go to one stripe and a stream reads in
+    /// seq order, so at 150 ms a cold stripe's window held a 16 MiB answer for ~180 round trips.
     pub async fn dial_trusted(addr: &str) -> Result<Link> {
         let (ca, token) = (Tls::cluster_ca()?, std::env::var("FG_TOKEN").ok());
-        Link::dial_tcp(addr, Tls { ca, cert: vec![], key: vec![], stripes: 4, remote: true, token }).await
+        Link::dial_tcp(addr, Tls { ca, cert: vec![], key: vec![], stripes: 1, remote: true, token }).await
     }
 
     /// A link to `fg server` at `addr` and its first stream `first`, which the server routes the

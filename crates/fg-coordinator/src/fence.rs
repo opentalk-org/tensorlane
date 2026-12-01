@@ -207,8 +207,38 @@ impl Shared {
 /// How jobs end: failed, stopped or finished.
 impl Shared {
     pub(crate) async fn fail(&self, job: JobId, why: String) {
+        self.fail_by(job, why, None).await
+    }
+
+    /// The op lease `g` runs, when it runs one: a failed lease's failure is that op's.
+    fn lease_op(&self, g: fg_model::ids::GenId) -> Option<String> {
+        use fg_logic::ir::{Name, Node};
+        let fleet = self.fleet.lock().unwrap();
+        let ir = match fleet.leases.get(&g).map(|h| &h.lease.work) {
+            Some(fg_model::wire::Work::Graph(ir)) => fg_logic::ir::LeaseIr::decode(ir).ok()?,
+            _ => return None,
+        };
+        let op = |n: &Name| match ir.graph.nodes.get(n)? {
+            Node::Column { op, .. }
+            | Node::Rows { op, .. }
+            | Node::Value { op, .. }
+            | Node::Actor { op, .. } => Some(op.name.clone()),
+            _ => None,
+        };
+        let mut ops: std::collections::BTreeSet<String> = ir.run.iter().filter_map(op).collect();
+        ops.pop_first().filter(|_| ops.is_empty())
+    }
+
+    /// Fails the job by its gen `g`'s failure, naming the op of `g`'s lease.
+    pub(crate) async fn fail_gen(&self, job: JobId, g: fg_model::ids::GenId, message: &str) {
+        let op = self.lease_op(g);
+        self.fail_by(job, format!("gen {}: {message}", g.0), op).await
+    }
+
+    /// Fails the job by `op`'s failure (its `fg.errors` row names it).
+    pub(crate) async fn fail_by(&self, job: JobId, why: String, op: Option<String>) {
         self.refuse_writer(job, &why).await;
-        self.stop(job, crate::jobs::Event::Fail(why)).await;
+        self.stop(job, crate::jobs::Event::Fail(why, op)).await;
     }
 
     /// Fences the job's generations (once each, no frontier) and ends it.
@@ -227,12 +257,12 @@ impl Shared {
         self.claims.lock().unwrap().retain(|_, (j, _)| *j != job);
         let state =
             crate::jobs::next(self.jobs.state(job).unwrap_or(fg_model::record::JobState::Running), &event);
-        let reason = match &event {
-            crate::jobs::Event::Fail(why) => Some(why.clone()),
-            _ => None,
+        let (reason, op) = match &event {
+            crate::jobs::Event::Fail(why, op) => (Some(why.clone()), op.as_deref()),
+            _ => (None, None),
         };
         if let Some(why) = &reason {
-            let _ = self.record_failure(job, why).await; // the job's state says it failed
+            let _ = self.record_failure(job, why, op).await; // the job's state says it failed
         }
         // Recorded in the store before `wait` hears of it: a recovered host still reports it. A
         // job whose last round carried its end (`ending`) is recorded already.
@@ -243,8 +273,9 @@ impl Shared {
                 let (error, progress) =
                     (reason.clone(), Some(crate::metrics::final_counts(&run, &run.counts)));
                 let record = fg_model::record::Job { status: state, finished, error, progress, ..run.record };
-                let edit = fg_store::reconcile::CatalogEdit::Job(record);
-                crate::blocks::edit(self, vec![(fg_store::reconcile::PROJECT, edit)]).await
+                let edges = run.edges.edits(job, &run.counts, std::iter::empty());
+                let edit = (fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Job(record));
+                crate::blocks::edit(self, std::iter::once(edit).chain(edges).collect()).await
             }
         };
         let state = self.jobs.settle(job, state, reason, stored);
@@ -254,13 +285,14 @@ impl Shared {
     /// Stores a job that failed as it started: its `fg.errors` row, then its record.
     pub(crate) async fn record_failed(&self, record: &fg_model::record::Job) -> Result<()> {
         let why = record.error.as_deref().unwrap_or_default();
-        tried(|| self.record_failure(record.id, why)).await?;
+        tried(|| self.record_failure(record.id, why, None)).await?;
         let edit = || (fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Job(record.clone()));
         tried(|| crate::blocks::defer(self, vec![edit()])).await.map(drop)
     }
 
-    /// The `fg.errors` row of a job failure no row or call owns (`why`), in a round of its own.
-    pub(crate) async fn record_failure(&self, job: JobId, why: &str) -> Result<()> {
+    /// The `fg.errors` row of a job failure no row or call owns (`why`), naming the `op` whose
+    /// lease failed when there is one, in a round of its own.
+    pub(crate) async fn record_failure(&self, job: JobId, why: &str, op: Option<&str>) -> Result<()> {
         use arrow_array::{ArrayRef, RecordBatch, StringArray};
         let t = fg_store::system::errors_table(&self.catalog).await?;
         let text = |v: &str| std::sync::Arc::new(StringArray::from(vec![v.to_owned()])) as ArrayRef;
@@ -268,6 +300,7 @@ impl Shared {
             ("_id", text(&job.to_string())),
             ("error_type", text("JobFailed")),
             ("message", text(&fg_model::user_text(why))),
+            ("op", std::sync::Arc::new(StringArray::from(vec![op])) as ArrayRef),
         ];
         let block = self.blocks.block(t).await?;
         let rows = fg_store::system::error_rows(&RecordBatch::try_from_iter(records)?, job, (block, 0))?;

@@ -169,6 +169,10 @@ pub(crate) trait Host: Send + Sync {
 pub(crate) trait Reply: Send + Sync {
     fn send(&self, m: Msg) -> BoxFuture<'_, Result<()>>;
     fn recv(&self) -> BoxFuture<'_, Result<Option<Msg>>>;
+    /// Completes once the stream broke while idle (a multi-rank actor's rank died).
+    fn broken(&self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::pending())
+    }
 }
 
 impl Reply for CallStream {

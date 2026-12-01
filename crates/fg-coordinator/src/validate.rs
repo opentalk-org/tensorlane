@@ -133,11 +133,18 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &[(StreamId, Vec<Pend
         let runs: Vec<Run> = newer.iter().map(run).collect();
         let found = keymap::lookup::<Row>(store, &runs, &keys).await?;
         let version: BTreeMap<FileId, u64> = newer.iter().map(|f| (f.id, f.version)).collect();
-        let jobs: BTreeMap<u64, JobId> =
-            catalog.versions(t).await?.into_iter().filter_map(|v| Some((v.version, v.job?))).collect();
+        let live =
+            |(k, row): (Key, Option<Row>)| Some((k, row.filter(|r| !voided.contains(&(t, r.file, r.row)))?));
+        let hit: Vec<(Key, Row)> = keys.into_iter().zip(found).filter_map(live).collect();
+        // The versions of the hit rows only: reading all of a table's versions grows with its age.
+        let versions: BTreeSet<u64> = hit.iter().filter_map(|(_, r)| version.get(&r.file).copied()).collect();
+        let filter = format!("table_id = ? AND version IN (-1{})", ",?".repeat(versions.len()));
+        let binds = std::iter::once(t.0.into()).chain(versions.iter().map(|v| (*v).into())).collect();
+        let q = fg_model::record::Query { filter: Some(filter), binds, ..Default::default() };
+        let rows = catalog.rows::<fg_model::record::Version>(q).await?;
+        let jobs: BTreeMap<u64, JobId> = rows.into_iter().filter_map(|v| Some((v.version, v.job?))).collect();
         let mut sides: BTreeMap<JobId, Vec<(Key, At)>> = BTreeMap::new();
-        for (k, row) in keys.into_iter().zip(found) {
-            let Some(row) = row.filter(|r| !voided.contains(&(t, r.file, r.row))) else { continue };
+        for (k, row) in hit {
             let job = version.get(&row.file).and_then(|v| jobs.get(v)).copied().unwrap_or(JobId(0));
             sides.entry(job).or_default().push((k, (Pos::default(), row)));
         }

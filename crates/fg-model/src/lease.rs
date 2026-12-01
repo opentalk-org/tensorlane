@@ -156,6 +156,10 @@ pub struct LeaseState {
     /// them, so a node opens those versions with no request.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub manifests: Vec<(TableId, u64, Base64)>,
+    /// Per input table, the field each computed column's op declares (`Op.returns`), by column:
+    /// its type before any cell of it is stored.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared: Vec<(TableId, String, String)>,
 }
 
 /// Bytes that cross a link as base64 text in a message's JSON head.

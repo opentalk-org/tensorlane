@@ -8,7 +8,7 @@ fn end(ops: &[(u64, u64)]) -> Event {
 
 #[tokio::test]
 async fn job_state_machine() {
-    let fail = || Event::Fail("worker lost".into());
+    let fail = || Event::Fail("worker lost".into(), None);
     let cases = [
         (Queued, Event::Start, Running),
         (Running, end(&[(3, 0), (2, 0)]), Succeeded),

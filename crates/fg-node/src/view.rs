@@ -122,13 +122,9 @@ impl View {
     /// The view's weighted rows for a delta of input `k`: edge rows of a live input, edits of a
     /// fixed one.
     pub(crate) async fn rows(&mut self, k: usize, rows: &RecordBatch) -> Result<Option<RecordBatch>> {
-        let conformed;
-        let rows = match k < self.live {
-            true => rows,
-            false => {
-                conformed = conform(rows, &self.inputs[k].1)?;
-                &conformed
-            }
+        let rows = &match k < self.live {
+            true => typed(rows, &self.inputs[k].1)?,
+            false => conform(rows, &self.inputs[k].1)?,
         };
         match &mut self.shape {
             Shape::Linear(j) => j.apply(&self.ctx, k, rows, true).await,
@@ -304,6 +300,26 @@ fn conform(delta: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     let fields: Vec<Arc<Field>> =
         schema.fields().iter().map(|f| Arc::new(f.as_ref().clone().with_nullable(true))).collect();
     weighted(&RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?, &weights(delta)?)
+}
+
+/// Live rows with each all-null column (a computed column with no cell yet) at its declared type.
+fn typed(rows: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
+    let null = |f: &Arc<Field>| f.data_type() == &arrow_schema::DataType::Null;
+    if !rows.schema().fields().iter().any(null) {
+        return Ok(rows.clone());
+    }
+    let (mut fields, mut columns) = (vec![], vec![]);
+    for (f, c) in rows.schema().fields().iter().zip(rows.columns()) {
+        let to = schema.field_with_name(f.name()).ok().filter(|_| null(f));
+        fields.push(to.map_or(f.clone(), |to| {
+            Arc::new(f.as_ref().clone().with_data_type(to.data_type().clone()).with_nullable(true))
+        }));
+        columns.push(match to {
+            Some(to) => cast(c, to.data_type())?,
+            None => c.clone(),
+        });
+    }
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
 
 #[cfg(test)]

@@ -72,14 +72,15 @@ impl Projects {
         }
         let root = root_of(&self.root, key)?;
         let mut config = Config::at(&root).await?;
-        config.catalog = fg_store::snapshot::recover(config.catalog, &config.store).await?;
+        let newest = fg_store::snapshot::newest(&config.store).await?;
+        config.catalog = fg_store::snapshot::recover(config.catalog, &config.store, newest).await?;
         self.list(key, &root, &config.catalog).await?;
         let (store, catalog) = (config.store.clone(), config.catalog.clone());
         let c = Coordinator::open(store.clone(), catalog.clone(), self.config.clone()).await?;
         c.set_projects(self.clone());
         open.insert(key.to_owned(), (c.clone(), config));
         drop(open);
-        crate::snapshots(vec![(catalog, store)]).await; // a catalog snapshots as it opens
+        tokio::spawn(crate::snapshots(vec![(catalog, store)])); // a catalog snapshots as it opens
         let _ = self.news.send(key.to_owned());
         c.hellos(self.listening.load(Relaxed), tokio::time::Instant::now() + self.config.lease_ttl).await;
         Ok(c)
@@ -233,25 +234,21 @@ impl fg_store::serve::Fleet for Projects {
     fn join(&self) -> futures::future::BoxFuture<'_, Result<String>> {
         Box::pin(async move {
             let tokens = self.catalog.rows::<fg_model::fleet::Token>(Default::default()).await?;
-            let token = match tokens.is_empty() {
-                true => None,
-                false => {
-                    let kind = fg_model::rpc::TokenKind::Node;
-                    let mint =
-                        fg_model::rpc::Rpc::TokenCreate { kind, org: None, hosts: vec![], policy: None };
-                    match self
-                        .cluster
-                        .control(mint, vec![])
-                        .await
-                        .map_err(|e| Error::Failed(e.to_string()))?
-                    {
-                        fg_coordinator::ControlAnswer { reply: Reply::Token { secret, .. }, .. } => {
-                            Some(secret)
-                        }
-                        other => return Err(Error::Failed(format!("a node token, not {:?}", other.reply))),
-                    }
+            let mint = async || {
+                let kind = fg_model::rpc::TokenKind::Node;
+                let mint = fg_model::rpc::Rpc::TokenCreate { kind, org: None, hosts: vec![], policy: None };
+                match self
+                    .cluster
+                    .control(mint, vec![])
+                    .await
+                    .map_err(|e| Error::Failed(e.to_string()))?
+                    .reply
+                {
+                    Reply::Token { secret, .. } => Ok(secret),
+                    other => Err(Error::Failed(format!("a node token, not {other:?}"))),
                 }
             };
+            let token = if tokens.is_empty() { None } else { Some(mint().await?) };
             Ok(crate::tls::Join { token, addr: self.joins.clone(), pin: self.ca.pin()? }.to_uri())
         })
     }
@@ -266,10 +263,8 @@ impl fg_store::serve::Fleet for Projects {
                 token.filter(|t| !issued.values().any(|o| o.as_ref() == Some(t)))
             };
             let Some(id) = token else { return Ok(()) };
-            match self.cluster.control(fg_model::rpc::Rpc::TokenRevoke { id }, vec![]).await {
-                Ok(_) => Ok(()),
-                Err(e) => Err(Error::Failed(e.to_string())),
-            }
+            let revoke = self.cluster.control(fg_model::rpc::Rpc::TokenRevoke { id }, vec![]).await;
+            revoke.map(drop).map_err(|e| Error::Failed(e.to_string()))
         })
     }
 

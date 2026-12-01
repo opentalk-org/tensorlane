@@ -128,18 +128,14 @@ impl Publisher {
         }
     }
 
-    /// Sends `Landed` for the packs of sent parts whose PUT finished; with `all`, waits for them.
+    /// Reports a failed PUT of the packs of sent parts whose PUT finished; with `all`, waits for
+    /// them. Their `Landed` went as each finished (`land_each`).
     pub async fn land(&mut self, all: bool) -> Result<()> {
         let done = |l: &(u64, FileId, Put)| l.0 > 0 && (all || l.2.peek().is_some());
         let (done, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.landing).into_iter().partition(done);
         self.landing = rest;
-        let mut landed: BTreeMap<u64, Vec<FileId>> = BTreeMap::new();
-        for (seq, id, put) in done {
+        for (_, _, put) in done {
             put.await.map_err(|e| Error::Failed(format!("a checkpoint PUT failed: {e}")))?;
-            landed.entry(seq).or_default().push(id);
-        }
-        for (seq, files) in landed {
-            self.outbox.waiting(self.stream.send(fg_model::wire::Msg::Landed(Landed { seq, files }))).await?;
         }
         Ok(())
     }

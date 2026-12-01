@@ -134,14 +134,14 @@ async fn a_compaction_keeps_a_job_void_committed_after_it_read() {
     let (files, read) =
         (s.catalog.files(t, head).await.unwrap(), s.catalog.lance_version(t, head).await.unwrap());
     let fragments: Vec<FileId> = files.iter().filter(|f| f.id == f.fragment).map(|f| f.id).collect();
-    let ids = 1 << 40..(1 << 40) + 8;
+    let ids = 1 << 30..(1 << 30) + 8;
     let done =
         fg_store::compact::compact(&s.store, t, read.unwrap(), &files, ids.clone(), &[]).await.unwrap();
     let void =
         Change { table: t, files: vec![], deletes: vec![RowAddr::new(fragments[0], 0)], job: Some(JobId(7)) };
     commit_round(&s.store, &s.catalog, &s.blocks, &[void], Default::default()).await.unwrap();
     // The compaction's lease and its part, as its node sends them.
-    let (generation, job) = (GenId(1 << 40), JobId(8));
+    let (generation, job) = (GenId(1 << 30), JobId(8));
     let compact = fg_model::lease::Work::System(fg_model::lease::SystemOp::Compact { fragments });
     let mut lease = fg_model::lease::Lease::new(job, generation, t, compact, ids);
     lease.lance = vec![(t, read.unwrap())];
@@ -172,4 +172,33 @@ async fn a_compaction_keeps_a_job_void_committed_after_it_read() {
         })
         .collect();
     assert_eq!(ids, ["b", "c", "d"], "a stays void");
+}
+
+#[tokio::test]
+async fn work_per_round_stays_flat_as_files_grow() {
+    // A round's `_id` probe costs GETs for the runs committed since the last round, not for all.
+    let (c, s) = crate::leases::tests::coordinator().await;
+    let t = c.0.catalog.table_id("t").await.unwrap().unwrap();
+    // The coordinator's own store, cold for runs nodes wrote: here, a fresh one.
+    let store = fg_store::objstore::Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    let pending = |id: u8| Pending {
+        part: Part { generation: GenId(1), table: t, seq: 1, ..Part::default() },
+        ids: vec![(Key([id; 16]), (Pos::default(), Row { file: FileId(1), row: 0 }))],
+        probed: 0,
+    };
+    let mut gets = vec![];
+    for round in 0..6u8 {
+        for i in 0..2 {
+            let id: arrow_array::ArrayRef =
+                Arc::new(arrow_array::StringArray::from(vec![format!("{round}-{i}")]));
+            let x: arrow_array::ArrayRef = Arc::new(arrow_array::Int64Array::from(vec![i]));
+            let rows = arrow_array::RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap();
+            c.control(fg_model::rpc::Rpc::Append { table: "t".into() }, vec![rows]).await.unwrap();
+        }
+        s.faults.take_requests();
+        let taken = vec![((GenId(1), t), vec![pending(round)])];
+        crate::validate::hits(&store, &c.0.catalog, &taken).await.unwrap();
+        gets.push(fg_testkit::Counts::of(&s.faults.take_requests()).get);
+    }
+    assert!(gets[1..].iter().all(|g| *g <= 2), "GETs per round, 2 new fragments each: {gets:?}");
 }

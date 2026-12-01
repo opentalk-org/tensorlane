@@ -307,6 +307,7 @@ impl crate::Run {
     ) {
         let now = self.since.elapsed();
         for p in parts {
+            self.edges.add(p);
             for c in &p.cells {
                 let done = crate::fence::tally(&mut self.counts, c);
                 self.meters.entry(c.column.clone()).or_default().sample(now, done);

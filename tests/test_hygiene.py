@@ -69,6 +69,24 @@ def children(root: int) -> set[int]:
     return out
 
 
+# Process-wide singletons that dependencies create once and never free, so not leaks (contracts §8
+# #36): tokio's signal registry, one unix socketpair (child-process reaping registers SIGCHLD), and
+# Lance's CPU pool, threads named `lance-cpu`. Each is allowed once per process, exactly as named.
+SIGNAL_PAIR = ["socket:unix-pair", "socket:unix-pair"]
+LANCE_CPU = "lance-cpu"
+SEEN: set[str] = set()
+
+
+def unix_pairs() -> set[str]:
+    """Inodes of unnamed connected unix stream sockets: the ends of socketpairs."""
+    out = set()
+    for line in Path("/proc/net/unix").read_text().splitlines()[1:]:
+        f = line.split()
+        if len(f) == 7 and f[4] == "0001" and f[5] == "03":
+            out.add(f[6])
+    return out
+
+
 def descriptors() -> list[str]:
     out = []
     for fd in os.listdir("/proc/self/fd"):
@@ -77,7 +95,36 @@ def descriptors() -> list[str]:
         except OSError:
             continue
     out = [t for t in out if not t.startswith("/proc")]  # this check's own reads
-    return sorted(re.sub(r"\[\d+\]", "", t) if t.startswith(("socket:", "pipe:")) else t for t in out)
+    pairs = unix_pairs()
+    named = []
+    for t in out:
+        if t.startswith("socket:"):
+            t = "socket:unix-pair" if t[len("socket:[") : -1] in pairs else "socket:"
+        named.append(re.sub(r"\[\d+\]", "", t) if t.startswith("pipe:") else t)
+    return sorted(named)
+
+
+def threads() -> list[str]:
+    out = []
+    for task in os.listdir("/proc/self/task"):
+        try:
+            out.append(Path(f"/proc/self/task/{task}/comm").read_text().strip())
+        except OSError:
+            continue
+    return sorted(out)
+
+
+def first_use(found: dict) -> dict:
+    """`found` less the process singletons the first time each shows; a second showing is a leak."""
+    out = dict(found)
+    if "pair" not in SEEN and found.get("descriptors", []).count(SIGNAL_PAIR[0]) == 2:
+        SEEN.add("pair")
+        out["descriptors"] = [d for d in found["descriptors"] if d != SIGNAL_PAIR[0]]
+    lance = [t for t in found.get("threads", []) if t == LANCE_CPU]
+    if "lance" not in SEEN and lance and len(lance) <= (os.cpu_count() or 1):
+        SEEN.add("lance")
+        out["threads"] = [t for t in found["threads"] if t != LANCE_CPU]
+    return {k: v for k, v in out.items() if v}
 
 
 def state() -> dict:
@@ -112,7 +159,7 @@ if REPORT:
         while found and time.monotonic() < end:  # processes and files may take a moment to go
             time.sleep(0.05)
             found = leaks(before, state())
-        record({"kind": "leak", "test": item.nodeid, "leaks": found})
+        record({"kind": "leak", "test": item.nodeid, "leaks": first_use(found)})
 
 
 def record(row: dict) -> None:
@@ -225,72 +272,53 @@ def test_nothing_leaks_after_any_test(p, mode, tmp_path):
 
 
 USER_SCRIPT = """
-import gc, json, os, re, tempfile, time
+import gc, json, os, tempfile, time
 import fieldgraph as fg
+from test_hygiene import children, descriptors, first_use, leaks, threads
 
 def double(x: int) -> int:
     return 2 * x
 
 def state():
-    fds = []
-    for fd in os.listdir("/proc/self/fd"):
-        try:
-            fds.append(re.sub(r"\\[\\d+\\]", "", os.readlink(f"/proc/self/fd/{fd}")))
-        except OSError:
-            continue
-    kids = []
-    for d in filter(str.isdigit, os.listdir("/proc")):
-        try:
-            if open(f"/proc/{d}/stat").read().rsplit(")", 1)[1].split()[1] == str(os.getpid()):
-                kids.append(d)
-        except OSError:
-            continue
-    return {
-        "descriptors": sorted(f for f in fds if not f.startswith("/proc")),
-        "threads": sorted(os.listdir("/proc/self/task")),
-        "processes": kids,
-        "tmp": sorted(os.listdir(tempfile.gettempdir())),
-    }
+    tmp = sorted(os.listdir(tempfile.gettempdir()))
+    return {"descriptors": descriptors(), "threads": threads(), "processes": sorted(children(os.getpid())), "tmp": tmp}
 
-def left(before):
-    now = state()
-    out = {}
-    for k, had in before.items():
-        extra = list(now[k])
-        for x in had:
-            if x in extra:
-                extra.remove(x)
-        if extra:
-            out[k] = extra
-    return out
+def round(n):
+    before = state()
+    p = fg.project(f"u{n}", store=os.path.join(STORE, str(n)))
+    t = p.table("t", [{"id": i, "x": i} for i in range(3)])
+    t["y"] = fg.op(double)(t.x)
+    assert p.run(t.y).wait(60).status == "succeeded"
+    del p, t
+    end, found = time.monotonic() + 10, leaks(before, state())
+    while found and time.monotonic() < end:
+        time.sleep(0.05)
+        found = leaks(before, state())
+    return found
 
 gc.disable()
-before = state()
-p = fg.project("u", store=STORE)
-t = p.table("t", [{"id": i, "x": i} for i in range(3)])
-t["y"] = fg.op(double)(t.x)
-assert p.run(t.y).wait(60).status == "succeeded"
-del p, t
-end, found = time.monotonic() + 10, left(before)
-while found and time.monotonic() < end:
-    time.sleep(0.05)
-    found = left(before)
-print(json.dumps(found))
+first = round(1)
+print(json.dumps({"first": first, "first less singletons": first_use(first), "second": round(2)}))
 """
 
 
 def test_a_user_script_leaves_nothing_once_it_drops_its_project(tmp_path):
     """What a script sees without the `p` fixture's teardown: `del p` with the cycle collector off
-    stops the store's host, its workers and the native runtime's threads and descriptors."""
+    stops the store's host, its workers and the native runtime's threads and descriptors. Nothing
+    grows on a second round; the first leaves only the process singletons (`first_use`)."""
     tmp = Path(tempfile.mkdtemp(prefix="fgu"))  # short: socket paths under it stay below SUN_LEN
     try:
         env = {"TMPDIR": str(tmp), "HOME": str(tmp_path), "FG_COMMIT_INTERVAL_MS": "200"}
-        out = run_script(
-            USER_SCRIPT.replace("STORE", repr(str(tmp_path / "store"))), tmp_path, env, timeout=90
-        )
+        env["PYTHONPATH"] = os.pathsep.join([str(TESTS), os.environ.get("PYTHONPATH", "")])
+        script = USER_SCRIPT.replace("STORE", repr(str(tmp_path / "store")))
+        got = json.loads(run_script(script, tmp_path, env, timeout=110).strip().splitlines()[-1])
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    assert json.loads(out.strip().splitlines()[-1]) == {}
+    assert got["second"] == {}, "nothing grows on a second open, run and drop"
+    assert got["first less singletons"] == {}, got["first"]
+    # The first round leaves at most the named process singletons, each counted.
+    assert got["first"].get("descriptors", SIGNAL_PAIR) == SIGNAL_PAIR, got["first"]
+    assert set(got["first"].get("threads", [])) <= {LANCE_CPU}, got["first"]
 
 
 def test_error_text_is_actionable_everywhere(p, mode, tmp_path):

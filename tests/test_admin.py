@@ -290,7 +290,12 @@ def test_a_removed_node_cannot_join_again(cluster, monkeypatch):
     assert fg_("cluster", "rm", "node-joined").returncode == 0
     assert joined.wait(60) == 0, "a removed node drains and leaves"
     again = subprocess.run(
-        [FG, "node", "join", uri], env=cluster.env("node-joined"), capture_output=True, text=True, timeout=30
+        [FG, "node", "join", uri],
+        env=cluster.env("node-joined"),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
     )
     assert again.returncode != 0 and "revoked" in again.stderr, again.stderr
     wait_until(lambda: "node-joined" not in alive(), 30)

@@ -96,3 +96,28 @@ async fn a_run_bundle_uploads_while_its_leases_start_and_commits_wait_for_it() {
     store.faults.clear("");
     assert!(tokio::time::timeout(wait, c.0.blocks.landed()).await.is_ok_and(|r| r.is_ok()));
 }
+
+#[tokio::test]
+async fn a_round_notice_carries_the_manifests_of_followed_tables_only() {
+    let (c, _store) = crate::leases::tests::coordinator().await;
+    let t = c.0.catalog.table_id("t").await.unwrap().unwrap();
+    let head = c.0.catalog.head(t).await.unwrap().unwrap();
+    for follow in [false, true] {
+        let mut lease =
+            fg_model::lease::Lease::new(JobId(1), GenId(1), t, fg_model::wire::Work::Graph(vec![]), 0..1);
+        (lease.heads, lease.options.follow) = (vec![("t".into(), t, Some(head))], follow);
+        c.0.fleet
+            .lock()
+            .unwrap()
+            .leases
+            .insert(GenId(1), crate::leases::Held { node: 1, stream: None, lease });
+        let mut notices = c.0.notices.subscribe();
+        c.0.notify_round([(t, head)].into(), vec![]).await;
+        let carried: Vec<TableId> = notices.recv().await.unwrap().manifests.iter().map(|m| m.0).collect();
+        assert_eq!(
+            carried,
+            if follow { vec![t] } else { vec![] },
+            "follow={follow}: a follower opens it with no GET"
+        );
+    }
+}

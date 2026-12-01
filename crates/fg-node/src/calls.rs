@@ -1,5 +1,5 @@
 //! The chain and actor drivers of a lease: a `Range` per source or stream call, `Buckets` per
-//! `by=` call, a `Rank` per `count=N` rank, and the actor an actor lease hosts.
+//! `by=` call, a `Rank` per `count=N` rank (`ranks`), and the actor an actor lease hosts.
 
 use crate::actor::{Actor, Asks};
 use crate::bucket::{self, Buckets};
@@ -9,17 +9,16 @@ use crate::drivers::slots;
 use crate::engine::{Driver, Event, InputSpec, Lease, Node, Sink};
 use crate::publish::Packed;
 use crate::range::Range;
-use arrow_array::{RecordBatch, RecordBatchOptions, UInt32Array};
+use crate::ranks::{Rank, Ranks};
+use arrow_array::{RecordBatch, RecordBatchOptions};
 use arrow_schema::Schema;
 use fg_logic::ir::{LeaseIr, Name, Node as IrNode, Param};
 use fg_logic::keys;
 use fg_model::ids::{Key, TableId};
 use fg_model::record::ChainKind;
 use fg_model::rpc::WorkerDef;
-use fg_model::wire::Msg;
 use fg_model::{Error, Result};
 use futures::future::BoxFuture;
-use lance::deps::datafusion::arrow::compute::take_record_batch;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -44,48 +43,16 @@ pub(crate) async fn actor(
         let row = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &one)?;
         let init = crate::stamp::args(&params, &row, &[0])?;
         let call_key = keys::cell_key(&op.op_key, &constants.0, &[]);
-        let host = Arc::new(calls_on(node, lease, op, (packed, vec![]), 1).await?);
+        let mut hosts: Vec<Arc<dyn bucket::Host>> = vec![];
+        for _ in 0..count(lease, &op.name) {
+            hosts.push(Arc::new(calls_on(node, lease, op, (packed, vec![]), 1).await?));
+        }
+        let host = if hosts.len() == 1 { hosts.remove(0) } else { Arc::new(Ranks(hosts)) };
         let actor = Actor::new(op.clone(), init, true, host, start(lease, call_key));
         let ticket = lease.region.session.clone().unwrap_or_default();
         return Ok(Some((actor, node.host.actors.open(named, lease.generation, &ticket))));
     }
     Ok(None)
-}
-
-/// Rank `r` of a `count=N` group, the lease's region: input row j in table order goes to rank
-/// `j mod N`, so this rank's chain reads rows `j ≡ r`. The ranks' group links are not closed here:
-/// each rank runs in a lease of its own.
-struct Rank {
-    range: Range,
-    r: u32,
-    n: u32,
-    /// Input rows seen: the next row's j.
-    next: u64,
-}
-
-impl Driver for Rank {
-    fn inputs(&self) -> Vec<InputSpec> {
-        Driver::inputs(&self.range)
-    }
-    fn event<'a>(&'a mut self, mut ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
-        if let Msg::Rows { batch, .. } = &mut ev.msg {
-            let (j, n, r) = (self.next, self.n as u64, self.r as u64);
-            let mine: Vec<u32> =
-                (0..batch.num_rows() as u64).filter(|i| (j + i) % n == r).map(|i| i as u32).collect();
-            self.next += batch.num_rows() as u64;
-            match take_record_batch(batch, &UInt32Array::from(mine)) {
-                Ok(b) => *batch = b,
-                Err(e) => return Box::pin(std::future::ready(Err(e.into()))),
-            }
-        }
-        Driver::event(&mut self.range, ev, sink)
-    }
-    fn round<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
-        Driver::round(&mut self.range, sink)
-    }
-    fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
-        Driver::finish(&mut self.range, sink)
-    }
 }
 
 /// The drivers of a lease: the 1→N driver, the chain drivers, a view's or writer's, and the Cell
@@ -227,6 +194,13 @@ async fn calls_on(
     Ok(crate::upload::Calls { slots, store, lease, packed, inputs })
 }
 
+/// The processes of op `name`: its worker's `count` (a multi-rank actor's ranks, a `by=` call's
+/// bucket processes).
+fn count(lease: &Lease, name: &str) -> u32 {
+    let lists = |w: &&WorkerDef| w.ops.iter().any(|l| l.op == name);
+    lease.env.workers.iter().filter(lists).map(|w| w.count).max().unwrap_or(1).max(1)
+}
+
 /// Where call `call_key` starts: its stored start in the lease, else fresh at link 0 of the lease's block.
 pub(crate) fn start(lease: &Lease, call_key: Key) -> Start {
     let stored = lease.state.chains.iter().find(|s| s.call_key == call_key).cloned().map(Into::into);
@@ -280,9 +254,8 @@ pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<ChainCall>> {
             &[0],
         )?;
         let mut call_key = keys::cell_key(&op.op_key, &constants.0, &keys);
-        let lists = |w: &&WorkerDef| w.ops.iter().any(|l| l.op == op.name);
-        let n = lease.env.workers.iter().filter(lists).map(|w| w.count).max().unwrap_or(1);
-        let mut split = by.cloned().map_or(Split::One, |by| Split::By(by, n.max(1)));
+        let n = count(lease, &op.name);
+        let mut split = by.cloned().map_or(Split::One, |by| Split::By(by, n));
         if n > 1 && split == Split::One && !streams.is_empty() && value.is_none() {
             let (r, of) =
                 lease.region.rank.ok_or_else(|| Error::Invalid("a count=N lease has no rank".into()))?;

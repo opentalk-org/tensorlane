@@ -2,8 +2,7 @@
 //! fences, notices and the one control handler that local mode (`fg-embed`) and the server call.
 //!
 //! - `serve_client` answers `rpc/<n>` streams through `control` and serves `notice`;
-//! - `serve_node` takes a node's `node`, `publish/*` and `notice` streams, and opens a
-//!   `lease/<gen>` stream on the node's link for each lease it places there (`leases`);
+//! - `serve_node` takes a node's `node`, `publish/*` and `notice` streams and opens its `lease/<gen>`s;
 //! - rows never pass through the coordinator except for edits and SQL (O-D5).
 //!
 //! State is per job, generation, node and stream, never per row. One background task runs rounds.
@@ -17,6 +16,7 @@ pub use admin::{seal_key_file, sealing_key};
 pub mod blocks;
 mod chains;
 mod control;
+mod edges;
 pub mod edits;
 mod facts;
 mod fence;
@@ -84,8 +84,8 @@ pub(crate) struct Run {
     ops: BTreeMap<String, String>,
     since: Instant,
     meters: BTreeMap<String, metrics::Meter>,
-    /// Rank group restarts after a rank failed (`groups::rank_failed`).
-    restarts: u32,
+    restarts: u32, // rank group restarts after a rank failed (`groups::rank_failed`)
+    edges: edges::Edges,
     /// Its run and the editable tables it reads with the heads it read (`groups::caught_up`).
     again: Option<Again>,
 }
@@ -328,9 +328,7 @@ impl Shared {
             (intake.job(generation), intake.fenced(generation)) // a fenced gen's work is relet or gone
         };
         match (outcome, job) {
-            (Outcome::Failed(f), Some(job)) if !fenced => {
-                self.fail(job, format!("gen {}: {}", generation.0, f.message)).await
-            }
+            (Outcome::Failed(f), Some(job)) if !fenced => self.fail_gen(job, generation, &f.message).await,
             _ => self.kick(Trigger::JobEnd),
         }
     }

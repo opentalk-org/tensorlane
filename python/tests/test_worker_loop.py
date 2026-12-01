@@ -183,7 +183,7 @@ def test_sync_calls_each_get_a_thread_so_none_waits_for_a_blocked_one(module):
 
 
 def test_a_row_running_long_sends_the_rows_before_it_first(module):
-    # The node commits the rows a call finished while one of its rows still runs.
+    # Every 25 ms the rows finished so far go ahead: the node commits them while a row runs.
     m = module("import time\ndef nap(x):\n    if x == 2:\n        time.sleep(0.3)\n    return x\n")
     seeds = {"__fg_seed": [1, 2, 3]}
     assert serve(m, ("nap", {"x": [1, 2, 3], **seeds}))[0] == [("Batch", [1]), ("Batch", [2, 3]), END]

@@ -5,9 +5,10 @@
 //! Limits: 64 unanswered calls and 64 MiB of retained arguments (one oversized call proceeds
 //! alone). An idle stop is allowed only right after a checkpoint reply, or with no calls since
 //! the last checkpoint; an explicit stop with calls after it names them. When the process dies,
-//! every call in flight fails at once; the actor restarts by itself from the last checkpoint
+//! every call in flight fails at once; the actor restarts from the last checkpoint
 //! (`Class(**init, resume=…)`, or fresh without `resume=`) under a new generation, `seq`
-//! continues, and no later call carries the crash.
+//! continues, and no later call carries the crash. A multi-rank actor (`ranks::Ranks`) restarts
+//! as soon as a rank dies, even when idle.
 
 use crate::chain::{Chain, Start};
 use crate::range::{Host, Out, Reply, Sink};
@@ -136,8 +137,7 @@ impl Session {
 pub(crate) struct Actor {
     pub session: Session,
     op: OpSpec,
-    /// The init arguments, one row: N-host's slot sends them as `Init` (with `__fg_resume` from
-    /// `chain.state`) before the first call of each generation (request R9).
+    /// The init arguments, one row, sent as `Init` (with `__fg_resume`) at each generation's start.
     pub init: RecordBatch,
     host: Arc<dyn Host>,
     chain: Chain,
@@ -149,8 +149,7 @@ pub(crate) struct Actor {
 impl Actor {
     /// `start.call_key` is the init key; the session resumes from its last stored link.
     pub fn new(op: OpSpec, init: RecordBatch, resume: bool, host: Arc<dyn Host>, start: Start) -> Actor {
-        let chain = Chain::open(op.op_key, ChainKind::Actor, 0, start);
-        let mut session = Session::new(resume);
+        let (chain, mut session) = (Chain::open(op.op_key, ChainKind::Actor, 0, start), Session::new(resume));
         session.state = chain.state.clone();
         Actor { session, op, init, host, chain, stream: None, logs: vec![] }
     }
@@ -174,11 +173,7 @@ impl Actor {
             match tried {
                 Ok((Err(_), _)) if attempt < self.op.exec.retries => attempt += 1,
                 Ok(reply) => break reply,
-                Err(_) => {
-                    self.stream = None;
-                    self.chain.state = self.session.crashed().resume;
-                    return Ok(false);
-                }
+                Err(_) => return Ok((self.crashed(), false).1),
             }
         };
         let reply = match reply {
@@ -188,10 +183,8 @@ impl Actor {
         let error = reply.as_ref().err().map(|e| e.to_string());
         let (key, at, ok) = (self.chain.call_key, (started, crate::records::micros()), error.is_none());
         let call = crate::records::CallRecord { key, attempt, rows: (1, 1), at, ok, stats: None };
-        let args_of = crate::records::CallArgs::of(&[]);
-        if let Some(calls) = crate::records::calls(&self.op, &args_of, &[call])? {
-            sink.put(Out::Calls(calls));
-        }
+        let calls = crate::records::calls(&self.op, &crate::records::CallArgs::of(&[]), &[call])?;
+        calls.into_iter().for_each(|c| sink.put(Out::Calls(c)));
         self.log(seq, &method, &args, reply.as_ref().ok(), error)?;
         self.session.answered(reply);
         if let Some(state) = &state {
@@ -296,11 +289,17 @@ impl Actor {
         let mut queue = VecDeque::new();
         loop {
             if queue.is_empty() {
+                let broken = crate::ranks::broken(self.stream.clone());
                 tokio::select! {
                     ask = asks.recv() => match ask {
                         Some(ask) => queue.push_back(self.take(ask)),
                         None => break,
                     },
+                    () = broken => {
+                        self.crashed(); // a rank died while idle: every rank starts again now
+                        self.stream = Some(self.open().await?.into());
+                        continue;
+                    }
                     () = sink.due() => {
                         self.write_logs(sink).await?;
                         sink.flush().await?; // log rows commit within an interval
@@ -341,6 +340,11 @@ impl Actor {
     fn take(&mut self, (call, tx): (ActorCall, oneshot::Sender<Msg>)) -> Taken {
         let reply = self.session.send(&call.method, call.body.get_array_memory_size());
         (call.body, reply, tx)
+    }
+
+    /// The process died: calls in flight fail, and the next generation starts from the last checkpoint.
+    fn crashed(&mut self) {
+        (self.stream, self.chain.state) = (None, self.session.crashed().resume);
     }
 
     /// The job was cancelled: calls in flight fail, the process goes, the log stays.
@@ -385,11 +389,9 @@ fn answer(reply: Result<RecordBatch>) -> Msg {
         Ok(body) => Msg::Return(Return { row: 0, read: vec![], body }),
         Err(e) => {
             let text = e.to_string();
-            let mut parts: Vec<String> = text.splitn(3, '\n').map(str::to_owned).collect();
-            if parts.len() < 3 {
-                parts = vec!["FieldgraphError".into(), text, String::new()];
-            }
-            let [type_name, message, traceback] = <[String; 3]>::try_from(parts).expect("three parts");
+            let parts: Vec<String> = text.splitn(3, '\n').map(str::to_owned).collect();
+            let [type_name, message, traceback] = <[String; 3]>::try_from(parts)
+                .unwrap_or_else(|_| ["FieldgraphError".into(), text.clone(), String::new()]);
             Msg::Error { type_name, message, traceback }
         }
     }

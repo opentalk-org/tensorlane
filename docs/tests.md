@@ -335,15 +335,16 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_rewound_stream_takes_its_parts_again` — after a `Transient` commit (a GC-retired pack) the stream drops its queued parts from the first refused seq and accepts them again in order.
 - `a_gen_with_a_part_in_a_round_is_not_drained_until_the_round_settles` (R1-1) — a stop or relet ends a gen while a round holds its part; it closes only once that round settles.
 
-`crates/fg-coordinator/src/tests/round.rs` — **175 lines**
+`crates/fg-coordinator/src/tests/round.rs` — **204 lines**
 - `round_triggers` — table: interval, job end, a part asking `now`, a full outbox.
 - `parallel_round_only_when_disjoint` — a second round runs only on disjoint tables with no deps in flight.
+- `a_compaction_keeps_a_job_void_committed_after_it_read` — a job's void of a row a compaction read, committed before the compaction's round, stays void after the rewrite commits.
 - `a_part_with_an_uploading_pack_commits_only_after_its_landed` (O-R9) — a part naming a pending pack, and a part reading that pack, are taken only after `Landed` names it.
 - `stream_state_is_low_water_plus_window` (§4 #41) — per `(gen, table)` state stays a low-water id plus ids above it, bounded by the outbox window.
 - `a_round_validates_only_while_it_holds_its_tables` (R1-4) — a round waits for an edit's table lock before its `_id` and type checks, and holds it through the commit.
 - `id_join_fails_same_job_duplicates_and_upserts_across_jobs` — the round's `_id` join: another job's committed id deletes its old row, the same job's fails the job with both positions, another job's id in the same round defers the later part.
 
-`crates/fg-coordinator/src/tests/blocks.rs` — **98 lines**
+`crates/fg-coordinator/src/tests/blocks.rs` — **123 lines**
 - `blocks_persist_before_grant_and_rise_across_runs` (§4 #27) — after a simulated crash no block is reused, and later runs sort after earlier ones.
 - `file_ids_never_collide_across_gens` (§4 #34) — per-gen id blocks start at 16, double to 1,024 and refill on acks without overlap.
 - `unrecorded_edits_reach_the_edit_log_within_their_bound_and_an_ack_waits_for_it` — a deferred edit makes no store request, then reaches `_catalog/edits/` once 1 s passed (not before); an admin edit is in the store when its call returns.
@@ -573,6 +574,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 `crates/fg-node/src/tests/feed.rs` — **247 lines**
 - `feed_reads_committed_then_live_overlaying_cells_at_or_below_cursor` — a row read committed takes the cells its live writer sends for it (core-model §5); no position is read twice across the switch.
 - `a_read_row_waits_until_its_writers_pass_it` — no committed row goes on before every writer of the edge passed its position or ended; a NULL a writer sends leaves the read value.
+- `a_read_row_waits_for_a_writer_granted_after_the_reader` — a live edge with no writer listed yet holds its committed rows until a writer announced by `Push` passes them.
 - `relet_feed_follows_notices_to_the_old_high_water` — the switch to the live tail waits for each producer's committed high-water.
 - `chain_calls_key_by_their_streams_and_constants` — a source or stream call's spec, kind and call key from the lease IR; with `count=N` (`WorkerDef.count`), the lease's region rank r runs as chain `bucket_key(group_key(call, N), r)`.
 
@@ -704,6 +706,9 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `fixed_side_join_spills_to_a_node_run` (§4 #22) — a fixed side larger than memory is spilled to a node-local key-map run and probed.
 - `live_join_waits_for_both_sides` — a join of two live inputs emits only matched rows, in order.
 
+`crates/fg-embed/tests/views.rs` — **71 lines**
+- `a_view_reads_the_cells_its_job_computes` — a fresh column and a view reading it in one job: every view row has its cell, typed, in order (the view is granted before the writer).
+
 `crates/fg-embed/tests/oom.rs` — **122 lines**
 - `oom_sources_classify_alike` — table over real worker processes: `MemoryError`, CUDA OOM text and a foreign SIGKILL all split the batch (siblings keep their values) and fail a lone row once: as `MemoryError` when user code raised it, as `OutOfMemory` (errors.md) when a kill ended the worker (risk 11). The RSS monitor over `memory=` is `budget.rs`'s unit test.
 - `rows_ahead_of_a_running_row_commit` — after the input ends, rows computed ahead of a row still running commit within the commit interval.
@@ -789,10 +794,10 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `link_part_depends_on_everything_read` (§4 #8) — a link part names every live file its read ranges passed.
 - `retry_policy_by_split` — per-row failed rows retry up to `retries`; a stream restarts after its last committed link.
 
-`crates/fg-node/src/tests/view.rs` — **320 lines**
+`crates/fg-node/src/tests/view.rs` — **328 lines**
 - `parent_index_evicts_on_advanced` (§4 #31) — the children buffer drops entries once `Advanced` passes P, so it stays bounded.
 - `arm_void_resolves_to_addresses` — the void "prefix P, last element k" maps to row addresses.
-- `zset_weights_through_linear_ops_and_aggregates` — table: filter, project, `UNION ALL` and fixed-side joins pass weights; COUNT, SUM, AVG and VAR apply ±1; an update is −old/+new; a group at weight 0 becomes a delete; each touched group is one upsert per chunk.
+- `zset_weights_through_linear_ops_and_aggregates` — table: filter, project, `UNION ALL` and fixed-side joins pass weights; COUNT, SUM, AVG and VAR apply ±1; an update is −old/+new; a group at weight 0 becomes a delete; each touched group is one upsert per chunk; an all-null column (a computed column with no cell yet) reads as its declared type.
 - `min_max_recompute_only_when_the_extreme_goes` — a −1 of a non-extreme row keeps the running value; a −1 of the extreme recomputes that group alone from stored rows plus the live tail.
 
 ## MVP 4 — Continuous
@@ -906,7 +911,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `gc_drops_removed_columns_and_their_cells` — switching back to the old recipe afterwards recomputes and never reads another recipe's value.
 - `fg_gc_and_project_rm_on_a_cluster` — `fg gc` applies retention on the coordinator; `fg project rm` removes a project and refuses one with running jobs.
 
-`tests/test_admin.py` — **328 lines**
+`tests/test_admin.py` — **335 lines**
 - `progress_shows_known_totals_before_prefetch` — 8,192 done of 23,112 known rows; unknown live totals stay NULL; rolling rates and ETA are filled.
 - `status_top_nodes_leases_errors_are_sql_views` — each command prints its view and `--json` equals the SQL it runs; `fg errors --group-by exception|dataset --limit N` groups failures.
 - `preflight_fails_before_launch` — a missing secret fails in < 1 s with no worker started; a removed working directory fails at preflight, not at env install.
@@ -919,7 +924,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `joined_and_ssh_nodes_serve_jobs` — `fg cluster token` mints a join URI; `fg node join` with its CA pin adds a node and a wrong pin is refused; `fg cluster add ssh://localhost` installs and tunnels a node that serves a job.
 - `a_removed_node_cannot_join_again` — in a cluster with tokens, `fg cluster token` mints a node token into the URI; after `fg cluster rm` the node drains and leaves, and joining again with the same URI is refused as revoked.
 - `fuse_mount_serves_filename_reads` (`@requires_fuse`) — ffmpeg seeks and `mmap` go through the range path.
-- `fg_update_moves_the_cluster_version` — `fg update latest` answers the cluster's one version; every alive node runs it (installing another version is not built: contracts.md §8).
+- `fg_update_moves_the_cluster_version` — the owner-authorized update restarts the coordinator; nodes update after their work drains.
 
 `tests/test_control.py` — **227 lines** (cli.md "Required control surface"; `@cluster_only` except `fg cache gc`, cancel and progress)
 - `fg_cancel_matches_job_cancel` — `fg cancel JOB` leaves the job `cancelled`, committed rows stay, and no worker runs it.
@@ -974,9 +979,9 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 `crates/fg-store/src/tests/compact.rs` — **129 lines**
 - `compaction_folds_live_rows_and_newest_cells` — live rows and the newest cell of each; the written fragments carry index runs for the table's `index=` (the index build for rows written before it).
 - `compaction_plan_folds_runs_and_sizes_fragments` — fold once a fragment has more than 8 runs; 2M-row targets, rising to 4M past 200 kB manifests, under the 256 MiB estimate.
-- `a_compaction_keeps_deletes_made_after_it_read` — a delete committed between a compaction's read and its commit maps onto the rewritten fragment (`rebased`) and is deleted in the compaction's round: the voided row does not come back.
+- `a_compaction_keeps_deletes_made_after_it_read` — a delete committed between a compaction's read and its commit maps onto the rewritten fragment (`rebased`) and is deleted in the compaction's round: the voided row does not come back; a stored link's rows follow the rewrite (`moved`), runs split where a row was deleted before it read.
 
-`crates/fg-store/src/tests/snapshot.rs` — **66 lines**
+`crates/fg-store/src/tests/snapshot.rs` — **75 lines**
 - `head_advances_by_conditional_write_only` — a lost race on `head.json` keeps the winner's snapshot.
 - `an_empty_catalog_recovers_from_the_head_and_a_used_one_stays` — `recover` restores the head into an empty catalog only.
 - `a_fresh_host_replays_the_edit_log_past_its_snapshot_in_order` — a token, its revoke and the rename of a table that never had data, logged after the snapshot, come back in order; an object the snapshot covers is not replayed.
@@ -1073,7 +1078,7 @@ Helper growth, counted here:
 
 Per [benchmarks.md](benchmarks.md) and [requests.md](requests.md). Each check measures its floor in the same run (raw TCP through the proxy, raw PUT, memcpy). Its plain-script baseline comes from `baselines.py`. A check asserts the ratio, ≥ 75–80%, and stores the result with its assumptions. Every check runs at 0 ms and at 150 ms per hop. Opt-in only: `-m speed`.
 
-`benches/speed/test_link.py` — **108 lines** (MVP 2)
+`benches/speed/test_link.py` — **110 lines** (MVP 2)
 - `link_reaches_line_rate_at_150ms` — TCP+TLS Link at 0% and 1% netem loss reaches ≥ 80% of raw TCP and of the old `Pipe` figure (risk 2).
 - `shared_memory_link_reaches_memcpy_floor` — unix+memfd moves Arrow batches at ≥ 80% of memcpy.
 
@@ -1265,9 +1270,9 @@ Each test checks a whole class of behaviour against an oracle instead of one cas
 - `killing_any_process_at_any_point_recovers` — kill the client, a worker, a node or the server at random points of random programs; reopening and rerunning ends equal to fresh, and committed rows survive.
 - `concurrent_clients_are_serializable` — several processes run random edits and runs on one store or cluster; the final state equals some serial order of their committed operations, and every read sees a committed version.
 
-`tests/test_hygiene.py` — **367 lines**
-- `nothing_leaks_after_any_test` — an autouse teardown check: no extra processes, file descriptors, temp dirs, sockets or memfds remain, and nothing is written outside the test's temp HOME.
-- `a_user_script_leaves_nothing_once_it_drops_its_project` — without the `p` fixture: a fresh interpreter opens a project, runs a job and drops it with the cycle collector off; no descriptors, threads, child processes or temp entries remain (the native runtime stops with its last holder).
+`tests/test_hygiene.py` — **395 lines**
+- `nothing_leaks_after_any_test` — an autouse teardown check: no extra processes, file descriptors, temp dirs, sockets or memfds remain, and nothing is written outside the test's temp HOME; only the process singletons of contracts §8 #36 (tokio's signal socketpair, counted as exactly two unnamed connected unix sockets) may appear, once per process.
+- `a_user_script_leaves_nothing_once_it_drops_its_project` — without the `p` fixture: a fresh interpreter twice opens a project, runs a job and drops it with the cycle collector off; the second round leaves no descriptors, threads, child processes or temp entries, and the first only the singletons of contracts §8 #36 (`lance-cpu` threads, at most one per CPU; the two-socket signal socketpair).
 - `long_follow_run_stays_flat` — a follow job under continuous appends and edits for 5 minutes keeps RSS, open files and lag flat.
 - `error_text_is_actionable_everywhere` — every exception raised across the other suites names its table, column, op or option, has no internals, and its type matches errors.md.
 

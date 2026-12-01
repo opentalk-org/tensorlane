@@ -78,7 +78,10 @@ impl Shared {
             };
             let (skip, new) = (of(&failed), of(&fresh));
             let done = match first.take() {
-                Some((p, turn)) => c.computed(batch, &skip, p, Some(turn)).await?,
+                Some((p, turn)) => {
+                    let early = |c: Computed| self.cells(0, &c); // the first stage's cells
+                    c.computed(batch, &skip, p, (Some(turn), Some(&early))).await?
+                }
                 None => c.compute(batch, (&skip, &new)).await?,
             };
             fresh.insert(&c.stage.column, done.computed.iter().map(|r| *r as usize).chain(new).collect());
@@ -90,15 +93,24 @@ impl Shared {
         Ok(stages)
     }
 
-    /// Keeps the cells and failures of one batch; returns its computed rows.
-    fn release(&self, stages: Vec<Computed>) -> Result<RecordBatch> {
+    /// Keeps the cells of stage `i` that `c` holds.
+    fn cells(&self, i: usize, c: &Computed) -> Result<()> {
         let mut out = self.out.lock().unwrap();
         let out = &mut *out;
+        if let Some(w) = &mut out.writers[i] {
+            out.flushed.extend(w.push(c)?.into_iter().map(|f| (f, self.columns[i].stage.recipe())));
+        }
+        Ok(())
+    }
+
+    /// Keeps the cells and failures of one batch; returns its computed rows.
+    fn release(&self, stages: Vec<Computed>) -> Result<RecordBatch> {
         let mut computed: Vec<u32> = vec![];
-        for ((c, w), col) in stages.iter().zip(&mut out.writers).zip(&self.columns) {
-            if let Some(w) = w {
-                out.flushed.extend(w.push(c)?.into_iter().map(|f| (f, col.stage.recipe())));
-            }
+        for (i, c) in stages.iter().enumerate() {
+            self.cells(i, c)?;
+        }
+        let mut out = self.out.lock().unwrap();
+        for c in &stages {
             out.errors.extend(c.errors.clone());
             out.calls.extend(c.calls.clone());
             computed.extend(&c.computed);

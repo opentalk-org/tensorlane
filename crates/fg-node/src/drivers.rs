@@ -19,10 +19,9 @@ use futures::future::BoxFuture;
 use std::path::Path;
 use std::sync::Arc;
 
-/// The View driver of a lease's stored view, if it runs one. The tables its SQL reads that the
-/// lease follows (all of them in a batch or `follow=True` lease) are live inputs, fed like any
-/// input; the others are fixed sides at the lease version. It spills under `dir`, the lease's own
-/// directory.
+/// The View driver of a lease's stored view, if it runs one. The tables its SQL reads that the lease
+/// follows (all in a batch or `follow=True` lease) are live inputs; the others are fixed sides at
+/// the lease version. It spills under `dir`, the lease's own directory.
 pub(crate) async fn view(
     node: &Node,
     lease: &Lease,
@@ -40,15 +39,17 @@ pub(crate) async fn view(
         let name = r.table();
         let head = lease.heads.iter().find(|h| h.0 == name);
         let &(_, t, head) = head.ok_or_else(|| Error::Invalid(format!("the lease has no head of {name}")))?;
-        let lance = lease.lance.iter().find(|l| l.0 == t).map(|l| l.1).or(head);
-        let state = &lease.state;
+        let at = (t, lease.lance.iter().find(|l| l.0 == t).map(|l| l.1).or(head));
+        let (state, store) = (&lease.state, &node.store);
         let files = state.files.iter().filter(|f| f.table_id == t).cloned().collect();
         let recipes = state.recipes.iter().filter(|r| r.table_id == t).cloned().collect();
+        let declared =
+            state.declared.iter().filter(|d| d.0 == t).map(|d| (d.1.clone(), d.2.clone())).collect();
         match lease.inputs.is_empty() || lease.options.follow || lease.inputs.iter().any(|i| i.table == t) {
-            true => live.push((name.to_owned(), schema(&node.store, t, lance, files, recipes).await?)),
+            true => live.push((name.to_owned(), schema(store, at, (files, recipes), &declared).await?)),
             false => {
-                let fixed = fg_store::tables::provider(&node.store, t, lance, files, recipes).await?;
-                drop(ctx.register_table(name, fixed).map_err(df)?)
+                let fixed = fg_store::tables::provider(store, t, at.1, files, recipes, &declared);
+                drop(ctx.register_table(name, fixed.await?).map_err(df)?)
             }
         }
         tables.extend(live.last().filter(|l| l.0 == name).map(|_| t));
@@ -168,14 +169,13 @@ fn ids() -> SchemaRef {
 /// while it has none or a column with no cell yet, whose type the first rows give.
 async fn schema(
     store: &Store,
-    t: TableId,
-    lance: Option<u64>,
-    files: Vec<File>,
-    r: Vec<Recipe>,
+    (t, lance): (TableId, Option<u64>),
+    (files, r): (Vec<File>, Vec<Recipe>),
+    declared: &std::collections::BTreeMap<String, String>,
 ) -> Result<Option<SchemaRef>> {
     let first = files.iter().find(|f| f.id == f.fragment && f.retired.is_none()).map(|f| f.id);
     let (Some(v), Some(first)) = (lance, first) else { return Ok(None) };
-    let s = fg_store::tables::fragment_schema(store, t, v, first, files, r).await?;
+    let s = fg_store::tables::fragment_schema(store, t, v, first, files, r, declared).await?;
     Ok(Some(s).filter(|s| s.fields().iter().all(|f| f.data_type() != &DataType::Null)))
 }
 

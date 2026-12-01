@@ -57,7 +57,7 @@ mod tests;
 
 /// The fields the ops of `recipes` declare (`Op.returns`), by column: what a column reads as
 /// before any cell of it is stored.
-pub(crate) async fn declared(catalog: &Catalog, recipes: &[Recipe]) -> Result<BTreeMap<String, String>> {
+pub async fn declared(catalog: &Catalog, recipes: &[Recipe]) -> Result<BTreeMap<String, String>> {
     let keys: Vec<String> = recipes.iter().map(|r| format!("'{}'", r.op_key)).collect();
     if keys.is_empty() {
         return Ok(BTreeMap::new());

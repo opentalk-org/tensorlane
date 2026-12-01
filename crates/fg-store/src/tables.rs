@@ -31,6 +31,7 @@ use lance_core::utils::deletion::DeletionVector;
 use lance_file::version::ConcreteFileVersion;
 use lance_io::ReadBatchParams;
 use object_store::path::Path;
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -239,15 +240,17 @@ pub async fn children(store: &Store, f: &File, loc: Loc) -> Result<RecordBatch> 
 }
 
 /// Table `t` at Lance version `lance` (`None` before its first commit) as SQL reads it, from the
-/// committed `files` and current `recipes` a lease carries: a view's fixed side. `_job` reads null.
+/// committed `files`, current `recipes` and `declared` fields a lease carries: a view's fixed side.
+/// `_job` reads null.
 pub async fn provider(
     store: &Store,
     t: TableId,
     lance: Option<u64>,
     files: Vec<File>,
     recipes: Vec<Recipe>,
+    declared: &BTreeMap<String, String>,
 ) -> Result<Arc<dyn TableProvider>> {
-    Ok(Arc::new(OverlayTable::new(store, t, lance, files, recipes, PLAIN).await?))
+    Ok(Arc::new(OverlayTable::new(store, t, lance, files, recipes, (PLAIN.0, declared)).await?))
 }
 
 /// The visible rows of `t` at its head whose `_id` is one of `ids`, data columns, then `_rowaddr`;

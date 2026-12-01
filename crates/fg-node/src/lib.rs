@@ -27,6 +27,7 @@ mod parents;
 pub mod procs;
 pub mod publish;
 mod range;
+mod ranks;
 mod records;
 mod reuse;
 mod serve;

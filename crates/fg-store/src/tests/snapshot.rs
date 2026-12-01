@@ -26,11 +26,20 @@ async fn an_empty_catalog_recovers_from_the_head_and_a_used_one_stays() -> Resul
     let used = Catalog::open(other.path().join("catalog.sqlite").to_str().unwrap()).await?;
     used.create_table("mine").await?;
     let empty = Catalog::open(dir.path().join("catalog.sqlite").to_str().unwrap()).await?;
-    assert!(recover(empty.clone(), &store).await?.table_id("kept").await?.is_none(), "no snapshot yet");
+    assert!(
+        recover(empty.clone(), &store, newest(&store).await?).await?.table_id("kept").await?.is_none(),
+        "no snapshot yet"
+    );
     let cat = Catalog::open(other.path().join("source.sqlite").to_str().unwrap()).await?;
     cat.create_table("kept").await.and(snapshot(&cat, &store, 1).await)?;
-    assert!(recover(empty, &store).await?.table_id("kept").await?.is_some(), "a fresh host restores");
-    assert!(recover(used, &store).await?.table_id("kept").await?.is_none(), "a used catalog stays");
+    assert!(
+        recover(empty, &store, newest(&store).await?).await?.table_id("kept").await?.is_some(),
+        "a fresh host restores"
+    );
+    assert!(
+        recover(used, &store, newest(&store).await?).await?.table_id("kept").await?.is_none(),
+        "a used catalog stays"
+    );
     Ok(())
 }
 
@@ -53,7 +62,7 @@ async fn a_fresh_host_replays_the_edit_log_past_its_snapshot_in_order() -> Resul
     log(&store, 3, &edits).await?;
     cat.commit(&RoundRecord { edits, logged: Some(3), ..Default::default() }).await?;
     let back = Catalog::open(fresh.path().join("catalog.sqlite").to_str().unwrap()).await?;
-    let back = recover(back, &store).await?;
+    let back = recover(back, &store, newest(&store).await?).await?;
     let tokens = back.rows::<fg_model::fleet::Token>(Default::default()).await?;
     assert!(tokens.contains(&token), "a token made after the snapshot is replayed: {tokens:?}");
     assert!(tokens.contains(&revoked), "the revoke is replayed, and object 1 (covered) is not: {tokens:?}");

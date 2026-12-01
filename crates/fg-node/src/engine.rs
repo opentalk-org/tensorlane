@@ -322,7 +322,7 @@ async fn stages(
                 None => open = false,
             },
             _ = sink.due() => {
-                for i in 0..drivers.len() {
+                for i in (0..drivers.len()).filter(|&i| !finished[i]) {
                     sink.target(drivers[i].writes());
                     drivers[i].round(sink).await?;
                     crate::feed::route(drivers, &reads, sink, i).await?;

@@ -9,6 +9,7 @@
 
 use crate::batcher::{self, Failure, Limit, Meta, Policy};
 use crate::cell::ADDR;
+use crate::flight::{Answer, Running, Tries};
 use crate::procs::Slots;
 use crate::records::{self, CallRecord};
 use crate::stamp;
@@ -23,8 +24,12 @@ use fg_store::cellrun_io::Ref;
 use fg_store::objstore::Store;
 use fg_store::schema;
 use futures::future::BoxFuture;
-use lance::deps::datafusion::arrow::compute::{interleave, take};
+use lance::deps::datafusion::arrow::compute::{interleave, take, take_record_batch};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+/// Where a slice's cells go as soon as their values are known.
+pub(crate) type Early<'a> = dyn Fn(Computed) -> Result<()> + Sync + 'a;
 use std::ops::Range;
 
 use crate::stages::Stage;
@@ -88,16 +93,18 @@ impl<'a> Column<'a> {
         (skip, fresh): (&BTreeSet<usize>, &BTreeSet<usize>),
     ) -> Result<Computed> {
         let probed = self.probe(&batch, fresh).await?;
-        self.computed(batch, skip, probed, None).await
+        self.computed(batch, skip, probed, (None, None)).await
     }
 
-    /// `compute` over rows probed already (`probed`); `turn` hears its first call's turn.
+    /// `compute` over rows probed already (`probed`); `turn` hears its first call's turn. With
+    /// `early`, each row's cells go there as soon as its value is known (while other rows of its
+    /// call still run), and the result holds the rest.
     pub(crate) async fn computed(
         &self,
         batch: RecordBatch,
         skip: &BTreeSet<usize>,
         p: Probed,
-        turn: Option<crate::slots::Turn>,
+        (turn, early): (Option<crate::slots::Turn>, Option<&Early<'_>>),
     ) -> Result<Computed> {
         let Probed { open, keys, hits } = p;
         let (open, probed): (Vec<usize>, Vec<_>) =
@@ -120,9 +127,38 @@ impl<'a> Column<'a> {
         let groups =
             batcher::pack(misses.len(), self.limit.rows(), costs.as_deref(), st.op.exec.batch.as_ref());
         let (log, turn) = (std::sync::Mutex::new(vec![]), std::sync::Mutex::new(turn));
-        let call = |group: Vec<usize>| -> BoxFuture<'_, crate::flight::Answer<(Meta, ArrayRef)>> {
+        let (committed, failure) = (Mutex::new(BTreeSet::new()), Mutex::new(None));
+        // Commits the cells of slice rows `at` (values `a`) not committed yet.
+        let commit = |at: &[usize], meta: &Meta, a: &ArrayRef| {
+            let Some(early) = early else { return };
+            let mut done = committed.lock().unwrap();
+            let fresh: Vec<usize> = (0..at.len()).filter(|j| !done.contains(&at[*j])).collect();
+            let rows: Vec<usize> = fresh.iter().map(|j| at[*j]).collect();
+            let got = take(a, &self::rows(&fresh), None).map_err(Error::from).and_then(|a| {
+                let keys = rows.iter().enumerate().map(|(j, r)| (j, keys[*r])).collect();
+                let sources = (0..rows.len()).map(|j| Source::Call(0, j)).collect();
+                let part = take_record_batch(&batch, &self::rows(&rows))?;
+                early(self.assemble(part, sources, keys, vec![Ok((meta.clone(), a))], vec![])?)
+            });
+            match got {
+                Ok(()) => done.extend(rows),
+                Err(e) => drop(failure.lock().unwrap().get_or_insert(e)),
+            }
+        };
+        let done = |group: &[usize], got: &Result<(Meta, ArrayRef), Failure>, bad: &[usize]| {
+            if let Ok((meta, a)) = got {
+                let good: Vec<usize> = (0..group.len()).filter(|j| !bad.contains(j)).collect();
+                let at: Vec<usize> = good.iter().map(|j| misses[group[*j]]).collect();
+                if let Ok(a) = take(a, &self::rows(&good), None) {
+                    commit(&at, meta, &a);
+                }
+            }
+        };
+        let call = |group: Vec<usize>,
+                    run: Option<Arc<Running>>|
+         -> BoxFuture<'_, Answer<(Meta, ArrayRef)>> {
             let picked: Vec<usize> = group.iter().map(|i| misses[*i]).collect();
-            let (batch, key, log, keys) = (&batch, keys[picked[0]], &log, &keys);
+            let (batch, key, log, keys, commit) = (&batch, keys[picked[0]], &log, &keys, &commit);
             let turn = turn.lock().unwrap().take();
             Box::pin(async move {
                 let (started, mut stats) = (records::micros(), None);
@@ -134,12 +170,34 @@ impl<'a> Column<'a> {
                     }
                     let call = stamp::call(&st.op, key, args);
                     let timeout = self.policy.timeout.map(|t| t * picked.len() as u32); // per row
-                    let replies = batcher::exchange(&self.slots, call, timeout, turn).await?;
+                    let mut answered = 0; // rows reported so far: the worker sends them in order
+                    let mut seen = |m: Option<&fg_model::wire::Msg>| match (m, &run) {
+                        (None, Some(r)) => r.started(),
+                        (Some(fg_model::wire::Msg::Batch(b)), _) => {
+                            let from = answered;
+                            answered += b.num_rows();
+                            let live = run.as_ref().map_or(picked.len(), |r| (r.claim(answered), r.live()).1);
+                            let msg = vec![fg_model::wire::Msg::Batch(b.clone())];
+                            if let Ok(((meta, a), bad)) = batcher::values(msg, b.num_rows()) {
+                                let ok: Vec<usize> = (0..b.num_rows())
+                                    .filter(|j| from + j < live && !bad.iter().any(|f| f.0 == *j))
+                                    .collect();
+                                let at: Vec<usize> = ok.iter().map(|j| picked[from + j]).collect();
+                                if let Ok(a) = take(&a, &self::rows(&ok), None) {
+                                    commit(&at, &meta, &a);
+                                }
+                            }
+                        }
+                        _ => {}
+                    };
+                    let replies = batcher::exchange(&self.slots, call, timeout, turn, &mut seen).await?;
                     stats = replies
                         .iter()
                         .rev()
                         .find_map(|m| if let fg_model::wire::Msg::Stats(s) = m { Some(*s) } else { None });
-                    batcher::values(replies, picked.len())
+                    let live = run.as_ref().map_or(picked.len(), |r| r.end());
+                    let ((meta, a), bad) = batcher::values(replies, picked.len())?;
+                    Ok(((meta, a.slice(0, live)), bad.into_iter().filter(|f| f.0 < live).collect::<Vec<_>>()))
                 };
                 let got = got.await;
                 let (mut log, ok) = (log.lock().unwrap(), got.is_ok());
@@ -149,7 +207,12 @@ impl<'a> Column<'a> {
                 got
             })
         };
-        let called = crate::flight::attempt(groups, &self.policy, &self.limit, &call).await;
+        let handoff = st.op.exec.batch.is_none();
+        let tries = Tries { policy: &self.policy, limit: &self.limit, call: &call, done: &done, handoff };
+        let called = crate::flight::attempt(groups, &tries).await;
+        if let Some(e) = failure.into_inner().unwrap() {
+            return Err(e);
+        }
         let calls = records::calls(&st.op, &self.args, &log.into_inner().unwrap())?;
         let mut failed = vec![];
         let mut replies = vec![];
@@ -162,9 +225,11 @@ impl<'a> Column<'a> {
             }
             replies.push(got);
         }
-        let computed =
-            self.assemble(batch, sources, open.iter().map(|r| (*r, keys[*r])).collect(), replies, failed);
-        Ok(Computed { calls, ..computed? })
+        let mut computed =
+            self.assemble(batch, sources, open.iter().map(|r| (*r, keys[*r])).collect(), replies, failed)?;
+        let committed = committed.into_inner().unwrap();
+        computed.cells.retain(|c| !committed.contains(&c.0));
+        Ok(Computed { calls, ..computed })
     }
 
     /// The rows of `batch` that are not covered, every row's cell key, and the cache hit of each

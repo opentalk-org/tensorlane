@@ -273,7 +273,10 @@ pub async fn lease_state(
             state.coverage.extend(expanded);
         }
         state.files.extend(files);
-        state.recipes.extend(catalog.recipes(*t).await?);
+        let recipes = catalog.recipes(*t).await?;
+        let declared = fg_store::keep::declared(catalog, &recipes).await?;
+        state.declared.extend(declared.into_iter().map(|(c, f)| (*t, c, f)));
+        state.recipes.extend(recipes);
     }
     let mut keys: BTreeSet<Key> = op_keys.iter().copied().collect();
     for &key in op_keys {

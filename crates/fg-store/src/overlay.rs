@@ -254,8 +254,9 @@ pub async fn fragment_schema(
     fragment: FileId,
     files: Vec<File>,
     recipes: Vec<record::Recipe>,
+    declared: &BTreeMap<String, String>,
 ) -> Result<SchemaRef> {
-    let table = OverlayTable::new(store, t, Some(lance), files, recipes, PLAIN).await?;
+    let table = OverlayTable::new(store, t, Some(lance), files, recipes, (PLAIN.0, declared)).await?;
     Ok(table.fragment(fragment, Columns::All, None)?.schema)
 }
 

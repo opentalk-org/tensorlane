@@ -81,6 +81,15 @@ async fn zset_weights_through_linear_ops_and_aggregates() {
         view("SELECT _id, x FROM t UNION ALL SELECT _id, x FROM u", &[("t", "g"), ("u", "g")]).await;
     assert_eq!(show(v.rows(0, &edge("g", &[a1])).await.unwrap()), ["a,1:1@[0, 0]"]);
     assert_eq!(show(v.rows(1, &edge("g", &[b3])).await.unwrap()), ["b,3:1@[1, 1]"]);
+    // A computed column with no cell yet arrives all-null: it reads as its declared type.
+    let mut fields = edge("g", &[]).schema().fields().to_vec();
+    fields[2] = Arc::new(fields[2].as_ref().clone().with_nullable(true));
+    let (mut v, _s) = view_of(aggs, vec![("t".into(), Arc::new(Schema::new(fields)))], 1, None).await;
+    let mut columns = edge("g", &[a1]).columns().to_vec();
+    columns[2] = arrow_array::new_null_array(&arrow_schema::DataType::Null, 1);
+    let names = ["_id", "g", "x", "_pos", "__fg_weight"];
+    let untyped = RecordBatch::try_from_iter(names.into_iter().zip(columns)).unwrap();
+    assert_eq!(show(v.rows(0, &untyped).await.unwrap()), ["g,1,,,:1@[7, 0]"]);
 }
 
 /// The input's current rows, and how often they were scanned.

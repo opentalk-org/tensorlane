@@ -7,8 +7,8 @@ One call stream each: optional `Init`s (an instance for later calls: a class op 
 then a `Call` or `ActorCall`s. The reply, ending with `Stats` and `Mark::End`, or one `Error`:
 - a function, or a `Batch` call over lists: `Batch` of a `value` column (≤1,024 rows each); a
   function's call over several rows seeds each row (`__fg_seed`) and runs it alone: a row that
-  raises gets a null value and its `Error` fields as JSON in an `__fg_error` column; once a row
-  runs past 25 ms, the rows finished before it go ahead in a `Batch` of their own;
+  raises gets a null value and its `Error` fields as JSON in an `__fg_error` column; every 25 ms,
+  the rows finished so far go ahead in a `Batch` of their own;
 - a non-generator with stream parameters: `Return{row}` per argument row;
 - a generator: `Yield{row, read}` batches of consecutive records of one type (schema metadata `fg.type`,
   K13), and after a yield of the `resume=` type `Checkpoint{row, read}` with its codec bytes
@@ -223,7 +223,6 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
                 if value is not None or not o.yields:
                     inbox.reply({"Return": {"row": i}}, {"value": [value]})
                 continue
-            finished.started = time.perf_counter()
             try:  # a row that raises fails alone; an out-of-memory fails the call, which halves
                 value, error = await _invoke(fn, r, yields), None
             except Exception as e:  # the node retries the row alone

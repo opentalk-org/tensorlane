@@ -268,7 +268,7 @@ pub(crate) fn feed(
     let edge = lease.inputs.iter().find(|i| i.table == first);
     let writers = edge.map_or(vec![], |i| i.producers.iter().map(|p| p.0).collect());
     let ordered = inputs[0].ordered && edge.is_none_or(|i| i.ordered);
-    let held = false && ordered && edge.is_some(); // committed rows wait for the edge's writers
+    let held = ordered && edge.is_some(); // committed rows wait for the edge's writers
     let marks = drivers.iter().all(|d| d.advances());
     let live = live::Live { rx: live, writers, ordered, marks };
     let marks = live.marks && live.ordered;

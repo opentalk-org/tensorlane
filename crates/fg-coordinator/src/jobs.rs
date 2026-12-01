@@ -39,7 +39,8 @@ pub enum Event {
     Start,
     /// The job's leases ended; the rows done and failed of each op.
     End(Vec<Count>),
-    Fail(String),
+    /// Why, and the op whose lease failed when the lease runs one.
+    Fail(String, Option<String>),
     Cancel,
 }
 
@@ -72,7 +73,7 @@ pub fn next(state: JobState, event: &Event) -> JobState {
         (Running, Event::End(ops)) if ops.iter().any(|c| c.failed > 0 && c.done == 0) => Failed,
         (Running, Event::End(ops)) if ops.iter().any(|c| c.failed > 0) => Partial,
         (Running, Event::End(_)) => Succeeded,
-        (_, Event::Fail(_)) => Failed,
+        (_, Event::Fail(..)) => Failed,
         (_, Event::Cancel) => Cancelled,
         (s, _) => s,
     }
@@ -200,6 +201,7 @@ impl Shared {
         }
         let names: Vec<&Name> = targets.iter().flat_map(|t| &t.names).collect();
         let mut record = facts::describe(job, submit, &plan, &names);
+        let edges = crate::edges::Edges::of(&plan, &targets);
         let edited = self.editable(&plan, &targets).await?;
         let mut grants = self.start(&mut record, &plan, targets, submit).await;
         if grants.as_ref().is_ok_and(|g| !g.is_empty()) {
@@ -220,6 +222,7 @@ impl Shared {
         self.jobs.begin(job);
         if grants.is_empty() {
             self.claims.lock().unwrap().retain(|_, (j, _)| *j != job);
+            crate::blocks::defer(self, edges.edits(job, &counts, std::iter::empty())).await?;
             self.jobs.settle(job, JobState::Succeeded, None, Ok(()));
             self.notify(fg_model::wire::Notice {
                 jobs: vec![(job, JobState::Succeeded)],
@@ -230,7 +233,7 @@ impl Shared {
         let open = grants.iter().map(Vec::len).sum();
         let (since, meters) = (std::time::Instant::now(), BTreeMap::new());
         let again = (!edited.is_empty()).then(|| (Arc::new(submit.clone()), edited));
-        let run = Run { record, counts, open, ops, since, meters, restarts: 0, again };
+        let run = Run { record, counts, open, ops, since, meters, restarts: 0, again, edges };
         self.runs.lock().unwrap().insert(job, run);
         for group in grants {
             let leases = group.into_iter().map(|(lease, ids)| {

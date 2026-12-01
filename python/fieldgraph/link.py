@@ -17,7 +17,6 @@ import random
 import sys
 import tempfile
 import threading
-import time
 
 import blake3
 import pyarrow as pa
@@ -27,7 +26,7 @@ from fieldgraph.blob import Blob
 
 PUT = 8 << 20
 CHUNK = 1024  # values per reply batch
-QUICK = 0.025  # a row of a call running this long sends the rows its call finished before it
+QUICK = 0.025  # a call of several rows running this long sends the rows it finished so far
 END = {"Mark": "End"}
 _current = [0]
 
@@ -210,19 +209,19 @@ def link_seed(call_key: str, state: bytes) -> int:
 
 
 class Finished:
-    """A function's values over the rows of its call, sent in order as `Batch`es: at the end, or,
-    while `watch`ed, once a row runs past `QUICK` the rows before it go ahead (the node commits
-    them and hands the rows after it to calls of their own). One lock orders the replies."""
+    """A function's values over the rows of its call, sent in order as `Batch`es: at the end and,
+    while `watch`ed, every `QUICK` the rows finished so far, so the node commits them while a row
+    still runs and sees which row runs (it hands the rows after a slow one to calls of their own).
+    One lock orders the replies."""
 
     def __init__(self, inbox: Inbox, returns):
         self.inbox, self.returns, self.values, self.errors = inbox, returns, [], []
         self.sent, self.lock, self.stop = 0, threading.Lock(), threading.Event()
-        self.started = time.perf_counter()  # when the running row started
 
     def watch(self, on: bool) -> None:
         def run() -> None:
             while not self.stop.wait(QUICK):
-                if time.perf_counter() - self.started >= QUICK and len(self.values) > self.sent:
+                if len(self.values) > self.sent:
                     self.send()
 
         if on:

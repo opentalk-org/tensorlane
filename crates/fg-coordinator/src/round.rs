@@ -24,7 +24,6 @@ use fg_logic::commit;
 use fg_model::Result;
 use fg_model::ids::{FileId, JobId, RowAddr, TableId};
 use fg_model::wire::{DataFile, Part, Round};
-use fg_store::reconcile::CatalogEdit;
 use fg_store::tables::{self, Change, FileKind, FileRef};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -325,12 +324,8 @@ async fn commit_parts(
     let packs = kept
         .iter()
         .flat_map(|(id, ps)| ps.iter().flat_map(move |p| p.part.packs.iter().map(move |f| (id.1, f))));
-    let mut record = fg_store::catalog::RoundRecord {
-        packs: packs.map(pack).collect(),
-        retired,
-        links,
-        ..Default::default()
-    };
+    let packs = packs.map(pack).collect();
+    let mut record = fg_store::catalog::RoundRecord { packs, retired, links, ..Default::default() };
     for (id, ps) in kept {
         for p in ps {
             let (chains, links) = crate::chains::rows(id.1, jobs[id], &p.part, crate::jobs::now())?;
@@ -348,7 +343,7 @@ async fn commit_parts(
         return Ok(BTreeMap::new());
     }
     let ending = if changes.is_empty() { vec![] } else { s.ending(kept, jobs) }; // rides a manifest
-    record.edits.extend(ending.iter().map(|j| (fg_store::reconcile::PROJECT, CatalogEdit::Job(j.clone()))));
+    record.edits.extend(s.round_edits(kept, jobs, &ending));
     let _guards = s.locks.lock(tables.iter().copied().filter(|t| !held.contains(t))).await;
     let round = crate::blocks::commit(s, &changes, record, &tables.iter().copied().collect()).await?;
     s.recorded(ending);

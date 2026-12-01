@@ -57,12 +57,14 @@ impl Fault {
     }
 }
 
-/// Every message of one call up to its end, or why it failed.
+/// Every message of one call up to its end, or why it failed; `seen` hears the call start
+/// (`None`) and each message as it comes.
 pub(crate) async fn exchange(
     slots: &Slots<'_>,
     call: Call,
     timeout: Option<Duration>,
     turn: Option<crate::slots::Turn>,
+    seen: &mut (dyn FnMut(Option<&Msg>) + Send),
 ) -> Result<Vec<Msg>, Fault> {
     let at = timeout.map(|t| tokio::time::Instant::now() + t);
     let expired = || async move {
@@ -76,6 +78,7 @@ pub(crate) async fn exchange(
         s = slots.call_in_turn(call, turn) => s.map_err(Fault::of)?,
         _ = expired() => return Err(timed_out()),
     };
+    seen(None);
     let mut replies = vec![];
     loop {
         let m = tokio::select! {
@@ -89,7 +92,7 @@ pub(crate) async fn exchange(
             Some(Some(Msg::Error { type_name, message, traceback })) => {
                 return Err(raised(type_name, message, traceback));
             }
-            Some(Some(m)) => replies.push(m),
+            Some(Some(m)) => (seen(Some(&m)), replies.push(m)).1,
         }
     }
 }
