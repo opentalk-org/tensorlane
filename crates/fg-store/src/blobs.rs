@@ -167,12 +167,14 @@ pub fn holds_blobs(t: &DataType) -> bool {
     }
 }
 
-/// The packs the blob cells in `a` point at, and the hashes of those without a location.
-pub(crate) fn refs(a: &dyn Array, packs: &mut BTreeSet<FileId>, hashes: &mut BTreeSet<String>) {
+/// The packs the blob cells in `a` point at, and the keys of those without a location.
+pub(crate) fn refs(a: &dyn Array, packs: &mut BTreeSet<FileId>, keys: &mut Vec<Key>) -> Result<()> {
+    let mut bad = Ok(());
     cells(a, &mut |hash, span| match span {
         Some(span) => drop(packs.insert(span.pack)),
-        None => drop(hashes.insert(hash.to_owned())),
+        None => key(hash).map_or_else(|e| bad = Err(e), |k| keys.push(k)),
     });
+    bad
 }
 
 /// Calls `f` with the hash and location of each blob cell in `a`.

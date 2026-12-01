@@ -23,7 +23,7 @@ use crate::tables::{self, file_path};
 use arrow_array::{Array, cast::AsArray};
 use fg_model::Result;
 use fg_model::fleet::Pack;
-use fg_model::ids::{FileId, JobId, TableId};
+use fg_model::ids::{FileId, JobId, Key, TableId};
 use fg_model::record::{File, Version};
 use fg_model::rpc::GcReport;
 use fg_model::wire::PackFile;
@@ -219,10 +219,8 @@ pub async fn drop_job(store: &Store, catalog: &Catalog, job: JobId) -> Result<()
         let latest = catalog.versions(t.id).await?.into_iter().find(|v| Some(v.version) == head);
         let defines = catalog.recipes(t.id).await?.into_iter().any(|r| r.job == Some(job));
         if defines || latest.is_some_and(|v| v.job == Some(job)) {
-            return Err(Error::Conflict(format!(
-                "job {job} wrote the current {} of table {}",
-                "version or recipe", t.name
-            )));
+            let what = format!("job {job} wrote the current version or recipe of table {}", t.name);
+            return Err(Error::Conflict(what));
         }
     }
     for t in history {
@@ -302,8 +300,8 @@ async fn deletions(
     Ok(gone.into_iter().map(Path::from).collect())
 }
 
-/// Hashes a sweep locates at once: the live set of hashes streams in chunks of this many, so
-/// its memory is O(chunk + packs), whatever the number of blob cells.
+/// Hashes a sweep locates at once: their keys stream through one reused buffer of this many
+/// (no allocation per hash), so its memory is O(chunk + packs), whatever the number of cells.
 const CHUNK: usize = 1 << 16;
 
 /// The packs among `packs` that nothing kept names. Blob cells name their pack (`at`) or only
@@ -318,17 +316,17 @@ async fn dead_packs(store: &Store, catalog: &Catalog, packs: Vec<Pack>) -> Resul
         .collect();
     let mut runs: Vec<_> = packs.iter().map(blobs::run).collect();
     runs.reverse();
-    let (mut live, mut hashes) = (BTreeSet::new(), BTreeSet::new());
-    let flush = async |live: &mut BTreeSet<FileId>, hashes: &mut BTreeSet<String>| {
-        let keys = std::mem::take(hashes).iter().map(|h| blobs::key(h)).collect::<Result<Vec<_>>>()?;
-        live.extend(blobs::locate(store, &runs, &keys).await?.into_iter().flatten().map(|s| s.pack));
+    let (mut live, mut hashes) = (BTreeSet::new(), Vec::with_capacity(2 * CHUNK));
+    let flush = async |live: &mut BTreeSet<FileId>, hashes: &mut Vec<Key>| {
+        live.extend(blobs::locate(store, &runs, hashes).await?.into_iter().flatten().map(|s| s.pack));
+        hashes.clear();
         Ok::<_, fg_model::Error>(())
     };
     let files = files(catalog, None).await?;
     let blob_files = stream::iter(files.iter().map(|f| blob_cells(store, f))).buffered(4);
     let mut blob_files = blob_files.try_filter_map(|b| async move { Ok(b) }).boxed();
     while let Some(batch) = blob_files.try_next().await? {
-        batch.columns().iter().for_each(|c| blobs::refs(c, &mut live, &mut hashes));
+        batch.columns().iter().try_for_each(|c| blobs::refs(c, &mut live, &mut hashes))?;
         if hashes.len() >= CHUNK {
             flush(&mut live, &mut hashes).await?;
         }
@@ -338,7 +336,7 @@ async fn dead_packs(store: &Store, catalog: &Catalog, packs: Vec<Pack>) -> Resul
         let mut rows = sqlx::query_scalar::<_, String>(named).fetch(p);
         while let Some(h) = rows.try_next().await.ctx("catalog")? {
             if h.len() == 64 {
-                hashes.insert(h);
+                hashes.push(blobs::key(&h)?);
             }
             if hashes.len() >= CHUNK {
                 flush(&mut live, &mut hashes).await?;
