@@ -157,15 +157,12 @@ impl Shared {
 
     /// `old`'s work under a new gen at the current heads, its intake open, ready to grant.
     pub(crate) async fn relet(&self, old: Lease) -> Result<Lease> {
-        let (generation, mut ids) = (self.blocks.generation().await?, crate::blocks::IdGrant::default());
-        let first = self.blocks.ids(&mut ids).await?;
-        let mut lease = Lease { generation, ids: first, ..old };
+        let mut lease = old;
+        let ids = self.regen(&mut lease).await?;
         for (_, t, v) in &mut lease.heads {
             *v = self.catalog.head(*t).await?;
         }
         lease.lance = facts::lance(&self.catalog, &lease.heads).await?;
-        let block = self.blocks.block(lease.table).await?;
-        (lease.blocks, lease.system) = (block..block + 1, self.system_blocks().await?);
         if let Work::Graph(ir) = &lease.work {
             let ir = LeaseIr::decode(ir)?;
             let columns = facts::columns_of(&ir.graph, &ir.run).unwrap_or_default();
@@ -175,7 +172,7 @@ impl Shared {
             lease.state.chains = crate::resume::starts(self, &lease, &op_keys).await?;
             lease.state.stale = crate::resume::stale(self, &lease, &op_keys).await?;
         }
-        self.intake.lock().unwrap().lease(generation, lease.job, ids);
+        self.intake.lock().unwrap().lease(lease.generation, lease.job, ids);
         Ok(lease)
     }
 }

@@ -116,6 +116,27 @@ impl Edge {
     }
 }
 
+/// One batch from the equal runs of positions several writers sent: the widest, with the non-NULL
+/// values of the others (a row and the cell another writer computed for it).
+pub(super) fn merged(mut parts: Vec<RecordBatch>) -> Result<RecordBatch> {
+    if parts.len() == 1 {
+        return Ok(parts.remove(0));
+    }
+    parts.sort_by_key(|b| std::cmp::Reverse(b.num_columns()));
+    let mut types = HashMap::new();
+    for f in parts.iter().flat_map(|b| b.schema().fields().to_vec()) {
+        if !f.name().starts_with('_') {
+            learn(&mut types, f.name(), f.data_type())?;
+        }
+    }
+    let mut batch = typed(parts.remove(0), &types)?;
+    let pairs: Vec<(usize, usize)> = (0..batch.num_rows()).map(|k| (k, k)).collect();
+    for part in &parts {
+        batch = set(&batch, part, &pairs)?;
+    }
+    Ok(batch)
+}
+
 /// Widens the type live rows gave `column` by `ty` (`[]` then `[1]`: `List(Null)`, then `List(Int64)`).
 fn learn(types: &mut HashMap<String, DataType>, column: &str, ty: &DataType) -> Result<()> {
     let ty = match types.get(column) {

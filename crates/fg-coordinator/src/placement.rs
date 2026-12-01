@@ -72,7 +72,7 @@ fn holds(offer: &Offer, (cpu, gpu, memory): (f64, f64, Option<u64>)) -> bool {
 
 /// Whether `offer`'s node may run `workers` at all: cluster `version`, host patterns, and a
 /// hand-started worker's node (`fg worker start NAME`: label `worker:NAME`) runs NAME's leases only.
-fn admits(offer: &Offer, workers: &[WorkerDef], version: &str) -> bool {
+pub(crate) fn admits(offer: &Offer, workers: &[WorkerDef], version: &str) -> bool {
     let hosts = |w: &WorkerDef| {
         w.hosts.is_empty() || w.hosts.iter().any(|h| offer.labels.iter().any(|l| matches(h, l)))
     };

@@ -238,9 +238,27 @@ pub async fn reconcile(store: &Store, cat: &Catalog) -> Result<u64> {
     let known: BTreeSet<u64> = cat.tables().await?.iter().map(|t| t.id.0).collect();
     let mut logged = BTreeSet::new(); // tables the edit log creates
     let from = crate::snapshot::counter(cat, "edits").await?;
-    let (log, listed) = futures::try_join!(crate::snapshot::logged(store, from), async {
-        store.lance().inner.list_with_delimiter(Some(&Path::from("tables"))).await.ctx("tables")
-    })?;
+    let mut ids = vec![];
+    for id in &known {
+        ids.push((TableId(*id), cat.head_row(TableId(*id)).await?.map(|h| (h.version, h.lance))));
+    }
+    // Every table's versions past its head and its head manifest: the known tables' read with the
+    // edit log and the `tables/` LIST, the tables only that LIST finds after it.
+    let read = |(t, head): (TableId, Option<(u64, u64)>)| async move {
+        let lance = head.map_or(0, |h| h.1);
+        let manifest = async {
+            Ok(match lance {
+                0 => vec![],
+                v => store.manifest(t, v).await?.fragments.to_vec(),
+            })
+        };
+        futures::try_join!(past(store, t, lance), manifest)
+    };
+    let (log, listed, mut found) = futures::try_join!(
+        crate::snapshot::logged(store, from),
+        async { store.lance().inner.list_with_delimiter(Some(&Path::from("tables"))).await.ctx("tables") },
+        futures::future::try_join_all(ids.iter().copied().map(read))
+    )?;
     for (round, edits) in log {
         logged.extend(edits.iter().filter(|e| matches!(e.1, CatalogEdit::Table(_))).map(|e| e.0.0));
         raise(&mut seen, "rounds", Some(round));
@@ -248,27 +266,17 @@ pub async fn reconcile(store: &Store, cat: &Catalog) -> Result<u64> {
         rounds.entry(round).or_default().logged = edits;
     }
     let dirs = listed.common_prefixes.iter().filter_map(|p| p.filename()?.parse::<u64>().ok());
-    let mut ids = vec![];
-    for id in dirs.collect::<BTreeSet<_>>().union(&known) {
-        let head = match known.contains(id) {
-            true => cat.head_row(TableId(*id)).await?.map(|h| (h.version, h.lance)),
-            false => None,
-        };
-        ids.push((TableId(*id), head));
-    }
-    // Every table's versions past its head and its head manifest, read together.
-    let read = ids.iter().map(|(t, head)| async move {
-        let lance = head.map_or(0, |h| h.1);
-        let manifest = async {
-            Ok(match lance {
-                0 => vec![],
-                v => store.manifest(*t, v).await?.fragments.to_vec(),
-            })
-        };
-        futures::try_join!(past(store, *t, lance), manifest)
-    });
-    let found = futures::future::try_join_all(read).await?;
-    for ((t, head), (mut all, fragments)) in ids.into_iter().zip(found) {
+    let new: Vec<_> = dirs
+        .filter(|d| !known.contains(d))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|d| (TableId(d), None))
+        .collect();
+    found.extend(futures::future::try_join_all(new.iter().copied().map(read)).await?);
+    ids.extend(new);
+    let mut tables: Vec<_> = ids.into_iter().zip(found).collect();
+    tables.sort_by_key(|((t, _), _)| t.0); // in id order, as before the split
+    for ((t, head), (mut all, fragments)) in tables {
         let id = &t.0;
         raise(&mut seen, "tables", Some(t.0));
         for p in &all {

@@ -153,6 +153,17 @@ async fn unrecorded_edits_wait_one_commit_interval_more_for_a_due_round() {
     flush_old(&c.0).await.unwrap();
     assert_eq!(objects(), 0, "the round its parts are due in carries them");
     c.0.intake.lock().unwrap().drop_pending(GenId(1));
+    let lease = fg_model::lease::Lease::new(
+        JobId(1),
+        GenId(1),
+        TableId(7),
+        fg_model::wire::Work::Graph(vec![]),
+        0..1,
+    );
+    c.0.fleet.lock().unwrap().leases.insert(GenId(1), crate::leases::Held { node: 1, stream: None, lease });
+    flush_old(&c.0).await.unwrap();
+    assert_eq!(objects(), 0, "a running lease's round carries them too");
+    c.0.fleet.lock().unwrap().leases.clear();
     flush_old(&c.0).await.unwrap();
     assert_eq!(objects(), 1, "with no round due, the log takes them past the bound");
 }

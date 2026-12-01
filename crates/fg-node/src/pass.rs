@@ -8,7 +8,7 @@ use super::{HOLD, Range};
 use crate::chain::Event;
 use crate::range::Reply;
 use arrow_array::RecordBatch;
-use arrow_schema::Schema;
+use arrow_schema::{Field, Schema};
 use fg_model::ids::Pos;
 use fg_model::wire::{Input, Mark, Msg};
 use fg_model::{Error, Result};
@@ -247,4 +247,22 @@ fn forward(
         }
     };
     tokio::spawn(task).abort_handle()
+}
+
+impl crate::bucket::Stream {
+    /// What the worker reads of input rows (contract/streaming.md): a column stream's values as
+    /// `value`, a table stream's records without the internal `_pos`, `__fg_*` and `_rowaddr`.
+    pub(crate) fn worker_rows(&self, body: RecordBatch) -> Result<RecordBatch> {
+        let schema = body.schema();
+        let keep =
+            |f: &&Arc<Field>| !(f.name() == "_pos" || f.name() == "_rowaddr" || f.name().starts_with("__fg"));
+        Ok(match &self.columns[..] {
+            _ if body.num_columns() == 0 => body,
+            [c] => RecordBatch::try_from_iter([("value", body.column(schema.index_of(c)?).clone())])?,
+            _ => {
+                let at = schema.fields().iter().filter(keep).map(|f| schema.index_of(f.name()));
+                body.project(&at.collect::<std::result::Result<Vec<_>, _>>()?)?
+            }
+        })
+    }
 }

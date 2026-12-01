@@ -22,9 +22,16 @@ fn preflight_checks() {
     let node = Offer { cpu: 4.0, gpu: 1.0, memory: 8 << 30, labels: vec![], version: VERSION.into() };
     let facts = |s: &[&str], nodes| Facts { secrets: s.iter().map(|s| s.to_string()).collect(), nodes };
     let run = |workers: &[WorkerDef], f: &Facts| check(&graph(), workers, f, VERSION, |d| d == "/here");
-    // Every check runs in the one pass: a missing secret and a worker no node holds both fail.
+    // Every check runs in the one pass: a missing secret fails; a worker no node holds waits, saying why.
     let all = run(&[w(2.0, None)], &facts(&[], vec![node.clone()]));
     assert!(all.len() == 2 && failures(&all).unwrap().contains("secret \"api\""), "{all:?}");
+    assert!(
+        matches!(&all[1], Finding::Wait(w, why) if w == "w" && why.starts_with("gpu: needs 2")),
+        "{all:?}"
+    );
+    let elsewhere = WorkerDef { hosts: vec!["no-such-node".into()], ..w(1.0, None) };
+    let nowhere = run(&[elsewhere], &facts(&["api"], vec![node.clone()]));
+    assert!(failures(&nowhere).unwrap().contains("no-such-node"), "no node may run it: it fails");
     assert_eq!(run(&[w(1.0, Some("/here"))], &facts(&["api"], vec![node.clone()])), []);
     let none = run(&[w(2.0, None)], &facts(&["api"], vec![]));
     assert!(matches!(&none[..], [Finding::Warn(_)]) && failures(&none).is_none(), "no node yet: a warning");

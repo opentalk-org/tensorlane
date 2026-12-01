@@ -42,6 +42,8 @@ pub(crate) struct View {
     live: usize,
     shape: Shape,
     source: Option<Box<dyn Source>>,
+    /// What `new` planned from, to plan again over a widened input (`widen`).
+    planned: (String, i64, Spill),
 }
 
 impl View {
@@ -54,6 +56,7 @@ impl View {
         block: i64,
         spill: &Spill,
     ) -> Result<View> {
+        let given = spill.clone();
         let spill = &Spill { dir: format!("{}/v{block}", spill.dir), ..spill.clone() };
         let plan = Linear::plan(&ctx, sql, &live).await?;
         let (mut inputs, mut fixed) = (live.clone(), vec![]);
@@ -72,6 +75,12 @@ impl View {
             true => plan,
             false => Linear::plan(&ctx, sql, &inputs).await?,
         };
+        // Planning stood empty tables in for the fixed sides; a view run whole reads the real ones.
+        for (k, provider) in &fixed {
+            let named = TableReference::bare(inputs[*k].0.as_str());
+            ctx.deregister_table(named.clone()).map_err(df)?;
+            ctx.register_table(named, provider.clone()).map_err(df)?;
+        }
         // Output rows take the `_pos` of the first live table the SQL reads.
         let first = scans(&plan).into_iter().find_map(|t| live.iter().position(|l| l.0 == t));
         let driving = first.unwrap_or_default();
@@ -83,7 +92,8 @@ impl View {
             true => Shape::Set(Box::new(Aggregate::new(&ctx, plan, &inputs, (block, driving), spill)?)),
             false => Shape::Linear(Joined::new(plan, &inputs, driving, spill)?),
         };
-        let mut view = View { ctx, stored, inputs, live: live.len(), shape, source: None };
+        let planned = (sql.to_string(), block, given);
+        let mut view = View { ctx, stored, inputs, live: live.len(), shape, source: None, planned };
         if let Some(k) = view.joined().changing().into_iter().find(|k| *k < live.len()) {
             return Err(df(format!("a join keeps unmatched rows while live {} changes", view.inputs[k].0)));
         }
@@ -125,6 +135,9 @@ impl View {
     /// The view's weighted rows for a delta of input `k`: edge rows of a live input, edits of a
     /// fixed one.
     pub(crate) async fn rows(&mut self, k: usize, rows: &RecordBatch) -> Result<Option<RecordBatch>> {
+        if k < self.live {
+            self.widen(k, &rows.schema()).await?;
+        }
         let rows = &match k < self.live {
             true => typed(rows, &self.inputs[k].1)?,
             false => conform(rows, &self.inputs[k].1)?,
@@ -133,6 +146,41 @@ impl View {
             Shape::Linear(j) => j.apply(&self.ctx, k, rows, true).await,
             Shape::Set(agg) => agg.apply(&self.ctx, k, rows, self.source.as_deref()).await,
         }
+    }
+
+    /// Plans the view again when live input `k`'s `rows` widen its types (ints, then floats: the
+    /// store widens the rows already written on commit). A row-local view over one live input holds
+    /// none of its rows, so nothing else changes; a view holding rows in the old type fails.
+    async fn widen(&mut self, k: usize, rows: &SchemaRef) -> Result<()> {
+        let had = self.inputs[k].1.clone();
+        let mut fields: Vec<Arc<Field>> = had.fields().iter().cloned().collect();
+        for f in fields.iter_mut() {
+            let Some(new) = rows.field_with_name(f.name()).ok().filter(|_| !f.name().starts_with('_')) else {
+                continue;
+            };
+            let ty = fg_store::schema::widen(f.name(), f.data_type(), new.data_type())?;
+            if ty != *f.data_type() {
+                if !self.row_local() || self.live > 1 {
+                    let (name, was) = (f.name(), f.data_type());
+                    return Err(df(format!(
+                        "view input column {name} widens from {was} to {ty} after the view holds rows"
+                    )));
+                }
+                *f = Arc::new(f.as_ref().clone().with_data_type(ty));
+            }
+        }
+        if fields.iter().zip(had.fields()).all(|(a, b)| a == b) {
+            return Ok(());
+        }
+        let live = vec![(
+            self.inputs[k].0.clone(),
+            Arc::new(Schema::new_with_metadata(fields, had.metadata().clone())) as SchemaRef,
+        )];
+        let (sql, block, spill) = self.planned.clone();
+        let source = self.source.take();
+        *self = View::new(self.ctx.clone(), &sql, live, block, &spill).await?;
+        self.source = source;
+        Ok(())
     }
 
     /// Input `k` has sent every row below `pos`.
@@ -181,7 +229,7 @@ impl View {
 fn conform(delta: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     let column = |f: &Arc<Field>| {
         let c = delta.column_by_name(f.name()).ok_or_else(|| df(format!("an edit without {}", f.name())))?;
-        Ok(fg_store::schema::cast(f.name(), c, f.data_type())?)
+        fg_store::schema::cast(f.name(), c, f.data_type())
     };
     let columns = schema.fields().iter().map(column).collect::<Result<Vec<_>>>()?;
     let fields: Vec<Arc<Field>> =

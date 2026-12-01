@@ -44,13 +44,8 @@ impl Edges {
         let ids: BTreeMap<String, TableId> =
             plan.heads.iter().map(|(n, h)| (n.clone(), h.0)).chain(written).collect();
         let tables: BTreeSet<String> = ids.keys().cloned().collect();
-        let d = fg_logic::diagram::diagram(
-            &plan.graph,
-            &plan.selection,
-            &plan.views,
-            &tables,
-            &Default::default(),
-        );
+        let none = Default::default();
+        let d = fg_logic::diagram::diagram(&plan.graph, &plan.selection, &plan.views, &tables, &none);
         let table = |id: &str| ids.get(id.split(['.', '<']).next().unwrap_or(id)).copied();
         let lines = d.edges.into_iter().map(|e| {
             let to = d.boxes.iter().find(|b| b.id == e.to);
@@ -75,54 +70,45 @@ impl Edges {
         }
     }
 
-    /// The `fg.edges` rows of job `job` with `counts`, as if `more` parts committed too.
-    fn rows<'a>(
-        &self,
-        job: JobId,
-        counts: &BTreeMap<String, Count>,
-        more: impl Iterator<Item = &'a Part>,
-    ) -> Vec<Edge> {
-        let mut sums = self.sums.clone();
-        for part in more {
-            for e in &part.edges {
-                sums.entry((e.upstream, part.table)).or_insert(EdgeTime::new(e.upstream)).add(e);
-            }
-        }
-        let seconds = |us: u64| us as f64 / 1e6;
-        let rows = self.lines.iter().map(|l| {
-            let sum = l.tables.and_then(|t| sums.get(&t)).copied().unwrap_or(EdgeTime::new(TableId(0)));
-            let count = l.column.as_ref().and_then(|c| counts.get(c)).copied().unwrap_or_default();
-            let left = sum.rows_in.saturating_sub(count.done + count.cached + count.failed);
-            // A column's hits read their stored values, not its inputs: it read the rows it computed.
-            let (queued, read) = match l.column.is_some() {
-                true => (left, count.done + count.failed),
-                false => (0, sum.read),
-            };
-            Edge {
-                job,
-                upstream: l.upstream.clone(),
-                downstream: l.downstream.clone(),
-                op: l.op.clone(),
-                label: l.label.clone(),
-                rows_in: sum.rows_in as i64,
-                queued: queued as i64,
-                read: read as i64,
-                starved_s: seconds(sum.starved_us),
-                saturated_s: seconds(sum.saturated_us),
-                blocked_s: seconds(sum.blocked_us),
-            }
-        });
-        rows.collect()
-    }
-
-    /// The catalog edits that record the rows of `job` (see `rows`).
+    /// The catalog edits that record the `fg.edges` rows of job `job` with `counts`, as if `more`
+    /// parts committed too.
     pub(crate) fn edits<'a>(
         &self,
         job: JobId,
         counts: &BTreeMap<String, Count>,
         more: impl Iterator<Item = &'a Part>,
     ) -> Vec<(TableId, CatalogEdit)> {
-        self.rows(job, counts, more).into_iter().map(|e| (PROJECT, CatalogEdit::Edge(e))).collect()
+        let mut all = Edges { lines: vec![], sums: self.sums.clone() };
+        more.for_each(|p| all.add(p));
+        let sums = all.sums;
+        let seconds = |us: u64| us as f64 / 1e6;
+        self.lines
+            .iter()
+            .map(|l| {
+                let sum = l.tables.and_then(|t| sums.get(&t)).copied().unwrap_or(EdgeTime::new(TableId(0)));
+                let count = l.column.as_ref().and_then(|c| counts.get(c)).copied().unwrap_or_default();
+                let left = sum.rows_in.saturating_sub(count.done + count.cached + count.failed);
+                // A column's hits read their stored values, not its inputs: it read the rows it computed.
+                let (queued, read) = match l.column.is_some() {
+                    true => (left, count.done + count.failed),
+                    false => (0, sum.read),
+                };
+                let edge = Edge {
+                    job,
+                    upstream: l.upstream.clone(),
+                    downstream: l.downstream.clone(),
+                    op: l.op.clone(),
+                    label: l.label.clone(),
+                    rows_in: sum.rows_in as i64,
+                    queued: queued as i64,
+                    read: read as i64,
+                    starved_s: seconds(sum.starved_us),
+                    saturated_s: seconds(sum.saturated_us),
+                    blocked_s: seconds(sum.blocked_us),
+                };
+                (PROJECT, CatalogEdit::Edge(edge))
+            })
+            .collect()
     }
 }
 

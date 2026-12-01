@@ -39,6 +39,12 @@ fn snapshot_path(seq: u64) -> Path {
     Path::from(format!("_catalog/snapshots/{seq}.sqlite.zst"))
 }
 
+/// A copy of the head's snapshot behind its seq (8 bytes, little-endian), read beside the head:
+/// a restore needs no second round trip unless the copy is of another seq.
+fn latest_path() -> Path {
+    Path::from("_catalog/snapshots/latest")
+}
+
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> std::io::Result<T> + Send + 'static) -> Result<T> {
     tokio::task::spawn_blocking(f).await.ctx("snapshot")?.ctx("snapshot")
 }
@@ -138,9 +144,13 @@ pub async fn snapshot(cat: &Catalog, store: &Store, seq: u64) -> Result<()> {
         let _ = std::fs::remove_file(&copy);
         zstd::bulk::compress(&raw?, LEVEL)
     });
-    store.put(&snapshot_path(seq), Bytes::from(bytes.await?)).await?;
-    if advance(store, seq).await? && seq > 1 {
-        let _ = store.delete(vec![snapshot_path(seq - 1)]).await; // the head no longer needs it
+    let packed = Bytes::from(bytes.await?);
+    store.put(&snapshot_path(seq), packed.clone()).await?;
+    if advance(store, seq).await? {
+        store.put(&latest_path(), Bytes::from([&seq.to_le_bytes()[..], &packed].concat())).await?;
+        if seq > 1 {
+            let _ = store.delete(vec![snapshot_path(seq - 1)]).await; // the head no longer needs it
+        }
     }
     if counter(cat, "pruned").await? >= covered {
         return Ok(()); // no edit was logged since the last prune: nothing to list
@@ -209,12 +219,15 @@ pub(crate) async fn raise(cat: &Catalog, name: &str, next: u64) -> Result<()> {
 
 /// Restores the head's snapshot into `dir` and checks it; `None` when the store has none.
 pub async fn restore(store: &Store, dir: &FsPath) -> Result<Option<PathBuf>> {
-    let Some((seq, _)) = head(store).await? else { return Ok(None) };
-    restore_at(store, dir, seq).await.map(Some)
+    let Some(newest) = newest(store).await? else { return Ok(None) };
+    restore_at(store, dir, newest).await.map(Some)
 }
 
-async fn restore_at(store: &Store, dir: &FsPath, seq: u64) -> Result<PathBuf> {
-    let packed = whole(store, &snapshot_path(seq)).await?;
+async fn restore_at(store: &Store, dir: &FsPath, Newest { seq, packed }: Newest) -> Result<PathBuf> {
+    let packed = match packed {
+        Some(packed) => packed,
+        None => whole(store, &snapshot_path(seq)).await?,
+    };
     let file = dir.join("catalog.sqlite");
     let target = file.clone();
     blocking(move || std::fs::write(&target, unpack(&packed)?)).await?;
@@ -227,21 +240,31 @@ async fn restore_at(store: &Store, dir: &FsPath, seq: u64) -> Result<PathBuf> {
     Ok(file)
 }
 
-/// The seq of the store's newest snapshot, if any: what `recover` restores. Read it while the
-/// store lease is being taken, so the two cost one round trip.
-pub async fn newest(store: &Store) -> Result<Option<u64>> {
-    Ok(head(store).await?.map(|h| h.0))
+/// The store's newest snapshot, if any: what `recover` restores. Read it while the store lease is
+/// being taken, so the two cost one round trip.
+pub struct Newest {
+    pub seq: u64,
+    /// The snapshot itself, when the copy read beside the head is of `seq`.
+    packed: Option<Bytes>,
+}
+
+pub async fn newest(store: &Store) -> Result<Option<Newest>> {
+    let (lance, path) = (store.lance(), latest_path());
+    let (head, copy) = futures::try_join!(head(store), read_tagged(lance.inner.as_ref(), &path))?;
+    let Some((seq, _)) = head else { return Ok(None) };
+    let packed = copy.and_then(|(b, _)| (b.len() >= 8 && b[..8] == seq.to_le_bytes()).then(|| b.slice(8..)));
+    Ok(Some(Newest { seq, packed }))
 }
 
 /// A fresh host's catalog: when SQLite catalog `cat` holds nothing yet and the store has a
 /// snapshot (`newest`), that snapshot replaces its file and `reconcile` re-adopts the rounds
 /// after it; any other catalog comes back as it is.
-pub async fn recover(cat: Catalog, store: &Store, newest: Option<u64>) -> Result<Catalog> {
+pub async fn recover(cat: Catalog, store: &Store, newest: Option<Newest>) -> Result<Catalog> {
     let Pool::Lite(pool) = &cat.pool else { return Ok(cat) };
     let used = "SELECT (SELECT count(*) FROM counters) + (SELECT count(*) FROM tables)
         + (SELECT count(*) FROM tokens) + (SELECT count(*) FROM jobs)";
     let (n,): (i64,) = query_as(used).fetch_one(pool).await.ctx("recover")?;
-    let Some(seq) = newest.filter(|_| n == 0) else { return Ok(cat) };
+    let Some(newest) = newest.filter(|_| n == 0) else { return Ok(cat) };
     let (_, _, file): (i64, String, String) =
         query_as("PRAGMA database_list").fetch_one(pool).await.ctx("recover")?;
     pool.close().await;
@@ -250,7 +273,7 @@ pub async fn recover(cat: Catalog, store: &Store, newest: Option<u64>) -> Result
         let _ = std::fs::remove_file(format!("{}{end}", file.display()));
     }
     let dir = file.parent().ok_or_else(|| Error::Invalid(format!("catalog {}", file.display())))?;
-    let restored = restore_at(store, dir, seq).await?;
+    let restored = restore_at(store, dir, newest).await?;
     if restored != file {
         return Err(Error::Invalid(format!("restore wrote {restored:?}, the catalog is {file:?}")));
     }

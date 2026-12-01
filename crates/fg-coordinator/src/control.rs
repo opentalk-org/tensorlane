@@ -378,10 +378,7 @@ impl Shared {
         name: &str,
         org: Option<&str>,
     ) -> Result<()> {
-        let org = match org {
-            Some(o) => o.to_owned(),
-            None => fg_store::serve::org(&self.catalog).await?,
-        };
+        let org = if let Some(o) = org { o.to_owned() } else { fg_store::serve::org(&self.catalog).await? };
         let (filter, binds) = (Some(format!("org = ? AND {column} = ?")), vec![org.into(), name.into()]);
         let q = fg_model::record::Query { filter, binds, ..Default::default() };
         match self.catalog.delete::<R>(q).await? {

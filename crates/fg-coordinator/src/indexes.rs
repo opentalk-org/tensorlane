@@ -187,6 +187,13 @@ pub(crate) async fn define_writer(
                 "table {table} holds literal rows; it takes no writer"
             )));
         }
+        // Declared by name only: its writers make it an op output.
+        Some(x) if x.kind == fg_model::record::TableKind::Editable => {
+            catalog
+                .put(&[fg_model::record::Table { kind: fg_model::record::TableKind::Op, ..x.clone() }])
+                .await?;
+            x.id
+        }
         Some(x) => x.id,
         None => catalog.table(table, fg_model::record::TableKind::Op).await?,
     };

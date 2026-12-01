@@ -44,7 +44,7 @@ async fn a_rerun_starts_its_stored_chains_where_they_stopped() {
     run(&c).await;
     let (_s, again) = lease(&n).await;
     let [start] = &again.state.chains[..] else { panic!("one stored chain: {:?}", again.state.chains) };
-    assert_eq!((start.call_key, start.block, start.from, &start.links[..]), (call_key, 5, 2, &links[1..]));
+    assert_eq!((start.call_key, start.block, start.from, &start.links[..]), (call_key, 5, 2, &links[..]));
     assert!(start.state_at.iter().all(Option::is_some), "every link's checkpoint is located");
 }
 
@@ -65,9 +65,10 @@ async fn a_warm_rerun_of_a_returned_stream_makes_no_lease() {
     g.nodes.insert(Name::Rows("r".into()), node);
     g.targets.insert(Target::Table("r".into()));
     let leased = |job| c.0.fleet.lock().unwrap().waiting.iter().flatten().any(|l| l.job == job);
-    let submit = async || {
+    let submit = async |limit| {
+        let options = fg_model::rpc::RunOptions { limit, ..Default::default() };
         let Reply::Job(job) = c
-            .control(Rpc::Run(Box::new(Submit { ir: g.encode(), ..Default::default() })), vec![])
+            .control(Rpc::Run(Box::new(Submit { ir: g.encode(), options, ..Default::default() })), vec![])
             .await
             .unwrap()
             .reply
@@ -76,7 +77,7 @@ async fn a_warm_rerun_of_a_returned_stream_makes_no_lease() {
         };
         job
     };
-    let first = submit().await; // creates r
+    let first = submit(None).await; // creates r
     assert!(leased(first), "no chain yet: it runs");
     c.cancel(first).await;
     let (t, r) = (
@@ -114,17 +115,18 @@ async fn a_warm_rerun_of_a_returned_stream_makes_no_lease() {
     };
     // Its last link read t at an older version: t changed since, so it runs.
     c.0.catalog.put(&[link(head - 1)]).await.unwrap();
-    let stale = submit().await;
+    let stale = submit(None).await;
     assert!(leased(stale), "a changed input runs the stream");
     c.cancel(stale).await;
     c.0.catalog.put(&[link(head)]).await.unwrap();
     s.faults.take_requests();
-    let warm = submit().await;
+    let warm = submit(None).await;
     assert!(!leased(warm), "no lease");
     let ten = std::time::Duration::from_secs(10);
     let done = tokio::time::timeout(ten, c.wait(warm)).await.expect("nothing to wait for").unwrap();
     assert_eq!(done, fg_model::record::JobState::Succeeded);
     assert_eq!(s.faults.take_requests(), [], "no store request");
+    assert!(leased(submit(Some(3)).await), "the chain ran without limit=: limit=3 runs it");
 }
 
 #[tokio::test]

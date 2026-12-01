@@ -69,6 +69,25 @@ pub async fn retry<T, F: Future<Output = Result<T>>>(b: &Backoff, mut f: impl Fn
 /// A table's head manifest and the one before it.
 type Heads = [Option<Arc<Manifest>>; 2];
 
+/// The Lance versions live leases read, counted, and the two newest notified per table.
+type Pinned = (HashMap<(TableId, u64), usize>, HashMap<TableId, [u64; 2]>);
+
+/// A live lease's versions (`Store::pin_manifests`), unpinned when dropped.
+pub struct Pins(Arc<Mutex<Pinned>>, Vec<(TableId, u64)>);
+
+impl Drop for Pins {
+    fn drop(&mut self) {
+        let mut pinned = self.0.lock().unwrap();
+        for v in &self.1 {
+            let n = pinned.0.get_mut(v).expect("a pin is counted");
+            *n -= 1;
+            if *n == 0 {
+                pinned.0.remove(v);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
     /// Key-map footers of the runs probed so far, by path: the fence keys stay in memory.
@@ -78,6 +97,8 @@ pub struct Store {
     heads: Arc<Mutex<HashMap<TableId, Heads>>>,
     /// Committed cell runs and manifests read here, decoded: neither ever changes.
     pub(crate) runs: Arc<Memo<Decoded>>,
+    /// The manifests `release_manifests` keeps.
+    pinned: Arc<Mutex<Pinned>>,
     /// The project `lease::claim` found or made the root's: a marker never changes.
     pub(crate) claimed: Arc<std::sync::OnceLock<String>>,
     pub(crate) inner: Arc<dyn ObjectStore>,
@@ -91,6 +112,10 @@ pub struct Store {
     /// The node's disk over `router`: `keep_local` tables' uploads stay on it.
     local: crate::local::Local,
 }
+
+/// Lance's caches per store: no index cache (fieldgraph keeps no Lance index) and file metadata
+/// within this many bytes; Lance's defaults (6 GiB and 1 GiB) let a long run's process grow.
+const LANCE_METADATA: usize = 64 << 20;
 
 impl Store {
     /// The store at `url` (`file://`, `s3://`, `gs://`, ...), configured from the environment
@@ -124,13 +149,14 @@ impl Store {
             router,
             url,
             lance: Arc::new(lance),
-            session: Arc::default(),
+            session: Arc::new(Session::new(0, LANCE_METADATA, Arc::default())),
             window: Arc::new(Semaphore::new(WINDOW_FLOOR as usize)),
             cache: None,
             local,
             footers: Arc::default(),
             heads: Arc::default(),
             runs: Arc::new(Memo { budget: MEMO, held: Mutex::default() }),
+            pinned: Arc::default(),
             claimed: Arc::default(),
         })
     }
@@ -175,6 +201,41 @@ impl Store {
             Some(m) => Ok(m),
             None => Ok(self.dataset(t, version).await?.manifest.clone()),
         }
+    }
+
+    /// Keeps the decoded manifests of the versions `lance` while the guard lives.
+    pub fn pin_manifests(&self, lance: &[(TableId, u64)]) -> Pins {
+        let mut pinned = self.pinned.lock().unwrap();
+        lance.iter().for_each(|v| *pinned.0.entry(*v).or_default() += 1);
+        Pins(self.pinned.clone(), lance.to_vec())
+    }
+
+    /// `t` is at Lance version `v` now: its decoded manifests go but for the versions a live lease
+    /// pins and the two newest notified (a follow lease diffs the one it read against the new one).
+    /// A reader behind them reads its manifest again.
+    pub fn release_manifests(&self, t: TableId, v: u64) {
+        let keep: Vec<String> = {
+            let (pins, newest) = &mut *self.pinned.lock().unwrap();
+            let n = newest.entry(t).or_default();
+            *n = if v > n[0] { [v, n[0]] } else { *n };
+            let base = Path::from(self.table_path(t));
+            let pinned = pins.keys().filter(|p| p.0 == t).map(|p| p.1).chain(*n);
+            pinned
+                .map(|v| {
+                    lance_table::io::commit::ManifestNamingScheme::V2.manifest_path(&base, v).to_string()
+                })
+                .collect()
+        };
+        let prefix = format!("{}/_versions/", self.table_path(t));
+        let (order, map, used) = &mut *self.runs.held.lock().unwrap();
+        order.retain(|(k, n)| {
+            let gone = k.starts_with(&prefix) && !keep.contains(k);
+            if gone {
+                map.remove(k);
+                *used -= n;
+            }
+            !gone
+        });
     }
 
     /// `m` is the head of `t` now.

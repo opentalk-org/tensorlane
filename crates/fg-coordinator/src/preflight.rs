@@ -9,7 +9,7 @@
 //!
 //! Admission, before any stream of a TCP link: its token (`admit`).
 
-use crate::placement::{Offer, Procs, fits};
+use crate::placement::{Offer, Procs, admits, fits, need};
 use fg_logic::ir::{GraphSpec, Node, Param};
 use fg_model::rpc::WorkerDef;
 use std::collections::BTreeSet;
@@ -18,6 +18,8 @@ use std::collections::BTreeSet;
 pub enum Finding {
     Fail(String),
     Warn(String),
+    /// Worker NAME waits for a node that holds it (design.md §2): its `fg.workers` row says why.
+    Wait(String, String),
 }
 
 /// What preflight reads: the secrets that are set and open, and the nodes' total capacities.
@@ -88,10 +90,13 @@ pub fn check(
             (false, true) => {
                 out.push(Finding::Warn(format!("no node is connected yet to run worker {:?}", w.name)))
             }
-            (false, false) => out.push(Finding::Fail(format!(
-                "worker {:?} needs cpu {}, gpu {}, memory {:?}, hosts {:?}: no node has that",
-                w.name, w.cpu, w.gpu, w.memory, w.hosts
-            ))),
+            (false, false) => out.push(match short(&facts.nodes, w, version) {
+                Some(why) => Finding::Wait(w.name.clone(), why),
+                None => Finding::Fail(format!(
+                    "worker {:?} needs cpu {}, gpu {}, memory {:?}, hosts {:?}: no node has that",
+                    w.name, w.cpu, w.gpu, w.memory, w.hosts
+                )),
+            }),
         }
         if let Some(dir) = w.env.as_deref().filter(|e| e.starts_with('/'))
             && !dir_exists(dir)
@@ -102,13 +107,73 @@ pub fn check(
     out
 }
 
+/// Why no node that may run `w` holds it, or `None` when no node may run it (hosts, version).
+fn short(nodes: &[Offer], w: &WorkerDef, version: &str) -> Option<String> {
+    let may: Vec<&Offer> = nodes.iter().filter(|n| admits(n, std::slice::from_ref(w), version)).collect();
+    let most = |f: fn(&Offer) -> f64| {
+        may.iter().map(|o| f(o)).fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))))
+    };
+    let (cpu, gpu, memory) = need(std::slice::from_ref(w), 1);
+    let gb = |b: f64| format!("{:.1}GB", b / 1e9);
+    match (most(|o| o.memory as f64)?, memory) {
+        (m, Some(need)) if need as f64 > m => {
+            Some(format!("memory: needs {}, the largest node has {}", w.memory, gb(m)))
+        }
+        _ if gpu > most(|o| o.gpu)? => {
+            Some(format!("gpu: needs {gpu}, the largest node has {}", most(|o| o.gpu)?))
+        }
+        _ if cpu > most(|o| o.cpu)? => {
+            Some(format!("cpu: needs {cpu}, the largest node has {}", most(|o| o.cpu)?))
+        }
+        _ => Some(format!(
+            "capacity: {} processes need cpu {cpu}, gpu {gpu}, memory {:?} on one node",
+            w.count, w.memory
+        )),
+    }
+}
+
+/// Records each waiting worker in `fg.workers`, then the failures of `findings` as an error.
+pub(crate) async fn settle(
+    s: &crate::Shared,
+    findings: &[Finding],
+    workers: &[WorkerDef],
+) -> fg_model::Result<()> {
+    let row = |name: &str, why: &str| {
+        let def = workers.iter().find(|w| w.name == name)?;
+        let ops: Vec<&str> = def.ops.iter().map(|o| o.op.as_str()).collect();
+        Some(fg_model::fleet::Worker {
+            node_id: String::new(),
+            process: 0,
+            name: name.into(),
+            env: def.env.clone(),
+            cpu: def.cpu,
+            gpu: def.gpu,
+            memory: def.memory.clone(),
+            ops: serde_json::to_string(&ops).expect("names serialize"),
+            transport: String::new(),
+            started: crate::jobs::now(),
+            alive: false,
+            status: "waiting".into(),
+            reason: Some(why.into()),
+        })
+    };
+    let waiting: Vec<_> = findings
+        .iter()
+        .filter_map(|f| if let Finding::Wait(n, why) = f { row(n, why) } else { None })
+        .collect();
+    if !waiting.is_empty() {
+        s.catalog.put(&waiting).await?;
+    }
+    failures(findings).map_or(Ok(()), |why| Err(fg_model::Error::Invalid(why)))
+}
+
 /// The failures of `findings` as one error text, or `None`.
 pub fn failures(findings: &[Finding]) -> Option<String> {
     let fails: Vec<&str> = findings
         .iter()
         .filter_map(|f| match f {
             Finding::Fail(why) => Some(why.as_str()),
-            Finding::Warn(_) => None,
+            Finding::Warn(_) | Finding::Wait(..) => None,
         })
         .collect();
     (!fails.is_empty()).then(|| format!("preflight: {}", fails.join("; ")))

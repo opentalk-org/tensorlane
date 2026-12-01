@@ -105,3 +105,40 @@ async fn a_live_input_never_holds_its_writers_back_and_spills_past_its_credit() 
     );
     assert!(!dir.path().join("live-1.spill").exists(), "read back whole, the spill goes");
 }
+
+#[tokio::test]
+async fn a_row_and_its_cell_from_two_writers_at_one_position_go_as_one_row() {
+    use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray, cast::AsArray, types::Int64Type};
+    use std::sync::Arc;
+    let ((tx, rx), (out, mut events)) = (mpsc::channel(16), mpsc::channel(16));
+    let live = live::Live { rx, writers: vec![GenId(1), GenId(2)], ordered: true, marks: true };
+    tokio::spawn(merge::follow(vec![(TableId(1), None, live::Edge::new(live, None, false))], out, None));
+    // Writer 1 adds rows a, b with no cell yet; writer 2 computes their `x`, at the same positions.
+    let pos = rows(&["a", "b"], &[1, 2])["_pos"].clone();
+    let id: ArrayRef = Arc::new(StringArray::from(vec!["a", "b"]));
+    let (none, x): (ArrayRef, ArrayRef) =
+        (Arc::new(Int64Array::from(vec![None, None])), Arc::new(Int64Array::from(vec![10, 20])));
+    let added = RecordBatch::try_from_iter([("_id", id), ("_pos", pos.clone()), ("x", none)]).unwrap();
+    let cells = RecordBatch::try_from_iter([("_pos", pos), ("x", x)]).unwrap();
+    tx.send(Ok((GenId(1), Msg::Rows { batch: added, file: FileId(9) }))).await.unwrap();
+    tx.send(Ok((GenId(2), Msg::Rows { batch: cells, file: FileId(8) }))).await.unwrap();
+    for w in [1, 2] {
+        tx.send(Ok((GenId(w), Msg::Mark(Mark::End)))).await.unwrap();
+    }
+    let mut got = vec![];
+    while let Some(ev) = events.recv().await {
+        match ev.unwrap().msg {
+            Msg::Rows { batch, .. } => {
+                let ids: Vec<Option<String>> = match batch.column_by_name("_id") {
+                    Some(c) => c.as_string::<i32>().iter().map(|v| v.map(String::from)).collect(),
+                    None => vec![None; batch.num_rows()],
+                };
+                got.extend(ids.into_iter().zip(batch["x"].as_primitive::<Int64Type>().iter()));
+            }
+            Msg::Mark(Mark::End) => break,
+            _ => {}
+        }
+    }
+    let want = vec![(Some("a".to_string()), Some(10)), (Some("b".to_string()), Some(20))];
+    assert_eq!(got, want, "one row per position, with the cell its other writer sent");
+}

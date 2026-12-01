@@ -1,19 +1,22 @@
 //! `count=N` ranks (core-model §4). A rows op's rank r is a lease of its own whose chain reads
-//! input rows j ≡ r mod N (`Rank`). A multi-rank actor runs in its one lease with a process per
-//! rank (`Ranks`): each call goes to every rank and rank 0 replies; the first rank to die breaks
-//! the group, and the actor restarts every rank from its last checkpoint.
+//! input rows j ≡ r mod N (`Rank`). So is an actor's: the handle sends each call to every rank
+//! and rank 0 replies and logs (`Quiet` drops the other ranks' writes). A rank's process opens
+//! once (`Once`): its death ends the lease, and the coordinator relets the whole group from the
+//! last checkpoint with fresh `PEERS` (`groups::rank_failed`).
 
-use crate::bucket::{Host, Reply};
+use crate::bucket::{self, Host, Out, Reply};
 use crate::engine::{Driver, Event, InputSpec, Sink};
 use crate::range::Range;
-use arrow_array::UInt32Array;
-use fg_model::ids::TableId;
+use arrow_array::{RecordBatch, UInt32Array};
+use fg_model::formats::Loc;
+use fg_model::ids::{FileId, TableId};
 use fg_model::wire::{Call, Init, Msg};
 use fg_model::{Error, Result};
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use lance::deps::datafusion::arrow::compute::take_record_batch;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -53,30 +56,59 @@ impl Driver for Rank {
     }
 }
 
-/// The hosts of an actor's ranks, a process each; rank 0's serves all but `actor`.
-pub(crate) struct Ranks(pub(crate) Vec<Arc<dyn Host>>);
+/// A rank's host: its actor process opens once, so a dead rank fails its lease, as collectives
+/// keep per-process state.
+pub(crate) struct Once(pub(crate) Arc<dyn Host>, pub(crate) AtomicBool);
 
-impl Host for Ranks {
+impl Host for Once {
     fn call(&self, call: Call) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
-        self.0[0].call(call)
+        self.0.call(call)
     }
     fn blob<'a>(&'a self, hash: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
-        self.0[0].blob(hash)
+        self.0.blob(hash)
     }
     fn rescan(&self, table: TableId) -> BoxStream<'static, Result<Msg>> {
-        self.0[0].rescan(table)
+        self.0.rescan(table)
     }
-    /// Opens the actor on every rank.
     fn actor(&self, init: Init) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
-        Box::pin(async move {
-            let opened = futures::future::try_join_all(self.0.iter().map(|h| h.actor(init.clone()))).await?;
-            Ok(Box::new(Group::new(opened)) as Box<dyn Reply>)
-        })
+        match self.1.swap(true, Relaxed) {
+            false => Box::pin(async move {
+                Ok(Box::new(Group::new(vec![self.0.actor(init).await?])) as Box<dyn Reply>)
+            }),
+            true => Box::pin(std::future::ready(Err(Error::Transient("a rank of the actor died".into())))),
+        }
     }
 }
 
-/// An actor's streams on its ranks: a send goes to all, rank 0's messages are the replies and
-/// the others' are drained; the first stream to end or break marks the group dead.
+/// The sink of an actor's rank above 0: it runs every call, and rank 0 alone logs them.
+pub(crate) struct Quiet<'a>(pub(crate) &'a mut dyn bucket::Sink);
+
+impl bucket::Sink for Quiet<'_> {
+    fn rows(&mut self, batch: RecordBatch) -> BoxFuture<'_, Result<Loc>> {
+        let loc = Loc { file: FileId(0), row: 0, n: batch.num_rows() as u32 };
+        Box::pin(std::future::ready(Ok(loc)))
+    }
+    fn blob(&mut self, _: Vec<u8>) -> BoxFuture<'_, Result<String>> {
+        Box::pin(std::future::ready(Ok(String::new())))
+    }
+    fn put(&mut self, _: Out) {}
+    fn commit(&mut self) -> BoxFuture<'_, Result<()>> {
+        self.0.commit()
+    }
+    fn due(&mut self) -> BoxFuture<'_, ()> {
+        self.0.due()
+    }
+    fn flush(&mut self) -> BoxFuture<'_, Result<()>> {
+        self.0.flush()
+    }
+    fn landed(&mut self, reply: RecordBatch) -> BoxFuture<'_, Result<RecordBatch>> {
+        self.0.landed(reply)
+    }
+}
+
+/// A rank's actor stream, read by a task so a break is seen while idle (`Reply::broken`): a
+/// send goes to all its streams, the first one's messages are the replies, the others' are
+/// drained, and the first to end or break marks it dead.
 struct Group {
     ranks: Vec<Arc<dyn Reply>>,
     replies: tokio::sync::Mutex<mpsc::Receiver<Result<Option<Msg>>>>,

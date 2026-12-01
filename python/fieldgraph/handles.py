@@ -187,7 +187,7 @@ class Actor:
         self._project, self._name, self._op, self._idle = project, name, op, idle
         self._sent: list[Future] = []  # since the last stop
         self._bundle: tuple[str, Any] | None = None
-        self._lock, self._timer = threading.RLock(), None
+        self._lock, self._timer, self._watching = threading.RLock(), None, False
 
     def __getattr__(self, method: str) -> Callable[..., "Future"]:
         if method.startswith("_") or not callable(getattr(self._op.fn, method, None)):
@@ -243,25 +243,33 @@ class Actor:
             self._sent = []
 
     def _idle_after(self, last: "Future") -> None:
-        """Stops the actor `idle` seconds after `last` is answered, if no call came meanwhile."""
+        """Stops the actor `idle` seconds after its last call is answered, if no call came
+        meanwhile. One thread waits for the last call sent, whatever the number of calls."""
         if self._timer is not None:
             self._timer.cancel()
-        if self._idle is None:
+        if self._idle is None or self._watching:
             return
+        self._watching = True
 
-        def check() -> None:
+        def check(last: "Future") -> None:
             with self._lock:
                 if self._sent and self._sent[-1] is last and not self._unsaved():
                     self._stop()
 
         def answered() -> None:
-            with contextlib.suppress(Exception):  # a raised call is answered too
-                last.result()
-            with self._lock:
-                if self._sent and self._sent[-1] is last:
-                    self._timer = threading.Timer(self._idle, check)
-                    self._timer.daemon = True
-                    self._timer.start()
+            while True:
+                with self._lock:
+                    last = self._sent[-1] if self._sent else None
+                with contextlib.suppress(Exception):  # a raised call is answered too
+                    last is None or last.result()
+                with self._lock:
+                    if not self._sent or self._sent[-1] is last:
+                        self._watching = False
+                        if last is not None:
+                            self._timer = threading.Timer(self._idle, check, (last,))
+                            self._timer.daemon = True
+                            self._timer.start()
+                        return
 
         threading.Thread(target=answered, daemon=True).start()
 

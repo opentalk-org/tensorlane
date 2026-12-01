@@ -119,7 +119,7 @@ pub(crate) async fn starts(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result
                 Decision::Hit | Decision::Covered => mine.len() as u64,
             },
         };
-        let links: Vec<LinkRecord> = mine.into_iter().filter(|l| l.k + 1 >= from).collect();
+        let links = mine; // every link: an edit in the lease may reopen one before `from`
         let hashes: Vec<&str> = links.iter().filter_map(|l| l.state.as_deref()).collect();
         let mut at = s.blobs_in(&hashes, crate::chains::Packs::Of(c.table_id)).await?.into_iter();
         let state_at = links.iter().map(|l| l.state.as_ref().and_then(|_| at.next().flatten())).collect();
@@ -198,7 +198,7 @@ pub(crate) async fn returned(
         return Ok(false);
     }
     let mut jobs: Vec<_> = chains.iter().map(|c| c.job).collect();
-    jobs.dedup(); // one job's chains are adjacent rows
+    jobs.dedup(); // a repeat left over costs one more read
     for job in jobs {
         let options = catalog.job(job).await?.map(|j| j.options).unwrap_or_default();
         let was = serde_json::from_str::<fg_model::rpc::RunOptions>(&options).ok().and_then(|o| o.limit);

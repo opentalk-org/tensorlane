@@ -104,3 +104,35 @@ async fn a_small_value_rides_its_record_with_no_blob() {
     let values = s.outs("Value");
     assert!(values.len() == 1 && values[0].contains("Inline"), "{values:?}");
 }
+#[tokio::test]
+async fn an_edit_of_a_row_a_closed_link_read_reopens_the_chain_at_that_link() {
+    // Rows 1..4 close links 0 (rows 1, 2) and 1 (rows 3, 4). An edit replaces row 1 (x = 7):
+    // the chain reopens at link 0 and reads 7, then 2..4 again from the store.
+    let (w, mut s) = (Arc::new(Worker::default()), Sunk::default());
+    let mut r = Range::new(spec(0, false), w.clone(), Start::default());
+    let end = Instant::now() + Duration::from_secs(5);
+    for x in 1..=4 {
+        r.feed(Event::Rows { input: 0, batch: rows(&[x]), file: FileId(100 + x as u64) }, &mut s)
+            .await
+            .unwrap();
+        while s.0.len() < x as usize {
+            assert!(Instant::now() < end, "row {x} not answered");
+            r.replies(&mut s, None).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+    }
+    assert_eq!(s.links().len(), 2, "two closed links");
+    let one = fg_model::ids::PosRange { lo: Pos(vec![0, 1]), hi: Pos(vec![0, 1]).successor() };
+    r.edited(0, &[one]).unwrap();
+    let (seven, at) = (rows(&[7]), rows(&[1]));
+    let cols =
+        [("x", seven.column(0).clone()), ("_pos", at.column(1).clone()), ("__fg_h", seven.column(2).clone())];
+    let edited = RecordBatch::try_from_iter(cols).unwrap();
+    r.feed(Event::Rows { input: 0, batch: edited, file: FileId(300) }, &mut s).await.unwrap();
+    r.round(&mut s).await.unwrap();
+    r.finish(&mut s).await.unwrap();
+    let ys: Vec<i64> = s.0.iter().map(|b| b["y"].as_primitive::<Int64Type>().value(0)).collect();
+    assert_eq!(ys, [10, 20, 30, 40, 70, 20, 30, 40], "the call ran again from link 0 over the edited row");
+    assert_eq!(w.0.lock().unwrap().len(), 2);
+    assert!(s.outs("Void").len() >= 2, "the closed links' old rows are voided: {:?}", s.outs("Void"));
+}

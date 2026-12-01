@@ -9,7 +9,7 @@ use fg_model::wire::{ActorCall, CallStats};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 /// One rank's process: it counts its inits, answers each actor call with its rank, and dies
 /// when `die` is notified (its open stream breaks, as a killed process's does).
@@ -53,13 +53,10 @@ impl Host for Proc {
     }
 }
 
-fn group(n: i64) -> (Ranks, Arc<AtomicUsize>, Vec<Arc<Notify>>) {
-    let (inits, dies): (_, Vec<_>) =
-        (Arc::new(AtomicUsize::new(0)), (0..n).map(|_| Arc::new(Notify::new())).collect());
-    let procs = (0..n).map(|rank| {
-        Arc::new(Proc { rank, inits: inits.clone(), die: dies[rank as usize].clone() }) as Arc<dyn Host>
-    });
-    (Ranks(procs.collect()), inits, dies)
+fn rank(rank: i64) -> (Arc<dyn Host>, Arc<AtomicUsize>, Arc<Notify>) {
+    let (inits, die) = (Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
+    let proc = Arc::new(Proc { rank, inits: inits.clone(), die: die.clone() });
+    (Arc::new(Once(proc, Default::default())), inits, die)
 }
 
 async fn within<T>(f: impl Future<Output = T>) -> T {
@@ -67,38 +64,10 @@ async fn within<T>(f: impl Future<Output = T>) -> T {
 }
 
 #[tokio::test]
-async fn a_multi_rank_actor_runs_each_call_on_every_rank_and_rank_zero_replies() {
-    let (ranks, inits, dies) = group(3);
-    let init = Init {
-        instance: Key([1; 16]),
-        entry: "m:C".into(),
-        seed: 0,
-        body: one("k", Int64Array::from(vec![1])),
-    };
-    let stream = ranks.actor(init).await.unwrap();
-    assert_eq!(inits.load(SeqCst), 3, "every rank inits");
-    stream
-        .send(Msg::ActorCall(ActorCall {
-            seq: 0,
-            method: "m".into(),
-            body: one("x", Int64Array::from(vec![1])),
-        }))
-        .await
-        .unwrap();
-    let Some(Msg::Return(r)) = within(stream.recv()).await.unwrap() else { panic!("a return") };
-    assert_eq!(r.body.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 0, "rank 0 replies");
-    assert!(matches!(within(stream.recv()).await, Ok(Some(Msg::Stats(_)))));
-    dies[2].notify_one();
-    within(stream.broken()).await;
-    assert!(within(stream.recv()).await.is_err(), "a dead rank breaks the group");
-}
-
-#[tokio::test]
-async fn an_idle_multi_rank_actor_restarts_every_rank_when_one_dies() {
-    let (ranks, inits, dies) = group(2);
+async fn a_dead_rank_fails_its_lease_so_the_group_is_relet_even_when_idle() {
+    let (host, inits, die) = rank(1);
     let op = OpSpec::new("C", Key([4; 16]), "test", "C");
-    let mut actor =
-        Actor::new(op, one("k", Int64Array::from(vec![1])), false, Arc::new(ranks), Start::default());
+    let mut actor = Actor::new(op, one("k", Int64Array::from(vec![1])), false, host, Start::default());
     let (asks, queue) = mpsc::channel(4);
     let serve = tokio::spawn(async move { actor.serve(queue, &mut Sunk::default()).await });
     let (tx, rx) = oneshot::channel();
@@ -106,13 +75,31 @@ async fn an_idle_multi_rank_actor_restarts_every_rank_when_one_dies() {
         .await
         .unwrap();
     assert!(matches!(within(rx).await, Ok(Msg::Return(_))), "answered");
-    dies[0].notify_one();
-    within(async {
-        while inits.load(SeqCst) < 4 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await;
+    die.notify_one();
+    let ended = within(serve).await.unwrap();
+    assert!(matches!(ended, Err(Error::Transient(_))), "the lease fails: {ended:?}");
+    assert_eq!(inits.load(SeqCst), 1, "a rank's process never restarts in its lease");
+}
+
+#[tokio::test]
+async fn a_rank_above_zero_runs_each_call_and_logs_nothing() {
+    let (host, inits, _die) = rank(1);
+    let op = OpSpec::new("C", Key([4; 16]), "test", "C");
+    let mut actor = Actor::new(op, one("k", Int64Array::from(vec![1])), false, host, Start::default());
+    let (asks, queue) = mpsc::channel(4);
+    let serve = tokio::spawn(async move {
+        let mut sunk = Sunk::default();
+        let served = actor.serve(queue, &mut Quiet(&mut sunk)).await;
+        served.map(|()| sunk)
+    });
+    let (tx, rx) = oneshot::channel();
+    asks.send((ActorCall { seq: 0, method: "m".into(), body: one("x", Int64Array::from(vec![1])) }, tx))
+        .await
+        .unwrap();
+    let Ok(Msg::Return(r)) = within(rx).await else { panic!("a return") };
+    assert_eq!(r.body.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 1, "rank 1 ran it");
     drop(asks);
-    within(serve).await.unwrap().unwrap();
+    let sunk = within(serve).await.unwrap().unwrap();
+    assert!(sunk.0.is_empty() && sunk.1.is_empty(), "rank 0 alone logs");
+    assert_eq!(inits.load(SeqCst), 1);
 }

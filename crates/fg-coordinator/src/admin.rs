@@ -159,10 +159,7 @@ impl Shared {
             true => None,
             false => Some(seal(self.key()?, body(rows)?.as_bytes())),
         };
-        let org = match org {
-            Some(o) => o.to_owned(),
-            None => fg_store::serve::org(&self.catalog).await?,
-        };
+        let org = if let Some(o) = org { o.to_owned() } else { fg_store::serve::org(&self.catalog).await? };
         let StoreOptions { endpoint, region, access_key, allow_http, default } = o;
         let row = StoreRow {
             org,

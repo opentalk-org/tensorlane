@@ -17,3 +17,16 @@ async fn table_options_persist_until_overridden() {
     assert_eq!(declare(None, None).await, (Some("rows".into()), true), "reopening keeps them");
     assert!(!declare(None, Some(false)).await.1);
 }
+
+/// A table declared by name only (`p.table("samples")`) and then given a writer is an op output:
+/// the job writing it asks for an Op table (a loop's `samples` failed "Editable, not Op").
+#[tokio::test]
+async fn a_name_only_table_given_a_writer_becomes_an_op_table() {
+    let (c, _s) = coordinator().await;
+    c.control(Rpc::Declare { table: "samples".into(), options: TableOptions::default() }, vec![])
+        .await
+        .unwrap();
+    crate::indexes::define_writer(&c.0.catalog, "samples", "explorer".into(), None).await.unwrap();
+    let kind = fg_model::record::TableKind::Op;
+    assert!(c.0.catalog.table("samples", kind).await.is_ok(), "the writer's table is an op output");
+}

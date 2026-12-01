@@ -80,12 +80,13 @@ fn offer(n: &NodeRef, leases: &HashMap<GenId, Held>) -> Offer {
     for (c, g, m) in held.map(|l| need(&l.env.workers, Procs::of(l).most())) {
         (cpu, gpu, memory) = (cpu - c, gpu - g, memory.saturating_sub(m.unwrap_or(0)));
     }
-    Offer { cpu, gpu, memory, labels: names(h), version: h.version.clone() }
+    Offer { cpu, gpu, memory, ..whole(h) }
 }
 
-/// What `hosts=` patterns match: the node's id, its host and its labels.
-fn names(h: &Hello) -> Vec<String> {
-    [&[h.node.clone(), h.host.clone()][..], &h.labels].concat()
+/// A node's whole capacity, from its Hello; `hosts=` patterns match its id, host and labels.
+fn whole(h: &Hello) -> Offer {
+    let labels = [&[h.node.clone(), h.host.clone()][..], &h.labels].concat();
+    Offer { cpu: h.cpu, gpu: h.gpu, memory: h.memory, labels, version: h.version.clone() }
 }
 
 impl NodeRef {
@@ -192,12 +193,7 @@ impl Fleet {
 
     /// Each node's whole capacity, from its Hello.
     pub(crate) fn capacities(&self) -> Vec<Offer> {
-        let hellos = self.nodes.values().filter_map(|n| n.hello.as_ref());
-        let offer = |h: &Hello| (h.cpu, h.gpu, h.memory, names(h), h.version.clone());
-        hellos
-            .map(offer)
-            .map(|(cpu, gpu, memory, labels, version)| Offer { cpu, gpu, memory, labels, version })
-            .collect()
+        self.nodes.values().filter_map(|n| n.hello.as_ref()).map(whole).collect()
     }
 
     /// The live leases, as `fg.nodes.leases` lists them: each region's rank, bucket and fragment
@@ -206,24 +202,17 @@ impl Fleet {
         let lease = |h: &Held| {
             let r = &h.lease.region;
             let set = |name: &str, (lo, hi): (u32, u32)| LeaseSet { set: name.into(), lo, hi };
-            let ids = r.fragments.as_ref().filter(|f| !f.is_empty());
-            let range = ids.map(|f| {
-                (
-                    f.iter().map(|i| i.0 as u32).min().unwrap_or(0),
-                    f.iter().map(|i| i.0 as u32).max().unwrap_or(0),
-                )
-            });
+            let ids = r.fragments.iter().flatten().map(|i| i.0 as u32);
+            let range = ids.clone().min().zip(ids.max());
             let sets = [
                 r.rank.map(|x| set("rank", x)),
                 r.bucket.map(|x| set("bucket", x)),
                 range.map(|x| set("fragments", x)),
             ];
-            let node = self.addr(h.node).0;
-            let (org, project) = (org.to_owned(), project.to_owned());
             NodeLease {
-                node,
-                org,
-                project,
+                node: self.addr(h.node).0,
+                org: org.to_owned(),
+                project: project.to_owned(),
                 job: h.lease.job,
                 generation: h.lease.generation.0,
                 sets: sets.into_iter().flatten().collect(),

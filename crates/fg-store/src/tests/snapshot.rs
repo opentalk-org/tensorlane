@@ -21,6 +21,22 @@ async fn head_advances_by_conditional_write_only() -> Result<()> {
 }
 
 #[tokio::test]
+async fn the_head_brings_its_snapshot_in_the_same_round_trip() -> Result<()> {
+    let (store, dir, fresh) = (Store::new(Arc::new(InMemory::new()), "memory:///")?, tempdir(), tempdir());
+    let cat = Catalog::open(dir.path().join("catalog.sqlite").to_str().unwrap()).await?;
+    cat.create_table("kept").await.and(snapshot(&cat, &store, 9).await)?;
+    snapshot(&cat, &store, 4).await?; // an older snapshot is not the head, nor its copy
+    let n = newest(&store).await?.unwrap();
+    assert!(n.seq == 9 && n.packed.is_some(), "read beside the head: {}", n.seq);
+    store.put(&latest_path(), Bytes::from([&3u64.to_le_bytes()[..], &b"stale"[..]].concat())).await?;
+    let n = newest(&store).await?.unwrap();
+    assert!(n.seq == 9 && n.packed.is_none(), "a copy of another seq is not taken");
+    let back = Catalog::open(fresh.path().join("catalog.sqlite").to_str().unwrap()).await?;
+    assert!(recover(back, &store, Some(n)).await?.table_id("kept").await?.is_some(), "the head's file then");
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_empty_catalog_recovers_from_the_head_and_a_used_one_stays() -> Result<()> {
     let (store, dir, other) = (Store::new(Arc::new(InMemory::new()), "memory:///")?, tempdir(), tempdir());
     let used = Catalog::open(other.path().join("catalog.sqlite").to_str().unwrap()).await?;

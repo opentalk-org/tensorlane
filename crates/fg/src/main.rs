@@ -223,14 +223,14 @@ async fn server(m: &ArgMatches) -> Result<()> {
     }
     let id = coordinator_id()?;
     let holder = fg_store::lease::Holder { id, addr: clients.addr(), clock: fg_store::lease::wall() };
-    // Nothing changes the store or the catalog before the lease is held; the snapshot's seq and
-    // the project roots are read meanwhile, then the projects restore beside the cluster.
-    let (lease, newest, dirs) = futures::join!(
+    // Nothing changes the store or the catalog before the lease is held; meanwhile the snapshot's
+    // seq is read and the projects restore (their catalogs are this host's, their claims creates).
+    let (lease, newest, warm) = futures::join!(
         fg_store::lease::acquire(&config.store, holder, force),
         fg_store::snapshot::newest(&config.store),
-        fg_store::placement::dirs(&config.store)
+        async { Ok::<_, Error>(fleet::warm(store, fg_store::placement::dirs(&config.store).await?)) }
     );
-    let (lease, warm) = (std::sync::Arc::new(lease?), fleet::warm(store, dirs?));
+    let (lease, warm) = (std::sync::Arc::new(lease?), warm?);
     config.catalog = fg_store::snapshot::recover(config.catalog, &config.store, newest?).await?;
     let (cat, owned) = (config.catalog.clone(), config.store.clone());
     // Nodes beat at least once per commit interval, so a short test interval also shortens leases.
@@ -351,7 +351,7 @@ fn interval(text: &str) -> Result<std::time::Duration> {
 /// `fg node`: serves the projects of the cluster at `--connect`, reading their data under
 /// `FG_STORE`, else where the server keeps them; `fg worker start NAME` (`hand`) runs one serving only worker NAME.
 async fn node(m: &ArgMatches, hand: Option<String>) -> Result<()> {
-    let (addr, cluster) = match m.subcommand_matches("join") {
+    let (addr, cluster) = match m.subcommand().filter(|(name, _)| *name == "join").map(|(_, j)| j) {
         Some(j) => joined(j.get_one::<String>("uri").expect("required")).await?,
         None => {
             let addr = m

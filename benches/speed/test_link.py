@@ -109,8 +109,12 @@ def netem(home: str) -> dict:
         for loss in ("0%", "0.5%"):  # 0.5% each way: about 1% of round trips lose a packet
             tc = f"tc qdisc replace dev lo root netem delay {int(RTT * 500)}ms loss {loss}"
             subprocess.run(tc.split(), check=True)
-            pairs = [(timed(lambda: q.get(col), repeat=1), fetch()) for _ in range(SAMPLES + 1)][1:]
-            link, tcp = ([round(p[i], 3) for p in pairs] for i in (0, 1))
+            link, tcp = [], []
+            for k in range(SAMPLES + 1):  # the first pair warms up
+                pair = timed(lambda: q.get(col), repeat=1), fetch()
+                if k:
+                    link.append(round(pair[0], 3))
+                    tcp.append(round(pair[1], 3))
             out[loss] = {
                 "link": statistics.median(link),
                 "tcp": statistics.median(tcp),

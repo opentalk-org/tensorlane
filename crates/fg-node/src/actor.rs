@@ -7,8 +7,8 @@
 //! the last checkpoint; an explicit stop with calls after it names them. When the process dies,
 //! every call in flight fails at once; the actor restarts from the last checkpoint
 //! (`Class(**init, resume=…)`, or fresh without `resume=`) under a new generation, `seq`
-//! continues, and no later call carries the crash. A multi-rank actor (`ranks::Ranks`) restarts
-//! as soon as a rank dies, even when idle.
+//! continues, and no later call carries the crash. A rank of a `count=N` actor instead fails its
+//! lease as soon as it dies, even when idle (`ranks::Once`), so its group is relet.
 
 use crate::chain::{Chain, Start};
 use crate::range::{Host, Out, Reply, Sink};
@@ -292,7 +292,7 @@ impl Actor {
                         None => break,
                     },
                     () = broken => {
-                        self.crashed(); // a rank died while idle: every rank starts again now
+                        self.crashed(); // died while idle: a rank's ends its lease (`ranks::Once`)
                         self.stream = Some(self.open().await?.into());
                         continue;
                     }

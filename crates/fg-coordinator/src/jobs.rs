@@ -285,7 +285,7 @@ impl Shared {
         let facts = preflight::Facts { secrets: self.open_secrets().await?.into_keys().collect(), nodes };
         let dir = |d: &str| std::path::Path::new(d).is_dir();
         let findings = preflight::check(graph, workers, &facts, crate::leases::VERSION, dir);
-        preflight::failures(&findings).map_or(Ok(()), |why| Err(Error::Invalid(why)))
+        preflight::settle(self, &findings, workers).await
     }
 
     /// Records the changed recipes, then the job with its grants (blocks and id blocks persisted
@@ -346,8 +346,6 @@ impl Shared {
                 let ids = files.iter().filter(live).map(|f| f.id).collect();
                 fragments = submit.options.limit.is_none().then_some(ids);
             }
-            let (generation, mut ids) = (self.blocks.generation().await?, IdGrant::default());
-            let first = self.blocks.ids(&mut ids).await?;
             let mut env = facts::env(&plan.graph, &names, submit);
             if let Some(hash) = &env.bundle {
                 let at = self.blob_at(hash).await?;
@@ -360,11 +358,10 @@ impl Shared {
             let options = crate::options::lease_options(options, &plan.graph, &names).await?;
             let n = crate::groups::size(&plan.graph, &names, &env.workers);
             let (op_keys, ticket) = (facts::op_keys(&plan.graph, &names), crate::chains::ticket(&names));
-            let block = self.blocks.block(t).await?;
             let ir = LeaseIr { graph: plan.graph.clone(), run: names, read: vec![] }.encode();
-            let mut lease = Lease::new(job, generation, t, Work::Graph(ir), first);
-            (lease.heads, lease.blocks, lease.region.session) = (heads.clone(), block..block + 1, ticket);
-            lease.system = self.system_blocks().await?;
+            let mut lease = Lease::new(job, fg_model::ids::GenId(0), t, Work::Graph(ir), 0..0);
+            let ids = self.regen(&mut lease).await?;
+            (lease.heads, lease.region.session) = (heads.clone(), ticket);
             lease.lance = facts::lance(&self.catalog, &heads).await?;
             let columns = columns.unwrap_or_default();
             lease.state = facts::lease_state(&self.catalog, t, &heads, &columns, &op_keys).await?;
@@ -381,16 +378,8 @@ impl Shared {
         }
         let ops = facts::ops(submit, record.id).into_iter();
         let ops = ops.map(|o| (fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Op(o)));
-        crate::blocks::defer(
-            self,
-            std::iter::once((
-                fg_store::reconcile::PROJECT,
-                fg_store::reconcile::CatalogEdit::Job(record.clone()),
-            ))
-            .chain(ops)
-            .collect(),
-        )
-        .await?;
+        let this = (fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Job(record.clone()));
+        crate::blocks::defer(self, std::iter::once(this).chain(ops).collect()).await?;
         Ok(grants)
     }
 }

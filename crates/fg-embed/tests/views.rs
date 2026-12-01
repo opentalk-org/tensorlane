@@ -3,7 +3,7 @@
 use arrow_array::builder::{ListBuilder, NullBuilder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
-use arrow_array::{ArrayRef, Int64Array, ListArray, RecordBatch, StringArray};
+use arrow_array::{ArrayRef, Float64Array, Int64Array, ListArray, RecordBatch, StringArray};
 use fg_embed::{Config, Embed};
 use fg_link::Link;
 use fg_logic::ir::{GraphSpec, OpSpec};
@@ -36,6 +36,14 @@ async fn worker() {
                         x.iter().map(|x| x.map(|x| if x < 1000 { vec![] } else { vec![Some(x + 1)] })),
                     )),
                     _ => y,
+                };
+                // `wide` gives ints below 1000 and, in a call that reaches 1000, floats (`x + 0.5` from 1000).
+                let y: ArrayRef = match call.entry == "wide" && x.iter().any(|x| x.is_some_and(|x| x >= 1000))
+                {
+                    true => Arc::new(Float64Array::from_iter(
+                        x.iter().map(|x| x.map(|x| if x < 1000 { (x + 1) as f64 } else { x as f64 + 0.5 })),
+                    )),
+                    false => y,
                 };
                 stream.send(Msg::Batch(RecordBatch::try_from_iter([("y", y)]).unwrap())).await.unwrap();
                 stream.send(Msg::Mark(Mark::End)).await.unwrap();
@@ -83,6 +91,11 @@ async fn a_view_types_a_list_column_by_its_first_item() {
     view_of("a_view_types_a_list_column_by_its_first_item", "list").await;
 }
 
+#[tokio::test]
+async fn a_view_widens_a_column_that_later_holds_floats() {
+    view_of("a_view_widens_a_column_that_later_holds_floats", "wide").await;
+}
+
 /// `o`: a view of a column `op` computes in the same job; below 1000, `late` gives NULL and
 /// `list` an empty list.
 async fn view_of(test: &str, op: &str) {
@@ -104,11 +117,17 @@ async fn view_of(test: &str, op: &str) {
     let job = p.run(&g).await.unwrap();
     let state = p.wait(&job).await.unwrap();
     assert_eq!(state, JobState::Succeeded, "{:?}", texts(&p, "SELECT message FROM fg.errors").await);
-    let got = texts(&p, "SELECT CAST(v AS VARCHAR) FROM o ORDER BY _pos").await;
+    let q = match op {
+        "wide" => "SELECT CAST(CAST(v * 2 AS BIGINT) AS VARCHAR) FROM o ORDER BY _pos",
+        _ => "SELECT CAST(v AS VARCHAR) FROM o ORDER BY _pos",
+    };
+    let got = texts(&p, q).await;
     let want = (0..n).map(|x| match (op, x < 1000) {
         ("late", true) => "-".into(),
         ("list", true) => "[]".into(),
         ("list", false) => format!("[{}]", x + 1),
+        ("wide", true) => (2 * (x + 1)).to_string(),
+        ("wide", false) => (2 * x + 1).to_string(),
         _ => (x + 1).to_string(),
     });
     assert_eq!(got, want.collect::<Vec<_>>(), "every row's cell, in order");

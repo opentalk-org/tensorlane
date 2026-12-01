@@ -181,7 +181,7 @@ impl<'de> Deserialize<'de> for Base64 {
     }
 }
 
-/// A chain's restart point: decide's `From(from)`; `links` are its stored links `k >= from - 1`.
+/// A chain's restart point: decide's `From(from)`; `links` are all its stored links.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct ChainStart {
     pub call_key: Key,

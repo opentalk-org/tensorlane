@@ -59,8 +59,10 @@ pub(crate) async fn view(
         match followed && !name.contains(['@', '.']) {
             true => live.push((name.to_owned(), schema(store, at, (files, recipes), &declared).await?)),
             false => {
-                let fixed = fg_store::tables::provider(store, t, at.1, files, recipes, &declared);
-                drop(ctx.register_table(r.clone(), fixed.await?).map_err(df)?)
+                let fixed = fg_store::tables::provider(store, t, at.1, files, recipes, &declared).await?;
+                let fixed =
+                    if name.starts_with("fg.") { fg_store::system::full(name, fixed)? } else { fixed };
+                drop(ctx.register_table(r.clone(), fixed).map_err(df)?)
             }
         }
         tables.extend(live.last().filter(|l| l.0 == name).map(|_| t));

@@ -90,7 +90,7 @@ pub(crate) struct Expand {
     /// Parents in input order.
     open: VecDeque<Open>,
     /// Parents that ended in this lease, with the chunks they sent.
-    ended: Vec<(Pos, Chunks)>,
+    ended: BTreeMap<Pos, Chunks>,
     /// The output table and its Lance version at the lease start: children committed before.
     output: Option<(TableId, u64)>,
     reuse: Reuse,
@@ -126,12 +126,12 @@ impl Expand {
             timeout: spec.op.exec.timeout_ms.map(std::time::Duration::from_millis),
             backoff: Default::default(),
         };
-        let parents = Arc::new(Parents { spec, slots, policy });
+        let parents = Arc::new(Parents::new(spec, slots, policy));
         let (permits, tasks, open) =
             (Arc::new(Semaphore::new(in_flight.max(1))), JoinSet::new(), VecDeque::new());
         let (fill, since, wake) = (Fill::default(), None, Arc::new(tokio::sync::Notify::new()));
         let (pending, limit) = (vec![], Arc::new(batcher::Limit::new(1)));
-        let ended = vec![];
+        let ended = BTreeMap::new();
         Expand { parents, permits, tasks, open, ended, output, reuse, fill, since, wake, pending, limit }
     }
 
@@ -195,7 +195,8 @@ impl Expand {
         // A call shared with parents still running goes on; their siblings' outputs are dropped.
         let running = |t: &AbortHandle| self.open.iter().any(|o| o.task.id() == t.id());
         stopped.iter().filter(|t| !running(t)).for_each(AbortHandle::abort);
-        let (gone, kept) = std::mem::take(&mut self.ended).into_iter().partition(|e| within(&e.0));
+        let (gone, kept): (BTreeMap<_, _>, _) =
+            std::mem::take(&mut self.ended).into_iter().partition(|e| within(&e.0));
         self.ended = kept;
         chunks.extend(gone.into_iter().flat_map(|e: (Pos, Vec<_>)| e.1));
         chunks.iter().filter(|c| c.3 > 0).for_each(|c| sink.void(c.1, (c.2..c.2 + c.3).collect()));
@@ -264,7 +265,7 @@ impl Expand {
         self.since = None;
         for (pos, chunk) in self.fill.flush(sink).await? {
             let open = self.open.iter_mut().find(|o| o.pos == pos).map(|o| &mut o.chunks);
-            let chunks = open.or_else(|| self.ended.iter_mut().rev().find(|e| e.0 == pos).map(|e| &mut e.1));
+            let chunks = open.or_else(|| self.ended.get_mut(&pos));
             chunks.expect("the parent of a waiting chunk").push(chunk);
         }
         Ok(())
@@ -273,6 +274,7 @@ impl Expand {
     /// Takes what the parents handed over; with `all`, until every parent ended.
     async fn drain(&mut self, sink: &mut Sink, all: bool) -> Result<()> {
         loop {
+            self.parents.calls()?.into_iter().for_each(|c| sink.call(c));
             while let Some(done) = self.tasks.try_join_next() {
                 match done {
                     Err(e) if e.is_cancelled() => {}

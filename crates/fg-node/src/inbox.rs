@@ -235,11 +235,12 @@ impl Writers {
             other if !self.ordered => return Ok(vec![other]),
             other => writer.queue.push_back(Err(other)),
         }
-        Ok(self.ready())
+        self.ready()
     }
 
-    /// The voids due, then the rows below every other writer's next position or frontier.
-    fn ready(&mut self) -> Vec<Msg> {
+    /// The voids due, then the rows below every other writer's next position or frontier; rows
+    /// several writers sent at one position (a row and its cell) go as one.
+    fn ready(&mut self) -> Result<Vec<Msg>> {
         let mut out = vec![];
         loop {
             for x in self.all.values_mut() {
@@ -248,35 +249,50 @@ impl Writers {
                 }
             }
             let heads = self.all.iter().filter_map(|(w, x)| Some((*w, x.head()?)));
-            let Some((i, _)) = heads.min_by(|a, b| a.1.cmp(b.1)) else { break };
+            let Some((i, p)) = heads.min_by(|a, b| a.1.cmp(b.1)) else { break };
+            let tied: Vec<GenId> = self.all.iter().filter(|x| x.1.head() == Some(p)).map(|x| *x.0).collect();
             // The lowest position another writer may still send, and whether it is a frontier.
             let mut bound: Option<(&Pos, bool)> = None;
-            for (_, x) in self.all.iter().filter(|(w, _)| **w != i) {
+            for (_, x) in self.all.iter().filter(|(w, _)| !tied.contains(w)) {
                 let b = match (x.head(), &x.frontier) {
                     (Some(h), _) => (h, false),
                     (None, Frontier::Above(p)) => (p, true),
                     (None, Frontier::Ended) => continue,
-                    (None, Frontier::Any) => return self.advance(out),
+                    (None, Frontier::Any) => return Ok(self.advance(out)),
                 };
                 bound = Some(bound.map_or(b, |a| if b.0 < a.0 { b } else { a }));
             }
             let bound = bound.map(|(p, f)| (p.clone(), f));
             let below = |p: &Pos| bound.as_ref().is_none_or(|(b, frontier)| p < b || *frontier && p == b);
-            let x = self.all.get_mut(&i).expect("a writer with rows");
-            let Some(Ok(h)) = x.queue.front_mut() else { unreachable!("a head") };
-            let n = h.pos[h.at..].iter().take_while(|p| below(p)).count();
-            // A position two writers both sent goes as it comes; only a frontier holds a row.
-            let n = if n == 0 && bound.as_ref().is_some_and(|b| !b.1) { 1 } else { n };
+            let head = |w: &GenId| match self.all[w].queue.front() {
+                Some(Ok(h)) => h,
+                _ => unreachable!("a head"),
+            };
+            // The run of positions below the bound that every tied writer sent, in the same order.
+            let first = head(&i);
+            let same = |k: usize| {
+                tied.iter().all(|w| head(w).pos.get(head(w).at + k) == first.pos.get(first.at + k))
+            };
+            let n = (0..first.pos.len() - first.at)
+                .take_while(|&k| below(&first.pos[first.at + k]) && same(k))
+                .count();
             if n == 0 {
                 break;
             }
-            out.push(Msg::Rows { batch: h.batch.slice(h.at, n), file: h.file });
-            h.at += n;
-            if h.at == h.pos.len() {
-                x.queue.pop_front();
+            let (file, mut parts) = (first.file, vec![]);
+            for w in &tied {
+                let Some(Ok(h)) = self.all.get_mut(w).expect("tied").queue.front_mut() else {
+                    unreachable!()
+                };
+                parts.push(h.batch.slice(h.at, n));
+                h.at += n;
+                if h.at == h.pos.len() {
+                    self.all.get_mut(w).expect("tied").queue.pop_front();
+                }
             }
+            out.push(Msg::Rows { batch: super::live::merged(parts)?, file });
         }
-        self.advance(out)
+        Ok(self.advance(out))
     }
 
     /// `out`, then the merged frontier once nothing is held: no writer sends at or below it.

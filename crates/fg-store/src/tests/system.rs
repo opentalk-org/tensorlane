@@ -138,3 +138,18 @@ async fn failure_records_are_the_errors_dataset() -> Result<()> {
     assert!(crate::sql::query(&store, &catalog, r#"SELECT * FROM "fg.calls""#).await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn a_dataset_has_its_full_schema_before_any_row() {
+    let stored = Arc::new(
+        MemTable::try_new(Arc::new(Schema::new(vec![Field::new("_id", DataType::Utf8, true)])), vec![vec![]])
+            .unwrap(),
+    );
+    let errors = full(ERRORS, stored).unwrap();
+    let names: Vec<String> = errors.schema().fields().iter().map(|f| f.name().clone()).collect();
+    assert!(names.contains(&"message".to_owned()) && names.contains(&"_pos".to_owned()), "{names:?}");
+    let ctx = SessionContext::new();
+    let rows =
+        ctx.read_table(errors).unwrap().select_columns(&["_id", "message"]).unwrap().collect().await.unwrap();
+    assert_eq!(rows.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+}

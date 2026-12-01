@@ -36,7 +36,7 @@ pub(crate) struct Start {
     pub block: i64,
     /// The first link to compute; 0 is a fresh start.
     pub from: u64,
-    /// Stored links `k >= from - 1`, in `k` order.
+    /// Its stored links, in `k` order (an edit may reopen one before `from`).
     pub links: Vec<LinkRecord>,
 }
 
@@ -307,6 +307,20 @@ impl Chain {
         self.ahead.drain(..).flat_map(|l| l.rows).collect()
     }
 
+    /// Reopens at link `from` (an edit of rows a closed link read): `past` holds the links before
+    /// the open one, `after` the positions read up to `from`; links from `from` on become stored
+    /// links ahead, so a hit keeps them. Returns the open link's rows (voided).
+    pub fn rewound(&mut self, from: u64, past: &[LinkRecord], after: BTreeMap<u32, Pos>) -> Vec<Loc> {
+        let open = self.reopen();
+        let mut links: Vec<LinkRecord> = past.iter().filter(|l| l.k + 1 >= from).cloned().collect();
+        links.extend(self.ahead.drain(..).filter(|l| l.k >= self.k));
+        let start = Start { call_key: self.call_key, block: self.block, from, links };
+        let (limit, bucket) = (self.limit, self.bucket);
+        *self = Chain { limit, bucket, ..Chain::open(self.op_key, self.kind, self.read_version, start) };
+        (self.after, self.last) = (after.clone(), after);
+        open
+    }
+
     /// Drops the open link (a restart after the last closed one); its rows are voided.
     pub fn reopen(&mut self) -> Vec<Loc> {
         (self.i, self.digest, self.last) = (0, InputDigest::default(), self.after.clone());
@@ -342,7 +356,6 @@ impl Chain {
         self.ahead.front().filter(|l| l.k == self.k && l.prev_state == self.prev_state).cloned()
     }
 
-    /// The chain's catalog record.
     /// The chain's record, and the `fg.calls` record of the call that ended with `status` after
     /// `attempt` retries unless no call ran (every link hit).
     pub fn ended(
@@ -376,24 +389,6 @@ pub(crate) fn positions(batch: &RecordBatch) -> Result<Vec<Pos>> {
     let list = column(batch, "_pos")?.as_any().downcast_ref::<ListArray>();
     Pos::from_arrow(list.ok_or_else(|| Error::Invalid("_pos is a list".into()))?)
 }
-impl crate::bucket::Stream {
-    /// What the worker reads of input rows (contract/streaming.md): a column stream's values as
-    /// `value`, a table stream's records without the internal `_pos`, `__fg_*` and `_rowaddr`.
-    pub(crate) fn worker_rows(&self, body: RecordBatch) -> Result<RecordBatch> {
-        let schema = body.schema();
-        let keep =
-            |f: &&Arc<Field>| !(f.name() == "_pos" || f.name() == "_rowaddr" || f.name().starts_with("__fg"));
-        Ok(match &self.columns[..] {
-            _ if body.num_columns() == 0 => body,
-            [c] => RecordBatch::try_from_iter([("value", body.column(schema.index_of(c)?).clone())])?,
-            _ => {
-                let at = schema.fields().iter().filter(keep).map(|f| schema.index_of(f.name()));
-                body.project(&at.collect::<std::result::Result<Vec<_>, _>>()?)?
-            }
-        })
-    }
-}
-
 #[cfg(test)]
 #[path = "tests/chain.rs"]
 mod tests;

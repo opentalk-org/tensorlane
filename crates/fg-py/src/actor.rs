@@ -1,8 +1,9 @@
-//! Actor handles (contract/actors.md): `ActorOpen` answers where the actor's node serves it, and
-//! the handle's one `actor/<name>/<n>/<ticket>` stream carries its calls in order straight to
-//! that node; replies come back in the same order. At most 64 calls are unanswered and 64 MiB of
-//! arguments retained (an oversized call waits until it is alone). Closing the stream ends the
-//! session after the calls sent: `actor_stop` then waits until the actor's log is committed.
+//! Actor handles (contract/actors.md): `ActorOpen` answers where each of the actor's ranks
+//! serves it, and the handle's `actor/<name>/<n>/<ticket>` stream to each rank's node (rank r
+//! above 0 hosts it as `<name>@<r>`) carries every call in order; rank 0's replies come back in
+//! the same order. At most 64 calls are unanswered and 64 MiB of arguments retained (an
+//! oversized call waits until it is alone). Closing the streams ends the session after the calls
+//! sent: `actor_stop` then waits until the actor's log is committed.
 
 use crate::block;
 use crate::errors::{FieldgraphError, Raise};
@@ -27,27 +28,38 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 const CALLS: usize = 64;
 const BYTES: usize = 64 << 20;
 
-/// An open session: its stream, the order replies are owed in, and the call limits.
+/// An open session: a stream to each rank, the order rank 0's replies are owed in, and the call
+/// limits.
 struct Session {
-    _link: Link,
-    stream: Arc<Stream>,
+    _links: Vec<Link>,
+    streams: Vec<Arc<Stream>>,
     owed: mpsc::UnboundedSender<(oneshot::Sender<Result<Msg>>, [OwnedSemaphorePermit; 2])>,
     seq: AtomicU64,
     limits: [Arc<Semaphore>; 2],
 }
 
 impl Session {
-    /// Dials the actor's node and opens the session's stream.
-    async fn open(name: &str, route: ActorRoute) -> Result<Session> {
+    /// Dials each rank's node and opens its stream; the other ranks' replies are drained.
+    async fn open(name: &str, routes: Vec<ActorRoute>) -> Result<Session> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let link = match route.addr.strip_prefix("unix:").unwrap_or(&route.addr) {
-            path if path.starts_with('/') => Link::dial(path.as_ref()).await?,
-            addr => Link::dial_trusted(addr).await?,
+        let (mut links, mut streams) = (vec![], vec![]);
+        for (r, route) in routes.into_iter().enumerate() {
+            let link = match route.addr.strip_prefix("unix:").unwrap_or(&route.addr) {
+                path if path.starts_with('/') => Link::dial(path.as_ref()).await?,
+                addr => Link::dial_trusted(addr).await?,
+            };
+            let n = NEXT.fetch_add(1, Relaxed);
+            let named = if r == 0 { name.to_owned() } else { format!("{name}@{r}") }; // as the rank hosts it
+            streams.push(Arc::new(link.open(&format!("actor/{named}/{n}/{}", route.ticket)).await?));
+            links.push(link);
+        }
+        let Some(reader) = streams.first().cloned() else {
+            return Err(Error::Failed(format!("actor {name} has no ranks")));
         };
-        let n = NEXT.fetch_add(1, Relaxed);
-        let stream = Arc::new(link.open(&format!("actor/{name}/{n}/{}", route.ticket)).await?);
+        for other in streams[1..].iter().cloned() {
+            tokio::spawn(async move { while let Ok(Some(_)) = other.recv().await {} });
+        }
         let (owed, mut replies) = mpsc::unbounded_channel::<(oneshot::Sender<Result<Msg>>, _)>();
-        let reader = stream.clone();
         tokio::spawn(async move {
             while let Some((tx, permits)) = replies.recv().await {
                 let reply = reader
@@ -59,7 +71,7 @@ impl Session {
             }
         });
         let limits = [Arc::new(Semaphore::new(CALLS)), Arc::new(Semaphore::new(BYTES))];
-        Ok(Session { _link: link, stream, owed, seq: AtomicU64::new(0), limits })
+        Ok(Session { _links: links, streams, owed, seq: AtomicU64::new(0), limits })
     }
 
     /// Sends one call once the limits allow it; its reply arrives on the receiver.
@@ -71,15 +83,20 @@ impl Session {
         let (tx, rx) = oneshot::channel();
         self.owed.send((tx, [one, size])).map_err(|_| Error::Failed("the actor session is closed".into()))?;
         let seq = self.seq.fetch_add(1, Relaxed);
-        self.stream.send(Msg::ActorCall(ActorCall { seq, method, body })).await?;
+        let call = Msg::ActorCall(ActorCall { seq, method, body });
+        for stream in &self.streams {
+            stream.send(call.clone()).await?;
+        }
         let gone = |_| "the actor session ended".to_string();
         let reply = async move { rx.await.map_err(gone)?.map_err(|e| e.to_string()) };
         Ok(ActorReply { reply: reply.boxed().shared(), _hold: crate::Hold::new() })
     }
 
-    /// Ends the session's stream: the actor answers what it was sent, then stops.
+    /// Ends the session's streams: the actor answers what it was sent, then stops.
     async fn close(&self) {
-        self.stream.close().await;
+        for stream in &self.streams {
+            stream.close().await;
+        }
     }
 }
 
@@ -110,7 +127,7 @@ impl Sessions {
                 );
                 let session = block(py, async {
                     match client.rpc(rpc, rows).await?.0 {
-                        Reply::Actor(route) => Session::open(name, route).await,
+                        Reply::Actor(routes) => Session::open(name, routes).await,
                         other => Err(fg_embed::unexpected(&other)),
                     }
                 });

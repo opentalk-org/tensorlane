@@ -69,6 +69,42 @@ pub(crate) struct OverlayTable {
     jobs: Jobs,
 }
 
+/// The user columns the table writers of `t` copy, from their sources at their heads (a source
+/// with none yet: from its own writers); `seen` stops a cycle of copies.
+fn copied<'a>(
+    store: &'a Store,
+    catalog: &'a Catalog,
+    t: TableId,
+    seen: &'a mut Vec<TableId>,
+) -> futures::future::BoxFuture<'a, Result<Vec<arrow_schema::FieldRef>>> {
+    Box::pin(async move {
+        let sql = "SELECT name FROM writers WHERE table_id = $1 AND dropped IS NULL AND column_name IS NULL";
+        let names: Vec<String> =
+            on!(catalog, p => sqlx::query_scalar(sql).bind(t).fetch_all(p).await).ctx("catalog")?;
+        let tables = catalog.tables().await?;
+        let mut out: Vec<arrow_schema::FieldRef> = vec![];
+        for source in tables.iter().filter(|x| names.contains(&x.name)).map(|x| x.id) {
+            if seen.contains(&source) {
+                continue;
+            }
+            seen.push(source);
+            let fields = match catalog.head(source).await? {
+                Some(_) => {
+                    let s = OverlayTable::open(store, catalog, source, None, &[]).await?.schema;
+                    s.fields().iter().cloned().collect()
+                }
+                None => copied(store, catalog, source, seen).await?,
+            };
+            for f in fields {
+                if !f.name().starts_with('_') && !out.iter().any(|g| g.name() == f.name()) {
+                    out.push(f.as_ref().clone().with_nullable(true).into());
+                }
+            }
+        }
+        Ok(out)
+    })
+}
+
 impl OverlayTable {
     /// Table `t` at catalog version `version`, or at its head, with one query's `pending`
     /// recipes (`keep::pending`).
@@ -89,15 +125,20 @@ impl OverlayTable {
             let (keeps, declared) =
                 (catalog.keep_map(&recipes).await?, crate::keep::declared(catalog, &recipes).await?);
             let mut empty = OverlayTable::new(store, t, None, vec![], recipes, (&keeps, &declared)).await?;
-            // A writers' table shows the columns its first commit brings (`_parent`, `_source`).
+            // A writers' table shows the columns its first commit brings: its sources' (a view
+            // over it plans in the run that first writes it), `_parent` and `_source`.
             let sql = "SELECT count(*) FROM writers WHERE table_id = $1 AND dropped IS NULL";
             let writers: i64 =
                 on!(catalog, p => sqlx::query_scalar(sql).bind(t).fetch_one(p).await).ctx("catalog")?;
             if writers > 0 {
                 let mut fields: Vec<_> = empty.schema.fields().iter().cloned().collect();
+                let copied = copied(store, catalog, t, &mut vec![t]).await?;
+                let copied: Vec<_> =
+                    copied.into_iter().filter(|f| empty.schema.field_with_name(f.name()).is_err()).collect();
+                let n = copied.len() + 2;
                 let lineage = ["_parent", "_source"].map(|n| Arc::new(Field::new(n, DataType::Utf8, true)));
-                fields.splice(empty.data..empty.data, lineage);
-                (empty.schema, empty.data) = (Arc::new(Schema::new(fields)), empty.data + 2);
+                fields.splice(empty.data..empty.data, copied.into_iter().chain(lineage));
+                (empty.schema, empty.data) = (Arc::new(Schema::new(fields)), empty.data + n);
             }
             return Ok(empty);
         };

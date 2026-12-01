@@ -15,9 +15,9 @@ pub(crate) use crate::chain::{Event, Out, Sink, Spec, ipc, state};
 use crate::{chain::Chain, chain::Start, records::error_row};
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
-use fg_model::part::{ValueAt, ValueRecord};
+use fg_model::part::{LinkRecord, ValueAt, ValueRecord};
 use fg_model::record::{ChainKind, ChainStatus};
-use fg_model::{Error, Result, formats::Loc, ids::Pos, wire::Call, wire::Input, wire::Msg};
+use fg_model::{Error, Result, formats::Loc, ids::Pos, ids::PosRange, wire::Call, wire::Input, wire::Msg};
 use pass::size;
 use rewind::Cutoff;
 use std::{collections::BTreeMap, collections::BTreeSet, collections::VecDeque, sync::Arc};
@@ -41,6 +41,9 @@ struct Run {
     /// Where rescan tasks report a read error, and the tasks.
     weak: mpsc::WeakSender<Result<Option<Msg>>>,
     tasks: Vec<tokio::task::AbortHandle>,
+    /// Events of inputs whose pass the worker has not opened (it reads another stream first):
+    /// queued up to `HOLD` bytes rather than awaited, so the lease's other drivers go on.
+    waiting: BTreeMap<u32, VecDeque<Event>>,
 }
 
 impl Drop for Run {
@@ -72,6 +75,10 @@ pub(crate) struct Range {
     /// Inputs an edit hit, to `rewind` at the next round.
     edits: BTreeSet<u32>,
     mark: BTreeMap<u32, (u32, u64)>,
+    /// Links before the open one (stored, closed or kept), and an edit of rows a closed link read:
+    /// the link to reopen and each input's edited ranges (`rewind`).
+    past: Vec<LinkRecord>,
+    back: Option<(u64, BTreeMap<u32, Vec<PosRange>>)>,
     /// Woken on each worker reply, so the engine handles it before the next round.
     pub(crate) wake: Option<Arc<Notify>>,
 }
@@ -80,6 +87,7 @@ impl Range {
     pub fn new(spec: Spec, host: Arc<dyn Host>, start: Start) -> Range {
         // A chain started after its stored returning link (no checkpoint) is a hit: it returned.
         let hit = start.links.iter().any(|l| l.k + 1 == start.from && l.state.is_none());
+        let past = start.links.iter().filter(|l| l.k < start.from).cloned().collect();
         let chain = Chain::open(spec.op.op_key, spec.kind, spec.read_version, start);
         // A stream call from a stored link checks it before calling, unless refreshed.
         let check = !spec.refresh && !spec.streams.is_empty() && spec.kind != ChainKind::Bucket;
@@ -101,6 +109,8 @@ impl Range {
             ended: BTreeSet::new(),
             edits: BTreeSet::new(),
             mark: BTreeMap::new(),
+            past,
+            back: None,
             wake: None,
         }
     }
@@ -155,10 +165,18 @@ impl Range {
         if self.run.is_none() {
             self.start().await?;
         }
+        self.replies(sink, None).await?;
+        let Some(run) = self.run.as_mut() else { return Ok(()) };
+        let queued: usize = run.waiting.values().flatten().map(size).sum();
+        if !run.passes.contains_key(&input) && queued + size(&ev) <= self.hold {
+            run.waiting.entry(input).or_default().push_back(ev);
+            return Ok(());
+        }
+        // Past the hold the call takes its inputs in turn (back-pressure).
         if !self.replies(sink, Some(input)).await? {
             return Ok(());
         }
-        let Some(run) = &self.run else { return Ok(()) };
+        let Some(run) = self.run.as_ref() else { return Ok(()) };
         let (call, pass, param) =
             (run.call.clone(), run.passes[&input], self.spec.streams[input as usize].param.clone());
         self.keep(&ev)?;
@@ -197,8 +215,8 @@ impl Range {
             }
         });
         let (sent, taken, read, tasks) = (VecDeque::new(), BTreeMap::new(), vec![], vec![]);
-        let (passes, bytes, over) = (BTreeMap::new(), 0, BTreeMap::new());
-        self.run = Some(Run { call, replies, passes, sent, bytes, over, taken, read, weak, tasks });
+        let (passes, bytes, over, waiting) = (BTreeMap::new(), 0, BTreeMap::new(), BTreeMap::new());
+        self.run = Some(Run { call, replies, passes, sent, bytes, over, taken, read, weak, tasks, waiting });
         Ok(())
     }
 
@@ -231,6 +249,10 @@ impl Range {
                 let i = self.spec.streams.iter().position(|s| s.param == p.param);
                 let i = i.ok_or_else(|| Error::Invalid(format!("no stream parameter {}", p.param)))? as u32;
                 self.pass(i).await?;
+                let queued = self.run.as_mut().and_then(|r| r.waiting.remove(&i)).unwrap_or_default();
+                for ev in queued {
+                    Box::pin(self.send(ev, sink)).await?;
+                }
             }
             Ok(Some(Msg::Yield(y))) => {
                 self.consume(Some(y.read)).await?;
@@ -252,6 +274,7 @@ impl Range {
                 {
                     // The recomputed link is the stored one: it stays, and later ones are hashed.
                     self.void(fresh, sink);
+                    self.past.push(stored.clone());
                     if stored.state.is_none() {
                         return self.done(ChainStatus::Returned, sink);
                     }

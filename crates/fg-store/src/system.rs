@@ -283,6 +283,18 @@ pub fn stored_schema(name: &str) -> Schema {
     )
 }
 
+/// Dataset `name` as `stored` (its table) holds it, with every column of its schema: NULL where
+/// nothing is stored (no row yet, or an unstored column), so a view over it plans before any row.
+pub fn full(name: &str, stored: Arc<dyn TableProvider>) -> Result<Arc<dyn TableProvider>> {
+    let have = stored.schema();
+    let null = |f: &Field| ScalarValue::try_from(f.data_type()).map(|n| lit(n).alias(f.name()));
+    let kept = |f: &Field| have.field_with_name(f.name()).is_ok() && !UNSTORED.contains(&f.name().as_str());
+    let all = schema(columns(name));
+    let exprs = all.fields().iter().map(|f| if kept(f) { Ok(ident(f.name())) } else { null(f) });
+    let frame = SessionContext::new().read_table(stored).ctx(name)?;
+    Ok(frame.select(exprs.collect::<DfResult<Vec<_>>>().ctx(name)?).ctx(name)?.into_view())
+}
+
 /// The table of system dataset `name` (`ERRORS`, `CALLS`, `LOGS`), created on first use.
 pub async fn system_table(catalog: &Catalog, name: &str) -> Result<TableId> {
     columns(name);
@@ -352,14 +364,7 @@ impl Fg {
         let Some((t, v)) = head else {
             return Ok(Arc::new(MemTable::try_new(all, vec![vec![]]).ctx(name)?));
         };
-        let overlay = Arc::new(OverlayTable::open(&self.store, &self.catalog, t, Some(v), &[]).await?);
-        let null = |f: &Field| ScalarValue::try_from(f.data_type()).map(|n| lit(n).alias(f.name()));
-        let exprs = all.fields().iter().map(|f| match UNSTORED.contains(&f.name().as_str()) {
-            true => null(f),
-            false => Ok(ident(f.name())),
-        });
-        let frame = SessionContext::new().read_table(overlay).ctx(name)?;
-        Ok(frame.select(exprs.collect::<DfResult<Vec<_>>>().ctx(name)?).ctx(name)?.into_view())
+        full(name, Arc::new(OverlayTable::open(&self.store, &self.catalog, t, Some(v), &[]).await?))
     }
 }
 

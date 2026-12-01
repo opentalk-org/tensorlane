@@ -1,6 +1,7 @@
 """Actors: a class instance serving calls in order, logged at `[block, seq]` (contract/actors.md)."""
 
 import dataclasses
+import json
 import os
 import pathlib
 import signal
@@ -224,6 +225,16 @@ def test_idle_stop_only_after_a_checkpoint(p):
         wait_until(lambda: not alive(kpid), 3)
 
 
+def test_calls_in_flight_take_no_thread_each(p, monkeypatch):
+    a = p.actor("t", fg.op(Counter, name="Threads"), idle="10s")
+    a.add(0).result(30)
+    started, start = [], threading.Thread.start
+    monkeypatch.setattr(threading.Thread, "start", lambda t: (started.append(t), start(t))[1])
+    sent = [a.add(1) for _ in range(300)]
+    assert sent[-1].result(30) == 300
+    assert len(started) <= 3, "one thread waits for an idle actor's last call"
+
+
 def test_one_handle_drives_an_actor(p, reopen, tmp_path):
     a = counter(p)
     a.add(1).result(30)
@@ -248,6 +259,29 @@ def test_count_k_actor_runs_every_call_on_every_rank(p, tmp_path):
     assert a.add(3).result(30) == 3, "rank 0 replies"
     os.kill(a.pid().result(30), signal.SIGKILL)
     wait_until(lambda: lines(log).count("init:0") == 4, 30)
+
+
+class Rank:
+    """Records the rank environment it starts with."""
+
+    def __init__(self, log: str):
+        names = ("RANK", "WORLD_SIZE", "PEERS")
+        with open(log, "a") as f:
+            f.write(json.dumps({k: os.environ.get(k) for k in names}) + "\n")
+
+    def rank(self) -> int:
+        return int(os.environ["RANK"])
+
+
+def test_count_k_actor_ranks_are_a_rank_group(p, tmp_path):
+    log = str(tmp_path / "log")
+    op = fg.op(Rank, init={"log": log})
+    p.worker("ranks", ops=[op], count=2)
+    assert p.actor("r", op).rank().result(30) == 0, "rank 0 replies"
+    wait_until(lambda: len(lines(log)) == 2, 30)
+    recs = sorted((json.loads(x) for x in lines(log)), key=lambda r: r["RANK"])
+    assert [(r["RANK"], r["WORLD_SIZE"]) for r in recs] == [("0", "2"), ("1", "2")]
+    assert recs[0]["PEERS"] and recs[0]["PEERS"] == recs[1]["PEERS"], "every rank sees the group"
 
 
 def test_cancel_fails_calls_in_flight_and_a_dead_client_leaves_calls_committed(p, reopen, tmp_path):

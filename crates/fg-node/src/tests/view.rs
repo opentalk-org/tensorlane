@@ -328,3 +328,14 @@ async fn merged_runs_bound_their_key_maps() {
     let probe = crate::spill::keys_of(&StringArray::from(vec!["7.599", "0.0"])).unwrap();
     assert_eq!(keyed.probe(&probe).await.unwrap().map(|b| b.num_rows()), Some(2));
 }
+
+/// A view with no live input runs whole over its fixed sides, not the empty stand-ins it planned on.
+#[tokio::test]
+async fn a_view_of_fixed_sides_alone_runs_whole() {
+    let sql = "SELECT k AS _id, name FROM f";
+    let (v, _s) = view_of(sql, vec![], 1, None).await;
+    let rows: Vec<RecordBatch> =
+        crate::finite::whole(&v.ctx, sql, 7).await.unwrap().try_collect().await.unwrap();
+    let shown: Vec<String> = rows.into_iter().flat_map(|b| show(Some(b))).collect();
+    assert_eq!(shown, ["g,G:1@[7, 0]", "h,H:1@[7, 1]"]);
+}

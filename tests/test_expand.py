@@ -149,6 +149,15 @@ def test_children_read_a_column_computed_in_the_same_run(p):
     assert got == {"n": len(want), "nv": len(want), "s": sum(want)}, "each parent read its computed y"
 
 
+def test_calls_are_recorded_like_row_ops(p):
+    t = p.table("t", [{"id": f"p{x}", "x": x % 3} for x in range(300)])
+    ok(p.run(p.table("o", fg.op(kids)(t.x))))
+    q = "SELECT count(*) AS n, sum(rows_in) AS rows_in, sum(rows_out) AS rows_out FROM fg.calls WHERE op = 'kids'"
+    got = rows(p, q)[0]
+    assert got["rows_in"] == 300 and got["rows_out"] == 300, got  # 100 parents of each 0, 1 and 2
+    assert got["n"] < 300 / 4, "parents share calls"
+
+
 def test_deleting_a_parent_removes_its_children(p):
     t = p.table("t", parents(2, 1, 3))
     o = p.table("o", fg.op(kids)(t.x))

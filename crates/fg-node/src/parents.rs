@@ -6,12 +6,13 @@ use crate::engine::Sink;
 use crate::expand::{Out, Spec};
 use crate::flight::Running;
 use crate::procs::Slots;
+use crate::records::{CallArgs, CallRecord};
 use crate::stamp::{self, Chunker, Head, mismatch, records};
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use fg_model::formats::Row;
 use fg_model::ids::{FileId, Key, Pos};
-use fg_model::wire::{Msg, ParentRecord, ParentStatus};
+use fg_model::wire::{CallStats, Msg, ParentRecord, ParentStatus};
 use fg_model::{Error, Result};
 
 use lance::deps::datafusion::arrow::compute::{cast, concat_batches};
@@ -23,6 +24,29 @@ pub(crate) struct Parents {
     pub(crate) spec: Spec,
     pub(crate) slots: Slots<'static>,
     pub(crate) policy: Policy,
+    /// The calls made since the driver last took them (`fg.calls`), and the stage's constants.
+    log: std::sync::Mutex<Vec<CallRecord>>,
+    args: CallArgs,
+}
+
+impl Parents {
+    pub(crate) fn new(spec: Spec, slots: Slots<'static>, policy: Policy) -> Parents {
+        let args = CallArgs::of(&spec.params);
+        Parents { spec, slots, policy, log: Default::default(), args }
+    }
+
+    /// The `fg.calls` records of the calls made since the last time, if any.
+    pub(crate) fn calls(&self) -> Result<Option<RecordBatch>> {
+        let log = std::mem::take(&mut *self.log.lock().unwrap());
+        crate::records::calls(&self.spec.op, &self.args, &log)
+    }
+
+    /// Records a call over `n` parents of key `key` that yielded `out` rows, from `at`.
+    fn record(&self, key: Key, (n, out): (usize, usize), at: i64, ok: bool, stats: Option<CallStats>) {
+        let mut log = self.log.lock().unwrap();
+        let attempt = 1 + log.iter().filter(|c| c.key == key).count() as u32;
+        log.push(CallRecord { key, attempt, rows: (n, out), at: (at, crate::records::micros()), ok, stats });
+    }
 }
 
 /// A parent's queue to the driver, which each output wakes (`Driver::wake_on`), and so does its
@@ -202,6 +226,21 @@ async fn call(
     if group.len() > 1 {
         args = crate::column::seeded(args, group.iter().map(|p| p.head.call))?;
     }
+    let (key, at, mut stats, mut out) = (group[0].head.call, crate::records::micros(), None, 0);
+    let got = call_of(parents, group, run, (&mut stats, &mut out), args).await;
+    parents.record(key, (group.len(), out), at, matches!(got, Ok(None)), stats);
+    got
+}
+
+/// `call`'s exchange over `group`, counting its `Stats` and the rows it yielded.
+async fn call_of(
+    parents: &Parents,
+    group: &mut Vec<Parent>,
+    run: Option<&Running>,
+    (stats, out): (&mut Option<CallStats>, &mut usize),
+    args: RecordBatch,
+) -> Result<Option<(usize, Fault)>> {
+    let spec = &parents.spec;
     let stream = match parents.slots.call(stamp::call(&spec.op, group[0].head.call, args)).await {
         Ok(s) => s,
         Err(Error::Oom(m)) => return Ok(Some((0, Fault::Oom(Oom::Killed, m)))),
@@ -231,6 +270,7 @@ async fn call(
                 break batcher::raised(type_name, message, traceback);
             }
             Ok(Ok(Some(Msg::Yield(y)))) => {
+                *out += y.body.num_rows();
                 for (row, body) in by_parent(y.row as usize, y.body)? {
                     if row >= group.len() || !ours(row) {
                         continue;
@@ -251,6 +291,7 @@ async fn call(
                 }
                 listed += b.num_rows();
             }
+            Ok(Ok(Some(Msg::Stats(s)))) => *stats = Some(s),
             Ok(Ok(Some(_))) => continue,
         }
     };

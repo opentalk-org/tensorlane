@@ -1,5 +1,6 @@
 import dataclasses
 import datetime
+import os
 import re
 from pathlib import Path
 
@@ -72,6 +73,22 @@ def test_literal_sync_follows_the_supplied_rows(p):
     p.table("t", rows)
     assert ids(p, "t") == ["a", "b", "c"]
     assert len(versions(p, "t")) == first + 2
+
+
+def test_a_literal_over_the_request_cap_syncs_like_any_other(p):
+    # storage.md:7: literal redefinition syncs to the supplied rows; unchanged data makes no version.
+    cell = os.urandom(1 << 20)
+    rows = [{"id": f"k{i}", "b": cell[i:] + cell[:i]} for i in range(100)]  # 100 MiB
+    p.table("big", rows)
+    got = p.sql("SELECT _id, b FROM big ORDER BY _pos").to_pylist()
+    assert [(r["_id"], r["b"]) for r in got] == [(r["id"], r["b"]) for r in rows]
+    first = len(versions(p, "big"))
+    p.table("big", rows)
+    assert len(versions(p, "big")) == first
+    p.table("big", [*rows[:7], {"id": "k7", "b": b"new"}, *rows[8:]])
+    assert len(versions(p, "big")) == first + 1
+    assert p.sql("SELECT b FROM big WHERE _id = 'k7'").to_pylist() == [{"b": b"new"}]
+    assert p.sql("SELECT count(*) AS n FROM big").to_pylist() == [{"n": 100}]
 
 
 def test_edits_are_immediate_versions_outside_jobs(p):

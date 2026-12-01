@@ -1,6 +1,6 @@
 //! How leases split: rank groups and steals.
 //!
-//! Rank groups (`count=N`, K14): a `Rows` op with stream params, no `by`, and a worker whose
+//! Rank groups (`count=N`, K14): a `Rows` op with stream params and no `by`, or an actor, with a worker whose
 //! `count` N is above 1 runs as N leases, one per rank (`Region.rank = (r, N)`), each with its
 //! own gen, ids and block, all persisted before the grant.
 //!
@@ -38,6 +38,7 @@ use std::sync::Arc;
 pub fn size(graph: &GraphSpec, names: &[Name], workers: &[WorkerDef]) -> u32 {
     let ranked = |n: &Name| match graph.nodes.get(n)? {
         node @ Node::Rows { op, by: None, .. } if !node.streams().is_empty() => Some(op.name.as_str()),
+        Node::Actor { op, .. } => Some(op.name.as_str()),
         _ => None,
     };
     let lists = |op: &str, w: &WorkerDef| w.ops.iter().any(|l| l.op == op);
@@ -139,12 +140,17 @@ impl Shared {
         parts
     }
 
-    /// A node with no lease joined: it takes half of the largest fragment-partitioned lease.
-    pub(crate) async fn spread(&self) {
+    /// Node `to` takes half of the largest fragment-partitioned lease of another node whose
+    /// workers fit what `to` has free, whatever leases it holds (core-model §6: leases spread by steal).
+    pub(crate) async fn spread(&self, to: u64) {
         let take = {
             let mut fleet = self.fleet.lock().unwrap();
+            let Some((_, (offer, _))) = fleet.offers().into_iter().find(|o| o.0 == to) else { return };
             let size = |h: &&Held| h.lease.region.fragments.as_ref().map_or(0, Vec::len);
-            let free = fleet.leases.values().filter(|h| !fleet.stealing.contains(&h.lease.generation));
+            let fits =
+                |h: &Held| crate::placement::fits(&offer, &h.lease.env.workers, Procs::of(&h.lease), VERSION);
+            let free = fleet.leases.values().filter(|h| h.node != to && fits(h));
+            let free = free.filter(|h| !fleet.stealing.contains(&h.lease.generation));
             let largest = free.max_by_key(size);
             let take = largest.and_then(|h| Some((h.lease.generation, half(&h.lease.region)?)));
             take.inspect(|(g, _)| _ = fleet.stealing.insert(*g))
@@ -159,11 +165,8 @@ impl Shared {
         let leases = {
             let mut fleet = self.fleet.lock().unwrap();
             let named = |n: &&mut NodeRef| n.hello.as_ref().is_some_and(|h| h.node == name);
-            let node = fleet
-                .nodes
-                .values_mut()
-                .find(named)
-                .ok_or_else(|| Error::NotFound(format!("node {name:?}")))?;
+            let node = fleet.nodes.values_mut().find(named);
+            let node = node.ok_or_else(|| Error::NotFound(format!("node {name:?}")))?;
             node.draining = true;
             let (control, gens) = (node.control.clone(), node.leases.iter().copied().collect::<Vec<GenId>>());
             let cert = node.link.peer().cert;
@@ -226,16 +229,8 @@ impl Shared {
     pub(crate) async fn ranks(&self, lease: Lease, ids: IdGrant, n: u32) -> Result<Vec<(Lease, IdGrant)>> {
         let mut out = vec![];
         for r in 0..n {
-            let (mut rank, ids) = match r {
-                0 => (lease.clone(), ids.clone()),
-                _ => {
-                    let (generation, mut ids) = (self.blocks.generation().await?, IdGrant::default());
-                    let first = self.blocks.ids(&mut ids).await?;
-                    let (block, system) =
-                        (self.blocks.block(lease.table).await?, self.system_blocks().await?);
-                    (Lease { generation, ids: first, blocks: block..block + 1, system, ..lease.clone() }, ids)
-                }
-            };
+            let mut rank = lease.clone();
+            let ids = if r == 0 { ids.clone() } else { self.regen(&mut rank).await? };
             rank.region.rank = (n > 1).then_some((r, n)); // a lone lease's workers stay reusable
             rank.state.stale.retain(|_| r == 0); // rank 0 supersedes an old key's rows
             out.push((rank, ids));
@@ -261,10 +256,9 @@ impl Shared {
             let start = u64::from_str_radix(&fg_store::auth::random_hex(8), 16).unwrap_or(0);
             let free = |p: u16| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok();
             let peers = peers(&leases, nodes.iter().map(|n| fleet.addr(*n).1), (start, free));
-            leases
-                .iter_mut()
-                .filter(|l| l.region.rank.is_some())
-                .for_each(|l| l.region.peers = peers.clone());
+            for l in leases.iter_mut().filter(|l| l.region.rank.is_some()) {
+                l.region.peers = peers.clone();
+            }
             nodes.iter().zip(&mut leases).map(|(n, l)| fleet.hold(*n, l)).collect::<Vec<_>>()
         };
         let read: BTreeSet<TableId> = leases.iter().flat_map(|l| &l.inputs).map(|i| i.table).collect();
@@ -293,7 +287,9 @@ impl Shared {
             let Some(fg_model::wire::Work::Graph(ir)) = lease.map(|l| &l.work) else { return false };
             let Ok(ir) = fg_logic::ir::LeaseIr::decode(ir) else { return false };
             let op = |n: &Name| match ir.graph.nodes.get(n)? {
-                Node::Column { op, .. } | Node::Rows { op, .. } => Some(op.exec.retries),
+                Node::Column { op, .. } | Node::Rows { op, .. } | Node::Actor { op, .. } => {
+                    Some(op.exec.retries)
+                }
                 _ => None,
             };
             ir.run.iter().filter_map(op).max().unwrap_or(1)
@@ -361,11 +357,10 @@ impl Shared {
             let after = self.catalog.versions_after(t, v).await?;
             edited |= after.iter().any(|v| matches!(v.kind, VersionKind::Edit | VersionKind::Restore));
         }
-        let planned = match edited {
-            true => self.targets(submit).await.map_err(|e| Error::Invalid(e.to_string()))?,
-            false => return Ok(false),
-        };
-        let (plan, targets, _) = planned;
+        if !edited {
+            return Ok(false);
+        }
+        let (plan, targets, _) = self.targets(submit).await.map_err(|e| Error::Invalid(e.to_string()))?;
         let heads = self.editable(&plan, &targets).await?;
         let Some(mut record) = self.runs.lock().unwrap().get(&job).map(|r| r.record.clone()) else {
             return Ok(false);
@@ -375,10 +370,8 @@ impl Shared {
             run.open += grants.iter().map(Vec::len).sum::<usize>();
             run.again = Some((Arc::new(submit.clone()), heads));
         }
-        for group in grants.iter() {
-            group
-                .iter()
-                .for_each(|(l, ids)| self.intake.lock().unwrap().lease(l.generation, job, ids.clone()));
+        for (l, ids) in grants.iter().flatten() {
+            self.intake.lock().unwrap().lease(l.generation, job, ids.clone());
         }
         let started = !grants.is_empty();
         for group in grants {

@@ -81,31 +81,13 @@ impl Shared {
         };
         let job = self.blocks.job().await?;
         let record = Job {
-            id: job,
             name: Some(format!("compact {}", table.name)),
-            status: JobState::Running,
-            submitted: now(),
-            started: Some(now()),
-            finished: None,
-            git_commit: None,
-            git_dirty_hash: None,
-            bundle: None,
-            client_host: None,
-            pinned: false,
             project_id: table.project_id,
-            ir: None,
             targets: serde_json::json!([table.name]).to_string(),
-            inputs: "[]".into(),
-            options: "{}".into(),
-            workers: "[]".into(),
-            error: None,
-            progress: None,
+            ..crate::jobs::record(job, JobState::Running, now())
         };
-        crate::blocks::defer(
-            self,
-            vec![(fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Job(record.clone()))],
-        )
-        .await?;
+        let this = (fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Job(record.clone()));
+        crate::blocks::defer(self, vec![this]).await?;
         let (generation, mut ids) = (self.blocks.generation().await?, IdGrant::default());
         let first = self.blocks.ids(&mut ids).await?;
         let mut lease = Lease::new(job, generation, t, Work::System(SystemOp::Compact { fragments }), first);

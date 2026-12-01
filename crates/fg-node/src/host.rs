@@ -275,7 +275,9 @@ async fn beat(node: Arc<Node>, host: Arc<Host>, stream: Arc<Stream>, every: Dura
 async fn forward(stream: Stream, to: broadcast::Sender<Notice>, store: fg_store::objstore::Store) {
     while let Ok(Some(msg)) = stream.recv().await {
         if let Msg::Notice(n) = msg {
-            drop((fg_store::tables::hold_manifests(&store, &n.manifests).await, to.send(n)));
+            let held = fg_store::tables::hold_manifests(&store, &n.manifests).await;
+            n.lance.iter().for_each(|&(t, v)| store.release_manifests(t, v)); // older ones not pinned
+            drop((held, to.send(n)));
         }
     }
 }
@@ -289,6 +291,7 @@ async fn lease(
     notices: broadcast::Receiver<Notice>,
 ) {
     let Ok(Some(Msg::Lease(lease))) = stream.recv().await else { return };
+    let _pins = node.store.pin_manifests(&lease.lance);
     drop(fg_store::tables::hold_manifests(&node.store, &lease.state.manifests).await); // else it GETs them
     let generation = lease.generation;
     let (input, events) = mpsc::channel(QUEUE);

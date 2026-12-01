@@ -18,7 +18,7 @@ use fg_store::objstore::Store;
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use futures::{StreamExt, future::try_join_all};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -121,6 +121,8 @@ pub(crate) struct Watch {
     /// Each watched input: its table, the Lance version read, whether its readers take weighted
     /// deltas, and its columns (`None`: all).
     tables: Vec<(TableId, u64, bool, Option<BTreeSet<String>>)>,
+    /// The versions read, whose manifests the next diff opens (`Store::release_manifests`).
+    pins: BTreeMap<TableId, fg_store::objstore::Pins>,
 }
 
 impl Watch {
@@ -131,8 +133,9 @@ impl Watch {
     ) -> Watch {
         // A table with no Lance version in the lease had no rows yet: every commit is new.
         let read = |t: TableId| lease.lance.iter().find(|l| l.0 == t).map_or(0, |l| l.1);
-        let tables = inputs.into_iter().map(|(t, w, c)| (t, read(t), w, c)).collect();
-        Watch { store, lease: lease.clone(), tables }
+        let tables: Vec<_> = inputs.into_iter().map(|(t, w, c)| (t, read(t), w, c)).collect();
+        let pins = tables.iter().map(|w| (w.0, store.pin_manifests(&[(w.0, w.1)]))).collect();
+        Watch { store, lease: lease.clone(), tables, pins }
     }
 
     /// The watched inputs.
@@ -182,6 +185,7 @@ impl Watch {
                 }
             }
             *read = new;
+            self.pins.insert(t, self.store.pin_manifests(&[(t, new)]));
         }
         Ok(out)
     }

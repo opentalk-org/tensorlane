@@ -210,7 +210,7 @@ async fn a_deleted_parent_voids_its_children_running_ended_or_committed() {
         let (pos, call, at) = (Pos(vec![p]), Key([p as u8; 16]), Row { file: FileId(5), row: p as u32 });
         e.open.push_back(Open { pos, call, at, rx, task, chunks: vec![(0, FileId(file), 0, 3)] });
     }
-    e.ended.push((Pos(vec![3]), vec![(0, FileId(32), 0, 2)]));
+    e.ended.insert(Pos(vec![3]), vec![(0, FileId(32), 0, 2)]);
     e.void(&[PosRange { lo: Pos(vec![2]), hi: Some(Pos(vec![4])) }], &mut sink).await.unwrap();
     assert_eq!(e.open.iter().map(|o| o.pos.0[0]).collect::<Vec<_>>(), [1]);
     tokio::spawn(async move { sink.publish(Round::Now).await });

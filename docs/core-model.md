@@ -142,7 +142,7 @@ Every crate may use any crate below it. `fg-py` also links `fg-model`, `fg-logic
 - `link_k key = BLAKE3(op_key, state digest of link_{k-1}, input digest of link_k)`. Link 0 uses the call key as its state digest.
 - `link_k value` = the state at link k (the `resume=` checkpoint, stored as a content-addressed blob, so its digest is the blob hash and costs nothing) plus the rows yielded in link k, as `(file, first row, n)` references like 1→N entries. Nothing is copied. Equal checkpoints share one blob.
 - A link is a record in `calls` and one `cache:<op>` key-map entry. A failed call keeps its closed links; only its open tail is lost.
-- **Early cutoff** (Salsa backdating). Keying by the previous *state*, not the previous key, means a recomputed link whose state digest equals the old one makes the next unchanged link hit again. Replay stops there, and later links keep their rows. Not for `by=`: its positions are input-derived, so its restart voids everything above the restart position.
+- **Early cutoff** (Salsa backdating). Keying by the previous *state*, not the previous key, means a recomputed link whose state digest equals the old one makes the next unchanged link hit again. Replay stops there, and later links keep their rows. A running recomputation does not stop at each such candidate: it runs on and compares the next link at its checkpoint (a hit keeps the stored link and voids the recomputed rows), so links that end at a stored state but read other rows (after a delete) run in one call, not one call each. Not for `by=`: its positions are input-derived, so its restart voids everything above the restart position.
 
 | Stateful call | A link closes at |
 | --- | --- |

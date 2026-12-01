@@ -30,7 +30,9 @@ pub(crate) async fn add(target: &str, cluster: &str, project: Option<&str>) -> R
         other => return Err(Error::Failed(format!("a join URI, not {other:?}"))),
     };
     let uv = "command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh >&2; ";
-    if ssh(&args, &format!("{PATH}{uv}command -v fg || true"), None).await?.trim().is_empty() {
+    // `fg` is also a shell builtin: look for the executable on PATH.
+    let fg = r#"IFS=:; for d in $PATH; do [ -x "$d/fg" ] && echo "$d/fg" && break; done; true"#;
+    if ssh(&args, &format!("{PATH}{uv}{fg}"), None).await?.trim().is_empty() {
         let exe = std::env::current_exe().map_err(|e| Error::Failed(format!("this fg: {e}")))?;
         let to = r#"mkdir -p "$HOME/.local/bin" && cat > "$HOME/.local/bin/fg.part" && chmod +x "$HOME/.local/bin/fg.part" && mv "$HOME/.local/bin/fg.part" "$HOME/.local/bin/fg""#;
         ssh(

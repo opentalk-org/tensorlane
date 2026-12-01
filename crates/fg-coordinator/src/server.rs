@@ -238,25 +238,19 @@ async fn hello(s: &Arc<Shared>, node: u64, stream: Stream) {
                     return;
                 }
                 s.place_waiting().await;
-                let idle = s.fleet.lock().unwrap().nodes.get(&node).is_some_and(|n| n.leases.is_empty());
-                if idle {
-                    s.spread().await;
-                }
+                s.spread(node).await;
             }
             Msg::Reply(Reply::Json(removed)) => {
                 s.node_gcs.lock().unwrap().remove(&node).map(|tx| tx.send(removed));
             }
             Msg::Beat(beat) => {
-                let (idle, rows) = {
+                let (open, rows) = {
                     let mut f = s.fleet.lock().unwrap();
                     let defs = f.nodes.get(&node).map(|n| n.defs(&f.leases)).unwrap_or_default();
                     match f.nodes.get_mut(&node) {
                         Some(n) => {
                             (n.seen, n.load, n.silent) = (std::time::Instant::now(), beat.load, false);
-                            (
-                                n.leases.is_empty() && !n.draining,
-                                crate::metrics::worker_rows(n, &defs, &beat.workers),
-                            )
+                            (!n.draining, crate::metrics::worker_rows(n, &defs, &beat.workers))
                         }
                         None => (false, vec![]),
                     }
@@ -267,9 +261,9 @@ async fn hello(s: &Arc<Shared>, node: u64, stream: Stream) {
                     let mut f = s.fleet.lock().unwrap();
                     f.nodes.get_mut(&node).into_iter().for_each(|n| n.workers = beat.workers.clone());
                 }
-                // An idle node takes work from the largest lease.
-                if idle {
-                    s.spread().await;
+                // A node with free worker capacity takes work from the largest lease that fits.
+                if open {
+                    s.spread(node).await;
                 }
             }
             _ => return stream.fail("the node stream carries Hello and Beat").await,

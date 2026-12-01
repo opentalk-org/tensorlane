@@ -69,7 +69,7 @@ pub enum Reply {
     Write(WriteGrant),
     Blob(crate::wire::BlobInfo),
     Token { id: String, secret: String },
-    Actor(ActorRoute),
+    Actor(Vec<ActorRoute>),
     Gc(GcReport),
     Diagram(String),
     Doctor(Vec<Check>),
@@ -172,6 +172,7 @@ pub struct StoreOptions {
     pub default: bool,
 }
 
+/// Where one rank of an actor session serves (`Reply::Actor` lists them by rank).
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct ActorRoute {
     pub node: String,

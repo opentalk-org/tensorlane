@@ -127,3 +127,40 @@ async fn a_table_version_opens_with_one_get_once_or_none_when_carried() {
     let log: Vec<_> = s.faults.take_requests().into_iter().map(|r| (r.op, r.path)).collect();
     assert!(log.is_empty(), "a lease's manifest files open their versions: {log:?}");
 }
+
+#[tokio::test]
+async fn a_node_holds_only_the_manifests_its_leases_and_newest_notices_read() {
+    let s = TempStore::default();
+    let catalog =
+        crate::catalog::Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
+    let t = catalog.create_table("t").await.unwrap();
+    for (i, n) in [16, 17, 18, 19].into_iter().enumerate() {
+        let id: arrow_array::ArrayRef = Arc::new(arrow_array::StringArray::from(vec![format!("{n}")]));
+        let p = [fg_model::ids::Pos(vec![i as i64])];
+        let pos: arrow_array::ArrayRef = Arc::new(fg_model::ids::Pos::to_arrow(&p));
+        let rows = arrow_array::RecordBatch::try_from_iter([("_id", id), ("_pos", pos)]).unwrap();
+        let f = crate::tables::write_fragment(&store(&s), t, fg_model::ids::FileId(n), &rows).await.unwrap();
+        let change = crate::tables::Change { table: t, files: vec![f], deletes: vec![], job: None };
+        crate::commit::commit(&store(&s), &catalog, &[change]).await.unwrap();
+    }
+    let node = store(&s);
+    for v in 1..=4 {
+        node.dataset(t, v).await.unwrap();
+    }
+    let (st, nd) = (&s, &node);
+    let read = move |v: u64| async move {
+        let (s, node) = (st, nd);
+        let path = format!("tables/{}/_versions/{}.manifest", t.0, u64::MAX - v);
+        let _ = s.faults.take_requests();
+        node.dataset(t, v).await.unwrap();
+        s.faults.take_requests().into_iter().any(|r| r.op == Op::Get && r.path == path)
+    };
+    let pin = node.pin_manifests(&[(t, 1)]);
+    node.release_manifests(t, 3);
+    node.release_manifests(t, 4);
+    // Version 1 is pinned by a live lease, 3 and 4 are the newest notices; 2 is read again.
+    assert_eq!([read(1).await, read(3).await, read(4).await, read(2).await], [false, false, false, true]);
+    drop(pin);
+    node.release_manifests(t, 4);
+    assert!(read(1).await, "an ended lease pins nothing");
+}

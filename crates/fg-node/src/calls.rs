@@ -9,7 +9,7 @@ use crate::drivers::slots;
 use crate::engine::{Driver, Event, InputSpec, Lease, Node, Sink};
 use crate::publish::Packed;
 use crate::range::Range;
-use crate::ranks::{Rank, Ranks};
+use crate::ranks::Rank;
 use arrow_array::{RecordBatch, RecordBatchOptions};
 use arrow_schema::Schema;
 use fg_logic::ir::{LeaseIr, Name, Node as IrNode, Param};
@@ -43,14 +43,17 @@ pub(crate) async fn actor(
         let row = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &one)?;
         let init = crate::stamp::args(&params, &row, &[0])?;
         let call_key = keys::cell_key(&op.op_key, &constants.0, &[]);
-        let mut hosts: Vec<Arc<dyn bucket::Host>> = vec![];
-        for _ in 0..count(lease, &op.name) {
-            hosts.push(Arc::new(calls_on(node, lease, op, (packed, vec![]), 1).await?));
+        let mut host: Arc<dyn bucket::Host> = Arc::new(calls_on(node, lease, op, (packed, vec![]), 1).await?);
+        if lease.region.rank.is_some() {
+            host = Arc::new(crate::ranks::Once(host, Default::default()));
         }
-        let host = if hosts.len() == 1 { hosts.remove(0) } else { Arc::new(Ranks(hosts)) };
         let actor = Actor::new(op.clone(), init, true, host, start(lease, call_key));
         let ticket = lease.region.session.clone().unwrap_or_default();
-        return Ok(Some((actor, node.host.actors.open(named, lease.generation, &ticket))));
+        let named = match lease.region.rank {
+            Some((r, _)) if r > 0 => format!("{named}@{r}"), // rank r's streams: `actor/<name>@<r>/…`
+            _ => named.clone(),
+        };
+        return Ok(Some((actor, node.host.actors.open(&named, lease.generation, &ticket))));
     }
     Ok(None)
 }

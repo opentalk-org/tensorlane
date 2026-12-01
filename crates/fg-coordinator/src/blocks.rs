@@ -209,6 +209,16 @@ impl Blocks {
 }
 
 impl crate::Shared {
+    /// `lease` under a new gen: its first ids, a block of its table and the system blocks; returns
+    /// the gen's id grant.
+    pub(crate) async fn regen(&self, lease: &mut fg_model::wire::Lease) -> Result<IdGrant> {
+        let mut ids = IdGrant::default();
+        (lease.generation, lease.ids) = (self.blocks.generation().await?, self.blocks.ids(&mut ids).await?);
+        let block = self.blocks.block(lease.table).await?;
+        (lease.blocks, lease.system) = (block..block + 1, self.system_blocks().await?);
+        Ok(ids)
+    }
+
     /// `fg.errors`, `fg.calls` and `fg.logs`, each with a fresh block, for a gen's records (`Lease::system`).
     pub(crate) async fn system_blocks(&self) -> Result<Vec<(String, TableId, i64)>> {
         let names = [fg_store::system::ERRORS, fg_store::system::CALLS, fg_store::system::LOGS];
@@ -234,6 +244,7 @@ pub(crate) struct Unrecorded {
 /// Unrecorded edits held at most, and for at most: past either, the edit log records them.
 const UNRECORDED: usize = 256;
 pub(crate) const UNRECORDED_FOR: std::time::Duration = std::time::Duration::from_secs(1);
+const UNRECORDED_MAX: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Commits catalog-only `edits` (an admin call) and returns once the store holds them: those of
 /// a table with data in a metadata-only version's manifest, the rest in the edit log.
@@ -291,12 +302,14 @@ async fn flush_with(s: &crate::Shared, edits: Edits) -> Result<()> {
     Ok(())
 }
 
-/// Flushes edits unrecorded for `UNRECORDED_FOR`, or one commit interval more while parts wait
-/// for a round, which carries them.
+/// Flushes edits unrecorded for `UNRECORDED_FOR`, or one commit interval more (at most
+/// `UNRECORDED_MAX` in all) while leases run or parts wait for a round, which carries them.
 pub(crate) async fn flush_old(s: &crate::Shared) -> Result<()> {
-    let due = s.intake.lock().unwrap().streams().next().is_some();
-    let bound = UNRECORDED_FOR + if due { s.config.commit_interval } else { std::time::Duration::ZERO };
-    let old = s.blocks.unrecorded.lock().await.since.is_some_and(|t| t.elapsed() >= bound);
+    let leased = !s.fleet.lock().unwrap().leases.is_empty();
+    let due = leased || s.intake.lock().unwrap().streams().next().is_some();
+    let wait =
+        if due { (UNRECORDED_FOR + s.config.commit_interval).min(UNRECORDED_MAX) } else { UNRECORDED_FOR };
+    let old = s.blocks.unrecorded.lock().await.since.is_some_and(|t| t.elapsed() >= wait);
     if old { flush(s).await } else { Ok(()) }
 }
 

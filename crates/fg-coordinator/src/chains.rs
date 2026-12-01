@@ -235,7 +235,7 @@ impl Shared {
         ir: &[u8],
         bundle: Option<String>,
         workers: Vec<fg_model::rpc::WorkerDef>,
-    ) -> Result<ActorRoute, crate::jobs::ControlError> {
+    ) -> Result<Vec<ActorRoute>, crate::jobs::ControlError> {
         if let Some(t) = self.catalog.table_id(name).await?
             && self.actor_route(t).is_some()
         {
@@ -277,13 +277,20 @@ impl Shared {
         Ok(())
     }
 
-    /// The route of the actor session writing table `t`: its node, data address, gen and ticket.
-    fn actor_route(&self, t: TableId) -> Option<ActorRoute> {
+    /// The routes of the actor session writing table `t`, by rank, once every rank is held: each
+    /// one's node, data address, gen and ticket.
+    fn actor_route(&self, t: TableId) -> Option<Vec<ActorRoute>> {
         let fleet = self.fleet.lock().unwrap();
-        let held = fleet.leases.values().find(|h| h.lease.table == t && h.lease.region.session.is_some())?;
-        let (node, addr) = fleet.addr(held.node);
-        let (generation, ticket) = (held.lease.generation, held.lease.region.session.clone()?);
-        Some(ActorRoute { node, addr, generation, ticket })
+        let session = |h: &&crate::leases::Held| h.lease.table == t && h.lease.region.session.is_some();
+        let mut held: Vec<_> = fleet.leases.values().filter(session).collect();
+        held.sort_by_key(|h| h.lease.region.rank);
+        let world = held.first()?.lease.region.rank.map_or(1, |r| r.1) as usize;
+        let route = |h: &&crate::leases::Held| {
+            let (node, addr) = fleet.addr(h.node);
+            let (generation, ticket) = (h.lease.generation, h.lease.region.session.clone()?);
+            Some(ActorRoute { node, addr, generation, ticket })
+        };
+        (held.len() == world).then(|| held.iter().map(route).collect()).flatten()
     }
 }
 

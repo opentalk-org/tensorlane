@@ -369,3 +369,23 @@ async fn recomputed_links_that_read_other_rows_run_in_one_call() {
     let ys: Vec<i64> = s.0.iter().map(|b| b["y"].as_primitive::<Int64Type>().value(0)).collect();
     assert_eq!(ys, [40, 50, 60]);
 }
+#[tokio::test]
+async fn rows_of_a_stream_the_call_has_not_opened_queue_without_blocking_the_lease() {
+    // The call reads xs (input 1) first. Rows of ys (input 0) come before: they wait in the call,
+    // and the feed goes on, so xs rows a driver of the same lease writes still arrive.
+    let mut spec = spec(0, false);
+    spec.streams.insert(0, Stream { param: "ys".into(), table: "m".into(), id: TableId(2), columns: vec![] });
+    let (w, mut s) = (Arc::new(Worker::default()), Sunk::default());
+    let mut r = Range::new(spec, w.clone(), Start::default());
+    let ys = Event::Rows { input: 0, batch: rows(&[7]), file: FileId(300) };
+    let quick = Duration::from_secs(5);
+    tokio::time::timeout(quick, r.feed(ys, &mut s)).await.expect("ys rows never block").unwrap();
+    r.feed(Event::Rows { input: 1, batch: rows(&[1]), file: FileId(101) }, &mut s).await.unwrap();
+    let end = Instant::now() + quick;
+    while s.0.is_empty() {
+        assert!(Instant::now() < end, "xs row 1 not answered");
+        r.replies(&mut s, None).await.unwrap();
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(s.0[0].column(0).as_primitive::<Int64Type>().value(0), 10);
+}
