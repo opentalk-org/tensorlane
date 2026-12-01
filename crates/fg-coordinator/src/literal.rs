@@ -38,13 +38,22 @@ pub(crate) fn bytes(b: &RecordBatch) -> usize {
     if blob { 0 } else { b.columns().iter().map(slice).fold(0, usize::saturating_add) }
 }
 
-/// A request's rows as they arrive, each frame within `REQUEST_BYTES`.
+/// A frame within `REQUEST_BYTES`, or of one row: a frame holds at least one.
+pub(crate) fn fits(b: RecordBatch) -> Result<RecordBatch> {
+    if b.num_rows() > 1 && bytes(&b) > REQUEST_BYTES {
+        return Err(Error::Invalid(format!("a frame of rows over {} MiB", REQUEST_BYTES >> 20)));
+    }
+    Ok(b)
+}
+
+/// A request's rows as they arrive, each frame `fits`.
 pub(crate) fn frames(stream: &fg_link::Stream) -> Frames<'_> {
-    let over = || Error::Invalid(format!("a frame of rows over {} MiB", REQUEST_BYTES >> 20));
     Box::pin(futures::stream::unfold(Some(stream), move |stream| async move {
         let frame = match stream?.recv().await {
-            Ok(Some(Msg::Batch(b))) if bytes(&b) > REQUEST_BYTES => Err(over()),
-            Ok(Some(Msg::Batch(b))) => return Some((Ok(b), stream)),
+            Ok(Some(Msg::Batch(b))) => match fits(b) {
+                Ok(b) => return Some((Ok(b), stream)),
+                Err(e) => Err(e),
+            },
             Ok(Some(Msg::Mark(Mark::End)) | None) => return None,
             Ok(Some(_)) => Err(Error::Invalid("request rows are Batch messages".into())),
             Err(e) => Err(e),

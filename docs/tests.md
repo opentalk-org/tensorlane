@@ -438,9 +438,10 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `dropping_an_input_column_waits_for_the_tables_lock` (R2-2) — dropping an input column waits for its table's lock, as every edit does.
 - `request_rows_past_the_cap_are_refused_unbuffered` (R1-6) — an rpc's rows are bounded: past `REQUEST_BYTES` the request fails naming the cap.
 
-`crates/fg-coordinator/src/tests/literal.rs` — **84 lines**
+`crates/fg-coordinator/src/tests/literal.rs` — **97 lines**
 - `literal_sync_streams_its_frames_against_the_table` (R1-6) — a literal sent in frames is compared with the table in `_pos` order: frames equal to it are dropped and nothing is held; from the first difference each frame's rows are written as they come, the old rows they cover are held, and those past the literal's end are only addresses; unchanged makes no version, a longer literal appends, an empty one deletes every row.
 - `a_literal_repeating_an_id_in_its_last_frame_is_refused` — no `_id` set is held: a repeat in the last frame of a new table is found in the key-map run of a fragment already written (nothing commits, and the new table is not made); in a stored table, a repeat of a row kept before the first difference is found through the table's key map (no version); a row moved later is no repeat; a redefinition with a column's type changed retypes it.
+- `one_row_over_the_frame_cap_passes_and_more_are_refused` — a frame holds at least one row: one row over `REQUEST_BYTES` is a frame of its own; two rows over it are refused naming the cap.
 
 `crates/fg-coordinator/src/tests/jobs.rs` — **399 lines**
 - `a_loop_component_is_one_target` — a loop's member targets fold into one lease that writes every member table; the target with a column leads, as its Cell computes on the lease's table.

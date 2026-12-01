@@ -82,3 +82,16 @@ async fn a_literal_repeating_an_id_in_its_last_frame_is_refused() {
     let stored = fg_store::schema::fragment_schema(cx.store, cx.catalog, kept).await.unwrap().unwrap();
     assert_eq!(stored.field_with_name("x").unwrap().data_type(), &arrow_schema::DataType::Utf8);
 }
+
+#[test]
+fn one_row_over_the_frame_cap_passes_and_more_are_refused() {
+    // A frame cannot hold less than one row: a 64 MiB value was refused at any frame size.
+    let row = |n: usize| -> RecordBatch {
+        let big: ArrayRef =
+            Arc::new(arrow_array::BinaryArray::from_iter_values((0..n).map(|_| vec![0u8; 40 << 20])));
+        RecordBatch::try_from_iter([("x", big)]).unwrap()
+    };
+    assert!(super::fits(row(1)).is_ok(), "one 40 MiB row is a frame of its own");
+    let refused = super::fits(row(2));
+    assert!(matches!(&refused, Err(Error::Invalid(e)) if e.contains("64 MiB")), "{refused:?}");
+}

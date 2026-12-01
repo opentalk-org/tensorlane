@@ -2,9 +2,11 @@
 script and checks. A measured run is `python shapes.py <shape> <n> <store> <tmp> inputs|run`, a
 fresh process, so its peak RSS (it and its workers, sampled every 10 ms) is its own. The plain script
 (the floor: slower than memcpy and a Lance write) runs the same functions on the same Parquet input,
-stateless shapes in a 4-process spawn pool, stateful ones in one process. Imports no test framework."""
+read once per process: stateless shapes over a second of work in a 4-process pool, others in one. Imports no test framework."""
 
+import functools
 import json
+import multiprocessing
 import os
 import subprocess
 import sys
@@ -15,6 +17,9 @@ from collections import Counter
 from collections.abc import Iterator
 from itertools import chain
 from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 S = 10  # rows of the second input `s`
 X = os.urandom(B := int(os.environ.get("FG_MATRIX_BYTES", "0")))  # row and batch: x is B bytes if B
@@ -210,10 +215,10 @@ def wait(cond, deadline: float = 100.0) -> None:
         time.sleep(0.01)
 
 
-def work(shape: str, ids: list[str], xs: list[int], ks: list[str]):
-    """The useful work of `shape` on plain lists (the same user functions)."""
-    s = [{"id": str(i), "x": i} for i in range(S)]
-    recs = lambda: ({"id": i, "x": x, "k": k} for i, x, k in zip(ids, xs, ks, strict=True))
+def work(shape: str, col):
+    """The useful work of `shape` on plain lists (the same user functions); `col` reads a column."""
+    s, xs = [{"id": str(i), "x": i} for i in range(S)], col("x")
+    recs = lambda: ({"id": i, "x": x, "k": k} for i, x, k in zip(col("id"), xs, col("k"), strict=True))
     acc = Acc()
     return {
         "row": lambda: [(same if B else one)(x) for x in xs],
@@ -226,9 +231,11 @@ def work(shape: str, ids: list[str], xs: list[int], ks: list[str]):
         "source": lambda: list(count_to(len(xs))),
         "actor": lambda: [acc.add(1) for _ in xs],
         "loop": lambda: list(explorer(learner(iter(range(len(xs))), len(xs)))),
-        "set_view": lambda: Counter(ks),
+        "set_view": lambda: Counter(col("k")),
         "row_view": lambda: [x * 2 for x in xs],
-        "live_join": lambda: [(i, x, s[int(k[1:]) % S]["x"]) for i, x, k in zip(ids, xs, ks, strict=True)],
+        "live_join": lambda: [
+            (i, x, s[int(k[1:]) % S]["x"]) for i, x, k in zip(col("id"), xs, col("k"), strict=True)
+        ],
         "follow": lambda: [one(x) for x in xs],
         "by": lambda: list(running(recs())),
         "ranks": lambda: list(ranked(iter(xs))),
@@ -237,26 +244,26 @@ def work(shape: str, ids: list[str], xs: list[int], ks: list[str]):
     }[shape]()
 
 
+@functools.cache  # once per process and column: a chunk is a slice of it in memory
+def column(path: str, name: str) -> pa.ChunkedArray:
+    return pq.read_table(path, columns=[name])[name]
+
+
 def chunk(args: tuple) -> object:
     shape, path, lo, hi = args
-    import pyarrow.parquet as pq
-
-    t = pq.read_table(path).slice(lo, hi - lo)
-    return work(shape, t["id"].to_pylist(), t["x"].to_pylist(), t["k"].to_pylist())
+    return work(shape, lambda name: column(path, name).slice(lo, hi - lo).to_pylist())
 
 
 def plain(shape: str, n: int, path: str) -> None:
-    """The plain script: reads the Parquet input, does the work, writes one Parquet output."""
-    import multiprocessing
-
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
-    if shape in STATEFUL:
-        out = [chunk((shape, path, 0, n))]
+    """The plain script: reads its columns once per process, works, writes one Parquet output."""
+    column.cache_clear(), column(path, "x")  # each timed run reads its input, before the estimate
+    start, m = time.perf_counter(), 0 if shape in STATEFUL else min(4096, n)
+    out = [chunk((shape, path, 0, m))] if m else []
+    if not m or (time.perf_counter() - start) / m * n < 1:
+        out.append(chunk((shape, path, m, n)))
     else:
         with multiprocessing.get_context("spawn").Pool(4) as pool:
-            out = pool.map(chunk, [(shape, path, lo, min(lo + 4096, n)) for lo in range(0, n, 4096)])
+            out += pool.map(chunk, [(shape, path, lo, min(lo + 65536, n)) for lo in range(m, n, 65536)])
     pq.write_table(pa.table({"out": [repr(o) for o in out]}), path + ".out")
 
 
@@ -341,8 +348,6 @@ def measure(shape: str, n: int, store: str, tmp: Path, env: dict | None = None, 
 
 
 def throughput(shape, home):
-    import pyarrow as pa
-    import pyarrow.parquet as pq
     from _kit import record, timed
 
     got = measure(shape, N, str(home / "store"), home)
@@ -368,13 +373,8 @@ def copies(shape, home):
     got = measure(shape, N, str(home / "store"), home)
     assert got["copied"] is not None, "this _native has no copied_bytes (rebuild with uv sync)"
     per_byte = got["copied"] / (N * 24)  # input bytes: an 8-byte x, its `_id` and `k`, ~8 bytes each
-    record(
-        f"speed_{shape}_copies",
-        1.0,
-        max(per_byte, 1.0),
-        unit="1 / Link bytes copied per input byte",
-        per_byte=per_byte,
-    )
+    unit = "1 / Link bytes copied per input byte"
+    record(f"speed_{shape}_copies", 1.0, max(per_byte, 1.0), unit=unit, per_byte=per_byte)
     assert per_byte <= 1.0, f"{shape}: {per_byte:.2f} Link bytes copied per input byte"
 
 
