@@ -116,7 +116,7 @@ async fn written_rows_carry_their_row_stamp() {
     update(&cx, "t", "a", &set(&[("x", &[9])])).await.unwrap();
     let t = catalog.table_id("t").await.unwrap().unwrap();
     let all = read(&cx, t, &["a", "b", "c"]).await.unwrap();
-    let pos = Pos::from_arrow(all.column_by_name("_pos").unwrap().as_list::<i32>()).unwrap();
+    let pos = fg_model::ids::Pos::from_arrow(all.column_by_name("_pos").unwrap().as_list::<i32>()).unwrap();
     let h = all.column_by_name("__fg_h").expect("__fg_h is stored").as_fixed_size_binary();
     let ids = all.column_by_name("_id").unwrap().as_string::<i32>();
     for (i, p) in pos.iter().enumerate() {

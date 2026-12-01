@@ -82,3 +82,19 @@ fn view_key_normalizes_formatting() {
         "string literals"
     );
 }
+
+#[tokio::test]
+async fn a_view_over_one_not_yet_stored_plans_after_it() {
+    let ctx = context();
+    let over = ("v1", "SELECT g AS _id, count(*) AS n FROM v0 GROUP BY g", "null", false);
+    let views = vec![
+        over,
+        ("v0", "SELECT _id, g FROM t", "null", false),
+        ("bad", "SELECT nope FROM t", "null", false),
+    ];
+    let failed = stand_in(&ctx, views).await.unwrap();
+    assert_eq!(failed.iter().map(|f| f.0).collect::<Vec<_>>(), ["bad"], "only the view with a missing field");
+    let v1 = ctx.table_provider("v1").await.unwrap().schema();
+    let names: Vec<&str> = v1.fields().iter().map(|f| f.name().as_str()).collect();
+    assert_eq!(names, ["_id", "n", "_pos"]);
+}

@@ -132,3 +132,42 @@ fn a_view_is_its_canonical_statement() {
     assert_eq!(pinned.unwrap(), r#"SELECT _id FROM "Tin@3" WHERE x > 1"#, "names as written, params bound");
     assert!(canonical("SELECT 1; SELECT 2", &Params::None).is_err());
 }
+
+#[tokio::test]
+async fn an_ordered_scan_reads_its_fragments_concurrently() {
+    // A scan in `_pos` order paid a round trip per fragment: a 64 MiB literal is 3 fragments.
+    let s = fg_testkit::TempStore::default();
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    let catalog = Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
+    let rows = |from: usize, n: usize| {
+        let id: arrow_array::ArrayRef =
+            Arc::new(arrow_array::StringArray::from_iter_values((from..from + n).map(|i| format!("r{i}"))));
+        let pos: Vec<fg_model::ids::Pos> =
+            (from..from + n).map(|i| fg_model::ids::Pos(vec![0, i as i64])).collect();
+        let pos: arrow_array::ArrayRef = Arc::new(fg_model::ids::Pos::to_arrow(&pos));
+        let b: arrow_array::ArrayRef =
+            Arc::new(arrow_array::BinaryArray::from_iter_values((0..n).map(|_| vec![7u8; 1 << 16])));
+        RecordBatch::try_from_iter([("_id", id), ("_pos", pos), ("b", b)]).unwrap()
+    };
+    for (name, parts) in [("one", vec![(0, 24)]), ("three", vec![(0, 8), (8, 8), (16, 8)])] {
+        let t = catalog.create_table(name).await.unwrap();
+        let mut files = vec![];
+        for (i, (from, n)) in parts.into_iter().enumerate() {
+            let id = fg_model::ids::FileId(16 + i as u64);
+            files.push(crate::tables::write_fragment(&store, t, id, &rows(from, n)).await.unwrap());
+        }
+        let change = crate::tables::Change { table: t, files, deletes: vec![], job: None };
+        crate::commit::commit(&store, &catalog, &[change]).await.unwrap();
+    }
+    let rtt = std::time::Duration::from_millis(100);
+    s.faults.inject(fg_testkit::Op::Get, "tables/", fg_testkit::Action::Delay(rtt));
+    let mut serial = vec![];
+    for name in ["one", "three"] {
+        let (node, start) =
+            (Store::new(Arc::new(s.faults.clone()), &s.url).unwrap(), std::time::Instant::now());
+        let got = query(&node, &catalog, &format!("SELECT b FROM {name} ORDER BY _pos")).await.unwrap();
+        assert_eq!(got.iter().map(RecordBatch::num_rows).sum::<usize>(), 24);
+        serial.push((start.elapsed().as_millis() + rtt.as_millis() / 2) / rtt.as_millis());
+    }
+    assert!(serial[1] <= serial[0], "round trips in a row, 1 fragment vs 3: {serial:?}");
+}

@@ -33,6 +33,7 @@ ERROR_SUITES = [
     "test_project.py",
     "test_properties.py::test_every_public_name_is_exercised_and_validated",
 ]
+ERROR_TESTS = "fail or refuse or raising or error or invalid or validated or conflict or need or read_only"
 INTERNALS = re.compile(
     r"panicked|\.rs:\d|RUST_BACKTRACE|::unwrap|Traceback|\b(Some|Ok|Err)\(|__fg_|0x[0-9a-f]{8}|"
     r"Invalid argument error|Arrow error|Lance error|Internal error|object_store|tokio|sqlx"
@@ -239,17 +240,17 @@ if os.environ.get("FG_HYGIENE_ERRORS"):
             recorded(owner, attr, f"{getattr(owner, '__name__', 'fg')}.{attr}")
 
 
-def suites(mode: str, report: Path, errors: bool) -> list[dict]:
-    """Runs the suites under this plugin with an empty outer HOME and TMPDIR; returns the report rows."""
+def suites(mode: str, report: Path, errors: bool) -> tuple[list[dict], bool]:
+    """Runs the suites under this plugin with empty HOME and TMPDIR: the report rows, and if it finished."""
     tmp = Path(tempfile.mkdtemp(prefix="fgh"))  # short: socket paths under it stay below SUN_LEN
     home, temp = tmp / "home", tmp / "tmp"
     home.mkdir()
     temp.mkdir()
     env = {**os.environ, "HOME": str(home), "TMPDIR": str(temp), "FG_HYGIENE": str(report)}
     env |= {"FG_HYGIENE_ERRORS": "1"} if errors else {}
-    names = ERROR_SUITES if errors else LEAK_SUITES
+    names, k = (ERROR_SUITES, ["-k", ERROR_TESTS]) if errors else (LEAK_SUITES, [])
     env["PYTHONPATH"] = os.pathsep.join([str(TESTS), env.get("PYTHONPATH", "")])
-    cmd = [sys.executable, "-m", "pytest", "-q", "-n", "2", "-p", "test_hygiene", "--modes", mode]
+    cmd = [sys.executable, "-m", "pytest", "-q", "-n", "2", "-p", "test_hygiene", "--modes", mode, *k]
     cmd += ["--basetemp", str(tmp / "base"), "-p", "no:cacheprovider", *(str(TESTS / s) for s in names)]
     proc = subprocess.Popen(
         cmd, cwd=tmp, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True
@@ -261,11 +262,12 @@ def suites(mode: str, report: Path, errors: bool) -> list[dict]:
         proc.wait()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    return [json.loads(line) for line in report.read_text().splitlines()] if report.exists() else []
+    lines = report.read_text().splitlines() if report.exists() else []
+    return [json.loads(line) for line in lines], proc.returncode != -signal.SIGKILL
 
 
 def test_nothing_leaks_after_any_test(p, mode, tmp_path):
-    rows = suites(mode, tmp_path / "report.jsonl", errors=False)
+    rows, _ = suites(mode, tmp_path / "report.jsonl", errors=False)
     assert len(rows) > 20, "the suites ran under the leak check"
     found = [f"{r['test']}: {r['leaks']}" for r in rows if r["leaks"]]
     assert not found, f"{len(found)} of {len(rows)} tests leak:\n" + "\n".join(found[:20])
@@ -322,7 +324,10 @@ def test_a_user_script_leaves_nothing_once_it_drops_its_project(tmp_path):
 
 
 def test_error_text_is_actionable_everywhere(p, mode, tmp_path):
-    rows = suites(mode, tmp_path / "report.jsonl", errors=True)
+    """Checks every error the error tests raise; a partial report fails, as it checks nothing past the
+    deadline (test design decision by the lead, 07:02)."""
+    rows, finished = suites(mode, tmp_path / "report.jsonl", errors=True)
+    assert finished, "the error tests ran to the end within the deadline"
     errors = [r for r in rows if r["kind"] == "error"]
     assert errors, "the suites raised errors through public calls"
     bad = []

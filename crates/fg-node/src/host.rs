@@ -120,7 +120,8 @@ impl Host {
             .into_iter()
             .collect();
         let (name, hidden) = (def.map(|d| d.name.clone()), self.guard.hidden());
-        let mut launch = Launch { python, name, hidden, ..Launch::default() };
+        let op_name = Some(op.name.clone()); // the op it serves (`fg.workers.ops`)
+        let mut launch = Launch { python, name, hidden, op: op_name, ..Launch::default() };
         if let Some((hash, at)) = crate::env::placed(env)? {
             let bundle = self.envs.bundle(store, hash, at, env.bundle_bytes.as_ref()).await?;
             launch.vars.push(("FG_BUNDLE".into(), bundle.display().to_string()));
@@ -130,8 +131,8 @@ impl Host {
             (Some(d), _) => launch.memory = crate::env::bytes(&d.memory)?,
             (None, Some(profile)) => {
                 let sized = crate::budget::size(profile.parse()?, &self.limits, self.budget)?;
-                let named = Some(op.name.clone()); // its implicit worker, named after it
-                (launch.memory, launch.op, launch.name) = (sized.memory, named.clone(), named);
+                // Its implicit worker, named after it.
+                (launch.memory, launch.name) = (sized.memory, Some(op.name.clone()));
                 launch.vars.extend(sized.env);
             }
             (None, None) => {}

@@ -281,3 +281,13 @@ async fn a_plain_row_op_grows_its_calls_to_1024_rows() {
     // 10k/1024 full calls, about log2(1024) while growing, and the first calls already in flight.
     assert!(calls <= 10_000 / 1024 + 10 + 8, "{calls} calls for 10k rows");
 }
+
+#[tokio::test]
+async fn only_hits_a_later_stage_reads_are_read() {
+    let ((y, _), store) = (rows(&[(5, 0, 1)]), store());
+    let z = Stage::new("z", OpSpec::new("g", Key([8; 16]), "t", "g"), vec!["y".into()]);
+    let w = |st| async { column(st, vec![worker(&Faults::default(), double).await], store.clone()) };
+    let cell = Cell::new(TableId(1), vec![w(y).await, w(z).await], None);
+    let read: Vec<bool> = cell.shared().columns.iter().map(|c| c.read_hits.load(Relaxed)).collect();
+    assert_eq!(read, [true, false], "z reads y; nothing reads z");
+}

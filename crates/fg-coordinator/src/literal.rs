@@ -9,23 +9,22 @@
 //! - One version at the end; none for an unchanged literal.
 
 use crate::Shared;
-use crate::edits::{Ctx, addrs, commit, drop_column, ordered};
+use crate::edits::{Ctx, Held, addrs, commit, drop_column, hold, ordered};
 use crate::rows::*;
 use arrow_array::RecordBatch;
-use arrow_array::cast::AsArray;
 use arrow_schema::{Field, Schema};
 use fg_model::formats::Row;
-use fg_model::ids::{FileId, Key, Pos, RowAddr, TableId};
+use fg_model::ids::{Key, Pos, RowAddr, TableId};
 use fg_model::record::TableKind;
 use fg_model::rpc::TableOptions;
 use fg_model::wire::{Mark, Msg};
 use fg_model::{Error, Result};
 use fg_store::keymap;
-use fg_store::tables::{self, Carry, Change, FileRef, Reinsert};
+use fg_store::tables::{self, Change, FileRef};
 use futures::stream::{BoxStream, FuturesOrdered};
 use futures::{StreamExt, TryStreamExt};
 use lance::deps::datafusion::arrow::compute::concat_batches;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 /// The most request rows one rpc may send, in Arrow bytes, blobs aside; larger edits append
@@ -69,16 +68,7 @@ pub(crate) async fn define(
     options: &TableOptions,
     frames: Frames<'_>,
 ) -> Result<()> {
-    let mut rows = Box::pin(frames.try_filter_map(|b| async move {
-        if b.schema().metadata().contains_key(fg_model::rpc::BLOBS) {
-            return s.put_blobs(&[b]).await.map(|()| None);
-        }
-        if b.num_columns() == 0 {
-            return Ok(Some(b)); // an empty literal: no columns, no rows
-        }
-        unreserved_records(&b)?;
-        Ok(Some(keyed(&s.located(b).await?)?))
-    }));
+    let mut rows = request_rows(s, frames).map(|b| keyed(&b?));
     let first = rows.try_next().await?.ok_or_else(|| Error::Invalid("the request has no rows".into()))?;
     if first.num_rows() > 0 {
         positioned(&first, 0, 0)?;
@@ -110,8 +100,7 @@ pub(crate) async fn sync(cx: &Ctx<'_>, table: &str, mut rows: Frames<'_>) -> Res
         }
     }
     let old = Box::pin(ordered(cx, t)).await?;
-    let fresh = old.is_none();
-    let recipes = if fresh { vec![] } else { cx.catalog.recipes(t).await? };
+    let recipes = if old.is_none() { vec![] } else { cx.catalog.recipes(t).await? };
     let (mut sync, mut block, mut seen) = (Sync::new(old), None, Seen::default());
     let (mut writes, mut files) = (FuturesOrdered::new(), vec![]);
     let mut frame = Some(first);
@@ -122,16 +111,13 @@ pub(crate) async fn sync(cx: &Ctx<'_>, table: &str, mut rows: Frames<'_>) -> Res
                 Some(b) => b,
                 None => *block.insert(cx.blocks.block(t).await?),
             };
-            let schema = fg_store::schema::fragment_schema(cx.store, cx.catalog, t).await?;
-            let rows = conform(stamped(positioned(&tail, b, from)?, b, from)?, schema)?;
-            let carry = sync.carry(&tail, recipes.iter().map(|r| (r.column_name.as_str(), &r.args.0[..])))?;
+            let rows = positioned(&tail, b, from)?;
+            let edit =
+                crate::edits::reinsert(cx, t, (&rows, b, from), (&sync.held, &sync.at), &recipes).await?;
             let keys = tables::id_keys(tail.column_by_name("_id").expect("keyed"))?;
             seen.check(cx, t, (&sync.at, &sync.first_held), &tail, &keys).await?;
             seen.writing.push_back(keys);
-            let ids = cx.blocks.files(1 + recipes.len() as u64).await?;
-            let (store, catalog) = (cx.store, cx.catalog);
-            let edit = Reinsert { table: t, delete: vec![], rows, carry, ids, index: vec![] };
-            writes.push_back(fg_store::compact::reinsert_files(store, catalog, edit));
+            writes.push_back(fg_store::compact::reinsert_files(cx.store, cx.catalog, edit));
             while writes.len() >= WRITES {
                 files.extend(seen.written(writes.next().await.expect("a write in flight")?));
             }
@@ -175,13 +161,10 @@ impl Seen {
             return Err(repeated(ids[i]));
         }
         let unknown: Vec<&str> = ids.into_iter().filter(|id| !at.contains_key(*id)).collect();
-        if unknown.is_empty() {
+        let rows = crate::edits::read(cx, t, &unknown).await?;
+        if rows.num_rows() == 0 {
             return Ok(());
         }
-        let Some(rows) = tables::by_id(cx.store, cx.catalog, t, &unknown).await?.filter(|r| r.num_rows() > 0)
-        else {
-            return Ok(());
-        };
         let before = |p: &Pos| first_held.as_ref().is_none_or(|f| p < f);
         match positions(&rows)?.iter().position(before) {
             Some(i) => Err(repeated(crate::rows::ids(&rows)?[i])),
@@ -195,12 +178,6 @@ impl Seen {
         self.runs.extend(files.first().map(keymap::Run::from));
         files
     }
-}
-
-/// The `_pos` of each of `rows`.
-fn positions(rows: &RecordBatch) -> Result<Vec<Pos>> {
-    let pos = rows.column_by_name("_pos").and_then(|p| p.as_list_opt::<i32>());
-    Pos::from_arrow(pos.ok_or_else(|| Error::Corrupt("rows without _pos".into()))?)
 }
 
 /// The table's rows not yet compared, in `_pos` order, with their addresses.
@@ -247,9 +224,6 @@ impl Old {
     }
 }
 
-/// Where each held old row is, by `_id`: its batch, row and address.
-type Held = HashMap<String, (usize, usize, RowAddr)>;
-
 /// Literal sync's state between frames.
 pub(crate) struct Sync {
     old: Old,
@@ -290,30 +264,11 @@ impl Sync {
         if self.held.is_empty() && held.num_rows() > 0 {
             self.first_held = positions(&held)?.into_iter().next();
         }
-        for (i, (id, a)) in ids(&held)?.into_iter().zip(addrs(&held)).enumerate() {
-            self.at.insert(id.to_owned(), (self.held.len(), i, a));
-        }
+        hold(&mut self.at, self.held.len(), &held)?;
         self.held.push(held);
         let first = (self.seen + from - self.k.expect("set above")) as i64;
         self.seen += len;
         Ok(Some((c.slice(from, len - from), first)))
-    }
-
-    /// The cells `new` carries from the held old rows of its `_id`s: those of `recipes` (column,
-    /// argument columns) reading no column that changed.
-    pub(crate) fn carry<'r>(
-        &self,
-        new: &RecordBatch,
-        recipes: impl Iterator<Item = (&'r str, &'r [String])> + Clone,
-    ) -> Result<Vec<Carry>> {
-        let mut out = vec![];
-        for (j, id) in ids(new)?.into_iter().enumerate() {
-            let Some(&(b, i, from)) = self.at.get(id) else { continue };
-            for column in carried(recipes.clone(), &changed(&self.held[b], i, new, j)) {
-                out.push(Carry { from, to: j as u32, column: column.into() });
-            }
-        }
-        Ok(out)
     }
 
     /// The addresses the new version deletes: the held old rows and those past the literal's

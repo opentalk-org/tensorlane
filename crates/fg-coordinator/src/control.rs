@@ -35,6 +35,21 @@ fn fleet(s: &Shared) -> Result<&Arc<dyn fg_store::serve::Fleet>> {
     s.projects.get().ok_or_else(|| Error::Invalid("this needs a cluster (`fg server`)".into()))
 }
 
+/// `Reply::Done` once `done` succeeded.
+fn done(done: Result<()>) -> Answer {
+    done?;
+    reply(Reply::Done)
+}
+
+/// Edit `edit` of table `name` under its commit lock; then the table's followers hear of it.
+async fn edit(s: &Shared, name: &str, edit: impl Future<Output = Result<()>>) -> Answer {
+    let t = s.table(name).await?;
+    let _lock = s.locks.lock([t]).await;
+    edit.await?;
+    s.edited(t).await;
+    rows(vec![])
+}
+
 fn rows(rows: Vec<RecordBatch>) -> Answer {
     Ok(ControlAnswer { reply: Reply::Done, rows })
 }
@@ -114,26 +129,14 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         }
         Rpc::Append { table } if batches.is_empty() => reply(Reply::Write(s.write_grant(&table).await?)),
         Rpc::Append { table } => {
-            let t = s.table(&table).await?;
-            let _lock = s.locks.lock([t]).await;
-            crate::edits::append(&cx, &table, &crate::rows::edit_rows(s, batches).await?).await?;
-            s.edited(t).await;
-            rows(vec![])
+            let rows = crate::rows::edit_rows(s, batches).await?;
+            edit(s, &table, crate::edits::append(&cx, &table, &rows)).await
         }
         Rpc::Update { table, id } => {
-            let t = s.table(&table).await?;
-            let _lock = s.locks.lock([t]).await;
-            crate::edits::update(&cx, &table, &id, &crate::rows::edit_rows(s, batches).await?).await?;
-            s.edited(t).await;
-            rows(vec![])
+            let rows = crate::rows::edit_rows(s, batches).await?;
+            edit(s, &table, crate::edits::update(&cx, &table, &id, &rows)).await
         }
-        Rpc::Delete { table, ids } => {
-            let t = s.table(&table).await?;
-            let _lock = s.locks.lock([t]).await;
-            crate::edits::delete(&cx, &table, &ids).await?;
-            s.edited(t).await;
-            rows(vec![])
-        }
+        Rpc::Delete { table, ids } => edit(s, &table, crate::edits::delete(&cx, &table, &ids)).await,
         Rpc::Run(submit) => {
             s.put_bundle(&batches).await?;
             reply(Reply::Job(s.submit(&submit).await?))
@@ -234,40 +237,23 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             s.put_bundle(&batches).await?;
             reply(Reply::Actor(s.open_actor(&name, &ir, bundle, workers).await?))
         }
-        Rpc::ActorStop { name } => {
-            s.stop_actor(&name).await?;
-            reply(Reply::Done)
-        }
+        Rpc::ActorStop { name } => done(s.stop_actor(&name).await),
         Rpc::TokenCreate { kind, org, hosts, policy } => {
             let (id, secret) = s.create_token(kind, org.as_deref(), &hosts, policy.as_deref()).await?;
             reply(Reply::Token { id, secret })
         }
-        Rpc::TokenRevoke { id } => {
-            s.revoke_token(&id).await?;
-            reply(Reply::Done)
-        }
-        Rpc::SecretSet { name } => {
-            s.set_secret(&name, &batches).await?;
-            reply(Reply::Done)
-        }
+        Rpc::TokenRevoke { id } => done(s.revoke_token(&id).await),
+        Rpc::SecretSet { name } => done(s.set_secret(&name, &batches).await),
         Rpc::StoreSet { target, org, opts } => {
-            s.set_store(&target, org.as_deref(), opts, &batches).await?;
-            reply(Reply::Done)
+            done(s.set_store(&target, org.as_deref(), opts, &batches).await)
         }
         Rpc::StoreLs { org } => reply(Reply::Json(s.list_stores(org.as_deref()).await?)),
-        Rpc::SecretRm { name } => {
-            s.unset::<fg_model::fleet::Secret>("name", &name, None).await?;
-            reply(Reply::Done)
-        }
+        Rpc::SecretRm { name } => done(s.unset::<fg_model::fleet::Secret>("name", &name, None).await),
         Rpc::StoreUnset { target, org } => {
-            s.unset::<fg_model::fleet::StoreRow>("target", &target, org.as_deref()).await?;
-            reply(Reply::Done)
+            done(s.unset::<fg_model::fleet::StoreRow>("target", &target, org.as_deref()).await)
         }
         Rpc::ProjectRm { project } => reply(s.remove_project(&project).await?),
-        Rpc::WorkerStop { name } => {
-            s.scale_workers(&name, 0).await?;
-            reply(Reply::Done)
-        }
+        Rpc::WorkerStop { name } => done(s.scale_workers(&name, 0).await),
         Rpc::Upgrade { version } => reply(Reply::Json(fleet(s)?.update(&version).await?)),
         Rpc::Progress { job } => rows(vec![s.progress(job).await]),
         Rpc::Diagram { ir } => {
@@ -286,15 +272,9 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             reply(Reply::Job(s.retry(job, only_errors, workers, filter.as_deref()).await?))
         }
         Rpc::Doctor => reply(Reply::Doctor(s.doctor().await)),
-        Rpc::ClusterRm { node } => {
-            s.remove_node(&node).await?;
-            reply(Reply::Done)
-        }
+        Rpc::ClusterRm { node } => done(s.remove_node(&node).await),
         Rpc::CacheGc => reply(Reply::Json(s.cache_gc().await?)),
-        Rpc::WorkerScale { name, count } => {
-            s.scale_workers(&name, count).await?;
-            reply(Reply::Done)
-        }
+        Rpc::WorkerScale { name, count } => done(s.scale_workers(&name, count).await),
         Rpc::ClusterToken => reply(Reply::Json(fleet(s)?.join().await?)),
     }
 }

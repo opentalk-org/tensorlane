@@ -143,11 +143,11 @@ impl SchemaProvider for Tables {
     }
 
     async fn table(&self, name: &str) -> DfResult<Option<Arc<dyn TableProvider>>> {
-        if !self.table_exist(name) {
-            return Ok(None);
-        }
         if let Some(t) = self.opened.lock().expect("not poisoned").get(name) {
             return Ok(Some(t.clone()));
+        }
+        if !self.table_exist(name) {
+            return Ok(None);
         }
         let table = self.open(name).await.map_err(|e| DataFusionError::External(Box::new(e)))?;
         let table = table.map(|t| Arc::new(t) as Arc<dyn TableProvider>);
@@ -157,6 +157,15 @@ impl SchemaProvider for Tables {
 
     fn table_exist(&self, name: &str) -> bool {
         self.names.iter().any(|n| n == name.split('@').next().unwrap_or(name))
+    }
+
+    /// A view planned in this session (`classify::plan_views`) stands in for table `name`.
+    fn register_table(
+        &self,
+        name: String,
+        t: Arc<dyn TableProvider>,
+    ) -> DfResult<Option<Arc<dyn TableProvider>>> {
+        Ok(self.opened.lock().expect("not poisoned").insert(name, t))
     }
 }
 
@@ -197,16 +206,7 @@ pub(crate) async fn context_as(
         .register_schema("fg", Arc::new(system::Fg::new(store.clone(), catalog.clone(), session.clone())))
         .ctx("sql")?;
     functions::register(&mut ctx)?;
-    for t in rows.iter().filter(|t| t.kind == TableKind::View) {
-        let Some(view) = t.definition.as_deref().and_then(|d| serde_json::from_str::<Unstored>(d).ok())
-        else {
-            continue;
-        };
-        let text = rewrite(&view.sql, &Params::from_json(&view.params)?)?;
-        let plan = crate::classify::with_pos(ctx.state().create_logical_plan(&text).await.ctx("sql")?)?;
-        let table = Arc::new(datafusion::datasource::ViewTable::new(plan, Some(view.sql)));
-        opened.lock().expect("not poisoned").insert(t.name.clone(), table);
-    }
+    crate::classify::plan_views(&ctx, catalog, &rows).await?;
     Ok(ctx)
 }
 

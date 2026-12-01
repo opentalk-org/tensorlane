@@ -15,9 +15,9 @@
 
 use crate::blocks::{Blocks, IdGrant};
 use arrow_array::cast::AsArray;
-use arrow_array::{ListArray, RecordBatch, UInt32Array};
+use arrow_array::{RecordBatch, UInt32Array};
 use arrow_schema::Schema;
-use fg_model::ids::{FileId, GenId, Pos, RowAddr, TableId};
+use fg_model::ids::{FileId, GenId, RowAddr, TableId};
 use fg_model::record::TableKind;
 use fg_model::rpc::WriteGrant;
 use fg_model::{Error, Result};
@@ -39,15 +39,14 @@ pub struct Ctx<'a> {
 
 /// The visible rows of `ids` in `t` with `_rowaddr`, in `_pos` order, found through the `_id` key
 /// map (no rows and no columns when none is stored).
-async fn read(cx: &Ctx<'_>, t: TableId, ids: &[&str]) -> Result<RecordBatch> {
-    let none = RecordBatch::new_empty(Arc::new(Schema::empty()));
-    let all = tables::by_id(cx.store, cx.catalog, t, ids).await?;
-    let Some(all) = all.filter(|a| a.num_rows() > 0) else { return Ok(none) };
-    let pos = all.column_by_name("_pos").and_then(|p| p.as_list_opt::<i32>());
-    let pos: &ListArray = pos.ok_or_else(|| Error::Corrupt("rows without _pos".into()))?;
-    let keys = Pos::rows(pos)?;
+pub(crate) async fn read(cx: &Ctx<'_>, t: TableId, ids: &[&str]) -> Result<RecordBatch> {
+    let all = if ids.is_empty() { None } else { tables::by_id(cx.store, cx.catalog, t, ids).await? };
+    let Some(all) = all.filter(|a| a.num_rows() > 0) else {
+        return Ok(RecordBatch::new_empty(Arc::new(Schema::empty())));
+    };
+    let pos = positions(&all)?;
     let mut order: Vec<u32> = (0..all.num_rows() as u32).collect();
-    order.sort_by(|a, b| keys.row(*a as usize).cmp(&keys.row(*b as usize)));
+    order.sort_by_key(|i| &pos[*i as usize]);
     Ok(take_record_batch(&all, &UInt32Array::from(order))?)
 }
 
@@ -64,45 +63,52 @@ fn stored(rows: &RecordBatch) -> Result<RecordBatch> {
     Ok(rows.project(&keep)?)
 }
 
-/// Deletes the rows `old` (with `_rowaddr`) and those at `gone`, and inserts `new` (with `_pos`)
-/// in one version, carrying the cells of rows of `old` whose `_id` is in both.
-async fn write(
+/// Deletes the rows `old` (with `_rowaddr`) and inserts `new` (with `_pos`) of block `block` in
+/// one version, carrying the cells of rows of `old` whose `_id` is in both.
+async fn write(cx: &Ctx<'_>, t: TableId, old: &RecordBatch, (new, block): (RecordBatch, i64)) -> Result<()> {
+    let (mut at, mut files) = (Held::new(), vec![]);
+    hold(&mut at, 0, old)?;
+    if new.num_rows() > 0 {
+        let recipes = cx.catalog.recipes(t).await?;
+        let edit = reinsert(cx, t, (&new, block, 0), (std::slice::from_ref(old), &at), &recipes).await?;
+        files = fg_store::compact::reinsert_files(cx.store, cx.catalog, edit).await?;
+    }
+    commit(cx, Change { table: t, files, deletes: addrs(old), job: None }).await
+}
+
+/// Where each held old row is, by `_id`: its batch, row and address.
+pub(crate) type Held = HashMap<String, (usize, usize, RowAddr)>;
+
+/// Adds where each of `rows` (with `_rowaddr`, held batch `b`) is to `at`.
+pub(crate) fn hold(at: &mut Held, b: usize, rows: &RecordBatch) -> Result<()> {
+    for (i, (id, a)) in ids(rows)?.into_iter().zip(addrs(rows)).enumerate() {
+        at.insert(id.to_owned(), (b, i, a));
+    }
+    Ok(())
+}
+
+/// The re-insert of `rows` (with `_pos`; row `i` is row `from + i` of write block `block`) as a
+/// fragment of `t`, carrying the cells of the held old rows of their `_id`s whose recipes read
+/// no changed column.
+pub(crate) async fn reinsert(
     cx: &Ctx<'_>,
     t: TableId,
-    (old, gone): (&RecordBatch, Vec<RowAddr>),
-    (new, block): (RecordBatch, i64),
-) -> Result<()> {
-    let new = match new.num_rows() {
-        0 => new,
-        _ => conform(
-            stamped(new, block, 0)?,
-            fg_store::schema::fragment_schema(cx.store, cx.catalog, t).await?,
-        )?,
-    };
-    let (delete, head) = ([addrs(old), gone].concat(), cx.catalog.head(t).await?);
-    if new.num_rows() == 0 || head.is_none() {
-        let mut files = vec![];
-        if new.num_rows() > 0 {
-            let id = FileId(cx.blocks.files(1).await?.start);
-            files.push(tables::write_fragment(cx.store, t, id, &new).await?);
-        }
-        let change = Change { table: t, files, deletes: delete, job: None };
-        return commit(cx, change).await;
-    }
-    let recipes = cx.catalog.recipes(t).await?;
-    let at: HashMap<&str, usize> = ids(old)?.into_iter().zip(0..).collect();
+    (rows, block, from): (&RecordBatch, i64, i64),
+    (held, at): (&[RecordBatch], &Held),
+    recipes: &[fg_model::record::Recipe],
+) -> Result<Reinsert> {
     let mut carry = vec![];
-    for (j, id) in ids(&new)?.into_iter().enumerate() {
-        let Some(&i) = at.get(id) else { continue };
-        let changed = changed(old, i, &new, j);
+    for (j, id) in ids(rows)?.into_iter().enumerate() {
+        let Some(&(b, i, from)) = at.get(id) else { continue };
         let recipes = recipes.iter().map(|r| (r.column_name.as_str(), &r.args.0[..]));
-        for column in carried(recipes, &changed) {
-            carry.push(Carry { from: delete[i], to: j as u32, column: column.into() });
+        for column in carried(recipes, &changed(&held[b], i, rows, j)) {
+            carry.push(Carry { from, to: j as u32, column: column.into() });
         }
     }
+    let schema = fg_store::schema::fragment_schema(cx.store, cx.catalog, t).await?;
+    let rows = conform(stamped(rows.clone(), block, from)?, schema)?;
     let ids = cx.blocks.files(1 + recipes.len() as u64).await?;
-    let edit = Reinsert { table: t, delete, rows: new, carry, ids, index: vec![] };
-    tables::reinsert(cx.store, cx.catalog, edit).await.map(drop)
+    Ok(Reinsert { table: t, delete: vec![], rows, carry, ids, index: vec![] })
 }
 
 /// Editable `table`'s id: rows are appended, updated and deleted on editable tables only.
@@ -119,14 +125,26 @@ async fn editable(catalog: &fg_store::catalog::Catalog, table: &str) -> Result<T
 /// Drops input column `column` of editable `table`: a version whose Lance schema lacks it.
 pub async fn drop_column(cx: &Ctx<'_>, table: &str, column: &str) -> Result<()> {
     let t = cx.catalog.table(table, TableKind::Editable).await?;
-    let head =
-        cx.catalog.head_row(t).await?.ok_or_else(|| Error::NotFound(format!("column {table}.{column}")))?;
-    let lance = if head.lance == 0 { head.version } else { head.lance };
-    let lance = Some(tables::rename_field(cx.store, t, lance, column, None).await?);
+    let drop = async |lance| tables::rename_field(cx.store, t, lance, column, None).await;
+    match schema_edit(cx.catalog, t, drop).await? {
+        true => Ok(()),
+        false => Err(Error::NotFound(format!("column {table}.{column}"))),
+    }
+}
+
+/// Commits a schema change of `t` as an Edit version: `change` makes it from the head's Lance
+/// version. Whether `t` has a head.
+pub(crate) async fn schema_edit(
+    catalog: &Catalog,
+    t: TableId,
+    change: impl AsyncFnOnce(u64) -> Result<u64>,
+) -> Result<bool> {
+    let Some(head) = catalog.head_row(t).await? else { return Ok(false) };
+    let lance = Some(change(if head.lance == 0 { head.version } else { head.lance }).await?);
     let (from, to, kind) = (Some(head.version), head.version + 1, fg_model::record::VersionKind::Edit);
     let advance =
         Advance { table: t, from, to, lance, kind, rows: 0, job: None, files: vec![], coverage: vec![] };
-    cx.catalog.commit(&RoundRecord { advances: vec![advance], ..Default::default() }).await
+    catalog.commit(&RoundRecord { advances: vec![advance], ..Default::default() }).await.map(|()| true)
 }
 
 /// The stored rows of `t` in `_pos` order, a batch at a time, with `_pos` and their addresses; `None` before
@@ -158,7 +176,7 @@ pub async fn append(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()>
     if let Some(id) = ids(&old)?.first() {
         return Err(Error::Invalid(format!("_id {id:?} is stored already: update or delete it")));
     }
-    write(cx, t, (&old, vec![]), (new, block)).await
+    write(cx, t, &old, (new, block)).await
 }
 
 /// Sets the values `row` names on the row `id`, keeping its position.
@@ -178,7 +196,7 @@ pub async fn update(cx: &Ctx<'_>, table: &str, id: &str, row: &RecordBatch) -> R
         )));
     }
     let new = merge(&stored(&old)?, &row)?;
-    write(cx, t, (&old, vec![]), (new, cx.blocks.block(t).await?)).await
+    write(cx, t, &old, (new, cx.blocks.block(t).await?)).await
 }
 
 /// Commits an edit as a round of its own.

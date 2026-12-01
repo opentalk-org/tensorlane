@@ -164,10 +164,14 @@ impl Cell {
             ir::Store::Unstored => None,
         };
         let out = Out { writers: columns.iter().map(writer).collect(), ..Out::default() };
-        // One stored column: nothing in the lease reads its hits' values unless a driver reads the
-        // table (`event`). Its hits are written as references and never read.
-        let one = columns.len() == 1 && matches!(columns[0].stage.store, ir::Store::Stored);
-        columns.iter().for_each(|c| c.read_hits.store(!one, Relaxed));
+        // A stored column no later stage reads: its hits are written as references and never read,
+        // unless a driver of the lease reads the table (`event`).
+        for (i, c) in columns.iter().enumerate() {
+            let mut leaves = vec![];
+            columns[i + 1..].iter().for_each(|l| stamp::leaves(&l.stage.params, &mut leaves));
+            let read = leaves.iter().any(|l| l.0 == c.stage.column);
+            c.read_hits.store(read || matches!(c.stage.store, ir::Store::Unstored), Relaxed);
+        }
         let in_flight = columns.iter().map(|c| c.limit.max()).max().unwrap_or(1).max(IN_FLIGHT);
         let shared = Some(Arc::new(Shared { columns, out: Mutex::new(out) }));
         Cell { table, shared, order: Ordered::new(in_flight), procs }

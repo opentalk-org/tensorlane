@@ -287,6 +287,20 @@ impl Shared {
         Ok(fg_model::wire::Reply::Done)
     }
 
+    /// Records stored view `name`'s SQL as its table's definition until its first commit, so a
+    /// query sees the columns it will have.
+    pub(crate) async fn stored_view(&self, t: TableId, name: &str, sql: &str, params: &str) -> Result<()> {
+        let (sql, params) = (sql.to_owned(), params.to_owned());
+        let definition = serde_json::to_string(&fg_store::classify::StoredView { sql, params });
+        let definition = definition.map_err(|e| fg_model::Error::Invalid(e.to_string()))?;
+        let current = self.catalog.tables().await?.into_iter().find(|x| x.id == t).and_then(|x| x.definition);
+        if self.catalog.head(t).await?.is_some() || current.as_ref() == Some(&definition) {
+            return Ok(());
+        }
+        let edit = self.catalog.viewed(name, definition).await?;
+        crate::blocks::edit(self, vec![edit]).await
+    }
+
     /// `drop cache:<op>` (a name or an op key): retires the live cell runs of each of its keys at a
     /// new version of their table, with their columns' coverage, so the next reader computes.
     pub(crate) async fn drop_cache(&self, op: &str) -> Result<fg_model::wire::Reply> {

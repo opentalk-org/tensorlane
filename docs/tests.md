@@ -396,10 +396,11 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_lease_writing_two_tables_routes_rows_and_publishes_their_parts_together` (R29) — a member's rows reach the member reading them and its own table's followers before any part is acked; each publish sends one part per table, each depending on the other's files.
 - `a_slow_row_holds_back_only_its_slice` — an input batch runs in slices of one call each; the slices ahead of a slow row go out before it ends.
 
-`crates/fg-node/src/tests/cell.rs` — **283 lines**
+`crates/fg-node/src/tests/cell.rs` — **293 lines**
 - `one_to_one_is_one_to_n_with_n_1` — the sink writes at the parent's address.
 - `coverage_before_probe` — covered fragments are skipped before any probe.
 - `a_hit_no_one_in_the_lease_reads_is_a_reference_never_read` — with no reader of its values in the lease, a hit is a null of its run's type, its cell a reference, and its run is never read.
+- `only_hits_a_later_stage_reads_are_read` — in `y = f(x)`, `z = g(y)`, y's hits are read and z's are not.
 - `hits_never_cut_a_slice` — `Probed::cut` slices hold one call's misses; hits ride along, a batch of hits is one slice, and each slice carries its part of the one probe.
 - `a_plain_row_op_grows_its_calls_to_1024_rows` — 10k rows in 10 batches take at most 10k/1024 full calls, about log2(1024) growing ones and the first ones in flight: each slice is cut when its turn comes, at the rows per call then.
 - `slices_send_their_calls_in_order` — with a worker serving calls one by one, a held row holds back no row before it: each slice is cut once the one before holds a slot and sent its call (at most a quick call's time after, so a stuck link holds back no other worker).
@@ -1342,11 +1343,11 @@ Each test checks a whole class of behaviour against an oracle instead of one cas
 - `killing_any_process_at_any_point_recovers` — kill the client, a worker, a node or the server at random points of random programs; reopening and rerunning ends equal to fresh, and committed rows survive.
 - `concurrent_clients_are_serializable` — several processes run random edits and runs on one store or cluster; the final state equals some serial order of their committed operations, and every read sees a committed version.
 
-`tests/test_hygiene.py` — **395 lines**
+`tests/test_hygiene.py` — **400 lines**
 - `nothing_leaks_after_any_test` — an autouse teardown check: no extra processes, file descriptors, temp dirs, sockets or memfds remain, and nothing is written outside the test's temp HOME; only the process singletons of contracts §8 #36 (tokio's signal socketpair, counted as exactly two unnamed connected unix sockets) may appear, once per process.
 - `a_user_script_leaves_nothing_once_it_drops_its_project` — without the `p` fixture: a fresh interpreter twice opens a project, runs a job and drops it with the cycle collector off; the second round leaves no descriptors, threads, child processes or temp entries, and the first only the singletons of contracts §8 #36 (`lance-cpu` threads, at most one per CPU; the two-socket signal socketpair).
 - `long_follow_run_stays_flat` — a follow job under continuous appends and edits for 5 minutes keeps RSS, open files and lag flat.
-- `error_text_is_actionable_everywhere` — every exception raised across the other suites names its table, column, op or option, has no internals, and its type matches errors.md.
+- `error_text_is_actionable_everywhere` — every exception raised by the error tests of the other suites (selected by name: fail, refuse, raising, error, invalid, …) names its table, column, op or option, has no internals, and its type matches errors.md; a run cut off at its deadline fails.
 
 ## core-model §4 failure cases → tests
 

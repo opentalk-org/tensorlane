@@ -260,6 +260,11 @@ impl Shared {
         let (mut targets, mut ops) = (vec![], BTreeMap::new());
         for (table, names) in outputs {
             let t = self.output(&table, &names).await?;
+            for n in &names {
+                if let (Name::View(_), Some(Node::View { sql, params })) = (n, plan.graph.nodes.get(n)) {
+                    self.stored_view(t, &table, sql, params).await?;
+                }
+            }
             let recipe = |n: &Name| match (n, plan.graph.nodes.get(n)) {
                 (Name::Column { column, .. }, Some(node @ Node::Column { op, constants, params, .. })) => {
                     let args = node.columns().into_iter().map(String::from).collect();

@@ -2,6 +2,7 @@
 //! (`_id` from `id`), reserved names, positions (`_pos`) and row stamps, the stored schema's
 //! column order, and the comparisons literal sync and re-inserts make.
 
+use crate::literal::Frames;
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
@@ -12,22 +13,32 @@ use fg_model::ids::Pos;
 use fg_model::{Error, Result};
 use fg_store::blobs::PackWriter;
 use fg_store::reconcile::{CatalogEdit, PROJECT};
-use futures::FutureExt;
+use futures::{FutureExt, TryStreamExt};
 use lance::deps::datafusion::arrow::compute::{cast, concat_batches};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-/// An edit's rows, after storing the blobs its `Path` values name (the `rpc::BLOBS` batches).
+/// A request's rows as they arrive, after storing the blobs its `Path` values name (the
+/// `rpc::BLOBS` frames, sent first).
+pub(crate) fn request_rows<'a>(s: &'a crate::Shared, frames: Frames<'a>) -> Frames<'a> {
+    Box::pin(frames.try_filter_map(move |b| async move {
+        if b.schema().metadata().contains_key(fg_model::rpc::BLOBS) {
+            return s.put_blobs(&[b]).await.map(|()| None);
+        }
+        if b.num_columns() == 0 {
+            return Ok(Some(b)); // an empty literal: no columns, no rows
+        }
+        unreserved_records(&b)?;
+        s.located(b).await.map(Some)
+    }))
+}
+
+/// An edit's rows, as one batch.
 pub(crate) async fn edit_rows(s: &crate::Shared, batches: Vec<RecordBatch>) -> Result<RecordBatch> {
-    let blobs = |b: &RecordBatch| b.schema().metadata().contains_key(fg_model::rpc::BLOBS);
-    let (blobs, rows): (Vec<_>, Vec<_>) = batches.into_iter().partition(blobs);
-    s.put_blobs(&blobs).await?;
+    let frames = Box::pin(futures::stream::iter(batches.into_iter().map(Ok)));
+    let rows: Vec<RecordBatch> = request_rows(s, frames).try_collect().await?;
     let first = rows.first().ok_or_else(|| Error::Invalid("the request has no rows".into()))?;
-    if first.num_columns() == 0 {
-        return Ok(first.clone()); // an empty literal: no columns, no rows
-    }
-    unreserved_records(first)?;
-    s.located(concat_batches(&first.schema(), &rows)?).await
+    Ok(concat_batches(&first.schema(), &rows)?)
 }
 
 /// How many blobs `Shared::carry` keeps.
@@ -298,4 +309,10 @@ pub(crate) fn stamped(rows: RecordBatch, block: i64, from: i64) -> Result<Record
         }
     }
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
+}
+
+/// The `_pos` of each of `rows`.
+pub(crate) fn positions(rows: &RecordBatch) -> Result<Vec<Pos>> {
+    let pos = rows.column_by_name("_pos").and_then(|p| p.as_list_opt::<i32>());
+    Pos::from_arrow(pos.ok_or_else(|| Error::Corrupt("rows without _pos".into()))?)
 }

@@ -51,7 +51,8 @@ impl EnvSpec {
 /// enforces (0: none) and the worker definition's name.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub(crate) struct Launch {
-    /// The op an implicit `profile=` worker is sized for; it is named after it.
+    /// The op the process serves (`fg.workers.ops` of a worker with no definition: an actor,
+    /// or an implicit `profile=` worker, which is named after it).
     pub op: Option<String>,
     pub python: Option<PathBuf>,
     pub vars: Vec<(String, String)>,

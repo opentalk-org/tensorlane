@@ -356,7 +356,7 @@ pub struct WorkerState {
     pub process: u32,
     pub alive: bool,
     pub status: String,
-    /// The op an implicit `profile=` worker was sized for (it has no worker definition).
+    /// The op the process serves, for a worker with no definition (an actor, an implicit `profile=` worker).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ops: Vec<String>,
 }

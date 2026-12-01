@@ -250,17 +250,13 @@ async fn retype_nulls(
     use arrow_schema::DataType::Null;
     let null = |n: &str| stored.field_with_name(n).is_ok_and(|h| h.data_type() == &Null);
     let new: Vec<_> = rows.fields().iter().filter(|f| f.data_type() != &Null && null(f.name())).collect();
-    let Some(head) = catalog.head_row(t).await?.filter(|_| !new.is_empty()) else { return Ok(false) };
-    let mut lance = if head.lance == 0 { head.version } else { head.lance };
-    for f in new {
-        lance = tables::retype(store, t, lance, f.name(), f).await?;
-    }
-    let (from, to, kind) = (Some(head.version), head.version + 1, fg_model::record::VersionKind::Edit);
-    let (lance, files, coverage) = (Some(lance), vec![], vec![]);
-    let advance =
-        fg_store::catalog::Advance { table: t, from, to, lance, kind, rows: 0, job: None, files, coverage };
-    catalog.commit(&fg_store::catalog::RoundRecord { advances: vec![advance], ..Default::default() }).await?;
-    Ok(true)
+    let retype = async |mut lance| {
+        for f in &new {
+            lance = tables::retype(store, t, lance, f.name(), f).await?;
+        }
+        Ok(lance)
+    };
+    Ok(!new.is_empty() && crate::edits::schema_edit(catalog, t, retype).await?)
 }
 
 /// Widens each stored column that `rows` bring a wider type for (an int column given a float), one

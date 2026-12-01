@@ -162,12 +162,21 @@ pub async fn check_views(
     });
     let session = crate::serve::Session { pending: pending.collect(), ..Default::default() };
     let ctx = crate::sql::context_as(store, catalog, &session).await?;
-    for (name, node) in &graph.nodes {
-        let (Name::View(v), Node::View { sql, params }) = (name, node) else { continue };
-        let text = crate::sqltext::rewrite(sql, &crate::sqltext::Params::from_json(params)?)?;
-        if let Err(e) = ctx.state().create_logical_plan(&text).await
-            && matches!(e.find_root(), DataFusionError::SchemaError(..))
-        {
+    let views = graph.nodes.iter().filter_map(|n| match n {
+        (Name::View(v), Node::View { sql, params }) => {
+            Some((v.as_str(), sql.as_str(), params.as_str(), false))
+        }
+        _ => None,
+    });
+    // A missing field refuses only when every table the view reads has columns already.
+    for (v, _, e) in stand_in(&ctx, views.collect()).await? {
+        let Some(Node::View { sql, params }) = graph.nodes.get(&Name::View(v.to_owned())) else { continue };
+        let mut known = true;
+        for t in view_reads(sql, &crate::sqltext::Params::from_json(params)?, &ctx)? {
+            let id = catalog.table_id(t.split('@').next().unwrap_or(&t)).await?;
+            known &= t.starts_with("fg.") || matches!(id, Some(id) if catalog.head(id).await?.is_some());
+        }
+        if known && matches!(e.find_root(), DataFusionError::SchemaError(..)) {
             return Err(Error::Invalid(format!("view {v}: {e}")));
         }
     }
@@ -211,6 +220,94 @@ impl lance::deps::datafusion::catalog::TableProvider for Opaque {
     {
         self.0.scan(state, columns, filters, limit).await
     }
+}
+
+/// A stored view's catalog `definition`, recorded when its table is created: its SQL and
+/// parameters (JSON), so the table shows the columns it will have before its first commit.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredView {
+    pub sql: String,
+    pub params: String,
+}
+
+/// Plans the views of `rows` into `ctx`: an unstored one as its SQL; a stored one before its first
+/// commit as no rows of the columns its SQL gives, so what reads it plans. A view over another
+/// plans after it; a stored one that does not plan yet is left out, an unstored one fails.
+pub(crate) async fn plan_views(
+    ctx: &SessionContext,
+    catalog: &crate::catalog::Catalog,
+    rows: &[fg_model::record::Table],
+) -> Result<()> {
+    let mut left = vec![];
+    for t in rows.iter().filter(|t| t.kind == fg_model::record::TableKind::View) {
+        let Some(d) = t.definition.as_deref() else { continue };
+        match serde_json::from_str::<crate::sql::Unstored>(d) {
+            Ok(u) => left.push((t.name.clone(), u.sql, u.params, true)),
+            Err(_) => match serde_json::from_str::<StoredView>(d) {
+                Ok(s) if catalog.head(t.id).await?.is_none() => {
+                    left.push((t.name.clone(), s.sql, s.params, false))
+                }
+                _ => {}
+            },
+        }
+    }
+    let views =
+        left.iter().map(|(n, sql, params, unstored)| (n.as_str(), sql.as_str(), params.as_str(), *unstored));
+    let failed = stand_in(ctx, views.collect()).await?;
+    match failed.into_iter().find(|f| f.1) {
+        Some((_, _, e)) => Err(Error::Invalid(format!("sql: {e}"))),
+        None => Ok(()),
+    }
+}
+
+/// Registers each of `views` (name, SQL, params JSON, whether unstored) in `ctx` once it plans, in
+/// turn until none more does: an unstored one as its plan, a stored one as no rows of its columns.
+/// Returns those that never planned, with their last error.
+async fn stand_in<'a>(
+    ctx: &SessionContext,
+    mut left: Vec<(&'a str, &'a str, &'a str, bool)>,
+) -> Result<Vec<(&'a str, bool, DataFusionError)>> {
+    loop {
+        let (mut failed, before) = (vec![], left.len());
+        for (name, sql, params, unstored) in std::mem::take(&mut left) {
+            let text = crate::sqltext::rewrite(sql, &crate::sqltext::Params::from_json(params)?)?;
+            let plan = match ctx.state().create_logical_plan(&text).await {
+                Ok(plan) => with_pos(plan)?,
+                Err(e) => {
+                    (left.push((name, sql, params, unstored)), failed.push((name, unstored, e)));
+                    continue;
+                }
+            };
+            let table: Arc<dyn lance::deps::datafusion::catalog::TableProvider> = match unstored {
+                true => {
+                    Arc::new(lance::deps::datafusion::datasource::ViewTable::new(plan, Some(sql.to_owned())))
+                }
+                false => Arc::new(
+                    lance::deps::datafusion::datasource::MemTable::try_new(
+                        stored_schema(&plan),
+                        vec![vec![]],
+                    )
+                    .map_err(|e| Error::Invalid(e.to_string()))?,
+                ),
+            };
+            ctx.register_table(TableReference::bare(name), table)
+                .map_err(|e| Error::Invalid(e.to_string()))?;
+        }
+        if left.is_empty() || left.len() == before {
+            return Ok(failed);
+        }
+    }
+}
+
+/// A stored view's columns as `plan` gives them, with `_pos`.
+fn stored_schema(plan: &LogicalPlan) -> arrow_schema::SchemaRef {
+    let mut fields: Vec<_> =
+        plan.schema().as_arrow().fields().iter().map(|f| f.as_ref().clone().with_nullable(true)).collect();
+    if !fields.iter().any(|f| f.name() == "_pos") {
+        fields.push(arrow_schema::Field::new("_pos", fg_model::ids::pos_type(), true));
+    }
+    Arc::new(arrow_schema::Schema::new(fields))
 }
 
 /// Whether view `name`'s SQL reads `name` itself, at any version: a cycle a definition makes on its
