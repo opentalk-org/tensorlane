@@ -1,10 +1,7 @@
-//! `fg.edges` (system-tables.md): a job's graph edges with their counters. The edges are the
-//! job's diagram edges (`fg_logic::diagram`), fixed at submit. Nodes report, per part, each input
-//! table's rows and where the time went (`Part.edges`); they add up here by `(input table, the
-//! part's table)`, and every edge between those tables shows the sum (several edges can show one
-//! lease: do not add them up). Each round carries the rows of the jobs it commits parts of and a
-//! job's end carries all of its rows, zeros for a job that ran nothing, so they are as durable as
-//! the job's outputs. The grant order of the job's leases follows its edges too (`readers_first`).
+//! `fg.edges` (system-tables.md): a job's diagram edges (`fg_logic::diagram`) with counters. Parts
+//! report each input's rows and time (`Part.edges`), summed by `(input table, part table)`; every edge
+//! between them shows the sum. Rounds carry the rows of the jobs they commit; a job's end carries all.
+//! Lease grant order follows the edges too (`readers_first`).
 
 use crate::facts::Plan;
 use crate::jobs::{Count, Target, TargetKey};
@@ -79,8 +76,7 @@ impl Edges {
         }
     }
 
-    /// The catalog edits that record the `fg.edges` rows of job `job` with `counts`, as if `more`
-    /// parts committed too.
+    /// The catalog edits recording job `job`'s `fg.edges` rows with `counts`, plus `more` parts.
     pub(crate) fn edits<'a>(
         &self,
         job: JobId,
@@ -121,9 +117,7 @@ impl Edges {
     }
 }
 
-/// The counts of `target`'s columns at submit, from the catalog: each has its table's rows at the
-/// head to read (`total`), and the rows its coverage holds are `cached` (never read again) unless
-/// `rerun` (`refresh=`) calls them again.
+/// The counts of `target`'s columns at submit: `total` head rows, `cached` covered ones (unless `rerun`).
 pub(crate) async fn known(catalog: &Catalog, target: &Target, rerun: bool) -> Vec<(String, Count)> {
     use fg_model::{ids::Key, record::Coverage, record::File};
     let t = target.t;
@@ -146,9 +140,7 @@ pub(crate) async fn known(catalog: &Catalog, target: &Target, rerun: bool) -> Ve
     target.recipes.iter().map(count).collect()
 }
 
-/// The job's lease groups, every live reader of a table before its writers: a writer's lease then
-/// names all its followers, so no row it pushes goes to nobody, and a reader granted first waits
-/// for its writers' `Push`. A loop component is one lease, so the order exists.
+/// The job's lease groups, readers before writers, so a writer's lease names all its followers.
 pub(crate) fn readers_first<T>(mut groups: Vec<Vec<(Lease, T)>>) -> Vec<Vec<(Lease, T)>> {
     let reads = |g: &[(Lease, T)]| -> BTreeSet<TableId> {
         g.iter().flat_map(|l| &l.0.inputs).map(|i| i.table).collect()
@@ -169,10 +161,8 @@ pub(crate) fn readers_first<T>(mut groups: Vec<Vec<(Lease, T)>>) -> Vec<Vec<(Lea
     out
 }
 
-/// The targets granted once the job's others drained (`Target::key`): one computing a column with
-/// the op, constants and inputs (traced back through single-source copies) of a column an earlier
-/// target computes, so its cells are hits; one taking a value another target computes (it reads
-/// the value committed); and every target reading one of those live, but on its own table.
+/// The targets granted once the job's others drained: a column repeating an earlier target's op,
+/// constants and inputs (so its cells hit), one taking a value the job computes, and their live readers.
 pub(crate) fn later(
     plan: &Plan,
     targets: &[Target],
@@ -230,8 +220,7 @@ pub(crate) fn later(
     }
 }
 
-/// Unsettles each settled 1→N target over a table another target of the job runs: what it expanded
-/// is covered, but its input grows in the job.
+/// Unsettles each settled 1→N target whose input another target of the job grows.
 pub(crate) fn unsettle(plan: &Plan, targets: &[Target], settled: &mut [bool]) {
     use fg_logic::ir::Node;
     let over = |n: &_| match plan.graph.nodes.get(n) {
@@ -245,8 +234,7 @@ pub(crate) fn unsettle(plan: &Plan, targets: &[Target], settled: &mut [bool]) {
     }
 }
 
-/// Whether each target takes a value another target computes: it is granted once that value
-/// committed (`later`), and its recipes are recorded then, from the value read.
+/// Whether each target takes a value another target computes, so it waits for its commit (`later`).
 pub(crate) fn waiting(plan: &Plan, targets: &[Target]) -> Vec<bool> {
     use fg_logic::ir::{Name, Node, Param};
     let computed = |v: &String, i: usize| {
@@ -259,8 +247,7 @@ pub(crate) fn waiting(plan: &Plan, targets: &[Target]) -> Vec<bool> {
     (0..targets.len()).map(|i| targets[i].names.iter().any(|n| takes(i, n))).collect()
 }
 
-/// The targets of one table's `names`: its columns that take a value the job computes, with its
-/// columns reading those, wait in a target of their own (`later`), so the value commits first.
+/// The targets of a table's `names`: columns taking a job-computed value (and their readers) wait apart.
 pub(crate) fn split(plan: &Plan, names: Vec<fg_logic::ir::Name>) -> Vec<Vec<fg_logic::ir::Name>> {
     use fg_logic::ir::{Name, Node, Param};
     let runs = |v: &String| plan.selection.run.contains(&Name::Value(v.clone()));
@@ -287,9 +274,8 @@ pub(crate) fn split(plan: &Plan, names: Vec<fg_logic::ir::Name>) -> Vec<Vec<fg_l
     [rest, waits].into_iter().filter(|n| !n.is_empty()).collect()
 }
 
-/// `p.diagram`'s JSON: the boxes of `d` with each column's `state` against the store (`current`,
-/// `data-behind`: rows lack its cells, `code-behind`: its stored cells came from other code, or
-/// `new`), and two `preview` rows of each catalog table and of its column boxes (one query a table).
+/// `p.diagram`'s JSON: `d`'s boxes with each column's `state` (`current`, `data-behind`, `code-behind`,
+/// `new`) and two `preview` rows of each catalog table and its columns.
 pub(crate) async fn drawn(
     s: &crate::Shared,
     plan: &Plan,

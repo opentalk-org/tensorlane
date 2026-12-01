@@ -306,9 +306,11 @@ pub(crate) async fn notices(s: &Arc<Shared>, stream: Stream, node: Option<u64>) 
 /// Whether node `node` (none: a client, served what it subscribed to) follows a table `n` moves
 /// that its leases did not see move (`follows`).
 fn followed(s: &Shared, node: Option<u64>, n: &Notice) -> bool {
-    let by = |t: TableId| n.committed.iter().filter(|c| c.table == t).map(|c| c.generation).collect();
+    let by = |t: TableId| -> Vec<GenId> {
+        n.committed.iter().filter(|c| c.table == t).map(|c| c.generation).collect()
+    };
     let heads = n.heads.iter().map(|h| (h.0, by(h.0)));
-    let mut tables = heads.chain(n.accepted.iter().map(|a| (a.0, Vec::<GenId>::new())));
+    let mut tables = heads.chain(n.accepted.iter().map(|a| (a.0, vec![])));
     node.is_none_or(|on| tables.any(|(t, by)| s.follows(t, Some(on), &by)))
 }
 
@@ -329,6 +331,7 @@ impl Shared {
         self.followed(&heads);
         let read: Vec<_> = lance.iter().filter(|v| self.follows(v.0, None, &[])).copied().collect();
         let manifests = fg_store::tables::manifest_files(&self.store, &read).await; // they open with no GET
+        let manifests = if std::env::var_os("FG_LKDBG_NOMAN").is_some() { vec![] } else { manifests }; // LKDBG
         let heads = heads.into_iter().collect();
         let _ = self.notices.send(Notice { round, heads, committed, lance, manifests, ..Notice::default() });
     }

@@ -1,10 +1,8 @@
 """The canonical bytes of fg-logic's `GraphSpec` (crates/fg-logic `ir.rs`) for bound references.
 
-serde_json of the nodes as `[name, node]` pairs and of the targets, both in the order of the Rust
-enums' derived `Ord`; parameters, dict templates and struct fields in serde's order. Only targets
-and what has no name of its own enter: unstored prerequisites (named by their recipe), unnamed
-op-output tables (`Rows`, named by their call site) and `Table.of` views. Other producers are
-read, not run.
+serde_json of the `[name, node]` pairs and targets in the Rust enums' `Ord` order, fields in serde's
+order. Only targets and nameless nodes enter (unstored prerequisites, `Rows` call sites, `Table.of`
+views); other producers are read, not run.
 """
 
 import dataclasses
@@ -276,8 +274,7 @@ def graph_ir(targets: list, lock: Locks, ops: list[tuple[Op, bytes]] | None = No
 
 
 def source(ref: Table | Column) -> tuple[str, str | None, bytes, list]:
-    """A writer's source table and column (None: the source's rows), the graph that makes it and
-    the ops it reached (their code is the writer's bundle)."""
+    """A writer's source table and column (None: its rows), its graph and reached ops (the bundle)."""
     g = _Graph(None)
     table = g.table(ref if isinstance(ref, Table) else ref._table)
     column = None if isinstance(ref, Table) else g.column(table, ref)

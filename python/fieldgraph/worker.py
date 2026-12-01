@@ -210,23 +210,23 @@ async def _actor(inbox: Inbox, o: Op, inst, meta, body, call_key: str) -> None:
     resume = _resume_type(o)
     while meta is not None and meta != END:
         for attempt in range(1, o.retries + 1):
-            start = time.perf_counter()
+            start, replied = time.perf_counter(), False
             try:
                 kwargs = (inbox.rows(body) or [{}])[0]
                 with _marked(call_key):
                     value = await _invoke(getattr(inst, meta["ActorCall"]["method"]), kwargs, None)
                 inbox.reply({"Return": {"row": 0}}, {"value": [value]})
+                replied = True
                 if resume is not None and isinstance(value, resume):
                     checkpoint(inbox, 0, value, call_key)
             except Exception as e:  # noqa: BLE001 (a failed call answers with its error)
-                if attempt == o.retries:
-                    inbox.send(_error(e))
-                    break
-            # Each attempt ends with Stats: after a reply (so a checkpoint is seen at once), or alone
-            # when it raised and runs again.
-            inbox.send({"Stats": {"worker_s": time.perf_counter() - start, "gpu_seconds": 0.0}})
-            if attempt and value is not _RAISED:
-                break
+                if attempt < o.retries and not replied:  # it runs again: this attempt ends with Stats alone
+                    inbox.send({"Stats": {"worker_s": time.perf_counter() - start, "gpu_seconds": 0.0}})
+                    continue
+                inbox.send(_error(e))
+            else:  # each call's reply ends with Stats, so a checkpoint after it is seen at once
+                inbox.send({"Stats": {"worker_s": time.perf_counter() - start, "gpu_seconds": 0.0}})
+            break
         meta, body = inbox.take()
 
 

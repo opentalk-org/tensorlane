@@ -50,9 +50,13 @@ pub(crate) fn remember<P: Payload>(store: &Store, path: &Path, start: u64, run: 
         }
         let at = bloom_at(&footer); // read as one range, which the per-block cache keys miss
         let bloom = Bytes::copy_from_slice(&run[at.start as usize..at.end as usize]);
-        store.blooms.lock().unwrap().put(name(path, start), bloom, BLOOMS);
+        if std::env::var_os("FG_LKDBG_NOKEEP").is_none() {
+            store.blooms.lock().unwrap().put(name(path, start), bloom, BLOOMS); // LKDBG temporary
+        }
     }
-    store.footers.lock().unwrap().insert(name(path, start), footer);
+    if std::env::var_os("FG_LKDBG_NOKEEP").is_none() {
+        store.footers.lock().unwrap().insert(name(path, start), footer); // LKDBG temporary
+    }
     Ok(())
 }
 
@@ -142,20 +146,23 @@ fn held_bloom(store: &Store, run: &Run, f: &Footer, end: &Suffix) -> Option<(Byt
     Some((bytes, at.start))
 }
 
-/// `held_bloom`, else read once and kept in memory.
-async fn bloom(store: &Store, run: &Run, f: &Footer, held: Option<(Bytes, u64)>) -> Result<(Bytes, u64)> {
+type Held = Option<(Bytes, u64)>;
+
+/// `held_bloom`, else read once and kept in memory if no bigger than the `pages` bytes the probe
+/// reads anyway: a probe of a few keys never reads a filter that grows with the run. `None` admits all.
+async fn bloom(store: &Store, run: &Run, f: &Footer, held: Held, pages: u64) -> Result<Held> {
     let at = bloom_at(f);
-    if let Some(b) = held {
-        return Ok(b);
+    if held.is_some() || at.end - at.start > pages {
+        return Ok(held);
     }
     let bytes = store.get(&run.path, run.tail.start + at.start..run.tail.start + at.end).await?;
     store.blooms.lock().unwrap().put(name(&run.path, run.tail.start), bytes.clone(), BLOOMS);
-    Ok((bytes, at.start))
+    Ok(Some((bytes, at.start)))
 }
 
 /// Looks each of `keys` up in `runs`, newest first (the newest holder wins). Bloom filters and pages
 /// stay in memory (`Blooms`); a page is read only for a key its Bloom block may hold, all in one
-/// parallel round beside the Bloom filters not yet held.
+/// parallel round beside the Bloom filters not yet held that are worth reading (`bloom`).
 pub async fn lookup<P: Payload>(store: &Store, runs: &[Run], keys: &[Key]) -> Result<Vec<Option<P>>> {
     let read = try_join_all(runs.iter().map(|r| footer::<P>(store, r, WHOLE))).await?;
     let footers: Vec<&Footer> = read.iter().map(|f| f.0.as_ref()).collect();
@@ -176,7 +183,10 @@ pub async fn lookup<P: Payload>(store: &Store, runs: &[Run], keys: &[Key]) -> Re
             }
         }
     }
-    let blooms = runs.iter().zip(&read).zip(held).map(|((r, (f, _)), h)| bloom(store, r, f, h));
+    let mut pages = vec![0; runs.len()];
+    need.iter().for_each(|n| pages[n.0] += PAGE as u64);
+    let blooms = runs.iter().zip(&read).zip(held).zip(pages);
+    let blooms = blooms.map(|(((r, (f, _)), h), p)| bloom(store, r, f, h, p));
     let need: Vec<(usize, Range<u64>)> = need.into_iter().map(|(r, lo, hi)| (r, lo..hi)).collect();
     let fetch = need.iter().map(|(r, range)| async {
         let (run, at) = (&runs[*r], runs[*r].tail.start);
@@ -196,7 +206,10 @@ pub async fn lookup<P: Payload>(store: &Store, runs: &[Run], keys: &[Key]) -> Re
     });
     let (blooms, pages) = futures::try_join!(try_join_all(blooms), try_join_all(fetch))?;
     let pages: HashMap<(usize, Range<u64>), Bytes> = pages.into_iter().collect();
-    let block = |r: usize, range: Range<u64>| slice(&blooms[r], range);
+    let block = |r: usize, range: Range<u64>| match &blooms[r] {
+        Some(b) => slice(b, range),
+        None => Bytes::from(vec![u8::MAX; (range.end - range.start) as usize]),
+    };
     let fetch = |r: usize, range: Range<u64>| {
         pages.get(&(r, range.clone())).cloned().unwrap_or_else(|| block(r, range))
     };

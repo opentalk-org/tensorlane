@@ -107,6 +107,34 @@ async fn orphans_of_killed_workers_are_reaped() {
 }
 
 #[tokio::test]
+async fn a_worker_reaped_elsewhere_never_signals_its_old_group() {
+    // Its pid and group id may name a new worker then: one died of SIGTERM before dialing (soak).
+    let exe = std::env::current_exe().unwrap().display().to_string();
+    let script = format!("sleep 600 & exec \"$0\" --exact {WORKER} --test-threads=1");
+    let argv = ["sh", "-c", &script, &exe].map(str::to_owned).to_vec();
+    let procs = Procs::new(vec![Launcher { lang: "t".into(), argv }], Duration::from_secs(60)).unwrap();
+    let w = procs.take("t").await.unwrap();
+    let children = format!("/proc/{0}/task/{0}/children", w.pid());
+    let mut other = 0; // a process of the worker's group that outlives it, as a new worker would
+    fg_testkit::eventually(Duration::from_secs(5), async || {
+        other = std::fs::read_to_string(&children).unwrap_or_default().trim().parse().unwrap_or(0);
+        other != 0
+    })
+    .await;
+    let (pid, mut status) = (w.pid() as i32, 0); // reaped here, not by its tag
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+        libc::waitpid(pid, std::ptr::null_mut(), 0);
+    }
+    w.tag.signal(libc::SIGTERM);
+    unsafe {
+        libc::kill(other as i32, libc::SIGKILL);
+        libc::waitpid(other as i32, &mut status, 0);
+    }
+    assert_eq!(libc::WTERMSIG(status), libc::SIGKILL, "the group of a reaped worker got the signal");
+}
+
+#[tokio::test]
 async fn worker_output_is_captured_by_call_and_never_reaches_the_terminal() {
     let exe = std::env::current_exe().unwrap().display().to_string();
     let marks = r"printf '\037fg K start\nhello\n'; printf '\037fg K start\noops\n' >&2; printf '\037fg K end\nout\n'";

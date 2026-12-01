@@ -162,3 +162,21 @@ async fn the_writer_of_a_fragment_checks_a_new_id_against_it_with_no_read() -> R
     assert!(s.faults.take_requests().is_empty(), "an append's _id check reads nothing its writer wrote");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_cold_probe_of_one_key_reads_its_page_not_the_whole_bloom_filter() -> Result<()> {
+    let s = TempStore::default();
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url)?;
+    let loc = |i: u64| (key(i), Loc { file: FileId(16), row: i as u32, n: 1 });
+    let mut entries: Vec<(Key, Loc)> = (0..200_000).map(loc).collect();
+    entries.sort_by_key(|e| e.0);
+    let (bytes, path) = (encode(&entries)?, Path::from("keymap/big"));
+    store.put(&path, bytes.clone().into()).await?;
+    let run = Run { path, tail: 0..bytes.len() as u64 };
+    s.faults.take_requests();
+    let got = lookup::<Loc>(&store, std::slice::from_ref(&run), &[key(7)]).await?;
+    assert_eq!(got[0].map(|l| l.row), Some(7));
+    let read: u64 = s.faults.take_requests().iter().map(|r| r.range.end - r.range.start).sum();
+    assert!(read <= WHOLE + PAGE as u64, "the 250 KB filter grows with the run: read {read} B");
+    Ok(())
+}

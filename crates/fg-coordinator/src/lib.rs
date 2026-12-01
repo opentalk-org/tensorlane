@@ -249,17 +249,17 @@ impl Coordinator {
 
 /// Runs rounds while the coordinator lives.
 async fn rounds(s: Weak<Shared>, wake: Arc<Notify>) {
-    let mut last = Instant::now();
+    let next = |i: Duration| Instant::now() + fg_model::part::till_tick(i, i / 2);
+    let mut at = s.upgrade().map_or_else(Instant::now, |s| next(s.config.commit_interval));
     loop {
         let Some(s) = s.upgrade().filter(|s| !s.closed.load(Relaxed)) else { return };
         let asked = s.asked.lock().unwrap().take();
-        let interval = s.config.commit_interval;
-        if round::due(asked, last.elapsed(), interval).is_some() {
-            last = Instant::now();
+        let (interval, wait) = (s.config.commit_interval, at.saturating_duration_since(Instant::now()));
+        if round::due(asked, interval.saturating_sub(wait), interval).is_some() {
+            at = next(interval);
             tokio::spawn(async move { round::run(&s).await });
             continue;
         }
-        let wait = interval.saturating_sub(last.elapsed());
         drop(s);
         tokio::select! {
             _ = tokio::time::sleep(wait) => {}
@@ -338,33 +338,6 @@ impl Shared {
     /// Ends every job whose generations have all committed their last parts; the tables whose
     /// leases it released are `due` a check by the next round.
     pub(crate) async fn end_drained(self: &Arc<Self>) {
-        if std::env::var_os("FG_HGDBG").is_some() {
-            static LAST: Mutex<String> = Mutex::new(String::new());
-            let mut d = self.intake.lock().unwrap().hgdbg();
-            for (j, r) in self.runs.lock().unwrap().iter() {
-                d += &format!("run {j:?} open {} later {:?}\n", r.open, r.again.as_ref().map(|a| &a.2));
-            }
-            for (g, h) in &self.fleet.lock().unwrap().leases {
-                let l = &h.lease;
-                let ins: Vec<_> = l
-                    .inputs
-                    .iter()
-                    .map(|i| (i.table, i.producers.iter().map(|p| p.0).collect::<Vec<_>>()))
-                    .collect();
-                d += &format!(
-                    "lease {g:?} job {:?} t {:?} node {} stream {} inputs {ins:?}\n",
-                    l.job,
-                    l.table,
-                    h.node,
-                    h.stream.is_some()
-                );
-            }
-            let mut last = LAST.lock().unwrap();
-            if *last != d {
-                eprintln!("HGDBG {:?}\n{d}", std::time::SystemTime::now());
-                *last = d;
-            }
-        }
         let drained = self.intake.lock().unwrap().drained();
         let mut tables = std::collections::BTreeSet::new();
         for (g, job, published) in drained {

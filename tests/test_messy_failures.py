@@ -69,6 +69,7 @@ def slow_sevenfold(xs: list[int], log: str) -> list[int]:
     for x in xs:
         note(log, str(x))
     time.sleep(0.1 * len(xs))  # the work of a call, not a wait for a condition
+    note(log + ".done", "\n".join(map(str, xs)))
     return [7 * x for x in xs]
 
 
@@ -346,9 +347,12 @@ def test_a_coordinator_killed_mid_commit_reruns_only_uncommitted_calls(request, 
         wait_until(lambda: p.sql(done).to_pylist()[0]["n"] > 0, deadline=30)  # a round is durable
         fake.nth, fake.kill = 1, cluster.procs["server"].pid  # the next manifest PUT kills it
         wait_until(fake.killed.is_set, deadline=30)
+        begun, finished = len(lines(log)), set(lines(log + ".done"))  # at the kill
         cluster.restart("server")  # with its nodes: it fails running jobs (core-model.md §3 step 7)
         q = cluster.project(p.name)
-        old, started = q.job(job.id).wait(30), len(lines(log))  # calls the killed job began
+        old = q.job(job.id).wait(30)
+        versions = "SELECT max(rows) AS n FROM fg.versions WHERE table_name = 't' AND job = ?"
+        rnd = q.sql(versions, [job.id]).to_pylist()[0]["n"] or 0  # the killed job's largest round
         kept = {str(r["x"]) for r in q.sql("SELECT x FROM t WHERE y IS NOT NULL").to_pylist()}
         u = q.table("t")
         u["y"] = op(u.x, log)
@@ -359,8 +363,10 @@ def test_a_coordinator_killed_mid_commit_reruns_only_uncommitted_calls(request, 
     finally:
         fake.kill = None
         cluster.close()
-    ran = Counter(lines(log))
-    assert set(ran) == {str(i) for i in range(n)} and kept, f"rounds committed before the kill: {kept}"
-    assert all(ran[x] == 1 for x in kept), f"committed rows never rerun: {ran}"
-    redone = sum(ran.values()) - n
-    assert redone <= started - len(kept), f"only calls begun but not committed rerun, once: {ran}"
+    ran, redone = Counter(lines(log)), len(lines(log)) - n
+    seen = f"{redone} redone; at the kill {begun} begun, {len(finished)} done; {len(kept)} kept; round {rnd}"
+    assert set(ran) == {str(i) for i in range(n)} and kept and rnd > 0, seen
+    assert all(ran[x] == 1 for x in kept), f"committed rows never rerun: {seen}"
+    # Lost: the round whose commit was killed, and the parts done while it committed (an interval each).
+    assert len(finished - kept) <= 2 * rnd, f"work done but not committed is two rounds at most: {seen}"
+    assert redone <= begun - len(kept), f"only calls begun before the kill and not committed rerun: {seen}"

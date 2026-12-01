@@ -1,7 +1,7 @@
 //! A node's disk under the store: `Local`, the `ObjectStore` layer that keeps each upload of a
 //! `disk_cache=` table whole in its `DiskCache` and serves later reads of that file from disk, and
-//! reads small files whole by one GET (`read_whole`) or from memory when this process wrote them
-//! (`hold`).
+//! reads small files whole by one GET (`read_whole`), and serves an upload still in flight from
+//! memory (`hold`).
 
 pub use crate::diskcache::DiskCache;
 use crate::diskcache::Partial;
@@ -25,15 +25,20 @@ pub(crate) struct Local {
     cache: Arc<OnceLock<DiskCache>>,
     /// The tables whose uploads stay on disk.
     kept: Arc<RwLock<HashSet<u64>>>,
-    /// The newest `WHOLES` small files read whole by one GET (`read_whole`): each serves every
+    /// The newest `WHOLES` files read whole (`read_whole`), within `HELD` bytes: each serves every
     /// range of its file, so Lance's dependent tail, metadata and page reads cost one round trip.
-    wholes: Arc<Mutex<std::collections::VecDeque<(Path, Whole)>>>,
+    wholes: Arc<Mutex<std::collections::VecDeque<(Path, Whole, u64)>>>,
     /// The files whose deferred PUT is in flight (`stage::defer`): reads are served from here.
     landing: Arc<Mutex<std::collections::HashMap<Path, Bytes>>>,
 }
 
 type Whole = futures::future::Shared<futures::future::BoxFuture<'static, std::result::Result<Bytes, String>>>;
 const WHOLES: usize = 64;
+const HELD: u64 = 256 << 20;
+/// A fragment read takes a data file within `SCAN` bytes whole, in `PIECE` ranges fetched in
+/// parallel: its GETs scale with the file's bytes / 8 MiB, not with Lance's page reads.
+const SCAN: u64 = 32 << 20;
+const PIECE: u64 = 8 << 20;
 
 impl Local {
     pub(crate) fn new(remote: Arc<dyn ObjectStore>) -> Local {
@@ -41,37 +46,42 @@ impl Local {
         Local { remote, cache, kept, wholes, landing }
     }
 
-    /// Reads the file at `at` whole by one GET, starting now (beside the manifest read a reader
-    /// makes first), unless the disk cache or memory holds it.
+    /// Reads the small file at `at` whole by one GET, starting now (beside the manifest read a
+    /// reader makes first), unless the disk cache or memory holds it.
     pub(crate) fn read_whole(&self, at: &Path) {
+        self.read_sized(at, 1 << 20, 1);
+    }
+
+    /// `read_whole` of a file of `size` bytes, in `pieces` ranges fetched in parallel.
+    fn read_sized(&self, at: &Path, size: u64, pieces: u64) {
         if self.held(at).is_some() || self.wholes.lock().unwrap().iter().any(|w| &w.0 == at) {
             return;
         }
         let (remote, path) = (self.remote.clone(), at.clone());
         let read = async move {
-            let got = remote.get_opts(&path, GetOptions::default()).await;
-            got.map_err(|e| e.to_string())?.bytes().await.map_err(|e| e.to_string())
+            let piece = |i: u64| {
+                let range = (pieces > 1).then(|| i * PIECE..((i + 1) * PIECE).min(size));
+                let (remote, path, o) = (remote.clone(), path.clone(), GetOptions::new().with_range(range));
+                async move { remote.get_opts(&path, o).await?.bytes().await }
+            };
+            let got =
+                futures::future::try_join_all((0..pieces).map(piece)).await.map_err(|e| e.to_string())?;
+            Ok(if pieces == 1 { got[0].clone() } else { Bytes::from(got.concat()) })
         };
         let read = futures::FutureExt::shared(futures::FutureExt::boxed(read));
         tokio::spawn(read.clone());
-        self.remember(at, read);
-    }
-
-    fn remember(&self, at: &Path, whole: Whole) {
         let mut wholes = self.wholes.lock().unwrap();
-        wholes.retain(|w| &w.0 != at);
-        if wholes.len() == WHOLES {
-            wholes.pop_front();
+        while wholes.len() == WHOLES || wholes.iter().map(|w| w.2).sum::<u64>() + size > HELD {
+            if wholes.pop_front().is_none() {
+                break;
+            }
         }
-        wholes.push_back((at.clone(), whole));
+        wholes.push_back((at.clone(), read, size));
     }
 
-    /// Serves reads of `at`, this process's upload, from `bytes`: from `landing` until `landed`,
-    /// then among the newest `WHOLES` files.
+    /// Serves reads of `at`, this process's upload, from `bytes` until `landed`.
     pub(crate) fn hold(&self, at: &Path, bytes: Bytes) {
-        self.landing.lock().unwrap().insert(at.clone(), bytes.clone());
-        let ready = futures::future::ready(Ok(bytes));
-        self.remember(at, futures::FutureExt::shared(futures::FutureExt::boxed(ready)));
+        self.landing.lock().unwrap().insert(at.clone(), bytes);
     }
 
     pub(crate) fn landed(&self, at: &Path) {
@@ -152,16 +162,32 @@ fn served(
     Ok(Some(GetResult { payload, meta, range, attributes, extensions }))
 }
 
-/// Reads fragment `f`'s data file and cell runs of at most 1 MiB in `files` whole, each by one GET,
-/// the first time any of their bytes is read (Lance's reads of a file depend on each other).
+/// Reads fragment `f`'s files in `files` whole as its read starts (Lance's reads of a file depend on
+/// each other): its cell runs of at most 1 MiB by one GET each, its data file within `SCAN` in
+/// 8 MiB pieces.
 pub(crate) fn read_small(
     store: &crate::objstore::Store,
     f: fg_model::ids::FileId,
     files: &[fg_model::record::File],
 ) {
-    for file in files.iter().filter(|x| x.fragment == f && x.size > 0 && x.size <= 1 << 20) {
-        let name = format!("{}{}", if file.id == f { "f" } else { "c" }, file.id.0);
-        store.local.read_whole(&crate::tables::file_path(store, file.table_id, &name));
+    for file in files.iter().filter(|x| x.fragment == f && x.size > 0) {
+        let data = file.id == f;
+        let name = format!("{}{}", if data { "f" } else { "c" }, file.id.0);
+        let at = crate::tables::file_path(store, file.table_id, &name);
+        match file.size {
+            n if n <= 1 << 20 => store.local.read_whole(&at),
+            n if data && n <= SCAN => store.local.read_sized(&at, n, n.div_ceil(PIECE)),
+            _ => {}
+        }
+    }
+}
+
+/// Starts reading whole the data files of up to 8 live fragments of `files` within 1 MiB, which a
+/// read follows; held after (`Local::read_whole`).
+pub fn prefetch(store: &crate::objstore::Store, files: &[fg_model::record::File]) {
+    let small = |f: &&fg_model::record::File| f.id == f.fragment && f.size > 0 && f.size <= 1 << 20;
+    for f in files.iter().filter(|f| f.retired.is_none()).filter(small).take(8) {
+        store.local.read_whole(&crate::tables::file_path(store, f.table_id, &format!("f{}", f.id.0)));
     }
 }
 

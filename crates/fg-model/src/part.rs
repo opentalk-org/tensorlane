@@ -116,6 +116,14 @@ pub enum Round {
     Now,
 }
 
+/// The time to the next instant `offset` past a wall-clock multiple of `interval`. Every lease
+/// publishes on that grid and the coordinator's interval rounds run half an interval past it, so
+/// the parts each lease publishes at one tick, a follower's too, commit in one round.
+pub fn till_tick(interval: std::time::Duration, offset: std::time::Duration) -> std::time::Duration {
+    let (i, now) = (interval.as_nanos().max(1), std::time::UNIX_EPOCH.elapsed().unwrap_or_default());
+    std::time::Duration::from_nanos((i - (now.as_nanos() + i - offset.as_nanos() % i) % i) as u64)
+}
+
 /// Before `Part{seq}`, body `ids::ids_schema`: its sorted unique `_id` hashes; `probed`: `_id` runs' version.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Ids {

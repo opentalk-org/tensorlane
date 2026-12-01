@@ -1,17 +1,9 @@
-//! Edits of editable tables: append, update and delete (a define is `literal`). They are the
-//! coordinator's own writes, one version each, made under the table's commit lock (the caller
-//! holds it).
-//!
-//! - New rows get `_pos = [block, i]` from a fresh block of the table, so they sort after older
-//!   rows. An update keeps the row's `_pos`.
-//! - An update, an upsert (an appended `_id` that exists) and literal sync delete the old row and
-//!   re-insert it into a new fragment through `fg_store::tables::reinsert`. The re-insert carries
-//!   each cell whose recipe's argument columns did not change; other cells are dropped, so a stale
-//!   in-flight cell lands on the deleted address and is never visible.
-//! - Literal sync (`literal`) keeps the supplied order: it deletes and re-inserts the suffix from
-//!   the first row that differs. An edit naming a missing `_id` makes no version.
-//! - Rows are found through the `_id` key map, one page per run, and only they are read; a delete
-//!   reads none, needing only their addresses.
+//! Edits of editable tables: append, update and delete (a define is `literal`), one version each
+//! under the table's commit lock (the caller holds it). New rows get `_pos = [block, i]` from a fresh
+//! block; an update keeps `_pos`. Updates, upserts and literal sync delete the old row and re-insert
+//! it, carrying each cell whose recipe's arguments did not change (a stale in-flight cell lands on the
+//! deleted address). An edit naming a missing `_id` makes no version. Rows are found through the
+//! `_id` key map and only they are read; a delete reads none.
 
 use crate::blocks::{Blocks, IdGrant};
 use crate::pipeline::commit_round;
@@ -38,8 +30,7 @@ pub struct Ctx<'a> {
     pub blocks: &'a Blocks,
 }
 
-/// The visible rows of `ids` in `t` with `_rowaddr`, in `_pos` order, found through the `_id` key
-/// map (no rows and no columns when none is stored).
+/// The visible rows of `ids` in `t` with `_rowaddr` in `_pos` order, via the `_id` key map.
 pub(crate) async fn read(cx: &Ctx<'_>, t: TableId, ids: &[&str]) -> Result<RecordBatch> {
     let all = if ids.is_empty() { None } else { tables::by_id(cx.store, cx.catalog, t, ids).await? };
     let Some(all) = all.filter(|a| a.num_rows() > 0) else {
@@ -64,8 +55,7 @@ fn stored(rows: &RecordBatch) -> Result<RecordBatch> {
     Ok(rows.project(&keep)?)
 }
 
-/// The files that delete the rows `old` (with `_rowaddr`) and insert `new` (with `_pos`) of block
-/// `block` in one version, carrying the cells of rows of `old` whose `_id` is in both; uncommitted.
+/// Uncommitted files deleting `old` and inserting `new` of block `block` in one version, with carried cells.
 async fn written(
     cx: &Ctx<'_>,
     t: TableId,
@@ -93,9 +83,8 @@ pub(crate) fn hold(at: &mut Held, b: usize, rows: &RecordBatch) -> Result<()> {
     Ok(())
 }
 
-/// The re-insert of `rows` (with `_pos`; row `i` is row `from + i` of write block `block`) as a
-/// fragment of `t`, carrying the cells of the held old rows of their `_id`s whose recipes read
-/// no changed column.
+/// The re-insert of `rows` (row `i` is row `from + i` of block `block`) as a fragment of `t`, carrying
+/// the held old rows' cells whose recipes read no changed column.
 pub(crate) async fn reinsert(
     cx: &Ctx<'_>,
     t: TableId,
@@ -146,8 +135,7 @@ pub async fn drop_column(cx: &Ctx<'_>, table: &str, column: &str) -> Result<()> 
     }
 }
 
-/// Commits a schema change of `t` as an Edit version: `change` makes it from the head's Lance
-/// version. Whether `t` has a head.
+/// Commits a schema change of `t` (`change` over the head's Lance version); whether `t` has a head.
 pub(crate) async fn schema_edit(
     catalog: &Catalog,
     t: TableId,
@@ -165,8 +153,7 @@ pub(crate) fn edit_advance(t: TableId, head: u64, lance: Option<u64>) -> Advance
     Advance { table: t, from, to, lance, kind, rows: 0, job: None, files: vec![], coverage: vec![] }
 }
 
-/// The stored rows of `t` in `_pos` order, a batch at a time, with `_pos` and their addresses; `None` before
-/// its first version.
+/// The stored rows of `t` in `_pos` order a batch at a time, with addresses; `None` before a version.
 pub(crate) async fn ordered(
     cx: &Ctx<'_>,
     t: TableId,
@@ -178,6 +165,8 @@ pub(crate) async fn ordered(
     };
     let v =
         cx.catalog.lance_version(t, head).await?.ok_or_else(|| Error::Corrupt(format!("{t:?}@{head}")))?;
+    // Read whole and held: an unchanged literal compares against them again at no request.
+    fg_store::objstore::prefetch(cx.store, &cx.catalog.files(t, head).await?);
     let data = |n: &&str| *n == "_id" || *n == "_pos" || user(n);
     let mut columns: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).filter(data).collect();
     columns.push("_rowaddr");
@@ -249,9 +238,8 @@ impl crate::Shared {
         }
     }
 
-    /// The edits that make `recipe` (op key under constants) the current recipe of `column`, with
-    /// the row of its op. Definitions order strictly, even within one clock tick: each is after
-    /// `floor`, which it raises.
+    /// The edits making `recipe` the current recipe of `column`, with its op's row, ordered strictly
+    /// after `floor`, which it raises.
     pub(crate) async fn define(
         &self,
         t: TableId,
@@ -269,12 +257,10 @@ impl crate::Shared {
         Ok(op.map(CatalogEdit::Op).into_iter().chain([CatalogEdit::Recipe(row)]).map(|e| (t, e)).collect())
     }
 
-    /// `Append` with no rows (O-D5, O-D7): a writer gen for the client, with its first ids and
-    /// block, the table's followers, and one PUT target per file name it may write. The client
-    /// writes `f<id>`, pushes to the followers, and publishes on `publish/<gen>/<table>`; closing
-    /// that stream ends the gen. Its tag is a fresh job id with no record, so a duplicate `_id`
-    /// within one append fails it, and an `_id` already stored is an upsert.
-    /// If no publish stream opens within the lease TTL, the gen ends with nothing.
+    /// `Append` with no rows (O-D5, O-D7): a writer gen for the client, with first ids and block, the
+    /// followers and a PUT target per file name. The client writes, pushes and publishes on
+    /// `publish/<gen>/<table>`; closing it, or no stream within the lease TTL, ends the gen. Its tag is a
+    /// fresh job id, so a duplicate `_id` within one append fails it and a stored one upserts.
     pub(crate) async fn write_grant(self: &Arc<Self>, table: &str) -> Result<WriteGrant> {
         let t = editable(&self.catalog, table).await?;
         let (tag, generation) = (self.blocks.job().await?, self.blocks.generation().await?);

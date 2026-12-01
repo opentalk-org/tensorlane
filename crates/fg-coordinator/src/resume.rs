@@ -1,11 +1,7 @@
-//! Where a lease's stored chains resume (core-model §5, F3/F4), and which chains its new code
-//! replaces.
-//!
-//! - F4 is per position for a chain's first input: its earliest change since the chain's last
-//!   read (voided rows, the first row of each added fragment) misses the links that read it, and
-//!   the chain resumes before the first of them. A change of another input restarts it at link 0.
-//! - `keep=`: a kept key's chain continues under the key that keeps it, and a stream's output
-//!   names the key whose chains wrote it (`streamed_by`), as 1→N coverage does for expansions.
+//! Where a lease's stored chains resume (core-model §5, F3/F4) and which its new code replaces. F4
+//! is per position for a chain's first input: it resumes before the first link that read its earliest
+//! change; another input's change restarts it at link 0. Under `keep=` a kept key's chain continues
+//! under the keeper, and a stream's output names its writer key (`streamed_by`).
 
 use crate::Shared;
 use arrow_array::cast::AsArray;
@@ -24,11 +20,9 @@ use fg_model::wire::Work;
 use fg_model::{Error, Result};
 use fg_store::catalog::Catalog;
 
-/// The stored chains on the tables `lease` writes whose op has the name of one it runs under
-/// another key, not kept, with the rows of their links (`LeaseState::stale`): a code change
-/// replaces a stream's or source's output, so its old rows go when the new code writes (in rank
-/// 0 of a group). In a loop's lease (it writes several tables) a member's change makes every
-/// member's chain stale: each read the others' old rows.
+/// The stored chains `lease`'s tables hold for its ops' names under other, unkept keys, with their links'
+/// rows (`LeaseState::stale`): new code replaces their output (in rank 0). In a loop's lease one
+/// member's change stales every member's chain.
 pub(crate) async fn stale(
     s: &Shared,
     lease: &Lease,
@@ -76,9 +70,8 @@ pub(crate) async fn stale(
     Ok(out)
 }
 
-/// Where `lease` starts the stored chains of `op_keys` on the tables it writes but its stale ones
-/// (`stale`, set first): from the first link to compute, with the stored links `k >= from - 1` and
-/// where each link's state sits (one pack lookup per table).
+/// Where `lease` starts the non-stale stored chains of `op_keys` it writes: the first link to compute,
+/// the stored links `k >= from - 1` and their states' locations (one pack lookup per table).
 pub(crate) async fn starts(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result<Vec<ChainStart>> {
     let tables = crate::facts::writes(lease);
     let ids = tables.iter().map(|t| t.0.to_string()).collect::<Vec<_>>().join(", ");
@@ -137,9 +130,8 @@ fn streams(ir: &LeaseIr, lease: &Lease, op_key: Key) -> Vec<String> {
     node.map_or(vec![], |n| n.streams().into_iter().map(String::from).collect())
 }
 
-/// The earliest change of each input `tables` (producer i) since catalog version `read` (F4), its
-/// voided rows' and its added fragments' first positions; `None`: restart at link 0 (another
-/// input changed, or a version is gone).
+/// The earliest change of each input `tables` since catalog version `read` (F4); `None`: restart at
+/// link 0 (another input changed, or a version is gone).
 async fn changes(
     s: &Shared,
     (lease, ir): (&Lease, &LeaseIr),
@@ -176,10 +168,8 @@ async fn changes(
     Ok(Some(out))
 }
 
-/// Whether every stored chain of `op_key` on `t` returned after its last link read each of
-/// `inputs` at its head under the same `limit=` (streaming.md: same key, previous success, no
-/// input change is a hit). A link reads at its lease's planned head, and live what its own job
-/// commits after (`options::expanded`). Catalog reads: two, one per job, one per input moved.
+/// Whether every stored chain of `op_key` on `t` returned after reading each of `inputs` at its head
+/// under the same `limit=` (streaming.md), reading live what its own job commits after.
 pub(crate) async fn returned(
     catalog: &Catalog,
     (t, op_key, limit): (TableId, Key, Option<u64>),
@@ -236,8 +226,7 @@ pub(crate) async fn limit(catalog: &Catalog, job: fg_model::ids::JobId) -> Resul
     Ok(serde_json::from_str::<fg_model::rpc::RunOptions>(&options).ok().and_then(|o| o.limit))
 }
 
-/// The key whose stored chains wrote each stream's or source's output: another key with chains on
-/// the table it writes (what `keep=` keeps; a renamed function writes the same output).
+/// The key whose stored chains wrote each stream's or source's output (what `keep=` keeps).
 pub(crate) async fn streamed_by(catalog: &Catalog, graph: &GraphSpec) -> Result<Vec<(Name, Key)>> {
     let mut out = vec![];
     for (name, node) in &graph.nodes {

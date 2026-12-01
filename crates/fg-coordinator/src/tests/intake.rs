@@ -91,6 +91,22 @@ fn a_gen_with_a_part_in_a_round_is_not_drained_until_the_round_settles() {
 }
 
 #[test]
+fn a_chained_round_that_settles_late_never_lowers_the_committed_seq() {
+    // Two chained rounds take parts 1 and 2 of one stream; the later one's commit settles first.
+    let mut i = intake();
+    for seq in [1, 2] {
+        assert_eq!(i.accept(part(1, 7, seq, &[15 + seq])), Ok(Answer::Queued));
+    }
+    let (first, second) = (i.take((GenId(1), TableId(7)), 1), i.take((GenId(1), TableId(7)), 1));
+    i.end(GenId(1), [(TableId(7), 2)].into());
+    i.committed(GenId(1), TableId(7), second[0].part.seq, &[FileId(17)]);
+    let ack = i.committed(GenId(1), TableId(7), first[0].part.seq, &[FileId(16)]);
+    assert_eq!(ack.seq, 2, "acks stay cumulative");
+    (0..2).for_each(|_| i.settle((GenId(1), TableId(7))));
+    assert_eq!(i.drained(), [(GenId(1), JobId(1), vec![TableId(7)])], "committed to its last seq");
+}
+
+#[test]
 fn a_job_ends_in_the_round_that_takes_its_final_parts() {
     // The node sends `Ended` only after its parts are acked: the round must see the end in the parts,
     // and must take a lease's final parts together (an empty sibling's may arrive last).

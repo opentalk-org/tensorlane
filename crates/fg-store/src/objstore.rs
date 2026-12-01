@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 use url::Url;
 
-pub use crate::local::DiskCache;
+pub use crate::local::{DiskCache, prefetch};
 pub use crate::stage::{deferring, landed};
 
 pub const SINGLE_PUT: usize = 32 << 20;
@@ -105,6 +105,10 @@ pub struct Store {
 /// within this many bytes; Lance's defaults (6 GiB and 1 GiB) let a long run's process grow.
 const LANCE_METADATA: usize = 64 << 20;
 
+fn lkdbg(k: &str, d: usize) -> usize {
+    std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) // LKDBG temporary
+}
+
 impl Store {
     /// The store at `url` (`file://`, `s3://`, `gs://`, ...), configured from the environment
     /// (`AWS_*`, `GOOGLE_*`, `AZURE_*`, as `object_store` names them) and then `options`, such as
@@ -141,14 +145,14 @@ impl Store {
             router,
             url,
             lance: Arc::new(lance),
-            session: Arc::new(Session::new(0, LANCE_METADATA, Arc::default())),
+            session: Arc::new(Session::new(0, lkdbg("FG_LKDBG_LANCE", LANCE_METADATA), Arc::default())),
             window: Arc::new(Semaphore::new(WINDOW_FLOOR as usize)),
             cache: None,
             local,
             footers: Arc::default(),
             blooms: Arc::default(),
             heads: Arc::default(),
-            runs: Arc::new(Memo { budget: MEMO, held: Mutex::default() }),
+            runs: Arc::new(Memo { budget: lkdbg("FG_LKDBG_MEMO", MEMO), held: Mutex::default() }),
             pinned: Arc::default(),
             claimed: Arc::default(),
             lost: Arc::default(),
@@ -266,13 +270,6 @@ impl Store {
     /// they fill.
     pub fn sink(&self, path: Path) -> Sink {
         Sink { store: self.clone(), path, buf: vec![], upload: None, parts: vec![], len: 0 }
-    }
-
-    /// Starts reading whole the small files of up to 8 live fragments of `files`, which a read
-    /// follows (`local::read_small`).
-    pub fn prefetch(&self, files: &[fg_model::record::File]) {
-        let fragments = files.iter().filter(|f| f.id == f.fragment && f.retired.is_none());
-        fragments.take(8).for_each(|f| crate::local::read_small(self, f.id, files));
     }
 
     /// The bytes `r` of `path`; a cached range costs no request. Callers fetch in parallel.

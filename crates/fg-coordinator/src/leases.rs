@@ -1,13 +1,8 @@
-//! Leases on nodes: the node registry, placement, the `lease/<gen>` streams the coordinator
-//! opens on node links, the `publish/<gen>/<table>` streams acks go back on, and liveness.
-//!
-//! - A node joins when `serve_node` takes its link, and says `Hello` on `node` (K7). Leases with
-//!   no node to take them wait, oldest first, and go out as nodes join.
-//! - Placement takes the node that fits the lease's workers and holds the fewest leases. A node
-//!   fits when its version is the cluster's, its labels match the workers' host patterns, and
-//!   its free cpu, gpu and memory hold one worker of each definition.
-//! - A lease stream carries `Lease`, `Fence`, `Steal` and `Followers` out and `Ended`, `Stolen`
-//!   back. A lost node fences its gens with their frontier, and they are relet (`fence`).
+//! Leases on nodes: the registry, placement, `lease/<gen>` streams on node links, `publish/<gen>/<table>`
+//! acks, and liveness. A node joins via `serve_node` and says `Hello` on `node` (K7); unplaced leases
+//! wait oldest first. Placement takes the fitting node (version, host labels, free cpu, gpu, memory for
+//! one worker each) with the fewest leases. A lease stream carries `Lease`, `Fence`, `Steal`,
+//! `Followers` out and `Ended`, `Stolen` back. A lost node's gens are fenced and relet (`fence`).
 //!
 //! State is per node, lease and publish stream.
 
@@ -38,8 +33,7 @@ pub(crate) struct NodeRef {
     pub(crate) listed: bool,
     /// The workers `fg.workers` shows: set only once their rows land.
     pub(crate) workers: Vec<fg_model::wire::WorkerState>,
-    /// The workers of its last Beat, and since when a tick saw them unwritten: the next round, or
-    /// else a tick once they waited long enough, writes their rows (`metrics::list_workers`).
+    /// The workers of its last Beat, and since when they wait to be written (`metrics::list_workers`).
     pub(crate) beat: (Vec<fg_model::wire::WorkerState>, Option<Instant>),
     /// Its `node` stream, once it said hello: control commands (`Scale`) go there.
     pub(crate) control: Option<Arc<Stream>>,
@@ -151,15 +145,13 @@ impl Fleet {
         }
     }
 
-    /// Whether a lease of `job` held, waiting or in `relet` writes `table`. A relet's live input that
-    /// none writes is read whole from the store: its writers ended, and their parts all committed.
+    /// Whether a lease of `job` held, waiting or in `relet` writes `table` (else a relet reads it stored).
     pub(crate) fn written(&self, job: JobId, table: TableId, relet: &[&Lease]) -> bool {
         let held = self.leases.values().map(|h| &h.lease).chain(self.waiting.iter().flatten());
         held.chain(relet.iter().copied()).any(|l| l.job == job && crate::facts::writes(l).contains(&table))
     }
 
-    /// Where a message to held gen `g` goes: its stream, or none while its `Lease` is on its way,
-    /// and then `msg` waits to follow it.
+    /// Where a message to held gen `g` goes: its stream, or none while its `Lease` is on its way.
     pub(crate) fn route(&mut self, g: GenId, msg: Msg) -> Option<(Arc<Stream>, Msg)> {
         let Some(stream) = self.leases.get(&g)?.stream.clone() else {
             self.unsent.entry(g).or_default().push(msg);
@@ -203,8 +195,7 @@ impl Fleet {
         self.nodes.values().filter_map(|n| n.hello.as_ref()).map(crate::placement::whole).collect()
     }
 
-    /// Marks silent the nodes that said Hello and have not beaten for `ttl`, and takes their
-    /// leases: the gens to fence, and the silenced nodes' Hellos.
+    /// Silences Hello-ed nodes without a beat for `ttl`, returning their leases' gens to fence.
     pub(crate) fn silence(&mut self, now: Instant, ttl: std::time::Duration) -> Vec<GenId> {
         let quiet =
             |n: &&mut NodeRef| !n.silent && n.hello.is_some() && now.saturating_duration_since(n.seen) > ttl;
@@ -231,8 +222,7 @@ impl Fleet {
 }
 
 impl Shared {
-    /// Sends a placed lease on a new `lease/<gen>` stream of its node's link.
-    /// Every lease names the placed tables (`store=`), so its node reads and writes them there.
+    /// Sends a placed lease, naming the placed tables (`store=`), on a new `lease/<gen>` stream.
     pub(crate) async fn send_lease(self: Arc<Self>, link: Arc<Link>, mut lease: Lease) {
         let (g, table) = (lease.generation, lease.table);
         let Ok(tables) = self.catalog.tables().await else { return }; // unsent: the lease expires and is relet
@@ -290,8 +280,7 @@ impl Shared {
         send_all(sends).await;
     }
 
-    /// Tells each held lease that reads a table one of `granted` writes about that writer, so
-    /// its live edge waits for the writer's end (`Ended` on release).
+    /// Tells each held lease reading a table `granted` writes about the writer, so its edge awaits `Ended`.
     pub(crate) async fn announce(&self, granted: &[(GenId, Vec<TableId>)]) {
         let sends: Vec<_> = {
             let mut fleet = self.fleet.lock().unwrap();
@@ -310,8 +299,7 @@ impl Shared {
         }
     }
 
-    /// Acks stream `(g, t)` up to `seq` and the gen's `siblings` streams, with a new id block when
-    /// `ids` is not empty.
+    /// Acks stream `(g, t)` up to `seq` and the gen's `siblings`, with a new id block when `ids` is set.
     pub(crate) async fn ack(
         &self,
         g: GenId,

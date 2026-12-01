@@ -1,6 +1,5 @@
-"""The lazy references an op call returns (definitions.md): `Column`, `Value` and `Table`, each
-over the `_Node` of the call that makes it, and the `fg.graph` calls (`Group`) that wired them.
-Assigning, renaming or deleting a column changes only this handle; `ir.py` turns them into IR.
+"""Lazy op-call references (definitions.md): `Column`, `Value`, `Table` over their call's `_Node`, and the
+`fg.graph` calls (`Group`) that wired them. Column edits change only this handle; `ir.py` makes IR.
 """
 
 import dataclasses
@@ -41,8 +40,8 @@ class _Node:
 
 
 def _reads(table: "Table", node: "_Node", column: str, ops: dict) -> tuple[bool, bool]:
-    """Whether `node` reads `table`'s `column` (through unnamed prerequisites too); and whether only
-    columns the handle defines (`ops` by node id; checked when named) and no clashing op name."""
+    """Whether `node` reads `table`'s `column` (via unnamed prerequisites), and whether only handle-defined
+    columns (`ops` by node id) and no clashing op name."""
     stack, mine, local = [(v, False) for v in (node.cost, *node.args.values())], {node.op.name: node.op}, True
     while stack:
         v, named = stack.pop()

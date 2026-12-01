@@ -9,8 +9,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, FixedSizeBinaryArray, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::DataType;
 use fg_model::formats::Row;
-use fg_model::ids::ids_schema;
-use fg_model::ids::{FileId, Key, Pos, RowAddr, TableId};
+use fg_model::ids::{FileId, Key, Pos, RowAddr, TableId, ids_schema};
 use fg_model::lease::{Lease, RunRef};
 use fg_model::wire::{CellFile, ChainRecord, LinkRecord, Msg, ParentRecord, Round, ValueRecord};
 use fg_model::{Error, Result};
@@ -58,7 +57,8 @@ impl Sink {
         out: mpsc::Sender<Msg>,
         interval: Duration,
     ) -> Sink {
-        let tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        let first = tokio::time::Instant::now() + fg_model::part::till_tick(interval, Duration::ZERO);
+        let tick = tokio::time::interval_at(first, interval); // one grid for every lease (`till_tick`)
         let (internal, routed, out) = (Default::default(), VecDeque::new(), (publisher.table(), out));
         let (fragments, starting, puts) = (None, None, Default::default());
         let (edges, logs, held) = (vec![], crate::tmpdir::lease_logs(), Duration::ZERO);
@@ -376,10 +376,12 @@ impl Probe {
             return Ok(());
         }
         let addrs: Vec<RowAddr> = hits.iter().map(|h| RowAddr::new(h.1.file, h.1.row)).collect();
-        let old =
-            fg_store::tables::take(&self.store, self.table.0, self.table.1, &addrs, &["_parent"]).await?;
-        for (i, (key, _)) in hits.into_iter().enumerate() {
-            let new = rows.iter().find(|r| r.0 == key).expect("a hit is of the part's keys");
+        let columns = ["_id", "_parent"];
+        let old = fg_store::tables::take(&self.store, self.table.0, self.table.1, &addrs, &columns).await?;
+        // A row deleted at V (an update's old child) is not taken: only the rows taken are hits.
+        let taken = old.column_by_name("_id").map(|c| fg_store::tables::id_keys(c)).transpose()?;
+        for (i, key) in taken.into_iter().flatten().enumerate() {
+            let Some(new) = rows.iter().find(|r| r.0 == key) else { continue };
             let ((id, by), was) = (named(new, batches), text(&old, "_parent", i));
             if let Some(was) = was.filter(|p| by != format!("by parent {p}")) {
                 return Err(Error::Invalid(format!("_id {id} written twice, by parent {was} and {by}")));

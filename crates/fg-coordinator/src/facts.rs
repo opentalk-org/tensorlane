@@ -86,12 +86,7 @@ pub async fn plan(
             facts.columns.insert((name.clone(), r.column_name), recorded);
         }
     }
-    // Schemas (maybe manifest reads) in one round, beside the small fragments a run reads next.
-    for (_, &(t, head)) in heads.iter().filter(|_| opts.is_some()) {
-        if let Some(v) = head.filter(|_| !cache.holds(t, head)) {
-            store.prefetch(&catalog.files(t, v).await?);
-        }
-    }
+    // The schemas in one parallel round: each may read its table's manifest.
     let schemas = heads.iter().map(|(name, &(t, head))| cache.schema(&ctx, t, name, head));
     for ((name, _), schema) in heads.iter().zip(futures::future::try_join_all(schemas).await?) {
         let types = schema.fields().iter().map(|f| (f.name().clone(), f.data_type().to_string()));
@@ -129,10 +124,6 @@ pub async fn plan(
 pub struct HeadCache(Mutex<HashMap<TableId, (u64, SchemaRef)>>);
 
 impl HeadCache {
-    fn holds(&self, t: TableId, head: Option<u64>) -> bool {
-        self.0.lock().unwrap().get(&t).is_some_and(|(v, _)| Some(*v) == head)
-    }
-
     /// The schema of `name` at `head`: cached, or read once through the SQL provider.
     pub async fn schema(
         &self,

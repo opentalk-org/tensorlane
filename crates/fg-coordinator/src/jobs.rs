@@ -169,11 +169,11 @@ impl Shared {
     ) -> Result<JobId, ControlError> {
         let filled = crate::options::stored_recipes(&self.catalog, submit).await?;
         let submit = filled.as_ref().unwrap_or(submit);
-        let (plan, targets, ops) = self.targets(submit).await?;
+        let (plan, targets, ops) = Box::pin(self.targets(submit)).await?;
         let job = if let Some(job) = job { job } else { self.blocks.job().await? };
         if let Some(other) = self.claim(job, &targets)? {
             self.jobs.begin(job);
-            tokio::spawn(crate::options::after(self.clone(), other, job, submit.clone()));
+            tokio::spawn(crate::options::after(Arc::downgrade(self), other, job, submit.clone()));
             return Ok(job);
         }
         if self.stale(job, &plan, &targets).await {
@@ -188,7 +188,7 @@ impl Shared {
         let mut record = facts::describe(job, submit, &plan, &names);
         let edges = crate::edges::Edges::of(&plan, &targets);
         let edited = self.editable(&plan, &targets).await?;
-        let mut grants = self.start(&mut record, &plan, targets, submit).await;
+        let mut grants = Box::pin(self.start(&mut record, &plan, targets, submit)).await;
         if grants.as_ref().is_ok_and(|g| !g.0.is_empty()) {
             grants = self.preflight(&plan.graph, &submit.workers).await.and(grants);
         }

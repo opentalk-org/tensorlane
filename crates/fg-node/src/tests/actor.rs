@@ -1,5 +1,7 @@
 use super::*;
-use crate::range::tests::{Sunk, Worker, fake, one, ret};
+use crate::range::tests::{Sunk, Worker, ckpt, fake, one, ret};
+use arrow_array::cast::AsArray;
+use arrow_array::types::UInt32Type;
 use arrow_array::{ArrayRef, Int64Array};
 use fg_model::ids::{Key, TableId};
 use fg_model::wire::{Call, CallStats};
@@ -55,12 +57,40 @@ async fn crash_fails_in_flight_calls_and_restarts_from_the_last_link() {
         assert!(cancelled.await.unwrap().unwrap_err().to_string().contains("cancelled"));
     }
 }
+fn stats() -> Result<Option<Msg>> {
+    Ok(Some(Msg::Stats(CallStats { worker_s: 0.0, gpu_seconds: 0.0, blob_s: 0.0 })))
+}
+/// An actor whose calls raise `.1` times; its worker runs each up to `.2` attempts, each raised
+/// one ending with `Stats` alone, the last with `Error`.
+struct Flaky(Worker, u32, u32);
+impl Host for Flaky {
+    fn call(&self, c: Call) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
+        self.0.call(c)
+    }
+    fn actor(&self, _: Init) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
+        let (fails, retries) = (self.1, self.2);
+        let raised = || {
+            let (type_name, message, traceback) = ("ValueError".into(), "flaky".into(), String::new());
+            Ok(Some(Msg::Error { type_name, message, traceback }))
+        };
+        Box::pin(std::future::ready(fake(vec![], move |_| match fails < retries {
+            true => (0..fails).map(|_| stats()).chain([ret(0, 1), ckpt(0, 7), stats()]).collect(),
+            false => (1..retries).map(|_| stats()).chain([raised()]).collect(),
+        })))
+    }
+    fn blob<'a>(&'a self, h: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
+        self.0.blob(h)
+    }
+    fn rescan(&self, t: TableId) -> futures::stream::BoxStream<'static, Result<Msg>> {
+        self.0.rescan(t)
+    }
+}
 #[tokio::test]
 async fn actor_route_calls_retry_per_the_ops_retries() {
     for (fails, retries, ok) in [(2, 3, true), (2, 2, false)] {
         let mut op = OpSpec::new("A", Key([4; 16]), "test", "A");
         op.exec.retries = retries;
-        let (host, sink) = (Arc::new(Worker(Mutex::default(), None, fails, false)), &mut Sunk::default());
+        let (host, sink) = (Arc::new(Flaky(Worker::default(), fails, retries)), &mut Sunk::default());
         let mut a =
             crate::actor::Actor::new(op, one("k", Int64Array::from(vec![1])), false, host, Start::default());
         let ((asks, queue), (tx, reply)) = (mpsc::channel(1), tokio::sync::oneshot::channel());
@@ -73,21 +103,43 @@ async fn actor_route_calls_retry_per_the_ops_retries() {
         assert_eq!(sink.links().len(), ok as usize, "a checkpoint reply is in before the reply resolves");
         assert_eq!(sink.2, [1].repeat(ok as usize), "committed with the call's log row before replying");
         assert!(sink.0.iter().all(|b| b.column_by_name("_id").is_some()), "log rows have an _id");
+        let calls = sink.1.iter().filter_map(|o| if let Out::Calls(b) = o { Some(b.clone()) } else { None });
+        let attempt = |b: RecordBatch| b["attempt"].as_primitive::<UInt32Type>().values().to_vec();
+        let attempts: Vec<u32> = calls.flat_map(attempt).collect();
+        assert_eq!(attempts, [(fails + 1).min(retries)], "its fg.calls row counts the worker's attempts");
     }
 }
-/// An actor that answers its first call only.
-struct Stuck(Worker);
+#[tokio::test]
+async fn calls_go_to_the_worker_before_the_oldest_is_answered() {
+    let op = OpSpec::new("A", Key([4; 16]), "test", "A");
+    let (host, sink) = (Arc::new(Stuck::default()), &mut Sunk::default());
+    let sent = host.1.clone();
+    let mut a =
+        crate::actor::Actor::new(op, one("k", Int64Array::from(vec![1])), false, host, Start::default());
+    let (asks, queue) = mpsc::channel(3);
+    for seq in 0..3 {
+        let call = ActorCall { seq, method: "m".into(), body: one("x", Int64Array::from(vec![1])) };
+        asks.send((call, tokio::sync::oneshot::channel().0)).await.unwrap();
+    }
+    let served = tokio::time::timeout(Duration::from_millis(500), a.serve(queue, sink)).await;
+    assert!(served.is_err(), "call 1 is never answered");
+    assert_eq!(*sent.lock().unwrap(), [0, 1, 2], "every call in the queue went to the worker at once");
+    drop(asks);
+}
+/// An actor that answers its first call only; the seqs of the calls it got.
+#[derive(Default)]
+struct Stuck(Worker, Arc<Mutex<Vec<u64>>>);
 impl Host for Stuck {
     fn call(&self, c: Call) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
         self.0.call(c)
     }
     fn actor(&self, _: Init) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
-        let stats = || Ok(Some(Msg::Stats(CallStats { worker_s: 0.0, gpu_seconds: 0.0, blob_s: 0.0 })));
-        let first = |m| matches!(m, Msg::ActorCall(ActorCall { seq: 0, .. }));
-        Box::pin(std::future::ready(fake(
-            vec![],
-            move |m| if first(m) { vec![ret(0, 1), stats()] } else { vec![] },
-        )))
+        let sent = self.1.clone();
+        Box::pin(std::future::ready(fake(vec![], move |m| {
+            let Msg::ActorCall(c) = m else { return vec![] };
+            sent.lock().unwrap().push(c.seq);
+            if c.seq == 0 { vec![ret(0, 1), stats()] } else { vec![] }
+        })))
     }
     fn blob<'a>(&'a self, h: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
         self.0.blob(h)
@@ -100,7 +152,7 @@ impl Host for Stuck {
 async fn an_actor_publishes_its_log_rows_at_the_commit_interval_while_idle_or_in_a_call() {
     for in_call in [false, true] {
         let op = OpSpec::new("A", Key([4; 16]), "test", "A");
-        let (host, sink) = (Arc::new(Stuck(Worker::default())), &mut Sunk::default());
+        let (host, sink) = (Arc::new(Stuck::default()), &mut Sunk::default());
         let due = sink.4.clone();
         let init = one("k", Int64Array::from(vec![1]));
         let mut a = crate::actor::Actor::new(op, init, false, host, Start::default());
@@ -131,7 +183,6 @@ impl Host for Answers {
         self.0.call(c)
     }
     fn actor(&self, _: Init) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
-        let stats = || Ok(Some(Msg::Stats(CallStats { worker_s: 0.0, gpu_seconds: 0.0, blob_s: 0.0 })));
         Box::pin(std::future::ready(fake(vec![], move |m| match m {
             Msg::ActorCall(_) => vec![ret(0, 1), stats()],
             _ => vec![],

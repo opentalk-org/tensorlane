@@ -1,20 +1,13 @@
-//! Commit rounds. A round runs at most once per commit interval, and at once when a job's lease
-//! ends, a part asks for `now` (every gen's first part does, O-D4), or a generation's pending
-//! bytes fill an outbox window.
+//! Commit rounds, at most once per commit interval, and at once when a lease ends, a part asks for
+//! `now` (every gen's first, O-D4) or a gen's pending bytes fill an outbox window.
+//! 1. Take each stream's longest seq prefix whose deps are committed or taken (`commit::closure`, a
+//!    greatest fixed point, so cycles commit together); its tables and files are in flight.
+//! 2. Validate before any PUT (`validate`): failed jobs' parts drop, deferred ones go back.
+//! 3. One `fg_store` commit (parallel manifests, one catalog transaction), `fg.errors` fragments
+//!    included; store faults retry below, so a commit error fails the round's jobs.
+//! 4. Cumulative acks with id refills, then one notice.
 //!
-//! 1. Take: each stream's longest seq prefix whose deps are committed or provided by taken parts
-//!    (`commit::closure`, a greatest fixed point, so cycles commit together). The taken
-//!    tables and files are in flight until the round ends.
-//! 2. Validate before any PUT (`validate`). Parts of failed jobs are dropped; deferred parts go
-//!    back to the front of their streams.
-//! 3. One `fg_store` commit: manifests in parallel, then one catalog transaction moves every head.
-//!    The parts' `fg.errors` fragments are one more change of it, visible with the data or not at
-//!    all; a round whose PUTs do not all land is never visible. Store faults are retried below the
-//!    round, so a commit error is permanent: it fails the round's jobs.
-//! 4. Cumulative acks, with id refills, then one notice.
-//!
-//! A second round runs alongside one in flight only over other tables and with no dep on a file
-//! in flight: streams of in-flight tables are skipped and in-flight files count as uncommitted.
+//! A second round runs alongside only over other tables, with in-flight files as uncommitted.
 
 use crate::Shared;
 use crate::intake::{Intake, Pending, StreamId};
@@ -115,8 +108,7 @@ pub(crate) fn fragment(s: &Shared, table: TableId, f: &DataFile) -> Result<FileR
     Ok(FileRef { id, kind, path, tail, extra, rows, size, schema })
 }
 
-/// Takes the closure from the intake and marks it in flight, with its tickets on the chains of
-/// the tables it takes in flight.
+/// Takes the closure from the intake, marking it and its chains' tickets in flight.
 fn take(s: &Shared) -> (Vec<(StreamId, Vec<Pending>)>, crate::pipeline::Tickets) {
     let mut intake = s.intake.lock().unwrap();
     let mut flight = s.flight.lock().unwrap();
@@ -267,8 +259,7 @@ pub(crate) async fn run(s: &Arc<Shared>) {
     s.relet_ready(n).await;
 }
 
-/// Refuses parts `seqs` of stream `id` as `kind`: a transient one the writer sends again, its
-/// narrower columns cast up to `cast` (`Refused::cast`).
+/// Refuses parts `seqs` of stream `id` as `kind`; a transient one is resent with columns cast to `cast`.
 pub(crate) async fn refuse(
     s: &Shared,
     id: StreamId,

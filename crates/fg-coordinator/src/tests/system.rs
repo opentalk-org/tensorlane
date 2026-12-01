@@ -103,3 +103,25 @@ async fn a_compaction_yields_to_a_user_lease_granted_over_its_fragments() {
         .unwrap();
     assert_eq!(c.0.yields(&gens).await, [again.job], "an edit since its head");
 }
+
+#[tokio::test]
+async fn a_job_computing_cells_a_running_job_computes_waits_for_it() {
+    let (c, _store) = coordinator().await;
+    let t = c.0.catalog.table_id("t").await.unwrap().unwrap();
+    let y = |k: u8| {
+        let (key, args) = (fg_model::ids::Key([k; 16]), fg_model::record::Args(vec!["x".into()]));
+        let recipes = vec![("y".to_string(), key, key, args)];
+        [Target { table: "t".into(), t, names: vec![], recipes, also: vec![] }]
+    };
+    let (a, b) = (JobId(1), JobId(2));
+    assert_eq!(c.0.claim(a, &y(1)).unwrap(), None, "the first job claims y");
+    assert_eq!(c.0.claim(b, &y(1)).unwrap(), Some(a), "the same code waits for it");
+    assert_eq!(c.0.claims.lock().unwrap()[&(t, "y".to_string())].0, a, "and claims nothing");
+    let other = c.0.claim(b, &y(2));
+    assert!(matches!(other, Err(crate::jobs::ControlError::RecipeConflict { .. })), "other code is refused");
+    // A job that follows its input never ends: the same code runs beside it.
+    let mut follow = Lease::new(a, GenId(7), t, Work::Graph(vec![]), 0..0);
+    follow.options.follow = true;
+    c.0.fleet.lock().unwrap().waiting.push_back(vec![follow]);
+    assert_eq!(c.0.claim(b, &y(1)).unwrap(), None);
+}

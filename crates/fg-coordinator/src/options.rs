@@ -15,7 +15,7 @@ use fg_store::catalog::Catalog;
 use fg_store::objstore::Store;
 use futures::future::BoxFuture;
 use lance::deps::datafusion::arrow::compute::cast;
-use std::sync::Arc;
+use std::sync::Weak;
 
 /// A lease's options for `names` on `t`: `follow`, `limit`, slices, refreshed keys, `index=`, `disk_cache=`.
 pub(crate) async fn lease_options(
@@ -361,16 +361,16 @@ impl crate::Shared {
     }
 }
 
-/// Plans `job` again once `other` (`Shared::claim`) ends or follows; a failure to plan fails `job`.
-/// Boxed: `submit` spawns it, so its type cannot depend on `submit`'s.
-pub(crate) fn after(s: Arc<crate::Shared>, other: JobId, job: JobId, run: Submit) -> BoxFuture<'static, ()> {
+/// Plans `job` again once `other` (`Shared::claim`) ends or follows; boxed: `submit` spawns it.
+pub(crate) fn after(w: Weak<crate::Shared>, other: JobId, job: JobId, run: Submit) -> BoxFuture<'static, ()> {
     Box::pin(async move {
-        let held = || s.claims.lock().unwrap().values().any(|c| c.0 == other);
-        while held() && !s.following().contains(&other) {
+        let held = |s: &crate::Shared| s.claims.lock().unwrap().values().any(|c| c.0 == other);
+        while let Some(s) = w.upgrade().filter(|s| held(s) && !s.following().contains(&other)) {
             if let Ok(None) = tokio::time::timeout(s.config.commit_interval, s.jobs.wait(other)).await {
                 tokio::time::sleep(s.config.commit_interval).await; // `other` plans: nothing to wait on yet
             }
         }
+        let Some(s) = w.upgrade() else { return }; // the coordinator closed
         if let Err(e) = s.submit(Some(job), &run).await {
             s.settle_job(job, fg_model::record::JobState::Failed, Some(e.to_string()), Ok(()));
         }

@@ -123,6 +123,13 @@ def each_le(x: int, ys: Iterator[int]) -> Iterator[dict]:
     yield from ({"y": y} for y in ys if y <= x)
 
 
+def twice_le(x: int, us: Iterator[dict]) -> int:
+    first = sum(u["y"] <= x for u in us)
+    for u in us:
+        u["y"] = 99  # a row's edits of what it read reach no other pass or row
+    return first + sum(u["y"] <= x for u in us)
+
+
 def loss_of(m: dict) -> float:
     return m["loss"] * 2
 
@@ -337,6 +344,13 @@ def test_row_plus_stream_reads_the_stream_per_row(p):
     u.append([{"id": "9", "y": 0}])  # each row read all of u: its coverage holds u's version (K19)
     ok(p.run(t.n))
     assert p.get(t.n) == [3, 4, 5], "a change of the stream recomputes the rows that read it"
+
+
+def test_each_row_and_pass_of_a_call_reads_the_stream_afresh(p):
+    t, u = table(p, 8), p.table("u", [{"id": str(i), "y": i} for i in range(5)])
+    t["n"] = fg.op(twice_le)(t.x, u)  # calls of several rows replay their first pass
+    ok(p.run(t.n))
+    assert p.get(t.n) == [2 * min(x + 1, 5) for x in range(1, 9)]
 
 
 def test_one_to_n_plus_stream_calls_each_parent_again_when_the_stream_changes(p):

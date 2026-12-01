@@ -349,12 +349,13 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `runs_that_complete_a_fragment_together_cover_it` — a fragment made in its lease, its cells flushed over rounds (3 + 2 rows, then 2 overlapping: 5 distinct of 6, no coverage), is covered in the round of the run that completes it (`keep::together`, distinct offsets read from each run's file; test_expand `unchanged_rerun_reads_no_rows`).
 - `a_small_file_of_known_size_is_read_whole_in_one_get` — a 35 KB cell run (over Lance's 4 KiB tail read, under 64 KiB) is read by one GET of the whole file, not a tail GET and then one per page.
 
-`crates/fg-store/src/tests/keymap.rs` — **164 lines**
+`crates/fg-store/src/tests/keymap.rs` — **182 lines**
 - `lsm_merge_streams_with_fan_in_8` — merges are size-tiered and memory stays O(runs × page).
 - `a_hit_scan_probing_batch_after_batch_reads_each_page_once` — key-map pages stay in memory: a second probe of a multi-page run makes no request.
 - `the_writer_of_a_fragment_checks_a_new_id_against_it_with_no_read` — the store that wrote a fragment probes its `_id` run (Bloom of several blocks) for an absent id with no request, as an append's id check.
 - `commit_registers_tail_runs` — runs in file tails become probeable when the round's transaction lands.
 - `past_the_cap_the_least_recently_used_bloom_filters_go` — the in-memory Bloom filters drop the least recently used one at a time; a run put again replaces its own.
+- `a_cold_probe_of_one_key_reads_its_page_not_the_whole_bloom_filter` — a cold probe of 1 key in a 200k-key run reads ≤ the 64 KiB footer suffix + 1 page: a Bloom filter not held is read only when no bigger than the pages the probe reads.
 
 `crates/fg-store/src/tests/catalog.rs` — **118 lines**
 - `sqlite_records_round_trip_and_heads_are_atomic` — every `record!` table inserts and selects; a failed transaction leaves every head unchanged.
@@ -384,12 +385,13 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `table_options_persist_until_overridden` — `doc=` and `disk_cache=` stay on the table row when a later `p.table(name)` passes neither, and change when it passes one.
 - `a_name_only_table_given_a_writer_becomes_an_op_table` — `p.table("samples")` then a writer of `samples` makes it an Op table (a loop's feedback table).
 
-`crates/fg-coordinator/src/tests/intake.rs` — **150 lines**
+`crates/fg-coordinator/src/tests/intake.rs` — **166 lines**
 - `committed_resend_is_answered_before_the_gen_check` — a resend of a committed seq gets the committed answer even from a fenced gen (D-n1).
 - `late_parts_of_a_fenced_gen_are_refused` — after a fence, the gen's parts beyond the frontier are refused.
 - `acks_are_cumulative_with_id_refills` — acks carry `committed_seq` and new id blocks.
 - `a_rewound_stream_takes_its_parts_again` — after a `Transient` commit (a GC-retired pack) the stream drops its queued parts from the first refused seq and accepts them again in order.
 - `a_gen_with_a_part_in_a_round_is_not_drained_until_the_round_settles` (R1-1) — a stop or relet ends a gen while a round holds its part; it closes only once that round settles.
+- `a_chained_round_that_settles_late_never_lowers_the_committed_seq` — two chained rounds of one stream settle out of order: the committed seq stays at the later one's, so the gen drains (it hung a job whose rows were all computed).
 - `a_rank_groups_final_parts_wait_for_every_rank` — the final part of one rank of a spread group waits for the other ranks'; then one round takes them all.
 
 `crates/fg-coordinator/src/tests/pipeline.rs` — **277 lines**
@@ -518,7 +520,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_slow_follower_holds_the_output_within_its_edge_credit` (O-D5) — a follower that reads nothing holds the writer within its edge's credit; once it reads, every row reaches it live.
 - `a_follower_set_after_rows_went_out_gets_no_edge` (O-D5) — a follower that joins after rows were pushed missed them: no edge opens to it (it is relet from the store).
 
-`crates/fg-node/src/tests/procs.rs` — **314 lines**
+`crates/fg-node/src/tests/procs.rs` — **342 lines**
 - `idle_workers_never_hold_the_node_past_its_cap` — with a cap of 2 and workers of four launches that never reuse each other, at most 2 stay alive: a new worker first stops the oldest idle one; three held at once all run (no call is refused), and once given back the extra one exits.
 - `workers_idle_in_stage_slots_count_against_the_cap` — calls one at a time on a stage of two slots use one worker; stages of four launches, each holding its slot's worker between calls, keep at most the cap of 2 alive: a new worker stops the oldest one idle in its slot, never one with a call open, and that slot's next call starts another; workers started in the background that never got a call are stopped the same way.
 - `idle_workers_exit_with_no_lease_and_one_process_keeps_one_cap` — a worker idle past `idle` exits though no lease ends; the nodes of one process (embedded projects) share one cap: past it, the oldest idle workers of any node exit, on the tick and before a node starts a new worker.
@@ -528,6 +530,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_pooled_worker_serves_another_bundle_named_on_each_call` — launches differing only in their bundle share an idle worker, and each call it gets names the new job's bundle (`Call.bundle`).
 - `live_scaling_grows_slots_and_drains_the_newest` (MVP 5) — after `scale(w, 4)` a stage's next calls start the missing workers; after `scale(w, 1)` the newest drain and stop once they hold no call.
 - `starting_slots_start_their_workers_in_the_background` — `Slots::starting` returns before its workers start, so the lease reads its input meanwhile; `release` waits for the starts and gives the workers back.
+- `a_worker_reaped_elsewhere_never_signals_its_old_group` — once something other than its tag reaped a worker, signalling it never reaches its old process group (its pid may name a new worker: one died of SIGTERM before dialing in the recycling soak); a process left in that group is not signalled.
 - `a_second_call_at_once_starts_a_worker_of_its_own` — while the first slot's worker is still starting (its call holds the slot), a second call takes a cold slot and starts its own worker within the deadline instead of waiting for the first start (a cold lease's workers started one at a time).
 
 `crates/fg-py/src/tests/errors.rs` — **21 lines**
@@ -764,7 +767,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `a_slow_consumer_bounds_its_producer` — a fast stream op A feeds a slow one B (a sleep per 256 rows) with 4 KiB rows, 2k then 20k rows (past the 64 MiB edge credit): A's lead over B stays within the credit, peak RSS of client, nodes and workers stays ≤ 1.2× as the input grows 10×, and B's output equals a plain run (rows the edge could not carry come from committed fragments). Embed and cluster.
 - `a_slow_consumer_on_another_node_bounds_its_producer` — the same with A's worker on node-a and B's on node-b, so the edge crosses TCP (cluster only).
 
-`tests/test_streams.py` — **371 lines** (every stateful call is a chain of links, core-model §2)
+`tests/test_streams.py` — **385 lines** (every stateful call is a chain of links, core-model §2)
 - `n_to_1_gives_a_value_and_n_to_m_a_table` — a stream consumer returns a `Value` (`p.get`) or yields a table.
 - `each_iter_is_a_new_pass_in_table_order` — two passes each start at row 0 in `_pos` order. Conformance "Stream pass".
 - `rerun_hits_every_link` — a rerun on unchanged input calls no user code, and `fg.calls` shows every link a hit.
@@ -783,6 +786,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `value_arguments_resolve_live_or_committed` — a `Value` feeds per-row ops, sources and batched ops (one value per batch); consumers in the same job wait for it.
 - `limit_caps_root_reads` — `limit=` caps editable and stream roots, takes the same rows in a stage, a stream and SQL, and enters the stream call's key.
 - `row_plus_stream_reads_the_stream_per_row` — each row's call reads the whole stream; an unchanged rerun runs no op (no lease), and a change of the stream recomputes the rows.
+- `each_row_and_pass_of_a_call_reads_the_stream_afresh` — rows of one call read the stream three times each (later passes replay the first): a row's edits of the records it read reach no later pass or row.
 - `one_to_n_plus_stream_calls_each_parent_again_when_the_stream_changes` — an unchanged rerun runs no op; a change of the stream calls every parent again and leaves none of its old children.
 - `yields_of_a_class_the_worker_cannot_import_rebuild` — downstream readers get records rebuilt from the stored struct.
 - `version_as_of_a_call_is_what_it_read` — `FOR VERSION AS OF 'call-…'` reads the input versions the call read.
@@ -981,7 +985,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `a_small_value_rides_its_record_with_no_blob` — a reduce's value of at most 4 KiB of IPC is held in its record (`ValueAt::Inline`); no blob is put.
 - `an_edit_of_a_row_a_closed_link_read_reopens_the_chain_at_that_link` — an edit of a row a closed link read reopens the chain at that link from the checkpoint before it, once its writers' mark passed the row, reads the edited row and the store's later rows again, and voids the replaced links' rows.
 
-`crates/fg-node/src/tests/range.rs` — **397 lines**
+`crates/fg-node/src/tests/range.rs` — **385 lines**
 - `several_yields_before_each_checkpoint_close_one_link_per_checkpoint`, `an_edit_of_a_row_the_open_link_read_restarts_the_call_with_the_edited_row` (the edit's rows in their own column order).
 - `range_driver_closes_links_and_restarts_after_one` — links close only at checkpoints, end of pass or end of input, never at batch boundaries; a restart in the job keeps its block, voids `[block, >k]` and continues at k+1. A run started after the stored returning link calls and voids nothing.
 - `recomputed_links_that_read_other_rows_run_in_one_call` — after a delete, each recomputed link ends at the state the next stored link starts from but reads other rows: the call runs on and compares at its next checkpoint (a hit keeps the stored link), one call for all of them.
@@ -1101,10 +1105,12 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 `crates/fg-logic/src/tests/follow.rs` — **50 lines**
 - `follow_and_loop_refusals` — table: live-live joins, window functions and `LIMIT` over endless op outputs; completion waits inside loops or downstream of endless producers; a call reading its own live output as a stream; a per-row op reading its own table live; init values that add a completion dependency. A GROUP BY over live input is accepted.
 
-`crates/fg-node/src/tests/actor.rs` — **161 lines**
+`crates/fg-node/src/tests/actor.rs` — **212 lines**
 - `actor_limits_and_idle_rules` — 64 calls and 64 MiB of retained arguments; idle stop is allowed only right after a checkpoint or with no calls since it.
 - `crash_fails_in_flight_calls_and_restarts_from_the_last_link` — on process death every pending future fails at once; the restart passes `resume=<last link's checkpoint>` or nothing, under a new generation; `seq` continues; no later call carries an error.
 - `the_log_rows_of_a_round_are_one_fragment` — three calls answered with no checkpoint write their log rows as one batch, at the round's end.
+- `actor_route_calls_retry_per_the_ops_retries` — the worker runs a raising call up to `retries` attempts, each raised one ending with `Stats` alone; the node answers the last attempt's reply or error and its `fg.calls` row counts the attempts.
+- `calls_go_to_the_worker_before_the_oldest_is_answered` — every queued call is sent to the worker while the first is still unanswered (pipelined, `actor.call` at one RTT each).
 
 `crates/fg-node/src/tests/ranks.rs` — **132 lines**
 - `a_dead_rank_fails_its_lease_so_the_group_is_relet_even_when_idle` — a rank's process dying while no call is in flight ends its lease `Transient`, without a restart in the lease.
@@ -1356,7 +1362,7 @@ Per [benchmarks.md](benchmarks.md) and [requests.md](requests.md). Each check me
 
 What a user feels, measured on the release build, each against a floor taken in the same run. Latency floors are a plain script doing the same work (process start, import, call, Lance write) plus the round trips [requests.md](requests.md) lists × the link RTT; checks pass at ≥ 75% of the floor (wall time ≤ floor / 0.75). "Flat" means the 1M-row figure is ≤ 1.2× the 10k-row figure (plus 1 RTT), so cost follows the change, not the table.
 
-`benches/speed/test_latency.py` — **367 lines** (MVP 2)
+`benches/speed/test_latency.py` — **368 lines** (MVP 2)
 - `import_and_open_a_big_store` — `import fieldgraph` + `fg.project()` + `fg.tables` over a store of 10k tables and 100k versions: within the floor of `import pyarrow, lance` + one catalog read, and flat against a store of 10 tables.
 - `first_row_cold` — `p.run` until the first output row is visible to `p.sql`, with no worker running and an op importing a 1 s module: ≤ floor / 0.75, the floor being a fresh `python -c` that imports and calls it once.
 - `first_row_warm` — the same with warm workers: ≤ floor / 0.75 over a warm plain call, at 0 ms and 150 ms.
@@ -1392,19 +1398,19 @@ What a user feels, measured on the release build, each against a floor taken in 
 
 ## Robustness: messy failures — 6 tests
 
-`tests/test_messy_failures.py` — **366 lines** (MVP 5)
+`tests/test_messy_failures.py` — **372 lines** (MVP 5)
 - `a_hung_worker_is_timed_out_and_its_rows_retried` — an op that hangs forever on one row with `timeout=`: the call is killed at the timeout, the other rows of its batch succeed, the hung row is failed with a timeout error, and the job ends.
 - `a_worker_killed_mid_batch_retries_only_its_batch` — SIGKILL and a segfault (`ctypes.string_at(0)`) in the middle of a batch: the batch is retried on a fresh worker, every row ends exactly once, and only the dead worker's rows rerun.
 - `a_full_disk_fails_loudly_and_recovers` — the temp dir and then the store on a small full tmpfs: the job fails naming the path and ENOSPC, nothing is half-committed (no `y` cell, or no `y` column when its definition could not commit either), and after space is freed a rerun succeeds with the same values.
 - `s3_throttling_slows_but_never_fails` — the S3 fake answers 30% of requests with `503 SlowDown` and adds 500 ms to others: the job succeeds with the same values, and retries back off (no request storm: requests ≤ 2× the unthrottled count).
 - `two_clients_running_the_same_job_do_the_work_once` — two processes call `p.run(t.y)` on one store at the same time: both see `succeeded` and the same values, and every row's op ran exactly once.
-- `a_coordinator_killed_mid_commit_reruns_only_uncommitted_calls` — cluster: the server killed during a round commit, then restarted with its nodes: the restart fails the job and the client resubmits it (core-model.md §3 step 7), values equal a clean run, rows committed before the kill never rerun, and the calls redone are at most the calls the killed job began that no committed round holds.
+- `a_coordinator_killed_mid_commit_reruns_only_uncommitted_calls` — cluster: the server killed during a round commit, then restarted with its nodes: the restart fails the job and the client resubmits it (core-model.md §3 step 7), values equal a clean run, rows committed before the kill never rerun, calls done but not committed at the kill are at most two of its largest rounds (the round whose commit was killed and the parts done meanwhile), and the calls redone are at most those it began before the kill that no committed round holds (nodes start nothing once their coordinator is gone).
 
 ## Request matrix (every shape, embed and cluster) — 38 tests
 
 Each test runs the shape once on a small input and asserts the count of client→coordinator requests, coordinator→store requests and network round trips equals the minimum stated for that shape in [requests.md](requests.md) (a plain-script baseline where requests.md gives one). One parametrized function per mode; each shape is one planned test.
 
-`tests/test_requests_matrix.py` — **399 lines**
+`tests/test_requests_matrix.py` — **397 lines**
 - `requests_row_embed` — 1→1 op, embed mode: request and round-trip counts equal the requests.md minimum.
 - `requests_row_cluster` — 1→1 op, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
 - `requests_expand_embed` — 1→N op, embed mode: request and round-trip counts equal the requests.md minimum.
@@ -1442,7 +1448,7 @@ Each test runs the shape once on a small input and asserts the count of client�
 - `requests_blobs_embed` — Path blobs and range reads, embed mode: request and round-trip counts equal the requests.md minimum.
 - `requests_blobs_cluster` — Path blobs and range reads, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
 
-`tests/test_requests_scale.py` — **148 lines** (each shape and mode a parametrized case, one fresh store per size)
+`tests/test_requests_scale.py` — **170 lines** (each shape and mode a parametrized case, one fresh store per size)
 - `requests_scale_with_rounds_not_rows` — every shape, embed and cluster, at n and 10n rows (n = the matrix's small input × 100): store requests grow only by what requests.md allows per extra round (fragments, manifests, records), never per row or per call; client→coordinator requests stay equal; and the sequential round trips on the critical path (the longest chain of dependent requests, as `sequential` computes it) stay equal. A reply or call that waits on a store write, or rounds that commit one after another while calls wait, fails here.
 - `round_trips_at_150ms_scale_with_rounds_not_rows` — the same two sizes with the store link at 150 ms: wall time at 10n minus wall time at n ≤ (the extra rounds' requests.md round trips) × 150 ms + the 0 ms difference × 1.2.
 

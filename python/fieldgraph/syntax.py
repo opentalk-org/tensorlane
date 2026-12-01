@@ -1,7 +1,6 @@
-"""Code as normalized syntax, the walker's input: a function, lambda or class as its tree with no
-docstrings and numbered locals (two lambdas on one line apart), the dotted names and imports it
-reads, and each module-level name's assignment source. Source is read as the file is now, so a
-reloaded or edited module is read again.
+"""Code as normalized syntax, the walker's input: a function, lambda or class as its tree without
+docstrings, numbered locals, its dotted names and imports, and module-level assignment sources. Source
+is read as the file is now, so an edited module is read again.
 """
 
 import ast

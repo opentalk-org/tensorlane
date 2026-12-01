@@ -133,12 +133,6 @@ impl Expand {
         Expand { parents, permits, tasks, open, ended, output, reuse, fill, since, wake, pending, limit, vet }
     }
 
-    /// Parents per call: one for an op with stream parameters (each call passes over its streams).
-    fn per_call(&self) -> usize {
-        let streams = self.parents.spec.params.iter().any(|p| matches!(p.1, Param::Stream { .. }));
-        if streams { 1 } else { self.limit.rows() }
-    }
-
     /// Takes an output of open parent `i`; `None` closes it.
     async fn take(&mut self, (i, out): (usize, Option<Out>), sink: &mut Sink) -> Result<()> {
         let (Some(out), Some(o)) = (out, self.open.get_mut(i)) else {
@@ -351,7 +345,7 @@ impl Driver for Expand {
                 let (tx, rx) = mpsc::channel(AHEAD);
                 self.pending
                     .push((Parent::new(row, head, crate::parents::Tx::new(tx, self.wake.clone())), rx));
-                if self.pending.len() >= self.per_call() {
+                if self.pending.len() >= self.limit.rows() {
                     self.launch(sink).await?;
                 }
             }

@@ -44,9 +44,10 @@ import fieldgraph as fg
 
 pytestmark = pytest.mark.speed
 HERE, REPO = Path(__file__).parent, Path(__file__).parents[2]
-# The doc's store is 10k tables and 100k versions: ~10 min through the public API. The default is
-# 1k tables × 10 versions each, still 100× the 10-table store. FG_SPEED_BIG_STORE="10000,100000".
-TABLES, VERSIONS = map(int, os.environ.get("FG_SPEED_BIG_STORE", "1000,10000").split(","))
+# The doc's store is 10k tables and 100k versions: over 15 min through the public API on a loaded box
+# (10k edits took over 100 s). The default is 500 tables × 2 versions, 50× the 10-table store.
+# FG_SPEED_BIG_STORE="10000,100000" runs the full size.
+TABLES, VERSIONS = map(int, os.environ.get("FG_SPEED_BIG_STORE", "500,1000").split(","))
 
 
 @pytest.fixture
@@ -89,7 +90,7 @@ def stores(tmp_path_factory) -> dict:
     """Stores of 10 and of TABLES tables (VERSIONS versions), built once through the public API."""
     root, out = tmp_path_factory.mktemp("stores"), {}
     env = {**os.environ, "HOME": str(root), "XDG_CACHE_HOME": str(root / "cache"), "FG_NO_REGISTRY": "1"}
-    for n, v in ((10, 100), (TABLES, VERSIONS)):
+    for n, v in ((10, 10 * VERSIONS // TABLES), (TABLES, VERSIONS)):
         cmd = [sys.executable, "-c", BUILD, str(out.setdefault(n, root / f"s{n}")), str(n), str(v)]
         subprocess.run(cmd, check=True, timeout=100, env=env)
     return out | {"home": root}

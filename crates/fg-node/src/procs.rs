@@ -84,13 +84,13 @@ pub(crate) struct Tag {
 
 impl Tag {
     /// Sends `sig` to the worker (through its pidfd) and its process group, unless it was reaped;
-    /// whether it was sent.
+    /// whether it was sent. The group only while the pidfd still reaches the worker: once something
+    /// else reaped it, its pid may name a new worker, which must never get the signal.
     pub(crate) fn signal(&self, sig: i32) -> bool {
         let reaped = self.reaped.lock().unwrap();
-        if !*reaped {
-            let fd = self.exit.as_raw_fd();
-            unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd, sig, std::ptr::null::<()>(), 0) };
-            unsafe { libc::kill(-(self.pid as i32), sig) }; // unreaped, the group id is still its own
+        let (fd, null) = (self.exit.as_raw_fd(), std::ptr::null::<()>());
+        if !*reaped && unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd, sig, null, 0) } == 0 {
+            unsafe { libc::kill(-(self.pid as i32), sig) };
         }
         !*reaped
     }

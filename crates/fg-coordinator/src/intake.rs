@@ -153,8 +153,7 @@ impl Intake {
         Ok(Answer::Queued)
     }
 
-    /// Refuses the generation's parts beyond what it has received. Returns the frontier, the
-    /// received seq of each stream, the first time only: a gen is fenced once.
+    /// Fences the gen once: refuses its parts beyond the frontier it returns (each stream's received seq).
     pub fn fence(&mut self, g_id: GenId) -> Option<Vec<(TableId, u64)>> {
         let g = self.gens.get_mut(&g_id).filter(|g| !g.fenced)?;
         g.fenced = true;
@@ -210,7 +209,9 @@ impl Intake {
     /// Records that stream `(gen, table)` is committed up to `seq`, with `files`.
     pub fn committed(&mut self, g_id: GenId, table: TableId, seq: u64, files: &[FileId]) -> Ack {
         let g = self.gens.get_mut(&g_id).expect("a committed stream's generation is open");
-        g.streams.entry(table).or_default().committed = seq;
+        let s = g.streams.entry(table).or_default();
+        let seq = s.committed.max(seq); // chained rounds of a stream may settle out of order
+        s.committed = seq;
         g.files.above.extend(files.iter().map(|f| f.0));
         g.used = files.iter().fold(g.used, |used, f| used.max(f.0));
         while let Some(low) = g.files.low.filter(|l| g.files.above.remove(l)) {
@@ -314,8 +315,7 @@ impl Intake {
         s.pending.splice(0..0, parts);
     }
 
-    /// The stream takes parts again from `from`: its queued parts at or after it are dropped (their
-    /// seqs are returned) and a part `from` is the next it accepts.
+    /// Drops the stream's queued parts from seq `from` on, returning their seqs: `from` is accepted next.
     pub(crate) fn rewind(&mut self, (g_id, table): StreamId, from: u64) -> Vec<u64> {
         let Some(s) = self.gens.get_mut(&g_id).and_then(|g| g.streams.get_mut(&table)) else { return vec![] };
         let dropped = s.pending.iter().map(|p| p.part.seq).filter(|q| *q >= from).collect();
@@ -376,33 +376,6 @@ impl Intake {
             n += 1;
         }
         Some(n)
-    }
-
-    /// HGDBG (temporary).
-    pub(crate) fn hgdbg(&self) -> String {
-        let mut out = String::new();
-        for (id, g) in &self.gens {
-            out += &format!(
-                "gen {id:?} job {:?} fenced {} last {:?} finals {:?} in_round {} group {:?}\n",
-                g.job, g.fenced, g.last, g.finals, g.in_round, g.group
-            );
-            for (t, s) in &g.streams {
-                let unmet = |p: &Pending| -> Vec<FileId> {
-                    p.part.deps.iter().filter(|d| !self.is_committed(**d)).copied().collect()
-                };
-                let first = s.pending.first().map(|p| (p.part.seq, unmet(p), p.part.pending.clone()));
-                out += &format!(
-                    "  t {t:?} committed {} received {} last {:?} pending {} first {:?} holds {}\n",
-                    s.committed,
-                    s.received,
-                    s.last,
-                    s.pending.len(),
-                    first,
-                    self.holds((*id, *t))
-                );
-            }
-        }
-        out
     }
 
     /// Bytes of the files `g_id`'s uncommitted parts write.

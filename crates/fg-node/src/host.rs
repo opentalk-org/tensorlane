@@ -287,10 +287,18 @@ async fn lease(
     tokio::spawn(async move { while computed.recv().await.is_some() {} });
     let ((control, orders), (replies, answers)) = (mpsc::channel(QUEUE), mpsc::channel(QUEUE));
     let run = with_lease_logs(node.run_replying(*lease, events, (orders, Some(replies)), &link, out));
+    // A panic fails the lease, so its job fails with the reason instead of never ending.
+    let run = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(run));
     let outcome = tokio::select! {
         done = run => match done {
-            Ok(last) => Some((last, Outcome::Done)),
-            Err(e) => Some((vec![], Outcome::Failed(e.failure()))),
+            Ok(Ok(last)) => Some((last, Outcome::Done)),
+            Ok(Err(e)) => Some((vec![], Outcome::Failed(e.failure()))),
+            Err(p) => {
+                let why = p.downcast_ref::<&str>().map(|s| s.to_string());
+                let why = why.or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+                let e = fg_model::Error::Failed(format!("the lease panicked: {why}"));
+                Some((vec![], Outcome::Failed(e.failure())))
+            }
         },
         () = listen(&stream, (generation, live), notices, (control, answers)) => None,
     };

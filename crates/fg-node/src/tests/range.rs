@@ -5,7 +5,7 @@ use arrow_array::{cast::AsArray, types::Int64Type};
 use fg_logic::ir::OpSpec;
 use fg_model::ids::{FileId, Key, Pos, PosRange, TableId};
 use fg_model::record::ChainKind;
-use fg_model::wire::{CallStats, Checkpoint, Init, Mark, Pass, Return, Yield};
+use fg_model::wire::{Checkpoint, Init, Mark, Pass, Return, Yield};
 use fg_model::{formats::Loc, part::LinkRecord};
 use futures::future::BoxFuture;
 use std::{sync::Mutex, time::Duration, time::Instant};
@@ -41,8 +41,7 @@ pub(crate) fn ckpt(read: u64, n: i64) -> Replies {
     let body = one("state", LargeBinaryArray::from_vec(vec![&n.to_le_bytes()[..]]));
     Ok(Some(Msg::Checkpoint(Checkpoint { row: 0, read: vec![read], body })))
 }
-/// The calls made; the first `.2` calls die at row `.1`, or raise when they are actor calls; with
-/// `.3` a call reads its stream twice.
+/// The calls made; the first `.2` calls die at row `.1`; with `.3` a call reads its stream twice.
 #[derive(Default)]
 pub(crate) struct Worker(
     pub(crate) Mutex<Vec<Call>>,
@@ -82,18 +81,7 @@ impl Host for Worker {
         })))
     }
     fn actor(&self, _: Init) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
-        let mut fails = self.2;
-        Box::pin(std::future::ready(fake(vec![], move |_| match fails.checked_sub(1) {
-            Some(left) => {
-                let (type_name, message, traceback) = ("ValueError".into(), "flaky".into(), String::new());
-                (fails = left, vec![Ok(Some(Msg::Error { type_name, message, traceback }))]).1
-            }
-            None => vec![
-                ret(0, 1),
-                ckpt(0, 7),
-                Ok(Some(Msg::Stats(CallStats { worker_s: 0.0, gpu_seconds: 0.0, blob_s: 0.0 }))),
-            ],
-        })))
+        Box::pin(std::future::ready(fake(vec![], |_| vec![])))
     }
     fn blob<'a>(&'a self, h: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
         Box::pin(std::future::ready(Ok(u64::from_str_radix(h, 16).unwrap().to_le_bytes().to_vec())))

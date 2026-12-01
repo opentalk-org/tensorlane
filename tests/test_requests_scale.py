@@ -6,9 +6,12 @@ bucket, store and disk cache.
 
 A size's rounds are the most `fg.versions` rows its action added to one table under a job. Rounds
 that commit only `fg.calls` records (a system table) are not listed there, so they allow nothing.
-Above n, a size may add only the PUTs requests.md gives each extra round of its shape (`ROUND`)."""
+Above n, a size may add only the PUTs requests.md gives each extra round of its shape (`ROUND`), and
+one fragment PUT per `CHUNK` rows an output table's versions record past n's (data volume)."""
 
+import uuid
 from collections.abc import Iterator
+from math import ceil
 
 import pytest
 from test_requests_matrix import HOLD, SHAPES, Matrix, detail, explorer, fmt, head, minimum, run
@@ -42,6 +45,7 @@ ROUND = {
 }
 ONCE = {"row": 1, "row_stream": 1, "batch": 1, "blobs": 1, "reduce": 1, "value": 1, "actor": 1, "follow": 2}
 ROUND_RTT = 2  # requests.md `part.durable.local`: data PUT 1 → round PUT 1
+CHUNK = 65536  # rows a yield fragment holds (fg-node `stamp::CHUNK_ROWS`): one more P per chunk written
 
 
 def learner(samples: Iterator[dict], stop: int) -> Iterator[dict]:
@@ -74,15 +78,32 @@ def blobs(m):
 BUILDS = SHAPES | {"loop": loop, "blobs": blobs}
 
 
-def versions(m) -> dict[str, int]:
-    q = "SELECT table_name, count(*) AS n FROM fg.versions WHERE job IS NOT NULL GROUP BY table_name"
-    return {r["table_name"]: r["n"] for r in m.p.sql(q).to_pylist()}
+def versions(m) -> dict[str, tuple[int, int]]:
+    """Per table, the job versions and the rows they wrote."""
+    q = """SELECT table_name, count(*) AS n, sum("rows") AS r FROM fg.versions WHERE job IS NOT NULL
+           GROUP BY table_name"""
+    return {r["table_name"]: (r["n"], r["r"] or 0) for r in m.p.sql(q).to_pylist()}
+
+
+def rounds(written: dict) -> int:
+    return max((n for n, _ in written.values()), default=0)
+
+
+def chunks(big: dict, small: dict) -> int:
+    """The fragments 10n writes past n's per output table (a yield fragment closes at `CHUNK` rows),
+    beyond the one each extra round of that table already brings."""
+    more = 0
+    for t, (n, r) in big.items():
+        was_n, was_r = small.get(t, (0, 0))
+        more += max(0, ceil(r / CHUNK) - ceil(was_r / CHUNK) - max(0, n - was_n))
+    return more
 
 
 def measure(shape: str, mode: str, rows: int, hold: float, s3, tmp_path, monkeypatch) -> tuple:
-    """`shape` at `rows` on a fresh store, store requests held `hold` s: its counts, round trips,
-    rounds, wall time and store log."""
-    tmp = tmp_path / f"n{rows}-h{round(hold * 1000)}"
+    """`shape` at `rows` on a fresh bucket, store requests held `hold` s: its counts, round trips,
+    job versions and rows per table, wall time and store log. Buckets are named uniquely: moto's
+    state is per process, so a reused name would hold an earlier cluster's store lock."""
+    tmp = tmp_path / f"s{uuid.uuid4().hex[:12]}-n{rows}-h{round(hold * 1000)}"
     tmp.mkdir()
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp / "cache"))  # the disk cache is per project name
     m = Matrix(mode, s3, tmp, monkeypatch, "1000" if shape == "follow" else "3600000", rows=rows, pad=0)
@@ -97,11 +118,12 @@ def measure(shape: str, mode: str, rows: int, hold: float, s3, tmp_path, monkeyp
         got, rtt, log, _, wall = m.measure(build, hold)
         after = versions(m)
     finally:
-        m.close()
+        m.close()  # kills the server and nodes and waits for each to exit (`Cluster.close`)
         m.p._conn.close()
-    rounds = max((n - before.get(t, 0) for t, n in after.items()), default=0)
-    print(f"shape.{shape} {mode} {rows} rows, {hold} s: {fmt(got)} RTT {rtt}, {rounds} rounds, {wall:.2f} s")
-    return got, rtt, rounds, wall, log
+    zero = (0, 0)
+    written = {t: (n - before.get(t, zero)[0], r - before.get(t, zero)[1]) for t, (n, r) in after.items()}
+    print(f"shape.{shape} {mode} {rows} rows, {hold} s: {fmt(got)} RTT {rtt}, {written}, {wall:.2f} s")
+    return got, rtt, written, wall, log
 
 
 def per_round(shape: str, mode: str) -> int:
@@ -115,15 +137,15 @@ def per_round(shape: str, mode: str) -> int:
 @pytest.mark.parametrize("shape", list(SHAPES))
 def test_requests_scale_with_rounds_not_rows(shape, mode, s3, tmp_path, monkeypatch):
     each = per_round(shape, mode)
-    (small, rtt, rounds, _, _), (big, big_rtt, big_rounds, _, log) = (
+    (small, rtt, was, _, _), (big, big_rtt, now, _, log) = (
         measure(shape, mode, rows, HOLD, s3, tmp_path, monkeypatch) for rows in (N, 10 * N)
     )
-    extra = max(0, big_rounds - rounds)
-    allowed = small | {"P": small["P"] + extra * each}
+    extra, more = max(0, rounds(now) - rounds(was)), chunks(now, was)
+    allowed = small | {"P": small["P"] + extra * each + more}
     over = {k: big[k] - allowed[k] for k in "GPHLD" if big[k] > allowed[k]}
     line = (
         f"shape.{shape} {mode}: n {fmt(small)} RTT {rtt}, 10n {fmt(big)} RTT {big_rtt}; "
-        f"{extra} extra rounds allow P{extra * each}"
+        f"{extra} extra rounds and {more} extra {CHUNK}-row fragments allow P{extra * each + more}"
     )
     assert not over, f"{line}: 10n is over by {over}" + detail(log)
     assert big["C"] == small["C"], f"{line}: client requests grew"
@@ -139,7 +161,7 @@ def test_round_trips_at_150ms_scale_with_rounds_not_rows(shape, mode, s3, tmp_pa
         for rows in (N, 10 * N)
     }
     wall = {k: r[3] for k, r in runs.items()}
-    extra = max(0, runs[LATENCY, 10 * N][2] - runs[LATENCY, N][2])
+    extra = max(0, rounds(runs[LATENCY, 10 * N][2]) - rounds(runs[LATENCY, N][2]))
     slower, grew = wall[LATENCY, 10 * N] - wall[LATENCY, N], wall[0.0, 10 * N] - wall[0.0, N]
     budget = extra * ROUND_RTT * LATENCY + grew * 1.2
     assert slower <= budget, (

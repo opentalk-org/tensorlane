@@ -279,14 +279,15 @@ impl Shared {
     }
 
     /// Whether a lease, on node `on` when named, reads table `t` live: it follows, or lists `t`.
-    /// Parts of gens `by` moved `t`: they reach their writer, and a lease reading `t` over edges.
+    /// Parts of gens `by` moved `t`: they reach their writer, and a lease reading `t` from them live.
     pub(crate) fn follows(&self, t: TableId, on: Option<u64>, by: &[GenId]) -> bool {
         let fleet = self.fleet.lock().unwrap();
         let live = |h: &crate::leases::Held| h.lease.options.follow || h.lease.options.live.contains(&t);
-        let told = |h: &crate::leases::Held| {
-            let edged = h.lease.inputs.iter().any(|i| i.table == t);
-            by.is_empty() || !by.iter().all(|&g| edged || g == h.lease.generation)
+        let fed = |h: &crate::leases::Held, g: GenId| {
+            let mut ins = h.lease.inputs.iter().filter(|i| i.table == t);
+            g == h.lease.generation || ins.any(|i| i.producers.iter().any(|p| p.0 == g))
         };
+        let told = |h: &crate::leases::Held| by.is_empty() || !by.iter().all(|&g| fed(h, g));
         let on = |h: &&crate::leases::Held| live(h) && told(h) && on.is_none_or(|n| h.node == n);
         fleet.leases.values().filter(on).any(|h| h.lease.heads.iter().any(|i| i.1 == t))
     }

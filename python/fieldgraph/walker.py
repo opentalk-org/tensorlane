@@ -1,12 +1,10 @@
 """Op-key inputs: the code an op reaches, its constants and package versions; and the key
 derivations of crates/fg-model `ids.rs` and fg-logic `keys.rs` (golden: fg-logic `keys.jsonl`).
 
-- Code is hashed as normalized syntax (no comments, docstrings, formatting or local names), named by
-  qualname, not module, so moving a file keeps its keys. Only reached code is followed: project code
-  by source; package code by name, plus its worker-lock version; stdlib and builtins by name.
-- A module-level name hashes by its assignment's source, a script's (`__main__`) by value as it ships
-  (`blob._script`). Closures, defaults, partials, callable objects and caches hash by value; what is
-  not plain data, by its pickle (`blob._dumps`). Rebinding a name read walks the op again (`Op.walk`).
+- Code is hashed as normalized syntax by qualname, so moving a file keeps its keys. Only reached code
+  is followed: project code by source, packages by name and worker-lock version, stdlib by name.
+- Module-level names hash by assignment source, a script's by value (`blob._script`); closures,
+  defaults, partials, callable objects and caches by value, else pickle (`blob._dumps`).
 """
 
 import ast
