@@ -315,9 +315,8 @@ pub async fn reconcile(store: &Store, cat: &Catalog) -> Result<u64> {
             }
         }
     }
-    for (name, max) in seen {
-        crate::snapshot::raise(cat, &name, max + 1).await?;
-    }
+    let counters: Vec<(&str, u64)> = seen.iter().map(|(name, max)| (name.as_str(), max + 1)).collect();
+    crate::snapshot::raise(cat, &counters).await?;
     Ok(adopted)
 }
 

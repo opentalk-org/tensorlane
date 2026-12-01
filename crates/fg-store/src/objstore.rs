@@ -3,12 +3,11 @@
 //! - Puts: one PUT up to 32 MiB, 16 MiB multipart parts above that, inside an upload window of at
 //!   least 128 MiB.
 //! - Ranged gets go through the plain-file LRU disk cache when one is set.
-//! - Transient errors retry on the one backoff schedule of `fg-model`.
+//! - Writes retry through outages within `stage::OUTAGE` (`Store::outage`).
 //! - Lance sees the same store, rooted at `tables/<id>`.
 
 use crate::{diskcache::MEMO, diskcache::Memo, lancefile::Decoded};
 use bytes::Bytes;
-use fg_model::config::Backoff;
 use fg_model::formats::Footer;
 use fg_model::ids::TableId;
 use fg_model::{Error, Result};
@@ -47,22 +46,6 @@ pub(crate) fn store_error(e: object_store::Error) -> Error {
         object_store::Error::NotFound { path, .. } => Error::NotFound(path),
         object_store::Error::Generic { .. } => Error::Transient(e.to_string()),
         e => Error::Failed(e.to_string()),
-    }
-}
-
-/// Runs `f` until it succeeds, fails for good, or the schedule's deadline passes.
-pub async fn retry<T, F: Future<Output = Result<T>>>(b: &Backoff, mut f: impl FnMut() -> F) -> Result<T> {
-    let start = tokio::time::Instant::now();
-    let mut n = 0;
-    loop {
-        match f().await {
-            Err(Error::Transient(e)) => match b.wait(n, start.elapsed()) {
-                Some(wait) => tokio::time::sleep(wait).await,
-                None => return Err(Error::Transient(e)),
-            },
-            done => return done,
-        }
-        n += 1;
     }
 }
 
@@ -113,6 +96,8 @@ pub struct Store {
     cache: Option<DiskCache>,
     /// The node's disk over `router`: `keep_local` tables' uploads stay on it.
     pub(crate) local: crate::local::Local,
+    /// A write outlasted `stage::OUTAGE` and none has landed since (`Store::outage`).
+    pub(crate) lost: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Lance's caches per store: no index cache (fieldgraph keeps no Lance index) and file metadata
@@ -130,7 +115,11 @@ impl Store {
         let cloud = |k: &String| ["AWS_", "GOOGLE_", "AZURE_"].iter().any(|p| k.starts_with(p));
         let env = std::env::vars().filter(|(k, _)| cloud(k)).map(|(k, v)| (k.to_lowercase(), v));
         let options = env.chain(options.iter().map(|(k, v)| (k.to_string(), v.to_string())));
-        let (inner, prefix) = object_store::parse_url_opts(&parsed, options).map_err(store_error)?;
+        use object_store::ObjectStoreScheme as Scheme;
+        let (inner, prefix) = match Scheme::parse(&parsed).map_err(|e| store_error(e.into()))? {
+            (Scheme::AmazonS3, prefix) => (crate::stage::s3(&parsed, options)?, prefix),
+            _ => object_store::parse_url_opts(&parsed, options).map_err(store_error)?,
+        };
         let inner: Arc<dyn ObjectStore> = match prefix.as_ref().is_empty() {
             true => inner.into(),
             false => Arc::new(object_store::prefix::PrefixStore::new(inner, prefix)),
@@ -161,6 +150,7 @@ impl Store {
             runs: Arc::new(Memo { budget: MEMO, held: Mutex::default() }),
             pinned: Arc::default(),
             claimed: Arc::default(),
+            lost: Arc::default(),
         })
     }
 
@@ -249,9 +239,8 @@ impl Store {
     pub async fn put(&self, path: &Path, bytes: Bytes) -> Result<()> {
         let held = (bytes.len() as u64).min(WINDOW_FLOOR) as u32;
         let _permit = self.window.acquire_many(held).await.expect("window never closes");
-        let b = Backoff::default();
         match &pieces(bytes.len())[..] {
-            [_] => retry(&b, || async {
+            [_] => self.outage(|| async {
                 self.inner.put(path, PutPayload::from(bytes.clone())).await.map_err(store_error)
             })
             .await

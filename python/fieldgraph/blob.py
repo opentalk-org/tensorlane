@@ -8,6 +8,7 @@ whose first member is `./`, which `os.fspath` unpacks, so `blob / "a.txt"` reads
 """
 
 import dataclasses
+import functools
 import io
 import os
 import pathlib
@@ -162,19 +163,15 @@ def bundle(ops) -> tuple[str, pathlib.Path]:
             info.size, info.mode = len(data[name]), 0o644
             tar.addfile(info, io.BytesIO(data[name]))
     packed = pa.compress(buf.getvalue(), codec="zstd", asbytes=True)
-    digest = blake3.blake3(packed).hexdigest()
     fd, out = tempfile.mkstemp(prefix="fg-bundle-", suffix=".tar.zst")
     with os.fdopen(fd, "wb") as f:
         f.write(packed)
-    return digest, pathlib.Path(out)
+    return blake3.blake3(packed).hexdigest(), pathlib.Path(out)
 
 
 def _script(ops) -> bytes | None:
     """A client script as workers import it, never running it: the `__main__` names the ops reach
-    (not a function holding a nested one, which ships pickled) and the script's dataclasses, with
-    the globals they read, as one cloudpickle taken now; what cannot be pickled fails here."""
-    import cloudpickle
-
+    (not a function holding a nested one, which ships pickled) and its dataclasses, as one `_dumps`."""
     from fieldgraph.bind import Op
 
     main, names = vars(sys.modules["__main__"]), set()
@@ -186,24 +183,33 @@ def _script(ops) -> bytes | None:
     records = (n for n, v in main.items() if isinstance(v, type) and dataclasses.is_dataclass(v))
     names |= {n for n in records if main[n].__module__ == "__main__"}
     shipped = {n: main[n].fn if isinstance(main[n], Op) else main[n] for n in sorted(names & main.keys())}
-    try:
-        pickled = cloudpickle.dumps(shipped)
-    except Exception as e:  # noqa: BLE001 (any pickling failure: name the global that fails)
-        bad = (_unpicklable(v, cloudpickle.dumps) for v in shipped.values())
-        raise TypeError(
-            f"{next(filter(None, bad), 'a value the ops read')} cannot be pickled to ship it to workers "
-            f"({type(e).__name__}: {e}); make it in the op or a class op's __init__, or pass it by argument"
-        ) from None
-    return b"import cloudpickle\n\nglobals().update(cloudpickle.loads(" + repr(pickled).encode() + b"))\n"
+    return b"import cloudpickle\n\nglobals().update(cloudpickle.loads(%r))\n" % _dumps(shipped)
 
 
-def _unpicklable(fn, dumps) -> str | None:
-    """The global function `fn` reads that `dumps` cannot pickle, if any."""
-    for g in getattr(getattr(fn, "__code__", None), "co_names", ()):
-        try:
-            dumps(fn.__globals__.get(g))
-        except Exception:  # noqa: BLE001
-            return f"{fn.__qualname__!r} reads {g!r}, which"
+def _dumps(values) -> bytes:
+    """A cloudpickle, the same bytes for the same values (a rerun uploads nothing): a class by value
+    is tracked by its own pickle's digest, the same id in every pickle, so a worker loads it once."""
+    from cloudpickle import cloudpickle as cp
+
+    ids, found = {}, []
+
+    class Pickler(cp.Pickler):
+        def reducer_override(self, obj):
+            if isinstance(obj, functools._lru_cache_wrapper) and obj.__module__ == "__main__":
+                # by name a worker's `__main__` lacks it: `lru_cache`'s decorator (by value) wraps it there
+                return functools.lru_cache(**obj.cache_parameters()), (obj.__wrapped__,)
+            if isinstance(obj, type) and not cp._should_pickle_by_reference(obj):
+                cp._DYNAMIC_CLASS_TRACKER_BY_CLASS[obj] = ids.get(obj, obj.__qualname__)
+                found.append(obj)
+            return super().reducer_override(obj)
+
+    def dump(v) -> bytes:
+        Pickler(out := io.BytesIO()).dump(v)
+        return out.getvalue()
+
+    data = dump(values)
+    ids.update({c: blake3.blake3(dump(c)).hexdigest()[:32] for c in dict.fromkeys(found)})
+    return dump(values) if found else data
 
 
 def git_state() -> tuple[str | None, str | None]:
@@ -232,8 +238,7 @@ _bundle: list[str] = []  # the unpacked bundle directory on `sys.path`, if any
 def use_bundle(blob: str | None) -> bool:
     """Puts a call's bundle (`Call.bundle`, contracts §6) first on `sys.path`, unpacked once into
     `<dir>/bundles/<hash>/` (staged in `.<hash>.<pid>/` and renamed; a racing loser drops its copy).
-    A pooled worker that served another bundle drops that one's modules first; returns whether it
-    did."""
+    A pooled worker that served another bundle drops that one's modules first; returns whether it did."""
     out = blob and blob.removesuffix(".tar.zst")
     if not out or _bundle == [out]:
         return False

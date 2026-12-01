@@ -1,9 +1,9 @@
 # Train a model
 
-A researcher trains on a table and wants the loss while it runs, a checkpoint every 10
-steps, and a restart from the last checkpoint after a crash. Training is an ordinary
-generator: it reads its examples as a stream and yields whatever it produces. Nothing in
-Fieldgraph is specific to training.
+A researcher trains on a table and wants the loss while it runs, the weights every 10
+steps as rows, and a restart from the last saved state after a crash. Training is an
+ordinary generator: it reads its examples as a stream and yields whatever it produces.
+Nothing in Fieldgraph is specific to training.
 
 ```python
 import dataclasses
@@ -24,29 +24,40 @@ class Checkpoint:
     weight: float
 
 
-def train(examples: Iterable[dict], start: Checkpoint) -> Generator[object, None, Checkpoint]:
-    """Fits one weight to the targets; a metric per step, a checkpoint every 10."""
+@dataclasses.dataclass
+class State:
+    step: int
+    weight: float
+
+
+def train(examples: Iterable[float], start: State) -> Generator[object, None, State]:
+    """Fits one weight to the targets; a metric per step, a checkpoint and a state every 10."""
     w, step = start.weight, start.step
-    for ex in examples:
+    for y in examples:
         step += 1
-        w += 0.1 * (ex["y"] - w)
-        yield Metric(step, (ex["y"] - w) ** 2)
+        w += 0.1 * (y - w)
+        yield Metric(step, (y - w) ** 2)
         if step % 10 == 0:
             yield Checkpoint(step, w)
-    return Checkpoint(step, w)
+            yield State(step, w)
+    return State(step, w)
 
 
 p = fg.project("<name>", store="<store>")
 data = p.table("examples", [{"id": str(i), "y": 1.0} for i in range(30)], doc="Training targets.")
-run = fg.op(train, resume="start")(data, start=Checkpoint(0, 0.0))
+run = fg.op(train, resume="start")(data.y, start=State(0, 0.0))
 metrics = p.table("metrics", run.of(Metric), doc="Loss per step.")
 checkpoints = p.table("checkpoints", run.of(Checkpoint), doc="Weights every 10 steps.")
 job = p.run(run, metrics, checkpoints).wait()
 print(job.status, p.get(run.result))
 ```
 
-- `resume="start"`: after a failure the call restarts with `start` set to its last
-  yielded `Checkpoint` and reads the stream from where that checkpoint was yielded.
+- `resume="start"`: the type of `start` (`State`) is state, not rows. After a failure, or
+  when examples are appended, the call continues with `start` set to its last yielded
+  `State` and reads the stream from where that state was yielded. No table shows it.
+- Rows you want to query are a separate yielded type: `Checkpoint` here, so
+  `SELECT weight FROM checkpoints WHERE step = 20` reads the weights at step 20.
+- `run.of(T)` has `_id` and exactly `T`'s fields, even before a `T` is yielded.
 - Metrics are rows: `SELECT step, loss FROM metrics ORDER BY step DESC LIMIT 5` while it
   runs.
 - `p.get(run.result)` is the generator's return value.

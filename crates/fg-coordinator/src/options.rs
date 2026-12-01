@@ -176,7 +176,8 @@ pub(crate) async fn unchanged(
         let kept = catalog.keeps(op.op_key).await?;
         let binding = fg_logic::keys::binding(params.values());
         let streams = keys::streams_at(params.values(), |t| plan.heads.get(t).copied());
-        let Some(streams) = streams else { return Ok(false) };
+        let Some(mut streams) = streams else { return Ok(false) };
+        streams.extend(keys::read_recipes(params.values(), input, &catalog.recipes(input).await?));
         let recipe = |k: &Key| keys::recipe_at(keys::recipe_key(k, &constants.0, &binding), &streams);
         let accepted: Vec<Key> = std::iter::once(&op.op_key).chain(&kept).map(recipe).collect();
         let (coverage, at) = (catalog.coverage(input).await?, format!("v{lance}"));

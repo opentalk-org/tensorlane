@@ -10,14 +10,16 @@
 //! The view key hashes the SQL tokens without whitespace or comments, and the canonical params.
 
 use crate::catalog::Catalog;
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{Field, Schema};
 use fg_model::record::{Table, TableKind};
 use fg_model::{Error, Result};
 use lance::deps::datafusion::catalog::{Session, TableProvider};
 use lance::deps::datafusion::common::tree_node::TreeNode;
-use lance::deps::datafusion::common::{DataFusionError, TableReference};
-use lance::deps::datafusion::datasource::{MemTable, TableType, ViewTable};
-use lance::deps::datafusion::logical_expr::{Distinct, Expr, JoinType, LogicalPlan, Projection};
+use lance::deps::datafusion::common::{DataFusionError, ScalarValue, TableReference};
+use lance::deps::datafusion::datasource::{MemTable, TableType, ViewTable, provider_as_source};
+use lance::deps::datafusion::logical_expr::{
+    Distinct, Expr, JoinType, LogicalPlan, LogicalPlanBuilder, Projection, ident, lit,
+};
 use lance::deps::datafusion::prelude::SessionContext;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -172,7 +174,7 @@ pub async fn check_views(
         _ => None,
     });
     // A missing field refuses only when every table the view reads has columns already.
-    for (v, _, e) in stand_in(&ctx, None, views.collect()).await? {
+    for (v, _, e) in stand_in(&ctx, Some(catalog), views.collect()).await? {
         let Some(Node::View { sql, params }) = graph.nodes.get(&Name::View(v.to_owned())) else { continue };
         let mut known = true;
         for t in view_reads(sql, &crate::sqltext::Params::from_json(params)?, &ctx)? {
@@ -255,12 +257,14 @@ pub(crate) async fn plan_views(ctx: &SessionContext, catalog: &Catalog, rows: &[
 
 /// Registers each of `views` (name, SQL, params JSON, whether unstored) in `ctx` once it plans, in
 /// turn until none more does: an unstored one as its plan, a stored one as no rows of its columns.
-/// Returns those that never planned, with their last error.
+/// Returns those that never planned, with their last error. A table widened to plan reads as it is
+/// again after.
 pub(crate) async fn stand_in<'a>(
     ctx: &SessionContext,
     catalog: Option<&Catalog>,
     mut left: Vec<(&'a str, &'a str, &'a str, bool)>,
 ) -> Result<Vec<(&'a str, bool, DataFusionError)>> {
+    let mut was = vec![];
     loop {
         let (mut failed, mut before) = (vec![], left.len());
         for (name, sql, params, unstored) in std::mem::take(&mut left) {
@@ -269,8 +273,9 @@ pub(crate) async fn stand_in<'a>(
                 Ok(plan) => with_pos(plan)?,
                 Err(e) => {
                     if let Some(catalog) = catalog
-                        && widen(ctx, catalog, &text, &e).await?
+                        && let Some(original) = widen(ctx, catalog, &text, &e).await?
                     {
+                        was.push(original);
                         before += 1; // another round
                     }
                     left.push((name, sql, params, unstored));
@@ -285,16 +290,29 @@ pub(crate) async fn stand_in<'a>(
             ctx.register_table(TableReference::bare(name), table).map_err(invalid)?;
         }
         if left.is_empty() || left.len() == before {
+            for (t, original) in was.into_iter().rev() {
+                ctx.register_table(TableReference::bare(t), original).map_err(invalid)?;
+            }
             return Ok(failed);
         }
     }
 }
 
+/// Whether `sql` is a `Table.of(T)` view's, as the client generates it (K13).
+pub fn is_of(sql: &str) -> bool {
+    sql.starts_with("SELECT _id, ") && sql.contains(" WHERE __fg_type = '")
+}
+
 /// Gives the table that `sql` reads and may lack a field (the one `e`'s missing field names, or its
 /// only one) that field as a NULL column, so a view over an op output plans before the rows that
-/// bring the field: a table without a commit, or one of record types (`__fg_type`), the union of
-/// their fields. `false` when no such table takes it.
-async fn widen(ctx: &SessionContext, catalog: &Catalog, sql: &str, e: &DataFusionError) -> Result<bool> {
+/// bring the field: a table without a commit, or for a `Table.of(T)` view one of record types
+/// (`__fg_type`), the union of their fields. Returns the table as it was, `None` when none takes it.
+async fn widen(
+    ctx: &SessionContext,
+    catalog: &Catalog,
+    sql: &str,
+    e: &DataFusionError,
+) -> Result<Option<(String, Arc<dyn TableProvider>)>> {
     let mut open = vec![];
     for t in
         view_reads(sql, &crate::sqltext::Params::None, ctx)?.into_iter().filter(|t| !t.contains(['@', '.']))
@@ -302,29 +320,29 @@ async fn widen(ctx: &SessionContext, catalog: &Catalog, sql: &str, e: &DataFusio
         let Some(id) = catalog.table_id(&t).await? else { continue };
         let typed = || ctx.table_provider(TableReference::bare(t.as_str()));
         if catalog.head(id).await?.is_none()
-            || typed().await.is_ok_and(|p| p.schema().field_with_name("__fg_type").is_ok())
+            || (is_of(sql) && typed().await.is_ok_and(|p| p.schema().column_with_name("__fg_type").is_some()))
         {
             open.push(t);
         }
     }
-    let Some((t, name)) = missing(e, &open) else { return Ok(false) };
-    let Ok(have) = ctx.table_provider(TableReference::bare(t)).await else { return Ok(false) };
+    let Some((t, name)) = missing(e, &open) else { return Ok(None) };
+    let Ok(have) = ctx.table_provider(TableReference::bare(t)).await else { return Ok(None) };
     if have.schema().field_with_name(&name).is_ok() {
-        return Ok(false);
+        return Ok(None);
     }
     // The rows it has, with the field as NULL.
     let mut columns: Vec<Expr> = have.schema().fields().iter().map(|f| ident(f.name())).collect();
     columns.push(lit(ScalarValue::Null).alias(name));
-    let plan = LogicalPlanBuilder::scan(t, provider_as_source(have), None)
+    let plan = LogicalPlanBuilder::scan(TableReference::bare(t), provider_as_source(have.clone()), None)
         .and_then(|b| b.project(columns))
         .and_then(|b| b.build())
         .map_err(invalid)?;
     ctx.register_table(TableReference::bare(t), Arc::new(ViewTable::new(plan, None))).map_err(invalid)?;
-    Ok(true)
+    Ok(Some((t.to_owned(), have)))
 }
 
-/// The field planning failed with `e` for lack of, and which of the tables `open` (those with no
-/// rows yet, which may lack it) takes it as NULL: the one its qualifier names, or the only one.
+/// The field planning failed with `e` for lack of, and which of the tables `open` (those that
+/// may lack it, `widen`) takes it as NULL: the one its qualifier names, or the only one.
 pub fn missing<'a>(e: &DataFusionError, open: &'a [String]) -> Option<(&'a str, String)> {
     use lance::deps::datafusion::common::SchemaError;
     let DataFusionError::SchemaError(err, _) = e.find_root() else { return None };

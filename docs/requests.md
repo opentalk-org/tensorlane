@@ -113,7 +113,7 @@ That is 5 RTT. `p.run` returns the job id after 1 RTT. In local mode only steps 
 | `sql.stream.cluster` | G8 · 1 + S/bw | query 1 → pages 1, streamed on credit | G16 | 2 / 2 | — | as `sql.small` |
 | `sql.id.local` | G1 · 1 | `_id` probe 0 → take row ‖ its cells 1; G(1+C) | G1 | 1 / 1 | +1 · G 2R | +C G: cells are stored once. G C: `f1` is held (States) |
 | `sql.id.cluster` | G1 · 2 | query 1 → as local 1 | G2 | 2 / 2 | +1 · G 2R | none |
-| `sql.index.local` | G1 · 1 | `index=` key map, as `_id` | G2 | 1 / 1 | +1 · G 2R | none |
+| `sql.index.local` | G1 · 1 | `index=` key map, as `_id` | G2 | 1 / 1 | +1 · G 2R | none: a define writes `f1`'s `index=` run as a lease does; the cold probe reads that run's tail by one GET, then the take reads `f1` (≤ 1 MiB) whole by one GET (contracts.md #23) |
 | `sql.index.cluster` | G1 · 2 | as `sql.id` | G2 | 2 / 2 | +1 · G 2R | none |
 | `get.local` | G1 · 1 | `_pos` and `y` pages ‖ cell runs 1 | G1 | 1 / 1 | — | as `sql.small` |
 | `get.cluster` | G1 · 1 | 1 → 1 | G2 | 2 / 2 | — | as `sql.small` |
@@ -142,7 +142,7 @@ The fixtures are:
 
 | id | plain | minimum (hops) | target | RTT | cold | gap |
 | --- | --- | --- | --- | --- | --- | --- |
-| `follow.append.local` | P2 · 2 | append PUTs 1 → node reads `f2` 1 → f → PUT 1 → round 1 | G1 P6 tx2 M4 | 3 / 4 + interval | — | +1: notices carry refs, not the rows the coordinator just wrote (flag D5) |
+| `follow.append.local` | P2 · 2 | append PUTs 1 → node reads `f2` 1 → f → PUT 1 → round 1 | G1 P5 tx2 M5 | 3 / 4 + interval | — | +1: notices carry refs, not the rows the coordinator just wrote (flag D5). P as `run.cold`: `t`'s round adds only a cell run, so its edits ride the records manifest (D1). +1 M: the append's fragments are named in a notice before its manifest commits (contracts.md #23 `Notice::accepted`) |
 | `follow.append.cluster` | P2 · 5.5 | ½ → 1 → notice ½ → 1 → PUT 1 → publish ½ → round 1 → notice ½ | G1 P6 tx2 M4 | 5 / 6 + interval | — | as above |
 | `follow.views5.local` | G1 P5 · 2 | as `follow.append`; Z-set deltas pass 5 views in memory; one round commits all 5 | G1 P14 tx2 M7 | 3 / 4 + interval | — | as above; a cross-node hop adds ½ |
 | `follow.views5.cluster` | G1 P5 · 5.5 | as `follow.append` | G1 P14 tx2 M7 | 5 / 6 + interval | — | as above |
@@ -167,7 +167,7 @@ The fixtures are:
 | `round.multi.local` | 0 · 0 | k manifests 1; one tx; P(k) M(2k), and + 2 P of records (‖) when its jobs call a worker | P3 tx1 M6 | 1 / 1 | — | +1 vs plain: manifests per table. The k tables are views, which write no records (§Shape matrix "Records") |
 | `round.multi.cluster` | 0 · 1 | as local | P3 tx1 M6 | 1 / 1 | — | none |
 | `node.loss.cluster` | G1 P1 · 3 + detect | lease expiry → Fence ½ → relet ½ → read to V 1 → PUT 1 → publish ½ → round 1 → notice ½ | G1 P4 tx2 M5 | 5 / 5 + detect | — | none; the consumer's return to the live tail adds 1 round |
-| `restore.local` | 0 · 0 | lock ‖ GET `head.json` 1 → snapshot 1 → LIST round log 1 → GET newer rounds 1 | G3 L2 H2 P1 | 4 / 4 + TTL | — | G(2+m) Lk H(files of adopted rounds) P1. The HEADs check that an adopted round's files landed, because edits PUT data ‖ manifest. Min is L1 with one round log; the design LISTs `_versions/` per table (flag D6). TTL only if the old owner did not release |
+| `restore.local` | 0 · 0 | lock ‖ GET `head.json` 1 → snapshot 1 → LIST round log 1 → GET newer rounds 1 | G5 L4 H1 P1 tx2 | 4 / 5 + TTL | — | a fresh `fg server`'s restore, so it takes the lease and reads `head.json` (#29 drops them only from `open.local`). contracts.md #36: lease ‖ `head.json` ‖ `snapshots/latest` 1 → LIST edit log ‖ LIST `tables/` ‖ each table's `_versions/` LIST ‖ its head manifest 1 → the newer manifests (sized by their LIST, no HEAD) 1 → HEAD each adopted data file 1 → its `_pos` GET for the block counter 1; then the round's commit ‖ one transaction raising the counters. G(2 + tables with a head + m + adopted data files) L(2+k) H(adopted data files) tx(m+1). The round's cell run has no manifest (D1), so restore does not adopt it (core-model §7) and HEADs only `fg.calls`' fragment. The HEADs check that an adopted round's files landed, because edits PUT data ‖ manifest (D11). Min is L1 with one round log (flag D6). TTL only if the old owner did not release |
 | `restore.cluster` | 0 · 1 | Postgres is durable; lock PUT 1 | P1 | 1 / 1 + TTL | — | none |
 | `gc.local` | 0 · 0 | dead files from catalog records, orphans from granted id ranges → DeleteObjects 1 | D1 tx1 | 1 / 1 | — | D⌈dead/1000⌉ L0; never LIST: 50M objects would be 50k sequential pages (flag D8) |
 | `gc.cluster` | 0 · 0 | grant ½ → tx → delete 1 → publish ½ | D1 tx1 M3 | 2 / 2 | — | plain uses a lifecycle rule |

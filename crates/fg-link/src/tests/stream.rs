@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Carrier, Fault, pair};
+use crate::{Carrier, Fault, STREAM_CREDIT, pair};
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, cast::AsArray, types::Int64Type};
 
 fn batch(values: impl IntoIterator<Item = i64>) -> Msg {
@@ -56,6 +56,21 @@ async fn a_message_received_owed_holds_its_credit_until_dropped() {
     tokio::time::timeout(std::time::Duration::from_secs(5), back(&tx))
         .await
         .expect("dropped, it is granted back");
+}
+#[tokio::test]
+async fn a_worker_call_and_a_live_edge_hold_less_credit_and_a_bigger_message_goes_alone() {
+    let (a, b) = pair(Carrier::Mem(Faults::default())).await.unwrap();
+    let (call, edge) = (a.open("call/1").await.unwrap(), a.open("edge/1/2/3").await.unwrap());
+    assert_eq!((call.credit(), edge.credit()), (4 << 20, 8 << 20), "both ends name them alike");
+    let big = batch(0..1 << 20); // 8 MiB: past the call's credit, it takes all of it
+    call.send(big.clone()).await.unwrap();
+    assert_eq!(call.credit(), 0);
+    let mut blocked = Box::pin(call.send(big.clone()));
+    assert!(futures::poll!(&mut blocked).is_pending(), "the next one waits for it to be read");
+    let rx = b.accept().await.unwrap();
+    assert_eq!(rx.name(), "call/1");
+    assert_eq!(rx.recv().await.unwrap(), Some(big.clone()), "read, its credit comes back whole");
+    tokio::time::timeout(std::time::Duration::from_secs(5), blocked).await.unwrap().unwrap();
 }
 #[test]
 fn seq_makes_resends_exactly_once_in_order() {

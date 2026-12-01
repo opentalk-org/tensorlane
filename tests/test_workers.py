@@ -267,3 +267,25 @@ def test_waiting_worker_says_why(p):
 
     assert wait_until(reason, 30).startswith("memory: needs")
     job.cancel()
+
+
+def siblings(x: int) -> int:
+    """The fieldgraph workers of this worker's parent, this one included."""
+    found = 0
+    for d in Path("/proc").iterdir():
+        try:
+            stat, argv = (d / "stat").read_text(), (d / "cmdline").read_bytes()
+        except (OSError, ValueError):
+            continue
+        found += int(stat.rsplit(") ", 1)[1].split()[1]) == os.getppid() and b"fieldgraph.worker" in argv
+    return found
+
+
+def test_one_jobs_stages_keep_the_process_under_its_worker_cap(p):
+    # Each implicit op sized `cpu` has a slot per CPU; started at once, they held 157 workers.
+    t = p.table("t", numbers(3))
+    for c in "abcd":
+        t[c] = fg.op(siblings, name=f"siblings_{c}")(t.x)
+    assert p.run(*(t[c] for c in "abcd")).wait(60).status == "succeeded"
+    seen = max(max(p.get(t[c])) for c in "abcd")
+    assert seen <= min(128, 2 * os.cpu_count()), f"{seen} live workers"

@@ -12,7 +12,7 @@ The required connection model also uses `FG_CLUSTER` when no explicit cluster is
 
 ## Wrapping and calling ops
 
-`fg.op(fn, ...)` requires a callable. It is a direct wrapper, so use `fg.op(fn, batch=...)` for options; the function does not implement an empty `@fg.op(...)` decorator factory. Bare `@fg.op` works. Wrapping inspects signatures and type hints, validates options, and walks reached code. It does not run the user's function.
+`fg.op(fn, ...)` requires a callable. It is a direct wrapper, so use `fg.op(fn, batch=...)` for options; the function does not implement an empty `@fg.op(...)` decorator factory. Bare `@fg.op` works. Wrapping inspects signatures and type hints, validates options, and walks reached code. It does not run the user's function. The op key covers an imported module's globals by the source of their assignment and a script's (`__main__`) globals by their current value, as workers receive them: plain data by value, anything else by its pickled bytes (a logger by its name, an Enum member by class and value); rebinding one re-keys the op at the next run in the same process. A script global the op reads that cannot be pickled fails the definition, naming it.
 
 | Parameter | Current behavior |
 | --- | --- |

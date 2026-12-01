@@ -39,7 +39,7 @@ struct Run {
     weak: mpsc::WeakSender<Result<Option<Msg>>>,
     tasks: Vec<tokio::task::AbortHandle>,
     /// Events of inputs whose pass the worker has not opened (it reads another stream first):
-    /// queued up to `HOLD` bytes rather than awaited, so the lease's other drivers go on.
+    /// queued up to `HOLD` bytes rather than awaited, so the call's other streams go on.
     waiting: BTreeMap<u32, VecDeque<Event>>,
 }
 
@@ -165,8 +165,8 @@ impl Range {
         }
         self.replies(sink, None).await?;
         let Some(run) = self.run.as_mut() else { return Ok(()) };
-        let queued: usize = run.waiting.values().flatten().map(size).sum();
-        if !run.passes.contains_key(&input) && queued + size(&ev) <= self.hold {
+        let queued: usize = run.waiting.values().flatten().map(size).sum::<usize>() + size(&ev);
+        if self.spec.streams.len() > 1 && !run.passes.contains_key(&input) && queued <= self.hold {
             run.waiting.entry(input).or_default().push_back(ev);
             return Ok(());
         }
@@ -211,7 +211,7 @@ impl Range {
         };
         let call: Arc<dyn Reply> = self.host.call(call).await?.into();
         self.chain.started = Some(crate::records::micros());
-        let (tx, replies) = mpsc::channel(64);
+        let (tx, replies) = mpsc::channel(1); // the call's credit holds the replies not taken yet
         let (reader, weak, wake) = (call.clone(), tx.downgrade(), self.wake.clone());
         tokio::spawn(async move {
             let mut end = false;

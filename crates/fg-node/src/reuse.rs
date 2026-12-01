@@ -1,7 +1,7 @@
 //! A 1→N op's parents: which run again and which keep their children.
 //!
 //! `Reuse` keeps what earlier runs expanded (core-model §5 "Children"). An input fragment whose
-//! every parent was expanded under an accepted recipe (this op's, or one it keeps) is skipped, but
+//! every parent was expanded under an accepted recipe (this op's or a kept one, as read) is skipped, but
 //! for `refresh=` parents; it is recorded by `coverage(input, fragment, <Rows name>)` with
 //! `files_read = v<Lance version>` (`Part::expanded`). The children of parents deleted since are
 //! voided first (`version_diff`), and a fragment whose read columns moved since (an edit that kept
@@ -56,7 +56,9 @@ impl Reuse {
         let op = spec.op.op_key;
         let kept = lease.state.keeps.iter().filter(|k| k.0 == op).flat_map(|k| k.1.iter().copied());
         let binding = fg_logic::keys::binding(spec.params.iter().map(|p| &p.1));
-        let recipe = |k: Key| keys::recipe_at(keys::recipe_key(&k, &spec.constants, &binding), &spec.streams);
+        let read = keys::read_recipes(spec.params.iter().map(|p| &p.1), spec.over, &lease.state.recipes);
+        let streams = [&spec.streams[..], &read[..]].concat();
+        let recipe = |k: Key| keys::recipe_at(keys::recipe_key(&k, &spec.constants, &binding), &streams);
         let accepted: BTreeSet<Key> = std::iter::once(op).chain(kept).map(recipe).collect();
         let mine =
             lease.state.coverage.iter().filter(|c| c.table_id == spec.over && c.column_name == spec.name);

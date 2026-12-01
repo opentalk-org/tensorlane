@@ -221,3 +221,17 @@ async fn a_new_tables_row_and_first_blocks_ride_its_first_round() {
     let fresh = Blocks::new(c.0.catalog.clone());
     assert!(fresh.next(Counter::Block(t)).await.unwrap() > CHUNK, "the round raised the counter");
 }
+
+#[tokio::test]
+async fn a_submit_makes_the_system_tables_without_logging_their_rows() {
+    let (c, _store) = crate::leases::tests::coordinator().await;
+    crate::leases::tests::run(&c).await; // cold: its lease waits for a node
+    let mut made = vec![];
+    for name in [fg_store::system::ERRORS, fg_store::system::CALLS, fg_store::system::LOGS] {
+        made.push(c.0.catalog.table_id(name).await.unwrap().expect("made with the submit"));
+    }
+    // A table's first manifest carries its row; one never written is not logged (contracts.md §8.16),
+    // so its row sets no log deadline that would PUT after the run, as a rerun runs.
+    let q = c.0.blocks.unrecorded.lock().await;
+    assert!(!q.edits.iter().any(|e| made.contains(&e.0)), "{:?}", q.edits);
+}

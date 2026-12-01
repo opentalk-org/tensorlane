@@ -3,12 +3,12 @@
 //! Stream ids carry the opener's side in the low bit, so both ends open without colliding; id 0 is
 //! never a stream. Each direction of a stream numbers its data, close and failure by `seq`, and the
 //! reader delivers them once, in seq order. A sender takes credit for each message's bytes from its
-//! stream (`STREAM_CREDIT`) and its link (`LINK_CREDIT`); the reader grants it back when the
+//! stream (`credit_of`) and its link (`LINK_CREDIT`); the reader grants it back when the
 //! application receives the message. Credit grants and arena releases come from sync contexts
 //! (`Drop`), so they go through the link's control queue, bounded by the credit and arena they
 //! return. Every carrier delivers a stream's `Open` before its data.
 
-use crate::{Faults, LINK_CREDIT, Out, Owed, STREAM_CREDIT, lost, permits};
+use crate::{Faults, LINK_CREDIT, Out, Owed, credit_of, lost, permits};
 use fg_model::wire::{Frame, Msg};
 use fg_model::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -246,7 +246,7 @@ impl Stream {
 
     fn new(core: Arc<Core>, id: u64, name: String) -> Stream {
         let half = Arc::new(Half {
-            credit: Semaphore::new(STREAM_CREDIT as usize),
+            credit: Semaphore::new(credit_of(&name) as usize),
             tx: tokio::sync::Mutex::new(Tx::Open(0)),
             inbox: Mutex::default(),
             ready: Notify::new(),
@@ -283,7 +283,7 @@ impl Stream {
                 return Ok(Err(e));
             }
             let packed = self.core.out.pack(msg)?;
-            let n = permits(packed.cost());
+            let n = permits(packed.cost().min(credit_of(&self.name)));
             self.half.credit.acquire_many(n).await.map_err(|_| gone())?.forget();
             self.core.credit.acquire_many(n).await.map_err(|_| gone())?.forget();
             Ok::<_, Error>(Ok(packed))
@@ -311,6 +311,7 @@ impl Stream {
             };
             match taken {
                 Some(Ok(Some((msg, cost)))) => {
+                    let cost = cost.min(credit_of(&self.name)); // what its sender took
                     return Ok(Some((msg, Owed(self.core.clone(), self.id, cost))));
                 }
                 Some(end) => return end.map(|_| None),

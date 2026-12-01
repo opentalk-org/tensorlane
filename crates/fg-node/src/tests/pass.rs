@@ -115,7 +115,8 @@ async fn an_edit_of_a_row_a_closed_link_read_reopens_the_chain_at_that_link() {
         r.feed(Event::Rows { input: 0, batch: rows(&[x]), file: FileId(100 + x as u64) }, &mut s)
             .await
             .unwrap();
-        while s.0.len() < x as usize {
+        // Replies come one at a time (the call's credit holds the rest): wait for row x's checkpoint too.
+        while s.0.len() < x as usize || s.links().len() < x as usize / 2 {
             assert!(Instant::now() < end, "row {x} not answered");
             r.replies(&mut s, None).await.unwrap();
             tokio::task::yield_now().await;
@@ -191,4 +192,41 @@ async fn a_per_row_call_over_a_stream_is_fed_each_pass_it_opens() {
         &[1, 2, 2],
         "1 stream; each pass is s's 2 rows"
     );
+}
+/// A worker that opens its pass once `.0` is notified, then takes its input and says nothing.
+struct Late(Arc<Notify>, std::sync::atomic::AtomicBool);
+impl Reply for Late {
+    fn send(&self, _: Msg) -> futures::future::BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn recv(&self) -> futures::future::BoxFuture<'_, Result<Option<Msg>>> {
+        Box::pin(async {
+            if self.1.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            self.0.notified().await;
+            Ok(Some(Msg::Pass(fg_model::wire::Pass { param: "xs".into() })))
+        })
+    }
+}
+struct Opens(Arc<Notify>);
+impl Host for Opens {
+    fn call(&self, _: Call) -> futures::future::BoxFuture<'_, Result<Box<dyn Reply>>> {
+        let late = Late(self.0.clone(), Default::default());
+        Box::pin(std::future::ready(Ok(Box::new(late) as Box<dyn Reply>)))
+    }
+    fn blob<'a>(&'a self, _: &'a str) -> futures::future::BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(std::future::ready(Ok(vec![])))
+    }
+}
+#[tokio::test]
+async fn a_single_stream_call_takes_no_input_before_its_worker_opens_its_pass() {
+    // Its row waits in the feed (with its edge credit), not in the call (O-D5).
+    let (open, s) = (Arc::new(Notify::new()), &mut Sunk::default());
+    let mut r = Range::new(spec(0, false), Arc::new(Opens(open.clone())), Start::default());
+    let mut fed = Box::pin(r.feed(Event::Rows { input: 0, batch: rows(&[1]), file: FileId(101) }, s));
+    let short = Duration::from_millis(300);
+    assert!(tokio::time::timeout(short, &mut fed).await.is_err(), "the row waits for the pass");
+    open.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), fed).await.expect("opened, it takes the row").unwrap();
 }

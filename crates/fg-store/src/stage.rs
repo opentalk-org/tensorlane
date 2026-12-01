@@ -9,6 +9,7 @@ use crate::commit::{Change, retired_packs, step};
 use crate::objstore::Store;
 use crate::reconcile::CatalogEdit;
 use crate::tables::FileKind;
+use fg_model::config::Backoff;
 use fg_model::ids::{FileId, TableId};
 use fg_model::record::{File, Head};
 use fg_model::{Error, Result};
@@ -202,13 +203,79 @@ pub(crate) fn build_manifest(
     Ok((manifest, indices))
 }
 
-/// How long a manifest PUT waits out an unavailable store. A round holds the commit pipeline, so
-/// it fails after this rather than hold every later round.
-const OUTAGE: fg_model::config::Backoff = fg_model::config::Backoff {
+/// How long a store write waits out an unavailable store, from its first attempt, its client's
+/// own retries included, plus at most one attempt (`ATTEMPT`) in flight (docs/contract/errors.md).
+/// A round holds the commit pipeline, so it fails after this rather than hold every later round.
+pub const OUTAGE: Backoff = Backoff {
     first: std::time::Duration::from_millis(100),
-    cap: std::time::Duration::from_secs(10),
-    deadline: std::time::Duration::from_secs(30),
+    cap: std::time::Duration::from_secs(5),
+    deadline: std::time::Duration::from_secs(15),
 };
+
+/// The longest one attempt of a write runs: a request that hangs is cut here.
+const ATTEMPT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Runs `f` until it succeeds, fails for good, or the schedule's deadline passes.
+pub(crate) async fn retry<T, F>(b: &Backoff, mut f: impl FnMut() -> F) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    let start = tokio::time::Instant::now();
+    let mut n = 0;
+    loop {
+        match f().await {
+            Err(Error::Transient(e)) => match b.wait(n, start.elapsed()) {
+                Some(wait) => tokio::time::sleep(wait).await,
+                None => return Err(Error::Transient(e)),
+            },
+            done => return done,
+        }
+        n += 1;
+    }
+}
+
+impl Store {
+    /// Runs the write `f` through an outage, within `OUTAGE` and one `ATTEMPT`. One that outlasts
+    /// it marks the store lost: while lost, a write gets one attempt, so the writes after it (a
+    /// failed job's records) fail at once rather than wait out an outage each; one that lands ends it.
+    pub(crate) async fn outage<T, F: Future<Output = Result<T>>>(&self, f: impl FnMut() -> F) -> Result<T> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (b, within) = match self.lost.load(Relaxed) {
+            true => (Backoff { deadline: std::time::Duration::ZERO, ..OUTAGE }, ATTEMPT),
+            false => (OUTAGE, OUTAGE.deadline + ATTEMPT),
+        };
+        let silent = Error::Transient(format!("the store answered nothing within {within:?}"));
+        let done = tokio::time::timeout(within, retry(&b, f)).await.unwrap_or(Err(silent));
+        match &done {
+            Ok(_) => self.lost.store(false, Relaxed),
+            Err(Error::Transient(_)) => self.lost.store(true, Relaxed),
+            Err(_) => {}
+        }
+        done
+    }
+}
+
+/// An S3 store whose client retries a request for about a second and waits 2 s for a connection:
+/// `OUTAGE` bounds the whole write, so the client's own schedule (up to 3 minutes) never runs on
+/// top of it. The request timeout stays 30 s, as a 16 MiB part may need it.
+pub(crate) fn s3(
+    url: &url::Url,
+    options: impl Iterator<Item = (String, String)>,
+) -> Result<Box<dyn object_store::ObjectStore>> {
+    use object_store::aws::AmazonS3Builder;
+    let set = |b: AmazonS3Builder, (k, v): (String, String)| match k.to_ascii_lowercase().parse() {
+        Ok(k) => b.with_config(k, v),
+        Err(_) => b,
+    };
+    let config = object_store::RetryConfig {
+        max_retries: 3,
+        retry_timeout: std::time::Duration::from_secs(1),
+        ..Default::default()
+    };
+    let options = std::iter::once(("connect_timeout".to_owned(), "2s".to_owned())).chain(options);
+    let s3 = options.fold(AmazonS3Builder::new().with_url(url.to_string()), set).with_retry(config);
+    Ok(Box::new(s3.build().map_err(crate::objstore::store_error)?))
+}
 
 /// Writes a built manifest by plain PUT, retried through store outages; a retry overwrites it.
 pub(crate) async fn write_manifest(store: &Store, base: &Path, built: Built) -> Result<Manifest> {
@@ -235,7 +302,7 @@ pub(crate) async fn write_manifest(store: &Store, base: &Path, built: Built) -> 
         Error::Transient(e) => Error::Failed(e), // the outage outlasted `OUTAGE`: the round fails for good
         e => e,
     };
-    crate::objstore::retry(&OUTAGE, put).await.map_err(gave_up)
+    store.outage(put).await.map_err(gave_up)
 }
 
 /// Whether `e` comes from a store that was unavailable (`objstore::store_error`'s transient kind).

@@ -369,7 +369,7 @@ S1 One `record!` definition per catalog table: 850 (m 300, s 550); S2 CLI from t
 ## 8. Open risks: prototype these first
 
 1. **Lance ids and tails.** Lance must keep the fragment ids we assign (`with_max_retries(0)`), ids may commit out of numeric order, and a global buffer must hold a key-map run that can be read by range. If any of these fails, deps, cells and key maps all fail together. The fallback is a catalog file-id indirection (+300). Prototype this before anything else.
-2. **Link at 150 ms.** Run netem at 0% and 1% loss. Credit (64 MiB per stream, 256 MiB per link) plus socket growth must reach ≥80% of line rate and of today's `Pipe`.
+2. **Link at 150 ms.** Run netem at 0% and 1% loss. Credit (64 MiB per stream, 8 MiB per live edge, 4 MiB per worker call, 256 MiB per link) plus socket growth must reach ≥80% of line rate and of today's `Pipe`.
 3. **Ordered merge.** Measure the reorder-buffer spill under skewed leases. `Advanced` marks must flow at least once per commit interval.
 4. **Cell runs.** Read cost of newest-per-offset across up to 8 runs against today's take path; compaction frequency on streamed 1→1 output.
 5. **Key map at 1B keys.** Fuzz merge and probe against a `BTreeMap`. Measure the cold probe with a parallel Bloom block and page read.

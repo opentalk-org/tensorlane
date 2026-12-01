@@ -78,24 +78,20 @@ pub(crate) fn manifest_path(store: &Store, t: TableId, v: u64) -> Path {
 pub(crate) async fn past(store: &Store, t: TableId, from: u64) -> Result<Vec<Past>> {
     let dir = Path::from(format!("{}/_versions", store.table_path(t)));
     let listed: Vec<_> = store.lance().inner.list(Some(&dir)).try_collect().await.ctx("versions")?;
-    let name = |m: &object_store::ObjectMeta| m.location.filename().map(str::to_owned).unwrap_or_default();
-    let mut versions: Vec<u64> = listed
-        .iter()
-        .map(name)
-        .filter(|n| n.ends_with(".manifest"))
-        .collect::<Vec<_>>()
-        .iter()
-        .filter_map(|n| ManifestNamingScheme::V2.parse_version(n))
-        .filter(|v| *v > from)
-        .collect();
+    // The LIST gives each manifest's size, so its read needs no HEAD.
+    let version = |m: &object_store::ObjectMeta| {
+        let name = m.location.filename().filter(|n| n.ends_with(".manifest"))?;
+        Some((ManifestNamingScheme::V2.parse_version(name)?, m.size))
+    };
+    let mut versions: Vec<(u64, u64)> = listed.iter().filter_map(version).filter(|v| v.0 > from).collect();
     versions.sort_unstable();
-    let run = versions.into_iter().zip(from + 1..).take_while(|(v, want)| v == want).map(|(v, _)| v);
-    futures::future::try_join_all(run.map(|version| past_one(store, t, version))).await
+    let run = versions.into_iter().zip(from + 1..).take_while(|((v, _), want)| v == want).map(|(v, _)| v);
+    futures::future::try_join_all(run.map(|(version, size)| past_one(store, t, version, size))).await
 }
 
-async fn past_one(store: &Store, table: TableId, version: u64) -> Result<Past> {
+async fn past_one(store: &Store, table: TableId, version: u64, size: u64) -> Result<Past> {
     let path = manifest_path(store, table, version);
-    let manifest = read_manifest(store.lance(), &path, None).await.ctx("manifest")?;
+    let manifest = read_manifest(store.lance(), &path, Some(size)).await.ctx("manifest")?;
     let meta = |k: &str| manifest.table_metadata.get(k).map(String::as_str);
     let round = meta("fg.round").and_then(|r| r.parse().ok());
     let (tables, job) =
@@ -159,7 +155,7 @@ pub async fn snapshot(cat: &Catalog, store: &Store, seq: u64) -> Result<()> {
     if !old.is_empty() {
         store.delete(old).await?; // the head holds them
     }
-    raise(cat, "pruned", covered).await
+    raise(cat, &[("pruned", covered)]).await
 }
 
 /// Edit object `round` of the log: catalog edits no table manifest records.
@@ -211,10 +207,20 @@ pub(crate) async fn counter(cat: &Catalog, name: &str) -> Result<u64> {
 pub(crate) const RAISE: &str = "INSERT INTO counters (name, next) VALUES ($1, $2) ON CONFLICT (name)
     DO UPDATE SET next = CASE WHEN counters.next < excluded.next THEN excluded.next ELSE counters.next END";
 
-/// Raises counter `name` of `cat` to `next`, never lowering it.
-pub(crate) async fn raise(cat: &Catalog, name: &str, next: u64) -> Result<()> {
-    let next = i64::try_from(next).map_err(|_| Error::Invalid(format!("counter {name}: {next}")))?;
-    on!(cat, p => query(RAISE).bind(name).bind(next).execute(p).await.map(drop)).ctx("catalog")
+/// Raises each counter `name` of `cat` to its `next`, never lowering one, in one transaction.
+pub(crate) async fn raise(cat: &Catalog, counters: &[(&str, u64)]) -> Result<()> {
+    let mut next = Vec::with_capacity(counters.len());
+    for &(name, n) in counters {
+        next.push((name, i64::try_from(n).map_err(|_| Error::Invalid(format!("counter {name}: {n}")))?));
+    }
+    let counters = next;
+    on!(cat, p => {
+        let mut tx = p.begin().await.ctx("catalog")?;
+        for (name, n) in &counters {
+            query(RAISE).bind(*name).bind(*n).execute(&mut *tx).await.ctx("catalog")?;
+        }
+        tx.commit().await.ctx("catalog")
+    })
 }
 
 /// Restores the head's snapshot into `dir` and checks it; `None` when the store has none.

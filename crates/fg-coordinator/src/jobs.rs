@@ -106,7 +106,8 @@ impl Jobs {
         let status = match stored {
             Ok(()) => Status { state, reason },
             Err(e) => {
-                let reason = Some(format!("the job record could not be stored: {e}"));
+                let stored = format!("the job record could not be stored: {e}");
+                let reason = Some(reason.map_or(stored.clone(), |r| format!("{r}; {stored}")));
                 Status { state: JobState::Failed, reason }
             }
         };
@@ -316,11 +317,11 @@ impl Shared {
         }
         // New recipes and system tables, with the job and its ops: one transaction the leases' state
         // then reads.
-        let (made, counters) = self.blocks.system_rows().await?;
-        let deferred = !edits.is_empty() || !made.is_empty();
+        let (made, unlogged) = self.blocks.system_rows().await?;
+        let deferred = !edits.is_empty() || !made.is_empty() || !unlogged.edits.is_empty();
         if deferred {
             edits.extend(made.into_iter().chain(facts::job_edits(record, submit)));
-            crate::blocks::defer_with(self, edits, counters).await?;
+            crate::blocks::defer_with(self, edits, unlogged).await?;
         }
         for t in changed {
             let head = self.catalog.head(t).await?; // same rows; its manifest is held
@@ -344,10 +345,11 @@ impl Shared {
         let valued = crate::values::with_values(self, &plan.graph).await?; // what the leases read
         let mut grants = vec![];
         for Target { t, names, .. } in runs.into_iter().filter(|r| !later.contains(&r.key())) {
-            let columns = facts::columns_of(&plan.graph, &names);
+            let column = |n: &Name| facts::columns_of(&plan.graph, std::slice::from_ref(n));
+            let columns: Vec<_> = names.iter().filter_map(column).flatten().collect(); // beside a value too
             let head = heads.iter().find(|h| h.1 == t).and_then(|h| h.2);
             let mut fragments = None;
-            if let (Some(_), Some(head)) = (&columns, head) {
+            if let (Some(_), Some(head)) = (facts::columns_of(&plan.graph, &names), head) {
                 let files = self.catalog.files(t, head).await?;
                 // A per-row lease names its fragments, so an idle node can steal some; a `limit=`
                 // lease reads one prefix, so it stays whole.
@@ -375,7 +377,6 @@ impl Shared {
             let ids = self.regen(&mut lease).await?;
             (lease.heads, lease.region.session) = (heads.clone(), ticket);
             lease.lance = facts::lance(&self.catalog, &heads).await?;
-            let columns = columns.unwrap_or_default();
             lease.state = facts::lease_state(&self.catalog, t, &heads, &columns, &op_keys).await?;
             (lease.ttl_ms, lease.env, lease.inputs) = (self.config.lease_ttl.as_millis() as u64, env, inputs);
             lease.options = options;

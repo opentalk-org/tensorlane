@@ -10,7 +10,7 @@
 
 use crate::budget::Watched;
 use crate::env::Launch;
-pub(crate) use crate::slots::{Slots, Start};
+pub(crate) use crate::slots::{Slots, Start, Use};
 pub(crate) use crate::tmpdir::CallStream;
 use crate::tmpdir::{WorkerOut, capture};
 use fg_link::{Carrier, Link, Listener};
@@ -62,13 +62,13 @@ pub(crate) struct Tag {
     /// op and job of the same launch. Each call names its bundle (`Slots`).
     pub(crate) serving: Mutex<Launch>,
     pub(crate) pid: u32,
-    seq: u64,
     /// `memory=` in bytes; 0 for none.
     pub(crate) limit: AtomicU64,
     /// The memory monitor killed it.
     pub(crate) oom: AtomicBool,
     /// It takes no new call and exits after its open ones (live scaling).
     pub(crate) draining: AtomicBool,
+    pub(crate) using: Mutex<Use>,
     /// The node signalled it (stop, drop, drain); any other SIGKILL is an OOM kill.
     killed: AtomicBool,
     /// It died of a SIGKILL the node did not send.
@@ -143,7 +143,7 @@ impl Tag {
     }
 
     /// Before the node signals it: false when it already died, and then how is recorded.
-    fn kill_mark(&self) -> bool {
+    pub(crate) fn kill_mark(&self) -> bool {
         !self.settle() && !self.killed.swap(true, Relaxed)
     }
 }
@@ -195,11 +195,12 @@ impl Procs {
         self
     }
 
-    /// The live workers, newest last.
+    /// The live workers, newest last; those the cap stopped (`tend`) are gone.
     pub(crate) fn tags(&self) -> Vec<Arc<Tag>> {
         let mut tags = self.shared.tags.lock().unwrap();
         tags.retain(|t| t.strong_count() > 0);
-        tags.iter().filter_map(Weak::upgrade).collect()
+        let up = |t: &Arc<Tag>| !matches!(*t.using.lock().unwrap(), Use::Stopped);
+        tags.iter().filter_map(Weak::upgrade).filter(up).collect()
     }
 
     /// The workers for a `Beat`.
@@ -225,8 +226,7 @@ impl Procs {
     /// workers beyond it take no new call and exit after their open ones; idle ones exit now.
     pub(crate) async fn scale(&self, name: &str, count: usize) {
         self.shared.scales.lock().unwrap().insert(name.to_owned(), count);
-        let mut tags: Vec<Arc<Tag>> = self.tags().into_iter().filter(|t| t.name == name).collect();
-        tags.sort_by_key(|t| t.seq);
+        let tags: Vec<Arc<Tag>> = self.tags().into_iter().filter(|t| t.name == name).collect();
         let excess: BTreeSet<u32> = tags.iter().skip(count).map(|t| t.pid).collect();
         tags.iter().filter(|t| excess.contains(&t.pid)).for_each(|t| t.draining.store(true, Relaxed));
         self.stop(|_, w| excess.contains(&w.pid())).await;
@@ -279,9 +279,10 @@ impl Procs {
         self.spawn(lang, launch).await
     }
 
-    /// Returns a healthy worker to the pool.
+    /// Returns a healthy worker to the pool; one the cap stopped in its slot exits.
     pub fn give(&self, w: Worker) {
-        match w.tag.draining.load(Relaxed) || self.tags().len() > self.cap {
+        let stopped = matches!(std::mem::take(&mut *w.tag.using.lock().unwrap()), Use::Stopped);
+        match stopped || w.tag.draining.load(Relaxed) || self.tags().len() > self.cap {
             true => drop(tokio::spawn(w.kill())),
             false => self.pool.lock().unwrap().push((Instant::now(), w)),
         }
@@ -327,14 +328,12 @@ impl Procs {
             }
         };
         drop(std::fs::remove_file(&socket));
-        let (pid, seq, lang, limit) =
-            (child.id(), self.spawned.load(Relaxed), lang.to_owned(), launch.memory);
-        let (oom, draining, killed, foreign, reaped) = Default::default();
+        let (pid, lang, limit, out) = (child.id(), lang.to_owned(), launch.memory.into(), tail);
+        let (oom, draining, using, killed, foreign, reaped) = Default::default();
         let exit = exited.get_ref().try_clone().map_err(|e| failed(&e))?;
-        let (serving, limit) = (Mutex::new(launch.clone()), limit.into());
-        let out = tail;
+        let serving = Mutex::new(launch.clone());
         let tag =
-            Tag { name, lang, serving, pid, seq, limit, oom, draining, killed, foreign, exit, out, reaped };
+            Tag { name, lang, serving, pid, limit, oom, draining, using, killed, foreign, exit, out, reaped };
         let tag = Arc::new(tag);
         self.shared.tags.lock().unwrap().push(Arc::downgrade(&tag));
         self.shared.started.notify_one();
@@ -342,13 +341,15 @@ impl Procs {
     }
 }
 
-/// Stops the oldest idle workers of `nodes` while they hold more than `cap` live ones.
+/// Stops the oldest idle workers of `nodes` (pooled, or in a slot with no call) past `cap` live ones.
 pub(crate) async fn tend(nodes: &[&Procs], cap: usize) {
-    let live: usize = nodes.iter().map(|n| n.tags().len()).sum();
+    let tags: Vec<Arc<Tag>> = nodes.iter().flat_map(|n| n.tags()).collect();
     let idle = |n: &&Procs| n.pool.lock().unwrap().iter().map(|(at, w)| (*at, w.pid())).collect::<Vec<_>>();
-    let mut idle: Vec<(Instant, u32)> = nodes.iter().flat_map(idle).collect();
+    let slotted = tags.iter().filter_map(|t| Some((t.using.lock().unwrap().idle()?, t.pid)));
+    let mut idle: Vec<(Instant, u32)> = nodes.iter().flat_map(idle).chain(slotted).collect();
     idle.sort();
-    let gone: BTreeSet<u32> = idle.into_iter().take(live.saturating_sub(cap)).map(|w| w.1).collect();
+    let gone: BTreeSet<u32> = idle.into_iter().take(tags.len().saturating_sub(cap)).map(|w| w.1).collect();
+    tags.iter().filter(|t| gone.contains(&t.pid)).for_each(|t| t.stop_idle());
     futures::future::join_all(nodes.iter().map(|n| n.stop(|_, w| gone.contains(&w.pid())))).await;
 }
 

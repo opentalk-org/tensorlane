@@ -3,18 +3,19 @@
 //! the node's target for its worker on the next call, and drains the newest beyond it.
 
 use crate::budget::Gate;
-use crate::procs::{CallStream, Procs, Shared, Worker};
+use crate::procs::{CallStream, Procs, Shared, Tag, Worker};
 use crate::tmpdir::Tmp;
 use fg_link::Link;
 use fg_model::ids::Key;
 use fg_model::wire::{Call, Init, Msg};
 use fg_model::{Error, Result};
 use fg_store::objstore::Store;
-use futures::future::BoxFuture;
+use futures::{FutureExt, future::BoxFuture};
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::Instant;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Open calls per slot unless `depth` says otherwise: concurrency 1 × 4 (K2).
@@ -34,6 +35,47 @@ static CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// One slot: its open-call permits and its worker.
 type Held = Arc<(Arc<Semaphore>, tokio::sync::Mutex<Slot>)>;
+
+/// Where a live worker is, for the node's cap (`procs::tend`): out of any slot; in a stage's slot
+/// whose calls hold permits of `room` (`depth` in all; none before its first call), last called
+/// `since`; or stopped idle there by the cap, its slot starting a new one at its next call.
+#[derive(Default)]
+pub(crate) enum Use {
+    #[default]
+    Taken,
+    Slot { room: Option<(Weak<Semaphore>, usize)>, since: Instant },
+    Stopped,
+}
+
+impl Use {
+    /// Since when it waits in its slot with no call open there.
+    pub(crate) fn idle(&self) -> Option<Instant> {
+        let Use::Slot { room, since } = self else { return None };
+        let free = |r: &(Weak<Semaphore>, usize)| r.0.upgrade().is_none_or(|s| s.available_permits() == r.1);
+        room.as_ref().is_none_or(free).then_some(*since)
+    }
+}
+
+impl Tag {
+    /// A stage's slot holds it, and a call takes `room` there; false once the cap stopped it.
+    fn enter(&self, room: Option<(&Arc<Semaphore>, u32)>) -> bool {
+        let mut using = self.using.lock().unwrap();
+        let up = !matches!(*using, Use::Stopped);
+        if up {
+            let room = room.map(|(s, n)| (Arc::downgrade(s), n as usize));
+            *using = Use::Slot { room, since: Instant::now() };
+        }
+        up
+    }
+
+    /// Stops it while it waits in its slot with no call (the node's cap, `procs::tend`).
+    pub(crate) fn stop_idle(&self) {
+        let mut using = self.using.lock().unwrap();
+        if using.idle().is_some() && (*using = Use::Stopped, self.kill_mark()).1 {
+            self.signal(libc::SIGKILL);
+        }
+    }
+}
 
 /// A stage's worker slots. `call` (K2) gives each call its own stream on the next slot with room,
 /// at most `depth` per slot. A slot whose worker was lost gets a new one from `spawn` before its
@@ -73,7 +115,7 @@ struct Slot {
     held: Arc<Mutex<BTreeSet<Key>>>,
     /// Its worker while it starts (`Slots::starting`): the first call waits for it.
     starting: Option<tokio::task::JoinHandle<Result<Worker>>>,
-    lazy: bool, // its worker starts at its first call (`Slots::lazy`)
+    lazy: bool, // its worker starts at its first call (`Slots::starting`)
 }
 
 impl Slot {
@@ -84,17 +126,14 @@ impl Slot {
 }
 
 impl<'a> Slots<'a> {
-    /// `n` slots whose workers start in the background, so the lease reads its input meanwhile; a
-    /// failed start fails the slot's first call with its error, and the slot stays down.
-    pub(crate) fn starting(n: usize, start: Start) -> Slots<'a> {
-        let slot = |_| Slot { starting: Some(tokio::spawn(start())), ..Slot::new(None, None) };
+    /// `n` slots, the first `warm` of whose workers start in the background, so the lease reads its
+    /// input meanwhile (a failed start fails the slot's first call with its error, and the slot
+    /// stays down); the others start at their first call, so a stage that only hits starts none.
+    pub(crate) fn starting(n: usize, warm: usize, start: Start) -> Slots<'a> {
+        let begun = || tokio::spawn(start().map(|w| w.inspect(|w| _ = w.tag.enter(None))));
+        let slot = |i| Slot { starting: (i < warm).then(&begun), lazy: i >= warm, ..Slot::default() };
         let slots: Vec<Slot> = (0..n).map(slot).collect();
         Slots::of(slots.into_iter(), Some(start))
-    }
-
-    /// `n` slots whose workers start at their first call, so a stage that only hits starts none.
-    pub(crate) fn lazy(n: usize, start: Start) -> Slots<'a> {
-        Slots::of((0..n).map(|_| Slot { lazy: true, ..Slot::default() }), Some(start))
     }
 
     /// Slots over worker links with no process: test fakes, and `drivers::refusing`.
@@ -144,13 +183,9 @@ impl<'a> Slots<'a> {
         if self.slots.read().unwrap().len() >= target {
             return;
         }
-        let _one = self.growing.lock().await;
+        let (_one, Some(spawn)) = (self.growing.lock().await, &self.spawn) else { return };
         while self.slots.read().unwrap().len() < target {
-            let Some(Ok(worker)) =
-                futures::future::OptionFuture::from(self.spawn.as_ref().map(|s| s())).await
-            else {
-                return;
-            };
+            let Ok(worker) = spawn().await else { return };
             let semaphore = Arc::new(Semaphore::new(self.depth as usize));
             let slot = (semaphore, tokio::sync::Mutex::new(Slot::new(None, Some(worker))));
             self.slots.write().unwrap().push(Arc::new(slot));
@@ -227,7 +262,7 @@ impl<'a> Slots<'a> {
         call: Option<Msg>,
         turn: Option<Turn>,
     ) -> Result<CallStream> {
-        let (i, permit) = self.room().await?;
+        let (i, _permit) = self.room().await?;
         let sent = turn.map(|t| (t.roomed.send(()).ok(), t.sent).1);
         let (link, lost, tag, held) = {
             let cell = self.slot(i);
@@ -242,8 +277,10 @@ impl<'a> Slots<'a> {
                     Err(e) => return Err((slot.down = Some(e.to_string()), e).1),
                 }
             }
-            if slot.lost.load(Relaxed) {
-                self.respawn(&mut slot).await;
+            let room = || Some((&cell.0, self.depth));
+            if slot.worker.as_ref().is_some_and(|w| !w.tag.enter(room())) || slot.lost.load(Relaxed) {
+                self.respawn(&mut slot).await; // lost, or stopped idle by the node's cap (`procs::tend`)
+                slot.worker.iter().for_each(|w| _ = w.tag.enter(room()));
             }
             let link = slot.link.clone().filter(|_| slot.down.is_none());
             let link = link.ok_or_else(|| Error::Transient("the slot's worker could not start".into()))?;
@@ -271,29 +308,18 @@ impl<'a> Slots<'a> {
         if let Some(s) = sent {
             s.send(()).ok();
         }
-        let done = AtomicBool::new(false);
-        let blobs = self.blobs.clone();
-        let stream = Arc::new(stream);
-        Ok(CallStream {
-            stream,
-            fed: None,
-            lost,
-            tag,
-            done,
-            actor: false,
-            blobs,
-            _permit: permit,
-            _dir: None,
-        })
+        let (done, blobs, stream) = (AtomicBool::new(false), self.blobs.clone(), Arc::new(stream));
+        Ok(CallStream { stream, fed: None, lost, tag, done, actor: false, blobs, _permit, _dir: None })
     }
 
-    /// The first slot from the round-robin start that has room, else a wait on the start slot.
+    /// The first slot from the round-robin start that has room, one whose worker is up before one
+    /// whose worker is not (not started, or stopped by the cap); else a wait on the start slot.
     pub(crate) async fn room(&self) -> Result<(usize, OwnedSemaphorePermit)> {
         self.grow().await;
         let n = self.slots.read().unwrap().len();
         let start = self.next.fetch_add(1, Relaxed);
-        let (mut open, mut why) = (vec![], None);
-        for i in (0..n).map(|k| (start + k) % n) {
+        let (mut open, mut why, order) = (vec![], None, (0..n).map(|k| (start + k) % n));
+        for (cold, i) in order.clone().map(|i| (false, i)).chain(order.map(|i| (true, i))) {
             let cell = self.slot(i);
             let mut slot = cell.1.lock().await;
             if slot.down.is_some() {
@@ -305,6 +331,10 @@ impl<'a> Slots<'a> {
                     slot.worker.take().map(|w| tokio::spawn(w.kill()));
                     slot.down = Some("its worker drained".into());
                 }
+                continue;
+            }
+            let stopped = |w: &Worker| matches!(*w.tag.using.lock().unwrap(), Use::Stopped);
+            if cold != (slot.lazy || slot.worker.as_ref().is_some_and(stopped)) {
                 continue;
             }
             drop(slot);

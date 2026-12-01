@@ -23,8 +23,8 @@ use std::sync::Arc;
 
 /// A view whose live inputs' schemas come from their first rows when the lease starts before
 /// their first commit (a view over an output of the same job): events wait, up to `HELD` bytes,
-/// until every live input has one; an input that ends without rows reads as `_id`, `_pos`, and
-/// as NULL each other column the SQL names (as the coordinator plans it, `classify::missing`).
+/// until every live input has one. An input that ends without rows (`_id`, `_pos`), or of record types
+/// (`__fg_type`) under a `Table.of(T)` view, reads a column the SQL names that it lacks as NULL.
 pub(crate) struct LazyView {
     pub(crate) tables: Vec<TableId>,
     pub(crate) pending: Option<Pending>,
@@ -59,7 +59,8 @@ impl LazyView {
         };
         let mut live: Vec<(String, SchemaRef)> =
             p.live.into_iter().map(|(n, s)| (n, s.expect("known"))).collect();
-        let open: Vec<String> = live.iter().filter(|l| l.1 == ids()).map(|l| l.0.clone()).collect();
+        let of = |s: &Schema| fg_store::classify::is_of(&p.sql) && s.column_with_name("__fg_type").is_some();
+        let open: Vec<_> = live.iter().filter(|l| l.1 == ids() || of(&l.1)).map(|l| l.0.clone()).collect();
         while let Err(e) = crate::zset::Linear::plan(&p.ctx, &p.sql, &live).await {
             let Some((t, name)) = fg_store::classify::missing(&e, &open) else { break };
             let k = live.iter().position(|l| l.0 == t).expect("an open input");

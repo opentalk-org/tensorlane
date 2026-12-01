@@ -10,6 +10,7 @@ import tarfile
 import types
 
 import blake3
+import cloudpickle
 import pyarrow as pa
 import pytest
 
@@ -184,7 +185,9 @@ def test_a_blob_keeps_its_file_name_through_encode_and_decode(tmp_path):
     )
 
 
-SCRIPT = """import sys
+SCRIPT = """import dataclasses
+import functools
+import sys
 import threading
 
 if True:
@@ -212,15 +215,35 @@ def show(job):
 
 
 job = sys.argv[1]
+
+
+@dataclasses.dataclass
+class D:
+    a: int
+
+
+@functools.cache
+def fib(n):
+    return n if n < 2 else fib(n - 1) + fib(n - 2)
+
+
+def g(x):
+    return D(fib(x))
 """
+
+
+def launch(src: pathlib.Path, monkeypatch) -> types.ModuleType:
+    """`src` run as a client's `__main__`, as each launch makes it anew."""
+    main = types.ModuleType("__main__")
+    vars(main).update(runpy.run_path(str(src), run_name="__main__"))
+    monkeypatch.setitem(sys.modules, "__main__", main)
+    return main
 
 
 def test_a_main_script_ships_what_its_ops_reach_as_values(tmp_path, monkeypatch):
     (src := tmp_path / "script.py").write_text(SCRIPT)
     monkeypatch.setattr(sys, "argv", ["script.py", "5"])
-    main = types.ModuleType("__main__")
-    vars(main).update(runpy.run_path(str(src), run_name="__main__"))
-    monkeypatch.setitem(sys.modules, "__main__", main)
+    main = launch(src, monkeypatch)
     shipped = blob._script([fg.op(main.f)])
     monkeypatch.setattr(sys, "argv", ["worker"])  # a worker has no client argv; nothing reads it
     space = {}
@@ -228,3 +251,18 @@ def test_a_main_script_ships_what_its_ops_reach_as_values(tmp_path, monkeypatch)
     assert space["f"](1) == 6 and not {"N", "LOCK", "show", "job"} & space.keys(), sorted(space)
     pytest.raises(TypeError, blob._script, [fg.op(main.locked)]).match("'locked' reads 'LOCK'")
     assert blob._script([fg.op(main.outer())]) is None, "a nested op ships pickled, not its maker"
+
+
+def test_a_main_script_ships_its_cache_helpers_as_the_same_bytes_each_launch(tmp_path, monkeypatch):
+    (src := tmp_path / "script.py").write_text(SCRIPT)
+    monkeypatch.setattr(sys, "argv", ["script.py", "5"])
+    first = blob._script([fg.op(launch(src, monkeypatch).g)])
+    main = launch(src, monkeypatch)
+    assert blob._script([fg.op(main.g)]) == first, "a rerun ships the same bundle, so it uploads none"
+    tracker = cloudpickle.cloudpickle._DYNAMIC_CLASS_TRACKER_BY_CLASS[main.D].encode()
+    entry = blob._dumps(lambda x, d=main.D: d(x))  # what an `Op.entry` `pickle=` holds
+    assert tracker in first and tracker in entry, "one id in every pickle: a worker loads `D` once"
+    monkeypatch.setitem(sys.modules, "__main__", types.ModuleType("__main__"))  # a worker's lacks `fib`
+    space = {}
+    exec(first, space)  # noqa: S102 (loads the script's part as a worker imports it)
+    assert space["g"](10) == space["D"](55), "the recursive `functools.cache` helper ships by value"

@@ -125,6 +125,28 @@ async fn a_failed_lease_fails_its_job() {
 }
 
 #[tokio::test]
+async fn a_job_whose_store_is_lost_settles_failed_within_one_outage() {
+    // Every store request fails "unavailable": the job's failure records (its `fg.errors` row,
+    // bundle, job record) pay one `OUTAGE` in all, not one each, and `wait` then hears the reason.
+    let (c, store) = coordinator().await;
+    let job = run(&c).await;
+    let (stream, l) = lease(&node(&c).await).await;
+    for op in [fg_testkit::Op::Put, fg_testkit::Op::Get, fg_testkit::Op::Head] {
+        store.faults.inject(op, "", fg_testkit::Action::Unavailable);
+    }
+    use fg_model::wire::{Ended, ErrorKind, Failure, Outcome};
+    let outcome = Outcome::Failed(Failure { kind: ErrorKind::Failed, message: "S3 is gone".into() });
+    stream.send(Msg::Ended(Ended { generation: l.generation, last: vec![], outcome })).await.unwrap();
+    let within = fg_store::tables::OUTAGE.deadline + std::time::Duration::from_secs(5);
+    let status = c.0.status(job, crate::control::Wait::End);
+    let settled = tokio::time::timeout(within, status).await.expect("settled within one outage");
+    let (state, why) = settled.unwrap();
+    assert_eq!(state, fg_model::record::JobState::Failed);
+    let why = why.unwrap();
+    assert!(why.contains("S3 is gone"), "the lease's failure is the reason: {why}");
+}
+
+#[tokio::test]
 async fn a_round_naming_a_retired_pack_is_refused_for_a_rewrite() {
     let (c, _store) = coordinator().await;
     run(&c).await;

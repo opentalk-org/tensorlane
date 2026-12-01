@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use fg_model::ids::TableId;
 use fg_model::{Error, Result};
-use futures::stream::{BoxStream, StreamExt, TryStreamExt};
+use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt,
@@ -87,13 +87,23 @@ impl ObjectStore for Router {
         &self,
         paths: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
+        // One delete stream per store and 1,000 keys, so each stays one DeleteObjects call.
         let router = self.clone();
-        paths
-            .and_then(move |p| {
+        let split = move |keys: Vec<Path>| {
+            let mut stores: Vec<(Arc<dyn ObjectStore>, Vec<Path>)> = vec![];
+            for p in keys {
                 let s = router.of(&p);
-                async move { s.delete(&p).await.map(|()| p) }
-            })
-            .boxed()
+                match stores.iter_mut().find(|(t, _)| Arc::ptr_eq(t, &s)) {
+                    Some((_, keys)) => keys.push(p),
+                    None => stores.push((s, vec![p])),
+                }
+            }
+            let one = |(s, keys): (Arc<dyn ObjectStore>, Vec<Path>)| {
+                s.delete_stream(stream::iter(keys).map(Ok).boxed())
+            };
+            stream::iter(stores.into_iter().map(one)).flatten()
+        };
+        paths.try_chunks(1_000).map_err(|e| e.1).map_ok(split).try_flatten().boxed()
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {

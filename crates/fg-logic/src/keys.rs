@@ -98,6 +98,25 @@ pub fn recipe_at(recipe: Key, streams: &[Key]) -> Key {
     if streams.is_empty() { recipe } else { Key::derive(Domain::Cell, &parts) }
 }
 
+/// The current recipes (`recipes`) of the columns of `over` that a 1→N op's `params` read, by
+/// column name: its recipe as read takes them after its streams (`recipe_at`), so redefining a
+/// column it reads re-opens what it expanded, though the input's Lance version stays.
+pub fn read_recipes<'a>(
+    params: impl IntoIterator<Item = &'a Param>,
+    over: TableId,
+    recipes: &[fg_model::record::Recipe],
+) -> Vec<Key> {
+    let mut leaves = vec![];
+    params.into_iter().for_each(|p| p.leaves(&mut leaves));
+    let reads = |r: &&fg_model::record::Recipe| {
+        let named = |l: &&Param| matches!(l, Param::Column { column, .. } if *column == r.column_name);
+        r.table_id == over && leaves.iter().any(named)
+    };
+    let mut read: Vec<_> = recipes.iter().filter(reads).collect();
+    read.sort_by(|a, b| a.column_name.cmp(&b.column_name));
+    read.into_iter().map(|r| r.recipe).collect()
+}
+
 /// The call key of bucket `b` of a `by=` call (K19).
 pub fn bucket_key(call: &Key, b: u32) -> Key {
     Key::derive(Domain::Cell, &[&call.0, b"bucket", &b.to_le_bytes()])

@@ -44,5 +44,7 @@ A node must reclaim per-call temporary directories after termination without rel
 
 Generation fencing and publication acknowledgements prevent stale lease work from being accepted through the ordinary commit path. Replay/checkpoints reconstruct streaming and actor execution. Those mechanisms do not prove exactly-once Python execution or transactional rollback of network/file side effects. A process killed abruptly cannot reliably run Python cleanup.
 
+A store write that finds the store unavailable is retried for at most 15 s from its first attempt, the store client's own retries included, plus at most one attempt of 5 s in flight (`stage::OUTAGE`, `ATTEMPT`); then the job that needed it fails with the store's error. A write that used up that deadline marks the store lost until a write lands: meanwhile each write is tried once, so a lost store fails its jobs within the deadline plus a few seconds, and `Job.wait` reports the reason (to stderr when the store could not hold its record).
+
 A failed multi-step metadata mutation can leave earlier storage effects even when later catalog work fails. Do not rely on whole-operation rollback across storage and catalog updates.
 

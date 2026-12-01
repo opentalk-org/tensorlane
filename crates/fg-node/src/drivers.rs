@@ -154,8 +154,7 @@ async fn worker_slots(node: &Node, lease: &Lease, op: &OpSpec, n: usize) -> Resu
         let (procs, lang, at) = (procs.clone(), lang.clone(), at.clone());
         Box::pin(async move { procs.take_in(&lang, &launched(&at).await?).await })
     });
-    let new = if lazy { Slots::lazy } else { Slots::starting };
-    let slots = new(n.max(1), start).depth(op.exec.concurrency.max(1) * 4);
+    let slots = Slots::starting(n.max(1), usize::from(!lazy), start).depth(op.exec.concurrency.max(1) * 4);
     let slots = slots.blobs(node.store.clone(), node.puts.clone()).tmp(host.tmp.clone());
     let slots = slots.pooled(node.procs.clone());
     Ok(slots.gate(host.gate.clone()).scaled(node.procs.shared.clone(), name))

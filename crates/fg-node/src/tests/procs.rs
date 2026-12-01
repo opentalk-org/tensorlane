@@ -184,7 +184,7 @@ async fn starting_slots_start_their_workers_in_the_background() {
         let (p, g) = (p.clone(), g.clone());
         Box::pin(async move { (g.acquire_owned().await.map(|p| p.forget()), p.take("t").await).1 })
     });
-    let slots = Slots::starting(2, start); // returns while neither worker may start yet
+    let slots = Slots::starting(2, 2, start); // returns while neither worker may start yet
     gate.add_permits(2);
     let back = slots.release().await;
     assert_eq!(back.iter().map(|w| w.1).collect::<Vec<_>>(), [true, true], "release waits for them");
@@ -236,4 +236,50 @@ async fn idle_workers_exit_with_no_lease_and_one_process_keeps_one_cap() {
         node.give(node.take_in("t", &launch(n)).await.unwrap());
         assert!(registered.iter().map(|n| n.tags().len()).sum::<usize>() <= 2, "after {n}");
     }
+}
+
+fn a_call() -> fg_model::wire::Call {
+    crate::stamp::call(&OpSpec::new("f", Key([1; 16]), "t", "m:f"), Key([2; 16]), empty(), &[])
+}
+
+/// A call on `slots`, echoed by its worker.
+async fn echoed(slots: &Slots<'_>) -> bool {
+    matches!(slots.call(a_call()).await.unwrap().recv().await.unwrap(), Some(Msg::Call(_)))
+}
+
+#[tokio::test]
+async fn workers_idle_in_stage_slots_count_against_the_cap() {
+    // A stage holds its slots' workers between calls until its lease ends, and the implicit workers
+    // of different ops never share one: one job's stages held 157 workers past a cap of 12.
+    let procs = Arc::new(procs(Duration::from_secs(60)).capped(2));
+    let stage = |n: &str, slots: usize, warm: usize| {
+        let (p, launch) = (procs.clone(), Launch { name: Some(n.into()), ..Launch::default() });
+        let start: Start = Box::new(move || {
+            let (p, l) = (p.clone(), launch.clone());
+            Box::pin(async move { p.take_in("t", &l).await })
+        });
+        Slots::starting(slots, warm, start).pooled(procs.clone())
+    };
+    // Calls one at a time on a stage of two slots reuse its one worker up.
+    let two = stage("h", 2, 0);
+    assert!(echoed(&two).await && echoed(&two).await);
+    assert_eq!(procs.workers().iter().filter(|w| w.name == "h").count(), 1, "one worker serves both calls");
+    drop(two);
+    let stages = ["a", "b", "c", "d"].map(|n| stage(n, 1, 0));
+    let busy = stages[3].call(a_call()).await.unwrap(); // a call held open: its worker is never stopped
+    for (slots, n) in stages[..3].iter().zip(["a", "b", "c"]) {
+        assert!(echoed(slots).await, "stage {n} calls");
+        assert!(procs.tags().len() <= 2, "{} live workers after stage {n}, cap 2", procs.tags().len());
+    }
+    assert!(echoed(&stages[0]).await, "a stage whose idle worker was stopped starts another");
+    assert!(procs.tags().len() <= 2 && matches!(busy.recv().await.unwrap(), Some(Msg::Call(_))));
+    // Workers started in the background that never got a call are idle in their slots too.
+    let _started = ["e", "f", "g"].map(|n| stage(n, 1, 1));
+    let all = || procs.shared.tags.lock().unwrap().iter().filter_map(Weak::upgrade).collect::<Vec<_>>();
+    let begun = || all().iter().filter(|t| ["e", "f", "g"].contains(&t.name.as_str())).count();
+    fg_testkit::eventually(Duration::from_secs(10), async || {
+        tend(&[&*procs], 2).await;
+        begun() == 3 && procs.tags().len() <= 2
+    })
+    .await;
 }

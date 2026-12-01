@@ -30,6 +30,11 @@ fn run(op: u8, values: Vec<i64>) -> CellRun {
 }
 
 /// The catalog under test: Postgres when `FG_TEST_PG` names a server, else SQLite.
+/// The DeleteObjects calls since the last take, and the keys they name.
+fn deletes(s: &TempStore) -> (usize, Vec<String>) {
+    let calls: Vec<_> = s.faults.take_requests().into_iter().filter(|r| r.op == Op::Delete).collect();
+    (calls.len(), calls.iter().flat_map(|r| r.keys().map(String::from)).collect())
+}
 async fn catalog(s: &TempStore) -> Result<Catalog> {
     let Ok(url) = std::env::var("FG_TEST_PG") else {
         return Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await;
@@ -110,8 +115,8 @@ async fn sweep_keeps_what_kept_versions_name() -> Result<()> {
     assert_eq!((report.versions_removed, report.blobs_removed), (5, 0), "pack 3 is only marked");
     let left: Vec<u64> = catalog.versions(t).await?.iter().map(|v| v.version).collect();
     assert_eq!(left, [5]);
-    let deleted = s.faults.take_requests().into_iter().filter(|r| r.op == Op::Delete).map(|r| r.path);
-    let mut deleted: Vec<String> = deleted.collect();
+    let (calls, mut deleted) = deletes(&s);
+    assert_eq!(calls, 1, "one DeleteObjects call for every key");
     deleted.sort();
     let manifest = |t: u8, v: u64| format!("tables/{t}/_versions/{}.manifest", u64::MAX - v);
     // Lance 2's small deletion vector is inline in its manifest: no file to delete.
@@ -123,9 +128,7 @@ async fn sweep_keeps_what_kept_versions_name() -> Result<()> {
     let y = crate::sql::query(&store, &catalog, "SELECT y FROM t ORDER BY _pos").await?;
     assert_eq!(y[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().values(), &[10]);
     assert_eq!(sweep(&store, &catalog, &plan).await?.blobs_removed, 1, "marked a sweep ago, still unnamed");
-    let deleted: Vec<String> =
-        s.faults.take_requests().into_iter().filter(|r| r.op == Op::Delete).map(|r| r.path).collect();
-    assert_eq!(deleted, ["blobs/p3.pack"], "packs 1 and 2 are named by location and by hash");
+    assert_eq!(deletes(&s).1, ["blobs/p3.pack"], "packs 1 and 2 are named by location and by hash");
     Ok(())
 }
 

@@ -102,9 +102,9 @@ fn io(path: &Path, e: &std::io::Error) -> Error {
     Error::Failed(format!("live spill {}: {e}", path.display()))
 }
 
-/// An input's table, and whether it is one writer's in-order edge (held back when it is the lone one).
+/// An input's table, and whether it holds: an in-order edge of one writer, or none listed yet (`Push`).
 pub(super) fn lone((i, l): &(&super::Input, &fg_model::lease::LiveInput)) -> (TableId, bool) {
-    (i.table, i.ordered && l.ordered && l.producers.len() == 1)
+    (i.table, i.ordered && l.ordered && l.producers.len() <= 1)
 }
 
 /// Routes `rx` to one queue per input in `tables`, each spilling to `dir` past `budget` bytes; a

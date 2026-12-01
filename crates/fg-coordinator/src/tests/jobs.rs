@@ -315,3 +315,68 @@ async fn a_value_over_a_column_and_its_consumer_on_the_same_table_are_two_target
     );
     assert_eq!(crate::edges::waiting(&plan, &targets), [false, true], "t.z waits for total to commit");
 }
+
+#[tokio::test]
+async fn a_lease_of_a_column_beside_a_value_keeps_the_columns_coverage() {
+    use fg_logic::ir::{GraphSpec, OpSpec};
+    use fg_model::{record::Coverage, wire::{Reply, Rpc}};
+    let (c, _s) = crate::leases::tests::coordinator().await;
+    let t = c.0.catalog.table_id("t").await.unwrap().unwrap();
+    let head = c.0.catalog.head(t).await.unwrap().unwrap();
+    let fragment = c.0.catalog.files(t, head).await.unwrap()[0].id;
+    let (column_name, op_key, files_read) = ("y".to_owned(), Key([7; 16]), format!("f{}", fragment.0));
+    let (table_id, sample, recipe) = (t, None, op_key);
+    let row = Coverage { table_id, fragment, column_name, op_key, files_read, sample, recipe };
+    c.0.catalog.put(&[row]).await.unwrap();
+    let mut g = GraphSpec::default();
+    g.column("t", "y", &OpSpec::new("f", op_key, "python", "m:f"), &["x"]);
+    g.value("total", &OpSpec::new("total", Key([1; 16]), "python", "m:total"), &["t"]);
+    let submit = Box::new(Submit { ir: g.encode(), ..Submit::default() });
+    let Reply::Job(job) = c.control(Rpc::Run(submit), vec![]).await.unwrap().reply else { panic!() };
+    let fleet = c.0.fleet.lock().unwrap();
+    let lease = fleet.waiting.iter().flatten().find(|l| l.job == job).expect("the value runs");
+    assert!(lease.state.coverage.iter().any(|c| c.column_name == "y"), "its covered rows are not run again");
+}
+
+#[tokio::test]
+async fn an_expansion_is_unchanged_until_a_column_it_reads_is_redefined() {
+    use fg_logic::ir::{GraphSpec, Name, Node, OpSpec, Param};
+    use fg_logic::keys::{binding, recipe_at, recipe_key};
+    use fg_model::record::{Args, Coverage, Recipe};
+    let (c, _s) = crate::leases::tests::coordinator().await;
+    let cat = &c.0.catalog;
+    let t = cat.table_id("t").await.unwrap().unwrap();
+    let head = cat.head(t).await.unwrap().unwrap();
+    let lance = facts::lance(cat, &[("t".into(), t, Some(head))]).await.unwrap()[0].1;
+    let (args, column_name) = (Args::default(), "x".to_owned());
+    let recipe = |k: u8, at: i64| Recipe {
+        table_id: t,
+        column_name: column_name.clone(),
+        op_key: Key([k; 16]),
+        job: None,
+        defined: Time(at),
+        args: args.clone(),
+        recipe: Key([k; 16]),
+        removed: None,
+    };
+    cat.put(&[recipe(1, 1)]).await.unwrap(); // `x` as a computed column
+    let (op, kids) = (OpSpec::new("kids", Key([9; 16]), "python", "m:kids"), Name::Rows("kids".into()));
+    let params = BTreeMap::from([("x".to_owned(), Param::Column { column: "x".into(), fields: vec![] })]);
+    let read = recipe_at(recipe_key(&op.op_key, &[0; 16], &binding(params.values())), &[Key([1; 16])]);
+    let (constants, over, id_field) = (Key::default(), Some("t".to_owned()), String::new());
+    let mut graph = GraphSpec::default();
+    graph.nodes.insert(kids.clone(), Node::Rows { op, params, constants, over, id_field, by: None });
+    let (selection, heads, views) = Default::default();
+    let plan = facts::Plan { graph, selection, heads, views };
+    for f in cat.files(t, head).await.unwrap().into_iter().filter(|f| f.column_name.is_none()) {
+        let (column_name, op_key, files_read) = ("kids".to_owned(), Key([9; 16]), format!("v{lance}"));
+        let (table_id, fragment, sample) = (t, f.id, None);
+        let row = Coverage { table_id, fragment, column_name, op_key, files_read, sample, recipe: read };
+        cat.put(&[row]).await.unwrap();
+    }
+    let (at, run) = ((TableId(99), std::slice::from_ref(&kids)), fg_model::rpc::RunOptions::default());
+    let unchanged = || crate::options::unchanged(cat, &plan, at, &run);
+    assert!(unchanged().await.unwrap(), "expanded under the current recipe of the column it reads");
+    cat.put(&[recipe(2, 2)]).await.unwrap(); // redefined: a new recipe, at the same Lance version of t
+    assert!(!unchanged().await.unwrap(), "the expansion runs again");
+}

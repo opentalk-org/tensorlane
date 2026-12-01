@@ -261,7 +261,8 @@ pub(crate) async fn forward(
                 return;
             }
         }
-        if failed || end {
+        // The next message waits until the drivers took these events (a held edge's credit, O-D5).
+        if failed || end || tx.reserve_many(tx.max_capacity()).await.is_err() {
             return;
         }
         let Some(next) = rx.recv().await else { return };

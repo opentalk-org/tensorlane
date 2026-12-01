@@ -11,6 +11,7 @@ import functools
 import importlib
 import inspect
 import math
+import pickle
 import sys
 import typing
 import urllib.parse
@@ -18,7 +19,7 @@ from collections import abc
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal
 
-from fieldgraph import codec, walker
+from fieldgraph import blob, codec, walker
 from fieldgraph.refs import WIRING, Column, Table, Value, _Node, _wired
 
 _STREAMS = {abc.Iterable, abc.Iterator, abc.AsyncIterable, abc.AsyncIterator}
@@ -131,11 +132,13 @@ class Op:
         form += [f"by={by}"] * (by is not None) + [f"name={name}"] * (name is not None)  # identity (fg.ops)
         self.form = " ".join(form).encode()
 
-    @functools.cached_property
+    @property
     def walk(self) -> walker.Walk:
         """The code it reaches, walked at first use (a run or submit), so names defined below the
-        op in its module are found."""
-        return walker.walk(self.fn, None if self.init is None else dict(self.init))
+        op in its module are found, and again once a global it read is rebound (a notebook cell)."""
+        if (w := getattr(self, "_walk", None)) is None or any(g.get(n) is not v for g, n, v in w.read):
+            w = self._walk = walker.walk(self.fn, None if self.init is None else dict(self.init))
+        return w
 
     @property
     def entry(self) -> str:
@@ -150,9 +153,7 @@ class Op:
         options = {"resume": self.resume} if self.resume else {}
         own = qual if hasattr(self.fn, "__qualname__") else None  # a partial's qual names another
         if name is None or own is None:
-            import cloudpickle
-
-            options["pickle"] = base64.urlsafe_b64encode(cloudpickle.dumps(self.fn)).decode()
+            options["pickle"] = base64.urlsafe_b64encode(blob._dumps(self.fn)).decode()
         query = f"?{urllib.parse.urlencode(options)}" if options else ""
         return f"{module_name}:{name or own or '<unnamed>'}{query}"
 
@@ -254,9 +255,7 @@ def load(entry: str) -> Op:
     except AttributeError:
         if pickled is None:
             raise
-        import cloudpickle
-
-        found = cloudpickle.loads(base64.urlsafe_b64decode(pickled))
+        found = pickle.loads(base64.urlsafe_b64decode(pickled))  # noqa: S301 (the job's own code)
     return found if isinstance(found, Op) else op(found, **options)
 
 
@@ -270,12 +269,10 @@ def _named(fn) -> tuple[str, str]:
 
 def _shippable(fn) -> None:
     """Fails naming the closure variable whose value cannot be pickled to ship `fn` to workers."""
-    import cloudpickle
-
     cells = zip(fn.__code__.co_freevars, fn.__closure__ or (), strict=True) if hasattr(fn, "__code__") else ()
     for name, cell in cells:
         try:
-            cloudpickle.dumps(cell.cell_contents)
+            blob._dumps(cell.cell_contents)
         except Exception as e:  # noqa: BLE001 (any pickling failure names the variable)
             raise TypeError(
                 f"{fn.__qualname__}: closure variable {name!r} cannot be pickled to ship it to workers "

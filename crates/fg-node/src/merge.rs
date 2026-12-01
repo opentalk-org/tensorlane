@@ -100,26 +100,23 @@ pub(crate) async fn follow(
     let all = edges.into_iter().map(|(t, cursor, edge)| forward(t, cursor, edge, tx.clone(), deletes(t)));
     let all = futures::future::join_all(all);
     let Some((mut watch, mut notices)) = watch else { return drop(all.await) };
-    let mut forwarding = std::pin::pin!(all);
-    let mut forwarded = false;
-    loop {
-        tokio::select! {
-            _ = &mut forwarding, if !forwarded => forwarded = true,
-            notice = notices.recv() => {
-                let Some(notice) = notice else { return };
-                let edits = watch.edits(&notice).await;
-                let failed = edits.is_err();
-                for ev in edits.map_or_else(|e| vec![Err(e)], |evs| evs.into_iter().map(Ok).collect()) {
-                    if tx.send(ev).await.is_err() {
-                        return;
-                    }
-                }
-                if failed {
+    // Polled together: a forward waiting for the drivers holds channel permits a watch send needs.
+    let forwarding = async { (all.await, std::future::pending::<()>().await) };
+    let watching = async {
+        while let Some(notice) = notices.recv().await {
+            let edits = watch.edits(&notice).await;
+            let failed = edits.is_err();
+            for ev in edits.map_or_else(|e| vec![Err(e)], |evs| evs.into_iter().map(Ok).collect()) {
+                if tx.send(ev).await.is_err() {
                     return;
                 }
             }
+            if failed {
+                return;
+            }
         }
-    }
+    };
+    tokio::select! { _ = forwarding => {}, () = watching => {} }
 }
 
 /// The follow watch (`follow=True`, core-model §5): after the committed read, each notice that

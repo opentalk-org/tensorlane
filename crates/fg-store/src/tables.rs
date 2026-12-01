@@ -38,7 +38,7 @@ use std::sync::Arc;
 pub use crate::commit::{Change, commit, commit_with};
 pub use crate::compact::{Carry, Reinsert, Reshape, reinsert, rename_field, retype, rewrite_all, widen_ids};
 pub(crate) use crate::lancefile::{deletions, open, read, read_columns, read_file};
-pub use crate::stage::{Base, Bases, Staged, stage};
+pub use crate::stage::{Base, Bases, OUTAGE, Staged, stage};
 pub(crate) use crate::versions::{Jobs, lance_version};
 pub use crate::versions::{VersionDiff, addressed, scan_after, take, version_diff};
 

@@ -192,27 +192,28 @@ impl Blocks {
         Ok((row, (Counter::Block(id).name(), CHUNK + 1)))
     }
 
-    /// The rows of the system and op output tables not made yet, to ride a submit's transaction
-    /// (`defer_with`).
-    pub(crate) async fn system_rows(&self) -> Result<(Edits, Vec<(String, u64)>)> {
-        let (mut edits, mut counters) = (vec![], vec![]);
+    /// The rows of the op output tables not made yet, to ride a submit's transaction, and (not
+    /// logged) the system tables' and every counter, applied with it (`defer_with`): a table's first
+    /// manifest carries its row, and one never written is not logged (contracts.md §8.16).
+    pub(crate) async fn system_rows(&self) -> Result<(Edits, Record)> {
+        let (mut edits, mut unlogged) = (vec![], Record::default());
         let mut q = self.unrecorded.lock().await;
         let ops: Vec<TableId> = q.made.iter().filter(|r| r.1.kind == TableKind::Op).map(|r| *r.0).collect();
         for (t, row) in ops.into_iter().filter_map(|t| q.made.remove_entry(&t)) {
             (
                 edits.push((t, fg_store::reconcile::CatalogEdit::Table(row))),
-                counters.push((Counter::Block(t).name(), CHUNK + 1)),
+                unlogged.counters.push((Counter::Block(t).name(), CHUNK + 1)),
             );
         }
         drop(q);
         for name in [fg_store::system::ERRORS, fg_store::system::CALLS, fg_store::system::LOGS] {
             if self.catalog.table_id(name).await?.is_none() {
                 let (row, counter) = self.make(name, TableKind::System).await?;
-                edits.push((row.id, fg_store::reconcile::CatalogEdit::Table(row)));
-                counters.push(counter);
+                unlogged.edits.push((row.id, fg_store::reconcile::CatalogEdit::Table(row)));
+                unlogged.counters.push(counter);
             }
         }
-        Ok((edits, counters))
+        Ok((edits, unlogged))
     }
 
     pub async fn job(&self) -> Result<JobId> {
@@ -316,29 +317,30 @@ pub(crate) async fn edit(s: &crate::Shared, edits: Edits) -> Result<()> {
 /// Applies `edits` (a submit's rows and recipes) to the catalog now, with no store request:
 /// the next round records them in its manifests, else the edit log within `UNRECORDED_FOR`.
 pub(crate) async fn defer(s: &crate::Shared, edits: Edits) -> Result<()> {
-    defer_with(s, edits, vec![]).await
+    defer_with(s, edits, Record::default()).await
 }
 
-/// `defer`, raising `counters` in the same transaction (tables made with the edits).
-pub(crate) async fn defer_with(s: &crate::Shared, edits: Edits, counters: Vec<(String, u64)>) -> Result<()> {
-    queue(s, edits, counters, Some(std::time::Instant::now())).await
+/// `defer`, applying `unlogged` (counters, rows of tables made with the edits) in the same transaction.
+pub(crate) async fn defer_with(s: &crate::Shared, edits: Edits, unlogged: Record) -> Result<()> {
+    queue(s, edits, unlogged, Some(std::time::Instant::now())).await
 }
 
 /// `defer` with no deadline, for a job that ran nothing (requests.md `run.warm`: no PUT): the next
 /// round, log flush or snapshot records its rows, which the catalog holds meanwhile.
 pub(crate) async fn hold(s: &crate::Shared, edits: Edits) -> Result<()> {
-    queue(s, edits, vec![], None).await
+    queue(s, edits, Record::default(), None).await
 }
 
 async fn queue(
     s: &crate::Shared,
     edits: Edits,
-    counters: Vec<(String, u64)>,
+    mut applied: Record,
     due: Option<std::time::Instant>,
 ) -> Result<()> {
     let full = {
         let mut q = s.blocks.unrecorded.lock().await; // applied and queued in one order
-        s.catalog.commit(&Record { edits: edits.clone(), counters, ..Default::default() }).await?;
+        applied.edits.extend(edits.iter().cloned());
+        s.catalog.commit(&applied).await?;
         q.since = q.since.or(due);
         q.edits.extend(edits);
         q.edits.len() > UNRECORDED
@@ -349,7 +351,7 @@ async fn queue(
 /// Makes table `t` now if `Blocks::defined` made it and no round carried it (a define of no rows).
 pub(crate) async fn make(s: &crate::Shared, t: TableId) -> Result<()> {
     let Some(row) = s.blocks.unrecorded.lock().await.made.remove(&t) else { return Ok(()) };
-    let counters = vec![(Counter::Block(t).name(), CHUNK + 1)];
+    let counters = Record { counters: vec![(Counter::Block(t).name(), CHUNK + 1)], ..Default::default() };
     defer_with(s, vec![(t, fg_store::reconcile::CatalogEdit::Table(row))], counters).await
 }
 

@@ -41,6 +41,31 @@ async fn an_arrival_order_input_ends_after_every_writer() {
     assert_eq!(released(&mut events, 2000).await, (vec![], true));
 }
 
+#[tokio::test]
+async fn a_live_edge_takes_its_next_message_once_the_drivers_took_the_last_ones_events() {
+    let ((tx, rx), (out, mut events)) = (mpsc::channel(8), mpsc::channel(8));
+    let live = live::Live { rx, writers: vec![GenId(1)], ordered: false, marks: false };
+    tokio::spawn(merge::follow(vec![(TableId(1), None, live::Edge::new(live, None, false))], out, None));
+    let batch = |p: i64| Ok((GenId(1), Msg::Rows { batch: rows(&["r"], &[p]), file: FileId(9) }));
+    for p in 0..3 {
+        tx.send(batch(p)).await.unwrap();
+    }
+    let all_taken = async || {
+        while tx.capacity() < 8 {
+            tokio::task::yield_now().await;
+        }
+    };
+    // Nobody takes the events: one message goes on, the rest stay in the inbox (with their credit).
+    let short = std::time::Duration::from_millis(300);
+    assert!(tokio::time::timeout(short, all_taken()).await.is_err(), "it waits for the drivers");
+    let mut seen = vec![];
+    while seen.len() < 3 {
+        let Some(Ok(ev)) = events.recv().await else { panic!("the edge ended") };
+        seen.extend(pos_values(ev.msg.batch().unwrap()["_pos"].as_ref()));
+    }
+    assert_eq!(seen, [0, 1, 2], "taken, the next ones go on in order");
+}
+
 /// The positions the merge releases up to its failure, and that failure; `None`: it ended.
 async fn until_failed(
     events: &mut mpsc::Receiver<Result<crate::engine::Event>>,
@@ -176,6 +201,21 @@ async fn a_lone_in_order_input_of_one_writer_holds_its_edge_credit_until_its_row
     };
     tokio::time::timeout(ten, back).await.expect("taken, the credit comes back");
     drop((edge, forward));
+}
+
+#[test]
+fn an_in_order_input_holds_its_writer_whichever_lease_was_granted_first() {
+    let skip = Default::default();
+    let input = super::super::Input { table: TableId(1), ordered: true, columns: None, skip };
+    let listed = |n: u64| fg_model::lease::LiveInput {
+        table: TableId(1),
+        ordered: true,
+        producers: (0..n).map(|g| (GenId(g), String::new())).collect(),
+    };
+    // A reader granted before its writer lists no producer: the writer comes later by `Push`.
+    assert_eq!(lone(&(&input, &listed(0))), (TableId(1), true), "granted first, it holds");
+    assert_eq!(lone(&(&input, &listed(1))), (TableId(1), true), "granted after its writer");
+    assert_eq!(lone(&(&input, &listed(2))), (TableId(1), false), "several writers: it spills");
 }
 
 #[tokio::test]

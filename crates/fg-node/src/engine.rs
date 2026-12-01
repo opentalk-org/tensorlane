@@ -27,7 +27,7 @@ pub use fg_model::wire::Lease;
 
 /// Idle workers exit after this long.
 const IDLE: Duration = Duration::from_secs(60);
-/// Messages queued for the follower push.
+/// Messages a sibling table's push queues before the coordinator names its followers (`answer`).
 const QUEUE: usize = 64;
 
 /// A table a driver reads: in `_pos` order or in arrival order, and the columns it needs.
@@ -224,14 +224,14 @@ impl Node {
         let at = (lease.generation, lease.table);
         // Each table the lease writes pushes its rows to its own followers (O-D5).
         let (mut pushes, mut followers) = (vec![], BTreeMap::new());
-        let mut edge = |table: TableId, out: mpsc::Sender<Msg>| {
-            let ((rows, pushed), (to, set)) = (mpsc::channel(QUEUE), mpsc::channel(QUEUE));
+        let mut edge = |table: TableId, out: mpsc::Sender<Msg>, queue: usize| {
+            let ((rows, pushed), (to, set)) = (mpsc::channel(queue), mpsc::channel(QUEUE));
             let dial = Arc::new(crate::upload::dial);
             pushes.push(tokio::spawn(crate::upload::push((at.0, table), dial, pushed, set, out)));
             followers.insert(table, to);
             rows
         };
-        let rows = edge(lease.table, out);
+        let rows = edge(lease.table, out, 1); // its followers are known: the edge credit holds the rest
         // A loop component's lease writes its other members' tables too, and routes their rows.
         let writes: BTreeSet<TableId> = drivers.iter().filter_map(|d| d.writes()).collect();
         let mut others = vec![];
@@ -257,7 +257,7 @@ impl Node {
         // The fg.calls sibling has no followers, so no push.
         let mut push = |p: &Publisher| match p.errors_to {
             Some(_) => mpsc::channel(1).0,
-            None => edge(p.table(), mpsc::channel(1).0),
+            None => edge(p.table(), mpsc::channel(1).0, QUEUE),
         };
         let others = others.into_iter().map(|p| (push(&p), p));
         sink.tables(others.map(|(e, p)| (p, e)).collect(), internal);

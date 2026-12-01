@@ -63,3 +63,31 @@ fn a_fragment_whose_read_column_moved_is_expanded_again() {
     reuse.moved(7, &[(FileId(5), read)]);
     assert!(!reuse.skip(FileId(5), "a"), "the values it read moved: its parents run again");
 }
+
+#[test]
+fn a_redefined_read_column_reopens_its_expansion() {
+    use fg_model::record::{Recipe, Time};
+    let s = spec();
+    let binding = fg_logic::keys::binding(s.params.iter().map(|p| &p.1));
+    let mine = fg_logic::keys::recipe_key(&s.op.op_key, &[], &binding);
+    let column_name = "x".to_owned(); // the column `spec` reads, computed on table 1
+    let recipe = |k: u8| Recipe {
+        table_id: TableId(1),
+        column_name: column_name.clone(),
+        op_key: Key([k; 16]),
+        job: None,
+        defined: Time(0),
+        args: Default::default(),
+        recipe: Key([k; 16]),
+        removed: None,
+    };
+    let at = |expanded: Key, current: u8| {
+        let mut lease = lease(expanded);
+        lease.state.recipes = vec![recipe(current)];
+        Reuse::of(&lease, &s).skip(FileId(5), "a")
+    };
+    let read = fg_logic::keys::recipe_at(mine, &[Key([4; 16])]);
+    assert!(at(read, 4), "expanded under the current recipe of the column it reads");
+    assert!(!at(read, 5), "that column redefined at the same Lance version: its parents run again");
+    assert!(!at(mine, 4), "expanded before it was a computed column");
+}

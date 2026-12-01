@@ -254,12 +254,18 @@ def test_closures_and_lambdas_ship_to_workers(p, reopen, tmp_path):
 
 
 # Scripts whose top level a worker once ran again: workers get only what the ops reach, as the
-# client had it, so a def under `if`, an argv value and a top-level `p.run` all work unguarded.
+# client had it, so a def under `if`, an argv value, a top-level `p.run` and a recursive
+# `functools.cache` helper all work unguarded.
 SCRIPTS = {
     "def_under_if": "if True:\n\n    def inc(x: int) -> int:\n        return x + 1\n",
     "argv_read_by_the_op": "import sys\n\nSTEP = int(sys.argv[1])\n\n\n"
     "def inc(x: int) -> int:\n    return x + STEP\n",
     "top_level_run": "def inc(x: int) -> int:\n    return x + 1\n\n\ndef show(job):\n    print(job.status)\n",
+    "cached_helper": "import functools\n\n\n@functools.cache\ndef one(n: int) -> int:\n"
+    "    return 1 if n < 1 else one(n - 1)\n\n\ndef inc(x: int) -> int:\n    return x + one(3)\n",
+    "logger_and_enum": "import enum\nimport logging\n\nLOG = logging.getLogger('ops')\n\n\n"
+    "class Step(enum.Enum):\n    ONE = 1\n\n\nSTEP = Step.ONE\n\n\n"
+    "def inc(x: int) -> int:\n    LOG.debug('inc %s', x)\n    return x + STEP.value\n",
 }
 
 
@@ -278,6 +284,24 @@ def test_a_script_ships_only_what_its_ops_reach(label, reopen, tmp_path):
     assert run_script(script, tmp_path, args=["1"]).split("\n")[-2] == "succeeded [1, 2]"
 
 
+def test_a_script_global_an_op_reads_keys_it_by_value(p, reopen, tmp_path):
+    p.table("t", [{"id": str(i), "x": i} for i in range(2)])
+    script = (
+        reopen
+        + SCRIPTS["argv_read_by_the_op"]
+        + textwrap.dedent("""\
+        t = p.table("t")
+        t["y"] = fg.op(inc)(t.x)
+        print(p.run(t.y).wait(60).status, p.get(t.y))
+        STEP += 10  # a notebook cell rebinding it: the next run in this process recomputes
+        print(p.run(t.y).wait(60).status, p.get(t.y))
+        """)
+    )
+    runs = [run_script(script, tmp_path, args=[step]).split("\n")[-3:-1] for step in "121"]
+    one = ["succeeded [1, 2]", "succeeded [11, 12]"]
+    assert runs == [one, ["succeeded [2, 3]", "succeeded [12, 13]"], one], "argv 2 and a rebinding recompute"
+
+
 def test_a_script_value_an_op_reaches_that_cannot_ship_fails_before_submit(p, reopen, tmp_path):
     script = reopen + textwrap.dedent("""\
         import threading
@@ -291,8 +315,8 @@ def test_a_script_value_an_op_reaches_that_cannot_ship_fails_before_submit(p, re
 
 
         t = p.table("t", [{"id": "a", "x": 1}])
-        t["y"] = fg.op(locked)(t.x)
-        try:
+        try:  # its key reads LOCK by value, so the definition fails
+            t["y"] = fg.op(locked)(t.x)
             p.run(t.y)
         except TypeError as e:
             print("refused:", e)

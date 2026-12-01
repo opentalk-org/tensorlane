@@ -36,6 +36,12 @@ pub struct Request {
     pub path: String,
     pub range: Range<u64>,
 }
+impl Request {
+    /// The keys it names: its path, or a DeleteObjects call's keys, space-separated in `path`.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.path.split(' ')
+    }
+}
 #[derive(Debug, Default)]
 struct Shared {
     rules: Mutex<Vec<(Op, String, Action)>>,
@@ -74,15 +80,12 @@ impl FaultStore {
         let hit = |r: &&(Op, String, Action)| r.0 == op && path.as_ref().starts_with(&r.1);
         self.rules().iter().find(hit).map(|r| r.2)
     }
-    fn record(&self, op: Op, path: &Path, range: Range<u64>) {
-        let path = path.as_ref().to_owned();
+    fn record(&self, op: Op, path: &str, range: Range<u64>) {
+        let path = path.to_owned();
         self.s.log.lock().unwrap().push(Request { op, path, range });
     }
-    async fn call<T, F, R>(&self, op: Op, path: &Path, f: F, range: R) -> Result<T>
-    where
-        F: Future<Output = Result<T>>,
-        R: FnOnce(&T) -> Range<u64>,
-    {
+    /// The error a rule injects into `op` on `path`, after its block or delay.
+    async fn fault(&self, op: Op, path: &Path) -> Option<Error> {
         let mut rule = self.rule(op, path);
         if rule == Some(Action::Block) {
             // Held until its rule changes, then the new rule applies: a held request can fail.
@@ -94,7 +97,7 @@ impl FaultStore {
             self.s.blocked.fetch_sub(1, SeqCst);
         }
         let (store, source, p) = ("S3", format!("injected {rule:?}").into(), path.to_string());
-        let error = match rule {
+        match rule {
             None | Some(Action::Block) => None,
             Some(Action::Delay(d)) => {
                 tokio::time::sleep(d).await;
@@ -103,14 +106,20 @@ impl FaultStore {
             Some(Action::Unavailable) => Some(Error::Generic { store, source }),
             Some(Action::Deny) => Some(Error::PermissionDenied { path: p, source }),
             Some(Action::NotFound) => Some(Error::NotFound { path: p, source }),
-        };
-        if let Some(error) = error {
-            self.record(op, path, 0..0);
+        }
+    }
+    async fn call<T, F, R>(&self, op: Op, path: &Path, f: F, range: R) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+        R: FnOnce(&T) -> Range<u64>,
+    {
+        if let Some(error) = self.fault(op, path).await {
+            self.record(op, path.as_ref(), 0..0);
             return Err(error);
         }
         // A request the store refused (a missing object, a failed condition) is a request too.
         let out = f.await;
-        self.record(op, path, out.as_ref().map_or(0..0, range));
+        self.record(op, path.as_ref(), out.as_ref().map_or(0..0, range));
         out
     }
 }
@@ -138,24 +147,34 @@ impl ObjectStore for FaultStore {
         let range = move |r: &GetResult| if head { 0..0 } else { r.range.clone() };
         self.call([Op::Get, Op::Head][usize::from(head)], path, get, range).await
     }
+    /// One DeleteObjects call, and one logged request, per 1,000 keys, as S3's; rules apply per key.
     fn delete_stream(&self, paths: Paths) -> Paths {
         let this = self.clone();
-        let one = move |p: Path| {
+        let batch = move |keys: Vec<Path>| {
             let this = this.clone();
             async move {
-                let mut delete = this.inner.delete_stream(futures::stream::iter([Ok(p.clone())]).boxed());
-                let run = async { delete.next().await.unwrap_or(Ok(p.clone())) };
-                this.call(Op::Delete, &p, run, |_| 0..0).await
+                let names = keys.iter().map(|p| p.as_ref()).collect::<Vec<_>>().join(" ");
+                let (mut out, mut pass) = (vec![], vec![]);
+                for p in keys {
+                    match this.fault(Op::Delete, &p).await {
+                        Some(e) => out.push(Err(e)),
+                        None => pass.push(Ok(p)),
+                    }
+                }
+                let gone = this.inner.delete_stream(futures::stream::iter(pass).boxed());
+                out.extend(gone.collect::<Vec<_>>().await);
+                this.record(Op::Delete, &names, 0..0);
+                Ok::<_, Error>(futures::stream::iter(out))
             }
         };
-        paths.and_then(one).boxed()
+        paths.try_chunks(1_000).map_err(|e| e.1).and_then(batch).try_flatten().boxed()
     }
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
-        self.record(Op::List, &prefix.cloned().unwrap_or_default(), 0..0);
+        self.record(Op::List, prefix.map_or("", |p| p.as_ref()), 0..0);
         self.inner.list(prefix)
     }
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
-        self.record(Op::List, &prefix.cloned().unwrap_or_default(), 0..0);
+        self.record(Op::List, prefix.map_or("", |p| p.as_ref()), 0..0);
         self.inner.list_with_delimiter(prefix).await
     }
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
@@ -170,11 +189,11 @@ struct Parts(Upload, FaultStore, Path);
 #[async_trait]
 impl MultipartUpload for Parts {
     fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
-        self.1.record(Op::Put, &self.2, 0..data.content_length() as u64);
+        self.1.record(Op::Put, self.2.as_ref(), 0..data.content_length() as u64);
         self.0.put_part(data)
     }
     async fn complete(&mut self) -> Result<PutResult> {
-        self.1.record(Op::Put, &self.2, 0..0);
+        self.1.record(Op::Put, self.2.as_ref(), 0..0);
         self.0.complete().await
     }
     async fn abort(&mut self) -> Result<()> {

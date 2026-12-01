@@ -278,6 +278,35 @@ def test_source_yields_of_and_result(p):
     assert p.get(log.result) == {"final": 4}
 
 
+@dataclasses.dataclass
+class Weights:
+    step: int
+    weight: float
+
+
+def fit(steps: int) -> Iterator[Metric | Weights]:
+    for step in range(steps):
+        yield Metric(step, 1.0 / (step + 1))
+        if step % 3 == 2:
+            yield Weights(step, step * 0.5)
+
+
+def test_of_has_exactly_its_types_columns(p):
+    names = lambda t: p.sql(f"SELECT * FROM {t.name}").schema.names
+    for steps, weights in ((2, []), (4, [1.0])):  # no Weights row yet; then one, beside the metrics
+        run = p.table(f"fit{steps}", fg.op(fit)(steps))
+        ok(p.run(run))
+        assert names(run.of(Weights)) == ["_id", "step", "weight"], "planned from its source"
+        ok(p.run(run.of(Metric), run.of(Weights)))
+        assert names(run.of(Metric)) == ["_id", "step", "loss"], steps
+        assert names(run.of(Weights)) == ["_id", "step", "weight"], steps
+        assert col(p, run.of(Metric).name, "step") == list(range(steps))
+        assert col(p, run.of(Weights).name, "weight") == weights
+    typo = p.view("typo", f"SELECT _id, wieght FROM {run.name}")
+    with pytest.raises(ValueError, match="wieght"):
+        p.run(typo)  # only a `.of(T)` view reads a field no yield brought yet as NULL
+
+
 def test_value_arguments_resolve_live_or_committed(p):
     t = table(p)
     v = fg.op(total)(t.x)

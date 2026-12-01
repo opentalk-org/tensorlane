@@ -114,7 +114,15 @@ pub(crate) async fn reinsert(
     let schema = fg_store::schema::fragment_schema(cx.store, cx.catalog, t).await?;
     let rows = conform(stamped(rows.clone(), block, from)?, schema)?;
     let ids = cx.blocks.files(1 + recipes.len() as u64).await?;
-    Ok(Reinsert { table: t, delete: vec![], rows, carry, ids, index: vec![] })
+    // The fragment carries an `index:` run of each stored `index=` column (computed ones are
+    // indexed in their cell runs), as a lease's fragments do.
+    let mut index: Vec<String> = match cx.catalog.table_row(t).await {
+        Ok(row) => serde_json::from_str(&row.index_cols).unwrap_or_default(),
+        Err(Error::NotFound(_)) => vec![], // a define: its row is written with this round
+        Err(e) => return Err(e),
+    };
+    index.retain(|c| rows.column_by_name(c).is_some());
+    Ok(Reinsert { table: t, delete: vec![], rows, carry, ids, index })
 }
 
 /// Editable `table`'s id: rows are appended, updated and deleted on editable tables only.

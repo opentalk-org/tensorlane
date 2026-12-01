@@ -216,6 +216,17 @@ pub(crate) fn permits(cost: u64) -> u32 {
     cost.min(STREAM_CREDIT) as u32
 }
 
+/// The credit of stream `name`, the same at both ends: a worker call (`call/`) one yield batch, a
+/// live edge (`edge/`) two, so a chain's whole lead, with the batches in hand along it, stays
+/// within `STREAM_CREDIT` (contracts #34); a bigger message takes all of it.
+pub(crate) fn credit_of(name: &str) -> u64 {
+    match name.split_once('/').map(|s| s.0) {
+        Some("call") => 4 << 20,
+        Some("edge") => 8 << 20,
+        _ => STREAM_CREDIT,
+    }
+}
+
 impl Out {
     pub(crate) fn pack(&self, msg: Msg) -> Result<Packed> {
         Ok(match self {
