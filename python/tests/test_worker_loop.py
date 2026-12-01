@@ -72,6 +72,7 @@ def test_worker_seeds_generators_from_the_call_seed(module, tmp_path, monkeypatc
     (tmp_path / "torch.py").write_text("seeds = []\nclass Tensor: ...\ndef manual_seed(s):\n    seeds.append(s)\n")  # fmt: skip
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
+    monkeypatch.delitem(sys.modules, "torch", raising=False)  # another test may have imported the real one
     worker.seed_all(seed := 2**40 + 7)
     assert "torch" not in sys.modules, "seeded only once imported"
     drawn = random.random(), np.random.random()

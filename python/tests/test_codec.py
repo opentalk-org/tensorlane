@@ -9,6 +9,7 @@ import pytest
 from conftest import KEYS
 
 from fieldgraph import codec
+from fieldgraph._native import value_keys
 from fieldgraph.blob import Blob
 
 TORCH = importlib.util.find_spec("torch") is not None
@@ -40,7 +41,10 @@ CASES = [  # value, Arrow type
 if TORCH:
     import torch
 
-    CASES += [(torch.arange(6, dtype=torch.float32).reshape(3, 2), None), (torch.ones(4), pa.list_(pa.float32()))]
+    CASES += [
+        (torch.arange(6, dtype=torch.float32).reshape(3, 2), None),
+        (torch.ones(4), pa.list_(pa.float32())),
+    ]
 
 
 @pytest.mark.parametrize(("value", "arrow"), CASES)
@@ -92,8 +96,8 @@ def test_value_keys_match_golden_vectors_shared_with_rust():
             col = pa.ipc.open_stream(bytes.fromhex(ipc)).read_all().column(0).combine_chunks()
             if "blob" in line:  # a blob keys by its hash: its pack location stays out
                 col = pa.StructArray.from_arrays([col.field("hash"), pa.array([b"\x01" * 16] * len(col), pa.binary(16))], ["hash", "at"], mask=col.is_null())  # fmt: skip
-            assert [k.hex() for k in codec.value_keys(col)] == line["keys"]
-            assert [k.hex() for k in codec.value_keys(col.slice(1))] == line["keys"][1:]
+            assert [k.hex() for k in value_keys(pa.record_batch({"v": col}))] == line["keys"]
+            assert [k.hex() for k in value_keys(pa.record_batch({"v": col.slice(1)}))] == line["keys"][1:]
 
 
 UNSUPPORTED = [({"v": [object()]}, "object in v"), ({"v": [{"a": [1, {2, 3}]}]}, "set in v"), ({"v": [1, "x"]}, "str in v")]  # fmt: skip

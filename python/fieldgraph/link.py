@@ -24,37 +24,8 @@ def meta_json(meta) -> str:
     return json.dumps(meta, separators=(",", ":"), ensure_ascii=False)
 
 
-def _old_native(stream) -> tuple:  # THIN TEMP: until the rebuild with framing in CallStream; then deleted
-    def recv():
-        buf = stream.recv()
-        if buf is None:
-            return None
-        n = int.from_bytes(buf[:4], "little")
-        start, meta = -(-(4 + n) // 64) * 64, json.loads(bytes(buf[4 : 4 + n]))
-        return meta, None if start >= len(buf) else pa.ipc.open_stream(
-            pa.py_buffer(buf)[start:]
-        ).read_next_batch()
-
-    def send(meta, batch=None):
-        text = meta_json(meta).encode()
-        head = len(text).to_bytes(4, "little") + text
-        stream.send(head + bytes(-len(head) % 64) + (b"" if batch is None else codec.ipc(batch)))
-
-    def send_file(path, chunk):
-        import os
-
-        send({"BlobPut": {"hash": None, "len": os.path.getsize(path)}})
-        with open(path, "rb") as f:
-            while data := f.read(chunk):
-                send("Batch", pa.record_batch({"data": pa.array([data], pa.binary())}))
-
-    return recv, send, send_file
-
-
 def native(stream) -> tuple:
     """`recv`, `send` and `send_file` over a native call stream, with metas as JSON values."""
-    if not hasattr(stream, "send_file"):
-        return _old_native(stream)
 
     def recv():
         got = stream.recv()

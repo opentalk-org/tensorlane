@@ -13,7 +13,7 @@ Arrow alone cannot, so that values decode as they went in:
 A column given as one ndarray (the uniform encoder) and as a list of values (the general encoder)
 encode to equal arrays, whatever the memory layout of the arrays.
 
-`value_keys` hashes argument values into cell keys by the rule of crates/fg-logic `keys.rs`.
+Cell keys hash these arrays in Rust (`_native.value_keys`, crates/fg-logic `keys.rs`).
 """
 
 import dataclasses
@@ -33,7 +33,6 @@ import pyarrow as pa
 
 from fieldgraph import tensor
 from fieldgraph.blob import MAIN, Blob
-from fieldgraph.walker import CELL, derive
 
 TAG, DEVICE = b"fg", b"fg.device"
 BLOB = pa.struct([("hash", pa.string()), ("at", pa.binary(16))])
@@ -300,87 +299,6 @@ def _decode(arr: pa.Array, field: pa.Field, blob, device=None) -> list:
     if pa.types.is_list(t):
         return _split(_decode(_values(arr), t.value_field, blob), arr)
     return arr.to_pylist()
-
-
-_UNITS = {"s": "s", "ms": "m", "us": "u", "ns": "n"}
-_TAGS = {  # Arrow C data interface formats of the leaf types
-    pa.null(): "n", pa.bool_(): "b", pa.int8(): "c", pa.uint8(): "C", pa.int16(): "s", pa.uint16(): "S",
-    pa.int32(): "i", pa.uint32(): "I", pa.int64(): "l", pa.uint64(): "L", pa.float16(): "e",
-    pa.float32(): "f", pa.float64(): "g", pa.date32(): "tdD", pa.date64(): "tdm",
-    pa.month_day_nano_interval(): "tin",
-}  # fmt: skip
-_LISTS = (pa.types.is_list, pa.types.is_large_list, pa.types.is_list_view, pa.types.is_large_list_view)
-
-
-def _value_tag(t: pa.DataType) -> str:
-    T = pa.types
-    if T.is_dictionary(t):
-        return _value_tag(t.value_type)
-    if t in _TAGS:
-        return _TAGS[t]
-    if T.is_string(t) or T.is_large_string(t) or T.is_string_view(t):
-        return "u"
-    if T.is_binary(t) or T.is_large_binary(t) or T.is_binary_view(t):
-        return "z"
-    if T.is_fixed_size_binary(t) and not T.is_decimal(t):
-        return f"w:{t.byte_width}"
-    if T.is_time(t) or T.is_timestamp(t) or T.is_duration(t):
-        kind = "tt" if T.is_time(t) else "tD" if T.is_duration(t) else "ts"
-        return kind + _UNITS[t.unit] + (f":{t.tz or ''}" if T.is_timestamp(t) else "")
-    if T.is_decimal(t):
-        width = {128: "", 32: ",32", 64: ",64", 256: ",256"}[t.bit_width]
-        return f"d:{t.precision},{t.scale}{width}"
-    if any(f(t) for f in _LISTS) or T.is_fixed_size_list(t):
-        return f"+l({_value_tag(t.value_type)})"
-    if T.is_struct(t):
-        return "+s(" + ",".join(f"{len(f.name.encode())}:{f.name}{_value_tag(f.type)}" for f in t) + ")"
-    if T.is_map(t):
-        return f"+m({_value_tag(t.key_type)},{_value_tag(t.item_type)})"
-    raise TypeError(f"arguments of type {t} cannot be keyed")
-
-
-def value_keys(arr: pa.Array | pa.ChunkedArray) -> list[bytes]:
-    """The hash of each value: equal values get equal keys whatever the chunking, offsets, view
-    layout or dictionary encoding."""
-    if isinstance(arr, pa.ChunkedArray):
-        return [k for c in arr.chunks for k in value_keys(c)]
-    t = arr.type
-    if pa.types.is_dictionary(t):
-        return value_keys(arr.dictionary_decode())
-    if t == BLOB:  # a blob keys by its hash; where it is packed stays out
-        return value_keys(pa.StructArray.from_arrays([arr.flatten()[0]], ["hash"], mask=arr.is_null()))
-    tag, n, T = _value_tag(t).encode(), len(arr), pa.types
-    if T.is_null(t):
-        rows = [None] * n
-    elif T.is_boolean(t):
-        rows = [None if v is None else bytes([v]) for v in arr.to_pylist()]
-    elif T.is_string(t) or T.is_large_string(t) or T.is_string_view(t):
-        rows = [None if v is None else v.encode() for v in arr.to_pylist()]
-    elif T.is_binary(t) or T.is_large_binary(t) or T.is_binary_view(t):
-        rows = arr.to_pylist()
-    elif any(f(t) for f in _LISTS) or T.is_fixed_size_list(t) or T.is_map(t):
-        if T.is_fixed_size_list(t):
-            size, at = t.list_size, arr.offset
-            spans = [((at + r) * size, (at + r + 1) * size) for r in range(n)]
-        else:
-            starts = arr.offsets.to_pylist()
-            sizes = arr.sizes.to_pylist() if hasattr(arr, "sizes") else None  # a list view
-            spans = list(zip(starts, starts[1:] if sizes is None else map(sum, zip(starts, sizes))))
-        if T.is_map(t):
-            keys, items = value_keys(arr.keys), value_keys(arr.items)
-            child = [k + v for k, v in zip(keys, items, strict=True)]
-        else:
-            child = value_keys(arr.values)
-        rows = [b"".join(sorted(child[a:b]) if T.is_map(t) else child[a:b]) for a, b in spans]
-    elif T.is_struct(t):
-        fields = [value_keys(arr.field(i)) for i in range(t.num_fields)]
-        rows = [b"".join(f[r] for f in fields) for r in range(n)]
-    else:
-        w = t.byte_width
-        data = arr.buffers()[1].to_pybytes()[arr.offset * w : (arr.offset + n) * w]
-        rows = [data[r * w : (r + 1) * w] for r in range(n)]
-    valid = arr.is_valid().to_pylist()
-    return [derive(CELL, b"value", tag, b"=", v) if ok else derive(CELL, b"value", tag, b"null") for v, ok in zip(rows, valid, strict=True)]  # fmt: skip
 
 
 @functools.cache
