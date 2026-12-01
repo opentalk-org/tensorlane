@@ -310,6 +310,8 @@ VALUES = {
     "empty": "[[], [1], [], [2, 3]]",
     "null": "[None, 1, None, 2]",
     "mixed": "[1, 1.5, 2, 2.5]",
+    "dicts": '[{}, {"k": 1}, {}, {"k": 2}]',
+    "records": '[{"a": 1, "b": "x"}, {"a": 2.5, "b": None}, {"a": 3, "b": "z"}, {"a": 4, "b": "w"}]',
     "nested": '[{"a": i, "b": [i, i + 1], "c": {"d": str(i)}} for i in range(4)]',
     "dataclass": "[D(i, str(i)) for i in range(4)]",
     "tensor": "[np.arange(i, dtype=np.float32) for i in range(4)]",

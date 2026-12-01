@@ -26,11 +26,15 @@ pub(crate) type Start = Box<dyn Fn() -> BoxFuture<'static, Result<Worker>> + Sen
 /// Node-local call stream numbers (`call/<n>`).
 static CALLS: AtomicU64 = AtomicU64::new(0);
 
+/// One slot: its open-call permits and its worker.
+type Held = Arc<(Arc<Semaphore>, tokio::sync::Mutex<Slot>)>;
+
 /// A stage's worker slots. `call` (K2) gives each call its own stream on the next slot with room,
-/// at most `depth` per slot. A slot whose worker was lost gets a new one from `spawn` before its next call, and its old one is
-/// killed; when that start fails, the slot stays down rather than retrying. A draining slot takes no new call.
+/// at most `depth` per slot. A slot whose worker was lost gets a new one from `spawn` before its
+/// next call, and its old one is killed; when that start fails, the slot stays down rather than
+/// retrying. A draining slot takes no new call.
 pub(crate) struct Slots<'a> {
-    slots: RwLock<Vec<Arc<(Arc<Semaphore>, tokio::sync::Mutex<Slot>)>>>,
+    slots: RwLock<Vec<Held>>,
     /// The worker name and the node's scale targets (`Procs::scale`) it grows to, one grower at
     /// a time.
     scale: Option<(String, Arc<Shared>)>,

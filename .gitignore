@@ -7,3 +7,4 @@ __pycache__/
 *.so
 python/fieldgraph/libfg_deps_dylib.so
 /target-speed/
+python/fieldgraph/.old-*

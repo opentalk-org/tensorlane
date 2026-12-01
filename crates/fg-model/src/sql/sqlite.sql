@@ -7,7 +7,7 @@ CREATE TABLE IF NOT EXISTS tables (
     store TEXT,
     doc TEXT,
     index_cols TEXT NOT NULL DEFAULT '[]',
-    disk_cache BOOLEAN NOT NULL DEFAULT TRUE,
+    disk_cache BOOLEAN NOT NULL DEFAULT FALSE,
     owner TEXT,
     definition TEXT,
     dropped INTEGER,

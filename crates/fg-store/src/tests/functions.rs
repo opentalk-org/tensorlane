@@ -18,10 +18,10 @@ async fn extra_functions() {
         (x("CASE WHEN x IN (SELECT 1) THEN 'one' ELSE 'other' END"), "one,other"),
         (x("CASE WHEN x NOT IN (SELECT 2) THEN 'a' ELSE 'b' END"), "a,b"),
         ("SELECT array_has(l, 1) FROM (SELECT CAST(NULL AS INT[]) AS l)".into(), "NULL"),
-        (j("j -> 'a'"), r#"{"b":2}"#),
+        (j("j -> 'a'"), r#"{"b": 2}"#), // the value's own text
         (j("j ->> 's'"), "x"),
         (j("(j -> 'a') ->> 'b'"), "2"),
-        ("SELECT '[10, 20]' ->> '1'".into(), "20"),
+        ("SELECT '[10, 20]' ->> 1".into(), "20"),
     ];
     for (q, want) in cases {
         let batches = query(&store, &catalog, &q).await.unwrap_or_else(|e| panic!("{q}: {e}"));

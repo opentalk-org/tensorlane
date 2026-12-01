@@ -1,6 +1,10 @@
 //! The SQL text of a query before planning: `t FOR VERSION AS OF v` becomes the table reference
 //! `"t@v"` and parameters become literals (`rewrite`, on tokens); only queries and `EXPLAIN` of
 //! them pass (`gate`); `*` over a table leaves out its system columns (`hide_system`).
+//!
+//! Parameters are literals, not DataFusion placeholders: they arrive through JSON (sql.md), so a
+//! date is a string, and `with_param_values` refuses a string for a date placeholder where a
+//! literal string coerces.
 
 use datafusion::execution::SessionState;
 use datafusion::prelude::SessionContext;

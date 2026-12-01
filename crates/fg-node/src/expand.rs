@@ -345,7 +345,8 @@ impl Driver for Expand {
                     sink.downstream(Msg::Void(vec![PosRange::children(head.pos.clone())])).await;
                 }
                 let (tx, rx) = mpsc::channel(AHEAD);
-                self.pending.push((Parent::new(row, head, crate::parents::Tx(tx, self.wake.clone())), rx));
+                self.pending
+                    .push((Parent::new(row, head, crate::parents::Tx::new(tx, self.wake.clone())), rx));
                 if self.pending.len() >= self.per_call() {
                     self.launch(sink).await?;
                 }

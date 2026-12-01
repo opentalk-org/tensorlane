@@ -1,8 +1,9 @@
 //! The SQL functions and rewrites DataFusion lacks: `map_concat`, JSON `->` and `->>` on string
-//! columns, and `x IN (subquery)` outside a filter.
+//! columns (`datafusion-functions-json`'s text-typed `json_get_json` and `json_as_text`, not its
+//! union-typed `json_get`, so clients read text), and `x IN (subquery)` outside a filter.
 
 use crate::Ctx;
-use arrow_array::{Array, ArrayRef, MapArray, StringArray, StructArray, cast::AsArray};
+use arrow_array::{Array, ArrayRef, MapArray, StructArray, cast::AsArray};
 use arrow_schema::DataType;
 use datafusion::arrow::compute::interleave;
 use datafusion::common::config::ConfigOptions;
@@ -20,15 +21,13 @@ use datafusion::logical_expr::{ScalarUDFImpl, Signature, Volatility};
 use datafusion::optimizer::AnalyzerRule;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::BinaryOperator;
+use datafusion_functions_json::udfs::{json_as_text_udf, json_get_json_udf};
 use fg_model::Result;
 use lance::deps::datafusion;
-use serde_json::Value;
 use std::sync::Arc;
 
 pub(crate) fn register(ctx: &mut SessionContext) -> Result<()> {
     SessionContext::register_udf(ctx, ScalarUDF::from(MapConcat::default()));
-    SessionContext::register_udf(ctx, ScalarUDF::from(JsonGet::Json));
-    SessionContext::register_udf(ctx, ScalarUDF::from(JsonGet::Text));
     ctx.register_expr_planner(Arc::new(JsonArrows)).ctx("sql")?;
     ctx.add_analyzer_rule(Arc::new(InListOfSubquery));
     Ok(())
@@ -88,53 +87,7 @@ impl ScalarUDFImpl for MapConcat {
     }
 }
 
-/// `json -> key` and `json ->> key` on string columns.
-#[derive(Debug, PartialEq, Eq, Hash)]
-enum JsonGet {
-    /// `->`: the value as JSON text.
-    Json,
-    /// `->>`: a string value unquoted, other values as JSON text, null as null.
-    Text,
-}
-
-impl ScalarUDFImpl for JsonGet {
-    fn name(&self) -> &str {
-        match self {
-            JsonGet::Json => "fg_json_get",
-            JsonGet::Text => "fg_json_get_text",
-        }
-    }
-    fn signature(&self) -> &Signature {
-        static ANY: std::sync::LazyLock<Signature> =
-            std::sync::LazyLock::new(|| Signature::any(2, Volatility::Immutable));
-        &ANY
-    }
-    fn return_type(&self, _: &[DataType]) -> DfResult<DataType> {
-        Ok(DataType::Utf8)
-    }
-    fn invoke_with_args(&self, a: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
-        let args = ColumnarValue::values_to_arrays(&a.args)?;
-        let docs = datafusion::arrow::compute::cast(&args[0], &DataType::Utf8)?;
-        let keys = datafusion::arrow::compute::cast(&args[1], &DataType::Utf8)?;
-        let (docs, keys) = (docs.as_string::<i32>(), keys.as_string::<i32>());
-        let get = |(doc, key): (Option<&str>, Option<&str>)| {
-            let doc: Value = serde_json::from_str(doc?).ok()?;
-            let key = key?;
-            let v = match &doc {
-                Value::Array(a) => a.get(key.parse::<usize>().ok()?)?,
-                d => d.get(key)?,
-            };
-            match (v, self) {
-                (Value::String(s), JsonGet::Text) => Some(s.clone()),
-                (Value::Null, JsonGet::Text) => None,
-                (v, _) => Some(v.to_string()),
-            }
-        };
-        let out: StringArray = docs.iter().zip(keys.iter()).map(get).collect();
-        Ok(ColumnarValue::Array(Arc::new(out)))
-    }
-}
-
+/// `json -> key` (the value as JSON text) and `json ->> key` (a string unquoted) on strings.
 #[derive(Debug)]
 struct JsonArrows;
 
@@ -143,11 +96,11 @@ impl ExprPlanner for JsonArrows {
         let text =
             matches!(e.left.get_type(schema)?, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
         let udf = match (&e.op, text) {
-            (BinaryOperator::Arrow, true) => JsonGet::Json,
-            (BinaryOperator::LongArrow, true) => JsonGet::Text,
+            (BinaryOperator::Arrow, true) => json_get_json_udf(),
+            (BinaryOperator::LongArrow, true) => json_as_text_udf(),
             _ => return Ok(PlannerResult::Original(e)),
         };
-        Ok(PlannerResult::Planned(ScalarUDF::from(udf).call(vec![e.left, e.right])))
+        Ok(PlannerResult::Planned(udf.call(vec![e.left, e.right])))
     }
 }
 

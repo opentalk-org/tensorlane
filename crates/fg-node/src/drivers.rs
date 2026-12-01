@@ -179,7 +179,7 @@ async fn schema(
 }
 
 /// The copying writers a lease runs: each copies the rows of its source table into the lease's
-/// table. An unnamed op output is no copy: its op writes the table itself (`feed::expansion`).
+/// table. An unnamed op output is no copy: its op writes the table itself (`stages::expansion`).
 pub(crate) fn writers(lease: &Lease, ir: &LeaseIr) -> Result<Vec<Box<dyn Driver>>> {
     let mut out: Vec<Box<dyn Driver>> = vec![];
     for name in &ir.run {

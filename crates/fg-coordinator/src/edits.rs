@@ -46,11 +46,17 @@ fn ids(rows: &RecordBatch) -> Result<Vec<&str>> {
     col.iter().map(|v| v.ok_or_else(|| Error::Invalid("_id is null".into()))).collect()
 }
 
+/// A define's literal, keyed and checked, before anything is written.
+pub fn literal(rows: &RecordBatch) -> Result<RecordBatch> {
+    let rows = keyed(rows)?;
+    if rows.num_rows() > 0 {
+        positioned(&rows, 0)?;
+    }
+    Ok(rows)
+}
+
 /// `rows` with `_id`, the string form of each row's `id`, first; rows that carry `_id` stay.
 pub fn keyed(rows: &RecordBatch) -> Result<RecordBatch> {
-    if rows.column_by_name("id").is_some() {
-        unreserved(rows)?; // a client's rows: `_id` comes from `id`
-    }
     if rows.column_by_name("_id").is_some() || rows.num_rows() == 0 {
         return Ok(rows.clone());
     }
@@ -80,6 +86,11 @@ pub fn found(wanted: &[String], rows: &RecordBatch) -> Result<()> {
 
 fn user(name: &str) -> bool {
     !name.starts_with('_')
+}
+
+/// `unreserved` on a client's records (they carry `id`; `_id` comes from it).
+pub(crate) fn unreserved_records(rows: &RecordBatch) -> Result<()> {
+    if rows.column_by_name("id").is_some() { unreserved(rows) } else { Ok(()) }
 }
 
 /// Fails naming the first column of `rows` whose name the system reserves (`_…`).

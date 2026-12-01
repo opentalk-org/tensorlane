@@ -148,15 +148,17 @@ impl Shared {
     /// Keeps blob `hash` for the leases that run it, the last `CARRIED` of at most 1 MiB.
     fn carry(&self, hash: &str, data: &[u8]) {
         let mut carried = self.carried.lock().unwrap();
-        if data.len() <= 1 << 20 && !carried.iter().any(|(h, _)| h == hash) {
+        if data.len() <= 1 << 20 && !carried.iter().any(|(h, ..)| h == hash) {
             carried.truncate(CARRIED - 1);
-            carried.push_front((hash.to_owned(), data.to_vec()));
+            carried.push_front((hash.to_owned(), data.to_vec(), Default::default()));
         }
     }
 
-    /// The bytes of blob `hash` when this coordinator holds them.
-    pub(crate) fn carried(&self, hash: &str) -> Option<Vec<u8>> {
-        self.carried.lock().unwrap().iter().find(|(h, _)| h == hash).map(|(_, b)| b.clone())
+    /// The bytes of blob `hash` for node `to`, once per node, when this coordinator holds them.
+    pub(crate) fn carried(&self, hash: &str, to: u64) -> Option<Vec<u8>> {
+        let mut carried = self.carried.lock().unwrap();
+        let (_, bytes, sent) = carried.iter_mut().find(|(h, ..)| h == hash)?;
+        sent.insert(to).then(|| bytes.clone())
     }
 
     pub(crate) fn remember_blob(&self, hash: &str, at: [u8; 16]) {

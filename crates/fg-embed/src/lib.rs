@@ -27,8 +27,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::task::AbortHandle;
 
-/// How long an opener waits for a host to answer before it gives up.
+/// How long an opener waits for a host to answer before it gives up, and a leaving host for its
+/// dialers to leave.
 const DIAL: Duration = Duration::from_secs(10);
+/// How long a leaving host waits for a dialer that sends nothing.
+const IDLE: Duration = Duration::from_millis(200);
 /// The coordinator's window: a generation's pending bytes that start a round at once.
 const WINDOW: u64 = 64 << 20;
 
@@ -128,23 +131,71 @@ struct Host {
     tasks: Vec<AbortHandle>,
     /// The socket it bound, and its hold on the host lock.
     socket: Option<(PathBuf, std::fs::File)>,
+    /// The links of the processes that dialed it, and their serving tasks.
+    dialers: Arc<Mutex<Vec<(fg_link::Watch, AbortHandle)>>>,
+    runtime: tokio::runtime::Handle,
     /// The nodes' envs, bundles and temporary directories.
     dir: PathBuf,
 }
 
 impl Drop for Host {
+    /// A leaving process hands hosting over: no new dialer reaches it, and each dialer finishes
+    /// its request and moves to the next host (`handover`), unless the drop is inside the runtime.
     fn drop(&mut self) {
-        self.tasks.iter().for_each(AbortHandle::abort);
         if let Some((path, _lock)) = &self.socket {
             let _ = std::fs::remove_file(path);
         }
+        let dialers = std::mem::take(&mut *self.dialers.lock().unwrap());
+        if !dialers.is_empty() && tokio::runtime::Handle::try_current().is_err() {
+            self.runtime.block_on(handover(&dialers));
+        }
+        dialers.iter().for_each(|d| d.1.abort());
+        self.tasks.iter().for_each(AbortHandle::abort);
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Signals `bye` to each dialer, which reopens the store before its next request, and waits
+/// (up to `DIAL`) until each has left or sent nothing for `IDLE`.
+async fn handover(dialers: &[(fg_link::Watch, AbortHandle)]) {
+    for (link, _) in dialers {
+        let _ = link.signal("bye").await;
+    }
+    let (start, mut quiet) = (Instant::now(), vec![None::<Instant>; dialers.len()]);
+    while start.elapsed() < DIAL {
+        let mut waiting = false;
+        for ((link, _), since) in dialers.iter().zip(&mut quiet) {
+            if link.busy() {
+                *since = None;
+            }
+            let since = *since.get_or_insert_with(Instant::now);
+            waiting |= !link.gone() && since.elapsed() < IDLE;
+        }
+        if !waiting {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Every opener of this process, for `close_all`.
+static OPENERS: Mutex<Vec<std::sync::Weak<Opener>>> = Mutex::new(vec![]);
+
+/// Stops hosting every store this process hosts, as at interpreter exit: its workers, socket and
+/// temp entries go, and its dialers move to the next host.
+pub fn close_all() {
+    let openers: Vec<Arc<Opener>> = OPENERS.lock().unwrap().drain(..).filter_map(|o| o.upgrade()).collect();
+    openers.iter().for_each(|o| drop(o.host.lock().unwrap().take()));
 }
 
 impl Embed {
     pub async fn open(config: Config) -> Result<Embed> {
         let opener = Arc::new(Opener { config, host: Mutex::new(None) });
+        {
+            let mut openers = OPENERS.lock().unwrap();
+            openers.retain(|o| o.strong_count() > 0);
+            openers.push(Arc::downgrade(&opener));
+        }
         let link = opener.connect().await?;
         let client = match opener.config.hosting.is_some() {
             true => Client::reopening(link, opener.clone()),
@@ -173,7 +224,8 @@ impl Embed {
 impl Drop for Embed {
     fn drop(&mut self) {
         // The host goes with the last client of this process, releasing the lock for a dialer.
-        self.opener.host.lock().unwrap().take();
+        let host = self.opener.host.lock().unwrap().take();
+        drop(host); // after the lock: a leaving host waits for its dialers
     }
 }
 
@@ -226,7 +278,9 @@ impl Opener {
         let c_config = fg_coordinator::Config { commit_interval, window: WINDOW, beat, lease_ttl: beat * 3 };
         let c = Coordinator::open(store.clone(), catalog, c_config).await?;
         let dir = std::env::temp_dir().join(format!("fg-embed-{}-{}", std::process::id(), nonce()));
-        let mut host = Host { nodes: vec![], tasks: vec![], socket: None, dir: dir.clone() };
+        let (dialers, runtime) = (Arc::default(), tokio::runtime::Handle::current());
+        let mut host =
+            Host { nodes: vec![], tasks: vec![], socket: None, dialers, runtime, dir: dir.clone() };
         let mut runtime = fg_model::Config::from_env(Mode::Normal, |k| std::env::var(k).ok())?;
         runtime.commit_interval = commit_interval;
         for i in 0..nodes.max(1) {
@@ -255,7 +309,7 @@ impl Opener {
             let io = |e: std::io::Error| Error::Failed(format!("{}: {e}", at.display()));
             std::fs::write(&at, path.display().to_string()).map_err(io)?; // dialers read it once bound
             host.socket = Some((path, lock));
-            host.spawn(accept(c, listener));
+            host.spawn(accept(c, listener, host.dialers.clone()));
         }
         *self.host.lock().unwrap() = Some(host);
         Ok(client)
@@ -273,14 +327,19 @@ impl Host {
     }
 }
 
-/// Serves the clients that dial the socket; they end with it.
-async fn accept(c: Coordinator, listener: Listener) -> Result<()> {
-    let mut clients = tokio::task::JoinSet::new();
+/// Serves the processes that dial the socket.
+async fn accept(
+    c: Coordinator,
+    listener: Listener,
+    dialers: Arc<Mutex<Vec<(fg_link::Watch, AbortHandle)>>>,
+) -> Result<()> {
     loop {
-        let link = listener.accept().await?;
-        let c = c.clone();
-        clients.spawn(async move { c.serve_client(link, None).await });
-        while clients.try_join_next().is_some() {}
+        let (link, c) = (listener.accept().await?, c.clone());
+        let watch = link.watch();
+        let task = tokio::spawn(async move { c.serve_client(link, None).await }).abort_handle();
+        let mut dialers = dialers.lock().unwrap();
+        dialers.retain(|d| !d.0.gone());
+        dialers.push((watch, task));
     }
 }
 

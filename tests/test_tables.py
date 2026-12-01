@@ -262,3 +262,27 @@ def test_edits_need_an_editable_table_and_keep_ids(p):
     # An empty literal after a non-empty one empties the table.
     p.table("t", [])
     assert p.sql("SELECT count(*) AS n FROM t").to_pylist() == [{"n": 0}]
+
+
+def plus_one(y: int) -> int:
+    return y + 1
+
+
+@pytest.mark.embed_only
+def test_disk_cache_setting_persists_and_serves_reads(s3, monkeypatch):
+    monkeypatch.setenv("FG_COMMIT_INTERVAL_MS", "200")
+    store, gets = s3.bucket("dcache"), {}
+    for name, cached, base in (("c", True, 0), ("u", False, 1000)):
+        fg.project("dc", store=store).table(
+            name, [{"id": i, "x": base + i} for i in range(50)], disk_cache=cached
+        )
+        p = fg.project("dc", store=store)
+        t = p.table(name)  # reopened, without the option: the stored one holds
+        t["y"] = fg.op(double)(t.x)
+        assert p.run(t.y).wait(60).status == "succeeded"
+        s3.log.clear()
+        t["z"] = fg.op(plus_one)(t.y)
+        assert p.run(t.z).wait(60).status == "succeeded"
+        gets[name] = [r[1] for r in s3.log if r[0] == "G" and "/data/c" in r[1]]  # cell runs job 1 wrote
+    assert gets["c"] == [], "a disk-cached table's outputs are read from node disk"
+    assert gets["u"], "without it, outputs leave the node once uploaded"

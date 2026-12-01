@@ -72,6 +72,7 @@ async fn rewrite_versions_and_params() {
         "SELECT * FROM datafusion.public.t",
         r#"SELECT * FROM "Upper""#,
         r#"SELECT u.* FROM "Upper" AS u"#,
+        "SELECT * FROM Upper", // names match as written, as `p.get` and `p.table` name them
     ];
     for q in anywhere {
         let df = plan(&store, &catalog, &Default::default(), q, none).await.unwrap();

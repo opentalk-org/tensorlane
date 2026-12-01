@@ -1488,6 +1488,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "datafusion-functions-json"
+version = "0.55.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3edcc7d53e84d8a9e05e50b58a153f616ea11d5a07eabcdf5559b532a14119b"
+dependencies = [
+ "datafusion",
+ "jiter",
+ "log",
+ "paste",
+ "serde_json",
+]
+
+[[package]]
 name = "datafusion-functions-nested"
 version = "55.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1988,6 +2001,7 @@ dependencies = [
  "bytes",
  "chacha20poly1305",
  "clap",
+ "datafusion-functions-json",
  "fuser",
  "futures",
  "lance",
@@ -2142,6 +2156,7 @@ dependencies = [
  "blake3",
  "bytes",
  "chacha20poly1305",
+ "datafusion-functions-json",
  "fg-deps-dylib",
  "fg-logic",
  "fg-model",
@@ -3070,6 +3085,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc65b284afcfa8f6cf189c7274c805505314a7ab975c60e1f548bff56525420e"
 dependencies = [
  "jiff-tzdb 1.0.0",
+]
+
+[[package]]
+name = "jiter"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc2f2b4e673d798b3dbad0af24bc23b92013e680a6b9ad300b4e5e52fafe0586"
+dependencies = [
+ "ahash",
+ "bitvec",
+ "lexical-parse-float",
+ "num-bigint 0.4.8",
+ "num-traits",
+ "pyo3",
+ "smallvec",
 ]
 
 [[package]]
@@ -4606,6 +4636,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "700d18fa267b73b9b521fd7e13580e2f446916f176cacee1ab63fcc8191f1655"
 dependencies = [
  "libc",
+ "num-bigint 0.4.8",
+ "num-traits",
  "once_cell",
  "portable-atomic",
  "pyo3-build-config",

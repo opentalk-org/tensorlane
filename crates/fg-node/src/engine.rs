@@ -247,6 +247,7 @@ impl Node {
         sink.tables(others.map(|(e, p)| (p, e)).collect(), internal);
         drop(followers[&lease.table].try_send(lease.followers.clone()));
         sink.fragments = gated.then(|| (first, queue.clone(), None));
+        sink.supersede(&lease.state.stale);
         let control = tokio::spawn(answer(control, at.0, queue, replies, (followers, notices)));
         let done = drive(drivers, feed, sink, (&outbox, ms(&self.deadline))).await;
         control.abort();

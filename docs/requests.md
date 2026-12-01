@@ -84,7 +84,7 @@ That is 5 RTT. `p.run` returns the job id after 1 RTT. In local mode only steps 
 | --- | --- | --- | --- | --- | --- | --- |
 | `run.submit.local` | 0 · 0 | plan from the catalog and head cache; tx (job, recipes, generation, blocks, ids) | tx1 M1 | 0 / 0 | — | none |
 | `run.submit.cluster` | 0 · 0 | submit 1 | tx1 M1 | 1 / 1 | — | +1 vs plain: the coordinator holds the plan |
-| `run.cold.local` | G1 P1 · 2 | read 1 → f → cell-run PUT 1 → records ‖ manifest 1 | G1 P4 tx2 M3 | 3 / 3 | — | target P4 vs min P3: the cell-only round writes a no-op `t` manifest (flag D1); +1 RTT vs plain: durable versioned commit |
+| `run.cold.local` | G1 P1 · 2 | read 1 → f → cell-run PUT 1 → records ‖ manifest 1 | G1 P4 tx2 M3 | 3 / 3 | — | +1 RTT vs plain: durable versioned commit |
 | `run.cold.cluster` | G1 P1 · 3 | steps 1–8 | G1 P4 tx2 M3 | 5 / 5 | — | +2 vs plain: placement and one commit point |
 | `run.warm.local` | 0 · 0 | coverage decides at the coordinator; no lease | tx1 | 0 / 0 | — | none |
 | `run.warm.cluster` | 0 · 1 | submit 1, whose reply carries the terminal state | tx1 | 1 / 1 | — | none |
@@ -184,7 +184,7 @@ One row per op shape, for `tests/test_requests_matrix.py` (docs/tests.md "Reques
 
 | id | plain | minimum (hops) | requests | RTT local / cluster | gap |
 | --- | --- | --- | --- | --- | --- |
-| `shape.row` | G1 P1 · 2 | read `t` 1 → f → cell run 1 → records 1 | C2 G1 P4 | 3 / 5 | +1 vs plain: durable versioned commit. The design target adds a no-op `t` manifest (D1): P4 |
+| `shape.row` | G1 P1 · 2 | read `t` 1 → f → cell run 1 → records 1 | C2 G1 P4 | 3 / 5 | +1 vs plain: durable versioned commit. |
 | `shape.expand` | G1 P1 · 2 | read 1 → f → child fragment 1 → child manifest ‖ records 1 | C2 G1 P5 | 3 / 5 | as `expand.cold` |
 | `shape.reduce` | G1 · 1 | read 1 → f → records ‖ value row 1 | C2 G1 P3 | 2 / 4 | +1 vs plain: records |
 | `shape.stream` | G1 P1 · 2 | read 1 → f → fragment 1 → manifest ‖ records 1 | C2 G1 P5 | 3 / 5 | +1 vs plain: records and a manifest |
@@ -192,12 +192,12 @@ One row per op shape, for `tests/test_requests_matrix.py` (docs/tests.md "Reques
 | `shape.expand_stream` | G2 P1 · 2 | read `t` ‖ `s` 1 → f → child fragment 1 → manifest ‖ records 1 | C2 G2 P5 | 3 / 5 | as `shape.expand` |
 | `shape.value` | 0 · 0 | f → records ‖ value row 1 | C2 P3 | 1 / 3 | +1 vs plain: records |
 | `shape.source` | P1 · 1 | f → fragment 1 → manifest ‖ records 1 | C2 P5 | 2 / 4 | +1 vs plain: records and a manifest |
-| `shape.actor` | 0 · 0 | 3 calls → worker 0 → `stop`: log fragment 1 → log manifest 1 | C2 P3 | 2 / 4 | `ActorOpen` and `ActorStop` are C2. The log is the call record, so there is no `fg.calls` record. A plain script keeps no log |
+| `shape.actor` | 0 · 0 | 3 calls → worker 0 → `stop`: log fragment ‖ records 1 → log manifest ‖ records 1 | C2 P5 | 2 / 4 | `ActorOpen` and `ActorStop` are C2. The calls are `fg.calls` rows too (system-tables contract, `test_actors`), so the records add P2 at no RTT. A plain script keeps no log |
 | `shape.loop` | P2 · 1 | members exchange rows live in one lease → 2 fragments ‖ 1 → 2 manifests ‖ records 1 | C2 P7 | 2 / 4 | +1 vs plain: one commit for the component |
 | `shape.set_view` | G1 P1 · 2 | read `t` 1 → aggregate → fragment 1 → manifest 1 | C2 G1 P2 | 3 / 5 | a finite view's group state is its output, so it saves no separate state run |
 | `shape.row_view` | G1 P1 · 2 | read `t` 1 → project → cell run on `t`'s fragment 1 | C2 G1 P1 | 2 / 4 | region Cell (core-model §5): the view's column lives on its driving fragment |
 | `shape.live_join` | G2 P1 · 2 | read `t` ‖ `s` 1 → join → fragment 1 → manifest 1 | C2 G2 P2 | 3 / 5 | +1 vs plain: a manifest |
-| `shape.follow` | P2 · 2 | `append`: fragment 1 → manifest ‖ node reads the new fragment 1 → f → cell run 1 → records 1 | C1 G1 P5 | 4 / 5 | rows never pass the coordinator, so the node rereads the appended fragment (D5 refused). The minimum has the node read it once it lands, during the append's manifest PUT, which requires its derived part to commit only after the append does. The design target adds D1: P6 |
+| `shape.follow` | P2 · 2 | `append`: fragment 1 → manifest ‖ node reads the new fragment 1 → f → cell run 1 → records 1 | C1 G1 P5 | 4 / 5 | rows never pass the coordinator, so the node rereads the appended fragment (D5 refused). The minimum has the node read it once it lands, during the append's manifest PUT, which requires its derived part to commit only after the append does. |
 | `shape.by` | G1 P1 · 2 | read `t` 1 → 3 buckets in one process → fragment 1 → manifest ‖ records 1 | C2 G1 P5 | 3 / 5 | 100 rows fill one fragment, so buckets on a second node would add a fragment |
 | `shape.ranks` | G2 P2 · 2 | read `t` 1 → 2 ranks → a fragment per rank ‖ 1 → manifest ‖ records 1 | C2 G1 P6 | 3 / 5 | the group's node reads `t` once and deals rows `j mod N` |
 | `shape.batch` | G1 P1 · 2 | as `shape.row`; the OOM split happens in the worker at 0 requests | C2 G1 P4 | 3 / 5 | as `shape.row` |
@@ -233,7 +233,7 @@ These items are above the minimum, either in the code (read at 4f984972 plus wor
 15. **The run reply carries only the job id.** `Reply::Job` alone means a hit-only `p.run(...).wait()` costs 2 RTT, not 1.
 
 **Design.** Owner decisions are marked ◆.
-- D1 ◆ **No-op manifests on cell-only rounds.** A table whose round adds only cell runs still gets a new Lance manifest, because catalog version = Lance version. Cell runs are not in the manifest. The `fg.calls` manifest already makes the round durable for restore, so this costs +1 P per such table per round.
+- D1 **No manifest for a cell-only table.** A table whose round adds only cell runs and catalog edits writes no manifest: its catalog version moves and its Lance version stays, and its edits ride another manifest of the round (each `fg.catalog` edit names its table). With no other manifest in the round it still writes one.
 - D2 **The archive's first child is not visible at once.** It waits for its chunk to fill, plus the interval. Bounded parts justify the wait.
 - D3 ◆ **A cold blob read needs a probe.** hash → (pack, off, len) is a key-map probe: +1 RTT and +G 2 cold. Storing the 16-byte location beside the hash in the blob column makes it 1.
 - D4 ◆ **The first output waits a commit interval.** Letting the first part of each lease ask `now` costs one extra round per lease.

@@ -16,6 +16,34 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 impl Shared {
+    /// The options of a define or declare of `name`: `index=` (`index`), then `doc=` and
+    /// `disk_cache=` on its row, where `None` keeps what is stored (a new table has neither).
+    pub(crate) async fn table_options(
+        self: &Arc<Self>,
+        name: &str,
+        options: &fg_model::rpc::TableOptions,
+        rows: &[RecordBatch],
+    ) -> Result<()> {
+        self.index(name, &options.index, rows).await?;
+        if options.doc.is_none() && options.disk_cache.is_none() {
+            return Ok(());
+        }
+        let t = match self.catalog.table_id(name).await? {
+            Some(t) => t,
+            None => self.catalog.table(name, TableKind::Editable).await?, // as the define or declare makes it
+        };
+        let Some(mut table) = self.catalog.tables().await?.into_iter().find(|x| x.id == t) else {
+            return Ok(());
+        };
+        let before = (table.doc.clone(), table.disk_cache);
+        table.doc = options.doc.clone().or(table.doc);
+        table.disk_cache = options.disk_cache.unwrap_or(table.disk_cache);
+        if before == (table.doc.clone(), table.disk_cache) {
+            return Ok(());
+        }
+        crate::blocks::edit(self, vec![(t, fg_store::reconcile::CatalogEdit::Table(table))]).await
+    }
+
     /// Records `index=` of table `name` and indexes its rows; an empty list keeps the recorded
     /// one. Each column is a stored one, a recipe's, or one of `rows` (which define the table), so a bad column fails
     /// here, before any work. A table with no columns yet takes the list as it is.
@@ -28,14 +56,15 @@ impl Shared {
         if index.is_empty() {
             return Ok(());
         }
-        let t = match rows.is_empty() {
-            true => self.catalog.table_id(name).await?,
-            false => Some(self.catalog.table(name, TableKind::Editable).await?),
-        };
-        let Some(mut table) = self.catalog.tables().await?.into_iter().find(|x| Some(x.id) == t) else {
+        // Checked before the table is made: a refused index= leaves no table.
+        let t = self.catalog.table_id(name).await?;
+        if t.is_none() && rows.is_empty() {
             return Ok(());
+        }
+        let mut types = match t {
+            Some(t) => self.types(t).await?,
+            None => Default::default(),
         };
-        let mut types = self.types(table.id).await?;
         for b in rows {
             types.extend(b.schema().fields().iter().map(|f| (f.name().clone(), Some(f.data_type().clone()))));
         }
@@ -53,7 +82,13 @@ impl Shared {
                 _ => {}
             }
         }
-        let t = table.id;
+        let t = match t {
+            Some(t) => t,
+            None => self.catalog.table(name, TableKind::Editable).await?,
+        };
+        let Some(mut table) = self.catalog.tables().await?.into_iter().find(|x| x.id == t) else {
+            return Ok(());
+        };
         table.index_cols = serde_json::to_string(index).expect("names serialize");
         crate::blocks::edit(self, vec![(t, fg_store::reconcile::CatalogEdit::Table(table))]).await?;
         self.maintain([t].into()).await;
@@ -133,3 +168,7 @@ pub(crate) fn unindexed(files: &[File], index: &[String], stored: &BTreeSet<Stri
     let out: Vec<FileId> = fragments.map(|f| f.id).collect();
     (!out.is_empty()).then_some(out)
 }
+
+#[cfg(test)]
+#[path = "tests/indexes.rs"]
+mod tests;

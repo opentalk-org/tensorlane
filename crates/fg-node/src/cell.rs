@@ -33,7 +33,7 @@ const IN_FLIGHT: usize = 8;
 pub const ADDR: &str = "_rowaddr";
 
 pub(crate) use crate::column::{Column, Computed, Probed, rows};
-pub use crate::feed::Stage;
+pub use crate::stages::Stage;
 
 /// What the stages' released batches left for the next round.
 #[derive(Default)]
@@ -53,15 +53,19 @@ impl Shared {
     /// Computes the columns over `batch`, the first over its probe.
     async fn compute(&self, mut batch: RecordBatch, mut first: Option<Probed>) -> Result<Vec<Computed>> {
         let (mut stages, mut failed) = (vec![], BTreeMap::<&str, BTreeSet<usize>>::new());
+        let mut fresh = BTreeMap::<&str, BTreeSet<usize>>::new();
         for c in &self.columns {
             let mut reads = vec![];
             stamp::leaves(&c.stage.params, &mut reads);
-            let skip: BTreeSet<usize> =
-                reads.iter().flat_map(|r| failed.get(r.0)).flatten().copied().collect();
+            let of = |m: &BTreeMap<&str, BTreeSet<usize>>| -> BTreeSet<usize> {
+                reads.iter().flat_map(|r| m.get(r.0)).flatten().copied().collect()
+            };
+            let (skip, new) = (of(&failed), of(&fresh));
             let done = match first.take() {
                 Some(p) => c.computed(batch, &skip, p).await?,
-                None => c.compute(batch, &skip).await?,
+                None => c.compute(batch, (&skip, &new)).await?,
             };
+            fresh.insert(&c.stage.column, done.computed.iter().map(|r| *r as usize).chain(new).collect());
             let own = done.cells.iter().filter(|cell| cell.2).map(|cell| cell.0);
             failed.insert(&c.stage.column, own.chain(skip).collect());
             batch = done.batch.clone();
@@ -177,15 +181,19 @@ impl Driver for Cell {
                 Msg::Rows { batch, file } => {
                     sink.read(&[file]);
                     let mut start = sink.starting.take();
-                    let (first, per) =
-                        (&shared.columns[0], shared.columns.iter().map(|c| c.per_call()).max());
-                    for (cut, probed) in first.cuts(&batch, per.unwrap_or(1)).await? {
+                    let (probe, mut at) = (shared.columns[0].probed(&batch).await?, 0);
+                    while at < batch.num_rows() {
+                        // Cut once its turn comes, a slice takes the rows per call that the calls
+                        // before it taught.
+                        let permit = self.permit(sink).await?;
+                        let per = shared.columns.iter().map(|c| c.per_call()).max().unwrap_or(1);
+                        let (cut, probed) = probe.cut(at, per, batch.num_rows());
+                        at = cut.end;
                         let rows = batch.slice(cut.start, cut.len());
                         let (edge, start) = (edge.clone(), start.take());
                         let work = (shared.clone(), rows, probed);
                         // Its cells commit as soon as computed; its rows go downstream in order.
                         let work = async move { work.0.release(work.0.compute(work.1, Some(work.2)).await?) };
-                        let permit = self.permit(sink).await?;
                         self.order.spawn(permit, work, move |batch| {
                             Box::pin(async move {
                                 start.inspect(|q| q.started());

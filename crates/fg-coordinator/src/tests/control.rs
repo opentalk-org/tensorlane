@@ -28,7 +28,7 @@ async fn cover(s: &Shared) {
         op_key,
         files_read,
         sample: None,
-        recipe: fg_logic::keys::recipe_key(&op_key, &[0; 16], &fg_logic::ir::binding([&x])),
+        recipe: fg_logic::keys::recipe_key(&op_key, &[0; 16], &fg_logic::keys::binding([&x])),
     }];
     let advance = Advance {
         table: t,
@@ -364,4 +364,24 @@ async fn secrets_and_store_keys_seal_under_the_state_key() {
         panic!()
     };
     assert!(ls.contains("s3://b") && ls.contains("\"secret\":true") && !ls.contains("SK-secret"), "{ls}");
+}
+
+#[tokio::test]
+async fn dropping_an_input_column_waits_for_the_tables_lock() {
+    // R2-2: the drop wrote t's next Lance manifest with no lock, racing appends and rounds on t.
+    let (c, _store) = coordinator().await;
+    let t = c.0.table("t").await.unwrap();
+    let five = std::time::Duration::from_secs(5);
+    fg_testkit::eventually(five, async || c.0.locks.holders(t) <= 1).await; // the define's system check
+    let (head, edit) = (c.0.catalog.head(t).await.unwrap(), c.0.locks.lock([t]).await);
+    let drop_x = c.control(Rpc::DeleteRecipe { table: "t".into(), column: "x".into() }, vec![]);
+    tokio::pin!(drop_x);
+    tokio::select! {
+        r = &mut drop_x => panic!("x was dropped while t was held: {:?}", r.map(|_| ())),
+        () = fg_testkit::eventually(five, async || c.0.locks.holders(t) >= 3) => {}
+    }
+    assert_eq!(c.0.catalog.head(t).await.unwrap(), head);
+    drop(edit);
+    drop_x.await.unwrap();
+    assert_ne!(c.0.catalog.head(t).await.unwrap(), head, "then x is dropped");
 }

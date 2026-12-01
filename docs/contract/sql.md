@@ -28,7 +28,7 @@ Filters, projections, suitable `UNION ALL`, and supported identity/parent joins 
 
 The parser rewrites `table FOR VERSION AS OF ...` before DataFusion planning. Numeric references represent storage versions; strings beginning `job-` or `call-` select those reference kinds; other strings enter the tag path. Availability and lookup validity are resolved by the runtime. Missing retained versions can raise `VersionGone`.
 
-Bare table names refer to the current project. `project.table` and `org.project.table` use the access-aware external lookup path. Cross-organization access requires sharing; authorization applies to queries, history, and blob access, not just discovery listings. External Iceberg, Delta, and Parquet reads go through external table access and snapshot checks.
+Table and column names match as written (no folding to lowercase): `Users` and `users` are different names, as in `p.table` and `p.get`. Bare table names refer to the current project. `project.table` and `org.project.table` use the access-aware external lookup path. Cross-organization access requires sharing; authorization applies to queries, history, and blob access, not just discovery listings. External Iceberg, Delta, and Parquet reads go through external table access and snapshot checks.
 
 The system-table catalog is [system-tables.md](system-tables.md). There is no registered `fg.views` table; view definitions appear through `fg.tables` and graph data.
 

@@ -38,7 +38,9 @@ pub(crate) fn df(e: impl std::fmt::Display) -> Error {
 
 /// A session like `fg_store::sql::context`'s: strings stay `Utf8`.
 pub(crate) fn session() -> SessionContext {
-    let config = SessionConfig::new().set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false);
+    let config = SessionConfig::new()
+        .set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false)
+        .set_bool("datafusion.sql_parser.enable_ident_normalization", false);
     SessionContext::new_with_config(config)
 }
 

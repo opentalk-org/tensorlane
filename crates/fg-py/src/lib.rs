@@ -131,6 +131,12 @@ fn requests(rt: PyRef<runtime::Runtime>) -> u64 {
     rt.client().next.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Closes the stores this process hosts (registered with `atexit`).
+#[pyfunction]
+fn close_all(py: Python<'_>) {
+    py.detach(fg_embed::close_all)
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("PlanningError", m.py().get_type::<errors::PlanningError>())?;
@@ -145,5 +151,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(copied_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(requests, m)?)?;
     m.add_function(wrap_pyfunction!(value_keys, m)?)?;
-    m.add_function(wrap_pyfunction!(worker_link, m)?)
+    m.add_function(wrap_pyfunction!(worker_link, m)?)?;
+    m.add_function(wrap_pyfunction!(close_all, m)?)?;
+    m.py().import("atexit")?.call_method1("register", (m.getattr("close_all")?,))?;
+    Ok(())
 }

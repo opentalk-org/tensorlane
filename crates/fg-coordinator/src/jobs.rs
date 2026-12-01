@@ -187,8 +187,10 @@ impl Shared {
         let plan = facts::plan(&self.store, &self.catalog, &self.facts, &submit.ir, &submit.options).await?;
         let mut outputs: BTreeMap<String, Vec<Name>> = BTreeMap::new();
         for name in &plan.selection.run {
-            let table = fg_logic::loops::output_table(&plan.graph, name);
-            let table = table.ok_or_else(|| Error::Invalid("values run from MVP 3 on".into()))?;
+            // A value (N→1) runs in the lease of the table it reads.
+            let reads = || plan.graph.nodes.get(name)?.streams().first().copied();
+            let table = fg_logic::loops::output_table(&plan.graph, name).or_else(reads);
+            let table = table.ok_or_else(|| Error::Invalid(format!("{name:?} reads no table")))?;
             outputs.entry(table.to_owned()).or_default().push(name.clone());
         }
         let (mut targets, mut ops) = (vec![], BTreeMap::new());
@@ -197,7 +199,7 @@ impl Shared {
             let recipe = |n: &Name| match (n, plan.graph.nodes.get(n)) {
                 (Name::Column { column, .. }, Some(node @ Node::Column { op, constants, params, .. })) => {
                     let args = node.columns().into_iter().map(String::from).collect();
-                    let binding = fg_logic::ir::binding(params.values());
+                    let binding = fg_logic::keys::binding(params.values());
                     let recipe = fg_logic::keys::recipe_key(&op.op_key, &constants.0, &binding);
                     Some((column.clone(), op.op_key, recipe, Args(args), op.name.clone()))
                 }
@@ -265,28 +267,6 @@ impl Shared {
         preflight::failures(&findings).map_or(Ok(()), |why| Err(Error::Invalid(why)))
     }
 
-    /// Claims the columns `job` defines; a running job defining one with other code refuses it.
-    fn claim(&self, job: JobId, targets: &[Target]) -> Result<(), ControlError> {
-        let mut claims = self.claims.lock().unwrap();
-        let all = || targets.iter().flat_map(|t| std::iter::once(t).chain(&t.also));
-        for t in all() {
-            for (column, key, ..) in &t.recipes {
-                if let Some((other, k)) = claims.get(&(t.t, column.clone()))
-                    && k != key
-                {
-                    let column = format!("{}.{column}", t.table);
-                    return Err(ControlError::RecipeConflict { column, job: *other });
-                }
-            }
-        }
-        for t in all() {
-            for (column, key, ..) in &t.recipes {
-                claims.insert((t.t, column.clone()), (job, *key));
-            }
-        }
-        Ok(())
-    }
-
     /// Records the changed recipes, then the job with its grants (blocks and id blocks persisted
     /// first), or the job as succeeded when coverage holds every output.
     async fn start(
@@ -304,23 +284,26 @@ impl Shared {
         let heads = plan.heads.iter().map(|(n, (t, v))| (n, (*t, *v))).chain(new);
         let mut heads: Vec<(String, TableId, Option<u64>)> =
             heads.map(|(n, (t, v))| (n.clone(), t, v)).collect();
-        let mut grants = vec![];
-        for Target { t, names, recipes, also, .. } in targets {
-            for (t, recipes) in
-                std::iter::once((t, recipes)).chain(also.into_iter().map(|a| (a.t, a.recipes)))
-            {
-                let current = self.catalog.recipes(t).await?;
-                for (column, op_key, recipe, args) in &recipes {
-                    let same =
-                        |r: &&Recipe| &r.column_name == column && r.recipe == *recipe && &r.args == args;
-                    if !current.iter().any(|r| same(&r)) {
-                        let op = facts::ops(submit, record.id).into_iter().find(|o| o.op_key == *op_key);
-                        self.define(t, column, (*op_key, *recipe), args, record.id, op).await?;
-                        let head = self.catalog.head(t).await?; // same rows; its manifest is held
-                        heads.iter_mut().filter(|h| h.1 == t && h.2.is_some()).for_each(|h| h.2 = head);
-                    }
+        // Every output's recipes first: a lease of one target (a view) reads another's columns.
+        let defined: Vec<(TableId, &Vec<_>)> = targets
+            .iter()
+            .flat_map(|x| std::iter::once(x).chain(&x.also))
+            .map(|x| (x.t, &x.recipes))
+            .collect();
+        for (t, recipes) in defined {
+            let current = self.catalog.recipes(t).await?;
+            for (column, op_key, recipe, args) in recipes {
+                let same = |r: &&Recipe| &r.column_name == column && r.recipe == *recipe && &r.args == args;
+                if !current.iter().any(|r| same(&r)) {
+                    let op = facts::ops(submit, record.id).into_iter().find(|o| o.op_key == *op_key);
+                    self.define(t, column, (*op_key, *recipe), args, record.id, op).await?;
+                    let head = self.catalog.head(t).await?; // same rows; its manifest is held
+                    heads.iter_mut().filter(|h| h.1 == t && h.2.is_some()).for_each(|h| h.2 = head);
                 }
             }
+        }
+        let mut grants = vec![];
+        for Target { t, names, .. } in targets {
             let columns = facts::columns_of(&plan.graph, &names);
             if crate::options::unchanged(&self.catalog, &plan.graph, (t, &names), &submit.options).await? {
                 continue;
@@ -370,6 +353,7 @@ impl Shared {
             (lease.ttl_ms, lease.env, lease.inputs) = (self.config.lease_ttl.as_millis() as u64, env, inputs);
             lease.options = options;
             lease.state.chains = crate::chains::starts(self, &lease, &op_keys).await?;
+            lease.state.stale = crate::options::stale(self, &lease, &op_keys).await?;
             lease.state.secrets = self.lease_secrets(&plan.graph).await?;
             lease.region.fragments = fragments.filter(|_| n == 1 && !submit.options.follow);
             grants.push(self.ranks(lease, ids, n).await?);
@@ -392,9 +376,10 @@ impl Shared {
         Ok(grants)
     }
 
-    /// The output table of `names`: a view's or writers' is created on first use; a column's exists.
+    /// The output table of `names`: a view's or writers' is created on first use; a column's or a
+    /// value's input exists.
     async fn output(&self, table: &str, names: &[Name]) -> Result<TableId> {
-        match names.iter().find(|n| !matches!(n, Name::Column { .. })) {
+        match names.iter().find(|n| !matches!(n, Name::Column { .. } | Name::Value(_))) {
             Some(Name::View(_)) => self.catalog.table(table, TableKind::View).await,
             Some(_) => self.catalog.table(table, TableKind::Op).await,
             None => {

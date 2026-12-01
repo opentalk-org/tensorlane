@@ -5,11 +5,11 @@ use arrow_array::{cast::AsArray, types::Int64Type};
 use fg_logic::ir::OpSpec;
 use fg_model::ids::{FileId, Key, Pos, PosRange, TableId};
 use fg_model::record::ChainKind;
-use fg_model::wire::{ActorCall, CallStats, Checkpoint, Init, Mark, Pass, Return, Yield};
+use fg_model::wire::{CallStats, Checkpoint, Init, Mark, Pass, Return, Yield};
 use futures::future::BoxFuture;
 use std::{sync::Mutex, time::Duration, time::Instant};
 
-fn one(name: &str, a: impl Array + 'static) -> RecordBatch {
+pub(crate) fn one(name: &str, a: impl Array + 'static) -> RecordBatch {
     RecordBatch::try_from_iter([(name, Arc::new(a) as ArrayRef)]).unwrap()
 }
 type Replies = Result<Option<Msg>>;
@@ -28,22 +28,27 @@ impl Reply for Fake {
         Box::pin(async { self.1.lock().await.recv().await.unwrap_or(Ok(None)) })
     }
 }
-fn fake(first: Vec<Replies>, answer: impl FnMut(Msg) -> Vec<Replies> + Send + 'static) -> Ret {
+pub(crate) fn fake(first: Vec<Replies>, answer: impl FnMut(Msg) -> Vec<Replies> + Send + 'static) -> Ret {
     let (tx, rx) = mpsc::unbounded_channel();
     first.into_iter().for_each(|r| drop(tx.send(r)));
     Ok(Box::new(Fake(Mutex::new((Box::new(answer), tx)), rx.into())))
 }
-fn ret(read: u64, v: i64) -> Replies {
+pub(crate) fn ret(read: u64, v: i64) -> Replies {
     Ok(Some(Msg::Return(Return { row: 0, read: vec![read], body: one("value", Int64Array::from(vec![v])) })))
 }
-fn ckpt(read: u64, n: i64) -> Replies {
+pub(crate) fn ckpt(read: u64, n: i64) -> Replies {
     let body = one("state", LargeBinaryArray::from_vec(vec![&n.to_le_bytes()[..]]));
     Ok(Some(Msg::Checkpoint(Checkpoint { row: 0, read: vec![read], body })))
 }
 /// The calls made; the first `.2` calls die at row `.1`, or raise when they are actor calls; with
 /// `.3` a call reads its stream twice.
 #[derive(Default)]
-struct Worker(Mutex<Vec<Call>>, Option<i64>, usize, bool);
+pub(crate) struct Worker(
+    pub(crate) Mutex<Vec<Call>>,
+    pub(crate) Option<i64>,
+    pub(crate) usize,
+    pub(crate) bool,
+);
 impl Host for Worker {
     /// Each row read: `10x`, and a checkpoint of the count every 2 rows; at row `die` the
     /// process dies, which reads as out of memory.
@@ -98,7 +103,7 @@ impl Host for Worker {
     }
 }
 /// Rows `x` at `[0, x]`.
-fn rows(xs: &[i64]) -> RecordBatch {
+pub(crate) fn rows(xs: &[i64]) -> RecordBatch {
     let h = FixedSizeBinaryArray::try_from_iter(xs.iter().map(|&x| [x as u8; 16])).unwrap();
     let pos = Pos::to_arrow(&xs.iter().map(|&x| Pos(vec![0, x])).collect::<Vec<_>>());
     let cols = [Arc::new(Int64Array::from(xs.to_vec())) as ArrayRef, Arc::new(pos), Arc::new(h)];
@@ -107,12 +112,12 @@ fn rows(xs: &[i64]) -> RecordBatch {
 #[derive(Default)]
 /// Rows written, records put, per commit the rows of the last link, and the rows written at
 /// each interval flush (an interval falls due when `.4.0` is notified; `.4.1` tells a flush).
-struct Sunk(
-    Vec<RecordBatch>,
-    Vec<Out>,
-    Vec<usize>,
-    Vec<usize>,
-    Arc<(tokio::sync::Notify, tokio::sync::Notify)>,
+pub(crate) struct Sunk(
+    pub(crate) Vec<RecordBatch>,
+    pub(crate) Vec<Out>,
+    pub(crate) Vec<usize>,
+    pub(crate) Vec<usize>,
+    pub(crate) Arc<(tokio::sync::Notify, tokio::sync::Notify)>,
 );
 impl Sink for Sunk {
     fn rows(&mut self, batch: RecordBatch) -> BoxFuture<'_, Result<Loc>> {
@@ -141,14 +146,14 @@ impl Sink for Sunk {
     }
 }
 impl Sunk {
-    fn links(&self) -> Vec<LinkRecord> {
+    pub(crate) fn links(&self) -> Vec<LinkRecord> {
         self.1.iter().filter_map(|o| if let Out::Link(l) = o { Some(l.clone()) } else { None }).collect()
     }
-    fn outs(&self, kind: &str) -> Vec<String> {
+    pub(crate) fn outs(&self, kind: &str) -> Vec<String> {
         self.1.iter().map(|o| format!("{o:?}")).filter(|o| o.starts_with(kind)).collect()
     }
 }
-fn spec(retries: u32, refresh: bool) -> Spec {
+pub(crate) fn spec(retries: u32, refresh: bool) -> Spec {
     let op = OpSpec::new("count", Key([3; 16]), "test", "count");
     let args = one("k", Int64Array::from(vec![1]));
     let streams = vec![Stream { param: "xs".into(), table: "t".into(), id: TableId(1), columns: vec![] }];
@@ -157,7 +162,7 @@ fn spec(retries: u32, refresh: bool) -> Spec {
 }
 /// A reduce: reads every row and reports it only when it returns; counts its store reads.
 #[derive(Default)]
-struct Reduce(Worker, std::sync::atomic::AtomicUsize);
+pub(crate) struct Reduce(pub(crate) Worker, pub(crate) std::sync::atomic::AtomicUsize);
 impl Host for Reduce {
     fn call(&self, _: Call) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
         let end = |m| matches!(m, Msg::Input(i) if i.end);
@@ -180,7 +185,7 @@ impl Host for Reduce {
 }
 /// A stream call over rows `x` at `[0, x]` read from file `f<100 + x>`, fed `chunk` rows at a time,
 /// holding `hold` bytes for a replay; `refresh` recomputes the first stored link.
-async fn run(
+pub(crate) async fn run(
     w: &Arc<Worker>,
     start: Start,
     retries: u32,
@@ -250,6 +255,49 @@ async fn a_failed_rank_ends_its_lease_instead_of_retrying_in_its_process() {
     assert!(matches!(e, Error::Transient(_)), "{e}");
     assert_eq!(w.0.lock().unwrap().len(), 1, "no second attempt in this lease");
 }
+/// Two yields, then a checkpoint, per row read.
+struct Twice;
+impl Host for Twice {
+    fn call(&self, _: Call) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
+        let (pass, mut read) = (Ok(Some(Msg::Pass(Pass { param: "xs".into() }))), 0);
+        Box::pin(std::future::ready(fake(vec![pass], move |m| {
+            let Msg::Input(i) = m else { return vec![] };
+            let mut out = vec![];
+            for &x in i.body.column_by_name("x").map_or(&[][..], |c| c.as_primitive::<Int64Type>().values()) {
+                read += 1;
+                for y in [10 * x, 20 * x] {
+                    let body = one("y", Int64Array::from(vec![y]));
+                    out.push(Ok(Some(Msg::Yield(Yield { row: 0, read: vec![read], body }))));
+                }
+                out.push(ckpt(read, x));
+            }
+            out.extend(i.end.then(|| ret(read, 0)));
+            out
+        })))
+    }
+    fn blob<'a>(&'a self, h: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(std::future::ready(Ok(u64::from_str_radix(h, 16).unwrap().to_le_bytes().to_vec())))
+    }
+}
+#[tokio::test]
+async fn several_yields_before_each_checkpoint_close_one_link_per_checkpoint() {
+    let (mut r, mut s) = (Range::new(spec(0, false), Arc::new(Twice), Start::default()), Sunk::default());
+    for x in [1, 2, 3] {
+        r.feed(Event::Rows { input: 0, batch: rows(&[x]), file: FileId(100 + x as u64) }, &mut s)
+            .await
+            .unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while s.links().len() < x as usize {
+            assert!(Instant::now() < end, "row {x}'s checkpoint is seen");
+            r.replies(&mut s, None).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(5), r.finish(&mut s)).await.expect("it returns").unwrap();
+    let shape: Vec<_> = s.links().iter().map(|l| (l.k, l.rows.len())).collect();
+    assert_eq!(shape, [(0, 2), (1, 2), (2, 2), (3, 0)]);
+    assert!(s.outs("Chain")[0].contains("Returned"));
+}
 #[tokio::test]
 async fn range_driver_closes_links_and_restarts_after_one() {
     let w = Arc::new(Worker(Mutex::default(), Some(6), 1, false));
@@ -294,182 +342,4 @@ async fn retry_policy_by_split() {
     let s = run(&w, Start::default(), 3, (1, HOLD, false)).await;
     assert_eq!((s.links().len(), w.0.lock().unwrap().len(), s.outs("Error").len()), (1, 2, 1));
     assert!(s.outs("Chain")[0].contains("Failed"));
-}
-#[tokio::test]
-async fn actor_route_calls_retry_per_the_ops_retries() {
-    for (fails, retries, ok) in [(2, 3, true), (2, 2, false)] {
-        let mut op = OpSpec::new("A", Key([4; 16]), "test", "A");
-        op.exec.retries = retries;
-        let (host, sink) = (Arc::new(Worker(Mutex::default(), None, fails, false)), &mut Sunk::default());
-        let mut a =
-            crate::actor::Actor::new(op, one("k", Int64Array::from(vec![1])), false, host, Start::default());
-        let ((asks, queue), (tx, reply)) = (mpsc::channel(1), tokio::sync::oneshot::channel());
-        let call = ActorCall { seq: 0, method: "m".into(), body: one("x", Int64Array::from(vec![1])) };
-        asks.send((call, tx)).await.unwrap();
-        drop(asks);
-        a.serve(queue, sink).await.unwrap();
-        let (reply, want) = (format!("{:?}", reply.await.unwrap()), if ok { "Return" } else { "ValueError" });
-        assert!(reply.contains(want), "{fails} raises, {retries} attempts: {reply}");
-        assert_eq!(sink.links().len(), ok as usize, "a checkpoint reply is in before the reply resolves");
-        assert_eq!(sink.2, [1].repeat(ok as usize), "committed with the call's log row before replying");
-        assert!(sink.0.iter().all(|b| b.column_by_name("_id").is_some()), "log rows have an _id");
-    }
-}
-/// An actor that answers its first call only.
-struct Stuck(Worker);
-impl Host for Stuck {
-    fn call(&self, c: Call) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
-        self.0.call(c)
-    }
-    fn actor(&self, _: Init) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
-        let stats = || Ok(Some(Msg::Stats(CallStats { worker_s: 0.0, gpu_seconds: 0.0 })));
-        let first = |m| matches!(m, Msg::ActorCall(ActorCall { seq: 0, .. }));
-        Box::pin(std::future::ready(fake(
-            vec![],
-            move |m| if first(m) { vec![ret(0, 1), stats()] } else { vec![] },
-        )))
-    }
-    fn blob<'a>(&'a self, h: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
-        self.0.blob(h)
-    }
-    fn rescan(&self, t: TableId) -> futures::stream::BoxStream<'static, Result<Msg>> {
-        self.0.rescan(t)
-    }
-}
-#[tokio::test]
-async fn an_actor_publishes_its_log_rows_at_the_commit_interval_while_idle_or_in_a_call() {
-    for in_call in [false, true] {
-        let op = OpSpec::new("A", Key([4; 16]), "test", "A");
-        let (host, sink) = (Arc::new(Stuck(Worker::default())), &mut Sunk::default());
-        let due = sink.4.clone();
-        let init = one("k", Int64Array::from(vec![1]));
-        let mut a = crate::actor::Actor::new(op, init, false, host, Start::default());
-        let ((asks, queue), (tx, reply)) = (mpsc::channel(2), tokio::sync::oneshot::channel());
-        let call = |seq| ActorCall { seq, method: "m".into(), body: one("x", Int64Array::from(vec![1])) };
-        asks.send((call(0), tx)).await.unwrap();
-        if in_call {
-            asks.send((call(1), tokio::sync::oneshot::channel().0)).await.unwrap(); // never answered
-        }
-        let serve = a.serve(queue, sink);
-        let flushed = async {
-            reply.await.unwrap();
-            due.0.notify_one();
-            tokio::time::timeout(Duration::from_secs(5), due.1.notified()).await.is_ok()
-        };
-        let flushed = tokio::select! {
-            served = serve => served.is_ok() && false,
-            flushed = flushed => flushed,
-        };
-        drop(asks);
-        assert!(flushed && sink.3 == [1], "the answered call's log row flushes (in a call: {in_call})");
-    }
-}
-#[tokio::test]
-async fn links_hold_the_rows_the_worker_consumed() {
-    // All six rows go out at once; each checkpoint's link ends at the rows read before it.
-    let s = run(&Arc::new(Worker::default()), Start::default(), 0, (6, HOLD, false)).await;
-    let his: Vec<_> = s.links().iter().map(|l| l.reads.first().and_then(|r| r.hi.clone())).collect();
-    assert_eq!(his[..3], [Some(Pos(vec![0, 2])), Some(Pos(vec![0, 4])), Some(Pos(vec![0, 6]))]);
-}
-#[tokio::test]
-async fn second_passes_and_restarts_past_the_hold_read_the_store_again() {
-    let ys =
-        |s: &Sunk| s.0.iter().map(|b| b.column(0).as_primitive::<Int64Type>().value(0)).collect::<Vec<_>>();
-    let s = run(&Arc::new(Worker(Mutex::default(), Some(9), 1, true)), Start::default(), 1, (1, HOLD, false))
-        .await;
-    assert_eq!(ys(&s), [1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6].map(|x| 10 * x), "pass 1 from the store");
-    assert!(s.outs("Chain")[0].contains("Returned"));
-    // Holding nothing, the restart after link 0 reads rows 3.. from the store, and live rows it
-    // already sent are not sent twice.
-    let w = Arc::new(Worker(Mutex::default(), Some(3), 1, false));
-    let s = run(&w, Start::default(), 1, (1, 0, false)).await;
-    assert_eq!((ys(&s), w.0.lock().unwrap().len()), ([1, 2, 3, 4, 5, 6].map(|x| 10 * x).to_vec(), 2));
-}
-#[tokio::test]
-async fn unreported_live_rows_keep_only_their_hashes() {
-    // Live rows (in no stored file) decoded off the wire, their columns in one buffer with a wide
-    // column: until the worker reports them read, only their `_pos` and `__fg_h` stay held.
-    let (w, s) = (Arc::new(Reduce::default()), &mut Sunk::default());
-    let mut r = Range::new(spec(0, false), w.clone(), Start::default());
-    r.hold = 1 << 20;
-    for x in 1..=6 {
-        let pad = Arc::new(LargeBinaryArray::from_vec(vec![&[7u8; 512 << 10][..]])) as ArrayRef;
-        let mut cols: Vec<(String, ArrayRef)> = vec![("pad".into(), pad)];
-        let b = rows(&[x]);
-        cols.extend(b.schema().fields().iter().map(|f| f.name().clone()).zip(b.columns().iter().cloned()));
-        let (batch, file) = (RecordBatch::try_from_iter(cols).unwrap(), FileId(900 + x as u64));
-        let Msg::Rows { batch, .. } =
-            Msg::decode(Msg::Rows { batch, file }.encode().unwrap().into()).unwrap()
-        else {
-            panic!("rows")
-        };
-        r.feed(Event::Rows { input: 0, batch, file }, s).await.unwrap();
-    }
-    r.feed(Event::End { input: 0 }, s).await.unwrap();
-    let end = Instant::now() + Duration::from_secs(5);
-    while r.status == ChainStatus::Open {
-        assert!(Instant::now() < end, "the reduce returns");
-        tokio::task::yield_now().await;
-        r.replies(s, None).await.unwrap();
-    }
-    assert!(s.outs("Chain")[0].contains("Returned"));
-    assert_eq!(
-        w.1.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "6 rows' hashes fit the hold: no store read"
-    );
-}
-#[tokio::test]
-async fn unreported_reads_past_the_hold_are_hashed_from_the_store() {
-    // Kept in memory or read again from the store, the link hashes the same rows.
-    let mut seen = vec![];
-    for hold in [HOLD, 1] {
-        let (w, s) = (Arc::new(Reduce::default()), &mut Sunk::default());
-        let mut r = Range::new(spec(0, false), w.clone(), Start::default());
-        r.hold = hold;
-        for x in 1..=6 {
-            r.feed(Event::Rows { input: 0, batch: rows(&[x]), file: FileId(100 + x as u64) }, s)
-                .await
-                .unwrap();
-        }
-        r.feed(Event::End { input: 0 }, s).await.unwrap();
-        let end = Instant::now() + Duration::from_secs(5);
-        while r.status == ChainStatus::Open {
-            assert!(Instant::now() < end, "the reduce returns");
-            tokio::task::yield_now().await;
-            r.replies(s, None).await.unwrap();
-        }
-        assert!(s.outs("Chain")[0].contains("Returned"));
-        seen.push((s.links()[0].input_digest, w.1.load(std::sync::atomic::Ordering::SeqCst)));
-    }
-    assert_eq!(seen[0].0, seen[1].0, "the same input digest");
-    assert_eq!((seen[0].1, seen[1].1), (0, 1), "rows past the hold come from one store read");
-}
-
-#[test]
-fn workers_read_column_values_and_table_records() {
-    let rows = RecordBatch::try_from_iter([
-        ("_id", Arc::new(arrow_array::StringArray::from(vec!["a"])) as ArrayRef),
-        ("_pos", Arc::new(Pos::to_arrow(&[Pos(vec![1, 0])])) as ArrayRef),
-        ("x", Arc::new(Int64Array::from(vec![7])) as ArrayRef),
-        ("_rowaddr", Arc::new(arrow_array::UInt64Array::from(vec![0])) as ArrayRef),
-    ])
-    .unwrap();
-    let stream = |columns: &[&str]| Stream {
-        param: "xs".into(),
-        table: "t".into(),
-        id: TableId(1),
-        columns: columns.iter().map(|c| c.to_string()).collect(),
-    };
-    let names = |b: RecordBatch| b.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
-    let values = stream(&["x"]).worker_rows(rows.clone()).unwrap();
-    assert_eq!(
-        (names(values.clone()), values.column(0).as_primitive::<Int64Type>().value(0)),
-        (vec!["value".into()], 7)
-    );
-    assert_eq!(
-        names(stream(&[]).worker_rows(rows).unwrap()),
-        ["_id", "x"],
-        "records keep _id and user columns"
-    );
 }

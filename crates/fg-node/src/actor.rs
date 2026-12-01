@@ -13,6 +13,7 @@ use crate::chain::{Chain, Start};
 use crate::range::{Host, Out, Reply, Sink};
 use arrow_array::{ArrayRef, BinaryArray, Int64Array, RecordBatch, StringArray};
 use fg_logic::ir::OpSpec;
+use fg_model::formats::Loc;
 use fg_model::ids::Pos;
 use fg_model::record::ChainKind;
 use fg_model::wire::{ActorCall, Init, Msg, Return};
@@ -140,6 +141,8 @@ pub(crate) struct Actor {
     host: Arc<dyn Host>,
     chain: Chain,
     stream: Option<Arc<dyn Reply>>,
+    /// Log rows not yet written: a round's rows go as one fragment.
+    logs: Vec<RecordBatch>,
 }
 
 impl Actor {
@@ -148,7 +151,7 @@ impl Actor {
         let chain = Chain::open(op.op_key, ChainKind::Actor, 0, start);
         let mut session = Session::new(resume);
         session.state = chain.state.clone();
-        Actor { session, op, init, host, chain, stream: None }
+        Actor { session, op, init, host, chain, stream: None, logs: vec![] }
     }
 
     /// Runs the oldest pending call, up to `retries` attempts while it raises, then logs it at
@@ -161,7 +164,13 @@ impl Actor {
         };
         let (mut attempt, started) = (1, crate::records::micros());
         let (reply, state) = loop {
-            match self.attempt(seq, &method, &args).await {
+            let mut logs = (std::mem::take(&mut self.logs), None);
+            let tried = flushing(self.attempt(seq, &method, &args), sink, &mut logs).await?;
+            self.logs = logs.0;
+            if let Some(loc) = logs.1 {
+                self.chain.wrote(loc);
+            }
+            match tried {
                 Ok((Err(_), _)) if attempt < self.op.exec.retries => attempt += 1,
                 Ok(reply) => break reply,
                 Err(_) => {
@@ -224,6 +233,7 @@ impl Actor {
 
     /// The last answered call checkpointed: a link of the session's chain, holding its log row.
     async fn checkpoint(&mut self, body: &RecordBatch, sink: &mut dyn Sink) -> Result<()> {
+        self.write_logs(sink).await?;
         let hash = sink.blob(crate::range::state(body)?).await?;
         self.session.checkpointed(hash.clone());
         let closed = self.chain.close(Some(hash));
@@ -263,8 +273,16 @@ impl Actor {
             ("error", text(error)),
             ("_pos", Arc::new(Pos::to_arrow(&[pos]))),
         ];
-        let loc = sink.rows(RecordBatch::try_from_iter(cols)?).await?;
-        self.chain.wrote(loc);
+        // Nullable throughout, so the round's rows concatenate whichever of them hold nulls.
+        self.logs.push(RecordBatch::try_from_iter_with_nullable(cols.map(|(n, a)| (n, a, true)))?);
+        Ok(())
+    }
+
+    /// Writes the log rows held as one batch.
+    async fn write_logs(&mut self, sink: &mut dyn Sink) -> Result<()> {
+        if let Some(loc) = write(&mut self.logs, sink).await? {
+            self.chain.wrote(loc);
+        }
         Ok(())
     }
 
@@ -283,11 +301,13 @@ impl Actor {
                         None => break,
                     },
                     () = sink.due() => {
+                        self.write_logs(sink).await?;
                         sink.flush().await?; // log rows commit within an interval
                         continue;
                     }
                 }
             } else if sink.due().now_or_never().is_some() {
+                self.write_logs(sink).await?;
                 sink.flush().await?;
             }
             while let Ok(ask) = asks.try_recv() {
@@ -308,6 +328,7 @@ impl Actor {
                 drop(tx.send(answer(reply)));
             }
         }
+        self.write_logs(sink).await?;
         self.cancel();
         for (_, mut reply, tx) in queue {
             drop(tx.send(answer(reply.try_recv().unwrap_or_else(|_| Err(Error::Failed("dropped".into()))))));
@@ -329,15 +350,32 @@ impl Actor {
 }
 
 /// `call` to its end; meanwhile the sink publishes its rows at each commit interval, so the log
-/// rows of answered calls commit while a long call runs.
-async fn flushing<T>(call: impl Future<Output = T>, sink: &mut dyn Sink) -> Result<T> {
+/// rows of answered calls (`logs.0`, written first, at `logs.1`) commit while a long call runs.
+async fn flushing<T>(
+    call: impl Future<Output = T>,
+    sink: &mut dyn Sink,
+    logs: &mut (Vec<RecordBatch>, Option<Loc>),
+) -> Result<T> {
     tokio::pin!(call);
     loop {
         tokio::select! {
             out = &mut call => return Ok(out),
-            () = sink.due() => sink.flush().await?,
+            () = sink.due() => {
+                if let Some(loc) = write(&mut logs.0, sink).await? {
+                    logs.1 = Some(loc);
+                }
+                sink.flush().await?
+            }
         }
     }
+}
+
+/// Writes `logs` as one batch, leaving them empty; where it landed.
+async fn write(logs: &mut Vec<RecordBatch>, sink: &mut dyn Sink) -> Result<Option<Loc>> {
+    let Some(first) = logs.first() else { return Ok(None) };
+    let batch = lance::deps::datafusion::arrow::compute::concat_batches(&first.schema(), logs.iter())?;
+    logs.clear();
+    Ok(Some(sink.rows(batch).await?))
 }
 
 /// A call's reply as the route sends it: `Return`, or `Error` with type, message and traceback.

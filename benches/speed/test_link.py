@@ -1,12 +1,12 @@
-"""Link throughput against this machine's floors. The cluster check (TCP+TLS Link at a 150 ms
-link against raw TCP through the same proxy) needs `fg server`/`fg node` from MVP 2; until then
-this file measures the floors and the shared-memory Link a second local process dials."""
+"""Link throughput against this machine's floors: the shared-memory Link a second local process
+dials, and the TCP+TLS Link of a cluster client at 150 ms against raw TCP through the same proxy."""
 
 import json
 import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 from _kit import RTT, MiB, Proxy, discard, memcpy_floor, record, tcp_floor, timed
@@ -63,3 +63,31 @@ def test_shared_memory_link_reaches_memcpy_floor(tmp_path, monkeypatch):
     floor = here + ROWS * CELL / memcpy_floor()
     pct = record("shared-memory Link", floor, there, unit="s, floor / dialer", host_s=here, dialer_s=there)
     assert pct >= 80
+
+
+def test_link_reaches_line_rate_at_150ms(tmp_path, monkeypatch):
+    """A cluster client reads a 64 MiB column from `fg server` through the 150 ms proxy; the floor is
+    one RTT plus the bytes at raw TCP's rate through the same proxy. 1% loss needs netem (root)."""
+    sys.path.insert(0, str(Path(__file__).parents[2] / "tests"))
+    from conftest import Cluster
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("FG_CA", str(tmp_path / "cluster/server/.fieldgraph/server/ca.pem"))
+    check, data, c = "TCP+TLS Link at 150 ms", os.urandom(ROWS * CELL), None
+    try:
+        c = Cluster(tmp_path / "cluster")
+        c.project().table("t", [{"id": i, "b": data[i * CELL : (i + 1) * CELL]} for i in range(ROWS)])
+        proxy, sink = Proxy(int(c.clients.rsplit(":", 1)[1])), Proxy(discard())
+        proxy.delay = sink.delay = RTT / 2
+        q = fg.project(c.name, cluster=f"127.0.0.1:{proxy.port}")
+        took = timed(lambda: q.get(q.table("t").b), repeat=2)
+    except Exception as e:
+        record(check, 0, 1, error=repr(e)[:300])
+        raise
+    finally:
+        _ = c and c.close()
+    pct = record(check, RTT + len(data) / tcp_floor(sink.port), took, unit="s, floor / Link", link_s=took)
+    record(
+        f"{check}, 1% loss", 0, 1, error="netem needs CAP_NET_ADMIN; a userspace proxy cannot drop packets"
+    )
+    assert pct >= 80, f"{check}: {pct:.0f}% of raw TCP; 1% loss not measured"

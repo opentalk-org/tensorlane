@@ -23,8 +23,8 @@ pub(crate) struct Core {
     out: Out,
     side: u64,
     opened: AtomicU64,
-    halves: Mutex<Halves>,
-    credit: Semaphore,
+    pub(crate) halves: Mutex<Halves>,
+    pub(crate) credit: Semaphore,
     ctl: mpsc::UnboundedSender<Frame>,
     faults: Faults,
 }
@@ -195,10 +195,6 @@ impl Inlet {
 }
 
 impl Core {
-    pub(crate) fn is_lost(&self) -> bool {
-        self.credit.is_closed()
-    }
-
     /// A link's core, and the inlet its carrier delivers into, which hands opened streams to
     /// `accepts`.
     pub(crate) fn new(

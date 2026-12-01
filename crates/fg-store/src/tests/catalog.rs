@@ -1,4 +1,5 @@
 use super::*;
+use crate::reconcile::CatalogEdit;
 
 #[tokio::test]
 async fn sqlite_records_round_trip_and_heads_are_atomic() -> Result<()> {

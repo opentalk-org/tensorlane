@@ -47,6 +47,10 @@ async fn edit_rows(s: &Shared, batches: Vec<RecordBatch>) -> Result<RecordBatch>
     let (blobs, rows): (Vec<_>, Vec<_>) = batches.into_iter().partition(blobs);
     s.put_blobs(&blobs).await?;
     let first = rows.first().ok_or_else(|| Error::Invalid("the request has no rows".into()))?;
+    if first.num_columns() == 0 {
+        return Ok(first.clone()); // an empty literal: no columns, no rows
+    }
+    crate::edits::unreserved_records(first)?;
     s.located(concat_batches(&first.schema(), &rows)?).await
 }
 
@@ -65,17 +69,9 @@ pub(crate) fn query_of(rpc: &Rpc) -> Option<Result<Query>> {
             let sql = format!("SELECT {} FROM {} ORDER BY _pos", quote(column), quote(table));
             Some(Ok(Query { sql, p: Params::None, ir: ir.clone() }))
         }
-        Rpc::Logs { job, op, .. } => Some(Ok(logs_query(*job, op.as_deref(), None))),
+        Rpc::Logs { job, op, .. } => Some(Ok(crate::server::logs_query(*job, op.as_deref(), None))),
         _ => None,
     }
-}
-
-/// `Job.logs`: the job's `fg.logs` lines (of `op`) in time order, after time `after` (µs), with it as `t`.
-pub(crate) fn logs_query(job: JobId, op: Option<&str>, after: Option<i64>) -> Query {
-    let op = op.map_or(String::new(), |o| format!(" AND op = '{}'", o.replace('\'', "''")));
-    let after = after.map_or(String::new(), |t| format!(" AND CAST(time AS BIGINT) > {t}"));
-    let sql = format!("SELECT line, CAST(time AS BIGINT) AS t FROM fg.logs WHERE job = '{job}'{op}{after}");
-    Query { sql: sql + " ORDER BY time, _id", p: Params::None, ir: None }
 }
 
 /// A client query: its SQL, parameters, and the client handle's pending definitions (`ir`).
@@ -111,17 +107,21 @@ fn quote(n: &str) -> String {
     format!("\"{}\"", n.replace('"', "\"\""))
 }
 
-pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>) -> Answer {
+pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, mut batches: Vec<RecordBatch>) -> Answer {
     let cx = crate::edits::Ctx { store: &s.store, catalog: &s.catalog, blocks: &s.blocks };
+    // A define checks its literal before it writes anything: one that raises leaves no table.
+    if let Rpc::Define { .. } = &rpc {
+        batches = vec![crate::edits::literal(&edit_rows(s, batches).await?)?];
+    }
     if let Rpc::Define { table, options } | Rpc::Declare { table, options } = &rpc {
         s.place(table, options.store.as_deref()).await?;
-        s.index(table, &options.index, &batches).await?;
+        s.table_options(table, options, &batches).await?;
     }
     match rpc {
         Rpc::Define { table, .. } => {
             let t = s.catalog.table(&table, TableKind::Editable).await?;
             let _lock = s.locks.lock([t]).await;
-            crate::edits::define(&cx, &table, &edit_rows(s, batches).await?).await?;
+            crate::edits::define(&cx, &table, &batches[0]).await?;
             s.edited(t).await;
             rows(vec![])
         }
@@ -167,7 +167,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         Rpc::Pin { job } => {
             let mut record = s.catalog.job(job).await?.ok_or_else(|| Error::NotFound(format!("{job}")))?;
             record.pinned = true;
-            s.catalog.put_job(&record).await?;
+            crate::blocks::edit(s, vec![(fg_store::reconcile::PROJECT, CatalogEdit::Job(record))]).await?;
             reply(Reply::Done)
         }
         rpc @ (Rpc::Sql { .. } | Rpc::Get { .. } | Rpc::Logs { .. }) => {
@@ -187,6 +187,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         }
         Rpc::DeleteRecipe { table, column } => {
             let t = s.idle(&table).await?;
+            let _lock = s.locks.lock([t]).await; // dropping an input column writes t's next version
             match s.computed(t, &table, &column).await {
                 Err(Error::NotFound(_)) => crate::edits::drop_column(&cx, &table, &column).await?,
                 found => {
@@ -238,7 +239,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             reply(Reply::Done)
         }
         Rpc::DefineView { .. } => later("stored views", 3),
-        Rpc::GetValue { .. } => later("values", 3),
+        Rpc::GetValue { name, fields } => rows(vec![crate::options::value(s, &name, &fields).await?]),
         Rpc::GetBlob { hash } => reply(Reply::Blob(s.blob_info(&hash).await?)),
         Rpc::ActorOpen { name, ir, bundle, .. } => {
             s.put_blobs(&batches).await?;

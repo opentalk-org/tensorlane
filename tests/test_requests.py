@@ -1,0 +1,117 @@
+"""Store requests of the `.cluster` rows of docs/requests.md shipped by MVP 2, plus `blob.*` and
+`node.loss`, on `fg server` with two nodes against a moto S3 store: G/P/H/L/D as the moto log counts
+them, against each row's `target` (catalog transactions and Link messages are asserted in Rust). No
+row may exceed its target; rows below it are printed."""
+
+import os
+import re
+import signal
+import time
+from pathlib import Path
+
+import pytest
+from conftest import Cluster, wait_until
+from test_requests_matrix import DOC, PERIODIC
+
+import fieldgraph as fg
+
+pytestmark = pytest.mark.cluster_only
+
+
+def target(row: str) -> dict:
+    cells = re.search(rf"^\| `{re.escape(row)}.cluster` \|(.*)$", DOC.read_text(), re.MULTILINE).group(1)
+    return {k: int(n) for k, n in re.findall(r"\b([GPHLD])(\d+)", cells.split("|")[2])}
+
+
+def f(x: int) -> int:
+    return x + 1
+
+
+def g(y: int) -> int:
+    return y * 2
+
+
+def slow(x: int, at: str) -> int:
+    if x == 0:
+        with open(at, "a") as out:
+            out.write(os.environ["FG_HOST"] + "\n")  # the node running the call
+        time.sleep(3)
+    return x
+
+
+def head(path: Path) -> int:
+    with open(path, "rb") as h:
+        return len(h.read(1024))
+
+
+def rows(n: int, x=0) -> list[dict]:
+    return [{"id": f"k{i}", "x": i + x} for i in range(n)]
+
+
+def test_cluster_requests_match_requests_md(s3, tmp_path, monkeypatch):
+    monkeypatch.setenv("FG_CA", str(tmp_path / "cluster/server/.fieldgraph/server/ca.pem"))
+    cluster = Cluster(
+        tmp_path / "cluster", store=s3.bucket("requests") + "/root", env={"FG_COMMIT_INTERVAL_MS": "3600000"}
+    )
+    try:
+        p, over = cluster.project(), []
+
+        def fixture(name: str):  # `t`: 100 rows in one fragment, `y = f(x)`
+            t = p.table(name, rows(100))
+            t["y"] = fg.op(f)(t.x)
+            return t
+
+        def count(row: str, act, settle=lambda: None) -> None:
+            s3.log.clear()
+            act()
+            settle()
+            got = {}
+            for kind, path, *_ in s3.log:
+                if not PERIODIC.search(path):
+                    got[kind] = got.get(kind, 0) + 1
+            text, want = f"{row}.cluster: {got}, target {target(row)}", target(row)
+            if any(n > want.get(k, 0) for k, n in got.items()):
+                over.append(text)
+            elif got != want:
+                print("below target:", text)
+
+        count("open", lambda: cluster.project())
+        count("table.create", lambda: p.table("c", rows(100)))
+        count("table.same", lambda: p.table("c", rows(100)))
+        count("table.sync", lambda: p.table("c", rows(99) + [{"id": "k99", "x": -1}]))
+        e = p.table("e", rows(100))
+        count("edit.append", lambda: e.append([{"id": "new", "x": 1}]))
+        count("edit.update", lambda: e.update("k1", x=-1))
+        count("edit.delete", lambda: e.delete("k2"))
+        t = fixture("t")
+        count("run.cold", lambda: p.run(t.y).wait(60))
+        count("run.warm", lambda: p.run(t.y).wait(60))
+        jobs = []
+        count("run.submit", lambda: jobs.append(p.run(fixture("s").y)), lambda: jobs[0].wait(60))
+        count("job.progress", lambda: list(jobs[0].progress()))
+        count("job.wait", lambda: jobs[0].wait(60))
+        t.update("k3", x=-3)
+        count("run.1pct", lambda: p.run(t.y).wait(60))
+        u = fixture("u")
+        u["z"] = fg.op(g)(u.y)
+        count("run.chain", lambda: p.run(u.z).wait(60))
+        count("sql.small", lambda: p.sql("SELECT count(*) FROM t"))
+        count("sql.id", lambda: p.sql("SELECT x FROM t WHERE _id = 'k5'"))
+        count("get", lambda: p.get(t.y))
+        blob = tmp_path / "blob"
+        blob.write_bytes(b"b" * (1 << 20))
+        b = p.table("b", [{"id": "a", "f": blob}])
+        b["h"] = fg.op(head)(b.f)
+        count("blob.cold", lambda: p.run(b.h).wait(60))
+        b["h2"] = fg.op(head, name="head2")(b.f)
+        count("blob.cached", lambda: p.run(b.h2).wait(60))
+        at = tmp_path / "at"
+        lost = fixture("l")
+        lost["w"] = fg.op(slow)(lost.x, str(at))
+        job = p.run(lost.w)
+        wait_until(lambda: at.exists() and at.read_text(), 30)
+        dead = at.read_text().split()[0]
+        count("node.loss", lambda: cluster.signal(dead, signal.SIGKILL), lambda: job.wait(120))
+        assert not over, "rows above their requests.md target:\n" + "\n".join(over)
+    finally:
+        cluster.close()

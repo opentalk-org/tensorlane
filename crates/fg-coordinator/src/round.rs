@@ -331,14 +331,15 @@ async fn commit_parts(
     for (id, ps) in kept {
         for p in ps {
             let (chains, links) = crate::chains::rows(id.1, jobs[id], &p.part, crate::jobs::now())?;
-            record.chains.extend(chains);
-            record.links.extend(links);
+            (record.chains.extend(chains), record.links.extend(links));
+            record.values.extend(p.part.values.iter().map(|v| crate::options::value_row(v, jobs[id])));
         }
     }
     // What 1→N ops expanded whole: coverage of their inputs, recorded once their children commit.
     let expanded = kept.iter().flat_map(|(_, ps)| ps.iter().flat_map(|p| &p.part.expanded));
     let coverage: Vec<fg_model::record::Coverage> = expanded.flat_map(crate::options::expanded).collect();
-    if changes.is_empty() && record.packs.is_empty() && record.chains.is_empty() && record.links.is_empty() {
+    let no_records = record.chains.is_empty() && record.links.is_empty() && record.values.is_empty();
+    if changes.is_empty() && record.packs.is_empty() && no_records {
         s.catalog.put(&coverage).await?;
         return Ok(BTreeMap::new());
     }

@@ -5,14 +5,13 @@
 //! coverage and call records, or none of them.
 
 use crate::Ctx;
-use crate::reconcile::CatalogEdit;
 use crate::records::{Values, bind_values, upsert};
 use fg_model::fleet::{Chain, LinkRow, Pack, Run, ValueRow};
 use fg_model::ids::{FileId, JobId, Key, TableId};
 use fg_model::part::MapKind;
 use fg_model::record::{
-    Args, Coverage, File, Head, Job, POSTGRES_SCHEMA, Query, Recipe, SQLITE_SCHEMA, Table, TableKind, Time,
-    Version, VersionKind,
+    Args, Coverage, File, Head, Job, POSTGRES_SCHEMA, Recipe, SQLITE_SCHEMA, Table, TableKind, Time, Version,
+    VersionKind,
 };
 use fg_model::{Error, Result};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
@@ -122,7 +121,7 @@ impl Catalog {
         if self.table_id(name).await?.is_some() {
             return Err(Error::Invalid(format!("table {name:?} exists")));
         }
-        self.insert_table(name, TableKind::Editable).await
+        Ok(self.tables_of(&[name], TableKind::Editable).await?[0])
     }
 
     /// Table `name` of `kind`, created when missing; an existing table of another kind is refused.
@@ -131,7 +130,7 @@ impl Catalog {
         match on!(self, p => query_as::<_, Table>(sql).bind(name).fetch_optional(p).await).ctx("catalog")? {
             Some(t) if t.kind == kind => Ok(t.id),
             Some(t) => Err(Error::Invalid(format!("table {name:?} is {:?}, not {kind:?}", t.kind))),
-            None => self.insert_table(name, kind).await,
+            None => Ok(self.tables_of(&[name], kind).await?[0]),
         }
     }
 
@@ -169,19 +168,6 @@ impl Catalog {
         })?;
         let mut made = made.into_iter();
         Ok(ids.into_iter().map(|id| id.unwrap_or_else(|| made.next().expect("one per missing"))).collect())
-    }
-
-    /// A new table row, its id reserved in the same transaction.
-    async fn insert_table(&self, name: &str, kind: TableKind) -> Result<TableId> {
-        let sql = "INSERT INTO tables (id, name, kind, defined) VALUES ($1, $2, $3, $4)";
-        on!(self, p => {
-            let mut tx = p.begin().await.ctx("catalog")?;
-            let (end,) = query_as::<_, (i64,)>(COUNTER).bind("tables").bind(1i64).fetch_one(&mut *tx).await.ctx("catalog")?;
-            let id = TableId(end as u64 - 1);
-            query(sql).bind(id).bind(name).bind(kind).bind(now()).execute(&mut *tx).await.ctx("catalog")?;
-            tx.commit().await.ctx("catalog")?;
-            Ok(id)
-        })
     }
 
     pub async fn table_id(&self, name: &str) -> Result<Option<TableId>> {
@@ -394,34 +380,6 @@ impl Catalog {
     pub async fn versions_after(&self, t: TableId, v: u64) -> Result<Vec<Version>> {
         let sql = "SELECT * FROM versions WHERE table_id = $1 AND version > $2 ORDER BY version";
         on!(self, p => query_as(sql).bind(t).bind(i(v)).fetch_all(p).await).ctx("catalog")
-    }
-
-    /// The row of table `t`.
-    pub async fn table_row(&self, t: TableId) -> Result<Table> {
-        let q = Query { filter: Some("id = ?".into()), binds: vec![t.0.into()], ..Default::default() };
-        self.rows::<Table>(q).await?.pop().ok_or_else(|| Error::NotFound(format!("table {}", t.0)))
-    }
-
-    /// The `fg.ops` row of op `key`.
-    pub async fn op(&self, key: Key) -> Result<Option<fg_model::fleet::Op>> {
-        let sql = "SELECT * FROM ops WHERE op_key = $1";
-        on!(self, p => query_as(sql).bind(key).fetch_optional(p).await).ctx("catalog")
-    }
-
-    /// The edit renaming table `old` (commit it); the new name must be free.
-    pub async fn renamed(&self, old: &str, new: &str) -> Result<(TableId, CatalogEdit)> {
-        if self.table_id(new).await?.is_some() {
-            return Err(Error::Invalid(format!("table {new:?} exists")));
-        }
-        let t = self.table_id(old).await?.ok_or_else(|| Error::NotFound(format!("table {old:?}")))?;
-        Ok((t, CatalogEdit::Table(Table { name: new.to_owned(), ..self.table_row(t).await? })))
-    }
-
-    /// The edit dropping table `name` (commit it): its row stays as a tombstone, so ids and
-    /// history remain.
-    pub async fn dropped(&self, name: &str) -> Result<(TableId, CatalogEdit)> {
-        let t = self.table_id(name).await?.ok_or_else(|| Error::NotFound(format!("table {name:?}")))?;
-        Ok((t, CatalogEdit::Table(Table { dropped: Some(now()), ..self.table_row(t).await? })))
     }
 
     /// Drops coverage of `column` (its recipe changed or the column was dropped).

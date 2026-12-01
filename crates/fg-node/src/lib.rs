@@ -31,6 +31,7 @@ mod serve;
 mod sink;
 mod slots;
 mod spill;
+mod stages;
 mod stamp;
 mod tmpdir;
 pub mod upload;

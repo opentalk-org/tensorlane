@@ -16,16 +16,13 @@
 //! orphaned, its id never reused. Files adopted from manifests carry no op key, coverage or
 //! key-map tail until compaction.
 
-use crate::Ctx;
 use crate::catalog::{Advance, Catalog, RoundRecord};
-use crate::objstore::Store;
 use crate::tables::{self, file_path, open, read_columns};
-use arrow_array::cast::AsArray;
-use arrow_array::types::Int64Type;
+use crate::{Ctx, objstore::Store};
+use arrow_array::{cast::AsArray, types::Int64Type};
 use fg_model::Result;
 use fg_model::ids::{FileId, JobId, TableId};
 use fg_model::record::{File, Recipe, Table, VersionKind};
-
 use lance::table::format::{Fragment, Manifest};
 use lance_table::io::commit::{ManifestNamingScheme, write_manifest_file_to_path};
 use lance_table::io::manifest::read_manifest;
@@ -121,6 +118,45 @@ pub(crate) async fn creation(cat: &Catalog, t: TableId, recipes: &[Recipe]) -> R
     Ok(edits)
 }
 
+impl Catalog {
+    /// The row of table `t`.
+    pub async fn table_row(&self, t: TableId) -> Result<Table> {
+        let q = fg_model::record::Query {
+            filter: Some("id = ?".into()),
+            binds: vec![t.0.into()],
+            ..Default::default()
+        };
+        self.rows::<Table>(q).await?.pop().ok_or_else(|| fg_model::Error::NotFound(format!("table {}", t.0)))
+    }
+
+    /// The `fg.ops` row of op `key`.
+    pub async fn op(&self, key: fg_model::ids::Key) -> Result<Option<fg_model::fleet::Op>> {
+        let sql = "SELECT * FROM ops WHERE op_key = $1";
+        crate::catalog::on!(self, p => sqlx::query_as(sql).bind(key).fetch_optional(p).await).ctx("catalog")
+    }
+
+    /// The edit renaming table `old` (commit it); the new name must be free.
+    pub async fn renamed(&self, old: &str, new: &str) -> Result<(TableId, CatalogEdit)> {
+        if self.table_id(new).await?.is_some() {
+            return Err(fg_model::Error::Invalid(format!("table {new:?} exists")));
+        }
+        let t =
+            self.table_id(old).await?.ok_or_else(|| fg_model::Error::NotFound(format!("table {old:?}")))?;
+        Ok((t, CatalogEdit::Table(Table { name: new.to_owned(), ..self.table_row(t).await? })))
+    }
+
+    /// The edit dropping table `name` (commit it): its row stays as a tombstone, so ids and
+    /// history remain.
+    pub async fn dropped(&self, name: &str) -> Result<(TableId, CatalogEdit)> {
+        let t =
+            self.table_id(name).await?.ok_or_else(|| fg_model::Error::NotFound(format!("table {name:?}")))?;
+        Ok((
+            t,
+            CatalogEdit::Table(Table { dropped: Some(crate::catalog::now()), ..self.table_row(t).await? }),
+        ))
+    }
+}
+
 /// A Lance version of `table` past its catalog head, with what its manifest records.
 struct Past {
     table: TableId,
@@ -129,8 +165,8 @@ struct Past {
     /// `fg.tables`: how many tables the round wrote a manifest for, when recorded.
     tables: Option<usize>,
     job: Option<JobId>,
-    /// `fg.catalog`: the catalog edits of the version.
-    edits: Vec<CatalogEdit>,
+    /// `fg.catalog`: the catalog edits of the version, each with its table.
+    edits: Vec<(TableId, CatalogEdit)>,
     manifest: Manifest,
 }
 
@@ -247,7 +283,8 @@ pub async fn reconcile(store: &Store, cat: &Catalog) -> Result<u64> {
         }
         // A table made after the snapshot is created again by its first manifest's edits;
         // without them it is an orphan: its ids are reserved, its data not adopted.
-        let created = all.first().is_some_and(|p| p.edits.iter().any(|e| matches!(e, CatalogEdit::Table(_))));
+        let created =
+            all.first().is_some_and(|p| p.edits.iter().any(|e| matches!(e.1, CatalogEdit::Table(_))));
         if !known.contains(id) && !created && !logged.contains(id) {
             continue;
         }
@@ -317,7 +354,7 @@ async fn adopt_round(
     }
     let mut record = RoundRecord { round, ..Default::default() };
     record.edits = logged.clone();
-    record.edits.extend(r.iter().flat_map(|p| p.edits.iter().map(|e| (p.table, e.clone()))));
+    record.edits.extend(r.iter().flat_map(|p| p.edits.iter().cloned()));
     let mut moved = BTreeMap::new();
     for p in r {
         let from = heads[&p.table].map(|h| h.0);
@@ -325,8 +362,10 @@ async fn adopt_round(
             Some(v) => v + 1,
             None => {
                 // A new table's versions continue its name's: its row goes first to find them.
-                let row =
-                    p.edits.iter().find_map(|e| if let CatalogEdit::Table(r) = e { Some(r) } else { None });
+                let row = p
+                    .edits
+                    .iter()
+                    .find_map(|e| if let (_, CatalogEdit::Table(r)) = e { Some(r) } else { None });
                 if cat.put(&row.into_iter().cloned().collect::<Vec<_>>()).await.is_err() {
                     return Ok(true);
                 }

@@ -23,7 +23,7 @@ fn lease(recipe: Key) -> Lease {
 #[test]
 fn covered_parents_keep_their_children_but_refreshed_ones() {
     let s = spec();
-    let binding = fg_logic::ir::binding(s.params.iter().map(|p| &p.1));
+    let binding = fg_logic::keys::binding(s.params.iter().map(|p| &p.1));
     let mine = fg_logic::keys::recipe_key(&s.op.op_key, &[], &binding);
     let mut reuse = Reuse::of(&lease(mine), &s);
     assert!(reuse.skip(FileId(5), "a"), "an expanded fragment's parent is not called");

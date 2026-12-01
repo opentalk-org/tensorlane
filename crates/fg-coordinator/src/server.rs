@@ -9,14 +9,14 @@
 //!   subscriber more than `NOTICES` behind has its stream failed and subscribes again.
 
 use crate::Shared;
-use crate::control::{Query, logs_query};
+use crate::control::Query;
 use crate::intake::{Answer, Pending};
 use crate::validate::id_rows;
 use fg_link::{Link, Listener, Stream};
 use fg_model::ids::{GenId, JobId, TableId};
 use fg_model::wire::{Committed, ErrorKind, Failure, Mark, Msg, Notice, Refused, Reply, Subscribe, Welcome};
 use fg_model::{Error, Result};
-use fg_store::auth::Grant;
+use fg_store::{auth::Grant, sql::Params};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -122,11 +122,7 @@ async fn rpc(s: &Arc<Shared>, stream: Stream, grant: &Grant) {
         }
     }
     if let Some(query) = crate::control::query_of(&rpc) {
-        let follow = match &rpc {
-            fg_model::rpc::Rpc::Logs { job, op, follow: true } => Some((*job, op.as_deref())),
-            _ => None,
-        };
-        return serve_query(s, &stream, query, grant, follow).await;
+        return serve_query(s, &stream, query, grant, &rpc).await;
     }
     let answer: futures::future::BoxFuture<_> = Box::pin(crate::system::control(s, rpc, rows));
     let answer = answer.await;
@@ -158,15 +154,13 @@ async fn rpc(s: &Arc<Shared>, stream: Stream, grant: &Grant) {
 
 /// A client query: `Reply::Done`, then each batch as the serve layer yields it, then the end;
 /// or one `Failed`. `follow` (`Job.logs(follow=True)`) queries the job's later lines until it ends.
-async fn serve_query(
-    s: &Shared,
-    stream: &Stream,
-    q: Result<Query>,
-    grant: &Grant,
-    follow: Option<(JobId, Option<&str>)>,
-) {
+async fn serve_query(s: &Shared, stream: &Stream, q: Result<Query>, grant: &Grant, rpc: &fg_model::rpc::Rpc) {
     use arrow_array::{cast::AsArray, types::Int64Type};
     use futures::StreamExt;
+    let follow = match rpc {
+        fg_model::rpc::Rpc::Logs { job, op, follow: true } => Some((*job, op.as_deref())),
+        _ => None,
+    };
     let wait = crate::control::Wait::AtMost(std::time::Duration::from_millis(500));
     let (mut tail, mut after) = (follow.map(|f| (f, false)), None);
     let sent = async {
@@ -199,6 +193,14 @@ async fn serve_query(
     if sent.await.is_ok() {
         stream.close().await;
     }
+}
+
+/// `Job.logs`: the job's `fg.logs` lines (of `op`) in time order, after time `after` (µs), with it as `t`.
+pub(crate) fn logs_query(job: JobId, op: Option<&str>, after: Option<i64>) -> Query {
+    let op = op.map_or(String::new(), |o| format!(" AND op = '{}'", o.replace('\'', "''")));
+    let after = after.map_or(String::new(), |t| format!(" AND CAST(time AS BIGINT) > {t}"));
+    let sql = format!("SELECT line, CAST(time AS BIGINT) AS t FROM fg.logs WHERE job = '{job}'{op}{after}");
+    Query { sql: sql + " ORDER BY time, _id", p: Params::None, ir: None }
 }
 
 /// A node's `node` stream: `Hello` → `Welcome`, then beats.

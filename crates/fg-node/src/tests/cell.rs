@@ -24,7 +24,7 @@ pub(crate) fn rows(rows: &[(u64, u32, i64)]) -> (Stage, RecordBatch) {
 async fn one_to_one_is_one_to_n_with_n_1() {
     let (st, input) = rows(&[(5, 3, 1), (5, 7, 2), (6, 0, 3)]);
     let d = column(st, vec![worker(&Faults::default(), double).await], store());
-    let done = d.compute(input, &Default::default()).await.unwrap();
+    let done = d.compute(input, (&Default::default(), &Default::default())).await.unwrap();
     let mut w = Writer::new("y", Key([7; 16]));
     assert!(w.push(&done).unwrap().is_empty(), "under 32 MiB");
     // Each cell sits at its parent row's address; a failed row is marked and has a record.
@@ -58,9 +58,9 @@ async fn coverage_before_probe() {
     (missing.id, missing.fragment) = (FileId(9), FileId(6));
     st.cache.push(missing);
     let d = column(st, vec![worker(&Faults::default(), |_| panic!("no call")).await], store());
-    d.compute(input, &Default::default()).await.unwrap();
+    d.compute(input, (&Default::default(), &Default::default())).await.unwrap();
     assert!(
-        d.compute(rows(&[(6, 0, 1)]).1, &Default::default()).await.is_err(),
+        d.compute(rows(&[(6, 0, 1)]).1, (&Default::default(), &Default::default())).await.is_err(),
         "an uncovered fragment is probed"
     );
 }
@@ -75,7 +75,7 @@ async fn hits_are_references_to_the_run_holding_the_value() {
     let f = cellrun_io::write(&store, TableId(1), FileId(40), &run).await.unwrap();
     st.cache.push(cache(f.tail.clone(), run.op_key));
     let d = column(st, vec![worker(&Faults::default(), double).await], store);
-    let done = d.compute(input, &Default::default()).await.unwrap();
+    let done = d.compute(input, (&Default::default(), &Default::default())).await.unwrap();
     let mut w = Writer::new("y", Key([7; 16]));
     w.push(&done).unwrap();
     let [(run, refs)] = &w.round().unwrap()[..] else { panic!("one run") };
@@ -109,7 +109,7 @@ async fn the_hit_cache_holds_runs_within_its_budget() {
     d.hits.budget = 1;
     for (row, held) in [(0, 40), (1, 41)] {
         let y = d
-            .compute(input.slice(row, 1), &Default::default())
+            .compute(input.slice(row, 1), (&Default::default(), &Default::default()))
             .await
             .unwrap()
             .batch
@@ -132,7 +132,7 @@ async fn an_all_null_output_column_takes_the_computed_type() {
     columns.push(y);
     let input = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns).unwrap();
     let d = column(st, vec![worker(&Faults::default(), double).await], store());
-    let done = d.compute(input, &Default::default()).await.unwrap();
+    let done = d.compute(input, (&Default::default(), &Default::default())).await.unwrap();
     assert_eq!(done.batch.column_by_name("y").unwrap().as_primitive::<Int64Type>().value(0), 2);
 }
 
@@ -147,13 +147,19 @@ async fn hits_never_cut_a_slice() {
     let f = cellrun_io::write(&store, TableId(1), FileId(40), &run).await.unwrap();
     st.cache.push(cache(f.tail.clone(), run.op_key));
     let d = column(st, vec![worker(&Faults::default(), |_| panic!("no call")).await], store);
-    let cuts = |c: Vec<(std::ops::Range<usize>, Probed)>| {
-        c.into_iter().map(|(r, p)| (r, p.open, p.hits.iter().map(Option::is_some).collect())).collect()
+    let cuts = |p: Probed, per: usize, n: usize| {
+        let (mut at, mut got) = (0, vec![]);
+        while at < n {
+            let (r, p) = p.cut(at, per, n);
+            at = r.end;
+            got.push((r, p.open, p.hits.iter().map(Option::is_some).collect::<Vec<_>>()));
+        }
+        got
     };
-    let got: Vec<(_, Vec<usize>, Vec<bool>)> = cuts(d.cuts(&input, d.per_call()).await.unwrap());
+    let got = cuts(d.probed(&input).await.unwrap(), d.per_call(), 4);
     let want = [(0..3, vec![0, 1, 2], vec![true, true, false]), (3..4, vec![0], vec![false])];
     assert_eq!(got, want, "a slice per miss, hits ride along; each carries its part of one probe");
-    let got: Vec<(_, Vec<usize>, Vec<bool>)> = cuts(d.cuts(&input.slice(0, 2), 1).await.unwrap());
+    let got = cuts(d.probed(&input.slice(0, 2)).await.unwrap(), 1, 2);
     assert_eq!(got, [(0..2, vec![0, 1], vec![true, true])], "a batch of hits is one slice");
 }
 
@@ -220,4 +226,16 @@ async fn a_held_task_holds_back_only_its_release_not_later_work() {
     go.send(()).unwrap();
     order.reap(true).await.unwrap();
     assert_eq!(*released.lock().unwrap(), 6);
+}
+
+#[tokio::test]
+async fn a_covered_row_whose_input_was_computed_again_is_computed_again() {
+    let (st, input) = rows(&[(5, 0, 1), (5, 1, 2)]);
+    let mut d = column(st, vec![worker(&Faults::default(), double).await], store());
+    d.covered.insert(FileId(5));
+    let (none, fresh) = (BTreeSet::new(), BTreeSet::from([1]));
+    let done = d.compute(input.clone(), (&none, &none)).await.unwrap();
+    assert!(done.computed.is_empty(), "a covered fragment's rows are skipped");
+    let done = d.compute(input, (&none, &fresh)).await.unwrap();
+    assert_eq!(done.computed, [1], "but a row an earlier stage of the slice computed again");
 }

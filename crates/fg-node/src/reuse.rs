@@ -48,7 +48,7 @@ impl Reuse {
     pub(crate) fn of(lease: &Lease, spec: &Spec) -> Reuse {
         let op = spec.op.op_key;
         let kept = lease.state.keeps.iter().filter(|k| k.0 == op).flat_map(|k| k.1.iter().copied());
-        let binding = fg_logic::ir::binding(spec.params.iter().map(|p| &p.1));
+        let binding = fg_logic::keys::binding(spec.params.iter().map(|p| &p.1));
         let recipe = |k: Key| fg_logic::keys::recipe_key(&k, &spec.constants, &binding);
         let accepted: BTreeSet<Key> = std::iter::once(op).chain(kept).map(recipe).collect();
         let mine =

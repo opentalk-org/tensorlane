@@ -5,7 +5,7 @@
 
 use fg_logic::ir::{GraphSpec, Name, Node};
 use fg_model::Result;
-use fg_model::ids::{FileId, Key, TableId};
+use fg_model::ids::{FileId, JobId, Key, TableId};
 use fg_model::record::Coverage;
 use fg_store::catalog::Catalog;
 use fg_store::objstore::Store;
@@ -122,7 +122,7 @@ pub(crate) async fn unchanged(
             ) => (rows, op, constants, over, params),
             (Name::Writer { source, .. }, _) if names.contains(&Name::Rows(source.clone())) => continue,
             (Name::Column { column, .. }, Some(Node::Column { op, constants, params, .. })) => {
-                let binding = fg_logic::ir::binding(params.values());
+                let binding = fg_logic::keys::binding(params.values());
                 columns
                     .push((column.clone(), fg_logic::keys::recipe_key(&op.op_key, &constants.0, &binding)));
                 continue;
@@ -136,7 +136,7 @@ pub(crate) async fn unchanged(
         let lance = crate::facts::lance(catalog, &[(over.clone(), input, Some(head))]).await?;
         let Some(&(_, lance)) = lance.first() else { return Ok(false) };
         let kept = catalog.keeps(op.op_key).await?;
-        let binding = fg_logic::ir::binding(params.values());
+        let binding = fg_logic::keys::binding(params.values());
         let recipe = |k: &Key| fg_logic::keys::recipe_key(k, &constants.0, &binding);
         let accepted: Vec<Key> = std::iter::once(&op.op_key).chain(&kept).map(recipe).collect();
         let (coverage, at) = (catalog.coverage(input).await?, format!("v{lance}"));
@@ -249,4 +249,130 @@ pub(crate) async fn stored_recipes(
     let mut filled = submit.clone();
     (filled.ir, filled.meta.bundle) = (graph.encode(), bundle.flatten());
     Ok(Some(filled))
+}
+
+impl crate::Shared {
+    /// Claims the columns `job` defines; a running job defining one with other code refuses it.
+    pub(crate) fn claim(
+        &self,
+        job: JobId,
+        targets: &[crate::jobs::Target],
+    ) -> Result<(), crate::jobs::ControlError> {
+        let mut claims = self.claims.lock().unwrap();
+        let all = || targets.iter().flat_map(|t| std::iter::once(t).chain(&t.also));
+        for t in all() {
+            for (column, key, ..) in &t.recipes {
+                if let Some((other, k)) = claims.get(&(t.t, column.clone()))
+                    && k != key
+                {
+                    let column = format!("{}.{column}", t.table);
+                    return Err(crate::jobs::ControlError::RecipeConflict { column, job: *other });
+                }
+            }
+        }
+        for t in all() {
+            for (column, key, ..) in &t.recipes {
+                claims.insert((t.t, column.clone()), (job, *key));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The stored chains on the tables `lease` writes whose op has the name of one it runs under
+/// another key, not kept, with the rows of their links (`LeaseState::stale`): a code change
+/// replaces a stream's or source's output, so its old rows go when the new code writes.
+pub(crate) async fn stale(
+    s: &crate::Shared,
+    lease: &fg_model::lease::Lease,
+    op_keys: &[Key],
+) -> Result<Vec<(fg_model::part::ChainRecord, Vec<fg_model::formats::Loc>)>> {
+    use fg_model::fleet::{Chain, LinkRow, Op};
+    use fg_model::record::{ChainKind, Query};
+    let ids = crate::facts::writes(lease).iter().map(|t| t.0.to_string()).collect::<Vec<_>>().join(", ");
+    if op_keys.is_empty() {
+        return Ok(vec![]);
+    }
+    let q = |filter: String, binds: Vec<serde_json::Value>| Query {
+        filter: Some(filter),
+        binds,
+        ..Query::default()
+    };
+    let chains = format!("SELECT op_key FROM chains WHERE table_id IN ({ids}) AND links > 0");
+    let marks = vec!["?"; op_keys.len()].join(", ");
+    let keys = op_keys.iter().map(|k| k.to_string().into()).collect();
+    let ops = s.catalog.rows::<Op>(q(format!("op_key IN ({chains}) OR op_key IN ({marks})"), keys)).await?;
+    let kept = lease.state.keeps.iter().flat_map(|k| &k.1);
+    let current: Vec<Key> = op_keys.iter().chain(kept).copied().collect();
+    let names: std::collections::BTreeSet<&str> =
+        ops.iter().filter(|o| op_keys.contains(&o.op_key)).map(|o| o.name.as_str()).collect();
+    let old =
+        |k: &Key| !current.contains(k) && ops.iter().any(|o| o.op_key == *k && names.contains(&*o.name));
+    let mut out = vec![];
+    let all = s.catalog.rows::<Chain>(q(format!("table_id IN ({ids}) AND links > 0"), vec![])).await?;
+    for c in all.into_iter().filter(|c| old(&c.op_key) && c.kind != ChainKind::Group) {
+        let links =
+            s.catalog.rows::<LinkRow>(q("call_key = ?".into(), vec![c.call_key.to_string().into()])).await?;
+        let mut rows = vec![];
+        for l in links {
+            let loc: Vec<fg_model::formats::Loc> = serde_json::from_str(&l.rows)
+                .map_err(|e| fg_model::Error::Corrupt(format!("links row: {e}")))?;
+            rows.extend(loc);
+        }
+        let (call_key, op_key, block, kind, status) = (c.call_key, c.op_key, c.block, c.kind, c.status);
+        let seed = c.seed as u64;
+        out.push((
+            fg_model::part::ChainRecord { call_key, op_key, block, kind, status, links: 0, seed },
+            rows,
+        ));
+    }
+    Ok(out)
+}
+
+/// The stored value `name` (its last committed call), or the struct field `fields` selects in
+/// it, as one row with column `value`.
+pub(crate) async fn value(
+    s: &crate::Shared,
+    name: &str,
+    fields: &[String],
+) -> Result<arrow_array::RecordBatch> {
+    use arrow_array::cast::AsArray;
+    let q = fg_model::record::Query {
+        filter: Some("name = ?".into()),
+        binds: vec![name.into()],
+        ..Default::default()
+    };
+    let rows = s.catalog.rows::<fg_model::fleet::ValueRow>(q).await?;
+    let row = rows.into_iter().next().ok_or_else(|| fg_model::Error::NotFound(format!("value {name}")))?;
+    let span = fg_model::formats::blob_span(&s.blob_info(&row.blob).await?.at);
+    let bytes = fg_store::blobs::read(&s.store, span, 0..span.len).await?;
+    let mut read = lance::deps::datafusion::arrow::ipc::reader::StreamReader::try_new(
+        std::io::Cursor::new(bytes),
+        None,
+    )?;
+    let batch = read.next().ok_or_else(|| fg_model::Error::Corrupt(format!("value {name}: no rows")))??;
+    let mut value =
+        batch.column_by_name("value").cloned().ok_or_else(|| fg_model::Error::Corrupt(name.into()))?;
+    for f in fields {
+        let field = value.as_struct_opt().and_then(|s| s.column_by_name(f)).cloned();
+        value = field.ok_or_else(|| fg_model::Error::Invalid(format!("value {name} has no field {f}")))?;
+    }
+    Ok(arrow_array::RecordBatch::try_from_iter([("value", value)])?)
+}
+
+/// The catalog row of value record `v` a part of `job` names.
+pub(crate) fn value_row(
+    v: &fg_model::part::ValueRecord,
+    job: fg_model::ids::JobId,
+) -> fg_model::fleet::ValueRow {
+    let (name, op_key, call_key, blob) = (v.name.clone(), v.op_key, v.call_key, v.blob.clone());
+    fg_model::fleet::ValueRow {
+        project_id: 1,
+        name,
+        op_key,
+        call_key,
+        blob,
+        job,
+        committed: crate::jobs::now(),
+    }
 }

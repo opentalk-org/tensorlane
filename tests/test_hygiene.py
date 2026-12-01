@@ -75,6 +75,7 @@ def descriptors() -> list[str]:
             out.append(os.readlink(f"/proc/self/fd/{fd}"))
         except OSError:
             continue
+    out = [t for t in out if not t.startswith("/proc")]  # this check's own reads
     return sorted(re.sub(r"\[\d+\]", "", t) if t.startswith(("socket:", "pipe:")) else t for t in out)
 
 
@@ -121,6 +122,19 @@ def record(row: dict) -> None:
 DEPTH = threading.local()
 
 
+def flat(values, depth: int = 0) -> list:
+    """Strings, ids and keys inside the arguments (rows, lists, mappings), two levels down."""
+    out = []
+    for v in values:
+        if isinstance(v, (str, int)):
+            out.append(v)
+        elif isinstance(v, dict) and depth < 2:
+            out += [*v, *flat(v.values(), depth + 1)]
+        elif isinstance(v, (list, tuple)) and depth < 2:
+            out += flat(v, depth + 1)
+    return out
+
+
 def recorded(owner, attr: str, entry: str):
     fn = getattr(owner, attr)
     params = set(inspect.signature(fn).parameters) - {"self"}
@@ -138,7 +152,7 @@ def recorded(owner, attr: str, entry: str):
                     else (*args, *kwargs.values())
                 )
                 names = {*kwargs, *params} | {getattr(a, "name", None) for a in given}
-                words = " ".join(a for a in given if isinstance(a, str))
+                words = " ".join(map(str, flat(given)))
                 names |= set(re.findall(r"\w+", words))
                 kind, allowed = type(e).__name__, isinstance(e, ALLOWED)
                 row = {"kind": "error", "entry": entry, "type": kind, "message": str(e), "allowed": allowed}
@@ -187,7 +201,7 @@ def suites(mode: str, report: Path, errors: bool) -> list[dict]:
     env |= {"FG_HYGIENE_ERRORS": "1"} if errors else {}
     names = ERROR_SUITES if errors else LEAK_SUITES
     env["PYTHONPATH"] = os.pathsep.join([str(TESTS), env.get("PYTHONPATH", "")])
-    cmd = [sys.executable, "-m", "pytest", "-q", "-n", "4", "-p", "test_hygiene", "--modes", mode]
+    cmd = [sys.executable, "-m", "pytest", "-q", "-n", "2", "-p", "test_hygiene", "--modes", mode]
     cmd += ["--basetemp", str(tmp / "base"), "-p", "no:cacheprovider", *(str(TESTS / s) for s in names)]
     proc = subprocess.Popen(
         cmd, cwd=tmp, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True
@@ -218,7 +232,9 @@ def test_error_text_is_actionable_everywhere(p, mode, tmp_path):
         words = set(re.findall(r"\w+", r["message"]))
         why = [
             "type not in errors.md" if not r["allowed"] else "",
-            "internals" if INTERNALS.search(r["message"]) else "",
+            "internals"
+            if INTERNALS.search(" ".join(w for w in r["message"].split() if w.strip('":,') not in r["names"]))
+            else "",
             "names nothing it was given" if not words & set(r["names"]) else "",
         ]
         if any(why):

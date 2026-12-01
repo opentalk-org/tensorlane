@@ -93,12 +93,45 @@ impl Link {
 
     /// Whether the carrier is gone (the peer closed or failed): no stream sends again.
     pub fn is_lost(&self) -> bool {
-        self.core.is_lost()
+        self.core.credit.is_closed()
     }
 
     /// The next stream the peer opened, or `None` once the peer is gone.
     pub async fn accept(&self) -> Option<Stream> {
         self.accepts.lock().await.recv().await
+    }
+
+    /// The next stream the peer opened, if one is waiting.
+    pub fn try_accept(&self) -> Option<Stream> {
+        self.accepts.try_lock().ok()?.try_recv().ok()
+    }
+
+    /// A view of this link that does not keep it open.
+    pub fn watch(&self) -> Watch {
+        Watch(Arc::downgrade(&self.core))
+    }
+}
+
+/// A link seen by others than its owner: whether it is gone or has streams open, and a way to
+/// signal its peer.
+#[derive(Clone)]
+pub struct Watch(std::sync::Weak<Core>);
+
+impl Watch {
+    /// Whether the owner dropped the link or its carrier is lost.
+    pub fn gone(&self) -> bool {
+        self.0.upgrade().is_none_or(|core| core.credit.is_closed())
+    }
+
+    /// Whether a stream is open on the link.
+    pub fn busy(&self) -> bool {
+        self.0.upgrade().is_some_and(|core| !core.halves.lock().unwrap().open.is_empty())
+    }
+
+    /// Opens stream `name` to the peer, as a signal: the peer sees it in `accept`.
+    pub async fn signal(&self, name: &str) -> Result<()> {
+        let core = self.0.upgrade().ok_or_else(|| lost("the link is gone"))?;
+        Stream::open(&core, name).await.map(drop)
     }
 }
 

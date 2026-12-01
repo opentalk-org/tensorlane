@@ -194,7 +194,7 @@ impl HeadCache {
 pub fn columns_of(graph: &fg_logic::ir::GraphSpec, names: &[Name]) -> Option<Vec<(String, Key)>> {
     let column = |n: &Name| match (n, graph.nodes.get(n)?) {
         (Name::Column { column, .. }, Node::Column { op, constants, params, .. }) => {
-            let binding = fg_logic::ir::binding(params.values());
+            let binding = fg_logic::keys::binding(params.values());
             Some((column.clone(), fg_logic::keys::recipe_key(&op.op_key, &constants.0, &binding)))
         }
         _ => None,

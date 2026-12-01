@@ -1,5 +1,12 @@
 use super::*;
+use crate::range::tests::{Sunk, Worker, fake, one, ret};
 use arrow_array::{ArrayRef, Int64Array};
+use fg_model::ids::{Key, TableId};
+use fg_model::wire::{Call, CallStats};
+use futures::future::BoxFuture;
+use std::sync::Mutex;
+use std::time::Duration;
+use tokio::sync::mpsc;
 fn reply(x: i64) -> RecordBatch {
     RecordBatch::try_from_iter([("value", Arc::new(Int64Array::from(vec![x])) as ArrayRef)]).unwrap()
 }
@@ -47,4 +54,108 @@ async fn crash_fails_in_flight_calls_and_restarts_from_the_last_link() {
         s.cancel();
         assert!(cancelled.await.unwrap().unwrap_err().to_string().contains("cancelled"));
     }
+}
+#[tokio::test]
+async fn actor_route_calls_retry_per_the_ops_retries() {
+    for (fails, retries, ok) in [(2, 3, true), (2, 2, false)] {
+        let mut op = OpSpec::new("A", Key([4; 16]), "test", "A");
+        op.exec.retries = retries;
+        let (host, sink) = (Arc::new(Worker(Mutex::default(), None, fails, false)), &mut Sunk::default());
+        let mut a =
+            crate::actor::Actor::new(op, one("k", Int64Array::from(vec![1])), false, host, Start::default());
+        let ((asks, queue), (tx, reply)) = (mpsc::channel(1), tokio::sync::oneshot::channel());
+        let call = ActorCall { seq: 0, method: "m".into(), body: one("x", Int64Array::from(vec![1])) };
+        asks.send((call, tx)).await.unwrap();
+        drop(asks);
+        a.serve(queue, sink).await.unwrap();
+        let (reply, want) = (format!("{:?}", reply.await.unwrap()), if ok { "Return" } else { "ValueError" });
+        assert!(reply.contains(want), "{fails} raises, {retries} attempts: {reply}");
+        assert_eq!(sink.links().len(), ok as usize, "a checkpoint reply is in before the reply resolves");
+        assert_eq!(sink.2, [1].repeat(ok as usize), "committed with the call's log row before replying");
+        assert!(sink.0.iter().all(|b| b.column_by_name("_id").is_some()), "log rows have an _id");
+    }
+}
+/// An actor that answers its first call only.
+struct Stuck(Worker);
+impl Host for Stuck {
+    fn call(&self, c: Call) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
+        self.0.call(c)
+    }
+    fn actor(&self, _: Init) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
+        let stats = || Ok(Some(Msg::Stats(CallStats { worker_s: 0.0, gpu_seconds: 0.0 })));
+        let first = |m| matches!(m, Msg::ActorCall(ActorCall { seq: 0, .. }));
+        Box::pin(std::future::ready(fake(
+            vec![],
+            move |m| if first(m) { vec![ret(0, 1), stats()] } else { vec![] },
+        )))
+    }
+    fn blob<'a>(&'a self, h: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
+        self.0.blob(h)
+    }
+    fn rescan(&self, t: TableId) -> futures::stream::BoxStream<'static, Result<Msg>> {
+        self.0.rescan(t)
+    }
+}
+#[tokio::test]
+async fn an_actor_publishes_its_log_rows_at_the_commit_interval_while_idle_or_in_a_call() {
+    for in_call in [false, true] {
+        let op = OpSpec::new("A", Key([4; 16]), "test", "A");
+        let (host, sink) = (Arc::new(Stuck(Worker::default())), &mut Sunk::default());
+        let due = sink.4.clone();
+        let init = one("k", Int64Array::from(vec![1]));
+        let mut a = crate::actor::Actor::new(op, init, false, host, Start::default());
+        let ((asks, queue), (tx, reply)) = (mpsc::channel(2), tokio::sync::oneshot::channel());
+        let call = |seq| ActorCall { seq, method: "m".into(), body: one("x", Int64Array::from(vec![1])) };
+        asks.send((call(0), tx)).await.unwrap();
+        if in_call {
+            asks.send((call(1), tokio::sync::oneshot::channel().0)).await.unwrap(); // never answered
+        }
+        let serve = a.serve(queue, sink);
+        let flushed = async {
+            reply.await.unwrap();
+            due.0.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), due.1.notified()).await.is_ok()
+        };
+        let flushed = tokio::select! {
+            served = serve => served.is_ok() && false,
+            flushed = flushed => flushed,
+        };
+        drop(asks);
+        assert!(flushed && sink.3 == [1], "the answered call's log row flushes (in a call: {in_call})");
+    }
+}
+/// An actor that answers every call, with no checkpoint.
+struct Answers(Worker);
+impl Host for Answers {
+    fn call(&self, c: Call) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
+        self.0.call(c)
+    }
+    fn actor(&self, _: Init) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
+        let stats = || Ok(Some(Msg::Stats(CallStats { worker_s: 0.0, gpu_seconds: 0.0 })));
+        Box::pin(std::future::ready(fake(vec![], move |m| match m {
+            Msg::ActorCall(_) => vec![ret(0, 1), stats()],
+            _ => vec![],
+        })))
+    }
+    fn blob<'a>(&'a self, h: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
+        self.0.blob(h)
+    }
+    fn rescan(&self, t: TableId) -> futures::stream::BoxStream<'static, Result<Msg>> {
+        self.0.rescan(t)
+    }
+}
+#[tokio::test]
+async fn the_log_rows_of_a_round_are_one_fragment() {
+    let op = OpSpec::new("A", Key([4; 16]), "test", "A");
+    let (host, sink) = (Arc::new(Answers(Worker::default())), &mut Sunk::default());
+    let mut a =
+        crate::actor::Actor::new(op, one("k", Int64Array::from(vec![1])), false, host, Start::default());
+    let (asks, queue) = mpsc::channel(3);
+    for seq in 0..3 {
+        let call = ActorCall { seq, method: "m".into(), body: one("x", Int64Array::from(vec![1])) };
+        asks.send((call, tokio::sync::oneshot::channel().0)).await.unwrap();
+    }
+    drop(asks);
+    a.serve(queue, sink).await.unwrap();
+    assert_eq!(sink.0.iter().map(|b| b.num_rows()).collect::<Vec<_>>(), [3], "one batch of three log rows");
 }

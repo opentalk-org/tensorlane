@@ -14,6 +14,7 @@ pub use blake3;
 pub use bytes;
 pub use chacha20poly1305;
 pub use clap;
+pub use datafusion_functions_json;
 #[cfg(feature = "fuse")]
 pub use fuser;
 pub use futures;

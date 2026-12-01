@@ -61,3 +61,36 @@ async fn the_project_registry_keeps_every_concurrent_opener() {
     let known = std::fs::read_to_string(home.join(".fieldgraph/projects")).unwrap();
     assert_eq!(known.lines().count(), 16, "{known}");
 }
+
+/// A host that exits while a dialer appends lets each request finish first: the dialer's next
+/// request goes to the next host, so no append fails or is lost. The host is dropped outside the
+/// runtime, as a process exits.
+#[test]
+fn a_host_that_exits_hands_over_between_requests() {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let s = TempStore::default();
+    let dir = s.dir.path().join("store").display().to_string();
+    let host = rt.block_on(async { Embed::open(Config::at(&dir).await.unwrap()).await.unwrap() });
+    rt.block_on(host.define("t", rows(&["seed"]))).unwrap();
+    let other = rt.block_on(async { Embed::open(Config::at(&dir).await.unwrap()).await.unwrap() });
+    let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let appends = rt.spawn({
+        let done = done.clone();
+        async move {
+            for i in 0..200 {
+                let rpc = fg_model::wire::Rpc::Append { table: "t".into() };
+                other.rpc(rpc, vec![rows(&[&format!("r{i}")])]).await?;
+                done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok::<_, fg_model::Error>(other)
+        }
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while done.load(std::sync::atomic::Ordering::Relaxed) < 20 {
+        assert!(std::time::Instant::now() < deadline, "appends started");
+        std::thread::yield_now();
+    }
+    drop(host);
+    let other = rt.block_on(appends).unwrap().expect("no append fails across the handover");
+    assert_eq!(rt.block_on(count(&other)), 201);
+}

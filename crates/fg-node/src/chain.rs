@@ -358,3 +358,7 @@ impl crate::bucket::Stream {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "tests/chain.rs"]
+mod tests;

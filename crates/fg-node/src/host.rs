@@ -235,13 +235,14 @@ impl Node {
 /// The `node` stream: Welcome starts the beats; Drain, Scale and Gc are control commands.
 async fn control(node: Arc<Node>, host: Arc<Host>, stream: Stream) {
     let stream = Arc::new(stream);
-    let mut beats: Option<tokio::task::JoinHandle<()>> = None;
+    let mut beats = tokio::task::JoinSet::new(); // its beats end with it, even when it is aborted
     while let Ok(Some(msg)) = stream.recv().await {
         match msg {
             Msg::Welcome(w) => {
                 let every = Duration::from_millis(w.beat_ms.max(1));
                 let (node, host, stream) = (node.clone(), host.clone(), stream.clone());
-                beats.replace(tokio::spawn(beat(node, host, stream, every))).inspect(|b| b.abort());
+                beats.abort_all();
+                beats.spawn(beat(node, host, stream, every));
             }
             Msg::Drain(_) => drain(&node, &host).await,
             Msg::Scale(s) => scale(&node, &host, &s.worker, s.count).await,
@@ -254,7 +255,6 @@ async fn control(node: Arc<Node>, host: Arc<Host>, stream: Stream) {
             _ => {}
         }
     }
-    beats.inspect(|b| b.abort());
 }
 
 async fn beat(node: Arc<Node>, host: Arc<Host>, stream: Arc<Stream>, every: Duration) {

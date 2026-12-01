@@ -22,15 +22,27 @@ pub(crate) struct Parents {
     pub(crate) policy: Policy,
 }
 
-/// A parent's queue to the driver, which each output wakes (`Driver::wake_on`).
+/// A parent's queue to the driver, which each output wakes (`Driver::wake_on`), and so does its
+/// end: the driver ends a parent once its queue closes.
 #[derive(Clone)]
-pub(crate) struct Tx(pub(crate) mpsc::Sender<Out>, pub(crate) Arc<tokio::sync::Notify>);
+pub(crate) struct Tx(Option<mpsc::Sender<Out>>, Arc<tokio::sync::Notify>);
 
 impl Tx {
+    pub(crate) fn new(tx: mpsc::Sender<Out>, wake: Arc<tokio::sync::Notify>) -> Tx {
+        Tx(Some(tx), wake)
+    }
+
     async fn send(&self, out: Out) {
-        if self.0.send(out).await.is_ok() {
+        if self.0.as_ref().expect("held until dropped").send(out).await.is_ok() {
             self.1.notify_one();
         }
+    }
+}
+
+impl Drop for Tx {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        self.1.notify_one();
     }
 }
 
@@ -127,7 +139,6 @@ pub(crate) async fn group(parents: &Parents, mut group: Vec<Parent>, limit: &bat
     };
     let called = async {
         let got = call(parents, &mut group, Some(&run)).await;
-        eprintln!("TRACE call of {} ended {:?}", group.len(), got.as_ref().map(|g| g.as_ref().map(|f| f.0)));
         (run.end(), got).1 // also when the call fails to start
     };
     let (got, rest) = tokio::join!(called, rest);
@@ -229,7 +240,6 @@ impl Running {
                     let mut s = self.state.lock().unwrap();
                     if (s.0, s.3) == (at, false) {
                         s.1 = at + 1;
-                        eprintln!("TRACE handoff at {at} live {live}");
                         return fresh.drain(at + 1..live).map(|(row, head, tx)| Parent::new(row, head, tx)).collect();
                     }
                 }

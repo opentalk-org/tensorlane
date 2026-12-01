@@ -141,7 +141,9 @@ def oracle(prog: Program) -> dict:
     out: dict = {"t": [tuple(r) for r in t]}
     acc, last = 0, len(prog.stages) + 1
     if "expand" in prog.extras:
-        out["kids"] = [(f"{r[0]}.{i}", 10 * r[last] + i) for r in t for i in range(r[last] % prog.k)]
+        out["kids"] = []
+        for r in t:
+            out["kids"] += [(f"{r[0]}.{i}", 10 * r[last] + i) for i in range(r[last] % prog.k)]
     if "stream" in prog.extras:
         out["run"] = []
         for r in t:
@@ -220,7 +222,7 @@ def programs(draw, shape: str = "row", extras: tuple[str, ...] | None = None, ma
     )
 
 
-def bounded(n: int, shrink_seconds: int = 25):
+def bounded(n: int, shrink_seconds: int = 20):
     """Fixed-seed settings: `n` examples, shrinking cut at `shrink_seconds` (a private Hypothesis
     knob, read when shrinking starts) so a red test still reports within one 120 s command."""
     engine.MAX_SHRINKING_SECONDS = shrink_seconds

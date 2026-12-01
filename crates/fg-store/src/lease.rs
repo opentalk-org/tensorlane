@@ -240,13 +240,18 @@ impl StoreLease {
 /// Claims the store root for `project`: the marker `_fieldgraph.json` records the layout version
 /// (4) and the one project the root holds; another project fails naming the owner.
 pub async fn claim(store: &Store, project: &str) -> Result<()> {
-    let marker = Path::from("_fieldgraph.json");
-    let Some(len) = store.head(&marker).await? else {
-        let mine = serde_json::json!({ "layout": 4, "project": project });
-        return store.put(&marker, Bytes::from(mine.to_string())).await;
+    let (marker, inner) = (Path::from("_fieldgraph.json"), store.lance().inner.clone());
+    let mine = serde_json::json!({ "layout": 4, "project": project });
+    let found = match read_tagged(inner.as_ref(), &marker).await? {
+        Some((bytes, _)) => bytes,
+        // Created only if still missing: of two first openers, one holds the root.
+        None => match put_if(inner.as_ref(), &marker, Bytes::from(mine.to_string()), None).await? {
+            Some(_) => return Ok(()),
+            None => read_tagged(inner.as_ref(), &marker).await?.map(|r| r.0).unwrap_or_default(),
+        },
     };
-    let found: serde_json::Value = serde_json::from_slice(&store.get(&marker, 0..len).await?)
-        .map_err(|e| Error::Invalid(format!("_fieldgraph.json: {e}")))?;
+    let found: serde_json::Value =
+        serde_json::from_slice(&found).map_err(|e| Error::Invalid(format!("_fieldgraph.json: {e}")))?;
     match found["project"].as_str() == Some(project) {
         true => Ok(()),
         false => Err(Error::Invalid(format!("this store holds project {}", found["project"]))),

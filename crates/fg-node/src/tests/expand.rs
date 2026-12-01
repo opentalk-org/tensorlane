@@ -252,7 +252,12 @@ async fn many_parents_share_calls_and_each_keeps_its_children_order_and_retry() 
     tokio::spawn(async move { drive(drivers, feed, sink, (&outbox, Duration::from_secs(5))).await });
     let (s, mut done, mut voids) = (coordinator.accept().await.unwrap(), vec![], 0);
     while done.len() < n as usize {
-        if let Some(Msg::Part(p)) = s.recv().await.unwrap() {
+        let Ok(got) = tokio::time::timeout(Duration::from_secs(3), s.recv()).await else {
+            let have: std::collections::BTreeSet<u32> = done.iter().map(|d: &(u32, u64)| d.0).collect();
+            let missing: Vec<u32> = (1..=n as u32).filter(|i| !have.contains(i)).collect();
+            panic!("TRACE missing {missing:?}");
+        };
+        if let Some(Msg::Part(p)) = got.unwrap() {
             voids += p.voids.len();
             done.extend(p.parents.iter().filter_map(|p| match p.status {
                 ParentStatus::Done(c) => Some((p.parent.row, c)),

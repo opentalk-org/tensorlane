@@ -44,7 +44,7 @@ pub(crate) async fn actor(
         let row = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &one)?;
         let init = crate::stamp::args(&params, &row, &[0])?;
         let call_key = keys::cell_key(&op.op_key, &constants.0, &[]);
-        let host = Arc::new(calls_on(node, lease, op, (packed, vec![])).await?);
+        let host = Arc::new(calls_on(node, lease, op, (packed, vec![]), 1).await?);
         let actor = Actor::new(op.clone(), init, true, host, start(lease, call_key));
         let ticket = lease.region.session.clone().unwrap_or_default();
         return Ok(Some((actor, node.host.actors.open(named, lease.generation, &ticket))));
@@ -97,7 +97,7 @@ pub(crate) async fn build(
     (dir, packed): (&Path, &crate::publish::Packed),
 ) -> Result<Vec<Box<dyn Driver>>> {
     let mut drivers: Vec<Box<dyn Driver>> = vec![];
-    if let Some(spec) = crate::feed::expansion(lease, ir)? {
+    if let Some(spec) = crate::stages::expansion(lease, ir)? {
         let worker = lease.env.workers.iter().find(|w| w.ops.iter().any(|l| l.op == spec.op.name));
         let workers = worker.map_or(1, |w| w.count.max(1) as usize);
         let slots = crate::drivers::slots(node, lease, &spec.op, workers).await?;
@@ -110,7 +110,7 @@ pub(crate) async fn build(
     drivers.extend(crate::drivers::view(node, lease, ir, dir).await?);
     drivers.extend(crate::drivers::writers(lease, ir)?);
     let mut columns = vec![];
-    for mut stage in crate::feed::stages(lease, ir)? {
+    for mut stage in crate::stages::stages(lease, ir)? {
         let assigned = lease.env.workers.iter().any(|w| w.ops.iter().any(|o| o.op == stage.op.name));
         if let (false, Some(profile)) = (assigned, &stage.op.exec.profile) {
             let (limits, left) = (&node.host.limits, node.host.budget); // `profile=` sizes its pool
@@ -142,8 +142,11 @@ pub(crate) async fn chains(
 ) -> Result<Vec<Box<dyn Driver>>> {
     let mut drivers: Vec<Box<dyn Driver>> = vec![];
     for (spec, call_key, split, writes) in calls(lease, ir)? {
+        // Every bucket of a `by=` call holds an open call on the one process for its whole life.
+        let open = if matches!(split, Split::By(_)) { bucket::P } else { 1 };
+        let inputs = bucket::inputs(&spec);
         let host: Arc<dyn bucket::Host> =
-            Arc::new(calls_on(node, lease, &spec.op, (packed, bucket::inputs(&spec))).await?);
+            Arc::new(calls_on(node, lease, &spec.op, (packed, inputs), open).await?);
         let range = |spec| Range::new(spec, host.clone(), start(lease, call_key));
         let starts = || lease.state.chains.iter().cloned().map(Into::into).collect();
         let driver: Box<dyn Driver> = match split {
@@ -192,15 +195,18 @@ impl Driver for Writing {
 }
 
 /// The host of a chain driver of `op` in `lease`.
-/// `inputs`: its streams as the feed reads them, for second passes.
+/// `inputs`: its streams as the feed reads them, for second passes. `open` calls stay open at
+/// once (a `by=` call's buckets), so the process takes at least that many.
 async fn calls_on(
     node: &Node,
     lease: &Lease,
     op: &fg_logic::ir::OpSpec,
     (packed, inputs): (&Packed, Vec<InputSpec>),
+    open: u32,
 ) -> Result<crate::upload::Calls> {
     let (store, lease, packed) = (node.store.clone(), Arc::new(lease.clone()), packed.clone());
     let slots = slots(node, &lease, op, 1).await?;
+    let slots = if open > 1 { slots.depth(open.max(op.exec.concurrency.max(1) * 4)) } else { slots };
     Ok(crate::upload::Calls { slots, store, lease, packed, inputs })
 }
 

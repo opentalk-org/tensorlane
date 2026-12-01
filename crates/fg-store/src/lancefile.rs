@@ -134,11 +134,10 @@ async fn hold(store: &Store, path: &Path, bytes: Vec<u8>) -> Result<Arc<Manifest
 /// fails or is above `SENT` bytes is left out, and the node GETs it. Fieldgraph keeps no Lance
 /// index (its index runs sit in fragment tails), so the index section is always empty.
 pub async fn manifest_files(store: &Store, lance: &[(TableId, u64)]) -> Vec<(TableId, u64, Base64)> {
-    let mut out = vec![];
-    for &(t, v) in lance {
-        out.extend(manifest_file(store, t, v).await.ok().flatten().map(|f| (t, v, Base64(f))));
-    }
-    out
+    let file = async |&(t, v): &(TableId, u64)| {
+        manifest_file(store, t, v).await.ok().flatten().map(|f| (t, v, Base64(f)))
+    };
+    futures::future::join_all(lance.iter().map(file)).await.into_iter().flatten().collect()
 }
 
 /// The manifest file of `t` at Lance `version` as Lance writes it, from the one this store holds
@@ -231,7 +230,8 @@ pub(crate) async fn read_file(
 
 /// The `fg.round`, `fg.job` and `fg.tables` keys of a manifest (snapshot reconcile reads them):
 /// the round, its job and how many tables it wrote manifests for. `None` drops them. The round's
-/// catalog edits of the table (`edits`) go in `fg.catalog`, so reconcile can replay them.
+/// catalog edits of the table, and of the tables it changes only by cell runs (`edits`, each with
+/// its table), go in `fg.catalog`, so reconcile can replay them.
 pub(crate) type Tags = Option<(u64, Option<fg_model::ids::JobId>, usize)>;
 
 /// Writes the manifest of `tx` over `current` by plain PUT, with no transaction file.
@@ -241,7 +241,7 @@ pub(crate) async fn put_manifest(
     tx: lance::dataset::transaction::Transaction,
     current: Option<&Manifest>,
     tags: Tags,
-    edits: &[crate::reconcile::CatalogEdit],
+    edits: &[(TableId, crate::reconcile::CatalogEdit)],
 ) -> Result<Manifest> {
     let config = lance::table::format::ManifestBuildConfig::new().with_disable_transaction_file(true);
     let ids: Vec<u64> = match &tx.operation {

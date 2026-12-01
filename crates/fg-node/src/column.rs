@@ -27,7 +27,7 @@ use lance::deps::datafusion::arrow::compute::{interleave, take};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use crate::feed::Stage;
+use crate::stages::Stage;
 
 /// Where a row's value comes from: its input, a hit, or row `j` of call `i`.
 enum Source {
@@ -41,7 +41,7 @@ pub(crate) struct Column<'a> {
     pub(crate) stage: Stage,
     store: Store,
     pub(crate) slots: Slots<'a>,
-    covered: BTreeSet<FileId>,
+    pub(crate) covered: BTreeSet<FileId>,
     pub(crate) hits: crate::stamp::Hits,
     policy: Policy,
     pub(crate) limit: Limit,
@@ -77,9 +77,14 @@ impl<'a> Column<'a> {
     }
 
     /// Computes the stage over `batch` but rows in `skip`, whose inputs failed: they get no
-    /// call, no cell and no failure record.
-    pub(crate) async fn compute(&self, batch: RecordBatch, skip: &BTreeSet<usize>) -> Result<Computed> {
-        let probed = self.probe(&batch).await?;
+    /// call, no cell and no failure record. Rows in `fresh` (an earlier stage computed what they
+    /// read) are probed even when their fragment is covered.
+    pub(crate) async fn compute(
+        &self,
+        batch: RecordBatch,
+        (skip, fresh): (&BTreeSet<usize>, &BTreeSet<usize>),
+    ) -> Result<Computed> {
+        let probed = self.probe(&batch, fresh).await?;
         self.computed(batch, skip, probed).await
     }
 
@@ -101,6 +106,9 @@ impl<'a> Column<'a> {
                 Some(loc) => sources[r] = Source::Hit(self.hits.get(&self.store, loc).await?),
                 None => misses.push(r),
             }
+        }
+        if !misses.is_empty() {
+            fg_store::blobs::ahead(&self.store, &stamp::args(&st.params, &batch, &misses)?); // read at once
         }
         let cost = st.op.exec.batch.as_ref().and_then(|b| b.cost.as_deref());
         let cost = cost.and_then(|c| batch.column_by_name(c));
@@ -156,13 +164,14 @@ impl<'a> Column<'a> {
 
     /// The rows of `batch` that are not covered, every row's cell key, and the cache hit of each
     /// open row (none for a row `refresh=` calls again).
-    async fn probe(&self, batch: &RecordBatch) -> Result<Probed> {
+    async fn probe(&self, batch: &RecordBatch, fresh: &BTreeSet<usize>) -> Result<Probed> {
         let addrs =
             batch.column_by_name(ADDR).ok_or_else(|| Error::Invalid("rows without _rowaddr".into()))?;
         let addrs = addrs.as_primitive::<UInt64Type>();
         let (n, ids) = (batch.num_rows(), batch.column_by_name("_id").and_then(|c| c.as_string_opt::<i32>()));
         let sliced = |r: usize| ids.is_some_and(|ids| self.sliced.contains(ids.value(r)));
-        let covered = |r: usize| self.covered.contains(&FileId(addrs.value(r) >> 32)) && !sliced(r);
+        let open = |r: usize| sliced(r) || fresh.contains(&r);
+        let covered = |r: usize| self.covered.contains(&FileId(addrs.value(r) >> 32)) && !open(r);
         let (open, st): (Vec<usize>, _) = ((0..n).filter(|r| !covered(*r)).collect(), &self.stage);
         let keys = match open.is_empty() {
             true => vec![],
@@ -179,18 +188,9 @@ impl<'a> Column<'a> {
         self.stage.op.exec.batch.as_ref().map_or(self.limit.rows(), |b| b.max_items.max(1) as usize)
     }
 
-    /// `batch` cut into slices of at most `per` rows that miss (the widest call of the lease's
-    /// stages, so a later `Batch` stage packs whole calls): hits and covered rows cost no call, so
-    /// they never cut, and a batch of hits is one slice.
-    /// The batch is probed once: each slice carries its part of the probe.
-    pub(crate) async fn cuts(&self, batch: &RecordBatch, per: usize) -> Result<Vec<(Range<usize>, Probed)>> {
-        let p = self.probe(batch).await?;
-        let misses = p.open.iter().zip(&p.hits).filter(|(_, h)| h.is_none()).map(|(r, _)| *r);
-        let mut starts: Vec<usize> = misses.step_by(per).skip(1).collect();
-        starts.insert(0, 0);
-        starts.push(batch.num_rows());
-        let cuts = starts.windows(2).map(|w| w[0]..w[1]).filter(|r| !r.is_empty());
-        Ok(cuts.map(|r| (r.clone(), p.slice(r))).collect())
+    /// `batch` probed once, to cut into slices (`Probed::cut`).
+    pub(crate) async fn probed(&self, batch: &RecordBatch) -> Result<Probed> {
+        self.probe(batch, &BTreeSet::new()).await
     }
 
     /// Sets the stage's column from `sources` and gathers the failure records.
@@ -283,10 +283,21 @@ pub(crate) struct Probed {
 }
 
 impl Probed {
+    /// The next slice of a batch of `n` rows from row `from`, with at most `per` rows that miss
+    /// (the widest call of the lease's stages, so a later `Batch` stage packs whole calls), and
+    /// its part of the probe. Hits and covered rows cost no call, so they never cut: a batch of
+    /// hits is one slice. Cut as each slice starts, a slice takes the rows per call of then.
+    pub(crate) fn cut(&self, from: usize, per: usize, n: usize) -> (Range<usize>, Probed) {
+        let at = self.open.partition_point(|r| *r < from);
+        let mut misses = self.open[at..].iter().zip(&self.hits[at..]).filter(|(_, h)| h.is_none());
+        let end = misses.nth(per.max(1)).map_or(n, |(r, _)| *r);
+        (from..end, self.slice(from..end))
+    }
+
     /// The probe of the rows in `r`, numbered from `r.start`.
     fn slice(&self, r: Range<usize>) -> Probed {
-        let at = |i: &usize| r.contains(i);
-        let picked = self.open.iter().zip(&self.hits).filter(|(i, _)| at(i));
+        let (a, b) = (self.open.partition_point(|i| *i < r.start), self.open.partition_point(|i| *i < r.end));
+        let picked = self.open[a..b].iter().zip(&self.hits[a..b]);
         let (open, hits) = picked.map(|(i, h)| (i - r.start, *h)).unzip();
         let keys = self.keys.get(r).map_or(vec![], <[Key]>::to_vec);
         Probed { open, keys, hits }

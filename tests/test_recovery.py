@@ -174,12 +174,17 @@ def test_interrupted_snapshot_upload_keeps_the_previous_head(cluster):
     snapshots = head(cluster).parent / "snapshots"
     snapshots.chmod(0o555)  # every later upload fails and retries
     try:
-        seq = seq_of(cluster)
         catalog = sqlite3.connect(Path(cluster.store, cluster.name, "_catalog", "catalog.sqlite"))
         reserved = "SELECT next FROM counters WHERE name = 'snapshots'"
-        wait_until(
-            lambda: catalog.execute(reserved).fetchone()[0] > seq + 1, deadline=20
-        )  # seq + 1 is uploading
+        seq = seq_of(cluster)
+
+        def failing() -> bool:  # seq + 1 is reserved, and no upload begun before chmod can still land
+            nonlocal seq
+            seq, next_seq = seq_of(cluster), catalog.execute(reserved).fetchone()[0]
+            landed = any((snapshots / f"{k}.sqlite.zst").exists() for k in range(seq + 1, next_seq))
+            return next_seq > seq + 1 and not landed
+
+        wait_until(failing, deadline=20)
         catalog.close()
         cluster.project().table("t").append(numbers(3, 5))
         lose_the_host(cluster, "--snapshot-interval", "1h")  # the upload dies with the host

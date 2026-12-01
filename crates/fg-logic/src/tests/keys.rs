@@ -103,7 +103,7 @@ fn derived_keys_match_golden_vectors() {
 /// `f(a=t.x, b=t.y)` and `f(a=t.y, b=t.x)`, are different recipes; cell keys never see the names.
 #[test]
 fn recipe_keys_cover_the_argument_binding() {
-    use crate::ir::{Param, binding};
+    use crate::ir::Param;
     let col = |c: &str| Param::Column { column: c.into(), fields: vec![] };
     let (op, constants) = (Key([1; 16]), [4u8, 5]);
     let key = |params: &[Param]| recipe_key(&op, &constants, &binding(params));

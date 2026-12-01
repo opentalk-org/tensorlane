@@ -143,9 +143,11 @@ pub(crate) async fn context_as(
     catalog: &Catalog,
     session: &Session,
 ) -> Result<SessionContext> {
-    // Strings stay `Utf8`, as stored and as clients read them.
+    // Strings stay `Utf8`, as stored and as clients read them; names match as written, as
+    // `p.table` and `p.get` name them (`Users` is not `users`).
     let config = SessionConfig::new()
         .set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false)
+        .set_bool("datafusion.sql_parser.enable_ident_normalization", false)
         .with_information_schema(true);
     let mut ctx = SessionContext::new_with_config(config);
     let tables = catalog.tables().await?.into_iter();

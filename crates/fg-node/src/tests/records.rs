@@ -19,7 +19,7 @@ fn call_records_carry_op_key_status_and_constant_args() -> Result<()> {
     ];
     let args = CallArgs::of(&params);
     let op = OpSpec::new("scaled", Key([7; 16]), "python", "m:scaled");
-    let stats = |ok| Some(fg_model::wire::CallStats { worker_s: 0.5, gpu_seconds: 0.25 }).filter(|_| ok);
+    let stats = |ok: bool| ok.then_some(fg_model::wire::CallStats { worker_s: 0.5, gpu_seconds: 0.25 });
     let call = |attempt, ok| CallRecord {
         key: Key([9; 16]),
         attempt,

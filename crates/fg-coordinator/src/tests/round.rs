@@ -109,9 +109,12 @@ async fn a_round_validates_only_while_it_holds_its_tables() {
     let part = Part { generation: w.generation, table: w.table, seq: 1, ..Part::default() };
     let pending = crate::intake::Pending { part, ids: vec![(Key([5; 16]), at)], probed: 0 };
     assert!(c.0.publish(pending).is_ok());
-    // The round waits for `t` before it validates: it holds the table's lock entry, queued.
-    let waiting = async || c.0.locks.holders(w.table) == 3;
+    // The round took the part and waits for `t` before it validates, queued on the table's lock
+    // (a system op checking `t` after the append may queue there too).
+    let taken = || c.0.intake.lock().unwrap().streams().next().is_none();
+    let waiting = async || taken() && c.0.locks.holders(w.table) >= 3;
     fg_testkit::eventually(Duration::from_secs(5), waiting).await;
-    assert!(c.0.intake.lock().unwrap().streams().next().is_none(), "the round took the part");
+    let committed = || c.0.intake.lock().unwrap().state(w.generation, w.table).map(|s| s.seq);
+    assert_eq!(committed(), Some(0), "nothing commits while the edit holds t");
     drop(edit);
 }

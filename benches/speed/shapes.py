@@ -320,7 +320,7 @@ def measure(shape: str, n: int, store: str, tmp: Path, env: dict | None = None, 
 
     threading.Thread(target=sample, daemon=True).start()
     try:
-        out, _ = proc.communicate(timeout=45)
+        out, _ = proc.communicate(timeout=float(os.environ.get("FG_MATRIX_TIMEOUT", "45")))
     finally:
         done.set()
         for p in reversed(tree(proc.pid)):  # leaked workers of a failed run too, by pid
@@ -382,7 +382,7 @@ def link(shape, home, s3, monkeypatch):
         walls.append(measure(shape, N // 10, f"s3://{bucket}/m", home, dict(os.environ), link)["secs"])
     s3.delay, rtts = 0.0, (walls[1] - walls[0]) / RTT
     want = targets(ROW.get(shape, "run.cold") + ".local")[0]
-    record(f"speed_{shape}_150ms", want, max(rtts, 1e-9), unit="RTT target / measured", rtts=rtts)
+    record(f"speed_{shape}_150ms", max(want, 0.5), max(rtts, 0.5), unit="RTT target / measured", rtts=rtts)
     assert rtts <= want + 0.5, f"{shape}: {rtts:.1f} RTT > {want} + 0.5"
 
 

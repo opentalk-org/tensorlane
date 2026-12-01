@@ -80,20 +80,25 @@ pub(crate) fn calls(op: &OpSpec, args: &CallArgs, calls: &[CallRecord]) -> Resul
         }
         map.append(true)?;
     }
-    Ok(Some(RecordBatch::try_from_iter([
-        ("_id", text(&|c| format!("{}-{}-{}", c.key, c.at.0, c.attempt))),
-        ("op", text(&|_| op.name.clone())),
-        ("op_key", text(&|_| op.op_key.to_string())),
-        ("call_key", text(&|c| c.key.to_string())),
-        ("attempt", Arc::new(UInt32Array::from_iter_values(calls.iter().map(|c| c.attempt))) as ArrayRef),
-        ("started", time(&|c| c.at.0)),
-        ("finished", time(&|c| c.at.1)),
-        ("status", text(&|c| if c.ok { "ok" } else { "failed" }.to_owned())),
-        ("rows_in", count(&|c| c.rows.0)),
-        ("rows_out", count(&|c| if c.ok { c.rows.1 } else { 0 })),
-        ("worker_s", seconds(&|s| s.worker_s)),
-        ("gpu_seconds", seconds(&|s| s.gpu_seconds)),
-        ("args", Arc::new(map.finish())),
+    // Every column nullable, as `fg.calls` declares it: one batch has stats, the next may not.
+    Ok(Some(RecordBatch::try_from_iter_with_nullable([
+        ("_id", text(&|c| format!("{}-{}-{}", c.key, c.at.0, c.attempt)), true),
+        ("op", text(&|_| op.name.clone()), true),
+        ("op_key", text(&|_| op.op_key.to_string()), true),
+        ("call_key", text(&|c| c.key.to_string()), true),
+        (
+            "attempt",
+            Arc::new(UInt32Array::from_iter_values(calls.iter().map(|c| c.attempt))) as ArrayRef,
+            true,
+        ),
+        ("started", time(&|c| c.at.0), true),
+        ("finished", time(&|c| c.at.1), true),
+        ("status", text(&|c| if c.ok { "ok" } else { "failed" }.to_owned()), true),
+        ("rows_in", count(&|c| c.rows.0), true),
+        ("rows_out", count(&|c| if c.ok { c.rows.1 } else { 0 }), true),
+        ("worker_s", seconds(&|s| s.worker_s), true),
+        ("gpu_seconds", seconds(&|s| s.gpu_seconds), true),
+        ("args", Arc::new(map.finish()), true),
     ])?))
 }
 

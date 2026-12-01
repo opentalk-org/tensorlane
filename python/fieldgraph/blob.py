@@ -293,3 +293,16 @@ def _member(member: tarfile.TarInfo, dest: str) -> tarfile.TarInfo:
     if outside or not (member.isfile() or member.isdir()):
         raise ValueError(f"bundle member {member.name!r} is outside the bundle or not a file")
     return tarfile.data_filter(member, dest)
+
+
+def cell(path, blobs: dict | None) -> dict:
+    """A blob cell; a blob read in untouched keeps its hash, name and location without being read."""
+    if isinstance(path, Blob):
+        return {"hash": path.hash, "name": path.blob_name, "at": path.pack}
+    name = pathlib.Path(path).name or None
+    if os.path.isdir(path):  # a canonical tar (K21), under its own hash
+        path = tar_dir(pathlib.Path(path))
+    digest = blake3.blake3(max_threads=blake3.blake3.AUTO).update_mmap(path)  # 3.7x a chunked read
+    if blobs is not None:
+        blobs[digest.hexdigest()] = pathlib.Path(path)
+    return {"hash": digest.hexdigest(), "name": name, "at": None}

@@ -84,6 +84,8 @@ def test_params_bind_positionally_and_by_name(p):
     for bad in (2**70, float("nan")):  # no exact SQL literal: refused when the query is built
         with pytest.raises(ValueError, match="parameter"):
             p.sql("SELECT $1 AS d", [bad])
+    p.table("Users", [{"id": "u", "Age": 3}])  # names match as written: no folding to lowercase
+    assert rows(p, "SELECT Age FROM Users") == [{"Age": 3}]
     assert (
         "_pos" not in p.sql("SELECT * FROM (SELECT * FROM t) JOIN t AS u USING (_id)").to_arrow().column_names
     )
@@ -151,6 +153,8 @@ def test_get_reads_columns_in_pos_order(p):
     assert p.get(t.y) == [2 * i for i in range(10)]
     with pytest.raises(ValueError):
         p.get(fg.op(double)(t.x))
+    with pytest.raises(ValueError, match=r"t\.x\.foo"):  # a field of a column is no whole column
+        p.get(t.x.foo)
     with pytest.raises(TypeError):
         p.get(42)
 

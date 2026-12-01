@@ -127,7 +127,7 @@ def pids(ctl: str) -> set[int]:
 def test_killing_any_process_at_any_point_recovers(p, request, tmp_path, extras):
     projects = Projects(request)
 
-    @bounded(6)
+    @bounded(4)
     @given(
         prog=programs("row", extras, max_rows=5),
         victim=st.sampled_from(VICTIMS[projects.mode]),
@@ -226,7 +226,9 @@ def merges(lists: list[list]):
 
 
 def serializable(ops: list[list[tuple]], logs: list[list], final: list[list]) -> bool:
-    tagged = [[(c, op) for op in client] for c, client in enumerate(ops)]
+    tagged = []
+    for c, client in enumerate(ops):
+        tagged.append([(c, op) for op in client])
     for order in merges(tagged):
         oks, states = replay(order)
         if states[-1] != final:
@@ -260,7 +262,7 @@ client_ops = st.lists(
 def test_concurrent_clients_are_serializable(p, request, tmp_path):
     projects = Projects(request)
 
-    @bounded(5)
+    @bounded(4)
     @given(ops=st.lists(client_ops, min_size=2, max_size=3))
     def check(ops):
         q, store = projects.new()

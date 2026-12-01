@@ -115,8 +115,9 @@ impl Client {
         let (mut link, mut retried) = (self.link(), false);
         loop {
             let reopen = self.reopen.as_deref().filter(|_| !retried);
+            let bye = || link.try_accept().is_some_and(|s| s.name() == "bye"); // the host is leaving
             if let Some(reopen) = reopen
-                && link.is_lost()
+                && (link.is_lost() || bye())
             {
                 link = self.relink(&link, reopen).await?;
             }

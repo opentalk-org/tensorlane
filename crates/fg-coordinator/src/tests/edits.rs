@@ -182,3 +182,18 @@ async fn an_all_null_column_takes_the_type_of_its_first_values() {
         "old rows read null"
     );
 }
+
+#[tokio::test]
+async fn a_define_that_raises_leaves_no_table() {
+    let (c, _s) = crate::leases::tests::coordinator().await;
+    let define = |name: &str| fg_model::rpc::Rpc::Define { table: name.into(), options: Default::default() };
+    let id: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
+    let dup: ArrayRef = Arc::new(StringArray::from(vec!["x", "x"]));
+    let reserved = RecordBatch::try_from_iter([("id", id), ("_id", dup)]).unwrap();
+    assert!(c.control(define("s"), vec![reserved]).await.is_err(), "a reserved column is refused");
+    let empty = RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty()));
+    c.control(define("e"), vec![empty]).await.expect("an empty literal defines an empty table");
+    let names: Vec<String> = c.0.catalog.tables().await.unwrap().into_iter().map(|t| t.name).collect();
+    assert!(!names.contains(&"s".to_owned()), "the refused define left no table: {names:?}");
+    assert!(names.contains(&"e".to_owned()), "{names:?}");
+}

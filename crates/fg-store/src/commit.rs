@@ -63,13 +63,27 @@ pub async fn commit_with(
             round.push(Change { table: t, files: vec![], deletes: vec![], job: None });
         }
     }
-    let edits =
-        |t: TableId| record.edits.iter().filter(move |e| e.0 == t).map(|e| e.1.clone()).collect::<Vec<_>>();
-    let writes = |c: &Change| {
-        c.files.iter().any(|f| f.kind == FileKind::Fragment)
-            || !c.deletes.is_empty()
-            || !edits(c.table).is_empty()
+    // The edits of a table the round changes only by cell runs ride a manifest the round writes
+    // anyway (O-D1), so that table keeps its Lance version.
+    let data = |c: &Change| c.files.iter().any(|f| f.kind == FileKind::Fragment) || !c.deletes.is_empty();
+    let mut fresh = std::collections::BTreeSet::new();
+    for c in &round {
+        if catalog.head_row(c.table).await?.is_none() {
+            fresh.insert(c.table);
+        }
+    }
+    let host = round.iter().find(|c| data(c) || fresh.contains(&c.table)).map(|c| c.table);
+    let rides = |t: TableId| {
+        host.is_some_and(|h| h != t) && round.iter().any(|c| c.table == t && !data(c)) && !fresh.contains(&t)
     };
+    let edits = |t: TableId| {
+        let held = |e: &&(TableId, CatalogEdit)| match host == Some(t) {
+            true => e.0 == t || rides(e.0),
+            false => e.0 == t && !rides(t),
+        };
+        record.edits.iter().filter(held).cloned().collect::<Vec<_>>()
+    };
+    let writes = |c: &Change| data(c) || fresh.contains(&c.table) || !edits(c.table).is_empty();
     let tags = |c: &Change| Some((record.round, c.job, round.iter().filter(|c| writes(c)).count()));
     let steps = round.iter().map(|c| step(store, catalog, c, retired(c.table), tags(c), edits(c.table)));
     let steps = try_join_all(steps).await?;
@@ -192,7 +206,7 @@ async fn step(
     c: &Change,
     replaced: Vec<FileId>,
     tags: crate::lancefile::Tags,
-    mut edits: Vec<CatalogEdit>,
+    mut edits: Vec<(TableId, CatalogEdit)>,
 ) -> Result<(Advance, Option<Arc<Manifest>>, Vec<FileId>)> {
     let (head, recipes) = futures::try_join!(catalog.head_row(c.table), catalog.recipes(c.table))?;
     let base = Path::from(store.table_path(c.table));
@@ -217,7 +231,8 @@ async fn step(
             (Some(old), Some(Arc::new(m)))
         }
         None => {
-            edits.splice(0..0, crate::reconcile::creation(catalog, c.table, &recipes).await?);
+            let created = crate::reconcile::creation(catalog, c.table, &recipes).await?;
+            edits.splice(0..0, created.into_iter().map(|e| (c.table, e)));
             let first =
                 fragments.first().ok_or_else(|| Error::Invalid("a new table needs a fragment".into()))?;
             let mut schema = Schema::try_from(first.schema.as_ref()).ctx("schema")?;

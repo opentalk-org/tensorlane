@@ -33,12 +33,33 @@ pub fn op_key(code: &[u8], lock: &[u8], shape: &[u8]) -> Key {
 }
 
 /// The identity of a recipe, its coverage and its cell runs: an op key under its constants and its
-/// argument binding (`ir::binding`; empty for a call that reads no column or value).
+/// argument binding (`binding`; empty for a call that reads no column or value).
 pub fn recipe_key(op_key: &Key, constants: &[u8], binding: &[u8]) -> Key {
     match binding.is_empty() {
         true => Key::derive(Domain::Recipe, &[&op_key.0, constants]),
         false => Key::derive(Domain::Recipe, &[&op_key.0, constants, binding]),
     }
+}
+
+/// Which columns and values a call binds where, as bytes for `recipe_key`: each leaf of
+/// `params` (in name order), with its field path.
+pub fn binding<'a>(params: impl IntoIterator<Item = &'a crate::ir::Param>) -> Vec<u8> {
+    let mut leaves = vec![];
+    params.into_iter().for_each(|p| p.leaves(&mut leaves));
+    let mut out = vec![];
+    for leaf in leaves {
+        let (kind, name, fields) = match leaf {
+            crate::ir::Param::Column { column, fields } => ("c", column, fields),
+            crate::ir::Param::Value { value, fields } => ("v", value, fields),
+            _ => continue,
+        };
+        for part in [kind, name.as_str()].into_iter().chain(fields.iter().map(String::as_str)) {
+            out.extend((part.len() as u32).to_le_bytes());
+            out.extend(part.as_bytes());
+        }
+        out.push(0xff);
+    }
+    out
 }
 
 /// A stream parameter's key: the table, and the column or empty (K19).

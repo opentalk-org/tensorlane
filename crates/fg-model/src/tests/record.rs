@@ -46,7 +46,7 @@ async fn catalog_rows_round_trip() {
     let (tables, heads) = (read!(Table, "tables").unwrap(), read!(Head, "heads").unwrap());
     let (v, r) = (read!(Version, "versions").unwrap(), read!(Recipe, "recipes").unwrap());
     let table = (tables.id, tables.name, tables.kind, tables.defined, tables.index_cols, tables.disk_cache);
-    assert_eq!(table, (one, "t".into(), TableKind::Editable, t, "[]".into(), true));
+    assert_eq!(table, (one, "t".into(), TableKind::Editable, t, "[]".into(), false));
     assert_eq!((heads.table_id, heads.version, heads.lance), (one, 4, 0));
     assert_eq!(
         (v.version, v.job, v.committed, v.rows, v.lance, v.kind, v.round),

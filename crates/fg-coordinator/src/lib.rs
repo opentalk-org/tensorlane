@@ -126,7 +126,7 @@ pub(crate) struct Shared {
     /// Where client blobs (bundles) sit, by hash: at most `admin::BLOBS` entries.
     blobs: Mutex<HashMap<String, [u8; 16]>>,
     /// The last blobs of at most 1 MiB clients sent, which leases carry (`chains::CARRIED`).
-    carried: Mutex<std::collections::VecDeque<(String, Vec<u8>)>>,
+    carried: Mutex<std::collections::VecDeque<(String, Vec<u8>, std::collections::BTreeSet<u64>)>>,
 }
 
 #[derive(Clone)]

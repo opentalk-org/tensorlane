@@ -275,7 +275,9 @@ impl Shared {
         let Ok(tables) = self.catalog.tables().await else { return }; // unsent: the lease expires and is relet
         lease.state.stores = tables.into_iter().filter_map(|t| Some((t.id, t.store?))).collect();
         lease.state.manifests = fg_store::tables::manifest_files(&self.store, &lease.lance).await;
-        lease.env.bundle_bytes = lease.env.bundle.as_deref().and_then(|h| self.carried(h)).map(Base64);
+        let node = self.fleet.lock().unwrap().leases.get(&g).map(|h| h.node);
+        let carried = |h: &str| self.carried(h, node?);
+        lease.env.bundle_bytes = lease.env.bundle.as_deref().and_then(carried).map(Base64);
         let opened = match link.open(&format!("lease/{}", g.0)).await {
             Ok(stream) => stream.send(Msg::Lease(Box::new(lease))).await.map(|_| Arc::new(stream)),
             Err(e) => Err(e),

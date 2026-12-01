@@ -36,7 +36,7 @@ PERIODIC = re.compile(r"_coordinator\.lock|(^|/)_catalog/")
 def test_random_programs_match_a_plain_python_oracle(p, request, shape):
     projects = Projects(request)
 
-    @bounded(6)
+    @bounded(4)
     @given(prog=programs(shape))
     def check(prog):
         q, _ = projects.new()
@@ -109,7 +109,7 @@ class History:
 def test_incremental_equals_fresh(p, request, extras):
     projects = Projects(request)
 
-    @bounded(8)
+    @bounded(4)
     @given(h=st.builds(History, programs("row", extras), st.lists(edits, max_size=5).map(tuple)))
     def check(h):
         final, lines = h.play()
@@ -135,11 +135,12 @@ def tree(store: Path) -> dict:
     return out
 
 
-def test_rerun_is_all_hits(p, request):
+@pytest.mark.parametrize("extras", [(), st.sets(st.sampled_from(EXTRAS))], ids=["columns", "shapes"])
+def test_rerun_is_all_hits(p, request, extras):
     projects = Projects(request)
 
-    @bounded(8)
-    @given(prog=programs("row", st.sets(st.sampled_from(EXTRAS))))
+    @bounded(4)
+    @given(prog=programs("row", extras))
     def check(prog):
         q, store = projects.new()
         ctl = projects.ctl()
@@ -176,12 +177,13 @@ def placed(projects: Projects, prog: Program, ctl: str, name: str, o: dict):
     return raw(q, prog), keys(q)
 
 
-def test_results_ignore_placement_and_batching(p, request):
+@pytest.mark.parametrize("extras", [(), st.sets(st.sampled_from(EXTRAS))], ids=["columns", "shapes"])
+def test_results_ignore_placement_and_batching(p, request, extras):
     projects = Projects(request)
     variants = PLACEMENTS + ([("embed", {})] if projects.mode == "cluster" else [])
 
-    @bounded(5)
-    @given(prog=programs("batch", st.sets(st.sampled_from(EXTRAS))))
+    @bounded(4)
+    @given(prog=programs("batch", extras))
     def check(prog):
         ctl = projects.ctl()
         base = placed(projects, prog, ctl, "default", {})

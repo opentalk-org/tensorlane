@@ -63,18 +63,29 @@ CASES = {  # row: (setup(p) -> state, action(p, state))
 }
 
 
+def round_trips(row: str, case, proxy, monkeypatch, tmp_path, plain=ROWS, check: str = "") -> None:
+    """Records `row.local`'s RTTs (0 with the error when the case raises), then holds them to the doc."""
+    s3_env(monkeypatch, proxy, tmp_path)
+    proxy.delay, bucket = 0.0, uuid.uuid4().hex[:12]
+    client(proxy).create_bucket(Bucket=bucket)
+    (setup, act), state, (want, doc) = case, {}, targets(f"{row}.local")
+    check, store = check or f"rtt {row}.local", f"s3://{bucket}/p"
+    monkeypatch.setenv("FG_SPEED_STORE", store)  # for cases that reopen the project
+    try:
+        p = fg.project("speed", store=store)
+        p.run(table(p, "t", 0)).wait()
+        measured = rtts(proxy, lambda: act(p, state["s"]), setup=lambda: state.update(s=setup(p)))
+    except Exception as e:
+        record(check, 0, 1, unit="RTT", error=repr(e)[:300])
+        raise
+    script = Plain(client(proxy), bucket, str(tmp_path / "plain.db"))
+    ran = rtts(proxy, lambda: plain[row](script)) if row in plain else 0.0
+    unit, rtt = "RTT target / measured (both at least 0.5)", round(measured, 2)
+    record(check, max(want, 0.5), max(measured, 0.5), unit=unit, rtts=rtt, plain=round(ran, 2), plain_doc=doc)
+    assert ran <= doc + 0.5, f"{row}: the plain script took {ran:.2f} RTT, requests.md says {doc}"
+    assert measured <= want + 0.5, f"{row}.local: {measured:.2f} RTT > {want} + 0.5"
+
+
 @pytest.mark.parametrize("row", CASES)
 def test_round_trips_match_requests_md(row, s3, monkeypatch, tmp_path):  # noqa: F811
-    s3_env(monkeypatch, s3, tmp_path)
-    s3.delay, bucket = 0.0, uuid.uuid4().hex[:12]
-    client(s3).create_bucket(Bucket=bucket)
-    p = fg.project("speed", store=f"s3://{bucket}/p")
-    p.run(table(p, "t", 0)).wait()
-    setup, act = CASES[row]
-    state, (want, plain) = {}, targets(f"{row}.local")
-    measured = rtts(s3, lambda: act(p, state["s"]), setup=lambda: state.update(s=setup(p)))
-    script = Plain(client(s3), bucket, str(tmp_path / "plain.db"))
-    ran = rtts(s3, lambda: ROWS[row](script)) if row in ROWS else 0.0
-    record(f"rtt {row}.local", measured, want, unit="RTT", plain=round(ran, 2), plain_doc=plain)
-    assert ran <= plain + 0.5, f"{row}: the plain script took {ran:.2f} RTT, requests.md says {plain}"
-    assert measured <= want + 0.5, f"{row}.local: {measured:.2f} RTT > {want} + 0.5"
+    round_trips(row, CASES[row], s3, monkeypatch, tmp_path)

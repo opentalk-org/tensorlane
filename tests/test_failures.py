@@ -3,6 +3,7 @@
 import itertools
 import logging
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -314,6 +315,26 @@ def test_logs_cover_every_driver_and_lines_outside_calls(p, shape, tmp_path):
     if not isinstance(out, Calls):
         name = "o_w" if "view" in shape or "join" in shape else "o"
         assert any(line.startswith("g ") for line in job.logs(op=name)), shape
+
+
+def short(xs: list[int]) -> list[int]:
+    return []
+
+
+def lazy(xs: list[int]):
+    return (x for x in xs)
+
+
+@pytest.mark.parametrize(
+    ("fn", "says"),
+    [(short, r"short returned 0 values for \d+ rows"), (lazy, r"lazy returned a generator for \d+ rows")],
+)
+def test_a_batch_op_with_the_wrong_reply_names_the_op_and_the_counts(p, fn, says):
+    t = p.table("t", [{"id": i, "x": i} for i in range(4)])
+    t["y"] = fg.op(fn, batch=fg.Batch(max_items=4))(t.x)
+    assert p.run(t.y).wait(30).status == "failed"
+    messages = [r["message"] for r in p.sql("SELECT message FROM fg.errors").to_pylist()]
+    assert any(re.search(says, m) for m in messages), messages
 
 
 def scaled(x: int, k: int = 2) -> int:

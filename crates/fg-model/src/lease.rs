@@ -135,6 +135,11 @@ pub struct LeaseState {
     pub keeps: Vec<(Key, Vec<Key>)>,
     /// Where each stored chain restarts; a call absent here starts fresh under a `Lease.blocks` block.
     pub chains: Vec<ChainStart>,
+    /// Stored chains on the tables the lease writes of its ops' names under code it no longer
+    /// runs, with their rows: the lease voids those rows and records each chain emptied, so a code
+    /// change replaces a stateful output.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale: Vec<(crate::part::ChainRecord, Vec<crate::formats::Loc>)>,
     /// The tables placed in a store of their own (`store=`), with its location.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stores: Vec<(TableId, String)>,

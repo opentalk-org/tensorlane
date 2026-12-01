@@ -1,7 +1,9 @@
 """Python values ↔ Arrow.
 
 Plain Arrow types where Arrow has one: scalars by pyarrow's inference, list/tuple → list, dict →
-map, dataclass → struct, a pyarrow scalar keeps its type. The field metadata key `fg` says what
+a record (struct over the union of its keys, missing keys null), or map where the annotation
+declares `dict[K, V]` / `Mapping[K, V]` or the keys are not strings, dataclass → struct, a pyarrow
+scalar keeps its type: a value's type never depends on the other values of its batch. The field metadata key `fg` says what
 Arrow alone cannot, so that values decode as they went in:
 - `tensor:numpy` / `tensor:torch`: list<T> for 1-D rows, else struct<data: list<T>, shape:
   list<int64>> (`tensor.storage`), never pickled; decoded as read-only views of the batch. With `devices`, a
@@ -23,7 +25,6 @@ import functools
 import importlib
 import itertools
 import operator
-import os
 import pathlib
 import sys
 import types
@@ -31,12 +32,11 @@ import typing
 import warnings
 from collections.abc import Callable, Mapping
 
-import blake3
 import numpy as np
 import pyarrow as pa
 
 from fieldgraph import blob, tensor
-from fieldgraph.blob import MAIN, Blob
+from fieldgraph.blob import MAIN
 
 TAG, DEVICE = b"fg", b"fg.device"
 BLOB = pa.struct([("hash", pa.string()), ("name", pa.string()), ("at", pa.binary(16))])  # O-D3
@@ -88,7 +88,8 @@ def encode(
             arrays.append(pa.array(values))
             field = pa.field(name, arrays[-1].type)
         else:
-            field = _fill(_field(name, list(values), name), declared.get(name))
+            hint = declared.get(name)
+            field = _fill(_field(name, list(values), name, hint and hint.type), hint)
             arrays.append(_build(list(values), field, blobs))
         fields.append(field)
     return pa.RecordBatch.from_arrays(arrays, schema=pa.schema(fields))
@@ -109,6 +110,10 @@ def declared(hint, name: str = "value") -> pa.Field | None:
     if typing.get_origin(hint) is list and args:
         item = declared(args[0], "item")
         return item and pa.field(name, pa.list_(item))
+    if typing.get_origin(hint) in (dict, Mapping):  # a map, its unknown parts left to the values
+        key, value = (declared(a, n) for a, n in zip(args or (None, None), ("key", "value"), strict=True))
+        item = value or pa.field("value", pa.null())
+        return pa.field(name, pa.map_(key.type if key else pa.string(), item))
     if dataclasses.is_dataclass(hint):
         hints = typing.get_type_hints(hint)
         children = [declared(hints[f.name], f.name) for f in dataclasses.fields(hint)]
@@ -132,6 +137,8 @@ def _fill(inferred: pa.Field, declared: pa.Field | None) -> pa.Field:
         t = pa.struct([_fill(f, d.field(f.name) if d.get_field_index(f.name) >= 0 else None) for f in t])
     elif pa.types.is_list(t) and pa.types.is_list(d):
         t = pa.list_(_fill(t.value_field, d.value_field))
+    elif pa.types.is_map(t) and pa.types.is_map(d):
+        t = pa.map_(t.key_type, _fill(t.item_field, d.item_field))
     return inferred.with_type(t)
 
 
@@ -190,8 +197,9 @@ def _tensor_field(name: str, dtype: np.dtype, torch: bool, vector: bool) -> pa.F
     return pa.field(name, storage, metadata={TAG: b"tensor:torch" if torch else b"tensor:numpy"})
 
 
-def _field(name: str, values: list, path: str) -> pa.Field:
-    """The Arrow field of `values`, all of one kind or None; `path` names it in errors."""
+def _field(name: str, values: list, path: str, hint: pa.DataType | None = None) -> pa.Field:
+    """The Arrow field of `values`, all of one kind or None; `path` names it in errors; `hint`, the
+    declared type, makes dicts maps where it is one."""
     present = [v for v in values if v is not None]
     if not present:
         return pa.field(name, pa.null())
@@ -212,7 +220,8 @@ def _field(name: str, values: list, path: str) -> pa.Field:
         return pa.field(name, BLOB, metadata={TAG: b"blob"})
     if kind == "list":
         try:
-            return pa.field(name, pa.list_(_field("item", _flat(present), f"{path}[]")))
+            item = hint.value_type if _is(hint, pa.types.is_list) else None
+            return pa.field(name, pa.list_(_field("item", _flat(present), f"{path}[]", item)))
         except TypeError:  # items of several kinds: positional fields, as a List template (K10)
             if len({len(v) for v in present}) != 1:
                 raise
@@ -225,16 +234,16 @@ def _field(name: str, values: list, path: str) -> pa.Field:
                 pa.struct([f.with_metadata({**(f.metadata or {}), b"fg.template": b"list"}) for f in items]),
             )
     if kind is dict:
-        keys = _field("key", _flat(present), f"{path}.key")
-        try:
-            items = _field("value", _flat(map(operator.methodcaller("values"), present)), f"{path}[]")
-        except TypeError:  # values of several kinds: a record, a field per key
-            if not pa.types.is_string(keys.type):
-                raise
+        keys, mapped = _field("key", _flat(present), f"{path}.key"), _is(hint, pa.types.is_map)
+        if not mapped and (pa.types.is_string(keys.type) or pa.types.is_null(keys.type)):  # a record
+            sub = {f.name: f.type for f in hint} if _is(hint, pa.types.is_struct) else {}
             names = dict.fromkeys(_flat(present))
             return pa.field(
-                name, pa.struct([_field(k, _child(present, _get(k)), f"{path}.{k}") for k in names])
+                name,
+                pa.struct([_field(k, _child(present, _get(k)), f"{path}.{k}", sub.get(k)) for k in names]),
             )
+        value = hint.item_type if mapped else None
+        items = _field("value", _flat(map(operator.methodcaller("values"), present)), f"{path}[]", value)
         key = pa.string() if pa.types.is_null(keys.type) else keys.type  # only empty dicts: no key seen
         return pa.field(name, pa.map_(key, items))
     if isinstance(kind, tuple):
@@ -243,11 +252,10 @@ def _field(name: str, values: list, path: str) -> pa.Field:
         return pa.field(name, kind)
     if dataclasses.is_dataclass(first):
         cls = type(first)
-        fields = dataclasses.fields(cls)
-        children = [
-            _field(f.name, list(map(operator.attrgetter(f.name), present)), f"{path}.{f.name}")
-            for f in fields
-        ]
+        hints, children = _hints(cls), []
+        for f in dataclasses.fields(cls):
+            values = list(map(operator.attrgetter(f.name), present))
+            children.append(_field(f.name, values, f"{path}.{f.name}", hints.get(f.name)))
         return pa.field(name, pa.struct(children), metadata={TAG: _record_tag(cls)})
     if isinstance(first, _LEAVES):
         return pa.field(name, pa.array([first]).type)
@@ -279,7 +287,7 @@ def _build(values: list, field: pa.Field, blobs: dict | None) -> pa.Array:
             np.concatenate([a.reshape(-1) for a in arrays]) if arrays else empty, shapes, t, mask
         )
     if tag == "blob":
-        return pa.array([None if v is None else _blob(v, blobs) for v in values], BLOB)
+        return pa.array([None if v is None else blob.cell(v, blobs) for v in values], BLOB)
     if pa.types.is_struct(t):
         if _template(t):
             getters = [operator.itemgetter(int(f.name)) for f in t]
@@ -288,6 +296,8 @@ def _build(values: list, field: pa.Field, blobs: dict | None) -> pa.Array:
         else:
             getters = [operator.attrgetter(f.name) for f in t]
         children = [_build(_child(values, get), f, blobs) for get, f in zip(getters, t, strict=True)]
+        if not children:  # only empty dicts
+            return pa.array([None if v is None else {} for v in values], t)
         return pa.StructArray.from_arrays(children, fields=list(t), mask=mask)
     if pa.types.is_map(t):
         keys = _build(_flat(present), t.key_field, blobs)
@@ -301,6 +311,20 @@ def _build(values: list, field: pa.Field, blobs: dict | None) -> pa.Array:
     return pa.array(values, t)  # e.g. pyarrow scalars of another nested type
 
 
+@functools.cache
+def _hints(cls: type) -> dict[str, pa.DataType | None]:
+    """The types a dataclass's field annotations declare (`declared`), by name."""
+    try:
+        hints = typing.get_type_hints(cls)
+    except Exception:  # noqa: BLE001 (an unresolvable annotation declares nothing)
+        return {}
+    return {name: getattr(declared(hint, name), "type", None) for name, hint in hints.items()}
+
+
+def _is(t: pa.DataType | None, test: Callable) -> bool:
+    return t is not None and test(t)
+
+
 def _get(key: str) -> Callable:
     return operator.methodcaller("get", key)
 
@@ -308,19 +332,6 @@ def _get(key: str) -> Callable:
 def _child(values: list, get: Callable) -> list:
     """`get(v)` of each value, null where the value is."""
     return [None if v is None else get(v) for v in values]
-
-
-def _blob(path, blobs: dict | None) -> dict:
-    """A blob cell; a blob read in untouched keeps its hash, name and location without being read."""
-    if isinstance(path, Blob):
-        return {"hash": path.hash, "name": path.blob_name, "at": path.pack}
-    name = pathlib.Path(path).name or None
-    if os.path.isdir(path):  # a canonical tar (K21), under its own hash
-        path = blob.tar_dir(pathlib.Path(path))
-    digest = blake3.blake3(max_threads=blake3.blake3.AUTO).update_mmap(path)  # 3.7x a chunked read
-    if blobs is not None:
-        blobs[digest.hexdigest()] = pathlib.Path(path)
-    return {"hash": digest.hexdigest(), "name": name, "at": None}
 
 
 def decode(

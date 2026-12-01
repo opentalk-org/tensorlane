@@ -392,5 +392,8 @@ impl Range {
 #[path = "pass.rs"]
 mod pass;
 #[cfg(test)]
+#[path = "tests/pass.rs"]
+mod pass_tests;
+#[cfg(test)]
 #[path = "tests/range.rs"]
-mod tests;
+pub(crate) mod tests;
