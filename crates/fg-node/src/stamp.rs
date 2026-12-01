@@ -356,10 +356,6 @@ impl Hits {
     }
 
     /// Where each key's value is, if a run holds it.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.runs.is_empty()
-    }
-
     pub(crate) async fn probe(&self, store: &Store, keys: &[Key]) -> Result<Vec<Option<Loc>>> {
         match self.runs.is_empty() || keys.is_empty() {
             true => Ok(vec![None; keys.len()]),

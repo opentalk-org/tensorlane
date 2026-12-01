@@ -80,7 +80,7 @@ async fn edge(host: &Host, stream: &Stream) -> Result<()> {
     if input.send((writer, opened)).await.is_err() {
         return Ok(()); // the gen ended or was fenced; the writer's rows are moot
     }
-    let mut events = async || -> Result<()> {
+    let events = async || -> Result<()> {
         while let Some(msg) = stream.recv().await? {
             if !matches!(msg, Msg::Rows { .. } | Msg::Void(_) | Msg::Mark(_)) {
                 return Err(Error::Invalid(format!("stream {}: not an edge event", stream.name())));
@@ -96,9 +96,12 @@ async fn edge(host: &Host, stream: &Stream) -> Result<()> {
     done
 }
 
+/// A lease's live input: each event with its writer gen.
+pub(crate) type LiveTx = tokio::sync::mpsc::Sender<(GenId, Msg)>;
+
 /// The coordinator's word on writer `w` of the live input: granted after the lease (`Push`) or
 /// released (`Ended`); the live merge waits for the one and ends an unopened edge on the other.
-pub(crate) async fn tell(live: &Option<tokio::sync::mpsc::Sender<(GenId, Msg)>>, w: GenId, m: Msg) {
+pub(crate) async fn tell(live: &Option<LiveTx>, w: GenId, m: Msg) {
     if let Some(live) = live {
         drop(live.send((w, m)).await);
     }
@@ -248,9 +251,15 @@ async fn calls(actors: &Actors, stream: &Stream, name: &str, ticket: &str) -> Re
         }
         Ok(())
     };
+    // A call the actor dropped unanswered: its lease ended under it (a cancel or a lost lease).
+    let ended = || Msg::Error {
+        type_name: "FieldgraphError".into(),
+        message: format!("actor {name}: the job was cancelled or its lease was lost during the call"),
+        traceback: String::new(),
+    };
     let reply = async {
         while let Some(answer) = answers.recv().await {
-            stream.send(answer.await.map_err(|_| gone())?).await?;
+            stream.send(answer.await.unwrap_or_else(|_| ended())).await?;
         }
         Ok::<_, Error>(())
     };

@@ -17,6 +17,7 @@ use fg_model::ids::Pos;
 use fg_model::record::ChainKind;
 use fg_model::wire::{ActorCall, Init, Msg, Return};
 use fg_model::{Error, Result};
+use futures::FutureExt;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -170,6 +171,10 @@ impl Actor {
                 }
             }
         };
+        let reply = match reply {
+            Ok(reply) => Ok(sink.landed(reply).await?),
+            Err(e) => Err(e),
+        };
         let error = reply.as_ref().err().map(|e| e.to_string());
         self.log(seq, &method, &args, reply.as_ref().ok(), error, sink).await?;
         self.session.answered(reply);
@@ -266,8 +271,18 @@ impl Actor {
         let mut queue = VecDeque::new();
         loop {
             if queue.is_empty() {
-                let Some(ask) = asks.recv().await else { break };
-                queue.push_back(self.take(ask));
+                tokio::select! {
+                    ask = asks.recv() => match ask {
+                        Some(ask) => queue.push_back(self.take(ask)),
+                        None => break,
+                    },
+                    () = sink.due() => {
+                        sink.flush().await?; // log rows commit within an interval
+                        continue;
+                    }
+                }
+            } else if sink.due().now_or_never().is_some() {
+                sink.flush().await?;
             }
             while let Ok(ask) = asks.try_recv() {
                 queue.push_back(self.take(ask));

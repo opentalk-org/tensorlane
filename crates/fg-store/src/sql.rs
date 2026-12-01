@@ -64,7 +64,18 @@ impl Tables {
             (_, Ok(job)) => versions.iter().rfind(|r| r.job == Some(job)),
             _ => None,
         };
-        found.map(|r| r.version).ok_or_else(|| Error::NotFound(format!("version {v}")))
+        // Versions number up from 1: a missing one up to the latest was collected; so was a
+        // missing job's, once the job itself is gone (dropped).
+        let latest = versions.last().map_or(0, |r| r.version);
+        let gone = match (v.parse::<u64>(), v.parse::<JobId>()) {
+            (Ok(n), _) => (1..=latest).contains(&n),
+            (_, Ok(job)) => found.is_none() && self.catalog.job(job).await?.is_none(),
+            _ => false,
+        };
+        found.map(|r| r.version).ok_or_else(|| match gone {
+            true => Error::Gone(format!("version {v} of table {} was collected", t.0)),
+            false => Error::NotFound(format!("version {v}")),
+        })
     }
 }
 
@@ -185,7 +196,8 @@ pub(crate) fn blob_hashes(batch: RecordBatch) -> Result<RecordBatch> {
     let (mut fields, mut columns) = (vec![], vec![]);
     for (f, c) in batch.schema().fields().iter().zip(batch.columns()) {
         if !blob(f) {
-            (fields.push(f.clone()), columns.push(c.clone()));
+            fields.push(f.clone());
+            columns.push(c.clone());
             continue;
         }
         let s = c.as_struct();

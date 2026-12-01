@@ -4,11 +4,12 @@
 //! `CHUNK_ROWS` rows or `CHUNK_BYTES` bytes; each chunk is written as a fragment of the output
 //! table as soon as it closes, sent downstream, and recorded as `partial(c)` of its parent, so a
 //! large parent streams in bounded memory. Up to `in_flight` parents (workers × `concurrency=`)
-//! run at once, each with its own queue of `AHEAD` chunks; chunks are taken in parent order, so the output stays in `_pos` order
-//! (an ordered reader's cursor never passes a parent still running). The last chunk records
+//! run at once, each with its own queue of `AHEAD` chunks; chunks are taken from whichever parent
+//! has one, so a slow parent holds back no other (readers order by `_pos`). The last chunk records
 //! `done(n)`. An input `Void` of a parent voids its children and passes downstream (its ranges
 //! hold the children's positions too): a running parent stops, a parent that ended in the lease
-//! voids the chunks it sent, and children committed before the lease are found by a scan. A child is `_id` (its `key=` field, else the parent `_id`, `/`, its index),
+//! voids the chunks it sent, and children committed before the lease are found by a scan. A child
+//! is `_id` (its `key=` field, else the parent `_id`, `/`, its index),
 //! `_pos = P ++ [i]`, `_parent` and `__fg_h = H(parent call key, i)` (`stamp::children`).
 //!
 //! A failed parent is called again up to `retries` attempts. The retry reconciles with what was
@@ -95,12 +96,14 @@ pub(crate) struct Expand {
     fill: Fill,
 }
 
-/// The next output of the first open parent; `None` once it ended.
-async fn front(open: &mut VecDeque<Open>) -> Option<Out> {
-    match open.front_mut() {
-        Some(o) => o.rx.recv().await,
-        None => std::future::pending().await,
+/// The next output of any open parent (by index), `None` once that parent ended: a slow parent
+/// holds back no other (readers order by `_pos`, core-model §3 "Read order").
+async fn next(open: &mut VecDeque<Open>) -> (usize, Option<Out>) {
+    if open.is_empty() {
+        return std::future::pending().await;
     }
+    let recv = open.iter_mut().enumerate().map(|(i, o)| Box::pin(async move { (i, o.rx.recv().await) }));
+    futures::future::select_all(recv).await.0
 }
 
 impl Expand {
@@ -121,10 +124,10 @@ impl Expand {
         Expand { parents, permits, tasks, open, ended: vec![], output, reuse, fill: Fill::default() }
     }
 
-    /// Takes an output of the first open parent; `None` closes it.
-    async fn take(&mut self, out: Option<Out>, sink: &mut Sink) -> Result<()> {
-        let (Some(out), Some(o)) = (out, self.open.front_mut()) else {
-            self.ended.extend(self.open.pop_front().map(|o| (o.pos, o.chunks)));
+    /// Takes an output of open parent `i`; `None` closes it.
+    async fn take(&mut self, (i, out): (usize, Option<Out>), sink: &mut Sink) -> Result<()> {
+        let (Some(out), Some(o)) = (out, self.open.get_mut(i)) else {
+            self.ended.extend(self.open.remove(i).map(|o| (o.pos, o.chunks)));
             return Ok(());
         };
         match out {
@@ -139,7 +142,7 @@ impl Expand {
             }
             Out::Void(from) => {
                 self.flush(sink).await?;
-                let o = self.open.front_mut().expect("the parent of the void");
+                let o = &mut self.open[i];
                 for (first, file, off, n) in &mut o.chunks {
                     let gone: Vec<u32> =
                         (0..*n).filter(|o| *first + *o as u64 >= from).map(|o| *off + o).collect();
@@ -208,7 +211,7 @@ impl Expand {
         Ok(())
     }
 
-    /// Takes what the parents handed over, in parent order; with `all`, until every parent ended.
+    /// Takes what the parents handed over; with `all`, until every parent ended.
     async fn drain(&mut self, sink: &mut Sink, all: bool) -> Result<()> {
         loop {
             while let Some(done) = self.tasks.try_join_next() {
@@ -217,14 +220,19 @@ impl Expand {
                     done => done.map_err(|e| Error::Failed(format!("a parent task failed: {e}")))??,
                 }
             }
-            let Some(o) = self.open.front_mut() else { return Ok(()) };
-            let out = match o.rx.try_recv() {
-                Ok(out) => Some(out),
-                Err(mpsc::error::TryRecvError::Disconnected) => None,
-                Err(mpsc::error::TryRecvError::Empty) if !all => return Ok(()),
-                Err(mpsc::error::TryRecvError::Empty) => o.rx.recv().await,
-            };
-            self.take(out, sink).await?;
+            let ready = self.open.iter_mut().enumerate().find_map(|(i, o)| match o.rx.try_recv() {
+                Ok(out) => Some((i, Some(out))),
+                Err(mpsc::error::TryRecvError::Disconnected) => Some((i, None)),
+                Err(mpsc::error::TryRecvError::Empty) => None,
+            });
+            match ready {
+                Some(out) => self.take(out, sink).await?,
+                None if all && !self.open.is_empty() => {
+                    let out = next(&mut self.open).await;
+                    self.take(out, sink).await?
+                }
+                None => return Ok(()),
+            }
         }
     }
 }
@@ -232,7 +240,7 @@ impl Expand {
 /// What woke a driver waiting for a parent slot.
 enum Wake {
     Slot(tokio::sync::OwnedSemaphorePermit),
-    Out(Option<Out>),
+    Out((usize, Option<Out>)),
     Due,
 }
 
@@ -279,7 +287,7 @@ impl Driver for Expand {
                 let permit = loop {
                     let wake = tokio::select! {
                         p = self.permits.clone().acquire_owned() => Wake::Slot(p.expect("the permits never close")),
-                        out = front(&mut self.open) => Wake::Out(out),
+                        out = next(&mut self.open) => Wake::Out(out),
                         _ = sink.due() => Wake::Due,
                     };
                     match wake {

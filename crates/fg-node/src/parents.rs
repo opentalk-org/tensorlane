@@ -336,12 +336,17 @@ impl Fill {
         }
     }
 
-    /// Writes the waiting chunks as one fragment and sends its rows downstream (in parent order),
+    /// Writes the waiting chunks as one fragment, in `_pos` order, and sends its rows downstream,
     /// then records each parent's `partial(c)` and the waiting `done(n)`s. Returns where each
     /// parent's chunk went.
     pub(crate) async fn flush(&mut self, sink: &mut Sink) -> Result<Vec<(Pos, Placed)>> {
         let Some(first) = self.rows.first() else { return Ok(vec![]) };
-        let rows = concat_batches(&first.schema(), &self.rows)?;
+        let mut order: Vec<usize> = (0..self.owners.len()).collect();
+        order.sort_by(|a, b| {
+            (&self.owners[*a].0, self.owners[*a].3).cmp(&(&self.owners[*b].0, self.owners[*b].3))
+        });
+        let rows = concat_batches(&first.schema(), order.iter().map(|i| &self.rows[*i]))?;
+        self.owners = order.into_iter().map(|i| self.owners[i].clone()).collect();
         let file = sink.rows(&rows).await?;
         let n = rows.num_rows() as u32;
         let addr = UInt64Array::from_iter_values((0..n).map(|o| u64::from(RowAddr::new(file, o))));

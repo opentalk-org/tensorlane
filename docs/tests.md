@@ -55,7 +55,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 
 ### MVP 1 · Integration, Python (`tests/`, embed mode) — 1,335 lines, 54 tests
 
-`tests/test_api_surface.py` — **90 lines**
+`tests/test_api_surface.py` — **97 lines**
 - `public_surface_matches_frozen_stub` — exported names, signatures, defaults and exception classes, and the packaged `__init__.pyi`, all equal `docs/api/fieldgraph.pyi`; an unknown keyword raises `TypeError`.
 - `contract_inventory_matches_stub` — the python-api.md index, the system-tables.md columns and the cli.md commands match the stub; every contract Python block compiles; every contract link resolves.
 
@@ -69,7 +69,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `missing_edit_target_fails_without_version` — `update` and `delete` of an absent id raise `KeyError`, and the version is unchanged. Conformance "Missing edit target".
 - `stored_recipe_runs_in_a_new_process` — a script in another directory runs a stored column without defining its function. Conformance "Stored recipes".
 
-`tests/test_project.py` — **50 lines**
+`tests/test_project.py` — **53 lines**
 - `local_project_uses_default_store_and_cache_dirs` — the store is `~/.fieldgraph/<name>` and the cache is `$XDG_CACHE_HOME/fieldgraph/<name>`; the registry is written unless `FG_NO_REGISTRY=1`.
 - `store_root_holds_one_project` — the root carries `_fieldgraph.json` with the layout version; opening another project there fails, naming the owner.
 - `one_definition_in_two_projects_is_no_clash` — one op name and one table name in two projects stay independent.
@@ -309,10 +309,11 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `blocks_persist_before_grant_and_rise_across_runs` (§4 #27) — after a simulated crash no block is reused, and later runs sort after earlier ones.
 - `file_ids_never_collide_across_gens` (§4 #34) — per-gen id blocks start at 16, double to 1,024 and refill on acks without overlap.
 
-`crates/fg-coordinator/src/tests/edits.rs` — **156 lines**
+`crates/fg-coordinator/src/tests/edits.rs` — **165 lines**
 - `edit_rules` — table: a missing id fails with no version; update needs a value; an unchanged literal makes no version; the carried cells are those of recipes whose argument columns did not change.
 - `written_rows_carry_their_row_stamp` — define, append and update store `__fg_h = row_stamp(block, i)` of each row's `_pos`.
 - `client_rows_must_widen_to_the_stored_types` — appended, updated and synced rows are cast to the stored types (Int32 into Int64); a string or a float into an int column fails naming the column, and nothing is written.
+- `an_all_null_column_takes_the_type_of_its_first_values` (MVP 2) — a column stored all-null takes the type and codec tag of the first values an edit brings (one Edit version, `tables::retype`); its old rows read null.
 
 `crates/fg-coordinator/src/tests/jobs.rs` — **95 lines**
 - `job_state_machine` — table: queued → running → succeeded, partial, failed or cancelled; every row of an op failing gives failed; a bundle or end record that cannot be stored gives failed, and `wait` says so; there is no `cancelling` state.
@@ -330,7 +331,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `coverage_before_probe` — covered fragments are skipped before any probe.
 - `hits_never_cut_a_slice` — slices hold one call's misses; hits ride along, and a batch of hits is one slice.
 
-`crates/fg-node/src/tests/publish.rs` — **188 lines**
+`crates/fg-node/src/tests/publish.rs` — **196 lines**
 - `parts_carry_refs_voids_records_and_open_deps` — deps name only files the last notice had not shown committed; failure records go out as `fg.errors` fragments at the next positions of the lease's block.
 - `deps_stamp_through_unstored_stages` (§4 #33) — rows through an unstored stage carry the nearest stored file ids.
 - `parts_are_identified_by_gen_table_seq_only` (§4 #35) — resending with other batch boundaries is the same part.
@@ -688,7 +689,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `chunks_cap_at_1024_rows_or_8_mib` — a chunk closes on either limit; `partial(c)` is recorded per committed chunk.
 - `one_to_n_retry_reconciles_from_first_mismatch` (§4 #32) — committed children `[0, c)` are skipped; from the first mismatching `_id` the tail is voided and rewritten.
 - `partial_parent_is_not_a_hit` — only `done(n)` hits.
-- `parents_stream_chunks_in_order_and_a_retry_rewrites_nothing_it_sent` — chunks leave in parent and `_pos` order.
+- `parents_stream_chunks_in_order_and_a_retry_rewrites_nothing_it_sent` — with one worker, chunks leave in parent and `_pos` order (with more, any parent's chunk leaves when ready: `slow_parent_holds_back_no_other_parent`).
 - `a_deleted_parent_voids_its_children_running_ended_or_committed` — a running call stops; ended and committed children are voided.
 - `small_parents_share_one_fragment_and_each_is_done_after_it_lands` — 10 parents of 1–10 children write one 55-row fragment, in `_pos` order.
 
@@ -866,7 +867,9 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `compaction_swaps_files_and_remaps_entries_in_one_txn` (§4 #43) — `_id`, cache, blob and `index=` entries hit through the new files in the same version; no entry points at a removed file.
 - `compaction_never_touches_a_fragment_under_an_open_lease` — the planner skips fragments with open cell writers; a later void still lands.
 - `system_ops_do_not_delay_user_leases` — compaction and run merges use their own slot budget (risk 12).
-- `gc_live_sets_stream_without_an_in_memory_set` — GC over 10M keys stays within O(runs × page) memory.
+
+`crates/fg-store/tests/gc_memory.rs` — **67 lines** (its own binary: the process peak is the test's)
+- `gc_live_sets_stream_without_an_in_memory_set` — a sweep over 1M blob cells named by hash only peaks under 48 MiB: the hashes are located a chunk at a time (one set of them all takes over 250 MiB).
 
 `crates/fg-store/tests/ownership.rs` — **96 lines** (`FaultStore` and `FakeClock`)
 - `store_lease_by_conditional_put` — table: acquire, renew every 10 s, stop committing at TTL − 5 s, an expired lease taken over, a heartbeat failure, a stale writer refused, clean release; the heartbeat returns once commits must stop.
@@ -1051,9 +1054,10 @@ Each test runs the shape once on a small input and asserts the count of client�
 
 Opt-in (`benches/speed`), run on a quiet machine. Each check prints its percentage of the measured floor to `results/speed.tsv`; the gate is ≥ 75%.
 
-`benches/speed/test_matrix.py` — **170 lines**: the harness (child process, peak RSS of its tree, floors, 150 ms proxy).
+`benches/speed/shapes.py` — **385 lines**: the shared harness (each shape's user functions, definition and plain script; the throughput, memory, copies and 150 ms checks); imports no test framework, as workers import it.
 
-`benches/speed/shapes.py` — **265 lines**: each shape's user functions, definition and plain script; imports no test framework, as workers import it.
+`benches/speed/test_matrix.py` — **310 lines**: one test per shape and check below, each one call into `shapes.py`.
+
 - `speed_row_throughput` — 1→1 op: rows/s at ≥ 75% of the floor (the slower of memcpy, Lance write and the plain-script baseline).
 - `speed_row_memory_bounded` — 1→1 op: peak RSS stays flat (≤ 1.2×) when the input grows 10×; nothing loads a whole table.
 - `speed_row_copies` — 1→1 op: bytes copied per input byte ≤ the core-model count (Arrow batches cross processes without copying).

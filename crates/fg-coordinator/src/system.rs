@@ -36,10 +36,18 @@ impl Shared {
         }
     }
 
+    /// The tables due a check since the last round (their leases ended).
+    pub(crate) fn due(&self) -> BTreeSet<TableId> {
+        std::mem::take(&mut self.due.lock().unwrap())
+    }
+
     async fn compact(self: &Arc<Self>, t: TableId) -> Result<()> {
         // Under t's lock: two checks never both lease, and no round commits between read and lease.
         let _t = self.locks.lock([t]).await;
-        let Some(held) = self.held(t) else { return Ok(()) };
+        let Some(held) = self.held(t) else {
+            eprintln!("PROBE4 t={} held=None", t.0);
+            return Ok(());
+        };
         let Some(head) = self.catalog.head(t).await? else { return Ok(()) };
         let files = self.catalog.files(t, head).await?;
         let free: Vec<File> = files.iter().filter(|f| !held.contains(&f.fragment)).cloned().collect();
@@ -68,6 +76,11 @@ impl Shared {
             .filter(|c| !files.iter().any(|f| f.column_name.as_ref() == Some(*c)))
             .cloned()
             .collect();
+        eprintln!(
+            "PROBE4 t={} head={head} free={:?} index={index:?} stored={stored:?} group={group:?}",
+            t.0,
+            free.iter().filter(|f| f.id == f.fragment).map(|f| f.id.0).collect::<Vec<_>>()
+        );
         let Some(fragments) = group.or_else(|| crate::indexes::unindexed(&free, &index, &stored)) else {
             return Ok(());
         };
@@ -210,9 +223,13 @@ impl Shared {
         };
         let mut read = vec![];
         for target in targets {
-            read.extend(std::iter::once(target).chain(&target.also).filter_map(|x| plan.heads.get(&x.table)));
+            read.extend(
+                std::iter::once(target).chain(&target.also).filter_map(|x| plan.heads.get(&x.table).copied()),
+            );
         }
-        for &(t, v) in read {
+        // Under their locks: a round that checked `yields` before the claim has committed by now.
+        let _held = self.locks.lock(read.iter().map(|(t, _)| *t)).await;
+        for (t, v) in read {
             let Some(v) = v else { continue };
             let head = self.catalog.head(t).await.ok().flatten().unwrap_or(v);
             let (then, now) =

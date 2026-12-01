@@ -161,9 +161,8 @@ pub(crate) async fn run(s: &Arc<Shared>) {
     let n = s.started.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let taken = take(s);
     if taken.is_empty() {
-        // A table whose lease ended may now be compacted.
-        let ended = s.end_drained().await;
-        s.maintain(ended).await;
+        s.end_drained().await;
+        s.maintain(s.due()).await; // a table whose lease ended may now be compacted
         return s.relet_ready(n).await;
     }
     let settle: Vec<StreamId> = taken.iter().map(|(id, _)| *id).collect();
@@ -230,8 +229,8 @@ pub(crate) async fn run(s: &Arc<Shared>) {
     match result {
         Ok(heads) => {
             let advanced: BTreeSet<TableId> = heads.keys().copied().collect();
-            let ended = committed(s, &kept, &jobs, heads).await;
-            s.maintain(advanced.into_iter().chain(ended).collect()).await;
+            committed(s, &kept, &jobs, heads).await;
+            s.maintain(advanced.into_iter().chain(s.due()).collect()).await;
             // Streams skipped while their tables were in flight, and deferred parts, get the next round.
             if s.intake.lock().unwrap().streams().next().is_some() {
                 s.kick(crate::round::Trigger::Now);
@@ -356,7 +355,7 @@ async fn committed(
     kept: &[(StreamId, Vec<Pending>)],
     jobs: &HashMap<StreamId, JobId>,
     heads: BTreeMap<TableId, u64>,
-) -> BTreeSet<TableId> {
+) {
     let mut acks = vec![];
     let mut streams = vec![];
     {
@@ -386,7 +385,7 @@ async fn committed(
         s.ack(g, t, ack.seq, ids).await;
     }
     s.notify_round(heads, streams.into_iter().flatten().collect()).await;
-    s.end_drained().await
+    s.end_drained().await;
 }
 
 #[cfg(test)]

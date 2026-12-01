@@ -127,10 +127,7 @@ pub(crate) fn timed_out(t: Duration) -> Fault {
 /// A value field's metadata: the codec tag of what a worker replied.
 pub(crate) type Meta = std::collections::HashMap<String, String>;
 
-pub(crate) fn values(
-    replies: Vec<Msg>,
-    rows: usize,
-) -> Result<((Meta, ArrayRef), Vec<(usize, Fault)>), Fault> {
+pub(crate) fn values(replies: Vec<Msg>, rows: usize) -> Answer<(Meta, ArrayRef)> {
     let (mut arrays, mut meta, mut bad) = (vec![], Meta::new(), vec![]);
     for m in replies {
         match m {
@@ -359,9 +356,11 @@ fn one<'a, T: Send + 'a>(
     })
 }
 
-/// A call over some rows: its value and the rows (by index in the call) whose code raised.
-pub(crate) type Attempt<'a, T> =
-    dyn Fn(Vec<usize>) -> BoxFuture<'a, Result<(T, Vec<(usize, Fault)>), Fault>> + Sync + 'a;
+/// What a call over some rows gave: its value and the rows (by index in the call) whose code raised.
+pub(crate) type Answer<T> = Result<(T, Vec<(usize, Fault)>), Fault>;
+
+/// A call over some rows.
+pub(crate) type Attempt<'a, T> = dyn Fn(Vec<usize>) -> BoxFuture<'a, Answer<T>> + Sync + 'a;
 
 /// After `row` failed with `fault`: called again alone while attempts remain. An OOM in a call of
 /// several rows (`shared`) may fit alone, so it costs no attempt; alone it is final.

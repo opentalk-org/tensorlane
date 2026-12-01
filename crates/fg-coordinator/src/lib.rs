@@ -93,6 +93,8 @@ pub(crate) struct Shared {
     flight: Mutex<Flight>,
     runs: Mutex<HashMap<JobId, Run>>,
     ended: Mutex<VecDeque<(JobId, RecordBatch)>>,
+    /// Tables whose leases ended since the last round: the next one checks them (`maintain`).
+    due: Mutex<std::collections::BTreeSet<TableId>>,
     /// The columns running jobs define: `(table, column) → (job, op key)`.
     claims: Mutex<HashMap<(TableId, String), (JobId, Key)>>,
     /// Client writer gens and their tags, while their publish streams are open.
@@ -145,6 +147,7 @@ impl Coordinator {
             flight: Mutex::default(),
             runs: Mutex::default(),
             ended: Mutex::default(),
+            due: Mutex::default(),
             claims: Mutex::default(),
             writers: Mutex::default(),
             locks: Locks::default(),
@@ -343,13 +346,14 @@ impl Shared {
         }
     }
 
-    /// Ends every job whose generations have all committed their last parts; returns the tables
-    /// whose leases it released.
-    pub(crate) async fn end_drained(&self) -> std::collections::BTreeSet<TableId> {
+    /// Ends every job whose generations have all committed their last parts; the tables whose
+    /// leases it released are `due` a check by the next round.
+    pub(crate) async fn end_drained(&self) {
         let drained = self.intake.lock().unwrap().drained();
         let mut tables = std::collections::BTreeSet::new();
         for (g, job, published) in drained {
             tables.extend(published);
+            tables.extend(self.fleet.lock().unwrap().leases.get(&g).map(|h| h.lease.table));
             self.release(g).await;
             let counts = {
                 let mut runs = self.runs.lock().unwrap();
@@ -361,7 +365,10 @@ impl Shared {
                 self.finish(job, Event::End(counts)).await;
             }
         }
-        tables
+        if !tables.is_empty() {
+            self.due.lock().unwrap().extend(tables);
+            self.kick(Trigger::Now);
+        }
     }
 
     /// Table `name` in the store at `location` (`store=`), created as editable when missing: a

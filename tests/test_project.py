@@ -14,7 +14,11 @@ def triple(x: int) -> int:
 
 
 def files_outside(root, *dirs) -> set:
-    return {f for f in root.rglob("*") if f.is_file() and not any(f.is_relative_to(d) for d in dirs)}
+    out = set()
+    for f in root.rglob("*"):
+        if f.is_file() and not any(f.is_relative_to(d) for d in dirs):
+            out.add(f)
+    return out
 
 
 @pytest.mark.embed_only

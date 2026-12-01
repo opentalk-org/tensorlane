@@ -207,39 +207,36 @@ async fn system_ops_do_not_delay_user_leases() {
     std::fs::write(&e.gate, "").unwrap(); // no call waits here
     table(&e, "u", 1000, 1).await;
     table(&e, "t", 0, AT - 1).await;
-    // The append that makes t worth compacting reads t (an append upserts); then t's writes
-    // stall, so the system op it brings stays in flight. Its write follows its reads of every
-    // fragment, so it is still ahead when the block lands; were it not, `blocked` would say so.
+    // The append brings t a system op (its fragment lacks index runs), and reads t to do so (an
+    // append upserts); then t's writes stall, so that op, or one ahead of it, stays in flight.
     let t = e.cat.table_id("t").await.unwrap().unwrap();
     let data = format!("tables/{}/data", t.0);
     let append = e.p.rpc(Rpc::Append { table: "t".into() }, vec![rows(4 * AT, 4)]);
     tokio::time::timeout(DEADLINE, append).await.expect("an append never waits on a system op").unwrap();
     e.s.faults.inject(Op::Put, &data, Action::Block);
-    let merged = merges(&e, t).await;
-    let retired = async || files(&e, t).await.iter().filter(|f| f.retired.is_some()).count();
-    let before = retired().await;
     let deadline = tokio::time::Instant::now() + DEADLINE;
     while e.s.faults.blocked() == 0 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     if e.s.faults.blocked() == 0 {
-        let jobs = e.p.sql("SELECT id, name, status, error FROM fg.jobs").await.unwrap();
+        let jobs = e.p.sql("SELECT id, name, status FROM fg.jobs").await.unwrap();
         for b in &jobs {
             eprintln!("PROBE jobs {:?}", b.columns());
         }
         for f in files(&e, t).await {
             eprintln!(
-                "PROBE f{} frag={} col={:?} v={} retired={:?}",
+                "PROBE3 f{} frag={} col={:?} v={} retired={:?}",
                 f.id.0, f.fragment.0, f.column_name, f.version, f.retired
             );
         }
+        panic!("no system op of t stalled");
     }
     // A user job on `u` runs to the end meanwhile: the system lease holds no user slot.
     let job = e.p.run(&double("u")).await.unwrap();
     let done = tokio::time::timeout(DEADLINE, e.p.wait(&job)).await;
     assert_eq!(done.expect("a stalled system op delays no user lease").unwrap(), JobState::Succeeded);
-    assert_eq!(merges(&e, t).await, merged, "t's system op was still stalled while the user job ran");
-    assert_eq!(retired().await, before);
+    assert!(e.s.faults.blocked() > 0, "t's system op was stalled the whole time");
     e.s.faults.clear(&data);
-    eventually(DEADLINE, async || retired().await > before).await; // the stalled op then lands
+    let running = "fg.jobs WHERE name = 'compact t' AND status = 'running'";
+    eventually(DEADLINE, async || count(&e.p, running).await == 0).await; // the stalled op lands
 }

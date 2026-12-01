@@ -9,7 +9,7 @@ use fg_model::{fleet::Token, record::Query, rpc::TokenKind};
 use fg_store::auth;
 use fg_store::catalog::{Advance, RoundRecord};
 
-/// Records that every fragment of `t` has `y` under the recipe `run` defines, as its first run would.
+/// Records that every fragment of `t` has `y` under the op key `run` uses, as a round would.
 async fn cover(s: &Shared) {
     let (t, ctx) = (s.table("t").await.unwrap(), sql::context(&s.store, &s.catalog).await.unwrap());
     let v = s.catalog.head(t).await.unwrap().unwrap();
@@ -41,20 +41,6 @@ async fn cover(s: &Shared) {
         coverage,
     };
     s.catalog.commit(&RoundRecord { round: 1, advances: vec![advance], ..Default::default() }).await.unwrap();
-    let (op_key, defined) = (fg_model::ids::Key([7; 16]), fg_model::record::Time(0));
-    let recipe = fg_logic::keys::recipe_key(&op_key, &[0; 16]);
-    let (args, column_name) = (fg_model::record::Args(vec!["x".into()]), "y".into());
-    let row = fg_model::record::Recipe {
-        table_id: t,
-        column_name,
-        op_key,
-        job: None,
-        defined,
-        args,
-        recipe,
-        removed: None,
-    };
-    s.catalog.put(&[row]).await.unwrap();
     let change = fg_store::tables::Change { table: t, files: vec![], deletes: vec![], job: None };
     s.facts.committed(&[change], &[(t, v + 1)].into());
 }

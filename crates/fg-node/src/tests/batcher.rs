@@ -31,7 +31,7 @@ async fn oom_halves_and_keeps_siblings() {
     // Calls of more than two rows run out of memory; row 3 fails alone.
     let calls = Mutex::new(vec![]);
     let limit = Limit::new(4);
-    let call = |rows: Vec<usize>| -> BoxFuture<'_, Result<(usize, Vec<(usize, Fault)>), Fault>> {
+    let call = |rows: Vec<usize>| -> BoxFuture<'_, Answer<usize>> {
         calls.lock().unwrap().push(rows.clone());
         Box::pin(async move {
             match rows.len() > 2 || rows.contains(&3) {
@@ -49,9 +49,8 @@ async fn oom_halves_and_keeps_siblings() {
         got.iter().filter_map(|g| g.1.as_ref().err().map(|e| (g.0.clone(), e.clone()))).collect();
     assert_eq!(failed, [(vec![3], Failure { fault: oom(), attempts: 1 })], "a row that cannot fit alone");
     // An all-failed batch splits too, down to single rows that use up their attempts.
-    let always = |_: Vec<usize>| -> BoxFuture<'_, Result<(usize, Vec<(usize, Fault)>), Fault>> {
-        Box::pin(async { Err(Fault::Lost("x".into())) })
-    };
+    let always =
+        |_: Vec<usize>| -> BoxFuture<'_, Answer<usize>> { Box::pin(async { Err(Fault::Lost("x".into())) }) };
     let got = attempt(vec![vec![0, 1]], &p, &limit, &always).await;
     let attempts: Vec<(Vec<usize>, u32)> =
         got.into_iter().map(|g| (g.0, g.1.unwrap_err().attempts)).collect();
@@ -62,7 +61,7 @@ async fn oom_halves_and_keeps_siblings() {
 async fn a_row_failing_inside_a_call_is_retried_alone() {
     // Row 1 raises in the 3-row call and on its own; its siblings keep the call's values.
     let user = || Fault::User { type_name: "E".into(), message: "m".into(), traceback: String::new() };
-    let call = |rows: Vec<usize>| -> BoxFuture<'_, Result<(Vec<usize>, Vec<(usize, Fault)>), Fault>> {
+    let call = |rows: Vec<usize>| -> BoxFuture<'_, Answer<Vec<usize>>> {
         let bad = rows.iter().position(|r| *r == 1).map(|i| (i, user()));
         Box::pin(async move { Ok((rows, bad.into_iter().collect())) })
     };
@@ -106,7 +105,7 @@ async fn a_timed_out_call_gives_up_its_worker() {
 async fn a_timeout_in_a_call_of_rows_calls_each_row_alone() {
     // A call of rows runs over its timeout: no halving (each level would wait out a timeout again).
     let calls = Mutex::new(vec![]);
-    let call = |rows: Vec<usize>| -> BoxFuture<'_, Result<((), Vec<(usize, Fault)>), Fault>> {
+    let call = |rows: Vec<usize>| -> BoxFuture<'_, Answer<()>> {
         calls.lock().unwrap().push(rows.clone());
         let slow = rows.len() > 1;
         Box::pin(async move {
@@ -117,6 +116,8 @@ async fn a_timeout_in_a_call_of_rows_calls_each_row_alone() {
         })
     };
     let limit = Limit::new(4);
+    limit.timed(1, Duration::ZERO);
+    (limit.timed(2, Duration::ZERO), assert_eq!(limit.rows(), 4, "quick full calls double"));
     let got = attempt(vec![vec![0, 1, 2, 3]], &policy(2), &limit, &call).await;
     assert!(got.iter().all(|g| g.0.len() == 1 && g.1.is_ok()), "{got:?}");
     assert_eq!(calls.into_inner().unwrap().len(), 5, "the call, then a call per row");

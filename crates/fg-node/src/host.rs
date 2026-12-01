@@ -68,7 +68,7 @@ pub(crate) struct Host {
     pub(crate) data: Mutex<String>,
     /// Running gens and the sender of their live edge events, each with its writer gen
     /// (`serve_data` routes `edge/`).
-    pub(crate) gens: Mutex<BTreeMap<GenId, Option<mpsc::Sender<(GenId, Msg)>>>>,
+    pub(crate) gens: Mutex<BTreeMap<GenId, Option<crate::serve::LiveTx>>>,
     pub(crate) envs: Arc<Envs>,
     /// Set by `Drain`: take no new lease, and end `serve` once the running ones ended.
     pub(crate) stop: watch::Sender<bool>,
@@ -318,7 +318,7 @@ async fn lease(
 /// run is behind: notices only ever prune work early.
 async fn listen(
     stream: &Stream,
-    (generation, live): (GenId, Option<mpsc::Sender<(GenId, Msg)>>),
+    (generation, live): (GenId, Option<crate::serve::LiveTx>),
     notices: broadcast::Receiver<Notice>,
     (control, mut answers): (mpsc::Sender<Msg>, mpsc::Receiver<Msg>),
 ) {

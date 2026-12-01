@@ -1,7 +1,8 @@
-"""Actor handles (`p.actor`, contract/actors.md): one handle drives an actor; its calls go straight
-to the actor's node in order, each answered by a `Future`.
+"""Client handles: a `Job` over a run's state, a `Result` over a query's batches, and an `Actor`
+(`p.actor`, contract/actors.md) whose calls go straight to the actor's node in order, each answered
+by a `Future`. Each method is one call into the native runtime.
 
-`stop()` waits for the replies of the calls sent. With `resume=`, calls answered after the last
+Actors: `stop()` waits for the replies of the calls sent. With `resume=`, calls answered after the last
 checkpoint reply would lose their effect, so `stop()` raises naming them and keeps the actor
 running: a `save`-like call and another `stop()` end it without losing anything. `idle=` is the
 same stop, made by the handle once no call came for that long, and skipped while calls would be
@@ -11,11 +12,69 @@ lost; the next call starts the actor again from its log.
 import contextlib
 import inspect
 import threading
-from collections.abc import Callable
-from typing import Any, Self
+from collections.abc import Callable, Iterable, Iterator
+from typing import TYPE_CHECKING, Any, Self
+
+import pyarrow as pa
 
 from fieldgraph import blob, codec, ir
 from fieldgraph.bind import Op
+
+if TYPE_CHECKING:
+    from fieldgraph.project import Project
+
+
+class Job:
+    def __init__(self, project: "Project", job_id: str):
+        self._project, self.id, self._final = project, job_id, None
+
+    @property
+    def status(self) -> str:
+        return self._final or self._ended(self._project._rt.job_status(self.id))
+
+    def _ended(self, state: str) -> str:
+        """`state`, cached on this handle once terminal: a terminal job's summary prints once."""
+        if state not in ("queued", "running"):
+            self._final = state
+        return state
+
+    def __repr__(self) -> str:
+        return f"Job({self.id})"
+
+    def wait(self, timeout: float | None = None) -> "Job":
+        if self._final is None:
+            self._ended(self._project._rt.wait(self.id, timeout))
+        return self
+
+    def cancel(self) -> None:
+        self._project._rt.cancel(self.id)
+
+    def progress(self) -> "Result":
+        batches = list(self._project._rt.progress(self.id))
+        return Result(lambda: iter(batches))
+
+    def logs(self, *, op: Op | str | None = None, follow: bool = False) -> Iterator[str]:
+        return self._project._rt.logs(self.id, op.name if isinstance(op, Op) else op, follow)
+
+    def pin(self) -> None:
+        self._project._rt.pin(self.id)
+
+
+class Result:
+    def __init__(self, open_reader: Callable[[], Iterable[pa.RecordBatch]]):
+        self._open = open_reader
+
+    def __iter__(self) -> Iterator[pa.RecordBatch]:
+        return iter(self._open())
+
+    def to_arrow(self) -> pa.Table:
+        return pa.Table.from_batches(list(self))
+
+    def to_pandas(self):
+        return self.to_arrow().to_pandas()
+
+    def to_pylist(self) -> list[dict]:
+        return self.to_arrow().to_pylist()
 
 
 class Actor:

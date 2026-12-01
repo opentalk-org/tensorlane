@@ -89,6 +89,122 @@ async fn holder(p: &Embed) -> usize {
     found[0].strip_prefix("embed-").unwrap().parse().unwrap()
 }
 
+/// `t.y = pid(x)`, and the view `u` reading `t.y`: a stage on a lease of its own that merges
+/// its input live in `_pos` order.
+fn copy_graph() -> GraphSpec {
+    let mut g = pid_graph();
+    g.view("u", "SELECT _id, y FROM t");
+    g
+}
+
+/// Each live lease as (node, generation, holds a fragment range: a producer), from `fg.nodes`.
+async fn leases(p: &Embed) -> Vec<(usize, String, bool)> {
+    let q = "SELECT id || ' ' || CAST(l['generation'] AS VARCHAR) || ' ' || \
+             CAST(array_length(l['sets']) > 0 AS VARCHAR) FROM (SELECT id, unnest(leases) AS l FROM fg.nodes)";
+    let row = |r: String| {
+        let [node, generation, fragments] = r.split(' ').collect::<Vec<_>>()[..] else { panic!("{r}") };
+        (node.strip_prefix("embed-").unwrap().parse().unwrap(), generation.into(), fragments == "true")
+    };
+    texts(p, q).await.into_iter().map(row).collect()
+}
+
+/// The node holding the first lease that `producer` says is the one wanted.
+async fn holder_of(p: &Embed, producer: bool) -> (usize, String) {
+    let mut found = None;
+    eventually(DEADLINE, async || {
+        found = leases(p).await.into_iter().find(|l| l.2 == producer).map(|l| (l.0, l.1));
+        found.is_some()
+    })
+    .await;
+    found.unwrap()
+}
+
+/// Cuts `node` off: no beats, no fence and no part reaches or leaves it until `heal`.
+fn partition(p: &Embed, node: usize) {
+    for stream in ["node", "lease/", "publish/"] {
+        p.faults(node).inject(stream, Fault::Hold);
+    }
+}
+
+/// `u`'s ids in `_pos` order are `r0..r{n}`, each once, and every `y` is filled.
+async fn copied_in_order(p: &Embed, n: i64) {
+    let ids = texts(p, "SELECT _id FROM u ORDER BY _pos").await;
+    assert_eq!(ids, (0..n).map(|i| format!("r{i}")).collect::<Vec<_>>(), "every row once, in order");
+    let ys = texts(p, "SELECT CAST(y AS VARCHAR) FROM u").await;
+    assert!(ys.iter().all(|y| y != "-"), "{ys:?}");
+}
+
+#[tokio::test]
+async fn readdressable_consumer_is_not_fenced_and_skips_read_positions() {
+    let (_s, p) = open("readdressable_consumer_is_not_fenced_and_skips_read_positions").await;
+    table(&p, 2, 20).await;
+    let mut g = copy_graph();
+    g.column("u", "z", &OpSpec::new("pid_of_y", Key([8; 16]), "rust-test", "pid"), &["y"]);
+    let job = p.run(&g).await.unwrap();
+    let (producer, _) = holder_of(&p, true).await;
+    let (consumer, generation) = holder_of(&p, false).await;
+    assert_ne!(producer, consumer, "the producer and its consumer run on different nodes");
+    partition(&p, producer); // a per-row producer is lost; its cell runs are re-addressable
+    assert_eq!(p.wait(&job).await.unwrap(), JobState::Succeeded);
+    let still = leases(&p).await.into_iter().all(|l| l.2 || l.1 == generation);
+    assert!(still, "the consumer kept its generation");
+    copied_in_order(&p, 40).await;
+    let zs = texts(&p, "SELECT CAST(z AS VARCHAR) FROM u").await;
+    assert!(zs.len() == 40 && zs.iter().all(|z| z != "-"), "the relet filled its address deps: {zs:?}");
+}
+
+#[tokio::test]
+async fn relet_feed_redelivers_uncommitted_rows() {
+    let (_s, p) = open("relet_feed_redelivers_uncommitted_rows").await;
+    table(&p, 2, 20).await;
+    for n in 0..2 {
+        p.faults(n).inject("publish/", Fault::Hold); // nothing commits: every row read is uncommitted
+    }
+    let job = p.run(&copy_graph()).await.unwrap();
+    let (consumer, _) = holder_of(&p, false).await;
+    eventually(DEADLINE, async || p.faults(consumer).held("publish/") > 0).await; // it has read rows
+    partition(&p, consumer);
+    p.faults(1 - consumer).clear("publish/");
+    // The new holder reads committed rows, follows notices past the old high-water, and gets the rest.
+    assert_eq!(p.wait(&job).await.unwrap(), JobState::Succeeded);
+    copied_in_order(&p, 40).await;
+}
+
+#[tokio::test]
+async fn relet_waits_until_the_fenced_gen_has_no_pending_parts() {
+    let (s, p) = open("relet_waits_until_the_fenced_gen_has_no_pending_parts").await;
+    table(&p, 1, 20).await;
+    s.faults.inject(fg_testkit::Op::Put, "tables/", fg_testkit::Action::Block); // a round stays in flight
+    let job = p.run(&pid_graph()).await.unwrap();
+    let (zombie, generation) = holder_of(&p, true).await;
+    eventually(DEADLINE, async || s.faults.blocked() > 0).await;
+    for stream in ["node", "lease/"] {
+        p.faults(zombie).inject(stream, Fault::Hold);
+    }
+    let alive = "SELECT CAST(count(*) AS VARCHAR) FROM fg.nodes WHERE alive";
+    eventually(DEADLINE, async || texts(&p, alive).await == ["1"]).await; // the gen is fenced
+    let relet = leases(&p).await.into_iter().any(|l| l.1 != generation);
+    assert!(!relet, "no relet while the fenced gen's round can still close");
+    s.faults.clear("tables/");
+    assert_eq!(p.wait(&job).await.unwrap(), JobState::Succeeded);
+    let ys = texts(&p, "SELECT CAST(y AS VARCHAR) FROM t ORDER BY _pos").await;
+    assert!(ys.len() == 20 && ys.iter().all(|y| y != "-"), "every row once: {ys:?}");
+}
+
+#[tokio::test]
+async fn cross_node_live_edge_merges_in_pos_order() {
+    let (_s, p) = open("cross_node_live_edge_merges_in_pos_order").await;
+    table(&p, 4, 25).await;
+    // The steal spreads t's fragments over both nodes; u's writer merges their rows by `_pos`, and
+    // a node with nothing left to send says only how far it got (`Advanced`).
+    let job = p.run(&copy_graph()).await.unwrap();
+    let state = p.wait(&job).await.unwrap();
+    assert_eq!(state, JobState::Succeeded, "{:?}", texts(&p, "SELECT message FROM fg.errors").await);
+    copied_in_order(&p, 100).await;
+    let pids = texts(&p, "SELECT DISTINCT CAST(y AS VARCHAR) FROM u").await;
+    assert!(pids.len() >= 2, "both nodes produced rows of u: {pids:?}");
+}
+
 #[tokio::test]
 async fn partitioned_zombie_cannot_feed_consumers() {
     let (_s, p) = open("partitioned_zombie_cannot_feed_consumers").await;
@@ -98,12 +214,9 @@ async fn partitioned_zombie_cannot_feed_consumers() {
     }
     let job = p.run(&pid_graph()).await.unwrap();
     let zombie = holder(&p).await;
-    let other = 1 - zombie;
     // The holder is partitioned: no beats, no fence reaches it, and its parts stay in its outbox.
-    for stream in ["node", "lease/"] {
-        p.faults(zombie).inject(stream, Fault::Hold);
-    }
-    p.faults(other).clear("publish/");
+    partition(&p, zombie);
+    p.faults(1 - zombie).clear("publish/");
     // The lease TTL passes; the gen is fenced lost and relet to the other node, which commits it all.
     assert_eq!(p.wait(&job).await.unwrap(), JobState::Succeeded);
     let q = "SELECT CAST(y AS VARCHAR) FROM t ORDER BY _pos";

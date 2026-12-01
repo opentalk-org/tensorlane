@@ -1,4 +1,4 @@
-"""Projects, jobs and results: entry-point validation (definitions.md, workers.md), then one call
+"""Projects: entry-point validation (definitions.md, workers.md), then one call
 into the native runtime (`fieldgraph._native`, loaded on first use) per operation."""
 
 import functools
@@ -8,14 +8,14 @@ import os
 import pathlib
 import re
 import socket
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 import pyarrow as pa
 
 from fieldgraph import blob, codec, ir, walker
-from fieldgraph.actor import Actor
 from fieldgraph.bind import Column, Op, Table, Value
+from fieldgraph.handles import Actor, Job, Result
 
 _DOCKER = re.compile(r"docker://[^@\s]+@sha256:[0-9a-f]{64}")
 _IDLE = re.compile(r"(\d+)([smh])")
@@ -197,16 +197,14 @@ class Project:
         directory (its `uv.lock`, as the node builds it); None: this environment. The narrowest
         listing wins (an op before an `fg.graph`), then the worker name."""
         groups = {g.name.rpartition("#")[0] for g in node.groups}
-        listed = sorted(
-            (getattr(e, "_fg_graph", False), name, w["env"])
-            for name, w in self._workers.items()
-            for e in w["ops"]
-            if (
-                e.__qualname__ in groups
-                if getattr(e, "_fg_graph", False)
-                else (e.name if isinstance(e, Op) else e) == node.op.name
-            )
-        )
+        listed = []
+        for name, w in self._workers.items():
+            for e in w["ops"]:
+                graph = getattr(e, "_fg_graph", False)
+                op = e.__qualname__ if graph else e.name if isinstance(e, Op) else e
+                if (op in groups) if graph else op == node.op.name:
+                    listed.append((graph, name, w["env"]))
+        listed.sort()
         env = listed[0][2] if listed else None
         if env is None or env.startswith("docker://"):
             return None
@@ -265,7 +263,11 @@ class Project:
     def _yields(self, targets) -> list[Table]:
         """Named tables writing the yields of a listed `.result`'s call: listing it fills them."""
         calls = [v._table for v in targets if isinstance(v, Value) and v._table is not None]
-        return [t for t in self._tables.values() if any(_source(w) in calls for w, _ in t._writers.values())]
+        yields = []
+        for t in self._tables.values():
+            if any(_source(w) in calls for w, _ in t._writers.values()):
+                yields.append(t)
+        return yields
 
     def diagram(self, *targets: Column | Table | Value) -> dict:
         if not targets:
@@ -297,12 +299,11 @@ class Project:
     def _pending(self) -> dict:
         """`pending=`: the IR (as `run` sends it) of the columns assigned on this handle that no run
         has submitted, which SQL and `get` read as recipes with no cells yet (definitions.md)."""
-        refs = [
-            c
-            for t in self._tables.values()
-            for name, c in t._columns.items()
-            if self._sent.get((t.name, name)) is not c._node
-        ]
+        refs = []
+        for t in self._tables.values():
+            for name, c in t._columns.items():
+                if self._sent.get((t.name, name)) is not c._node:
+                    refs.append(c)
         return {"pending": ir.graph_ir(refs, self._lock)} if refs else {}
 
     def get(self, ref: Value | Column | str) -> Any:
@@ -316,7 +317,10 @@ class Project:
         if ref._name is None or ref._table.name is None:
             raise ValueError("p.get reads a stored named column, not an unnamed expression")
         got = self._rt.get_column(ref._table.name, ref._name, **self._pending())
-        return [r["value"] for b in got.to_batches() for r in self._decode(_column_batch(b))]
+        values = []
+        for b in got.to_batches():
+            values.extend(r["value"] for r in self._decode(_column_batch(b)))
+        return values
 
     def actor(self, name: str, op: Op, *, idle: str | None = "10m") -> "Actor":
         _name(name, "actor name")
@@ -357,59 +361,6 @@ def _op_row(o: Op, key: bytes) -> dict:
     }
 
 
-class Job:
-    def __init__(self, project: Project, job_id: str):
-        self._project, self.id, self._final = project, job_id, None
-
-    @property
-    def status(self) -> str:
-        return self._final or self._ended(self._project._rt.job_status(self.id))
-
-    def _ended(self, state: str) -> str:
-        """`state`, cached on this handle once terminal: a terminal job's summary prints once."""
-        if state not in ("queued", "running"):
-            self._final = state
-        return state
-
-    def __repr__(self) -> str:
-        return f"Job({self.id})"
-
-    def wait(self, timeout: float | None = None) -> "Job":
-        if self._final is None:
-            self._ended(self._project._rt.wait(self.id, timeout))
-        return self
-
-    def cancel(self) -> None:
-        self._project._rt.cancel(self.id)
-
-    def progress(self) -> "Result":
-        batches = list(self._project._rt.progress(self.id))
-        return Result(lambda: iter(batches))
-
-    def logs(self, *, op: Op | str | None = None, follow: bool = False) -> Iterator[str]:
-        return self._project._rt.logs(self.id, op.name if isinstance(op, Op) else op, follow)
-
-    def pin(self) -> None:
-        self._project._rt.pin(self.id)
-
-
-class Result:
-    def __init__(self, open_reader: Callable[[], Iterable[pa.RecordBatch]]):
-        self._open = open_reader
-
-    def __iter__(self) -> Iterator[pa.RecordBatch]:
-        return iter(self._open())
-
-    def to_arrow(self) -> pa.Table:
-        return pa.Table.from_batches(list(self))
-
-    def to_pandas(self):
-        return self.to_arrow().to_pandas()
-
-    def to_pylist(self) -> list[dict]:
-        return self.to_arrow().to_pylist()
-
-
 def _source(ref: Table | Column) -> Table:
     """The table a writer copies, through column writers and `Table.of`."""
     t = ref if isinstance(ref, Table) else ref._table
@@ -428,7 +379,10 @@ def _workers(workers: dict) -> list[dict]:
             return {"op": o.__qualname__, "graph": o.__qualname__}
         return {"op": o.name if isinstance(o, Op) else o, "graph": None}
 
-    return [{"name": n, **w, "ops": [entry(o) for o in w["ops"]]} for n, w in workers.items()]
+    defs = []
+    for n, w in workers.items():
+        defs.append({"name": n, **w, "ops": [entry(o) for o in w["ops"]]})
+    return defs
 
 
 def _column_batch(batch: pa.RecordBatch) -> pa.RecordBatch:

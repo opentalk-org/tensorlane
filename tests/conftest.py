@@ -330,13 +330,24 @@ def wait_until(cond, deadline: float = 10.0, interval: float = 0.02):
 
 
 def within(fn, *args, deadline: float = 10.0):
-    """Return `fn(*args)`, run on a daemon thread; fail when it takes longer than `deadline` seconds."""
+    """Return `fn(*args)` or raise what it raised, run on a daemon thread; fail when it takes
+    longer than `deadline` seconds."""
     out: queue.Queue = queue.Queue()
-    threading.Thread(target=lambda: out.put(fn(*args)), daemon=True).start()
+
+    def run():
+        try:
+            out.put((fn(*args), None))
+        except BaseException as e:  # noqa: BLE001 (raised again on the caller's thread)
+            out.put((None, e))
+
+    threading.Thread(target=run, daemon=True).start()
     try:
-        return out.get(timeout=deadline)
+        value, raised = out.get(timeout=deadline)
     except queue.Empty:
         raise AssertionError(f"{fn.__qualname__} did not return within {deadline} s") from None
+    if raised is not None:
+        raise raised
+    return value
 
 
 def start_script(code: str, cwd: Path, env: dict[str, str] | None = None) -> subprocess.Popen:

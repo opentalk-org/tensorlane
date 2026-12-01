@@ -146,10 +146,7 @@ impl Cell {
             }
             (std::mem::take(flushed), std::mem::take(errors), std::mem::take(calls))
         };
-        let write = !flushed.is_empty(); // with cell runs to PUT, the calls' PUT runs beside them
-        for c in calls {
-            sink.call(c, write).await?;
-        }
+        calls.into_iter().for_each(|c| sink.call(c));
         for ((run, refs), recipe) in flushed {
             sink.cells(run, &refs, recipe).await?;
         }
@@ -179,8 +176,9 @@ impl Driver for Cell {
                 Msg::Rows { batch, file } => {
                     sink.read(&[file]);
                     let mut start = sink.starting.take();
-                    let first = &shared.columns[0];
-                    for (cut, probed) in first.cuts(&batch).await? {
+                    let (first, per) =
+                        (&shared.columns[0], shared.columns.iter().map(|c| c.per_call()).max());
+                    for (cut, probed) in first.cuts(&batch, per.unwrap_or(1)).await? {
                         let rows = batch.slice(cut.start, cut.len());
                         let (shared, edge, start) = (shared.clone(), edge.clone(), start.take());
                         let work = (shared.clone(), rows, probed);

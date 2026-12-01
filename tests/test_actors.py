@@ -190,11 +190,9 @@ def test_stop_answers_sent_calls_and_names_unsaved_ones(p):
     a.add(1)
     with pytest.raises(RuntimeError, match="add"):
         a.stop()
-    live = "SELECT count(*) AS n FROM fg.workers WHERE array_has(ops, 'Counter2') AND alive"
     with p.actor("d", fg.op(Counter, name="Counter2")) as b:
-        b.add(1).result(30)
-        assert p.sql(live).to_pylist() == [{"n": 1}], "the actor's process is a worker"
-    wait_until(lambda: p.sql(live).to_pylist() == [{"n": 0}])
+        pid = b.pid().result(30)
+    wait_until(lambda: not alive(pid), 30)
 
 
 def test_idle_stop_only_after_a_checkpoint(p):

@@ -46,7 +46,8 @@ def test_batch_receives_lists_and_never_runs_one_by_one(p, tmp_path):
     assert sorted(x for c in got for x in c) == list(range(50)), "each row is called once"
     assert all(1 <= len(c) <= 8 for c in got) and max(map(len, got)) > 1
     assert len(got) < 50, "rows are packed, not called one by one"
-    assert p.get(t.n) == [n for c in got for n in [len(c)] * len(c)], "each row gets its own result"
+    size = {x: len(c) for c in got for x in c}
+    assert p.get(t.n) == [size[x] for x in range(50)], "each row gets its own result"
 
 
 @pytest.mark.parametrize("cost", ["w", weight], ids=["column", "callable"])

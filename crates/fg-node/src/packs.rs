@@ -87,10 +87,10 @@ impl Publisher {
         values: ArrayRef,
         puts: &Puts,
     ) -> Result<ArrayRef> {
-        let Some(s) = values.as_struct_opt().filter(|s| s.column_names() == ["hash", "at"]) else {
+        let Some(s) = values.as_struct_opt().filter(|s| formats::is_blob(s.fields())) else {
             return Ok(values);
         };
-        let (hashes, ats) = (s.column(0).as_string::<i32>(), s.column(1).as_fixed_size_binary());
+        let (hashes, ats) = (s.column(0).as_string::<i32>(), s.column(2).as_fixed_size_binary());
         if ats.null_count() == s.null_count() {
             return Ok(values);
         }
@@ -110,7 +110,7 @@ impl Publisher {
                 (false, None) => at.append_null(),
             }
         }
-        let columns = vec![s.column(0).clone(), Arc::new(at.finish()) as ArrayRef];
+        let columns = vec![s.column(0).clone(), s.column(1).clone(), Arc::new(at.finish()) as ArrayRef];
         Ok(Arc::new(StructArray::try_new(s.fields().clone(), columns, s.nulls().cloned())?))
     }
 

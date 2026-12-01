@@ -12,8 +12,9 @@ import itertools
 import json
 from collections.abc import Callable
 
-from fieldgraph import bind, walker
-from fieldgraph.bind import Column, Const, Op, Table, Value, _Node, _param, _Secret
+from fieldgraph import refs, walker
+from fieldgraph.bind import Const, Op, _param, _Secret
+from fieldgraph.refs import Column, Table, Value, _Node
 
 _NAMES = {"Column": 0, "Writer": 1, "View": 2, "Value": 3, "Rows": 4, "Actor": 5}
 _TARGETS = {"Column": 0, "Table": 1, "Value": 2}
@@ -35,11 +36,11 @@ def graph(fn: Callable) -> Callable:
         passed = [a for a in [*args, *kwargs.values()] if isinstance(a, Table) and not a._frozen]
         for t in passed:
             t._set(_frozen=fn.__qualname__)
-        bind.WIRING.append(bind.Group(f"{fn.__qualname__}#{next(calls)}"))
+        refs.WIRING.append(refs.Group(f"{fn.__qualname__}#{next(calls)}"))
         try:
             return fn(*args, **kwargs)
         finally:
-            bind.WIRING.pop()
+            refs.WIRING.pop()
             for t in passed:
                 t._set(_frozen=None)
 
@@ -90,7 +91,7 @@ class _Graph:
             {},
         )
 
-    def add(self, name: tuple, body: dict, groups: tuple[bind.Group, ...]) -> None:
+    def add(self, name: tuple, body: dict, groups: tuple[refs.Group, ...]) -> None:
         """A node; one an `fg.graph` defined brings its group's other members along (not run)."""
         self.nodes[name] = body
         for g in groups:
@@ -239,9 +240,9 @@ class _Graph:
         order = sorted(self.targets, key=lambda n: (_TARGETS[n[0]], *n[1:]))
         out = {"nodes": pairs, "targets": [_tagged(*n) for n in order]}
         if self.groups:  # `fg.graph` groups, by name; members in Name order
-            out["groups"] = [
-                [k, [_tagged(*n) for n in sorted(v, key=_order)]] for k, v in sorted(self.groups.items())
-            ]
+            out["groups"] = []
+            for k, v in sorted(self.groups.items()):
+                out["groups"].append([k, [_tagged(*n) for n in sorted(v, key=_order)]])
         return _json(out)
 
 

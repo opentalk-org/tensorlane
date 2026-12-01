@@ -217,6 +217,24 @@ impl Sink for engine::Sink {
             self.settled().await
         })
     }
+    fn due(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(engine::Sink::due(self))
+    }
+    fn flush(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.publish(fg_model::part::Round::Interval))
+    }
+    fn landed(&mut self, reply: RecordBatch) -> BoxFuture<'_, Result<RecordBatch>> {
+        Box::pin(async move {
+            let Ok(i) = reply.schema().index_of("value") else { return Ok(reply) };
+            let mut columns = reply.columns().to_vec();
+            columns[i] = self.publisher.put_blobs(&self.store, columns[i].clone(), &self.puts).await?;
+            if columns[i].to_data() == reply.column(i).to_data() {
+                return Ok(reply);
+            }
+            self.settled().await?;
+            Ok(RecordBatch::try_new(reply.schema(), columns)?)
+        })
+    }
 }
 
 /// The engine inputs of a call: its stream tables, in `_pos` order.
@@ -290,6 +308,18 @@ pub(crate) trait Sink: Send {
     fn commit(&mut self) -> BoxFuture<'_, Result<()>> {
         Box::pin(std::future::ready(Ok(())))
     }
+    /// The next commit interval (cancel safe), for a driver that runs outside the engine's
+    /// stages (an actor): it then `flush`es what the sink holds.
+    fn due(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::pending())
+    }
+    fn flush(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+    /// `reply` with the blobs its worker put packed and landed, so its reader finds them.
+    fn landed(&mut self, reply: RecordBatch) -> BoxFuture<'_, Result<RecordBatch>> {
+        Box::pin(std::future::ready(Ok(reply)))
+    }
 }
 
 /// What a driver sinks besides rows and blobs.
@@ -325,24 +355,6 @@ pub(crate) struct Stream {
     pub table: String,
     pub id: TableId,
     pub columns: Vec<String>,
-}
-
-impl Stream {
-    /// What the worker reads of input rows (contract/streaming.md): a column stream's values as
-    /// `value`, a table stream's records without the internal `_pos`, `__fg_*` and `_rowaddr`.
-    pub(crate) fn worker_rows(&self, body: RecordBatch) -> Result<RecordBatch> {
-        let schema = body.schema();
-        let keep =
-            |f: &&Arc<Field>| !(f.name() == "_pos" || f.name() == "_rowaddr" || f.name().starts_with("__fg"));
-        Ok(match &self.columns[..] {
-            _ if body.num_columns() == 0 => body,
-            [c] => RecordBatch::try_from_iter([("value", body.column(schema.index_of(c)?).clone())])?,
-            _ => {
-                let at = schema.fields().iter().filter(keep).map(|f| schema.index_of(f.name()));
-                body.project(&at.collect::<std::result::Result<Vec<_>, _>>()?)?
-            }
-        })
-    }
 }
 
 /// What one Range call runs.

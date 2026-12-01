@@ -108,8 +108,7 @@ impl<'a> Column<'a> {
         let groups =
             batcher::pack(misses.len(), self.limit.rows(), costs.as_deref(), st.op.exec.batch.as_ref());
         let log = std::sync::Mutex::new(vec![]);
-        type Got = ((Meta, ArrayRef), Vec<(usize, batcher::Fault)>);
-        let call = |group: Vec<usize>| -> BoxFuture<'_, Result<Got, batcher::Fault>> {
+        let call = |group: Vec<usize>| -> BoxFuture<'_, batcher::Answer<(Meta, ArrayRef)>> {
             let picked: Vec<usize> = group.iter().map(|i| misses[*i]).collect();
             let (batch, key, log, keys) = (&batch, keys[picked[0]], &log, &keys);
             Box::pin(async move {
@@ -170,17 +169,21 @@ impl<'a> Column<'a> {
         Ok(Probed { open, keys, hits })
     }
 
-    /// `batch` cut into slices of at most one call's rows that miss (`Limit::rows` for a row op,
-    /// `max_items` for a `Batch` op): hits and covered rows cost no call, so they never cut, and a
-    /// batch of hits is one slice.
+    /// The rows of one call: `Limit::rows` for a row op, `max_items` for a `Batch` op.
+    pub(crate) fn per_call(&self) -> usize {
+        self.stage.op.exec.batch.as_ref().map_or(self.limit.rows(), |b| b.max_items.max(1) as usize)
+    }
+
+    /// `batch` cut into slices of at most `per` rows that miss (the widest call of the lease's
+    /// stages, so a later `Batch` stage packs whole calls): hits and covered rows cost no call, so
+    /// they never cut, and a batch of hits is one slice.
     /// The batch is probed once: each slice carries its part of the probe.
-    pub(crate) async fn cuts(&self, batch: &RecordBatch) -> Result<Vec<(Range<usize>, Probed)>> {
-        let per =
-            self.stage.op.exec.batch.as_ref().map_or(self.limit.rows(), |b| b.max_items.max(1) as usize);
+    pub(crate) async fn cuts(&self, batch: &RecordBatch, per: usize) -> Result<Vec<(Range<usize>, Probed)>> {
         let p = self.probe(batch).await?;
         let misses = p.open.iter().zip(&p.hits).filter(|(_, h)| h.is_none()).map(|(r, _)| *r);
         let mut starts: Vec<usize> = misses.step_by(per).skip(1).collect();
-        (starts.insert(0, 0), starts.push(batch.num_rows()));
+        starts.insert(0, 0);
+        starts.push(batch.num_rows());
         let cuts = starts.windows(2).map(|w| w[0]..w[1]).filter(|r| !r.is_empty());
         Ok(cuts.map(|r| (r.clone(), p.slice(r))).collect())
     }

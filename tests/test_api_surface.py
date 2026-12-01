@@ -15,7 +15,11 @@ TREE = ast.parse(STUB)
 ML = re.MULTILINE
 DEFINED = [n for n in TREE.body if isinstance(n, ast.FunctionDef | ast.ClassDef)]
 CLASSES = [n for n in DEFINED if isinstance(n, ast.ClassDef)]
-MEMBERS = {f"{c.name}.{m.name}": m for c in CLASSES for m in c.body if isinstance(m, ast.FunctionDef)}
+MEMBERS = {}
+for c in CLASSES:
+    for m in c.body:
+        if isinstance(m, ast.FunctionDef):
+            MEMBERS[f"{c.name}.{m.name}"] = m
 CALLABLES = {n.name: n for n in DEFINED if isinstance(n, ast.FunctionDef)} | MEMBERS
 
 
@@ -58,7 +62,11 @@ def slug(heading: str) -> str:
 
 def test_contract_inventory_matches_stub():
     stub = {n.name for n in DEFINED} | CALLABLES.keys()
-    attrs = {f"{c.name}.{a.target.id}" for c in CLASSES for a in c.body if isinstance(a, ast.AnnAssign)}
+    attrs = set()
+    for c in CLASSES:
+        for a in c.body:
+            if isinstance(a, ast.AnnAssign):
+                attrs.add(f"{c.name}.{a.target.id}")
     index = set(re.findall(r"<!-- api: (\S+) -->", (DOCS / "contract/python-api.md").read_text()))
     assert stub <= index
     assert all(e in stub or e in attrs or e.split(".")[-1].startswith("__") for e in index)

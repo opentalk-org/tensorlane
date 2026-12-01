@@ -19,11 +19,14 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, RwLock};
 
+/// Each placed table's location and store, by table id.
+type Routes = BTreeMap<u64, (String, Arc<dyn ObjectStore>)>;
+
 /// The project store with each placed table's store over its `tables/<t>/` prefix.
 #[derive(Clone, Debug)]
 pub(crate) struct Router {
     pub(crate) home: Arc<dyn ObjectStore>,
-    routes: Arc<RwLock<BTreeMap<u64, (String, Arc<dyn ObjectStore>)>>>,
+    routes: Arc<RwLock<Routes>>,
 }
 
 impl Router {

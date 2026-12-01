@@ -193,7 +193,7 @@ fn types(parts: &[(JobId, &Part)], stored: &Stored) -> Vec<(JobId, String)> {
 
 /// `rows` with each column the table stores cast to its stored type (none before its first rows). A column whose type does
 /// not widen to it (the rule job outputs follow), or widens past it (a fragment column keeps its
-/// type), fails naming the column.
+/// type), fails naming the column. An all-null stored column takes the rows' type first (`retype_nulls`).
 pub(crate) async fn typed(
     store: &Store,
     catalog: &Catalog,
@@ -203,9 +203,16 @@ pub(crate) async fn typed(
     if catalog.head(t).await?.is_none() {
         return Ok(rows.clone());
     }
-    let ctx = fg_store::sql::context(store, catalog).await?;
-    let provider = ctx.table_provider(table).await.map_err(|e| Error::Failed(format!("table {table}: {e}")));
-    let stored = provider?.schema();
+    let schema = async || {
+        let ctx = fg_store::sql::context(store, catalog).await?;
+        let provider =
+            ctx.table_provider(table).await.map_err(|e| Error::Failed(format!("table {table}: {e}")));
+        Ok::<_, Error>(provider?.schema())
+    };
+    let mut stored = schema().await?;
+    if retype_nulls(store, catalog, t, &stored, &rows.schema()).await? {
+        stored = schema().await?;
+    }
     let (mut fields, mut columns) = (vec![], vec![]);
     for (f, c) in rows.schema().fields().iter().zip(rows.columns()) {
         let (n, t, name) = (f.name(), f.data_type(), fg_store::schema::type_name);
@@ -228,6 +235,31 @@ pub(crate) async fn typed(
     }
     let schema = Schema::new_with_metadata(fields, rows.schema().metadata().clone());
     Ok(arrow_array::RecordBatch::try_new(std::sync::Arc::new(schema), columns)?)
+}
+
+/// Gives each all-null stored column that `rows` bring values for their type (with its metadata, such
+/// as a codec tag), as one Edit version; whether it did.
+async fn retype_nulls(
+    store: &Store,
+    catalog: &Catalog,
+    t: TableId,
+    stored: &Schema,
+    rows: &Schema,
+) -> Result<bool> {
+    use arrow_schema::DataType::Null;
+    let null = |n: &str| stored.field_with_name(n).is_ok_and(|h| h.data_type() == &Null);
+    let new: Vec<_> = rows.fields().iter().filter(|f| f.data_type() != &Null && null(f.name())).collect();
+    let Some(head) = catalog.head_row(t).await?.filter(|_| !new.is_empty()) else { return Ok(false) };
+    let mut lance = if head.lance == 0 { head.version } else { head.lance };
+    for f in new {
+        lance = tables::retype(store, t, lance, f.name(), f).await?;
+    }
+    let (from, to, kind) = (Some(head.version), head.version + 1, fg_model::record::VersionKind::Edit);
+    let (lance, files, coverage) = (Some(lance), vec![], vec![]);
+    let advance =
+        fg_store::catalog::Advance { table: t, from, to, lance, kind, rows: 0, job: None, files, coverage };
+    catalog.commit(&fg_store::catalog::RoundRecord { advances: vec![advance], ..Default::default() }).await?;
+    Ok(true)
 }
 
 /// Column `name`'s type as `DataFile.columns`, `CellFile.value_type` and `files.value_type` hold it: its

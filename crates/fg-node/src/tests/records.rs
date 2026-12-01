@@ -60,7 +60,7 @@ fn an_opened_secret_is_a_constant_its_call_records_name_but_never_show() -> Resu
     }
     let args = CallArgs::of(&[("k".to_owned(), op.init["token"].clone())]);
     let call = CallRecord { key: Key([9; 16]), attempt: 1, rows: (1, 1), at: (10, 20), ok: true };
-    let got = calls(&op, &args, &[call])?.expect("one record");
+    let got = calls(op, &args, &[call])?.expect("one record");
     let text = array_value_to_string(got.column_by_name("args").unwrap(), 0).unwrap();
     assert_eq!(text, "{k: secret:api}", "the record names the secret, not its value");
     Ok(())
