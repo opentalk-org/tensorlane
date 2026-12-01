@@ -160,13 +160,15 @@ async fn changes(s: &Shared, lease: &Lease, tables: &[String], read: u64) -> Res
             |v| versions.iter().find(|x| x.version == v).map(|x| if x.lance == 0 { v } else { x.lance });
         let (Some(from), Some(to)) = (lance(read), lance(now)) else { return Ok(None) };
         let diff = fg_store::tables::version_diff(&s.store, t, from, to).await?;
-        let mut at: Vec<Pos> = diff.deleted.into_iter().map(|d| d.1).collect();
+        let producer = i as u32;
+        out.extend(diff.deleted.into_iter().map(|d| Change { producer, at: d.1, deleted: true }));
+        let mut at: Vec<Pos> = vec![];
         for f in diff.added {
             let first = fg_store::tables::take(&s.store, t, to, &[RowAddr::new(f, 0)], &["_pos"]).await?;
             let list = first.column(0).as_list_opt::<i32>().ok_or_else(|| Error::Corrupt("_pos".into()))?;
             at.extend(Pos::from_arrow(list)?);
         }
-        out.extend(at.into_iter().min().map(|at| Change { producer: i as u32, at }));
+        out.extend(at.into_iter().min().map(|at| Change { producer, at, deleted: false }));
     }
     Ok(Some(out))
 }

@@ -271,6 +271,7 @@ def test_count_k_actor_runs_every_call_on_every_rank(p, tmp_path):
     p.worker("ranks", ops=[op], count=2)
     a = p.actor("c", op)
     assert a.add(3).result(30) == 3, "rank 0 replies"
+    wait_until(lambda: lines(log).count("init:0") == 2, 30)  # rank 1 runs it too, maybe after
     os.kill(a.pid().result(30), signal.SIGKILL)
     wait_until(lambda: lines(log).count("init:0") == 4, 30)
 

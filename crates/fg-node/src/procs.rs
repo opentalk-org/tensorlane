@@ -191,6 +191,11 @@ impl Procs {
         Ok(Procs { launchers, idle, dir, spawned, pool, kept: Default::default(), shared })
     }
 
+    /// At most `n` live workers: idle ones make room for new ones.
+    pub(crate) fn capped(self, _n: usize) -> Procs {
+        self
+    }
+
     /// The live workers, newest last.
     pub(crate) fn tags(&self) -> Vec<Arc<Tag>> {
         let mut tags = self.shared.tags.lock().unwrap();

@@ -30,6 +30,7 @@ from fieldgraph.blob import Blob
 PUT = 8 << 20
 CHUNK = 1024  # values per reply batch
 QUICK = 0.025  # a call of several rows running this long sends the rows it finished so far
+SLOW = 0.2  # a row of a call running this long gives up the rows after it (`Gives`)
 END = {"Mark": "End"}
 _current = [0]
 
@@ -273,6 +274,30 @@ class Finished:
                 out |= {"__fg_error": failed} if any(failed) else {}
                 self.inbox.reply("Batch", out, declared={"value": self.returns})
             self.sent = max(end, 1)
+
+
+class Gives:
+    """A call's rows (parents) still its own: the loop `take`s each before running it; while
+    `watch`ed, a row running past `SLOW` gives up the unstarted rows after it (`Gave`)."""
+
+    def __init__(self, inbox: Inbox, n: int):
+        self.inbox, self.n, self.at, self.since = inbox, n, -1, 0.0
+        self.lock, self.stop = threading.Lock(), threading.Event()
+
+    def take(self, i: int) -> bool:
+        with self.lock:
+            self.at, self.since = i, time.monotonic()
+            return i < self.n
+
+    def watch(self) -> None:
+        def run() -> None:
+            while not self.stop.wait(QUICK):
+                with self.lock:
+                    if 0 <= self.at < self.n - 1 and time.monotonic() - self.since > SLOW:
+                        self.n = self.at + 1
+                        return self.inbox.send({"Gave": self.n})
+
+        threading.Thread(target=run, daemon=True).start()
 
 
 HELD_S, YIELD_BYTES = 0.05, 4 << 20  # a batch of yields: held at most HELD_S; a yield counts >= 64 B

@@ -71,12 +71,14 @@ impl InputDigest {
     }
 }
 
-/// The earliest position of `producer` that changed, was inserted or was deleted since a link's
-/// read version (F4).
+/// The earliest position of `producer` that changed or was inserted since a link's read version
+/// (F4), or a deleted one: a deleted row misses only the link that read it (a `by=` bucket skips
+/// the rows of other buckets), an inserted one the link that reads past it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Change {
     pub producer: u32,
     pub at: Pos,
+    pub deleted: bool,
 }
 
 /// The links whose input `changes` miss, in order. With `limit_changed` every link that read an
@@ -94,9 +96,15 @@ pub fn missed(links: &[LinkRecord], changes: &[Change], limit_changed: bool) -> 
                 (Some(h), None) => Some(h),
                 _ => None,
             };
-            let read =
-                |x: &Pos| after.is_none_or(|h| x > h) && (r.end || r.hi.as_ref().is_some_and(|hi| x <= hi));
-            miss |= changes.iter().any(|c| c.producer == r.producer && read(&c.at));
+            let read = |c: &Change| {
+                let from = if c.deleted {
+                    r.lo.as_ref().is_some_and(|lo| c.at >= *lo)
+                } else {
+                    after.is_none_or(|h| c.at > *h)
+                };
+                from && (r.end || r.hi.as_ref().is_some_and(|hi| c.at <= *hi))
+            };
+            miss |= changes.iter().any(|c| c.producer == r.producer && read(c));
             last[p] = r.hi.as_ref().or(last[p]);
         }
         out.push(miss);

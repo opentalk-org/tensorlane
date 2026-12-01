@@ -77,7 +77,7 @@ fn loop_internal_reads_never_invalidate() {
     let inputs = inputs(&g, &components(&g, &reads)[0], &reads);
     assert_eq!(inputs, ["x", "z"].map(String::from), "member tables a, b and w are not inputs");
     let changed = [("b".to_string(), Pos(vec![3])), ("w".into(), Pos(vec![1])), ("z".into(), Pos(vec![2]))];
-    assert_eq!(changes(&inputs, &changed), [Change { producer: 1, at: Pos(vec![2]) }]);
+    assert_eq!(changes(&inputs, &changed), [Change { producer: 1, at: Pos(vec![2]), deleted: false }]);
 }
 
 #[test]

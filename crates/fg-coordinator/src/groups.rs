@@ -306,14 +306,10 @@ impl Shared {
         let read: BTreeSet<TableId> = leases.iter().flat_map(|l| &l.inputs).map(|i| i.table).collect();
         let granted: Vec<_> = leases.iter().map(|l| (l.generation, crate::facts::writes(l))).collect();
         for (link, lease) in links.into_iter().zip(leases) {
-            eprintln!("PROBE send lease {:?}", lease.generation);
             self.send_lease(link, lease).await;
         }
-        eprintln!("PROBE leases sent");
         self.send_followers(&read).await;
-        eprintln!("PROBE grant followers sent");
         self.announce(&granted).await;
-        eprintln!("PROBE announced");
         for part in parts {
             self.grant_part(part).await;
         }

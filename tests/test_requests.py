@@ -44,6 +44,10 @@ def slow(x: int, at: str) -> int:
     return x
 
 
+def kids(x: int):
+    yield {"v": x}
+
+
 def head(path: Path) -> int:
     with open(path, "rb") as h:
         return len(h.read(1024))
@@ -86,6 +90,7 @@ def test_cluster_requests_match_requests_md(s3, tmp_path, monkeypatch):
         count("table.same", lambda: p.table("c", rows(100)))
         count("table.sync", lambda: p.table("c", rows(99) + [{"id": "k99", "x": -1}]))
         e = p.table("e", rows(100))
+        count("table.op", lambda: p.table("o", fg.op(kids)(e.x)))  # its code bundle, stored once here
         count("edit.append", lambda: e.append([{"id": "new", "x": 1}]))
         count("edit.update", lambda: e.update("k1", x=-1))
         count("edit.delete", lambda: e.delete("k2"))

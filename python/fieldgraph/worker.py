@@ -29,6 +29,7 @@ from fieldgraph.bind import Op
 from fieldgraph.link import (
     END,
     Finished,
+    Gives,
     Inbox,
     Stream,
     Yields,
@@ -151,28 +152,36 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
         inbox.waiting = yields.flush  # a live input may not come for long: never hold yields
         if o.yields and not streams and len(rows) > 1:
             yields.watch()
-        for i, r in enumerate(rows):
-            if seeds:  # a call of several rows seeds each as a call of its own
-                seed_all(seeds[i])
-            yields.row = i
-            if o.yields or set(columns) <= once:  # constants only: a value's or a stream's call (N→1)
-                try:
-                    value = await _invoke(fn, {**r, **streams}, yields)
-                except BaseException:  # the parents before a failing one keep what they yielded
-                    yields.stop.set(), yields.flush()
-                    raise
-                if streams or value is not None or not o.yields:  # a stream call says what it read
-                    yields.flush()
-                    inbox.reply({"Return": {"row": i, "read": inbox.read()}}, {"value": [value]})
-                continue
-            try:  # a row that raises fails alone; an out-of-memory fails the call, which halves
-                value, error = await _invoke(fn, {**r, **streams}, yields), None  # a row reads each stream
-            except Exception as e:  # the node retries the row alone
-                if len(rows) == 1 or isinstance(e, MemoryError):
-                    finished.stop.set()
-                    raise
-                value, error = None, json.dumps(_error(e)["Error"])
-            finished.add(value, error)
+        gives = Gives(inbox, len(rows))
+        if len(rows) > 1 and not streams:
+            gives.watch()
+        try:
+            for i, r in enumerate(rows):
+                if not gives.take(i):  # given up: the node calls it elsewhere
+                    break
+                if seeds:  # a call of several rows seeds each as a call of its own
+                    seed_all(seeds[i])
+                yields.row = i
+                if o.yields or set(columns) <= once:  # constants only: a value's or a stream's call (N→1)
+                    try:
+                        value = await _invoke(fn, {**r, **streams}, yields)
+                    except BaseException:  # the parents before a failing one keep what they yielded
+                        yields.stop.set(), yields.flush()
+                        raise
+                    if streams or value is not None or not o.yields:  # a stream call says what it read
+                        yields.flush()
+                        inbox.reply({"Return": {"row": i, "read": inbox.read()}}, {"value": [value]})
+                    continue
+                try:  # a row that raises fails alone; an out-of-memory fails the call, which halves
+                    value, error = await _invoke(fn, r | streams, yields), None  # a row reads each stream
+                except Exception as e:  # the node retries the row alone
+                    if len(rows) == 1 or isinstance(e, MemoryError):
+                        finished.stop.set()
+                        raise
+                    value, error = None, json.dumps(_error(e)["Error"])
+                finished.add(value, error)
+        finally:
+            gives.stop.set()
         yields.stop.set(), yields.flush()
     if not (o.yields or streams and set(columns) <= once):
         finished.stop.set()

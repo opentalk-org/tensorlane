@@ -190,3 +190,22 @@ async fn starting_slots_start_their_workers_in_the_background() {
     assert_eq!(back.iter().map(|w| w.1).collect::<Vec<_>>(), [true, true], "release waits for them");
     futures::future::join_all(back.into_iter().map(|w| w.0.kill())).await;
 }
+
+#[tokio::test]
+async fn idle_workers_never_hold_the_node_past_its_cap() {
+    // Workers of different launches (implicit workers are named after their ops) never reuse
+    // each other, and idle ones stay for a minute: without a cap they pile up.
+    let procs = procs(Duration::from_secs(60)).capped(2);
+    let launch = |n: &str| crate::env::Launch { name: Some(n.into()), ..Default::default() };
+    for n in ["a", "b", "c", "d"] {
+        let w = procs.take_in("t", &launch(n)).await.unwrap();
+        procs.give(w);
+        assert!(procs.tags().len() <= 2, "{} live workers after {n}, cap 2", procs.tags().len());
+    }
+    let mut held = vec![];
+    for n in ["x", "y", "z"] {
+        held.push(procs.take_in("t", &launch(n)).await.unwrap()); // calls in flight are never refused
+    }
+    held.into_iter().for_each(|w| procs.give(w));
+    fg_testkit::eventually(Duration::from_secs(5), async || procs.tags().len() <= 2).await;
+}

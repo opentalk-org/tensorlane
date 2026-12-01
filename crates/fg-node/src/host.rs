@@ -294,7 +294,6 @@ async fn lease(
         },
         () = listen(&stream, (generation, live), notices, (control, answers)) => None,
     };
-    eprintln!("PROBE node run of {generation:?} returned {:?}", outcome.as_ref().map(|o| &o.1));
     host.gens.lock().unwrap().remove(&generation);
     host.actors.close(generation);
     if let Some((last, outcome)) = outcome {

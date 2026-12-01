@@ -63,6 +63,7 @@ A worker sits on its node's unix Link, at 0 RTT. The catalog is local to the coo
 | `edit.delete.cluster` | 0 · 1 | submit 1 → as local 1 | P1 tx1 | 2 / 2 | +1 · G 2R | as above |
 | `table.sync.local` | P1 · 1 | read stored literal 1 (G F) → read carried cells of the suffix 1 (G C) → fragment ‖ runs ‖ manifest 1 | G2 P3 tx1 | 3 / 3 | — | +2 vs plain: the script keeps per-row hashes in its database. Fieldgraph keeps no per-row coordinator state |
 | `table.sync.cluster` | P1 · 3 | submit 1 → as local 3 | G2 P3 tx1 | 4 / 4 | — | as above |
+| `table.op.cluster` | 0 · 1 | submit 1 → bundle pack PUT 1 (the code of every op it reaches, once) | P1 | 2 / 2 | — | +1 P vs plain: run history holds the code; a run of the table then ships none |
 | `table.same.local` | 0 · 0 | literal digest in the catalog: 0 (target reads G F) | G1 | 0 / 1 | — | +1 RTT and +F G: an unchanged literal is found by reading it (flag D9) |
 | `table.same.cluster` | 0 · 1 | submit 1 | G1 | 1 / 2 | — | as above |
 

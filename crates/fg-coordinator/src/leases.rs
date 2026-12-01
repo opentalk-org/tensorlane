@@ -17,9 +17,8 @@ use fg_link::{Link, Stream};
 use fg_model::ids::{GenId, TableId};
 use fg_model::wire::{Ended, Follower, Followers, Hello, Lease, LiveInput, Msg, NodeLoad, Outcome, Push};
 use fg_store::serve::{LeaseSet, NodeLease};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::Arc;
-use std::time::Instant;
+use std::{collections::BTreeMap, collections::BTreeSet, collections::HashMap, collections::VecDeque};
+use std::{sync::Arc, time::Instant};
 
 /// The cluster version: nodes on another version get no leases.
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -68,7 +67,9 @@ pub(crate) struct Fleet {
     pub(crate) groups: Vec<Vec<GenId>>,
     /// Gens asked to `Steal` that have not answered, with the asking task: never asked twice.
     pub(crate) stealing: BTreeMap<GenId, Stealing>,
-    publish: HashMap<StreamId, Arc<Stream>>,
+    pub(crate) publish: HashMap<StreamId, Arc<Stream>>,
+    /// Lease streams whose `Lease` is being sent: a fence fails them too (`streams_of`).
+    sending: HashMap<GenId, Arc<Stream>>,
     /// Lost gens waiting for a relet, with the latest round started when they were fenced.
     pub(crate) relets: Vec<(GenId, u64)>,
 }
@@ -167,14 +168,11 @@ impl Fleet {
 
     /// `Followers` for each held writer of `tables`.
     pub(crate) fn refollow(&self, tables: &BTreeSet<TableId>) -> Vec<(Arc<Stream>, Followers)> {
-        let mut out = vec![];
-        for h in self.leases.values() {
-            let Some(stream) = &h.stream else { continue };
-            for table in crate::facts::writes(&h.lease).into_iter().filter(|t| tables.contains(t)) {
-                out.push((stream.clone(), Followers { table, followers: self.followers(table) }));
-            }
-        }
-        out
+        let writes = |h: &Held| Some((h.stream.clone()?, crate::facts::writes(&h.lease)));
+        let each = self.leases.values().filter_map(writes);
+        let each =
+            each.flat_map(|(s, w)| w.into_iter().filter(|t| tables.contains(t)).map(move |t| (s.clone(), t)));
+        each.map(|(stream, table)| (stream, Followers { table, followers: self.followers(table) })).collect()
     }
 
     /// Records `lease` as held on `node`; returns the node's link.
@@ -236,14 +234,6 @@ impl Fleet {
         stale.filter_map(|(id, n)| Some((*id, n.hello.clone()?, !n.silent))).collect()
     }
 
-    pub(crate) fn publish(&mut self, id: StreamId, stream: Arc<Stream>) {
-        self.publish.insert(id, stream);
-    }
-
-    pub(crate) fn publish_stream(&self, id: StreamId) -> Option<Arc<Stream>> {
-        self.publish.get(&id).cloned()
-    }
-
     /// Forgets a publish stream that ended, unless a newer one replaced it.
     pub(crate) fn unpublish(&mut self, id: StreamId, stream: &Arc<Stream>) {
         if self.publish.get(&id).is_some_and(|s| Arc::ptr_eq(s, stream)) {
@@ -268,17 +258,35 @@ impl Shared {
         }
         let located = lease.env.bundle_at.is_some();
         lease.env.bundle_bytes = lease.env.bundle.as_deref().and_then(|h| self.carried(h, node?, g, located));
-        let opened = match link.open(&format!("lease/{}", g.0)).await {
-            Ok(stream) => stream.send(Msg::Lease(Box::new(lease))).await.map(|_| Arc::new(stream)),
-            Err(e) => Err(e),
+        let Ok(stream) = link.open(&format!("lease/{}", g.0)).await.map(Arc::new) else { return };
+        let fenced = {
+            let mut fleet = self.fleet.lock().unwrap();
+            fleet.sending.insert(g, stream.clone()); // a fence fails it while its node holds the send
+            !fleet.leases.contains_key(&g) || matches!(fleet.stealing.get(&g), Some(Stealing::Fenced))
         };
-        // On an error the node is going: its accept loop ends and fences the gen.
-        if let Ok(stream) = opened {
+        if fenced {
+            stream.fail("its generation is fenced").await;
+        }
+        let producers: BTreeSet<GenId> =
+            lease.inputs.iter().flat_map(|i| &i.producers).map(|p| p.0).collect();
+        let sent = stream.send(Msg::Lease(Box::new(lease))).await;
+        self.fleet.lock().unwrap().sending.remove(&g);
+        // On an error the gen is fenced, or its node is going: its accept loop ends and fences it.
+        if sent.is_ok() {
             // The lease names its table's followers; those of the other tables it writes follow.
+            // Its writers released before its stream was held here end now, as `release` ends them.
             let mut others = BTreeSet::new();
-            if let Some(held) = self.fleet.lock().unwrap().leases.get_mut(&g) {
-                held.stream = Some(stream.clone());
-                others.extend(crate::facts::writes(&held.lease).into_iter().filter(|t| *t != table));
+            let ended: Vec<GenId> = {
+                let mut fleet = self.fleet.lock().unwrap(); // a block: a guard is never held across an await
+                if let Some(held) = fleet.leases.get_mut(&g) {
+                    held.stream = Some(stream.clone());
+                    others.extend(crate::facts::writes(&held.lease).into_iter().filter(|t| *t != table));
+                }
+                producers.into_iter().filter(|p| !fleet.leases.contains_key(p)).collect()
+            };
+            for generation in ended {
+                let ended = Ended { generation, last: vec![], outcome: Outcome::Done };
+                let _ = stream.send(Msg::Ended(ended)).await;
             }
             self.send_followers(&others).await;
             tokio::spawn(lease_stream(self.clone(), stream));
@@ -289,7 +297,6 @@ impl Shared {
     pub(crate) async fn send_followers(&self, tables: &BTreeSet<TableId>) {
         let sends = self.fleet.lock().unwrap().refollow(tables);
         for (stream, followers) in sends {
-            eprintln!("PROBE followers to {}", stream.name());
             let _ = stream.send(Msg::Followers(followers)).await;
         }
     }
@@ -339,7 +346,6 @@ impl Shared {
 
     /// A drained gen gives its lease back: its streams close.
     pub(crate) async fn release(self: &Arc<Self>, g: GenId) {
-        eprintln!("PROBE release {g:?}");
         let (held, publish) = {
             let mut fleet = self.fleet.lock().unwrap();
             let held = fleet.leases.remove(&g);
@@ -356,13 +362,11 @@ impl Shared {
         };
         let read: BTreeSet<TableId> = held.iter().flat_map(|h| &h.lease.inputs).map(|i| i.table).collect();
         self.send_followers(&read).await;
-        eprintln!("PROBE release {g:?} followers sent");
         // Its followers wait for every writer's end: one whose edge never opened ends here.
         let writes = held.as_ref().map(|h| crate::facts::writes(&h.lease)).unwrap_or_default();
         for f in self.readers(&writes) {
             let ended = Ended { generation: g, last: vec![], outcome: Outcome::Done };
             let _ = f.send(Msg::Ended(ended)).await;
-            eprintln!("PROBE release {g:?} ended sent to a reader");
         }
         // A silent node's streams may hold no credit: their close waits a beat at most.
         let close =
@@ -370,16 +374,15 @@ impl Shared {
         for s in held.and_then(|h| h.stream).into_iter().chain(publish) {
             close(s).await;
         }
-        eprintln!("PROBE release {g:?} closed");
         self.place_waiting().await; // its node's capacity is free
-        eprintln!("PROBE release {g:?} done");
     }
 
-    /// The lease and publish streams of gen `g`.
+    /// The lease and publish streams of gen `g`, its lease stream also while the lease is sent.
     pub(crate) fn streams_of(&self, g: GenId) -> Vec<Arc<Stream>> {
         let fleet = self.fleet.lock().unwrap();
         let publish = fleet.publish.iter().filter(|(id, _)| id.0 == g).map(|(_, s)| s.clone());
-        fleet.leases.get(&g).and_then(|h| h.stream.clone()).into_iter().chain(publish).collect()
+        let lease = fleet.leases.get(&g).and_then(|h| h.stream.clone()).or(fleet.sending.get(&g).cloned());
+        lease.into_iter().chain(publish).collect()
     }
 
     /// The stream of gen `g`'s lease, while it is held.

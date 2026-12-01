@@ -109,8 +109,9 @@ pub fn inputs(g: &GraphSpec, component: &[Name], view_reads: &ViewReads) -> Vec<
 /// A loop chain's F4 changes, per changed table: those of its inputs; a member's rows never count.
 pub fn changes(inputs: &[String], changed: &[(String, Pos)]) -> Vec<Change> {
     let producer = |t: &String| inputs.iter().position(|i| i == t).map(|p| p as u32);
-    let ours = changed.iter().filter_map(|(t, at)| Some(Change { producer: producer(t)?, at: at.clone() }));
-    ours.collect()
+    let change =
+        |(t, at): &(String, Pos)| Some(Change { producer: producer(t)?, at: at.clone(), deleted: false });
+    changed.iter().filter_map(change).collect()
 }
 
 /// The loop's call key: every member's identity (op key and constants, view SQL and params, writer)

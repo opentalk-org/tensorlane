@@ -36,7 +36,8 @@ fn links(spans: &[(i64, i64, bool)]) -> Vec<LinkRecord> {
 }
 
 fn decide(status: ChainStatus, spans: &[(i64, i64, bool)], at: Option<i64>, limit: bool) -> Decision {
-    let changes: Vec<Change> = at.map(|x| Change { producer: 0, at: p(x) }).into_iter().collect();
+    let changes: Vec<Change> =
+        at.map(|x| Change { producer: 0, at: p(x), deleted: false }).into_iter().collect();
     decide::chain(Some(Stored { status, links: &links(spans) }), &changes, limit, false)
 }
 
@@ -71,10 +72,24 @@ fn insert_misses_the_link_that_read_its_position() {
     for (at, j) in [(0, 0), (9, 0), (10, 1), (15, 1), (29, 2)] {
         assert_eq!(decide(Returned, &three, Some(at), false), Decision::From(j), "change at {at}");
     }
-    let between = vec![Change { producer: 0, at: Pos(vec![9, 5]) }];
+    let between = vec![Change { producer: 0, at: Pos(vec![9, 5]), deleted: false }];
     assert_eq!(missed(&links(&three), &between, false), [false, true, false]);
-    let other = vec![Change { producer: 1, at: p(0) }];
+    let other = vec![Change { producer: 1, at: p(0), deleted: false }];
     assert_eq!(first_missing(&links(&three), &other, false), None, "a producer no link read");
+}
+
+#[test]
+fn a_delete_misses_only_the_link_that_read_the_row() {
+    // A `by=` bucket reads every third row: a deleted row between its links is another bucket's.
+    let bucket = links(&[(0, 0, false), (3, 3, false), (6, 6, true)]);
+    let change = |x: i64, deleted| vec![Change { producer: 0, at: p(x), deleted }];
+    assert_eq!(first_missing(&bucket, &change(4, true), false), None, "another bucket's row");
+    assert_eq!(first_missing(&bucket, &change(3, true), false), Some(1), "its own row");
+    assert_eq!(
+        first_missing(&bucket, &change(4, false), false),
+        Some(2),
+        "a row inserted there is read next"
+    );
 }
 
 #[test]

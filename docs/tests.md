@@ -319,11 +319,12 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_list_of_only_empty_lists_takes_the_type_seen_elsewhere` — a column committed as `[]`, then `[1]`, then `[]` is `List(Int64)` and reads back `[]`, `[1]`, `[]`.
 - `a_small_data_file_is_read_with_one_whole_get` — a fresh store reads a 1 MiB-or-smaller fragment file by one GET of the whole object, and Lance's dependent tail, metadata and page reads are served from it.
 
-`crates/fg-store/src/tests/cellrun_io.rs` — **192 lines**
+`crates/fg-store/src/tests/cellrun_io.rs` — **204 lines**
 - `writer_flushes_per_fragment_per_round_or_32mib` — one run per fragment per round, plus a flush at 32 MiB; a null-typed batch (all rows failed) takes the fragment's type.
 - `failed_rows_set_the_bitmap_not_values` — failed offsets are marked failed and read as not computed.
 - `coverage_rules` (§4 #18) — table: covered when every row has a cell for the key set; failed rows keep it open; another op's cells do not disturb it; a dropped column loses it; a sample records its provenance; a file's recipe as read (K19) is the one it covers under.
 - `a_fragment_split_over_runs_is_covered_by_the_run_its_lease_marks_whole` — an unmarked part and a marked run with a failed cell give no coverage; the marked last run does.
+- `a_small_file_of_known_size_is_read_whole_in_one_get` — a 35 KB cell run (over Lance's 4 KiB tail read, under 64 KiB) is read by one GET of the whole file, not a tail GET and then one per page.
 
 `crates/fg-store/src/tests/keymap.rs` — **163 lines**
 - `lsm_merge_streams_with_fan_in_8` — merges are size-tiered and memory stays O(runs × page).
@@ -644,7 +645,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `an_end_counts_only_once_the_worker_read_past_its_rows` — a checkpoint right after the last row leaves the input's end to the next link.
 - `workers_read_column_values_and_table_records` — a column stream sends its values as `value`; a table stream its records without `_pos`, `__fg_*` and `_rowaddr`.
 
-`crates/fg-node/src/tests/feed.rs` — **396 lines**
+`crates/fg-node/src/tests/feed.rs` — **398 lines**
 - `a_followed_append_is_read_once_when_accepted_and_skipped_at_its_commit` — a follow watch reads an accepted fragment as its commit would, and skips it when the commit lands.
 - `feed_reads_committed_then_live_overlaying_cells_at_or_below_cursor` — a row read committed takes the cells its live writer sends for it (core-model §5); no position is read twice across the switch.
 - `a_read_row_waits_until_its_writers_pass_it` — no committed row goes on before every writer of the edge passed its position or ended; a NULL a writer sends leaves the read value.
@@ -654,7 +655,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `a_read_row_takes_a_cell_its_writer_found_in_a_cache_run` — a writer's `Mark::Hits` notice names a hit row and its cell run; the held row reads its value from the run, and the notice goes no further.
 - `a_writer_voiding_read_rows_sends_them_again_after_its_void` — a writer re-copying its rows voids the held committed rows, then sends them anew at or below the cursor: the reader gets the void, then the new rows, never the voided ones.
 - `relet_feed_follows_notices_to_the_old_high_water` — the switch to the live tail waits for each producer's committed high-water.
-- `chain_calls_key_by_their_streams_and_constants` — a source or stream call's spec, kind and call key from the lease IR; with `count=N` (`WorkerDef.count`), one lease runs all N ranks under `group_key(call, N)`; rank r's chain is `bucket_key` of it and r. Under `keep=`, a group whose old ranks' chains are stored continues under the old group key. A loop's two members are `ChainKind::Loop`, keyed by their outside streams and their own table's name (distinct per member, equal by name or through SQL).
+- `chain_calls_key_by_their_streams_and_constants` — a source or stream call's spec, kind and call key from the lease IR; with `count=N` (`WorkerDef.count`), one lease runs all N ranks under `group_key(call, N)`; rank r's chain is `bucket_key` of it and r, and the group's return (rank 0's) is its table's `.result`. Under `keep=`, a group whose old ranks' chains are stored continues under the old group key. A loop's two members are `ChainKind::Loop`, keyed by their outside streams and their own table's name (distinct per member, equal by name or through SQL).
 
 `crates/fg-node/src/tests/inbox.rs` — **183 lines**
 - `a_live_input_never_holds_its_writers_back_and_spills_past_its_credit` — a live input takes every message at once whoever reads it, keeps the credit in memory, spills the rest to the lease's temporary directory, reads it back in order, and removes the spill; `Ended` reaches every input.
@@ -966,7 +967,7 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 - `more_ranks_than_rows_still_gives_rank_zero_a_row` — and `Table.result` is rank 0's return.
 - `a_group_no_node_holds_spans_nodes_and_commits_once` (cluster) — ranks that each take a node's CPUs run on two nodes, meet in one all-reduce, and get rows `j mod N` from one reader; rank 1 ends 3 s later, and `o` still gets one version.
 
-`tests/test_actors.py` — **324 lines**
+`tests/test_actors.py` — **325 lines**
 - `test_calls_in_flight_take_no_thread_each` — a handle waits for an idle actor's calls with one thread, however many are sent.
 - `test_a_handle_keeps_only_the_calls_stop_still_needs` — after 300 answered calls a handle holds at most two; with `resume=` it holds the calls since the last answered checkpoint, which `stop` still names.
 - `actor_is_lazy` — `p.actor` starts nothing until the first call. Conformance "Actor laziness".
@@ -981,7 +982,7 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 - `idle_stop_only_after_a_checkpoint` — `idle="1s"` stops only right after a checkpoint reply; `idle=None` keeps the process.
 - `one_handle_drives_an_actor` — a second driving handle is refused; readers of the log are not.
 - `calls_go_straight_to_the_node_and_relay_when_unreachable` — with the node port blocked, calls relay through the coordinator.
-- `count_k_actor_runs_every_call_on_every_rank` — rank 0 replies and the ranks restart together.
+- `count_k_actor_runs_every_call_on_every_rank` — rank 0 replies, rank 1 runs the call too (possibly after the reply), and the ranks restart together.
 - `cancel_fails_calls_in_flight_and_a_dead_client_leaves_calls_committed` — committed calls stay in the log.
 - `count_k_actor_ranks_are_a_rank_group` — a `count=2` actor's ranks start with `RANK` 0 and 1, `WORLD_SIZE` 2 and one `PEERS`; rank 0 replies.
 
@@ -1191,8 +1192,8 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 
 Each test is table-driven over the rows of [requests.md](requests.md). A shared parser reads the expected values from that file by row `id`, so the numbers live only there. A count test starts each case from the requests.md fixture, takes the request log, primes or clears the disk and footer caches (`warm` or `cold`), then acts. The commit interval is longer than the deadline, so exactly one round runs, at job end. Placement is pinned to one node.
 
-`crates/fg-embed/tests/requests.rs` — **156 lines** (MVP 1)
-- `local_requests_match_requests_md` — one case per `.local` row of `open`, `table`, `edit`, `run` (no fan-in), `job`, `sql` (no index), `get`, `part` and `round`. Each case asserts exact G/P/L/H/D from the `FaultStore` log, catalog transactions, and Link messages by kind (Lease, Part, Ack, Notice, Fence) from the in-memory carrier; a row above its target lists each store request.
+`crates/fg-embed/tests/requests.rs` — **160 lines** (MVP 1)
+- `local_requests_match_requests_md` — one case per `.local` row of `open`, `table`, `edit`, `run` (no fan-in), `job`, `sql` (no index), `get`, `part` and `round`. Each case asserts exact G/P/L/H/D from the `FaultStore` log, catalog transactions, and Link messages by kind (Lease, Part, Ack, Notice, Fence) from the in-memory carrier; a row above its target lists each store request. The worker (this test binary, re-executed) sends its harness banner nowhere, so `fg.logs` stays empty as the fixture's.
 
 `crates/fg-embed/tests/requests_shapes.rs` — **40 lines** (MVP 3)
 - `shape_requests_match_requests_md` — rows `run.fanin`, `sql.index`, `expand.*` and `resume.*`.

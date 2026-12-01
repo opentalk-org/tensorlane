@@ -83,7 +83,13 @@ impl Links {
             for (_, ids) in sides.iter_mut() {
                 ids.retain(|(_, (_, r))| !l.gone.contains(&RowAddr::new(r.file, r.row)));
             }
-            sides.extend(l.sides.iter().cloned());
+            // A round before it that recorded before the probe is in `hits` already.
+            let row = |(k, (p, r)): &(Key, At)| (*k, p.clone(), r.file, r.row);
+            let probed: BTreeSet<_> = sides.iter().flat_map(|(_, ids)| ids.iter().map(row)).collect();
+            for (job, ids) in &l.sides {
+                let ids: Vec<_> = ids.iter().filter(|x| !probed.contains(&row(x))).cloned().collect();
+                sides.extend((!ids.is_empty()).then_some((*job, ids)));
+            }
             let schemas = stored.get(&t).map(|s| s.as_ref().clone()).into_iter().chain(l.schemas.clone());
             if let Ok(merged) = arrow_schema::Schema::try_merge(schemas) {
                 stored.insert(t, std::sync::Arc::new(merged));

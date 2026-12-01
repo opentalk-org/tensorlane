@@ -264,7 +264,7 @@ impl Shared {
         let early: Vec<(FileId, u64)> =
             change.files.iter().filter(fragment).map(|f| (f.id, f.size)).collect();
         let lost: BTreeSet<FileId> = early.iter().map(|f| f.0).collect();
-        let followed = !early.is_empty() && self.follows(change.table);
+        let followed = !early.is_empty() && self.follows(change.table, None);
         if followed {
             self.intake.lock().unwrap().editing.extend(&lost);
             self.notify(fg_model::wire::Notice {
@@ -288,10 +288,11 @@ impl Shared {
         done
     }
 
-    /// Whether a follow lease reads table `t`.
-    pub(crate) fn follows(&self, t: TableId) -> bool {
+    /// Whether a follow lease, on node `on` when named, reads table `t`.
+    pub(crate) fn follows(&self, t: TableId, on: Option<u64>) -> bool {
         let fleet = self.fleet.lock().unwrap();
-        fleet.leases.values().any(|h| h.lease.options.follow && h.lease.heads.iter().any(|i| i.1 == t))
+        let on = |h: &&crate::leases::Held| h.lease.options.follow && on.is_none_or(|n| h.node == n);
+        fleet.leases.values().filter(on).any(|h| h.lease.heads.iter().any(|i| i.1 == t))
     }
 }
 

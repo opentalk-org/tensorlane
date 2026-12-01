@@ -284,7 +284,7 @@ impl crate::Shared {
         tokio::spawn(async move {
             tokio::time::sleep(ttl).await;
             let Some(s) = weak.upgrade() else { return };
-            let opened = s.fleet.lock().unwrap().publish_stream((generation, t)).is_some();
+            let opened = s.fleet.lock().unwrap().publish.contains_key(&(generation, t));
             if !opened && s.intake.lock().unwrap().received(generation).is_empty() {
                 s.writer_closed(generation).await;
             }

@@ -218,6 +218,7 @@ impl crate::Coordinator {
             tokio::spawn(async move {
                 match stream.name() {
                     "node" => crate::server::hello(&s, node, stream).await,
+                    "notice" => crate::server::notices(&s, stream, Some(node)).await,
                     _ => crate::server::route(&s, stream, &crate::server::LOCAL).await,
                 }
             });

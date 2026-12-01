@@ -168,9 +168,9 @@ async fn ranks(
         let host = Arc::new(calls_on(node, &ranked, &spec.op, (packed, inputs), 1).await?);
         let key = keys::bucket_key(&key, r);
         let stored = lease.state.chains.iter().any(|s| s.call_key == key);
-        let mut from = start(lease, key);
+        let (mut from, value) = (start(lease, key), spec.value.clone().filter(|_| r == 0));
         from.block += if stored { 0 } else { i as i64 };
-        here.push((r, Range::new(spec.clone(), host, from)));
+        here.push((r, Range::new(ChainSpec { value, ..spec.clone() }, host, from)));
     }
     Ok(match crate::ranks::dealt(lease) {
         true => Box::new(here.remove(0).1),
@@ -342,8 +342,8 @@ pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<ChainCall>> {
             (_, true) => ChainKind::Source,
             (_, false) => ChainKind::Stream,
         };
-        // A source or stream call's return is its table's `.result`, stored under its Rows name.
-        let single = matches!(name, Name::Rows(_)) && split == Split::One && writes.is_some();
+        // A source, stream or group call's return (rank 0's) is its table's `.result`, under its Rows name.
+        let single = matches!(name, Name::Rows(_)) && !matches!(split, Split::By(..)) && writes.is_some();
         let rows = name.table().filter(|_| single).map(String::from);
         let (op, value, retries) = (op.clone(), value.cloned().or(rows), op.exec.retries);
         let refresh = lease.options.refresh.contains(&op.op_key);

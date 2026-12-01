@@ -293,7 +293,6 @@ impl Shared {
     /// A lease ended. A failed one fails its job, unless its rank group restarts or its live edge
     /// lost rows (`Gone`): then it is relet from the store; a done one drains once its last parts commit.
     pub(crate) async fn ended(&self, Ended { generation, last, outcome }: Ended) {
-        eprintln!("PROBE ended {generation:?} last {last:?} {outcome:?}");
         match &outcome {
             Outcome::Failed(f) if f.kind == ErrorKind::Gone => {
                 return self.fence(generation, Why::Lost).await;
@@ -333,7 +332,6 @@ impl Shared {
     /// Ends every job whose generations have all committed their last parts; the tables whose
     /// leases it released are `due` a check by the next round.
     pub(crate) async fn end_drained(self: &Arc<Self>) {
-        eprintln!("PROBE end_drained");
         let drained = self.intake.lock().unwrap().drained();
         let mut tables = std::collections::BTreeSet::new();
         for (g, job, published) in drained {
@@ -346,12 +344,10 @@ impl Shared {
                 run.open -= 1;
                 (run.open == 0).then(|| run.counts.values().copied().collect())
             };
-            eprintln!("PROBE drained {g:?} job {job:?} last {}", counts.is_some());
             if let Some(counts) = counts
                 && !self.caught_up(job).await
             {
                 self.finish(job, Event::End(counts)).await;
-                eprintln!("PROBE finished {job:?}");
             }
         }
         if !tables.is_empty() {

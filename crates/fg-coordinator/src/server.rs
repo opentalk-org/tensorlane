@@ -54,7 +54,7 @@ pub(crate) async fn route(s: &Arc<Shared>, stream: Stream, grant: &Grant) {
     let name = stream.name().to_owned();
     match name.split('/').collect::<Vec<_>>()[..] {
         ["rpc", _] => rpc(s, stream, grant).await,
-        ["notice"] => notices(s, stream).await,
+        ["notice"] => notices(s, stream, None).await,
         ["blob", _] => crate::chains::serve_blobs(s, &stream).await,
         ["publish", g, t] => match (g.parse(), t.parse()) {
             (Ok(g), Ok(t)) => publish(s, (GenId(g), TableId(t)), stream).await,
@@ -234,7 +234,7 @@ pub(crate) async fn hello(s: &Arc<Shared>, node: u64, stream: Stream) {
 /// at once, other acks after their round.
 async fn publish(s: &Arc<Shared>, id: (GenId, TableId), stream: Stream) {
     let stream = Arc::new(stream);
-    s.fleet.lock().unwrap().publish(id, stream.clone());
+    s.fleet.lock().unwrap().publish.insert(id, stream.clone());
     let mut ids = None;
     while let Ok(Some(msg)) = stream.recv().await {
         let part = match msg {
@@ -286,7 +286,8 @@ pub(crate) fn wanted(sub: &Subscribe, n: &Notice) -> bool {
     n.round >= sub.from_round && ((tables && jobs) || !n.fences.is_empty())
 }
 
-async fn notices(s: &Arc<Shared>, stream: Stream) {
+/// A node's `notice` stream (`node`): only what a follow lease it runs reads; it uses no other.
+pub(crate) async fn notices(s: &Arc<Shared>, stream: Stream, node: Option<u64>) {
     let Ok(Some(Msg::Subscribe(sub))) = stream.recv().await else {
         return stream.fail("a notice stream starts with Subscribe").await;
     };
@@ -294,7 +295,7 @@ async fn notices(s: &Arc<Shared>, stream: Stream) {
     loop {
         tokio::select! {
             n = rx.recv() => match n {
-                Ok(n) if !wanted(&sub, &n) => {}
+                Ok(n) if !wanted(&sub, &n) || !followed(s, node, &n) => {}
                 Ok(n) => if stream.send(Msg::Notice(n)).await.is_err() { return },
                 Err(RecvError::Lagged(_)) => return stream.fail("notices lagged; subscribe again").await,
                 Err(RecvError::Closed) => return stream.close().await,
@@ -302,6 +303,12 @@ async fn notices(s: &Arc<Shared>, stream: Stream) {
             m = stream.recv() => if !matches!(m, Ok(Some(_))) { return },
         }
     }
+}
+
+/// Whether node `node` (none: a client, served what it subscribed to) follows a table `n` moves.
+fn followed(s: &Shared, node: Option<u64>, n: &Notice) -> bool {
+    let mut tables = n.heads.iter().map(|h| h.0).chain(n.accepted.iter().map(|a| a.0));
+    node.is_none_or(|on| tables.any(|t| s.follows(t, Some(on))))
 }
 
 impl Shared {
@@ -320,7 +327,7 @@ impl Shared {
             lance.extend(self.catalog.head_row(t).await.ok().flatten().map(|h| (t, h.lance)));
         }
         self.followed(&heads).await;
-        let read: Vec<_> = lance.iter().filter(|v| self.follows(v.0)).copied().collect();
+        let read: Vec<_> = lance.iter().filter(|v| self.follows(v.0, None)).copied().collect();
         let manifests = fg_store::tables::manifest_files(&self.store, &read).await; // they open with no GET
         let heads = heads.into_iter().collect();
         let _ = self.notices.send(Notice { round, heads, committed, lance, manifests, ..Notice::default() });
