@@ -7,11 +7,13 @@
 use crate::bucket::{self, Host, Out, Reply};
 use crate::engine::{Driver, Event, InputSpec, Sink};
 use crate::range::Range;
+use arrow_array::Array;
+use arrow_array::cast::AsArray;
 use arrow_array::{RecordBatch, UInt32Array};
 use fg_model::formats::Loc;
 use fg_model::ids::{FileId, GenId, TableId};
 use fg_model::lease::Follower;
-use fg_model::wire::{Call, Init, Msg};
+use fg_model::wire::{Call, Init, Msg, Return};
 use fg_model::{Error, Result};
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
@@ -279,6 +281,30 @@ pub(crate) async fn broken(stream: Option<Arc<dyn Reply>>) {
         Some(stream) => stream.broken().await,
         None => std::future::pending().await,
     }
+}
+
+/// A call's reply as the route sends it: `Return`, or `Error` with type, message and traceback.
+pub(crate) fn answer(reply: Result<RecordBatch>) -> Msg {
+    match reply {
+        Ok(body) => Msg::Return(Return { row: 0, read: vec![], body }),
+        Err(e) => {
+            let text = e.to_string();
+            let parts: Vec<String> = text.splitn(3, '\n').map(str::to_owned).collect();
+            let [type_name, message, traceback] = <[String; 3]>::try_from(parts)
+                .unwrap_or_else(|_| ["FieldgraphError".into(), text.clone(), String::new()]);
+            Msg::Error { type_name, message, traceback }
+        }
+    }
+}
+
+/// The error text of each row of a batch's reply (`type_name`, `message`, `traceback` lines), None
+/// where the call returned; None for a reply without those columns.
+pub(crate) fn raised(reply: Option<&RecordBatch>) -> Option<Vec<Option<String>>> {
+    let reply = reply?;
+    let col = |n| reply.column_by_name(n).and_then(|c| c.as_string_opt::<i32>());
+    let (t, m, b) = (col("type_name")?, col("message")?, col("traceback")?);
+    let row = |i| t.is_valid(i).then(|| format!("{}\n{}\n{}", t.value(i), m.value(i), b.value(i)));
+    Some((0..reply.num_rows()).map(row).collect())
 }
 
 #[cfg(test)]

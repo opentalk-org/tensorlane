@@ -16,6 +16,7 @@ from fieldgraph.bind import Op
 from fieldgraph.handles import typed, worker_defs
 
 BATCH = 4096  # calls per ActorCall
+ERROR = ("type_name", "message", "traceback")  # a raised call's columns in a reply
 POSITIONAL = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
 
 
@@ -199,13 +200,14 @@ class _Batch:
                     self.actor._send()
         if self.got is None:
             batch = self.reply.result(timeout)
-            if "type_name" in batch.schema.names:  # the session failed every call of the batch
-                error = "\n".join(str(c[0].as_py()) for c in batch.columns[:3])
-                self.got = [None] * len(self.rows), [error] * len(self.rows)
-                return self.got[0][i], self.got[1][i]
-            values = self.actor._project._decode(batch.select([0]))
-            errors = batch.column(1).to_pylist() if batch.num_columns > 1 else [None] * len(values)
-            self.got = [r["value"] for r in values], errors
+            names, n = batch.schema.names, len(self.rows)
+            if "value" not in names:  # an `Error`: the session failed every call of the batch
+                error = tuple(batch.column(k)[0].as_py() for k in ERROR)
+                self.got = [None] * n, [error] * n
+            else:
+                values = codec.decode_columns(batch.select([0]), self.actor._project._blob)["value"]
+                cols = [batch.column(k).to_pylist() if k in names else [None] * n for k in ERROR]
+                self.got = values, [e if e[0] is not None else None for e in zip(*cols)]
         return self.got[0][i], self.got[1][i]
 
 
@@ -217,22 +219,19 @@ class Future:
 
     def result(self, timeout: float | None = None) -> Any:
         """The decoded reply; a remote exception is raised again (`worker.remote_error`)."""
-        typed(timeout=(timeout, int | float | None))
-        if not self._done:
-            if self._i >= 0:  # a row of a batch
-                value, error = self._reply.row(self._i, timeout)
-                if error is not None:
-                    from fieldgraph.worker import remote_error
-
-                    raise remote_error(*error.split("\n", 2))
-                self._done = (value,)
-                return value
+        if timeout is not None and type(timeout) not in (int, float):
+            typed(timeout=(timeout, int | float | None))
+        if self._done:
+            return self._done[0]
+        if self._i >= 0:  # a row of a batch
+            value, error = self._reply.row(self._i, timeout)
+        else:
             row = self._project._decode(self._reply.result(timeout))[0]
-            if row.get("error") is not None:  # a call of an actor without `resume=`
-                row = dict(zip(("type_name", "message", "traceback"), row["error"].split("\n", 2)))
-            if "type_name" in row:
-                from fieldgraph.worker import remote_error
+            value, error = row.get("value"), tuple(row.get(k) for k in ERROR)
+            error = error if error[0] is not None else None
+        if error is not None:
+            from fieldgraph.worker import remote_error
 
-                raise remote_error(row["type_name"], row["message"], row["traceback"])
-            self._done = (row["value"],)
-        return self._done[0]
+            raise remote_error(*error)
+        self._done = (value,)
+        return value

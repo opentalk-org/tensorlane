@@ -99,17 +99,8 @@ def test_a_session_builds_its_open_request_once(p, tmp_path, monkeypatch):
     built, real = [], ir.actor_ir
     monkeypatch.setattr(ir, "actor_ir", lambda *a: built.append(1) or real(*a))
     a = counter(p, log=str(tmp_path / "log"))
-    assert [f.result(30) for f in [a.add(1) for _ in range(50)]][-1] == 50
-    assert len(built) == 1, f"the actor IR is built once per session, not per call: {len(built)}"
-
-
-def test_a_session_builds_its_open_request_once(p, tmp_path, monkeypatch):
-    from fieldgraph import ir
-
-    built, real = [], ir.actor_ir
-    monkeypatch.setattr(ir, "actor_ir", lambda *a: built.append(1) or real(*a))
-    a = counter(p, log=str(tmp_path / "log"))
-    assert [f.result(30) for f in [a.add(1) for _ in range(50)]][-1] == 50
+    sent = [a.add(1) for _ in range(50)]
+    assert sent[-1].result(30) == 50
     assert len(built) == 1, f"the actor IR is built once per session, not per call: {len(built)}"
 
 
@@ -364,3 +355,20 @@ def test_cancel_fails_calls_in_flight_and_a_dead_client_leaves_calls_committed(p
     with pytest.raises(RuntimeError, match="cancelled"):
         within(slow.result, 30)
     assert p.sql("SELECT method FROM d").to_pylist() == [{"method": "add"}], "answered calls stay"
+
+
+def test_a_batch_answers_each_call_with_its_own_value_or_error(p):
+    a = p.actor("c", fg.op(Counter, init={"log": ""}, retries=1))  # `fail` adds 1000, then raises
+    got = [a.add(1), a.fail("line one\nline two"), a.fail("x"), a.add(1)]
+    assert got[0].result(30) == 1 and got[3].result(30) == 2002
+    with pytest.raises(ValueError) as e:
+        got[1].result(30)
+    assert str(e.value) == "line one\nline two", "a multi-line message comes back whole"
+    fails = [a.fail(str(i)) for i in range(100)] + [a.add(1)]
+    for i, f in enumerate(fails[:-1]):
+        with pytest.raises(ValueError, match=f"^{i}$"):
+            f.result(30)
+    assert fails[-1].result(30) == 102003
+    a.stop()
+    rows = p.sql("SELECT seq, error FROM c ORDER BY seq").to_pylist()
+    assert [r["seq"] for r in rows] == list(range(105)) and "line one\nline two" in rows[1]["error"]

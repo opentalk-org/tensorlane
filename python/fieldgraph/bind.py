@@ -149,6 +149,8 @@ class Op:
         held = (k for k, v in vars(module).items() if v is self or v is self.fn)
         name = qual if reached else next(held, None)
         options = {"resume": self.resume} if self.resume else {}
+        if self.retries != 3:  # the worker retries an actor's calls
+            options["retries"] = self.retries
         own = qual if hasattr(self.fn, "__qualname__") else None  # a partial's qual names another
         if name is None or own is None:
             options["pickle"] = base64.urlsafe_b64encode(blob._dumps(self.fn)).decode()
@@ -244,6 +246,8 @@ def load(entry: str) -> Op:
     entry, _, query = entry.partition("?")
     options = dict(urllib.parse.parse_qsl(query))
     pickled = options.pop("pickle", None)
+    if "retries" in options:
+        options["retries"] = int(options["retries"])
     module, qualname = entry.split(":")
     module = codec.MAIN if module == "__main__" else module  # what the script's ops reach (`blob._script`)
     try:

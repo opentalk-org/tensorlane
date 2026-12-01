@@ -2,7 +2,8 @@
 //! calls in order. Its log is a table at `[block, seq]` (method, args, reply or error), and each
 //! checkpoint reply closes a link of the session's chain, used only to restart.
 //!
-//! Limits: 64 unanswered calls and 64 MiB of retained arguments (one oversized call proceeds
+//! An ask is a batch of calls of one method (`ActorCall` rows, seqs in a row), logged a row per
+//! call. Limits: 64 unanswered asks and 64 MiB of retained arguments (one oversized ask proceeds
 //! alone). An idle stop is allowed only right after a checkpoint reply, or with no calls since
 //! the last checkpoint; an explicit stop with calls after it names them. When the process dies,
 //! every call in flight fails at once; the actor restarts from the last checkpoint
@@ -11,15 +12,15 @@
 //! lease as soon as it dies, even when idle (`ranks::Once`), so its group is relet.
 
 use crate::range::{Host, Out, Reply, Sink};
+use crate::ranks::{answer, raised};
 use crate::{chain::Chain, chain::Start, records::hold};
-use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray, Int64Array, RecordBatch, StringArray, StructArray};
 use fg_logic::ir::OpSpec;
 use fg_logic::keys::row_stamp;
 use fg_model::formats::Loc;
 use fg_model::ids::Pos;
 use fg_model::record::{ChainKind, ChainStatus};
-use fg_model::wire::{ActorCall, Init, Msg, Return};
+use fg_model::wire::{ActorCall, Init, Msg};
 use fg_model::{Error, Result};
 use futures::FutureExt;
 use lance::deps::datafusion::arrow::util::display::array_value_to_string;
@@ -34,10 +35,11 @@ pub(crate) const CALLS: usize = 64;
 pub(crate) const BYTES: usize = 64 << 20;
 
 type Answer = oneshot::Sender<Result<RecordBatch>>;
+type Answered = oneshot::Receiver<Result<RecordBatch>>;
 /// A call's reply or raised error, the state it checkpointed and its attempts.
 type Tried = (Result<RecordBatch>, Option<RecordBatch>, u32);
 /// A call taken into the session: its arguments, its answer, and where the route wants it.
-type Taken = (RecordBatch, oneshot::Receiver<Result<RecordBatch>>, oneshot::Sender<Msg>);
+type Taken = (RecordBatch, Answered, oneshot::Sender<Msg>);
 /// The actor route's queue: each call and where its reply goes.
 pub(crate) type Asks = tokio::sync::mpsc::Receiver<(ActorCall, oneshot::Sender<Msg>)>;
 
@@ -83,18 +85,8 @@ impl Session {
         self.pending.len() < CALLS && (self.pending.is_empty() || self.bytes + bytes <= BYTES)
     }
 
-    /// Records a sent call; its answer arrives on the receiver.
-    pub fn send(&mut self, method: &str, bytes: usize) -> oneshot::Receiver<Result<RecordBatch>> {
-        self.send_rows(method, bytes, 1)
-    }
-
     /// Records `rows` calls of `method` sent as one ask (seqs `seq..seq + rows`), answered together.
-    pub fn send_rows(
-        &mut self,
-        method: &str,
-        bytes: usize,
-        rows: usize,
-    ) -> oneshot::Receiver<Result<RecordBatch>> {
+    pub fn send(&mut self, method: &str, bytes: usize, rows: usize) -> Answered {
         let (tx, rx) = oneshot::channel();
         self.pending.push_back((self.seq, rows, method.to_owned(), bytes, tx));
         (self.seq, self.bytes) = (self.seq + rows as u64, self.bytes + bytes);
@@ -135,10 +127,7 @@ impl Session {
     /// An explicit stop: with `resume=`, calls answered after the last checkpoint are named.
     #[cfg_attr(not(test), expect(dead_code, reason = "Actor.stop waits on its route (N-host R12)"))]
     pub fn stop(&self) -> std::result::Result<(), Vec<(u64, String)>> {
-        match self.resume && !self.since.is_empty() {
-            true => Err(self.since.clone()),
-            false => Ok(()),
-        }
+        (self.resume && !self.since.is_empty()).then(|| self.since.clone()).map_or(Ok(()), Err)
     }
 
     /// The process died: every call in flight fails now, and the actor restarts.
@@ -190,20 +179,11 @@ impl Actor {
             Ok(reply) => Ok(sink.landed(reply).await?),
             Err(e) => Err(e),
         };
-        let error = reply.as_ref().err().map(|e| e.to_string());
-        let (key, at, ok) = (self.chain.call_key, (started, crate::records::micros()), error.is_none());
-        let call = crate::records::CallRecord {
-            key,
-            attempt,
-            rows: (n as _, n as _),
-            at,
-            ok,
-            stats: None,
-            cached: 0,
-        };
+        let (key, at, ok) = (self.chain.call_key, (started, crate::records::micros()), reply.is_ok());
+        let call = crate::records::CallRecord { key, attempt, rows: (n, n), at, ok, stats: None, cached: 0 };
         let calls = crate::records::calls(&self.op, &crate::records::CallArgs::of(&[]), &[call])?;
         calls.into_iter().for_each(|c| sink.put(Out::Calls(c)));
-        self.log(seq, &method, &first, reply.as_ref().ok(), error)?;
+        self.log(seq, &method, &first, &reply)?;
         self.session.answered(reply);
         if let Some(state) = &state {
             self.checkpoint(state, sink).await?;
@@ -265,14 +245,8 @@ impl Actor {
 
     /// Holds one log row at `[block, seq]`, `_id` `<call key>/<block>.<seq>` like a chain yield's: method,
     /// and args (`{name: value, …}`) and the reply's value as text, as `fg.calls.args` shows constants.
-    fn log(
-        &mut self,
-        seq: u64,
-        method: &str,
-        args: &RecordBatch,
-        reply: Option<&RecordBatch>,
-        error: Option<String>,
-    ) -> Result<()> {
+    fn log(&mut self, seq: u64, method: &str, args: &RecordBatch, reply: &Result<RecordBatch>) -> Result<()> {
+        let (error, reply) = (reply.as_ref().err().map(|e| e.to_string()), reply.as_ref().ok());
         let (n, block, key) = (args.num_rows().max(1), self.chain.block, &self.chain.call_key);
         let seqs: Vec<u64> = (seq..seq + n as u64).collect();
         let text = |v: Vec<Option<String>>| Arc::new(StringArray::from(v)) as ArrayRef;
@@ -288,15 +262,7 @@ impl Actor {
             ("method", text(vec![Some(method.to_owned()); n])),
             ("args", text(shown(Some(Arc::new(StructArray::from(args.clone())) as ArrayRef))?)),
             ("reply", text(shown(reply.and_then(|r| r.columns().first().cloned()))?)),
-            (
-                "error",
-                text(match reply.and_then(|r| r.column_by_name("error")) {
-                    Some(e) => e
-                        .as_string_opt::<i32>()
-                        .map_or(vec![error; n], |e| e.iter().map(|e| e.map(str::to_owned)).collect()),
-                    None => vec![error; n],
-                }),
-            ),
+            ("error", text(raised(reply).unwrap_or(vec![error; n]))),
             ("_pos", Arc::new(Pos::to_arrow(&pos))),
             ("__fg_h", Arc::new(FixedSizeBinaryArray::try_from_iter(stamps)?)),
         ];
@@ -370,7 +336,7 @@ impl Actor {
     /// Records a routed call as sent: its arguments, its answer and where the answer goes.
     fn take(&mut self, (call, tx): (ActorCall, oneshot::Sender<Msg>)) -> Taken {
         let (bytes, rows) = (call.body.get_array_memory_size(), call.body.num_rows().max(1));
-        let reply = self.session.send_rows(&call.method, bytes, rows);
+        let reply = self.session.send(&call.method, bytes, rows);
         (call.body, reply, tx)
     }
 
@@ -413,20 +379,6 @@ async fn write(logs: &mut Vec<RecordBatch>, sink: &mut dyn Sink) -> Result<Optio
     let batch = lance::deps::datafusion::arrow::compute::concat_batches(&first.schema(), logs.iter())?;
     logs.clear();
     Ok(Some(sink.rows(batch).await?))
-}
-
-/// A call's reply as the route sends it: `Return`, or `Error` with type, message and traceback.
-fn answer(reply: Result<RecordBatch>) -> Msg {
-    match reply {
-        Ok(body) => Msg::Return(Return { row: 0, read: vec![], body }),
-        Err(e) => {
-            let text = e.to_string();
-            let parts: Vec<String> = text.splitn(3, '\n').map(str::to_owned).collect();
-            let [type_name, message, traceback] = <[String; 3]>::try_from(parts)
-                .unwrap_or_else(|_| ["FieldgraphError".into(), text.clone(), String::new()]);
-            Msg::Error { type_name, message, traceback }
-        }
-    }
 }
 
 #[cfg(test)]

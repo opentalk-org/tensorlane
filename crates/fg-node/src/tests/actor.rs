@@ -4,6 +4,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::UInt32Type;
 use arrow_array::{ArrayRef, Int64Array};
 use fg_model::ids::{Key, TableId};
+use fg_model::wire::Return;
 use fg_model::wire::{Call, CallStats};
 use futures::future::BoxFuture;
 use std::sync::Mutex;
@@ -18,9 +19,9 @@ fn actor_limits_and_idle_rules() {
     assert!(s.idle_stop(), "no calls since the last checkpoint");
     let big = BYTES + 1;
     assert!(s.admit(big), "one oversized call proceeds alone");
-    let _first = s.send("step", 10);
+    let _first = s.send("step", 10, 1);
     assert!(!s.admit(big) && s.admit(10));
-    let rest: Vec<_> = (1..CALLS).map(|_| s.send("step", 10)).collect();
+    let rest: Vec<_> = (1..CALLS).map(|_| s.send("step", 10, 1)).collect();
     assert!(!s.admit(1), "at most 64 unanswered calls");
     s.answered(Ok(reply(1)));
     assert!(s.admit(1) && !s.idle_stop(), "a call answered after the checkpoint keeps the process");
@@ -31,7 +32,7 @@ fn actor_limits_and_idle_rules() {
     s.checkpointed("h".repeat(64));
     assert!(s.idle_stop(), "right after a checkpoint reply");
     assert_eq!(s.stop(), Ok(()));
-    s.send("step", 1);
+    s.send("step", 1, 1);
     s.answered(Ok(reply(4)));
     assert_eq!(s.stop(), Err(vec![(CALLS as u64, "step".to_owned())]), "names the unsaved calls");
 }
@@ -39,7 +40,7 @@ fn actor_limits_and_idle_rules() {
 async fn crash_fails_in_flight_calls_and_restarts_from_the_last_link() {
     for resume in [true, false] {
         let mut s = Session::new(resume);
-        let (a, b, c) = (s.send("m", 1), s.send("m", 1), s.send("m", 1));
+        let (a, b, c) = (s.send("m", 1, 1), s.send("m", 1, 1), s.send("m", 1, 1));
         s.answered(Ok(reply(1)));
         s.checkpointed("c".repeat(64));
         s.answered(Ok(reply(2)));
@@ -48,11 +49,11 @@ async fn crash_fails_in_flight_calls_and_restarts_from_the_last_link() {
         assert_eq!((a.await.unwrap().is_ok(), b.await.unwrap().is_ok()), (true, true));
         let state = resume.then(|| "c".repeat(64));
         assert_eq!(restart, Restart { generation: 1, resume: state });
-        let later = s.send("m", 1);
+        let later = s.send("m", 1, 1);
         assert_eq!(s.seq(), 4, "seq continues after the crash");
         s.answered(Ok(reply(5)));
         assert!(later.await.unwrap().is_ok(), "no later call raises for the crash");
-        let cancelled = s.send("m", 1);
+        let cancelled = s.send("m", 1, 1);
         s.cancel();
         assert!(cancelled.await.unwrap().unwrap_err().to_string().contains("cancelled"));
     }

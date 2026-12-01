@@ -264,7 +264,7 @@ impl Limit {
     /// The rows of the next call: the rows per call now, doubled for the call after it while the
     /// last call returned quick, so growth never waits for a call of each size to return.
     pub(crate) fn cut(&self) -> usize {
-        let grow = |now: usize| Some((2 * now).min(MAX_ROWS)).filter(|_| self.growing.load(Relaxed));
+        let grow = |now: usize| self.growing.load(Relaxed).then_some((2 * now).min(MAX_ROWS));
         self.rows.try_update(Relaxed, Relaxed, grow).unwrap_or_else(|now| now)
     }
 

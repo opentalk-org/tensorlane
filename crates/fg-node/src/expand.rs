@@ -311,7 +311,7 @@ impl Driver for Expand {
     }
 
     fn skips(&self, table: TableId) -> std::collections::BTreeSet<fg_model::ids::FileId> {
-        (table == self.parents.spec.over).then(|| self.reuse.skips()).unwrap_or_default()
+        if table == self.parents.spec.over { self.reuse.skips() } else { Default::default() }
     }
 
     fn event<'a>(&'a mut self, ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {

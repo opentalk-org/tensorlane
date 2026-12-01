@@ -128,8 +128,8 @@ async fn a_worker_reaped_elsewhere_never_signals_its_old_group() {
     }
     w.tag.signal(libc::SIGTERM);
     unsafe {
-        libc::kill(other as i32, libc::SIGKILL);
-        libc::waitpid(other as i32, &mut status, 0);
+        libc::kill(other, libc::SIGKILL);
+        libc::waitpid(other, &mut status, 0);
     }
     assert_eq!(libc::WTERMSIG(status), libc::SIGKILL, "the group of a reaped worker got the signal");
 }

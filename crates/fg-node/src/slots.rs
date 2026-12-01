@@ -134,7 +134,7 @@ impl<'a> Slots<'a> {
     /// stays down); the others start at their first call, so a stage that only hits starts none.
     pub(crate) fn starting(n: usize, warm: usize, start: Start) -> Slots<'a> {
         let begun = || tokio::spawn(start().map(|w| w.inspect(|w| _ = w.tag.enter(None))));
-        let slot = |i| Slot { starting: (i < warm).then(&begun), lazy: i >= warm, ..Slot::default() };
+        let slot = |i| Slot { starting: (i < warm).then(begun), lazy: i >= warm, ..Slot::default() };
         let slots: Vec<Slot> = (0..n).map(slot).collect();
         Slots::of(slots.into_iter(), Some(start))
     }

@@ -239,7 +239,7 @@ async def _actor_rows(inbox: Inbox, o: Op, fn, body, call_key: str) -> None:
     one `Return` holds every row's value, or its error (`type_name` message traceback) where it raised."""
     start, columns = time.perf_counter(), inbox.columns(body)
     rows = zip(*columns.values(), strict=True) if columns else [()]  # a call without arguments
-    values, errors = [], []
+    values, types, messages, tracebacks = [], [], [], []
     with _marked(call_key):
         for row in rows:
             for attempt in range(1, o.retries + 1):
@@ -247,13 +247,14 @@ async def _actor_rows(inbox: Inbox, o: Op, fn, body, call_key: str) -> None:
                     out = fn(*row)
                     if type(out) not in _PLAIN and inspect.isawaitable(out):
                         out = await out
-                    values.append(out), errors.append(None)
+                    values.append(out), types.append(None), messages.append(None), tracebacks.append(None)
                     break
                 except Exception as e:  # noqa: BLE001 (a raised call answers with its error)
                     if attempt == o.retries:
-                        err = _error(e)["Error"]
-                        values.append(None), errors.append("\n".join(err.values()))
-    inbox.reply({"Return": {"row": 0}}, {"value": values, "error": errors})
+                        t, m, tb = _error(e)["Error"].values()
+                        values.append(None), types.append(t), messages.append(m), tracebacks.append(tb)
+    raised = {"type_name": types, "message": messages, "traceback": tracebacks}
+    inbox.reply({"Return": {"row": 0}}, {"value": values, **raised})
     inbox.send({"Stats": {"worker_s": time.perf_counter() - start, "gpu_seconds": 0.0}})
 
 

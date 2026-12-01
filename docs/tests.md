@@ -1057,7 +1057,7 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 - `more_ranks_than_rows_still_gives_rank_zero_a_row` — and `Table.result` is rank 0's return.
 - `a_group_no_node_holds_spans_nodes_and_commits_once` (cluster) — ranks that each take a node's CPUs run on two nodes, meet in one all-reduce, and get rows `j mod N` from one reader; rank 1 ends 3 s later, and `o` still gets one version.
 
-`tests/test_actors.py` — **366 lines**
+`tests/test_actors.py` — **374 lines**
 - `test_calls_in_flight_take_no_thread_each` — a handle waits for an idle actor's calls with one thread, however many are sent.
 - `test_a_handle_keeps_only_the_calls_stop_still_needs` — after 300 answered calls a handle holds at most two; with `resume=` it holds the calls since the last answered checkpoint, which `stop` still names.
 - `actor_is_lazy` — `p.actor` starts nothing until the first call. Conformance "Actor laziness".
@@ -1067,6 +1067,7 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 - `calls_run_in_order_and_futures_decode` — replies decode with blobs as `Path`s; a raised method re-raises its type or `RuntimeError`, and the state stays; `result(timeout)` raises `TimeoutError` and the call continues.
 - `call_log_is_a_table_at_its_committed_version` — another job reads the log `[block, seq]` with method, args and reply, which SQL reads as text (`{k: 1}`, `1`); history is in `fg.calls`.
 - `at_most_64_unanswered_sends_and_64_mib_of_arguments` — the 65th send (a batch of calls of one method, or a call alone) blocks until a reply; 10,000 calls of one method go in batches; one oversized call proceeds alone.
+- `a_batch_answers_each_call_with_its_own_value_or_error` — calls of one method sent as one batch each get their own value or raised error (a multi-line message whole); the log has a row per call.
 - `attempts_follow_retries` — with `retries=2`, a call that always fails records two attempts. Conformance "Attempt count".
 - `actor_crash_raises_in_flight_calls_and_restarts_from_its_last_link` (§4 #19) — after a process or node kill, every call in flight raises `FieldgraphError` at once; the actor restarts by itself from its last checkpoint (fresh without `resume=`), so state changes since then are lost; later calls work and none raises for the crash; no log id repeats. Conformance "Actor crash" (approved: no replay, no delayed error).
 - `a_stopped_actor_starts_again_from_its_last_checkpoint` — after `stop()`, the next call starts the actor from its last checkpoint, not from init; each session logs in its own block, so no log id repeats.
@@ -1111,12 +1112,13 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 `crates/fg-logic/src/tests/follow.rs` — **50 lines**
 - `follow_and_loop_refusals` — table: live-live joins, window functions and `LIMIT` over endless op outputs; completion waits inside loops or downstream of endless producers; a call reading its own live output as a stream; a per-row op reading its own table live; init values that add a completion dependency. A GROUP BY over live input is accepted.
 
-`crates/fg-node/src/tests/actor.rs` — **212 lines**
+`crates/fg-node/src/tests/actor.rs` — **264 lines**
 - `actor_limits_and_idle_rules` — 64 calls and 64 MiB of retained arguments; idle stop is allowed only right after a checkpoint or with no calls since it.
 - `crash_fails_in_flight_calls_and_restarts_from_the_last_link` — on process death every pending future fails at once; the restart passes `resume=<last link's checkpoint>` or nothing, under a new generation; `seq` continues; no later call carries an error.
 - `the_log_rows_of_a_round_are_one_fragment` — three calls answered with no checkpoint write their log rows as one batch, at the round's end.
 - `actor_route_calls_retry_per_the_ops_retries` — the worker runs a raising call up to `retries` attempts, each raised one ending with `Stats` alone; the node answers the last attempt's reply or error and its `fg.calls` row counts the attempts.
 - `calls_go_to_the_worker_before_the_oldest_is_answered` — every queued call is sent to the worker while the first is still unanswered (pipelined, `actor.call` at one RTT each).
+- `a_batch_of_calls_is_one_worker_message_one_calls_record_and_a_log_row_per_call` — an `ActorCall` of 3 rows reaches the worker as one message, is answered by one `Return`, writes one `fg.calls` record and log rows at seqs 0, 1, 2; the next seq is 3.
 
 `crates/fg-node/src/tests/ranks.rs` — **132 lines**
 - `a_dead_rank_fails_its_lease_so_the_group_is_relet_even_when_idle` — a rank's process dying while no call is in flight ends its lease `Transient`, without a restart in the lease.
