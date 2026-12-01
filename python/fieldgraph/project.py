@@ -13,7 +13,7 @@ from typing import Any, Self
 
 import pyarrow as pa
 
-from fieldgraph import blob, codec, ir
+from fieldgraph import blob, codec, ir, walker
 from fieldgraph.bind import Column, Op, Table, Value
 
 _DOCKER = re.compile(r"docker://[^@\s]+@sha256:[0-9a-f]{64}")
@@ -147,6 +147,22 @@ class Project:
         self._workers[name] = {"ops": list(ops), "env": env, "cpu": cpu, "gpu": gpu, "memory": memory,
                                "count": count, "hosts": hosts}  # fmt: skip
 
+    def _lock(self, node) -> dict[str, str] | None:
+        """The package versions of the worker that runs `node`'s op, when its `env` is a project
+        directory (its `uv.lock`, as the node builds it); None: this environment. The narrowest
+        listing wins (an op before an `fg.graph`), then the worker name."""
+        groups = {g.name.rpartition("#")[0] for g in node.groups}
+        listed = sorted((getattr(e, "_fg_graph", False), name, w["env"]) for name, w in self._workers.items()
+                        for e in w["ops"] if (e.__qualname__ in groups if getattr(e, "_fg_graph", False)
+                                              else (e.name if isinstance(e, Op) else e) == node.op.name))  # fmt: skip
+        env = listed[0][2] if listed else None
+        if env is None or env.startswith("docker://"):
+            return None
+        try:
+            return walker.lock_versions(pathlib.Path(env) / "uv.lock")
+        except (OSError, ValueError):  # an env that does not build fails its job, naming the env
+            return None
+
     def run(self, *targets: Column | Table | Value, follow: bool = False,
             refresh: Sequence[Op] | Mapping[Op, Table] = (), keep: Sequence[Op] = (), limit: int | None = None,
             name: str | None = None) -> "Job":  # fmt: skip
@@ -166,9 +182,9 @@ class Project:
         options = {"follow": follow, "refresh": [] if sliced else [o.name for o in refresh],
                    "slices": slices, "keep": [o.name for o in keep], "limit": limit, "name": name}  # fmt: skip
         meta = {"targets": [repr(t) for t in targets], "client_host": socket.gethostname()}
-        graph = ir.graph_ir([*targets, *self._yields(targets)], None, ops := [])
-        meta["bundle"], path = blob.bundle(ops)
-        meta["ops"] = list({o.key(None): _op_row(o) for o in ops}.values())
+        graph = ir.graph_ir([*targets, *self._yields(targets)], self._lock, ops := [])
+        meta["bundle"], path = blob.bundle([o for o, _ in ops])
+        meta["ops"] = list({key: _op_row(o, key) for o, key in ops}.values())
         meta["git_commit"], meta["git_dirty_hash"] = blob.git_state()
         for node, _ in json.loads(graph)["nodes"]:  # what this run submits is no longer pending
             col = node.get("Column", {})
@@ -189,7 +205,7 @@ class Project:
             raise ValueError("diagram needs at least one target")
         if any(not isinstance(t, Column | Table | Value) for t in targets):
             raise TypeError("diagram targets are Columns, Tables or Values")
-        return self._rt.diagram(ir.graph_ir(list(targets), None))
+        return self._rt.diagram(ir.graph_ir(list(targets), self._lock))
 
     def job(self, id: str) -> "Job":
         self._rt.job_status(id)
@@ -215,7 +231,7 @@ class Project:
         """`pending=`: the IR (as `run` sends it) of the columns assigned on this handle that no run
         has submitted, which SQL and `get` read as recipes with no cells yet (definitions.md)."""
         refs = [c for t in self._tables.values() for name, c in t._columns.items() if self._sent.get((t.name, name)) is not c._node]  # fmt: skip
-        return {"pending": ir.graph_ir(refs, None)} if refs else {}
+        return {"pending": ir.graph_ir(refs, self._lock)} if refs else {}
 
     def get(self, ref: Value | Column | str) -> Any:
         if not isinstance(ref, Value | Column | str):
@@ -246,10 +262,10 @@ class Project:
         return Actor(self, name, op, m and int(m[1]) * {"s": 1, "m": 60, "h": 3600}[m[2]])
 
 
-def _op_row(o: Op) -> dict:
-    """The `fg.ops` row of an op this run submits, from its walk."""
+def _op_row(o: Op, key: bytes) -> dict:
+    """The `fg.ops` row of an op this run submits under `key`, from its walk."""
     w = o.walk
-    return {"name": o.name, "op_key": o.key(None).hex(), "code_hash": w.code.hex(), "doc": inspect.getdoc(o.fn),
+    return {"name": o.name, "op_key": key.hex(), "code_hash": w.code.hex(), "doc": inspect.getdoc(o.fn),
             "packages": json.dumps(list(w.packages)), "reaches": json.dumps(list(w.reaches))}  # fmt: skip
 
 
@@ -322,7 +338,7 @@ class Actor:
             bound = sig.bind(*args, **kwargs)
             bound.apply_defaults()
             row = codec.encode({k: [v] for k, v in bound.arguments.items()})
-            graph = ir.actor_ir(self._name, self._op, None)
+            graph = ir.actor_ir(self._name, self._op, self._project._lock)
             self._opened = True
             return Future(self._project, self._project._rt.actor_call(self._name, graph, method, row, self._idle))  # fmt: skip
 

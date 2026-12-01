@@ -387,6 +387,7 @@ pub async fn dial_cluster(addr: &str) -> Result<Link> {
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
     let ca = std::env::var("FG_CA").map(PathBuf::from).unwrap_or_else(|_| home.join(".fieldgraph/ca.pem"));
     let ca = std::fs::read(&ca).map_err(|e| Error::Invalid(format!("CA {}: {e}", ca.display())))?;
-    let tls = fg_link::Tls { ca, cert: vec![], key: vec![], stripes: 4, remote: true };
+    let token = std::env::var("FG_TOKEN").ok();
+    let tls = fg_link::Tls { ca, cert: vec![], key: vec![], stripes: 4, remote: true, token };
     Link::dial_tcp(addr, tls).await
 }

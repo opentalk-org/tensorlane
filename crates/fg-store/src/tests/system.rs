@@ -60,15 +60,10 @@ async fn system_provider_rows_from_catalog() -> Result<()> {
     assert_eq!(text(&recipes, "current")[1..], ["false", "true"]);
     assert_eq!(text(&first_columns(&table("tables").await), "type"), ["NULL"], "no cells of the recipe");
     assert!(rows(&catalog, "nope").await?.is_none());
-    let (targets, inputs) = (r#"["t.y"]"#.into(), r#"[{"table":"t","version":1}]"#.into());
-    let (status, submitted, git_commit, workers) =
-        (fg_model::record::JobState::Running, Time(1), None, "{}".into());
-    let (git_dirty_hash, bundle, client_host, ir, error) = (None, None, None, None, None);
-    let (id, name, started, finished, pinned, project_id, options) =
-        (fg_model::ids::JobId(1), None, None, None, false, 1, "{}".into());
-    #[rustfmt::skip]
-    catalog.put_job(&fg_model::record::Job { id, name, status, submitted, started, finished, git_commit,
-        git_dirty_hash, bundle, client_host, pinned, project_id, ir, targets, inputs, options, workers, error }).await?;
+    let crate::catalog::Pool::Lite(pool) = &catalog.pool else { unreachable!() };
+    let job = r#"INSERT INTO jobs (id, status, submitted, pinned, project_id, targets, inputs, options, workers)
+        VALUES ('job-1', 'running', 1, 0, 1, '["t.y"]', '[{"table":"t","version":1}]', '{}', '{}')"#;
+    sqlx::raw_sql(job).execute(pool).await.unwrap();
     let jobs = table("jobs").await;
     let input = jobs.column_by_name("inputs").unwrap().as_list::<i32>().value(0);
     assert_eq!(text(&jobs, "targets"), [r#"[t.y]"#], "a job's targets");

@@ -116,18 +116,7 @@ async fn server(m: &ArgMatches) -> Result<()> {
     let store = m.get_one::<String>("store").expect("required");
     let every = interval(m.get_one::<String>("snapshot-interval").expect("defaulted"))?;
     let mut config = Config::at(store).await?;
-    config.catalog = fg_store::snapshot::recover(config.catalog, &config.store).await?;
-    let (cat, owned) = (config.catalog.clone(), config.store.clone());
     let tls = server_tls()?;
-    // Nodes beat at least once per commit interval, so a short test interval also shortens leases.
-    let beat = config.commit_interval.min(std::time::Duration::from_secs(5));
-    let c_config = fg_coordinator::Config {
-        commit_interval: config.commit_interval,
-        window: 64 << 20,
-        beat,
-        lease_ttl: beat * 3,
-    };
-    let c = fg_coordinator::Coordinator::open(config.store, config.catalog, c_config).await?;
     let listen = std::env::var("FG_LISTEN").unwrap_or_else(|_| LISTEN.into());
     let (host, port) =
         listen.rsplit_once(':').ok_or_else(|| Error::Invalid(format!("FG_LISTEN {listen}")))?;
@@ -138,12 +127,21 @@ async fn server(m: &ArgMatches) -> Result<()> {
     if force {
         eprintln!("fg server: WARNING: --force-takeover takes the store from its coordinator, which stops");
     }
-    let holder = fg_store::lease::Holder {
-        id: coordinator_id()?,
-        addr: clients.addr(),
-        clock: fg_store::lease::wall(),
+    let id = coordinator_id()?;
+    let holder = fg_store::lease::Holder { id, addr: clients.addr(), clock: fg_store::lease::wall() };
+    // Nothing touches the store or the catalog before the lease is held.
+    let lease = std::sync::Arc::new(fg_store::lease::acquire(&config.store, holder, force).await?);
+    config.catalog = fg_store::snapshot::recover(config.catalog, &config.store).await?;
+    let (cat, owned) = (config.catalog.clone(), config.store.clone());
+    // Nodes beat at least once per commit interval, so a short test interval also shortens leases.
+    let beat = config.commit_interval.min(std::time::Duration::from_secs(5));
+    let c_config = fg_coordinator::Config {
+        commit_interval: config.commit_interval,
+        window: 64 << 20,
+        beat,
+        lease_ttl: beat * 3,
     };
-    let lease = std::sync::Arc::new(fg_store::lease::acquire(&owned, holder, force).await?);
+    let c = fg_coordinator::Coordinator::open(config.store, config.catalog, c_config).await?;
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -225,7 +223,8 @@ fn server_tls() -> Result<Tls> {
         std::fs::write(&key_pem, key.serialize_pem()).map_err(io)?;
     }
     let read = |p: &PathBuf| std::fs::read(p).map_err(io);
-    Ok(Tls { ca: read(&ca_pem)?, cert: read(&cert_pem)?, key: read(&key_pem)?, stripes: 4, remote: true })
+    let (ca, cert, key) = (read(&ca_pem)?, read(&cert_pem)?, read(&key_pem)?);
+    Ok(Tls { ca, cert, key, stripes: 4, remote: true, token: None })
 }
 
 /// A secret read from stdin, as the one-row body of its request.

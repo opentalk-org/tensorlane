@@ -148,7 +148,10 @@ fn arg_rule(
     match arg {
         Param::Column { column: c, .. } => {
             let defined = g.nodes.contains_key(&Name::Column { table: table.into(), column: c.clone() });
-            if !defined && !facts.columns.contains_key(&(table.into(), c.clone())) {
+            // Rows this run produces (a writer, an op or a view) have their columns at run time.
+            let produced =
+                sel.run.iter().any(|n| n.table() == Some(table) && !matches!(n, Name::Column { .. }));
+            if !defined && !produced && !facts.columns.contains_key(&(table.into(), c.clone())) {
                 return Err(PlanError::MissingInput { column: format!("{table}.{c}"), by: label(name) });
             }
         }

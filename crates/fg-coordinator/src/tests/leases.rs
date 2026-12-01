@@ -310,3 +310,16 @@ async fn a_failed_write_of_fg_workers_is_retried_on_the_next_beat() {
     };
     fg_testkit::eventually(Duration::from_secs(5), listed).await;
 }
+
+#[tokio::test]
+async fn a_failed_id_refill_is_asked_again_on_the_next_ack() {
+    // lib.rs `refill` swallowed a catalog error as an empty block, after which every block was empty.
+    let (c, s) = coordinator().await;
+    let rpc = Rpc::Append { table: "t".into() };
+    let fg_model::wire::Reply::Write(w) = c.control(rpc, vec![]).await.unwrap().reply else { panic!() };
+    on_catalog(&s, &break_sql("counters")).await;
+    assert_eq!(c.0.refill(w.generation).await, 0..0, "no block while the catalog fails");
+    on_catalog(&s, "DROP TRIGGER no_counters").await;
+    let ids = c.0.refill(w.generation).await;
+    assert_eq!(ids.end - ids.start, 32, "the next ack gets the block it asked for: {ids:?}");
+}

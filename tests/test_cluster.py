@@ -59,11 +59,16 @@ def test_remote_ops_run_over_tls(p, cluster):
     assert p.run(t.h).wait(60).status == "succeeded"
     assert set(p.get(t.h)) == {"node-b"}
     transports = rows(p, "SELECT transport FROM fg.workers WHERE host = 'node-b'")
-    assert transports and all("tls" in r["transport"] for r in transports)
-    # A node certificate made for another token is refused.
-    other = cluster.env("stranger", FG_TOKEN="not-a-token")
-    out = subprocess.run([FG, "sql", "SELECT 1", "--cluster", cluster.clients], env=other, capture_output=True)
-    assert out.returncode != 0
+    assert transports and all(r["transport"] == "tcp+tls" for r in transports)
+    # Once the cluster has tokens, a node joins only with a node token of its own.
+    client, node = cluster.token()["secret"], cluster.token("--node")["secret"]
+    joining = cluster.env("node-x", FG_STORE=cluster.store, FG_TOKEN=client)
+    refused = subprocess.run([FG, "node", "--connect", cluster.nodes], env=joining, capture_output=True, text=True,
+                             timeout=30)  # fmt: skip
+    assert refused.returncode != 0 and "node token" in refused.stderr, refused.stderr
+    joining = cluster.env("node-y", FG_STORE=cluster.store, FG_TOKEN=node)
+    cluster.procs["node-y"] = subprocess.Popen([FG, "node", "--connect", cluster.nodes], env=joining)
+    wait_until(lambda: rows(p, "SELECT id FROM fg.nodes WHERE id = 'node-y' AND alive"), deadline=30)
 
 
 def test_killed_node_work_moves_and_rows_commit_once(p, cluster, tmp_path):
@@ -133,15 +138,19 @@ def test_cancelled_job_never_runs_again_when_its_node_returns(p, cluster):
     assert committed(p) == done  # the fenced gen commits nothing more
 
 
-def test_coordinator_restart_fails_running_jobs(p, cluster):
+def test_coordinator_restart_fails_running_jobs(p, cluster, monkeypatch):
     t = p.table("t", numbers(300))
     t["y"] = fg.op(slow)(t.x)
     job = p.run(t.y)
-    wait_until(lambda: committed(p) > 0, deadline=30)
-    cluster.restart("server")
+    made = cluster.token()
+    done = wait_until(lambda: committed(p), deadline=30)
+    cluster.signal("server", signal.SIGKILL)
+    cluster.server()
+    monkeypatch.setenv("FG_TOKEN", made["secret"])  # the token survived the restart
     q = fg.project(p.name, cluster=cluster.clients)
     assert q.job(job.id).wait(30).status == "failed"
     assert q.sql("SELECT count(*) AS n FROM t").to_pylist() == [{"n": 300}]
+    assert q.sql("SELECT count(y) AS n FROM t").to_pylist()[0]["n"] >= done, "committed outputs stay"
 
 
 def test_catalog_sql_needs_no_node(p, cluster):
@@ -156,7 +165,7 @@ def test_catalog_sql_needs_no_node(p, cluster):
 def test_work_goes_only_to_nodes_on_the_cluster_version(p, cluster):
     cluster.signal("node-b", signal.SIGKILL)
     cluster.procs["node-c"] = subprocess.Popen(
-        [FG, "node", "--connect", cluster.nodes], env=cluster.env("node-c", FG_VERSION="0.0.1")
+        [FG, "node", "--connect", cluster.nodes], env=cluster.env("node-c", FG_STORE=cluster.store, FG_VERSION="0.0.1")
     )
     wait_until(lambda: rows(p, "SELECT version FROM fg.nodes WHERE id = 'node-c'"), deadline=30)
     t = p.table("t", numbers(20))

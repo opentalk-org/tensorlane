@@ -304,22 +304,14 @@ impl Cell {
         let (flushed, errors) = {
             let shared = self.shared();
             let mut out = shared.out.lock().unwrap();
+            let Out { writers, flushed, errors } = &mut *out;
             if all {
-                let mut runs = vec![];
-                for (w, col) in out.writers.iter_mut().zip(&shared.columns) {
-                    let recipe = col.stage.recipe();
-                    runs.extend(
-                        w.iter_mut()
-                            .map(Writer::round)
-                            .collect::<Result<Vec<_>>>()?
-                            .into_iter()
-                            .flatten()
-                            .map(|f| (f, recipe)),
-                    );
+                for (w, col) in writers.iter_mut().zip(&shared.columns) {
+                    let runs = w.as_mut().map(Writer::round).transpose()?.into_iter().flatten();
+                    flushed.extend(runs.map(|f| (f, col.stage.recipe())));
                 }
-                out.flushed.extend(runs);
             }
-            (std::mem::take(&mut out.flushed), std::mem::take(&mut out.errors))
+            (std::mem::take(flushed), std::mem::take(errors))
         };
         for ((run, refs), recipe) in flushed {
             sink.cells(run, &refs, recipe).await?;
@@ -353,10 +345,8 @@ impl Driver for Cell {
                     for at in (0..batch.num_rows()).step_by(self.slice) {
                         let rows = batch.slice(at, self.slice.min(batch.num_rows() - at));
                         let (shared, edge, start) = (shared.clone(), edge.clone(), start.take());
-                        let work = {
-                            let shared = shared.clone();
-                            async move { shared.compute(rows).await }
-                        };
+                        let work = (shared.clone(), rows);
+                        let work = async move { work.0.compute(work.1).await };
                         let permit = self.permit(sink).await?;
                         self.order.spawn(permit, work, move |stages| {
                             Box::pin(async move {

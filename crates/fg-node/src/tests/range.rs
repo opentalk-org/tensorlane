@@ -202,13 +202,17 @@ async fn range_driver_closes_links_and_restarts_after_one() {
     assert_eq!(w.0.lock().unwrap()[1].args.column(1).as_binary::<i64>().value(0), 4i64.to_le_bytes());
     // A later run from link 0 over the same rows hits every stored link (the first one too)
     // without a call; with `refresh` it recomputes link 0 to the same state, then the rest hit.
-    // Fed in one batch, each stored link reads only the rows up to its spans.
-    for (refresh, chunk) in [(false, 1), (true, 1), (false, 6)] {
+    // Fed in one batch, each stored link reads only the rows up to its spans; a link whose rows
+    // passed the hold still checks the next one.
+    let one = pass::size(&Event::Rows { input: 0, batch: rows(&[1]), file: FileId(0) });
+    for (refresh, chunk, hold) in
+        [(false, 1, HOLD), (true, 1, HOLD), (false, 6, HOLD), (true, 1, one * 3 / 2)]
+    {
         let (w, from_0) = (
             Arc::new(Worker::default()),
             Start { call_key: Key([1; 16]), block: 7, from: 0, links: links.clone() },
         );
-        let again = run(&w, from_0, 1, (chunk, HOLD, refresh)).await;
+        let again = run(&w, from_0, 1, (chunk, hold, refresh)).await;
         assert_eq!((again.links().len(), w.0.lock().unwrap().len()), (refresh as usize, refresh as usize));
         assert_eq!(again.outs("Void").len(), refresh as usize * 2, "stored link 0's rows go only on refresh");
         assert!(again.outs("Chain")[0].contains("Returned"));

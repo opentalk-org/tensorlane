@@ -211,14 +211,15 @@ impl Shared {
     /// lacks. A job with nothing to compute ends at once and skips preflight (it needs no worker).
     pub(crate) async fn submit(self: &Arc<Self>, submit: &Submit) -> Result<JobId, ControlError> {
         let plan = facts::plan(&self.store, &self.catalog, &self.facts, &submit.ir, &submit.options).await?;
-        let mut outputs: BTreeMap<String, Vec<Name>> = BTreeMap::new();
+        // A lease per output table, and per writer (each writes under its own rank).
+        let mut outputs: BTreeMap<(String, Option<&Name>), Vec<Name>> = BTreeMap::new();
         for name in &plan.selection.run {
             let table = name.table().ok_or_else(|| Error::Invalid("values run from MVP 3 on".into()))?;
-            outputs.entry(table.to_owned()).or_default().push(name.clone());
+            let writer = matches!(name, Name::Writer { .. }).then_some(name);
+            outputs.entry((table.to_owned(), writer)).or_default().push(name.clone());
         }
-        let mut targets = vec![];
-        let mut ops = BTreeMap::new();
-        for (table, names) in outputs {
+        let (mut targets, mut ops) = (vec![], BTreeMap::new());
+        for ((table, _), names) in outputs {
             let t = self.output(&table, &names).await?;
             let recipe = |n: &Name| match (n, plan.graph.nodes.get(n)) {
                 (Name::Column { column, .. }, Some(node @ Node::Column { op, constants, .. })) => {
@@ -382,8 +383,7 @@ impl Shared {
         Ok(grants)
     }
 
-    /// The output table of `names`: a view's or writers' table is created on first use; a
-    /// column's table must exist.
+    /// The output table of `names`: a view's or writers' is created on first use; a column's exists.
     async fn output(&self, table: &str, names: &[Name]) -> Result<TableId> {
         match names.iter().find(|n| !matches!(n, Name::Column { .. })) {
             Some(Name::View(_)) => self.catalog.table(table, TableKind::View).await,

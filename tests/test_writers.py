@@ -96,9 +96,9 @@ def test_writer_type_conflict_fails_naming_both(p):
     with pytest.raises(ValueError, match=r"(?s)merged.*\bx\b") as e:
         p.run(out)
     assert "a" in str(e.value) and "c" in str(e.value), "the error names both writers"
-    p.table("one", a)
+    p.table("one", p.table("two"))
     with pytest.raises(ValueError, match="copies itself"):
-        p.run(p.table("a", p.table("one")))
+        p.run(p.table("two", p.table("one")))
 
 
 def test_copied_row_joins_back_to_its_source_by_parent(p):

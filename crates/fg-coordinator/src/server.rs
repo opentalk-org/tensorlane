@@ -22,6 +22,9 @@ use tokio::sync::broadcast::error::RecvError;
 
 pub(crate) async fn serve_client(s: &Arc<Shared>, link: Link) -> Result<()> {
     let link = Arc::new(link);
+    if let Err(why) = crate::preflight::admit(s, &link, false).await {
+        return crate::preflight::refuse(&link, &why).await;
+    }
     while let Some(stream) = link.accept().await {
         let s = s.clone();
         tokio::spawn(async move { route(&s, stream).await });
@@ -31,6 +34,9 @@ pub(crate) async fn serve_client(s: &Arc<Shared>, link: Link) -> Result<()> {
 
 pub(crate) async fn serve_node(s: &Arc<Shared>, link: Link) -> Result<()> {
     let link = Arc::new(link);
+    if let Err(why) = crate::preflight::admit(s, &link, true).await {
+        return crate::preflight::refuse(&link, &why).await;
+    }
     let node = s.fleet.lock().unwrap().join(link.clone());
     s.place_waiting().await;
     while let Some(stream) = link.accept().await {

@@ -245,7 +245,9 @@ impl Range {
     /// The events sent but not read, from `held` (whole rows, where `sent` keeps only hashes);
     /// `None` when they are not all in memory.
     pub(super) fn unread(&self) -> Option<VecDeque<Event>> {
-        let Some(run) = &self.run else { return Some(VecDeque::new()) };
+        let Some(run) = self.run.as_ref().filter(|r| !r.sent.is_empty() || !r.over.is_empty()) else {
+            return Some(VecDeque::new());
+        };
         let (held, _) = self.held.as_ref().filter(|_| run.over.is_empty())?;
         let mut skip: BTreeMap<u32, usize> = BTreeMap::new();
         for (ev, by) in held.iter().map(|e| (e, 1)).chain(run.sent.iter().map(|e| (e, -1))) {

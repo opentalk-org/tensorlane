@@ -67,8 +67,11 @@ def exec_spec(o: Op, cost: str | None) -> dict:
             "profile": o.profile}  # fmt: skip
 
 
+Locks = Callable[[_Node], dict[str, str] | None] | None  # the worker lock each op node keys with
+
+
 class _Graph:
-    def __init__(self, lock: dict[str, str] | None):
+    def __init__(self, lock: Locks):
         self.lock, self.nodes, self.targets, self.groups, self.wired, self.ops = (
             lock,
             {},
@@ -96,9 +99,13 @@ class _Graph:
         elif m[1] in m[0]._columns:
             self.add_column(self.table(m[0]), m[1], m[0]._columns[m[1]]._node, "Stored")
 
+    def key(self, node: _Node) -> bytes:
+        return node.op.key(self.lock(node) if self.lock else None)
+
     def op(self, node: _Node, cost: str | None = None) -> dict:
-        o = self.ops[o.name] = node.op
-        spec = {"name": o.name, "op_key": o.key(self.lock).hex(), "lang": "python", "entry": o.entry,
+        o, key = node.op, self.key(node)
+        self.ops[o.name] = o, key
+        spec = {"name": o.name, "op_key": key.hex(), "lang": "python", "entry": o.entry,
                 "exec": exec_spec(o, cost)}  # fmt: skip
         if o.is_class and o.init:  # sent once per worker process as its `Init`
             spec["init"] = {k: self.param(None, _param(v, k)) for k, v in sorted(o.init.items())}
@@ -137,7 +144,7 @@ class _Graph:
         its recipe (op key); an op-output table is its call site (input table, op name and
         arguments), so a code edit continues the same chain."""
         keyed = _json(self.params(table, node, keyed=True))
-        who = node.op.key(self.lock) if tag == b"fg-unstored" else f"{table or ''}\0{node.op.name}".encode()
+        who = self.key(node) if tag == b"fg-unstored" else f"{table or ''}\0{node.op.name}".encode()
         return "_" + walker.derive(tag, who, node.constants, keyed).hex()
 
     def column(self, table: str, c: Column) -> str:
@@ -156,7 +163,11 @@ class _Graph:
 
     def table(self, t: Table) -> str:
         """A table's name; an unnamed op output or `Table.of` view enters under a derived one."""
-        if t.name is not None:
+        if t.name is not None:  # with its writers: a reader of an unlisted one reads it (or is refused)
+            for source, (ref, column) in t._writers.items():
+                if ("Writer", t.name, source) not in self.nodes:
+                    self.table(ref) if isinstance(ref, Table) else self.column(self.table(ref._table), ref)
+                    self.add(("Writer", t.name, source), {"Writer": {"column": column}}, t._groups)
             return t.name
         if t._of is not None:
             src, tag = self.table(t._of[0]), t._of[1]
@@ -184,9 +195,6 @@ class _Graph:
             self.add(
                 ("View", name), {"View": {"sql": t._view, "params": _json(t._params).decode()}}, t._groups
             )
-        for source, (ref, column) in t._writers.items():
-            self.table(ref) if isinstance(ref, Table) else self.column(self.table(ref._table), ref)
-            self.add(("Writer", name, source), {"Writer": {"column": column}}, t._groups)
         return name
 
     def target(self, t: Column | Table | Value) -> None:
@@ -210,8 +218,9 @@ class _Graph:
         return _json(out)
 
 
-def graph_ir(targets: list, lock: dict[str, str] | None, ops: list[Op] | None = None) -> bytes:
-    """The IR of `p.run` and `p.diagram` over the targets; `ops` collects the ops it runs."""
+def graph_ir(targets: list, lock: Locks, ops: list[tuple[Op, bytes]] | None = None) -> bytes:
+    """The IR of `p.run` and `p.diagram` over the targets; `ops` collects the ops it runs and
+    their keys."""
     g = _Graph(lock)
     for t in targets:
         g.target(t)
@@ -228,7 +237,7 @@ def source(ref: Table | Column) -> tuple[str, str | None]:
     return table, g.column(table, ref)
 
 
-def actor_ir(name: str, op: Op, lock: dict[str, str] | None) -> bytes:
+def actor_ir(name: str, op: Op, lock: Locks) -> bytes:
     """The IR of `ActorOpen`: one Actor node whose params are the class's init arguments."""
     g = _Graph(lock)
     init = dict(op.init or {})

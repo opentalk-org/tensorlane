@@ -52,7 +52,10 @@ async fn store_lease_by_conditional_put() -> Result<()> {
     assert!(denied(b.renew().await), "a forced takeover fences the old holder");
     c.release().await?;
     b.release().await?;
-    take(&store, &clock, "d", false).await?.check()?;
+    let d = Arc::new(take(&store, &clock, "d", false).await?);
+    d.check()?;
+    clock.advance(TTL - MARGIN); // no renewal in time: the heartbeat ends and its server stops
+    assert!(denied::<()>(Err(d.heartbeat().await)), "the heartbeat returns once commits must stop");
     Ok(())
 }
 

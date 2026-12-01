@@ -8,7 +8,8 @@
 //! waits on a round trip below that.
 //!
 //! The listener asks for a client certificate signed by `ca` but accepts none; the peer's token
-//! is the common name of the certificate it presented.
+//! is the common name of the certificate it presented, else the token the hello carries: with
+//! bit 7 of the stripe count set, a u16 length and the token's bytes follow the 10 bytes.
 
 use crate::stream::{Half, Item};
 use crate::{Accept, Faults, Link, Listener, Out, Writer, carrier_unix, lost};
@@ -33,6 +34,8 @@ pub struct Tls {
     pub key: Vec<u8>,
     pub stripes: u8,
     pub remote: bool,
+    /// The dialer's token (`FG_TOKEN`), sent in each stripe's hello.
+    pub token: Option<String>,
 }
 
 /// Who is on the other end of a link.
@@ -43,6 +46,9 @@ pub struct Peer {
 }
 
 const HELLO: usize = 10;
+/// The stripe count's flag for a token after the hello.
+const TOKEN: u8 = 0x80;
+const TOKEN_MAX: usize = 1024;
 /// How long a stripe may take to arrive and say hello.
 const JOIN: Duration = Duration::from_secs(10);
 /// Keepalive idle, interval, probes and user timeout: loopback, remote (architecture §4).
@@ -58,16 +64,23 @@ impl Link {
         let name =
             ServerName::try_from(host.to_owned()).map_err(|e| Error::Invalid(format!("{addr}: {e}")))?;
         let (nonce, n) = (RandomState::new().hash_one(Instant::now()), tls.stripes.clamp(1, 64));
+        let token = tls.token.clone().unwrap_or_default().into_bytes();
+        if token.len() > TOKEN_MAX {
+            return Err(Error::Invalid(format!("a token is at most {TOKEN_MAX} bytes")));
+        }
         let mut dials = JoinSet::new();
         for i in 0..n {
-            let (connector, name, addr) = (connector.clone(), name.clone(), addr.to_owned());
+            let (connector, name, addr, token) =
+                (connector.clone(), name.clone(), addr.to_owned(), token.clone());
             dials.spawn(async move {
                 let tcp = TcpStream::connect(&addr).await.map_err(lost)?;
                 options(&tcp, tls.remote).map_err(lost)?;
                 let mut s = connector.connect(name, tcp).await.map_err(lost)?;
-                let mut hello = [0; HELLO];
-                hello[..8].copy_from_slice(&nonce.to_le_bytes());
-                hello[8..].copy_from_slice(&[i, n]);
+                let mut hello = nonce.to_le_bytes().to_vec();
+                hello.extend([i, n | if token.is_empty() { 0 } else { TOKEN }]);
+                if !token.is_empty() {
+                    hello.extend((token.len() as u16).to_le_bytes().into_iter().chain(token));
+                }
                 s.write_all(&hello).await.map_err(lost)?;
                 s.flush().await.map_err(lost)?;
                 Ok::<_, Error>((i, Box::new(s) as Box<dyn Conn>))
@@ -121,14 +134,22 @@ async fn gather(socket: TcpListener, acceptor: TlsAcceptor, remote: bool, tx: mp
             let stripe = tokio::time::timeout(JOIN, async {
                 options(&tcp, remote)?;
                 let mut s = acceptor.accept(tcp).await?;
-                let token = s.get_ref().1.peer_certificates().and_then(|c| common_name(c.first()?));
+                let cert = s.get_ref().1.peer_certificates().and_then(|c| common_name(c.first()?));
                 let mut hello = [0; HELLO];
                 s.read_exact(&mut hello).await?;
+                let mut token = vec![];
+                if hello[9] & TOKEN != 0 {
+                    let mut len = [0; 2];
+                    s.read_exact(&mut len).await?;
+                    token.resize((u16::from_le_bytes(len) as usize).min(TOKEN_MAX), 0);
+                    s.read_exact(&mut token).await?;
+                }
+                let token = cert.or_else(|| String::from_utf8(token).ok().filter(|t| !t.is_empty()));
                 Ok::<_, std::io::Error>((s, hello, token))
             });
             let Ok(Ok((s, hello, token))) = stripe.await else { return };
             let nonce = u64::from_le_bytes(hello[..8].try_into().unwrap());
-            let (i, n) = (hello[8] as usize, hello[9] as usize);
+            let (i, n) = (hello[8] as usize, (hello[9] & !TOKEN) as usize);
             let conns = {
                 let mut groups = groups.lock().unwrap();
                 let group = groups.entry(nonce).or_insert_with(|| (Instant::now(), vec![], token));

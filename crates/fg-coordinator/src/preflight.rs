@@ -6,6 +6,8 @@
 //!   node connected yet this is only a warning: one may still join.
 //! - Placement matching (`fits`, `place`) is shared with lease placement.
 //! - A worker whose environment is pinned to a local working directory names one that exists.
+//!
+//! Admission, before any stream of a TCP link: its token (`admit`).
 
 use fg_logic::ir::{GraphSpec, Param};
 use fg_model::rpc::WorkerDef;
@@ -141,6 +143,37 @@ pub fn failures(findings: &[Finding]) -> Option<String> {
         })
         .collect();
     (!fails.is_empty()).then(|| format!("preflight: {}", fails.join("; ")))
+}
+
+/// A TCP link's token check: any link while the cluster has no tokens; else a live token, and a
+/// node token for a node. Links inside this machine (no peer address) need none.
+pub(crate) async fn admit(
+    s: &std::sync::Arc<crate::Shared>,
+    link: &fg_link::Link,
+    node: bool,
+) -> std::result::Result<(), String> {
+    let peer = link.peer();
+    let tokens =
+        s.catalog.rows::<fg_model::fleet::Token>(Default::default()).await.map_err(|e| e.to_string())?;
+    if peer.addr.is_empty() || tokens.is_empty() {
+        return Ok(());
+    }
+    let secret = peer.token.ok_or("this cluster needs a token: set FG_TOKEN")?;
+    let id = fg_store::auth::token_id(&secret).ok_or("a token is <id>.<secret>")?;
+    let row = tokens.iter().find(|t| t.id == id).ok_or_else(|| format!("unknown token {id}"))?;
+    let grant = fg_store::auth::open(row, &secret).map_err(|e| e.to_string())?;
+    match node && grant.kind != fg_model::rpc::TokenKind::Node {
+        true => Err(format!("token {id} is not a node token: a node joins with a node token")),
+        false => Ok(()),
+    }
+}
+
+/// Fails every stream the refused peer opens, with why.
+pub(crate) async fn refuse(link: &fg_link::Link, why: &str) -> fg_model::Result<()> {
+    while let Some(stream) = link.accept().await {
+        stream.fail(&format!("permission denied: {why}")).await;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

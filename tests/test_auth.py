@@ -91,7 +91,7 @@ def test_node_policy_decides_hosts_variables_and_op_versions(cluster, monkeypatc
     policy.write_text('ops = ["env_var"]\nvariables = ["ALLOWED"]\n')
     cluster.signal("node-b", 9)
     node_token = token(cluster, "--node", "--policy", str(policy))
-    env = cluster.env("node-b", FG_TOKEN=node_token, ALLOWED="yes", FORBIDDEN="no")
+    env = cluster.env("node-b", FG_STORE=cluster.store, FG_TOKEN=node_token, ALLOWED="yes", FORBIDDEN="no")
     cluster.procs["node-b"] = subprocess.Popen([FG, "node", "--connect", cluster.nodes, "--policy", str(policy)],
                                                env=env)  # fmt: skip
     p = fg.project("pol", cluster=cluster.clients)

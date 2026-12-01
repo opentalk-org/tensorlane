@@ -185,6 +185,11 @@ impl Intake {
         g.asking = false;
     }
 
+    /// A refill failed: the next ack that finds one due asks again.
+    pub(crate) fn unask(&mut self, g_id: GenId) {
+        self.gens.get_mut(&g_id).into_iter().for_each(|g| g.asking = false);
+    }
+
     pub fn grant(&self, g_id: GenId) -> Option<&IdGrant> {
         self.gens.get(&g_id).map(|g| &g.grant)
     }

@@ -42,7 +42,7 @@ fn shape_refusal_rules() {
         (|g, _, _| rows(g, "y", None, Some("k"), None), "written by a by= op"),
         (|g, _, _| g.write("y", "t"), "written by writers"),
         (|g, _, f| costly(g, f, true), "op cost batches by cost column n"),
-        (|g, _, f| costly(g, f, false), "the writers of m"),
+        (|g, _, f| costly(g, f, false), "the writers t and u of m"),
         (|g, _, _| [("a", "b"), ("b", "a")].iter().for_each(|(t, s)| g.write(t, s)), "table a copies itself"),
     ];
     for (i, (change, want)) in cases.iter().enumerate() {

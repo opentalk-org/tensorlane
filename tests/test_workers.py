@@ -6,17 +6,11 @@ import sys
 import textwrap
 from pathlib import Path
 
-import fieldgraph as fg
 import pytest
 from conftest import wait_until
+from env_ops import interpreter, pid, six_version
 
-
-def pid(x: int) -> int:
-    return os.getpid()
-
-
-def interpreter(x: int) -> str:
-    return sys.executable
+import fieldgraph as fg
 
 
 def version(x: int) -> list[int]:
@@ -109,6 +103,17 @@ def test_env_dir_builds_once_per_machine(p, tmp_path, store):
     p.worker("w2", ops=["again"], env=env)
     assert p.run(t.c).wait(60).status == "succeeded"
     assert set(p.get(t.c)) == {python} and envs_built(store)[0].stat().st_mtime_ns == stamp
+
+
+def test_an_env_worker_keys_its_ops_with_its_lock(p, tmp_path):
+    t = p.table("t", numbers(2))
+    t["v"] = fg.op(six_version)(t.x)
+    assert p.run(t.v).wait(60).status == "succeeded"
+    p.worker("w", ops=["six_version"], env=str(env_dir(tmp_path / "env", '"six==1.16.0"')))
+    assert p.run(t.v).wait(120).status == "succeeded"
+    assert p.get(t.v) == ["1.16.0"] * 2, "the env's six version is a new key, so the cells recompute"
+    keys = p.sql("SELECT DISTINCT op_key FROM fg.ops WHERE name = 'six_version'").to_pylist()
+    assert len(keys) == 2
 
 
 def test_env_that_does_not_build_fails_the_job_with_the_reason(p, tmp_path):

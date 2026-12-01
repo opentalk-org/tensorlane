@@ -214,3 +214,20 @@ async fn a_lease_ends_once_its_drivers_are_done_though_its_input_is_open() {
     );
     drop(feed);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_row_holds_back_only_its_slice() {
+    // Two calls in flight make slices of two rows; row 4 holds its call until `go`.
+    let ((mut st, batch), (go, gate)) =
+        (rows(&[(5, 0, 1), (5, 1, 2), (5, 2, 4), (5, 3, 5)]), std::sync::mpsc::channel());
+    let gate = Arc::new(std::sync::Mutex::new(gate));
+    let f = move |x: &[i64]| (x == [4] && gate.lock().unwrap().recv().is_ok(), double(x)).1;
+    st.slots = 2;
+    let links = vec![worker(&Faults::default(), f.clone()).await, worker(&Faults::default(), f).await];
+    let (tx, mut out, _c, _) = start(vec![(st, links)], store()).await;
+    tx.send(Msg::Rows { batch, file: FileId(5) }).await.unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(5), next(&mut out)).await;
+    assert_eq!(first.expect("the slice ahead of a slow row goes out"), [1, 2]);
+    go.send(()).unwrap();
+    assert_eq!(next(&mut out).await, [4, 5]);
+}

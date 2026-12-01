@@ -1,9 +1,11 @@
 """Store ownership and catalog recovery on a cluster (MVP 5): the store lease, snapshots, restore."""
 
 import json
+import os
 import signal
 import sqlite3
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -16,6 +18,12 @@ pytestmark = [pytest.mark.cluster_only, pytest.mark.mvp(5)]
 
 def numbers(lo: int, hi: int) -> list[dict]:
     return [{"id": str(i), "x": i} for i in range(lo, hi)]
+
+
+def hold(x: int, gate: str) -> int:
+    while not os.path.exists(gate):
+        time.sleep(0.01)
+    return x
 
 
 def double(x: int) -> int:
@@ -52,12 +60,20 @@ def owner_token(cluster) -> str:
     return json.loads(out.stdout)["secret"]
 
 
-def test_second_coordinator_is_refused_with_the_holders_identity(cluster):
+def test_second_coordinator_is_refused_with_the_holders_identity(cluster, tmp_path):
+    p, gate = cluster.project(), tmp_path / "gate"
+    t = p.table("t", numbers(0, 3))
+    t["h"] = fg.op(hold)(t.x, str(gate))
+    job = p.run(t.h)
     env = cluster.env("other", FG_LISTEN="127.0.0.1:0")
     cmd = [FG, "server", "--store", cluster.store]
     out = subprocess.run(cmd, check=False, env=env, capture_output=True, text=True, timeout=30)
     assert out.returncode != 0
     assert "owned by coordinator" in out.stderr and cluster.clients in out.stderr, out.stderr
+    status = p.sql(f"SELECT status FROM fg.jobs WHERE id = '{job.id}'").to_pylist()
+    assert status == [{"status": "running"}], "the refused server changed nothing"
+    gate.touch()
+    assert job.wait(30).status == "succeeded"
     proc = subprocess.Popen([*cmd, "--force-takeover"], env=env, stderr=subprocess.PIPE, text=True)
     try:
         line = within(proc.stderr.readline, deadline=20)

@@ -31,7 +31,9 @@ def serve(m, *calls, seed=1):
     """Serves `(name, args, *stream messages)` calls concurrently; returns their replies but Stats."""
     meta = {"op_key": "07" * 16, "seed": seed, "lang": "python", "instance": None, "method": None, "tmpdir": ""}  # fmt: skip
     msgs = [iter([encode({"Call": {**meta, "call_key": f"{i:032x}", "entry": f"{m.__name__}:{name}",
-                                   "streams": ["xs"] * bool(rest)}}, codec.encode(args)), *rest, None])
+                                   "streams": ["xs"] * bool(rest),
+                                   "batch": getattr(getattr(m, name, None), "batch", None) is not None}},
+                         codec.encode(args)), *rest, None])
             for i, (name, args, *rest) in enumerate(calls)]  # fmt: skip
     sent = [[] for _ in calls]
     streams = iter([(lambda c=c: next(c), s.append) for c, s in zip(msgs, sent, strict=True)])

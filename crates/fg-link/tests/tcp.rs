@@ -21,8 +21,8 @@ fn tls(stripes: u8) -> (Tls, Tls) {
     };
     let ((cert, key), (ccert, ckey)) = (issue("127.0.0.1", "server"), issue("client", "token"));
     let ca = ca.pem().into_bytes();
-    let server = Tls { ca: ca.clone(), cert, key, stripes, remote: false };
-    (server, Tls { ca, cert: ccert, key: ckey, stripes, remote: false })
+    let server = Tls { ca: ca.clone(), cert, key, stripes, remote: false, token: None };
+    (server, Tls { ca, cert: ccert, key: ckey, stripes, remote: false, token: None })
 }
 
 fn batch(values: impl IntoIterator<Item = i64>) -> Msg {

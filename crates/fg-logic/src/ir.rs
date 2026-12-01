@@ -342,7 +342,7 @@ impl GraphSpec {
         deps
     }
 
-    /// Targets run; unstored prerequisites run inside their consumers; unlisted stored producers
+    /// Targets run; unstored and unnamed prerequisites run for their consumers; unlisted stored producers
     /// are read, not run, except inside a listed member's group (`view::expand_groups`).
     pub fn select(&self) -> Selection {
         let names = |t: &Target| match t {
@@ -357,7 +357,9 @@ impl GraphSpec {
         let mut stack: Vec<Name> = listed.iter().cloned().collect();
         while let Some(name) = stack.pop() {
             let node = self.nodes.get(&name);
-            let unstored = matches!(node, Some(Node::Column { store: Store::Unstored, .. }));
+            // An unnamed op output or `Table.of` view (a derived `_` name) runs with its consumer.
+            let unnamed = matches!(&name, Name::Rows(t) | Name::View(t) if t.starts_with('_'));
+            let unstored = unnamed || matches!(node, Some(Node::Column { store: Store::Unstored, .. }));
             if !(listed.contains(&name) || unstored) {
                 sel.read.insert(name);
             } else if sel.run.insert(name.clone()) {

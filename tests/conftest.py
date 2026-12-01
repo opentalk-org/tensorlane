@@ -4,6 +4,7 @@
 (MVP 2). Tests import `wait_until`, `within`, `run_script`, `start_script` and `requires_gpu` from here.
 """
 
+import json
 import os
 import queue
 import re
@@ -89,6 +90,7 @@ class Cluster:
 
     def __init__(self, root: Path, nodes=("node-a", "node-b")):
         self.root, self.procs, self.homes, self.name = root, {}, {}, f"p{uuid.uuid4().hex[:8]}"
+        self.owner: dict = {}
         self.store = str(root / "store")
         self.server()
         for name in nodes:
@@ -98,7 +100,9 @@ class Cluster:
     def env(self, name: str, **extra) -> dict[str, str]:
         home = self.homes.setdefault(name, self.root / name)
         home.mkdir(parents=True, exist_ok=True)
-        base = {"HOME": str(home), "FG_HOST": name, "FG_STORE": self.store, "FG_COMMIT_INTERVAL_MS": "200"}
+        base = {"HOME": str(home), "FG_HOST": name, "FG_COMMIT_INTERVAL_MS": "200"}
+        if name == "owner" and self.owner:
+            base["FG_TOKEN"] = self.owner["secret"]
         return {**os.environ, **base, **extra}
 
     def server(self, *flags: str) -> None:
@@ -113,7 +117,7 @@ class Cluster:
         threading.Thread(target=proc.stderr.read, daemon=True).start()
 
     def start(self, name: str) -> subprocess.Popen:
-        proc = subprocess.Popen([FG, "node", "--connect", self.nodes], env=self.env(name))
+        proc = subprocess.Popen([FG, "node", "--connect", self.nodes], env=self.env(name, FG_STORE=self.store))
         self.procs[name] = proc
         return proc
 
@@ -128,6 +132,19 @@ class Cluster:
 
     def project(self, name: str | None = None) -> "fg.Project":
         return fg.project(name or self.name, cluster=self.clients)
+
+    def token(self, *flags: str) -> dict:
+        """`fg token create FLAGS`: `{"id", "secret"}`. The first call also makes `self.owner`, the
+        owner token the later ones (and `fg` commands that pass `self.env("owner")`) present."""
+        if not self.owner:
+            self.owner = self.create_token("--owner")
+        return self.create_token(*flags)
+
+    def create_token(self, *flags: str) -> dict:
+        cmd = [FG, "token", "create", *flags, "--cluster", self.clients, "--json"]
+        out = subprocess.run(cmd, env=self.env("owner"), capture_output=True, text=True, timeout=30)
+        assert out.returncode == 0, out.stderr
+        return json.loads(out.stdout)
 
     def sql_nodes(self) -> int:
         p = self.project()

@@ -14,6 +14,7 @@ import builtins
 import dataclasses
 import functools
 import importlib.metadata
+import importlib.util
 import inspect
 import pathlib
 import re
@@ -80,6 +81,17 @@ def _kind(module: types.ModuleType) -> str:
         return "stdlib"
     parts = pathlib.Path(getattr(module, "__file__", None) or "").parts
     return "package" if top == "fieldgraph" or {"site-packages", "dist-packages"} & set(parts) else "project"
+
+
+def _imports(tree: ast.AST) -> set[str]:
+    """The top-level modules a body imports by absolute name."""
+    names = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            names |= {a.name.partition(".")[0] for a in n.names}
+        elif isinstance(n, ast.ImportFrom) and not n.level and n.module:
+            names.add(n.module.partition(".")[0])
+    return names
 
 
 def _dist(module: types.ModuleType) -> str:
@@ -208,6 +220,14 @@ class _Walker:
         for chain in _chains(tree):
             if chain[0] not in local:
                 self.chain(scope, chain)
+        for top in _imports(tree):  # an import inside the body binds a local, which chains skip
+            if top in sys.modules:
+                self.value(sys.modules[top])
+            elif (spec := importlib.util.find_spec(top)) is not None:  # classified unimported
+                (unloaded := types.ModuleType(top)).__file__ = spec.origin
+                self.value(unloaded)
+            else:  # not installed here: only the worker's lock has it
+                self.packages.add(_norm(top))
         if isinstance(obj, type):
             for base in obj.__bases__:
                 if base is not object:

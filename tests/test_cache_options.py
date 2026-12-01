@@ -311,7 +311,7 @@ def test_cell_computed_on_a_slice_hits_for_the_full_table(p, tmp_path):
     op = fg.op(v1, name="f")
     low = p.view("low", "SELECT _id, x FROM t WHERE x < 3")
     low["y"] = op(low.x, log)
-    ok(p.run(low.y))
+    ok(p.run(low))
     t["y"] = op(t.x, log)
     ok(p.run(t.y, limit=6))
     assert sorted(lines(log)) == sorted([f"v1:{i}" for i in range(6)]), "the view's cells hit"

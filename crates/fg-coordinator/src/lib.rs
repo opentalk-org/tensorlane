@@ -272,12 +272,22 @@ impl Shared {
         }
     }
 
-    /// A new id block for `generation`, granted on an ack.
+    /// A new id block for `generation`, granted on an ack; none while the catalog fails.
     pub(crate) async fn refill(&self, generation: GenId) -> Range<u64> {
         let Some(mut grant) = self.intake.lock().unwrap().grant(generation).cloned() else { return 0..0 };
-        let ids = self.blocks.ids(&mut grant).await.unwrap_or(0..0);
-        self.intake.lock().unwrap().refilled(generation, ids.clone());
-        ids
+        let ids = self.blocks.ids(&mut grant).await;
+        let mut intake = self.intake.lock().unwrap();
+        match ids {
+            Ok(ids) => {
+                intake.refilled(generation, ids.clone());
+                ids
+            }
+            // The catalog failed: no block now, and the next ack asks again.
+            Err(_) => {
+                intake.unask(generation);
+                0..0
+            }
+        }
     }
 
     /// Ends every job whose generations have all committed their last parts.
