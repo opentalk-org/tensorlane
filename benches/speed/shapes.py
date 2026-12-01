@@ -123,7 +123,7 @@ def define(shape: str, p, n: int, tmp: Path):
     run = lambda *targets: lambda: p.run(*targets).wait()
     if shape == "actor":
         a = p.actor("acc", fg.op(Acc))
-        a.add(0).result()  # calls/s of a running session; starting one is `first_row_cold`'s
+        a.add(0).result()  # calls/s of a running session
         return lambda: [c.result() for c in list(map(a.add, [1] * n))]
     if shape == "follow":
         t["y"] = fg.op(one)(t.x)
@@ -267,6 +267,10 @@ def child(shape: str, n: int, store: str, tmp: str, phase: str) -> None:
     if phase == "inputs":
         p.table("t", rows(n)), p.table("s", [{"id": str(i), "x": i} for i in range(S)])
         return
+    if shape in STATEFUL:  # its plain script runs in one process: time it with a worker running
+        warm = p.table("warm", [{"id": "w", "x": 0}])
+        warm["y"] = fg.op(one)(warm.x)
+        assert p.run(warm.y).wait(60).status == "succeeded"
     act = define(shape, p, n, Path(tmp))
     copied = getattr(_native, "copied_bytes", lambda: -1)
     before, start = copied(), time.perf_counter()

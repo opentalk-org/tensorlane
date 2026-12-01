@@ -1463,9 +1463,9 @@ Each test runs the shape once on a small input and asserts the count of client�
 
 ## Speed matrix (every shape) — 73 tests
 
-Opt-in (`benches/speed`), run on a quiet machine. Each check prints its percentage of the measured floor to `results/speed.tsv`; the gate is ≥ 75%.
+Opt-in (`benches/speed`), run on a quiet machine. Each check prints its percentage of the measured floor to `results/speed.tsv`; the gate is ≥ 75%. A stateful shape's plain script runs in one process, so its timing starts with a worker running (a one-row job first); a stateless shape's plain script starts a pool, so its timing starts cold.
 
-`benches/speed/shapes.py` — **392 lines**: the shared harness (each shape's user functions, definition and plain script; the throughput, memory, copies and 150 ms checks); imports no test framework, as workers import it.
+`benches/speed/shapes.py` — **396 lines**: the shared harness (each shape's user functions, definition and plain script; the throughput, memory, copies and 150 ms checks); imports no test framework, as workers import it.
 
 `benches/speed/test_matrix.py` — **311 lines**: one test per shape and check below, each one call into `shapes.py`.
 
