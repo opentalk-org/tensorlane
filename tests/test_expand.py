@@ -141,7 +141,7 @@ def test_deleting_a_parent_removes_its_children(p):
 
 def test_duplicate_child_id_fails_the_job_with_a_reason(p, capfd):
     t = p.table("t", [{"id": "a", "name": "x"}, {"id": "b", "name": "x"}])
-    o = p.table("o", fg.op(named)(t.name))
+    o = p.table("o", fg.op(named)(t["name"]))
     assert p.run(o).wait(60).status == "failed"
     err = capfd.readouterr().err
     assert "x" in err and "a" in err and "b" in err, f"the reason names the id and both parents: {err}"
@@ -244,7 +244,7 @@ def test_slow_parent_holds_back_no_other_parent(p, tmp_path):
     gate = tmp_path / "gate"
     t = p.table("t", parents(*range(8)))
     op = fg.op(waits_on_a)
-    o = p.table("o", op(t.name, str(gate)))
+    o = p.table("o", op(t["name"], str(gate)))
     p.worker("w", ops=[op], count=2)
     job = p.run(o)
     try:

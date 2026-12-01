@@ -133,6 +133,7 @@ async fn fragment_rows_carry_addresses_and_cells_without_a_catalog() -> Result<(
         keys: vec![Key([1; 16]), Key([2; 16])],
         failed: vec![],
         values: Arc::new(Int64Array::from(vec![10, 30])),
+        value_meta: Default::default(),
     };
     e.2.set_recipe(e.3, "y", op, &Default::default()).await?;
     let cells = crate::cellrun_io::write(&e.1, e.3, FileId(17), &run).await?;

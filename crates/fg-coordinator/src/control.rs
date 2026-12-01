@@ -230,7 +230,14 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         Rpc::DefineView { .. } => later("stored views", 3),
         Rpc::GetValue { .. } | Rpc::Logs { .. } => later("values and logs", 3),
         Rpc::GetBlob { .. } => later("blobs", 2),
-        Rpc::ActorOpen { .. } | Rpc::ActorStop { .. } => later("actors", 4),
+        Rpc::ActorOpen { name, ir, bundle, .. } => {
+            s.put_blobs(&batches).await?;
+            reply(Reply::Actor(s.open_actor(&name, &ir, bundle).await?))
+        }
+        Rpc::ActorStop { name } => {
+            s.stop_actor(&name).await?;
+            reply(Reply::Done)
+        }
         Rpc::TokenCreate { kind, org, hosts, policy } => {
             let (id, secret) = s.create_token(kind, org.as_deref(), &hosts, policy.as_deref()).await?;
             reply(Reply::Token { id, secret })

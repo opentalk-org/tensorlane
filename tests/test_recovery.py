@@ -99,18 +99,19 @@ def test_fresh_host_restores_from_snapshot_and_readopts_newer_rounds(cluster, mo
     t["y"] = fg.op(double)(t.x)
     job = p.run(t.y).wait(30)
     assert job.status == "succeeded"
-    secret = owner_token(cluster)
+    monkeypatch.setenv(
+        "FG_TOKEN", owner_token(cluster)
+    )  # tokens must survive: no anonymous client from now on
     cluster.restart("server", "--snapshot-interval", "1h")  # one snapshot as it starts
     wait_until(lambda: head(cluster).exists() and seq_of(cluster) > 1, deadline=20)
     p = cluster.project()
     p.table("t").append(numbers(3, 5))  # a round after the snapshot
+    p.table("u", numbers(0, 2))  # a table created after the snapshot
     lose_the_host(cluster, "--snapshot-interval", "1h")
     p = cluster.project()
-    assert count(p, "t") == 5, "the round after the snapshot is re-adopted"
+    assert (count(p, "t"), count(p, "u")) == (5, 2), "the rounds after the snapshot are re-adopted"
     jobs = p.sql(f"SELECT status FROM fg.jobs WHERE id = '{job.id}'").to_pylist()
     assert jobs == [{"status": "succeeded"}], "job metadata survives"
-    monkeypatch.setenv("FG_TOKEN", secret)
-    assert count(fg.project(p.name, cluster=cluster.clients), "t") == 5, "tokens survive"
 
 
 def test_interrupted_snapshot_upload_keeps_the_previous_head(cluster):
@@ -164,7 +165,7 @@ def test_index_serves_lookups_and_keeps_the_cache(cluster, tmp_path):
     t["y"] = fg.op(logged)(t.x, str(log))
     assert p.run(t.y).wait(60).status == "succeeded"
     calls = log.read_text()
-    t = p.table("t", index=["x", "y"])
+    p.table("t", index=["x", "y"])  # placement: the same definitions
     assert p.run(t.y).wait(60).status == "succeeded"
     assert log.read_text() == calls, "index= is placement: it keeps every cache key"
     for where, n in [("x = 7", 1), ("x IN (3, 1500)", 2), ("y BETWEEN 10 AND 18", 5)]:

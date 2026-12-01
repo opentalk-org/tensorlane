@@ -140,7 +140,7 @@ fn digest(secret: &str) -> String {
     Sha256::digest(secret.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn random_hex(n: usize) -> String {
+pub fn random_hex(n: usize) -> String {
     use chacha20poly1305::aead::rand_core::RngCore;
     let mut bytes = vec![0; n];
     chacha20poly1305::aead::OsRng.fill_bytes(&mut bytes);

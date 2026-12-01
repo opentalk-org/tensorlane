@@ -71,6 +71,7 @@ impl Env {
             keys: offsets.iter().map(|o| key(100 + o)).collect(),
             failed: failed.to_vec(),
             values: ints(offsets.iter().map(|&o| o as i64 * 10)),
+            value_meta: Default::default(),
         };
         let f = write(&self.1, self.3, FileId(id), &run).await?;
         self.commit(f.clone()).await?;
@@ -140,6 +141,7 @@ async fn hits_reference_their_values_in_any_tables_run() -> Result<()> {
         keys: vec![key(7), key(101), key(102)],
         failed: vec![],
         values: ints([7, 0, 0]),
+        value_meta: Default::default(),
     };
     let at = |row| Ref { table: e.3, file: FileId(20), row };
     let f = write_with_refs(&e.1, u, FileId(31), &run, &[(1, at(1)), (2, at(2))]).await?;

@@ -23,8 +23,8 @@ use std::sync::Arc;
 
 /// The actor an actor lease hosts, and the calls routed to it (`actor/<name>/<seq>/<ticket>`,
 /// the ticket being the lease's `region.session`). Its chain is keyed by its init call
-/// (`cell_key(op_key, constants, [])`) and starts where the lease's stored chain says. `resume` is
-/// not in the IR yet: the session runs without it.
+/// (`cell_key(op_key, constants, [])`) and starts where the lease's stored chain says. Only a
+/// `resume=` op checkpoints, so a restart resumes exactly when a checkpoint exists.
 pub(crate) async fn actor(
     node: &Node,
     lease: &Lease,
@@ -43,7 +43,7 @@ pub(crate) async fn actor(
         let init = crate::stamp::args(&params, &row, &[0])?;
         let call_key = keys::cell_key(&op.op_key, &constants.0, &[]);
         let host = Arc::new(calls_on(node, lease, op, (packed, vec![])).await?);
-        let actor = Actor::new(op.clone(), init, false, host, start(lease, call_key));
+        let actor = Actor::new(op.clone(), init, true, host, start(lease, call_key));
         let ticket = lease.region.session.clone().unwrap_or_default();
         return Ok(Some((actor, node.host.actors.open(named, lease.generation, &ticket))));
     }

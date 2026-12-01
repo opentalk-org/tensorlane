@@ -43,6 +43,7 @@ async fn table(ids: &[&str]) -> Env {
         keys: (0..n).map(|i| Key([i as u8; 16])).collect(),
         failed: vec![],
         values: Arc::new(Int64Array::from_iter_values((1..=n).map(|x| 100 * x))),
+        value_meta: Default::default(),
     };
     catalog.set_recipe(t, "w", run.op_key, &Default::default()).await.unwrap();
     let data = tables::write_fragment(&store, t, FileId(16), &rows(&data)).await;
@@ -109,4 +110,33 @@ async fn a_renamed_field_reads_the_same_files() {
     let dropped = tables::rename_field(&e.1, e.3, renamed, "z", None).await.unwrap();
     assert!(tables::take(&e.1, e.3, dropped, &at, &["z"]).await.is_err(), "a dropped field is gone");
     assert!(tables::take(&e.1, e.3, dropped, &at, &["_id"]).await.is_ok(), "and the others stay");
+}
+
+#[tokio::test]
+async fn a_change_voids_rows_it_writes_itself() {
+    // A writer (a view, a refresh) voids rows it wrote earlier in the same part: on a table's first
+    // commit and on a later one, those deletes land with the fragments.
+    let e = table(&["a"]).await;
+    let u = e.2.create_table("u").await.unwrap();
+    let write = async |t, id: u64, data: &[(&str, [i64; 2], i64)]| {
+        tables::write_fragment(&e.1, t, FileId(id), &rows(data)).await.unwrap()
+    };
+    let first = vec![
+        write(u, 20, &[("p", [1, 0], 1), ("q", [1, 1], 2)]).await,
+        write(u, 21, &[("r", [2, 0], 3)]).await,
+    ];
+    let deletes = vec![RowAddr::new(FileId(20), 0), RowAddr::new(FileId(21), 0)];
+    tables::commit(&e.1, &e.2, &[Change { table: u, files: first, deletes, job: None }]).await.unwrap();
+    let later = vec![write(e.3, 22, &[("b", [2, 0], 5), ("c", [2, 1], 6)]).await];
+    let deletes = vec![RowAddr::new(FileId(22), 1)];
+    tables::commit(&e.1, &e.2, &[Change { table: e.3, files: later, deletes, job: None }]).await.unwrap();
+    let ids = async |q: &str| {
+        let mut out = vec![];
+        for b in sql::query(&e.1, &e.2, q).await.unwrap() {
+            out.extend(b.column(0).as_string::<i32>().iter().map(|v| v.unwrap().to_owned()));
+        }
+        out
+    };
+    assert_eq!(ids("SELECT _id FROM u ORDER BY _pos").await, ["q"], "first commit");
+    assert_eq!(ids("SELECT _id FROM t ORDER BY _pos").await, ["a", "b"], "later commit");
 }

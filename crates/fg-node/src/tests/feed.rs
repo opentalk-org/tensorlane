@@ -63,6 +63,10 @@ async fn feed_reads_committed_then_live_dropping_at_or_below_cursor() {
     }
     assert_eq!(seen, [(1, 16), (2, 16), (3, 17)], "no position is read twice across the switch");
     let spec = InputSpec { table: t, ordered: true, columns: vec!["x".into()] };
+    assert!(
+        listed(&spec).is_some_and(|c| c.contains("__fg_h")),
+        "chains hash the row stamps of listed reads"
+    );
     let pass: Vec<Msg> = Rescan::new(store, Arc::new(lease), &spec, true).pass().try_collect().await.unwrap();
     assert!(matches!(&pass[..], [Msg::Rows { .. }, Msg::Mark(Mark::End)]), "a second pass from the start");
 }

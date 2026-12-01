@@ -272,7 +272,16 @@ impl Version {
     /// The visible rows of fragment `f`, columns `columns` (computed ones overlaid), and `_rowaddr`.
     async fn fragment(&self, store: &Store, f: FileId, columns: &[&str]) -> Result<Vec<RecordBatch>> {
         let (files, recipes) = (self.files.clone(), self.recipes.clone());
-        let rows = tables::fragment_rows(store, self.table, self.lance, f, files, recipes, None).await?;
+        let rows = tables::fragment_rows(
+            store,
+            self.table,
+            self.lance,
+            f,
+            files,
+            (recipes, &Default::default()),
+            None,
+        )
+        .await?;
         let pick = |b: RecordBatch| -> Result<RecordBatch> {
             let idx = columns.iter().chain(&["_rowaddr"]).map(|c| b.schema().index_of(c));
             Ok(b.project(&idx.collect::<std::result::Result<Vec<_>, _>>()?)?)

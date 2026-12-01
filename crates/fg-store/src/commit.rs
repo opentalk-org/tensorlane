@@ -138,6 +138,26 @@ pub(crate) async fn put_manifest(
     Ok(manifest)
 }
 
+/// Applies the deletes of `c` that name fragments it adds (a writer voiding rows it wrote earlier
+/// in the same part) to their deletion vectors, read at Lance version `read`; returns the others.
+async fn void_new(store: &Store, c: &Change, read: u64, new: &mut [Fragment]) -> Result<Vec<RowAddr>> {
+    let (mut own, mut rest): (BTreeMap<u64, Vec<u32>>, Vec<RowAddr>) = (BTreeMap::new(), vec![]);
+    for a in &c.deletes {
+        match new.iter().any(|f| f.id == a.file().0) {
+            true => own.entry(a.file().0).or_default().push(a.offset()),
+            false => rest.push(*a),
+        }
+    }
+    let base = Path::from(store.table_path(c.table));
+    for f in new.iter_mut() {
+        let Some(offsets) = own.remove(&f.id) else { continue };
+        let dv: DeletionVector = offsets.into_iter().collect();
+        let file = write_deletion_file(&base, f.id, read, &dv, store.lance(), INLINE_DELETIONS).await;
+        f.deletion_file = file.ctx("deletions")?;
+    }
+    Ok(rest)
+}
+
 /// The Lance operation of `c` over `old`: a rewrite when it replaces fragments (`replaced`, a
 /// compaction), else an append, or an update when it deletes rows (vectors read and written in
 /// parallel; inline ones cost no request).
@@ -147,22 +167,23 @@ async fn operation(
     old: &Manifest,
     new: Vec<Fragment>,
     replaced: &[FileId],
+    deletes: &[RowAddr],
 ) -> Result<Operation> {
     let old_fragments: Vec<Fragment> =
         old.fragments.iter().filter(|f| replaced.contains(&FileId(f.id))).cloned().collect();
     if !old_fragments.is_empty() {
-        if !c.deletes.is_empty() {
+        if !deletes.is_empty() {
             return Err(Error::Invalid("a round that replaces fragments deletes no rows".into()));
         }
         let groups = vec![RewriteGroup { old_fragments, new_fragments: new }];
         return Ok(Operation::Rewrite { groups, rewritten_indices: vec![], frag_reuse_index: None });
     }
-    let mut deletes: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
-    for a in &c.deletes {
-        deletes.entry(a.file().0).or_default().push(a.offset());
+    let mut by: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+    for a in deletes {
+        by.entry(a.file().0).or_default().push(a.offset());
     }
     let base = Path::from(store.table_path(c.table));
-    let vectors = deletes.into_iter().map(|(id, offsets)| {
+    let vectors = by.into_iter().map(|(id, offsets)| {
         let base = base.clone();
         async move {
             let fragment = old.fragments.iter().find(|f| f.id == id);
@@ -218,8 +239,9 @@ async fn step(
         }
         Some(Head { version, lance, .. }) => {
             let old = store.manifest(c.table, if lance == 0 { version } else { lance }).await?;
-            let new = fragments.iter().map(|f| data_file(&old.schema, f)).collect::<Result<Vec<_>>>()?;
-            let op = operation(store, c, &old, new, &replaced).await?;
+            let mut new = fragments.iter().map(|f| data_file(&old.schema, f)).collect::<Result<Vec<_>>>()?;
+            let rest = void_new(store, c, old.version, &mut new).await?;
+            let op = operation(store, c, &old, new, &replaced, &rest).await?;
             let m =
                 put_manifest(store, &base, Transaction::new(old.version, op, None), Some(&old), tags).await?;
             (Some(old), Some(Arc::new(m)))
@@ -229,7 +251,11 @@ async fn step(
                 fragments.first().ok_or_else(|| Error::Invalid("a new table needs a fragment".into()))?;
             let mut schema = Schema::try_from(first.schema.as_ref()).ctx("schema")?;
             schema.set_field_id(None);
-            let fragments = fragments.iter().map(|f| data_file(&schema, f)).collect::<Result<Vec<_>>>()?;
+            let mut fragments =
+                fragments.iter().map(|f| data_file(&schema, f)).collect::<Result<Vec<_>>>()?;
+            if !void_new(store, c, 0, &mut fragments).await?.is_empty() {
+                return Err(Error::Invalid("a table's first commit deletes only rows it writes".into()));
+            }
             let (config_upsert_values, initial_bases) = (None, None);
             let op = Operation::Overwrite { fragments, schema, config_upsert_values, initial_bases };
             (

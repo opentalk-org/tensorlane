@@ -133,7 +133,8 @@ impl Actors {
     }
 }
 
-/// Forwards one client's `ActorCall`s, in order, to the hosted actor and its replies back.
+/// Forwards one client's `ActorCall`s, in order, to the hosted actor and its replies back. The
+/// driving handle's stream is the session: when it ends, the actor answers what it holds and stops.
 async fn actor(actors: &Actors, stream: &Stream) -> Result<()> {
     let (name, ticket) = match stream.name().split('/').collect::<Vec<_>>()[..] {
         ["actor", name, _seq, ticket] => (name.to_owned(), ticket.to_owned()),
@@ -144,21 +145,40 @@ async fn actor(actors: &Actors, stream: &Stream) -> Result<()> {
             )));
         }
     };
+    let served = calls(actors, stream, &name, &ticket).await;
+    actors.0.lock().unwrap().retain(|n, a| !(n == &name && a.1 == ticket));
+    served
+}
+
+/// Answers the calls of one actor stream in order, until its client ends it. Calls go on to the
+/// actor as they arrive, so every call in flight is the actor's to answer, or to fail at a crash.
+async fn calls(actors: &Actors, stream: &Stream, name: &str, ticket: &str) -> Result<()> {
     let gone = || Error::NotFound(format!("actor {name}: not hosted on this node"));
-    while let Some(msg) = stream.recv().await? {
-        let Msg::ActorCall(call) = msg else {
-            return Err(Error::Invalid("actor streams take ActorCall".into()));
-        };
-        let hosted = actors.0.lock().unwrap().get(&name).map(|a| (a.1 == ticket, a.2.clone()));
-        let asks = match hosted.ok_or_else(gone)? {
-            (true, asks) => asks,
-            (false, _) => return Err(Error::Invalid(format!("actor {name}: wrong ticket"))),
-        };
-        let (reply, answer) = oneshot::channel();
-        asks.send((call, reply)).await.map_err(|_| gone())?;
-        stream.send(answer.await.map_err(|_| gone())?).await?;
-    }
-    Ok(())
+    let (order, mut answers) = mpsc::channel::<oneshot::Receiver<Msg>>(crate::actor::CALLS);
+    let forward = async move {
+        while let Some(msg) = stream.recv().await? {
+            let Msg::ActorCall(call) = msg else {
+                return Err(Error::Invalid("actor streams take ActorCall".into()));
+            };
+            let hosted = actors.0.lock().unwrap().get(name).map(|a| (a.1 == ticket, a.2.clone()));
+            let asks = match hosted.ok_or_else(gone)? {
+                (true, asks) => asks,
+                (false, _) => return Err(Error::Invalid(format!("actor {name}: wrong ticket"))),
+            };
+            let (reply, answer) = oneshot::channel();
+            asks.send((call, reply)).await.map_err(|_| gone())?;
+            order.send(answer).await.map_err(|_| gone())?;
+        }
+        Ok(())
+    };
+    let reply = async {
+        while let Some(answer) = answers.recv().await {
+            stream.send(answer.await.map_err(|_| gone())?).await?;
+        }
+        Ok::<_, Error>(())
+    };
+    let (forwarded, replied) = tokio::join!(forward, reply);
+    forwarded.and(replied)
 }
 
 #[cfg(test)]

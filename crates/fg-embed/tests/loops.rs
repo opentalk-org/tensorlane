@@ -71,9 +71,13 @@ async fn run_loop(test: &str) -> (Embed, Catalog, String, TempStore) {
 async fn loop_parts_commit_in_one_round_across_tables() {
     let (p, _, job, _s) = run_loop("loop_parts_commit_in_one_round_across_tables").await;
     let q = format!("SELECT table_name, CAST(committed AS VARCHAR) FROM fg.versions WHERE job = '{job}'");
-    let b = &p.sql(&q).await.unwrap()[0];
-    let rows: Vec<(&str, &str)> = (0..b.num_rows())
-        .map(|i| (b.column(0).as_string::<i32>().value(i), b.column(1).as_string::<i32>().value(i)))
+    let batches = p.sql(&q).await.unwrap();
+    let rows: Vec<(&str, &str)> = (batches.iter())
+        .flat_map(|b| {
+            (0..b.num_rows())
+                .map(move |i| (b.column(0).as_string::<i32>(), b.column(1).as_string::<i32>(), i))
+        })
+        .map(|(t, c, i)| (t.value(i), c.value(i)))
         .collect();
     let both = rows.iter().any(|(t, c)| *t == "policy" && rows.contains(&("samples", c)));
     assert!(both, "mutually dependent parts of the two tables commit in the same round: {rows:?}");

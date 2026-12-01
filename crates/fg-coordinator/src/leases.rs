@@ -136,7 +136,7 @@ impl Fleet {
     }
 
     /// A node's name and data address (O-D5), empty before its Hello.
-    fn addr(&self, node: u64) -> (String, String) {
+    pub(crate) fn addr(&self, node: u64) -> (String, String) {
         let hello = self.nodes.get(&node).and_then(|n| n.hello.as_ref());
         hello.map_or_else(Default::default, |h| (h.node.clone(), h.data.clone()))
     }

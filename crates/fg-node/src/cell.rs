@@ -15,7 +15,7 @@
 //! values of earlier columns.
 
 use crate::batcher::Ordered;
-use crate::batcher::{self, Failure, Limit, Policy};
+use crate::batcher::{self, Failure, Limit, Meta, Policy};
 use crate::engine::{Driver, Event, InputSpec, Sink};
 use crate::procs::{Procs, Slots};
 use crate::publish::{Flushed, Writer};
@@ -47,7 +47,7 @@ pub use crate::feed::Stage;
 /// Where a row's value comes from: its input, a hit, or row `j` of call `i`.
 enum Source {
     Covered,
-    Hit((ArrayRef, Ref)),
+    Hit((ArrayRef, Ref, Meta)),
     Call(usize, usize),
 }
 
@@ -113,7 +113,7 @@ impl<'a> Column<'a> {
         let cost = cost.and_then(|c| batch.column_by_name(c));
         let costs = cost.map(|c| batcher::costs(&take(c, &rows(&misses), None)?)).transpose()?;
         let groups = batcher::pack(misses.len(), costs.as_deref(), st.op.exec.batch.as_ref());
-        let call = |group: Vec<usize>| -> BoxFuture<'_, Result<ArrayRef, batcher::Fault>> {
+        let call = |group: Vec<usize>| -> BoxFuture<'_, Result<(Meta, ArrayRef), batcher::Fault>> {
             let picked: Vec<usize> = group.iter().map(|i| misses[*i]).collect();
             let (batch, key) = (&batch, keys[picked[0]]);
             Box::pin(async move {
@@ -145,16 +145,23 @@ impl<'a> Column<'a> {
         batch: RecordBatch,
         sources: Vec<Source>,
         keys: Vec<(usize, Key)>,
-        replies: Vec<Result<ArrayRef, Failure>>,
+        replies: Vec<Result<(Meta, ArrayRef), Failure>>,
         failed: Vec<(usize, String, Failure)>,
     ) -> Result<Computed> {
         let (n, column) = (batch.num_rows(), self.stage.column.clone());
         let input = batch.column_by_name(&column).cloned();
         let hits = sources.iter().filter_map(|s| match s {
-            Source::Hit((a, _)) => Some(a.data_type()),
+            Source::Hit((a, ..)) => Some(a.data_type()),
             _ => None,
         });
-        let called = replies.iter().filter_map(|r| r.as_ref().ok().map(|a| a.data_type()));
+        let called = replies.iter().filter_map(|r| r.as_ref().ok().map(|(_, a)| a.data_type()));
+        // The codec tag: what a worker replied, else what a hit stored, else the input column's.
+        let meta = (replies.iter().filter_map(|r| r.as_ref().ok().map(|r| &r.0)))
+            .chain(sources.iter().filter_map(|s| if let Source::Hit((_, _, m)) = s { Some(m) } else { None }))
+            .find(|m| !m.is_empty())
+            .cloned()
+            .or_else(|| batch.schema().field_with_name(&column).ok().map(|f| f.metadata().clone()))
+            .unwrap_or_default();
         let mut ty = DataType::Null;
         for t in input.iter().map(|a| a.data_type()).chain(called).chain(hits) {
             ty = schema::widen(&column, &ty, t)?;
@@ -170,13 +177,14 @@ impl<'a> Column<'a> {
         let mut arrays = vec![input, new_null_array(&ty, 1)];
         let first = arrays.len();
         for r in &replies {
-            arrays.push(r.as_ref().map_or_else(|_| Ok(new_null_array(&ty, 0)), |a| as_ty(Arc::clone(a)))?);
+            arrays
+                .push(r.as_ref().map_or_else(|_| Ok(new_null_array(&ty, 0)), |(_, a)| as_ty(Arc::clone(a)))?);
         }
         let (mut at, mut computed, mut refs) = (vec![], vec![], BTreeMap::new());
         for (r, s) in sources.into_iter().enumerate() {
             at.push(match s {
                 Source::Covered => (0, r),
-                Source::Hit((a, to)) => {
+                Source::Hit((a, to, _)) => {
                     arrays.push(as_ty(a)?);
                     refs.insert(r, to);
                     (arrays.len() - 1, 0)
@@ -190,7 +198,7 @@ impl<'a> Column<'a> {
         }
         let refs_: Vec<&dyn Array> = arrays.iter().map(|a| a.as_ref()).collect();
         let values = interleave(&refs_, &at)?;
-        let batch = stamp::with_column(&batch, &column, values)?;
+        let batch = stamp::with_column(&batch, &column, meta, values)?;
         let records: Vec<(usize, String, &Failure)> =
             failed.iter().map(|f| (f.0, f.1.clone(), &f.2)).collect();
         let errors = batcher::records(&batch, &column, &self.stage.op.name, &records)?;

@@ -98,6 +98,7 @@ async fn the_hit_cache_holds_runs_within_its_budget() {
             keys: vec![keys[i]],
             failed: vec![],
             values: Arc::new(Int64Array::from(vec![2 * (i as i64 + 1)])),
+            value_meta: Default::default(),
         };
         let f = cellrun_io::write(&store, TableId(1), FileId(id), &run).await.unwrap();
         let mut file = cache(f.tail, run.op_key);

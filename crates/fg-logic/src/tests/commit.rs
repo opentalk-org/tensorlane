@@ -208,6 +208,7 @@ fn per_row_decisions() {
         keys: vec![k(2), k(1), k(3), k(1)],
         failed: vec![2],
         values: Arc::new(Int64Array::from(vec![Some(1), Some(2), None, Some(2)])),
+        value_meta: Default::default(),
     };
     let entries = entries(&run, FileId(8));
     assert_eq!(entries, [(k(1), cell(1)), (k(2), cell(0))], "sorted; the first of equal keys");

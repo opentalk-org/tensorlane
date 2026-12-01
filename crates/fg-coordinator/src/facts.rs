@@ -313,7 +313,7 @@ pub fn describe(id: JobId, submit: &Submit, plan: &Plan, names: &[&Name]) -> Job
     }
 }
 
-/// The tables a lease running `names` streams or views that another lease of its job writes: read
+/// The tables a lease running `names` streams, views or copies that another lease of its job writes: read
 /// live, in order, from writers the grant names (O-D5).
 pub fn live_inputs(
     plan: &Plan,
@@ -327,54 +327,32 @@ pub fn live_inputs(
         Name::View(v) => plan.views.get(v),
         _ => None,
     });
-    let streamed: BTreeSet<&str> = streams.chain(views.flatten().map(String::as_str)).collect();
+    let copied = names.iter().filter_map(|n| match n {
+        Name::Writer { source, .. } => Some(source.as_str()),
+        _ => None,
+    });
+    let streamed: BTreeSet<&str> = streams.chain(views.flatten().map(String::as_str)).chain(copied).collect();
     let live = streamed.into_iter().filter_map(|t| outputs.get(t)).filter(|t| **t != own);
     live.map(|&table| LiveInput { table, ordered: true, producers: vec![] }).collect()
 }
 
-/// A lease's options: the run's `follow` and `limit`, its slices, and table `t`'s `index=` columns.
+/// The options of a lease running `names` on `t`: the run's `follow` and `limit`, its slices, the
+/// op keys it refreshes, and `t`'s `index=` columns.
 pub async fn lease_options(
-    catalog: &Catalog,
-    t: TableId,
-    run: &fg_model::rpc::RunOptions,
-    slice: Vec<(Key, Vec<String>)>,
+    (store, catalog, t, run): (&Store, &Catalog, TableId, &fg_model::rpc::RunOptions),
+    graph: &GraphSpec,
+    names: &[Name],
 ) -> Result<fg_model::lease::LeaseOptions> {
+    let slice = crate::chains::slices(store, catalog, &run.slices, graph, names).await?;
+    let refresh = names.iter().filter_map(|n| match graph.nodes.get(n) {
+        Some(Node::Column { op, .. } | Node::Rows { op, .. } | Node::Value { op, .. }) => Some(op),
+        _ => None,
+    });
+    let refresh = refresh.filter(|op| run.refresh.contains(&op.name)).map(|op| op.op_key).collect();
     let table = catalog.tables().await?.into_iter().find(|x| x.id == t);
     let index = table.map(|x| serde_json::from_str(&x.index_cols).unwrap_or_default()).unwrap_or_default();
     let (follow, limit) = (run.follow, run.limit);
-    Ok(fg_model::lease::LeaseOptions { follow, limit, slice, index, ..Default::default() })
-}
-
-/// The rows each `Slice` of an op the lease runs selects, as `LeaseOptions.slice`: the first
-/// column of its SQL, as text.
-pub async fn slices(
-    store: &Store,
-    catalog: &Catalog,
-    slices: &[fg_model::rpc::Slice],
-    graph: &GraphSpec,
-    names: &[Name],
-) -> Result<Vec<(Key, Vec<String>)>> {
-    let mut out = vec![];
-    for name in names {
-        let op = match graph.nodes.get(name) {
-            Some(Node::Column { op, .. } | Node::Rows { op, .. } | Node::Value { op, .. }) => op,
-            _ => continue,
-        };
-        for slice in slices.iter().filter(|s| s.op == op.name) {
-            let params = crate::control::params(&slice.params)?;
-            let batches = sql::query_with(store, catalog, &slice.sql, &params).await?;
-            let mut values = vec![];
-            for b in batches.iter().filter(|b| b.num_columns() > 0) {
-                let text = lance::deps::datafusion::arrow::compute::cast(
-                    b.column(0),
-                    &arrow_schema::DataType::Utf8,
-                )?;
-                values.extend(text.as_string::<i32>().iter().flatten().map(String::from));
-            }
-            out.push((op.op_key, values));
-        }
-    }
-    Ok(out)
+    Ok(fg_model::lease::LeaseOptions { follow, limit, slice, index, refresh, ..Default::default() })
 }
 
 /// A lease's environment: the job's bundle and lock, and the workers that list one of its ops.

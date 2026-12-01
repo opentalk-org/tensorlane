@@ -118,12 +118,17 @@ pub(crate) fn timed_out(t: Duration) -> Fault {
 }
 
 /// The values of a 1→1 reply: the `value` column (or the first) of its batches, one per row.
-pub(crate) fn values(replies: Vec<Msg>, rows: usize) -> Result<ArrayRef, Fault> {
-    let mut arrays = vec![];
+/// A value field's metadata: the codec tag of what a worker replied.
+pub(crate) type Meta = std::collections::HashMap<String, String>;
+
+pub(crate) fn values(replies: Vec<Msg>, rows: usize) -> Result<(Meta, ArrayRef), Fault> {
+    let (mut arrays, mut meta) = (vec![], Meta::new());
     for m in replies {
         match m {
             Msg::Batch(b) if b.num_columns() > 0 => {
-                arrays.push(b.column_by_name("value").unwrap_or(b.column(0)).clone())
+                let at = b.schema().index_of("value").unwrap_or(0);
+                meta.extend(b.schema().field(at).metadata().clone());
+                arrays.push(b.column(at).clone())
             }
             Msg::Batch(_) | Msg::Stats(_) => {}
             m => return Err(Fault::Lost(format!("the worker replied {m:?} to a row call"))),
@@ -137,7 +142,7 @@ pub(crate) fn values(replies: Vec<Msg>, rows: usize) -> Result<ArrayRef, Fault> 
         }
     };
     match all.len() == rows {
-        true => Ok(all),
+        true => Ok((meta, all)),
         false => Err(Fault::Lost(format!("{} values replied to a call of {rows} rows", all.len()))),
     }
 }

@@ -100,7 +100,17 @@ async fn pending_recipes_override_one_query() -> Result<()> {
     let (fragment, column, offsets, keys, failed) =
         (FileId(16), "y".into(), vec![0, 1], vec![k1, k2], vec![]);
     let values = std::sync::Arc::new(Int64Array::from(vec![1, 2]));
-    let run = CellRun { fragment, column, op_key: k1, recipe: k1, offsets, keys, failed, values };
+    let run = CellRun {
+        fragment,
+        column,
+        op_key: k1,
+        recipe: k1,
+        offsets,
+        keys,
+        failed,
+        values,
+        value_meta: Default::default(),
+    };
     let change = |file| [Change { table: t, files: vec![file], deletes: vec![], job: None }];
     commit(&store, &cat, &change(write_fragment(&store, t, FileId(16), &rows).await?)).await?;
     commit(&store, &cat, &change(crate::cellrun_io::write(&store, t, FileId(17), &run).await?)).await?;

@@ -218,11 +218,11 @@ pub async fn fragment_rows(
     lance: u64,
     fragment: FileId,
     files: Vec<File>,
-    recipes: Vec<Recipe>,
+    (recipes, keeps): (Vec<Recipe>, &std::collections::BTreeMap<Key, Vec<Key>>),
     columns: Option<&[String]>,
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
     let columns = columns.map_or(Columns::All, Columns::Named);
-    OverlayTable::new(store, t, Some(lance), files, recipes).await?.read(fragment, columns, None).await
+    OverlayTable::new(store, t, Some(lance), files, recipes, keeps).await?.read(fragment, columns, None).await
 }
 
 /// The children of a 1→N cache hit `loc` in fragment `f` (`keymap::cache_runs`): every column.
@@ -241,7 +241,7 @@ pub async fn provider(
     files: Vec<File>,
     recipes: Vec<Recipe>,
 ) -> Result<Arc<dyn TableProvider>> {
-    Ok(Arc::new(OverlayTable::new(store, t, lance, files, recipes).await?))
+    Ok(Arc::new(OverlayTable::new(store, t, lance, files, recipes, &Default::default()).await?))
 }
 
 /// The visible rows of `t` at its head whose `_id` is one of `ids`, data columns, then `_rowaddr`;
@@ -327,7 +327,8 @@ pub async fn scan_after(
     columns: &[&str],
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
     let ctx = SessionContext::new();
-    let table = overlay::OverlayTable::new(store, t, Some(v), vec![], vec![]).await?.with_addr();
+    let table =
+        overlay::OverlayTable::new(store, t, Some(v), vec![], vec![], &Default::default()).await?.with_addr();
     let mut columns: Vec<_> = columns.iter().map(|c| lance::deps::datafusion::prelude::col(*c)).collect();
     if !columns.iter().any(|c| c.schema_name().to_string() == "_pos") {
         columns.push(lance::deps::datafusion::prelude::col("_pos"));

@@ -38,13 +38,16 @@ pub struct CellRun {
     /// The offsets, a subset of `offsets`, whose call failed.
     pub failed: Vec<u32>,
     pub values: ArrayRef,
+    /// The value field's metadata: the codec tag a client decodes the values by.
+    pub value_meta: HashMap<String, String>,
 }
 
 impl PartialEq for CellRun {
     fn eq(&self, o: &CellRun) -> bool {
         let tag = |r: &CellRun| (r.fragment, r.column.clone(), r.op_key, r.recipe);
         let entries = |r: &CellRun| (r.offsets.clone(), r.keys.clone(), r.failed.clone());
-        tag(self) == tag(o) && entries(self) == entries(o) && self.values.to_data() == o.values.to_data()
+        let values = |r: &CellRun| (r.values.to_data(), r.value_meta.clone());
+        tag(self) == tag(o) && entries(self) == entries(o) && values(self) == values(o)
     }
 }
 
@@ -89,7 +92,7 @@ impl CellRun {
         let meta = serde_json::to_string(&meta).expect("cell run metadata serializes");
         let schema = Schema::new(vec![
             Field::new(KEY_COLUMN, DataType::FixedSizeBinary(WIDTH as i32), false),
-            Field::new(column, self.values.data_type().clone(), true),
+            Field::new(column, self.values.data_type().clone(), true).with_metadata(self.value_meta.clone()),
             Field::new(FAILED_COLUMN, DataType::Boolean, false),
         ])
         .with_metadata(HashMap::from([(CELLRUN_META.into(), meta)]));
@@ -121,8 +124,8 @@ impl CellRun {
         let failed = offsets.iter().zip(failed).filter(|(_, f)| *f == Some(true));
         let failed = failed.map(|(&o, _)| o).collect();
         let (fragment, column, op_key, recipe) = (meta.fragment, meta.column, meta.op_key, meta.recipe);
-        let values = batch.column(1).clone();
-        Ok(CellRun { fragment, column, op_key, recipe, offsets, keys, failed, values })
+        let (values, value_meta) = (batch.column(1).clone(), schema.field(1).metadata().clone());
+        Ok(CellRun { fragment, column, op_key, recipe, offsets, keys, failed, values, value_meta })
     }
 }
 

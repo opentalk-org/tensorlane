@@ -164,7 +164,7 @@ struct Input {
 
 /// The columns of `spec`, with the system columns every driver needs; `None` when it lists none.
 fn listed(spec: &InputSpec) -> Option<BTreeSet<String>> {
-    let base = ["_rowaddr", "_id", "_pos"].map(String::from).into_iter();
+    let base = ["_rowaddr", "_id", "_pos", "__fg_h"].map(String::from).into_iter();
     (!spec.columns.is_empty()).then(|| base.chain(spec.columns.iter().cloned()).collect())
 }
 
@@ -254,13 +254,15 @@ fn committed(
         return (futures::stream::empty().boxed(), queue);
     };
     let recipes = state.recipes.iter().filter(|r| r.table_id == t).cloned().collect::<Vec<_>>();
+    let keeps: Arc<std::collections::BTreeMap<_, _>> = Arc::new(state.keeps.iter().cloned().collect());
     let columns = i.columns.clone();
     let next = |q: Queue| async move { q.next().await.map(|f| (f, q)) };
     let open = futures::stream::unfold(queue.clone(), next).map(move |f| {
-        let (store, files, recipes, columns) =
-            (store.clone(), files.clone(), recipes.clone(), columns.clone());
+        let (store, files, recipes, columns, keeps) =
+            (store.clone(), files.clone(), recipes.clone(), columns.clone(), keeps.clone());
         async move {
-            let rows = fg_store::tables::fragment_rows(&store, t, v, f, files, recipes, None).await?;
+            let rows =
+                fg_store::tables::fragment_rows(&store, t, v, f, files, (recipes, &keeps), None).await?;
             Ok::<_, Error>(rows.map(move |b| Ok((f, project(b?, &columns)?))))
         }
     });

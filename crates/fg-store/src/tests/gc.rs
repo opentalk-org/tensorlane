@@ -16,7 +16,17 @@ fn run(op: u8, values: Vec<i64>) -> CellRun {
     let (n, fragment, column, op_key) = (values.len() as u32, FileId(16), "y".into(), Key([op; 16]));
     let keys = (0..n).map(|i| Key([op + i as u8 * 16; 16])).collect();
     let (offsets, values) = ((0..n).collect(), Arc::new(Int64Array::from(values)));
-    CellRun { fragment, column, op_key, recipe: Default::default(), offsets, keys, failed: vec![], values }
+    CellRun {
+        fragment,
+        column,
+        op_key,
+        recipe: Default::default(),
+        offsets,
+        keys,
+        failed: vec![],
+        values,
+        value_meta: Default::default(),
+    }
 }
 
 /// The catalog under test: Postgres when `FG_TEST_PG` names a server, else SQLite.

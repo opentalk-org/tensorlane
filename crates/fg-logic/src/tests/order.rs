@@ -154,6 +154,7 @@ fn overlay_newest_run_per_offset() {
         keys: vec![Key::default(); offsets.len()],
         failed: failed.to_vec(),
         values: Arc::new(Int64Array::from(vec![0; offsets.len()])),
+        value_meta: Default::default(),
     };
     let runs = [
         run(a, &[0, 1, 2, 3], &[]),

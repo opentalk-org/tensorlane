@@ -14,6 +14,7 @@ fn run(offsets: &[u32], failed: &[u32]) -> CellRun {
         keys: offsets.iter().map(|&o| Key([o as u8; 16])).collect(),
         failed: failed.to_vec(),
         values: Arc::new(offsets.iter().map(value).collect::<Int64Array>()),
+        value_meta: HashMap::from([("fg".into(), "record:m:T".into())]),
     }
 }
 

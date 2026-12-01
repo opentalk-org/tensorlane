@@ -13,7 +13,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::{
     Array, ArrayRef, FixedSizeBinaryArray, RecordBatch, StringArray, StructArray, UInt32Array,
 };
-use arrow_schema::{DataType, Field, Fields};
+use arrow_schema::{DataType, Field, FieldRef, Fields, Schema};
 use fg_logic::commit::{Decision, per_row};
 use fg_logic::ir::Param;
 use fg_logic::keys;
@@ -151,14 +151,19 @@ fn constant(hex: &str) -> std::result::Result<(Meta, ArrayRef), String> {
 }
 
 /// `batch` with `column` set to `values`, replaced in place or appended.
-pub(crate) fn with_column(batch: &RecordBatch, column: &str, values: ArrayRef) -> Result<RecordBatch> {
-    let mut columns: Vec<(String, ArrayRef)> = (batch.schema().fields().iter())
-        .zip(batch.columns())
-        .filter(|(f, _)| f.name() != column)
-        .map(|(f, c)| (f.name().clone(), c.clone()))
-        .collect();
-    columns.push((column.to_owned(), values));
-    Ok(RecordBatch::try_from_iter(columns)?)
+pub(crate) fn with_column(
+    batch: &RecordBatch,
+    column: &str,
+    meta: Meta,
+    values: ArrayRef,
+) -> Result<RecordBatch> {
+    let schema = batch.schema();
+    let kept = schema.fields().iter().zip(batch.columns()).filter(|(f, _)| f.name() != column);
+    let (mut fields, mut columns): (Vec<FieldRef>, Vec<ArrayRef>) =
+        kept.map(|(f, c)| (f.clone(), c.clone())).unzip();
+    fields.push(Arc::new(Field::new(column, values.data_type().clone(), true).with_metadata(meta)));
+    columns.push(values);
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
 
 /// The `Init` a class op's calls run on (its init arguments, one row), keyed by its op key; `None`
@@ -353,7 +358,7 @@ impl Hits {
     }
 
     /// A hit's value from its cell run, and where that run holds it.
-    pub(crate) async fn get(&self, store: &Store, loc: Loc) -> Result<(ArrayRef, Ref)> {
+    pub(crate) async fn get(&self, store: &Store, loc: Loc) -> Result<(ArrayRef, Ref, Meta)> {
         let f = self.cache.iter().find(|f| f.id == loc.file);
         let f = f.ok_or_else(|| Error::Corrupt(format!("cache entry in unknown file c{}", loc.file.0)))?;
         let at = Ref { table: f.table_id, file: f.id, row: loc.row };
@@ -376,7 +381,7 @@ impl Hits {
                 run
             }
         };
-        Ok((run.values.slice(loc.row as usize, loc.n as usize), at))
+        Ok((run.values.slice(loc.row as usize, loc.n as usize), at, run.value_meta.clone()))
     }
 }
 

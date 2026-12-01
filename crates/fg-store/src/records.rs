@@ -336,6 +336,22 @@ impl Catalog {
         }
     }
 
+    /// The keys each recipe's op key keeps (`keep=`), for the overlay mask; one query.
+    pub async fn keep_map(
+        &self,
+        recipes: &[fg_model::record::Recipe],
+    ) -> Result<std::collections::BTreeMap<Key, Vec<Key>>> {
+        let keys: Vec<String> = recipes.iter().map(|r| format!("'{}'", r.op_key)).collect();
+        let mut out = std::collections::BTreeMap::<Key, Vec<Key>>::new();
+        if keys.is_empty() {
+            return Ok(out);
+        }
+        let sql = format!("SELECT op_key, kept_key FROM keeps WHERE op_key IN ({})", keys.join(","));
+        let rows = on!(self, p => query_as::<_, (Key, Key)>(sqlx::AssertSqlSafe(&*sql)).fetch_all(p).await);
+        rows.ctx("catalog")?.into_iter().for_each(|(k, v)| out.entry(k).or_default().push(v));
+        Ok(out)
+    }
+
     /// The op keys `op` keeps (`keep=`), oldest first.
     pub async fn keeps(&self, op: Key) -> Result<Vec<Key>> {
         let sql = "SELECT kept_key FROM keeps WHERE op_key = $1 ORDER BY defined, kept_key";

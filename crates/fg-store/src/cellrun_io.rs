@@ -99,11 +99,13 @@ pub struct CellWriter {
     column: String,
     op_key: Key,
     pending: BTreeMap<FileId, Pending>,
+    /// The value field's metadata its runs carry (`CellRun::value_meta`).
+    pub value_meta: HashMap<String, String>,
 }
 
 impl CellWriter {
     pub fn new(column: &str, op_key: Key) -> CellWriter {
-        CellWriter { column: column.into(), op_key, pending: BTreeMap::new() }
+        CellWriter { column: column.into(), op_key, pending: BTreeMap::new(), value_meta: HashMap::new() }
     }
 
     /// Adds cells at `offsets` of `fragment`; returns the fragment's run once it reaches 32 MiB.
@@ -139,7 +141,8 @@ impl CellWriter {
             p.values.iter().map(|v| crate::schema::cast(&column, v, &ty)).collect::<Result<Vec<_>>>()?;
         let values = concat(&values.iter().map(|v| v.as_ref()).collect::<Vec<_>>())?;
         let (offsets, keys, failed) = (p.offsets, p.keys, p.failed);
-        Ok(CellRun { fragment, column, op_key, recipe: Default::default(), offsets, keys, failed, values })
+        let (recipe, value_meta) = (Default::default(), self.value_meta.clone());
+        Ok(CellRun { fragment, column, op_key, recipe, offsets, keys, failed, values, value_meta })
     }
 
     /// The round ends: one run per fragment with buffered cells.
@@ -373,6 +376,7 @@ pub fn gather(
         keys: picked.iter().map(|(_, (r, e))| runs[*r].keys[*e]).collect(),
         failed: failed.map(|p| p.0).collect(),
         values,
+        value_meta: runs.first().map(|r| r.value_meta.clone()).unwrap_or_default(),
     };
     Ok(run)
 }

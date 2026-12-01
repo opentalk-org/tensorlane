@@ -28,6 +28,8 @@ pub(crate) const CALLS: usize = 64;
 pub(crate) const BYTES: usize = 64 << 20;
 
 type Answer = oneshot::Sender<Result<RecordBatch>>;
+/// A call taken into the session: its arguments, its answer, and where the route wants it.
+type Taken = (RecordBatch, oneshot::Receiver<Result<RecordBatch>>, oneshot::Sender<Msg>);
 /// The actor route's queue: each call and where its reply goes.
 pub(crate) type Asks = tokio::sync::mpsc::Receiver<(ActorCall, oneshot::Sender<Msg>)>;
 
@@ -97,7 +99,7 @@ impl Session {
         self.fail("the job was cancelled");
     }
 
-    fn fail(&mut self, why: &str) {
+    pub(crate) fn fail(&mut self, why: &str) {
         for (seq, method, _, tx) in self.pending.drain(..) {
             drop(tx.send(Err(Error::Failed(format!("{why} during call {seq} ({method})")))));
         }
@@ -256,39 +258,68 @@ impl Actor {
     }
 
     /// Serves the actor route's calls (N-host `host.actors.open`) in order until its queue
-    /// closes (the lease ended or was fenced), then cancels. A raised call answers with its type,
-    /// message and traceback; a crash or cancel with `FieldgraphError`. A call that checkpointed
-    /// commits its part (log row and link) before it is answered, so the actor commits as it goes.
+    /// closes (the session's stream ended, or the lease ended or was fenced), then cancels. Every
+    /// call that arrived is in flight: a crash fails them all at once. A raised call answers with
+    /// its type, message and traceback; a crash or cancel with `FieldgraphError`. A call that
+    /// checkpointed commits its part (log row and link) before it is answered.
     pub async fn serve(&mut self, mut asks: Asks, sink: &mut dyn Sink) -> Result<()> {
-        while let Some((call, tx)) = asks.recv().await {
-            let reply = self.session.send(&call.method, call.body.get_array_memory_size());
-            if self.next(call.body, sink).await? {
+        let mut queue = VecDeque::new();
+        loop {
+            if queue.is_empty() {
+                let Some(ask) = asks.recv().await else { break };
+                queue.push_back(self.take(ask));
+            }
+            while let Ok(ask) = asks.try_recv() {
+                queue.push_back(self.take(ask));
+            }
+            let (generation, args) = (self.session.generation, queue.front().map(|q| q.0.clone()));
+            if self.next(args.expect("a queued call"), sink).await? {
                 sink.commit().await?;
             }
-            let msg = match reply.await.unwrap_or_else(|_| Err(Error::Failed("the call was dropped".into())))
-            {
-                Ok(body) => Msg::Return(Return { row: 0, read: vec![], body }),
-                Err(e) => {
-                    let text = e.to_string();
-                    let mut parts: Vec<String> = text.splitn(3, '\n').map(str::to_owned).collect();
-                    if parts.len() < 3 {
-                        parts = vec!["FieldgraphError".into(), text, String::new()];
-                    }
-                    let [type_name, message, traceback] =
-                        <[String; 3]>::try_from(parts).expect("three parts");
-                    Msg::Error { type_name, message, traceback }
+            if self.session.generation != generation {
+                while let Ok(ask) = asks.try_recv() {
+                    queue.push_back(self.take(ask));
                 }
-            };
-            drop(tx.send(msg));
+                self.session.fail("the actor's process died");
+            }
+            while let Some(Ok(reply)) = queue.front_mut().map(|q| q.1.try_recv()) {
+                let (_, _, tx) = queue.pop_front().expect("a front");
+                drop(tx.send(answer(reply)));
+            }
         }
         self.cancel();
+        for (_, mut reply, tx) in queue {
+            drop(tx.send(answer(reply.try_recv().unwrap_or_else(|_| Err(Error::Failed("dropped".into()))))));
+        }
         Ok(())
+    }
+
+    /// Records a routed call as sent: its arguments, its answer and where the answer goes.
+    fn take(&mut self, (call, tx): (ActorCall, oneshot::Sender<Msg>)) -> Taken {
+        let reply = self.session.send(&call.method, call.body.get_array_memory_size());
+        (call.body, reply, tx)
     }
 
     /// The job was cancelled: calls in flight fail, the process goes, the log stays.
     pub fn cancel(&mut self) {
         self.stream = None;
         self.session.cancel();
+    }
+}
+
+/// A call's reply as the route sends it: `Return`, or `Error` with type, message and traceback.
+fn answer(reply: Result<RecordBatch>) -> Msg {
+    match reply {
+        Ok(body) => Msg::Return(Return { row: 0, read: vec![], body }),
+        Err(e) => {
+            let text = e.to_string();
+            let mut parts: Vec<String> = text.splitn(3, '\n').map(str::to_owned).collect();
+            if parts.len() < 3 {
+                parts = vec!["FieldgraphError".into(), text, String::new()];
+            }
+            let [type_name, message, traceback] = <[String; 3]>::try_from(parts).expect("three parts");
+            Msg::Error { type_name, message, traceback }
+        }
     }
 }
 

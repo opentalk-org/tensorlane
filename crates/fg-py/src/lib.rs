@@ -2,6 +2,7 @@
 //! the worker's link to its node. Arguments and results are Arrow (C data interface), `str`,
 //! `bytes` or JSON-able values; every call releases the GIL while it waits on the runtime.
 
+mod actor;
 mod errors;
 mod runtime;
 
@@ -103,6 +104,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<runtime::Client>()?;
     m.add_class::<runtime::Batches>()?;
     m.add_class::<runtime::Lines>()?;
+    m.add_class::<actor::ActorReply>()?;
     m.add_class::<WorkerLink>()?;
     m.add_class::<CallStream>()?;
     m.add_function(wrap_pyfunction!(worker_link, m)?)

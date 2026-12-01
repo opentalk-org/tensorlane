@@ -86,11 +86,15 @@ impl OverlayTable {
             None => catalog.head(t).await?,
         };
         let Some(v) = version else {
-            return OverlayTable::new(store, t, None, vec![], with(catalog.recipes(t).await?)).await;
+            let recipes = with(catalog.recipes(t).await?);
+            let keeps = catalog.keep_map(&recipes).await?;
+            return OverlayTable::new(store, t, None, vec![], recipes, &keeps).await;
         };
         let ((lance, jobs), files, recipes) =
             futures::try_join!(lance_version(catalog, t, v), catalog.files(t, v), catalog.recipes(t))?;
-        Ok(OverlayTable { jobs, ..OverlayTable::new(store, t, Some(lance), files, with(recipes)).await? })
+        let recipes = with(recipes);
+        let keeps = catalog.keep_map(&recipes).await?;
+        Ok(OverlayTable { jobs, ..OverlayTable::new(store, t, Some(lance), files, recipes, &keeps).await? })
     }
 
     /// Table `t` at Lance version `lance` (`None` before its first commit) with its committed
@@ -101,6 +105,7 @@ impl OverlayTable {
         lance: Option<u64>,
         files: Vec<File>,
         current: Vec<record::Recipe>,
+        keeps: &std::collections::BTreeMap<Key, Vec<Key>>,
     ) -> Result<OverlayTable> {
         let ds = match lance {
             Some(v) => Some(Arc::new(store.dataset(t, v).await?)),
@@ -115,7 +120,7 @@ impl OverlayTable {
         };
         let data = fields.len();
         let mut recipes = vec![];
-        for (column, keys) in crate::keep::mask(&current, &Default::default()) {
+        for (column, keys) in crate::keep::mask(&current, keeps) {
             let typed = files.iter().rev().find(|f| {
                 f.column_name.as_ref() == Some(&column) && f.op_key.is_some_and(|k| keys.contains(&k))
             });

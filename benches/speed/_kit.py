@@ -106,7 +106,8 @@ def s3_env(monkeypatch, proxy: Proxy, home: Path) -> None:
 
 
 def http(proxy: Proxy, method: str, path: str, body: bytes | None = None) -> bytes:
-    req = urllib.request.Request(f"http://127.0.0.1:{proxy.port}/{path}", data=body, method=method)
+    url, headers = f"http://127.0.0.1:{proxy.port}/{path}", {"Content-Type": "application/octet-stream"}
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
     with urllib.request.urlopen(req) as r:
         return r.read()
 

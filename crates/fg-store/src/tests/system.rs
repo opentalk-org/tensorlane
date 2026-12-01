@@ -5,7 +5,6 @@ use crate::sql::Params;
 use arrow_array::{ArrayRef, Int64Array, StringArray, cast::AsArray};
 use fg_model::formats::CellRun;
 use fg_model::ids::{Domain, FileId, Key, Pos};
-use fg_model::record::Time;
 
 fn text(b: &RecordBatch, column: &str) -> Vec<String> {
     let c = lance::deps::datafusion::arrow::compute::cast(b.column_by_name(column).unwrap(), &DataType::Utf8);
@@ -35,6 +34,7 @@ async fn system_provider_rows_from_catalog() -> Result<()> {
         keys: vec![k1, k2],
         failed: vec![],
         values: Arc::new(Int64Array::from(vec![1, 2])),
+        value_meta: Default::default(),
     };
     let cells = crate::cellrun_io::write(&store, t, FileId(17), &run).await?;
     for files in [vec![f.await?], vec![cells]] {
@@ -115,9 +115,10 @@ async fn failure_records_are_the_errors_dataset() -> Result<()> {
         ("error_type", strings(&["ValueError", "KeyError"])),
         ("message", strings(&["x is 3", "k"])),
         ("traceback", strings(&["tb", "tb"])),
+        ("op", strings(&["y_op", "y_op"])),
     ])?;
     let t = errors_table(&catalog).await?;
-    let rows = error_rows(&records, fg_model::ids::JobId(7), |c| Some(format!("{c}_op")), 1, Time(5))?;
+    let rows = error_rows(&records, fg_model::ids::JobId(7), (1, 4))?;
     let f = crate::tables::write_fragment(&store, t, FileId(16), &rows).await?;
     let change = Change { table: t, files: vec![f], deletes: vec![], job: Some(fg_model::ids::JobId(7)) };
     commit(&store, &catalog, &[change]).await?;
@@ -125,6 +126,10 @@ async fn failure_records_are_the_errors_dataset() -> Result<()> {
     assert_eq!(names(&all[0]).join(","), contract);
     let got = ["job", "op", "error_type", "_id"].map(|c| text(&all[0], c));
     assert_eq!(got, [["job-7", "job-7"], ["y_op", "y_op"], ["ValueError", "KeyError"], ["r1", "r2"]]);
+    assert_eq!(
+        text(&q("SELECT CAST(_pos AS VARCHAR) AS p FROM fg.errors").await[0], "p"),
+        ["[1, 4]", "[1, 5]"]
+    );
     assert_eq!(text(&q("SELECT count(*) AS n FROM fg.tables").await[0], "n"), ["0"], "not user tables");
     assert!(crate::sql::query(&store, &catalog, r#"SELECT * FROM "fg.calls""#).await.is_err());
     Ok(())

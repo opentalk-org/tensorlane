@@ -60,6 +60,7 @@ async fn cells(store: &Store, t: TableId) -> Result<FileRef> {
         keys: vec![key(1), key(2)],
         failed: vec![],
         values,
+        value_meta: Default::default(),
     };
     crate::cellrun_io::write(store, t, FileId(17), &run).await
 }

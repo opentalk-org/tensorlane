@@ -171,7 +171,8 @@ async fn schema(
 ) -> Result<Option<SchemaRef>> {
     let first = files.iter().find(|f| f.id == f.fragment && f.retired.is_none()).map(|f| f.id);
     let (Some(v), Some(first)) = (lance, first) else { return Ok(None) };
-    let mut rows = fg_store::tables::fragment_rows(store, t, v, first, files, r, None).await?;
+    let mut rows =
+        fg_store::tables::fragment_rows(store, t, v, first, files, (r, &Default::default()), None).await?;
     Ok(rows.next().await.transpose()?.map(|b| b.schema()))
 }
 

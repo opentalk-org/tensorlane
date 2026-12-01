@@ -1,0 +1,163 @@
+//! Actor handles (contract/actors.md): `ActorOpen` answers where the actor's node serves it, and
+//! the handle's one `actor/<name>/<n>/<ticket>` stream carries its calls in order straight to
+//! that node; replies come back in the same order. At most 64 calls are unanswered and 64 MiB of
+//! arguments retained (an oversized call waits until it is alone). Closing the stream ends the
+//! session after the calls sent: `actor_stop` then waits until the actor's log is committed.
+
+use crate::block;
+use crate::errors::{FieldgraphError, Raise};
+use arrow_array::{ArrayRef, RecordBatch, StringArray};
+use arrow_pyarrow::PyArrowType;
+use fg_link::{Link, Stream};
+use fg_model::rpc::ActorRoute;
+use fg_embed::Client as Rpcs;
+use fg_model::wire::{ActorCall, Msg, Reply, Rpc};
+use fg_model::{Error, Result};
+use pyo3::exceptions::PyTimeoutError;
+use pyo3::prelude::*;
+use pyo3::types::PyDict;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+
+const CALLS: usize = 64;
+const BYTES: usize = 64 << 20;
+
+/// An open session: its stream, the order replies are owed in, and the call limits.
+struct Session {
+    _link: Link,
+    stream: Arc<Stream>,
+    owed: mpsc::UnboundedSender<(oneshot::Sender<Result<Msg>>, [OwnedSemaphorePermit; 2])>,
+    seq: AtomicU64,
+    limits: [Arc<Semaphore>; 2],
+}
+
+impl Session {
+    /// Dials the actor's node and opens the session's stream.
+    async fn open(name: &str, route: ActorRoute) -> Result<Session> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let link = match route.addr.strip_prefix("unix:").unwrap_or(&route.addr) {
+            path if path.starts_with('/') => Link::dial(path.as_ref()).await?,
+            addr => fg_embed::dial_cluster(addr).await?,
+        };
+        let n = NEXT.fetch_add(1, Relaxed);
+        let stream = Arc::new(link.open(&format!("actor/{name}/{n}/{}", route.ticket)).await?);
+        let (owed, mut replies) = mpsc::unbounded_channel();
+        let reader = stream.clone();
+        tokio::spawn(async move {
+            while let Some((tx, permits)) = replies.recv().await {
+                let reply = reader.recv().await.and_then(|m| m.ok_or_else(|| Error::Failed("the actor's node ended its stream".into())));
+                drop(permits);
+                drop(tx.send(reply));
+            }
+        });
+        let limits = [Arc::new(Semaphore::new(CALLS)), Arc::new(Semaphore::new(BYTES))];
+        Ok(Session { _link: link, stream, owed, seq: AtomicU64::new(0), limits })
+    }
+
+    /// Sends one call once the limits allow it; its reply arrives on the receiver.
+    async fn call(&self, method: String, body: RecordBatch) -> Result<ActorReply> {
+        let closed = |_| Error::Failed("the actor session is closed".into());
+        let bytes = body.get_array_memory_size().clamp(1, BYTES) as u32;
+        let one = self.limits[0].clone().acquire_owned().await.map_err(closed)?;
+        let size = self.limits[1].clone().acquire_many_owned(bytes).await.map_err(closed)?;
+        let (tx, rx) = oneshot::channel();
+        self.owed.send((tx, [one, size])).map_err(|_| Error::Failed("the actor session is closed".into()))?;
+        let seq = self.seq.fetch_add(1, Relaxed);
+        self.stream.send(Msg::ActorCall(ActorCall { seq, method, body })).await?;
+        Ok(ActorReply { rx: Mutex::new(rx), got: Default::default() })
+    }
+
+    /// Ends the session's stream: the actor answers what it was sent, then stops.
+    async fn close(&self) {
+        self.stream.close().await;
+    }
+}
+
+/// A handle's open actor sessions, by actor name.
+#[derive(Default)]
+pub(crate) struct Sessions(Mutex<HashMap<String, Arc<Session>>>);
+
+impl Sessions {
+    /// Sends one call, opening the actor's session first (`ActorOpen`, with the bundle in `blobs`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn call(
+        &self,
+        py: Python<'_>,
+        client: &Rpcs,
+        (name, ir, idle_s): (&str, Vec<u8>, Option<u64>),
+        method: String,
+        args: RecordBatch,
+        blobs: Option<&Bound<PyDict>>,
+    ) -> PyResult<ActorReply> {
+        let open = self.0.lock().unwrap().get(name).cloned();
+        let session = match open {
+            Some(session) => session,
+            None => {
+                let bundle = blobs.and_then(|b| b.keys().iter().next()).map(|k| k.extract()).transpose()?;
+                let (rpc, rows) = (Rpc::ActorOpen { name: name.into(), ir, idle_s, bundle }, crate::blob_rows(blobs)?);
+                let session = block(py, async {
+                    match client.rpc(rpc, rows).await?.0 {
+                        Reply::Actor(route) => Session::open(name, route).await,
+                        other => Err(fg_embed::unexpected(&other)),
+                    }
+                });
+                let session = Arc::new(session.py()?);
+                self.0.lock().unwrap().insert(name.into(), session.clone());
+                session
+            }
+        };
+        block(py, session.call(method, args)).py()
+    }
+
+    /// `Actor.stop`: ends the session's stream, then waits until the actor stopped.
+    pub(crate) fn stop(&self, py: Python<'_>, client: &Rpcs, name: String) -> PyResult<()> {
+        let session = self.0.lock().unwrap().remove(&name);
+        block(py, async {
+            if let Some(session) = session {
+                session.close().await;
+            }
+            client.rpc(Rpc::ActorStop { name }, vec![]).await.map(drop)
+        })
+        .py()
+    }
+}
+
+/// The reply of one actor call (`Future`).
+#[pyclass(frozen)]
+pub(crate) struct ActorReply {
+    rx: Mutex<oneshot::Receiver<Result<Msg>>>,
+    got: Mutex<Option<RecordBatch>>,
+}
+
+#[pymethods]
+impl ActorReply {
+    /// The reply as one row: `value`, or the raised `type_name`, `message` and `traceback`.
+    #[pyo3(signature = (timeout=None))]
+    fn result(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<PyArrowType<RecordBatch>> {
+        if let Some(batch) = self.got.lock().unwrap().clone() {
+            return Ok(PyArrowType(batch));
+        }
+        let mut rx = self.rx.lock().unwrap();
+        let wait = Duration::from_secs_f64(timeout.unwrap_or(f64::MAX / 4.0).clamp(0.0, 1e9));
+        let msg = match block(py, tokio::time::timeout(wait, &mut *rx)) {
+            Err(_) => return Err(PyTimeoutError::new_err("the actor call is still running")),
+            Ok(got) => got.unwrap_or_else(|_| Err(Error::Failed("the actor session ended".into()))).py()?,
+        };
+        let text = |s: String| Arc::new(StringArray::from(vec![s])) as ArrayRef;
+        let batch = match msg {
+            Msg::Return(r) => r.body,
+            Msg::Error { type_name, message, traceback } => RecordBatch::try_from_iter([
+                ("type_name", text(type_name)),
+                ("message", text(message)),
+                ("traceback", text(traceback)),
+            ])
+            .map_err(|e| FieldgraphError::new_err(e.to_string()))?,
+            other => return Err(FieldgraphError::new_err(format!("actor reply: unexpected {other:?}"))),
+        };
+        *self.got.lock().unwrap() = Some(batch.clone());
+        Ok(PyArrowType(batch))
+    }
+}

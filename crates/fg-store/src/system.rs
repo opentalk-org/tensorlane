@@ -11,7 +11,7 @@ use crate::objstore::Store;
 use crate::overlay::OverlayTable;
 use crate::serve::Session;
 use arrow_array::cast::AsArray;
-use arrow_array::{ArrayRef, RecordBatch, StringArray, TimestampMicrosecondArray, new_null_array};
+use arrow_array::{ArrayRef, RecordBatch, StringArray, new_null_array};
 use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
 use async_trait::async_trait;
 use datafusion::catalog::{MemTable, SchemaProvider, TableProvider};
@@ -19,7 +19,7 @@ use datafusion::error::{DataFusionError, Result as DfResult};
 use datafusion::prelude::{SessionContext, ident, lit};
 use datafusion::scalar::ScalarValue;
 use fg_model::ids::{JobId, Pos, TableId, pos_type};
-use fg_model::record::{TableKind, Time};
+use fg_model::record::TableKind;
 use fg_model::{Error, Result};
 use lance::deps::datafusion;
 use serde_json::{Map, Value};
@@ -246,8 +246,8 @@ async fn rows_as(
 }
 
 /// The system datasets: call records committed in rounds like any table's files (core-model §2
-/// "Call records"), never user tables. Failure records stay in the Part body (`error_rows`);
-/// calls and logs come as files on the publish stream of their table (contracts K9).
+/// "Call records"), never user tables. Nodes write them (`error_rows` for failure records) as fragments
+/// on the publish stream of the table they compute (contracts K9).
 pub const ERRORS: &str = "fg.errors";
 pub const CALLS: &str = "fg.calls";
 pub const LOGS: &str = "fg.logs";
@@ -288,16 +288,10 @@ pub async fn errors_table(catalog: &Catalog) -> Result<TableId> {
     system_table(catalog, ERRORS).await
 }
 
-/// Rows of `fg.errors` from the failure records of job `job` (`_id`, `column`, `error_type`,
-/// `message`, `traceback`, and `call` and `attempts` where given, as parts carry them): `op` names
-/// each record's column's op and `_pos` is `[block, i]`.
-pub fn error_rows(
-    records: &RecordBatch,
-    job: JobId,
-    op: impl Fn(&str) -> Option<String>,
-    block: i64,
-    time: Time,
-) -> Result<RecordBatch> {
+/// Rows of `fg.errors` from the failure records of job `job` (`_id`, `error_type`, `message`,
+/// `traceback`, and `op`, `call`, `attempts` and `time` where given): `_pos` is `[block, i]` from
+/// `at = (block, first i)`.
+pub fn error_rows(records: &RecordBatch, job: JobId, at: (i64, i64)) -> Result<RecordBatch> {
     let n = records.num_rows();
     let column = |name: &str| {
         let c = records
@@ -305,22 +299,20 @@ pub fn error_rows(
             .ok_or_else(|| Error::Invalid(format!("failure records lack {name}")));
         c.and_then(|c| c.as_string_opt::<i32>().ok_or_else(|| Error::Invalid(format!("{name} is not text"))))
     };
-    let ops = StringArray::from_iter(column("column")?.iter().map(|c| c.and_then(&op)));
     let job = StringArray::from_iter_values(std::iter::repeat_n(job.to_string(), n));
-    let time =
-        TimestampMicrosecondArray::from_iter_values(std::iter::repeat_n(time.0, n)).with_timezone("UTC");
-    let pos: Vec<Pos> = (0..n as i64).map(|i| Pos(vec![block, i])).collect();
+    let pos: Vec<Pos> = (at.1..at.1 + n as i64).map(|i| Pos(vec![at.0, i])).collect();
     let given = |name: &str, t: DataType| match records.column_by_name(name) {
         Some(c) if c.data_type() == &t => c.clone(),
         _ => new_null_array(&t, n),
     };
-    let mut columns: Vec<ArrayRef> = vec![Arc::new(job), Arc::new(ops), given("call", DataType::Utf8)];
+    let mut columns: Vec<ArrayRef> =
+        vec![Arc::new(job), given("op", DataType::Utf8), given("call", DataType::Utf8)];
     columns.push(given("attempts", DataType::UInt32));
     for c in ["error_type", "message", "traceback"] {
         columns.push(Arc::new(column(c)?.clone()));
     }
     columns.extend([
-        Arc::new(time) as ArrayRef,
+        given("time", DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))),
         Arc::new(column("_id")?.clone()),
         Arc::new(Pos::to_arrow(&pos)),
     ]);

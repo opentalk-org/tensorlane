@@ -118,6 +118,7 @@ async fn tail_run_reads_by_range() -> fg_model::Result<()> {
         keys: keys.clone(),
         failed: vec![],
         values: Arc::new(Int64Array::from(vec![10, 20, 30])),
+        value_meta: Default::default(),
     };
     let cells = cellrun_io::write(&e.store, t, FileId(17), &run).await?;
     e.catalog.set_recipe(t, "y", op_key, &Default::default()).await?;

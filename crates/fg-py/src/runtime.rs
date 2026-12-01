@@ -17,6 +17,7 @@ use std::collections::VecDeque;
 #[pyclass(subclass, frozen)]
 pub(crate) struct Runtime {
     conn: Conn,
+    actors: crate::actor::Sessions,
 }
 
 /// This process's own store, or a link to a cluster's coordinator.
@@ -44,7 +45,7 @@ impl Client {
             client.rpc(Rpc::Open { project: name, store }, vec![]).await?;
             Ok(client)
         });
-        Ok(PyClassInitializer::from(Runtime { conn: Conn::Cluster(client.py()?) }).add_subclass(Client))
+        Ok(PyClassInitializer::from(Runtime { conn: Conn::Cluster(client.py()?), actors: Default::default() }).add_subclass(Client))
     }
 }
 
@@ -61,7 +62,7 @@ impl Runtime {
             local.rpc(Rpc::Open { project: name, store }, vec![]).await?;
             Ok(local)
         });
-        Ok(Runtime { conn: Conn::Local(local.py()?) })
+        Ok(Runtime { conn: Conn::Local(local.py()?), actors: Default::default() })
     }
 
     fn declare(&self, py: Python<'_>, name: String, options: &Bound<PyDict>) -> PyResult<()> {
@@ -274,21 +275,22 @@ impl Runtime {
     }
 
     #[pyo3(signature = (name, ir, method, args, idle_s=None, blobs=None))]
+    #[allow(clippy::too_many_arguments)]
     fn actor_call(
         &self,
+        py: Python<'_>,
         name: &str,
-        ir: &Bound<PyBytes>,
-        method: &str,
-        args: &Bound<PyAny>,
+        ir: Vec<u8>,
+        method: String,
+        args: PyArrowType<RecordBatch>,
         idle_s: Option<u64>,
         blobs: Option<&Bound<PyDict>>,
-    ) -> PyResult<()> {
-        let _ = (ir, method, args, idle_s, blobs);
-        Err(FieldgraphError::new_err(format!("actor {name}: actors land with MVP 4")))
+    ) -> PyResult<crate::actor::ActorReply> {
+        self.actors.call(py, self.client(), (name, ir, idle_s), method, args.0, blobs)
     }
 
     fn actor_stop(&self, py: Python<'_>, name: String) -> PyResult<()> {
-        self.done(py, Rpc::ActorStop { name }, vec![])
+        self.actors.stop(py, self.client(), name)
     }
 }
 

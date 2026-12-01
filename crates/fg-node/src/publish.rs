@@ -328,6 +328,8 @@ impl Writer {
         let addrs = c.batch.column_by_name(ADDR).expect("computed rows have addresses");
         let addrs = addrs.as_primitive::<UInt64Type>();
         let values = c.batch.column_by_name(&c.column).expect("the stage's column is set");
+        let field = c.batch.schema().field_with_name(&c.column).map(|f| f.metadata().clone());
+        w.cells.value_meta = field.expect("the stage's column is set");
         let mut flushed = vec![];
         for cells in c.cells.chunk_by(|a, b| addrs.value(a.0) >> 32 == addrs.value(b.0) >> 32) {
             let fragment = FileId(addrs.value(cells[0].0) >> 32);

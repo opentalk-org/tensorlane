@@ -43,7 +43,7 @@ pub async fn compact(
     frags: &[File],
     ids: Range<u64>,
 ) -> Result<Compacted> {
-    let table = OverlayTable::new(store, t, Some(v), vec![], vec![]).await?;
+    let table = OverlayTable::new(store, t, Some(v), vec![], vec![], &Default::default()).await?;
     let fragments: Vec<&File> = frags.iter().filter(|f| f.id == f.fragment).collect();
     let reads = fragments
         .iter()

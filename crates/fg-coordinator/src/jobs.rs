@@ -357,20 +357,19 @@ impl Shared {
                 );
             }
             let inputs = facts::live_inputs(plan, &names, &outputs, t);
-            let slice =
-                facts::slices(&self.store, &self.catalog, &submit.options.slices, &plan.graph, &names)
-                    .await?;
+            let options = (&self.store, &self.catalog, t, &submit.options);
+            let options = facts::lease_options(options, &plan.graph, &names).await?;
             let n = crate::groups::size(&plan.graph, &names, &env.workers);
-            let op_keys = facts::op_keys(&plan.graph, &names);
+            let (op_keys, ticket) = (facts::op_keys(&plan.graph, &names), crate::chains::ticket(&names));
             let block = self.blocks.lease_block(t, &names).await?;
             let ir = LeaseIr { graph: plan.graph.clone(), run: names, read: vec![] }.encode();
             let mut lease = Lease::new(job, generation, t, Work::Graph(ir), first);
-            (lease.heads, lease.blocks) = (heads.clone(), block..block + 1);
+            (lease.heads, lease.blocks, lease.region.session) = (heads.clone(), block..block + 1, ticket);
             lease.lance = facts::lance(&self.catalog, &heads).await?;
             let columns = columns.unwrap_or_default();
             lease.state = facts::lease_state(&self.catalog, t, &heads, &columns, &op_keys).await?;
             (lease.ttl_ms, lease.env, lease.inputs) = (self.config.lease_ttl.as_millis() as u64, env, inputs);
-            lease.options = facts::lease_options(&self.catalog, t, &submit.options, slice).await?;
+            lease.options = options;
             lease.state.chains = crate::chains::starts(self, &lease, &op_keys).await?;
             lease.region.fragments = fragments.filter(|_| n == 1 && !submit.options.follow);
             grants.push(self.ranks(lease, ids, n).await?);
