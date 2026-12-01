@@ -10,7 +10,7 @@ use fg_model::ids::{GenId, JobId};
 use fg_model::record::ChainKind;
 use fg_model::wire::{Mark, Work};
 use fg_store::catalog::Catalog;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 pub(crate) fn rows(ids: &[&str], pos: &[i64]) -> RecordBatch {
     with_x(ids, pos, pos.iter().map(|p| Some(*p)).collect())
@@ -96,10 +96,8 @@ async fn feed_reads_committed_then_live_overlaying_cells_at_or_below_cursor() {
     let advanced = |p| Msg::Mark(Mark::Advanced(Pos(vec![p])));
     assert_eq!(marks, [advanced(2), advanced(3), Msg::Mark(Mark::End)], "a Cell lease passes positions on");
     let spec = InputSpec { table: t, ordered: true, columns: vec!["x".into()] };
-    assert!(
-        listed(&spec).is_some_and(|c| c.contains("__fg_h")),
-        "chains hash the row stamps of listed reads"
-    );
+    let hashed = listed(&spec).is_some_and(|c| c.contains("__fg_h"));
+    assert!(hashed, "chains hash the row stamps of listed reads");
     let pass: Vec<Msg> = Rescan::new(store, Arc::new(lease), &spec, true).pass().try_collect().await.unwrap();
     assert!(matches!(&pass[..], [Msg::Rows { .. }, Msg::Mark(Mark::End)]), "a second pass from the start");
 }
@@ -125,11 +123,8 @@ fn chain_calls_key_by_their_streams_and_constants() {
     assert_eq!(*key, call);
     let stored = fg_model::wire::ChainStart { call_key: call, block: 7, from: 3, links: vec![] };
     (lease.state.chains, lease.blocks) = (vec![stored], 1..2);
-    assert_eq!(
-        (start(&lease, call).block, start(&lease, Key([1; 16])).block),
-        (7, 1),
-        "a stored start, else fresh"
-    );
+    let starts = (start(&lease, call).block, start(&lease, Key([1; 16])).block);
+    assert_eq!(starts, (7, 1), "a stored start, else fresh");
     // `count=2`, the op's worker count: the lease of a stream call runs all its ranks, keyed by group.
     let ops = vec![fg_model::rpc::Listing { op: "train".into(), graph: None }];
     let (name, memory, hosts, env) = (String::new(), String::new(), vec![], None);
@@ -224,19 +219,28 @@ async fn a_writer_far_ahead_of_a_held_read_holds_only_its_edge_credit() {
     let (_s, store, lease, drivers) = cell_feed().await;
     let (live, input) = mpsc::channel(1);
     let (mut events, _) = feed(store, &lease, &drivers, (input, false, None), _s.dir.path()).unwrap();
-    // Nobody reads the feed: the writer's 500 new rows still go in (the edge's credit, which they
-    // carry here as none, is what holds a writer back).
+    let (writer, reader) = fg_link::pair(fg_link::Carrier::Mem(Default::default())).await.unwrap();
+    let (edge, table, ten) = (writer.open("edge").await.unwrap(), lease.table, Duration::from_secs(10));
+    let theirs = reader.accept().await.unwrap();
+    // Nobody reads the feed: the writer's 500 new rows still go in, each passed on with its edge
+    // credit owed, as the edge's reader (`serve::edge`) does.
+    let msgs = (3..503).map(|p| Msg::Rows { batch: rows(&["n"], &[p]), file: FileId(17) });
     let sent = async {
-        for p in 3..503 {
-            let rows = Msg::Rows { batch: rows(&["n"], &[p]), file: FileId(17) };
-            live.send((GenId(5), Some(lease.table), rows, None)).await.unwrap();
+        for msg in msgs.chain([Msg::Mark(Mark::End)]) {
+            edge.send(msg).await.unwrap();
+            let (msg, owed) = theirs.recv_owed().await.unwrap().unwrap();
+            live.send((GenId(5), Some(table), msg, Some(owed))).await.unwrap();
         }
-        live.send((GenId(5), Some(lease.table), Msg::Mark(Mark::End), None)).await.unwrap();
     };
-    let sent = tokio::time::timeout(std::time::Duration::from_secs(10), sent).await;
-    sent.expect("the feed takes them while nobody reads it");
-    let (seen, ended) = released(&mut events, 2000).await;
-    assert_eq!((seen, ended), ((1..503).collect(), true), "the held rows, then every live row, in order");
+    tokio::time::timeout(ten, sent).await.expect("the feed takes them while nobody reads it");
+    let back = async || {
+        while edge.credit() < fg_link::STREAM_CREDIT {
+            tokio::task::yield_now().await;
+        }
+    };
+    assert!(tokio::time::timeout(Duration::from_millis(300), back()).await.is_err(), "held, they keep it");
+    assert_eq!(released(&mut events, 2000).await, ((1..503).collect(), true), "held, then live, in order");
+    tokio::time::timeout(ten, back()).await.expect("read, they give their credit back");
 }
 
 /// Reads `tables` in `_pos` order, as a join view does; the feed is read without it.

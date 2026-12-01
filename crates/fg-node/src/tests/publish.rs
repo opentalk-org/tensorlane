@@ -116,9 +116,13 @@ async fn new_rows_are_files_and_their_ids_go_before_the_part() {
     let (mut p, _coordinator, _node) = publisher().await; // an `_id` at two positions fails (O6)
     let pos: ArrayRef = Arc::new(Pos::to_arrow(&[Pos(vec![1, 0]), Pos(vec![1, 1]), Pos(vec![1, 2])]));
     let parent: ArrayRef = Arc::new(StringArray::from(vec!["p", "q", "r"]));
-    let rows =
-        RecordBatch::try_from_iter([("_id", rows.column(0).clone()), ("_pos", pos), ("_parent", parent)]);
+    let id = rows.column(0).clone();
+    let rows = RecordBatch::try_from_iter([("_id", id.clone()), ("_pos", pos), ("_parent", parent)]);
     p.rows(&store(), &rows.unwrap()).await.unwrap();
+    let held = p.ids.1[0].1.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
+    assert_eq!(held, ["_id", "_parent"], "a sealed fragment's rows go once written; its names stay");
+    let values = |a: &ArrayRef| a.to_data().buffers()[1].as_ptr();
+    assert_ne!(values(p.ids.1[0].1.column(0)), values(&id), "copied: they hold no batch the rows came in");
     let err = p.publish(Round::Now).await.unwrap_err().to_string();
     assert!(err.contains("_id b written twice, by parent p and by parent q"), "{err}");
 }

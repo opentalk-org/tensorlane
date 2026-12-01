@@ -2,14 +2,13 @@
 //! and publishes them as parts on its stream `(generation, table)` to the coordinator, with seq
 //! 1, 2, … `Publisher` is the only module that fills a `Part`.
 //!
-//! A part is identified by `(generation, table, seq)` alone: its content is the files written in
-//! its round, never the batches that produced them, so a resend after a reconnect is the same part.
-//! Its deps are the files read live since the last part that no notice has shown committed. Its
-//! files hold their bytes of the upload window until the ack (`upload`). A part with new rows is
-//! preceded by `Msg::Ids`: their `_id` hashes, sorted and deduplicated; an `_id` at two positions
-//! fails the gen (O6). The gen's first part asks for a round at once (O-D4). A checkpoint's pack is
-//! named pending by its part while its PUT runs, and `Landed` follows (O-R9). A reader task applies
-//! the acks that arrive on the same stream.
+//! A part is identified by `(generation, table, seq)` alone: its content is the files written in its
+//! round, never the batches that produced them, so a resend after a reconnect is the same part. Its
+//! deps are the files read live since the last part that no notice has shown committed. Its files hold
+//! their bytes of the upload window until the ack (`upload`). A part with new rows is preceded by
+//! `Msg::Ids`: their `_id` hashes, sorted and deduplicated; an `_id` at two positions fails the gen
+//! (O6). The gen's first part asks for a round at once (O-D4). A checkpoint's pack is named pending
+//! by its part while its PUT runs, and `Landed` follows (O-R9). A reader task applies the acks.
 
 use crate::upload::{Held, Outbox};
 use arrow_array::RecordBatch;
@@ -23,6 +22,7 @@ use fg_model::wire::{
 use fg_store::cellrun_io::Ref;
 use fg_store::objstore::Store;
 use fg_store::tables::{FileKind, FileRef};
+use lance::deps::datafusion::arrow::compute::take_record_batch;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -52,8 +52,9 @@ pub struct Publisher {
     writing: Vec<(FileId, tokio::task::JoinHandle<Result<Entry>>)>,
     /// The round's open fragments of chain yields (`append`), each in `_pos` order: id, rows, batches.
     open: Vec<(FileId, u32, Vec<RecordBatch>)>,
-    /// The part's `_id` hashes with their rows, and its fragments' batches to name a duplicate.
+    /// The part's `_id` hashes with their rows, and copies of its fragments' `_id`, `_parent` to name one.
     ids: (Vec<crate::sink::Id>, Vec<(FileId, RecordBatch)>),
+    schema: Option<arrow_schema::SchemaRef>, // of the rows last appended: a part has one
     held: Vec<Held>,
     errors: Vec<RecordBatch>,
     /// Where buffered records go: their dataset, the job, its table and the next `[block, i]`.
@@ -102,11 +103,10 @@ impl Publisher {
                 }
             }
         });
-        let (ids, held, errors, read, committed, unacked, landing, writing) = Default::default();
+        let (ids, held, errors, read, committed, unacked, landing, writing, open) = Default::default();
         let (sends, rx) = mpsc::channel(packs::IN_FLIGHT);
         let sender = Some(tokio::spawn(packs::sender(rx, stream, outbox.clone(), Arc::clone(&unacked))));
-        let (packed, store, stale, open, bundle) = Default::default();
-        let (seq, probed, next) = (0, 0, Part::default());
+        let (packed, store, stale, bundle, seq, probed, next, schema) = Default::default();
         Publisher {
             generation,
             table,
@@ -120,6 +120,7 @@ impl Publisher {
             writing,
             open,
             ids,
+            schema,
             held,
             errors,
             errors_to: None,
@@ -221,8 +222,8 @@ impl Publisher {
     pub async fn append(&mut self, store: &Store, rows: &RecordBatch) -> Result<(FileId, u32)> {
         let rows = crate::stored::cast_up(&mut self.types, rows)?;
         self.store.get_or_insert_with(|| store.clone()); // `recast` reads its files back
-        let last = self.open.first().map(|o| &o.2[0]).or(self.ids.1.last().map(|i| &i.1));
-        if last.is_some_and(|b| b.schema() != rows.schema()) {
+        let other = self.schema.replace(rows.schema()).filter(|s| *s != rows.schema());
+        if other.is_some() && (!self.open.is_empty() || !self.ids.1.is_empty()) {
             self.publish_all(Round::Now).await?; // one type per part: the round widens between them
         }
         let first = pos_at(&rows, false);
@@ -251,19 +252,18 @@ impl Publisher {
 
     fn sealed(&mut self, id: FileId, batches: Vec<RecordBatch>) -> Result<()> {
         let rows = lance::deps::datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
-        let (store, t, index) =
-            (self.store.clone().expect("`append` keeps it"), self.table, self.index.clone());
-        let put = rows.clone();
-        let write = async move { fg_store::tables::write_indexed(&store, t, id, &put, (&index, &[])).await };
-        self.writing.push((id, tokio::spawn(async move { Ok(Entry::File(data_file(id, write.await?))) })));
         let keys = rows.column_by_name("_id").map(|c| fg_store::tables::id_keys(c)).transpose()?;
         let list = rows.column_by_name("_pos").and_then(|p| p.as_any().downcast_ref());
         let positions = list.map(Pos::from_arrow).transpose()?;
         if let (Some(keys), Some(positions)) = (keys, positions) {
-            let at = (0..).map(|row| (id, row));
-            self.ids.0.extend(keys.into_iter().zip(positions).zip(at).map(|((k, p), (f, r))| (k, p, f, r)));
-            self.ids.1.push((id, rows));
+            self.ids.0.extend(keys.into_iter().zip(positions).zip(0..).map(|((k, p), r)| (k, p, id, r)));
+            let cols: Vec<_> = ["_id", "_parent"].iter().flat_map(|c| rows.schema().index_of(c)).collect();
+            let all = arrow_array::UInt32Array::from_iter_values(0..rows.num_rows() as u32);
+            self.ids.1.push((id, take_record_batch(&rows.project(&cols)?, &all)?));
         }
+        let (store, t, index) = (self.store.clone().expect("appended"), self.table, self.index.clone());
+        let write = async move { fg_store::tables::write_indexed(&store, t, id, &rows, (&index, &[])).await };
+        self.writing.push((id, tokio::spawn(async move { Ok(Entry::File(data_file(id, write.await?))) })));
         Ok(())
     }
 

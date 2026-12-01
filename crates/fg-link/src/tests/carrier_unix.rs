@@ -27,6 +27,23 @@ async fn memfd_arena_refs_release_and_backpressure() {
 }
 
 #[tokio::test]
+async fn memfd_arena_reuses_its_lowest_free_pages() {
+    let x: ArrayRef = Arc::new(Int64Array::from_iter_values(0..200));
+    let bytes = Msg::Batch(RecordBatch::try_from_iter([("x", x)]).unwrap()).encoded().unwrap();
+    let len = (bytes.len() as u64).next_multiple_of(ALIGN);
+    let arena = Arena::new(64 * len).unwrap();
+    let mut live = std::collections::VecDeque::new();
+    for _ in 0..200 {
+        let at = arena.put(&bytes).await.unwrap();
+        assert!(at < 2 * len, "two live messages touch two messages' pages, not the arena: {at}");
+        live.push_back(at);
+        if live.len() == 2 {
+            arena.free(live.pop_front().unwrap());
+        }
+    }
+}
+
+#[tokio::test]
 async fn memfd_batch_send_copies_nothing() {
     let (a, b) = crate::pair(Carrier::Memfd).await.unwrap();
     let (tx, rx) = (a.open("big").await.unwrap(), b.accept().await.unwrap());

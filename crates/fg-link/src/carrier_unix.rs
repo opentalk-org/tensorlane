@@ -4,9 +4,11 @@
 //! the body mode; in arena mode the sender's arena fd rides along (SCM_RIGHTS). The dialer takes
 //! the acceptor's mode. Each side writes its outgoing bodies into its own arena and sends `Ref`s,
 //! and the peer maps that arena read-only and decodes in place. Once the reader has dropped every
-//! buffer of a `Ref`, it sends a `Release` frame for it, which frees the range. Arena space is a
-//! ring of 64-byte-aligned ranges, freed in any order; a full arena makes the writer wait until a
-//! release, or until the peer is gone.
+//! buffer of a `Ref`, it sends a `Release` frame for it, which frees the range. Ranges are 64-byte
+//! aligned, freed in any order, and each takes the lowest gap that fits: a memfd page once written
+//! stays resident in both processes, so the pages touched stay near the peak of live bytes rather
+//! than the bytes passed through. A full arena makes the writer wait until a release, or until the
+//! peer is gone.
 //! Hand-written over libc: no crate in the workspace passes fds or maps a memfd.
 
 use crate::stream::{Event, Inlet};
@@ -14,7 +16,7 @@ use crate::{Carrier, Faults, Link, Out, Writer, lost, read_frame};
 use arrow_buffer::Buffer;
 use fg_model::wire::{Body, Encoded, Frame, Msg};
 use fg_model::{Error, Result};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -231,17 +233,9 @@ impl Drop for Map {
 /// This side's arena for outgoing bodies.
 pub(crate) struct Arena {
     map: Map,
-    /// `None` once the peer is gone.
-    ring: Mutex<Option<Ring>>,
+    /// Live ranges, offset to length; `None` once the peer is gone.
+    ranges: Mutex<Option<BTreeMap<u64, u64>>>,
     freed: Notify,
-}
-
-/// Live ranges in allocation order: from the oldest (the tail) to `head`, wrapping at the end.
-#[derive(Default)]
-struct Ring {
-    head: u64,
-    live: BTreeMap<u64, u64>,
-    order: VecDeque<u64>,
 }
 
 impl Arena {
@@ -252,8 +246,8 @@ impl Arena {
         // SAFETY: sizes the fd we own.
         sys(unsafe { libc::ftruncate(fd.as_raw_fd(), cap as libc::off_t) }).map_err(lost)?;
         let map = Map::new(fd, cap as usize, libc::PROT_READ | libc::PROT_WRITE)?;
-        let (ring, freed) = (Mutex::new(Some(Ring::default())), Notify::new());
-        Ok(Arena { map, ring, freed })
+        let (ranges, freed) = (Mutex::new(Some(BTreeMap::new())), Notify::new());
+        Ok(Arena { map, ranges, freed })
     }
 
     /// Whether a message of `len` bytes can go in the arena.
@@ -266,8 +260,8 @@ impl Arena {
         let len = e.len() as u64;
         loop {
             let freed = self.freed.notified();
-            let at = match self.ring.lock().unwrap().as_mut() {
-                Some(ring) => ring.alloc(len, self.map.len as u64),
+            let at = match self.ranges.lock().unwrap().as_mut() {
+                Some(live) => alloc(live, len, self.map.len as u64),
                 None => return Err(lost("the peer is gone")),
             };
             if let Some(at) = at {
@@ -282,46 +276,32 @@ impl Arena {
 
     /// Fails every waiting and later `put`.
     fn close(&self) {
-        *self.ring.lock().unwrap() = None;
+        *self.ranges.lock().unwrap() = None;
         self.freed.notify_waiters();
     }
 
     pub(crate) fn free(&self, offset: u64) {
-        let mut ring = self.ring.lock().unwrap();
-        let Some(ring) = ring.as_mut() else { return };
-        ring.live.remove(&offset);
-        while let Some(tail) = ring.order.front()
-            && !ring.live.contains_key(tail)
-        {
-            ring.order.pop_front();
+        if let Some(live) = self.ranges.lock().unwrap().as_mut() {
+            live.remove(&offset);
         }
         self.freed.notify_waiters();
     }
 }
 
-impl Ring {
-    /// A range of `len` bytes at the head, wrapping to 0 when the end has no room.
-    fn alloc(&mut self, len: u64, cap: u64) -> Option<u64> {
-        let len = len.next_multiple_of(ALIGN);
-        let at = match self.order.front().copied() {
-            None => 0,
-            // Live ranges span [tail, head): the free space is after head, then before tail.
-            Some(tail) if tail < self.head => match self.head + len <= cap {
-                true => self.head,
-                false if len <= tail => 0,
-                false => return None,
-            },
-            // Wrapped: the free space is [head, tail).
-            Some(tail) => match self.head + len <= tail {
-                true => self.head,
-                false => return None,
-            },
-        };
-        self.head = at + len;
-        self.live.insert(at, len);
-        self.order.push_back(at);
-        Some(at)
+/// The lowest gap of `cap` bytes outside `live` that holds `len` bytes, taken.
+fn alloc(live: &mut BTreeMap<u64, u64>, len: u64, cap: u64) -> Option<u64> {
+    let (len, mut at) = (len.next_multiple_of(ALIGN), 0);
+    for (&start, &n) in live.iter() {
+        if at + len <= start {
+            break;
+        }
+        at = start + n;
     }
+    if at + len > cap {
+        return None;
+    }
+    live.insert(at, len);
+    Some(at)
 }
 
 /// The peer's arena, mapped read-only.
