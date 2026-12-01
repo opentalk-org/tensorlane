@@ -18,6 +18,8 @@ use fg_model::{Error, Result};
 use fg_store::catalog::Catalog;
 use fg_store::index;
 use fg_store::schema::field_of;
+use fg_store::sql::Params;
+use lance::deps::datafusion::prelude::SessionContext;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -184,29 +186,37 @@ pub(crate) async fn define_writer(
     catalog.put(&[w]).await
 }
 
-/// Adds the saved `DefineWriter` graphs of each rowless table `graph`'s views read that it writes
-/// none of: an unstored prerequisite runs in its consumer, from any process. Whether it added one.
+/// Adds, as targets, the saved `DefineWriter` graphs of the rowless tables `graph` reads and
+/// writes none of, until none is left: unstored prerequisites run in their consumer. Whether any.
 pub(crate) async fn writers(catalog: &Catalog, graph: &mut GraphSpec) -> Result<bool> {
-    let (ctx, mut found) = (lance::deps::datafusion::prelude::SessionContext::new(), vec![]);
+    let (ctx, mut reads, mut found) = (SessionContext::new(), BTreeSet::new(), vec![]);
     for n in graph.nodes.values() {
-        let Node::View { sql, params } = n else { continue };
-        for t in fg_store::classify::view_reads(sql, &fg_store::sql::Params::from_json(params)?, &ctx)? {
-            let written = graph.nodes.keys().any(|n| matches!(n, Name::Writer { table, .. } if *table == t));
-            let Some(id) = catalog.table_id(&t).await?.filter(|_| !written) else { continue };
-            if catalog.head(id).await?.is_none() {
-                let filter = Some("table_id = $1 AND dropped IS NULL AND ir IS NOT NULL".into());
-                let q = fg_model::record::Query { filter, binds: vec![id.0.into()], ..Default::default() };
-                found.extend(catalog.rows::<Writer>(q).await?.into_iter().map(|w| (t.clone(), w)));
-            }
+        if let Node::View { sql, params } = n {
+            reads.extend(fg_store::classify::view_reads(sql, &Params::from_json(params)?, &ctx)?);
+        }
+        let over = if let Node::Rows { over: Some(t), .. } = n { Some(t.clone()) } else { None };
+        reads.extend(n.streams().into_iter().map(String::from).chain(over));
+    }
+    for t in reads {
+        let written = graph.nodes.keys().any(|n| matches!(n, Name::Writer { table, .. } if *table == t));
+        let Some(id) = catalog.table_id(&t).await?.filter(|_| !written) else { continue };
+        if catalog.head(id).await?.is_none() {
+            let filter = Some("table_id = $1 AND dropped IS NULL AND ir IS NOT NULL".into());
+            let q = fg_model::record::Query { filter, binds: vec![id.0.into()], ..Default::default() };
+            found.extend(catalog.rows::<Writer>(q).await?.into_iter().map(|w| (t.clone(), w)));
         }
     }
-    for (table, w) in &found {
+    if found.is_empty() {
+        return Ok(false);
+    }
+    for (table, w) in found {
         let saved = GraphSpec::decode(w.ir.as_deref().unwrap_or_default().as_bytes())?.nodes;
         saved.into_iter().for_each(|(n, node)| _ = graph.nodes.entry(n).or_insert(node));
-        let node = Node::Writer { column: w.column_name.clone(), rank: None };
-        graph.nodes.insert(Name::Writer { table: table.clone(), source: w.source.clone() }, node);
+        graph.targets.insert(fg_logic::ir::Target::Table(table.clone()));
+        let node = Node::Writer { column: w.column_name, rank: None };
+        graph.nodes.insert(Name::Writer { table, source: w.source }, node);
     }
-    Ok(!found.is_empty())
+    Box::pin(writers(catalog, graph)).await.map(|_| true) // what the added writers read in turn
 }
 
 /// Removes what table `source` wrote as a writer: the rows under each such writer's rank, and

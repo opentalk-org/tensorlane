@@ -64,7 +64,7 @@ async fn start_with(stages: Vec<(Stage, Vec<Link>)>, store: Store, marks: bool) 
     let outbox = Outbox::new(Window::new(1 << 20), 1..99);
     let p = Publisher::new(GenId(1), TableId(1), node.open("publish").await.unwrap(), outbox.clone());
     let columns = stages.into_iter().map(|(st, links)| column(st, links, store.clone())).collect();
-    let drivers: Vec<Box<dyn Driver>> = vec![Box::new(Cell::new(TableId(1), columns))];
+    let drivers: Vec<Box<dyn Driver>> = vec![Box::new(Cell::new(TableId(1), columns, &Default::default()))];
     let ((tx, input), (out, rx), (events, feed)) = (mpsc::channel(8), mpsc::channel(8), mpsc::channel(8));
     let (tagged, from) = mpsc::channel(8);
     let mut input: mpsc::Receiver<Msg> = input;

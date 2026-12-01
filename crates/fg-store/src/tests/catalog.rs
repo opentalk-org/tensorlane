@@ -87,9 +87,8 @@ async fn a_catalog_from_before_writer_graphs_opens_and_keeps_its_writers() -> Re
     let c = Catalog::open(&path).await?;
     let t = c.create_table("t").await?;
     let Pool::Lite(pool) = &c.pool else { unreachable!() };
-    let old =
-        "ALTER TABLE writers DROP COLUMN ir; INSERT INTO writers (table_id, name, rank, source, defined)
-        VALUES (1, 't', 1, 's', 5)";
+    sqlx::raw_sql("ALTER TABLE writers DROP COLUMN ir").execute(pool).await.unwrap();
+    let old = "INSERT INTO writers (table_id, name, rank, source, defined) VALUES (1, 't', 1, 's', 5)";
     sqlx::raw_sql(old).execute(pool).await.unwrap();
     pool.close().await;
     let c = Catalog::open(&path).await?;

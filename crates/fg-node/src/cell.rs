@@ -150,10 +150,10 @@ pub(crate) struct Cell {
 }
 
 impl Cell {
-    /// Drives `columns`, in order.
-    pub(crate) fn new(table: TableId, columns: Vec<Column<'static>>) -> Cell {
+    /// Drives `columns`, in order, over a table whose committed fragments hold `rows` rows each.
+    pub(crate) fn new(table: TableId, columns: Vec<Column<'static>>, rows: &BTreeMap<FileId, u64>) -> Cell {
         let writer = |c: &Column| match c.stage.store {
-            ir::Store::Stored => Some(Writer::new(&c.stage.column, c.stage.op.op_key)),
+            ir::Store::Stored => Some(Writer::new(&c.stage.column, c.stage.op.op_key, rows.clone())),
             ir::Store::Unstored => None,
         };
         let out = Out { writers: columns.iter().map(writer).collect(), ..Out::default() };
@@ -234,8 +234,7 @@ impl Cell {
         calls.into_iter().for_each(|c| sink.call(c));
         routed.into_iter().for_each(|m| sink.route(m));
         for (run, recipe) in flushed {
-            let (run, refs) = crate::sink::sorted(run)?;
-            sink.cells(run, &refs, recipe).await?;
+            sink.cells(run, recipe).await?;
         }
         errors.into_iter().for_each(|e| sink.error(e));
         Ok(())

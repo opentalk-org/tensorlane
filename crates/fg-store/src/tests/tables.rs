@@ -2,7 +2,7 @@ use super::*;
 use crate::catalog::Catalog;
 use crate::commit::commit;
 use arrow_array::{Int64Array, StringArray, cast::AsArray, types::Int64Type, types::UInt64Type};
-use fg_model::ids::Key;
+use fg_model::ids::{Key, Pos, RowAddr};
 use fg_testkit::TempStore;
 use futures::TryStreamExt;
 use lance::deps::datafusion::arrow::compute::concat_batches;
@@ -74,6 +74,19 @@ async fn an_all_null_column_reads_null_beside_a_typed_one_in_one_round() -> Resu
             (0..2).map(|r| array_value_to_string(all.column_by_name("v").unwrap(), r).unwrap()).collect();
         assert_eq!(v, ["", "7"], "typed first: {typed_first}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn version_diff_names_columns_whose_values_moved_in_a_kept_fragment() -> Result<()> {
+    let e = Env::new().await;
+    e.put(16, &["a"], &[&[1]]).await?;
+    let from = e.2.head(e.3).await?.unwrap();
+    let at = rename_field(&e.1, e.3, from, "x", Some("w")).await?;
+    let to = rename_field(&e.1, e.3, at, "_u", Some("x")).await?; // fragment 16 keeps its id
+    let diff = version_diff(&e.1, e.3, from, to).await?;
+    let moved: Vec<(FileId, &str)> = diff.moved.iter().map(|m| (m.0, m.1.as_str())).collect();
+    assert_eq!(moved, [(FileId(16), "_u"), (FileId(16), "w"), (FileId(16), "x")], "_id and _pos did not");
     Ok(())
 }
 

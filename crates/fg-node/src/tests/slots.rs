@@ -34,23 +34,15 @@ async fn call_tmpdir_lifecycle() {
 #[tokio::test]
 async fn instances_init_once_per_process_and_actor_errors_keep_the_stream() {
     let (node, worker) = fg_link::pair(fg_link::Carrier::Mem(Default::default())).await.unwrap();
-    let (procs, bundle) =
-        (crate::procs::Procs::new(vec![], std::time::Duration::ZERO).unwrap(), Arc::default());
-    let slots = Slots::over(vec![node]).pooled(Arc::new(procs), Arc::clone(&bundle));
-    let key = fg_model::ids::Key([7; 16]);
-    bundle.set("b.tar.zst".to_owned()).unwrap();
+    let (slots, key) = (Slots::over(vec![node]), fg_model::ids::Key([7; 16]));
     let body = arrow_array::RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty()));
-    let init = fg_model::wire::Init { instance: key, entry: "m:C".into(), seed: 1, body, bundle: None };
+    let init = fg_model::wire::Init { instance: key, entry: "m:C".into(), seed: 1, body };
     slots.instance(key, init.clone());
     let call = || Call { instance: Some(key), ..serde_json::from_str::<Call>(CALL).unwrap() };
     let (_one, s) = (slots.call(call()).await.unwrap(), worker.accept().await.unwrap());
-    let bundled = |m: Option<Msg>| match m {
-        Some(Msg::Init(i)) => i.bundle,
-        Some(Msg::Call(c)) => c.bundle,
-        _ => None,
-    };
-    assert_eq!(bundled(s.recv().await.unwrap()).as_deref(), Some("b.tar.zst"), "Init first, with the bundle");
-    assert_eq!(bundled(s.recv().await.unwrap()).as_deref(), Some("b.tar.zst"), "so is the call");
+    let first = |m: Option<Msg>| m.map(|m| std::mem::discriminant(&m));
+    assert_eq!(first(s.recv().await.unwrap()), first(Some(Msg::Init(init.clone()))), "Init first");
+    assert!(matches!(s.recv().await.unwrap(), Some(Msg::Call(_))));
     let (_two, s) = (slots.call(call()).await.unwrap(), worker.accept().await.unwrap());
     assert!(matches!(s.recv().await.unwrap(), Some(Msg::Call(_))), "the process holds it already");
     let (actor, s) = (slots.actor(init.clone()).await.unwrap(), worker.accept().await.unwrap());
@@ -106,4 +98,11 @@ async fn a_failed_background_start_fails_its_slots_first_call_with_its_error() {
     let call = || serde_json::from_str::<Call>(CALL).unwrap();
     assert!(matches!(slots.call(call()).await, Err(Error::Invalid(e)) if e == "no such package"));
     assert!(slots.call(call()).await.is_err(), "the slot stays down");
+}
+
+impl<'a> Slots<'a> {
+    /// Slots over started workers; `start` replaces a lost one.
+    pub(crate) fn start(workers: Vec<Worker>, start: Start) -> Slots<'a> {
+        Slots::of(workers.into_iter().map(|w| Slot::new(None, Some(w))), Some(start))
+    }
 }

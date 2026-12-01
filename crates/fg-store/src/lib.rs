@@ -34,6 +34,7 @@ pub mod sql;
 mod sqltext;
 pub mod system;
 pub mod tables;
+mod versions;
 
 use fg_model::Error;
 use std::fmt::Display;

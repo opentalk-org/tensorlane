@@ -1,4 +1,5 @@
 import textwrap
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -158,3 +159,19 @@ def test_rebinding_a_column_to_other_arguments_recomputes_it(p):
     t["a"] = fg.op(plus_ten)(t.y)  # the same op and constants, another argument column
     assert p.run(t.a).wait(30).status == "succeeded"
     assert p.get(t.a) == [15]
+
+
+def staggered(x: int) -> int:
+    time.sleep(0.25 * x)  # a table's cells finish over several 200 ms commit rounds
+    return 2 * x
+
+
+def test_cells_committed_over_several_rounds_cover_their_fragment(p):
+    """A rerun of columns whose cells committed in several rounds asks no worker (an unplaceable one is
+    refused only for rows to compute): ten tables, so a lucky one-round commit cannot pass it."""
+    tables = [p.table(f"t{i}", [{"id": str(j), "x": j} for j in range(4)]) for i in range(10)]
+    for t in tables:
+        t["y"] = fg.op(staggered)(t.x)
+    assert p.run(*[t.y for t in tables]).wait(60).status == "succeeded"
+    p.worker("nowhere", ops=["staggered"], hosts="no-such-node")
+    assert p.run(*[t.y for t in tables]).wait(30).status == "succeeded"

@@ -169,11 +169,7 @@ fn types<'a>(parts: &[(usize, usize, JobId, &'a Part)], stored: &Stored) -> Type
     let (mut seen, mut failed, mut defer, mut widen, mut recast) =
         (BTreeMap::new(), vec![], vec![], vec![], vec![]);
     let wider = |h: Option<&DataType>, f: &Field| {
-        let t = f.data_type();
-        h.is_some_and(|h| {
-            ![&DataType::Null, t].contains(&h)
-                && fg_store::schema::widen(f.name(), h, t).ok().as_ref() == Some(t)
-        })
+        h.is_some_and(|h| crate::literal::widens(f.name(), h, f.data_type()))
     };
     let fragments =
         |p: &'a Part| p.files.iter().flat_map(|f| &f.columns).filter_map(|(n, t)| value_type(n, t).ok());

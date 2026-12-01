@@ -50,14 +50,17 @@ pub async fn compact(
     ids: Range<u64>,
     index: &[String],
 ) -> Result<Compacted> {
-    rewrite(store, t, v, frags, ids, index, &Reshape::Recompute(&[])).await
+    rewrite(store, t, v, frags, ids, index, &Reshape::Keep).await
 }
 
 /// What a rewrite of every fragment changes besides the file ids.
 pub enum Reshape<'a> {
+    /// Nothing: a compaction.
+    Keep,
     /// Column `.0` of the rows cast to `.1`.
     Cast(&'a str, &'a DataType),
-    /// The cells of these columns not carried: they read an input that changed.
+    /// The cells of these columns not carried, as they read an input that changed, and every row
+    /// restamped (`__fg_h`), so chains over `t` (keyed by stamps, not values) read anew.
     Recompute(&'a [String]),
 }
 
@@ -91,6 +94,15 @@ async fn rewrite(
         .map(|a| RowAddr::new(FileId(a >> 32), *a as u32))
         .collect();
     let mut data = rows.project(&(0..addr_at).collect::<Vec<_>>())?;
+    if let Reshape::Recompute(_) = reshape
+        && let Ok(at) = data.schema().index_of("__fg_h")
+    {
+        let old = data.column(at).as_fixed_size_binary().iter().map(|h| h.unwrap_or_default());
+        let new = old.map(|h| Key::derive(fg_model::ids::Domain::Stamp, &[h]).0);
+        let mut columns = data.columns().to_vec();
+        columns[at] = Arc::new(arrow_array::FixedSizeBinaryArray::try_from_iter(new)?);
+        data = RecordBatch::try_new(data.schema(), columns)?;
+    }
     if let Reshape::Cast(column, to) = *reshape {
         let at = data.schema().index_of(column).ctx("widen")?;
         let mut fields: Vec<Field> = data.schema().fields().iter().map(|f| f.as_ref().clone()).collect();
@@ -140,7 +152,7 @@ async fn rewrite(
 /// runs carried (as `compact` does) and new file ids from `ids` (`widen_ids` of them); the round
 /// retires every old fragment. `Cast` widens a column (the commit gives the field its wider type);
 /// `Recompute` serves an input renamed in place, which reads other values under the same name:
-/// every reader of `t` (keyed by its fragment ids) and each named column recomputes.
+/// every reader of `t` (keyed by its fragment ids or row stamps) and each named column recomputes.
 pub async fn rewrite_all(
     store: &Store,
     catalog: &Catalog,

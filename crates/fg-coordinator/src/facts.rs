@@ -105,7 +105,8 @@ pub async fn plan(
         }
     }
     fg_store::classify::check_views(store, catalog, &graph, &|t| heads.get(t).map(|h| h.0)).await?;
-    let selection = graph.select_stored(|t| heads.get(t).is_some_and(|h| h.1.is_some()));
+    let mut selection = graph.select_stored(|t| heads.get(t).is_some_and(|h| h.1.is_some()));
+    fg_logic::loops::include(&mut selection, &fg_logic::loops::components(&graph, &facts.view_reads));
     facts.outputs.extend(crate::options::expanded_by(catalog, &graph).await?);
     facts.outputs.extend(crate::resume::streamed_by(catalog, &graph).await?);
     refuse::check(&graph, &selection, &facts)?;

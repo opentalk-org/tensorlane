@@ -36,7 +36,7 @@ async fn parts_carry_refs_voids_records_and_open_deps() {
     let (mut p, coordinator, _node) = publisher().await;
     let ((), ()) = (p.read(&[FileId(2), FileId(4)]), p.notice(&[FileId(2)]));
     let hit = Ref { table: TableId(1), file: FileId(40), row: 0 };
-    p.write(&store(), run(&[0, 1, 2], &[]), &[(1, hit)], Key([2; 16])).await.unwrap();
+    p.write(&store(), run(&[0, 1, 2], &[]), &[(1, hit)], (Key([2; 16]), false)).await.unwrap();
     p.void(FileId(5), vec![7]);
     let names = ["_id", "column", "error_type", "message", "traceback"];
     let error = |c: &str| -> ArrayRef { Arc::new(StringArray::from(vec![c])) };
@@ -158,7 +158,7 @@ async fn parts_are_identified_by_gen_table_seq_only() {
     let mut parts = vec![];
     for cuts in [&[1][..], &[2]] {
         let (mut p, coordinator, _node) = publisher().await;
-        p.write(&store(), run(&[0, 1, 2], cuts), &[], Key([2; 16])).await.unwrap();
+        p.write(&store(), run(&[0, 1, 2], cuts), &[], (Key([2; 16]), false)).await.unwrap();
         p.publish(Round::Interval).await.unwrap();
         parts.push(next(&coordinator.accept().await.unwrap()).await);
     }
@@ -217,7 +217,7 @@ async fn the_files_of_one_part_upload_in_parallel_and_join_it_at_publish() {
         let rows = RecordBatch::try_from_iter([("_id", id), ("_pos", pos)]).unwrap();
         ids.push(tokio::time::timeout(soon, p.rows(&store, &rows)).await.expect("a PUT runs on").unwrap());
     }
-    let cells = p.write(&store, run(&[0, 1], &[]), &[], Key([2; 16]));
+    let cells = p.write(&store, run(&[0, 1], &[]), &[], (Key([2; 16]), false));
     tokio::time::timeout(soon, cells).await.expect("a cell run's PUT runs on").unwrap();
     let errors =
         ["_id", "column", "error_type", "message", "traceback"].map(|n| (n, StringArray::from(vec![n])));
@@ -242,7 +242,7 @@ async fn an_interval_publish_returns_while_its_puts_run_and_its_part_follows_the
     let s = Box::leak(Box::new(fg_testkit::TempStore::default()));
     let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
     s.faults.inject(fg_testkit::Op::Put, "", fg_testkit::Action::Block);
-    p.write(&store, run(&[0, 1, 2], &[]), &[], Key([2; 16])).await.unwrap();
+    p.write(&store, run(&[0, 1, 2], &[]), &[], (Key([2; 16]), false)).await.unwrap();
     let wait = std::time::Duration::from_secs(2);
     let published = tokio::time::timeout(wait, p.publish(Round::Interval)).await;
     assert!(published.is_ok_and(|s| s.unwrap() == 1), "the lease goes on while its part's PUTs run");

@@ -154,8 +154,12 @@ def test_parents_whose_values_changed_expand_again(p):
     ok(p.run(p.table("o", fg.op(kids)(p.table("t").x))))
     t = p.table("t", [{"id": f"p{x}", "x": x + 1} for x in range(1, 4)])  # same ids, new values
     ok(p.run(p.table("o", fg.op(kids)(t.x))))
-    want = sorted(10 * y + i for y in range(2, 5) for i in range(y))
-    assert sorted(r["v"] for r in rows(p, "SELECT v FROM o")) == want, "no child of an old value stays"
+    want = []
+    for y in range(2, 5):
+        want.extend(10 * y + i for i in range(y))
+    assert sorted(r["v"] for r in rows(p, "SELECT v FROM o")) == sorted(want), (
+        "no child of an old value stays"
+    )
 
 
 def test_calls_are_recorded_like_row_ops(p):

@@ -96,7 +96,8 @@ pub(crate) async fn build(
         columns.push(column);
     }
     if !columns.is_empty() {
-        drivers.push(Box::new(Cell::new(lease.table, columns)));
+        let rows = lease.state.id_runs.iter().filter(|r| r.table == lease.table).map(|r| (r.file, r.rows));
+        drivers.push(Box::new(Cell::new(lease.table, columns, &rows.collect())));
     }
     match drivers.is_empty() {
         true => Err(Error::Invalid("the lease runs no op this node drives".into())),
@@ -292,6 +293,8 @@ pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<ChainCall>> {
             let (param, table, columns) = (param.clone(), table.clone(), column.iter().cloned().collect());
             streams.push(ChainStream { param, table, id: h.1, columns });
         }
+        let member = |t: &str| Key::derive(fg_model::ids::Domain::Cell, &[b"loop member", t.as_bytes()]);
+        keys.extend(table.filter(|_| tables.len() > 1).map(member)); // which member, by table name
         let one = RecordBatchOptions::new().with_row_count(Some(1));
         let empty = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &one)?;
         let args = crate::stamp::args(&others, &empty, &[0])?;
@@ -320,10 +323,8 @@ pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<ChainCall>> {
             (_, false) => ChainKind::Stream,
         };
         // A source or stream call's return is its table's `.result`, stored under its Rows name.
-        let rows = match name {
-            Name::Rows(t) if split == Split::One && writes.is_some() => Some(t.clone()),
-            _ => None,
-        };
+        let single = matches!(name, Name::Rows(_)) && split == Split::One && writes.is_some();
+        let rows = name.table().filter(|_| single).map(String::from);
         let (op, value, retries) = (op.clone(), value.cloned().or(rows), op.exec.retries);
         let refresh = lease.options.refresh.contains(&op.op_key);
         let spec = ChainSpec { op, kind, streams, args, read_version, value, key, retries, refresh };

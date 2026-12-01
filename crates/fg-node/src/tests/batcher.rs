@@ -47,3 +47,9 @@ async fn a_timed_out_call_gives_up_its_worker() {
     assert!(matches!(timed, Err(Fault::User { .. })), "a timeout");
     assert!(slots.call(call()).await.is_err(), "the timed-out call's stuck worker takes no next call");
 }
+
+impl Limit {
+    pub(crate) fn now(&self) -> usize {
+        self.state.lock().unwrap().0
+    }
+}

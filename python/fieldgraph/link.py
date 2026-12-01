@@ -277,7 +277,7 @@ class Finished:
             self.sent = max(end, 1)
 
 
-HELD_S = 0.05  # the longest a yield waits for more of its batch
+HELD_S, YIELDS = 0.05, 65536  # a yield waits at most HELD_S for more of its batch of YIELDS (a fragment)
 
 
 class Yields:
@@ -304,7 +304,7 @@ class Yields:
                 self.flush()
                 return checkpoint(self.inbox, self.row, v, self.call_key)
             held = time.monotonic() - self.since > HELD_S
-            if self.items and (type(v) is not self.kind or len(self.items) >= CHUNK or held):
+            if self.items and (type(v) is not self.kind or len(self.items) >= YIELDS or held):
                 self.flush()
             self.since = self.since if self.items else time.monotonic()
             self.kind = type(v)

@@ -46,3 +46,19 @@ fn covered_parents_keep_their_children_but_refreshed_ones() {
     kept.state.keeps = vec![(s.op.op_key, vec![Key([3; 16])])];
     assert!(Reuse::of(&kept, &s).skip(FileId(5), "a"), "keep= accepts the kept key's expansion");
 }
+
+#[test]
+fn a_fragment_whose_read_column_moved_is_expanded_again() {
+    let s = spec();
+    let binding = fg_logic::keys::binding(s.params.iter().map(|p| &p.1));
+    let mine = fg_logic::keys::recipe_key(&s.op.op_key, &[], &binding);
+    let mut leaves = vec![];
+    crate::stamp::leaves(&s.params, &mut leaves);
+    let read = leaves[0].0.to_owned();
+    let mut reuse = Reuse::of(&lease(mine), &s);
+    reuse.moved(7, &[(FileId(5), "unread".into())]);
+    reuse.moved(6, &[(FileId(5), read.clone())]);
+    assert!(reuse.skip(FileId(5), "a"), "a column it does not read, or another version's move");
+    reuse.moved(7, &[(FileId(5), read)]);
+    assert!(!reuse.skip(FileId(5), "a"), "the values it read moved: its parents run again");
+}

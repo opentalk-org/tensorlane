@@ -222,11 +222,6 @@ impl Disk {
         Ok(Disk { root: root.to_owned(), free: free(root)? })
     }
 
-    #[cfg(test)]
-    pub(crate) fn at(root: &Path, free: u64) -> Disk {
-        Disk { root: root.to_owned(), free }
-    }
-
     /// (used, target) in bytes.
     pub(crate) fn reading(&self) -> (u64, u64) {
         (self.free.saturating_sub(free(&self.root).unwrap_or(self.free)), self.free)
@@ -270,19 +265,9 @@ impl Gate {
         self.0.send_if_modified(|why| std::mem::replace(why, p.why()) != *why);
     }
 
-    #[cfg(test)]
-    pub(crate) fn why(&self) -> Option<String> {
-        self.0.borrow().clone()
-    }
-
     /// Waits until a new call may start.
     pub(crate) async fn admit(&self) {
         drop(self.0.subscribe().wait_for(Option::is_none).await);
-    }
-
-    #[cfg(test)]
-    async fn admit_owned(self) {
-        self.admit().await
     }
 }
 

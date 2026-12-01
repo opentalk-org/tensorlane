@@ -14,7 +14,7 @@ use futures::future::BoxFuture;
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Open calls per slot unless `depth` says otherwise: concurrency 1 × 4 (K2).
@@ -56,10 +56,8 @@ pub(crate) struct Slots<'a> {
     instances: Mutex<BTreeMap<Key, Init>>,
     /// Where its workers' output goes while it holds them, and the op it runs.
     logs: Option<crate::tmpdir::Owner>,
-    /// The node's pool its idle workers go back to, and the job's bundle its calls carry, known
-    /// once a worker started (`Host::launch`).
+    /// The node's pool its idle workers go back to (`give_back`).
     pool: Option<Arc<Procs>>,
-    bundle: Arc<OnceLock<String>>,
     _borrow: PhantomData<&'a ()>,
 }
 
@@ -85,12 +83,6 @@ impl Slot {
 }
 
 impl<'a> Slots<'a> {
-    /// Slots over started workers; `start` replaces a lost one.
-    #[cfg(test)]
-    pub(crate) fn start(workers: Vec<Worker>, start: Start) -> Slots<'a> {
-        Slots::of(workers.into_iter().map(|w| Slot::new(None, Some(w))), Some(start))
-    }
-
     /// `n` slots whose workers start in the background, so the lease reads its input meanwhile; a
     /// failed start fails the slot's first call with its error, and the slot stays down.
     pub(crate) fn starting(n: usize, start: Start) -> Slots<'a> {
@@ -176,9 +168,9 @@ impl<'a> Slots<'a> {
         self
     }
 
-    /// Gives its idle workers back to `procs` when it drops; its calls carry `bundle`.
-    pub(crate) fn pooled(mut self, procs: Arc<Procs>, bundle: Arc<OnceLock<String>>) -> Slots<'a> {
-        (self.pool, self.bundle) = (Some(procs), bundle);
+    /// Its idle workers go back to `procs` (`give_back`).
+    pub(crate) fn pooled(mut self, procs: Arc<Procs>) -> Slots<'a> {
+        self.pool = Some(procs);
         self
     }
 
@@ -259,13 +251,7 @@ impl<'a> Slots<'a> {
         let lose =
             |e: Error| (lost.store(true, Relaxed), Error::Transient(format!("the worker is lost: {e}"))).1;
         let stream = link.open(&format!("call/{}", CALLS.fetch_add(1, Relaxed))).await.map_err(lose)?;
-        let bundle = self.bundle.get().cloned();
-        for mut m in init.map(|i| Msg::Init(i.1)).into_iter().chain(call) {
-            match &mut m {
-                Msg::Init(i) => i.bundle.clone_from(&bundle),
-                Msg::Call(c) => c.bundle.clone_from(&bundle),
-                _ => {}
-            }
+        for m in init.map(|i| Msg::Init(i.1)).into_iter().chain(call) {
             stream.send(m).await.map_err(lose)?;
         }
         if let Some(s) = sent {

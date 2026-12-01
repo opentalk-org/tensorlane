@@ -203,15 +203,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
                         let stale =
                             recipes.iter().map(|r| &r.column_name).filter(|c| !kept.contains(&c.as_str()));
                         let stale: Vec<String> = stale.cloned().collect();
-                        let ids = s.blocks.files(tables::widen_ids(&s.catalog, t).await?).await?;
-                        tables::rewrite_all(
-                            &s.store,
-                            &s.catalog,
-                            t,
-                            &tables::Reshape::Recompute(&stale),
-                            ids,
-                        )
-                        .await?;
+                        crate::literal::rewrite(&cx, t, &tables::Reshape::Recompute(&stale)).await?;
                         let rename =
                             async |lance| tables::rename_field(&s.store, t, lance, &old, Some(&new)).await;
                         crate::edits::schema_edit(&s.catalog, t, rename).await?;

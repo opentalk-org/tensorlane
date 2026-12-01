@@ -4,17 +4,16 @@
 
 use crate::engine::Event;
 use crate::feed::Queue;
-use crate::publish::Publisher;
+use crate::publish::{Flushed, Publisher};
 use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, FixedSizeBinaryArray, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::DataType;
-use fg_model::formats::{CellRun, Row};
+use fg_model::formats::Row;
 use fg_model::ids::ids_schema;
 use fg_model::ids::{FileId, Key, Pos, RowAddr, TableId};
 use fg_model::lease::{Lease, RunRef};
 use fg_model::wire::{CellFile, ChainRecord, LinkRecord, Msg, ParentRecord, Round, ValueRecord};
 use fg_model::{Error, Result};
-use fg_store::cellrun_io::Ref;
 use fg_store::keymap::Run;
 use fg_store::objstore::Store;
 use fg_store::tables::{FileKind, FileRef};
@@ -95,9 +94,10 @@ impl Sink {
     }
 
     /// A cell run of recipe `recipe`; its entries in `refs` are hits, stored as references.
-    pub(crate) async fn cells(&mut self, mut run: CellRun, refs: &[(usize, Ref)], recipe: Key) -> Result<()> {
+    pub(crate) async fn cells(&mut self, run: Flushed, recipe: Key) -> Result<()> {
+        let (mut run, refs, whole) = sorted(run)?;
         run.values = self.publisher.put_blobs(&self.store, run.values, &self.puts).await?;
-        self.publisher.write(&self.store, run, refs, recipe).await
+        self.publisher.write(&self.store, run, &refs, (recipe, whole)).await
     }
 
     pub(crate) fn void(&mut self, fragment: FileId, offsets: Vec<u32>) {
@@ -288,9 +288,9 @@ pub(crate) fn ids((mut rows, batches): (Vec<Id>, Vec<(FileId, RecordBatch)>)) ->
 
 /// A cell run with its entries in offset order (slices of a fragment release in any order), and
 /// its hits (`(entry, ref)`) renumbered to match.
-pub(crate) fn sorted((mut run, mut refs): crate::publish::Flushed) -> Result<crate::publish::Flushed> {
+pub(crate) fn sorted((mut run, mut refs, whole): Flushed) -> Result<Flushed> {
     if run.offsets.is_sorted() {
-        return Ok((run, refs));
+        return Ok((run, refs, whole));
     }
     let mut order: Vec<usize> = (0..run.offsets.len()).collect();
     order.sort_by_key(|i| run.offsets[*i]);
@@ -303,7 +303,7 @@ pub(crate) fn sorted((mut run, mut refs): crate::publish::Flushed) -> Result<cra
     run.failed.sort();
     refs.iter_mut().for_each(|r| r.0 = at[r.0]);
     refs.sort_by_key(|r| r.0);
-    Ok((run, refs))
+    Ok((run, refs, whole))
 }
 
 /// `rows` written as fragment `file`, with each row's `_rowaddr` first: what a reader of the rows
@@ -391,7 +391,7 @@ impl Probe {
 
 /// The part's record of a cell run the writer wrote.
 pub(crate) fn cell_file(f: &FileRef) -> Result<CellFile> {
-    let FileKind::Cells { fragment, column, op_key, failed } = f.kind.clone() else {
+    let FileKind::Cells { fragment, column, op_key, failed, .. } = f.kind.clone() else {
         unreachable!("cellrun_io writes cell runs")
     };
     let value_type = fg_store::schema::field_text(f.schema.field_with_name(&column)?);

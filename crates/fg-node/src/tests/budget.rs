@@ -88,3 +88,19 @@ async fn throttle_at_80_percent() {
     assert!(start.1 > 0 && over(start).why().is_none(), "a full disk is not over at start: {start:?}");
     assert!(over(at(start.1 / 4)).why().is_none() && over(at(start.1 * 10)).why().is_some());
 }
+
+impl Disk {
+    pub(crate) fn at(root: &Path, free: u64) -> Disk {
+        Disk { root: root.to_owned(), free }
+    }
+}
+
+impl Gate {
+    pub(crate) fn why(&self) -> Option<String> {
+        self.0.borrow().clone()
+    }
+
+    async fn admit_owned(self) {
+        self.admit().await
+    }
+}

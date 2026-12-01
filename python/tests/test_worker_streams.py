@@ -149,6 +149,14 @@ def test_a_slow_source_sends_each_yield_held_past_the_hold_time(module):
     assert batches == [[{"i": 0}], [{"i": 1}], [{"i": 2}]], "one batch per tick, not one at the end"
 
 
+def test_a_quick_source_sends_its_yields_in_one_batch(module):
+    # Each Yield reply is a fragment whose _id run every later commit probes: 1024 per reply was
+    # quadratic (200k rows of a stream took 6.6 s, 1.0 s at one reply per 64k).
+    m = module("def many():\n    for i in range(5000):\n        yield {'i': i}\n")
+    (got,) = serve(m, ("many", {}))
+    assert [len(b) for msg, b in got if "Yield" in msg] == [5000]
+
+
 def test_a_yielded_record_is_typed_by_its_dataclass_annotations(module):
     # A `dict[str, int]` field is a map, whatever keys each row has; it was inferred as a struct.
     m = module(

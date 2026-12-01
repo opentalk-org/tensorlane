@@ -266,6 +266,7 @@ impl Shared {
         for (l, ids) in &ranks[1..] {
             self.intake.lock().unwrap().lease(l.generation, job, ids.clone());
         }
+        self.runs.lock().unwrap().entry(job).and_modify(|r| r.open += ranks.len() - 1); // the job waits for each
         Ok(ranks.into_iter().map(|r| r.0).collect())
     }
 

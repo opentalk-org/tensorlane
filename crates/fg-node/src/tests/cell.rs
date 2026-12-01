@@ -25,13 +25,16 @@ async fn one_to_one_is_one_to_n_with_n_1() {
     let (st, input) = rows(&[(5, 3, 1), (5, 7, 2), (6, 0, 3)]);
     let d = column(st, vec![worker(&Faults::default(), double).await], store());
     let done = d.compute(input, (&Default::default(), &Default::default())).await.unwrap();
-    let mut w = Writer::new("y", Key([7; 16]));
+    let mut w = Writer::new("y", Key([7; 16]), [(FileId(5), 4), (FileId(6), 1)].into());
     assert!(w.push(&done).unwrap().is_empty(), "under 32 MiB");
     // Each cell sits at its parent row's address; a failed row is marked and has a record.
-    let [(f5, _), (f6, _)] = &w.round().unwrap()[..] else { panic!("one run per fragment") };
+    let [(f5, _, false), (f6, _, false)] = &w.round().unwrap()[..] else { panic!("one run per fragment") };
     assert_eq!((f5.fragment, &f5.offsets[..]), (FileId(5), &[3, 7][..]));
     assert_eq!(f5.values.as_primitive::<Int64Type>().values(), &[2, 4]);
     assert_eq!((f6.fragment, &f6.offsets[..], &f6.failed[..]), (FileId(6), &[0][..], &[0][..]));
+    w.push(&done).unwrap(); // fragment 5's other two rows: its fourth cell completes it
+    let whole: Vec<bool> = w.round().unwrap().iter().map(|r| r.2).collect();
+    assert_eq!(whole, [true, false], "fragment 6's one row failed");
     let errors = done.errors.unwrap();
     let text = |c: &str| errors.column_by_name(c).unwrap().as_string::<i32>().value(0).to_owned();
     let texts = ["_id", "column", "error_type", "message", "op"].map(text);
@@ -76,9 +79,9 @@ async fn hits_are_references_to_the_run_holding_the_value() {
     st.cache.push(cache(f.tail.clone(), run.op_key));
     let d = column(st, vec![worker(&Faults::default(), double).await], store);
     let done = d.compute(input, (&Default::default(), &Default::default())).await.unwrap();
-    let mut w = Writer::new("y", Key([7; 16]));
+    let mut w = Writer::new("y", Key([7; 16]), Default::default());
     w.push(&done).unwrap();
-    let [(run, refs)] = &w.round().unwrap()[..] else { panic!("one run") };
+    let [(run, refs, _)] = &w.round().unwrap()[..] else { panic!("one run") };
     assert_eq!(run.values.as_primitive::<Int64Type>().values(), &[2, 4], "the hit's value is read");
     assert_eq!(refs, &[(0, Ref { table: TableId(1), file: FileId(40), row: 0 })]);
 }
@@ -197,9 +200,10 @@ fn a_fragment_s_cells_committed_out_of_order_sort_into_one_run() {
         values: Arc::new(Int64Array::from(values)),
         value_meta: Default::default(),
     };
-    let (sorted, refs) = crate::sink::sorted((
+    let (sorted, refs, _) = crate::sink::sorted((
         run(vec![4, 1, 3], vec![40, 10, 30]),
         vec![(0, Ref { table: TableId(1), file: FileId(9), row: 0 })],
+        false,
     ))
     .unwrap();
     assert_eq!(
@@ -289,7 +293,7 @@ async fn only_hits_a_later_stage_reads_a_field_of_are_read() {
     let mut a = Stage::new("a", OpSpec::new("h", Key([9; 16]), "t", "h"), vec![]);
     a.params = vec![("p".into(), Param::Column { column: "z".into(), fields: vec!["f".into()] })];
     let w = |st| async { column(st, vec![worker(&Faults::default(), double).await], store.clone()) };
-    let cell = Cell::new(TableId(1), vec![w(y).await, w(z).await, w(a).await]);
+    let cell = Cell::new(TableId(1), vec![w(y).await, w(z).await, w(a).await], &Default::default());
     let read: Vec<bool> = cell.shared().columns.iter().map(|c| c.read_hits.load(Relaxed)).collect();
     assert_eq!(read, [false, true, false], "z keys from y's value keys; a reads a field of z");
 }
@@ -309,7 +313,7 @@ async fn a_later_stage_keys_from_stored_value_keys_and_reads_values_only_to_call
     let z = Stage::new("z", OpSpec::new("g", Key([8; 16]), "t", "g"), vec!["y".into()]);
     let y = column(y, vec![worker(&Faults::default(), |_| panic!("y is a hit")).await], store.clone());
     let z = column(z, vec![worker(&Faults::default(), double).await], store);
-    let cell = Cell::new(TableId(1), vec![y, z]);
+    let cell = Cell::new(TableId(1), vec![y, z], &Default::default());
     let done = cell.shared().compute(input, None).await.unwrap();
     let z = done[1].batch.column_by_name("z").unwrap().as_primitive::<Int64Type>().values().to_vec();
     assert_eq!(z, [4], "z's miss called on y's stored value, read for the call");
@@ -334,7 +338,11 @@ async fn a_later_stage_keys_from_stored_value_keys_and_reads_values_only_to_call
     let no = |n: &'static str| async move {
         vec![worker(&Faults::default(), move |_| panic!("{n} is a hit")).await]
     };
-    let cell = Cell::new(TableId(1), vec![column(y, no("y").await, s.clone()), column(z, no("z").await, s)]);
+    let cell = Cell::new(
+        TableId(1),
+        vec![column(y, no("y").await, s.clone()), column(z, no("z").await, s)],
+        &Default::default(),
+    );
     let done = cell.shared().compute(rows(&[(5, 0, 1)]).1, None).await.unwrap();
     assert!(done[1].cells[0].3.is_some(), "z is a hit");
     assert!(cell.shared().columns.iter().all(|c| c.hits.read.lock().unwrap().is_empty()), "nothing read");

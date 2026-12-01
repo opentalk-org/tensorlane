@@ -98,11 +98,14 @@ impl Catalog {
         let opts = SqliteConnectOptions::new().filename(path).create_if_missing(true);
         let opts = opts.journal_mode(SqliteJournalMode::Wal);
         let pool = SqlitePoolOptions::new().max_connections(8).connect_with(opts).await.ctx("catalog")?;
-        raw_sql(SQLITE_SCHEMA).execute(&pool).await.ctx("catalog schema")?;
-        // A catalog from before `writers.ir` gains the column in place (Postgres: `IF NOT EXISTS`).
-        let has = query("SELECT 1 FROM pragma_table_info('writers') WHERE name = 'ir'").fetch_optional(&pool);
-        if has.await.ctx("catalog schema")?.is_none() {
-            raw_sql("ALTER TABLE writers ADD COLUMN ir TEXT").execute(&pool).await.ctx("catalog schema")?;
+        let mut db = pool.acquire().await.ctx("catalog")?; // one connection: none reads a stale schema
+        raw_sql(SQLITE_SCHEMA).execute(&mut *db).await.ctx("catalog schema")?;
+        let has = "SELECT 1 FROM pragma_table_info('writers') WHERE name = 'ir'"; // a catalog from before it
+        if query(has).fetch_optional(&mut *db).await.ctx("catalog schema")?.is_none() {
+            raw_sql("ALTER TABLE writers ADD COLUMN ir TEXT")
+                .execute(&mut *db)
+                .await
+                .ctx("catalog schema")?;
         }
         Ok(Catalog { pool: Pool::Lite(pool) })
     }
@@ -117,9 +120,9 @@ impl Catalog {
         }
         let opts = PgConnectOptions::from_str(url).ctx("catalog url")?;
         let pool = PgPoolOptions::new().max_connections(16).connect_with(opts).await.ctx("catalog")?;
-        let upgrade = "ALTER TABLE writers ADD COLUMN IF NOT EXISTS ir TEXT";
-        raw_sql(POSTGRES_SCHEMA).execute(&pool).await.ctx("catalog schema")?;
-        raw_sql(upgrade).execute(&pool).await.ctx("catalog schema")?;
+        for sql in [POSTGRES_SCHEMA, "ALTER TABLE writers ADD COLUMN IF NOT EXISTS ir TEXT"] {
+            raw_sql(sql).execute(&pool).await.ctx("catalog schema")?;
+        }
         Ok(Catalog { pool: Pool::Pg(pool) })
     }
 
@@ -133,12 +136,7 @@ impl Catalog {
 
     /// Table `name` of `kind`, created when missing; an existing table of another kind is refused.
     pub async fn table(&self, name: &str, kind: TableKind) -> Result<TableId> {
-        let sql = "SELECT * FROM tables WHERE name = $1 AND dropped IS NULL";
-        match on!(self, p => query_as::<_, Table>(sql).bind(name).fetch_optional(p).await).ctx("catalog")? {
-            Some(t) if t.kind == kind => Ok(t.id),
-            Some(t) => Err(Error::Invalid(format!("table {name:?} is {:?}, not {kind:?}", t.kind))),
-            None => Ok(self.tables_of(&[name], kind).await?[0]),
-        }
+        Ok(self.tables_of(&[name], kind).await?[0])
     }
 
     /// Tables `names` of `kind`, the missing ones created in one transaction.
@@ -146,15 +144,12 @@ impl Catalog {
         let mut ids = vec![];
         for name in names {
             let sql = "SELECT * FROM tables WHERE name = $1 AND dropped IS NULL";
-            match on!(self, p => query_as::<_, Table>(sql).bind(name).fetch_optional(p).await)
-                .ctx("catalog")?
-            {
-                Some(t) if t.kind == kind => ids.push(Some(t.id)),
-                Some(t) => {
-                    return Err(Error::Invalid(format!("table {name:?} is {:?}, not {kind:?}", t.kind)));
-                }
-                None => ids.push(None),
+            let row = on!(self, p => query_as::<_, Table>(sql).bind(name).fetch_optional(p).await)
+                .ctx("catalog")?;
+            if let Some(t) = row.as_ref().filter(|t| t.kind != kind) {
+                return Err(Error::Invalid(format!("table {name:?} is {:?}, not {kind:?}", t.kind)));
             }
+            ids.push(row.map(|t| t.id));
         }
         let missing: Vec<&str> =
             names.iter().zip(&ids).filter(|(_, id)| id.is_none()).map(|(n, _)| *n).collect();
@@ -256,17 +251,15 @@ impl Catalog {
         if n == 0 {
             return Ok(vec![]);
         }
-        let marks: Vec<String> = (1..=n).map(|i| format!("${i}")).collect();
+        let marks = (1..=n).map(|i| format!("${i}")).collect::<Vec<_>>().join(", ");
         // A fragment holding 1→N children names its `cache:<op>` run in `extra` (JSON).
-        let like: Vec<String> = (n + 1..=2 * n).map(|i| format!("f.extra LIKE ${i}")).collect();
+        let like = (n + 1..=2 * n).map(|i| format!("f.extra LIKE ${i}")).collect::<Vec<_>>().join(" OR ");
         let pattern =
             |k: &Key| format!("%{}%", serde_json::to_string(&MapKind::Cache(*k)).expect("keys serialize"));
         let sql = format!(
             "SELECT f.* FROM files f JOIN heads h ON h.table_id = f.table_id
             WHERE f.version <= h.version AND (f.retired IS NULL OR f.retired > h.version)
-            AND (f.op_key IN ({}) OR {}) ORDER BY f.version DESC, f.id DESC",
-            marks.join(", "),
-            like.join(" OR ")
+            AND (f.op_key IN ({marks}) OR {like}) ORDER BY f.version DESC, f.id DESC"
         );
         on!(self, p => {
             let q = op_keys.iter().fold(query_as(sqlx::AssertSqlSafe(&*sql)), |q, k| q.bind(*k));

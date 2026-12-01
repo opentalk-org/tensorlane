@@ -209,9 +209,7 @@ impl Shared {
             Ok(grants) => grants,
             Err(e) => {
                 self.claims.lock().unwrap().retain(|_, (j, _)| *j != job);
-                (record.status, record.finished, record.error) =
-                    (JobState::Failed, Some(now()), Some(e.to_string()));
-                if let Err(lost) = self.record_failed(&record).await {
+                if let Err(lost) = self.record_failed(record, e.to_string()).await {
                     return Err(Error::Failed(format!("{e} (its failure was not recorded: {lost})")).into());
                 }
                 return Err(e.into());
@@ -221,11 +219,7 @@ impl Shared {
         if grants.is_empty() {
             self.claims.lock().unwrap().retain(|_, (j, _)| *j != job);
             crate::blocks::defer(self, edges.edits(job, &counts, std::iter::empty())).await?;
-            self.jobs.settle(job, JobState::Succeeded, None, Ok(()));
-            self.notify(fg_model::wire::Notice {
-                jobs: vec![(job, JobState::Succeeded)],
-                ..Default::default()
-            });
+            self.settle_job(job, JobState::Succeeded, None, Ok(()));
             return Ok(job);
         }
         let open = grants.iter().map(Vec::len).sum();

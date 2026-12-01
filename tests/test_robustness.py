@@ -364,8 +364,8 @@ def test_errors_name_the_cause_without_internals(p, shape, tmp_path, capfd):
         err = raises(call)
         assert err is not None and subject in str(err), (subject, err)
         seen.append(str(err))
-    nox = m.build(p, p.table("nox", [{"id": 1, "k": "a"}]), "o2")  # reads a column nox lacks
-    err = raises(nox.run)
+    nox = p.table("nox", [{"id": 1, "k": "a"}])  # o2 reads a column nox lacks: refused at definition or run
+    err = raises(lambda: m.build(p, nox, "o2").run())
     if err is None and shape not in ("source", "loop"):
         failed = p.sql("SELECT message FROM fg.errors WHERE op = 'o2'").to_pylist()
         assert any(re.search(r"\bx\b", r["message"]) for r in failed), failed

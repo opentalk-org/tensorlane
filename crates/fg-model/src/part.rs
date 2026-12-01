@@ -91,6 +91,8 @@ pub struct CellFile {
     pub recipe: Key,
     /// Entries stored as references to other runs (hits).
     pub refs: u64,
+    /// The lease's last run of `fragment`, every row of which got a cell that did not fail.
+    pub whole: bool,
     /// The fragment and cell runs read: `coverage.files_read`.
     pub reads: Vec<FileId>,
     pub extra: Vec<TailRun>,

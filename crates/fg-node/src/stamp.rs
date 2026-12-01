@@ -191,7 +191,7 @@ pub(crate) fn init(op: &fg_logic::ir::OpSpec) -> Result<Option<fg_model::wire::I
     let one = arrow_array::RecordBatchOptions::new().with_row_count(Some(1));
     let row = RecordBatch::try_new_with_options(Arc::new(arrow_schema::Schema::empty()), vec![], &one)?;
     let (instance, entry, seed) = (op.op_key, op.entry.clone(), keys::seed(&op.op_key));
-    Ok(Some(fg_model::wire::Init { instance, entry, seed, body: args(&params, &row, &[0])?, bundle: None }))
+    Ok(Some(fg_model::wire::Init { instance, entry, seed, body: args(&params, &row, &[0])? }))
 }
 
 /// The call of `op` over `args`, keyed and seeded by `key`.
@@ -199,8 +199,7 @@ pub(crate) fn call(op: &fg_logic::ir::OpSpec, key: Key, args: RecordBatch) -> Ca
     let (op_key, seed, lang, entry) = (op.op_key, keys::seed(&key), op.lang.clone(), op.entry.clone());
     let instance = (!op.init.is_empty()).then_some(op.op_key);
     let (method, streams, tmpdir, batch) = (None, vec![], String::new(), op.exec.batch.is_some());
-    let bundle = None; // the slots set it
-    Call { op_key, call_key: key, seed, lang, entry, args, instance, method, streams, tmpdir, batch, bundle }
+    Call { op_key, call_key: key, seed, lang, entry, args, instance, method, streams, tmpdir, batch }
 }
 
 /// The 1→N children of a parent: `_id` (the `key=` field of each record; where it is missing or

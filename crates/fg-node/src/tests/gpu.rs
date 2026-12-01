@@ -46,3 +46,9 @@ fn visible_devices_narrow_the_count() {
     // This machine: no CUDA device makes the CUDA tests (test_gpu.py) skip.
     let _ = count();
 }
+
+impl Pins {
+    fn is_empty_of(&self, producer: u32, id: u64) -> bool {
+        !self.0.lock().unwrap().get(&id).is_some_and(|p| p.producer == producer)
+    }
+}

@@ -11,7 +11,7 @@
 
 use crate::Shared;
 use crate::facts;
-use crate::jobs::Event;
+use crate::jobs::{Count, Event};
 use crate::round::Trigger;
 use fg_logic::fence::{Dep, Producer, cascade};
 use fg_logic::ir::LeaseIr;
@@ -272,14 +272,20 @@ impl Shared {
                 crate::blocks::edit(self, std::iter::once(edit).chain(edges).collect()).await
             }
         };
-        let state = self.jobs.settle(job, state, reason, stored);
+        self.settle_job(job, state, reason, stored);
+    }
+
+    /// Settles `job` in `state` for `wait` (`stored`: whether its record is durable), then notifies.
+    pub(crate) fn settle_job(&self, job: JobId, state: JobState, why: Option<String>, stored: Result<()>) {
+        let state = self.jobs.settle(job, state, why, stored);
         self.notify(Notice { jobs: vec![(job, state)], ..Notice::default() });
     }
 
-    /// Stores a job that failed as it started: its `fg.errors` row, then its record.
-    pub(crate) async fn record_failed(&self, record: &Job) -> Result<()> {
-        let why = record.error.as_deref().unwrap_or_default();
-        tried(|| self.record_failure(record.id, why, None)).await?;
+    /// Stores a job that failed as it started (`why`): its `fg.errors` row, then its record.
+    pub(crate) async fn record_failed(&self, record: Job, why: String) -> Result<()> {
+        tried(|| self.record_failure(record.id, &why, None)).await?;
+        let (status, finished) = (JobState::Failed, Some(crate::jobs::now()));
+        let record = Job { status, finished, error: Some(why), ..record };
         let edit = || (fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Job(record.clone()));
         tried(|| crate::blocks::defer(self, vec![edit()])).await.map(drop)
     }
@@ -322,7 +328,7 @@ async fn tried<T, F: Future<Output = Result<T>>>(mut f: impl FnMut() -> F) -> Re
 }
 
 /// Adds a committed cell file to its column's count; the column's done count after it.
-pub(crate) fn tally(counts: &mut BTreeMap<String, crate::jobs::Count>, c: &fg_model::part::CellFile) -> u64 {
+pub(crate) fn tally(counts: &mut BTreeMap<String, Count>, c: &fg_model::part::CellFile) -> u64 {
     let count = counts.entry(c.column.clone()).or_default();
     count.done += c.rows.saturating_sub(c.failed + c.refs);
     (count.cached, count.failed) = (count.cached + c.refs, count.failed + c.failed);
@@ -354,12 +360,7 @@ impl Shared {
     }
 
     /// The terminal record of `run` on `event`, with `counts`: its state, end time, failure and progress.
-    fn terminal(
-        &self,
-        run: &crate::Run,
-        counts: &BTreeMap<String, crate::jobs::Count>,
-        event: &Event,
-    ) -> Job {
+    fn terminal(&self, run: &crate::Run, counts: &BTreeMap<String, Count>, event: &Event) -> Job {
         let status = crate::jobs::next(self.jobs.state(run.record.id).unwrap_or(JobState::Running), event);
         let error = if let Event::Fail(why, _) = event { Some(why.clone()) } else { None };
         let (finished, progress) =

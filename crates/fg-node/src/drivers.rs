@@ -206,26 +206,7 @@ impl Writer {
                 sink.void(*file, gone);
             }
         }
-        let Some((t, v)) = self.output else { return Ok(()) };
-        for range in ranges {
-            let mut rows =
-                fg_store::tables::scan_after(&sink.store, t, v, Some(&range.lo), &[ADDR, "_pos"]).await?;
-            let mut gone: std::collections::BTreeMap<FileId, Vec<u32>> = Default::default();
-            'scan: while let Some(batch) = rows.next().await {
-                let batch = batch?;
-                let bad = || Error::Invalid("a scan without _rowaddr or _pos".into());
-                let addrs = batch.column_by_name(ADDR).ok_or_else(bad)?.as_primitive::<UInt64Type>().clone();
-                let pos = batch.column_by_name("_pos").ok_or_else(bad)?;
-                for (a, p) in addrs.values().iter().zip(Pos::from_arrow(pos.as_list::<i32>())?) {
-                    if !range.contains(&p) {
-                        break 'scan;
-                    }
-                    gone.entry(FileId(a >> 32)).or_default().push(*a as u32);
-                }
-            }
-            gone.into_iter().for_each(|(f, offsets)| sink.void(f, offsets));
-        }
-        Ok(())
+        void_stored(sink, self.output, ranges, |_| true).await
     }
 
     /// `batch`'s copied columns, `_pos` under prefix `[rank]`, `_id` qualified, `_parent` and
@@ -309,8 +290,7 @@ async fn worker_slots(node: &Node, lease: &Lease, op: &OpSpec, n: usize) -> Resu
     let name = def.map(|d| d.name.clone()).or_else(|| op.exec.profile.as_ref().map(|_| op.name.clone()));
     let (host, client, ranks) = (node.host.clone(), node.procs.interpreter(&op.lang), ranks(&lease.region));
     let env = (node.store.clone(), lease.env.clone(), op.clone(), client, ranks);
-    let bundle: Arc<std::sync::OnceLock<String>> = Arc::default();
-    let at: Arc<Launched> = Arc::new((host.clone(), env, tokio::sync::OnceCell::new(), bundle.clone()));
+    let at: Arc<Launched> = Arc::new((host.clone(), env, tokio::sync::OnceCell::new()));
     if !lazy {
         launched(&at).await?;
     }
@@ -322,7 +302,7 @@ async fn worker_slots(node: &Node, lease: &Lease, op: &OpSpec, n: usize) -> Resu
     let new = if lazy { Slots::lazy } else { Slots::starting };
     let slots = new(n.max(1), start).depth(op.exec.concurrency.max(1) * 4);
     let slots = slots.blobs(node.store.clone(), node.puts.clone()).tmp(host.tmp.clone());
-    let slots = slots.pooled(node.procs.clone(), bundle);
+    let slots = slots.pooled(node.procs.clone());
     Ok(slots.gate(host.gate.clone()).scaled(node.procs.shared.clone(), name))
 }
 
@@ -331,14 +311,12 @@ type Launched = (
     Arc<Host>,
     (Store, Env, OpSpec, String, Vec<(String, String)>),
     tokio::sync::OnceCell<(Launch, Vec<Held>)>,
-    Arc<std::sync::OnceLock<String>>,
 );
 
-async fn launched((host, (store, env, op, client, ranks), once, bundle): &Launched) -> Result<Launch> {
+async fn launched((host, (store, env, op, client, ranks), once): &Launched) -> Result<Launch> {
     let launch = || async {
-        let (mut launch, held, bundled) = host.launch(store, env, op, client).await?;
+        let (mut launch, held) = host.launch(store, env, op, client).await?;
         launch.vars.extend(ranks.iter().cloned());
-        bundled.map(|b| bundle.set(b));
         Ok::<_, Error>((launch, held))
     };
     Ok(once.get_or_try_init(launch).await?.0.clone())
@@ -378,4 +356,36 @@ pub(crate) fn ranks(region: &fg_model::wire::Region) -> Vec<(String, String)> {
     ]
     .map(|(k, v)| (k.to_string(), v))
     .into()
+}
+
+/// Voids the rows of `output` (a table at a version) in `ranges` that `new` admits (once each).
+pub(crate) async fn void_stored(
+    sink: &mut Sink,
+    output: Option<(TableId, u64)>,
+    ranges: &[PosRange],
+    mut new: impl FnMut(u64) -> bool,
+) -> Result<()> {
+    let Some((t, v)) = output else { return Ok(()) };
+    for range in ranges {
+        let mut rows =
+            fg_store::tables::scan_after(&sink.store, t, v, Some(&range.lo), &[ADDR, "_pos"]).await?;
+        let mut gone: std::collections::BTreeMap<FileId, Vec<u32>> = Default::default();
+        'scan: while let Some(batch) = rows.next().await {
+            let (batch, bad) = (batch?, || Error::Invalid("a scan without _rowaddr or _pos".into()));
+            let (addrs, pos) =
+                batch.column_by_name(ADDR).zip(batch.column_by_name("_pos")).ok_or_else(bad)?;
+            for (a, p) in
+                addrs.as_primitive::<UInt64Type>().values().iter().zip(Pos::from_arrow(pos.as_list::<i32>())?)
+            {
+                if !range.contains(&p) {
+                    break 'scan;
+                }
+                if new(*a) {
+                    gone.entry(FileId(a >> 32)).or_default().push(*a as u32);
+                }
+            }
+        }
+        gone.into_iter().for_each(|(f, offsets)| sink.void(f, offsets));
+    }
+    Ok(())
 }

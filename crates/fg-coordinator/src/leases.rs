@@ -266,6 +266,7 @@ impl Shared {
         lease.state.manifests = fg_store::tables::manifest_files(&self.store, &lease.lance).await;
         let node = self.fleet.lock().unwrap().leases.get(&g).map(|h| h.node);
         let carried = |h: &str| self.carried(h, node?);
+        let producers: Vec<GenId> = lease.inputs.iter().flat_map(|i| &i.producers).map(|p| p.0).collect();
         lease.env.bundle_bytes = lease.env.bundle.as_deref().and_then(carried).map(Base64);
         let opened = match link.open(&format!("lease/{}", g.0)).await {
             Ok(stream) => stream.send(Msg::Lease(Box::new(lease))).await.map(|_| Arc::new(stream)),
@@ -275,11 +276,20 @@ impl Shared {
         if let Ok(stream) = opened {
             // The lease names its table's followers; those of the other tables it writes follow.
             let mut others = BTreeSet::new();
-            if let Some(held) = self.fleet.lock().unwrap().leases.get_mut(&g) {
-                held.stream = Some(stream.clone());
-                others.extend(crate::facts::writes(&held.lease).into_iter().filter(|t| *t != table));
-            }
+            let gone: Vec<GenId> = {
+                let mut fleet = self.fleet.lock().unwrap();
+                if let Some(held) = fleet.leases.get_mut(&g) {
+                    held.stream = Some(stream.clone());
+                    others.extend(crate::facts::writes(&held.lease).into_iter().filter(|t| *t != table));
+                }
+                producers.into_iter().filter(|p| !fleet.leases.contains_key(p)).collect()
+            };
             self.send_followers(&others).await;
+            // A writer released before this stream was set told it nothing: its end goes now.
+            for generation in gone {
+                let _ =
+                    stream.send(Msg::Ended(Ended { generation, last: vec![], outcome: Outcome::Done })).await;
+            }
             tokio::spawn(lease_stream(self.clone(), stream));
         }
     }

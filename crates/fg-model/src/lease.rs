@@ -196,8 +196,8 @@ pub struct ChainStart {
     pub state_at: Vec<Option<[u8; 16]>>,
 }
 
-/// A key-map run: the tail bytes of a file, its size (a read needs no HEAD) and, for a cell run,
-/// its value field (`File::value_type`: a hit no one reads is a null of it).
+/// A key-map run: the tail bytes of a file, its size (a read needs no HEAD), its rows and, for a
+/// cell run, its value field (`File::value_type`: a hit no one reads is a null of it).
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct RunRef {
     pub table: TableId,
@@ -207,13 +207,14 @@ pub struct RunRef {
     pub size: u64,
     #[serde(default)]
     pub value_type: Option<String>,
+    pub rows: u64,
 }
 
 impl RunRef {
     /// The run in the tail of file `f`.
     pub fn of(f: &File) -> RunRef {
         let (tail, value_type) = (f.tail_start..f.tail_end, f.value_type.clone());
-        RunRef { table: f.table_id, file: f.id, tail, size: f.size, value_type }
+        RunRef { table: f.table_id, file: f.id, tail, size: f.size, value_type, rows: f.rows }
     }
 }
 

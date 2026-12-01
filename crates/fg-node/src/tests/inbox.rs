@@ -41,33 +41,53 @@ async fn an_arrival_order_input_ends_after_every_writer() {
     assert_eq!(released(&mut events, 2000).await, (vec![], true));
 }
 
+/// The positions the merge releases up to its failure, and that failure; `None`: it ended.
+async fn until_failed(
+    events: &mut mpsc::Receiver<Result<crate::engine::Event>>,
+) -> (Vec<i64>, Option<String>) {
+    let mut seen = vec![];
+    while let Ok(Some(ev)) = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await {
+        match ev.map(|e| e.msg) {
+            Ok(Msg::Rows { batch, .. }) => seen.extend(pos_values(batch["_pos"].as_ref())),
+            Ok(Msg::Mark(Mark::End)) => return (seen, None),
+            Ok(_) => {}
+            Err(e) => return (seen, Some(e.to_string())),
+        }
+    }
+    panic!("the merge neither ended nor failed: {seen:?}")
+}
+
 #[tokio::test]
-async fn a_live_edge_waits_for_announced_writers_and_ends_opened_ones_by_their_own_end() {
-    let ((tx, rx), (out, mut events)) = (mpsc::channel(16), mpsc::channel(16));
-    let live = live::Live { rx, writers: vec![GenId(1)], ordered: true, marks: false };
-    let edge = live::Edge::new(live, None, false);
-    tokio::spawn(merge::follow(vec![(TableId(1), None, edge)], out, None));
+async fn a_live_edge_that_broke_or_never_opened_fails_its_lease_never_ends_it() {
+    let ended =
+        |w: u64, outcome| Msg::Ended(fg_model::wire::Ended { generation: GenId(w), last: vec![], outcome });
     let batch = |p: &[i64]| Msg::Rows { batch: rows(&vec!["r"; p.len()], p), file: FileId(9) };
     let push = |w: u64| Msg::Push(fg_model::wire::Push { table: TableId(1), writer: GenId(w) });
-    let ended = |w: u64| {
-        Msg::Ended(fg_model::wire::Ended {
-            generation: GenId(w),
-            last: vec![],
-            outcome: fg_model::wire::Outcome::Done,
-        })
-    };
-    // Writer 3 was granted after this lease: the coordinator announces it. Writer 1's edge opens.
-    tx.send(Ok((GenId(3), push(3)))).await.unwrap();
-    tx.send(Ok((GenId(1), Msg::Mark(Mark::Advanced(Pos(vec![])))))).await.unwrap();
-    tx.send(Ok((GenId(1), batch(&[1])))).await.unwrap();
-    // The coordinator's end of writer 1 overtakes its edge: an opened edge ends by its own End.
-    tx.send(Ok((GenId(1), ended(1)))).await.unwrap();
-    tx.send(Ok((GenId(1), batch(&[2])))).await.unwrap();
-    tx.send(Ok((GenId(1), Msg::Mark(Mark::End)))).await.unwrap();
-    assert_eq!(released(&mut events, 100).await, (vec![], false), "writer 3 may still send below 1");
-    // Writer 3's edge never opened here: the coordinator's end ends it.
-    tx.send(Ok((GenId(3), ended(3)))).await.unwrap();
-    assert_eq!(released(&mut events, 2000).await, (vec![1, 2], true));
+    let broke = fg_model::wire::Outcome::Failed(Error::Transient("cut".into()).failure());
+    for never_opened in [true, false] {
+        let ((tx, rx), (out, mut events)) = (mpsc::channel(16), mpsc::channel(16));
+        let live = live::Live { rx, writers: vec![GenId(1)], ordered: true, marks: false };
+        tokio::spawn(merge::follow(vec![(TableId(1), None, live::Edge::new(live, None, false))], out, None));
+        // Writer 3 was granted after this lease: the coordinator announces it. Writer 1's edge opens.
+        tx.send(Ok((GenId(3), push(3)))).await.unwrap();
+        tx.send(Ok((GenId(1), Msg::Mark(Mark::Advanced(Pos(vec![])))))).await.unwrap();
+        tx.send(Ok((GenId(1), batch(&[1])))).await.unwrap();
+        // The coordinator's end of writer 1 overtakes its edge: an opened edge ends by its own End.
+        tx.send(Ok((GenId(1), ended(1, fg_model::wire::Outcome::Done)))).await.unwrap();
+        tx.send(Ok((GenId(1), batch(&[2])))).await.unwrap();
+        tx.send(Ok((GenId(1), Msg::Mark(Mark::End)))).await.unwrap();
+        assert_eq!(released(&mut events, 100).await, (vec![], false), "writer 3 may still send below 1");
+        if never_opened {
+            // Writer 3 ended, its edge never opened here: its rows went to nobody.
+            tx.send(Ok((GenId(3), ended(3, fg_model::wire::Outcome::Done)))).await.unwrap();
+        } else {
+            tx.send(Ok((GenId(3), Msg::Mark(Mark::Advanced(Pos(vec![])))))).await.unwrap();
+            tx.send(Ok((GenId(3), ended(3, broke.clone())))).await.unwrap(); // `serve::edge` on a break
+        }
+        let (seen, failed) = until_failed(&mut events).await;
+        assert!(seen.is_empty(), "no row passes a writer that lost rows: {seen:?}");
+        assert!(failed.is_some_and(|e| e.contains("lost rows")), "the lease fails Gone, never ends");
+    }
 }
 
 #[tokio::test]

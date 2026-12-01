@@ -187,11 +187,6 @@ impl Fragments {
         self.room.add_permits(1);
     }
 
-    #[cfg(test)]
-    pub(crate) fn left(&self) -> usize {
-        self.left.lock().unwrap().len()
-    }
-
     /// Gives up those of `take` not opened yet.
     pub(crate) fn steal(&self, take: &[FileId]) -> Vec<FileId> {
         let mut left = self.left.lock().unwrap();
@@ -262,10 +257,7 @@ pub(crate) fn feed(
 ) -> Result<(Events, (TableId, Queue))> {
     let inputs = inputs(drivers, lease.table);
     let tables: Vec<TableId> = inputs.iter().map(|i| i.table).collect();
-    let dealt = crate::ranks::dealt(lease).then(|| (lease.clone(), &tables)).map(|(mut l, t)| {
-        crate::ranks::follow_dealer(&mut l, t);
-        l
-    });
+    let dealt = crate::ranks::follow_dealer(lease, &tables);
     let lease = dealt.as_ref().unwrap_or(lease);
     let Some(first) = inputs.first().map(|i| i.table) else {
         // Every table it reads comes from its own drivers (a loop component): a closed feed.

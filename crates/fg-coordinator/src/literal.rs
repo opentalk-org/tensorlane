@@ -366,25 +366,24 @@ async fn widen(cx: &crate::edits::Ctx<'_>, t: TableId, stored: &Schema, rows: &R
     let mut done = false;
     for f in rows.schema().fields() {
         let Ok(have) = stored.field_with_name(f.name()) else { continue };
-        let (have, to) = (have.data_type(), f.data_type());
-        let wider = fg_store::schema::widen(f.name(), have, to).ok().as_ref() == Some(to);
-        if have != to && have != &arrow_schema::DataType::Null && wider {
-            widen_column(cx, t, f.name(), to).await?;
+        if widens(f.name(), have.data_type(), f.data_type()) {
+            rewrite(cx, t, &tables::Reshape::Cast(f.name(), f.data_type())).await?;
             done = true;
         }
     }
     Ok(done)
 }
 
-/// Widens stored column `name` of `t` to `to`: every fragment rewritten, its ids remapped.
-pub(crate) async fn widen_column(
-    cx: &Ctx<'_>,
-    t: TableId,
-    name: &str,
-    to: &arrow_schema::DataType,
-) -> Result<()> {
+/// Whether stored type `have` of column `name` strictly widens to `to` (an int given a float).
+pub(crate) fn widens(name: &str, have: &arrow_schema::DataType, to: &arrow_schema::DataType) -> bool {
+    ![&arrow_schema::DataType::Null, to].contains(&have)
+        && fg_store::schema::widen(name, have, to).ok().as_ref() == Some(to)
+}
+
+/// Rewrites every fragment of `t` by `reshape` (a widen or a recompute), its ids remapped.
+pub(crate) async fn rewrite(cx: &Ctx<'_>, t: TableId, reshape: &tables::Reshape<'_>) -> Result<()> {
     let ids = cx.blocks.files(tables::widen_ids(cx.catalog, t).await?).await?;
-    tables::rewrite_all(cx.store, cx.catalog, t, &tables::Reshape::Cast(name, to), ids).await
+    tables::rewrite_all(cx.store, cx.catalog, t, reshape, ids).await
 }
 
 #[cfg(test)]

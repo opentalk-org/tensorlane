@@ -104,11 +104,6 @@ impl Pins {
         let mut pins = self.0.lock().unwrap();
         pins.values_mut().filter(|p| p.producer == producer).for_each(|p| p.dead = true);
     }
-
-    #[cfg(test)]
-    fn is_empty_of(&self, producer: u32, id: u64) -> bool {
-        !self.0.lock().unwrap().get(&id).is_some_and(|p| p.producer == producer)
-    }
 }
 
 /// The CUDA devices this node may use: the driver's, narrowed by `CUDA_VISIBLE_DEVICES`.

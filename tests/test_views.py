@@ -1,6 +1,8 @@
 import datetime
+import inspect
 import os
 import time
+from collections.abc import Iterator
 
 import pytest
 from conftest import run_script, wait_until
@@ -223,21 +225,26 @@ def count_to(n: int):
         yield {"id": f"t{i}", "i": i}
 
 
-AGG = "SELECT CAST(i % 2 AS VARCHAR) AS _id, count(*) AS n FROM ticks GROUP BY i % 2"
+def again(xs: Iterator[dict]) -> Iterator[dict]:
+    yield from xs
+
+
+AGG = "SELECT CAST(i % 2 AS VARCHAR) AS _id, count(*) AS n FROM {} GROUP BY i % 2"
 
 
 def test_a_view_runs_the_producer_of_a_table_with_no_rows_yet(p, reopen, tmp_path):
-    # execution.md:12: an unstored prerequisite runs inside the consuming job, from any process.
-    p.table("ticks", fg.op(count_to)(5))
-    assert p.run(p.view("agg", AGG)).wait(60).status == "succeeded"
+    # execution.md:12: unstored prerequisites, two deep, run inside the consuming job, from any process.
+    p.table("ticks", fg.op(again)(p.table("base", fg.op(count_to)(5))))
+    assert p.run(p.view("agg", AGG.format("ticks"))).wait(60).status == "succeeded"
     assert rows(p, "SELECT _id, n FROM agg ORDER BY _id") == [{"_id": "0", "n": 3}, {"_id": "1", "n": 2}]
-    (tmp_path / "src.py").write_text(
-        "def count_to(n: int):\n    for i in range(n):\n        yield {'id': f't{i}', 'i': i}\n"
+    source = (
+        "from collections.abc import Iterator\n\n" + inspect.getsource(count_to) + inspect.getsource(again)
     )
-    define = reopen + "from src import count_to\np.table('ticks2', fg.op(count_to)(3))\n"
-    run_script(define, tmp_path)
-    run = (
-        reopen + f"v = p.view('agg2', {AGG.replace('ticks', 'ticks2')!r})\nprint(p.run(v).wait(60).status)\n"
+    (tmp_path / "src.py").write_text(source)
+    define = (
+        "from src import again, count_to\np.table('t2', fg.op(again)(p.table('b2', fg.op(count_to)(3))))\n"
     )
+    run_script(reopen + define, tmp_path)
+    run = reopen + f"v = p.view('agg2', {AGG.format('t2')!r})\nprint(p.run(v).wait(60).status)\n"
     assert run_script(run, tmp_path).split()[-1] == "succeeded"
     assert rows(p, "SELECT sum(n) AS n FROM agg2") == [{"n": 3}]

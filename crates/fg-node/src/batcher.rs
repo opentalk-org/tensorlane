@@ -233,11 +233,6 @@ impl Limit {
         self.max
     }
 
-    #[cfg(test)]
-    pub(crate) fn now(&self) -> usize {
-        self.state.lock().unwrap().0
-    }
-
     pub(crate) async fn acquire(&self) -> Permit<'_> {
         loop {
             let freed = self.freed.notified();

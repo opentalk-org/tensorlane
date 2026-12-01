@@ -220,3 +220,9 @@ def test_a_row_running_long_sends_the_rows_before_it_first(module):
     assert serve(m, ("nap", {"x": [1, 3], "__fg_seed": [1, 3]}))[0] == [("Batch", [1, 3]), END], (
         "quick rows: one reply"
     )
+
+
+def test_a_call_of_constants_only_returns_its_value(module):
+    # A value reading no table (`fg.op(seven)()`) is a chain call: its return is the value.
+    m = module("def seven():\n    return 7\n")
+    assert serve(m, ("seven", {}))[0][0] == ({"Return": {"row": 0, "read": []}}, [7])

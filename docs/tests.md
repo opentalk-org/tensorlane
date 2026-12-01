@@ -110,7 +110,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `seeded_draws_repeat_and_ignore_other_ops` — a 1→1 op drawing from `random`, `numpy.random` and `torch` draws the same numbers after `drop cache:<op>` and a rerun, different numbers per row, and the same numbers when another op draws first or runs in the same worker.
 - `closures_and_lambdas_ship_to_workers` — a closure a module-level name holds runs by name; a closure and an inline lambda with no such name run pickled; a closure over a lock fails at `fg.op` naming `lock`; a `__main__` script's dataclass output reads back in the script (contracts §8 #28).
 
-`tests/test_cache.py` — **160 lines**
+`tests/test_cache.py` — **177 lines**
 - `rerun_executes_nothing_and_stores_no_copy` — the second run calls no user code, and the store's byte count does not grow.
 - `code_change_recomputes_only_dependents` — changing one op recomputes it and its readers, not its siblings.
 - `edited_row_recomputes_alone` — updating one row recomputes that row's cells only; a column whose arguments did not change is not recomputed.
@@ -120,6 +120,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `drop_cache_makes_the_next_reader_compute` — after `p.drop("cache:<op>")`, the rerun calls the op again.
 - `same_code_and_lock_give_one_key_across_clients` — two clients with different unrelated packages produce equal `fg.ops.op_key` and hit each other's cells.
 - `rebinding_a_column_to_other_arguments_recomputes_it` — `t["a"] = f(t.x)`, run, then `f(t.y)`, run: the column reads the new argument (contracts §8 #27).
+- `test_cells_committed_over_several_rounds_cover_their_fragment` — ten tables whose cells commit over several 200 ms rounds; a rerun asks no worker (an unplaceable one is refused only for rows to compute).
 
 `tests/test_jobs.py` — **186 lines**
 - `wait_status_and_attach` — `wait` returns the same Job; a timeout returns a running job and raises nothing; `p.job(id)` attaches; an unknown id raises `KeyError`.
@@ -208,7 +209,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_loop_listed_by_any_member_includes_every_writer` — `p.table("samples")`, a trainer reading it, then samples' writer: listing the trainer's table reaches samples' writer (the declared table stays one object).
 - `a_view_read_by_an_op_enters_the_graph_with_its_sql` — an unrun `p.view` read by an op enters the graph IR as a View node, so the reader's job defines it.
 
-`python/tests/test_worker_loop.py` — **222 lines**
+`python/tests/test_worker_loop.py` — **228 lines**
 - `sync_calls_each_get_a_thread_so_none_waits_for_a_blocked_one` — 40 sync calls blocked at once all run: a `by=` process holds up to 64 open bucket calls.
 - `one_call_stream_per_op_shape` — the worker loop serves row, expand and stream calls over one stream type each.
 - `exceptions_cross_with_type_message_and_traceback` — a raised exception is serialized with its type, message and traceback; an unpicklable one falls back to text; stdin is `/dev/null`; fd capture marks of concurrent calls may arrive in any order.
@@ -217,6 +218,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `test_a_row_running_long_sends_the_rows_before_it_first` — a call of several rows sends the rows it finished every 25 ms while a row still runs, in order, then the rest.
 - `test_random_and_numpy_are_seeded_only_once_a_row_draws` — `seed_all` seeds `random` and numpy's legacy global at their first use (a row that draws nothing pays nothing, though numpy is always imported), with the same draws and state as when seeded at once, also through `np.random.mtrand._rand`.
 - `test_a_call_of_parents_sends_their_yields_together` — a call of several parents sends their yields in one `Yield`, each tagged with its parent (`__fg_row`); a parent yielding nothing ends when a later one yields.
+- `test_a_call_of_constants_only_returns_its_value` — a call whose arguments are all constants (a value reading no table) replies `Return` with its value, not a per-row cell.
 
 ### MVP 1 · Unit, Rust — 2,750 lines, 86 tests
 
@@ -303,9 +305,10 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `unkept_tables_and_aborted_uploads_leave_nothing_on_disk` — an upload after `keep_local(t, false)` and an aborted multipart upload leave no file.
 - `held_files_count_against_the_budget_and_survive_a_reopen` — whole files evict least recent within `FG_DISK_CACHE`, one above it is not held, a reopened cache serves them and drops an upload cut short.
 
-`crates/fg-store/src/tests/tables.rs` — **336 lines**
+`crates/fg-store/src/tests/tables.rs` — **349 lines**
 - `scan_in_pos_order_across_fragments` — out-of-order fragment ids scan in `_pos` order.
 - `version_diff_deletes_carry_address_and_position` (§4 #24) — a diff yields each deleted row's `(fragment, offset)` and its `_pos`.
+- `version_diff_names_columns_whose_values_moved_in_a_kept_fragment` — in-place renames that keep a fragment's id list each column whose field or data file changed, never the untouched ones.
 - `a_name_recreated_after_drop_keeps_its_earlier_versions` — a table created under a dropped name continues the name's versions, and `table_at` finds the table holding each one (`FOR VERSION AS OF`).
 - `a_computed_column_takes_its_ops_declared_type_before_any_cell` — a recipe whose op declares `returns` reads as that type while no cell of it is stored.
 - `a_fragment_with_every_row_deleted_leaves_the_live_files` — a fragment Lance removes (every row deleted) is retired in the catalog, so readers never ask for it; so is one a round writes and wholly deletes (a view row replaced at once), which the `_id` check would otherwise still find.
@@ -314,18 +317,20 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_list_of_only_empty_lists_takes_the_type_seen_elsewhere` — a column committed as `[]`, then `[1]`, then `[]` is `List(Int64)` and reads back `[]`, `[1]`, `[]`.
 - `a_small_data_file_is_read_with_one_whole_get` — a fresh store reads a 1 MiB-or-smaller fragment file by one GET of the whole object, and Lance's dependent tail, metadata and page reads are served from it.
 
-`crates/fg-store/src/tests/cellrun_io.rs` — **161 lines**
+`crates/fg-store/src/tests/cellrun_io.rs` — **187 lines**
 - `writer_flushes_per_fragment_per_round_or_32mib` — one run per fragment per round, plus a flush at 32 MiB; a null-typed batch (all rows failed) takes the fragment's type.
 - `failed_rows_set_the_bitmap_not_values` — failed offsets are marked failed and read as not computed.
 - `coverage_rules` (§4 #18) — table: covered when every row has a cell for the key set; failed rows keep it open; another op's cells do not disturb it; a dropped column loses it; a sample records its provenance.
+- `a_fragment_split_over_runs_is_covered_by_the_run_its_lease_marks_whole` — an unmarked part and a marked run with a failed cell give no coverage; the marked last run does.
 
 `crates/fg-store/src/tests/keymap.rs` — **134 lines**
 - `lsm_merge_streams_with_fan_in_8` — merges are size-tiered and memory stays O(runs × page).
 - `commit_registers_tail_runs` — runs in file tails become probeable when the round's transaction lands.
 - `past_the_cap_the_least_recently_used_bloom_filters_go` — the in-memory Bloom filters drop the least recently used one at a time; a run put again replaces its own.
 
-`crates/fg-store/src/tests/catalog.rs` — **81 lines**
+`crates/fg-store/src/tests/catalog.rs` — **99 lines**
 - `sqlite_records_round_trip_and_heads_are_atomic` — every `record!` table inserts and selects; a failed transaction leaves every head unchanged.
+- `a_catalog_from_before_writer_graphs_opens_and_keeps_its_writers` — opening a catalog whose `writers` lacks `ir` adds the column in place; its rows read back with no graph.
 
 `crates/fg-store/src/tests/schema.rs` — **77 lines**
 - `a_type_name_parses_back_without_field_metadata` — the column type a part or catalog row carries parses back, nested codec tags dropped.
@@ -406,8 +411,8 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `followers_of_each_written_table_go_to_that_tables_push` (O-D5) — a lease writing several tables runs one push per table; `Followers` of a table reach only its push.
 - `a_lease_writing_two_tables_routes_rows_and_publishes_their_parts_together` (R29) — a member's rows reach the member reading them and its own table's followers before any part is acked; each publish sends one part per table, each depending on the other's files.
 - `a_slow_row_holds_back_only_its_slice` — an input batch runs in slices of one call each; the slices ahead of a slow row go out before it ends.
-
-`crates/fg-node/src/tests/cell.rs` — **363 lines**
+- `one_to_one_is_one_to_n_with_n_1` — the sink writes at the parent's address; a run is `whole` once its fragment's every row has a successful cell (counted across rounds; a failed row keeps it short).
+`crates/fg-node/src/tests/cell.rs` — **371 lines**
 - `one_to_one_is_one_to_n_with_n_1` — the sink writes at the parent's address.
 - `coverage_before_probe` — covered fragments are skipped before any probe.
 - `a_hit_no_one_in_the_lease_reads_is_a_reference_never_read` — with no reader of its values in the lease, a hit is a null of its run's type, its cell a reference, and its run is never read.
@@ -513,6 +518,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `store_lost_mid_job_fails_the_job_with_the_reason` — the S3 server stopped mid-run fails the job with the store error.
 
 `tests/test_workers.py` — **229 lines** (with `tests/env_ops.py`)
+- `test_consecutive_jobs_share_their_workers` — a cell job, an expand job and another op's job in one process run on the same worker processes.
 - `count_and_hosts_place_processes` — `count=3` on `hosts="node-b*"` starts three processes on that node (`fg.workers`).
 - `narrowest_assignment_wins_and_conflicting_envs_fail` — an op listing beats a graph listing; equal listings with different envs fail at selection.
 - `env_dir_builds_once_per_machine` — a uv env per lockfile digest is built once per machine, and the ops assigned to it run inside it.
@@ -615,7 +621,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `an_end_counts_only_once_the_worker_read_past_its_rows` — a checkpoint right after the last row leaves the input's end to the next link.
 - `workers_read_column_values_and_table_records` — a column stream sends its values as `value`; a table stream its records without `_pos`, `__fg_*` and `_rowaddr`.
 
-`crates/fg-node/src/tests/feed.rs` — **388 lines**
+`crates/fg-node/src/tests/feed.rs` — **396 lines**
 - `a_followed_append_is_read_once_when_accepted_and_skipped_at_its_commit` — a follow watch reads an accepted fragment as its commit would, and skips it when the commit lands.
 - `feed_reads_committed_then_live_overlaying_cells_at_or_below_cursor` — a row read committed takes the cells its live writer sends for it (core-model §5); no position is read twice across the switch.
 - `a_read_row_waits_until_its_writers_pass_it` — no committed row goes on before every writer of the edge passed its position or ended; a NULL a writer sends leaves the read value.
@@ -625,7 +631,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `a_read_row_takes_a_cell_its_writer_found_in_a_cache_run` — a writer's `Mark::Hits` notice names a hit row and its cell run; the held row reads its value from the run, and the notice goes no further.
 - `a_writer_voiding_read_rows_sends_them_again_after_its_void` — a writer re-copying its rows voids the held committed rows, then sends them anew at or below the cursor: the reader gets the void, then the new rows, never the voided ones.
 - `relet_feed_follows_notices_to_the_old_high_water` — the switch to the live tail waits for each producer's committed high-water.
-- `chain_calls_key_by_their_streams_and_constants` — a source or stream call's spec, kind and call key from the lease IR; with `count=N` (`WorkerDef.count`), one lease runs all N ranks under `group_key(call, N)`; rank r's chain is `bucket_key` of it and r. Under `keep=`, a group whose old ranks' chains are stored continues under the old group key. A loop's two members are `ChainKind::Loop` and key only their outside streams.
+- `chain_calls_key_by_their_streams_and_constants` — a source or stream call's spec, kind and call key from the lease IR; with `count=N` (`WorkerDef.count`), one lease runs all N ranks under `group_key(call, N)`; rank r's chain is `bucket_key` of it and r. Under `keep=`, a group whose old ranks' chains are stored continues under the old group key. A loop's two members are `ChainKind::Loop`, keyed by their outside streams and their own table's name (distinct per member, equal by name or through SQL).
 
 `crates/fg-node/src/tests/inbox.rs` — **144 lines**
 - `a_live_input_never_holds_its_writers_back_and_spills_past_its_credit` — a live input takes every message at once whoever reads it, keeps the credit in memory, spills the rest to the lease's temporary directory, reads it back in order, and removes the spill; `Ended` reaches every input.
@@ -649,7 +655,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 
 ### MVP 3 · Integration, Python — 1,313 lines, 71 tests
 
-`tests/test_expand.py` — **294 lines**
+`tests/test_expand.py` — **305 lines**
 - `children_ids_parents_and_order` — `key=` gives `_id`; without it `_id` is the parent `_id` plus an index; `_parent` and `_pos = P++[i]` follow parent order.
 - `deleting_a_parent_removes_its_children` — and the children's downstream cells.
 - `duplicate_child_id_fails_the_job_with_a_reason` — duplicates across parents, or a new parent yielding an existing id, fail naming both; a deleted parent's ids are free again. Conformance "Duplicate identity", generated half.
@@ -662,6 +668,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `slow_parent_holds_back_no_other_parent` — other parents' children commit while one parent hangs.
 - `test_children_read_a_column_computed_in_the_same_run` — an expand over a column another lease of its run computes follows it live and reads its values, not NULL.
 - `test_calls_are_recorded_like_row_ops` — expand calls land in `fg.calls` with `rows_in` parents and `rows_out` children; parents share calls.
+- `test_parents_whose_values_changed_expand_again` — a literal sync that changes parents' values under the same ids leaves no child of an old value.
 
 `tests/test_chains.py` — **121 lines** (a fast producer feeding a slow consumer, O-D5; each size runs in a fresh process so its peak RSS, with the cluster's processes in cluster mode, is the run's)
 - `a_slow_consumer_bounds_its_producer` — a fast stream op A feeds a slow one B (a sleep per 256 rows) with 4 KiB rows, 2k then 20k rows (past the 64 MiB edge credit): A's lead over B stays within the credit, peak RSS of client, nodes and workers stays ≤ 1.2× as the input grows 10×, and B's output equals a plain run (rows the edge could not carry come from committed fragments). Embed and cluster.
@@ -687,7 +694,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `yields_of_a_class_the_worker_cannot_import_rebuild` — downstream readers get records rebuilt from the stored struct.
 - `version_as_of_a_call_is_what_it_read` — `FOR VERSION AS OF 'call-…'` reads the input versions the call read.
 
-`tests/test_views.py` — **243 lines**
+`tests/test_views.py` — **250 lines**
 - `view_definition_rules_at_run` — a view without unique `_id`, or a stored `now()`, fails; `store=False` computes when read, once per query; dropping a table a view reads is refused.
 - `row_local_view_streams_and_inherits_positions` — rows arrive before the input ends; `UNION ALL` arm k has `pos ++ [k]`.
 - `order_by_view_positions_follow_query_order` (§4 #20) — the view's `_pos` follow its `ORDER BY`.
@@ -703,7 +710,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `reformatting_a_view_is_not_a_change` — whitespace and comment edits keep its key; leading comments become its `doc`.
 - `an_empty_view_keeps_its_columns` — a view whose first run keeps no row still has its columns.
 - `a_set_view_of_an_aggregate_without_retraction` — `first_value` (no `retract_batch`) groups take inserts directly.
-- `a_view_runs_the_producer_of_a_table_with_no_rows_yet` — a view over an op table that never ran runs its producer in its job, also from another process (the writer's saved graph; execution.md:12).
+- `a_view_runs_the_producer_of_a_table_with_no_rows_yet` — a view over an op table that never ran runs its producer, and that producer's own unrun input, in its job, also from another process (the writers' saved graphs; execution.md:12).
 
 `tests/test_writers.py` — **150 lines**
 - `writers_from_two_scripts_keep_each_other_and_their_order` — each writer's rows keep `_source` and rank order.
@@ -784,8 +791,8 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `graph_rejects_input_mutation` — adding, replacing or deleting an input column fails and leaves the table unchanged, even when the wiring function raises later (api-consistency §2).
 - `graph_returns_the_wiring_result` — the result is unchanged, and tables created inside still work.
 
-`python/tests/test_worker_streams.py` — **184 lines**
-- `a_stream_sends_its_yields_before_it_waits_for_more_input`, `a_slow_source_sends_each_yield_held_past_the_hold_time` — live readers see yields without waiting for 1024 of them; `a_yielded_record_is_typed_by_its_dataclass_annotations`.
+`python/tests/test_worker_streams.py` — **192 lines**
+- `a_stream_sends_its_yields_before_it_waits_for_more_input`, `a_slow_source_sends_each_yield_held_past_the_hold_time` — live readers see yields without waiting for a full batch; `a_quick_source_sends_its_yields_in_one_batch` — a fast generator's yields go out as one batch (one fragment), not one per 1024; `a_yielded_record_is_typed_by_its_dataclass_annotations`.
 - `each_iter_opens_a_pass` — the worker records a pass per `iter()` with consumed offsets.
 - `a_stream_call_ends_saying_whether_it_read_its_end` — a stream call ends with `Return{read}`: its rows plus one when it read its end, not when it stopped early.
 - `checkpoint_is_the_last_yield_of_the_resume_type` — a later yield of another type does not replace it.
@@ -858,8 +865,9 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `many_parents_share_calls_and_each_keeps_its_children_order_and_retry` — 2,000 quick parents take at most 1 call per 16 parents; each parent's children arrive once and in order, and a parent failing inside a shared call retries alone; a call sends its parents' children together, each tagged with its parent.
 - `a_slow_parent_hands_the_parents_after_it_to_calls_of_their_own` — a parent running past 200 ms hands the parents after it in its call, not started yet, to calls of their own.
 
-`crates/fg-node/src/tests/reuse.rs` — **48 lines**
+`crates/fg-node/src/tests/reuse.rs` — **64 lines**
 - `covered_parents_keep_their_children_but_refreshed_ones` — a fragment expanded under this op's recipe, or one it keeps, calls none of its parents but `refresh=` ones; a new fragment's parents run; a failed parent leaves the lease's fragments unexpanded.
+- `a_fragment_whose_read_column_moved_is_expanded_again` — a covered fragment whose read column moved since it was expanded (an edit that kept its id) runs its parents again; a move of an unread column, or one at another version, does not.
 
 `crates/fg-node/src/tests/pass.rs` — **141 lines** (what a Range call reads again)
 - `unreported_live_rows_keep_only_their_hashes` — rows sent to the worker and not yet reported read keep only a copy of their `_pos` and `__fg_h`, never the decoded rows they slice, so live rows within the hold are never read from the store.
@@ -920,13 +928,15 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 - `buckets_move_with_their_state_when_a_process_dies` — and keys do not depend on `count`.
 - `thousand_keys_run_and_continue_and_a_hot_key_is_one_process` — 1,000 keys finish; one hot key stays on one process; bucket b runs on process b mod `count`.
 
-`tests/test_ranks.py` — **100 lines**
+`tests/test_ranks.py` — **110 lines**
 - `count_sets_rank_env_and_all_reduce_ends` — `RANK`, `WORLD_SIZE`, `LOCAL_RANK`, `PEERS`, `MASTER_ADDR` and `MASTER_PORT` are set; a gloo all-reduce ends; the process environment still works.
 - `group_size_is_in_the_op_key` — changing `count` re-keys and placement changes do not.
 - `dead_rank_restarts_the_whole_group` — killing one rank (on another node in cluster mode) restarts all N after the last group link, with a fresh `PEERS`; all ranks draw from the group's seed.
 - `more_ranks_than_rows_still_gives_rank_zero_a_row` — and `Table.result` is rank 0's return.
+- `a_group_no_node_holds_spans_nodes` (cluster) — ranks that each take a node's CPUs run on two nodes, meet in one all-reduce, and get rows `j mod N` from one reader.
 
 `tests/test_actors.py` — **310 lines**
+- `test_calls_in_flight_take_no_thread_each` — a handle waits for an idle actor's calls with one thread, however many are sent.
 - `actor_is_lazy` — `p.actor` starts nothing until the first call. Conformance "Actor laziness".
 - `actor_name_of_another_table_is_refused` — and so is a second local handle with that name.
 - `calls_run_in_order_and_futures_decode` — replies decode with blobs as `Path`s; a raised method re-raises its type or `RuntimeError`, and the state stays; `result(timeout)` raises `TimeoutError` and the call continues.
@@ -1092,7 +1102,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `profile_sizing_table` — io: 2 per CPU, ≤ 128, ≤ 2 GB; cpu: 1 per CPU, ≤ 4 GB; gpu: 1 per GPU; implicit workers share the memory other workers left; thread-pool variables follow the worker's CPUs.
 - `throttle_at_80_percent` — RSS, temp disk or ingest queue depth over target blocks new concurrency, and in-flight calls continue.
 
-`crates/fg-node/src/tests/slots.rs` — **110 lines** (`Slots` and the call temp dirs of `tmpdir.rs`)
+`crates/fg-node/src/tests/slots.rs` — **116 lines** (`Slots` and the call temp dirs of `tmpdir.rs`)
 - `call_tmpdir_lifecycle` — created per call, removed when its stream closes, swept at startup, active dirs protected.
 - `a_failed_background_start_fails_its_slots_first_call_with_its_error` — a worker that fails to start fails the slot's first call with the start's own error, and the slot stays down.
 
@@ -1113,9 +1123,9 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `small_fragments_get_one_compaction_and_a_failed_one_is_not_retried` — two concurrent checks over 8+ small fragments lease one `Compact`, with no workers; once it failed, the table gets no other on its own.
 - `a_compaction_yields_to_a_user_lease_granted_over_its_fragments` — a compaction commits alone; a user lease granted over one of its fragments, or a job still planning on its table, makes it yield (its parts dropped); it is cancelled, not failed, so the table is compacted again once the lease ends.
 
-`crates/fg-coordinator/src/tests/preflight.rs` — **65 lines**
+`crates/fg-coordinator/src/tests/preflight.rs` — **68 lines**
 - `preflight_checks` — table: secret decryption, environment capacity (fail or warn), pinned working directories; all checks run in one pass before leasing, and a failing submit makes no job and no lease.
-- `a_rows_rank_group_waits_for_one_node_that_holds_all_its_ranks` — a rows `count=N` group no single node holds waits, saying why (its ranks share one lease).
+- `a_rows_rank_group_waits_only_when_the_cluster_cannot_hold_its_ranks` — two ranks span two one-GPU nodes; three wait, saying why.
 
 `crates/fg-coordinator/src/tests/placement.rs` — **30 lines**
 - `a_count_reserves_each_process_and_spreads_over_nodes` — a lease reserves `count` × cpu (a rank lease one process); a count no node holds spreads over the fitting nodes, fewest leases first, capped at what they hold, none when no node holds one; fragments go to the shares in proportion, at least one each, and a region with too few fragments stays one part.

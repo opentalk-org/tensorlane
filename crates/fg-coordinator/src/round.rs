@@ -96,7 +96,7 @@ fn change(s: &Shared, table: TableId, parts: &[(JobId, &Part)], upserts: &[RowAd
         }
         for c in &p.cells {
             let (fragment, column, op_key, failed) = (c.fragment, c.column.clone(), c.op_key, c.failed);
-            let kind = FileKind::Cells { fragment, column, op_key, failed };
+            let kind = FileKind::Cells { fragment, column, op_key, failed, whole: c.whole };
             let schema = Arc::new(Schema::new(vec![value_type(&c.column, &c.value_type)?]));
             let (id, path, tail, rows, size) =
                 (c.id, path(format!("c{}", c.id.0)), c.tail.clone(), c.rows, c.size);
@@ -228,7 +228,9 @@ pub(crate) async fn run(s: &Arc<Shared>) {
     };
     let cx = crate::edits::Ctx { store: &s.store, catalog: &s.catalog, blocks: &s.blocks };
     for (job, t, f) in &plan.widen {
-        if let Err(e) = crate::literal::widen_column(&cx, *t, f.name(), f.data_type()).await {
+        if let Err(e) =
+            crate::literal::rewrite(&cx, *t, &fg_store::tables::Reshape::Cast(f.name(), f.data_type())).await
+        {
             s.fail(*job, format!("widen {}: {e}", f.name())).await;
         }
         s.facts.forget(*t);

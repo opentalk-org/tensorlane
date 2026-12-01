@@ -103,15 +103,14 @@ impl Host {
 
     /// How `op`'s workers start under a lease's `env`: its worker definition's env (built once
     /// per machine) and `memory=`, else for a `profile=` op the sized pools. `client` is the
-    /// launcher's interpreter. The job's bundle, read once from `store`, is not part of the launch:
-    /// its path rides on each call (`Call.bundle`), so a pooled process serves any job.
+    /// launcher's interpreter. The job's bundle, read once from `store`, is `FG_BUNDLE`.
     pub(crate) async fn launch(
         &self,
         store: &Store,
         env: &Env,
         op: &OpSpec,
         client: &str,
-    ) -> Result<(Launch, Vec<Held>, Option<String>)> {
+    ) -> Result<(Launch, Vec<Held>)> {
         self.guard.admit(&op.name, &op.op_key)?;
         let def = crate::env::select(&env.workers, &op.name)?;
         let python = match EnvSpec::parse(def.and_then(|d| d.env.as_deref()))? {
@@ -126,11 +125,9 @@ impl Host {
         let (name, hidden) = (def.map(|d| d.name.clone()), self.guard.hidden());
         let op_name = Some(op.name.clone()); // the op it serves (`fg.workers.ops`)
         let mut launch = Launch { python, name, hidden, op: op_name, ..Launch::default() };
-        let mut bundled = None;
         if let Some((hash, at)) = crate::env::placed(env)? {
             let bundle = self.envs.bundle(store, hash, at, env.bundle_bytes.as_ref()).await?;
-            bundled = Some(bundle.display().to_string());
-            launch.vars.push(("FG_BUNDLE".into(), bundle.display().to_string())); // until the worker reads Call.bundle
+            launch.vars.push(("FG_BUNDLE".into(), bundle.display().to_string()));
             held.push(self.envs.hold(bundle));
         }
         match (def, &op.exec.profile) {
@@ -143,7 +140,7 @@ impl Host {
             }
             (None, None) => {}
         }
-        Ok((launch, held, bundled))
+        Ok((launch, held))
     }
 
     fn hello(&self) -> Hello {

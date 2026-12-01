@@ -4,7 +4,6 @@
 //! Updates and literal sync re-insert rows into a new fragment and carry their cells there as one
 //! run, in the same version as the delete (`commit::reinsert`).
 
-use crate::Ctx;
 use crate::catalog::Catalog;
 use crate::cellrun_io::write_lance;
 use crate::objstore::Store;
@@ -13,22 +12,21 @@ pub use crate::{
     lancefile::fragment_file, lancefile::hold_manifests, lancefile::manifest_files, overlaid::accepted,
     overlay::addressed_provider, overlay::fragment_schema, overlay::id_addrs,
 };
-use arrow_array::{Array, ArrayRef, BooleanArray, ListArray, RecordBatch, cast::AsArray};
+use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use fg_model::formats::{self, Loc, Row};
-use fg_model::ids::{Domain, FileId, JobId, Key, Pos, RowAddr, TableId, pos_type};
+use fg_model::ids::{Domain, FileId, Key, TableId, pos_type};
 use fg_model::part::{MapKind, TailRun};
 use fg_model::record::{File, Recipe};
 use fg_model::{Error, Result};
 use futures::future::try_join_all;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
-use lance::deps::datafusion::arrow::compute::{cast, concat_batches, filter_record_batch};
+use lance::deps::datafusion::arrow::compute::{cast, concat_batches};
 use lance::deps::datafusion::catalog::TableProvider;
 use lance::deps::datafusion::prelude::SessionContext;
 use lance::deps::datafusion::prelude::col;
 use lance::deps::datafusion::scalar::ScalarValue;
-use lance_core::utils::deletion::DeletionVector;
 use lance_file::version::ConcreteFileVersion;
 use lance_io::ReadBatchParams;
 use object_store::path::Path;
@@ -38,6 +36,8 @@ use std::sync::Arc;
 pub use crate::commit::{Change, commit, commit_with};
 pub use crate::compact::{Carry, Reinsert, Reshape, reinsert, rename_field, retype, rewrite_all, widen_ids};
 pub(crate) use crate::lancefile::{deletions, open, read, read_columns, read_file};
+pub(crate) use crate::versions::{Jobs, lance_version};
+pub use crate::versions::{VersionDiff, addressed, scan_after, take, version_diff};
 
 /// The Lance file version of every file fieldgraph writes.
 pub(crate) const VERSION: ConcreteFileVersion = ConcreteFileVersion::V2_2;
@@ -45,12 +45,14 @@ pub(crate) const VERSION: ConcreteFileVersion = ConcreteFileVersion::V2_2;
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum FileKind {
     Fragment,
-    /// A cell run of `column` under `op_key` on `fragment`, with `failed` failed cells.
+    /// A cell run of `column` under `op_key` on `fragment`, with `failed` failed cells; `whole`: its
+    /// lease's last of the fragment, every row of which got a cell that did not fail.
     Cells {
         fragment: FileId,
         column: String,
         op_key: Key,
         failed: u64,
+        whole: bool,
     },
 }
 
@@ -275,122 +277,6 @@ pub async fn by_id(
         Some(b) => Ok(Some(concat_batches(&b.schema(), &batches)?)),
         None => Ok(Some(RecordBatch::new_empty(Arc::new(Schema::empty())))),
     }
-}
-
-/// The Lance version under catalog version `v` of `t` (O-D1: a round of cell runs only moves the
-/// catalog version; versions before O-D1 record none and are their own), and the job of each
-/// version that committed a fragment live at `v` (`_job`).
-pub(crate) async fn lance_version(catalog: &Catalog, t: TableId, v: u64) -> Result<(u64, Jobs)> {
-    let sql = "SELECT version, lance, job FROM versions WHERE table_id = $1 AND (version = $2
-        OR job IS NOT NULL AND version IN (SELECT version FROM files WHERE table_id = $1 AND id = fragment
-        AND version <= $2 AND (retired IS NULL OR retired > $2)))";
-    let rows = crate::catalog::on!(catalog, p => {
-        sqlx::query_as::<_, (i64, i64, Option<JobId>)>(sql).bind(t).bind(v as i64).fetch_all(p).await
-    });
-    let rows = rows.ctx("catalog")?;
-    let lance = rows.iter().find(|r| r.0 as u64 == v).map(|r| r.1 as u64).filter(|l| *l > 0);
-    Ok((lance.unwrap_or(v), rows.into_iter().filter_map(|(v, _, job)| Some((v as u64, job?))).collect()))
-}
-
-/// The job that committed each version, for the versions that have one.
-pub(crate) type Jobs = std::collections::BTreeMap<u64, JobId>;
-
-/// The visible rows of `t` at its head with their addresses (`_rowaddr`), data columns only, in
-/// fragment order; for literal sync, which compares the whole table.
-pub async fn addressed(
-    store: &Store,
-    catalog: &Catalog,
-    t: TableId,
-) -> Result<BoxStream<'static, Result<RecordBatch>>> {
-    let Some(v) = catalog.head(t).await? else { return Ok(futures::stream::empty().boxed()) };
-    let ds = store.dataset(t, lance_version(catalog, t, v).await?.0).await?;
-    let rows = ds.scan().with_row_address().try_into_stream().await.ctx("scan")?;
-    Ok(rows.map_err(|e| Error::Failed(format!("scan: {e}"))).boxed())
-}
-
-/// Rows of `t` by address at Lance version `v`, in the order given, data columns `columns`
-/// only: Z-set −1 rows and `by=` routing.
-pub async fn take(
-    store: &Store,
-    t: TableId,
-    v: u64,
-    rows: &[RowAddr],
-    columns: &[&str],
-) -> Result<RecordBatch> {
-    let ds = store.dataset(t, v).await?;
-    let projection = ds.schema().project(columns).ctx("take")?;
-    let addrs: Vec<u64> = rows.iter().map(|a| u64::from(*a)).collect();
-    ds.take_rows(&addrs, projection).await.ctx("take")
-}
-
-/// The committed rows of `t` at Lance version `v` after position `after`, in `_pos` order, data
-/// columns `columns`, `_rowaddr` among them when asked (`_pos` is added when missing): what a feed
-/// replays.
-pub async fn scan_after(
-    store: &Store,
-    t: TableId,
-    v: u64,
-    after: Option<&Pos>,
-    columns: &[&str],
-) -> Result<BoxStream<'static, Result<RecordBatch>>> {
-    let ctx = SessionContext::new();
-    let table = OverlayTable::new(store, t, Some(v), vec![], vec![], PLAIN).await?.with_addr();
-    let mut columns: Vec<_> = columns.iter().map(|c| lance::deps::datafusion::prelude::col(*c)).collect();
-    if !columns.iter().any(|c| c.schema_name().to_string() == "_pos") {
-        columns.push(lance::deps::datafusion::prelude::col("_pos"));
-    }
-    let df = ctx.read_table(Arc::new(table)).ctx("scan")?.select(columns).ctx("scan")?;
-    let df = df.sort_by(vec![lance::deps::datafusion::prelude::col("_pos")]).ctx("scan")?;
-    let rows = df.execute_stream().await.ctx("scan")?.map_err(|e| Error::Failed(e.to_string()));
-    let after = after.cloned();
-    let later = move |b: RecordBatch| {
-        let Some(after) = &after else { return Ok(b) };
-        let pos = Pos::from_arrow(b.column_by_name("_pos").expect("selected").as_list::<i32>())?;
-        let keep = BooleanArray::from_iter(pos.iter().map(|p| Some(p > after)));
-        Ok(filter_record_batch(&b, &keep)?)
-    };
-    Ok(rows.and_then(move |b| futures::future::ready(later(b))).boxed())
-}
-
-/// What changed between two Lance versions of a table (F4): the rows deleted, each with its
-/// address and `_pos`, and the fragments added. Cell runs are not in Lance manifests (O-D1): the
-/// catalog `files` (`LeaseState.files`) name them.
-#[derive(Debug, Default)]
-pub struct VersionDiff {
-    pub deleted: Vec<(RowAddr, Pos)>,
-    pub added: Vec<FileId>,
-}
-
-pub async fn version_diff(store: &Store, t: TableId, from: u64, to: u64) -> Result<VersionDiff> {
-    let (old, new) = futures::try_join!(store.dataset(t, from), store.dataset(t, to))?;
-    let ids = |ds: &lance::Dataset| ds.fragments().iter().map(|f| f.id).collect::<Vec<_>>();
-    let (before, now) = (ids(&old), ids(&new));
-    let added = now.iter().filter(|f| !before.contains(f)).map(|f| FileId(*f)).collect();
-    let deleted = |dv: Option<Arc<DeletionVector>>| {
-        dv.map(|dv| dv.to_sorted_iter().collect::<Vec<u32>>()).unwrap_or_default()
-    };
-    let gone = old.get_fragments().into_iter().map(|f| {
-        let new = new.get_fragment(f.id());
-        async move {
-            let before = deleted(f.get_deletion_vector().await.ctx("diff")?);
-            let after = match new {
-                Some(g) => deleted(g.get_deletion_vector().await.ctx("diff")?),
-                None => (0..f.physical_rows().await.ctx("diff")? as u32).collect(),
-            };
-            let addr = move |o: u32| u64::from(RowAddr::new(FileId(f.id() as u64), o));
-            Ok::<_, Error>(after.into_iter().filter(move |o| before.binary_search(o).is_err()).map(addr))
-        }
-    });
-    let gone: Vec<u64> = futures::future::try_join_all(gone).await?.into_iter().flatten().collect();
-    let mut diff = VersionDiff { added, ..Default::default() };
-    if !gone.is_empty() {
-        let projection = old.schema().project(&["_pos"]).ctx("diff")?;
-        let batch = old.take_rows(&gone, projection).await.ctx("diff")?;
-        let pos = Pos::from_arrow(batch.column(0).as_list::<i32>())?;
-        let addrs = gone.into_iter().map(|a| RowAddr::new(FileId(a >> 32), a as u32));
-        diff.deleted = addrs.zip(pos).collect();
-    }
-    Ok(diff)
 }
 
 #[cfg(test)]

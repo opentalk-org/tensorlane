@@ -29,13 +29,11 @@ use crate::reuse::Reuse;
 use crate::stamp::{self, Head};
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
-use arrow_array::types::UInt64Type;
 use fg_logic::ir::{OpSpec, Param};
 use fg_model::formats::Row;
 use fg_model::ids::{FileId, Key, Pos, PosRange, TableId};
 use fg_model::wire::{Mark, Msg, ParentRecord, ParentStatus, Round};
 use fg_model::{Error, Result};
-use futures::StreamExt;
 use futures::future::BoxFuture;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -200,28 +198,8 @@ impl Expand {
         self.ended = kept;
         chunks.extend(gone.into_iter().flat_map(|e: (Pos, Vec<_>)| e.1));
         chunks.iter().filter(|c| c.3 > 0).for_each(|c| sink.void(c.1, (c.2..c.2 + c.3).collect()));
-        let Some((t, v)) = self.output else { return Ok(()) };
-        for range in ranges {
-            let mut rows =
-                fg_store::tables::scan_after(&sink.store, t, v, Some(&range.lo), &[ADDR, "_pos"]).await?;
-            let mut gone: BTreeMap<FileId, Vec<u32>> = BTreeMap::new();
-            'scan: while let Some(batch) = rows.next().await {
-                let (batch, bad) = (batch?, || Error::Invalid("a scan without _rowaddr or _pos".into()));
-                let (addrs, pos) = (batch.column_by_name(ADDR), batch.column_by_name("_pos"));
-                let (addrs, pos) = addrs.zip(pos).ok_or_else(bad)?;
-                let addrs = addrs.as_primitive::<UInt64Type>().values();
-                for (a, p) in addrs.iter().zip(Pos::from_arrow(pos.as_list::<i32>())?) {
-                    if !range.contains(&p) {
-                        break 'scan;
-                    }
-                    if self.reuse.gone.insert(*a) {
-                        gone.entry(FileId(a >> 32)).or_default().push(*a as u32);
-                    }
-                }
-            }
-            gone.into_iter().for_each(|(f, offsets)| sink.void(f, offsets));
-        }
-        Ok(())
+        let gone = &mut self.reuse.gone;
+        crate::drivers::void_stored(sink, self.output, ranges, |a| gone.insert(a)).await
     }
 
     /// Calls the waiting parents together once a call slot is free.

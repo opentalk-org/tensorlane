@@ -124,6 +124,10 @@ async fn written_rows_carry_their_row_stamp() {
         assert_eq!(at, ids.value(i) != "a", "row {i} at {p:?}: an update keeps the position, not the stamp");
     }
     assert_eq!(pos.len(), 3);
+    crate::literal::rewrite(&cx, t, &fg_store::tables::Reshape::Recompute(&[])).await.unwrap();
+    let after = read(&cx, t, &["a", "b", "c"]).await.unwrap();
+    let after = after.column_by_name("__fg_h").unwrap().as_fixed_size_binary();
+    assert!((0..3).all(|i| after.value(i) != h.value(i)), "a renamed input restamps: streams read anew");
 }
 
 #[tokio::test]

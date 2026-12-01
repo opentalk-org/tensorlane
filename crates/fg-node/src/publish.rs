@@ -227,14 +227,15 @@ impl Publisher {
         store: &Store,
         run: CellRun,
         refs: &[(usize, Ref)],
-        recipe: Key,
+        (recipe, whole): (Key, bool),
     ) -> Result<()> {
         let bytes = run.values.get_array_memory_size() as u64 + 21 * run.keys.len() as u64;
         let (id, store, t, refs) = (self.room(bytes).await?, store.clone(), self.table, refs.to_vec());
         let write = async move {
             let file = fg_store::cellrun_io::write_with_refs(&store, t, id, &run, &refs).await?;
             let mut cell = crate::sink::cell_file(&file)?;
-            (cell.refs, cell.recipe, cell.reads) = (refs.len() as u64, recipe, vec![run.fragment]);
+            (cell.refs, cell.recipe, cell.reads, cell.whole) =
+                (refs.len() as u64, recipe, vec![run.fragment], whole);
             Ok(Entry::Cell(cell))
         };
         self.writing.push((id, tokio::spawn(write)));
@@ -333,33 +334,35 @@ impl Publisher {
     }
 }
 
-/// A run flushed by a `Writer`, with its hits as references.
-pub(crate) type Flushed = (CellRun, Vec<(usize, Ref)>);
+/// A `Writer`'s run, its hits as references by entry, and whether it completes its fragment.
+pub(crate) type Flushed = (CellRun, Vec<(usize, Ref)>, bool);
 
 /// A column's cell writer that also tracks which entries are hits.
 pub(crate) struct Writer {
     cells: CellWriter,
     /// Per fragment: entries pending, and the hits among them by entry.
     refs: BTreeMap<FileId, (usize, Vec<(usize, Ref)>)>,
+    /// Per committed fragment of the lease's table: its rows without a successful cell yet.
+    left: BTreeMap<FileId, u64>,
 }
 
 impl Writer {
-    pub(crate) fn new(column: &str, op_key: Key) -> Writer {
-        Writer { cells: CellWriter::new(column, op_key), refs: BTreeMap::new() }
+    pub(crate) fn new(column: &str, op_key: Key, left: BTreeMap<FileId, u64>) -> Writer {
+        Writer { cells: CellWriter::new(column, op_key), refs: BTreeMap::new(), left }
     }
 
     /// The runs of the round: one per fragment with buffered cells.
     pub(crate) fn round(&mut self) -> Result<Vec<Flushed>> {
-        let runs = self.cells.round()?;
-        Ok(runs
-            .into_iter()
-            .map(|r| (self.refs.remove(&r.fragment).unwrap_or_default().1, r))
-            .map(|(f, r)| (r, f))
-            .collect())
+        Ok(self.cells.round()?.into_iter().map(|r| self.flushed(r)).collect())
     }
-}
 
-impl Writer {
+    /// `run` with its hits; whole once every row of its fragment has a successful cell.
+    fn flushed(&mut self, run: CellRun) -> Flushed {
+        let (refs, whole) =
+            (self.refs.remove(&run.fragment).unwrap_or_default().1, self.left.get(&run.fragment));
+        (run, refs, whole == Some(&0))
+    }
+
     /// Pushes the cells of `c`, one run per fragment: each at its row's address. Returns the runs
     /// that reached 32 MiB.
     pub(crate) fn push(&mut self, c: &Computed) -> Result<Vec<Flushed>> {
@@ -376,14 +379,12 @@ impl Writer {
             let keys: Vec<Key> = cells.iter().map(|c| c.1).collect();
             let failed: Vec<u32> = cells.iter().filter(|c| c.2).map(|c| addrs.value(c.0) as u32).collect();
             let picked = crate::cell::rows(&cells.iter().map(|c| c.0).collect::<Vec<_>>());
+            w.left.entry(fragment).and_modify(|n| *n = n.saturating_sub((cells.len() - failed.len()) as u64));
             let (pending, refs) = w.refs.entry(fragment).or_default();
             refs.extend(cells.iter().enumerate().filter_map(|(e, c)| Some((*pending + e, c.3?))));
             *pending += cells.len();
-            if let Some(run) =
-                w.cells.push(fragment, &offsets, &keys, &failed, take(values, &picked, None)?)?
-            {
-                flushed.push((run, w.refs.remove(&fragment).unwrap_or_default().1));
-            }
+            let run = w.cells.push(fragment, &offsets, &keys, &failed, take(values, &picked, None)?)?;
+            flushed.extend(run.map(|r| w.flushed(r)));
         }
         Ok(flushed)
     }

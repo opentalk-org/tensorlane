@@ -133,9 +133,9 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
     inbox.streams = list(call.get("streams", o.streams))
     streams = {s: Stream(inbox, s) for s in inbox.streams}
     finished = Finished(inbox, o.returns)
+    named = args.schema if args is not None else ()
+    once = {f.name for f in named if b"fg.constant" in (f.metadata or {})}
     if call.get("batch"):  # one call over the columns, seeded from the first row; constants once
-        named = args.schema if args is not None else ()
-        once = {f.name for f in named if b"fg.constant" in (f.metadata or {})}
         kwargs = {k: v[0] if k in once else v for k, v in columns.items() if v}
         if states:
             kwargs[o.resume] = [None if x is None else state_value(x) for x in states]
@@ -155,7 +155,7 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
             if seeds:  # a call of several rows seeds each as a call of its own
                 seed_all(seeds[i])
             yields.row = i
-            if o.yields or streams:
+            if o.yields or streams or set(columns) <= once:  # constants only: a value's call (N→1 over none)
                 try:
                     value = await _invoke(fn, {**r, **streams}, yields)
                 except BaseException:  # the parents before a failing one keep what they yielded

@@ -51,12 +51,9 @@ pub(crate) async fn keep(
 ) -> Result<()> {
     for name in &selection.run {
         let Some(op) = op_of(graph, name) else { continue };
-        let Some(&old) = outputs.get(name).filter(|k| **k != op.op_key && opts.keep.contains(&op.name))
-        else {
-            continue;
-        };
-        let keep =
-            |kept_key| fg_model::fleet::Keep { op_key: op.op_key, kept_key, defined: crate::jobs::now() };
+        let old = outputs.get(name).filter(|k| **k != op.op_key && opts.keep.contains(&op.name));
+        let (Some(&old), op_key) = (old, op.op_key) else { continue };
+        let keep = |kept_key| fg_model::fleet::Keep { op_key, kept_key, defined: crate::jobs::now() };
         let kept: Vec<_> = std::iter::once(old).chain(catalog.keeps(old).await?).map(keep).collect();
         catalog.put(&kept).await?;
     }
@@ -185,11 +182,8 @@ pub(crate) async fn sampled(catalog: &Catalog, r: &Recipe, head: Option<u64>) ->
 /// recorded: what `keep=` keeps.
 pub(crate) async fn expanded_by(catalog: &Catalog, graph: &GraphSpec) -> Result<Vec<(Name, Key)>> {
     let mut out = vec![];
-    for name in graph.nodes.keys() {
-        let (Name::Rows(rows), Some(Node::Rows { over: Some(over), .. })) = (name, graph.nodes.get(name))
-        else {
-            continue;
-        };
+    for (name, node) in &graph.nodes {
+        let (Name::Rows(rows), Node::Rows { over: Some(over), .. }) = (name, node) else { continue };
         let Some(t) = catalog.table_id(over).await? else { continue };
         let coverage = catalog.coverage(t).await?;
         let last = coverage.iter().filter(|c| &c.column_name == rows).max_by_key(|c| c.fragment);
@@ -213,21 +207,17 @@ pub(crate) fn refreshes(graph: &GraphSpec, names: &[Name], run: &RunOptions) -> 
     names.iter().filter_map(op).any(named)
 }
 
-/// `submit` with each target column it names but does not define (reopened from another process)
-/// filled with its current recipe's node from the defining job's IR, and that job's bundle, and
-/// with the saved writers of each table a view reads with no rows yet (`writers`). A run whose ops
-/// come from two bundles (its own and a stored recipe's) is refused naming the column.
+/// `submit` with each target column it names but does not define filled from its current recipe's
+/// defining job (IR node and bundle), and with `indexes::writers`. A run whose ops come from two
+/// bundles (its own and a stored recipe's) is refused naming the column.
 pub(crate) async fn stored_recipes(catalog: &Catalog, submit: &Submit) -> Result<Option<Submit>> {
     use fg_logic::ir::Target;
     let mut graph = GraphSpec::decode(&submit.ir)?;
     let mut missing = vec![];
     for target in &graph.targets {
-        if let Target::Column { table, column } = target {
-            let name = Name::Column { table: table.clone(), column: column.clone() };
-            if !graph.nodes.contains_key(&name) {
-                missing.push((name, table.clone(), column.clone()));
-            }
-        }
+        let Target::Column { table, column } = target else { continue };
+        let name = Name::Column { table: table.clone(), column: column.clone() };
+        missing.extend((!graph.nodes.contains_key(&name)).then(|| (name, table.clone(), column.clone())));
     }
     if !crate::indexes::writers(catalog, &mut graph).await? && missing.is_empty() {
         return Ok(None);

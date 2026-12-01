@@ -176,9 +176,6 @@ pub struct Call {
     /// A `Batch` op: one call over the argument lists, not one per row.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub batch: bool,
-    /// The job's bundle file (contracts §6), set by the node's slots: a pooled worker serves any job.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bundle: Option<String>,
 }
 
 /// Body: one row of init arguments (and `__fg_resume`).
@@ -189,9 +186,6 @@ pub struct Init {
     pub seed: u64,
     #[serde(skip, default = "empty")]
     pub body: RecordBatch,
-    /// As `Call.bundle`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bundle: Option<String>,
 }
 
 /// Worker to node: a new `iter()` over stream parameter `param`.

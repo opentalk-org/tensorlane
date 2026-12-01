@@ -195,22 +195,10 @@ impl Range {
         let (op, streams) = (&self.spec.op, self.spec.streams.iter().map(|s| s.param.clone()).collect());
         let (call_key, seed, lang, entry) =
             (self.chain.call_key, self.chain.seed(), op.lang.clone(), op.entry.clone());
-        let (instance, method, tmpdir, bundle) = (None, None, String::new(), None);
+        let (instance, method, tmpdir) = (None, None, String::new());
         let (op_key, batch) = (op.op_key, false);
-        let call = Call {
-            op_key,
-            call_key,
-            seed,
-            lang,
-            entry,
-            args,
-            instance,
-            method,
-            streams,
-            tmpdir,
-            batch,
-            bundle,
-        };
+        let call =
+            Call { op_key, call_key, seed, lang, entry, args, instance, method, streams, tmpdir, batch };
         let call: Arc<dyn Reply> = self.host.call(call).await?.into();
         self.chain.started = Some(crate::records::micros());
         let (tx, replies) = mpsc::channel(64);

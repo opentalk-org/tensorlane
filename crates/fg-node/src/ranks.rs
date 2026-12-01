@@ -139,14 +139,15 @@ pub(crate) fn dealt(lease: &crate::engine::Lease) -> bool {
     lease.region.rank.is_some_and(|r| r.0 > 0) && !lease.region.deal.is_empty()
 }
 
-/// Rank r > 0 of a spread group reads `tables` live from its dealer, rank 0, and nothing stored.
-pub(crate) fn follow_dealer(lease: &mut crate::engine::Lease, tables: &[TableId]) {
-    if let (true, Some(dealer)) = (dealt(lease), lease.region.deal.first()) {
-        let producers = vec![(dealer.generation, dealer.addr.clone())];
-        let input =
-            |&table| fg_model::lease::LiveInput { table, ordered: false, producers: producers.clone() };
-        lease.inputs = tables.iter().map(input).collect();
-    }
+/// Rank r > 0 of a spread group: its lease reading `tables` live from its dealer, rank 0.
+pub(crate) fn follow_dealer(
+    lease: &crate::engine::Lease,
+    tables: &[TableId],
+) -> Option<crate::engine::Lease> {
+    let dealer = lease.region.deal.first().filter(|_| dealt(lease))?;
+    let producers = vec![(dealer.generation, dealer.addr.clone())];
+    let input = |&table| fg_model::lease::LiveInput { table, ordered: false, producers: producers.clone() };
+    Some(crate::engine::Lease { inputs: tables.iter().map(input).collect(), ..lease.clone() })
 }
 
 /// A worker's call stream as a reply (here for `exited`, which a rank's `Group` watches).

@@ -55,7 +55,8 @@ async fn cell_feed() -> (fg_testkit::TempStore, Store, Lease, Vec<Box<dyn Driver
     let (s, store, lease) = committed(&["t"]).await;
     let op = OpSpec::new("f", Key([7; 16]), "t", "f");
     let column = crate::engine::tests::column(Stage::new("y", op, vec!["x".into()]), vec![], store.clone());
-    let drivers: Vec<Box<dyn Driver>> = vec![Box::new(Cell::new(lease.table, vec![column]))];
+    let drivers: Vec<Box<dyn Driver>> =
+        vec![Box::new(Cell::new(lease.table, vec![column], &Default::default()))];
     (s, store, lease, drivers)
 }
 
@@ -158,8 +159,9 @@ fn chain_calls_key_by_their_streams_and_constants() {
     let mut lease = Lease::new(JobId(1), GenId(1), TableId(1), Work::Graph(ir.encode()), 1..9);
     lease.heads = vec![("a".into(), TableId(1), None), ("b".into(), TableId(2), None)];
     let keys: Vec<(Key, ChainKind)> = calls(&lease, &ir).unwrap().iter().map(|c| (c.1, c.0.kind)).collect();
-    let call = fg_logic::keys::cell_key(&Key([3; 16]), &[4; 16], &[]);
-    assert_eq!(keys, [(call, ChainKind::Loop); 2], "by name or through SQL, one loop key");
+    let member = |t: &str| Key::derive(fg_model::ids::Domain::Cell, &[b"loop member", t.as_bytes()]);
+    let call = |t| (fg_logic::keys::cell_key(&Key([3; 16]), &[4; 16], &[member(t)]), ChainKind::Loop);
+    assert_eq!(keys, [call("a"), call("b")], "a key per member, by name, through SQL alike");
 }
 
 #[tokio::test]
@@ -385,4 +387,10 @@ async fn a_followed_append_is_read_once_when_accepted_and_skipped_at_its_commit(
     let (read, skipped, at_commit) = (rows(read), rows(skipped), rows(at_commit));
     assert_eq!(read, at_commit, "read when accepted, as the commit would have read it");
     assert!(read.len() == 1 && skipped.is_empty(), "once: {skipped:?}");
+}
+
+impl Fragments {
+    pub(crate) fn left(&self) -> usize {
+        self.left.lock().unwrap().len()
+    }
 }

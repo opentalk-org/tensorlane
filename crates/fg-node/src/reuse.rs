@@ -4,8 +4,9 @@
 //! every parent was expanded under an accepted recipe (this op's, or one it keeps) is skipped, but
 //! for `refresh=` parents; it is recorded by `coverage(input, fragment, <Rows name>)` with
 //! `files_read = v<Lance version>` (`Part::expanded`). The children of parents deleted since are
-//! voided first (`version_diff`), and a parent that runs again first voids the children committed
-//! before it, found by one forward scan of the output.
+//! voided first (`version_diff`), and a fragment whose read columns moved since (an edit that kept
+//! its id) is not skipped. A parent that runs again first voids the children committed before it,
+//! found by one forward scan of the output.
 
 use crate::cell::ADDR;
 use crate::engine::Sink;
@@ -32,6 +33,8 @@ enum Refresh {
 pub(crate) struct Reuse {
     /// Input fragments expanded before: the Lance version then, and whether under an accepted recipe.
     covered: BTreeMap<FileId, (u64, bool)>,
+    /// The input columns its calls read.
+    reads: BTreeSet<String>,
     refresh: Refresh,
     /// The input's Lance version at the lease, and the recipe this lease expands under.
     version: Option<u64>,
@@ -65,7 +68,11 @@ impl Reuse {
         };
         let version = lease.lance.iter().find(|l| l.0 == spec.over).map(|l| l.1);
         let (seen, gone, recipe) = (BTreeSet::new(), BTreeSet::new(), recipe(op));
-        Reuse { covered, refresh, version, recipe, seen, failed: false, started: false, gone, stale: None }
+        let mut leaves = vec![];
+        crate::stamp::leaves(&spec.params, &mut leaves);
+        let reads = leaves.into_iter().map(|l| l.0.to_owned()).collect();
+        let (failed, started, stale) = (false, false, None);
+        Reuse { covered, reads, refresh, version, recipe, seen, failed, started, gone, stale }
     }
 
     /// Whether parent `id` of input fragment `file` keeps its children without a call.
@@ -80,7 +87,7 @@ impl Reuse {
     }
 
     /// Once, at the first input: the child ranges of parents deleted since their fragment was
-    /// expanded, under `rank`.
+    /// expanded, under `rank`; a fragment whose read columns moved since is expanded again.
     pub(crate) async fn deleted(
         &mut self,
         sink: &Sink,
@@ -97,8 +104,18 @@ impl Reuse {
             let then = |f: FileId| self.covered.get(&f).is_some_and(|c| c.0 == old);
             let gone = diff.deleted.into_iter().filter(|d| then(d.0.file()));
             ranges.extend(gone.map(|d| PosRange::children(under(rank, d.1))));
+            self.moved(old, &diff.moved);
         }
         Ok(ranges)
+    }
+
+    /// Uncovers the fragments expanded at `old` whose read columns are among `moved`.
+    pub(crate) fn moved(&mut self, old: u64, moved: &[(FileId, String)]) {
+        for (f, _) in moved.iter().filter(|m| self.reads.contains(&m.1)) {
+            if self.covered.get(f).is_some_and(|c| c.0 == old) {
+                self.covered.remove(f);
+            }
+        }
     }
 
     /// Voids the children that `output` (the lease's table at its start) holds under `parent`,

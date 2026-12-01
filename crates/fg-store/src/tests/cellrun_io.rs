@@ -62,6 +62,17 @@ impl Env {
 
     /// Writes and commits run `id` of cells under `op` at `offsets`, `failed` failing.
     async fn cells(&self, id: u64, op: u32, offsets: &[u32], failed: &[u32]) -> Result<FileRef> {
+        self.marked(id, op, (offsets, failed), false).await
+    }
+
+    /// `cells`, the lease saying whether it completes the fragment (`whole`).
+    async fn marked(
+        &self,
+        id: u64,
+        op: u32,
+        (offsets, failed): (&[u32], &[u32]),
+        whole: bool,
+    ) -> Result<FileRef> {
         let run = CellRun {
             fragment: FileId(16),
             column: "y".into(),
@@ -73,7 +84,10 @@ impl Env {
             values: ints(offsets.iter().map(|&o| o as i64 * 10)),
             value_meta: Default::default(),
         };
-        let f = write(&self.1, self.3, FileId(id), &run).await?;
+        let mut f = write(&self.1, self.3, FileId(id), &run).await?;
+        if let FileKind::Cells { whole: w, .. } = &mut f.kind {
+            *w = whole;
+        }
         self.commit(f.clone()).await?;
         Ok(f)
     }
@@ -119,6 +133,18 @@ async fn coverage_rules() -> Result<()> {
     let sampled = coverage(e.3, &f, 3, key(1), Some("sample(0.1, seed=7)")).unwrap();
     let provenance = (sampled.files_read.as_str(), sampled.sample.as_deref());
     assert_eq!(provenance, ("f16", Some("sample(0.1, seed=7)")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fragment_split_over_runs_is_covered_by_the_run_its_lease_marks_whole() -> Result<()> {
+    let e = Env::new().await?;
+    e.cells(20, 1, &[0, 1], &[]).await?;
+    assert!(e.covered().await.is_empty(), "an unmarked part of the fragment");
+    e.marked(21, 1, (&[2], &[2]), true).await?;
+    assert!(e.covered().await.is_empty(), "a marked run with a failed cell");
+    e.marked(22, 1, (&[2], &[]), true).await?;
+    assert_eq!(e.covered().await, [("y".into(), key(1))], "the marked last run covers it");
     Ok(())
 }
 
