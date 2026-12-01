@@ -1,11 +1,11 @@
-//! A node's disk under the store: `DiskCache`, a plain-file LRU of byte ranges and whole files
-//! within the `FG_DISK_CACHE` budget, and `Local`, the `ObjectStore` layer that keeps each upload
-//! of a `disk_cache=` table whole in it and serves later reads of that file from disk.
+//! A node's disk under the store: `Local`, the `ObjectStore` layer that keeps each upload of a
+//! `disk_cache=` table whole in its `DiskCache` and serves later reads of that file from disk, and
+//! reads small files whole by one GET (`read_whole`).
 
-use crate::Ctx;
+pub use crate::diskcache::DiskCache;
+use crate::diskcache::Partial;
 use async_trait::async_trait;
 use bytes::Bytes;
-use fg_model::Result;
 use fg_model::ids::TableId;
 use futures::stream::{BoxStream, StreamExt, TryStreamExt};
 use object_store::path::Path;
@@ -13,9 +13,8 @@ use object_store::{
     CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
     ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ops::Range;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// The project store under a node's disk (module doc).
@@ -25,11 +24,46 @@ pub(crate) struct Local {
     cache: Arc<OnceLock<DiskCache>>,
     /// The tables whose uploads stay on disk.
     kept: Arc<RwLock<HashSet<u64>>>,
+    /// The newest `WHOLES` small files read whole by one GET (`read_whole`): each serves every
+    /// range of its file, so Lance's dependent tail, metadata and page reads cost one round trip.
+    wholes: Arc<Mutex<std::collections::VecDeque<(Path, Whole)>>>,
 }
+
+type Whole = futures::future::Shared<futures::future::BoxFuture<'static, std::result::Result<Bytes, String>>>;
+const WHOLES: usize = 64;
 
 impl Local {
     pub(crate) fn new(remote: Arc<dyn ObjectStore>) -> Local {
-        Local { remote, cache: Arc::default(), kept: Arc::default() }
+        Local { remote, cache: Arc::default(), kept: Arc::default(), wholes: Arc::default() }
+    }
+
+    /// Reads the file at `at` whole by one GET once a reader asks for any of it, unless the disk
+    /// cache holds it.
+    pub(crate) fn read_whole(&self, at: &Path) {
+        let mut wholes = self.wholes.lock().unwrap();
+        if self.held(at).is_some() || wholes.iter().any(|w| &w.0 == at) {
+            return;
+        }
+        let (remote, path) = (self.remote.clone(), at.clone());
+        let read = async move {
+            let got = remote.get_opts(&path, GetOptions::default()).await;
+            got.map_err(|e| e.to_string())?.bytes().await.map_err(|e| e.to_string())
+        };
+        let read = futures::FutureExt::shared(futures::FutureExt::boxed(read));
+        if wholes.len() == WHOLES {
+            wholes.pop_front();
+        }
+        wholes.push_back((at.clone(), read));
+    }
+
+    /// The bytes of `at` read whole, if `read_whole` named it; a failed read is forgotten.
+    async fn whole_of(&self, at: &Path) -> Option<Bytes> {
+        let read = self.wholes.lock().unwrap().iter().find(|w| &w.0 == at).map(|w| w.1.clone())?;
+        let got = read.await.ok();
+        if got.is_none() {
+            self.wholes.lock().unwrap().retain(|w| &w.0 != at);
+        }
+        got
     }
 
     pub(crate) fn set_cache(&self, cache: DiskCache) {
@@ -60,6 +94,47 @@ impl Local {
     fn held(&self, at: &Path) -> Option<(&DiskCache, u64)> {
         let cache = self.cache.get()?;
         Some((cache, cache.len(&whole(at))?))
+    }
+}
+
+/// A GET of `at` (`size` bytes) answered here, when `read` has the bytes of its range.
+fn served(
+    at: &Path,
+    o: &GetOptions,
+    size: u64,
+    read: impl FnOnce(Range<u64>) -> Option<Bytes>,
+) -> object_store::Result<Option<GetResult>> {
+    let range = match &o.range {
+        Some(r) => r
+            .as_range(size)
+            .map_err(|e| object_store::Error::Generic { store: "Local", source: Box::new(e) })?,
+        None => 0..size,
+    };
+    let Some(bytes) = (if o.head { Some(Bytes::new()) } else { read(range.clone()) }) else {
+        return Ok(None);
+    };
+    let meta = ObjectMeta {
+        location: at.clone(),
+        last_modified: Default::default(),
+        size,
+        e_tag: None,
+        version: None,
+    };
+    let payload = GetResultPayload::Stream(futures::stream::once(async move { Ok(bytes) }).boxed());
+    let (attributes, extensions) = Default::default();
+    Ok(Some(GetResult { payload, meta, range, attributes, extensions }))
+}
+
+/// Reads fragment `f`'s data file and cell runs of at most 1 MiB in `files` whole, each by one GET,
+/// the first time any of their bytes is read (Lance's reads of a file depend on each other).
+pub(crate) fn read_small(
+    store: &crate::objstore::Store,
+    f: fg_model::ids::FileId,
+    files: &[fg_model::record::File],
+) {
+    for file in files.iter().filter(|x| x.fragment == f && x.size > 0 && x.size <= 1 << 20) {
+        let name = format!("{}{}", if file.id == f { "f" } else { "c" }, file.id.0);
+        store.local.read_whole(&crate::tables::file_path(store, file.table_id, &name));
     }
 }
 
@@ -142,35 +217,26 @@ impl ObjectStore for Local {
         let o = &options;
         let conditional = o.if_match.is_some() || o.if_none_match.is_some() || o.version.is_some();
         let conditional = conditional || o.if_modified_since.is_some() || o.if_unmodified_since.is_some();
-        if let (false, Some((cache, size))) = (conditional, self.held(at)) {
-            let range = match &o.range {
-                Some(r) => r
-                    .as_range(size)
-                    .map_err(|e| object_store::Error::Generic { store: "Local", source: Box::new(e) })?,
-                None => 0..size,
-            };
-            let bytes = match o.head {
-                true => Some(Bytes::new()),
-                false => cache.read(&whole(at), range.clone()),
-            };
-            if let Some(bytes) = bytes {
-                let meta = ObjectMeta {
-                    location: at.clone(),
-                    last_modified: Default::default(),
-                    size,
-                    e_tag: None,
-                    version: None,
-                };
-                let payload =
-                    GetResultPayload::Stream(futures::stream::once(async move { Ok(bytes) }).boxed());
-                let (attributes, extensions) = Default::default();
-                return Ok(GetResult { payload, meta, range, attributes, extensions });
+        if !conditional && let Some(all) = self.whole_of(at).await {
+            let size = all.len() as u64;
+            if let Some(got) = served(at, o, size, |r| Some(all.slice(r.start as usize..r.end as usize)))? {
+                return Ok(got);
             }
+        }
+        if let (false, Some((cache, size))) = (conditional, self.held(at))
+            && let Some(got) = served(at, o, size, |r| cache.read(&whole(at), r))?
+        {
+            return Ok(got);
         }
         self.remote.get_opts(at, options).await
     }
 
     async fn get_ranges(&self, at: &Path, ranges: &[Range<u64>]) -> object_store::Result<Vec<Bytes>> {
+        if let Some(all) = self.whole_of(at).await
+            && ranges.iter().all(|r| r.end <= all.len() as u64)
+        {
+            return Ok(ranges.iter().map(|r| all.slice(r.start as usize..r.end as usize)).collect());
+        }
         if let Some((cache, _)) = self.held(at) {
             let got: Option<Vec<Bytes>> = ranges.iter().map(|r| cache.read(&whole(at), r.clone())).collect();
             if let Some(got) = got {
@@ -203,168 +269,6 @@ impl ObjectStore for Local {
 
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> object_store::Result<()> {
         self.remote.copy_opts(from, to, options).await
-    }
-}
-
-/// A plain-file LRU cache of byte ranges within a byte budget (`FG_DISK_CACHE`). Recency is each
-/// file's modification time, so a restart keeps it.
-#[derive(Clone, Debug)]
-pub struct DiskCache {
-    pub(crate) dir: PathBuf,
-    budget: u64,
-    /// File name → (recency, bytes).
-    index: Arc<Mutex<HashMap<String, (u64, u64)>>>,
-    /// The next recency.
-    clock: Arc<std::sync::atomic::AtomicU64>,
-}
-
-impl DiskCache {
-    pub fn open(dir: &std::path::Path, budget: u64) -> Result<DiskCache> {
-        std::fs::create_dir_all(dir).ctx("disk cache")?;
-        let mut files = vec![];
-        for entry in std::fs::read_dir(dir).ctx("disk cache")? {
-            let meta = entry.as_ref().ok().and_then(|e| e.metadata().ok());
-            let (Ok(entry), Some(meta)) = (entry, meta) else {
-                continue;
-            };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".part") {
-                let _ = std::fs::remove_file(entry.path()); // an upload cut short
-                continue;
-            }
-            files.push((meta.modified().ctx("disk cache")?, name, meta.len()));
-        }
-        files.sort();
-        let index = files.into_iter().zip(0..).map(|((_, name, len), n)| (name, (n, len)));
-        let (index, clock): (HashMap<_, _>, Arc<std::sync::atomic::AtomicU64>) =
-            (index.collect(), Arc::default());
-        clock.store(index.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        let cache = DiskCache { dir: dir.to_owned(), budget, index: Arc::new(Mutex::new(index)), clock };
-        cache.evict(0);
-        Ok(cache)
-    }
-
-    fn name(key: &str) -> String {
-        blake3::hash(key.as_bytes()).to_hex()[..32].to_owned()
-    }
-
-    fn touch(&self, name: &str) {
-        let next = self.clock.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if let Some(e) = self.index.lock().unwrap().get_mut(name) {
-            e.0 = next;
-        }
-    }
-
-    /// Marks entry `name` most recent, here and in its file's modification time.
-    fn used(&self, name: &str) {
-        self.touch(name);
-        let now = std::time::SystemTime::now();
-        let _ =
-            std::fs::File::options().write(true).open(self.dir.join(name)).and_then(|f| f.set_modified(now));
-    }
-
-    pub fn get(&self, key: &str) -> Option<Bytes> {
-        let name = Self::name(key);
-        self.index.lock().unwrap().get(&name)?;
-        let bytes = std::fs::read(self.dir.join(&name)).ok()?;
-        self.used(&name);
-        Some(Bytes::from(bytes))
-    }
-
-    /// The size of the entry under `key`.
-    pub(crate) fn len(&self, key: &str) -> Option<u64> {
-        self.index.lock().unwrap().get(&Self::name(key)).map(|e| e.1)
-    }
-
-    /// The bytes `r` of the entry under `key`, read without the rest of it.
-    pub(crate) fn read(&self, key: &str, r: Range<u64>) -> Option<Bytes> {
-        use std::os::unix::fs::FileExt;
-        let name = Self::name(key);
-        let len = self.index.lock().unwrap().get(&name)?.1;
-        if r.start > r.end || r.end > len {
-            return None;
-        }
-        let mut buf = vec![0; (r.end - r.start) as usize];
-        std::fs::File::open(self.dir.join(&name)).ok()?.read_exact_at(&mut buf, r.start).ok()?;
-        self.touch(&name); // on disk, its recency stays its write: Lance reads a file in many ranges
-        Some(Bytes::from(buf))
-    }
-
-    pub(crate) fn remove(&self, key: &str) {
-        let name = Self::name(key);
-        if self.index.lock().unwrap().remove(&name).is_some() {
-            let _ = std::fs::remove_file(self.dir.join(name));
-        }
-    }
-
-    /// An entry under `key` written piece by piece, held once `commit` takes it.
-    fn begin(&self, key: &str) -> Option<Partial> {
-        let name = Self::name(key);
-        let part = self.dir.join(format!("{name}.part"));
-        let file = std::fs::File::create(&part).ok()?;
-        Some(Partial { file, part, name, len: 0, budget: self.budget })
-    }
-
-    /// Holds `p`, evicting the least recent entries to stay within the budget.
-    fn commit(&self, p: Partial) {
-        self.evict(p.len);
-        if std::fs::rename(&p.part, self.dir.join(&p.name)).is_ok() {
-            self.index.lock().unwrap().insert(p.name.clone(), (0, p.len));
-            self.touch(&p.name);
-        }
-    }
-
-    /// Stores `bytes` under `key`, evicting the least recent entries to stay within the budget.
-    pub fn put(&self, key: &str, bytes: &[u8]) {
-        let len = bytes.len() as u64;
-        if len > self.budget {
-            return;
-        }
-        self.evict(len);
-        let name = Self::name(key);
-        if std::fs::write(self.dir.join(&name), bytes).is_ok() {
-            self.index.lock().unwrap().insert(name.clone(), (0, len));
-            self.touch(&name);
-        }
-    }
-
-    /// Removes least recent entries until `room` more bytes fit.
-    fn evict(&self, room: u64) {
-        let mut index = self.index.lock().unwrap();
-        let mut used: u64 = index.values().map(|e| e.1).sum();
-        while used + room > self.budget {
-            let Some(oldest) = index.iter().min_by_key(|e| e.1.0).map(|e| e.0.clone()) else {
-                return;
-            };
-            let (_, len) = index.remove(&oldest).unwrap();
-            let _ = std::fs::remove_file(self.dir.join(oldest));
-            used -= len;
-        }
-    }
-}
-
-/// A disk cache entry being written; dropped before `commit`, it leaves nothing.
-#[derive(Debug)]
-struct Partial {
-    file: std::fs::File,
-    part: PathBuf,
-    name: String,
-    len: u64,
-    budget: u64,
-}
-
-impl Partial {
-    /// Appends `bytes`; false once the entry fails or outgrows the budget.
-    fn write(&mut self, bytes: &[u8]) -> bool {
-        use std::io::Write;
-        self.len += bytes.len() as u64;
-        self.len <= self.budget && self.file.write_all(bytes).is_ok()
-    }
-}
-
-impl Drop for Partial {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.part); // gone already once committed
     }
 }
 

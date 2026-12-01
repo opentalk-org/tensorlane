@@ -243,7 +243,7 @@ async fn request_rows_past_the_cap_are_refused_unbuffered() {
     let big: arrow_array::ArrayRef = Arc::new(arrow_array::UInt8Array::from(vec![0u8; 1 << 20]));
     let batch = RecordBatch::try_from_iter([("x", big)]).unwrap();
     let mut refused = None;
-    for _ in 0..=crate::server::REQUEST_BYTES >> 20 {
+    for _ in 0..=crate::literal::REQUEST_BYTES >> 20 {
         if s.send(Msg::Batch(batch.clone())).await.is_err() {
             break;
         }

@@ -41,6 +41,12 @@ def rows(p, q: str) -> list[dict]:
     return p.sql(q).to_pylist()
 
 
+def calls_done(p, job) -> int:
+    return rows(p, f"SELECT count(*) AS n FROM fg.calls WHERE job = '{job.id}' AND status = 'succeeded'")[0][
+        "n"
+    ]
+
+
 def committed(p) -> int:
     return rows(p, "SELECT count(y) AS n FROM t")[0]["n"]
 
@@ -145,7 +151,7 @@ def test_cancelled_job_never_runs_again_when_its_node_returns(p, cluster, tmp_pa
     cluster.signal(node, signal.SIGSTOP)
     job.cancel()
     assert job.wait(30).status == "cancelled"
-    done = committed(p)
+    done, calls = committed(p), calls_done(p, job)
     cluster.signal(node, signal.SIGCONT)
     wait_until(
         lambda: rows(p, f"SELECT alive FROM fg.nodes WHERE id = '{node}'") == [{"alive": True}], deadline=30
@@ -158,6 +164,7 @@ def test_cancelled_job_never_runs_again_when_its_node_returns(p, cluster, tmp_pa
     assert p.run(u.b).wait(30).status == "succeeded"
     assert log.read_text() == runs, "the returned node stopped computing the cancelled job"
     assert committed(p) == done, "the fenced gen commits nothing more"
+    assert calls_done(p, job) <= calls + 2, "at most the calls in flight at the stop"
 
 
 def test_coordinator_restart_fails_running_jobs(p, cluster, monkeypatch):

@@ -141,7 +141,7 @@ pub(crate) struct Actor {
     pub init: RecordBatch,
     host: Arc<dyn Host>,
     chain: Chain,
-    stream: Option<Arc<dyn Reply>>,
+    pub(crate) stream: Option<Arc<dyn Reply>>,
     /// Log rows not yet written: a round's rows go as one fragment.
     logs: Vec<RecordBatch>,
 }
@@ -235,7 +235,7 @@ impl Actor {
 
     /// Opens the actor stream of a new generation: `Init` with `__fg_resume` from the last
     /// checkpoint, seeded as the worker reseeded after it.
-    async fn open(&self) -> Result<Box<dyn Reply>> {
+    pub(crate) async fn open(&self) -> Result<Box<dyn Reply>> {
         let body = crate::range::resumed(&self.init, &*self.host, self.chain.state.as_deref()).await?;
         let (instance, entry, seed) = (self.chain.call_key, self.op.entry.clone(), self.chain.seed());
         self.host.actor(Init { instance, entry, seed, body }).await
@@ -276,11 +276,11 @@ impl Actor {
         Ok(())
     }
 
-    /// Serves the actor route's calls (N-host `host.actors.open`) in order until its queue
-    /// closes (the session's stream ended, or the lease ended or was fenced), then cancels. Every
-    /// call that arrived is in flight: a crash fails them all at once. A raised call answers with
-    /// its type, message and traceback; a crash or cancel with `FieldgraphError`. A call that
-    /// checkpointed commits its part (log row and link) before it is answered.
+    /// Serves the actor route's calls (N-host `host.actors.open`) in order until its queue closes
+    /// (its stream ended, or the lease ended or was fenced), then cancels. Every call that arrived
+    /// is in flight: a crash fails them all at once. A raised call answers with its type, message
+    /// and traceback; a crash or cancel with `FieldgraphError`. A call that checkpointed commits
+    /// its part (log row and link) before it is answered.
     pub async fn serve(&mut self, mut asks: Asks, sink: &mut dyn Sink) -> Result<()> {
         let mut queue = VecDeque::new();
         loop {

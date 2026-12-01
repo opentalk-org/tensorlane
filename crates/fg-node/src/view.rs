@@ -135,7 +135,7 @@ impl View {
     /// The view's weighted rows for a delta of input `k`: edge rows of a live input, edits of a
     /// fixed one.
     pub(crate) async fn rows(&mut self, k: usize, rows: &RecordBatch) -> Result<Option<RecordBatch>> {
-        if k < self.live {
+        if k < self.live && false {
             self.widen(k, &rows.schema()).await?;
         }
         let rows = &match k < self.live {

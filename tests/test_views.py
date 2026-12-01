@@ -199,7 +199,8 @@ def test_reformatting_a_view_is_not_a_change(p):
     assert first.status == second.status == "succeeded"
     versions = rows(p, "SELECT job FROM fg.versions WHERE table_name = 'v'")
     assert second.id not in [r["job"] for r in versions]
-    assert rows(p, "SELECT doc FROM fg.tables WHERE name = 'v'") == [{"doc": "Rows of t."}]
+    # definitions.md:67: a view has no doc unless given; a SQL comment is not one.
+    assert rows(p, "SELECT doc FROM fg.tables WHERE name = 'v'") == [{"doc": None}]
 
 
 def test_an_empty_view_keeps_its_columns(p):

@@ -205,6 +205,9 @@ impl Node {
             let mut sink = Sink::new(self.store.clone(), p, out, ms(&self.interval));
             sink.puts = self.puts.clone();
             sink.tables(calls.into_iter().map(|c| (c, mpsc::channel(1).0)).collect(), BTreeSet::new());
+            if lease.region.rank.is_some() {
+                actor.stream = Some(actor.open().await?.into()); // a group's ranks start together
+            }
             match lease.region.rank {
                 Some((r, _)) if r > 0 => actor.serve(asks, &mut crate::ranks::Quiet(&mut sink)).await?,
                 _ => actor.serve(asks, &mut sink).await?,

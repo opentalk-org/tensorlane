@@ -17,6 +17,7 @@ use arrow_schema::{Field, Schema};
 use fg_model::ids::{FileId, RowAddr};
 use fg_model::record::TableKind;
 use fg_model::rpc::TableOptions;
+use fg_model::wire::{Mark, Msg};
 use fg_model::{Error, Result};
 use fg_store::tables::{self, Carry, Change, Reinsert};
 use futures::stream::{BoxStream, FuturesOrdered};
@@ -25,8 +26,35 @@ use lance::deps::datafusion::arrow::compute::concat_batches;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// The most request rows one rpc may send, in Arrow bytes, blobs aside; larger edits append
+/// through a write grant, whose rows never pass through the coordinator. A define's literal
+/// streams, so the cap is per frame there (`literal`).
+pub(crate) const REQUEST_BYTES: usize = 64 << 20;
+
 /// A request's rows as they arrive.
 pub(crate) type Frames<'a> = BoxStream<'a, Result<RecordBatch>>;
+
+/// A frame's rows in Arrow bytes, as sliced; blobs (bound for packs) count none.
+pub(crate) fn bytes(b: &arrow_array::RecordBatch) -> usize {
+    let slice = |c: &arrow_array::ArrayRef| c.to_data().get_slice_memory_size().unwrap_or(usize::MAX);
+    let blob = b.schema().metadata().contains_key(fg_model::rpc::BLOBS);
+    if blob { 0 } else { b.columns().iter().map(slice).fold(0, usize::saturating_add) }
+}
+
+/// A request's rows as they arrive, each frame within `REQUEST_BYTES`.
+pub(crate) fn frames(stream: &fg_link::Stream) -> crate::literal::Frames<'_> {
+    let over = || Error::Invalid(format!("a frame of rows over {} MiB", REQUEST_BYTES >> 20));
+    Box::pin(futures::stream::unfold(Some(stream), move |stream| async move {
+        let frame = match stream?.recv().await {
+            Ok(Some(Msg::Batch(b))) if bytes(&b) > REQUEST_BYTES => Err(over()),
+            Ok(Some(Msg::Batch(b))) => return Some((Ok(b), stream)),
+            Ok(Some(Msg::Mark(Mark::End)) | None) => return None,
+            Ok(Some(_)) => Err(Error::Invalid("request rows are Batch messages".into())),
+            Err(e) => Err(e),
+        };
+        Some((frame, None))
+    }))
+}
 
 /// Fragment writes in flight at once.
 const WRITES: usize = 4;

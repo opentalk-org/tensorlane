@@ -296,7 +296,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `unkept_tables_and_aborted_uploads_leave_nothing_on_disk` — an upload after `keep_local(t, false)` and an aborted multipart upload leave no file.
 - `held_files_count_against_the_budget_and_survive_a_reopen` — whole files evict least recent within `FG_DISK_CACHE`, one above it is not held, a reopened cache serves them and drops an upload cut short.
 
-`crates/fg-store/src/tests/tables.rs` — **289 lines**
+`crates/fg-store/src/tests/tables.rs` — **310 lines**
 - `scan_in_pos_order_across_fragments` — out-of-order fragment ids scan in `_pos` order.
 - `version_diff_deletes_carry_address_and_position` (§4 #24) — a diff yields each deleted row's `(fragment, offset)` and its `_pos`.
 - `a_name_recreated_after_drop_keeps_its_earlier_versions` — a table created under a dropped name continues the name's versions, and `table_at` finds the table holding each one (`FOR VERSION AS OF`).
@@ -304,6 +304,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_fragment_with_every_row_deleted_leaves_the_live_files` — a fragment Lance removes (every row deleted) is retired in the catalog, so readers never ask for it.
 - `a_failed_round_can_be_retried` — after a round fails with some manifests landed (one table's first), the same round commits.
 - `a_list_of_only_empty_lists_takes_the_type_seen_elsewhere` — a column committed as `[]`, then `[1]`, then `[]` is `List(Int64)` and reads back `[]`, `[1]`, `[]`.
+- `a_small_data_file_is_read_with_one_whole_get` — a fresh store reads a 1 MiB-or-smaller fragment file by one GET of the whole object, and Lance's dependent tail, metadata and page reads are served from it.
 
 `crates/fg-store/src/tests/cellrun_io.rs` — **161 lines**
 - `writer_flushes_per_fragment_per_round_or_32mib` — one run per fragment per round, plus a flush at 32 MiB; a null-typed batch (all rows failed) takes the fragment's type.
@@ -329,9 +330,9 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 `crates/fg-store/src/tests/functions.rs` — **38 lines**
 - `extra_functions` — table: `map_concat`, `any_value`, an IN-subquery inside CASE, `array_has` over an all-null list, and JSON `->`/`->>` on string columns.
 
-`crates/fg-store/src/tests/system.rs` — **155 lines**
+`crates/fg-store/src/tests/system.rs` — **164 lines**
 - `system_provider_rows_from_catalog` — `fg.versions` (a cell-only version counts its cell rows), `fg.tables` (kind, op; columns = visible data columns then current recipes, no `_` columns) `fg.recipes` and `fg.jobs` (targets, inputs) rows derive from catalog records.
-- `a_dataset_has_its_full_schema_before_any_row` — `fg.errors` over a table with only `_id` stored has every column of its schema, NULL, so a view over it plans before any row.
+- `a_dataset_has_its_full_schema_before_any_row` — `fg.errors` over a table with only `_id` stored has every column of its schema, NULL, so a view over it plans before any row; planning keeps it a scan by name (not an inlined `?table?`).
 
 `crates/fg-coordinator/src/tests/indexes.rs` — **32 lines**
 - `table_options_persist_until_overridden` — `doc=` and `disk_cache=` stay on the table row when a later `p.table(name)` passes neither, and change when it passes one.
@@ -732,9 +733,9 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `early_cutoff_keeps_later_links_and_their_rows` — an edit that leaves link k's state digest unchanged recomputes link k only; links after it hit and keep their rows and stamps.
 - `set_view_needs_no_commit_wait` — a set-based view over a live feed reads committed fragments and the spilled tail in one pass.
 
-`crates/fg-embed/tests/joins.rs` — **98 lines**
+`crates/fg-embed/tests/joins.rs` — **108 lines**
 - `fixed_side_join_spills_to_a_node_run` (§4 #22) — a fixed side larger than memory is spilled to a node-local key-map run and probed.
-- `live_join_waits_for_both_sides` — a join of two live inputs emits only matched rows, in order.
+- `live_join_waits_for_both_sides` — a join of two live inputs emits only matched rows, in order; it holds r's publish stream (`publish/<gen>/<table id>`) so l commits alone.
 
 `crates/fg-embed/tests/views.rs` — **159 lines**
 - `a_view_reads_the_cells_its_job_computes` — a fresh column and a view reading it in one job: every view row has its cell, typed, in order (the view is granted before the writer).

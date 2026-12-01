@@ -39,6 +39,7 @@ type Held = Arc<(Arc<Semaphore>, tokio::sync::Mutex<Slot>)>;
 /// at most `depth` per slot. A slot whose worker was lost gets a new one from `spawn` before its
 /// next call, and its old one is killed; when that start fails, the slot stays down rather than
 /// retrying. A draining slot takes no new call.
+#[derive(Default)]
 pub(crate) struct Slots<'a> {
     slots: RwLock<Vec<Held>>,
     /// The worker name and the node's scale targets (`Procs::scale`) it grows to, one grower at
@@ -63,8 +64,8 @@ struct Slot {
     link: Option<Arc<Link>>,
     worker: Option<Worker>,
     lost: Arc<AtomicBool>,
-    /// A respawn failed, or its worker drained.
-    down: bool,
+    /// Why it takes no call: its worker could not start, drained or was released.
+    down: Option<String>,
     /// The instances its process holds; a new process starts with none.
     held: Arc<Mutex<BTreeSet<Key>>>,
     /// Its worker while it starts (`Slots::starting`): the first call waits for it.
@@ -106,23 +107,8 @@ impl<'a> Slots<'a> {
 
     fn of(slots: impl Iterator<Item = Slot>, spawn: Option<Start>) -> Slots<'a> {
         let slot = |s| Arc::new((Arc::new(Semaphore::new(IN_FLIGHT)), tokio::sync::Mutex::new(s)));
-        let (slots, next) = (RwLock::new(slots.map(slot).collect()), AtomicUsize::new(0));
-        let (instances, _borrow, scale, growing) = (Mutex::default(), PhantomData, None, Default::default());
-        let (tmp, gate, blobs, logs) = (None, None, None, None);
-        Slots {
-            slots,
-            scale,
-            growing,
-            spawn,
-            next,
-            depth: IN_FLIGHT as u32,
-            tmp,
-            gate,
-            blobs,
-            instances,
-            logs,
-            _borrow,
-        }
+        let slots = RwLock::new(slots.map(slot).collect());
+        Slots { slots, spawn, depth: IN_FLIGHT as u32, ..Slots::default() }
     }
 
     /// Its workers' output lines go to the running lease's logs (`tmpdir::lease_logs`) as `op`'s.
@@ -241,13 +227,13 @@ impl<'a> Slots<'a> {
                 let started = started.await.map_err(|e| Error::Failed(format!("worker start: {e}")));
                 match started.and_then(|w| w) {
                     Ok(worker) => *slot = Slot::new(None, Some(worker)),
-                    Err(e) => return Err((slot.down = true, e).1),
+                    Err(e) => return Err((slot.down = Some(e.to_string()), e).1),
                 }
             }
             if slot.lost.load(Relaxed) {
                 self.respawn(&mut slot).await;
             }
-            let link = slot.link.clone().filter(|_| !slot.down);
+            let link = slot.link.clone().filter(|_| slot.down.is_none());
             let link = link.ok_or_else(|| Error::Transient("the slot's worker could not start".into()))?;
             (link, slot.lost.clone(), slot.worker.as_ref().map(|w| w.tag.clone()), slot.held.clone())
         };
@@ -277,17 +263,18 @@ impl<'a> Slots<'a> {
         self.grow().await;
         let n = self.slots.read().unwrap().len();
         let start = self.next.fetch_add(1, Relaxed);
-        let mut open = vec![];
+        let (mut open, mut why) = (vec![], None);
         for i in (0..n).map(|k| (start + k) % n) {
             let cell = self.slot(i);
             let mut slot = cell.1.lock().await;
-            if slot.down {
+            if slot.down.is_some() {
+                why = why.or(slot.down.clone());
                 continue;
             }
             if slot.worker.as_ref().is_some_and(|w| w.tag.draining.load(Relaxed)) {
                 if cell.0.available_permits() == self.depth as usize {
                     slot.worker.take().map(|w| tokio::spawn(w.kill()));
-                    slot.down = true;
+                    slot.down = Some("its worker drained".into());
                 }
                 continue;
             }
@@ -297,17 +284,21 @@ impl<'a> Slots<'a> {
                 Err(_) => open.push(i),
             }
         }
-        let i =
-            *open.first().ok_or_else(|| Error::Transient("every worker slot is down or draining".into()))?;
+        let i = *open.first().ok_or_else(|| {
+            Error::Transient(format!("every worker slot is down: {}", why.unwrap_or_default()))
+        })?;
         Ok((i, self.slot(i).0.clone().acquire_owned().await.expect("slot semaphores stay open")))
     }
 
     async fn respawn(&self, slot: &mut Slot) {
-        let Some(spawn) = &self.spawn else { return slot.down = true };
-        if slot.down {
+        let Some(spawn) = &self.spawn else { return slot.down = Some("it has no worker".into()) };
+        if slot.down.is_some() {
             return;
         }
-        let Ok(worker) = spawn().await else { return slot.down = true };
+        let worker = match spawn().await {
+            Ok(worker) => worker,
+            Err(e) => return slot.down = Some(format!("its worker could not start: {e}")),
+        };
         let old = std::mem::replace(slot, Slot::new(None, Some(worker))).worker;
         old.map(|w| tokio::spawn(w.kill()));
     }
@@ -325,7 +316,7 @@ impl<'a> Slots<'a> {
                 *s = Slot::new(None, Some(worker));
             }
             let up = !s.lost.load(Relaxed) && open.available_permits() == self.depth as usize;
-            out.extend((s.down = true, s.worker.take()).1.map(|w| (w, up)));
+            out.extend((s.down = Some("its worker was released".into()), s.worker.take()).1.map(|w| (w, up)));
         }
         out
     }

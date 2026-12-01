@@ -360,14 +360,14 @@ impl Runtime {
     }
 }
 
-/// A literal's frames: slices of about `FRAME` bytes each, which the coordinator syncs as they
-/// arrive (its cap is per frame).
+/// A literal's frames: equal slices of at most about `FRAME` bytes, which the coordinator syncs
+/// as they arrive (its cap is per frame, 64 MiB).
 fn frames(rows: RecordBatch) -> Vec<RecordBatch> {
-    const FRAME: usize = 16 << 20;
-    let (n, bytes) = (rows.num_rows(), rows.get_array_memory_size());
-    let per = (n * FRAME / bytes.max(1)).clamp(1, n.max(1));
-    match bytes <= FRAME {
-        true => vec![rows],
-        false => (0..n).step_by(per).map(|i| rows.slice(i, per.min(n - i))).collect(),
+    const FRAME: usize = 32 << 20;
+    let (n, k) = (rows.num_rows(), rows.get_array_memory_size().div_ceil(FRAME));
+    if k <= 1 || n <= 1 {
+        return vec![rows];
     }
+    let per = n.div_ceil(k);
+    (0..n).step_by(per).map(|i| rows.slice(i, per.min(n - i))).collect()
 }

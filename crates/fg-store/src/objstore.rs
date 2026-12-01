@@ -110,7 +110,7 @@ pub struct Store {
     window: Arc<Semaphore>,
     cache: Option<DiskCache>,
     /// The node's disk over `router`: `keep_local` tables' uploads stay on it.
-    local: crate::local::Local,
+    pub(crate) local: crate::local::Local,
 }
 
 /// Lance's caches per store: no index cache (fieldgraph keeps no Lance index) and file metadata

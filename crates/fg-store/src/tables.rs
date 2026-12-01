@@ -225,11 +225,9 @@ pub async fn fragment_rows(
     (recipes, keeps): (Vec<Recipe>, &std::collections::BTreeMap<Key, Vec<Key>>),
     columns: Option<&[String]>,
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
-    let columns = columns.map_or(Columns::All, Columns::Named);
-    OverlayTable::new(store, t, Some(lance), files, recipes, (keeps, PLAIN.1))
-        .await?
-        .read(fragment, columns, None)
-        .await
+    crate::local::read_small(store, fragment, &files);
+    let table = OverlayTable::new(store, t, Some(lance), files, recipes, (keeps, PLAIN.1)).await?;
+    table.read(fragment, columns.map_or(Columns::All, Columns::Named), None).await
 }
 
 /// The children of a 1→N cache hit `loc` in fragment `f` (`keymap::cache_runs`): every column.
