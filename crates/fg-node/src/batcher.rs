@@ -296,6 +296,10 @@ impl Limit {
     }
 }
 
+/// Calls open per slot and unit of `concurrency`: one runs, one waits at the worker, so it starts
+/// the moment the other ends (K2 allows 4); the worker runs at most `concurrency` at once.
+pub(crate) const QUEUED: usize = 2;
+
 /// A call this quick grows the rows per call; one 8 times as slow shrinks them.
 pub(crate) const QUICK: Duration = Duration::from_millis(25);
 const MAX_ROWS: usize = 65536;
