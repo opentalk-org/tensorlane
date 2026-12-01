@@ -180,6 +180,7 @@ async fn serve_query(s: &Arc<Shared>, stream: &Stream, query: Result<crate::cont
 
 /// A node's `node` stream: `Hello` → `Welcome`, then beats.
 async fn hello(s: &Arc<Shared>, node: u64, stream: Stream) {
+    let stream = Arc::new(stream);
     while let Ok(Some(msg)) = stream.recv().await {
         match msg {
             Msg::Hello(h) => {
@@ -188,7 +189,7 @@ async fn hello(s: &Arc<Shared>, node: u64, stream: Stream) {
                     return stream.fail(&format!("recording node {name}: {e}")).await;
                 }
                 if let Some(n) = s.fleet.lock().unwrap().nodes.get_mut(&node) {
-                    (n.hello, n.listed) = (Some(h), true);
+                    (n.hello, n.listed, n.control) = (Some(h), true, Some(stream.clone()));
                 }
                 s.hellos.notify_waiters();
                 let ms = |d: std::time::Duration| d.as_millis() as u64;
@@ -347,7 +348,11 @@ impl Shared {
                 }
             }
             record.inputs = serde_json::Value::Array(inputs).to_string();
-            let _ = self.catalog.put_job(&record).await;
+            let _ = crate::blocks::defer(
+                self,
+                vec![(fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Job(record.clone()))],
+            )
+            .await;
         }
     }
 

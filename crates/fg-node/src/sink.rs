@@ -147,11 +147,20 @@ impl Sink {
     /// Call records (`records::calls`) for the lease's `fg.calls` publisher. `publish` writes them:
     /// their fragment PUT is spawned beside the cell runs' still in flight, and joins the part.
     pub(crate) fn call(&mut self, batch: RecordBatch) {
-        let calls = |p: &Publisher| p.errors_to.is_some_and(|e| e.0 == fg_store::system::CALLS);
-        match calls(&self.publisher) {
+        self.record(fg_store::system::CALLS, batch)
+    }
+
+    /// Log records (`records::Logs`) for the lease's `fg.logs` publisher, as `call` does.
+    pub(crate) fn log(&mut self, batch: RecordBatch) {
+        self.record(fg_store::system::LOGS, batch)
+    }
+
+    fn record(&mut self, dataset: &str, batch: RecordBatch) {
+        let ours = |p: &Publisher| p.errors_to.is_some_and(|e| e.0 == dataset);
+        match ours(&self.publisher) {
             true => self.publisher.fail(batch),
             false => {
-                self.publisher.siblings.iter_mut().filter(|p| calls(p)).for_each(|p| p.fail(batch.clone()))
+                self.publisher.siblings.iter_mut().filter(|p| ours(p)).for_each(|p| p.fail(batch.clone()))
             }
         }
     }
@@ -272,4 +281,15 @@ pub(crate) fn sorted((mut run, mut refs): crate::publish::Flushed) -> Result<cra
     refs.iter_mut().for_each(|r| r.0 = at[r.0]);
     refs.sort_by_key(|r| r.0);
     Ok((run, refs))
+}
+
+/// `rows` written as fragment `file`, with each row's `_rowaddr` first: what a reader of the rows
+/// downstream (a column stage) addresses its cells by.
+pub(crate) fn addressed(file: FileId, rows: &RecordBatch) -> Result<RecordBatch> {
+    let n = rows.num_rows() as u32;
+    let addr = UInt64Array::from_iter_values((0..n).map(|o| u64::from(fg_model::ids::RowAddr::new(file, o))));
+    let names = rows.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
+    let columns = names.into_iter().zip(rows.columns().to_vec()).filter(|c| c.0 != crate::cell::ADDR);
+    let addr = (crate::cell::ADDR.to_owned(), Arc::new(addr) as ArrayRef);
+    Ok(RecordBatch::try_from_iter(std::iter::once(addr).chain(columns))?)
 }

@@ -175,6 +175,23 @@ async fn a_lease_the_coordinator_never_acks_fails_at_its_deadline() {
 }
 
 #[tokio::test]
+async fn followers_of_each_written_table_go_to_that_tables_push() {
+    let (control, rx) = mpsc::channel(4);
+    let ((a, mut to_a), (b, mut to_b)) = (mpsc::channel(4), mpsc::channel(4));
+    let pushes = BTreeMap::from([(TableId(1), a), (TableId(2), b)]);
+    let queue = crate::feed::Fragments::new(vec![], false);
+    tokio::spawn(answer(rx, GenId(1), queue, None, (pushes, mpsc::channel(1).0)));
+    let f = |g| fg_model::wire::Follower { generation: GenId(g), node: "n".into(), addr: "a".into() };
+    let to = |t, g| Msg::Followers(fg_model::wire::Followers { table: TableId(t), followers: vec![f(g)] });
+    control.send(to(2, 7)).await.unwrap();
+    control.send(to(1, 8)).await.unwrap();
+    let got = tokio::time::timeout(DEADLINE * 10, async { (to_b.recv().await, to_a.recv().await) }).await;
+    let (Some(b), Some(a)) = got.expect("each push hears of its followers") else { panic!() };
+    assert_eq!((b[0].generation, a[0].generation), (GenId(7), GenId(8)));
+    assert!(to_b.try_recv().is_err(), "table 1's followers stay off table 2's push");
+}
+
+#[tokio::test]
 async fn a_steal_gives_up_the_fragments_not_started() {
     let queue = crate::feed::Fragments::new(vec![FileId(4), FileId(5), FileId(6), FileId(7)], true);
     assert_eq!(queue.next().await, Some(FileId(4)));

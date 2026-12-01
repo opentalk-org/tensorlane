@@ -153,12 +153,6 @@ async fn compaction_swaps_files_and_remaps_entries_in_one_txn() {
     let old = retired.iter().filter(|f| f.id == f.fragment).count();
     assert!(!new.is_empty() && new.len() < old, "fewer, larger fragments written at {v}: {all:?}");
     let live = |id| written.iter().any(|f| f.id == id);
-    for f in &all {
-        eprintln!(
-            "PROBE f{} frag={} col={:?} v={} retired={:?}",
-            f.id.0, f.fragment.0, f.column_name, f.version, f.retired
-        );
-    }
     assert!(written.iter().all(|f| live(f.fragment)), "no live cell run names a retired fragment");
     let after = texts(&e.p, "SELECT concat(_id, ':', CAST(y AS VARCHAR)) FROM t ORDER BY _pos").await;
     assert_eq!(after, before, "order and values survive");
@@ -198,17 +192,6 @@ async fn compaction_never_touches_a_fragment_under_an_open_lease() {
     // A void of a row in a fragment compaction skipped still lands.
     e.p.rpc(Rpc::Delete { table: "t".into(), ids: vec!["r1".into()] }, vec![]).await.unwrap();
     assert_eq!(count(&e.p, "t WHERE _id = 'r1'").await, 0);
-    if count(&e.p, "t WHERE y IS NOT NULL").await != 7 {
-        for v in e.cat.versions(t).await.unwrap() {
-            eprintln!("PROBE5 v{} kind={:?} job={:?} rows={}", v.version, v.kind, v.job, v.rows);
-        }
-        for f in files(&e, t).await {
-            eprintln!(
-                "PROBE5 f{} frag={} col={:?} v={} retired={:?}",
-                f.id.0, f.fragment.0, f.column_name, f.version, f.retired
-            );
-        }
-    }
     assert_eq!(count(&e.p, "t WHERE y IS NOT NULL").await, 7, "the lease's cells on fragments 1 and 2");
 }
 
@@ -225,23 +208,7 @@ async fn system_ops_do_not_delay_user_leases() {
     let append = e.p.rpc(Rpc::Append { table: "t".into() }, vec![rows(4 * AT, 4)]);
     tokio::time::timeout(DEADLINE, append).await.expect("an append never waits on a system op").unwrap();
     e.s.faults.inject(Op::Put, &data, Action::Block);
-    let deadline = tokio::time::Instant::now() + DEADLINE;
-    while e.s.faults.blocked() == 0 && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    if e.s.faults.blocked() == 0 {
-        let jobs = e.p.sql("SELECT id, name, status FROM fg.jobs").await.unwrap();
-        for b in &jobs {
-            eprintln!("PROBE jobs {:?}", b.columns());
-        }
-        for f in files(&e, t).await {
-            eprintln!(
-                "PROBE3 f{} frag={} col={:?} v={} retired={:?}",
-                f.id.0, f.fragment.0, f.column_name, f.version, f.retired
-            );
-        }
-        panic!("no system op of t stalled");
-    }
+    eventually(DEADLINE, async || e.s.faults.blocked() > 0).await;
     // A user job on `u` runs to the end meanwhile: the system lease holds no user slot.
     let job = e.p.run(&double("u")).await.unwrap();
     let done = tokio::time::timeout(DEADLINE, e.p.wait(&job)).await;

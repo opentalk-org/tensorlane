@@ -15,18 +15,17 @@ import dataclasses
 import functools
 import importlib.metadata
 import importlib.util
-import inspect
-import operator
 import pathlib
 import re
 import sys
-import textwrap
 import tomllib
 import types
 import typing
 import warnings
 
 import blake3
+
+from fieldgraph.syntax import _assignments, _chains, _dotted, _imports, _resolve, _tree
 
 OP, CELL, VALUE = b"fg-op", b"fg-cell", b"fg-value"
 _DYNAMIC = {"eval", "exec", "__import__"}
@@ -82,17 +81,6 @@ def _kind(module: types.ModuleType) -> str:
         return "stdlib"
     parts = pathlib.Path(getattr(module, "__file__", None) or "").parts
     return "package" if top == "fieldgraph" or {"site-packages", "dist-packages"} & set(parts) else "project"
-
-
-def _imports(tree: ast.AST) -> set[str]:
-    """The top-level modules a body imports by absolute name."""
-    names = set()
-    for n in ast.walk(tree):
-        if isinstance(n, ast.Import):
-            names |= {a.name.partition(".")[0] for a in n.names}
-        elif isinstance(n, ast.ImportFrom) and not n.level and n.module:
-            names.add(n.module.partition(".")[0])
-    return names
 
 
 def _dist(module: types.ModuleType) -> str:
@@ -197,7 +185,7 @@ class _Walker:
                 self.value(arg)
         elif callable(v):  # a callable object: its class's code and its state
             self.value(type(v))
-            self.const(vars(v))
+            self.const(_state(v))
         else:
             self.const(v)
 
@@ -290,76 +278,14 @@ def _fg_op():
     return op
 
 
-def _resolve(scope: dict, node: ast.AST):
-    chain = _dotted(node) or ["<expr>"]
-    return functools.reduce(lambda v, part: getattr(v, part, None), chain[1:], scope.get(chain[0]))
-
-
-def _dotted(node: ast.AST) -> list[str] | None:
-    parts = []
-    while isinstance(node, ast.Attribute):
-        parts.append(node.attr)
-        node = node.value
-    return [node.id, *reversed(parts)] if isinstance(node, ast.Name) else None
-
-
-def _chains(tree: ast.AST) -> list[list[str]]:
-    """The longest dotted names the tree reads."""
-    out = []
-
-    class Visit(ast.NodeVisitor):
-        def visit_Attribute(self, node):
-            chain = _dotted(node)
-            if chain and isinstance(node.ctx, ast.Load):
-                out.append(chain)
-            else:
-                self.generic_visit(node)
-
-        def visit_Name(self, node):
-            if isinstance(node.ctx, ast.Load):
-                out.append([node.id])
-
-    Visit().visit(tree)
-    return out
-
-
-def _tree(obj) -> ast.AST:
-    """The normalized syntax of a function, lambda or class: no docstrings, locals numbered."""
-    tree = ast.parse(textwrap.dedent(inspect.getsource(obj)))
-    code = getattr(obj, "__code__", None)
-    node = tree.body[0]
-    if obj.__name__ == "<lambda>":
-        params = list(code.co_varnames[: code.co_argcount])
-        lambdas = (n for n in ast.walk(tree) if isinstance(n, ast.Lambda))
-        node = next(n for n in lambdas if list(map(operator.attrgetter("arg"), n.args.args)) == params)
-    for n in ast.walk(node):
-        body = getattr(n, "body", None)
-        first = body[0] if isinstance(body, list) and body else None
-        if (
-            isinstance(first, ast.Expr)
-            and isinstance(first.value, ast.Constant)
-            and isinstance(first.value.value, str)
-        ):
-            n.body = body[1:] or [ast.Pass()]
-    if code is not None:
-        n_params = (
-            code.co_argcount + code.co_kwonlyargcount + bool(code.co_flags & 4) + bool(code.co_flags & 8)
-        )
-        local = (set(code.co_varnames[n_params:]) | set(code.co_cellvars)) - set(code.co_varnames[:n_params])
-        numbered: dict[str, str] = {}
-        for n in ast.walk(node):
-            if isinstance(n, ast.Name) and n.id in local:
-                n.id = numbered.setdefault(n.id, f"_{len(numbered)}")
-    return node
-
-
-@functools.lru_cache(maxsize=256)
-def _assignments(module: types.ModuleType) -> dict[str, str]:
-    """The normalized source of each top-level assignment of a project module."""
-    out = {}
-    for node in ast.parse(inspect.getsource(module)).body:
-        targets = node.targets if isinstance(node, ast.Assign) else [getattr(node, "target", None)]
-        for t in targets:
-            if isinstance(t, ast.Name) and getattr(node, "value", None) is not None:
-                out[t.id] = ast.dump(node.value)
-    return out
+def _state(v) -> object:
+    """A callable object's state: its `__dict__`, its slots, or (a C object such as
+    `operator.itemgetter(0)`) its repr when that names no address."""
+    if hasattr(v, "__dict__"):
+        return vars(v)
+    slots = [s for c in type(v).__mro__ for s in getattr(c, "__slots__", ())]
+    if slots:
+        return {s: getattr(v, s, None) for s in slots}
+    if " at 0x" in repr(v):
+        raise TypeError(f"a {type(v).__qualname__} callable has no state to hash by value")
+    return repr(v)

@@ -75,6 +75,11 @@ pub(crate) trait Driver: Send {
     fn writes(&self) -> Option<TableId> {
         None
     }
+    /// Whether it has no work in flight: the engine finishes it only then (a 1→N op's last
+    /// parents run on after its input ended).
+    fn idle(&self) -> bool {
+        true
+    }
     /// Takes the lease's wake, notified when it has work outside events (a worker reply);
     /// returns whether it does, so the engine calls `round` on a wake.
     fn wake_on(&mut self, _: Arc<tokio::sync::Notify>) -> bool {
@@ -184,9 +189,19 @@ impl Node {
         p.index = lease.options.index.clone();
         p.errors_to = records_to(&lease, fg_store::system::ERRORS);
         let ms = |a: &AtomicU64| Duration::from_millis(a.load(Relaxed));
+        let mut calls = vec![]; // call and log records are these siblings' rows (K9)
+        for to in [fg_store::system::CALLS, fg_store::system::LOGS]
+            .into_iter()
+            .filter_map(|n| records_to(&lease, n))
+        {
+            let mut o = Publisher::new(lease.generation, to.2, publish(to.2).await?, outbox.sibling());
+            o.errors_to = Some(to);
+            calls.push(o);
+        }
         if let Some((mut actor, asks)) = crate::calls::actor(self, &lease, &ir, &p.packed).await? {
             let mut sink = Sink::new(self.store.clone(), p, out, ms(&self.interval));
             sink.puts = self.puts.clone();
+            sink.tables(calls.into_iter().map(|c| (c, mpsc::channel(1).0)).collect(), BTreeSet::new());
             actor.serve(asks, &mut sink).await?;
             sink.publish(Round::Now).await?;
             sink.publisher.settled().await?;
@@ -219,11 +234,7 @@ impl Node {
             o.probed(lease.heads.iter().find(|h| h.1 == t).and_then(|h| h.2).unwrap_or(0));
             others.push(o);
         }
-        if let Some(to) = records_to(&lease, fg_store::system::CALLS) {
-            let mut o = Publisher::new(lease.generation, to.2, publish(to.2).await?, outbox.sibling());
-            o.errors_to = Some(to); // call records are this sibling's rows (K9)
-            others.push(o);
-        }
+        others.extend(calls);
         let outs: Vec<TableId> = drivers.iter().map(|d| d.writes().unwrap_or(lease.table)).collect();
         let reads = drivers.iter().enumerate().flat_map(|(i, d)| d.inputs().into_iter().map(move |r| (i, r)));
         let by_other = |(i, t): &(usize, TableId)| outs.iter().enumerate().any(|(j, o)| j != *i && o == t);
@@ -310,7 +321,8 @@ async fn stages(
             }
         }
         for i in 0..drivers.len() {
-            if !finished[i] && (drivers[i].done() || !open && !waits(i, &finished, &reads)) {
+            let ended = !open && drivers[i].idle() && !waits(i, &finished, &reads);
+            if !finished[i] && (drivers[i].done() || ended) {
                 sink.target(drivers[i].writes());
                 drivers[i].finish(sink).await?;
                 // A finished driver takes no more events: a loop member's late rows are moot.

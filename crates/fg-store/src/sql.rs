@@ -59,11 +59,7 @@ impl Tables {
 
     async fn version(&self, t: TableId, v: &str) -> Result<u64> {
         let versions = self.catalog.versions(t).await?;
-        let found = match (v.parse::<u64>(), v.parse::<JobId>()) {
-            (Ok(n), _) => versions.iter().find(|r| r.version == n),
-            (_, Ok(job)) => versions.iter().rfind(|r| r.job == Some(job)),
-            _ => None,
-        };
+        let found = named(&versions, v);
         // Versions number up from 1: a missing one up to the latest was collected; so was a
         // missing job's, once the job itself is gone (dropped).
         let latest = versions.last().map_or(0, |r| r.version);
@@ -77,6 +73,39 @@ impl Tables {
             false => Error::NotFound(format!("version {v}")),
         })
     }
+}
+
+/// The version `v` (a number, or a job's last) names among `versions`.
+fn named<'a>(versions: &'a [fg_model::record::Version], v: &str) -> Option<&'a fg_model::record::Version> {
+    match (v.parse::<u64>(), v.parse::<JobId>()) {
+        (Ok(n), _) => versions.iter().find(|r| r.version == n),
+        (_, Ok(job)) => versions.iter().rfind(|r| r.job == Some(job)),
+        _ => None,
+    }
+}
+
+/// The versions stored views read with `FOR VERSION AS OF`, which GC keeps. A view's SQL comes
+/// from the graph of the job that wrote its latest version.
+pub async fn view_pins(catalog: &Catalog) -> Result<Vec<(TableId, u64)>> {
+    use fg_logic::ir::{GraphSpec, Name, Node};
+    let mut pins = vec![];
+    for view in catalog.tables().await?.into_iter().filter(|t| t.kind == TableKind::View) {
+        let Some(job) = catalog.versions(view.id).await?.into_iter().rev().find_map(|v| v.job) else {
+            continue;
+        };
+        let Some(ir) = catalog.job(job).await?.and_then(|j| j.ir) else { continue };
+        for (name, node) in GraphSpec::decode(ir.as_bytes())?.nodes {
+            let (Name::View(v), Node::View { sql, params }) = (name, node) else { continue };
+            for (table, version) in
+                crate::sqltext::pinned(&sql, &crate::sqltext::Params::from_json(&params)?)?
+            {
+                let Some(t) = catalog.table_id(&table).await?.filter(|_| v == view.name) else { continue };
+                let versions = catalog.versions(t).await?;
+                pins.extend(named(&versions, &version).map(|r| (t, r.version)));
+            }
+        }
+    }
+    Ok(pins)
 }
 
 #[async_trait]

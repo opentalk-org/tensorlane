@@ -64,7 +64,10 @@ pub fn fits(offer: &Offer, workers: &[WorkerDef], version: &str) -> bool {
     let gpu: f64 = workers.iter().map(|w| w.gpu).sum();
     let memory: Option<u64> = workers.iter().map(|w| bytes(&w.memory)).sum();
     let fit = cpu <= offer.cpu + 1e-9 && gpu <= offer.gpu + 1e-9 && memory.is_some_and(|m| m <= offer.memory);
-    offer.version == version && workers.iter().all(hosts) && fit
+    // A hand-started worker's node (`fg worker start NAME`: label `worker:NAME`) runs NAME's leases only.
+    let mut hand = offer.labels.iter().filter_map(|l| l.strip_prefix("worker:"));
+    let hand = hand.all(|name| workers.iter().any(|w| w.name == name));
+    offer.version == version && workers.iter().all(hosts) && fit && hand
 }
 
 /// The index of the fitting offer with the fewest leases.

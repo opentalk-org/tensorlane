@@ -157,7 +157,7 @@ pub struct Recipe {
 }
 
 /// A job; `ir` is the blob hash of its `Submit`, `targets`, `inputs`, `options` and `workers` JSON.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, sqlx::FromRow)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Job {
     pub id: JobId,
     pub name: Option<String>,

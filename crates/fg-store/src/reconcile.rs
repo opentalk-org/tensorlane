@@ -16,7 +16,7 @@
 //! key-map tail until compaction.
 
 use crate::Ctx;
-use crate::catalog::{Advance, Catalog, RoundRecord, on};
+use crate::catalog::{Advance, Catalog, RoundRecord};
 use crate::objstore::Store;
 use crate::tables::{self, file_path, open, read_columns};
 use arrow_array::cast::AsArray;
@@ -30,8 +30,10 @@ use lance_table::io::commit::{ManifestNamingScheme, write_manifest_file_to_path}
 use lance_table::io::manifest::read_manifest;
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
-use sqlx::query;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// The table of edits to rows of no table (tokens, secrets, stores, jobs, client packs).
+pub const PROJECT: TableId = TableId(0);
 
 /// A catalog change a commit records in the manifest of the table it changes (`fg.catalog`,
 /// contracts §8 decision 16), applied in the commit's catalog transaction and replayed here.
@@ -47,6 +49,14 @@ pub enum CatalogEdit {
         column: String,
         at: fg_model::record::Time,
     },
+    Job(fg_model::record::Job),
+    Token(fg_model::fleet::Token),
+    Secret(fg_model::fleet::Secret),
+    Store(fg_model::fleet::StoreRow),
+    /// A client pack (blobs) or a pack of a table.
+    Pack(fg_model::fleet::Pack),
+    Keep(fg_model::fleet::Keep),
+    Writer(fg_model::fleet::Writer),
     /// Column `old` renamed in recipes, coverage and cell runs.
     RenameColumn {
         old: String,
@@ -64,6 +74,13 @@ macro_rules! apply_edits {
                 E::Table(r) => Some(bind_values!(upsert::<fg_model::record::Table, _>(), r.values())),
                 E::Recipe(r) => Some(bind_values!(upsert::<fg_model::record::Recipe, _>(), r.values())),
                 E::Op(r) => Some(bind_values!(upsert::<fg_model::fleet::Op, _>(), r.values())),
+                E::Job(r) => Some(bind_values!(upsert::<fg_model::record::Job, _>(), r.values())),
+                E::Token(r) => Some(bind_values!(upsert::<fg_model::fleet::Token, _>(), r.values())),
+                E::Secret(r) => Some(bind_values!(upsert::<fg_model::fleet::Secret, _>(), r.values())),
+                E::Store(r) => Some(bind_values!(upsert::<fg_model::fleet::StoreRow, _>(), r.values())),
+                E::Pack(r) => Some(bind_values!(upsert::<fg_model::fleet::Pack, _>(), r.values())),
+                E::Keep(r) => Some(bind_values!(upsert::<fg_model::fleet::Keep, _>(), r.values())),
+                E::Writer(r) => Some(bind_values!(upsert::<fg_model::fleet::Writer, _>(), r.values())),
                 _ => None,
             };
             if let Some(q) = row {
@@ -204,10 +221,17 @@ fn raise(seen: &mut BTreeMap<String, u64>, name: &str, id: Option<u64>) {
 
 /// Re-adopts the rounds the catalog `cat` (just restored) misses; returns how many.
 pub async fn reconcile(store: &Store, cat: &Catalog) -> Result<u64> {
-    let (mut heads, mut prev, mut rounds) =
-        (BTreeMap::new(), BTreeMap::new(), BTreeMap::<u64, Vec<Past>>::new());
+    let (mut heads, mut prev, mut rounds) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::<u64, Round>::new());
     let (mut stale, mut seen) = (vec![], BTreeMap::new());
     let known: BTreeSet<u64> = cat.tables().await?.iter().map(|t| t.id.0).collect();
+    let mut logged = BTreeSet::new(); // tables the edit log creates
+    for (round, edits) in
+        crate::snapshot::logged(store, crate::snapshot::counter(cat, "edits").await?).await?
+    {
+        logged.extend(edits.iter().filter(|e| matches!(e.1, CatalogEdit::Table(_))).map(|e| e.0.0));
+        (raise(&mut seen, "rounds", Some(round)), raise(&mut seen, "edits", Some(round)));
+        rounds.entry(round).or_default().logged = edits;
+    }
     let listed = store.lance().inner.list_with_delimiter(Some(&Path::from("tables"))).await.ctx("tables")?;
     let dirs = listed.common_prefixes.iter().filter_map(|p| p.filename()?.parse::<u64>().ok());
     for id in dirs.collect::<BTreeSet<_>>().union(&known) {
@@ -226,7 +250,7 @@ pub async fn reconcile(store: &Store, cat: &Catalog) -> Result<u64> {
         // A table made after the snapshot is created again by its first manifest's edits;
         // without them it is an orphan: its ids are reserved, its data not adopted.
         let created = all.first().is_some_and(|p| p.edits.iter().any(|e| matches!(e, CatalogEdit::Table(_))));
-        if !known.contains(id) && !created {
+        if !known.contains(id) && !created && !logged.contains(id) {
             continue;
         }
         let fragments = match lance {
@@ -236,7 +260,7 @@ pub async fn reconcile(store: &Store, cat: &Catalog) -> Result<u64> {
         let cut = all.iter().position(|p| p.round.is_none()).unwrap_or(all.len());
         stale.extend(all.iter().skip(cut).map(|p| (t, p.version)));
         for p in all.drain(..cut) {
-            rounds.entry(p.round.expect("before the cut")).or_default().push(p);
+            rounds.entry(p.round.expect("before the cut")).or_default().written.push(p);
         }
         heads.insert(t, head);
         prev.insert(t, fragments);
@@ -247,7 +271,7 @@ pub async fn reconcile(store: &Store, cat: &Catalog) -> Result<u64> {
             stopped = Some(round);
         }
         if stopped.is_some() {
-            stale.extend(r.iter().map(|p| (p.table, p.version)));
+            stale.extend(r.written.iter().map(|p| (p.table, p.version)));
         } else {
             adopted += 1;
         }
@@ -267,13 +291,17 @@ pub async fn reconcile(store: &Store, cat: &Catalog) -> Result<u64> {
             }
         }
     }
-    let sql = "INSERT INTO counters (name, next) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE
-        SET next = CASE WHEN counters.next < excluded.next THEN excluded.next ELSE counters.next END";
     for (name, max) in seen {
-        let next = i64::try_from(max + 1).expect("ids fit i64");
-        on!(cat, p => query(sql).bind(name).bind(next).execute(p).await.map(drop)).ctx("reconcile")?;
+        crate::snapshot::raise(cat, &name, max + 1).await?;
     }
     Ok(adopted)
+}
+
+/// A round's trace: the manifests it wrote and its object in the edit log.
+#[derive(Default)]
+struct Round {
+    written: Vec<Past>,
+    logged: Vec<(TableId, CatalogEdit)>,
 }
 
 /// Commits round `r` if the store holds all of it; `true` when it stops adoption instead.
@@ -281,7 +309,7 @@ async fn adopt_round(
     store: &Store,
     cat: &Catalog,
     round: u64,
-    r: &[Past],
+    Round { written: r, logged }: &Round,
     heads: &mut BTreeMap<TableId, Option<(u64, u64)>>,
     prev: &mut BTreeMap<TableId, Vec<Fragment>>,
     seen: &mut BTreeMap<String, u64>,
@@ -290,7 +318,8 @@ async fn adopt_round(
         return Ok(true);
     }
     let mut record = RoundRecord { round, ..Default::default() };
-    record.edits = r.iter().flat_map(|p| p.edits.iter().map(|e| (p.table, e.clone()))).collect();
+    record.edits = logged.clone();
+    record.edits.extend(r.iter().flat_map(|p| p.edits.iter().map(|e| (p.table, e.clone()))));
     let mut moved = BTreeMap::new();
     for p in r {
         let from = heads[&p.table].map(|h| h.0);

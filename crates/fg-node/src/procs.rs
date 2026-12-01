@@ -149,6 +149,8 @@ pub struct Procs {
     dir: tempfile::TempDir,
     spawned: AtomicU64,
     pool: Mutex<Vec<(Instant, Worker)>>,
+    /// The worker name whose idle processes the reaper spares (`Node::keep_worker`).
+    kept: std::sync::OnceLock<String>,
     pub(crate) shared: Arc<Shared>,
 }
 
@@ -159,37 +161,25 @@ pub(crate) struct Shared {
     /// The sessions of spawned workers (each worker leads its own) that may still hold a process.
     pub(crate) sessions: Mutex<BTreeSet<u32>>,
     pub(crate) watched: Mutex<Watched>,
-    /// Captured output lines not yet taken, and how many were dropped since the last take.
-    logs: Mutex<(VecDeque<LogLine>, u64)>,
+    /// Captured output lines and `end` marks the drivers of their calls have not taken
+    /// (`records::Logs`); when full, the oldest go, such as lines no driver takes.
+    pub(crate) logs: Mutex<VecDeque<LogLine>>,
+    /// Woken by each `end` mark.
+    pub(crate) ended: tokio::sync::Notify,
 }
 
 impl Shared {
     pub(crate) fn log(&self, line: LogLine) {
+        let end = line.stream == "end";
         let mut logs = self.logs.lock().unwrap();
-        match logs.0.len() < LOG_QUEUE {
-            true => logs.0.push_back(line),
-            false => logs.1 += 1,
-        }
+        (logs.len() == LOG_QUEUE).then(|| logs.pop_front());
+        logs.push_back(line);
+        drop(logs);
+        end.then(|| self.ended.notify_waiters());
     }
 }
 
 impl Procs {
-    /// The captured worker output lines since the last call, oldest first; a gap of dropped lines
-    /// is one line saying how many.
-    #[cfg_attr(not(test), expect(dead_code, reason = "N-cell: the Sink publishes them to fg.logs"))]
-    pub(crate) fn logs(&self) -> Vec<LogLine> {
-        let (lines, dropped) = std::mem::take(&mut *self.shared.logs.lock().unwrap());
-        let gap = (dropped > 0).then(|| LogLine {
-            call: None,
-            worker: String::new(),
-            process: 0,
-            time: 0,
-            stream: "stderr",
-            line: format!("fieldgraph: {dropped} worker log lines dropped (the log queue was full)"),
-        });
-        gap.into_iter().chain(lines).collect()
-    }
-
     /// Makes this process the subreaper of the workers it spawns, and reaps their orphans every
     /// `REAP`; it needs a tokio runtime.
     pub fn new(launchers: Vec<Launcher>, idle: Duration) -> Result<Procs> {
@@ -199,7 +189,7 @@ impl Procs {
         let dir = tempfile::tempdir().map_err(|e| Error::Failed(format!("worker sockets: {e}")))?;
         let (spawned, pool, shared) = <(AtomicU64, _, Arc<Shared>)>::default();
         tokio::spawn(crate::budget::watch(Arc::downgrade(&shared)));
-        Ok(Procs { launchers, idle, dir, spawned, pool, shared })
+        Ok(Procs { launchers, idle, dir, spawned, pool, kept: Default::default(), shared })
     }
 
     /// The live workers, newest last.
@@ -235,6 +225,11 @@ impl Procs {
         let excess: BTreeSet<u32> = tags.iter().skip(count).map(|t| t.pid).collect();
         tags.iter().filter(|t| excess.contains(&t.pid)).for_each(|t| t.draining.store(true, Relaxed));
         self.stop(|_, w| excess.contains(&w.pid())).await;
+    }
+
+    /// Spares idle workers named `name` from the reaper.
+    pub(crate) fn keep(&self, name: &str) {
+        drop(self.kept.set(name.into()));
     }
 
     /// Stops the pooled workers `which` picks.
@@ -282,7 +277,7 @@ impl Procs {
 
     /// Stops the workers idle for `idle` or longer.
     pub async fn reap(&self) {
-        self.stop(|at, _| at.elapsed() >= self.idle).await;
+        self.stop(|at, w| at.elapsed() >= self.idle && self.kept.get() != Some(&w.tag.name)).await;
     }
 
     async fn spawn(&self, lang: &str, launch: &Launch) -> Result<Worker> {

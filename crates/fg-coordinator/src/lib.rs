@@ -100,8 +100,8 @@ pub(crate) struct Shared {
     /// Client writer gens and their tags, while their publish streams are open.
     writers: Mutex<HashMap<GenId, JobId>>,
     locks: Locks,
-    /// Catalog edits applied but in no manifest yet: their table's next commit records them.
-    unrecorded: Mutex<Vec<(TableId, fg_store::reconcile::CatalogEdit)>>,
+    /// Catalog edits applied but in no manifest yet: the next round or the edit log records them.
+    unrecorded: tokio::sync::Mutex<blocks::Unrecorded>,
     fleet: Mutex<leases::Fleet>,
     notices: broadcast::Sender<Notice>,
     facts: facts::HeadCache,
@@ -151,7 +151,7 @@ impl Coordinator {
             claims: Mutex::default(),
             writers: Mutex::default(),
             locks: Locks::default(),
-            unrecorded: Mutex::default(),
+            unrecorded: tokio::sync::Mutex::default(),
             fleet: Mutex::default(),
             notices: broadcast::channel(NOTICES).0,
             facts: facts::HeadCache::default(),
@@ -234,6 +234,7 @@ impl Coordinator {
         let s = self.0;
         s.closed.store(true, Relaxed);
         s.wake.notify_one();
+        blocks::flush(&s).await?;
         let gens = s.fleet.lock().unwrap().gens();
         for g in gens {
             s.fence(g, fence::Why::Cancel).await;
@@ -284,6 +285,7 @@ async fn watch(s: Weak<Shared>) {
         let lost = s.fleet.lock().unwrap().silence(Instant::now(), s.config.lease_ttl);
         // Fails only with the catalog; the next beat writes the stale rows again.
         let _ = metrics::list_nodes(&s).await;
+        let _ = blocks::flush_old(&s).await; // retried on the next beat
         for g in &lost {
             s.fence(*g, fence::Why::Lost).await;
         }

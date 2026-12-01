@@ -176,6 +176,12 @@ impl OverlayTable {
         columns: Columns<'_>,
         rows: Option<Vec<u32>>,
     ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+        let part = self.fragment(id, columns, rows)?;
+        Ok(part.stream().await?.map_err(df_error).boxed())
+    }
+
+    /// The partition `read` streams.
+    fn fragment(&self, id: FileId, columns: Columns<'_>, rows: Option<Vec<u32>>) -> Result<Part> {
         let ds = self.ds.as_ref().ok_or_else(|| Error::NotFound(format!("table {}", self.t.0)))?;
         let f = ds.fragments().iter().find(|f| f.id == id.0);
         let f = f.ok_or_else(|| Error::NotFound(format!("fragment {} of table {}", id.0, self.t.0)))?;
@@ -188,8 +194,7 @@ impl OverlayTable {
                 .map(|n| self.schema.index_of(n).map_err(|_| Error::NotFound(format!("column {n}"))))
                 .collect::<Result<_>>()?,
         };
-        let part = self.part(f.clone(), projection, true, rows).map_err(df_error)?;
-        Ok(part.stream().await?.map_err(df_error).boxed())
+        self.part(f.clone(), projection, true, rows).map_err(df_error)
     }
 
     /// The live rows whose `column` matches `lookup` (see `index::hits`).
@@ -198,6 +203,19 @@ impl OverlayTable {
         let ty = self.schema.field_with_name(column)?.data_type();
         index::typed_hits(&self.store, self.t, ds, &self.files, column, ty, lookup).await
     }
+}
+
+/// The schema of `tables::fragment_rows`' batches of every column, from the manifest: no row is read.
+pub async fn fragment_schema(
+    store: &Store,
+    t: TableId,
+    lance: u64,
+    fragment: FileId,
+    files: Vec<File>,
+    recipes: Vec<record::Recipe>,
+) -> Result<SchemaRef> {
+    let table = OverlayTable::new(store, t, Some(lance), files, recipes, PLAIN).await?;
+    Ok(table.fragment(fragment, Columns::All, None)?.schema)
 }
 
 pub(crate) fn df_error(e: DataFusionError) -> Error {

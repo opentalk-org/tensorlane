@@ -59,3 +59,21 @@ async fn each_writer_keeps_its_own_rank_and_leases_get_fresh_blocks() {
     let fresh = [b.block(t).await.unwrap(), b.block(t).await.unwrap()];
     assert!(fresh[1] > fresh[0], "leases get fresh blocks: {fresh:?}");
 }
+
+#[tokio::test]
+async fn unrecorded_edits_reach_the_edit_log_within_their_bound_and_an_ack_waits_for_it() {
+    use fg_store::reconcile::{CatalogEdit as E, PROJECT};
+    let (c, store) = crate::leases::tests::coordinator().await;
+    let log = store.dir.path().join("_catalog/edits");
+    let objects = || std::fs::read_dir(&log).map_or(0, |d| d.count());
+    let (token, _) = fg_store::auth::mint(fg_model::rpc::TokenKind::Client, None, &[], None);
+    store.faults.take_requests();
+    let since = std::time::Instant::now();
+    defer(&c.0, vec![(PROJECT, E::Token(token.clone()))]).await.unwrap();
+    assert_eq!((store.faults.take_requests(), objects()), (vec![], 0), "a deferred edit waits");
+    fg_testkit::eventually(UNRECORDED_FOR * 5, async || objects() == 1).await;
+    assert!(since.elapsed() >= UNRECORDED_FOR, "recorded once the bound passed, not before");
+    let revoked = fg_model::fleet::Token { revoked: Some(crate::jobs::now()), ..token };
+    edit(&c.0, vec![(PROJECT, E::Token(revoked))]).await.unwrap();
+    assert_eq!(objects(), 2, "an admin edit is in the store when its call returns");
+}

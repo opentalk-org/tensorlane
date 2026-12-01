@@ -158,3 +158,47 @@ def test_reaches_lists_each_followed_name(module):
     assert set(reaches) == {f"{m.__name__}.f", f"{m.__name__}.h", "math.floor"}
     assert all(len(h) == 16 and int(h, 16) >= 0 for h in reaches.values())
     assert reaches[f"{m.__name__}.h"] != reaches[f"{m.__name__}.f"]
+
+
+def test_op_keys_see_late_names_augmented_constants_lambdas_reloads_and_package_callables(module, tmp_path):
+    def key(fn):
+        return fn.key(None)
+
+    # A helper or constant defined below the op enters its key: names resolve at first use.
+    below = "import fieldgraph as fg\n@fg.op\ndef f(x):\n    return helper(x) * K\n"
+    late = [
+        module(below + f"def helper(x):\n    return x + {a}\nK = {k}\n") for a, k in ((1, 2), (2, 2), (1, 3))
+    ]
+    assert len({key(m.f) for m in late}) == 3
+    # `X += 1` adds to X's source; it does not replace `X = 10`.
+    aug = [
+        module(f"X = {x}\n{more}def f(y):\n    return y + X\n")
+        for x, more in ((10, "X += 1\n"), (11, "X += 1\n"))
+    ]
+    assert code(aug[0].f) != code(aug[1].f)
+    # Two lambdas on one line keep their own code.
+    two = module("f, g = lambda x: x + 1, lambda x: x + 2\n")
+    assert code(two.f) != code(two.g)
+    # A reloaded module's new source enters the key.
+    path = tmp_path / "fg_unit_reload.py"
+    path.write_text("K = 1\ndef f(x):\n    return x + K\n")
+    sys.path.insert(0, str(tmp_path))
+    try:
+        import importlib
+
+        mod = importlib.import_module("fg_unit_reload")
+        before = code(mod.f)
+        path.write_text("K = 2\ndef f(x):\n    return x + K\n")
+        os.utime(path, ns=(1, 1))
+        assert code(importlib.reload(mod).f) != before
+    finally:
+        sys.path.remove(str(tmp_path))
+    # A package callable without `__dict__` (a numpy ufunc) is named, not hashed by state.
+    np_ops = [module(f"from numpy import {fn}\ndef f(x):\n    return {fn}(x)\n") for fn in ("sqrt", "exp")]
+    assert code(np_ops[0].f) != code(np_ops[1].f)
+    getters = [
+        module(f"from operator import itemgetter\nG = itemgetter({i})\ndef f(x):\n    return G(x)\n")
+        for i in (0, 1)
+    ]
+    assert code(getters[0].f) != code(getters[1].f)
+    assert walker.value_hash(getters[0].G) != walker.value_hash(getters[1].G), "by value, without __dict__"

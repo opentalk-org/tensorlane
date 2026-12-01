@@ -93,12 +93,16 @@ impl Shared {
     }
 }
 
+/// How long a finished lease waits for its calls' last output lines.
+const LOG_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The Cell driver: a lease's 1→1 stages over one input table.
 pub(crate) struct Cell {
     table: TableId,
     shared: Option<Arc<Shared>>,
     order: Ordered,
     procs: Option<Arc<Procs>>,
+    logs: crate::records::Logs,
 }
 
 impl Cell {
@@ -111,7 +115,24 @@ impl Cell {
         let out = Out { writers: columns.iter().map(writer).collect(), ..Out::default() };
         let in_flight = columns.iter().map(|c| c.limit.max()).max().unwrap_or(1).max(IN_FLIGHT);
         let shared = Some(Arc::new(Shared { columns, out: Mutex::new(out) }));
-        Cell { table, shared, order: Ordered::new(in_flight), procs }
+        Cell { table, shared, order: Ordered::new(in_flight), procs, logs: Default::default() }
+    }
+
+    /// Takes the lines its calls wrote that capture had not read yet: until each call's `end` marks,
+    /// at most `LOG_WAIT` (a worker that died writes none).
+    async fn last_lines(&mut self, sink: &mut Sink) -> Result<()> {
+        let Some(procs) = self.procs.clone() else { return Ok(()) };
+        let until = tokio::time::Instant::now() + LOG_WAIT;
+        while !self.logs.done() {
+            let ended = procs.shared.ended.notified();
+            if let Some(lines) = self.logs.take(&procs.shared)? {
+                sink.log(lines);
+            }
+            if self.logs.done() || tokio::time::timeout_at(until, ended).await.is_err() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Room for one more slice in flight, flushing rounds that come due meanwhile.
@@ -146,7 +167,13 @@ impl Cell {
             }
             (std::mem::take(flushed), std::mem::take(errors), std::mem::take(calls))
         };
-        calls.into_iter().for_each(|c| sink.call(c));
+        for c in calls {
+            self.logs.expect(&c)?;
+            sink.call(c);
+        }
+        if let Some(lines) = self.procs.as_ref().map(|p| self.logs.take(&p.shared)).transpose()?.flatten() {
+            sink.log(lines);
+        }
         for (run, recipe) in flushed {
             let (run, refs) = crate::sink::sorted(run)?;
             sink.cells(run, &refs, recipe).await?;
@@ -221,8 +248,19 @@ impl Driver for Cell {
 
     fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            loop {
+                tokio::select! {
+                    () = self.order.idle() => break,
+                    // Slices that end commit while a slow one runs on.
+                    _ = sink.due() => {
+                        self.drain(sink, true).await?;
+                        sink.publish(Round::Interval).await?;
+                    }
+                }
+            }
             self.order.reap(true).await?;
             self.drain(sink, true).await?;
+            self.last_lines(sink).await?;
             for c in self.shared.take().iter().flat_map(|s| &s.columns) {
                 for (w, up) in c.slots.release().await {
                     match (&self.procs, up) {
@@ -240,13 +278,20 @@ impl Driver for Cell {
 /// release step runs after the one before it released.
 pub(crate) struct Ordered {
     permits: Arc<Semaphore>,
+    n: u32,
     tail: Option<oneshot::Receiver<()>>,
     tasks: VecDeque<JoinHandle<Result<()>>>,
 }
 
 impl Ordered {
     pub(crate) fn new(n: usize) -> Ordered {
-        Ordered { permits: Arc::new(Semaphore::new(n)), tail: None, tasks: VecDeque::new() }
+        Ordered { permits: Arc::new(Semaphore::new(n)), n: n as u32, tail: None, tasks: VecDeque::new() }
+    }
+
+    /// Ends when no task runs (each holds its permit to the end); cancel-safe.
+    pub(crate) fn idle(&self) -> impl Future<Output = ()> + Send + 'static {
+        let (permits, n) = (self.permits.clone(), self.n);
+        async move { drop(permits.acquire_many_owned(n).await.expect("the permits never close")) }
     }
 
     /// Room for one more task.

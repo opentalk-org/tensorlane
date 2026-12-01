@@ -2,7 +2,6 @@
 
 import dataclasses
 import os
-import random
 from collections.abc import Iterator
 
 import pytest
@@ -45,8 +44,9 @@ def v3(x: int, log: str) -> int:
 
 
 def drawn(x: int, log: str) -> float:
+    """A value no earlier call gave: the calls made so far (a seeded draw would repeat)."""
     note(log, f"{x}")
-    return random.random()
+    return float(len(lines(log)))
 
 
 def plus_one(y: float) -> float:
@@ -173,7 +173,7 @@ def test_keep_maps_new_code_to_old_cells(p, tmp_path):
     assert len(lines(log)) == 5, "and survives a second change"
     t.append(rows(7, 5))
     ok(p.run(t.y))
-    assert lines(log)[5:] == ["v3:5", "v3:6"], "new rows run the newest code"
+    assert sorted(lines(log)[5:]) == ["v3:5", "v3:6"], "new rows run the newest code"
     assert p.get(t.y) == [2 * i for i in range(7)]
     q = "SELECT name FROM fg.ops WHERE current AND name = 'f'"
     assert len(p.sql(q).to_pylist()) == 1

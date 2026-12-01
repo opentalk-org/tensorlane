@@ -45,7 +45,6 @@ impl Shared {
         // Under t's lock: two checks never both lease, and no round commits between read and lease.
         let _t = self.locks.lock([t]).await;
         let Some(held) = self.held(t) else {
-            eprintln!("{} PROBE4 t={} held=None", std::thread::current().name().unwrap_or("?"), t.0);
             return Ok(());
         };
         let Some(head) = self.catalog.head(t).await? else { return Ok(()) };
@@ -76,12 +75,6 @@ impl Shared {
             .filter(|c| !files.iter().any(|f| f.column_name.as_ref() == Some(*c)))
             .cloned()
             .collect();
-        eprintln!(
-            "{} PROBE4 t={} head={head} free={:?} index={index:?} stored={stored:?} group={group:?}",
-            std::thread::current().name().unwrap_or("?"),
-            t.0,
-            free.iter().filter(|f| f.id == f.fragment).map(|f| f.id.0).collect::<Vec<_>>()
-        );
         let Some(fragments) = group.or_else(|| crate::indexes::unindexed(&free, &index, &stored)) else {
             return Ok(());
         };
@@ -106,7 +99,11 @@ impl Shared {
             workers: "[]".into(),
             error: None,
         };
-        self.catalog.put_job(&record).await?;
+        crate::blocks::defer(
+            self,
+            vec![(fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Job(record.clone()))],
+        )
+        .await?;
         let (generation, mut ids) = (self.blocks.generation().await?, IdGrant::default());
         let first = self.blocks.ids(&mut ids).await?;
         let mut lease = Lease::new(job, generation, t, Work::System(SystemOp::Compact { fragments }), first);
@@ -192,14 +189,6 @@ impl Shared {
                     .map(|f| f.id)
                     .collect::<BTreeSet<_>>()
             });
-            eprintln!(
-                "{} PROBE yields job={} t={} frags={:?} covered={covered} same={:?}",
-                std::thread::current().name().unwrap_or("?"),
-                job.0,
-                t.0,
-                fragments,
-                now.as_ref().ok().map(|n| n == &read)
-            );
             // An edit since it read may have voided rows of its fragments, which it would bring back.
             let q = Query {
                 filter: Some("table_id = ? AND version > ?".into()),

@@ -252,7 +252,7 @@ def test_async_generator_is_one_to_n_with_concurrency(p):
     o = p.table("o", fg.op(gauged, concurrency=4)(t.x))
     ok(p.run(o))
     got = rows(p, "SELECT _parent, i, peak FROM o ORDER BY _pos")
-    assert [(r["_parent"], r["i"]) for r in got] == [(str(x), i) for x in range(16) for i in range(2)]
+    assert [(r["_parent"], r["i"]) for r in got] == [(str(x // 2), x % 2) for x in range(32)]
     assert max(r["peak"] for r in got) == 4, "four parents in flight"
 
 

@@ -95,4 +95,11 @@ async fn a_compaction_yields_to_a_user_lease_granted_over_its_fragments() {
     c.0.maintain([t].into()).await;
     let (_s, again) = lease(&n).await;
     assert!(matches!(again.work, Work::System(_)) && again.job != compaction.job, "{again:?}");
+    // An edit since it read may void rows of its fragments, which it would bring back: it yields.
+    let gens = [(again.generation, t)];
+    assert!(c.0.yields(&gens).await.is_empty());
+    crate::control::control(&c.0, Rpc::Delete { table: "t".into(), ids: vec!["r10".into()] }, vec![])
+        .await
+        .unwrap();
+    assert_eq!(c.0.yields(&gens).await, [again.job], "an edit since its head");
 }

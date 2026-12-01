@@ -91,11 +91,13 @@ async fn worker_output_is_captured_by_call_and_never_reaches_the_terminal() {
     let w = procs.take("t").await.unwrap();
     let mut got = vec![];
     fg_testkit::eventually(Duration::from_secs(5), async || {
-        got.extend(procs.logs().into_iter().map(|l| (l.call, l.stream, l.line, l.process == w.pid())));
+        let lines = std::mem::take(&mut *procs.shared.logs.lock().unwrap());
+        got.extend(lines.into_iter().map(|l| (l.call, l.stream, l.line, l.process == w.pid())));
         got.iter().any(|l| l.2 == "out")
     })
     .await;
-    for line in [(Some("K"), "stdout", "hello"), (Some("K"), "stderr", "oops"), (None, "stdout", "out")] {
+    let marks = [(Some("K"), "end", ""), (Some("K"), "stdout", "hello"), (Some("K"), "stderr", "oops")];
+    for line in marks.into_iter().chain([(None, "stdout", "out")]) {
         assert!(got.contains(&(line.0.map(String::from), line.1, line.2.into(), true)), "{got:?}");
     }
     assert!(!got.iter().any(|l| l.2.contains("\x1ffg")), "markers are not log lines");

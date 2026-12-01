@@ -162,6 +162,28 @@ def _category(v):
     return dict if isinstance(v, dict) else type(v)
 
 
+_NUMBER_KINDS = ((bool, np.bool_), "bool"), ((int, np.integer), "int"), ((float, np.floating), "float")
+_NUMBER_TYPES = {
+    frozenset({"bool"}): pa.bool_(),
+    frozenset({"int"}): pa.int64(),
+    frozenset({"float"}): pa.float64(),
+}
+_NUMBER_TYPES[frozenset({"int", "float"})] = pa.float64()
+
+
+def _number_kind(v) -> str | None:
+    for types_, kind in _NUMBER_KINDS:
+        if isinstance(v, types_):
+            return kind
+    return None
+
+
+def _numbers(values: list) -> pa.DataType | None:
+    """The type of scalars of several Python and numpy types, by the widening rules: a numpy
+    scalar counts as its Python kind and ints widen to float; None when they are not all such."""
+    return _NUMBER_TYPES.get(frozenset(map(_number_kind, values)))
+
+
 def _tensor_field(name: str, dtype: np.dtype, torch: bool, vector: bool) -> pa.Field:
     storage = tensor.storage(dtype, vector)
     return pa.field(name, storage, metadata={TAG: b"tensor:torch" if torch else b"tensor:numpy"})
@@ -177,6 +199,8 @@ def _field(name: str, values: list, path: str) -> pa.Field:
         return pa.field(name, pa.array([first]).type)
     if len(kinds) == 1 and _tensor(first) and len({v.dtype for v in present}) == 1:  # one tensor dtype
         return _tensor_field(name, _dtype(first), _torch(first), all(v.ndim == 1 for v in present))
+    if len(kinds) > 1 and (number := _numbers(present)) is not None:
+        return pa.field(name, number)
     kind = _category(first)
     odd = next((v for v in present if _category(v) != kind), None)
     if odd is not None:

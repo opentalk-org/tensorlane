@@ -114,9 +114,14 @@ fn event(
 }
 
 /// Sends this side's hello, with a new arena in arena mode.
+/// Without shared memory (`memfd_create` refused, as in some sandboxes) this side sends its bodies
+/// inline: each direction picks its own mode.
 async fn send_hello(socket: &UnixStream, mode: Mode) -> Result<Option<Arena>> {
-    let arena = (mode == Mode::Arena).then(|| Arena::new(ARENA)).transpose()?;
-    let fd = arena.as_ref().map(|a| a.map.fd.as_raw_fd());
+    let arena = (mode == Mode::Arena).then(|| Arena::new(ARENA).ok()).flatten();
+    let (mode, fd) = match &arena {
+        Some(a) => (Mode::Arena, Some(a.map.fd.as_raw_fd())),
+        None => (Mode::Inline, None),
+    };
     let send = || hello_out(socket.as_raw_fd(), mode as u8, fd);
     let sent = socket.async_io(Interest::WRITABLE, send).await;
     sent.map_err(lost)?;

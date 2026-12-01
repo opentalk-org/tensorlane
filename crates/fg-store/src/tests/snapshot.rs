@@ -34,6 +34,33 @@ async fn an_empty_catalog_recovers_from_the_head_and_a_used_one_stays() -> Resul
     Ok(())
 }
 
+#[tokio::test]
+async fn a_fresh_host_replays_the_edit_log_past_its_snapshot_in_order() -> Result<()> {
+    use crate::catalog::RoundRecord;
+    use crate::reconcile::{CatalogEdit as E, PROJECT};
+    let (store, dir, fresh) = (Store::new(Arc::new(InMemory::new()), "memory:///")?, tempdir(), tempdir());
+    let cat = Catalog::open(dir.path().join("catalog.sqlite").to_str().unwrap()).await?;
+    let (old, _) = crate::auth::mint(fg_model::rpc::TokenKind::Owner, None, &[], None);
+    let edits = vec![(PROJECT, E::Token(old.clone()))];
+    cat.commit(&RoundRecord { edits: edits.clone(), ..Default::default() }).await?;
+    log(&store, &cat, 1, &edits).await?;
+    let empty = cat.create_table("t").await?; // a table that never has data
+    snapshot(&cat, &store, 1).await?;
+    let (token, _) = crate::auth::mint(fg_model::rpc::TokenKind::Client, None, &[], None);
+    let revoked = fg_model::fleet::Token { revoked: Some(crate::catalog::now()), ..old.clone() };
+    let mut edits = vec![(PROJECT, E::Token(token.clone())), (PROJECT, E::Token(revoked.clone()))];
+    edits.push(cat.renamed("t", "t2").await?);
+    cat.commit(&RoundRecord { edits: edits.clone(), ..Default::default() }).await?;
+    log(&store, &cat, 3, &edits).await?;
+    let back = Catalog::open(fresh.path().join("catalog.sqlite").to_str().unwrap()).await?;
+    let back = recover(back, &store).await?;
+    let tokens = back.rows::<fg_model::fleet::Token>(Default::default()).await?;
+    assert!(tokens.contains(&token), "a token made after the snapshot is replayed: {tokens:?}");
+    assert!(tokens.contains(&revoked), "the revoke is replayed, and object 1 (covered) is not: {tokens:?}");
+    assert_eq!(back.table_id("t2").await?, Some(empty), "the rename of a table with no data is replayed");
+    Ok(())
+}
+
 fn tempdir() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
 }

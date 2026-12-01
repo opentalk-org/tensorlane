@@ -109,13 +109,13 @@ def test_calls_run_in_order_and_futures_decode(p, tmp_path):
     assert isinstance(out, pathlib.Path) and out.read_text() == "15", "blobs come back as Paths"
     with pytest.raises(ValueError, match="boom"):
         a.fail("boom").result(30)
-    assert a.add(0).result(30) == 1015, "the instance keeps its state after a raise"
+    assert a.add(0).result(30) == 3015, "the instance keeps its state after each of 3 raising attempts"
     flag = tmp_path / "flag"
     slow = a.wait(str(flag))
     with pytest.raises(TimeoutError):
         slow.result(0.2)
     flag.touch()
-    assert slow.result(30) == 1015, "a timeout leaves the call running"
+    assert slow.result(30) == 3015, "a timeout leaves the call running"
 
 
 def test_call_log_is_a_table_at_its_committed_version(p):

@@ -27,6 +27,33 @@ pub enum Params {
     Named(serde_json::Map<String, Value>),
 }
 
+impl Params {
+    /// Parameters as JSON: an array (positional), an object (named), or empty or null (none).
+    pub fn from_json(json: &str) -> Result<Params> {
+        let bad = |e: &dyn std::fmt::Display| Error::Invalid(format!("SQL parameters {json:?}: {e}"));
+        match serde_json::from_str(if json.is_empty() { "null" } else { json }).map_err(|e| bad(&e))? {
+            Value::Null => Ok(Params::None),
+            Value::Array(a) => Ok(Params::Positional(a)),
+            Value::Object(o) => Ok(Params::Named(o)),
+            other => Err(bad(&format!("{other} is not an array or object"))),
+        }
+    }
+}
+
+/// The `(table, version)` pairs `sql` reads with `FOR VERSION AS OF`.
+pub fn pinned(sql: &str, params: &Params) -> Result<Vec<(String, String)>> {
+    let text = rewrite(sql, params)?;
+    let tokens =
+        Tokenizer::new(&GenericDialect {}, &text).tokenize().map_err(|e| Error::Invalid(e.to_string()))?;
+    let at = |t: &Token| match t {
+        Token::Word(w) if w.quote_style == Some('"') => {
+            w.value.split_once('@').map(|(t, v)| (t.into(), v.into()))
+        }
+        _ => None,
+    };
+    Ok(tokens.iter().filter_map(at).collect())
+}
+
 fn literal(v: &Value) -> Token {
     match v {
         Value::Null => Token::make_keyword("NULL"),

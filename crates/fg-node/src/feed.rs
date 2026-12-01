@@ -287,7 +287,7 @@ fn committed(
         (true, true) => open.buffered(1).try_flatten().boxed(),
         (false, _) => open.buffered(UNORDERED).try_flatten_unordered(UNORDERED).boxed(),
     };
-    (rows, queue)
+    (if first { rows } else { ahead(rows) }, queue) // a later input's GETs overlap the first's
 }
 
 pub(crate) use merge::Rescan;
@@ -388,3 +388,13 @@ pub(crate) mod merge;
 #[cfg(test)]
 #[path = "tests/feed.rs"]
 mod tests;
+
+/// `rows`, read from now on by a task of its own, one batch ahead of the reader.
+fn ahead<T: Send + 'static>(mut rows: BoxStream<'static, T>) -> BoxStream<'static, T> {
+    let (tx, rx) = mpsc::channel(1);
+    tokio::spawn(async move {
+        while tx.send(rows.next().await?).await.is_ok() {}
+        Some(())
+    });
+    futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|r| (r, rx)) }).boxed()
+}

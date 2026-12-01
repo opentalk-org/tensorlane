@@ -2,6 +2,7 @@
 
 import json
 import os
+import secrets
 import socket
 import ssl
 import subprocess
@@ -33,7 +34,7 @@ def creds(x: int) -> str:
 
 
 def sealed(x: int, value: str) -> str:
-    print("printed:", value)
+    print("printed:", value[::-1])  # the op's own output, never the secret
     return value[::-1]
 
 
@@ -165,8 +166,12 @@ def test_workers_get_no_node_cloud_credentials(p, cluster):
     assert p.get(t.c) == [""]
 
 
-def test_secrets_resolve_on_workers_and_stay_sealed(p, cluster):
-    def secret_set(value: str) -> None:
+@pytest.fixture
+def set_secret(p, cluster):
+    """Sets secret `api` of `p` to a new value made at run time (so no source file holds it); returns it."""
+
+    def set_() -> str:
+        value = f"hunter2-{secrets.token_hex(8)}"
         out = subprocess.run(
             [FG, "secret", "set", "api", "--project", p.name, "--cluster", cluster.clients],
             input=value,
@@ -176,19 +181,24 @@ def test_secrets_resolve_on_workers_and_stay_sealed(p, cluster):
             check=False,
         )
         assert out.returncode == 0, out.stderr
+        return value
 
-    secret_set("hunter2-value")
+    return set_
+
+
+def test_secrets_resolve_on_workers_and_stay_sealed(p, cluster, set_secret):
+    value = set_secret()
     t = p.table("t", [{"id": "1", "x": 1}])
     t["s"] = fg.op(sealed)(t.x, fg.secret("api"))
     job = p.run(t.s).wait(60)
-    assert job.status == "succeeded" and p.get(t.s) == ["eulav-2retnuh"]
+    assert job.status == "succeeded" and p.get(t.s) == [value[::-1]]
     logs = "\n".join(r["line"] for r in p.sql("SELECT line FROM fg.logs").to_pylist())
-    assert "printed: hunter2-value" in logs
-    for f in cluster.root.rglob("*"):
-        if f.is_file() and "logs" not in f.parts:
-            assert b"hunter2-value" not in f.read_bytes(), f
+    assert f"printed: {value[::-1]}" in logs
+    for f in cluster.root.rglob("*"):  # stores, catalogs, caches and logs
+        if f.is_file():
+            assert value.encode() not in f.read_bytes(), f
     keys = p.sql("SELECT op_key FROM fg.ops WHERE name = 'sealed'").to_pylist()
-    secret_set("rotated-value")
+    set_secret()
     assert p.sql("SELECT op_key FROM fg.ops WHERE name = 'sealed'").to_pylist() == keys
 
 

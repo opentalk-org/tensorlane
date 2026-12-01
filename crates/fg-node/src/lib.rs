@@ -26,6 +26,7 @@ pub mod procs;
 pub mod publish;
 mod range;
 mod records;
+mod reuse;
 mod serve;
 mod sink;
 mod spill;

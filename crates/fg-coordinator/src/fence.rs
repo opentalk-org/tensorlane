@@ -233,7 +233,12 @@ impl Shared {
         };
         let finished = Some(crate::jobs::now());
         let record = fg_model::record::Job { status: state, finished, error: reason.clone(), ..run.record };
-        let stored = self.catalog.put_job(&record).await;
+        // Recorded in the store before `wait` hears of it: a recovered host still reports it.
+        let stored = crate::blocks::edit(
+            self,
+            vec![(fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Job(record.clone()))],
+        )
+        .await;
         let state = self.jobs.settle(job, state, reason, stored);
         self.notify(Notice { jobs: vec![(job, state)], ..Notice::default() });
     }

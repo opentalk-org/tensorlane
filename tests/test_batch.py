@@ -14,8 +14,12 @@ def note(log: str, line: str) -> None:
         f.write(line + "\n")
 
 
+def ints(call: str) -> list[int]:
+    return [int(v) for v in call.split(",")]
+
+
 def calls(log: str) -> list[list[int]]:
-    return [[int(v) for v in c.split(",")] for c in open(log).read().split()] if os.path.exists(log) else []
+    return list(map(ints, open(log).read().split())) if os.path.exists(log) else []
 
 
 def sizes(xs: list[int], log: str) -> list[int]:
@@ -42,11 +46,12 @@ def test_batch_receives_lists_and_never_runs_one_by_one(p, tmp_path):
     t = p.table("t", rows(50))
     t["n"] = fg.op(sizes, batch=fg.Batch(max_items=8, max_wait_ms=500))(t.x, log)
     assert p.run(t.n).wait(30).status == "succeeded"
-    got = calls(log)
-    assert sorted(x for c in got for x in c) == list(range(50)), "each row is called once"
+    got, size = calls(log), {}
+    for c in got:
+        size.update(dict.fromkeys(c, len(c)))
+    assert sorted(size) == list(range(50)) and sum(map(len, got)) == 50, "each row is called once"
     assert all(1 <= len(c) <= 8 for c in got) and max(map(len, got)) > 1
     assert len(got) < 50, "rows are packed, not called one by one"
-    size = {x: len(c) for c in got for x in c}
     assert p.get(t.n) == [size[x] for x in range(50)], "each row gets its own result"
 
 

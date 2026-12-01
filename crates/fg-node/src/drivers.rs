@@ -164,8 +164,8 @@ fn ids() -> SchemaRef {
     Arc::new(Schema::new(vec![Field::new("_id", DataType::Utf8, true), Field::new("_pos", pos_type(), true)]))
 }
 
-/// The schema of table `t` as the feed reads it: its first live fragment's (one batch read); `None`
-/// while it has none. S-data's provider will give it without a read.
+/// The schema of table `t` as the feed reads it: its first live fragment's, from the manifest, so
+/// the feed is the only read of its rows; `None` while it has none.
 async fn schema(
     store: &Store,
     t: TableId,
@@ -175,9 +175,7 @@ async fn schema(
 ) -> Result<Option<SchemaRef>> {
     let first = files.iter().find(|f| f.id == f.fragment && f.retired.is_none()).map(|f| f.id);
     let (Some(v), Some(first)) = (lance, first) else { return Ok(None) };
-    let mut rows =
-        fg_store::tables::fragment_rows(store, t, v, first, files, (r, &Default::default()), None).await?;
-    Ok(rows.next().await.transpose()?.map(|b| b.schema()))
+    Ok(Some(fg_store::tables::fragment_schema(store, t, v, first, files, r).await?))
 }
 
 /// The copying writers a lease runs: each copies the rows of its source table into the lease's
@@ -250,7 +248,7 @@ impl Writer {
                     if let Some(Some(list)) = list {
                         self.sent.push((file, Pos::from_arrow(list)?));
                     }
-                    sink.downstream(Msg::Rows { batch: rows, file }).await;
+                    sink.downstream(Msg::Rows { batch: crate::sink::addressed(file, &rows)?, file }).await;
                 }
             }
             Msg::Void(ranges) if ranges.is_empty() => {}

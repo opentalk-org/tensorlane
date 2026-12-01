@@ -143,3 +143,44 @@ def test_jobs_of_a_killed_local_client_end_failed(store, tmp_path):
         gate.touch()
     script = reopen + f"print(p.job({job_id!r}).wait(10).status)\n"
     assert run_script(script, tmp_path / "reopen").split() == ["failed"]
+
+
+def packs(store) -> int:
+    return len(list(Path(store).rglob("*.pack")))
+
+
+@pytest.mark.embed_only
+def test_bundle_is_uploaded_once_and_resent_when_missing(p, store, tmp_path):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(double)(t.x)
+    assert p.run(t.y).wait(30).status == "succeeded"
+    uploaded = packs(store)
+    t["z"] = fg.op(double)(t.x)
+    assert p.run(t.z).wait(30).status == "succeeded"
+    assert packs(store) == uploaded, "an unchanged project uploads no bundle"
+    q = fg.project("elsewhere", store=str(tmp_path / "elsewhere"))  # a store that never got it: BundleMissing
+    u = q.table("u", [{"id": "a", "x": 2}])
+    u["y"] = fg.op(double)(u.x)
+    assert q.run(u.y).wait(30).status == "succeeded"
+    assert q.get(u.y) == [4] and packs(tmp_path / "elsewhere") == 1, "uploaded once more"
+
+
+def test_oversized_project_directory_fails_naming_it(p, reopen, tmp_path):
+    project = tmp_path / "big"
+    project.mkdir()
+    padding = "#" * (65 << 20)  # over the 64 MiB bundle limit
+    (project / "bigmod.py").write_text(f"def f(x: int) -> int:\n    return x\n\n{padding}\n")
+    script = reopen + textwrap.dedent("""\
+        import sys
+        sys.path.insert(0, ".")
+        import bigmod
+        t = p.table("t", [{"id": "a", "x": 1}])
+        t["y"] = fg.op(bigmod.f)(t.x)
+        try:
+            p.run(t.y)
+        except ValueError as e:
+            print("refused:", e)
+        """)
+    out = run_script(script, project)
+    assert out.startswith("refused:") and str(project) in out, out
+    assert p.sql("SELECT count(*) AS n FROM fg.jobs").to_pylist() == [{"n": 0}], "nothing was submitted"

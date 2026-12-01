@@ -21,6 +21,7 @@ def run(*args: str, env: dict | None = None, stdin: str | None = None) -> subpro
         capture_output=True,
         text=True,
         timeout=60,
+        check=False,
     )
 
 
@@ -108,9 +109,7 @@ def test_fg_secret_set_reads_stdin_and_rm_removes(p, request):
 
 @pytest.mark.cluster_only
 def test_fg_worker_start_and_stop(p, cluster):
-    token = run("token", "create", "--node", "--cluster", cluster.clients, "--json")
-    assert token.returncode == 0, token.stderr
-    secret = json.loads(token.stdout)["secret"]
+    secret = cluster.token("--node")["secret"]  # the cluster now needs tokens: commands present the owner's
     env = cluster.env("hand", FG_TOKEN=secret)
     proc = subprocess.Popen([FG, "worker", "start", "hand", "--connect", cluster.nodes], env=env)
     cluster.procs["hand"] = proc
@@ -121,10 +120,11 @@ def test_fg_worker_start_and_stop(p, cluster):
     t["y"] = fg.op(double)(t.x)
     p.worker("hand", ops=["double"])
     job = p.run(t.y)
-    held = run("worker", "stop", "hand", "--cluster", cluster.clients, "--project", p.name)
+    owner = {"FG_TOKEN": cluster.owner["secret"]}
+    held = run("worker", "stop", "hand", "--cluster", cluster.clients, "--project", p.name, env=owner)
     assert held.returncode != 0 and "held" in held.stderr
     job.wait(60)
-    stop = run("worker", "stop", "hand", "--cluster", cluster.clients, "--project", p.name)
+    stop = run("worker", "stop", "hand", "--cluster", cluster.clients, "--project", p.name, env=owner)
     assert stop.returncode == 0, stop.stderr
     proc.wait(timeout=30)
 

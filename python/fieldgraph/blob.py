@@ -27,6 +27,7 @@ import pyarrow as pa
 from fieldgraph import walker
 
 READ_AHEAD = 256 << 10
+BUNDLE_LIMIT = 64 << 20  # source and lockfile bytes; more is data that belongs in a table or blob
 MAIN = "__fg_main__"  # a client's `__main__` script, as the bundle holds it
 _Base = type(pathlib.Path())
 
@@ -146,7 +147,8 @@ def bundle(ops) -> tuple[str, pathlib.Path]:
     those import (so the worker's import succeeds), their packages' `__init__.py`, and the nearest
     `uv.lock`, as a canonical tar (sorted paths, mtime 0, uid/gid 0) compressed with zstd. Paths
     are module paths, so the unpacked directory goes on `sys.path`; `__main__` is `__fg_main__.py`.
-    Returns its BLAKE3 hex hash and a local file holding it."""
+    Returns its BLAKE3 hex hash and a local file holding it; over `BUNDLE_LIMIT` it fails naming the
+    directory."""
     files, todo = {}, []
     for o in ops:
         todo += [sys.modules[m] for m in o.walk.modules if m in sys.modules]
@@ -171,6 +173,12 @@ def bundle(ops) -> tuple[str, pathlib.Path]:
         None,
     )
     files.update({"uv.lock": str(lock)} if lock else {})
+    size = sum(os.path.getsize(f) for f in files.values())
+    if size > BUNDLE_LIMIT:
+        where = os.path.commonpath([os.path.dirname(f) for f in files.values()]) if files else os.getcwd()
+        raise ValueError(
+            f"the code under {where} is {size >> 20} MiB, over the {BUNDLE_LIMIT >> 20} MiB bundle limit"
+        )
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
         for name in sorted(files):

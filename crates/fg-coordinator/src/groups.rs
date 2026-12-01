@@ -158,6 +158,32 @@ impl Shared {
         Ok(())
     }
 
+    /// `fg worker stop NAME`: every node stops its workers of NAME, and a hand-started one
+    /// (`fg worker start NAME`) leaves; refused while a job's lease uses NAME.
+    pub(crate) async fn stop_workers(&self, name: &str) -> Result<()> {
+        let controls = {
+            let fleet = self.fleet.lock().unwrap();
+            let uses = |l: &Lease| l.env.workers.iter().any(|w| w.name == name);
+            let queued = fleet.waiting.iter().flatten();
+            if let Some(l) = fleet.leases.values().map(|h| &h.lease).chain(queued).find(|l| uses(l)) {
+                let job = String::from(l.job);
+                return Err(Error::Invalid(format!("worker {name:?} is held by job {job}")));
+            }
+            let hand =
+                |n: &NodeRef| n.hello.as_ref().is_some_and(|h| h.labels.contains(&format!("worker:{name}")));
+            let has = |n: &NodeRef| hand(n) || n.workers.iter().any(|w| w.name == name);
+            if !fleet.nodes.values().any(has) {
+                return Err(Error::NotFound(format!("worker {name:?}")));
+            }
+            fleet.nodes.values().filter_map(|n| n.control.clone()).collect::<Vec<_>>()
+        };
+        let scale = fg_model::lease::Scale { worker: name.into(), count: 0 };
+        for control in controls {
+            drop(control.send(Msg::Scale(scale.clone())).await); // a node gone is not running NAME
+        }
+        Ok(())
+    }
+
     /// Splits `lease` into `n` ranks: rank 0 keeps its gen; each other rank gets a new gen, ids
     /// and block.
     pub(crate) async fn ranks(&self, lease: Lease, ids: IdGrant, n: u32) -> Result<Vec<(Lease, IdGrant)>> {
@@ -181,18 +207,6 @@ impl Shared {
 
     /// Places every lease of a group and sends them, or queues the whole group.
     pub(crate) async fn grant_group(self: &Arc<Self>, mut leases: Vec<Lease>) {
-        for l in &leases {
-            eprintln!(
-                "{} PROBE grant job={} gen={} t={} sys={} frags={:?} heads={:?}",
-                std::thread::current().name().unwrap_or("?"),
-                l.job.0,
-                l.generation.0,
-                l.table.0,
-                matches!(l.work, fg_model::lease::Work::System(_)),
-                l.region.fragments,
-                l.heads
-            );
-        }
         let links = {
             let mut fleet = self.fleet.lock().unwrap();
             let Some(nodes) = fleet.pick_all(&leases) else {

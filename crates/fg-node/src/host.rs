@@ -56,7 +56,7 @@ impl NodeConfig {
 pub(crate) struct Host {
     pub(crate) id: String,
     labels: Vec<String>,
-    guard: crate::env::Guard,
+    pub(crate) guard: crate::env::Guard,
     pub(crate) limits: Limits,
     pub(crate) budget: u64,
     pub(crate) tmp: Arc<Tmp>,
@@ -358,9 +358,11 @@ async fn drain(_node: &Node, host: &Host) {
     host.stop.send_replace(true);
 }
 
-/// `Scale { worker, count }` on this node.
-async fn scale(node: &Node, _host: &Host, worker: &str, count: u32) {
+/// `Scale { worker, count }` on this node; a hand-started worker's node leaves at count 0.
+async fn scale(node: &Node, host: &Host, worker: &str, count: u32) {
     node.procs.scale(worker, count as usize).await;
+    let hand = host.labels.iter().any(|l| l.strip_prefix("worker:") == Some(worker));
+    (count == 0 && hand).then(|| host.stop.send_replace(true));
 }
 
 /// `fg cache gc` on this node: what it removed.

@@ -181,3 +181,16 @@ fn a_fragment_s_cells_committed_out_of_order_sort_into_one_run() {
     );
     assert_eq!(sorted.values.as_primitive::<Int64Type>().values(), &[10, 30, 40], "entries in offset order");
 }
+
+#[tokio::test]
+async fn ordered_says_when_it_is_idle_without_taking_its_tasks() {
+    let (mut order, (go, held)) = (Ordered::new(4), oneshot::channel::<()>());
+    order.spawn(order.permit().await, async { held.await.map_err(|e| Error::Failed(e.to_string())) }, |()| {
+        Box::pin(async { Ok(()) })
+    });
+    let waited = tokio::time::timeout(std::time::Duration::from_millis(50), order.idle()).await;
+    assert!(waited.is_err(), "a task still runs; the wait is dropped (cancel-safe)");
+    go.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), order.idle()).await.expect("idle once it ends");
+    order.reap(true).await.unwrap();
+}

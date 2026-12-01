@@ -374,10 +374,11 @@ pub(crate) async fn capture(
         let line = String::from_utf8_lossy(buf.strip_suffix(b"\n").unwrap_or(&buf)).into_owned();
         buf.clear();
         if let Some(mark) = line.strip_prefix("\x1ffg ") {
-            match mark.rsplit_once(' ') {
-                Some((key, "start")) => call = Some(key.to_owned()),
-                Some((_, "end")) => call = None,
-                _ => {}
+            let (key, event) = mark.rsplit_once(' ').unwrap_or_default();
+            call = (event == "start").then(|| key.to_owned()).or(call.filter(|_| event != "end"));
+            if let (Some(shared), "end") = (shared.upgrade(), event) {
+                let (key, worker, line) = (Some(key.into()), worker.clone(), String::new());
+                shared.log(LogLine { call: key, worker, process, time: 0, stream: "end", line });
             }
             continue;
         }
@@ -387,9 +388,7 @@ pub(crate) async fn capture(
             tail.push_back(line.clone());
         }
         let Some(shared) = shared.upgrade() else { continue };
-        let time = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_micros() as i64);
+        let time = crate::records::micros();
         shared.log(LogLine { call: call.clone(), worker: worker.clone(), process, time, stream, line });
     }
 }

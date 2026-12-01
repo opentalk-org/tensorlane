@@ -1,5 +1,6 @@
 """Retries, timeouts, failed rows and OOM splits (contract errors.md "Attempts and row failures")."""
 
+import itertools
 import logging
 import os
 import signal
@@ -174,9 +175,9 @@ def test_oom_splits_a_batch_and_keeps_its_siblings(p, tmp_path):
     t["y"] = fg.op(oom_batch, batch=fg.Batch(max_items=8, max_wait_ms=500))(t.x, log)
     assert p.run(t.y).wait(30).status == "partial"
     assert p.get(t.y) == [0, 2, 4, 6, 8, None, 12, 14], "successful siblings commit"
-    calls = [[int(x) for x in c.split(",")] for c in lines(log)]
+    calls = [list(map(int, c.split(","))) for c in lines(log)]
     assert max(map(len, calls)) > 1 and [5] in calls, "the OOM batch was split down to the lone row"
-    computed = [x for c in calls if 5 not in c for x in c]
+    computed = list(itertools.chain.from_iterable(c for c in calls if 5 not in c))
     assert sorted(computed) == [0, 1, 2, 3, 4, 6, 7], "no sibling is computed twice after it succeeded"
     [e] = errors(p, "oom_batch")
     assert (e["_id"], e["error_type"]) == ("5", "MemoryError"), "a row that cannot fit alone is an error"

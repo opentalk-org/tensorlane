@@ -103,7 +103,7 @@ pub(crate) async fn build(
         let slots = crate::drivers::slots(node, lease, &spec.op, workers).await?;
         let v = lease.lance.iter().find(|l| l.0 == lease.table).map(|l| (lease.table, l.1));
         let (reuse, in_flight) =
-            (crate::parents::Reuse::of(lease, &spec), workers * spec.op.exec.concurrency.max(1) as usize);
+            (crate::reuse::Reuse::of(lease, &spec), workers * spec.op.exec.concurrency.max(1) as usize);
         drivers.push(Box::new(crate::expand::Expand::new(spec, (slots, in_flight), v, reuse)));
     }
     drivers.extend(chains(node, lease, ir, packed).await?);

@@ -295,10 +295,7 @@ impl GraphSpec {
     pub fn decode(bytes: &[u8]) -> Result<GraphSpec> {
         let bad = |why: &dyn std::fmt::Display| Error::Invalid(format!("graph IR: {why}"));
         let g: GraphSpec = serde_json::from_slice(bytes).map_err(|e| bad(&e))?;
-        match g.encode() == bytes {
-            true => Ok(g),
-            false => Err(bad(&"not canonical")),
-        }
+        (g.encode() == bytes).then_some(g).ok_or_else(|| bad(&"not canonical"))
     }
 
     /// The stored nodes reading `table` reads: its writers, view and stored columns.
@@ -346,7 +343,7 @@ impl GraphSpec {
     }
 
     /// Targets run with their unstored, unnamed and never `stored` prerequisites (a never stored
-    /// table's rows too); stored producers are read, except inside a listed member's group.
+    /// table's writers and rows too); stored producers are read, except inside a listed member's group.
     pub fn select_stored(&self, stored: impl Fn(&str) -> bool) -> Selection {
         let names = |t: &Target| match t {
             Target::Column { table, column } => {
@@ -359,9 +356,11 @@ impl GraphSpec {
         let mut sel = Selection::default();
         let mut stack: Vec<Name> = listed.iter().cloned().collect();
         while let Some(name) = stack.pop() {
-            let node = self.nodes.get(&name);
-            let unnamed = matches!(&name, Name::Rows(t) | Name::View(t) if t.starts_with('_') || !stored(t));
-            let unstored = unnamed || matches!(node, Some(Node::Column { store: Store::Unstored, .. }));
+            let unstored = match &name {
+                Name::Rows(t) | Name::View(t) => t.starts_with('_') || !stored(t),
+                Name::Writer { table, .. } => !stored(table),
+                _ => matches!(self.nodes.get(&name), Some(Node::Column { store: Store::Unstored, .. })),
+            };
             if !(listed.contains(&name) || unstored) {
                 sel.read.insert(name);
             } else if sel.run.insert(name.clone()) {

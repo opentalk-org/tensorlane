@@ -176,6 +176,11 @@ fn placement_fits() {
     for (hosts, fit) in [("node-b", true), ("box-*", true), ("gpu-a1", true), ("node-a", false)] {
         assert_eq!(fits(&named, &[w(1.0, 0.0, "", &[hosts])], VERSION), fit, "{hosts}");
     }
+    // A hand-started worker's node (`fg worker start hand`) takes only leases that use `hand`.
+    let hand = offer(1 << 40, vec!["worker:hand".into()], VERSION);
+    let named = |name: &str| WorkerDef { name: name.into(), ..w(1.0, 0.0, "", &[]) };
+    assert!(fits(&hand, &[named("hand")], VERSION) && !fits(&hand, &[named("w")], VERSION));
+    assert!(!fits(&hand, &[], VERSION), "nor leases on default workers");
     // 1.8 GPUs per lease on 2 GPUs: one lease fits a node, so two nodes place two and queue one.
     let gpu = [w(1.0, 1.8, "", &[])];
     let mut offers = vec![(node.clone(), 0), (node.clone(), 0)];

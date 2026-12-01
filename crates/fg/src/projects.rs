@@ -179,7 +179,11 @@ impl Projects {
         let cn = format!("fg-node-{nonce:016x}");
         let (cert, key) = self.ca.issue(vec![ip.clone()], &cn)?;
         self.issued.lock().unwrap().insert(cn);
-        stream.send(Msg::Reply(Reply::Json(crate::tls::Identity { ip, cert, key }.to_json()))).await?;
+        stream
+            .send(Msg::Reply(Reply::Json(
+                crate::tls::Identity { ip, cert, key, store: self.root.clone() }.to_json(),
+            )))
+            .await?;
         struct Listening<'a>(&'a AtomicUsize);
         impl Drop for Listening<'_> {
             fn drop(&mut self) {
@@ -267,8 +271,15 @@ fn root_of(store: &str, key: &str) -> Result<String> {
 
 /// `fg node`: serves every project of the cluster at `addr`, each with a `Node` under `dir`. A
 /// project whose link ends is joined again while the cluster still lists projects (one that fails
-/// is reported and left); the node exits when the server is gone.
-pub(crate) async fn node(addr: &str, store: &str, dir: PathBuf, policy: Option<String>) -> Result<()> {
+/// is reported and left); the node exits when the server is gone or a project drains it. A
+/// `hand` node (`fg worker start NAME`) keeps a worker NAME up and takes only NAME's leases.
+pub(crate) async fn node(
+    addr: &str,
+    store: Option<String>,
+    dir: PathBuf,
+    policy: Option<String>,
+    hand: Option<String>,
+) -> Result<()> {
     let runtime = fg_model::Config::from_env(fg_model::Mode::Normal, |k| std::env::var(k).ok())?;
     let (_link, projects) = Link::dial_cluster(addr, "projects").await?;
     let identity = match projects.recv().await? {
@@ -277,22 +288,28 @@ pub(crate) async fn node(addr: &str, store: &str, dir: PathBuf, policy: Option<S
         other => return Err(Error::Failed(format!("cluster {addr}: no node identity, got {other:?}"))),
     };
     let data = (format!("{}:0", identity.ip), identity.tls()?);
+    let store = store.unwrap_or(identity.store);
     let mut served = tokio::task::JoinSet::new();
-    let join = |served: &mut tokio::task::JoinSet<(String, Result<()>)>, name: String| {
-        let (addr, root) = (addr.to_owned(), root_of(store, &name));
+    let join = |served: &mut tokio::task::JoinSet<(String, Result<bool>)>, name: String| {
+        let (addr, root) = (addr.to_owned(), root_of(&store, &name));
         let (dir, policy, runtime, data) = (dir.join(&name), policy.clone(), runtime.clone(), data.clone());
+        let hand = hand.clone();
         served.spawn(async move {
             let serve = async {
                 let config = Config::at(&root?).await?;
                 let mut node = fg_node::NodeConfig::new(config.store, config.launchers, dir, runtime);
                 node.guard = fg_node::Guard::node(policy.as_deref())?;
+                node.labels.extend(hand.iter().map(|h| format!("worker:{h}")));
                 let node = Arc::new(fg_node::Node::new(node)?);
+                if let Some(h) = &hand {
+                    node.keep_worker("python", h).await?;
+                }
                 // Peers reach this project's node on a data port of its own.
                 let peers =
                     tokio::spawn(node.clone().serve_data(Listener::bind_tcp(&data.0, data.1.clone()).await?));
-                let served = node.serve(join_project(&addr, &name, data.1.clone()).await?).await;
+                let served = node.clone().serve(join_project(&addr, &name, data.1.clone()).await?).await;
                 peers.abort();
-                served
+                served.map(|()| node.stopped())
             };
             let out = serve.await;
             (name, out)
@@ -308,7 +325,8 @@ pub(crate) async fn node(addr: &str, store: &str, dir: PathBuf, policy: Option<S
                 None => return Ok(()),
             },
             Some(Ok((name, out))) = served.join_next() => match out {
-                Ok(()) => join(&mut served, name),
+                Ok(true) => return Ok(()), // drained
+                Ok(false) => join(&mut served, name),
                 Err(e) => eprintln!("fg node: project {name}: {e}"),
             },
         }

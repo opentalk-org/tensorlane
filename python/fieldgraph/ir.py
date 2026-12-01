@@ -166,8 +166,12 @@ class _Graph:
         return "_" + walker.derive(tag, who, node.constants, keyed).hex()
 
     def column(self, table: str, c: Column) -> str:
-        """The column an argument names; an unnamed one is an unstored prerequisite."""
+        """The column an argument names, with this handle's definition of it (the planner reads it as
+        stored, or refuses it as changed upstream); an unnamed one is an unstored prerequisite."""
         if c._name is not None:
+            own = c._table._columns.get(c._name)
+            if own is not None and ("Column", table, c._name) not in self.nodes:
+                self.add_column(table, c._name, own._node, "Stored")
             return c._name
         name = self.derived(b"fg-unstored", c._node, table)
         self.add_column(table, name, c._node, "Unstored")

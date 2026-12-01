@@ -137,6 +137,24 @@ def test_declared_schema_holds_for_empty_and_null_outputs(p):
         assert p.sql(f"SELECT r FROM {name}").to_arrow().schema.field("r").type == declared
 
 
+def halves(xs: list[int]) -> list:
+    return [x // 2 if x % 2 == 0 else x / 2 for x in xs]  # an int for even x, a float for odd
+
+
+@pytest.mark.parametrize("rows_per_call", [1, 1024])
+def test_ints_widen_to_floats_in_literals_appends_and_op_outputs(p, rows_per_call):
+    t = p.table("t", [{"id": "a", "x": 1}, {"id": "b", "x": 0.5}, {"id": "c", "x": np.float64(2)}])
+    assert p.get(t.x) == [1.0, 0.5, 2.0] and all(type(x) is float for x in p.get(t.x))
+    lists = p.table("l", [{"id": "a", "v": [1, 0.5]}, {"id": "b", "v": [np.float64(1), 2.0]}])
+    assert p.get(lists.v) == [[1.0, 0.5], [1.0, 2.0]]
+    n = p.table("n", [{"id": f"{i:02}", "x": i} for i in range(8)])
+    n["y"] = fg.op(halves, batch=fg.Batch(max_items=rows_per_call))(n.x)
+    assert p.run(n.y).wait(30).status == "succeeded"
+    assert p.get(n.y) == [i / 2 for i in range(8)] and all(type(y) is float for y in p.get(n.y))
+    n.append([{"id": "08", "x": 8.5}])  # an append widens the stored int column
+    assert p.get(n.x) == [*map(float, range(8)), 8.5]
+
+
 def test_type_conflict_fails_naming_both_sides(p):
     t = p.table("t", [{"id": "a", "x": 1}])
     before = versions(p, "t")

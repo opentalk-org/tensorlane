@@ -212,10 +212,10 @@ pub(crate) async fn drop_writers(cx: &crate::edits::Ctx<'_>, source: &str) -> Re
 }
 
 impl crate::Shared {
-    /// `fg.errors` and `fg.calls`, each with a fresh block, for a new gen's records (`Lease::system`).
+    /// `fg.errors`, `fg.calls` and `fg.logs`, each with a fresh block, for a gen's records (`Lease::system`).
     pub(crate) async fn system_blocks(&self) -> Result<Vec<(String, TableId, i64)>> {
         let mut out = vec![];
-        for name in [fg_store::system::ERRORS, fg_store::system::CALLS] {
+        for name in [fg_store::system::ERRORS, fg_store::system::CALLS, fg_store::system::LOGS] {
             let t = fg_store::system::system_table(&self.catalog, name).await?;
             out.push((name.to_owned(), t, self.blocks.block(t).await?));
         }
@@ -225,55 +225,115 @@ impl crate::Shared {
 
 type Edits = Vec<(TableId, fg_store::reconcile::CatalogEdit)>;
 
-/// Commits catalog-only `edits` as a round, under the edited tables' locks: each table with data
-/// records them in a metadata-only version's manifest, so recovery replays them.
-pub(crate) async fn edit(s: &crate::Shared, edits: Edits) -> Result<()> {
-    let _lock = s.locks.lock(edits.iter().map(|e| e.0)).await;
-    let tables = edits.iter().map(|e| e.0).collect();
-    commit(s, &[], fg_store::catalog::RoundRecord { edits, ..Default::default() }, &tables).await.map(drop)
+/// Catalog edits applied but not in the store yet, oldest first, and since when.
+#[derive(Default)]
+pub(crate) struct Unrecorded {
+    since: Option<std::time::Instant>,
+    edits: Edits,
 }
 
-/// Deferred edits held at most: past it, they are recorded at once (`edit`).
+/// Unrecorded edits held at most, and for at most: past either, the edit log records them.
 const UNRECORDED: usize = 256;
+pub(crate) const UNRECORDED_FOR: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Applies `edits` (a submit's recipes) to the catalog now, with no store request: the next
-/// commit of each table records them in its manifest (`commit`).
-pub(crate) async fn defer(s: &crate::Shared, edits: Edits) -> Result<()> {
-    s.catalog.commit(&fg_store::catalog::RoundRecord { edits: edits.clone(), ..Default::default() }).await?;
-    let tables: Vec<TableId> = {
-        let mut all = s.unrecorded.lock().unwrap();
-        all.extend(edits);
-        if all.len() <= UNRECORDED { vec![] } else { all.iter().map(|e| e.0).collect() }
-    };
-    match tables.is_empty() {
-        true => Ok(()),
-        false => {
-            let _lock = s.locks.lock(tables.iter().copied()).await;
-            commit(s, &[], Default::default(), &tables.into_iter().collect()).await.map(drop)
+/// Commits catalog-only `edits` (an admin call) and returns once the store holds them: those of
+/// a table with data in a metadata-only version's manifest, the rest in the edit log.
+pub(crate) async fn edit(s: &crate::Shared, edits: Edits) -> Result<()> {
+    let mut headed = std::collections::BTreeSet::new();
+    for t in edits.iter().map(|e| e.0).collect::<std::collections::BTreeSet<_>>() {
+        if t != fg_store::reconcile::PROJECT && s.catalog.head_row(t).await?.is_some() {
+            headed.insert(t);
         }
     }
+    let (versioned, logged): (Edits, Edits) = edits.into_iter().partition(|e| headed.contains(&e.0));
+    if !logged.is_empty() {
+        defer(s, logged).await?;
+        flush(s).await?;
+    }
+    if versioned.is_empty() {
+        return Ok(());
+    }
+    let _lock = s.locks.lock(headed.iter().copied()).await;
+    let record = fg_store::catalog::RoundRecord { edits: versioned, ..Default::default() };
+    commit(s, &[], record, &headed).await.map(drop)
 }
 
-/// Commits a round of `tables` (locked by the caller) with their deferred edits first, which
-/// apply again in order (row upserts, so idempotent) and go into the tables' manifests.
+/// Applies `edits` (a submit's rows and recipes) to the catalog now, with no store request:
+/// the next round records them in its manifests, else the edit log within `UNRECORDED_FOR`.
+pub(crate) async fn defer(s: &crate::Shared, edits: Edits) -> Result<()> {
+    let full = {
+        let mut q = s.unrecorded.lock().await; // applied and queued in one order
+        s.catalog
+            .commit(&fg_store::catalog::RoundRecord { edits: edits.clone(), ..Default::default() })
+            .await?;
+        q.since.get_or_insert_with(std::time::Instant::now);
+        q.edits.extend(edits);
+        q.edits.len() > UNRECORDED
+    };
+    if full { flush(s).await } else { Ok(()) }
+}
+
+/// Records every unrecorded edit as the next round of the edit log (one PUT).
+pub(crate) async fn flush(s: &crate::Shared) -> Result<()> {
+    let (round, edits) = {
+        let mut q = s.unrecorded.lock().await;
+        if q.edits.is_empty() {
+            return Ok(());
+        }
+        q.since = None;
+        (s.blocks.round().await?, std::mem::take(&mut q.edits))
+    };
+    if let Err(e) = fg_store::snapshot::log(&s.store, &s.catalog, round, &edits).await {
+        let mut q = s.unrecorded.lock().await;
+        q.since.get_or_insert_with(std::time::Instant::now);
+        q.edits.splice(0..0, edits);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Flushes edits unrecorded for `UNRECORDED_FOR`.
+pub(crate) async fn flush_old(s: &crate::Shared) -> Result<()> {
+    let old = s.unrecorded.lock().await.since.is_some_and(|t| t.elapsed() >= UNRECORDED_FOR);
+    if old { flush(s).await } else { Ok(()) }
+}
+
+/// Commits a round of `tables` (locked by the caller) with their unrecorded edits first, and the
+/// project's (jobs, ops, tokens) in its first written table's manifest. They apply again in order
+/// (row upserts, so idempotent).
 pub(crate) async fn commit(
     s: &crate::Shared,
     changes: &[fg_store::tables::Change],
     mut record: fg_store::catalog::RoundRecord,
     tables: &std::collections::BTreeSet<TableId>,
 ) -> Result<u64> {
-    let (mine, rest): (Edits, Edits) =
-        std::mem::take(&mut *s.unrecorded.lock().unwrap()).into_iter().partition(|e| tables.contains(&e.0));
-    s.unrecorded.lock().unwrap().extend(rest);
+    let carrier = changes.first().map(|c| c.table);
+    let (round, mine) = {
+        let mut q = s.unrecorded.lock().await; // the round's number orders it among the log's
+        let rides =
+            |t: &TableId| tables.contains(t) || (carrier.is_some() && *t == fg_store::reconcile::PROJECT);
+        let (mine, rest): (Edits, Edits) =
+            std::mem::take(&mut q.edits).into_iter().partition(|e| rides(&e.0));
+        if rest.is_empty() {
+            q.since = None;
+        }
+        q.edits = rest;
+        (s.blocks.round().await?, mine)
+    };
     let edited: std::collections::BTreeSet<TableId> = mine.iter().chain(&record.edits).map(|e| e.0).collect();
-    record.edits = [mine.clone(), record.edits].concat();
-    match crate::round::commit_round(&s.store, &s.catalog, &s.blocks, changes, record).await {
-        Ok(round) => {
+    let carried =
+        |(t, e): (TableId, _)| (if t == fg_store::reconcile::PROJECT { carrier.unwrap_or(t) } else { t }, e);
+    record.edits = mine.iter().cloned().map(carried).chain(std::mem::take(&mut record.edits)).collect();
+    let record = fg_store::catalog::RoundRecord { round, ..record };
+    match fg_store::tables::commit_with(&s.store, &s.catalog, changes, record).await {
+        Ok(()) => {
             edited.into_iter().for_each(|t| s.facts.forget(t)); // a new metadata version
             Ok(round)
         }
         Err(e) => {
-            s.unrecorded.lock().unwrap().splice(0..0, mine);
+            let mut q = s.unrecorded.lock().await;
+            q.since.get_or_insert_with(std::time::Instant::now);
+            q.edits.splice(0..0, mine);
             Err(e)
         }
     }

@@ -105,8 +105,15 @@ fn rows(xs: &[i64]) -> RecordBatch {
     RecordBatch::try_from_iter(["x", "_pos", "__fg_h"].into_iter().zip(cols)).unwrap()
 }
 #[derive(Default)]
-/// Rows written, records put, and per commit the rows of the last link.
-struct Sunk(Vec<RecordBatch>, Vec<Out>, Vec<usize>);
+/// Rows written, records put, per commit the rows of the last link, and the rows written at
+/// each interval flush (an interval falls due when `.4.0` is notified; `.4.1` tells a flush).
+struct Sunk(
+    Vec<RecordBatch>,
+    Vec<Out>,
+    Vec<usize>,
+    Vec<usize>,
+    Arc<(tokio::sync::Notify, tokio::sync::Notify)>,
+);
 impl Sink for Sunk {
     fn rows(&mut self, batch: RecordBatch) -> BoxFuture<'_, Result<Loc>> {
         let (n, file) = (batch.num_rows() as u32, FileId(self.0.len() as u64 + 1));
@@ -121,6 +128,15 @@ impl Sink for Sunk {
     }
     fn commit(&mut self) -> BoxFuture<'_, Result<()>> {
         self.2.push(self.links().last().map_or(0, |l| l.rows.len()));
+        Box::pin(std::future::ready(Ok(())))
+    }
+    fn due(&mut self) -> BoxFuture<'_, ()> {
+        let due = self.4.clone();
+        Box::pin(async move { due.0.notified().await })
+    }
+    fn flush(&mut self) -> BoxFuture<'_, Result<()>> {
+        self.3.push(self.0.len());
+        self.4.1.notify_one();
         Box::pin(std::future::ready(Ok(())))
     }
 }
@@ -250,6 +266,30 @@ async fn actor_route_calls_retry_per_the_ops_retries() {
         assert_eq!(sink.2, [1].repeat(ok as usize), "committed with the call's log row before replying");
         assert!(sink.0.iter().all(|b| b.column_by_name("_id").is_some()), "log rows have an _id");
     }
+}
+#[tokio::test]
+async fn an_idle_actor_publishes_its_log_rows_at_the_commit_interval() {
+    let op = OpSpec::new("A", Key([4; 16]), "test", "A");
+    let (host, sink) = (Arc::new(Worker::default()), &mut Sunk::default());
+    let due = sink.4.clone();
+    let mut a =
+        crate::actor::Actor::new(op, one("k", Int64Array::from(vec![1])), false, host, Start::default());
+    let ((asks, queue), (tx, reply)) = (mpsc::channel(1), tokio::sync::oneshot::channel());
+    let call = ActorCall { seq: 0, method: "m".into(), body: one("x", Int64Array::from(vec![1])) };
+    asks.send((call, tx)).await.unwrap();
+    let serve = async {
+        a.serve(queue, sink).await.unwrap();
+        sink.3.clone()
+    };
+    let idle = async {
+        reply.await.unwrap();
+        due.0.notify_one();
+        let flushed = tokio::time::timeout(Duration::from_secs(5), due.1.notified()).await;
+        drop(asks);
+        flushed.is_ok()
+    };
+    let (flushed, idle) = tokio::join!(serve, idle);
+    assert!(idle && flushed == [1], "the answered call's log row flushes while the actor waits");
 }
 #[tokio::test]
 async fn links_hold_the_rows_the_worker_consumed() {

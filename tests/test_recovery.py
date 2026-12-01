@@ -71,23 +71,21 @@ def lose_the_host(cluster, *flags: str, clean: bool = False) -> None:
     assert sqlite3.connect(restored).execute("PRAGMA quick_check").fetchone() == ("ok",)
 
 
+def token(cluster, *flags: str, by: str | None = None) -> str:
+    """A new token (a client's, or `--owner`, `--node`) made with token `by`: its secret."""
+    env = {k: v for k, v in cluster.env("owner").items() if k != "FG_STORE"}  # `--cluster` names it
+    if by is not None:
+        env["FG_TOKEN"] = by
+    cmd = [FG, "token", "create", *flags, "--cluster", cluster.clients, "--json"]
+    out = subprocess.run(cmd, check=False, env=env, capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)["secret"]
+
+
 def owner_token(cluster) -> str:
     """Creates the cluster's first tokens: the owner's (returned) and the nodes' (`node_token`)."""
-    env = {k: v for k, v in cluster.env("owner").items() if k != "FG_STORE"}  # `--cluster` names it
-    create = lambda kind, env: subprocess.run(
-        [FG, "token", "create", kind, "--cluster", cluster.clients, "--json"],
-        check=False,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    out = create("--owner", env)
-    assert out.returncode == 0, out.stderr
-    owner = json.loads(out.stdout)["secret"]
-    out = create("--node", {**env, "FG_TOKEN": owner})
-    assert out.returncode == 0, out.stderr
-    cluster.node_token = json.loads(out.stdout)["secret"]
+    owner = token(cluster, "--owner")
+    cluster.node_token = token(cluster, "--node", by=owner)
     return owner
 
 
@@ -121,7 +119,8 @@ def test_fresh_host_restores_from_snapshot_and_readopts_newer_rounds(cluster, mo
     p.table("v", numbers(0, 4))
     job = p.run(t.y).wait(30)
     assert job.status == "succeeded"
-    monkeypatch.setenv("FG_TOKEN", owner_token(cluster))  # tokens survive: no anonymous client from now on
+    owner = owner_token(cluster)
+    monkeypatch.setenv("FG_TOKEN", owner)  # tokens survive: no anonymous client from now on
     cluster.restart("server", "--snapshot-interval", "1h")
     p = cluster.project()
     p.sql("SELECT 1")  # the project's catalog opens, and snapshots as it does
@@ -131,12 +130,15 @@ def test_fresh_host_restores_from_snapshot_and_readopts_newer_rounds(cluster, mo
     t = p.table("t")
     t.append(numbers(3, 5))
     t["y"] = fg.op(triple)(t.x)  # a new recipe
-    assert p.run(t.y).wait(30).status == "succeeded"
+    late = p.run(t.y).wait(30)
+    assert late.status == "succeeded"
     p.table("u", numbers(0, 2))  # a new table
     p.rename("t", "t2")
     p.drop("v")
     p.table("v", numbers(0, 1))  # a dropped name reused
+    client = token(cluster, by=owner)  # a token, in no table's manifest
     lose_the_host(cluster, "--snapshot-interval", "1h")
+    monkeypatch.setenv("FG_TOKEN", client)
     p = cluster.project()
     names = {r["name"] for r in p.sql("SELECT name FROM fg.tables").to_pylist()}
     assert names == {"t2", "u", "v"}, "creates, renames and drops are replayed"
@@ -144,8 +146,8 @@ def test_fresh_host_restores_from_snapshot_and_readopts_newer_rounds(cluster, mo
     q = "SELECT op_key FROM fg.recipes WHERE table_name = 't2' AND \"column\" = 'y' AND current"
     triples = "SELECT op_key FROM fg.ops WHERE name = 'triple'"
     assert p.sql(q).to_pylist() == p.sql(triples).to_pylist() != [], "the newer recipe is current"
-    jobs = p.sql(f"SELECT status FROM fg.jobs WHERE id = '{job.id}'").to_pylist()
-    assert jobs == [{"status": "succeeded"}], "job metadata survives"
+    jobs = p.sql(f"SELECT id, status FROM fg.jobs WHERE id IN ('{job.id}', '{late.id}') ORDER BY id")
+    assert [r["status"] for r in jobs.to_pylist()] == ["succeeded"] * 2, "job rows survive, the later one too"
 
 
 def test_clean_shutdown_takes_a_snapshot(cluster):

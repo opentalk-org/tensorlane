@@ -225,7 +225,14 @@ impl Shared {
                 self.claims.lock().unwrap().retain(|_, (j, _)| *j != job);
                 (record.status, record.finished, record.error) =
                     (JobState::Failed, Some(now()), Some(e.to_string()));
-                let _ = self.catalog.put_job(&record).await;
+                let _ = crate::blocks::defer(
+                    self,
+                    vec![(
+                        fg_store::reconcile::PROJECT,
+                        fg_store::reconcile::CatalogEdit::Job(record.clone()),
+                    )],
+                )
+                .await;
                 return Err(e.into());
             }
         };
@@ -374,8 +381,18 @@ impl Shared {
         if grants.is_empty() {
             (record.status, record.finished) = (JobState::Succeeded, Some(now()));
         }
-        self.catalog.put_job(record).await?;
-        self.catalog.put(&facts::ops(submit, record.id)).await?;
+        let ops = facts::ops(submit, record.id).into_iter();
+        let ops = ops.map(|o| (fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Op(o)));
+        crate::blocks::defer(
+            self,
+            std::iter::once((
+                fg_store::reconcile::PROJECT,
+                fg_store::reconcile::CatalogEdit::Job(record.clone()),
+            ))
+            .chain(ops)
+            .collect(),
+        )
+        .await?;
         Ok(grants)
     }
 

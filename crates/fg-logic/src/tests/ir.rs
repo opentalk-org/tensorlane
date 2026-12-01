@@ -71,6 +71,14 @@ fn selection_expands_unstored_and_stops_at_stored() {
         (set("r.y *r t.u", name), set("t.d", name)),
         "a never stored producer runs"
     );
+    g.column("m", "z", &op("double"), &["x"]);
+    g.targets = set("m.z", target);
+    let sel = g.select_stored(|t| t != "m");
+    assert_eq!(
+        (sel.run, sel.read),
+        (set("m.z m<t", name), set("t.d t.e t.f", name)),
+        "and a never stored writer"
+    );
     let mut g = defs.clone();
     (g.targets, g.groups) = (set("t.e", target), [("g".into(), set("t.d t.e", name))].into());
     assert_eq!((g.select().run, g.select().read), (set("t.d t.e", name), set("", name)), "inner steps run");

@@ -67,8 +67,12 @@ def test_scan_and_sql_reach_read_floor(link, s3, monkeypatch, tmp_path):  # noqa
     assert min(pcts) >= 80
 
 
-def inc(xs: list[int]) -> list[int]:
-    return [x + 1 for x in xs]
+def one(x: int) -> int:
+    return x + 1
+
+
+def inc(xs: range) -> list[int]:
+    return [one(x) for x in xs]
 
 
 def plain(n: int, out: str) -> None:
@@ -84,7 +88,7 @@ def test_per_row_overhead_vs_plain_script(monkeypatch, tmp_path):
     monkeypatch.setenv("FG_NO_REGISTRY", "1")
     p, n = fg.project("speed", store=str(tmp_path / "store")), 200_000
     t = p.table("t", [{"id": i, "x": i} for i in range(n)])
-    t["y"] = fg.op(inc, batch=fg.Batch(max_items=4096))(t.x)
+    t["y"] = fg.op(one)(t.x)
     start = time.perf_counter()
     assert p.run(t).wait().status == "succeeded"
     ours = n / (time.perf_counter() - start)

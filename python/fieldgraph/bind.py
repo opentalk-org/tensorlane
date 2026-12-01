@@ -115,11 +115,16 @@ class Op:
         self.id_field, self.streams, self.concurrency, self.retries = key, streams, concurrency, retries
         self.timeout, self.resume, self.profile, self.params = timeout, resume, profile, params
         self.is_class, self.yields, self.signature = is_class, yields, inspect.Signature(params)
-        self.walk = walker.walk(fn, None if init is None else dict(init))
         form = ["class"] * is_class + ["expand" if yields else "row"] + [f"key={key}"] * yields
         form += [f"stream={','.join(streams)}"] * bool(streams) + [f"resume={resume}"] * (resume is not None)
         form += [f"by={by}"] * (by is not None)
         self.form = " ".join(form).encode()
+
+    @functools.cached_property
+    def walk(self) -> walker.Walk:
+        """The code it reaches, walked at first use (a run or submit), so names defined below the
+        op in its module are found."""
+        return walker.walk(self.fn, None if self.init is None else dict(self.init))
 
     @property
     def entry(self) -> str:

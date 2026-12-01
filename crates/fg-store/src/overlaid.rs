@@ -8,7 +8,6 @@ use arrow_array::{
     Array, ArrayRef, RecordBatch, RecordBatchOptions, StringArray, UInt64Array, new_null_array,
 };
 use arrow_schema::{DataType, SchemaRef};
-use datafusion::arrow::compute::interleave;
 use datafusion::error::{DataFusionError, Result as DfResult};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -138,7 +137,8 @@ fn column(c: &Cells, addr: &UInt64Array, ty: &DataType) -> DfResult<ArrayRef> {
         r.failed.binary_search(&o).is_err().then_some((run + 1, entry))
     };
     let indices: Vec<(usize, usize)> = addr.values().iter().map(|a| pick(*a).unwrap_or((0, 0))).collect();
-    Ok(interleave(&sources, &indices)?)
+    crate::schema::interleave("", &sources, &indices, Some(ty))
+        .map_err(|e| DataFusionError::External(Box::new(e)))
 }
 
 fn lance_error(e: lance::Error) -> Error {

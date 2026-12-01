@@ -1,8 +1,11 @@
 import asyncio
 import os
+import platform
+import textwrap
 
 import numpy as np
 import pytest
+from conftest import run_script
 
 import fieldgraph as fg
 
@@ -168,3 +171,33 @@ def test_seeded_draws_repeat_and_ignore_other_ops(p):
     p.drop("cache:draw")
     assert p.run(t).wait(10).status == "succeeded"
     assert p.get(t.d) == first
+
+
+NO_MEMFD = """\
+import ctypes, struct
+# seccomp: memfd_create (x86_64 nr 319) fails with ENOSYS, as in sandboxes without shared memory
+prog = [(0x20, 0, 0, 0), (0x15, 0, 1, 319), (0x06, 0, 0, 0x00050000 | 38), (0x06, 0, 0, 0x7FFF0000)]
+code = b"".join(struct.pack("HBBI", *f) for f in prog)
+buf = ctypes.create_string_buffer(code)
+fprog = struct.pack("HxxxxxxP", len(prog), ctypes.addressof(buf))
+libc = ctypes.CDLL(None, use_errno=True)
+assert libc.prctl(38, 1, 0, 0, 0) == 0 and libc.prctl(22, 2, ctypes.c_char_p(fprog), 0, 0) == 0
+"""
+
+
+@pytest.mark.embed_only
+@pytest.mark.skipif(platform.machine() != "x86_64", reason="the seccomp filter names the x86_64 syscall")
+def test_unix_socket_link_when_shared_memory_is_off(reopen, tmp_path):
+    script = (
+        NO_MEMFD
+        + reopen
+        + textwrap.dedent("""\
+        def triple(x: int) -> int:
+            return 3 * x
+
+        t = p.table("t", [{"id": str(i), "x": i} for i in range(5)])
+        t["y"] = fg.op(triple)(t.x)
+        print(p.run(t.y).wait(60).status, p.get(t.y))
+        """)
+    )
+    assert run_script(script, tmp_path).split("\n")[-2] == "succeeded [0, 3, 6, 9, 12]"

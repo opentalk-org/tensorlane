@@ -2,7 +2,7 @@
 //!
 //! - `Null` widens to any type.
 //! - Integers widen to `Int64` and, mixed with floats, to `Float64`; floats never narrow back.
-//! - Structs widen field by field; a field only one side has is nullable.
+//! - Structs widen field by field; a field only one side has is nullable; lists by their items.
 //! - Anything else (string vs int) conflicts.
 
 use arrow_array::{Array, ArrayRef, StructArray, new_null_array};
@@ -23,6 +23,11 @@ pub fn widen(column: &str, a: &DataType, b: &DataType) -> Result<DataType> {
         (Null, t) | (t, Null) => t.clone(),
         (a, b) if int(a) && int(b) => Int64,
         (a, b) if (int(a) || a.is_floating()) && (int(b) || b.is_floating()) => Float64,
+        (List(a), List(b)) => List(Arc::new(Field::new(
+            a.name(),
+            widen(&format!("{column}[]"), a.data_type(), b.data_type())?,
+            true,
+        ))),
         (Struct(a), Struct(b)) => {
             let mut fields: Vec<Field> = vec![];
             for f in a.iter().chain(b.iter()) {
@@ -68,6 +73,26 @@ pub fn cast(column: &str, values: &dyn Array, to: &DataType) -> Result<ArrayRef>
     out.map_err(|e| {
         Error::Invalid(format!("column {column}: a {} value does not fit {to}: {e}", values.data_type()))
     })
+}
+
+/// The rows `picks` (`(array, row)`) of `arrays`, read as `to`, or else as the type they widen to:
+/// cells of one column written in several calls or rounds may hold an int and a float.
+pub fn interleave(
+    column: &str,
+    arrays: &[&dyn Array],
+    picks: &[(usize, usize)],
+    to: Option<&DataType>,
+) -> Result<ArrayRef> {
+    use lance::deps::datafusion::arrow::compute::interleave;
+    let ty = match to {
+        Some(t) => t.clone(),
+        None => arrays.iter().try_fold(DataType::Null, |t, a| widen(column, &t, a.data_type()))?,
+    };
+    if arrays.iter().all(|a| a.data_type() == &ty) {
+        return Ok(interleave(arrays, picks)?);
+    }
+    let cast: Vec<ArrayRef> = arrays.iter().map(|a| cast(column, *a, &ty)).collect::<Result<_>>()?;
+    Ok(interleave(&cast.iter().map(|a| a.as_ref()).collect::<Vec<_>>(), picks)?)
 }
 
 /// `t` in the form `DataType::from_str` parses: its fields' metadata (the codec's tags) dropped,

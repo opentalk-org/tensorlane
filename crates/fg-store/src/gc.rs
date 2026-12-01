@@ -126,8 +126,14 @@ pub async fn sweep(store: &Store, catalog: &Catalog, plan: &GcPlan) -> Result<Gc
             (marked, on!(catalog, p => sqlx::query_as(sql).fetch_all(p).await).ctx("catalog")?)
         }
     };
-    let tables = catalog.tables().await?;
-    let tables = tables.iter().filter(|t| plan.target.as_ref().is_none_or(|n| *n == t.name));
+    // Dropped tables too: their versions stay readable only until retention.
+    let all = "SELECT * FROM tables ORDER BY id";
+    let tables: Vec<fg_model::record::Table> =
+        on!(catalog, p => sqlx::query_as(all).fetch_all(p).await).ctx("catalog")?;
+    let named = |t: &&fg_model::record::Table| {
+        plan.target.as_ref().is_none_or(|n| *n == t.name && t.dropped.is_none())
+    };
+    let tables = tables.iter().filter(named);
     let (mut report, mut paths, mut forget) = (GcReport::default(), vec![], vec![]);
     for t in tables {
         let versions = catalog.versions(t.id).await?;

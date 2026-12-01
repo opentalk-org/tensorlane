@@ -267,6 +267,23 @@ async fn calls(actors: &Actors, stream: &Stream, name: &str, ticket: &str) -> Re
     forwarded.and(replied)
 }
 
+impl Node {
+    /// `fg worker start NAME`: one idle `lang` worker named `name` from now on, shown in
+    /// `fg.workers` before any job and spared by the idle reaper, until `fg worker stop`.
+    pub async fn keep_worker(&self, lang: &str, name: &str) -> Result<()> {
+        self.procs.keep(name);
+        let hidden = self.host.guard.hidden();
+        let launch = crate::env::Launch { name: Some(name.into()), hidden, ..Default::default() };
+        self.procs.give(self.procs.take_in(lang, &launch).await?);
+        Ok(())
+    }
+
+    /// Whether it was drained (`fg cluster rm`, or `fg worker stop` of its hand-started worker).
+    pub fn stopped(&self) -> bool {
+        *self.host.stop.borrow()
+    }
+}
+
 #[cfg(test)]
 #[path = "tests/serve.rs"]
 mod tests;

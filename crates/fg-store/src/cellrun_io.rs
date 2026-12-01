@@ -4,6 +4,7 @@
 //! values, in any table: a value is stored once.
 
 use crate::Ctx;
+use crate::schema::interleave;
 use crate::tables::{self, FileKind, FileRef, VERSION, file_path, open, read_file};
 use crate::{lancefile::Decoded, objstore::Sink, objstore::Store};
 use arrow_array::cast::AsArray;
@@ -16,7 +17,7 @@ use fg_model::formats::{self, CELLRUN_META, CellRun, Loc};
 use fg_model::ids::{FileId, Key, RowAddr, TableId};
 use fg_model::record::{Coverage, File};
 use fg_model::{Error, Result};
-use lance::deps::datafusion::arrow::compute::{concat, interleave, nullif};
+use lance::deps::datafusion::arrow::compute::{concat, nullif};
 use lance_io::ReadBatchParams;
 use lance_io::object_writer::WriteResult;
 use object_store::path::Path;
@@ -327,7 +328,8 @@ async fn read_entries(store: &Store, f: &File, only: Option<&[u32]>) -> Result<C
             (s + 1, sources[s].1.binary_search(&rows.value(e)).expect("read"))
         }
     };
-    run.values = interleave(&values, &(0..batch.num_rows()).map(pick).collect::<Vec<_>>())?;
+    run.values =
+        interleave(&run.column, &values, &(0..batch.num_rows()).map(pick).collect::<Vec<_>>(), None)?;
     Ok(run)
 }
 
@@ -360,7 +362,7 @@ pub fn gather(
     picked: &[(u32, (usize, usize))],
 ) -> Result<CellRun> {
     let values: Vec<&dyn Array> = runs.iter().map(|r| r.values.as_ref()).collect();
-    let values = interleave(&values, &picked.iter().map(|p| p.1).collect::<Vec<_>>())?;
+    let values = interleave(column, &values, &picked.iter().map(|p| p.1).collect::<Vec<_>>(), None)?;
     let failed =
         picked.iter().filter(|(_, (r, e))| runs[*r].failed.binary_search(&runs[*r].offsets[*e]).is_ok());
     let run = CellRun {

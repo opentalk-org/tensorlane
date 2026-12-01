@@ -7,7 +7,6 @@ use crate::{ControlAnswer, Shared};
 use arrow_array::RecordBatch;
 use fg_model::ids::{JobId, TableId};
 use fg_model::record::{JobState, TableKind};
-use fg_model::rpc::TokenKind;
 use fg_model::wire::{Reply, Rpc};
 use fg_model::{Error, Result};
 use fg_store::sql::{self, Params};
@@ -53,13 +52,7 @@ async fn edit_rows(s: &Shared, batches: Vec<RecordBatch>) -> Result<RecordBatch>
 
 /// SQL parameters: JSON `null`, an array (positional) or an object (named).
 pub fn params(json: &str) -> Result<Params> {
-    let bad = |e: &dyn std::fmt::Display| Error::Invalid(format!("SQL parameters {json:?}: {e}"));
-    match serde_json::from_str(if json.is_empty() { "null" } else { json }).map_err(|e| bad(&e))? {
-        serde_json::Value::Null => Ok(Params::None),
-        serde_json::Value::Array(a) => Ok(Params::Positional(a)),
-        serde_json::Value::Object(o) => Ok(Params::Named(o)),
-        other => Err(bad(&format!("{other} is not an array or object"))),
-    }
+    Params::from_json(json)
 }
 
 /// The SQL and parameters of a client query (`Rpc::Sql`, `Rpc::Get`); `None` for other requests.
@@ -272,7 +265,11 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             reply(Reply::Done)
         }
         Rpc::ProjectRm { .. } => later("removing projects", 2),
-        Rpc::WorkerStop { .. } | Rpc::Upgrade { .. } => later("worker control and updates", 2),
+        Rpc::WorkerStop { name } => {
+            s.stop_workers(&name).await?;
+            reply(Reply::Done)
+        }
+        Rpc::Upgrade { .. } => later("cluster updates", 2),
         Rpc::Progress { job } => rows(vec![s.progress(job)]),
         Rpc::Diagram { ir } => {
             let plan = crate::facts::plan(&s.store, &s.catalog, &s.facts, &ir, &Default::default()).await?;

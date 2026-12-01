@@ -55,7 +55,7 @@ impl Shared {
         }
         let t = table.id;
         table.index_cols = serde_json::to_string(index).expect("names serialize");
-        self.catalog.put(&[table]).await?;
+        crate::blocks::edit(self, vec![(t, fg_store::reconcile::CatalogEdit::Table(table))]).await?;
         self.maintain([t].into()).await;
         Ok(())
     }

@@ -21,8 +21,8 @@ from pathlib import Path
 S = 10  # rows of the second input `s`
 
 
-def inc(xs: list[int]) -> list[int]:
-    return [x + 1 for x in xs]
+def one(x: int) -> int:
+    return x + 1
 
 
 def kids(x: int) -> Iterator[dict]:
@@ -120,7 +120,7 @@ def define(shape: str, p, n: int, tmp: Path):
         a = p.actor("acc", fg.op(Acc))
         return lambda: [c.result() for c in list(map(a.add, [1] * n))]
     if shape == "follow":
-        t["y"] = fg.op(inc, batch=fg.Batch(max_items=4096))(t.x)
+        t["y"] = fg.op(one)(t.x)
         p.run(t.y).wait()
         job = p.run(t.y, follow=True)
         done = lambda: sum(r["done"] for r in job.progress().to_pylist())
@@ -139,7 +139,7 @@ def define(shape: str, p, n: int, tmp: Path):
         b["head"] = fg.op(head)(b.f)
         return run(b.head)
     targets = {
-        "row": lambda: t.__setitem__("y", fg.op(inc, batch=fg.Batch(max_items=4096))(t.x)) or t,
+        "row": lambda: t.__setitem__("y", fg.op(one)(t.x)) or t,
         "expand": lambda: p.table("o", fg.op(kids)(t.x)),
         "reduce": lambda: fg.op(total)(t),
         "stream": lambda: p.table("o", fg.op(pairs)(t)),
@@ -204,7 +204,7 @@ def work(shape: str, ids: list[str], xs: list[int], ks: list[str]):
     recs = lambda: ({"id": i, "x": x, "k": k} for i, x, k in zip(ids, xs, ks, strict=True))
     acc = Acc()
     return {
-        "row": lambda: inc(xs),
+        "row": lambda: [one(x) for x in xs],
         "expand": lambda: list(chain.from_iterable(map(kids, xs))),
         "reduce": lambda: total(recs()),
         "stream": lambda: list(pairs(recs())),
@@ -217,7 +217,7 @@ def work(shape: str, ids: list[str], xs: list[int], ks: list[str]):
         "set_view": lambda: Counter(ks),
         "row_view": lambda: [x * 2 for x in xs],
         "live_join": lambda: [(i, x, s[int(k[1:]) % S]["x"]) for i, x, k in zip(ids, xs, ks, strict=True)],
-        "follow": lambda: inc(xs),
+        "follow": lambda: [one(x) for x in xs],
         "by": lambda: list(running(recs())),
         "ranks": lambda: list(ranked(iter(xs))),
         "batch": lambda: halves(xs[:1024]) + halves(xs[1024:2048]),

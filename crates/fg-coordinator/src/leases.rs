@@ -42,6 +42,8 @@ pub(crate) struct NodeRef {
     pub(crate) listed: bool,
     /// The workers `fg.workers` shows: set only once their rows land.
     pub(crate) workers: Vec<fg_model::wire::WorkerState>,
+    /// Its `node` stream, once it said hello: control commands (`Scale`) go there.
+    pub(crate) control: Option<Arc<Stream>>,
 }
 
 /// A granted lease: where it runs and its stream. The lease is kept for a relet.
@@ -112,6 +114,7 @@ impl Fleet {
             silent: false,
             listed: false,
             workers: vec![],
+            control: None,
         };
         self.nodes.insert(self.next, node);
         self.next
@@ -278,18 +281,12 @@ impl Shared {
         // On an error the node is going: its accept loop ends and fences the gen.
         if let Ok(stream) = opened {
             // The lease names its table's followers; those of the other tables it writes follow.
-            let others = {
-                let mut fleet = self.fleet.lock().unwrap();
-                let held = fleet.leases.get_mut(&g).map(|held| {
-                    held.stream = Some(stream.clone());
-                    crate::facts::writes(&held.lease)
-                });
-                let others = held.unwrap_or_default().into_iter().filter(|t| *t != table);
-                others.map(|table| Followers { table, followers: fleet.followers(table) }).collect::<Vec<_>>()
-            };
-            for f in others.into_iter().filter(|f| !f.followers.is_empty()) {
-                let _ = stream.send(Msg::Followers(f)).await;
+            let mut others = BTreeSet::new();
+            if let Some(held) = self.fleet.lock().unwrap().leases.get_mut(&g) {
+                held.stream = Some(stream.clone());
+                others.extend(crate::facts::writes(&held.lease).into_iter().filter(|t| *t != table));
             }
+            self.send_followers(&others).await;
             tokio::spawn(lease_stream(self.clone(), stream));
         }
     }

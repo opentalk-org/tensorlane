@@ -7,6 +7,9 @@
 //!   link's read version restarts from link 0 in its stored block (correct, not minimal).
 //! - Blobs are found in packs (`blobs_in`), which also serves a client's `GetBlob` and `blob/` streams
 //!   (`serve_blobs`), answered as a node answers its peers.
+//! - `run(..., blobs=)` sends its files (the bundle) as request rows `hash`, `bytes`: each blob not
+//!   stored yet becomes a pack of its own with a `packs` row (no table), so GC keeps it and a lease's
+//!   `Env.bundle_at` points at it.
 
 use crate::Shared;
 use arrow_array::{Array, ArrayRef, BinaryArray, RecordBatch, cast::AsArray};
@@ -81,6 +84,8 @@ fn record(l: LinkRow) -> Result<LinkRecord> {
     })
 }
 
+const BLOBS: usize = 1024;
+
 /// Which packs `Shared::blobs_in` searches.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Packs {
@@ -91,6 +96,58 @@ pub(crate) enum Packs {
 }
 
 impl Shared {
+    /// Stores the blobs of a run's request rows (`hash` text, `bytes` binary) that no pack holds.
+    pub(crate) async fn put_blobs(&self, rows: &[RecordBatch]) -> Result<()> {
+        use fg_deps_dylib::fg_deps::bytes::Bytes;
+        use fg_store::blobs::{self, PackWriter};
+        for b in rows.iter().filter(|b| b.num_rows() > 0) {
+            let hashes = b.column_by_name("hash").and_then(|c| c.as_string_opt::<i32>());
+            let bytes = b.column_by_name("bytes").and_then(|c| c.as_binary_opt::<i64>());
+            let (Some(hashes), Some(bytes)) = (hashes, bytes) else {
+                return Err(Error::Invalid(
+                    "run blobs are rows of `hash` utf8 and `bytes` large_binary".into(),
+                ));
+            };
+            for (hash, data) in hashes.iter().zip(bytes.iter()) {
+                let (Some(hash), Some(data)) = (hash, data) else { continue };
+                if blobs::hash(data) != hash {
+                    return Err(Error::Invalid(format!("blob {hash} does not hash to its name")));
+                }
+                if self.blob_at(hash).await?.is_some() {
+                    continue;
+                }
+                let id = fg_model::ids::FileId(self.blocks.files(1).await?.start);
+                let mut pack = PackWriter::new(id);
+                pack.push(blobs::key(hash)?, Bytes::copy_from_slice(data));
+                let p = pack.finish(&self.store).await?;
+                let (size, tail_start, tail_end) = (p.size, p.tail.start, p.tail.end);
+                let row =
+                    fg_model::fleet::Pack { id, table_id: None, size, tail_start, tail_end, version: 0 };
+                crate::blocks::defer(
+                    self,
+                    vec![(fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Pack(row))],
+                )
+                .await?;
+                let span = fg_model::formats::Span { pack: id, off: 0, len: data.len() as u64 };
+                self.remember_blob(hash, fg_model::formats::blob_at(span));
+            }
+        }
+        Ok(())
+    }
+
+    /// Where blob `hash` sits among the client packs (no table), newest first.
+    pub(crate) async fn blob_at(&self, hash: &str) -> Result<Option<[u8; 16]>> {
+        Ok(self.blobs_in(&[hash], Packs::Client).await?.pop().flatten())
+    }
+
+    pub(crate) fn remember_blob(&self, hash: &str, at: [u8; 16]) {
+        let mut known = self.blobs.lock().unwrap();
+        if known.len() >= BLOBS {
+            known.clear();
+        }
+        known.insert(hash.to_owned(), at);
+    }
+
     /// `rows` with each blob cell (`formats::is_blob`) that names no pack located among the
     /// client packs, so a node reads it in one ranged GET.
     pub(crate) async fn located(&self, rows: RecordBatch) -> Result<RecordBatch> {

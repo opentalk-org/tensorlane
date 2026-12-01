@@ -27,8 +27,12 @@ fn root() -> Command {
         .arg(Arg::new("policy").long("policy"))
         .arg(Arg::new("memory").long("memory"))
         .arg(Arg::new("check").long("check").action(ArgAction::SetTrue));
+    let start = Command::new("start")
+        .about("Start a worker by hand: a node that runs only NAME's ops, until `fg worker stop NAME`")
+        .arg(Arg::new("name").required(true))
+        .arg(Arg::new("connect").long("connect").env("FG_CLUSTER").required(true));
     let fg = Command::new("fg").version(env!("CARGO_PKG_VERSION")).subcommand_required(true);
-    cli::commands(fg.subcommand(server).subcommand(node))
+    cli::commands(fg.subcommand(server).subcommand(node)).mut_subcommand("worker", |w| w.subcommand(start))
 }
 
 fn main() {
@@ -52,7 +56,11 @@ async fn run(m: &ArgMatches) -> Result<i32> {
             missing.iter().for_each(|d| println!("missing: {d}"));
             Ok(i32::from(!missing.is_empty()))
         }
-        Some(("node", n)) => node(n).await.map(|()| 0),
+        Some(("node", n)) => node(n, None).await.map(|()| 0),
+        Some(("worker", w)) if w.subcommand_name() == Some("start") => {
+            let start = w.subcommand_matches("start").expect("start");
+            node(start, start.get_one::<String>("name").cloned()).await.map(|()| 0)
+        }
         _ => client(m).await,
     }
 }
@@ -214,21 +222,19 @@ fn interval(text: &str) -> Result<std::time::Duration> {
 }
 
 /// `fg node`: serves the projects of the cluster at `--connect`, reading their data under
-/// `FG_STORE`.
-async fn node(m: &ArgMatches) -> Result<()> {
+/// `FG_STORE`, else where the server keeps them; `fg worker start NAME` (`hand`) runs one serving only worker NAME.
+async fn node(m: &ArgMatches, hand: Option<String>) -> Result<()> {
     let addr =
         m.get_one::<String>("connect").ok_or_else(|| Error::Invalid("--connect is required".into()))?;
-    let store =
-        std::env::var("FG_STORE").map_err(|_| Error::Invalid("FG_STORE names the node's store".into()))?;
     let dir = home().join(".cache").join("fieldgraph").join("node");
-    let policy = match m.get_one::<String>("policy") {
+    let policy = match m.try_get_one::<String>("policy").ok().flatten() {
         Some(f) => {
             Some(std::fs::read_to_string(f).map_err(|e| Error::Invalid(format!("--policy {f}: {e}")))?)
         }
         None => None,
     };
     fg_node::Guard::node(policy.as_deref())?; // a bad policy fails before the node joins
-    projects::node(addr, &store, dir, policy).await
+    projects::node(addr, std::env::var("FG_STORE").ok(), dir, policy, hand).await
 }
 
 fn home() -> PathBuf {

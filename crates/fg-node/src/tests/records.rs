@@ -65,3 +65,40 @@ fn an_opened_secret_is_a_constant_its_call_records_name_but_never_show() -> Resu
     assert_eq!(text, "{k: secret:api}", "the record names the secret, not its value");
     Ok(())
 }
+
+#[test]
+fn a_cells_log_lines_become_fg_logs_rows_by_op_and_wait_for_both_end_marks() -> Result<()> {
+    use crate::procs::{LogLine, Shared};
+    let line = |call: &str, stream, text: &str| LogLine {
+        call: Some(call.into()),
+        worker: "w".into(),
+        process: 7,
+        time: 10,
+        stream,
+        line: text.into(),
+    };
+    let shared = Shared::default();
+    for l in [line("K", "stdout", "hi"), line("other", "stdout", "not ours"), line("K", "end", "")] {
+        shared.log(l);
+    }
+    let op = OpSpec::new("loud", Key([7; 16]), "python", "m:loud");
+    let call = CallRecord { key: Key([9; 16]), attempt: 1, rows: (1, 1), at: (10, 20), ok: true };
+    let key = Key([9; 16]).to_string();
+    shared.log(line(&key, "stderr", "oops"));
+    shared.log(line(&key, "end", ""));
+    let mut logs = Logs::default();
+    logs.expect(&calls(&op, &CallArgs(vec![]), &[call])?.expect("one record"))?;
+    let got = logs.take(&shared)?.expect("our line");
+    let text = |c: &str, i| array_value_to_string(got.column_by_name(c).unwrap(), i).unwrap();
+    assert_eq!(got.num_rows(), 1, "only the lines of this driver's calls, never the end marks");
+    assert_eq!(
+        (text("op", 0), text("stream", 0), text("line", 0), text("process", 0)),
+        ("loud".into(), "stderr".into(), "oops".into(), "7".into())
+    );
+    assert!(!logs.done(), "one of its two streams has not ended yet");
+    shared.log(line(&key, "end", ""));
+    assert!(logs.take(&shared)?.is_none() && logs.done());
+    assert_eq!(shared.logs.lock().unwrap().len(), 3, "other calls' lines stay for their drivers");
+    fg_store::system::dataset_rows(fg_store::system::LOGS, &got, fg_model::ids::JobId(5), (1, 0))?;
+    Ok(())
+}

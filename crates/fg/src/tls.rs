@@ -91,11 +91,14 @@ pub(crate) struct Identity {
     pub(crate) ip: String,
     pub(crate) cert: String,
     pub(crate) key: String,
+    /// The cluster's store root: a node without `FG_STORE` reads projects there.
+    pub(crate) store: String,
 }
 
 impl Identity {
     pub(crate) fn to_json(&self) -> String {
-        serde_json::json!({"ip": self.ip, "cert": self.cert, "key": self.key}).to_string()
+        serde_json::json!({"ip": self.ip, "cert": self.cert, "key": self.key, "store": self.store})
+            .to_string()
     }
 
     pub(crate) fn from_json(text: &str) -> Result<Identity> {
@@ -104,7 +107,7 @@ impl Identity {
         let field = |k: &str| {
             v[k].as_str().map(str::to_owned).ok_or_else(|| Error::Failed(format!("node identity: no {k}")))
         };
-        Ok(Identity { ip: field("ip")?, cert: field("cert")?, key: field("key")? })
+        Ok(Identity { ip: field("ip")?, cert: field("cert")?, key: field("key")?, store: field("store")? })
     }
 
     /// The TLS a data port at this identity serves, and that the node joins projects with,

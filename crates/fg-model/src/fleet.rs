@@ -31,7 +31,7 @@ pub struct Op {
     pub defined: Time,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
+#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow, serde::Serialize, serde::Deserialize)]
 pub struct Keep {
     pub op_key: Key,
     pub kept_key: Key,
@@ -39,7 +39,7 @@ pub struct Keep {
 }
 
 /// `rank` is unique per table and never reused.
-#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
+#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow, serde::Serialize, serde::Deserialize)]
 pub struct Writer {
     pub table_id: TableId,
     pub name: String,
@@ -95,7 +95,7 @@ pub struct ValueRow {
     pub committed: Time,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
+#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow, serde::Serialize, serde::Deserialize)]
 pub struct Pack {
     pub id: FileId,
     pub table_id: Option<TableId>,
@@ -158,7 +158,7 @@ pub struct Worker {
 }
 
 /// `kind`: client, node or owner; `hosts` JSON.
-#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
+#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow, serde::Serialize, serde::Deserialize)]
 pub struct Token {
     pub id: String,
     pub kind: String,
@@ -170,7 +170,7 @@ pub struct Token {
     pub revoked: Option<Time>,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
+#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow, serde::Serialize, serde::Deserialize)]
 pub struct Secret {
     pub org: String,
     pub name: String,
@@ -179,7 +179,7 @@ pub struct Secret {
     pub created: Time,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
+#[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow, serde::Serialize, serde::Deserialize)]
 pub struct StoreRow {
     pub org: String,
     pub target: String,

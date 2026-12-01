@@ -22,8 +22,9 @@ use crate::batcher::Policy;
 use crate::cell::ADDR;
 use crate::drivers::under;
 use crate::engine::{Driver, Event, InputSpec, Sink};
-use crate::parents::{Fill, Parents, Placed, Reuse};
+use crate::parents::{Fill, Parents, Placed};
 use crate::procs::Slots;
+use crate::reuse::Reuse;
 use crate::stamp::{self, Head};
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
@@ -92,8 +93,11 @@ pub(crate) struct Expand {
     /// The output table and its Lance version at the lease start: children committed before.
     output: Option<(TableId, u64)>,
     reuse: Reuse,
-    /// Chunks waiting to share a fragment.
+    /// Chunks waiting to share a fragment, and since when.
     fill: Fill,
+    since: Option<std::time::Instant>,
+    /// Notified by each parent output.
+    wake: Arc<tokio::sync::Notify>,
 }
 
 /// The next output of any open parent (by index), `None` once that parent ended: a slow parent
@@ -121,7 +125,8 @@ impl Expand {
         let parents = Arc::new(Parents { spec, slots, policy });
         let (permits, tasks, open) =
             (Arc::new(Semaphore::new(in_flight.max(1))), JoinSet::new(), VecDeque::new());
-        Expand { parents, permits, tasks, open, ended: vec![], output, reuse, fill: Fill::default() }
+        let (fill, since, wake) = (Fill::default(), None, Arc::new(tokio::sync::Notify::new()));
+        Expand { parents, permits, tasks, open, ended: vec![], output, reuse, fill, since, wake }
     }
 
     /// Takes an output of open parent `i`; `None` closes it.
@@ -136,6 +141,7 @@ impl Expand {
                 if !self.fill.fits(&rows) {
                     self.flush(sink).await?;
                 }
+                self.since = self.since.or_else(|| Some(std::time::Instant::now()));
                 if self.fill.push(parent, first, rows) {
                     self.flush(sink).await?;
                 }
@@ -203,6 +209,7 @@ impl Expand {
 
     /// Writes the chunks waiting in `fill` and adds each to its parent's chunks.
     async fn flush(&mut self, sink: &mut Sink) -> Result<()> {
+        self.since = None;
         for (pos, chunk) in self.fill.flush(sink).await? {
             let open = self.open.iter_mut().find(|o| o.pos == pos).map(|o| &mut o.chunks);
             let chunks = open.or_else(|| self.ended.iter_mut().rev().find(|e| e.0 == pos).map(|e| &mut e.1));
@@ -227,10 +234,11 @@ impl Expand {
             });
             match ready {
                 Some(out) => self.take(out, sink).await?,
-                None if all && !self.open.is_empty() => {
-                    let out = next(&mut self.open).await;
-                    self.take(out, sink).await?
-                }
+                // Waiting for the last parents, what the others sent still commits each interval.
+                None if all && !self.open.is_empty() => tokio::select! {
+                    out = next(&mut self.open) => self.take(out, sink).await?,
+                    _ = sink.due() => (self.flush(sink).await?, sink.publish(Round::Interval).await?).1,
+                },
                 None => return Ok(()),
             }
         }
@@ -302,6 +310,7 @@ impl Driver for Expand {
                 };
                 let (tx, rx) = mpsc::channel(AHEAD);
                 let (pos, call, at, parents) = (head.pos.clone(), head.call, head.at, self.parents.clone());
+                let tx = crate::parents::Tx(tx, self.wake.clone());
                 let task = self.tasks.spawn(async move {
                     let done = crate::parents::parent(&parents, row, head, &tx).await;
                     drop(permit);
@@ -313,11 +322,25 @@ impl Driver for Expand {
         })
     }
 
+    /// On a parent's output or the commit interval: takes what the parents sent; chunks waiting to
+    /// share a fragment are written once they waited an interval.
     fn round<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.drain(sink, false).await?;
-            self.flush(sink).await
+            match self.since.is_some_and(|t| t.elapsed() >= sink.tick.period()) {
+                true => self.flush(sink).await,
+                false => Ok(()),
+            }
         })
+    }
+
+    fn idle(&self) -> bool {
+        self.open.is_empty()
+    }
+
+    fn wake_on(&mut self, wake: Arc<tokio::sync::Notify>) -> bool {
+        self.wake = wake;
+        true
     }
 
     fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
