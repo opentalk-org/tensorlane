@@ -176,6 +176,24 @@ pub(crate) async fn define_writer(
     catalog.put(&[w]).await
 }
 
+/// The saved writers of table `id` that carry their graph.
+async fn saved(catalog: &Catalog, id: TableId) -> Result<Vec<Writer>> {
+    let filter = Some("table_id = $1 AND dropped IS NULL AND ir IS NOT NULL".into());
+    catalog
+        .rows::<Writer>(fg_model::record::Query { filter, binds: vec![id.0.into()], ..Default::default() })
+        .await
+}
+
+/// Adds saved writer `w` of `table` and the graph that makes its source; the tables that graph names.
+fn add(graph: &mut GraphSpec, table: &str, w: Writer) -> Result<Vec<String>> {
+    let saved = GraphSpec::decode(w.ir.as_deref().unwrap_or_default().as_bytes())?.nodes;
+    let tables = saved.keys().filter_map(Name::table).chain([table]).map(String::from).collect();
+    saved.into_iter().for_each(|(n, node)| _ = graph.nodes.entry(n).or_insert(node));
+    let node = Node::Writer { column: w.column_name, rank: None };
+    graph.nodes.insert(Name::Writer { table: table.to_owned(), source: w.source }, node);
+    Ok(tables)
+}
+
 /// `ir` with its writer of `table` from `source`, and `table`'s other saved writers, so planning
 /// it compares their column types at definition.
 pub(crate) async fn with_writers(
@@ -186,14 +204,10 @@ pub(crate) async fn with_writers(
     let mut graph = GraphSpec::decode(ir)?;
     let name = Name::Writer { table: table.to_owned(), source: source.to_owned() };
     graph.nodes.insert(name, Node::Writer { column, rank: None });
-    let Some(id) = catalog.table_id(table).await? else { return Ok(ir.to_vec()) };
-    let filter = Some("table_id = $1 AND dropped IS NULL AND ir IS NOT NULL".into());
-    let q = fg_model::record::Query { filter, binds: vec![id.0.into()], ..Default::default() };
-    for w in catalog.rows::<Writer>(q).await?.into_iter().filter(|w| w.source != source) {
-        let saved = GraphSpec::decode(w.ir.as_deref().unwrap_or_default().as_bytes())?.nodes;
-        saved.into_iter().for_each(|(n, node)| _ = graph.nodes.entry(n).or_insert(node));
-        let node = Node::Writer { column: w.column_name, rank: None };
-        graph.nodes.insert(Name::Writer { table: table.to_owned(), source: w.source }, node);
+    if let Some(id) = catalog.table_id(table).await? {
+        for w in saved(catalog, id).await?.into_iter().filter(|w| w.source != source) {
+            add(&mut graph, table, w)?;
+        }
     }
     Ok(graph.encode())
 }
@@ -213,23 +227,17 @@ pub(crate) async fn writers(catalog: &Catalog, graph: &mut GraphSpec, meta: &mut
         let written = graph.nodes.keys().any(|n| matches!(n, Name::Writer { table, .. } if *table == t));
         let Some(id) = catalog.table_id(&t).await?.filter(|_| !written) else { continue };
         if catalog.head(id).await?.is_none() {
-            let filter = Some("table_id = $1 AND dropped IS NULL AND ir IS NOT NULL".into());
-            let q = fg_model::record::Query { filter, binds: vec![id.0.into()], ..Default::default() };
-            found.extend(catalog.rows::<Writer>(q).await?.into_iter().map(|w| (t.clone(), w)));
+            found.extend(saved(catalog, id).await?.into_iter().map(|w| (t.clone(), w)));
         }
     }
     if found.is_empty() {
         return Ok(false);
     }
     for (table, w) in found {
-        let saved = GraphSpec::decode(w.ir.as_deref().unwrap_or_default().as_bytes())?.nodes;
-        let tables: Vec<String> =
-            saved.keys().filter_map(Name::table).chain([&table[..]]).map(String::from).collect();
-        meta.bundles.extend(w.bundle.iter().flat_map(|b| tables.iter().map(|t| (t.clone(), b.clone()))));
-        saved.into_iter().for_each(|(n, node)| _ = graph.nodes.entry(n).or_insert(node));
-        graph.targets.insert(fg_logic::ir::Target::Table(table.clone()));
-        let node = Node::Writer { column: w.column_name, rank: None };
-        graph.nodes.insert(Name::Writer { table, source: w.source }, node);
+        let bundle = w.bundle.clone();
+        let tables = add(graph, &table, w)?;
+        meta.bundles.extend(bundle.iter().flat_map(|b| tables.iter().map(|t| (t.clone(), b.clone()))));
+        graph.targets.insert(fg_logic::ir::Target::Table(table));
     }
     Box::pin(writers(catalog, graph, meta)).await.map(|_| true) // what the added writers read in turn
 }
