@@ -78,6 +78,10 @@ async fn a_compaction_yields_to_a_user_lease_granted_over_its_fragments() {
     let Work::System(SystemOp::Compact { fragments }) = &compaction.work else { panic!("{compaction:?}") };
     let gens = [(compaction.generation, t)];
     assert!(c.0.yields(&gens).await.is_empty(), "alone, it commits");
+    // A job still planning (it claims a column of t, with no lease yet) may lease any fragment.
+    c.0.claims.lock().unwrap().insert((t, "y".into()), (JobId(50), fg_model::ids::Key::default()));
+    assert_eq!(c.0.yields(&gens).await, [compaction.job], "it yields to a job still planning");
+    c.0.claims.lock().unwrap().clear();
     // A user lease over one of its fragments, granted while it runs.
     let mut user = Lease::new(JobId(99), GenId(999), t, Work::Graph(vec![]), 0..0);
     user.region.fragments = Some(vec![fragments[0]]);

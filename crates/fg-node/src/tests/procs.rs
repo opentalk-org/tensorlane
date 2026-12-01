@@ -112,4 +112,11 @@ async fn slots_give_their_workers_back_while_still_shared() {
     let _in_flight = slots.clone(); // a clone a finished lease still holds
     let back: Vec<(u32, bool)> = slots.release().await.into_iter().map(|(w, up)| (w.pid(), up)).collect();
     assert_eq!(back, [(pid, true)]);
+    // A worker still in a call (a cancelled lease) never goes back to the pool.
+    let w = procs.take("t").await.unwrap();
+    let start: Start = Box::new(|| Box::pin(async { Err(Error::Invalid("no respawn here".into())) }));
+    let slots = Slots::start(vec![w], start);
+    let _busy = slots.room().await.unwrap();
+    let back: Vec<bool> = slots.release().await.into_iter().map(|(_, up)| up).collect();
+    assert_eq!(back, [false], "a busy worker is killed");
 }

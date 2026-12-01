@@ -25,6 +25,7 @@ use fg_store::schema;
 use futures::future::BoxFuture;
 use lance::deps::datafusion::arrow::compute::{interleave, take};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use crate::feed::Stage;
 
@@ -78,7 +79,20 @@ impl<'a> Column<'a> {
     /// Computes the stage over `batch` but rows in `skip`, whose inputs failed: they get no
     /// call, no cell and no failure record.
     pub(crate) async fn compute(&self, batch: RecordBatch, skip: &BTreeSet<usize>) -> Result<Computed> {
-        let (open, keys, probed) = self.probe(&batch, skip, true).await?;
+        let probed = self.probe(&batch).await?;
+        self.computed(batch, skip, probed).await
+    }
+
+    /// `compute` over rows probed already (`probe`, `cuts`).
+    pub(crate) async fn computed(
+        &self,
+        batch: RecordBatch,
+        skip: &BTreeSet<usize>,
+        p: Probed,
+    ) -> Result<Computed> {
+        let Probed { open, keys, hits } = p;
+        let (open, probed): (Vec<usize>, Vec<_>) =
+            open.into_iter().zip(hits).filter(|(r, _)| !skip.contains(r)).unzip();
         let (mut sources, st) =
             ((0..batch.num_rows()).map(|_| Source::Covered).collect::<Vec<_>>(), &self.stage);
         let mut misses = vec![];
@@ -136,48 +150,39 @@ impl<'a> Column<'a> {
         Ok(Computed { calls, ..computed? })
     }
 
-    /// The rows of `batch` but `skip` and covered ones, every row's cell key, and the cache hit of
-    /// each open row (none for a row `refresh=` calls again). Unless `keyed`, keys are hashed only
-    /// to probe a cache, and none come back.
-    async fn probe(
-        &self,
-        batch: &RecordBatch,
-        skip: &BTreeSet<usize>,
-        keyed: bool,
-    ) -> Result<(Vec<usize>, Vec<Key>, Vec<Option<Loc>>)> {
+    /// The rows of `batch` that are not covered, every row's cell key, and the cache hit of each
+    /// open row (none for a row `refresh=` calls again).
+    async fn probe(&self, batch: &RecordBatch) -> Result<Probed> {
         let addrs =
             batch.column_by_name(ADDR).ok_or_else(|| Error::Invalid("rows without _rowaddr".into()))?;
         let addrs = addrs.as_primitive::<UInt64Type>();
         let (n, ids) = (batch.num_rows(), batch.column_by_name("_id").and_then(|c| c.as_string_opt::<i32>()));
         let sliced = |r: usize| ids.is_some_and(|ids| self.sliced.contains(ids.value(r)));
         let covered = |r: usize| self.covered.contains(&FileId(addrs.value(r) >> 32)) && !sliced(r);
-        let open: Vec<usize> = (0..n).filter(|r| !skip.contains(r) && !covered(*r)).collect();
-        let st = &self.stage;
-        if open.is_empty() || (!keyed && self.hits.is_empty()) {
-            return Ok((open.clone(), vec![], open.iter().map(|_| None).collect()));
-        }
-        let keys = stamp::cell_keys(&st.op.op_key, &st.constants, &st.params, batch)?;
+        let (open, st): (Vec<usize>, _) = ((0..n).filter(|r| !covered(*r)).collect(), &self.stage);
+        let keys = match open.is_empty() {
+            true => vec![],
+            false => stamp::cell_keys(&st.op.op_key, &st.constants, &st.params, batch)?,
+        };
         let probed: Vec<Key> = open.iter().map(|r| keys[*r]).collect();
         let hits = self.hits.probe(&self.store, &probed).await?;
         let hits = open.iter().zip(hits).map(|(r, h)| h.filter(|_| !sliced(*r))).collect();
-        Ok((open, keys, hits))
+        Ok(Probed { open, keys, hits })
     }
 
     /// `batch` cut into slices of at most one call's rows that miss (`Limit::rows` for a row op,
     /// `max_items` for a `Batch` op): hits and covered rows cost no call, so they never cut, and a
     /// batch of hits is one slice.
-    pub(crate) async fn cuts(&self, batch: &RecordBatch) -> Result<Vec<std::ops::Range<usize>>> {
+    /// The batch is probed once: each slice carries its part of the probe.
+    pub(crate) async fn cuts(&self, batch: &RecordBatch) -> Result<Vec<(Range<usize>, Probed)>> {
         let per =
             self.stage.op.exec.batch.as_ref().map_or(self.limit.rows(), |b| b.max_items.max(1) as usize);
-        if batch.num_rows() <= per {
-            return Ok(vec![0..batch.num_rows()]);
-        }
-        let (open, _, hits) = self.probe(batch, &BTreeSet::new(), false).await?;
-        let misses = open.iter().zip(hits).filter(|(_, h)| h.is_none()).map(|(r, _)| *r);
+        let p = self.probe(batch).await?;
+        let misses = p.open.iter().zip(&p.hits).filter(|(_, h)| h.is_none()).map(|(r, _)| *r);
         let mut starts: Vec<usize> = misses.step_by(per).skip(1).collect();
-        starts.insert(0, 0);
-        starts.push(batch.num_rows());
-        Ok(starts.windows(2).map(|w| w[0]..w[1]).filter(|r| !r.is_empty()).collect())
+        (starts.insert(0, 0), starts.push(batch.num_rows()));
+        let cuts = starts.windows(2).map(|w| w[0]..w[1]).filter(|r| !r.is_empty());
+        Ok(cuts.map(|r| (r.clone(), p.slice(r))).collect())
     }
 
     /// Sets the stage's column from `sources` and gathers the failure records.
@@ -259,4 +264,23 @@ pub(crate) fn seeded(args: RecordBatch, keys: impl Iterator<Item = Key>) -> Resu
     )));
     let columns = args.columns().iter().cloned().chain([seeds]).collect();
     Ok(RecordBatch::try_new(std::sync::Arc::new(arrow_schema::Schema::new(fields)), columns)?)
+}
+
+/// A batch's probe (`Column::probe`): its open rows, their cell keys and their cache hits.
+#[derive(Debug)]
+pub(crate) struct Probed {
+    pub(crate) open: Vec<usize>,
+    keys: Vec<Key>,
+    pub(crate) hits: Vec<Option<Loc>>,
+}
+
+impl Probed {
+    /// The probe of the rows in `r`, numbered from `r.start`.
+    fn slice(&self, r: Range<usize>) -> Probed {
+        let at = |i: &usize| r.contains(i);
+        let picked = self.open.iter().zip(&self.hits).filter(|(i, _)| at(i));
+        let (open, hits) = picked.map(|(i, h)| (i - r.start, *h)).unzip();
+        let keys = self.keys.get(r).map_or(vec![], <[Key]>::to_vec);
+        Probed { open, keys, hits }
+    }
 }

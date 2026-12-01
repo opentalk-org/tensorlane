@@ -16,6 +16,7 @@ import functools
 import importlib.metadata
 import importlib.util
 import inspect
+import operator
 import pathlib
 import re
 import sys
@@ -329,9 +330,8 @@ def _tree(obj) -> ast.AST:
     node = tree.body[0]
     if obj.__name__ == "<lambda>":
         params = list(code.co_varnames[: code.co_argcount])
-        node = next(
-            n for n in ast.walk(tree) if isinstance(n, ast.Lambda) and [a.arg for a in n.args.args] == params
-        )
+        lambdas = (n for n in ast.walk(tree) if isinstance(n, ast.Lambda))
+        node = next(n for n in lambdas if list(map(operator.attrgetter("arg"), n.args.args)) == params)
     for n in ast.walk(node):
         body = getattr(n, "body", None)
         first = body[0] if isinstance(body, list) and body else None

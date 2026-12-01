@@ -32,7 +32,7 @@ const IN_FLIGHT: usize = 8;
 /// The address column of input rows.
 pub const ADDR: &str = "_rowaddr";
 
-pub(crate) use crate::column::{Column, Computed, rows};
+pub(crate) use crate::column::{Column, Computed, Probed, rows};
 pub use crate::feed::Stage;
 
 /// What the stages' released batches left for the next round.
@@ -50,14 +50,18 @@ struct Shared {
 }
 
 impl Shared {
-    async fn compute(&self, mut batch: RecordBatch) -> Result<Vec<Computed>> {
+    /// Computes the columns over `batch`, the first over its probe.
+    async fn compute(&self, mut batch: RecordBatch, mut first: Option<Probed>) -> Result<Vec<Computed>> {
         let (mut stages, mut failed) = (vec![], BTreeMap::<&str, BTreeSet<usize>>::new());
         for c in &self.columns {
             let mut reads = vec![];
             stamp::leaves(&c.stage.params, &mut reads);
             let skip: BTreeSet<usize> =
                 reads.iter().flat_map(|r| failed.get(r.0)).flatten().copied().collect();
-            let done = c.compute(batch, &skip).await?;
+            let done = match first.take() {
+                Some(p) => c.computed(batch, &skip, p).await?,
+                None => c.compute(batch, &skip).await?,
+            };
             let own = done.cells.iter().filter(|cell| cell.2).map(|cell| cell.0);
             failed.insert(&c.stage.column, own.chain(skip).collect());
             batch = done.batch.clone();
@@ -173,11 +177,11 @@ impl Driver for Cell {
                     sink.read(&[file]);
                     let mut start = sink.starting.take();
                     let first = &shared.columns[0];
-                    for cut in first.cuts(&batch).await? {
+                    for (cut, probed) in first.cuts(&batch).await? {
                         let rows = batch.slice(cut.start, cut.len());
                         let (shared, edge, start) = (shared.clone(), edge.clone(), start.take());
-                        let work = (shared.clone(), rows);
-                        let work = async move { work.0.compute(work.1).await };
+                        let work = (shared.clone(), rows, probed);
+                        let work = async move { work.0.compute(work.1, Some(work.2)).await };
                         let permit = self.permit(sink).await?;
                         self.order.spawn(permit, work, move |stages| {
                             Box::pin(async move {

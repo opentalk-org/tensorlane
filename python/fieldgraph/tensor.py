@@ -40,7 +40,7 @@ def column(flat: np.ndarray, shapes: list[tuple | None], t: pa.DataType, mask=No
     if pa.types.is_list(t):
         return pa.ListArray.from_arrays(sizes, pa.array(flat), type=t, mask=mask)
     data = pa.ListArray.from_arrays(sizes, pa.array(flat))
-    dims = pa.array([d for s in shapes if s is not None for d in s], pa.int64())
+    dims = pa.array(list(itertools.chain.from_iterable(s for s in shapes if s is not None)), pa.int64())
     shape = pa.ListArray.from_arrays(_offsets([len(s or ()) for s in shapes]), dims)
     return pa.StructArray.from_arrays([data, shape], fields=list(t), mask=mask)
 

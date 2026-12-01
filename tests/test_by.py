@@ -73,10 +73,11 @@ def test_by_routes_each_key_to_one_call_and_reads_in_table_order(p, tmp_path):
     o = p.table("o", fg.op(sums, by="k", resume="state")(t, log))
     ok(p.run(o))
     assert vals(p, "SELECT k, s FROM o WHERE s IS NOT NULL ORDER BY _pos") == expected(rows(30))
-    pids = {
-        k: {ln.split(":")[0] for ln in lines(log) if rows(30)[int(ln.split(":")[1])]["k"] == k} for k in "abc"
-    }
-    assert all(len(v) == 1 for v in pids.values()), "each key is read by one call"
+    pids: dict = {}
+    for ln in lines(log):
+        pid, i = ln.split(":")
+        pids.setdefault(rows(30)[int(i)]["k"], set()).add(pid)
+    assert sorted(pids) == ["a", "b", "c"] and all(len(v) == 1 for v in pids.values()), "one call per key"
 
 
 def test_by_append_continues_each_bucket_from_its_last_link(p, tmp_path, store):

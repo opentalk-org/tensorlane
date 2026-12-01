@@ -50,7 +50,10 @@ impl Tls {
 /// Who is on the other end of a link.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Peer {
+    /// The common name of its client certificate, else the token its hello carried.
     pub token: Option<String>,
+    /// The common name of a client certificate the CA verified: never a hello's token.
+    pub cert: Option<String>,
     pub addr: String,
 }
 
@@ -97,7 +100,7 @@ impl Link {
         }
         let mut conns: Vec<_> = dials.join_all().await.into_iter().collect::<Result<_>>()?;
         conns.sort_by_key(|c| c.0);
-        let peer = Peer { token: None, addr: addr.to_owned() };
+        let peer = Peer { token: None, cert: None, addr: addr.to_owned() };
         Ok(start(conns.into_iter().map(|c| c.1).collect(), 1, peer))
     }
 
@@ -147,7 +150,10 @@ impl Listener {
     }
 }
 
-type Groups = Arc<Mutex<HashMap<u64, (Instant, Vec<Option<Box<dyn Conn>>>, Option<String>)>>>;
+/// Stripes of each link by nonce: when the first arrived, the stripes, and the peer's token and
+/// certificate name.
+type Groups =
+    Arc<Mutex<HashMap<u64, (Instant, Vec<Option<Box<dyn Conn>>>, (Option<String>, Option<String>))>>>;
 
 /// Accepts stripes until the socket fails, and sends each complete link.
 async fn gather(socket: TcpListener, acceptor: TlsAcceptor, remote: bool, tx: mpsc::Sender<Link>) {
@@ -169,8 +175,8 @@ async fn gather(socket: TcpListener, acceptor: TlsAcceptor, remote: bool, tx: mp
                     token.resize((u16::from_le_bytes(len) as usize).min(TOKEN_MAX), 0);
                     s.read_exact(&mut token).await?;
                 }
-                let token = cert.or_else(|| String::from_utf8(token).ok().filter(|t| !t.is_empty()));
-                Ok::<_, std::io::Error>((s, hello, token))
+                let token = cert.clone().or_else(|| String::from_utf8(token).ok().filter(|t| !t.is_empty()));
+                Ok::<_, std::io::Error>((s, hello, (token, cert)))
             });
             let Ok(Ok((s, hello, token))) = stripe.await else { return };
             let nonce = u64::from_le_bytes(hello[..8].try_into().unwrap());
@@ -187,7 +193,8 @@ async fn gather(socket: TcpListener, acceptor: TlsAcceptor, remote: bool, tx: mp
                     false => return,
                 }
             };
-            let peer = Peer { token: conns.2, addr: from.to_string() };
+            let ((token, cert), addr) = (conns.2, from.to_string());
+            let peer = Peer { token, cert, addr };
             let _ = tx.send(start(conns.1.into_iter().flatten().collect(), 0, peer)).await;
         });
     }

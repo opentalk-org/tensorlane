@@ -160,13 +160,17 @@ enum Frontier {
     Ended,
 }
 
-/// One writer of a live edge: its rows not released yet, with its voids in order among them.
+/// One writer of a live edge: its rows not released yet, with its voids in order among them, and
+/// whether its edge opened here (then only its own `Mark::End` or close ends it).
 struct Writer {
     queue: VecDeque<Result<Head, Msg>>,
     frontier: Frontier,
+    opened: bool,
 }
 
 impl Writer {
+    const NEW: Writer = Writer { queue: VecDeque::new(), frontier: Frontier::Any, opened: false };
+
     fn head(&self) -> Option<&Pos> {
         self.queue.front()?.as_ref().ok().map(Head::next)
     }
@@ -185,16 +189,22 @@ struct Writers {
 
 impl Writers {
     fn new(live: &Live) -> Writers {
-        let writer = || Writer { queue: VecDeque::new(), frontier: Frontier::Any };
-        let all = live.writers.iter().map(|w| (*w, writer())).collect();
-        Writers { all, ordered: live.ordered, marks: live.marks && live.ordered, advanced: None }
+        let all = live.writers.iter().map(|w| (*w, Writer::NEW)).collect();
+        let (marks, advanced) = (live.marks && live.ordered, Some(Pos(vec![])));
+        Writers { all, ordered: live.ordered, marks, advanced }
     }
 
-    /// Takes writer `w`'s message (a writer not listed joins); returns what is released.
+    /// Takes writer `w`'s message (a writer not listed joins); returns what is released. `Push`
+    /// and `Ended` come from the coordinator: a writer granted after the lease, and its release,
+    /// which ends only an edge that never opened here (an opened edge's rows may still be on
+    /// their way); the edge's own messages open it.
     fn take(&mut self, w: GenId, msg: Msg, columns: &Option<BTreeSet<String>>) -> Result<Vec<Msg>> {
-        let writer = self.all.entry(w).or_insert(Writer { queue: VecDeque::new(), frontier: Frontier::Any });
+        let writer = self.all.entry(w).or_insert(Writer::NEW);
+        writer.opened |= matches!(msg, Msg::Rows { .. } | Msg::Void(_) | Msg::Mark(_));
         match msg {
-            Msg::Mark(Mark::End) => writer.frontier = Frontier::Ended,
+            Msg::Push(_) => {}
+            Msg::Ended(_) if writer.opened => {}
+            Msg::Mark(Mark::End) | Msg::Ended(_) => writer.frontier = Frontier::Ended,
             Msg::Mark(Mark::Advanced(p)) => match &writer.frontier {
                 Frontier::Above(q) if *q >= p => {}
                 Frontier::Ended => {}
@@ -210,7 +220,9 @@ impl Writers {
                 let Some(last) = pos.last().cloned() else { return Ok(vec![]) };
                 let batch = super::project(batch, columns)?;
                 writer.queue.push_back(Ok(Head { file, batch, pos, at: 0 }));
-                writer.frontier = Frontier::Above(last);
+                if !matches!(writer.frontier, Frontier::Ended) {
+                    writer.frontier = Frontier::Above(last);
+                }
             }
             other if !self.ordered => return Ok(vec![other]),
             other => writer.queue.push_back(Err(other)),

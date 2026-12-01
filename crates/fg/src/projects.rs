@@ -133,7 +133,7 @@ impl Projects {
 
     /// One link: the token check, then the coordinator its first stream names.
     async fn link(self: Arc<Self>, link: Link, node: bool) -> Result<()> {
-        let issued = link.peer().token.is_some_and(|cn| self.issued.lock().unwrap().contains(&cn));
+        let issued = link.peer().cert.is_some_and(|cn| self.issued.lock().unwrap().contains(&cn));
         let grant = match issued && node {
             true => None,
             false => match self.cluster.admit(&link, node).await {

@@ -146,7 +146,7 @@ impl Range {
         read.iter_mut().skip(i as usize).take(1).for_each(|r| *r = u64::MAX);
         self.hash(&read).await?;
         let (s, run) = (&self.spec.streams[i as usize], self.run.as_mut().expect("a running call"));
-        let at = (s.param.clone(), n, skip);
+        let at = (s.clone(), n, skip);
         run.tasks.push(forward(self.host.rescan(s.id), run.call.clone(), run.weak.clone(), at));
         Ok(())
     }
@@ -301,7 +301,7 @@ fn forward(
     mut rows: BoxStream<'static, Result<Msg>>,
     call: Arc<dyn Reply>,
     replies: mpsc::WeakSender<Result<Option<Msg>>>,
-    (param, pass, skip): (String, u32, u64),
+    (stream, pass, skip): (crate::bucket::Stream, u32, u64),
 ) -> AbortHandle {
     let task = async move {
         let mut skip = skip as usize;
@@ -310,10 +310,14 @@ fn forward(
                 Ok(Msg::Rows { batch, .. }) => {
                     let n = skip.min(batch.num_rows());
                     skip -= n;
-                    (false, batch.slice(n, batch.num_rows() - n))
+                    (false, stream.worker_rows(batch.slice(n, batch.num_rows() - n)))
                 }
-                Ok(Msg::Mark(Mark::End)) => (true, RecordBatch::new_empty(Arc::new(Schema::empty()))),
+                Ok(Msg::Mark(Mark::End)) => (true, Ok(RecordBatch::new_empty(Arc::new(Schema::empty())))),
                 Ok(_) => continue,
+                Err(e) => (false, Err(e)),
+            };
+            let body = match body {
+                Ok(body) => body,
                 Err(e) => {
                     if let Some(tx) = replies.upgrade() {
                         drop(tx.send(Err(e)).await);
@@ -321,7 +325,7 @@ fn forward(
                     return;
                 }
             };
-            let input = Input { param: param.clone(), pass, end, body };
+            let input = Input { param: stream.param.clone(), pass, end, body };
             if (end || input.body.num_rows() > 0) && call.send(Msg::Input(input)).await.is_err() {
                 return;
             }

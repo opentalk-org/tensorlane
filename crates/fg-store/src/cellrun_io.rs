@@ -4,8 +4,8 @@
 //! values, in any table: a value is stored once.
 
 use crate::Ctx;
-use crate::objstore::{Sink, Store};
 use crate::tables::{self, FileKind, FileRef, VERSION, file_path, open, read_file};
+use crate::{lancefile::Decoded, objstore::Sink, objstore::Store};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt32Type, UInt64Type};
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array, UInt64Array};
@@ -210,7 +210,7 @@ pub async fn write_with_refs(
     Ok(FileRef { id, kind, path, tail, extra: vec![], rows, size, schema: batch.schema() })
 }
 
-/// The bytes of decoded cell runs a store keeps in memory.
+/// The bytes of decoded cell runs and manifests a store keeps in memory.
 pub(crate) const MEMO: usize = 256 << 20;
 
 /// Decoded immutable files by name, within a byte budget; the oldest go first.
@@ -246,11 +246,11 @@ impl<T: Clone> Memo<T> {
 /// A committed cell run, read once per store: runs never change, so queries reuse it.
 pub(crate) async fn read_cached(store: &Store, f: &File) -> Result<Arc<CellRun>> {
     let key = format!("{}/{}", f.table_id.0, f.id.0);
-    if let Some(run) = store.runs.get(&key) {
+    if let Some(Decoded::Run(run)) = store.runs.get(&key) {
         return Ok(run);
     }
     let run = Arc::new(read(store, f).await?);
-    store.runs.put(key, run.clone(), run.values.get_array_memory_size());
+    store.runs.put(key, Decoded::Run(run.clone()), run.values.get_array_memory_size());
     Ok(run)
 }
 

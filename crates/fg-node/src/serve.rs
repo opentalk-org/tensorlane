@@ -66,7 +66,8 @@ fn bad(name: &str) -> Error {
     Error::Invalid(format!("stream {name}: expected edge/<writer gen>/<table>/<follower gen>"))
 }
 
-/// Forwards one writer's pushes into the follower gen's input until the writer closes.
+/// Forwards one writer's pushes into the follower gen's input, each tagged with the writer:
+/// `Advanced([])` first (the edge is open here), then its events; a close or a break ends it.
 async fn edge(host: &Host, stream: &Stream) -> Result<()> {
     let (writer, generation) = gens(stream.name())?;
     let Some(Msg::Push(_)) = stream.recv().await? else {
@@ -75,16 +76,32 @@ async fn edge(host: &Host, stream: &Stream) -> Result<()> {
     let input = host.gens.lock().unwrap().get(&generation).cloned().flatten();
     let input = input
         .ok_or_else(|| Error::NotFound(format!("generation {} reads no live input here", generation.0)))?;
-    while let Some(msg) = stream.recv().await? {
-        let edge_event = matches!(msg, Msg::Rows { .. } | Msg::Void(_) | Msg::Mark(_));
-        if !edge_event {
-            return Err(Error::Invalid(format!("stream {}: not an edge event", stream.name())));
-        }
-        if input.send((writer, msg)).await.is_err() {
-            return Ok(()); // the gen ended or was fenced; the writer's later rows are moot
-        }
+    let opened = Msg::Mark(Mark::Advanced(fg_model::ids::Pos(vec![])));
+    if input.send((writer, opened)).await.is_err() {
+        return Ok(()); // the gen ended or was fenced; the writer's rows are moot
     }
-    Ok(())
+    let mut events = async || -> Result<()> {
+        while let Some(msg) = stream.recv().await? {
+            if !matches!(msg, Msg::Rows { .. } | Msg::Void(_) | Msg::Mark(_)) {
+                return Err(Error::Invalid(format!("stream {}: not an edge event", stream.name())));
+            }
+            if input.send((writer, msg)).await.is_err() {
+                break;
+            }
+        }
+        Ok(())
+    };
+    let done = events().await;
+    drop(input.send((writer, Msg::Mark(Mark::End))).await);
+    done
+}
+
+/// The coordinator's word on writer `w` of the live input: granted after the lease (`Push`) or
+/// released (`Ended`); the live merge waits for the one and ends an unopened edge on the other.
+pub(crate) async fn tell(live: &Option<tokio::sync::mpsc::Sender<(GenId, Msg)>>, w: GenId, m: Msg) {
+    if let Some(live) = live {
+        drop(live.send((w, m)).await);
+    }
 }
 
 /// Serves `BlobGet`s until the peer closes the stream.

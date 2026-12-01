@@ -8,19 +8,16 @@
 //! A table whose last compaction failed gets no other on its own, so none retries every round.
 //! `drop cache:<op>` retires that op's cell runs too, at a new version of each table holding them.
 
-use crate::intake::{Pending, StreamId};
 use crate::{Run, Shared, blocks::IdGrant, facts, jobs::now};
 use arrow_array::RecordBatch;
-use arrow_schema::DataType;
 use fg_model::ids::JobId;
 use fg_model::ids::{FileId, TableId};
 use fg_model::lease::{Lease, SystemOp, Work};
-use fg_model::record::{File, Job, JobState, Query, TableKind, VersionKind};
+use fg_model::record::{File, Job, JobState, Query, VersionKind};
 use fg_model::rpc::Rpc;
 use fg_model::{Error, Result};
 use fg_store::catalog::{Advance, RoundRecord};
 use fg_store::{compact, index};
-use std::collections::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -71,7 +68,9 @@ impl Shared {
             .filter(|c| !files.iter().any(|f| f.column_name.as_ref() == Some(*c)))
             .cloned()
             .collect();
-        let Some(fragments) = group.or_else(|| unindexed(&free, &index, &stored)) else { return Ok(()) };
+        let Some(fragments) = group.or_else(|| crate::indexes::unindexed(&free, &index, &stored)) else {
+            return Ok(());
+        };
         let job = self.blocks.job().await?;
         let record = Job {
             id: job,
@@ -108,104 +107,6 @@ impl Shared {
         self.intake.lock().unwrap().lease(generation, job, ids);
         self.grant_group(vec![lease]).await;
         Ok(())
-    }
-
-    /// Records `index=` of table `name` and indexes its rows; an empty list keeps the recorded
-    /// one. Each column is a stored one, a recipe's, or one of `rows` (which define the table), so a bad column fails
-    /// here, before any work. A table with no columns yet takes the list as it is.
-    pub(crate) async fn index(
-        self: &Arc<Self>,
-        name: &str,
-        index: &[String],
-        rows: &[RecordBatch],
-    ) -> Result<()> {
-        if index.is_empty() {
-            return Ok(());
-        }
-        let t = match rows.is_empty() {
-            true => self.catalog.table_id(name).await?,
-            false => Some(self.catalog.table(name, TableKind::Editable).await?),
-        };
-        let Some(mut table) = self.catalog.tables().await?.into_iter().find(|x| Some(x.id) == t) else {
-            return Ok(());
-        };
-        let mut types = self.types(table.id).await?;
-        for b in rows {
-            types.extend(b.schema().fields().iter().map(|f| (f.name().clone(), Some(f.data_type().clone()))));
-        }
-        for c in index {
-            match types.get(c) {
-                None if !types.is_empty() => {
-                    let have: Vec<&String> = types.keys().collect();
-                    let why =
-                        format!("index= names {c:?}, which table {name:?} does not have (it has {have:?})");
-                    return Err(Error::Invalid(why));
-                }
-                Some(Some(t)) => index::indexable(t)
-                    .map_err(|e| Error::Invalid(format!("index= on {c:?} of table {name:?}: {e}")))?,
-                // A recipe not computed yet, or a table with no columns yet: checked when typed.
-                _ => {}
-            }
-        }
-        let t = table.id;
-        table.index_cols = serde_json::to_string(index).expect("names serialize");
-        self.catalog.put(&[table]).await?;
-        self.maintain([t].into()).await;
-        Ok(())
-    }
-
-    /// The jobs among `taken` whose cells first give an `index=` column a type the index cannot
-    /// handle, each with its error: the user sees it at the first run, never an unindexed column.
-    pub(crate) async fn unindexable(
-        &self,
-        taken: &[(StreamId, Vec<Pending>)],
-        jobs: &HashMap<StreamId, JobId>,
-    ) -> Vec<(JobId, String)> {
-        let cells = taken
-            .iter()
-            .flat_map(|(id, ps)| ps.iter().flat_map(move |p| p.part.cells.iter().map(move |c| (id, c))));
-        let cells: Vec<_> = cells.collect();
-        if cells.is_empty() {
-            return vec![];
-        }
-        let Ok(tables) = self.catalog.tables().await else { return vec![] };
-        let mut out = vec![];
-        for (id, c) in cells {
-            let Some(table) = tables.iter().find(|x| x.id == id.1) else { continue };
-            let index: Vec<String> = serde_json::from_str(&table.index_cols).unwrap_or_default();
-            let Some(t) =
-                index.contains(&c.column).then(|| fg_store::schema::field_of(&c.column, Some(&c.value_type)))
-            else {
-                continue;
-            };
-            let t = t.map(|f| f.data_type().clone()).unwrap_or(DataType::Null);
-            if t != DataType::Null && index::indexable(&t).is_err() {
-                let why = format!(
-                    "index= on {:?} of table {:?}: its values are {t}, which the index cannot order",
-                    c.column, table.name
-                );
-                out.push((jobs[id], why));
-            }
-        }
-        out
-    }
-
-    /// The columns of `t` with their types: stored ones, and recipes' (typed once computed).
-    async fn types(&self, t: TableId) -> Result<BTreeMap<String, Option<DataType>>> {
-        let mut out = BTreeMap::new();
-        if let Some(head) = self.catalog.head(t).await? {
-            let stored = self.facts.stored(&self.store, &self.catalog, t).await?;
-            out.extend(stored.fields().iter().map(|f| (f.name().clone(), Some(f.data_type().clone()))));
-            for f in self.catalog.files(t, head).await? {
-                let Some(c) = f.column_name else { continue };
-                let typed = fg_store::schema::field_of(&c, f.value_type.as_deref()).ok();
-                out.insert(c, typed.map(|f| f.data_type().clone()).filter(|t| *t != DataType::Null));
-            }
-        }
-        for r in self.catalog.recipes(t).await? {
-            out.entry(r.column_name).or_insert(None);
-        }
-        Ok(out)
     }
 
     /// The fragments of `t` that open leases write cells for, or `None` when no compaction of
@@ -254,7 +155,17 @@ impl Shared {
                 };
                 let read: BTreeSet<FileId> =
                     l.state.files.iter().filter(|f| fragments.contains(&f.fragment)).map(|f| f.id).collect();
-                compacting.push((l.job, l.table, fragments.clone(), read, users.iter().any(|u| on(&u))));
+                // A job claiming a column of t with no lease yet is planning: it may lease any fragment.
+                let leased = |j: JobId| users.iter().any(|u| u.job == j);
+                let claims = self.claims.lock().unwrap();
+                let planning = claims.iter().any(|((c, _), (j, _))| *c == l.table && !leased(*j));
+                compacting.push((
+                    l.job,
+                    l.table,
+                    fragments.clone(),
+                    read,
+                    planning || users.iter().any(|u| on(&u)),
+                ));
             }
         }
         let mut out = vec![];
@@ -283,6 +194,36 @@ impl Shared {
             }
         }
         out
+    }
+
+    /// Whether a fragment live at a head `plan` read for one of its `targets` has retired since,
+    /// once the job claims them (`yields` sees the claim from then on): then the plan is stale,
+    /// and its claims are released so it plans again.
+    pub(crate) async fn stale(
+        &self,
+        job: JobId,
+        plan: &facts::Plan,
+        targets: &[crate::jobs::Target],
+    ) -> bool {
+        let live = |fs: Vec<File>| {
+            fs.into_iter().filter(|f| f.id == f.fragment).map(|f| f.id).collect::<BTreeSet<_>>()
+        };
+        let mut read = vec![];
+        for target in targets {
+            read.extend(std::iter::once(target).chain(&target.also).filter_map(|x| plan.heads.get(&x.table)));
+        }
+        for &(t, v) in read {
+            let Some(v) = v else { continue };
+            let head = self.catalog.head(t).await.ok().flatten().unwrap_or(v);
+            let (then, now) =
+                (self.catalog.files(t, v).await.map(live), self.catalog.files(t, head).await.map(live));
+            if then.is_err() || now.is_err() || !then.unwrap_or_default().is_subset(&now.unwrap_or_default())
+            {
+                self.claims.lock().unwrap().retain(|_, (j, _)| *j != job);
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) async fn retired(
@@ -378,25 +319,6 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, rows: Vec<RecordBatch>) -
         });
     }
     answer
-}
-
-/// The live fragments of `files` holding some `index` column with no index run for it. A
-/// computed column (one with cell runs) is indexed in its runs, so a fragment lacks it only when
-/// it has runs of it and none carries the index; a stored column is indexed in the fragment.
-/// `None` when every one has its runs.
-fn unindexed(files: &[File], index: &[String], stored: &BTreeSet<String>) -> Option<Vec<FileId>> {
-    let lacks = |frag: &File, c: &String| {
-        let computed = files.iter().any(|f| f.column_name.as_ref() == Some(c));
-        let on = |f: &&File| f.fragment == frag.id && f.column_name.as_ref() == Some(c);
-        let cells: Vec<&File> = files.iter().filter(on).collect();
-        match computed {
-            true => !cells.is_empty() && !cells.iter().any(|f| index::has_run(f, c)),
-            false => stored.contains(c) && !index::has_run(frag, c),
-        }
-    };
-    let fragments = files.iter().filter(|f| f.id == f.fragment && index.iter().any(|c| lacks(f, c)));
-    let out: Vec<FileId> = fragments.map(|f| f.id).collect();
-    (!out.is_empty()).then_some(out)
 }
 
 #[cfg(test)]

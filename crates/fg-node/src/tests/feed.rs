@@ -263,9 +263,9 @@ async fn a_live_edge_waits_for_announced_writers_and_ends_opened_ones_by_their_o
             outcome: fg_model::wire::Outcome::Done,
         })
     };
-    // Writer 3 was granted after this lease: the coordinator announces it (the node sends Advanced([])).
-    tx.send((GenId(3), Msg::Mark(Mark::Advanced(Pos(vec![]))))).await.unwrap();
-    tx.send((GenId(1), push(1))).await.unwrap();
+    // Writer 3 was granted after this lease: the coordinator announces it. Writer 1's edge opens.
+    tx.send((GenId(3), push(3))).await.unwrap();
+    tx.send((GenId(1), Msg::Mark(Mark::Advanced(Pos(vec![]))))).await.unwrap();
     tx.send((GenId(1), batch(&[1]))).await.unwrap();
     // The coordinator's end of writer 1 overtakes its edge: an opened edge ends by its own End.
     tx.send((GenId(1), ended(1))).await.unwrap();

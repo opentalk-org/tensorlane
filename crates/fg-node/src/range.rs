@@ -165,7 +165,7 @@ impl Range {
             (run.call.clone(), run.passes[&input], self.spec.streams[input as usize].param.clone());
         self.keep(&ev)?;
         let (end, body) = match ev {
-            Event::Rows { batch, .. } => (false, batch),
+            Event::Rows { batch, .. } => (false, self.spec.streams[input as usize].worker_rows(batch)?),
             Event::End { .. } => (true, RecordBatch::new_empty(Arc::new(Schema::empty()))),
         };
         match call.send(Msg::Input(Input { param, pass, end, body })).await {

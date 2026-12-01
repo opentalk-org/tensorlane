@@ -19,6 +19,7 @@ pub(crate) struct Ca {
 fn ca_params() -> Result<CertificateParams> {
     let mut ca = CertificateParams::new(vec![]).map_err(bad)?;
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign, rcgen::KeyUsagePurpose::CrlSign];
     Ok(ca)
 }
 
@@ -64,6 +65,7 @@ fn issue(ca_key: &KeyPair, names: Vec<String>, cn: Option<&str>) -> Result<(Stri
     let issuer = Issuer::new(ca_params()?, ca_key);
     let key = KeyPair::generate().map_err(bad)?;
     let mut params = CertificateParams::new(names).map_err(bad)?;
+    params.use_authority_key_identifier_extension = true; // strict verifiers (OpenSSL 3) need it
     if let Some(cn) = cn {
         params.distinguished_name.push(rcgen::DnType::CommonName, cn);
     }

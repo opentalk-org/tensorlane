@@ -21,6 +21,8 @@ import datetime as dt
 import decimal
 import functools
 import importlib
+import itertools
+import operator
 import os
 import pathlib
 import types
@@ -135,8 +137,13 @@ def _fill(inferred: pa.Field, declared: pa.Field | None) -> pa.Field:
 def columns(rows: list) -> dict[str, list]:
     """Records (mappings, or objects whose attributes are the fields) as named columns."""
     dicts = [r if type(r) is dict or isinstance(r, Mapping) else vars(r) for r in rows]
-    names = dict.fromkeys(k for d in dicts for k in d)
-    return {n: [d.get(n) for d in dicts] for n in names}
+    names = dict.fromkeys(_flat(dicts))
+    return {n: list(map(operator.methodcaller("get", n), dicts)) for n in names}
+
+
+def _flat(lists) -> list:
+    """The items of `lists`, one after another."""
+    return list(itertools.chain.from_iterable(lists))
 
 
 def encode_rows(rows: list, blobs: dict | None = None) -> pa.RecordBatch:
@@ -180,18 +187,21 @@ def _field(name: str, values: list, path: str) -> pa.Field:
         return pa.field(name, BLOB, metadata={TAG: b"blob"})
     if kind == "list":
         try:
-            return pa.field(name, pa.list_(_field("item", [x for v in present for x in v], f"{path}[]")))
+            return pa.field(name, pa.list_(_field("item", _flat(present), f"{path}[]")))
         except TypeError:  # items of several kinds: positional fields, as a List template (K10)
             if len({len(v) for v in present}) != 1:
                 raise
-            items = [_field(str(i), [v[i] for v in present], f"{path}[{i}]") for i in range(len(first))]
+            items = [
+                _field(str(i), list(map(operator.itemgetter(i), present)), f"{path}[{i}]")
+                for i in range(len(first))
+            ]
             return pa.field(
                 name,
                 pa.struct([f.with_metadata({**(f.metadata or {}), b"fg.template": b"list"}) for f in items]),
             )
     if kind is dict:
-        keys = _field("key", [k for v in present for k in v], f"{path}.key")
-        items = _field("value", [x for v in present for x in v.values()], f"{path}[]")
+        keys = _field("key", _flat(present), f"{path}.key")
+        items = _field("value", _flat(map(operator.methodcaller("values"), present)), f"{path}[]")
         key = pa.string() if pa.types.is_null(keys.type) else keys.type  # only empty dicts: no key seen
         return pa.field(name, pa.map_(key, items))
     if isinstance(kind, tuple):
@@ -201,7 +211,10 @@ def _field(name: str, values: list, path: str) -> pa.Field:
     if dataclasses.is_dataclass(first):
         cls = type(first)
         fields = dataclasses.fields(cls)
-        children = [_field(f.name, [getattr(v, f.name) for v in present], f"{path}.{f.name}") for f in fields]
+        children = [
+            _field(f.name, list(map(operator.attrgetter(f.name), present)), f"{path}.{f.name}")
+            for f in fields
+        ]
         return pa.field(name, pa.struct(children), metadata={TAG: _record_tag(cls)})
     if isinstance(first, _LEAVES):
         return pa.field(name, pa.array([first]).type)
@@ -235,19 +248,27 @@ def _build(values: list, field: pa.Field, blobs: dict | None) -> pa.Array:
     if tag == "blob":
         return pa.array([None if v is None else _blob(v, blobs) for v in values], BLOB)
     if pa.types.is_struct(t):
-        get = (lambda v, n: v[int(n)]) if _template(t) else getattr
-        children = [_build([None if v is None else get(v, f.name) for v in values], f, blobs) for f in t]
+        by_position = _template(t)
+        getters = [
+            operator.itemgetter(int(f.name)) if by_position else operator.attrgetter(f.name) for f in t
+        ]
+        children = [_build(_child(values, get), f, blobs) for get, f in zip(getters, t, strict=True)]
         return pa.StructArray.from_arrays(children, fields=list(t), mask=mask)
     if pa.types.is_map(t):
-        keys = _build([k for v in present for k in v], t.key_field, blobs)
-        items = _build([x for v in present for x in v.values()], t.item_field, blobs)
+        keys = _build(_flat(present), t.key_field, blobs)
+        items = _build(_flat(map(operator.methodcaller("values"), present)), t.item_field, blobs)
         return pa.MapArray.from_arrays(
             _offsets([len(v or ()) for v in values]), keys, items, type=t, mask=mask
         )
     if pa.types.is_list(t):
-        child = _build([x for v in present for x in v], t.value_field, blobs)
+        child = _build(_flat(present), t.value_field, blobs)
         return pa.ListArray.from_arrays(_offsets([len(v or ()) for v in values]), child, type=t, mask=mask)
     return pa.array(values, t)  # e.g. pyarrow scalars of another nested type
+
+
+def _child(values: list, get: Callable) -> list:
+    """`get(v)` of each value, null where the value is."""
+    return [None if v is None else get(v) for v in values]
 
 
 def _blob(path, blobs: dict | None) -> dict:
@@ -324,11 +345,10 @@ def _decode(arr: pa.Array, field: pa.Field, blob, device=None) -> list:
         children = [_decode(c, f, blob) for c, f in zip(arr.flatten(), t, strict=True)]
         make = _record(tag) if tag.startswith("record:") else dict
         # A List/Map argument (K10): the node marks each field of its struct column.
+        rows = zip(*children, strict=True) if children else itertools.repeat(())
         if _template(t):
-            return [None if n else [c[i] for c in children] for i, n in enumerate(nulls)]
-        return [
-            None if n else make(**{f.name: c[i] for f, c in zip(t, children)}) for i, n in enumerate(nulls)
-        ]
+            return [None if n else list(row) for n, row in zip(nulls, rows)]
+        return [None if n else make(**dict(zip(t.names, row))) for n, row in zip(nulls, rows)]
     if pa.types.is_map(t):
         keys, items = _values(arr).flatten()
         pairs = list(zip(_decode(keys, t.key_field, blob), _decode(items, t.item_field, blob), strict=True))

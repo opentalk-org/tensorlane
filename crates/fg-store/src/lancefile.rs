@@ -47,6 +47,13 @@ pub(crate) async fn open(store: &Store, path: &Path, size: u64) -> Result<FileRe
     FileReader::try_open(file, None, Arc::default(), &cache, options).await.ctx("read")
 }
 
+/// An immutable file a store keeps decoded (`Store::runs`).
+#[derive(Clone)]
+pub(crate) enum Decoded {
+    Run(Arc<fg_model::formats::CellRun>),
+    Manifest(Arc<Manifest>),
+}
+
 /// The table at `url` at Lance `version`; `known` is its manifest when this store holds it.
 pub(crate) async fn dataset(
     store: &Store,
@@ -58,7 +65,7 @@ pub(crate) async fn dataset(
     let base = Path::from(url.path().trim_start_matches('/'));
     let m = match known {
         Some(m) => m,
-        None => Arc::new(read_manifest(store, &base, version).await?),
+        None => read_manifest(store, &base, version).await?,
     };
     let (uri, lance) = (url.to_string(), store.lance().clone());
     let manifest = Some(m.as_ref().clone());
@@ -78,17 +85,23 @@ pub(crate) async fn dataset(
     ds.await.ctx("open table")
 }
 
-/// The manifest of the table at `base` at Lance `version`, by one GET: Lance's own reader parses it
-/// from memory, where reading it from the store would first ask for its size (a HEAD).
-async fn read_manifest(store: &Store, base: &Path, version: u64) -> Result<Manifest> {
+/// The manifest of the table at `base` at Lance `version`, read once per store by one GET: Lance's
+/// own reader parses it from memory, where reading it from the store would first ask for its size.
+async fn read_manifest(store: &Store, base: &Path, version: u64) -> Result<Arc<Manifest>> {
     let path = ManifestNamingScheme::V2.manifest_path(base, version);
+    if let Some(Decoded::Manifest(m)) = store.runs.get(path.as_ref()) {
+        return Ok(m);
+    }
     let got = store.inner.get(&path).await.map_err(store_error)?;
     let bytes = got.bytes().await.map_err(store_error)?;
     let (size, memory) = (bytes.len() as u64, Arc::new(object_store::memory::InMemory::new()));
     memory.put(&path, bytes.into()).await.map_err(store_error)?;
     let url = url::Url::parse("memory:///").expect("a url");
     let lance = lance::io::ObjectStore::new(memory, url, None, None, false, true, 64, 3, None);
-    lance_table::io::manifest::read_manifest(&lance, &path, Some(size)).await.ctx("manifest")
+    let m =
+        Arc::new(lance_table::io::manifest::read_manifest(&lance, &path, Some(size)).await.ctx("manifest")?);
+    store.runs.put(path.to_string(), Decoded::Manifest(m.clone()), 4 * size as usize);
+    Ok(m)
 }
 
 /// Commits as Lance's conditional PUTs do; locates a version by its V2 manifest path with no

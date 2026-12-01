@@ -60,7 +60,9 @@ def test_actor_definition_rules(p):
         TypeError: [fg.op(plain)],
         ValueError: [fg.op(Gen), fg.op(Stops), fg.op(Enters), fg.op(Counter, batch=fg.Batch())],
     }
-    [pytest.raises(error, p.actor, "a", op) for error, ops in bad.items() for op in ops]
+    for error, ops in bad.items():
+        for op in ops:
+            pytest.raises(error, p.actor, "a", op)
     a = p.actor("c", fg.op(Counter))
     [pytest.raises(AttributeError, getattr, a, name) for name in ("nope", "_hidden", "n")]
     a.stop()

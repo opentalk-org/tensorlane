@@ -147,6 +147,12 @@ async fn hits_never_cut_a_slice() {
     let f = cellrun_io::write(&store, TableId(1), FileId(40), &run).await.unwrap();
     st.cache.push(cache(f.tail.clone(), run.op_key));
     let d = column(st, vec![worker(&Faults::default(), |_| panic!("no call")).await], store);
-    assert_eq!(d.cuts(&input).await.unwrap(), [0..3, 3..4], "a slice per miss; hits ride along");
-    assert_eq!(d.cuts(&input.slice(0, 2)).await.unwrap(), [0..2], "a batch of hits is one slice");
+    let cuts = |c: Vec<(std::ops::Range<usize>, Probed)>| {
+        c.into_iter().map(|(r, p)| (r, p.open, p.hits.iter().map(Option::is_some).collect())).collect()
+    };
+    let got: Vec<(_, Vec<usize>, Vec<bool>)> = cuts(d.cuts(&input).await.unwrap());
+    let want = [(0..3, vec![0, 1, 2], vec![true, true, false]), (3..4, vec![0], vec![false])];
+    assert_eq!(got, want, "a slice per miss, hits ride along; each carries its part of one probe");
+    let got: Vec<(_, Vec<usize>, Vec<bool>)> = cuts(d.cuts(&input.slice(0, 2)).await.unwrap());
+    assert_eq!(got, [(0..2, vec![0, 1], vec![true, true])], "a batch of hits is one slice");
 }

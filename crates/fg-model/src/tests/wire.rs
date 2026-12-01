@@ -31,7 +31,7 @@ fn frames_and_messages_round_trip() {
         assert_eq!(&bytes[4..4 + meta.len()], meta.as_bytes());
         assert_eq!(Msg::decode(Buffer::from(bytes)).unwrap(), msg);
     }
-    let want = "ActorCall Batch Call Checkpoint Ids Init Input Part Return Rows Yield";
+    let want = "ActorCall Batch Call Checkpoint Ids Init Input Return Rows Yield";
     assert_eq!(bodies, want.split(' ').collect(), "the body variants of contracts.md §2.3");
     let bytes = Buffer::from(Msg::Batch(batch).encode().unwrap());
     let Msg::Batch(b) = Msg::decode(bytes.clone()).unwrap() else { panic!() };

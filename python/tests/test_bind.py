@@ -221,5 +221,7 @@ def test_entry_point_validation(p):
             lambda: p.actor("a", cls, idle=""),
         ],
     }
-    [pytest.raises(error, call) for error, calls in cases.items() for call in calls]
+    for error, calls in cases.items():
+        for call in calls:
+            pytest.raises(error, call)
     assert p.worker("w", ops=[op, "row"], hosts="h1") is None and p.actor("a", cls, idle=None)

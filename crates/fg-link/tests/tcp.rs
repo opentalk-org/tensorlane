@@ -103,12 +103,17 @@ async fn peer_token_is_the_certificate_else_the_hello() {
     let listener = Listener::bind_tcp("127.0.0.1:0", server).await.unwrap();
     let addr = listener.addr();
     let bare = Tls { cert: vec![], key: vec![], ..client.clone() };
-    for (tls, want) in [
-        (client, Some("token")),
-        (Tls { token: Some("tok-1.secret".into()), ..bare.clone() }, Some("tok-1.secret")),
-        (bare, None),
+    for (tls, token, cert) in [
+        (client, Some("token"), Some("token")),
+        (Tls { token: Some("tok-1.secret".into()), ..bare.clone() }, Some("tok-1.secret"), None),
+        (bare, None, None),
     ] {
         let (_dialed, accepted) = tokio::join!(Link::dial_tcp(&addr, tls), listener.accept());
-        assert_eq!(accepted.unwrap().peer().token.as_deref(), want);
+        let peer = accepted.unwrap().peer();
+        assert_eq!(
+            (peer.token.as_deref(), peer.cert.as_deref()),
+            (token, cert),
+            "a hello's token is no cert"
+        );
     }
 }

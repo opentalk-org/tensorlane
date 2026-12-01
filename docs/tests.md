@@ -164,20 +164,20 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `placement_options_stay_out_of_the_key` — worker cpu, memory, count and hosts, `Batch`, `concurrency`, `store`, `disk_cache`, `index`, `doc` and `idle` keep the key; `init`, params and secret names change it.
 - `reaches_lists_each_followed_name` — `fg.ops.reaches` holds `name=hash` for each followed qualified name.
 
-`python/tests/test_codec.py` — **160 lines**
+`python/tests/test_codec.py` — **164 lines**
 - `codec_round_trip_table` — per Python type: the Arrow type and the decoded value; dataclass → struct; dict → map; `Path` → blob ref; numpy and torch through buffers without pickle (a 1-D one as `list<T>`, which SQL reads as a list).
 - `cell_key_ignores_encoding_path_and_layout` — the uniform and general encoders, contiguous and strided arrays, and CPU and GPU tensors give one cell key (the GPU case skips without CUDA, as `@requires_gpu`).
 - `value_keys_match_golden_vectors_shared_with_rust` — `codec.value_keys` over each golden argument column, in every encoding and chunking and sliced, equals fg-logic's vectors.
 - `unsupported_values_fail_naming_their_type` — an unsupported object fails encoding and names its type and field.
 
-`python/tests/test_bind.py` — **225 lines**
+`python/tests/test_bind.py` — **227 lines**
 - `shape_follows_callable_and_bindings` — table of the 4×2 shape grid in definitions.md (row, expand, reduce, stream, row_stream, expand_stream, value, source).
 - `op_option_validation` — table: `init` on a function, `batch` with yield or a stream, `by` without a stream, `key` on a non-generator, `stream` as a string or an unknown name, `concurrency>1` when sync, `retries<1`, `timeout<=0`, unknown or unannotated `resume`.
 - `reference_rules` — `t.x` and `t["x"]`; field paths; a dunder name raises `AttributeError`; `bool` raises for Column and Value and is True for Table; setting an attribute raises; `__setitem__` rejects field projections, other tables, `_` names and naming one expression twice.
 - `binding_rules` — row inputs from two tables are rejected; `*args` is unsupported; nested Table or Value is rejected with the offending argument named; an unhashable constant fails at the call.
 - `entry_point_validation` — table over project, op `name` (default `__qualname__`), table, view, run, worker, Batch, secret and actor-idle arguments: each documented check raises its documented exception.
 
-`python/tests/test_worker_loop.py` — **136 lines**
+`python/tests/test_worker_loop.py` — **146 lines**
 - `one_call_stream_per_op_shape` — the worker loop serves row, expand and stream calls over one stream type each.
 - `exceptions_cross_with_type_message_and_traceback` — a raised exception is serialized with its type, message and traceback; an unpicklable one falls back to text; stdin is `/dev/null`; fd capture marks of concurrent calls may arrive in any order.
 - `worker_seeds_generators_from_the_call_seed` — table: `random`, the legacy `numpy.random` global (seed mod 2³²) and `torch` are seeded only once imported; a module imported later is seeded at import; a `Batch` call takes its first row's seed.
@@ -250,12 +250,12 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `memfd_arena_refs_release_and_backpressure` — refs free on drop; a full arena blocks the writer until a release.
 - `memfd_batch_send_copies_nothing` — a batch is encoded straight into the arena: `copied_bytes` stays 0.
 
-`crates/fg-store/src/tests/objstore.rs` — **121 lines**
+`crates/fg-store/src/tests/objstore.rs` — **123 lines**
 - `put_or_multipart_by_size` — ≤ 32 MiB is one PUT; larger is 16 MiB parts; the window floor is 128 MiB.
 - `transient_errors_retry_on_the_backoff_schedule` — `FaultStore` 503s are retried until the deadline, then surface.
 - `lru_plain_files_within_budget` — never above `FG_DISK_CACHE`; evicts least recent; survives a restart as plain files.
 - `sink_streams_parts_past_the_window` — a streaming upload larger than the window sends its parts while writing, within a deadline.
-- `a_table_version_this_store_does_not_hold_opens_with_one_get_and_no_head` — a node opens a lease's version by one GET of its manifest.
+- `a_table_version_this_store_does_not_hold_opens_with_one_get_once` — a node opens a lease's version by one GET of its manifest, no HEAD, and never reads it again.
 
 `crates/fg-store/src/tests/tables.rs` — **255 lines**
 - `scan_in_pos_order_across_fragments` — out-of-order fragment ids scan in `_pos` order.
@@ -318,7 +318,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `job_state_machine` — table: queued → running → succeeded, partial, failed or cancelled; every row of an op failing gives failed; a bundle or end record that cannot be stored gives failed, and `wait` says so; there is no `cancelling` state.
 - `each_gen_gets_fresh_system_blocks` — a lease names `fg.errors` and `fg.calls` and a block of each per gen (`Lease::system`), so the records nodes write never repeat a position.
 
-`crates/fg-node/src/tests/engine.rs` — **352 lines**
+`crates/fg-node/src/tests/engine.rs` — **350 lines**
 - `calls_complete_in_seq_order` — out-of-order finishes are released in seq order.
 - `deletes_queue_behind_inflight_batches` (§4 #5) — a delete arriving mid-batch is applied after that batch, in one FIFO.
 - `hits_are_never_reemitted` — a producer's hits never re-enter downstream edges.
@@ -486,7 +486,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `fleet_tables_scope_by_token` — an org grant sees its org's projects, its own and fleet-wide nodes, and only its org's leases in `fg.nodes.leases`; an owner sees all.
 - `pending_recipes_override_one_query` — a pending `(table, column, op key)` reads that key's stored cells and null elsewhere for one query; nothing reaches the catalog.
 
-`crates/fg-coordinator/src/tests/leases.rs` — **353 lines**
+`crates/fg-coordinator/src/tests/leases.rs` — **356 lines**
 - `lease_generation_rules` — table: each relet gets a new gen; a stalled lease moves to an idle node; a node that stops reading is declared lost. Submit records the job's ops (`fg.ops`, `defined_in_job`) and the job of each recipe it defines.
 - `followers_reach_every_writer` (O-D5) — a writer's lease names the gens that follow its table, a follower's live input names its writers, and every held writer gets `Followers` when a follower is placed or released.
 - `placement_fits` — table: cpu, gpu, memory and host patterns (over node id, host and labels); 3.6 GPU workers on 2 GPUs place two and queue one; nodes on another version are excluded.
@@ -504,7 +504,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `parts_typing_a_column_alike_but_tagging_it_otherwise_both_commit` (R1-3) — field metadata never panics a round; types compare by data type.
 - `a_round_naming_a_retired_pack_is_refused_for_a_rewrite` — a part reusing a pack a GC sweep marked is refused `Transient`; the stream takes that seq again.
 
-`crates/fg-node/src/tests/feed.rs` — **250 lines**
+`crates/fg-node/src/tests/feed.rs` — **278 lines**
 - `feed_reads_committed_then_live_dropping_at_or_below_cursor` — no position is read twice across the switch.
 - `relet_feed_follows_notices_to_the_old_high_water` — the switch to the live tail waits for each producer's committed high-water.
 - `a_stage_is_covered_only_while_what_it_read_is_current` — a stage's coverage of a fragment holds while its `files_read` equals what it reads now (`keep::reads`) and no stage it reads reruns there.
@@ -633,17 +633,18 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `graph_rejects_input_mutation` — adding, replacing or deleting an input column fails and leaves the table unchanged, even when the wiring function raises later (api-consistency §2).
 - `graph_returns_the_wiring_result` — the result is unchanged, and tables created inside still work.
 
-`python/tests/test_worker_streams.py` — **109 lines**
+`python/tests/test_worker_streams.py` — **115 lines**
 - `each_iter_opens_a_pass` — the worker records a pass per `iter()` with consumed offsets.
 - `checkpoint_is_the_last_yield_of_the_resume_type` — a later yield of another type does not replace it.
 - `worker_reseeds_at_each_closed_link` — after link k closes, and at a restart after link k, the worker reseeds from link k's key, before a user `resume=` restores its own generator state.
 
-`python/tests/test_bundle.py` — **166 lines**
+`python/tests/test_bundle.py` — **163 lines**
 - `run_uploads_the_reached_source_and_lockfile_as_one_canonical_tar_zst` — `run` packs the reached source and the lockfile as one canonical tar.zst blob, named by its hash.
 - `worker_unpacks_the_bundle_once_and_loads_a_main_script_from_it` — a worker unpacks a bundle once per hash and imports ops defined in a `__main__` script (as `__fg_main__`).
 - `sql_and_get_send_the_definitions_no_run_has_submitted` — `sql` and `get` carry the handle's pending IR (definitions.md:61).
 - `run_meta_names_the_git_commit_and_a_hash_of_uncommitted_changes` — `JobMeta.git_commit` and `git_dirty_hash` (fg.jobs).
 - `a_directory_blob_is_a_canonical_tar_that_unpacks_on_use` — a directory `Path` encodes as a canonical tar (K21; times do not change its hash) and reads back as a directory, unpacked on first use (`blob / name`).
+- `a_blob_keeps_its_file_name_through_encode_and_decode` — a blob cell carries the file name it was made from; a decoded blob's `.name` (and its filled file) is that name, and an untouched blob encodes to the same cell.
 
 ### MVP 3 · Unit, Rust — 982 lines, 28 tests
 
@@ -694,10 +695,11 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 `crates/fg-node/src/tests/parents.rs` — **47 lines**
 - `covered_parents_keep_their_children_but_refreshed_ones` — a fragment expanded under this op's recipe, or one it keeps, calls none of its parents but `refresh=` ones; a new fragment's parents run; a failed parent leaves the lease's fragments unexpanded.
 
-`crates/fg-node/src/tests/range.rs` — **300 lines**
+`crates/fg-node/src/tests/range.rs` — **328 lines**
 - `range_driver_closes_links_and_restarts_after_one` — links close only at checkpoints, end of pass or end of input, never at batch boundaries; a restart in the job keeps its block, voids `[block, >k]` and continues at k+1.
 - `link_part_depends_on_everything_read` (§4 #8) — a link part names every live file its read ranges passed.
 - `retry_policy_by_split` — per-row failed rows retry up to `retries`; a stream restarts after its last committed link.
+- `workers_read_column_values_and_table_records` — a column stream sends its values as `value`; a table stream its records without `_pos`, `__fg_*` and `_rowaddr`.
 
 `crates/fg-node/src/tests/view.rs` — **320 lines**
 - `parent_index_evicts_on_advanced` (§4 #31) — the children buffer drops entries once `Advanced` passes P, so it stays bounded.
@@ -734,7 +736,7 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 - `loop_finishes_on_a_node_with_little_memory` — under a 512 MB node budget the loop ends without OOM.
 - `loop_children_order_by_production` — a 1→N member feeding its own input writes `[block, i]` positions in production order, by the general order rule.
 
-`tests/test_by.py` — **142 lines**
+`tests/test_by.py` — **143 lines**
 - `by_routes_each_key_to_one_call_and_reads_in_table_order` — readers see table order, not completion order.
 - `by_append_continues_each_bucket_from_its_last_link` — after an append, the continued buckets equal a fresh run.
 - `delete_restarts_only_its_bucket` (§4 #23) — a delete routed by its old key restarts one bucket's chain, and the others read nothing again.
@@ -775,7 +777,7 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 
 ### MVP 4 · Unit, Python — 50 lines, 1 test
 
-`python/tests/test_actor_validation.py` — **78 lines**
+`python/tests/test_actor_validation.py` — **80 lines**
 - `actor_definition_rules` — table: a non-class op; `batch`, `by`, `stream` or `concurrency>1`; public generator methods; class `stop`, `__enter__` or `__exit__`; unknown or private method names raise `AttributeError`; method signatures bind without `self`.
 
 ### MVP 4 · Unit, Rust — 303 lines, 11 tests
@@ -858,9 +860,9 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `develop_and_debug_loop` — a failing row shows in `fg.errors`; a fix with `refresh=` recomputes it; `keep=` on a log-only change recomputes nothing.
 - `examples_and_skill_snippets_run_as_written` — every file in `examples/` and every code block in `skills/fieldgraph` runs against a fresh store.
 
-### MVP 5 · Integration, Rust — 270 lines, 6 tests
+### MVP 5 · Integration, Rust — 276 lines, 6 tests
 
-`crates/fg-embed/tests/maintenance.rs` — **224 lines**
+`crates/fg-embed/tests/maintenance.rs` — **230 lines**
 - `compaction_swaps_files_and_remaps_entries_in_one_txn` (§4 #43) — `_id`, cache, blob and `index=` entries hit through the new files in the same version; no entry points at a removed file.
 - `compaction_never_touches_a_fragment_under_an_open_lease` — the planner skips fragments with open cell writers; a later void still lands.
 - `system_ops_do_not_delay_user_leases` — compaction and run merges use their own slot budget (risk 12).
@@ -871,7 +873,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `snapshot_holds_no_write_lock_during_upload` — commits proceed while a blocked snapshot upload is in flight.
 - `a_forced_takeover_stops_the_old_holder_without_conditional_writes` — on a local-disk store the displaced holder's next renewal reads the lock and is refused.
 
-### MVP 5 · Unit, Rust — 861 lines, 19 tests
+### MVP 5 · Unit, Rust — 865 lines, 19 tests
 
 `crates/fg-store/src/tests/gc.rs` — **204 lines**
 - `gc_eligibility_table` — table: retention window, pinned jobs, running inputs, cursors, open leases, latest versions, `FG_RETENTION=0`, targeted table, cache and job collection.
@@ -908,10 +910,12 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 `crates/fg-coordinator/src/tests/metrics.rs` — **70 lines** (`FakeClock`)
 - `stall_detected_after_60_s_without_a_commit` — `STALL DETECTED` appears at 60 s for an active table, and never for an idle one.
 - `rolling_rates_and_eta` — 5- and 15-minute rates and the measured ETA from sampled counters.
+- `progress_has_the_contract_columns_and_pending_adds_up` — `Job.progress` leads with op, rows_in, done, cached, pending, failed, throughput and workers; pending = rows_in − done − cached − failed; throughput is done per elapsed second.
 
-`crates/fg-coordinator/src/tests/system.rs` — **94 lines**
+`crates/fg-coordinator/src/tests/system.rs` — **98 lines**
 - `a_bad_index_column_is_refused_at_definition` — `index=` on a missing column or an unindexable type (a list) fails at definition, naming the column and type; a good one is recorded.
 - `small_fragments_get_one_compaction_and_a_failed_one_is_not_retried` — two concurrent checks over 8+ small fragments lease one `Compact`, with no workers; once it failed, the table gets no other on its own.
+- `a_compaction_yields_to_a_user_lease_granted_over_its_fragments` — a compaction commits alone; a user lease granted over one of its fragments, or a job still planning on its table, makes it yield (its parts dropped); it is cancelled, not failed, so the table is compacted again once the lease ends.
 
 `crates/fg-coordinator/src/tests/preflight.rs` — **38 lines**
 - `preflight_checks` — table: secret decryption, environment capacity (fail or warn), pinned working directories; all checks run in one pass before leasing, and a failing submit makes no job and no lease.
@@ -1336,9 +1340,9 @@ Tests and lines per MVP and level. The lines are the file budgets above. Python 
 | 2. Cluster | 55 · 1,265 | 10 · 328 | — | 20 · 899 | 7 · 335 | 92 · 2,827 |
 | 3. All op shapes | 69 · 1,313 | 8 · 390 | 5 · 120 | 27 · 935 | 3 · 90 | 112 · 2,848 |
 | 4. Continuous | 42 · 1,020 | 4 · 160 | 1 · 50 | 11 · 303 | 3 · 70 | 61 · 1,603 |
-| 5. Operations | 36 · 846 | 6 · 270 | — | 17 · 861 | 3 · 80 | 62 · 2,057 |
+| 5. Operations | 36 · 846 | 6 · 276 | — | 17 · 865 | 3 · 80 | 62 · 2,067 |
 | Shared helpers | 225 | 200 (`fg-testkit`) | 40 | (in `fg-testkit`) | 120 | 585 |
-| **Total** | **261 · 6,004** | **41 · 1,963** | **22 · 690** | **162 · 5,714** | **16 · 695** | **502 · 15,170** |
+| **Total** | **261 · 6,004** | **41 · 1,969** | **22 · 690** | **162 · 5,718** | **16 · 695** | **502 · 15,180** |
 
 Cells read "tests · lines". The helper row has lines only.
 

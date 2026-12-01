@@ -205,6 +205,9 @@ async fn followers_reach_every_writer() {
     assert_eq!((f.table, f.followers[0].generation), (TableId(5), GenId(101)));
     c.0.grant_group(l(102, 5, None)).await;
     assert_eq!(lease(&n).await.1.followers[0].generation, GenId(101), "a later writer's lease has them");
+    let push = tokio::time::timeout(std::time::Duration::from_secs(5), reader.recv()).await;
+    let Ok(Ok(Some(Msg::Push(p)))) = push else { panic!("a later writer is announced: {push:?}") };
+    assert_eq!((p.table, p.writer), (TableId(5), GenId(102)), "its followers wait for it");
     c.0.release(GenId(102)).await;
     let end = tokio::time::timeout(std::time::Duration::from_secs(5), reader.recv()).await;
     let Ok(Ok(Some(Msg::Ended(e)))) = end else { panic!("the writer's end: {end:?}") };

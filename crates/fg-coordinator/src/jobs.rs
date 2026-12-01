@@ -15,7 +15,6 @@ use fg_model::record::{Args, File, Job, JobState, Recipe, TableKind, Time};
 use fg_model::rpc::{Submit, WorkerDef};
 use fg_model::wire::{Lease, Work};
 use fg_model::{Error, Result};
-use fg_store::system;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -209,6 +208,9 @@ impl Shared {
         facts::fold_loops(&plan, &mut targets);
         let job = self.blocks.job().await?;
         self.claim(job, &targets)?;
+        if self.stale(job, &plan, &targets).await {
+            return Box::pin(self.submit(submit)).await; // a compaction retired what it planned on
+        }
         let names: Vec<&Name> = targets.iter().flat_map(|t| &t.names).collect();
         let mut record = facts::describe(job, submit, &plan, &names);
         let mut grants = self.start(&mut record, &plan, targets, submit).await;

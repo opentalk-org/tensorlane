@@ -68,12 +68,19 @@ def serve(m, *calls, seed=1):
         ]
     )
     asyncio.run(worker.serve(lambda: next(streams, None)))
-    replies = [
-        [(m, b and [r if "__fg_error" in r else r.get("value", r) for r in codec.decode(b)]) for m, b in s]
-        for s in sent
-    ]
+    replies = []
+    for s in sent:
+        replies.append([(m, b and values(b)) for m, b in s])
     assert all("Error" in r[-1][0] or (r[-1] == END and "Stats" in r[-2][0]) for r in replies)
-    return [[x for x in r if "Stats" not in x[0]] for r in replies]
+    out = []
+    for r in replies:
+        out.append([x for x in r if "Stats" not in x[0]])
+    return out
+
+
+def values(batch) -> list:
+    """A reply batch's values; a failed row stays whole."""
+    return [r if "__fg_error" in r else r.get("value", r) for r in codec.decode(batch)]
 
 
 def test_one_call_stream_per_op_shape(module):
@@ -106,7 +113,10 @@ def test_exceptions_cross_with_type_message_and_traceback(module, capfd):
     capfd.readouterr()
     serve(m, ("slow", {"x": [0]}), ("slow", {"x": [1]}))
     marks = [line for line in capfd.readouterr().out.splitlines() if line.startswith("\x1ffg")]
-    assert sorted(marks) == sorted(f"\x1ffg {i:032x} {e}" for i in (0, 1) for e in ("start", "end"))
+    want = []
+    for i in (0, 1):
+        want += [f"\x1ffg {i:032x} start", f"\x1ffg {i:032x} end"]
+    assert sorted(marks) == sorted(want)
 
 
 def test_worker_seeds_generators_from_the_call_seed(module, tmp_path, monkeypatch):

@@ -147,7 +147,9 @@ def bundle(ops) -> tuple[str, pathlib.Path]:
     `uv.lock`, as a canonical tar (sorted paths, mtime 0, uid/gid 0) compressed with zstd. Paths
     are module paths, so the unpacked directory goes on `sys.path`; `__main__` is `__fg_main__.py`.
     Returns its BLAKE3 hex hash and a local file holding it."""
-    files, todo = {}, [sys.modules[m] for o in ops for m in o.walk.modules if m in sys.modules]
+    files, todo = {}, []
+    for o in ops:
+        todo += [sys.modules[m] for m in o.walk.modules if m in sys.modules]
     while todo:
         mod = todo.pop()
         path, name = getattr(mod, "__file__", None), MAIN if mod.__name__ == "__main__" else mod.__name__
@@ -196,15 +198,13 @@ def _definitions(source: bytes) -> bytes:
     `job.wait`) are blanked, keeping line numbers, so a worker never runs the script again."""
     body = ast.parse(source).body
     kept = [isinstance(n, _DEFINES) for n in body]
-    targets = [
-        {t.id for t in ast.walk(n) if isinstance(t, ast.Name) and isinstance(t.ctx, ast.Store)}
-        if isinstance(n, ast.Assign | ast.AnnAssign) and n.value is not None
-        else set()
-        for n in body
-    ]
-    pure = [bool(t) and not any(isinstance(c, ast.Call) for c in ast.walk(n)) for n, t in zip(body, targets)]
+    targets = [_assigned(n) for n in body]
+    pure = [bool(t) and not _calls(n) for n, t in zip(body, targets)]
     while True:
-        read = {x.id for n, k in zip(body, kept) if k for x in ast.walk(n) if isinstance(x, ast.Name)}
+        read = set()
+        for n, k in zip(body, kept):
+            if k:
+                read |= _names(n)
         more = [not k and (p or bool(t & read)) for k, p, t in zip(kept, pure, targets)]
         if not any(more):
             break
@@ -215,6 +215,21 @@ def _definitions(source: bytes) -> bytes:
         if not k:
             lines[start - 1 : n.end_lineno] = ["\n"] * (n.end_lineno - start + 1)
     return "".join(lines).encode()
+
+
+def _assigned(n: ast.stmt) -> set[str]:
+    """The names a value assignment binds; none for any other statement."""
+    if not (isinstance(n, ast.Assign | ast.AnnAssign) and n.value is not None):
+        return set()
+    return {t.id for t in ast.walk(n) if isinstance(t, ast.Name) and isinstance(t.ctx, ast.Store)}
+
+
+def _calls(n: ast.AST) -> bool:
+    return any(isinstance(c, ast.Call) for c in ast.walk(n))
+
+
+def _names(n: ast.AST) -> set[str]:
+    return {x.id for x in ast.walk(n) if isinstance(x, ast.Name)}
 
 
 def git_state() -> tuple[str | None, str | None]:

@@ -4,19 +4,28 @@ A message is `(meta, batch or None)`; `_native.CallStream` frames it (fg-model `
 new blob's bytes go up from Rust (`send_file`). The inbox keeps messages that arrive before they
 are asked for, opens `Device` refs as they come, reads blobs by `BlobGet` and sends reply batches
 after the blobs (`BlobPut`) and device refs they hold.
+
+Seeds: each call or `Init` from its seed, and after each checkpoint from `link_seed`: `random`,
+the legacy `numpy.random` global (seed mod 2³²) and `torch`, each only once imported; a module
+imported later is seeded at import.
 """
 
 import functools
+import importlib.abc
 import json
+import random
+import sys
 import tempfile
 
+import blake3
 import pyarrow as pa
 
-from fieldgraph import codec, tensor
+from fieldgraph import codec, tensor, walker
 from fieldgraph.blob import Blob
 
 PUT = 8 << 20
 END = {"Mark": "End"}
+_current = [0]
 
 
 def meta_json(meta) -> str:
@@ -145,3 +154,50 @@ class Stream:
     async def __aiter__(self):
         for x in self:
             yield x
+
+
+def _seed(name: str) -> None:
+    if name == "numpy":
+        sys.modules["numpy"].random.seed(_current[0] % 2**32)
+    elif name == "torch":
+        sys.modules["torch"].manual_seed(_current[0])
+
+
+class _SeedAtImport(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path, target=None):
+        if name not in ("numpy", "torch"):
+            return None
+        spec = None
+        for f in sys.meta_path:
+            if f is not self and hasattr(f, "find_spec"):
+                spec = f.find_spec(name, path, target)
+            if spec is not None:
+                break
+        if spec is not None:
+            run = spec.loader.exec_module
+
+            def exec_module(module):
+                run(module)
+                _seed(name)
+
+            spec.loader.exec_module = exec_module
+        return spec
+
+
+_HOOK = _SeedAtImport()
+
+
+def seed_all(seed: int) -> None:
+    _current[0] = seed
+    random.seed(seed)
+    for name in ("numpy", "torch"):
+        if name in sys.modules:
+            _seed(name)
+    if _HOOK not in sys.meta_path:
+        sys.meta_path.insert(0, _HOOK)
+
+
+def link_seed(call_key: str, state: bytes) -> int:
+    """The seed after a checkpoint: derive(fg-link, [call key, state digest]), the state digest
+    being the first 16 bytes of the checkpoint blob's hash. A restart after it gets this seed."""
+    return walker.seed(walker.derive(b"fg-link", bytes.fromhex(call_key), blake3.blake3(state).digest()[:16]))

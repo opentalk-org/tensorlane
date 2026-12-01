@@ -16,7 +16,7 @@ use crate::intake::StreamId;
 use fg_link::{Link, Stream};
 use fg_model::ids::{GenId, TableId};
 use fg_model::rpc::WorkerDef;
-use fg_model::wire::{Ended, Follower, Followers, Hello, Lease, Msg, NodeLoad, Outcome};
+use fg_model::wire::{Ended, Follower, Followers, Hello, Lease, LiveInput, Msg, NodeLoad, Outcome, Push};
 use fg_store::serve::{LeaseSet, NodeLease};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
@@ -288,6 +288,26 @@ impl Shared {
         let sends = self.fleet.lock().unwrap().refollow(tables);
         for (stream, followers) in sends {
             let _ = stream.send(Msg::Followers(followers)).await;
+        }
+    }
+
+    /// Tells each held lease that reads a table one of `granted` writes about that writer, so
+    /// its live edge waits for the writer's end (`Ended` on release).
+    pub(crate) async fn announce(&self, granted: &[(GenId, Vec<TableId>)]) {
+        let sends: Vec<(Arc<Stream>, Push)> = {
+            let fleet = self.fleet.lock().unwrap();
+            let mut out = vec![];
+            for (writer, tables) in granted {
+                for h in fleet.leases.values().filter(|h| h.lease.generation != *writer) {
+                    let read = h.lease.inputs.iter().filter(|i| tables.contains(&i.table));
+                    let push = |i: &LiveInput| Push { table: i.table, writer: *writer };
+                    out.extend(read.filter_map(|i| Some((h.stream.clone()?, push(i)))));
+                }
+            }
+            out
+        };
+        for (stream, push) in sends {
+            let _ = stream.send(Msg::Push(push)).await;
         }
     }
 

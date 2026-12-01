@@ -316,7 +316,8 @@ pub enum Guard {
 }
 
 /// Variable prefixes a cluster node's workers never inherit.
-const CREDENTIALS: [&str; 7] = ["AWS_", "AZURE_", "GOOGLE_", "FG_STORE", "FG_TOKEN", "FG_SEAL_KEY", "FG_CA"];
+/// (`FG_CA` names a public certificate: workers that dial an actor trust it.)
+const CREDENTIALS: [&str; 6] = ["AWS_", "AZURE_", "GOOGLE_", "FG_STORE", "FG_TOKEN", "FG_SEAL_KEY"];
 
 /// Variable prefixes a policy always passes: what runs a process, its interpreter and devices.
 const BASE: [&str; 17] = [

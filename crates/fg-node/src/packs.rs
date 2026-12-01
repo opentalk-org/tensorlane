@@ -50,7 +50,7 @@ impl Publisher {
         self.errors_to = Some((name, job, t, (at.0, at.1 + rows.num_rows() as i64)));
         let write = async move {
             let f = data_file(id, fg_store::tables::write_fragment(&store, t, id, &rows).await?);
-            Ok(if own && false { Entry::File(f) } else { Entry::Record(f) })
+            Ok(if own { Entry::File(f) } else { Entry::Record(f) })
         };
         self.writing.push((id, tokio::spawn(write)));
         Ok(())

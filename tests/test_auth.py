@@ -131,6 +131,14 @@ def test_data_port_answers_an_unauthenticated_peer_with_an_error_only(cluster):
         except (ssl.SSLError, ConnectionError):
             answer = b""
     assert b"row" not in answer  # no data, and no hang (the timeout above)
+    # The name in a node's data port certificate is no token: it joins nothing without the cert.
+    with context.wrap_socket(socket.create_connection((host, int(port)), timeout=10)) as tls:
+        [[(_, name)]] = [f for f in tls.getpeercert()["subject"] if f[0][0] == "commonName"]
+    cluster.token()  # the cluster now needs tokens
+    env = cluster.env("node-z", FG_STORE=cluster.store, FG_TOKEN=name)
+    joined = subprocess.run([FG, "node", "--connect", cluster.nodes], env=env, capture_output=True, text=True,
+                            timeout=30, check=False)  # fmt: skip
+    assert joined.returncode != 0 and "permission denied" in joined.stderr, joined.stderr
 
 
 def test_revoked_token_cannot_connect(cluster, monkeypatch):

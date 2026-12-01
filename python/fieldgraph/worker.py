@@ -19,9 +19,7 @@ arguments read by `BlobGet` (`BlobInfo`, then `Batch [data]`* and `Mark::End`); 
 reply goes up first as `BlobPut{hash: null, len}` and `Batch [data]`*. CUDA tensors cross as
 `Device` refs, released with `Release(id)`. A call runs with its `TMPDIR`.
 
-Seeds: each call or `Init` from its seed, and after each checkpoint from `link_seed`: `random`,
-the legacy `numpy.random` global (seed mod 2³²) and `torch`, each only once imported; a module
-imported later is seeded at import. Calls write capture marks (`\\x1ffg <call key> start|end`) to
+Seeds: `fieldgraph.link`. Calls write capture marks (`\\x1ffg <call key> start|end`) to
 fds 1 and 2 so the node can attribute captured output.
 """
 
@@ -32,7 +30,6 @@ import importlib.abc
 import inspect
 import json
 import os
-import random
 import shutil
 import sys
 import tarfile
@@ -42,59 +39,14 @@ import traceback
 import types
 import typing
 
-import blake3
 import pyarrow as pa
 
-from fieldgraph import codec, tensor, walker
+from fieldgraph import codec, tensor
 from fieldgraph.bind import Op, op
-from fieldgraph.link import END, Inbox, Stream, native, state_bytes, state_value
+from fieldgraph.link import END, Inbox, Stream, link_seed, native, seed_all, state_bytes, state_value
 
 CHUNK = 1024
 _instances: dict[str, object] = {}
-_current = [0]
-
-
-def _seed(name: str) -> None:
-    if name == "numpy":
-        sys.modules["numpy"].random.seed(_current[0] % 2**32)
-    elif name == "torch":
-        sys.modules["torch"].manual_seed(_current[0])
-
-
-class _SeedAtImport(importlib.abc.MetaPathFinder):
-    def find_spec(self, name, path, target=None):
-        if name not in ("numpy", "torch"):
-            return None
-        finders = (f for f in sys.meta_path if f is not self and hasattr(f, "find_spec"))
-        spec = next((s for f in finders if (s := f.find_spec(name, path, target)) is not None), None)
-        if spec is not None:
-            run = spec.loader.exec_module
-
-            def exec_module(module):
-                run(module)
-                _seed(name)
-
-            spec.loader.exec_module = exec_module
-        return spec
-
-
-_HOOK = _SeedAtImport()
-
-
-def seed_all(seed: int) -> None:
-    _current[0] = seed
-    random.seed(seed)
-    for name in ("numpy", "torch"):
-        if name in sys.modules:
-            _seed(name)
-    if _HOOK not in sys.meta_path:
-        sys.meta_path.insert(0, _HOOK)
-
-
-def link_seed(call_key: str, state: bytes) -> int:
-    """The seed after a checkpoint: derive(fg-link, [call key, state digest]), the state digest
-    being the first 16 bytes of the checkpoint blob's hash. A restart after it gets this seed."""
-    return walker.seed(walker.derive(b"fg-link", bytes.fromhex(call_key), blake3.blake3(state).digest()[:16]))
 
 
 def _error(e: BaseException) -> dict:

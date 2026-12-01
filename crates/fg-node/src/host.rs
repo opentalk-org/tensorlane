@@ -315,8 +315,7 @@ async fn lease(
 
 /// Passes the gen's `Followers` and `Steal` and every notice to the run, and its `Stolen` answers
 /// back; returns once the gen is fenced or its lease stream is gone. A notice is dropped when the
-/// run is behind: notices only ever prune work early. An `Ended` of a writer of its live input
-/// (the coordinator released it) ends that writer's edge.
+/// run is behind: notices only ever prune work early.
 async fn listen(
     stream: &Stream,
     (generation, live): (GenId, Option<mpsc::Sender<(GenId, Msg)>>),
@@ -335,11 +334,8 @@ async fn listen(
             msg = stream.recv() => match msg {
                 Ok(Some(Msg::Fence(f))) if f.generation == generation => return,
                 Ok(Some(m @ (Msg::Followers(_) | Msg::Steal(_)))) => drop(control.send(m).await),
-                Ok(Some(Msg::Ended(e))) => {
-                    if let Some(live) = &live {
-                        drop(live.send((e.generation, Msg::Mark(fg_model::wire::Mark::End))).await);
-                    }
-                }
+                Ok(Some(Msg::Push(p))) => crate::serve::tell(&live, p.writer, Msg::Push(p)).await,
+                Ok(Some(Msg::Ended(e))) => crate::serve::tell(&live, e.generation, Msg::Ended(e)).await,
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => return,
             },

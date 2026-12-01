@@ -7,7 +7,7 @@
 //! - Lance sees the same store, rooted at `tables/<id>`.
 
 use crate::Ctx;
-use crate::cellrun_io::{MEMO, Memo};
+use crate::{cellrun_io::MEMO, cellrun_io::Memo, lancefile::Decoded};
 use bytes::Bytes;
 use fg_model::config::Backoff;
 use fg_model::formats::{CellRun, Footer};
@@ -66,15 +66,18 @@ pub async fn retry<T, F: Future<Output = Result<T>>>(b: &Backoff, mut f: impl Fn
     }
 }
 
+/// A table's head manifest and the one before it.
+type Heads = [Option<Arc<Manifest>>; 2];
+
 #[derive(Clone)]
 pub struct Store {
     /// Key-map footers of the runs probed so far, by path: the fence keys stay in memory.
     pub(crate) footers: Arc<Mutex<HashMap<String, Arc<Footer>>>>,
     /// Each table's head manifest as last committed here and the one before it, so a commit builds
     /// on the head and a lease planned just before it reads its version, neither read back.
-    heads: Arc<Mutex<HashMap<TableId, [Option<Arc<Manifest>>; 2]>>>,
-    /// Committed cell runs read here, decoded.
-    pub(crate) runs: Arc<Memo<Arc<CellRun>>>,
+    heads: Arc<Mutex<HashMap<TableId, Heads>>>,
+    /// Committed cell runs and manifests read here, decoded: neither ever changes.
+    pub(crate) runs: Arc<Memo<Decoded>>,
     pub(crate) inner: Arc<dyn ObjectStore>,
     /// `inner` with per-table stores over their tables' prefixes (`placement`).
     pub(crate) router: crate::placement::Router,

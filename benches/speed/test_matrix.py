@@ -113,7 +113,13 @@ def test_speed_copies(shape, home):
     got = measure(shape, N, str(home / "store"), home)
     assert got["copied"] is not None, "this _native has no copied_bytes (rebuild with uv sync)"
     per_byte = got["copied"] / (N * 24)  # input bytes: an 8-byte x, its `_id` and `k`, ~8 bytes each
-    record(f"speed_{shape}_copies", 1.0, max(per_byte, 1e-9), unit="Link bytes copied per input byte")
+    record(
+        f"speed_{shape}_copies",
+        1.0,
+        max(per_byte, 1.0),
+        unit="1 / Link bytes copied per input byte",
+        per_byte=per_byte,
+    )
     assert per_byte <= 1.0, f"{shape}: {per_byte:.2f} Link bytes copied per input byte"
 
 

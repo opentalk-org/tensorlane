@@ -217,8 +217,10 @@ impl Node {
             o.errors_to = Some(to); // call records are this sibling's rows (K9)
             others.push(o);
         }
-        let read = drivers.iter().filter(|d| d.writes().is_some()).flat_map(|d| d.inputs());
-        let internal = read.map(|i| i.table).filter(|t| writes.contains(t)).collect();
+        let outs: Vec<TableId> = drivers.iter().map(|d| d.writes().unwrap_or(lease.table)).collect();
+        let reads = drivers.iter().enumerate().flat_map(|(i, d)| d.inputs().into_iter().map(move |r| (i, r)));
+        let by_other = |(i, t): &(usize, TableId)| outs.iter().enumerate().any(|(j, o)| j != *i && o == t);
+        let internal = reads.map(|(i, r)| (i, r.table)).filter(by_other).map(|r| r.1).collect();
         let mut sink = Sink::new(self.store.clone(), p, rows, ms(&self.interval));
         sink.puts = self.puts.clone();
         sink.tables(others, internal);
@@ -249,8 +251,9 @@ pub(crate) async fn drive(
     }
 }
 
-/// A driver finishes once it is done, or once the feed closed and it reads no table the lease
-/// writes; a loop member reads its sibling's rows until the sibling finishes and ends them.
+/// A driver finishes once it is done, or once the feed closed and every other driver writing a
+/// table it reads finished (a column of a 1→N op's children waits for the expansion); a loop
+/// member reads its sibling's rows until the sibling finishes and ends them.
 async fn stages(
     drivers: &mut [Box<dyn Driver>],
     mut feed: mpsc::Receiver<Result<Event>>,
@@ -258,8 +261,12 @@ async fn stages(
 ) -> Result<Vec<(TableId, u64)>> {
     let mut reads: Vec<Vec<TableId>> =
         drivers.iter().map(|d| d.inputs().into_iter().map(|i| i.table).collect()).collect();
-    let waits: Vec<bool> = reads.iter().map(|r| r.iter().any(|t| sink.internal.contains(t))).collect();
+    let outs: Vec<TableId> = drivers.iter().map(|d| d.writes().unwrap_or(sink.out.0)).collect();
     let (mut open, mut finished) = (true, vec![false; drivers.len()]);
+    // A driver reading rows another one of the lease writes waits for it to finish.
+    let waits = |i: usize, finished: &[bool], reads: &[Vec<TableId>]| {
+        (0..outs.len()).any(|j| j != i && !finished[j] && reads[i].contains(&outs[j]))
+    };
     let wake = Arc::new(tokio::sync::Notify::new());
     let woken: Vec<usize> = (0..drivers.len()).filter(|&i| drivers[i].wake_on(wake.clone())).collect();
     while finished.contains(&false) {
@@ -292,7 +299,7 @@ async fn stages(
             }
         }
         for i in 0..drivers.len() {
-            if !finished[i] && (drivers[i].done() || !open && !waits[i]) {
+            if !finished[i] && (drivers[i].done() || !open && !waits(i, &finished, &reads)) {
                 sink.target(drivers[i].writes());
                 drivers[i].finish(sink).await?;
                 // A finished driver takes no more events: a loop member's late rows are moot.

@@ -181,6 +181,17 @@ impl Shared {
 
     /// Places every lease of a group and sends them, or queues the whole group.
     pub(crate) async fn grant_group(self: &Arc<Self>, mut leases: Vec<Lease>) {
+        for l in &leases {
+            eprintln!(
+                "PROBE grant job={} gen={} t={} sys={} frags={:?} heads={:?}",
+                l.job.0,
+                l.generation.0,
+                l.table.0,
+                matches!(l.work, fg_model::lease::Work::System(_)),
+                l.region.fragments,
+                l.heads
+            );
+        }
         let links = {
             let mut fleet = self.fleet.lock().unwrap();
             let Some(nodes) = fleet.pick_all(&leases) else {
@@ -198,10 +209,12 @@ impl Shared {
             nodes.iter().zip(&mut leases).map(|(n, l)| fleet.hold(*n, l)).collect::<Vec<_>>()
         };
         let read: BTreeSet<TableId> = leases.iter().flat_map(|l| &l.inputs).map(|i| i.table).collect();
+        let granted: Vec<_> = leases.iter().map(|l| (l.generation, crate::facts::writes(l))).collect();
         for (link, lease) in links.into_iter().zip(leases) {
             self.send_lease(link, lease).await;
         }
         self.send_followers(&read).await;
+        self.announce(&granted).await;
     }
 }
 

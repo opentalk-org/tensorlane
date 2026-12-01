@@ -96,14 +96,20 @@ def test_checkpoint_is_the_last_yield_of_the_resume_type(module):
 def test_worker_reseeds_at_each_closed_link(module):
     m = module(SRC)
     (fresh,) = serve(m, ("train", {}, *inputs([1, 2])), seed=5)
-    draws = [r["draw"] for _, b in fresh if b for r in b if isinstance(r, dict) and r.get("draw") is not None]
+    draws = [r["draw"] for r in records(fresh) if r.get("draw") is not None]
     state = worker.state_bytes(m.State(1))
     seed = worker.link_seed("0" * 32, state)  # a restart after link 0 resumes its state after the reseed
     assert draws == [random.Random(5).random(), random.Random(seed).random()]
     (again,) = serve(m, ("train", {"__fg_resume": [state]}, *inputs([2])), seed=seed)
-    assert [r for _, b in again if b for r in b if isinstance(r, dict) and r.get("draw")] == [
-        {"draw": draws[1]}
-    ]
+    assert [r for r in records(again) if r.get("draw")] == [{"draw": draws[1]}]
     assert checkpoints(again) == checkpoints(fresh)[1:], (
         "the restart draws and checkpoints as a fresh run did"
     )
+
+
+def records(reply) -> list[dict]:
+    """The dict records a reply's batches carry."""
+    out = []
+    for _, batch in reply:
+        out += [r for r in batch or () if isinstance(r, dict)]
+    return out

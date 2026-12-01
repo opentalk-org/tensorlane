@@ -191,9 +191,7 @@ impl<'a> Slots<'a> {
     /// Opens `call`'s stream on the next slot with room and sends it, after the `Init` of its
     /// instance when the slot's process does not hold that yet.
     pub(crate) async fn call(&self, mut call: Call) -> Result<CallStream> {
-        if let Some(gate) = &self.gate {
-            gate.admit().await;
-        }
+        futures::future::OptionFuture::from(self.gate.as_ref().map(|g| g.admit())).await;
         let dir = self.tmp.as_ref().map(|t| t.call()).transpose()?;
         call.tmpdir = dir.as_ref().map(|d| d.path().display().to_string()).unwrap_or_default();
         let init = call.instance.and_then(|k| Some((k, self.instances.lock().unwrap().get(&k)?.clone())));
@@ -234,7 +232,7 @@ impl<'a> Slots<'a> {
     }
 
     /// The first slot from the round-robin start that has room, else a wait on the start slot.
-    async fn room(&self) -> Result<(usize, OwnedSemaphorePermit)> {
+    pub(crate) async fn room(&self) -> Result<(usize, OwnedSemaphorePermit)> {
         let n = self.slots.len();
         let start = self.next.fetch_add(1, Relaxed);
         let mut open = vec![];
@@ -267,16 +265,19 @@ impl<'a> Slots<'a> {
             return;
         }
         let Ok(worker) = spawn().await else { return slot.down = true };
-        if let Some(w) = std::mem::replace(slot, Slot::new(None, Some(worker))).worker {
-            tokio::spawn(w.kill());
-        }
+        let old = std::mem::replace(slot, Slot::new(None, Some(worker))).worker;
+        old.map(|w| tokio::spawn(w.kill()));
     }
 
-    /// Takes the worker processes out, each with whether its calls work; the slots stay down.
+    /// Takes the worker processes out, each with whether it is idle and works; the slots stay down.
     pub(crate) async fn release(&self) -> Vec<(Worker, bool)> {
-        let all = futures::future::join_all(self.slots.iter().map(|s| s.1.lock())).await;
-        let up = |s: &Slot| !s.lost.load(Relaxed);
-        all.into_iter().filter_map(|mut s| (s.down = true, s.worker.take().map(|w| (w, up(&s)))).1).collect()
+        let mut out = vec![];
+        for (open, slot) in &self.slots {
+            let mut s = slot.lock().await;
+            let up = !s.lost.load(Relaxed) && open.available_permits() == self.depth as usize;
+            out.extend((s.down = true, s.worker.take()).1.map(|w| (w, up)));
+        }
+        out
     }
 }
 

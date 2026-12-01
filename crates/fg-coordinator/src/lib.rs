@@ -20,6 +20,7 @@ pub mod edits;
 mod facts;
 mod fence;
 mod groups;
+mod indexes;
 pub mod intake;
 pub mod jobs;
 mod leases;
