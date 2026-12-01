@@ -9,6 +9,7 @@ use fg_logic::ir::{GraphSpec, Name, Node, OpSpec};
 use fg_logic::keys;
 use fg_model::ids::{FileId, JobId, Key, TableId};
 use fg_model::lease::LeaseOptions;
+use fg_model::part::Expanded;
 use fg_model::record::{Coverage, File, Recipe, TableKind};
 use fg_model::rpc::{RunOptions, SliceRows, Submit};
 use fg_model::{Error, Result};
@@ -36,7 +37,13 @@ pub(crate) async fn lease_options(
         _ => None,
     });
     let only = only.collect();
-    Ok(LeaseOptions { follow, limit, slice, only, index, refresh, disk_cache, ..Default::default() })
+    let mut live = vec![]; // listed editable tables (execution.md): the node watches those it reads
+    for target in &graph.targets {
+        let fg_logic::ir::Target::Table(name) = target else { continue };
+        let made = graph.nodes.keys().any(|n| n.table() == Some(name.as_str()));
+        live.extend(if made { None } else { catalog.table_id(name).await? });
+    }
+    Ok(LeaseOptions { follow, limit, slice, only, index, refresh, disk_cache, live, ..Default::default() })
 }
 
 /// Records `keep=`: the new key of each kept op keeps the key that last wrote its output
@@ -95,18 +102,25 @@ fn read_at(plan: &crate::facts::Plan, names: &[Name]) -> Option<Vec<(String, Key
     crate::facts::columns_of(&plan.graph, names)?.into_iter().zip(names).map(read).collect()
 }
 
-/// The coverage rows of what a 1→N lease expanded whole.
-pub(crate) fn expanded(e: &fg_model::part::Expanded) -> Vec<Coverage> {
-    let row = |&fragment| Coverage {
-        table_id: e.table,
-        fragment,
-        column_name: e.name.clone(),
-        op_key: e.op_key,
-        files_read: format!("v{}", e.version),
-        sample: None,
-        recipe: e.recipe,
-    };
-    e.fragments.iter().map(row).collect()
+/// The coverage rows of what 1→N leases expanded whole, each with its job. The versions of its
+/// input its own job committed after the lease began it read live: coverage holds at the last.
+pub(crate) async fn expanded(catalog: &Catalog, done: &[(JobId, &Expanded)]) -> Result<Vec<Coverage>> {
+    let mut out = vec![];
+    for (job, e) in done {
+        let later = catalog.versions(e.table).await?.into_iter().filter(|v| v.lance > e.version);
+        let lance = later.take_while(|v| v.job == Some(*job)).last().map_or(e.version, |v| v.lance);
+        let row = |&fragment| Coverage {
+            table_id: e.table,
+            fragment,
+            column_name: e.name.clone(),
+            op_key: e.op_key,
+            files_read: format!("v{lance}"),
+            sample: None,
+            recipe: e.recipe,
+        };
+        out.extend(e.fragments.iter().map(row));
+    }
+    Ok(out)
 }
 
 /// Whether a lease of 1→N or stream ops (`names` on `t`) has nothing to do: no `refresh=`, its columns

@@ -2,9 +2,12 @@
 
 import dataclasses
 import os
+import re
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
+from conftest import run_script
 
 import fieldgraph as fg
 
@@ -158,3 +161,44 @@ def test_develop_and_debug_loop(p, tmp_path):
     ok(p.run(t.y, keep=[op]))
     assert len(calls(log)) == 6, "a log-only change recomputes nothing"
     assert p.get(t.y) == [0, 2, 4, 6, 8]
+
+
+ROOT = Path(__file__).parent.parent
+DOCS = sorted(ROOT.glob("examples/*.py")) + sorted(ROOT.glob("skills/fieldgraph/**/*.md"))
+OPEN = re.compile(r"^p = fg\.project\(.*\)$", re.MULTILINE)
+# The project the skill's references assume: `clips` of files with a computed `text`, and
+# `samples`, a table with a writer and the same column.
+CLIPS = """
+from pathlib import Path
+
+
+def describe_text(path: Path) -> str:
+    \"\"\"The number of characters in a file.\"\"\"
+    return f"{len(path.read_text())} chars"
+
+
+Path("main.txt").write_text("nine words")
+clips = p.table("clips", [{"id": "c1", "audio": Path("main.txt")}])
+clips["text"] = fg.op(describe_text)(clips.audio)
+samples = p.table("samples", p.table("recordings", [{"id": "r1", "audio": Path("main.txt")}]))
+samples["text"] = fg.op(describe_text)(samples.audio)
+assert p.run(clips, samples).wait().status == "succeeded"
+"""
+
+
+@pytest.mark.parametrize("doc", DOCS, ids=lambda d: str(d.relative_to(ROOT)))
+def test_examples_and_skill_snippets_run_as_written(p, reopen, tmp_path, doc):
+    opener = reopen.strip().splitlines()[-1]
+    if doc.suffix == ".py":
+        run_script(OPEN.sub(opener, doc.read_text()), tmp_path)
+        return
+    run_script(reopen + CLIPS, tmp_path)
+    for lang, code in re.findall(r"```(python|sql)\n(.*?)```", doc.read_text(), re.DOTALL):
+        jobs = [j["id"] for j in p.sql("SELECT id FROM fg.jobs ORDER BY submitted").to_pylist()]
+        fill = {"<job>": jobs[-1], "<earlier_job>": jobs[0], "<op>": "describe_text", "<table>": "clips"}
+        for k, v in {**fill, "<file>": "main.txt"}.items():
+            code = code.replace(k, v)
+        if lang == "sql":
+            p.sql(code).to_pylist()
+        else:
+            run_script(OPEN.sub(opener, code), tmp_path)

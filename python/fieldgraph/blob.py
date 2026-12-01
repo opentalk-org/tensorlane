@@ -175,15 +175,14 @@ _DEFINES = (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, a
 
 def _definitions(source: bytes) -> bytes:
     """A client script as its workers import it: its imports, functions and classes, and the
-    assignments that call nothing or that kept code reads. Its actions (`fg.project`, `p.run`,
-    `job.wait`) are blanked, keeping line numbers, so a worker never runs the script again."""
+    assignments kept code reads. The rest (`fg.project`, `p.run`, `sys.argv[1]`) is blanked,
+    keeping line numbers, so a worker never runs the script's own work."""
     body = ast.parse(source).body
     kept = [isinstance(n, _DEFINES) for n in body]
     targets = [_assigned(n) for n in body]
-    pure = [bool(t) and not _calls(n) for n, t in zip(body, targets)]
     while True:
         read = set().union(*(_names(n) for n, k in zip(body, kept) if k))
-        more = [not k and (p or bool(t & read)) for k, p, t in zip(kept, pure, targets)]
+        more = [not k and bool(t & read) for k, t in zip(kept, targets)]
         if not any(more):
             break
         kept = [k or m for k, m in zip(kept, more)]
@@ -200,10 +199,6 @@ def _assigned(n: ast.stmt) -> set[str]:
     if not (isinstance(n, ast.Assign | ast.AnnAssign | ast.AugAssign) and n.value is not None):
         return set()
     return {t.id for t in ast.walk(n) if isinstance(t, ast.Name) and isinstance(t.ctx, ast.Store)}
-
-
-def _calls(n: ast.AST) -> bool:
-    return any(isinstance(c, ast.Call) for c in ast.walk(n))
 
 
 def _names(n: ast.AST) -> set[str]:

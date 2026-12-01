@@ -96,7 +96,9 @@ class History:
     def play(self) -> tuple[Program, list[str]]:
         prog, lines = self.start, []
         for n, e in enumerate(self.edits):
-            prog, line = apply(prog, e, n)
+            before, (prog, line) = prog.rows, apply(prog, e, n)
+            if "join" in prog.extras and prog.rows != before:  # `u` follows the rows, as fresh defines it
+                line += f"\nu = p.table('u', {prog.joined()})"
             lines.append(line)
         return prog, lines
 
@@ -158,18 +160,24 @@ PLACEMENTS = [
     ("rows per call 64", {"batch": (64, 500)}),
     ("profile", {"profile": "cpu"}),
     ("index and disk cache", {"index": ["x"], "disk_cache": True}),
-    ("workers", {"worker": "p.worker('w', ops={ops}, count=2, cpu=0.5, memory='1GB')"}),
+    # A worker count is placement for per-row work only; a stream's `count` is a rank group, which
+    # changes results and keys (design.md:37, cache.md:9), so the stream ops keep one process.
+    (
+        "workers",
+        {
+            "worker": "p.worker('w', ops={ops}, count=2, cpu=0.5, memory='1GB')\n"
+            "p.worker('s', ops={streams}, cpu=0.5, memory='1GB')"
+        },
+    ),
     ("slices", {"slices": True}),
 ]
 
 
 def placed(projects: Projects, prog: Program, ctl: str, name: str, o: dict):
     q, _ = projects.new("embed" if name == "embed" else None)
-    ops = [f"c{i}" for i in range(len(prog.stages))]
-    ops += [
-        f for e, f in (("expand", "children"), ("stream", "running"), ("value", "total")) if e in prog.extras
-    ]
-    lines = (o["worker"].format(ops=ops),) if "worker" in o else ()
+    ops = [f"c{i}" for i in range(len(prog.stages))] + (["children"] if "expand" in prog.extras else [])
+    streams = [f for e, f in (("stream", "running"), ("value", "total")) if e in prog.extras]
+    lines = (o["worker"].format(ops=ops, streams=streams),) if "worker" in o else ()
     if o.get("slices"):
         for i in range(len(prog.stages)):
             go(q, dataclasses.replace(prog, stages=prog.stages[: i + 1], extras=()), ctl, o)

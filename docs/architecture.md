@@ -123,7 +123,7 @@ Required resource enforcement reads cgroup v1/v2 CPU quota, memory, usage, and t
 ```text
 <store_root>/
 ├── _fieldgraph.json
-├── tables/<table>.lance/
+├── tables/<stable id>/
 ├── cache/<op>.lance/
 ├── blobs.lance/
 ├── blobs/<first-hex-digit>/<uuid>.pack
@@ -134,7 +134,7 @@ Required resource enforcement reads cgroup v1/v2 CPU quota, memory, usage, and t
     └── logs.lance/
 ```
 
-The store marker identifies the store and layout contract (version 4). Data files use Lance format 2.2. A `.lance/` path is a dataset directory containing multiple objects, not one file. Dataset objects include data files, version manifests, index segments, and metadata. Job ids can identify tagged versions. Catalog files and runtime caches have their own locations and are not all part of this layout.
+The store marker identifies the store and layout contract (version 4). Data files use Lance format 2.2. Each table is one Lance dataset under its stable table id, so a rename changes only the catalog, and plain Lance opens it. A `.lance/` path, like a table's directory, is a dataset directory containing multiple objects, not one file. Dataset objects include data files, version manifests, index segments, and metadata. Job ids can identify tagged versions. Catalog files and runtime caches have their own locations and are not all part of this layout.
 
 Data rows use `_id` for identity and `_pos` (a lexicographically ordered list of integers) for order. `_job`, `_parent`, `_call`, `_cursor`, and `_source` record write attribution and lineage where applicable. Computed-column data can live in separate files belonging to the same fragment. Internal `__fg_*` columns hold cache and recipe information. SQL projects user-facing columns and applies current-recipe visibility.
 

@@ -61,10 +61,8 @@ impl Shared {
         if !index && options.doc.is_none() && options.disk_cache.is_none() {
             return Ok(());
         }
-        let t = match t {
-            Some(t) => t,
-            None => self.blocks.table(name, TableKind::Editable).await?, // as the define or declare makes it
-        };
+        // A new table is made as the define or declare makes it.
+        let t = if let Some(t) = t { t } else { self.blocks.table(name, TableKind::Editable).await? };
         let Some(mut table) = self.catalog.tables().await?.into_iter().find(|x| x.id == t) else {
             return Ok(());
         };
@@ -267,10 +265,8 @@ impl Shared {
         let followed = !early.is_empty() && self.follows(change.table, None);
         if followed {
             self.intake.lock().unwrap().editing.extend(&lost);
-            self.notify(fg_model::wire::Notice {
-                accepted: vec![(change.table, early)],
-                ..Default::default()
-            });
+            let accepted = vec![(change.table, early)];
+            self.notify(fg_model::wire::Notice { accepted, ..Default::default() });
         }
         let done = crate::edits::commit(cx, change).await;
         if followed {

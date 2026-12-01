@@ -1,9 +1,7 @@
-//! What a lease reads (core-model §5 "One feed by read position"): the feed of its input.
-//!
-//! A feed reads the committed fragments of each input at the lease version, in `_pos` order,
-//! with the computed columns overlaid as SQL sees them; an input with a live edge holds them for
-//! the cells its writers send (`live`), then goes on with the edge's events. No position is read
-//! twice across the switch.
+//! What a lease reads (core-model §5 "One feed by read position"). A feed reads the committed
+//! fragments of each input at the lease version, in `_pos` order, with the computed columns
+//! overlaid as SQL sees them; an input with a live edge holds them for the cells its writers send
+//! (`live`), then goes on with the edge's events. No position is read twice across the switch.
 
 use crate::engine::{Driver, Event, InputSpec, Lease, Sink};
 use arrow_array::cast::AsArray;
@@ -277,7 +275,8 @@ pub(crate) fn feed(
     let makes = |d: &Box<dyn Driver>, t| d.emits() && d.inputs().iter().all(|i| i.table != t);
     let own = |t: TableId| drivers.iter().any(|d| d.writes().unwrap_or(lease.table) == t && makes(d, t));
     let owned: Vec<TableId> = inputs.iter().map(|i| i.table).filter(|t| own(*t)).collect();
-    let watched = inputs.iter().filter(|i| !own(i.table));
+    let watch_it = |t: TableId| lease.options.follow || lease.options.live.contains(&t); // else fixed
+    let watched = inputs.iter().filter(|i| !own(i.table) && watch_it(i.table));
     let watched = watched.filter_map(|i| Some((i.table, reads(i)?, i.columns.clone())));
     let watch = notices.map(|n| (merge::Watch::new(store.clone(), lease, watched.collect()), n));
     let followed: Vec<TableId> = watch.iter().flat_map(|w| w.0.tables()).collect();

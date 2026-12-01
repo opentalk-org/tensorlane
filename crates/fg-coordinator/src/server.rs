@@ -207,7 +207,7 @@ pub(crate) async fn hello(s: &Arc<Shared>, node: u64, stream: Stream) {
                     let mut f = s.fleet.lock().unwrap();
                     let Some(n) = f.nodes.get_mut(&node) else { continue };
                     let back = std::mem::replace(&mut n.silent, false);
-                    (n.seen, n.load, n.beat) = (std::time::Instant::now(), beat.load, beat.workers);
+                    (n.seen, n.load, n.beat.0) = (std::time::Instant::now(), beat.load, beat.workers);
                     (!n.draining, back)
                 };
                 // A failed write leaves the fleet's record unchanged: the next beat writes it again.

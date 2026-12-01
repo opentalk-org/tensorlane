@@ -99,6 +99,9 @@ pub(crate) struct Expand {
     /// Parents waiting to share a call, and how many a call takes (`batcher::Limit::rows`).
     pending: Vec<(Parent, mpsc::Receiver<Out>)>,
     limit: Arc<batcher::Limit>,
+    /// Input voids of running parents that wait for the rows' next versions, and whether a round
+    /// passed since: a row back with the same call key goes on (core-model: "Parent changed").
+    doubts: (Vec<PosRange>, bool),
 }
 
 /// The next output of any open parent (by index), `None` once that parent ended: a slow parent
@@ -128,7 +131,22 @@ impl Expand {
             (Arc::new(Semaphore::new(in_flight.max(1))), JoinSet::new(), VecDeque::new());
         let (fill, since, wake) = (Fill::default(), None, Arc::new(tokio::sync::Notify::new()));
         let (pending, limit, ended) = (vec![], Arc::new(batcher::Limit::new(1)), BTreeMap::new());
-        Expand { parents, permits, tasks, open, ended, output, reuse, fill, since, wake, pending, limit }
+        let doubts = (vec![], false);
+        Expand {
+            parents,
+            permits,
+            tasks,
+            open,
+            ended,
+            output,
+            reuse,
+            fill,
+            since,
+            wake,
+            pending,
+            limit,
+            doubts,
+        }
     }
 
     /// Parents per call: one for an op with stream parameters (each call passes over its streams).
@@ -173,6 +191,30 @@ impl Expand {
             Out::Failed(records) => (self.reuse.failed = true, sink.error(records)).1,
         }
         Ok(())
+    }
+
+    /// Voids `ranges`, but for one position of a running parent: that waits for its row's next
+    /// version (`doubts`), so a relabel goes on and only a call-key change aborts.
+    async fn voided(&mut self, ranges: Vec<PosRange>, sink: &mut Sink) -> Result<()> {
+        let one = |r: &PosRange| r.hi == r.lo.successor() && self.open.iter().any(|o| o.pos == r.lo);
+        let (doubt, now): (Vec<_>, Vec<_>) = ranges.into_iter().partition(one);
+        self.doubts.0.extend(doubt);
+        self.cut(now, sink).await
+    }
+
+    /// Voids `ranges` here and downstream.
+    async fn cut(&mut self, ranges: Vec<PosRange>, sink: &mut Sink) -> Result<()> {
+        if !ranges.is_empty() {
+            self.void(&ranges, sink).await?;
+            sink.downstream(Msg::Void(ranges)).await;
+        }
+        Ok(())
+    }
+
+    /// Voids the doubted parents whose rows did not come back.
+    async fn settle(&mut self, sink: &mut Sink) -> Result<()> {
+        let doubts = std::mem::take(&mut self.doubts.0);
+        self.cut(doubts, sink).await
     }
 
     /// Voids, once, the children of the parents deleted since their fragment was expanded.
@@ -308,9 +350,8 @@ impl Driver for Expand {
                     let ranges: Vec<PosRange> =
                         ranges.into_iter().map(|r| k.map_or(r.clone(), |k| under(k, r))).collect();
                     self.drain(sink, false).await?;
-                    self.void(&ranges, sink).await?;
-                    sink.downstream(Msg::Void(ranges)).await;
-                    return Ok(());
+                    self.settle(sink).await?;
+                    return self.voided(ranges, sink).await;
                 }
                 _ => return self.drain(sink, false).await,
             };
@@ -319,6 +360,13 @@ impl Driver for Expand {
             for r in 0..batch.num_rows() {
                 let row = batch.slice(r, 1);
                 let head = Head::of(&self.parents.spec, &row)?;
+                if let Some(i) = self.doubts.0.iter().position(|r| r.contains(&head.pos)) {
+                    let doubt = self.doubts.0.remove(i);
+                    if self.open.iter().any(|o| o.pos == head.pos && o.call == head.call) {
+                        continue; // relabelled: its parent goes on
+                    }
+                    self.cut(vec![doubt], sink).await?;
+                }
                 if self.reuse.skip(file, &head.id) {
                     continue;
                 }
@@ -342,6 +390,9 @@ impl Driver for Expand {
     fn round<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.drain(sink, false).await?;
+            if !self.doubts.0.is_empty() && std::mem::replace(&mut self.doubts.1, true) {
+                (self.doubts.1, _) = (false, self.settle(sink).await?); // a round passed: deleted
+            }
             match self.since.is_some_and(|t| t.elapsed() >= sink.tick.period()) {
                 true => self.flush(sink).await,
                 false => Ok(()),
@@ -360,6 +411,7 @@ impl Driver for Expand {
 
     fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            self.settle(sink).await?;
             self.sweep(sink).await?; // an emptied input sends no rows; its deleted parents still go
             self.drain(sink, true).await?;
             self.flush(sink).await?;

@@ -246,14 +246,15 @@ pub async fn lease_state(
             state.id_runs = files.iter().filter(|f| f.column_name.is_none()).map(RunRef::of).collect();
             let writes: BTreeSet<&str> = columns.iter().map(|c| c.0.as_str()).collect();
             let coverage = catalog.coverage(table).await?.into_iter();
-            state.coverage = coverage.filter(|c| writes.contains(c.column_name.as_str())).collect();
-        } else {
-            // What 1→N ops expanded of an input, under their derived Rows names (`Part::expanded`).
-            let expanded = catalog.coverage(*t).await?.into_iter().filter(|c| c.column_name.starts_with('_'));
-            state.coverage.extend(expanded);
+            state.coverage.extend(coverage.filter(|c| writes.contains(c.column_name.as_str())));
+        }
+        let recipes = catalog.recipes(*t).await?;
+        if *t != table {
+            // What 1→N ops expanded of an input, under their Rows names (`Part::expanded`): not its columns.
+            let column = |c: &Coverage| recipes.iter().any(|r| r.column_name == c.column_name);
+            state.coverage.extend(catalog.coverage(*t).await?.into_iter().filter(|c| !column(c)));
         }
         state.files.extend(files);
-        let recipes = catalog.recipes(*t).await?;
         let declared = fg_store::keep::declared(catalog, &recipes).await?;
         state.declared.extend(declared.into_iter().map(|(c, f)| (*t, c, f)));
         state.recipes.extend(recipes);

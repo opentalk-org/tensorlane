@@ -39,6 +39,27 @@ pub(crate) async fn deletions(store: &Store, t: TableId, f: &Fragment) -> Result
     Ok(Some(read_deletion_file(f.id, file, &base, store.lance()).await.ctx("deletions")?))
 }
 
+async fn head(store: &Store, catalog: &crate::catalog::Catalog, t: TableId) -> Result<Arc<Manifest>> {
+    let head = catalog.head_row(t).await?.ok_or_else(|| Error::NotFound(format!("table {}", t.0)))?;
+    store.manifest(t, if head.lance == 0 { head.version } else { head.lance }).await
+}
+
+/// The rows of `files` deleted at the head of `t` (their `_id` runs still name them).
+pub async fn deleted(
+    store: &Store,
+    catalog: &crate::catalog::Catalog,
+    t: TableId,
+    files: &std::collections::BTreeSet<FileId>,
+) -> Result<std::collections::BTreeSet<RowAddr>> {
+    let mut out = std::collections::BTreeSet::new();
+    let head = if files.is_empty() { return Ok(out) } else { head(store, catalog, t).await? };
+    for f in head.fragments.iter().filter(|f| files.contains(&FileId(f.id))) {
+        let gone = deletions(store, t, f).await?.into_iter().flat_map(|d| d.into_sorted_iter());
+        out.extend(gone.map(|r| RowAddr::new(FileId(f.id), r)));
+    }
+    Ok(out)
+}
+
 /// The rows a compaction (`moves`) wrote that deletes committed since it read void (an edit, a
 /// job's retraction): the round that commits it deletes them too, so no voided row comes back.
 pub async fn rebased(
@@ -47,9 +68,7 @@ pub async fn rebased(
     t: TableId,
     moves: &Moves,
 ) -> Result<Vec<RowAddr>> {
-    let head = catalog.head_row(t).await?.ok_or_else(|| Error::NotFound(format!("table {}", t.0)))?;
-    let now = store.manifest(t, if head.lance == 0 { head.version } else { head.lance }).await?;
-    let mut out = vec![];
+    let (now, mut out) = (head(store, catalog, t).await?, vec![]);
     for (id, _, rows, gone) in &moves.olds {
         let Some(current) = now.fragments.iter().find(|g| g.id == id.0) else {
             out.extend((0..*rows).filter_map(|o| moves.get(RowAddr::new(*id, o))));

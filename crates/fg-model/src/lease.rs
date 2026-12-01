@@ -3,6 +3,7 @@
 
 use crate::ids::{FileId, GenId, JobId, Key, Pos, TableId};
 use crate::record::{Coverage, File, JobState, Recipe};
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
@@ -95,6 +96,8 @@ pub struct LeaseOptions {
     pub index: Vec<String>,
     /// The leased table's `disk_cache=`: the node keeps its uploads of it on disk.
     pub disk_cache: bool,
+    /// The listed editable inputs it reads: live without `follow` too (execution.md), it watches their edits.
+    pub live: Vec<TableId>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -174,14 +177,12 @@ pub struct Base64(pub Vec<u8>);
 
 impl Serialize for Base64 {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        use base64::Engine;
         s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(&self.0))
     }
 }
 
 impl<'de> Deserialize<'de> for Base64 {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Base64, D::Error> {
-        use base64::Engine;
         let text = String::deserialize(d)?;
         base64::engine::general_purpose::STANDARD.decode(text).map(Base64).map_err(serde::de::Error::custom)
     }
@@ -200,14 +201,13 @@ pub struct ChainStart {
 
 /// A key-map run: the tail bytes of a file, its size (a read needs no HEAD), its rows and, for a
 /// cell run, its value field (`File::value_type`: a hit no one reads is a null of it).
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RunRef {
     pub table: TableId,
     pub file: FileId,
     pub tail: Range<u64>,
-    #[serde(default)]
     pub size: u64,
-    #[serde(default)]
     pub value_type: Option<String>,
     pub rows: u64,
 }

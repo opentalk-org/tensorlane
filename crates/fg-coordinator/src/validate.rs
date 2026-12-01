@@ -16,6 +16,7 @@ use arrow_schema::{DataType, Field, Schema};
 use fg_logic::commit::{self, Fail, Side, Verdict};
 use fg_model::formats::{Loc, Row};
 use fg_model::ids::{FileId, JobId, Key, Pos, RowAddr, TableId};
+use fg_model::record::File;
 use fg_model::wire::{Ids as IdsMsg, Part};
 use fg_model::{Error, Result};
 use fg_store::keymap::{self, Run};
@@ -114,10 +115,10 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken, own: &[Vec<Lo
     let owned: BTreeSet<FileId> = own.iter().flatten().map(|l| l.file).collect();
     let mut by_table: BTreeMap<TableId, (u64, Vec<Key>)> = BTreeMap::new();
     // A row the round's parts void (a view's −1 row) is gone when they rewrite its `_id`.
-    let voided: BTreeSet<(TableId, FileId, u32)> = taken
+    let voided: BTreeSet<(TableId, RowAddr)> = taken
         .iter()
         .flat_map(|((_, t), ps)| ps.iter().flat_map(|p| &p.part.voids).map(move |v| (*t, v)))
-        .flat_map(|(t, (f, rows))| rows.iter().map(move |r| (t, *f, *r)))
+        .flat_map(|(t, (f, rows))| rows.iter().map(move |r| (t, RowAddr::new(*f, *r))))
         .collect();
     for ((_, t), ps) in taken {
         for p in ps.iter().filter(|p| !p.ids.is_empty()) {
@@ -130,25 +131,24 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken, own: &[Vec<Lo
     for (t, (probed, mut keys)) in by_table {
         let Some(head) = catalog.head(t).await? else { continue };
         let files = catalog.files(t, head).await?;
-        let new = |f: &&fg_model::record::File| {
-            (f.version > probed || owned.contains(&f.id)) && f.column_name.is_none()
-        };
+        let new = |f: &&File| (f.version > probed || owned.contains(&f.id)) && f.column_name.is_none();
         let newer: Vec<_> = files.iter().rev().filter(new).collect();
         if newer.is_empty() {
             continue;
         }
-        keys.sort();
-        keys.dedup();
-        let run = |f: &&fg_model::record::File| Run {
+        (keys.sort(), keys.dedup());
+        let run = |f: &&File| Run {
             path: tables::file_path(store, t, &format!("f{}", f.id.0)),
             tail: f.tail_start..f.tail_end,
         };
         let runs: Vec<Run> = newer.iter().map(run).collect();
-        let found = keymap::lookup::<Row>(store, &runs, &keys).await?;
+        let mut found = keymap::lookup::<Row>(store, &runs, &keys).await?;
         let version: BTreeMap<FileId, u64> = newer.iter().map(|f| (f.id, f.version)).collect();
-        let live =
-            |(k, row): (Key, Option<Row>)| Some((k, row.filter(|r| !voided.contains(&(t, r.file, r.row)))?));
-        let hit: Vec<(Key, Row)> = keys.into_iter().zip(found).filter_map(live).collect();
+        let files = found.iter().flatten().map(|r| r.file).collect(); // `_id` runs name deleted rows too
+        let mut gone = tables::deleted(store, catalog, t, &files).await?;
+        gone.extend(voided.iter().filter(|v| v.0 == t).map(|v| v.1));
+        found.iter_mut().for_each(|r| *r = r.take().filter(|r| !gone.contains(&RowAddr::new(r.file, r.row))));
+        let hit: Vec<(Key, Row)> = keys.into_iter().zip(found).filter_map(|(k, r)| Some((k, r?))).collect();
         // The versions of the hit rows only: reading all of a table's versions grows with its age.
         let versions: BTreeSet<u64> = hit.iter().filter_map(|(_, r)| version.get(&r.file).copied()).collect();
         let filter = format!("table_id = ? AND version IN (-1{})", ",?".repeat(versions.len()));

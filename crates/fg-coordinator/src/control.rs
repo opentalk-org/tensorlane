@@ -140,15 +140,11 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             let (state, error) = s.status(job, Wait::Now).await?;
             Ok(ControlAnswer { reply: Reply::Status { state, error }, rows: vec![s.status_rows(job)] })
         }
-        Rpc::Cancel { job } => {
-            s.stop(job, crate::jobs::Event::Cancel).await;
-            reply(Reply::Done)
-        }
+        Rpc::Cancel { job } => done(Ok(s.stop(job, crate::jobs::Event::Cancel).await)),
         Rpc::Pin { job } => {
             let mut record = s.catalog.job(job).await?.ok_or_else(|| Error::NotFound(format!("{job}")))?;
             record.pinned = true;
-            crate::blocks::edit(s, vec![(fg_store::reconcile::PROJECT, CatalogEdit::Job(record))]).await?;
-            reply(Reply::Done)
+            done(crate::blocks::edit(s, vec![(fg_store::reconcile::PROJECT, CatalogEdit::Job(record))]).await)
         }
         rpc @ (Rpc::Sql { .. } | Rpc::Get { .. } | Rpc::Logs { .. }) => {
             let q = query_of(&rpc).expect("a query")?;
@@ -225,8 +221,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             reply(Reply::Done)
         }
         Rpc::Drop { name } if let Ok(job) = name.parse::<JobId>() => {
-            fg_store::gc::drop_job(&s.store, &s.catalog, job).await?;
-            reply(Reply::Done)
+            done(fg_store::gc::drop_job(&s.store, &s.catalog, job).await)
         }
         Rpc::Drop { name } if name.starts_with("cache:") => reply(s.drop_cache(&name[6..]).await?),
         Rpc::Drop { name } => {

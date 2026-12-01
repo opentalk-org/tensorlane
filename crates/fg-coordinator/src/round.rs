@@ -110,13 +110,9 @@ fn change(s: &Shared, table: TableId, parts: &[(JobId, &Part)], upserts: &[RowAd
 pub(crate) fn fragment(s: &Shared, table: TableId, f: &DataFile) -> Result<FileRef> {
     let fields = f.columns.iter().map(|(n, t)| value_type(n, t));
     let schema = Arc::new(Schema::new(fields.collect::<Result<Vec<_>>>()?));
-    let (id, kind, path, tail) = (
-        f.id,
-        FileKind::Fragment,
-        tables::file_path(&s.store, table, &format!("f{}", f.id.0)),
-        f.tail.clone(),
-    );
-    let (extra, rows, size) = (f.extra.clone(), f.rows, f.size);
+    let path = tables::file_path(&s.store, table, &format!("f{}", f.id.0));
+    let (id, kind, tail, extra, rows, size) =
+        (f.id, FileKind::Fragment, f.tail.clone(), f.extra.clone(), f.rows, f.size);
     Ok(FileRef { id, kind, path, tail, extra, rows, size, schema })
 }
 
@@ -330,11 +326,11 @@ async fn commit_parts(
         }
     }
     // What 1→N ops expanded whole: coverage of their inputs, recorded once their children commit.
-    let expanded = kept.iter().flat_map(|(_, ps)| ps.iter().flat_map(|p| &p.part.expanded));
-    let coverage: Vec<fg_model::record::Coverage> = expanded.flat_map(crate::options::expanded).collect();
+    let each = kept.iter().flat_map(|(id, ps)| ps.iter().map(move |p| (jobs[id], p)));
+    let expanded: Vec<_> = each.flat_map(|(j, p)| p.part.expanded.iter().map(move |e| (j, e))).collect();
     let no_records = record.chains.is_empty() && record.links.is_empty() && record.values.is_empty();
     if changes.is_empty() && record.packs.is_empty() && no_records {
-        s.catalog.put(&coverage).await?;
+        s.catalog.put(&crate::options::expanded(&s.catalog, &expanded).await?).await?;
         return Ok(BTreeMap::new());
     }
     let ending = if changes.is_empty() { vec![] } else { s.ending(kept, jobs) }; // rides a manifest
@@ -351,7 +347,7 @@ async fn commit_parts(
     kept.iter()
         .flat_map(|(id, ps)| ps.iter().filter_map(|p| Some((id.0, p.part.bundle?))))
         .for_each(|(g, pack)| s.bundle_stored(g, pack));
-    s.catalog.put(&coverage).await?;
+    s.catalog.put(&crate::options::expanded(&s.catalog, &expanded).await?).await?;
     s.round.fetch_max(round, std::sync::atomic::Ordering::Relaxed);
     let mut heads = BTreeMap::new();
     for t in tables {

@@ -232,9 +232,12 @@ def test_closures_and_lambdas_ship_to_workers(p, reopen, tmp_path):
 
     with pytest.raises(TypeError, match="closure variable 'lock'"):
         fg.op(locked)
-    # A script's dataclass output reads back in the script.
+    # A script's dataclass output reads back in the script; its unguarded top level that no op
+    # reads (here a lookup that only works as `__main__`, like `sys.argv[1]`) never runs in a worker.
     script = reopen + textwrap.dedent("""\
         import dataclasses
+
+        here = {"__main__": "the client"}[__name__]
 
         @dataclasses.dataclass
         class D:

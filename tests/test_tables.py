@@ -273,9 +273,19 @@ def test_stored_tables_open_without_fieldgraph(p, store):
     t = p.table("t", [{"id": str(i), "x": i} for i in range(5)])
     t["d"] = fg.op(double)(t.x)
     assert p.run(t.d).wait(10).status == "succeeded"
-    direct = lance.dataset(str(store / "tables" / "t.lance")).to_table(columns=["_id", "x"]).to_pylist()
-    via_sql = p.sql("SELECT _id, x FROM t").to_pylist()
-    assert sorted(direct, key=lambda r: r["_id"]) == sorted(via_sql, key=lambda r: r["_id"])
+    via_sql = sorted(p.sql("SELECT _id, x FROM t").to_pylist(), key=lambda r: r["_id"])
+    # Each table is one dataset under `tables/<stable id>/` (architecture §5): plain lance opens them all.
+    datasets = [lance.dataset(str(d)) for d in (store / "tables").iterdir()]
+    direct = [
+        sorted(d.to_table(columns=["_id", "x"]).to_pylist(), key=lambda r: r["_id"])
+        for d in datasets
+        if "x" in d.schema.names
+    ]
+    assert direct == [via_sql]
+    # Its Lance versions are the table's versions (a column's cells may add one with no manifest).
+    (direct,) = (d for d in datasets if "x" in d.schema.names)
+    versions = p.sql("SELECT version FROM fg.versions WHERE table_name = 't'").to_pylist()
+    assert {1} <= {v["version"] for v in direct.versions()} <= {v["version"] for v in versions}
 
 
 def test_edits_need_an_editable_table_and_keep_ids(p):

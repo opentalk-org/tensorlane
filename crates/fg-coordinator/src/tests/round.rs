@@ -310,3 +310,25 @@ async fn a_rounds_id_probe_reads_pages_only_on_a_bloom_hit() {
     let flat = gets.iter().enumerate().all(|(r, g)| *g as usize <= 3 + 4 * r);
     assert!(flat, "GETs per round: {gets:?}");
 }
+
+#[tokio::test]
+async fn a_rounds_id_probe_skips_rows_a_committed_delete_removed() {
+    // A restarted call's void of its open link's row committed (here, as a delete); its rewrite in
+    // a later round hit the deleted row: `_id written twice`.
+    let (c, _s) = crate::leases::tests::coordinator().await;
+    let t = c.0.catalog.table_id("t").await.unwrap().unwrap();
+    let id: arrow_array::ArrayRef = Arc::new(arrow_array::StringArray::from(vec!["r1", "r2"]));
+    let x: arrow_array::ArrayRef = Arc::new(arrow_array::Int64Array::from(vec![1, 2]));
+    let rows = arrow_array::RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap();
+    c.control(fg_model::rpc::Rpc::Append { table: "t".into() }, vec![rows]).await.unwrap();
+    c.control(fg_model::rpc::Rpc::Delete { table: "t".into(), ids: vec!["r1".into()] }, vec![])
+        .await
+        .unwrap();
+    let ids = ["r1", "r2"]
+        .map(|id| (fg_logic::keys::id_hash(id), (Pos::default(), Row { file: FileId(1), row: 0 })));
+    let part = Part { generation: GenId(1), table: t, seq: 1, ..Part::default() };
+    let taken = vec![((GenId(1), t), vec![Pending { part, ids: ids.to_vec(), probed: 0 }])];
+    let (hits, _) = crate::validate::hits(&c.0.store, &c.0.catalog, &taken, &[]).await.unwrap();
+    let hit: Vec<Key> = hits[&t].iter().flat_map(|(_, side)| side.iter().map(|h| h.0)).collect();
+    assert_eq!(hit, [fg_logic::keys::id_hash("r2")], "r1 is deleted");
+}

@@ -322,21 +322,14 @@ impl crate::Shared {
         };
         out.push(check("disk", disk));
         let stalled = self.stalled();
-        out.push(check(
-            "stale commits",
-            if stalled.is_empty() {
-                Ok("none".into())
-            } else {
-                Err(format!("no commit for 60 s: {stalled:?}"))
-            },
-        ));
-        let orphans = Query {
-            filter: Some(
-                "op_key IS NOT NULL AND retired IS NULL AND op_key NOT IN (SELECT op_key FROM ops)".into(),
-            ),
-            limit: Some(1000),
-            ..Query::default()
+        let stale = if stalled.is_empty() {
+            Ok("none".into())
+        } else {
+            Err(format!("no commit for 60 s: {stalled:?}"))
         };
+        out.push(check("stale commits", stale));
+        let filter = "op_key IS NOT NULL AND retired IS NULL AND op_key NOT IN (SELECT op_key FROM ops)";
+        let orphans = Query { filter: Some(filter.into()), limit: Some(1000), ..Query::default() };
         let orphans = self.catalog.rows::<File>(orphans).await.map(|f| f.len()).map_err(text);
         out.push(check(
             "orphaned caches",

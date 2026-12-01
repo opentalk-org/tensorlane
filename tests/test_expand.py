@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import time
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
@@ -96,6 +97,11 @@ def parents(*xs: int) -> list[dict]:
     return [{"id": "abcdefgh"[i], "x": x, "name": "abcdefgh"[i]} for i, x in enumerate(xs)]
 
 
+def slow_double(v: int) -> int:
+    time.sleep(0.5)  # it ends well after the expansion that hit
+    return 2 * v
+
+
 def ok(job, deadline: float = 60):
     assert job.wait(deadline).status == "succeeded", job.status
     return job
@@ -174,6 +180,17 @@ def test_parents_read_their_computed_column_beside_an_n_to_1_that_hits(p):
     job = p.run(t, o, tot).wait(60)
     assert job.status == "succeeded", rows(p, f"SELECT _id, message FROM fg.errors WHERE job = '{job.id}'")
     assert sorted(r["v"] for r in rows(p, "SELECT v FROM o")) == [20, 21]
+
+
+def test_children_read_a_column_beside_an_expansion_that_hits(p):
+    t = p.table("t", [{"id": "a", "x": 2}])
+    o = p.table("o", fg.op(kids)(t.x))
+    ok(p.run(o))  # the expansion hits in the next run and ends first, in the lease that computes o.w
+    o["w"] = fg.op(slow_double)(o.v)
+    q = p.table("q", fg.op(kids)(o.w))
+    job = p.run(o, q).wait(60)
+    assert job.status == "succeeded", rows(p, f"SELECT _id, message FROM fg.errors WHERE job = '{job.id}'")
+    assert len(rows(p, "SELECT v FROM q")) == 40 + 42
 
 
 def test_parents_whose_values_changed_expand_again(p):

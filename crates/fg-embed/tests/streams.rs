@@ -43,41 +43,52 @@ async fn serve(s: Stream, call: Box<fg_model::wire::Call>) {
                 i += 1;
             }
         }
+    } else if call.entry == "dies" {
+        // Python's `running` with resume unset, as its worker sends it: user-keyed dicts and, every
+        // 2 rows, a `Seen` record; yields of one type are held together and go when the type
+        // changes (so a `Seen` goes once row 3 is read). It exits at row 4 once.
+        s.send(Msg::Pass(Pass { param: "xs".into() })).await.unwrap();
+        let (mut read, mut held, mut kind) = (0u64, vec![], false);
+        while let Ok(Some(Msg::Input(Input { end, body, .. }))) = s.recv().await {
+            let xs = body.column_by_name("x").map(|c| c.as_primitive::<Int64Type>().values().to_vec());
+            for x in xs.unwrap_or_default() {
+                let died = std::env::var(DIED).unwrap();
+                if x == 4 && !std::path::Path::new(&died).exists() {
+                    std::fs::write(&died, "x").unwrap();
+                    std::process::exit(9);
+                }
+                read += 1;
+                for (seen, v) in
+                    [(false, x)].into_iter().chain((read % 2 == 0).then_some((true, read as i64)))
+                {
+                    if !held.is_empty() && kind != seen {
+                        send(Msg::Yield(Yield { row: 0, read: vec![read], body: python(kind, &held) })).await;
+                        held.clear();
+                    }
+                    (kind, _) = (seen, held.push(v));
+                }
+            }
+            if end {
+                break;
+            }
+        }
+        send(Msg::Yield(Yield { row: 0, read: vec![read], body: python(kind, &held) })).await;
+        send(Msg::Return(Return {
+            row: 0,
+            read: vec![read],
+            body: batch(vec![("value", ints([read as i64]))]),
+        }))
+        .await;
     } else {
         s.send(Msg::Pass(Pass { param: "xs".into() })).await.unwrap();
         let mut read = 0;
         while let Ok(Some(Msg::Input(Input { end, body, .. }))) = s.recv().await {
             let xs = body.column_by_name("x").map(|c| c.as_primitive::<Int64Type>().values().to_vec());
             for x in xs.unwrap_or_default() {
-                // `dies` (no checkpoints) exits once at x = 4, after its earlier rows committed in two rounds.
-                let died = std::env::var(DIED).unwrap_or_default();
-                if call.entry == "dies" && x == 4 && !std::path::Path::new(&died).exists() {
-                    std::fs::write(&died, "x").unwrap();
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                    std::process::exit(9);
-                }
                 (n, sum, read) = (n + 1, sum + x, read + 1);
-                let mut body = batch(vec![("y", ints([10 * x])), ("t", ints([now()]))]);
-                // Python's `running` with resume unset: user-keyed dicts, and its `Seen` state as a typed record row.
-                let typed = |b: RecordBatch, t: &str| {
-                    let schema =
-                        b.schema().as_ref().clone().with_metadata([("fg.type".into(), t.into())].into());
-                    b.with_schema(Arc::new(schema)).unwrap()
-                };
-                if call.entry == "dies" {
-                    let id: ArrayRef = Arc::new(StringArray::from(vec![format!("y{x}")]));
-                    body = typed(batch(vec![("id", id), ("y", ints([10 * x]))]), "dict");
-                }
+                let body = batch(vec![("y", ints([10 * x])), ("t", ints([now()]))]);
                 send(Msg::Yield(Yield { row: 0, read: vec![read], body })).await;
-                if call.entry == "dies" && n % 2 == 0 {
-                    let body =
-                        typed(batch(vec![("n", ints([n])), ("total", ints([sum]))]), "record:tests:Seen");
-                    send(Msg::Yield(Yield { row: 0, read: vec![read], body })).await;
-                }
-                if call.entry == "dies" && x == 2 {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-                if n % 2 == 0 && call.entry != "dies" {
+                if n % 2 == 0 {
                     let state = [n.to_le_bytes(), if call.entry == "sum" { sum } else { 0 }.to_le_bytes()];
                     let state: ArrayRef = Arc::new(LargeBinaryArray::from_vec(vec![&state.concat()[..]]));
                     let body = batch(vec![("state", state)]);
@@ -91,6 +102,18 @@ async fn serve(s: Stream, call: Box<fg_model::wire::Call>) {
         send(Msg::Return(Return { row: 0, read: vec![read], body: batch(vec![("value", ints([n]))]) })).await;
     }
     send(Msg::Mark(Mark::End)).await;
+}
+/// The yields a Python worker holds of one type: dicts `{id: y<x>, y: 10x}`, or `Seen` records `{n}`.
+fn python(seen: bool, vs: &[i64]) -> RecordBatch {
+    let (body, kind) = match seen {
+        true => (batch(vec![("n", ints(vs.iter().copied()))]), "record:tests:Seen"),
+        false => {
+            let id: ArrayRef = Arc::new(StringArray::from_iter_values(vs.iter().map(|x| format!("y{x}"))));
+            (batch(vec![("id", id), ("y", ints(vs.iter().map(|x| 10 * x)))]), "dict")
+        }
+    };
+    let schema = body.schema().as_ref().clone().with_metadata([("fg.type".into(), kind.into())].into());
+    body.with_schema(Arc::new(schema)).unwrap()
 }
 async fn worker() {
     let Ok(path) = std::env::var(fg_link::WORKER_ENV) else { return };
@@ -222,23 +245,16 @@ async fn parent_call_key_change_aborts_expansion_only_then() {
     let count = "SELECT CAST(count(*) AS VARCHAR) FROM o";
     let n = async || e.sql(count).await[0].parse::<u64>().unwrap();
     eventually(DEADLINE, async || n().await > 0).await;
-    eprintln!("REQPROBE upd1");
     e.p.update("t", "p", t(-1, "relabelled")).await.unwrap();
-    eprintln!("REQPROBE upd1 done");
-    let seen = n().await;
-    eventually(DEADLINE, async || n().await > seen).await;
-    eprintln!("REQPROBE upd2");
+    let (seen, mut last) = (n().await, 0);
+    eventually(DEADLINE, async || {
+        let now = n().await; // a restart would void the children sent so far
+        assert!(now >= last, "the relabel (same call key) restarted the parent: {now} < {last}");
+        last = now;
+        now > 2 * seen
+    })
+    .await;
     e.p.update("t", "p", t(3, "relabelled")).await.unwrap();
-    eprintln!("REQPROBE upd2 done");
-    for _ in 0..8 {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let st = e.p.rpc(Rpc::Status { job }, vec![]).await;
-        eprintln!(
-            "REQPROBE st {:?} {:?}",
-            e.sql("SELECT CAST(count(*) AS VARCHAR) FROM o").await,
-            st.map(|r| format!("{:?}", r.0).chars().take(600).collect::<String>())
-        );
-    }
     assert_eq!(e.p.wait(&job).await.unwrap(), JobState::Succeeded);
     let children = e.sql("SELECT CAST(c AS VARCHAR) FROM o ORDER BY _pos").await;
     assert_eq!(children, ["300", "301", "302"], "unsent chunks dropped, sent ones voided");

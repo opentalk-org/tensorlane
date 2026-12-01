@@ -10,8 +10,8 @@ use crate::cellrun_io::write_lance;
 use crate::objstore::Store;
 use crate::overlay::{Columns, OverlayTable, PLAIN, df_error};
 pub use crate::{
-    lancefile::fragment_file, lancefile::hold_manifests, lancefile::manifest_files, overlaid::accepted,
-    overlay::addressed_provider, overlay::fragment_schema, overlay::id_addrs,
+    lancefile::deleted, lancefile::fragment_file, lancefile::hold_manifests, lancefile::manifest_files,
+    overlaid::accepted, overlay::addressed_provider, overlay::fragment_schema, overlay::id_addrs,
 };
 use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};

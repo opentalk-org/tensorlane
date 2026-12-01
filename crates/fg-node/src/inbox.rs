@@ -18,7 +18,6 @@ use tokio::sync::mpsc;
 
 /// A live message: its writer, the table it writes (`None`: the coordinator's `Ended` of the
 /// writer, for every input), the message, and the edge credit it holds (`serve::edge`).
-pub(crate) static PROBE_INBOX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); // PROBE
 pub(crate) type Tagged = (GenId, Option<TableId>, Msg, Option<fg_link::Owed>);
 
 /// One input's queued messages: in memory up to `budget` bytes, then in a spill file.
@@ -46,7 +45,6 @@ impl Fifo {
         // A held input never spills: the edge credit its messages keep bounds it.
         if self.hold || self.spilled == 0 && self.bytes + size <= self.budget.max(size) {
             self.bytes += size;
-            PROBE_INBOX.fetch_add(size as u64, std::sync::atomic::Ordering::Relaxed); // PROBE
             self.mem.push_back((w, msg, size, owed.filter(|_| self.hold)));
             return Ok(());
         }
@@ -73,7 +71,6 @@ impl Fifo {
     fn pop(&mut self) -> Result<(GenId, Msg)> {
         if let Some((w, msg, size, _owed)) = self.mem.pop_front() {
             self.bytes -= size;
-            PROBE_INBOX.fetch_sub(size as u64, std::sync::atomic::Ordering::Relaxed); // PROBE
             return Ok((w, msg));
         }
         let (w, data) = self.read().map_err(|e| io(&self.path, &e))?;
