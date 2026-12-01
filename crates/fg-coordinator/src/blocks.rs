@@ -2,11 +2,12 @@
 //! position blocks and file ids. A crash loses at most an unused reservation, so no value is ever
 //! reused, and later runs get higher values (new `[block, i]` output sorts after old output).
 //!
-//! - Jobs, generations and blocks come from chunks of `CHUNK` values reserved in the catalog, so
-//!   most grants cost no catalog write. Blocks count per table.
+//! - Jobs, generations, rounds, blocks and file ids come from chunks reserved in the catalog, so
+//!   most grants cost no catalog write; a miss refills every empty shared counter (`SHARED`) in the
+//!   same transaction. Blocks count per table.
 //! - File ids are one id space for fragments, cell runs and packs. Each generation gets id blocks
-//!   of 16, doubling up to 1,024, refilled once half of the latest block is used. Every block is
-//!   reserved in the catalog when granted. Counters start at 1, so no id is 0 (Lance's to assign).
+//!   of 16, doubling up to 1,024, refilled once half of the latest block is used, from chunks of
+//!   `FILES` ids. Counters start at 1, so no id is 0 (Lance's to assign).
 
 use fg_model::Result;
 use fg_model::ids::{FileId, GenId, JobId, TableId};
@@ -15,8 +16,11 @@ use std::collections::HashMap;
 use std::ops::Range;
 use tokio::sync::Mutex;
 
-/// Values reserved per catalog write for jobs, generations and blocks.
+/// Values reserved per catalog write for jobs, generations, rounds and blocks, and file ids.
 const CHUNK: u64 = 64;
+const FILES: u64 = 4096;
+/// The counters every submit and commit draws from: refilled together.
+const SHARED: [Counter; 4] = [Counter::Job, Counter::Gen, Counter::Round, Counter::Files];
 /// The first and the largest id block of a generation.
 pub const FIRST_IDS: u64 = 16;
 pub const MAX_IDS: u64 = 1024;
@@ -29,6 +33,8 @@ pub enum Counter {
     Block(TableId),
     /// Commit rounds, for notices.
     Round,
+    /// File ids.
+    Files,
 }
 
 impl Counter {
@@ -38,7 +44,12 @@ impl Counter {
             Counter::Gen => "gens".into(),
             Counter::Block(t) => format!("blocks/{}", t.0),
             Counter::Round => "rounds".into(),
+            Counter::Files => "files".into(),
         }
+    }
+
+    fn chunk(self) -> u64 {
+        if self == Counter::Files { FILES } else { CHUNK }
     }
 }
 
@@ -106,14 +117,28 @@ impl Blocks {
 
     /// The next value of `counter`, from a reservation made durable before it is granted.
     pub async fn next(&self, counter: Counter) -> Result<u64> {
+        Ok(self.take(counter, 1).await?.start)
+    }
+
+    /// `n` consecutive values of `counter`; a chunk too short for them is left unused.
+    async fn take(&self, counter: Counter, n: u64) -> Result<Range<u64>> {
         let mut chunks = self.chunks.lock().await;
-        let chunk = chunks.entry(counter.name()).or_insert(0..0);
-        if chunk.is_empty() {
-            *chunk = self.catalog.reserve(&counter.name(), CHUNK).await?;
+        let short = |c: &Counter, chunks: &HashMap<String, Range<u64>>| {
+            chunks.get(&c.name()).is_none_or(|r| r.end - r.start < if *c == counter { n } else { 1 })
+        };
+        if short(&counter, &chunks) {
+            let mut refill = vec![(counter.name(), counter.chunk().max(n))];
+            let others = SHARED.iter().filter(|c| **c != counter && short(c, &chunks));
+            refill.extend(others.map(|c| (c.name(), c.chunk())));
+            let names: Vec<String> = refill.iter().map(|r| r.0.clone()).collect();
+            for (name, range) in names.into_iter().zip(self.catalog.reserve_many(&refill).await?) {
+                chunks.insert(name, range);
+            }
         }
-        let value = chunk.start;
-        chunk.start += 1;
-        Ok(value)
+        let chunk = chunks.get_mut(&counter.name()).expect("refilled");
+        let values = chunk.start..chunk.start + n;
+        chunk.start += n;
+        Ok(values)
     }
 
     pub async fn job(&self) -> Result<JobId> {
@@ -144,7 +169,7 @@ impl Blocks {
 
     /// `n` file ids for the coordinator's own writes (edits).
     pub async fn files(&self, n: u64) -> Result<Range<u64>> {
-        self.catalog.reserve("files", n).await
+        self.take(Counter::Files, n).await
     }
 }
 

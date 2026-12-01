@@ -348,7 +348,9 @@ pub async fn append(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()>
 /// Sets the values `row` names on the row `id`, keeping its position.
 pub async fn update(cx: &Ctx<'_>, table: &str, id: &str, row: &RecordBatch) -> Result<()> {
     let t = editable(cx.catalog, table).await?;
-    unreserved(row)?;
+    let schema = row.schema();
+    let own = |i: &usize| schema.field(*i).name() == "_id" && ids(row).is_ok_and(|v| v == [id]);
+    unreserved(&row.project(&(0..row.num_columns()).filter(|i| !own(i)).collect::<Vec<_>>())?)?;
     let old = read(cx, t, Some(&[id])).await?;
     found(&[id.to_owned()], &old)?;
     let row = crate::validate::typed(cx.store, cx.catalog, (t, table), row).await?;

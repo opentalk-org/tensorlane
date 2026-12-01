@@ -32,11 +32,14 @@ async fn serve(s: Stream, call: Box<fg_model::wire::Call>) {
     let (mut n, mut sum) = (int(&state[..8]), int(&state[8..16]));
     let send = |m: Msg| async { s.send(m).await.is_ok() };
     if call.entry == "children" {
-        let x = call.args.column_by_name("x").unwrap().as_primitive::<Int64Type>().value(0);
-        let child = |i| batch(vec![("c", ints([100 * x + i])), ("t", ints([now()]))]);
-        let mut i = 0;
-        while (x < 0 || i < x) && send(Msg::Yield(Yield { row: 0, read: vec![], body: child(i) })).await {
-            i += 1;
+        // One parent per row of the call (a call may carry several), each yielding `x` children.
+        let xs = call.args.column_by_name("x").unwrap().as_primitive::<Int64Type>().values().to_vec();
+        for (row, x) in xs.into_iter().enumerate() {
+            let child = |i| batch(vec![("c", ints([100 * x + i])), ("t", ints([now()]))]);
+            let (mut i, row) = (0, row as u32);
+            while (x < 0 || i < x) && send(Msg::Yield(Yield { row, read: vec![], body: child(i) })).await {
+                i += 1;
+            }
         }
     } else {
         s.send(Msg::Pass(Pass { param: "xs".into() })).await.unwrap();

@@ -320,6 +320,12 @@ impl Shared {
         Ok(answer)
     }
 
+    /// Parts waiting on these PUTs may commit now (O-R9).
+    pub(crate) fn landed(&self, stream: intake::StreamId, l: &fg_model::wire::Landed) {
+        self.intake.lock().unwrap().landed(stream, l);
+        self.kick(Trigger::Now);
+    }
+
     /// A generation's lease ended after publishing `last` parts; its job ends once they commit.
     /// A lease ended. A failed one fails its job; a done one drains once its last parts commit.
     pub(crate) async fn ended(&self, Ended { generation, last, outcome }: Ended) {

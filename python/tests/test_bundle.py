@@ -14,7 +14,7 @@ import pytest
 
 import fieldgraph as fg
 from fieldgraph import codec, worker
-from fieldgraph.blob import Blob
+from fieldgraph.blob import Blob, bundle_path
 
 
 def fake():
@@ -116,7 +116,7 @@ def test_worker_unpacks_the_bundle_once_and_loads_a_main_script_from_it(tmp_path
         monkeypatch.delitem(sys.modules, "__fg_main__", raising=False),
     )
     for _ in range(2):  # the second worker finds it unpacked
-        monkeypatch.setenv("FG_BUNDLE", str(blob)), worker.bundle_path()
+        monkeypatch.setenv("FG_BUNDLE", str(blob)), bundle_path()
     assert sys.path[0] == str(tmp_path / "b/h1") and sorted(os.listdir(tmp_path / "b")) == [
         "h1",
         "h1.tar.zst",
@@ -124,7 +124,7 @@ def test_worker_unpacks_the_bundle_once_and_loads_a_main_script_from_it(tmp_path
     out = worker._load("__main__:f").fn(3)
     assert dataclasses.asdict(out) == {"v": 3} and codec.type_tag(type(out)) == "record:__main__:M"
     monkeypatch.setenv("FG_BUNDLE", str(_tar_zst(tmp_path / "b/h2.tar.zst", {"../evil.py": ""})))
-    pytest.raises(ValueError, worker.bundle_path).match("outside")
+    pytest.raises(ValueError, bundle_path).match("outside")
     assert sorted(os.listdir(tmp_path / "b")) == ["h1", "h1.tar.zst", "h2.tar.zst"], (
         "no member escapes; no staging left"
     )

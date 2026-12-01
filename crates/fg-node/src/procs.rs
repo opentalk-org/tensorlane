@@ -11,7 +11,6 @@
 use crate::budget::Watched;
 use crate::env::Launch;
 pub(crate) use crate::slots::{CallStream, Slots, Start};
-pub(crate) use crate::tmpdir::LogLine;
 use crate::tmpdir::{WorkerOut, capture};
 use fg_link::{Carrier, Link, Listener};
 use fg_model::wire::WorkerState;

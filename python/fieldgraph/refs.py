@@ -39,6 +39,22 @@ class _Node:
     groups: tuple[Group, ...] = ()
 
 
+def _reads(node: "_Node | None", table, column: str) -> bool:
+    """Whether `node` reads `table`'s column `column`, itself or through unnamed prerequisites."""
+    stack = [] if node is None else list(node.args.values())
+    while stack:
+        v = stack.pop()
+        if isinstance(v, list | tuple):
+            stack.extend(v)
+        elif isinstance(v, dict):
+            stack.extend(v.values())
+        elif isinstance(v, Column) and v._table is table and v._name == column:
+            return True
+        elif isinstance(v, Column) and v._name is None and v._node is not None:
+            stack.extend(v._node.args.values())
+    return False
+
+
 def _dunder(name: str) -> None:
     if name.startswith("__") and name.endswith("__"):
         raise AttributeError(name)
@@ -99,7 +115,7 @@ class Table(_Ref):
     ):
         self._set(_project=project, name=name, _node=node, _editable=editable, _existing=existing)
         self._set(_columns={}, _view=None, _params={}, _over=over, _writers={}, _of=None, _frozen=None)
-        self._set(_groups=_wired(self))
+        self._set(_groups=_wired(self), _dest=None)
 
     def _change(self) -> None:
         if self._frozen:
@@ -119,8 +135,11 @@ class Table(_Ref):
             raise TypeError("t[name] = a Column of a row op")
         self._change()
         named = any(c._node is value._node for c in self._columns.values())
+        if _reads(value._node, self, column):
+            raise ValueError(f"{column!r}: a column cannot be computed from itself")
         if (
-            column.startswith("_")
+            not column
+            or column.startswith("_")
             or value._fields
             or value._node is None
             or value._table is not self
@@ -134,8 +153,12 @@ class Table(_Ref):
 
     def __delitem__(self, column: str) -> None:
         self._change()
-        self._columns.pop(column, None)
-        self._project._rt.delete_recipe(self.name, column)
+        local = self._columns.pop(column, None)
+        try:
+            self._project._rt.delete_recipe(self.name, column)
+        except KeyError:
+            if local is None:  # a definition never sent is undone here alone
+                raise
 
     def rename(self, old: str, new: str) -> None:
         self._change()

@@ -94,3 +94,35 @@ async fn a_pack_this_process_wrote_is_read_from_the_disk_cache() -> Result<()> {
     assert!(s.faults.take_requests().is_empty(), "the upload left its blocks in the disk cache");
     Ok(())
 }
+
+#[tokio::test]
+async fn the_blobs_of_a_call_are_read_at_once_ahead_of_their_reader() -> Result<()> {
+    use arrow_array::{ArrayRef, FixedSizeBinaryArray, StringArray, StructArray};
+    let s = TempStore::default();
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url)?;
+    let mut spans = vec![];
+    for p in 1..=3 {
+        let mut w = PackWriter::new(FileId(p));
+        w.push(blob(p as u8, 1000).0, blob(p as u8, 1000).1);
+        w.finish(&store).await?;
+        spans.push(Span { pack: FileId(p), off: 0, len: 1000 });
+    }
+    let hashes: ArrayRef = Arc::new(StringArray::from(vec!["h"; 3]));
+    let at = FixedSizeBinaryArray::try_from_iter(spans.iter().map(|s| formats::blob_at(*s)))?;
+    let fields = [("hash", hashes.clone()), ("name", hashes), ("at", Arc::new(at) as ArrayRef)];
+    let cells = StructArray::try_from(fields.to_vec())?;
+    let rows = RecordBatch::try_from_iter([("p", Arc::new(cells) as ArrayRef)])?;
+    (s.faults.inject(Op::Get, "", fg_testkit::Action::Block), s.faults.take_requests());
+    ahead(&store, &rows);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while s.faults.blocked() < 3 {
+        assert!(std::time::Instant::now() < deadline, "the three GETs start at once");
+        tokio::task::yield_now().await;
+    }
+    s.faults.clear("");
+    for (p, span) in spans.into_iter().enumerate() {
+        assert_eq!(read(&store, span, 0..u64::MAX).await?, blob(p as u8 + 1, 1000).1);
+    }
+    assert_eq!(s.faults.take_requests().len(), 3, "the reader sends no GET of its own");
+    Ok(())
+}

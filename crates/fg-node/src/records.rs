@@ -93,7 +93,7 @@ static LOG_IDS: AtomicU64 = AtomicU64::new(0);
 
 /// `fg.logs` records of a lease's output `lines` (`tmpdir::LeaseLogs::take`), `(op, line)`; a
 /// line says how many were `dropped` before them. `None` for none.
-pub(crate) fn logs(lines: Vec<(Option<Arc<str>>, LogLine)>, dropped: u64) -> Result<Option<RecordBatch>> {
+pub(crate) fn logs(lines: Vec<crate::tmpdir::OpLine>, dropped: u64) -> Result<Option<RecordBatch>> {
     let gap = (dropped > 0).then(|| {
         let line = format!("fieldgraph: {dropped} worker output lines dropped (the log queue was full)");
         (

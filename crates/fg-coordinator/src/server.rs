@@ -9,6 +9,7 @@
 //!   subscriber more than `NOTICES` behind has its stream failed and subscribes again.
 
 use crate::Shared;
+use crate::control::{Query, logs_query};
 use crate::intake::{Answer, Pending};
 use crate::validate::id_rows;
 use fg_link::{Link, Listener, Stream};
@@ -121,7 +122,11 @@ async fn rpc(s: &Arc<Shared>, stream: Stream, grant: &Grant) {
         }
     }
     if let Some(query) = crate::control::query_of(&rpc) {
-        return serve_query(s, &stream, query, grant).await;
+        let follow = match &rpc {
+            fg_model::rpc::Rpc::Logs { job, op, follow: true } => Some((*job, op.as_deref())),
+            _ => None,
+        };
+        return serve_query(s, &stream, query, grant, follow).await;
     }
     let answer: futures::future::BoxFuture<_> = Box::pin(crate::system::control(s, rpc, rows));
     let answer = answer.await;
@@ -152,24 +157,42 @@ async fn rpc(s: &Arc<Shared>, stream: Stream, grant: &Grant) {
 }
 
 /// A client query: `Reply::Done`, then each batch as the serve layer yields it, then the end;
-/// or one `Failed`.
-async fn serve_query(s: &Arc<Shared>, stream: &Stream, query: Result<crate::control::Query>, grant: &Grant) {
+/// or one `Failed`. `follow` (`Job.logs(follow=True)`) queries the job's later lines until it ends.
+async fn serve_query(
+    s: &Shared,
+    stream: &Stream,
+    q: Result<Query>,
+    grant: &Grant,
+    follow: Option<(JobId, Option<&str>)>,
+) {
+    use arrow_array::{cast::AsArray, types::Int64Type};
     use futures::StreamExt;
-    let batches = match query {
-        Ok(q) => s.serve_query(&q, grant).await,
-        Err(e) => Err(e),
-    };
+    let wait = crate::control::Wait::AtMost(std::time::Duration::from_millis(500));
+    let (mut tail, mut after) = (follow.map(|f| (f, false)), None);
     let sent = async {
-        let mut batches = match batches {
+        let mut batches = match async { s.serve_query(&q?, grant).await }.await {
             Ok(b) => b,
             Err(e) => return stream.send(Msg::Failed(e.failure())).await,
         };
         stream.send(Msg::Reply(Reply::Done)).await?;
-        while let Some(b) = batches.next().await {
-            match b {
-                Ok(b) => stream.send(Msg::Batch(b)).await?,
-                Err(e) => return stream.send(Msg::Failed(e.failure())).await,
+        loop {
+            while let Some(b) = batches.next().await {
+                let b = match b {
+                    Ok(b) => b,
+                    Err(e) => return stream.send(Msg::Failed(e.failure())).await,
+                };
+                let t = b.column_by_name("t").and_then(|t| t.as_primitive_opt::<Int64Type>());
+                after = after.max(t.and_then(|t| t.iter().flatten().max()));
+                stream.send(Msg::Batch(b)).await?;
             }
+            let Some(((job, op), false)) = tail else { break };
+            let ended = s.status(job, wait).await.map(|(state, _)| crate::jobs::terminal(state)); // then its lines are in
+            let next =
+                async { Ok::<_, Error>((ended?, s.serve_query(&logs_query(job, op, after), grant).await?)) };
+            (tail, batches) = match next.await {
+                Ok((ended, b)) => (Some(((job, op), ended)), b),
+                Err(e) => return stream.send(Msg::Failed(e.failure())).await,
+            };
         }
         stream.send(Msg::Mark(Mark::End)).await
     };
@@ -257,8 +280,10 @@ async fn publish(s: &Arc<Shared>, id: (GenId, TableId), stream: Stream) {
                 continue;
             }
             Msg::Part(p) => *p,
-            // O-R9 late checkpoint PUTs come with MVP 3.
-            Msg::Landed(_) => continue,
+            Msg::Landed(l) => {
+                s.landed(id, &l);
+                continue;
+            }
             _ => {
                 stream.fail("publish streams carry Ids, Part and Landed").await;
                 break;

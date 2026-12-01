@@ -226,6 +226,14 @@ impl Intake {
         streams.filter(|(_, s)| !s.pending.is_empty())
     }
 
+    /// The PUTs of `files`, named pending by part `seq` of `stream`, landed (O-R9).
+    pub(crate) fn landed(&mut self, (g_id, table): StreamId, l: &fg_model::wire::Landed) {
+        let parts = self.gens.get_mut(&g_id).and_then(|g| g.streams.get_mut(&table)).map(|s| &mut s.pending);
+        if let Some(p) = parts.into_iter().flatten().find(|p| p.part.seq == l.seq) {
+            p.part.pending.retain(|f| !l.files.contains(f));
+        }
+    }
+
     /// Removes the first `n` pending parts of `stream`.
     pub(crate) fn take(&mut self, (g_id, table): StreamId, n: usize) -> Vec<Pending> {
         let Some(g) = self.gens.get_mut(&g_id) else { return vec![] };

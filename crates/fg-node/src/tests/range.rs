@@ -338,6 +338,40 @@ async fn second_passes_and_restarts_past_the_hold_read_the_store_again() {
     assert_eq!((ys(&s), w.0.lock().unwrap().len()), ([1, 2, 3, 4, 5, 6].map(|x| 10 * x).to_vec(), 2));
 }
 #[tokio::test]
+async fn unreported_live_rows_keep_only_their_hashes() {
+    // Live rows (in no stored file) decoded off the wire, their columns in one buffer with a wide
+    // column: until the worker reports them read, only their `_pos` and `__fg_h` stay held.
+    let (w, s) = (Arc::new(Reduce::default()), &mut Sunk::default());
+    let mut r = Range::new(spec(0, false), w.clone(), Start::default());
+    r.hold = 1 << 20;
+    for x in 1..=6 {
+        let pad = Arc::new(LargeBinaryArray::from_vec(vec![&[7u8; 512 << 10][..]])) as ArrayRef;
+        let mut cols: Vec<(String, ArrayRef)> = vec![("pad".into(), pad)];
+        let b = rows(&[x]);
+        cols.extend(b.schema().fields().iter().map(|f| f.name().clone()).zip(b.columns().iter().cloned()));
+        let (batch, file) = (RecordBatch::try_from_iter(cols).unwrap(), FileId(900 + x as u64));
+        let Msg::Rows { batch, .. } =
+            Msg::decode(Msg::Rows { batch, file }.encode().unwrap().into()).unwrap()
+        else {
+            panic!("rows")
+        };
+        r.feed(Event::Rows { input: 0, batch, file }, s).await.unwrap();
+    }
+    r.feed(Event::End { input: 0 }, s).await.unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while r.status == ChainStatus::Open {
+        assert!(Instant::now() < end, "the reduce returns");
+        tokio::task::yield_now().await;
+        r.replies(s, None).await.unwrap();
+    }
+    assert!(s.outs("Chain")[0].contains("Returned"));
+    assert_eq!(
+        w.1.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "6 rows' hashes fit the hold: no store read"
+    );
+}
+#[tokio::test]
 async fn unreported_reads_past_the_hold_are_hashed_from_the_store() {
     // Kept in memory or read again from the store, the link hashes the same rows.
     let mut seen = vec![];

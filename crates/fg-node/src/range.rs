@@ -79,6 +79,8 @@ pub(crate) struct Range {
     seen: BTreeMap<u32, Pos>,
     replayed: BTreeSet<u32>,
     ended: BTreeSet<u32>,
+    /// Inputs an edit hit, to `rewind` at the next round.
+    edits: BTreeSet<u32>,
     mark: BTreeMap<u32, (u32, u64)>,
     /// Woken on each worker reply, so the engine handles it before the next round.
     pub(crate) wake: Option<Arc<Notify>>,
@@ -108,6 +110,7 @@ impl Range {
             seen,
             replayed: BTreeSet::new(),
             ended,
+            edits: BTreeSet::new(),
             mark,
             wake: None,
         }
@@ -120,6 +123,12 @@ impl Range {
             return Ok(());
         }
         let ev = match ev {
+            Event::Rows { input, batch, file } if self.edits.contains(&input) => {
+                let held = self.held.as_mut().expect("an edit holds the open link's rows");
+                held.1 += batch.get_array_memory_size(); // the edit's rows, sorted in at the rewind
+                held.0.push_back(Event::Rows { input, batch, file });
+                return Ok(());
+            }
             Event::Rows { input, batch, file } => {
                 let batch = self.unseen(input, &batch)?;
                 if batch.num_rows() == 0 {
@@ -353,6 +362,7 @@ impl Range {
     /// The call starts by the first round, before any input (a loop member yields first); then
     /// ready replies are handled.
     pub async fn round(&mut self, sink: &mut dyn Sink) -> Result<()> {
+        self.rewind(sink).await?;
         if self.run.is_none() && self.cutoff.is_none() && self.status == ChainStatus::Open {
             self.start().await?;
         }
@@ -371,25 +381,6 @@ impl Range {
             self.replies(sink, Some(u32::MAX)).await?;
         }
         Ok(())
-    }
-}
-
-impl crate::bucket::Stream {
-    /// What the worker reads of input rows (contract/streaming.md): a column stream's values as
-    /// `value`, a table stream's records without the internal `_pos`, `__fg_*` and `_rowaddr`.
-    pub(crate) fn worker_rows(&self, body: RecordBatch) -> Result<RecordBatch> {
-        let schema = body.schema();
-        let keep = |f: &&Arc<arrow_schema::Field>| {
-            !(f.name() == "_pos" || f.name() == "_rowaddr" || f.name().starts_with("__fg"))
-        };
-        Ok(match &self.columns[..] {
-            _ if body.num_columns() == 0 => body,
-            [c] => RecordBatch::try_from_iter([("value", body.column(schema.index_of(c)?).clone())])?,
-            _ => {
-                let at = schema.fields().iter().filter(keep).map(|f| schema.index_of(f.name()));
-                body.project(&at.collect::<std::result::Result<Vec<_>, _>>()?)?
-            }
-        })
     }
 }
 

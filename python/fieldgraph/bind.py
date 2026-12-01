@@ -8,6 +8,7 @@ Value whose shape follows the callable's form and the bound references. Nothing 
 import dataclasses
 import functools
 import inspect
+import math
 import sys
 import typing
 import urllib.parse
@@ -91,6 +92,10 @@ class Op:
         yields = inspect.isgeneratorfunction(target) or inspect.isasyncgenfunction(target)
         is_async = inspect.iscoroutinefunction(target) or inspect.isasyncgenfunction(target)
         owner = inspect.signature(fn).parameters if is_class else names
+        if isinstance(retries, bool) or not isinstance(retries, int):
+            raise TypeError(f"retries is an int, not {retries!r}")
+        if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, int | float)):
+            raise TypeError(f"timeout is seconds as a number, not {timeout!r}")
         checks = [
             (init is not None and not is_class, "init is for classes only"),
             (batch is not None and (yields or bool(streams)), "batch rules out yield and stream parameters"),
@@ -99,7 +104,7 @@ class Op:
             (any(s not in names for s in stream), f"stream names unknown parameters: {stream}"),
             (concurrency < 1 or (concurrency > 1 and not is_async), "concurrency >= 1; above 1 needs async"),
             (retries < 1, "retries >= 1"),
-            (timeout is not None and timeout <= 0, "timeout > 0"),
+            (timeout is not None and not 0 < timeout < math.inf, "timeout is finite and > 0"),
             (profile not in _PROFILES, f"profile is one of {_PROFILES}"),
             (
                 resume is not None
@@ -133,11 +138,17 @@ class Op:
         the worker needs that the call does not carry."""
         module, path = sys.modules[self.fn.__module__], self.fn.__qualname__.split(".")
         reached = functools.reduce(lambda o, a: getattr(o, a, None), path, module) is self.fn
-        name = (
-            self.fn.__qualname__
-            if reached
-            else next((k for k, v in vars(module).items() if v is self), path[-1])
-        )
+        name = self.fn.__qualname__ if reached else None
+        for k, v in vars(module).items():
+            if name is None and (v is self or v is self.fn):
+                name = k
+        if name is None:
+            raise ValueError(
+                f"op {self.name}: workers load {self.fn.__qualname__} by its module-level name, and "
+                f"{self.fn.__module__} has none for it (a closure, nested function or inline lambda): "
+                "define it at module level or assign it (or the op) to a module-level name; pass "
+                "values by arguments, functools.partial or init="
+            )
         options = f"?{urllib.parse.urlencode({'resume': self.resume})}" if self.resume else ""
         return f"{self.fn.__module__}:{name}{options}"
 

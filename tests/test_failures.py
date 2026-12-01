@@ -9,7 +9,9 @@ import sys
 import time
 
 import pytest
+import robust_shapes
 from conftest import wait_until, within
+from robust_shapes import SHAPES, Calls, load
 from test_jobs import gated_table
 
 import fieldgraph as fg
@@ -170,7 +172,7 @@ def test_failed_cell_drops_its_row_only_for_its_readers(p):
     t["y"] = fg.op(odd_fails, retries=1)(t.x)
     t["z"] = fg.op(plus_one)(t.y)
     t["w"] = fg.op(triple)(t.x)
-    job = within(lambda: p.run(t.z, t.w).wait(30), deadline=30)
+    job = within(lambda: p.run(t.y, t.z, t.w).wait(30), deadline=30)
     assert job.status == "partial", "nothing waits on the failed cells"
     got = p.sql("SELECT _id, z, w FROM t ORDER BY _pos").to_pylist()
     assert [r["z"] for r in got] == [1, None, 21, None, 41, None], "readers of y skip its failed rows"
@@ -291,6 +293,27 @@ def test_logs_capture_stdout_stderr_and_logging_per_op(p, tmp_path):
     assert "waiting" in within(next, following)
     gate.touch()
     assert any("released" in line for line in within(list, following))
+
+
+LOUD = 'print("imported", flush=True)  # at import: outside any call\n\ndef g(x):\n    print(f"g {x}", flush=True)\n    return x\n'
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_logs_cover_every_driver_and_lines_outside_calls(p, shape, tmp_path):
+    out = load(tmp_path, shape, LOUD).build(p, p.table("t", robust_shapes.rows()))
+    job = out.run()
+    assert job.status == "succeeded", getattr(out, "error", None)
+
+    def lines():
+        got = p.sql("SELECT op, worker, line FROM fg.logs WHERE line LIKE 'g %' OR line = 'imported'")
+        return [(r["op"], bool(r["worker"]), r["line"]) for r in got.to_pylist()]
+
+    wait_until(lambda: {"g", "imported"} <= {line.split()[0] for _, _, line in lines()})
+    assert {op for op, _, line in lines() if line.startswith("g ")} <= {"o", "o_w"}, lines()
+    assert {(op, worker) for op, worker, line in lines() if line == "imported"} == {(None, True)}, lines()
+    if not isinstance(out, Calls):
+        name = "o_w" if "view" in shape or "join" in shape else "o"
+        assert any(line.startswith("g ") for line in job.logs(op=name)), shape
 
 
 def scaled(x: int, k: int = 2) -> int:

@@ -45,8 +45,9 @@ pub struct Publisher {
     stream: Arc<Stream>,
     outbox: Arc<Outbox>,
     seq: u64,
-    /// The version of the `_id` runs the lease probed.
+    /// The version of the `_id` runs the lease probed, and the probe of its parts' `_id`s.
     probed: u64,
+    pub(crate) probe: Option<crate::sink::Probe>,
     next: Part,
     writing: Vec<(FileId, tokio::task::JoinHandle<Result<Entry>>)>,
     /// The part's `_id` hashes with their rows, and its fragments' batches to name a duplicate.
@@ -101,6 +102,7 @@ impl Publisher {
             outbox,
             seq,
             probed,
+            probe: None,
             next,
             writing,
             ids,
@@ -218,7 +220,7 @@ impl Publisher {
         let (id, store, t, refs) = (self.room(bytes).await?, store.clone(), self.table, refs.to_vec());
         let write = async move {
             let file = fg_store::cellrun_io::write_with_refs(&store, t, id, &run, &refs).await?;
-            let mut cell = cell_file(&file)?;
+            let mut cell = crate::sink::cell_file(&file)?;
             (cell.refs, cell.recipe, cell.reads) = (refs.len() as u64, recipe, vec![run.fragment]);
             Ok(Entry::Cell(cell))
         };
@@ -230,7 +232,7 @@ impl Publisher {
     pub fn written(&mut self, f: FileRef) -> Result<()> {
         match f.kind {
             FileKind::Fragment => self.next.files.push(data_file(f.id, f)),
-            FileKind::Cells { .. } => self.next.cells.push(cell_file(&f)?),
+            FileKind::Cells { .. } => self.next.cells.push(crate::sink::cell_file(&f)?),
         }
         Ok(())
     }
@@ -287,6 +289,10 @@ impl Publisher {
         let mut part = std::mem::take(&mut self.next);
         (part.generation, part.table, part.seq, part.round) = (self.generation, self.table, self.seq, round);
         part.deps = std::mem::take(&mut self.read).into_iter().collect();
+        if let Some(probe) = &mut self.probe {
+            let replaced = probe.hits(&self.ids, &part.voids).await?;
+            part.voids.extend(replaced);
+        }
         let ids = match self.ids.0.is_empty() {
             true => None,
             false => Some(Ids {
@@ -379,15 +385,6 @@ impl Writer {
         }
         Ok(flushed)
     }
-}
-
-fn cell_file(f: &FileRef) -> Result<CellFile> {
-    let FileKind::Cells { fragment, column, op_key, failed } = f.kind.clone() else {
-        unreachable!("cellrun_io writes cell runs")
-    };
-    let value_type = fg_store::schema::field_text(f.schema.field_with_name(&column)?);
-    let (id, rows, size, tail) = (f.id, f.rows, f.size, f.tail.clone());
-    Ok(CellFile { id, fragment, column, op_key, value_type, rows, failed, size, tail, ..Default::default() })
 }
 
 #[path = "packs.rs"]

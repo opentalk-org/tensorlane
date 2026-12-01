@@ -80,7 +80,7 @@ class A:
 def build(p, t, n="o", **o):
     from robust_shapes import Calls
 
-    return Calls(p, p.actor(n, fg.op(A, name=n, **o)), t)
+    return Calls(p, p.actor(n + os.urandom(4).hex(), fg.op(A, name=n, **o)), t)
 """,
     "loop": """
 def learner(samples: Iterator[dict]) -> Iterator[dict]:
@@ -138,7 +138,7 @@ def rows(n: int = N) -> list[dict]:
 
 def inputs(shape: str, xs) -> list:
     """The arguments `g` is called with, as a multiset, for the shape over `t.x == xs`."""
-    return {"loop": [0, 0, 1, 1, 2, 2], "source": list(range(N)), "ranks": [*xs, *xs]}.get(shape, list(xs))
+    return {"loop": [0, 0, 1, 1, 2, 2], "source": list(range(N))}.get(shape, list(xs))
 
 
 def first_error(text: str) -> str:
@@ -156,6 +156,8 @@ def norm(v):
         return norm(dataclasses.asdict(v))
     if hasattr(v, "dtype") and hasattr(v, "tolist"):
         return ["array", str(v.dtype), v.tolist()]
+    if isinstance(v, int | float) and not isinstance(v, bool):
+        return float(v)  # 1 == 1.0, as Python compares them
     if isinstance(v, dict):
         return {k: norm(x) for k, x in v.items()}
     if isinstance(v, list | tuple):
@@ -219,7 +221,7 @@ print(json.dumps({"status": job.status, "sql": norm(out.values()), "get": norm(o
 
 
 def rows_of(p, table: str) -> list[dict]:
-    return p.sql(f'SELECT * FROM "{table}" ORDER BY _pos').to_pylist()
+    return p.sql(f'SELECT *, _pos FROM "{table}" ORDER BY _pos').to_pylist()
 
 
 def xs_of(p, t) -> list:

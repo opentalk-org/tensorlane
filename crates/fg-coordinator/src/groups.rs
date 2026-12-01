@@ -147,36 +147,43 @@ impl Shared {
                 .find(named)
                 .ok_or_else(|| Error::NotFound(format!("node {name:?}")))?;
             node.draining = true;
-            let gens: Vec<GenId> = node.leases.iter().copied().collect();
-            gens.into_iter()
-                .filter_map(|g| Some((g, fleet.leases.get(&g)?.lease.region.clone())))
-                .collect::<Vec<_>>()
+            let (control, gens) = (node.control.clone(), node.leases.iter().copied().collect::<Vec<GenId>>());
+            let leases =
+                gens.into_iter().filter_map(|g| Some((g, fleet.leases.get(&g)?.lease.region.clone())));
+            (control, leases.collect::<Vec<_>>())
         };
-        for (g, region) in leases {
+        for (g, region) in leases.1 {
             self.steal(g, region).await;
         }
+        // It ends its leases, then leaves (`fg node` exits once drained).
+        let drain = fg_model::lease::Drain { node: name.into() };
+        futures::future::OptionFuture::from(leases.0.map(|c| async move { c.send(Msg::Drain(drain)).await }))
+            .await;
         Ok(())
     }
 
-    /// `fg worker stop NAME`: every node stops its workers of NAME, and a hand-started one
-    /// (`fg worker start NAME`) leaves; refused while a job's lease uses NAME.
-    pub(crate) async fn stop_workers(&self, name: &str) -> Result<()> {
+    /// `fg worker scale NAME N`: each node keeps N workers of NAME per stage, growing on the
+    /// next call and draining the newest beyond N without killing calls. N = 0 is `fg worker
+    /// stop NAME`: refused while a job's lease uses NAME, and a hand-started node of NAME
+    /// (`fg worker start NAME`) leaves.
+    pub(crate) async fn scale_workers(&self, name: &str, count: u32) -> Result<()> {
         {
             let fleet = self.fleet.lock().unwrap();
             let uses = |l: &Lease| l.env.workers.iter().any(|w| w.name == name);
             let queued = fleet.waiting.iter().flatten();
-            if let Some(l) = fleet.leases.values().map(|h| &h.lease).chain(queued).find(|l| uses(l)) {
+            let using = fleet.leases.values().map(|h| &h.lease).chain(queued).find(|l| uses(l));
+            if let Some(l) = using.filter(|_| count == 0) {
                 let job = String::from(l.job);
                 return Err(Error::Invalid(format!("worker {name:?} is held by job {job}")));
             }
             let hand =
                 |n: &NodeRef| n.hello.as_ref().is_some_and(|h| h.labels.contains(&format!("worker:{name}")));
             let has = |n: &NodeRef| hand(n) || n.workers.iter().any(|w| w.name == name);
-            if !fleet.nodes.values().any(has) {
+            if using.is_none() && !fleet.nodes.values().any(has) {
                 return Err(Error::NotFound(format!("worker {name:?}")));
             }
         }
-        let scale = fg_model::lease::Scale { worker: name.into(), count: 0 };
+        let scale = fg_model::lease::Scale { worker: name.into(), count };
         for (_, _, control) in self.controls() {
             drop(control.send(Msg::Scale(scale.clone())).await); // a node gone is not running NAME
         }

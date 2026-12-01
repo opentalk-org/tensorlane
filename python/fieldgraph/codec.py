@@ -25,6 +25,7 @@ import itertools
 import operator
 import os
 import pathlib
+import sys
 import types
 import typing
 import warnings
@@ -117,7 +118,7 @@ def declared(hint, name: str = "value") -> pa.Field | None:
 
 
 def _record_tag(cls: type) -> bytes:
-    return f"record:{cls.__module__}:{cls.__qualname__}".encode()
+    return type_tag(cls).encode()
 
 
 def _fill(inferred: pa.Field, declared: pa.Field | None) -> pa.Field:
@@ -399,4 +400,5 @@ def _decode(arr: pa.Array, field: pa.Field, blob, device=None) -> list:
 @functools.cache
 def _record(tag: str) -> type:
     _, module, qualname = tag.split(":")
+    module = MAIN if module == "__main__" and MAIN in sys.modules else module  # a worker's script
     return functools.reduce(getattr, qualname.split("."), importlib.import_module(module))

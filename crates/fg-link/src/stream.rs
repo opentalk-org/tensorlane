@@ -195,6 +195,10 @@ impl Inlet {
 }
 
 impl Core {
+    pub(crate) fn is_lost(&self) -> bool {
+        self.credit.is_closed()
+    }
+
     /// A link's core, and the inlet its carrier delivers into, which hands opened streams to
     /// `accepts`.
     pub(crate) fn new(

@@ -101,6 +101,11 @@ pub(crate) struct LogLine {
     pub line: String,
 }
 
+/// A stage's lease logs and op, holding a worker.
+pub(crate) type Owner = (Arc<LeaseLogs>, Arc<str>);
+/// A line and its op, if it was written inside a call.
+pub(crate) type OpLine = (Option<Arc<str>>, LogLine);
+
 /// Output lines a lease holds before its next round (a full queue counts the rest as dropped).
 const LOG_QUEUE: usize = 4096;
 /// Lines a worker writes before a stage holds it, kept for that stage.
@@ -111,12 +116,12 @@ const WAITING: usize = 256;
 #[derive(Default)]
 pub(crate) struct WorkerOut {
     pub(crate) tail: Mutex<VecDeque<String>>,
-    owner: Mutex<(Option<(Arc<LeaseLogs>, Arc<str>)>, VecDeque<LogLine>)>,
+    owner: Mutex<(Option<Owner>, VecDeque<LogLine>)>,
 }
 
 impl WorkerOut {
     /// A stage holds the worker (`Slots`), or none does (back in the pool).
-    pub(crate) fn own(&self, to: Option<(Arc<LeaseLogs>, Arc<str>)>) {
+    pub(crate) fn own(&self, to: Option<Owner>) {
         let mut owner = self.owner.lock().unwrap();
         if let Some((logs, op)) = &to {
             owner.1.drain(..).for_each(|l| logs.line(op, l));
@@ -148,7 +153,7 @@ pub(crate) struct LeaseLogs {
 
 #[derive(Default)]
 struct LeaseLines {
-    lines: Vec<(Option<Arc<str>>, LogLine)>,
+    lines: Vec<OpLine>,
     due: BTreeMap<String, usize>,
     dropped: u64,
 }
@@ -176,7 +181,7 @@ impl LeaseLogs {
     }
 
     /// The lines so far, `(op, line)`, and how many were dropped.
-    pub(crate) fn take(&self) -> (Vec<(Option<Arc<str>>, LogLine)>, u64) {
+    pub(crate) fn take(&self) -> (Vec<OpLine>, u64) {
         let mut state = self.state.lock().unwrap();
         (std::mem::take(&mut state.lines), std::mem::take(&mut state.dropped))
     }

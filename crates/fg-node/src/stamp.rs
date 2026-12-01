@@ -235,6 +235,7 @@ pub(crate) fn children(
 }
 
 /// A parent row: its `_id`, `_pos`, call key and address.
+#[derive(Clone)]
 pub(crate) struct Head {
     pub(crate) id: String,
     pub(crate) pos: Pos,

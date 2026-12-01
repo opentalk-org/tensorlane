@@ -5,6 +5,7 @@ reloaded or edited module is read again.
 """
 
 import ast
+import copy
 import functools
 import inspect
 import linecache
@@ -63,17 +64,17 @@ def _tree(obj) -> ast.AST:
     path = inspect.getsourcefile(obj)
     if path:
         linecache.checkcache(path)  # a reloaded module's source, not the lines cached before
-    raw = inspect.getsource(obj)
-    source = textwrap.dedent(raw)
-    tree = ast.parse(source)
     code = getattr(obj, "__code__", None)
-    node = tree.body[0]
-    if obj.__name__ == "<lambda>":
+    if obj.__name__ == "<lambda>":  # found in its whole module: its own lines may not parse alone
         params = list(code.co_varnames[: code.co_argcount])
-        lambdas = [n for n in ast.walk(tree) if isinstance(n, ast.Lambda)]
+        lambdas = []
+        for n in ast.walk(_module_tree(path, _stamp(path))):
+            if isinstance(n, ast.Lambda) and n.lineno <= code.co_firstlineno <= n.end_lineno:
+                lambdas.append(n)
         lambdas = [n for n in lambdas if list(map(operator.attrgetter("arg"), n.args.args)) == params]
-        shift = (len(raw) - len(raw.lstrip())) - (len(source) - len(source.lstrip()))
-        node = _lambda_at(lambdas, code, shift) or lambdas[0]
+        node = copy.deepcopy(_lambda_at(lambdas, code) or lambdas[0])
+    else:
+        node = ast.parse(textwrap.dedent(inspect.getsource(obj))).body[0]
     for n in ast.walk(node):
         body = getattr(n, "body", None)
         first = body[0] if isinstance(body, list) and body else None
@@ -95,13 +96,12 @@ def _tree(obj) -> ast.AST:
     return node
 
 
-def _lambda_at(lambdas: list[ast.Lambda], code, shift: int) -> ast.Lambda | None:
+def _lambda_at(lambdas: list[ast.Lambda], code) -> ast.Lambda | None:
     """The lambda whose body holds `code`'s first body instruction: two on one line differ."""
     body = [(line, col) for line, _, col, _ in code.co_positions() if line is not None and col]
     if not body:
         return None
-    line, col = min(body)
-    at = (line - code.co_firstlineno + 1, col - shift)
+    at = min(body)
     inside = []
     for n in lambdas:
         if (n.body.lineno, n.body.col_offset) <= at <= (n.body.end_lineno, n.body.end_col_offset):
@@ -109,13 +109,22 @@ def _lambda_at(lambdas: list[ast.Lambda], code, shift: int) -> ast.Lambda | None
     return max(inside, key=lambda n: (n.lineno, n.col_offset), default=None)
 
 
-def _assignments(module: types.ModuleType) -> dict[str, str]:
-    """`_assignments_of` the module's source as its file is now (a reload or edit reads it again)."""
-    path = getattr(module, "__file__", None)
+def _stamp(path: str | None):
+    """A source file's change stamp: a reload or edit reads it again."""
     st = os.stat(path) if path and os.path.exists(path) else None
     if path:
         linecache.checkcache(path)
-    return _assignments_of(module, st and (st.st_mtime_ns, st.st_size))
+    return st and (st.st_mtime_ns, st.st_size)
+
+
+@functools.lru_cache(maxsize=64)
+def _module_tree(path: str, _stamp) -> ast.Module:
+    return ast.parse("".join(linecache.getlines(path)))
+
+
+def _assignments(module: types.ModuleType) -> dict[str, str]:
+    """`_assignments_of` the module's source as its file is now."""
+    return _assignments_of(module, _stamp(getattr(module, "__file__", None)))
 
 
 @functools.lru_cache(maxsize=256)

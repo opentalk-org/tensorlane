@@ -23,6 +23,7 @@ pub(crate) struct Parents {
 }
 
 /// A parent's queue to the driver, which each output wakes (`Driver::wake_on`).
+#[derive(Clone)]
 pub(crate) struct Tx(pub(crate) mpsc::Sender<Out>, pub(crate) Arc<tokio::sync::Notify>);
 
 impl Tx {
@@ -107,16 +108,26 @@ impl Parent {
 
 /// Calls a group of parents in one worker call, as many as `limit` says (it grows while calls are
 /// quick and shrinks when slow). The worker runs them one by one, each seeded from its call key,
-/// and tags each yield with its parent; a parent ends when the next one starts. If the call
-/// fails, the parents it had not ended go again alone, as halves would each wait out a failure
-/// again; a call of several parents costs no parent an attempt.
+/// and tags each yield with its parent; a parent ends when the next one starts. A parent running
+/// past `SLOW` hands the parents after it, not started yet, to calls of their own, so a slow or
+/// endless parent holds back no other. If the call fails, the parents it had not ended go again
+/// alone, as halves would each wait out a failure again; a call of several parents costs no
+/// parent an attempt.
 pub(crate) async fn group(parents: &Parents, mut group: Vec<Parent>, limit: &batcher::Limit) -> Result<()> {
     let started = std::time::Instant::now();
     if group.len() == 1 {
         parent(parents, group.pop().expect("one parent")).await?;
         return Ok(limit.timed(1, started.elapsed()));
     }
-    let (at, fault) = match call(parents, &mut group).await? {
+    let run = Running::new(group.len());
+    let fresh: Vec<_> = group.iter().map(|p| (p.row.clone(), p.head.clone(), p.tx.clone())).collect();
+    let rest = async {
+        let alone = run.handed(fresh).await.into_iter().map(|p| parent(parents, p));
+        futures::future::try_join_all(alone).await.map(drop)
+    };
+    let (got, rest) = tokio::join!(call(parents, &mut group, Some(&run)), rest);
+    rest?;
+    let (at, fault) = match got? {
         None => return Ok(limit.timed(group.len(), started.elapsed())),
         Some(failed) => failed,
     };
@@ -130,12 +141,13 @@ pub(crate) async fn group(parents: &Parents, mut group: Vec<Parent>, limit: &bat
 }
 
 /// Calls one parent and hands its chunks to the driver, retrying per the policy.
-async fn parent(parents: &Parents, mut p: Parent) -> Result<()> {
-    let spec = &parents.spec;
+async fn parent(parents: &Parents, p: Parent) -> Result<()> {
+    let (spec, mut one) = (&parents.spec, vec![p]);
     let mut tried = 0;
     loop {
         tried += 1;
-        let Some((_, fault)) = call(parents, std::slice::from_mut(&mut p)).await? else { return Ok(()) };
+        let Some((_, fault)) = call(parents, &mut one, None).await? else { return Ok(()) };
+        let p = &mut one[0];
         if matches!(fault, Fault::Oom(_)) || tried >= parents.policy.retries {
             let failure = Failure { fault, attempts: tried };
             let call = p.head.call.to_string();
@@ -150,11 +162,85 @@ async fn parent(parents: &Parents, mut p: Parent) -> Result<()> {
     }
 }
 
-/// One worker call over `group`: `None` once every parent ended, else the first parent it had not
-/// ended and why it failed.
-async fn call(parents: &Parents, group: &mut [Parent]) -> Result<Option<(usize, Fault)>> {
+/// A parent running this long hands the parents after it in its call to calls of their own.
+const SLOW: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Which parent of a call runs (`at`, since when), how many are still the call's (`live`), and
+/// whether it ended. The call claims a parent as the worker starts it; `handed` gives away the
+/// ones after a slow parent, under the same lock, so no parent is ever both's.
+struct Running {
+    state: std::sync::Mutex<(usize, usize, tokio::time::Instant, bool)>,
+    moved: tokio::sync::Notify,
+}
+
+impl Running {
+    fn new(n: usize) -> Running {
+        let state = std::sync::Mutex::new((0, n, tokio::time::Instant::now(), false));
+        Running { state, moved: tokio::sync::Notify::new() }
+    }
+
+    /// The worker took the call: its first parent runs from now.
+    fn started(&self) {
+        self.state.lock().unwrap().2 = tokio::time::Instant::now();
+        self.moved.notify_one();
+    }
+
+    /// Parent `row` yields: whether it is still the call's; a new one runs from now.
+    fn claim(&self, row: usize) -> bool {
+        let mut s = self.state.lock().unwrap();
+        if row >= s.1 {
+            return false;
+        }
+        if row > s.0 {
+            (s.0, s.2) = (row, tokio::time::Instant::now());
+            self.moved.notify_one();
+        }
+        true
+    }
+
+    /// The call ended: how many parents were still its own.
+    fn end(&self) -> usize {
+        let mut s = self.state.lock().unwrap();
+        s.3 = true;
+        self.moved.notify_one();
+        s.1
+    }
+
+    /// Fresh parents for those after one that ran past `SLOW` before the call ended.
+    async fn handed(&self, mut fresh: Vec<(RecordBatch, Head, Tx)>) -> Vec<Parent> {
+        loop {
+            let moved = self.moved.notified();
+            let (at, live, since, ended) = *self.state.lock().unwrap();
+            if ended {
+                return vec![];
+            }
+            if at + 1 >= live {
+                moved.await;
+                continue;
+            }
+            tokio::select! {
+                () = moved => {}
+                () = tokio::time::sleep_until(since + SLOW) => {
+                    let mut s = self.state.lock().unwrap();
+                    if (s.0, s.3) == (at, false) {
+                        s.1 = at + 1;
+                        return fresh.drain(at + 1..live).map(|(row, head, tx)| Parent::new(row, head, tx)).collect();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One worker call over `group`: `None` once every parent still its own ended, else the first
+/// it had not ended and why it failed. What it yields for parents `run` handed off is dropped.
+async fn call(
+    parents: &Parents,
+    group: &mut Vec<Parent>,
+    run: Option<&Running>,
+) -> Result<Option<(usize, Fault)>> {
     let spec = &parents.spec;
-    let rows = match group {
+    let rows = match &group[..] {
         [one] => one.row.clone(),
         _ => concat_batches(&group[0].row.schema(), group.iter().map(|p| &p.row))?,
     };
@@ -167,7 +253,10 @@ async fn call(parents: &Parents, group: &mut [Parent]) -> Result<Option<(usize, 
         Err(Error::Oom(m)) => return Ok(Some((0, Fault::Oom(m)))),
         Err(e) => return Ok(Some((0, Fault::Lost(e.to_string())))),
     };
+    run.inspect(|r| r.started());
     let (mut at, mut listed) = (0, 0); // the parent running; values of a function's call so far
+    let ours = |row: usize| run.is_none_or(|r| r.claim(row));
+    let ended = |group: &mut Vec<Parent>| group.truncate(run.map_or(group.len(), Running::end));
     let fault = loop {
         let got = match parents.policy.timeout {
             None => Ok(stream.recv().await),
@@ -178,6 +267,7 @@ async fn call(parents: &Parents, group: &mut [Parent]) -> Result<Option<(usize, 
             Ok(Err(Error::Oom(m))) => break Fault::Oom(m),
             Ok(Err(e)) => break Fault::Lost(e.to_string()),
             Ok(Ok(None)) => {
+                ended(group);
                 for p in &mut group[at..] {
                     p.end(spec).await?;
                 }
@@ -186,8 +276,9 @@ async fn call(parents: &Parents, group: &mut [Parent]) -> Result<Option<(usize, 
             Ok(Ok(Some(Msg::Error { type_name, message, traceback }))) => {
                 break batcher::raised(type_name, message, traceback);
             }
+            Ok(Ok(Some(Msg::Yield(y)))) if y.row as usize >= group.len() || !ours(y.row as usize) => {}
             Ok(Ok(Some(Msg::Yield(y)))) => {
-                let row = (y.row as usize).min(group.len() - 1);
+                let row = y.row as usize;
                 for p in &mut group[at..row] {
                     p.end(spec).await?;
                 }
@@ -197,7 +288,8 @@ async fn call(parents: &Parents, group: &mut [Parent]) -> Result<Option<(usize, 
             // A function's lists: one value per parent, in order.
             Ok(Ok(Some(Msg::Batch(b)))) if group.len() == 1 => group[0].push(spec, b).await?,
             Ok(Ok(Some(Msg::Batch(b)))) => {
-                for (j, p) in group.iter_mut().skip(listed).take(b.num_rows()).enumerate() {
+                let mine = (0..b.num_rows()).take_while(|j| ours(listed + j)).count();
+                for (j, p) in group.iter_mut().skip(listed).take(mine).enumerate() {
                     p.push(spec, b.slice(j, 1)).await?;
                 }
                 listed += b.num_rows();
@@ -205,6 +297,7 @@ async fn call(parents: &Parents, group: &mut [Parent]) -> Result<Option<(usize, 
             Ok(Ok(Some(_))) => continue,
         }
     };
+    ended(group);
     Ok(Some((at, fault)))
 }
 

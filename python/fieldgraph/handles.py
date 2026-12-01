@@ -11,6 +11,8 @@ lost; the next call starts the actor again from its log.
 
 import contextlib
 import inspect
+import json
+import math
 import threading
 from collections.abc import Callable, Iterable, Iterator
 from typing import TYPE_CHECKING, Any, Self
@@ -58,6 +60,20 @@ class Job:
 
     def pin(self) -> None:
         self._project._rt.pin(self.id)
+
+
+def sql_params(params: Any) -> Any:
+    """`params` through JSON (dates and other values become strings), refusing values with no exact
+    SQL literal: NaN, infinities and integers beyond 64 bits."""
+    stack = [params]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, int) and not isinstance(v, bool) and not -(2**63) <= v < 2**64:
+            raise ValueError(f"SQL parameter {v} does not fit 64 bits")
+        if isinstance(v, float) and not math.isfinite(v):
+            raise ValueError(f"SQL parameter {v} has no SQL literal")
+        stack.extend(v.values() if isinstance(v, dict) else v if isinstance(v, (list, tuple)) else ())
+    return json.loads(json.dumps(params, default=str))
 
 
 class Result:

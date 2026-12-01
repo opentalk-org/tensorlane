@@ -65,8 +65,17 @@ pub(crate) fn query_of(rpc: &Rpc) -> Option<Result<Query>> {
             let sql = format!("SELECT {} FROM {} ORDER BY _pos", quote(column), quote(table));
             Some(Ok(Query { sql, p: Params::None, ir: ir.clone() }))
         }
+        Rpc::Logs { job, op, .. } => Some(Ok(logs_query(*job, op.as_deref(), None))),
         _ => None,
     }
+}
+
+/// `Job.logs`: the job's `fg.logs` lines (of `op`) in time order, after time `after` (µs), with it as `t`.
+pub(crate) fn logs_query(job: JobId, op: Option<&str>, after: Option<i64>) -> Query {
+    let op = op.map_or(String::new(), |o| format!(" AND op = '{}'", o.replace('\'', "''")));
+    let after = after.map_or(String::new(), |t| format!(" AND CAST(time AS BIGINT) > {t}"));
+    let sql = format!("SELECT line, CAST(time AS BIGINT) AS t FROM fg.logs WHERE job = '{job}'{op}{after}");
+    Query { sql: sql + " ORDER BY time, _id", p: Params::None, ir: None }
 }
 
 /// A client query: its SQL, parameters, and the client handle's pending definitions (`ir`).
@@ -161,7 +170,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             s.catalog.put_job(&record).await?;
             reply(Reply::Done)
         }
-        rpc @ (Rpc::Sql { .. } | Rpc::Get { .. }) => {
+        rpc @ (Rpc::Sql { .. } | Rpc::Get { .. } | Rpc::Logs { .. }) => {
             let q = query_of(&rpc).expect("a query")?;
             rows(s.serve_query(&q, &crate::server::LOCAL).await?.try_collect().await?)
         }
@@ -229,7 +238,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             reply(Reply::Done)
         }
         Rpc::DefineView { .. } => later("stored views", 3),
-        Rpc::GetValue { .. } | Rpc::Logs { .. } => later("values and logs", 3),
+        Rpc::GetValue { .. } => later("values", 3),
         Rpc::GetBlob { hash } => reply(Reply::Blob(s.blob_info(&hash).await?)),
         Rpc::ActorOpen { name, ir, bundle, .. } => {
             s.put_blobs(&batches).await?;
@@ -266,7 +275,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         }
         Rpc::ProjectRm { .. } => later("removing projects", 2),
         Rpc::WorkerStop { name } => {
-            s.stop_workers(&name).await?;
+            s.scale_workers(&name, 0).await?;
             reply(Reply::Done)
         }
         Rpc::Upgrade { .. } => later("cluster updates", 2),
@@ -292,7 +301,11 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             reply(Reply::Done)
         }
         Rpc::CacheGc => reply(Reply::Json(s.cache_gc().await?)),
-        Rpc::WorkerScale { .. } | Rpc::ClusterToken => later("scaling and cluster membership", 5),
+        Rpc::WorkerScale { name, count } => {
+            s.scale_workers(&name, count).await?;
+            reply(Reply::Done)
+        }
+        Rpc::ClusterToken => later("cluster join tokens", 5),
     }
 }
 

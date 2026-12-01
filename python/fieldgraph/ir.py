@@ -158,12 +158,14 @@ class _Graph:
             if not (k in streams and v is None)
         }
 
-    def derived(self, tag: bytes, node: _Node, table: str | None) -> str:
+    def derived(self, tag: bytes, node: _Node, table: str | None, dest: str | None = None) -> str:
         """The name of an unnamed node, with constants by digest only (K11). An unstored column is
-        its recipe (op key); an op-output table is its call site (input table, op name and
-        arguments), so a code edit continues the same chain."""
+        its recipe (op key); an op-output table is its call site (input table, the table it writes
+        or else the op name, and arguments), so a code edit or a renamed function continues the
+        same chain."""
         keyed = _json(self.params(table, node, keyed=True))
-        who = self.key(node) if tag == b"fg-unstored" else f"{table or ''}\0{node.op.name}".encode()
+        site = f"\0>{dest}" if dest is not None else f"\0{node.op.name}"
+        who = self.key(node) if tag == b"fg-unstored" else f"{table or ''}{site}".encode()
         return "_" + walker.derive(tag, who, node.constants, keyed).hex()
 
     def column(self, table: str, c: Column) -> str:
@@ -203,7 +205,7 @@ class _Graph:
             self.add(("View", name), {"View": {"sql": sql, "params": "{}"}}, t._groups)
             return name
         node, over = t._node, t._over and self.table(t._over)
-        name = self.derived(b"fg-rows", node, over)
+        name = self.derived(b"fg-rows", node, over, t._dest)
         body = {
             "op": self.op(node),
             "params": self.params(over, node),

@@ -9,12 +9,13 @@
 use super::{HOLD, Range};
 use crate::chain::{Event, Sink};
 use crate::range::Reply;
-use arrow_array::RecordBatch;
+use arrow_array::{BooleanArray, RecordBatch, UInt32Array};
 use arrow_schema::Schema;
-use fg_model::ids::Pos;
+use fg_model::ids::{Pos, PosRange};
 use fg_model::wire::{Input, Mark, Msg};
 use fg_model::{Error, Result};
 use futures::stream::{BoxStream, StreamExt};
+use lance::deps::datafusion::arrow::compute::{concat_batches, filter_record_batch, take_record_batch};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -240,6 +241,64 @@ impl Range {
             }
         }
         Ok(())
+    }
+
+    /// An edit voided rows of `input` (`gone`): those the open link read leave its held rows,
+    /// and the call restarts from the last link once the edit's rows are in (`rewind`). Rows a
+    /// closed link read, or past the hold, cannot be rewound to: the lease fails, naming them.
+    pub(crate) fn edited(&mut self, input: u32, gone: &[PosRange]) -> Result<()> {
+        let table = &self.spec.streams[input as usize].table;
+        let seen = self.seen.get(&input);
+        let hit: Vec<&PosRange> = gone.iter().filter(|r| seen.is_some_and(|s| r.lo <= *s)).collect();
+        let closed = self.chain.after().get(&input).filter(|a| hit.iter().any(|r| r.lo <= **a));
+        let (Some((held, _)), None) = (self.held.as_mut().filter(|_| !hit.is_empty()), closed) else {
+            return match (hit.is_empty(), closed) {
+                (true, _) => Ok(()),
+                (false, Some(at)) => Err(Error::Failed(format!(
+                    "an edit of {table} hit rows read by a closed link (up to {at:?}): rewinding past it comes later"
+                ))),
+                (false, None) => Err(Error::Failed(format!(
+                    "an edit of {table} hit rows past the {} MiB hold",
+                    HOLD >> 20
+                ))),
+            };
+        };
+        for ev in held.iter_mut() {
+            if let Event::Rows { input: i, batch, .. } = ev
+                && *i == input
+            {
+                let keep =
+                    crate::chain::positions(batch)?.into_iter().map(|p| !hit.iter().any(|r| r.contains(&p)));
+                *batch = filter_record_batch(batch, &BooleanArray::from(keep.collect::<Vec<_>>()))?;
+            }
+        }
+        self.edits.insert(input);
+        Ok(())
+    }
+
+    /// Restarts the call from the last link after an edit, each edited input's held rows (the
+    /// edit's own rows among them) in `_pos` order.
+    pub(crate) async fn rewind(&mut self, sink: &mut dyn Sink) -> Result<()> {
+        let Some((held, _)) = self.held.as_mut().filter(|_| !self.edits.is_empty()) else { return Ok(()) };
+        for input in std::mem::take(&mut self.edits) {
+            let of = |e: &Event| matches!(e, Event::Rows { input: i, .. } if *i == input);
+            let (rows, rest): (VecDeque<Event>, VecDeque<Event>) = held.drain(..).partition(of);
+            *held = rest;
+            let (mut batches, mut files) = (vec![], vec![]);
+            for ev in rows {
+                let Event::Rows { batch, file, .. } = ev else { unreachable!("rows") };
+                (batches.push(batch), files.push(file));
+            }
+            let Some(first) = batches.first() else { continue };
+            let all = concat_batches(&first.schema(), &batches)?;
+            let pos = crate::chain::positions(&all)?;
+            let mut order: Vec<u32> = (0..all.num_rows() as u32).collect();
+            order.sort_by(|a, b| pos[*a as usize].cmp(&pos[*b as usize]));
+            let batch = take_record_batch(&all, &UInt32Array::from(order))?;
+            sink.put(crate::chain::Out::Read(files.clone()));
+            held.push_front(Event::Rows { input, batch, file: files[0] });
+        }
+        self.restart(sink).await
     }
 
     /// The events sent but not read, from `held` (whole rows, where `sent` keeps only hashes);

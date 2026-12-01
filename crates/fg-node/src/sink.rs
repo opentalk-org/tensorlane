@@ -7,14 +7,18 @@ use crate::feed::Queue;
 use crate::publish::Publisher;
 use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, FixedSizeBinaryArray, RecordBatch, UInt32Array, UInt64Array};
+use arrow_schema::DataType;
 use fg_model::formats::CellRun;
+use fg_model::formats::Row;
 use fg_model::ids::ids_schema;
-use fg_model::ids::{FileId, Key, Pos, TableId};
+use fg_model::ids::{FileId, Key, Pos, RowAddr, TableId};
+use fg_model::lease::RunRef;
 use fg_model::wire::{ChainRecord, LinkRecord, Msg, ParentRecord, Round, ValueRecord};
 use fg_model::{Error, Result};
 use fg_store::cellrun_io::Ref;
+use fg_store::keymap::Run;
 use fg_store::objstore::Store;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -260,14 +264,8 @@ pub(crate) fn ids((mut rows, batches): (Vec<Id>, Vec<(FileId, RecordBatch)>)) ->
     rows.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     rows.dedup_by(|b, a| (a.0, &a.1) == (b.0, &b.1));
     if let Some(w) = rows.windows(2).find(|w| w[0].0 == w[1].0) {
-        let text = |r: &Id, c: &str| {
-            let b = batches.iter().find(|b| b.0 == r.2).and_then(|b| b.1.column_by_name(c).cloned())?;
-            let b = lance::deps::datafusion::arrow::compute::cast(&b, &arrow_schema::DataType::Utf8).ok()?;
-            Some(b.as_string::<i32>().value(r.3 as usize).to_owned())
-        };
-        let by = |r: &Id| text(r, "_parent").map_or(format!("at {:?}", r.1.0), |p| format!("by parent {p}"));
-        let id = text(&w[0], "_id").unwrap_or_else(|| format!("{:?}", w[0].0));
-        return Err(Error::Invalid(format!("_id {id} written twice, {} and {}", by(&w[0]), by(&w[1]))));
+        let ((id, first), (_, second)) = (named(&w[0], &batches), named(&w[1], &batches));
+        return Err(Error::Invalid(format!("_id {id} written twice, {first} and {second}")));
     }
     let id = FixedSizeBinaryArray::try_from_sparse_iter_with_size(rows.iter().map(|r| Some(r.0.0)), 16)?;
     let pos = Pos::to_arrow(&rows.iter().map(|r| r.1.clone()).collect::<Vec<_>>());
@@ -306,4 +304,100 @@ pub(crate) fn addressed(file: FileId, rows: &RecordBatch) -> Result<RecordBatch>
     let columns = names.into_iter().zip(rows.columns().to_vec()).filter(|c| c.0 != crate::cell::ADDR);
     let addr = (crate::cell::ADDR.to_owned(), Arc::new(addr) as ArrayRef);
     Ok(RecordBatch::try_from_iter(std::iter::once(addr).chain(columns))?)
+}
+
+/// Row `r`'s `_id` and where it is (`by parent P`, or its position), for a duplicate's reason.
+fn named(r: &Id, batches: &[(FileId, RecordBatch)]) -> (String, String) {
+    let text = |c: &str| text(&batches.iter().find(|b| b.0 == r.2)?.1, c, r.3 as usize);
+    let by = text("_parent").map_or(format!("at {:?}", r.1.0), |p| format!("by parent {p}"));
+    (text("_id").unwrap_or_else(|| format!("{:?}", r.0)), by)
+}
+
+fn text(batch: &RecordBatch, column: &str, row: usize) -> Option<String> {
+    let b =
+        lance::deps::datafusion::arrow::compute::cast(batch.column_by_name(column)?, &DataType::Utf8).ok()?;
+    Some(b.as_string::<i32>().value(row).to_owned())
+}
+
+/// The `_id` runs of a lease's table at its version V, and its Lance version: a part's `_id`s
+/// are probed against them (the coordinator checks the runs committed after V).
+pub(crate) struct Probe {
+    store: Store,
+    runs: Vec<Run>,
+    table: (TableId, u64),
+    /// Committed rows this lease voided: they no longer hold their `_id`.
+    voided: BTreeSet<(FileId, u32)>,
+}
+
+impl Probe {
+    pub(crate) fn of(store: &Store, lease: &fg_model::lease::Lease) -> Option<Probe> {
+        let lance = lease.lance.iter().find(|l| l.0 == lease.table)?.1;
+        let ids = lease.state.id_runs.iter().filter(|r| r.table == lease.table);
+        let path = |r: &RunRef| fg_store::tables::file_path(store, r.table, &format!("f{}", r.file.0));
+        let runs = ids.map(|r| Run { path: path(r), tail: r.tail.clone() }).collect();
+        Some(Probe { store: store.clone(), runs, table: (lease.table, lance), voided: BTreeSet::new() })
+    }
+
+    /// The committed rows a part's `_id`s hit that this lease has not voided (with the part's
+    /// `voids`): a row at the same position is replaced, so its void is returned; a row at
+    /// another position holds that `_id` already, which fails naming both.
+    pub(crate) async fn hits(
+        &mut self,
+        (rows, batches): &(Vec<Id>, Vec<(FileId, RecordBatch)>),
+        voids: &[(FileId, Vec<u32>)],
+    ) -> Result<Vec<(FileId, Vec<u32>)>> {
+        self.voided.extend(voids.iter().flat_map(|(f, rs)| rs.iter().map(move |r| (*f, *r))));
+        if self.runs.is_empty() || rows.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut keys: Vec<Key> = rows.iter().map(|r| r.0).collect();
+        (keys.sort(), keys.dedup());
+        let found = fg_store::keymap::lookup::<Row>(&self.store, &self.runs, &keys).await?;
+        let live = |r: &Row| !self.voided.contains(&(r.file, r.row));
+        let hits: Vec<(Key, Row)> =
+            keys.into_iter().zip(found).filter_map(|(k, r)| Some((k, r.filter(live)?))).collect();
+        if hits.is_empty() {
+            return Ok(vec![]);
+        }
+        let ((t, v), addrs) =
+            (self.table, hits.iter().map(|h| RowAddr::new(h.1.file, h.1.row)).collect::<Vec<_>>());
+        let parent = batches.iter().any(|b| b.1.column_by_name("_parent").is_some()); // the same table's
+        let columns: &[&str] = if parent { &["_pos", "_parent"] } else { &["_pos"] };
+        let old = fg_store::tables::take(&self.store, t, v, &addrs, columns).await?;
+        let pos = Pos::from_arrow(old.column(0).as_list::<i32>())?;
+        let mut replaced: BTreeMap<FileId, Vec<u32>> = BTreeMap::new();
+        for (i, (key, at)) in hits.into_iter().enumerate() {
+            let new = rows.iter().find(|r| r.0 == key).expect("a hit is of the part's keys");
+            if new.1 == pos[i] {
+                replaced.entry(at.file).or_default().push(at.row);
+                self.voided.insert((at.file, at.row));
+                continue;
+            }
+            let ((id, by), was) = (named(new, batches), text(&old, "_parent", i));
+            let was = was.map_or(format!("at {:?}", pos[i].0), |p| format!("by parent {p}"));
+            return Err(Error::Invalid(format!("_id {id} written twice, {was} and {by}")));
+        }
+        Ok(replaced.into_iter().collect())
+    }
+}
+
+/// The part's record of a cell run the writer wrote.
+pub(crate) fn cell_file(f: &fg_store::tables::FileRef) -> Result<fg_model::wire::CellFile> {
+    let fg_store::tables::FileKind::Cells { fragment, column, op_key, failed } = f.kind.clone() else {
+        unreachable!("cellrun_io writes cell runs")
+    };
+    let value_type = fg_store::schema::field_text(f.schema.field_with_name(&column)?);
+    let (id, rows, size, tail) = (f.id, f.rows, f.size, f.tail.clone());
+    Ok(fg_model::wire::CellFile {
+        id,
+        fragment,
+        column,
+        op_key,
+        value_type,
+        rows,
+        failed,
+        size,
+        tail,
+        ..Default::default()
+    })
 }

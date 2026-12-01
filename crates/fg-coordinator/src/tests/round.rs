@@ -2,7 +2,7 @@ use super::*;
 use crate::blocks::IdGrant;
 use fg_model::formats::Row;
 use fg_model::ids::{FileId, GenId, JobId, Key, Pos, TableId};
-use fg_model::wire::{Part, Round};
+use fg_model::wire::{Landed, PackFile, Part, Round};
 use std::time::Duration;
 
 /// Part 1 of stream `(1, t)` providing cell run `file` and reading `deps` live.
@@ -51,6 +51,19 @@ fn parallel_round_only_when_disjoint() {
     i.accept(part(9, 18, &[20], Round::Interval)).unwrap();
     assert!(closure(&i, &flight(&[7], &[5])).is_empty(), "a dep on an in-flight file waits");
     assert_eq!(tables(closure(&i, &flight(&[7], &[]))), [8], "5 is no open gen's: committed; 20 is not");
+}
+
+#[test]
+fn a_part_with_an_uploading_pack_commits_only_after_its_landed() {
+    let none = Flight::default();
+    let tables = |i: &Intake| closure(i, &none).into_iter().map(|((_, t), n)| (t.0, n)).collect::<Vec<_>>();
+    let mut i = intake(16..32);
+    let packs = vec![PackFile { id: FileId(20), size: 10, tail: 0..10 }];
+    i.accept(Part { packs, pending: vec![FileId(20)], ..part(7, 16, &[], Round::Interval) }).unwrap();
+    i.accept(part(8, 17, &[20], Round::Interval)).unwrap();
+    assert!(tables(&i).is_empty(), "pack 20 is uploading: neither its part nor its reader commits");
+    i.landed((GenId(1), TableId(7)), &Landed { seq: 1, files: vec![FileId(20)] });
+    assert_eq!(tables(&i), [(7, 1), (8, 1)], "landed, both commit");
 }
 
 #[test]

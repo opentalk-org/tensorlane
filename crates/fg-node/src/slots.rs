@@ -44,7 +44,7 @@ pub(crate) struct Slots<'a> {
     /// The instances calls may name (`Call.instance`), sent as `Init` once per process.
     instances: Mutex<BTreeMap<Key, Init>>,
     /// Where its workers' output goes while it holds them, and the op it runs.
-    logs: Option<(Arc<crate::tmpdir::LeaseLogs>, Arc<str>)>,
+    logs: Option<crate::tmpdir::Owner>,
     _borrow: PhantomData<&'a ()>,
 }
 
@@ -173,6 +173,9 @@ impl<'a> Slots<'a> {
         futures::future::OptionFuture::from(self.gate.as_ref().map(|g| g.admit())).await;
         let dir = self.tmp.as_ref().map(|t| t.call()).transpose()?;
         call.tmpdir = dir.as_ref().map(|d| d.path().display().to_string()).unwrap_or_default();
+        if let Some((store, _)) = &self.blobs {
+            fg_store::blobs::ahead(store, &call.args);
+        }
         let init = call.instance.and_then(|k| Some((k, self.instances.lock().unwrap().get(&k)?.clone())));
         let mut stream = self.open(init, Some(Msg::Call(Box::new(call)))).await?;
         stream._dir = dir;

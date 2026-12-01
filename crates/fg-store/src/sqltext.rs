@@ -2,19 +2,20 @@
 //! `"t@v"` and parameters become literals (`rewrite`, on tokens); only queries and `EXPLAIN` of
 //! them pass (`gate`); `*` over a table leaves out its system columns (`hide_system`).
 
+use datafusion::execution::SessionState;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::parser::Statement as DfStatement;
-use datafusion::sql::sqlparser::ast::{ExcludeSelectItem, Ident, ObjectName, Query, Select, SelectItem};
-use datafusion::sql::sqlparser::ast::{SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor};
-use datafusion::sql::sqlparser::ast::{VisitMut, VisitorMut, WildcardAdditionalOptions, visit_relations};
+use datafusion::sql::sqlparser::ast::{Cte, Expr, GroupByExpr, Ident, Query, Select, SelectItem};
+use datafusion::sql::sqlparser::ast::{
+    SetExpr, Statement, TableFactor, With, helpers::attached_token::AttachedToken,
+};
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer, Word};
 use fg_model::{Error, Result};
+use futures::future::BoxFuture;
 use lance::deps::datafusion;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap};
-use std::ops::ControlFlow;
 
 /// Query parameters, bound as literals.
 #[derive(Clone, Debug, Default)]
@@ -112,9 +113,22 @@ pub fn rewrite(sql: &str, params: &Params) -> Result<String> {
                 continue;
             }
             Token::Placeholder(p) => out.push(param(p.trim_start_matches(['$', '?', ':']))?),
+            // `:name` binds after an operator, keyword, `(` or `,`; after a value or `[` it is
+            // an array slice (`a[1:n]`, `a[:n]`).
             Token::Colon
-                if !matches!(out.last(), Some(Token::Colon))
-                    && matches!(tokens.get(i + 1), Some(Token::Word(_))) =>
+                if matches!(tokens.get(i + 1), Some(Token::Word(_)))
+                    && !matches!(
+                        out.iter().rev().find(|t| !matches!(t, Token::Whitespace(_))),
+                        Some(
+                            Token::Colon
+                                | Token::Number(..)
+                                | Token::LBracket
+                                | Token::RBracket
+                                | Token::RParen
+                        ) | Some(Token::SingleQuotedString(_))
+                    )
+                    && !matches!(out.iter().rev().find(|t| !matches!(t, Token::Whitespace(_))),
+                        Some(Token::Word(w)) if w.keyword == Keyword::NoKeyword) =>
             {
                 let Some(Token::Word(w)) = tokens.get(i + 1) else { unreachable!() };
                 out.push(param(&w.value)?);
@@ -126,6 +140,7 @@ pub fn rewrite(sql: &str, params: &Params) -> Result<String> {
     }
     let text = |t: &Token| match t {
         Token::SingleQuotedString(s) => format!("'{}'", s.replace('\'', "''")),
+        Token::Word(w) if w.quote_style == Some('"') => format!("\"{}\"", w.value.replace('"', "\"\"")),
         t => t.to_string(),
     };
     Ok(out.iter().map(text).collect())
@@ -146,123 +161,138 @@ pub(crate) fn gate(statement: &mut DfStatement) -> Result<Option<&mut Statement>
     }
 }
 
-/// Leaves the system columns of the tables `s` reads out of its `*`s.
+/// Leaves the system columns of stored tables out of every `*` and `t.*` in `s` (sql.md): each
+/// is planned on its own over the same `FROM`, so the planner resolves every kind of item (joins,
+/// `UNNEST`, subqueries, `public.t`, quoted names), and replaced by the columns it gave, less the
+/// system ones (`_`-prefixed but `_id`; of `fg.*` only `_pos`). Columns of a `WITH` name or a
+/// subquery stay: a user selected them. A `*` that does not plan alone stays as written.
 pub(crate) async fn hide_system(ctx: &SessionContext, s: &mut Statement) {
-    let hidden = hidden(ctx, s).await;
-    let _ = s.visit(&mut Hide { ctes: vec![], hidden });
-}
-
-/// The columns `*` leaves out of each user table `s` names: every system column (`_`-prefixed:
-/// `_pos`, `_job`, `__fg_*`, unnamed ops' `_<hash>`) but `_id` (sql.md). `fg.*` hides `_pos`.
-async fn hidden(ctx: &SessionContext, s: &Statement) -> HashMap<String, Vec<String>> {
-    let mut names = BTreeSet::new();
-    let _ = visit_relations(s, |r| {
-        if let [n] = &r.0[..] {
-            names.extend(n.as_ident().map(|i| i.value.clone()));
-        }
-        ControlFlow::<()>::Continue(())
-    });
-    let opened = names.into_iter().map(|n| async move {
-        let t = ctx.table_provider(n.as_str()).await.ok()?;
-        let names = t.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
-        Some((n, names.into_iter().filter(|c| c.starts_with('_') && c != "_id").collect()))
-    });
-    futures::future::join_all(opened).await.into_iter().flatten().collect()
-}
-const HIDDEN_SYSTEM: &[&str] = &["_pos"];
-
-/// Rewrites `*` and `t.*` over stored tables to leave out their hidden columns. Names a `WITH`
-/// defines are not stored tables.
-struct Hide {
-    ctes: Vec<String>,
-    hidden: HashMap<String, Vec<String>>,
-}
-
-impl VisitorMut for Hide {
-    type Break = ();
-
-    fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
-        let ctes = q.with.iter().flat_map(|w| &w.cte_tables).map(|c| c.alias.name.value.clone());
-        self.ctes.extend(ctes);
-        self.body(&mut q.body);
-        ControlFlow::Continue(())
+    if let Statement::Query(q) = s {
+        query(&ctx.state(), q, &[]).await;
     }
 }
 
-impl Hide {
-    fn body(&self, body: &mut SetExpr) {
-        match body {
-            SetExpr::Select(s) => self.select(s),
+fn query<'a>(state: &'a SessionState, q: &'a mut Query, outer: &'a [Cte]) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        let mut ctes = outer.to_vec();
+        for cte in q.with.iter_mut().flat_map(|w| &mut w.cte_tables) {
+            query(state, &mut cte.query, &ctes).await;
+            ctes.push(cte.clone());
+        }
+        let shell = Query { order_by: None, limit_clause: None, fetch: None, with: with(&ctes), ..q.clone() };
+        body(state, &mut q.body, &shell).await;
+    })
+}
+
+fn with(ctes: &[Cte]) -> Option<With> {
+    let cte_tables = ctes.to_vec();
+    (!ctes.is_empty()).then(|| With { with_token: AttachedToken::empty(), recursive: false, cte_tables })
+}
+
+fn body<'a>(state: &'a SessionState, b: &'a mut SetExpr, shell: &'a Query) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        let ctes = shell.with.iter().flat_map(|w| w.cte_tables.clone()).collect::<Vec<_>>();
+        match b {
+            SetExpr::Select(s) => select(state, s, shell).await,
+            SetExpr::Query(q) => query(state, q, &ctes).await,
             SetExpr::SetOperation { left, right, .. } => {
-                self.body(left);
-                self.body(right);
+                body(state, left, shell).await;
+                body(state, right, shell).await;
             }
             _ => {}
         }
-    }
+    })
+}
 
-    /// The name `*` qualifies a relation by, and the columns it hides.
-    fn relation(&self, r: &TableFactor) -> Option<(String, Vec<String>)> {
-        let TableFactor::Table { name, alias, .. } = r else {
-            let alias = match r {
-                TableFactor::Derived { alias, .. } => alias.as_ref(),
-                _ => None,
-            };
-            return Some((alias?.name.to_string(), vec![]));
-        };
-        let hidden = match &name.0[..] {
-            [n] if self.ctes.contains(&n.to_string()) => vec![],
-            [n] => n.as_ident().and_then(|i| self.hidden.get(&i.value)).cloned().unwrap_or_default(),
-            [s, _] if s.to_string() == "fg" => HIDDEN_SYSTEM.iter().map(|h| h.to_string()).collect(),
-            _ => vec![],
-        };
-        Some((alias.as_ref().map_or_else(|| name.to_string(), |a| a.name.to_string()), hidden))
-    }
-
-    fn select(&self, s: &mut Select) {
-        let from = s
-            .from
-            .iter()
-            .flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)));
-        let relations: Option<Vec<(String, Vec<String>)>> = from.map(|r| self.relation(r)).collect();
-        let Some(relations) = relations.filter(|r| r.iter().any(|r| !r.1.is_empty())) else { return };
-        let mut items = vec![];
-        for item in s.projection.drain(..) {
-            match item {
-                SelectItem::Wildcard(o) if relations.len() == 1 => {
-                    items.push(SelectItem::Wildcard(hide(o, &relations[0].1)))
-                }
-                SelectItem::Wildcard(o) => items.extend(relations.iter().map(|(q, hidden)| {
-                    let o = hide(o.clone(), hidden);
-                    let name = ObjectName::from(vec![Ident::new(q)]);
-                    SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), o)
-                })),
-                SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o) => {
-                    let hidden =
-                        relations.iter().find(|r| r.0 == n.to_string()).map_or(&[][..], |r| &r.1[..]);
-                    let o = hide(o, hidden);
-                    items.push(SelectItem::QualifiedWildcard(
-                        SelectItemQualifiedWildcardKind::ObjectName(n),
-                        o,
-                    ))
-                }
-                item => items.push(item),
-            }
+/// The subqueries and nested joins in `f`, and the names its subqueries are known by.
+fn factors<'a>(f: &'a mut TableFactor, out: &mut Vec<&'a mut Query>, derived: &mut Vec<String>) {
+    match f {
+        TableFactor::Derived { subquery, alias, .. } => {
+            derived.extend(alias.as_ref().map(|a| a.name.value.clone()));
+            out.push(subquery);
         }
-        s.projection = items;
+        TableFactor::NestedJoin { table_with_joins: t, .. } => {
+            factors(&mut t.relation, out, derived);
+            t.joins.iter_mut().for_each(|j| factors(&mut j.relation, out, derived));
+        }
+        _ => {}
     }
 }
 
-/// `o` excluding `hidden` too.
-fn hide(mut o: WildcardAdditionalOptions, hidden: &[String]) -> WildcardAdditionalOptions {
-    let mut names = match o.opt_exclude.take() {
-        None => vec![],
-        Some(ExcludeSelectItem::Single(n)) => vec![n],
-        Some(ExcludeSelectItem::Multiple(v)) => v,
+async fn select(state: &SessionState, s: &mut Select, shell: &Query) {
+    let ctes: Vec<Cte> = shell.with.iter().flat_map(|w| w.cte_tables.clone()).collect();
+    let (mut inner, mut kept) = (vec![], ctes.iter().map(|c| c.alias.name.value.clone()).collect::<Vec<_>>());
+    for t in &mut s.from {
+        factors(&mut t.relation, &mut inner, &mut kept);
+        t.joins.iter_mut().for_each(|j| factors(&mut j.relation, &mut inner, &mut kept));
+    }
+    for q in inner {
+        query(state, q, &ctes).await;
+    }
+    let mut items = vec![];
+    for item in std::mem::take(&mut s.projection) {
+        let star = match &item {
+            SelectItem::Wildcard(o) | SelectItem::QualifiedWildcard(_, o) => {
+                o.opt_replace.is_none() && o.opt_rename.is_none()
+            }
+            _ => false,
+        };
+        let expanded = match star {
+            true => columns(state, s, shell, item.clone(), &kept).await,
+            false => None,
+        };
+        match expanded {
+            Some(columns) => items.extend(columns),
+            None => items.push(item),
+        }
+    }
+    s.projection = items;
+}
+
+/// The columns `item` (a `*`) gives over the `FROM` of `s`, less stored tables' system ones.
+async fn columns(
+    state: &SessionState,
+    s: &Select,
+    shell: &Query,
+    item: SelectItem,
+    kept: &[String],
+) -> Option<Vec<SelectItem>> {
+    let probe = Select {
+        projection: vec![item],
+        selection: None,
+        group_by: GroupByExpr::Expressions(vec![], vec![]),
+        having: None,
+        qualify: None,
+        distinct: None,
+        named_window: vec![],
+        sort_by: vec![],
+        ..s.clone()
     };
-    let hidden = hidden.iter().map(|h| ObjectName::from(vec![Ident::new(h)]));
-    let hidden: Vec<ObjectName> = hidden.filter(|h| !names.contains(h)).collect();
-    names.extend(hidden);
-    o.opt_exclude = (!names.is_empty()).then_some(ExcludeSelectItem::Multiple(names));
-    o
+    let probe = Query { body: Box::new(SetExpr::Select(Box::new(probe))), ..shell.clone() };
+    let plan = state
+        .statement_to_plan(DfStatement::Statement(Box::new(Statement::Query(Box::new(probe)))))
+        .await
+        .ok()?;
+    let mut out = vec![];
+    for (qualifier, field) in plan.schema().iter() {
+        let name = field.name();
+        let stored = qualifier.is_some_and(|q| !kept.iter().any(|k| q.schema().is_none() && k == q.table()));
+        let fg = qualifier.is_some_and(|q| q.schema() == Some("fg"));
+        let system = name.starts_with('_') && name != "_id" && (!fg || name == "_pos");
+        if stored && system {
+            continue;
+        }
+        let quoted = |p: &str| Ident::with_quote('"', p);
+        let mut parts: Vec<Ident> = match qualifier {
+            Some(q) => [q.catalog(), q.schema(), Some(q.table())].into_iter().flatten().map(quoted).collect(),
+            None => vec![],
+        };
+        parts.push(quoted(name));
+        let expr = match parts.len() {
+            1 => Expr::Identifier(parts.pop().expect("one part")),
+            _ => Expr::CompoundIdentifier(parts),
+        };
+        out.push(SelectItem::UnnamedExpr(expr));
+    }
+    Some(out)
 }

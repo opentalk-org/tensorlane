@@ -86,6 +86,16 @@ def other_draw(x: int) -> float:
     return random.random()
 
 
+def adder(k: int):
+    def add(x: int) -> int:
+        return x + k
+
+    return add
+
+
+ADD_TEN = adder(10)  # a closure a module name holds: workers import it by that name
+
+
 def numbers(n: int) -> list[dict]:
     return [{"id": f"r{(i * 7919) % n}", "x": i} for i in range(n)]
 
@@ -201,3 +211,30 @@ def test_unix_socket_link_when_shared_memory_is_off(reopen, tmp_path):
         """)
     )
     assert run_script(script, tmp_path).split("\n")[-2] == "succeeded [0, 3, 6, 9, 12]"
+
+
+def test_ops_load_by_name_or_fail_at_run_naming_why(p, reopen, tmp_path):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(2)])
+    t["a"] = fg.op(ADD_TEN)(t.x)
+    assert p.run(t.a).wait(60).status == "succeeded" and p.get(t.a) == [10, 11]
+    for unnamed in (adder(1), lambda x: x + 1):
+        t["b"] = fg.op(unnamed, name="b")(t.x)
+        with pytest.raises(ValueError, match="module-level name"):
+            p.run(t.b)
+        del t["b"]
+    # A script's dataclass output reads back in the script.
+    script = reopen + textwrap.dedent("""\
+        import dataclasses
+
+        @dataclasses.dataclass
+        class D:
+            a: int
+
+        def wrap(x: int) -> D:
+            return D(x)
+
+        t = p.table("s", [{"id": "1", "x": 1}])
+        t["d"] = fg.op(wrap)(t.x)
+        print(p.run(t.d).wait(60).status, p.get(t.d))
+        """)
+    assert run_script(script, tmp_path).split("\n")[-2] == "succeeded [D(a=1)]"

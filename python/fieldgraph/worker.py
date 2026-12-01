@@ -25,6 +25,7 @@ fds 1 and 2 so the node can attribute captured output.
 """
 
 import asyncio
+import contextlib
 import contextvars
 import functools
 import importlib
@@ -32,9 +33,7 @@ import importlib.abc
 import inspect
 import json
 import os
-import shutil
 import sys
-import tarfile
 import tempfile
 import time
 import traceback
@@ -44,7 +43,7 @@ import urllib.parse
 
 import pyarrow as pa
 
-from fieldgraph import codec, tensor
+from fieldgraph import blob, codec, tensor
 from fieldgraph.bind import Op, op
 from fieldgraph.link import END, Inbox, Stream, link_seed, native, seed_all, state_bytes, state_value
 
@@ -252,7 +251,8 @@ async def _actor(inbox: Inbox, o: Op, inst, meta, body, call_key: str) -> None:
         start = time.perf_counter()
         try:
             kwargs = (inbox.rows(body) or [{}])[0]
-            value = await _invoke(getattr(inst, meta["ActorCall"]["method"]), kwargs, None)
+            with _marked(call_key):
+                value = await _invoke(getattr(inst, meta["ActorCall"]["method"]), kwargs, None)
             inbox.reply({"Return": {"row": 0}}, {"value": [value]})
             if resume is not None and isinstance(value, resume):
                 checkpoint(inbox, 0, value, call_key)
@@ -269,6 +269,16 @@ def _mark(call_key: str, event: str) -> None:
         os.write(fd, f"\x1ffg {call_key} {event}\n".encode())
 
 
+@contextlib.contextmanager
+def _marked(call_key: str):
+    """Brackets the output written meanwhile as `call_key`'s (`fg.logs`)."""
+    _mark(call_key, "start")
+    try:
+        yield
+    finally:
+        _mark(call_key, "end")
+
+
 async def _serve(inbox: Inbox) -> None:
     meta, body = inbox.take()
     inst = None
@@ -276,7 +286,8 @@ async def _serve(inbox: Inbox) -> None:
         init = meta["Init"]
         o = _load(init["entry"])
         args = (inbox.rows(body) or [dict(o.init or {})])[0]
-        inst = _instances[init["instance"]] = _construct(o, args, init["seed"])
+        with _marked(init["instance"]):  # its output is the op's, as a call's is
+            inst = _instances[init["instance"]] = _construct(o, args, init["seed"])
         meta, body = inbox.take()
     if isinstance(meta, dict) and "ActorCall" in meta:
         if inst is None:
@@ -288,12 +299,9 @@ async def _serve(inbox: Inbox) -> None:
     if call.get("tmpdir"):
         _TMPDIR.set(call["tmpdir"])  # this call's context only: calls run concurrently
         inbox.tmp = call["tmpdir"]
-    _mark(call["call_key"], "start")
     start, gpu = time.perf_counter(), tensor.gpu_clock()
-    try:
+    with _marked(call["call_key"]):
         await _call(inbox, call, body)
-    finally:
-        _mark(call["call_key"], "end")
     inbox.close()  # device refs are released before Stats, which comes last
     inbox.send({"Stats": {"worker_s": time.perf_counter() - start, "gpu_seconds": gpu()}})
 
@@ -346,46 +354,11 @@ def detach_stdin() -> None:
     os.close(fd)
 
 
-def bundle_path() -> None:
-    """Op modules import from the job's bundle (`FG_BUNDLE`: `<dir>/bundles/<hash>.tar.zst`, contracts
-    §6), unpacked once into `<dir>/bundles/<hash>/` and put first on `sys.path`. Workers unpacking
-    one hash at once each stage into `.<hash>.<pid>/` and rename it; a loser drops its copy."""
-    blob = os.environ.get("FG_BUNDLE")
-    if not blob:
-        return
-    out = blob.removesuffix(".tar.zst")
-    if not os.path.isdir(out):
-        stage = os.path.join(os.path.dirname(out), f".{os.path.basename(out)}.{os.getpid()}")
-        try:
-            with (
-                pa.OSFile(blob) as f,
-                pa.CompressedInputStream(f, "zstd") as z,
-                tarfile.open(fileobj=z, mode="r|") as tar,
-            ):
-                tar.extractall(stage, filter=_member)
-            os.rename(stage, out)
-        except OSError:
-            if not os.path.isdir(out):
-                raise
-        finally:
-            shutil.rmtree(stage, ignore_errors=True)
-    if out not in sys.path:
-        sys.path.insert(0, out)
-
-
-def _member(member: tarfile.TarInfo, dest: str) -> tarfile.TarInfo:
-    """A bundle holds regular files at relative paths; anything else is refused."""
-    outside = os.path.isabs(member.name) or ".." in member.name.split("/")
-    if outside or not (member.isfile() or member.isdir()):
-        raise ValueError(f"bundle member {member.name!r} is outside the bundle or not a file")
-    return tarfile.data_filter(member, dest)
-
-
 def main() -> None:
     from fieldgraph import _native
 
     detach_stdin()
-    bundle_path()
+    blob.bundle_path()
     link = _native.worker_link()
 
     def accept():

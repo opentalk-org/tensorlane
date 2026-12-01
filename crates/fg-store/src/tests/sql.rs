@@ -16,6 +16,15 @@ async fn rewrite_versions_and_params() {
         ("SELECT $1, $2", &positional, "SELECT 1.5, NULL"),
         ("SELECT ?, ?", &positional, "SELECT 1.5, NULL"),
         ("SELECT x::int, 'a''b'", none, "SELECT x::int, 'a''b'"),
+        // Placeholders only where the tokenizer sees one: never in strings, comments or slices.
+        ("SELECT ':n', '$1', '?' -- :n $1 ?\n, 1", &named, "SELECT ':n', '$1', '?' -- :n $1 ?\n, 1"),
+        (
+            "SELECT a[1:n], a[:n] FROM t WHERE x IN (:n, :n)",
+            &named,
+            "SELECT a[1:n], a[:n] FROM t WHERE x IN (3, 3)",
+        ),
+        ("SELECT * FROM public.t FOR VERSION AS OF 3", none, r#"SELECT * FROM public."t@3""#),
+        (r#"SELECT * FROM t FOR VERSION AS OF 'a"b'"#, none, r#"SELECT * FROM "t@a""b""#),
     ];
     for (sql, params, want) in cases {
         assert_eq!(rewrite(sql, params).unwrap(), want, "{sql}");
@@ -52,6 +61,25 @@ async fn rewrite_versions_and_params() {
         let df = plan(&store, &catalog, &Default::default(), q, none).await.unwrap();
         let fields: Vec<&str> = df.schema().fields().iter().map(|f| f.name().as_str()).collect();
         assert_eq!(fields.join(","), want, "{q}");
+    }
+    // `*` hides system columns over any FROM item the planner resolves (R1-13).
+    catalog.create_table("Upper").await.unwrap();
+    let anywhere = [
+        "SELECT * FROM (t JOIN fg.tables USING (_id))",
+        "SELECT * FROM (SELECT * FROM t)",
+        "SELECT * FROM t CROSS JOIN unnest(make_array(1, 2))",
+        "SELECT * FROM public.t",
+        "SELECT * FROM datafusion.public.t",
+        r#"SELECT * FROM "Upper""#,
+        r#"SELECT u.* FROM "Upper" AS u"#,
+    ];
+    for q in anywhere {
+        let df = plan(&store, &catalog, &Default::default(), q, none).await.unwrap();
+        let shown: Vec<&str> = df.schema().fields().iter().map(|f| f.name().as_str()).collect();
+        assert!(
+            shown.contains(&"_id") && shown.iter().all(|f| !f.starts_with('_') || *f == "_id"),
+            "{q}: {shown:?}"
+        );
     }
 }
 

@@ -118,6 +118,10 @@ def test_calls_run_in_order_and_futures_decode(p, tmp_path):
     assert slow.result(30) == 3015, "a timeout leaves the call running"
 
 
+def count_log(xs) -> int:
+    return sum(1 for _ in xs)
+
+
 def test_call_log_is_a_table_at_its_committed_version(p):
     a = counter(p)
     for k in (1, 2, 3):
@@ -127,7 +131,7 @@ def test_call_log_is_a_table_at_its_committed_version(p):
     assert [(r["method"], r["seq"]) for r in rows] == [("add", 0), ("add", 1), ("add", 2)]
     assert len({r["_pos"][0] for r in rows}) == 1, "one block per session, [block, seq]"
     assert p.sql("SELECT count(*) AS n FROM fg.calls WHERE op = 'Counter'").to_pylist()[0]["n"] >= 1
-    other = fg.op(lambda xs: sum(1 for _ in xs), name="count_log", stream=["xs"])(p.table("c").seq)
+    other = fg.op(count_log, stream=["xs"])(p.table("c").seq)
     assert p.run(other).wait(30).status == "succeeded" and p.get(other) == 3
 
 
@@ -198,9 +202,12 @@ def test_stop_answers_sent_calls_and_names_unsaved_ones(p):
     a.add(1)
     with pytest.raises(RuntimeError, match="add"):
         a.stop()
+    live = "SELECT count(*) AS n FROM fg.workers WHERE array_has(ops, 'Counter2') AND alive"
     with p.actor("d", fg.op(Counter, name="Counter2")) as b:
         pid = b.pid().result(30)
+        assert p.sql(live).to_pylist() == [{"n": 1}], "the actor's process is a worker"
     wait_until(lambda: not alive(pid), 30)
+    wait_until(lambda: p.sql(live).to_pylist() == [{"n": 0}])
 
 
 def test_idle_stop_only_after_a_checkpoint(p):

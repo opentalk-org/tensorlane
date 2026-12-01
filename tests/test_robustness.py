@@ -3,6 +3,7 @@ op shape (tests/robust_shapes.py) in every mode. The row shape carries the hole 
 other shapes apply the same contract to their own outputs. A shape whose MVP has not landed fails."""
 
 import re
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -92,15 +93,7 @@ def test_redefined_arguments_recompute(p, shape, tmp_path):
 def test_edits_keep_row_identity(p, shape, tmp_path):
     m = load(tmp_path, shape, G1)
     t = p.table("t", rows())
-    reserved = (
-        lambda: t.append([{"id": 9, "x": 9, "k": "a", "_id": "zz"}]),
-        lambda: t.append([{"id": 9, "x": 9, "k": "a", "_pos": [0]}]),
-        lambda: t.update("1", _id="9"),
-        lambda: p.table("r", [{"id": 1, "_job": "job-x"}]),
-        lambda: t.append([{"id": 1, "x": 9, "k": "a"}]),  # an existing id
-    )
-    for i, call in enumerate(reserved):
-        assert isinstance(raises(call), ValueError), f"reserved or duplicate edit {i} was accepted"
+    bad = []
     synced = [{"id": 0, "x": 0, "k": "a"}, {"id": 1, "x": 11, "k": "b"}, {"id": 3, "x": 3, "k": "b"}]
     edits = {
         "append": (lambda: t.append([{"id": 7, "x": 7, "k": "a"}]), {"7"}),
@@ -123,6 +116,17 @@ def test_edits_keep_row_identity(p, shape, tmp_path):
         assert bag(out.values()) == expect(m, shape, xs_of(p, t)), label
         ids = [r["_id"] for r in rows_of(p, out.table.name)]
         assert len(set(ids)) == len(ids), (label, ids)
+    reserved = (
+        lambda: t.append([{"id": 9, "x": 9, "k": "a", "_id": "zz"}]),
+        lambda: t.append([{"id": 9, "x": 9, "k": "a", "_pos": [0]}]),
+        lambda: t.update("1", _id="9"),
+        lambda: p.table("r", [{"id": 1, "_job": "job-x"}]),
+        lambda: t.append([{"id": 1, "x": 9, "k": "a"}]),  # an existing id
+    )
+    for i, call in enumerate(reserved):
+        if not isinstance(raises(call), ValueError):
+            bad.append(f"reserved or duplicate edit {i} was accepted")
+    assert bad == []
 
 
 def test_values_type_alike_as_literal_and_op_output(p, shape, tmp_path):
@@ -171,7 +175,7 @@ def test_one_host_per_store_across_processes(opener, shape, store, name, mode, t
     procs = []
     for i in range(4):  # each exits after a different number of appends while the others append
         code = opener(at=link if i % 2 else store) + ONE_HOST.format(n=3 * (i + 1), base=1000 * (i + 1))
-        procs.append(start_script(code, tmp_path / f"c{i}", {"TMPDIR": str(tmp_path)}))
+        procs.append(start_script(code, tmp_path / f"c{i}", {"TMPDIR": tempfile.mkdtemp(prefix=f"fg{i}")}))
     for i, proc in enumerate(procs):
         out, err = proc.communicate(timeout=100)
         assert proc.returncode == 0 and "ok" in out, f"appender {i}: {err[-2000:]}"
@@ -322,11 +326,11 @@ def test_reads_match_the_schema_oracle(p, shape, tmp_path):
     out = m.build(p, t, "Out")
     assert out.run().status == "succeeded"
     for table in {"Tin", out.table.name}:
-        cols = rows_of(p, table)[0].keys()
+        cols = p.sql(f'SELECT * FROM "{table}"').to_arrow().schema.names
         oracle = p.sql("SELECT columns FROM fg.tables WHERE name = $1", [table]).to_pylist()
         assert oracle, f"{table} is not in fg.tables"
         names = {c["name"] for c in oracle[0]["columns"]}
-        assert set(cols) - SYSTEM == names, (table, sorted(cols), sorted(names))
+        assert sorted(cols) == sorted({"_id"} | names), (table, sorted(names))
     if not isinstance(out, Calls):
         column = out.table[out.col]
         assert bag(p.get(column.b.c)) == bag(inputs(shape, range(N)))

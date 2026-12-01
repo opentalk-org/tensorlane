@@ -19,28 +19,31 @@ CREDIT = 64 << 20  # fg_link::STREAM_CREDIT
 # Runs in its own process (so its peak RSS is the run's): A and B over `t<n>`; A logs each row it
 # yields, B every 256th row it reads.
 SCRIPT = """
-import json, os, time
+import json, time
 from collections.abc import Iterator
 import fieldgraph as fg
 
-def fast(rows: Iterator[dict]) -> Iterator[dict]:
+def fast(rows: Iterator[dict], log: str) -> Iterator[dict]:
     for r in rows:
-        with open(os.environ["A_LOG"], "a") as f:
+        with open(log, "a") as f:
             f.write(f"{{time.monotonic()}}\\n")
         yield {{"id": r["id"], "x": r["x"], "pad": "p" * {pad}}}
 
-def slow(rows: Iterator[dict]) -> Iterator[dict]:
+def slow(rows: Iterator[dict], log: str) -> Iterator[dict]:
     for i, r in enumerate(rows):
         if i % 256 == 0:
-            with open(os.environ["B_LOG"], "a") as f:
+            with open(log, "a") as f:
                 f.write(f"{{time.monotonic()}} {{i}}\\n")
             time.sleep(0.02)
         yield {{"id": r["id"], "y": 2 * r["x"]}}
 
 t = p.table("t{n}", [{{"id": f"k{{i}}", "x": i}} for i in range({n})])
 {place}
-b = p.table("b{n}", fg.op(slow)(p.table("a{n}", fg.op(fast)(t))))
-print(json.dumps({{"status": p.run(b).wait(180).status}}))
+a = p.table("a{n}", fg.op(fast)(t, {alog!r}))
+b = p.table("b{n}", fg.op(slow)(a, {blog!r}))
+job = p.run(b).wait(180)
+why = p.sql(f"SELECT * FROM fg.jobs WHERE id = '{{job.id}}'").to_pylist()
+print(json.dumps({{"status": job.status, "why": {{k: str(v)[:400] for k, v in why[0].items() if v and k not in ("inputs", "outputs", "code", "config")}}}}))
 """
 
 
@@ -66,8 +69,8 @@ def chained(p, reopen: str, tmp: Path, n: int, roots: list[int], place: str = ""
     """Runs A → B over `n` rows in a fresh process; returns its status, peak RSS of that process
     and of `roots` (with their children), and the most rows A was ahead of B."""
     logs = {"A_LOG": str(tmp / f"a{n}.log"), "B_LOG": str(tmp / f"b{n}.log")}
-    code = reopen + SCRIPT.format(n=n, pad=PAD, place=place)
-    proc = start_script(code, tmp / f"run{n}", logs)
+    code = reopen + SCRIPT.format(n=n, pad=PAD, place=place, alog=logs["A_LOG"], blog=logs["B_LOG"])
+    proc = start_script(code, tmp / f"run{n}")
     peak, done = [0], threading.Event()
 
     def sample() -> None:

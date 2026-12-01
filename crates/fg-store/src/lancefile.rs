@@ -53,6 +53,12 @@ pub(crate) async fn open(store: &Store, path: &Path, size: u64) -> Result<FileRe
 pub(crate) enum Decoded {
     Run(Arc<fg_model::formats::CellRun>),
     Manifest(Arc<Manifest>),
+    /// A blob's first bytes being read ahead of its reader (`blobs::ahead`).
+    Ahead(
+        futures::future::Shared<
+            futures::future::BoxFuture<'static, std::result::Result<bytes::Bytes, String>>,
+        >,
+    ),
 }
 
 /// The table at `url` at Lance `version`; `known` is its manifest when this store holds it.

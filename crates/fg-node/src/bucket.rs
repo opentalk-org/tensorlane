@@ -260,9 +260,13 @@ impl Driver for Range {
         inputs(&self.spec)
     }
     fn event<'a>(&'a mut self, ev: engine::Event, sink: &'a mut engine::Sink) -> BoxFuture<'a, Result<()>> {
-        match event(&self.spec, ev) {
-            Some(ev) => Box::pin(self.feed(ev, sink)),
-            None => Box::pin(std::future::ready(Ok(()))),
+        let input = self.spec.streams.iter().position(|s| s.id == ev.table);
+        match (&ev.msg, input) {
+            (Msg::Void(gone), Some(i)) => Box::pin(std::future::ready(self.edited(i as u32, gone))),
+            _ => match event(&self.spec, ev) {
+                Some(ev) => Box::pin(self.feed(ev, sink)),
+                None => Box::pin(std::future::ready(Ok(()))),
+            },
         }
     }
     fn round<'a>(&'a mut self, sink: &'a mut engine::Sink) -> BoxFuture<'a, Result<()>> {

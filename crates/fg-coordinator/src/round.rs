@@ -67,18 +67,28 @@ pub fn closure(intake: &Intake, flight: &Flight) -> Vec<(StreamId, usize)> {
         .streams()
         .filter(|(id, _)| !flight.tables.contains(&id.1))
         .map(|(id, s)| {
+            // O-R9: a file whose PUT has not landed is an unmet dep of its own part, provided by none.
             let part = |p: &Pending| commit::Part {
-                deps: p.part.deps.clone(),
-                provides: provides(&p.part).collect(),
+                deps: p.part.deps.iter().chain(&p.part.pending).copied().collect(),
+                provides: provides(&p.part).chain(landed(&p.part)).collect(),
             };
             (id, s.pending.iter().map(part).collect())
         })
         .collect();
     streams.sort_by_key(|s| s.0);
     let slices: Vec<&[commit::Part<FileId>]> = streams.iter().map(|s| &s.1[..]).collect();
-    let met = |d: &FileId| !flight.files.contains(d) && intake.is_committed(*d);
+    let uploading: BTreeSet<FileId> = intake
+        .streams()
+        .flat_map(|(_, s)| s.pending.iter().flat_map(|p| p.part.pending.iter().copied()))
+        .collect();
+    let met = |d: &FileId| !flight.files.contains(d) && !uploading.contains(d) && intake.is_committed(*d);
     let take = commit::closure(&slices, met);
     streams.into_iter().zip(take).filter(|(_, n)| *n > 0).map(|((id, _), n)| (id, n)).collect()
+}
+
+/// The packs of `p` whose PUT landed.
+fn landed(p: &Part) -> impl Iterator<Item = FileId> + '_ {
+    p.packs.iter().map(|f| f.id).filter(|f| !p.pending.contains(f))
 }
 
 /// One table's change from its parts, with the old rows its upserts delete.
@@ -362,7 +372,8 @@ async fn committed(
         let mut intake = s.intake.lock().unwrap();
         let mut runs = s.runs.lock().unwrap();
         for ((g, t), parts) in kept {
-            let files: Vec<FileId> = parts.iter().flat_map(|p| provides(&p.part)).collect();
+            let files: Vec<FileId> =
+                parts.iter().flat_map(|p| provides(&p.part).chain(landed(&p.part))).collect();
             let seq = parts.last().expect("kept parts").part.seq;
             acks.push(((*g, *t), intake.committed(*g, *t, seq, &files)));
             streams.push(intake.state(*g, *t));

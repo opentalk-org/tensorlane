@@ -15,7 +15,7 @@ import pyarrow as pa
 
 from fieldgraph import blob, codec, ir, walker
 from fieldgraph.bind import Op
-from fieldgraph.handles import Actor, Job, Result
+from fieldgraph.handles import Actor, Job, Result, sql_params
 from fieldgraph.refs import Column, Table, Value
 
 _DOCKER = re.compile(r"docker://[^@\s]+@sha256:[0-9a-f]{64}")
@@ -120,6 +120,8 @@ class Project:
             t = self._tables[name] = Table(self, name=name, editable=not isinstance(source, Table | Column))
         options = {"store": store, "index": list(index), "doc": doc, "disk_cache": disk_cache}
         if isinstance(source, Table | Column):
+            if isinstance(source, Table) and source._node is not None and source._dest is None:
+                source._set(_dest=name)  # the op output is named by the table it writes (ir.derived)
             src, column = ir.source(source)
             self._rt.define_writer(name, src, column, options)
             t._writers[src] = (source, column)
@@ -150,7 +152,7 @@ class Project:
         if store is not False and _NOW.search(sql):
             raise ValueError("a stored view cannot read now() or current_timestamp")
         t = Table(self, name=name)
-        t._set(_view=sql, _params=json.loads(json.dumps(params or {}, default=str)))
+        t._set(_view=sql, _params=sql_params(params or {}))
         if store is False:
             self._rt.define_view(name, sql, t._params)
         return t
@@ -295,7 +297,7 @@ class Project:
     def sql(self, query: str, params: Sequence[Any] | Mapping[str, Any] | None = None) -> "Result":
         if isinstance(params, str):
             raise TypeError("params is a sequence or a mapping")
-        params, pending = json.loads(json.dumps(params, default=str)), self._pending()
+        params, pending = sql_params(params), self._pending()
         return Result(lambda: self._rt.sql(query, params, **pending))
 
     def _pending(self) -> dict:

@@ -335,6 +335,20 @@ impl Catalog {
         Ok(end - n..end)
     }
 
+    /// `reserve` of several counters in one transaction, in the order given.
+    pub async fn reserve_many(&self, counters: &[(String, u64)]) -> Result<Vec<std::ops::Range<u64>>> {
+        on!(self, p => {
+            let mut tx = p.begin().await.ctx("catalog")?;
+            let mut out = vec![];
+            for (name, n) in counters {
+                let (end,) = query_as::<_, (i64,)>(COUNTER).bind(name).bind(i(*n)).fetch_one(&mut *tx).await.ctx("catalog")?;
+                out.push(end as u64 - n..end as u64);
+            }
+            tx.commit().await.ctx("catalog")?;
+            Ok(out)
+        })
+    }
+
     /// The versions of `t` after `v`, oldest first.
     pub async fn versions_after(&self, t: TableId, v: u64) -> Result<Vec<Version>> {
         let sql = "SELECT * FROM versions WHERE table_id = $1 AND version > $2 ORDER BY version";

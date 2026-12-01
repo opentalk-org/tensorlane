@@ -222,9 +222,21 @@ async fn small_parents_share_one_fragment_and_each_is_done_after_it_lands() {
 
 #[tokio::test]
 async fn many_parents_share_calls_and_each_keeps_its_children_order_and_retry() {
-    // 200 small parents (parent x has x children); parent 2 fails its first attempt after one.
-    let n = 200;
-    let (st, input) = crate::cell::tests::rows(&(1..=n).map(|x| (5, x as u32, x)).collect::<Vec<_>>());
+    // 2,000 small parents: parent i has i % 3 children; the first with 2 fails after one.
+    let n = 2000;
+    let (st, input) = crate::cell::tests::rows(&(1..=n).map(|i| (5, i as u32, i)).collect::<Vec<_>>());
+    let x: ArrayRef = Arc::new(Int64Array::from_iter_values((1..=n).map(|i| i % 3)));
+    let input = input.project(&[0, 1, 2]).unwrap();
+    let input = RecordBatch::try_from_iter(
+        input
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .zip(input.columns().to_vec())
+            .chain([("x".to_owned(), x)]),
+    )
+    .unwrap();
     let (mut op, params, id_field) = (st.op, st.params, "id".into());
     op.exec.retries = 2;
     let spec =
@@ -248,7 +260,7 @@ async fn many_parents_share_calls_and_each_keeps_its_children_order_and_retry() 
             }));
         }
     }
-    let want: Vec<(u32, u64)> = (1..=n).map(|x| (x as u32, x as u64)).collect();
+    let want: Vec<(u32, u64)> = (1..=n).map(|i| (i as u32, (i % 3) as u64)).collect();
     done.sort();
     assert!(done == want, "each parent is done once with all its children");
     assert_eq!(voids, 0, "the retry matched what the failed attempt sent");
@@ -265,5 +277,5 @@ async fn many_parents_share_calls_and_each_keeps_its_children_order_and_retry() 
         want.iter().filter(|w| w.1 > 0).map(|w| (w.0 as i64, (0..w.1 as i64).collect())).collect();
     assert!(got == want, "each parent's children, once each and in order");
     let calls = calls.load(std::sync::atomic::Ordering::Relaxed);
-    assert!(calls <= n as usize / 8, "{calls} calls for {n} quick parents");
+    assert!(calls <= n as usize / 16, "{calls} calls for {n} quick parents");
 }

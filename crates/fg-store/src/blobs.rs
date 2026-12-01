@@ -7,8 +7,10 @@
 //! adjacent blocks come in one GET.
 
 use crate::keymap::{self, Run};
+use crate::lancefile::Decoded;
 use crate::objstore::Store;
 use arrow_array::Array;
+use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use arrow_schema::DataType;
 use bytes::{Bytes, BytesMut};
@@ -16,6 +18,7 @@ use fg_model::formats::{self, Span};
 use fg_model::ids::{FileId, Key};
 use fg_model::wire::PackFile;
 use fg_model::{Error, Result};
+use futures::FutureExt;
 use futures::future::try_join_all;
 use object_store::path::Path;
 use std::collections::BTreeSet;
@@ -116,6 +119,12 @@ pub async fn read(store: &Store, span: Span, range: Range<u64>) -> Result<Bytes>
     if range.is_empty() {
         return Ok(Bytes::new());
     }
+    if let Some(Decoded::Ahead(read)) = store.runs.get(&ahead_key(span))
+        && let Ok(bytes) = read.await
+        && range.end <= bytes.len() as u64
+    {
+        return Ok(bytes.slice(range.start as usize..range.end as usize));
+    }
     let path = pack_path(span.pack);
     let block = |b: u64| b * BLOCK..((b + 1) * BLOCK).min(span.len);
     let at = |r: Range<u64>| span.off + r.start..span.off + r.end;
@@ -160,24 +169,52 @@ pub fn holds_blobs(t: &DataType) -> bool {
 
 /// The packs the blob cells in `a` point at, and the hashes of those without a location.
 pub(crate) fn refs(a: &dyn Array, packs: &mut BTreeSet<FileId>, hashes: &mut BTreeSet<String>) {
+    cells(a, &mut |hash, span| match span {
+        Some(span) => drop(packs.insert(span.pack)),
+        None => drop(hashes.insert(hash.to_owned())),
+    });
+}
+
+/// Calls `f` with the hash and location of each blob cell in `a`.
+fn cells(a: &dyn Array, f: &mut dyn FnMut(&str, Option<Span>)) {
     match a.data_type() {
-        DataType::Struct(f) if formats::is_blob(f) => {
+        DataType::Struct(t) if formats::is_blob(t) => {
             let (hash, at) = (a.as_struct().column(0).as_string::<i32>(), a.as_struct().column(2));
             let at = at.as_fixed_size_binary();
             for i in (0..a.len()).filter(|i| a.is_valid(*i)) {
-                match at.is_valid(i) {
-                    true => packs.insert(formats::blob_span(at.value(i).try_into().expect("16 bytes")).pack),
-                    false => hashes.insert(hash.value(i).to_owned()),
-                };
+                let span =
+                    at.is_valid(i).then(|| formats::blob_span(at.value(i).try_into().expect("16 bytes")));
+                f(hash.value(i), span);
             }
         }
-        DataType::Struct(_) => a.as_struct().columns().iter().for_each(|c| refs(c, packs, hashes)),
-        DataType::List(_) => refs(a.as_list::<i32>().values(), packs, hashes),
-        DataType::LargeList(_) => refs(a.as_list::<i64>().values(), packs, hashes),
-        DataType::FixedSizeList(..) => refs(a.as_fixed_size_list().values(), packs, hashes),
-        DataType::Map(..) => refs(a.as_map().entries(), packs, hashes),
+        DataType::Struct(_) => a.as_struct().columns().iter().for_each(|c| cells(c, f)),
+        DataType::List(_) => cells(a.as_list::<i32>().values(), f),
+        DataType::LargeList(_) => cells(a.as_list::<i64>().values(), f),
+        DataType::FixedSizeList(..) => cells(a.as_fixed_size_list().values(), f),
+        DataType::Map(..) => cells(a.as_map().entries(), f),
         _ => {}
     }
+}
+
+/// The most bytes of one blob `ahead` reads.
+const AHEAD: u64 = 4 << 20;
+
+/// Starts reading the located blobs of `rows` (their first `AHEAD` bytes) at once, so a worker
+/// that reads them one after another waits on these GETs and sends none of its own.
+pub fn ahead(store: &Store, rows: &RecordBatch) {
+    let mut spans = vec![];
+    rows.columns().iter().for_each(|c| cells(c, &mut |_, span| spans.extend(span)));
+    for span in spans.into_iter().filter(|s| store.runs.get(&ahead_key(*s)).is_none()) {
+        let (s, path, len) = (store.clone(), pack_path(span.pack), span.len.min(AHEAD));
+        let read = async move { s.fetch(&path, span.off..span.off + len).await.map_err(|e| e.to_string()) };
+        let read = read.boxed().shared();
+        tokio::spawn(read.clone());
+        store.runs.put(ahead_key(span), Decoded::Ahead(read), len as usize);
+    }
+}
+
+fn ahead_key(span: Span) -> String {
+    format!("{}@{}+{}", pack_path(span.pack), span.off, span.len)
 }
 
 /// How many blobs pack `p` holds: its key-map footer's count.
