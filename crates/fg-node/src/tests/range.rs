@@ -333,6 +333,11 @@ async fn range_driver_closes_links_and_restarts_after_one() {
         assert!(again.outs("Chain")[0].contains("Returned"));
         assert_eq!(again.outs("Calls").len(), refresh as usize, "no call ran, so no fg.calls record");
     }
+    // A run after the returning link (the coordinator's hit) calls nothing and voids nothing.
+    let after = Start { call_key: Key([1; 16]), block: 7, from: 4, links: links[3..].to_vec() };
+    let w = Arc::new(Worker::default());
+    let again = run(&w, after, 1, (6, HOLD, false)).await;
+    assert_eq!((again.links().len(), w.0.lock().unwrap().len(), again.outs("Void").len()), (0, 0, 0));
 }
 #[tokio::test]
 async fn link_part_depends_on_everything_read() {

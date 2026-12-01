@@ -22,7 +22,7 @@ def slow(x: int) -> str:
     import time
 
     time.sleep(0.05)
-    return socket.gethostname() + ":" + os.environ.get("FG_NODE_ID", "")
+    return socket.gethostname() + ":" + os.environ.get("FG_HOST", "")
 
 
 def numbers(n: int) -> list[dict]:
@@ -45,9 +45,10 @@ def env_dir(root: Path, extra: str = "") -> Path:
     return root
 
 
-def envs_built(store: Path) -> list[Path]:
-    """The env directories nodes built, wherever their node directory is."""
-    return [e for e in store.parent.rglob("envs/*") if (e / "bin" / "python").exists()]
+def envs_built(root: Path) -> list[Path]:
+    """The env directories nodes built under the test's `root`, wherever their node directory is
+    (a cluster node's is in its own HOME, beside the store, not under it)."""
+    return [e for e in root.rglob("envs/*") if (e / "bin" / "python").exists()]
 
 
 @pytest.mark.cluster_only
@@ -87,7 +88,7 @@ def errors(p, job) -> str:
     return text
 
 
-def test_env_dir_builds_once_per_machine(p, tmp_path, store):
+def test_env_dir_builds_once_per_machine(p, tmp_path):
     env = str(env_dir(tmp_path / "env"))
     t = p.table("t", numbers(10))
     t["a"] = fg.op(interpreter)(t.x)
@@ -96,13 +97,13 @@ def test_env_dir_builds_once_per_machine(p, tmp_path, store):
     assert p.run(t.a, t.b).wait(120).status == "succeeded"
     [python] = set(p.get(t.a))
     assert "/envs/" in python, "the op runs inside the env"
-    built = envs_built(store)
+    built = envs_built(tmp_path)
     assert len(built) == 1
     stamp = built[0].stat().st_mtime_ns
     t["c"] = fg.op(interpreter, name="again")(t.x)
     p.worker("w2", ops=["again"], env=env)
     assert p.run(t.c).wait(60).status == "succeeded"
-    assert set(p.get(t.c)) == {python} and envs_built(store)[0].stat().st_mtime_ns == stamp
+    assert set(p.get(t.c)) == {python} and envs_built(tmp_path)[0].stat().st_mtime_ns == stamp
 
 
 def test_an_env_worker_keys_its_ops_with_its_lock(p, tmp_path):
@@ -135,11 +136,16 @@ def test_workers_run_the_client_python_version(p):
 
 @pytest.mark.cluster_only
 def test_saturated_local_worker_overflows_to_a_remote_one(p):
+    # `count` is the total across matching hosts; each process needs a whole node's CPU, so the
+    # second one cannot fit beside the first and lands on the other node.
+    cpu = min(r["cpu"] for r in p.sql("SELECT cpu FROM fg.nodes").to_pylist())
     t = p.table("t", numbers(200))
     t["h"] = fg.op(slow)(t.x)
-    p.worker("w", ops=["slow"], count=1, hosts="*")
+    p.worker("w", ops=["slow"], count=2, cpu=cpu, hosts="*")
     assert p.run(t.h).wait(120).status == "succeeded"
-    assert len({h.split(":")[1] for h in p.get(t.h)}) >= 2, "rows ran on more than one node"
+    rows = p.sql("SELECT host FROM fg.workers WHERE name = 'w'").to_pylist()
+    assert sorted(r["host"] for r in rows) == ["node-a", "node-b"], "one process on each node"
+    assert {h.split(":")[1] for h in p.get(t.h)} == {"node-a", "node-b"}, "rows ran on both"
 
 
 def test_bundle_changes_reach_warm_workers(p, tmp_path, store):
@@ -175,13 +181,13 @@ def test_bundle_changes_reach_warm_workers(p, tmp_path, store):
     assert b.returncode == 0 and "third" in run("e"), "concurrent jobs keep their own code"
 
 
-def test_fully_cached_op_builds_no_env(p, tmp_path, store):
+def test_fully_cached_op_builds_no_env(p, tmp_path):
     t = p.table("t", numbers(5))
     t["a"] = fg.op(pid)(t.x)
     assert p.run(t.a).wait(30).status == "succeeded"
     p.worker("w", ops=["pid"], env=str(env_dir(tmp_path / "env")))
     assert p.run(t.a).wait(30).status == "succeeded"
-    assert envs_built(store) == [], "every row hits: no env, no process"
+    assert envs_built(tmp_path) == [], "every row hits: no env, no process"
 
 
 @pytest.mark.cluster_only

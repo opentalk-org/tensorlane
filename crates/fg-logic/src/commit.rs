@@ -115,19 +115,49 @@ pub fn dedupe(ids: &mut Vec<(Key, Pos)>) {
     ids.retain(|(_, pos)| !dropped.contains(pos));
 }
 
-/// The first column that two parts type differently; `Null` widens to any type. Each part comes
-/// with its schema and its first row's position.
+/// The first column that two parts type differently; `Null` widens to any type, also inside a
+/// list, struct or map (a list of only `[]`). Each part comes with its schema and its first
+/// row's position.
 pub fn types(parts: &[(&Schema, Pos)]) -> Option<Fail> {
-    let mut seen: BTreeMap<&str, (&DataType, &Pos)> = BTreeMap::new();
+    let mut seen: BTreeMap<&str, (DataType, &Pos)> = BTreeMap::new();
     let fields = parts.iter().flat_map(|(s, pos)| s.fields().iter().map(move |f| (f, pos)));
-    for (f, pos) in fields.filter(|(f, _)| *f.data_type() != DataType::Null) {
-        let (t, first) = *seen.entry(f.name()).or_insert((f.data_type(), pos));
-        if t != f.data_type() {
-            let (first, second) = ((t.clone(), first.clone()), (f.data_type().clone(), pos.clone()));
-            return Some(Fail::Type { column: f.name().clone(), first, second });
+    for (f, pos) in fields {
+        let (t, first) = seen.entry(f.name()).or_insert((DataType::Null, pos));
+        match filled(t, f.data_type()) {
+            Some(both) => {
+                if *t == DataType::Null {
+                    *first = pos; // the first part that types it
+                }
+                *t = both
+            }
+            None => {
+                let (first, second) = ((t.clone(), first.clone()), (f.data_type().clone(), pos.clone()));
+                return Some(Fail::Type { column: f.name().clone(), first, second });
+            }
         }
     }
     None
+}
+
+/// The type `a` and `b` both are once each `Null` in one takes the other's type there.
+pub fn filled(a: &DataType, b: &DataType) -> Option<DataType> {
+    use DataType::*;
+    let field = |x: &arrow_schema::Field, y: &arrow_schema::Field| {
+        let t = filled(x.data_type(), y.data_type())?;
+        (x.name() == y.name())
+            .then(|| x.clone().with_data_type(t).with_nullable(x.is_nullable() || y.is_nullable()))
+    };
+    Some(match (a, b) {
+        (a, b) if a == b => a.clone(),
+        (Null, t) | (t, Null) => t.clone(),
+        (List(x), List(y)) => List(field(x, y)?.into()),
+        (LargeList(x), LargeList(y)) => LargeList(field(x, y)?.into()),
+        (Map(x, s), Map(y, _)) => Map(field(x, y)?.into(), *s),
+        (Struct(x), Struct(y)) if x.len() == y.len() => {
+            Struct(x.iter().zip(y.iter()).map(|(x, y)| field(x, y)).collect::<Option<Vec<_>>>()?.into())
+        }
+        _ => return None,
+    })
 }
 
 /// The page of a run that can hold `key`: the last whose fence key is at most `key`.

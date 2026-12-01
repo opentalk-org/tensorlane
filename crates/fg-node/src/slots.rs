@@ -66,19 +66,30 @@ struct Slot {
     down: bool,
     /// The instances its process holds; a new process starts with none.
     held: Arc<Mutex<BTreeSet<Key>>>,
+    /// Its worker while it starts (`Slots::starting`): the first call waits for it.
+    starting: Option<tokio::task::JoinHandle<Result<Worker>>>,
 }
 
 impl Slot {
     fn new(link: Option<Arc<Link>>, worker: Option<Worker>) -> Slot {
         let link = link.or_else(|| worker.as_ref().map(|w| w.link.clone()));
-        Slot { link, worker, lost: Arc::default(), down: false, held: Arc::default() }
+        Slot { link, worker, lost: Arc::default(), down: false, held: Arc::default(), starting: None }
     }
 }
 
 impl<'a> Slots<'a> {
     /// Slots over started workers; `start` replaces a lost one.
+    #[cfg(test)]
     pub(crate) fn start(workers: Vec<Worker>, start: Start) -> Slots<'a> {
         Slots::of(workers.into_iter().map(|w| Slot::new(None, Some(w))), Some(start))
+    }
+
+    /// `n` slots whose workers start in the background, so the lease reads its input meanwhile; a
+    /// failed start fails the slot's first call with its error, and the slot stays down.
+    pub(crate) fn starting(n: usize, start: Start) -> Slots<'a> {
+        let slot = |_| Slot { starting: Some(tokio::spawn(start())), ..Slot::new(None, None) };
+        let slots: Vec<Slot> = (0..n).map(slot).collect();
+        Slots::of(slots.into_iter(), Some(start))
     }
 
     /// Slots over worker links with no process: test fakes, and `drivers::refusing`.
@@ -216,6 +227,13 @@ impl<'a> Slots<'a> {
         let (link, lost, tag, held) = {
             let cell = self.slot(i);
             let mut slot = cell.1.lock().await;
+            if let Some(started) = slot.starting.take() {
+                let started = started.await.map_err(|e| Error::Failed(format!("worker start: {e}")));
+                match started.and_then(|w| w) {
+                    Ok(worker) => *slot = Slot::new(None, Some(worker)),
+                    Err(e) => return Err((slot.down = true, e).1),
+                }
+            }
             if slot.lost.load(Relaxed) {
                 self.respawn(&mut slot).await;
             }
@@ -291,6 +309,11 @@ impl<'a> Slots<'a> {
         for cell in slots {
             let (open, slot) = &*cell;
             let mut s = slot.lock().await;
+            if let Some(started) = s.starting.take()
+                && let Ok(Ok(worker)) = started.await
+            {
+                *s = Slot::new(None, Some(worker));
+            }
             let up = !s.lost.load(Relaxed) && open.available_permits() == self.depth as usize;
             out.extend((s.down = true, s.worker.take()).1.map(|w| (w, up)));
         }

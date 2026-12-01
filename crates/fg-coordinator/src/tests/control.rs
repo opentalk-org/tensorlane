@@ -109,7 +109,9 @@ async fn warm_rerun_makes_no_lease_and_no_store_request() {
     let got = ask(2, Rpc::Status { job: JobId(99) }).await;
     assert!(matches!(&got[..], [Msg::Failed(f)] if f.kind == ErrorKind::NotFound));
     let got = ask(3, Rpc::Status { job }).await;
-    let ok = matches!(&got[..], [Msg::Reply(Reply::Status { state: JobState::Succeeded, error: None }), _]);
+    // An ended job's status rows (rates, ETA) are empty, with their schema.
+    let done = Msg::Reply(Reply::Status { state: JobState::Succeeded, error: None });
+    let ok = matches!(&got[..], [r, Msg::Batch(b), Msg::Mark(Mark::End)] if *r == done && b.num_rows() == 0);
     assert!(ok, "{got:?}");
     // A handle's pending definition is a column of its query only, null until it has cells.
     g.column("t", "z", &fg_logic::ir::OpSpec::new("g", fg_model::ids::Key([9; 16]), "python", "m:g"), &["x"]);

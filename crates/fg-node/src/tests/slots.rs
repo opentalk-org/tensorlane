@@ -89,3 +89,12 @@ async fn a_call_answers_blob_gets_from_the_store_and_keeps_blob_puts() {
     assert!(ended.await.unwrap().unwrap(), "the call's own end follows");
     assert_eq!(puts.lock().unwrap().get(&fg_store::blobs::hash(b"abc")).map(|b| &b[..]), Some(&b"abc"[..]));
 }
+
+#[tokio::test]
+async fn a_failed_background_start_fails_its_slots_first_call_with_its_error() {
+    let start: Start = Box::new(|| Box::pin(async { Err(Error::Invalid("no such package".into())) }));
+    let slots = Slots::starting(1, start);
+    let call = || serde_json::from_str::<Call>(CALL).unwrap();
+    assert!(matches!(slots.call(call()).await, Err(Error::Invalid(e)) if e == "no such package"));
+    assert!(slots.call(call()).await.is_err(), "the slot stays down");
+}

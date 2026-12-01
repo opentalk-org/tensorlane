@@ -101,6 +101,20 @@ fn id_merge_join_outcomes() {
     let (first, second) = ((DataType::Int64, p(0)), (DataType::Utf8, p(3)));
     let conflict = types(&[(&null, p(9)), (&int, p(0)), (&text, p(3))]);
     assert_eq!(conflict, Some(Fail::Type { column: "x".into(), first, second }));
+    // a list of only `[]` (or a struct field only nulls filled) takes the type seen elsewhere
+    let list = |t| DataType::new_list(t, true);
+    let row = |t| DataType::Struct(vec![Field::new("a", t, true)].into());
+    for (a, b) in [(list(DataType::Null), list(DataType::Int64)), (row(DataType::Null), row(DataType::Utf8))]
+    {
+        let (a, b) = (schema(a), schema(b));
+        assert_eq!(types(&[(&a, p(0)), (&b, p(1)), (&a, p(2))]), None, "nested Null widens");
+    }
+    let mixed = types(&[
+        (&schema(list(DataType::Null)), p(0)),
+        (&schema(list(DataType::Utf8)), p(1)),
+        (&schema(list(DataType::Int64)), p(2)),
+    ]);
+    assert!(matches!(mixed, Some(Fail::Type { .. })), "{mixed:?}");
 }
 
 #[test]

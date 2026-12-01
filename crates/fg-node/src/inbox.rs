@@ -110,7 +110,8 @@ pub(crate) fn spool(
         let (mem, file, path) = (VecDeque::new(), None, dir.join(format!("live-{}.spill", t.0)));
         let q = Fifo { mem, bytes: 0, budget, path, file, spilled: 0, at: (0, 0) };
         tokio::spawn(queue(input, out, q));
-        (ins.insert(t, tx), outs.insert(t, rx));
+        ins.insert(t, tx);
+        outs.insert(t, rx);
     }
     tokio::spawn(async move {
         while let Some((w, t, msg)) = rx.recv().await {
@@ -318,3 +319,7 @@ impl Writers {
         !self.all.is_empty() && self.all.values().all(done)
     }
 }
+
+#[cfg(test)]
+#[path = "tests/inbox.rs"]
+mod tests;

@@ -258,7 +258,7 @@ pub const CALLS: &str = "fg.calls";
 pub const LOGS: &str = "fg.logs";
 
 /// `(name, columns before _id and _pos)`; a dataset stores all but `UNSTORED`.
-const DATASETS: [(&str, &str); 3] = [
+pub(crate) const DATASETS: [(&str, &str); 3] = [
     (ERRORS, "job utf8?, op utf8?, call utf8?, attempts u32?, error_type utf8?, message utf8?, traceback utf8?, time ts?"),
     (
         CALLS,

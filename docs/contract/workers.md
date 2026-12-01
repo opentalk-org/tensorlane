@@ -4,7 +4,7 @@
 
 `worker(name, ops=..., env=None, cpu=1, gpu=0, memory="4GB", count=1, hosts="*")` saves a local worker definition and returns `None`. It does not start a worker at this call. A later definition with the same worker name replaces the local entry.
 
-`ops` accepts `Op` objects, graph wrappers, and strings naming ops. Other objects fail with `TypeError`. `count >= 1`, `cpu >= 0`, and `gpu >= 0` are checked in Python; resource parsing and placement add native checks. `hosts` becomes a list, with a string treated as one pattern.
+`ops` accepts `Op` objects, graph wrappers, and strings naming ops. Other objects fail with `TypeError`. `count >= 1`, `cpu >= 0`, and `gpu >= 0` are checked in Python; resource parsing and placement add native checks. `hosts` becomes a list, with a string treated as one pattern. `count` is the total process count across the matching hosts.
 
 `env=None` uses the client environment/lock context. An environment directory and a digest-pinned Docker environment are supported by the worker environment path. A `docker://` value must match `docker://<image>@sha256:<64 lowercase hex digits>` at definition time. Project source is bundled separately from dependencies.
 

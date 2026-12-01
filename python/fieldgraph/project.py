@@ -14,7 +14,7 @@ import pyarrow as pa
 
 from fieldgraph import blob, codec, ir
 from fieldgraph.bind import Op
-from fieldgraph.handles import Actor, Conn, Job, Result, paths, sql_params
+from fieldgraph.handles import Actor, Conn, Job, Result, paths, sql_params, worker_defs
 from fieldgraph.refs import Column, Table, Value
 
 _DOCKER = re.compile(r"docker://[^@\s]+@sha256:[0-9a-f]{64}")
@@ -129,7 +129,7 @@ class Project:
         disk_cache: bool = False,
     ) -> Table:
         _name(name, "view name")
-        _placement(store, index, doc)
+        _placement(None if store is False else store, index, doc)  # a view may be unstored
         if not isinstance(sql, str) or not sql.strip():
             raise ValueError("a view's SQL is a nonempty string")
         if store is False and (index or disk_cache):
@@ -226,7 +226,9 @@ class Project:
                 t = self._tables.get(col.get("table"))
                 if t is not None and col["column"] in t._columns:
                     self._sent[col["table"], col["column"]] = t._columns[col["column"]]._node
-            return Job(self._conn, self._rt.run(graph, _workers(self._workers), options, meta, paths(blobs)))
+            return Job(
+                self._conn, self._rt.run(graph, worker_defs(self._workers), options, meta, paths(blobs))
+            )
         finally:
             for f in blobs.values():  # the runtime read it during the call
                 os.unlink(f)
@@ -336,20 +338,6 @@ def _source(ref: Table | Column) -> Table:
     """The table a writer copies, through column writers and `Table.of`."""
     t = ref if isinstance(ref, Table) else ref._table
     return t._of[0] if t._of is not None else t
-
-
-def _workers(workers: dict) -> list[dict]:
-    """Worker definitions as `Rpc::Run` takes them: ops by name."""
-
-    def entry(o) -> dict:
-        if getattr(o, "_fg_graph", False):
-            return {"op": o.__qualname__, "graph": o.__qualname__}
-        return {"op": o.name if isinstance(o, Op) else o, "graph": None}
-
-    defs = []
-    for n, w in workers.items():
-        defs.append({"name": n, **w, "ops": [entry(o) for o in w["ops"]]})
-    return defs
 
 
 def _column_batch(batch: pa.RecordBatch) -> pa.RecordBatch:

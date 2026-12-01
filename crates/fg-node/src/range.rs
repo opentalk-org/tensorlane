@@ -14,9 +14,8 @@
 //! and not hashed again (pass 0 read them); it opens only after the input ended.
 
 pub(crate) use crate::bucket::{Host, Reply, resumed};
-use crate::chain::{Chain, Closed, Start};
 pub(crate) use crate::chain::{Event, Out, Sink, Spec, ipc, state};
-use crate::records::error_row;
+use crate::{chain::Chain, chain::Closed, chain::Start, records::error_row};
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use fg_model::part::{LinkRecord, ValueAt, ValueRecord};
@@ -83,12 +82,13 @@ pub(crate) struct Range {
 
 impl Range {
     pub fn new(spec: Spec, host: Arc<dyn Host>, start: Start) -> Range {
+        // A chain started after its stored returning link (no checkpoint) is a hit: it returned.
+        let hit = start.links.iter().any(|l| l.k + 1 == start.from && l.state.is_none());
         let chain = Chain::open(spec.op.op_key, spec.kind, spec.read_version, start);
-        let (held, status) = (Some((VecDeque::new(), 0)), ChainStatus::Open);
+        let (held, run, attempts, ooms, restarts) = (Some((VecDeque::new(), 0)), None, 0, 0, 0);
         // A stream call from a stored link checks it before calling, unless refreshed.
         let check = !spec.refresh && !spec.streams.is_empty() && spec.kind != ChainKind::Bucket;
         let cutoff = chain.candidate().filter(|_| check);
-        let (run, attempts, ooms, restarts) = (None, 0, 0, 0);
         let (seen, ended, mark) = (chain.after().clone(), BTreeSet::new(), BTreeMap::new());
         Range {
             spec,
@@ -100,7 +100,7 @@ impl Range {
             attempts,
             ooms,
             restarts,
-            status,
+            status: if hit { ChainStatus::Returned } else { ChainStatus::Open },
             hold: HOLD,
             seen,
             replayed: BTreeSet::new(),

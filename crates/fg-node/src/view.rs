@@ -22,6 +22,7 @@ use fg_model::ids::Pos;
 use fg_model::wire::{Mark, Msg};
 use futures::stream::StreamExt;
 use lance::deps::datafusion::arrow::compute::cast;
+use lance::deps::datafusion::common::TableReference;
 use lance::deps::datafusion::prelude::SessionContext;
 use std::sync::Arc;
 
@@ -59,7 +60,11 @@ impl View {
         let (mut inputs, mut fixed) = (live.clone(), vec![]);
         for t in scans(&plan) {
             if !inputs.iter().any(|i| i.0 == t) {
-                let provider = ctx.table_provider(t.as_str()).await.map_err(df)?;
+                let named = match t.split_once('.') {
+                    Some((schema, table)) if schema == "fg" => TableReference::partial(schema, table),
+                    _ => TableReference::bare(t.as_str()), // as written: `Tin`, `t@3`
+                };
+                let provider = ctx.table_provider(named).await.map_err(df)?;
                 inputs.push((t, provider.schema()));
                 fixed.push((inputs.len() - 1, provider));
             }

@@ -296,6 +296,20 @@ pub(crate) fn system_tables<'a>(
     leases.flat_map(|h| h.lease.system.iter().map(|(n, t, _)| (n == fg_store::system::ERRORS, *t))).collect()
 }
 
+/// The `Job.progress` entries of the row and value ops among `names`: each counts the rows its
+/// parts make (`Run::tally`, under `CALLS`).
+pub(crate) fn made<'g>(
+    graph: &'g fg_logic::ir::GraphSpec,
+    names: &'g [fg_logic::ir::Name],
+) -> impl Iterator<Item = (String, String)> + 'g {
+    names.iter().filter_map(|n| match graph.nodes.get(n) {
+        Some(fg_logic::ir::Node::Rows { op, .. } | fg_logic::ir::Node::Value { op, .. }) => {
+            Some((CALLS.into(), op.name.clone()))
+        }
+        _ => None,
+    })
+}
+
 impl crate::Run {
     /// Counts a round's committed parts of table `t`: cells by column (`fence::tally`), and under
     /// `CALLS` the job's failure rows and the rows its data parts made.

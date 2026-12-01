@@ -112,9 +112,8 @@ pub(crate) fn expanded(e: &fg_model::part::Expanded) -> Vec<fg_model::record::Co
     e.fragments.iter().map(row).collect()
 }
 
-/// Whether a lease of 1→N ops (`names` on `t`: the ops, their writers and columns of `t`) has
-/// nothing to do: every live fragment of each input was expanded under the op's recipe or one it
-/// keeps at the input's Lance version now, no `refresh=` names the op, and the columns are covered.
+/// Whether a lease of 1→N or stream ops (`names` on `t`) has nothing to do: no `refresh=`, its columns
+/// covered, each 1→N input expanded at its Lance version now, each stream `resume::returned`.
 pub(crate) async fn unchanged(
     catalog: &Catalog,
     graph: &GraphSpec,
@@ -129,6 +128,14 @@ pub(crate) async fn unchanged(
                 Some(Node::Rows { op, constants, over: Some(over), by: None, params, .. }),
             ) => (rows, op, constants, over, params),
             (Name::Writer { source, .. }, _) if names.contains(&Name::Rows(source.clone())) => continue,
+            (Name::Rows(_), Some(node @ Node::Rows { op, over: None, by: None, .. })) => {
+                let hit = crate::resume::returned(catalog, (t, op.op_key), &node.streams()).await?;
+                if refreshes(graph, std::slice::from_ref(name), run) || !hit {
+                    return Ok(false);
+                }
+                rows_ops += 1;
+                continue;
+            }
             (Name::Column { column, .. }, Some(Node::Column { op, constants, params, .. })) => {
                 let binding = fg_logic::keys::binding(params.values());
                 columns
@@ -157,7 +164,7 @@ pub(crate) async fn unchanged(
             return Ok(false);
         }
     }
-    let Some(head) = catalog.head(t).await?.filter(|_| rows_ops > 0) else { return Ok(false) };
+    let Some(head) = (rows_ops > 0).then_some(catalog.head(t).await?.unwrap_or(0)) else { return Ok(false) };
     let files = catalog.files(t, head).await?;
     Ok(crate::facts::covered(&files, &catalog.coverage(t).await?, &columns, &catalog.recipes(t).await?))
 }

@@ -38,10 +38,11 @@ pub struct Part {
     pub sample: Option<String>,
     /// Files named here whose PUT has not landed (O-R9); `Landed` names them later.
     pub pending: Vec<FileId>,
-    /// The lease's final part on this stream, sent with its last files: the round that commits
-    /// the final parts of all of a job's leases writes the job's end in its manifest.
+    /// `Some(n)`: one of the `n` final parts the lease sends together, one per stream, with its
+    /// last files. A round takes them all or none, and the round that commits the final parts of
+    /// all of a job's leases writes the job's end in its manifest.
     #[serde(default)]
-    pub last: bool,
+    pub last: Option<u32>,
     /// What each input table of the part's table took since the last part (`fg.edges`).
     #[serde(default)]
     pub edges: Vec<EdgeTime>,

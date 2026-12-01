@@ -96,6 +96,15 @@ struct Gen {
     last: Option<BTreeMap<TableId, u64>>,
     /// Streams with parts taken by a round still in flight: the gen stays open until they settle.
     in_round: usize,
+    /// How many final parts the lease sends (`Part::last`), once one arrived.
+    finals: Option<u32>,
+}
+
+impl Gen {
+    /// Whether every final part of the lease arrived.
+    fn finals_in(&self) -> bool {
+        self.finals.is_some_and(|n| self.streams.values().filter(|s| s.last.is_some()).count() == n as usize)
+    }
 }
 
 #[derive(Default)]
@@ -118,6 +127,7 @@ impl Intake {
             streams,
             last: None,
             in_round: 0,
+            finals: None,
         };
         self.gens.insert(g_id, g);
     }
@@ -141,7 +151,8 @@ impl Intake {
             return Err(Refusal::Gap { seq: part.seq, next: received + 1 });
         }
         let s = g.streams.entry(part.table).or_default();
-        (s.received, s.last) = (part.seq, s.last.or(part.last.then_some(part.seq)));
+        (s.received, s.last) = (part.seq, s.last.or(part.last.map(|_| part.seq)));
+        g.finals = g.finals.or(part.last);
         s.pending.push(p);
         Ok(Answer::Queued)
     }
@@ -298,6 +309,13 @@ impl Intake {
         streams.map(|(t, s)| (*t, s.received)).collect()
     }
 
+    /// Whether a round must leave `stream` for now: it holds a final part, and a sibling's is still
+    /// to come (a round takes a lease's final parts together).
+    pub(crate) fn holds(&self, (g_id, table): StreamId) -> bool {
+        let Some(g) = self.gens.get(&g_id) else { return false };
+        g.finals.is_some() && !g.finals_in() && g.streams.get(&table).is_some_and(|s| s.last.is_some())
+    }
+
     /// Records the last seq of each stream of an ended lease.
     pub fn end(&mut self, g_id: GenId, last: BTreeMap<TableId, u64>) {
         if let Some(g) = self.gens.get_mut(&g_id) {
@@ -326,10 +344,9 @@ impl Intake {
         for (id, g) in self.gens.iter().filter(|(_, g)| g.job == job) {
             let at = |t: &TableId| kept.get(&(*id, *t)).copied().max(g.streams.get(t).map(|s| s.committed));
             let taken = kept.keys().filter(|k| k.0 == *id).count();
-            // Ended, or every stream sent its final part: `Ended` itself waits for the acks.
-            let finals =
-                g.streams.iter().map(|(t, s)| Some((*t, s.last?))).collect::<Option<BTreeMap<_, _>>>();
-            let last = g.last.clone().or(finals.filter(|f| !f.is_empty()))?;
+            // Ended, or every final part is in: `Ended` itself waits for the acks.
+            let finals = g.streams.iter().filter_map(|(t, s)| Some((*t, s.last?)));
+            let last = g.last.clone().or(Some(finals.collect()).filter(|_| g.finals_in()))?;
             (g.in_round == taken && last.iter().all(|(t, seq)| at(t).unwrap_or(0) >= *seq)).then_some(())?;
             n += 1;
         }

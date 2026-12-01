@@ -8,8 +8,7 @@ use crate::publish::Publisher;
 use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, FixedSizeBinaryArray, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::DataType;
-use fg_model::formats::CellRun;
-use fg_model::formats::Row;
+use fg_model::formats::{CellRun, Row};
 use fg_model::ids::ids_schema;
 use fg_model::ids::{FileId, Key, Pos, RowAddr, TableId};
 use fg_model::lease::{Lease, RunRef};
@@ -231,9 +230,9 @@ impl Sink {
         if let Some(logs) = self.logs.clone() {
             logs.settle(LOG_WAIT).await; // a call's last lines may trail its reply
         }
-        // The final parts, with the lease's last files: their round ends the job (`Part::last`).
-        self.publisher.siblings.iter_mut().for_each(|p| p.next.last = true);
-        self.publisher.next.last = true;
+        let n = Some(1 + self.publisher.siblings.len() as u32); // the final parts: `Part::last`
+        self.publisher.siblings.iter_mut().for_each(|p| p.next.last = n);
+        self.publisher.next.last = n;
         self.publish(Round::Now).await?;
         let mut last = vec![];
         self.publisher.settled().await?;
@@ -367,7 +366,8 @@ impl Probe {
             return Ok(());
         }
         let mut keys: Vec<Key> = rows.iter().map(|r| r.0).collect();
-        (keys.sort(), keys.dedup());
+        keys.sort();
+        keys.dedup();
         let found = fg_store::keymap::lookup::<Row>(&self.store, &self.runs, &keys).await?;
         let live = |r: &Row| !self.voided.contains(&(r.file, r.row));
         let hits: Vec<(Key, Row)> =

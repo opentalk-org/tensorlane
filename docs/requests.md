@@ -186,11 +186,11 @@ One row per op shape, for `tests/test_requests_matrix.py` (docs/tests.md "Reques
 | --- | --- | --- | --- | --- | --- |
 | `shape.row` | G1 P1 · 2 | read `t` 1 → f → cell run 1 → records 1 | C2 G1 P4 | 3 / 5 | +1 vs plain: durable versioned commit. |
 | `shape.expand` | G1 P1 · 2 | read 1 → f → child fragment 1 → child manifest ‖ records 1 | C2 G1 P5 | 3 / 5 | as `expand.cold` |
-| `shape.reduce` | G1 · 1 | read 1 → f → records ‖ value row 1 | C2 G1 P3 | 2 / 4 | +1 vs plain: records |
+| `shape.reduce` | G1 · 1 | read 1 → f → records fragment 1 → its manifest, with the value row (≤ 4 KiB, inline) 1 | C2 G1 P3 | 3 / 5 | +2 vs plain: records are two hops, the data file and then the manifest naming it, as in `shape.row`, whose cell run rides beside the data file |
 | `shape.stream` | G1 P1 · 2 | read 1 → f → fragment 1 → manifest ‖ records 1 | C2 G1 P5 | 3 / 5 | +1 vs plain: records and a manifest |
 | `shape.row_stream` | G2 P1 · 2 | read `t` ‖ `s` 1 → f per row; the node reads `s` once → cell run 1 → records 1 | C2 G2 P4 | 3 / 5 | as `shape.row` |
 | `shape.expand_stream` | G2 P1 · 2 | read `t` ‖ `s` 1 → f → child fragment 1 → manifest ‖ records 1 | C2 G2 P5 | 3 / 5 | as `shape.expand` |
-| `shape.value` | 0 · 0 | f → records ‖ value row 1 | C2 P3 | 1 / 3 | +1 vs plain: records |
+| `shape.value` | 0 · 0 | f → records fragment 1 → its manifest, with the value row 1 | C2 P3 | 2 / 4 | +2 vs plain: records, as `shape.reduce` |
 | `shape.source` | P1 · 1 | f → fragment 1 → manifest ‖ records 1 | C2 P5 | 2 / 4 | +1 vs plain: records and a manifest |
 | `shape.actor` | 0 · 0 | 3 calls → worker 0 → `stop`: log fragment ‖ records 1 → log manifest ‖ records 1 | C2 P5 | 2 / 4 | `ActorOpen` and `ActorStop` are C2. The calls are `fg.calls` rows too (contract/system-tables.md §fg.calls: "Call/attempt records"), so the records add P2 at no RTT. A plain script keeps no log |
 | `shape.loop` | P2 · 1 | members exchange rows live in one lease → 2 fragments ‖ 1 → 2 manifests ‖ records 1 | C2 P7 | 2 / 4 | +1 vs plain: one commit for the component |

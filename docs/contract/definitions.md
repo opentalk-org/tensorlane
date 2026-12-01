@@ -16,7 +16,7 @@ The required connection model also uses `FG_CLUSTER` when no explicit cluster is
 
 | Parameter | Current behavior |
 | --- | --- |
-| `name=None` | Uses a truthy supplied name, else `__qualname__`, else `repr(fn)`. Conflicting definitions are also checked during planning. |
+| `name=None` | `None` uses `__qualname__` (a partial's function's, a callable object's class's); an empty name fails (`ValueError`). Conflicting definitions are also checked during planning. |
 | `init=None` | Class constructor arguments; rejected for functions. Top-level `Value` entries become initialization dependencies. |
 | `batch=None` | Requires `Batch`; rejected for generators and any stream parameters. |
 | `by=None` | Requires a stream parameter; routes streaming work by a column. |
@@ -50,7 +50,7 @@ Non-stream row arguments must belong to the same table object. Stream arguments 
 | `None` | Declares or reopens the named table. Native declaration reports whether it already represents stored output/view data. An existing in-memory writer table is reused. |
 | `Table` or `Column` | Adds/replaces a local writer definition. A column writer writes its table's rows with that column as `value`. Computation waits for a run. |
 
-Writer names derive from the first table/column argument, or the source op name; copying uses the source table. A writer of the same name replaces that writer. Type conflicts between declared writer schemas fail. An editable table populated with literal rows in the same script cannot simply acquire an op writer; a name-only declaration can be filled later. Direct self-copy/copy chains are rejected.
+Writer names derive from the first table/column argument, or the source op name; copying uses the source table. A writer of the same name replaces that writer. Type conflicts between declared writer schemas fail. An editable table populated with literal rows in the same script cannot simply acquire an op writer; a name-only declaration can be filled later. Direct self-copy/copy chains are rejected. A cycle a definition makes on its own (a view whose SQL reads itself, a column computed from itself) is refused at definition.
 
 `store` accepts `None`, `True`, or a nonempty URI/path string; `False` is an error. A URI opens a store root and can cause I/O before execution. Relative local paths are rejected for per-table stores on a cluster. `disk_cache` accepts `None` or a bool. A new literal definition uses `False` when omitted; reopening preserves the stored setting unless overridden.
 

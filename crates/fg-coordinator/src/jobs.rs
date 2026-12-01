@@ -176,8 +176,7 @@ pub(crate) struct Target {
     pub(crate) table: String,
     pub(crate) t: TableId,
     pub(crate) names: Vec<Name>,
-    /// `(column, op key, recipe key, args)`.
-    pub(crate) recipes: Vec<(String, Key, Key, Args)>,
+    pub(crate) recipes: Vec<(String, Key, Key, Args)>, // column, op key, recipe key, args
     /// The other members of its loop component: their tables and recipes, their names in `names`.
     pub(crate) also: Vec<Target>,
 }
@@ -272,7 +271,8 @@ impl Shared {
                 _ => None,
             };
             let recipes: Vec<_> = names.iter().filter_map(recipe).collect();
-            ops.extend(recipes.iter().map(|r| (r.0.clone(), r.4.clone())));
+            let made = crate::metrics::made(&plan.graph, &names);
+            ops.extend(recipes.iter().map(|r| (r.0.clone(), r.4.clone())).chain(made));
             let recipes = recipes.into_iter().map(|(c, k, r, a, _)| (c, k, r, a)).collect();
             targets.push(Target { table, t, names, recipes, also: vec![] });
         }

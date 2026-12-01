@@ -112,7 +112,7 @@ pub enum Mark {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Hits {
     pub column: String,
-    pub run: crate::record::File,
+    pub run: Box<crate::record::File>,
     pub rows: Vec<(Pos, u32)>,
 }
 

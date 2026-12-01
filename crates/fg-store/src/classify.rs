@@ -11,6 +11,7 @@
 
 use fg_model::ids::{Domain, Key};
 use fg_model::{Error, Result};
+use lance::deps::datafusion::common::TableReference;
 use lance::deps::datafusion::common::tree_node::TreeNode;
 use lance::deps::datafusion::logical_expr::{Distinct, Expr, JoinType, LogicalPlan};
 use lance::deps::datafusion::prelude::SessionContext;
@@ -121,8 +122,9 @@ pub fn classify(plan: &LogicalPlan) -> ViewClass {
     }
 }
 
-/// The user tables a view's SQL reads with `params` bound (`fg.*` system tables are not inputs); a
-/// read `FOR VERSION AS OF v` is `table@v`, `v` as written (`sqltext::rewrite`).
+/// The tables a view's SQL reads with `params` bound: user tables, and the stored system datasets
+/// (`fg.errors`, `fg.calls`, `fg.logs`), not the catalog's `fg.*` tables. A read `FOR VERSION AS
+/// OF v` is `table@v`, `v` as written (`sqltext::rewrite`).
 pub fn view_reads(
     sql: &str,
     params: &crate::sqltext::Params,
@@ -134,8 +136,21 @@ pub fn view_reads(
     let text = crate::sqltext::rewrite(sql, params).map_err(|e| bad(&e))?;
     let statement = state.sql_to_statement(&text, &dialect).map_err(|e| bad(&e))?;
     let tables = state.resolve_table_references(&statement).map_err(|e| bad(&e))?;
-    let user = tables.iter().filter(|t| t.schema().is_none_or(|s| s != "fg"));
-    Ok(user.map(|t| t.table().to_owned()).collect())
+    let name = |t: &TableReference| match t.schema() {
+        None => Some(t.table().to_owned()),
+        Some(_) => Some(t.to_string()).filter(|n| crate::system::DATASETS.iter().any(|d| d.0 == n)),
+    };
+    Ok(tables.iter().filter_map(name).collect())
+}
+
+/// Whether view `name`'s SQL reads `name` itself, at any version: a cycle a definition makes on its
+/// own, which `Project.view` refuses (definitions.md, "Naming tables and writers").
+pub fn reads_itself(name: &str, sql: &str, params: &str) -> Result<bool> {
+    let config = lance::deps::datafusion::prelude::SessionConfig::new()
+        .set_bool("datafusion.sql_parser.enable_ident_normalization", false);
+    let ctx = SessionContext::new_with_config(config);
+    let reads = view_reads(sql, &crate::sqltext::Params::from_json(params)?, &ctx)?;
+    Ok(reads.iter().any(|r| r.split('@').next() == Some(name)))
 }
 
 /// `v` with object keys sorted at every level, whatever order `serde_json` keeps.

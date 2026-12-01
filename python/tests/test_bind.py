@@ -1,3 +1,4 @@
+import functools
 import threading
 import types
 from collections.abc import Iterable, Iterator
@@ -172,7 +173,7 @@ def test_graph_ir_matches_golden_shared_with_rust(p, monkeypatch):
 
 def test_entry_point_validation(p):
     t, op, cls = fg.Table(p, name="t", editable=True), fg.op(row), fg.op(Model, init={"w": 1})
-    assert (op.name, fg.op(row, name="").name, fg.op(row, name="r").name) == ("row", "row", "r")
+    assert (op.name, fg.op(row, name=None).name, fg.op(row, name="r").name) == ("row", "row", "r")
     cases = {
         TypeError: [
             lambda: fg.project(1),
@@ -189,10 +190,12 @@ def test_entry_point_validation(p):
             lambda: fg.secret(1),
             lambda: fg.op(row, retries=True),
             lambda: fg.op(row, retries=2.0),
+            lambda: fg.op(row, concurrency=True),
             lambda: fg.op(row, timeout="1"),
             lambda: p.actor("a", op),
         ],
         ValueError: [
+            lambda: fg.op(row, name=""),
             lambda: fg.project(""),
             lambda: fg.project("a/b"),
             lambda: fg.project(".."),
@@ -236,3 +239,18 @@ def test_entry_point_validation(p):
         for call in calls:
             pytest.raises(error, call)
     assert p.worker("w", ops=[op, "row"], hosts="h1") is None and p.actor("a", cls, idle=None)
+
+
+def add_k(x, k):
+    return x + k
+
+
+add_two = functools.partial(add_k, k=2)
+
+
+def test_a_partial_op_is_named_by_its_function_and_ships():
+    held, inline = fg.op(add_two), fg.op(functools.partial(add_k, k=3))
+    assert (held.name, inline.name) == ("add_k", "add_k")
+    # a worker's bundled script blanks the call that made `add_two`, so the entry also carries it pickled
+    assert [bind.load(o.entry).fn(1) for o in (held, inline)] == [3, 4]
+    assert "pickle=" in held.entry and held.entry.startswith(f"{__name__}:add_two?")

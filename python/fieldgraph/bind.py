@@ -82,20 +82,24 @@ class Op:
     ):
         if not callable(fn) or (name is not None and not isinstance(name, str)):
             raise TypeError("fg.op wraps a callable; name is a str")
+        if name == "":
+            raise ValueError("op name must be non-empty; name=None uses the function's name")
         if isinstance(stream, str) or (batch is not None and not isinstance(batch, Batch)):
             raise TypeError("stream is a sequence of names, not a str; batch is a fg.Batch")
         is_class = isinstance(fn, type)
         target = fn.__call__ if is_class else fn
         params = list(inspect.signature(target).parameters.values())[is_class:]
+        qual = _named(fn)[1]
         if any(p.kind is p.VAR_POSITIONAL for p in params):
-            raise TypeError(f"{fn.__qualname__}: *args parameters are unsupported")
+            raise TypeError(f"{qual}: *args parameters are unsupported")
         names = {p.name: p for p in params}
         streams = tuple(stream) + tuple(p.name for p in params if _is_stream(p) and p.name not in stream)
         yields = inspect.isgeneratorfunction(target) or inspect.isasyncgenfunction(target)
         is_async = inspect.iscoroutinefunction(target) or inspect.isasyncgenfunction(target)
         owner = inspect.signature(fn).parameters if is_class else names
-        if isinstance(retries, bool) or not isinstance(retries, int):
-            raise TypeError(f"retries is an int, not {retries!r}")
+        for k, v in (("retries", retries), ("concurrency", concurrency)):
+            if isinstance(v, bool) or not isinstance(v, int):
+                raise TypeError(f"{k} is an int, not {v!r}")
         if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, int | float)):
             raise TypeError(f"timeout is seconds as a number, not {timeout!r}")
         checks = [
@@ -117,12 +121,12 @@ class Op:
         ]
         for bad, why in checks:
             if bad:
-                raise ValueError(f"op {name or fn.__qualname__}: {why}")
-        self.fn, self.name, self.init, self.batch, self.by = fn, name or fn.__qualname__, init, batch, by
+                raise ValueError(f"op {name or qual}: {why}")
+        self.fn, self.name, self.init, self.batch, self.by = fn, name or qual, init, batch, by
         self.id_field, self.streams, self.concurrency, self.retries = key, streams, concurrency, retries
         self.timeout, self.resume, self.profile, self.params = timeout, resume, profile, params
         self.is_class, self.yields, self.signature = is_class, yields, inspect.Signature(params)
-        if "<" in fn.__qualname__:  # a closure, nested function or lambda may ship pickled
+        if "<" in qual:  # a closure, nested function or lambda may ship pickled
             _shippable(fn)
         form = ["class"] * is_class + ["expand" if yields else "row"] + [f"key={key}"] * yields
         form += [f"stream={','.join(streams)}"] * bool(streams) + [f"resume={resume}"] * (resume is not None)
@@ -140,21 +144,23 @@ class Op:
         """`module:symbol` for the worker: what its qualname reaches (a script's bundle blanks the
         calls that make Ops), else the attribute holding this Op; then the options the worker needs
         that the call does not carry: `resume=`, and for a callable no module-level name holds (a
-        closure, nested function or inline lambda) `pickle=`, its cloudpickle, which the worker
-        loads when the import by name fails."""
-        module, path = sys.modules[self.fn.__module__], self.fn.__qualname__.split(".")
+        closure, nested function, lambda, partial or callable object) `pickle=`, its cloudpickle,
+        which the worker loads when the import by name fails."""
+        module_name, qual = _named(self.fn)
+        module, path = sys.modules[module_name], qual.split(".")
         reached = functools.reduce(lambda o, a: getattr(o, a, None), path, module) is self.fn
-        name = self.fn.__qualname__ if reached else None
+        name = qual if reached else None
         for k, v in vars(module).items():
             if name is None and (v is self or v is self.fn):
                 name = k
         options = {"resume": self.resume} if self.resume else {}
-        if name is None:
+        own = qual if hasattr(self.fn, "__qualname__") else None  # a partial's qual names another
+        if name is None or own is None:  # the call making a partial or object is blanked in a bundle
             import cloudpickle
 
             options["pickle"] = base64.urlsafe_b64encode(cloudpickle.dumps(self.fn)).decode()
         query = f"?{urllib.parse.urlencode(options)}" if options else ""
-        return f"{self.fn.__module__}:{name or self.fn.__qualname__}{query}"
+        return f"{module_name}:{name or own or '<unnamed>'}{query}"
 
     @functools.cached_property
     def returns(self):
@@ -255,6 +261,14 @@ def load(entry: str) -> Op:
 
         found = cloudpickle.loads(base64.urlsafe_b64decode(pickled))
     return found if isinstance(found, Op) else op(found, **options)
+
+
+def _named(fn) -> tuple[str, str]:
+    """The module and qualname naming `fn`: a partial's function's, a callable object's class's."""
+    while isinstance(fn, functools.partial):
+        fn = fn.func
+    fn = fn if hasattr(fn, "__qualname__") else type(fn)
+    return fn.__module__, fn.__qualname__
 
 
 def _shippable(fn) -> None:

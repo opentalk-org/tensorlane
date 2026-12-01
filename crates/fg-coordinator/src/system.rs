@@ -293,6 +293,18 @@ impl Shared {
         Ok((retired, deletes, links))
     }
 
+    /// `Project.view(store=False)`: records unstored view `name` once its SQL plans (definitions.md).
+    pub(crate) async fn define_view(
+        &self,
+        name: &str,
+        sql: &str,
+        params: &str,
+    ) -> Result<fg_model::wire::Reply> {
+        let edit = fg_store::sql::define_view(&self.store, &self.catalog, name, sql, params).await?;
+        crate::blocks::edit(self, vec![edit]).await?;
+        Ok(fg_model::wire::Reply::Done)
+    }
+
     /// `drop cache:<op>` (a name or an op key): retires the live cell runs of each of its keys at a
     /// new version of their table, with their columns' coverage, so the next reader computes.
     pub(crate) async fn drop_cache(&self, op: &str) -> Result<fg_model::wire::Reply> {

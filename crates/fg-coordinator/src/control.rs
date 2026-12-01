@@ -34,11 +34,6 @@ fn rows(rows: Vec<RecordBatch>) -> Answer {
     Ok(ControlAnswer { reply: Reply::Done, rows })
 }
 
-/// A request this MVP does not serve yet.
-fn later(what: &str, mvp: u8) -> Answer {
-    Err(Error::Invalid(format!("{what} comes with MVP {mvp}")).into())
-}
-
 /// SQL parameters: JSON `null`, an array (positional) or an object (named).
 pub fn params(json: &str) -> Result<Params> {
     Params::from_json(json)
@@ -233,12 +228,12 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, mut batches: Vec<RecordBa
             s.place(&table, options.store.as_deref()).await?;
             reply(Reply::Done)
         }
-        Rpc::DefineView { .. } => later("stored views", 3),
+        Rpc::DefineView { name, sql, params } => reply(s.define_view(&name, &sql, &params).await?),
         Rpc::GetValue { name, fields } => rows(vec![crate::options::value(s, &name, &fields).await?]),
         Rpc::GetBlob { hash } => reply(Reply::Blob(s.blob_info(&hash).await?)),
-        Rpc::ActorOpen { name, ir, bundle, .. } => {
+        Rpc::ActorOpen { name, ir, bundle, workers, .. } => {
             s.put_bundle(&batches).await?;
-            reply(Reply::Actor(s.open_actor(&name, &ir, bundle).await?))
+            reply(Reply::Actor(s.open_actor(&name, &ir, bundle, workers).await?))
         }
         Rpc::ActorStop { name } => {
             s.stop_actor(&name).await?;

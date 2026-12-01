@@ -154,7 +154,7 @@ impl Node {
         let outbox = Outbox::new(self.window.clone(), lease.ids.clone());
         let mut p = Publisher::new(lease.generation, t, stream, outbox);
         done.await?.written.into_iter().try_for_each(|f| p.written(f))?;
-        p.next.last = true; // its only part ends the lease
+        p.next.last = Some(1); // its only part ends the lease
         p.publish(Round::Now).await?;
         p.settled().await?;
         Ok(vec![(t, p.seq())])

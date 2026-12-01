@@ -9,7 +9,7 @@ use super::inbox::Writers;
 use crate::engine::Event;
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array, new_null_array};
 use arrow_schema::{DataType, FieldRef, Schema};
-use datafusion::arrow::compute::{cast, interleave, take};
+use datafusion::arrow::compute::{cast, interleave, take, take_record_batch};
 use fg_model::Result;
 use fg_model::ids::{GenId, Pos, TableId};
 use fg_model::wire::{Hits, Mark, Msg};
@@ -75,9 +75,11 @@ impl Edge {
             let (live, file) = match msg {
                 Msg::Rows { batch, file } => (batch, file),
                 Msg::Mark(Mark::Hits(h)) => {
-                    let (now, later): (Vec<_>, Vec<_>) = h.rows.iter().cloned().partition(|r| r.0 <= hi);
-                    let pairs: Vec<(usize, u32)> =
-                        now.iter().filter_map(|(p, r)| Some((*at.get(p)?, *r))).collect();
+                    // A row this batch does not hold waits for its own (fragments may hold a
+                    // re-inserted row out of order); past the committed read it goes no further.
+                    let (now, later): (Vec<_>, Vec<_>) =
+                        h.rows.iter().cloned().partition(|r| at.contains_key(&r.0));
+                    let pairs: Vec<(usize, u32)> = now.iter().map(|(p, r)| (at[p], *r)).collect();
                     if !pairs.is_empty() {
                         let values = fg_store::cellrun_io::read(store, &h.run).await?.values;
                         let rows = UInt32Array::from_iter_values(pairs.iter().map(|p| p.1));
@@ -99,11 +101,13 @@ impl Edge {
                 }
             };
             let lp = super::positions(&live)?.unwrap_or_default();
-            let n = lp.iter().take_while(|p| **p <= hi).count();
-            let pairs = lp[..n].iter().enumerate().filter_map(|(j, p)| Some((*at.get(p)?, j)));
-            batch = set(&batch, &live, &pairs.collect::<Vec<_>>())?;
-            if n < live.num_rows() {
-                rest.push_back(Msg::Rows { batch: live.slice(n, live.num_rows() - n), file });
+            let pairs: Vec<(usize, usize)> =
+                lp.iter().enumerate().filter_map(|(j, p)| Some((*at.get(p)?, j))).collect();
+            batch = set(&batch, &live, &pairs)?;
+            if pairs.len() < live.num_rows() {
+                let left = (0..lp.len() as u32).filter(|&j| !at.contains_key(&lp[j as usize]));
+                let live = take_record_batch(&live, &UInt32Array::from_iter_values(left))?;
+                rest.push_back(Msg::Rows { batch: live, file });
             }
         }
         self.pending = rest;

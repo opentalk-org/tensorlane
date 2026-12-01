@@ -117,12 +117,13 @@ impl Shared {
                 }
             }
             for (file, rows) in runs {
-                let run = col
-                    .hits
-                    .run(file)
-                    .cloned()
-                    .ok_or_else(|| Error::Corrupt(format!("hit in unknown run c{}", file.0)))?;
-                hits.push(Msg::Mark(Mark::Hits(Hits { column: col.stage.column.clone(), run, rows })));
+                let run = col.hits.cache.iter().find(|f| f.id == file).cloned();
+                let run = run.ok_or_else(|| Error::Corrupt(format!("hit in unknown run c{}", file.0)))?;
+                hits.push(Msg::Mark(Mark::Hits(Hits {
+                    column: col.stage.column.clone(),
+                    run: Box::new(run),
+                    rows,
+                })));
             }
         }
         let mut computed: Vec<u32> = vec![];

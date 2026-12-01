@@ -11,7 +11,7 @@ use crate::zset::{WEIGHT, df, weighted, weights};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt32Type, UInt64Type};
 use arrow_array::{ArrayRef, BinaryArray, RecordBatch, UInt32Array, UInt64Array};
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
 use fg_model::ids::{FileId, Key, TableId, pos_type};
 use fg_model::wire::{Mark, Msg};
 use fg_model::{Error, Result};
@@ -48,9 +48,11 @@ pub(crate) struct Pending {
 const HELD: usize = 64 << 20;
 
 impl LazyView {
-    /// Builds the view once every live input has a schema; returns the held events to replay.
-    pub(crate) async fn build(&mut self) -> Result<Vec<Event>> {
-        let Some(p) = self.pending.take_if(|p| p.live.iter().all(|l| l.1.is_some())) else {
+    /// Builds the view once every live input has a schema with every column typed (`force`: or
+    /// untyped ones, all-NULL so far); returns the held events to replay.
+    pub(crate) async fn build(&mut self, force: bool) -> Result<Vec<Event>> {
+        let typed = |s: &SchemaRef| force || s.fields().iter().all(|f| *f.data_type() != DataType::Null);
+        let Some(p) = self.pending.take_if(|p| p.live.iter().all(|l| l.1.as_ref().is_some_and(typed))) else {
             return Ok(vec![]);
         };
         let live = p.live.into_iter().map(|(n, s)| (n, s.expect("known"))).collect();
@@ -76,25 +78,40 @@ impl LazyView {
                 (None, Msg::Mark(Mark::End)) => Some(ids()),
                 _ => None,
             };
-            if let (None, Some(s)) = (&p.live[k].1, schema) {
-                p.live[k].1 = Some(s);
-            }
+            // A column with no value yet (all NULL) takes the type later rows give it.
+            p.live[k].1 = match (p.live[k].1.take(), schema) {
+                (Some(old), Some(new)) => Some(retyped(&old, &new)),
+                (old, new) => old.or(new),
+            };
             p.held.1 += rows.map_or(0, |b| b.get_array_memory_size());
-            if p.held.1 > HELD {
+            if p.held.1 > HELD && p.live.iter().any(|l| l.1.is_none()) {
                 return Err(Error::Invalid("a view's inputs have no schema after 64 MiB of rows".into()));
             }
+            let force = p.held.1 > HELD || matches!(ev.msg, Msg::Mark(Mark::End));
             p.held.0.push(ev);
-            return self.replay(sink).await;
+            return self.replay(sink, force).await;
         }
         self.built.as_mut().expect("a view is built or pending").event(ev, sink).await
     }
 
-    async fn replay(&mut self, sink: &mut Sink) -> Result<()> {
-        for ev in self.build().await? {
+    async fn replay(&mut self, sink: &mut Sink, force: bool) -> Result<()> {
+        for ev in self.build(force).await? {
             self.built.as_mut().expect("built").event(ev, sink).await?;
         }
         Ok(())
     }
+}
+
+/// `old` with its untyped (Null) columns in the types `new` gives them.
+fn retyped(old: &SchemaRef, new: &SchemaRef) -> SchemaRef {
+    let field = |f: &FieldRef| match (f.data_type(), new.field_with_name(f.name())) {
+        (DataType::Null, Ok(n)) => Arc::new(f.as_ref().clone().with_data_type(n.data_type().clone())),
+        _ => f.clone(),
+    };
+    Arc::new(Schema::new_with_metadata(
+        old.fields().iter().map(field).collect::<Vec<_>>(),
+        old.metadata().clone(),
+    ))
 }
 
 impl Driver for LazyView {
@@ -117,7 +134,7 @@ impl Driver for LazyView {
         Box::pin(async move {
             if let Some(p) = &mut self.pending {
                 p.live.iter_mut().filter(|l| l.1.is_none()).for_each(|l| l.1 = Some(ids()));
-                self.replay(sink).await?;
+                self.replay(sink, true).await?;
             }
             self.built.as_mut().expect("built").finish(sink).await
         })

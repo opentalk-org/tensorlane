@@ -93,3 +93,17 @@ fn a_loop_component_is_one_target() {
     let also: Vec<TableId> = targets[1].also.iter().map(|a| a.t).collect();
     assert_eq!(also, [TableId(3)], "the member keeps its table and recipes");
 }
+
+#[tokio::test]
+async fn a_row_or_value_op_has_a_progress_row() {
+    // Only column ops had one: a stream, 1→N or N→1 job's progress was empty, running or ended.
+    let (c, _s) = crate::leases::tests::coordinator().await;
+    let mut g = fg_logic::ir::GraphSpec::default();
+    g.value("v", &fg_logic::ir::OpSpec::new("total", Key([8; 16]), "python", "m:total"), &["t"]);
+    let submit = fg_model::rpc::Submit { ir: g.encode(), ..Default::default() };
+    let run = c.control(fg_model::rpc::Rpc::Run(Box::new(submit)), vec![]).await.unwrap();
+    let fg_model::rpc::Reply::Job(job) = run.reply else { panic!("a job") };
+    let rows = c.0.progress(job).await;
+    let op = rows.column_by_name("op").unwrap().as_any().downcast_ref::<arrow_array::StringArray>().unwrap();
+    assert_eq!(op.iter().collect::<Vec<_>>(), [Some("total")]);
+}

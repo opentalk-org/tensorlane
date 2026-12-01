@@ -222,12 +222,9 @@ impl Node {
             let (procs, lang, launch, _held) = (procs.clone(), lang.clone(), launch.clone(), held.clone());
             Box::pin(async move { procs.take_in(&lang, &launch).await })
         });
-        let mut workers = vec![];
-        for _ in 0..n.max(1) {
-            workers.push(start().await?); // a failed start drops (kills) the ones started
-        }
-        let depth = op.exec.concurrency.max(1) * 4;
-        let slots = Slots::start(workers, start).depth(depth).blobs(self.store.clone(), self.puts.clone());
+        let depth = op.exec.concurrency.max(1) * 4; // the workers start while the lease reads its input
+        let slots =
+            Slots::starting(n.max(1), start).depth(depth).blobs(self.store.clone(), self.puts.clone());
         Ok(slots.tmp(host.tmp.clone()).gate(host.gate.clone()).scaled(self.procs.shared.clone(), name))
     }
 }

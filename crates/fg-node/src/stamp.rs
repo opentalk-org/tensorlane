@@ -342,7 +342,7 @@ pub(crate) fn covered(stage: &crate::stages::Stage) -> BTreeSet<FileId> {
 /// A stage's cache: its key-map runs, and the cell runs it read for hits, least recent first,
 /// holding at most `budget` bytes of values (one run at least).
 pub(crate) struct Hits {
-    cache: Vec<File>,
+    pub(crate) cache: Vec<File>,
     runs: Vec<Run>,
     pub(crate) read: Mutex<VecDeque<(FileId, Arc<CellRun>)>>,
     pub(crate) budget: usize,
@@ -364,11 +364,6 @@ impl Hits {
             true => Ok(vec![None; keys.len()]),
             false => keymap::lookup::<Loc>(store, &self.runs, keys).await,
         }
-    }
-
-    /// The cache run `id`.
-    pub(crate) fn run(&self, id: FileId) -> Option<&File> {
-        self.cache.iter().find(|f| f.id == id)
     }
 
     /// A hit's value from its cell run, and where that run holds it.

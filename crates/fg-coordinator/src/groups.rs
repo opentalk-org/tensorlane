@@ -240,6 +240,7 @@ impl Shared {
                 }
             };
             rank.region.rank = (n > 1).then_some((r, n)); // a lone lease's workers stay reusable
+            rank.state.stale.retain(|_| r == 0); // rank 0 supersedes an old key's rows
             out.push((rank, ids));
         }
         Ok(out)

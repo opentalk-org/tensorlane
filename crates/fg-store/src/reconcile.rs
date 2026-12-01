@@ -149,10 +149,25 @@ impl Catalog {
         Ok((t, CatalogEdit::Table(Table { name: new.to_owned(), ..self.table_row(t).await? })))
     }
 
+    /// The edit defining unstored view `name` (commit it): its row holds `definition`
+    /// (`sql::Unstored`), and it has no versions.
+    pub async fn viewed(&self, name: &str, definition: String) -> Result<(TableId, CatalogEdit)> {
+        let t = self.table(name, fg_model::record::TableKind::View).await?;
+        Ok((t, CatalogEdit::Table(Table { definition: Some(definition), ..self.table_row(t).await? })))
+    }
+
     /// The edit dropping table `name` (commit it): its row stays a tombstone, keeping ids and history.
+    /// An unstored view that reads it refuses.
     pub async fn dropped(&self, name: &str) -> Result<(TableId, CatalogEdit)> {
         let t =
             self.table_id(name).await?.ok_or_else(|| fg_model::Error::NotFound(format!("table {name:?}")))?;
+        for v in self.tables().await? {
+            let def =
+                v.definition.as_deref().and_then(|d| serde_json::from_str::<crate::sql::Unstored>(d).ok());
+            if def.is_some_and(|d| d.reads.contains(name)) {
+                return Err(fg_model::Error::Invalid(format!("table {name:?} is read by view {:?}", v.name)));
+            }
+        }
         let row = Table { dropped: Some(crate::catalog::now()), ..self.table_row(t).await? };
         Ok((t, CatalogEdit::Table(row)))
     }

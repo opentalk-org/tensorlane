@@ -47,3 +47,148 @@ async fn a_rerun_starts_its_stored_chains_where_they_stopped() {
     assert_eq!((start.call_key, start.block, start.from, &start.links[..]), (call_key, 5, 2, &links[1..]));
     assert!(start.state_at.iter().all(Option::is_some), "every link's checkpoint is located");
 }
+
+#[tokio::test]
+async fn a_warm_rerun_of_a_returned_stream_makes_no_lease() {
+    // streaming.md: same key, previous success, no input change is a hit. The stream's lease ran
+    // anyway and wrote its rows again (resume.rerun: 12 RTT, every row twice).
+    use fg_logic::ir::{GraphSpec, Name, Node, OpSpec, Param, Target};
+    use fg_model::rpc::{Reply, Rpc, Submit};
+    let (c, s) = coordinator().await;
+    let (op_key, call_key, job) = (Key([3; 16]), Key([4; 16]), fg_model::ids::JobId(1));
+    let mut g = GraphSpec::default();
+    let xs = Param::Stream { table: "t".into(), column: None, fields: vec![] };
+    let (op, params) =
+        (OpSpec::new("counted", op_key, "python", "m:counted"), [("xs".to_owned(), xs)].into());
+    let node =
+        Node::Rows { op, params, constants: Key::default(), over: None, id_field: "id".into(), by: None };
+    g.nodes.insert(Name::Rows("r".into()), node);
+    g.targets.insert(Target::Table("r".into()));
+    let leased = |job| c.0.fleet.lock().unwrap().waiting.iter().flatten().any(|l| l.job == job);
+    let submit = async || {
+        let Reply::Job(job) = c
+            .control(Rpc::Run(Box::new(Submit { ir: g.encode(), ..Default::default() })), vec![])
+            .await
+            .unwrap()
+            .reply
+        else {
+            panic!("a job")
+        };
+        job
+    };
+    let first = submit().await; // creates r
+    assert!(leased(first), "no chain yet: it runs");
+    c.cancel(first).await;
+    let (t, r) = (
+        c.0.catalog.table_id("t").await.unwrap().unwrap(),
+        c.0.catalog.table_id("r").await.unwrap().unwrap(),
+    );
+    let head = c.0.catalog.head(t).await.unwrap().unwrap();
+    let (kind, status) = (ChainKind::Stream, ChainStatus::Returned);
+    let chain = fg_model::fleet::Chain {
+        call_key,
+        table_id: r,
+        op_key,
+        block: 0,
+        kind,
+        status,
+        links: 1,
+        job,
+        seed: 0,
+    };
+    c.0.catalog.put(&[chain]).await.unwrap();
+    let (key, none, committed) = (Key([5; 16]), Key::default(), crate::jobs::now());
+    let link = |read_version| fg_model::fleet::LinkRow {
+        call_key,
+        k: 0,
+        key,
+        prev_state: none,
+        state: None,
+        input_digest: none,
+        read_version,
+        read_end: String::new(),
+        reads: "[]".into(),
+        rows: "[]".into(),
+        job,
+        committed,
+    };
+    // Its last link read t at an older version: t changed since, so it runs.
+    c.0.catalog.put(&[link(head - 1)]).await.unwrap();
+    let stale = submit().await;
+    assert!(leased(stale), "a changed input runs the stream");
+    c.cancel(stale).await;
+    c.0.catalog.put(&[link(head)]).await.unwrap();
+    s.faults.take_requests();
+    let warm = submit().await;
+    assert!(!leased(warm), "no lease");
+    let ten = std::time::Duration::from_secs(10);
+    let done = tokio::time::timeout(ten, c.wait(warm)).await.expect("nothing to wait for").unwrap();
+    assert_eq!(done, fg_model::record::JobState::Succeeded);
+    assert_eq!(s.faults.take_requests(), [], "no store request");
+}
+
+#[tokio::test]
+async fn a_code_change_supersedes_the_old_keys_chains_rank_groups_too() {
+    use fg_logic::ir::{GraphSpec, Name, Node, OpSpec, Param, Target};
+    use fg_model::rpc::{Reply, Rpc, Submit};
+    let (c, _s) = coordinator().await;
+    let (old, new, call_key, job) = (Key([3; 16]), Key([6; 16]), Key([4; 16]), fg_model::ids::JobId(1));
+    let graph = |op_key| {
+        let mut g = GraphSpec::default();
+        let xs = Param::Stream { table: "t".into(), column: None, fields: vec![] };
+        let (op, params) = (OpSpec::new("o", op_key, "python", "m:o"), [("xs".to_owned(), xs)].into());
+        let node =
+            Node::Rows { op, params, constants: Key::default(), over: None, id_field: "id".into(), by: None };
+        g.nodes.insert(Name::Rows("r".into()), node);
+        g.targets.insert(Target::Table("r".into()));
+        g
+    };
+    let submit = async |g: GraphSpec| {
+        let run = Rpc::Run(Box::new(Submit { ir: g.encode(), ..Default::default() }));
+        let Reply::Job(job) = c.control(run, vec![]).await.unwrap().reply else { panic!("a job") };
+        job
+    };
+    let first = submit(graph(old)).await;
+    c.cancel(first).await;
+    let r = c.0.catalog.table_id("r").await.unwrap().unwrap();
+    let op = format!(
+        r#"{{"op_key": "{old}", "name": "o", "code_hash": "c", "doc": null, "packages": null,
+        "reaches": "[]", "init": null, "args": null, "defined_in_job": null, "defined": 0}}"#
+    );
+    c.0.catalog.put(&[serde_json::from_str::<fg_model::fleet::Op>(&op).unwrap()]).await.unwrap();
+    let (kind, status) = (ChainKind::Group, ChainStatus::Returned);
+    let chain = fg_model::fleet::Chain {
+        call_key,
+        table_id: r,
+        op_key: old,
+        block: 0,
+        kind,
+        status,
+        links: 1,
+        job,
+        seed: 0,
+    };
+    c.0.catalog.put(&[chain]).await.unwrap();
+    let (none, committed, rows) = (Key::default(), crate::jobs::now(), r#"[{"file":9,"row":0,"n":2}]"#);
+    let link = fg_model::fleet::LinkRow {
+        call_key,
+        k: 0,
+        key: Key([5; 16]),
+        prev_state: none,
+        state: None,
+        input_digest: none,
+        read_version: 0,
+        read_end: String::new(),
+        reads: "[]".into(),
+        rows: rows.into(),
+        job,
+        committed,
+    };
+    c.0.catalog.put(&[link]).await.unwrap();
+    // The new code's lease voids the old key's rows, though its chain ran in a rank group.
+    let changed = submit(graph(new)).await;
+    let fleet = c.0.fleet.lock().unwrap();
+    let lease = fleet.waiting.iter().flatten().find(|l| l.job == changed).expect("a lease");
+    let [(stale, rows)] = &lease.state.stale[..] else { panic!("one stale chain: {:?}", lease.state.stale) };
+    assert_eq!((stale.call_key, rows.len(), rows[0].n), (call_key, 1, 2));
+}

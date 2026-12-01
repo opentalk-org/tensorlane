@@ -45,7 +45,14 @@ class Runtime:
     def get_blob(self, hash: str) -> tuple[bytes, int]: ...
     def blob_read(self, hash: str, at: bytes | None, range: tuple[int, int]) -> tuple[bytes, int]: ...
     def actor_call(
-        self, name: str, ir: bytes, method: str, args: pa.RecordBatch, idle_s: int | None
+        self,
+        name: str,
+        ir: bytes,
+        method: str,
+        args: pa.RecordBatch,
+        idle_s: int | None,
+        blobs: dict[str, str] | None = None,
+        workers: list[dict] | None = None,
     ) -> NativeFuture: ...
     def actor_stop(self, name: str) -> None: ...
 

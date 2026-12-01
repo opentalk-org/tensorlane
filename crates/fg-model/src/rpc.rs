@@ -36,7 +36,7 @@ pub enum Rpc {
     GetValue { name: String, fields: Vec<String> },
     GetBlob { hash: String },
     Logs { job: JobId, op: Option<String>, follow: bool },
-    ActorOpen { name: String, ir: Vec<u8>, idle_s: Option<u64>, bundle: Option<String> },
+    ActorOpen { name: String, ir: Vec<u8>, idle_s: Option<u64>, bundle: Option<String>, workers: Workers },
     ActorStop { name: String },
     TokenCreate { kind: TokenKind, org: Option<String>, hosts: Vec<String>, policy: Option<String> },
     TokenRevoke { id: String },
@@ -112,6 +112,9 @@ pub enum SliceRows {
     Also,
     Only,
 }
+
+/// A handle's worker definitions, sent with each run and actor open (`workers` there).
+pub type Workers = Vec<WorkerDef>;
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct WorkerDef {

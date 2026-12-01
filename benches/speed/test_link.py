@@ -105,7 +105,8 @@ def netem(home: str) -> dict:
             tc = f"tc qdisc replace dev lo root netem delay {int(RTT * 500)}ms loss {loss}"
             subprocess.run(tc.split(), check=True)
             q = fg.project(c.name, cluster=c.clients)
-            out[loss] = {"link": timed(lambda q=q: q.get(q.table("t").b), repeat=3)}
+            col = q.table("t").b  # declaring is a definition RPC, outside the timed get
+            out[loss] = {"link": timed(lambda col=col, q=q: q.get(col), repeat=3)}
             out[loss]["tcp"] = RTT + len(data) / tcp_floor(discard(), n=len(data))  # + the request
             out[loss]["fetch"] = fetch_floor(len(data))  # receiver-timed, a note only
             subprocess.run(["tc", "qdisc", "del", "dev", "lo", "root"], check=True)

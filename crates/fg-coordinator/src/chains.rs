@@ -226,13 +226,15 @@ pub(crate) async fn serve_blobs(s: &Shared, stream: &Stream) {
 
 impl Shared {
     /// `ActorOpen` (contract/actors.md): runs actor `name` as a job whose one lease hosts it and
-    /// writes its call log (table `name`), and answers where its node serves `actor/` streams.
+    /// writes its call log (table `name`), under the handle's `workers`, and answers where its node
+    /// serves `actor/` streams.
     /// One handle drives an actor: while its session runs, another open is refused.
     pub(crate) async fn open_actor(
         self: &std::sync::Arc<Self>,
         name: &str,
         ir: &[u8],
         bundle: Option<String>,
+        workers: Vec<fg_model::rpc::WorkerDef>,
     ) -> Result<ActorRoute, crate::jobs::ControlError> {
         if let Some(t) = self.catalog.table_id(name).await?
             && self.actor_route(t).is_some()
@@ -245,7 +247,7 @@ impl Shared {
         }
         graph.targets = [Target::Table(name.to_owned())].into();
         let meta = JobMeta { bundle, targets: vec![name.to_owned()], ..JobMeta::default() };
-        let submit = Submit { ir: graph.encode(), options: Default::default(), workers: vec![], meta };
+        let submit = Submit { ir: graph.encode(), options: Default::default(), workers, meta };
         let job = self.submit(&submit).await?;
         let t = self.table(name).await?;
         loop {

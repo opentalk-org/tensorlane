@@ -13,7 +13,7 @@ use fg_logic::chain::Change;
 use fg_logic::decide::{self, Decision};
 use fg_logic::ir::{GraphSpec, LeaseIr, Name, Node};
 use fg_model::fleet::{Chain, LinkRow};
-use fg_model::ids::{Key, Pos, RowAddr};
+use fg_model::ids::{Key, Pos, RowAddr, TableId};
 use fg_model::lease::{ChainStart, Lease};
 use fg_model::part::LinkRecord;
 use fg_model::record::{ChainKind, Query};
@@ -23,14 +23,15 @@ use fg_store::catalog::Catalog;
 
 /// The stored chains on the tables `lease` writes whose op has the name of one it runs under
 /// another key, not kept, with the rows of their links (`LeaseState::stale`): a code change
-/// replaces a stream's or source's output, so its old rows go when the new code writes.
+/// replaces a stream's or source's output, so its old rows go when the new code writes (in rank
+/// 0 of a group).
 pub(crate) async fn stale(
     s: &crate::Shared,
     lease: &Lease,
     op_keys: &[Key],
 ) -> Result<Vec<(fg_model::part::ChainRecord, Vec<fg_model::formats::Loc>)>> {
     let ids = crate::facts::writes(lease).iter().map(|t| t.0.to_string()).collect::<Vec<_>>().join(", ");
-    if op_keys.is_empty() {
+    if op_keys.is_empty() || lease.region.rank.is_some_and(|r| r.0 > 0) {
         return Ok(vec![]);
     }
     let q = |filter: String, binds: Vec<serde_json::Value>| Query {
@@ -52,7 +53,7 @@ pub(crate) async fn stale(
         |k: &Key| !current.contains(k) && ops.iter().any(|o| o.op_key == *k && names.contains(&*o.name));
     let mut out = vec![];
     let all = s.catalog.rows::<Chain>(q(format!("table_id IN ({ids}) AND links > 0"), vec![])).await?;
-    for c in all.into_iter().filter(|c| old(&c.op_key) && c.kind != ChainKind::Group) {
+    for c in all.into_iter().filter(|c| old(&c.op_key)) {
         let links =
             s.catalog.rows::<LinkRow>(q("call_key = ?".into(), vec![c.call_key.to_string().into()])).await?;
         let mut rows = vec![];
@@ -163,6 +164,37 @@ async fn changes(s: &Shared, lease: &Lease, tables: &[String], read: u64) -> Res
         out.extend(at.into_iter().min().map(|at| Change { producer: i as u32, at }));
     }
     Ok(Some(out))
+}
+
+/// Whether every stored chain of `op_key` on `t` returned after its last link read each of
+/// `inputs` at its head (streaming.md: same key, previous success, no input change is a hit).
+/// Two catalog reads, whatever the number of chains.
+pub(crate) async fn returned(
+    catalog: &Catalog,
+    (t, op_key): (TableId, Key),
+    inputs: &[&str],
+) -> Result<bool> {
+    let mut heads = vec![];
+    for name in inputs {
+        let Some(input) = catalog.table_id(name).await? else { return Ok(false) };
+        heads.push(catalog.head(input).await?);
+    }
+    let binds = vec![t.0.into(), op_key.to_string().into()];
+    let mine = "table_id = ? AND op_key = ?";
+    let chains =
+        catalog.rows::<Chain>(Query { filter: Some(mine.into()), binds: binds.clone(), ..Query::default() });
+    let last = format!(
+        "call_key IN (SELECT call_key FROM chains WHERE {mine}) AND k + 1 = \
+        (SELECT links FROM chains c WHERE c.call_key = links.call_key)"
+    );
+    let links = catalog.rows::<LinkRow>(Query { filter: Some(last), binds, ..Query::default() });
+    let (chains, links) = futures::try_join!(chains, links)?;
+    let read = |c: &Chain| links.iter().find(|l| l.call_key == c.call_key).map(|l| l.read_version);
+    let done = |c: &Chain| {
+        c.status == fg_model::record::ChainStatus::Returned
+            && read(c).is_some_and(|v| heads.iter().all(|h| *h == Some(v)))
+    };
+    Ok(!chains.is_empty() && chains.iter().all(done))
 }
 
 /// The key whose stored chains wrote each stream's or source's output: another key with chains on

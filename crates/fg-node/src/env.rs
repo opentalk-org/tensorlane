@@ -235,8 +235,11 @@ impl Drop for Held {
     }
 }
 
-/// Python that prints where the launcher's `fieldgraph` package lives, then its requirements.
-const FIELDGRAPH: &str = "import importlib.metadata as m, os, fieldgraph as f\n\
+/// Python that prints the launcher's interpreter path, where its `fieldgraph` package lives, then
+/// its requirements. uv gets the path, not the launcher's name: given `python3`, uv's own lookup
+/// may pick another interpreter (one whose wheels do not load) when HOME hides its managed ones.
+const FIELDGRAPH: &str = "import importlib.metadata as m, os, sys, fieldgraph as f\n\
+print(sys.executable)\n\
 print(os.path.dirname(os.path.dirname(f.__file__)))\n\
 print(*(r for r in m.requires('fieldgraph') or [] if 'extra ==' not in r), sep='\\n')";
 
@@ -252,12 +255,12 @@ fn build(project: &Path, client: &str, root: &Path, target: &Path) -> Result<Pat
     let what = format!("env {}", project.display());
     let python = tmp.join("bin/python");
     let built = (|| {
-        let mut sync = Command::new("uv");
-        sync.args(["sync", "--frozen", "--no-install-project", "--python", client, "--project"]);
-        run(sync.arg(project).env("UV_PROJECT_ENVIRONMENT", &tmp), &what)?;
         let found = run(Command::new(client).args(["-c", FIELDGRAPH]), "the launcher's fieldgraph")?;
         let mut lines = found.lines();
-        let home = PathBuf::from(lines.next().unwrap_or_default());
+        let (exe, home) = (lines.next().unwrap_or_default(), PathBuf::from(lines.next().unwrap_or_default()));
+        let mut sync = Command::new("uv");
+        sync.args(["sync", "--frozen", "--no-install-project", "--python", exe, "--project"]);
+        run(sync.arg(project).env("UV_PROJECT_ENVIRONMENT", &tmp), &what)?;
         run(Command::new("uv").args(["pip", "install", "--python"]).arg(&python).args(lines), &what)?;
         let lib = root.join("fglib");
         let staged = lib.join(format!(".fieldgraph.{}", std::process::id()));

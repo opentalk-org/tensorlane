@@ -63,7 +63,7 @@ pub struct Flight {
 pub fn closure(intake: &Intake, flight: &Flight) -> Vec<(StreamId, usize)> {
     let mut streams: Vec<(StreamId, Vec<commit::Part<FileId>>)> = intake
         .streams()
-        .filter(|(id, _)| !flight.tables.contains(&id.1))
+        .filter(|(id, _)| !flight.tables.contains(&id.1) && !intake.holds(*id))
         .map(|(id, s)| {
             // O-R9: a file whose PUT has not landed is an unmet dep of its own part, provided by none.
             let part = |p: &Pending| commit::Part {

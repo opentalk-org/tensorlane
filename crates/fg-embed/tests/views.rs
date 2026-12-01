@@ -21,6 +21,9 @@ async fn worker() {
             if let Ok(Some(Msg::Call(call))) = stream.recv().await {
                 let x = call.args.column(0).as_primitive::<Int64Type>();
                 let y: ArrayRef = Arc::new(x.iter().map(|x| x.map(|x| x + 1)).collect::<Int64Array>());
+                // `late` has no value below 1000: those calls reply untyped (all NULL).
+                let late = call.entry == "late" && x.iter().all(|x| x.is_some_and(|x| x < 1000));
+                let y = if late { Arc::new(arrow_array::NullArray::new(x.len())) } else { y };
                 stream.send(Msg::Batch(RecordBatch::try_from_iter([("y", y)]).unwrap())).await.unwrap();
                 stream.send(Msg::Mark(Mark::End)).await.unwrap();
             }
@@ -54,18 +57,60 @@ async fn texts(p: &Embed, q: &str) -> Vec<String> {
 
 #[tokio::test]
 async fn a_view_reads_the_cells_its_job_computes() {
-    let (_s, p) = open("a_view_reads_the_cells_its_job_computes").await;
+    view_of("a_view_reads_the_cells_its_job_computes", "inc").await;
+}
+
+#[tokio::test]
+async fn a_view_types_a_column_by_its_first_value() {
+    view_of("a_view_types_a_column_by_its_first_value", "late").await;
+}
+
+/// `o`: a view of a column `op` computes in the same job; with `late`, rows below 1000 are NULL.
+async fn view_of(test: &str, op: &str) {
+    let (_s, p) = open(test).await;
     let n = 2000;
-    let id: ArrayRef = Arc::new(StringArray::from_iter_values((0..n).map(|i| format!("r{i}"))));
-    let x: ArrayRef = Arc::new(Int64Array::from_iter_values(0..n));
-    p.define("t", RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap()).await.unwrap();
+    let rows = |r: std::ops::Range<i64>| {
+        let id: ArrayRef = Arc::new(StringArray::from_iter_values(r.clone().map(|i| format!("r{i}"))));
+        let x: ArrayRef = Arc::new(Int64Array::from_iter_values(r));
+        RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap()
+    };
+    // Two fragments, so the view's first committed batch holds only rows below 1000.
+    p.define("t", rows(0..n / 2)).await.unwrap();
+    p.rpc(fg_model::rpc::Rpc::Append { table: "t".into() }, vec![rows(n / 2..n)]).await.unwrap();
     // A fresh column and the view reading it run in one job: the view's committed read has no
     // `o_w` yet, so each row waits for its cell on the live edge.
     let mut g = GraphSpec::default();
-    g.column("t", "o_w", &OpSpec::new("inc", Key([5; 16]), "rust-test", "inc"), &["x"]);
+    g.column("t", "o_w", &OpSpec::new(op, Key([5; 16]), "rust-test", op), &["x"]);
     g.view("o", "SELECT _id, o_w AS v FROM t");
     let job = p.run(&g).await.unwrap();
-    assert_eq!(p.wait(&job).await.unwrap(), JobState::Succeeded);
+    let state = p.wait(&job).await.unwrap();
+    assert_eq!(state, JobState::Succeeded, "{:?}", texts(&p, "SELECT message FROM fg.errors").await);
     let got = texts(&p, "SELECT CAST(v AS VARCHAR) FROM o ORDER BY _pos").await;
-    assert_eq!(got, (1..=n).map(|v| v.to_string()).collect::<Vec<_>>(), "every row's cell, in order");
+    let want = (0..n).map(|x| if op == "late" && x < 1000 { "-".into() } else { (x + 1).to_string() });
+    assert_eq!(got, want.collect::<Vec<_>>(), "every row's cell, in order");
+}
+
+#[tokio::test]
+async fn a_view_reads_the_cell_an_update_recomputes() {
+    let (_s, p) = open("a_view_reads_the_cell_an_update_recomputes").await;
+    let rows = |r: std::ops::Range<i64>, x: i64| {
+        let id: ArrayRef = Arc::new(StringArray::from_iter_values(r.clone().map(|i| format!("r{i}"))));
+        let x: ArrayRef = Arc::new(Int64Array::from_iter_values(r.map(|i| i + x)));
+        RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap()
+    };
+    p.define("t", rows(0..4, 0)).await.unwrap();
+    let mut g = GraphSpec::default();
+    g.column("t", "o_w", &OpSpec::new("inc", Key([5; 16]), "rust-test", "inc"), &["x"]);
+    g.view("o", "SELECT _id, o_w AS v FROM t");
+    for _ in 0..2 {
+        let job = p.run(&g).await.unwrap();
+        let state = p.wait(&job).await.unwrap();
+        assert_eq!(state, JobState::Succeeded, "{:?}", texts(&p, "SELECT message FROM fg.errors").await);
+        // r1's x becomes 11: its cell is dropped, and the next run's view waits for the new one.
+        p.rpc(fg_model::rpc::Rpc::Update { table: "t".into(), id: "r1".into() }, vec![rows(1..2, 10)])
+            .await
+            .unwrap();
+    }
+    let got = texts(&p, "SELECT CAST(v AS VARCHAR) FROM o ORDER BY _pos").await;
+    assert_eq!(got, ["1", "12", "3", "4"]);
 }

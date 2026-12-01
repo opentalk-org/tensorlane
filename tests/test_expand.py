@@ -137,6 +137,16 @@ def test_children_ids_parents_and_order(p):
     ], "key= gives _id"
 
 
+def test_children_read_a_column_computed_in_the_same_run(p):
+    t = p.table("t", [{"id": f"p{x}", "x": x} for x in range(1, 41)])
+    t["y"] = fg.op(double)(t.x)
+    o = p.table("o", fg.op(kids)(t.y))
+    ok(p.run(t.y, o))
+    got = rows(p, "SELECT count(*) AS n, count(v) AS nv, sum(v) AS s FROM o")[0]
+    want = [10 * y + i for y in range(2, 81, 2) for i in range(y)]
+    assert got == {"n": len(want), "nv": len(want), "s": sum(want)}, "each parent read its computed y"
+
+
 def test_deleting_a_parent_removes_its_children(p):
     t = p.table("t", parents(2, 1, 3))
     o = p.table("o", fg.op(kids)(t.x))

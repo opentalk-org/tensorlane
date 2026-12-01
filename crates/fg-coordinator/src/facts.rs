@@ -21,6 +21,7 @@ use fg_model::{Error, Result};
 use fg_store::catalog::Catalog;
 use fg_store::tables::Change;
 use fg_store::{objstore::Store, sql};
+use lance::deps::datafusion::common::TableReference;
 use lance::deps::datafusion::prelude::SessionContext;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -157,8 +158,10 @@ impl HeadCache {
         name: &str,
         head: Option<u64>,
     ) -> Result<SchemaRef> {
-        let table =
-            ctx.table_provider(name).await.map_err(|e| Error::Failed(format!("table {name}: {e}")))?;
+        let table = ctx
+            .table_provider(TableReference::bare(name))
+            .await
+            .map_err(|e| Error::Failed(format!("table {name}: {e}")))?;
         if let Some(v) = head {
             self.0.lock().unwrap().insert(t, (v, table.schema()));
         }

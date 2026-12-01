@@ -30,27 +30,37 @@ pub(crate) async fn view(
     dir: &Path,
 ) -> Result<Option<Box<dyn Driver>>> {
     let view = |n| match ir.graph.nodes.get(n) {
-        Some(fg_logic::ir::Node::View { sql, .. }) => Some(sql),
+        Some(fg_logic::ir::Node::View { sql, params }) => Some((sql, params)),
         _ => None,
     };
-    let Some(sql) = ir.run.iter().find_map(view) else { return Ok(None) };
+    let Some((sql, params)) = ir.run.iter().find_map(view) else { return Ok(None) };
+    // Parameters bound and `t FOR VERSION AS OF v` read as table `t@v`, a fixed side.
+    let sql = &fg_store::sql::rewrite(sql, &fg_store::sql::Params::from_json(params)?)?;
     let (ctx, mut live, mut tables) = (crate::zset::session(), vec![], vec![]);
+    let datasets = Arc::new(lance::deps::datafusion::catalog::MemorySchemaProvider::new());
+    ctx.catalog("datafusion").expect("the default catalog").register_schema("fg", datasets).map_err(df)?;
     let statement = ctx.state().sql_to_statement(sql, &Default::default()).map_err(df)?;
     for r in ctx.state().resolve_table_references(&statement).map_err(df)? {
-        let name = r.table();
+        // `t`, `t@v`, or a system dataset's `fg.errors`.
+        let name = &r.schema().map_or(r.table().to_owned(), |s| format!("{s}.{}", r.table()))[..];
         let head = lease.heads.iter().find(|h| h.0 == name);
         let &(_, t, head) = head.ok_or_else(|| Error::Invalid(format!("the lease has no head of {name}")))?;
-        let at = (t, lease.lance.iter().find(|l| l.0 == t).map(|l| l.1).or(head));
+        let at = (t, lance(lease, name).or(head));
         let (state, store) = (&lease.state, &node.store);
-        let files = state.files.iter().filter(|f| f.table_id == t).cloned().collect();
+        let read = |f: &&File| {
+            f.table_id == t && head.is_none_or(|v| f.version <= v && f.retired.is_none_or(|r| r as u64 > v))
+        };
+        let files = state.files.iter().filter(read).cloned().collect();
         let recipes = state.recipes.iter().filter(|r| r.table_id == t).cloned().collect();
         let declared =
             state.declared.iter().filter(|d| d.0 == t).map(|d| (d.1.clone(), d.2.clone())).collect();
-        match lease.inputs.is_empty() || lease.options.follow || lease.inputs.iter().any(|i| i.table == t) {
+        let followed =
+            lease.inputs.is_empty() || lease.options.follow || lease.inputs.iter().any(|i| i.table == t);
+        match followed && !name.contains(['@', '.']) {
             true => live.push((name.to_owned(), schema(store, at, (files, recipes), &declared).await?)),
             false => {
                 let fixed = fg_store::tables::provider(store, t, at.1, files, recipes, &declared);
-                drop(ctx.register_table(name, fixed.await?).map_err(df)?)
+                drop(ctx.register_table(r.clone(), fixed.await?).map_err(df)?)
             }
         }
         tables.extend(live.last().filter(|l| l.0 == name).map(|_| t));
@@ -62,15 +72,22 @@ pub(crate) async fn view(
     let own = before(node, lease).await?;
     let pending = Some(Pending { ctx, sql, live, block, spill, held, own });
     let mut lazy = LazyView { tables, pending, built: None };
-    lazy.build().await?; // no event held yet
+    lazy.build(false).await?; // no event held yet
     Ok(Some(Box::new(lazy)))
+}
+
+/// The Lance version under the lease's head of `name` (`facts::lance` lists one per head that has
+/// a version, in order).
+fn lance(lease: &Lease, name: &str) -> Option<u64> {
+    let versioned = lease.heads.iter().filter(|h| h.2.is_some());
+    versioned.zip(&lease.lance).find(|(h, _)| h.0 == name).map(|(_, l)| l.1)
 }
 
 /// The view's table with row addresses at the lease version, `None` before its first version.
 async fn before(node: &Node, lease: &Lease) -> Result<Option<Arc<dyn TableProvider>>> {
     let t = lease.table;
     let Some(&(_, _, Some(head))) = lease.heads.iter().find(|h| h.1 == t) else { return Ok(None) };
-    let lance = lease.lance.iter().find(|l| l.0 == t).map_or(head, |l| l.1);
+    let lance = lance(lease, &lease.heads.iter().find(|h| h.1 == t).expect("found").0).unwrap_or(head);
     let state = &lease.state;
     let files = state.files.iter().filter(|f| f.table_id == t).cloned().collect();
     let recipes = state.recipes.iter().filter(|r| r.table_id == t).cloned().collect();

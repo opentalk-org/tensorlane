@@ -124,7 +124,8 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken) -> Result<(Hi
         if newer.is_empty() {
             continue;
         }
-        (keys.sort(), keys.dedup());
+        keys.sort();
+        keys.dedup();
         let run = |f: &&fg_model::record::File| Run {
             path: tables::file_path(store, t, &format!("f{}", f.id.0)),
             tail: f.tail_start..f.tail_end,
@@ -212,8 +213,9 @@ pub(crate) async fn typed(
     }
     let schema = async || {
         let ctx = fg_store::sql::context(store, catalog).await?;
+        let named = lance::deps::datafusion::common::TableReference::bare(table); // as written
         let provider =
-            ctx.table_provider(table).await.map_err(|e| Error::Failed(format!("table {table}: {e}")));
+            ctx.table_provider(named).await.map_err(|e| Error::Failed(format!("table {table}: {e}")));
         Ok::<_, Error>(provider?.schema())
     };
     let mut stored = schema().await?;

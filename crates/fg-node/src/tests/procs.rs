@@ -150,3 +150,18 @@ async fn live_scaling_grows_slots_and_drains_the_newest() {
         w.kill().await;
     }
 }
+
+#[tokio::test]
+async fn starting_slots_start_their_workers_in_the_background() {
+    let (procs, gate) = (Arc::new(procs(Duration::from_secs(60))), Arc::new(tokio::sync::Semaphore::new(0)));
+    let (p, g) = (procs.clone(), gate.clone());
+    let start: Start = Box::new(move || {
+        let (p, g) = (p.clone(), g.clone());
+        Box::pin(async move { (g.acquire_owned().await.map(|p| p.forget()), p.take("t").await).1 })
+    });
+    let slots = Slots::starting(2, start); // returns while neither worker may start yet
+    gate.add_permits(2);
+    let back = slots.release().await;
+    assert_eq!(back.iter().map(|w| w.1).collect::<Vec<_>>(), [true, true], "release waits for them");
+    futures::future::join_all(back.into_iter().map(|w| w.0.kill())).await;
+}

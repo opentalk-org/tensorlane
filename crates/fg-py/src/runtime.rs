@@ -292,7 +292,7 @@ impl Runtime {
         Ok((PyBytes::new(py, &data), len))
     }
 
-    #[pyo3(signature = (name, ir, method, args, idle_s=None, blobs=None))]
+    #[pyo3(signature = (name, ir, method, args, idle_s=None, blobs=None, workers=None))]
     #[allow(clippy::too_many_arguments)]
     fn actor_call(
         &self,
@@ -303,8 +303,10 @@ impl Runtime {
         args: PyArrowType<RecordBatch>,
         idle_s: Option<u64>,
         blobs: Option<&Bound<PyDict>>,
+        workers: Option<&Bound<PyList>>,
     ) -> PyResult<crate::actor::ActorReply> {
-        self.actors.call(py, self.client(), (name, ir, idle_s), method, args.0, blobs)
+        let workers = workers.into_iter().flatten().map(|w| worker(w.cast()?)).collect::<PyResult<_>>()?;
+        self.actors.call(py, self.client(), (name, ir, idle_s, workers), method, args.0, blobs)
     }
 
     fn actor_stop(&self, py: Python<'_>, name: String) -> PyResult<()> {

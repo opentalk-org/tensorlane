@@ -94,7 +94,7 @@ impl Sessions {
         &self,
         py: Python<'_>,
         client: &Rpcs,
-        (name, ir, idle_s): (&str, Vec<u8>, Option<u64>),
+        (name, ir, idle_s, workers): (&str, Vec<u8>, Option<u64>, Vec<fg_model::rpc::WorkerDef>),
         method: String,
         args: RecordBatch,
         blobs: Option<&Bound<PyDict>>,
@@ -105,7 +105,7 @@ impl Sessions {
             None => {
                 let bundle = blobs.and_then(|b| b.keys().iter().next()).map(|k| k.extract()).transpose()?;
                 let (rpc, rows) = (
-                    Rpc::ActorOpen { name: name.into(), ir, idle_s, bundle },
+                    Rpc::ActorOpen { name: name.into(), ir, idle_s, bundle, workers },
                     crate::blobs::blob_rows(blobs)?,
                 );
                 let session = block(py, async {

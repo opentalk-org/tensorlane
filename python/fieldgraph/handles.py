@@ -283,3 +283,17 @@ class Future:
                 raise remote_error(row["type_name"], row["message"], row["traceback"])
             self._done = (row["value"],)
         return self._done[0]
+
+
+def worker_defs(workers: dict) -> list[dict]:
+    """Worker definitions as `Rpc::Run` and `Rpc::ActorOpen` take them: ops by name."""
+
+    def entry(o) -> dict:
+        if getattr(o, "_fg_graph", False):
+            return {"op": o.__qualname__, "graph": o.__qualname__}
+        return {"op": o.name if isinstance(o, Op) else o, "graph": None}
+
+    defs = []
+    for n, w in workers.items():
+        defs.append({"name": n, **w, "ops": [entry(o) for o in w["ops"]]})
+    return defs

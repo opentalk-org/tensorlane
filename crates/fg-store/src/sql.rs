@@ -36,7 +36,34 @@ struct Tables {
     /// This query's pending recipes (`Session::pending`).
     pending: Vec<(TableId, String, Key)>,
     /// Each table is opened once per statement: `*`'s hidden columns and the plan read one version.
-    opened: std::sync::Mutex<HashMap<String, Arc<dyn TableProvider>>>,
+    /// Unstored views are planned in here when the session starts.
+    opened: Arc<std::sync::Mutex<HashMap<String, Arc<dyn TableProvider>>>>,
+}
+
+/// An unstored view's catalog `definition` (`store=False`): its SQL, its parameters (JSON) and the
+/// tables it reads, which a drop checks.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Unstored {
+    pub sql: String,
+    pub params: String,
+    pub reads: std::collections::BTreeSet<String>,
+}
+
+/// The edit defining unstored view `name` over `sql` with `params` (JSON), once it plans.
+pub async fn define_view(
+    store: &Store,
+    catalog: &Catalog,
+    name: &str,
+    sql: &str,
+    params: &str,
+) -> Result<(TableId, crate::reconcile::CatalogEdit)> {
+    let (ctx, bound) = (context(store, catalog).await?, Params::from_json(params)?);
+    let bad = |e: &dyn std::fmt::Display| Error::Invalid(format!("view {name}: {e}"));
+    ctx.state().create_logical_plan(&rewrite(sql, &bound)?).await.map_err(|e| bad(&e))?;
+    let reads = crate::classify::view_reads(sql, &bound, &ctx)?;
+    let (sql, params) = (sql.to_owned(), params.to_owned());
+    let definition = serde_json::to_string(&Unstored { sql, params, reads }).map_err(|e| bad(&e))?;
+    catalog.viewed(name, definition).await
 }
 
 impl Tables {
@@ -151,16 +178,27 @@ pub(crate) async fn context_as(
         .set_bool("datafusion.sql_parser.enable_ident_normalization", false)
         .with_information_schema(true);
     let mut ctx = SessionContext::new_with_config(config);
-    let tables = catalog.tables().await?.into_iter();
-    let names = tables.filter(|t| t.kind != TableKind::System).map(|t| t.name).collect();
+    let rows = catalog.tables().await?;
+    let names = rows.iter().filter(|t| t.kind != TableKind::System).map(|t| t.name.clone()).collect();
     let (store_, catalog_, pending) = (store.clone(), catalog.clone(), session.pending.clone());
-    let tables = Tables { store: store_, catalog: catalog_, names, pending, opened: Default::default() };
+    let opened = Arc::<std::sync::Mutex<HashMap<_, _>>>::default();
+    let tables = Tables { store: store_, catalog: catalog_, names, pending, opened: opened.clone() };
     let default = ctx.catalog("datafusion").expect("the default catalog exists");
     default.register_schema("public", Arc::new(tables)).ctx("sql")?;
     default
         .register_schema("fg", Arc::new(system::Fg::new(store.clone(), catalog.clone(), session.clone())))
         .ctx("sql")?;
     functions::register(&mut ctx)?;
+    for t in rows.iter().filter(|t| t.kind == TableKind::View) {
+        let Some(view) = t.definition.as_deref().and_then(|d| serde_json::from_str::<Unstored>(d).ok())
+        else {
+            continue;
+        };
+        let text = rewrite(&view.sql, &Params::from_json(&view.params)?)?;
+        let plan = ctx.state().create_logical_plan(&text).await.ctx("sql")?;
+        let table = Arc::new(datafusion::datasource::ViewTable::new(plan, Some(view.sql)));
+        opened.lock().expect("not poisoned").insert(t.name.clone(), table);
+    }
     Ok(ctx)
 }
 

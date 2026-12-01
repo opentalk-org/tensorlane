@@ -92,22 +92,24 @@ fn a_gen_with_a_part_in_a_round_is_not_drained_until_the_round_settles() {
 
 #[test]
 fn a_job_ends_in_the_round_that_takes_its_final_parts() {
-    // The node sends `Ended` only after its parts are acked: the round must see the end in the parts.
+    // The node sends `Ended` only after its parts are acked: the round must see the end in the parts,
+    // and must take a lease's final parts together (an empty sibling's may arrive last).
     let mut i = intake();
+    let last = |t: u64, seq: u64, files: &[u64]| Part { last: Some(2), ..part(1, t, seq, files) };
     assert_eq!(i.accept(part(1, 7, 1, &[16])), Ok(Answer::Queued));
-    let last = Part { last: true, ..part(1, 8, 1, &[17]) };
-    assert_eq!(i.accept(part(1, 8, 1, &[17])), Ok(Answer::Queued));
+    assert_eq!(i.accept(last(7, 2, &[17])), Ok(Answer::Queued));
+    assert!(i.holds((GenId(1), TableId(7))), "its sibling's final part is still to come");
+    assert!(!i.holds((GenId(1), TableId(8))));
+    assert_eq!(i.accept(last(8, 1, &[])), Ok(Answer::Queued));
+    assert!(!i.holds((GenId(1), TableId(7))), "every final part is in");
     let kept = |seqs: &[(u64, u64)]| seqs.iter().map(|&(t, s)| ((GenId(1), TableId(t)), s)).collect();
-    i.take((GenId(1), TableId(7)), 1);
+    i.take((GenId(1), TableId(7)), 2);
     i.take((GenId(1), TableId(8)), 1);
-    assert_eq!(i.ends(JobId(1), &kept(&[(7, 1), (8, 1)])), None, "no final part yet");
+    assert_eq!(i.ends(JobId(1), &kept(&[(7, 2), (8, 1)])), Some(1), "every stream sent its final part");
     let mut i = intake();
-    let first = Part { last: true, ..part(1, 7, 1, &[16]) };
-    assert_eq!(i.accept(first), Ok(Answer::Queued));
-    assert_eq!(i.accept(last), Ok(Answer::Queued));
+    assert_eq!(i.accept(last(7, 1, &[16])), Ok(Answer::Queued));
     i.take((GenId(1), TableId(7)), 1);
-    i.take((GenId(1), TableId(8)), 1);
-    assert_eq!(i.ends(JobId(1), &kept(&[(7, 1), (8, 1)])), Some(1), "every stream sent its final part");
+    assert_eq!(i.ends(JobId(1), &kept(&[(7, 1)])), None, "one of two final parts");
 }
 
 #[tokio::test]

@@ -31,10 +31,14 @@ use futures::stream::{BoxStream, StreamExt, TryStreamExt};
 use lance::deps::datafusion;
 use std::collections::HashSet;
 
-/// The tables `plan` scans.
+/// The tables `plan` scans, as named: `t`, or `fg.errors` for a system dataset.
 pub(crate) fn scans(plan: &LogicalPlan) -> Vec<String> {
     match plan {
-        LogicalPlan::TableScan(s) => vec![s.table_name.table().to_owned()],
+        LogicalPlan::TableScan(s) => vec![
+            s.table_name
+                .schema()
+                .map_or(s.table_name.table().to_owned(), |d| format!("{d}.{}", s.table_name.table())),
+        ],
         p => p.inputs().into_iter().flat_map(scans).collect(),
     }
 }
