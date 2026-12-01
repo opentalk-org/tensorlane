@@ -259,7 +259,6 @@ pub(crate) async fn push(
         tokio::select! {
             msg = rows.recv() => {
                 let Some(msg) = msg else { break };
-                if std::env::var_os("FG_M3DBG").is_some() { eprintln!("M3DBG push g{} got {}", writer.0, format!("{msg:?}").chars().take(40).collect::<String>()); }
                 pushed |= matches!(msg, Msg::Rows { .. } | Msg::Void(_));
                 let mut kept = vec![];
                 for (f, edge) in edges {
@@ -270,26 +269,17 @@ pub(crate) async fn push(
                     }
                 }
                 edges = kept;
-                if std::env::var_os("FG_M3DBG").is_some() { eprintln!("M3DBG push g{} msg to out", writer.0); }
                 drop(out.send(msg).await);
-                if std::env::var_os("FG_M3DBG").is_some() { eprintln!("M3DBG push g{} msg out", writer.0); }
             }
             Some(now) = followers.recv() => {
                 let now = now.into_iter().filter(|f| !pushed || edges.iter().any(|e| e.0 == f.generation));
-                let now: Vec<_> = now.collect();
-                if std::env::var_os("FG_M3DBG").is_some() { eprintln!("M3DBG push g{} followers {:?} pushed {pushed}", writer.0, now.iter().map(|f| f.generation.0).collect::<Vec<_>>()); }
+                let now = now.collect();
                 refollow((writer, table), &dial, (&mut links, &mut edges), now).await
             }
         }
     }
-    if std::env::var_os("FG_M3DBG").is_some() {
-        eprintln!("M3DBG push g{} t{} closing {}", writer.0, table.0, edges.len());
-    }
     for (_, edge) in edges {
         edge.close().await;
-    }
-    if std::env::var_os("FG_M3DBG").is_some() {
-        eprintln!("M3DBG push g{} closed", writer.0);
     }
 }
 

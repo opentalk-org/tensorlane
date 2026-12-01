@@ -273,6 +273,7 @@ def test_invalid_definitions_fail_at_definition(p, shape, tmp_path):
         "empty output name": lambda: m.build(p, t, ""),
         "reserved output name": lambda: m.build(p, t, "_r"),
         "missing input column": lambda: p.table("miss", fg.op(m.g, name="miss")(t.nope)),
+        "missing input of a column": lambda: t.__setitem__("missc", fg.op(m.g, name="missc")(t.nope)),
     }
     for i, options in enumerate(BAD_OPTIONS):
         definitions[f"options {options}"] = lambda i=i, options=options: m.build(p, t, f"b{i}", **options)

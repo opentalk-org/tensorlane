@@ -240,29 +240,6 @@ async fn an_edit_of_a_row_the_open_link_read_restarts_the_call_with_the_edited_r
     assert_eq!(s.outs("Void").len(), 1, "the old call's row is voided");
     assert_eq!(w.0.lock().unwrap().len(), 2);
 }
-#[tokio::test]
-async fn a_failed_rank_ends_its_lease_instead_of_retrying_in_its_process() {
-    for kind in [ChainKind::Group, ChainKind::Loop] {
-        failed_member_ends_its_lease(kind).await; // a loop's members restart together too
-    }
-}
-async fn failed_member_ends_its_lease(kind: ChainKind) {
-    let (w, mut s) = (Arc::new(Worker(Mutex::default(), Some(1), 1, false)), Sunk::default());
-    let mut spec = spec(3, false);
-    spec.kind = kind;
-    let mut r = Range::new(spec, w.clone(), Start::default());
-    r.feed(Event::Rows { input: 0, batch: rows(&[1]), file: FileId(101) }, &mut s).await.unwrap();
-    let end = Instant::now() + Duration::from_secs(5);
-    let e = loop {
-        assert!(Instant::now() < end, "the rank's death is seen");
-        match r.replies(&mut s, None).await {
-            Ok(_) => tokio::task::yield_now().await,
-            Err(e) => break e,
-        }
-    };
-    assert!(matches!(e, Error::Transient(_)), "{e}");
-    assert_eq!(w.0.lock().unwrap().len(), 1, "no second attempt in this lease");
-}
 /// Two yields, then a checkpoint, per row read.
 struct Twice;
 impl Host for Twice {

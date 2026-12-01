@@ -180,13 +180,10 @@ async fn relet_feed_redelivers_uncommitted_rows() {
     let job = p.run(&copy_graph()).await.unwrap();
     let (consumer, _) = holder_of(&p, false).await;
     eventually(DEADLINE, async || p.faults(consumer).held("publish/") > 0).await; // it has read rows
-    eprintln!("M3DBG test consumer {consumer} {:?}", leases(&p).await);
     partition(&p, consumer);
     p.faults(1 - consumer).clear("publish/");
     // The new holder reads committed rows, follows notices past the old high-water, and gets the rest.
-    let state = tokio::time::timeout(DEADLINE, p.wait(&job)).await;
-    eprintln!("M3DBG test end {:?}", leases(&p).await);
-    let state = state.expect("the relet reader finishes");
+    let state = tokio::time::timeout(DEADLINE, p.wait(&job)).await.expect("the relet reader finishes");
     assert_eq!(state.unwrap(), JobState::Succeeded);
     copied_in_order(&p, 40).await;
 }
@@ -316,20 +313,24 @@ async fn an_embedded_node_silent_for_a_second_keeps_its_lease_by_default() {
 
 #[tokio::test]
 async fn a_reader_that_starts_after_its_writer_ended_reads_its_rows() {
-    let (_s, p) = open("a_reader_that_starts_after_its_writer_ended_reads_its_rows").await;
-    typed_table(&p, 2, 20).await;
-    for n in 0..2 {
-        p.faults(n).inject("lease/", Fault::Hold);
-    }
-    let job = p.run(&copy_graph()).await.unwrap();
-    let ((reader, rgen), (_, wgen)) = (holder_of(&p, false).await, holder_of(&p, true).await);
-    // Only the reader's lease stays held: its writer runs, pushes to nobody and ends first.
-    p.faults(reader).inject(&format!("lease/{rgen}"), Fault::Hold);
-    (0..2).for_each(|n| p.faults(n).clear("lease/"));
-    eventually(DEADLINE, async || leases(&p).await.iter().all(|l| l.1 != wgen)).await;
-    p.faults(reader).clear(&format!("lease/{rgen}"));
-    let state =
-        tokio::time::timeout(DEADLINE, p.wait(&job)).await.expect("the late reader finishes").unwrap();
-    assert_eq!(state, JobState::Succeeded, "{:?}", texts(&p, "SELECT message FROM fg.errors").await);
-    copied_in_order(&p, 40).await;
+    // A whole-test deadline: a lost row, or a reader that never learns its writer ended, fails it.
+    let run = async {
+        let (_s, p) = open("a_reader_that_starts_after_its_writer_ended_reads_its_rows").await;
+        typed_table(&p, 2, 20).await;
+        for n in 0..2 {
+            p.faults(n).inject("lease/", Fault::Hold);
+        }
+        let job = p.run(&copy_graph()).await.unwrap();
+        let ((reader, rgen), (_, wgen)) = (holder_of(&p, false).await, holder_of(&p, true).await);
+        // Only the reader's lease stays held: its writer runs, pushes to nobody and ends first.
+        p.faults(reader).inject(&format!("lease/{rgen}"), Fault::Hold);
+        (0..2).for_each(|n| p.faults(n).clear("lease/"));
+        eventually(DEADLINE, async || leases(&p).await.iter().all(|l| l.1 != wgen)).await;
+        p.faults(reader).clear(&format!("lease/{rgen}"));
+        let state =
+            tokio::time::timeout(DEADLINE, p.wait(&job)).await.expect("the late reader finishes").unwrap();
+        assert_eq!(state, JobState::Succeeded, "{:?}", texts(&p, "SELECT message FROM fg.errors").await);
+        copied_in_order(&p, 40).await;
+    };
+    tokio::time::timeout(3 * DEADLINE, run).await.expect("the late reader finishes");
 }

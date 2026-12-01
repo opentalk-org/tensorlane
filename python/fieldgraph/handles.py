@@ -261,9 +261,7 @@ class Actor:
         return self._sent[done[-1] + 1 if done else 0 :]
 
     def _prune(self) -> None:
-        """Drops the answered calls `stop` no longer needs, so a long-lived handle stays small: all
-        but the last, or with `resume=` those before the last answered checkpoint. Calls answer in
-        order, so the scan ends at the first one still running."""
+        """Drops answered calls `stop` no longer needs: all but the last, or before the last checkpoint."""
         from fieldgraph.worker import _resume_type
 
         state, cut = self._op.resume and _resume_type(self._op), 0
@@ -284,8 +282,7 @@ class Actor:
             self._sent = []
 
     def _idle_after(self) -> None:
-        """Stops the actor `idle` s after its last call is answered: one thread watches while calls
-        keep coming, and leaves once the actor stopped or a call after the last checkpoint keeps it."""
+        """Stops the actor `idle` s after its last call is answered; one thread watches meanwhile."""
         if self._idle is None:
             return
         self._called.set()

@@ -119,6 +119,10 @@ def count_le(x: int, ys: Iterator[int]) -> int:
     return sum(1 for y in ys if y <= x)
 
 
+def each_le(x: int, ys: Iterator[int]) -> Iterator[dict]:
+    yield from ({"y": y} for y in ys if y <= x)
+
+
 def loss_of(m: dict) -> float:
     return m["loss"] * 2
 
@@ -291,11 +295,26 @@ def test_row_plus_stream_reads_the_stream_per_row(p):
     t["n"] = fg.op(count_le)(t.x, u.y)
     ok(p.run(t.n))
     assert p.get(t.n) == [2, 3, 4]
-    read = ok(p.run(t.n)).progress().to_pylist()
-    assert all(r["rows_in"] == r["cached"] == r["done"] == 0 for r in read), f"no lease: {read}"
+    assert ok(p.run(t.n)).progress().to_pylist() == [], "unchanged: no op runs, so no lease (56: cached 3)"
     u.append([{"id": "9", "y": 0}])  # each row read all of u: its coverage holds u's version (K19)
     ok(p.run(t.n))
     assert p.get(t.n) == [3, 4, 5], "a change of the stream recomputes the rows that read it"
+
+
+def test_one_to_n_plus_stream_calls_each_parent_again_when_the_stream_changes(p):
+    t, u = table(p, 2), p.table("u", [{"id": str(i), "y": i} for i in range(3)])
+    e = p.table("e", fg.op(each_le)(t.x, u.y))
+    children = lambda: [
+        (r["_parent"], r["y"]) for r in p.sql("SELECT _parent, y FROM e ORDER BY _pos").to_pylist()
+    ]
+    ok(p.run(e))
+    assert children() == [("a", 0), ("a", 1), ("b", 0), ("b", 1), ("b", 2)]
+    assert ok(p.run(e)).progress().to_pylist() == [], "unchanged: no op runs, so no lease"
+    u.append([{"id": "9", "y": -1}])  # each parent read all of u: its coverage holds u's version (K19)
+    ok(p.run(e))
+    assert children() == [("a", 0), ("a", 1), ("a", -1), ("b", 0), ("b", 1), ("b", 2), ("b", -1)], (
+        "no old child"
+    )
 
 
 def test_yields_of_a_class_the_worker_cannot_import_rebuild(p):

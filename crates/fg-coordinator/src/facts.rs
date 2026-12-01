@@ -182,33 +182,6 @@ pub fn columns_of(graph: &GraphSpec, names: &[Name]) -> Option<Vec<(String, Key)
     names.iter().map(column).collect()
 }
 
-/// `columns_of`, each recipe as read: with the streams it reads at their heads now (`recipe_at`);
-/// none when a stream it reads is not stored yet.
-pub async fn read_at(
-    catalog: &Catalog,
-    graph: &GraphSpec,
-    names: &[Name],
-) -> Result<Option<Vec<(String, Key)>>> {
-    let Some(mut columns) = columns_of(graph, names) else { return Ok(None) };
-    for (c, name) in columns.iter_mut().zip(names) {
-        let Some(streams) = streams_at(catalog, &graph.nodes[name]).await? else { return Ok(None) };
-        c.1 = fg_logic::keys::recipe_at(c.1, &streams);
-    }
-    Ok(Some(columns))
-}
-
-/// The streams node `n` reads, keyed at their heads now (K19), in parameter order; none when one
-/// is not stored yet (a table this job creates).
-pub async fn streams_at(catalog: &Catalog, n: &Node) -> Result<Option<Vec<Key>>> {
-    let mut out = vec![];
-    for p in n.params().values() {
-        let fg_logic::ir::Param::Stream { table, column, .. } = p else { continue };
-        let Some(t) = catalog.table_id(table).await? else { return Ok(None) };
-        out.push(fg_logic::keys::stream_key_at(t, column.as_deref(), catalog.head(t).await?.unwrap_or(0)));
-    }
-    Ok(Some(out))
-}
-
 /// The Lance version under each head (O-D1): a round that writes cells only moves the catalog
 /// version, not the Lance one, so a reader opens the dataset at this version, not at the head.
 pub async fn lance(

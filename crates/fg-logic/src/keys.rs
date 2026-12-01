@@ -22,6 +22,7 @@
 //! - `seed(key)`: the first 8 bytes, little-endian, of `BLAKE3("fg-seed" ‖ key)`, unframed. A row
 //!   call is seeded by its cell key, a chain by its call key and then by each closed link's key.
 
+use crate::ir::Param;
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, OffsetSizeTrait, RecordBatch};
 use arrow_schema::{DataType, TimeUnit};
@@ -72,6 +73,21 @@ pub fn stream_key(table: TableId, column: Option<&str>) -> Key {
 /// on it, so a change of the stream recomputes the rows. A chain keeps `stream_key`.
 pub fn stream_key_at(table: TableId, column: Option<&str>, version: u64) -> Key {
     Key::derive(Domain::Cell, &[&stream_key(table, column).0, b"at", &version.to_le_bytes()])
+}
+
+/// The streams `params` read, keyed at the versions `at` gives (K19 `stream_key_at`), in order;
+/// none while one has none.
+pub fn streams_at<'a>(
+    params: impl IntoIterator<Item = &'a Param>,
+    at: impl Fn(&str) -> Option<(TableId, u64)>,
+) -> Option<Vec<Key>> {
+    let key = |p: &Param| match p {
+        Param::Stream { table, column, .. } => {
+            Some(at(table).map(|(t, v)| stream_key_at(t, column.as_deref(), v)))
+        }
+        _ => None,
+    };
+    params.into_iter().filter_map(key).collect()
 }
 
 /// A recipe as read (K19): with the streams its call reads at their versions (`stream_key_at`),

@@ -35,6 +35,8 @@ pub(crate) enum Entry {
     Record(fg_model::wire::DataFile),
 }
 
+type Owed = Arc<std::sync::Mutex<Option<(Store, String, Vec<u8>)>>>;
+
 pub struct Publisher {
     generation: GenId,
     table: TableId,
@@ -66,7 +68,7 @@ pub struct Publisher {
     pub(crate) packed: Packed,
     store: Option<Store>,
     /// The run's bundle while this lease owes its pack (`Carried::Put`), shared by its publishers.
-    pub(crate) bundle: Arc<std::sync::Mutex<Option<(Store, String, Vec<u8>)>>>,
+    pub(crate) bundle: Owed,
     /// Refusals of sent parts, and the seqs a rewind refuses after the first (`refusal`).
     refused: mpsc::Receiver<Refused>,
     stale: BTreeSet<u64>,

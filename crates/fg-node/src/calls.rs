@@ -90,6 +90,7 @@ pub(crate) async fn build(
                 crate::budget::size(profile, &node.host.limits, node.host.budget)?.processes as usize;
         }
         let slots = crate::drivers::slots(node, lease, &stage.op, stage.slots).await?;
+        let slots = slots.depth(stage.op.exec.concurrency.max(1)); // `concurrency` is per process
         let (slots, key) = (slots.fed(feeds(node, lease, &stage.params)?), stage.op.op_key);
         let mut column = crate::cell::Column::new(stage, node.store.clone(), slots);
         column.sliced = lease.options.slice.iter().filter(|s| s.0 == key).flat_map(|s| s.1.clone()).collect();
@@ -100,10 +101,8 @@ pub(crate) async fn build(
         let rows = lease.state.id_runs.iter().filter(|r| r.table == lease.table).map(|r| (r.file, r.rows));
         drivers.push(Box::new(Cell::new(lease.table, columns, &rows.collect())));
     }
-    match drivers.is_empty() {
-        true => Err(Error::Invalid("the lease runs no op this node drives".into())),
-        false => Ok(drivers),
-    }
+    let none = || Error::Invalid("the lease runs no op this node drives".into());
+    (!drivers.is_empty()).then_some(drivers).ok_or_else(none)
 }
 
 /// The chain drivers of a lease: a `Range` per source or stream call (a value op, or a

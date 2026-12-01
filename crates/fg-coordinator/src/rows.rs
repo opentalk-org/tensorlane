@@ -69,8 +69,7 @@ impl crate::Shared {
     pub(crate) async fn put_blobs(&self, rows: &[RecordBatch]) -> Result<()> {
         for (hash, data) in blob_rows(rows)? {
             if self.blob_at(hash).await?.is_none() {
-                let (id, data) = (FileId(self.blocks.files(1).await?.start), Bytes::copy_from_slice(data));
-                self.upload(id, hash.to_owned(), data).await.map_err(Error::Failed)?;
+                self.upload(hash, Bytes::copy_from_slice(data)).await?;
             }
         }
         Ok(())
@@ -82,27 +81,26 @@ impl crate::Shared {
         for (hash, data) in blob_rows(rows)? {
             let stored = self.blob_at(hash).await?.is_some();
             if !self.carry(hash, data, stored) && !stored {
-                let (id, data) = (FileId(self.blocks.files(1).await?.start), Bytes::copy_from_slice(data));
-                self.upload(id, hash.to_owned(), data).await.map_err(Error::Failed)?;
+                self.upload(hash, Bytes::copy_from_slice(data)).await?;
             }
         }
         Ok(())
     }
 
-    /// PUTs a pack of blob `hash` at `id`, then records it; a failed one is forgotten.
-    async fn upload(&self, id: FileId, hash: String, data: Bytes) -> std::result::Result<(), String> {
-        let len = data.len() as u64;
+    /// PUTs a pack of blob `hash`, then records it; a failed one is forgotten.
+    async fn upload(&self, hash: &str, data: Bytes) -> Result<()> {
+        let (id, len) = (FileId(self.blocks.files(1).await?.start), data.len() as u64);
         let put = async {
             let mut pack = PackWriter::new(id);
-            pack.push(fg_store::blobs::key(&hash)?, data);
+            pack.push(fg_store::blobs::key(hash)?, data);
             let row = pack_row(None, &pack.finish(&self.store).await?);
             crate::blocks::defer(self, vec![(PROJECT, CatalogEdit::Pack(row))]).await
         };
         if let Err(e) = put.await {
-            self.blobs.lock().unwrap().remove(&hash);
-            return Err(format!("blob {hash}: {e}"));
+            self.blobs.lock().unwrap().remove(hash);
+            return Err(Error::Failed(format!("blob {hash}: {e}")));
         }
-        self.remember_blob(&hash, blob_at(Span { pack: id, off: 0, len }));
+        self.remember_blob(hash, blob_at(Span { pack: id, off: 0, len }));
         Ok(())
     }
 
@@ -148,14 +146,11 @@ impl crate::Shared {
     /// always holds a job's code.
     pub(crate) async fn store_owed(&self, hash: Option<&str>) -> Result<()> {
         let owed = |c: &&crate::Carried| Some(c.0.as_str()) == hash && matches!(c.3, Pack::Owed(_));
-        let Some((hash, data)) =
-            self.carried.lock().unwrap().iter().find(owed).map(|c| (c.0.clone(), c.1.clone()))
-        else {
-            return Ok(());
-        };
-        let id = FileId(self.blocks.files(1).await?.start);
-        self.upload(id, hash.clone(), data.into()).await.map_err(Error::Failed)?;
-        self.carried.lock().unwrap().iter_mut().filter(|c| c.0 == hash).for_each(|c| c.3 = Pack::Stored);
+        let owed = self.carried.lock().unwrap().iter().find(owed).map(|c| (c.0.clone(), c.1.clone()));
+        if let Some((hash, data)) = owed {
+            self.upload(&hash, data.into()).await?;
+            self.carried.lock().unwrap().iter_mut().filter(|c| c.0 == hash).for_each(|c| c.3 = Pack::Stored);
+        }
         Ok(())
     }
 

@@ -144,9 +144,12 @@ fn streams(ir: &LeaseIr, lease: &Lease, op_key: Key) -> Vec<String> {
 /// voided rows' and its added fragments' first positions; `None`: restart at link 0 (another
 /// input changed, or a version is gone).
 async fn changes(s: &Shared, lease: &Lease, tables: &[String], read: u64) -> Result<Option<Vec<Change>>> {
-    let mut out = vec![];
+    let (mut out, own) = (vec![], crate::facts::writes(lease));
     for (i, name) in tables.iter().enumerate() {
         let Some(&(_, t, now)) = lease.heads.iter().find(|h| &h.0 == name) else { return Ok(None) };
+        if own.contains(&t) {
+            continue; // a loop member's sibling table: the loop's own rows, no input change
+        }
         let now = match (now, i) {
             (Some(now), _) if now == read => continue,
             (Some(now), 0) => now,

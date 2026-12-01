@@ -149,7 +149,14 @@ class Table(_Ref):
             raise ValueError(
                 f"{column!r}: name a direct row-op Column of this table, once, without a leading _"
             )
+        from fieldgraph import ir
+
         self._columns[column] = Column(self, column, value._node)
+        try:  # refused now, as a table op is (a missing input), never first at run
+            self._project._rt.check(ir.source(self._columns[column])[2])
+        except BaseException:
+            del self._columns[column]
+            raise
         _wired((self, column))
 
     def __delitem__(self, column: str) -> None:

@@ -1,4 +1,4 @@
-use fg_model::ids::{FileId, Pos, TableId};
+use fg_model::ids::{FileId, Key, Pos, TableId};
 use fg_model::wire::{Part, Round};
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,6 +31,7 @@ impl Writer {
         // chain, so the tests' rounds come after it.
         r.send(1).await;
         r.acked(1).await;
+        crate::blocks::flush(&r.c.0).await.unwrap(); // its edits too: an edit waiting for `t` ends chains
         r.before = r.c.0.catalog.head(t).await.unwrap().unwrap();
         r
     }
@@ -172,4 +173,56 @@ async fn a_failed_round_leaves_the_round_before_it_to_record() {
     assert!(refused, "round 2's part is refused");
     assert_eq!(acked, 2, "round 1's part is acked");
     assert_eq!(s.catalog.head(t).await.unwrap(), Some(r.before + 1), "round 1 recorded alone");
+}
+
+#[test]
+fn a_chained_rounds_rows_the_catalog_already_holds_are_validated_once() {
+    // The round before recorded between the chain's take and the round's `_id` probe: the probe
+    // already returns its rows, so the chain adds none of them again ("written twice" else).
+    let (t, job) = (TableId(1), fg_model::ids::JobId(1));
+    let at = (Pos(vec![1, 1]), fg_model::formats::Row { file: FileId(7), row: 0 });
+    let (seen, new) = ((Key([1; 16]), at.clone()), (Key([2; 16]), (Pos(vec![1, 2]), at.1)));
+    let links = super::Links::default();
+    links.0.lock().unwrap().insert(
+        t,
+        super::Link {
+            base: None,
+            sides: vec![(job, vec![seen.clone(), new.clone()])],
+            gone: Default::default(),
+            schemas: vec![],
+            issued: 2,
+            finished: [0].into(),
+            through: tokio::sync::watch::channel(1).0,
+            failed: None,
+            closed: false,
+            _lock: None,
+        },
+    );
+    let mut hits = crate::validate::Hits::from([(t, vec![(job, vec![seen.clone()])])]);
+    links.context(&super::Tickets(vec![(t, 1)]), &mut hits, &mut Default::default());
+    let ids: Vec<_> = hits[&t].iter().flat_map(|(_, ids)| ids).map(|(k, _)| *k).collect();
+    assert_eq!(ids, vec![seen.0, new.0]);
+}
+
+#[tokio::test]
+async fn a_round_whose_store_stays_unavailable_fails_instead_of_refusing_forever() {
+    // The store answers every manifest PUT "unavailable" (its client's retries spent): a refusal
+    // would have the writer send the part again, round after round, so the part fails for good.
+    let r = Writer::new().await;
+    let faults = &r.store.faults;
+    let manifests = format!("tables/{}/_versions", r.t.0);
+    faults.inject(fg_testkit::Op::Put, &manifests, fg_testkit::Action::Unavailable);
+    r.send(2).await;
+    let got = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match r.publish.recv().await {
+                Ok(Some(m @ (fg_model::wire::Msg::Refused(_) | fg_model::wire::Msg::Failed(_)))) => return m,
+                Ok(Some(_)) => {}
+                other => panic!("the publish stream ended: {other:?}"),
+            }
+        }
+    });
+    let got = got.await.expect("an answer within 60 s");
+    faults.clear(&manifests);
+    assert!(matches!(got, fg_model::wire::Msg::Failed(_)), "{got:?}");
 }

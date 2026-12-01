@@ -11,8 +11,7 @@ use arrow_array::{BooleanArray, RecordBatch};
 use fg_model::ids::{FileId, Pos, PosRange, TableId};
 use fg_model::part::EdgeTime;
 use fg_model::record::File;
-use fg_model::wire::Notice;
-use fg_model::wire::{Mark, Msg};
+use fg_model::wire::{Mark, Msg, Notice};
 use fg_model::{Error, Result};
 use fg_store::objstore::Store;
 use futures::stream::BoxStream;
@@ -92,7 +91,8 @@ pub(crate) async fn deliver(
         let (at, blocked) = (std::time::Instant::now(), sink.held);
         drivers[i].event(ev.clone(), sink).await?;
         sink.target(drivers[i].writes());
-        let (held, rows) = (sink.held - blocked, rows(&ev.msg));
+        let rows = if let Msg::Rows { batch, .. } = &ev.msg { batch.num_rows() as u64 } else { 0 };
+        let held = sink.held - blocked;
         let e = clock(sink, ev.table);
         (e.rows_in, e.read) = (e.rows_in + rows, e.read + if from.is_none() { rows } else { 0 });
         e.saturated_us += micros(at.elapsed().saturating_sub(held));
@@ -136,10 +136,6 @@ pub(crate) fn starved(
 
 fn micros(d: Duration) -> u64 {
     d.as_micros().try_into().unwrap_or(u64::MAX)
-}
-
-fn rows(msg: &Msg) -> u64 {
-    if let Msg::Rows { batch, .. } = msg { batch.num_rows() as u64 } else { 0 }
 }
 
 /// Delivers the rows driver `from` wrote to a table another driver of the lease reads.
@@ -299,14 +295,6 @@ pub(crate) fn feed(
     // An input nothing follows ends after its rows (a call reads them in turn), the first too.
     let (closed, first_ends) =
         (edges.is_empty() && watch.is_none(), !edges.contains_key(&first) && !followed.contains(&first));
-    let m3g = lease.generation.0;
-    if std::env::var_os("FG_M3DBG").is_some() {
-        eprintln!(
-            "M3DBG feed g{m3g} closed {closed} first_ends {first_ends} watch {} edges {:?} followed {followed:?}",
-            watch.is_some(),
-            edges.keys().collect::<Vec<_>>()
-        );
-    }
     tokio::spawn(async move {
         let mut cursor: Option<Pos> = None;
         for (t, mut rows) in reads {
@@ -350,13 +338,7 @@ pub(crate) fn feed(
             return;
         }
         let edges = edges.into_iter().map(|(t, (cursor, edge))| (t, cursor, edge)).collect();
-        if std::env::var_os("FG_M3DBG").is_some() {
-            eprintln!("M3DBG feed g{m3g} read all");
-        }
-        merge::follow(edges, tx, watch).await;
-        if std::env::var_os("FG_M3DBG").is_some() {
-            eprintln!("M3DBG feed g{m3g} followed all");
-        }
+        merge::follow(edges, tx, watch).await
     });
     Ok((rx, (first, queue)))
 }

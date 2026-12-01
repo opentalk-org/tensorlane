@@ -145,3 +145,19 @@ fn past_the_cap_the_least_recently_used_bloom_filters_go() {
     let kept = ["a", "c", "d"].map(|run| blooms.get(run).is_some());
     assert_eq!((kept, blooms.bytes), ([true; 3], 30), "a run put again replaces its own filter");
 }
+
+#[tokio::test]
+async fn the_writer_of_a_fragment_checks_a_new_id_against_it_with_no_read() -> Result<()> {
+    let s = TempStore::default();
+    let ranges = DiskCache::open(&s.dir.path().join("writer"), 1 << 20)?;
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url)?.with_disk_cache(ranges);
+    let ids: ArrayRef = Arc::new(StringArray::from_iter_values((0..100).map(|i| format!("k{i}"))));
+    let pos: ArrayRef = Arc::new(Pos::to_arrow(&(0..100).map(|i| Pos(vec![i])).collect::<Vec<_>>()));
+    let rows = RecordBatch::try_from_iter([("_id", ids), ("_pos", pos)])?;
+    let fragment = crate::tables::write_fragment(&store, TableId(1), FileId(16), &rows).await?;
+    s.faults.take_requests();
+    let new = crate::tables::id_keys(&StringArray::from(vec!["new"]))?;
+    assert!(lookup::<fg_model::formats::Row>(&store, &[Run::from(&fragment)], &new).await?[0].is_none());
+    assert!(s.faults.take_requests().is_empty(), "an append's _id check reads nothing its writer wrote");
+    Ok(())
+}

@@ -294,13 +294,6 @@ async fn lease(
         },
         () = listen(&stream, (generation, live), notices, (control, answers)) => None,
     };
-    if std::env::var_os("FG_M3DBG").is_some() {
-        eprintln!(
-            "M3DBG node lease g{} out {:?}",
-            generation.0,
-            outcome.as_ref().map(|o| format!("{:?}", o.1))
-        );
-    }
     host.gens.lock().unwrap().remove(&generation);
     host.actors.close(generation);
     if let Some((last, outcome)) = outcome {

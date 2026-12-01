@@ -1,14 +1,15 @@
 use super::*;
 use crate::actor::Actor;
 use crate::chain::Start;
-use crate::range::tests::{Sunk, one, ret};
+use crate::range::tests::{Sunk, Worker, one, ret, rows, spec};
 use arrow_array::Int64Array;
 use fg_logic::ir::OpSpec;
 use fg_model::ids::Key;
+use fg_model::record::ChainKind;
 use fg_model::wire::{ActorCall, CallStats};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 /// One rank's process: it counts its inits, answers each actor call with its rank, and dies
@@ -102,4 +103,30 @@ async fn a_rank_above_zero_runs_each_call_and_logs_nothing() {
     let sunk = within(serve).await.unwrap().unwrap();
     assert!(sunk.0.is_empty() && sunk.1.is_empty(), "rank 0 alone logs");
     assert_eq!(inits.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_failed_rank_ends_its_lease_instead_of_retrying_in_its_process() {
+    for kind in [ChainKind::Group, ChainKind::Loop] {
+        failed_member_ends_its_lease(kind).await; // a loop's members restart together too
+    }
+}
+async fn failed_member_ends_its_lease(kind: ChainKind) {
+    let (w, mut s) = (Arc::new(Worker(Mutex::default(), Some(1), 1, false)), Sunk::default());
+    let mut spec = spec(3, false);
+    spec.kind = kind;
+    let mut r = Range::new(spec, w.clone(), Start::default());
+    r.feed(crate::chain::Event::Rows { input: 0, batch: rows(&[1]), file: FileId(101) }, &mut s)
+        .await
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    let e = loop {
+        assert!(Instant::now() < end, "the rank's death is seen");
+        match r.replies(&mut s, None).await {
+            Ok(_) => tokio::task::yield_now().await,
+            Err(e) => break e,
+        }
+    };
+    assert!(matches!(e, Error::Transient(_)), "{e}");
+    assert_eq!(w.0.lock().unwrap().len(), 1, "no second attempt in this lease");
 }

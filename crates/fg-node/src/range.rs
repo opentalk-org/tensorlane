@@ -338,6 +338,10 @@ impl Range {
         self.run = None;
         let lost = !matches!(e, Error::Failed(_)); // a loop member's raise is its own row error
         if self.spec.kind == ChainKind::Group || self.spec.kind == ChainKind::Loop && lost {
+            if self.spec.kind == ChainKind::Loop {
+                let open = self.chain.reopen(); // its closed links commit: the relet starts after them
+                (self.void(open, sink), sink.commit().await?);
+            }
             // Restarts whole, relet by the coordinator up to the op's retries (`groups::rank_failed`).
             return Err(Error::Transient(format!("a member of the group failed: {e}")));
         }

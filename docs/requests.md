@@ -199,7 +199,7 @@ One row per op shape, for `tests/test_requests_matrix.py` (docs/tests.md "Reques
 | `shape.live_join` | G2 P1 · 2 | read `t` ‖ `s` 1 → join → fragment 1 → manifest 1 | C2 G2 P2 | 3 / 5 | +1 vs plain: a manifest |
 | `shape.follow` | P2 · 2 | `append`: fragment 1 → manifest ‖ node reads the new fragment 1 → f → cell run 1 → records 1 | C1 G1 P5 | 4 / 5 | rows never pass the coordinator, so the node rereads the appended fragment (D5 refused). The minimum has the node read it once it lands, during the append's manifest PUT, which requires its derived part to commit only after the append does. |
 | `shape.by` | G1 P1 · 2 | read `t` 1 → 3 buckets in one process → fragment 1 → manifest ‖ records 1 | C2 G1 P4 | 3 / 5 | 100 rows fill one fragment, so buckets on a second node would add a fragment |
-| `shape.ranks` | G2 P2 · 2 | read `t` 1 → 2 ranks → a fragment per rank ‖ 1 → manifest ‖ records 1 | C2 G1 P5 | 3 / 5 | the group's node reads `t` once and deals rows `j mod N` |
+| `shape.ranks` | G2 P2 · 2 | read `t` 1 → 2 ranks in one lease → fragment 1 → manifest ‖ records 1 | C2 G1 P4 | 3 / 5 | the group's node reads `t` once, deals rows `j mod N`, and publishes the ranks' rows as one fragment |
 | `shape.batch` | G1 P1 · 2 | as `shape.row`; the OOM split happens in the worker at 0 requests | C2 G1 P4 | 3 / 5 | as `shape.row` |
 | `shape.blobs` | G4 P1 · 3 | read `b` 1 → 3 blob range GETs (256 KiB read-ahead) ‖ 1 → f → cell run 1 → records 1; embed: the blobs this process stored are in its disk cache, so no range GETs | C2 G1 P4 / C2 G4 P4 | 3 / 6 | `b` holds three 1 MiB `Path` blobs. Locations are in the row, so there is no probe (D3) |
 

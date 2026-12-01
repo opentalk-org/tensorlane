@@ -86,6 +86,20 @@ async fn slices(
     Ok(out)
 }
 
+/// The columns `names` write, each recipe as read (K19 `recipe_at`): with the streams it reads at
+/// their planned heads; none while one is not stored.
+fn read_at(plan: &crate::facts::Plan, names: &[Name]) -> Option<Vec<(String, Key)>> {
+    let read = |((c, r), n): ((String, Key), &Name)| {
+        let streams = fg_logic::keys::streams_at(plan.graph.nodes[n].params().values(), heads(plan))?;
+        Some((c, fg_logic::keys::recipe_at(r, &streams)))
+    };
+    crate::facts::columns_of(&plan.graph, names)?.into_iter().zip(names).map(read).collect()
+}
+
+fn heads(plan: &crate::facts::Plan) -> impl Fn(&str) -> Option<(TableId, u64)> + '_ {
+    |t| plan.heads.get(t).map(|h| (h.0, h.1.unwrap_or(0)))
+}
+
 /// The coverage rows of what a 1→N lease expanded whole.
 pub(crate) fn expanded(e: &fg_model::part::Expanded) -> Vec<Coverage> {
     let row = |&fragment| Coverage {
@@ -104,17 +118,18 @@ pub(crate) fn expanded(e: &fg_model::part::Expanded) -> Vec<Coverage> {
 /// covered, each 1→N input expanded at its Lance version now, each stream `resume::returned`.
 pub(crate) async fn unchanged(
     catalog: &Catalog,
-    graph: &GraphSpec,
+    plan: &crate::facts::Plan,
     (t, names): (TableId, &[Name]),
     run: &RunOptions,
 ) -> Result<bool> {
+    let graph = &plan.graph;
     let (mut columns, mut rows_ops, mut emptied) = (vec![], 0, false);
     for name in names {
-        let (rows, op, constants, over, params, node) = match (name, graph.nodes.get(name)) {
+        let (rows, op, constants, over, params) = match (name, graph.nodes.get(name)) {
             (
                 Name::Rows(rows),
-                Some(n @ Node::Rows { op, constants, over: Some(over), by: None, params, .. }),
-            ) => (rows, op, constants, over, params, n),
+                Some(Node::Rows { op, constants, over: Some(over), by: None, params, .. }),
+            ) => (rows, op, constants, over, params),
             (Name::Writer { source, .. }, _) if names.contains(&Name::Rows(source.clone())) => continue,
             (Name::Rows(_), Some(node @ Node::Rows { op, over: None, by: None, .. })) => {
                 // A loop member's chain is under its own table; it reads the other members' as they grow.
@@ -134,11 +149,8 @@ pub(crate) async fn unchanged(
                 continue;
             }
             (Name::Column { .. }, Some(Node::Column { .. })) => {
-                columns.extend(
-                    crate::facts::read_at(catalog, graph, std::slice::from_ref(name))
-                        .await?
-                        .unwrap_or_default(),
-                );
+                let Some(read) = read_at(plan, std::slice::from_ref(name)) else { return Ok(false) };
+                columns.extend(read);
                 continue;
             }
             _ => return Ok(false),
@@ -151,7 +163,9 @@ pub(crate) async fn unchanged(
         let Some(&(_, lance)) = lance.first() else { return Ok(false) };
         let kept = catalog.keeps(op.op_key).await?;
         let binding = fg_logic::keys::binding(params.values());
-        let Some(streams) = crate::facts::streams_at(catalog, node).await? else { return Ok(false) };
+        let Some(streams) = fg_logic::keys::streams_at(params.values(), heads(plan)) else {
+            return Ok(false);
+        };
         let recipe = |k: &Key| {
             fg_logic::keys::recipe_at(fg_logic::keys::recipe_key(k, &constants.0, &binding), &streams)
         };
@@ -348,10 +362,10 @@ impl crate::Shared {
         heads: &[(String, TableId, Option<u64>)],
         run: &RunOptions,
     ) -> Result<bool> {
-        if unchanged(&self.catalog, &plan.graph, (t, names), run).await? {
+        if unchanged(&self.catalog, plan, (t, names), run).await? {
             return Ok(true);
         }
-        let columns = crate::facts::read_at(&self.catalog, &plan.graph, names).await?;
+        let columns = read_at(plan, names);
         let head = heads.iter().find(|h| h.1 == t).and_then(|h| h.2);
         let (Some(columns), Some(head)) = (columns, head) else { return Ok(false) };
         let files = self.catalog.files(t, head).await?;

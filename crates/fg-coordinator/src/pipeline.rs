@@ -29,11 +29,11 @@ struct Link {
     sides: Vec<(JobId, Vec<(Key, At)>)>,
     gone: BTreeSet<RowAddr>,
     schemas: Vec<arrow_schema::Schema>,
-    /// Tickets issued; rounds finished (by ticket), each in order; whether one failed.
+    /// Tickets issued; rounds finished (by ticket), each in order; the first that failed.
     issued: u64,
     finished: BTreeSet<u64>,
     through: watch::Sender<u64>,
-    failed: bool,
+    failed: Option<u64>,
     /// No round joins it (a round that widens columns closes it).
     closed: bool,
     _lock: Option<OwnedMutexGuard<()>>,
@@ -62,7 +62,7 @@ impl Links {
             let staged = l.finished.len() as u64 + 1 >= l.issued && l.base.is_some();
             let waiting = locks.holders(*t) > 2; // the map's and the link's guard
             let room = (l.issued as usize - l.finished.len()) < DEPTH;
-            (staged && room && !l.failed && !l.closed && !waiting).then_some(*t)
+            (staged && room && l.failed.is_none() && !l.closed && !waiting).then_some(*t)
         };
         links.iter().filter_map(open).collect()
     }
@@ -83,7 +83,13 @@ impl Links {
             for (_, ids) in sides.iter_mut() {
                 ids.retain(|(_, (_, r))| !l.gone.contains(&RowAddr::new(r.file, r.row)));
             }
-            sides.extend(l.sides.iter().cloned());
+            // A round before it that recorded before the probe is in `hits` already.
+            let row = |(k, (p, r)): &(Key, At)| (*k, p.clone(), r.file, r.row);
+            let probed: BTreeSet<_> = sides.iter().flat_map(|(_, ids)| ids.iter().map(row)).collect();
+            for (job, ids) in &l.sides {
+                let ids: Vec<_> = ids.iter().filter(|x| !probed.contains(&row(x))).cloned().collect();
+                sides.extend((!ids.is_empty()).then_some((*job, ids)));
+            }
             let schemas = stored.get(&t).map(|s| s.as_ref().clone()).into_iter().chain(l.schemas.clone());
             if let Ok(merged) = arrow_schema::Schema::try_merge(schemas) {
                 stored.insert(t, std::sync::Arc::new(merged));
@@ -112,7 +118,7 @@ impl Links {
                 issued: 1,
                 finished: BTreeSet::new(),
                 through: watch::channel(0).0,
-                failed: false,
+                failed: None,
                 closed: false,
                 _lock: guards.remove(&t),
             });
@@ -143,7 +149,8 @@ impl Links {
         }
     }
 
-    /// Waits until every round before `tickets` finished; an error when one of them failed.
+    /// Waits until every round before `tickets` finished; an error when one of them failed (a later
+    /// round's failure leaves it be).
     pub async fn turn(&self, tickets: &Tickets) -> Result<()> {
         for &(t, k) in &tickets.0 {
             let Some(mut through) = self.0.lock().unwrap().get(&t).map(|l| l.through.subscribe()) else {
@@ -153,7 +160,7 @@ impl Links {
                 .wait_for(|done| *done >= k)
                 .await
                 .map_err(|_| Error::Failed("round chain closed".into()))?;
-            if self.0.lock().unwrap().get(&t).is_some_and(|l| l.failed) {
+            if self.0.lock().unwrap().get(&t).is_some_and(|l| l.failed.is_some_and(|f| f < k)) {
                 return Err(Error::Transient(format!("the round before it on table {} failed", t.0)));
             }
         }
@@ -166,7 +173,7 @@ impl Links {
         let mut links = self.0.lock().unwrap();
         for (t, k) in tickets.0 {
             let Some(l) = links.get_mut(&t) else { continue };
-            l.failed |= !ok;
+            l.failed = l.failed.into_iter().chain((!ok).then_some(k)).min();
             l.finished.insert(k);
             let through = (0..).find(|i| !l.finished.contains(i)).unwrap_or(0);
             l.through.send_replace(through);

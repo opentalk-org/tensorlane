@@ -51,6 +51,9 @@ pub(crate) fn remember<P: Payload>(store: &Store, path: &Path, start: u64, run: 
         for r in footer.ranges() {
             store.cache(path, start + r.start..start + r.end, &run[r.start as usize..r.end as usize]);
         }
+        let at = bloom_at(&footer); // read as one range, which the per-block cache keys miss
+        let bloom = Bytes::copy_from_slice(&run[at.start as usize..at.end as usize]);
+        store.blooms.lock().unwrap().put(name(path, start), bloom, BLOOMS);
     }
     store.footers.lock().unwrap().insert(name(path, start), footer);
     Ok(())

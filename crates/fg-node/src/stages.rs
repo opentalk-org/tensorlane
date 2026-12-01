@@ -122,14 +122,9 @@ pub(crate) fn stages(lease: &Lease, ir: &LeaseIr) -> Result<Vec<Stage>> {
 
 /// The streams `params` read, keyed at the versions the lease reads (K19).
 fn streams(lease: &Lease, params: &[(String, Param)]) -> Result<Vec<Key>> {
-    let stream = |p: &Param| match p {
-        Param::Stream { table, column, .. } => Some(match lease.heads.iter().find(|h| &h.0 == table) {
-            Some(h) => Ok(keys::stream_key_at(h.1, column.as_deref(), h.2.unwrap_or(0))),
-            None => Err(Error::Invalid(format!("the lease has no head of stream {table:?}"))),
-        }),
-        _ => None,
-    };
-    params.iter().filter_map(|(_, p)| stream(p)).collect()
+    let at = |t: &str| lease.heads.iter().find(|h| h.0 == t).map(|h| (h.1, h.2.unwrap_or(0)));
+    let streams = keys::streams_at(params.iter().map(|p| &p.1), at);
+    streams.ok_or_else(|| Error::Invalid("the lease has no head of a stream it reads".into()))
 }
 
 /// The 1→N op of a lease, if it runs one: a row-producing op over a driving table.

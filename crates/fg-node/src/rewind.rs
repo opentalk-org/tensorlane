@@ -45,6 +45,7 @@ impl Range {
     pub(super) async fn closed(&mut self, closed: Closed, sink: &mut dyn Sink) -> Result<()> {
         self.past.push(closed.link.clone());
         sink.put(Out::Link(closed.link));
+        sink.put(Out::Chain(self.chain.record(ChainStatus::Open))); // a relet resumes after the link
         self.void(closed.voids, sink);
         let running = self.run.is_some() && !self.spec.streams.is_empty();
         self.hold(closed.cutoff.map(if running { Cutoff::Running } else { Cutoff::Hashing }), sink).await
