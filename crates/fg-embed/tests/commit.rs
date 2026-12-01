@@ -287,7 +287,7 @@ async fn a_follow_view_over_fg_calls_started_before_any_call_takes_them() {
     eprintln!(
         "M4DBG calls {calls:?} seen {:?} jobs {:?}",
         seen().await,
-        e.sql("SELECT concat(CAST(id AS VARCHAR), ' ', status) FROM fg.jobs").await
+        e.sql("SELECT concat(coalesce(id, 'NULL'), ' ', _id) FROM fg.calls").await
     );
     eventually(DEADLINE, done).await;
     assert_eq!(e.sql("SELECT message FROM fg.errors").await, Vec::<String>::new());

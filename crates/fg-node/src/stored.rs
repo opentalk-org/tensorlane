@@ -237,7 +237,17 @@ impl ViewDriver {
         let msgs = match ev.msg {
             Msg::Rows { file, .. } => {
                 sink.read(&[file]);
-                self.view.event(k, ev.msg).await?
+                let out = self.view.event(k, ev.msg).await?;
+                eprintln!(
+                    "M4DBG view out {:?}",
+                    out.iter()
+                        .map(|m| match m {
+                            Msg::Rows { batch, .. } => format!("rows {}", batch.num_rows()),
+                            m => format!("{m:?}").chars().take(60).collect(),
+                        })
+                        .collect::<Vec<_>>()
+                );
+                out
             }
             Msg::Void(ranges) if ranges.is_empty() => vec![],
             Msg::Void(_) => return Err(df("a void of a view's input must carry the old rows (−1 rows)")),

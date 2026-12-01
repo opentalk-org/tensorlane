@@ -95,7 +95,11 @@ async fn live_join_waits_for_both_sides() {
     let of_r = |links: &fg_link::Faults| {
         links.held_on("publish/").into_iter().find(|s| s.ends_with(&format!("/{r}")))
     };
-    eventually(DEADLINE, async || of_r(&links).is_some()).await;
+    eventually(DEADLINE, async || {
+        eprintln!("PROBE held {:?} r {r} sent {}", links.held_on(""), links.sent("Lease"));
+        of_r(&links).is_some()
+    })
+    .await;
     let held = of_r(&links).unwrap();
     links.inject(&held, Fault::Hold);
     links.clear("publish/");

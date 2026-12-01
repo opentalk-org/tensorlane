@@ -319,8 +319,8 @@ pub fn error_rows(records: &RecordBatch, job: JobId, at: (i64, i64)) -> Result<R
 }
 
 /// Rows of system dataset `name` from records of job `job`: each stored column `records` holds
-/// (cast to the dataset's type), null where it holds none; `job` is `job`, `_id` comes from the
-/// records and `_pos` is `[block, i]` from `at = (block, first i)`.
+/// (cast to the dataset's type), null where it holds none; `job` is `job`, `_id` (and `fg.calls`'
+/// `id`) comes from the records and `_pos` is `[block, i]` from `at = (block, first i)`.
 pub fn dataset_rows(name: &str, records: &RecordBatch, job: JobId, at: (i64, i64)) -> Result<RecordBatch> {
     let n = records.num_rows();
     let ids =
@@ -331,7 +331,7 @@ pub fn dataset_rows(name: &str, records: &RecordBatch, job: JobId, at: (i64, i64
     for f in &fields {
         columns.push(match (f.name().as_str(), records.column_by_name(f.name())) {
             ("job", _) => Arc::new(StringArray::from_iter_values(std::iter::repeat_n(job.to_string(), n))),
-            ("_id", _) => lance::deps::datafusion::arrow::compute::cast(ids, &DataType::Utf8)?,
+            ("_id", _) | ("id", None) => lance::deps::datafusion::arrow::compute::cast(ids, &DataType::Utf8)?,
             ("_pos", _) => Arc::new(Pos::to_arrow(&pos)),
             (_, Some(c)) => lance::deps::datafusion::arrow::compute::cast(c, f.data_type())?,
             (_, None) => new_null_array(f.data_type(), n),
