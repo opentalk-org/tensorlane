@@ -12,13 +12,14 @@
 
 pub(crate) use crate::bucket::{Host, Reply, resumed};
 pub(crate) use crate::chain::{Event, Out, Sink, Spec, ipc, state};
-use crate::{chain::Chain, chain::Closed, chain::Start, records::error_row};
+use crate::{chain::Chain, chain::Start, records::error_row};
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
-use fg_model::part::{LinkRecord, ValueAt, ValueRecord};
+use fg_model::part::{ValueAt, ValueRecord};
 use fg_model::record::{ChainKind, ChainStatus};
 use fg_model::{Error, Result, formats::Loc, ids::Pos, wire::Call, wire::Input, wire::Msg};
 use pass::size;
+use rewind::Cutoff;
 use std::{collections::BTreeMap, collections::BTreeSet, collections::VecDeque, sync::Arc};
 use tokio::sync::{Notify, mpsc};
 
@@ -46,16 +47,6 @@ impl Drop for Run {
     fn drop(&mut self) {
         self.tasks.iter().for_each(|t| t.abort());
     }
-}
-
-/// A stored link that starts from the open link's state hits if it read the same rows. `Hashing`
-/// stops the call and hashes the input up to its spans (at the start, after a hit): a hit keeps it,
-/// a miss restarts from the last state. `Running` lets the call run and compares at its next
-/// checkpoint, so recomputed links run in one call; a hit keeps the stored link, not the new one.
-#[derive(Clone)]
-enum Cutoff {
-    Hashing(LinkRecord),
-    Running(LinkRecord),
 }
 
 /// The Range driver of one call.
@@ -153,7 +144,7 @@ impl Range {
     pub(super) async fn next(&mut self, ev: Event, sink: &mut dyn Sink) -> Result<()> {
         match (&self.cutoff, self.status) {
             (Some(Cutoff::Hashing(_)), _) => self.check(ev, sink).await,
-            (None, ChainStatus::Open) => self.send(ev, sink).await,
+            (_, ChainStatus::Open) => self.send(ev, sink).await,
             _ => Ok(()),
         }
     }
@@ -179,20 +170,6 @@ impl Range {
             Ok(()) => self.replies(sink, None).await.map(drop),
             Err(e) => self.failed(e, sink).await,
         }
-    }
-
-    /// Ends a cutoff check: a hit moves the chain on, a miss restarts from the last state.
-    pub(super) async fn decide(&mut self, sink: &mut dyn Sink) -> Result<()> {
-        let Some(Cutoff::Hashing(c)) = self.cutoff.take() else { panic!("checking a cutoff") };
-        let Ok((next, _)) = self.chain.check(&c) else { return self.restart(sink).await };
-        (self.cutoff, self.held) = (next.map(Cutoff::Hashing), Some((VecDeque::new(), 0)));
-        if c.state.is_none() {
-            self.done(ChainStatus::Returned, sink)?;
-        }
-        while self.cutoff.is_some() && self.spec.streams.is_empty() {
-            Box::pin(self.decide(sink)).await?;
-        }
-        Ok(())
     }
 
     /// Opens the call at the open link, with `__fg_resume` from the last state.
@@ -341,33 +318,6 @@ impl Range {
         Ok(())
     }
 
-    async fn closed(&mut self, closed: Closed, sink: &mut dyn Sink) -> Result<()> {
-        sink.put(Out::Link(closed.link));
-        self.void(closed.voids, sink);
-        let running = self.run.is_some() && !self.spec.streams.is_empty();
-        self.hold(closed.cutoff.map(if running { Cutoff::Running } else { Cutoff::Hashing }), sink).await
-    }
-
-    /// After a closed link, rows sent but not consumed belong to the next link: held for a replay
-    /// (past the hold read again from the store, with no cutoff check), or hashed under `Hashing`.
-    async fn hold(&mut self, cutoff: Option<Cutoff>, sink: &mut dyn Sink) -> Result<()> {
-        let Some(unread) = self.unread() else {
-            (self.cutoff, self.held) = (None, None);
-            return Ok(());
-        };
-        (self.cutoff, self.held) = (cutoff, Some((unread.clone(), unread.iter().map(size).sum())));
-        if let Some(Cutoff::Hashing(_)) = self.cutoff {
-            self.run = None;
-            for ev in unread {
-                Box::pin(self.next(ev, sink)).await?;
-            }
-            while self.cutoff.is_some() && self.spec.streams.is_empty() {
-                Box::pin(self.decide(sink)).await?;
-            }
-        }
-        Ok(())
-    }
-
     fn done(&mut self, status: ChainStatus, sink: &mut dyn Sink) -> Result<()> {
         let stale = self.chain.finish();
         self.void(stale, sink);
@@ -413,6 +363,8 @@ mod pass;
 #[cfg(test)]
 #[path = "tests/pass.rs"]
 mod pass_tests;
+#[path = "rewind.rs"]
+mod rewind;
 #[cfg(test)]
 #[path = "tests/range.rs"]
 pub(crate) mod tests;

@@ -136,3 +136,23 @@ async fn an_edit_round_carries_the_unrecorded_project_edits() {
     flush(&c.0).await.unwrap();
     assert_eq!(std::fs::read_dir(&log).map_or(0, |d| d.count()), 0, "the define's manifest holds them");
 }
+
+#[tokio::test]
+async fn unrecorded_edits_wait_one_commit_interval_more_for_a_due_round() {
+    use fg_store::reconcile::{CatalogEdit as E, PROJECT};
+    let (c, store) = crate::leases::tests::coordinator().await;
+    let log = store.dir.path().join("_catalog/edits");
+    let objects = || std::fs::read_dir(&log).map_or(0, |d| d.count());
+    let (token, _) = fg_store::auth::mint(fg_model::rpc::TokenKind::Client, None, &[], None);
+    defer(&c.0, vec![(PROJECT, E::Token(token))]).await.unwrap();
+    let mut grant = IdGrant::default();
+    grant.push(10..20);
+    c.0.intake.lock().unwrap().lease(GenId(1), JobId(1), grant);
+    c.0.intake.lock().unwrap().accept(crate::intake::tests::part(1, 7, 1, &[15])).unwrap();
+    c.0.blocks.unrecorded.lock().await.since = Some(std::time::Instant::now() - UNRECORDED_FOR);
+    flush_old(&c.0).await.unwrap();
+    assert_eq!(objects(), 0, "the round its parts are due in carries them");
+    c.0.intake.lock().unwrap().drop_pending(GenId(1));
+    flush_old(&c.0).await.unwrap();
+    assert_eq!(objects(), 1, "with no round due, the log takes them past the bound");
+}

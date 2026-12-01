@@ -29,9 +29,15 @@ async fn fence_steps() {
     c.0.fail(job, "again".into()).await;
     let Ok(Some(Msg::Fence(f))) = stream.recv().await else { panic!("a fence") };
     assert_eq!(f, Fence { generation, frontier: None });
-    publish.send(Msg::Part(Box::new(part(2)))).await.unwrap();
-    let Ok(Some(Msg::Refused(r))) = publish.recv().await else { panic!("a refusal") };
-    assert_eq!(r.seq, 2, "later parts are refused");
+    // The cancelled gen drains at the next round, which closes its publish stream: part 2 meets a
+    // refusal, or the close when the drain came first. Either way it is never queued.
+    let _ = publish.send(Msg::Part(Box::new(part(2)))).await;
+    match publish.recv().await {
+        Ok(Some(Msg::Refused(r))) => assert_eq!(r.seq, 2, "later parts are refused"),
+        Ok(None) | Err(_) => {}
+        other => panic!("a refusal or the close, not {other:?}"),
+    }
+    assert!(c.0.intake.lock().unwrap().received(generation).values().all(|s| *s < 2), "never queued");
     assert!(matches!(stream.recv().await, Ok(None)), "the drained lease closes, not relet");
 }
 

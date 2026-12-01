@@ -7,13 +7,14 @@
 
 use super::inbox::Writers;
 use crate::engine::Event;
-use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array, new_null_array};
+use crate::stored::untyped;
+use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array};
 use arrow_schema::{DataType, FieldRef, Schema};
-use datafusion::arrow::compute::{cast, interleave, take, take_record_batch};
+use datafusion::arrow::compute::{interleave, take, take_record_batch};
 use fg_model::Result;
 use fg_model::ids::{GenId, Pos, TableId};
 use fg_model::wire::{Hits, Mark, Msg};
-use fg_store::objstore::Store;
+use fg_store::{objstore::Store, schema};
 use lance::deps::datafusion;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
@@ -65,8 +66,8 @@ impl Edge {
         }
         for msg in &self.pending {
             let Msg::Rows { batch: live, .. } = msg else { continue };
-            for f in live.schema().fields().iter().filter(|f| *f.data_type() != DataType::Null) {
-                self.types.entry(f.name().clone()).or_insert_with(|| f.data_type().clone());
+            for f in live.schema().fields().iter().filter(|f| !f.name().starts_with('_')) {
+                learn(&mut self.types, f.name(), f.data_type())?;
             }
         }
         let at: HashMap<&Pos, usize> = pos.iter().enumerate().map(|(i, p)| (p, i)).collect();
@@ -85,7 +86,7 @@ impl Edge {
                         let rows = UInt32Array::from_iter_values(pairs.iter().map(|p| p.1));
                         let live =
                             RecordBatch::try_from_iter([(h.column.as_str(), take(&values, &rows, None)?)])?;
-                        self.types.entry(h.column.clone()).or_insert_with(|| values.data_type().clone());
+                        learn(&mut self.types, &h.column, values.data_type())?;
                         let pairs: Vec<(usize, usize)> =
                             pairs.iter().enumerate().map(|(j, p)| (p.0, j)).collect();
                         batch = set(&typed(batch, &self.types)?, &live, &pairs)?;
@@ -115,18 +116,28 @@ impl Edge {
     }
 }
 
-/// `held` with its untyped (all-NULL) columns that live rows gave a type in that type.
+/// Widens the type live rows gave `column` by `ty` (`[]` then `[1]`: `List(Null)`, then `List(Int64)`).
+fn learn(types: &mut HashMap<String, DataType>, column: &str, ty: &DataType) -> Result<()> {
+    let ty = match types.get(column) {
+        Some(had) => schema::widen(column, had, ty)?,
+        None => ty.clone(),
+    };
+    types.insert(column.to_string(), ty);
+    Ok(())
+}
+
+/// `held` with its untyped columns (all NULL, `[]`, `{}`) that live rows gave a type in that type.
 fn typed(held: RecordBatch, types: &HashMap<String, DataType>) -> Result<RecordBatch> {
     let schema = held.schema();
-    let untyped = |f: &FieldRef| (*f.data_type() == DataType::Null).then(|| types.get(f.name())).flatten();
-    if !schema.fields().iter().any(|f| untyped(f).is_some()) {
+    let to = |f: &FieldRef| untyped(f.data_type()).then(|| types.get(f.name())).flatten();
+    if !schema.fields().iter().any(|f| to(f).is_some()) {
         return Ok(held);
     }
     let (mut fields, mut columns) = (vec![], vec![]);
     for (f, c) in schema.fields().iter().zip(held.columns()) {
-        let ty = untyped(f).unwrap_or(f.data_type());
+        let ty = to(f).unwrap_or(f.data_type());
         fields.push(Arc::new(f.as_ref().clone().with_data_type(ty.clone())));
-        columns.push(if ty == f.data_type() { c.clone() } else { new_null_array(ty, held.num_rows()) });
+        columns.push(if ty == f.data_type() { c.clone() } else { schema::cast(f.name(), c, ty)? });
     }
     Ok(RecordBatch::try_new(Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())), columns)?)
 }
@@ -143,7 +154,7 @@ fn set(held: &RecordBatch, live: &RecordBatch, pairs: &[(usize, usize)]) -> Resu
         if field.name().starts_with('_') {
             continue; // system columns (`_pos`, `_id`, `_rowaddr`, `__fg_*`) are the reader's own
         }
-        let values = cast(values, columns[c].data_type())?;
+        let values = schema::cast(field.name(), values, columns[c].data_type())?;
         let mut take: Vec<(usize, usize)> = (0..held.num_rows()).map(|i| (0, i)).collect();
         pairs.iter().filter(|(_, j)| values.is_valid(*j)).for_each(|&(i, j)| take[i] = (1, j));
         let sources: [&dyn Array; 2] = [columns[c].as_ref(), values.as_ref()];

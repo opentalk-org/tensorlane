@@ -6,8 +6,7 @@
 //! change. An op whose every row failed fails the job; some failed rows make it partial. A job
 //! record that cannot be stored fails the job, and `wait` reports why.
 
-use crate::blocks::IdGrant;
-use crate::{Run, Shared, facts, preflight};
+use crate::{Run, Shared, blocks::IdGrant, facts, preflight};
 use fg_logic::ir::{LeaseIr, Name, Node};
 use fg_logic::refuse::PlanError;
 use fg_model::ids::{JobId, Key, TableId};
@@ -325,13 +324,14 @@ impl Shared {
                 }
             }
         }
-        // A target with nothing to do gets no lease, and its readers read it committed.
+        // A settled target gets no lease; readers read it, or a values-only lease's table, committed.
         let mut runs = vec![];
         for target in targets {
-            match self.settled(plan, (target.t, &target.names), &heads, &submit.options).await? {
-                true => drop(outputs.remove(&target.table)),
-                false => runs.push(target),
+            let settled = self.settled(plan, (target.t, &target.names), &heads, &submit.options).await?;
+            if settled || target.names.iter().all(|n| matches!(n, Name::Value(_))) {
+                outputs.remove(&target.table);
             }
+            runs.extend((!settled).then_some(target));
         }
         let mut grants = vec![];
         for Target { t, names, .. } in runs {

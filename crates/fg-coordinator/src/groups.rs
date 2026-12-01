@@ -213,28 +213,8 @@ impl Shared {
         Ok(())
     }
 
-    /// `fg cache gc`: each node removes its orphaned call directories and unused envs; the paths
-    /// each removed, by node, as JSON. A node that does not answer in a lease TTL is left out.
-    pub(crate) async fn cache_gc(&self) -> Result<String> {
-        let mut asked = vec![];
-        for (n, name, control) in self.controls() {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            self.node_gcs.lock().unwrap().insert(n, tx);
-            if control.send(Msg::Gc).await.is_ok() {
-                asked.push((name, rx));
-            }
-        }
-        let mut removed = serde_json::Map::new();
-        for (name, rx) in asked {
-            if let Ok(Ok(paths)) = tokio::time::timeout(self.config.lease_ttl, rx).await {
-                removed.insert(name, serde_json::from_str(&paths).unwrap_or_default());
-            }
-        }
-        Ok(serde_json::Value::Object(removed).to_string())
-    }
-
     /// Each node that said hello: its number, name and `node` stream.
-    fn controls(&self) -> Vec<(u64, String, Arc<fg_link::Stream>)> {
+    pub(crate) fn controls(&self) -> Vec<(u64, String, Arc<fg_link::Stream>)> {
         let fleet = self.fleet.lock().unwrap();
         let control =
             |(n, r): (&u64, &NodeRef)| Some((*n, r.hello.as_ref()?.node.clone(), r.control.clone()?));

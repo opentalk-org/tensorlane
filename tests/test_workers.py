@@ -46,8 +46,8 @@ def env_dir(root: Path, extra: str = "") -> Path:
 
 
 def envs_built(root: Path) -> list[Path]:
-    """The env directories nodes built under the test's `root`, wherever their node directory is
-    (a cluster node's is in its own HOME, beside the store, not under it)."""
+    """The env directories nodes built under the test's `root`: a cluster node's HOME and the
+    embed nodes' cache root (`XDG_CACHE_HOME`) are both in it."""
     return [e for e in root.rglob("envs/*") if (e / "bin" / "python").exists()]
 
 
@@ -137,10 +137,12 @@ def test_workers_run_the_client_python_version(p):
 
 @pytest.mark.cluster_only
 def test_saturated_local_worker_overflows_to_a_remote_one(p):
-    # `count` is the total across matching hosts; each process needs a whole node's CPU, so the
-    # second one cannot fit beside the first and lands on the other node.
+    # `count` is the total across matching hosts (workers.md); each process needs a whole node's
+    # CPU, so the second cannot fit beside the first and runs on the other node.
     cpu = min(r["cpu"] for r in p.sql("SELECT cpu FROM fg.nodes").to_pylist())
-    t = p.table("t", numbers(200))
+    rows = numbers(200)
+    t = p.table("t", rows[:100])
+    t.append(rows[100:])  # two fragments: leases split by fragment
     t["h"] = fg.op(slow)(t.x)
     p.worker("w", ops=["slow"], count=2, cpu=cpu, hosts="*")
     assert p.run(t.h).wait(120).status == "succeeded"

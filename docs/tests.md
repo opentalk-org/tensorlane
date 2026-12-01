@@ -156,7 +156,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_column_widens_with_its_rows_and_cells_in_one_version` — an int column widened to float: every fragment rewritten with the values cast, cells carried and deletes kept, in one version; a later float fragment and a filter on the column read it.
 - `an_empty_first_fragment_keeps_its_schema` — a table whose first commit is a fragment of no rows reads its columns.
 
-`crates/fg-embed/tests/commit.rs` — **185 lines**
+`crates/fg-embed/tests/commit.rs` — **194 lines**
 - `multi_table_round_commits_together` — parts for three tables pending in one round commit in one catalog transaction (one `committed` time); a reader sees all three heads or none; `FaultStore` sees the coordinator write manifests and deletion files only, never read table or blob bytes.
 - `stale_inflight_cell_after_update_is_never_visible` (§4 #4) — a cell computed for the old row lands on the deleted address and never shows in SQL or `p.get`.
 - `hit_reads_its_value_from_another_tables_file` — a key-map entry written for table A serves a hit for equal rows of table B, reading A's file by path.
@@ -351,13 +351,14 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_round_validates_only_while_it_holds_its_tables` (R1-4) — a round waits for an edit's table lock before its `_id` and type checks, and holds it through the commit.
 - `id_join_fails_same_job_duplicates_and_upserts_across_jobs` — the round's `_id` join: another job's committed id deletes its old row, the same job's fails the job with both positions, another job's id in the same round defers the later part.
 
-`crates/fg-coordinator/src/tests/blocks.rs` — **138 lines**
+`crates/fg-coordinator/src/tests/blocks.rs` — **158 lines**
 - `blocks_persist_before_grant_and_rise_across_runs` (§4 #27) — after a simulated crash no block is reused, and later runs sort after earlier ones.
 - `file_ids_never_collide_across_gens` (§4 #34) — per-gen id blocks start at 16, double to 1,024 and refill on acks without overlap.
 - `unrecorded_edits_reach_the_edit_log_within_their_bound_and_an_ack_waits_for_it` — a deferred edit makes no store request, then reaches `_catalog/edits/` once 1 s passed (not before); an admin edit is in the store when its call returns.
 - `a_run_bundle_uploads_while_its_leases_start_and_commits_wait_for_it` — a run's bundle of at most 1 MiB is located at once and uploads in the background; no commit starts before it lands.
 - `a_round_notice_carries_the_manifests_of_followed_tables_only` — a round's notice carries the manifest file of a table a `follow=True` lease reads, and none for a table no follow lease reads.
 - `an_edit_round_carries_the_unrecorded_project_edits` — a define's own round carries the project edits deferred before it (its client packs), so the edit log gets none.
+- `unrecorded_edits_wait_one_commit_interval_more_for_a_due_round` — past `UNRECORDED_FOR`, deferred edits stay out of the log while parts wait for a round, and go to it once none waits.
 
 `crates/fg-coordinator/src/tests/edits.rs` — **282 lines**
 - `a_define_that_raises_leaves_no_table` — a define checks its whole literal before it writes: a refused one leaves no table; an empty literal defines an empty table.
@@ -553,7 +554,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `fleet_tables_scope_by_token` — an org grant sees its org's projects, its own and fleet-wide nodes, and only its org's leases in `fg.nodes.leases`; an owner sees all.
 - `pending_recipes_override_one_query` — a pending `(table, column, op key)` reads that key's stored cells and null elsewhere for one query; nothing reaches the catalog.
 
-`crates/fg-coordinator/src/tests/leases.rs` — **387 lines**
+`crates/fg-coordinator/src/tests/leases.rs` — **394 lines**
 - `lease_generation_rules` — table: each relet gets a new gen; a stalled lease moves to an idle node; a node that stops reading is declared lost. Submit records the job's ops (`fg.ops`, `defined_in_job`) and the job of each recipe it defines.
 - `followers_reach_every_writer` (O-D5) — a writer's lease names the gens that follow its table, a follower's live input names its writers, and every held writer gets `Followers` when a follower is placed or released.
 - `every_table_a_lease_writes_reaches_its_followers` (O-D5, R29) — a loop lease gets `Followers` for its other table right after the lease, and again when that table gains a follower.
@@ -564,7 +565,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `a_view_follows_a_table_its_job_writes`, `a_follow_run_leases_with_follow_and_limit` — a view reading an in-job output gets it as a live input; `follow` and `limit` reach the lease.
 - `a_lease_reads_its_table_at_the_version_that_recorded_its_new_recipe` — a run defining a recipe leases its table at that metadata-only version, whose manifest the store holds.
 
-`crates/fg-coordinator/src/tests/fence.rs` — **179 lines**
+`crates/fg-coordinator/src/tests/fence.rs` — **185 lines**
 - `a_failed_start_records_its_failure_or_says_it_could_not` — a submit that fails as it starts writes its `fg.errors` row and job record, retried; a write that never lands is named in the error.
 - `fence_steps` — refuse later parts, fix the frontier at committed plus closable, relet only with no pending parts; cancel is a fence with no frontier.
 - `validation_error_fails_the_job_not_fenced` (§4 #45) — a duplicate id or type conflict fails the job once, and there is no relet loop.
@@ -724,13 +725,14 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `early_cutoff_keeps_later_links_and_their_rows` — an edit that leaves link k's state digest unchanged recomputes link k only; links after it hit and keep their rows and stamps.
 - `set_view_needs_no_commit_wait` — a set-based view over a live feed reads committed fragments and the spilled tail in one pass.
 
-`crates/fg-embed/tests/joins.rs` — **84 lines**
+`crates/fg-embed/tests/joins.rs` — **98 lines**
 - `fixed_side_join_spills_to_a_node_run` (§4 #22) — a fixed side larger than memory is spilled to a node-local key-map run and probed.
 - `live_join_waits_for_both_sides` — a join of two live inputs emits only matched rows, in order.
 
-`crates/fg-embed/tests/views.rs` — **116 lines**
+`crates/fg-embed/tests/views.rs` — **140 lines**
 - `a_view_reads_the_cells_its_job_computes` — a fresh column and a view reading it in one job: every view row has its cell, typed, in order (the view is granted before the writer).
 - `a_view_types_a_column_by_its_first_value` — a column whose first cells are all NULL (untyped) types the view by its first value, not NULL.
+- `a_view_types_a_list_column_by_its_first_item` — a list column whose first cells are all `[]` (`List(Null)`) types the view by its first item; the empty lists stay empty.
 - `a_view_reads_the_cell_an_update_recomputes` — an update drops a row's cell and re-inserts it in a later fragment; the next run's view takes the recomputed cell, though that fragment is read after the others.
 
 `crates/fg-embed/tests/oom.rs` — **122 lines**
@@ -822,9 +824,10 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `unreported_live_rows_keep_only_their_hashes` — rows sent to the worker and not yet reported read keep only a copy of their `_pos` and `__fg_h`, never the decoded rows they slice, so live rows within the hold are never read from the store.
 - `a_small_value_rides_its_record_with_no_blob` — a reduce's value of at most 4 KiB of IPC is held in its record (`ValueAt::Inline`); no blob is put.
 
-`crates/fg-node/src/tests/range.rs` — **354 lines**
+`crates/fg-node/src/tests/range.rs` — **371 lines**
 - `several_yields_before_each_checkpoint_close_one_link_per_checkpoint`, `an_edit_of_a_row_the_open_link_read_restarts_the_call_with_the_edited_row` (the edit's rows in their own column order), `a_failed_rank_ends_its_lease_instead_of_retrying_in_its_process`.
 - `range_driver_closes_links_and_restarts_after_one` — links close only at checkpoints, end of pass or end of input, never at batch boundaries; a restart in the job keeps its block, voids `[block, >k]` and continues at k+1. A run started after the stored returning link calls and voids nothing.
+- `recomputed_links_that_read_other_rows_run_in_one_call` — after a delete, each recomputed link ends at the state the next stored link starts from but reads other rows: the call runs on and compares at its next checkpoint (a hit keeps the stored link), one call for all of them.
 - `link_part_depends_on_everything_read` (§4 #8) — a link part names every live file its read ranges passed.
 - `retry_policy_by_split` — per-row failed rows retry up to `retries`; a stream restarts after its last committed link.
 
@@ -929,7 +932,7 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 - `a_multi_rank_actor_runs_each_call_on_every_rank_and_rank_zero_replies` — a `count=3` actor inits on every rank, rank 0's reply answers, and a dead rank breaks the group.
 - `an_idle_multi_rank_actor_restarts_every_rank_when_one_dies` — rank 0 dying while no call is in flight restarts both ranks at once.
 
-`crates/fg-coordinator/src/tests/groups.rs` — **175 lines**
+`crates/fg-coordinator/src/tests/groups.rs` — **176 lines**
 - `count_n_grants_all_slots_or_none` — with N−1 free slots nothing starts; blocks for all ranks come with the grant.
 - `count_member_fences_its_group` — fencing one rank fences all N.
 - `steals_spread_to_a_joining_node_and_empty_a_removed_one` — an idle node that joins takes half of a fragment-partitioned lease by steal (not a fence); `cluster rm` stops leasing to the node and steals what it holds, which goes out under new gens.
@@ -949,7 +952,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `gc_drops_removed_columns_and_their_cells` — switching back to the old recipe afterwards recomputes and never reads another recipe's value.
 - `fg_gc_and_project_rm_on_a_cluster` — `fg gc` applies retention on the coordinator; `fg project rm` removes a project and refuses one with running jobs.
 
-`tests/test_admin.py` — **416 lines**
+`tests/test_admin.py` — **268 lines**
 - `progress_shows_known_totals_before_prefetch` — 8,192 done of 23,112 known rows; unknown live totals stay NULL; rolling rates and ETA are filled.
 - `status_top_nodes_leases_errors_are_sql_views` — each command prints its view and `--json` equals the SQL it runs; `fg errors --group-by exception|dataset --limit N` groups failures.
 - `preflight_fails_before_launch` — a missing secret fails in < 1 s with no worker started; a removed working directory fails at preflight, not at env install.
@@ -959,9 +962,11 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `diagram_draws_without_running` — `p.diagram` returns boxes, edges, groups and two preview rows, starts no worker, marks current, data-behind and code-behind steps, and draws no CTE names; a 500-node graph takes under 1 s.
 - `fg_graph_and_fg_edges_show_what_a_job_ran` — job counters, steps that never ran, writers other scripts added, and `starved_s`, `saturated_s` and `blocked_s` that say where time went.
 - `edges_count_what_reruns_and_appends_read` — `fg.edges.read` is 0 for a rerun and the appended rows' count after an append.
+- `fuse_mount_serves_filename_reads` (`@requires_fuse`) — ffmpeg seeks and `mmap` go through the range path.
+
+`tests/test_admin_nodes.py` — **174 lines** (`@cluster_only`)
 - `joined_and_ssh_nodes_serve_jobs` — `fg cluster token` mints a join URI; `fg node join` with its CA pin adds a node and a wrong pin is refused; `fg cluster add ssh://` to a rootless sshd (its own host key, sessions in a temp HOME) installs and tunnels a node that serves a job, and `cluster rm` ends it.
 - `a_removed_node_cannot_join_again` — in a cluster with tokens, `fg cluster token` mints a node token into the URI; after `fg cluster rm` the node drains and leaves, and joining again with the same URI is refused as revoked.
-- `fuse_mount_serves_filename_reads` (`@requires_fuse`) — ffmpeg seeks and `mmap` go through the range path.
 - `fg_update_moves_the_cluster_version` — the owner-authorized update restarts the coordinator; nodes update after their work drains: from a wheel of the next patch version, the reply names it and the old coordinator, then every node and the coordinator run it and a job succeeds.
 
 `tests/test_control.py` — **227 lines** (cli.md "Required control surface"; `@cluster_only` except `fg cache gc`, cancel and progress)
@@ -1058,8 +1063,11 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `small_fragments_get_one_compaction_and_a_failed_one_is_not_retried` — two concurrent checks over 8+ small fragments lease one `Compact`, with no workers; once it failed, the table gets no other on its own.
 - `a_compaction_yields_to_a_user_lease_granted_over_its_fragments` — a compaction commits alone; a user lease granted over one of its fragments, or a job still planning on its table, makes it yield (its parts dropped); it is cancelled, not failed, so the table is compacted again once the lease ends.
 
-`crates/fg-coordinator/src/tests/preflight.rs` — **66 lines**
+`crates/fg-coordinator/src/tests/preflight.rs` — **38 lines**
 - `preflight_checks` — table: secret decryption, environment capacity (fail or warn), pinned working directories; all checks run in one pass before leasing, and a failing submit makes no job and no lease.
+
+`crates/fg-coordinator/src/tests/placement.rs` — **30 lines**
+- `a_count_reserves_each_process_and_spreads_over_nodes` — a lease reserves `count` × cpu (a rank lease one process); a count no node holds spreads over the fitting nodes, fewest leases first, capped at what they hold, none when no node holds one; fragments go to the shares in proportion, at least one each, and a region with too few fragments stays one part.
 
 `crates/fg-node/src/tests/gpu.rs` — **48 lines**
 - `device_refs_route_local_and_copy_otherwise` — table: a reader on the same machine gets the `DeviceRef`; a stored cell, a remote reader and SQL get the one host copy; a hit carries no ref; pins release on the last local release or on a reader's death; a dead producer turns an unopened ref into a transient error.

@@ -84,3 +84,22 @@ pub(crate) fn query(name: &str, m: &ArgMatches) -> Result<String> {
 pub(crate) fn array(lines: &str) -> String {
     format!("[{}]", lines.lines().filter(|l| !l.is_empty()).collect::<Vec<_>>().join(","))
 }
+
+/// A view command (views.rs): its query's rows; `fg top` on a terminal again every 2 s.
+pub(crate) async fn run((name, query, leaf): (&str, String, &ArgMatches)) -> Result<i32> {
+    use std::io::IsTerminal;
+    let json = leaf.get_flag("json");
+    let conn = crate::connect(leaf, false).await?;
+    loop {
+        let rpc = fg_model::rpc::Rpc::Sql { query: query.clone(), params: "null".into(), ir: None };
+        let (_, rows) = conn.rpc(rpc, vec![]).await?;
+        match json {
+            true => println!("{}", array(&crate::cli::rows(crate::cli::Format::Json, &rows)?)),
+            false => println!("{}", crate::cli::rows(crate::cli::Format::Table, &rows)?),
+        }
+        if name != "top" || json || !std::io::stdout().is_terminal() {
+            return Ok(0);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+}

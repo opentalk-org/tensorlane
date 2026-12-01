@@ -106,7 +106,7 @@ async fn schema(
     let first = files.iter().find(|f| f.id == f.fragment && f.retired.is_none()).map(|f| f.id);
     let (Some(v), Some(first)) = (lance, first) else { return Ok(None) };
     let s = fg_store::tables::fragment_schema(store, t, v, first, files, r, declared).await?;
-    Ok(Some(s).filter(|s| s.fields().iter().all(|f| f.data_type() != &DataType::Null)))
+    Ok(Some(s).filter(|s| s.fields().iter().all(|f| !crate::stored::untyped(f.data_type()))))
 }
 
 /// The copying writers a lease runs: each copies the rows of its source table into the lease's

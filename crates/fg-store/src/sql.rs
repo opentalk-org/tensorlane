@@ -203,7 +203,7 @@ pub(crate) async fn context_as(
             continue;
         };
         let text = rewrite(&view.sql, &Params::from_json(&view.params)?)?;
-        let plan = ctx.state().create_logical_plan(&text).await.ctx("sql")?;
+        let plan = crate::classify::with_pos(ctx.state().create_logical_plan(&text).await.ctx("sql")?)?;
         let table = Arc::new(datafusion::datasource::ViewTable::new(plan, Some(view.sql)));
         opened.lock().expect("not poisoned").insert(t.name.clone(), table);
     }

@@ -129,9 +129,9 @@ pub(crate) async fn unchanged(
             ) => (rows, op, constants, over, params),
             (Name::Writer { source, .. }, _) if names.contains(&Name::Rows(source.clone())) => continue,
             (Name::Rows(_), Some(node @ Node::Rows { op, over: None, by: None, .. })) => {
-                let hit =
-                    crate::resume::returned(catalog, (t, op.op_key, run.limit), &node.streams()).await?;
-                if refreshes(graph, std::slice::from_ref(name), run) || !hit {
+                let (key, refresh) =
+                    ((t, op.op_key, run.limit), refreshes(graph, std::slice::from_ref(name), run));
+                if refresh || !crate::resume::returned(catalog, key, &node.streams()).await? {
                     return Ok(false);
                 }
                 rows_ops += 1;
@@ -221,10 +221,9 @@ pub(crate) fn refreshes(graph: &GraphSpec, names: &[Name], run: &fg_model::rpc::
     names.iter().filter_map(op).any(named)
 }
 
-/// `submit` with each target column it names but does not define (a column reopened from another
-/// process) filled with its current recipe's node from the defining job's IR, and that job's bundle.
-/// A run whose ops come from two bundles (its own code and a stored recipe's) is refused naming the
-/// column: one job runs one bundle.
+/// `submit` with each target column it names but does not define (reopened from another process)
+/// filled with its current recipe's node from the defining job's IR, and that job's bundle. A run
+/// whose ops come from two bundles (its own and a stored recipe's) is refused naming the column.
 pub(crate) async fn stored_recipes(
     catalog: &Catalog,
     submit: &fg_model::rpc::Submit,

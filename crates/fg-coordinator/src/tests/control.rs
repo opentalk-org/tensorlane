@@ -266,10 +266,7 @@ async fn tokens_are_checked_minted_and_revoked() {
     c.control(Rpc::TokenRevoke { id }, vec![]).await.unwrap();
     assert!(auth::open(&stored().await, &secret).is_err(), "revoked");
     let update = async |v: &str| c.control(Rpc::Upgrade { version: v.into() }, vec![]).await.map(|a| a.reply);
-    let Ok(Reply::Json(now)) = update("latest").await else { panic!("the cluster's version") };
-    let now: serde_json::Value = serde_json::from_str(&now).unwrap();
-    assert_eq!(now["version"], crate::leases::VERSION, "the newest installed is the running one");
-    assert!(update("0.0.0-never").await.is_err(), "a version that is not installed fails");
+    assert!(update("latest").await.is_err(), "a project without `fg server` has no cluster to update");
 }
 
 #[tokio::test]
@@ -313,16 +310,8 @@ async fn retry_selection_and_doctor_checks() {
         );
     }
     let change = fg_store::tables::Change { table: t, files, deletes: vec![], job: Some(job) };
-    crate::blocks::commit_round(
-        &c.0.store,
-        &c.0.catalog,
-        &c.0.blocks,
-        &[change],
-        Default::default(),
-        &[t].into(),
-    )
-    .await
-    .unwrap();
+    let (cx, one) = ((&c.0.store, &c.0.catalog, &c.0.blocks), [t].into());
+    crate::blocks::commit_round(cx.0, cx.1, cx.2, &[change], Default::default(), &one).await.unwrap();
     let filter = Some("message LIKE 'x is%'".into());
     let retry = Rpc::Retry { job, only_errors: true, workers: Some(2), filter };
     let Reply::Job(again) = c.control(retry, vec![]).await.unwrap().reply else { panic!("a job") };

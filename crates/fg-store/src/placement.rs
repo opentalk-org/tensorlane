@@ -194,6 +194,13 @@ pub async fn route(store: &Store, t: TableId, location: &str) -> Result<()> {
     Ok(())
 }
 
+/// The directories at the top of `store`: a cluster store's project roots, among others.
+pub async fn dirs(store: &Store) -> Result<Vec<String>> {
+    let listed = store.lance().inner.list_with_delimiter(None).await;
+    let listed = listed.map_err(|e| Error::Failed(format!("store: {e}")))?;
+    Ok(listed.common_prefixes.iter().filter_map(|p| p.filename().map(str::to_owned)).collect())
+}
+
 /// The store `catalog` records for table `t`, if placed.
 pub async fn placed(catalog: &Catalog, t: TableId) -> Result<Option<String>> {
     Ok(catalog.tables().await?.into_iter().find(|x| x.id == t).and_then(|x| x.store))

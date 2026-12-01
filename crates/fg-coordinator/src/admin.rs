@@ -362,15 +362,24 @@ impl Shared {
         fleet.remove(&own.org, &own.name).await?;
         Ok(fg_model::wire::Reply::Done)
     }
-}
 
-/// `fg update VERSION`: the cluster's version and its coordinator's. The newest installed version
-/// is the running one, so `latest` and that version keep the cluster as it is; any other is
-/// refused (contracts.md §8: installing another version is not built).
-pub(crate) fn upgrade(version: &str) -> Result<String> {
-    let running = crate::leases::VERSION;
-    match version == "latest" || version == running {
-        true => Ok(serde_json::json!({"version": running, "coordinator": running}).to_string()),
-        false => Err(Error::Invalid(format!("fg {version} is not installed: the cluster runs {running}"))),
+    /// `fg cache gc`: each node removes its orphaned call directories and unused envs; the paths
+    /// each removed, by node, as JSON. A node that does not answer in a lease TTL is left out.
+    pub(crate) async fn cache_gc(&self) -> Result<String> {
+        let mut asked = vec![];
+        for (n, name, control) in self.controls() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.node_gcs.lock().unwrap().insert(n, tx);
+            if control.send(fg_model::wire::Msg::Gc).await.is_ok() {
+                asked.push((name, rx));
+            }
+        }
+        let mut removed = serde_json::Map::new();
+        for (name, rx) in asked {
+            if let Ok(Ok(paths)) = tokio::time::timeout(self.config.lease_ttl, rx).await {
+                removed.insert(name, serde_json::from_str(&paths).unwrap_or_default());
+            }
+        }
+        Ok(serde_json::Value::Object(removed).to_string())
     }
 }

@@ -23,6 +23,7 @@ use lance::deps::datafusion::catalog::TableProvider;
 use lance::deps::datafusion::common::Column;
 use lance::deps::datafusion::common::tree_node::{Transformed, TreeNode};
 use lance::deps::datafusion::datasource::file_format::options::ArrowReadOptions;
+use lance::deps::datafusion::execution::SendableRecordBatchStream;
 use lance::deps::datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use lance::deps::datafusion::logical_expr::{Expr, LogicalPlan, SortExpr};
 use lance::deps::datafusion::prelude::{SessionConfig, SessionContext};
@@ -193,19 +194,37 @@ impl Ordered {
         let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
         let path = self.path.to_str().ok_or_else(|| df("a non-UTF-8 spill path"))?;
         let rows = ctx.read_arrow(path, ArrowReadOptions::default()).await.map_err(df)?;
-        let stream = rows.sort(self.by).map_err(df)?.execute_stream().await.map_err(df)?;
-        let (block, mut next) = (self.block, 0i64);
-        Ok(stream
-            .map(move |b| {
-                let b = b.map_err(df)?;
-                let at: Vec<Pos> = (next..next + b.num_rows() as i64).map(|i| Pos(vec![block, i])).collect();
-                next += b.num_rows() as i64;
-                let k = b.schema().index_of(POS)?;
-                let mut columns = b.columns().to_vec();
-                columns[k] = Arc::new(Pos::to_arrow(&at)) as ArrayRef;
-                let b = RecordBatch::try_new(b.schema(), columns)?;
-                weighted(&b, &vec![1; b.num_rows()])
-            })
-            .boxed())
+        Ok(positioned(rows.sort(self.by).map_err(df)?.execute_stream().await.map_err(df)?, self.block))
     }
+}
+
+/// A view with no live input (it reads only pinned versions or system datasets), run whole at its
+/// end: its rows in query order.
+pub(crate) async fn whole(
+    ctx: &SessionContext,
+    sql: &str,
+    block: i64,
+) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+    Ok(positioned(ctx.sql(sql).await.map_err(df)?.execute_stream().await.map_err(df)?, block))
+}
+
+/// `rows` in order, each at `[block, i]` as its last column `_pos`, weighted +1.
+fn positioned(rows: SendableRecordBatchStream, block: i64) -> BoxStream<'static, Result<RecordBatch>> {
+    let mut next = 0i64;
+    rows.map(move |b| {
+        let b = b.map_err(df)?;
+        let at: Vec<Pos> = (next..next + b.num_rows() as i64).map(|i| Pos(vec![block, i])).collect();
+        next += b.num_rows() as i64;
+        let keep = |i: &usize| {
+            b.schema().field(*i).name() != POS && !b.schema().field(*i).name().starts_with("__fg_")
+        };
+        let data: Vec<usize> = (0..b.num_columns()).filter(keep).collect();
+        let b = b.project(&data)?;
+        let (mut fields, mut columns) = (b.schema().fields().to_vec(), b.columns().to_vec());
+        fields.push(Arc::new(Field::new(POS, fg_model::ids::pos_type(), false)));
+        columns.push(Arc::new(Pos::to_arrow(&at)) as ArrayRef);
+        let b = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)?;
+        weighted(&b, &vec![1; b.num_rows()])
+    })
+    .boxed()
 }

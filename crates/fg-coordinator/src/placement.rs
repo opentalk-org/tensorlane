@@ -22,19 +22,9 @@ pub fn bytes(text: &str) -> Option<u64> {
     let split = t.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(t.len());
     let (n, unit) = (t[..split].trim(), t[split..].to_ascii_uppercase());
     let n: f64 = if n.is_empty() { 0.0 } else { n.parse().ok()? };
-    let scale = match unit.as_str() {
-        "" | "B" => 1.0,
-        "KB" => 1e3,
-        "MB" => 1e6,
-        "GB" => 1e9,
-        "TB" => 1e12,
-        "KIB" => 1024.0,
-        "MIB" => 1024f64.powi(2),
-        "GIB" => 1024f64.powi(3),
-        "TIB" => 1024f64.powi(4),
-        _ => return None,
-    };
-    Some((n * scale) as u64)
+    let decimal = [("", 1.0), ("B", 1.0), ("KB", 1e3), ("MB", 1e6), ("GB", 1e9), ("TB", 1e12)];
+    let binary = [("KIB", 1), ("MIB", 2), ("GIB", 3), ("TIB", 4)].map(|(u, p)| (u, 1024f64.powi(p)));
+    Some((n * decimal.iter().chain(&binary).find(|u| u.0 == unit)?.1) as u64)
 }
 
 /// A host pattern: `*` matches any run of characters.

@@ -20,7 +20,7 @@ use fg_model::wire::{Ids as IdsMsg, Part};
 use fg_model::{Error, Result};
 use fg_store::keymap::{self, Run};
 use fg_store::{catalog::Catalog, objstore::Store, tables};
-use lance::deps::datafusion::arrow::util::display::array_value_to_string;
+use lance::deps::datafusion::{arrow::util::display::array_value_to_string, common::TableReference as Named};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Where an `_id` row is: its position (evidence; empty for a committed row) and its address.
@@ -216,7 +216,7 @@ pub(crate) async fn typed(
     }
     let schema = async || {
         let ctx = fg_store::sql::context(store, catalog).await?;
-        let named = lance::deps::datafusion::common::TableReference::bare(table); // as written
+        let named = if table.starts_with("fg.") { Named::from(table) } else { Named::bare(table) }; // as written
         let provider =
             ctx.table_provider(named).await.map_err(|e| Error::Failed(format!("table {table}: {e}")));
         Ok::<_, Error>(provider?.schema())

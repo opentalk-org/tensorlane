@@ -4,7 +4,7 @@ use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray, cast::AsArray}
 use fg_embed::{Config, Embed};
 use fg_link::Fault;
 use fg_logic::ir::GraphSpec;
-use fg_model::record::JobState;
+use fg_model::{record::JobState, rpc::Rpc};
 use fg_store::{catalog::Catalog, objstore::Store};
 use fg_testkit::{TempStore, eventually};
 use std::{sync::Arc, time::Duration};
@@ -26,6 +26,20 @@ fn rows(ids: impl Iterator<Item = String>, xs: impl Iterator<Item = i64>) -> Rec
     RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap()
 }
 
+/// Lists table `table` as written by `source`, as `p.table(table, source)` does: the writer's rank
+/// is fixed at its definition.
+async fn write(p: &Embed, g: &mut GraphSpec, table: &str, source: &str) {
+    let (table, source) = (table.to_string(), source.to_string());
+    let define = Rpc::DefineWriter {
+        table: table.clone(),
+        source: source.clone(),
+        column: None,
+        options: Default::default(),
+    };
+    p.rpc(define, vec![]).await.unwrap();
+    g.write(&table, &source);
+}
+
 async fn texts(p: &Embed, q: &str) -> Vec<String> {
     let batches = p.sql(q).await.unwrap();
     let col = |b: &RecordBatch| -> Vec<String> {
@@ -45,7 +59,7 @@ async fn fixed_side_join_spills_to_a_node_run() {
     p.define("names", rows((0..n).map(|i| format!("k{i}")), 0..n)).await.unwrap();
     p.define("src", rows((0..1000).map(|i| format!("e{i}")), (0..1000).map(|i| i * 197 % n))).await.unwrap();
     let mut g = GraphSpec::default();
-    g.write("events", "src");
+    write(&p, &mut g, "events", "src").await;
     let sql = "SELECT e._id, n.x AS name FROM events e JOIN names n ON n._id = concat('k', e.x)";
     g.view("joined", sql);
     let job = p.run(&g).await.unwrap();
@@ -67,8 +81,8 @@ async fn live_join_waits_for_both_sides() {
     p.define("a", rows(["1", "2", "3", "4"].map(String::from).into_iter(), 1..5)).await.unwrap();
     p.define("b", rows(["4", "2", "9"].map(String::from).into_iter(), 10..13)).await.unwrap();
     let mut g = GraphSpec::default();
-    g.write("l", "a");
-    g.write("r", "b");
+    write(&p, &mut g, "l", "a").await;
+    write(&p, &mut g, "r", "b").await;
     g.view("j", "SELECT l._id, l.x + r.x AS s FROM l JOIN r ON l._id = r._id");
     // While r's rows cannot commit, no row of j can either: an l row alone is never emitted.
     p.links().inject("publish/r/", Fault::Hold);

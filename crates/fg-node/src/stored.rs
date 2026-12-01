@@ -50,7 +50,7 @@ impl LazyView {
     /// Builds the view once every live input has a schema with every column typed (`force`: or
     /// untyped ones, all-NULL so far); returns the held events to replay.
     pub(crate) async fn build(&mut self, force: bool) -> Result<Vec<Event>> {
-        let typed = |s: &SchemaRef| force || s.fields().iter().all(|f| *f.data_type() != DataType::Null);
+        let typed = |s: &SchemaRef| force || s.fields().iter().all(|f| !untyped(f.data_type()));
         let Some(p) = self.pending.take_if(|p| p.live.iter().all(|l| l.1.as_ref().is_some_and(typed))) else {
             return Ok(vec![]);
         };
@@ -68,6 +68,7 @@ impl LazyView {
         };
         let mut driver = ViewDriver::new(view, self.tables.clone(), &p.spill, before);
         driver.ordered = ordered;
+        driver.alone = self.tables.is_empty().then(|| (p.ctx.clone(), p.sql.clone(), p.block));
         self.built = Some(driver);
         Ok(p.held.0)
     }
@@ -85,9 +86,9 @@ impl LazyView {
                 (None, Msg::Mark(Mark::End)) => Some(ids()),
                 _ => None,
             };
-            // A column with no value yet (all NULL) takes the type later rows give it.
+            // A column with no value yet (all NULL, `[]`, `{}`) takes the type later rows give it.
             p.live[k].1 = match (p.live[k].1.take(), schema) {
-                (Some(old), Some(new)) => Some(retyped(&old, &new)),
+                (Some(old), Some(new)) => Some(retyped(&old, &new)?),
                 (old, new) => old.or(new),
             };
             p.held.1 += rows.map_or(0, |b| b.get_array_memory_size());
@@ -109,16 +110,27 @@ impl LazyView {
     }
 }
 
-/// `old` with its untyped (Null) columns in the types `new` gives them.
-fn retyped(old: &SchemaRef, new: &SchemaRef) -> SchemaRef {
-    let field = |f: &FieldRef| match (f.data_type(), new.field_with_name(f.name())) {
-        (DataType::Null, Ok(n)) => Arc::new(f.as_ref().clone().with_data_type(n.data_type().clone())),
-        _ => f.clone(),
+/// Whether `t` still lacks a type somewhere: `Null`, or a list or struct of only that (`[]`, `{}`).
+pub(crate) fn untyped(t: &DataType) -> bool {
+    match t {
+        DataType::Null => true,
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => untyped(f.data_type()),
+        DataType::Struct(fields) => fields.is_empty() || fields.iter().any(|f| untyped(f.data_type())),
+        _ => false,
+    }
+}
+
+/// `old` with its untyped columns widened by the types `new` gives them.
+fn retyped(old: &SchemaRef, new: &SchemaRef) -> Result<SchemaRef> {
+    let field = |f: &FieldRef| match new.field_with_name(f.name()) {
+        Ok(n) if untyped(f.data_type()) => {
+            let ty = fg_store::schema::widen(f.name(), f.data_type(), n.data_type())?;
+            Ok(Arc::new(f.as_ref().clone().with_data_type(ty)))
+        }
+        _ => Ok(f.clone()),
     };
-    Arc::new(Schema::new_with_metadata(
-        old.fields().iter().map(field).collect::<Vec<_>>(),
-        old.metadata().clone(),
-    ))
+    let fields = old.fields().iter().map(field).collect::<Result<Vec<_>>>()?;
+    Ok(Arc::new(Schema::new_with_metadata(fields, old.metadata().clone())))
 }
 
 impl Driver for LazyView {
@@ -171,12 +183,14 @@ pub(crate) struct ViewDriver {
     before: Option<Before>,
     /// A finite `ORDER BY` view's rows, held until its end.
     ordered: Option<Ordered>,
+    /// A view with no live input: its SQL, run whole at its end over the fixed sides in `ctx`.
+    alone: Option<(lance::deps::datafusion::prelude::SessionContext, String, i64)>,
 }
 
 impl ViewDriver {
     pub(crate) fn new(view: View, tables: Vec<TableId>, spill: &Spill, before: Option<Before>) -> ViewDriver {
         let (written, empty) = (Keyed::new(spill, "written"), before.is_none());
-        ViewDriver { view, tables, written, empty, before, ordered: None }
+        ViewDriver { view, tables, written, empty, before, ordered: None, alone: None }
     }
 
     pub(crate) async fn on(&mut self, ev: Event, sink: &mut Sink) -> Result<()> {
@@ -248,6 +262,7 @@ impl ViewDriver {
         if plus.num_rows() == 0 {
             return Ok(None);
         }
+        self.once(&plus).await?;
         let data: Vec<usize> =
             (0..plus.num_columns()).filter(|&i| plus.schema().field(i).name() != WEIGHT).collect();
         let mut stored = plus.project(&data)?;
@@ -269,6 +284,23 @@ impl ViewDriver {
         self.written.insert(&keys_of(ids.as_ref())?, &index).await?;
         Ok(Some((file, stored)))
     }
+
+    /// Fails when an `_id` of the +1 rows `plus` is written twice: within them, or held already.
+    async fn once(&self, plus: &RecordBatch) -> Result<()> {
+        let ids = plus.column_by_name("_id").expect("selected");
+        let keys = keys_of(ids.as_ref())?;
+        let mut seen = std::collections::HashSet::new();
+        let twice =
+            weights(plus)?.iter().zip(&keys).position(|(w, k)| *w > 1 || k.is_some_and(|k| !seen.insert(k)));
+        let held = self.written.probe(&keys).await?.filter(|b| b.num_rows() > 0);
+        let named = match (twice, held) {
+            (Some(i), _) => (ids.clone(), i),
+            (None, Some(at)) => (at.column(0).clone(), 0),
+            (None, None) => return Ok(()),
+        };
+        let id = lance::deps::datafusion::arrow::util::display::array_value_to_string(&named.0, named.1)?;
+        Err(df(format!("_id {id} written twice")))
+    }
 }
 
 impl Driver for ViewDriver {
@@ -283,8 +315,12 @@ impl Driver for ViewDriver {
     }
     fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            if let Some(ordered) = self.ordered.take() {
-                let mut rows = ordered.sorted().await?;
+            let rows = match (self.alone.take(), self.ordered.take()) {
+                (Some((ctx, sql, block)), _) => Some(crate::finite::whole(&ctx, &sql, block).await?),
+                (None, Some(ordered)) => Some(ordered.sorted().await?),
+                (None, None) => None,
+            };
+            if let Some(mut rows) = rows {
                 while let Some(batch) = rows.next().await {
                     self.emit(Msg::Rows { batch: batch?, file: FileId(0) }, sink).await?;
                 }

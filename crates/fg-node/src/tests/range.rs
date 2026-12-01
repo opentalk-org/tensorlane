@@ -4,6 +4,7 @@ use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray, Int64Array, LargeBinary
 use arrow_array::{cast::AsArray, types::Int64Type};
 use fg_logic::ir::OpSpec;
 use fg_model::ids::{FileId, Key, Pos, PosRange, TableId};
+use fg_model::part::LinkRecord;
 use fg_model::record::ChainKind;
 use fg_model::wire::{CallStats, Checkpoint, Init, Mark, Pass, Return, Yield};
 use futures::future::BoxFuture;
@@ -316,7 +317,8 @@ async fn range_driver_closes_links_and_restarts_after_one() {
     assert_eq!(pos[3..], [[7, 1, 1], [7, 2, 0], [7, 2, 0], [7, 2, 1]].map(Vec::from), "link 2 again");
     assert_eq!(w.0.lock().unwrap()[1].args.column(1).as_binary::<i64>().value(0), 4i64.to_le_bytes());
     // A later run from link 0 over the same rows hits every stored link (the first one too)
-    // without a call; with `refresh` it recomputes link 0 to the same state, then the rest hit.
+    // without a call; with `refresh` it recomputes link 0 to the same state, then link 1, which
+    // hits at its checkpoint, and the rest hit without a call.
     // Fed in one batch, each stored link reads only the rows up to its spans; a link whose rows
     // passed the hold still checks the next one.
     let one = pass::size(&Event::Rows { input: 0, batch: rows(&[1]), file: FileId(0) });
@@ -329,7 +331,8 @@ async fn range_driver_closes_links_and_restarts_after_one() {
         );
         let again = run(&w, from_0, 1, (chunk, hold, refresh)).await;
         assert_eq!((again.links().len(), w.0.lock().unwrap().len()), (refresh as usize, refresh as usize));
-        assert_eq!(again.outs("Void").len(), refresh as usize * 2, "stored link 0's rows go only on refresh");
+        // On refresh stored link 0's rows go, and so do link 1's recomputed ones (the stored link hits).
+        assert_eq!(again.outs("Void").len(), refresh as usize * 4, "stored link 0's rows go only on refresh");
         assert!(again.outs("Chain")[0].contains("Returned"));
         assert_eq!(again.outs("Calls").len(), refresh as usize, "no call ran, so no fg.calls record");
     }
@@ -351,4 +354,18 @@ async fn retry_policy_by_split() {
     let s = run(&w, Start::default(), 3, (1, HOLD, false)).await;
     assert_eq!((s.links().len(), w.0.lock().unwrap().len(), s.outs("Error").len()), (1, 2, 1));
     assert!(s.outs("Chain")[0].contains("Failed"));
+}
+#[tokio::test]
+async fn recomputed_links_that_read_other_rows_run_in_one_call() {
+    // Row 3 was deleted: link 1 starts again after link 0. Each recomputed link ends at the state
+    // the next stored link starts from but reads other rows, so the next is compared, not hashed.
+    let key = Start { call_key: Key([1; 16]), block: 7, ..Start::default() };
+    let links = run(&Arc::new(Worker::default()), key.clone(), 0, (6, HOLD, false)).await.links();
+    let (w, mut s) = (Arc::new(Worker::default()), Sunk::default());
+    let mut r = Range::new(spec(0, false), w.clone(), Start { from: 1, links, ..key });
+    r.feed(Event::Rows { input: 0, batch: rows(&[4, 5, 6]), file: FileId(106) }, &mut s).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), r.finish(&mut s)).await.expect("it returns").unwrap();
+    assert_eq!(w.0.lock().unwrap().len(), 1, "one call, not one per recomputed link");
+    let ys: Vec<i64> = s.0.iter().map(|b| b["y"].as_primitive::<Int64Type>().value(0)).collect();
+    assert_eq!(ys, [40, 50, 60]);
 }

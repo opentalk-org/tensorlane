@@ -65,8 +65,7 @@ impl Config {
         let home = PathBuf::from(var("HOME").unwrap_or_default());
         let fallback = || home.join(".fieldgraph").join(name).display().to_string();
         let location = store.map_or_else(fallback, str::to_owned);
-        let cache = var("XDG_CACHE_HOME").map_or_else(|| home.join(".cache"), PathBuf::from);
-        let cache = cache.join("fieldgraph").join(name);
+        let cache = cache_root().join("fieldgraph").join(name);
         std::fs::create_dir_all(&cache).map_err(|e| Error::Failed(format!("{}: {e}", cache.display())))?;
         if var("FG_NO_REGISTRY").as_deref() != Some("1") {
             let (path, line) = (home.join(".fieldgraph/projects"), format!("{name}\t{location}"));
@@ -95,9 +94,7 @@ impl Config {
                 let endpoints = std::env::vars().filter(|(k, _)| k.contains("ENDPOINT"));
                 let hash =
                     hash(format!("{location} {:?}", endpoints.collect::<std::collections::BTreeMap<_, _>>()));
-                let cache = std::env::var("XDG_CACHE_HOME").map(PathBuf::from);
-                let home = || PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache");
-                let dir = cache.unwrap_or_else(|_| home()).join("fieldgraph").join(format!("{hash:016x}"));
+                let dir = cache_root().join("fieldgraph").join(format!("{hash:016x}"));
                 // Range reads of a remote store (Bloom blocks, key-map pages, data) stay on disk.
                 let budget = fg_model::Config::from_env(Mode::Normal, |k| std::env::var(k).ok())?.disk_cache;
                 let ranges = fg_store::objstore::DiskCache::open(&dir.join("ranges"), budget)?;
@@ -126,6 +123,12 @@ struct Opener {
     host: Mutex<Option<Host>>,
 }
 
+/// This machine's cache: `$XDG_CACHE_HOME`, else `~/.cache`.
+fn cache_root() -> PathBuf {
+    let home = || PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache");
+    std::env::var("XDG_CACHE_HOME").map_or_else(|_| home(), PathBuf::from)
+}
+
 /// What the hosting process runs: the coordinator, its nodes, and the socket's accept loop.
 struct Host {
     nodes: Vec<Faults>,
@@ -135,8 +138,9 @@ struct Host {
     /// The links of the processes that dialed it, and their serving tasks.
     dialers: Arc<Mutex<Vec<(fg_link::Watch, AbortHandle)>>>,
     runtime: tokio::runtime::Handle,
-    /// The nodes' envs, bundles and temporary directories.
-    dir: PathBuf,
+    /// The nodes' envs, bundles and call directories (under the cache root), and their sockets
+    /// (in the temp directory: a socket path is at most 108 bytes).
+    dirs: [PathBuf; 2],
 }
 
 impl Drop for Host {
@@ -152,7 +156,7 @@ impl Drop for Host {
         }
         dialers.iter().for_each(|d| d.1.abort());
         self.tasks.iter().for_each(AbortHandle::abort);
-        let _ = std::fs::remove_dir_all(&self.dir);
+        self.dirs.iter().for_each(|d| drop(std::fs::remove_dir_all(d)));
     }
 }
 
@@ -281,10 +285,14 @@ impl Opener {
         let beat = Duration::from_millis(200);
         let c_config = fg_coordinator::Config { commit_interval, window: WINDOW, beat, lease_ttl: beat * 3 };
         let c = Coordinator::open(store.clone(), catalog, c_config).await?;
-        let dir = std::env::temp_dir().join(format!("fg-embed-{}-{}", std::process::id(), nonce()));
+        let run = format!("{}-{}", std::process::id(), nonce());
+        let dir = cache_root().join("fieldgraph").join("embed").join(&run);
+        let sockets = std::env::temp_dir().join(format!("fg-embed-{run}"));
+        std::fs::create_dir_all(&sockets)
+            .map_err(|e| Error::Failed(format!("{}: {e}", sockets.display())))?;
         let (dialers, runtime) = (Arc::default(), tokio::runtime::Handle::current());
-        let mut host =
-            Host { nodes: vec![], tasks: vec![], socket: None, dialers, runtime, dir: dir.clone() };
+        let dirs = [dir.clone(), sockets.clone()];
+        let mut host = Host { nodes: vec![], tasks: vec![], socket: None, dialers, runtime, dirs };
         let mut runtime = fg_model::Config::from_env(Mode::Normal, |k| std::env::var(k).ok())?;
         runtime.commit_interval = commit_interval;
         for i in 0..nodes.max(1) {
@@ -294,7 +302,7 @@ impl Opener {
             config.id = format!("embed-{i}");
             let mkdir = |e: std::io::Error| Error::Failed(format!("{}: {e}", config.dir.display()));
             std::fs::create_dir_all(&config.dir).map_err(mkdir)?;
-            let peers = Listener::bind(&config.dir.join("data.sock"), Carrier::Memfd).await?;
+            let peers = Listener::bind(&sockets.join(format!("node-{i}.sock")), Carrier::Memfd).await?;
             let node = Arc::new(Node::new(config)?);
             let (to_node, to_coordinator) = fg_link::pair(Carrier::Mem(faults.clone())).await?;
             host.spawn(node.clone().serve_data(peers));

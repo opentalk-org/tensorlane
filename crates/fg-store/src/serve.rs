@@ -81,6 +81,8 @@ pub trait Fleet: Send + Sync + std::fmt::Debug {
     fn join(&self) -> BoxFuture<'_, Result<String>>;
     /// Stops admitting the node whose certificate's common name is `cert` (`fg cluster rm`).
     fn forget<'a>(&'a self, cert: &'a str) -> BoxFuture<'a, Result<()>>;
+    /// `fg update VERSION`: installs it, then the cluster restarts on it.
+    fn update<'a>(&'a self, version: &'a str) -> BoxFuture<'a, Result<String>>;
 }
 
 /// Runs `q` for `grant`, streaming its batches; `leases` are the coordinator's live ones. A

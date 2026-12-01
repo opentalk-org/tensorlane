@@ -30,6 +30,11 @@ fn reply(reply: Reply) -> Answer {
     Ok(ControlAnswer { reply, rows: vec![] })
 }
 
+/// The cluster of `fg server`: join URIs and updates are its.
+fn fleet(s: &Shared) -> Result<&Arc<dyn fg_store::serve::Fleet>> {
+    s.projects.get().ok_or_else(|| Error::Invalid("this needs a cluster (`fg server`)".into()))
+}
+
 fn rows(rows: Vec<RecordBatch>) -> Answer {
     Ok(ControlAnswer { reply: Reply::Done, rows })
 }
@@ -269,7 +274,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, mut batches: Vec<RecordBa
             s.scale_workers(&name, 0).await?;
             reply(Reply::Done)
         }
-        Rpc::Upgrade { version } => reply(Reply::Json(crate::admin::upgrade(&version)?)),
+        Rpc::Upgrade { version } => reply(Reply::Json(fleet(s)?.update(&version).await?)),
         Rpc::Progress { job } => rows(vec![s.progress(job).await]),
         Rpc::Diagram { ir } => {
             let plan = crate::facts::plan(&s.store, &s.catalog, &s.facts, &ir, &Default::default()).await?;
@@ -296,11 +301,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, mut batches: Vec<RecordBa
             s.scale_workers(&name, count).await?;
             reply(Reply::Done)
         }
-        Rpc::ClusterToken => {
-            let fleet =
-                s.projects.get().ok_or_else(|| Error::Invalid("a join token needs `fg server`".into()))?;
-            reply(Reply::Json(fleet.join().await?))
-        }
+        Rpc::ClusterToken => reply(Reply::Json(fleet(s)?.join().await?)),
     }
 }
 

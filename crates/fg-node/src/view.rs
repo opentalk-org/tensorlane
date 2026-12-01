@@ -21,7 +21,6 @@ use fg_model::Result;
 use fg_model::ids::Pos;
 use fg_model::wire::{Mark, Msg};
 use futures::stream::StreamExt;
-use lance::deps::datafusion::arrow::compute::cast;
 use lance::deps::datafusion::common::TableReference;
 use lance::deps::datafusion::prelude::SessionContext;
 use std::sync::Arc;
@@ -182,7 +181,7 @@ impl View {
 fn conform(delta: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     let column = |f: &Arc<Field>| {
         let c = delta.column_by_name(f.name()).ok_or_else(|| df(format!("an edit without {}", f.name())))?;
-        Ok(cast(c, f.data_type())?)
+        Ok(fg_store::schema::cast(f.name(), c, f.data_type())?)
     };
     let columns = schema.fields().iter().map(column).collect::<Result<Vec<_>>>()?;
     let fields: Vec<Arc<Field>> =
@@ -192,7 +191,7 @@ fn conform(delta: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
 
 /// Live rows with each all-null column (a computed column with no cell yet) at its declared type.
 fn typed(rows: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
-    let null = |f: &Arc<Field>| f.data_type() == &arrow_schema::DataType::Null;
+    let null = |f: &Arc<Field>| crate::stored::untyped(f.data_type());
     if !rows.schema().fields().iter().any(null) {
         return Ok(rows.clone());
     }
@@ -203,7 +202,7 @@ fn typed(rows: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
             Arc::new(f.as_ref().clone().with_data_type(to.data_type().clone()).with_nullable(true))
         }));
         columns.push(match to {
-            Some(to) => cast(c, to.data_type())?,
+            Some(to) => fg_store::schema::cast(f.name(), c, to.data_type())?,
             None => c.clone(),
         });
     }

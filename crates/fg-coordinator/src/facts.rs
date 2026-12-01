@@ -329,15 +329,17 @@ pub fn describe(id: JobId, submit: &Submit, plan: &Plan, names: &[&Name]) -> Job
     }
 }
 
-/// The tables a lease running `names` streams, views or copies that another lease of its job writes: read
-/// live, in order, from writers the grant names (O-D5).
+/// Tables `names` stream, view, copy or expand that another lease of its job writes: read live (O-D5).
 pub fn live_inputs(
     plan: &Plan,
     names: &[Name],
     outputs: &BTreeMap<String, TableId>,
     own: TableId,
 ) -> Vec<LiveInput> {
-    let streams = names.iter().filter_map(|n| plan.graph.nodes.get(n)).flat_map(|n| n.streams());
+    let streams = names.iter().filter_map(|n| plan.graph.nodes.get(n)).flat_map(|n| {
+        let over = if let Node::Rows { over, .. } = n { over.as_deref() } else { None }; // an expand's input
+        n.streams().into_iter().chain(over)
+    });
     // A view reads the tables its SQL names: an output of this job is followed from its writer.
     let views = names.iter().filter_map(|n| match n {
         Name::View(v) => plan.views.get(v),

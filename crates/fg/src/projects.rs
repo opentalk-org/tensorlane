@@ -32,20 +32,23 @@ const NEWS: usize = 64;
 pub(crate) struct Projects {
     root: String,
     /// The cluster's catalog: tokens, stores and the `projects` rows.
-    catalog: Catalog,
+    pub(crate) catalog: Catalog,
     config: fg_coordinator::Config,
     /// The cluster's own coordinator: tokens and stores.
     pub(crate) cluster: Coordinator,
     open: tokio::sync::Mutex<BTreeMap<String, (Coordinator, Config)>>,
-    news: broadcast::Sender<String>,
+    pub(crate) news: broadcast::Sender<String>,
     /// Nodes listening for news: a new project waits for them to join before it answers.
     listening: AtomicUsize,
-    ca: crate::tls::Ca,
+    pub(crate) ca: crate::tls::Ca,
+    /// The installed `fg` the server restarts on (`fg update`).
+    pub(crate) restart: tokio::sync::watch::Sender<Option<PathBuf>>,
+    warm: crate::fleet::Warm, // restores started with the server
     /// The address join URIs name: the node listener's.
-    joins: String,
+    pub(crate) joins: String,
     /// The common names of the node certificates this server issued, while their nodes listen,
     /// and the token each node joined with: a node presenting one joins projects without a token.
-    issued: std::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
+    pub(crate) issued: std::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
 }
 
 impl Projects {
@@ -53,13 +56,26 @@ impl Projects {
         (root, catalog): (&str, Catalog),
         config: fg_coordinator::Config,
         cluster: Coordinator,
-        (ca, joins): (crate::tls::Ca, String),
+        (ca, joins, warm): (crate::tls::Ca, String, crate::fleet::Warm),
     ) -> Arc<Projects> {
         let (news, _) = broadcast::channel(NEWS);
         let (root, open, listening) =
             (root.trim_end_matches('/').to_owned(), Default::default(), AtomicUsize::new(0));
-        let issued = Default::default();
-        Arc::new(Projects { root, catalog, config, cluster, open, news, listening, ca, joins, issued })
+        let (issued, restart) = (Default::default(), tokio::sync::watch::channel(None).0);
+        Arc::new(Projects {
+            root,
+            catalog,
+            config,
+            cluster,
+            open,
+            news,
+            listening,
+            ca,
+            restart,
+            joins,
+            issued,
+            warm,
+        })
     }
 
     /// Project `key`'s coordinator (`key_of`), opened (its catalog restored, then snapshot) on first use. A
@@ -71,9 +87,11 @@ impl Projects {
             return Ok(c.clone());
         }
         let root = root_of(&self.root, key)?;
-        let mut config = Config::at(&root).await?;
-        let newest = fg_store::snapshot::newest(&config.store).await?;
-        config.catalog = fg_store::snapshot::recover(config.catalog, &config.store, newest).await?;
+        let warm = self.warm.lock().unwrap().remove(key);
+        let config = match warm {
+            Some(task) => task.await.map_err(|e| Error::Failed(format!("restoring {key}: {e}")))??,
+            None => crate::fleet::restored(&root, key.rsplit('/').next().unwrap_or(key)).await?,
+        };
         self.list(key, &root, &config.catalog).await?;
         let (store, catalog) = (config.store.clone(), config.catalog.clone());
         let c = Coordinator::open(store.clone(), catalog.clone(), self.config.clone()).await?;
@@ -220,42 +238,16 @@ impl fg_store::serve::Fleet for Projects {
         &self.catalog
     }
 
-    /// A cluster with tokens gets the new node a node token of its own; one without admits any.
     fn join(&self) -> futures::future::BoxFuture<'_, Result<String>> {
-        Box::pin(async move {
-            let tokens = self.catalog.rows::<fg_model::fleet::Token>(Default::default()).await?;
-            let mint = async || {
-                let kind = fg_model::rpc::TokenKind::Node;
-                let mint = fg_model::rpc::Rpc::TokenCreate { kind, org: None, hosts: vec![], policy: None };
-                match self
-                    .cluster
-                    .control(mint, vec![])
-                    .await
-                    .map_err(|e| Error::Failed(e.to_string()))?
-                    .reply
-                {
-                    Reply::Token { secret, .. } => Ok(secret),
-                    other => Err(Error::Failed(format!("a node token, not {other:?}"))),
-                }
-            };
-            let token = if tokens.is_empty() { None } else { Some(mint().await?) };
-            Ok(crate::tls::Join { token, addr: self.joins.clone(), pin: self.ca.pin()? }.to_uri())
-        })
+        Box::pin(crate::fleet::join(self))
     }
 
-    /// Its certificate no longer admits the node, and the token it joined with is revoked unless
-    /// another node joined with it too.
     fn forget<'a>(&'a self, cert: &'a str) -> futures::future::BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let token = {
-                let mut issued = self.issued.lock().unwrap();
-                let token = issued.remove(cert).flatten();
-                token.filter(|t| !issued.values().any(|o| o.as_ref() == Some(t)))
-            };
-            let Some(id) = token else { return Ok(()) };
-            let revoke = self.cluster.control(fg_model::rpc::Rpc::TokenRevoke { id }, vec![]).await;
-            revoke.map(drop).map_err(|e| Error::Failed(e.to_string()))
-        })
+        Box::pin(crate::fleet::forget(self, cert))
+    }
+
+    fn update<'a>(&'a self, version: &'a str) -> futures::future::BoxFuture<'a, Result<String>> {
+        Box::pin(crate::fleet::update(self, version))
     }
 
     fn project<'a>(
@@ -380,14 +372,17 @@ pub(crate) async fn node(
             (name, out)
         });
     };
-    let mut joined = std::collections::BTreeSet::new();
+    let (mut joined, mut update) = (std::collections::BTreeSet::new(), None);
     loop {
         tokio::select! {
-            msg = projects.recv() => match msg? {
-                Some(Msg::Reply(Reply::Json(name))) if joined.insert(name.clone()) => join(&mut served, name),
-                Some(Msg::Failed(f)) => return Err(f.into()),
-                Some(_) => {}
-                None => return Ok(()),
+            msg = projects.recv() => match (msg, &update) {
+                (Ok(Some(Msg::Reply(Reply::Json(t)))), _) if t.starts_with('{') => update = crate::fleet::notice(&t),
+                (Ok(Some(Msg::Reply(Reply::Json(name)))), _) if joined.insert(name.clone()) => join(&mut served, name),
+                (Ok(Some(Msg::Failed(f))), _) => return Err(f.into()),
+                (Ok(Some(_)), _) => {}
+                (_, Some(requirement)) => return Err(crate::fleet::node(requirement, addr).await), // `fg update`
+                (Ok(None), None) => return Ok(()),
+                (Err(e), None) => return Err(e),
             },
             Some(Ok((name, out))) = served.join_next() => match out {
                 Ok(true) => return Ok(()), // drained

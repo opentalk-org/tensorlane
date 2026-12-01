@@ -13,7 +13,7 @@ use fg_model::ids::{Domain, Key};
 use fg_model::{Error, Result};
 use lance::deps::datafusion::common::tree_node::TreeNode;
 use lance::deps::datafusion::common::{DataFusionError, TableReference};
-use lance::deps::datafusion::logical_expr::{Distinct, Expr, JoinType, LogicalPlan};
+use lance::deps::datafusion::logical_expr::{Distinct, Expr, JoinType, LogicalPlan, Projection};
 use lance::deps::datafusion::prelude::SessionContext;
 use lance::deps::datafusion::sql::sqlparser::dialect::GenericDialect;
 use lance::deps::datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
@@ -171,6 +171,20 @@ pub async fn check_views(
         }
     }
     Ok(())
+}
+
+/// `plan` with its top projection keeping its input's `_pos` when that input has exactly one: a
+/// row-local unstored view reads in its input's order (core-model §1, "`_pos` rules").
+pub(crate) fn with_pos(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let LogicalPlan::Projection(p) = plan else { return Ok(plan) };
+    let pos: Vec<_> = p.input.schema().columns().into_iter().filter(|c| c.name == "_pos").collect();
+    if pos.len() != 1 || p.schema.fields().iter().any(|f| f.name() == "_pos") {
+        return Ok(LogicalPlan::Projection(p));
+    }
+    let mut expr = p.expr.clone();
+    expr.extend(pos.into_iter().map(Expr::Column));
+    let p = Projection::try_new(expr, p.input).map_err(|e| Error::Invalid(e.to_string()))?;
+    Ok(LogicalPlan::Projection(p))
 }
 
 /// Whether view `name`'s SQL reads `name` itself, at any version: a cycle a definition makes on its

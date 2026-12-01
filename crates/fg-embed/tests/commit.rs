@@ -167,6 +167,15 @@ async fn late_round_orders_by_position() {
     e.define("a", &[("1", 1), ("2", 2)]).await;
     e.define("b", &[("3", 3), ("4", 4)]).await;
     let (mut from_a, mut from_b, links) = (GraphSpec::default(), GraphSpec::default(), e.p.links());
+    for source in ["a", "b"] {
+        let define = fg_model::rpc::Rpc::DefineWriter {
+            table: "merged".into(),
+            source: source.into(),
+            column: None,
+            options: Default::default(),
+        };
+        e.p.rpc(define, vec![]).await.unwrap();
+    }
     from_a.write("merged", "a");
     from_b.write("merged", "b");
     // a's rows rank first, but its part (`publish/<gen>/<table>`) is held until b's commits.

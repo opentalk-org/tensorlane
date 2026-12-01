@@ -3,7 +3,9 @@
 #![recursion_limit = "256"] // restoring a catalog nests futures over lance reads deeper than 128
 
 mod cli;
+mod fleet;
 mod projects;
+mod ssh;
 mod tls;
 mod views;
 
@@ -77,9 +79,15 @@ fn root() -> Command {
         .about("Start a worker by hand: a node that runs only NAME's ops, until `fg worker stop NAME`")
         .arg(Arg::new("name").required(true))
         .arg(Arg::new("connect").long("connect").env("FG_CLUSTER").required(true));
+    let add = Command::new("add")
+        .about("Add a node over ssh")
+        .arg(Arg::new("target").required(true))
+        .arg(Arg::new("cluster").long("cluster").env("FG_CLUSTER").required(true))
+        .arg(Arg::new("project").long("project").env("FG_PROJECT"));
     let fg = Command::new("fg").version(env!("CARGO_PKG_VERSION")).subcommand_required(true);
     let fg =
         commands(fg.subcommand(server).subcommand(node)).mut_subcommand("worker", |w| w.subcommand(start));
+    let fg = fg.mut_subcommand("cluster", |c| c.subcommand(add));
     views::commands(fg, located)
 }
 
@@ -109,6 +117,17 @@ async fn run(m: &ArgMatches) -> Result<i32> {
             let start = w.subcommand_matches("start").expect("start");
             node(start, start.get_one::<String>("name").cloned()).await.map(|()| 0)
         }
+        Some(("cluster", c)) if c.subcommand_name() == Some("add") => {
+            let add = c.subcommand_matches("add").expect("add");
+            let s = |n: &str| add.get_one::<String>(n).cloned();
+            ssh::add(
+                &s("target").expect("required"),
+                &s("cluster").expect("required"),
+                s("project").as_deref(),
+            )
+            .await
+            .map(|()| 0)
+        }
         _ => client(m).await,
     }
 }
@@ -116,7 +135,7 @@ async fn run(m: &ArgMatches) -> Result<i32> {
 /// One client command: its request, the reply printed, and the answer rows.
 async fn client(m: &ArgMatches) -> Result<i32> {
     if let Some(view) = views::matched(m) {
-        return view_of(view?).await;
+        return views::run(view?).await;
     }
     let cmd =
         <cli::Cmd as clap::FromArgMatches>::from_arg_matches(m).map_err(|e| Error::Invalid(e.to_string()))?;
@@ -152,25 +171,6 @@ async fn client(m: &ArgMatches) -> Result<i32> {
         println!("{text}");
     }
     Ok(code)
-}
-
-/// A view command (views.rs): its query's rows; `fg top` on a terminal again every 2 s.
-async fn view_of((name, query, leaf): (&str, String, &ArgMatches)) -> Result<i32> {
-    use std::io::IsTerminal;
-    let json = leaf.get_flag("json");
-    let conn = connect(leaf, false).await?;
-    loop {
-        let rpc = fg_model::rpc::Rpc::Sql { query: query.clone(), params: "null".into(), ir: None };
-        let (_, rows) = conn.rpc(rpc, vec![]).await?;
-        match json {
-            true => println!("{}", views::array(&cli::rows(cli::Format::Json, &rows)?)),
-            false => println!("{}", cli::rows(cli::Format::Table, &rows)?),
-        }
-        if name != "top" || json || !std::io::stdout().is_terminal() {
-            return Ok(0);
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    }
 }
 
 /// The client of `--cluster`, or of the local store of `--project` (`--store`, or
@@ -216,24 +216,21 @@ async fn server(m: &ArgMatches) -> Result<()> {
     let ca = tls::Ca::open(&home().join(".fieldgraph").join("server"))?;
     let tls = ca.tls.clone();
     let listen = std::env::var("FG_LISTEN").unwrap_or_else(|_| LISTEN.into());
-    let (host, port) =
-        listen.rsplit_once(':').ok_or_else(|| Error::Invalid(format!("FG_LISTEN {listen}")))?;
-    let port: u16 = port.parse().map_err(|_| Error::Invalid(format!("FG_LISTEN {listen}")))?;
-    let clients = Listener::bind_tcp(&listen, tls.clone()).await?;
-    let nodes = Listener::bind_tcp(&format!("{host}:{}", if port == 0 { 0 } else { port + 1 }), tls).await?;
+    let (clients, nodes) = bind(&listen, &tls).await?;
     let force = m.get_flag("force-takeover");
     if force {
         eprintln!("fg server: WARNING: --force-takeover takes the store from its coordinator, which stops");
     }
     let id = coordinator_id()?;
     let holder = fg_store::lease::Holder { id, addr: clients.addr(), clock: fg_store::lease::wall() };
-    // Nothing changes the store or the catalog before the lease is held; the snapshot's seq is
-    // read meanwhile.
-    let (lease, newest) = futures::join!(
+    // Nothing changes the store or the catalog before the lease is held; the snapshot's seq and
+    // the project roots are read meanwhile, then the projects restore beside the cluster.
+    let (lease, newest, dirs) = futures::join!(
         fg_store::lease::acquire(&config.store, holder, force),
-        fg_store::snapshot::newest(&config.store)
+        fg_store::snapshot::newest(&config.store),
+        fg_store::placement::dirs(&config.store)
     );
-    let lease = std::sync::Arc::new(lease?);
+    let (lease, warm) = (std::sync::Arc::new(lease?), fleet::warm(store, dirs?));
     config.catalog = fg_store::snapshot::recover(config.catalog, &config.store, newest?).await?;
     let (cat, owned) = (config.catalog.clone(), config.store.clone());
     // Nodes beat at least once per commit interval, so a short test interval also shortens leases.
@@ -246,7 +243,8 @@ async fn server(m: &ArgMatches) -> Result<()> {
     };
     let c = fg_coordinator::Coordinator::open(config.store, config.catalog, c_config.clone()).await?;
     let joins = advertised(&nodes.addr());
-    let projects = projects::Projects::new((store, cat.clone()), c_config, c, (ca, joins));
+    let projects = projects::Projects::new((store, cat.clone()), c_config, c, (ca, joins, warm));
+    let (mut restart, listening) = (projects.restart.subscribe(), clients.addr());
     projects.cluster.set_projects(projects.clone()); // `fg cluster token` without a project
     let (every_project, last) = (projects.clone(), projects.clone());
     let all = move |p: std::sync::Arc<projects::Projects>| {
@@ -268,6 +266,7 @@ async fn server(m: &ArgMatches) -> Result<()> {
     tokio::select! {
         served = projects.serve(clients, nodes) => served?,
         lost = lease.clone().heartbeat() => return Err(lost),
+        _ = restart.changed() => {}
         _ = term.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
     }
@@ -276,7 +275,33 @@ async fn server(m: &ArgMatches) -> Result<()> {
     if let Ok(lease) = std::sync::Arc::try_unwrap(lease) {
         lease.release().await?;
     }
-    Ok(())
+    match restart.borrow().clone() {
+        Some(bin) => Err(fleet::exec(&bin, &[("FG_LISTEN", &listening)])), // `fg update`
+        None => Ok(()),
+    }
+}
+
+/// The client listener at `listen` and the node listener on the port after it. On port 0 the pair
+/// is free ports, so a restart (`fg update`) binds both again from the client address alone.
+async fn bind(listen: &str, tls: &fg_link::Tls) -> Result<(Listener, Listener)> {
+    let bad = || Error::Invalid(format!("FG_LISTEN {listen}"));
+    let (host, port) = listen.rsplit_once(':').ok_or_else(bad)?;
+    let port: u16 = port.parse().map_err(|_| bad())?;
+    for _ in 0..64 {
+        let clients = Listener::bind_tcp(&format!("{host}:{port}"), tls.clone()).await?;
+        let next = clients.addr().rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()?.checked_add(1));
+        match next.map(|next| async move { Listener::bind_tcp(&format!("{host}:{next}"), tls.clone()).await })
+        {
+            Some(nodes) => match nodes.await {
+                Ok(nodes) => return Ok((clients, nodes)),
+                Err(e) if port != 0 => return Err(e),
+                Err(_) => {}
+            },
+            None if port != 0 => return Err(bad()),
+            None => {}
+        }
+    }
+    Err(Error::Failed(format!("no free pair of ports on {host}")))
 }
 
 /// The node address a join URI names: the listener's, or `FG_HOST` at its port when it listens

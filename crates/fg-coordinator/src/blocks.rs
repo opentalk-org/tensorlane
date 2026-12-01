@@ -291,9 +291,12 @@ async fn flush_with(s: &crate::Shared, edits: Edits) -> Result<()> {
     Ok(())
 }
 
-/// Flushes edits unrecorded for `UNRECORDED_FOR`.
+/// Flushes edits unrecorded for `UNRECORDED_FOR`, or one commit interval more while parts wait
+/// for a round, which carries them.
 pub(crate) async fn flush_old(s: &crate::Shared) -> Result<()> {
-    let old = s.blocks.unrecorded.lock().await.since.is_some_and(|t| t.elapsed() >= UNRECORDED_FOR);
+    let due = s.intake.lock().unwrap().streams().next().is_some();
+    let bound = UNRECORDED_FOR + if due { s.config.commit_interval } else { std::time::Duration::ZERO };
+    let old = s.blocks.unrecorded.lock().await.since.is_some_and(|t| t.elapsed() >= bound);
     if old { flush(s).await } else { Ok(()) }
 }
 

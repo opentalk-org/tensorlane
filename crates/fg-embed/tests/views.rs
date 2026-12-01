@@ -1,8 +1,9 @@
 //! Views over columns their own job computes: a view row waits for the cells it reads.
 
+use arrow_array::builder::{ListBuilder, NullBuilder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
-use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use arrow_array::{ArrayRef, Int64Array, ListArray, RecordBatch, StringArray};
 use fg_embed::{Config, Embed};
 use fg_link::Link;
 use fg_logic::ir::{GraphSpec, OpSpec};
@@ -24,6 +25,18 @@ async fn worker() {
                 // `late` has no value below 1000: those calls reply untyped (all NULL).
                 let late = call.entry == "late" && x.iter().all(|x| x.is_some_and(|x| x < 1000));
                 let y = if late { Arc::new(arrow_array::NullArray::new(x.len())) } else { y };
+                // `list` gives `[x + 1]` from 1000 on and `[]` below: those calls reply `List(Null)`.
+                let y = match (call.entry == "list", x.iter().all(|x| x.is_some_and(|x| x < 1000))) {
+                    (true, true) => {
+                        let mut empty = ListBuilder::new(NullBuilder::new());
+                        x.iter().for_each(|_| empty.append(true));
+                        Arc::new(empty.finish())
+                    }
+                    (true, false) => Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(
+                        x.iter().map(|x| x.map(|x| if x < 1000 { vec![] } else { vec![Some(x + 1)] })),
+                    )),
+                    _ => y,
+                };
                 stream.send(Msg::Batch(RecordBatch::try_from_iter([("y", y)]).unwrap())).await.unwrap();
                 stream.send(Msg::Mark(Mark::End)).await.unwrap();
             }
@@ -65,7 +78,13 @@ async fn a_view_types_a_column_by_its_first_value() {
     view_of("a_view_types_a_column_by_its_first_value", "late").await;
 }
 
-/// `o`: a view of a column `op` computes in the same job; with `late`, rows below 1000 are NULL.
+#[tokio::test]
+async fn a_view_types_a_list_column_by_its_first_item() {
+    view_of("a_view_types_a_list_column_by_its_first_item", "list").await;
+}
+
+/// `o`: a view of a column `op` computes in the same job; below 1000, `late` gives NULL and
+/// `list` an empty list.
 async fn view_of(test: &str, op: &str) {
     let (_s, p) = open(test).await;
     let n = 2000;
@@ -86,7 +105,12 @@ async fn view_of(test: &str, op: &str) {
     let state = p.wait(&job).await.unwrap();
     assert_eq!(state, JobState::Succeeded, "{:?}", texts(&p, "SELECT message FROM fg.errors").await);
     let got = texts(&p, "SELECT CAST(v AS VARCHAR) FROM o ORDER BY _pos").await;
-    let want = (0..n).map(|x| if op == "late" && x < 1000 { "-".into() } else { (x + 1).to_string() });
+    let want = (0..n).map(|x| match (op, x < 1000) {
+        ("late", true) => "-".into(),
+        ("list", true) => "[]".into(),
+        ("list", false) => format!("[{}]", x + 1),
+        _ => (x + 1).to_string(),
+    });
     assert_eq!(got, want.collect::<Vec<_>>(), "every row's cell, in order");
 }
 

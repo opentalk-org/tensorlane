@@ -31,14 +31,13 @@ pub(crate) static LOCAL: std::sync::LazyLock<Grant> = std::sync::LazyLock::new(|
 /// Serves a client link as `grant`, else as what its token grants here.
 pub(crate) async fn serve_client(s: &Arc<Shared>, link: Link, grant: Option<Grant>) -> Result<()> {
     let link = Arc::new(link);
-    let grant = match grant {
+    let grant = Arc::new(match grant {
         Some(g) => g,
         None => match crate::preflight::admit(s, &link, false).await {
             Ok(g) => g.unwrap_or_else(|| LOCAL.clone()),
             Err(why) => return crate::preflight::refuse(&link, &why).await,
         },
-    };
-    let grant = Arc::new(grant);
+    });
     while let Some(stream) = link.accept().await {
         let (s, grant) = (s.clone(), grant.clone());
         tokio::spawn(async move { route(&s, stream, &grant).await });
@@ -70,13 +69,10 @@ pub(crate) async fn serve_node(s: &Arc<Shared>, link: Link) -> Result<()> {
 pub(crate) async fn serve(c: crate::Coordinator, clients: Listener, nodes: Listener) -> Result<()> {
     let node_side = c.clone();
     let nodes = tokio::spawn(async move {
-        loop {
-            let link = nodes.accept().await?;
+        while let Ok(link) = nodes.accept().await {
             let c = node_side.clone();
             tokio::spawn(async move { c.serve_node(link).await });
         }
-        #[allow(unreachable_code)]
-        Ok::<(), Error>(())
     });
     let served = async {
         loop {
@@ -152,15 +148,14 @@ async fn rpc(s: &Arc<Shared>, stream: Stream, grant: &Grant) {
                 }
                 stream.send(Msg::Mark(Mark::End)).await
             }
+            Err(crate::ControlError::Fault(e)) => stream.send(Msg::Failed(e.failure())).await,
             Err(e) => {
-                let failure = match &e {
-                    crate::ControlError::Plan(_) => Failure { kind: ErrorKind::Plan, message: e.to_string() },
-                    crate::ControlError::RecipeConflict { .. } => {
-                        Failure { kind: ErrorKind::Conflict, message: e.to_string() }
-                    }
-                    crate::ControlError::Fault(e) => e.failure(),
+                let kind = if matches!(e, crate::ControlError::Plan(_)) {
+                    ErrorKind::Plan
+                } else {
+                    ErrorKind::Conflict
                 };
-                stream.send(Msg::Failed(failure)).await
+                stream.send(Msg::Failed(Failure { kind, message: e.to_string() })).await
             }
         }
     };
@@ -305,11 +300,8 @@ async fn publish(s: &Arc<Shared>, id: (GenId, TableId), stream: Stream) {
             }
         };
         let seq = part.seq;
-        let pending = match ids
-            .take()
-            .filter(|i: &fg_model::wire::Ids| i.seq == seq)
-            .map(|i| (id_rows(&i), i.probed))
-        {
+        let named = ids.take().filter(|i: &fg_model::wire::Ids| i.seq == seq);
+        let pending = match named.map(|i| (id_rows(&i), i.probed)) {
             None => Ok(Pending::from(part)),
             Some((Ok(rows), probed)) => Ok(Pending { part, ids: rows, probed }),
             Some((Err(e), _)) => Err(e.to_string()),
