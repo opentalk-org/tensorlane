@@ -63,7 +63,7 @@ impl Shared {
         }
         let t = match t {
             Some(t) => t,
-            None => self.catalog.table(name, TableKind::Editable).await?, // as the define or declare makes it
+            None => self.blocks.table(name, TableKind::Editable).await?, // as the define or declare makes it
         };
         let Some(mut table) = self.catalog.tables().await?.into_iter().find(|x| x.id == t) else {
             return Ok(());

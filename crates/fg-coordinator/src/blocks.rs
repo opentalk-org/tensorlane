@@ -42,7 +42,7 @@ impl Counter {
         match self {
             Counter::Job => "jobs".into(),
             Counter::Gen => "gens".into(),
-            Counter::Block(t) => format!("blocks/{}", t.0),
+            Counter::Block(t) => fg_store::tables::block_counter(t),
             Counter::Round => "rounds".into(),
             Counter::Files => "files".into(),
         }
@@ -146,6 +146,15 @@ impl Blocks {
             chunk.start += n;
         }
         Ok(out)
+    }
+
+    /// Table `name` of `kind`: one made now gets its first position chunk in the same transaction.
+    pub async fn table(&self, name: &str, kind: fg_model::record::TableKind) -> Result<TableId> {
+        let (t, first) = self.catalog.tables_of(&[name], kind, CHUNK).await?.remove(0);
+        if let Some(first) = first {
+            self.chunks.lock().await.insert(Counter::Block(t).name(), first);
+        }
+        Ok(t)
     }
 
     pub async fn job(&self) -> Result<JobId> {

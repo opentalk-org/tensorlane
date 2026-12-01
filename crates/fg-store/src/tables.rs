@@ -285,3 +285,8 @@ pub async fn by_id(
 #[cfg(test)]
 #[path = "tests/tables.rs"]
 mod tests;
+
+/// The catalog counter of table `t`'s position blocks.
+pub fn block_counter(t: TableId) -> String {
+    format!("blocks/{}", t.0)
+}

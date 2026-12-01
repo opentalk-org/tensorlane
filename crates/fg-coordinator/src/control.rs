@@ -161,7 +161,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         }
         Rpc::Declare { table, .. } => {
             if s.catalog.table_id(&table).await?.is_none() {
-                s.catalog.table(&table, TableKind::Editable).await?;
+                s.blocks.table(&table, TableKind::Editable).await?;
             }
             reply(Reply::Done)
         }

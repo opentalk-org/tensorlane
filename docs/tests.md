@@ -150,7 +150,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `tail_run_reads_by_range` — a key-map run in a Lance global buffer is read by a byte range without opening the data.
 - `round_is_invisible_until_every_put_lands` — with one manifest PUT failing in `FaultStore`, the catalog head and SQL stay at the old version.
 
-`crates/fg-store/tests/edits.rs` — **255 lines**
+`crates/fg-store/tests/edits.rs` — **279 lines**
 - `update_reinserts_carried_cells_in_one_version` — the re-insert writes the carried cells as one run on the new fragment, in the same version as the delete. (Which cells are carried is `edit_rules`.)
 - `literal_sync_reinserts_the_suffix_in_one_version` — a change at row k deletes and re-inserts rows k.., with cell carry-over, as one version.
 - `a_renamed_field_reads_the_same_files` — a renamed field reads the same data files under its new name; a dropped field is gone and the others stay.
@@ -159,13 +159,14 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `fragments_of_other_columns_widen_the_table` — fragments of one commit or of later ones may hold other columns, in any order (a writer yielding records of several types): the table gains them, and rows of a fragment without a column read it as null.
 - `a_column_widens_with_its_rows_and_cells_in_one_version` — an int column widened to float: every fragment rewritten with the values cast, cells carried and deletes kept, in one version; a later float fragment and a filter on the column read it.
 - `an_empty_first_fragment_keeps_its_schema` — a table whose first commit is a fragment of no rows reads its columns.
+- `a_manifest_put_retries_through_an_outage` — a manifest PUT the store answers "unavailable" is retried until the outage ends (at most `stage::OUTAGE`, then the round fails for good); a denied PUT fails at once.
 
-`crates/fg-embed/tests/commit.rs` — **289 lines**
+`crates/fg-embed/tests/commit.rs` — **295 lines**
 - `a_stale_writers_int_part_commits_as_float_after_another_writer_widens` — writer a's int part is held while writer b's floats commit; the round refuses a's part with the stored type, a casts it up and sends it again, and both commit as floats.
 - `multi_table_round_commits_together` — parts for three tables pending in one round commit in one catalog transaction (one `committed` time); a reader sees all three heads or none; `FaultStore` sees the coordinator write manifests and deletion files only, never read table or blob bytes.
 - `stale_inflight_cell_after_update_is_never_visible` (§4 #4) — a cell computed for the old row lands on the deleted address and never shows in SQL or `p.get`.
 - `a_follow_join_over_a_column_takes_appended_rows` — under `follow=True`, a join view over a computed column takes rows appended to both sides: live rows (a column's tee, an uncommitted append with a null `_rowaddr`) join the state by column name.
-- `a_follow_view_over_a_column_drops_a_deleted_row` — under `follow=True`, a view reading a column's edge drops a row deleted from the table: the follow watch sends it the deleted rows as −1 rows, and the edge's voids are not passed to it.
+- `a_follow_view_over_a_column_drops_a_deleted_row` — under `follow=True`, a view reading a column's edge drops a row deleted from the table: the follow watch sends it the deleted rows as −1 rows, and the edge's voids are not passed to it; an update then leaves one row with the new value.
 - `a_follow_view_over_fg_calls_started_before_any_call_takes_them` — a `follow=True` view over `fg.calls`, started before any call, takes the calls a later job makes: the system dataset gets a head (created on first use), the follow lease reads it live, and `id` equals `_id`.
 - `hit_reads_its_value_from_another_tables_file` — a key-map entry written for table A serves a hit for equal rows of table B, reading A's file by path.
 - `late_round_orders_by_position` (§4 #38) — a part committed one round late appears at its `_pos`, not after rows committed earlier.
@@ -202,7 +203,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `value_keys_match_golden_vectors_shared_with_rust` — `codec.value_keys` over each golden argument column, in every encoding and chunking and sliced, equals fg-logic's vectors.
 - `unsupported_values_fail_naming_their_type` — an unsupported object fails encoding and names its type and field.
 
-`python/tests/test_bind.py` — **306 lines**
+`python/tests/test_bind.py` — **316 lines**
 - `shape_follows_callable_and_bindings` — table of the 4×2 shape grid in definitions.md (row, expand, reduce, stream, row_stream, expand_stream, value, source).
 - `op_option_validation` — table: `init` on a function, `batch` with yield or a stream, `by` without a stream, `key` on a non-generator, `stream` as a string or an unknown name, `concurrency>1` when sync, `retries<1`, `timeout<=0`, unknown or unannotated `resume`.
 - `reference_rules` — `t.x` and `t["x"]`; field paths; a dunder name raises `AttributeError`; `bool` raises for Column and Value and is True for Table; setting an attribute raises; `__setitem__` rejects field projections, other tables, `_` names and naming one expression twice.
@@ -213,6 +214,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_loop_listed_by_any_member_includes_every_writer` — `p.table("samples")`, a trainer reading it, then samples' writer: listing the trainer's table reaches samples' writer (the declared table stays one object).
 - `a_view_read_by_an_op_enters_the_graph_with_its_sql` — an unrun `p.view` read by an op enters the graph IR as a View node, so the reader's job defines it.
 - `a_value_argument_brings_its_value_into_the_graph` — a per-row op taking `Value` `total` puts the Value node in the graph IR, so a consumer in the same job waits for it.
+- `a_kept_query_result_does_not_keep_its_project_open` — a `p.sql(...)` Result kept after `del p` lets the project close (its runtime and workers go).
 
 `python/tests/test_worker_loop.py` — **230 lines**
 - `sync_calls_each_get_a_thread_so_none_waits_for_a_blocked_one` — 40 sync calls blocked at once all run: a `by=` process holds up to 64 open bucket calls.
@@ -471,16 +473,18 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_calls_failure_row_names_its_op` — a range call's failure row carries its op, type and message; out of memory twice is a `MemoryError`.
 - `a_leases_output_lines_become_fg_logs_rows_inside_calls_by_op` — a worker's lines go to the lease of the stage holding it: inside a call as the op's, outside with op null (also lines from before the stage held it); `settle` waits for both end marks of each call sent, at most its wait; a pooled worker's lines wait for its next stage.
 
-`crates/fg-node/src/tests/upload.rs` — **158 lines**
+`crates/fg-node/src/tests/upload.rs` — **196 lines**
 - `upload_window_is_the_outbox` — a full window asks for a `now` round; there is no second queue; `depth` is the share held.
 - `one_ack_names_the_sibling_streams_the_round_committed` (K9) — an `Ack` on one stream of a lease applies the seqs it names to the outboxes of the lease's other streams (one Ack per round and lease).
+- `a_sibling_short_of_ids_publishes_every_table_so_the_refill_comes` — a sibling table (`fg.logs`) that runs out of file ids while writing its records first publishes every table of the lease, so the round that sees the used ids refills them (it deadlocked).
 - `a_stored_checkpoint_is_read_from_its_span` (R7, O-R9) — a chain's restart state is read from `ChainStart.state_at`; an unplaced state fails.
 - `rows_are_pushed_to_each_follower_on_its_edge` (O-D5) — `Push` opens `edge/<writer>/<table>/<follower>`; a follower that leaves is closed.
 - `a_follower_that_never_reads_is_failed_and_the_output_goes_on` (O-D5) — a full edge fails, so the follower replays from the store.
 - `a_follower_set_after_rows_went_out_gets_no_edge` (O-D5) — a follower that joins after rows were pushed missed them: no edge opens to it (it is relet from the store).
 
-`crates/fg-node/src/tests/procs.rs` — **211 lines**
+`crates/fg-node/src/tests/procs.rs` — **231 lines**
 - `idle_workers_never_hold_the_node_past_its_cap` — with a cap of 2 and workers of four launches that never reuse each other, at most 2 stay alive: a new worker first stops the oldest idle one; three held at once all run (no call is refused), and once given back the extra one exits.
+- `idle_workers_exit_with_no_lease_and_one_process_keeps_one_cap` — a worker idle past `idle` exits though no lease ends; the nodes of one process (embedded projects) share one cap: past it, the oldest idle workers of any node exit.
 - `spawn_sets_session_deathsig_and_oom_score` — `setsid`, `PDEATHSIG` and `oom_score_adj=1000` are set; the node is the subreaper.
 - `slots_are_reused_and_idle_ones_exit` — the process table reuses slots across jobs and reaps idle ones.
 - `slots_give_their_workers_back_while_still_shared` — a lease's workers return to the pool even while a clone of its slots lives; a worker still in a call is killed instead.
@@ -950,7 +954,7 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 - `follow_over_fg_calls_passes_each_record_once` — appended system records are inputs, each read once.
 - `follow_job_inputs_name_every_version_read` — `fg.jobs.inputs` grows with each version followed.
 - `never_ending_source_runs_downstream_per_tick` — downstream rows commit while the source runs.
-- `continuous_job_survives_a_node_restart` — after a node kill, the job continues with every row once.
+- `continuous_job_survives_a_node_restart` — after the lease holder is killed and restarted, rows appended with new values (not cache hits) are each computed once: 10 `double` calls in all.
 - `follow_keeps_a_group_by_over_an_unlisted_editable_table_up_to_date` (§4 #17) — appends, updates and deletes reach the aggregate as Z-set deltas; it always equals the same SQL over the table's committed state.
 - `group_by_over_an_endless_op_output_runs` — a GROUP BY over a never-ending source updates per tick instead of being refused (approved).
 - `chain_of_views_streams_without_commit_waits` — a chain of 5 set views over a followed table reflects an append in the last view within one commit round of the append, not five.

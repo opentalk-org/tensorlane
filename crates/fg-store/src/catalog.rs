@@ -17,6 +17,7 @@ use fg_model::{Error, Result};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 use sqlx::{query, query_as, raw_sql};
+use std::ops::Range;
 use std::str::FromStr;
 use std::time::SystemTime;
 
@@ -77,6 +78,9 @@ pub struct Catalog {
     pub(crate) pool: Pool,
 }
 
+/// A table, and the `tables::block_counter` values reserved when the call created it.
+pub type Made = (TableId, Option<Range<u64>>);
+
 pub(crate) fn now() -> Time {
     let d = SystemTime::UNIX_EPOCH.elapsed().expect("clock after 1970");
     Time(d.as_micros() as i64)
@@ -135,16 +139,17 @@ impl Catalog {
         if self.table_id(name).await?.is_some() {
             return Err(Error::Invalid(format!("table {name:?} exists")));
         }
-        Ok(self.tables_of(&[name], TableKind::Editable).await?[0])
+        Ok(self.tables_of(&[name], TableKind::Editable, 0).await?[0].0)
     }
 
     /// Table `name` of `kind`, created when missing; an existing table of another kind is refused.
     pub async fn table(&self, name: &str, kind: TableKind) -> Result<TableId> {
-        Ok(self.tables_of(&[name], kind).await?[0])
+        Ok(self.tables_of(&[name], kind, 0).await?[0].0)
     }
 
-    /// Tables `names` of `kind`, the missing ones created in one transaction.
-    pub async fn tables_of(&self, names: &[&str], kind: TableKind) -> Result<Vec<TableId>> {
+    /// Tables `names` of `kind`, the missing ones created in one transaction, which also reserves
+    /// the first `block` values of each one's `tables::block_counter`.
+    pub async fn tables_of(&self, names: &[&str], kind: TableKind, block: u64) -> Result<Vec<Made>> {
         let mut ids = vec![];
         for name in names {
             let sql = "SELECT * FROM tables WHERE name = $1 AND dropped IS NULL";
@@ -153,7 +158,7 @@ impl Catalog {
             if let Some(t) = row.as_ref().filter(|t| t.kind != kind) {
                 return Err(Error::Invalid(format!("table {name:?} is {:?}, not {kind:?}", t.kind)));
             }
-            ids.push(row.map(|t| t.id));
+            ids.push(row.map(|t| (t.id, None)));
         }
         let missing: Vec<&str> =
             names.iter().zip(&ids).filter(|(_, id)| id.is_none()).map(|(n, _)| *n).collect();
@@ -161,13 +166,15 @@ impl Catalog {
             return Ok(ids.into_iter().flatten().collect());
         }
         let sql = "INSERT INTO tables (id, name, kind, defined) VALUES ($1, $2, $3, $4)";
-        let made: Vec<TableId> = on!(self, p => {
+        let made: Vec<_> = on!(self, p => {
             let mut tx = p.begin().await.ctx("catalog")?;
             let n = i(missing.len() as u64);
             let (end,) = query_as::<_, (i64,)>(COUNTER).bind("tables").bind(n).fetch_one(&mut *tx).await.ctx("catalog")?;
-            let made: Vec<TableId> = (end - n..end).map(|id| TableId(id as u64)).collect();
-            for (id, name) in made.iter().zip(&missing) {
-                query(sql).bind(*id).bind(*name).bind(kind).bind(now()).execute(&mut *tx).await.ctx("catalog")?;
+            let mut made = vec![];
+            for (id, name) in (end - n..end).map(|id| TableId(id as u64)).zip(&missing) {
+                query(sql).bind(id).bind(*name).bind(kind).bind(now()).execute(&mut *tx).await.ctx("catalog")?;
+                let (end,) = query_as::<_, (i64,)>(COUNTER).bind(crate::tables::block_counter(id)).bind(i(block)).fetch_one(&mut *tx).await.ctx("catalog")?;
+                made.push((id, (block > 0).then(|| end as u64 - block..end as u64)));
             }
             tx.commit().await.ctx("catalog")?;
             Ok::<_, Error>(made)
@@ -355,15 +362,12 @@ impl Catalog {
 
     /// Reserves the next `n` values of counter `name`, which starts at 1: the reservation is
     /// durable before it returns, so no value is handed out twice.
-    pub async fn reserve(&self, name: &str, n: u64) -> Result<std::ops::Range<u64>> {
-        let (end,) = on!(self, p => query_as::<_, (i64,)>(COUNTER).bind(name).bind(i(n)).fetch_one(p).await)
-            .ctx("catalog")?;
-        let end = end as u64;
-        Ok(end - n..end)
+    pub async fn reserve(&self, name: &str, n: u64) -> Result<Range<u64>> {
+        Ok(self.reserve_many(&[(name.into(), n)]).await?.remove(0))
     }
 
     /// `reserve` of several counters in one transaction, in the order given.
-    pub async fn reserve_many(&self, counters: &[(String, u64)]) -> Result<Vec<std::ops::Range<u64>>> {
+    pub async fn reserve_many(&self, counters: &[(String, u64)]) -> Result<Vec<Range<u64>>> {
         on!(self, p => {
             let mut tx = p.begin().await.ctx("catalog")?;
             let mut out = vec![];

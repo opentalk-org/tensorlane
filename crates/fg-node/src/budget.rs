@@ -7,7 +7,7 @@
 //! enforced by the monitor, which kills a worker's session over its limit, and the call reports
 //! `Error::Oom` like a kernel OOM kill.
 
-use crate::procs::{Shared, Tag};
+use crate::procs::{Procs, Shared, Tag};
 use crate::upload::Window;
 use fg_model::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -300,6 +300,25 @@ pub(crate) async fn watch(shared: Weak<Shared>) {
 
 /// The sessions to kill: each over its own limit (0: none), then the largest of the rest while
 /// they hold more than `budget` (0: none).
+/// The nodes of this process: they share the machine, so one worker cap.
+static NODES: Mutex<Vec<Weak<Procs>>> = Mutex::new(vec![]);
+
+/// Tends `procs` every second while it lives: its workers idle past `idle` exit though no lease
+/// ends, and so do the oldest idle workers of any node of this process past `cap` (`tend`).
+pub(crate) fn tend_every(procs: &Arc<Procs>, cap: usize) {
+    let weak = Arc::downgrade(procs);
+    NODES.lock().unwrap().retain(|n| n.strong_count() > 0);
+    NODES.lock().unwrap().push(weak.clone());
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(TICK * REAP_EVERY as u32);
+        while let (_, Some(procs)) = (every.tick().await, weak.upgrade()) {
+            procs.reap().await;
+            let nodes: Vec<Arc<Procs>> = NODES.lock().unwrap().iter().filter_map(Weak::upgrade).collect();
+            crate::procs::tend(&nodes, cap).await;
+        }
+    });
+}
+
 pub(crate) fn victims(rss: &BTreeMap<u32, u64>, limits: &BTreeMap<u32, u64>, budget: u64) -> Vec<u32> {
     let over = |pid: &u32, used: &u64| limits.get(pid).is_some_and(|l| *l > 0 && used > l);
     let mut kill: Vec<u32> = rss.iter().filter(|(p, u)| over(p, u)).map(|(p, _)| *p).collect();

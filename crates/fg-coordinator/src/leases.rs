@@ -14,7 +14,7 @@
 use crate::Shared;
 use crate::intake::StreamId;
 use fg_link::{Link, Stream};
-use fg_model::ids::{GenId, TableId};
+use fg_model::ids::{GenId, JobId, TableId};
 use fg_model::wire::{Ended, Follower, Followers, Hello, Lease, Msg, NodeLoad, Outcome, Push};
 use std::{collections::BTreeMap, collections::BTreeSet, collections::HashMap, collections::VecDeque};
 use std::{ops::Range, sync::Arc, time::Instant};
@@ -144,6 +144,13 @@ impl Fleet {
                 self.leases.values().filter(writes).map(|h| (h.lease.generation, self.addr(h.node).1));
             input.producers = producers.collect();
         }
+    }
+
+    /// Whether a lease of `job` held, waiting or in `relet` writes `table`. A relet's live input that
+    /// none writes is read whole from the store: its writers ended, and their parts all committed.
+    pub(crate) fn written(&self, job: JobId, table: TableId, relet: &[&Lease]) -> bool {
+        let held = self.leases.values().map(|h| &h.lease).chain(self.waiting.iter().flatten());
+        held.chain(relet.iter().copied()).any(|l| l.job == job && crate::facts::writes(l).contains(&table))
     }
 
     /// Where a message to held gen `g` goes: its stream, or none while its `Lease` is on its way,

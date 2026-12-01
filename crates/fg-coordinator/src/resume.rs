@@ -244,8 +244,9 @@ pub(crate) async fn streamed_by(catalog: &Catalog, graph: &GraphSpec) -> Result<
 /// Per taken stream, the rows its lease's restarted chains' kept links wrote (`validate::ids`).
 pub(crate) fn kept(s: &Shared, taken: &crate::intake::Taken) -> Vec<Vec<Loc>> {
     let fleet = s.fleet.lock().unwrap();
-    let kept =
-        |c: &ChainStart| c.links[..c.from as usize].iter().flat_map(|l| l.rows.clone()).collect::<Vec<_>>();
+    let kept = |c: &ChainStart| {
+        c.links.iter().take(c.from as usize).flat_map(|l| l.rows.clone()).collect::<Vec<_>>()
+    };
     let lease = |g| fleet.leases.get(g).map(|h| h.lease.state.chains.iter().flat_map(kept).collect());
     taken.iter().map(|(id, _)| lease(&id.0).unwrap_or_default()).collect()
 }

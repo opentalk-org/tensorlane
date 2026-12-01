@@ -146,7 +146,7 @@ def test_continuous_job_survives_a_node_restart(p, follows, cluster):
     holds = lambda: next((r["id"] for r in rows(p, "SELECT id, leases FROM fg.nodes") if r["leases"]), None)
     node = wait_until(holds, ROUND)
     cluster.restart(node)  # SIGKILL, then the same node starts again
-    t.append([{"id": f"n{i}", "x": i} for i in range(5)])
+    t.append([{"id": f"n{i}", "x": 5 + i} for i in range(5)])  # new values: not cache hits
     wait_until(lambda: rows(p, "SELECT count(*) AS n FROM t WHERE y IS NOT NULL") == [{"n": 10}], ROUND * 2)
     assert rows(p, "SELECT count(*) AS n FROM fg.calls WHERE op = 'double'") == [{"n": 10}]
 

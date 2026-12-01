@@ -121,6 +121,7 @@ impl Node {
         let window = Window::new(fg_store::objstore::window(0));
         let cap = crate::budget::size(crate::budget::Profile::Io, &host.limits, u64::MAX)?.processes;
         let procs = Arc::new(Procs::new(config.launchers, IDLE)?.capped(cap as usize));
+        crate::budget::tend_every(&procs, cap as usize);
         let (interval, deadline) = (env.commit_interval, env.lease_deadline);
         let puts = Default::default();
         Ok(Node { store: config.store, procs, host, window, puts, interval, deadline })

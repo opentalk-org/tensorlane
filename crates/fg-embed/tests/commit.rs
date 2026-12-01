@@ -24,6 +24,18 @@ async fn worker() {
         tokio::spawn(async move {
             // K2: one call per stream, ended by `Mark::End`.
             if let Ok(Some(Msg::Call(call))) = stream.recv().await {
+                if call.entry == "ticks" {
+                    // An endless source: a row `i` every 20 ms until the stream closes.
+                    for i in 0.. {
+                        let i: ArrayRef = Arc::new(Int64Array::from_iter_values([i]));
+                        let body = RecordBatch::try_from_iter([("i", i)]).unwrap();
+                        let tick = Msg::Yield(fg_model::wire::Yield { row: 0, read: vec![], body });
+                        if stream.send(tick).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
                 let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos() as i64;
                 let y = (0..call.args.num_rows() as i64).map(|i| now + i);
                 let y: ArrayRef = Arc::new(Int64Array::from_iter_values(y));
@@ -70,6 +82,13 @@ fn rows(rows: &[(&str, i64)]) -> RecordBatch {
     RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap()
 }
 impl Env {
+    /// Runs `g` with `follow=True`.
+    async fn follow(&self, g: &GraphSpec) {
+        use fg_model::{rpc::RunOptions, rpc::Submit, wire::Rpc};
+        let options = RunOptions { follow: true, ..Default::default() };
+        let submit = Submit { ir: g.encode(), options, ..Default::default() };
+        self.p.rpc(Rpc::Run(Box::new(submit)), vec![]).await.unwrap();
+    }
     async fn define(&self, table: &str, r: &[(&str, i64)]) {
         self.p.define(table, rows(r)).await.unwrap();
     }
@@ -137,11 +156,11 @@ async fn stale_inflight_cell_after_update_is_never_visible() {
     e.p.update("t", "b", rows(&[("b", 5)])).await.unwrap();
     e.p.links().clear("publish/");
     assert_eq!(e.p.wait(&job).await.unwrap(), JobState::Succeeded);
-    // t is the run's selected table, so its edit is live (execution.md): b is computed again for
-    // x = 5, after the update, and the cell held for x = 2 never shows.
+    // The run selects the column t.y, which does not list t, so the edit is not live (execution.md):
+    // b may stay empty until the next run, and the cell computed for x = 2 never shows.
     let y = e.get("t", "y").await;
     assert!(y[0].is_some() && y[2].is_some(), "{y:?}");
-    assert!(y[1].expect("b computed for x = 5") > updated, "b's cell was computed after the update: {y:?}");
+    assert!(y[1].is_none_or(|y| y > updated), "b's cell for x = 2 shows: {y:?}");
 }
 
 #[tokio::test]
@@ -266,6 +285,12 @@ async fn a_follow_view_over_a_column_drops_a_deleted_row() {
     eventually(DEADLINE, gone).await;
     assert_eq!(e.sql("SELECT message FROM fg.errors").await, Vec::<String>::new());
     assert_eq!(ids().await, ["b"]);
+    // An update is a delete (−1 from the watch) and an insert (+1 over the edge): one b row stays.
+    let y = async || e.sql("SELECT CAST(y AS VARCHAR) FROM v").await;
+    let before = y().await;
+    e.p.update("t", "b", rows(&[("b", 7)])).await.unwrap();
+    eventually(DEADLINE, async || y().await.len() == 1 && y().await != before).await;
+    assert_eq!(e.sql("SELECT _id FROM v").await, ["b"]);
 }
 
 #[tokio::test]
@@ -286,4 +311,46 @@ async fn a_follow_view_over_fg_calls_started_before_any_call_takes_them() {
     eventually(DEADLINE, done).await;
     assert_eq!(e.sql("SELECT message FROM fg.errors").await, Vec::<String>::new());
     assert_eq!(seen().await, calls);
+}
+
+#[tokio::test]
+async fn a_follow_column_over_an_endless_source_computes_each_tick() {
+    let e = open("a_follow_column_over_an_endless_source_computes_each_tick", ROUND).await;
+    let mut g = ticks();
+    g.column("ticks", "y", &OpSpec::new("stamp", Key([5; 16]), "rust-test", "stamp"), &["i"]);
+    e.follow(&g).await;
+    let errors = async || e.sql("SELECT message FROM fg.errors").await;
+    let y = async || e.sql("SELECT CAST(count(y) AS VARCHAR) FROM ticks").await;
+    eventually(DEADLINE, async || {
+        y().await.first().is_some_and(|n| n.parse::<u32>().unwrap() >= 10) || !errors().await.is_empty()
+    })
+    .await;
+    assert_eq!(errors().await, Vec::<String>::new());
+    let twice = "SELECT CAST(count(*) - count(DISTINCT _id) AS VARCHAR) FROM ticks";
+    assert_eq!(e.sql(twice).await, ["0"], "each tick once");
+}
+
+#[tokio::test]
+async fn a_follow_group_by_over_an_endless_source_counts_its_ticks() {
+    let e = open("a_follow_group_by_over_an_endless_source_counts_its_ticks", ROUND).await;
+    let mut g = ticks();
+    g.view("agg", "SELECT CAST(i % 2 AS VARCHAR) AS _id, count(*) AS n FROM ticks GROUP BY i % 2");
+    e.follow(&g).await;
+    let errors = async || e.sql("SELECT message FROM fg.errors").await;
+    let n = async || e.sql("SELECT CAST(coalesce(sum(n), 0) AS VARCHAR) FROM agg").await;
+    let counted = async || n().await.first().is_some_and(|n| n.parse::<u32>().unwrap() >= 4);
+    eventually(DEADLINE, async || counted().await || !errors().await.is_empty()).await;
+    assert_eq!(errors().await, Vec::<String>::new());
+}
+
+/// `ticks = ticks()`: an endless source (the worker's `ticks`).
+fn ticks() -> GraphSpec {
+    use fg_logic::ir::{Name, Node, Target};
+    let mut g = GraphSpec::default();
+    let op = OpSpec::new("ticks", Key([6; 16]), "rust-test", "ticks");
+    let (params, constants, id_field) = (Default::default(), Key::default(), String::new());
+    let ticks = Node::Rows { op, params, constants, over: None, id_field, by: None };
+    g.nodes.insert(Name::Rows("ticks".into()), ticks);
+    g.targets.insert(Target::Table("ticks".into()));
+    g
 }

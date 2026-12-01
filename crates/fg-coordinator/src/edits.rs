@@ -134,7 +134,7 @@ async fn editable(catalog: &Catalog, table: &str) -> Result<TableId> {
 
 /// Drops input column `column` of editable `table`: a version whose Lance schema lacks it.
 pub async fn drop_column(cx: &Ctx<'_>, table: &str, column: &str) -> Result<()> {
-    let t = cx.catalog.table(table, TableKind::Editable).await?;
+    let t = cx.blocks.table(table, TableKind::Editable).await?;
     let drop = async |lance| tables::rename_field(cx.store, t, lance, column, None).await;
     match schema_edit(cx.catalog, t, drop).await? {
         true => Ok(()),

@@ -365,7 +365,7 @@ impl Shared {
         let t = match self.catalog.table_id(name).await? {
             None => {
                 fg_store::placement::open(location).await?;
-                self.catalog.table(name, fg_model::record::TableKind::Editable).await?
+                self.blocks.table(name, fg_model::record::TableKind::Editable).await?
             }
             Some(t) if fg_store::placement::placed(&self.catalog, t).await?.as_deref() == Some(location) => {
                 return Ok(());

@@ -2,6 +2,7 @@ import functools
 import json
 import threading
 import types
+import weakref
 from collections.abc import Iterable, Iterator
 
 import pyarrow as pa
@@ -304,3 +305,12 @@ def test_a_value_argument_brings_its_value_into_the_graph(p):
     t["y"] = fg.op(row)(t.x, k=total)
     nodes = [n[0] for n in json.loads(ir.graph_ir([t.y], None))["nodes"]]
     assert {"Value": "total"} in nodes, "a consumer in the same job waits for it"
+
+
+def test_a_kept_query_result_does_not_keep_its_project_open():
+    p = fg.Project("p", None)
+    closed = weakref.finalize(p, lambda: None)
+    result = p.sql("SELECT 1")
+    del p
+    assert not closed.alive, "the project closes (its workers exit) though its result is kept"
+    assert result._query == "SELECT 1"

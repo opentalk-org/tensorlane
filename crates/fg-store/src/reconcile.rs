@@ -373,7 +373,7 @@ async fn adopt_round(
             }
         };
         let Some(a) = adopt(store, p, &prev[&p.table], to).await? else { return Ok(true) };
-        raise(seen, &format!("blocks/{}", p.table.0), a.block.map(|b| b as u64));
+        raise(seen, &crate::tables::block_counter(p.table), a.block.map(|b| b as u64));
         let kind = match (p.job, a.files.is_empty() && a.gone.is_empty() && !p.edits.is_empty()) {
             (_, true) => VersionKind::System,
             (Some(_), false) => VersionKind::Job,

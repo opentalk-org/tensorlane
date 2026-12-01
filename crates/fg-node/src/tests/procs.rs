@@ -209,3 +209,23 @@ async fn idle_workers_never_hold_the_node_past_its_cap() {
     held.into_iter().for_each(|w| procs.give(w));
     fg_testkit::eventually(Duration::from_secs(5), async || procs.tags().len() <= 2).await;
 }
+
+#[tokio::test]
+async fn idle_workers_exit_with_no_lease_and_one_process_keeps_one_cap() {
+    let launch = |n: &str| crate::env::Launch { name: Some(n.into()), ..Default::default() };
+    let quick = Arc::new(procs(Duration::from_millis(100)));
+    crate::budget::tend_every(&quick, usize::MAX);
+    let pid = quick.take("t").await.map(|w| (w.pid(), quick.give(w)).0).unwrap();
+    fg_testkit::eventually(Duration::from_secs(5), async || state(pid) == 'X').await; // no lease ends
+    // The nodes of one process (embedded projects) share the machine: idle workers past one cap
+    // exit, oldest first, whichever node holds them.
+    let nodes = [Arc::new(procs(Duration::from_secs(60))), Arc::new(procs(Duration::from_secs(60)))];
+    for (i, n) in ["a", "b", "c", "d"].into_iter().enumerate() {
+        let node = &nodes[i % 2];
+        node.give(node.take_in("t", &launch(n)).await.unwrap());
+    }
+    let first = nodes[0].workers()[0].process;
+    tend(&nodes, 2).await;
+    assert_eq!(nodes.iter().map(|n| n.tags().len()).sum::<usize>(), 2, "one cap for the process");
+    assert_eq!(state(first), 'X', "the oldest idle worker went first");
+}

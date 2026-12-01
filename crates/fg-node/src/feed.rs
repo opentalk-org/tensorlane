@@ -274,7 +274,10 @@ pub(crate) fn feed(
         (false, true) => Some(merge::Reads::Weighted),
         (false, false) => Some(merge::Reads::Plain),
     };
-    let watched = inputs.iter().filter_map(|i| Some((i.table, reads(i)?, i.columns.clone())));
+    // A table a driver of the lease writes rows into reaches its readers from that driver, not the watch.
+    let own = |t: TableId| drivers.iter().any(|d| d.writes() == Some(t));
+    let watched = inputs.iter().filter(|i| !own(i.table));
+    let watched = watched.filter_map(|i| Some((i.table, reads(i)?, i.columns.clone())));
     let watch = notices.map(|n| (merge::Watch::new(store.clone(), lease, watched.collect()), n));
     let followed: Vec<TableId> = watch.iter().flat_map(|w| w.0.tables()).collect();
     let read = |i: &Input| (i.table, committed(store.clone(), lease, i, (i.table == first, gated)));

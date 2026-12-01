@@ -309,9 +309,9 @@ impl Procs {
         let (name, tail) =
             (launch.name.clone().unwrap_or_else(|| lang.to_owned()), Arc::<WorkerOut>::default());
         let who = (name.clone(), child.id());
-        let out = child.stdout.take().map(|o| capture(o.into(), "stdout", who.clone(), tail.clone()));
+        let stdout = child.stdout.take().map(|o| capture(o.into(), "stdout", who.clone(), tail.clone()));
         let err = child.stderr.take().map(|e| capture(e.into(), "stderr", who, tail.clone()));
-        let (_, err) = (out.map(tokio::spawn), err.map(tokio::spawn));
+        let (_, err) = (stdout.map(tokio::spawn), err.map(tokio::spawn));
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) };
         let fd = (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as i32) });
         let fd = fd.ok_or_else(|| failed(&std::io::Error::last_os_error()))?;
@@ -332,25 +332,25 @@ impl Procs {
         let (oom, draining, killed, foreign, reaped) = Default::default();
         let exit = exited.get_ref().try_clone().map_err(|e| failed(&e))?;
         let (serving, limit) = (Mutex::new(launch.clone()), limit.into());
-        let tag = Arc::new(Tag {
-            name,
-            lang,
-            serving,
-            pid,
-            seq,
-            limit,
-            oom,
-            draining,
-            killed,
-            foreign,
-            exit,
-            out: tail,
-            reaped,
-        });
+        let out = tail;
+        let tag =
+            Tag { name, lang, serving, pid, seq, limit, oom, draining, killed, foreign, exit, out, reaped };
+        let tag = Arc::new(tag);
         self.shared.tags.lock().unwrap().push(Arc::downgrade(&tag));
         self.shared.started.notify_one();
         Ok(Worker { child, exited, link: Arc::new(link?), tag })
     }
+}
+
+/// Stops the oldest idle workers of `nodes` while they hold more than `cap` live ones.
+pub(crate) async fn tend(nodes: &[Arc<Procs>], cap: usize) {
+    let live: usize = nodes.iter().map(|n| n.tags().len()).sum();
+    let idle =
+        |n: &Arc<Procs>| n.pool.lock().unwrap().iter().map(|(at, w)| (*at, w.pid())).collect::<Vec<_>>();
+    let mut idle: Vec<(Instant, u32)> = nodes.iter().flat_map(idle).collect();
+    idle.sort();
+    let gone: BTreeSet<u32> = idle.into_iter().take(live.saturating_sub(cap)).map(|w| w.1).collect();
+    futures::future::join_all(nodes.iter().map(|n| n.stop(|_, w| gone.contains(&w.pid())))).await;
 }
 
 impl Worker {

@@ -263,8 +263,8 @@ class Project:
         return self._conn._rt.gc(target)
 
     def sql(self, query: str, params: Sequence[Any] | Mapping[str, Any] | None = None) -> "Result":
-        params, pending = sql_params(params), self._pending()
-        return Result(lambda: self._conn._rt.sql(query, params, **pending), query)
+        params, pending, conn = sql_params(params), self._pending(), self._conn  # not self: see Conn
+        return Result(lambda: conn._rt.sql(query, params, **pending), query)
 
     def _pending(self) -> dict:
         """`pending=`: the IR (as `run` sends it) of the columns assigned on this handle that no run

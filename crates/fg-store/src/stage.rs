@@ -202,6 +202,14 @@ pub(crate) fn build_manifest(
     Ok((manifest, indices))
 }
 
+/// How long a manifest PUT waits out an unavailable store. A round holds the commit pipeline, so
+/// it fails after this rather than hold every later round.
+const OUTAGE: fg_model::config::Backoff = fg_model::config::Backoff {
+    first: std::time::Duration::from_millis(100),
+    cap: std::time::Duration::from_secs(10),
+    deadline: std::time::Duration::from_secs(30),
+};
+
 /// Writes a built manifest by plain PUT, retried through store outages; a retry overwrites it.
 pub(crate) async fn write_manifest(store: &Store, base: &Path, built: Built) -> Result<Manifest> {
     let put = async || {
@@ -217,11 +225,31 @@ pub(crate) async fn write_manifest(store: &Store, base: &Path, built: Built) -> 
         );
         match put.await {
             Ok(_) => Ok(manifest),
-            Err(CommitError::OtherError(e @ lance::Error::IO { .. })) => {
+            Err(CommitError::OtherError(e)) if unavailable(&e) => {
                 Err(Error::Transient(format!("manifest: {e}")))
             }
             Err(e) => Err(Error::Failed(format!("manifest: {e:?}"))),
         }
     };
-    crate::objstore::retry(&fg_model::config::Backoff::default(), put).await
+    let gave_up = |e| match e {
+        Error::Transient(e) => Error::Failed(e), // the outage outlasted `OUTAGE`: the round fails for good
+        e => e,
+    };
+    crate::objstore::retry(&OUTAGE, put).await.map_err(gave_up)
+}
+
+/// Whether `e` comes from a store that was unavailable (`objstore::store_error`'s transient kind).
+fn unavailable(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut at = Some(e);
+    while let Some(e) = at {
+        let inner = e
+            .downcast_ref::<std::io::Error>()
+            .and_then(|io| io.get_ref())
+            .map(|i| i as &(dyn std::error::Error + 'static));
+        if let Some(o) = inner.unwrap_or(e).downcast_ref::<object_store::Error>() {
+            return matches!(o, object_store::Error::Generic { .. });
+        }
+        at = inner.and_then(|i| i.source()).or_else(|| e.source());
+    }
+    false
 }

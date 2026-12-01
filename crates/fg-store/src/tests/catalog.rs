@@ -103,3 +103,16 @@ async fn a_catalog_from_before_writer_graphs_opens_and_keeps_its_writers() -> Re
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_new_tables_first_block_chunk_is_reserved_by_its_create() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let c = Catalog::connect(&format!("sqlite://{}", dir.path().join("c.sqlite").display())).await?;
+    let [(t, first)] = &c.tables_of(&["t"], TableKind::Editable, 64).await?[..] else { panic!("one") };
+    assert_eq!(first, &Some(1..65), "the create's transaction reserved them");
+    let counter = crate::tables::block_counter(*t);
+    assert_eq!(c.reserve(&counter, 1).await?, 65..66, "durably: a later reservation follows");
+    let again = c.tables_of(&["t"], TableKind::Editable, 64).await?;
+    assert_eq!(again, [(*t, None)], "an existing table reserves nothing");
+    Ok(())
+}

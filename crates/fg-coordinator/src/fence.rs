@@ -162,13 +162,8 @@ impl Shared {
             let open = |j: &JobId| self.runs.lock().unwrap().get_mut(j).map(|r| r.open += 1).is_some();
             let Some(job) = job.filter(open) else { continue };
             let Some(mut lease) = lease else { continue };
-            // A live input no held, waiting or relet lease of its job writes is read whole from the store.
-            lease.inputs.retain(|i| {
-                let fleet = self.fleet.lock().unwrap();
-                let all = fleet.leases.values().map(|h| &h.lease).chain(fleet.waiting.iter().flatten());
-                all.chain(fresh.iter().map(|f: &(GenId, Lease)| &f.1))
-                    .any(|l| l.job == lease.job && facts::writes(l).contains(&i.table))
-            });
+            let (job, relet) = (lease.job, fresh.iter().map(|f: &(GenId, Lease)| &f.1).collect::<Vec<_>>());
+            lease.inputs.retain(|i| self.fleet.lock().unwrap().written(job, i.table, &relet));
             match self.relet(lease).await {
                 Ok(new) => fresh.push((g, new)),
                 Err(e) => self.fail(job, format!("relet of gen {}: {e}", g.0)).await,

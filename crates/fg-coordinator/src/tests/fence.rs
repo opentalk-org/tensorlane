@@ -230,3 +230,15 @@ async fn a_part_that_read_an_append_which_then_fails_is_dropped_and_relet() {
         "the part that read the failed append committed: {ack:?}"
     );
 }
+
+#[test]
+fn a_relet_reader_keeps_a_live_input_whose_writer_is_relet_in_the_same_pass() {
+    // The writer's old gen drained and was released while the pass relet the reader: only its
+    // relet still writes the table, and the reader must keep following it.
+    let (job, t) = (JobId(1), TableId(5));
+    let writer = fg_model::lease::Lease::new(job, GenId(3), t, fg_model::wire::Work::Graph(vec![]), 0..1);
+    let fleet = crate::leases::Fleet::default();
+    assert!(!fleet.written(job, t, &[]), "no writer: read from the store");
+    assert!(fleet.written(job, t, &[&writer]), "the writer's relet still writes it");
+    assert!(!fleet.written(JobId(2), t, &[&writer]), "another job's writer does not count");
+}
