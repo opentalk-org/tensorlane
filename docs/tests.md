@@ -43,11 +43,11 @@ One helper per level. Nothing else defines fixtures.
 
 | Helper | Level | Lines | Provides |
 | --- | --- | ---: | --- |
-| `tests/conftest.py` | Python integration | 272 | `p` fixture over `embed`/`cluster` modes; `@requires_gpu`; `Cluster` (start/kill/`SIGSTOP`/restart server and nodes, tokens, Postgres when `FG_TEST_PG`); local S3 server (moto) with byte counters and request counters by method; the requests.md parser; `wait_until`; `run_script` (a fresh interpreter in another directory); `fake_cgroup` tree |
+| `tests/conftest.py` | Python integration | 279 | `p` fixture over `embed`/`cluster` modes; `@requires_gpu`; `Cluster` (start/kill/`SIGSTOP`/restart server and nodes, tokens, Postgres when `FG_TEST_PG`); local S3 server (moto) with byte counters and request counters by method; the requests.md parser; `wait_until`; `run_script` (a fresh interpreter in another directory); `fake_cgroup` tree |
 | `tests/env_ops.py` | Python integration | 19 | stdlib-only ops for `env=` workers |
 | `crates/fg-testkit` (dev-dependency, depends on `fg-model` only) | Rust unit and integration | 277 | `FaultStore` (an `object_store` wrapper that counts bytes and requests by kind — GET, HEAD, PUT including multipart parts, LIST, DELETE — and can fail, report not-found, block or delay by path prefix, deletes included); `FakeClock`; `eventually(deadline, cond)`; temporary store roots; `cases!` table macro; `mvp(n)`, the `FG_MVP` gate of the Python `mvp(n)` mark |
 | `python/tests/conftest.py` | Python unit | 59 | a fake lockfile and a tmp package tree for the code walker; golden key vectors shared with `fg-logic`; autouse `native`: `fieldgraph._native`, or a stand-in with `PlanningError` when unbuilt |
-| `benches/speed/_kit.py` | Speed | 174 | 150 ms latency proxy (netem when `CAP_NET_ADMIN`, otherwise a userspace TCP proxy); floor measurement (raw TCP, raw PUT, memcpy, plain-script baseline); RTT counting from elapsed time ÷ 150 ms; result record with assumptions |
+| `benches/speed/_kit.py` | Speed | 177 | 150 ms latency proxy (netem when `CAP_NET_ADMIN`, otherwise a userspace TCP proxy); floor measurement (raw TCP, raw PUT, memcpy, plain-script baseline); RTT counting from elapsed time ÷ 150 ms; result record with assumptions |
 
 ## MVP 1 — Local core
 
@@ -195,7 +195,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `pos_ranges_contain_and_split` — table: prefix `P++*`, tail `P++[n..)`, `[block, >k]` and rank prefixes contain exactly the expected positions.
 
 `crates/fg-model/src/tests/formats.rs` — **100 lines**
-- `cell_run_round_trip` — sorted offsets, stored as ranges in the schema metadata, plus cell keys, values, a failed column and a `(column, op_key)` tag survive the Arrow batch and back; the metadata JSON matches golden.
+- `cell_run_round_trip` — sorted offsets, stored as ranges in the schema metadata, plus cell keys, values (with their field's codec tag, `value_meta`), a failed column and a `(column, op_key)` tag survive the Arrow batch and back; the metadata JSON matches golden.
 - `dense_run_stores_no_offsets` — a full-column run costs one range.
 - `page_and_footer_round_trip` — 16 KiB pages, fence keys, a blocked Bloom filter and the fixed-width payload of each of the five uses.
 - `bloom_has_no_false_negatives` — 100k random keys are all found.
@@ -259,7 +259,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `lru_plain_files_within_budget` — never above `FG_DISK_CACHE`; evicts least recent; survives a restart as plain files.
 - `sink_streams_parts_past_the_window` — a streaming upload larger than the window sends its parts while writing, within a deadline.
 
-`crates/fg-store/src/tests/tables.rs` — **182 lines**
+`crates/fg-store/src/tests/tables.rs` — **211 lines**
 - `scan_in_pos_order_across_fragments` — out-of-order fragment ids scan in `_pos` order.
 - `version_diff_deletes_carry_address_and_position` (§4 #24) — a diff yields each deleted row's `(fragment, offset)` and its `_pos`.
 - `a_name_recreated_after_drop_keeps_its_earlier_versions` — a table created under a dropped name continues the name's versions, and `table_at` finds the table holding each one (`FOR VERSION AS OF`).
@@ -429,9 +429,10 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 
 ### MVP 2 · Integration, Rust — 328 lines, 10 tests
 
-`crates/fg-link/tests/tcp.rs` — **99 lines**
+`crates/fg-link/tests/tcp.rs` — **115 lines**
 - `striped_tls_stream_loses_nothing_when_its_end_arrives_first` — a 64-socket stripe with the end frame on a fast socket delivers every row.
 - `dial_falls_back_to_relay` — with the direct route blocked, the stream goes through the coordinator relay with the same semantics.
+- `peer_token_is_the_certificate_else_the_hello` — the listener's peer token is the client certificate's CN, else the `FG_TOKEN` the hello carries, else none.
 
 `crates/fg-embed/tests/fencing.rs` — **138 lines** (several nodes in one process; carriers cut by the test)
 - `readdressable_consumer_is_not_fenced_and_skips_read_positions` (§4 #37) — a consumer of a lost per-row producer keeps running, and the relet's recompute fills its address deps.
@@ -835,7 +836,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 
 ### MVP 5 · Integration, Rust — 260 lines, 6 tests
 
-`crates/fg-embed/tests/maintenance.rs` — **150 lines**
+`crates/fg-embed/tests/maintenance.rs` — **202 lines**
 - `compaction_swaps_files_and_remaps_entries_in_one_txn` (§4 #43) — `_id`, cache, blob and `index=` entries hit through the new files in the same version; no entry points at a removed file.
 - `compaction_never_touches_a_fragment_under_an_open_lease` — the planner skips fragments with open cell writers; a later void still lands.
 - `system_ops_do_not_delay_user_leases` — compaction and run merges use their own slot budget (risk 12).
@@ -887,7 +888,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 `crates/fg-node/src/tests/gpu.rs` — **48 lines**
 - `device_refs_route_local_and_copy_otherwise` — table: a reader on the same machine gets the `DeviceRef`; a stored cell, a remote reader and SQL get the one host copy; a hit carries no ref; pins release on the last local release or on a reader's death; a dead producer turns an unopened ref into a transient error.
 
-`crates/fg-coordinator/src/tests/control.rs` — **300 lines** (36 of them MVP 1, 46 MVP 2)
+`crates/fg-coordinator/src/tests/control.rs` — **305 lines** (36 of them MVP 1, 46 MVP 2)
 - `warm_rerun_makes_no_lease_and_no_store_request` (MVP 1) — a covered rerun ends at once with one notice, no lease and no store request.
 - `client_append_by_write_grant` (MVP 2, O-D5, O-D7) — `Append` with no rows gets a writer gen, ids, one block and a PUT target per file; its part is acked after its round, and closing its publish stream ends the gen.
 - `tokens_are_checked_minted_and_revoked` (MVP 2) — hosts and a policy only on node tokens, an owner with no organization, a policy that parses; a minted secret opens its stored token until it is revoked.
@@ -941,7 +942,7 @@ Per [benchmarks.md](benchmarks.md) and [requests.md](requests.md). Each check me
 - `link_reaches_line_rate_at_150ms` — TCP+TLS Link at 0% and 1% netem loss reaches ≥ 80% of raw TCP and of the old `Pipe` figure (risk 2).
 - `shared_memory_link_reaches_memcpy_floor` — unix+memfd moves Arrow batches at ≥ 80% of memcpy.
 
-`benches/speed/test_rtt.py` — **75 lines** (MVP 2)
+`benches/speed/test_rtt.py` — **80 lines** (MVP 2)
 - `round_trips_match_requests_md` — one case per requests.md row shipped by MVP 2, in both modes, including `node.loss` (the consumer's return to the live tail). Each case asserts the measured RTTs are ≤ the row's target + 0.5. Next to them it records the `baselines.py` RTTs and requests for the same row.
 
 `benches/speed/baselines.py` — **70 lines** (MVP 2)
@@ -966,6 +967,126 @@ Per [benchmarks.md](benchmarks.md) and [requests.md](requests.md). Each check me
 - `snapshot_and_lease_cost_under_5_percent` — sustained ingest with snapshots and lease renewal on vs off: commit p50/p99 within 5%, with the measurement uncertainty reported.
 - `cold_key_map_probe_at_scale` — a scaled 1B-key map: one parallel round per cold probe (risk 5).
 - `id_merge_join_cpu_per_round` — CPU per round at 100 simulated nodes stays within the round interval (risk 6).
+
+## Request matrix (every shape, embed and cluster) — 36 tests
+
+Each test runs the shape once on a small input and asserts the count of client→coordinator requests, coordinator→store requests and network round trips equals the minimum stated for that shape in [requests.md](requests.md) (a plain-script baseline where requests.md gives one). One parametrized function per mode; each shape is one planned test.
+
+`tests/test_requests_matrix.py` — **260 lines**
+- `requests_row_embed` — 1→1 op, embed mode: request and round-trip counts equal the requests.md minimum.
+- `requests_row_cluster` — 1→1 op, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
+- `requests_expand_embed` — 1→N op, embed mode: request and round-trip counts equal the requests.md minimum.
+- `requests_expand_cluster` — 1→N op, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
+- `requests_reduce_embed` — N→1 op, embed mode: request and round-trip counts equal the requests.md minimum.
+- `requests_reduce_cluster` — N→1 op, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
+- `requests_stream_embed` — N→M stream op, embed mode: request and round-trip counts equal the requests.md minimum.
+- `requests_stream_cluster` — N→M stream op, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
+- `requests_row_stream_embed` — row+stream inputs, embed mode: request and round-trip counts equal the requests.md minimum.
+- `requests_row_stream_cluster` — row+stream inputs, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
+- `requests_expand_stream_embed` — expand over a stream, embed mode: request and round-trip counts equal the requests.md minimum.
+- `requests_expand_stream_cluster` — expand over a stream, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
+- `requests_value_embed` — value op, embed mode: request and round-trip counts equal the requests.md minimum.
+- `requests_value_cluster` — value op, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
+- `requests_source_embed` — source op, embed mode: request and round-trip counts equal the requests.md minimum.
+- `requests_source_cluster` — source op, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
+- `requests_actor_embed` — actor calls, embed mode: request and round-trip counts equal the requests.md minimum.
+- `requests_actor_cluster` — actor calls, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
+- `requests_loop_embed` — feedback loop, embed mode: request and round-trip counts equal the requests.md minimum.
+- `requests_loop_cluster` — feedback loop, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
+- `requests_set_view_embed` — set-based SQL view, embed mode: request and round-trip counts equal the requests.md minimum.
+- `requests_set_view_cluster` — set-based SQL view, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
+- `requests_row_view_embed` — row-local SQL view, embed mode: request and round-trip counts equal the requests.md minimum.
+- `requests_row_view_cluster` — row-local SQL view, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
+- `requests_live_join_embed` — live join of two tables, embed mode: request and round-trip counts equal the requests.md minimum.
+- `requests_live_join_cluster` — live join of two tables, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
+- `requests_follow_embed` — follow=True job, embed mode: request and round-trip counts equal the requests.md minimum.
+- `requests_follow_cluster` — follow=True job, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
+- `requests_by_embed` — by= partitions, embed mode: request and round-trip counts equal the requests.md minimum.
+- `requests_by_cluster` — by= partitions, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
+- `requests_ranks_embed` — count=N group, embed mode: request and round-trip counts equal the requests.md minimum.
+- `requests_ranks_cluster` — count=N group, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
+- `requests_batch_embed` — Batch with OOM split, embed mode: request and round-trip counts equal the requests.md minimum.
+- `requests_batch_cluster` — Batch with OOM split, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
+- `requests_blobs_embed` — Path blobs and range reads, embed mode: request and round-trip counts equal the requests.md minimum.
+- `requests_blobs_cluster` — Path blobs and range reads, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
+
+## Speed matrix (every shape) — 72 tests
+
+Opt-in (`benches/speed`), run on a quiet machine. Each check prints its percentage of the measured floor to `results/speed.tsv`; the gate is ≥ 75%.
+
+`benches/speed/test_matrix.py` — **420 lines**
+- `speed_row_throughput` — 1→1 op: rows/s at ≥ 75% of the floor (the slower of memcpy, Lance write and the plain-script baseline).
+- `speed_row_memory_bounded` — 1→1 op: peak RSS stays flat (≤ 1.2×) when the input grows 10×; nothing loads a whole table.
+- `speed_row_copies` — 1→1 op: bytes copied per input byte ≤ the core-model count (Arrow batches cross processes without copying).
+- `speed_row_150ms` — 1→1 op across a 150 ms link: wall time ≤ floor + the requests.md round trips × 150 ms.
+- `speed_expand_throughput` — 1→N op: rows/s at ≥ 75% of the floor (the slower of memcpy, Lance write and the plain-script baseline).
+- `speed_expand_memory_bounded` — 1→N op: peak RSS stays flat (≤ 1.2×) when the input grows 10×; nothing loads a whole table.
+- `speed_expand_copies` — 1→N op: bytes copied per input byte ≤ the core-model count (Arrow batches cross processes without copying).
+- `speed_expand_150ms` — 1→N op across a 150 ms link: wall time ≤ floor + the requests.md round trips × 150 ms.
+- `speed_reduce_throughput` — N→1 op: rows/s at ≥ 75% of the floor (the slower of memcpy, Lance write and the plain-script baseline).
+- `speed_reduce_memory_bounded` — N→1 op: peak RSS stays flat (≤ 1.2×) when the input grows 10×; nothing loads a whole table.
+- `speed_reduce_copies` — N→1 op: bytes copied per input byte ≤ the core-model count (Arrow batches cross processes without copying).
+- `speed_reduce_150ms` — N→1 op across a 150 ms link: wall time ≤ floor + the requests.md round trips × 150 ms.
+- `speed_stream_throughput` — N→M stream op: rows/s at ≥ 75% of the floor (the slower of memcpy, Lance write and the plain-script baseline).
+- `speed_stream_memory_bounded` — N→M stream op: peak RSS stays flat (≤ 1.2×) when the input grows 10×; nothing loads a whole table.
+- `speed_stream_copies` — N→M stream op: bytes copied per input byte ≤ the core-model count (Arrow batches cross processes without copying).
+- `speed_stream_150ms` — N→M stream op across a 150 ms link: wall time ≤ floor + the requests.md round trips × 150 ms.
+- `speed_row_stream_throughput` — row+stream inputs: rows/s at ≥ 75% of the floor (the slower of memcpy, Lance write and the plain-script baseline).
+- `speed_row_stream_memory_bounded` — row+stream inputs: peak RSS stays flat (≤ 1.2×) when the input grows 10×; nothing loads a whole table.
+- `speed_row_stream_copies` — row+stream inputs: bytes copied per input byte ≤ the core-model count (Arrow batches cross processes without copying).
+- `speed_row_stream_150ms` — row+stream inputs across a 150 ms link: wall time ≤ floor + the requests.md round trips × 150 ms.
+- `speed_expand_stream_throughput` — expand over a stream: rows/s at ≥ 75% of the floor (the slower of memcpy, Lance write and the plain-script baseline).
+- `speed_expand_stream_memory_bounded` — expand over a stream: peak RSS stays flat (≤ 1.2×) when the input grows 10×; nothing loads a whole table.
+- `speed_expand_stream_copies` — expand over a stream: bytes copied per input byte ≤ the core-model count (Arrow batches cross processes without copying).
+- `speed_expand_stream_150ms` — expand over a stream across a 150 ms link: wall time ≤ floor + the requests.md round trips × 150 ms.
+- `speed_value_throughput` — value op: rows/s at ≥ 75% of the floor (the slower of memcpy, Lance write and the plain-script baseline).
+- `speed_value_memory_bounded` — value op: peak RSS stays flat (≤ 1.2×) when the input grows 10×; nothing loads a whole table.
+- `speed_value_copies` — value op: bytes copied per input byte ≤ the core-model count (Arrow batches cross processes without copying).
+- `speed_value_150ms` — value op across a 150 ms link: wall time ≤ floor + the requests.md round trips × 150 ms.
+- `speed_source_throughput` — source op: rows/s at ≥ 75% of the floor (the slower of memcpy, Lance write and the plain-script baseline).
+- `speed_source_memory_bounded` — source op: peak RSS stays flat (≤ 1.2×) when the input grows 10×; nothing loads a whole table.
+- `speed_source_copies` — source op: bytes copied per input byte ≤ the core-model count (Arrow batches cross processes without copying).
+- `speed_source_150ms` — source op across a 150 ms link: wall time ≤ floor + the requests.md round trips × 150 ms.
+- `speed_actor_throughput` — actor calls: rows/s at ≥ 75% of the floor (the slower of memcpy, Lance write and the plain-script baseline).
+- `speed_actor_memory_bounded` — actor calls: peak RSS stays flat (≤ 1.2×) when the input grows 10×; nothing loads a whole table.
+- `speed_actor_copies` — actor calls: bytes copied per input byte ≤ the core-model count (Arrow batches cross processes without copying).
+- `speed_actor_150ms` — actor calls across a 150 ms link: wall time ≤ floor + the requests.md round trips × 150 ms.
+- `speed_loop_throughput` — feedback loop: rows/s at ≥ 75% of the floor (the slower of memcpy, Lance write and the plain-script baseline).
+- `speed_loop_memory_bounded` — feedback loop: peak RSS stays flat (≤ 1.2×) when the input grows 10×; nothing loads a whole table.
+- `speed_loop_copies` — feedback loop: bytes copied per input byte ≤ the core-model count (Arrow batches cross processes without copying).
+- `speed_loop_150ms` — feedback loop across a 150 ms link: wall time ≤ floor + the requests.md round trips × 150 ms.
+- `speed_set_view_throughput` — set-based SQL view: rows/s at ≥ 75% of the floor (the slower of memcpy, Lance write and the plain-script baseline).
+- `speed_set_view_memory_bounded` — set-based SQL view: peak RSS stays flat (≤ 1.2×) when the input grows 10×; nothing loads a whole table.
+- `speed_set_view_copies` — set-based SQL view: bytes copied per input byte ≤ the core-model count (Arrow batches cross processes without copying).
+- `speed_set_view_150ms` — set-based SQL view across a 150 ms link: wall time ≤ floor + the requests.md round trips × 150 ms.
+- `speed_row_view_throughput` — row-local SQL view: rows/s at ≥ 75% of the floor (the slower of memcpy, Lance write and the plain-script baseline).
+- `speed_row_view_memory_bounded` — row-local SQL view: peak RSS stays flat (≤ 1.2×) when the input grows 10×; nothing loads a whole table.
+- `speed_row_view_copies` — row-local SQL view: bytes copied per input byte ≤ the core-model count (Arrow batches cross processes without copying).
+- `speed_row_view_150ms` — row-local SQL view across a 150 ms link: wall time ≤ floor + the requests.md round trips × 150 ms.
+- `speed_live_join_throughput` — live join of two tables: rows/s at ≥ 75% of the floor (the slower of memcpy, Lance write and the plain-script baseline).
+- `speed_live_join_memory_bounded` — live join of two tables: peak RSS stays flat (≤ 1.2×) when the input grows 10×; nothing loads a whole table.
+- `speed_live_join_copies` — live join of two tables: bytes copied per input byte ≤ the core-model count (Arrow batches cross processes without copying).
+- `speed_live_join_150ms` — live join of two tables across a 150 ms link: wall time ≤ floor + the requests.md round trips × 150 ms.
+- `speed_follow_throughput` — follow=True job: rows/s at ≥ 75% of the floor (the slower of memcpy, Lance write and the plain-script baseline).
+- `speed_follow_memory_bounded` — follow=True job: peak RSS stays flat (≤ 1.2×) when the input grows 10×; nothing loads a whole table.
+- `speed_follow_copies` — follow=True job: bytes copied per input byte ≤ the core-model count (Arrow batches cross processes without copying).
+- `speed_follow_150ms` — follow=True job across a 150 ms link: wall time ≤ floor + the requests.md round trips × 150 ms.
+- `speed_by_throughput` — by= partitions: rows/s at ≥ 75% of the floor (the slower of memcpy, Lance write and the plain-script baseline).
+- `speed_by_memory_bounded` — by= partitions: peak RSS stays flat (≤ 1.2×) when the input grows 10×; nothing loads a whole table.
+- `speed_by_copies` — by= partitions: bytes copied per input byte ≤ the core-model count (Arrow batches cross processes without copying).
+- `speed_by_150ms` — by= partitions across a 150 ms link: wall time ≤ floor + the requests.md round trips × 150 ms.
+- `speed_ranks_throughput` — count=N group: rows/s at ≥ 75% of the floor (the slower of memcpy, Lance write and the plain-script baseline).
+- `speed_ranks_memory_bounded` — count=N group: peak RSS stays flat (≤ 1.2×) when the input grows 10×; nothing loads a whole table.
+- `speed_ranks_copies` — count=N group: bytes copied per input byte ≤ the core-model count (Arrow batches cross processes without copying).
+- `speed_ranks_150ms` — count=N group across a 150 ms link: wall time ≤ floor + the requests.md round trips × 150 ms.
+- `speed_batch_throughput` — Batch with OOM split: rows/s at ≥ 75% of the floor (the slower of memcpy, Lance write and the plain-script baseline).
+- `speed_batch_memory_bounded` — Batch with OOM split: peak RSS stays flat (≤ 1.2×) when the input grows 10×; nothing loads a whole table.
+- `speed_batch_copies` — Batch with OOM split: bytes copied per input byte ≤ the core-model count (Arrow batches cross processes without copying).
+- `speed_batch_150ms` — Batch with OOM split across a 150 ms link: wall time ≤ floor + the requests.md round trips × 150 ms.
+- `speed_blobs_throughput` — Path blobs and range reads: rows/s at ≥ 75% of the floor (the slower of memcpy, Lance write and the plain-script baseline).
+- `speed_blobs_memory_bounded` — Path blobs and range reads: peak RSS stays flat (≤ 1.2×) when the input grows 10×; nothing loads a whole table.
+- `speed_blobs_copies` — Path blobs and range reads: bytes copied per input byte ≤ the core-model count (Arrow batches cross processes without copying).
+- `speed_blobs_150ms` — Path blobs and range reads across a 150 ms link: wall time ≤ floor + the requests.md round trips × 150 ms.
 
 ## core-model §4 failure cases → tests
 
