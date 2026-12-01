@@ -70,7 +70,8 @@ pub(crate) async fn view(
     let spill = Spill { store, dir: "spill".into(), budget: crate::view::BUDGET };
     let (sql, block, held) = (sql.clone(), lease.blocks.start, (vec![], 0));
     let own = before(node, lease).await?;
-    let pending = Some(Pending { ctx, sql, live, block, spill, held, own });
+    let finite = (!lease.options.follow).then(|| dir.to_path_buf());
+    let pending = Some(Pending { ctx, sql, live, block, spill, held, own, finite });
     let mut lazy = LazyView { tables, pending, built: None };
     lazy.build(false).await?; // no event held yet
     Ok(Some(Box::new(lazy)))

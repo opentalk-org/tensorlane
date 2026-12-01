@@ -253,3 +253,44 @@ async fn a_computed_column_takes_its_ops_declared_type_before_any_cell() -> Resu
     assert_eq!(table.schema().field_with_name("r")?.data_type(), declared.data_type(), "no cell stored yet");
     Ok(())
 }
+
+#[tokio::test]
+async fn zz_thin_probe_list_null_under_list_int() -> Result<()> {
+    use arrow_array::builder::{Int64Builder, ListBuilder, NullBuilder};
+    let e = Env::new().await;
+    let frag = |id: u64, ids: &[&str], v: ArrayRef| {
+        let id_column: ArrayRef = Arc::new(StringArray::from(ids.to_vec()));
+        let pos: ArrayRef =
+            Arc::new(Pos::to_arrow(&(0..ids.len()).map(|i| p_(&[id as i64, i as i64])).collect::<Vec<_>>()));
+        RecordBatch::try_from_iter([("_id", id_column), ("_pos", pos), ("v", v)]).unwrap()
+    };
+    let mut ints = ListBuilder::new(Int64Builder::new());
+    ints.values().append_value(1);
+    ints.append(true);
+    let mut nulls = ListBuilder::new(NullBuilder::new());
+    nulls.append(true);
+    nulls.append(true);
+    let a = write_fragment(&e.1, e.3, FileId(1), &frag(1, &["a"], Arc::new(ints.finish()))).await?;
+    e.commit(vec![a], vec![]).await?;
+    let b = write_fragment(&e.1, e.3, FileId(2), &frag(2, &["b", "c"], Arc::new(nulls.finish()))).await;
+    println!("PROBE write {:?}", b.as_ref().map(|_| ()));
+    let r = e.commit(vec![b?], vec![]).await;
+    println!("PROBE commit {r:?}");
+    let batches: Result<Vec<RecordBatch>> = scan(&e.1, &e.2, e.3).await?.try_collect().await;
+    match batches {
+        Ok(b) => {
+            for x in &b {
+                let v = x.column_by_name("v").unwrap();
+                let shown: Vec<String> = (0..v.len())
+                    .map(|i| {
+                        lance::deps::datafusion::arrow::util::display::array_value_to_string(v, i).unwrap()
+                            + if v.is_null(i) { "(null)" } else { "" }
+                    })
+                    .collect();
+                println!("PROBE scan {:?} rows {:?}", v.data_type(), shown);
+            }
+        }
+        Err(e) => println!("PROBE scan err {e}"),
+    }
+    Ok(())
+}

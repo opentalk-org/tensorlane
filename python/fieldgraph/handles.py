@@ -205,7 +205,10 @@ class Actor:
             self._bundle = self._bundle or blob.bundle([self._op])
             blobs = {self._bundle[0]: str(self._bundle[1])}
             with self._lock:
-                reply = self._project._rt.actor_call(self._name, graph, method, row, self._idle, blobs)
+                workers = worker_defs(self._project._workers)  # as `run` sends them
+                reply = self._project._rt.actor_call(
+                    self._name, graph, method, row, self._idle, blobs, workers
+                )
                 self._sent.append(Future(self._project, reply, method))
                 self._idle_after(self._sent[-1])
                 return self._sent[-1]

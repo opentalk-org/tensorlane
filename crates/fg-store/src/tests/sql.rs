@@ -111,3 +111,11 @@ fn a_blob_column_reads_as_its_hash() {
     assert_eq!((out.column(0), out.column(1).is_null(1)), (&x, true));
     assert_eq!(out.column(1).as_any().downcast_ref::<StringArray>().unwrap().value(0), "ab");
 }
+
+#[test]
+fn a_table_ref_keeps_case_and_puts_system_tables_in_fg() {
+    // Parts writing `fg.calls` were validated against a bare `"fg.calls"`, a table no session has.
+    use datafusion::common::TableReference;
+    assert_eq!(table_ref("fg.calls"), TableReference::partial("fg", "calls"));
+    assert_eq!(table_ref("Tin"), TableReference::bare("Tin"));
+}

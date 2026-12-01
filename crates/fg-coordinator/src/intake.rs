@@ -346,7 +346,7 @@ impl Intake {
             let taken = kept.keys().filter(|k| k.0 == *id).count();
             // Ended, or every final part is in: `Ended` itself waits for the acks.
             let finals = g.streams.iter().filter_map(|(t, s)| Some((*t, s.last?)));
-            let last = g.last.clone().or(Some(finals.collect()).filter(|_| g.finals_in()))?;
+            let last = g.last.clone().or_else(|| g.finals_in().then(|| finals.collect()))?;
             (g.in_round == taken && last.iter().all(|(t, seq)| at(t).unwrap_or(0) >= *seq)).then_some(())?;
             n += 1;
         }

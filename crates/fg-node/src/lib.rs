@@ -17,6 +17,7 @@ pub mod engine;
 mod env;
 mod expand;
 mod feed;
+mod finite;
 mod flight;
 mod gpu;
 mod groups;

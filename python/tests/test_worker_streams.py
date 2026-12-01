@@ -38,7 +38,9 @@ def inputs(*passes):
 
 def test_each_iter_opens_a_pass(module):
     (got,) = serve(module(SRC), ("twice", {}, *inputs([1, 2], [3, 4])))
-    assert got[:3] == [({"Pass": {"param": "xs"}}, None)] * 2 + [({"Return": {"row": 0}}, [[3, 4]])]
+    assert got[:3] == [({"Pass": {"param": "xs"}}, None)] * 2 + [
+        ({"Return": {"row": 0, "read": [3]}}, [[3, 4]])
+    ]
 
 
 def checkpoints(got):
@@ -52,25 +54,17 @@ def kinds(got):
 def test_checkpoint_is_the_last_yield_of_the_resume_type(module):
     m = module(SRC)
     (got,) = serve(m, ("train", {}, *inputs([1, 2])))
-    assert kinds(got) == [
-        "Pass",
-        "Yield",
-        "Yield",
-        "Checkpoint",
-        "Yield",
-        "Yield",
-        "Checkpoint",
-        "Yield",
-        "Mark",
-    ]
+    assert kinds(got) == ["Pass", "Yield", "Checkpoint", "Yield", "Checkpoint", "Yield", "Return", "Mark"], (
+        "a resume-type yield is state only, never a row"
+    )
     assert checkpoints(got) == [m.State(1), m.State(3)], "a later dict yield does not replace it"
     reads = [next(iter(x.values()))["read"] for x, _ in got if {"Yield", "Checkpoint"} & set(x)]
     # rows consumed when each was sent (N-chain R6); the last yield went out after the end was read
-    assert reads == [[1], [1], [1], [2], [2], [2], [3]], "an end read counts as one more read"
+    assert reads == [[1], [1], [2], [2], [3]], "an end read counts as one more read"
     yields = [b for x, b in got if "Yield" in x]
-    assert yields[1] == [{"n": 1}] and yields[2] == [
+    assert yields[1] == [
         {"draw": None, "after": 1},
-        {"draw": yields[2][1]["draw"], "after": None},
+        {"draw": yields[1][1]["draw"], "after": None},
     ]
     sent, calls = (
         [],
@@ -171,3 +165,20 @@ def test_a_yielded_record_is_typed_by_its_dataclass_annotations(module):
 def call(m, name: str, streams: list[str]) -> dict:
     meta = {"op_key": "07" * 16, "seed": 1, "lang": "python", "instance": None, "method": None, "tmpdir": ""}
     return {**meta, "call_key": "0" * 32, "entry": f"{m.__name__}:{name}", "streams": streams, "batch": False}
+
+
+def test_a_stream_call_ends_saying_whether_it_read_its_end(module):
+    # A generator returning None sent no Return: the node kept its last checkpoint's read, never
+    # counted the end it read, and an append then hit instead of continuing the chain.
+    m = module(
+        SRC
+        + "def first(xs: typing.Iterator[int]):\n    for x in xs:\n        yield {'x': x}\n        return\n"
+    )
+    (done,) = serve(m, ("train", {}, *inputs([1, 2])))
+    (early,) = serve(m, ("first", {}, *inputs([1, 2])))
+
+    def ended(got):
+        return [x["Return"]["read"] for x, _ in got if "Return" in x]
+
+    assert ended(done) == [[3]], "it read its 2 rows and its end"
+    assert ended(early) == [[1]], "it stopped before its end"

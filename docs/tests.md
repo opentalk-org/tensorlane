@@ -319,7 +319,8 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_type_name_parses_back_without_field_metadata` — the column type a part or catalog row carries parses back, nested codec tags dropped.
 - `widening_rules` — table: int→float widens once, also as list items and across interleaved cells; null→struct; a struct field added later reads null before; string vs int conflicts; an int out of range gives a clear error.
 
-`crates/fg-store/src/tests/sql.rs` — **113 lines**
+`crates/fg-store/src/tests/sql.rs` — **121 lines**
+- `a_table_ref_keeps_case_and_puts_system_tables_in_fg` — `Tin` stays as written; `fg.calls` is table `calls` in schema `fg`.
 - `rewrite_versions_and_params` — table: numeric, `job-`, `call-` and tag versions; `:name` and positional params as literals; the versions a query pins (what GC keeps for a stored view); placeholders never inside strings, comments or array slices; a quote in a version is escaped; non-queries are rejected naming the statement; `information_schema` plans; `*` hides system columns over joins in parentheses, `UNNEST`, unaliased subqueries, `public.t`, `datafusion.public.t`, quoted and unquoted mixed-case names (R1-13).
 - `a_blob_column_reads_as_its_hash` (MVP 2) — a client's SQL result shows a blob column as its content hash (null stays null); other columns pass untouched.
 
@@ -420,6 +421,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `slots_are_reused_and_idle_ones_exit` — the process table reuses slots across jobs and reaps idle ones.
 - `slots_give_their_workers_back_while_still_shared` — a lease's workers return to the pool even while a clone of its slots lives; a worker still in a call is killed instead.
 - `live_scaling_grows_slots_and_drains_the_newest` (MVP 5) — after `scale(w, 4)` a stage's next calls start the missing workers; after `scale(w, 1)` the newest drain and stop once they hold no call.
+- `starting_slots_start_their_workers_in_the_background` — `Slots::starting` returns before its workers start, so the lease reads its input meanwhile; `release` waits for the starts and gives the workers back.
 
 `crates/fg-py/src/tests/errors.rs` — **21 lines**
 - `native_errors_map_to_python_exceptions` — table: RecipeConflict, VersionGone, PermissionDenied, PlanningError (a `ValueError` subclass), NotFound → `KeyError`, otherwise FieldgraphError.
@@ -609,7 +611,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 
 ### MVP 3 · Integration, Python — 1,313 lines, 71 tests
 
-`tests/test_expand.py` — **273 lines**
+`tests/test_expand.py` — **283 lines**
 - `children_ids_parents_and_order` — `key=` gives `_id`; without it `_id` is the parent `_id` plus an index; `_parent` and `_pos = P++[i]` follow parent order.
 - `deleting_a_parent_removes_its_children` — and the children's downstream cells.
 - `duplicate_child_id_fails_the_job_with_a_reason` — duplicates across parents, or a new parent yielding an existing id, fail naming both; a deleted parent's ids are free again. Conformance "Duplicate identity", generated half.
@@ -631,6 +633,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `rerun_hits_every_link` — a rerun on unchanged input calls no user code, and `fg.calls` shows every link a hit.
 - `append_continues_from_the_last_link` — after an append, the call restarts from its last checkpoint and reads only the new rows. Conformance "Continue".
 - `edit_restarts_from_the_link_before_it` — editing or inserting a row a link read restarts from the link before; the output equals a fresh run. Conformance "Rewind".
+- `checkpoints_are_state_not_output_rows` — a `resume=`-type yield is a checkpoint only: the output holds just the other yields.
 - `grown_multi_pass_input_continues_from_its_last_link` — after an append to a two-pass call's input, the call restarts after its last link before pass 1 ended, and the output equals a fresh run. Conformance "Multiple passes" (approved).
 - `early_stopped_stream_hits_after_an_append` — a call that stopped reading before the end is a hit after rows are appended past what it read (approved).
 - `crash_restarts_from_the_last_link` — with `resume=`, a killed call restarts after its last committed link and voids only rows after it; without `resume=` it is one link, so it restarts and replaces its yields.
@@ -737,9 +740,10 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `graph_rejects_input_mutation` — adding, replacing or deleting an input column fails and leaves the table unchanged, even when the wiring function raises later (api-consistency §2).
 - `graph_returns_the_wiring_result` — the result is unchanged, and tables created inside still work.
 
-`python/tests/test_worker_streams.py` — **173 lines**
+`python/tests/test_worker_streams.py` — **184 lines**
 - `a_stream_sends_its_yields_before_it_waits_for_more_input`, `a_slow_source_sends_each_yield_held_past_the_hold_time` — live readers see yields without waiting for 1024 of them; `a_yielded_record_is_typed_by_its_dataclass_annotations`.
 - `each_iter_opens_a_pass` — the worker records a pass per `iter()` with consumed offsets.
+- `a_stream_call_ends_saying_whether_it_read_its_end` — a stream call ends with `Return{read}`: its rows plus one when it read its end, not when it stopped early.
 - `checkpoint_is_the_last_yield_of_the_resume_type` — a later yield of another type does not replace it.
 - `worker_reseeds_at_each_closed_link` — after link k closes, and at a restart after link k, the worker reseeds from link k's key, before a user `resume=` restores its own generator state.
 
@@ -777,8 +781,8 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 `crates/fg-logic/src/tests/voids.rs` — **50 lines**
 - `restart_voids_by_kind` (§4 #9) — table: a restart after link k voids `[block, >k]`; a chain returning at link n voids links above n; a parent with n < c voids `P++[n..)`; `From(0)` voids every link of the old call.
 
-`crates/fg-store/src/tests/classify.rs` — **82 lines**
-- `classifier_table` (§4 #21) — table: filter and projection, `UNION ALL` arms, parent and id joins, fixed lookups, aggregates, distinct, window and order, narrowed row-local queries; a view's inputs: stored system datasets but not catalog tables, and a pinned read as `t@v` with its version bound from params.
+`crates/fg-store/src/tests/classify.rs` — **84 lines**
+- `classifier_table` (§4 #21) — table: filter and projection, `UNION ALL` arms, parent and id joins, fixed lookups, aggregates, distinct, window and order, narrowed row-local queries; a view's inputs: stored system datasets but not catalog tables, and a pinned read as `t@v` with its version bound from params; a view reading itself, at any version, names as written.
 - `view_key_normalizes_formatting` — whitespace and comments do not change the view key; params do.
 
 `crates/fg-store/src/tests/keep.rs` — **54 lines**
@@ -897,7 +901,7 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 
 ### MVP 4 · Unit, Python — 50 lines, 1 test
 
-`python/tests/test_actor_validation.py` — **80 lines**
+`python/tests/test_actor_validation.py` — **82 lines**
 - `actor_definition_rules` — table: a non-class op; `batch`, `by`, `stream` or `concurrency>1`; public generator methods; class `stop`, `__enter__` or `__exit__`; unknown or private method names raise `AttributeError`; method signatures bind without `self`.
 
 ### MVP 4 · Unit, Rust — 303 lines, 11 tests
@@ -1032,6 +1036,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 
 `crates/fg-node/src/tests/slots.rs` — **100 lines** (`Slots` and the call temp dirs of `tmpdir.rs`)
 - `call_tmpdir_lifecycle` — created per call, removed when its stream closes, swept at startup, active dirs protected.
+- `a_failed_background_start_fails_its_slots_first_call_with_its_error` — a worker that fails to start fails the slot's first call with the start's own error, and the slot stays down.
 
 `crates/fg-node/src/tests/env.rs` — **61 lines**
 - `bundle_is_fetched_once_checked_and_held_against_gc` — a bundle is fetched once per hash (or taken from the lease's bytes, no read), hash-checked, refuses absolute or `..` paths; gc keeps a held bundle's tar, its unpacked dir and live staging dirs.

@@ -102,7 +102,7 @@ def test_one_call_stream_per_op_shape(module):
     ]
     got = serve(module(SRC), ("double", {"x": [1, 2]}), ("explode", {"x": [3]}), ("total", {}, *rows))
     assert got[:2] == [[("Batch", [2, 4]), END], [({"Yield": {"row": 0, "read": []}}, [0, 1, 2]), END]]
-    assert got[2] == [({"Pass": {"param": "xs"}}, None), ({"Return": {"row": 0}}, [7]), END]
+    assert got[2] == [({"Pass": {"param": "xs"}}, None), ({"Return": {"row": 0, "read": [4]}}, [7]), END]
 
 
 def test_exceptions_cross_with_type_message_and_traceback(module, capfd):

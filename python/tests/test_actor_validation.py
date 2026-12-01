@@ -69,11 +69,13 @@ def test_actor_definition_rules(p):
     assert p.calls == [], "stopping an unopened actor is a no-op"
     pytest.raises(TypeError, a.add, 1, 2), pytest.raises(TypeError, a.zero)
     future = a.add(2, times=3)
-    (name, ir, method, args, idle, blobs) = p.calls[0]
+    (name, ir, method, args, idle, blobs, workers) = p.calls[0]
     assert (name, method, idle, args.to_pylist()) == ("c", "add", 600, [{"k": 2, "times": 3}]), (
         "bound without self"
     )
-    assert b'"Actor":"c"' in ir and len(blobs) == 1 and future.result() == 7 == future.result()
+    assert (
+        b'"Actor":"c"' in ir and len(blobs) == 1 and workers == [] and future.result() == 7 == future.result()
+    )
     assert a.zero(1) and a.make(2) and [c[3].schema.names for c in p.calls[1:]] == [["x"], ["a"]]
     with a:
         pass

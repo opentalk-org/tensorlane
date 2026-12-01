@@ -13,6 +13,7 @@ mod client;
 pub use arrow_array::RecordBatch;
 pub use client::{Answer, Client, Reopen, dial_cluster, unexpected};
 pub use fg_node::Launcher;
+pub use fg_store::classify::reads_itself;
 
 use arrow_array::ArrayRef;
 use fg_coordinator::Coordinator;

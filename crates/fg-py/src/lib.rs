@@ -207,6 +207,13 @@ fn requests(rt: PyRef<runtime::Runtime>) -> u64 {
     rt.client().next.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether view `name` over `sql` with `params` (JSON) reads itself; SQL that does not parse is
+/// left to planning.
+#[pyfunction]
+fn view_reads_itself(name: &str, sql: &str, params: &str) -> bool {
+    fg_embed::reads_itself(name, sql, params).unwrap_or(false)
+}
+
 /// Closes the stores this process hosts (registered with `atexit`).
 #[pyfunction]
 fn close_all(py: Python<'_>) {
@@ -229,6 +236,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(value_keys, m)?)?;
     m.add_function(wrap_pyfunction!(worker_link, m)?)?;
     m.add_function(wrap_pyfunction!(close_all, m)?)?;
+    m.add_function(wrap_pyfunction!(view_reads_itself, m)?)?;
     m.py().import("atexit")?.call_method1("register", (m.getattr("close_all")?,))?;
     Ok(())
 }

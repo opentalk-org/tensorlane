@@ -160,6 +160,14 @@ impl SchemaProvider for Tables {
     }
 }
 
+/// Table `name` as written (`Tin`, `t@3`); a system table `fg.<t>` in schema `fg`.
+pub fn table_ref(name: &str) -> datafusion::common::TableReference {
+    match name.split_once('.') {
+        Some(("fg", t)) => datafusion::common::TableReference::partial("fg", t),
+        _ => datafusion::common::TableReference::bare(name),
+    }
+}
+
 /// A session over the store: user tables, `fg.*` and the extra functions.
 pub async fn context(store: &Store, catalog: &Catalog) -> Result<SessionContext> {
     context_as(store, catalog, &Session::default()).await

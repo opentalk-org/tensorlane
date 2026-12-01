@@ -21,7 +21,6 @@ use fg_model::{Error, Result};
 use fg_store::catalog::Catalog;
 use fg_store::tables::Change;
 use fg_store::{objstore::Store, sql};
-use lance::deps::datafusion::common::TableReference;
 use lance::deps::datafusion::prelude::SessionContext;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -98,6 +97,7 @@ pub async fn plan(
             *rank = Some(catalog.rank(*t, source).await?);
         }
     }
+    fg_store::classify::check_views(store, catalog, &graph, &|t| heads.get(t).map(|h| h.0)).await?;
     let selection = graph.select_stored(|t| heads.get(t).is_some_and(|h| h.1.is_some()));
     facts.outputs.extend(crate::options::expanded_by(catalog, &graph).await?);
     facts.outputs.extend(crate::resume::streamed_by(catalog, &graph).await?);
@@ -159,7 +159,7 @@ impl HeadCache {
         head: Option<u64>,
     ) -> Result<SchemaRef> {
         let table = ctx
-            .table_provider(TableReference::bare(name))
+            .table_provider(fg_store::sql::table_ref(name))
             .await
             .map_err(|e| Error::Failed(format!("table {name}: {e}")))?;
         if let Some(v) = head {

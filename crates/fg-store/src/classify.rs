@@ -11,8 +11,8 @@
 
 use fg_model::ids::{Domain, Key};
 use fg_model::{Error, Result};
-use lance::deps::datafusion::common::TableReference;
 use lance::deps::datafusion::common::tree_node::TreeNode;
+use lance::deps::datafusion::common::{DataFusionError, TableReference};
 use lance::deps::datafusion::logical_expr::{Distinct, Expr, JoinType, LogicalPlan};
 use lance::deps::datafusion::prelude::SessionContext;
 use lance::deps::datafusion::sql::sqlparser::dialect::GenericDialect;
@@ -141,6 +141,36 @@ pub fn view_reads(
         Some(_) => Some(t.to_string()).filter(|n| crate::system::DATASETS.iter().any(|d| d.0 == n)),
     };
     Ok(tables.iter().filter_map(name).collect())
+}
+
+/// Refuses a view of `graph` that names a column its inputs lack, before any op runs: each plans
+/// over the store with the graph's computed columns pending (`ids` names their tables). Other
+/// planning errors (a type known only once cells exist) are left to the view's run.
+pub async fn check_views(
+    store: &crate::objstore::Store,
+    catalog: &crate::catalog::Catalog,
+    graph: &fg_logic::ir::GraphSpec,
+    ids: &(dyn Fn(&str) -> Option<fg_model::ids::TableId> + Sync),
+) -> Result<()> {
+    use fg_logic::ir::{Name, Node};
+    let pending = graph.nodes.iter().filter_map(|n| match n {
+        (Name::Column { table, column }, Node::Column { op, .. }) => {
+            Some((ids(table)?, column.clone(), op.op_key))
+        }
+        _ => None,
+    });
+    let session = crate::serve::Session { pending: pending.collect(), ..Default::default() };
+    let ctx = crate::sql::context_as(store, catalog, &session).await?;
+    for (name, node) in &graph.nodes {
+        let (Name::View(v), Node::View { sql, params }) = (name, node) else { continue };
+        let text = crate::sqltext::rewrite(sql, &crate::sqltext::Params::from_json(params)?)?;
+        if let Err(e) = ctx.state().create_logical_plan(&text).await
+            && matches!(e.find_root(), DataFusionError::SchemaError(..))
+        {
+            return Err(Error::Invalid(format!("view {v}: {e}")));
+        }
+    }
+    Ok(())
 }
 
 /// Whether view `name`'s SQL reads `name` itself, at any version: a cycle a definition makes on its

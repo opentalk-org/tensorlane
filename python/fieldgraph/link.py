@@ -315,15 +315,15 @@ class Yields:
 
     def __call__(self, v) -> None:
         with self.lock:
+            if self.resume is not None and isinstance(v, self.resume):  # state only, never a row
+                self.flush()
+                return checkpoint(self.inbox, self.row, v, self.call_key)
             held = time.monotonic() - self.since > HELD_S
             if self.items and (type(v) is not self.kind or len(self.items) >= CHUNK or held):
                 self.flush()
             self.since = self.since if self.items else time.monotonic()
             self.kind = type(v)
             self.items.append(v), self.rows.append(self.row)
-            if self.resume is not None and isinstance(v, self.resume):
-                self.flush()
-                checkpoint(self.inbox, self.row, v, self.call_key)
 
     def flush(self) -> None:
         with self.lock:

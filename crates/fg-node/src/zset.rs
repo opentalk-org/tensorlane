@@ -177,8 +177,9 @@ impl Linear {
         for (k, (name, edge)) in inputs.iter().enumerate() {
             let schema = sql_schema(edge, k);
             let empty = MemTable::try_new(schema, vec![vec![]]).map_err(df)?;
-            ctx.deregister_table(name.as_str()).map_err(df)?;
-            ctx.register_table(name.as_str(), Arc::new(empty)).map_err(df)?;
+            let named = datafusion::common::TableReference::bare(name.as_str()); // as written: `Tin`
+            ctx.deregister_table(named.clone()).map_err(df)?;
+            ctx.register_table(named, Arc::new(empty)).map_err(df)?;
         }
         let plan = ctx.state().create_logical_plan(sql).await.map_err(df)?;
         let plan = ctx.state().optimize(&plan).map_err(df)?;

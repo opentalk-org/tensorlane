@@ -147,7 +147,7 @@ pub(crate) fn retyped(
 ) -> Result<lance::datatypes::Schema> {
     let Some(at) = schema.fields.iter().position(|f| &f.name == c.name()) else { return Ok(schema) };
     let have = schema.fields[at].data_type();
-    if &have == c.data_type() || c.data_type() == &arrow_schema::DataType::Null {
+    if fg_logic::commit::filled(&have, c.data_type()).as_ref() == Some(&have) {
         return Ok(schema);
     }
     if widen(c.name(), &have, c.data_type())? != *c.data_type() {

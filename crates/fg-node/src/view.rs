@@ -99,6 +99,11 @@ impl View {
         Ok(view)
     }
 
+    /// Whether the view is row-local (no GROUP BY or DISTINCT).
+    pub(crate) fn row_local(&self) -> bool {
+        matches!(self.shape, Shape::Linear(_))
+    }
+
     fn joined(&mut self) -> &mut Joined {
         match &mut self.shape {
             Shape::Linear(j) => j,

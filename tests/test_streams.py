@@ -181,6 +181,12 @@ def test_edit_restarts_from_the_link_before_it(p, tmp_path):
     assert p.get(o.result) == 1 + 2 + 3 + 40 + 5 + 6
 
 
+def test_checkpoints_are_state_not_output_rows(p, tmp_path):
+    o = p.table("o", fg.op(running, resume="seen")(table(p), str(tmp_path / "log")))
+    ok(p.run(o))
+    assert vals(p, "SELECT count(*) FROM o") == [6], "only the dict yields are rows"
+
+
 def test_grown_multi_pass_input_continues_from_its_last_link(p, tmp_path):
     log = str(tmp_path / "log")
     t = table(p, 3)

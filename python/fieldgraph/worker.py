@@ -11,7 +11,7 @@ then a `Call` or `ActorCall`s. The reply, ending with `Stats` and `Mark::End`, o
   the rows finished so far go ahead in a `Batch` of their own;
 - a non-generator with stream parameters: `Return{row}` per argument row;
 - a generator: `Yield{row, read}` batches of consecutive records of one type (schema metadata `fg.type`,
-  K13), and after a yield of the `resume=` type `Checkpoint{row, read}` with its codec bytes
+  K13); a yield of the `resume=` type is state, never a row: `Checkpoint{row, read}` with its codec bytes
   (`read`: rows consumed in each stream's current pass, plus one once its end was read, in
   `Call.streams` order); then
   `Return{row}` when it returns a value;
@@ -180,10 +180,9 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
                 except BaseException:  # the parents before a failing one keep what they yielded
                     yields.stop.set(), yields.flush()
                     raise
-                if streams or value is not None or not o.yields:
+                if streams or value is not None or not o.yields:  # a stream call says what it read
                     yields.flush()
-                if value is not None or not o.yields:
-                    inbox.reply({"Return": {"row": i}}, {"value": [value]})
+                    inbox.reply({"Return": {"row": i, "read": inbox.read()}}, {"value": [value]})
                 continue
             try:  # a row that raises fails alone; an out-of-memory fails the call, which halves
                 value, error = await _invoke(fn, r, yields), None
