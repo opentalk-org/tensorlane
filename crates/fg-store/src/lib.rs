@@ -18,6 +18,7 @@ pub mod keep;
 pub mod keymap;
 mod lancefile;
 pub mod lease;
+mod local;
 pub mod objstore;
 mod overlaid;
 mod overlay;

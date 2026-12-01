@@ -231,3 +231,15 @@ async fn set_view_needs_no_commit_wait() {
     e.run(&g, &[]).await;
     assert_eq!(e.sql("SELECT n FROM v").await, ["6|210"]);
 }
+#[tokio::test]
+async fn a_lease_writing_more_files_than_its_first_id_block_commits() {
+    // 40 yields and 20 checkpoint packs need 60 file ids; the first block holds 16 (M4 hang).
+    let e = open("a_lease_writing_more_files_than_its_first_id_block_commits").await;
+    let names: Vec<String> = (0..40).map(|i| format!("r{i:02}")).collect();
+    let t: Vec<(&str, i64)> = names.iter().zip(1..).map(|(n, x)| (n.as_str(), x)).collect();
+    e.p.define("t", table(&t)).await.unwrap();
+    let mut g = GraphSpec::default();
+    rows(&mut g, "o", "count");
+    e.run(&g, &[]).await;
+    assert_eq!(e.sql("SELECT CAST(count(*) AS VARCHAR) FROM o").await, ["40"]);
+}

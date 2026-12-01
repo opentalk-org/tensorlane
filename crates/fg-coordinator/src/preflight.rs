@@ -213,3 +213,115 @@ pub(crate) async fn refuse(link: &fg_link::Link, why: &str) -> fg_model::Result<
 #[cfg(test)]
 #[path = "tests/preflight.rs"]
 mod tests;
+
+/// Free bytes under `dir`, from `df` (no libc binding in this crate).
+fn free_bytes(dir: &std::path::Path) -> Option<u64> {
+    let out = std::process::Command::new("df").arg("-Pk").arg(dir).output().ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    Some(text.lines().nth(1)?.split_whitespace().nth(3)?.parse::<u64>().ok()? * 1024)
+}
+
+/// `f`, failed when it takes over 5 s (a store that does not answer).
+async fn within<T>(f: impl std::future::Future<Output = fg_model::Result<T>>) -> fg_model::Result<T> {
+    let late = || fg_model::Error::Failed("no answer in 5 s".into());
+    tokio::time::timeout(std::time::Duration::from_secs(5), f).await.map_err(|_| late())?
+}
+
+/// Disk headroom `doctor` asks for: below it a node's spills and the cache's writes start failing.
+const HEADROOM: u64 = 1 << 30;
+
+impl crate::Shared {
+    /// `fg doctor`: one line per check (docs/contract/cli.md), in a fixed order; nothing is written.
+    pub(crate) async fn doctor(&self) -> Vec<fg_model::rpc::Check> {
+        use fg_model::fleet::Secret;
+        use fg_model::record::{File, Query};
+        let check = |name: &str, r: Result<String, String>| match r {
+            Ok(detail) => fg_model::rpc::Check { name: name.into(), ok: true, detail },
+            Err(detail) => fg_model::rpc::Check { name: name.into(), ok: false, detail },
+        };
+        let text = |e: fg_model::Error| e.to_string();
+        let mut out = vec![];
+        out.push(check("store", self.stores_answer().await));
+        let ok = !self.closed.load(std::sync::atomic::Ordering::Relaxed);
+        let owns =
+            format!("serves the project (round {})", self.round.load(std::sync::atomic::Ordering::Relaxed));
+        out.push(check("coordinator", if ok { Ok(owns) } else { Err("closed".into()) }));
+        let secrets = async {
+            let all = self.catalog.rows::<Secret>(Query::default()).await.map_err(text)?.len();
+            let open = self.open_secrets().await.map_err(text)?.len();
+            if open == all {
+                Ok(format!("{all} secret(s) open"))
+            } else {
+                Err(format!("{} of {all} secret(s) do not open", all - open))
+            }
+        };
+        out.push(check("secret", secrets.await));
+        let (nodes, over) = {
+            let fleet = self.fleet.lock().unwrap();
+            let over = fleet.nodes.values().filter_map(|n| Some((n.hello.as_ref()?, n.load)));
+            let over: Vec<String> =
+                over.filter(|(h, l)| l.budget_used > h.budget).map(|(h, _)| h.node.clone()).collect();
+            (fleet.capacities().len(), over)
+        };
+        out.push(check("tls", Ok(format!("{nodes} node(s) connected over mutual TLS"))));
+        let cgroup = format!("nodes over their memory budget: {over:?}");
+        out.push(check("cgroup", if over.is_empty() { Ok(cgroup) } else { Err(cgroup) }));
+        let dir = std::env::temp_dir();
+        let disk = match free_bytes(&dir) {
+            Some(free) if free >= HEADROOM => Ok(format!("{} MiB free in {}", free >> 20, dir.display())),
+            Some(free) => Err(format!("{} MiB free in {} (under 1 GiB)", free >> 20, dir.display())),
+            None => Err(format!("cannot read free space of {}", dir.display())),
+        };
+        out.push(check("disk", disk));
+        let stalled = self.stalled();
+        out.push(check(
+            "stale commits",
+            if stalled.is_empty() {
+                Ok("none".into())
+            } else {
+                Err(format!("no commit for 60 s: {stalled:?}"))
+            },
+        ));
+        let orphans = Query {
+            filter: Some(
+                "op_key IS NOT NULL AND retired IS NULL AND op_key NOT IN (SELECT op_key FROM ops)".into(),
+            ),
+            limit: Some(1000),
+            ..Query::default()
+        };
+        let orphans = self.catalog.rows::<File>(orphans).await.map(|f| f.len()).map_err(text);
+        out.push(check(
+            "orphaned caches",
+            orphans.map(|n| format!("{n} cache file(s) of no op (gc removes them)")),
+        ));
+        out
+    }
+
+    /// The project's store and every configured store answer a read within 5 s.
+    async fn stores_answer(&self) -> Result<String, String> {
+        use fg_model::fleet::StoreRow;
+        within(fg_store::placement::probe(&self.store))
+            .await
+            .map_err(|e| format!("the project store: {e}"))?;
+        let rows = self.catalog.rows::<StoreRow>(Default::default()).await.map_err(|e| e.to_string())?;
+        for row in &rows {
+            let secret = match &row.secret_sealed {
+                Some(sealed) => Some(self.unsealed(sealed).map_err(|e| format!("{}: {e}", row.target))?),
+                None => None,
+            };
+            let mut options = vec![];
+            let pairs = [
+                ("aws_endpoint", row.endpoint.clone()),
+                ("aws_region", row.region.clone()),
+                ("aws_access_key_id", row.access_key.clone()),
+                ("aws_secret_access_key", secret),
+                ("aws_allow_http", row.allow_http.then(|| "true".to_owned())),
+            ];
+            options.extend(pairs.iter().filter_map(|(k, v)| Some((*k, v.as_deref()?))));
+            let store = fg_store::objstore::Store::connect(&row.target, &options);
+            let answered = async { fg_store::placement::probe(&store?).await };
+            within(answered).await.map_err(|e| format!("{}: {e}", row.target))?;
+        }
+        Ok(format!("{} store(s) answer", rows.len() + 1))
+    }
+}

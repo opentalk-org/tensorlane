@@ -93,7 +93,7 @@ def test_gc_of_a_table_removes_its_old_versions_now(p, monkeypatch):
     assert p.run(old_v).wait(60).status == "succeeded"  # stored: its SQL now pins `pointed`
     p.gc("t")
     p.gc("v")
-    with pytest.raises(fg.VersionGone):
+    with pytest.raises(fg.VersionGone, match=f"version {first} of table t"):
         p.sql(f"SELECT x FROM t FOR VERSION AS OF {first}").to_pylist()
     assert p.sql("SELECT x FROM t ORDER BY _pos").to_pylist() == [{"x": 1}, {"x": 2}]
     assert pointed in versions(p, "v"), "a stored view points into it"

@@ -195,11 +195,11 @@ fn types(parts: &[(JobId, &Part)], stored: &Stored) -> Vec<(JobId, String)> {
 /// not widen to it (the rule job outputs follow), or widens past it (a fragment column keeps its
 /// type), fails naming the column. An all-null stored column takes the rows' type first (`retype_nulls`).
 pub(crate) async fn typed(
-    store: &Store,
-    catalog: &Catalog,
+    cx: &crate::edits::Ctx<'_>,
     (t, table): (TableId, &str),
     rows: &arrow_array::RecordBatch,
 ) -> Result<arrow_array::RecordBatch> {
+    let (store, catalog) = (cx.store, cx.catalog);
     if catalog.head(t).await?.is_none() {
         return Ok(rows.clone());
     }
@@ -210,7 +210,7 @@ pub(crate) async fn typed(
         Ok::<_, Error>(provider?.schema())
     };
     let mut stored = schema().await?;
-    if retype_nulls(store, catalog, t, &stored, &rows.schema()).await? {
+    if retype_nulls(store, catalog, t, &stored, &rows.schema()).await? | widen(cx, t, &stored, rows).await? {
         stored = schema().await?;
     }
     let (mut fields, mut columns) = (vec![], vec![]);
@@ -260,6 +260,28 @@ async fn retype_nulls(
         fg_store::catalog::Advance { table: t, from, to, lance, kind, rows: 0, job: None, files, coverage };
     catalog.commit(&fg_store::catalog::RoundRecord { advances: vec![advance], ..Default::default() }).await?;
     Ok(true)
+}
+
+/// Widens each stored column that `rows` bring a wider type for (an int column given a float), one
+/// version each; whether it did.
+async fn widen(
+    cx: &crate::edits::Ctx<'_>,
+    t: TableId,
+    stored: &Schema,
+    rows: &arrow_array::RecordBatch,
+) -> Result<bool> {
+    let mut done = false;
+    for f in rows.schema().fields() {
+        let Ok(have) = stored.field_with_name(f.name()) else { continue };
+        let (have, to) = (have.data_type(), f.data_type());
+        let wider = fg_store::schema::widen(f.name(), have, to).ok().as_ref() == Some(to);
+        if have != to && have != &arrow_schema::DataType::Null && wider {
+            let ids = cx.blocks.files(tables::widen_ids(cx.catalog, t).await?).await?;
+            tables::widen(cx.store, cx.catalog, t, f.name(), to, ids).await?;
+            done = true;
+        }
+    }
+    Ok(done)
 }
 
 /// Column `name`'s type as `DataFile.columns`, `CellFile.value_type` and `files.value_type` hold it: its

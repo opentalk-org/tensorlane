@@ -192,7 +192,7 @@ One row per op shape, for `tests/test_requests_matrix.py` (docs/tests.md "Reques
 | `shape.expand_stream` | G2 P1 · 2 | read `t` ‖ `s` 1 → f → child fragment 1 → manifest ‖ records 1 | C2 G2 P5 | 3 / 5 | as `shape.expand` |
 | `shape.value` | 0 · 0 | f → records ‖ value row 1 | C2 P3 | 1 / 3 | +1 vs plain: records |
 | `shape.source` | P1 · 1 | f → fragment 1 → manifest ‖ records 1 | C2 P5 | 2 / 4 | +1 vs plain: records and a manifest |
-| `shape.actor` | 0 · 0 | 3 calls → worker 0 → `stop`: log fragment ‖ records 1 → log manifest ‖ records 1 | C2 P5 | 2 / 4 | `ActorOpen` and `ActorStop` are C2. The calls are `fg.calls` rows too (system-tables contract, `test_actors`), so the records add P2 at no RTT. A plain script keeps no log |
+| `shape.actor` | 0 · 0 | 3 calls → worker 0 → `stop`: log fragment ‖ records 1 → log manifest ‖ records 1 | C2 P5 | 2 / 4 | `ActorOpen` and `ActorStop` are C2. The calls are `fg.calls` rows too (contract/system-tables.md §fg.calls: "Call/attempt records"), so the records add P2 at no RTT. A plain script keeps no log |
 | `shape.loop` | P2 · 1 | members exchange rows live in one lease → 2 fragments ‖ 1 → 2 manifests ‖ records 1 | C2 P7 | 2 / 4 | +1 vs plain: one commit for the component |
 | `shape.set_view` | G1 P1 · 2 | read `t` 1 → aggregate → fragment 1 → manifest 1 | C2 G1 P2 | 3 / 5 | a finite view's group state is its output, so it saves no separate state run |
 | `shape.row_view` | G1 P1 · 2 | read `t` 1 → project → cell run on `t`'s fragment 1 | C2 G1 P1 | 2 / 4 | region Cell (core-model §5): the view's column lives on its driving fragment |

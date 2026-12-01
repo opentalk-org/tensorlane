@@ -243,6 +243,27 @@ impl fg_store::serve::Fleet for Projects {
             Ok(Some((config.store, config.catalog)))
         })
     }
+
+    fn remove<'a>(&'a self, org: &'a str, name: &'a str) -> futures::future::BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let (filter, binds) = (Some("org = ? AND name = ?".to_owned()), vec![org.into(), name.into()]);
+            let q = Query { filter, binds, ..Default::default() };
+            let Some(row) = self.catalog.rows::<Project>(q.clone()).await?.pop() else {
+                return Err(Error::NotFound(format!("project {name:?}")));
+            };
+            self.catalog.delete::<Project>(q).await?;
+            let key = if org == LOCAL_ORG { name.to_owned() } else { format!("{org}/{name}") };
+            let open = self.open.lock().await.remove(&key);
+            // After the reply: the coordinator stops, then its store's objects go.
+            tokio::spawn(async move {
+                if let Some((c, _)) = open {
+                    let _ = c.shutdown().await;
+                }
+                let _ = fg_store::placement::remove_all(&row.store).await;
+            });
+            Ok(())
+        })
+    }
 }
 
 /// A link to project `key` of the cluster at `addr`, presenting the node's issued certificate.

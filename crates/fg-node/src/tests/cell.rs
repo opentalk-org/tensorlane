@@ -239,3 +239,36 @@ async fn a_covered_row_whose_input_was_computed_again_is_computed_again() {
     let done = d.compute(input, (&none, &fresh)).await.unwrap();
     assert_eq!(done.computed, [1], "but a row an earlier stage of the slice computed again");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slices_send_their_calls_in_order() {
+    // A worker serving calls one by one as they arrive, as a sync process does; x = 17 holds
+    // until `go`, so a later row sent ahead of an earlier one would hold that one back.
+    let (node, w) = fg_link::pair(fg_link::Carrier::Mem(Faults::default())).await.unwrap();
+    let (go, gate) = (Arc::new(tokio::sync::Notify::new()), std::sync::Mutex::new(()));
+    let held = go.clone();
+    tokio::spawn(async move {
+        let _serial = gate;
+        while let Some(s) = w.accept().await {
+            let Ok(Some(Msg::Call(c))) = s.recv().await else { continue };
+            let xs = c.args.column(0).as_primitive::<Int64Type>().values().to_vec();
+            if xs.contains(&17) {
+                held.notified().await;
+            }
+            drop(s.send(double(&xs)).await);
+            drop(s.send(Msg::Mark(fg_model::wire::Mark::End)).await);
+        }
+    });
+    let (st, batch) = rows(&(0..10).map(|i| (5, i as u32, 10 + i)).collect::<Vec<_>>());
+    let (tx, mut out, _c, _) = crate::engine::tests::start(vec![(st, vec![node])], store()).await;
+    tx.send(Msg::Rows { batch, file: FileId(5) }).await.unwrap();
+    let mut ahead = vec![];
+    while ahead.len() < 7 {
+        let next =
+            tokio::time::timeout(std::time::Duration::from_secs(5), crate::engine::tests::next(&mut out));
+        let Ok(rows) = next.await else { break };
+        ahead.extend(rows);
+    }
+    assert_eq!(ahead, (10..17).collect::<Vec<_>>(), "the rows before the held one go out");
+    go.notify_one();
+}

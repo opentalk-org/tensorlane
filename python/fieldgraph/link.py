@@ -63,6 +63,7 @@ class Inbox:
         self.passes, self.devices = {}, {}
         self.streams, self.consumed = [], {}  # rows read in the current pass of each stream param
         self.tmp = tempfile.gettempdir()
+        self.waiting = lambda: None  # before a stream waits for input: the yields held go out
 
     def take(self, want=lambda meta: True) -> tuple:
         for i, (meta, body) in enumerate(self.pending):
@@ -135,6 +136,7 @@ class Stream:
         inbox.send({"Pass": {"param": param}})
         inbox.consumed[param] = 0
         while True:
+            inbox.waiting()
             meta, body = inbox.take(
                 lambda m: (
                     isinstance(m, dict)

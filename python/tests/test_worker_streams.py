@@ -113,3 +113,33 @@ def records(reply) -> list[dict]:
     for _, batch in reply:
         out += [r for r in batch or () if isinstance(r, dict)]
     return out
+
+
+def test_a_stream_sends_its_yields_before_it_waits_for_more_input(module):
+    # A live (follow) input may not come for long: yields held for a batch never showed up.
+    m = module(
+        "import typing\ndef double(xs: typing.Iterator[int]):\n    for x in xs:\n        yield {'y': 2 * x}\n"
+    )
+    meta = {"op_key": "07" * 16, "seed": 1, "lang": "python", "instance": None, "method": None, "tmpdir": ""}
+    call = {**meta, "call_key": "0" * 32, "entry": f"{m.__name__}:double", "streams": ["xs"], "batch": False}
+    sent, seen = [], []
+
+    def msgs():
+        yield {"Call": call}, codec.encode({})
+        yield {"Input": {"param": "xs", "pass": 0, "end": False}}, codec.encode({"value": [1, 2]})
+        seen.extend(yielded(sent))  # the worker waits for more input here
+        yield {"Input": {"param": "xs", "pass": 0, "end": True}}, codec.encode({"value": [3]})
+        yield None
+
+    it = msgs()
+    asyncio.run(worker.serve_stream(lambda: next(it), lambda m, b=None: sent.append((m, b))))
+    assert seen == [{"y": 2}, {"y": 4}], "the first batch's yields went out before the wait"
+    assert [r["y"] for r in yielded(sent)] == [2, 4, 6]
+
+
+def yielded(sent) -> list[dict]:
+    """The records of the `Yield` replies sent so far."""
+    out = []
+    for m, b in sent:
+        out += codec.decode(b) if "Yield" in m else []
+    return out

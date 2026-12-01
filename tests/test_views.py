@@ -197,3 +197,18 @@ def test_reformatting_a_view_is_not_a_change(p):
     versions = rows(p, "SELECT job FROM fg.versions WHERE table_name = 'v'")
     assert second.id not in [r["job"] for r in versions]
     assert rows(p, "SELECT doc FROM fg.tables WHERE name = 'v'") == [{"doc": "Rows of t."}]
+
+
+def test_an_empty_view_keeps_its_columns(p):
+    p.table("t", [{"id": "r0", "x": 0}])
+    v = p.view("v", "SELECT _id, x AS z FROM t WHERE x > 2")
+    assert p.run(v).wait(30).status == "succeeded"
+    assert p.sql("SELECT z FROM v").to_pylist() == []  # its first run kept no row, but has z
+
+
+def test_a_set_view_of_an_aggregate_without_retraction(p):
+    # first_value cannot retract: inserts update it; a delete or update recomputes its group only.
+    t = p.table("t", [{"id": i, "x": i} for i in range(4)])
+    v = p.view("v", 'SELECT _id, first_value("x") AS w FROM t GROUP BY _id')
+    assert p.run(v).wait(30).status == "succeeded"
+    assert sorted(r["w"] for r in p.sql("SELECT w FROM v").to_pylist()) == [0, 1, 2, 3]

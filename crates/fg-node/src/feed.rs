@@ -4,7 +4,7 @@
 //! row at or below the last committed position read is dropped, so no position is read twice
 //! across the switch.
 
-use crate::engine::{Driver, Event, InputSpec, Lease};
+use crate::engine::{Driver, Event, InputSpec, Lease, Sink};
 use arrow_array::cast::AsArray;
 use arrow_array::{BooleanArray, RecordBatch};
 use fg_model::ids::{FileId, GenId, Pos, TableId};
@@ -41,13 +41,16 @@ fn listed(spec: &InputSpec) -> Option<BTreeSet<String>> {
 }
 
 /// The drivers' input tables in first-use order, their specs merged.
-fn inputs(drivers: &[Box<dyn Driver>]) -> Vec<Input> {
+fn inputs(drivers: &[Box<dyn Driver>], table: TableId) -> Vec<Input> {
     let mut inputs: Vec<Input> = vec![];
-    // A table a driver writes reaches the lease's drivers that write too from the engine (a loop).
+    // A table a driver writes reaches the lease's drivers that write too from the engine (a loop),
+    // and a value's call takes a table another driver writes rows to from it.
     let writes: BTreeSet<TableId> = drivers.iter().filter_map(|d| d.writes()).collect();
+    let emitted: BTreeSet<TableId> = crate::calls::outs(drivers, table).into_iter().flatten().collect();
     let fed = |d: &dyn Driver| {
-        let own = d.writes().is_some();
-        d.inputs().into_iter().filter(|s| !own || !writes.contains(&s.table)).collect::<Vec<_>>()
+        let routed =
+            |t: &TableId| (d.writes().is_some() && writes.contains(t)) || (!d.emits() && emitted.contains(t));
+        d.inputs().into_iter().filter(|s| !routed(&s.table)).collect::<Vec<_>>()
     };
     for spec in drivers.iter().flat_map(|d| fed(d.as_ref())) {
         let at = inputs.iter().position(|i| i.table == spec.table);
@@ -59,6 +62,39 @@ fn inputs(drivers: &[Box<dyn Driver>]) -> Vec<Input> {
         i.columns = i.columns.take().zip(listed(&spec)).map(|(a, b)| a.into_iter().chain(b).collect());
     }
     inputs
+}
+
+/// Hands `ev` from driver `from` (`None`: the feed) to the other drivers reading its table, then
+/// the rows each sent on. A value's call takes a table another driver writes from that driver.
+pub(crate) async fn deliver(
+    drivers: &mut [Box<dyn Driver>],
+    reads: &[Vec<TableId>],
+    sink: &mut Sink,
+    (ev, from): (Event, Option<usize>),
+) -> Result<()> {
+    for i in (0..drivers.len()).filter(|&i| reads[i].contains(&ev.table) && from != Some(i)) {
+        let table = Some(ev.table);
+        if from.is_none() && !drivers[i].emits() && crate::calls::outs(drivers, sink.out.0).contains(&table) {
+            continue;
+        }
+        sink.target(drivers[i].writes());
+        drivers[i].event(ev.clone(), sink).await?;
+        route(drivers, reads, sink, i).await?;
+    }
+    Ok(())
+}
+
+/// Delivers the rows driver `from` wrote to a table another driver of the lease reads.
+pub(crate) async fn route(
+    drivers: &mut [Box<dyn Driver>],
+    reads: &[Vec<TableId>],
+    sink: &mut Sink,
+    from: usize,
+) -> Result<()> {
+    while let Some(ev) = sink.routed.pop_front() {
+        Box::pin(deliver(drivers, reads, sink, (ev, Some(from)))).await?;
+    }
+    Ok(())
 }
 
 /// `batch` with only `columns`, in its own order.
@@ -166,7 +202,7 @@ pub(crate) fn feed(
     drivers: &[Box<dyn Driver>],
     (live, gated, notices): (mpsc::Receiver<(GenId, Msg)>, bool, Option<mpsc::Receiver<Notice>>),
 ) -> Result<(Events, (TableId, Queue))> {
-    let inputs = inputs(drivers);
+    let inputs = inputs(drivers, lease.table);
     let Some(first) = inputs.first().map(|i| i.table) else {
         // Every table it reads comes from its own drivers (a loop component): a closed feed.
         return Ok((mpsc::channel(1).1, (lease.table, Fragments::new(vec![], false))));
@@ -186,9 +222,9 @@ pub(crate) fn feed(
     let writers = edge.map_or(vec![], |i| i.producers.iter().map(|p| p.0).collect());
     let ordered = inputs[0].ordered && edge.is_none_or(|i| i.ordered);
     let marks = drivers.iter().all(|d| d.advances());
-    let live = merge::Live { rx: live, writers, ordered, marks };
+    let live = live::Live { rx: live, writers, ordered, marks };
     let marks = live.marks && live.ordered;
-    let columns = inputs.into_iter().next().and_then(|i| i.columns);
+    let mut edge = live::Edge::new(live, inputs.into_iter().next().and_then(|i| i.columns));
     let ((tx, rx), limit) = (mpsc::channel(AHEAD), lease.options.limit.map_or(usize::MAX, |n| n as usize));
     tokio::spawn(async move {
         let mut cursor: Option<Pos> = None;
@@ -203,6 +239,10 @@ pub(crate) fn feed(
                     (t == first).then(|| high(&b, &mut cursor)).transpose()?;
                     Ok((f, b))
                 });
+                let read = match read {
+                    Ok((f, b)) if t == first => edge.overlay(b).await.map(|b| (f, b)),
+                    read => read,
+                };
                 let ev = read.map(|(file, batch)| Event { table: t, msg: Msg::Rows { batch, file } });
                 if tx.send(ev).await.is_err() {
                     return;
@@ -223,7 +263,7 @@ pub(crate) fn feed(
         {
             return;
         }
-        merge::follow(first, cursor, live, tx, columns, watch).await
+        merge::follow(first, cursor, edge, tx, watch).await
     });
     Ok((rx, (first, queue)))
 }
@@ -248,6 +288,8 @@ fn above(batch: &RecordBatch, cursor: &Pos) -> Result<RecordBatch> {
     Ok(filter_record_batch(batch, &keep)?)
 }
 
+#[path = "live.rs"]
+pub(crate) mod live;
 #[path = "merge.rs"]
 pub(crate) mod merge;
 #[cfg(test)]

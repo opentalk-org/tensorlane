@@ -1,5 +1,8 @@
 use super::*;
+use crate::leases::tests::coordinator;
 use arrow_array::{ArrayRef, Int64Array, StringArray};
+use fg_link::{Carrier, Faults, pair};
+use fg_model::wire::{Msg, Rpc};
 use fg_store::{catalog::Catalog, objstore::Store};
 use std::sync::Arc;
 
@@ -103,7 +106,7 @@ async fn written_rows_carry_their_row_stamp() {
     append(&cx, "t", &rows(&["c"], &[("x", &[3])])).await.unwrap();
     update(&cx, "t", "a", &set(&[("x", &[9])])).await.unwrap();
     let t = catalog.table_id("t").await.unwrap().unwrap();
-    let all = read(&cx, t, None).await.unwrap();
+    let all = read(&cx, t, &["a", "b", "c"]).await.unwrap();
     let pos = Pos::from_arrow(all.column_by_name("_pos").unwrap().as_list::<i32>()).unwrap();
     let h = all.column_by_name("__fg_h").expect("__fg_h is stored").as_fixed_size_binary();
     let ids = all.column_by_name("_id").unwrap().as_string::<i32>();
@@ -185,8 +188,8 @@ async fn an_all_null_column_takes_the_type_of_its_first_values() {
 
 #[tokio::test]
 async fn a_define_that_raises_leaves_no_table() {
-    let (c, _s) = crate::leases::tests::coordinator().await;
-    let define = |name: &str| fg_model::rpc::Rpc::Define { table: name.into(), options: Default::default() };
+    let (c, _s) = coordinator().await;
+    let define = |name: &str| Rpc::Define { table: name.into(), options: Default::default() };
     let id: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
     let dup: ArrayRef = Arc::new(StringArray::from(vec!["x", "x"]));
     let reserved = RecordBatch::try_from_iter([("id", id), ("_id", dup)]).unwrap();
@@ -196,4 +199,79 @@ async fn a_define_that_raises_leaves_no_table() {
     let names: Vec<String> = c.0.catalog.tables().await.unwrap().into_iter().map(|t| t.name).collect();
     assert!(!names.contains(&"s".to_owned()), "the refused define left no table: {names:?}");
     assert!(names.contains(&"e".to_owned()), "{names:?}");
+}
+
+#[tokio::test]
+async fn literal_sync_holds_only_the_old_rows_the_literal_covers() {
+    // R1-6: literal sync read the whole table into memory to compare it with the literal.
+    let old_batch = |from: usize| {
+        let ids: Vec<String> = (from..from + 4).map(|i| format!("r{i}")).collect();
+        let x: Vec<i64> = (from..from + 4).map(|i| i as i64).collect();
+        let addr: Vec<u64> = (from..from + 4).map(|i| (1 << 32) | i as u64).collect();
+        let (id, x): (ArrayRef, ArrayRef) = (Arc::new(StringArray::from(ids)), Arc::new(Int64Array::from(x)));
+        let addr: ArrayRef = Arc::new(arrow_array::UInt64Array::from(addr));
+        Ok(RecordBatch::try_from_iter([("_id", id), ("x", x), ("_rowaddr", addr)]).unwrap())
+    };
+    let table = || futures::StreamExt::boxed(futures::stream::iter([0, 4, 8].map(old_batch)));
+    let literal = |n: usize, changed: Option<usize>| {
+        let ids: Vec<String> = (0..n).map(|i| format!("r{i}")).collect();
+        let x: Vec<i64> = (0..n).map(|i| if Some(i) == changed { -1 } else { i as i64 }).collect();
+        rows(&ids.iter().map(String::as_str).collect::<Vec<_>>(), &[("x", &x)])
+    };
+    let (k, kept, beyond) = suffix(table(), &literal(6, Some(2))).await.unwrap().unwrap();
+    assert_eq!((k, kept.num_rows()), (2, 4), "rows 2..6 of the table are held, for the re-insert");
+    let beyond: Vec<u32> = beyond.iter().map(|a| a.offset()).collect();
+    assert_eq!(beyond, [6, 7, 8, 9, 10, 11], "the rest are only addresses, to delete");
+    assert!(suffix(table(), &literal(12, None)).await.unwrap().is_none(), "unchanged: no version");
+    let (k, kept, beyond) = suffix(table(), &literal(14, None)).await.unwrap().unwrap();
+    assert_eq!((k, kept.num_rows(), beyond.len()), (12, 0, 0), "a longer literal appends");
+}
+
+#[tokio::test]
+async fn dropping_an_input_column_waits_for_the_tables_lock() {
+    // R2-2: the drop wrote t's next Lance manifest with no lock, racing appends and rounds on t.
+    let (c, _store) = coordinator().await;
+    let t = c.0.table("t").await.unwrap();
+    let five = std::time::Duration::from_secs(5);
+    fg_testkit::eventually(five, async || c.0.locks.holders(t) <= 1).await; // the define's system check
+    let (head, edit) = (c.0.catalog.head(t).await.unwrap(), c.0.locks.lock([t]).await);
+    let drop_x = c.control(Rpc::DeleteRecipe { table: "t".into(), column: "x".into() }, vec![]);
+    tokio::pin!(drop_x);
+    tokio::select! {
+        r = &mut drop_x => panic!("x was dropped while t was held: {:?}", r.map(|_| ())),
+        () = fg_testkit::eventually(five, async || c.0.locks.holders(t) >= 3) => {}
+    }
+    assert_eq!(c.0.catalog.head(t).await.unwrap(), head);
+    drop(edit);
+    drop_x.await.unwrap();
+    assert_ne!(c.0.catalog.head(t).await.unwrap(), head, "then x is dropped");
+}
+
+#[tokio::test]
+async fn request_rows_past_the_cap_are_refused_unbuffered() {
+    // R1-6: `rpc` kept every request batch, without bound, before handling the request.
+    let (c, _store) = coordinator().await;
+    let (client, link) = pair(Carrier::Mem(Faults::default())).await.unwrap();
+    let served = c.clone();
+    tokio::spawn(async move { served.serve_client(client, None).await });
+    let s = link.open("rpc/0").await.unwrap();
+    s.send(Msg::Rpc(Rpc::Append { table: "t".into() })).await.unwrap();
+    let big: arrow_array::ArrayRef = Arc::new(arrow_array::UInt8Array::from(vec![0u8; 1 << 20]));
+    let batch = RecordBatch::try_from_iter([("x", big)]).unwrap();
+    let mut refused = None;
+    for _ in 0..=crate::server::REQUEST_BYTES >> 20 {
+        if s.send(Msg::Batch(batch.clone())).await.is_err() {
+            break;
+        }
+    }
+    let deadline = std::time::Duration::from_secs(5);
+    while let Ok(got) = tokio::time::timeout(deadline, s.recv()).await {
+        let end = !matches!(got, Ok(Some(_)));
+        refused = Some(format!("{got:?}"));
+        if end {
+            break;
+        }
+    }
+    let refused = refused.unwrap_or_default();
+    assert!(refused.contains("MiB"), "the request is refused naming the cap: {refused}");
 }

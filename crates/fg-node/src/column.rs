@@ -85,15 +85,16 @@ impl<'a> Column<'a> {
         (skip, fresh): (&BTreeSet<usize>, &BTreeSet<usize>),
     ) -> Result<Computed> {
         let probed = self.probe(&batch, fresh).await?;
-        self.computed(batch, skip, probed).await
+        self.computed(batch, skip, probed, None).await
     }
 
-    /// `compute` over rows probed already (`probe`, `cuts`).
+    /// `compute` over rows probed already (`probed`); `sent` hears once its first call is sent.
     pub(crate) async fn computed(
         &self,
         batch: RecordBatch,
         skip: &BTreeSet<usize>,
         p: Probed,
+        sent: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<Computed> {
         let Probed { open, keys, hits } = p;
         let (open, probed): (Vec<usize>, Vec<_>) =
@@ -115,10 +116,11 @@ impl<'a> Column<'a> {
         let costs = cost.map(|c| batcher::costs(&take(c, &rows(&misses), None)?)).transpose()?;
         let groups =
             batcher::pack(misses.len(), self.limit.rows(), costs.as_deref(), st.op.exec.batch.as_ref());
-        let log = std::sync::Mutex::new(vec![]);
+        let (log, sent) = (std::sync::Mutex::new(vec![]), std::sync::Mutex::new(sent));
         let call = |group: Vec<usize>| -> BoxFuture<'_, batcher::Answer<(Meta, ArrayRef)>> {
             let picked: Vec<usize> = group.iter().map(|i| misses[*i]).collect();
             let (batch, key, log, keys) = (&batch, keys[picked[0]], &log, &keys);
+            let sent = sent.lock().unwrap().take();
             Box::pin(async move {
                 let (started, mut stats) = (records::micros(), None);
                 let got = async {
@@ -129,7 +131,7 @@ impl<'a> Column<'a> {
                     }
                     let call = stamp::call(&st.op, key, args);
                     let timeout = self.policy.timeout.map(|t| t * picked.len() as u32); // per row
-                    let replies = batcher::exchange(&self.slots, call, timeout).await?;
+                    let replies = batcher::exchange(&self.slots, call, timeout, sent).await?;
                     stats = replies
                         .iter()
                         .rev()

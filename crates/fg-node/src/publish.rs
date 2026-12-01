@@ -176,6 +176,7 @@ impl Publisher {
             Some(held) => held,
             None => {
                 self.publish_all(Round::Now).await?;
+                self.land(true).await?; // its parts naming packs commit only once they land (O-R9)
                 self.awaiting(async move { outbox.hold(bytes).await }).await?
             }
         };
@@ -184,6 +185,7 @@ impl Publisher {
             Some(id) => Ok(id),
             None => {
                 self.publish_all(Round::Now).await?;
+                self.land(true).await?; // its parts naming packs commit only once they land (O-R9)
                 self.awaiting(async move { ids.id().await }).await
             }
         }

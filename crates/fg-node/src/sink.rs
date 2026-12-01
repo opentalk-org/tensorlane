@@ -27,9 +27,8 @@ use tokio::sync::mpsc;
 /// Where drivers put what they produce: files and records go into the next part, rows downstream.
 pub(crate) struct Sink {
     pub(crate) store: Store,
-    /// The publisher of the table the current driver writes; its siblings publish the lease's
-    /// other tables. Rows of a table another driver of the lease reads (`internal`) go to it
-    /// (`routed`).
+    /// The publisher of the current driver's table; its siblings publish the lease's other tables.
+    /// Rows of a table another driver of the lease reads (`internal`) go to it (`routed`).
     pub(crate) publisher: Publisher,
     pub(crate) internal: BTreeSet<TableId>,
     pub(crate) routed: VecDeque<Event>,
@@ -190,18 +189,21 @@ impl Sink {
         self.publisher.read(files)
     }
 
-    /// Sends `msg` to the followers of the table the current driver writes, and to the lease's
-    /// drivers that read it; a follower gone is not an error.
+    /// Sends `msg` to the lease's readers and the followers of the current table (gone ones: fine).
     pub(crate) async fn downstream(&mut self, msg: Msg) {
-        let table = self.publisher.table();
-        if self.internal.contains(&table) {
-            self.routed.push_back(Event { table, msg: msg.clone() });
-        }
+        self.route(msg.clone());
         drop(self.edge().send(msg).await)
     }
 
-    /// The downstream edge of the table the current driver writes, for work that emits in order
-    /// on its own.
+    /// Sends `msg` to the lease's drivers that read the current driver's table.
+    pub(crate) fn route(&mut self, msg: Msg) {
+        let table = self.publisher.table();
+        if self.internal.contains(&table) {
+            self.routed.push_back(Event { table, msg });
+        }
+    }
+
+    /// The downstream edge of the current driver's table, for work that emits in order on its own.
     pub(crate) fn edge(&self) -> mpsc::Sender<Msg> {
         let t = self.publisher.table();
         let other = self.edges.iter().find(|e| e.0 == t);

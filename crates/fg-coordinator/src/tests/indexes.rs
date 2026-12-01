@@ -1,4 +1,3 @@
-use super::*;
 use crate::leases::tests::coordinator;
 use fg_model::rpc::{Rpc, TableOptions};
 
@@ -16,5 +15,5 @@ async fn table_options_persist_until_overridden() {
     assert_eq!(declare(None, None).await, (None, false), "a new table does not cache");
     assert_eq!(declare(Some("rows"), Some(true)).await, (Some("rows".into()), true));
     assert_eq!(declare(None, None).await, (Some("rows".into()), true), "reopening keeps them");
-    assert_eq!(declare(None, Some(false)).await.1, false);
+    assert!(!declare(None, Some(false)).await.1);
 }

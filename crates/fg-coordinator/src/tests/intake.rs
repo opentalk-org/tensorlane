@@ -89,3 +89,24 @@ fn a_gen_with_a_part_in_a_round_is_not_drained_until_the_round_settles() {
     i.settle((GenId(1), TableId(7)));
     assert_eq!(i.drained(), [(GenId(1), JobId(1), vec![TableId(7)])], "with the table it published to");
 }
+
+#[tokio::test]
+async fn a_failed_id_refill_is_asked_again_on_the_next_ack() {
+    // lib.rs `refill` swallowed a catalog error as an empty block, after which every block was empty.
+    let (c, s) = crate::leases::tests::coordinator().await;
+    let rpc = fg_model::wire::Rpc::Append { table: "t".into() };
+    let fg_model::wire::Reply::Write(w) = c.control(rpc, vec![]).await.unwrap().reply else { panic!() };
+    crate::leases::tests::on_catalog(&s, &crate::leases::tests::break_sql("counters")).await;
+    // File ids come from an in-memory chunk: the catalog is read once it runs out.
+    let mut failed = false;
+    for _ in 0..crate::blocks::FILES {
+        failed = c.0.refill(w.generation).await.is_empty();
+        if failed {
+            break;
+        }
+    }
+    assert!(failed, "no block while the catalog fails");
+    crate::leases::tests::on_catalog(&s, "DROP TRIGGER no_counters").await;
+    let ids = c.0.refill(w.generation).await;
+    assert!(!ids.is_empty(), "the next ack gets the block it asked for");
+}

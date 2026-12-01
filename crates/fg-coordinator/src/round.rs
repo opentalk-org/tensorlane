@@ -8,10 +8,9 @@
 //! 2. Validate before any PUT (`validate`). Parts of failed jobs are dropped; deferred parts go
 //!    back to the front of their streams.
 //! 3. One `fg_store` commit: manifests in parallel, then one catalog transaction moves every head.
-//!    The `fg.errors` fragments the parts name (failure records the nodes wrote) are one more
-//!    change of the same commit, so they become visible with the data or not at all. A round whose PUTs do
-//!    not all land is never visible. Store faults are retried below the round, so a commit error
-//!    is permanent: it fails the round's jobs.
+//!    The parts' `fg.errors` fragments are one more change of it, visible with the data or not at
+//!    all; a round whose PUTs do not all land is never visible. Store faults are retried below the
+//!    round, so a commit error is permanent: it fails the round's jobs.
 //! 4. Cumulative acks, with id refills, then one notice.
 //!
 //! A second round runs alongside one in flight only over other tables and with no dep on a file
@@ -19,13 +18,13 @@
 
 use crate::Shared;
 use crate::intake::{Intake, Pending, StreamId};
-use crate::jobs::Count;
 use crate::validate::{self, landed, provides, value_type};
 use arrow_schema::Schema;
 use fg_logic::commit;
 use fg_model::Result;
 use fg_model::ids::{FileId, JobId, RowAddr, TableId};
 use fg_model::wire::{DataFile, Part, Round};
+use fg_store::reconcile::CatalogEdit;
 use fg_store::tables::{self, Change, FileKind, FileRef};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -279,7 +278,7 @@ pub(crate) async fn commit_round(
     changes: &[Change],
     record: fg_store::catalog::RoundRecord,
 ) -> Result<u64> {
-    let round = blocks.round().await?;
+    let round = (blocks.landed().await?, blocks.round().await?).1;
     let record = fg_store::catalog::RoundRecord { round, ..record };
     tables::commit_with(store, catalog, changes, record).await?;
     Ok(round)
@@ -322,16 +321,17 @@ async fn commit_parts(
         tail_end: f.tail.end,
         version: 0,
     };
+    let retired = s.retired(&kept.iter().map(|(id, _)| *id).collect::<Vec<_>>()).await?;
     let packs = kept
         .iter()
         .flat_map(|(id, ps)| ps.iter().flat_map(move |p| p.part.packs.iter().map(move |f| (id.1, f))));
     let mut record =
-        fg_store::catalog::RoundRecord { packs: packs.map(pack).collect(), ..Default::default() };
-    record.retired = s.retired(&kept.iter().map(|(id, _)| *id).collect::<Vec<_>>()).await?;
+        fg_store::catalog::RoundRecord { packs: packs.map(pack).collect(), retired, ..Default::default() };
     for (id, ps) in kept {
         for p in ps {
             let (chains, links) = crate::chains::rows(id.1, jobs[id], &p.part, crate::jobs::now())?;
-            (record.chains.extend(chains), record.links.extend(links));
+            record.chains.extend(chains);
+            record.links.extend(links);
             record.values.extend(p.part.values.iter().map(|v| crate::options::value_row(v, jobs[id])));
         }
     }
@@ -343,8 +343,13 @@ async fn commit_parts(
         s.catalog.put(&coverage).await?;
         return Ok(BTreeMap::new());
     }
+    let ending = if changes.is_empty() { vec![] } else { s.ending(kept, jobs) }; // rides a manifest
+    for j in &ending {
+        record.edits.push((fg_store::reconcile::PROJECT, CatalogEdit::Job(j.clone())));
+    }
     let _guards = s.locks.lock(tables.iter().copied().filter(|t| !held.contains(t))).await;
     let round = crate::blocks::commit(s, &changes, record, &tables.iter().copied().collect()).await?;
+    s.recorded(ending);
     s.catalog.put(&coverage).await?;
     s.round.fetch_max(round, std::sync::atomic::Ordering::Relaxed);
     let mut heads = BTreeMap::new();
@@ -375,10 +380,7 @@ async fn committed(
             streams.push(intake.state(*g, *t));
             let Some(run) = runs.get_mut(&jobs[&(*g, *t)]) else { continue };
             for c in parts.iter().flat_map(|p| &p.part.cells) {
-                let count = run.counts.entry(c.column.clone()).or_insert(Count::default());
-                count.done += c.rows.saturating_sub(c.failed + c.refs);
-                (count.cached, count.failed) = (count.cached + c.refs, count.failed + c.failed);
-                let (done, now) = (count.done, run.since.elapsed());
+                let (done, now) = (crate::intake::tally(&mut run.counts, c), run.since.elapsed());
                 run.meters.entry(c.column.clone()).or_default().sample(now, done);
             }
         }

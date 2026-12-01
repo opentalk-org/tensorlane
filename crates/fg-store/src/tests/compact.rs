@@ -94,3 +94,31 @@ fn compaction_plan_folds_runs_and_sizes_fragments() {
     let big: Vec<File> = (1..=4).map(|i| file(i, i, 1000, 100 << 20, None)).collect();
     assert_eq!(ids(plan(&big, 0)), [vec![1, 2], vec![3, 4]]);
 }
+
+#[tokio::test]
+async fn a_compaction_keeps_deletes_made_after_it_read() -> Result<()> {
+    let s = TempStore::default();
+    let (store, path) = (Store::new(Arc::new(s.faults.clone()), &s.url)?, s.dir.path().join("c.sqlite"));
+    let catalog = Catalog::open(path.to_str().unwrap()).await?;
+    let t = catalog.create_table("t").await?;
+    let ids: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c", "d"]));
+    let pos: ArrayRef = Arc::new(Pos::to_arrow(&(1..5).map(|i| Pos(vec![i])).collect::<Vec<_>>()));
+    let rows = RecordBatch::try_from_iter([("_id", ids), ("_pos", pos)])?;
+    let change = |files, deletes| [Change { table: t, files, deletes, job: None }];
+    commit(&store, &catalog, &change(vec![write_fragment(&store, t, FileId(16), &rows).await?], vec![]))
+        .await?;
+    commit(&store, &catalog, &change(vec![], vec![RowAddr::new(FileId(16), 0)])).await?; // a, before the read
+    let head = catalog.head_row(t).await?.unwrap();
+    let done = compact(&store, t, head.lance, &catalog.files(t, head.version).await?, 100..110, &[]).await?;
+    // An edit voids c after the compaction read: the rewrite must not bring it back.
+    commit(&store, &catalog, &change(vec![], vec![RowAddr::new(FileId(16), 2)])).await?;
+    let voided = rebased(&store, &catalog, t, head.lance, &done.replaced, &done.written).await?;
+    assert_eq!(voided, [RowAddr::new(FileId(100), 1)], "c is row 1 of b, c, d");
+    let record =
+        RoundRecord { retired: done.replaced.iter().map(|f| (t, *f)).collect(), ..Default::default() };
+    commit_with(&store, &catalog, &change(done.written, voided), record).await?;
+    let rows = crate::sql::query(&store, &catalog, "SELECT _id FROM t ORDER BY _pos").await?;
+    let rows: Vec<_> = rows.iter().flat_map(|b| b.column(0).as_string::<i32>().iter().flatten()).collect();
+    assert_eq!(rows, ["b", "d"]);
+    Ok(())
+}

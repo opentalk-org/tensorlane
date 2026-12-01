@@ -31,9 +31,9 @@ def done(job) -> int:
 
 
 def following(p, views: int):
-    if "job" not in LIVE:
-        LIVE.update(job=p.run(p.table("t").y, follow=True))
-        LIVE.update(views=[p.view(f"v{i}", f"SELECT _id, y + {i} AS w FROM t") for i in range(views)])
+    if "job" not in LIVE:  # five views: each follows `t.y` and is run with it
+        targets = [p.view(f"v{i}", f"SELECT _id, y + {i} AS w FROM t") for i in range(views)]
+        LIVE.update(job=p.run(p.table("t").y, *targets, follow=True))
     return done(LIVE["job"])
 
 

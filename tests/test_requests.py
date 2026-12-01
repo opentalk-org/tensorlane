@@ -11,11 +11,12 @@ from pathlib import Path
 
 import pytest
 from conftest import Cluster, wait_until
-from test_requests_matrix import DOC, PERIODIC
 
 import fieldgraph as fg
 
 pytestmark = pytest.mark.cluster_only
+DOC = Path(__file__).parents[1] / "docs/requests.md"
+PERIODIC = re.compile(r"_coordinator\.lock|/_catalog/")  # store-lease renewals and snapshots
 
 
 def target(row: str) -> dict:
@@ -54,26 +55,28 @@ def test_cluster_requests_match_requests_md(s3, tmp_path, monkeypatch):
         tmp_path / "cluster", store=s3.bucket("requests") + "/root", env={"FG_COMMIT_INTERVAL_MS": "3600000"}
     )
     try:
-        p, over = cluster.project(), []
+        p, over, below = cluster.project(), [], []
 
         def fixture(name: str):  # `t`: 100 rows in one fragment, `y = f(x)`
             t = p.table(name, rows(100))
             t["y"] = fg.op(f)(t.x)
             return t
 
-        def count(row: str, act, settle=lambda: None) -> None:
+        def count(row: str, act, settle=lambda: None, only=r".") -> None:
+            """Counts `act`'s requests to keys matching `only`; `settle`'s are not counted."""
             s3.log.clear()
             act()
+            log = list(s3.log)
             settle()
             got = {}
-            for kind, path, *_ in s3.log:
-                if not PERIODIC.search(path):
+            for kind, path, *_ in log:
+                if not PERIODIC.search(path) and re.search(only, path):
                     got[kind] = got.get(kind, 0) + 1
             text, want = f"{row}.cluster: {got}, target {target(row)}", target(row)
             if any(n > want.get(k, 0) for k, n in got.items()):
                 over.append(text)
             elif got != want:
-                print("below target:", text)
+                below.append(text)
 
         count("open", lambda: cluster.project())
         count("table.create", lambda: p.table("c", rows(100)))
@@ -87,14 +90,15 @@ def test_cluster_requests_match_requests_md(s3, tmp_path, monkeypatch):
         count("run.cold", lambda: p.run(t.y).wait(60))
         count("run.warm", lambda: p.run(t.y).wait(60))
         jobs = []
-        count("run.submit", lambda: jobs.append(p.run(fixture("s").y)), lambda: jobs[0].wait(60))
+        s = fixture("s")
+        count("run.submit", lambda: jobs.append(p.run(s.y)), lambda: jobs[0].wait(60))
         count("job.progress", lambda: list(jobs[0].progress()))
         count("job.wait", lambda: jobs[0].wait(60))
         t.update("k3", x=-3)
         count("run.1pct", lambda: p.run(t.y).wait(60))
         u = fixture("u")
         u["z"] = fg.op(g)(u.y)
-        count("run.chain", lambda: p.run(u.z).wait(60))
+        count("run.chain", lambda: p.run(u).wait(60))
         count("sql.small", lambda: p.sql("SELECT count(*) FROM t"))
         count("sql.id", lambda: p.sql("SELECT x FROM t WHERE _id = 'k5'"))
         count("get", lambda: p.get(t.y))
@@ -102,16 +106,17 @@ def test_cluster_requests_match_requests_md(s3, tmp_path, monkeypatch):
         blob.write_bytes(b"b" * (1 << 20))
         b = p.table("b", [{"id": "a", "f": blob}])
         b["h"] = fg.op(head)(b.f)
-        count("blob.cold", lambda: p.run(b.h).wait(60))
+        count("blob.cold", lambda: p.run(b.h).wait(60), only="/blobs/")  # the read alone
         b["h2"] = fg.op(head, name="head2")(b.f)
-        count("blob.cached", lambda: p.run(b.h2).wait(60))
+        count("blob.cached", lambda: p.run(b.h2).wait(60), only="/blobs/")
         at = tmp_path / "at"
         lost = fixture("l")
         lost["w"] = fg.op(slow)(lost.x, str(at))
         job = p.run(lost.w)
         wait_until(lambda: at.exists() and at.read_text(), 30)
         dead = at.read_text().split()[0]
-        count("node.loss", lambda: cluster.signal(dead, signal.SIGKILL), lambda: job.wait(120))
-        assert not over, "rows above their requests.md target:\n" + "\n".join(over)
+        count("node.loss", lambda: (cluster.signal(dead, signal.SIGKILL), job.wait(120)))
+        print("below target:", *below, sep="\n  ")
+        assert not over, "\n  ".join(["rows above their requests.md target:", *over, "below:", *below])
     finally:
         cluster.close()

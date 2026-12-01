@@ -1,5 +1,6 @@
 import dataclasses
 import datetime
+import re
 from pathlib import Path
 
 import numpy as np
@@ -283,6 +284,7 @@ def test_disk_cache_setting_persists_and_serves_reads(s3, monkeypatch):
         s3.log.clear()
         t["z"] = fg.op(plus_one)(t.y)
         assert p.run(t.z).wait(60).status == "succeeded"
-        gets[name] = [r[1] for r in s3.log if r[0] == "G" and "/data/c" in r[1]]  # cell runs job 1 wrote
+        runs = [r[1] for r in s3.log if r[0] == "G" and re.search(r"/data/c\d+\.lance", r[1])]
+        gets[name] = runs  # cell runs (`c<id>.lance`; Lance names its own files by hex)
     assert gets["c"] == [], "a disk-cached table's outputs are read from node disk"
     assert gets["u"], "without it, outputs leave the node once uploaded"

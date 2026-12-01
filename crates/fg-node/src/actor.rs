@@ -11,8 +11,9 @@
 
 use crate::chain::{Chain, Start};
 use crate::range::{Host, Out, Reply, Sink};
-use arrow_array::{ArrayRef, BinaryArray, Int64Array, RecordBatch, StringArray};
+use arrow_array::{ArrayRef, BinaryArray, FixedSizeBinaryArray, Int64Array, RecordBatch, StringArray};
 use fg_logic::ir::OpSpec;
+use fg_logic::keys::row_stamp;
 use fg_model::formats::Loc;
 use fg_model::ids::Pos;
 use fg_model::record::ChainKind;
@@ -191,7 +192,7 @@ impl Actor {
         if let Some(calls) = crate::records::calls(&self.op, &args_of, &[call])? {
             sink.put(Out::Calls(calls));
         }
-        self.log(seq, &method, &args, reply.as_ref().ok(), error, sink).await?;
+        self.log(seq, &method, &args, reply.as_ref().ok(), error)?;
         self.session.answered(reply);
         if let Some(state) = &state {
             self.checkpoint(state, sink).await?;
@@ -249,18 +250,17 @@ impl Actor {
         self.host.actor(Init { instance, entry, seed, body }).await
     }
 
-    /// One log row at `[block, seq]`, `_id` `<call key>/<block>.<seq>` like a chain yield's: method,
+    /// Holds one log row at `[block, seq]`, `_id` `<call key>/<block>.<seq>` like a chain yield's: method,
     /// and args and reply as Arrow IPC bytes.
-    async fn log(
+    fn log(
         &mut self,
         seq: u64,
         method: &str,
         args: &RecordBatch,
         reply: Option<&RecordBatch>,
         error: Option<String>,
-        sink: &mut dyn Sink,
     ) -> Result<()> {
-        let pos = Pos(vec![self.chain.block, seq as i64]);
+        let (pos, stamp) = (Pos(vec![self.chain.block, seq as i64]), row_stamp(self.chain.block, seq).0);
         let text = |s: Option<String>| Arc::new(StringArray::from(vec![s])) as ArrayRef;
         let ipc = |b: Option<&RecordBatch>| b.map(crate::range::ipc).transpose();
         let bytes = |b: Option<Vec<u8>>| Arc::new(BinaryArray::from_opt_vec(vec![b.as_deref()])) as ArrayRef;
@@ -272,6 +272,7 @@ impl Actor {
             ("reply", bytes(ipc(reply)?)),
             ("error", text(error)),
             ("_pos", Arc::new(Pos::to_arrow(&[pos]))),
+            ("__fg_h", Arc::new(FixedSizeBinaryArray::try_from_iter(std::iter::once(stamp))?)),
         ];
         // Nullable throughout, so the round's rows concatenate whichever of them hold nulls.
         self.logs.push(RecordBatch::try_from_iter_with_nullable(cols.map(|(n, a)| (n, a, true)))?);

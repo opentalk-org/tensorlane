@@ -75,6 +75,8 @@ pub trait Fleet: Send + Sync + std::fmt::Debug {
     /// The store and catalog of project `name` of `org`, opened on first use; `None` when the
     /// cluster has no such project.
     fn project<'a>(&'a self, org: &'a str, name: &'a str) -> BoxFuture<'a, Result<Option<(Store, Catalog)>>>;
+    /// Removes project `name` of `org`: its row, its coordinator and every object of its store.
+    fn remove<'a>(&'a self, org: &'a str, name: &'a str) -> BoxFuture<'a, Result<()>>;
 }
 
 /// Runs `q` for `grant`, streaming its batches; `leases` are the coordinator's live ones. A

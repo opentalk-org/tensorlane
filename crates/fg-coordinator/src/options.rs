@@ -11,7 +11,7 @@ use fg_store::catalog::Catalog;
 use fg_store::objstore::Store;
 
 /// The options of a lease running `names` on `t`: the run's `follow` and `limit`, its slices, the
-/// op keys it refreshes, and `t`'s `index=` columns.
+/// op keys it refreshes, and `t`'s `index=` columns and `disk_cache=`.
 pub(crate) async fn lease_options(
     (store, catalog, t, run): (&Store, &Catalog, TableId, &fg_model::rpc::RunOptions),
     graph: &GraphSpec,
@@ -24,9 +24,18 @@ pub(crate) async fn lease_options(
     });
     let refresh = refresh.filter(|op| run.refresh.contains(&op.name)).map(|op| op.op_key).collect();
     let table = catalog.tables().await?.into_iter().find(|x| x.id == t);
+    let disk_cache = table.as_ref().is_some_and(|x| x.disk_cache);
     let index = table.map(|x| serde_json::from_str(&x.index_cols).unwrap_or_default()).unwrap_or_default();
     let (follow, limit) = (run.follow, run.limit);
-    Ok(fg_model::lease::LeaseOptions { follow, limit, slice, index, refresh, ..Default::default() })
+    Ok(fg_model::lease::LeaseOptions {
+        follow,
+        limit,
+        slice,
+        index,
+        refresh,
+        disk_cache,
+        ..Default::default()
+    })
 }
 
 /// Records `keep=`: the new key of each kept op keeps the key that last wrote its output
@@ -374,5 +383,27 @@ pub(crate) fn value_row(
         blob,
         job,
         committed: crate::jobs::now(),
+    }
+}
+
+impl crate::Shared {
+    /// Whether target `(t, names)` is unchanged, or every column it computes covers the table.
+    pub(crate) async fn settled(
+        &self,
+        plan: &crate::facts::Plan,
+        (t, names): (TableId, &[Name]),
+        heads: &[(String, TableId, Option<u64>)],
+        run: &fg_model::rpc::RunOptions,
+    ) -> Result<bool> {
+        if unchanged(&self.catalog, &plan.graph, (t, names), run).await? {
+            return Ok(true);
+        }
+        let columns = crate::facts::columns_of(&plan.graph, names);
+        let head = heads.iter().find(|h| h.1 == t).and_then(|h| h.2);
+        let (Some(columns), Some(head)) = (columns, head) else { return Ok(false) };
+        let files = self.catalog.files(t, head).await?;
+        let (coverage, recipes) = (self.catalog.coverage(t).await?, self.catalog.recipes(t).await?);
+        Ok(!refreshes(&plan.graph, names, run)
+            && crate::facts::covered(&files, &coverage, &columns, &recipes))
     }
 }

@@ -25,7 +25,8 @@ async fn bundle_is_fetched_once_checked_and_held_against_gc() {
         (fg_store::blobs::hash(b"carried"), blob_at(Span { pack: FileId(9), off: 0, len: 7 }));
     let carried = |b: &[u8]| Some(fg_model::lease::Base64(b.to_vec()));
     let got = envs.bundle(&store, &other, nowhere, carried(b"carried").as_ref()).await.unwrap();
-    assert_eq!(std::fs::read(got).unwrap(), b"carried", "the lease's bytes, with no store read");
+    assert_eq!(std::fs::read(&got).unwrap(), b"carried", "the lease's bytes, with no store read");
+    std::fs::remove_file(got).unwrap(); // gc below counts the first bundle only
     assert!(
         envs.bundle(&store, &other.replace('a', "b"), nowhere, carried(b"carried").as_ref()).await.is_err()
     );

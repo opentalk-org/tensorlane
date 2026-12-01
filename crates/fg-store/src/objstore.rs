@@ -6,7 +6,7 @@
 //! - Transient errors retry on the one backoff schedule of `fg-model`.
 //! - Lance sees the same store, rooted at `tables/<id>`.
 
-use crate::{Ctx, cellrun_io::MEMO, cellrun_io::Memo, lancefile::Decoded};
+use crate::{cellrun_io::MEMO, cellrun_io::Memo, lancefile::Decoded};
 use bytes::Bytes;
 use fg_model::config::Backoff;
 use fg_model::formats::Footer;
@@ -19,10 +19,11 @@ use lance::{Dataset, session::Session};
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload, path::Path};
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 use url::Url;
+
+pub use crate::local::DiskCache;
 
 pub const SINGLE_PUT: usize = 32 << 20;
 pub const PART: usize = 16 << 20;
@@ -85,6 +86,8 @@ pub struct Store {
     session: Arc<Session>,
     window: Arc<Semaphore>,
     cache: Option<DiskCache>,
+    /// The node's disk over `router`: `keep_local` tables' uploads stay on it.
+    local: crate::local::Local,
 }
 
 impl Store {
@@ -110,7 +113,8 @@ impl Store {
     pub fn new(inner: Arc<dyn ObjectStore>, url: &str) -> Result<Store> {
         let url = Url::parse(url).map_err(|e| Error::Invalid(format!("store url {url:?}: {e}")))?;
         let router = crate::placement::Router::new(inner);
-        let inner: Arc<dyn ObjectStore> = Arc::new(router.clone());
+        let local = crate::local::Local::new(Arc::new(router.clone()));
+        let inner: Arc<dyn ObjectStore> = Arc::new(local.clone());
         let lance =
             lance::io::ObjectStore::new(inner.clone(), url.clone(), None, None, false, true, 64, 3, None);
         Ok(Store {
@@ -121,16 +125,24 @@ impl Store {
             session: Arc::default(),
             window: Arc::new(Semaphore::new(WINDOW_FLOOR as usize)),
             cache: None,
+            local,
             footers: Arc::default(),
             heads: Arc::default(),
             runs: Arc::new(Memo { budget: MEMO, held: Mutex::default() }),
         })
     }
 
-    /// Ranged reads go through `cache`.
+    /// Ranged reads go through `cache`, and `keep_local` tables' files stay whole in it.
     pub fn with_disk_cache(mut self, cache: DiskCache) -> Store {
+        self.local.set_cache(cache.clone());
         self.cache = Some(cache);
         self
+    }
+
+    /// Whether this process keeps its uploads of table `t` on disk and reads them from there
+    /// (`disk_cache=`); without a disk cache, nothing is kept.
+    pub fn keep_local(&self, t: TableId, on: bool) {
+        self.local.keep(t, on);
     }
 
     pub fn table_path(&self, t: TableId) -> String {
@@ -221,7 +233,9 @@ impl Store {
 
     /// Keeps `bytes`, the range `r` of `path` read as part of a larger read, in the disk cache.
     pub(crate) fn cache(&self, path: &Path, r: Range<u64>, bytes: &[u8]) {
-        if let Some(c) = &self.cache {
+        if let Some(c) = &self.cache
+            && c.len(&crate::local::whole(path)).is_none()
+        {
             c.put(&format!("{path}@{}-{}", r.start, r.end), bytes);
         }
     }
@@ -311,87 +325,6 @@ impl Sink {
 impl std::fmt::Debug for Store {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "Store({})", self.url)
-    }
-}
-
-/// A plain-file LRU cache of byte ranges within a byte budget (`FG_DISK_CACHE`). Recency is each
-/// file's modification time, so a restart keeps it.
-#[derive(Clone)]
-pub struct DiskCache {
-    pub(crate) dir: PathBuf,
-    budget: u64,
-    /// File name → (recency, bytes).
-    index: Arc<Mutex<HashMap<String, (u64, u64)>>>,
-}
-
-impl DiskCache {
-    pub fn open(dir: &std::path::Path, budget: u64) -> Result<DiskCache> {
-        std::fs::create_dir_all(dir).ctx("disk cache")?;
-        let mut files = vec![];
-        for entry in std::fs::read_dir(dir).ctx("disk cache")? {
-            let meta = entry.as_ref().ok().and_then(|e| e.metadata().ok());
-            let (Ok(entry), Some(meta)) = (entry, meta) else {
-                continue;
-            };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            files.push((meta.modified().ctx("disk cache")?, name, meta.len()));
-        }
-        files.sort();
-        let index = files.into_iter().zip(0..).map(|((_, name, len), n)| (name, (n, len)));
-        let cache = DiskCache { dir: dir.to_owned(), budget, index: Arc::new(Mutex::new(index.collect())) };
-        cache.evict(0);
-        Ok(cache)
-    }
-
-    fn name(key: &str) -> String {
-        blake3::hash(key.as_bytes()).to_hex()[..32].to_owned()
-    }
-
-    fn touch(&self, name: &str) {
-        let mut index = self.index.lock().unwrap();
-        let next = index.values().map(|e| e.0 + 1).max().unwrap_or(0);
-        if let Some(e) = index.get_mut(name) {
-            e.0 = next;
-        }
-    }
-
-    pub fn get(&self, key: &str) -> Option<Bytes> {
-        let name = Self::name(key);
-        self.index.lock().unwrap().get(&name)?;
-        let path = self.dir.join(&name);
-        let bytes = std::fs::read(&path).ok()?;
-        self.touch(&name);
-        let now = std::time::SystemTime::now();
-        let _ = std::fs::File::options().write(true).open(&path).and_then(|f| f.set_modified(now));
-        Some(Bytes::from(bytes))
-    }
-
-    /// Stores `bytes` under `key`, evicting the least recent entries to stay within the budget.
-    pub fn put(&self, key: &str, bytes: &[u8]) {
-        let len = bytes.len() as u64;
-        if len > self.budget {
-            return;
-        }
-        self.evict(len);
-        let name = Self::name(key);
-        if std::fs::write(self.dir.join(&name), bytes).is_ok() {
-            self.index.lock().unwrap().insert(name.clone(), (0, len));
-            self.touch(&name);
-        }
-    }
-
-    /// Removes least recent entries until `room` more bytes fit.
-    fn evict(&self, room: u64) {
-        let mut index = self.index.lock().unwrap();
-        let mut used: u64 = index.values().map(|e| e.1).sum();
-        while used + room > self.budget {
-            let Some(oldest) = index.iter().min_by_key(|e| e.1.0).map(|e| e.0.clone()) else {
-                return;
-            };
-            let (_, len) = index.remove(&oldest).unwrap();
-            let _ = std::fs::remove_file(self.dir.join(oldest));
-            used -= len;
-        }
     }
 }
 

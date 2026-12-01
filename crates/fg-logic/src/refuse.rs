@@ -102,10 +102,15 @@ pub fn check(g: &GraphSpec, sel: &Selection, facts: &Facts) -> Result<(), PlanEr
     let producing = sel.run.iter().filter(|n| matches!(n, Name::Writer { .. } | Name::View(_)));
     let live: BTreeSet<&str> = producing.filter_map(Name::table).chain(listed.clone()).collect();
     for name in &sel.run {
-        if let (Name::Column { table, .. }, Some(node)) = (name, g.nodes.get(name)) {
-            for arg in node.leaves() {
-                arg_rule(g, sel, facts, name, table, arg)?;
-            }
+        let over = match (name, g.nodes.get(name)) {
+            (Name::Column { table, .. }, Some(node)) => Some((table, node)),
+            (Name::Rows(_), Some(node @ Node::Rows { over: Some(over), .. })) => Some((over, node)), // 1→N
+            _ => None,
+        };
+        for (table, arg) in
+            over.into_iter().flat_map(|(t, node)| node.leaves().into_iter().map(move |a| (t, a)))
+        {
+            arg_rule(g, sel, facts, name, table, arg)?;
         }
         let reads = tables_read(g, name, facts);
         for via in g.deps(name).iter().filter(|d| sel.read.contains(d)) {

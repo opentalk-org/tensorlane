@@ -170,10 +170,11 @@ pub(crate) fn new_acc(agg: &Arc<AggregateFunctionExpr>) -> Result<Acc> {
         let value = ScalarValue::try_from(agg.field().data_type()).map_err(df)?;
         return Ok(Acc::Extreme { max: name == "max", value, count: 0, stale: false });
     }
-    let sliding = agg.create_sliding_accumulator().map_err(df)?;
-    Ok(match sliding.supports_retract_batch() {
-        true => Acc::Retract(sliding),
-        false => Acc::Recompute { acc: agg.create_accumulator().map_err(df)?, stale: false },
+    // An aggregate with no `retract_batch` (FIRST_VALUE, ARRAY_AGG, MEDIAN, …) has no sliding
+    // accumulator, or one that cannot retract: it recomputes.
+    Ok(match agg.create_sliding_accumulator() {
+        Ok(sliding) if sliding.supports_retract_batch() => Acc::Retract(sliding),
+        _ => Acc::Recompute { acc: agg.create_accumulator().map_err(df)?, stale: false },
     })
 }
 
@@ -206,9 +207,10 @@ impl Acc {
                     acc.retract_batch(minus).map_err(df)?;
                 }
             }
-            Acc::Recompute { acc, stale } => match *stale {
-                true => acc.update_batch(plus).map_err(df)?,
-                false => *stale = n(plus) + n(minus) > 0,
+            // Inserts update it; a removed row makes it stale, for `recompute` to rebuild it.
+            Acc::Recompute { acc, stale } => match !*stale && n(minus) > 0 {
+                true => *stale = true,
+                false => acc.update_batch(plus).map_err(df)?,
             },
             Acc::Extreme { max, value, count, stale } => {
                 for (arrays, sign) in [(plus, 1), (minus, -1)] {

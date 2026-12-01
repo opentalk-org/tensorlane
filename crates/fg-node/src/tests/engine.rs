@@ -72,8 +72,14 @@ async fn start_with(stages: Vec<(Stage, Vec<Link>)>, store: Store, marks: bool) 
             drop(tagged.send((GenId(1), msg)).await);
         }
     });
-    let live = crate::feed::merge::Live { rx: from, writers: vec![GenId(1)], ordered: true, marks };
-    tokio::spawn(crate::feed::merge::follow(TableId(1), None, live, events, None, None));
+    let live = crate::feed::live::Live { rx: from, writers: vec![GenId(1)], ordered: true, marks };
+    tokio::spawn(crate::feed::merge::follow(
+        TableId(1),
+        None,
+        crate::feed::live::Edge::new(live, None),
+        events,
+        None,
+    ));
     let sink = Sink::new(store, p, out, Duration::from_secs(3600));
     let done = tokio::spawn(async move {
         let _node = node;
@@ -83,7 +89,7 @@ async fn start_with(stages: Vec<(Stage, Vec<Link>)>, store: Store, marks: bool) 
 }
 
 /// The `x` of the next output, or `[-1]` for a void.
-async fn next(out: &mut mpsc::Receiver<Msg>) -> Vec<i64> {
+pub(crate) async fn next(out: &mut mpsc::Receiver<Msg>) -> Vec<i64> {
     let Msg::Rows { batch, .. } = out.recv().await.unwrap() else { return vec![-1] };
     batch.column_by_name("x").unwrap().as_primitive::<Int64Type>().values().to_vec()
 }

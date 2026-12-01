@@ -29,7 +29,6 @@ import pathlib
 import sys
 import types
 import typing
-import warnings
 from collections.abc import Callable, Mapping
 
 import numpy as np
@@ -276,16 +275,7 @@ def _build(values: list, field: pa.Field, blobs: dict | None) -> pa.Array:
         return pa.array(values, t)
     present, mask = [v for v in values if v is not None], _mask(values)
     if tag.startswith("tensor"):
-        if mask is None and present and len({v.shape for v in present}) == 1:  # one copy, no per-row work
-            return tensor.stacked(_host(tensor.stack(present)), t)
-        arrays = [_host(v) for v in present]
-        it = iter(arrays)
-        shapes = [None if v is None else next(it).shape for v in values]
-        data = t if pa.types.is_list(t) else t.field("data").type
-        empty = np.empty(0, data.value_type.to_pandas_dtype())
-        return tensor.column(
-            np.concatenate([a.reshape(-1) for a in arrays]) if arrays else empty, shapes, t, mask
-        )
+        return tensor.build(values, present, t, mask)
     if tag == "blob":
         return pa.array([None if v is None else blob.cell(v, blobs) for v in values], BLOB)
     if pa.types.is_struct(t):
@@ -380,14 +370,7 @@ def _decode(arr: pa.Array, field: pa.Field, blob, device=None) -> list:
     if (field.metadata or {}).get(DEVICE) == b"1":
         return [None if i is None else device(i) for i in arr.to_pylist()]
     if tag.startswith("tensor"):
-        out = tensor.views(arr)
-        if tag == "tensor:torch":
-            import torch
-
-            with warnings.catch_warnings():  # read-only views of the batch
-                warnings.simplefilter("ignore", UserWarning)
-                out = [x if x is None else torch.from_numpy(x) for x in out]
-        return out
+        return tensor.decode(arr, tag == "tensor:torch")
     if tag == "blob":
         return [None if b is None else blob(b["hash"], b["at"], b["name"]) for b in arr.to_pylist()]
     if pa.types.is_struct(t):

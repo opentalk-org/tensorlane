@@ -170,3 +170,13 @@ def test_concurrent_calls_each_keep_their_own_tmpdir(module, tmp_path):
     assert (os.environ.get("TMPDIR"), tempfile.tempdir, tempfile.gettempdir()) == before, (
         "no process-wide change"
     )
+
+
+def test_sync_calls_each_get_a_thread_so_none_waits_for_a_blocked_one(module):
+    # A `by=` call keeps up to 64 bucket calls open on one process, each blocked in its reads:
+    # on asyncio's default pool (at most 32 threads) the later ones never started.
+    m = module(
+        "import threading\nmet = threading.Barrier(40, timeout=10)\ndef meet(x):\n    met.wait()\n    return x\n"
+    )
+    got = serve(m, *[("meet", {"x": [i]}) for i in range(40)])
+    assert [reply[0][1] for reply in got] == [[i] for i in range(40)], "all 40 met while blocked"

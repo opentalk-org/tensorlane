@@ -12,6 +12,7 @@
 use fg_model::Result;
 use fg_model::ids::{FileId, GenId, JobId, TableId};
 use fg_store::catalog::Catalog;
+use futures::future::{BoxFuture, Shared};
 use std::collections::HashMap;
 use std::ops::Range;
 use tokio::sync::Mutex;
@@ -108,11 +109,15 @@ pub struct Blocks {
     catalog: Catalog,
     /// Reserved, not yet granted values per counter name; one entry per table at most.
     chunks: Mutex<HashMap<String, Range<u64>>>,
+    /// Pack uploads in flight (`Shared::put_bundle`): no commit starts before they land.
+    uploads: std::sync::Mutex<Vec<Upload>>,
 }
+
+pub(crate) type Upload = Shared<BoxFuture<'static, std::result::Result<(), String>>>;
 
 impl Blocks {
     pub fn new(catalog: Catalog) -> Blocks {
-        Blocks { catalog, chunks: Mutex::default() }
+        Blocks { catalog, chunks: Mutex::default(), uploads: Default::default() }
     }
 
     /// The next value of `counter`, from a reservation made durable before it is granted.
@@ -160,6 +165,18 @@ impl Blocks {
     /// The next commit round: every commit, a round of parts or an edit, has its own.
     pub async fn round(&self) -> Result<u64> {
         self.next(Counter::Round).await
+    }
+
+    /// Waits for the pack uploads in flight, so no commit names a pack before it lands (O-R9).
+    pub(crate) async fn landed(&self) -> Result<()> {
+        let uploads = self.uploads.lock().unwrap().clone();
+        let failed = futures::future::join_all(uploads).await.into_iter().find_map(|r| r.err());
+        self.uploads.lock().unwrap().retain(|u| u.peek().is_none());
+        failed.map_or(Ok(()), |e| Err(fg_model::Error::Transient(e)))
+    }
+
+    pub(crate) fn uploading(&self, upload: Upload) {
+        self.uploads.lock().unwrap().push(upload);
     }
 
     pub async fn generation(&self) -> Result<GenId> {
@@ -362,7 +379,7 @@ pub(crate) async fn commit(
     let edited: std::collections::BTreeSet<TableId> = mine.iter().chain(&record.edits).map(|e| e.0).collect();
     let carried =
         |(t, e): (TableId, _)| (if t == fg_store::reconcile::PROJECT { carrier.unwrap_or(t) } else { t }, e);
-    record.edits = mine.iter().cloned().map(carried).chain(std::mem::take(&mut record.edits)).collect();
+    record.edits = mine.iter().cloned().chain(std::mem::take(&mut record.edits)).map(carried).collect();
     let record = fg_store::catalog::RoundRecord { round, ..record };
     match fg_store::tables::commit_with(&s.store, &s.catalog, changes, record).await {
         Ok(()) => {

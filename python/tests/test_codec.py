@@ -38,8 +38,9 @@ CASES = [  # value, Arrow type
     (dt.datetime(2024, 1, 2, 3, tzinfo=dt.UTC), pa.timestamp("us", tz="UTC")),
     (dt.date(2024, 1, 2), pa.date32()),
     ([1, 2], pa.list_(pa.int64())),
-    ({"a": 1, "b": 2}, pa.map_(pa.string(), pa.int64())),
-    ({}, pa.map_(pa.string(), pa.null())),
+    ({"a": 1, "b": 2}, pa.struct([("a", pa.int64()), ("b", pa.int64())])),
+    ({}, pa.struct([])),
+    ({1: "x"}, pa.map_(pa.int64(), pa.string())),  # keys that are not names: a map
     (Outer("o", Inner(0.5), ["t"]), None),
     (np.arange(6).reshape(2, 3), TENSOR),
     (pa.scalar(7, pa.int8()), pa.int8()),
@@ -150,6 +151,33 @@ def test_value_keys_match_golden_vectors_shared_with_rust():
                 )
             assert [k.hex() for k in value_keys(pa.record_batch({"v": col}))] == line["keys"]
             assert [k.hex() for k in value_keys(pa.record_batch({"v": col.slice(1)}))] == line["keys"][1:]
+
+
+@dataclasses.dataclass
+class Counts:
+    by_word: dict[str, int]
+
+
+def test_dicts_are_records_over_their_keys_unless_a_map_is_declared():
+    rows = [{}, {"k": 1}, {"k": 2.5, "s": "x"}, None]
+    one = [codec.encode({"v": [r]}).schema.field("v").type for r in rows[:3]]
+    assert one == [
+        pa.struct([]),
+        pa.struct([("k", pa.int64())]),
+        pa.struct([("k", pa.float64()), ("s", pa.string())]),
+    ]
+    batch = codec.encode({"v": rows})  # the union of the keys, each widened; a missing key is null
+    assert batch.schema.field("v").type == pa.struct([("k", pa.float64()), ("s", pa.string())])
+    assert codec.decode(batch)[1]["v"] == {"k": 1.0, "s": None} and codec.decode(batch)[3]["v"] is None
+    declared = {"v": codec.declared(dict[str, int])}
+    assert codec.encode({"v": [{"a": 1}, {}]}, declared=declared).schema.field("v").type == pa.map_(
+        pa.string(), pa.int64()
+    )
+    assert codec.encode({"v": [{}]}, declared=declared).schema.field("v").type == pa.map_(
+        pa.string(), pa.int64()
+    )
+    field = codec.encode({"v": [Counts({"a": 1})]}).schema.field("v").type.field("by_word")
+    assert field.type == pa.map_(pa.string(), pa.int64()), "a dataclass field annotated as a dict"
 
 
 def test_numbers_of_several_kinds_widen_by_the_rules():

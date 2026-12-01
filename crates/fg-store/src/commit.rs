@@ -218,7 +218,7 @@ async fn step(
         }
         Some(Head { version, lance, .. }) => {
             let old = store.manifest(c.table, if lance == 0 { version } else { lance }).await?;
-            let old = widened(store, &base, old, &fragments).await?;
+            let old = widened(store, &base, old, &fragments, &replaced).await?;
             let mut new = fragments.iter().map(|f| data_file(&old.schema, f)).collect::<Result<Vec<_>>>()?;
             let rest = void_new(store, c, old.version, &mut new).await?;
             let op = match cells_only {
@@ -346,10 +346,14 @@ async fn widened(
     base: &Path,
     old: Arc<Manifest>,
     fragments: &[&FileRef],
+    replaced: &[FileId],
 ) -> Result<Arc<Manifest>> {
     let mut schema = old.schema.clone();
     for f in fragments {
         schema = schema.merge(&extra(&schema, f)).ctx("schema")?;
+        for c in f.schema.fields() {
+            schema = crate::schema::retyped(schema, c, replaced)?;
+        }
     }
     relax(&mut schema, fragments);
     if schema == old.schema {

@@ -20,8 +20,6 @@ use fg_model::fleet::{Chain, LinkRow};
 use fg_model::ids::{JobId, Key, TableId};
 use fg_model::lease::{ChainStart, Lease};
 
-/// How many blobs `Shared::carry` keeps.
-const CARRIED: usize = 8;
 use fg_model::part::{LinkRecord, Part};
 use fg_model::record::{ChainKind, Query, Time};
 use fg_model::rpc::{ActorRoute, JobMeta, Submit};
@@ -100,65 +98,13 @@ pub(crate) enum Packs {
 }
 
 impl Shared {
-    /// Stores the blobs of a run's request rows (`hash` text, `bytes` binary) that no pack holds.
-    pub(crate) async fn put_blobs(&self, rows: &[RecordBatch]) -> Result<()> {
-        use fg_deps_dylib::fg_deps::bytes::Bytes;
-        use fg_store::blobs::{self, PackWriter};
-        for b in rows.iter().filter(|b| b.num_rows() > 0) {
-            let hashes = b.column_by_name("hash").and_then(|c| c.as_string_opt::<i32>());
-            let bytes = b.column_by_name("bytes").and_then(|c| c.as_binary_opt::<i64>());
-            let (Some(hashes), Some(bytes)) = (hashes, bytes) else {
-                return Err(Error::Invalid(
-                    "run blobs are rows of `hash` utf8 and `bytes` large_binary".into(),
-                ));
-            };
-            for (hash, data) in hashes.iter().zip(bytes.iter()) {
-                let (Some(hash), Some(data)) = (hash, data) else { continue };
-                if blobs::hash(data) != hash {
-                    return Err(Error::Invalid(format!("blob {hash} does not hash to its name")));
-                }
-                self.carry(hash, data);
-                if self.blob_at(hash).await?.is_some() {
-                    continue;
-                }
-                let id = fg_model::ids::FileId(self.blocks.files(1).await?.start);
-                let mut pack = PackWriter::new(id);
-                pack.push(blobs::key(hash)?, Bytes::copy_from_slice(data));
-                let p = pack.finish(&self.store).await?;
-                let (size, tail_start, tail_end) = (p.size, p.tail.start, p.tail.end);
-                let row =
-                    fg_model::fleet::Pack { id, table_id: None, size, tail_start, tail_end, version: 0 };
-                crate::blocks::defer(
-                    self,
-                    vec![(fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Pack(row))],
-                )
-                .await?;
-                let span = fg_model::formats::Span { pack: id, off: 0, len: data.len() as u64 };
-                self.remember_blob(hash, fg_model::formats::blob_at(span));
-            }
-        }
-        Ok(())
-    }
-
     /// Where blob `hash` sits among the client packs (no table), newest first.
     pub(crate) async fn blob_at(&self, hash: &str) -> Result<Option<[u8; 16]>> {
         Ok(self.blobs_in(&[hash], Packs::Client).await?.pop().flatten())
     }
 
-    /// Keeps blob `hash` for the leases that run it, the last `CARRIED` of at most 1 MiB.
-    fn carry(&self, hash: &str, data: &[u8]) {
-        let mut carried = self.carried.lock().unwrap();
-        if data.len() <= 1 << 20 && !carried.iter().any(|(h, ..)| h == hash) {
-            carried.truncate(CARRIED - 1);
-            carried.push_front((hash.to_owned(), data.to_vec(), Default::default()));
-        }
-    }
-
-    /// The bytes of blob `hash` for node `to`, once per node, when this coordinator holds them.
-    pub(crate) fn carried(&self, hash: &str, to: u64) -> Option<Vec<u8>> {
-        let mut carried = self.carried.lock().unwrap();
-        let (_, bytes, sent) = carried.iter_mut().find(|(h, ..)| h == hash)?;
-        sent.insert(to).then(|| bytes.clone())
+    pub(crate) fn forget_blob(&self, hash: &str) {
+        self.blobs.lock().unwrap().remove(hash);
     }
 
     pub(crate) fn remember_blob(&self, hash: &str, at: [u8; 16]) {

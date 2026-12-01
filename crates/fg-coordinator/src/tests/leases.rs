@@ -177,10 +177,9 @@ fn placement_fits() {
         assert_eq!(fits(&named, &[w(1.0, 0.0, "", &[hosts])], VERSION), fit, "{hosts}");
     }
     // A hand-started worker's node (`fg worker start hand`) takes only leases that use `hand`.
-    let hand = offer(1 << 40, vec!["worker:hand".into()], VERSION);
-    let named = |name: &str| WorkerDef { name: name.into(), ..w(1.0, 0.0, "", &[]) };
-    assert!(fits(&hand, &[named("hand")], VERSION) && !fits(&hand, &[named("w")], VERSION));
-    assert!(!fits(&hand, &[], VERSION), "nor leases on default workers");
+    let (hand, def) = (offer(1 << 40, vec!["worker:hand".into()], VERSION), w(1.0, 0.0, "", &[]));
+    let named = |name: &str| vec![WorkerDef { name: name.into(), ..def.clone() }];
+    assert_eq!([named("hand"), named("w"), vec![]].map(|d| fits(&hand, &d, VERSION)), [true, false, false]);
     // 1.8 GPUs per lease on 2 GPUs: one lease fits a node, so two nodes place two and queue one.
     let gpu = [w(1.0, 1.8, "", &[])];
     let mut offers = vec![(node.clone(), 0), (node.clone(), 0)];
@@ -326,7 +325,7 @@ async fn a_follow_run_leases_with_follow_and_limit() {
 }
 
 /// Runs `sql` on the catalog file of `s` (a second connection, as a fault or a probe).
-async fn on_catalog(s: &fg_testkit::TempStore, sql: &str) -> Vec<i64> {
+pub(crate) async fn on_catalog(s: &fg_testkit::TempStore, sql: &str) -> Vec<i64> {
     use sqlx::Connection;
     let url = format!("sqlite:{}", s.dir.path().join("c.sqlite").display());
     let mut db = sqlx::SqliteConnection::connect(&url).await.unwrap();
@@ -334,7 +333,7 @@ async fn on_catalog(s: &fg_testkit::TempStore, sql: &str) -> Vec<i64> {
 }
 
 /// Makes every write to catalog table `t` fail until its trigger `no_{t}` is dropped.
-fn break_sql(t: &str) -> String {
+pub(crate) fn break_sql(t: &str) -> String {
     format!("CREATE TRIGGER no_{t} BEFORE INSERT ON {t} BEGIN SELECT RAISE(ABORT, 'injected'); END")
 }
 
@@ -373,27 +372,6 @@ async fn a_failed_write_of_fg_workers_is_retried_on_the_next_beat() {
         on_catalog(&s, "SELECT count(*) FROM workers WHERE process = 7 AND ops = '[\"io\"]'").await == [1]
     };
     fg_testkit::eventually(Duration::from_secs(5), listed).await;
-}
-
-#[tokio::test]
-async fn a_failed_id_refill_is_asked_again_on_the_next_ack() {
-    // lib.rs `refill` swallowed a catalog error as an empty block, after which every block was empty.
-    let (c, s) = coordinator().await;
-    let rpc = Rpc::Append { table: "t".into() };
-    let fg_model::wire::Reply::Write(w) = c.control(rpc, vec![]).await.unwrap().reply else { panic!() };
-    on_catalog(&s, &break_sql("counters")).await;
-    // File ids come from an in-memory chunk: the catalog is read once it runs out.
-    let mut failed = false;
-    for _ in 0..crate::blocks::FILES {
-        failed = c.0.refill(w.generation).await.is_empty();
-        if failed {
-            break;
-        }
-    }
-    assert!(failed, "no block while the catalog fails");
-    on_catalog(&s, "DROP TRIGGER no_counters").await;
-    let ids = c.0.refill(w.generation).await;
-    assert!(!ids.is_empty(), "the next ack gets the block it asked for");
 }
 
 #[tokio::test]

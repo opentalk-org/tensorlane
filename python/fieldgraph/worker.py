@@ -35,16 +35,16 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import types
 import typing
-import urllib.parse
 
 import pyarrow as pa
 
-from fieldgraph import blob, codec, tensor
-from fieldgraph.bind import Op, op
+from fieldgraph import bind, blob, codec, tensor
+from fieldgraph.bind import Op
 from fieldgraph.link import END, Inbox, Stream, link_seed, native, seed_all, state_bytes, state_value
 
 CHUNK = 1024
@@ -83,16 +83,6 @@ def remote_error(type_name: str, message: str, traceback: str) -> BaseException:
     except Exception:  # noqa: BLE001 (the type may not take a message)
         err = None
     return err if isinstance(err, BaseException) else RuntimeError(f"{type_name}: {message}\n{traceback}")
-
-
-@functools.cache
-def _load(entry: str) -> Op:
-    """The op of `Op.entry`: `module:qualname`, then its worker options."""
-    entry, _, options = entry.partition("?")
-    module, qualname = entry.split(":")
-    module = codec.MAIN if module == "__main__" else module  # its body's `__main__` guard stays off
-    found = functools.reduce(getattr, qualname.split("."), importlib.import_module(module))
-    return found if isinstance(found, Op) else op(found, **dict(urllib.parse.parse_qsl(options)))
 
 
 def _resume_type(o: Op):
@@ -181,7 +171,7 @@ def _instance(inbox: Inbox, call: dict, o: Op):
 
 
 async def _call(inbox: Inbox, call: dict, args) -> None:
-    o = _load(call["entry"])
+    o = bind.load(call["entry"])
     fn = _instance(inbox, call, o) if o.is_class else o.fn
     seed_all(call["seed"])
     columns, resume = inbox.columns(args), _resume_type(o)
@@ -206,6 +196,7 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
             if seeds:  # a call of several rows seeds each as a call of its own
                 seed_all(seeds[i])
             yields = _Yields(inbox, i, resume, call["call_key"])
+            inbox.waiting = yields.flush  # a live input may not come for long: never hold yields
             if o.yields or streams:
                 value = await _invoke(fn, {**r, **streams}, yields)
                 yields.flush()
@@ -284,7 +275,7 @@ async def _serve(inbox: Inbox) -> None:
     inst = None
     while isinstance(meta, dict) and "Init" in meta:
         init = meta["Init"]
-        o = _load(init["entry"])
+        o = bind.load(init["entry"])
         args = (inbox.rows(body) or [dict(o.init or {})])[0]
         with _marked(init["instance"]):  # its output is the op's, as a call's is
             inst = _instances[init["instance"]] = _construct(o, args, init["seed"])
@@ -309,7 +300,7 @@ async def _serve(inbox: Inbox) -> None:
 def _is_async(meta) -> bool:
     if not (isinstance(meta, dict) and "Call" in meta):
         return True
-    o = _load(meta["Call"]["entry"])
+    o = bind.load(meta["Call"]["entry"])
     fn = getattr(o.fn, meta["Call"].get("method") or "__call__") if o.is_class else o.fn
     return inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn)
 
@@ -336,7 +327,24 @@ async def serve_stream(recv, send, send_file=None) -> None:
         threaded = not _is_async(first[0])
     except Exception:  # noqa: BLE001 (a load error is answered by run())
         threaded = False
-    await (asyncio.to_thread(asyncio.run, run()) if threaded else run())
+    await (_on_thread(run()) if threaded else run())
+
+
+async def _on_thread(coro) -> None:
+    """Runs `coro` on a thread of its own, not a pool's: a `by=` call holds up to 64 open bucket
+    calls on one process, each blocked in its stream reads, and a pool's last free thread would
+    leave the next call waiting forever."""
+    loop = asyncio.get_running_loop()
+    done = loop.create_future()
+
+    def main() -> None:
+        try:
+            asyncio.run(coro)
+        finally:
+            loop.call_soon_threadsafe(done.set_result, None)
+
+    threading.Thread(target=main, daemon=True).start()
+    await done
 
 
 async def serve(accept) -> None:

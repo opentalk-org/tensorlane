@@ -11,7 +11,7 @@
 //! - `fg retry` resubmits a job from its record: its IR, options, workers and code. With
 //!   `--only-errors` or `--filter`, each op runs only the rows (`_id`) `fg.errors` recorded for
 //!   the job (one slice per op); `--workers N` sets the workers' count, which no key holds.
-//! - `fg doctor` reads what exists (preflight, node budgets, stalls, a GC dry run) and writes
+//! - `fg doctor` (preflight.rs) reads what exists and writes
 //!   nothing.
 
 use crate::Shared;
@@ -20,7 +20,7 @@ use arrow_array::{RecordBatch, cast::AsArray};
 use fg_model::fleet::{Secret, StoreRow, Token};
 use fg_model::ids::JobId;
 use fg_model::record::Query;
-use fg_model::rpc::{Check, JobMeta, RunOptions, Slice, StoreOptions, Submit, TokenKind, WorkerDef};
+use fg_model::rpc::{JobMeta, RunOptions, Slice, StoreOptions, Submit, TokenKind, WorkerDef};
 use fg_model::{Error, Result};
 use fg_store::auth;
 use fg_store::seal::{seal, unseal};
@@ -328,34 +328,37 @@ impl Shared {
         Ok(ops.collect())
     }
 
-    /// `fg doctor`: one check per source, each mapped to its line; nothing is written.
-    pub(crate) async fn doctor(&self) -> Vec<Check> {
-        let check = |name: &str, ok: bool, detail: String| Check { name: name.into(), ok, detail };
-        let (nodes, stalled) = {
-            let fleet = self.fleet.lock().unwrap();
-            let over = fleet.nodes.values().filter_map(|n| Some((n.hello.as_ref()?, n.load)));
-            let over: Vec<String> =
-                over.filter(|(h, l)| l.budget_used > h.budget).map(|(h, _)| h.node.clone()).collect();
-            let runs = self.runs.lock().unwrap();
-            let idle = crate::metrics::Meter::default();
-            let stalled = runs.iter().filter(|(_, r)| {
-                let now = r.since.elapsed();
-                let meter = |op: &String| r.meters.get(op).unwrap_or(&idle);
-                r.open > 0 && r.ops.keys().any(|op| meter(op).stalled(now, Duration::ZERO, true))
-            });
-            (over, stalled.map(|(j, _)| j.to_string()).collect::<Vec<_>>())
-        };
-        let mut out = vec![];
-        let capacities = self.fleet.lock().unwrap().capacities();
-        let none = capacities.is_empty();
-        out.push(check("nodes", !none, format!("{} node(s) connected", capacities.len())));
-        out.push(check("budget", nodes.is_empty(), format!("over budget: {nodes:?}")));
-        out.push(check("stall", stalled.is_empty(), format!("no commit for 60 s: {stalled:?}")));
-        let versions = self.catalog.tables().await.map(|t| t.len());
-        out.push(match versions {
-            Ok(n) => check("catalog", true, format!("{n} table(s)")),
-            Err(e) => check("catalog", false, e.to_string()),
+    /// A sealed value (a store's secret key), opened with this coordinator's key.
+    pub(crate) fn unsealed(&self, sealed: &[u8]) -> Result<String> {
+        let open = unseal(self.key()?, sealed)?;
+        String::from_utf8(open).map_err(|_| Error::Corrupt("a sealed value is not text".into()))
+    }
+
+    /// Running jobs with open work and no commit for 60 s.
+    pub(crate) fn stalled(&self) -> Vec<String> {
+        let runs = self.runs.lock().unwrap();
+        let idle = crate::metrics::Meter::default();
+        let stalled = runs.iter().filter(|(_, r)| {
+            let now = r.since.elapsed();
+            let meter = |op: &String| r.meters.get(op).unwrap_or(&idle);
+            r.open > 0 && r.ops.keys().any(|op| meter(op).stalled(now, Duration::ZERO, true))
         });
-        out
+        stalled.map(|(j, _)| j.to_string()).collect()
+    }
+
+    /// `fg project rm`: this coordinator's own project, refused while one of its jobs runs.
+    pub(crate) async fn remove_project(&self, project: &str) -> Result<fg_model::wire::Reply> {
+        let fleet = self.projects.get().ok_or_else(|| Error::Invalid("project rm needs a cluster".into()))?;
+        let rows = self.catalog.rows::<fg_model::fleet::Project>(Query::default()).await?;
+        let Some(own) = rows.into_iter().find(|p| p.name == project) else {
+            return Err(Error::Invalid(format!("connect to project {project:?} (FG_PROJECT) to remove it")));
+        };
+        if let Some(job) = self.runs.lock().unwrap().keys().min() {
+            return Err(Error::Conflict(format!(
+                "project {project:?} has a running job, {job}: cancel it first"
+            )));
+        }
+        fleet.remove(&own.org, &own.name).await?;
+        Ok(fg_model::wire::Reply::Done)
     }
 }

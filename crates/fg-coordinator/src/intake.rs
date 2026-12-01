@@ -315,6 +315,19 @@ impl Intake {
             .collect()
     }
 
+    /// How many gens `job` has, if every one drains once `kept` (stream → last seq) commits.
+    pub fn ends(&self, job: JobId, kept: &BTreeMap<StreamId, u64>) -> Option<usize> {
+        let mut n = 0;
+        for (id, g) in self.gens.iter().filter(|(_, g)| g.job == job) {
+            let at = |t: &TableId| kept.get(&(*id, *t)).copied().max(g.streams.get(t).map(|s| s.committed));
+            let taken = kept.keys().filter(|k| k.0 == *id).count();
+            let last = g.last.as_ref()?;
+            (g.in_round == taken && last.iter().all(|(t, seq)| at(t).unwrap_or(0) >= *seq)).then_some(())?;
+            n += 1;
+        }
+        Some(n)
+    }
+
     #[cfg(test)]
     pub(crate) fn files(&self, g_id: GenId) -> &Files {
         &self.gens[&g_id].files
@@ -350,3 +363,45 @@ pub fn part_bytes(p: &Part) -> u64 {
 #[cfg(test)]
 #[path = "tests/intake.rs"]
 pub(crate) mod tests;
+
+/// Adds a committed cell file to its column's count; the column's done count after it.
+pub(crate) fn tally(counts: &mut BTreeMap<String, crate::jobs::Count>, c: &fg_model::part::CellFile) -> u64 {
+    let count = counts.entry(c.column.clone()).or_default();
+    count.done += c.rows.saturating_sub(c.failed + c.refs);
+    (count.cached, count.failed) = (count.cached + c.refs, count.failed + c.failed);
+    count.done
+}
+
+impl crate::Shared {
+    /// The terminal records of the jobs `kept` ends: they ride the round's manifest, so a job's
+    /// outputs and its end become durable together (contracts §8.16).
+    pub(crate) fn ending(
+        &self,
+        kept: &[(StreamId, Vec<Pending>)],
+        jobs: &HashMap<StreamId, JobId>,
+    ) -> Vec<fg_model::record::Job> {
+        let last: BTreeMap<StreamId, u64> =
+            kept.iter().filter_map(|(id, ps)| Some((*id, ps.last()?.part.seq))).collect();
+        let (intake, runs) = (self.intake.lock().unwrap(), self.runs.lock().unwrap());
+        let mut out = vec![];
+        for job in jobs.values().collect::<BTreeSet<_>>() {
+            let Some(run) = runs.get(job).filter(|r| intake.ends(*job, &last) == Some(r.open)) else {
+                continue;
+            };
+            let mut counts = run.counts.clone();
+            let mine = kept.iter().filter(|(id, _)| jobs[id] == *job).flat_map(|(_, ps)| ps);
+            mine.flat_map(|p| &p.part.cells).for_each(|c| _ = tally(&mut counts, c));
+            let running = self.jobs.state(*job).unwrap_or(fg_model::record::JobState::Running);
+            let status = crate::jobs::next(running, &crate::jobs::Event::End(counts.into_values().collect()));
+            let finished = Some(crate::jobs::now());
+            out.push(fg_model::record::Job { status, finished, error: None, ..run.record.clone() });
+        }
+        out
+    }
+
+    /// Marks `ended` recorded: `finish` writes their records again only if they end otherwise.
+    pub(crate) fn recorded(&self, ended: Vec<fg_model::record::Job>) {
+        let mut runs = self.runs.lock().unwrap();
+        ended.into_iter().for_each(|j| _ = runs.get_mut(&j.id).map(|r| r.record = j));
+    }
+}

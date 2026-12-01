@@ -278,7 +278,7 @@ impl Shared {
     ) -> Result<Vec<Vec<(Lease, IdGrant)>>> {
         let job = record.id;
         let all = targets.iter().flat_map(|t| std::iter::once(t).chain(&t.also));
-        let outputs: BTreeMap<String, TableId> = all.map(|t| (t.table.clone(), t.t)).collect();
+        let mut outputs: BTreeMap<String, TableId> = all.map(|t| (t.table.clone(), t.t)).collect();
         // Every table a lease may read: the planned ones, and the outputs this job creates (no head).
         let new = outputs.iter().filter(|o| !plan.heads.contains_key(o.0)).map(|(n, t)| (n, (*t, None)));
         let heads = plan.heads.iter().map(|(n, (t, v))| (n, (*t, *v))).chain(new);
@@ -302,26 +302,21 @@ impl Shared {
                 }
             }
         }
-        let mut grants = vec![];
-        for Target { t, names, .. } in targets {
-            let columns = facts::columns_of(&plan.graph, &names);
-            if crate::options::unchanged(&self.catalog, &plan.graph, (t, &names), &submit.options).await? {
-                continue;
+        // A target with nothing to do gets no lease, and its readers read it committed.
+        let mut runs = vec![];
+        for target in targets {
+            match self.settled(plan, (target.t, &target.names), &heads, &submit.options).await? {
+                true => drop(outputs.remove(&target.table)),
+                false => runs.push(target),
             }
+        }
+        let mut grants = vec![];
+        for Target { t, names, .. } in runs {
+            let columns = facts::columns_of(&plan.graph, &names);
             let head = heads.iter().find(|h| h.1 == t).and_then(|h| h.2);
             let mut fragments = None;
-            if let (Some(columns), Some(head)) = (&columns, head) {
+            if let (Some(_), Some(head)) = (&columns, head) {
                 let files = self.catalog.files(t, head).await?;
-                if !crate::options::refreshes(&plan.graph, &names, &submit.options)
-                    && facts::covered(
-                        &files,
-                        &self.catalog.coverage(t).await?,
-                        columns,
-                        &self.catalog.recipes(t).await?,
-                    )
-                {
-                    continue;
-                }
                 // A per-row lease names its fragments, so an idle node can steal some; a `limit=`
                 // lease reads one prefix, so it stays whole.
                 let live = |f: &&File| f.column_name.is_none() && f.retired.is_none();

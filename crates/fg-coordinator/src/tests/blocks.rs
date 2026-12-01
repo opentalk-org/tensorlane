@@ -77,3 +77,22 @@ async fn unrecorded_edits_reach_the_edit_log_within_their_bound_and_an_ack_waits
     edit(&c.0, vec![(PROJECT, E::Token(revoked))]).await.unwrap();
     assert_eq!(objects(), 2, "an admin edit is in the store when its call returns");
 }
+
+#[tokio::test]
+async fn a_run_bundle_uploads_while_its_leases_start_and_commits_wait_for_it() {
+    use arrow_array::{ArrayRef, LargeBinaryArray, StringArray};
+    let (c, store) = crate::leases::tests::coordinator().await;
+    let (bytes, wait) = (b"a zstd tar".as_slice(), std::time::Duration::from_secs(5));
+    let hash = fg_store::blobs::hash(bytes);
+    let hashes: ArrayRef = std::sync::Arc::new(StringArray::from(vec![hash.as_str()]));
+    let data: ArrayRef = std::sync::Arc::new(LargeBinaryArray::from_vec(vec![bytes]));
+    let rows = arrow_array::RecordBatch::try_from_iter([("hash", hashes), ("bytes", data)]).unwrap();
+    store.faults.inject(fg_testkit::Op::Put, "", fg_testkit::Action::Block);
+    let put = tokio::time::timeout(wait, c.0.put_bundle(&[rows])).await;
+    assert!(put.is_ok_and(|r| r.is_ok()), "the run goes on while its bundle uploads");
+    assert!(c.0.blob_at(&hash).await.unwrap().is_some(), "its leases name where it lands");
+    let early = tokio::time::timeout(std::time::Duration::from_millis(300), c.0.blocks.landed()).await;
+    assert!(early.is_err(), "no commit starts before the bundle lands");
+    store.faults.clear("");
+    assert!(tokio::time::timeout(wait, c.0.blocks.landed()).await.is_ok_and(|r| r.is_ok()));
+}

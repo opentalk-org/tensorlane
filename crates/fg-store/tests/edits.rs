@@ -201,3 +201,54 @@ async fn fragments_of_other_columns_widen_the_table() {
     let got: Vec<&str> = got.iter().flat_map(|b| b.column(0).as_string::<i32>().iter().flatten()).collect();
     assert_eq!(got, ["p:1:-", "q:-:y0", "r:3:y0"]);
 }
+
+#[tokio::test]
+async fn a_column_widens_with_its_rows_and_cells_in_one_version() {
+    // An append of a float into an int column: every fragment is rewritten with the column cast.
+    let e = table(&["a", "b"]).await;
+    tables::commit(
+        &e.1,
+        &e.2,
+        &[Change { table: e.3, files: vec![], deletes: vec![RowAddr::new(FileId(16), 1)], job: None }],
+    )
+    .await
+    .unwrap();
+    let before = e.2.head(e.3).await.unwrap().unwrap();
+    let n = tables::widen_ids(&e.2, e.3).await.unwrap();
+    tables::widen(&e.1, &e.2, e.3, "x", &arrow_schema::DataType::Float64, 50..50 + n).await.unwrap();
+    assert_eq!(e.2.head(e.3).await.unwrap(), Some(before + 1), "one version");
+    let x = arrow_schema::Field::new("x", arrow_schema::DataType::Float64, true);
+    let mut later = rows(&[("c", [2, 0], 0)]);
+    let float: ArrayRef = Arc::new(arrow_array::Float64Array::from(vec![3.5]));
+    later = RecordBatch::try_new(
+        Arc::new(arrow_schema::Schema::new(vec![
+            later.schema().field(0).clone(),
+            later.schema().field(1).clone(),
+            x,
+        ])),
+        vec![later.column(0).clone(), later.column(1).clone(), float],
+    )
+    .unwrap();
+    let f = tables::write_fragment(&e.1, e.3, FileId(90), &later).await.unwrap();
+    tables::commit(&e.1, &e.2, &[Change { table: e.3, files: vec![f], deletes: vec![], job: None }])
+        .await
+        .unwrap();
+    assert_eq!(rows_now(&e).await, ["a:1.0:100", "c:3.5:"], "values cast, cells carried, deletes kept");
+    let q = "SELECT _id FROM t WHERE x > 1.5";
+    let got = sql::query(&e.1, &e.2, q).await.unwrap();
+    assert_eq!(got[0].column(0).as_string::<i32>().value(0), "c");
+}
+
+#[tokio::test]
+async fn an_empty_first_fragment_keeps_its_schema() {
+    // A view or expansion whose first run yields no row still has its columns.
+    let e = table(&["a"]).await;
+    let u = e.2.create_table("u").await.unwrap();
+    let f = tables::write_fragment(&e.1, u, FileId(60), &rows(&[])).await.unwrap();
+    tables::commit(&e.1, &e.2, &[Change { table: u, files: vec![f], deletes: vec![], job: None }])
+        .await
+        .unwrap();
+    let got = sql::query(&e.1, &e.2, "SELECT x FROM u").await.unwrap();
+    assert_eq!(got.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+    assert_eq!(got.first().map(|b| b.schema().field(0).name().clone()), Some("x".into()));
+}

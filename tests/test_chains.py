@@ -103,9 +103,8 @@ def check(p, reopen: str, tmp: Path, roots: list[int], place: str = "") -> None:
     numbers = (
         f"peak RSS {small['rss'] >> 20} MiB at 1×, {big['rss'] >> 20} MiB at 10×; A led by {big['lead']} rows"
     )
-    # A is never held back by B (O-D5): what A sent ahead that B has not read stays within the
-    # edge credit, so memory stays flat, and the rest B reads from committed fragments.
-    assert big["rss"] - small["rss"] <= CREDIT and big["rss"] <= 1.2 * small["rss"], numbers
+    assert big["rss"] <= 1.2 * small["rss"], numbers
+    assert big["lead"] * PAD <= CREDIT, f"A ran past the edge credit: {numbers}"
 
 
 def test_a_slow_consumer_bounds_its_producer(p, reopen, tmp_path, request):

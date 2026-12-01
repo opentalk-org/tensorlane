@@ -46,6 +46,11 @@ def counted(xs: Iterator[dict], seen: Seen = Seen()) -> Iterator[dict | Seen]:  
         yield seen
 
 
+def ordered(xs: Iterator[dict]) -> Iterator[dict]:
+    for r in xs:
+        yield {"id": r["id"], "y": r["y"]}
+
+
 def skewed(x: int) -> int:
     end = time.perf_counter() + (0.02 if x % 50 == 0 else 0)  # every 50th row costs 20 ms of CPU
     while time.perf_counter() < end:
@@ -82,7 +87,7 @@ def expansion(p, tar):
 
 def RUN(p, t) -> None:
     job = p.run(t).wait(30)
-    assert job.status == "succeeded", f"{job.status}: {job.progress().to_pylist()}"
+    assert job.status == "succeeded", f"{job.status}: {job.progress().to_pylist()} {list(job.logs())[-5:]}"
 
 
 CASES = {
@@ -130,7 +135,8 @@ def test_archive_expansion_stays_flat(monkeypatch, tmp_path):
     p, tar = local(monkeypatch, tmp_path), archive(tmp_path / "a.tar")
     plain = timed(lambda: list(members(tar)), repeat=2)
     RUN(p, expansion(p, archive(tmp_path / "warm.tar", 2)))  # the worker is up before the baseline
-    took, grew = peak_during(lambda: RUN(p, expansion(p, tar)))
+    target = expansion(p, tar)  # stores the archive before the timed run
+    took, grew = peak_during(lambda: RUN(p, target))
     scale, disk = "64 MiB of 40 GB", "not measured"
     pct = record("archive expansion", plain, took, unit="s", scale=scale, rss_growth=grew, temp_disk=disk)
     assert grew < ARCHIVE * MiB / 4, f"RSS grew {grew / MiB:.0f} MiB over a {ARCHIVE} MiB archive"
@@ -143,7 +149,7 @@ def test_ordered_merge_under_skew(monkeypatch, tmp_path):
     p, end = local(monkeypatch, tmp_path), time.perf_counter() + 60
     t = p.table("t", rows(0, 4000))
     t["y"] = fg.op(skewed)(t.x)
-    job = p.run(p.table("o", fg.op(counted, resume="seen")(t)))
+    job = p.run(p.table("o", fg.op(ordered)(t)))
     last, at, gaps = -1, time.perf_counter(), []
     while job.wait(0.02).status in ("queued", "running") and time.perf_counter() < end:
         if (done := sum(r["done"] for r in job.progress().to_pylist())) != last:

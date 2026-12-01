@@ -6,9 +6,7 @@ use crate::engine::{Driver, Event, InputSpec, Lease, Node, Sink};
 use crate::spill::Spill;
 use crate::view::{View, ViewDriver};
 use crate::zset::df;
-use arrow_array::cast::AsArray;
-use arrow_array::types::UInt64Type;
-use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, StringArray};
+use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, StringArray, cast::AsArray, types::UInt64Type};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use fg_logic::ir::{LeaseIr, Name};
 use fg_model::ids::{FileId, Pos, PosRange, TableId, pos_type};
@@ -59,8 +57,9 @@ pub(crate) async fn view(
     let store = Store::new(Arc::new(local), &format!("file://{}", dir.display()))?;
     let spill = Spill { store, dir: "spill".into(), budget: crate::view::BUDGET };
     let (sql, block, held) = (sql.clone(), lease.blocks.start, (vec![], 0));
-    let mut lazy =
-        LazyView { tables, pending: Some(Pending { ctx, sql, live, block, spill, held }), built: None };
+    let fresh = lease.heads.iter().find(|h| h.1 == lease.table).is_none_or(|h| h.2.is_none());
+    let pending = Some(Pending { ctx, sql, live, block, spill, held, fresh });
+    let mut lazy = LazyView { tables, pending, built: None };
     lazy.build().await?; // no event held yet
     Ok(Some(Box::new(lazy)))
 }
@@ -81,6 +80,7 @@ struct Pending {
     block: i64,
     spill: Spill,
     held: (Vec<Event>, usize),
+    fresh: bool, // the view's table has no head yet
 }
 
 /// Bytes of input events a view holds while it waits for its inputs' schemas.
@@ -94,7 +94,7 @@ impl LazyView {
         };
         let live = p.live.into_iter().map(|(n, s)| (n, s.expect("known"))).collect();
         let view = View::new(p.ctx, &p.sql, live, p.block, &p.spill).await?;
-        self.built = Some(ViewDriver::new(view, self.tables.clone(), &p.spill));
+        self.built = Some(ViewDriver::new(view, self.tables.clone(), &p.spill, p.fresh));
         Ok(p.held.0)
     }
 

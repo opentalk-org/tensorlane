@@ -2,6 +2,7 @@ import asyncio
 import os
 import platform
 import textwrap
+import threading
 
 import numpy as np
 import pytest
@@ -213,15 +214,21 @@ def test_unix_socket_link_when_shared_memory_is_off(reopen, tmp_path):
     assert run_script(script, tmp_path).split("\n")[-2] == "succeeded [0, 3, 6, 9, 12]"
 
 
-def test_ops_load_by_name_or_fail_at_run_naming_why(p, reopen, tmp_path):
+def test_closures_and_lambdas_ship_to_workers(p, reopen, tmp_path):
     t = p.table("t", [{"id": str(i), "x": i} for i in range(2)])
     t["a"] = fg.op(ADD_TEN)(t.x)
     assert p.run(t.a).wait(60).status == "succeeded" and p.get(t.a) == [10, 11]
-    for unnamed in (adder(1), lambda x: x + 1):
-        t["b"] = fg.op(unnamed, name="b")(t.x)
-        with pytest.raises(ValueError, match="module-level name"):
-            p.run(t.b)
-        del t["b"]
+    for i, unnamed in enumerate((adder(1), lambda x: x + 1)):  # no module-level name: pickled
+        t[f"b{i}"] = fg.op(unnamed, name=f"b{i}")(t.x)
+        assert p.run(t[f"b{i}"]).wait(60).status == "succeeded" and p.get(t[f"b{i}"]) == [1, 2]
+    lock = threading.Lock()
+
+    def locked(x: int) -> int:
+        with lock:
+            return x
+
+    with pytest.raises(TypeError, match="closure variable 'lock'"):
+        fg.op(locked)
     # A script's dataclass output reads back in the script.
     script = reopen + textwrap.dedent("""\
         import dataclasses

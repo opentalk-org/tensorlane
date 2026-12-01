@@ -293,8 +293,12 @@ impl Range {
                 let Event::Rows { batch, file, .. } = ev else { unreachable!("rows") };
                 (batches.push(batch), files.push(file));
             }
-            let Some(first) = batches.first() else { continue };
-            let all = concat_batches(&first.schema(), &batches)?;
+            let Some(schema) = batches.first().map(|b| b.schema()) else { continue };
+            // An edit's rows come in their own column order: each takes the first batch's.
+            let cols =
+                |b: &RecordBatch| schema.fields().iter().map(|f| b.schema().index_of(f.name())).collect();
+            let like = |b: &RecordBatch| cols(b).and_then(|c: Vec<usize>| b.project(&c));
+            let all = concat_batches(&schema, &batches.iter().map(like).collect::<Result<Vec<_>, _>>()?)?;
             let pos = crate::chain::positions(&all)?;
             let mut order: Vec<u32> = (0..all.num_rows() as u32).collect();
             order.sort_by(|a, b| pos[*a as usize].cmp(&pos[*b as usize]));

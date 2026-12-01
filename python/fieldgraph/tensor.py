@@ -16,6 +16,7 @@ import itertools
 import math
 import sys
 import uuid
+import warnings
 
 import numpy as np
 import pyarrow as pa
@@ -43,6 +44,30 @@ def column(flat: np.ndarray, shapes: list[tuple | None], t: pa.DataType, mask=No
     dims = pa.array(list(itertools.chain.from_iterable(s for s in shapes if s is not None)), pa.int64())
     shape = pa.ListArray.from_arrays(_offsets([len(s or ()) for s in shapes]), dims)
     return pa.StructArray.from_arrays([data, shape], fields=list(t), mask=mask)
+
+
+def build(values: list, present: list, t: pa.DataType, mask) -> pa.Array:
+    """A tensor column of `values` (`present`: those not None), as type `t`."""
+    if mask is None and present and len({v.shape for v in present}) == 1:  # one copy, no per-row work
+        return stacked(host(stack(present)), t)
+    arrays = [host(v) for v in present]
+    it = iter(arrays)
+    shapes = [None if v is None else next(it).shape for v in values]
+    data = t if pa.types.is_list(t) else t.field("data").type
+    empty = np.empty(0, data.value_type.to_pandas_dtype())
+    return column(np.concatenate([a.reshape(-1) for a in arrays]) if arrays else empty, shapes, t, mask)
+
+
+def decode(arr: pa.Array, torch: bool) -> list:
+    """Read-only numpy (or torch) views of a tensor column's rows."""
+    out = views(arr)
+    if torch:
+        import torch as th
+
+        with warnings.catch_warnings():  # read-only views of the batch
+            warnings.simplefilter("ignore", UserWarning)
+            out = [x if x is None else th.from_numpy(x) for x in out]
+    return out
 
 
 def stacked(rows: np.ndarray, t: pa.DataType) -> pa.Array:

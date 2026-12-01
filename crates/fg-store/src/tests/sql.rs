@@ -41,7 +41,8 @@ async fn rewrite_versions_and_params() {
     let writes = ["CREATE TABLE z AS SELECT 1", "INSERT INTO t VALUES (1, 2)", "DELETE FROM t", "SET x = 1"];
     for q in writes.into_iter().chain(["EXPLAIN DELETE FROM t", "SHOW TABLES", "DESCRIBE t"]) {
         let err = query(&store, &catalog, q).await.unwrap_err().to_string();
-        assert!(err.contains("SQL is read-only"), "non-queries are rejected: {q}: {err}");
+        let named = q.trim_start_matches("EXPLAIN ").split_whitespace().take(2).all(|w| err.contains(w));
+        assert!(err.contains("SQL is read-only") && named, "non-queries are rejected, named: {q}: {err}");
     }
     assert!(!query(&store, &catalog, "EXPLAIN ANALYZE SELECT * FROM t").await.unwrap().is_empty());
     let cases = [

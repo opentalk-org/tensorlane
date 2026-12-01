@@ -255,7 +255,7 @@ async fn many_parents_share_calls_and_each_keeps_its_children_order_and_retry() 
         let Ok(got) = tokio::time::timeout(Duration::from_secs(3), s.recv()).await else {
             let have: std::collections::BTreeSet<u32> = done.iter().map(|d: &(u32, u64)| d.0).collect();
             let missing: Vec<u32> = (1..=n as u32).filter(|i| !have.contains(i)).collect();
-            panic!("TRACE missing {missing:?}");
+            panic!("no Done after 3 s for parents {missing:?}");
         };
         if let Some(Msg::Part(p)) = got.unwrap() {
             voids += p.voids.len();
@@ -283,4 +283,49 @@ async fn many_parents_share_calls_and_each_keeps_its_children_order_and_retry() 
     assert!(got == want, "each parent's children, once each and in order");
     let calls = calls.load(std::sync::atomic::Ordering::Relaxed);
     assert!(calls <= n as usize / 16, "{calls} calls for {n} quick parents");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_parent_hands_the_parents_after_it_to_calls_of_their_own() {
+    // One call over parents x = 1, 2, 3; parent 2 holds until `go`, so parent 3 goes alone.
+    let (node, w) = pair(Carrier::Mem(Faults::default())).await.unwrap();
+    let (go, seen) = (Arc::new(tokio::sync::Notify::new()), mpsc::unbounded_channel());
+    let (gate, tell) = (go.clone(), seen.0);
+    tokio::spawn(async move {
+        while let Some(s) = w.accept().await {
+            let (gate, tell) = (gate.clone(), tell.clone());
+            tokio::spawn(async move {
+                let Ok(Some(Msg::Call(c))) = s.recv().await else { return };
+                let xs = c.args.column(0).as_primitive::<arrow_array::types::Int64Type>().values().to_vec();
+                tell.send(xs.clone()).unwrap();
+                for (row, x) in xs.into_iter().enumerate() {
+                    if x == 2 {
+                        gate.notified().await;
+                    }
+                    let body = n(1);
+                    drop(s.send(Msg::Yield(Yield { row: row as u32, read: vec![], body })).await);
+                }
+                drop(s.send(Msg::Mark(Mark::End)).await);
+            });
+        }
+    });
+    let (st, input) = crate::cell::tests::rows(&[(5, 0, 1), (5, 1, 2), (5, 2, 3)]);
+    let (op, params, id_field) = (st.op, st.params, "id".into());
+    let spec =
+        Spec { name: "_o".into(), op, params, constants: vec![], id_field, over: TableId(1), rank: None };
+    let expand = Expand::new(spec, (Slots::over(vec![node]), 8), None, fresh());
+    (0..2).for_each(|_| expand.limit.timed(4, Duration::ZERO)); // calls of 4 parents
+    let ((sink, _coordinator, _downstream, (outbox, _node)), (events, feed)) =
+        (sink(store()).await, mpsc::channel(8));
+    events
+        .send(Ok(Event { table: TableId(1), msg: Msg::Rows { batch: input, file: FileId(5) } }))
+        .await
+        .unwrap();
+    let drivers: Vec<Box<dyn Driver>> = vec![Box::new(expand)];
+    tokio::spawn(async move { drive(drivers, feed, sink, (&outbox, Duration::from_secs(5))).await });
+    let mut seen = seen.1;
+    assert_eq!(seen.recv().await.unwrap(), [1, 2, 3], "one call for the three parents");
+    let alone = tokio::time::timeout(Duration::from_secs(3), seen.recv()).await;
+    assert_eq!(alone.expect("parent 3 is not held back by parent 2").unwrap(), [3]);
+    go.notify_one();
 }

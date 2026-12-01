@@ -23,7 +23,7 @@ fn packs_by_items_cost_and_wait() {
 }
 
 fn oom() -> Fault {
-    Fault::Oom("MemoryError".into())
+    Fault::Oom(Oom::Raised, "MemoryError".into())
 }
 
 #[tokio::test]
@@ -96,7 +96,7 @@ async fn a_timed_out_call_gives_up_its_worker() {
     let k = fg_model::ids::Key::default();
     let (slots, op) = (Slots::over(vec![node]), fg_logic::ir::OpSpec::new("f", k, "python", "f"));
     let call = || crate::stamp::call(&op, k, RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty())));
-    let timed = exchange(&slots, call(), Some(Duration::from_millis(20))).await;
+    let timed = exchange(&slots, call(), Some(Duration::from_millis(20)), None).await;
     assert!(matches!(timed, Err(Fault::User { .. })), "a timeout");
     assert!(slots.call(call()).await.is_err(), "the timed-out call's stuck worker takes no next call");
 }

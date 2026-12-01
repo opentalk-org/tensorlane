@@ -13,7 +13,6 @@ use fg_store::sql::{self, Params};
 use fg_store::{auth::Grant, reconcile::CatalogEdit};
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
-use lance::deps::datafusion::arrow::compute::concat_batches;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,20 +39,6 @@ fn later(what: &str, mvp: u8) -> Answer {
     Err(Error::Invalid(format!("{what} comes with MVP {mvp}")).into())
 }
 
-/// The rows of a request as one batch.
-/// An edit's rows, after storing the blobs its `Path` values name (the `rpc::BLOBS` batches).
-async fn edit_rows(s: &Shared, batches: Vec<RecordBatch>) -> Result<RecordBatch> {
-    let blobs = |b: &RecordBatch| b.schema().metadata().contains_key(fg_model::rpc::BLOBS);
-    let (blobs, rows): (Vec<_>, Vec<_>) = batches.into_iter().partition(blobs);
-    s.put_blobs(&blobs).await?;
-    let first = rows.first().ok_or_else(|| Error::Invalid("the request has no rows".into()))?;
-    if first.num_columns() == 0 {
-        return Ok(first.clone()); // an empty literal: no columns, no rows
-    }
-    crate::edits::unreserved_records(first)?;
-    s.located(concat_batches(&first.schema(), &rows)?).await
-}
-
 /// SQL parameters: JSON `null`, an array (positional) or an object (named).
 pub fn params(json: &str) -> Result<Params> {
     Params::from_json(json)
@@ -69,7 +54,7 @@ pub(crate) fn query_of(rpc: &Rpc) -> Option<Result<Query>> {
             let sql = format!("SELECT {} FROM {} ORDER BY _pos", quote(column), quote(table));
             Some(Ok(Query { sql, p: Params::None, ir: ir.clone() }))
         }
-        Rpc::Logs { job, op, .. } => Some(Ok(crate::server::logs_query(*job, op.as_deref(), None))),
+        Rpc::Logs { job, op, .. } => Some(Ok(logs_query(*job, op.as_deref(), None))),
         _ => None,
     }
 }
@@ -103,6 +88,14 @@ async fn pending(
     Ok(out)
 }
 
+/// `Job.logs`: the job's `fg.logs` lines (of `op`) in time order, after time `after` (µs), with it as `t`.
+pub(crate) fn logs_query(job: JobId, op: Option<&str>, after: Option<i64>) -> Query {
+    let op = op.map_or(String::new(), |o| format!(" AND op = '{}'", o.replace('\'', "''")));
+    let after = after.map_or(String::new(), |t| format!(" AND CAST(time AS BIGINT) > {t}"));
+    let sql = format!("SELECT line, CAST(time AS BIGINT) AS t FROM fg.logs WHERE job = '{job}'{op}{after}");
+    Query { sql: sql + " ORDER BY time, _id", p: Params::None, ir: None }
+}
+
 fn quote(n: &str) -> String {
     format!("\"{}\"", n.replace('"', "\"\""))
 }
@@ -111,7 +104,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, mut batches: Vec<RecordBa
     let cx = crate::edits::Ctx { store: &s.store, catalog: &s.catalog, blocks: &s.blocks };
     // A define checks its literal before it writes anything: one that raises leaves no table.
     if let Rpc::Define { .. } = &rpc {
-        batches = vec![crate::edits::literal(&edit_rows(s, batches).await?)?];
+        batches = vec![crate::rows::literal(&crate::rows::edit_rows(s, batches).await?)?];
     }
     if let Rpc::Define { table, options } | Rpc::Declare { table, options } = &rpc {
         s.place(table, options.store.as_deref()).await?;
@@ -129,14 +122,14 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, mut batches: Vec<RecordBa
         Rpc::Append { table } => {
             let t = s.table(&table).await?;
             let _lock = s.locks.lock([t]).await;
-            crate::edits::append(&cx, &table, &edit_rows(s, batches).await?).await?;
+            crate::edits::append(&cx, &table, &crate::rows::edit_rows(s, batches).await?).await?;
             s.edited(t).await;
             rows(vec![])
         }
         Rpc::Update { table, id } => {
             let t = s.table(&table).await?;
             let _lock = s.locks.lock([t]).await;
-            crate::edits::update(&cx, &table, &id, &edit_rows(s, batches).await?).await?;
+            crate::edits::update(&cx, &table, &id, &crate::rows::edit_rows(s, batches).await?).await?;
             s.edited(t).await;
             rows(vec![])
         }
@@ -148,7 +141,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, mut batches: Vec<RecordBa
             rows(vec![])
         }
         Rpc::Run(submit) => {
-            s.put_blobs(&batches).await?;
+            s.put_bundle(&batches).await?;
             reply(Reply::Job(s.submit(&submit).await?))
         }
         Rpc::Wait { job, timeout_ms } => {
@@ -187,9 +180,11 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, mut batches: Vec<RecordBa
         }
         Rpc::DeleteRecipe { table, column } => {
             let t = s.idle(&table).await?;
-            let _lock = s.locks.lock([t]).await; // dropping an input column writes t's next version
             match s.computed(t, &table, &column).await {
-                Err(Error::NotFound(_)) => crate::edits::drop_column(&cx, &table, &column).await?,
+                Err(Error::NotFound(_)) => {
+                    let _lock = s.locks.lock([t]).await; // an input column's drop writes t's next version
+                    crate::edits::drop_column(&cx, &table, &column).await?
+                }
                 found => {
                     found?;
                     let edit = CatalogEdit::RemoveRecipe { column, at: crate::jobs::now() };
@@ -242,7 +237,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, mut batches: Vec<RecordBa
         Rpc::GetValue { name, fields } => rows(vec![crate::options::value(s, &name, &fields).await?]),
         Rpc::GetBlob { hash } => reply(Reply::Blob(s.blob_info(&hash).await?)),
         Rpc::ActorOpen { name, ir, bundle, .. } => {
-            s.put_blobs(&batches).await?;
+            s.put_bundle(&batches).await?;
             reply(Reply::Actor(s.open_actor(&name, &ir, bundle).await?))
         }
         Rpc::ActorStop { name } => {
@@ -274,7 +269,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, mut batches: Vec<RecordBa
             s.unset::<fg_model::fleet::StoreRow>("target", &target, org.as_deref()).await?;
             reply(Reply::Done)
         }
-        Rpc::ProjectRm { .. } => later("removing projects", 2),
+        Rpc::ProjectRm { project } => reply(s.remove_project(&project).await?),
         Rpc::WorkerStop { name } => {
             s.scale_workers(&name, 0).await?;
             reply(Reply::Done)

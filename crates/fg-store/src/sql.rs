@@ -51,13 +51,13 @@ impl Tables {
         };
         let version = match version {
             None => None,
-            Some(v) => Some(self.version(t, v).await?),
+            Some(v) => Some(self.version(t, name, v).await?),
         };
         let pending: Vec<_> = self.pending.iter().filter(|p| p.0 == t).map(|p| (p.1.clone(), p.2)).collect();
         OverlayTable::open(&self.store, &self.catalog, t, version, &pending).await.map(Some)
     }
 
-    async fn version(&self, t: TableId, v: &str) -> Result<u64> {
+    async fn version(&self, t: TableId, name: &str, v: &str) -> Result<u64> {
         let versions = self.catalog.versions(t).await?;
         let found = named(&versions, v);
         // Versions number up from 1: a missing one up to the latest was collected; so was a
@@ -69,8 +69,8 @@ impl Tables {
             _ => false,
         };
         found.map(|r| r.version).ok_or_else(|| match gone {
-            true => Error::Gone(format!("version {v} of table {} was collected", t.0)),
-            false => Error::NotFound(format!("version {v}")),
+            true => Error::Gone(format!("version {v} of table {name} was collected")),
+            false => Error::NotFound(format!("version {v} of table {name}")),
         })
     }
 }

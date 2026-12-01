@@ -14,7 +14,7 @@ import inspect
 import json
 import math
 import threading
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, Self
 
 import pyarrow as pa
@@ -64,21 +64,27 @@ class Job:
 
 def sql_params(params: Any) -> Any:
     """`params` through JSON (dates and other values become strings), refusing values with no exact
-    SQL literal: NaN, infinities and integers beyond 64 bits."""
-    stack = [params]
-    while stack:
-        v = stack.pop()
-        if isinstance(v, int) and not isinstance(v, bool) and not -(2**63) <= v < 2**64:
-            raise ValueError(f"SQL parameter {v} does not fit 64 bits")
-        if isinstance(v, float) and not math.isfinite(v):
-            raise ValueError(f"SQL parameter {v} has no SQL literal")
-        stack.extend(v.values() if isinstance(v, dict) else v if isinstance(v, (list, tuple)) else ())
+    SQL literal: NaN, infinities and integers beyond 64 bits. The error names the parameter: `$n`
+    of a sequence, `:name` of a mapping."""
+    if isinstance(params, Mapping):
+        named = [(f":{k}", v) for k, v in params.items()]
+    else:
+        named = [(f"${i}", v) for i, v in enumerate(params or (), 1)]
+    for label, top in named:
+        stack = [top]
+        while stack:
+            v = stack.pop()
+            if isinstance(v, int) and not isinstance(v, bool) and not -(2**63) <= v < 2**64:
+                raise ValueError(f"SQL parameter {label} of params = {v} does not fit 64 bits")
+            if isinstance(v, float) and not math.isfinite(v):
+                raise ValueError(f"SQL parameter {label} of params = {v} has no SQL literal")
+            stack.extend(v.values() if isinstance(v, dict) else v if isinstance(v, (list, tuple)) else ())
     return json.loads(json.dumps(params, default=str))
 
 
 class Result:
-    def __init__(self, open_reader: Callable[[], Iterable[pa.RecordBatch]]):
-        self._open = open_reader
+    def __init__(self, open_reader: Callable[[], Iterable[pa.RecordBatch]], query: str = ""):
+        self._open, self._query = open_reader, query  # the query its errors name
 
     def __iter__(self) -> Iterator[pa.RecordBatch]:
         return iter(self._open())

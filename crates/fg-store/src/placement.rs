@@ -125,6 +125,20 @@ pub async fn open(location: &str) -> Result<Arc<dyn ObjectStore>> {
     Ok(inner)
 }
 
+/// Whether `store` answers a read (a `HEAD` of a missing object): it is reachable and its
+/// credentials hold. Nothing is written.
+pub async fn probe(store: &Store) -> Result<()> {
+    store.head(&Path::from("_fg_probe")).await.map(drop)
+}
+
+/// Deletes every object under the store root `location` (a removed project's).
+pub async fn remove_all(location: &str) -> Result<()> {
+    let inner = connect(location)?;
+    let failed = |e: object_store::Error| Error::Failed(format!("{location}: {e}"));
+    let paths = inner.list(None).map_ok(|m| m.location).boxed();
+    inner.delete_stream(paths).try_collect::<Vec<_>>().await.map_err(failed).map(drop)
+}
+
 /// The store at `location`, with no request: one that is down fails only the reads and writes of
 /// its tables, not the opening of the project.
 fn connect(location: &str) -> Result<Arc<dyn ObjectStore>> {

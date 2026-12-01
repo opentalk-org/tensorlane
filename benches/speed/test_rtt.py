@@ -63,7 +63,7 @@ CASES = {  # row: (setup(p) -> state, action(p, state))
 }
 
 
-def round_trips(row: str, case, proxy, monkeypatch, tmp_path, plain=ROWS, check: str = "") -> None:
+def round_trips(row: str, case, proxy, monkeypatch, tmp_path, plain=ROWS, check: str = "", **notes) -> None:
     """Records `row.local`'s RTTs (0 with the error when the case raises), then holds them to the doc."""
     s3_env(monkeypatch, proxy, tmp_path)
     proxy.delay, bucket = 0.0, uuid.uuid4().hex[:12]
@@ -80,8 +80,8 @@ def round_trips(row: str, case, proxy, monkeypatch, tmp_path, plain=ROWS, check:
         raise
     script = Plain(client(proxy), bucket, str(tmp_path / "plain.db"))
     ran = rtts(proxy, lambda: plain[row](script)) if row in plain else 0.0
-    unit, rtt = "RTT target / measured (both at least 0.5)", round(measured, 2)
-    record(check, max(want, 0.5), max(measured, 0.5), unit=unit, rtts=rtt, plain=round(ran, 2), plain_doc=doc)
+    notes.update(unit="RTT target / measured (both at least 0.5)", rtts=round(measured, 2), plain_doc=doc)
+    record(check, max(want, 0.5), max(measured, 0.5), plain=round(ran, 2), **notes)
     assert ran <= doc + 0.5, f"{row}: the plain script took {ran:.2f} RTT, requests.md says {doc}"
     assert measured <= want + 0.5, f"{row}.local: {measured:.2f} RTT > {want} + 0.5"
 

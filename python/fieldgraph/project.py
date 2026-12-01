@@ -298,7 +298,7 @@ class Project:
         if isinstance(params, str):
             raise TypeError("params is a sequence or a mapping")
         params, pending = sql_params(params), self._pending()
-        return Result(lambda: self._rt.sql(query, params, **pending))
+        return Result(lambda: self._rt.sql(query, params, **pending), query)
 
     def _pending(self) -> dict:
         """`pending=`: the IR (as `run` sends it) of the columns assigned on this handle that no run

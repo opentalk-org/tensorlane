@@ -8,6 +8,7 @@
 //!
 //! State is per job, generation, node and stream, never per row. One background task runs rounds.
 
+#![recursion_limit = "256"] // futures over lance reads nest deeper than 128 levels
 #[cfg(debug_assertions)]
 extern crate fg_deps_dylib;
 
@@ -28,6 +29,7 @@ mod metrics;
 mod options;
 mod preflight;
 pub mod round;
+mod rows;
 mod server;
 mod system;
 pub mod validate;
@@ -86,6 +88,9 @@ pub(crate) struct Run {
     restarts: u32,
 }
 
+/// A carried blob: its hash, its bytes, and the nodes it was sent to.
+type Carried = (String, Vec<u8>, std::collections::BTreeSet<u64>);
+
 pub(crate) struct Shared {
     store: Store,
     catalog: Catalog,
@@ -126,7 +131,7 @@ pub(crate) struct Shared {
     /// Where client blobs (bundles) sit, by hash: at most `admin::BLOBS` entries.
     blobs: Mutex<HashMap<String, [u8; 16]>>,
     /// The last blobs of at most 1 MiB clients sent, which leases carry (`chains::CARRIED`).
-    carried: Mutex<std::collections::VecDeque<(String, Vec<u8>, std::collections::BTreeSet<u64>)>>,
+    carried: Mutex<std::collections::VecDeque<Carried>>,
 }
 
 #[derive(Clone)]

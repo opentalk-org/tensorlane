@@ -13,6 +13,8 @@
 | Other native runtime error | Internal `_native.FieldgraphError`. |
 | Actor method failure | Reconstructed exception when possible, otherwise `RuntimeError` with recorded details. |
 
+A message names the table, column, op or parameter it is about, and shows no internal column (`__fg_*`, `_pos`), source path or Rust error kind: every native error passes `fg_model::user_text` once, where it leaves the coordinator and where it reaches Python.
+
 Only the three named native exceptions are exported at the top-level Python API. The runtime has additional internal exception classes. Do not treat every native failure as `ValueError`, or assume Python can always recover the exact exception class raised remotely.
 
 ## Attempts and row failures

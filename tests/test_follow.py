@@ -1,6 +1,7 @@
 import os
 import signal
 import time
+from collections.abc import Iterator
 
 import pytest
 from conftest import wait_until
@@ -20,7 +21,7 @@ def double(x: int) -> int:
     return x * 2
 
 
-def running_sum(xs):
+def running_sum(xs: Iterator[int]) -> Iterator[dict]:
     total = 0
     for x in xs:
         total += x

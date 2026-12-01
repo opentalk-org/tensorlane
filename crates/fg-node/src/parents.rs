@@ -1,7 +1,7 @@
 //! A 1→N op's calls: many parents per worker call, their chunks, and the fragments small
 //! parents share.
 
-use crate::batcher::{self, Failure, Fault, Policy};
+use crate::batcher::{self, Failure, Fault, Oom, Policy};
 use crate::engine::Sink;
 use crate::expand::{Out, Spec};
 use crate::procs::Slots;
@@ -148,7 +148,7 @@ pub(crate) async fn group(parents: &Parents, mut group: Vec<Parent>, limit: &bat
         Some(failed) => failed,
     };
     match &fault {
-        Fault::Oom(_) => limit.oom(),
+        Fault::Oom(..) => limit.oom(),
         f if f.timed_out() => limit.restart(),
         _ => {}
     }
@@ -164,7 +164,7 @@ async fn parent(parents: &Parents, p: Parent) -> Result<()> {
         tried += 1;
         let Some((_, fault)) = call(parents, &mut one, None).await? else { return Ok(()) };
         let p = &mut one[0];
-        if matches!(fault, Fault::Oom(_)) || tried >= parents.policy.retries {
+        if matches!(fault, Fault::Oom(..)) || tried >= parents.policy.retries {
             let failure = Failure { fault, attempts: tried };
             let call = p.head.call.to_string();
             let records =
@@ -266,7 +266,7 @@ async fn call(
     }
     let stream = match parents.slots.call(stamp::call(&spec.op, group[0].head.call, args)).await {
         Ok(s) => s,
-        Err(Error::Oom(m)) => return Ok(Some((0, Fault::Oom(m)))),
+        Err(Error::Oom(m)) => return Ok(Some((0, Fault::Oom(Oom::Killed, m)))),
         Err(e) => return Ok(Some((0, Fault::Lost(e.to_string())))),
     };
     run.inspect(|r| r.started());
@@ -280,7 +280,7 @@ async fn call(
         };
         match got {
             Err(_) => break batcher::timed_out(parents.policy.timeout.unwrap_or_default()),
-            Ok(Err(Error::Oom(m))) => break Fault::Oom(m),
+            Ok(Err(Error::Oom(m))) => break Fault::Oom(Oom::Killed, m),
             Ok(Err(e)) => break Fault::Lost(e.to_string()),
             Ok(Ok(None)) => {
                 ended(group);

@@ -20,6 +20,9 @@ use fg_model::ids::{Key, TableId};
 use fg_model::wire::{Msg, Round};
 use fg_model::{Error, Result};
 use futures::future::BoxFuture;
+
+/// Hears once a slice sent its first call.
+type Sent = oneshot::Sender<()>;
 use lance::deps::datafusion::arrow::compute::take_record_batch;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -42,6 +45,8 @@ struct Out {
     flushed: Vec<(Flushed, Key)>,
     errors: Vec<RecordBatch>,
     calls: Vec<RecordBatch>,
+    /// Released messages for the lease's drivers reading the table (a value over its cells).
+    routed: Vec<Msg>,
 }
 
 struct Shared {
@@ -50,8 +55,17 @@ struct Shared {
 }
 
 impl Shared {
-    /// Computes the columns over `batch`, the first over its probe.
-    async fn compute(&self, mut batch: RecordBatch, mut first: Option<Probed>) -> Result<Vec<Computed>> {
+    fn routed(&self, msg: Msg) {
+        self.out.lock().unwrap().routed.push(msg);
+    }
+
+    /// Computes the columns over `batch`, the first over its probe; `sent` hears once its first
+    /// call is sent.
+    async fn compute(
+        &self,
+        mut batch: RecordBatch,
+        mut first: Option<(Probed, Sent)>,
+    ) -> Result<Vec<Computed>> {
         let (mut stages, mut failed) = (vec![], BTreeMap::<&str, BTreeSet<usize>>::new());
         let mut fresh = BTreeMap::<&str, BTreeSet<usize>>::new();
         for c in &self.columns {
@@ -62,7 +76,7 @@ impl Shared {
             };
             let (skip, new) = (of(&failed), of(&fresh));
             let done = match first.take() {
-                Some(p) => c.computed(batch, &skip, p).await?,
+                Some((p, sent)) => c.computed(batch, &skip, p, Some(sent)).await?,
                 None => c.compute(batch, (&skip, &new)).await?,
             };
             fresh.insert(&c.stage.column, done.computed.iter().map(|r| *r as usize).chain(new).collect());
@@ -131,6 +145,19 @@ impl Cell {
         }
     }
 
+    /// Waits until a slice sent its first call, or needs none; what was computed meanwhile commits.
+    async fn sent(&mut self, mut heard: oneshot::Receiver<()>, sink: &mut Sink) -> Result<()> {
+        loop {
+            tokio::select! {
+                _ = &mut heard => return Ok(()),
+                _ = sink.due() => {
+                    self.drain(sink, true).await?;
+                    sink.publish(Round::Interval).await?;
+                }
+            }
+        }
+    }
+
     fn shared(&self) -> Arc<Shared> {
         self.shared.clone().expect("a running driver")
     }
@@ -138,19 +165,21 @@ impl Cell {
     /// Moves what released batches left into the sink; with `all`, flushes every writer too.
     async fn drain(&mut self, sink: &mut Sink, all: bool) -> Result<()> {
         self.order.reap(false).await?;
-        let (flushed, errors, calls) = {
+        let (flushed, errors, calls, routed) = {
             let shared = self.shared();
             let mut out = shared.out.lock().unwrap();
-            let Out { writers, flushed, errors, calls } = &mut *out;
+            let Out { writers, flushed, errors, calls, routed } = &mut *out;
             if all {
                 for (w, col) in writers.iter_mut().zip(&shared.columns) {
                     let runs = w.as_mut().map(Writer::round).transpose()?.into_iter().flatten();
                     flushed.extend(runs.map(|f| (f, col.stage.recipe())));
                 }
             }
-            (std::mem::take(flushed), std::mem::take(errors), std::mem::take(calls))
+            let taken = (std::mem::take(flushed), std::mem::take(errors), std::mem::take(calls));
+            (taken.0, taken.1, taken.2, std::mem::take(routed))
         };
         calls.into_iter().for_each(|c| sink.call(c));
+        routed.into_iter().for_each(|m| sink.route(m));
         for (run, recipe) in flushed {
             let (run, refs) = crate::sink::sorted(run)?;
             sink.cells(run, &refs, recipe).await?;
@@ -177,6 +206,7 @@ impl Driver for Cell {
     fn event<'a>(&'a mut self, ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let (shared, edge) = (self.shared(), sink.edge());
+            let routes = sink.internal.contains(&self.table);
             match ev.msg {
                 Msg::Rows { batch, file } => {
                     sink.read(&[file]);
@@ -184,31 +214,36 @@ impl Driver for Cell {
                     let (probe, mut at) = (shared.columns[0].probed(&batch).await?, 0);
                     while at < batch.num_rows() {
                         // Cut once its turn comes, a slice takes the rows per call that the calls
-                        // before it taught.
+                        // before it taught; it is cut once the one before sent its call, so a
+                        // worker serving calls in turn gets rows in order.
                         let permit = self.permit(sink).await?;
                         let per = shared.columns.iter().map(|c| c.per_call()).max().unwrap_or(1);
                         let (cut, probed) = probe.cut(at, per, batch.num_rows());
                         at = cut.end;
                         let rows = batch.slice(cut.start, cut.len());
-                        let (edge, start) = (edge.clone(), start.take());
-                        let work = (shared.clone(), rows, probed);
+                        let (edge, start, tee) = (edge.clone(), start.take(), routes.then(|| shared.clone()));
+                        let (sent, heard) = oneshot::channel();
+                        let work = (shared.clone(), rows, (probed, sent));
                         // Its cells commit as soon as computed; its rows go downstream in order.
                         let work = async move { work.0.release(work.0.compute(work.1, Some(work.2)).await?) };
                         self.order.spawn(permit, work, move |batch| {
                             Box::pin(async move {
                                 start.inspect(|q| q.started());
                                 if batch.num_rows() > 0 {
+                                    tee.inspect(|s| s.routed(Msg::Rows { batch: batch.clone(), file }));
                                     drop(edge.send(Msg::Rows { batch, file }).await);
                                 }
                                 Ok(())
                             })
                         });
+                        self.sent(heard, sink).await?;
                     }
                 }
                 msg => {
-                    let permit = self.permit(sink).await?;
+                    let (permit, tee) = (self.permit(sink).await?, routes.then(|| shared.clone()));
                     self.order.spawn(permit, async { Ok(()) }, move |()| {
                         Box::pin(async move {
+                            tee.filter(|_| matches!(msg, Msg::Void(_))).inspect(|s| s.routed(msg.clone()));
                             drop(edge.send(msg).await);
                             Ok(())
                         })

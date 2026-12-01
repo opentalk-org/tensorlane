@@ -8,18 +8,15 @@
 //! - `notice` (anyone): `Subscribe`, then a `Notice` per committed round, job end or fence. A
 //!   subscriber more than `NOTICES` behind has its stream failed and subscribes again.
 
-use crate::Shared;
-use crate::control::Query;
 use crate::intake::{Answer, Pending};
-use crate::validate::id_rows;
+use crate::{Shared, control::Query, validate::id_rows};
 use fg_link::{Link, Listener, Stream};
 use fg_model::ids::{GenId, JobId, TableId};
 use fg_model::wire::{Committed, ErrorKind, Failure, Mark, Msg, Notice, Refused, Reply, Subscribe, Welcome};
 use fg_model::{Error, Result};
-use fg_store::{auth::Grant, sql::Params};
+use fg_store::auth::Grant;
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, atomic::Ordering::Relaxed};
 use tokio::sync::broadcast::error::RecvError;
 
 /// The grant of a link with no token: a local or tokenless peer is the owner.
@@ -108,14 +105,27 @@ async fn route(s: &Arc<Shared>, stream: Stream, grant: &Grant) {
     }
 }
 
+/// The most request rows one rpc may send, in Arrow bytes; larger edits append through a write
+/// grant, whose rows never pass through the coordinator.
+pub(crate) const REQUEST_BYTES: usize = 64 << 20;
+
 async fn rpc(s: &Arc<Shared>, stream: Stream, grant: &Grant) {
     let Ok(Some(Msg::Rpc(rpc))) = stream.recv().await else {
         return stream.fail("an rpc stream starts with Rpc").await;
     };
-    let mut rows = vec![];
+    let (mut rows, mut bytes) = (vec![], 0);
     loop {
         match stream.recv().await {
-            Ok(Some(Msg::Batch(b))) => rows.push(b),
+            Ok(Some(Msg::Batch(b))) => {
+                bytes += b.get_array_memory_size();
+                if bytes > REQUEST_BYTES {
+                    let mib = REQUEST_BYTES >> 20;
+                    return stream
+                        .fail(&format!("request rows over {mib} MiB: append through a write grant"))
+                        .await;
+                }
+                rows.push(b);
+            }
             Ok(Some(Msg::Mark(Mark::End)) | None) => break,
             Ok(Some(_)) => return stream.fail("request rows are Batch messages").await,
             Err(_) => return,
@@ -181,8 +191,12 @@ async fn serve_query(s: &Shared, stream: &Stream, q: Result<Query>, grant: &Gran
             }
             let Some(((job, op), false)) = tail else { break };
             let ended = s.status(job, wait).await.map(|(state, _)| crate::jobs::terminal(state)); // then its lines are in
-            let next =
-                async { Ok::<_, Error>((ended?, s.serve_query(&logs_query(job, op, after), grant).await?)) };
+            let next = async {
+                Ok::<_, Error>((
+                    ended?,
+                    s.serve_query(&crate::control::logs_query(job, op, after), grant).await?,
+                ))
+            };
             (tail, batches) = match next.await {
                 Ok((ended, b)) => (Some(((job, op), ended)), b),
                 Err(e) => return stream.send(Msg::Failed(e.failure())).await,
@@ -193,14 +207,6 @@ async fn serve_query(s: &Shared, stream: &Stream, q: Result<Query>, grant: &Gran
     if sent.await.is_ok() {
         stream.close().await;
     }
-}
-
-/// `Job.logs`: the job's `fg.logs` lines (of `op`) in time order, after time `after` (µs), with it as `t`.
-pub(crate) fn logs_query(job: JobId, op: Option<&str>, after: Option<i64>) -> Query {
-    let op = op.map_or(String::new(), |o| format!(" AND op = '{}'", o.replace('\'', "''")));
-    let after = after.map_or(String::new(), |t| format!(" AND CAST(time AS BIGINT) > {t}"));
-    let sql = format!("SELECT line, CAST(time AS BIGINT) AS t FROM fg.logs WHERE job = '{job}'{op}{after}");
-    Query { sql: sql + " ORDER BY time, _id", p: Params::None, ir: None }
 }
 
 /// A node's `node` stream: `Hello` → `Welcome`, then beats.
@@ -356,8 +362,14 @@ impl Shared {
             lance.extend(self.catalog.head_row(t).await.ok().flatten().map(|h| (t, h.lance)));
         }
         self.followed(&heads).await;
-        let n = Notice { round, heads: heads.into_iter().collect(), committed, lance, ..Notice::default() };
-        let _ = self.notices.send(n);
+        let follows = |t: TableId| {
+            let fleet = self.fleet.lock().unwrap();
+            fleet.leases.values().any(|h| h.lease.options.follow && h.lease.heads.iter().any(|i| i.1 == t))
+        };
+        let read: Vec<_> = lance.iter().filter(|v| follows(v.0)).copied().collect();
+        let manifests = fg_store::tables::manifest_files(&self.store, &read).await; // they open with no GET
+        let heads = heads.into_iter().collect();
+        let _ = self.notices.send(Notice { round, heads, committed, lance, manifests, ..Notice::default() });
     }
 
     /// Adds each new head of a table a `follow=True` job reads to the job's `fg.jobs.inputs`: the
@@ -383,14 +395,6 @@ impl Shared {
                 vec![(fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Job(record.clone()))],
             )
             .await;
-        }
-    }
-
-    /// An edit of `t` committed: like a round, it moves the table's head, so followers hear of it.
-    pub(crate) async fn edited(&self, t: TableId) {
-        self.facts.forget(t);
-        if let Ok(Some(head)) = self.catalog.head_row(t).await {
-            self.notify_round([(t, head.version)].into(), vec![]).await;
         }
     }
 }

@@ -88,6 +88,8 @@ pub struct LeaseOptions {
     pub slice: Vec<(Key, Vec<String>)>,
     pub sample: Option<String>,
     pub index: Vec<String>,
+    /// The leased table's `disk_cache=`: the node keeps its uploads of it on disk.
+    pub disk_cache: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -254,6 +256,9 @@ pub struct Notice {
     pub fences: Vec<Fence>,
     /// `(table, Lance version)` under each head (O-D1).
     pub lance: Vec<(TableId, u64)>,
+    /// The manifest files of the new Lance versions of followed tables (`tables::manifest_files`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manifests: Vec<(TableId, u64, Base64)>,
 }
 
 /// Parts of `(generation, table)` committed: up to `seq`, or `low` and the ones `above`.

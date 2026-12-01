@@ -15,7 +15,7 @@ use crate::aggregate::{Aggregate, Source};
 use crate::engine::{Driver, Event, InputSpec, Sink};
 use crate::join::{Joined, scans};
 use crate::spill::{Keyed, Spill, consolidate, keys_of};
-use crate::zset::{Linear, WEIGHT, df, weighted, weights};
+use crate::zset::{Linear, POS, WEIGHT, df, weighted, weights};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt32Type, UInt64Type};
 use arrow_array::{ArrayRef, RecordBatch, UInt32Array, UInt64Array};
@@ -41,6 +41,8 @@ enum Shape {
 
 pub(crate) struct View {
     ctx: SessionContext,
+    /// The stored rows' schema: the SQL's columns, then `_pos`.
+    stored: SchemaRef,
     /// Live inputs, then fixed tables.
     inputs: Vec<(String, SchemaRef)>,
     live: usize,
@@ -75,11 +77,15 @@ impl View {
         // Output rows take the `_pos` of the first live table the SQL reads.
         let first = scans(&plan).into_iter().find_map(|t| live.iter().position(|l| l.0 == t));
         let driving = first.unwrap_or_default();
+        let mut fields: Vec<Arc<Field>> = plan.schema().as_arrow().fields().iter().cloned().collect();
+        fields.retain(|f| !f.name().starts_with("__fg_") && f.name() != POS);
+        fields.push(Arc::new(Field::new(POS, fg_model::ids::pos_type(), false)));
+        let stored = Arc::new(Schema::new(fields));
         let shape = match crate::zset::aggregate(&plan).is_some() {
             true => Shape::Set(Box::new(Aggregate::new(&ctx, plan, &inputs, (block, driving), spill)?)),
             false => Shape::Linear(Joined::new(plan, &inputs, driving, spill)?),
         };
-        let mut view = View { ctx, inputs, live: live.len(), shape, source: None };
+        let mut view = View { ctx, stored, inputs, live: live.len(), shape, source: None };
         if let Some(k) = view.joined().changing().into_iter().find(|k| *k < live.len()) {
             return Err(df(format!("a join keeps unmatched rows while live {} changes", view.inputs[k].0)));
         }
@@ -182,11 +188,14 @@ pub(crate) struct ViewDriver {
     /// The table of each live input.
     tables: Vec<TableId>,
     written: Keyed,
+    /// Whether the view's table has no rows yet and this run wrote none: it then commits an
+    /// empty fragment, so the table has the view's columns.
+    empty: bool,
 }
 
 impl ViewDriver {
-    pub(crate) fn new(view: View, tables: Vec<TableId>, spill: &Spill) -> ViewDriver {
-        ViewDriver { view, tables, written: Keyed::new(spill, "written") }
+    pub(crate) fn new(view: View, tables: Vec<TableId>, spill: &Spill, fresh: bool) -> ViewDriver {
+        ViewDriver { view, tables, written: Keyed::new(spill, "written"), empty: fresh }
     }
 
     async fn on(&mut self, ev: Event, sink: &mut Sink) -> Result<()> {
@@ -202,9 +211,15 @@ impl ViewDriver {
         };
         for m in msgs {
             let m = match m {
-                Msg::Rows { batch, file } => {
-                    Msg::Rows { file: self.store(&batch, sink).await?.unwrap_or(file), batch }
-                }
+                Msg::Rows { batch, file } => match self.store(&batch, sink).await? {
+                    // The lease's readers of the view take its stored rows; followers the weighted.
+                    Some((file, plus)) => {
+                        sink.route(Msg::Rows { batch: crate::sink::addressed(file, &plus)?, file });
+                        drop(sink.edge().send(Msg::Rows { batch, file }).await);
+                        continue;
+                    }
+                    None => Msg::Rows { batch, file },
+                },
                 m => m,
             };
             sink.downstream(m).await;
@@ -214,7 +229,7 @@ impl ViewDriver {
 
     /// Stores the view's weighted rows `out`: voids the −1 rows' addresses, then writes the +1 rows
     /// as one fragment, which it returns.
-    async fn store(&mut self, out: &RecordBatch, sink: &mut Sink) -> Result<Option<FileId>> {
+    async fn store(&mut self, out: &RecordBatch, sink: &mut Sink) -> Result<Option<(FileId, RecordBatch)>> {
         let out = consolidate(out)?;
         let w = weights(&out)?;
         let ids = out.column_by_name("_id").ok_or_else(|| df("a stored view must select _id"))?;
@@ -245,14 +260,16 @@ impl ViewDriver {
         }
         let data: Vec<usize> =
             (0..plus.num_columns()).filter(|&i| plus.schema().field(i).name() != WEIGHT).collect();
-        let file = sink.rows(&plus.project(&data)?).await?;
+        let stored = plus.project(&data)?;
+        let file = sink.rows(&stored).await?;
+        self.empty = false;
         let ids = plus.column_by_name("_id").expect("selected").clone();
         let n = plus.num_rows();
         let files: ArrayRef = Arc::new(UInt64Array::from(vec![file.0; n]));
         let rows: ArrayRef = Arc::new(UInt32Array::from_iter_values(0..n as u32));
         let index = RecordBatch::try_from_iter([("_id", ids.clone()), ("file", files), ("row", rows)])?;
         self.written.insert(&keys_of(ids.as_ref())?, &index).await?;
-        Ok(Some(file))
+        Ok(Some((file, stored)))
     }
 }
 
@@ -266,8 +283,13 @@ impl Driver for ViewDriver {
     fn round<'a>(&'a mut self, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(std::future::ready(Ok(())))
     }
-    fn finish<'a>(&'a mut self, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
-        Box::pin(std::future::ready(Ok(())))
+    fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if std::mem::take(&mut self.empty) {
+                sink.rows(&RecordBatch::new_empty(self.view.stored.clone())).await?;
+            }
+            Ok(())
+        })
     }
 }
 

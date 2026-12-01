@@ -13,24 +13,26 @@ use fg_store::catalog::Catalog;
 use std::sync::Arc;
 
 fn rows(ids: &[&str], pos: &[i64]) -> RecordBatch {
+    with_x(ids, pos, pos.iter().map(|p| Some(*p)).collect())
+}
+
+/// Rows with `x` given (NULL: no cell yet).
+fn with_x(ids: &[&str], pos: &[i64], x: Vec<Option<i64>>) -> RecordBatch {
     let id: ArrayRef = Arc::new(StringArray::from(ids.to_vec()));
     let pos: ArrayRef = Arc::new(Pos::to_arrow(&pos.iter().map(|p| Pos(vec![*p])).collect::<Vec<_>>()));
-    let x: ArrayRef = Arc::new(Int64Array::from_iter_values(pos_values(pos.as_ref())));
+    let x: ArrayRef = Arc::new(Int64Array::from(x));
     RecordBatch::try_from_iter([("_id", id), ("_pos", pos), ("x", x.clone()), ("unread", x)]).unwrap()
 }
 
-fn pos_values(pos: &dyn arrow_array::Array) -> Vec<i64> {
-    Pos::from_arrow(pos.as_list::<i32>()).unwrap().into_iter().map(|p| p.0[0]).collect()
-}
-
-#[tokio::test]
-async fn feed_reads_committed_then_live_dropping_at_or_below_cursor() {
+/// A Cell lease over a committed `t` of rows a, b at positions 1, 2 (`x` NULL at 2), whose live
+/// edge `writer` writes.
+async fn cell_feed(writer: GenId) -> (fg_testkit::TempStore, Store, Lease, Vec<Box<dyn Driver>>) {
     let s = fg_testkit::TempStore::default();
     let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
     let catalog = Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
     let t = catalog.create_table("t").await.unwrap();
-    let f =
-        fg_store::tables::write_fragment(&store, t, FileId(16), &rows(&["a", "b"], &[1, 2])).await.unwrap();
+    let committed = with_x(&["a", "b"], &[1, 2], vec![Some(1), None]);
+    let f = fg_store::tables::write_fragment(&store, t, FileId(16), &committed).await.unwrap();
     let change = fg_store::tables::Change { table: t, files: vec![f], deletes: vec![], job: None };
     fg_store::tables::commit(&store, &catalog, &[change]).await.unwrap();
     let v = catalog.head(t).await.unwrap().unwrap();
@@ -39,12 +41,26 @@ async fn feed_reads_committed_then_live_dropping_at_or_below_cursor() {
     let mut lease = Lease::new(JobId(1), GenId(1), t, Work::Graph(ir.encode()), 1..9);
     lease.heads = vec![("t".into(), t, Some(v))];
     lease.state.files = catalog.files(t, v).await.unwrap();
+    let producers = vec![(writer, String::new())];
+    lease.inputs = vec![fg_model::lease::LiveInput { table: t, ordered: true, producers }];
     let column = crate::engine::tests::column(Stage::new("y", op, vec!["x".into()]), vec![], store.clone());
     let drivers: Vec<Box<dyn Driver>> = vec![Box::new(Cell::new(t, vec![column], None))];
+    (s, store, lease, drivers)
+}
+
+fn pos_values(pos: &dyn arrow_array::Array) -> Vec<i64> {
+    Pos::from_arrow(pos.as_list::<i32>()).unwrap().into_iter().map(|p| p.0[0]).collect()
+}
+
+#[tokio::test]
+async fn feed_reads_committed_then_live_overlaying_cells_at_or_below_cursor() {
+    let (_s, store, lease, drivers) = cell_feed(GenId(5)).await;
+    let t = lease.table;
     let (live, input) = mpsc::channel(8);
     let (mut events, _) = feed(store.clone(), &lease, &drivers, (input, false, None)).unwrap();
-    // Live rows at positions 2 (read already, committed) and 3 race the committed read.
-    live.send((GenId(5), Msg::Rows { batch: rows(&["b", "c"], &[2, 3]), file: FileId(17) })).await.unwrap();
+    // Writer 5 sends the cell of 2 (read already, x NULL: it waits for it) and the new row 3.
+    let cells = with_x(&["b", "c"], &[2, 3], vec![Some(20), Some(3)]);
+    live.send((GenId(5), Msg::Rows { batch: cells, file: FileId(17) })).await.unwrap();
     live.send((GenId(5), Msg::Mark(Mark::End))).await.unwrap();
     drop(live);
     let (mut seen, mut marks) = (vec![], vec![]);
@@ -55,16 +71,15 @@ async fn feed_reads_committed_then_live_dropping_at_or_below_cursor() {
             Msg::Rows { batch, file } => {
                 assert!(batch.column_by_name(crate::cell::ADDR).is_some() || file == FileId(17));
                 assert!(batch.column_by_name("unread").is_none(), "only the columns the drivers read");
-                seen.extend(
-                    pos_values(batch.column_by_name("_pos").unwrap().as_ref())
-                        .into_iter()
-                        .map(|p| (p, file.0)),
-                );
+                let x = batch["x"].as_primitive::<arrow_array::types::Int64Type>().iter();
+                let pos = pos_values(batch.column_by_name("_pos").unwrap().as_ref()).into_iter();
+                seen.extend(pos.zip(x).map(|(p, x)| (p, x, file.0)));
             }
             msg => marks.push(msg),
         }
     }
-    assert_eq!(seen, [(1, 16), (2, 16), (3, 17)], "no position is read twice across the switch");
+    let want = [(1, Some(1), 16), (2, Some(20), 16), (3, Some(3), 17)];
+    assert_eq!(seen, want, "a row read already takes its live cells; no position is read twice");
     let advanced = |p| Msg::Mark(Mark::Advanced(Pos(vec![p])));
     assert_eq!(marks, [advanced(2), advanced(3), Msg::Mark(Mark::End)], "a Cell lease passes positions on");
     let spec = InputSpec { table: t, ordered: true, columns: vec!["x".into()] };
@@ -142,8 +157,8 @@ async fn released(events: &mut mpsc::Receiver<Result<Event>>, ms: u64) -> (Vec<i
 #[tokio::test]
 async fn live_rows_of_several_writers_merge_by_pos_and_end_after_every_writer() {
     let ((tx, rx), (out, mut events)) = (mpsc::channel(16), mpsc::channel(16));
-    let live = merge::Live { rx, writers: vec![GenId(1), GenId(2)], ordered: true, marks: true };
-    tokio::spawn(merge::follow(TableId(1), None, live, out, None, None));
+    let live = live::Live { rx, writers: vec![GenId(1), GenId(2)], ordered: true, marks: true };
+    tokio::spawn(merge::follow(TableId(1), None, live::Edge::new(live, None), out, None));
     let batch = |p: &[i64]| Msg::Rows { batch: rows(&vec!["r"; p.len()], p), file: FileId(9) };
     tx.send((GenId(1), batch(&[1, 3]))).await.unwrap();
     tx.send((GenId(2), batch(&[2, 4]))).await.unwrap();
@@ -163,8 +178,8 @@ async fn live_rows_of_several_writers_merge_by_pos_and_end_after_every_writer() 
 #[tokio::test]
 async fn an_arrival_order_input_ends_after_every_writer() {
     let ((tx, rx), (out, mut events)) = (mpsc::channel(16), mpsc::channel(16));
-    let live = merge::Live { rx, writers: vec![GenId(1)], ordered: false, marks: false };
-    tokio::spawn(merge::follow(TableId(1), None, live, out, None, None));
+    let live = live::Live { rx, writers: vec![GenId(1)], ordered: false, marks: false };
+    tokio::spawn(merge::follow(TableId(1), None, live::Edge::new(live, None), out, None));
     let batch = |p: &[i64]| Msg::Rows { batch: rows(&vec!["r"; p.len()], p), file: FileId(9) };
     tx.send((GenId(1), batch(&[5]))).await.unwrap();
     // A writer the lease did not list joins on its first message.
@@ -178,8 +193,8 @@ async fn an_arrival_order_input_ends_after_every_writer() {
 #[tokio::test]
 async fn a_live_edge_waits_for_announced_writers_and_ends_opened_ones_by_their_own_end() {
     let ((tx, rx), (out, mut events)) = (mpsc::channel(16), mpsc::channel(16));
-    let live = merge::Live { rx, writers: vec![GenId(1)], ordered: true, marks: false };
-    tokio::spawn(merge::follow(TableId(1), None, live, out, None, None));
+    let live = live::Live { rx, writers: vec![GenId(1)], ordered: true, marks: false };
+    tokio::spawn(merge::follow(TableId(1), None, live::Edge::new(live, None), out, None));
     let batch = |p: &[i64]| Msg::Rows { batch: rows(&vec!["r"; p.len()], p), file: FileId(9) };
     let push = |w: u64| Msg::Push(fg_model::wire::Push { table: TableId(1), writer: GenId(w) });
     let ended = |w: u64| {
@@ -200,5 +215,20 @@ async fn a_live_edge_waits_for_announced_writers_and_ends_opened_ones_by_their_o
     assert_eq!(released(&mut events, 100).await, (vec![], false), "writer 3 may still send below 1");
     // Writer 3's edge never opened here: the coordinator's end ends it.
     tx.send((GenId(3), ended(3))).await.unwrap();
+    assert_eq!(released(&mut events, 2000).await, (vec![1, 2], true));
+}
+
+#[tokio::test]
+async fn a_read_row_waits_until_its_writers_pass_it() {
+    let (_s, store, lease, drivers) = cell_feed(GenId(5)).await;
+    let (live, input) = mpsc::channel(8);
+    let (mut events, _) = feed(store, &lease, &drivers, (input, false, None)).unwrap();
+    assert_eq!(released(&mut events, 200).await, (vec![], false), "writer 5 may still send a cell of 1 or 2");
+    live.send((GenId(5), Msg::Mark(Mark::Advanced(Pos(vec![1]))))).await.unwrap();
+    live.send((GenId(5), Msg::Rows { batch: with_x(&["b"], &[2], vec![None]), file: FileId(17) }))
+        .await
+        .unwrap();
+    live.send((GenId(5), Msg::Mark(Mark::End))).await.unwrap();
+    // A NULL a writer sends (a failed call) leaves the read value; the batch goes whole.
     assert_eq!(released(&mut events, 2000).await, (vec![1, 2], true));
 }

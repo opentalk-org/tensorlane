@@ -33,7 +33,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 pub use crate::commit::{Change, commit, commit_with};
-pub use crate::compact::{Carry, Reinsert, reinsert, rename_field, retype};
+pub use crate::compact::{Carry, Reinsert, reinsert, rename_field, retype, widen, widen_ids};
 pub(crate) use crate::lancefile::{deletions, open, read, read_columns, read_file};
 
 /// The Lance file version of every file fieldgraph writes.

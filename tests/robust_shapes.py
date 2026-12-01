@@ -159,8 +159,8 @@ def norm(v):
         return ["array", str(v.dtype), v.tolist()]
     if isinstance(v, int | float) and not isinstance(v, bool):
         return float(v)  # 1 == 1.0, as Python compares them
-    if isinstance(v, dict):
-        return {k: norm(x) for k, x in v.items()}
+    if isinstance(v, dict):  # a record over its column's keys: a missing key reads null (contracts.md §8.33)
+        return {k: norm(x) for k, x in v.items() if x is not None}
     if isinstance(v, list | tuple):
         return [norm(x) for x in v]
     return v

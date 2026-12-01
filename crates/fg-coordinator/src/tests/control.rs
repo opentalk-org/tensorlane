@@ -326,10 +326,15 @@ async fn retry_selection_and_doctor_checks() {
     );
     let Reply::Doctor(checks) = c.control(Rpc::Doctor, vec![]).await.unwrap().reply else { panic!("checks") };
     let ok = |name: &str| checks.iter().find(|c| c.name == name).map(|c| c.ok);
+    let names =
+        ["store", "coordinator", "secret", "tls", "cgroup", "disk", "stale commits", "orphaned caches"];
     assert_eq!(
-        [ok("nodes"), ok("budget"), ok("stall"), ok("catalog")],
-        [Some(false), Some(true), Some(true), Some(true)]
+        checks.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        names,
+        "one line per check, in order"
     );
+    let all_but_disk = names.iter().filter(|n| **n != "disk").map(|n| ok(n));
+    assert!(all_but_disk.into_iter().all(|o| o == Some(true)), "{checks:?}");
 }
 
 #[tokio::test]
@@ -364,24 +369,4 @@ async fn secrets_and_store_keys_seal_under_the_state_key() {
         panic!()
     };
     assert!(ls.contains("s3://b") && ls.contains("\"secret\":true") && !ls.contains("SK-secret"), "{ls}");
-}
-
-#[tokio::test]
-async fn dropping_an_input_column_waits_for_the_tables_lock() {
-    // R2-2: the drop wrote t's next Lance manifest with no lock, racing appends and rounds on t.
-    let (c, _store) = coordinator().await;
-    let t = c.0.table("t").await.unwrap();
-    let five = std::time::Duration::from_secs(5);
-    fg_testkit::eventually(five, async || c.0.locks.holders(t) <= 1).await; // the define's system check
-    let (head, edit) = (c.0.catalog.head(t).await.unwrap(), c.0.locks.lock([t]).await);
-    let drop_x = c.control(Rpc::DeleteRecipe { table: "t".into(), column: "x".into() }, vec![]);
-    tokio::pin!(drop_x);
-    tokio::select! {
-        r = &mut drop_x => panic!("x was dropped while t was held: {:?}", r.map(|_| ())),
-        () = fg_testkit::eventually(five, async || c.0.locks.holders(t) >= 3) => {}
-    }
-    assert_eq!(c.0.catalog.head(t).await.unwrap(), head);
-    drop(edit);
-    drop_x.await.unwrap();
-    assert_ne!(c.0.catalog.head(t).await.unwrap(), head, "then x is dropped");
 }

@@ -17,6 +17,7 @@
 //!   it by one, up to the op's maximum.
 
 use crate::procs::Slots;
+pub(crate) use crate::records::{Failure, Oom};
 use arrow_array::cast::AsArray;
 use arrow_array::types::Float64Type;
 use arrow_array::{Array, ArrayRef, RecordBatch};
@@ -37,8 +38,8 @@ use tokio::sync::Notify;
 pub(crate) enum Fault {
     /// The user code raised.
     User { type_name: String, message: String, traceback: String },
-    /// Out of memory: `MemoryError`, CUDA OOM, the memory monitor or a foreign SIGKILL.
-    Oom(String),
+    /// Out of memory, as user code raised it or as a kill ended its worker.
+    Oom(Oom, String),
     /// The worker was lost or replied out of protocol.
     Lost(String),
 }
@@ -50,25 +51,8 @@ impl Fault {
 
     fn of(e: Error) -> Fault {
         match e {
-            Error::Oom(m) => Fault::Oom(m),
+            Error::Oom(m) => Fault::Oom(Oom::Killed, m),
             e => Fault::Lost(e.to_string()),
-        }
-    }
-}
-
-/// A row's final failure, after its attempts.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Failure {
-    pub(crate) fault: Fault,
-    pub(crate) attempts: u32,
-}
-
-impl Failure {
-    pub(crate) fn texts(&self) -> (&str, &str, &str) {
-        match &self.fault {
-            Fault::User { type_name, message, traceback } => (type_name, message, traceback),
-            Fault::Oom(m) => ("MemoryError", m, ""),
-            Fault::Lost(m) => ("FieldgraphError", m, ""),
         }
     }
 }
@@ -78,6 +62,7 @@ pub(crate) async fn exchange(
     slots: &Slots<'_>,
     call: Call,
     timeout: Option<Duration>,
+    sent: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<Vec<Msg>, Fault> {
     let at = timeout.map(|t| tokio::time::Instant::now() + t);
     let expired = || async move {
@@ -91,6 +76,9 @@ pub(crate) async fn exchange(
         s = slots.call(call) => s.map_err(Fault::of)?,
         _ = expired() => return Err(timed_out()),
     };
+    if let Some(s) = sent {
+        s.send(()).ok(); // the cell cuts its next slice
+    }
     let mut replies = vec![];
     loop {
         let m = tokio::select! {
@@ -112,7 +100,7 @@ pub(crate) async fn exchange(
 /// What the user code raised; `MemoryError` and CUDA OOM are out of memory.
 pub(crate) fn raised(type_name: String, message: String, traceback: String) -> Fault {
     match type_name == "MemoryError" || message.contains("CUDA out of memory") {
-        true => Fault::Oom(format!("{type_name}: {message}")),
+        true => Fault::Oom(Oom::Raised, format!("{type_name}: {message}")),
         false => Fault::User { type_name, message, traceback },
     }
 }
@@ -351,7 +339,7 @@ fn one<'a, T: Send + 'a>(
             return futures::future::join_all(alone).await.into_iter().flatten().collect();
         }
         if rows.len() > 1 {
-            if matches!(fault, Fault::Oom(_)) {
+            if matches!(fault, Fault::Oom(..)) {
                 limit.oom();
             }
             let (a, b) = rows.split_at(rows.len() / 2);
@@ -381,7 +369,7 @@ fn again<'a, T: Send + 'a>(
     call: &'a Attempt<'a, T>,
 ) -> BoxFuture<'a, Called<T>> {
     Box::pin(async move {
-        let oom = matches!(fault, Fault::Oom(_));
+        let oom = matches!(fault, Fault::Oom(..));
         if oom {
             limit.oom();
         }

@@ -38,6 +38,61 @@ pub(crate) async fn deletions(store: &Store, t: TableId, f: &Fragment) -> Result
     Ok(Some(read_deletion_file(f.id, file, &base, store.lance()).await.ctx("deletions")?))
 }
 
+/// The rows of `written`, a compaction of fragments `replaced` read at Lance version `read`, that
+/// deletes committed since then void (an edit, a job's retraction): the round that commits the
+/// compaction deletes them too, so no voided row comes back. The rewrite holds the live rows of
+/// the fragments in id order, in its fragments in id order.
+pub async fn rebased(
+    store: &Store,
+    catalog: &crate::catalog::Catalog,
+    t: TableId,
+    read: u64,
+    replaced: &[fg_model::ids::FileId],
+    written: &[crate::tables::FileRef],
+) -> Result<Vec<fg_model::ids::RowAddr>> {
+    let head =
+        catalog.head_row(t).await?.ok_or_else(|| fg_model::Error::NotFound(format!("table {}", t.0)))?;
+    let now = if head.lance == 0 { head.version } else { head.lance };
+    let (then, now) = futures::try_join!(store.manifest(t, read), store.manifest(t, now))?;
+    let mut olds: Vec<_> =
+        then.fragments.iter().filter(|f| replaced.contains(&fg_model::ids::FileId(f.id))).collect();
+    olds.sort_by_key(|f| f.id);
+    let mut new: Vec<(fg_model::ids::FileId, u64)> = written
+        .iter()
+        .filter(|f| f.kind == crate::tables::FileKind::Fragment)
+        .map(|f| (f.id, f.rows))
+        .collect();
+    new.sort_by_key(|f| f.0);
+    let locate = |mut at: u64| {
+        for (id, rows) in &new {
+            if at < *rows {
+                return Ok(fg_model::ids::RowAddr::new(*id, at as u32));
+            }
+            at -= rows;
+        }
+        Err(fg_model::Error::Invalid(format!("a compaction of {replaced:?} wrote fewer rows than it read")))
+    };
+    let (mut out, mut at) = (vec![], 0);
+    for f in olds {
+        let current = now.fragments.iter().find(|g| g.id == f.id);
+        let gone = deletions(store, t, f).await?;
+        let gone_now = match current {
+            Some(g) => deletions(store, t, g).await?,
+            None => None,
+        };
+        for o in 0..f.physical_rows.unwrap_or(0) as u32 {
+            if gone.as_ref().is_some_and(|d| d.contains(o)) {
+                continue;
+            }
+            if current.is_none() || gone_now.as_ref().is_some_and(|d| d.contains(o)) {
+                out.push(locate(at)?);
+            }
+            at += 1;
+        }
+    }
+    Ok(out)
+}
+
 /// The Lance file at `path` of `size` bytes (0: unknown, which costs a HEAD), opened for reading.
 pub(crate) async fn open(store: &Store, path: &Path, size: u64) -> Result<FileReader> {
     let lance = store.lance().clone();

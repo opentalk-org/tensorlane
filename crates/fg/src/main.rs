@@ -76,9 +76,14 @@ async fn client(m: &ArgMatches) -> Result<i32> {
         std::io::stdin().read_to_string(&mut secret).map_err(|e| Error::Invalid(format!("stdin: {e}")))?;
         body.push(secret_batch(secret.trim_end_matches('\n')));
     }
-    let cluster_wide = variant.starts_with("Token") || variant.starts_with("Store");
+    let cluster_wide = variant.starts_with("Token") || variant.starts_with("Store") || variant == "Doctor";
     let (reply, rows) = connect(leaf, cluster_wide).await?.rpc(rpc.clone(), body).await?;
-    let (text, code) = cli::print(&rpc, &reply);
+    let (text, code) = match &reply {
+        fg_model::rpc::Reply::Doctor(checks) if leaf.get_flag("json") => {
+            (serde_json::to_string(checks).expect("checks serialize"), checks.iter().any(|c| !c.ok) as i32)
+        }
+        _ => cli::print(&rpc, &reply),
+    };
     if !text.is_empty() {
         println!("{text}");
     }

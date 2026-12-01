@@ -113,7 +113,8 @@ async fn oom_sources_classify_alike() {
         let y = "SELECT string_agg(coalesce(CAST(y AS VARCHAR), '-'), ' ' ORDER BY _pos) FROM t";
         assert_eq!(agg(y).await, "2 4 6 -", "{entry}: the batch splits and its siblings keep their values");
         let error = agg("SELECT string_agg(concat(_id, ' ', error_type), ',') FROM fg.errors").await;
-        assert_eq!(error, "d MemoryError", "{entry}");
+        let kind = if entry == "sigkill" { "OutOfMemory" } else { "MemoryError" }; // killed or raised
+        assert_eq!(error, format!("d {kind}"), "{entry}");
         let calls = std::fs::read_to_string(&sizes).unwrap();
         assert_eq!(calls.lines().next(), Some("1,2,3,4"), "{entry}: the whole batch is called first");
         assert_eq!(calls.lines().filter(|c| *c == "4").count(), 1, "{entry}: a single row's OOM is final");

@@ -13,7 +13,7 @@ import pyarrow as pa
 import pytest
 
 import fieldgraph as fg
-from fieldgraph import codec, worker
+from fieldgraph import bind, codec
 from fieldgraph.blob import Blob, bundle_path
 
 
@@ -121,7 +121,7 @@ def test_worker_unpacks_the_bundle_once_and_loads_a_main_script_from_it(tmp_path
         "h1",
         "h1.tar.zst",
     ]
-    out = worker._load("__main__:f").fn(3)
+    out = bind.load("__main__:f").fn(3)
     assert dataclasses.asdict(out) == {"v": 3} and codec.type_tag(type(out)) == "record:__main__:M"
     monkeypatch.setenv("FG_BUNDLE", str(_tar_zst(tmp_path / "b/h2.tar.zst", {"../evil.py": ""})))
     pytest.raises(ValueError, bundle_path).match("outside")

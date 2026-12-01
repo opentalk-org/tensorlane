@@ -235,14 +235,18 @@ impl Shared {
         if let Some(why) = &reason {
             let _ = self.record_failure(job, why).await; // the job's state says it failed
         }
-        let finished = Some(crate::jobs::now());
-        let record = fg_model::record::Job { status: state, finished, error: reason.clone(), ..run.record };
-        // Recorded in the store before `wait` hears of it: a recovered host still reports it.
-        let stored = crate::blocks::edit(
-            self,
-            vec![(fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Job(record.clone()))],
-        )
-        .await;
+        // Recorded in the store before `wait` hears of it: a recovered host still reports it. A
+        // job whose last round carried its end (`ending`) is recorded already.
+        let stored = match run.record.status == state && reason.is_none() {
+            true => Ok(()),
+            false => {
+                let finished = Some(crate::jobs::now());
+                let record =
+                    fg_model::record::Job { status: state, finished, error: reason.clone(), ..run.record };
+                let edit = fg_store::reconcile::CatalogEdit::Job(record);
+                crate::blocks::edit(self, vec![(fg_store::reconcile::PROJECT, edit)]).await
+            }
+        };
         let state = self.jobs.settle(job, state, reason, stored);
         self.notify(Notice { jobs: vec![(job, state)], ..Notice::default() });
     }
@@ -260,8 +264,11 @@ impl Shared {
         use arrow_array::{ArrayRef, RecordBatch, StringArray};
         let t = fg_store::system::errors_table(&self.catalog).await?;
         let text = |v: &str| std::sync::Arc::new(StringArray::from(vec![v.to_owned()])) as ArrayRef;
-        let records =
-            [("_id", text(&job.to_string())), ("error_type", text("JobFailed")), ("message", text(why))];
+        let records = [
+            ("_id", text(&job.to_string())),
+            ("error_type", text("JobFailed")),
+            ("message", text(&fg_model::user_text(why))),
+        ];
         let block = self.blocks.block(t).await?;
         let rows = fg_store::system::error_rows(&RecordBatch::try_from_iter(records)?, job, (block, 0))?;
         let id = fg_model::ids::FileId(self.blocks.files(1).await?.start);

@@ -37,7 +37,7 @@ Catalog-backed system tables add `_id` and `_pos` in their own schema builder; t
 
 ## Records and schemas
 
-Literal rows can be mappings or record objects accepted by the codec. The codec handles nested records, dataclasses, supported scalar/container types, paths, and typed arrays/tensors. Annotation-derived schemas preserve declared columns for empty outputs and all-null fields. Unsupported values fail encoding; the type system is not unrestricted Python object serialization.
+Literal rows can be mappings or record objects accepted by the codec. The codec handles nested records, dataclasses, supported scalar/container types, paths, and typed arrays/tensors. A dict value is a record (a struct over its keys) unless an annotation declares a map (contracts §8.33). Annotation-derived schemas preserve declared columns for empty outputs and all-null fields. Unsupported values fail encoding; the type system is not unrestricted Python object serialization.
 
 `Table.of(type_)` requires a Python type and constructs a projection of yields of exactly that type, not its subclasses. Dataclass fields and declared schemas determine its columns; `dict` selects dictionary yields. It returns a new lazy `Table`.
 

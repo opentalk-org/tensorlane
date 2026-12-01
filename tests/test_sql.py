@@ -82,8 +82,8 @@ def test_params_bind_positionally_and_by_name(p):
         p.sql("SELECT ? AS s", "ab")
     assert rows(p, "SELECT $1 AS d", [2**63 - 1]) == [{"d": 2**63 - 1}]  # exact, never a float
     for bad in (2**70, float("nan")):  # no exact SQL literal: refused when the query is built
-        with pytest.raises(ValueError, match="parameter"):
-            p.sql("SELECT $1 AS d", [bad])
+        with pytest.raises(ValueError, match=r"parameter \$2"):  # names which one
+            p.sql("SELECT $1 AS d", [1, bad])
     p.table("Users", [{"id": "u", "Age": 3}])  # names match as written: no folding to lowercase
     assert rows(p, "SELECT Age FROM Users") == [{"Age": 3}]
     assert (
@@ -112,7 +112,7 @@ def test_version_as_of_number_and_job(p, tmp_path):
     assert job.status == "succeeded"
     [first, *_] = rows(p, 'SELECT "version" FROM fg.versions WHERE table_name = ? ORDER BY "version"', ["t"])
     assert rows(p, f"SELECT x FROM t FOR VERSION AS OF {first['version']}") == [{"x": 1}]
-    with pytest.raises(KeyError, match="version 99"):  # errors.md: a version that never was
+    with pytest.raises(KeyError, match="version 99 of table t"):  # errors.md: a version that never was
         rows(p, "SELECT x FROM t FOR VERSION AS OF 99")
     assert rows(p, f"SELECT d FROM t FOR VERSION AS OF '{job.id}' ORDER BY _pos") == [{"d": 2}, {"d": 4}]
     gate = tmp_path / "gate"

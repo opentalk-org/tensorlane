@@ -4,7 +4,7 @@
 //! `args`. Failure records (`records`): one per failed row, written to `fg.errors`. Log records
 //! (`logs`): the lines a lease's workers wrote, written to `fg.logs` like call records.
 
-use crate::batcher::Failure;
+use crate::batcher::Fault;
 use crate::tmpdir::LogLine;
 use arrow_array::builder::{MapBuilder, StringBuilder};
 use arrow_array::{ArrayRef, Float64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
@@ -46,6 +46,33 @@ pub(crate) struct CallRecord {
     pub ok: bool,
     /// What the worker measured (`Stats`: `worker_s`, `gpu_seconds`); none when it sent none.
     pub stats: Option<fg_model::wire::CallStats>,
+}
+
+/// How a call ran out of memory: both split the batch; `fg.errors` names them apart.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Oom {
+    /// The user code raised `MemoryError` or CUDA OOM: `MemoryError`.
+    Raised,
+    /// The memory monitor, a cgroup or the kernel killed the worker: `OutOfMemory` (errors.md).
+    Killed,
+}
+
+/// A row's final failure, after its attempts.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Failure {
+    pub(crate) fault: Fault,
+    pub(crate) attempts: u32,
+}
+
+impl Failure {
+    pub(crate) fn texts(&self) -> (&str, &str, &str) {
+        match &self.fault {
+            Fault::User { type_name, message, traceback } => (type_name, message, traceback),
+            Fault::Oom(Oom::Raised, m) => ("MemoryError", m, ""),
+            Fault::Oom(Oom::Killed, m) => ("OutOfMemory", m, ""),
+            Fault::Lost(m) => ("FieldgraphError", m, ""),
+        }
+    }
 }
 
 /// Microseconds since the epoch.

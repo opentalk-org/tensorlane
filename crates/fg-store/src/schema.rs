@@ -137,6 +137,39 @@ pub fn field_of(column: &str, text: Option<&str>) -> Result<Field> {
     Ok(f.with_name(column))
 }
 
+/// `schema` with the field of `c` (a fragment's column) given `c`'s type when that type widens the
+/// stored one: a new field (Lance maps data files by field id), so every fragment holding the old
+/// one must be among `replaced` (`compact::widen`). Another type than the stored one fails.
+pub(crate) fn retyped(
+    mut schema: lance::datatypes::Schema,
+    c: &arrow_schema::Field,
+    replaced: &[fg_model::ids::FileId],
+) -> Result<lance::datatypes::Schema> {
+    let Some(at) = schema.fields.iter().position(|f| &f.name == c.name()) else { return Ok(schema) };
+    let have = schema.fields[at].data_type();
+    if &have == c.data_type() || c.data_type() == &arrow_schema::DataType::Null {
+        return Ok(schema);
+    }
+    if widen(c.name(), &have, c.data_type())? != *c.data_type() {
+        let msg = format!("column {} holds {have}; a fragment of {} does not fit", c.name(), c.data_type());
+        return Err(Error::Invalid(msg));
+    }
+    if have != arrow_schema::DataType::Null && replaced.is_empty() {
+        let msg = format!("column {} widens to {} only by rewriting its fragments", c.name(), c.data_type());
+        return Err(Error::Invalid(msg));
+    }
+    let kept: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).filter(|n| n != c.name()).collect();
+    let new = arrow_schema::Schema::new(vec![c.clone().with_nullable(true)]);
+    schema = schema
+        .project(&kept)
+        .map_err(|e| Error::Invalid(format!("schema: {e}")))?
+        .merge(&new)
+        .map_err(|e| Error::Invalid(format!("schema: {e}")))?;
+    let field = schema.fields.pop().expect("the merged field comes last");
+    schema.fields.insert(at, field);
+    Ok(schema)
+}
+
 /// The Arrow schema of `t`'s fragments at its head (`_id`, `_pos`, `__fg_h`, input columns), from
 /// the cached head manifest; `None` before its first version.
 pub async fn fragment_schema(

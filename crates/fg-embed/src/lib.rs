@@ -185,7 +185,10 @@ static OPENERS: Mutex<Vec<std::sync::Weak<Opener>>> = Mutex::new(vec![]);
 /// temp entries go, and its dialers move to the next host.
 pub fn close_all() {
     let openers: Vec<Arc<Opener>> = OPENERS.lock().unwrap().drain(..).filter_map(|o| o.upgrade()).collect();
-    openers.iter().for_each(|o| drop(o.host.lock().unwrap().take()));
+    for opener in openers {
+        let host = opener.host.lock().unwrap().take();
+        drop(host); // after the lock: a leaving host waits for its dialers
+    }
 }
 
 impl Embed {

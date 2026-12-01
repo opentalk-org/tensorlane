@@ -144,6 +144,7 @@ pub(crate) async fn chains(
     for (spec, call_key, split, writes) in calls(lease, ir)? {
         // Every bucket of a `by=` call holds an open call on the one process for its whole life.
         let open = if matches!(split, Split::By(_)) { bucket::P } else { 1 };
+        let value = spec.value.is_some();
         let inputs = bucket::inputs(&spec);
         let host: Arc<dyn bucket::Host> =
             Arc::new(calls_on(node, lease, &spec.op, (packed, inputs), open).await?);
@@ -156,16 +157,22 @@ pub(crate) async fn chains(
             }
             Split::Rank(r, n) => Box::new(Rank { range: range(spec), r, n, next: 0 }),
         };
-        drivers.push(match writes {
-            Some(table) => Box::new(Writing(table, driver)),
-            None => driver,
+        drivers.push(match (writes, value) {
+            (None, false) => driver,
+            (table, _) => Box::new(Writing(table, driver)),
         });
     }
     Ok(drivers)
 }
 
-/// A chain driver writing table `.0`: a lease may write several (a loop component's members).
-struct Writing(TableId, Box<dyn Driver>);
+/// The table each driver writes rows to (`table`: the lease's); none for a value's call.
+pub(crate) fn outs(drivers: &[Box<dyn Driver>], table: TableId) -> Vec<Option<TableId>> {
+    drivers.iter().map(|d| d.emits().then(|| d.writes().unwrap_or(table))).collect()
+}
+
+/// A chain driver writing table `.0` (a lease may write several: a loop component's members), or
+/// no rows (a value's call).
+struct Writing(Option<TableId>, Box<dyn Driver>);
 
 impl Driver for Writing {
     fn inputs(&self) -> Vec<InputSpec> {
@@ -187,7 +194,10 @@ impl Driver for Writing {
         self.1.done()
     }
     fn writes(&self) -> Option<TableId> {
-        Some(self.0)
+        self.0
+    }
+    fn emits(&self) -> bool {
+        self.0.is_some()
     }
     fn wake_on(&mut self, wake: Arc<tokio::sync::Notify>) -> bool {
         self.1.wake_on(wake)

@@ -7,6 +7,7 @@
 
 use crate::catalog::Catalog;
 use crate::commit::{Change, commit};
+pub use crate::lancefile::rebased;
 use crate::objstore::Store;
 use crate::overlay::{Columns, OverlayTable};
 use crate::tables::{FileRef, write_indexed};
@@ -14,6 +15,7 @@ use crate::{Ctx, cellrun_io};
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
+use arrow_schema::{DataType, Field, Schema};
 use fg_model::formats::CellRun;
 use fg_model::ids::{FileId, Key, RowAddr, TableId};
 use fg_model::record::File;
@@ -23,6 +25,7 @@ use futures::future::try_join_all;
 use lance::deps::datafusion::arrow::compute::concat_batches;
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 /// Rows per compacted fragment, at most.
 pub const TARGET: usize = 2_000_000;
@@ -47,8 +50,22 @@ pub async fn compact(
     ids: Range<u64>,
     index: &[String],
 ) -> Result<Compacted> {
+    rewrite(store, t, v, frags, ids, index, None).await
+}
+
+/// `compact`, with column `cast.0` of the rows cast to `cast.1`.
+async fn rewrite(
+    store: &Store,
+    t: TableId,
+    v: u64,
+    frags: &[File],
+    ids: Range<u64>,
+    index: &[String],
+    cast: Option<(&str, &DataType)>,
+) -> Result<Compacted> {
     let table = OverlayTable::new(store, t, Some(v), vec![], vec![], crate::overlay::PLAIN).await?;
-    let fragments: Vec<&File> = frags.iter().filter(|f| f.id == f.fragment).collect();
+    let mut fragments: Vec<&File> = frags.iter().filter(|f| f.id == f.fragment).collect();
+    fragments.sort_by_key(|f| f.id); // `rebased` maps rows in this order
     let reads = fragments
         .iter()
         .map(|f| async { table.read(f.id, Columns::Data, None).await?.try_collect::<Vec<_>>().await });
@@ -65,7 +82,15 @@ pub async fn compact(
         .iter()
         .map(|a| RowAddr::new(FileId(a >> 32), *a as u32))
         .collect();
-    let data = rows.project(&(0..addr_at).collect::<Vec<_>>())?;
+    let mut data = rows.project(&(0..addr_at).collect::<Vec<_>>())?;
+    if let Some((column, to)) = cast {
+        let at = data.schema().index_of(column).ctx("widen")?;
+        let mut fields: Vec<Field> = data.schema().fields().iter().map(|f| f.as_ref().clone()).collect();
+        fields[at] = fields[at].clone().with_data_type(to.clone());
+        let mut columns = data.columns().to_vec();
+        columns[at] = crate::schema::cast(column, &columns[at], to)?;
+        data = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
+    }
     let mut next = ids.clone();
     let mut id = || {
         next.next().map(FileId).ok_or_else(|| Error::Invalid(format!("compaction ran out of ids {ids:?}")))
@@ -100,6 +125,55 @@ pub async fn compact(
     let (written, folded) = futures::try_join!(try_join_all(written), try_join_all(folded))?;
     let written = written.into_iter().chain(folded).collect();
     Ok(Compacted { written, replaced: frags.iter().map(|f| f.id).collect() })
+}
+
+/// Widens column `column` of `t` to `to` in one version: each live fragment is rewritten, one at a
+/// time, with the column cast and its cells and key-map runs carried (as `compact` does), and the
+/// round retires every old fragment, so the commit can give the field its wider type (`commit`).
+/// Takes its file ids from `ids`, `widen_ids` of them.
+pub async fn widen(
+    store: &Store,
+    catalog: &Catalog,
+    t: TableId,
+    column: &str,
+    to: &DataType,
+    ids: Range<u64>,
+) -> Result<()> {
+    let head = catalog.head_row(t).await?.ok_or_else(|| Error::NotFound(format!("table {}", t.0)))?;
+    let (v, files) =
+        (if head.lance == 0 { head.version } else { head.lance }, catalog.files(t, head.version).await?);
+    let index: Vec<String> =
+        serde_json::from_str(&catalog.table_row(t).await?.index_cols).unwrap_or_default();
+    let (mut written, mut retired, mut next) = (vec![], vec![], ids.start);
+    for f in files.iter().filter(|f| f.id == f.fragment) {
+        let group: Vec<File> = files.iter().filter(|g| g.fragment == f.id).cloned().collect();
+        let n = need(&group);
+        let done = rewrite(store, t, v, &group, next..next + n, &index, Some((column, to))).await?;
+        next += n;
+        written.extend(done.written);
+        retired.extend(done.replaced.into_iter().map(|r| (t, r)));
+    }
+    if next > ids.end {
+        return Err(Error::Invalid(format!("widen took ids up to {next}, past {ids:?}")));
+    }
+    let change = Change { table: t, files: written, deletes: vec![], job: None };
+    crate::commit::commit_with(
+        store,
+        catalog,
+        &[change],
+        crate::catalog::RoundRecord { retired, ..Default::default() },
+    )
+    .await
+}
+
+/// The file ids `widen` of `t` takes: per fragment, one per `TARGET` rows and one per cell run.
+pub async fn widen_ids(catalog: &Catalog, t: TableId) -> Result<u64> {
+    let Some(head) = catalog.head(t).await? else { return Ok(0) };
+    Ok(need(&catalog.files(t, head).await?))
+}
+
+fn need(files: &[File]) -> u64 {
+    files.iter().map(|f| if f.id == f.fragment { f.rows.div_ceil(TARGET as u64).max(1) } else { 1 }).sum()
 }
 
 /// Rows per compacted fragment once the manifest holds more than `BIG_MANIFEST` bytes.

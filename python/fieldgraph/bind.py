@@ -5,8 +5,10 @@ like named parameters), hashes and encodes the constants and returns a lazy Colu
 Value whose shape follows the callable's form and the bound references. Nothing runs here.
 """
 
+import base64
 import dataclasses
 import functools
+import importlib
 import inspect
 import math
 import sys
@@ -120,6 +122,8 @@ class Op:
         self.id_field, self.streams, self.concurrency, self.retries = key, streams, concurrency, retries
         self.timeout, self.resume, self.profile, self.params = timeout, resume, profile, params
         self.is_class, self.yields, self.signature = is_class, yields, inspect.Signature(params)
+        if "<" in fn.__qualname__:  # a closure, nested function or lambda may ship pickled
+            _shippable(fn)
         form = ["class"] * is_class + ["expand" if yields else "row"] + [f"key={key}"] * yields
         form += [f"stream={','.join(streams)}"] * bool(streams) + [f"resume={resume}"] * (resume is not None)
         form += [f"by={by}"] * (by is not None)
@@ -134,23 +138,23 @@ class Op:
     @property
     def entry(self) -> str:
         """`module:symbol` for the worker: what its qualname reaches (a script's bundle blanks the
-        calls that make Ops), else the attribute holding this Op; then `?resume=`, the one option
-        the worker needs that the call does not carry."""
+        calls that make Ops), else the attribute holding this Op; then the options the worker needs
+        that the call does not carry: `resume=`, and for a callable no module-level name holds (a
+        closure, nested function or inline lambda) `pickle=`, its cloudpickle, which the worker
+        loads when the import by name fails."""
         module, path = sys.modules[self.fn.__module__], self.fn.__qualname__.split(".")
         reached = functools.reduce(lambda o, a: getattr(o, a, None), path, module) is self.fn
         name = self.fn.__qualname__ if reached else None
         for k, v in vars(module).items():
             if name is None and (v is self or v is self.fn):
                 name = k
+        options = {"resume": self.resume} if self.resume else {}
         if name is None:
-            raise ValueError(
-                f"op {self.name}: workers load {self.fn.__qualname__} by its module-level name, and "
-                f"{self.fn.__module__} has none for it (a closure, nested function or inline lambda): "
-                "define it at module level or assign it (or the op) to a module-level name; pass "
-                "values by arguments, functools.partial or init="
-            )
-        options = f"?{urllib.parse.urlencode({'resume': self.resume})}" if self.resume else ""
-        return f"{self.fn.__module__}:{name}{options}"
+            import cloudpickle
+
+            options["pickle"] = base64.urlsafe_b64encode(cloudpickle.dumps(self.fn)).decode()
+        query = f"?{urllib.parse.urlencode(options)}" if options else ""
+        return f"{self.fn.__module__}:{name or self.fn.__qualname__}{query}"
 
     @functools.cached_property
     def returns(self):
@@ -231,6 +235,41 @@ def op(
 
 
 _DEFAULTS = {k: p.default for k, p in inspect.signature(op).parameters.items() if k != "fn"}
+
+
+@functools.cache
+def load(entry: str) -> Op:
+    """The op of `Op.entry`: `module:qualname`, then its worker options; a callable no
+    module-level name holds comes pickled in `pickle=`."""
+    entry, _, query = entry.partition("?")
+    options = dict(urllib.parse.parse_qsl(query))
+    pickled = options.pop("pickle", None)
+    module, qualname = entry.split(":")
+    module = codec.MAIN if module == "__main__" else module  # its body's `__main__` guard stays off
+    try:
+        found = functools.reduce(getattr, qualname.split("."), importlib.import_module(module))
+    except AttributeError:
+        if pickled is None:
+            raise
+        import cloudpickle
+
+        found = cloudpickle.loads(base64.urlsafe_b64decode(pickled))
+    return found if isinstance(found, Op) else op(found, **options)
+
+
+def _shippable(fn) -> None:
+    """Fails naming the closure variable whose value cannot be pickled to ship `fn` to workers."""
+    import cloudpickle
+
+    cells = zip(fn.__code__.co_freevars, fn.__closure__ or (), strict=True) if hasattr(fn, "__code__") else ()
+    for name, cell in cells:
+        try:
+            cloudpickle.dumps(cell.cell_contents)
+        except Exception as e:  # noqa: BLE001 (any pickling failure names the variable)
+            raise TypeError(
+                f"{fn.__qualname__}: closure variable {name!r} cannot be pickled to ship it to workers "
+                f"({type(e).__name__}: {e}); pass it by argument or init=, or define it at module level"
+            ) from None
 
 
 class _ColumnKind:

@@ -39,7 +39,7 @@ pub(crate) fn class(e: &Error) -> Class {
 
 /// The Python exception of a native error.
 pub(crate) fn py_err(e: Error) -> PyErr {
-    let message = e.to_string();
+    let message = fg_model::user_text(&e.to_string());
     match class(&e) {
         Class::Planning => PlanningError::new_err(message),
         Class::Value => PyValueError::new_err(message),

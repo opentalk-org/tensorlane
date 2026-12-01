@@ -137,7 +137,7 @@ def test_memory_is_enforced_without_writable_cgroups(p, cluster, tmp_path):
     p.worker("small", ops=[hog], memory="200MB", hosts="node-b")
     assert p.run(t.y).wait(60).status == "failed"
     [error] = column(p, "SELECT error_type FROM fg.errors")
-    assert error == "MemoryError", "the monitor killed the worker tree over memory="
+    assert error == "OutOfMemory", "the monitor killed the worker tree over memory="
 
 
 def tmpdir_then_wait(x: int, gate: str, dirs: str) -> int:

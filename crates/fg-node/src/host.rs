@@ -176,7 +176,7 @@ impl Node {
         notice.send(Msg::Subscribe(subscribe)).await?;
         let mut tasks = tokio::task::JoinSet::new();
         tasks.spawn(control(self.clone(), host.clone(), node));
-        tasks.spawn(forward(notice, notices.clone()));
+        tasks.spawn(forward(notice, notices.clone(), self.store.clone()));
         let (mut leases, mut stop) = (tokio::task::JoinSet::new(), host.stop.subscribe());
         loop {
             let draining = *stop.borrow_and_update();
@@ -274,11 +274,11 @@ async fn beat(node: Arc<Node>, host: Arc<Host>, stream: Arc<Stream>, every: Dura
     }
 }
 
-/// Forwards notices to every running lease.
-async fn forward(stream: Stream, to: broadcast::Sender<Notice>) {
+/// Forwards notices to every running lease, holding the manifest files they carry.
+async fn forward(stream: Stream, to: broadcast::Sender<Notice>, store: fg_store::objstore::Store) {
     while let Ok(Some(msg)) = stream.recv().await {
         if let Msg::Notice(n) = msg {
-            drop(to.send(n));
+            drop((fg_store::tables::hold_manifests(&store, &n.manifests).await, to.send(n)));
         }
     }
 }

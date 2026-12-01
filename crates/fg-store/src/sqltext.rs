@@ -157,10 +157,15 @@ pub(crate) fn read_only(what: &dyn std::fmt::Display) -> Error {
 /// The query a statement or its `EXPLAIN` runs; other statements are refused, or planned for
 /// `verify_plan` to refuse writes.
 pub(crate) fn gate(statement: &mut DfStatement) -> Result<Option<&mut Statement>> {
+    if let DfStatement::Statement(s) = statement
+        && !matches!(**s, Statement::Query(_))
+    {
+        let text: String = s.to_string().chars().take(80).collect();
+        return Err(read_only(&format!("{text} is not a query; only queries run")));
+    }
     match statement {
         DfStatement::Explain(e) => gate(&mut e.statement),
-        DfStatement::Statement(s) if matches!(**s, Statement::Query(_)) => Ok(Some(s)),
-        DfStatement::Statement(_) => Err(read_only(&"only queries run")),
+        DfStatement::Statement(s) => Ok(Some(s)),
         _ => Ok(None),
     }
 }

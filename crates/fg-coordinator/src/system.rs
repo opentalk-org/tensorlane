@@ -107,6 +107,7 @@ impl Shared {
         let (generation, mut ids) = (self.blocks.generation().await?, IdGrant::default());
         let first = self.blocks.ids(&mut ids).await?;
         let mut lease = Lease::new(job, generation, t, Work::System(SystemOp::Compact { fragments }), first);
+        lease.options.disk_cache = table.disk_cache;
         lease.heads = vec![(table.name, t, Some(head))];
         lease.lance = facts::lance(&self.catalog, &lease.heads).await?;
         lease.options.index = index;

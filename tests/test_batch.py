@@ -81,3 +81,17 @@ def test_cost_column_is_checked_against_schemas(p, tmp_path):
     u["y"] = fg.op(weights, batch=fg.Batch(max_items=4, max_cost=5, cost="w"))(u.x, u.w, log)
     assert p.run(u.y).wait(30).status == "succeeded", "a cost column that is None so far runs"
     assert p.get(u.y) == [2 * i for i in range(10)]
+
+
+def plus_one(x: int) -> int:
+    return x + 1
+
+
+def test_a_plain_row_op_grows_its_calls_to_1024_rows(p):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(10_000)])
+    t["y"] = fg.op(plus_one)(t.x)
+    assert p.run(t.y).wait(60).status == "succeeded"
+    [c] = p.sql("SELECT count(*) AS n, max(rows_in) AS most FROM fg.calls WHERE op = 'plus_one'").to_pylist()
+    # Full calls, about log2(1024) while growing, and the first calls already in flight at one row.
+    assert c["most"] == 1024 and c["n"] <= 10_000 // 1024 + 10 + 16, c
+    assert p.get(t.y)[-3:] == [9_998, 9_999, 10_000]

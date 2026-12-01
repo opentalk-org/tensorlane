@@ -2,6 +2,7 @@
 //! publish, the upload window, the worker process table (`procs`), worker calls and their
 //! temporary directories (`tmpdir`), environments (`env`), budgets (`budget`) and GPU handles (`gpu`).
 
+#![recursion_limit = "256"] // a lease future nests lance decoders deeper than 128 levels
 mod actor;
 mod aggregate;
 mod batcher;

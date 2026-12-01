@@ -82,8 +82,9 @@ def test_dead_rank_restarts_the_whole_group(p, tmp_path, store):
     ok(p.run(group(p, 2, 20, log, 11)))
     assert len(records(log)) == 2, "both ranks restarted and met again in the all-reduce"
     assert {r["total"] for r in records(log)} == {20}
+    # The same call (same args, so the same call key and seed) run once without a death.
     q = fg.project(p.name + "f", store=str(store) + "f")
-    ok(q.run(group(q, 2, 20, str(tmp_path / "fresh"))))
+    ok(q.run(group(q, 2, 20, log, 11)))
     draws = "SELECT rank, x, draw FROM o ORDER BY x"
     assert p.sql(draws).to_pylist() == q.sql(draws).to_pylist(), "all ranks draw from the group's seed"
 
