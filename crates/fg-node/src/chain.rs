@@ -119,6 +119,12 @@ impl Chain {
         }
     }
 
+    /// The stored link the chain opens at, when it starts from that link's own previous state: a
+    /// cutoff candidate before any call.
+    pub fn candidate(&self) -> Option<LinkRecord> {
+        self.ahead.front().filter(|l| l.k == self.k && l.prev_state == self.prev_state).cloned()
+    }
+
     /// The last position each producer had read at the restart link.
     pub fn after(&self) -> &BTreeMap<u32, Pos> {
         &self.after

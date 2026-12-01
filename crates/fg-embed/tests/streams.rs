@@ -23,7 +23,7 @@ fn ints(v: impl IntoIterator<Item = i64>) -> ArrayRef {
     Arc::new(Int64Array::from_iter_values(v))
 }
 /// `count`/`sum` read stream `xs` row by row, yield `y = 10x` stamped with the time `t`, and
-/// checkpoint after every 2 rows: `count` keeps only the rows read, `sum` also their sum.
+/// checkpoint after every 2 rows (each reporting the rows it read): `count` keeps only the rows read, `sum` also their sum.
 /// `children` yields `x` children `c = 100x + i` (endless for x < 0).
 async fn serve(s: Stream, call: Box<fg_model::wire::Call>) {
     let resume = call.args.column_by_name("__fg_resume").map(|c| c.as_binary::<i64>().value(0).to_vec());
@@ -40,24 +40,25 @@ async fn serve(s: Stream, call: Box<fg_model::wire::Call>) {
         }
     } else {
         s.send(Msg::Pass(Pass { param: "xs".into() })).await.unwrap();
+        let mut read = 0;
         while let Ok(Some(Msg::Input(Input { end, body, .. }))) = s.recv().await {
             let xs = body.column_by_name("x").map(|c| c.as_primitive::<Int64Type>().values().to_vec());
             for x in xs.unwrap_or_default() {
-                (n, sum) = (n + 1, sum + x);
+                (n, sum, read) = (n + 1, sum + x, read + 1);
                 let body = batch(vec![("y", ints([10 * x])), ("t", ints([now()]))]);
-                send(Msg::Yield(Yield { row: 0, read: vec![], body })).await;
+                send(Msg::Yield(Yield { row: 0, read: vec![read], body })).await;
                 if n % 2 == 0 {
                     let state = [n.to_le_bytes(), if call.entry == "sum" { sum } else { 0 }.to_le_bytes()];
                     let state: ArrayRef = Arc::new(LargeBinaryArray::from_vec(vec![&state.concat()[..]]));
                     let body = batch(vec![("state", state)]);
-                    send(Msg::Checkpoint(Checkpoint { row: 0, read: vec![], body })).await;
+                    send(Msg::Checkpoint(Checkpoint { row: 0, read: vec![read], body })).await;
                 }
             }
             if end {
                 break;
             }
         }
-        send(Msg::Return(Return { row: 0, read: vec![], body: batch(vec![("value", ints([n]))]) })).await;
+        send(Msg::Return(Return { row: 0, read: vec![read], body: batch(vec![("value", ints([n]))]) })).await;
     }
     send(Msg::Mark(Mark::End)).await;
 }
@@ -219,7 +220,11 @@ async fn set_view_needs_no_commit_wait() {
     e.p.define("t", table(&SIX)).await.unwrap();
     let mut g = GraphSpec::default();
     rows(&mut g, "o", "sum");
-    g.view("v", "SELECT CAST(count(*) AS VARCHAR) || '|' || CAST(sum(y) AS VARCHAR) AS n FROM o");
+    // A stored view selects `_id` (contract sql.md), an aggregate's too.
+    g.view(
+        "v",
+        "SELECT 'all' AS _id, CAST(count(*) AS VARCHAR) || '|' || CAST(sum(y) AS VARCHAR) AS n FROM o",
+    );
     e.run(&g, &[]).await;
     assert_eq!(e.sql("SELECT n FROM v").await, ["6|210"]);
 }

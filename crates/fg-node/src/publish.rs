@@ -286,7 +286,7 @@ fn ids(mut rows: Vec<(Key, Pos, FileId, u32)>) -> Result<RecordBatch> {
         Some(k) if (k.0, &k.1) == (r.0, &r.1) => kept.next().is_some(),
         _ => false,
     });
-    let id = FixedSizeBinaryArray::try_from_iter(rows.iter().map(|r| r.0.0))?;
+    let id = FixedSizeBinaryArray::try_from_sparse_iter_with_size(rows.iter().map(|r| Some(r.0.0)), 16)?;
     let pos = Pos::to_arrow(&rows.iter().map(|r| r.1.clone()).collect::<Vec<_>>());
     let file = UInt64Array::from_iter_values(rows.iter().map(|r| r.2.0));
     let row = UInt32Array::from_iter_values(rows.iter().map(|r| r.3));

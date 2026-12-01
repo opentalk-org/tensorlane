@@ -16,6 +16,7 @@ pub mod gc;
 pub mod index;
 pub mod keep;
 pub mod keymap;
+mod lancefile;
 pub mod lease;
 pub mod objstore;
 mod overlay;

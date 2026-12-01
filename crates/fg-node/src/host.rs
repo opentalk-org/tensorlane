@@ -364,8 +364,10 @@ pub(crate) fn gc(host: &Host) -> Vec<PathBuf> {
     gone
 }
 
+/// `FG_HOST` (several nodes on one machine), else the kernel's hostname.
 fn hostname() -> String {
-    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    let kernel = || std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    let name = std::env::var("FG_HOST").unwrap_or_else(|_| kernel());
     match name.trim() {
         "" => "localhost".into(),
         name => name.into(),

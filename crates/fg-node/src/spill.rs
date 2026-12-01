@@ -368,7 +368,10 @@ fn keyed(rows: &RecordBatch, keys: &[Key]) -> Result<RecordBatch> {
     let mut fields = rows.schema().fields().to_vec();
     fields.push(Arc::new(Field::new(KEY, DataType::FixedSizeBinary(WIDTH as i32), false)));
     let mut columns = rows.columns().to_vec();
-    columns.push(Arc::new(FixedSizeBinaryArray::try_from_iter(keys.iter().map(|k| k.0))?));
+    columns.push(Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+        keys.iter().map(|k| Some(k.0)),
+        WIDTH as i32,
+    )?));
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
 

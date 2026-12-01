@@ -16,7 +16,13 @@ use std::collections::VecDeque;
 
 #[pyclass(subclass, frozen)]
 pub(crate) struct Runtime {
-    local: Embed,
+    conn: Conn,
+}
+
+/// This process's own store, or a link to a cluster's coordinator.
+enum Conn {
+    Local(Embed),
+    Cluster(Rpcs),
 }
 
 /// A cluster project (MVP 2).
@@ -27,9 +33,18 @@ pub(crate) struct Client;
 impl Client {
     #[new]
     #[pyo3(signature = (name, cluster, store=None))]
-    fn new(name: String, cluster: String, store: Option<String>) -> PyResult<PyClassInitializer<Client>> {
-        let _ = (name, store);
-        Err(FieldgraphError::new_err(format!("cluster {cluster}: cluster mode lands with MVP 2")))
+    fn new(
+        py: Python<'_>,
+        name: String,
+        cluster: String,
+        store: Option<String>,
+    ) -> PyResult<PyClassInitializer<Client>> {
+        let client = block(py, async {
+            let client = Rpcs::new(fg_embed::dial_cluster(&cluster).await?);
+            client.rpc(Rpc::Open { project: name, store }, vec![]).await?;
+            Ok(client)
+        });
+        Ok(PyClassInitializer::from(Runtime { conn: Conn::Cluster(client.py()?) }).add_subclass(Client))
     }
 }
 
@@ -46,7 +61,7 @@ impl Runtime {
             local.rpc(Rpc::Open { project: name, store }, vec![]).await?;
             Ok(local)
         });
-        Ok(Runtime { local: local.py()? })
+        Ok(Runtime { conn: Conn::Local(local.py()?) })
     }
 
     fn declare(&self, py: Python<'_>, name: String, options: &Bound<PyDict>) -> PyResult<()> {
@@ -232,13 +247,11 @@ impl Runtime {
         column: String,
         pending: Option<Vec<u8>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        // A table, so the column's field keeps its codec tag (field metadata).
         let rows = self.rows(py, Rpc::Get { table, column, ir: pending })?;
-        let chunks =
-            rows.iter().map(|b| b.column(0).to_data().to_pyarrow(py)).collect::<PyResult<Vec<_>>>()?;
-        let (pa, first) =
-            (py.import("pyarrow")?, rows.first().map(|b| b.schema().field(0).data_type().clone()));
-        let kind = first.map_or_else(|| pa.call_method0("null"), |t| t.to_pyarrow(py))?;
-        pa.call_method1("chunked_array", (chunks, kind))
+        let batches = rows.iter().map(|b| b.to_pyarrow(py)).collect::<PyResult<Vec<_>>>()?;
+        let schema = rows.first().map(|b| b.schema().as_ref().to_pyarrow(py)).transpose()?;
+        py.import("pyarrow")?.getattr("Table")?.call_method1("from_batches", (batches, schema))
     }
 
     fn get_value<'py>(
@@ -281,7 +294,10 @@ impl Runtime {
 
 impl Runtime {
     fn client(&self) -> &Rpcs {
-        &self.local
+        match &self.conn {
+            Conn::Local(e) => e,
+            Conn::Cluster(c) => c,
+        }
     }
 
     /// A failed or partial job's summary on stderr (pyi `Job.wait`): its error, then each op's

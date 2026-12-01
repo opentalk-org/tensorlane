@@ -20,10 +20,12 @@ async fn system_provider_rows_from_catalog() -> Result<()> {
     let (t, _) = (catalog.create_table("t").await?, catalog.create_table("u").await?);
     let ids: ArrayRef = Arc::new(StringArray::from(vec!["a", "b"]));
     let pos: ArrayRef = Arc::new(Pos::to_arrow(&[Pos(vec![0]), Pos(vec![1])]));
-    let data = RecordBatch::try_from_iter([("_id", ids), ("_pos", pos)])?;
+    let x: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
+    let data = RecordBatch::try_from_iter([("_id", ids), ("_pos", pos), ("x", x)])?;
     let f = crate::tables::write_fragment(&store, t, FileId(16), &data);
     let (k1, k2) = (Key::derive(Domain::Op, &[b"1"]), Key::derive(Domain::Op, &[b"2"]));
     catalog.set_recipe(t, "y", k1, &Default::default()).await?;
+    catalog.set_recipe(t, "_h", k2, &Default::default()).await?; // an unnamed op's column: hidden
     let run = CellRun {
         fragment: FileId(16),
         column: "y".into(),
@@ -46,7 +48,7 @@ async fn system_provider_rows_from_catalog() -> Result<()> {
         RecordBatch::from(list.as_struct())
     };
     let versions = table("versions").await;
-    let added = [["t", "t"], ["1", "2"], ["2", "0"], ["job-1", "job-1"]];
+    let added = [["t", "t"], ["1", "2"], ["2", "2"], ["job-1", "job-1"]];
     assert_eq!(get(&versions, &["table_name", "version", "rows", "job"]), added, "rows each one added");
     let tables = table("tables").await;
     assert_eq!(get(&tables, &["name", "kind"]), [["t", "u"], ["editable", "editable"]]);
@@ -54,15 +56,19 @@ async fn system_provider_rows_from_catalog() -> Result<()> {
     assert_eq!(get(&first_columns(&tables), &["name", "type"]), [["y"], ["Int64"]]);
     catalog.set_recipe(t, "y", k2, &Default::default()).await?;
     let recipes = table("recipes").await;
-    assert_eq!(text(&recipes, "op_key"), [k1.to_string(), k2.to_string()]);
-    assert_eq!(text(&recipes, "current"), ["false", "true"]);
+    assert_eq!(text(&recipes, "op_key")[1..], [k1.to_string(), k2.to_string()], "after `_h`");
+    assert_eq!(text(&recipes, "current")[1..], ["false", "true"]);
     assert_eq!(text(&first_columns(&table("tables").await), "type"), ["NULL"], "no cells of the recipe");
     assert!(rows(&catalog, "nope").await?.is_none());
     for name in ["ops", "workers", "edges", "projects", "nodes"] {
         assert_eq!(table(name).await.num_rows(), 0, "{name} reads an empty catalog");
     }
-    let q = "SELECT count(*) FROM fg.tables WHERE kind = 'editable'";
-    assert_eq!(text(&crate::sql::query(&store, &catalog, q).await?[0], "count(*)"), ["2"]);
+    let q = "SELECT c['name'] AS n FROM (SELECT unnest(columns) AS c FROM fg.tables WHERE name = 't')";
+    assert_eq!(
+        text(&crate::sql::query(&store, &catalog, q).await?[0], "n"),
+        ["x", "y"],
+        "data, then computed"
+    );
     Ok(())
 }
 

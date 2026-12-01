@@ -105,11 +105,13 @@ pub(crate) async fn starts(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result
             },
         };
         let links: Vec<LinkRecord> = mine.into_iter().filter(|l| l.k + 1 >= from).collect();
-        let state = links.first().filter(|_| from > 0).and_then(|l| l.state.clone());
-        let state_at = match state {
-            Some(hash) => s.blob_in(&hash, Some(t)).await?,
-            None => None,
-        };
+        let mut state_at = Vec::with_capacity(links.len());
+        for l in &links {
+            state_at.push(match &l.state {
+                Some(hash) => s.blob_in(hash, Some(t)).await?,
+                None => None,
+            });
+        }
         out.push(ChainStart { call_key: c.call_key, block: c.block, from, links, state_at });
     }
     Ok(out)

@@ -133,12 +133,18 @@ impl Sunk {
     }
 }
 /// A stream call over rows `x` at `[0, x]` read from file `f<100 + x>`, fed `chunk` rows at a time,
-/// holding `hold` bytes for a replay.
-async fn run(w: &Arc<Worker>, start: Start, retries: u32, (chunk, hold): (usize, usize)) -> Sunk {
+/// holding `hold` bytes for a replay; `refresh` recomputes the first stored link.
+async fn run(
+    w: &Arc<Worker>,
+    start: Start,
+    retries: u32,
+    (chunk, hold, refresh): (usize, usize, bool),
+) -> Sunk {
     let op = OpSpec::new("count", Key([3; 16]), "test", "count");
     let args = one("k", Int64Array::from(vec![1]));
     let streams = vec![Stream { param: "xs".into(), table: "t".into(), id: TableId(1), columns: vec![] }];
-    let spec = Spec { op, kind: ChainKind::Stream, streams, args, read_version: 1, value: None, retries };
+    let (kind, value) = (ChainKind::Stream, None);
+    let spec = Spec { op, kind, streams, args, read_version: 1, value, retries, refresh };
     let (mut r, mut s) = (Range::new(spec, w.clone(), start), Sunk::default());
     r.hold = hold;
     let y = |s: &Sunk| s.0.last().map(|b| b.column(0).as_primitive::<Int64Type>().value(0));
@@ -158,7 +164,8 @@ async fn run(w: &Arc<Worker>, start: Start, retries: u32, (chunk, hold): (usize,
 #[tokio::test]
 async fn range_driver_closes_links_and_restarts_after_one() {
     let w = Arc::new(Worker(Mutex::default(), Some(6), 1, false));
-    let s = run(&w, Start { call_key: Key([1; 16]), block: 7, ..Start::default() }, 1, (1, HOLD)).await;
+    let s =
+        run(&w, Start { call_key: Key([1; 16]), block: 7, ..Start::default() }, 1, (1, HOLD, false)).await;
     let links = s.links();
     // Row 6 died in link 2, which restarted after link 1; links close at checkpoints and the end.
     let shape: Vec<_> = links.iter().map(|l| (l.k, l.rows.len())).collect();
@@ -168,23 +175,29 @@ async fn range_driver_closes_links_and_restarts_after_one() {
         s.0.iter().map(|b| Pos::from_arrow(b["_pos"].as_list()).unwrap()[0].0.clone()).collect();
     assert_eq!(pos[3..], [[7, 1, 1], [7, 2, 0], [7, 2, 0], [7, 2, 1]].map(Vec::from), "link 2 again");
     assert_eq!(w.0.lock().unwrap()[1].args.column(1).as_binary::<i64>().value(0), 4i64.to_le_bytes());
-    // A later run from link 1 recomputes it to the same state; links 2 and 3 then hit.
-    let from_1 = Start { call_key: Key([1; 16]), block: 7, from: 1, links };
-    let again = run(&Arc::new(Worker::default()), from_1, 1, (1, HOLD)).await;
-    assert_eq!(again.links().iter().map(|l| l.k).collect::<Vec<_>>(), [1]);
-    assert_eq!(again.outs("Void"), ["Void(FileId(3), [0])", "Void(FileId(4), [0])"], "stored link 1's rows");
-    assert!(again.outs("Chain")[0].contains("Returned"));
+    // A later run from link 0 over the same rows hits every stored link (the first one too)
+    // without a call; with `refresh` it recomputes link 0 to the same state, then the rest hit.
+    for refresh in [false, true] {
+        let (w, from_0) = (
+            Arc::new(Worker::default()),
+            Start { call_key: Key([1; 16]), block: 7, from: 0, links: links.clone() },
+        );
+        let again = run(&w, from_0, 1, (1, HOLD, refresh)).await;
+        assert_eq!((again.links().len(), w.0.lock().unwrap().len()), (refresh as usize, refresh as usize));
+        assert_eq!(again.outs("Void").len(), refresh as usize * 2, "stored link 0's rows go only on refresh");
+        assert!(again.outs("Chain")[0].contains("Returned"));
+    }
 }
 #[tokio::test]
 async fn link_part_depends_on_everything_read() {
-    let s = run(&Arc::new(Worker::default()), Start::default(), 0, (1, HOLD)).await;
+    let s = run(&Arc::new(Worker::default()), Start::default(), 0, (1, HOLD, false)).await;
     assert_eq!(s.outs("Read"), (101..=106).map(|f| format!("Read([FileId({f})])")).collect::<Vec<_>>());
 }
 #[tokio::test]
 async fn retry_policy_by_split() {
     // A stream out of memory twice in one link fails: closed links stay, the open tail goes.
     let w = Arc::new(Worker(Mutex::default(), Some(3), 9, false));
-    let s = run(&w, Start::default(), 3, (1, HOLD)).await;
+    let s = run(&w, Start::default(), 3, (1, HOLD, false)).await;
     assert_eq!((s.links().len(), w.0.lock().unwrap().len(), s.outs("Error").len()), (1, 2, 1));
     assert!(s.outs("Chain")[0].contains("Failed"));
 }
@@ -211,7 +224,7 @@ async fn actor_route_calls_retry_per_the_ops_retries() {
 #[tokio::test]
 async fn links_hold_the_rows_the_worker_consumed() {
     // All six rows go out at once; each checkpoint's link ends at the rows read before it.
-    let s = run(&Arc::new(Worker::default()), Start::default(), 0, (6, HOLD)).await;
+    let s = run(&Arc::new(Worker::default()), Start::default(), 0, (6, HOLD, false)).await;
     let his: Vec<_> = s.links().iter().map(|l| l.reads.first().and_then(|r| r.hi.clone())).collect();
     assert_eq!(his[..3], [Some(Pos(vec![0, 2])), Some(Pos(vec![0, 4])), Some(Pos(vec![0, 6]))]);
 }
@@ -219,12 +232,13 @@ async fn links_hold_the_rows_the_worker_consumed() {
 async fn second_passes_and_restarts_past_the_hold_read_the_store_again() {
     let ys =
         |s: &Sunk| s.0.iter().map(|b| b.column(0).as_primitive::<Int64Type>().value(0)).collect::<Vec<_>>();
-    let s = run(&Arc::new(Worker(Mutex::default(), Some(9), 1, true)), Start::default(), 1, (1, HOLD)).await;
+    let s = run(&Arc::new(Worker(Mutex::default(), Some(9), 1, true)), Start::default(), 1, (1, HOLD, false))
+        .await;
     assert_eq!(ys(&s), [1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6].map(|x| 10 * x), "pass 1 from the store");
     assert!(s.outs("Chain")[0].contains("Returned"));
     // Holding nothing, the restart after link 0 reads rows 3.. from the store, and live rows it
     // already sent are not sent twice.
     let w = Arc::new(Worker(Mutex::default(), Some(3), 1, false));
-    let s = run(&w, Start::default(), 1, (1, 0)).await;
+    let s = run(&w, Start::default(), 1, (1, 0, false)).await;
     assert_eq!((ys(&s), w.0.lock().unwrap().len()), ([1, 2, 3, 4, 5, 6].map(|x| 10 * x).to_vec(), 2));
 }

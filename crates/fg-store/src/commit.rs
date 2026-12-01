@@ -253,7 +253,10 @@ async fn step(
             )
         }
     };
-    let to = head.as_ref().map_or(1, |h| h.version + 1);
+    let to = match &head {
+        Some(h) => h.version + 1,
+        None => catalog.first_version(c.table).await?,
+    };
     let lance_head = manifest.as_ref().or(old.as_ref()).expect("a table with a head has a manifest");
     let rows_of =
         |id: FileId| lance_head.fragments.iter().find(|f| f.id == id.0).and_then(|f| f.physical_rows);

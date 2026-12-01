@@ -325,7 +325,7 @@ impl Shared {
             for (column, op_key, recipe, args) in &recipes {
                 let same = |r: &&Recipe| &r.column_name == column && r.recipe == *recipe && &r.args == args;
                 if !current.iter().any(|r| same(&r)) {
-                    self.define(t, column, *op_key, *recipe, args).await?;
+                    self.define(t, column, (*op_key, *recipe), args, record.id).await?;
                 }
             }
             let columns = facts::columns_of(&plan.graph, &names);

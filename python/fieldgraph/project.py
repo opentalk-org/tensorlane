@@ -221,8 +221,8 @@ class Project:
             return self._decode(self._rt.get_value(name, list(ref._fields)))[0]["value"]
         if ref._name is None or ref._table.name is None:
             raise ValueError("p.get reads a stored named column, not an unnamed expression")
-        chunks = self._rt.get_column(ref._table.name, ref._name, **self._pending()).chunks
-        return [r["value"] for c in chunks for r in self._decode(_column_batch(c))]
+        got = self._rt.get_column(ref._table.name, ref._name, **self._pending())
+        return [r["value"] for b in got.to_batches() for r in self._decode(_column_batch(b))]
 
     def actor(self, name: str, op: Op, *, idle: str | None = "10m") -> "Actor":
         _name(name, "actor name")
@@ -363,10 +363,18 @@ def _workers(workers: dict) -> list[dict]:
     return [{"name": n, **w, "ops": [entry(o) for o in w["ops"]]} for n, w in workers.items()]
 
 
-def _column_batch(chunk: pa.Array) -> pa.RecordBatch:
-    """One chunk of `get_column` as a batch, its codec tag recovered from its type."""
-    tag = {codec.BLOB: b"blob"}.get(chunk.type)
-    if pa.types.is_struct(chunk.type) and [f.name for f in chunk.type] == ["data", "shape"]:
-        tag = b"tensor:numpy"
-    field = pa.field("value", chunk.type, metadata=tag and {codec.TAG: tag})
-    return pa.RecordBatch.from_arrays([chunk], schema=pa.schema([field]))
+def _column_batch(batch: pa.RecordBatch) -> pa.RecordBatch:
+    """One batch of `get_column` as `value`, keeping its field's codec tag."""
+    field, chunk = batch.schema.field(0), batch.column(0)
+    meta = field.metadata or {}
+    if (
+        codec.TAG not in meta
+        and pa.types.is_struct(chunk.type)
+        and [f.name for f in chunk.type] == ["data", "shape"]
+    ):
+        meta = {**meta, codec.TAG: b"tensor:numpy"}  # a computed column's runs keep no top-level tag yet
+    if codec.TAG not in meta and chunk.type == codec.BLOB:
+        meta = {**meta, codec.TAG: b"blob"}
+    return pa.RecordBatch.from_arrays(
+        [chunk], schema=pa.schema([field.with_name("value").with_metadata(meta)])
+    )

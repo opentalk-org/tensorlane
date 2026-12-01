@@ -31,7 +31,9 @@ const TABLES: &[(&str, &str, &str)] = &[
     (
         "versions",
         "table_name utf8, version i64, job utf8?, committed ts?, rows i64",
-        "SELECT t.name, v.version, v.job, v.committed, v.rows FROM versions v
+        "SELECT t.name, v.version, v.job, v.committed, CASE WHEN v.rows > 0 THEN v.rows ELSE coalesce((SELECT
+           CAST(max(n) AS BIGINT) FROM (SELECT sum(f.rows) AS n FROM files f WHERE f.table_id = v.table_id
+           AND f.version = v.version AND f.column_name IS NOT NULL GROUP BY f.column_name) c), 0) END FROM versions v
          JOIN tables t ON t.id = v.table_id WHERE t.kind <> 'system' ORDER BY t.name, v.version",
     ),
     (
@@ -49,7 +51,7 @@ const TABLES: &[(&str, &str, &str)] = &[
            coalesce((SELECT json_group_array(json_object('name', r.column_name, 'type',
               (SELECT json_extract(value_type, '$.data_type') || '' FROM files f WHERE f.table_id = r.table_id
                AND f.column_name = r.column_name AND f.op_key = r.op_key ORDER BY version DESC LIMIT 1)))
-            FROM recipes r WHERE r.table_id = t.id AND r.defined = (SELECT max(defined) FROM recipes
+            FROM recipes r WHERE r.table_id = t.id AND substr(r.column_name, 1, 1) <> '_' AND r.defined = (SELECT max(defined) FROM recipes
               WHERE table_id = r.table_id AND column_name = r.column_name)), '[]'),
            (SELECT CAST(sum(rows) AS BIGINT) FROM versions v WHERE v.table_id = t.id), NULL,
            (SELECT job FROM recipes WHERE table_id = t.id ORDER BY defined DESC LIMIT 1),
@@ -181,12 +183,17 @@ pub fn schema(columns: &str) -> Schema {
 
 /// The rows of system table `name`.
 pub async fn rows(catalog: &Catalog, name: &str) -> Result<Option<RecordBatch>> {
-    rows_as(catalog, name, &Session::default()).await
+    rows_as(catalog, None, name, &Session::default()).await
 }
 
 /// The rows of `name` as `session` sees them: the org's projects, the nodes of its tokens or of
 /// fleet-wide ones, and on each node the org's leases.
-async fn rows_as(catalog: &Catalog, name: &str, session: &Session) -> Result<Option<RecordBatch>> {
+async fn rows_as(
+    catalog: &Catalog,
+    store: Option<&Store>,
+    name: &str,
+    session: &Session,
+) -> Result<Option<RecordBatch>> {
     let Some((_, columns, sql)) = TABLES.iter().find(|t| t.0 == name) else {
         return Ok(None);
     };
@@ -205,6 +212,13 @@ async fn rows_as(catalog: &Catalog, name: &str, session: &Session) -> Result<Opt
             object.insert(field.name().clone(), value);
         }
         objects.push(object);
+    }
+    for o in objects.iter_mut().filter(|_| name == "tables") {
+        let Some(store) = store else { break };
+        let mut columns =
+            crate::serve::data_columns(store, catalog, o["name"].as_str().unwrap_or("")).await?;
+        columns.extend(o["columns"].as_array().into_iter().flatten().cloned());
+        o.insert("columns".into(), Value::Array(columns));
     }
     let org = session.org.as_deref();
     if let Some(org) = org {
@@ -358,7 +372,9 @@ impl SchemaProvider for Fg {
         if DATASETS.iter().any(|d| d.0.strip_prefix("fg.") == Some(name)) {
             return self.dataset(&format!("fg.{name}")).await.map(Some).map_err(external);
         }
-        let Some(batch) = rows_as(&self.catalog, name, &self.session).await.map_err(external)? else {
+        let Some(batch) =
+            rows_as(&self.catalog, Some(&self.store), name, &self.session).await.map_err(external)?
+        else {
             return Ok(None);
         };
         Ok(Some(Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]])?)))

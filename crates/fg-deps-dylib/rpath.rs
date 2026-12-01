@@ -18,5 +18,7 @@ fn main() {
         .output()
         .expect("rustc --print target-libdir");
     let libdir = String::from_utf8(libdir.stdout).expect("UTF-8 libdir");
-    println!("cargo::rustc-link-arg=-Wl,-rpath,{}:{}", deps.display(), libdir.trim());
+    // `$ORIGIN` first: the lead copies the dylib the extension was linked with next to it, so a later
+    // cargo build that rewrites `deps/libfg_deps_dylib.so` cannot break the installed module.
+    println!("cargo::rustc-link-arg=-Wl,-rpath,$ORIGIN:{}:{}", deps.display(), libdir.trim());
 }

@@ -1,5 +1,4 @@
 use super::*;
-use arrow_array::RecordBatch;
 use fg_model::ids::Key;
 use fg_model::wire::{CellFile, Round};
 
@@ -7,12 +6,11 @@ use fg_model::wire::{CellFile, Round};
 pub(crate) fn part(g: u64, t: u64, seq: u64, files: &[u64]) -> Part {
     let cell = |id: &u64| {
         let (id, fragment, op_key) = (FileId(*id), FileId(1), Key([1; 16]));
-        let value_type =
-            serde_json::to_string(&arrow_schema::Field::new("y", arrow_schema::DataType::Int64, true));
-        let (column, value_type) = ("y".into(), value_type.unwrap());
+        let ty = arrow_schema::Field::new("y", arrow_schema::DataType::Int64, true);
+        let (column, value_type) = ("y".into(), serde_json::to_string(&ty).unwrap());
         CellFile { id, fragment, column, op_key, value_type, rows: 1, size: 10, ..Default::default() }
     };
-    let errors = RecordBatch::new_empty(std::sync::Arc::new(arrow_schema::Schema::empty()));
+    let errors = arrow_array::RecordBatch::new_empty(std::sync::Arc::new(arrow_schema::Schema::empty()));
     let (generation, table, voids, deps, round) = (GenId(g), TableId(t), vec![], vec![], Round::Interval);
     let cells = files.iter().map(cell).collect();
     Part { generation, table, seq, cells, voids, deps, round, errors, ..Default::default() }

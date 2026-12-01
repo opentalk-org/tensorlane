@@ -165,3 +165,17 @@ async fn fragment_rows_carry_addresses_and_cells_without_a_catalog() -> Result<(
     assert_eq!(rows.column(4).as_primitive::<Int64Type>().values(), &[10, 30]);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_name_recreated_after_drop_keeps_its_earlier_versions() -> Result<()> {
+    let e = Env::new().await;
+    e.put(1, &["a"], &[&[1]]).await?;
+    let old = e.2.head(e.3).await?.unwrap();
+    e.2.drop_table("t").await?;
+    let t = e.2.create_table("t").await?;
+    let f = e.write(t, 2, &["b"], &[&[1]]).await?;
+    commit(&e.1, &e.2, &[Change { table: t, files: vec![f], deletes: vec![], job: None }]).await?;
+    assert!(e.2.head(t).await?.unwrap() > old, "the new table's versions continue the name's");
+    assert_eq!((e.2.table_at("t", old).await?, e.2.table_at("t", old + 1).await?), (Some(e.3), Some(t)));
+    Ok(())
+}

@@ -4,14 +4,13 @@ mod cli;
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use fg_embed::{Client, Config, Embed};
-use fg_link::{Link, Listener, Tls};
+use fg_link::{Listener, Tls};
 use fg_model::{Error, Result};
 use std::io::Read;
 use std::path::PathBuf;
 
-/// Client and node ports of `fg server`.
-const CLIENTS: &str = "0.0.0.0:7700";
-const NODES: &str = "0.0.0.0:7701";
+/// Client and node ports of `fg server`; `FG_LISTEN=<host>:0` binds both to free ports (tests).
+const LISTEN: &str = "0.0.0.0:7700";
 
 fn root() -> Command {
     let server = Command::new("server")
@@ -80,9 +79,7 @@ async fn client(m: &ArgMatches) -> Result<i32> {
 async fn connect(m: &ArgMatches) -> Result<Conn> {
     let s = |n: &str| m.get_one::<String>(n).cloned();
     if let Some(cluster) = s("cluster") {
-        let ca = std::fs::read(ca_path()).map_err(|e| Error::Invalid(format!("CA: {e}")))?;
-        let tls = Tls { ca, cert: vec![], key: vec![], stripes: 4, remote: true };
-        return Ok(Conn::Cluster(Client::new(Link::dial_tcp(&cluster, tls).await?)));
+        return Ok(Conn::Cluster(Client::new(fg_embed::dial_cluster(&cluster).await?)));
     }
     let project = s("project").ok_or_else(|| Error::Invalid("--project or FG_PROJECT is required".into()))?;
     let store = s("store").unwrap_or_else(|| home().join(".fieldgraph").join(&project).display().to_string());
@@ -113,15 +110,20 @@ async fn server(m: &ArgMatches) -> Result<()> {
     let store = m.get_one::<String>("store").expect("required");
     let config = Config::at(store).await?;
     let tls = server_tls()?;
+    // Nodes beat at least once per commit interval, so a short test interval also shortens leases.
+    let beat = config.commit_interval.min(std::time::Duration::from_secs(5));
     let c_config = fg_coordinator::Config {
         commit_interval: config.commit_interval,
         window: 64 << 20,
-        beat: std::time::Duration::from_secs(5),
-        lease_ttl: std::time::Duration::from_secs(15),
+        beat,
+        lease_ttl: beat * 3,
     };
     let c = fg_coordinator::Coordinator::open(config.store, config.catalog, c_config).await?;
-    let clients = Listener::bind_tcp(CLIENTS, tls.clone()).await?;
-    let nodes = Listener::bind_tcp(NODES, tls).await?;
+    let listen = std::env::var("FG_LISTEN").unwrap_or_else(|_| LISTEN.into());
+    let (host, port) = listen.rsplit_once(':').ok_or_else(|| Error::Invalid(format!("FG_LISTEN {listen}")))?;
+    let port: u16 = port.parse().map_err(|_| Error::Invalid(format!("FG_LISTEN {listen}")))?;
+    let clients = Listener::bind_tcp(&listen, tls.clone()).await?;
+    let nodes = Listener::bind_tcp(&format!("{host}:{}", if port == 0 { 0 } else { port + 1 }), tls).await?;
     eprintln!("fg server: clients on {}, nodes on {}", clients.addr(), nodes.addr());
     fg_coordinator::serve(c, clients, nodes).await
 }
@@ -130,8 +132,7 @@ async fn server(m: &ArgMatches) -> Result<()> {
 async fn node(m: &ArgMatches) -> Result<()> {
     let addr =
         m.get_one::<String>("connect").ok_or_else(|| Error::Invalid("--connect is required".into()))?;
-    let ca = std::fs::read(ca_path()).map_err(|e| Error::Invalid(format!("CA: {e}")))?;
-    let link = Link::dial_tcp(addr, Tls { ca, cert: vec![], key: vec![], stripes: 4, remote: true }).await?;
+    let link = fg_embed::dial_cluster(addr).await?;
     let store =
         std::env::var("FG_STORE").map_err(|_| Error::Invalid("FG_STORE names the node's store".into()))?;
     let config = Config::at(&store).await?;
@@ -144,11 +145,6 @@ async fn node(m: &ArgMatches) -> Result<()> {
 
 fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_default())
-}
-
-/// `FG_CA`, else `~/.fieldgraph/ca.pem`.
-fn ca_path() -> PathBuf {
-    std::env::var("FG_CA").map(PathBuf::from).unwrap_or_else(|_| home().join(".fieldgraph").join("ca.pem"))
 }
 
 /// The server's certificate, signed by its CA; both are made once and kept.

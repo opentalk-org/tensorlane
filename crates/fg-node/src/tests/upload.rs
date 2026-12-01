@@ -105,8 +105,10 @@ async fn a_stored_checkpoint_is_read_from_its_span() {
         (Key([1; 16]), 0, Key([2; 16]), Key::default(), Key::default());
     let (state, read_version, reads, rows) = (Some(hash.clone()), 0, vec![], vec![]);
     let link = LinkRecord { call_key, k, key, prev_state, state, input_digest, read_version, reads, rows };
-    let state_at = Some(fg_model::formats::blob_at(span));
-    let start = fg_model::wire::ChainStart { call_key, block: 0, from: 1, links: vec![link], state_at };
+    // The state of link 1, after a link 0 without one: a restart after a later hit reads it.
+    let links = vec![LinkRecord { state: None, ..link.clone() }, LinkRecord { k: 1, ..link }];
+    let state_at = vec![None, Some(fg_model::formats::blob_at(span))];
+    let start = fg_model::wire::ChainStart { call_key, block: 0, from: 0, links, state_at };
     assert_eq!(checkpoint(&store, &[start], &hash).await.unwrap(), bytes);
     assert!(checkpoint(&store, &[], &hash).await.is_err(), "a state the lease does not place");
 }

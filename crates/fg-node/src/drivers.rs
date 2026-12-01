@@ -15,7 +15,6 @@ use fg_model::{Error, Result};
 use fg_store::objstore::Store;
 use futures::StreamExt;
 use futures::future::BoxFuture;
-use lance::deps::datafusion::catalog::TableProvider;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -45,7 +44,10 @@ pub(crate) async fn view(
         let recipes = state.recipes.iter().filter(|r| r.table_id == t).cloned().collect();
         match lease.inputs.is_empty() || lease.inputs.iter().any(|i| i.table == t) {
             true => live.push((name.to_owned(), schema(&node.store, t, lance, files, recipes).await?)),
-            false => drop(ctx.register_table(name, provider(t)?).map_err(df)?),
+            false => {
+                let fixed = fg_store::tables::provider(&node.store, t, lance, files, recipes).await?;
+                drop(ctx.register_table(name, fixed).map_err(df)?)
+            }
         }
         tables.extend(live.last().filter(|l| l.0 == name).map(|_| t));
     }
@@ -168,11 +170,6 @@ async fn schema(
     let (Some(v), Some(first)) = (lance, first) else { return Ok(None) };
     let mut rows = fg_store::tables::fragment_rows(store, t, v, first, files, r, None).await?;
     Ok(rows.next().await.transpose()?.map(|b| b.schema()))
-}
-
-/// A fixed side of a view: table `t` as SQL reads it at the lease version.
-fn provider(t: TableId) -> Result<Arc<dyn TableProvider>> {
-    Err(Error::Invalid(format!("table {t:?} as a view's fixed side needs S-data's `tables::provider`")))
 }
 
 /// The writer a lease runs, if any: it copies the rows of its source into the lease's table.

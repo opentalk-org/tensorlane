@@ -179,6 +179,30 @@ impl Shared {
     }
 }
 
+impl Shared {
+    /// Refuses the parts of client writer `tag` that failed validation.
+    pub(crate) async fn refuse_writer(&self, tag: JobId, why: &str) {
+        let gens: Vec<GenId> = {
+            let writers = self.writers.lock().unwrap();
+            writers.iter().filter(|(_, j)| **j == tag).map(|(g, _)| *g).collect()
+        };
+        for g in gens {
+            let received = self.intake.lock().unwrap().received(g);
+            for (t, seq) in received {
+                let stream = self.fleet.lock().unwrap().publish_stream((g, t));
+                if let Some(stream) = stream {
+                    let refused = fg_model::wire::Refused {
+                        seq,
+                        kind: fg_model::wire::ErrorKind::Invalid,
+                        why: why.to_owned(),
+                    };
+                    let _ = stream.send(Msg::Refused(refused)).await;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "tests/fence.rs"]
 mod tests;

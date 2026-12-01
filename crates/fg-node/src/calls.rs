@@ -190,7 +190,8 @@ pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<(ChainSpec, Key, 
             (_, false) => ChainKind::Stream,
         };
         let (op, value, retries) = (op.clone(), value.cloned(), op.exec.retries);
-        let spec = ChainSpec { op, kind, streams, args, read_version, value, retries };
+        let refresh = lease.options.refresh.contains(&op.op_key);
+        let spec = ChainSpec { op, kind, streams, args, read_version, value, retries, refresh };
         calls.push((spec, call_key, split));
     }
     Ok(calls)

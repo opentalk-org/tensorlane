@@ -104,3 +104,17 @@ pub async fn serve_blob(
 #[cfg(test)]
 #[path = "tests/serve.rs"]
 mod tests;
+
+/// The visible data columns of table `name` at its head, as `fg.tables.columns` lists them:
+/// `{name, type}` from the Lance schema, leaving out `_`-prefixed system and unnamed columns.
+pub(crate) async fn data_columns(store: &Store, cat: &Catalog, name: &str) -> Result<Vec<serde_json::Value>> {
+    let Some(t) = cat.table_id(name).await? else { return Ok(vec![]) };
+    let Some(head) = cat.head_row(t).await?.filter(|h| h.lance > 0) else { return Ok(vec![]) };
+    let schema = arrow_schema::Schema::from(&store.manifest(t, head.lance).await?.schema);
+    let visible = schema.fields().iter().filter(|f| !f.name().starts_with('_'));
+    let typed = visible.map(|f| match serde_json::to_value(f.data_type()) {
+        Ok(serde_json::Value::String(ty)) => serde_json::json!({ "name": f.name(), "type": ty }),
+        _ => serde_json::json!({ "name": f.name(), "type": f.data_type().to_string() }),
+    });
+    Ok(typed.collect())
+}

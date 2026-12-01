@@ -142,6 +142,22 @@ impl Catalog {
         Ok(row.ctx("catalog")?.map(|r| r.0))
     }
 
+    /// The table named `name`, live or dropped, that holds `version`: a name's versions continue
+    /// across a drop, so `FOR VERSION AS OF` reads what the name held then.
+    pub async fn table_at(&self, name: &str, version: u64) -> Result<Option<TableId>> {
+        let sql = "SELECT t.id FROM tables t JOIN versions v ON v.table_id = t.id WHERE t.name = $1 AND v.version = $2";
+        let row = on!(self, p => query_as::<_, (TableId,)>(sql).bind(name).bind(version as i64).fetch_optional(p).await);
+        Ok(row.ctx("catalog")?.map(|r| r.0))
+    }
+
+    /// The first version of new table `t`: after the last of a dropped table of its name.
+    pub async fn first_version(&self, t: TableId) -> Result<u64> {
+        let sql = "SELECT coalesce(max(v.version), 0) FROM versions v JOIN tables d ON d.id = v.table_id
+                   JOIN tables t ON t.name = d.name AND t.id <> d.id WHERE t.id = $1";
+        let row = on!(self, p => query_as::<_, (i64,)>(sql).bind(t).fetch_one(p).await);
+        Ok(row.ctx("catalog")?.0 as u64 + 1)
+    }
+
     pub async fn tables(&self) -> Result<Vec<Table>> {
         let sql = "SELECT * FROM tables WHERE dropped IS NULL ORDER BY id";
         on!(self, p => query_as(sql).fetch_all(p).await).ctx("catalog")

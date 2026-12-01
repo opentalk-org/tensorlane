@@ -20,24 +20,18 @@ use futures::future::try_join_all;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use lance::deps::datafusion::arrow::compute::{cast, concat_batches, filter_record_batch};
+use lance::deps::datafusion::catalog::TableProvider;
 use lance::deps::datafusion::prelude::SessionContext;
 use lance::deps::datafusion::prelude::col;
 use lance::deps::datafusion::scalar::ScalarValue;
-use lance::table::format::Fragment;
-use lance_core::cache::LanceCache;
 use lance_core::utils::deletion::DeletionVector;
-use lance_encoding::decoder::FilterExpression;
-use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_file::version::ConcreteFileVersion;
-use lance_io::ReadBatchParams;
-use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
-use lance_io::utils::CachedFileSize;
-use lance_table::io::deletion::read_deletion_file;
 use object_store::path::Path;
 use std::ops::Range;
 use std::sync::Arc;
 
 pub use crate::commit::{Carry, Change, Reinsert, commit, commit_with, reinsert, rename_field};
+pub(crate) use crate::lancefile::{deletions, open, read, read_columns, read_file};
 
 /// The Lance file version of every file fieldgraph writes.
 pub(crate) const VERSION: ConcreteFileVersion = ConcreteFileVersion::V2_2;
@@ -205,6 +199,18 @@ pub async fn fragment_rows(
     OverlayTable::new(store, t, Some(lance), files, recipes).await?.read(fragment, columns, None).await
 }
 
+/// Table `t` at Lance version `lance` (`None` before its first commit) as SQL reads it, from the
+/// committed `files` and current `recipes` a lease carries: a view's fixed side. `_job` reads null.
+pub async fn provider(
+    store: &Store,
+    t: TableId,
+    lance: Option<u64>,
+    files: Vec<File>,
+    recipes: Vec<Recipe>,
+) -> Result<Arc<dyn TableProvider>> {
+    Ok(Arc::new(OverlayTable::new(store, t, lance, files, recipes).await?))
+}
+
 /// The visible rows of `t` at its head whose `_id` is one of `ids`, data columns, then `_rowaddr`;
 /// `None` before the first version. No `_id` column is scanned: the fragments' `_id` runs are
 /// probed in one parallel round, then the rows are taken in parallel.
@@ -260,53 +266,6 @@ pub async fn addressed(
     let ds = store.dataset(t, lance_version(catalog, t, v).await?.0).await?;
     let rows = ds.scan().with_row_address().try_into_stream().await.ctx("scan")?;
     Ok(rows.map_err(|e| Error::Failed(format!("scan: {e}"))).boxed())
-}
-
-/// The deleted rows of fragment `f` of `t`; inline deletion vectors cost no request.
-pub(crate) async fn deletions(store: &Store, t: TableId, f: &Fragment) -> Result<Option<DeletionVector>> {
-    let Some(file) = &f.deletion_file else { return Ok(None) };
-    let base = Path::from(store.table_path(t));
-    Ok(Some(read_deletion_file(f.id, file, &base, store.lance()).await.ctx("deletions")?))
-}
-
-/// The Lance file at `path` of `size` bytes (0: unknown, which costs a HEAD), opened for reading.
-pub(crate) async fn open(store: &Store, path: &Path, size: u64) -> Result<FileReader> {
-    let lance = store.lance().clone();
-    let config = SchedulerConfig::max_bandwidth(&lance);
-    let (scheduler, size) = (ScanScheduler::new(lance, config), CachedFileSize::new(size));
-    let file = scheduler.open_file(path, &size).await.ctx("read")?;
-    let (options, cache) = (FileReaderOptions::default(), LanceCache::no_cache());
-    FileReader::try_open(file, None, Arc::default(), &cache, options).await.ctx("read")
-}
-
-/// The rows `params` of an open Lance file, all columns, with its schema metadata.
-pub(crate) async fn read(reader: &FileReader, params: ReadBatchParams) -> Result<RecordBatch> {
-    let stream = reader.read_stream(params, 64 * 1024, 4, FilterExpression::no_filter()).await.ctx("read")?;
-    let batches: Vec<RecordBatch> = stream.try_collect().await.ctx("read")?;
-    let schema = Arc::new(Schema::from(reader.schema().as_ref()));
-    Ok(concat_batches(&schema, &batches)?)
-}
-
-/// Columns `names` of every row of an open Lance file: only their pages are read.
-pub(crate) async fn read_columns(reader: &FileReader, names: &[&str]) -> Result<RecordBatch> {
-    let projection =
-        lance_file::versions::reader_projection_from_column_names(VERSION, reader.schema(), names)
-            .ctx("projection")?;
-    let schema = Arc::new(Schema::from(projection.schema.as_ref()));
-    let (all, filter) = (ReadBatchParams::RangeFull, FilterExpression::no_filter());
-    let stream = reader.read_stream_projected(all, 64 * 1024, 4, projection, filter).await.ctx("read")?;
-    let batches: Vec<RecordBatch> = stream.try_collect().await.ctx("read")?;
-    Ok(concat_batches(&schema, &batches)?)
-}
-
-/// The rows `params` of the Lance file at `path` of `size` bytes (0: unknown), all columns.
-pub(crate) async fn read_file(
-    store: &Store,
-    path: &Path,
-    size: u64,
-    params: ReadBatchParams,
-) -> Result<RecordBatch> {
-    read(&open(store, path, size).await?, params).await
 }
 
 /// Rows of `t` by address at Lance version `v`, in the order given, data columns `columns`

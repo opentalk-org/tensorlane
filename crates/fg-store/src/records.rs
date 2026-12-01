@@ -232,13 +232,17 @@ where
 }
 
 impl Catalog {
-    /// The rows of `sql` as JSON scalars (JSON values as text). SQLite's `json_group_array` and
-    /// `json_object` become Postgres's `json_agg` and `json_build_object`.
+    /// The rows of `sql` as JSON scalars (JSON values as text). SQLite's `json_group_array`,
+    /// `json_object` and `json_extract(c, '$.k')` become Postgres's `json_agg`,
+    /// `json_build_object` and `json_extract_path_text(c::json, 'k')`.
     pub(crate) async fn json_rows(&self, sql: &str) -> Result<Vec<Vec<Value>>> {
         on!(self, p => {
             let pg = matches!(self.pool, crate::catalog::Pool::Pg(_));
             let sql = match pg {
-                true => sql.replace("json_group_array(", "json_agg(").replace("json_object(", "json_build_object("),
+                true => {
+                    let sql = sql.replace("json_group_array(", "json_agg(").replace("json_object(", "json_build_object(");
+                    sql.replace("json_extract(value_type, '$.", "json_extract_path_text(value_type::json, '")
+                }
                 false => sql.to_owned(),
             };
             let rows = query(AssertSqlSafe(sql)).fetch_all(p).await.ctx("catalog")?;
@@ -268,6 +272,17 @@ impl Catalog {
         let values: Vec<V> = q.binds.iter().map(json_v).collect();
         on!(self, p => bind_values!(query_as(AssertSqlSafe(&*sql)), values.clone()).fetch_all(p).await)
             .ctx("catalog")
+    }
+
+    /// A generic delete: `DELETE FROM <R> WHERE <filter>`; the number of rows deleted. A query
+    /// without a filter deletes nothing (refused), so a missing filter never empties a table.
+    pub async fn delete<R: Row>(&self, q: fg_model::record::Query) -> Result<u64> {
+        let Some(f) = &q.filter else { return Err(fg_model::Error::Invalid("delete needs a filter".into())) };
+        let sql = format!("DELETE FROM \"{}\" WHERE {}", R::TABLE, numbered(f));
+        let values: Vec<V> = q.binds.iter().map(json_v).collect();
+        let done = on!(self, p => bind_values!(query(AssertSqlSafe(&*sql)), values.clone()).execute(p).await
+            .map(|r| r.rows_affected()));
+        done.ctx("catalog")
     }
 
     /// Upserts `rows` by their key, in one transaction.

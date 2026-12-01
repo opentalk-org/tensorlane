@@ -199,12 +199,12 @@ pub(crate) fn children(
     };
     let ids: StringArray = index.iter().enumerate().map(|(j, i)| Some(id_of(j, *i))).collect();
     let positions: Vec<Pos> = index.iter().map(|i| pos.child(*i as i64)).collect();
-    let stamps = index.iter().map(|i| keys::child_stamp(call, *i).0);
+    let stamps = index.iter().map(|i| Some(keys::child_stamp(call, *i).0));
     Ok(vec![
         ("_id".into(), Arc::new(ids)),
         ("_pos".into(), Arc::new(Pos::to_arrow(&positions))),
         ("_parent".into(), Arc::new(StringArray::from(vec![id; n]))),
-        ("__fg_h".into(), Arc::new(FixedSizeBinaryArray::try_from_iter(stamps)?)),
+        ("__fg_h".into(), Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(stamps, 16)?)),
     ])
 }
 

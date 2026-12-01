@@ -17,10 +17,9 @@ use crate::blocks::{Blocks, IdGrant};
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray, ListArray, RecordBatch, UInt32Array};
 use arrow_schema::{DataType, Field, Schema};
-use fg_model::ids::{FileId, GenId, JobId, Pos, RowAddr, TableId};
+use fg_model::ids::{FileId, GenId, Pos, RowAddr, TableId};
 use fg_model::record::TableKind;
 use fg_model::rpc::WriteGrant;
-use fg_model::wire::{ErrorKind, Msg, Refused};
 use fg_model::{Error, Result};
 use fg_store::tables::{self, Carry, Change, Reinsert};
 use fg_store::{catalog::Catalog, objstore::Store};
@@ -308,9 +307,9 @@ impl crate::Shared {
         &self,
         t: TableId,
         column: &str,
-        op_key: fg_model::ids::Key,
-        recipe: fg_model::ids::Key,
+        (op_key, recipe): (fg_model::ids::Key, fg_model::ids::Key),
         args: &fg_model::record::Args,
+        job: fg_model::ids::JobId,
     ) -> Result<()> {
         let q = fg_model::record::Query {
             order: Some("defined DESC".into()),
@@ -320,7 +319,7 @@ impl crate::Shared {
         let last =
             self.catalog.rows::<fg_model::record::Recipe>(q).await?.pop().map_or(0, |r| r.defined.0 + 1);
         let defined = fg_model::record::Time(crate::jobs::now().0.max(last));
-        let (column_name, args, job, removed) = (column.to_owned(), args.clone(), None, None);
+        let (column_name, args, job, removed) = (column.to_owned(), args.clone(), Some(job), None);
         self.catalog
             .put(&[fg_model::record::Recipe {
                 table_id: t,
@@ -376,24 +375,6 @@ impl crate::Shared {
             intake.end(g, last);
         }
         self.end_drained().await;
-    }
-
-    /// Refuses the parts of client writer `tag` that failed validation.
-    pub(crate) async fn refuse_writer(&self, tag: JobId, why: &str) {
-        let gens: Vec<GenId> = {
-            let writers = self.writers.lock().unwrap();
-            writers.iter().filter(|(_, j)| **j == tag).map(|(g, _)| *g).collect()
-        };
-        for g in gens {
-            let received = self.intake.lock().unwrap().received(g);
-            for (t, seq) in received {
-                let stream = self.fleet.lock().unwrap().publish_stream((g, t));
-                if let Some(stream) = stream {
-                    let refused = Refused { seq, kind: ErrorKind::Invalid, why: why.to_owned() };
-                    let _ = stream.send(Msg::Refused(refused)).await;
-                }
-            }
-        }
     }
 }
 

@@ -53,6 +53,8 @@ async fn exercise(c: &Catalog) -> Result<String> {
     let secret =
         Secret { org: "o".into(), name: "s".into(), sealed: vec![0, 255], version: 1, created: Time(2) };
     c.put(&[secret.clone(), Secret { name: "z".into(), ..secret }]).await?;
+    let z = Query { filter: Some("name = ?".into()), binds: vec!["z".into()], ..Default::default() };
+    assert_eq!((c.delete::<Secret>(z.clone()).await?, c.delete::<Secret>(z).await?), (1, 0), "secret rm");
     let filter = Some("org = ? AND name <> '?'".into());
     let q = Query { filter, binds: vec!["o".into()], ..Default::default() };
     let at = async |hi| c.link_at(k1, 0, &Pos(vec![0, hi])).await.unwrap().map(|l| l.k);
@@ -69,7 +71,12 @@ async fn exercise(c: &Catalog) -> Result<String> {
 async fn both_backends_answer_records_alike() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let lite = exercise(&Catalog::connect(&format!("sqlite://{}/c", dir.path().display())).await?).await?;
-    assert!(lite.contains("[0, 255]") && lite.contains("Some(0), Some(1), Some(1), (1, 2, 1), []"), "{lite}");
+    assert!(
+        lite.contains("[0, 255]")
+            && !lite.contains("\"z\"")
+            && lite.contains("Some(0), Some(1), Some(1), (1, 2, 1), []"),
+        "{lite}"
+    );
     let Some(pg) = postgres().await else { return Ok(()) };
     assert_eq!(exercise(&pg).await?, lite);
     Ok(())

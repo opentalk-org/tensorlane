@@ -37,13 +37,11 @@ async fn fence_steps() {
 
 #[test]
 fn column_types_keep_their_field_metadata() {
-    use arrow_schema::{DataType, Field};
+    use arrow_schema::{DataType as T, Field};
     let tag = |f: Field, t: &str| f.with_metadata([("fg".to_owned(), t.to_owned())].into());
-    let point = tag(
-        Field::new("p", DataType::Struct(vec![Field::new("x", DataType::Int64, true)].into()), true),
-        "record:P",
-    );
-    let f = tag(Field::new("y", DataType::Struct(vec![point].into()), true), "tensor:numpy");
+    let point =
+        tag(Field::new("p", T::Struct(vec![Field::new("x", T::Int64, true)].into()), true), "record:P");
+    let f = tag(Field::new("y", T::Struct(vec![point].into()), true), "tensor:numpy");
     assert_eq!(crate::validate::value_type("y", &serde_json::to_string(&f).unwrap()).unwrap(), f);
 }
 
@@ -96,8 +94,7 @@ async fn a_failed_lease_fails_its_job() {
     let (stream, l) = lease(&node(&c).await).await;
     use fg_model::wire::{Ended, ErrorKind, Failure, Outcome};
     let outcome = Outcome::Failed(Failure { kind: ErrorKind::Arrow, message: "boom".into() });
-    let ended = Ended { generation: l.generation, last: vec![], outcome };
-    stream.send(Msg::Ended(ended)).await.unwrap();
+    stream.send(Msg::Ended(Ended { generation: l.generation, last: vec![], outcome })).await.unwrap();
     let (state, why) = c.0.status(job, crate::control::Wait::End).await.unwrap();
     assert!(state == fg_model::record::JobState::Failed && why.unwrap().contains("boom"), "not Succeeded");
 }

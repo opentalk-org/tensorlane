@@ -382,3 +382,12 @@ pub fn secret(value: &str) -> RecordBatch {
     let value: ArrayRef = std::sync::Arc::new(arrow_array::StringArray::from(vec![value]));
     RecordBatch::try_from_iter([("value", value)]).expect("one column")
 }
+
+/// A TLS link to the cluster at `addr`, trusting `FG_CA`, else `~/.fieldgraph/ca.pem`.
+pub async fn dial_cluster(addr: &str) -> Result<Link> {
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    let ca = std::env::var("FG_CA").map(PathBuf::from).unwrap_or_else(|_| home.join(".fieldgraph/ca.pem"));
+    let ca = std::fs::read(&ca).map_err(|e| Error::Invalid(format!("CA {}: {e}", ca.display())))?;
+    let tls = fg_link::Tls { ca, cert: vec![], key: vec![], stripes: 4, remote: true };
+    Link::dial_tcp(addr, tls).await
+}

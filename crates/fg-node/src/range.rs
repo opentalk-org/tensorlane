@@ -22,7 +22,7 @@ use arrow_schema::Schema;
 use fg_model::formats::Loc;
 use fg_model::ids::Pos;
 use fg_model::part::{LinkRecord, ValueRecord};
-use fg_model::record::ChainStatus;
+use fg_model::record::{ChainKind, ChainStatus};
 use fg_model::wire::{Call, Input, Msg};
 use fg_model::{Error, Result};
 use pass::size;
@@ -83,7 +83,10 @@ impl Range {
     pub fn new(spec: Spec, host: Arc<dyn Host>, start: Start) -> Range {
         let chain = Chain::open(spec.op.op_key, spec.kind, spec.read_version, start);
         let (held, status) = (Some((VecDeque::new(), 0)), ChainStatus::Open);
-        let (run, cutoff, attempts, ooms, restarts) = (None, None, 0, 0, 0);
+        // A stream call from a stored link checks it before calling, unless refreshed.
+        let check = !spec.refresh && !spec.streams.is_empty() && spec.kind != ChainKind::Bucket;
+        let cutoff = chain.candidate().filter(|_| check);
+        let (run, attempts, ooms, restarts) = (None, 0, 0, 0);
         let (seen, ended, mark) = (chain.after().clone(), BTreeSet::new(), BTreeMap::new());
         Range {
             spec,

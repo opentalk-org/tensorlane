@@ -322,6 +322,8 @@ pub(crate) struct Spec {
     /// The Value a returning call stores, if any.
     pub value: Option<String>,
     pub retries: u32,
+    /// `refresh=` names the op: the first stored link is recomputed, not checked for a hit.
+    pub refresh: bool,
 }
 
 /// The bytes of a checkpoint body `[state: large_binary]` (or `binary`).
