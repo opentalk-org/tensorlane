@@ -1,10 +1,8 @@
-"""The speed matrix (docs/tests.md "Speed matrix"): each shape's user functions, definition and
-plain script, and the checks `test_matrix.py` calls. A measured run is `python shapes.py <shape> <n>
-<store> <tmp> inputs|run` (`run` prints the action's seconds and Link copies), a fresh process, so
-its peak RSS (it and its workers, sampled every 10 ms) is its own. The plain script runs the same
-functions on the same Parquet input: stateless shapes in a 4-process spawn pool, stateful ones in
-one process; it is the slowest floor here (memcpy and a Lance write are faster), so it is the
-floor. This file imports no test framework: every worker of a run imports it as the user's module."""
+"""The speed matrix (docs/tests.md "Speed matrix"): each shape's user functions, definition, plain
+script and checks. A measured run is `python shapes.py <shape> <n> <store> <tmp> inputs|run`, a
+fresh process, so its peak RSS (it and its workers, sampled every 10 ms) is its own. The plain script
+(the floor: slower than memcpy and a Lance write) runs the same functions on the same Parquet input,
+stateless shapes in a 4-process spawn pool, stateful ones in one process. Imports no test framework."""
 
 import json
 import os
@@ -19,10 +17,15 @@ from itertools import chain
 from pathlib import Path
 
 S = 10  # rows of the second input `s`
+X = os.urandom(B := int(os.environ.get("FG_MATRIX_BYTES", "0")))  # row and batch: x is B bytes if B
 
 
 def one(x: int) -> int:
     return x + 1
+
+
+def same(x: bytes) -> bytes:
+    return x
 
 
 def kids(x: int) -> Iterator[dict]:
@@ -112,7 +115,7 @@ def head(f: Path) -> int:
 
 
 def rows(n: int) -> list[dict]:
-    return [{"id": f"k{i}", "x": i, "k": f"g{i % 8}"} for i in range(n)]
+    return [{"id": f"k{i}", "x": X if B else i, "k": f"g{i % 8}"} for i in range(n)]
 
 
 def define(shape: str, p, n: int, tmp: Path):
@@ -145,7 +148,7 @@ def define(shape: str, p, n: int, tmp: Path):
         b["head"] = fg.op(head)(b.f)
         return run(b.head)
     targets = {
-        "row": lambda: t.__setitem__("y", fg.op(one)(t.x)) or t,
+        "row": lambda: t.__setitem__("y", fg.op(same if B else one)(t.x)) or t,
         "expand": lambda: p.table("o", fg.op(kids)(t.x)),
         "reduce": lambda: fg.op(total)(t),
         "stream": lambda: p.table("o", fg.op(pairs)(t)),
@@ -213,7 +216,7 @@ def work(shape: str, ids: list[str], xs: list[int], ks: list[str]):
     recs = lambda: ({"id": i, "x": x, "k": k} for i, x, k in zip(ids, xs, ks, strict=True))
     acc = Acc()
     return {
-        "row": lambda: [one(x) for x in xs],
+        "row": lambda: [(same if B else one)(x) for x in xs],
         "expand": lambda: list(chain.from_iterable(map(kids, xs))),
         "reduce": lambda: total(recs()),
         "stream": lambda: list(pairs(recs())),
@@ -346,7 +349,8 @@ def throughput(shape, home):
     path = str(home / "in.parquet")
     pq.write_table(pa.Table.from_pylist(rows(N)), path)
     floor = N / timed(lambda: plain(shape, N, path), repeat=2)
-    pct = record(f"speed_{shape}_throughput", N / got["secs"], floor, unit="rows/s", rows=N)
+    name, mbs = f"speed_{shape}_throughput" + (f" {B} B rows" if B else ""), N * B / got["secs"] / 1e6
+    pct = record(name, N / got["secs"], floor, unit="rows/s", rows=N, bytes=B, mbs=mbs)
     assert pct >= 75
 
 
