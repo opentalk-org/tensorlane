@@ -1385,7 +1385,7 @@ What a user feels, measured on the release build, each against a floor taken in 
 
 ## Robustness: messy failures — 6 tests
 
-`tests/test_messy_failures.py` — **0 lines** (MVP 5)
+`tests/test_messy_failures.py` — **358 lines** (MVP 5)
 - `a_hung_worker_is_timed_out_and_its_rows_retried` — an op that hangs forever on one row with `timeout=`: the call is killed at the timeout, the other rows of its batch succeed, the hung row is failed with a timeout error, and the job ends.
 - `a_worker_killed_mid_batch_retries_only_its_batch` — SIGKILL and a segfault (`ctypes.string_at(0)`) in the middle of a batch: the batch is retried on a fresh worker, every row ends exactly once, and only the dead worker's rows rerun.
 - `a_full_disk_fails_loudly_and_recovers` — the temp dir and then the store on a small full tmpfs: the job fails naming the path and ENOSPC, nothing is half-committed, and after space is freed a rerun succeeds with the same values.
@@ -1398,6 +1398,8 @@ What a user feels, measured on the release build, each against a floor taken in 
 Each test runs the shape once on a small input and asserts the count of client→coordinator requests, coordinator→store requests and network round trips equals the minimum stated for that shape in [requests.md](requests.md) (a plain-script baseline where requests.md gives one). One parametrized function per mode; each shape is one planned test.
 
 `tests/test_requests_matrix.py` — **387 lines**
+- `requests_scale_with_rounds_not_rows` — every shape, embed and cluster, at n and 10n rows (n = the matrix's small input × 100): store requests grow only by what requests.md allows per extra round (fragments, manifests, records), never per row or per call; client→coordinator requests stay equal; and the sequential round trips on the critical path (the longest chain of dependent requests, as `sequential` computes it) stay equal. A reply or call that waits on a store write, or rounds that commit one after another while calls wait, fails here.
+- `round_trips_at_150ms_scale_with_rounds_not_rows` — the same two sizes with the store link at 150 ms: wall time at 10n minus wall time at n ≤ (the extra rounds' requests.md round trips) × 150 ms + the 0 ms difference × 1.2.
 - `requests_row_embed` — 1→1 op, embed mode: request and round-trip counts equal the requests.md minimum.
 - `requests_row_cluster` — 1→1 op, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
 - `requests_expand_embed` — 1→N op, embed mode: request and round-trip counts equal the requests.md minimum.
