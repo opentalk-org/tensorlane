@@ -517,7 +517,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_slow_follower_holds_the_output_within_its_edge_credit` (O-D5) — a follower that reads nothing holds the writer within its edge's credit; once it reads, every row reaches it live.
 - `a_follower_set_after_rows_went_out_gets_no_edge` (O-D5) — a follower that joins after rows were pushed missed them: no edge opens to it (it is relet from the store).
 
-`crates/fg-node/src/tests/procs.rs` — **285 lines**
+`crates/fg-node/src/tests/procs.rs` — **304 lines**
 - `idle_workers_never_hold_the_node_past_its_cap` — with a cap of 2 and workers of four launches that never reuse each other, at most 2 stay alive: a new worker first stops the oldest idle one; three held at once all run (no call is refused), and once given back the extra one exits.
 - `workers_idle_in_stage_slots_count_against_the_cap` — calls one at a time on a stage of two slots use one worker; stages of four launches, each holding its slot's worker between calls, keep at most the cap of 2 alive: a new worker stops the oldest one idle in its slot, never one with a call open, and that slot's next call starts another; workers started in the background that never got a call are stopped the same way.
 - `idle_workers_exit_with_no_lease_and_one_process_keeps_one_cap` — a worker idle past `idle` exits though no lease ends; the nodes of one process (embedded projects) share one cap: past it, the oldest idle workers of any node exit, on the tick and before a node starts a new worker.
@@ -527,6 +527,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_pooled_worker_serves_another_bundle_named_on_each_call` — launches differing only in their bundle share an idle worker, and each call it gets names the new job's bundle (`Call.bundle`).
 - `live_scaling_grows_slots_and_drains_the_newest` (MVP 5) — after `scale(w, 4)` a stage's next calls start the missing workers; after `scale(w, 1)` the newest drain and stop once they hold no call.
 - `starting_slots_start_their_workers_in_the_background` — `Slots::starting` returns before its workers start, so the lease reads its input meanwhile; `release` waits for the starts and gives the workers back.
+- `a_second_call_at_once_starts_a_worker_of_its_own` — with one slot's worker starting, a second call meanwhile takes a cold slot and starts its own worker rather than queueing behind the first (a cold lease's workers started one at a time).
 
 `crates/fg-py/src/tests/errors.rs` — **21 lines**
 - `native_errors_map_to_python_exceptions` — table: RecipeConflict, VersionGone, PermissionDenied, PlanningError (a `ValueError` subclass), NotFound → `KeyError`, otherwise FieldgraphError.
@@ -1376,16 +1377,16 @@ What a user feels, measured on the release build, each against a floor taken in 
 - `long_history_time_travel_is_flat` — a table with 100k versions: `VERSION AS OF` an old and the newest version, and listing its history, flat against 100 versions.
 - `wide_rows_and_big_cells` — 1000 columns × 10k rows, and 100 MB cells × 20 rows, through a 1→1 op: ≥ 75% of the plain-script floor, peak RSS ≤ 3 cells + 256 MiB.
 
-`benches/speed/test_soak.py` — **0 lines** (MVP 4)
+`benches/speed/test_soak.py` — **386 lines** (MVP 4)
 - `a_follow_job_stays_flat_for_ten_minutes` — a follow job fed 10 appends/s for 10 min (scaled soak): RSS, open fds, threads and temp-dir bytes of every fieldgraph process have a least-squares slope ≈ 0 (the last-minute mean ≤ 1.1× the second-minute mean).
-- `an_idle_cluster_is_quiet` — a server, 2 nodes and warm workers with nothing to do for 60 s: total CPU ≤ 2% of one core, 0 store requests, and ≤ 1 coordinator message per node per second.
+- `an_idle_cluster_is_quiet` — a server, 2 nodes and warm workers with nothing to do for 60 s: total CPU ≤ 2% of one core, no store request other than the `_coordinator.lock` renewal (one conditional PUT per 10 s, core-model §5 item 6), and ≤ 1 coordinator message per node per second.
 - `workers_recycled_many_times_leak_nothing` — 2000 jobs that each start and stop workers: process count, fds, `/dev/shm` memfds and temp dirs back to their start values.
 - `throughput_does_not_decay_over_100_runs` — 100 successive incremental runs of 10k new rows each: the last 10 runs' rows/s ≥ 90% of the first 10.
 - `catalog_and_store_grow_linearly` — after the 100 runs above, catalog size and store object count per committed row stay within 1.2× of their value after 10 runs.
 
 ## Robustness: messy failures — 6 tests
 
-`tests/test_messy_failures.py` — **358 lines** (MVP 5)
+`tests/test_messy_failures.py` — **362 lines** (MVP 5)
 - `a_hung_worker_is_timed_out_and_its_rows_retried` — an op that hangs forever on one row with `timeout=`: the call is killed at the timeout, the other rows of its batch succeed, the hung row is failed with a timeout error, and the job ends.
 - `a_worker_killed_mid_batch_retries_only_its_batch` — SIGKILL and a segfault (`ctypes.string_at(0)`) in the middle of a batch: the batch is retried on a fresh worker, every row ends exactly once, and only the dead worker's rows rerun.
 - `a_full_disk_fails_loudly_and_recovers` — the temp dir and then the store on a small full tmpfs: the job fails naming the path and ENOSPC, nothing is half-committed, and after space is freed a rerun succeeds with the same values.
