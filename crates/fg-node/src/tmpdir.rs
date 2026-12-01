@@ -120,13 +120,12 @@ pub(crate) struct WorkerOut {
 }
 
 impl WorkerOut {
-    /// A stage holds the worker (`Slots`), or none does (back in the pool).
-    pub(crate) fn own(&self, to: Option<Owner>) {
+    /// A stage holds the worker (`Slots`); its lines stay that stage's until another holds it, so a
+    /// call's last lines and end marks reach its lease after the worker went back to the pool.
+    pub(crate) fn own(&self, (logs, op): Owner) {
         let mut owner = self.owner.lock().unwrap();
-        if let Some((logs, op)) = &to {
-            owner.1.drain(..).for_each(|l| logs.line(op, l));
-        }
-        owner.0 = to;
+        owner.1.drain(..).for_each(|l| logs.line(&op, l));
+        owner.0 = Some((logs, op));
     }
 
     pub(crate) fn line(&self, line: LogLine) {
@@ -224,13 +223,16 @@ pub(crate) async fn capture(
 ) {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt};
     let Ok(pipe) = tokio::net::unix::pipe::Receiver::from_owned_fd(pipe) else { return };
-    let (mut pipe, mut call, mut buf) = (tokio::io::BufReader::new(pipe), None, vec![]);
+    let (mut pipe, mut open, mut buf) = (tokio::io::BufReader::new(pipe), Vec::<String>::new(), vec![]);
     while matches!((&mut pipe).take(LINE_MAX).read_until(b'\n', &mut buf).await, Ok(1..)) {
         let line = String::from_utf8_lossy(buf.strip_suffix(b"\n").unwrap_or(&buf)).into_owned();
         buf.clear();
         if let Some(mark) = line.strip_prefix("\x1ffg ") {
             let (key, event) = mark.rsplit_once(' ').unwrap_or_default();
-            call = (event == "start").then(|| key.to_owned()).or(call.filter(|_| event != "end"));
+            match event {
+                "start" => open.push(key.to_owned()), // calls of one worker may overlap
+                _ => open.retain(|k| k != key),
+            }
             if event == "end" {
                 let (key, worker, line) = (Some(key.into()), worker.clone(), String::new());
                 out.line(LogLine { call: key, worker, process, time: 0, stream: "end", line });
@@ -243,6 +245,6 @@ pub(crate) async fn capture(
             tail.push_back(line.clone());
         }
         let time = crate::records::micros();
-        out.line(LogLine { call: call.clone(), worker: worker.clone(), process, time, stream, line });
+        out.line(LogLine { call: open.last().cloned(), worker: worker.clone(), process, time, stream, line });
     }
 }

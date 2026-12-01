@@ -172,6 +172,10 @@ impl Range {
                 let cols = [schema.index_of("_pos"), schema.index_of("__fg_h")];
                 let cols = cols.map(|c| c.map_err(|e| Error::Invalid(format!("a chain input needs {e}"))));
                 let batch = batch.project(&cols.into_iter().collect::<Result<Vec<_>>>()?)?;
+                // A decoded batch's columns slice one buffer: copied (`take`, as `concat` of one batch
+                // only slices), so a kept event holds its hashes, not the whole rows.
+                let rows = arrow_array::UInt32Array::from_iter_values(0..batch.num_rows() as u32);
+                let batch = take_record_batch(&batch, &rows)?;
                 Event::Rows { input: *input, batch, file: *file }
             }
             ev => ev.clone(),

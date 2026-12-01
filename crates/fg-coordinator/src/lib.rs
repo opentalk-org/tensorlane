@@ -39,7 +39,7 @@ use fg_model::ids::{GenId, JobId, Key, TableId};
 use fg_model::record::JobState;
 use fg_model::wire::{Ended, Notice, Outcome, Reply, Rpc};
 use fg_store::{catalog::Catalog, objstore::Store};
-use intake::{Answer, Intake, Pending, Refusal};
+use intake::Intake;
 pub use jobs::ControlError;
 use jobs::{Count, Event, Jobs};
 use round::{Flight, Locks, Trigger};
@@ -82,6 +82,8 @@ pub(crate) struct Run {
     ops: BTreeMap<String, String>,
     since: Instant,
     meters: BTreeMap<String, metrics::Meter>,
+    /// Rank group restarts after a rank failed (`groups::rank_failed`).
+    restarts: u32,
 }
 
 pub(crate) struct Shared {
@@ -307,35 +309,19 @@ impl Shared {
         self.wake.notify_one();
     }
 
-    /// Takes a part from a writer; the ack follows the round that commits it.
-    pub(crate) fn publish(&self, part: Pending) -> Result<Answer, Refusal> {
-        let mut intake = self.intake.lock().unwrap();
-        let pending = intake.pending_bytes(part.part.generation) + intake::part_bytes(&part.part);
-        let ask = round::trigger(&part.part, pending, self.config.window);
-        let answer = intake.accept(part)?;
-        drop(intake);
-        if let (Answer::Queued, Some(why)) = (answer, ask) {
-            self.kick(why);
-        }
-        Ok(answer)
-    }
-
-    /// Parts waiting on these PUTs may commit now (O-R9).
-    pub(crate) fn landed(&self, stream: intake::StreamId, l: &fg_model::wire::Landed) {
-        self.intake.lock().unwrap().landed(stream, l);
-        self.kick(Trigger::Now);
-    }
-
-    /// A generation's lease ended after publishing `last` parts; its job ends once they commit.
-    /// A lease ended. A failed one fails its job; a done one drains once its last parts commit.
+    /// A lease ended. A failed one fails its job, unless its rank group restarts; a done one
+    /// drains once its last parts commit.
     pub(crate) async fn ended(&self, Ended { generation, last, outcome }: Ended) {
-        let job = {
+        if matches!(&outcome, Outcome::Failed(f) if self.rank_failed(generation, f).await) {
+            return;
+        }
+        let (job, fenced) = {
             let mut intake = self.intake.lock().unwrap();
             intake.end(generation, last.into_iter().collect());
-            intake.job(generation)
+            (intake.job(generation), intake.fenced(generation)) // a fenced gen's work is relet or gone
         };
         match (outcome, job) {
-            (Outcome::Failed(f), Some(job)) => {
+            (Outcome::Failed(f), Some(job)) if !fenced => {
                 self.fail(job, format!("gen {}: {}", generation.0, f.message)).await
             }
             _ => self.kick(Trigger::JobEnd),

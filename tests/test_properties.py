@@ -114,8 +114,7 @@ def test_incremental_equals_fresh(p, request, extras):
     def check(h):
         final, lines = h.play()
         inc, _ = projects.new()
-        go(inc, h.start)
-        ns = go(inc, final, lines=tuple(lines))
+        ns = go(inc, final, lines=lines, ns=go(inc, h.start))
         fresh, _ = projects.new()
         expected = snapshot(fresh, final, go(fresh, final))
         assert snapshot(inc, final, ns) == expected, f"oracle: {oracle(final)}"
@@ -140,7 +139,7 @@ def test_rerun_is_all_hits(p, request):
     projects = Projects(request)
 
     @bounded(8)
-    @given(prog=programs("row", st.sets(st.sampled_from(EXTRAS)).map(tuple)))
+    @given(prog=programs("row", st.sets(st.sampled_from(EXTRAS))))
     def check(prog):
         q, store = projects.new()
         ctl = projects.ctl()
@@ -182,7 +181,7 @@ def test_results_ignore_placement_and_batching(p, request):
     variants = PLACEMENTS + ([("embed", {})] if projects.mode == "cluster" else [])
 
     @bounded(5)
-    @given(prog=programs("batch", st.sets(st.sampled_from(EXTRAS)).map(tuple)))
+    @given(prog=programs("batch", st.sets(st.sampled_from(EXTRAS))))
     def check(prog):
         ctl = projects.ctl()
         base = placed(projects, prog, ctl, "default", {})

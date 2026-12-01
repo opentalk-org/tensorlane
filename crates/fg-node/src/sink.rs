@@ -12,13 +12,14 @@ use fg_model::formats::CellRun;
 use fg_model::formats::Row;
 use fg_model::ids::ids_schema;
 use fg_model::ids::{FileId, Key, Pos, RowAddr, TableId};
-use fg_model::lease::RunRef;
-use fg_model::wire::{ChainRecord, LinkRecord, Msg, ParentRecord, Round, ValueRecord};
+use fg_model::lease::{Lease, RunRef};
+use fg_model::wire::{CellFile, ChainRecord, LinkRecord, Msg, ParentRecord, Round, ValueRecord};
 use fg_model::{Error, Result};
 use fg_store::cellrun_io::Ref;
 use fg_store::keymap::Run;
 use fg_store::objstore::Store;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use fg_store::tables::{FileKind, FileRef};
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -319,8 +320,8 @@ fn text(batch: &RecordBatch, column: &str, row: usize) -> Option<String> {
     Some(b.as_string::<i32>().value(row).to_owned())
 }
 
-/// The `_id` runs of a lease's table at its version V, and its Lance version: a part's `_id`s
-/// are probed against them (the coordinator checks the runs committed after V).
+/// The `_id` runs at version V of a table a 1→N op writes, and its Lance version: a part's
+/// children are probed against them (the coordinator checks the runs committed after V).
 pub(crate) struct Probe {
     store: Store,
     runs: Vec<Run>,
@@ -330,25 +331,29 @@ pub(crate) struct Probe {
 }
 
 impl Probe {
-    pub(crate) fn of(store: &Store, lease: &fg_model::lease::Lease) -> Option<Probe> {
-        let lance = lease.lance.iter().find(|l| l.0 == lease.table)?.1;
+    /// For a lease whose graph has a 1→N op (its children carry `_parent`).
+    pub(crate) fn of(store: &Store, lease: &Lease, graph: &fg_logic::ir::GraphSpec) -> Option<Probe> {
+        let expands =
+            graph.nodes.values().any(|n| matches!(n, fg_logic::ir::Node::Rows { over: Some(_), .. }));
+        let lance = lease.lance.iter().find(|l| l.0 == lease.table).filter(|_| expands)?.1;
         let ids = lease.state.id_runs.iter().filter(|r| r.table == lease.table);
         let path = |r: &RunRef| fg_store::tables::file_path(store, r.table, &format!("f{}", r.file.0));
         let runs = ids.map(|r| Run { path: path(r), tail: r.tail.clone() }).collect();
         Some(Probe { store: store.clone(), runs, table: (lease.table, lance), voided: BTreeSet::new() })
     }
 
-    /// The committed rows a part's `_id`s hit that this lease has not voided (with the part's
-    /// `voids`): a row at the same position is replaced, so its void is returned; a row at
-    /// another position holds that `_id` already, which fails naming both.
+    /// Fails when a child in the part has the `_id` of a committed child of another parent that
+    /// this lease has not voided (with the part's `voids`), naming both parents. Other hits are
+    /// upserts, which the coordinator applies.
     pub(crate) async fn hits(
         &mut self,
         (rows, batches): &(Vec<Id>, Vec<(FileId, RecordBatch)>),
         voids: &[(FileId, Vec<u32>)],
-    ) -> Result<Vec<(FileId, Vec<u32>)>> {
+    ) -> Result<()> {
         self.voided.extend(voids.iter().flat_map(|(f, rs)| rs.iter().map(move |r| (*f, *r))));
-        if self.runs.is_empty() || rows.is_empty() {
-            return Ok(vec![]);
+        let children = batches.iter().any(|b| b.1.column_by_name("_parent").is_some());
+        if self.runs.is_empty() || rows.is_empty() || !children {
+            return Ok(());
         }
         let mut keys: Vec<Key> = rows.iter().map(|r| r.0).collect();
         (keys.sort(), keys.dedup());
@@ -357,47 +362,28 @@ impl Probe {
         let hits: Vec<(Key, Row)> =
             keys.into_iter().zip(found).filter_map(|(k, r)| Some((k, r.filter(live)?))).collect();
         if hits.is_empty() {
-            return Ok(vec![]);
+            return Ok(());
         }
-        let ((t, v), addrs) =
-            (self.table, hits.iter().map(|h| RowAddr::new(h.1.file, h.1.row)).collect::<Vec<_>>());
-        let parent = batches.iter().any(|b| b.1.column_by_name("_parent").is_some()); // the same table's
-        let columns: &[&str] = if parent { &["_pos", "_parent"] } else { &["_pos"] };
-        let old = fg_store::tables::take(&self.store, t, v, &addrs, columns).await?;
-        let pos = Pos::from_arrow(old.column(0).as_list::<i32>())?;
-        let mut replaced: BTreeMap<FileId, Vec<u32>> = BTreeMap::new();
-        for (i, (key, at)) in hits.into_iter().enumerate() {
+        let addrs: Vec<RowAddr> = hits.iter().map(|h| RowAddr::new(h.1.file, h.1.row)).collect();
+        let old =
+            fg_store::tables::take(&self.store, self.table.0, self.table.1, &addrs, &["_parent"]).await?;
+        for (i, (key, _)) in hits.into_iter().enumerate() {
             let new = rows.iter().find(|r| r.0 == key).expect("a hit is of the part's keys");
-            if new.1 == pos[i] {
-                replaced.entry(at.file).or_default().push(at.row);
-                self.voided.insert((at.file, at.row));
-                continue;
-            }
             let ((id, by), was) = (named(new, batches), text(&old, "_parent", i));
-            let was = was.map_or(format!("at {:?}", pos[i].0), |p| format!("by parent {p}"));
-            return Err(Error::Invalid(format!("_id {id} written twice, {was} and {by}")));
+            if let Some(was) = was.filter(|p| by != format!("by parent {p}")) {
+                return Err(Error::Invalid(format!("_id {id} written twice, by parent {was} and {by}")));
+            }
         }
-        Ok(replaced.into_iter().collect())
+        Ok(())
     }
 }
 
 /// The part's record of a cell run the writer wrote.
-pub(crate) fn cell_file(f: &fg_store::tables::FileRef) -> Result<fg_model::wire::CellFile> {
-    let fg_store::tables::FileKind::Cells { fragment, column, op_key, failed } = f.kind.clone() else {
+pub(crate) fn cell_file(f: &FileRef) -> Result<CellFile> {
+    let FileKind::Cells { fragment, column, op_key, failed } = f.kind.clone() else {
         unreachable!("cellrun_io writes cell runs")
     };
     let value_type = fg_store::schema::field_text(f.schema.field_with_name(&column)?);
     let (id, rows, size, tail) = (f.id, f.rows, f.size, f.tail.clone());
-    Ok(fg_model::wire::CellFile {
-        id,
-        fragment,
-        column,
-        op_key,
-        value_type,
-        rows,
-        failed,
-        size,
-        tail,
-        ..Default::default()
-    })
+    Ok(CellFile { id, fragment, column, op_key, value_type, rows, failed, size, tail, ..Default::default() })
 }

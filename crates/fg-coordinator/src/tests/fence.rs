@@ -143,3 +143,37 @@ async fn a_round_naming_a_retired_pack_is_refused_for_a_rewrite() {
     // The writer sends it again: the stream takes seq 3 again, and (still marked) refuses it again.
     assert!(matches!(answer(3).await, Msg::Refused(r) if r.seq == 3));
 }
+
+#[tokio::test]
+async fn a_failed_start_records_its_failure_or_says_it_could_not() {
+    // jobs.rs swallowed the failed job's records (`let _ =`): a lost write left no trace of why.
+    use fg_testkit::{Action, Op};
+    let (c, s) = coordinator().await;
+    let unsent = || {
+        let mut g = fg_logic::ir::GraphSpec::default();
+        g.column("t", "y", &fg_logic::ir::OpSpec::new("f", Key([7; 16]), "python", "m:f"), &["x"]);
+        let bundle = Some(fg_store::blobs::hash(b"never sent"));
+        let meta = fg_model::rpc::JobMeta { bundle, ..Default::default() };
+        Rpc::Run(Box::new(fg_model::rpc::Submit { ir: g.encode(), meta, ..Default::default() }))
+    };
+    let t = fg_store::system::errors_table(&c.0.catalog).await.unwrap();
+    let errors = format!("tables/{}/", t.0);
+    s.faults.inject(Op::Put, &errors, Action::Deny);
+    let e = c.control(unsent(), vec![]).await.unwrap_err().to_string();
+    assert!(e.contains("was not sent") && e.contains("not recorded"), "a lost record is reported: {e}");
+    // Denied until the first try fails: the write is tried again and lands.
+    s.faults.take_requests();
+    let put = |r: &fg_testkit::Request| r.op == Op::Put && r.path.starts_with(&errors);
+    let clear = async {
+        fg_testkit::eventually(std::time::Duration::from_secs(5), async || {
+            s.faults.take_requests().iter().any(put)
+        })
+        .await;
+        s.faults.clear(&errors);
+    };
+    let head = c.0.catalog.head(t).await.unwrap();
+    let (e, ()) = tokio::join!(c.control(unsent(), vec![]), clear);
+    let e = e.unwrap_err().to_string();
+    assert!(e.contains("was not sent") && !e.contains("not recorded"), "{e}");
+    assert_ne!(c.0.catalog.head(t).await.unwrap(), head, "the failure row is in fg.errors");
+}

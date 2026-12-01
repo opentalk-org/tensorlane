@@ -10,6 +10,7 @@ import importlib
 import json
 import re
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -169,6 +170,13 @@ def bag(values) -> list[str]:
     return sorted(json.dumps(norm(v), sort_keys=True, default=repr) for v in values)
 
 
+def why(p, job, seconds: float | None = None) -> str:
+    """A job's status, wait in seconds and first fg.errors rows (its recorded causes)."""
+    sql = "SELECT op, _id, error_type, message FROM fg.errors WHERE job = $1 LIMIT 5"
+    took = "" if seconds is None else f" after {seconds:.1f} s"
+    return f"job {job.id} {job.status}{took}; fg.errors: {p.sql(sql, [job.id]).to_pylist()}"
+
+
 class Out:
     """A built shape: `run()` submits its targets; `values()` reads output column `col` by SQL in
     `_pos` order and `get()` by `p.get`."""
@@ -177,7 +185,14 @@ class Out:
         self.p, self.targets, self.table, self.col = p, targets, table, col
 
     def run(self, timeout: float = 90):
-        return self.p.run(*self.targets).wait(timeout)
+        start = time.monotonic()
+        self.job = self.p.run(*self.targets).wait(timeout)
+        self.seconds = time.monotonic() - start
+        return self.job
+
+    def why(self) -> str:
+        """Why the last run ended as it did, for assertion messages."""
+        return why(self.p, self.job, self.seconds)
 
     def values(self) -> list:
         sql = f'SELECT "{self.col}" FROM "{self.table.name}" ORDER BY _pos'
@@ -198,6 +213,7 @@ class Calls(Out):
         self.actor, self.replies, self.error = actor, [], None
 
     def run(self, timeout: float = 90):
+        start = time.monotonic()
         xs = [r["x"] for r in self.p.sql(f'SELECT x FROM "{self.table.name}" ORDER BY _pos').to_pylist()]
         try:
             with self.actor as a:
@@ -205,7 +221,11 @@ class Calls(Out):
                 self.replies = [c.result(timeout) for c in calls]
         except Exception as e:  # noqa: BLE001 (the test reads it)
             self.error = e
+        self.seconds = time.monotonic() - start
         return self
+
+    def why(self) -> str:
+        return f"actor calls {self.status} after {self.seconds:.1f} s: {self.error!r}"
 
     status = property(lambda self: "failed" if self.error else "succeeded")
     values = get = lambda self: self.replies
@@ -216,7 +236,7 @@ import json
 from robust_shapes import norm, rows
 out = build(p, p.table("t", rows()))
 job = out.run()
-print(json.dumps({"status": job.status, "sql": norm(out.values()), "get": norm(out.get())}, default=repr))
+print(json.dumps({"status": job.status, "why": out.why(), "sql": norm(out.values()), "get": norm(out.get())}, default=repr))
 """
 
 
@@ -264,7 +284,7 @@ def scripted(opener, tmp: Path, shape: str, variants: dict) -> list[str]:
                 wanted.append(want(x, k))
             for how in ("sql", "get"):
                 if out["status"] != "succeeded" or bag(out[how]) != bag(wanted):
-                    bad.append(f"{label} K={k} {how}: {out['status']} {out[how]} != {wanted}")
+                    bad.append(f"{label} K={k} {how}: {out[how]} != {wanted}; {out['why']}")
     return bad
 
 

@@ -196,16 +196,23 @@ fn cells(a: &dyn Array, f: &mut dyn FnMut(&str, Option<Span>)) {
     }
 }
 
-/// The most bytes of one blob `ahead` reads.
-const AHEAD: u64 = 4 << 20;
+/// The most bytes of one blob `ahead` reads, and of all the blobs of one call.
+const AHEAD: (u64, u64) = (4 << 20, 64 << 20);
 
-/// Starts reading the located blobs of `rows` (their first `AHEAD` bytes) at once, so a worker
-/// that reads them one after another waits on these GETs and sends none of its own.
+/// Starts reading the located blobs of `rows` (their first `AHEAD.0` bytes, up to `AHEAD.1` in
+/// all) at once, so a worker that reads them one after another waits on these GETs and sends
+/// none of its own. Blobs the disk cache holds are left to it.
 pub fn ahead(store: &Store, rows: &RecordBatch) {
-    let mut spans = vec![];
+    let (mut spans, mut budget) = (vec![], AHEAD.1);
     rows.columns().iter().for_each(|c| cells(c, &mut |_, span| spans.extend(span)));
-    for span in spans.into_iter().filter(|s| store.runs.get(&ahead_key(*s)).is_none()) {
-        let (s, path, len) = (store.clone(), pack_path(span.pack), span.len.min(AHEAD));
+    let held = |s: &Span| store.cached(&pack_path(s.pack), s.off..s.off + s.len.min(BLOCK)).is_some();
+    spans.retain(|s| !held(s) && store.runs.get(&ahead_key(*s)).is_none());
+    for span in spans {
+        budget = match budget.checked_sub(span.len.min(AHEAD.0)) {
+            Some(left) => left,
+            None => break,
+        };
+        let (s, path, len) = (store.clone(), pack_path(span.pack), span.len.min(AHEAD.0));
         let read = async move { s.fetch(&path, span.off..span.off + len).await.map_err(|e| e.to_string()) };
         let read = read.boxed().shared();
         tokio::spawn(read.clone());

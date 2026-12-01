@@ -246,6 +246,14 @@ impl Shared {
         self.notify(Notice { jobs: vec![(job, state)], ..Notice::default() });
     }
 
+    /// Stores a job that failed as it started: its `fg.errors` row, then its record.
+    pub(crate) async fn record_failed(&self, record: &fg_model::record::Job) -> Result<()> {
+        let why = record.error.as_deref().unwrap_or_default();
+        tried(|| self.record_failure(record.id, why)).await?;
+        let edit = || (fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Job(record.clone()));
+        tried(|| crate::blocks::defer(self, vec![edit()])).await.map(drop)
+    }
+
     /// The `fg.errors` row of a job failure no row or call owns (`why`), in a round of its own.
     pub(crate) async fn record_failure(&self, job: JobId, why: &str) -> Result<()> {
         use arrow_array::{ArrayRef, RecordBatch, StringArray};
@@ -262,6 +270,20 @@ impl Shared {
             fg_store::tables::Change { table: t, files: vec![file], deletes: vec![], job: Some(job) };
         crate::blocks::commit(self, &[change], Default::default(), &[t].into()).await.map(drop)
     }
+}
+
+/// `f`, tried up to 5 times with doubling waits: the store's own retries stop at the first
+/// permanent error, and a lost record of why a job failed leaves no trace.
+async fn tried<T, F: Future<Output = Result<T>>>(mut f: impl FnMut() -> F) -> Result<T> {
+    let mut wait = std::time::Duration::from_millis(50);
+    for _ in 1..5 {
+        match f().await {
+            Err(_) => tokio::time::sleep(wait).await,
+            done => return done,
+        }
+        wait *= 2;
+    }
+    f().await
 }
 
 #[cfg(test)]

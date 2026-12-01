@@ -290,8 +290,7 @@ impl Publisher {
         (part.generation, part.table, part.seq, part.round) = (self.generation, self.table, self.seq, round);
         part.deps = std::mem::take(&mut self.read).into_iter().collect();
         if let Some(probe) = &mut self.probe {
-            let replaced = probe.hits(&self.ids, &part.voids).await?;
-            part.voids.extend(replaced);
+            probe.hits(&self.ids, &part.voids).await?;
         }
         let ids = match self.ids.0.is_empty() {
             true => None,

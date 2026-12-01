@@ -110,7 +110,12 @@ pub(crate) async fn build(
     drivers.extend(crate::drivers::view(node, lease, ir, dir).await?);
     drivers.extend(crate::drivers::writers(lease, ir)?);
     let mut columns = vec![];
-    for stage in crate::feed::stages(lease, ir)? {
+    for mut stage in crate::feed::stages(lease, ir)? {
+        let assigned = lease.env.workers.iter().any(|w| w.ops.iter().any(|o| o.op == stage.op.name));
+        if let (false, Some(profile)) = (assigned, &stage.op.exec.profile) {
+            let (limits, left) = (&node.host.limits, node.host.budget); // `profile=` sizes its pool
+            stage.slots = crate::budget::size(profile.parse()?, limits, left)?.processes as usize;
+        }
         let slots = crate::drivers::slots(node, lease, &stage.op, stage.slots).await?;
         let key = stage.op.op_key;
         let mut column = crate::cell::Column::new(stage, node.store.clone(), slots);

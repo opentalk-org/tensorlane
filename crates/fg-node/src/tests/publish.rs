@@ -69,8 +69,14 @@ async fn parts_carry_refs_voids_records_and_open_deps() {
 async fn records_of_the_publishers_own_table_are_its_files() {
     let (mut p, coordinator, _node) = publisher().await; // fg.calls is table 3 here
     let op = fg_logic::ir::OpSpec::new("f", Key([7; 16]), "python", "m:f");
-    let call =
-        crate::records::CallRecord { key: Key([1; 16]), attempt: 1, rows: (2, 2), at: (1, 2), ok: true };
+    let call = crate::records::CallRecord {
+        key: Key([1; 16]),
+        attempt: 1,
+        rows: (2, 2),
+        at: (1, 2),
+        ok: true,
+        stats: None,
+    };
     let args = crate::records::CallArgs::of(&[]);
     let calls = crate::records::calls(&op, &args, &[call]).unwrap().unwrap();
     p.errors_to = Some((fg_store::system::CALLS, fg_model::ids::JobId(7), TableId(3), (4, 0)));

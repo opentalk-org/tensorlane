@@ -90,9 +90,9 @@ fn remark(marked: &BTreeMap<u64, String>, unnamed: &[PackFile], dead: &[PackFile
 }
 
 /// The versions of `t` (oldest first) that may go: not the latest, older than the retention
-/// window, not written by a pinned job and read by nothing.
-pub fn removable(t: TableId, versions: &[Version], plan: &GcPlan) -> Vec<u64> {
-    let latest = versions.iter().map(|v| v.version).max();
+/// window, not written by a pinned job and read by nothing. A dropped table keeps no latest.
+pub fn removable(t: TableId, versions: &[Version], plan: &GcPlan, dropped: bool) -> Vec<u64> {
+    let latest = versions.iter().map(|v| v.version).max().filter(|_| !dropped);
     let stays = |v: &Version| {
         Some(v.version) == latest
             || v.committed.0 >= plan.before as i64
@@ -137,7 +137,7 @@ pub async fn sweep(store: &Store, catalog: &Catalog, plan: &GcPlan) -> Result<Gc
     let (mut report, mut paths, mut forget) = (GcReport::default(), vec![], vec![]);
     for t in tables {
         let versions = catalog.versions(t.id).await?;
-        let gone = removable(t.id, &versions, plan);
+        let gone = removable(t.id, &versions, plan, t.dropped.is_some());
         let kept: Vec<&Version> = versions.iter().filter(|v| !gone.contains(&v.version)).collect();
         let files = files(catalog, Some(t.id)).await?;
         // The cell runs of a column with no current recipe (removed) go with any version.

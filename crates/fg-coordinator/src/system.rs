@@ -114,7 +114,10 @@ impl Shared {
         self.jobs.begin(job);
         let (counts, ops, meters, since) =
             (Default::default(), Default::default(), Default::default(), Instant::now());
-        self.runs.lock().unwrap().insert(job, Run { record, counts, open: 1, ops, since, meters });
+        self.runs
+            .lock()
+            .unwrap()
+            .insert(job, Run { record, counts, open: 1, ops, since, meters, restarts: 0 });
         self.intake.lock().unwrap().lease(generation, job, ids);
         self.grant_group(vec![lease]).await;
         Ok(())

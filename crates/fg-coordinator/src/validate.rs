@@ -275,6 +275,11 @@ pub fn provides(p: &Part) -> impl Iterator<Item = FileId> + '_ {
     p.cells.iter().map(|c| c.id).chain(p.files.iter().map(|f| f.id)).chain(errors)
 }
 
+/// The packs of `p` whose PUT landed.
+pub fn landed(p: &Part) -> impl Iterator<Item = FileId> + '_ {
+    p.packs.iter().map(|f| f.id).filter(|f| !p.pending.contains(f))
+}
+
 /// What a round keeps of the parts it took.
 #[derive(Debug, Default)]
 pub struct Plan {

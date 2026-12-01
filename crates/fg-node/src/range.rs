@@ -13,10 +13,10 @@
 //! (`iter()`) over an input: pass n ≥ 1 is the input's rows at the lease version, sent by a task,
 //! and not hashed again (pass 0 read them); it opens only after the input ended.
 
-use crate::bucket::error_row;
 pub(crate) use crate::bucket::{Host, Reply, resumed};
 use crate::chain::{Chain, Closed, Start};
 pub(crate) use crate::chain::{Event, Out, Sink, Spec, ipc, state};
+use crate::records::error_row;
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use fg_model::formats::Loc;
@@ -311,6 +311,11 @@ impl Range {
     /// A broken call or an error: restart after the last link, or fail the call.
     async fn failed(&mut self, e: Error, sink: &mut dyn Sink) -> Result<()> {
         self.run = None;
+        if self.spec.kind == ChainKind::Group {
+            // A rank's group restarts whole in new processes (collectives keep per-process state):
+            // the lease ends, and the coordinator relets the group up to the op's retries.
+            return Err(Error::Transient(format!("a rank of the group failed: {e}")));
+        }
         (self.attempts, self.ooms) = (self.attempts + 1, self.ooms + matches!(e, Error::Oom(_)) as u32);
         let user = matches!(e, Error::Failed(_));
         if self.ooms < 2 && (!user && self.attempts < 3 || self.attempts <= self.spec.retries) {

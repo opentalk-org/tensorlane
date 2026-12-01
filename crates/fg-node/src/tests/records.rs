@@ -19,7 +19,15 @@ fn call_records_carry_op_key_status_and_constant_args() -> Result<()> {
     ];
     let args = CallArgs::of(&params);
     let op = OpSpec::new("scaled", Key([7; 16]), "python", "m:scaled");
-    let call = |attempt, ok| CallRecord { key: Key([9; 16]), attempt, rows: (4, 4), at: (10, 20), ok };
+    let stats = |ok| Some(fg_model::wire::CallStats { worker_s: 0.5, gpu_seconds: 0.25 }).filter(|_| ok);
+    let call = |attempt, ok| CallRecord {
+        key: Key([9; 16]),
+        attempt,
+        rows: (4, 4),
+        at: (10, 20),
+        ok,
+        stats: stats(ok),
+    };
     let got = calls(&op, &args, &[call(1, false), call(2, true)])?.expect("two records");
     let text = |c: &str, i| array_value_to_string(got.column_by_name(c).unwrap(), i).unwrap();
     assert_eq!((text("op", 0), text("op_key", 0)), ("scaled".into(), Key([7; 16]).to_string()));
@@ -30,6 +38,8 @@ fn call_records_carry_op_key_status_and_constant_args() -> Result<()> {
     );
     assert_ne!(text("_id", 0), text("_id", 1), "each attempt is its own record");
     assert_eq!(text("args", 0), "{k: 3}", "constants only, decoded once as text");
+    let measured = (text("worker_s", 1), text("gpu_seconds", 1), text("gpu_seconds", 0));
+    assert_eq!(measured, ("0.5".into(), "0.25".into(), "".into()), "the worker's Stats, none for a failure");
     let stored =
         fg_store::system::dataset_rows(fg_store::system::CALLS, &got, fg_model::ids::JobId(5), (1, 0))?;
     assert_eq!(stored.num_rows(), 2);
@@ -60,7 +70,8 @@ fn an_opened_secret_is_a_constant_its_call_records_name_but_never_show() -> Resu
         );
     }
     let args = CallArgs::of(&[("k".to_owned(), op.init["token"].clone())]);
-    let call = CallRecord { key: Key([9; 16]), attempt: 1, rows: (1, 1), at: (10, 20), ok: true };
+    let call =
+        CallRecord { key: Key([9; 16]), attempt: 1, rows: (1, 1), at: (10, 20), ok: true, stats: None };
     let got = calls(op, &args, &[call])?.expect("one record");
     let text = array_value_to_string(got.column_by_name("args").unwrap(), 0).unwrap();
     assert_eq!(text, "{k: secret:api}", "the record names the secret, not its value");
@@ -80,7 +91,7 @@ async fn a_leases_output_lines_become_fg_logs_rows_inside_calls_by_op() -> Resul
     };
     let (logs, out) = (Arc::new(LeaseLogs::default()), WorkerOut::default());
     out.line(line(None, "stdout", "booting")); // before any stage holds the worker
-    out.own(Some((logs.clone(), "loud".into())));
+    out.own((logs.clone(), "loud".into()));
     logs.called("K".into());
     for l in [line(Some("K"), "stderr", "oops"), line(Some("K"), "end", ""), line(None, "stdout", "idle")] {
         out.line(l);
@@ -102,8 +113,11 @@ async fn a_leases_output_lines_become_fg_logs_rows_inside_calls_by_op() -> Resul
     let row = |op: &str, l: &str| (op.to_owned(), l.to_owned(), "7".to_owned());
     assert_eq!(rows, [row("", "booting"), row("loud", "oops"), row("", "idle")], "outside a call: no op");
     fg_store::system::dataset_rows(fg_store::system::LOGS, &got, fg_model::ids::JobId(5), (1, 0))?;
-    out.own(None);
-    out.line(line(None, "stdout", "pooled"));
-    assert!(logs.take().0.is_empty(), "a pooled worker's lines wait for its next stage");
+    let next = Arc::new(LeaseLogs::default());
+    out.line(line(Some("K"), "stdout", "late")); // after the reply, before another stage holds it
+    out.own((next.clone(), "other".into()));
+    out.line(line(None, "stdout", "next"));
+    assert_eq!(logs.take().0.len(), 1, "a call's late lines stay its lease's");
+    assert_eq!(next.take().0.len(), 1, "the next stage's lines are its own");
     Ok(())
 }

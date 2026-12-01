@@ -269,6 +269,38 @@ impl Shared {
     }
 }
 
+impl Shared {
+    /// Gen `g` of a rank group failed with `f` (the node ends a rank's lease on any call failure,
+    /// as collectives keep per-process state): the whole group is fenced as lost and relet in new
+    /// processes with fresh `PEERS`, up to the op's `retries` attempts per job. False when `g` is
+    /// not a rank or the attempts are spent, so the job fails.
+    pub(crate) async fn rank_failed(&self, g: GenId, f: &fg_model::wire::Failure) -> bool {
+        let retries = {
+            let fleet = self.fleet.lock().unwrap();
+            let grouped = fleet.groups.iter().any(|m| m.contains(&g));
+            let lease = fleet.leases.get(&g).map(|h| &h.lease).filter(|_| grouped);
+            let Some(fg_model::wire::Work::Graph(ir)) = lease.map(|l| &l.work) else { return false };
+            let Ok(ir) = fg_logic::ir::LeaseIr::decode(ir) else { return false };
+            let op = |n: &Name| match ir.graph.nodes.get(n)? {
+                Node::Column { op, .. } | Node::Rows { op, .. } => Some(op.exec.retries),
+                _ => None,
+            };
+            ir.run.iter().filter_map(op).max().unwrap_or(1)
+        };
+        let job = {
+            let intake = self.intake.lock().unwrap();
+            intake.job(g).filter(|_| !intake.fenced(g)) // a fenced gen's failure is moot
+        };
+        let Some(job) = job else { return false };
+        let attempts = self.runs.lock().unwrap().get_mut(&job).map(|r| (r.restarts += 1, r.restarts).1);
+        if f.kind != fg_model::wire::ErrorKind::Transient || attempts.is_none_or(|a| a >= retries) {
+            return false;
+        }
+        self.fence(g, crate::fence::Why::Lost).await;
+        true
+    }
+}
+
 /// `PEERS` of a rank group placed on nodes with data addresses `addrs`: `host:port` by rank,
 /// rank 0's being `MASTER_ADDR:MASTER_PORT`. The ports are a block of 64 below Linux's ephemeral
 /// range, from block `start` (random per grant) on: the first whose ports on this machine are

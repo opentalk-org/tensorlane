@@ -7,7 +7,8 @@
 use crate::batcher::Failure;
 use crate::tmpdir::LogLine;
 use arrow_array::builder::{MapBuilder, StringBuilder};
-use arrow_array::{ArrayRef, RecordBatch, StringArray, TimestampMicrosecondArray, UInt32Array, UInt64Array};
+use arrow_array::{ArrayRef, Float64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
+use arrow_array::{UInt32Array, UInt64Array};
 use fg_logic::ir::{OpSpec, Param};
 use fg_model::ids::Key;
 use fg_model::{Error, Result};
@@ -43,6 +44,8 @@ pub(crate) struct CallRecord {
     pub rows: (usize, usize),
     pub at: (i64, i64),
     pub ok: bool,
+    /// What the worker measured (`Stats`: `worker_s`, `gpu_seconds`); none when it sent none.
+    pub stats: Option<fg_model::wire::CallStats>,
 }
 
 /// Microseconds since the epoch.
@@ -62,6 +65,9 @@ pub(crate) fn calls(op: &OpSpec, args: &CallArgs, calls: &[CallRecord]) -> Resul
     };
     let time = |f: &dyn Fn(&CallRecord) -> i64| -> ArrayRef {
         Arc::new(TimestampMicrosecondArray::from_iter_values(calls.iter().map(f)).with_timezone("UTC"))
+    };
+    let seconds = |f: &dyn Fn(&fg_model::wire::CallStats) -> f64| -> ArrayRef {
+        Arc::new(Float64Array::from_iter(calls.iter().map(|c| c.stats.as_ref().map(f))))
     };
     let count = |f: &dyn Fn(&CallRecord) -> usize| -> ArrayRef {
         Arc::new(UInt64Array::from_iter_values(calls.iter().map(|c| f(c) as u64)))
@@ -85,6 +91,8 @@ pub(crate) fn calls(op: &OpSpec, args: &CallArgs, calls: &[CallRecord]) -> Resul
         ("status", text(&|c| if c.ok { "ok" } else { "failed" }.to_owned())),
         ("rows_in", count(&|c| c.rows.0)),
         ("rows_out", count(&|c| if c.ok { c.rows.1 } else { 0 })),
+        ("worker_s", seconds(&|s| s.worker_s)),
+        ("gpu_seconds", seconds(&|s| s.gpu_seconds)),
         ("args", Arc::new(map.finish())),
     ])?))
 }
@@ -123,6 +131,17 @@ pub(crate) fn logs(lines: Vec<crate::tmpdir::OpLine>, dropped: u64) -> Result<Op
         ("stream", text(&|_, l| l.stream.to_owned())),
         ("line", text(&|_, l| l.line.clone())),
     ])?))
+}
+
+/// The failure record of call `id` of column `column`: the error's type, message and traceback.
+pub(crate) fn error_row(id: &str, column: &str, e: &Error) -> Result<RecordBatch> {
+    let text = e.to_string();
+    let mut text = text.splitn(3, '\n').map(str::to_owned).collect::<Vec<_>>();
+    text.resize(3, String::new());
+    let col = |s: &str| Arc::new(StringArray::from(vec![s])) as ArrayRef;
+    let names = ["_id", "column", "error_type", "message", "traceback"];
+    let values = [id, column, &text[0], &text[1], &text[2]];
+    Ok(RecordBatch::try_from_iter(names.into_iter().zip(values.map(col)))?)
 }
 
 #[cfg(test)]

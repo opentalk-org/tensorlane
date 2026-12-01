@@ -69,6 +69,8 @@ async fn probe() {
     eprintln!("PROBE submit tx {}", transactions(&db) - tx);
     p.wait(&job).await.unwrap();
     eprintln!("PROBE cold tx {}", transactions(&db) - tx);
+    let names = p.sql("SELECT name FROM fg.tables").await.unwrap();
+    eprintln!("PROBE tables {names:?}");
     for r in s.faults.take_requests() {
         eprintln!("PROBE {:?} {}", r.op, r.path);
     }

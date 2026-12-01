@@ -163,17 +163,6 @@ pub(crate) trait Host: Send + Sync {
     }
 }
 
-/// The failure record of call `id` of column `column`: the error's type, message and traceback.
-pub(crate) fn error_row(id: &str, column: &str, e: &Error) -> Result<RecordBatch> {
-    let text = e.to_string();
-    let mut text = text.splitn(3, '\n').map(str::to_owned).collect::<Vec<_>>();
-    text.resize(3, String::new());
-    let col = |s: &str| Arc::new(arrow_array::StringArray::from(vec![s])) as ArrayRef;
-    let names = ["_id", "column", "error_type", "message", "traceback"];
-    let values = [id, column, &text[0], &text[1], &text[2]];
-    Ok(RecordBatch::try_from_iter(names.into_iter().zip(values.map(col)))?)
-}
-
 /// One call's stream: `recv` gives replies, `None` after `Mark::End`, an error when it broke.
 pub(crate) trait Reply: Send + Sync {
     fn send(&self, m: Msg) -> BoxFuture<'_, Result<()>>;
@@ -337,7 +326,6 @@ pub(crate) enum Out {
     Chain(ChainRecord),
     Value(ValueRecord),
     Error(RecordBatch),
-    /// `fg.calls` records (`records::calls`).
     Calls(RecordBatch),
 }
 

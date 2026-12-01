@@ -20,7 +20,7 @@
 use crate::Shared;
 use crate::intake::{Intake, Pending, StreamId};
 use crate::jobs::Count;
-use crate::validate::{self, provides, value_type};
+use crate::validate::{self, landed, provides, value_type};
 use arrow_schema::Schema;
 use fg_logic::commit;
 use fg_model::Result;
@@ -84,11 +84,6 @@ pub fn closure(intake: &Intake, flight: &Flight) -> Vec<(StreamId, usize)> {
     let met = |d: &FileId| !flight.files.contains(d) && !uploading.contains(d) && intake.is_committed(*d);
     let take = commit::closure(&slices, met);
     streams.into_iter().zip(take).filter(|(_, n)| *n > 0).map(|((id, _), n)| (id, n)).collect()
-}
-
-/// The packs of `p` whose PUT landed.
-fn landed(p: &Part) -> impl Iterator<Item = FileId> + '_ {
-    p.packs.iter().map(|f| f.id).filter(|f| !p.pending.contains(f))
 }
 
 /// One table's change from its parts, with the old rows its upserts delete.

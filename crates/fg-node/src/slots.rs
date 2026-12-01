@@ -203,7 +203,7 @@ impl<'a> Slots<'a> {
             (link, slot.lost.clone(), slot.worker.as_ref().map(|w| w.tag.clone()), slot.held.clone())
         };
         if let (Some(tag), Some(logs)) = (&tag, &self.logs) {
-            tag.out.own(Some(logs.clone()));
+            tag.out.own(logs.clone());
             if let Some(Msg::Call(c)) = call.as_ref().filter(|_| tag.lang == "python") {
                 logs.0.called(c.call_key.to_string()); // the Python worker marks each call's output
             }

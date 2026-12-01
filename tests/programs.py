@@ -195,13 +195,9 @@ def keys(p) -> dict:
     }
 
 
-def execute(p, lines: list[str], ctl: str = "") -> dict:
-    ns = {
-        "p": p,
-        "fg": fg,
-        "ctl": ctl,
-        **{f.__name__: f for f in (affine, affine_batch, children, running, total)},
-    }
+def execute(p, lines: list[str], ctl: str = "", ns: dict | None = None) -> dict:
+    ops = {f.__name__: f for f in (affine, affine_batch, children, running, total)}
+    ns = ns if ns is not None else {"p": p, "fg": fg, "ctl": ctl, **ops}
     exec(compile("\n".join(lines), "<program>", "exec"), ns)  # noqa: S102 (the printed program)
     return ns
 
@@ -218,12 +214,13 @@ def programs(draw, shape: str = "row", extras: tuple[str, ...] | None = None, ma
             Stage(kind, draw(st.integers(-1, i - 1)), draw(st.integers(1, 3)), draw(st.integers(0, 5)))
         )
     chosen = extras if extras is not None else ((shape,) if shape in EXTRAS else ())
+    chosen = tuple(sorted(draw(chosen))) if isinstance(chosen, st.SearchStrategy) else chosen
     return Program(
         tuple((f"r{i}", x) for i, x in enumerate(xs)), tuple(stages), chosen, draw(st.integers(2, 4))
     )
 
 
-def bounded(n: int, shrink_seconds: int = 40):
+def bounded(n: int, shrink_seconds: int = 25):
     """Fixed-seed settings: `n` examples, shrinking cut at `shrink_seconds` (a private Hypothesis
     knob, read when shrinking starts) so a red test still reports within one 120 s command."""
     engine.MAX_SHRINKING_SECONDS = shrink_seconds
@@ -250,10 +247,18 @@ class Projects:
         self.cluster = request.getfixturevalue("cluster") if self.mode == "cluster" else None
 
     def new(self, mode: str | None = None):
+        return self.open(*self.place(mode), mode)
+
+    def place(self, mode: str | None = None) -> tuple[str, Path]:
+        """A new project's name and store root, without opening it."""
         name = f"p{uuid.uuid4().hex[:8]}"
         if (mode or self.mode) == "cluster":
-            return self.cluster.project(name), Path(self.cluster.store) / name
-        store = self.tmp / f"s-{name}"
+            return name, Path(self.cluster.store) / name
+        return name, self.tmp / f"s-{name}"
+
+    def open(self, name: str, store: Path, mode: str | None = None):
+        if (mode or self.mode) == "cluster":
+            return self.cluster.project(name), store
         return fg.project(name, store=str(store)), store
 
     def ctl(self) -> str:
@@ -261,19 +266,18 @@ class Projects:
         d.mkdir()
         return str(d)
 
-    def open_line(self, p, store: Path) -> str:
-        """Python that opens project `p` from another process."""
+    def open_line(self, name: str, store: Path) -> str:
+        """Python that opens project `name` from another process."""
         if self.mode == "cluster":
-            return f"p = fg.project({p.name!r}, cluster={self.cluster.clients!r})"
-        return f"p = fg.project({p.name!r}, store={str(store)!r})"
+            return f"p = fg.project({name!r}, cluster={self.cluster.clients!r})"
+        return f"p = fg.project({name!r}, store={str(store)!r})"
 
 
-def go(
-    p, prog: Program, ctl: str = "", o: dict | None = None, lines: tuple[str, ...] = (), wait: float = 60
-) -> dict:
-    """Defines `prog` (then `lines`) on `p`, runs its targets and returns the script's names."""
-    ns = execute(p, [*prog.script(o), *lines], ctl)
-    job = eval(f"p.run({prog.targets()})", ns).wait(60)
+def go(p, prog: Program, ctl: str = "", o: dict | None = None, lines=(), wait: float = 60, ns=None) -> dict:
+    """Defines `prog` (or, given the names `ns` of an earlier script, only `lines`) on `p`, runs its
+    targets and returns the script's names."""
+    ns = execute(p, list(lines), ctl, ns) if ns is not None else execute(p, [*prog.script(o), *lines], ctl)
+    job = eval(f"p.run({prog.targets()})", ns).wait(wait)
     assert job.status == "succeeded", f"{job.status}: {errors(p, job.id)}"
     return ns
 

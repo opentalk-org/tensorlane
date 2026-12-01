@@ -289,6 +289,12 @@ pub async fn system_table(catalog: &Catalog, name: &str) -> Result<TableId> {
     catalog.table(name, TableKind::System).await
 }
 
+/// The tables of system datasets `names`, created on first use in one transaction.
+pub async fn system_tables(catalog: &Catalog, names: &[&str]) -> Result<Vec<TableId>> {
+    names.iter().for_each(|n| _ = columns(n));
+    catalog.tables_of(names, TableKind::System).await
+}
+
 pub async fn errors_table(catalog: &Catalog) -> Result<TableId> {
     system_table(catalog, ERRORS).await
 }

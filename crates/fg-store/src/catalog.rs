@@ -135,12 +135,53 @@ impl Catalog {
         }
     }
 
-    async fn insert_table(&self, name: &str, kind: TableKind) -> Result<TableId> {
-        let id = TableId(self.reserve("tables", 1).await?.start);
+    /// Tables `names` of `kind`, the missing ones created in one transaction.
+    pub async fn tables_of(&self, names: &[&str], kind: TableKind) -> Result<Vec<TableId>> {
+        let mut ids = vec![];
+        for name in names {
+            let sql = "SELECT * FROM tables WHERE name = $1 AND dropped IS NULL";
+            match on!(self, p => query_as::<_, Table>(sql).bind(name).fetch_optional(p).await)
+                .ctx("catalog")?
+            {
+                Some(t) if t.kind == kind => ids.push(Some(t.id)),
+                Some(t) => {
+                    return Err(Error::Invalid(format!("table {name:?} is {:?}, not {kind:?}", t.kind)));
+                }
+                None => ids.push(None),
+            }
+        }
+        let missing: Vec<&str> =
+            names.iter().zip(&ids).filter(|(_, id)| id.is_none()).map(|(n, _)| *n).collect();
+        if missing.is_empty() {
+            return Ok(ids.into_iter().flatten().collect());
+        }
         let sql = "INSERT INTO tables (id, name, kind, defined) VALUES ($1, $2, $3, $4)";
-        on!(self, p => query(sql).bind(id).bind(name).bind(kind).bind(now()).execute(p).await.map(drop))
-            .ctx("catalog")?;
-        Ok(id)
+        let made: Vec<TableId> = on!(self, p => {
+            let mut tx = p.begin().await.ctx("catalog")?;
+            let n = i(missing.len() as u64);
+            let (end,) = query_as::<_, (i64,)>(COUNTER).bind("tables").bind(n).fetch_one(&mut *tx).await.ctx("catalog")?;
+            let made: Vec<TableId> = (end - n..end).map(|id| TableId(id as u64)).collect();
+            for (id, name) in made.iter().zip(&missing) {
+                query(sql).bind(*id).bind(*name).bind(kind).bind(now()).execute(&mut *tx).await.ctx("catalog")?;
+            }
+            tx.commit().await.ctx("catalog")?;
+            Ok::<_, Error>(made)
+        })?;
+        let mut made = made.into_iter();
+        Ok(ids.into_iter().map(|id| id.unwrap_or_else(|| made.next().expect("one per missing"))).collect())
+    }
+
+    /// A new table row, its id reserved in the same transaction.
+    async fn insert_table(&self, name: &str, kind: TableKind) -> Result<TableId> {
+        let sql = "INSERT INTO tables (id, name, kind, defined) VALUES ($1, $2, $3, $4)";
+        on!(self, p => {
+            let mut tx = p.begin().await.ctx("catalog")?;
+            let (end,) = query_as::<_, (i64,)>(COUNTER).bind("tables").bind(1i64).fetch_one(&mut *tx).await.ctx("catalog")?;
+            let id = TableId(end as u64 - 1);
+            query(sql).bind(id).bind(name).bind(kind).bind(now()).execute(&mut *tx).await.ctx("catalog")?;
+            tx.commit().await.ctx("catalog")?;
+            Ok(id)
+        })
     }
 
     pub async fn table_id(&self, name: &str) -> Result<Option<TableId>> {

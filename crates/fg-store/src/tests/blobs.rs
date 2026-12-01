@@ -112,7 +112,8 @@ async fn the_blobs_of_a_call_are_read_at_once_ahead_of_their_reader() -> Result<
     let fields = [("hash", hashes.clone()), ("name", hashes), ("at", Arc::new(at) as ArrayRef)];
     let cells = StructArray::try_from(fields.to_vec())?;
     let rows = RecordBatch::try_from_iter([("p", Arc::new(cells) as ArrayRef)])?;
-    (s.faults.inject(Op::Get, "", fg_testkit::Action::Block), s.faults.take_requests());
+    s.faults.inject(Op::Get, "", fg_testkit::Action::Block);
+    s.faults.take_requests();
     ahead(&store, &rows);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while s.faults.blocked() < 3 {

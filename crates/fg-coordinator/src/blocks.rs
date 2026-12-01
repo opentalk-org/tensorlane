@@ -18,7 +18,7 @@ use tokio::sync::Mutex;
 
 /// Values reserved per catalog write for jobs, generations, rounds and blocks, and file ids.
 const CHUNK: u64 = 64;
-const FILES: u64 = 4096;
+pub(crate) const FILES: u64 = 4096;
 /// The counters every submit and commit draws from: refilled together.
 const SHARED: [Counter; 4] = [Counter::Job, Counter::Gen, Counter::Round, Counter::Files];
 /// The first and the largest id block of a generation.
@@ -122,23 +122,35 @@ impl Blocks {
 
     /// `n` consecutive values of `counter`; a chunk too short for them is left unused.
     async fn take(&self, counter: Counter, n: u64) -> Result<Range<u64>> {
+        Ok(self.take_all(&[(counter, n)]).await?.remove(0))
+    }
+
+    /// `n` consecutive values of each counter: the chunks short of them, and every empty shared
+    /// counter's, are refilled in one transaction.
+    pub(crate) async fn take_all(&self, wanted: &[(Counter, u64)]) -> Result<Vec<Range<u64>>> {
         let mut chunks = self.chunks.lock().await;
-        let short = |c: &Counter, chunks: &HashMap<String, Range<u64>>| {
-            chunks.get(&c.name()).is_none_or(|r| r.end - r.start < if *c == counter { n } else { 1 })
+        let short = |(c, n): &(Counter, u64), chunks: &HashMap<String, Range<u64>>| {
+            chunks.get(&c.name()).is_none_or(|r| r.end - r.start < *n)
         };
-        if short(&counter, &chunks) {
-            let mut refill = vec![(counter.name(), counter.chunk().max(n))];
-            let others = SHARED.iter().filter(|c| **c != counter && short(c, &chunks));
-            refill.extend(others.map(|c| (c.name(), c.chunk())));
-            let names: Vec<String> = refill.iter().map(|r| r.0.clone()).collect();
-            for (name, range) in names.into_iter().zip(self.catalog.reserve_many(&refill).await?) {
-                chunks.insert(name, range);
-            }
+        let shared = SHARED.iter().filter(|c| !wanted.iter().any(|w| w.0 == **c)).map(|c| (*c, 1));
+        let refill: Vec<(String, u64)> = wanted
+            .iter()
+            .copied()
+            .chain(shared)
+            .filter(|w| short(w, &chunks))
+            .map(|(c, n)| (c.name(), c.chunk().max(n)))
+            .collect();
+        if refill.iter().any(|r| wanted.iter().any(|w| w.0.name() == r.0)) {
+            let ranges = self.catalog.reserve_many(&refill).await?;
+            chunks.extend(refill.into_iter().map(|r| r.0).zip(ranges));
         }
-        let chunk = chunks.get_mut(&counter.name()).expect("refilled");
-        let values = chunk.start..chunk.start + n;
-        chunk.start += n;
-        Ok(values)
+        let mut out = vec![];
+        for (counter, n) in wanted {
+            let chunk = chunks.get_mut(&counter.name()).expect("refilled");
+            out.push(chunk.start..chunk.start + n);
+            chunk.start += n;
+        }
+        Ok(out)
     }
 
     pub async fn job(&self) -> Result<JobId> {
@@ -239,12 +251,12 @@ pub(crate) async fn drop_writers(cx: &crate::edits::Ctx<'_>, source: &str) -> Re
 impl crate::Shared {
     /// `fg.errors`, `fg.calls` and `fg.logs`, each with a fresh block, for a gen's records (`Lease::system`).
     pub(crate) async fn system_blocks(&self) -> Result<Vec<(String, TableId, i64)>> {
-        let mut out = vec![];
-        for name in [fg_store::system::ERRORS, fg_store::system::CALLS, fg_store::system::LOGS] {
-            let t = fg_store::system::system_table(&self.catalog, name).await?;
-            out.push((name.to_owned(), t, self.blocks.block(t).await?));
-        }
-        Ok(out)
+        let names = [fg_store::system::ERRORS, fg_store::system::CALLS, fg_store::system::LOGS];
+        let tables: Vec<_> =
+            names.into_iter().zip(fg_store::system::system_tables(&self.catalog, &names).await?).collect();
+        let wanted: Vec<(Counter, u64)> = tables.iter().map(|t| (Counter::Block(t.1), 1)).collect();
+        let blocks = self.blocks.take_all(&wanted).await?;
+        Ok(tables.into_iter().zip(blocks).map(|((n, t), b)| (n.to_owned(), t, b.start as i64)).collect())
     }
 }
 

@@ -112,7 +112,7 @@ impl<'a> Column<'a> {
             let picked: Vec<usize> = group.iter().map(|i| misses[*i]).collect();
             let (batch, key, log, keys) = (&batch, keys[picked[0]], &log, &keys);
             Box::pin(async move {
-                let started = records::micros();
+                let (started, mut stats) = (records::micros(), None);
                 let got = async {
                     let lost = |e: Error| batcher::Fault::Lost(e.to_string());
                     let mut args = stamp::args(&st.params, batch, &picked).map_err(lost)?;
@@ -121,13 +121,18 @@ impl<'a> Column<'a> {
                     }
                     let call = stamp::call(&st.op, key, args);
                     let timeout = self.policy.timeout.map(|t| t * picked.len() as u32); // per row
-                    batcher::values(batcher::exchange(&self.slots, call, timeout).await?, picked.len())
+                    let replies = batcher::exchange(&self.slots, call, timeout).await?;
+                    stats = replies
+                        .iter()
+                        .rev()
+                        .find_map(|m| if let fg_model::wire::Msg::Stats(s) = m { Some(*s) } else { None });
+                    batcher::values(replies, picked.len())
                 };
                 let got = got.await;
                 let (mut log, ok) = (log.lock().unwrap(), got.is_ok());
                 let attempt = 1 + log.iter().filter(|c: &&CallRecord| c.key == key).count() as u32;
                 let rows = (picked.len(), got.as_ref().map_or(0, |((_, a), bad)| a.len() - bad.len()));
-                log.push(CallRecord { key, attempt, rows, at: (started, records::micros()), ok });
+                log.push(CallRecord { key, attempt, rows, at: (started, records::micros()), ok, stats });
                 got
             })
         };

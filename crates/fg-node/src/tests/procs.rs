@@ -90,7 +90,7 @@ async fn worker_output_is_captured_by_call_and_never_reaches_the_terminal() {
     let procs = Procs::new(vec![Launcher { lang: "t".into(), argv }], Duration::from_secs(60)).unwrap();
     let w = procs.take("t").await.unwrap();
     let logs = std::sync::Arc::new(crate::tmpdir::LeaseLogs::default());
-    w.tag.out.own(Some((logs.clone(), "op".into())));
+    w.tag.out.own((logs.clone(), "op".into()));
     let mut got = vec![];
     fg_testkit::eventually(Duration::from_secs(5), async || {
         let lines = logs.take().0;

@@ -1,6 +1,7 @@
 import json
 
 import pytest
+from conftest import start_script
 
 import fieldgraph as fg
 
@@ -51,3 +52,24 @@ def test_one_definition_in_two_projects_is_no_clash(p, tmp_path):
     assert q.sql("SELECT y FROM items").to_pylist() == [{"y": 30}]
     keys = [pr.sql("SELECT op_key FROM fg.ops WHERE name = 'shared'").to_pylist() for pr in (p, q)]
     assert keys[0] != keys[1]
+
+
+@pytest.mark.embed_only
+def test_a_process_that_dialed_the_host_takes_over_when_it_exits(tmp_path):
+    store, go, more = tmp_path / "store", tmp_path / "go", tmp_path / "more"
+    head = f"import os, time\nimport fieldgraph as fg\n\np = fg.project('h', store={str(store)!r})\n"
+    wait = "while not os.path.exists({!r}):\n    time.sleep(0.01)\n"
+    host = start_script(
+        head + 'p.table("t", [{"id": 1}])\nprint("ready", flush=True)\n' + wait.format(str(go)),
+        tmp_path / "a",
+    )
+    assert host.stdout.readline() == "ready\n"
+    body = 't = p.table("t")\nt.append([{"id": 2}])\nprint("appended", flush=True)\n' + wait.format(str(more))
+    body += 't.append([{"id": 3}])\nprint(p.sql("SELECT count(*) AS n FROM t").to_pylist()[0]["n"])\n'
+    dialer = start_script(head + body, tmp_path / "b")
+    assert dialer.stdout.readline() == "appended\n"
+    go.touch()
+    assert host.wait(timeout=30) == 0
+    more.touch()
+    out, err = dialer.communicate(timeout=60)
+    assert (dialer.returncode, out) == (0, "3\n"), err

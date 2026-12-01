@@ -326,6 +326,9 @@ pub struct WorkerState {
     pub process: u32,
     pub alive: bool,
     pub status: String,
+    /// The op an implicit `profile=` worker was sized for (it has no worker definition).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ops: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]

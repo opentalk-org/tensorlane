@@ -198,6 +198,7 @@ impl Procs {
             process: t.pid,
             alive: true,
             status: state(&t).into(),
+            ops: t.launch.op.iter().cloned().collect(),
         })
         .collect()
     }
@@ -257,7 +258,7 @@ impl Procs {
     pub fn give(&self, w: Worker) {
         match w.tag.draining.load(Relaxed) {
             true => drop(tokio::spawn(w.kill())),
-            false => (w.tag.out.own(None), self.pool.lock().unwrap().push((Instant::now(), w))).1,
+            false => self.pool.lock().unwrap().push((Instant::now(), w)),
         }
     }
 

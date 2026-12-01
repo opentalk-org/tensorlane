@@ -16,7 +16,7 @@ use fg_model::{Error, Result};
 use futures::future::try_join_all;
 use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use object_store::path::Path;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -86,16 +86,18 @@ pub(crate) async fn footer<P: Payload>(store: &Store, run: &Run, read: u64) -> R
 pub async fn lookup<P: Payload>(store: &Store, runs: &[Run], keys: &[Key]) -> Result<Vec<Option<P>>> {
     let read = try_join_all(runs.iter().map(|r| footer::<P>(store, r, WHOLE))).await?;
     let footers: Vec<&Footer> = read.iter().map(|f| f.0.as_ref()).collect();
-    let mut need: Vec<(usize, Range<u64>)> = vec![];
+    // Distinct (run, range) pairs as they come: their count is pages, not keys times runs.
+    let mut need: BTreeSet<(usize, u64, u64)> = BTreeSet::new();
     for key in keys {
         for (r, footer) in footers.iter().enumerate() {
             if let Some(page) = fg_logic::commit::page(footer, key) {
-                need.extend([(r, footer.bloom_block(key)), (r, footer.page(page))]);
+                for range in [footer.bloom_block(key), footer.page(page)] {
+                    need.insert((r, range.start, range.end));
+                }
             }
         }
     }
-    need.sort_by_key(|n| (n.0, n.1.start));
-    need.dedup();
+    let need: Vec<(usize, Range<u64>)> = need.into_iter().map(|(r, lo, hi)| (r, lo..hi)).collect();
     let fetch = need.iter().map(|(r, range)| async {
         let (run, at) = (&runs[*r], runs[*r].tail.start);
         let whole = at + range.start..at + range.end;

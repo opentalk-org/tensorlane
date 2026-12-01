@@ -100,9 +100,8 @@ impl Host {
     }
 
     /// How `op`'s workers start under a lease's `env`: its worker definition's env (built once
-    /// per machine), its `memory=`, or for an unassigned `profile=` op the sized thread pools.
-    /// `client` is the launcher's interpreter. The job's bundle, read once from `store`, goes to
-    /// the worker as `FG_BUNDLE`.
+    /// per machine) and `memory=`, else for a `profile=` op the sized pools. `client` is the
+    /// launcher's interpreter. The job's bundle, read once from `store`, is `FG_BUNDLE`.
     pub(crate) async fn launch(
         &self,
         store: &Store,
@@ -132,7 +131,8 @@ impl Host {
             (Some(d), _) => launch.memory = crate::env::bytes(&d.memory)?,
             (None, Some(profile)) => {
                 let sized = crate::budget::size(profile.parse()?, &self.limits, self.budget)?;
-                launch.memory = sized.memory;
+                let named = Some(op.name.clone()); // its implicit worker, named after it
+                (launch.memory, launch.op, launch.name) = (sized.memory, named.clone(), named);
                 launch.vars.extend(sized.env);
             }
             (None, None) => {}

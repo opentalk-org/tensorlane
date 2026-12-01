@@ -321,6 +321,27 @@ impl Intake {
     }
 }
 
+impl crate::Shared {
+    /// Takes a part from a writer; the ack follows the round that commits it.
+    pub(crate) fn publish(&self, part: Pending) -> Result<Answer, Refusal> {
+        let mut intake = self.intake.lock().unwrap();
+        let pending = intake.pending_bytes(part.part.generation) + part_bytes(&part.part);
+        let ask = crate::round::trigger(&part.part, pending, self.config.window);
+        let answer = intake.accept(part)?;
+        drop(intake);
+        if let (Answer::Queued, Some(why)) = (answer, ask) {
+            self.kick(why);
+        }
+        Ok(answer)
+    }
+
+    /// Parts waiting on these PUTs may commit now (O-R9).
+    pub(crate) fn landed(&self, stream: StreamId, l: &fg_model::wire::Landed) {
+        self.intake.lock().unwrap().landed(stream, l);
+        self.kick(crate::round::Trigger::Now);
+    }
+}
+
 /// Bytes of the files a part writes.
 pub fn part_bytes(p: &Part) -> u64 {
     p.cells.iter().map(|c| c.size).chain(p.files.iter().map(|f| f.size)).sum()

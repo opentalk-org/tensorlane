@@ -5,8 +5,8 @@
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use fg_embed::{Config, Embed};
-use fg_testkit::TempStore;
-use std::sync::Arc;
+use fg_testkit::{TempStore, eventually};
+use std::{sync::Arc, time::Duration};
 
 fn rows(ids: &[&str]) -> RecordBatch {
     let id: ArrayRef = Arc::new(StringArray::from(ids.to_vec()));
@@ -31,6 +31,7 @@ async fn one_host_per_store_by_any_path_and_a_dialer_takes_over() {
     host.define("t", rows(&["a"])).await.unwrap();
     assert_eq!(count(&other).await, 1);
     drop(host);
+    eventually(Duration::from_secs(10), async || other.link().is_lost()).await; // its tasks end
     assert_eq!(count(&other).await, 1, "a dialer whose host went reopens the store");
     assert!(other.hosts(), "and hosts it");
     other.define("t", rows(&["a", "b"])).await.unwrap();

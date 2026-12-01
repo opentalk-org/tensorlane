@@ -226,15 +226,9 @@ impl Shared {
                 self.claims.lock().unwrap().retain(|_, (j, _)| *j != job);
                 (record.status, record.finished, record.error) =
                     (JobState::Failed, Some(now()), Some(e.to_string()));
-                let _ = self.record_failure(job, &e.to_string()).await;
-                let _ = crate::blocks::defer(
-                    self,
-                    vec![(
-                        fg_store::reconcile::PROJECT,
-                        fg_store::reconcile::CatalogEdit::Job(record.clone()),
-                    )],
-                )
-                .await;
+                if let Err(lost) = self.record_failed(&record).await {
+                    return Err(Error::Failed(format!("{e} (its failure was not recorded: {lost})")).into());
+                }
                 return Err(e.into());
             }
         };
@@ -250,7 +244,7 @@ impl Shared {
         }
         let open = grants.iter().map(Vec::len).sum();
         let (since, meters) = (std::time::Instant::now(), BTreeMap::new());
-        let run = Run { record, counts: BTreeMap::new(), open, ops, since, meters };
+        let run = Run { record, counts: BTreeMap::new(), open, ops, since, meters, restarts: 0 };
         self.runs.lock().unwrap().insert(job, run);
         for group in grants {
             let leases = group.into_iter().map(|(lease, ids)| {

@@ -161,7 +161,7 @@ impl Actor {
         };
         let (mut attempt, started) = (1, crate::records::micros());
         let (reply, state) = loop {
-            match flushing(self.attempt(seq, &method, &args), sink).await? {
+            match self.attempt(seq, &method, &args).await {
                 Ok((Err(_), _)) if attempt < self.op.exec.retries => attempt += 1,
                 Ok(reply) => break reply,
                 Err(_) => {
@@ -177,7 +177,7 @@ impl Actor {
         };
         let error = reply.as_ref().err().map(|e| e.to_string());
         let (key, at, ok) = (self.chain.call_key, (started, crate::records::micros()), error.is_none());
-        let call = crate::records::CallRecord { key, attempt, rows: (1, 1), at, ok };
+        let call = crate::records::CallRecord { key, attempt, rows: (1, 1), at, ok, stats: None };
         let args_of = crate::records::CallArgs::of(&[]);
         if let Some(calls) = crate::records::calls(&self.op, &args_of, &[call])? {
             sink.put(Out::Calls(calls));

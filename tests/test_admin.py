@@ -1,8 +1,13 @@
 """Operations views: fg.edges, progress, diagrams and the status commands (MVP 5)."""
 
+import os
+import signal
+import tempfile
 import time
+from pathlib import Path
 
 import pytest
+from conftest import FG, wait_until
 from test_cache import column, table
 
 import fieldgraph as fg
@@ -93,3 +98,77 @@ def test_profile_never_changes_keys_and_explicit_workers_win(p):
     t["b"] = fg.op(sized, name="io", profile="io")(t.x * 2)
     assert p.run(t.b).wait(30).status == "succeeded"
     assert column(p, "SELECT count(DISTINCT process) FROM fg.workers WHERE name = 'one'") == [1]
+
+
+def with_secret(x: int, key: str) -> int:
+    return x
+
+
+def test_preflight_fails_before_launch(p, tmp_path):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(with_secret)(t.x, fg.secret("never-set"))
+    started = time.monotonic()
+    with pytest.raises(ValueError, match="never-set"):
+        p.run(t.y)
+    assert time.monotonic() - started < 1, "a missing secret fails before any lease"
+    assert column(p, "SELECT count(*) FROM fg.workers") == [0], "no worker started"
+    gone = tmp_path / "env-removed"
+    p.worker("w", ops=["sized"], env=str(gone))
+    t["z"] = fg.op(sized)(t.x)
+    with pytest.raises(ValueError, match="env-removed"):
+        p.run(t.z)  # at preflight, not as a job that fails installing the env
+
+
+def hog(x: int, log: str) -> int:
+    with open(log, "a") as f:
+        f.write(f"{os.getpid()}\n")
+    ballast = bytearray(400 << 20)  # 400 MB against memory="200MB"
+    time.sleep(5)
+    return len(ballast)
+
+
+@pytest.mark.cluster_only
+def test_memory_is_enforced_without_writable_cgroups(p, cluster, tmp_path):
+    cluster.signal("node-b", signal.SIGKILL)  # back with a budget; test hosts have no writable cgroup
+    env = cluster.env("node-b", FG_STORE=cluster.store)
+    cluster.spawn("node-b", [FG, "node", "--connect", cluster.nodes, "--memory", "2GB"], env)
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(hog)(t.x, str(tmp_path / "pids"))
+    p.worker("small", ops=[hog], memory="200MB", hosts="node-b")
+    assert p.run(t.y).wait(60).status == "failed"
+    [error] = column(p, "SELECT error_type FROM fg.errors")
+    assert error == "MemoryError", "the monitor killed the worker tree over memory="
+
+
+def tmpdir_then_wait(x: int, gate: str, dirs: str) -> int:
+    with open(dirs, "a") as f:
+        f.write(tempfile.gettempdir() + "\n")  # the call's own directory
+    while not os.path.exists(gate):
+        time.sleep(0.05)
+    if x == 0:
+        os.kill(os.getpid(), signal.SIGKILL)  # a worker that dies mid-call
+    return x
+
+
+def test_call_temp_dirs_are_removed_after_cancel_and_worker_death(p, tmp_path, request):
+    held = []
+    for x, name in ((0, "dies"), (1, "cancelled")):
+        gate, dirs = tmp_path / f"gate-{x}", tmp_path / f"dirs-{x}"
+        t = p.table(name, [{"id": "a", "x": x}])
+        t["y"] = fg.op(tmpdir_then_wait)(t.x, str(gate), str(dirs))
+        job = p.run(t.y)
+        wait_until(lambda dirs=dirs: dirs.exists() and dirs.read_text())
+        held.append(Path(dirs.read_text().split()[0]))
+        assert held[-1].is_dir(), "an active call keeps its dir"
+        if x == 0:
+            gate.touch()  # its worker dies: the dir goes with its call
+        else:
+            job.cancel()
+            job.wait(30)
+        wait_until(lambda d=held[-1]: not d.exists(), 30)
+    if p._cluster:  # what a node left behind goes when it starts again
+        orphan = held[0].parent / "call-orphan"
+        orphan.mkdir()
+        for node in ("node-a", "node-b"):
+            request.getfixturevalue("cluster").restart(node)
+        wait_until(lambda: not orphan.exists(), 30)

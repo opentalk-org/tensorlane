@@ -26,6 +26,7 @@ from robust_shapes import (
     rows,
     rows_of,
     scripted,
+    why,
     xs_of,
 )
 
@@ -80,12 +81,13 @@ def test_redefined_arguments_recompute(p, shape, tmp_path):
     for old, new in (("x", "y"), ("z", "x"), ("y", "z")):  # swaps x and z
         t.rename(old, new)
     out = m.build(p, t)
-    assert out.run().status == "succeeded"
+    assert out.run().status == "succeeded", out.why()
     assert bag(out.values()) == expect(m, shape, [100 + x for x in range(N)])
     if shape == "row":  # the same op over swapped, then omitted arguments
         for args, want in (((t.x, t.z), lambda r: two(r["x"], r["z"])), ((t.x,), lambda r: two(r["x"]))):
             t["two"] = fg.op(two)(*args)
-            assert p.run(t.two).wait(60).status == "succeeded"
+            job = p.run(t.two).wait(60)
+            assert job.status == "succeeded", why(p, job)
             for r in rows_of(p, "t"):
                 assert r["two"] == want(r), args
 
@@ -112,7 +114,7 @@ def test_edits_keep_row_identity(p, shape, tmp_path):
             if r["_id"] in before and r["_id"] not in touched:
                 assert r["_pos"] == before[r["_id"]], (label, r["_id"])
         out = m.build(p, t)
-        assert out.run().status == "succeeded", label
+        assert out.run().status == "succeeded", (label, out.why())
         assert bag(out.values()) == expect(m, shape, xs_of(p, t)), label
         ids = [r["_id"] for r in rows_of(p, out.table.name)]
         assert len(set(ids)) == len(ids), (label, ids)
@@ -141,7 +143,7 @@ def test_values_type_alike_as_literal_and_op_output(p, shape, tmp_path):
         out = m.build(p, t, f"o_{kind}")
         job = out.run(120)
         if job.status != "succeeded":
-            bad.append(f"{kind}: {job.status}")
+            bad.append(f"{kind}: {out.why()}")
             continue
         if not isinstance(out, Calls):
             want = p.sql(f'SELECT v FROM "l_{kind}" LIMIT 0').to_arrow().schema.field("v").type
@@ -186,7 +188,7 @@ def test_one_host_per_store_across_processes(opener, shape, store, name, mode, t
     m = load(tmp_path, shape, G1)
     t = p.table("t")
     out = m.build(p, t)
-    assert out.run().status == "succeeded"
+    assert out.run().status == "succeeded", out.why()
     assert bag(out.values()) == expect(m, shape, xs_of(p, t))
 
 
@@ -239,7 +241,7 @@ def test_schema_evolves_by_redefinition(p, shape, tmp_path):
     for label, literal in redefinitions.items():
         t = p.table("t", literal)
         out = m.build(p, t)
-        assert out.run().status == "succeeded", label
+        assert out.run().status == "succeeded", (label, out.why())
         got = rows_of(p, "t")
         computed = {"o", "o_w"}
         user = []
@@ -279,7 +281,7 @@ def test_invalid_definitions_fail_at_definition(p, shape, tmp_path):
     assert bad == []
     assert [r["x"] for r in rows_of(p, "t")] == list(range(N))  # nothing poisoned
     out = m.build(p, p.table("t"))
-    assert out.run().status == "succeeded"
+    assert out.run().status == "succeeded", out.why()
     assert bag(out.values()) == expect(m, shape, range(N))
 
 
@@ -305,9 +307,9 @@ def test_every_failed_job_records_its_cause(p, shape, tmp_path):
         out = load(tmp_path, shape, g).build(p, t, f"e{i}")
         job = out.run()
         if g == FAILING["raise"] and isinstance(out, Calls):
-            assert "bad row 2" in str(out.error)
+            assert "bad row 2" in str(out.error), out.why()
         elif g == FAILING["raise"]:
-            assert job.status in ("partial", "failed")
+            assert job.status in ("partial", "failed"), out.why()
             messages = p.sql(f"SELECT message FROM fg.errors WHERE job = '{job.id}'").to_pylist()
             assert any("bad row 2" in r["message"] for r in messages), messages
     if shape == "batch":  # a batch of the wrong length or type fails its rows with the reason
@@ -324,7 +326,7 @@ def test_reads_match_the_schema_oracle(p, shape, tmp_path):
     m = load(tmp_path, shape, 'def g(x):\n    return {"a": x, "b": {"c": x}}\n')
     t = p.table("Tin", rows())
     out = m.build(p, t, "Out")
-    assert out.run().status == "succeeded"
+    assert out.run().status == "succeeded", out.why()
     for table in {"Tin", out.table.name}:
         cols = p.sql(f'SELECT * FROM "{table}"').to_arrow().schema.names
         oracle = p.sql("SELECT columns FROM fg.tables WHERE name = $1", [table]).to_pylist()
@@ -373,4 +375,4 @@ def test_errors_name_the_cause_without_internals(p, shape, tmp_path, capfd):
     for text in seen:
         leaks.extend(INTERNAL.findall(text))
     assert leaks == [], seen
-    assert job.status in ("partial", "failed")
+    assert job.status in ("partial", "failed"), out.why()

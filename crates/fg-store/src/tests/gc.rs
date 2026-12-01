@@ -100,9 +100,10 @@ async fn sweep_keeps_what_kept_versions_name() -> Result<()> {
     }
     let versions = catalog.versions(t).await?;
     let keep_all = GcPlan { before: 0, ..Default::default() };
-    assert!(removable(t, &versions, &keep_all).is_empty(), "all inside the retention window");
+    assert!(removable(t, &versions, &keep_all, false).is_empty(), "all inside the retention window");
     let reading = GcPlan { before: i64::MAX as u64, reading: vec![(t, 2)], ..Default::default() };
-    assert_eq!(removable(t, &versions, &reading), [1, 3, 4], "the head and read versions stay");
+    assert_eq!(removable(t, &versions, &reading, false), [1, 3, 4], "the head and read versions stay");
+    assert_eq!(removable(t, &versions, &reading, true), [1, 3, 4, 5], "a dropped table keeps no head");
     s.faults.take_requests();
     let plan = GcPlan { before: i64::MAX as u64, ..Default::default() };
     let report = sweep(&store, &catalog, &plan).await?;
@@ -199,6 +200,6 @@ fn gc_eligibility_table() {
         ),
     ];
     for (what, plan, want) in cases {
-        assert_eq!(removable(t, &versions, &plan), want, "{what}");
+        assert_eq!(removable(t, &versions, &plan, false), want, "{what}");
     }
 }

@@ -1,0 +1,281 @@
+"""Hygiene across suites (docs/tests.md, "Behaviour categories"). Loaded with `-p test_hygiene` and
+`FG_HYGIENE=<report>`, this module is also a pytest plugin: after every test of a suite it records
+leaked processes, descriptors, temp entries and writes outside the test's HOME, and it records every
+exception a public fieldgraph call raises. The tests run other suites under it."""
+
+import functools
+import inspect
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+import fieldgraph as fg
+from fieldgraph import _native
+
+REPORT = os.environ.get("FG_HYGIENE")
+TESTS = Path(__file__).parent
+LEAK_SUITES = ["test_cache.py", "test_tables.py", "test_conformance.py"]
+ERROR_SUITES = [
+    "test_tables.py",
+    "test_sql.py",
+    "test_robustness.py",
+    "test_project.py",
+    "test_properties.py::test_every_public_name_is_exercised_and_validated",
+]
+INTERNALS = re.compile(
+    r"panicked|\.rs:\d|RUST_BACKTRACE|::unwrap|Traceback|\b(Some|Ok|Err)\(|__fg_|0x[0-9a-f]{8}|"
+    r"Invalid argument error|Arrow error|Lance error|Internal error|object_store|tokio|sqlx"
+)
+ALLOWED = (
+    TypeError,
+    ValueError,
+    AttributeError,
+    KeyError,
+    LookupError,
+    TimeoutError,
+    fg.RecipeConflict,
+    fg.VersionGone,
+    fg.PermissionDenied,
+    getattr(_native, "FieldgraphError", ValueError),
+)
+
+
+def children(root: int) -> set[int]:
+    """Live descendants of `root` (from /proc)."""
+    parent = {}
+    for d in Path("/proc").iterdir():
+        try:
+            stat = (d / "stat").read_text()
+            fields = stat[stat.rindex(")") + 2 :].split()
+            if d.name.isdigit() and fields[0] != "Z":
+                parent[int(d.name)] = int(fields[1])
+        except (OSError, ValueError):
+            continue
+    out, frontier = set(), {root}
+    while frontier:
+        frontier = {pid for pid, pp in parent.items() if pp in frontier} - out
+        out |= frontier
+    return out
+
+
+def descriptors() -> list[str]:
+    out = []
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            out.append(os.readlink(f"/proc/self/fd/{fd}"))
+        except OSError:
+            continue
+    return sorted(re.sub(r"\[\d+\]", "", t) if t.startswith(("socket:", "pipe:")) else t for t in out)
+
+
+def state() -> dict:
+    return {
+        "processes": sorted(children(os.getpid())),
+        "descriptors": descriptors(),
+        "shm": sorted(os.listdir("/dev/shm")),
+        "tmp": sorted(os.listdir(tempfile.gettempdir())),
+        "outside home": sorted(str(f) for f in Path(os.environ["HOME"]).rglob("*")),
+    }
+
+
+def leaks(before: dict, after: dict) -> dict:
+    out = {}
+    for k, had in before.items():
+        extra = list(after[k])
+        for item in had:
+            if item in extra:
+                extra.remove(item)
+        if extra:
+            out[k] = extra[:10]
+    return out
+
+
+if REPORT:
+
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_protocol(item, nextitem):
+        before = state()
+        yield
+        end, found = time.monotonic() + 3, leaks(before, state())
+        while found and time.monotonic() < end:  # processes and files may take a moment to go
+            time.sleep(0.05)
+            found = leaks(before, state())
+        record({"kind": "leak", "test": item.nodeid, "leaks": found})
+
+
+def record(row: dict) -> None:
+    with open(REPORT, "a") as f:
+        f.write(json.dumps(row, default=str) + "\n")
+
+
+DEPTH = threading.local()
+
+
+def recorded(owner, attr: str, entry: str):
+    fn = getattr(owner, attr)
+    params = set(inspect.signature(fn).parameters) - {"self"}
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        DEPTH.n = getattr(DEPTH, "n", 0) + 1
+        try:
+            return fn(*args, **kwargs)
+        except BaseException as e:
+            if DEPTH.n == 1 and isinstance(e, Exception):
+                given = (
+                    (*args, *kwargs.values(), *vars(args[0]).values())
+                    if args and hasattr(args[0], "__dict__")
+                    else (*args, *kwargs.values())
+                )
+                names = {*kwargs, *params} | {getattr(a, "name", None) for a in given}
+                words = " ".join(a for a in given if isinstance(a, str))
+                names |= set(re.findall(r"\w+", words))
+                kind, allowed = type(e).__name__, isinstance(e, ALLOWED)
+                row = {"kind": "error", "entry": entry, "type": kind, "message": str(e), "allowed": allowed}
+                record({**row, "names": sorted(n for n in names if n)})
+            raise
+        finally:
+            DEPTH.n -= 1
+
+    setattr(owner, attr, wrapper)
+
+
+ENTRIES = {
+    fg: ["project", "op", "graph", "secret"],
+    fg.Project: [
+        "table",
+        "view",
+        "worker",
+        "run",
+        "diagram",
+        "job",
+        "drop",
+        "rename",
+        "gc",
+        "sql",
+        "get",
+        "actor",
+    ],
+    fg.Table: ["append", "update", "delete", "rename", "of", "__setitem__", "__delitem__"],
+    fg.Job: ["wait", "cancel", "logs", "progress", "pin"],
+    fg.Result: ["to_arrow", "to_pandas", "to_pylist", "__iter__"],
+    fg.Batch: ["__init__"],
+}
+if os.environ.get("FG_HYGIENE_ERRORS"):
+    for owner, attrs in ENTRIES.items():
+        for attr in filter(lambda a, o=owner: hasattr(o, a), attrs):
+            recorded(owner, attr, f"{getattr(owner, '__name__', 'fg')}.{attr}")
+
+
+def suites(mode: str, report: Path, errors: bool) -> list[dict]:
+    """Runs the suites under this plugin with an empty outer HOME and TMPDIR; returns the report rows."""
+    tmp = Path(tempfile.mkdtemp(prefix="fgh"))  # short: socket paths under it stay below SUN_LEN
+    home, temp = tmp / "home", tmp / "tmp"
+    home.mkdir()
+    temp.mkdir()
+    env = {**os.environ, "HOME": str(home), "TMPDIR": str(temp), "FG_HYGIENE": str(report)}
+    env |= {"FG_HYGIENE_ERRORS": "1"} if errors else {}
+    names = ERROR_SUITES if errors else LEAK_SUITES
+    env["PYTHONPATH"] = os.pathsep.join([str(TESTS), env.get("PYTHONPATH", "")])
+    cmd = [sys.executable, "-m", "pytest", "-q", "-n", "4", "-p", "test_hygiene", "--modes", mode]
+    cmd += ["--basetemp", str(tmp / "base"), "-p", "no:cacheprovider", *(str(TESTS / s) for s in names)]
+    proc = subprocess.Popen(
+        cmd, cwd=tmp, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True
+    )
+    try:
+        proc.wait(timeout=95)  # a partial report still shows what leaked
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return [json.loads(line) for line in report.read_text().splitlines()] if report.exists() else []
+
+
+def test_nothing_leaks_after_any_test(p, mode, tmp_path):
+    rows = suites(mode, tmp_path / "report.jsonl", errors=False)
+    assert len(rows) > 20, "the suites ran under the leak check"
+    found = [f"{r['test']}: {r['leaks']}" for r in rows if r["leaks"]]
+    assert not found, f"{len(found)} of {len(rows)} tests leak:\n" + "\n".join(found[:20])
+
+
+def test_error_text_is_actionable_everywhere(p, mode, tmp_path):
+    rows = suites(mode, tmp_path / "report.jsonl", errors=True)
+    errors = [r for r in rows if r["kind"] == "error"]
+    assert errors, "the suites raised errors through public calls"
+    bad = []
+    for r in errors:
+        words = set(re.findall(r"\w+", r["message"]))
+        why = [
+            "type not in errors.md" if not r["allowed"] else "",
+            "internals" if INTERNALS.search(r["message"]) else "",
+            "names nothing it was given" if not words & set(r["names"]) else "",
+        ]
+        if any(why):
+            bad.append(f"{r['entry']} {r['type']} ({', '.join(w for w in why if w)}): {r['message'][:300]}")
+    assert not bad, f"{len(bad)} of {len(errors)} errors:\n" + "\n".join(sorted(set(bad))[:30])
+
+
+# ── soak ────────────────────────────────────────────────────────────────────────
+
+SOAK_SECONDS = 300
+
+
+def rss_and_files(pids: set[int]) -> tuple[int, int]:
+    rss = files = 0
+    for pid in pids:
+        try:
+            rss += int(Path(f"/proc/{pid}/statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+            files += len(os.listdir(f"/proc/{pid}/fd"))
+        except OSError:
+            continue
+    return rss, files
+
+
+@pytest.mark.soak
+def test_long_follow_run_stays_flat(p, request, record_property):
+    from conftest import wait_until
+    from programs import Projects, affine
+
+    projects = Projects(request)
+    q, _ = projects.new()
+    t = q.table("t", [{"id": f"r{i}", "x": i % 10} for i in range(10)])
+    t["y"] = fg.op(affine)(t.x, 2, 1, "")
+    job = q.run(t.y, follow=True)
+    roots = {os.getpid(), *(c.pid for c in projects.cluster.spawned)} if projects.cluster else {os.getpid()}
+    samples, start, n = [], time.monotonic(), 10
+    try:
+        while time.monotonic() - start < SOAK_SECONDS:
+            t.append([{"id": f"r{n}", "x": n % 10}])
+            if n % 5 == 0:
+                t.update(f"r{n - 7}", x=(n + 3) % 10)
+            sent = time.monotonic()
+            done = f"SELECT count(*) AS n FROM t WHERE _id = 'r{n}' AND y IS NOT NULL"
+            wait_until(lambda done=done: q.sql(done).to_pylist()[0]["n"], deadline=30)
+            pids = set().union(*(children(r) | {r} for r in roots))
+            samples.append((time.monotonic() - start, time.monotonic() - sent, *rss_and_files(pids)))
+            n += 1
+    finally:
+        job.cancel()
+    first = [s for s in samples if 30 <= s[0] < 90]
+    last = [s for s in samples if s[0] >= SOAK_SECONDS - 60]
+
+    def mean(rows, i):
+        return sum(r[i] for r in rows) / len(rows)
+
+    summary = {k: (mean(first, i), mean(last, i)) for i, k in ((1, "lag_s"), (2, "rss"), (3, "files"))}
+    record_property("soak", json.dumps({"rows": n, **summary}))
+    assert job.status in ("running", "cancelled") and len(samples) > 100, (job.status, len(samples))
+    assert summary["rss"][1] <= 1.25 * summary["rss"][0] + 50e6, summary
+    assert summary["files"][1] <= summary["files"][0] + 20, summary
+    assert summary["lag_s"][1] <= 2 * summary["lag_s"][0] + 1, summary

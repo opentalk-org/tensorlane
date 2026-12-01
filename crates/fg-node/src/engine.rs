@@ -186,7 +186,7 @@ impl Node {
             Publisher::new(lease.generation, lease.table, publish(lease.table).await?, outbox.clone());
         p.notice(&lease.state.files.iter().map(|f| f.id).collect::<Vec<_>>());
         p.probed(lease.heads.iter().find(|h| h.1 == lease.table).and_then(|h| h.2).unwrap_or(0));
-        p.probe = crate::sink::Probe::of(&self.store, &lease);
+        p.probe = crate::sink::Probe::of(&self.store, &lease, &ir.graph);
         p.index = lease.options.index.clone();
         p.errors_to = records_to(&lease, fg_store::system::ERRORS);
         let ms = |a: &AtomicU64| Duration::from_millis(a.load(Relaxed));

@@ -220,7 +220,10 @@ pub(crate) fn worker_rows(
     let node = n.hello.as_ref().map_or_else(String::new, |h| h.node.clone());
     let row = |w: &fg_model::wire::WorkerState, alive: bool| {
         let def = defs.iter().find(|d| d.name == w.name);
-        let ops: Vec<&str> = def.map(|d| d.ops.iter().map(|o| o.op.as_str()).collect()).unwrap_or_default();
+        let ops: Vec<&str> = def.map_or_else(
+            || w.ops.iter().map(String::as_str).collect(),
+            |d| d.ops.iter().map(|o| o.op.as_str()).collect(),
+        );
         let status = match (alive, w.status.as_str()) {
             (false, _) => "exited",
             (true, "idle" | "running" | "draining") => "running",

@@ -26,11 +26,11 @@ SHAPED = Program(COLUMNS.rows, COLUMNS.stages, ("expand", "stream", "view"), 3)
 
 class Faulty:
     """Wraps the moto S3 app: counts the GETs and PUTs of a window and fails or stalls the `at`th
-    (`503` once, `outage` from it on until `heal`, `stall` holds it 2 s)."""
+    (`503` once, `outage`: every request fails for 3 s from it on, `stall` holds it 2 s)."""
 
     def __init__(self, s3: S3):
         self.app, s3.server.app = s3.server.app, self
-        self.log, self.at, self.how, self.down = None, -1, "", False
+        self.log, self.at, self.how, self.down = None, -1, "", 0.0
 
     def __call__(self, environ, start_response):
         kind = s3_kind(environ["REQUEST_METHOD"], environ.get("QUERY_STRING", ""))
@@ -38,12 +38,12 @@ class Faulty:
         if self.log is not None and kind in "GP" and not any(s in path for s in PERIODIC):
             self.log.append(f"{kind} {path}")
             if len(self.log) - 1 == self.at:
-                self.down = self.how == "outage"
+                self.down = time.monotonic() + 3 if self.how == "outage" else 0.0
                 if self.how == "503":
                     return self.fail(start_response, "503 Slow Down", "SlowDown")
                 if self.how == "stall":
                     time.sleep(2)  # the store's latency, not a wait for a condition
-        if self.down:
+        if time.monotonic() < self.down:
             return self.fail(start_response, "500 Internal Server Error", "InternalError")
         return self.app(environ, start_response)
 
@@ -73,13 +73,13 @@ def test_a_fault_at_every_store_write_recovers_to_fresh(p, mode, s3, tmp_path, m
 
     def trial(at: int) -> tuple[object, list[str], str]:
         q = project()
-        faults.log, faults.at, faults.how, faults.down = [], at, how, False
+        faults.log, faults.at, faults.how, faults.down = [], at, how, 0.0
         try:
             ns = go(q, prog, wait=20)
             status = "succeeded"
         except AssertionError as e:
             ns, status = None, str(e)
-        log, faults.log, faults.down = faults.log, None, False
+        log, faults.log, faults.down = faults.log, None, 0.0
         if status != "succeeded":
             ns = go(q, prog)  # the healed store: a rerun recovers
         return snapshot(q, prog, ns), log, status
@@ -134,8 +134,8 @@ def test_killing_any_process_at_any_point_recovers(p, request, tmp_path, extras)
         at=st.integers(0, 4),
     )
     def check(prog, victim, at):
-        q, store = projects.new()
-        ctl, open_line = projects.ctl(), projects.open_line(q, store)
+        name, store = projects.place()  # the client opens it first: in embed mode it hosts the store
+        ctl, open_line = projects.ctl(), projects.open_line(name, store)
         hold = prog.rows[at % len(prog.rows)][1]
         tag = prog.stages[0].kind if prog.stages else extras[0]
         Path(ctl, "hold").write_text(f"{tag}:{hold}")
@@ -146,6 +146,7 @@ def test_killing_any_process_at_any_point_recovers(p, request, tmp_path, extras)
         try:
             wait_until(lambda: Path(ctl, "held").exists() or client.poll() is not None, deadline=60)
             assert client.poll() is None, f"the client ended before the kill point: {client.stderr.read()}"
+            q, _ = projects.open(name, store)
             before = set(rows(q, "SELECT _id, x FROM t ORDER BY _pos"))
             if victim == "client":
                 client.kill()
@@ -155,7 +156,7 @@ def test_killing_any_process_at_any_point_recovers(p, request, tmp_path, extras)
                 projects.cluster.restart(victim)
             Path(ctl, "gate").touch()
             client.communicate(timeout=90)
-            again = projects.cluster.project(q.name) if victim == "server" else q
+            again, _ = projects.open(name, store)  # reopening: the next opener hosts a local store
             assert before <= set(rows(again, "SELECT _id, x FROM t ORDER BY _pos")), "committed rows survive"
             assert snapshot(again, prog, go(again, prog, ctl)) == oracle(prog)
         finally:
@@ -267,7 +268,7 @@ def test_concurrent_clients_are_serializable(p, request, tmp_path):
         t["y"] = fg.op(__import__("programs").affine)(t.x, 2, 1, "")
         assert q.run(t.y).wait(60).status == "succeeded"
         gate, env = tmp_path / f"gate-{uuid.uuid4().hex[:6]}", {"PYTHONPATH": str(Path(__file__).parent)}
-        line = projects.open_line(q, store)
+        line = projects.open_line(q.name, store)
         procs = [
             start_script(
                 CLIENT.format(open_line=line, gate=str(gate), ops=c), tmp_path / f"c{n}-{gate.name}", env

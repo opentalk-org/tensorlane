@@ -752,6 +752,7 @@ Every mechanism of core-model §1.1 has one owner. The files are in §7.1.
 - **Build trap.** earlyoom kills the opt-3 `lance` compile at full parallelism on 21 GB machines: build cold with `-j 2`. Never build `fg-deps-dylib` by `--manifest-path` (it makes its own lock file and target).
 
 - **System ops (C, MVP 5).** Compaction and index builds are `compact <table>` jobs, one `Work::System(Compact)` lease each, scheduled after every edit, round and lease end (`system::maintain`; a bounded `due` set holds tables whose leases ended).
+- **O-R9 gate in the closure.** A part's `pending` files are its own unmet deps, and a pack is provided (and marked committed) only once landed, so its readers wait too. `Landed` clears the files from the part.
 - **A compaction yields when it commits** if a user lease covers its fragments, a job planning on its table has claimed it, the files on its fragments changed, or an edit or restore committed since its head. Its parts are dropped and it ends Cancelled, not Failed, and is scheduled again once the table is free. The edit rule is interim, until a compaction carries later deletes (S-data). Known gap: Job-kind voids (refresh, set_view) are not yet seen.
 - **Replan on stale.** `submit` checks, under the table locks after its claim, that no fragment it planned on has retired since; if one has, it plans again.
 - **Ended-job progress** stays in coordinator memory for the last 256 jobs (lost on restart). `Job.progress` leads with the 8 contract columns, then total, rates, ETA and status.

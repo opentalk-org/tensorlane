@@ -3,7 +3,7 @@ use crate::chain::Stream;
 use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray, Int64Array, LargeBinaryArray};
 use arrow_array::{cast::AsArray, types::Int64Type};
 use fg_logic::ir::OpSpec;
-use fg_model::ids::{FileId, Key, Pos, TableId};
+use fg_model::ids::{FileId, Key, Pos, PosRange, TableId};
 use fg_model::record::ChainKind;
 use fg_model::wire::{ActorCall, CallStats, Checkpoint, Init, Mark, Pass, Return, Yield};
 use futures::future::BoxFuture;
@@ -201,6 +201,54 @@ async fn run(
     }
     r.finish(&mut s).await.unwrap(); // ends the input
     s
+}
+#[tokio::test]
+async fn an_edit_of_a_row_the_open_link_read_restarts_the_call_with_the_edited_row() {
+    let (w, mut s) = (Arc::new(Worker::default()), Sunk::default());
+    let mut r = Range::new(spec(0, false), w.clone(), Start::default());
+    let ys =
+        |s: &Sunk| s.0.iter().map(|b| b.column(0).as_primitive::<Int64Type>().value(0)).collect::<Vec<_>>();
+    r.feed(Event::Rows { input: 0, batch: rows(&[1]), file: FileId(101) }, &mut s).await.unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while ys(&s).is_empty() {
+        assert!(Instant::now() < end, "row 1 not answered");
+        (r.replies(&mut s, None).await.unwrap(), tokio::task::yield_now().await);
+    }
+    let gone = [PosRange { lo: Pos(vec![0, 1]), hi: Pos(vec![0, 1]).successor() }];
+    r.edited(0, &[PosRange { lo: Pos(vec![0, 5]), hi: None }]).unwrap(); // not read yet: nothing
+    assert!(r.edits.is_empty());
+    r.edited(0, &gone).unwrap();
+    let edited = rows(&[1]);
+    let edited = RecordBatch::try_new(edited.schema(), {
+        let mut c = edited.columns().to_vec();
+        c[0] = Arc::new(Int64Array::from(vec![7]));
+        c
+    })
+    .unwrap();
+    r.feed(Event::Rows { input: 0, batch: edited, file: FileId(102) }, &mut s).await.unwrap();
+    r.round(&mut s).await.unwrap();
+    r.finish(&mut s).await.unwrap();
+    assert_eq!(ys(&s), [10, 70], "the call ran again over the edited row");
+    assert_eq!(s.outs("Void").len(), 1, "the old call's row is voided");
+    assert_eq!(w.0.lock().unwrap().len(), 2);
+}
+#[tokio::test]
+async fn a_failed_rank_ends_its_lease_instead_of_retrying_in_its_process() {
+    let (w, mut s) = (Arc::new(Worker(Mutex::default(), Some(1), 1, false)), Sunk::default());
+    let mut spec = spec(3, false);
+    spec.kind = ChainKind::Group;
+    let mut r = Range::new(spec, w.clone(), Start::default());
+    r.feed(Event::Rows { input: 0, batch: rows(&[1]), file: FileId(101) }, &mut s).await.unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    let e = loop {
+        assert!(Instant::now() < end, "the rank's death is seen");
+        match r.replies(&mut s, None).await {
+            Ok(_) => tokio::task::yield_now().await,
+            Err(e) => break e,
+        }
+    };
+    assert!(matches!(e, Error::Transient(_)), "{e}");
+    assert_eq!(w.0.lock().unwrap().len(), 1, "no second attempt in this lease");
 }
 #[tokio::test]
 async fn range_driver_closes_links_and_restarts_after_one() {

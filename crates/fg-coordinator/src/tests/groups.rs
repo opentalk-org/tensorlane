@@ -55,6 +55,37 @@ async fn count_member_fences_its_group() {
 }
 
 #[tokio::test]
+async fn a_rank_that_fails_restarts_its_group_up_to_the_ops_retries() {
+    use fg_model::wire::{Ended, ErrorKind, Failure, Outcome};
+    let (c, _store) = coordinator().await;
+    let job = run(&c).await;
+    let first = c.0.fleet.lock().unwrap().waiting.pop_front().unwrap().remove(0);
+    let ids = c.0.intake.lock().unwrap().grant(first.generation).unwrap().clone();
+    let ranks = c.0.ranks(first, ids, 2).await.unwrap();
+    for (l, ids) in &ranks[1..] {
+        c.0.intake.lock().unwrap().lease(l.generation, job, ids.clone());
+    }
+    let n = node(&c).await;
+    c.0.grant_group(ranks.into_iter().map(|r| r.0).collect()).await;
+    let (mut a, mut b) = (lease(&n).await, lease(&n).await);
+    let failed = |g| {
+        let outcome = Outcome::Failed(Failure { kind: ErrorKind::Transient, message: "rank died".into() });
+        Msg::Ended(Ended { generation: g, last: vec![], outcome })
+    };
+    for attempt in 1..3 {
+        b.0.send(failed(b.1.generation)).await.unwrap();
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), a.0.recv()).await;
+        assert!(matches!(got, Ok(Ok(Some(Msg::Fence(_))))), "attempt {attempt}: rank 0 is fenced too");
+        (a, b) = (lease(&n).await, lease(&n).await);
+        assert_eq!((a.1.region.rank, b.1.region.rank), (Some((0, 2)), Some((1, 2))), "relet together");
+        assert_ne!(a.1.region.peers, vec![String::new(); 2]);
+    }
+    b.0.send(failed(b.1.generation)).await.unwrap();
+    let (state, why) = c.0.status(job, crate::control::Wait::End).await.unwrap();
+    assert!(state == fg_model::record::JobState::Failed && why.unwrap().contains("rank died"), "3 attempts");
+}
+
+#[tokio::test]
 async fn steals_spread_to_a_joining_node_and_empty_a_removed_one() {
     let frags = |f: &[u64]| Some(f.iter().map(|i| fg_model::ids::FileId(*i)).collect::<Vec<_>>());
     let (c, _store) = coordinator().await;

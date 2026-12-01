@@ -125,7 +125,12 @@ pub(crate) async fn group(parents: &Parents, mut group: Vec<Parent>, limit: &bat
         let alone = run.handed(fresh).await.into_iter().map(|p| parent(parents, p));
         futures::future::try_join_all(alone).await.map(drop)
     };
-    let (got, rest) = tokio::join!(call(parents, &mut group, Some(&run)), rest);
+    let called = async {
+        let got = call(parents, &mut group, Some(&run)).await;
+        eprintln!("TRACE call of {} ended {:?}", group.len(), got.as_ref().map(|g| g.as_ref().map(|f| f.0)));
+        (run.end(), got).1 // also when the call fails to start
+    };
+    let (got, rest) = tokio::join!(called, rest);
     rest?;
     let (at, fault) = match got? {
         None => return Ok(limit.timed(group.len(), started.elapsed())),
@@ -165,23 +170,23 @@ async fn parent(parents: &Parents, p: Parent) -> Result<()> {
 /// A parent running this long hands the parents after it in its call to calls of their own.
 const SLOW: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// Which parent of a call runs (`at`, since when), how many are still the call's (`live`), and
-/// whether it ended. The call claims a parent as the worker starts it; `handed` gives away the
+/// Which parent of a call runs (`at`, since when, once the worker took the call), how many are
+/// still the call's (`live`), and whether it ended. The call claims a parent as the worker starts it; `handed` gives away the
 /// ones after a slow parent, under the same lock, so no parent is ever both's.
 struct Running {
-    state: std::sync::Mutex<(usize, usize, tokio::time::Instant, bool)>,
+    state: std::sync::Mutex<(usize, usize, Option<tokio::time::Instant>, bool)>,
     moved: tokio::sync::Notify,
 }
 
 impl Running {
     fn new(n: usize) -> Running {
-        let state = std::sync::Mutex::new((0, n, tokio::time::Instant::now(), false));
+        let state = std::sync::Mutex::new((0, n, None, false));
         Running { state, moved: tokio::sync::Notify::new() }
     }
 
     /// The worker took the call: its first parent runs from now.
     fn started(&self) {
-        self.state.lock().unwrap().2 = tokio::time::Instant::now();
+        self.state.lock().unwrap().2 = Some(tokio::time::Instant::now());
         self.moved.notify_one();
     }
 
@@ -192,7 +197,7 @@ impl Running {
             return false;
         }
         if row > s.0 {
-            (s.0, s.2) = (row, tokio::time::Instant::now());
+            (s.0, s.2) = (row, Some(tokio::time::Instant::now()));
             self.moved.notify_one();
         }
         true
@@ -214,16 +219,17 @@ impl Running {
             if ended {
                 return vec![];
             }
-            if at + 1 >= live {
+            let Some(since) = since.filter(|_| at + 1 < live) else {
                 moved.await;
                 continue;
-            }
+            };
             tokio::select! {
                 () = moved => {}
                 () = tokio::time::sleep_until(since + SLOW) => {
                     let mut s = self.state.lock().unwrap();
                     if (s.0, s.3) == (at, false) {
                         s.1 = at + 1;
+                        eprintln!("TRACE handoff at {at} live {live}");
                         return fresh.drain(at + 1..live).map(|(row, head, tx)| Parent::new(row, head, tx)).collect();
                     }
                 }
