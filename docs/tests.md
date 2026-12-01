@@ -632,7 +632,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `postgres_keeps_every_row_of_5000_concurrent_appends` — no lost or duplicated rows.
 - `both_backends_answer_records_alike` — the same record operations (put, rows, a filtered delete, chains, system tables) give equal rows on SQLite and Postgres.
 
-### MVP 2 · Unit, Rust — 907 lines, 20 tests
+### MVP 2 · Unit, Rust — 931 lines, 21 tests
 
 `crates/fg-logic/src/tests/fence.rs` — **55 lines**
 - `fence_cascades_only_through_block_producers` (§4 #7) — a `[block, i]` consumer with a dep beyond the frontier is fenced; a consumer of a re-addressable producer is not.
@@ -912,7 +912,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `early_cutoff_rekeys_from_state_digests` — a recomputed link with an equal state digest makes the next unchanged link hit; with a different digest every later link misses; `by=` never cuts off.
 - `link_keys_and_input_digests` — the link key hashes the op key, the previous state digest and the input digest; the input digest covers stamps, cell keys, producer tags, `End` and `limit=`; stamps follow the §2 rules per writer and survive compaction.
 
-`crates/fg-coordinator/src/tests/chains.rs` — **345 lines**
+`crates/fg-coordinator/src/tests/chains.rs` — **362 lines**
 - `a_warm_rerun_of_a_returned_stream_makes_no_lease` — a stream whose chains returned after reading their inputs at today's heads is a hit (streaming.md): the rerun makes no lease and no store request; the versions its own job committed after its lease's planned head (the cells it read live, `resume::returned`) still hit, another job's runs it; an input read at an older version runs it, starting its chains at link 0; a run under another `limit=` runs it afresh, its chains stale (no link holds, not even by cutoff).
 - `a_rerun_starts_its_stored_chains_where_they_stopped` (R24) — a round stores a part's chains and links; a rerun's lease carries each stored chain of its ops with its block, `from` (after the last link of a returned chain), every stored link and `state_at` of each checkpoint.
 - `a_code_change_supersedes_the_old_keys_chains_rank_groups_too` — a lease of an op under a new key lists, in `LeaseState.stale`, the stored chains (rank group chains too) of the same op name under the old key with their rows.
@@ -937,10 +937,11 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `a_cell_reads_its_fragment_and_the_current_runs_of_its_inputs` — `files_read`: the fragment, then the shown runs of the computed columns the recipe reads (old keys and other columns not).
 - `keep_is_an_o1_key_set_alias` (§4 #44) — recording `keep=` writes one alias row; mask, coverage and probes accept the set; a miss on the new key tries the kept keys.
 
-`crates/fg-node/src/tests/batcher.rs` — **59 lines**
+`crates/fg-node/src/tests/batcher.rs` — **69 lines**
 - `packs_by_items_cost_and_wait` — a bounded window sorted by cost; `max_items`, `max_cost` and `max_wait_ms`; a row op packs its rows per call.
 - `concurrency_shrinks_on_oom_and_grows_on_success` — the slot limit follows OOMs and successes.
 - `a_timed_out_call_gives_up_its_worker` — a call past its timeout fails as `TimeoutError` and its stuck worker takes no next call; a call's time (`Limit::timed`) runs from its open stream, so a cold slot's worker start never shrinks the rows per call.
+- `rows_per_call_double_at_each_cut_while_the_last_call_returned_quick` — `Limit::cut`: while the last call returned quick, each new call doubles the rows per call up to 1,024 without waiting for a call of each size to return (a quick call's time per row no longer caps the step); a call past quick stops the growth.
 
 `crates/fg-node/src/tests/flight.rs` — **250 lines**
 - `a_row_failing_inside_a_call_is_retried_alone` — a row a call reports failed goes again alone; its siblings keep the call's values.
@@ -1492,10 +1493,10 @@ From the MVP 1 hole hunt: each test is one bug class, parametrized over every op
 
 Each test checks a whole class of behaviour against an oracle instead of one case. Random programs come from `hypothesis` with a random seed and shrinking, so a failure prints a minimal program and the `@reproduce_failure` blob that replays it. Examples per case: 6 (oracle), 8 (incremental, rerun), 5 (placement).
 
-`tests/test_properties.py` — **378 lines**
+`tests/test_properties.py` — **386 lines**
 - `random_programs_match_a_plain_python_oracle` — random graphs (literal tables, 1→1, batch, expand, stream, views, joins) over random values give exactly what plain Python computes.
-- `incremental_equals_fresh` — any random sequence of append, update, delete, sync, column redefinition and rerun ends equal to the same final program run in a fresh project. The join table `u` derives from the rows, so each row edit re-syncs it in the history too, as the fresh project defines it. Fixed examples, found by random seeds: a re-synced `t` (a handle defining no columns) listed after a delete, and a redefined last column feeding `kids` and `j`.
-- `rerun_is_all_hits` — after any random program, a second run executes 0 calls and makes no store writes, `_catalog/edits/` included (only locks, the catalog database, whose transactions are tx, and its snapshots are left out). A fixed example (2 rows, one 1→1 column) keeps the seed that caught a rerun's job rows logged a second later; that race is pinned by `warm_rerun_makes_no_lease_and_no_store_request`.
+- `incremental_equals_fresh` — any random sequence of append, update, delete, sync, column redefinition and rerun ends equal to the same final program run in a fresh project. The join table `u` derives from the rows, so each row edit re-syncs it in the history too, as the fresh project defines it. Fixed examples, found by random seeds: a re-synced `t` (a handle defining no columns) listed after a delete, a redefined last column feeding `kids` and `j`, and every shape rerun after a sync and an update (its final job stayed `running`).
+- `rerun_is_all_hits` — after any random program, a second run executes 0 calls and makes no store writes, `_catalog/edits/` included (only locks, the catalog database, whose transactions are tx, and its snapshots are left out). A fixed example (2 rows, one 1→1 column) keeps the seed that caught a rerun's job rows logged a second later; that race is pinned by `warm_rerun_makes_no_lease_and_no_store_request`. A second (two 1→1 columns and a stream over `t`) keeps the seed that caught a stream's link reading `t`'s planned head while its job's cells moved it (`a_warm_rerun_of_a_returned_stream_makes_no_lease`).
 - `results_ignore_placement_and_batching` — the same program under different rows per call, worker counts for per-row and 1→N ops (a stream's `count` is a rank group that changes keys, design.md:37, so its ops get a one-process worker), memory limits, slices, index and disk-cache options and modes gives byte-equal tables and the same op keys.
 - `every_public_name_is_exercised_and_validated` — generated from `docs/api/fieldgraph.pyi`: each public function and parameter accepts its documented types and refuses others at definition time with an error naming the parameter.
 - `every_contract_example_runs` — every Python and SQL example in docs/contract/*.md and docs/design.md runs and gives its documented output.
@@ -1505,7 +1506,7 @@ Each test checks a whole class of behaviour against an oracle instead of one cas
 - `killing_any_process_at_any_point_recovers` — kill the client, a worker, a node or the server at random points of random programs; reopening and rerunning ends equal to fresh, and committed rows survive. Generated programs with an expansion always give some parent children.
 - `concurrent_clients_are_serializable` — several processes run random edits and runs on one store or cluster; the final state equals some serial order of their committed operations, and every read sees a committed version.
 
-`tests/test_hygiene.py` — **400 lines**
+`tests/test_hygiene.py` — **397 lines**
 - `nothing_leaks_after_any_test` — an autouse teardown check: no extra processes, file descriptors, temp dirs, sockets or memfds remain, and nothing is written outside the test's temp HOME, in the working dir or at the repo root; a run cut off at its deadline fails; only the process singletons of contracts §8 #36 (tokio's signal socketpair, counted as exactly two unnamed connected unix sockets; and pylance's own tokio runtime, its epoll, eventfd and signal pair, in the first test of a process that loads `lance` and starts it) may appear, once per process. Each xdist worker has its own temp dir, so one worker's running test is not another's leak.
 - `a_user_script_leaves_nothing_once_it_drops_its_project` — without the `p` fixture: a fresh interpreter twice opens a project, runs a job and drops it with the cycle collector off; the second round leaves no descriptors, threads, child processes or temp entries, and the first only the singletons of contracts §8 #36 (`lance-cpu` threads, at most one per CPU; the two-socket signal socketpair).
 - `long_follow_run_stays_flat` — a follow job under continuous appends and edits for 5 minutes keeps RSS, open files and lag flat.

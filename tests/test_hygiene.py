@@ -223,14 +223,15 @@ def recorded(owner, attr: str, entry: str):
     setattr(owner, attr, wrapper)
 
 
-ENTRIES = {
-    fg: ["project", "op", "graph", "secret"],
-    fg.Project: "table view worker run diagram job drop rename gc sql get actor".split(),
-    fg.Table: ["append", "update", "delete", "rename", "of", "__setitem__", "__delitem__"],
-    fg.Job: ["wait", "cancel", "logs", "progress", "pin"],
-    fg.Result: ["to_arrow", "to_pandas", "to_pylist", "__iter__"],
-    fg.Batch: ["__init__"],
+NAMES = {
+    fg: "project op graph secret",
+    fg.Project: "table view worker run diagram job drop rename gc sql get actor",
+    fg.Table: "append update delete rename of __setitem__ __delitem__",
+    fg.Job: "wait cancel logs progress pin",
+    fg.Result: "to_arrow to_pandas to_pylist __iter__",
+    fg.Batch: "__init__",
 }
+ENTRIES = {owner: names.split() for owner, names in NAMES.items()}
 if os.environ.get("FG_HYGIENE_ERRORS"):
     for owner, attrs in ENTRIES.items():
         for attr in filter(lambda a, o=owner: hasattr(o, a), attrs):

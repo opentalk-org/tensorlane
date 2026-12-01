@@ -144,79 +144,78 @@ impl<'a> Column<'a> {
                 }
             }
         };
-        let call = |group: Vec<usize>,
-                    run: Option<Arc<Running>>|
-         -> BoxFuture<'_, Answer<(Meta, ArrayRef)>> {
-            let picked: Vec<usize> = group.iter().map(|i| misses[*i]).collect();
-            let (batch, key, log, keys, commit) = (&batch, keys[picked[0]], &log, &keys, &commit);
-            let turn = turn.lock().unwrap().take();
-            Box::pin(async move {
-                let (started, mut stats, mut opened) = (records::micros(), None, std::time::Instant::now());
-                let got = async {
-                    let lost = |e: Error| batcher::Fault::Lost(e.to_string());
-                    let mut args = stamp::args(&st.params, batch, &picked).map_err(lost)?;
-                    if st.op.exec.batch.is_none() {
-                        args = stamp::seeded(args, picked.iter().map(|r| keys[*r])).map_err(lost)?;
-                    }
-                    let call = stamp::call(&st.op, key, args, &st.params);
-                    let at = (self.policy.timeout.map(|t| t * picked.len() as u32), turn, &mut opened);
-                    // Rows reported so far (sent in order), their type and the ones that raised.
-                    let (mut answered, mut typed, mut raised) = (0, None, vec![]);
-                    let mut seen = |m: &fg_model::wire::Msg| match (m, &run) {
-                        (fg_model::wire::Msg::Gave(k), Some(r)) => drop(r.gave(*k as usize)),
-                        (fg_model::wire::Msg::Batch(b), _) => {
-                            let from = answered;
-                            answered += b.num_rows();
-                            let live = run.as_ref().map_or(picked.len(), |r| r.live());
-                            let msg = vec![fg_model::wire::Msg::Batch(b.clone())];
-                            if let Ok(((meta, a), bad)) = batcher::values(msg, b.num_rows()) {
-                                typed = Some((meta.clone(), a.data_type().clone()));
-                                raised.extend(bad.iter().map(|(j, f)| (from + j, f.clone())));
-                                let ok: Vec<usize> = (0..b.num_rows())
-                                    .filter(|j| from + j < live && !bad.iter().any(|f| f.0 == *j))
-                                    .collect();
-                                let at: Vec<usize> = ok.iter().map(|j| picked[from + j]).collect();
-                                if let Ok(a) = take(&a, &self::rows(&ok), None) {
-                                    commit(&at, &meta, &a);
+        let call =
+            |group: Vec<usize>, run: Option<Arc<Running>>| -> BoxFuture<'_, Answer<(Meta, ArrayRef)>> {
+                let picked: Vec<usize> = group.iter().map(|i| misses[*i]).collect();
+                let (batch, key, log, keys, commit) = (&batch, keys[picked[0]], &log, &keys, &commit);
+                let turn = turn.lock().unwrap().take();
+                Box::pin(async move {
+                    let (started, mut stats, mut opened) =
+                        (records::micros(), None, std::time::Instant::now());
+                    let got = async {
+                        let lost = |e: Error| batcher::Fault::Lost(e.to_string());
+                        let mut args = stamp::args(&st.params, batch, &picked).map_err(lost)?;
+                        if st.op.exec.batch.is_none() {
+                            args = stamp::seeded(args, picked.iter().map(|r| keys[*r])).map_err(lost)?;
+                        }
+                        let call = stamp::call(&st.op, key, args, &st.params);
+                        let at = (self.policy.timeout.map(|t| t * picked.len() as u32), turn, &mut opened);
+                        // Rows reported so far (sent in order), their type and the ones that raised.
+                        let (mut answered, mut typed, mut raised) = (0, None, vec![]);
+                        let mut seen = |m: &fg_model::wire::Msg| match (m, &run) {
+                            (fg_model::wire::Msg::Gave(k), Some(r)) => drop(r.gave(*k as usize)),
+                            (fg_model::wire::Msg::Batch(b), _) => {
+                                let from = answered;
+                                answered += b.num_rows();
+                                let live = run.as_ref().map_or(picked.len(), |r| r.live());
+                                let msg = vec![fg_model::wire::Msg::Batch(b.clone())];
+                                if let Ok(((meta, a), bad)) = batcher::values(msg, b.num_rows()) {
+                                    typed = Some((meta.clone(), a.data_type().clone()));
+                                    raised.extend(bad.iter().map(|(j, f)| (from + j, f.clone())));
+                                    let ok: Vec<usize> = (0..b.num_rows())
+                                        .filter(|j| from + j < live && !bad.iter().any(|f| f.0 == *j))
+                                        .collect();
+                                    let at: Vec<usize> = ok.iter().map(|j| picked[from + j]).collect();
+                                    if let Ok(a) = take(&a, &self::rows(&ok), None) {
+                                        commit(&at, &meta, &a);
+                                    }
                                 }
                             }
-                        }
-                        _ => {}
-                    };
-                    let replies = match batcher::exchange(&self.slots, call, at, &mut seen).await {
-                        Ok(replies) => replies,
-                        // Failed after rows answered: those stand, the running row failed (an
-                        // attempt) and the rows after it go to calls of their own.
-                        Err(fault) => {
-                            let (Some(r), Some((meta, ty))) = (&run, typed) else { return Err(fault) };
-                            if fault.timed_out() {
-                                self.limit.restart();
+                            _ => {}
+                        };
+                        let replies = match batcher::exchange(&self.slots, call, at, &mut seen).await {
+                            Ok(replies) => replies,
+                            // Failed after rows answered: those stand, the running row failed (an
+                            // attempt) and the rows after it go to calls of their own.
+                            Err(fault) => {
+                                let (Some(r), Some((meta, ty))) = (&run, typed) else { return Err(fault) };
+                                if fault.timed_out() {
+                                    self.limit.restart();
+                                }
+                                let n = r.gave(answered + 1);
+                                raised.retain(|f| f.0 < n);
+                                raised.extend((answered < n).then_some((answered, fault)));
+                                return Ok(((meta, new_null_array(&ty, n)), raised));
                             }
-                            let n = r.gave(answered + 1);
-                            raised.retain(|f| f.0 < n);
-                            raised.extend((answered < n).then_some((answered, fault)));
-                            return Ok(((meta, new_null_array(&ty, n)), raised));
-                        }
+                        };
+                        stats = replies.iter().rev().find_map(|m| {
+                            if let fg_model::wire::Msg::Stats(s) = m { Some(*s) } else { None }
+                        });
+                        batcher::values(replies, run.as_ref().map_or(picked.len(), |r| r.end()))
                     };
-                    stats = replies
-                        .iter()
-                        .rev()
-                        .find_map(|m| if let fg_model::wire::Msg::Stats(s) = m { Some(*s) } else { None });
-                    batcher::values(replies, run.as_ref().map_or(picked.len(), |r| r.end()))
-                };
-                let got = got.await;
-                let ran = run.as_ref().map_or(picked.len(), |r| r.end()); // rows not handed off
-                if matches!(&got, Ok((_, bad)) if ran > 1 || bad.is_empty()) {
-                    self.limit.timed(ran, opened.elapsed()); // not a cold slot's start
-                }
-                let (mut log, ok) = (log.lock().unwrap(), got.is_ok());
-                let attempt = 1 + log.iter().filter(|c: &&CallRecord| c.key == key).count() as u32;
-                let rows = (picked.len(), got.as_ref().map_or(0, |((_, a), bad)| a.len() - bad.len()));
-                let at = (started, records::micros());
-                log.push(CallRecord { key, attempt, rows, at, ok, stats, cached: 0 });
-                got
-            })
-        };
+                    let got = got.await;
+                    let ran = run.as_ref().map_or(picked.len(), |r| r.end()); // rows not handed off
+                    if matches!(&got, Ok((_, bad)) if ran > 1 || bad.is_empty()) {
+                        self.limit.timed(ran, opened.elapsed()); // not a cold slot's start
+                    }
+                    let (mut log, ok) = (log.lock().unwrap(), got.is_ok());
+                    let attempt = 1 + log.iter().filter(|c: &&CallRecord| c.key == key).count() as u32;
+                    let rows = (picked.len(), got.as_ref().map_or(0, |((_, a), bad)| a.len() - bad.len()));
+                    let at = (started, records::micros());
+                    log.push(CallRecord { key, attempt, rows, at, ok, stats, cached: 0 });
+                    got
+                })
+            };
         let handoff = st.op.exec.batch.is_none();
         let tries = Tries { policy: &self.policy, limit: &self.limit, call: &call, done: &done, handoff };
         let called = crate::flight::attempt(groups, &tries).await;
@@ -289,9 +288,9 @@ impl<'a> Column<'a> {
         Ok(Probed { open, keys, hits })
     }
 
-    /// The rows of one call: `Limit::rows` for a row op, `max_items` for a `Batch` op.
+    /// The rows of one call: `Limit::cut` for a row op, `max_items` for a `Batch` op.
     pub(crate) fn per_call(&self) -> usize {
-        self.stage.op.exec.batch.as_ref().map_or(self.limit.rows(), |b| b.max_items.max(1) as usize)
+        self.stage.op.exec.batch.as_ref().map_or_else(|| self.limit.cut(), |b| b.max_items.max(1) as usize)
     }
 
     /// `batch` probed once, to cut into slices (`Probed::cut`).
