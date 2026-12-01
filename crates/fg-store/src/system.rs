@@ -289,8 +289,8 @@ pub async fn errors_table(catalog: &Catalog) -> Result<TableId> {
 }
 
 /// Rows of `fg.errors` from the failure records of job `job` (`_id`, `column`, `error_type`,
-/// `message`, `traceback`, as parts carry them): `op` names each record's column's op, `_pos` is
-/// `[block, i]`, and the call and attempt count are not recorded yet.
+/// `message`, `traceback`, and `call` and `attempts` where given, as parts carry them): `op` names
+/// each record's column's op and `_pos` is `[block, i]`.
 pub fn error_rows(
     records: &RecordBatch,
     job: JobId,
@@ -310,8 +310,12 @@ pub fn error_rows(
     let time =
         TimestampMicrosecondArray::from_iter_values(std::iter::repeat_n(time.0, n)).with_timezone("UTC");
     let pos: Vec<Pos> = (0..n as i64).map(|i| Pos(vec![block, i])).collect();
-    let mut columns: Vec<ArrayRef> = vec![Arc::new(job), Arc::new(ops), new_null_array(&DataType::Utf8, n)];
-    columns.push(new_null_array(&DataType::UInt32, n));
+    let given = |name: &str, t: DataType| match records.column_by_name(name) {
+        Some(c) if c.data_type() == &t => c.clone(),
+        _ => new_null_array(&t, n),
+    };
+    let mut columns: Vec<ArrayRef> = vec![Arc::new(job), Arc::new(ops), given("call", DataType::Utf8)];
+    columns.push(given("attempts", DataType::UInt32));
     for c in ["error_type", "message", "traceback"] {
         columns.push(Arc::new(column(c)?.clone()));
     }

@@ -29,8 +29,6 @@ pub(crate) const ARGS: &[(&str, &[A])] = {
         ("Sql", &[Pos("query")]),
         ("Status", &[Pos("job")]),
         ("Cancel", &[Pos("job")]),
-        ("Pin", &[Pos("job")]),
-        ("Logs", &[Pos("job"), Opt("op"), Flag("follow")]),
         ("TokenCreate", &[Opt("org"), Flag("node"), Flag("owner"), Opt("hosts"), Opt("policy")]),
         ("TokenRevoke", &[Pos("id")]),
         ("SecretSet", &[Pos("name")]),
@@ -55,7 +53,6 @@ pub(crate) const ARGS: &[(&str, &[A])] = {
         ("WorkerStop", &[Pos("name")]),
         ("Upgrade", &[Pos("version")]),
         ("Gc", &[Maybe("target")]),
-        ("Progress", &[Pos("job")]),
         ("Retry", &[Pos("job"), Flag("only-errors"), Opt("workers"), Opt("filter")]),
         ("Doctor", &[]),
         ("CacheGc", &[]),
@@ -138,9 +135,6 @@ pub(crate) fn rpc(variant: &str, m: &ArgMatches) -> Result<Rpc> {
         "Sql" => Rpc::Sql { query: req(m, "query")?, params: "null".into(), ir: None },
         "Status" => Rpc::Status { job: job()? },
         "Cancel" => Rpc::Cancel { job: job()? },
-        "Pin" => Rpc::Pin { job: job()? },
-        "Progress" => Rpc::Progress { job: job()? },
-        "Logs" => Rpc::Logs { job: job()?, op: s(m, "op"), follow: flag(m, "follow") },
         "TokenCreate" => {
             let kind = match (flag(m, "node"), flag(m, "owner")) {
                 (false, false) => TokenKind::Client,

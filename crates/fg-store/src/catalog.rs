@@ -8,6 +8,7 @@ use crate::Ctx;
 use crate::records::{Values, bind_values, upsert};
 use fg_model::fleet::{Chain, LinkRow, Pack, Run, ValueRow};
 use fg_model::ids::{FileId, JobId, Key, TableId};
+use fg_model::part::MapKind;
 use fg_model::record::{
     Args, Coverage, File, Head, Job, POSTGRES_SCHEMA, Recipe, SQLITE_SCHEMA, Table, TableKind, Time, Version,
     VersionKind,
@@ -211,16 +212,25 @@ impl Catalog {
     /// Committed, live cell runs of any table under one of `op_keys`: the runs a cache probe
     /// searches, newest first.
     pub async fn cell_runs(&self, op_keys: &[Key]) -> Result<Vec<File>> {
-        let marks: Vec<String> = (1..=op_keys.len()).map(|n| format!("${n}")).collect();
+        let n = op_keys.len();
+        if n == 0 {
+            return Ok(vec![]);
+        }
+        let marks: Vec<String> = (1..=n).map(|i| format!("${i}")).collect();
+        // A fragment holding 1→N children names its `cache:<op>` run in `extra` (JSON).
+        let like: Vec<String> = (n + 1..=2 * n).map(|i| format!("f.extra LIKE ${i}")).collect();
+        let pattern =
+            |k: &Key| format!("%{}%", serde_json::to_string(&MapKind::Cache(*k)).expect("keys serialize"));
         let sql = format!(
             "SELECT f.* FROM files f JOIN heads h ON h.table_id = f.table_id
             WHERE f.version <= h.version AND (f.retired IS NULL OR f.retired > h.version)
-            AND f.op_key IN ({}) ORDER BY f.version DESC, f.id DESC",
-            marks.join(", ")
+            AND (f.op_key IN ({}) OR {}) ORDER BY f.version DESC, f.id DESC",
+            marks.join(", "),
+            like.join(" OR ")
         );
         on!(self, p => {
             let q = op_keys.iter().fold(query_as(sqlx::AssertSqlSafe(&*sql)), |q, k| q.bind(*k));
-            q.fetch_all(p).await
+            op_keys.iter().fold(q, |q, k| q.bind(pattern(k))).fetch_all(p).await
         })
         .ctx("catalog")
     }

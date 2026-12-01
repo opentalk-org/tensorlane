@@ -249,17 +249,24 @@ def _op_row(o: Op) -> dict:
 
 class Job:
     def __init__(self, project: Project, job_id: str):
-        self._project, self.id = project, job_id
+        self._project, self.id, self._final = project, job_id, None
 
     @property
     def status(self) -> str:
-        return self._project._rt.job_status(self.id)
+        return self._final or self._ended(self._project._rt.job_status(self.id))
+
+    def _ended(self, state: str) -> str:
+        """`state`, cached on this handle once terminal: a terminal job's summary prints once."""
+        if state not in ("queued", "running"):
+            self._final = state
+        return state
 
     def __repr__(self) -> str:
         return f"Job({self.id})"
 
     def wait(self, timeout: float | None = None) -> "Job":
-        self._project._rt.wait(self.id, timeout)
+        if self._final is None:
+            self._ended(self._project._rt.wait(self.id, timeout))
         return self
 
     def cancel(self) -> None:

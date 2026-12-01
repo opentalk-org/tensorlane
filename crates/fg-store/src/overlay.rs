@@ -2,13 +2,13 @@
 //! in `_pos` order, with each computed column overlaid from its cell runs. Per offset the newest run
 //! under the recipe's key set wins (`fg_logic::order::overlay`); a failed cell, a run under another
 //! key or no run reads as null. A partition reads its columns' cell runs and its data in parallel.
-//! `col = …` and `col IN (…)` filters on `_id` or an `index=` column are pushed down (`index::hits`):
+//! `col = …`, `col IN (…)` and comparison filters on `_id` or an `index=` column are pushed down (`index::hits`):
 //! the key-map runs in the fragment tails are probed in one parallel round, and only the rows found
 //! are taken (DataFusion re-checks them).
 
 use crate::catalog::Catalog;
 use crate::cellrun_io;
-use crate::index;
+use crate::index::{self, Lookup};
 use crate::objstore::Store;
 use crate::tables::{Jobs, lance_version};
 use arrow_array::{
@@ -16,7 +16,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
-use datafusion::arrow::compute::{cast, interleave};
+use datafusion::arrow::compute::interleave;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result as DfResult};
@@ -183,12 +183,11 @@ impl OverlayTable {
         Ok(part.stream().await?.map_err(df_error).boxed())
     }
 
-    /// The live rows whose `column` is one of `values` (see `index::hits`).
-    pub(crate) async fn find(&self, column: &str, values: Vec<ScalarValue>) -> Result<index::Hits> {
+    /// The live rows whose `column` matches `lookup` (see `index::hits`).
+    pub(crate) async fn find(&self, column: &str, lookup: Lookup<Vec<ScalarValue>>) -> Result<index::Hits> {
         let Some(ds) = &self.ds else { return Ok(BTreeMap::new()) };
-        let field = self.schema.field_with_name(column)?;
-        let values = cast(&ScalarValue::iter_to_array(values).map_err(df_error)?, field.data_type())?;
-        index::hits(&self.store, self.t, ds, &self.files, column, &values).await
+        let ty = self.schema.field_with_name(column)?.data_type();
+        index::typed_hits(&self.store, self.t, ds, &self.files, column, ty, lookup).await
     }
 }
 

@@ -151,6 +151,7 @@ pub(crate) async fn run(s: &Arc<Shared>) {
         s.end_drained().await;
         return s.relet_ready(n).await;
     }
+    let settle: Vec<StreamId> = taken.iter().map(|(id, _)| *id).collect();
     let in_flight: Vec<(TableId, Vec<FileId>)> =
         taken.iter().map(|(id, ps)| (id.1, ps.iter().flat_map(|p| provides(&p.part)).collect())).collect();
     let jobs: HashMap<StreamId, JobId> = {
@@ -224,6 +225,11 @@ pub(crate) async fn run(s: &Arc<Shared>) {
             }
         }
     }
+    {
+        let mut intake = s.intake.lock().unwrap();
+        settle.into_iter().for_each(|id| intake.settle(id));
+    }
+    s.end_drained().await;
     s.relet_ready(n).await;
 }
 

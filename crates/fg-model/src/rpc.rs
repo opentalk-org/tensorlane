@@ -254,10 +254,10 @@ table! {
     "Drop" "drop" - "Drop a table, view, cache or job";
     "Status" "job_status" "status" "Show a job's state";
     "Cancel" "cancel" "cancel" "Cancel a job";
-    "Pin" "pin" "pin" "Protect a job from GC";
+    "Pin" "pin" - "Protect a job from GC";
     "GetValue" "get_value" - "Read a value";
     "GetBlob" "get_blob" - "Locate a blob";
-    "Logs" "logs" "logs" "Show a job's logs";
+    "Logs" "logs" - "Show a job's logs";
     "ActorOpen" "actor_call" - "Open an actor session";
     "ActorStop" "actor_stop" - "Stop an actor";
     "TokenCreate" - "token create" "Create a token";
@@ -272,7 +272,7 @@ table! {
     "Upgrade" - "update" "Update the cluster";
     "Gc" "gc" "gc" "Collect garbage";
     "Diagram" "diagram" - "Draw a graph";
-    "Progress" "progress" "progress" "Show a job's progress";
+    "Progress" "progress" - "Show a job's progress";
     "Retry" - "retry" "Retry a job's failures";
     "Doctor" - "doctor" "Check the cluster";
     "CacheGc" - "cache gc" "Collect a node's cache";

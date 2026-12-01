@@ -251,7 +251,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         Rpc::WorkerStop { .. } | Rpc::Upgrade { .. } => later("worker control and updates", 2),
         Rpc::Progress { job } => rows(s.progress(job).into_iter().collect()),
         Rpc::Diagram { ir } => {
-            let plan = crate::facts::plan(&s.store, &s.catalog, &s.facts, &ir).await?;
+            let plan = crate::facts::plan(&s.store, &s.catalog, &s.facts, &ir, &Default::default()).await?;
             let tables = s.catalog.tables().await?.into_iter().map(|t| t.name).collect();
             let groups = Default::default();
             let d = fg_logic::diagram::diagram(&plan.graph, &plan.selection, &plan.views, &tables, &groups);

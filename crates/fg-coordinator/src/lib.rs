@@ -225,7 +225,11 @@ async fn watch(s: Weak<Shared>) {
     loop {
         tick.tick().await;
         let Some(s) = s.upgrade().filter(|s| !s.closed.load(Relaxed)) else { return };
-        let lost = s.fleet.lock().unwrap().silence(Instant::now(), s.config.lease_ttl);
+        let (lost, quiet) = s.fleet.lock().unwrap().silence(Instant::now(), s.config.lease_ttl);
+        let rows: Vec<_> = quiet.iter().map(|h| server::node_row(h, false)).collect();
+        if !rows.is_empty() {
+            let _ = s.catalog.put(&rows).await;
+        }
         for g in &lost {
             s.fence(*g, fence::Why::Lost).await;
         }

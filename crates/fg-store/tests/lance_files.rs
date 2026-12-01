@@ -101,6 +101,7 @@ async fn index_runs_answer_eq_and_in() -> fg_model::Result<()> {
     let probed = e.s.faults.take_requests().into_iter().filter(|r| r.path.ends_with("f16.lance"));
     assert!(probed.into_iter().any(|r| run.start <= r.range.start && r.range.end <= run.end), "f16's run");
     assert_eq!(e.query("SELECT _id FROM t WHERE x IN (7, 9, 8) ORDER BY _pos").await, ["b", "d"]);
+    assert_eq!(e.query("SELECT _id FROM t WHERE x > 5 AND 9 >= x ORDER BY _pos").await, ["b", "d", "f"]);
     Ok(())
 }
 #[tokio::test]

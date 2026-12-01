@@ -9,6 +9,8 @@
 //! - Committed files per generation are a low-water id plus the ids committed above it. Ids are
 //!   used in grant order, so the ids above the low water are those of parts committed ahead of an
 //!   earlier one: at most an outbox window. No state grows with the rows or parts committed.
+//! - A generation stays open while a round holds any of its parts, even once its lease ended, so
+//!   a stop or relet never closes it under a committing round.
 
 use crate::blocks::IdGrant;
 use crate::validate::At;
@@ -87,6 +89,8 @@ struct Gen {
     streams: BTreeMap<TableId, Stream>,
     /// The last seq of each stream, once the lease ended.
     last: Option<BTreeMap<TableId, u64>>,
+    /// Streams with parts taken by a round still in flight: the gen stays open until they settle.
+    in_round: usize,
 }
 
 #[derive(Default)]
@@ -99,7 +103,17 @@ impl Intake {
     pub fn lease(&mut self, g_id: GenId, job: JobId, grant: IdGrant) {
         let files = Files { low: grant.first(), above: BTreeSet::new() };
         let streams = BTreeMap::new();
-        let g = Gen { job, fenced: false, grant, files, used: 0, asking: false, streams, last: None };
+        let g = Gen {
+            job,
+            fenced: false,
+            grant,
+            files,
+            used: 0,
+            asking: false,
+            streams,
+            last: None,
+            in_round: 0,
+        };
         self.gens.insert(g_id, g);
     }
 
@@ -209,8 +223,11 @@ impl Intake {
 
     /// Removes the first `n` pending parts of `stream`.
     pub(crate) fn take(&mut self, (g_id, table): StreamId, n: usize) -> Vec<Pending> {
-        let s = self.gens.get_mut(&g_id).and_then(|g| g.streams.get_mut(&table));
-        s.map(|s| s.pending.drain(..n).collect()).unwrap_or_default()
+        let Some(g) = self.gens.get_mut(&g_id) else { return vec![] };
+        let parts: Vec<Pending> =
+            g.streams.get_mut(&table).map(|s| s.pending.drain(..n).collect()).unwrap_or_default();
+        g.in_round += usize::from(!parts.is_empty());
+        parts
     }
 
     /// Drops the parts a fenced gen published that could not close.
@@ -229,6 +246,13 @@ impl Intake {
     }
 
     /// Puts parts a round took and did not commit back in front of their stream.
+    /// A round is done with the parts it took of stream `id`, committed or not.
+    pub(crate) fn settle(&mut self, (g_id, _): StreamId) {
+        if let Some(g) = self.gens.get_mut(&g_id) {
+            g.in_round = g.in_round.saturating_sub(1);
+        }
+    }
+
     pub(crate) fn untake(&mut self, (g_id, table): StreamId, parts: Vec<Pending>) {
         let Some(s) = self.gens.get_mut(&g_id).and_then(|g| g.streams.get_mut(&table)) else { return };
         s.pending.splice(0..0, parts);
@@ -267,7 +291,7 @@ impl Intake {
     pub fn drained(&mut self) -> Vec<(GenId, JobId)> {
         let done = |g: &Gen| {
             let committed = |(t, seq): (&TableId, &u64)| g.streams.get(t).map_or(0, |s| s.committed) >= *seq;
-            g.last.as_ref().is_some_and(|last| last.iter().all(committed))
+            g.in_round == 0 && g.last.as_ref().is_some_and(|last| last.iter().all(committed))
         };
         let ids: Vec<GenId> = self.gens.iter().filter(|(_, g)| done(g)).map(|(id, _)| *id).collect();
         ids.into_iter().map(|id| (id, self.gens.remove(&id).expect("listed").job)).collect()

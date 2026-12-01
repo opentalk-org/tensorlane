@@ -122,7 +122,7 @@ def test_system_tables_expose_frozen_columns(p, table):
     ]
 
 
-def test_fg_ops_recipes_and_calls_record_definitions(p):
+def test_fg_ops_and_recipes_record_definitions(p):
     t = p.table("t", [{"id": "a", "x": 1}])
     t["y"] = fg.op(documented)(t.x, k=3)
     job = p.run(t.y).wait(10)
@@ -132,6 +132,14 @@ def test_fg_ops_recipes_and_calls_record_definitions(p):
     assert op["doc"] == "Scale x by k." and op["current"] and op["defined_in_job"] == job.id
     [recipe] = rows(p, "SELECT * FROM fg.recipes WHERE table_name = 't' AND \"column\" = 'y'")
     assert (recipe["op_key"], recipe["job"], recipe["current"]) == (op["op_key"], job.id, True)
+
+
+@pytest.mark.mvp(5)
+def test_fg_calls_record_each_calls_op_and_args(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(documented)(t.x, k=3)
+    assert p.run(t.y).wait(10).status == "succeeded"
+    [op] = rows(p, "SELECT op_key FROM fg.ops WHERE name = 'documented'")
     calls = rows(p, "SELECT op_key, args['k'] AS k FROM fg.calls WHERE op = 'documented'")
     assert calls and all(c == {"op_key": op["op_key"], "k": "3"} for c in calls)
 

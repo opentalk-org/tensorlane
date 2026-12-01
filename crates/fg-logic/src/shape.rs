@@ -178,7 +178,13 @@ pub fn check(g: &GraphSpec, sel: &Selection, opts: &RunOptions, facts: &Facts) -
         let (Name::Column { table, .. }, Node::Column { op, .. }) = (name, node) else { continue };
         if let Some(cost) = op.exec.batch.as_ref().and_then(|b| b.cost.as_ref()) {
             let col = Name::Column { table: table.clone(), column: cost.clone() };
-            if !g.nodes.contains_key(&col) && !facts.columns.contains_key(&(table.clone(), cost.clone())) {
+            let stored = facts.schemas.get(table).and_then(|s| s.iter().find(|c| &c.0 == cost));
+            let number = |t: &str| {
+                t == "Null" || t.starts_with("Int") || t.starts_with("UInt") || t.starts_with("Float")
+            };
+            let known =
+                g.nodes.contains_key(&col) || facts.columns.contains_key(&(table.clone(), cost.clone()));
+            if !known || stored.is_some_and(|(_, t)| !number(t)) {
                 return Err(PlanError::UnknownCost { op: op.name.clone(), column: cost.clone() });
             }
         }

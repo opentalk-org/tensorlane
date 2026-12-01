@@ -65,6 +65,22 @@ fn validation_error_fails_the_job_not_fenced() {
     assert!(p.keep == [1, 0] && p.failed[0].0 == JobId(3) && p.failed[0].1.contains("Int64 and Utf8"));
 }
 
+#[test]
+fn parts_typing_a_column_alike_but_tagging_it_otherwise_both_commit() {
+    // Types compare by data type; field metadata (codec tags) from network input never panics a round.
+    let part = |g: u64, file: u64, tag: &str| {
+        let f = arrow_schema::Field::new("y", arrow_schema::DataType::Int64, true);
+        let ty = serde_json::to_string(&f.with_metadata([("fg".to_owned(), tag.to_owned())].into())).unwrap();
+        let cell = CellFile { id: FileId(file), column: "y".into(), value_type: ty, ..CellFile::default() };
+        let part =
+            Part { generation: GenId(g), table: TableId(7), seq: 1, cells: vec![cell], ..Part::default() };
+        ((GenId(g), TableId(7)), vec![Pending { part, ids: vec![], probed: 0 }])
+    };
+    let taken = [part(1, 16, "a"), part(2, 17, "b")];
+    let p = plan(&taken, |id: StreamId| JobId(id.0.0), &Hits::new(), &Default::default());
+    assert!(p.keep == [1, 1] && p.failed.is_empty(), "{p:?}");
+}
+
 #[tokio::test]
 async fn silent_node_is_fenced_with_its_frontier_and_relet() {
     let (c, _store) = coordinator().await;

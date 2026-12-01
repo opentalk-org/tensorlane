@@ -1,24 +1,25 @@
 //! `index=` key-map runs. A row's key is an 8-byte order-preserving prefix of its value, then the
 //! first 8 bytes of its value key (`fg_logic::keys::value_keys`, so the key depends on the logical
-//! value only). A run answers `=` and `IN` (core-model §7 keeps ranges out of the index). Nulls are
-//! not indexed: no `=` matches them.
+//! value only). A run answers `=` and `IN` by probes, and ranges by reading the pages between the
+//! bounds' prefixes (`range`). Nulls are not indexed: no comparison matches them.
 //!
 //! A fragment's run sits in its tail after the postings it needs: a value on one row maps to
 //! `Span { off: row, len: 1 }`; a value on `n > 1` rows to `Span { off: d, len: n }`, its rows `n`
 //! u32 LE that end `d` bytes before the run starts. DataFusion re-checks the rows read
 //! (`Inexact`), so a prefix-and-hash collision costs a row, never a wrong answer.
 //!
-//! `hits` serves the overlay's pushdown of `col = v` and `col IN (…)` for `_id` and indexed columns.
+//! `hits` serves the overlay's pushdown of `col = v` and `col IN (…)` for `_id` and indexed columns,
+//! and of `<`, `<=`, `>`, `>=` and `BETWEEN` for indexed columns.
 
 use crate::keymap::{self, Run};
 use crate::objstore::Store;
 use crate::tables::{deletions, file_path, id_keys};
-use arrow_array::Array;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float64Type, Int64Type, UInt64Type};
+use arrow_array::{Array, ArrayRef};
 use arrow_schema::DataType;
 use fg_model::formats::Row;
-use fg_model::formats::{self, Span};
+use fg_model::formats::{self, PAGE, Span};
 use fg_model::ids::TableId;
 use fg_model::ids::{FileId, Key};
 use fg_model::part::{MapKind, TailRun};
@@ -111,7 +112,43 @@ pub fn encode(col: &dyn Array, file: FileId) -> Result<(Vec<u8>, usize)> {
 /// postings of the values on several rows, in parallel.
 pub async fn find(store: &Store, run: &Run, keys: &[Key]) -> Result<Vec<u32>> {
     let spans = keymap::lookup::<Span>(store, std::slice::from_ref(run), keys).await?;
-    let (one, many): (Vec<Span>, Vec<Span>) = spans.into_iter().flatten().partition(|s| s.len == 1);
+    rows_of(store, run, spans.into_iter().flatten().collect()).await
+}
+
+/// The keys bounding values from `lo` to `hi` (one value each; `None`: unbounded), inclusive.
+/// Prefixes keep order, so the rows between them hold every value in the range and maybe more.
+pub fn bounds(lo: Option<&dyn Array>, hi: Option<&dyn Array>) -> Result<(Key, Key)> {
+    let prefix = |a: Option<&dyn Array>, open: u8| match a {
+        Some(a) => {
+            prefixes(a)?.first().copied().flatten().ok_or_else(|| Error::Invalid("a null bound".into()))
+        }
+        None => Ok([open; 8]),
+    };
+    let key = |p: [u8; 8], fill: u8| Key([p, [fill; 8]].concat().try_into().unwrap());
+    Ok((key(prefix(lo, 0)?, 0), key(prefix(hi, 0xff)?, 0xff)))
+}
+
+/// The rows of the fragment whose run is `run` with a key from `lo` to `hi`: the pages the fence
+/// keys place between them, in parallel, then the postings.
+pub async fn range(store: &Store, run: &Run, lo: Key, hi: Key) -> Result<Vec<u32>> {
+    let (footer, _) = keymap::footer::<Span>(store, run, PAGE as u64).await?;
+    let first = fg_logic::commit::page(&footer, &lo).unwrap_or(0);
+    let Some(last) = fg_logic::commit::page(&footer, &hi) else { return Ok(vec![]) };
+    let pages = (first..=last).map(|i| {
+        let r = footer.page(i);
+        store.get(&run.path, run.tail.start + r.start..run.tail.start + r.end)
+    });
+    let mut spans = vec![];
+    for page in try_join_all(pages).await? {
+        let entries = formats::decode_page::<Span>(&page)?;
+        spans.extend(entries.into_iter().filter(|(k, _)| lo <= *k && *k <= hi).map(|e| e.1));
+    }
+    rows_of(store, run, spans).await
+}
+
+/// The rows of `spans` of `run`: inline ones, and the postings of the rest read in parallel.
+async fn rows_of(store: &Store, run: &Run, spans: Vec<Span>) -> Result<Vec<u32>> {
+    let (one, many): (Vec<Span>, Vec<Span>) = spans.into_iter().partition(|s| s.len == 1);
     let read = many.iter().map(|s| {
         let at = run.tail.start - s.off;
         async move { store.get(&run.path, at..at + 4 * s.len).await }
@@ -141,7 +178,14 @@ pub(crate) fn indexed(files: &[File], column: &str) -> bool {
     column == "_id" || files.iter().any(|f| index_run(f, column).is_some())
 }
 
-/// The live rows of `ds` (table `t`, files `files`) whose `column` is one of `values`: one parallel
+/// What a pushed-down filter looks up: values (`=`, `IN`), or an inclusive range whose bounds
+/// are one-value arrays (`None`: unbounded); a strict bound is re-checked by DataFusion.
+pub(crate) enum Lookup<T> {
+    Values(T),
+    Range(Option<T>, Option<T>),
+}
+
+/// The live rows of `ds` (table `t`, files `files`) whose `column` matches `lookup`: one parallel
 /// probe of the fragments' runs (`_id` runs newest first), then their deletion vectors in parallel.
 pub(crate) async fn hits(
     store: &Store,
@@ -149,27 +193,31 @@ pub(crate) async fn hits(
     ds: &Dataset,
     files: &[File],
     column: &str,
-    values: &dyn Array,
+    lookup: Lookup<&dyn Array>,
 ) -> Result<Hits> {
     let live = |f: &&File| f.id == f.fragment && ds.fragments().iter().any(|g| g.id == f.id.0);
     let fragments: Vec<&File> = files.iter().filter(live).collect();
     let path = |f: &File| file_path(store, t, &format!("f{}", f.id.0));
-    let found: Vec<(FileId, Option<Vec<u32>>)> = if column == "_id" {
+    let found: Vec<(FileId, Option<Vec<u32>>)> = if let (Lookup::Values(values), "_id") = (&lookup, column) {
         let runs: Vec<Run> =
             fragments.iter().rev().map(|f| Run { path: path(f), tail: f.tail_start..f.tail_end }).collect();
         let mut found: BTreeMap<FileId, Vec<u32>> = BTreeMap::new();
-        for row in keymap::lookup::<Row>(store, &runs, &id_keys(values)?).await?.into_iter().flatten() {
+        for row in keymap::lookup::<Row>(store, &runs, &id_keys(*values)?).await?.into_iter().flatten() {
             found.entry(row.file).or_default().push(row.row);
         }
         found.into_iter().map(|(f, rows)| (f, Some(rows))).collect()
     } else {
-        let keys: Vec<Key> = index_keys(values)?.into_iter().flatten().collect();
+        let (keys, between) = match lookup {
+            Lookup::Values(values) => (index_keys(values)?.into_iter().flatten().collect(), None),
+            Lookup::Range(lo, hi) => (vec![], Some(bounds(lo, hi)?)),
+        };
         let probe = fragments.iter().map(|f| {
             let (run, keys) = (index_run(f, column).map(|tail| Run { path: path(f), tail }), &keys);
             async move {
-                let rows = match run {
-                    Some(run) => Some(find(store, &run, keys).await?),
-                    None => None,
+                let rows = match (run, between) {
+                    (Some(run), None) => Some(find(store, &run, keys).await?),
+                    (Some(run), Some((lo, hi))) => Some(range(store, &run, lo, hi).await?),
+                    (None, _) => None,
                 };
                 Ok::<_, Error>((f.id, rows))
             }
@@ -189,6 +237,28 @@ pub(crate) async fn hits(
     Ok(found.filter(|(_, rows)| rows.as_ref().is_none_or(|r| !r.is_empty())).collect())
 }
 
+/// `hits` of `lookup`'s literals cast to the column's type `ty`.
+pub(crate) async fn typed_hits(
+    store: &Store,
+    t: TableId,
+    ds: &Dataset,
+    files: &[File],
+    column: &str,
+    ty: &DataType,
+    lookup: Lookup<Vec<ScalarValue>>,
+) -> Result<Hits> {
+    let array = |v: Vec<ScalarValue>| -> Result<ArrayRef> {
+        Ok(cast(&ScalarValue::iter_to_array(v).map_err(|e| Error::Invalid(e.to_string()))?, ty)?)
+    };
+    match lookup {
+        Lookup::Values(v) => hits(store, t, ds, files, column, Lookup::Values(&*array(v)?)).await,
+        Lookup::Range(lo, hi) => {
+            let (lo, hi) = (lo.map(array).transpose()?, hi.map(array).transpose()?);
+            hits(store, t, ds, files, column, Lookup::Range(lo.as_deref(), hi.as_deref())).await
+        }
+    }
+}
+
 /// The rows both lookups found (a conjunction of filters).
 pub(crate) fn both(a: Hits, b: &Hits) -> Hits {
     let pick = |(f, x): (FileId, Option<Vec<u32>>)| {
@@ -202,8 +272,9 @@ pub(crate) fn both(a: Hits, b: &Hits) -> Hits {
     a.into_iter().filter_map(pick).collect()
 }
 
-/// The column and values of a `col = v`, `col IN (…)` or `col = v OR col = w …` filter.
-pub(crate) fn lookup_of(e: &Expr) -> Option<(String, Vec<ScalarValue>)> {
+/// The column and lookup of a `col = v`, `col IN (…)`, `col = v OR col = w …`, `col < v` (any
+/// comparison, either side) or `col BETWEEN v AND w` filter. Ranges are on indexed columns only.
+pub(crate) fn lookup_of(e: &Expr) -> Option<(String, Lookup<Vec<ScalarValue>>)> {
     let lit = |e: &Expr| match e {
         Expr::Literal(v, _) if !v.is_null() => Some(v.clone()),
         _ => None,
@@ -212,19 +283,35 @@ pub(crate) fn lookup_of(e: &Expr) -> Option<(String, Vec<ScalarValue>)> {
         Expr::Column(c) => Some(c.name.clone()),
         _ => None,
     };
+    let range = |c: String, lo: Option<ScalarValue>, hi: Option<ScalarValue>| {
+        (c != "_id").then(|| (c, Lookup::Range(lo.map(|v| vec![v]), hi.map(|v| vec![v]))))
+    };
     match e {
-        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) => match (col(left), col(right)) {
-            (Some(c), None) => Some((c, vec![lit(right)?])),
-            (None, Some(c)) => Some((c, vec![lit(left)?])),
-            _ => None,
-        },
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) if op.swap().is_some() && *op != Operator::NotEq => {
+            let (c, v, op) = match (col(left), col(right)) {
+                (Some(c), None) => (c, lit(right)?, *op),
+                (None, Some(c)) => (c, lit(left)?, op.swap()?),
+                _ => return None,
+            };
+            match op {
+                Operator::Eq => Some((c, Lookup::Values(vec![v]))),
+                Operator::Gt | Operator::GtEq => range(c, Some(v), None),
+                Operator::Lt | Operator::LtEq => range(c, None, Some(v)),
+                _ => None,
+            }
+        }
+        Expr::Between(b) if !b.negated => range(col(&b.expr)?, Some(lit(&b.low)?), Some(lit(&b.high)?)),
         Expr::InList(l) if !l.negated => {
-            Some((col(&l.expr)?, l.list.iter().map(lit).collect::<Option<_>>()?))
+            Some((col(&l.expr)?, Lookup::Values(l.list.iter().map(lit).collect::<Option<_>>()?)))
         }
         // DataFusion turns short `IN` lists into `OR`s.
         Expr::BinaryExpr(BinaryExpr { left, op: Operator::Or, right }) => {
-            let ((a, x), (b, y)) = (lookup_of(left)?, lookup_of(right)?);
-            (a == b).then(|| (a, [x, y].concat()))
+            match (lookup_of(left)?, lookup_of(right)?) {
+                ((a, Lookup::Values(x)), (b, Lookup::Values(y))) => {
+                    (a == b).then(|| (a, Lookup::Values([x, y].concat())))
+                }
+                _ => None,
+            }
         }
         _ => None,
     }

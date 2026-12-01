@@ -1,4 +1,5 @@
 use super::*;
+use crate::preflight::fits;
 use crate::{Config, Coordinator};
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use fg_link::{Carrier, Faults, pair};

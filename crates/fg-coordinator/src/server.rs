@@ -248,17 +248,21 @@ async fn hello(s: &Arc<Shared>, node: u64, stream: Stream) {
                 }
             }
             Msg::Beat(beat) => {
-                let (idle, rows) = {
+                let (idle, rows, back) = {
                     let mut f = s.fleet.lock().unwrap();
                     let defs = f.nodes.get(&node).map(|n| n.defs(&f.leases)).unwrap_or_default();
                     match f.nodes.get_mut(&node) {
                         Some(n) => {
+                            let back = n.hello.clone().filter(|_| n.silent);
                             (n.seen, n.load, n.silent) = (std::time::Instant::now(), beat.load, false);
-                            (n.leases.is_empty() && !n.draining, worker_rows(n, &defs, beat.workers))
+                            (n.leases.is_empty() && !n.draining, worker_rows(n, &defs, beat.workers), back)
                         }
-                        None => (false, vec![]),
+                        None => (false, vec![], None),
                     }
                 };
+                if let Some(h) = back {
+                    let _ = s.catalog.put(&[node_row(&h, true)]).await;
+                }
                 if !rows.is_empty() {
                     let _ = s.catalog.put(&rows).await;
                 }

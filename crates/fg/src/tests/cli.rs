@@ -32,6 +32,9 @@ fn rpc_table_generates_commands_and_stubs() {
 #[test]
 fn cli_help_and_errors_are_golden() {
     assert!(parse(&["nope"]).is_err(), "unknown commands are refused");
+    for rpc_only in ["logs", "pin", "progress"] {
+        assert!(parse(&[rpc_only, "job-1"]).is_err(), "{rpc_only} is a client call, not in cli.md");
+    }
     assert!(
         parse(&["wait", "job-1", "--store", "s", "--cluster", "c"]).is_err(),
         "--store and --cluster conflict"

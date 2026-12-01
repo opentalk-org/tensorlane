@@ -77,3 +77,16 @@ fn a_rewound_stream_takes_its_parts_again() {
     assert_eq!(i.accept(part(1, 7, 2, &[17])), Ok(Answer::Queued));
     assert_eq!(i.received(GenId(1)), [(TableId(7), 2)].into());
 }
+
+#[test]
+fn a_gen_with_a_part_in_a_round_is_not_drained_until_the_round_settles() {
+    // R1-1: a stop or relet ends the gen at once (`end` with no last seqs) while a round holds its part.
+    let mut i = intake();
+    assert_eq!(i.accept(part(1, 7, 1, &[16])), Ok(Answer::Queued));
+    let taken = i.take((GenId(1), TableId(7)), 1);
+    i.end(GenId(1), BTreeMap::new());
+    assert_eq!(i.drained(), [], "the round still holds a part of gen 1");
+    i.committed(GenId(1), TableId(7), taken[0].part.seq, &[FileId(16)]);
+    i.settle((GenId(1), TableId(7)));
+    assert_eq!(i.drained(), [(GenId(1), JobId(1))]);
+}

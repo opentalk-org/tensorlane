@@ -208,7 +208,11 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
         if (state := r.pop("__fg_resume", None)) is not None:
             r[o.resume] = state_value(state)
     if call.get("batch"):  # one call over lists, seeded from the first row
-        values = await _invoke(fn, {k: [r[k] for r in rows] for k in rows[0]}, None)
+        once = {
+            f.name for f in (args.schema if args is not None else []) if b"fg.constant" in (f.metadata or {})
+        }
+        kwargs = {k: rows[0][k] if k in once else [r[k] for r in rows] for k in rows[0]}  # constants once
+        values = await _invoke(fn, kwargs, None)
     else:
         values = []
         for i, r in enumerate(rows):

@@ -85,12 +85,15 @@ impl<'a> Column<'a> {
         Column { stage, store, slots, covered, hits, policy, limit }
     }
 
-    pub(crate) async fn compute(&self, batch: RecordBatch) -> Result<Computed> {
+    /// Computes the stage over `batch` but rows in `skip`, whose inputs failed: they get no
+    /// call, no cell and no failure record.
+    pub(crate) async fn compute(&self, batch: RecordBatch, skip: &BTreeSet<usize>) -> Result<Computed> {
         let addrs =
             batch.column_by_name(ADDR).ok_or_else(|| Error::Invalid("rows without _rowaddr".into()))?;
         let addrs = addrs.as_primitive::<UInt64Type>();
         let n = batch.num_rows();
-        let open = (0..n).filter(|r| !self.covered.contains(&FileId(addrs.value(*r) >> 32)));
+        let open =
+            (0..n).filter(|r| !skip.contains(r) && !self.covered.contains(&FileId(addrs.value(*r) >> 32)));
         let open: Vec<usize> = open.collect();
         let mut sources: Vec<Source> = (0..n).map(|_| Source::Covered).collect();
         let st = &self.stage;
@@ -216,9 +219,15 @@ struct Shared {
 
 impl Shared {
     async fn compute(&self, mut batch: RecordBatch) -> Result<Vec<Computed>> {
-        let mut stages = vec![];
+        let (mut stages, mut failed) = (vec![], BTreeMap::<&str, BTreeSet<usize>>::new());
         for c in &self.columns {
-            let done = c.compute(batch).await?;
+            let mut reads = vec![];
+            stamp::leaves(&c.stage.params, &mut reads);
+            let skip: BTreeSet<usize> =
+                reads.iter().flat_map(|r| failed.get(r.0)).flatten().copied().collect();
+            let done = c.compute(batch, &skip).await?;
+            let own = done.cells.iter().filter(|cell| cell.2).map(|cell| cell.0);
+            failed.insert(&c.stage.column, own.chain(skip).collect());
             batch = done.batch.clone();
             stages.push(done);
         }

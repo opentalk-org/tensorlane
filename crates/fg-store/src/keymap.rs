@@ -10,6 +10,8 @@ use crate::tables::{FileRef, file_path};
 use bytes::Bytes;
 use fg_model::formats::{Encoder, Footer, Loc, PAGE, Payload, decode_page};
 use fg_model::ids::Key;
+use fg_model::part::{MapKind, TailRun};
+use fg_model::record::File;
 use fg_model::{Error, Result};
 use futures::future::try_join_all;
 use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
@@ -110,13 +112,21 @@ pub async fn probe(store: &Store, runs: &[&FileRef], keys: &[Key]) -> Result<Vec
     lookup::<Loc>(store, &runs.iter().map(|f| Run::from(*f)).collect::<Vec<_>>(), keys).await
 }
 
-/// The committed cache runs of cells under `op_keys`, newest first.
+/// The committed cache runs under `op_keys`, newest first: cell runs and the 1→N runs in fragment
+/// tails, wherever they are.
 pub async fn cache_runs(store: &Store, catalog: &Catalog, op_keys: &[Key]) -> Result<Vec<Run>> {
-    let run = |f: fg_model::record::File| Run {
-        path: file_path(store, f.table_id, &format!("c{}", f.id.0)),
-        tail: f.tail_start..f.tail_end,
-    };
-    Ok(catalog.cell_runs(op_keys).await?.into_iter().map(run).collect())
+    Ok(catalog.cell_runs(op_keys).await?.iter().filter_map(|f| cache_run(store, f, op_keys)).collect())
+}
+
+/// The cache run of `f` under one of `op_keys`: a cell run's tail, or a fragment's `cache:<op>` run.
+pub fn cache_run(store: &Store, f: &File, op_keys: &[Key]) -> Option<Run> {
+    if f.column_name.is_some() {
+        let path = file_path(store, f.table_id, &format!("c{}", f.id.0));
+        return Some(Run { path, tail: f.tail_start..f.tail_end });
+    }
+    let extra: Vec<TailRun> = serde_json::from_str(&f.extra).ok()?;
+    let run = extra.into_iter().find(|r| matches!(r.map, MapKind::Cache(k) if op_keys.contains(&k)))?;
+    Some(Run { path: file_path(store, f.table_id, &format!("f{}", f.id.0)), tail: run.range })
 }
 
 /// Groups of `FAN_IN` runs to merge, by index into `sizes` (oldest first). A run's tier is the

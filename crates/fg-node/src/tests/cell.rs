@@ -24,7 +24,7 @@ pub(crate) fn rows(rows: &[(u64, u32, i64)]) -> (Stage, RecordBatch) {
 async fn one_to_one_is_one_to_n_with_n_1() {
     let (st, input) = rows(&[(5, 3, 1), (5, 7, 2), (6, 0, 3)]);
     let d = column(st, vec![worker(&Faults::default(), double).await], store());
-    let done = d.compute(input).await.unwrap();
+    let done = d.compute(input, &Default::default()).await.unwrap();
     let mut w = Writer::new("y", Key([7; 16]));
     assert!(w.push(&done).unwrap().is_empty(), "under 32 MiB");
     // Each cell sits at its parent row's address; a failed row is marked and has a record.
@@ -58,8 +58,11 @@ async fn coverage_before_probe() {
     (missing.id, missing.fragment) = (FileId(9), FileId(6));
     st.cache.push(missing);
     let d = column(st, vec![worker(&Faults::default(), |_| panic!("no call")).await], store());
-    d.compute(input).await.unwrap();
-    assert!(d.compute(rows(&[(6, 0, 1)]).1).await.is_err(), "an uncovered fragment is probed");
+    d.compute(input, &Default::default()).await.unwrap();
+    assert!(
+        d.compute(rows(&[(6, 0, 1)]).1, &Default::default()).await.is_err(),
+        "an uncovered fragment is probed"
+    );
 }
 
 #[tokio::test]
@@ -72,7 +75,7 @@ async fn hits_are_references_to_the_run_holding_the_value() {
     let f = cellrun_io::write(&store, TableId(1), FileId(40), &run).await.unwrap();
     st.cache.push(cache(f.tail.clone(), run.op_key));
     let d = column(st, vec![worker(&Faults::default(), double).await], store);
-    let done = d.compute(input).await.unwrap();
+    let done = d.compute(input, &Default::default()).await.unwrap();
     let mut w = Writer::new("y", Key([7; 16]));
     w.push(&done).unwrap();
     let [(run, refs)] = &w.round().unwrap()[..] else { panic!("one run") };
@@ -104,7 +107,14 @@ async fn the_hit_cache_holds_runs_within_its_budget() {
     let mut d = column(st, vec![worker(&Faults::default(), |_| panic!("no call")).await], store);
     d.hits.budget = 1;
     for (row, held) in [(0, 40), (1, 41)] {
-        let y = d.compute(input.slice(row, 1)).await.unwrap().batch.column_by_name("y").unwrap().clone();
+        let y = d
+            .compute(input.slice(row, 1), &Default::default())
+            .await
+            .unwrap()
+            .batch
+            .column_by_name("y")
+            .unwrap()
+            .clone();
         assert_eq!(y.as_primitive::<Int64Type>().values(), &[2 * (row as i64 + 1)]);
         let cached: Vec<u64> = d.hits.read.lock().unwrap().iter().map(|r| r.0.0).collect();
         assert_eq!(cached, [held], "one run fits the budget");
@@ -121,6 +131,6 @@ async fn an_all_null_output_column_takes_the_computed_type() {
     columns.push(y);
     let input = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns).unwrap();
     let d = column(st, vec![worker(&Faults::default(), double).await], store());
-    let done = d.compute(input).await.unwrap();
+    let done = d.compute(input, &Default::default()).await.unwrap();
     assert_eq!(done.batch.column_by_name("y").unwrap().as_primitive::<Int64Type>().value(0), 2);
 }

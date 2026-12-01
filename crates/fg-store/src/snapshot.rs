@@ -103,6 +103,34 @@ pub async fn restore(store: &Store, dir: &FsPath) -> Result<Option<PathBuf>> {
     Ok(Some(file))
 }
 
+/// A fresh host's catalog: when SQLite catalog `cat` holds nothing yet and the store has a
+/// snapshot, the head's snapshot replaces its file and `reconcile` re-adopts the rounds after it;
+/// any other catalog comes back as it is.
+pub async fn recover(cat: Catalog, store: &Store) -> Result<Catalog> {
+    let Pool::Lite(pool) = &cat.pool else { return Ok(cat) };
+    let used = "SELECT (SELECT count(*) FROM counters) + (SELECT count(*) FROM tables)
+        + (SELECT count(*) FROM tokens) + (SELECT count(*) FROM jobs)";
+    let (n,): (i64,) = query_as(used).fetch_one(pool).await.ctx("recover")?;
+    if n > 0 || head(store).await?.is_none() {
+        return Ok(cat);
+    }
+    let (_, _, file): (i64, String, String) =
+        query_as("PRAGMA database_list").fetch_one(pool).await.ctx("recover")?;
+    pool.close().await;
+    let file = PathBuf::from(file);
+    for end in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{end}", file.display()));
+    }
+    let dir = file.parent().ok_or_else(|| Error::Invalid(format!("catalog {}", file.display())))?;
+    let restored = restore(store, dir).await?.ok_or_else(|| Error::Corrupt("head.json is gone".into()))?;
+    if restored != file {
+        return Err(Error::Invalid(format!("restore wrote {restored:?}, the catalog is {file:?}")));
+    }
+    let cat = Catalog::open(file.to_str().ok_or_else(|| Error::Invalid(format!("{file:?}")))?).await?;
+    crate::reconcile::reconcile(store, &cat).await?;
+    Ok(cat)
+}
+
 #[cfg(test)]
 #[path = "tests/snapshot.rs"]
 mod tests;

@@ -7,8 +7,7 @@
 //! record that cannot be stored fails the job, and `wait` reports why.
 
 use crate::blocks::{Blocks, IdGrant};
-use crate::{Run, Shared};
-use crate::{facts, preflight};
+use crate::{Run, Shared, facts, preflight};
 use arrow_array::RecordBatch;
 use fg_logic::ir::{LeaseIr, Name, Node};
 use fg_logic::refuse::PlanError;
@@ -211,7 +210,7 @@ impl Shared {
     /// Plans `ir`, records the job and its changed recipes, and grants one lease per output
     /// table that coverage does not already hold. A job with nothing to compute ends at once.
     pub(crate) async fn submit(self: &Arc<Self>, submit: &Submit) -> Result<JobId, ControlError> {
-        let plan = facts::plan(&self.store, &self.catalog, &self.facts, &submit.ir).await?;
+        let plan = facts::plan(&self.store, &self.catalog, &self.facts, &submit.ir, &submit.options).await?;
         let mut outputs: BTreeMap<String, Vec<Name>> = BTreeMap::new();
         for name in &plan.selection.run {
             let table = name.table().ok_or_else(|| Error::Invalid("values run from MVP 3 on".into()))?;
@@ -234,12 +233,16 @@ impl Shared {
             let recipes = recipes.into_iter().map(|(c, k, r, a, _)| (c, k, r, a)).collect();
             targets.push(Target { table, t, names, recipes });
         }
-        self.preflight(&plan.graph, &submit.workers).await?;
         let job = self.blocks.job().await?;
         self.claim(job, &targets)?;
         let names: Vec<&Name> = targets.iter().flat_map(|t| &t.names).collect();
         let mut record = facts::describe(job, submit, &plan, &names);
-        let grants = match self.start(&mut record, &plan, targets, submit).await {
+        let mut grants = self.start(&mut record, &plan, targets, submit).await;
+        if grants.as_ref().is_ok_and(|g| !g.is_empty()) {
+            // Preflight only a job with work to do: an all-cached run needs no worker.
+            grants = self.preflight(&plan.graph, &submit.workers).await.and(grants);
+        }
+        let grants = match grants {
             Ok(grants) => grants,
             Err(e) => {
                 self.claims.lock().unwrap().retain(|_, (j, _)| *j != job);
@@ -273,11 +276,10 @@ impl Shared {
         Ok(job)
     }
 
-    /// Fails a job that cannot run, before it has a record or a lease.
+    /// Fails a job that cannot run, before it has a lease.
     async fn preflight(&self, graph: &fg_logic::ir::GraphSpec, workers: &[WorkerDef]) -> Result<()> {
-        let secrets = self.open_secrets().await?;
         let nodes = self.fleet.lock().unwrap().capacities();
-        let facts = preflight::Facts { secrets, nodes };
+        let facts = preflight::Facts { secrets: self.open_secrets().await?, nodes };
         let dir = |d: &str| std::path::Path::new(d).is_dir();
         let findings = preflight::check(graph, workers, &facts, crate::leases::VERSION, dir);
         preflight::failures(&findings).map_or(Ok(()), |why| Err(Error::Invalid(why)))

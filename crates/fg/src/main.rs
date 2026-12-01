@@ -15,7 +15,9 @@ const LISTEN: &str = "0.0.0.0:7700";
 fn root() -> Command {
     let server = Command::new("server")
         .about("Run the coordinator")
-        .arg(Arg::new("store").long("store").env("FG_STORE").required(true));
+        .arg(Arg::new("store").long("store").env("FG_STORE").required(true))
+        .arg(Arg::new("force-takeover").long("force-takeover").action(ArgAction::SetTrue))
+        .arg(Arg::new("snapshot-interval").long("snapshot-interval").default_value("60s"));
     let node = Command::new("node")
         .about("Run a node")
         .arg(Arg::new("connect").long("connect").env("FG_CLUSTER"))
@@ -107,10 +109,15 @@ impl std::ops::Deref for Conn {
 }
 
 /// `fg server`: the coordinator of `--store`, serving clients and nodes over TCP+TLS with a CA
-/// it keeps in `~/.fieldgraph/server`.
+/// it keeps in `~/.fieldgraph/server`. A fresh host restores the catalog's latest snapshot; the
+/// server holds the store lease while it runs and snapshots the catalog as it starts and then
+/// every `--snapshot-interval`, off the commit path.
 async fn server(m: &ArgMatches) -> Result<()> {
     let store = m.get_one::<String>("store").expect("required");
-    let config = Config::at(store).await?;
+    let every = interval(m.get_one::<String>("snapshot-interval").expect("defaulted"))?;
+    let mut config = Config::at(store).await?;
+    config.catalog = fg_store::snapshot::recover(config.catalog, &config.store).await?;
+    let (cat, owned) = (config.catalog.clone(), config.store.clone());
     let tls = server_tls()?;
     // Nodes beat at least once per commit interval, so a short test interval also shortens leases.
     let beat = config.commit_interval.min(std::time::Duration::from_secs(5));
@@ -128,8 +135,54 @@ async fn server(m: &ArgMatches) -> Result<()> {
     let port: u16 = port.parse().map_err(|_| Error::Invalid(format!("FG_LISTEN {listen}")))?;
     let clients = Listener::bind_tcp(&listen, tls.clone()).await?;
     let nodes = Listener::bind_tcp(&format!("{host}:{}", if port == 0 { 0 } else { port + 1 }), tls).await?;
+    let force = m.get_flag("force-takeover");
+    if force {
+        eprintln!("fg server: WARNING: --force-takeover takes the store from its coordinator, which stops");
+    }
+    let holder = fg_store::lease::Holder {
+        id: coordinator_id()?,
+        addr: clients.addr(),
+        clock: fg_store::lease::wall(),
+    };
+    let lease = std::sync::Arc::new(fg_store::lease::acquire(&owned, holder, force).await?);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(every);
+        loop {
+            tick.tick().await;
+            let seq = cat.reserve("snapshots", 1).await.map(|r| r.start);
+            if let Err(e) = async { fg_store::snapshot::snapshot(&cat, &owned, seq?).await }.await {
+                eprintln!("fg server: snapshot failed: {e}");
+            }
+        }
+    });
     eprintln!("fg server: clients on {}, nodes on {}", clients.addr(), nodes.addr());
-    fg_coordinator::serve(c, clients, nodes).await
+    tokio::select! {
+        served = fg_coordinator::serve(c, clients, nodes) => served,
+        lost = lease.heartbeat() => Err(lost),
+    }
+}
+
+/// This host's coordinator id, made once and kept next to the CA, so a restarted server
+/// re-takes its own live lease.
+fn coordinator_id() -> Result<String> {
+    let path = home().join(".fieldgraph").join("server").join("coordinator-id");
+    let io = |e: std::io::Error| Error::Failed(format!("{}: {e}", path.display()));
+    if !path.exists() {
+        let now = std::time::SystemTime::UNIX_EPOCH.elapsed().expect("clock after 1970").as_nanos();
+        std::fs::create_dir_all(path.parent().expect("a parent")).map_err(io)?;
+        std::fs::write(&path, format!("{now:x}-{:x}", std::process::id())).map_err(io)?;
+    }
+    std::fs::read_to_string(&path).map_err(io)
+}
+
+/// `500ms`, `30s`, `5m` or `1h`.
+fn interval(text: &str) -> Result<std::time::Duration> {
+    let bad = || Error::Invalid(format!("--snapshot-interval {text}: give a number with ms, s, m or h"));
+    let split = text.find(|c: char| !c.is_ascii_digit()).ok_or_else(bad)?;
+    let n: u64 = text[..split].parse().map_err(|_| bad())?;
+    let unit =
+        [("ms", 1), ("s", 1000), ("m", 60_000), ("h", 3_600_000)].into_iter().find(|u| u.0 == &text[split..]);
+    Ok(std::time::Duration::from_millis(n * unit.ok_or_else(bad)?.1))
 }
 
 /// `fg node`: serves the coordinator at `--connect`.

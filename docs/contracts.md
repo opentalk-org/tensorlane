@@ -714,6 +714,8 @@ Every mechanism of core-model §1.1 has one owner. The files are in §7.1.
 5. A call-site constant the codec cannot encode (callable, model object) is refused at bind with a `PlanningError` naming the parameter. No pickle.
 6. K16 confirmed.
 7. O-D7: no raw store credentials for clients; presigned per-file PUTs (§2.4).
+8. (N-host, MVP 2) `fg server` listens on `FG_LISTEN` (default `0.0.0.0:7700`, nodes on the next port; port 0 binds both to free ports and prints them). `FG_HOST` names a node, so several nodes share a machine. Nodes beat every min(commit interval, 5 s) and a lease lives 3 beats, so `FG_COMMIT_INTERVAL_MS=200` gives test-mode leases with no new option.
+9. (N-host, MVP 2) The coordinator answers data SQL itself (it reads row data for SQL, §1), so SQL needs no node at all: `catalog_sql_needs_no_node` checks catalog and data SQL with every node down.
 
 ## 8a. C0 landing notes (2026-11-30)
 

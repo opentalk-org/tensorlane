@@ -33,6 +33,7 @@ use std::sync::Mutex;
 
 /// The template metadata key of struct argument columns.
 const TEMPLATE: &str = "fg.template";
+const CONSTANT: &str = "fg.constant";
 
 /// The column a `Column` or `Value` leaf reads, through its field path.
 /// The leaf's column with its field metadata (the codec's tag).
@@ -119,7 +120,9 @@ fn arg(name: &str, p: &Param, batch: &RecordBatch, rows: &UInt32Array) -> Result
             Ok(field(meta, take(&array, rows, None)?))
         }
         Param::Constant { value, hash } => {
-            let (meta, one) = constant(value).map_err(|e| Error::Invalid(format!("constant {hash}: {e}")))?;
+            let (mut meta, one) =
+                constant(value).map_err(|e| Error::Invalid(format!("constant {hash}: {e}")))?;
+            meta.insert(CONSTANT.to_owned(), "1".to_owned()); // a batched call takes it once, not as a list
             Ok(field(meta, take(&one, &UInt32Array::from(vec![0; rows.len()]), None)?))
         }
         Param::List(ps) => {
@@ -177,7 +180,19 @@ pub(crate) fn call(op: &fg_logic::ir::OpSpec, key: Key, args: RecordBatch) -> fg
     let instance = (!op.init.is_empty()).then_some(op.op_key);
     let (method, streams, tmpdir, batch) = (None, vec![], String::new(), op.exec.batch.is_some());
     let call_key = key;
-    fg_model::wire::Call { op_key, call_key, seed, lang, entry, args, instance, method, streams, tmpdir, batch }
+    fg_model::wire::Call {
+        op_key,
+        call_key,
+        seed,
+        lang,
+        entry,
+        args,
+        instance,
+        method,
+        streams,
+        tmpdir,
+        batch,
+    }
 }
 
 /// The 1→N children of a parent: `_id` (the `key=` field of each record; where it is missing or

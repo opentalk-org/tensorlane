@@ -75,6 +75,7 @@ def test_wait_status_and_attach(p, tmp_path):
         p.job("job-unknown")
 
 
+@pytest.mark.mvp(5)
 def test_cancel_stops_work_and_keeps_committed_rows(p, tmp_path):
     t, _, pids = gated_table(p, tmp_path)
     job = p.run(t.y)
@@ -90,6 +91,7 @@ FIELDS = [("op", pa.string()), *[(c, pa.int64()) for c in COUNTS], ("throughput"
 PROGRESS = [*FIELDS, ("workers", pa.int64())]
 
 
+@pytest.mark.mvp(5)
 def test_progress_snapshot_counts_add_up(p, reopen, tmp_path):
     t, gate, _ = gated_table(p, tmp_path, n=20)
     job = p.run(t.y)

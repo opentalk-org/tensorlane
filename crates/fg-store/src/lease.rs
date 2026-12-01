@@ -198,13 +198,22 @@ impl StoreLease {
         Ok(())
     }
 
-    /// Renews every `RENEW` until a renewal is refused; transient failures retry at the next tick.
-    pub async fn heartbeat(self: Arc<Self>) {
-        let mut tick = tokio::time::interval(RENEW);
+    /// Renews every `RENEW` (transient failures retry each second) and returns why the lease
+    /// ended: a refused renewal, or no renewal for `TTL − MARGIN`. Its holder then stops.
+    pub async fn heartbeat(self: Arc<Self>) -> Error {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let mut renewed = std::time::Instant::now();
         loop {
             tick.tick().await;
-            if let Err(Error::Denied(_)) = self.renew().await {
-                return;
+            if renewed.elapsed() >= RENEW {
+                match self.renew().await {
+                    Ok(()) => renewed = std::time::Instant::now(),
+                    Err(e @ Error::Denied(_)) => return e,
+                    Err(_) => {}
+                }
+            }
+            if let Err(e) = self.check() {
+                return e;
             }
         }
     }

@@ -24,6 +24,7 @@ use std::time::Instant;
 
 /// The cluster version: nodes on another version get no leases.
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub use crate::preflight::{Offer, bytes, place};
 
 pub(crate) struct NodeRef {
     link: Arc<Link>,
@@ -61,66 +62,6 @@ pub(crate) struct Fleet {
     publish: HashMap<StreamId, Arc<Stream>>,
     /// Lost gens waiting for a relet, with the latest round started when they were fenced.
     pub(crate) relets: Vec<(GenId, u64)>,
-}
-
-/// What a node offers: free cpu, gpu and memory bytes, labels and version.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Offer {
-    pub cpu: f64,
-    pub gpu: f64,
-    pub memory: u64,
-    pub labels: Vec<String>,
-    pub version: String,
-}
-
-/// `memory` text as bytes: `512MB`, `2GB`, `1.5GiB` or plain bytes; empty is 0.
-pub fn bytes(text: &str) -> Option<u64> {
-    let t = text.trim();
-    let split = t.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(t.len());
-    let (n, unit) = (t[..split].trim(), t[split..].to_ascii_uppercase());
-    let n: f64 = if n.is_empty() { 0.0 } else { n.parse().ok()? };
-    let scale = match unit.as_str() {
-        "" | "B" => 1.0,
-        "KB" => 1e3,
-        "MB" => 1e6,
-        "GB" => 1e9,
-        "TB" => 1e12,
-        "KIB" => 1024.0,
-        "MIB" => 1024f64.powi(2),
-        "GIB" => 1024f64.powi(3),
-        "TIB" => 1024f64.powi(4),
-        _ => return None,
-    };
-    Some((n * scale) as u64)
-}
-
-/// A host pattern: `*` matches any run of characters.
-fn matches(pattern: &str, label: &str) -> bool {
-    match pattern.split_once('*') {
-        None => pattern == label,
-        Some((head, rest)) => {
-            label.starts_with(head)
-                && (0..=label.len() - head.len()).any(|i| matches(rest, &label[head.len() + i..]))
-        }
-    }
-}
-
-/// Whether one worker of each definition fits `offer` on cluster `version`.
-pub fn fits(offer: &Offer, workers: &[WorkerDef], version: &str) -> bool {
-    let hosts = |w: &WorkerDef| {
-        w.hosts.is_empty() || w.hosts.iter().any(|h| offer.labels.iter().any(|l| matches(h, l)))
-    };
-    let cpu: f64 = workers.iter().map(|w| w.cpu).sum();
-    let gpu: f64 = workers.iter().map(|w| w.gpu).sum();
-    let memory: Option<u64> = workers.iter().map(|w| bytes(&w.memory)).sum();
-    let fit = cpu <= offer.cpu + 1e-9 && gpu <= offer.gpu + 1e-9 && memory.is_some_and(|m| m <= offer.memory);
-    offer.version == version && workers.iter().all(hosts) && fit
-}
-
-/// The index of the fitting offer with the fewest leases.
-pub fn place(offers: &[(Offer, usize)], workers: &[WorkerDef], version: &str) -> Option<usize> {
-    let fitting = offers.iter().enumerate().filter(|(_, (o, _))| fits(o, workers, version));
-    fitting.min_by_key(|(_, (_, n))| *n).map(|(i, _)| i)
 }
 
 /// What a node offers now: its Hello less the workers of the leases it holds.
@@ -283,16 +224,17 @@ impl Fleet {
     }
 
     /// Marks silent the nodes that said Hello and have not beaten for `ttl`, and takes their
-    /// leases: the gens to fence.
-    pub(crate) fn silence(&mut self, now: Instant, ttl: std::time::Duration) -> Vec<GenId> {
+    /// leases: the gens to fence, and the silenced nodes' Hellos.
+    pub(crate) fn silence(&mut self, now: Instant, ttl: std::time::Duration) -> (Vec<GenId>, Vec<Hello>) {
         let quiet =
             |n: &&mut NodeRef| !n.silent && n.hello.is_some() && now.saturating_duration_since(n.seen) > ttl;
-        let mut gens = vec![];
+        let (mut gens, mut hellos) = (vec![], vec![]);
         for n in self.nodes.values_mut().filter(quiet) {
             n.silent = true;
             gens.extend(std::mem::take(&mut n.leases));
+            hellos.extend(n.hello.clone());
         }
-        gens
+        (gens, hellos)
     }
 
     pub(crate) fn publish(&mut self, id: StreamId, stream: Arc<Stream>) {

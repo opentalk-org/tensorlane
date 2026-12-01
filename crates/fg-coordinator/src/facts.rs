@@ -43,6 +43,7 @@ pub async fn plan(
     catalog: &Catalog,
     cache: &HeadCache,
     ir: &[u8],
+    opts: &fg_model::rpc::RunOptions,
 ) -> Result<Plan, ControlError> {
     let graph = GraphSpec::decode(ir)?;
     let selection = graph.select();
@@ -73,13 +74,19 @@ pub async fn plan(
         let head = catalog.head(t).await?;
         heads.insert(name.clone(), (t, head));
         for r in catalog.recipes(t).await? {
+            let column = Name::Column { table: name.clone(), column: r.column_name.clone() };
+            facts.outputs.insert(column, r.op_key);
             facts.columns.insert((name.clone(), r.column_name), Recorded::Computed(r.op_key));
         }
-        for c in cache.columns(&ctx, t, &name, head).await? {
-            facts.columns.entry((name.clone(), c)).or_insert(Recorded::Input);
+        let schema = cache.schema(&ctx, t, &name, head).await?;
+        let types = schema.fields().iter().map(|f| (f.name().clone(), f.data_type().to_string()));
+        facts.schemas.insert(name.clone(), types.collect());
+        for f in schema.fields() {
+            facts.columns.entry((name.clone(), f.name().clone())).or_insert(Recorded::Input);
         }
     }
     refuse::check(&graph, &selection, &facts)?;
+    fg_logic::shape::check(&graph, &selection, opts, &facts)?;
     Ok(Plan { graph, selection, heads, views: facts.view_reads })
 }
 
@@ -106,12 +113,23 @@ impl HeadCache {
         name: &str,
         head: Option<u64>,
     ) -> Result<BTreeSet<String>> {
-        let cached = self.0.lock().unwrap().get(&t).filter(|(v, _)| Some(*v) == head).map(|e| e.1.clone());
-        let schema = match cached {
-            Some(schema) => schema,
-            None => self.read(ctx, t, name, head).await?,
-        };
+        let schema = self.schema(ctx, t, name, head).await?;
         Ok(schema.fields().iter().map(|f| f.name().clone()).collect())
+    }
+
+    /// The schema of `name` at `head`: cached, or read once through the SQL provider.
+    pub async fn schema(
+        &self,
+        ctx: &SessionContext,
+        t: TableId,
+        name: &str,
+        head: Option<u64>,
+    ) -> Result<SchemaRef> {
+        let cached = self.0.lock().unwrap().get(&t).filter(|(v, _)| Some(*v) == head).map(|e| e.1.clone());
+        match cached {
+            Some(schema) => Ok(schema),
+            None => self.read(ctx, t, name, head).await,
+        }
     }
 
     /// The stored schema of `t` (a table with rows): cached, which rounds and edits keep
@@ -245,7 +263,9 @@ pub async fn lease_state(
     let keys: BTreeSet<Key> = op_keys.iter().copied().collect();
     for key in keys {
         let run = |f: File| RunRef { table: f.table_id, file: f.id, tail: f.tail_start..f.tail_end };
-        state.cache.push((key, catalog.cell_runs(&[key]).await?.into_iter().map(run).collect()));
+        // Cell runs only: the node reads a hit as a cell run (1→N runs in fragments: N-cell item 10).
+        let cells = catalog.cell_runs(&[key]).await?.into_iter().filter(|f| f.column_name.is_some());
+        state.cache.push((key, cells.map(run).collect()));
     }
     Ok(state)
 }

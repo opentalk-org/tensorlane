@@ -36,7 +36,7 @@ pub enum PlanError {
     SliceNotView { op: String },
     #[error("{table}.result() needs one call's return value, but {table} is written by {why}")]
     ResultOfRows { table: String, why: String },
-    #[error("op {op} batches by cost column {column}, which its table does not have")]
+    #[error("op {op} batches by cost column {column}, which its table does not have as a number")]
     UnknownCost { op: String, column: String },
     #[error("the writers of {table} give column {column} different types")]
     WriterTypes { table: String, column: String },

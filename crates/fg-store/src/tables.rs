@@ -11,7 +11,7 @@ use crate::objstore::Store;
 use crate::overlay::{self, Columns, OverlayTable, df_error};
 use arrow_array::{Array, ArrayRef, BooleanArray, ListArray, RecordBatch, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use fg_model::formats::{self, Row};
+use fg_model::formats::{self, Loc, Row};
 use fg_model::ids::{Domain, FileId, JobId, Key, Pos, RowAddr, TableId, pos_type};
 use fg_model::part::{MapKind, TailRun};
 use fg_model::record::{File, Recipe};
@@ -26,6 +26,7 @@ use lance::deps::datafusion::prelude::col;
 use lance::deps::datafusion::scalar::ScalarValue;
 use lance_core::utils::deletion::DeletionVector;
 use lance_file::version::ConcreteFileVersion;
+use lance_io::ReadBatchParams;
 use object_store::path::Path;
 use std::ops::Range;
 use std::sync::Arc;
@@ -127,11 +128,10 @@ pub fn write_fragment(
     id: FileId,
     rows: &RecordBatch,
 ) -> impl Future<Output = Result<FileRef>> + use<> {
-    write_indexed(store, t, id, rows, &[])
+    write_children(store, t, id, rows, &[], Key::default(), &[])
 }
 
-/// `write_fragment`, with an `index:` run per column of `index` (the table's `index=`) after the
-/// `_id` run in the tail (`FileRef.extra`).
+/// `write_fragment`, with an `index:` run per column of `index` (the table's `index=`).
 pub fn write_indexed(
     store: &Store,
     t: TableId,
@@ -139,7 +139,25 @@ pub fn write_indexed(
     rows: &RecordBatch,
     index: &[String],
 ) -> impl Future<Output = Result<FileRef>> + use<> {
+    write_children(store, t, id, rows, index, Key::default(), &[])
+}
+
+/// `write_indexed`, whose rows are the children of 1→N calls of op `op_key`: `calls` holds each
+/// call's cell key, first row and child count, written as a `cache:<op>` run (`Loc` entries).
+/// After the `_id` run, the tail holds the index runs, then the cache run (`FileRef.extra`).
+pub fn write_children(
+    store: &Store,
+    t: TableId,
+    id: FileId,
+    rows: &RecordBatch,
+    index: &[String],
+    op_key: Key,
+    calls: &[(Key, u32, u32)],
+) -> impl Future<Output = Result<FileRef>> + use<> {
     let (store, rows, index) = (store.clone(), rows.clone(), index.to_vec());
+    let mut cache: Vec<(Key, Loc)> = calls.iter().map(|&(k, row, n)| (k, Loc { file: id, row, n })).collect();
+    cache.sort_by_key(|e| e.0);
+    cache.dedup_by_key(|e| e.0);
     async move {
         if id.0 == 0 {
             return Err(Error::Invalid("fragment id 0 is Lance's to assign".into()));
@@ -160,12 +178,19 @@ pub fn write_indexed(
             runs.push((c.clone(), tail.len() + start..tail.len() + bytes.len()));
             tail.extend(bytes);
         }
+        let mut maps: Vec<(MapKind, Range<usize>)> =
+            runs.into_iter().map(|(column, r)| (MapKind::Index { table: t, column }, r)).collect();
+        if !cache.is_empty() {
+            let bytes = formats::encode(&cache)?;
+            maps.push((MapKind::Cache(op_key), tail.len()..tail.len() + bytes.len()));
+            tail.extend(bytes);
+        }
         let path = file_path(&store, t, &format!("f{}", id.0));
         let (whole, size) = write_lance(&store, path.clone(), &rows, &tail).await?;
         crate::keymap::remember::<Row>(&store, &path, whole.start, &tail[..id_len])?;
         let at = |r: Range<usize>| whole.start + r.start as u64..whole.start + r.end as u64;
-        let index = |(column, r)| TailRun { map: MapKind::Index { table: t, column }, range: at(r) };
-        let (id_run, extra) = (at(0..id_len), runs.into_iter().map(index).collect());
+        let extra = maps.into_iter().map(|(map, r)| TailRun { map, range: at(r) }).collect();
+        let id_run = at(0..id_len);
         let (kind, n) = (FileKind::Fragment, rows.num_rows() as u64);
         Ok(FileRef { id, kind, path, tail: id_run, extra, rows: n, size, schema: rows.schema() })
     }
@@ -200,6 +225,13 @@ pub async fn fragment_rows(
     OverlayTable::new(store, t, Some(lance), files, recipes).await?.read(fragment, columns, None).await
 }
 
+/// The children of a 1→N cache hit `loc` in fragment `f` (`keymap::cache_runs`): every column.
+pub async fn children(store: &Store, f: &File, loc: Loc) -> Result<RecordBatch> {
+    let path = file_path(store, f.table_id, &format!("f{}", f.id.0));
+    let rows = loc.row as usize..(loc.row + loc.n) as usize;
+    read_file(store, &path, f.size, ReadBatchParams::Range(rows)).await
+}
+
 /// Table `t` at Lance version `lance` (`None` before its first commit) as SQL reads it, from the
 /// committed `files` and current `recipes` a lease carries: a view's fixed side. `_job` reads null.
 pub async fn provider(
@@ -226,7 +258,7 @@ pub async fn by_id(
     }
     let table = OverlayTable::open(store, catalog, t, None, &[]).await?;
     let ids = ids.iter().map(|s| ScalarValue::Utf8(Some(s.to_string()))).collect();
-    let found = table.find("_id", ids).await?;
+    let found = table.find("_id", crate::index::Lookup::Values(ids)).await?;
     let table = &table;
     let read = found.into_iter().map(|(id, rows)| async move {
         table.read(id, Columns::Data, rows).await?.try_collect::<Vec<_>>().await

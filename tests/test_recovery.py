@@ -6,9 +6,10 @@ import sqlite3
 import subprocess
 from pathlib import Path
 
-import fieldgraph as fg
 import pytest
 from conftest import FG, wait_until, within
+
+import fieldgraph as fg
 
 pytestmark = [pytest.mark.cluster_only, pytest.mark.mvp(5)]
 
@@ -40,8 +41,9 @@ def lose_the_host(cluster, *flags: str) -> None:
 
 
 def owner_token(cluster) -> str:
-    out = subprocess.run([FG, "token", "create", "--owner", "--cluster", cluster.clients, "--json"],
-                         env=cluster.env("owner"), capture_output=True, text=True, timeout=30)  # fmt: skip
+    env = {k: v for k, v in cluster.env("owner").items() if k != "FG_STORE"}  # `--cluster` names it
+    out = subprocess.run([FG, "token", "create", "--owner", "--cluster", cluster.clients, "--json"], check=False,
+                         env=env, capture_output=True, text=True, timeout=30)  # fmt: skip
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)["secret"]
 
@@ -49,7 +51,7 @@ def owner_token(cluster) -> str:
 def test_second_coordinator_is_refused_with_the_holders_identity(cluster):
     env = cluster.env("other", FG_LISTEN="127.0.0.1:0")
     cmd = [FG, "server", "--store", cluster.store]
-    out = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
+    out = subprocess.run(cmd, check=False, env=env, capture_output=True, text=True, timeout=30)
     assert out.returncode != 0
     assert "owned by coordinator" in out.stderr and cluster.clients in out.stderr, out.stderr
     proc = subprocess.Popen([*cmd, "--force-takeover"], env=env, stderr=subprocess.PIPE, text=True)

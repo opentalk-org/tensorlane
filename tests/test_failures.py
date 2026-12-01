@@ -7,9 +7,9 @@ import sys
 import time
 
 import pytest
+from conftest import wait_until, within
 
 import fieldgraph as fg
-from conftest import wait_until, within
 
 pytestmark = pytest.mark.mvp(3)
 
@@ -118,9 +118,13 @@ def test_partial_result_keeps_successful_rows(p):
     job = p.run(t).wait(30)
     assert job.status == "partial"
     got = p.sql("SELECT _id, y, z FROM t ORDER BY _pos").to_pylist()
-    assert [(r["y"], r["z"]) for r in got if int(r["_id"]) % 2 == 0] == [(10 * i, 10 * i + 1) for i in range(0, 10, 2)]
+    assert [(r["y"], r["z"]) for r in got if int(r["_id"]) % 2 == 0] == [
+        (10 * i, 10 * i + 1) for i in range(0, 10, 2)
+    ]
     assert all(r["y"] is None and r["z"] is None for r in got if int(r["_id"]) % 2)
-    assert [(e["_id"], e["error_type"]) for e in errors(p, "odd_fails")] == [(str(i), "ValueError") for i in (1, 3, 5, 7, 9)]
+    assert [(e["_id"], e["error_type"]) for e in errors(p, "odd_fails")] == [
+        (str(i), "ValueError") for i in (1, 3, 5, 7, 9)
+    ]
     assert all("odd" in e["message"] for e in errors(p, "odd_fails"))
 
 
@@ -197,11 +201,13 @@ def test_killed_worker_restarts_and_rows_commit_once(p, tmp_path, holder):
 def test_hanging_row_holds_up_no_other_row(p, tmp_path):
     gate = tmp_path / "gate"
     t = p.table("t", rows(40))
-    t["y"] = fg.op(hangs_at_three, timeout=30)(t.x, str(gate))
+    op = fg.op(hangs_at_three, timeout=30)
+    t["y"] = op(t.x, str(gate))
+    p.worker("w", ops=[op], count=4)
     job = p.run(t.y)
     try:
-        q = "SELECT count(y) AS n FROM t"
-        wait_until(lambda: p.sql(q).to_pylist() == [{"n": 39}], deadline=20)
+        q = "SELECT count(y) AS n FROM t WHERE x > 3"
+        wait_until(lambda: p.sql(q).to_pylist() == [{"n": 36}], deadline=20)
         assert job.status == "running", "row 3 still hangs"
     finally:
         gate.touch()

@@ -273,7 +273,7 @@ async fn referenced(store: &Store, catalog: &Catalog, dead: &[&File]) -> Result<
     }
     let runs = catalog.cell_runs(&ops.into_iter().collect::<Vec<_>>()).await?;
     let gone: BTreeSet<(TableId, FileId)> = dead.iter().map(|f| (f.table_id, f.id)).collect();
-    let live = runs.iter().filter(|f| !gone.contains(&(f.table_id, f.id)));
+    let live = runs.iter().filter(|f| f.column_name.is_some() && !gone.contains(&(f.table_id, f.id)));
     let refs = try_join_all(live.map(|f| cellrun_io::refs(store, f))).await?;
     Ok(refs.into_iter().flatten().filter(|r| gone.contains(r)).collect())
 }

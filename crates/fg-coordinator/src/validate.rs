@@ -171,7 +171,15 @@ fn types(parts: &[(JobId, &Part)], stored: &Stored) -> Vec<(JobId, String)> {
             Some(Fail::Type { column, first, second }) => {
                 failed.push((*job, format!("column {column} is {} and {}", first.0, second.0)))
             }
-            _ => *before = Schema::try_merge([before.clone(), schema]).expect("types agree"),
+            // Types agree; field metadata (codec tags) may differ and is not compared.
+            _ => {
+                let bare =
+                    schema.fields().iter().map(|f| f.as_ref().clone().with_metadata(Default::default()));
+                match Schema::try_merge([before.clone(), Schema::new(bare.collect::<Vec<_>>())]) {
+                    Ok(merged) => *before = merged,
+                    Err(e) => failed.push((*job, format!("column types: {e}"))),
+                }
+            }
         }
     }
     failed

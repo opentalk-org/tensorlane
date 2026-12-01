@@ -5,7 +5,7 @@ use object_store::path::Path;
 use std::sync::Arc;
 
 #[test]
-fn index_keys_order_like_values() -> Result<()> {
+fn index_keys_order_for_eq_in_and_ranges() -> Result<()> {
     let ints: ArrayRef = Arc::new(Int64Array::from(vec![i64::MIN, -1, 0, 3, i64::MAX]));
     let floats: ArrayRef = Arc::new(Float64Array::from(vec![f64::NEG_INFINITY, -2.5, -0.0, 0.0, 1e-9, 7.0]));
     let text: ArrayRef = Arc::new(StringArray::from(vec!["", "a", "abcdefgh1", "abcdefgh2", "b"]));
@@ -33,5 +33,10 @@ async fn a_run_finds_the_rows_of_each_value() -> Result<()> {
     let key = |v: i64| index_keys(&Int64Array::from(vec![v])).map(|k| k[0].unwrap());
     assert_eq!(find(&store, &run, &[key(5)?]).await?, [0, 2, 5], "postings of a repeated value");
     assert_eq!(find(&store, &run, &[key(7)?, key(9)?, key(8)?]).await?, [1, 4], "IN: inline rows");
+    let one = |v: i64| Int64Array::from(vec![v]);
+    let (lo, hi) = bounds(Some(&one(6)), Some(&one(9)))?;
+    assert_eq!(range(&store, &run, lo, hi).await?, [1, 4], "a range: 6 ..= 9");
+    let (lo, hi) = bounds(None, Some(&one(5)))?;
+    assert_eq!(range(&store, &run, lo, hi).await?, [0, 2, 5], "an open range: ..= 5, with postings");
     Ok(())
 }

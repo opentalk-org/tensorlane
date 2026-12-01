@@ -132,6 +132,36 @@ impl Sunk {
         self.1.iter().map(|o| format!("{o:?}")).filter(|o| o.starts_with(kind)).collect()
     }
 }
+fn spec(retries: u32, refresh: bool) -> Spec {
+    let op = OpSpec::new("count", Key([3; 16]), "test", "count");
+    let args = one("k", Int64Array::from(vec![1]));
+    let streams = vec![Stream { param: "xs".into(), table: "t".into(), id: TableId(1), columns: vec![] }];
+    let (kind, value) = (ChainKind::Stream, None);
+    Spec { op, kind, streams, args, read_version: 1, value, retries, refresh }
+}
+/// A reduce: reads every row and reports it only when it returns; counts its store reads.
+#[derive(Default)]
+struct Reduce(Worker, std::sync::atomic::AtomicUsize);
+impl Host for Reduce {
+    fn call(&self, call: Call) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
+        let end = |m| matches!(m, Msg::Input(i) if i.end);
+        let pass = Ok(Some(Msg::Pass(Pass { param: "xs".into() })));
+        Box::pin(std::future::ready(fake(
+            vec![pass],
+            move |m| if end(m) { vec![ret(6, 21)] } else { vec![] },
+        )))
+    }
+    fn actor(&self, init: Init) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
+        self.0.actor(init)
+    }
+    fn blob<'a>(&'a self, h: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
+        self.0.blob(h)
+    }
+    fn rescan(&self, t: TableId) -> futures::stream::BoxStream<'static, Result<Msg>> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.rescan(t)
+    }
+}
 /// A stream call over rows `x` at `[0, x]` read from file `f<100 + x>`, fed `chunk` rows at a time,
 /// holding `hold` bytes for a replay; `refresh` recomputes the first stored link.
 async fn run(
@@ -140,12 +170,7 @@ async fn run(
     retries: u32,
     (chunk, hold, refresh): (usize, usize, bool),
 ) -> Sunk {
-    let op = OpSpec::new("count", Key([3; 16]), "test", "count");
-    let args = one("k", Int64Array::from(vec![1]));
-    let streams = vec![Stream { param: "xs".into(), table: "t".into(), id: TableId(1), columns: vec![] }];
-    let (kind, value) = (ChainKind::Stream, None);
-    let spec = Spec { op, kind, streams, args, read_version: 1, value, retries, refresh };
-    let (mut r, mut s) = (Range::new(spec, w.clone(), start), Sunk::default());
+    let (mut r, mut s) = (Range::new(spec(retries, refresh), w.clone(), start), Sunk::default());
     r.hold = hold;
     let y = |s: &Sunk| s.0.last().map(|b| b.column(0).as_primitive::<Int64Type>().value(0));
     for xs in [1, 2, 3, 4, 5, 6].chunks(chunk) {
@@ -241,4 +266,30 @@ async fn second_passes_and_restarts_past_the_hold_read_the_store_again() {
     let w = Arc::new(Worker(Mutex::default(), Some(3), 1, false));
     let s = run(&w, Start::default(), 1, (1, 0, false)).await;
     assert_eq!((ys(&s), w.0.lock().unwrap().len()), ([1, 2, 3, 4, 5, 6].map(|x| 10 * x).to_vec(), 2));
+}
+#[tokio::test]
+async fn unreported_reads_past_the_hold_are_hashed_from_the_store() {
+    // Kept in memory or read again from the store, the link hashes the same rows.
+    let mut seen = vec![];
+    for hold in [HOLD, 1] {
+        let (w, s) = (Arc::new(Reduce::default()), &mut Sunk::default());
+        let mut r = Range::new(spec(0, false), w.clone(), Start::default());
+        r.hold = hold;
+        for x in 1..=6 {
+            r.feed(Event::Rows { input: 0, batch: rows(&[x]), file: FileId(100 + x as u64) }, s)
+                .await
+                .unwrap();
+        }
+        r.feed(Event::End { input: 0 }, s).await.unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while r.status == ChainStatus::Open {
+            assert!(Instant::now() < end, "the reduce returns");
+            tokio::task::yield_now().await;
+            r.replies(s, None).await.unwrap();
+        }
+        assert!(s.outs("Chain")[0].contains("Returned"));
+        seen.push((s.links()[0].input_digest, w.1.load(std::sync::atomic::Ordering::SeqCst)));
+    }
+    assert_eq!(seen[0].0, seen[1].0, "the same input digest");
+    assert_eq!((seen[0].1, seen[1].1), (0, 1), "rows past the hold come from one store read");
 }
