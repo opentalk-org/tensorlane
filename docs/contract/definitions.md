@@ -58,7 +58,7 @@ Writer names derive from the first table/column argument, or the source op name;
 
 ## Computed columns
 
-`t["c"] = expression` accepts the direct `Column` returned by a row op on that same table. A field projection, ordinary input column, other table's expression, or name starting with `_` fails. One producing node cannot be named twice on the same table. Assignment updates the Python definition; it does not compute or immediately submit a recipe. SQL from the same handle receives these local recipe definitions and hides incompatible stored cells.
+`t["c"] = expression` accepts the direct `Column` returned by a row op on that same table. A field projection, ordinary input column, other table's expression, or name starting with `_` fails. One producing node cannot be named twice on the same table. Assignment updates the Python definition; it does not compute or immediately submit a recipe. SQL from the same handle receives these local recipe definitions and hides incompatible stored cells. It also plans the `Table.of` views of the handle's named tables that no run has submitted yet, under their derived `name`.
 
 `del t["c"]` updates local definitions and, for a named table, calls native recipe deletion immediately. Native checks reject system columns and tables used by active jobs. It can also remove an editable input column. Column rename and row edits are in [storage.md](storage.md).
 

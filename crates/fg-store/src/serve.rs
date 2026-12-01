@@ -48,15 +48,22 @@ pub struct LeaseSet {
 }
 
 /// What a SQL session sees: `org` scopes the fleet tables (`None`: no token or an owner token,
-/// which see everything); `leases` fill `fg.nodes.leases`; `pending` are the client's pending
-/// column definitions, `(table, column, op key)`, read as current recipes by this query only;
+/// which see everything); `leases` fill `fg.nodes.leases`; `pending` is read by this query only;
 /// `fleet` holds the cluster's other projects (`None`: a project alone).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Session {
     pub(crate) org: Option<String>,
     pub(crate) leases: Vec<NodeLease>,
-    pub(crate) pending: Vec<(TableId, String, Key)>,
+    pub(crate) pending: Pending,
     pub(crate) fleet: Option<Arc<dyn Fleet>>,
+}
+
+/// A client handle's definitions no run submitted: `columns` `(table, column, op key)`, read as
+/// current recipes; `views` `(name, SQL, params JSON)` not in the catalog, planned if they can be.
+#[derive(Clone, Debug, Default)]
+pub struct Pending {
+    pub columns: Vec<(TableId, String, Key)>,
+    pub views: Vec<(String, String, String)>,
 }
 
 /// The projects of a cluster, for SQL that names another one (`project.t`, `org.project.t`) and
@@ -86,12 +93,12 @@ pub async fn serve_sql(
     q: &str,
     p: &Params,
     leases: &[NodeLease],
-    pending: &[(TableId, String, Key)],
+    pending: &Pending,
     fleet: Option<&Arc<dyn Fleet>>,
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
     authorize(grant, &Access::Sql { org: &org(cat).await?, shared: &[] })?;
     let org = grant.org.clone().filter(|_| grant.kind != TokenKind::Owner);
-    let (leases, pending, fleet) = (leases.to_vec(), pending.to_vec(), fleet.cloned());
+    let (leases, pending, fleet) = (leases.to_vec(), pending.clone(), fleet.cloned());
     let session = Session { org, leases, pending, fleet };
     Ok(sql::stream_as(store, cat, &session, q, p).await?.map(|b| b.and_then(sql::blob_hashes)).boxed())
 }

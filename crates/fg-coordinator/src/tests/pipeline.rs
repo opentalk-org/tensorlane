@@ -202,6 +202,16 @@ fn a_chained_rounds_rows_the_catalog_already_holds_are_validated_once() {
     links.context(&super::Tickets(vec![(t, 1)]), &mut hits, &mut Default::default());
     let ids: Vec<_> = hits[&t].iter().flat_map(|(_, ids)| ids).map(|(k, _)| *k).collect();
     assert_eq!(ids, vec![seen.0, new.0]);
+    // A restarted call's row and its void in one part of the round before: its rewrite in this
+    // round finds no row ("written twice, at [1, 0, 2] and [1, 0, 2]" else).
+    let voided = (Key([3; 16]), (Pos(vec![1, 0, 2]), fg_model::formats::Row { file: FileId(8), row: 0 }));
+    if let Some(l) = links.0.lock().unwrap().get_mut(&t) {
+        l.sides = vec![(job, vec![voided])];
+        l.gone = [fg_model::ids::RowAddr::new(FileId(8), 0)].into();
+    }
+    let mut hits = crate::validate::Hits::new();
+    links.context(&super::Tickets(vec![(t, 1)]), &mut hits, &mut Default::default());
+    assert!(hits[&t].iter().all(|(_, ids)| ids.is_empty()), "{:?}", hits[&t]);
 }
 
 #[tokio::test]

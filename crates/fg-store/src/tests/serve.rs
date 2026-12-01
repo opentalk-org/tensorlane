@@ -13,22 +13,22 @@ async fn serve_streams_sql_after_auth() -> Result<()> {
     let store = Store::new(std::sync::Arc::new(s.faults.clone()), &s.url)?;
     let cat = Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await?;
     let (ok, other) = (grant(TokenKind::Client, LOCAL_ORG), grant(TokenKind::Client, "other"));
-    let q = "SELECT * FROM unnest(range(0, 100000)) AS t(n)";
+    let (q, no) = ("SELECT * FROM unnest(range(0, 100000)) AS t(n)", Pending::default());
     let batches: Vec<RecordBatch> =
-        serve_sql((&store, &cat), &ok, q, &Params::None, &[], &[], None).await?.try_collect().await?;
+        serve_sql((&store, &cat), &ok, q, &Params::None, &[], &no, None).await?.try_collect().await?;
     assert!(batches.len() > 1, "results arrive as several batches");
     assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 100_000);
-    let denied = serve_sql((&store, &cat), &other, q, &Params::None, &[], &[], None).await.map(drop);
+    let denied = serve_sql((&store, &cat), &other, q, &Params::None, &[], &no, None).await.map(drop);
     assert!(matches!(denied, Err(Error::Denied(_))), "another org gets only an error");
     let none: Vec<RecordBatch> =
-        serve_sql((&store, &cat), &ok, "SELECT 1 AS x LIMIT 0", &Params::None, &[], &[], None)
+        serve_sql((&store, &cat), &ok, "SELECT 1 AS x LIMIT 0", &Params::None, &[], &no, None)
             .await?
             .try_collect()
             .await?;
     assert_eq!(none[0].schema().field(0).name(), "x", "an empty result keeps its schema");
     let node = grant(TokenKind::Node, LOCAL_ORG);
     assert!(
-        serve_sql((&store, &cat), &node, q, &Params::None, &[], &[], None).await.is_err(),
+        serve_sql((&store, &cat), &node, q, &Params::None, &[], &no, None).await.is_err(),
         "nodes serve, they do not query"
     );
     Ok(())
@@ -53,10 +53,10 @@ async fn fleet_tables_scope_by_token() -> Result<()> {
         generation: 3,
         sets: vec![LeaseSet { set: "s".into(), lo: 0, hi: 4 }],
     };
-    let leases = [lease("n0", LOCAL_ORG), lease("n1", "other")];
+    let (leases, no) = ([lease("n0", LOCAL_ORG), lease("n1", "other")], Pending::default());
     let first = async |g: &Grant, q: &str| -> Result<Vec<String>> {
         let b: Vec<RecordBatch> =
-            serve_sql((&store, &cat), g, q, &Params::None, &leases, &[], None).await?.try_collect().await?;
+            serve_sql((&store, &cat), g, q, &Params::None, &leases, &no, None).await?.try_collect().await?;
         Ok(b.iter()
             .flat_map(|b| b.column(0).as_string::<i32>().iter().map(|v| v.unwrap().to_owned()))
             .collect())
@@ -104,9 +104,10 @@ async fn pending_recipes_override_one_query() -> Result<()> {
     commit(&store, &cat, &change(write_fragment(&store, t, FileId(16), &rows).await?)).await?;
     commit(&store, &cat, &change(crate::cellrun_io::write(&store, t, FileId(17), &run).await?)).await?;
     let owner = Grant { org: None, ..grant(TokenKind::Owner, "") };
-    let read = async |c: &str, pending: &[(TableId, String, Key)]| -> Result<Vec<String>> {
+    let read = async |c: &str, columns: &[(TableId, String, Key)]| -> Result<Vec<String>> {
         let q = format!("SELECT coalesce(CAST({c} AS VARCHAR), '-') FROM t ORDER BY _pos");
-        let b: Vec<RecordBatch> = serve_sql((&store, &cat), &owner, &q, &Params::None, &[], pending, None)
+        let pending = Pending { columns: columns.to_vec(), views: vec![] };
+        let b: Vec<RecordBatch> = serve_sql((&store, &cat), &owner, &q, &Params::None, &[], &pending, None)
             .await?
             .try_collect()
             .await?;
@@ -117,5 +118,13 @@ async fn pending_recipes_override_one_query() -> Result<()> {
     assert_eq!(read("z", &[(t, "z".into(), k1)]).await?, ["-", "-"], "a new column reads null");
     assert_eq!(read("y", &[]).await?, ["1", "2"], "nothing was stored");
     assert!(cat.recipes(t).await?.iter().all(|r| r.column_name == "y" && r.op_key == k1));
+    let view = |name: &str, from: &str| (name.to_owned(), format!("SELECT * FROM {from}"), "{}".to_owned());
+    let views = Pending { columns: vec![], views: vec![view("w", "gone"), view("v", "t")] };
+    let q = "SELECT count(*) FROM v";
+    let b: Vec<RecordBatch> =
+        serve_sql((&store, &cat), &owner, q, &Params::None, &[], &views, None).await?.try_collect().await?;
+    let n = b[0].column(0).as_primitive::<arrow_array::types::Int64Type>().value(0);
+    assert_eq!(n, 2, "a pending view plans for one query; one over a missing table refuses none");
+    assert!(cat.table_id("v").await?.is_none(), "nothing was defined");
     Ok(())
 }

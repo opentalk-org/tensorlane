@@ -162,7 +162,8 @@ pub async fn check_views(
         }
         _ => None,
     });
-    let session = crate::serve::Session { pending: pending.collect(), ..Default::default() };
+    let pending = crate::serve::Pending { columns: pending.collect(), views: vec![] };
+    let session = crate::serve::Session { pending, ..Default::default() };
     let ctx = crate::sql::context_as(store, catalog, &session).await?;
     let views = graph.nodes.iter().filter_map(|n| match n {
         (Name::View(v), Node::View { sql, params }) => {
@@ -255,7 +256,7 @@ pub(crate) async fn plan_views(ctx: &SessionContext, catalog: &Catalog, rows: &[
 /// Registers each of `views` (name, SQL, params JSON, whether unstored) in `ctx` once it plans, in
 /// turn until none more does: an unstored one as its plan, a stored one as no rows of its columns.
 /// Returns those that never planned, with their last error.
-async fn stand_in<'a>(
+pub(crate) async fn stand_in<'a>(
     ctx: &SessionContext,
     catalog: Option<&Catalog>,
     mut left: Vec<(&'a str, &'a str, &'a str, bool)>,

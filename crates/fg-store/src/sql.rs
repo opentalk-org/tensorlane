@@ -178,7 +178,7 @@ pub(crate) async fn context_as(
     let mut ctx = SessionContext::new_with_config(config);
     let rows = catalog.tables().await?;
     let names = rows.iter().filter(|t| t.kind != TableKind::System).map(|t| t.name.clone()).collect();
-    let (store_, catalog_, pending) = (store.clone(), catalog.clone(), session.pending.clone());
+    let (store_, catalog_, pending) = (store.clone(), catalog.clone(), session.pending.columns.clone());
     let opened = Arc::<std::sync::Mutex<HashMap<_, _>>>::default();
     let tables = Tables { store: store_, catalog: catalog_, names, pending, opened: opened.clone() };
     let default = ctx.catalog("datafusion").expect("the default catalog exists");
@@ -188,6 +188,9 @@ pub(crate) async fn context_as(
         .ctx("sql")?;
     functions::register(&mut ctx)?;
     crate::classify::plan_views(&ctx, catalog, &rows).await?;
+    // A query's pending views (`Table.of` before its run) plan when what they read exists.
+    let views = session.pending.views.iter().map(|(n, s, p)| (n.as_str(), s.as_str(), p.as_str(), true));
+    crate::classify::stand_in(&ctx, Some(catalog), views.collect()).await?;
     Ok(ctx)
 }
 

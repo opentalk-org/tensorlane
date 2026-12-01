@@ -8,12 +8,12 @@ use crate::{ControlAnswer, Shared};
 use arrow_array::RecordBatch;
 use fg_logic::ir::{GraphSpec, Name, Node};
 use fg_model::fleet::{Secret, StoreRow};
-use fg_model::ids::{JobId, Key, TableId};
+use fg_model::ids::{JobId, TableId};
 use fg_model::record::{JobState, TableKind};
 use fg_model::wire::{Reply, Rpc};
 use fg_model::{Error, Result};
 use fg_store::sql::{self, Params};
-use fg_store::{auth::Grant, reconcile::CatalogEdit, records::Row, tables};
+use fg_store::{auth::Grant, reconcile::CatalogEdit, records::Row, serve::Pending, tables};
 use futures::TryStreamExt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -78,16 +78,22 @@ pub(crate) struct Query {
     pub(crate) ir: Option<Vec<u8>>,
 }
 
-/// The pending column definitions of `ir`, `(table, column, op key)`, on tables that exist: read
-/// as current recipes by one query only.
-async fn pending(s: &Shared, ir: Option<&[u8]>) -> Result<Vec<(TableId, String, Key)>> {
-    let Some(ir) = ir else { return Ok(vec![]) };
-    let graph = GraphSpec::decode(ir)?;
-    let mut out = vec![];
-    for (name, node) in &graph.nodes {
-        let (Name::Column { table, column }, Node::Column { op, .. }) = (name, node) else { continue };
-        if let Some(t) = s.catalog.table_id(table).await? {
-            out.push((t, column.clone(), op.op_key));
+/// The pending definitions of `ir`, read by one query only: its columns on tables that exist and
+/// its views (`Table.of`) that do not.
+async fn pending(s: &Shared, ir: Option<&[u8]>) -> Result<Pending> {
+    let Some(ir) = ir else { return Ok(Pending::default()) };
+    let mut out = Pending::default();
+    for (name, node) in GraphSpec::decode(ir)?.nodes {
+        match (name, node) {
+            (Name::Column { table, column }, Node::Column { op, .. }) => {
+                out.columns.extend(s.catalog.table_id(&table).await?.map(|t| (t, column, op.op_key)));
+            }
+            (Name::View(v), Node::View { sql, params }) => {
+                if s.catalog.table_id(&v).await?.is_none() {
+                    out.views.push((v, sql, params));
+                }
+            }
+            _ => {}
         }
     }
     Ok(out)

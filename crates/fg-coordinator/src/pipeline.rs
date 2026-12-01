@@ -82,15 +82,16 @@ impl Links {
         let links = self.0.lock().unwrap();
         let mut bases = Bases::new();
         for (t, l) in tickets.0.iter().filter_map(|(t, _)| Some((*t, links.get(t)?))) {
+            // What the round before deleted is gone, its own parts' rows too (a restart's void); if
+            // it recorded before the probe, its rows are in `hits` already.
+            let gone = |(_, (_, r)): &(Key, At)| l.gone.contains(&RowAddr::new(r.file, r.row));
             let sides = hits.entry(t).or_default();
-            for (_, ids) in sides.iter_mut() {
-                ids.retain(|(_, (_, r))| !l.gone.contains(&RowAddr::new(r.file, r.row)));
-            }
-            // A round before it that recorded before the probe is in `hits` already.
+            sides.iter_mut().for_each(|(_, ids)| ids.retain(|x| !gone(x)));
             let row = |(k, (p, r)): &(Key, At)| (*k, p.clone(), r.file, r.row);
             let probed: BTreeSet<_> = sides.iter().flat_map(|(_, ids)| ids.iter().map(row)).collect();
+            let new = |x: &&(Key, At)| !probed.contains(&row(x)) && !gone(x);
             for (job, ids) in &l.sides {
-                let ids: Vec<_> = ids.iter().filter(|x| !probed.contains(&row(x))).cloned().collect();
+                let ids: Vec<_> = ids.iter().filter(new).cloned().collect();
                 sides.extend((!ids.is_empty()).then_some((*job, ids)));
             }
             let schemas = stored.get(&t).map(|s| s.as_ref().clone()).into_iter().chain(l.schemas.clone());

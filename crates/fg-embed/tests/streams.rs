@@ -307,6 +307,12 @@ async fn a_worker_killed_mid_call_restarts_and_rewrites_its_rows() {
     let e = open("a_worker_killed_mid_call_restarts_and_rewrites_its_rows").await;
     unsafe { std::env::set_var(DIED, e._s.dir.path().join("died")) }; // the workers inherit it
     e.p.define("t", table(&SIX)).await.unwrap();
+    // Slow manifest PUTs keep each round in flight, so the next round builds on it (`pipeline`):
+    // on the one whose part holds the old `Seen` row and its void, the rewrite was "written twice".
+    for t in 1..=32 {
+        let (put, slow) = (fg_testkit::Op::Put, fg_testkit::Action::Delay(Duration::from_millis(100)));
+        e._s.faults.inject(put, &format!("tables/{t}/_versions"), slow);
+    }
     // As Python's `p.table("o", op(...))`: the call's rows in its hidden table, keyed by `id`, copied into `o`.
     let mut g = GraphSpec::default();
     rows(&mut g, "_dies", "dies");

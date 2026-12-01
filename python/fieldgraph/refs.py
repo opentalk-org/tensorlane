@@ -120,7 +120,7 @@ class Table(_Ref):
     ):
         self._set(_project=project, name=name, _node=node, _editable=editable, _existing=existing)
         self._set(_columns={}, _view=None, _params={}, _over=over, _writers={}, _of=None, _frozen=None)
-        self._set(_groups=_wired(self), _dest=None)
+        self._set(_groups=_wired(self), _dest=None, _ofs={})  # _ofs: its `of` views, by name
 
     def _change(self) -> None:
         if self._frozen:
@@ -181,6 +181,7 @@ class Table(_Ref):
 
         (t := Table(self._project))._set(_of=(self, codec.type_tag(type_), type_))
         t._set(name=ir.source(t)[0])  # its view's derived name, which SQL reads (K13)
+        self._ofs[t.name] = t  # SQL from this handle plans it before a run submits it
         return t
 
     def append(self, rows) -> None:
