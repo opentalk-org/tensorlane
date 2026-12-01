@@ -26,7 +26,7 @@ fn with_x(ids: &[&str], pos: &[i64], x: Vec<Option<i64>>) -> RecordBatch {
 
 /// Tables `names`, each committed as rows a, b at positions 1, 2 (`x` NULL at 2), and a lease
 /// reading them live, the `i`th written by writer `5 + i`.
-async fn committed(names: &[&str]) -> (fg_testkit::TempStore, Store, Lease) {
+pub(crate) async fn committed(names: &[&str]) -> (fg_testkit::TempStore, Store, Lease) {
     let s = fg_testkit::TempStore::default();
     let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
     let catalog = Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();

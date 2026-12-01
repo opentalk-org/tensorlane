@@ -20,7 +20,7 @@ use fg_model::formats::Row;
 use fg_model::ids::{FileId, Key, Pos};
 use fg_model::wire::Call;
 use fg_model::{Error, Result};
-use lance::deps::datafusion::arrow::compute::{concat_batches, take};
+use lance::deps::datafusion::arrow::compute::take;
 use lance::deps::datafusion::arrow::ipc::reader::StreamReader;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -71,7 +71,7 @@ pub(crate) type Known = HashMap<String, std::collections::BTreeMap<usize, fg_log
 pub(crate) fn cell_keys(
     op_key: &Key,
     constants: &[u8],
-    params: &[(String, Param)],
+    (params, streams): (&[(String, Param)], &[Key]),
     batch: &RecordBatch,
     known: &Known,
 ) -> Result<Vec<Key>> {
@@ -88,7 +88,7 @@ pub(crate) fn cell_keys(
         Ok(keys)
     });
     let args: Vec<Vec<Key>> = args.collect::<Result<_>>()?;
-    let row = |r: usize| args.iter().map(|a| a[r]).collect::<Vec<Key>>();
+    let row = |r: usize| args.iter().map(|a| a[r]).chain(streams.iter().copied()).collect::<Vec<Key>>();
     Ok((0..batch.num_rows()).map(|r| keys::cell_key(op_key, constants, &row(r))).collect())
 }
 
@@ -98,6 +98,7 @@ pub(crate) fn args(params: &[(String, Param)], batch: &RecordBatch, rows: &[usiz
     let picked = UInt32Array::from_iter_values(rows.iter().map(|r| *r as u32));
     let (fields, columns): (Vec<Field>, Vec<ArrayRef>) = params
         .iter()
+        .filter(|(_, p)| !matches!(p, Param::Stream { .. })) // fed, not an argument (`pass::Feeds`)
         .map(|(name, p)| arg(name, p, batch, &picked))
         .collect::<Result<Vec<_>>>()?
         .into_iter()
@@ -191,15 +192,35 @@ pub(crate) fn init(op: &fg_logic::ir::OpSpec) -> Result<Option<fg_model::wire::I
     let one = arrow_array::RecordBatchOptions::new().with_row_count(Some(1));
     let row = RecordBatch::try_new_with_options(Arc::new(arrow_schema::Schema::empty()), vec![], &one)?;
     let (instance, entry, seed) = (op.op_key, op.entry.clone(), keys::seed(&op.op_key));
-    Ok(Some(fg_model::wire::Init { instance, entry, seed, body: args(&params, &row, &[0])? }))
+    Ok(Some(fg_model::wire::Init { instance, entry, seed, body: args(&params, &row, &[0])?, bundle: None }))
 }
 
 /// The call of `op` over `args`, keyed and seeded by `key`.
-pub(crate) fn call(op: &fg_logic::ir::OpSpec, key: Key, args: RecordBatch) -> Call {
+pub(crate) fn call(
+    op: &fg_logic::ir::OpSpec,
+    key: Key,
+    args: RecordBatch,
+    params: &[(String, Param)],
+) -> Call {
     let (op_key, seed, lang, entry) = (op.op_key, keys::seed(&key), op.lang.clone(), op.entry.clone());
     let instance = (!op.init.is_empty()).then_some(op.op_key);
-    let (method, streams, tmpdir, batch) = (None, vec![], String::new(), op.exec.batch.is_some());
-    Call { op_key, call_key: key, seed, lang, entry, args, instance, method, streams, tmpdir, batch }
+    let streams =
+        params.iter().filter(|p| matches!(p.1, Param::Stream { .. })).map(|p| p.0.clone()).collect();
+    let (method, tmpdir, batch) = (None, String::new(), op.exec.batch.is_some());
+    Call {
+        op_key,
+        call_key: key,
+        seed,
+        lang,
+        entry,
+        args,
+        instance,
+        method,
+        streams,
+        tmpdir,
+        batch,
+        bundle: None,
+    }
 }
 
 /// The 1→N children of a parent: `_id` (the `key=` field of each record; where it is missing or
@@ -244,7 +265,9 @@ impl Head {
     pub(crate) fn of(spec: &crate::expand::Spec, row: &RecordBatch) -> Result<Head> {
         let column =
             |c: &str| row.column_by_name(c).ok_or_else(|| Error::Invalid(format!("rows without {c}")));
-        let call = cell_keys(&spec.op.op_key, &spec.constants, &spec.params, row, &Known::new())?[0];
+        let call =
+            cell_keys(&spec.op.op_key, &spec.constants, (&spec.params, &spec.streams), row, &Known::new())?
+                [0];
         let id = lance::deps::datafusion::arrow::compute::cast(column("_id")?, &DataType::Utf8)?;
         let id = id.as_string::<i32>().value(0).to_owned();
         let pos = Pos::from_arrow(column("_pos")?.as_list::<i32>())?.remove(0);
@@ -254,8 +277,9 @@ impl Head {
     }
 }
 
-/// Rows a 1→N chunk holds at most; it also closes once it holds `CHUNK_BYTES`.
-pub(crate) const CHUNK_ROWS: usize = 1024;
+/// Rows a fragment of yields (a chain's, a 1→N parent's children) holds at most; it also closes
+/// once it holds `CHUNK_BYTES`: the one rule for every path that writes yields.
+pub(crate) const CHUNK_ROWS: usize = 65536;
 pub(crate) const CHUNK_BYTES: usize = 8 << 20;
 
 /// `records` in slices within both limits, holding none back; a slice of one row may pass `CHUNK_BYTES`.
@@ -263,47 +287,6 @@ pub(crate) fn split(records: RecordBatch) -> Vec<RecordBatch> {
     let (n, bytes) = (records.num_rows(), records.get_array_memory_size().max(1));
     let per = CHUNK_ROWS.min(n * CHUNK_BYTES / bytes).max(1);
     (0..n).step_by(per).map(|i| records.slice(i, per.min(n - i))).collect()
-}
-
-/// A parent's yields not yet in a chunk.
-#[derive(Default)]
-pub(crate) struct Chunker {
-    pending: Vec<RecordBatch>,
-    rows: usize,
-    bytes: usize,
-}
-
-impl Chunker {
-    /// Adds records; returns the chunks that reached a limit, each of at most `CHUNK_ROWS` rows.
-    pub(crate) fn push(&mut self, records: RecordBatch) -> Result<Vec<RecordBatch>> {
-        (self.rows, self.bytes) =
-            (self.rows + records.num_rows(), self.bytes + records.get_array_memory_size());
-        self.pending.push(records);
-        if self.rows < CHUNK_ROWS && self.bytes < CHUNK_BYTES {
-            return Ok(vec![]);
-        }
-        let all = self.take()?.expect("records are pending");
-        let mut chunks: Vec<RecordBatch> = (0..all.num_rows())
-            .step_by(CHUNK_ROWS)
-            .map(|i| all.slice(i, CHUNK_ROWS.min(all.num_rows() - i)))
-            .collect();
-        if chunks.len() > 1 && chunks.last().is_some_and(|c| c.num_rows() < CHUNK_ROWS) {
-            let rest = chunks.pop().expect("a last chunk");
-            (self.rows, self.bytes) = (rest.num_rows(), rest.get_array_memory_size());
-            self.pending.push(rest);
-        }
-        Ok(chunks)
-    }
-
-    /// The records pending, as one chunk.
-    pub(crate) fn take(&mut self) -> Result<Option<RecordBatch>> {
-        let pending = std::mem::take(&mut self.pending);
-        (self.rows, self.bytes) = (0, 0);
-        match pending.first() {
-            None => Ok(None),
-            Some(first) => Ok(Some(concat_batches(&first.schema(), &pending)?)),
-        }
-    }
 }
 
 /// Where a retry's children `again`, from index `from`, first differ from the `sent` ones.

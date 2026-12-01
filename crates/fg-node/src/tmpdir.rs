@@ -259,7 +259,9 @@ pub(crate) async fn capture(
 /// single `Error`. Dropping it closes the stream, which cancels an unfinished call, frees its
 /// slot room and removes its `TMPDIR`.
 pub(crate) struct CallStream {
-    pub(crate) stream: Stream,
+    pub(crate) stream: Arc<Stream>,
+    /// A per-row or 1→N call's streams: `recv` answers each `Pass` itself (`pass::Feeds`).
+    pub(crate) fed: Option<crate::range::pass::Fed>,
     pub(crate) lost: Arc<AtomicBool>,
     pub(crate) tag: Option<Arc<Tag>>,
     pub(crate) done: AtomicBool,
@@ -279,16 +281,29 @@ impl CallStream {
     }
 
     pub(crate) async fn recv(&self) -> Result<Option<Msg>> {
-        if self.done.load(Relaxed) {
-            return Ok(None);
-        }
-        let gone = Error::Transient("the worker closed the call stream before its end".into());
-        match crate::serve::past_blobs(&self.stream, self.blobs.as_ref()).await {
-            Ok(Some(Msg::Mark(Mark::End))) => (self.done.store(true, Relaxed), Ok(None)).1,
-            Ok(Some(m @ Msg::Error { .. })) if !self.actor => (self.done.store(true, Relaxed), Ok(Some(m))).1,
-            Ok(Some(m)) => Ok(Some(m)),
-            Ok(None) => Err(self.lose(gone).await),
-            Err(e) => Err(self.lose(e).await),
+        loop {
+            if self.done.load(Relaxed) {
+                return Ok(None);
+            }
+            let gone = Error::Transient("the worker closed the call stream before its end".into());
+            let next = crate::serve::past_blobs(&self.stream, self.blobs.as_ref());
+            let got = match &self.fed {
+                Some(fed) => tokio::select! { got = next => got, e = fed.failed() => Err(e) },
+                None => next.await,
+            };
+            return match (got, &self.fed) {
+                (Ok(Some(Msg::Pass(p))), Some(fed)) => {
+                    fed.pass(&p.param, self.stream.clone())?;
+                    continue;
+                }
+                (Ok(Some(Msg::Mark(Mark::End))), _) => (self.done.store(true, Relaxed), Ok(None)).1,
+                (Ok(Some(m @ Msg::Error { .. })), _) if !self.actor => {
+                    (self.done.store(true, Relaxed), Ok(Some(m))).1
+                }
+                (Ok(Some(m)), _) => Ok(Some(m)),
+                (Ok(None), _) => Err(self.lose(gone).await),
+                (Err(e), _) => Err(self.lose(e).await),
+            };
         }
     }
 

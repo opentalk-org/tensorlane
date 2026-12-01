@@ -12,7 +12,6 @@
 use fg_model::Result;
 use fg_model::ids::{FileId, GenId, JobId, TableId};
 use fg_store::catalog::Catalog;
-use futures::future::{BoxFuture, Shared};
 use std::collections::HashMap;
 use std::ops::Range;
 use tokio::sync::Mutex;
@@ -103,21 +102,12 @@ pub struct Blocks {
     catalog: Catalog,
     /// Reserved, not yet granted values per counter name; one entry per table at most.
     chunks: Mutex<HashMap<String, Range<u64>>>,
-    /// Pack uploads in flight (`Shared::put_bundle`): no commit starts before they land.
-    uploads: std::sync::Mutex<Vec<Upload>>,
     pub(crate) unrecorded: Mutex<Unrecorded>,
 }
 
-pub(crate) type Upload = Shared<BoxFuture<'static, std::result::Result<(), String>>>;
-
 impl Blocks {
     pub fn new(catalog: Catalog) -> Blocks {
-        Blocks {
-            catalog,
-            chunks: Mutex::default(),
-            uploads: Default::default(),
-            unrecorded: Mutex::default(),
-        }
+        Blocks { catalog, chunks: Mutex::default(), unrecorded: Mutex::default() }
     }
 
     /// The next value of `counter`, from a reservation made durable before it is granted.
@@ -165,18 +155,6 @@ impl Blocks {
     /// The next commit round: every commit, a round of parts or an edit, has its own.
     pub async fn round(&self) -> Result<u64> {
         self.next(Counter::Round).await
-    }
-
-    /// Waits for the pack uploads in flight, so no commit names a pack before it lands (O-R9).
-    pub(crate) async fn landed(&self) -> Result<()> {
-        let uploads = self.uploads.lock().unwrap().clone();
-        let failed = futures::future::join_all(uploads).await.into_iter().find_map(|r| r.err());
-        self.uploads.lock().unwrap().retain(|u| u.peek().is_none());
-        failed.map_or(Ok(()), |e| Err(fg_model::Error::Transient(e)))
-    }
-
-    pub(crate) fn uploading(&self, upload: Upload) {
-        self.uploads.lock().unwrap().push(upload);
     }
 
     pub async fn generation(&self) -> Result<GenId> {
@@ -229,8 +207,8 @@ impl crate::Shared {
     }
 }
 
-type Edits = Vec<(TableId, fg_store::reconcile::CatalogEdit)>;
-type Set = std::collections::BTreeSet<TableId>;
+pub(crate) type Edits = Vec<(TableId, fg_store::reconcile::CatalogEdit)>;
+pub(crate) type Set = std::collections::BTreeSet<TableId>;
 use fg_store::{catalog::RoundRecord as Record, tables::Change};
 
 /// Catalog edits applied but not in the store yet, oldest first, and since when.
@@ -333,10 +311,30 @@ pub(crate) async fn commit_round(
     catalog: &Catalog,
     blocks: &Blocks,
     changes: &[Change],
-    mut record: Record,
+    record: Record,
     tables: &Set,
 ) -> Result<(u64, Set)> {
-    blocks.landed().await?;
+    let none = fg_store::tables::Bases::new();
+    let (round, edited, mine, mut staged) =
+        stage_round(store, catalog, blocks, changes, record, tables, &none).await?;
+    let done = async { staged.land(store).await.and(staged.record(store, catalog).await) };
+    match done.await {
+        Ok(()) => Ok((round, edited)),
+        Err(e) => Err(unstage(blocks, mine, e).await),
+    }
+}
+
+/// `commit_round` up to its manifests, built over `bases`: the round, the tables whose catalog
+/// edits it holds, those edits (`unstage` puts them back if it fails), and the staged round.
+pub(crate) async fn stage_round(
+    store: &fg_store::objstore::Store,
+    catalog: &Catalog,
+    blocks: &Blocks,
+    changes: &[Change],
+    mut record: Record,
+    tables: &Set,
+    bases: &fg_store::tables::Bases,
+) -> Result<(u64, Set, Edits, fg_store::tables::Staged)> {
     let carrier = changes.first().map(|c| c.table);
     let (round, mine) = {
         let mut q = blocks.unrecorded.lock().await; // the round's number orders it among the log's
@@ -355,15 +353,18 @@ pub(crate) async fn commit_round(
         |(t, e): (TableId, _)| (if t == fg_store::reconcile::PROJECT { carrier.unwrap_or(t) } else { t }, e);
     record.edits = mine.iter().cloned().chain(std::mem::take(&mut record.edits)).map(carried).collect();
     let record = Record { round, ..record };
-    match fg_store::tables::commit_with(store, catalog, changes, record).await {
-        Ok(()) => Ok((round, edited)),
-        Err(e) => {
-            let mut q = blocks.unrecorded.lock().await;
-            q.since.get_or_insert_with(std::time::Instant::now);
-            q.edits.splice(0..0, mine);
-            Err(e)
-        }
+    match fg_store::tables::stage(store, catalog, changes, record, bases).await {
+        Ok(staged) => Ok((round, edited, mine, staged)),
+        Err(e) => Err(unstage(blocks, mine, e).await),
     }
+}
+
+/// A staged round failed with `e`: its unrecorded edits go back to the log, for the next round.
+pub(crate) async fn unstage(blocks: &Blocks, mine: Edits, e: fg_model::Error) -> fg_model::Error {
+    let mut q = blocks.unrecorded.lock().await;
+    q.since.get_or_insert_with(std::time::Instant::now);
+    q.edits.splice(0..0, mine);
+    e
 }
 
 #[cfg(test)]

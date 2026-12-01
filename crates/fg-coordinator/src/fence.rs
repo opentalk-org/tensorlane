@@ -12,6 +12,7 @@
 use crate::Shared;
 use crate::facts;
 use crate::jobs::{Count, Event};
+use crate::leases::Stealing;
 use crate::round::Trigger;
 use fg_logic::fence::{Dep, Producer, cascade};
 use fg_logic::ir::LeaseIr;
@@ -95,7 +96,14 @@ impl Shared {
         let Some(received) = self.intake.lock().unwrap().fence(g) else { return };
         let fence = message(g, why, received);
         // Its in-flight steal is cancelled: an answer is ignored, and the relet takes the whole region.
-        self.fleet.lock().unwrap().stealing.remove(&g).inspect(tokio::task::AbortHandle::abort);
+        // It is never asked again: a silent node's stream would hold the ask, and the release after it.
+        if let Some(Stealing::Asking(ask)) = self.fleet.lock().unwrap().stealing.insert(g, Stealing::Fenced) {
+            ask.abort();
+        }
+        // Its readers drop its edges (core-model §3.5.5), so a partitioned zombie never holds them;
+        // they are read now, before a relet may release the gen.
+        let writes = self.fleet.lock().unwrap().leases.get(&g).map(|h| facts::writes(&h.lease));
+        let readers = self.readers(&writes.unwrap_or_default());
         if why == Why::Lost {
             let at = self.started.load(std::sync::atomic::Ordering::Relaxed);
             self.fleet.lock().unwrap().relets.push((g, at));
@@ -105,9 +113,7 @@ impl Shared {
             let send = stream.send(Msg::Fence(fence.clone()));
             let _ = tokio::time::timeout(self.config.beat, send).await;
         }
-        // Its readers drop its edges (core-model §3.5.5): a partitioned zombie never holds them.
-        let writes = self.fleet.lock().unwrap().leases.get(&g).map(|h| facts::writes(&h.lease));
-        for reader in self.readers(&writes.unwrap_or_default()) {
+        for reader in readers {
             let _ = tokio::time::timeout(self.config.beat, reader.send(Msg::Fence(fence.clone()))).await;
         }
         self.notify(Notice { fences: vec![fence], ..Notice::default() });
@@ -267,6 +273,7 @@ impl Shared {
         if let (Some(why), Event::Fail(_, op)) = (&reason, &event) {
             let _ = self.record_failure(job, why, op.as_deref()).await; // the job's state says it failed
         }
+        let code = self.store_owed(run.record.bundle.as_deref()).await; // before the job's record
         // Recorded in the store before `wait` hears of it: a recovered host still reports it. A
         // job whose last round carried its end (`ending`) is recorded already.
         let stored = match run.record.status == state && reason.is_none() {
@@ -277,7 +284,7 @@ impl Shared {
                 crate::blocks::edit(self, std::iter::once(edit).chain(edges).collect()).await
             }
         };
-        self.settle_job(job, state, reason, stored);
+        self.settle_job(job, state, reason, code.and(stored));
     }
 
     /// Settles `job` in `state` for `wait` (`stored`: whether its record is durable), then notifies.

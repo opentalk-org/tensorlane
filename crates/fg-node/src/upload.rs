@@ -357,6 +357,9 @@ impl crate::bucket::Host for Calls {
             Ok(fg_store::blobs::read(&self.store, span, 0..span.len).await?.to_vec())
         })
     }
+    fn give_back(&self) -> BoxFuture<'_, ()> {
+        Box::pin(self.slots.give_back())
+    }
     fn actor(&self, init: fg_model::wire::Init) -> BoxFuture<'_, Result<Box<dyn crate::bucket::Reply>>> {
         Box::pin(async move { Ok(Box::new(self.slots.actor(init).await?) as Box<dyn crate::bucket::Reply>) })
     }

@@ -12,26 +12,28 @@ async fn bundle_is_fetched_once_checked_and_held_against_gc() {
     pack.finish(&store).await.unwrap();
     let at = blob_at(Span { pack: FileId(3), off: 0, len: bytes.len() as u64 });
     let envs = Arc::new(Envs::new(dir.path()));
-    let path = envs.bundle(&store, &hash, at, None).await.unwrap();
+    let path = envs.bundle(&store, &hash, Some(at), None).await.unwrap();
     assert_eq!(
         (path.clone(), std::fs::read(&path).unwrap()),
         (dir.path().join(format!("bundles/{hash}.tar.zst")), bytes)
     );
     std::fs::remove_dir_all(s.dir.path()).unwrap(); // a second ask reads nothing
-    assert_eq!(envs.bundle(&store, &hash, at, None).await.unwrap(), path);
-    let wrong = envs.bundle(&store, &"0".repeat(64), at, None).await.is_err(); // the bytes must match the hash
-    assert!(wrong && envs.bundle(&store, "../x", at, None).await.is_err());
+    assert_eq!(envs.bundle(&store, &hash, Some(at), None).await.unwrap(), path);
+    let wrong = envs.bundle(&store, &"0".repeat(64), Some(at), None).await.is_err(); // the bytes must match the hash
+    assert!(wrong && envs.bundle(&store, "../x", Some(at), None).await.is_err());
     let (other, nowhere) =
         (fg_store::blobs::hash(b"carried"), blob_at(Span { pack: FileId(9), off: 0, len: 7 }));
     let carried = |b: &[u8]| Some(fg_model::lease::Base64(b.to_vec()));
-    let got = envs.bundle(&store, &other, nowhere, carried(b"carried").as_ref()).await.unwrap();
+    let got = envs.bundle(&store, &other, Some(nowhere), carried(b"carried").as_ref()).await.unwrap();
     assert_eq!(std::fs::read(&got).unwrap(), b"carried", "the lease's bytes, with no store read");
     std::fs::remove_file(got).unwrap(); // gc below counts the first bundle only
     assert!(
-        envs.bundle(&store, &other.replace('a', "b"), nowhere, carried(b"carried").as_ref()).await.is_err()
+        envs.bundle(&store, &other.replace('a', "b"), Some(nowhere), carried(b"carried").as_ref())
+            .await
+            .is_err()
     );
-    let env = fg_model::wire::Env { bundle: Some(hash.clone()), ..Default::default() };
-    assert!(placed(&env).is_err_and(|e| e.to_string().contains("but not where it is")), "no bundle_at");
+    let none = envs.bundle(&store, &other.replace('a', "c"), None, None).await;
+    assert!(none.is_err_and(|e| e.to_string().contains("but not where it is")), "no bytes, no at");
     let unpacked = dir.path().join(format!("bundles/{hash}"));
     std::fs::create_dir_all(&unpacked).unwrap(); // the worker's unpacked copy
     std::fs::create_dir_all(dir.path().join("bundles/.x.1")).unwrap(); // a staging dir of a live pid (1)

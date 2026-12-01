@@ -68,6 +68,12 @@ pub fn stream_key(table: TableId, column: Option<&str>) -> Key {
     Key::derive(Domain::Cell, &[b"table", &table.0.to_le_bytes(), column])
 }
 
+/// A stream a per-row or 1→N call reads, at the committed version it reads (K19): its cells key
+/// on it, so a change of the stream recomputes the rows. A chain keeps `stream_key`.
+pub fn stream_key_at(table: TableId, column: Option<&str>, version: u64) -> Key {
+    Key::derive(Domain::Cell, &[&stream_key(table, column).0, b"at", &version.to_le_bytes()])
+}
+
 /// The call key of bucket `b` of a `by=` call (K19).
 pub fn bucket_key(call: &Key, b: u32) -> Key {
     Key::derive(Domain::Cell, &[&call.0, b"bucket", &b.to_le_bytes()])

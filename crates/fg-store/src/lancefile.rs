@@ -351,6 +351,19 @@ pub(crate) async fn put_manifest(
     tags: Tags,
     edits: &[(TableId, crate::reconcile::CatalogEdit)],
 ) -> Result<Manifest> {
+    write_manifest(store, base, build_manifest(tx, current, tags, edits)?).await
+}
+
+/// A manifest built and not yet written, with its indices.
+pub(crate) type Built = (Manifest, Vec<lance_table::format::IndexMetadata>);
+
+/// The manifest of `tx` over `current`, tagged (`put_manifest`), not yet written.
+pub(crate) fn build_manifest(
+    tx: lance::dataset::transaction::Transaction,
+    current: Option<&Manifest>,
+    tags: Tags,
+    edits: &[(TableId, crate::reconcile::CatalogEdit)],
+) -> Result<Built> {
     let config = lance::table::format::ManifestBuildConfig::new().with_disable_transaction_file(true);
     let ids: Vec<u64> = match &tx.operation {
         lance::dataset::transaction::Operation::Overwrite { fragments, .. } => {
@@ -375,6 +388,15 @@ pub(crate) async fn put_manifest(
     if !edits.is_empty() {
         meta.insert("fg.catalog".into(), serde_json::to_string(edits).expect("edits serialize"));
     }
+    Ok((manifest, indices))
+}
+
+/// Writes a built manifest by plain PUT; a retry overwrites it.
+pub(crate) async fn write_manifest(
+    store: &Store,
+    base: &Path,
+    (mut manifest, indices): Built,
+) -> Result<Manifest> {
     let put = lance_table::io::commit::UnsafeCommitHandler.commit(
         &mut manifest,
         Some(indices),

@@ -139,3 +139,56 @@ async fn an_edit_of_a_row_a_closed_link_read_reopens_the_chain_at_that_link() {
     assert_eq!(w.0.lock().unwrap().len(), 2);
     assert!(s.outs("Void").len() >= 2, "the closed links' old rows are voided: {:?}", s.outs("Void"));
 }
+
+#[tokio::test]
+async fn a_per_row_call_over_a_stream_is_fed_each_pass_it_opens() {
+    // A row op taking a stream (`below(t.x, s)`) failed: its calls had no feeder for `Pass`.
+    use fg_model::wire::{Call, Mark, Pass};
+    let (_s, store, lease) = crate::feed::tests::committed(&["s"]).await;
+    let s = crate::bucket::Stream {
+        param: "xs".into(),
+        table: "s".into(),
+        id: lease.heads[0].1,
+        columns: vec![],
+    };
+    let feeds = Arc::new(pass::Feeds { streams: vec![s], store, lease: Arc::new(lease) });
+    let (node, w) = fg_link::pair(fg_link::Carrier::Mem(Default::default())).await.unwrap();
+    tokio::spawn(async move {
+        let s = w.accept().await.unwrap();
+        let Ok(Some(Msg::Call(c))) = s.recv().await else { panic!("a call") };
+        let mut read = vec![c.streams.len() as i64];
+        for _ in 0..2 {
+            s.send(Msg::Pass(Pass { param: "xs".into() })).await.unwrap();
+            let mut n = 0;
+            while let Ok(Some(Msg::Input(i))) = s.recv().await {
+                n += i.body.num_rows() as i64;
+                if i.end {
+                    break;
+                }
+            }
+            read.push(n);
+        }
+        let read: ArrayRef = Arc::new(arrow_array::Int64Array::from(read));
+        s.send(Msg::Batch(RecordBatch::try_from_iter([("value", read)]).unwrap())).await.unwrap();
+        s.send(Msg::Mark(Mark::End)).await.unwrap();
+    });
+    let slots = crate::procs::Slots::over(vec![node]).fed(Some(feeds));
+    let op = fg_logic::ir::OpSpec::new("below", fg_model::ids::Key([3; 16]), "python", "m:below");
+    let params =
+        [("xs".to_owned(), fg_logic::ir::Param::Stream { table: "s".into(), column: None, fields: vec![] })];
+    let args = RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty()));
+    let call: Call = crate::stamp::call(&op, fg_model::ids::Key([1; 16]), args, &params);
+    let call = slots.call(call).await.unwrap();
+    let mut got = vec![];
+    while let Some(m) =
+        tokio::time::timeout(Duration::from_secs(10), call.recv()).await.expect("fed").unwrap()
+    {
+        got.push(m);
+    }
+    let [Msg::Batch(b)] = &got[..] else { panic!("only the answer reaches the caller: {got:?}") };
+    assert_eq!(
+        b.column(0).as_primitive::<Int64Type>().values(),
+        &[1, 2, 2],
+        "1 stream; each pass is s's 2 rows"
+    );
+}

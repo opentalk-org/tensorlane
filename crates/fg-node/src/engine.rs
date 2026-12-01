@@ -14,7 +14,7 @@ use crate::publish::Publisher;
 use crate::upload::{Outbox, Window};
 use fg_logic::ir::LeaseIr;
 use fg_model::ids::{GenId, JobId, TableId};
-use fg_model::wire::{Follower, Msg, Notice, Region, Round, Stolen, SystemOp, Work};
+use fg_model::wire::{Carried, Follower, Msg, Notice, Region, Round, Stolen, SystemOp, Work};
 use fg_model::{Error, Result};
 use fg_store::objstore::Store;
 use futures::future::BoxFuture;
@@ -192,10 +192,13 @@ impl Node {
             p.types = stored.fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect();
         }
         p.errors_to = records_to(&lease, fg_store::system::ERRORS);
+        if let (Some(hash), Some(Carried::Put(b))) = (&lease.env.bundle, &lease.env.bundle_bytes) {
+            *p.bundle.lock().unwrap() = Some((self.store.clone(), hash.clone(), b.0.clone()));
+        }
         let (mut calls, system) = (vec![], [fg_store::system::CALLS, fg_store::system::LOGS]); // their rows: K9
         for to in system.into_iter().filter_map(|n| records_to(&lease, n)) {
             let mut o = Publisher::new(lease.generation, to.2, publish(to.2).await?, outbox.sibling());
-            o.errors_to = Some(to);
+            (o.errors_to, o.bundle) = (Some(to), p.bundle.clone());
             calls.push(o);
         }
         if let Some((mut actor, asks)) = crate::calls::actor(self, &lease, &ir, &p.packed).await? {
@@ -234,7 +237,7 @@ impl Node {
         let mut others = vec![];
         for &t in writes.iter().filter(|t| **t != lease.table) {
             let mut o = Publisher::new(lease.generation, t, publish(t).await?, outbox.sibling());
-            o.packed = p.packed.clone();
+            (o.packed, o.bundle) = (p.packed.clone(), p.bundle.clone());
             o.probed(lease.heads.iter().find(|h| h.1 == t).and_then(|h| h.2).unwrap_or(0));
             others.push(o);
         }

@@ -177,6 +177,14 @@ pub(crate) fn error_row(id: &str, op: &str, e: &Error) -> Result<RecordBatch> {
     Ok(RecordBatch::try_from_iter(names.into_iter().zip(values.map(col)))?)
 }
 
+/// A return value's bytes: one Arrow IPC stream.
+pub(crate) fn ipc(batch: &RecordBatch) -> Result<Vec<u8>> {
+    use lance::deps::datafusion::arrow::ipc::writer::StreamWriter;
+    let mut w = StreamWriter::try_new(vec![], &batch.schema())?;
+    w.write(batch)?;
+    Ok(w.into_inner()?)
+}
+
 #[cfg(test)]
 #[path = "tests/records.rs"]
 mod tests;

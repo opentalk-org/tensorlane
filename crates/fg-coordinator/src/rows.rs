@@ -8,11 +8,13 @@ use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use fg_deps_dylib::fg_deps::bytes::Bytes;
 use fg_model::formats::{Span, blob_at};
-use fg_model::ids::{FileId, Pos, TableId};
+use fg_model::ids::{FileId, GenId, Pos, TableId};
+use fg_model::lease::Base64;
+use fg_model::wire;
 use fg_model::{Error, Result};
 use fg_store::blobs::PackWriter;
 use fg_store::reconcile::{CatalogEdit, PROJECT};
-use futures::{FutureExt, TryStreamExt};
+use futures::TryStreamExt;
 use lance::deps::datafusion::arrow::compute::{cast, concat_batches};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -67,34 +69,22 @@ impl crate::Shared {
     pub(crate) async fn put_blobs(&self, rows: &[RecordBatch]) -> Result<()> {
         for (hash, data) in blob_rows(rows)? {
             if self.blob_at(hash).await?.is_none() {
-                let id = FileId(self.blocks.files(1).await?.start);
-                self.upload(id, hash.to_owned(), Bytes::copy_from_slice(data))
-                    .await
-                    .map_err(Error::Failed)?;
+                let (id, data) = (FileId(self.blocks.files(1).await?.start), Bytes::copy_from_slice(data));
+                self.upload(id, hash.to_owned(), data).await.map_err(Error::Failed)?;
             }
         }
         Ok(())
     }
 
-    /// `put_blobs` for a run's bundle: one the leases carry (`carry`) uploads while they start,
-    /// and every commit waits for it to land (`Blocks::landed`).
-    pub(crate) async fn put_bundle(self: &Arc<Self>, rows: &[RecordBatch]) -> Result<()> {
+    /// `put_blobs` for a run's bundle: one the leases carry (`carry`) and no pack holds is put by
+    /// the lease that writes the run's first files (`Carried::Put`), beside them: no round trip.
+    pub(crate) async fn put_bundle(&self, rows: &[RecordBatch]) -> Result<()> {
         for (hash, data) in blob_rows(rows)? {
-            let carried = self.carry(hash, data);
-            if self.blob_at(hash).await?.is_some() {
-                continue;
-            }
-            let (id, data) = (FileId(self.blocks.files(1).await?.start), Bytes::copy_from_slice(data));
-            if !carried {
+            let stored = self.blob_at(hash).await?.is_some();
+            if !self.carry(hash, data, stored) && !stored {
+                let (id, data) = (FileId(self.blocks.files(1).await?.start), Bytes::copy_from_slice(data));
                 self.upload(id, hash.to_owned(), data).await.map_err(Error::Failed)?;
-                continue;
             }
-            let span = Span { pack: id, off: 0, len: data.len() as u64 };
-            self.remember_blob(hash, blob_at(span));
-            let (s, hash) = (self.clone(), hash.to_owned());
-            let up = async move { s.upload(id, hash, data).await }.boxed().shared();
-            tokio::spawn(up.clone());
-            self.blocks.uploading(up);
         }
         Ok(())
     }
@@ -116,22 +106,66 @@ impl crate::Shared {
         Ok(())
     }
 
-    /// Keeps blob `hash` for the leases that run it, the last `CARRIED` of at most 1 MiB; whether it does.
-    fn carry(&self, hash: &str, data: &[u8]) -> bool {
+    /// Keeps blob `hash` for the leases that run it, the last `CARRIED` of at most 1 MiB, owed
+    /// unless `stored`; whether it does.
+    fn carry(&self, hash: &str, data: &[u8], stored: bool) -> bool {
         let mut carried = self.carried.lock().unwrap();
         if data.len() <= 1 << 20 && !carried.iter().any(|(h, ..)| h == hash) {
             carried.truncate(CARRIED - 1);
-            carried.push_front((hash.to_owned(), data.to_vec(), Default::default()));
+            carried.push_front((hash.to_owned(), data.to_vec(), Default::default(), Pack::Owed(None)));
+        }
+        for (.., pack) in carried.iter_mut().filter(|(h, ..)| h == hash) {
+            *pack = match (stored, *pack) {
+                (true, _) => Pack::Stored,
+                (false, Pack::Stored) => Pack::Owed(None),
+                (false, owed) => owed,
+            };
         }
         data.len() <= 1 << 20
     }
 
-    /// The bytes of blob `hash` for node `to`, once per node, when this coordinator holds them.
-    pub(crate) fn carried(&self, hash: &str, to: u64) -> Option<Vec<u8>> {
+    /// The bytes of blob `hash` for lease `g` on node `to`: to put as its pack when it is owed and
+    /// no other live lease owes it, else once per node, when this coordinator holds them.
+    pub(crate) fn carried(&self, hash: &str, to: u64, g: GenId) -> Option<wire::Carried> {
         let mut carried = self.carried.lock().unwrap();
-        let (_, bytes, sent) = carried.iter_mut().find(|(h, ..)| h == hash)?;
-        sent.insert(to).then(|| bytes.clone())
+        let (_, bytes, sent, pack) = carried.iter_mut().find(|(h, ..)| h == hash)?;
+        let live = |o: GenId| o != g && self.fleet.lock().unwrap().leases.contains_key(&o);
+        if let Pack::Owed(owner) = pack
+            && !owner.is_some_and(live)
+        {
+            (*owner, _) = (Some(g), sent.insert(to));
+            return Some(wire::Carried::Put(Base64(bytes.clone())));
+        }
+        sent.insert(to).then(|| wire::Carried::Read(Base64(bytes.clone())))
     }
+
+    /// Stores bundle `hash` if still owed (its job ends with no lease that put it): run history
+    /// always holds a job's code.
+    pub(crate) async fn store_owed(&self, hash: Option<&str>) -> Result<()> {
+        let owed = |c: &&crate::Carried| Some(c.0.as_str()) == hash && matches!(c.3, Pack::Owed(_));
+        let Some((hash, data)) =
+            self.carried.lock().unwrap().iter().find(owed).map(|c| (c.0.clone(), c.1.clone()))
+        else {
+            return Ok(());
+        };
+        let id = FileId(self.blocks.files(1).await?.start);
+        self.upload(id, hash.clone(), data.into()).await.map_err(Error::Failed)?;
+        self.carried.lock().unwrap().iter_mut().filter(|c| c.0 == hash).for_each(|c| c.3 = Pack::Stored);
+        Ok(())
+    }
+
+    /// Lease `g` committed the bundle pack it owed.
+    pub(crate) fn bundle_stored(&self, g: GenId) {
+        let mut carried = self.carried.lock().unwrap();
+        carried.iter_mut().filter(|c| c.3 == Pack::Owed(Some(g))).for_each(|c| c.3 = Pack::Stored);
+    }
+}
+
+/// Whether a carried bundle's pack is stored, or owed by a lease (`Carried::Put`) once one is sent.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Pack {
+    Stored,
+    Owed(Option<GenId>),
 }
 
 /// The `_id` values of `rows`, as text; none for no rows (a scan that matched nothing).

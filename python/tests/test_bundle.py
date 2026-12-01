@@ -14,7 +14,7 @@ import pytest
 
 import fieldgraph as fg
 from fieldgraph import bind, codec
-from fieldgraph.blob import Blob, bundle_path
+from fieldgraph.blob import Blob, use_bundle
 
 
 def read(blobs: dict) -> dict:
@@ -120,19 +120,33 @@ def test_worker_unpacks_the_bundle_once_and_loads_a_main_script_from_it(tmp_path
         monkeypatch.setattr(sys, "path", list(sys.path)),
         monkeypatch.delitem(sys.modules, "__fg_main__", raising=False),
     )
+    monkeypatch.setattr(fg.blob, "_bundle", [])
     for _ in range(2):  # the second worker finds it unpacked
-        monkeypatch.setenv("FG_BUNDLE", str(blob)), bundle_path()
+        monkeypatch.setattr(fg.blob, "_bundle", []), use_bundle(str(blob))
     assert sys.path[0] == str(tmp_path / "b/h1") and sorted(os.listdir(tmp_path / "b")) == [
         "h1",
         "h1.tar.zst",
     ]
     out = bind.load("__main__:f").fn(3)
     assert dataclasses.asdict(out) == {"v": 3} and codec.type_tag(type(out)) == "record:__main__:M"
-    monkeypatch.setenv("FG_BUNDLE", str(_tar_zst(tmp_path / "b/h2.tar.zst", {"../evil.py": ""})))
-    pytest.raises(ValueError, bundle_path).match("outside")
+    evil = str(_tar_zst(tmp_path / "b/h2.tar.zst", {"../evil.py": ""}))
+    pytest.raises(ValueError, use_bundle, evil).match("outside")
     assert sorted(os.listdir(tmp_path / "b")) == ["h1", "h1.tar.zst", "h2.tar.zst"], (
         "no member escapes; no staging left"
     )
+
+
+def test_a_pooled_worker_drops_the_modules_of_its_previous_bundle(tmp_path, monkeypatch):
+    (monkeypatch.setattr(sys, "path", list(sys.path)), monkeypatch.setattr(fg.blob, "_bundle", []))
+    monkeypatch.delitem(sys.modules, "__fg_main__", raising=False), bind.load.cache_clear()
+    one = _tar_zst(tmp_path / "b/one.tar.zst", {"__fg_main__.py": "def f(x):\n    return 1\n"})
+    two = _tar_zst(tmp_path / "b/two.tar.zst", {"__fg_main__.py": "def f(x):\n    return 2\n"})
+    assert not use_bundle(str(one)) and not use_bundle(str(one)), "the first bundle and a repeat"
+    assert sys.modules.get("__fg_main__") is None and bind.load("__main__:f").fn(0) == 1
+    assert use_bundle(str(two)), "another job's bundle replaces it"
+    assert "__fg_main__" not in sys.modules and str(tmp_path / "b/one") not in sys.path
+    bind.load.cache_clear()
+    assert bind.load("__main__:f").fn(0) == 2 and sys.path[0] == str(tmp_path / "b/two")
 
 
 def test_a_directory_blob_is_a_canonical_tar_that_unpacks_on_use(tmp_path):

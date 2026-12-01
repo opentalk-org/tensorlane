@@ -8,18 +8,21 @@
 //! its id) is not skipped. A parent that runs again first voids the children committed before it,
 //! found by one forward scan of the output.
 
-use crate::cell::ADDR;
+use crate::cell::{ADDR, Computed};
 use crate::engine::Sink;
 use crate::expand::Spec;
-use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
+use arrow_array::{RecordBatch, UInt32Array};
+use fg_model::formats::CellRun;
 use fg_model::ids::{FileId, Key, Pos, PosRange, TableId};
 use fg_model::lease::Lease;
 use fg_model::part::Expanded;
 use fg_model::{Error, Result};
+use fg_store::cellrun_io::{CellWriter, Ref};
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use lance::deps::datafusion::arrow::compute::take;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Which parents a refresh calls again.
@@ -56,6 +59,7 @@ impl Reuse {
         let accepted: BTreeSet<Key> = std::iter::once(op).chain(kept).map(recipe).collect();
         let mine =
             lease.state.coverage.iter().filter(|c| c.table_id == spec.over && c.column_name == spec.name);
+        let mine = mine.filter(|_| spec.streams.is_empty()); // its fragments are not all it read
         let at = |c: &fg_model::record::Coverage| c.files_read.strip_prefix('v').and_then(|v| v.parse().ok());
         let covered =
             mine.filter_map(|c| Some((c.fragment, (at(c)?, accepted.contains(&c.recipe))))).collect();
@@ -180,6 +184,82 @@ pub(crate) fn under(rank: Option<i64>, p: Pos) -> Pos {
 struct Stale {
     rows: BoxStream<'static, Result<RecordBatch>>,
     held: VecDeque<(u64, Pos)>,
+}
+
+/// A `Writer`'s run, its hits as references by entry, and whether it completes its fragment.
+pub(crate) type Flushed = (CellRun, Vec<(usize, Ref)>, bool);
+
+/// A column's cell writer that also tracks which entries are hits.
+pub(crate) struct Writer {
+    cells: CellWriter,
+    /// Per fragment: entries pending, and the hits among them by entry.
+    refs: BTreeMap<FileId, (usize, Vec<(usize, Ref)>)>,
+    /// Per committed fragment of the lease's table: its rows without a successful cell yet.
+    left: BTreeMap<FileId, u64>,
+}
+
+impl Writer {
+    pub(crate) fn new(column: &str, op_key: Key, left: BTreeMap<FileId, u64>) -> Writer {
+        Writer { cells: CellWriter::new(column, op_key), refs: BTreeMap::new(), left }
+    }
+
+    /// The runs of the round: one per fragment with buffered cells.
+    pub(crate) fn round(&mut self) -> Result<Vec<Flushed>> {
+        Ok(self.cells.round()?.into_iter().map(|r| self.flushed(r)).collect())
+    }
+
+    /// `run` with its hits; whole once every row of its fragment has a successful cell.
+    fn flushed(&mut self, run: CellRun) -> Flushed {
+        let (refs, whole) =
+            (self.refs.remove(&run.fragment).unwrap_or_default().1, self.left.get(&run.fragment));
+        (run, refs, whole == Some(&0))
+    }
+
+    /// Pushes the cells of `c`, one run per fragment: each at its row's address. Returns the runs
+    /// that reached 32 MiB.
+    pub(crate) fn push(&mut self, c: &Computed) -> Result<Vec<Flushed>> {
+        let w = self;
+        let addrs = c.batch.column_by_name(ADDR).expect("computed rows have addresses");
+        let addrs = addrs.as_primitive::<UInt64Type>();
+        let values = c.batch.column_by_name(&c.column).expect("the stage's column is set");
+        let field = c.batch.schema().field_with_name(&c.column).map(|f| f.metadata().clone());
+        w.cells.value_meta = field.expect("the stage's column is set");
+        let mut flushed = vec![];
+        for cells in c.cells.chunk_by(|a, b| addrs.value(a.0) >> 32 == addrs.value(b.0) >> 32) {
+            let fragment = FileId(addrs.value(cells[0].0) >> 32);
+            let offsets: Vec<u32> = cells.iter().map(|c| addrs.value(c.0) as u32).collect();
+            let keys: Vec<Key> = cells.iter().map(|c| c.1).collect();
+            let failed: Vec<u32> = cells.iter().filter(|c| c.2).map(|c| addrs.value(c.0) as u32).collect();
+            let picked = crate::cell::rows(&cells.iter().map(|c| c.0).collect::<Vec<_>>());
+            w.left.entry(fragment).and_modify(|n| *n = n.saturating_sub((cells.len() - failed.len()) as u64));
+            let (pending, refs) = w.refs.entry(fragment).or_default();
+            refs.extend(cells.iter().enumerate().filter_map(|(e, c)| Some((*pending + e, c.3?))));
+            *pending += cells.len();
+            let run = w.cells.push(fragment, &offsets, &keys, &failed, take(values, &picked, None)?)?;
+            flushed.extend(run.map(|r| w.flushed(r)));
+        }
+        Ok(flushed)
+    }
+}
+
+/// A cell run with its entries in offset order (slices of a fragment release in any order), and
+/// its hits (`(entry, ref)`) renumbered to match.
+pub(crate) fn sorted((mut run, mut refs, whole): Flushed) -> Result<Flushed> {
+    if run.offsets.is_sorted() {
+        return Ok((run, refs, whole));
+    }
+    let mut order: Vec<usize> = (0..run.offsets.len()).collect();
+    order.sort_by_key(|i| run.offsets[*i]);
+    let mut at = vec![0; order.len()];
+    order.iter().enumerate().for_each(|(new, old)| at[*old] = new);
+    let picked = UInt32Array::from_iter_values(order.iter().map(|i| *i as u32));
+    run.values = lance::deps::datafusion::arrow::compute::take(&run.values, &picked, None)?;
+    run.offsets = order.iter().map(|i| run.offsets[*i]).collect();
+    run.keys = order.iter().map(|i| run.keys[*i]).collect();
+    run.failed.sort();
+    refs.iter_mut().for_each(|r| r.0 = at[r.0]);
+    refs.sort_by_key(|r| r.0);
+    Ok((run, refs, whole))
 }
 
 #[cfg(test)]

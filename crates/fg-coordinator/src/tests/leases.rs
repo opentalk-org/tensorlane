@@ -126,10 +126,9 @@ async fn lease_generation_rules() {
             && l1.state.id_runs.len() == 1
             && l1.blocks.end == l1.blocks.start + 1
     );
-    // The bundle sent with the run is where the lease says, so the node reads it in one GET.
-    let at = fg_model::formats::blob_span(&l1.env.bundle_at.expect("bundle_at"));
-    let read = fg_store::blobs::read(&c.0.store, at, 0..at.len).await.unwrap();
-    assert_eq!(&read[..], BUNDLE);
+    // No pack holds the bundle sent with the run: its first lease carries it to put beside its files.
+    let put = matches!(&l1.env.bundle_bytes, Some(fg_model::wire::Carried::Put(b)) if b.0 == BUNDLE);
+    assert!(put && l1.env.bundle_at.is_none(), "{:?}", l1.env.bundle_at);
     let mut g = GraphSpec::default();
     g.column("t", "z", &OpSpec::new("g", Key([8; 16]), "python", "m:g"), &["x"]);
     let meta =

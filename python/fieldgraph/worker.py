@@ -270,6 +270,9 @@ async def serve_stream(recv, send, send_file=None) -> None:
     first = recv()
     if first is None:
         return
+    head = next(iter(first[0].values())) if isinstance(first[0], dict) else {}
+    if blob.use_bundle(head.get("bundle") if isinstance(head, dict) else None):
+        bind.load.cache_clear(), _instances.clear()  # a pooled worker's previous job's code
     pending = [first]
     inbox = Inbox(lambda: pending.pop() if pending else recv(), send, send_file)
 
@@ -324,7 +327,7 @@ def main() -> None:
     from fieldgraph import _native
 
     detach_stdin()
-    blob.bundle_path()
+    blob.use_bundle(os.environ.get("FG_BUNDLE"))  # a node before Call.bundle; dropped after the rebuild
     link = _native.worker_link()
 
     def accept():

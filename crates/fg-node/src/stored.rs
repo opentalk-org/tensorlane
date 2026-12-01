@@ -255,7 +255,7 @@ impl ViewDriver {
             Msg::Rows { batch, file } => match self.store(&batch, sink).await? {
                 // The lease's readers of the view take its stored rows; followers the weighted.
                 Some((file, plus)) => {
-                    sink.route(Msg::Rows { batch: crate::sink::addressed(file, &plus)?, file });
+                    sink.route(Msg::Rows { batch: crate::sink::addressed((file, 0), &plus)?, file });
                     drop(sink.edge().send(Msg::Rows { batch, file }).await);
                     return Ok(());
                 }

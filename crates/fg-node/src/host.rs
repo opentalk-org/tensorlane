@@ -14,7 +14,9 @@ use fg_logic::ir::OpSpec;
 use fg_model::Result;
 use fg_model::config::{Backoff, Config};
 use fg_model::ids::GenId;
-use fg_model::wire::{Beat, Ended, Env, Hello, LeaseLoad, Msg, NodeLoad, Notice, Outcome, Subscribe};
+use fg_model::wire::{
+    Beat, Carried, Ended, Env, Hello, LeaseLoad, Msg, NodeLoad, Notice, Outcome, Subscribe,
+};
 use fg_store::objstore::Store;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -103,7 +105,7 @@ impl Host {
 
     /// How `op`'s workers start under a lease's `env`: its worker definition's env (built once
     /// per machine) and `memory=`, else for a `profile=` op the sized pools. `client` is the
-    /// launcher's interpreter. The job's bundle, read once from `store`, is `FG_BUNDLE`.
+    /// launcher's interpreter. The job's bundle, read once from `store`, is `Launch.bundle`.
     pub(crate) async fn launch(
         &self,
         store: &Store,
@@ -117,17 +119,15 @@ impl Host {
             EnvSpec::Client => None,
             spec => Some(self.envs.python(&spec, client).await?),
         };
-        let mut held: Vec<Held> = python
-            .as_ref()
-            .and_then(|p| Some(self.envs.hold(p.parent()?.parent()?.to_owned())))
-            .into_iter()
-            .collect();
+        let env_dir = python.as_ref().and_then(|p| Some(p.parent()?.parent()?.to_owned()));
+        let mut held: Vec<Held> = env_dir.map(|d| self.envs.hold(d)).into_iter().collect();
         let (name, hidden) = (def.map(|d| d.name.clone()), self.guard.hidden());
         let op_name = Some(op.name.clone()); // the op it serves (`fg.workers.ops`)
         let mut launch = Launch { python, name, hidden, op: op_name, ..Launch::default() };
-        if let Some((hash, at)) = crate::env::placed(env)? {
-            let bundle = self.envs.bundle(store, hash, at, env.bundle_bytes.as_ref()).await?;
-            launch.vars.push(("FG_BUNDLE".into(), bundle.display().to_string()));
+        if let Some(hash) = &env.bundle {
+            let bytes = env.bundle_bytes.as_ref().map(|(Carried::Read(b) | Carried::Put(b))| b);
+            let bundle = self.envs.bundle(store, hash, env.bundle_at, bytes).await?;
+            launch.bundle = Some(bundle.display().to_string());
             held.push(self.envs.hold(bundle));
         }
         match (def, &op.exec.profile) {

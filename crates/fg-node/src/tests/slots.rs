@@ -36,7 +36,7 @@ async fn instances_init_once_per_process_and_actor_errors_keep_the_stream() {
     let (node, worker) = fg_link::pair(fg_link::Carrier::Mem(Default::default())).await.unwrap();
     let (slots, key) = (Slots::over(vec![node]), fg_model::ids::Key([7; 16]));
     let body = arrow_array::RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty()));
-    let init = fg_model::wire::Init { instance: key, entry: "m:C".into(), seed: 1, body };
+    let init = fg_model::wire::Init { instance: key, entry: "m:C".into(), seed: 1, body, bundle: None };
     slots.instance(key, init.clone());
     let call = || Call { instance: Some(key), ..serde_json::from_str::<Call>(CALL).unwrap() };
     let (_one, s) = (slots.call(call()).await.unwrap(), worker.accept().await.unwrap());

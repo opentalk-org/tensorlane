@@ -11,7 +11,8 @@
 //! that link is a cutoff candidate: if the reads
 //! that follow hash to its input digest, it hits and keeps its rows (early cutoff; never `by=`).
 
-pub(crate) use crate::bucket::{Event, Out, Sink, Spec, Stream, ipc, state};
+pub(crate) use crate::bucket::{Event, Out, Sink, Spec, Stream, state};
+pub(crate) use crate::records::ipc;
 use arrow_array::builder::{FixedSizeBinaryBuilder, StringBuilder};
 use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, RecordBatchOptions, StructArray};
 use arrow_array::{UInt32Array, UInt64Array, cast::AsArray};

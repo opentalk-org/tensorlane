@@ -45,7 +45,7 @@ async fn job_state_machine() {
     // A new host fails the jobs that a killed one left queued or running.
     let dir = tempfile::tempdir().unwrap();
     let catalog = Catalog::open(dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
-    catalog.put_job(&record(c, Running, Time(1))).await.unwrap();
+    catalog.put(&[record(c, Running, Time(1))]).await.unwrap();
     catalog.fail_unfinished().await.unwrap();
     assert_eq!(catalog.job(c).await.unwrap().unwrap().status, Failed);
 }

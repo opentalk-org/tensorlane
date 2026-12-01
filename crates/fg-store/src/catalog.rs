@@ -277,10 +277,6 @@ impl Catalog {
         on!(self, p => query_as(sql).bind(t).fetch_all(p).await).ctx("catalog")
     }
 
-    pub async fn put_job(&self, j: &Job) -> Result<()> {
-        self.put(std::slice::from_ref(j)).await
-    }
-
     pub async fn job(&self, id: JobId) -> Result<Option<Job>> {
         let sql = "SELECT * FROM jobs WHERE id = $1";
         on!(self, p => query_as(sql).bind(id).fetch_optional(p).await).ctx("catalog")

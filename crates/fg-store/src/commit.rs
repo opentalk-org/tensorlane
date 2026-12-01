@@ -53,13 +53,98 @@ pub async fn commit_with(
     round: &[Change],
     record: RoundRecord,
 ) -> Result<()> {
+    let mut staged = stage(store, catalog, round, record, &Bases::new()).await?;
+    staged.land(store).await?;
+    staged.record(store, catalog).await
+}
+
+/// What a round builds a table's version on instead of its catalog head: the head the round before
+/// it leaves (`Staged::bases`), whose manifest may not have landed yet.
+#[derive(Clone, Debug)]
+pub struct Base {
+    pub head: Head,
+    pub manifest: Arc<Manifest>,
+    /// The table's live files at `head`.
+    pub files: Vec<File>,
+}
+
+pub type Bases = BTreeMap<TableId, Base>;
+
+/// A round built and not yet visible: `land` writes its manifests, then `record` moves every head
+/// in one catalog transaction.
+pub struct Staged {
+    record: RoundRecord,
+    /// Per changed table: the manifest it built on, then its widened one and its own (built, not
+    /// yet written).
+    tables: Vec<(TableId, Option<Arc<Manifest>>, [Option<crate::lancefile::Built>; 2])>,
+    written: Vec<(TableId, Arc<Manifest>)>,
+}
+
+impl Staged {
+    /// The heads this round leaves, for the next round to build on before this one lands; `before`
+    /// are the bases this round built on.
+    pub async fn bases(&self, catalog: &Catalog, before: &Bases) -> Result<Bases> {
+        let mut out = Bases::new();
+        let new = &self.record.advances[self.record.advances.len() - self.tables.len()..];
+        for (a, (t, old, built)) in new.iter().zip(&self.tables) {
+            let manifest = match &built[1] {
+                Some(b) => Arc::new(b.0.clone()),
+                None => old.clone().ok_or_else(|| Error::Invalid(format!("table {} has no head", t.0)))?,
+            };
+            let files = match (before.get(t), a.from) {
+                (Some(b), _) => b.files.clone(),
+                (None, Some(v)) => catalog.files(*t, v).await?,
+                (None, None) => vec![],
+            };
+            let gone: std::collections::BTreeSet<FileId> =
+                self.record.retired.iter().filter(|r| r.0 == *t).map(|r| r.1).collect();
+            let live = files.into_iter().filter(|f| !gone.contains(&f.id) && !gone.contains(&f.fragment));
+            let files = live.chain(a.files.iter().cloned()).collect();
+            let head = Head { table_id: *t, version: a.to, lance: manifest.version };
+            out.insert(*t, Base { head, manifest, files });
+        }
+        Ok(out)
+    }
+
+    /// Writes the round's manifests, in parallel; a retry overwrites those that landed.
+    pub async fn land(&mut self, store: &Store) -> Result<()> {
+        let built = self
+            .tables
+            .iter()
+            .flat_map(|(t, _, b)| b.iter().enumerate().filter_map(|(i, b)| Some((*t, i, b.clone()?))));
+        let write = |(t, i, b): (TableId, usize, crate::lancefile::Built)| async move {
+            let m = crate::lancefile::write_manifest(store, &Path::from(store.table_path(t)), b).await?;
+            Ok::<_, Error>((i == 1).then(|| (t, Arc::new(m))))
+        };
+        self.written = try_join_all(built.map(write)).await?.into_iter().flatten().collect();
+        Ok(())
+    }
+
+    /// Moves every head the round advances in one catalog transaction, once `land` wrote them.
+    pub async fn record(self, store: &Store, catalog: &Catalog) -> Result<()> {
+        catalog.commit(&self.record).await?;
+        self.written.into_iter().for_each(|(t, m)| store.committed(t, m));
+        Ok(())
+    }
+}
+
+/// `commit_with` up to its manifests, built over `bases` (else the catalog heads), not written.
+pub async fn stage(
+    store: &Store,
+    catalog: &Catalog,
+    round: &[Change],
+    record: RoundRecord,
+    bases: &Bases,
+) -> Result<Staged> {
     retired_packs(catalog, &record).await?;
+    let has_head =
+        async |t: TableId| Ok::<_, Error>(bases.contains_key(&t) || catalog.head_row(t).await?.is_some());
     let retired =
         |t: TableId| record.retired.iter().filter(move |r| r.0 == t).map(|r| r.1).collect::<Vec<_>>();
     // A table the round only edits in the catalog gets a metadata-only version, once it has data.
     let mut round = round.to_vec();
     for t in record.edits.iter().map(|e| e.0).collect::<std::collections::BTreeSet<_>>() {
-        if !round.iter().any(|c| c.table == t) && catalog.head_row(t).await?.is_some() {
+        if !round.iter().any(|c| c.table == t) && has_head(t).await? {
             round.push(Change { table: t, files: vec![], deletes: vec![], job: None });
         }
     }
@@ -68,7 +153,7 @@ pub async fn commit_with(
     let data = |c: &Change| c.files.iter().any(|f| f.kind == FileKind::Fragment) || !c.deletes.is_empty();
     let mut fresh = std::collections::BTreeSet::new();
     for c in &round {
-        if catalog.head_row(c.table).await?.is_none() {
+        if !has_head(c.table).await? {
             fresh.insert(c.table);
         }
     }
@@ -85,19 +170,18 @@ pub async fn commit_with(
     };
     let writes = |c: &Change| data(c) || fresh.contains(&c.table) || !edits(c.table).is_empty();
     let tags = |c: &Change| Some((record.round, c.job, round.iter().filter(|c| writes(c)).count()));
-    let steps = round.iter().map(|c| step(store, catalog, c, retired(c.table), tags(c), edits(c.table)));
+    let base = |t: TableId| bases.get(&t);
+    let steps = round
+        .iter()
+        .map(|c| step(store, catalog, c, retired(c.table), (tags(c), edits(c.table)), base(c.table)));
     let steps = try_join_all(steps).await?;
-    let (mut advances, mut heads, mut record) = (vec![], vec![], record);
-    for (advance, head, gone) in steps {
-        record.retired.extend(gone.into_iter().map(|f| (advance.table, f)));
-        advances.push(advance);
-        heads.push(head);
+    let mut staged = Staged { record, tables: vec![], written: vec![] };
+    for (advance, old, built, gone) in steps {
+        staged.record.retired.extend(gone.into_iter().map(|f| (advance.table, f)));
+        staged.tables.push((advance.table, old, built));
+        staged.record.advances.push(advance);
     }
-    catalog.commit(&RoundRecord { advances: [record.advances.clone(), advances].concat(), ..record }).await?;
-    for (c, m) in round.iter().zip(heads) {
-        m.into_iter().for_each(|m| store.committed(c.table, m));
-    }
-    Ok(())
+    Ok(staged)
 }
 
 /// Fails (retryably) when the round names a pack that a GC sweep marked: the sweep may delete it
@@ -207,20 +291,26 @@ async fn step(
     catalog: &Catalog,
     c: &Change,
     replaced: Vec<FileId>,
-    tags: crate::lancefile::Tags,
-    mut edits: Vec<(TableId, CatalogEdit)>,
-) -> Result<(Advance, Option<Arc<Manifest>>, Vec<FileId>)> {
-    let (head, recipes) = futures::try_join!(catalog.head_row(c.table), catalog.recipes(c.table))?;
-    let base = Path::from(store.table_path(c.table));
+    (tags, mut edits): (crate::lancefile::Tags, Vec<(TableId, CatalogEdit)>),
+    on: Option<&Base>,
+) -> Result<Step> {
+    let head =
+        async { if let Some(b) = on { Ok(Some(b.head.clone())) } else { catalog.head_row(c.table).await } };
+    let (head, recipes) = futures::try_join!(head, catalog.recipes(c.table))?;
+    let old_at = async |v: u64| {
+        if let Some(b) = on { Ok(b.manifest.clone()) } else { store.manifest(c.table, v).await }
+    };
     let fragments: Vec<&FileRef> = c.files.iter().filter(|f| f.kind == FileKind::Fragment).collect();
     let cells_only = fragments.is_empty() && c.deletes.is_empty();
+    let mut widening = None;
     let (old, manifest) = match head {
         Some(Head { version, lance, .. }) if cells_only && edits.is_empty() => {
-            (Some(store.manifest(c.table, if lance == 0 { version } else { lance }).await?), None)
+            (Some(old_at(if lance == 0 { version } else { lance }).await?), None)
         }
         Some(Head { version, lance, .. }) => {
-            let old = store.manifest(c.table, if lance == 0 { version } else { lance }).await?;
-            let old = widened(store, &base, old, &fragments, &replaced).await?;
+            let old = old_at(if lance == 0 { version } else { lance }).await?;
+            let (old, wider) = widened(old, &fragments, &replaced)?;
+            widening = wider;
             let mut new = fragments.iter().map(|f| data_file(&old.schema, f)).collect::<Result<Vec<_>>>()?;
             let rest = void_new(store, c, old.version, &mut new).await?;
             let op = match cells_only {
@@ -229,8 +319,7 @@ async fn step(
                 false => operation(store, c, &old, new, &replaced, &rest).await?,
             };
             let tx = Transaction::new(old.version, op, None);
-            let m = crate::lancefile::put_manifest(store, &base, tx, Some(&old), tags, &edits).await?;
-            (Some(old), Some(Arc::new(m)))
+            (Some(old.clone()), Some(crate::lancefile::build_manifest(tx, Some(&old), tags, &edits)?))
         }
         None => {
             let created = crate::reconcile::creation(catalog, c.table, &recipes).await?;
@@ -253,24 +342,12 @@ async fn step(
             }
             let (config_upsert_values, initial_bases) = (None, None);
             let op = Operation::Overwrite { fragments, schema, config_upsert_values, initial_bases };
-            (
-                None,
-                Some(Arc::new(
-                    crate::lancefile::put_manifest(
-                        store,
-                        &base,
-                        Transaction::new(0, op, None),
-                        None,
-                        tags,
-                        &edits,
-                    )
-                    .await?,
-                )),
-            )
+            (None, Some(crate::lancefile::build_manifest(Transaction::new(0, op, None), None, tags, &edits)?))
         }
     };
     let to = if let Some(h) = &head { h.version + 1 } else { catalog.first_version(c.table).await? };
-    let lance_head = manifest.as_ref().or(old.as_ref()).expect("a table with a head has a manifest");
+    let lance_head =
+        manifest.as_ref().map(|m| &m.0).or(old.as_deref()).expect("a table with a head has a manifest");
     let rows_of =
         |id: FileId| lance_head.fragments.iter().find(|f| f.id == id.0).and_then(|f| f.physical_rows);
     let (mut files, mut coverage) = (vec![], vec![]);
@@ -286,7 +363,11 @@ async fn step(
         coverage.extend(covered);
     }
     if !coverage.is_empty() {
-        let before = if let Some(h) = &head { catalog.files(c.table, h.version).await? } else { vec![] };
+        let before = match (on, &head) {
+            (Some(b), _) => b.files.clone(),
+            (None, Some(h)) => catalog.files(c.table, h.version).await?,
+            (None, None) => vec![],
+        };
         let live = before.into_iter().chain(files.clone()).filter(|f| !replaced.contains(&f.fragment));
         let live: Vec<_> = live.collect();
         for v in &mut coverage {
@@ -300,16 +381,21 @@ async fn step(
         (true, Some(_)) => (VersionKind::Job, fragments.iter().map(|f| f.rows).sum()),
         (true, None) => (VersionKind::Edit, fragments.iter().map(|f| f.rows).sum()),
     };
-    let (from, lance) = (head.map(|h| h.version), manifest.as_ref().map(|m| m.version));
+    let (from, lance) = (head.map(|h| h.version), manifest.as_ref().map(|m| m.0.version));
     let advance = Advance { table: c.table, from, to, lance, kind, rows, job: c.job, files, coverage };
     // A fragment whose every row is deleted leaves the Lance version, so it leaves the live files:
     // an older one, or one this round writes and deletes.
-    let kept = |id: &u64| manifest.as_ref().is_none_or(|m| m.fragments.iter().any(|f| f.id == *id));
+    let kept = |id: &u64| manifest.as_ref().is_none_or(|m| m.0.fragments.iter().any(|f| f.id == *id));
     let old_ids = old.iter().flat_map(|o| o.fragments.iter().map(|f| f.id));
     let ids = old_ids.chain(fragments.iter().map(|f| f.id.0));
     let gone = ids.filter(|id| !kept(id)).map(FileId).filter(|id| !replaced.contains(id)).collect();
-    Ok((advance, manifest, gone))
+    Ok((advance, old, [widening, manifest], gone))
 }
+
+/// One table's step of a round: its advance, the manifest it built on, its own, and the files it
+/// drops.
+/// Its manifests are the widened schema's (`widened`), then its own.
+type Step = (Advance, Option<Arc<Manifest>>, [Option<crate::lancefile::Built>; 2], Vec<FileId>);
 
 /// The catalog row of written file `f` of `t`, committed at `version`.
 pub(crate) fn file_row(t: TableId, f: &FileRef, version: u64) -> Result<File> {
@@ -347,14 +433,13 @@ fn relax(schema: &mut Schema, fragments: &[&FileRef]) {
 }
 
 /// `old`, or a version of it whose schema also has the columns `fragments` bring (a writer
-/// yielding records of several types): the new fields read null in the older fragments.
-async fn widened(
-    store: &Store,
-    base: &Path,
+/// yielding records of several types): the new fields read null in the older fragments. That
+/// version is built here and written with the round's (`Staged::land`).
+fn widened(
     old: Arc<Manifest>,
     fragments: &[&FileRef],
     replaced: &[FileId],
-) -> Result<Arc<Manifest>> {
+) -> Result<(Arc<Manifest>, Option<crate::lancefile::Built>)> {
     let mut schema = old.schema.clone();
     for f in fragments {
         schema = schema.merge(&extra(&schema, f)).ctx("schema")?;
@@ -364,12 +449,13 @@ async fn widened(
     }
     relax(&mut schema, fragments);
     if schema == old.schema {
-        return Ok(old);
+        return Ok((old, None));
     }
     schema.try_set_field_id(Some(old.max_field_id())).ctx("schema")?;
     let op = Operation::Project { schema, preserves_nullability: true };
     let tx = Transaction::new(old.version, op, None);
-    Ok(Arc::new(crate::lancefile::put_manifest(store, base, tx, Some(&old), None, &[]).await?))
+    let built = crate::lancefile::build_manifest(tx, Some(&old), None, &[])?;
+    Ok((Arc::new(built.0.clone()), Some(built)))
 }
 
 fn data_file(table: &Schema, f: &FileRef) -> Result<Fragment> {

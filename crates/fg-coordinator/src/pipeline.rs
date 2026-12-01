@@ -1,0 +1,219 @@
+//! Round pipelining. A round over a table whose previous round is staged (its manifest built, not
+//! yet recorded) builds on that round's heads (`tables::Bases`) and validates against its parts, so
+//! its manifest PUT overlaps the previous one's. Each table's rounds hold tickets in take order and
+//! record in that order: a round waits for the rounds before it, and when one of them failed it
+//! records nothing; its parts are refused for their writers to send again (`Error::Transient`).
+//! Its manifest is then a Lance version past the catalog head, which the next round overwrites.
+//!
+//! The link keeps the table's lock from the first round of a chain to the last, so no edit commits
+//! between them; a table an edit waits for, or with `DEPTH` rounds in flight, gets no new round.
+
+use crate::Shared;
+use crate::intake::Pending;
+use crate::round::Locks;
+use crate::validate::{At, Hits, Stored};
+use fg_model::ids::{JobId, Key, RowAddr, TableId};
+use fg_model::{Error, Result};
+use fg_store::tables::{Bases, Change};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+use tokio::sync::{OwnedMutexGuard, watch};
+
+/// Rounds in flight per table.
+const DEPTH: usize = 2;
+
+/// One table's chain of rounds in flight.
+struct Link {
+    /// The newest staged round's heads, its parts' `_id` sides, the rows they delete, and the
+    /// schemas of its files: what the next round builds on and validates against.
+    base: Option<fg_store::tables::Base>,
+    sides: Vec<(JobId, Vec<(Key, At)>)>,
+    gone: BTreeSet<RowAddr>,
+    schemas: Vec<arrow_schema::Schema>,
+    /// Tickets issued; rounds finished (by ticket), each in order; whether one failed.
+    issued: u64,
+    finished: BTreeSet<u64>,
+    through: watch::Sender<u64>,
+    failed: bool,
+    /// No round joins it (a round that widens columns closes it).
+    closed: bool,
+    _lock: Option<OwnedMutexGuard<()>>,
+}
+
+/// The chains of rounds in flight, by table.
+#[derive(Default)]
+pub struct Links(Mutex<BTreeMap<TableId, Link>>);
+
+/// A round's place in its tables' chains.
+#[derive(Default)]
+pub struct Tickets(Vec<(TableId, u64)>);
+
+impl Tickets {
+    pub fn has(&self, t: TableId) -> bool {
+        self.0.iter().any(|x| x.0 == t)
+    }
+}
+
+impl Links {
+    /// The tables in flight that a new round may take: chained, staged, open, under `DEPTH`, and
+    /// with no edit waiting for their lock.
+    pub fn open(&self, locks: &Locks) -> BTreeSet<TableId> {
+        let links = self.0.lock().unwrap();
+        let open = |(t, l): (&TableId, &Link)| {
+            let staged = l.finished.len() as u64 + 1 >= l.issued && l.base.is_some();
+            let waiting = locks.holders(*t) > 2; // the map's and the link's guard
+            let room = (l.issued as usize - l.finished.len()) < DEPTH;
+            (staged && room && !l.failed && !l.closed && !waiting).then_some(*t)
+        };
+        links.iter().filter_map(open).collect()
+    }
+
+    /// Takes a ticket on each chained table of `tables`; the others are locked by the round.
+    pub fn reserve(&self, tables: &BTreeSet<TableId>) -> Tickets {
+        let mut links = self.0.lock().unwrap();
+        let ticket = |t: &TableId| links.get_mut(t).map(|l| (l.issued += 1, (*t, l.issued - 1)).1);
+        Tickets(tables.iter().filter_map(ticket).collect())
+    }
+
+    /// What a round with `tickets` builds on, and its validation: committed sides and schemas.
+    pub fn context(&self, tickets: &Tickets, hits: &mut Hits, stored: &mut Stored) -> Bases {
+        let links = self.0.lock().unwrap();
+        let mut bases = Bases::new();
+        for (t, l) in tickets.0.iter().filter_map(|(t, _)| Some((*t, links.get(t)?))) {
+            let sides = hits.entry(t).or_default();
+            for (_, ids) in sides.iter_mut() {
+                ids.retain(|(_, (_, r))| !l.gone.contains(&RowAddr::new(r.file, r.row)));
+            }
+            sides.extend(l.sides.iter().cloned());
+            let schemas = stored.get(&t).map(|s| s.as_ref().clone()).into_iter().chain(l.schemas.clone());
+            if let Ok(merged) = arrow_schema::Schema::try_merge(schemas) {
+                stored.insert(t, std::sync::Arc::new(merged));
+            }
+            bases.extend(l.base.clone().map(|b| (t, b)));
+        }
+        bases
+    }
+
+    /// A round staged `next` over its tables: it becomes their chains' base, with the round's parts.
+    /// A table it locked itself starts a chain holding that lock (`guards`).
+    pub fn staged(&self, staged: Staged<'_>, guards: &mut BTreeMap<TableId, OwnedMutexGuard<()>>) {
+        let mut links = self.0.lock().unwrap();
+        // A table the round locked itself starts a chain; one locked below it (`fg.errors`) does not.
+        let next: Vec<_> = staged
+            .next
+            .into_iter()
+            .filter(|(t, _)| guards.contains_key(t) || links.contains_key(t))
+            .collect();
+        for (t, base) in next {
+            let link = links.entry(t).or_insert_with(|| Link {
+                base: None,
+                sides: vec![],
+                gone: BTreeSet::new(),
+                schemas: vec![],
+                issued: 1,
+                finished: BTreeSet::new(),
+                through: watch::channel(0).0,
+                failed: false,
+                closed: false,
+                _lock: guards.remove(&t),
+            });
+            let parts: Vec<_> = staged
+                .kept
+                .iter()
+                .filter(|(id, _)| id.1 == t)
+                .flat_map(|(id, ps)| ps.iter().map(move |p| (id, p)))
+                .collect();
+            link.sides = parts.iter().map(|(id, p)| ((staged.job)(id), p.ids.clone())).collect();
+            let voids = parts.iter().flat_map(|(_, p)| &p.part.voids);
+            let voids = voids.flat_map(|(f, rows)| rows.iter().map(|r| RowAddr::new(*f, *r)));
+            link.gone = staged.deletes.get(&t).into_iter().flatten().copied().chain(voids).collect();
+            let files = staged.changes.iter().filter(|c| c.table == t).flat_map(|c| &c.files);
+            link.schemas = files.map(|f| f.schema.as_ref().clone()).collect();
+            link.closed |= !staged.open;
+            link.base = Some(base);
+        }
+    }
+
+    /// The tickets of a round that started its tables' chains (ticket 0 of each new link).
+    pub fn started(&self, tickets: &mut Tickets, tables: impl IntoIterator<Item = TableId>) {
+        let links = self.0.lock().unwrap();
+        for t in tables {
+            if !tickets.0.iter().any(|(x, _)| *x == t) && links.contains_key(&t) {
+                tickets.0.push((t, 0));
+            }
+        }
+    }
+
+    /// Waits until every round before `tickets` finished; an error when one of them failed.
+    pub async fn turn(&self, tickets: &Tickets) -> Result<()> {
+        for &(t, k) in &tickets.0 {
+            let Some(mut through) = self.0.lock().unwrap().get(&t).map(|l| l.through.subscribe()) else {
+                continue;
+            };
+            through
+                .wait_for(|done| *done >= k)
+                .await
+                .map_err(|_| Error::Failed("round chain closed".into()))?;
+            if self.0.lock().unwrap().get(&t).is_some_and(|l| l.failed) {
+                return Err(Error::Transient(format!("the round before it on table {} failed", t.0)));
+            }
+        }
+        Ok(())
+    }
+
+    /// The round with `tickets` ended (`ok`: recorded, or committed nothing); a chain whose rounds
+    /// all ended releases its table's lock.
+    pub fn finish(&self, tickets: Tickets, ok: bool) {
+        let mut links = self.0.lock().unwrap();
+        for (t, k) in tickets.0 {
+            let Some(l) = links.get_mut(&t) else { continue };
+            l.failed |= !ok;
+            l.finished.insert(k);
+            let through = (0..).find(|i| !l.finished.contains(i)).unwrap_or(0);
+            l.through.send_replace(through);
+            if l.finished.len() as u64 == l.issued {
+                links.remove(&t);
+            }
+        }
+    }
+}
+
+/// A staged round, as `Links::staged` takes it.
+pub struct Staged<'a> {
+    pub next: Bases,
+    pub kept: &'a [(crate::intake::StreamId, Vec<Pending>)],
+    pub job: &'a dyn Fn(&crate::intake::StreamId) -> JobId,
+    pub deletes: &'a BTreeMap<TableId, Vec<RowAddr>>,
+    pub changes: &'a [Change],
+    /// Whether a later round may build on it.
+    pub open: bool,
+}
+
+/// Commits a round's `changes` on its tables' chains: stages it over their bases, hands its heads
+/// to the next round, writes its manifests, then records once every round before it did.
+pub(crate) async fn commit<'a>(
+    s: &Shared,
+    (changes, record, tables): (&[Change], fg_store::catalog::RoundRecord, &crate::blocks::Set),
+    staged: impl FnOnce(Bases) -> Staged<'a>,
+    (tickets, bases): (&mut Tickets, &Bases),
+    guards: &mut BTreeMap<TableId, OwnedMutexGuard<()>>,
+) -> Result<u64> {
+    let (round, edited, mine, mut stage) =
+        crate::blocks::stage_round(&s.store, &s.catalog, &s.blocks, changes, record, tables, bases).await?;
+    let done = async {
+        let next = stage.bases(&s.catalog, bases).await?;
+        let chained: Vec<TableId> = next.keys().copied().collect();
+        s.links.staged(staged(next), guards);
+        s.links.started(tickets, chained);
+        stage.land(&s.store).await?;
+        s.links.turn(tickets).await?;
+        stage.record(&s.store, &s.catalog).await
+    };
+    match done.await {
+        Ok(()) => {
+            edited.into_iter().for_each(|t| s.facts.forget(t)); // a new metadata version
+            Ok(round)
+        }
+        Err(e) => Err(crate::blocks::unstage(&s.blocks, mine, e).await),
+    }
+}

@@ -203,19 +203,19 @@ pub(crate) async fn hello(s: &Arc<Shared>, node: u64, stream: Stream) {
                 s.node_gcs.lock().unwrap().remove(&node).map(|tx| tx.send(removed));
             }
             Msg::Beat(beat) => {
-                let (open, rows) = {
+                let (open, rows, back) = {
                     let mut f = s.fleet.lock().unwrap();
                     let defs = f.nodes.get(&node).map(|n| n.defs(&f.leases)).unwrap_or_default();
-                    match f.nodes.get_mut(&node) {
-                        Some(n) => {
-                            (n.seen, n.load, n.silent) = (std::time::Instant::now(), beat.load, false);
-                            (!n.draining, crate::metrics::worker_rows(n, &defs, &beat.workers))
-                        }
-                        None => (false, vec![]),
-                    }
+                    let Some(n) = f.nodes.get_mut(&node) else { continue };
+                    let back = std::mem::replace(&mut n.silent, false);
+                    (n.seen, n.load) = (std::time::Instant::now(), beat.load);
+                    (!n.draining, crate::metrics::worker_rows(n, &defs, &beat.workers), back)
                 };
                 // A failed write leaves the fleet's record unchanged: the next beat writes it again.
                 let _ = crate::metrics::list_nodes(s).await;
+                if back {
+                    s.place_waiting().await; // the relets made while it was silent found no node
+                }
                 if !rows.is_empty() && s.catalog.put(&rows).await.is_ok() {
                     let mut f = s.fleet.lock().unwrap();
                     f.nodes.get_mut(&node).into_iter().for_each(|n| n.workers = beat.workers.clone());

@@ -209,6 +209,64 @@ pub(super) fn size(ev: &Event) -> usize {
     if let Event::Rows { batch, .. } = ev { batch.get_array_memory_size() } else { 0 }
 }
 
+/// The streams a per-row or 1→N call takes (`Call.streams`), each pass of which is its rows at the
+/// lease version, sent by `forward` as a chain's later passes are; the node holds none of them.
+pub(crate) struct Feeds {
+    pub(crate) streams: Vec<crate::bucket::Stream>,
+    pub(crate) store: fg_store::objstore::Store,
+    pub(crate) lease: Arc<crate::engine::Lease>,
+}
+
+/// One call's feeds: the passes the worker opened per parameter, its pass tasks, their read errors.
+pub(crate) struct Fed {
+    feeds: Arc<Feeds>,
+    passes: std::sync::Mutex<(BTreeMap<String, u32>, Vec<AbortHandle>)>,
+    errors: (mpsc::Sender<Result<Option<Msg>>>, tokio::sync::Mutex<mpsc::Receiver<Result<Option<Msg>>>>),
+}
+
+impl Fed {
+    pub(crate) fn new(feeds: Arc<Feeds>) -> Fed {
+        let (tx, rx) = mpsc::channel(1);
+        Fed { feeds, passes: Default::default(), errors: (tx, rx.into()) }
+    }
+
+    /// The worker opened its next pass over `param` (`Pass`): a task sends it on `call`.
+    pub(crate) fn pass(&self, param: &str, call: Arc<dyn Reply>) -> Result<()> {
+        let s = self.feeds.streams.iter().find(|s| s.param == param);
+        let s = s.ok_or_else(|| Error::Invalid(format!("no stream parameter {param}")))?.clone();
+        let spec = crate::engine::InputSpec { table: s.id, ordered: true, columns: s.columns.clone() };
+        let rows = crate::feed::Rescan::new(self.feeds.store.clone(), self.feeds.lease.clone(), &spec, false);
+        let mut passes = self.passes.lock().unwrap();
+        let n = *passes.0.entry(s.param.clone()).and_modify(|n| *n += 1).or_default();
+        passes.1.push(forward(rows.pass(), call, self.errors.0.downgrade(), (s, n, 0)));
+        Ok(())
+    }
+
+    /// The first read error of a pass task; pending while there is none.
+    pub(crate) async fn failed(&self) -> Error {
+        match self.errors.1.lock().await.recv().await {
+            Some(Err(e)) => e,
+            _ => std::future::pending().await,
+        }
+    }
+}
+
+impl Drop for Fed {
+    fn drop(&mut self) {
+        self.passes.get_mut().unwrap().1.iter().for_each(AbortHandle::abort);
+    }
+}
+
+/// A call's link stream, as the sending side of its pass tasks.
+impl Reply for fg_link::Stream {
+    fn send(&self, m: Msg) -> futures::future::BoxFuture<'_, Result<()>> {
+        Box::pin(fg_link::Stream::send(self, m))
+    }
+    fn recv(&self) -> futures::future::BoxFuture<'_, Result<Option<Msg>>> {
+        Box::pin(fg_link::Stream::recv(self))
+    }
+}
+
 /// Sends pass `pass` of `param` on `call` from `rows` (`Host::rescan`), after its first `skip`
 /// rows; a read error goes to the call's replies. A task, so the driver keeps reading replies
 /// while the worker reads the pass.

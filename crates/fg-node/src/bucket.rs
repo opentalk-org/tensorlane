@@ -54,16 +54,16 @@ impl Buckets {
         block: i64,
         starts: Vec<Start>,
     ) -> Buckets {
-        let starts = starts.into_iter().map(|s| (s.call_key, s)).collect();
-        let (by, ranges) = (by.to_owned(), BTreeMap::new());
+        let (starts, spec) =
+            (starts.into_iter().map(|s| (s.call_key, s)).collect(), Spec { kind: ChainKind::Bucket, ..spec });
         Buckets {
-            spec: Spec { kind: ChainKind::Bucket, ..spec },
+            spec,
             hosts,
             call_key,
-            by,
+            by: by.to_owned(),
             block,
             starts,
-            ranges,
+            ranges: BTreeMap::new(),
             wake: None,
         }
     }
@@ -83,9 +83,14 @@ impl Buckets {
         })
     }
 
-    /// Routes rows to their buckets in table order; an end reaches every started bucket.
+    /// Routes rows to their buckets in table order; an end reaches every started bucket, and every
+    /// stored one: a bucket whose rows all left the input restarts on its end, voiding its rows.
     pub async fn feed(&mut self, ev: Event, sink: &mut dyn Sink) -> Result<()> {
         let Event::Rows { input, batch, file } = ev else {
+            let stored = |b: &u32| self.starts.contains_key(&bucket_key(&self.call_key, *b));
+            for b in (0..P).filter(stored).collect::<Vec<_>>() {
+                self.range(b);
+            }
             for r in self.ranges.values_mut() {
                 r.feed(ev.clone(), sink).await?;
             }
@@ -134,6 +139,7 @@ impl Driver for Buckets {
     fn finish<'a>(&'a mut self, sink: &'a mut engine::Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             Buckets::finish(self, sink).await?;
+            futures::future::join_all(self.hosts.iter().map(|h| h.give_back())).await;
             sink.downstream(Msg::Mark(Mark::End)).await;
             Ok(())
         })
@@ -154,6 +160,10 @@ pub(crate) trait Host: Send + Sync {
     /// Opens an actor stream on a slot and sends `init` on it (request R9).
     fn actor(&self, _init: Init) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
         Box::pin(async { Err(Error::Invalid("actor streams need N-host's slots (request R9)".into())) })
+    }
+    /// Gives its idle workers to the node's pool, once its driver finished.
+    fn give_back(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
     }
     /// A pass over input `table` from its start: its rows at the lease version, then `Mark::End`.
     fn rescan(&self, table: TableId) -> BoxStream<'static, Result<Msg>> {
@@ -180,9 +190,9 @@ impl Sink for engine::Sink {
     fn rows(&mut self, batch: RecordBatch) -> BoxFuture<'_, Result<Loc>> {
         let n = batch.num_rows() as u32;
         Box::pin(async move {
-            let file = engine::Sink::rows(self, &batch).await?;
-            self.downstream(Msg::Rows { batch: crate::sink::addressed(file, &batch)?, file }).await;
-            Ok(Loc { file, row: 0, n })
+            let (file, row) = engine::Sink::yields(self, &batch).await?;
+            self.downstream(Msg::Rows { batch: crate::sink::addressed((file, row), &batch)?, file }).await;
+            Ok(Loc { file, row, n })
         })
     }
     fn blob(&mut self, bytes: Vec<u8>) -> BoxFuture<'_, Result<String>> {
@@ -265,6 +275,7 @@ impl Driver for Range {
     fn finish<'a>(&'a mut self, sink: &'a mut engine::Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             Range::finish(self, sink).await?;
+            self.host.give_back().await;
             sink.downstream(Msg::Mark(Mark::End)).await;
             Ok(())
         })
@@ -381,12 +392,4 @@ pub(crate) fn state(body: &RecordBatch) -> Result<Vec<u8>> {
         _ => None,
     };
     bytes.map(<[u8]>::to_vec).ok_or_else(|| Error::Invalid("a checkpoint is one binary state".into()))
-}
-
-/// A return value's bytes: one Arrow IPC stream.
-pub(crate) fn ipc(batch: &RecordBatch) -> Result<Vec<u8>> {
-    use lance::deps::datafusion::arrow::ipc::writer::StreamWriter;
-    let mut w = StreamWriter::try_new(vec![], &batch.schema())?;
-    w.write(batch)?;
-    Ok(w.into_inner()?)
 }

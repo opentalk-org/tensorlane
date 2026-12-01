@@ -146,7 +146,7 @@ pub struct Node {
     pub alive: bool,
 }
 
-#[derive(Clone, PartialEq, Debug, sqlx::FromRow)]
+#[derive(Clone, PartialEq, Debug, Default, sqlx::FromRow)]
 pub struct Worker {
     pub node_id: String,
     pub process: i64,

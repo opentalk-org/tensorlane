@@ -25,8 +25,7 @@ pub struct Lease {
     pub blocks: Range<i64>,
     /// The generation's first file-id block.
     pub ids: Range<u64>,
-    /// The system datasets this gen writes records to (`fg.errors`, `fg.calls`): name, table and
-    /// a `[block, i]` block of it, persisted first.
+    /// The system datasets this gen writes records to (`fg.errors`, `fg.calls`): name, table, block.
     pub system: Vec<(String, TableId, i64)>,
     pub region: Region,
     pub options: LeaseOptions,
@@ -77,8 +76,7 @@ pub struct Region {
     pub peers: Vec<String>,
     pub session: Option<String>,
     pub only: Option<String>, // a spill-run path, for `fg retry`
-    /// With `rank`, a rows op's group spread over nodes: every rank's gen and node, by rank. Rank 0
-    /// reads the input and deals row j to rank `j mod N` over `edge/`; the others read only that.
+    /// A rows group spread over nodes: each rank's gen and node; rank 0 deals row j to rank j mod N.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deal: Vec<Follower>,
 }
@@ -114,10 +112,17 @@ pub struct Env {
     pub bundle_at: Option<[u8; 16]>,
     /// The bundle's bytes when the coordinator holds them: the node then reads no store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bundle_bytes: Option<Base64>,
+    pub bundle_bytes: Option<Carried>,
     pub lock: Option<Key>,
     pub workers: Vec<crate::rpc::WorkerDef>,
     pub seed_ranks: bool,
+}
+
+/// `Put`: no pack holds the bundle yet; this lease stores it as one beside its first files.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub enum Carried {
+    Read(Base64),
+    Put(Base64),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -144,9 +149,8 @@ pub struct LeaseState {
     pub keeps: Vec<(Key, Vec<Key>)>,
     /// Where each stored chain restarts; a call absent here starts fresh under a `Lease.blocks` block.
     pub chains: Vec<ChainStart>,
-    /// Stored chains on the tables the lease writes of its ops' names under code it no longer
-    /// runs, with their rows: the lease voids those rows and records each chain emptied, so a code
-    /// change replaces a stateful output.
+    /// Stored chains of its ops' names under code it no longer runs, with their rows: the lease
+    /// voids those rows and records each chain emptied, so a code change replaces a stateful output.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stale: Vec<(crate::part::ChainRecord, Vec<crate::formats::Loc>)>,
     /// The tables placed in a store of their own (`store=`), with its location.
@@ -156,12 +160,10 @@ pub struct LeaseState {
     /// link and live in node memory only, never in a store, a record or a key.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<(String, String)>,
-    /// The manifest files of the Lance versions under V the coordinator holds, as Lance writes
-    /// them, so a node opens those versions with no request.
+    /// The Lance manifests of the versions under V, as Lance writes them: a node needs no request.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub manifests: Vec<(TableId, u64, Base64)>,
-    /// Per input table, the field each computed column's op declares (`Op.returns`), by column:
-    /// its type before any cell of it is stored.
+    /// Per input table and column, the field its op declares (`Op.returns`), before any cell.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declared: Vec<(TableId, String, String)>,
 }
@@ -232,8 +234,7 @@ pub enum Outcome {
     Failed(crate::wire::Failure),
 }
 
-/// Stop the generation. `frontier: None` cancels; otherwise the gen keeps what it published up
-/// to the frontier of each table.
+/// Stop the generation. `frontier: None` cancels; else it keeps what it published to the frontier.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Fence {
     pub generation: GenId,
@@ -328,8 +329,7 @@ pub struct Welcome {
     pub stores: Vec<StoreCreds>,
 }
 
-/// A store a node writes to: the `stores` catalog row with its secret unsealed. Nodes only;
-/// clients get presigned URLs (`WriteGrant`).
+/// A store a node writes to: the `stores` row, secret unsealed (clients get a `WriteGrant`).
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct StoreCreds {
     pub target: String,

@@ -29,11 +29,14 @@ fn arguments_are_one_column_per_parameter_and_constants_key_the_cell() {
     assert_eq!(m.column(0).as_primitive::<arrow_array::types::Int64Type>().values(), &[1, 3]);
     let op = Key([1; 16]);
     let (a, b) = (
-        cell_keys(&op, &[1], &params, &batch, &Default::default()).unwrap(),
-        cell_keys(&op, &[2], &params, &batch, &Default::default()).unwrap(),
+        cell_keys(&op, &[1], (&params, &[]), &batch, &Default::default()).unwrap(),
+        cell_keys(&op, &[2], (&params, &[]), &batch, &Default::default()).unwrap(),
     );
     assert!(a.iter().zip(&b).all(|(a, b)| a != b), "constants enter every cell key");
     assert_ne!(a[0], a[1], "and so do the leaves");
+    let at = |v| [fg_logic::keys::stream_key_at(fg_model::ids::TableId(9), None, v)];
+    let read = |v| cell_keys(&op, &[1], (&params, &at(v)), &batch, &Default::default()).unwrap();
+    assert!(read(3).iter().zip(read(4)).all(|(x, y)| *x != y), "a stream's version keys every cell");
     let bad = Param::Constant { hash: Key([5; 16]), value: String::new() };
     assert!(super::args(&[("k".into(), bad)], &batch, &[0]).is_err(), "a constant without its value");
 }
@@ -56,7 +59,8 @@ fn a_class_op_calls_run_on_its_init_instance() {
     let mut op = fg_logic::ir::OpSpec::new("scale", Key([3; 16]), "python", "m:Scaler");
     assert_eq!(
         (
-            call(&op, Key([1; 16]), RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty()))).instance,
+            call(&op, Key([1; 16]), RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty())), &[])
+                .instance,
             init(&op).unwrap()
         ),
         (None, None)
@@ -65,7 +69,11 @@ fn a_class_op_calls_run_on_its_init_instance() {
     let init = init(&op).unwrap().expect("a class op has an Init");
     assert_eq!((init.instance, init.entry.as_str(), init.body.num_rows()), (op.op_key, "m:Scaler", 1));
     assert_eq!(init.body.schema().field(0).name(), "by");
-    assert_eq!(call(&op, Key([1; 16]), init.body.clone()).instance, Some(op.op_key), "keyed through op_key");
+    assert_eq!(
+        call(&op, Key([1; 16]), init.body.clone(), &[]).instance,
+        Some(op.op_key),
+        "keyed through op_key"
+    );
 }
 
 #[test]

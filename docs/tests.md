@@ -159,7 +159,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_column_widens_with_its_rows_and_cells_in_one_version` — an int column widened to float: every fragment rewritten with the values cast, cells carried and deletes kept, in one version; a later float fragment and a filter on the column read it.
 - `an_empty_first_fragment_keeps_its_schema` — a table whose first commit is a fragment of no rows reads its columns.
 
-`crates/fg-embed/tests/commit.rs` — **227 lines**
+`crates/fg-embed/tests/commit.rs` — **229 lines**
 - `a_stale_writers_int_part_commits_as_float_after_another_writer_widens` — writer a's int part is held while writer b's floats commit; the round refuses a's part with the stored type, a casts it up and sends it again, and both commit as floats.
 - `multi_table_round_commits_together` — parts for three tables pending in one round commit in one catalog transaction (one `committed` time); a reader sees all three heads or none; `FaultStore` sees the coordinator write manifests and deletion files only, never read table or blob bytes.
 - `stale_inflight_cell_after_update_is_never_visible` (§4 #4) — a cell computed for the old row lands on the deleted address and never shows in SQL or `p.get`.
@@ -252,7 +252,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `selection_expands_unstored_and_stops_at_stored` — table: column, table and value targets; unstored prerequisites are included; unlisted stored producers are read, not run; an expansion reads the columns of its `over` table; inside a listed member's `fg.graph` group the stored steps run.
 - `ir_is_canonical` — one graph built in two orders gives the same IR bytes; call sites carry their bound parameters and constants digest, and equal the golden `ir.json` that `python/tests` also checks; a lease IR decodes back to itself.
 
-`crates/fg-logic/src/tests/keys.rs` — **116 lines**
+`crates/fg-logic/src/tests/keys.rs` — **117 lines**
 - `keys_match_golden_vectors_shared_with_python` — `op_key` over the walked code and lock, and `cell_key` over call-site constants and argument hashes, equal the vectors `python/tests` also checks.
 - `seed_derivation_matches_golden_vectors` — `seed(key)` is the first 8 bytes of `BLAKE3("fg-seed" ‖ key)`; a row call uses its cell key, a chain its call key and then each closed link's key, and every `count=N` rank the group's seed.
 - `value_keys_ignore_encoding_layout_and_chunking` — each golden argument column, as IPC streams in several encodings (string, large and view types, dictionaries, list layouts) and chunkings, and sliced past its first row, keys to the vector `python/tests` also checks; nested lists, structs and maps are keyed, map entries in any order.
@@ -329,9 +329,9 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `commit_registers_tail_runs` — runs in file tails become probeable when the round's transaction lands.
 - `past_the_cap_the_least_recently_used_bloom_filters_go` — the in-memory Bloom filters drop the least recently used one at a time; a run put again replaces its own.
 
-`crates/fg-store/src/tests/catalog.rs` — **99 lines**
+`crates/fg-store/src/tests/catalog.rs` — **105 lines**
 - `sqlite_records_round_trip_and_heads_are_atomic` — every `record!` table inserts and selects; a failed transaction leaves every head unchanged.
-- `a_catalog_from_before_writer_graphs_opens_and_keeps_its_writers` — opening a catalog whose `writers` lacks `ir` adds the column in place; its rows read back with no graph.
+- `a_catalog_from_before_writer_graphs_opens_and_keeps_its_writers` — opening a catalog whose `writers` lacks `ir` and `bundle` adds them in place; its rows read back without them.
 
 `crates/fg-store/src/tests/schema.rs` — **77 lines**
 - `a_type_name_parses_back_without_field_metadata` — the column type a part or catalog row carries parses back, nested codec tags dropped.
@@ -377,11 +377,11 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_round_validates_only_while_it_holds_its_tables` (R1-4) — a round waits for an edit's table lock before its `_id` and type checks, and holds it through the commit.
 - `id_join_fails_same_job_duplicates_and_upserts_across_jobs` — the round's `_id` join: another job's committed id deletes its old row, the same job's fails the job with both positions, another job's id in the same round defers the later part.
 
-`crates/fg-coordinator/src/tests/blocks.rs` — **169 lines**
+`crates/fg-coordinator/src/tests/blocks.rs` — **170 lines**
 - `blocks_persist_before_grant_and_rise_across_runs` (§4 #27) — after a simulated crash no block is reused, and later runs sort after earlier ones.
 - `file_ids_never_collide_across_gens` (§4 #34) — per-gen id blocks start at 16, double to 1,024 and refill on acks without overlap.
 - `unrecorded_edits_reach_the_edit_log_within_their_bound_and_an_ack_waits_for_it` — a deferred edit makes no store request, then reaches `_catalog/edits/` once 1 s passed (not before); an admin edit is in the store when its call returns.
-- `a_run_bundle_uploads_while_its_leases_start_and_commits_wait_for_it` — a run's bundle of at most 1 MiB is located at once and uploads in the background; no commit starts before it lands.
+- `a_run_bundle_no_pack_holds_is_put_by_the_lease_it_rides_not_by_the_run` — a run's bundle of at most 1 MiB that no pack holds is not PUT at the run: one lease gets it as `Carried::Put` and stores it beside its first files; once stored, leases only read it, once per node.
 - `a_round_notice_carries_the_manifests_of_followed_tables_only` — a round's notice carries the manifest file of a table a `follow=True` lease reads, and none for a table no follow lease reads.
 - `an_edit_round_carries_the_unrecorded_project_edits` — a define's own round carries the project edits deferred before it (its client packs), so the edit log gets none.
 - `unrecorded_edits_wait_one_commit_interval_more_for_a_due_round` — past `UNRECORDED_FOR`, deferred edits stay out of the log while parts wait for a round or a lease runs, and go to it once neither holds.
@@ -398,14 +398,15 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `literal_sync_streams_its_frames_against_the_table` (R1-6) — a literal sent in frames is compared with the table in `_pos` order: frames equal to it are dropped and nothing is held; from the first difference each frame's rows are written as they come, the old rows they cover are held, and those past the literal's end are only addresses; unchanged makes no version, a longer literal appends, an empty one deletes every row.
 - `a_literal_repeating_an_id_in_its_last_frame_is_refused` — no `_id` set is held: a repeat in the last frame of a new table is found in the key-map run of a fragment already written (nothing commits); in a stored table, a repeat of a row kept before the first difference is found through the table's key map (no version); a row moved later is no repeat; a redefinition with a column's type changed retypes it.
 
-`crates/fg-coordinator/src/tests/jobs.rs` — **136 lines**
+`crates/fg-coordinator/src/tests/jobs.rs` — **180 lines**
 - `a_row_or_value_op_has_a_progress_row` — a job of a row (stream, 1→N) or value op has a `Job.progress` row for it, counting the rows its parts make; only column ops had one.
 - `a_value_reading_no_table_runs_in_its_ops_hidden_table` — a value with no stream argument gets a job and its op's hidden table `_<op_key>`, not `reads no table`.
 - `job_state_machine` — table: queued → running → succeeded, partial, failed or cancelled; every row of an op failing gives failed; a bundle or end record that cannot be stored gives failed, and `wait` says so; there is no `cancelling` state.
 - `a_live_reader_is_granted_before_its_writer` — a job's lease groups go out with every live reader of a table before its writers (`edges::readers_first`), so a writer's lease names all its followers and pushes no row to nobody.
 - `each_gen_gets_fresh_system_blocks` — a lease names `fg.errors` and `fg.calls` and a block of each per gen (`Lease::system`), so the records nodes write never repeat a position.
+- `a_stage_repeating_another_waits_for_it_and_its_readers_wait_too` — a target computing a column with the op, constants and inputs (traced through a copy) of an earlier target's column is granted once the job's other leases drained (`edges::later`), and so is every target reading it live; another op, or the same op over another table's column, stays in the first wave.
 
-`crates/fg-node/src/tests/engine.rs` — **385 lines**
+`crates/fg-node/src/tests/engine.rs` — **429 lines**
 - `calls_complete_in_seq_order` — out-of-order finishes are released in seq order.
 - `deletes_queue_behind_inflight_batches` (§4 #5) — a delete arriving mid-batch is applied after that batch, in one FIFO.
 - `hits_are_never_reemitted` — a producer's hits never re-enter downstream edges as rows; a `Mark::Hits` notice names each hit row and its cell run.
@@ -414,7 +415,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_lease_writing_two_tables_routes_rows_and_publishes_their_parts_together` (R29) — a member's rows reach the member reading them and its own table's followers before any part is acked; each publish sends one part per table, each depending on the other's files.
 - `a_slow_row_holds_back_only_its_slice` — an input batch runs in slices of one call each; the slices ahead of a slow row go out before it ends.
 - `one_to_one_is_one_to_n_with_n_1` — the sink writes at the parent's address; a run is `whole` once its fragment's every row has a successful cell (counted across rounds; a failed row keeps it short).
-`crates/fg-node/src/tests/cell.rs` — **371 lines**
+`crates/fg-node/src/tests/cell.rs` — **372 lines**
 - `one_to_one_is_one_to_n_with_n_1` — the sink writes at the parent's address.
 - `coverage_before_probe` — covered fragments are skipped before any probe.
 - `a_hit_no_one_in_the_lease_reads_is_a_reference_never_read` — with no reader of its values in the lease, a hit is a null of its run's type, its cell a reference, and its run is never read.
@@ -425,8 +426,9 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `slices_send_their_calls_in_order` — with a worker serving calls one by one, a held row holds back no row before it: each slice is cut once the one before holds a slot and sent its call (at most a quick call's time after, so a stuck link holds back no other worker).
 - `a_fragment_s_cells_committed_out_of_order_sort_into_one_run` — slices commit their cells as soon as computed; a run's entries and hit references are put in offset order.
 - `a_covered_row_whose_input_was_computed_again_is_computed_again` — a row whose fragment is covered is computed when an earlier stage of its slice computed what it reads (a sliced refresh reaches its readers).
+- `the_feeds_end_of_a_loop_members_table_reaches_its_column_not_the_other_member` — when a column of a loop member's table makes the feed scan it, the scan's end reaches the column only; the other member reads the table until its writer ends it.
 
-`crates/fg-node/src/tests/publish.rs` — **255 lines**
+`crates/fg-node/src/tests/publish.rs` — **273 lines**
 - `rows_of_a_wider_type_start_the_next_part_and_narrower_rows_are_cast_up` — int, float, int batches go out as an int part and a float part (the late int cast up); with a stored float column an int batch is written as floats.
 - `parts_carry_refs_voids_records_and_open_deps` — deps name only files the last notice had not shown committed; failure records go out as `fg.errors` fragments at the next positions of the lease's block.
 - `deps_stamp_through_unstored_stages` (§4 #33) — rows through an unstored stage carry the nearest stored file ids.
@@ -435,9 +437,10 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `the_files_of_one_part_upload_in_parallel_and_join_it_at_publish` — `rows`, `write` and `write_errors` return while their PUTs run; the part names them in write order.
 - `an_interval_publish_returns_while_its_puts_run_and_its_part_follows_them` — an Interval publish under a blocked PUT returns at once; its part goes out only once the PUT lands.
 - `records_of_the_publishers_own_table_are_its_files` (K9) — call records go out as ordinary files of the lease's `fg.calls` part, not as `errors`.
+- `a_rounds_yields_append_to_one_fragment` — two chain yields of one round land in one fragment (the second at row 2 of the same file), published as one file: one PUT per table and round, not per yield.
 
-`crates/fg-node/src/tests/stamp.rs` — **94 lines**
-- `arguments_are_one_column_per_parameter_and_constants_key_the_cell` — K10 argument batch; constants enter every cell key.
+`crates/fg-node/src/tests/stamp.rs` — **102 lines**
+- `arguments_are_one_column_per_parameter_and_constants_key_the_cell` — K10 argument batch; constants, and a read stream's version (K19), enter every cell key.
 - `a_class_op_calls_run_on_its_init_instance` — a class op (`OpSpec.init`) has one `Init` row keyed by its op key, and its calls name it; a function has none.
 - `children_get_ids_positions_parents_and_stamps` — `key=` else parent `_id/i`; `_pos = P++[i]`; `__fg_h`.
 - `arguments_keep_the_codec_tag_of_their_column` — an argument, alone or in a template, keeps its column's field metadata (`fg` tag), so dataclasses and arrays reach the op as themselves.
@@ -456,10 +459,11 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_follower_that_never_reads_is_failed_and_the_output_goes_on` (O-D5) — a full edge fails, so the follower replays from the store.
 - `a_follower_set_after_rows_went_out_gets_no_edge` (O-D5) — a follower that joins after rows were pushed missed them: no edge opens to it (it is relet from the store).
 
-`crates/fg-node/src/tests/procs.rs` — **179 lines**
+`crates/fg-node/src/tests/procs.rs` — **192 lines**
 - `spawn_sets_session_deathsig_and_oom_score` — `setsid`, `PDEATHSIG` and `oom_score_adj=1000` are set; the node is the subreaper.
 - `slots_are_reused_and_idle_ones_exit` — the process table reuses slots across jobs and reaps idle ones.
 - `slots_give_their_workers_back_while_still_shared` — a lease's workers return to the pool even while a clone of its slots lives; a worker still in a call is killed instead.
+- `a_pooled_worker_serves_another_bundle_named_on_each_call` — launches differing only in their bundle share an idle worker, and each call it gets names the new job's bundle (`Call.bundle`).
 - `live_scaling_grows_slots_and_drains_the_newest` (MVP 5) — after `scale(w, 4)` a stage's next calls start the missing workers; after `scale(w, 1)` the newest drain and stop once they hold no call.
 - `starting_slots_start_their_workers_in_the_background` — `Slots::starting` returns before its workers start, so the lease reads its input meanwhile; `release` waits for the starts and gives the workers back.
 
@@ -520,8 +524,9 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `store_that_cannot_hold_a_table_fails_at_definition` — an unwritable or relative cluster path fails before any job.
 - `store_lost_mid_job_fails_the_job_with_the_reason` — the S3 server stopped mid-run fails the job with the store error.
 
-`tests/test_workers.py` — **229 lines** (with `tests/env_ops.py`)
+`tests/test_workers.py` — **262 lines** (with `tests/env_ops.py`)
 - `test_consecutive_jobs_share_their_workers` — a cell job, an expand job and another op's job in one process run on the same worker processes.
+- `test_only_a_driver_that_succeeds_gives_its_workers_back_and_never_an_actor` — a 1→N job's worker serves the next job; an actor's worker and a cancelled job's workers never serve a later job.
 - `count_and_hosts_place_processes` — `count=3` on `hosts="node-b*"` starts three processes on that node (`fg.workers`).
 - `narrowest_assignment_wins_and_conflicting_envs_fail` — an op listing beats a graph listing; equal listings with different envs fail at selection.
 - `env_dir_builds_once_per_machine` — a uv env per lockfile digest is built once per machine, and the ops assigned to it run inside it.
@@ -550,7 +555,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `dial_falls_back_to_relay` — with the direct route blocked, the stream goes through the coordinator relay with the same semantics.
 - `peer_token_is_the_certificate_else_the_hello` — the listener's peer token is the client certificate's CN, else the `FG_TOKEN` the hello carries, else none.
 
-`crates/fg-embed/tests/fencing.rs` — **285 lines** (several nodes in one process; carriers cut by the test; a view `u` over `t.y` is the downstream stage)
+`crates/fg-embed/tests/fencing.rs` — **311 lines** (several nodes in one process; carriers cut by the test; a view `u` over `t.y` is the downstream stage)
 - `readdressable_consumer_is_not_fenced_and_skips_read_positions` (§4 #37) — a consumer of a lost per-row producer keeps running, and the relet's recompute fills its address deps.
 - `relet_feed_redelivers_uncommitted_rows` (§4 #46) — the new holder reads committed rows to V, follows notices past the old high-water, and receives every row the predecessor had uncommitted.
 - `relet_waits_until_the_fenced_gen_has_no_pending_parts` — no relet while the old gen's parts can still close.
@@ -558,6 +563,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `steal_is_not_a_fence` — a shrink hands only unread rows to the idle node, and the holder keeps committing.
 - `cross_node_live_edge_merges_in_pos_order` — per-row output of two nodes reaches a downstream stage in `_pos` order, with one node idle and sending only `Advanced`.
 - `a_relet_made_while_every_node_is_silent_runs_once_a_node_beats_again` — a relet that finds no node waits, and the first beat of a node back from silence places it.
+- `an_embedded_node_silent_for_a_second_keeps_its_lease_by_default` — an embedded node whose beats stall for a second is not fenced (the embed TTL is the cluster default; this file's other tests set 600 ms).
 
 `crates/fg-store/tests/postgres.rs` — **107 lines** (runs when `FG_TEST_PG` is set)
 - `postgres_keeps_every_row_of_5000_concurrent_appends` — no lost or duplicated rows.
@@ -594,7 +600,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `fleet_tables_scope_by_token` — an org grant sees its org's projects, its own and fleet-wide nodes, and only its org's leases in `fg.nodes.leases`; an owner sees all.
 - `pending_recipes_override_one_query` — a pending `(table, column, op key)` reads that key's stored cells and null elsewhere for one query; nothing reaches the catalog.
 
-`crates/fg-coordinator/src/tests/leases.rs` — **394 lines**
+`crates/fg-coordinator/src/tests/leases.rs` — **393 lines**
 - `lease_generation_rules` — table: each relet gets a new gen; a stalled lease moves to an idle node; a node that stops reading is declared lost. Submit records the job's ops (`fg.ops`, `defined_in_job`) and the job of each recipe it defines.
 - `followers_reach_every_writer` (O-D5) — a writer's lease names the gens that follow its table, a follower's live input names its writers, and every held writer gets `Followers` when a follower is placed or released.
 - `every_table_a_lease_writes_reaches_its_followers` (O-D5, R29) — a loop lease gets `Followers` for its other table right after the lease, and again when that table gains a follower.
@@ -615,9 +621,10 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `parts_typing_a_column_alike_but_tagging_it_otherwise_both_commit` (R1-3) — field metadata never panics a round; types compare by data type.
 - `a_round_naming_a_retired_pack_is_refused_for_a_rewrite` — a part reusing a pack a GC sweep marked is refused `Transient`; the stream takes that seq again.
 
-`crates/fg-node/src/tests/stages.rs` — **81 lines**
+`crates/fg-node/src/tests/stages.rs` — **101 lines**
 - `stages_follow_what_they_read` — a lease's column stages are ordered so each runs after the stages it reads; kept op keys are accepted.
 - `a_stage_is_covered_only_while_what_it_read_is_current` — a stage's coverage of a fragment holds while its `files_read` equals what it reads now (`keep::reads`) and no stage it reads reruns there.
+- `a_stage_reading_a_stream_keys_on_its_version_and_skips_no_fragment` — a stream a stage reads keys its cells at the lease's head version (K19), so a moved head changes every cell key; a stream with no head fails the lease.
 
 `crates/fg-node/src/tests/chain.rs` — **81 lines**
 - `a_yielded_records_key_field_is_its_id` — a stream call's record takes its `key=` field as `_id` (model.md); one without it gets the call key and position.
@@ -660,7 +667,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 
 ### MVP 3 · Integration, Python — 1,313 lines, 71 tests
 
-`tests/test_expand.py` — **305 lines**
+`tests/test_expand.py` — **307 lines**
 - `children_ids_parents_and_order` — `key=` gives `_id`; without it `_id` is the parent `_id` plus an index; `_parent` and `_pos = P++[i]` follow parent order.
 - `deleting_a_parent_removes_its_children` — and the children's downstream cells.
 - `duplicate_child_id_fails_the_job_with_a_reason` — duplicates across parents, or a new parent yielding an existing id, fail naming both; a deleted parent's ids are free again. Conformance "Duplicate identity", generated half.
@@ -679,7 +686,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `a_slow_consumer_bounds_its_producer` — a fast stream op A feeds a slow one B (a sleep per 256 rows) with 4 KiB rows, 2k then 20k rows (past the 64 MiB edge credit): A's lead over B stays within the credit, peak RSS of client, nodes and workers stays ≤ 1.2× as the input grows 10×, and B's output equals a plain run (rows the edge could not carry come from committed fragments). Embed and cluster.
 - `a_slow_consumer_on_another_node_bounds_its_producer` — the same with A's worker on node-a and B's on node-b, so the edge crosses TCP (cluster only).
 
-`tests/test_streams.py` — **310 lines** (every stateful call is a chain of links, core-model §2)
+`tests/test_streams.py` — **314 lines** (every stateful call is a chain of links, core-model §2)
 - `n_to_1_gives_a_value_and_n_to_m_a_table` — a stream consumer returns a `Value` (`p.get`) or yields a table.
 - `each_iter_is_a_new_pass_in_table_order` — two passes each start at row 0 in `_pos` order. Conformance "Stream pass".
 - `rerun_hits_every_link` — a rerun on unchanged input calls no user code, and `fg.calls` shows every link a hit.
@@ -695,7 +702,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `source_yields_of_and_result` — a source yields metrics and checkpoints; `t.of(T)` selects exact types; `t.result` is the return value.
 - `value_arguments_resolve_live_or_committed` — a `Value` feeds per-row ops, sources and batched ops (one value per batch); consumers in the same job wait for it.
 - `limit_caps_root_reads` — `limit=` caps editable and stream roots, takes the same rows in a stage, a stream and SQL, and enters the stream call's key.
-- `row_plus_stream_reads_the_stream_per_row` — each row's call reads the whole stream.
+- `row_plus_stream_reads_the_stream_per_row` — each row's call reads the whole stream; an unchanged rerun reads nothing, and a change of the stream recomputes the rows.
 - `yields_of_a_class_the_worker_cannot_import_rebuild` — downstream readers get records rebuilt from the stored struct.
 - `version_as_of_a_call_is_what_it_read` — `FOR VERSION AS OF 'call-…'` reads the input versions the call read.
 
@@ -807,6 +814,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 `python/tests/test_bundle.py` — **192 lines**
 - `run_uploads_the_reached_source_and_lockfile_as_one_canonical_tar_zst` — `run` packs the reached source and the lockfile as one canonical tar.zst blob, named by its hash.
 - `worker_unpacks_the_bundle_once_and_loads_a_main_script_from_it` — a worker unpacks a bundle once per hash and imports ops defined in a `__main__` script (as `__fg_main__`).
+- `a_pooled_worker_drops_the_modules_of_its_previous_bundle` — a call naming another bundle replaces the previous one on `sys.path` and drops its modules, so the new job's code loads.
 - `sql_and_get_send_the_definitions_no_run_has_submitted` — `sql` and `get` carry the handle's pending IR (definitions.md:61).
 - `run_meta_names_the_git_commit_and_a_hash_of_uncommitted_changes` — `JobMeta.git_commit` and `git_dirty_hash` (fg.jobs).
 - `a_directory_blob_is_a_canonical_tar_that_unpacks_on_use` — a directory `Path` encodes as a canonical tar (K21; times do not change its hash) and reads back as a directory, unpacked on first use (`blob / name`).
@@ -846,7 +854,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `a_cell_reads_its_fragment_and_the_current_runs_of_its_inputs` — `files_read`: the fragment, then the shown runs of the computed columns the recipe reads (old keys and other columns not).
 - `keep_is_an_o1_key_set_alias` (§4 #44) — recording `keep=` writes one alias row; mask, coverage and probes accept the set; a miss on the new key tries the kept keys.
 
-`crates/fg-node/src/tests/batcher.rs` — **55 lines**
+`crates/fg-node/src/tests/batcher.rs` — **56 lines**
 - `packs_by_items_cost_and_wait` — a bounded window sorted by cost; `max_items`, `max_cost` and `max_wait_ms`; a row op packs its rows per call.
 - `concurrency_shrinks_on_oom_and_grows_on_success` — the slot limit follows OOMs and successes.
 - `a_timed_out_call_gives_up_its_worker` — a call past its timeout fails as `TimeoutError` and its stuck worker takes no next call.
@@ -860,7 +868,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `ordered_says_when_it_is_idle_without_taking_its_tasks` — `Ordered::idle` waits for running tasks without taking them, so a lease ending behind a slow slice still commits each interval.
 - `a_held_task_holds_back_only_its_release_not_later_work` — a slow task frees its work permit when its work ends; later tasks keep working, and release behind it.
 
-`crates/fg-node/src/tests/expand.rs` — **385 lines**
+`crates/fg-node/src/tests/expand.rs` — **390 lines**
 - `a_copy_writer_never_ends_its_table_edge_at_its_source_end` — two copy writers in one lease: the first source's `End` does not go downstream (it would end live readers' edge before the second writer's rows); the lease's edge ends when its push closes.
 - `split_keeps_both_limits_and_holds_nothing` — yields are sliced within `CHUNK_ROWS` and `CHUNK_BYTES` (the one fragment rule), never held back for more.
 - `one_to_n_retry_reconciles_from_first_mismatch` (§4 #32) — committed children `[0, c)` are skipped; from the first mismatching `_id` the tail is voided and rewritten.
@@ -871,22 +879,24 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `many_parents_share_calls_and_each_keeps_its_children_order_and_retry` — 2,000 quick parents take at most 1 call per 16 parents; each parent's children arrive once and in order, and a parent failing inside a shared call retries alone; a call sends its parents' children together, each tagged with its parent.
 - `a_slow_parent_hands_the_parents_after_it_to_calls_of_their_own` — a parent running past 200 ms hands the parents after it in its call, not started yet, to calls of their own.
 
-`crates/fg-node/src/tests/reuse.rs` — **64 lines**
+`crates/fg-node/src/tests/reuse.rs` — **65 lines**
 - `covered_parents_keep_their_children_but_refreshed_ones` — a fragment expanded under this op's recipe, or one it keeps, calls none of its parents but `refresh=` ones; a new fragment's parents run; a failed parent leaves the lease's fragments unexpanded.
 - `a_fragment_whose_read_column_moved_is_expanded_again` — a covered fragment whose read column moved since it was expanded (an edit that kept its id) runs its parents again; a move of an unread column, or one at another version, does not.
 
-`crates/fg-node/src/tests/pass.rs` — **141 lines** (what a Range call reads again)
+`crates/fg-node/src/tests/pass.rs` — **194 lines** (what a Range call reads again)
+- `a_per_row_call_over_a_stream_is_fed_each_pass_it_opens` — a per-row or 1→N call naming a stream (`Call.streams`) has each `Pass` it opens answered from the store at the lease version (`pass::Feeds`, the chain's `forward`); the caller sees only the answer.
 - `unreported_live_rows_keep_only_their_hashes` — rows sent to the worker and not yet reported read keep only a copy of their `_pos` and `__fg_h`, never the decoded rows they slice, so live rows within the hold are never read from the store.
 - `a_small_value_rides_its_record_with_no_blob` — a reduce's value of at most 4 KiB of IPC is held in its record (`ValueAt::Inline`); no blob is put.
 - `an_edit_of_a_row_a_closed_link_read_reopens_the_chain_at_that_link` — an edit of a row a closed link read reopens the chain at that link from the checkpoint before it, once its writers' mark passed the row, reads the edited row and the store's later rows again, and voids the replaced links' rows.
 
-`crates/fg-node/src/tests/range.rs` — **396 lines**
+`crates/fg-node/src/tests/range.rs` — **419 lines**
 - `several_yields_before_each_checkpoint_close_one_link_per_checkpoint`, `an_edit_of_a_row_the_open_link_read_restarts_the_call_with_the_edited_row` (the edit's rows in their own column order), `a_failed_rank_ends_its_lease_instead_of_retrying_in_its_process` (a loop member's lost call too).
 - `range_driver_closes_links_and_restarts_after_one` — links close only at checkpoints, end of pass or end of input, never at batch boundaries; a restart in the job keeps its block, voids `[block, >k]` and continues at k+1. A run started after the stored returning link calls and voids nothing.
 - `recomputed_links_that_read_other_rows_run_in_one_call` — after a delete, each recomputed link ends at the state the next stored link starts from but reads other rows: the call runs on and compares at its next checkpoint (a hit keeps the stored link), one call for all of them.
 - `link_part_depends_on_everything_read` (§4 #8) — a link part names every live file its read ranges passed.
 - `retry_policy_by_split` — per-row failed rows retry up to `retries`; a stream restarts after its last committed link.
 - `rows_of_a_stream_the_call_has_not_opened_queue_without_blocking_the_lease` — rows of an input whose pass the worker has not opened wait in the call; the feed goes on (a value reading m then t beside m's writer).
+- `a_bucket_whose_rows_all_left_restarts_and_voids_its_rows` — a `by=` bucket with stored links whose rows all left the input restarts on the input's end and voids its rows (an emptied input leaves no old groups).
 
 `crates/fg-node/src/tests/view.rs` — **389 lines**
 - `parent_index_evicts_on_advanced` (§4 #31) — the children buffer drops entries once `Advanced` passes P, so it stays bounded.
@@ -997,12 +1007,14 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 - `a_dead_rank_fails_its_lease_so_the_group_is_relet_even_when_idle` — a rank's process dying while no call is in flight ends its lease `Transient`, without a restart in the lease.
 - `a_rank_above_zero_runs_each_call_and_logs_nothing` — rank 1 answers each call; its sink gets no rows or records.
 
-`crates/fg-coordinator/src/tests/groups.rs` — **189 lines**
+`crates/fg-coordinator/src/tests/groups.rs` — **240 lines**
 - `count_n_grants_all_slots_or_none` — with N−1 free slots nothing starts; blocks for all ranks come with the grant.
 - `count_member_fences_its_group` — fencing one rank fences all N.
 - `a_rows_group_lease_keeps_a_block_per_rank` — a rows group's one lease takes N fresh blocks at each relet.
 - `steals_spread_to_a_joining_node_and_empty_a_removed_one` — an idle node that joins takes half of a fragment-partitioned lease by steal (not a fence); `cluster rm` stops leasing to the node and steals what it holds, which goes out under new gens.
 - `scale_and_drain` — `fg worker scale` sends each node that runs the worker its new count and refuses a worker no node runs; `cluster rm` sends the node `Drain` and leases nothing more to it (the node drains its newest processes: `live_scaling_grows_slots_and_drains_the_newest`). The removed node's certificate stops admitting it and the token it joined with is revoked (`Fleet::forget`; `a_removed_node_cannot_join_again`).
+- `a_count_no_one_node_holds_is_split_over_the_nodes_and_every_part_is_placed` — a count split places its first share under the lock it was cut under, and every fragment goes out.
+- `a_lease_waiting_on_a_full_node_runs_when_the_other_lease_ends` — a lease end frees its node's capacity and places the waiting leases.
 
 ## MVP 5 — Operations
 
@@ -1113,7 +1125,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `call_tmpdir_lifecycle` — created per call, removed when its stream closes, swept at startup, active dirs protected.
 - `a_failed_background_start_fails_its_slots_first_call_with_its_error` — a worker that fails to start fails the slot's first call with the start's own error, and the slot stays down.
 
-`crates/fg-node/src/tests/env.rs` — **61 lines**
+`crates/fg-node/src/tests/env.rs` — **63 lines**
 - `bundle_is_fetched_once_checked_and_held_against_gc` — a bundle is fetched once per hash (or taken from the lease's bytes, no read), hash-checked, refuses absolute or `..` paths; gc keeps a held bundle's tar, its unpacked dir and live staging dirs.
 
 `crates/fg-node/src/tests/serve.rs` — **31 lines**

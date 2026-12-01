@@ -11,14 +11,15 @@ pub const SQLITE_SCHEMA: &str = include_str!("sql/sqlite.sql");
 pub const POSTGRES_SCHEMA: &str = include_str!("sql/postgres.sql");
 
 /// Microseconds since the epoch, UTC.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Type, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default, Type, Serialize, Deserialize)]
 #[sqlx(transparent)]
 pub struct Time(pub i64);
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Type)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize, Type)]
 #[serde(rename_all = "lowercase")]
 #[sqlx(type_name = "text", rename_all = "lowercase")]
 pub enum JobState {
+    #[default]
     Queued,
     Running,
     Succeeded,
@@ -157,7 +158,7 @@ pub struct Recipe {
 }
 
 /// A job; `ir` is the blob hash of its `Submit`, `targets`, `inputs`, `options` and `workers` JSON.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Job {
     pub id: JobId,
     pub name: Option<String>,

@@ -7,7 +7,7 @@ use crate::expand::{Out, Spec};
 use crate::flight::Running;
 use crate::procs::Slots;
 use crate::records::{CallArgs, CallRecord};
-use crate::stamp::{self, Chunker, Head, mismatch, records};
+use crate::stamp::{self, Head, mismatch, records, split};
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use fg_model::formats::Row;
@@ -74,24 +74,23 @@ impl Drop for Tx {
     }
 }
 
-/// A parent being called: its row, head and queue, and what it sent and holds back so far.
+/// A parent being called: its row, head and queue, and what it sent so far.
 pub(crate) struct Parent {
     pub(crate) row: RecordBatch,
     pub(crate) head: Head,
     pub(crate) tx: Tx,
     sent: Vec<Key>,
-    chunker: Chunker,
     i: u64,
 }
 
 impl Parent {
     pub(crate) fn new(row: RecordBatch, head: Head, tx: Tx) -> Parent {
-        Parent { row, head, tx, sent: vec![], chunker: Chunker::default(), i: 0 }
+        Parent { row, head, tx, sent: vec![], i: 0 }
     }
 
     /// Hands over the children in `body`, in chunks.
     async fn push(&mut self, spec: &Spec, body: RecordBatch) -> Result<()> {
-        for chunk in self.chunker.push(records(body)?)? {
+        for chunk in split(records(body)?) {
             self.chunk(spec, chunk).await?;
         }
         Ok(())
@@ -130,10 +129,7 @@ impl Parent {
     }
 
     /// The call ended: the last chunk, a void of what a longer earlier attempt sent, `done(n)`.
-    async fn end(&mut self, spec: &Spec) -> Result<()> {
-        if let Some(chunk) = self.chunker.take()? {
-            self.chunk(spec, chunk).await?;
-        }
+    async fn end(&mut self) -> Result<()> {
         if (self.i as usize) < self.sent.len() {
             self.tx.send(Out::Void(self.i)).await;
             self.sent.truncate(self.i as usize);
@@ -142,9 +138,9 @@ impl Parent {
         Ok(())
     }
 
-    /// Before another attempt: what it held back is dropped; what it sent stays to match against.
+    /// Before another attempt: what it sent stays to match against.
     fn again(&mut self) {
-        (self.chunker, self.i) = (Chunker::default(), 0);
+        self.i = 0;
     }
 }
 
@@ -244,7 +240,8 @@ async fn call_of(
     args: RecordBatch,
 ) -> Result<Option<(usize, Fault)>> {
     let spec = &parents.spec;
-    let stream = match parents.slots.call(stamp::call(&spec.op, group[0].head.call, args)).await {
+    let call = stamp::call(&spec.op, group[0].head.call, args, &spec.params);
+    let stream = match parents.slots.call(call).await {
         Ok(s) => s,
         Err(Error::Oom(m)) => return Ok(Some((0, Fault::Oom(Oom::Killed, m)))),
         Err(e) => return Ok(Some((0, Fault::Lost(e.to_string())))),
@@ -265,7 +262,7 @@ async fn call_of(
             Ok(Ok(None)) => {
                 ended(group);
                 for p in &mut group[at..] {
-                    p.end(spec).await?;
+                    p.end().await?;
                 }
                 return Ok(None);
             }
@@ -279,7 +276,7 @@ async fn call_of(
                         continue;
                     }
                     for p in &mut group[at..row] {
-                        p.end(spec).await?;
+                        p.end().await?;
                     }
                     at = at.max(row);
                     group[row].push(spec, body).await?;
@@ -373,7 +370,7 @@ impl Fill {
         let rows = concat_batches(&first.schema(), order.iter().map(|i| &self.rows[*i]))?;
         self.owners = order.into_iter().map(|i| self.owners[i].clone()).collect();
         let file = sink.rows(&rows).await?;
-        sink.downstream(Msg::Rows { batch: crate::sink::addressed(file, &rows)?, file }).await;
+        sink.downstream(Msg::Rows { batch: crate::sink::addressed((file, 0), &rows)?, file }).await;
         let (mut placed, mut off) = (vec![], 0);
         for (pos, call_key, parent, first, n) in std::mem::take(&mut self.owners) {
             sink.parent(ParentRecord { call_key, parent, status: ParentStatus::Partial(first + n as u64) });

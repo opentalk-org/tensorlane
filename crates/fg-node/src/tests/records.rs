@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 fn constant(value: ArrayRef) -> Param {
     let batch = RecordBatch::try_from_iter([("v", value)]).unwrap();
-    let hex = crate::bucket::ipc(&batch).unwrap().iter().map(|b| format!("{b:02x}")).collect();
+    let hex = crate::records::ipc(&batch).unwrap().iter().map(|b| format!("{b:02x}")).collect();
     Param::Constant { hash: Key([1; 16]), value: hex }
 }
 

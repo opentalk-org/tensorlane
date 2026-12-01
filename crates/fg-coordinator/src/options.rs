@@ -6,13 +6,13 @@
 use crate::jobs::{ControlError, Target};
 use arrow_array::{RecordBatch, cast::AsArray};
 use fg_logic::ir::{GraphSpec, Name, Node, OpSpec};
-use fg_model::Result;
 use fg_model::fleet::ValueRow;
 use fg_model::ids::{FileId, JobId, Key, TableId};
 use fg_model::lease::LeaseOptions;
 use fg_model::part::ValueAt;
-use fg_model::record::{Coverage, Query, Recipe, TableKind};
+use fg_model::record::{Coverage, File, Query, Recipe, TableKind};
 use fg_model::rpc::{RunOptions, SliceRows, Submit};
+use fg_model::{Error, Result};
 use fg_store::catalog::Catalog;
 use fg_store::objstore::Store;
 use lance::deps::datafusion::arrow::compute::cast;
@@ -108,13 +108,13 @@ pub(crate) async fn unchanged(
     (t, names): (TableId, &[Name]),
     run: &RunOptions,
 ) -> Result<bool> {
-    let (mut columns, mut rows_ops) = (vec![], 0);
+    let (mut columns, mut rows_ops, mut emptied) = (vec![], 0, false);
     for name in names {
         let (rows, op, constants, over, params) = match (name, graph.nodes.get(name)) {
             (
                 Name::Rows(rows),
-                Some(Node::Rows { op, constants, over: Some(over), by: None, params, .. }),
-            ) => (rows, op, constants, over, params),
+                Some(n @ Node::Rows { op, constants, over: Some(over), by: None, params, .. }),
+            ) if n.streams().is_empty() => (rows, op, constants, over, params),
             (Name::Writer { source, .. }, _) if names.contains(&Name::Rows(source.clone())) => continue,
             (Name::Rows(_), Some(node @ Node::Rows { op, over: None, by: None, .. })) => {
                 // A loop member's chain is under its own table; it reads the other members' as they grow.
@@ -133,10 +133,9 @@ pub(crate) async fn unchanged(
                 rows_ops += 1;
                 continue;
             }
-            (Name::Column { column, .. }, Some(Node::Column { op, constants, params, .. })) => {
-                let binding = fg_logic::keys::binding(params.values());
+            (Name::Column { .. }, Some(Node::Column { .. })) => {
                 columns
-                    .push((column.clone(), fg_logic::keys::recipe_key(&op.op_key, &constants.0, &binding)));
+                    .extend(crate::facts::columns_of(graph, std::slice::from_ref(name)).unwrap_or_default());
                 continue;
             }
             _ => return Ok(false),
@@ -156,14 +155,18 @@ pub(crate) async fn unchanged(
             let mine = |c: &&Coverage| c.fragment == *f && &c.column_name == rows && c.files_read == at;
             coverage.iter().filter(mine).any(|c| accepted.contains(&c.recipe))
         };
-        let files = catalog.files(input, head).await?;
-        if !files.iter().filter(|f| f.column_name.is_none()).all(|f| done(&f.id)) {
+        let parents: Vec<File> =
+            catalog.files(input, head).await?.into_iter().filter(|f| f.column_name.is_none()).collect();
+        emptied |= parents.is_empty();
+        if !parents.iter().all(|f| done(&f.id)) {
             return Ok(false);
         }
     }
     let Some(head) = (rows_ops > 0).then_some(catalog.head(t).await?.unwrap_or(0)) else { return Ok(false) };
     let files = catalog.files(t, head).await?;
-    Ok(crate::facts::covered(&files, &catalog.coverage(t).await?, &columns, &catalog.recipes(t).await?))
+    let stale = emptied && files.iter().any(|f| f.column_name.is_none()); // children of deleted parents
+    let (coverage, recipes) = (catalog.coverage(t).await?, catalog.recipes(t).await?);
+    Ok(!stale && crate::facts::covered(&files, &coverage, &columns, &recipes))
 }
 
 /// Whether column `r` (of a table at `head`) was computed by `limit=` runs only: its recipe's job
@@ -221,12 +224,12 @@ pub(crate) async fn stored_recipes(catalog: &Catalog, submit: &Submit) -> Result
     }
     let own = graph.nodes.values().any(|n| !matches!(n, Node::Writer { .. } | Node::View { .. }));
     let mut filled = submit.clone();
-    if !crate::indexes::writers(catalog, &mut graph, &mut filled.meta.bundles).await? && missing.is_empty() {
+    if !crate::indexes::writers(catalog, &mut graph, &mut filled.meta).await? && missing.is_empty() {
         return Ok(None);
     }
     let mut bundle = own.then(|| submit.meta.bundle.clone());
     for (name, table, column) in missing {
-        let undefined = || fg_model::Error::Invalid(format!("column {table}.{column} has no recipe to run"));
+        let undefined = || Error::Invalid(format!("column {table}.{column} has no recipe to run"));
         let t = catalog.table_id(&table).await?.ok_or_else(undefined)?;
         let recipe = catalog.recipes(t).await?.into_iter().find(|r| r.column_name == column);
         let job =
@@ -235,10 +238,9 @@ pub(crate) async fn stored_recipes(catalog: &Catalog, submit: &Submit) -> Result
         graph.nodes.insert(name, node.ok_or_else(undefined)?);
         if bundle.get_or_insert_with(|| job.bundle.clone()) != &job.bundle {
             let id = job.id;
-            let why = format!(
+            return Err(Error::Invalid(format!(
                 "column {table}.{column} runs the code of {id}; define its op here to run it with this code"
-            );
-            return Err(fg_model::Error::Invalid(why));
+            )));
         }
     }
     (filled.ir, filled.meta.bundle) = (graph.encode(), bundle.flatten());
@@ -302,22 +304,21 @@ pub(crate) async fn value(s: &crate::Shared, name: &str, fields: &[String]) -> R
     use lance::deps::datafusion::arrow::ipc::reader::StreamReader;
     let q = Query { filter: Some("name = ?".into()), binds: vec![name.into()], ..Default::default() };
     let rows = s.catalog.rows::<ValueRow>(q).await?;
-    let row = rows.into_iter().next().ok_or_else(|| fg_model::Error::NotFound(format!("value {name}")))?;
+    let row = rows.into_iter().next().ok_or_else(|| Error::NotFound(format!("value {name}")))?;
     let bytes = match (row.inline, &row.blob) {
         (Some(inline), _) => fg_deps_dylib::fg_deps::bytes::Bytes::from(inline),
         (None, blob) => {
-            let blob = blob.as_deref().ok_or_else(|| fg_model::Error::Corrupt(format!("value {name}")))?;
+            let blob = blob.as_deref().ok_or_else(|| Error::Corrupt(format!("value {name}")))?;
             let span = fg_model::formats::blob_span(&s.blob_info(blob).await?.at);
             fg_store::blobs::read(&s.store, span, 0..span.len).await?
         }
     };
     let mut read = StreamReader::try_new(std::io::Cursor::new(bytes), None)?;
-    let batch = read.next().ok_or_else(|| fg_model::Error::Corrupt(format!("value {name}: no rows")))??;
-    let mut value =
-        batch.column_by_name("value").cloned().ok_or_else(|| fg_model::Error::Corrupt(name.into()))?;
+    let batch = read.next().ok_or_else(|| Error::Corrupt(format!("value {name}: no rows")))??;
+    let mut value = batch.column_by_name("value").cloned().ok_or_else(|| Error::Corrupt(name.into()))?;
     for f in fields {
         let field = value.as_struct_opt().and_then(|s| s.column_by_name(f)).cloned();
-        value = field.ok_or_else(|| fg_model::Error::Invalid(format!("value {name} has no field {f}")))?;
+        value = field.ok_or_else(|| Error::Invalid(format!("value {name} has no field {f}")))?;
     }
     Ok(RecordBatch::try_from_iter([("value", value)])?)
 }

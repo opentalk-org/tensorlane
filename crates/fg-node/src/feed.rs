@@ -48,14 +48,8 @@ fn listed(spec: &InputSpec) -> Option<BTreeSet<String>> {
 /// The drivers' input tables in first-use order, their specs merged.
 fn inputs(drivers: &[Box<dyn Driver>], table: TableId) -> Vec<Input> {
     let mut inputs: Vec<Input> = vec![];
-    // A table a driver writes reaches the lease's drivers that write too from the engine (a loop),
-    // and a value's call takes a table another driver writes rows to from it.
-    let writes: BTreeSet<TableId> = drivers.iter().filter_map(|d| d.writes()).collect();
-    let emitted: BTreeSet<TableId> = crate::calls::outs(drivers, table).into_iter().flatten().collect();
     let fed = |d: &dyn Driver| {
-        let routed =
-            |t: &TableId| (d.writes().is_some() && writes.contains(t)) || (!d.emits() && emitted.contains(t));
-        d.inputs().into_iter().filter(|s| !routed(&s.table)).collect::<Vec<_>>()
+        d.inputs().into_iter().filter(|s| !routed(drivers, d, s.table, table)).collect::<Vec<_>>()
     };
     let specs = drivers.iter().flat_map(|d| fed(d.as_ref()).into_iter().map(|s| (d.skips(s.table), s)));
     for (skip, spec) in specs.collect::<Vec<_>>() {
@@ -69,11 +63,10 @@ fn inputs(drivers: &[Box<dyn Driver>], table: TableId) -> Vec<Input> {
         i.columns = i.columns.take().zip(listed(&spec)).map(|(a, b)| a.into_iter().chain(b).collect());
     }
     // A value taking a table from the driver writing it needs every row of it: none is skipped.
-    for s in drivers.iter().filter(|d| !d.emits()).flat_map(|d| d.inputs()) {
-        inputs
-            .iter_mut()
-            .filter(|i| i.table == s.table && emitted.contains(&i.table))
-            .for_each(|i| i.skip.clear());
+    for d in drivers.iter().filter(|d| !d.emits()) {
+        let taken = |i: &&mut Input| d.inputs().iter().any(|s| s.table == i.table);
+        let taken = inputs.iter_mut().filter(taken).filter(|i| routed(drivers, d.as_ref(), i.table, table));
+        taken.for_each(|i| i.skip.clear());
     }
     inputs
 }
@@ -87,9 +80,8 @@ pub(crate) async fn deliver(
     (ev, from): (Event, Option<usize>),
 ) -> Result<()> {
     for i in (0..drivers.len()).filter(|&i| reads[i].contains(&ev.table) && from != Some(i)) {
-        let table = Some(ev.table);
-        if from.is_none() && !drivers[i].emits() && crate::calls::outs(drivers, sink.out.0).contains(&table) {
-            continue;
+        if from.is_none() && routed(drivers, drivers[i].as_ref(), ev.table, sink.out.0) {
+            continue; // the feed reads it for another driver (a column of a loop member's table)
         }
         sink.target(drivers[i].writes());
         let (at, blocked) = (std::time::Instant::now(), sink.held);
@@ -103,6 +95,14 @@ pub(crate) async fn deliver(
         route(drivers, reads, sink, i).await?;
     }
     Ok(())
+}
+
+/// Whether driver `d` takes `table` from the lease's drivers writing it, not from the feed: a loop
+/// member its siblings' rows, a value's call the rows another driver writes.
+fn routed(drivers: &[Box<dyn Driver>], d: &dyn Driver, table: TableId, lease: TableId) -> bool {
+    let writes = drivers.iter().any(|o| o.writes() == Some(table));
+    let emitted = crate::calls::outs(drivers, lease).contains(&Some(table));
+    (d.writes().is_some() && writes) || (!d.emits() && emitted)
 }
 
 /// The current publisher's account of its input edge from `upstream`, in its next part.
@@ -372,7 +372,7 @@ pub(crate) mod live;
 pub(crate) mod merge;
 #[cfg(test)]
 #[path = "tests/feed.rs"]
-mod tests;
+pub(crate) mod tests;
 
 /// `rows`, read from now on by a task of its own, one batch ahead of the reader.
 fn ahead<T: Send + 'static>(mut rows: BoxStream<'static, T>) -> BoxStream<'static, T> {

@@ -394,3 +394,26 @@ async fn rows_of_a_stream_the_call_has_not_opened_queue_without_blocking_the_lea
     }
     assert_eq!(s.0[0].column(0).as_primitive::<Int64Type>().value(0), 10);
 }
+#[tokio::test]
+async fn a_bucket_whose_rows_all_left_restarts_and_voids_its_rows() {
+    use crate::bucket::Buckets;
+    let buckets =
+        |w: &Arc<Worker>, starts| Buckets::new(spec(0, false), vec![w.clone()], Key([1; 16]), "x", 7, starts);
+    let (w, mut first) = (Arc::new(Worker::default()), Sunk::default());
+    let mut b = buckets(&w, vec![]);
+    b.feed(Event::Rows { input: 0, batch: rows(&[1, 2]), file: FileId(101) }, &mut first).await.unwrap();
+    b.feed(Event::End { input: 0 }, &mut first).await.unwrap();
+    b.finish(&mut first).await.unwrap();
+    let mut starts: BTreeMap<Key, Start> = BTreeMap::new();
+    for l in first.links() {
+        let s =
+            starts.entry(l.call_key).or_insert(Start { call_key: l.call_key, block: 7, ..Start::default() });
+        s.links.push(l);
+    }
+    assert_eq!((starts.len(), first.0.len()), (2, 2), "rows 1 and 2 in buckets of their own");
+    let (w, mut emptied) = (Arc::new(Worker::default()), Sunk::default());
+    let mut b = buckets(&w, starts.into_values().collect());
+    b.feed(Event::End { input: 0 }, &mut emptied).await.unwrap(); // the input is empty now
+    b.finish(&mut emptied).await.unwrap();
+    assert_eq!(emptied.outs("Void").len(), 2, "each stored bucket voids its row");
+}

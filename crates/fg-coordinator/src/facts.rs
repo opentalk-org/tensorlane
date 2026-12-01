@@ -53,7 +53,7 @@ pub async fn plan(
         names.extend(name.table().map(String::from));
         match (name, node) {
             (Name::Writer { source, .. }, _) => drop(names.insert(source.clone())),
-            (_, n @ (Node::Value { .. } | Node::Rows { .. } | Node::Actor { .. })) => {
+            (_, n @ (Node::Value { .. } | Node::Rows { .. } | Node::Actor { .. } | Node::Column { .. })) => {
                 names.extend(n.streams().into_iter().map(String::from));
                 if let Node::Rows { over: Some(over), .. } = n {
                     names.insert(over.clone());
@@ -145,10 +145,9 @@ impl HeadCache {
         if let Some((_, schema)) = self.0.lock().unwrap().get(&t) {
             return Ok(schema.clone());
         }
-        let tables = catalog.tables().await?;
-        let name =
-            &tables.iter().find(|x| x.id == t).ok_or_else(|| Error::NotFound(format!("table {t:?}")))?.name;
-        self.schema(&sql::context(store, catalog).await?, t, name, catalog.head(t).await?).await
+        let table = catalog.tables().await?.into_iter().find(|x| x.id == t);
+        let name = table.ok_or_else(|| Error::NotFound(format!("table {t:?}")))?.name;
+        self.schema(&sql::context(store, catalog).await?, t, &name, catalog.head(t).await?).await
     }
 
     /// A round committed `changes`, moving each table to the head in `heads`.
@@ -174,7 +173,10 @@ impl HeadCache {
 /// The columns and recipe keys a lease writes, if it writes only computed columns.
 pub fn columns_of(graph: &GraphSpec, names: &[Name]) -> Option<Vec<(String, Key)>> {
     let column = |n: &Name| match (n, graph.nodes.get(n)?) {
-        (Name::Column { column, .. }, Node::Column { op, constants, params, .. }) => {
+        // A call that reads a stream is never covered: its coverage lists none of the stream's files.
+        (Name::Column { column, .. }, n @ Node::Column { op, constants, params, .. })
+            if n.streams().is_empty() =>
+        {
             let binding = fg_logic::keys::binding(params.values());
             Some((column.clone(), fg_logic::keys::recipe_key(&op.op_key, &constants.0, &binding)))
         }

@@ -37,8 +37,9 @@ fn parallel_round_only_when_disjoint() {
     let tables =
         |taken: Vec<((GenId, TableId), usize)>| taken.into_iter().map(|((_, t), _)| t.0).collect::<Vec<_>>();
     let flight = |tables: &[u64], files: &[u64]| Flight {
-        tables: tables.iter().map(|t| TableId(*t)).collect(),
+        tables: tables.iter().map(|t| (TableId(*t), 1)).collect(),
         files: files.iter().map(|f| FileId(*f)).collect(),
+        open: Default::default(),
     };
     let mut i = intake(16..32);
     i.accept(part(7, 16, &[], Round::Interval)).unwrap();
@@ -194,7 +195,8 @@ async fn a_compaction_keeps_a_job_void_committed_after_it_read() {
     let part = Part { generation, table: t, seq: 1, files: data.collect(), ..Part::default() };
     let kept = vec![((generation, t), vec![Pending { part, ids: vec![], probed: 0 }])];
     let jobs = HashMap::from([((generation, t), job)]);
-    commit_parts(s, &kept, &jobs, &BTreeMap::new(), &BTreeSet::from([t])).await.unwrap();
+    let chain = (&mut Default::default(), &Default::default(), &mut BTreeMap::new(), true);
+    commit_parts(s, &kept, &jobs, &BTreeMap::new(), chain).await.unwrap();
     let query = "SELECT _id FROM t ORDER BY _id".into();
     let sql = fg_model::rpc::Rpc::Sql { query, params: "[]".into(), ir: None };
     let rows = c.control(sql, vec![]).await.unwrap().rows;
@@ -284,4 +286,137 @@ async fn a_rounds_id_probe_reads_pages_only_on_a_bloom_hit() {
     // doubled for slack.
     let flat = gets.iter().enumerate().all(|(r, g)| *g as usize <= 3 + 4 * r);
     assert!(flat, "GETs per round: {gets:?}");
+}
+
+/// A client writer gen on table `t` of `coordinator()`, its catalog edits flushed: it sends parts
+/// of one row each, every part asking for a round of its own.
+struct Writer {
+    c: crate::Coordinator,
+    store: fg_testkit::TempStore,
+    t: TableId,
+    w: fg_model::rpc::WriteGrant,
+    link: fg_link::Link,
+    publish: fg_link::Stream,
+    before: u64,
+}
+
+impl Writer {
+    async fn new() -> Writer {
+        let (c, store) = crate::leases::tests::coordinator().await; // t: a, b
+        let t = c.0.catalog.table_id("t").await.unwrap().unwrap();
+        let reply = c.control(fg_model::rpc::Rpc::Append { table: "t".into() }, vec![]).await.unwrap().reply;
+        let fg_model::wire::Reply::Write(w) = reply else { panic!("a write grant") };
+        let (client, link) = fg_link::pair(fg_link::Carrier::Mem(fg_link::Faults::default())).await.unwrap();
+        let served = c.clone();
+        tokio::spawn(async move { served.serve_client(client, None).await });
+        let publish = link.open(&format!("publish/{}/{}", w.generation.0, w.table.0)).await.unwrap();
+        crate::blocks::flush(&c.0).await.unwrap(); // the grant's catalog edits ride no round of the test
+        let before = c.0.catalog.head(t).await.unwrap().unwrap();
+        Writer { c, store, t, w, link, publish, before }
+    }
+
+    async fn send(&self, seq: u64) {
+        let (id, pos, s) = (FileId(self.w.ids.start + seq), Pos(vec![9, seq as i64]), &self.c.0);
+        let rows = arrow_array::RecordBatch::try_from_iter([
+            (
+                "_id",
+                Arc::new(arrow_array::StringArray::from(vec![format!("n{seq}")])) as arrow_array::ArrayRef,
+            ),
+            ("_pos", Arc::new(Pos::to_arrow(&[pos]))),
+            ("x", Arc::new(arrow_array::Int64Array::from(vec![seq as i64]))),
+        ])
+        .unwrap();
+        let f = fg_store::tables::write_fragment(&s.store, self.t, id, &rows).await.unwrap();
+        let columns = f.schema.fields().iter().map(|c| (c.name().clone(), fg_store::schema::field_text(c)));
+        let (rows, size, tail, extra, columns) = (f.rows, f.size, f.tail, f.extra, columns.collect());
+        let file = fg_model::wire::DataFile { id, rows, size, tail, columns, extra };
+        let (generation, table) = (self.w.generation, self.w.table);
+        let part = Part { generation, table, seq, files: vec![file], round: Round::Now, ..Part::default() };
+        self.publish.send(fg_model::wire::Msg::Part(Box::new(part))).await.unwrap();
+    }
+
+    /// Whether `cond` holds within 5 s (checked every millisecond until then).
+    async fn within(cond: impl AsyncFn() -> bool) -> bool {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !cond().await {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        true
+    }
+
+    /// The manifest path of Lance version `ahead` past the head's.
+    async fn manifest(&self, ahead: u64) -> String {
+        let lance = self.c.0.catalog.lance_version(self.t, self.before).await.unwrap().unwrap();
+        format!("tables/{}/_versions/{}", self.t.0, u64::MAX - (lance + ahead))
+    }
+}
+
+#[tokio::test]
+async fn a_rounds_manifest_put_starts_while_the_previous_rounds_is_in_flight() {
+    // Rounds over one table pipeline: round 2 builds its manifest on round 1's, before round 1's
+    // lands; both record in round order, at consecutive versions.
+    let r = Writer::new().await;
+    let (s, faults, t) = (&r.c.0, &r.store.faults, r.t);
+    let manifests = format!("tables/{}/_versions", t.0);
+    faults.inject(fg_testkit::Op::Put, &manifests, fg_testkit::Action::Block);
+    r.send(1).await;
+    Writer::within(async || faults.blocked() >= 1).await; // part 2 needs a round of its own
+    r.send(2).await;
+    let pipelined = Writer::within(async || faults.blocked() >= 2).await;
+    faults.clear(&manifests);
+    assert!(pipelined, "round 2's manifest PUT waited for round 1's ({} in flight)", faults.blocked());
+    let mut acked = 0;
+    while acked < 2 {
+        let ack = tokio::time::timeout(Duration::from_secs(5), r.publish.recv()).await.expect("acks");
+        if let Ok(Some(fg_model::wire::Msg::Ack { seq, .. })) = ack {
+            acked = acked.max(seq);
+        }
+    }
+    let head = s.catalog.head(t).await.unwrap().unwrap();
+    assert_eq!(head, r.before + 2, "one version per round, in order");
+    let files = s.catalog.files(t, head).await.unwrap();
+    assert!(
+        (1..=2).all(|k| files.iter().any(|f| f.id == FileId(r.w.ids.start + k))),
+        "both rounds' fragments"
+    );
+}
+
+#[tokio::test]
+async fn a_round_on_a_failed_round_records_nothing_and_its_parts_are_refused() {
+    // Round 2 built on round 1's manifest; round 1's PUT then fails for good. Round 2's PUT
+    // landed, but it never records: the head stays, and its part goes back to its writer.
+    let r = Writer::new().await;
+    let (s, faults, t) = (&r.c.0, &r.store.faults, r.t);
+    let (first, second) = (r.manifest(1).await, r.manifest(2).await);
+    faults.inject(fg_testkit::Op::Put, &first, fg_testkit::Action::Unavailable); // retried meanwhile
+    faults.inject(fg_testkit::Op::Put, &second, fg_testkit::Action::Block);
+    r.send(1).await;
+    let first_in_flight = Writer::within(async || s.flight.lock().unwrap().tables.contains_key(&t)).await;
+    assert!(first_in_flight, "round 1 is in flight");
+    r.send(2).await;
+    let pipelined = Writer::within(async || faults.blocked() >= 1).await;
+    faults.clear(&first);
+    faults.inject(fg_testkit::Op::Put, &first, fg_testkit::Action::Deny);
+    faults.clear(&second);
+    eprintln!("DBG first={first} second={second} links={:?}", s.links.open(&s.locks));
+    for q in faults.take_requests().iter().filter(|q| q.path.contains("_versions")) {
+        eprintln!("DBG {:?} {}", q.op, q.path);
+    }
+    assert!(pipelined, "round 2 waited for round 1");
+    let refused = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match r.publish.recv().await {
+                Ok(Some(fg_model::wire::Msg::Refused(f))) if f.seq == 2 => return true,
+                Ok(Some(fg_model::wire::Msg::Ack { seq, .. })) if seq >= 2 => return false,
+                Ok(Some(_)) => {}
+                _ => return false,
+            }
+        }
+    });
+    assert!(refused.await.unwrap_or(false), "round 2's part is refused, never acked");
+    assert_eq!(s.catalog.head(t).await.unwrap(), Some(r.before), "neither round recorded");
+    drop(r.link);
 }

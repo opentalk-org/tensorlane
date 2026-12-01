@@ -200,7 +200,7 @@ fn a_fragment_s_cells_committed_out_of_order_sort_into_one_run() {
         values: Arc::new(Int64Array::from(values)),
         value_meta: Default::default(),
     };
-    let (sorted, refs, _) = crate::sink::sorted((
+    let (sorted, refs, _) = crate::reuse::sorted((
         run(vec![4, 1, 3], vec![40, 10, 30]),
         vec![(0, Ref { table: TableId(1), file: FileId(9), row: 0 })],
         false,
@@ -353,7 +353,8 @@ fn store_of(cell: &Cell) -> fg_store::objstore::Store {
 }
 
 fn keys_of(st: &crate::stages::Stage, batch: &RecordBatch) -> Vec<Key> {
-    crate::stamp::cell_keys(&st.op.op_key, &st.constants, &st.params, batch, &Default::default()).unwrap()
+    crate::stamp::cell_keys(&st.op.op_key, &st.constants, (&st.params, &[]), batch, &Default::default())
+        .unwrap()
 }
 
 impl Column<'_> {

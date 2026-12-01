@@ -28,6 +28,7 @@ mod leases;
 mod literal;
 mod metrics;
 mod options;
+mod pipeline;
 mod placement;
 mod preflight;
 mod resume;
@@ -98,8 +99,8 @@ pub(crate) struct Run {
 /// A job's run, the editable tables it read at the heads it read, and its targets granted once
 /// its others drained (`edges::later`).
 type Again = (Arc<fg_model::rpc::Submit>, Vec<(TableId, u64)>, std::collections::BTreeSet<String>);
-/// A carried blob: its hash, its bytes, and the nodes it was sent to.
-type Carried = (String, Vec<u8>, std::collections::BTreeSet<u64>);
+/// A carried blob: its hash, its bytes, the nodes it was sent to, and its pack.
+pub(crate) type Carried = (String, Vec<u8>, std::collections::BTreeSet<u64>, rows::Pack);
 
 pub(crate) struct Shared {
     store: Store,
@@ -116,6 +117,8 @@ pub(crate) struct Shared {
     /// Client writer gens and their tags, while their publish streams are open.
     writers: Mutex<HashMap<GenId, JobId>>,
     locks: Locks,
+    /// The chains of rounds in flight per table (`pipeline`).
+    links: pipeline::Links,
     /// Catalog edits applied but in no manifest yet: the next round or the edit log records them.
     fleet: Mutex<leases::Fleet>,
     notices: broadcast::Sender<Notice>,
@@ -169,6 +172,7 @@ impl Coordinator {
             claims: Mutex::default(),
             writers: Mutex::default(),
             locks: Locks::default(),
+            links: pipeline::Links::default(),
             fleet: Mutex::default(),
             notices: broadcast::channel(NOTICES).0,
             facts: facts::HeadCache::default(),

@@ -126,8 +126,9 @@ async fn deletes_queue_behind_inflight_batches() {
 #[tokio::test]
 async fn hits_are_never_reemitted() {
     let ((mut st, input), store) = (rows(&[(5, 0, 1), (5, 1, 2)]), store());
-    let keys = crate::stamp::cell_keys(&st.op.op_key, &st.constants, &st.params, &input, &Default::default())
-        .unwrap();
+    let keys =
+        crate::stamp::cell_keys(&st.op.op_key, &st.constants, (&st.params, &[]), &input, &Default::default())
+            .unwrap();
     let mut w = fg_store::cellrun_io::CellWriter::new("y", st.op.op_key);
     w.push(FileId(4), &[0], &keys[..1], &[], Arc::new(Int64Array::from(vec![2]))).unwrap();
     let run = w.round().unwrap().pop().unwrap();
@@ -382,4 +383,47 @@ async fn a_cell_lease_passes_advanced_on_after_the_rows_before_it() {
         });
     }
     assert_eq!(seen, ["rows 1", "advanced [1]", "advanced [3]"], "no mark overtakes a row in flight");
+}
+
+/// Reads table `.1`, writing `.0` (a loop member) or none (a column of the lease's table); `.2`
+/// tells it got the end of `.1`.
+struct Ends(Option<TableId>, TableId, Arc<std::sync::atomic::AtomicBool>);
+impl Driver for Ends {
+    fn inputs(&self) -> Vec<InputSpec> {
+        vec![InputSpec { table: self.1, ordered: false, columns: vec![] }]
+    }
+    fn event<'a>(&'a mut self, ev: Event, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        let end = matches!(ev.msg, Msg::Mark(Mark::End));
+        self.2.fetch_or(end, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(std::future::ready(Ok(())))
+    }
+    fn round<'a>(&'a mut self, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+    fn finish<'a>(&'a mut self, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+    fn writes(&self) -> Option<TableId> {
+        self.0
+    }
+}
+#[tokio::test]
+async fn the_feeds_end_of_a_loop_members_table_reaches_its_column_not_the_other_member() {
+    let (node, _coordinator) = pair(Carrier::Mem(Faults::default())).await.unwrap();
+    let (outbox, (t1, t2)) = (Outbox::new(Window::new(1 << 20), 1..99), (TableId(1), TableId(2)));
+    let p = Publisher::new(GenId(1), t2, node.open("publish/1/2").await.unwrap(), outbox);
+    let mut sink = Sink::new(store(), p, mpsc::channel(8).0, Duration::from_millis(10));
+    let got: Vec<_> = (0..3).map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false))).collect();
+    // Member 1 reads member 2's table, which a column of table 2 makes the feed scan too.
+    let mut drivers: Vec<Box<dyn Driver>> = vec![
+        Box::new(Ends(Some(t1), t2, got[0].clone())),
+        Box::new(Ends(Some(t2), t1, got[1].clone())),
+        Box::new(Ends(None, t2, got[2].clone())),
+    ];
+    let reads: Vec<Vec<TableId>> =
+        drivers.iter().map(|d| d.inputs().iter().map(|i| i.table).collect()).collect();
+    let end = Event { table: t2, msg: Msg::Mark(Mark::End) };
+    crate::feed::deliver(&mut drivers, &reads, &mut sink, (end, None)).await.unwrap();
+    let got: Vec<bool> = got.iter().map(|g| g.load(std::sync::atomic::Ordering::SeqCst)).collect();
+    assert_eq!(got, [false, false, true], "member 1 reads table 2 until member 2 ends it");
 }

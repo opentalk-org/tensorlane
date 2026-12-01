@@ -23,7 +23,6 @@ mod gpu;
 mod groups;
 pub mod host;
 mod join;
-mod loops;
 mod parents;
 pub mod procs;
 pub mod publish;

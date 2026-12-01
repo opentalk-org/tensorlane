@@ -58,7 +58,7 @@ async fn small_fragments_get_one_compaction_and_a_failed_one_is_not_retried() {
     c.0.fleet.lock().unwrap().waiting.clear();
     let mut job = c.0.catalog.job(lease.job).await.unwrap().unwrap();
     job.status = JobState::Failed;
-    c.0.catalog.put_job(&job).await.unwrap();
+    c.0.catalog.put(std::slice::from_ref(&job)).await.unwrap();
     c.0.maintain([t].into()).await;
     assert!(system_leases(&c).is_empty(), "a failed compaction is not retried every round");
 }

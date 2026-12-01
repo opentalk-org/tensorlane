@@ -265,14 +265,13 @@ def graph_ir(targets: list, lock: Locks, ops: list[tuple[Op, bytes]] | None = No
     return g.encode()
 
 
-def source(ref: Table | Column) -> tuple[str, str | None, bytes]:
-    """A writer's source table and column (None: the source's rows), and the graph that makes it."""
+def source(ref: Table | Column) -> tuple[str, str | None, bytes, list]:
+    """A writer's source table and column (None: the source's rows), the graph that makes it and
+    the ops it reached (their code is the writer's bundle)."""
     g = _Graph(None)
-    if isinstance(ref, Table):
-        return g.table(ref), None, g.encode()
-    table = g.table(ref._table)
-    column = g.column(table, ref)
-    return table, column, g.encode()
+    table = g.table(ref if isinstance(ref, Table) else ref._table)
+    column = None if isinstance(ref, Table) else g.column(table, ref)
+    return table, column, g.encode(), list(g.ops.values())
 
 
 def actor_ir(name: str, op: Op, lock: Locks) -> bytes:

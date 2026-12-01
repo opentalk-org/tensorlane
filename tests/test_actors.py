@@ -235,6 +235,19 @@ def test_calls_in_flight_take_no_thread_each(p, monkeypatch):
     assert len(started) <= 3, "one thread waits for an idle actor's last call"
 
 
+def test_a_handle_keeps_only_the_calls_stop_still_needs(p):
+    a = p.actor("m", fg.op(Counter, name="Kept"))
+    for _ in range(300):
+        last = a.add(1)
+    assert last.result(30) == 300 and len(a._sent) <= 2, "answered calls are not held"
+    r = p.actor("r", fg.op(Counter, name="Resumed", resume="resume"))
+    for _ in range(300):
+        r.add(1)
+    r.save().result(30)
+    assert r.add(1).result(30) == 301 and len(r._sent) <= 2, "only the calls since the last checkpoint"
+    pytest.raises(RuntimeError, r.stop).match("would be lost: add")
+
+
 def test_one_handle_drives_an_actor(p, reopen, tmp_path):
     a = counter(p)
     a.add(1).result(30)

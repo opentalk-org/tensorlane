@@ -253,3 +253,21 @@ async fn an_interval_publish_returns_while_its_puts_run_and_its_part_follows_the
     let part = next(&stream).await;
     assert_eq!((part.seq, part.cells.len()), (1, 1), "the part goes out once its file landed");
 }
+
+#[tokio::test]
+async fn a_rounds_yields_append_to_one_fragment() {
+    let (mut p, coordinator, _node) = publisher().await;
+    let rows = |ids: &[&str], at: i64| {
+        let pos: Vec<Pos> = (0..ids.len() as i64).map(|i| Pos(vec![at, i])).collect();
+        let id: ArrayRef = Arc::new(StringArray::from(ids.to_vec()));
+        RecordBatch::try_from_iter([("_id", id), ("_pos", Arc::new(Pos::to_arrow(&pos)) as ArrayRef)])
+            .unwrap()
+    };
+    let (f, first) = p.append(&store(), &rows(&["a", "b"], 1)).await.unwrap();
+    assert_eq!(p.append(&store(), &rows(&["c"], 2)).await.unwrap(), (f, 2), "the same file, after a and b");
+    p.publish(Round::Interval).await.unwrap();
+    let s = coordinator.accept().await.unwrap();
+    let Some(Msg::Ids(_)) = s.recv().await.unwrap() else { panic!("ids first") };
+    let [file] = &next(&s).await.files[..] else { panic!("one fragment per table per round, not per yield") };
+    assert_eq!((first, file.id, file.rows), (0, f, 3));
+}

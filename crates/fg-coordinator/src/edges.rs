@@ -202,14 +202,10 @@ pub(crate) fn later(plan: &Plan, targets: &[Target], live: &BTreeMap<String, Tab
     loop {
         let waiting: BTreeSet<TableId> = later.iter().filter_map(|n| live.get(n)).copied().collect();
         let reads = |t: &&Target| {
-            let inputs = crate::facts::live_inputs(plan, &t.names, live, t.t);
-            !later.contains(&t.table) && inputs.iter().any(|i| waiting.contains(&i.table))
+            crate::facts::live_inputs(plan, &t.names, live, t.t).iter().any(|i| waiting.contains(&i.table))
         };
-        let more: Vec<String> = targets.iter().filter(reads).map(|t| t.table.clone()).collect();
-        if more.is_empty() {
-            return later;
-        }
-        later.extend(more);
+        let Some(t) = targets.iter().filter(|t| !later.contains(&t.table)).find(reads) else { return later };
+        later.insert(t.table.clone());
     }
 }
 

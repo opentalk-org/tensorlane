@@ -184,7 +184,8 @@ impl Writer {
                     if let Some(Some(list)) = list {
                         self.sent.push((file, Pos::from_arrow(list)?));
                     }
-                    sink.downstream(Msg::Rows { batch: crate::sink::addressed(file, &rows)?, file }).await;
+                    sink.downstream(Msg::Rows { batch: crate::sink::addressed((file, 0), &rows)?, file })
+                        .await;
                 }
             }
             Msg::Void(ranges) if ranges.is_empty() => {}

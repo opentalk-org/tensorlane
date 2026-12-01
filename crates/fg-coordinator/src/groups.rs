@@ -24,7 +24,7 @@
 
 use crate::Shared;
 use crate::blocks::IdGrant;
-use crate::leases::{Held, NodeRef, VERSION};
+use crate::leases::{Held, NodeRef, Stealing, VERSION};
 use crate::placement::{Procs, cut, peers, place_all, shares};
 use fg_logic::ir::{GraphSpec, Name, Node};
 use fg_model::ids::{GenId, JobId, TableId};
@@ -90,7 +90,7 @@ impl Shared {
             let g = s.generation;
             this.take_stolen(s).await;
             // Only now, with `gave` placed, may an idle node ask this gen again.
-            this.fleet.lock().unwrap().stealing.remove(&g);
+            this.fleet.lock().unwrap().stealing.retain(|h, s| *h != g || matches!(s, Stealing::Fenced));
         })
     }
 
@@ -126,9 +126,9 @@ impl Shared {
 
     /// A lease (not a rank) whose counts no one node holds keeps the first of its `shares`, and
     /// the others go out over their parts of its fragments (`cut`); one that cannot be cut keeps
-    /// only the first share. The other parts, to grant once it is placed.
-    fn spread_count(&self, lease: &mut Lease) -> Vec<Lease> {
-        let fleet = self.fleet.lock().unwrap();
+    /// only the first share. The other parts, to grant once it is placed: under the same lock as
+    /// its placement, so a split always places its first share and no part is dropped.
+    fn spread_count(fleet: &crate::leases::Fleet, lease: &mut Lease) -> Vec<Lease> {
         let whole = Procs::of(lease) == Procs::One || world(lease) > 1; // a group's ranks share a node
         if whole || fleet.pick_all(std::slice::from_ref(lease)).is_some() {
             return vec![];
@@ -169,7 +169,7 @@ impl Shared {
         };
         let this = self.clone();
         let ask = tokio::spawn(async move { this.steal(g, take).await });
-        fleet.stealing.insert(g, ask.abort_handle());
+        fleet.stealing.insert(g, Stealing::Asking(ask.abort_handle()));
     }
 
     /// `fg cluster rm NODE`: no new leases go to it, and each of its leases is stolen whole.
@@ -250,13 +250,12 @@ impl Shared {
     }
 
     /// A group no one node holds, split: a rows group's one lease into a lease per rank, or a
-    /// lone lease's counts (`spread_count`), whose other parts go out once it is placed.
-    async fn split(&self, mut leases: Vec<Lease>) -> Result<(Vec<Lease>, Vec<Lease>)> {
+    /// lone lease's counts (`spread_count`, at its placement).
+    async fn split(&self, mut leases: Vec<Lease>) -> Result<Vec<Lease>> {
         let offers: Vec<_> = self.fleet.lock().unwrap().capacities().into_iter().map(|o| (o, 0)).collect();
-        let [one] = &mut leases[..] else { return Ok((leases, vec![])) };
+        let [one] = &mut leases[..] else { return Ok(leases) };
         if world(one) == 1 || place_all(&offers, &[(&one.env.workers[..], Procs::Count)], VERSION).is_some() {
-            let parts = self.spread_count(one);
-            return Ok((leases, parts));
+            return Ok(leases);
         }
         let ids = self.intake.lock().unwrap().grant(one.generation).cloned();
         let lease = leases.remove(0);
@@ -266,18 +265,19 @@ impl Shared {
             self.intake.lock().unwrap().lease(l.generation, job, ids.clone());
         }
         self.runs.lock().unwrap().entry(job).and_modify(|r| r.open += ranks.len() - 1); // the job waits for each
-        Ok((ranks.into_iter().map(|r| r.0).collect(), vec![]))
+        Ok(ranks.into_iter().map(|r| r.0).collect())
     }
 
     /// Places every lease of a group and sends them, or queues the whole group.
     pub(crate) async fn grant_group(self: &Arc<Self>, leases: Vec<Lease>) {
         let job = leases[0].job;
-        let (mut leases, parts) = match self.split(leases).await {
+        let mut leases = match self.split(leases).await {
             Ok(split) => split,
             Err(e) => return self.fail(job, format!("spreading the ranks over nodes: {e}")).await,
         };
-        let links = {
+        let (links, parts) = {
             let mut fleet = self.fleet.lock().unwrap();
+            let parts = if let [one] = &mut leases[..] { Self::spread_count(&fleet, one) } else { vec![] };
             let Some(nodes) = fleet.pick_all(&leases) else {
                 fleet.waiting.push_back(leases);
                 return;
@@ -298,7 +298,7 @@ impl Shared {
             for l in leases.iter_mut().filter(|l| l.region.rank.is_some() || world(l) > 1) {
                 (l.region.peers, l.region.deal) = (peers.clone(), deal.clone());
             }
-            nodes.iter().zip(&mut leases).map(|(n, l)| fleet.hold(*n, l)).collect::<Vec<_>>()
+            (nodes.iter().zip(&mut leases).map(|(n, l)| fleet.hold(*n, l)).collect::<Vec<_>>(), parts)
         };
         let dealt: Vec<GenId> =
             leases.iter().filter(|l| !l.region.deal.is_empty()).map(|l| l.generation).collect();

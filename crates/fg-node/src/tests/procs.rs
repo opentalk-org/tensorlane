@@ -1,4 +1,11 @@
 use super::*;
+use fg_logic::ir::OpSpec;
+use fg_model::ids::Key;
+use fg_model::wire::Msg;
+
+fn empty() -> arrow_array::RecordBatch {
+    arrow_array::RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty()))
+}
 
 const WORKER: &str = "procs::tests::spawn_sets_session_deathsig_and_oom_score";
 
@@ -18,7 +25,9 @@ fn procs(idle: Duration) -> Procs {
 async fn spawn_sets_session_deathsig_and_oom_score() {
     if let Ok(path) = std::env::var(fg_link::WORKER_ENV) {
         let link = Link::dial(path.as_ref()).await.unwrap();
-        while link.accept().await.is_some() {}
+        while let Some(s) = link.accept().await {
+            tokio::spawn(async move { s.send(s.recv().await.unwrap().unwrap()).await }); // echoes a call
+        }
         return std::future::pending().await; // only a signal ends a worker
     }
     let procs = procs(Duration::from_secs(60));
@@ -61,6 +70,22 @@ async fn slots_are_reused_and_idle_ones_exit() {
     w.kill().await; // reaped by the node first, as when a respawn races a sibling call's stream
     assert!(tag.killed_elsewhere().await, "a foreign SIGKILL is an OOM kill");
     assert!(!tag.signal(libc::SIGTERM), "no signal once reaped: its pid may be a new worker's");
+}
+
+#[tokio::test]
+async fn a_pooled_worker_serves_another_bundle_named_on_each_call() {
+    let procs = procs(Duration::from_secs(60));
+    let launch = |b: &str| Launch { bundle: Some(b.into()), ..Launch::default() };
+    let w = procs.take_in("t", &launch("one")).await.unwrap();
+    let pid = (w.pid(), procs.give(w)).0;
+    let w = procs.take_in("t", &launch("two")).await.unwrap();
+    assert_eq!(w.pid(), pid, "launches differing only in their bundle share the idle worker");
+    let start: Start = Box::new(|| Box::pin(async { Err(Error::Invalid("no respawn here".into())) }));
+    let slots = Slots::start(vec![w], start);
+    let call = crate::stamp::call(&OpSpec::new("f", Key([1; 16]), "t", "m:f"), Key([2; 16]), empty(), &[]);
+    let echoed = slots.call(call).await.unwrap().recv().await.unwrap();
+    let Some(Msg::Call(c)) = echoed else { panic!("the worker echoes the call: {echoed:?}") };
+    assert_eq!(c.bundle.as_deref(), Some("two"), "each call names its job's bundle");
 }
 
 #[tokio::test]

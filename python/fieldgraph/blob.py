@@ -244,13 +244,17 @@ def git_state() -> tuple[str | None, str | None]:
         return None, None
 
 
-def bundle_path() -> None:
-    """Puts the job's bundle (`FG_BUNDLE`, contracts §6) first on `sys.path`, unpacked once into
-    `<dir>/bundles/<hash>/` (staged in `.<hash>.<pid>/` and renamed; a racing loser drops its copy)."""
-    blob = os.environ.get("FG_BUNDLE")
-    if not blob:
-        return
-    out = blob.removesuffix(".tar.zst")
+_bundle: list[str] = []  # the unpacked bundle directory on `sys.path`, if any
+
+
+def use_bundle(blob: str | None) -> bool:
+    """Puts a call's bundle (`Call.bundle`, contracts §6) first on `sys.path`, unpacked once into
+    `<dir>/bundles/<hash>/` (staged in `.<hash>.<pid>/` and renamed; a racing loser drops its copy).
+    A pooled worker that served another bundle drops that one's modules first; returns whether it
+    did."""
+    out = blob and blob.removesuffix(".tar.zst")
+    if not out or _bundle == [out]:
+        return False
     if not os.path.isdir(out):
         stage = os.path.join(os.path.dirname(out), f".{os.path.basename(out)}.{os.getpid()}")
         try:
@@ -266,8 +270,16 @@ def bundle_path() -> None:
                 raise
         finally:
             shutil.rmtree(stage, ignore_errors=True)
-    if out not in sys.path:
-        sys.path.insert(0, out)
+    for old in _bundle:
+        sys.path.remove(old)
+        gone = [
+            n for n, m in sys.modules.items() if (getattr(m, "__file__", None) or "").startswith(old + os.sep)
+        ]
+        for name in gone:
+            del sys.modules[name]
+    switched, _bundle[:] = bool(_bundle), [out]
+    sys.path.insert(0, out)
+    return switched
 
 
 def _member(member: tarfile.TarInfo, dest: str) -> tarfile.TarInfo:

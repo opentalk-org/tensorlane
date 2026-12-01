@@ -25,8 +25,10 @@ pub struct Part {
     pub round: Round,
     /// Fragments of `fg.errors` written (failure records, `Lease::errors`).
     pub errors: Vec<DataFile>,
-    /// Blob packs written.
+    /// Blob packs written; `bundle` is the run's bundle among them (`Carried::Put`), a client pack.
     pub packs: Vec<PackFile>,
+    #[serde(default)]
+    pub bundle: Option<FileId>,
     pub chains: Vec<ChainRecord>,
     pub links: Vec<LinkRecord>,
     pub parents: Vec<ParentRecord>,

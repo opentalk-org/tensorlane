@@ -8,7 +8,7 @@ use crate::chain::{Spec as ChainSpec, Start, Stream as ChainStream};
 use crate::drivers::slots;
 use crate::engine::{Driver, Event, InputSpec, Lease, Node, Sink};
 use crate::publish::Packed;
-use crate::range::Range;
+use crate::range::{Range, pass::Feeds};
 use crate::ranks::Ranks;
 use arrow_array::{RecordBatch, RecordBatchOptions};
 use arrow_schema::Schema;
@@ -71,6 +71,7 @@ pub(crate) async fn build(
         let worker = lease.env.workers.iter().find(|w| w.ops.iter().any(|l| l.op == spec.op.name));
         let workers = worker.map_or(1, |w| w.count.max(1) as usize);
         let slots = crate::drivers::slots(node, lease, &spec.op, workers).await?;
+        let slots = slots.fed(feeds(node, lease, &spec.params)?);
         let v = lease.lance.iter().find(|l| l.0 == lease.table).map(|l| (lease.table, l.1));
         let (reuse, in_flight) =
             (crate::reuse::Reuse::of(lease, &spec), workers * spec.op.exec.concurrency.max(1) as usize);
@@ -89,7 +90,7 @@ pub(crate) async fn build(
                 crate::budget::size(profile, &node.host.limits, node.host.budget)?.processes as usize;
         }
         let slots = crate::drivers::slots(node, lease, &stage.op, stage.slots).await?;
-        let key = stage.op.op_key;
+        let (slots, key) = (slots.fed(feeds(node, lease, &stage.params)?), stage.op.op_key);
         let mut column = crate::cell::Column::new(stage, node.store.clone(), slots);
         column.sliced = lease.options.slice.iter().filter(|s| s.0 == key).flat_map(|s| s.1.clone()).collect();
         column.only = lease.options.only.contains(&key);
@@ -217,6 +218,29 @@ impl Driver for Writing {
     }
 }
 
+/// Stream parameter `p` as the lease reads it, at its head: `None` for another parameter.
+fn stream(lease: &Lease, param: &str, p: &Param) -> Option<Result<ChainStream>> {
+    let Param::Stream { table, column, .. } = p else { return None };
+    let h = lease.heads.iter().find(|h| h.0 == *table);
+    let h = h.ok_or_else(|| Error::Invalid(format!("the lease has no head of {table}")));
+    let (param, table, columns) = (param.to_owned(), table.clone(), column.iter().cloned().collect());
+    Some(h.map(|h| ChainStream { param, table, id: h.1, columns }))
+}
+
+/// The feeds of the streams `params` take, for a per-row or 1→N stage's slots.
+fn feeds(node: &Node, lease: &Lease, params: &[(String, Param)]) -> Result<Option<Arc<Feeds>>> {
+    let streams: Vec<ChainStream> =
+        params.iter().filter_map(|(n, p)| stream(lease, n, p)).collect::<Result<_>>()?;
+    let (store, lease) = (node.store.clone(), Arc::new(lease.clone()));
+    // Each stream's first read starts with the lease's own, not after the first call opens it.
+    for s in &streams {
+        let spec = InputSpec { table: s.id, ordered: true, columns: s.columns.clone() };
+        let mut first = crate::feed::Rescan::new(store.clone(), lease.clone(), &spec, false).pass();
+        tokio::spawn(async move { futures::StreamExt::next(&mut first).await });
+    }
+    Ok((!streams.is_empty()).then(|| Arc::new(Feeds { streams, store, lease })))
+}
+
 /// The host of a chain driver of `op` in `lease`.
 /// `inputs`: its streams as the feed reads them, for second passes. `open` calls stay open at
 /// once (a `by=` call's buckets), so the process takes at least that many.
@@ -281,17 +305,14 @@ pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<ChainCall>> {
         let writes = table.and_then(head).map(|h| h.1);
         let (mut streams, mut others, mut keys) = (vec![], vec![], vec![]);
         for (param, p) in params {
-            let Param::Stream { table, column, .. } = p else {
+            let Some(s) = stream(lease, param, p).transpose()? else {
                 others.push((param.clone(), p.clone()));
                 continue;
             };
-            let h = head(table.as_str())
-                .ok_or_else(|| Error::Invalid(format!("the lease has no head of {table}")))?;
-            if tables.len() < 2 || !tables.contains(table.as_str()) {
-                keys.push(keys::stream_key(h.1, column.as_deref())); // a loop's key: its outside inputs
+            if tables.len() < 2 || !tables.contains(s.table.as_str()) {
+                keys.push(keys::stream_key(s.id, s.columns.first().map(String::as_str))); // a loop's: its outside inputs
             }
-            let (param, table, columns) = (param.clone(), table.clone(), column.iter().cloned().collect());
-            streams.push(ChainStream { param, table, id: h.1, columns });
+            streams.push(s);
         }
         let member = |t: &str| Key::derive(fg_model::ids::Domain::Cell, &[b"loop member", t.as_bytes()]);
         keys.extend(table.filter(|_| tables.len() > 1).map(member)); // which member, by table name
@@ -371,5 +392,5 @@ fn secret_constant(name: &str, value: &str) -> Result<String> {
     let field = arrow_schema::Field::new("value", arrow_schema::DataType::Utf8, true).with_metadata(meta);
     let column: arrow_array::ArrayRef = Arc::new(arrow_array::StringArray::from(vec![value]));
     let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![column])?;
-    Ok(crate::bucket::ipc(&batch)?.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(crate::records::ipc(&batch)?.iter().map(|b| format!("{b:02x}")).collect())
 }

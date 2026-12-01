@@ -33,8 +33,12 @@ async fn worker() {
     std::process::exit(0);
 }
 
-/// Two in-process nodes whose `rust-test` workers re-execute `test`.
+/// Two in-process nodes whose `rust-test` workers re-execute `test`, fenced after 600 ms of silence.
 async fn open(test: &str) -> (TempStore, Embed) {
+    open_with(test, Some(Duration::from_millis(600))).await
+}
+
+async fn open_with(test: &str, lease_ttl: Option<Duration>) -> (TempStore, Embed) {
     worker().await;
     let s = TempStore::default();
     let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
@@ -44,6 +48,7 @@ async fn open(test: &str) -> (TempStore, Embed) {
     let argv = vec![exe, "--exact".into(), test.into(), "--nocapture".into()];
     config.launchers = vec![Launcher { lang: "rust-test".into(), argv }];
     (config.commit_interval, config.nodes) = (Duration::from_millis(50), 2);
+    config.lease_ttl = lease_ttl.unwrap_or(config.lease_ttl);
     (s, Embed::open(config).await.unwrap())
 }
 
@@ -241,8 +246,8 @@ async fn partitioned_zombie_cannot_feed_consumers() {
         p.faults(zombie).clear(stream);
     }
     eventually(DEADLINE, async || p.faults(zombie).held("") == 0).await;
-    let after_heal = texts(&p, "SELECT CAST(count(*) AS VARCHAR) FROM fg.nodes WHERE alive").await;
-    assert_eq!(after_heal, ["2"], "the zombie beats again and rejoins");
+    let alive = "SELECT CAST(count(*) AS VARCHAR) FROM fg.nodes WHERE alive";
+    eventually(DEADLINE, async || texts(&p, alive).await == ["2"]).await; // the zombie beats again and rejoins
     assert_eq!(texts(&p, q).await, before, "no zombie row reaches the table");
     assert_eq!(texts(&p, versions).await, committed, "no zombie part commits");
 }
@@ -282,4 +287,25 @@ async fn a_relet_made_while_every_node_is_silent_runs_once_a_node_beats_again() 
     assert_eq!(state.unwrap(), JobState::Succeeded, "{:?}", texts(&p, "SELECT message FROM fg.errors").await);
     let ys = texts(&p, "SELECT CAST(y AS VARCHAR) FROM t ORDER BY _pos").await;
     assert!(ys.len() == 20 && ys.iter().all(|y| y != "-"), "every row once: {ys:?}");
+}
+
+#[tokio::test]
+async fn an_embedded_node_silent_for_a_second_keeps_its_lease_by_default() {
+    let (_s, p) = open_with("an_embedded_node_silent_for_a_second_keeps_its_lease_by_default", None).await;
+    table(&p, 1, 20).await;
+    (0..2).for_each(|n| p.faults(n).inject("publish/", Fault::Hold)); // the gen stays open meanwhile
+    let job = p.run(&pid_graph()).await.unwrap();
+    let (n, generation) = holder_of(&p, true).await;
+    // A loaded machine stalls its beats for over a second (twice a test TTL); the node is not lost.
+    p.faults(n).inject("node", Fault::Hold);
+    let since = std::time::Instant::now();
+    eventually(DEADLINE, async || {
+        p.faults(n).held("node") > 0 && since.elapsed() > Duration::from_millis(1200)
+    })
+    .await;
+    let alive = "SELECT CAST(count(*) AS VARCHAR) FROM fg.nodes WHERE alive";
+    assert_eq!(texts(&p, alive).await, ["2"], "an embedded node is never partitioned from its coordinator");
+    assert!(leases(&p).await.iter().any(|l| l.1 == generation), "its gen is not fenced");
+    (0..2).for_each(|m| ["node", "publish/"].into_iter().for_each(|s| p.faults(m).clear(s)));
+    assert_eq!(p.wait(&job).await.unwrap(), JobState::Succeeded);
 }

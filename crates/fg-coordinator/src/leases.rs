@@ -15,7 +15,6 @@ use crate::Shared;
 use crate::intake::StreamId;
 use fg_link::{Link, Stream};
 use fg_model::ids::{GenId, TableId};
-use fg_model::lease::Base64;
 use fg_model::wire::{Ended, Follower, Followers, Hello, Lease, LiveInput, Msg, NodeLoad, Outcome, Push};
 use fg_store::serve::{LeaseSet, NodeLease};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -52,6 +51,12 @@ pub(crate) struct Held {
     pub(crate) lease: Lease,
 }
 
+/// A gen's steal state: an ask in flight, or fenced (never asked again).
+pub(crate) enum Stealing {
+    Asking(tokio::task::AbortHandle),
+    Fenced,
+}
+
 #[derive(Default)]
 pub(crate) struct Fleet {
     next: u64,
@@ -62,7 +67,7 @@ pub(crate) struct Fleet {
     /// The gens of each rank group with a placed lease.
     pub(crate) groups: Vec<Vec<GenId>>,
     /// Gens asked to `Steal` that have not answered, with the asking task: never asked twice.
-    pub(crate) stealing: BTreeMap<GenId, tokio::task::AbortHandle>,
+    pub(crate) stealing: BTreeMap<GenId, Stealing>,
     publish: HashMap<StreamId, Arc<Stream>>,
     /// Lost gens waiting for a relet, with the latest round started when they were fenced.
     pub(crate) relets: Vec<(GenId, u64)>,
@@ -104,18 +109,9 @@ impl NodeRef {
 impl Fleet {
     pub(crate) fn join(&mut self, link: Arc<Link>) -> u64 {
         self.next += 1;
-        let node = NodeRef {
-            link,
-            hello: None,
-            leases: BTreeSet::new(),
-            seen: Instant::now(),
-            load: NodeLoad::default(),
-            draining: false,
-            silent: false,
-            listed: false,
-            workers: vec![],
-            control: None,
-        };
+        let (hello, control, leases, workers, seen) = (None, None, BTreeSet::new(), vec![], Instant::now());
+        let (draining, silent, listed, load) = (false, false, false, NodeLoad::default());
+        let node = NodeRef { link, hello, leases, seen, load, draining, silent, listed, workers, control };
         self.nodes.insert(self.next, node);
         self.next
     }
@@ -265,8 +261,7 @@ impl Shared {
         lease.state.stores = tables.into_iter().filter_map(|t| Some((t.id, t.store?))).collect();
         lease.state.manifests = fg_store::tables::manifest_files(&self.store, &lease.lance).await;
         let node = self.fleet.lock().unwrap().leases.get(&g).map(|h| h.node);
-        let carried = |h: &str| self.carried(h, node?);
-        lease.env.bundle_bytes = lease.env.bundle.as_deref().and_then(carried).map(Base64);
+        lease.env.bundle_bytes = lease.env.bundle.as_deref().and_then(|h| self.carried(h, node?, g));
         let opened = match link.open(&format!("lease/{}", g.0)).await {
             Ok(stream) => stream.send(Msg::Lease(Box::new(lease))).await.map(|_| Arc::new(stream)),
             Err(e) => Err(e),
@@ -336,10 +331,11 @@ impl Shared {
     }
 
     /// A drained gen gives its lease back: its streams close.
-    pub(crate) async fn release(&self, g: GenId) {
+    pub(crate) async fn release(self: &Arc<Self>, g: GenId) {
         let (held, publish) = {
             let mut fleet = self.fleet.lock().unwrap();
             let held = fleet.leases.remove(&g);
+            fleet.stealing.remove(&g);
             fleet.groups.retain_mut(|m| {
                 m.retain(|x| *x != g);
                 m.len() > 1
@@ -358,12 +354,13 @@ impl Shared {
             let ended = Ended { generation: g, last: vec![], outcome: Outcome::Done };
             let _ = f.send(Msg::Ended(ended)).await;
         }
-        if let Some(stream) = held.and_then(|h| h.stream) {
-            stream.close().await;
+        // A silent node's streams may hold no credit: their close waits a beat at most.
+        let close =
+            |s: Arc<Stream>| async move { drop(tokio::time::timeout(self.config.beat, s.close()).await) };
+        for s in held.and_then(|h| h.stream).into_iter().chain(publish) {
+            close(s).await;
         }
-        for s in publish {
-            s.close().await;
-        }
+        self.place_waiting().await; // its node's capacity is free
     }
 
     /// The stream of gen `g`'s lease, while it is held.

@@ -37,17 +37,57 @@ def pid_again(x: int) -> int:
     return os.getpid() + 0
 
 
+def processes(p) -> set[int]:
+    return {int(r["process"]) for r in p.sql("SELECT DISTINCT process FROM fg.workers").to_pylist()}
+
+
 def test_consecutive_jobs_share_their_workers(p):
     t = p.table("t", numbers(4))
     t["a"] = fg.op(pid)(t.x)
     assert p.run(t.a).wait(30).status == "succeeded"
+    first = processes(p)
     o = p.table("o", fg.op(pid_kids)(t.x))
     assert p.run(o).wait(30).status == "succeeded"
     t["b"] = fg.op(pid_again)(t.x)
     assert p.run(t.b).wait(30).status == "succeeded"
-    first, kids = set(p.get(t.a)), {r["pid"] for r in p.sql("SELECT pid FROM o").to_pylist()}
-    assert kids <= first, "an expand job reuses the workers of the job before"
-    assert set(p.get(t.b)) <= first, "another op's job reuses them too"
+    assert {r["pid"] for r in p.sql("SELECT pid FROM o").to_pylist()} <= first, "an expand job reuses them"
+    assert set(p.get(t.b)) <= first and processes(p) == first, "another op's job starts no worker"
+
+
+class PidActor:
+    def pid(self) -> int:
+        return os.getpid()
+
+
+def gated_pid(x: int, gate: str) -> int:
+    Path(gate, str(os.getpid())).touch()
+    while not Path(gate, "go").exists():  # held open until its job is cancelled
+        os.sched_yield()
+    return os.getpid()
+
+
+def test_only_a_driver_that_succeeds_gives_its_workers_back_and_never_an_actor(p, tmp_path):
+    t = p.table("t", numbers(4))
+    o = p.table("o", fg.op(pid_kids)(t.x))
+    assert p.run(o).wait(30).status == "succeeded"
+    kids = processes(p)
+    t["a"] = fg.op(pid)(t.x)
+    assert p.run(t.a).wait(30).status == "succeeded"
+    serving = p.sql("SELECT process FROM fg.workers WHERE array_has(ops, 'pid')").to_pylist()
+    assert kids <= {int(r["process"]) for r in serving}, "a 1→N job's worker serves the next job"
+    with p.actor("pids", fg.op(PidActor)) as a:
+        held = a.pid().result(30)
+    gate = tmp_path / "gate"
+    gate.mkdir()
+    t["c"] = fg.op(gated_pid)(t.x, str(gate))
+    job = p.run(t.c)
+    cancelled = {int(f) for f in wait_until(lambda: os.listdir(gate))}
+    job.cancel()
+    assert job.wait(30).status == "cancelled"
+    t["b"] = fg.op(pid_again)(t.x)
+    assert p.run(t.b).wait(30).status == "succeeded"
+    assert held not in set(p.get(t.b)), "an actor's worker is never pooled"
+    assert not cancelled & set(p.get(t.b)), "a cancelled job's workers are not given back"
 
 
 def env_dir(root: Path, extra: str = "") -> Path:

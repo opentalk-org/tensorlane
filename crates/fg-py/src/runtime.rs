@@ -95,9 +95,10 @@ impl Runtime {
         column: Option<String>,
         options: &Bound<PyDict>,
         ir: Vec<u8>,
+        blobs: Option<&Bound<PyDict>>, // the source's code bundle
     ) -> PyResult<()> {
-        let options = table_options(options)?;
-        self.done(py, Rpc::DefineWriter { table: name, source, column, options, ir }, vec![])
+        let (options, rows) = (table_options(options)?, crate::blobs::blob_rows(blobs)?);
+        self.done(py, Rpc::DefineWriter { table: name, source, column, options, ir }, rows)
     }
 
     fn define_view(&self, py: Python<'_>, name: String, sql: String, params: &Bound<PyAny>) -> PyResult<()> {

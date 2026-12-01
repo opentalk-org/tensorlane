@@ -53,6 +53,8 @@ pub(crate) struct Spec {
     pub(crate) id_field: String,
     pub(crate) over: TableId,
     pub(crate) rank: Option<i64>,
+    /// The streams it reads, at their versions (K19): its parents' call keys take them.
+    pub(crate) streams: Vec<Key>,
 }
 
 /// What a parent's task hands the driver.
@@ -362,6 +364,7 @@ impl Driver for Expand {
             self.drain(sink, true).await?;
             self.flush(sink).await?;
             self.reuse.expanded(&self.parents.spec).into_iter().for_each(|e| sink.expanded(e));
+            self.parents.slots.give_back().await;
             sink.downstream(Msg::Mark(Mark::End)).await;
             Ok(())
         })

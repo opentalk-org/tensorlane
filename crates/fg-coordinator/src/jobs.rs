@@ -145,29 +145,11 @@ pub fn now() -> Time {
 
 /// The `fg.jobs` record of a job.
 pub fn record(id: JobId, status: JobState, submitted: Time) -> Job {
-    let finished = terminal(status).then(now);
-    let started = (status != JobState::Queued).then_some(submitted);
-    Job {
-        id,
-        name: None,
-        status,
-        submitted,
-        started,
-        finished,
-        git_commit: None,
-        git_dirty_hash: None,
-        bundle: None,
-        client_host: None,
-        pinned: false,
-        project_id: 1,
-        ir: None,
-        targets: "[]".into(),
-        inputs: "[]".into(),
-        options: "{}".into(),
-        workers: "[]".into(),
-        error: None,
-        progress: None,
-    }
+    let (finished, started) = (terminal(status).then(now), (status != JobState::Queued).then_some(submitted));
+    let mut job = Job { id, status, submitted, started, finished, project_id: 1, ..Job::default() };
+    (job.targets, job.inputs, job.options, job.workers) =
+        ("[]".into(), "[]".into(), "{}".into(), "[]".into());
+    job
 }
 
 /// An output table of a job: the nodes writing it and the recipes they define.
@@ -303,19 +285,15 @@ impl Shared {
         submit: &Submit,
     ) -> Result<(Vec<Vec<(Lease, IdGrant)>>, BTreeSet<String>)> {
         let job = record.id;
-        let all = targets.iter().flat_map(|t| std::iter::once(t).chain(&t.also));
-        let mut outputs: BTreeMap<String, TableId> = all.map(|t| (t.table.clone(), t.t)).collect();
+        let all = || targets.iter().flat_map(|t| std::iter::once(t).chain(&t.also));
+        let mut outputs: BTreeMap<String, TableId> = all().map(|t| (t.table.clone(), t.t)).collect();
         // Every table a lease may read: the planned ones, and the outputs this job creates (no head).
-        let new = outputs.iter().filter(|o| !plan.heads.contains_key(o.0)).map(|(n, t)| (n, (*t, None)));
-        let heads = plan.heads.iter().map(|(n, (t, v))| (n, (*t, *v))).chain(new);
-        let mut heads: Vec<(String, TableId, Option<u64>)> =
-            heads.map(|(n, (t, v))| (n.clone(), t, v)).collect();
+        let new =
+            outputs.iter().filter(|o| !plan.heads.contains_key(o.0)).map(|(n, t)| (n.clone(), *t, None));
+        let heads = plan.heads.iter().map(|(n, (t, v))| (n.clone(), *t, *v));
+        let mut heads: Vec<(String, TableId, Option<u64>)> = heads.chain(new).collect();
         // Every output's recipes first: a lease of one target (a view) reads another's columns.
-        let defined: Vec<(TableId, &Vec<_>)> = targets
-            .iter()
-            .flat_map(|x| std::iter::once(x).chain(&x.also))
-            .map(|x| (x.t, &x.recipes))
-            .collect();
+        let defined: Vec<(TableId, &Vec<_>)> = all().map(|x| (x.t, &x.recipes)).collect();
         for (t, recipes) in defined {
             let current = self.catalog.recipes(t).await?;
             for (column, op_key, recipe, args) in recipes {
@@ -354,8 +332,10 @@ impl Shared {
             }
             let mut env = facts::env(&plan.graph, &names, submit);
             if let Some(hash) = &env.bundle {
-                let missing = || Error::Invalid(format!("bundle {hash} was not sent with the run"));
-                env.bundle_at = Some(self.blob_at(hash).await?.ok_or_else(missing)?);
+                env.bundle_at = self.blob_at(hash).await?; // or no pack holds it yet: it rides the leases
+                if env.bundle_at.is_none() && !self.carried.lock().unwrap().iter().any(|c| c.0 == *hash) {
+                    return Err(Error::Invalid(format!("bundle {hash} was not sent with the run")));
+                }
             }
             let inputs = facts::live_inputs(plan, &names, &outputs, t);
             let options = (&self.store, &self.catalog, t, &submit.options);
@@ -381,6 +361,7 @@ impl Shared {
             grants.push(self.ranks(lease, ids, leases).await?);
         }
         if grants.is_empty() {
+            self.store_owed(record.bundle.as_deref()).await?;
             (record.status, record.finished) = (JobState::Succeeded, Some(now()));
         }
         let ops = facts::ops(submit, record.id).into_iter();

@@ -33,6 +33,8 @@ use tokio::task::AbortHandle;
 const DIAL: Duration = Duration::from_secs(10);
 /// How long a leaving host waits for a dialer that sends nothing.
 const IDLE: Duration = Duration::from_millis(200);
+/// The cluster's default lease TTL: an embedded node is never partitioned, so a shorter one only redoes work.
+const LEASE_TTL: Duration = Duration::from_secs(15);
 /// The coordinator's window: a generation's pending bytes that start a round at once.
 const WINDOW: u64 = 64 << 20;
 
@@ -44,6 +46,8 @@ pub struct Config {
     pub commit_interval: Duration,
     /// Nodes in this process.
     pub nodes: usize,
+    /// A node silent this long has its leases fenced; tests that cut links shorten it.
+    pub lease_ttl: Duration,
     /// The host lock other processes on this machine meet at; `None` keeps the store private.
     pub hosting: Option<PathBuf>,
 }
@@ -54,7 +58,7 @@ impl Config {
         let env = fg_model::Config::from_env(Mode::Normal, |k| std::env::var(k).ok());
         let commit_interval = env.map_or(Duration::from_secs(10), |c| c.commit_interval);
         let launchers = vec![Launcher::python("python3")];
-        Config { store, catalog, launchers, commit_interval, nodes: 1, hosting: None }
+        Config { store, catalog, launchers, commit_interval, nodes: 1, hosting: None, lease_ttl: LEASE_TTL }
     }
 
     /// Project `name`'s store (default `~/.fieldgraph/<name>`), with its cache directory
@@ -281,9 +285,10 @@ impl Opener {
 
     /// Hosts the store, holding `lock` when it is shared; the link of this process's client.
     async fn host(&self, lock: Option<std::fs::File>) -> Result<Link> {
-        let Config { store, catalog, launchers, commit_interval, nodes, hosting } = self.config.clone();
+        let Config { store, catalog, launchers, commit_interval, nodes, hosting, lease_ttl } =
+            self.config.clone();
         let beat = Duration::from_millis(200);
-        let c_config = fg_coordinator::Config { commit_interval, window: WINDOW, beat, lease_ttl: beat * 3 };
+        let c_config = fg_coordinator::Config { commit_interval, window: WINDOW, beat, lease_ttl };
         let c = Coordinator::open(store.clone(), catalog, c_config).await?;
         let run = format!("{}-{}", std::process::id(), nonce());
         let dir = cache_root().join("fieldgraph").join("embed").join(&run);

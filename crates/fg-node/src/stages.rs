@@ -38,6 +38,8 @@ pub struct Stage {
     pub cache: Vec<File>,
     /// Worker processes.
     pub slots: usize,
+    /// The streams it reads, at their versions (K19): its cell keys take them.
+    pub streams: Vec<Key>,
 }
 
 impl Stage {
@@ -47,7 +49,7 @@ impl Stage {
         let (keys, column, store) = (vec![op.op_key], column.to_owned(), ir::Store::Stored);
         let params = args.into_iter().map(|a| (a.clone(), Param::Column { column: a, fields: vec![] }));
         let (params, constants, coverage, cache) = (params.collect(), vec![], vec![], vec![]);
-        Stage { column, op, params, constants, store, keys, coverage, cache, slots: 1 }
+        Stage { column, op, params, constants, store, keys, coverage, cache, slots: 1, streams: vec![] }
     }
 
     /// The recipe key of the stage's cells.
@@ -103,11 +105,25 @@ pub(crate) fn stages(lease: &Lease, ir: &LeaseIr) -> Result<Vec<Stage>> {
         if lease.options.refresh.contains(&op.op_key) {
             (st.coverage, st.cache) = (vec![], vec![]); // `refresh=`: every row is called again
         }
+        st.streams = streams(lease, &st.params)?;
+        st.coverage.retain(|_| st.streams.is_empty()); // its fragments' files are not all it read
         let workers = lease.env.workers.iter().find(|w| w.ops.iter().any(|l| l.op == op.name));
         st.slots = workers.map_or(1, |w| w.count.max(1) as usize);
         stages.push(st);
     }
     Ok(stages)
+}
+
+/// The streams `params` read, keyed at the versions the lease reads (K19).
+fn streams(lease: &Lease, params: &[(String, Param)]) -> Result<Vec<Key>> {
+    let stream = |p: &Param| match p {
+        Param::Stream { table, column, .. } => Some(match lease.heads.iter().find(|h| &h.0 == table) {
+            Some(h) => Ok(keys::stream_key_at(h.1, column.as_deref(), h.2.unwrap_or(0))),
+            None => Err(Error::Invalid(format!("the lease has no head of stream {table:?}"))),
+        }),
+        _ => None,
+    };
+    params.iter().filter_map(|(_, p)| stream(p)).collect()
 }
 
 /// The 1→N op of a lease, if it runs one: a row-producing op over a driving table.
@@ -121,11 +137,12 @@ pub(crate) fn expansion(lease: &Lease, ir: &LeaseIr) -> Result<Option<Spec>> {
         let over = lease.heads.iter().find(|h| &h.0 == over).map(|h| h.1);
         let over =
             over.ok_or_else(|| Error::Invalid(format!("the lease has no head of {name:?}'s input")))?;
-        let (op, params) = (op.clone(), params.clone().into_iter().collect());
+        let (op, params): (_, Vec<_>) = (op.clone(), params.clone().into_iter().collect());
         let (constants, id_field) = (constants.0.to_vec(), id_field.clone());
         let rank = fg_logic::loops::writer_of(&ir.graph, name).and_then(|w| w.1);
         let name = if let Name::Rows(n) = name { n.clone() } else { String::new() };
-        return Ok(Some(Spec { name, op, params, constants, id_field, over, rank }));
+        let streams = streams(lease, &params)?;
+        return Ok(Some(Spec { name, op, params, constants, id_field, over, rank, streams }));
     }
     Ok(None)
 }

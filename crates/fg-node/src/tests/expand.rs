@@ -18,6 +18,12 @@ fn n(rows: usize) -> RecordBatch {
     RecordBatch::try_from_iter([("v", v)]).unwrap()
 }
 
+/// A 1→N op `_o` over table 1, reading no stream.
+fn spec(op: OpSpec, params: Vec<(String, Param)>, id_field: String) -> Spec {
+    let (name, constants, over, streams) = ("_o".into(), vec![], TableId(1), vec![]);
+    Spec { name, op, params, constants, id_field, over, rank: None, streams }
+}
+
 #[test]
 fn split_keeps_both_limits_and_holds_nothing() {
     let sizes = |cs: Vec<RecordBatch>| cs.iter().map(|c| c.num_rows()).collect::<Vec<_>>();
@@ -138,6 +144,7 @@ fn fresh() -> Reuse {
             id_field: String::new(),
             over: TableId(1),
             rank: None,
+            streams: vec![],
         },
     )
 }
@@ -155,6 +162,7 @@ async fn parents_stream_chunks_in_order_and_a_retry_rewrites_nothing_it_sent() {
         id_field: "id".into(),
         over: TableId(1),
         rank: None,
+        streams: vec![],
     };
     let drivers: Vec<Box<dyn Driver>> = vec![Box::new(Expand::new(
         spec,
@@ -199,8 +207,7 @@ async fn a_deleted_parent_voids_its_children_running_ended_or_committed() {
     let v = catalog.head(t).await.unwrap().unwrap();
     let (st, _) = crate::cell::tests::rows(&[]);
     let (op, params, id_field) = (st.op, st.params, "id".into());
-    let spec =
-        Spec { name: "_o".into(), op, params, constants: vec![], id_field, over: TableId(1), rank: None };
+    let spec = spec(op, params, id_field);
     let (mut sink, coordinator, _downstream, _outbox) = sink(store).await;
     let mut e = Expand::new(spec, (Slots::over(vec![]), 8), Some((t, v)), fresh());
     for (p, file) in [(1, 30), (2, 31)] {
@@ -222,8 +229,7 @@ async fn a_deleted_parent_voids_its_children_running_ended_or_committed() {
 async fn small_parents_share_one_fragment_and_each_is_done_after_it_lands() {
     let (st, input) = crate::cell::tests::rows(&(1..=10).map(|x| (5, x as u32, x)).collect::<Vec<_>>());
     let (op, params, id_field) = (st.op, st.params, "id".into());
-    let spec =
-        Spec { name: "_o".into(), op, params, constants: vec![], id_field, over: TableId(1), rank: None };
+    let spec = spec(op, params, id_field);
     let expand = Expand::new(spec, (Slots::over(vec![expander(1100, 1).await.0]), 8), None, fresh());
     let ((sink, coordinator, mut downstream, (outbox, _node)), (events, feed)) =
         (sink(store()).await, mpsc::channel(8));
@@ -267,8 +273,7 @@ async fn many_parents_share_calls_and_each_keeps_its_children_order_and_retry() 
     .unwrap();
     let (mut op, params, id_field) = (st.op, st.params, "id".into());
     op.exec.retries = 2;
-    let spec =
-        Spec { name: "_o".into(), op, params, constants: vec![], id_field, over: TableId(1), rank: None };
+    let spec = spec(op, params, id_field);
     let (worker, calls) = expander_of(1, 1, true).await;
     let expand = Expand::new(spec, (Slots::over(vec![worker]), 8), None, fresh());
     let ((sink, coordinator, mut downstream, (outbox, _node)), (events, feed)) =
@@ -339,8 +344,7 @@ async fn a_slow_parent_hands_the_parents_after_it_to_calls_of_their_own() {
     });
     let (st, input) = crate::cell::tests::rows(&[(5, 0, 1), (5, 1, 2), (5, 2, 3)]);
     let (op, params, id_field) = (st.op, st.params, "id".into());
-    let spec =
-        Spec { name: "_o".into(), op, params, constants: vec![], id_field, over: TableId(1), rank: None };
+    let spec = spec(op, params, id_field);
     let expand = Expand::new(spec, (Slots::over(vec![node]), 8), None, fresh());
     (0..2).for_each(|_| expand.limit.timed(4, Duration::ZERO)); // calls of 4 parents
     let ((sink, _coordinator, _downstream, (outbox, _node)), (events, feed)) =

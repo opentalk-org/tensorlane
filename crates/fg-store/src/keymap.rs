@@ -220,7 +220,7 @@ pub fn tiers(sizes: &[u64]) -> Vec<Vec<usize>> {
     let tier = |s: u64| (s / PAGE as u64).max(1).ilog(4);
     let mut by_tier: std::collections::BTreeMap<u32, Vec<usize>> = Default::default();
     sizes.iter().enumerate().for_each(|(i, s)| by_tier.entry(tier(*s)).or_default().push(i));
-    by_tier.values().flat_map(|runs| runs.chunks_exact(FAN_IN).map(<[usize]>::to_vec)).collect()
+    by_tier.values().flat_map(|runs| runs.as_chunks::<FAN_IN>().0.iter().map(|g| g.to_vec())).collect()
 }
 
 /// One input of a merge: its current page and the next page to read.

@@ -97,8 +97,15 @@ class Project:
         if isinstance(source, Table | Column):
             if isinstance(source, Table) and source._node is not None and source._dest is None:
                 source._set(_dest=name)  # the op output is named by the table it writes (ir.derived)
-            src, column, graph = ir.source(source)
-            self._conn._rt.define_writer(name, src, column, options, graph)
+            src, column, graph, ops = ir.source(source)
+            blobs = (
+                dict([blob.bundle([o for o, _ in ops])]) if ops else {}
+            )  # a copy of stored rows ships none
+            try:
+                self._conn._rt.define_writer(name, src, column, options, graph, paths(blobs))
+            finally:
+                for f in blobs.values():
+                    os.unlink(f)
             t._writers[src] = (source, column)
         elif source is None:
             self._conn._rt.declare(name, options)

@@ -58,6 +58,7 @@ pub(crate) struct Slots<'a> {
     logs: Option<crate::tmpdir::Owner>,
     /// The node's pool its idle workers go back to (`give_back`).
     pool: Option<Arc<Procs>>,
+    feeds: Option<Arc<crate::range::pass::Feeds>>,
     _borrow: PhantomData<&'a ()>,
 }
 
@@ -168,6 +169,12 @@ impl<'a> Slots<'a> {
         self
     }
 
+    /// Its calls that take streams are fed each pass they open (`pass::Feeds`).
+    pub(crate) fn fed(mut self, feeds: Option<Arc<crate::range::pass::Feeds>>) -> Slots<'a> {
+        self.feeds = feeds;
+        self
+    }
+
     /// Its idle workers go back to `procs` (`give_back`).
     pub(crate) fn pooled(mut self, procs: Arc<Procs>) -> Slots<'a> {
         self.pool = Some(procs);
@@ -194,6 +201,7 @@ impl<'a> Slots<'a> {
     /// `call`, telling `turn` once it holds a slot and once it is sent.
     pub(crate) async fn call_in_turn(&self, mut call: Call, turn: Option<Turn>) -> Result<CallStream> {
         futures::future::OptionFuture::from(self.gate.as_ref().map(|g| g.admit())).await;
+        let fed = self.feeds.clone().filter(|_| !call.streams.is_empty()).map(crate::range::pass::Fed::new);
         let dir = self.tmp.as_ref().map(|t| t.call()).transpose()?;
         call.tmpdir = dir.as_ref().map(|d| d.path().display().to_string()).unwrap_or_default();
         if let Some((store, _)) = &self.blobs {
@@ -201,7 +209,7 @@ impl<'a> Slots<'a> {
         }
         let init = call.instance.and_then(|k| Some((k, self.instances.lock().unwrap().get(&k)?.clone())));
         let mut stream = self.open(init, Some(Msg::Call(Box::new(call))), turn).await?;
-        stream._dir = dir;
+        (stream._dir, stream.fed) = (dir, fed);
         Ok(stream)
     }
 
@@ -251,7 +259,13 @@ impl<'a> Slots<'a> {
         let lose =
             |e: Error| (lost.store(true, Relaxed), Error::Transient(format!("the worker is lost: {e}"))).1;
         let stream = link.open(&format!("call/{}", CALLS.fetch_add(1, Relaxed))).await.map_err(lose)?;
-        for m in init.map(|i| Msg::Init(i.1)).into_iter().chain(call) {
+        let bundle = tag.as_ref().and_then(|t| t.serving.lock().unwrap().bundle.clone());
+        for mut m in init.map(|i| Msg::Init(i.1)).into_iter().chain(call) {
+            match &mut m {
+                Msg::Init(i) => i.bundle.clone_from(&bundle),
+                Msg::Call(c) => c.bundle.clone_from(&bundle),
+                _ => {}
+            }
             stream.send(m).await.map_err(lose)?;
         }
         if let Some(s) = sent {
@@ -259,7 +273,18 @@ impl<'a> Slots<'a> {
         }
         let done = AtomicBool::new(false);
         let blobs = self.blobs.clone();
-        Ok(CallStream { stream, lost, tag, done, actor: false, blobs, _permit: permit, _dir: None })
+        let stream = Arc::new(stream);
+        Ok(CallStream {
+            stream,
+            fed: None,
+            lost,
+            tag,
+            done,
+            actor: false,
+            blobs,
+            _permit: permit,
+            _dir: None,
+        })
     }
 
     /// The first slot from the round-robin start that has room, else a wait on the start slot.

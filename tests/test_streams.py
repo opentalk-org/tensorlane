@@ -291,6 +291,11 @@ def test_row_plus_stream_reads_the_stream_per_row(p):
     t["n"] = fg.op(count_le)(t.x, u.y)
     ok(p.run(t.n))
     assert p.get(t.n) == [2, 3, 4]
+    read = ok(p.run(t.n)).progress().to_pylist()
+    assert sum(r["done"] + r["cached"] + r["failed"] for r in read) == 0, f"unchanged: reads nothing {read}"
+    u.append([{"id": "9", "y": 0}])  # each row read all of u: its coverage holds u's version (K19)
+    ok(p.run(t.n))
+    assert p.get(t.n) == [3, 4, 5], "a change of the stream recomputes the rows that read it"
 
 
 def test_yields_of_a_class_the_worker_cannot_import_rebuild(p):

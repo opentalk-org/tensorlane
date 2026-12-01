@@ -5,7 +5,7 @@
 //! renamed into place, and concurrent requests for one digest share one build. `env=None` runs the
 //! launcher's own interpreter (the client lock). `docker://` envs are refused: Docker only packages
 //! `fg node` itself. A job's bundle (contracts §6) is read from the store once per hash into
-//! `<dir>/bundles/<hash>.tar.zst`, which `FG_BUNDLE` names; the worker unpacks it once into
+//! `<dir>/bundles/<hash>.tar.zst`, which each call names (`Call.bundle`); the worker unpacks it once into
 //! `<dir>/bundles/<hash>/`. `gc` removes bundles and envs nothing holds, never a live process's
 //! staging entry (`.<name>.<pid>`).
 
@@ -48,7 +48,8 @@ impl EnvSpec {
 
 /// How one op's workers start: the interpreter (the launcher's when `None`), extra variables, the
 /// node's variables they do not inherit (`Guard::hidden`), the `memory=` limit the monitor
-/// enforces (0: none) and the worker definition's name.
+/// enforces (0: none) and the worker definition's name. `op` and `bundle` say what it serves, not
+/// how it starts: an idle process serves any op and job of the same launch.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub(crate) struct Launch {
     /// The op the process serves (`fg.workers.ops` of a worker with no definition: an actor,
@@ -59,6 +60,8 @@ pub(crate) struct Launch {
     pub hidden: Vec<String>,
     pub memory: u64,
     pub name: Option<String>,
+    /// The job's bundle file, which each call names (`Call.bundle`).
+    pub bundle: Option<String>,
 }
 
 /// The worker definition that runs `op`: an op listing beats a graph listing, and equal listings
@@ -131,13 +134,13 @@ impl Envs {
         built.clone().map(|env| env.join("bin/python")).map_err(Error::Failed)
     }
 
-    /// The bundle blob `hash` (stored at `at`, or the `carried` bytes) as a local file, read once
+    /// The bundle blob `hash` (the `carried` bytes, or stored at `at`) as a local file, read once
     /// per hash and checked.
     pub(crate) async fn bundle(
         &self,
         store: &Store,
         hash: &str,
-        at: [u8; 16],
+        at: Option<[u8; 16]>,
         carried: Option<&Base64>,
     ) -> Result<PathBuf> {
         if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -149,11 +152,12 @@ impl Envs {
             if target.exists() {
                 return Ok(target.clone());
             }
-            let bytes = match carried {
-                Some(b) => b.0.clone().into(),
-                None => fg_store::blobs::read(store, blob_span(&at), 0..u64::MAX)
+            let bytes = match (carried, at) {
+                (Some(b), _) => b.0.clone().into(),
+                (None, Some(at)) => fg_store::blobs::read(store, blob_span(&at), 0..u64::MAX)
                     .await
                     .map_err(|e| e.to_string())?,
+                (None, None) => return Err(format!("the lease names bundle {hash} but not where it is")),
             };
             if fg_store::blobs::hash(&bytes) != hash {
                 return Err(format!("bundle {hash}: the stored bytes have another hash"));
@@ -200,17 +204,6 @@ impl Envs {
         }
         self.builds.lock().unwrap().retain(|_, cell| cell.get().is_none()); // builds still running
         gone
-    }
-}
-
-/// The bundle a lease's workers load and where it is stored; a bundle with no location fails.
-pub(crate) fn placed(env: &fg_model::wire::Env) -> Result<Option<(&str, [u8; 16])>> {
-    match (&env.bundle, env.bundle_at) {
-        (None, _) => Ok(None),
-        (Some(hash), Some(at)) => Ok(Some((hash, at))),
-        (Some(hash), None) => {
-            Err(Error::Invalid(format!("the lease names bundle {hash} but not where it is")))
-        }
     }
 }
 

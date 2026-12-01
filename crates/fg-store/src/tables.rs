@@ -33,7 +33,7 @@ use object_store::path::Path;
 use std::ops::Range;
 use std::sync::Arc;
 
-pub use crate::commit::{Change, commit, commit_with};
+pub use crate::commit::{Base, Bases, Change, Staged, commit, commit_with, stage};
 pub use crate::compact::{Carry, Reinsert, Reshape, reinsert, rename_field, retype, rewrite_all, widen_ids};
 pub(crate) use crate::lancefile::{deletions, open, read, read_columns, read_file};
 pub(crate) use crate::versions::{Jobs, lance_version};

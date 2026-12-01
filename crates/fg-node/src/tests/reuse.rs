@@ -5,8 +5,9 @@ use fg_model::record::Coverage;
 
 fn spec() -> Spec {
     let (st, _) = crate::cell::tests::rows(&[]);
-    let (op, params, id_field) = (st.op, st.params, String::new());
-    Spec { name: "_o".into(), op, params, constants: vec![], id_field, over: TableId(1), rank: None }
+    let (op, params, id_field, constants) = (st.op, st.params, String::new(), vec![]);
+    let (name, over, streams) = ("_o".into(), TableId(1), vec![]);
+    Spec { name, op, params, constants, id_field, over, rank: None, streams }
 }
 
 /// A lease over input table 1 at Lance version 9, with fragment 5 expanded at 7 under `recipe`.

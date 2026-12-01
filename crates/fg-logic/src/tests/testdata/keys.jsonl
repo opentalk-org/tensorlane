@@ -30,6 +30,7 @@
 {"derive":{"fn":"recipe","args":["01010101010101010101010101010101","0405"]},"key":"831ac3727243bc14a83f221922ae01d6"}
 {"derive":{"fn":"stream","args":["7","x"]},"key":"61db505a973856ef2d923f13b5104934"}
 {"derive":{"fn":"stream","args":["7",""]},"key":"7cfbfd4581f8bb6512da411d44e5d3f4"}
+{"derive":{"fn":"stream_at","args":["7","x","12"]},"key":"a43ccbfcfd86d4973ee48521661af070"}
 {"derive":{"fn":"bucket","args":["02020202020202020202020202020202","3"]},"key":"ee7228a782cc4695e3fe8e29589360be"}
 {"derive":{"fn":"group","args":["02020202020202020202020202020202","4"]},"key":"69a1aff83969e6b2e7a26357f92d8f7a"}
 {"derive":{"fn":"row_stamp","args":["-5","9"]},"key":"8d58840bb67d0baef3c2d3d15fcbfa45"}

@@ -93,9 +93,14 @@ impl Sink {
         self.publisher.rows(&self.store, batch).await
     }
 
+    /// A chain's yields: into the round's one fragment of the table (`Publisher::append`).
+    pub(crate) async fn yields(&mut self, batch: &RecordBatch) -> Result<(FileId, u32)> {
+        self.publisher.append(&self.store, batch).await
+    }
+
     /// A cell run of recipe `recipe`; its entries in `refs` are hits, stored as references.
     pub(crate) async fn cells(&mut self, run: Flushed, recipe: Key) -> Result<()> {
-        let (mut run, refs, whole) = sorted(run)?;
+        let (mut run, refs, whole) = crate::reuse::sorted(run)?;
         run.values = self.publisher.put_blobs(&self.store, run.values, &self.puts).await?;
         self.publisher.write(&self.store, run, &refs, (recipe, whole)).await
     }
@@ -286,31 +291,12 @@ pub(crate) fn ids((mut rows, batches): (Vec<Id>, Vec<(FileId, RecordBatch)>)) ->
     Ok(RecordBatch::try_new(Arc::new(ids_schema()), columns)?)
 }
 
-/// A cell run with its entries in offset order (slices of a fragment release in any order), and
-/// its hits (`(entry, ref)`) renumbered to match.
-pub(crate) fn sorted((mut run, mut refs, whole): Flushed) -> Result<Flushed> {
-    if run.offsets.is_sorted() {
-        return Ok((run, refs, whole));
-    }
-    let mut order: Vec<usize> = (0..run.offsets.len()).collect();
-    order.sort_by_key(|i| run.offsets[*i]);
-    let mut at = vec![0; order.len()];
-    order.iter().enumerate().for_each(|(new, old)| at[*old] = new);
-    let picked = UInt32Array::from_iter_values(order.iter().map(|i| *i as u32));
-    run.values = lance::deps::datafusion::arrow::compute::take(&run.values, &picked, None)?;
-    run.offsets = order.iter().map(|i| run.offsets[*i]).collect();
-    run.keys = order.iter().map(|i| run.keys[*i]).collect();
-    run.failed.sort();
-    refs.iter_mut().for_each(|r| r.0 = at[r.0]);
-    refs.sort_by_key(|r| r.0);
-    Ok((run, refs, whole))
-}
-
 /// `rows` written as fragment `file`, with each row's `_rowaddr` first: what a reader of the rows
 /// downstream (a column stage) addresses its cells by.
-pub(crate) fn addressed(file: FileId, rows: &RecordBatch) -> Result<RecordBatch> {
-    let n = rows.num_rows() as u32;
-    let addr = UInt64Array::from_iter_values((0..n).map(|o| u64::from(fg_model::ids::RowAddr::new(file, o))));
+pub(crate) fn addressed((file, first): (FileId, u32), rows: &RecordBatch) -> Result<RecordBatch> {
+    let n = first + rows.num_rows() as u32;
+    let addr =
+        UInt64Array::from_iter_values((first..n).map(|o| u64::from(fg_model::ids::RowAddr::new(file, o))));
     let names = rows.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
     let columns = names.into_iter().zip(rows.columns().to_vec()).filter(|c| c.0 != crate::cell::ADDR);
     let addr = (crate::cell::ADDR.to_owned(), Arc::new(addr) as ArrayRef);

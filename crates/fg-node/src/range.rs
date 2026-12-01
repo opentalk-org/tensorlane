@@ -52,7 +52,7 @@ impl Drop for Run {
 /// The Range driver of one call.
 pub(crate) struct Range {
     pub(crate) spec: Spec,
-    host: Arc<dyn Host>,
+    pub(crate) host: Arc<dyn Host>,
     pub(crate) chain: Chain,
     run: Option<Run>,
     /// Input events of the open link, for a replay; `None` once they passed `HOLD`.
@@ -193,12 +193,23 @@ impl Range {
     async fn start(&mut self) -> Result<()> {
         let args = resumed(&self.spec.args, &*self.host, self.chain.state.as_deref()).await?;
         let (op, streams) = (&self.spec.op, self.spec.streams.iter().map(|s| s.param.clone()).collect());
-        let (call_key, seed, lang, entry) =
-            (self.chain.call_key, self.chain.seed(), op.lang.clone(), op.entry.clone());
-        let (instance, method, tmpdir) = (None, None, String::new());
-        let (op_key, batch) = (op.op_key, false);
-        let call =
-            Call { op_key, call_key, seed, lang, entry, args, instance, method, streams, tmpdir, batch };
+        let (call_key, seed, lang, entry, instance, method) =
+            (self.chain.call_key, self.chain.seed(), op.lang.clone(), op.entry.clone(), None, None);
+        let (op_key, tmpdir, batch, bundle) = (op.op_key, String::new(), false, None);
+        let call = Call {
+            op_key,
+            call_key,
+            seed,
+            lang,
+            entry,
+            args,
+            instance,
+            method,
+            streams,
+            tmpdir,
+            batch,
+            bundle,
+        };
         let call: Arc<dyn Reply> = self.host.call(call).await?.into();
         self.chain.started = Some(crate::records::micros());
         let (tx, replies) = mpsc::channel(64);
@@ -258,9 +269,10 @@ impl Range {
                 self.consume(Some(y.read)).await?;
                 let pass = self.run.as_ref().and_then(|r| r.passes.get(&0).copied()).unwrap_or(0);
                 let cursor = self.spec.streams.first().map(|s| (s.table.as_str(), pass));
-                let batch = self.chain.place(crate::stamp::typed(y.body)?, cursor, &self.spec.key)?;
-                let loc = sink.rows(batch).await?;
-                self.chain.wrote(loc);
+                for body in crate::stamp::split(crate::stamp::typed(y.body)?) {
+                    let loc = sink.rows(self.chain.place(body, cursor, &self.spec.key)?).await?;
+                    self.chain.wrote(loc);
+                }
             }
             Ok(Some(Msg::Checkpoint(c))) => {
                 if let Some(run) = &self.run {
@@ -377,7 +389,7 @@ impl Range {
 }
 
 #[path = "pass.rs"]
-mod pass;
+pub(crate) mod pass;
 #[cfg(test)]
 #[path = "tests/pass.rs"]
 mod pass_tests;

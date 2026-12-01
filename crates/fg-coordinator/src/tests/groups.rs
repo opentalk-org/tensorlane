@@ -187,3 +187,54 @@ async fn scale_and_drain() {
     let none = tokio::time::timeout(std::time::Duration::from_millis(300), a.accept()).await;
     assert!(none.is_err(), "a removed node gets no new lease");
 }
+
+/// A worker `w` of `count` processes of `cpu` each.
+fn def(cpu: f64, count: u32) -> WorkerDef {
+    let json = serde_json::json!({"name": "w", "ops": [{"op": "f", "graph": null}], "env": null,
+        "cpu": cpu, "gpu": 0.0, "memory": "", "count": count, "hosts": []});
+    serde_json::from_value(json).unwrap()
+}
+
+#[tokio::test]
+async fn a_count_no_one_node_holds_is_split_over_the_nodes_and_every_part_is_placed() {
+    let (c, _store) = coordinator().await;
+    run(&c).await;
+    let mut first = c.0.fleet.lock().unwrap().waiting.pop_front().unwrap();
+    first[0].region.fragments = Some((1..=4).map(fg_model::ids::FileId).collect());
+    first[0].env.workers = vec![def(1.0, 12)]; // 12 cpus over two nodes of 8
+    let (a, b) = (node(&c).await, node(&c).await);
+    let _beats = (hello(&a, "a", true).await, hello(&b, "b", true).await);
+    c.0.grant_group(first).await;
+    let (la, lb) = (lease(&a).await.1, lease(&b).await.1);
+    let mut got: Vec<_> = [la, lb].into_iter().flat_map(|l| l.region.fragments.unwrap()).collect();
+    got.sort();
+    assert_eq!(got, (1..=4).map(fg_model::ids::FileId).collect::<Vec<_>>(), "no fragment is dropped");
+    assert!(c.0.fleet.lock().unwrap().waiting.is_empty());
+}
+
+#[tokio::test]
+async fn a_lease_waiting_on_a_full_node_runs_when_the_other_lease_ends() {
+    use fg_model::wire::{Ended, Outcome};
+    let (c, _store) = coordinator().await;
+    let (_, _) = (run(&c).await, run(&c).await);
+    let take = || {
+        let mut leases = c.0.fleet.lock().unwrap().waiting.pop_front().unwrap();
+        leases[0].env.workers = vec![def(8.0, 1)]; // the whole node
+        leases
+    };
+    let (first, second) = (take(), take());
+    let n = node(&c).await;
+    let _beats = hello(&n, "a", true).await;
+    c.0.grant_group(first).await;
+    let (s, l) = lease(&n).await;
+    c.0.grant_group(second).await;
+    assert_eq!(c.0.fleet.lock().unwrap().waiting.len(), 1, "the node is full");
+    s.send(Msg::Ended(Ended { generation: l.generation, last: vec![], outcome: Outcome::Done }))
+        .await
+        .unwrap();
+    let next = tokio::time::timeout(std::time::Duration::from_secs(5), lease(&n)).await;
+    assert!(
+        next.is_ok_and(|(_, m)| m.generation != l.generation),
+        "the waiting lease runs once the first ends"
+    );
+}

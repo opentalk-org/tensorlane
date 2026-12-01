@@ -152,7 +152,7 @@ impl<'a> Column<'a> {
                     if st.op.exec.batch.is_none() {
                         args = stamp::seeded(args, picked.iter().map(|r| keys[*r])).map_err(lost)?;
                     }
-                    let call = stamp::call(&st.op, key, args);
+                    let call = stamp::call(&st.op, key, args, &st.params);
                     let timeout = self.policy.timeout.map(|t| t * picked.len() as u32); // per row
                     // Rows reported so far (the worker sends them in order), their type and
                     // the ones that raised.
@@ -257,7 +257,7 @@ impl<'a> Column<'a> {
         let (open, st): (Vec<usize>, _) = ((0..n).filter(|r| !covered(*r)).collect(), &self.stage);
         let keys = match open.is_empty() {
             true => vec![],
-            false => stamp::cell_keys(&st.op.op_key, &st.constants, &st.params, batch, known)?,
+            false => stamp::cell_keys(&st.op.op_key, &st.constants, (&st.params, &st.streams), batch, known)?,
         };
         let probed: Vec<Key> = open.iter().map(|r| keys[*r]).collect();
         let hits = self.hits.probe(&self.store, &probed).await?;

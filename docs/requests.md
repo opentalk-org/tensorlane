@@ -180,26 +180,26 @@ One row per op shape, for `tests/test_requests_matrix.py` (docs/tests.md "Reques
 - **Requests.** `C` counts client → coordinator requests: `run` and `wait` are C2. G, P, H, L and D are counted by the store. Catalog transactions and Link messages are counted only by the Rust tests above.
 - **RTT.** Local is the longest chain of store requests that do not overlap. Cluster adds one RTT per client request. That sum equals the hop sum of `run.cold.cluster`, because the grant and publish half-hops overlap the client's `wait`. Actor calls (client → node) and other half-hops are timed by the speed matrix.
 - **Records.** Every job round that calls a worker writes `+2 P` of `fg.calls` records, as above; SQL views call none. A value of at most 4 KiB rides in its catalog row and needs no pack.
-- **Code.** Each run ships new code, so the bundle PUT (`+1 P`) is counted. It runs in parallel with the first read. The process that uploaded it reads it from its disk cache, and a cluster node gets it from the coordinator over its link, so it costs no GET and no RTT. SQL views have no bundle, and neither does an append under a running job.
+- **Code.** Each run ships new code, so the bundle PUT (`+1 P`) is counted once per run. A table defined by an op (`p.table(name, op(...))`: `expand`, `stream`, `expand_stream`, `source`, `ranks`, `by`, `loop`) uploads its bundle when it is defined, so the definition carries that PUT and the run's act does not; a column assigned by an op (`t[c] = op(...)`) ships it with the run, where it runs in parallel with the first read. The process that uploaded it reads it from its disk cache, and a cluster node gets it from the coordinator over its link, so it costs no GET and no RTT. SQL views have no bundle, and neither does an append under a running job.
 
 | id | plain | minimum (hops) | requests | RTT local / cluster | gap |
 | --- | --- | --- | --- | --- | --- |
 | `shape.row` | G1 P1 · 2 | read `t` 1 → f → cell run 1 → records 1 | C2 G1 P4 | 3 / 5 | +1 vs plain: durable versioned commit. |
-| `shape.expand` | G1 P1 · 2 | read 1 → f → child fragment 1 → child manifest ‖ records 1 | C2 G1 P5 | 3 / 5 | as `expand.cold` |
+| `shape.expand` | G1 P1 · 2 | read 1 → f → child fragment 1 → child manifest ‖ records 1 | C2 G1 P4 | 3 / 5 | as `expand.cold` |
 | `shape.reduce` | G1 · 1 | read 1 → f → records fragment 1 → its manifest, with the value row (≤ 4 KiB, inline) 1 | C2 G1 P3 | 3 / 5 | +2 vs plain: records are two hops, the data file and then the manifest naming it, as in `shape.row`, whose cell run rides beside the data file |
-| `shape.stream` | G1 P1 · 2 | read 1 → f → fragment 1 → manifest ‖ records 1 | C2 G1 P5 | 3 / 5 | +1 vs plain: records and a manifest |
+| `shape.stream` | G1 P1 · 2 | read 1 → f → fragment 1 → manifest ‖ records 1 | C2 G1 P4 | 3 / 5 | +1 vs plain: records and a manifest |
 | `shape.row_stream` | G2 P1 · 2 | read `t` ‖ `s` 1 → f per row; the node reads `s` once → cell run 1 → records 1 | C2 G2 P4 | 3 / 5 | as `shape.row` |
-| `shape.expand_stream` | G2 P1 · 2 | read `t` ‖ `s` 1 → f → child fragment 1 → manifest ‖ records 1 | C2 G2 P5 | 3 / 5 | as `shape.expand` |
+| `shape.expand_stream` | G2 P1 · 2 | read `t` ‖ `s` 1 → f → child fragment 1 → manifest ‖ records 1 | C2 G2 P4 | 3 / 5 | as `shape.expand` |
 | `shape.value` | 0 · 0 | f → records fragment 1 → its manifest, with the value row 1 | C2 P3 | 2 / 4 | +2 vs plain: records, as `shape.reduce` |
-| `shape.source` | P1 · 1 | f → fragment 1 → manifest ‖ records 1 | C2 P5 | 2 / 4 | +1 vs plain: records and a manifest |
+| `shape.source` | P1 · 1 | f → fragment 1 → manifest ‖ records 1 | C2 P4 | 2 / 4 | +1 vs plain: records and a manifest |
 | `shape.actor` | 0 · 0 | 3 calls → worker 0 → `stop`: log fragment ‖ records 1 → log manifest ‖ records 1 | C2 P5 | 2 / 4 | `ActorOpen` and `ActorStop` are C2. The calls are `fg.calls` rows too (contract/system-tables.md §fg.calls: "Call/attempt records"), so the records add P2 at no RTT. A plain script keeps no log |
-| `shape.loop` | P2 · 1 | members exchange rows live in one lease → 2 fragments ‖ 1 → 2 manifests ‖ records 1 | C2 P7 | 2 / 4 | +1 vs plain: one commit for the component |
+| `shape.loop` | P2 · 1 | members exchange rows live in one lease → 2 fragments ‖ 1 → 2 manifests ‖ records 1 | C2 P6 | 2 / 4 | +1 vs plain: one commit for the component |
 | `shape.set_view` | G1 P1 · 2 | read `t` 1 → aggregate → fragment 1 → manifest 1 | C2 G1 P2 | 3 / 5 | a finite view's group state is its output, so it saves no separate state run |
 | `shape.row_view` | G1 P1 · 2 | read `t` 1 → project → cell run on `t`'s fragment 1 → its round in the edit log 1 | C2 G1 P2 | 3 / 5 | region Cell (core-model §5): the view's column lives on its driving fragment. A cell-only round has no manifest and a view writes no records, so its catalog edits and the job's end go to the edit log (contracts §8.16) |
 | `shape.live_join` | G2 P1 · 2 | read `t` ‖ `s` 1 → join → fragment 1 → manifest 1 | C2 G2 P2 | 3 / 5 | +1 vs plain: a manifest |
 | `shape.follow` | P2 · 2 | `append`: fragment 1 → manifest ‖ node reads the new fragment 1 → f → cell run 1 → records 1 | C1 G1 P5 | 4 / 5 | rows never pass the coordinator, so the node rereads the appended fragment (D5 refused). The minimum has the node read it once it lands, during the append's manifest PUT, which requires its derived part to commit only after the append does. |
-| `shape.by` | G1 P1 · 2 | read `t` 1 → 3 buckets in one process → fragment 1 → manifest ‖ records 1 | C2 G1 P5 | 3 / 5 | 100 rows fill one fragment, so buckets on a second node would add a fragment |
-| `shape.ranks` | G2 P2 · 2 | read `t` 1 → 2 ranks → a fragment per rank ‖ 1 → manifest ‖ records 1 | C2 G1 P6 | 3 / 5 | the group's node reads `t` once and deals rows `j mod N` |
+| `shape.by` | G1 P1 · 2 | read `t` 1 → 3 buckets in one process → fragment 1 → manifest ‖ records 1 | C2 G1 P4 | 3 / 5 | 100 rows fill one fragment, so buckets on a second node would add a fragment |
+| `shape.ranks` | G2 P2 · 2 | read `t` 1 → 2 ranks → a fragment per rank ‖ 1 → manifest ‖ records 1 | C2 G1 P5 | 3 / 5 | the group's node reads `t` once and deals rows `j mod N` |
 | `shape.batch` | G1 P1 · 2 | as `shape.row`; the OOM split happens in the worker at 0 requests | C2 G1 P4 | 3 / 5 | as `shape.row` |
 | `shape.blobs` | G4 P1 · 3 | read `b` 1 → 3 blob range GETs (256 KiB read-ahead) ‖ 1 → f → cell run 1 → records 1; embed: the blobs this process stored are in its disk cache, so no range GETs | C2 G1 P4 / C2 G4 P4 | 3 / 6 | `b` holds three 1 MiB `Path` blobs. Locations are in the row, so there is no probe (D3) |
 

@@ -79,22 +79,36 @@ async fn unrecorded_edits_reach_the_edit_log_within_their_bound_and_an_ack_waits
 }
 
 #[tokio::test]
-async fn a_run_bundle_uploads_while_its_leases_start_and_commits_wait_for_it() {
+async fn a_run_bundle_no_pack_holds_is_put_by_the_lease_it_rides_not_by_the_run() {
     use arrow_array::{ArrayRef, LargeBinaryArray, StringArray};
+    use fg_model::{ids::GenId, wire::Carried};
     let (c, store) = crate::leases::tests::coordinator().await;
-    let (bytes, wait) = (b"a zstd tar".as_slice(), std::time::Duration::from_secs(5));
+    let bytes = b"a zstd tar".as_slice();
     let hash = fg_store::blobs::hash(bytes);
     let hashes: ArrayRef = std::sync::Arc::new(StringArray::from(vec![hash.as_str()]));
     let data: ArrayRef = std::sync::Arc::new(LargeBinaryArray::from_vec(vec![bytes]));
     let rows = arrow_array::RecordBatch::try_from_iter([("hash", hashes), ("bytes", data)]).unwrap();
-    store.faults.inject(fg_testkit::Op::Put, "", fg_testkit::Action::Block);
-    let put = tokio::time::timeout(wait, c.0.put_bundle(&[rows])).await;
-    assert!(put.is_ok_and(|r| r.is_ok()), "the run goes on while its bundle uploads");
-    assert!(c.0.blob_at(&hash).await.unwrap().is_some(), "its leases name where it lands");
-    let early = tokio::time::timeout(std::time::Duration::from_millis(300), c.0.blocks.landed()).await;
-    assert!(early.is_err(), "no commit starts before the bundle lands");
-    store.faults.clear("");
-    assert!(tokio::time::timeout(wait, c.0.blocks.landed()).await.is_ok_and(|r| r.is_ok()));
+    store.faults.take_requests();
+    c.0.put_bundle(&[rows]).await.unwrap();
+    let puts = store.faults.take_requests().into_iter().filter(|r| r.op == fg_testkit::Op::Put).count();
+    assert_eq!(puts, 0, "the run PUTs no pack: its first lease does, beside its first files");
+    assert!(matches!(c.0.carried(&hash, 1, GenId(1)), Some(Carried::Put(b)) if b.0 == bytes));
+    c.0.bundle_stored(GenId(1));
+    assert!(matches!(c.0.carried(&hash, 2, GenId(2)), Some(Carried::Read(_))), "stored: read only");
+    assert!(c.0.carried(&hash, 2, GenId(3)).is_none(), "once per node");
+}
+
+#[tokio::test]
+async fn a_job_cancelled_before_any_output_still_stores_its_bundle() {
+    let (c, _store) = crate::leases::tests::coordinator().await;
+    let job = crate::leases::tests::run(&c).await; // no node: no lease writes, none puts the bundle
+    c.cancel(job).await;
+    let at = c.0.blob_at(&crate::leases::tests::bundle()).await.unwrap().expect("run history holds the code");
+    let span = fg_model::formats::blob_span(&at);
+    assert_eq!(
+        &fg_store::blobs::read(&c.0.store, span, 0..span.len).await.unwrap()[..],
+        crate::leases::tests::BUNDLE
+    );
 }
 
 #[tokio::test]

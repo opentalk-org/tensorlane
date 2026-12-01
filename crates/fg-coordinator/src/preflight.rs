@@ -152,19 +152,16 @@ pub(crate) async fn settle(s: &crate::Shared, findings: &[Finding], workers: &[W
         let def = workers.iter().find(|w| w.name == name)?;
         let ops: Vec<&str> = def.ops.iter().map(|o| o.op.as_str()).collect();
         Some(fg_model::fleet::Worker {
-            node_id: String::new(),
-            process: 0,
             name: name.into(),
             env: def.env.clone(),
             cpu: def.cpu,
             gpu: def.gpu,
             memory: def.memory.clone(),
             ops: serde_json::to_string(&ops).expect("names serialize"),
-            transport: String::new(),
             started: crate::jobs::now(),
-            alive: false,
             status: "waiting".into(),
             reason: Some(why.into()),
+            ..Default::default()
         })
     };
     let waiting: Vec<_> = findings
