@@ -49,13 +49,13 @@ fn one<'a, T: Send + 'a>(rows: Vec<usize>, tried: u32, t: &'a Tries<'a, T>) -> B
     Box::pin(async move {
         let run = (t.handoff && rows.len() > 1).then(|| Arc::new(Running::new(rows.len())));
         let called = async {
-            let (permit, started) = (t.limit.acquire().await, std::time::Instant::now());
+            let permit = t.limit.acquire().await;
             let got = (t.call)(rows.clone(), run.clone()).await;
             drop(permit);
             if let Some(r) = &run {
                 r.end(); // also when the call failed to start
             }
-            (got, started)
+            got
         };
         let handed = async {
             let Some(r) = &run else { return vec![] };
@@ -63,9 +63,9 @@ fn one<'a, T: Send + 'a>(rows: Vec<usize>, tried: u32, t: &'a Tries<'a, T>) -> B
                 rows[r.handed().await].iter().map(|&row| one(vec![row], tried, t)).collect::<Vec<_>>();
             futures::future::join_all(alone).await.into_iter().flatten().collect()
         };
-        let ((got, started), handed) = tokio::join!(called, handed);
+        let (got, handed) = tokio::join!(called, handed);
         let rows = run.map_or(rows.clone(), |r| rows[..r.end()].to_vec());
-        let mut out = outcome(rows, tried, got, started, t).await;
+        let mut out = outcome(rows, tried, got, t).await;
         out.extend(handed);
         out
     })
@@ -77,14 +77,12 @@ async fn outcome<'a, T: Send + 'a>(
     rows: Vec<usize>,
     tried: u32,
     got: Answer<T>,
-    started: std::time::Instant,
     t: &'a Tries<'a, T>,
 ) -> Called<T> {
     let fault = match got {
         Ok((_, mut bad)) if rows.len() == 1 && !bad.is_empty() => bad.swap_remove(0).1,
         Ok((value, bad)) => {
             t.limit.success();
-            t.limit.timed(rows.len(), started.elapsed());
             let entry = (rows, Ok(value));
             (t.done)(&entry.0, &entry.1, &bad.iter().map(|b| b.0).collect::<Vec<_>>());
             // Rows that raised go again together; their entries come later, so they win.

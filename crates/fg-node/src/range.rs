@@ -38,8 +38,8 @@ struct Run {
     /// Where rescan tasks report a read error, and the tasks.
     weak: mpsc::WeakSender<Result<Option<Msg>>>,
     tasks: Vec<tokio::task::AbortHandle>,
-    /// Events of inputs whose pass the worker has not opened (it reads another stream first):
-    /// queued up to `HOLD` bytes rather than awaited, so the call's other streams go on.
+    /// Events of inputs whose pass the worker has not opened, queued rather than awaited so the lease
+    /// goes on: up to `HOLD` bytes while it reads another stream first, else one (`takes`).
     waiting: BTreeMap<u32, VecDeque<Event>>,
 }
 

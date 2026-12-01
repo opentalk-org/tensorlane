@@ -62,11 +62,8 @@ impl Buckets {
     fn range(&mut self, b: u32) -> &mut Range {
         self.ranges.entry(b).or_insert_with(|| {
             let call_key = bucket_key(&self.call_key, b);
-            let start = self.starts.remove(&call_key).unwrap_or(Start {
-                call_key,
-                block: self.block,
-                ..Start::default()
-            });
+            let fresh = Start { call_key, block: self.block, ..Start::default() };
+            let start = self.starts.remove(&call_key).unwrap_or(fresh);
             let host = self.hosts[b as usize % self.hosts.len()].clone();
             let mut r = Range::new(self.spec.clone(), host, start);
             (r.chain.bucket, r.wake) = (Some(b), self.wake.clone());
@@ -137,6 +134,9 @@ impl Driver for Buckets {
     }
     fn stealable(&self) -> bool {
         false
+    }
+    fn takes(&self) -> bool {
+        self.ranges.values().all(Range::takes)
     }
     fn wake_on(&mut self, wake: Arc<tokio::sync::Notify>) -> bool {
         self.wake = Some(wake);
@@ -287,6 +287,9 @@ impl Driver for Range {
     /// An open source (no inputs) is never idle, started or not: finishing would wait out its call.
     fn idle(&self) -> bool {
         !self.spec.streams.is_empty() || self.status != ChainStatus::Open
+    }
+    fn takes(&self) -> bool {
+        Range::takes(self)
     }
     fn wake_on(&mut self, wake: Arc<tokio::sync::Notify>) -> bool {
         self.wake = Some(wake);

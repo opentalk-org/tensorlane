@@ -126,6 +126,9 @@ impl Driver for Ranks {
     fn done(&self) -> bool {
         self.here.iter().all(|r| r.1.status != fg_model::record::ChainStatus::Open)
     }
+    fn takes(&self) -> bool {
+        self.here.iter().all(|r| r.1.takes())
+    }
     /// Each rank's replies wake the engine, and `finish` while it waits for them.
     fn wake_on(&mut self, wake: Arc<Notify>) -> bool {
         self.here.iter_mut().for_each(|r| r.1.wake = Some(wake.clone()));

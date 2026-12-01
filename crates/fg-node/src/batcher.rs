@@ -61,8 +61,7 @@ impl Fault {
 pub(crate) async fn exchange(
     slots: &Slots<'_>,
     call: Call,
-    timeout: Option<Duration>,
-    turn: Option<crate::slots::Turn>,
+    (timeout, turn, opened): (Option<Duration>, Option<crate::slots::Turn>, &mut std::time::Instant),
     seen: &mut (dyn FnMut(&Msg) + Send),
 ) -> Result<Vec<Msg>, Fault> {
     let at = timeout.map(|t| tokio::time::Instant::now() + t);
@@ -77,6 +76,7 @@ pub(crate) async fn exchange(
         s = slots.call_in_turn(call, turn) => s.map_err(Fault::of)?,
         _ = expired() => return Err(timed_out()),
     };
+    *opened = std::time::Instant::now(); // the call's time (`Limit::timed`) runs from its open stream
     let mut replies = vec![];
     loop {
         let m = tokio::select! {

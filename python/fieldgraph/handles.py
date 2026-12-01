@@ -47,6 +47,8 @@ def _named_call(fn, *args, **kwargs):
         if noted := [n.removeprefix("while processing ").strip("'") for n in getattr(e, "__notes__", ())]:
             raise TypeError(f"{', '.join(noted)}: {e}") from None
         raise
+    finally:
+        del fn  # a kept traceback (`pytest.raises`, a REPL's last error) must not keep the store open
 
 
 @functools.cache

@@ -44,8 +44,11 @@ async fn a_timed_out_call_gives_up_its_worker() {
     let (slots, op) = (Slots::over(vec![node]), fg_logic::ir::OpSpec::new("f", k, "python", "f"));
     let call =
         || crate::stamp::call(&op, k, RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty())), &[]);
-    let timed = exchange(&slots, call(), Some(Duration::from_millis(20)), None, &mut |_| {}).await;
+    let asked = std::time::Instant::now();
+    let (wait, mut opened) = (Some(Duration::from_millis(20)), asked);
+    let timed = exchange(&slots, call(), (wait, None, &mut opened), &mut |_| {}).await;
     assert!(matches!(timed, Err(Fault::User { .. })), "a timeout");
+    assert!(opened > asked, "a call's time (`Limit::timed`) runs from its open stream, not its slot's start");
     assert!(slots.call(call()).await.is_err(), "the timed-out call's stuck worker takes no next call");
 }
 

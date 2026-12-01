@@ -83,6 +83,11 @@ pub(crate) trait Driver: Send {
     fn idle(&self) -> bool {
         true
     }
+    /// Whether it takes its next event now; else the engine reads no event until it does (a stream
+    /// call waiting for its worker's pass), while rounds and wakes go on.
+    fn takes(&self) -> bool {
+        true
+    }
     /// Takes the lease's wake, notified on work outside events; whether `round` runs on a wake.
     fn wake_on(&mut self, _: Arc<tokio::sync::Notify>) -> bool {
         false
@@ -127,25 +132,19 @@ impl Node {
     /// A system lease (core-model §4 "system ops"): a compaction rewrites `fragments` of its
     /// table at V, with index runs for the table's `index=`, and publishes the new files in one part;
     /// the coordinator retires the old ones.
-    async fn system(
-        &self,
-        lease: &Lease,
-        op: &SystemOp,
-        stream: fg_link::Stream,
-    ) -> Result<Vec<(TableId, u64)>> {
+    async fn system(&self, lease: &Lease, op: &SystemOp, s: fg_link::Stream) -> Result<Vec<(TableId, u64)>> {
         let SystemOp::Compact { fragments } = op else {
             return Err(Error::Invalid(format!("nodes run compactions, not {op:?}")));
         };
         let t = lease.table;
         let v = lease.lance.iter().find(|l| l.0 == t).map(|l| l.1);
-        let v =
-            v.ok_or_else(|| Error::Invalid("a compaction lease names its table's Lance version".into()))?;
+        let v = v.ok_or_else(|| Error::Invalid("a compaction lease names its table's Lance version".into()))?;
         let mine = |f: &&fg_model::record::File| f.table_id == t && fragments.contains(&f.fragment);
         let files: Vec<_> = lease.state.files.iter().filter(mine).cloned().collect();
         let done =
             fg_store::compact::compact(&self.store, t, v, &files, lease.ids.clone(), &lease.options.index);
         let outbox = Outbox::new(self.window.clone(), lease.ids.clone());
-        let mut p = Publisher::new(lease.generation, t, stream, outbox);
+        let mut p = Publisher::new(lease.generation, t, s, outbox);
         done.await?.written.into_iter().try_for_each(|f| p.written(f))?;
         p.next.last = Some(1); // its only part ends the lease
         p.publish(Round::Now).await?;
@@ -313,6 +312,7 @@ async fn stages(
     wake.notify_one(); // a first round at once: a call that yields before input (a loop member's) starts
     while finished.contains(&false) {
         let waiting = std::time::Instant::now();
+        let takes = (0..drivers.len()).all(|i| finished[i] || drivers[i].takes()); // a stream call's pass
         tokio::select! {
             _ = wake.notified(), if !woken.is_empty() => {
                 for &i in woken.iter().filter(|&&i| !finished[i]) {
@@ -321,7 +321,7 @@ async fn stages(
                     crate::feed::route(drivers, &reads, sink, i).await?;
                 }
             }
-            ev = feed.recv(), if open => match ev {
+            ev = feed.recv(), if open && takes => match ev {
                 Some(ev) => {
                     let ev = ev?;
                     _ = matches!(ev.msg, Msg::Mark(fg_model::wire::Mark::End)) && ends.insert(ev.table);

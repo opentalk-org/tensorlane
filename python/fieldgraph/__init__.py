@@ -1,5 +1,10 @@
 """Fieldgraph: ordered, versioned tables; Python and SQL ops; a per-cell cache. API: __init__.pyi."""
 
+import os as _os
+
+# pyarrow's bundled jemalloc is built with `background_thread:true`: threads that never exit.
+_os.environ.setdefault("JE_ARROW_MALLOC_CONF", "background_thread:false")
+
 from fieldgraph.bind import Batch, Column, Op, Table, Value, op, secret
 from fieldgraph.handles import Actor, Future, Job, Result
 from fieldgraph.ir import graph

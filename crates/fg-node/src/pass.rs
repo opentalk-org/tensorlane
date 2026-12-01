@@ -20,6 +20,12 @@ use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
 impl Range {
+    /// Whether it takes the next event: a single-stream call holds one event until its worker opens
+    /// the pass, and the rest wait in the feed with their edge credit (O-D5).
+    pub(crate) fn takes(&self) -> bool {
+        self.spec.streams.len() > 1 || self.run.as_ref().is_none_or(|r| r.waiting.is_empty())
+    }
+
     /// The rows of `batch` after the last position fed from `input`: rows of closed links, or
     /// after a replay from the store rows it already sent, are dropped; others fail loudly, as
     /// an ordered input comes in `_pos` order.

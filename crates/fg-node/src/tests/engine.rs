@@ -216,27 +216,6 @@ async fn a_steal_gives_up_the_fragments_not_started() {
     assert_eq!((queue.next().await, queue.left()), (Some(FileId(5)), 0));
 }
 
-/// A driver of table 1 that is done once it saw an event.
-struct Once(bool);
-impl Driver for Once {
-    fn inputs(&self) -> Vec<InputSpec> {
-        vec![InputSpec { table: TableId(1), ordered: true, columns: vec![] }]
-    }
-    fn event<'a>(&'a mut self, _: Event, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
-        self.0 = true;
-        Box::pin(std::future::ready(Ok(())))
-    }
-    fn round<'a>(&'a mut self, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
-        Box::pin(std::future::ready(Ok(())))
-    }
-    fn finish<'a>(&'a mut self, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
-        Box::pin(std::future::ready(Ok(())))
-    }
-    fn done(&self) -> bool {
-        self.0
-    }
-}
-
 #[tokio::test]
 async fn a_lease_ends_once_its_drivers_are_done_though_its_input_is_open() {
     let (node, _coordinator) = pair(Carrier::Mem(Faults::default())).await.unwrap();
@@ -248,12 +227,59 @@ async fn a_lease_ends_once_its_drivers_are_done_though_its_input_is_open() {
     feed.send(Ok(Event { table: TableId(1), msg: Msg::Rows { batch, file } })).await.unwrap();
     let ended = tokio::time::timeout(
         DEADLINE * 10,
-        drive(vec![Box::new(Once(false))], (events, &[]), sink, (&outbox, DEADLINE)),
+        drive(vec![Box::new(Holds(Default::default(), 0, 1))], (events, &[]), sink, (&outbox, DEADLINE)),
     );
     assert!(
         ended.await.is_ok(),
         "a loop member that returned ends its lease (its reader's input never ends)"
     );
+    drop(feed);
+}
+
+/// A driver of table 1 done after `.2` events that takes no event after its first until it ran 5
+/// rounds (a stream call waiting for its worker's pass); `.0` notes the rounds before each event.
+struct Holds(Arc<std::sync::Mutex<Vec<usize>>>, usize, usize);
+impl Driver for Holds {
+    fn inputs(&self) -> Vec<InputSpec> {
+        vec![InputSpec { table: TableId(1), ordered: true, columns: vec![] }]
+    }
+    fn event<'a>(&'a mut self, _: Event, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        self.0.lock().unwrap().push(self.1);
+        Box::pin(std::future::ready(Ok(())))
+    }
+    fn round<'a>(&'a mut self, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        self.1 += 1;
+        Box::pin(std::future::ready(Ok(())))
+    }
+    fn finish<'a>(&'a mut self, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+    fn takes(&self) -> bool {
+        self.0.lock().unwrap().len() != 1 || self.1 >= 5
+    }
+    fn done(&self) -> bool {
+        self.0.lock().unwrap().len() == self.2
+    }
+}
+
+#[tokio::test]
+async fn a_driver_that_takes_no_event_leaves_the_next_in_the_feed_while_rounds_go_on() {
+    let (node, _coordinator) = pair(Carrier::Mem(Faults::default())).await.unwrap();
+    let outbox = Outbox::new(Window::new(1 << 20), 1..99);
+    let p = Publisher::new(GenId(1), TableId(1), node.open("publish").await.unwrap(), outbox.clone());
+    let sink = Sink::new(store(), p, mpsc::channel(8).0, Duration::from_millis(10));
+    let (feed, events) = mpsc::channel(8);
+    for x in [1, 2] {
+        let (batch, file) = (rows(&[(x, 0, 1)]).1, FileId(x));
+        feed.send(Ok(Event { table: TableId(1), msg: Msg::Rows { batch, file } })).await.unwrap();
+    }
+    let seen = Arc::new(std::sync::Mutex::new(vec![]));
+    let holds = Box::new(Holds(seen.clone(), 0, 2));
+    let ended = drive(vec![holds], (events, &[]), sink, (&outbox, DEADLINE));
+    let ended = tokio::time::timeout(DEADLINE * 10, ended);
+    assert!(ended.await.is_ok(), "it takes the second event once it takes events again");
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen.len() == 2 && seen[1] >= 5, "the second event waited in the feed for 5 rounds: {seen:?}");
     drop(feed);
 }
 

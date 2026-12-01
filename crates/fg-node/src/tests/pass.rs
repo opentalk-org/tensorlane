@@ -221,12 +221,18 @@ impl Host for Opens {
 }
 #[tokio::test]
 async fn a_single_stream_call_takes_no_input_before_its_worker_opens_its_pass() {
-    // Its row waits in the feed (with its edge credit), not in the call (O-D5).
+    // It holds its row and takes no next event (those wait in the feed with their edge credit,
+    // O-D5), but returns: the lease's rounds and wakes go on meanwhile.
     let (open, s) = (Arc::new(Notify::new()), &mut Sunk::default());
     let mut r = Range::new(spec(0, false), Arc::new(Opens(open.clone())), Start::default());
-    let mut fed = Box::pin(r.feed(Event::Rows { input: 0, batch: rows(&[1]), file: FileId(101) }, s));
-    let short = Duration::from_millis(300);
-    assert!(tokio::time::timeout(short, &mut fed).await.is_err(), "the row waits for the pass");
+    let row = Event::Rows { input: 0, batch: rows(&[1]), file: FileId(101) };
+    tokio::time::timeout(Duration::from_secs(5), r.feed(row, &mut *s)).await.expect("it returns").unwrap();
+    assert!(!r.takes(), "no next event before the pass");
     open.notify_one();
-    tokio::time::timeout(Duration::from_secs(5), fed).await.expect("opened, it takes the row").unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while !r.takes() {
+        assert!(Instant::now() < end, "opened, it sends the row and takes the next");
+        r.replies(&mut *s, None).await.unwrap();
+        tokio::task::yield_now().await;
+    }
 }

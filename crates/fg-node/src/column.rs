@@ -151,7 +151,7 @@ impl<'a> Column<'a> {
             let (batch, key, log, keys, commit) = (&batch, keys[picked[0]], &log, &keys, &commit);
             let turn = turn.lock().unwrap().take();
             Box::pin(async move {
-                let (started, mut stats) = (records::micros(), None);
+                let (started, mut stats, mut opened) = (records::micros(), None, std::time::Instant::now());
                 let got = async {
                     let lost = |e: Error| batcher::Fault::Lost(e.to_string());
                     let mut args = stamp::args(&st.params, batch, &picked).map_err(lost)?;
@@ -159,9 +159,8 @@ impl<'a> Column<'a> {
                         args = stamp::seeded(args, picked.iter().map(|r| keys[*r])).map_err(lost)?;
                     }
                     let call = stamp::call(&st.op, key, args, &st.params);
-                    let timeout = self.policy.timeout.map(|t| t * picked.len() as u32); // per row
-                    // Rows reported so far (the worker sends them in order), their type and
-                    // the ones that raised.
+                    let at = (self.policy.timeout.map(|t| t * picked.len() as u32), turn, &mut opened);
+                    // Rows reported so far (sent in order), their type and the ones that raised.
                     let (mut answered, mut typed, mut raised) = (0, None, vec![]);
                     let mut seen = |m: &fg_model::wire::Msg| match (m, &run) {
                         (fg_model::wire::Msg::Gave(k), Some(r)) => drop(r.gave(*k as usize)),
@@ -184,7 +183,7 @@ impl<'a> Column<'a> {
                         }
                         _ => {}
                     };
-                    let replies = match batcher::exchange(&self.slots, call, timeout, turn, &mut seen).await {
+                    let replies = match batcher::exchange(&self.slots, call, at, &mut seen).await {
                         Ok(replies) => replies,
                         // Failed after rows answered: those stand, the running row failed (an
                         // attempt) and the rows after it go to calls of their own.
@@ -206,6 +205,10 @@ impl<'a> Column<'a> {
                     batcher::values(replies, run.as_ref().map_or(picked.len(), |r| r.end()))
                 };
                 let got = got.await;
+                let ran = run.as_ref().map_or(picked.len(), |r| r.end()); // rows not handed off
+                if matches!(&got, Ok((_, bad)) if ran > 1 || bad.is_empty()) {
+                    self.limit.timed(ran, opened.elapsed()); // not a cold slot's start
+                }
                 let (mut log, ok) = (log.lock().unwrap(), got.is_ok());
                 let attempt = 1 + log.iter().filter(|c: &&CallRecord| c.key == key).count() as u32;
                 let rows = (picked.len(), got.as_ref().map_or(0, |((_, a), bad)| a.len() - bad.len()));

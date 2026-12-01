@@ -72,7 +72,10 @@ def children(root: int) -> set[int]:
 # Process-wide singletons that dependencies create once and never free, so not leaks (contracts §8
 # #36): tokio's signal registry, one unix socketpair (child-process reaping registers SIGCHLD), and
 # Lance's CPU pool, threads named `lance-cpu`. Each is allowed once per process, exactly as named.
+# Pylance links its own tokio, whose runtime (`PYLANCE`: epoll, eventfd, its signal pair) it starts
+# on first use and never frees: allowed in the first test of a process that loads `lance` and opens it.
 SIGNAL_PAIR = ["socket:unix-pair", "socket:unix-pair"]
+PYLANCE = {"anon_inode:[eventfd]", "anon_inode:[eventpoll]", "socket:unix-pair"}
 LANCE_CPU = "lance-cpu"
 SEEN: set[str] = set()
 
@@ -117,7 +120,10 @@ def threads() -> list[str]:
 def first_use(found: dict) -> dict:
     """`found` less the process singletons the first time each shows; a second showing is a leak."""
     out = dict(found)
-    if "pair" not in SEEN and found.get("descriptors", []).count(SIGNAL_PAIR[0]) == 2:
+    if "pylance" not in SEEN and "lance" in sys.modules and PYLANCE & set(found.get("descriptors", [])):
+        SEEN.add("pylance")
+        out["descriptors"] = [d for d in found["descriptors"] if d not in PYLANCE]
+    elif "pair" not in SEEN and found.get("descriptors", []).count(SIGNAL_PAIR[0]) == 2:
         SEEN.add("pair")
         out["descriptors"] = [d for d in found["descriptors"] if d != SIGNAL_PAIR[0]]
     lance = [t for t in found.get("threads", []) if t == LANCE_CPU]
@@ -152,6 +158,9 @@ def leaks(before: dict, after: dict) -> dict:
 
 
 if REPORT:
+    if worker := os.environ.get("PYTEST_XDIST_WORKER"):  # its own: no other worker's entries
+        os.environ["TMPDIR"] = tempfile.tempdir = os.path.join(tempfile.gettempdir(), worker)
+        os.makedirs(tempfile.tempdir, exist_ok=True)
 
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_protocol(item, nextitem):
@@ -216,20 +225,7 @@ def recorded(owner, attr: str, entry: str):
 
 ENTRIES = {
     fg: ["project", "op", "graph", "secret"],
-    fg.Project: [
-        "table",
-        "view",
-        "worker",
-        "run",
-        "diagram",
-        "job",
-        "drop",
-        "rename",
-        "gc",
-        "sql",
-        "get",
-        "actor",
-    ],
+    fg.Project: "table view worker run diagram job drop rename gc sql get actor".split(),
     fg.Table: ["append", "update", "delete", "rename", "of", "__setitem__", "__delitem__"],
     fg.Job: ["wait", "cancel", "logs", "progress", "pin"],
     fg.Result: ["to_arrow", "to_pandas", "to_pylist", "__iter__"],
@@ -257,7 +253,7 @@ def suites(mode: str, report: Path, errors: bool) -> tuple[list[dict], bool]:
         cmd, cwd=tmp, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True
     )
     try:
-        proc.wait(timeout=95)  # a partial report still shows what leaked
+        proc.wait(timeout=300 if errors else 95)  # errors: FG_PT_SECONDS=600; a partial report shows leaks
     except subprocess.TimeoutExpired:
         os.killpg(proc.pid, signal.SIGKILL)
         proc.wait()
