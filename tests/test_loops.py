@@ -52,8 +52,8 @@ def actor(policy: Iterator[dict], log: str) -> Iterator[dict]:
             yield {"id": f"s{pol['w']}-{j}", "w": pol["w"]}
 
 
-def score(s: dict) -> int:
-    return s["w"] * 10
+def score(w: int) -> int:
+    return w * 10
 
 
 def rl(p, log: str, **kw):
@@ -112,8 +112,8 @@ def other(samples: Iterator[dict], log: str, w: Weights = FRESH):
     note(log, f"other:{w.w}")
     yield {"id": f"q{w.w}", "w": w.w}
     for s in samples:
-        if s["w"] > w.w:
-            w = Weights(s["w"])
+        if s["w"] >= w.w:  # one past the other's latest: both start at 0, so each read moves one
+            w = Weights(s["w"] + 1)
             yield {"id": f"q{w.w}", "w": w.w}
             yield w
             if w.w >= 3:
@@ -131,7 +131,7 @@ def test_co_training_trainers_read_each_other(p, tmp_path):
 
 def test_per_row_op_reads_a_live_stream_inside_a_loop(p, tmp_path):
     _, samples = rl(p, str(tmp_path / "log"))
-    samples["score"] = fg.op(score)(samples)
+    samples["score"] = fg.op(score)(samples.w)  # a per-row op binds columns (a Table only to streams)
     ok(p.run(samples.score))
     assert p.get(samples.score) == [10 * w for w in ws(p, "samples")]
 
@@ -157,4 +157,6 @@ def test_loop_children_order_by_production(p, tmp_path):
     ok(p.run(p.table("policy")))
     rows = p.sql("SELECT w, j, _pos FROM samples ORDER BY _pos").to_pylist()
     assert [(r["w"], r["j"]) for r in rows] == sorted((r["w"], r["j"]) for r in rows)
-    assert all(len(r["_pos"]) == 2 for r in rows), "rows written inside a loop are at [block, i]"
+    assert all(len(r["_pos"]) == 3 for r in rows), (
+        "rows written inside a loop are at [rank, block, i]"
+    )  # writer's rank

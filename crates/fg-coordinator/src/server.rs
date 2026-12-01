@@ -253,6 +253,10 @@ async fn publish(s: &Arc<Shared>, id: (GenId, TableId), stream: Stream) {
             }
         };
         let seq = part.seq;
+        if s.intake.lock().unwrap().reads_abandoned(&part) {
+            s.fence(id.0, crate::fence::Why::Lost).await; // read a failed append early: relet
+            continue;
+        }
         let named = ids.take().filter(|i: &fg_model::wire::Ids| i.seq == seq);
         let pending = match named.map(|i| (id_rows(&i), i.probed)) {
             None => Ok(Pending::from(part)),
@@ -314,11 +318,7 @@ impl Shared {
             lance.extend(self.catalog.head_row(t).await.ok().flatten().map(|h| (t, h.lance)));
         }
         self.followed(&heads).await;
-        let follows = |t: TableId| {
-            let fleet = self.fleet.lock().unwrap();
-            fleet.leases.values().any(|h| h.lease.options.follow && h.lease.heads.iter().any(|i| i.1 == t))
-        };
-        let read: Vec<_> = lance.iter().filter(|v| follows(v.0)).copied().collect();
+        let read: Vec<_> = lance.iter().filter(|v| self.follows(v.0)).copied().collect();
         let manifests = fg_store::tables::manifest_files(&self.store, &read).await; // they open with no GET
         let heads = heads.into_iter().collect();
         let _ = self.notices.send(Notice { round, heads, committed, lance, manifests, ..Notice::default() });

@@ -62,8 +62,20 @@ fn records_passing_input_system_columns_through_get_the_streams_own() {
     ])
     .unwrap();
     let mut c = Chain::open(Key([1; 16]), ChainKind::Stream, 0, Start::default());
-    let placed = c.place(body, None).unwrap();
+    let placed = c.place(body, None, "key").unwrap();
     let names: Vec<String> = placed.schema().fields().iter().map(|f| f.name().clone()).collect();
     assert_eq!(names, ["id", "_id", "_pos", "__fg_h"]);
     assert_ne!(placed.column_by_name("_id").unwrap().as_string::<i32>().value(0), "in");
+}
+
+#[test]
+fn a_yielded_records_key_field_is_its_id() {
+    // `key="id"` (model.md): a record's `id` is its `_id`; one without it (NULL) gets the call's.
+    let ids = arrow_array::StringArray::from(vec![Some("r1"), None]);
+    let body = RecordBatch::try_from_iter([("id", Arc::new(ids) as ArrayRef)]).unwrap();
+    let mut c = Chain::open(Key([1; 16]), ChainKind::Stream, 0, Start::default());
+    let placed = c.place(body, None, "id").unwrap();
+    let placed = placed.column_by_name("_id").unwrap().as_string::<i32>();
+    assert_eq!(placed.value(0), "r1");
+    assert_eq!(placed.value(1), format!("{}/0.0.1", Key::default()), "the call key and position");
 }

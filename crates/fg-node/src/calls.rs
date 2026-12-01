@@ -82,9 +82,11 @@ pub(crate) async fn build(
     let mut columns = vec![];
     for mut stage in crate::stages::stages(lease, ir)? {
         let assigned = lease.env.workers.iter().any(|w| w.ops.iter().any(|o| o.op == stage.op.name));
-        if let (false, Some(profile)) = (assigned, &stage.op.exec.profile) {
-            let (limits, left) = (&node.host.limits, node.host.budget); // `profile=` sizes its pool
-            stage.slots = crate::budget::size(profile.parse()?, limits, left)?.processes as usize;
+        if !assigned {
+            // An implicit worker: `profile=`, or the default placement `cpu`, sizes its pool.
+            let profile = stage.op.exec.profile.as_deref().unwrap_or("cpu").parse()?;
+            stage.slots =
+                crate::budget::size(profile, &node.host.limits, node.host.budget)?.processes as usize;
         }
         let slots = crate::drivers::slots(node, lease, &stage.op, stage.slots).await?;
         let key = stage.op.op_key;
@@ -113,17 +115,12 @@ pub(crate) async fn chains(
 ) -> Result<Vec<Box<dyn Driver>>> {
     let mut drivers: Vec<Box<dyn Driver>> = vec![];
     for (spec, call_key, split, writes) in calls(lease, ir)? {
-        if let Split::Ranks(n) = split {
-            drivers.push(Box::new(Writing(
-                writes,
-                Box::new(ranks(node, lease, spec, call_key, n, packed).await?),
-            )));
-            continue;
-        }
-        // Each bucket of a `by=` call holds an open call on its process for its whole life.
+        // Each bucket of a `by=` call holds an open call on its process for its whole life; each
+        // rank has a process of its own (`ranks`).
         let (processes, open) = match split {
             Split::By(_, n) => (n, bucket::P.div_ceil(n)),
-            _ => (1, 1),
+            Split::Ranks(_) => (0, 1),
+            Split::One => (1, 1),
         };
         let value = spec.value.is_some();
         let mut hosts: Vec<Arc<dyn bucket::Host>> = vec![];
@@ -131,15 +128,13 @@ pub(crate) async fn chains(
             let inputs = bucket::inputs(&spec);
             hosts.push(Arc::new(calls_on(node, lease, &spec.op, (packed, inputs), open).await?));
         }
-        let host = hosts[0].clone();
-        let range = |spec| Range::new(spec, host.clone(), start(lease, call_key));
         let starts = || lease.state.chains.iter().cloned().map(Into::into).collect();
         let driver: Box<dyn Driver> = match split {
-            Split::One => Box::new(range(spec)),
+            Split::One => Box::new(Range::new(spec, hosts[0].clone(), start(lease, call_key))),
             Split::By(by, _) => {
                 Box::new(Buckets::new(spec, hosts, call_key, &by, lease.blocks.start, starts()))
             }
-            Split::Ranks(_) => unreachable!("ranks are built above"),
+            Split::Ranks(n) => Box::new(ranks(node, lease, spec, call_key, n, packed).await?),
         };
         drivers.push(match (writes, value) {
             (None, false) => driver,
@@ -261,13 +256,16 @@ pub(crate) type ChainCall = (ChainSpec, Key, Split, Option<TableId>);
 /// The chain calls of a lease.
 pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<ChainCall>> {
     let mut calls = vec![];
+    // A lease writing several tables runs a loop component: its stream members restart together.
+    let tables: std::collections::BTreeSet<_> =
+        ir.run.iter().filter_map(|n| fg_logic::loops::output_table(&ir.graph, n)).collect();
     for name in &ir.run {
-        let (op, params, constants, by, value) = match (name, ir.graph.nodes.get(name)) {
+        let (op, params, constants, by, value, key) = match (name, ir.graph.nodes.get(name)) {
             (Name::Value(v), Some(IrNode::Value { op, params, constants })) => {
-                (op, params, constants, None, Some(v))
+                (op, params, constants, None, Some(v), String::new())
             }
-            (_, Some(IrNode::Rows { op, params, constants, over: None, by, .. })) => {
-                (op, params, constants, by.as_ref(), None)
+            (_, Some(IrNode::Rows { op, params, constants, over: None, by, id_field })) => {
+                (op, params, constants, by.as_ref(), None, id_field.clone())
             }
             _ => continue,
         };
@@ -308,12 +306,18 @@ pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<ChainCall>> {
             streams.first().and_then(|s| head(s.table.as_str())).and_then(|h| h.2).unwrap_or(0);
         let kind = match (&split, streams.is_empty()) {
             (Split::Ranks(_), _) => ChainKind::Group,
+            (_, false) if tables.len() > 1 => ChainKind::Loop,
             (_, true) => ChainKind::Source,
             (_, false) => ChainKind::Stream,
         };
-        let (op, value, retries) = (op.clone(), value.cloned(), op.exec.retries);
+        // A source or stream call's return is its table's `.result`, stored under its Rows name.
+        let rows = match name {
+            Name::Rows(t) if split == Split::One && writes.is_some() => Some(t.clone()),
+            _ => None,
+        };
+        let (op, value, retries) = (op.clone(), value.cloned().or(rows), op.exec.retries);
         let refresh = lease.options.refresh.contains(&op.op_key);
-        let spec = ChainSpec { op, kind, streams, args, read_version, value, retries, refresh };
+        let spec = ChainSpec { op, kind, streams, args, read_version, value, key, retries, refresh };
         calls.push((spec, call_key, split, writes));
     }
     Ok(calls)

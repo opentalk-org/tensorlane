@@ -50,13 +50,13 @@ fn edit_rules() {
     for (old, new, k) in cases {
         assert_eq!(first_difference(&old, &new), k, "{old:?} -> {new:?}");
     }
-    // Carried cells are those of recipes whose argument columns did not change.
+    // Carried cells are those of recipes reading no changed column, nor a column that recomputes.
     let changed = changed(&old, 0, &new, 0);
     assert_eq!(changed, ["x".to_owned()].into());
     let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    let (y, w, c) = (args(&["x"]), args(&["z"]), args(&[]));
-    let recipes = [("y", &y[..]), ("w", &w[..]), ("c", &c[..])];
-    assert_eq!(carried(recipes, &changed), ["w", "c"]);
+    let (p, y, w, c) = (args(&["y"]), args(&["x"]), args(&["z"]), args(&[]));
+    let recipes = [("p", &p[..]), ("y", &y[..]), ("w", &w[..]), ("c", &c[..])];
+    assert_eq!(carried(recipes, &changed), ["w", "c"], "p reads y, which reads x");
     let dropped = rows(&["a"], &[("x", &[1])]);
     assert_eq!(
         super::changed(&old, 0, &dropped, 0),

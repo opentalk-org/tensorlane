@@ -257,13 +257,18 @@ pub fn changed(old: &RecordBatch, i: usize, new: &RecordBatch, j: usize) -> BTre
 }
 
 /// The recipes (column, argument columns) whose cells a re-insert carries: those reading no
-/// changed column.
+/// changed column, nor a column that recomputes (results depend only on what was read).
 pub fn carried<'a>(
     recipes: impl IntoIterator<Item = (&'a str, &'a [String])>,
     changed: &BTreeSet<String>,
 ) -> Vec<&'a str> {
-    let keeps = |(_, args): &(&str, &[String])| !args.iter().any(|a| changed.contains(a));
-    recipes.into_iter().filter(keeps).map(|r| r.0).collect()
+    let (recipes, mut changed): (Vec<_>, BTreeSet<&str>) =
+        (recipes.into_iter().collect(), changed.iter().map(String::as_str).collect());
+    let reads = |args: &[String], changed: &BTreeSet<&str>| args.iter().any(|a| changed.contains(a.as_str()));
+    while let Some(r) = recipes.iter().find(|(c, args)| !changed.contains(c) && reads(args, &changed)) {
+        changed.insert(r.0);
+    }
+    recipes.into_iter().filter(|(_, args)| !reads(args, &changed)).map(|r| r.0).collect()
 }
 
 /// `rows` (`_id` and user columns) with `_pos = [block, from + i]` after `_id`, checking their ids.

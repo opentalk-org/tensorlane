@@ -4,7 +4,7 @@ use crate::upload::Window;
 use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray, Int64Array, StringArray};
 use fg_link::{Carrier, Faults, Link, pair};
 use fg_model::ids::{GenId, Key, TableId, ids_schema};
-use fg_model::wire::{ErrorKind, Landed, Refused};
+use fg_model::wire::{DataFile, ErrorKind, Landed, Refused};
 use fg_store::cellrun_io::CellWriter;
 
 /// A publisher of table 3 under gen 1; the coordinator's and the node's ends of its link.
@@ -117,6 +117,40 @@ async fn new_rows_are_files_and_their_ids_go_before_the_part() {
     p.rows(&store(), &rows.unwrap()).await.unwrap();
     let err = p.publish(Round::Now).await.unwrap_err().to_string();
     assert!(err.contains("_id b written twice, by parent p and by parent q"), "{err}");
+}
+
+#[tokio::test]
+async fn rows_of_a_wider_type_start_the_next_part_and_narrower_rows_are_cast_up() {
+    let batch = |at: i64, v: ArrayRef| {
+        let (id, pos) = (StringArray::from(vec![format!("r{at}")]), Pos::to_arrow(&[Pos(vec![at])]));
+        RecordBatch::try_from_iter([("_id", Arc::new(id) as ArrayRef), ("_pos", Arc::new(pos)), ("v", v)])
+            .unwrap()
+    };
+    let (int, float): (ArrayRef, ArrayRef) =
+        (Arc::new(Int64Array::from(vec![1])), Arc::new(arrow_array::Float64Array::from(vec![1.5])));
+    let parts = async |p: &mut Publisher, coordinator: &Link, n: usize| {
+        p.publish(Round::Interval).await.unwrap();
+        let (s, mut types) = (coordinator.accept().await.unwrap(), vec![]);
+        while types.len() < n {
+            let soon = std::time::Duration::from_secs(5);
+            let Ok(Ok(Some(msg))) = tokio::time::timeout(soon, s.recv()).await else { break };
+            if let Msg::Part(part) = msg {
+                let v = |f: &DataFile| f.columns.iter().find(|c| c.0 == "v").unwrap().1.contains("Float64");
+                types.push(part.files.iter().map(v).collect::<Vec<bool>>());
+            }
+        }
+        types
+    };
+    let (mut p, coordinator, _node) = publisher().await;
+    for (at, v) in [(0, &int), (1, &float), (2, &int)] {
+        p.rows(&store(), &batch(at, v.clone())).await.unwrap();
+    }
+    let floats = parts(&mut p, &coordinator, 2).await;
+    assert_eq!(floats, [vec![false], vec![true, true]], "one type per part; the late int is cast up");
+    let (mut p, coordinator, _node) = publisher().await;
+    p.types.insert("v".into(), arrow_schema::DataType::Float64); // the table's stored type
+    p.rows(&store(), &batch(0, int)).await.unwrap();
+    assert_eq!(parts(&mut p, &coordinator, 1).await, [vec![true]], "cast up to the stored type");
 }
 
 #[tokio::test]

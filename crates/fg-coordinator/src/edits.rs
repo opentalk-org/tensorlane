@@ -66,7 +66,17 @@ fn stored(rows: &RecordBatch) -> Result<RecordBatch> {
 
 /// Deletes the rows `old` (with `_rowaddr`) and inserts `new` (with `_pos`) of block `block` in
 /// one version, carrying the cells of rows of `old` whose `_id` is in both.
-async fn write(cx: &Ctx<'_>, t: TableId, old: &RecordBatch, (new, block): (RecordBatch, i64)) -> Result<()> {
+async fn write(cx: &Ctx<'_>, t: TableId, old: &RecordBatch, new: (RecordBatch, i64)) -> Result<()> {
+    commit(cx, written(cx, t, old, new).await?).await
+}
+
+/// `write`'s files, not yet committed.
+async fn written(
+    cx: &Ctx<'_>,
+    t: TableId,
+    old: &RecordBatch,
+    (new, block): (RecordBatch, i64),
+) -> Result<Change> {
     let (mut at, mut files) = (Held::new(), vec![]);
     hold(&mut at, 0, old)?;
     if new.num_rows() > 0 {
@@ -74,7 +84,7 @@ async fn write(cx: &Ctx<'_>, t: TableId, old: &RecordBatch, (new, block): (Recor
         let edit = reinsert(cx, t, (&new, block, 0), (std::slice::from_ref(old), &at), &recipes).await?;
         files = fg_store::compact::reinsert_files(cx.store, cx.catalog, edit).await?;
     }
-    commit(cx, Change { table: t, files, deletes: addrs(old), job: None }).await
+    Ok(Change { table: t, files, deletes: addrs(old), job: None })
 }
 
 /// Where each held old row is, by `_id`: its batch, row and address.
@@ -173,6 +183,11 @@ pub(crate) async fn ordered(
 
 /// Appends `rows`; an `_id` that is stored already fails the append, naming it.
 pub async fn append(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()> {
+    commit(cx, appended(cx, table, rows).await?).await
+}
+
+/// `append`'s change, written and not yet committed (`Shared::append`).
+pub(crate) async fn appended(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<Change> {
     let t = editable(cx.catalog, table).await?;
     let rows = &crate::edits::typed(cx, (t, table), &keyed(rows)?).await?;
     let block = cx.blocks.block(t).await?;
@@ -181,7 +196,7 @@ pub async fn append(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()>
     if let Some(id) = ids(&old)?.first() {
         return Err(Error::Invalid(format!("_id {id:?} is stored already: update or delete it")));
     }
-    write(cx, t, &old, (new, block)).await
+    written(cx, t, &old, (new, block)).await
 }
 
 /// Sets the values `row` names on the row `id`, keeping its position.
@@ -376,12 +391,22 @@ async fn widen(cx: &crate::edits::Ctx<'_>, t: TableId, stored: &Schema, rows: &R
         let (have, to) = (have.data_type(), f.data_type());
         let wider = fg_store::schema::widen(f.name(), have, to).ok().as_ref() == Some(to);
         if have != to && have != &arrow_schema::DataType::Null && wider {
-            let ids = cx.blocks.files(tables::widen_ids(cx.catalog, t).await?).await?;
-            tables::widen(cx.store, cx.catalog, t, f.name(), to, ids).await?;
+            widen_column(cx, t, f.name(), to).await?;
             done = true;
         }
     }
     Ok(done)
+}
+
+/// Widens stored column `name` of `t` to `to`: every fragment rewritten, its ids remapped.
+pub(crate) async fn widen_column(
+    cx: &Ctx<'_>,
+    t: TableId,
+    name: &str,
+    to: &arrow_schema::DataType,
+) -> Result<()> {
+    let ids = cx.blocks.files(tables::widen_ids(cx.catalog, t).await?).await?;
+    tables::rewrite_all(cx.store, cx.catalog, t, &tables::Reshape::Cast(name, to), ids).await
 }
 
 #[cfg(test)]

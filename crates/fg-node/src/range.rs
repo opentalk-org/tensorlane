@@ -270,7 +270,7 @@ impl Range {
                 self.consume(Some(y.read)).await?;
                 let pass = self.run.as_ref().and_then(|r| r.passes.get(&0).copied()).unwrap_or(0);
                 let cursor = self.spec.streams.first().map(|s| (s.table.as_str(), pass));
-                let batch = self.chain.place(crate::stamp::typed(y.body)?, cursor)?;
+                let batch = self.chain.place(crate::stamp::typed(y.body)?, cursor, &self.spec.key)?;
                 let loc = sink.rows(batch).await?;
                 self.chain.wrote(loc);
             }
@@ -336,10 +336,10 @@ impl Range {
     /// A broken call or an error: restart after the last link, or fail the call.
     async fn failed(&mut self, e: Error, sink: &mut dyn Sink) -> Result<()> {
         self.run = None;
-        if self.spec.kind == ChainKind::Group {
-            // A rank's group restarts whole in new processes (collectives keep per-process state):
-            // the lease ends, and the coordinator relets the group up to the op's retries.
-            return Err(Error::Transient(format!("a rank of the group failed: {e}")));
+        let lost = !matches!(e, Error::Failed(_)); // a loop member's raise is its own row error
+        if self.spec.kind == ChainKind::Group || self.spec.kind == ChainKind::Loop && lost {
+            // Restarts whole, relet by the coordinator up to the op's retries (`groups::rank_failed`).
+            return Err(Error::Transient(format!("a member of the group failed: {e}")));
         }
         (self.attempts, self.ooms) = (self.attempts + 1, self.ooms + matches!(e, Error::Oom(_)) as u32);
         let user = matches!(e, Error::Failed(_));

@@ -262,7 +262,7 @@ impl Shared {
                 fleet.waiting.push_back(leases);
                 return;
             };
-            if leases.len() > 1 || world(&leases[0]) > 1 {
+            if leases.len() > 1 || world(&leases[0]) > 1 || crate::facts::writes(&leases[0]).len() > 1 {
                 fleet.groups.push(leases.iter().map(|l| l.generation).collect());
             }
             let start = u64::from_str_radix(&fg_store::auth::random_hex(8), 16).unwrap_or(0);

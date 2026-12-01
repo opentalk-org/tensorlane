@@ -18,14 +18,13 @@ use arrow_array::{UInt32Array, UInt64Array, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema};
 use fg_logic::chain::{InputDigest, link_key, state_digest};
 use fg_model::formats::Loc;
-use fg_model::ids::row_column;
-use fg_model::ids::{Domain, Key, NEG_INF, Pos};
+use fg_model::ids::{Domain, Key, NEG_INF, Pos, row_column};
 use fg_model::lease::ChainStart;
 use fg_model::part::{ChainRecord, LinkRecord, ReadSpan};
 use fg_model::record::{ChainKind, ChainStatus};
 use fg_model::{Error, Result};
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::Arc;
+use lance::deps::datafusion::arrow::compute::cast;
+use std::{collections::BTreeMap, collections::VecDeque, sync::Arc};
 
 /// Where a chain starts in this lease: `LeaseState.chains` (`ChainStart`), or a fresh start of a
 /// chain with no stored links (`Start::default()` with its call key and block).
@@ -215,10 +214,11 @@ impl Chain {
         self.spans.entry(producer).or_insert(span)
     }
 
-    /// Adds `_pos`, `__fg_h` and, when `cursor` names a stream `(table, pass)`, `_cursor` to the
-    /// records yielded; the rows land in the open link.
-    pub fn place(&mut self, body: RecordBatch, cursor: Option<(&str, u32)>) -> Result<RecordBatch> {
+    /// Adds `_id` (field `key`, else call key and position), `_pos`, `__fg_h` and, when `at` names
+    /// a stream `(table, pass)`, `_cursor` to the records yielded; the rows land in the open link.
+    pub fn place(&mut self, body: RecordBatch, at: Option<(&str, u32)>, key: &str) -> Result<RecordBatch> {
         let n = body.num_rows();
+        let keyed = body.column_by_name(key).map(|k| cast(k, &DataType::Utf8)).transpose()?;
         let (mut stamps, mut pos) = (FixedSizeBinaryBuilder::with_capacity(n, 16), vec![]);
         for _ in 0..n {
             let prefix = match self.bucket {
@@ -235,19 +235,22 @@ impl Chain {
             !(["_id", "_pos", "_cursor", "_rowaddr"].contains(&f.name().as_str())
                 || (f.name().starts_with("__fg") && f.name() != "__fg_type"))
         };
-        let at: Vec<usize> = (0..body.num_columns()).filter(|i| own(&body.schema().fields()[*i])).collect();
-        let body = body.project(&at)?;
+        let kept: Vec<usize> = (0..body.num_columns()).filter(|i| own(&body.schema().fields()[*i])).collect();
+        let body = body.project(&kept)?;
         let (mut fields, mut cols) = (body.schema().fields().to_vec(), body.columns().to_vec());
         let mut add = |name: &str, col: ArrayRef| {
             fields.push(Arc::new(Field::new(name, col.data_type().clone(), false)));
             cols.push(col);
         };
         let id = |p: &Pos| p.0.iter().map(i64::to_string).collect::<Vec<_>>().join(".");
-        let ids = pos.iter().map(|p| Some(format!("{}/{}", self.call_key, id(p))));
+        let given = |j: usize| keyed.as_ref().map(|k| k.as_string::<i32>()).filter(|k| k.is_valid(j));
+        let ids = pos.iter().enumerate().map(|(j, p)| {
+            Some(given(j).map_or_else(|| format!("{}/{}", self.call_key, id(p)), |k| k.value(j).into()))
+        });
         add("_id", Arc::new(arrow_array::StringArray::from_iter(ids)));
         add("_pos", Arc::new(Pos::to_arrow(&pos)));
         add("__fg_h", Arc::new(stamps.finish()));
-        if let Some((table, pass)) = cursor {
+        if let Some((table, pass)) = at {
             let Some(DataType::Struct(f)) = row_column("_cursor") else { unreachable!("a struct column") };
             let mut tables = StringBuilder::new();
             (0..n).for_each(|_| tables.append_value(table));

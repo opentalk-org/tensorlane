@@ -165,7 +165,7 @@ pub fn field_of(column: &str, text: Option<&str>) -> Result<Field> {
 
 /// `schema` with the field of `c` (a fragment's column) given `c`'s type when that type widens the
 /// stored one: a new field (Lance maps data files by field id), so every fragment holding the old
-/// one must be among `replaced` (`compact::widen`). Another type than the stored one fails.
+/// one must be among `replaced` (`compact::rewrite_all`). Another type than the stored one fails.
 pub(crate) fn retyped(
     mut schema: lance::datatypes::Schema,
     c: &arrow_schema::Field,

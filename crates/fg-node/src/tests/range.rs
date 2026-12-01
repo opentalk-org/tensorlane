@@ -159,7 +159,7 @@ pub(crate) fn spec(retries: u32, refresh: bool) -> Spec {
     let args = one("k", Int64Array::from(vec![1]));
     let streams = vec![Stream { param: "xs".into(), table: "t".into(), id: TableId(1), columns: vec![] }];
     let (kind, value) = (ChainKind::Stream, None);
-    Spec { op, kind, streams, args, read_version: 1, value, retries, refresh }
+    Spec { op, kind, streams, args, read_version: 1, value, key: "id".into(), retries, refresh }
 }
 /// A reduce: reads every row and reports it only when it returns; counts its store reads.
 #[derive(Default)]
@@ -242,9 +242,14 @@ async fn an_edit_of_a_row_the_open_link_read_restarts_the_call_with_the_edited_r
 }
 #[tokio::test]
 async fn a_failed_rank_ends_its_lease_instead_of_retrying_in_its_process() {
+    for kind in [ChainKind::Group, ChainKind::Loop] {
+        failed_member_ends_its_lease(kind).await; // a loop's members restart together too
+    }
+}
+async fn failed_member_ends_its_lease(kind: ChainKind) {
     let (w, mut s) = (Arc::new(Worker(Mutex::default(), Some(1), 1, false)), Sunk::default());
     let mut spec = spec(3, false);
-    spec.kind = ChainKind::Group;
+    spec.kind = kind;
     let mut r = Range::new(spec, w.clone(), Start::default());
     r.feed(Event::Rows { input: 0, batch: rows(&[1]), file: FileId(101) }, &mut s).await.unwrap();
     let end = Instant::now() + Duration::from_secs(5);

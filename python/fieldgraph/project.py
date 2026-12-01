@@ -88,11 +88,11 @@ class Project:
         kinds = isinstance(source, Iterable | Table | Column | None) and isinstance(disk_cache, bool | None)
         if isinstance(source, Value) or not kinds:
             raise TypeError("a table source is rows, a Table, a Column or None; disk_cache is a bool")
-        t = self._tables.get(name)
-        if t is None or not (t._writers and (source is None or isinstance(source, Table | Column))):
-            t = self._tables[name] = Table(
-                self._conn, name=name, editable=not isinstance(source, Table | Column)
-            )
+        t, writes = self._tables.get(name), isinstance(source, Table | Column)
+        if t is None or not (writes or (t._writers and source is None)):
+            t = self._tables[name] = Table(self._conn, name=name, editable=not writes)
+        elif writes:  # a declared table given a writer stays one object: a loop's readers see it
+            t._set(_editable=False)
         options = {"store": store, "index": list(index), "doc": doc, "disk_cache": disk_cache}
         if isinstance(source, Table | Column):
             if isinstance(source, Table) and source._node is not None and source._dest is None:

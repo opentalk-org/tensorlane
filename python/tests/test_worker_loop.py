@@ -150,15 +150,20 @@ def test_worker_seeds_generators_from_the_call_seed(module, tmp_path, monkeypatc
     assert values == [random.Random(seed).random()] * 3, "a Batch call takes its first row's seed"
 
 
-def test_random_is_seeded_only_once_a_row_draws(monkeypatch):
-    # Seeding `random` costs more than a small row: a row that draws nothing pays nothing.
+def test_random_and_numpy_are_seeded_only_once_a_row_draws(monkeypatch):
+    # Seeding costs more than a small row, and numpy is always imported: a row that draws pays nothing.
     seeded = []
     monkeypatch.setattr(random, "seed", lambda *a, **k: seeded.append(a))
     monkeypatch.setattr(random.Random, "seed", lambda self, *a, **k: seeded.append(a))
+    monkeypatch.setattr(np.random, "seed", lambda *a, **k: seeded.append(a))
     for s in range(100):
         worker.seed_all(s)
     assert seeded == [], "no row drew"
     monkeypatch.undo()
+    worker.seed_all(2**40 + 7)
+    assert np.random.random() == np.random.RandomState(7).random()
+    worker.seed_all(2**40 + 7)
+    assert np.random.mtrand._rand.random() == np.random.RandomState(7).random(), "used as an object"
     worker.seed_all(7)
     drawn = random.random(), random.randrange(10**9), random.choice(range(100)), random.randbytes(4)
     r = random.Random(7)

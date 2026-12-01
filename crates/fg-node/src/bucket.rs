@@ -365,8 +365,8 @@ pub(crate) struct Spec {
     /// One row of the other arguments.
     pub args: RecordBatch,
     pub read_version: u64,
-    /// The Value a returning call stores, if any.
-    pub value: Option<String>,
+    pub value: Option<String>, // the Value a returning call stores, if any
+    pub key: String,           // `key=`: the yielded field taken as `_id`
     pub retries: u32,
     /// `refresh=` names the op: the first stored link is recomputed, not checked for a hit.
     pub refresh: bool,

@@ -168,7 +168,10 @@ class Stream:
 
 def _seed(name: str) -> None:
     if name == "numpy":
-        sys.modules["numpy"].random.seed(_current[0] % 2**32)
+        npr = sys.modules["numpy"].random
+        if "numpy" not in _PENDING:
+            _PENDING["numpy"] = _lazy(npr.mtrand, "_rand", [npr, npr.mtrand])
+        _PENDING["numpy"][0] = _current[0] % 2**32
     elif name == "torch":
         sys.modules["torch"].manual_seed(_current[0])
 
@@ -197,51 +200,34 @@ class _SeedAtImport(importlib.abc.MetaPathFinder):
 _HOOK = _SeedAtImport()
 
 
-class _Lazy(random.Random):
-    """The global `random`, seeded at its first draw after `seed_all` (seeding costs more than a
-    small row): the same draws as when seeded at once."""
+def _lazy(module, attr: str, modules) -> list:
+    """`module.<attr>`, a global generator whose bound methods are functions of `modules`, made
+    one seeded at its first use after `seed_all` (seeding costs more than a small row): the same
+    draws as seeded at once. Returns its pending seed, `[seed or None]`."""
+    pending, old = [None], getattr(module, attr)
+    kind = type(old)
 
-    pending = None
+    class Lazy(kind):
+        def __getattribute__(self, name):
+            if pending[0] is not None:
+                seed, pending[0] = pending[0], None
+                kind.seed(self, seed)
+            return super().__getattribute__(name)
 
-    def _now(self):
-        if self.pending is not None:
-            seed, self.pending = self.pending, None
-            super().seed(seed)
-
-    def random(self):
-        self._now()
-        return super().random()
-
-    def getrandbits(self, k):
-        self._now()
-        return super().getrandbits(k)
-
-    def randbytes(self, n):
-        self._now()
-        return super().randbytes(n)
-
-    def getstate(self):
-        self._now()
-        return super().getstate()
-
-    def seed(self, a=None, version=2):
-        self.pending = None
-        super().seed(a, version)
-
-    def setstate(self, state):
-        self.pending = None
-        super().setstate(state)
+    new = Lazy()
+    for m in modules:
+        for k, f in list(vars(m).items()):
+            if getattr(f, "__self__", None) is old:
+                setattr(m, k, lambda *a, _k=k, **kw: getattr(new, _k)(*a, **kw))
+    setattr(module, attr, new)
+    return pending
 
 
-_RANDOM = _Lazy()
-for _name in dir(random):  # the module's functions are the bound methods of its one instance
-    if getattr(getattr(random, _name), "__self__", None) is random._inst:
-        setattr(random, _name, getattr(_RANDOM, _name))
-random._inst = _RANDOM
+_RANDOM, _PENDING = _lazy(random, "_inst", [random]), {}
 
 
 def seed_all(seed: int) -> None:
-    _current[0] = _RANDOM.pending = seed
+    _current[0] = _RANDOM[0] = seed
     for name in ("numpy", "torch"):
         if name in sys.modules:
             _seed(name)

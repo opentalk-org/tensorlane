@@ -13,7 +13,7 @@ use fg_model::record::{JobState, TableKind};
 use fg_model::wire::{Reply, Rpc};
 use fg_model::{Error, Result};
 use fg_store::sql::{self, Params};
-use fg_store::{auth::Grant, reconcile::CatalogEdit, records::Row};
+use fg_store::{auth::Grant, reconcile::CatalogEdit, records::Row, tables};
 use futures::TryStreamExt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -120,7 +120,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         Rpc::Append { table } if batches.is_empty() => reply(Reply::Write(s.write_grant(&table).await?)),
         Rpc::Append { table } => {
             let rows = crate::rows::edit_rows(s, batches).await?;
-            edit(s, &table, crate::edits::append(&cx, &table, &rows)).await
+            edit(s, &table, s.append(&cx, &table, &rows)).await
         }
         Rpc::Update { table, id } => {
             let rows = crate::rows::edit_rows(s, batches).await?;
@@ -193,12 +193,27 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
                     return Err(Error::Invalid(format!("column {table}.{new} exists or is reserved")).into());
                 }
                 match computed {
-                    // An input column: its Lance field, renamed in place at t's next version.
+                    // An input column: its Lance field, renamed in place at t's next version, after
+                    // fresh fragment ids (a crash between costs a recompute) so every reader recomputes.
                     Err(Error::NotFound(_)) if columns.contains(&old) => {
                         let _lock = s.locks.lock([t]).await;
-                        let rename = async |lance| {
-                            fg_store::tables::rename_field(&s.store, t, lance, &old, Some(&new)).await
-                        };
+                        let recipes = s.catalog.recipes(t).await?;
+                        let args = recipes.iter().map(|r| (r.column_name.as_str(), &r.args.0[..]));
+                        let kept = crate::rows::carried(args, &[old.clone(), new.clone()].into());
+                        let stale =
+                            recipes.iter().map(|r| &r.column_name).filter(|c| !kept.contains(&c.as_str()));
+                        let stale: Vec<String> = stale.cloned().collect();
+                        let ids = s.blocks.files(tables::widen_ids(&s.catalog, t).await?).await?;
+                        tables::rewrite_all(
+                            &s.store,
+                            &s.catalog,
+                            t,
+                            &tables::Reshape::Recompute(&stale),
+                            ids,
+                        )
+                        .await?;
+                        let rename =
+                            async |lance| tables::rename_field(&s.store, t, lance, &old, Some(&new)).await;
                         crate::edits::schema_edit(&s.catalog, t, rename).await?;
                         s.edited(t).await;
                     }

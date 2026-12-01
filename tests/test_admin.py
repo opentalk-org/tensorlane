@@ -91,6 +91,8 @@ def test_profile_never_changes_keys_and_explicit_workers_win(p):
     procs = "SELECT count(DISTINCT process) FROM fg.workers WHERE array_has(ops, '{}')"
     io, cpu = column(p, procs.format("io"))[0], column(p, procs.format("cpu"))[0]
     assert cpu >= 1 and io == min(128, 2 * cpu), "io: two processes per CPU; cpu: one"
+    plain = "SELECT count(DISTINCT process) FROM fg.workers WHERE name = 'python'"
+    assert column(p, plain) == [cpu], "no profile: the default placement, one process per CPU"
     # The same op under another profile keeps its key: rerun hits every cell.
     plain = column(p, key.format("plain"))
     t["a"] = fg.op(sized, name="plain", profile="io")(t.x)

@@ -269,3 +269,13 @@ def test_a_feedback_loop_defined_twice_builds_one_graph(p, monkeypatch):
         out = p.table("o", fg.op(learner, name="o")(p.table("o_p")))
     got = ir.graph_ir([out], None).decode()
     assert got.count('{"Writer":{"table"') == 2, got  # o and o_p, each once
+
+
+def test_a_loop_listed_by_any_member_includes_every_writer(p, monkeypatch):
+    monkeypatch.setattr(bind.Op, "key", lambda self, lock, ranks=1: bytes(16))
+    p._conn._rt = types.SimpleNamespace(define_writer=lambda *a: None, declare=lambda *a: None)
+    samples = p.table("samples")  # the trainer reads this object, given its writer only later
+    policy = p.table("policy", fg.op(learner, name="trainer")(samples))
+    p.table("samples", fg.op(learner, name="actor")(policy))
+    got = ir.graph_ir([policy], None).decode()
+    assert got.count('{"Writer":{"table"') == 2, got  # listing policy reaches samples' writer

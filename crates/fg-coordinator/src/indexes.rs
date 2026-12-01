@@ -205,6 +205,53 @@ pub(crate) async fn drop_writers(cx: &crate::edits::Ctx<'_>, source: &str) -> Re
     Ok(())
 }
 
+impl Shared {
+    /// Appends `rows`. Under a follow lease its fragments are named in a notice once written,
+    /// before the commit (`Notice::accepted`), so followers read them while the manifest uploads.
+    /// No part that read them commits before the append does; if the append fails, those parts
+    /// are dropped and their gens relet.
+    pub(crate) async fn append(
+        &self,
+        cx: &crate::edits::Ctx<'_>,
+        table: &str,
+        rows: &RecordBatch,
+    ) -> Result<()> {
+        let change = crate::edits::appended(cx, table, rows).await?;
+        let fragment = |f: &&fg_store::tables::FileRef| f.kind == fg_store::tables::FileKind::Fragment;
+        let early: Vec<(FileId, u64)> =
+            change.files.iter().filter(fragment).map(|f| (f.id, f.size)).collect();
+        let lost: BTreeSet<FileId> = early.iter().map(|f| f.0).collect();
+        let followed = !early.is_empty() && self.follows(change.table);
+        if followed {
+            self.intake.lock().unwrap().editing.extend(&lost);
+            self.notify(fg_model::wire::Notice {
+                accepted: vec![(change.table, early)],
+                ..Default::default()
+            });
+        }
+        let done = crate::edits::commit(cx, change).await;
+        if followed {
+            let cut = {
+                let mut intake = self.intake.lock().unwrap();
+                match done.is_ok() {
+                    true => (intake.editing.retain(|f| !lost.contains(f)), vec![]).1,
+                    false => intake.abandon(&lost),
+                }
+            };
+            for g in cut {
+                self.fence(g, crate::fence::Why::Lost).await;
+            }
+        }
+        done
+    }
+
+    /// Whether a follow lease reads table `t`.
+    pub(crate) fn follows(&self, t: TableId) -> bool {
+        let fleet = self.fleet.lock().unwrap();
+        fleet.leases.values().any(|h| h.lease.options.follow && h.lease.heads.iter().any(|i| i.1 == t))
+    }
+}
+
 #[cfg(test)]
 #[path = "tests/indexes.rs"]
 mod tests;

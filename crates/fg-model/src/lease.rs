@@ -279,6 +279,10 @@ pub struct Notice {
     /// The manifest files of the new Lance versions of followed tables (`tables::manifest_files`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub manifests: Vec<(TableId, u64, Base64)>,
+    /// Fragments of a followed table's append, written and not yet committed, with their sizes:
+    /// its follow leases read them while the commit runs (`Shared::append`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted: Vec<(TableId, Vec<(FileId, u64)>)>,
 }
 
 /// Parts of `(generation, table)` committed: up to `seq`, or `low` and the ones `above`.

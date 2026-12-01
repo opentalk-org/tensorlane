@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 /// A view whose live inputs' schemas come from their first rows when the lease starts before
 /// their first commit (a view over an output of the same job): events wait, up to `HELD` bytes,
-/// until every live input has one; an input that ends without rows reads as `_id`, `_pos`.
+/// until every live input has one; an input that ends without rows reads as `ids`.
 pub(crate) struct LazyView {
     pub(crate) tables: Vec<TableId>,
     pub(crate) pending: Option<Pending>,
@@ -33,7 +33,8 @@ pub(crate) struct LazyView {
 pub(crate) struct Pending {
     pub(crate) ctx: lance::deps::datafusion::prelude::SessionContext,
     pub(crate) sql: String,
-    pub(crate) live: Vec<(String, Option<SchemaRef>)>,
+    /// Each live input: its name, its schema once known, and its schema with no rows (`ids`).
+    pub(crate) live: Vec<(String, Option<SchemaRef>, SchemaRef)>,
     pub(crate) block: i64,
     pub(crate) spill: Spill,
     pub(crate) held: (Vec<Event>, usize),
@@ -54,7 +55,7 @@ impl LazyView {
         let Some(p) = self.pending.take_if(|p| p.live.iter().all(|l| l.1.as_ref().is_some_and(typed))) else {
             return Ok(vec![]);
         };
-        let live = p.live.into_iter().map(|(n, s)| (n, s.expect("known"))).collect();
+        let live = p.live.into_iter().map(|(n, s, _)| (n, s.expect("known"))).collect();
         let view = View::new(p.ctx.clone(), &p.sql, live, p.block, &p.spill).await?;
         let before = match p.own {
             Some(own) => Some(Before::load(&p.ctx, own, &view.stored, &p.spill).await?),
@@ -83,7 +84,7 @@ impl LazyView {
             };
             let schema = match (rows, &ev.msg) {
                 (Some(b), _) => Some(b.schema()),
-                (None, Msg::Mark(Mark::End)) => Some(ids()),
+                (None, Msg::Mark(Mark::End)) => Some(p.live[k].2.clone()),
                 _ => None,
             };
             // A column with no value yet (all NULL, `[]`, `{}`) takes the type later rows give it.
@@ -152,7 +153,7 @@ impl Driver for LazyView {
     fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             if let Some(p) = &mut self.pending {
-                p.live.iter_mut().filter(|l| l.1.is_none()).for_each(|l| l.1 = Some(ids()));
+                p.live.iter_mut().filter(|l| l.1.is_none()).for_each(|l| l.1 = Some(l.2.clone()));
                 self.replay(sink, true).await?;
             }
             self.built.as_mut().expect("built").finish(sink).await
@@ -160,9 +161,11 @@ impl Driver for LazyView {
     }
 }
 
-/// The schema of a table with no rows yet: `_id`, `_pos`.
-pub(crate) fn ids() -> SchemaRef {
-    Arc::new(Schema::new(vec![Field::new("_id", DataType::Utf8, true), Field::new("_pos", pos_type(), true)]))
+/// The schema of a table with no rows yet: `_id`, `_pos` and its computed columns, untyped.
+pub(crate) fn ids(recipes: &[fg_model::record::Recipe]) -> SchemaRef {
+    let computed = recipes.iter().map(|r| Field::new(&r.column_name, DataType::Null, true));
+    let fields = [Field::new("_id", DataType::Utf8, true), Field::new("_pos", pos_type(), true)];
+    Arc::new(Schema::new(fields.into_iter().chain(computed).collect::<Vec<_>>()))
 }
 
 /// A view as an engine driver (contracts §5.3): it reads its live inputs' edges by table id,

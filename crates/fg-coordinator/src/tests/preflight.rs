@@ -1,6 +1,6 @@
 use super::*;
 use crate::leases::VERSION;
-use fg_logic::ir::{Node, OpSpec};
+use fg_logic::ir::{Name, Node, OpSpec};
 use fg_model::ids::Key;
 
 /// `t.y = f(x)`, passing secret `api` inside a list.
@@ -42,4 +42,24 @@ fn preflight_checks() {
     let (c, _store) = rt.block_on(crate::leases::tests::coordinator());
     let err = rt.block_on(c.control(fg_model::rpc::Rpc::Run(Box::new(submit)), vec![])).unwrap_err();
     assert!(err.to_string().contains("secret \"api\"") && c.0.fleet.lock().unwrap().gens().is_empty());
+}
+
+#[test]
+fn a_rows_rank_group_waits_for_one_node_that_holds_all_its_ranks() {
+    let json = serde_json::json!({"name": "w", "ops": [{"op": "src", "graph": null}], "env": null,
+        "cpu": 1.0, "gpu": 1.0, "memory": "", "count": 2, "hosts": []});
+    let w = serde_json::from_value::<WorkerDef>(json).unwrap();
+    let stream = Param::Stream { table: "t".into(), column: None, fields: vec![] };
+    let (op, params) =
+        (OpSpec::new("src", Key([3; 16]), "python", "m:src"), [("s".to_owned(), stream)].into());
+    let (constants, over, id_field, by) = (Key::default(), None, "k".to_owned(), None);
+    let mut g = GraphSpec::default();
+    g.nodes.insert(Name::Rows("u".into()), Node::Rows { op, params, constants, over, id_field, by });
+    let one = Offer { cpu: 8.0, gpu: 1.0, memory: 8 << 30, labels: vec![], version: VERSION.into() };
+    let facts = Facts { secrets: Default::default(), nodes: vec![one.clone(), one] };
+    let found = check(&g, &[w], &facts, VERSION, |_| true);
+    assert!(
+        matches!(&found[..], [Finding::Wait(w, why)] if w == "w" && why.starts_with("gpu: needs 2")),
+        "its ranks share one node: {found:?}"
+    );
 }

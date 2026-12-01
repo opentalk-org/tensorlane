@@ -31,17 +31,8 @@ async fn cover(s: &Shared) {
         sample: None,
         recipe: fg_logic::keys::recipe_key(&op_key, &[0; 16], &fg_logic::keys::binding([&x])),
     }];
-    let advance = Advance {
-        table: t,
-        from: Some(v),
-        to: v + 1,
-        lance: None,
-        kind: VersionKind::Job,
-        rows: 0,
-        job: None,
-        files: vec![file],
-        coverage,
-    };
+    let (from, to, kind, files) = (Some(v), v + 1, VersionKind::Job, vec![file]);
+    let advance = Advance { table: t, from, to, lance: None, kind, rows: 0, job: None, files, coverage };
     s.catalog.commit(&RoundRecord { round: 1, advances: vec![advance], ..Default::default() }).await.unwrap();
     let change = fg_store::tables::Change { table: t, files: vec![], deletes: vec![], job: None };
     s.facts.committed(&[change], &[(t, v + 1)].into());
@@ -136,7 +127,10 @@ async fn column_and_table_renames_drops_and_deletes() {
     assert!(ask(rename("y", "_id")).await.is_err(), "a system column");
     ask(rename("y", "z")).await.unwrap();
     assert_eq!(s.catalog.recipes(t).await.unwrap()[0].column_name, "z");
+    let live = async || s.catalog.files(t, s.catalog.head(t).await.unwrap().unwrap()).await.unwrap();
+    let before: Vec<FileId> = live().await.iter().map(|f| f.id).collect();
     ask(rename("x", "w")).await.unwrap(); // an input column: its Lance field, in place
+    assert!(live().await.iter().all(|f| !before.contains(&f.id)), "fresh ids: every reader of t recomputes");
     let stored = fg_store::schema::fragment_schema(&s.store, &s.catalog, t).await.unwrap().unwrap();
     assert!(stored.field_with_name("w").is_ok() && stored.field_with_name("x").is_err(), "{stored:?}");
     ask(Rpc::DeleteRecipe { table: "t".into(), column: "z".into() }).await.unwrap();

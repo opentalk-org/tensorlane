@@ -110,7 +110,13 @@ impl Gen {
 #[derive(Default)]
 pub struct Intake {
     gens: HashMap<GenId, Gen>,
+    /// Fragments of appends in commit that followers read early (`Shared::append`): uncommitted.
+    pub(crate) editing: BTreeSet<FileId>,
+    /// The newest `ABANDONED` such fragments whose append failed: a part that read one never commits.
+    abandoned: BTreeSet<FileId>,
 }
+
+const ABANDONED: usize = 4096;
 
 impl Intake {
     /// Opens the streams of a new lease's generation.
@@ -165,6 +171,36 @@ impl Intake {
         Some(g.streams.iter().map(|(t, s)| (*t, s.received)).collect())
     }
 
+    /// Drops every pending part that read one of `lost` (a fenced producer's files that will never
+    /// commit), and the later parts of its stream: they leave the frontier, so the relet redoes them.
+    /// The append of `files` failed: the parts that read them are cut now (`unread`) or on arrival.
+    pub(crate) fn abandon(&mut self, files: &BTreeSet<FileId>) -> Vec<GenId> {
+        self.editing.retain(|f| !files.contains(f));
+        self.abandoned.extend(files);
+        while self.abandoned.len() > ABANDONED {
+            self.abandoned.pop_first();
+        }
+        self.unread(files)
+    }
+
+    /// Whether `part` read the fragment of a failed append.
+    pub(crate) fn reads_abandoned(&self, part: &Part) -> bool {
+        part.deps.iter().any(|d| self.abandoned.contains(d))
+    }
+
+    /// Returns the gens it cut.
+    pub(crate) fn unread(&mut self, lost: &BTreeSet<FileId>) -> Vec<GenId> {
+        let mut cut = vec![];
+        for (g, s) in self.gens.iter_mut().flat_map(|(g, x)| x.streams.values_mut().map(move |s| (*g, s))) {
+            if let Some(i) = s.pending.iter().position(|p| p.part.deps.iter().any(|d| lost.contains(d))) {
+                s.received = s.pending[i].part.seq - 1;
+                s.pending.truncate(i);
+                cut.push(g);
+            }
+        }
+        cut
+    }
+
     pub fn fenced(&self, g_id: GenId) -> bool {
         self.gens.get(&g_id).is_some_and(|g| g.fenced)
     }
@@ -213,7 +249,9 @@ impl Intake {
     /// Whether file `id` is committed. An id no open generation holds is committed: a generation
     /// is closed only once all its parts are.
     pub fn is_committed(&self, id: FileId) -> bool {
-        let Some(g) = self.gens.values().find(|g| g.grant.holds(id)) else { return true };
+        let Some(g) = self.gens.values().find(|g| g.grant.holds(id)) else {
+            return !self.editing.contains(&id);
+        };
         g.files.above.contains(&id.0) || g.files.low.is_none_or(|l| id.0 < l)
     }
 

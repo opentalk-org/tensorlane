@@ -192,7 +192,10 @@ class _Graph:
 
     def table(self, t: Table) -> str:
         """A table's name; an unnamed op output or `Table.of` view enters under a derived one."""
-        if t.name is not None:  # with its writers: a reader of an unlisted one reads it (or is refused)
+        if t.name is not None:  # with its writers and its SQL: a reader of an unlisted one reads it
+            if t._view is not None:
+                body = {"View": {"sql": t._view, "params": _json(t._params).decode()}}
+                self.add(("View", t.name), body, t._groups)
             for source, (ref, column) in t._writers.items():
                 if ("Writer", t.name, source) not in self.nodes:  # entered first: a feedback loop ends
                     self.add(("Writer", t.name, source), {"Writer": {"column": column}}, t._groups)
@@ -226,10 +229,6 @@ class _Graph:
         name = self.table(t)
         for column, c in t._columns.items():
             self.add_column(name, column, c._node, "Stored")
-        if t._view is not None:
-            self.add(
-                ("View", name), {"View": {"sql": t._view, "params": _json(t._params).decode()}}, t._groups
-            )
         return name
 
     def target(self, t: Column | Table | Value) -> None:

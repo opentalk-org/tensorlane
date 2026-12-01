@@ -50,10 +50,18 @@ pub async fn compact(
     ids: Range<u64>,
     index: &[String],
 ) -> Result<Compacted> {
-    rewrite(store, t, v, frags, ids, index, None).await
+    rewrite(store, t, v, frags, ids, index, &Reshape::Recompute(&[])).await
 }
 
-/// `compact`, with column `cast.0` of the rows cast to `cast.1`.
+/// What a rewrite of every fragment changes besides the file ids.
+pub enum Reshape<'a> {
+    /// Column `.0` of the rows cast to `.1`.
+    Cast(&'a str, &'a DataType),
+    /// The cells of these columns not carried: they read an input that changed.
+    Recompute(&'a [String]),
+}
+
+/// `compact`, with the rows or carried cells changed by `reshape`.
 async fn rewrite(
     store: &Store,
     t: TableId,
@@ -61,7 +69,7 @@ async fn rewrite(
     frags: &[File],
     ids: Range<u64>,
     index: &[String],
-    cast: Option<(&str, &DataType)>,
+    reshape: &Reshape<'_>,
 ) -> Result<Compacted> {
     let table = OverlayTable::new(store, t, Some(v), vec![], vec![], crate::overlay::PLAIN).await?;
     let mut fragments: Vec<&File> = frags.iter().filter(|f| f.id == f.fragment).collect();
@@ -83,7 +91,7 @@ async fn rewrite(
         .map(|a| RowAddr::new(FileId(a >> 32), *a as u32))
         .collect();
     let mut data = rows.project(&(0..addr_at).collect::<Vec<_>>())?;
-    if let Some((column, to)) = cast {
+    if let Reshape::Cast(column, to) = *reshape {
         let at = data.schema().index_of(column).ctx("widen")?;
         let mut fields: Vec<Field> = data.schema().fields().iter().map(|f| f.as_ref().clone()).collect();
         fields[at] = fields[at].clone().with_data_type(to.clone());
@@ -104,7 +112,8 @@ async fn rewrite(
     cell_files.sort_by_key(|f| f.id.0);
     let runs = try_join_all(cell_files.into_iter().map(|f| cellrun_io::read_cached(store, f))).await?;
     let mut by_op: BTreeMap<(String, Key), Vec<CellRun>> = BTreeMap::new();
-    for r in &runs {
+    let dropped = |c: &String| matches!(reshape, Reshape::Recompute(cs) if cs.contains(c));
+    for r in runs.iter().filter(|r| !dropped(&r.column)) {
         by_op.entry((r.column.clone(), r.op_key)).or_default().push(CellRun::clone(r));
     }
     let mut cells = vec![];
@@ -127,16 +136,16 @@ async fn rewrite(
     Ok(Compacted { written, replaced: frags.iter().map(|f| f.id).collect() })
 }
 
-/// Widens column `column` of `t` to `to` in one version: each live fragment is rewritten, one at a
-/// time, with the column cast and its cells and key-map runs carried (as `compact` does), and the
-/// round retires every old fragment, so the commit can give the field its wider type (`commit`).
-/// Takes its file ids from `ids`, `widen_ids` of them.
-pub async fn widen(
+/// Rewrites every live fragment of `t` in one version, one at a time, with its cells and key-map
+/// runs carried (as `compact` does) and new file ids from `ids` (`widen_ids` of them); the round
+/// retires every old fragment. `Cast` widens a column (the commit gives the field its wider type);
+/// `Recompute` serves an input renamed in place, which reads other values under the same name:
+/// every reader of `t` (keyed by its fragment ids) and each named column recomputes.
+pub async fn rewrite_all(
     store: &Store,
     catalog: &Catalog,
     t: TableId,
-    column: &str,
-    to: &DataType,
+    reshape: &Reshape<'_>,
     ids: Range<u64>,
 ) -> Result<()> {
     let head = catalog.head_row(t).await?.ok_or_else(|| Error::NotFound(format!("table {}", t.0)))?;
@@ -148,13 +157,13 @@ pub async fn widen(
     for f in files.iter().filter(|f| f.id == f.fragment) {
         let group: Vec<File> = files.iter().filter(|g| g.fragment == f.id).cloned().collect();
         let n = need(&group);
-        let done = rewrite(store, t, v, &group, next..next + n, &index, Some((column, to))).await?;
+        let done = rewrite(store, t, v, &group, next..next + n, &index, reshape).await?;
         next += n;
         written.extend(done.written);
         retired.extend(done.replaced.into_iter().map(|r| (t, r)));
     }
     if next > ids.end {
-        return Err(Error::Invalid(format!("widen took ids up to {next}, past {ids:?}")));
+        return Err(Error::Invalid(format!("a rewrite took ids up to {next}, past {ids:?}")));
     }
     let change = Change { table: t, files: written, deletes: vec![], job: None };
     crate::commit::commit_with(
@@ -166,7 +175,7 @@ pub async fn widen(
     .await
 }
 
-/// The file ids `widen` of `t` takes: per fragment, one per `TARGET` rows and one per cell run.
+/// The file ids `rewrite_all` of `t` takes: per fragment, one per `TARGET` rows and one per cell run.
 pub async fn widen_ids(catalog: &Catalog, t: TableId) -> Result<u64> {
     let Some(head) = catalog.head(t).await? else { return Ok(0) };
     Ok(need(&catalog.files(t, head).await?))

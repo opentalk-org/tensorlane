@@ -108,6 +108,18 @@ async fn a_row_or_value_op_has_a_progress_row() {
     assert_eq!(op.iter().collect::<Vec<_>>(), [Some("total")]);
 }
 
+#[tokio::test]
+async fn a_value_reading_no_table_runs_in_its_ops_hidden_table() {
+    let (c, _s) = crate::leases::tests::coordinator().await;
+    let mut g = fg_logic::ir::GraphSpec::default();
+    g.value("v", &fg_logic::ir::OpSpec::new("const", Key([9; 16]), "python", "m:const"), &[]);
+    let submit = fg_model::rpc::Submit { ir: g.encode(), ..Default::default() };
+    let run = c.control(fg_model::rpc::Rpc::Run(Box::new(submit)), vec![]).await;
+    assert!(matches!(run.unwrap().reply, fg_model::rpc::Reply::Job(_)), "the value runs");
+    let hidden = format!("_{}", Key([9; 16]));
+    assert!(c.0.catalog.table_id(&hidden).await.unwrap().is_some(), "in table {hidden}");
+}
+
 #[test]
 fn a_live_reader_is_granted_before_its_writer() {
     use fg_model::ids::{GenId, TableId};

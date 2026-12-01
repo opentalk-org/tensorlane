@@ -240,6 +240,9 @@ async fn step(
             let mut schema = Schema::try_from(first.schema.as_ref()).ctx("schema")?;
             for f in &fragments[1..] {
                 schema = schema.merge(&extra(&schema, f)).ctx("schema")?;
+                for c in f.schema.fields() {
+                    schema = crate::schema::retyped(schema, c, &[])?; // a `Null` column takes a type
+                }
             }
             relax(&mut schema, &fragments);
             schema.set_field_id(None);
@@ -370,18 +373,13 @@ async fn widened(
 }
 
 fn data_file(table: &Schema, f: &FileRef) -> Result<Fragment> {
-    // The file's own columns, in its order, under the table's field ids: a fragment may hold a
-    // subset of the table's (the others read null, as Lance reads a field no data file covers),
-    // and a column it holds untyped (all null) maps to no field, so it reads null in any type.
-    let mut own = Schema::try_from(f.schema.as_ref()).ctx("schema")?;
-    for c in &mut own.fields {
-        let t = table.field(&c.name).ok_or_else(|| Error::Invalid(format!("no field {}", c.name)))?;
-        match c.data_type() {
-            arrow_schema::DataType::Null => c.id = -2,
-            _ => crate::schema::keep_ids(c, t, &mut 0),
-        }
-    }
-    let (fields, columns) = lance_file::versions::data_file_columns(VERSION, &own);
+    // The file's own columns, in its order: a fragment may hold a subset of the table's (the
+    // others read null, as Lance reads a field no data file covers).
+    let names: Vec<&str> = f.schema.fields().iter().map(|c| c.name().as_str()).collect();
+    let mut table = table.project(&names).ctx("schema")?;
+    table.fields.sort_by_key(|c| names.iter().position(|n| *n == c.name));
+    let table = &table;
+    let (fields, columns) = lance_file::versions::data_file_columns(VERSION, table);
     let name = f.path.filename().expect("file paths have names");
     let data = DataFile::new(name, fields, columns, VERSION, NonZero::new(f.size), None);
     let mut fragment = Fragment::new(f.id.0);

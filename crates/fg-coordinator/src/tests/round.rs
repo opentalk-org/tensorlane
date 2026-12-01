@@ -103,6 +103,10 @@ fn a_part_wider_than_its_column_waits_for_the_column_to_widen() {
         [((GenId(1), TableId(1)), vec![frag(1, Float64)]), ((GenId(2), TableId(1)), vec![frag(2, Int64)])];
     let mixed = plan(&two, |_| JobId(1), &Hits::new(), &Stored::new());
     assert_eq!((mixed.keep, mixed.failed), (vec![0, 1], vec![]), "the ints commit first, whatever the order");
+    let mut both = frag(1, Int64);
+    both.part.files.extend(frag(2, Float64).part.files);
+    let both = plan(&[((GenId(1), TableId(1)), vec![both])], |_| JobId(1), &Hits::new(), &Stored::new());
+    assert!(both.failed[0].1.contains("a part writes column v in two types"), "{:?}", both.failed);
     let narrow = [((GenId(1), TableId(1)), vec![frag(1, Int64)])];
     let late = plan(&narrow, |_| JobId(1), &Hits::new(), &stored(Float64));
     assert!(late.failed[0].1.contains("column v is Float64; the part writes Int64"), "{:?}", late.failed);

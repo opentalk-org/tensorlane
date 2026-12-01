@@ -243,6 +243,17 @@ def test_column_rename_and_delete(p, tmp_path):
     assert sorted(p.sql("SELECT * FROM t").to_arrow().column_names) == ["_id", "dd", "id", "x"]
 
 
+def test_an_input_rename_recomputes_its_readers_and_theirs(p):
+    t = p.table("t", [{"id": "a", "x": 1, "z": 10}])
+    t["o"] = fg.op(double)(t.x)
+    t["q"] = fg.op(double, name="quadruple")(t.o)
+    assert p.run(t.o, t.q).wait(30).status == "succeeded"
+    for old, new in (("x", "y"), ("z", "x"), ("y", "z")):  # swaps x and z
+        t.rename(old, new)
+    assert p.run(t.o, t.q).wait(30).status == "succeeded"
+    assert p.sql("SELECT x, z, o, q FROM t").to_pylist() == [{"x": 10, "z": 1, "o": 20, "q": 40}]
+
+
 def test_project_rename_and_drop(p):
     p.table("t", [{"id": "a", "x": 1}])
     u = p.rename("t", "u")

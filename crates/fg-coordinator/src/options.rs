@@ -269,10 +269,12 @@ impl crate::Shared {
         Ok(heads.filter(|h| editable(h.0)).collect())
     }
 
-    /// The output table of `names`: a view's or writers' is created on first use; a column's or a
-    /// value's input exists.
-    pub(crate) async fn output(&self, table: &str, names: &[Name]) -> Result<TableId> {
-        match names.iter().find(|n| !matches!(n, Name::Column { .. } | Name::Value(_))) {
+    /// The output table of `names`: a view's, writers' or a value's own (it reads none) is created
+    /// on first use; a column's or a value's input exists.
+    pub(crate) async fn output(&self, table: &str, names: &[Name], graph: &GraphSpec) -> Result<TableId> {
+        let own =
+            |n: &Name| matches!(graph.nodes.get(n), Some(v @ Node::Value { .. }) if v.streams().is_empty());
+        match names.iter().find(|n| !matches!(n, Name::Column { .. } | Name::Value(_)) || own(n)) {
             Some(Name::View(_)) => self.catalog.table(table, TableKind::View).await,
             Some(_) => self.catalog.table(table, TableKind::Op).await,
             None => self.table(table).await,

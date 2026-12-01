@@ -81,14 +81,22 @@ pub fn check(
             "secret {name:?} is not set, or does not open with this cluster's key"
         )));
     }
+    // A rows op's `count=N` ranks share one lease, so one node holds them all (`groups`).
+    let ranked = graph.nodes.values().filter_map(|n| match n {
+        fg_logic::ir::Node::Rows { op, by: None, .. } if !n.streams().is_empty() => Some(op.name.as_str()),
+        _ => None,
+    });
+    let ranked: BTreeSet<&str> = ranked.collect();
     for w in workers {
-        let fit = facts.nodes.iter().any(|n| fits(n, std::slice::from_ref(w), Procs::One, version));
+        let procs =
+            if w.ops.iter().any(|l| ranked.contains(l.op.as_str())) { Procs::Count } else { Procs::One };
+        let fit = facts.nodes.iter().any(|n| fits(n, std::slice::from_ref(w), procs, version));
         match (fit, facts.nodes.is_empty()) {
             (true, _) => {}
             (false, true) => {
                 out.push(Finding::Warn(format!("no node is connected yet to run worker {:?}", w.name)))
             }
-            (false, false) => out.push(match short(&facts.nodes, w, version) {
+            (false, false) => out.push(match short(&facts.nodes, w, procs, version) {
                 Some(why) => Finding::Wait(w.name.clone(), why),
                 None => Finding::Fail(format!(
                     "worker {:?} needs cpu {}, gpu {}, memory {:?}, hosts {:?}: no node has that",
@@ -106,12 +114,12 @@ pub fn check(
 }
 
 /// Why no node that may run `w` holds it, or `None` when no node may run it (hosts, version).
-fn short(nodes: &[Offer], w: &WorkerDef, version: &str) -> Option<String> {
+fn short(nodes: &[Offer], w: &WorkerDef, procs: Procs, version: &str) -> Option<String> {
     let may: Vec<&Offer> = nodes.iter().filter(|n| admits(n, std::slice::from_ref(w), version)).collect();
     let most = |f: fn(&Offer) -> f64| {
         may.iter().map(|o| f(o)).fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))))
     };
-    let (cpu, gpu, memory) = need(std::slice::from_ref(w), 1);
+    let (cpu, gpu, memory) = need(std::slice::from_ref(w), procs.most());
     let gb = |b: f64| format!("{:.1}GB", b / 1e9);
     match (most(|o| o.memory as f64)?, memory) {
         (m, Some(need)) if need as f64 > m => {

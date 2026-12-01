@@ -153,14 +153,14 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken) -> Result<(Hi
     Ok((out, read))
 }
 
+/// A round's type verdict: failed jobs, parts that wait `(stream, index)`, columns to widen.
+type Types = (Vec<(JobId, String)>, Vec<(usize, usize)>, Widen);
+
 /// The jobs failed by type validation, with the evidence; a `Null` (in `[]`) takes the other type.
-fn types<'a>(
-    parts: &[(usize, usize, JobId, &'a Part)],
-    stored: &Stored,
-) -> (Vec<(JobId, String)>, Vec<(usize, usize)>, Widen) {
-    let mut seen: BTreeMap<TableId, Schema> = BTreeMap::new();
-    let (mut failed, mut defer, mut widen) = (vec![], vec![], vec![]);
-    let name = fg_store::schema::type_name;
+/// A fragment column wider than the stored one waits for its widen; wider than another part's of
+/// the round, for the next round. A part writes each column in one type (`Publisher::rows`).
+fn types<'a>(parts: &[(usize, usize, JobId, &'a Part)], stored: &Stored) -> Types {
+    let (mut seen, mut failed, mut defer, mut widen) = (BTreeMap::new(), vec![], vec![], vec![]);
     let wider = |h: Option<&DataType>, f: &Field| {
         let t = f.data_type();
         h.is_some_and(|h| {
@@ -170,36 +170,35 @@ fn types<'a>(
     };
     let fragments =
         |p: &'a Part| p.files.iter().flat_map(|f| &f.columns).filter_map(|(n, t)| value_type(n, t).ok());
-    // Each fragment column's narrowest type this round: wider parts wait for the next round.
-    let mut low: BTreeMap<(TableId, String), DataType> = BTreeMap::new();
-    for (_, _, _, p) in parts {
-        for f in fragments(p) {
-            let low = low.entry((p.table, f.name().clone())).or_insert_with(|| f.data_type().clone());
-            if wider(Some(f.data_type()), &f.clone().with_data_type(low.clone())) {
-                *low = f.data_type().clone();
-            }
+    let mut low: BTreeMap<(TableId, String), Field> = BTreeMap::new();
+    for (key, f) in parts.iter().flat_map(|p| fragments(p.3).map(|f| ((p.3.table, f.name().clone()), f))) {
+        let low = low.entry(key).or_insert(f.clone());
+        if wider(Some(f.data_type()), low) {
+            *low = f;
         }
     }
     for &(s, i, job, p) in parts {
-        let (mut late, mut why) = (false, None);
-        for f in fragments(p) {
-            let have =
-                stored.get(&p.table).and_then(|s| s.field_with_name(f.name()).ok()).map(|h| h.data_type());
-            late |= wider(low.get(&(p.table, f.name().clone())), &f);
-            if wider(have, &f) {
-                late = true;
-                widen.push((job, p.table, f.clone()));
-            } else if let Some(h) =
-                have.filter(|h| name(h) != name(f.data_type()) && commit::filled(h, f.data_type()).is_none())
-            {
-                why = Some(format!("column {} is {h}; the part writes {}", f.name(), f.data_type()));
-            }
-        }
+        let have = |f: &Field| stored.get(&p.table)?.field_with_name(f.name()).ok().map(|h| h.data_type());
+        let (name, of) = (fg_store::schema::type_name, |f: &Field| low.get(&(p.table, f.name().clone())));
+        let two = |f: &Field| fragments(p).any(|g| g.name() == f.name() && g.data_type() != f.data_type());
+        let differ = |f: &Field| {
+            let (h, t) = (have(f), f.data_type());
+            h.is_some_and(|h| !wider(Some(h), f) && name(h) != name(t) && commit::filled(h, t).is_none())
+        };
+        let why = fragments(p).find(two).map(|f| format!("a part writes column {} in two types", f.name()));
+        let why = why.or_else(|| {
+            fragments(p).find(differ).map(|f| {
+                format!("column {} is {}; the part writes {}", f.name(), have(&f).unwrap(), f.data_type())
+            })
+        });
         if let Some(why) = why {
             failed.push((job, why));
             continue;
         }
-        if late {
+        let late: Vec<Field> =
+            fragments(p).filter(|f| wider(have(f), f) || wider(of(f).map(|l| l.data_type()), f)).collect();
+        widen.extend(late.iter().filter(|f| wider(have(f), f)).map(|f| (job, p.table, f.clone())));
+        if !late.is_empty() {
             defer.push((s, i));
             continue;
         }
@@ -214,7 +213,7 @@ fn types<'a>(
             }
         };
         let files: BTreeSet<&String> = p.files.iter().flat_map(|f| f.columns.iter().map(|c| &c.0)).collect();
-        let before = seen.entry(p.table).or_insert_with(Schema::empty);
+        let before: &mut Schema = seen.entry(p.table).or_insert_with(Schema::empty);
         match fg_store::schema::merged(before, &schema, &files) {
             Ok(merged) => *before = merged,
             Err(why) => failed.push((job, why)),
@@ -248,7 +247,7 @@ pub struct Plan {
     pub keep: Vec<usize>,
     pub failed: Vec<(JobId, String)>,
     pub deletes: BTreeMap<TableId, Vec<RowAddr>>,
-    /// Stored columns widened after the commit (`compact::widen`), for parts that wait on them.
+    /// Stored columns widened after the commit (`compact::rewrite_all`), for parts that wait on them.
     pub widen: Widen,
 }
 

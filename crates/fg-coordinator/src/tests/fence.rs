@@ -183,3 +183,47 @@ async fn a_failed_start_records_its_failure_or_says_it_could_not() {
     assert!(e.contains("was not sent") && !e.contains("not recorded"), "{e}");
     assert_ne!(c.0.catalog.head(t).await.unwrap(), head, "the failure row is in fg.errors");
 }
+
+#[tokio::test]
+async fn a_part_that_read_an_append_which_then_fails_is_dropped_and_relet() {
+    // A follow lease reads a client append once it is accepted (`Notice::accepted`), before it
+    // commits. The append's job then fails: the lease's part must never commit, and its work is relet.
+    let (c, _store) = coordinator().await;
+    run(&c).await;
+    let n = node(&c).await;
+    let (lease_stream, l) = lease(&n).await;
+    let append = c.control(Rpc::Append { table: "t".into() }, vec![]).await.unwrap().reply;
+    let fg_model::wire::Reply::Write(w) = append else { panic!("a write grant") };
+    let (client, link) = fg_link::pair(fg_link::Carrier::Mem(fg_link::Faults::default())).await.unwrap();
+    let served = c.clone();
+    tokio::spawn(async move { served.serve_client(client, None).await });
+    let writer = link.open(&format!("publish/{}/{}", w.generation.0, w.table.0)).await.unwrap();
+    // Its fragment, held from committing by a pack whose PUT never lands.
+    let x =
+        serde_json::to_string(&arrow_schema::Field::new("x", arrow_schema::DataType::Int64, true)).unwrap();
+    let (f, columns) = (FileId(w.ids.start), vec![("x".into(), x)]);
+    let file = fg_model::part::DataFile { id: f, rows: 1, size: 1, tail: 0..1, columns, extra: vec![] };
+    let (generation, table, pending) = (w.generation, w.table, vec![FileId(w.ids.start + 1)]);
+    let held = Part { generation, table, seq: 1, files: vec![file], pending, ..Part::default() };
+    writer.send(Msg::Part(Box::new(held))).await.unwrap();
+    let received = async |g| c.0.intake.lock().unwrap().received(g).values().any(|s| *s == 1);
+    fg_testkit::eventually(std::time::Duration::from_secs(5), async || received(generation).await).await;
+    // The lease's part read it live.
+    let publish = n.open(&format!("publish/{}/{}", l.generation.0, l.table.0)).await.unwrap();
+    let derived = Part { generation: l.generation, table: l.table, seq: 1, deps: vec![f], ..Part::default() };
+    publish.send(Msg::Part(Box::new(derived))).await.unwrap();
+    fg_testkit::eventually(std::time::Duration::from_secs(5), async || received(l.generation).await).await;
+    let tag = *c.0.writers.lock().unwrap().get(&generation).expect("a writer");
+    c.0.fail(tag, "the append failed in its round".into()).await;
+    let fence = tokio::time::timeout(std::time::Duration::from_secs(5), lease_stream.recv()).await.unwrap();
+    let Ok(Some(Msg::Fence(fence))) = fence else { panic!("the reader is fenced") };
+    assert_eq!(fence.generation, l.generation);
+    // Rounds go on; the part never commits (no Ack), and the lease's work is relet.
+    let relet = tokio::time::timeout(std::time::Duration::from_secs(5), lease(&n)).await.expect("a relet");
+    assert!(relet.1.generation > l.generation && relet.1.work == l.work, "its work is relet");
+    let ack = tokio::time::timeout(std::time::Duration::from_millis(500), publish.recv()).await;
+    assert!(
+        !matches!(ack, Ok(Ok(Some(Msg::Ack { .. })))),
+        "the part that read the failed append committed: {ack:?}"
+    );
+}

@@ -15,9 +15,10 @@ use crate::round::Trigger;
 use fg_logic::fence::{Dep, Producer, cascade};
 use fg_logic::ir::LeaseIr;
 use fg_model::Result;
+use fg_model::ids::FileId;
 use fg_model::ids::{GenId, JobId};
 use fg_model::wire::{Fence, Lease, Msg, Notice, Work};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -52,12 +53,15 @@ impl Shared {
     /// readers of its files beyond its frontier. The group, and the job's own gens under a cancel,
     /// share `why`; other readers are lost and relet.
     pub(crate) async fn fence(&self, g: GenId, why: Why) {
-        for (h, why) in self.cascade(g, why) {
+        let (reached, lost) = self.cascade(g, why);
+        self.intake.lock().unwrap().unread(&lost); // they are fenced with the cascade
+        for (h, why) in reached {
             self.fence_one(h, why).await;
         }
     }
 
-    fn cascade(&self, g: GenId, why: Why) -> Vec<(GenId, Why)> {
+    /// The gens fenced with `g`, and the files of theirs beyond their frontiers that others read.
+    fn cascade(&self, g: GenId, why: Why) -> (Vec<(GenId, Why)>, BTreeSet<FileId>) {
         let deps = self.intake.lock().unwrap().deps();
         let (deps, groups) = {
             let fleet = self.fleet.lock().unwrap();
@@ -77,9 +81,11 @@ impl Shared {
         };
         let job = intake.job(g);
         let kin = |h: GenId| groups.iter().any(|m| m.contains(&g) && m.contains(&h));
-        let reached = cascade(&[g], &deps, &groups, within).into_iter();
+        let reached = cascade(&[g], &deps, &groups, within);
+        let lost = deps.iter().filter(|d| reached.contains(&d.producer) && d.kind == Producer::Block);
+        let lost = lost.filter(|d| !within(d.producer, d.file)).map(|d| d.file).collect();
         let same = |h: GenId| h == g || kin(h) || (why == Why::Cancel && intake.job(h) == job);
-        reached.map(|h| (h, if same(h) { why } else { Why::Lost })).collect()
+        (reached.into_iter().map(|h| (h, if same(h) { why } else { Why::Lost })).collect(), lost)
     }
 
     /// Fences one gen once; later calls do nothing.

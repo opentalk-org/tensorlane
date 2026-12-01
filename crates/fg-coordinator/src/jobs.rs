@@ -252,15 +252,19 @@ impl Shared {
             facts::plan(&self.store, &self.catalog, &self.facts, &submit.ir, Some(&submit.options)).await?;
         let mut outputs: BTreeMap<String, Vec<Name>> = BTreeMap::new();
         for name in &plan.selection.run {
-            // A value (N→1) runs in the lease of the table it reads.
-            let reads = || plan.graph.nodes.get(name)?.streams().first().copied();
-            let table = fg_logic::loops::output_table(&plan.graph, name).or_else(reads);
+            // A value (N→1) runs in the lease of the table it reads, else in its op's hidden table.
+            let reads = |n: &Node| match n {
+                Node::Value { op, .. } if n.streams().is_empty() => Some(format!("_{}", op.op_key)),
+                n => n.streams().first().map(|t| t.to_string()),
+            };
+            let table = fg_logic::loops::output_table(&plan.graph, name).map(String::from);
+            let table = table.or_else(|| reads(plan.graph.nodes.get(name)?));
             let table = table.ok_or_else(|| Error::Invalid(format!("{name:?} reads no table")))?;
-            outputs.entry(table.to_owned()).or_default().push(name.clone());
+            outputs.entry(table).or_default().push(name.clone());
         }
         let (mut targets, mut ops) = (vec![], BTreeMap::new());
         for (table, names) in outputs {
-            let t = self.output(&table, &names).await?;
+            let t = self.output(&table, &names, &plan.graph).await?;
             for n in &names {
                 if let (Name::View(_), Some(Node::View { sql, params })) = (n, plan.graph.nodes.get(n)) {
                     self.stored_view(t, &table, sql, params).await?;
@@ -354,10 +358,8 @@ impl Shared {
             }
             let mut env = facts::env(&plan.graph, &names, submit);
             if let Some(hash) = &env.bundle {
-                let at = self.blob_at(hash).await?;
-                env.bundle_at = Some(
-                    at.ok_or_else(|| Error::Invalid(format!("bundle {hash} was not sent with the run")))?,
-                );
+                let missing = || Error::Invalid(format!("bundle {hash} was not sent with the run"));
+                env.bundle_at = Some(self.blob_at(hash).await?.ok_or_else(missing)?);
             }
             let inputs = facts::live_inputs(plan, &names, &outputs, t);
             let options = (&self.store, &self.catalog, t, &submit.options);
