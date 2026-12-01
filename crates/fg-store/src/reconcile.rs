@@ -9,9 +9,11 @@
 //! Restore never adopts uncommitted files: when the catalog itself is lost, rounds since the
 //! last snapshot that added only cell runs (O-D1, no manifest) are recomputed on the next run,
 //! while a live SQLite or Postgres catalog keeps them. Also not recovered: chains, links, values
-//! and packs of lost rounds; the catalog rows of tables created after the snapshot (their
-//! directories are orphaned, their ids never reused). Files adopted from manifests carry no op
-//! key, coverage or key-map tail until compaction.
+//! and packs of lost rounds. Catalog changes are replayed: each manifest holds its round's edits
+//! of its table (`fg.catalog`: table rows on create, rename and drop, recipes, ops, removed and
+//! renamed columns), applied with the round's adoption, in round order. A table without them is
+//! orphaned, its id never reused. Files adopted from manifests carry no op key, coverage or
+//! key-map tail until compaction.
 
 use crate::Ctx;
 use crate::catalog::{Advance, Catalog, RoundRecord, on};
@@ -21,7 +23,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use fg_model::Result;
 use fg_model::ids::{FileId, JobId, TableId};
-use fg_model::record::{File, VersionKind};
+use fg_model::record::{File, Recipe, Table, VersionKind};
 
 use lance::table::format::{Fragment, Manifest};
 use lance_table::io::commit::{ManifestNamingScheme, write_manifest_file_to_path};
@@ -31,6 +33,80 @@ use object_store::path::Path;
 use sqlx::query;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// A catalog change a commit records in the manifest of the table it changes (`fg.catalog`,
+/// contracts §8 decision 16), applied in the commit's catalog transaction and replayed here.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum CatalogEdit {
+    /// The table's row: on create, rename, and drop (its `dropped` set, a tombstone).
+    Table(Table),
+    Recipe(Recipe),
+    /// An op a recipe of the table names.
+    Op(fg_model::fleet::Op),
+    /// `del t[column]`, at `at`: no current recipe and no coverage.
+    RemoveRecipe {
+        column: String,
+        at: fg_model::record::Time,
+    },
+    /// Column `old` renamed in recipes, coverage and cell runs.
+    RenameColumn {
+        old: String,
+        new: String,
+    },
+}
+
+/// Applies `$edits` (`&[(TableId, CatalogEdit)]`) in transaction `$tx` (either backend).
+macro_rules! apply_edits {
+    ($tx:expr, $edits:expr) => {
+        for (t, e) in $edits {
+            use $crate::reconcile::CatalogEdit as E;
+            use $crate::records::{Values, bind_values, upsert};
+            let row = match e {
+                E::Table(r) => Some(bind_values!(upsert::<fg_model::record::Table, _>(), r.values())),
+                E::Recipe(r) => Some(bind_values!(upsert::<fg_model::record::Recipe, _>(), r.values())),
+                E::Op(r) => Some(bind_values!(upsert::<fg_model::fleet::Op, _>(), r.values())),
+                _ => None,
+            };
+            if let Some(q) = row {
+                q.execute(&mut *$tx).await.ctx("catalog")?;
+            }
+            if let E::RemoveRecipe { column, at } = e {
+                let removed = "UPDATE recipes SET removed = $3
+                    WHERE table_id = $1 AND column_name = $2 AND removed IS NULL";
+                sqlx::query(removed)
+                    .bind(*t)
+                    .bind(column)
+                    .bind(*at)
+                    .execute(&mut *$tx)
+                    .await
+                    .ctx("catalog")?;
+                let uncovered = "DELETE FROM coverage WHERE table_id = $1 AND column_name = $2";
+                sqlx::query(uncovered).bind(*t).bind(column).execute(&mut *$tx).await.ctx("catalog")?;
+            }
+            if let E::RenameColumn { old, new } = e {
+                for table in ["recipes", "coverage", "files"] {
+                    let sql = format!(
+                        "UPDATE {table} SET column_name = $3 WHERE table_id = $1 AND column_name = $2"
+                    );
+                    let q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(*t).bind(old).bind(new);
+                    q.execute(&mut *$tx).await.ctx("catalog")?;
+                }
+            }
+        }
+    };
+}
+pub(crate) use apply_edits;
+
+/// The edits that create table `t` as it stands, for its first manifest: its row, then the op
+/// and row of each current recipe.
+pub(crate) async fn creation(cat: &Catalog, t: TableId, recipes: &[Recipe]) -> Result<Vec<CatalogEdit>> {
+    let mut edits = vec![CatalogEdit::Table(cat.table_row(t).await?)];
+    for r in recipes {
+        edits.extend(cat.op(r.op_key).await?.map(CatalogEdit::Op));
+        edits.push(CatalogEdit::Recipe(r.clone()));
+    }
+    Ok(edits)
+}
+
 /// A Lance version of `table` past its catalog head, with what its manifest records.
 struct Past {
     table: TableId,
@@ -39,6 +115,8 @@ struct Past {
     /// `fg.tables`: how many tables the round wrote a manifest for, when recorded.
     tables: Option<usize>,
     job: Option<JobId>,
+    /// `fg.catalog`: the catalog edits of the version.
+    edits: Vec<CatalogEdit>,
     manifest: Manifest,
 }
 
@@ -59,7 +137,9 @@ async fn past(store: &Store, t: TableId, from: u64) -> Result<Vec<Past>> {
         let round = meta("fg.round").and_then(|r| r.parse().ok());
         let (tables, job) =
             (meta("fg.tables").and_then(|n| n.parse().ok()), meta("fg.job").and_then(|j| j.parse().ok()));
-        out.push(Past { table: t, version, round, tables, job, manifest });
+        let edits = meta("fg.catalog").map(serde_json::from_str).transpose();
+        let edits = edits.map_err(|e| fg_model::Error::Corrupt(format!("{path}: fg.catalog: {e}")))?;
+        out.push(Past { table: t, version, round, tables, job, edits: edits.unwrap_or_default(), manifest });
     }
     unreachable!("versions are finite")
 }
@@ -143,8 +223,11 @@ pub async fn reconcile(store: &Store, cat: &Catalog) -> Result<u64> {
             raise(&mut seen, "rounds", p.round);
             raise(&mut seen, "jobs", p.job.map(|j| j.0));
         }
-        if !known.contains(id) {
-            continue; // an orphan: its ids are reserved, its data is not adopted
+        // A table made after the snapshot is created again by its first manifest's edits;
+        // without them it is an orphan: its ids are reserved, its data not adopted.
+        let created = all.first().is_some_and(|p| p.edits.iter().any(|e| matches!(e, CatalogEdit::Table(_))));
+        if !known.contains(id) && !created {
+            continue;
         }
         let fragments = match lance {
             0 => vec![],
@@ -207,20 +290,38 @@ async fn adopt_round(
         return Ok(true);
     }
     let mut record = RoundRecord { round, ..Default::default() };
+    record.edits = r.iter().flat_map(|p| p.edits.iter().map(|e| (p.table, e.clone()))).collect();
     let mut moved = BTreeMap::new();
     for p in r {
         let from = heads[&p.table].map(|h| h.0);
-        let to = from.map_or(1, |v| v + 1);
+        let to = match from {
+            Some(v) => v + 1,
+            None => {
+                // A new table's versions continue its name's: its row goes first to find them.
+                let row =
+                    p.edits.iter().find_map(|e| if let CatalogEdit::Table(r) = e { Some(r) } else { None });
+                if cat.put(&row.into_iter().cloned().collect::<Vec<_>>()).await.is_err() {
+                    return Ok(true);
+                }
+                cat.first_version(p.table).await?
+            }
+        };
         let Some(a) = adopt(store, p, &prev[&p.table], to).await? else { return Ok(true) };
         raise(seen, &format!("blocks/{}", p.table.0), a.block.map(|b| b as u64));
-        let kind = if p.job.is_some() { VersionKind::Job } else { VersionKind::Edit };
+        let kind = match (p.job, a.files.is_empty() && a.gone.is_empty() && !p.edits.is_empty()) {
+            (_, true) => VersionKind::System,
+            (Some(_), false) => VersionKind::Job,
+            (None, false) => VersionKind::Edit,
+        };
         let (rows, lance) = (a.files.iter().map(|f| f.rows).sum(), Some(p.version));
         let (table, job, files, coverage) = (p.table, p.job, a.files, vec![]);
         record.advances.push(Advance { table, from, to, lance, kind, rows, job, files, coverage });
         record.retired.extend(a.gone.into_iter().map(|f| (p.table, f)));
         moved.insert(p.table, (to, p.version, p.manifest.fragments.to_vec()));
     }
-    cat.commit(&record).await?;
+    if cat.commit(&record).await.is_err() {
+        return Ok(true); // e.g. a replayed name clashes: stop here rather than adopt out of order
+    }
     for (t, (to, lance, fragments)) in moved {
         heads.insert(t, Some((to, lance)));
         prev.insert(t, fragments);

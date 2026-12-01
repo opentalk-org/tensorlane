@@ -72,6 +72,12 @@ fn prefixes(col: &dyn Array) -> Result<Vec<Option<[u8; 8]>>> {
     })
 }
 
+/// Whether `index=` can index a column of type `t`: the types `prefixes` orders, checked by
+/// running it, so the check and the index never disagree.
+pub fn indexable(t: &DataType) -> Result<()> {
+    prefixes(arrow_array::new_empty_array(t).as_ref()).map(|_| ())
+}
+
 /// 8-byte order-preserving prefix ‖ first 8 bytes of the value key, per row; `None` for a null.
 pub fn index_keys(col: &dyn Array) -> Result<Vec<Option<Key>>> {
     let hashes = fg_logic::keys::value_keys(col)?;
@@ -171,6 +177,11 @@ fn index_run(f: &File, column: &str) -> Option<Range<u64>> {
     let extra: Vec<TailRun> = serde_json::from_str(&f.extra).ok()?;
     let mine = |r: &TailRun| matches!(&r.map, MapKind::Index { column: c, .. } if c == column);
     extra.into_iter().find(mine).map(|r| r.range)
+}
+
+/// Whether file `f` carries an `index:` run of `column` in its tail.
+pub fn has_run(f: &File, column: &str) -> bool {
+    index_run(f, column).is_some()
 }
 
 /// Whether a lookup on `column` skips rows: it is `_id`, or some file of `files` indexes it.

@@ -81,3 +81,16 @@ async fn snapshot_holds_no_write_lock_during_upload() -> Result<()> {
     assert_eq!(names, (true, false), "the snapshot is the catalog when it started");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_forced_takeover_stops_the_old_holder_without_conditional_writes() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+    let store = Store::new(Arc::new(fs), &format!("file://{}", dir.path().display()))?;
+    let clock = FakeClock::default();
+    let a = take(&store, &clock, "a", false).await?;
+    let b = take(&store, &clock, "b", true).await?;
+    assert!(denied(a.renew().await) && denied(a.check()), "renewal reads the lock back first");
+    b.renew().await?;
+    Ok(())
+}

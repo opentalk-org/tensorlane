@@ -6,19 +6,16 @@
 //! change. An op whose every row failed fails the job; some failed rows make it partial. A job
 //! record that cannot be stored fails the job, and `wait` reports why.
 
-use crate::blocks::{Blocks, IdGrant};
+use crate::blocks::IdGrant;
 use crate::{Run, Shared, facts, preflight};
-use arrow_array::RecordBatch;
 use fg_logic::ir::{LeaseIr, Name, Node};
 use fg_logic::refuse::PlanError;
-use fg_model::ids::{FileId, JobId, Key, Pos, TableId};
+use fg_model::ids::{JobId, Key, TableId};
 use fg_model::record::{Args, File, Job, JobState, Recipe, TableKind, Time};
 use fg_model::rpc::{Submit, WorkerDef};
 use fg_model::wire::{Lease, Work};
 use fg_model::{Error, Result};
-use fg_store::tables::{self, Change};
-use fg_store::{catalog::Catalog, objstore::Store, system};
-use lance::deps::datafusion::arrow::compute::concat_batches;
+use fg_store::system;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -169,57 +166,36 @@ pub fn record(id: JobId, status: JobState, submitted: Time) -> Job {
     }
 }
 
-/// The failure records of a round's parts, `(job, Part.errors)`, as one change of the `fg.errors`
-/// dataset: one fragment, written here and committed in the round with the parts (core-model §2
-/// "Call records"). `op` names the op of a job's column. `None` when no part failed a row.
-pub async fn errors(
-    store: &Store,
-    catalog: &Catalog,
-    blocks: &Blocks,
-    parts: &[(JobId, &RecordBatch)],
-    op: impl Fn(JobId, &str) -> Option<String>,
-) -> Result<Option<Change>> {
-    let failed: Vec<&(JobId, &RecordBatch)> = parts.iter().filter(|p| p.1.num_rows() > 0).collect();
-    let Some(first) = failed.first() else { return Ok(None) };
-    let t = system::errors_table(catalog).await?;
-    let (block, time) = (blocks.block(t).await?, now());
-    let rows: Vec<RecordBatch> = failed
-        .iter()
-        .map(|(job, r)| system::error_rows(r, *job, |c| op(*job, c), block, time))
-        .collect::<Result<_>>()?;
-    let rows = concat_batches(&rows[0].schema(), &rows)?;
-    let pos: Vec<Pos> = (0..rows.num_rows() as i64).map(|i| Pos(vec![block, i])).collect();
-    let mut columns = rows.columns().to_vec();
-    columns[rows.schema().index_of("_pos")?] = Arc::new(Pos::to_arrow(&pos));
-    let rows = RecordBatch::try_new(rows.schema(), columns)?;
-    let id = FileId(blocks.files(1).await?.start);
-    let file = tables::write_fragment(store, t, id, &rows).await?;
-    Ok(Some(Change { table: t, files: vec![file], deletes: vec![], job: Some(first.0) }))
-}
-
 /// An output table of a job: the nodes writing it and the recipes they define.
-struct Target {
-    table: String,
-    t: TableId,
-    names: Vec<Name>,
+pub(crate) struct Target {
+    pub(crate) table: String,
+    pub(crate) t: TableId,
+    pub(crate) names: Vec<Name>,
     /// `(column, op key, recipe key, args)`.
-    recipes: Vec<(String, Key, Key, Args)>,
+    pub(crate) recipes: Vec<(String, Key, Key, Args)>,
+    /// The other members of its loop component: their tables and recipes, their names in `names`.
+    pub(crate) also: Vec<Target>,
 }
 
 impl Shared {
+    /// `fg.errors` and a fresh block of it, for a new gen's failure records (`Lease::errors`).
+    pub(crate) async fn errors_block(&self) -> Result<Option<(TableId, i64)>> {
+        let t = system::errors_table(&self.catalog).await?;
+        Ok(Some((t, self.blocks.block(t).await?)))
+    }
+
     /// Plans `ir`, records the job and its recipes, and grants a lease per output table coverage
     /// lacks. A job with nothing to compute ends at once and skips preflight (it needs no worker).
     pub(crate) async fn submit(self: &Arc<Self>, submit: &Submit) -> Result<JobId, ControlError> {
         let plan = facts::plan(&self.store, &self.catalog, &self.facts, &submit.ir, &submit.options).await?;
-        // A lease per output table, and per writer (each writes under its own rank).
-        let mut outputs: BTreeMap<(String, Option<&Name>), Vec<Name>> = BTreeMap::new();
+        let mut outputs: BTreeMap<String, Vec<Name>> = BTreeMap::new();
         for name in &plan.selection.run {
-            let table = name.table().ok_or_else(|| Error::Invalid("values run from MVP 3 on".into()))?;
-            let writer = matches!(name, Name::Writer { .. }).then_some(name);
-            outputs.entry((table.to_owned(), writer)).or_default().push(name.clone());
+            let table = fg_logic::loops::output_table(&plan.graph, name);
+            let table = table.ok_or_else(|| Error::Invalid("values run from MVP 3 on".into()))?;
+            outputs.entry(table.to_owned()).or_default().push(name.clone());
         }
         let (mut targets, mut ops) = (vec![], BTreeMap::new());
-        for ((table, _), names) in outputs {
+        for (table, names) in outputs {
             let t = self.output(&table, &names).await?;
             let recipe = |n: &Name| match (n, plan.graph.nodes.get(n)) {
                 (Name::Column { column, .. }, Some(node @ Node::Column { op, constants, .. })) => {
@@ -232,8 +208,9 @@ impl Shared {
             let recipes: Vec<_> = names.iter().filter_map(recipe).collect();
             ops.extend(recipes.iter().map(|r| (r.0.clone(), r.4.clone())));
             let recipes = recipes.into_iter().map(|(c, k, r, a, _)| (c, k, r, a)).collect();
-            targets.push(Target { table, t, names, recipes });
+            targets.push(Target { table, t, names, recipes, also: vec![] });
         }
+        facts::fold_loops(&plan, &mut targets);
         let job = self.blocks.job().await?;
         self.claim(job, &targets)?;
         let names: Vec<&Name> = targets.iter().flat_map(|t| &t.names).collect();
@@ -288,7 +265,8 @@ impl Shared {
     /// Claims the columns `job` defines; a running job defining one with other code refuses it.
     fn claim(&self, job: JobId, targets: &[Target]) -> Result<(), ControlError> {
         let mut claims = self.claims.lock().unwrap();
-        for t in targets {
+        let all = || targets.iter().flat_map(|t| std::iter::once(t).chain(&t.also));
+        for t in all() {
             for (column, key, ..) in &t.recipes {
                 if let Some((other, k)) = claims.get(&(t.t, column.clone()))
                     && k != key
@@ -298,7 +276,7 @@ impl Shared {
                 }
             }
         }
-        for t in targets {
+        for t in all() {
             for (column, key, ..) in &t.recipes {
                 claims.insert((t.t, column.clone()), (job, *key));
             }
@@ -316,18 +294,25 @@ impl Shared {
         submit: &Submit,
     ) -> Result<Vec<Vec<(Lease, IdGrant)>>> {
         let job = record.id;
-        let outputs: BTreeMap<String, TableId> = targets.iter().map(|t| (t.table.clone(), t.t)).collect();
+        let all = targets.iter().flat_map(|t| std::iter::once(t).chain(&t.also));
+        let outputs: BTreeMap<String, TableId> = all.map(|t| (t.table.clone(), t.t)).collect();
         // Every table a lease may read: the planned ones, and the outputs this job creates (no head).
         let new = outputs.iter().filter(|o| !plan.heads.contains_key(o.0)).map(|(n, t)| (n, (*t, None)));
         let heads = plan.heads.iter().map(|(n, (t, v))| (n, (*t, *v))).chain(new);
         let heads: Vec<(String, TableId, Option<u64>)> = heads.map(|(n, (t, v))| (n.clone(), t, v)).collect();
         let mut grants = vec![];
-        for Target { t, names, recipes, .. } in targets {
-            let current = self.catalog.recipes(t).await?;
-            for (column, op_key, recipe, args) in &recipes {
-                let same = |r: &&Recipe| &r.column_name == column && r.recipe == *recipe && &r.args == args;
-                if !current.iter().any(|r| same(&r)) {
-                    self.define(t, column, (*op_key, *recipe), args, record.id).await?;
+        for Target { t, names, recipes, also, .. } in targets {
+            for (t, recipes) in
+                std::iter::once((t, recipes)).chain(also.into_iter().map(|a| (a.t, a.recipes)))
+            {
+                let current = self.catalog.recipes(t).await?;
+                for (column, op_key, recipe, args) in &recipes {
+                    let same =
+                        |r: &&Recipe| &r.column_name == column && r.recipe == *recipe && &r.args == args;
+                    if !current.iter().any(|r| same(&r)) {
+                        let op = facts::ops(submit, record.id).into_iter().find(|o| o.op_key == *op_key);
+                        self.define(t, column, (*op_key, *recipe), args, record.id, op).await?;
+                    }
                 }
             }
             let columns = facts::columns_of(&plan.graph, &names);
@@ -358,13 +343,14 @@ impl Shared {
             }
             let inputs = facts::live_inputs(plan, &names, &outputs, t);
             let options = (&self.store, &self.catalog, t, &submit.options);
-            let options = facts::lease_options(options, &plan.graph, &names).await?;
+            let options = crate::options::lease_options(options, &plan.graph, &names).await?;
             let n = crate::groups::size(&plan.graph, &names, &env.workers);
             let (op_keys, ticket) = (facts::op_keys(&plan.graph, &names), crate::chains::ticket(&names));
-            let block = self.blocks.lease_block(t, &names).await?;
+            let block = self.blocks.block(t).await?;
             let ir = LeaseIr { graph: plan.graph.clone(), run: names, read: vec![] }.encode();
             let mut lease = Lease::new(job, generation, t, Work::Graph(ir), first);
             (lease.heads, lease.blocks, lease.region.session) = (heads.clone(), block..block + 1, ticket);
+            lease.errors = self.errors_block().await?;
             lease.lance = facts::lance(&self.catalog, &heads).await?;
             let columns = columns.unwrap_or_default();
             lease.state = facts::lease_state(&self.catalog, t, &heads, &columns, &op_keys).await?;

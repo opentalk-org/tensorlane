@@ -42,3 +42,53 @@ async fn reconcile_overwrites_lance_past_the_head() -> Result<()> {
     assert_eq!(at(3).await.fragments, at(2).await.fragments, "version 3 rewritten with the head");
     Ok(())
 }
+
+#[tokio::test]
+async fn reconcile_replays_catalog_edits_in_round_order() -> Result<()> {
+    let s = fg_testkit::TempStore::default();
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url)?;
+    let cat = Catalog::open(s.dir.path().join("c").to_str().unwrap()).await?;
+    let (ids, pos): (ArrayRef, ArrayRef) =
+        (Arc::new(StringArray::from(vec!["a"])), Arc::new(Pos::to_arrow(&[Pos(vec![7, 0])])));
+    let rows = RecordBatch::try_from_iter([("_id", ids), ("_pos", pos)])?;
+    let mut next_file = 16;
+    let mut round = 0;
+    let mut commit = async |t: Option<TableId>, edits: Vec<(TableId, CatalogEdit)>| -> Result<()> {
+        let mut changes = vec![];
+        if let Some(t) = t {
+            next_file += 1;
+            let files = vec![write_fragment(&store, t, FileId(next_file), &rows).await?];
+            changes.push(Change { table: t, files, deletes: vec![], job: None });
+        }
+        round += 1;
+        commit_with(&store, &cat, &changes, RoundRecord { round, edits, ..Default::default() }).await
+    };
+    let t = cat.create_table("t").await?;
+    commit(Some(t), vec![]).await?;
+    snapshot(&cat, &store, 1).await?;
+    let recipe = fg_model::record::Recipe {
+        table_id: t,
+        column_name: "z".into(),
+        op_key: fg_model::ids::Key([1; 16]),
+        job: None,
+        defined: crate::catalog::now(),
+        args: Default::default(),
+        recipe: fg_model::ids::Key([2; 16]),
+        removed: None,
+    };
+    commit(None, vec![(t, CatalogEdit::Recipe(recipe)), cat.renamed("t", "t2").await?]).await?;
+    let u = cat.create_table("u").await?;
+    commit(Some(u), vec![]).await?;
+    commit(None, vec![cat.dropped("u").await?]).await?;
+    let u2 = cat.create_table("u").await?;
+    commit(Some(u2), vec![]).await?;
+    let back = Catalog::open(restore(&store, s.dir.path()).await?.unwrap().to_str().unwrap()).await?;
+    reconcile(&store, &back).await?;
+    assert_eq!(back.table_id("t").await?, None, "the rename after the snapshot is replayed");
+    assert_eq!(back.table_id("t2").await?, Some(t));
+    assert_eq!(back.recipes(t).await?.iter().map(|r| r.column_name.as_str()).collect::<Vec<_>>(), ["z"]);
+    assert_eq!(back.table_id("u").await?, Some(u2), "the drop is replayed, then the name's reuse");
+    assert!(back.table_row(u).await?.dropped.is_some());
+    assert_eq!(back.head_row(u2).await?.map(|h| h.version), cat.head_row(u2).await?.map(|h| h.version));
+    Ok(())
+}

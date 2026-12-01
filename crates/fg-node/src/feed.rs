@@ -14,6 +14,7 @@ use fg_logic::ir::{self, LeaseIr, Name, Node, OpSpec, Param};
 use fg_logic::keys;
 use fg_model::ids::{FileId, Key, Pos, TableId};
 use fg_model::record::{Coverage, File};
+use fg_model::wire::Notice;
 use fg_model::wire::{Mark, Msg, RunRef};
 use fg_model::{Error, Result};
 use fg_store::objstore::Store;
@@ -73,7 +74,8 @@ impl Stage {
 /// The 1→1 stages of a lease, each after the stages whose columns it reads.
 pub(crate) fn stages(lease: &Lease, ir: &LeaseIr) -> Result<Vec<Stage>> {
     let mut names: Vec<&Name> = vec![];
-    let mut left: Vec<&Name> = ir.run.iter().collect();
+    // Only columns order; a loop component's row calls read each other through the engine.
+    let mut left: Vec<&Name> = ir.run.iter().filter(|n| matches!(n, Name::Column { .. })).collect();
     while !left.is_empty() {
         let ready = |n: &Name| ir.graph.deps(n).iter().all(|d| !left.contains(&d) || d == n);
         let (now, later): (Vec<&Name>, Vec<&Name>) = left.iter().partition(|n| ready(n));
@@ -130,7 +132,8 @@ pub(crate) fn expansion(lease: &Lease, ir: &LeaseIr) -> Result<Option<Spec>> {
             over.ok_or_else(|| Error::Invalid(format!("the lease has no head of {name:?}'s input")))?;
         let (op, params) = (op.clone(), params.clone().into_iter().collect());
         let (constants, id_field) = (constants.0.to_vec(), id_field.clone());
-        return Ok(Some(Spec { op, params, constants, id_field, over }));
+        let rank = fg_logic::loops::writer_of(&ir.graph, name).and_then(|w| w.1);
+        return Ok(Some(Spec { op, params, constants, id_field, over, rank }));
     }
     Ok(None)
 }
@@ -174,7 +177,13 @@ fn listed(spec: &InputSpec) -> Option<BTreeSet<String>> {
 /// The drivers' input tables in first-use order, their specs merged.
 fn inputs(drivers: &[Box<dyn Driver>]) -> Vec<Input> {
     let mut inputs: Vec<Input> = vec![];
-    for spec in drivers.iter().flat_map(|d| d.inputs()) {
+    // A table a driver writes reaches the lease's drivers that write too from the engine (a loop).
+    let writes: BTreeSet<TableId> = drivers.iter().filter_map(|d| d.writes()).collect();
+    let fed = |d: &Box<dyn Driver>| {
+        let own = d.writes().is_some();
+        d.inputs().into_iter().filter(|s| !own || !writes.contains(&s.table)).collect::<Vec<_>>()
+    };
+    for spec in drivers.iter().flat_map(fed) {
         let at = inputs.iter().position(|i| i.table == spec.table);
         let Some(i) = at.map(|i| &mut inputs[i]) else {
             inputs.push(Input { table: spec.table, ordered: spec.ordered, columns: listed(&spec) });
@@ -310,10 +319,20 @@ pub(crate) fn feed(
     store: Store,
     lease: &Lease,
     drivers: &[Box<dyn Driver>],
-    (live, gated): (mpsc::Receiver<Msg>, bool),
+    (live, gated, notices): (mpsc::Receiver<Msg>, bool, Option<mpsc::Receiver<Notice>>),
 ) -> Result<(Events, (TableId, Queue))> {
     let inputs = inputs(drivers);
-    let first = inputs.first().ok_or_else(|| Error::Invalid("the lease reads no table".into()))?.table;
+    let Some(first) = inputs.first().map(|i| i.table) else {
+        // Every table it reads comes from its own drivers (a loop component): a closed feed.
+        return Ok((mpsc::channel(1).1, (lease.table, Fragments::new(vec![], false))));
+    };
+    let edge = |t: TableId| lease.inputs.iter().any(|i| i.table == t);
+    let weighted =
+        |t: TableId| drivers.iter().filter(|d| d.inputs().iter().any(|i| i.table == t)).all(|d| d.weighted());
+    let watched =
+        inputs.iter().filter(|i| !edge(i.table)).map(|i| (i.table, weighted(i.table), i.columns.clone()));
+    let watch = notices.map(|n| (merge::Watch::new(store.clone(), lease, watched.collect()), n));
+    let followed: Vec<TableId> = watch.iter().flat_map(|w| w.0.tables()).collect();
     let read = |i: &Input| (i.table, committed(store.clone(), lease, i, (i.table == first, gated)));
     let reads: Vec<_> = inputs.iter().map(read).collect();
     let queue = reads[0].1.1.clone();
@@ -335,40 +354,14 @@ pub(crate) fn feed(
                     return;
                 }
             }
-            if t != first && tx.send(Ok(Event { table: t, msg: Msg::Mark(Mark::End) })).await.is_err() {
+            let end = t != first && !followed.contains(&t);
+            if end && tx.send(Ok(Event { table: t, msg: Msg::Mark(Mark::End) })).await.is_err() {
                 return;
             }
         }
-        follow(first, cursor, live, tx, columns).await
+        merge::follow(first, cursor, live, tx, columns, watch).await
     });
     Ok((rx, (first, queue)))
-}
-
-/// Forwards the live events of `t` with only `columns`, dropping rows at or below `cursor`, up to
-/// the producer's `Mark::End`.
-pub(crate) async fn follow(
-    t: TableId,
-    cursor: Option<Pos>,
-    mut live: mpsc::Receiver<Msg>,
-    tx: mpsc::Sender<Result<Event>>,
-    columns: Option<BTreeSet<String>>,
-) {
-    let project = |b: RecordBatch| project(b, &columns);
-    while let Some(msg) = live.recv().await {
-        let msg = match (msg, &cursor) {
-            (Msg::Rows { batch, file }, None) => project(batch).map(|batch| Msg::Rows { batch, file }),
-            (Msg::Rows { batch, file }, Some(c)) => match above(&batch, c).and_then(project) {
-                Ok(batch) if batch.num_rows() == 0 => continue,
-                Ok(batch) => Ok(Msg::Rows { batch, file }),
-                Err(e) => Err(e),
-            },
-            (msg, _) => Ok(msg),
-        };
-        let end = matches!(msg, Ok(Msg::Mark(Mark::End)));
-        if tx.send(msg.map(|msg| Event { table: t, msg })).await.is_err() || end {
-            return;
-        }
-    }
 }
 
 /// The positions of `batch`, when it has `_pos`.
@@ -394,7 +387,7 @@ fn above(batch: &RecordBatch, cursor: &Pos) -> Result<RecordBatch> {
 }
 
 #[path = "merge.rs"]
-mod merge;
+pub(crate) mod merge;
 #[cfg(test)]
 #[path = "tests/feed.rs"]
 mod tests;

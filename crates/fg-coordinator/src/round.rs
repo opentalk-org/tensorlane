@@ -8,8 +8,8 @@
 //! 2. Validate before any PUT (`validate`). Parts of failed jobs are dropped; deferred parts go
 //!    back to the front of their streams.
 //! 3. One `fg_store` commit: manifests in parallel, then one catalog transaction moves every head.
-//!    The round's failure records (`jobs::errors`, the `fg.errors` dataset) are one more change of
-//!    the same commit, so they become visible with the data or not at all. A round whose PUTs do
+//!    The `fg.errors` fragments the parts name (failure records the nodes wrote) are one more
+//!    change of the same commit, so they become visible with the data or not at all. A round whose PUTs do
 //!    not all land is never visible. Store faults are retried below the round, so a commit error
 //!    is permanent: it fails the round's jobs.
 //! 4. Cumulative acks, with id refills, then one notice.
@@ -19,14 +19,13 @@
 
 use crate::Shared;
 use crate::intake::{Intake, Pending, StreamId};
-use crate::jobs::{self, Count};
+use crate::jobs::Count;
 use crate::validate::{self, provides, value_type};
-use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use fg_logic::commit;
 use fg_model::Result;
 use fg_model::ids::{FileId, JobId, RowAddr, TableId};
-use fg_model::wire::{Part, Round};
+use fg_model::wire::{DataFile, Part, Round};
 use fg_store::tables::{self, Change, FileKind, FileRef};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -90,12 +89,7 @@ fn change(s: &Shared, table: TableId, parts: &[(JobId, &Part)], upserts: &[RowAd
     for (job, p) in parts {
         change.job = change.job.filter(|j| j == job);
         for f in &p.files {
-            let fields = f.columns.iter().map(|(n, t)| value_type(n, t));
-            let schema = Arc::new(Schema::new(fields.collect::<Result<Vec<_>>>()?));
-            let (id, kind, path, tail) =
-                (f.id, FileKind::Fragment, path(format!("f{}", f.id.0)), f.tail.clone());
-            let (extra, rows, size) = (f.extra.clone(), f.rows, f.size);
-            change.files.push(FileRef { id, kind, path, tail, extra, rows, size, schema });
+            change.files.push(fragment(s, table, f)?);
         }
         for c in &p.cells {
             let (fragment, column, op_key, failed) = (c.fragment, c.column.clone(), c.op_key, c.failed);
@@ -111,6 +105,20 @@ fn change(s: &Shared, table: TableId, parts: &[(JobId, &Part)], upserts: &[RowAd
         }
     }
     Ok(change)
+}
+
+/// The commit entry of fragment `f` of `table`.
+fn fragment(s: &Shared, table: TableId, f: &DataFile) -> Result<FileRef> {
+    let fields = f.columns.iter().map(|(n, t)| value_type(n, t));
+    let schema = Arc::new(Schema::new(fields.collect::<Result<Vec<_>>>()?));
+    let (id, kind, path, tail) = (
+        f.id,
+        FileKind::Fragment,
+        tables::file_path(&s.store, table, &format!("f{}", f.id.0)),
+        f.tail.clone(),
+    );
+    let (extra, rows, size) = (f.extra.clone(), f.rows, f.size);
+    Ok(FileRef { id, kind, path, tail, extra, rows, size, schema })
 }
 
 /// Locks tables for commits: one committer per table, rounds and edits alike.
@@ -173,13 +181,20 @@ pub(crate) async fn run(s: &Arc<Shared>) {
             validate::stored(s, &taken).await?,
         ))
     };
-    let plan = match facts.await {
+    let mut plan = match facts.await {
         Ok((hits, stored)) => validate::plan(&taken, |id| jobs[&id], &hits, &stored),
         Err(e) => {
             let failed = jobs.values().map(|j| (*j, format!("validation: {e}"))).collect();
             validate::Plan { keep: vec![0; taken.len()], failed, ..Default::default() }
         }
     };
+    let unindexable = s.unindexable(&taken, &jobs).await;
+    for (i, (id, _)) in taken.iter().enumerate() {
+        if unindexable.iter().any(|u| u.0 == jobs[id]) {
+            plan.keep[i] = 0;
+        }
+    }
+    plan.failed.extend(unindexable);
     let failed: BTreeSet<JobId> = plan.failed.iter().map(|f| f.0).collect();
     let mut kept = vec![];
     for ((id, mut parts), n) in taken.into_iter().zip(&plan.keep) {
@@ -208,7 +223,9 @@ pub(crate) async fn run(s: &Arc<Shared>) {
     }
     match result {
         Ok(heads) => {
+            let advanced = heads.keys().copied().collect();
             committed(s, &kept, &jobs, heads).await;
+            s.maintain(advanced).await;
             // Streams skipped while their tables were in flight, and deferred parts, get the next round.
             if s.intake.lock().unwrap().streams().next().is_some() {
                 s.kick(crate::round::Trigger::Now);
@@ -258,6 +275,14 @@ pub(crate) async fn commit_round(
     Ok(round)
 }
 
+/// Commits catalog-only `edits` as a round, under the edited tables' locks: each table with data
+/// records them in a metadata-only version's manifest, so recovery replays them.
+pub(crate) async fn edit(s: &Shared, edits: Vec<(TableId, fg_store::reconcile::CatalogEdit)>) -> Result<()> {
+    let _lock = s.locks.lock(edits.iter().map(|e| e.0)).await;
+    let record = fg_store::catalog::RoundRecord { edits, ..Default::default() };
+    commit_round(&s.store, &s.catalog, &s.blocks, &[], record).await.map(drop)
+}
+
 /// Commits the kept parts and the round's failure records in one commit; returns the tables.
 async fn commit_parts(
     s: &Shared,
@@ -278,11 +303,13 @@ async fn commit_parts(
             changes.push(c);
         }
     }
-    let errors: Vec<(JobId, &RecordBatch)> =
-        by_table.values().flatten().map(|(j, p)| (*j, &p.errors)).filter(|e| e.1.num_rows() > 0).collect();
-    let op =
-        |job: JobId, column: &str| s.runs.lock().unwrap().get(&job).and_then(|r| r.ops.get(column).cloned());
-    changes.extend(jobs::errors(&s.store, &s.catalog, &s.blocks, &errors, op).await?);
+    let errors: Vec<(JobId, &DataFile)> =
+        by_table.values().flatten().flat_map(|(j, p)| p.errors.iter().map(move |f| (*j, f))).collect();
+    if let Some((job, _)) = errors.first() {
+        let t = fg_store::system::errors_table(&s.catalog).await?;
+        let files = errors.iter().map(|(_, f)| fragment(s, t, f)).collect::<Result<_>>()?;
+        changes.push(Change { table: t, files, deletes: vec![], job: Some(*job) });
+    }
     let tables: Vec<TableId> = changes.iter().map(|c| c.table).collect();
     // The blob packs the parts name (new or reused): the round pins them against GC.
     let pack = |(t, f): (TableId, &fg_model::part::PackFile)| fg_model::fleet::Pack {
@@ -298,6 +325,7 @@ async fn commit_parts(
         .flat_map(|(id, ps)| ps.iter().flat_map(move |p| p.part.packs.iter().map(move |f| (id.1, f))));
     let mut record =
         fg_store::catalog::RoundRecord { packs: packs.map(pack).collect(), ..Default::default() };
+    record.retired = s.retired(&kept.iter().map(|(id, _)| *id).collect::<Vec<_>>()).await?;
     for (id, ps) in kept {
         for p in ps {
             let (chains, links) = crate::chains::rows(id.1, jobs[id], &p.part, crate::jobs::now())?;
@@ -354,7 +382,7 @@ async fn committed(
         // A node gone before its ack learns the committed seq on resend.
         s.ack(g, t, ack.seq, ids).await;
     }
-    s.notify_round(heads, streams.into_iter().flatten().collect());
+    s.notify_round(heads, streams.into_iter().flatten().collect()).await;
     s.end_drained().await;
 }
 

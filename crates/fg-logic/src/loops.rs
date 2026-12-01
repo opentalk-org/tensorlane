@@ -114,7 +114,7 @@ pub fn loop_key(g: &GraphSpec, component: &[Name], inputs: &[Key]) -> Key {
                 ]
             }
             Node::View { sql, params } => vec![sql.clone().into_bytes(), params.clone().into_bytes()],
-            Node::Writer { column } => vec![column.clone().unwrap_or_default().into_bytes()],
+            Node::Writer { column, .. } => vec![column.clone().unwrap_or_default().into_bytes()],
         });
     }
     parts.extend(inputs.iter().map(|k| k.0.to_vec()));
@@ -142,6 +142,25 @@ pub fn group_voids(blocks: &[i64], j: u64) -> Vec<PosRange> {
 pub fn bucket_of(key: &Key, buckets: u32) -> u32 {
     let hash = u64::from_le_bytes(key.0[..8].try_into().unwrap());
     (hash % u64::from(buckets)) as u32
+}
+
+/// The writer that copies the unnamed op output `name` (a derived `_` table), with its rank.
+pub fn writer_of<'a>(g: &'a GraphSpec, name: &Name) -> Option<(&'a str, Option<i64>)> {
+    let Name::Rows(rows) = name else { return None };
+    g.nodes.iter().find_map(|(n, node)| match (n, node) {
+        (Name::Writer { table, source }, Node::Writer { rank, .. })
+            if source == rows && rows.starts_with('_') =>
+        {
+            Some((table.as_str(), *rank))
+        }
+        _ => None,
+    })
+}
+
+/// The table `name`'s lease writes: an unnamed op output that a writer copies is written straight
+/// into the writer's table under the writer's rank, so the table keeps its rows across runs.
+pub fn output_table<'a>(g: &'a GraphSpec, name: &'a Name) -> Option<&'a str> {
+    writer_of(g, name).map(|w| w.0).or(name.table())
 }
 
 #[cfg(test)]

@@ -1,6 +1,9 @@
 //! `keep=` key sets and recipe masks of the overlay. A `keep` is one catalog alias row: the new
 //! op key accepts the cells of the keys it keeps, so nothing is rewritten and recording it is O(1).
 
+use crate::Ctx;
+use crate::catalog::{Catalog, on};
+use fg_model::Result;
 use fg_model::ids::{FileId, Key, TableId};
 use fg_model::record::{Args, File, Recipe, Time};
 use std::collections::BTreeMap;
@@ -51,3 +54,22 @@ pub fn reads(column: &str, fragment: FileId, recipes: &[Recipe], files: &[File])
 #[cfg(test)]
 #[path = "tests/keep.rs"]
 mod tests;
+
+/// The fields the ops of `recipes` declare (`Op.returns`), by column: what a column reads as
+/// before any cell of it is stored.
+pub(crate) async fn declared(catalog: &Catalog, recipes: &[Recipe]) -> Result<BTreeMap<String, String>> {
+    let keys: Vec<String> = recipes.iter().map(|r| format!("'{}'", r.op_key)).collect();
+    if keys.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let sql = format!(
+        "SELECT op_key, returns FROM ops WHERE returns IS NOT NULL AND op_key IN ({})",
+        keys.join(",")
+    );
+    let rows: Vec<(String, String)> =
+        on!(catalog, p => sqlx::query_as(sqlx::AssertSqlSafe(sql)).fetch_all(p).await).ctx("catalog")?;
+    let of = |r: &Recipe| {
+        rows.iter().find(|o| o.0 == r.op_key.to_string()).map(|o| (r.column_name.clone(), o.1.clone()))
+    };
+    Ok(recipes.iter().filter_map(of).collect())
+}

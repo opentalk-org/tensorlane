@@ -168,8 +168,8 @@ impl Shared {
                 _ => {
                     let (generation, mut ids) = (self.blocks.generation().await?, IdGrant::default());
                     let first = self.blocks.ids(&mut ids).await?;
-                    let block = self.blocks.block(lease.table).await?;
-                    (Lease { generation, ids: first, blocks: block..block + 1, ..lease.clone() }, ids)
+                    let (block, errors) = (self.blocks.block(lease.table).await?, self.errors_block().await?);
+                    (Lease { generation, ids: first, blocks: block..block + 1, errors, ..lease.clone() }, ids)
                 }
             };
             rank.region.rank = Some((r, n));
@@ -189,6 +189,11 @@ impl Shared {
             if leases.len() > 1 {
                 fleet.groups.push(leases.iter().map(|l| l.generation).collect());
             }
+            let peers = peers(&leases, nodes.iter().map(|n| fleet.addr(*n).1));
+            leases
+                .iter_mut()
+                .filter(|l| l.region.rank.is_some())
+                .for_each(|l| l.region.peers = peers.clone());
             nodes.iter().zip(&mut leases).map(|(n, l)| fleet.hold(*n, l)).collect::<Vec<_>>()
         };
         let read: BTreeSet<TableId> = leases.iter().flat_map(|l| &l.inputs).map(|i| i.table).collect();
@@ -197,6 +202,25 @@ impl Shared {
         }
         self.send_followers(&read).await;
     }
+}
+
+/// `PEERS` of a rank group placed on nodes with data addresses `addrs`: `host:port` by rank,
+/// rank 0's being `MASTER_ADDR:MASTER_PORT`. The ports are fresh at each grant (rank 0's new
+/// generation picks a block of 64) and below Linux's ephemeral range; a unix address (one
+/// machine) gives `127.0.0.1`.
+fn peers(leases: &[Lease], addrs: impl Iterator<Item = String>) -> Vec<String> {
+    const BASE: u64 = 20_000;
+    const BLOCKS: u64 = 12_000 / 64;
+    let Some(first) = leases.iter().find(|l| l.region.rank.is_some_and(|r| r.0 == 0)) else { return vec![] };
+    let port = BASE + first.generation.0 % BLOCKS * 64;
+    let host = |a: &str| match a.rsplit_once(':') {
+        Some((host, _)) if !a.starts_with("unix:") && !a.starts_with('/') => host.to_string(),
+        _ => "127.0.0.1".into(),
+    };
+    let mut ranked: Vec<(u64, String)> =
+        leases.iter().zip(addrs).filter_map(|(l, a)| Some((l.region.rank?.0 as u64, host(&a)))).collect();
+    ranked.sort();
+    ranked.into_iter().map(|(r, h)| format!("{h}:{}", port + r)).collect()
 }
 
 #[cfg(test)]

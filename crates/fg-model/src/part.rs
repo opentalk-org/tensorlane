@@ -23,10 +23,8 @@ pub struct Part {
     /// Files read live that the last notice had not shown committed.
     pub deps: Vec<FileId>,
     pub round: Round,
-    /// Failure records: `_id`, `column`, `error_type`, `message`, `traceback` (+ `op`, `call`,
-    /// `attempts`, `time` from MVP 3).
-    #[serde(skip, default = "empty")]
-    pub errors: RecordBatch,
+    /// Fragments of `fg.errors` written (failure records, `Lease::errors`).
+    pub errors: Vec<DataFile>,
     /// Blob packs written.
     pub packs: Vec<PackFile>,
     pub chains: Vec<ChainRecord>,
@@ -41,7 +39,7 @@ pub struct Part {
 
 impl Default for Part {
     fn default() -> Part {
-        let (generation, table, seq, round, errors) = (GenId(0), TableId(0), 0, Round::Interval, empty());
+        let (generation, table, seq, round, errors) = (GenId(0), TableId(0), 0, Round::Interval, vec![]);
         let (cells, files, voids, deps, packs, chains, links, parents, values, sample, pending) =
             Default::default();
         Part {

@@ -32,3 +32,21 @@ async fn bundle_is_fetched_once_checked_and_held_against_gc() {
     assert_eq!(envs.gc().len(), 2, "then both go; the live staging dir stays");
     assert!(!path.exists() && !unpacked.exists() && dir.path().join("bundles/.x.1").exists());
 }
+
+#[test]
+fn a_rank_gets_its_rank_env_from_the_region() {
+    let peers = ["10.0.0.1:20064", "10.0.0.2:20065", "10.0.0.2:20066"].map(String::from).to_vec();
+    let region = |rank| fg_model::wire::Region { rank, peers: peers.clone(), ..Default::default() };
+    let env: std::collections::BTreeMap<_, _> =
+        crate::drivers::ranks(&region(Some((2, 3)))).into_iter().collect();
+    let want = [
+        ("LOCAL_RANK", "1"),
+        ("MASTER_ADDR", "10.0.0.1"),
+        ("MASTER_PORT", "20064"),
+        ("PEERS", "10.0.0.1:20064,10.0.0.2:20065,10.0.0.2:20066"),
+        ("RANK", "2"),
+        ("WORLD_SIZE", "3"),
+    ];
+    assert_eq!(env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>(), want);
+    assert!(crate::drivers::ranks(&region(None)).is_empty(), "no rank, no rank env");
+}

@@ -96,3 +96,19 @@ async fn dial_falls_back_to_relay() {
     relayed.unwrap();
     assert_eq!(doubled, [0, 2, 4], "the same messages, close and order through the relay");
 }
+
+#[tokio::test]
+async fn peer_token_is_the_certificate_else_the_hello() {
+    let (server, client) = tls(2);
+    let listener = Listener::bind_tcp("127.0.0.1:0", server).await.unwrap();
+    let addr = listener.addr();
+    let bare = Tls { cert: vec![], key: vec![], ..client.clone() };
+    for (tls, want) in [
+        (client, Some("token")),
+        (Tls { token: Some("tok-1.secret".into()), ..bare.clone() }, Some("tok-1.secret")),
+        (bare, None),
+    ] {
+        let (_dialed, accepted) = tokio::join!(Link::dial_tcp(&addr, tls), listener.accept());
+        assert_eq!(accepted.unwrap().peer().token.as_deref(), want);
+    }
+}

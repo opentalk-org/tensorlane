@@ -15,7 +15,7 @@ pub struct Project {
     pub opened: Option<Time>,
 }
 
-/// An op definition; `packages`, `reaches`, `init` and `args` are JSON.
+/// An op definition; `packages`, `reaches`, `init`, `args` and `returns` (its declared field) are JSON.
 #[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow, serde::Serialize, serde::Deserialize)]
 pub struct Op {
     pub op_key: Key,
@@ -27,6 +27,7 @@ pub struct Op {
     pub args: Option<String>,
     pub defined_in_job: Option<JobId>,
     pub doc: Option<String>,
+    pub returns: Option<String>,
     pub defined: Time,
 }
 

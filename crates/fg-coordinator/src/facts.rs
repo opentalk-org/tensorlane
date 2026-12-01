@@ -16,7 +16,7 @@ use fg_logic::refuse::{self, Facts, Recorded};
 use fg_model::ids::{FileId, JobId, Key, TableId};
 use fg_model::record::{Coverage, File, Job, JobState, Recipe};
 use fg_model::rpc::{Submit, WorkerDef};
-use fg_model::wire::{Env, LeaseState, LiveInput, RunRef};
+use fg_model::wire::{Env, Lease, LeaseState, LiveInput, RunRef, Work};
 use fg_model::{Error, Result};
 use fg_store::catalog::Catalog;
 use fg_store::tables::Change;
@@ -44,7 +44,7 @@ pub async fn plan(
     ir: &[u8],
     opts: &fg_model::rpc::RunOptions,
 ) -> Result<Plan, ControlError> {
-    let graph = GraphSpec::decode(ir)?;
+    let mut graph = GraphSpec::decode(ir)?;
     let selection = graph.select();
     let ctx = sql::context(store, catalog).await?;
     let mut facts = Facts::default();
@@ -84,9 +84,16 @@ pub async fn plan(
             facts.columns.entry((name.clone(), f.name().clone())).or_insert(Recorded::Input);
         }
     }
+    for (name, node) in graph.nodes.iter_mut() {
+        if let (Name::Writer { table, source }, Node::Writer { rank, .. }) = (name, node)
+            && let Some((t, _)) = heads.get(table)
+        {
+            *rank = Some(catalog.rank(*t, source).await?);
+        }
+    }
     refuse::check(&graph, &selection, &facts)?;
     fg_logic::shape::check(&graph, &selection, opts, &facts)?;
-    crate::chains::keep(catalog, &graph, &selection, opts, &facts.outputs).await?;
+    crate::options::keep(catalog, &graph, &selection, opts, &facts.outputs).await?;
     Ok(Plan { graph, selection, heads, views: facts.view_reads })
 }
 
@@ -331,27 +338,38 @@ pub fn live_inputs(
         _ => None,
     });
     let streamed: BTreeSet<&str> = streams.chain(views.flatten().map(String::as_str)).chain(copied).collect();
-    let live = streamed.into_iter().filter_map(|t| outputs.get(t)).filter(|t| **t != own);
+    // A loop component's lease writes every member table: its members read each other inside it.
+    let mine: BTreeSet<&str> = names.iter().filter_map(Name::table).collect();
+    let live = streamed.into_iter().filter(|t| !mine.contains(t)).filter_map(|t| outputs.get(t));
+    let live = live.filter(|t| **t != own);
     live.map(|&table| LiveInput { table, ordered: true, producers: vec![] }).collect()
 }
 
-/// The options of a lease running `names` on `t`: the run's `follow` and `limit`, its slices, the
-/// op keys it refreshes, and `t`'s `index=` columns.
-pub async fn lease_options(
-    (store, catalog, t, run): (&Store, &Catalog, TableId, &fg_model::rpc::RunOptions),
-    graph: &GraphSpec,
-    names: &[Name],
-) -> Result<fg_model::lease::LeaseOptions> {
-    let slice = crate::chains::slices(store, catalog, &run.slices, graph, names).await?;
-    let refresh = names.iter().filter_map(|n| match graph.nodes.get(n) {
-        Some(Node::Column { op, .. } | Node::Rows { op, .. } | Node::Value { op, .. }) => Some(op),
-        _ => None,
-    });
-    let refresh = refresh.filter(|op| run.refresh.contains(&op.name)).map(|op| op.op_key).collect();
-    let table = catalog.tables().await?.into_iter().find(|x| x.id == t);
-    let index = table.map(|x| serde_json::from_str(&x.index_cols).unwrap_or_default()).unwrap_or_default();
-    let (follow, limit) = (run.follow, run.limit);
-    Ok(fg_model::lease::LeaseOptions { follow, limit, slice, index, refresh, ..Default::default() })
+/// Folds each loop component's targets into its first member's: one lease writes every member
+/// table, so the members read each other in it and its parts commit together (core-model §5).
+pub(crate) fn fold_loops(plan: &Plan, targets: &mut Vec<crate::jobs::Target>) {
+    for members in fg_logic::loops::components(&plan.graph, &plan.views) {
+        let tables: BTreeSet<&str> = members.iter().filter_map(Name::table).collect();
+        let at: Vec<usize> =
+            (0..targets.len()).filter(|&i| tables.contains(targets[i].table.as_str())).collect();
+        for &i in at.iter().skip(1).rev() {
+            let mut t = targets.remove(i);
+            targets[at[0]].names.append(&mut t.names);
+            targets[at[0]].also.push(t);
+        }
+    }
+}
+
+/// The tables `lease` writes: its table, and the other member tables of a loop component's lease.
+pub fn writes(lease: &Lease) -> Vec<TableId> {
+    let Work::Graph(ir) = &lease.work else { return vec![lease.table] };
+    let names = fg_logic::ir::LeaseIr::decode(ir).map(|ir| ir.run).unwrap_or_default();
+    let named = |h: &&(String, TableId, Option<u64>)| names.iter().any(|n| n.table() == Some(h.0.as_str()));
+    let mut out: Vec<TableId> = lease.heads.iter().filter(named).map(|h| h.1).collect();
+    out.push(lease.table);
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// A lease's environment: the job's bundle and lock, and the workers that list one of its ops.

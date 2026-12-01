@@ -117,3 +117,22 @@ fn by_positions_come_from_the_last_input_read() {
     assert_eq!(y.take(2), [Pos(vec![4, 1, 2, 0]), Pos(vec![4, 1, 2, 1])]);
     assert_eq!(Yields::new(bucket(None, 2)).take(1), [Pos(vec![i64::MIN, 2, 0])], "before the first read");
 }
+
+#[test]
+fn an_unnamed_op_output_is_written_into_its_writers_table() {
+    let mut g = GraphSpec::default();
+    rows(&mut g, "_kids", Some("t"), None, &[]);
+    rows(&mut g, "named", Some("t"), None, &[]);
+    g.write("o", "_kids");
+    g.write("p", "named");
+    let Some(Node::Writer { rank, .. }) =
+        g.nodes.get_mut(&Name::Writer { table: "o".into(), source: "_kids".into() })
+    else {
+        panic!()
+    };
+    *rank = Some(3);
+    assert_eq!(writer_of(&g, &Name::Rows("_kids".into())), Some(("o", Some(3))));
+    assert_eq!(output_table(&g, &Name::Rows("_kids".into())), Some("o"), "its lease writes o");
+    assert_eq!(output_table(&g, &Name::Rows("named".into())), Some("named"), "a named table is copied");
+    assert_eq!(writer_of(&g, &Name::Rows("named".into())), None);
+}

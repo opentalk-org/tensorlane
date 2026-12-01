@@ -94,7 +94,7 @@ fn kind(node: &Node) -> (&'static str, String) {
         Node::Rows { op, .. } => ("rows", op.name.clone()),
         Node::Value { op, .. } => ("value", op.name.clone()),
         Node::Actor { op, .. } => ("actor", op.name.clone()),
-        Node::Writer { column } => ("writer", column.clone().unwrap_or_default()),
+        Node::Writer { column, .. } => ("writer", column.clone().unwrap_or_default()),
         Node::View { sql, .. } => ("view", sql.clone()),
     }
 }

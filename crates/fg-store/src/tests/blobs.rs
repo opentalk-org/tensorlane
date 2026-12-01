@@ -44,7 +44,7 @@ async fn range_reads_coalesce_and_read_ahead() -> Result<()> {
     let data: Bytes = (0..1_000_000u32).map(|i| i as u8).collect::<Vec<u8>>().into();
     w.push(Key([1; 16]), data.clone());
     let span = Span { pack: FileId(1), off: 10, len: data.len() as u64 };
-    w.finish(&store).await?;
+    w.finish(&Store::new(Arc::new(s.faults.clone()), &s.url)?).await?; // another process wrote it
     let gets = || {
         s.faults.take_requests().into_iter().filter(|r| r.op == Op::Get).map(|r| (r.range.start, r.range.end))
     };
@@ -74,5 +74,23 @@ async fn blob_hash_locates_through_the_key_map() -> Result<()> {
     assert_eq!(s.faults.take_requests().len(), 1, "one probe, no scan");
     assert_eq!(key(&"ab".repeat(32))?, Key([0xab; 16]));
     assert_eq!(key(&hash(b"abc"))?.0[..4], [0x64, 0x37, 0xb3, 0xac], "BLAKE3, hex");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pack_this_process_wrote_is_read_from_the_disk_cache() -> Result<()> {
+    let s = TempStore::default();
+    let cache = DiskCache::open(&s.dir.path().join("cache"), 64 << 20)?;
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url)?.with_disk_cache(cache);
+    let mut w = PackWriter::new(FileId(1));
+    let data: Bytes = (0..600_000u32).map(|i| i as u8).collect::<Vec<u8>>().into();
+    w.push(blob(9, 10).0, blob(9, 10).1);
+    w.push(Key([1; 16]), data.clone());
+    w.finish(&store).await?;
+    s.faults.take_requests();
+    let span = Span { pack: FileId(1), off: 10, len: data.len() as u64 };
+    assert_eq!(read(&store, span, 0..u64::MAX).await?, data, "the whole blob, every block");
+    assert_eq!(read(&store, Span { pack: FileId(1), off: 0, len: 10 }, 0..10).await?, blob(9, 10).1);
+    assert!(s.faults.take_requests().is_empty(), "the upload left its blocks in the disk cache");
     Ok(())
 }

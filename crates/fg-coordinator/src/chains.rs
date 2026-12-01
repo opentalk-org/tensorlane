@@ -75,24 +75,71 @@ fn record(l: LinkRow) -> Result<LinkRecord> {
     })
 }
 
-/// Where `lease` starts the stored chains of `op_keys` on its table: from the first link to
-/// compute, with the stored links `k >= from - 1` and where the restart state sits.
+impl Shared {
+    /// Where each of `hashes` sits among the packs of `table` (client packs: `None`), newest
+    /// first: one pack scan and one lookup for those not remembered.
+    pub(crate) async fn blobs_in(
+        &self,
+        hashes: &[&str],
+        table: Option<TableId>,
+    ) -> Result<Vec<Option<[u8; 16]>>> {
+        let known: Vec<Option<[u8; 16]>> =
+            hashes.iter().map(|h| self.blobs.lock().unwrap().get(*h).copied()).collect();
+        let missing: Vec<&str> =
+            hashes.iter().zip(&known).filter(|(_, k)| k.is_none()).map(|(h, _)| *h).collect();
+        if missing.is_empty() {
+            return Ok(known);
+        }
+        let q = Query {
+            filter: Some(table.map_or("table_id IS NULL".into(), |t| format!("table_id = {}", t.0))),
+            order: Some("id DESC".into()),
+            ..Query::default()
+        };
+        let packs = self.catalog.rows::<fg_model::fleet::Pack>(q).await?;
+        let run = |p: &fg_model::fleet::Pack| {
+            fg_store::blobs::run(&fg_model::part::PackFile {
+                id: p.id,
+                size: p.size,
+                tail: p.tail_start..p.tail_end,
+            })
+        };
+        let runs: Vec<_> = packs.iter().map(run).collect();
+        if runs.is_empty() {
+            return Ok(known);
+        }
+        let keys = missing.iter().map(|h| fg_store::blobs::key(h)).collect::<Result<Vec<_>>>()?;
+        let mut found = fg_store::blobs::locate(&self.store, &runs, &keys).await?.into_iter().zip(missing);
+        let fill = |k: Option<[u8; 16]>| {
+            k.or_else(|| {
+                let (span, hash) = found.next()?;
+                let at = span.map(fg_model::formats::blob_at);
+                at.inspect(|at| self.remember_blob(hash, *at))
+            })
+        };
+        Ok(known.into_iter().map(fill).collect())
+    }
+}
+
+/// Where `lease` starts the stored chains of `op_keys` on the tables it writes: from the first
+/// link to compute, with the stored links `k >= from - 1` and where each link's state sits (one
+/// pack lookup per table).
 pub(crate) async fn starts(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result<Vec<ChainStart>> {
-    let t = lease.table;
-    let by_table = |filter: &str, order: &str| Query {
-        filter: Some(filter.into()),
-        binds: vec![t.0.into()],
+    let tables = crate::facts::writes(lease);
+    let ids = tables.iter().map(|t| t.0.to_string()).collect::<Vec<_>>().join(", ");
+    let by_table = |filter: String, order: &str| Query {
+        filter: Some(filter),
         order: Some(order.into()),
         ..Query::default()
     };
-    let chains = s.catalog.rows::<Chain>(by_table("table_id = ?", "call_key")).await?;
+    let chains = s.catalog.rows::<Chain>(by_table(format!("table_id IN ({ids})"), "call_key")).await?;
     let chains: Vec<Chain> = chains.into_iter().filter(|c| op_keys.contains(&c.op_key)).collect();
     if chains.is_empty() {
         return Ok(vec![]);
     }
-    let of_table = "call_key IN (SELECT call_key FROM chains WHERE table_id = ?)";
+    let of_table = format!("call_key IN (SELECT call_key FROM chains WHERE table_id IN ({ids}))");
     let mut links = s.catalog.rows::<LinkRow>(by_table(of_table, "call_key, k")).await?;
-    let inputs: Vec<Option<u64>> = lease.heads.iter().filter(|h| h.1 != t).map(|h| h.2).collect();
+    let inputs: Vec<Option<u64>> =
+        lease.heads.iter().filter(|h| !tables.contains(&h.1)).map(|h| h.2).collect();
     let mut out = vec![];
     for c in chains {
         let split = links.partition_point(|l| l.call_key <= c.call_key);
@@ -110,79 +157,10 @@ pub(crate) async fn starts(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result
             },
         };
         let links: Vec<LinkRecord> = mine.into_iter().filter(|l| l.k + 1 >= from).collect();
-        let mut state_at = Vec::with_capacity(links.len());
-        for l in &links {
-            state_at.push(match &l.state {
-                Some(hash) => s.blob_in(hash, Some(t)).await?,
-                None => None,
-            });
-        }
+        let hashes: Vec<&str> = links.iter().filter_map(|l| l.state.as_deref()).collect();
+        let mut at = s.blobs_in(&hashes, Some(c.table_id)).await?.into_iter();
+        let state_at = links.iter().map(|l| l.state.as_ref().and_then(|_| at.next().flatten())).collect();
         out.push(ChainStart { call_key: c.call_key, block: c.block, from, links, state_at });
-    }
-    Ok(out)
-}
-
-/// Records `keep=`: the new key of each kept op keeps the key that last wrote its output
-/// (`outputs`), and every key that one kept, so the mapping persists into later runs.
-pub(crate) async fn keep(
-    catalog: &fg_store::catalog::Catalog,
-    graph: &fg_logic::ir::GraphSpec,
-    selection: &fg_logic::ir::Selection,
-    opts: &fg_model::rpc::RunOptions,
-    outputs: &std::collections::BTreeMap<fg_logic::ir::Name, Key>,
-) -> Result<()> {
-    use fg_logic::ir::Node;
-    for name in &selection.run {
-        let op = match graph.nodes.get(name) {
-            Some(Node::Column { op, .. } | Node::Rows { op, .. } | Node::Value { op, .. }) => op,
-            _ => continue,
-        };
-        let Some(&old) = outputs.get(name).filter(|k| **k != op.op_key && opts.keep.contains(&op.name))
-        else {
-            continue;
-        };
-        let keep =
-            |kept_key| fg_model::fleet::Keep { op_key: op.op_key, kept_key, defined: crate::jobs::now() };
-        let kept: Vec<_> = std::iter::once(old).chain(catalog.keeps(old).await?).map(keep).collect();
-        catalog.put(&kept).await?;
-    }
-    Ok(())
-}
-
-/// The rows each `Slice` of an op the lease runs selects, as `LeaseOptions.slice`: the first
-/// column of its SQL, as text.
-pub(crate) async fn slices(
-    store: &fg_store::objstore::Store,
-    catalog: &fg_store::catalog::Catalog,
-    slices: &[fg_model::rpc::Slice],
-    graph: &fg_logic::ir::GraphSpec,
-    names: &[fg_logic::ir::Name],
-) -> Result<Vec<(Key, Vec<String>)>> {
-    let mut out = vec![];
-    for name in names {
-        let op = match graph.nodes.get(name) {
-            Some(
-                fg_logic::ir::Node::Column { op, .. }
-                | fg_logic::ir::Node::Rows { op, .. }
-                | fg_logic::ir::Node::Value { op, .. },
-            ) => op,
-            _ => continue,
-        };
-        for slice in slices.iter().filter(|s| s.op == op.name) {
-            let params = crate::control::params(&slice.params)?;
-            let batches = fg_store::sql::query_with(store, catalog, &slice.sql, &params).await?;
-            let mut values = vec![];
-            for b in batches.iter().filter(|b| b.num_columns() > 0) {
-                let text = lance::deps::datafusion::arrow::compute::cast(
-                    b.column(0),
-                    &arrow_schema::DataType::Utf8,
-                )?;
-                values.extend(
-                    arrow_array::cast::AsArray::as_string::<i32>(&text).iter().flatten().map(String::from),
-                );
-            }
-            out.push((op.op_key, values));
-        }
     }
     Ok(out)
 }

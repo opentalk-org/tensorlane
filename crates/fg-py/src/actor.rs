@@ -8,11 +8,13 @@ use crate::block;
 use crate::errors::{FieldgraphError, Raise};
 use arrow_array::{ArrayRef, RecordBatch, StringArray};
 use arrow_pyarrow::PyArrowType;
+use fg_embed::Client as Rpcs;
 use fg_link::{Link, Stream};
 use fg_model::rpc::ActorRoute;
-use fg_embed::Client as Rpcs;
 use fg_model::wire::{ActorCall, Msg, Reply, Rpc};
 use fg_model::{Error, Result};
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared};
 use pyo3::exceptions::PyTimeoutError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -40,15 +42,18 @@ impl Session {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let link = match route.addr.strip_prefix("unix:").unwrap_or(&route.addr) {
             path if path.starts_with('/') => Link::dial(path.as_ref()).await?,
-            addr => fg_embed::dial_cluster(addr).await?,
+            addr => Link::dial_trusted(addr).await?,
         };
         let n = NEXT.fetch_add(1, Relaxed);
         let stream = Arc::new(link.open(&format!("actor/{name}/{n}/{}", route.ticket)).await?);
-        let (owed, mut replies) = mpsc::unbounded_channel();
+        let (owed, mut replies) = mpsc::unbounded_channel::<(oneshot::Sender<Result<Msg>>, _)>();
         let reader = stream.clone();
         tokio::spawn(async move {
             while let Some((tx, permits)) = replies.recv().await {
-                let reply = reader.recv().await.and_then(|m| m.ok_or_else(|| Error::Failed("the actor's node ended its stream".into())));
+                let reply = reader
+                    .recv()
+                    .await
+                    .and_then(|m| m.ok_or_else(|| Error::Failed("the actor's node ended its stream".into())));
                 drop(permits);
                 drop(tx.send(reply));
             }
@@ -67,7 +72,9 @@ impl Session {
         self.owed.send((tx, [one, size])).map_err(|_| Error::Failed("the actor session is closed".into()))?;
         let seq = self.seq.fetch_add(1, Relaxed);
         self.stream.send(Msg::ActorCall(ActorCall { seq, method, body })).await?;
-        Ok(ActorReply { rx: Mutex::new(rx), got: Default::default() })
+        let gone = |_| "the actor session ended".to_string();
+        let reply = async move { rx.await.map_err(gone)?.map_err(|e| e.to_string()) };
+        Ok(ActorReply { reply: reply.boxed().shared() })
     }
 
     /// Ends the session's stream: the actor answers what it was sent, then stops.
@@ -97,7 +104,8 @@ impl Sessions {
             Some(session) => session,
             None => {
                 let bundle = blobs.and_then(|b| b.keys().iter().next()).map(|k| k.extract()).transpose()?;
-                let (rpc, rows) = (Rpc::ActorOpen { name: name.into(), ir, idle_s, bundle }, crate::blob_rows(blobs)?);
+                let (rpc, rows) =
+                    (Rpc::ActorOpen { name: name.into(), ir, idle_s, bundle }, crate::blob_rows(blobs)?);
                 let session = block(py, async {
                     match client.rpc(rpc, rows).await?.0 {
                         Reply::Actor(route) => Session::open(name, route).await,
@@ -109,7 +117,11 @@ impl Sessions {
                 session
             }
         };
-        block(py, session.call(method, args)).py()
+        let sent = block(py, session.call(method, args));
+        if sent.is_err() {
+            self.0.lock().unwrap().retain(|_, s| !Arc::ptr_eq(s, &session)); // the next call reopens
+        }
+        sent.py()
     }
 
     /// `Actor.stop`: ends the session's stream, then waits until the actor stopped.
@@ -125,11 +137,10 @@ impl Sessions {
     }
 }
 
-/// The reply of one actor call (`Future`).
+/// The reply of one actor call (`Future`); several threads may wait for it.
 #[pyclass(frozen)]
 pub(crate) struct ActorReply {
-    rx: Mutex<oneshot::Receiver<Result<Msg>>>,
-    got: Mutex<Option<RecordBatch>>,
+    reply: Shared<BoxFuture<'static, std::result::Result<Msg, String>>>,
 }
 
 #[pymethods]
@@ -137,14 +148,10 @@ impl ActorReply {
     /// The reply as one row: `value`, or the raised `type_name`, `message` and `traceback`.
     #[pyo3(signature = (timeout=None))]
     fn result(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<PyArrowType<RecordBatch>> {
-        if let Some(batch) = self.got.lock().unwrap().clone() {
-            return Ok(PyArrowType(batch));
-        }
-        let mut rx = self.rx.lock().unwrap();
         let wait = Duration::from_secs_f64(timeout.unwrap_or(f64::MAX / 4.0).clamp(0.0, 1e9));
-        let msg = match block(py, tokio::time::timeout(wait, &mut *rx)) {
+        let msg = match block(py, tokio::time::timeout(wait, self.reply.clone())) {
             Err(_) => return Err(PyTimeoutError::new_err("the actor call is still running")),
-            Ok(got) => got.unwrap_or_else(|_| Err(Error::Failed("the actor session ended".into()))).py()?,
+            Ok(got) => got.map_err(FieldgraphError::new_err)?,
         };
         let text = |s: String| Arc::new(StringArray::from(vec![s])) as ArrayRef;
         let batch = match msg {
@@ -157,7 +164,6 @@ impl ActorReply {
             .map_err(|e| FieldgraphError::new_err(e.to_string()))?,
             other => return Err(FieldgraphError::new_err(format!("actor reply: unexpected {other:?}"))),
         };
-        *self.got.lock().unwrap() = Some(batch.clone());
         Ok(PyArrowType(batch))
     }
 }

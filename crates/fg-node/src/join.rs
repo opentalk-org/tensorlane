@@ -260,7 +260,6 @@ impl Joined {
 /// A version of a stored table as a view reads it: its id, Lance version, and the catalog files
 /// and recipes of its computed columns at that version.
 #[derive(Clone)]
-#[allow(dead_code)] // N-cell's follow feed calls it (requests/N-cell.md)
 pub(crate) struct Version {
     pub table: TableId,
     pub lance: u64,
@@ -269,7 +268,8 @@ pub(crate) struct Version {
 }
 
 impl Version {
-    /// The visible rows of fragment `f`, columns `columns` (computed ones overlaid), and `_rowaddr`.
+    /// The visible rows of fragment `f`, columns `columns` (none: all; computed ones overlaid), and
+    /// `_rowaddr`.
     async fn fragment(&self, store: &Store, f: FileId, columns: &[&str]) -> Result<Vec<RecordBatch>> {
         let (files, recipes) = (self.files.clone(), self.recipes.clone());
         let rows = tables::fragment_rows(
@@ -283,14 +283,16 @@ impl Version {
         )
         .await?;
         let pick = |b: RecordBatch| -> Result<RecordBatch> {
-            let idx = columns.iter().chain(&["_rowaddr"]).map(|c| b.schema().index_of(c));
+            let schema = b.schema();
+            let all = schema.fields().iter().map(|f| f.name().as_str()).filter(|c| *c != "_rowaddr");
+            let named: Vec<&str> = if columns.is_empty() { all.collect() } else { columns.to_vec() };
+            let idx = named.iter().chain(&["_rowaddr"]).map(|c| b.schema().index_of(c));
             Ok(b.project(&idx.collect::<std::result::Result<Vec<_>, _>>()?)?)
         };
         rows.try_collect::<Vec<_>>().await?.into_iter().map(pick).collect()
     }
 }
 
-#[allow(dead_code)] // N-cell's follow feed calls it (requests/N-cell.md)
 /// The edits of a table from `old` to `new`, columns `columns`, as one consolidated delta: rows
 /// deleted or replaced at −1 with their old values, added rows at +1, and the rows of fragments
 /// `cells` (whose computed columns changed) as −old/+new, so that only rows that changed remain.

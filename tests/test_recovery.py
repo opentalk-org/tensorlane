@@ -30,6 +30,10 @@ def double(x: int) -> int:
     return 2 * x
 
 
+def triple(x: int) -> int:
+    return 3 * x
+
+
 def logged(x: int, log: str) -> int:
     with open(log, "a") as f:
         f.write(f"{x}\n")
@@ -45,17 +49,21 @@ def count(p, q: str) -> int:
 
 
 def head(cluster) -> Path:
-    return Path(cluster.store, "_catalog", "head.json")
+    return Path(cluster.store, cluster.name, "_catalog", "head.json")  # the project's catalog
 
 
 def seq_of(cluster) -> int:
     return json.loads(head(cluster).read_text())["seq"]
 
 
-def lose_the_host(cluster, *flags: str) -> None:
-    """Kills the server, deletes its catalog (a fresh host) and starts it again on the store."""
-    cluster.signal("server", signal.SIGKILL)
-    for f in Path(cluster.store, "_catalog").glob("catalog.sqlite*"):
+def lose_the_host(cluster, *flags: str, clean: bool = False) -> None:
+    """Kills (or `clean`: stops) the server, deletes its catalog (a fresh host) and starts it again."""
+    if clean:
+        cluster.procs["server"].send_signal(signal.SIGTERM)
+        assert cluster.procs["server"].wait(timeout=20) == 0
+    else:
+        cluster.signal("server", signal.SIGKILL)
+    for f in Path(cluster.store).glob("**/_catalog/catalog.sqlite*"):  # the cluster's and each project's
         f.unlink()
     cluster.server(*flags)
     restored = Path(cluster.store, "_catalog", "catalog.sqlite")
@@ -97,21 +105,45 @@ def test_fresh_host_restores_from_snapshot_and_readopts_newer_rounds(cluster, mo
     p = cluster.project()
     t = p.table("t", numbers(0, 3))
     t["y"] = fg.op(double)(t.x)
+    p.table("v", numbers(0, 4))
     job = p.run(t.y).wait(30)
     assert job.status == "succeeded"
-    monkeypatch.setenv(
-        "FG_TOKEN", owner_token(cluster)
-    )  # tokens must survive: no anonymous client from now on
+    monkeypatch.setenv("FG_TOKEN", owner_token(cluster))  # tokens survive: no anonymous client from now on
     cluster.restart("server", "--snapshot-interval", "1h")  # one snapshot as it starts
     wait_until(lambda: head(cluster).exists() and seq_of(cluster) > 1, deadline=20)
-    p = cluster.project()
-    p.table("t").append(numbers(3, 5))  # a round after the snapshot
-    p.table("u", numbers(0, 2))  # a table created after the snapshot
+    p = cluster.project()  # every change below comes after the snapshot
+    t = p.table("t")
+    t.append(numbers(3, 5))
+    t["y"] = fg.op(triple)(t.x)  # a new recipe
+    assert p.run(t.y).wait(30).status == "succeeded"
+    p.table("u", numbers(0, 2))  # a new table
+    p.rename("t", "t2")
+    p.drop("v")
+    p.table("v", numbers(0, 1))  # a dropped name reused
     lose_the_host(cluster, "--snapshot-interval", "1h")
     p = cluster.project()
-    assert (count(p, "t"), count(p, "u")) == (5, 2), "the rounds after the snapshot are re-adopted"
+    names = {r["name"] for r in p.sql("SELECT name FROM fg.tables").to_pylist()}
+    assert names == {"t2", "u", "v"}, "creates, renames and drops are replayed"
+    assert (count(p, "t2"), count(p, "u"), count(p, "v")) == (5, 2, 1), "rounds after the snapshot re-adopted"
+    q = "SELECT op_key FROM fg.recipes WHERE table_name = 't2' AND \"column\" = 'y' AND current"
+    triples = "SELECT op_key FROM fg.ops WHERE name = 'triple'"
+    assert p.sql(q).to_pylist() == p.sql(triples).to_pylist() != [], "the newer recipe is current"
     jobs = p.sql(f"SELECT status FROM fg.jobs WHERE id = '{job.id}'").to_pylist()
     assert jobs == [{"status": "succeeded"}], "job metadata survives"
+
+
+def test_clean_shutdown_takes_a_snapshot(cluster):
+    p = cluster.project()
+    t = p.table("t", numbers(0, 3))
+    cluster.restart("server", "--snapshot-interval", "1h")
+    wait_until(lambda: head(cluster).exists() and seq_of(cluster) > 1, deadline=20)
+    p = cluster.project()
+    t = p.table("t")
+    t["y"] = fg.op(double)(t.x)
+    job = p.run(t.y).wait(30)  # its job record lives only in the catalog
+    lose_the_host(cluster, "--snapshot-interval", "1h", clean=True)
+    jobs = cluster.project().sql(f"SELECT status FROM fg.jobs WHERE id = '{job.id}'").to_pylist()
+    assert jobs == [{"status": "succeeded"}]
 
 
 def test_interrupted_snapshot_upload_keeps_the_previous_head(cluster):
@@ -123,7 +155,7 @@ def test_interrupted_snapshot_upload_keeps_the_previous_head(cluster):
     snapshots.chmod(0o555)  # every later upload fails and retries
     try:
         seq = seq_of(cluster)
-        catalog = sqlite3.connect(Path(cluster.store, "_catalog", "catalog.sqlite"))
+        catalog = sqlite3.connect(Path(cluster.store, cluster.name, "_catalog", "catalog.sqlite"))
         reserved = "SELECT next FROM counters WHERE name = 'snapshots'"
         wait_until(
             lambda: catalog.execute(reserved).fetchone()[0] > seq + 1, deadline=20
@@ -145,9 +177,9 @@ def test_compaction_keeps_hits_order_and_coverage(cluster, tmp_path):
     t.delete("5")
     t["y"] = fg.op(logged)(t.x, str(log))
     assert p.run(t.y).wait(60).status == "succeeded"
-    edits = "fg.versions WHERE table_name = 't' AND job IS NULL"
-    before, order, calls = count(p, edits), rows(p, "SELECT _id, y FROM t ORDER BY _pos"), log.read_text()
-    wait_until(lambda: count(p, edits) > before, deadline=60)  # a version no job and no edit made
+    versions = "fg.versions WHERE table_name = 't'"
+    before, order, calls = count(p, versions), rows(p, "SELECT _id, y FROM t ORDER BY _pos"), log.read_text()
+    wait_until(lambda: count(p, versions) > before, deadline=60)  # with no edit or run since: a compaction
     assert rows(p, "SELECT _id, y FROM t ORDER BY _pos") == order, "order and values survive compaction"
     assert {"_id": "5", "y": 10} not in order and count(p, "t WHERE _id = '5'") == 0, (
         "a deleted row stays deleted"
@@ -171,9 +203,6 @@ def test_index_serves_lookups_and_keeps_the_cache(cluster, tmp_path):
     for where, n in [("x = 7", 1), ("x IN (3, 1500)", 2), ("y BETWEEN 10 AND 18", 5)]:
         assert count(p, f"t WHERE {where}") == n, where
         plan = str(rows(p, f"EXPLAIN ANALYZE SELECT _id FROM t WHERE {where}"))
-        assert "output_rows=2000" not in plan, f"{where} reads index pages, not the table: {plan}"
-    u = p.table("u", numbers(0, 3), index=["nope"])
-    u["y"] = fg.op(logged)(u.x, str(log))
+        assert "output_rows=2.00 K" not in plan, f"{where} reads index pages, not all 2,000 rows: {plan}"
     with pytest.raises(Exception, match="nope"):
-        p.run(u.y).wait(30)
-    assert log.read_text() == calls, "a bad index column fails before any work"
+        p.table("u", numbers(0, 3), index=["nope"])  # fails at definition, before any work

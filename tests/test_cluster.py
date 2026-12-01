@@ -1,12 +1,14 @@
 """`fg server` and `fg node` over TCP+TLS: leases, fencing, node loss and restarts (MVP 2)."""
 
 import os
+import pathlib
 import signal
 import subprocess
 
-import fieldgraph as fg
 import pytest
 from conftest import FG, wait_until
+
+import fieldgraph as fg
 
 pytestmark = pytest.mark.cluster_only
 
@@ -58,13 +60,14 @@ def test_remote_ops_run_over_tls(p, cluster):
     p.worker("b", ops=["host"], hosts="node-b")
     assert p.run(t.h).wait(60).status == "succeeded"
     assert set(p.get(t.h)) == {"node-b"}
-    transports = rows(p, "SELECT transport FROM fg.workers WHERE host = 'node-b'")
-    assert transports and all(r["transport"] == "tcp+tls" for r in transports)
+    workers = "SELECT transport FROM fg.workers WHERE host = 'node-b'"
+    transports = wait_until(lambda: rows(p, workers), deadline=10)  # fg.workers follows node beats
+    assert all(r["transport"] == "tcp+tls" for r in transports), transports
     # Once the cluster has tokens, a node joins only with a node token of its own.
     client, node = cluster.token()["secret"], cluster.token("--node")["secret"]
     joining = cluster.env("node-x", FG_STORE=cluster.store, FG_TOKEN=client)
     refused = subprocess.run([FG, "node", "--connect", cluster.nodes], env=joining, capture_output=True, text=True,
-                             timeout=30)  # fmt: skip
+                             timeout=30, check=False)  # fmt: skip
     assert refused.returncode != 0 and "node token" in refused.stderr, refused.stderr
     joining = cluster.env("node-y", FG_STORE=cluster.store, FG_TOKEN=node)
     cluster.procs["node-y"] = subprocess.Popen([FG, "node", "--connect", cluster.nodes], env=joining)
@@ -82,7 +85,7 @@ def test_killed_node_work_moves_and_rows_commit_once(p, cluster, tmp_path):
     assert job.wait(60).status == "succeeded"
     assert p.get(t.y) == [2 * i for i in range(200)]
     assert rows(p, "SELECT count(*) AS n, count(DISTINCT _id) AS d FROM t")[0] == {"n": 200, "d": 200}
-    runs = [int(line) for line in open(log).read().split()]
+    runs = [int(line) for line in pathlib.Path(log).read_text().split()]
     assert all(runs.count(x) == 1 for x in done), "committed rows were not computed again"
 
 
@@ -92,7 +95,9 @@ def test_paused_node_is_fenced_and_its_late_publishes_refused(p, cluster):
     job = p.run(t.y)
     node = wait_until(lambda: holder(p), deadline=30)
     cluster.signal(node, signal.SIGSTOP)
-    wait_until(lambda: not rows(p, f"SELECT alive FROM fg.nodes WHERE id = '{node}'")[0]["alive"], deadline=30)
+    wait_until(
+        lambda: not rows(p, f"SELECT alive FROM fg.nodes WHERE id = '{node}'")[0]["alive"], deadline=30
+    )
     cluster.signal(node, signal.SIGCONT)
     assert job.wait(60).status == "succeeded"
     assert rows(p, "SELECT count(*) AS n, count(DISTINCT _id) AS d FROM t")[0] == {"n": 200, "d": 200}
@@ -105,7 +110,9 @@ def test_restarted_node_keeps_its_id_and_the_job_completes(p, cluster):
     job = p.run(t.y)
     node = wait_until(lambda: committed(p) > 0 and holder(p), deadline=30)
     cluster.restart(node)
-    wait_until(lambda: rows(p, f"SELECT alive FROM fg.nodes WHERE id = '{node}'") == [{"alive": True}], deadline=30)
+    wait_until(
+        lambda: rows(p, f"SELECT alive FROM fg.nodes WHERE id = '{node}'") == [{"alive": True}], deadline=30
+    )
     assert job.wait(60).status == "succeeded"
     assert p.get(t.y) == [2 * i for i in range(100)]
     assert sorted(r["id"] for r in rows(p, "SELECT id FROM fg.nodes")) == ["node-a", "node-b"]
@@ -123,9 +130,10 @@ def test_cancel_with_a_silent_node_ends_after_the_deadline(p, cluster):
     wait_until(lambda: not leased_to(p, node), deadline=30)
 
 
-def test_cancelled_job_never_runs_again_when_its_node_returns(p, cluster):
+def test_cancelled_job_never_runs_again_when_its_node_returns(p, cluster, tmp_path):
+    log = tmp_path / "runs.log"
     t = p.table("t", numbers(200))
-    t["y"] = fg.op(slow)(t.x)
+    t["y"] = fg.op(logged)(t.x, str(log))
     job = p.run(t.y)
     node = wait_until(lambda: holder(p), deadline=30)
     cluster.signal(node, signal.SIGSTOP)
@@ -133,9 +141,17 @@ def test_cancelled_job_never_runs_again_when_its_node_returns(p, cluster):
     assert job.wait(30).status == "cancelled"
     done = committed(p)
     cluster.signal(node, signal.SIGCONT)
-    wait_until(lambda: rows(p, f"SELECT alive FROM fg.nodes WHERE id = '{node}'") == [{"alive": True}], deadline=30)
+    wait_until(
+        lambda: rows(p, f"SELECT alive FROM fg.nodes WHERE id = '{node}'") == [{"alive": True}], deadline=30
+    )
     wait_until(lambda: not leased_to(p, node), deadline=30)
-    assert committed(p) == done  # the fenced gen commits nothing more
+    u = p.table("u", numbers(4))
+    u["a"], u["b"] = fg.op(slow)(u.x), fg.op(host)(u.x)
+    assert p.run(u.a).wait(30).status == "succeeded"  # two whole jobs as sync points
+    runs = log.read_text()
+    assert p.run(u.b).wait(30).status == "succeeded"
+    assert log.read_text() == runs, "the returned node stopped computing the cancelled job"
+    assert committed(p) == done, "the fenced gen commits nothing more"
 
 
 def test_coordinator_restart_fails_running_jobs(p, cluster, monkeypatch):
@@ -162,10 +178,22 @@ def test_catalog_sql_needs_no_node(p, cluster):
     assert rows(p, "SELECT count(*) AS n FROM t") == [{"n": 3}]  # the coordinator reads data for SQL
 
 
+def test_two_projects_share_one_cluster_and_each_sees_only_its_own(p, cluster):
+    other = cluster.project("other")
+    p.table("t", [{"id": "a", "x": 1}])
+    other.table("t", [{"id": "b", "x": 2}, {"id": "c", "x": 3}])
+    p.table("t")["y"] = fg.op(host)(p.table("t").x)
+    assert p.run(p.table("t").y).wait(30).status == "succeeded"
+    assert rows(p, "SELECT x FROM t") == [{"x": 1}]
+    assert rows(other, "SELECT x FROM t ORDER BY x") == [{"x": 2}, {"x": 3}]
+    assert rows(other, "SELECT count(*) AS n FROM fg.jobs") == [{"n": 0}], "p's job is not other's"
+
+
 def test_work_goes_only_to_nodes_on_the_cluster_version(p, cluster):
     cluster.signal("node-b", signal.SIGKILL)
     cluster.procs["node-c"] = subprocess.Popen(
-        [FG, "node", "--connect", cluster.nodes], env=cluster.env("node-c", FG_STORE=cluster.store, FG_VERSION="0.0.1")
+        [FG, "node", "--connect", cluster.nodes],
+        env=cluster.env("node-c", FG_STORE=cluster.store, FG_VERSION="0.0.1"),
     )
     wait_until(lambda: rows(p, "SELECT version FROM fg.nodes WHERE id = 'node-c'"), deadline=30)
     t = p.table("t", numbers(20))

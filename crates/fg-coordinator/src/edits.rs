@@ -23,6 +23,7 @@ use fg_model::rpc::WriteGrant;
 use fg_model::{Error, Result};
 use fg_store::catalog::{Advance, Catalog, RoundRecord};
 use fg_store::objstore::Store;
+use fg_store::reconcile::CatalogEdit;
 use fg_store::tables::{self, Carry, Change, Reinsert};
 use futures::TryStreamExt;
 use lance::deps::datafusion::arrow::compute::{cast, concat_batches, take_record_batch};
@@ -315,8 +316,8 @@ impl crate::Shared {
     /// writes `f<id>`, pushes to the followers, and publishes on `publish/<gen>/<table>`; closing
     /// that stream ends the gen. Its tag is a fresh job id with no record, so a duplicate `_id`
     /// within one append fails it, and an `_id` already stored is an upsert.
-    /// Makes `recipe` (op key under constants) the current recipe of `column`. Definitions order
-    /// strictly, even within one clock tick.
+    /// Makes `recipe` (op key under constants) the current recipe of `column`, with the row of
+    /// its op, as one catalog edit. Definitions order strictly, even within one clock tick.
     pub(crate) async fn define(
         &self,
         t: TableId,
@@ -324,6 +325,7 @@ impl crate::Shared {
         (op_key, recipe): (fg_model::ids::Key, fg_model::ids::Key),
         args: &fg_model::record::Args,
         job: fg_model::ids::JobId,
+        op: Option<fg_model::fleet::Op>,
     ) -> Result<()> {
         let q = fg_model::record::Query {
             order: Some("defined DESC".into()),
@@ -334,18 +336,18 @@ impl crate::Shared {
             self.catalog.rows::<fg_model::record::Recipe>(q).await?.pop().map_or(0, |r| r.defined.0 + 1);
         let defined = fg_model::record::Time(crate::jobs::now().0.max(last));
         let (column_name, args, job, removed) = (column.to_owned(), args.clone(), Some(job), None);
-        self.catalog
-            .put(&[fg_model::record::Recipe {
-                table_id: t,
-                column_name,
-                op_key,
-                job,
-                defined,
-                args,
-                recipe,
-                removed,
-            }])
-            .await
+        let row = fg_model::record::Recipe {
+            table_id: t,
+            column_name,
+            op_key,
+            job,
+            defined,
+            args,
+            recipe,
+            removed,
+        };
+        let edits = op.map(CatalogEdit::Op).into_iter().chain([CatalogEdit::Recipe(row)]);
+        crate::round::edit(self, edits.map(|e| (t, e)).collect()).await
     }
 
     /// A client writer's grant. If no publish stream opens within the lease TTL, the writer's gen

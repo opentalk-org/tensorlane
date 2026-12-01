@@ -2,11 +2,10 @@
 //! cluster). Each method is one `Rpc`; option dicts arrive in the JSON shapes of `fg_model::rpc`.
 
 use crate::block;
-use crate::errors::{FieldgraphError, Raise, job_meta, run_options, table_options, worker};
+use crate::errors::{FieldgraphError, Raise, job, job_meta, json, run_options, table_options, worker};
 use arrow_array::RecordBatch;
 use arrow_pyarrow::{FromPyArrow, PyArrowType, ToPyArrow};
 use fg_embed::{Answer, Client as Rpcs, Config, Embed, unexpected};
-use fg_model::ids::JobId;
 use fg_model::record::JobState;
 use fg_model::rpc::Submit;
 use fg_model::wire::{Reply, Rpc};
@@ -41,11 +40,15 @@ impl Client {
         store: Option<String>,
     ) -> PyResult<PyClassInitializer<Client>> {
         let client = block(py, async {
-            let client = Rpcs::new(fg_embed::dial_cluster(&cluster).await?);
+            let client = Rpcs::new(fg_embed::dial_cluster(&cluster, Some(&name)).await?);
             client.rpc(Rpc::Open { project: name, store }, vec![]).await?;
             Ok(client)
         });
-        Ok(PyClassInitializer::from(Runtime { conn: Conn::Cluster(client.py()?), actors: Default::default() }).add_subclass(Client))
+        Ok(PyClassInitializer::from(Runtime {
+            conn: Conn::Cluster(client.py()?),
+            actors: Default::default(),
+        })
+        .add_subclass(Client))
     }
 }
 
@@ -295,7 +298,7 @@ impl Runtime {
 }
 
 impl Runtime {
-    fn client(&self) -> &Rpcs {
+    pub(crate) fn client(&self) -> &Rpcs {
         match &self.conn {
             Conn::Local(e) => e,
             Conn::Cluster(c) => c,
@@ -381,17 +384,4 @@ impl Lines {
         }
         Ok(self.lines.pop_front())
     }
-}
-
-/// A job id; text that is not one names no job (`KeyError`).
-fn job(id: &str) -> PyResult<JobId> {
-    id.parse::<JobId>().map_err(|_| pyo3::exceptions::PyKeyError::new_err(format!("job {id:?}")))
-}
-
-/// Canonical JSON of a JSON-able value (`separators=(",", ":")`, `ensure_ascii=False`).
-fn json(value: &Bound<PyAny>) -> PyResult<String> {
-    let kwargs = PyDict::new(value.py());
-    kwargs.set_item("separators", (",", ":"))?;
-    kwargs.set_item("ensure_ascii", false)?;
-    value.py().import("json")?.call_method("dumps", (value,), Some(&kwargs))?.extract()
 }

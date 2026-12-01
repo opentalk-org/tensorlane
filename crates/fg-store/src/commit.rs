@@ -9,6 +9,7 @@
 use crate::Ctx;
 use crate::catalog::{Advance, Catalog, RoundRecord, on};
 use crate::objstore::Store;
+use crate::reconcile::CatalogEdit;
 use crate::tables::{FileKind, FileRef, VERSION, deletions, write_fragment};
 use crate::{cellrun_io, keep};
 use arrow_array::RecordBatch;
@@ -19,10 +20,8 @@ use fg_model::{Error, Result};
 use futures::future::try_join_all;
 use lance::dataset::transaction::{Operation, RewriteGroup, Transaction};
 use lance::datatypes::Schema;
-use lance::table::format::{DataFile, Fragment, Manifest, ManifestBuildConfig};
+use lance::table::format::{DataFile, Fragment, Manifest};
 use lance_core::utils::deletion::DeletionVector;
-use lance_table::io::commit::write_manifest_file_to_path;
-use lance_table::io::commit::{CommitHandler, ManifestNamingScheme, UnsafeCommitHandler};
 use lance_table::io::deletion::write_deletion_file;
 use object_store::path::Path;
 use std::collections::BTreeMap;
@@ -60,12 +59,23 @@ pub async fn commit_with(
     retired_packs(catalog, &record).await?;
     let retired =
         |t: TableId| record.retired.iter().filter(move |r| r.0 == t).map(|r| r.1).collect::<Vec<_>>();
-    let tables = round
-        .iter()
-        .filter(|c| c.files.iter().any(|f| f.kind == FileKind::Fragment) || !c.deletes.is_empty());
-    let tags = |c: &Change| Some((record.round, c.job, tables.clone().count()));
-    let steps =
-        try_join_all(round.iter().map(|c| step(store, catalog, c, retired(c.table), tags(c)))).await?;
+    // A table the round only edits in the catalog gets a metadata-only version, once it has data.
+    let mut round = round.to_vec();
+    for t in record.edits.iter().map(|e| e.0).collect::<std::collections::BTreeSet<_>>() {
+        if !round.iter().any(|c| c.table == t) && catalog.head_row(t).await?.is_some() {
+            round.push(Change { table: t, files: vec![], deletes: vec![], job: None });
+        }
+    }
+    let edits =
+        |t: TableId| record.edits.iter().filter(move |e| e.0 == t).map(|e| e.1.clone()).collect::<Vec<_>>();
+    let writes = |c: &Change| {
+        c.files.iter().any(|f| f.kind == FileKind::Fragment)
+            || !c.deletes.is_empty()
+            || !edits(c.table).is_empty()
+    };
+    let tags = |c: &Change| Some((record.round, c.job, round.iter().filter(|c| writes(c)).count()));
+    let steps = round.iter().map(|c| step(store, catalog, c, retired(c.table), tags(c), edits(c.table)));
+    let steps = try_join_all(steps).await?;
     let (mut advances, mut heads, mut record) = (vec![], vec![], record);
     for (advance, head, gone) in steps {
         record.retired.extend(gone.into_iter().map(|f| (advance.table, f)));
@@ -93,49 +103,6 @@ async fn retired_packs(catalog: &Catalog, record: &RoundRecord) -> Result<()> {
         Some(k) => Err(Error::Transient(format!("{k}: retired by GC; upload its blobs again"))),
         None => Ok(()),
     }
-}
-
-/// The `fg.round`, `fg.job` and `fg.tables` keys of a manifest (snapshot reconcile reads them):
-/// the round, its job and how many tables it wrote manifests for. `None` drops them.
-type Tags = Option<(u64, Option<JobId>, usize)>;
-
-pub(crate) async fn put_manifest(
-    store: &Store,
-    base: &Path,
-    tx: Transaction,
-    current: Option<&Manifest>,
-    tags: Tags,
-) -> Result<Manifest> {
-    let config = ManifestBuildConfig::new().with_disable_transaction_file(true);
-    let ids: Vec<u64> = match &tx.operation {
-        Operation::Overwrite { fragments, .. } => fragments.iter().map(|f| f.id).collect(),
-        _ => vec![],
-    };
-    let (mut manifest, indices) = tx.build_manifest(current, vec![], "", &config).ctx("manifest")?;
-    if !ids.is_empty() {
-        // An overwrite renumbers its fragments; a first version keeps the ids we assigned.
-        let fragments = Arc::make_mut(&mut manifest.fragments);
-        fragments.iter_mut().zip(ids).for_each(|(f, id)| f.id = id);
-        manifest.update_max_fragment_id();
-    }
-    let meta = &mut manifest.table_metadata;
-    meta.retain(|k, _| !["fg.round", "fg.job", "fg.tables"].contains(&k.as_str()));
-    if let Some((round, job, tables)) = tags {
-        meta.insert("fg.round".into(), round.to_string());
-        meta.insert("fg.tables".into(), tables.to_string());
-        job.into_iter().for_each(|j| drop(meta.insert("fg.job".into(), j.to_string())));
-    }
-    let put = UnsafeCommitHandler.commit(
-        &mut manifest,
-        Some(indices),
-        base,
-        store.lance(),
-        write_manifest_file_to_path,
-        ManifestNamingScheme::V2,
-        None,
-    );
-    put.await.map_err(|e| Error::Failed(format!("manifest: {e:?}")))?;
-    Ok(manifest)
 }
 
 /// Applies the deletes of `c` that name fragments it adds (a writer voiding rows it wrote earlier
@@ -227,26 +194,32 @@ async fn step(
     catalog: &Catalog,
     c: &Change,
     replaced: Vec<FileId>,
-    tags: Tags,
+    tags: crate::lancefile::Tags,
+    mut edits: Vec<CatalogEdit>,
 ) -> Result<(Advance, Option<Arc<Manifest>>, Vec<FileId>)> {
     let (head, recipes) = futures::try_join!(catalog.head_row(c.table), catalog.recipes(c.table))?;
     let base = Path::from(store.table_path(c.table));
     let fragments: Vec<&FileRef> = c.files.iter().filter(|f| f.kind == FileKind::Fragment).collect();
     let cells_only = fragments.is_empty() && c.deletes.is_empty();
     let (old, manifest) = match head {
-        Some(Head { version, lance, .. }) if cells_only => {
+        Some(Head { version, lance, .. }) if cells_only && edits.is_empty() => {
             (Some(store.manifest(c.table, if lance == 0 { version } else { lance }).await?), None)
         }
         Some(Head { version, lance, .. }) => {
             let old = store.manifest(c.table, if lance == 0 { version } else { lance }).await?;
             let mut new = fragments.iter().map(|f| data_file(&old.schema, f)).collect::<Result<Vec<_>>>()?;
             let rest = void_new(store, c, old.version, &mut new).await?;
-            let op = operation(store, c, &old, new, &replaced, &rest).await?;
-            let m =
-                put_manifest(store, &base, Transaction::new(old.version, op, None), Some(&old), tags).await?;
+            let op = match cells_only {
+                // Only catalog edits: the same data under a new version that records them.
+                true => Operation::Project { schema: old.schema.clone(), preserves_nullability: true },
+                false => operation(store, c, &old, new, &replaced, &rest).await?,
+            };
+            let tx = Transaction::new(old.version, op, None);
+            let m = crate::lancefile::put_manifest(store, &base, tx, Some(&old), tags, &edits).await?;
             (Some(old), Some(Arc::new(m)))
         }
         None => {
+            edits.splice(0..0, crate::reconcile::creation(catalog, c.table, &recipes).await?);
             let first =
                 fragments.first().ok_or_else(|| Error::Invalid("a new table needs a fragment".into()))?;
             let mut schema = Schema::try_from(first.schema.as_ref()).ctx("schema")?;
@@ -260,7 +233,17 @@ async fn step(
             let op = Operation::Overwrite { fragments, schema, config_upsert_values, initial_bases };
             (
                 None,
-                Some(Arc::new(put_manifest(store, &base, Transaction::new(0, op, None), None, tags).await?)),
+                Some(Arc::new(
+                    crate::lancefile::put_manifest(
+                        store,
+                        &base,
+                        Transaction::new(0, op, None),
+                        None,
+                        tags,
+                        &edits,
+                    )
+                    .await?,
+                )),
             )
         }
     };
@@ -288,8 +271,13 @@ async fn step(
             v.files_read = keep::reads(&v.column_name, v.fragment, &recipes, &live);
         }
     }
-    let rows = fragments.iter().map(|f| f.rows).sum();
-    let kind = if c.job.is_some() { VersionKind::Job } else { VersionKind::Edit };
+    // A version that replaces files (compaction) is a system one and adds no rows.
+    let (kind, rows) = match (replaced.is_empty(), c.job) {
+        (false, _) => (VersionKind::System, 0),
+        (true, None) if cells_only && c.files.is_empty() => (VersionKind::System, 0),
+        (true, Some(_)) => (VersionKind::Job, fragments.iter().map(|f| f.rows).sum()),
+        (true, None) => (VersionKind::Edit, fragments.iter().map(|f| f.rows).sum()),
+    };
     let (from, lance) = (head.map(|h| h.version), manifest.as_ref().map(|m| m.version));
     let advance = Advance { table: c.table, from, to, lance, kind, rows, job: c.job, files, coverage };
     // A fragment whose every row is deleted leaves the Lance version, so it leaves the live files.

@@ -1,5 +1,6 @@
 use super::*;
 use JobState::*;
+use fg_store::catalog::Catalog;
 
 fn end(ops: &[(u64, u64)]) -> Event {
     Event::End(ops.iter().map(|&(done, failed)| Count { done, failed }).collect())
@@ -50,30 +51,40 @@ async fn job_state_machine() {
 }
 
 #[tokio::test]
-async fn failure_records_become_one_errors_change() {
-    let s = fg_testkit::TempStore::default();
-    let store = Store::new(std::sync::Arc::new(s.faults.clone()), &s.url).unwrap();
-    let catalog = Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
-    let blocks = crate::blocks::Blocks::new(catalog.clone());
-    let (job, op) = (JobId(3), |_: JobId, c: &str| Some(format!("{c}_op")));
-    let text =
-        |v: &str| std::sync::Arc::new(arrow_array::StringArray::from(vec![v])) as arrow_array::ArrayRef;
-    let columns = [
-        ("_id", "r3"),
-        ("column", "y"),
-        ("error_type", "ValueError"),
-        ("message", "x is 3"),
-        ("traceback", "tb"),
-    ];
-    let records = arrow_array::RecordBatch::try_from_iter(columns.map(|(c, v)| (c, text(v)))).unwrap();
-    let empty = records.slice(0, 0);
-    assert!(errors(&store, &catalog, &blocks, &[(job, &empty)], op).await.unwrap().is_none());
-    let change = errors(&store, &catalog, &blocks, &[(job, &records)], op).await.unwrap().unwrap();
-    crate::round::commit_round(&store, &catalog, &blocks, &[change], Default::default()).await.unwrap();
-    let q = "SELECT concat(job, ' ', op, ' ', message) FROM fg.errors";
-    let got = fg_store::sql::query(&store, &catalog, q).await.unwrap();
-    assert_eq!(
-        got[0].column(0).as_any().downcast_ref::<arrow_array::StringArray>().unwrap().value(0),
-        "job-3 y_op x is 3"
-    );
+async fn each_gen_gets_a_fresh_errors_block() {
+    let (c, _store) = crate::leases::tests::coordinator().await;
+    let (a, b) = (c.0.errors_block().await.unwrap().unwrap(), c.0.errors_block().await.unwrap().unwrap());
+    assert_eq!(a.0, fg_store::system::errors_table(&c.0.catalog).await.unwrap(), "fg.errors");
+    assert!(a.0 == b.0 && a.1 < b.1, "a block per gen, so failure positions never repeat");
+}
+
+#[test]
+fn a_loop_component_is_one_target() {
+    use fg_logic::ir::{GraphSpec, Name, Node, OpSpec, Param};
+    let mut graph = GraphSpec::default();
+    for (out, reads) in [("policy", "samples"), ("samples", "policy")] {
+        let op = OpSpec::new(out, Key([out.len() as u8; 16]), "python", out);
+        let read = Param::Stream { table: reads.into(), column: None, fields: vec![] };
+        let params = BTreeMap::from([(reads.to_owned(), read)]);
+        let (constants, id_field) = (Key::default(), String::new());
+        graph.nodes.insert(
+            Name::Rows(out.into()),
+            Node::Rows { op, params, constants, over: None, id_field, by: None },
+        );
+    }
+    let target = |table: &str, t| Target {
+        table: table.into(),
+        t: TableId(t),
+        names: vec![Name::Rows(table.into())],
+        recipes: vec![],
+        also: vec![],
+    };
+    let mut targets = vec![target("other", 1), target("policy", 2), target("samples", 3)];
+    let plan =
+        facts::Plan { graph, selection: Default::default(), heads: BTreeMap::new(), views: BTreeMap::new() };
+    facts::fold_loops(&plan, &mut targets);
+    let names: Vec<(TableId, usize)> = targets.iter().map(|t| (t.t, t.names.len())).collect();
+    assert_eq!(names, [(TableId(1), 1), (TableId(2), 2)], "one lease writes both members");
+    let also: Vec<TableId> = targets[1].also.iter().map(|a| a.t).collect();
+    assert_eq!(also, [TableId(3)], "the member keeps its table and recipes");
 }

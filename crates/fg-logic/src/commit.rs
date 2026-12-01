@@ -18,7 +18,7 @@
 use crate::order::kway;
 use arrow_schema::{DataType, Schema};
 use fg_model::Result;
-use fg_model::formats::{CellRun, Footer, Loc, Payload, bloom_has, decode_page};
+use fg_model::formats::{CellRun, Footer, Loc, Payload, bloom_has, find_in_page};
 use fg_model::ids::{FileId, JobId, Key, Pos};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -136,20 +136,19 @@ pub fn page(footer: &Footer, key: &Key) -> Option<usize> {
 }
 
 /// Looks `key` up in `runs`, newest first: the newest run holding it wins. `fetch(run, range)`
-/// returns those bytes of that run.
-pub fn probe<P: Payload>(
-    runs: &[Footer],
+/// returns those bytes of that run; a page is binary-searched in place, never decoded whole.
+pub fn probe<P: Payload, B: AsRef<[u8]>>(
+    runs: &[impl std::borrow::Borrow<Footer>],
     key: &Key,
-    mut fetch: impl FnMut(usize, Range<u64>) -> Vec<u8>,
+    mut fetch: impl FnMut(usize, Range<u64>) -> B,
 ) -> Result<Option<P>> {
-    for (r, footer) in runs.iter().enumerate() {
+    for (r, footer) in runs.iter().map(|f| f.borrow()).enumerate() {
         let Some(i) = page(footer, key) else { continue };
-        if !bloom_has(&fetch(r, footer.bloom_block(key)), key) {
+        if !bloom_has(fetch(r, footer.bloom_block(key)).as_ref(), key) {
             continue;
         }
-        let entries = decode_page::<P>(&fetch(r, footer.page(i)))?;
-        if let Ok(e) = entries.binary_search_by(|e| e.0.cmp(key)) {
-            return Ok(Some(entries[e].1));
+        if let Some(p) = find_in_page::<P>(fetch(r, footer.page(i)).as_ref(), key)? {
+            return Ok(Some(p));
         }
     }
     Ok(None)

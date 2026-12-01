@@ -51,3 +51,18 @@ fn cli_help_and_errors_are_golden() {
     let (out, code) = print(&rpc, &Reply::State(JobState::Partial));
     assert_eq!((out.as_str(), code), (r#"{"job":"job-3","status":"partial","error":null}"#, 3));
 }
+
+#[test]
+fn sql_rows_print_as_table_csv_or_json() {
+    use arrow_array::{ArrayRef, Int64Array, StringArray};
+    let x: ArrayRef = std::sync::Arc::new(Int64Array::from(vec![Some(1), None]));
+    let s: ArrayRef = std::sync::Arc::new(StringArray::from(vec![Some("a,\"b\""), Some("c")]));
+    let batch = fg_embed::RecordBatch::try_from_iter([("x", x), ("name", s)]).unwrap();
+    let out = |f: Option<&str>| rows(Format::from_env(f).unwrap(), std::slice::from_ref(&batch)).unwrap();
+    assert_eq!(out(None), "x     name\n1     a,\"b\"\nNULL  c");
+    assert_eq!(out(Some("csv")), "x,name\n1,\"a,\"\"b\"\"\"\n,c");
+    assert_eq!(out(Some("json")), "{\"x\":1,\"name\":\"a,\\\"b\\\"\"}\n{\"x\":null,\"name\":\"c\"}");
+    assert_eq!(rows(Format::Table, &[]).unwrap(), "", "no batches, no output");
+    let bad = Format::from_env(Some("xml")).unwrap_err().to_string();
+    assert!(bad.contains("FG_SQL_FORMAT") && bad.contains("table, csv or json"), "{bad}");
+}

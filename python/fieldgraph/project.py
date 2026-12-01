@@ -9,11 +9,12 @@ import pathlib
 import re
 import socket
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from typing import Any, Self
+from typing import Any
 
 import pyarrow as pa
 
 from fieldgraph import blob, codec, ir, walker
+from fieldgraph.actor import Actor
 from fieldgraph.bind import Column, Op, Table, Value
 
 _DOCKER = re.compile(r"docker://[^@\s]+@sha256:[0-9a-f]{64}")
@@ -63,6 +64,7 @@ def project(name: str, *, store: str | None = None, cluster: str | None = None) 
 class Project:
     def __init__(self, name: str, store: str | None, *, cluster: str | None = None):
         self.name, self._store, self._cluster, self._workers, self._tables = name, store, cluster, {}, {}
+        self._actors: dict[str, Actor] = {}
         self._sent: dict[tuple[str, str], object] = {}  # (table, column) → the node a run last submitted
 
     @functools.cached_property
@@ -132,8 +134,12 @@ class Project:
 
     def worker(self, name: str, *, ops: Sequence[Op | Callable | str], env: str | None = None, cpu: float = 1,
                gpu: float = 0, memory: str = "4GB", count: int = 1, hosts: str | Sequence[str] = "*") -> None:  # fmt: skip
-        if any(not (isinstance(o, Op | str) or getattr(o, "_fg_graph", False)) for o in ops):
-            raise TypeError("worker ops are Ops, graph wrappers or op names")
+        if any(not (isinstance(o, Op | str) or callable(o)) for o in ops):
+            raise TypeError("worker ops are Ops, graph wrappers, functions or op names")
+        # A plain function names the op it makes by default (`fg.op(fn)` is named fn.__qualname__).
+        ops = [
+            o if isinstance(o, Op | str) or getattr(o, "_fg_graph", False) else o.__qualname__ for o in ops
+        ]
         if (
             count < 1
             or cpu < 0
@@ -259,14 +265,18 @@ class Project:
         m = None if idle is None else _IDLE.fullmatch(idle)
         if idle is not None and m is None:
             raise ValueError(f"idle {idle!r}: nonnegative seconds, minutes or hours, as '90s', '10m', '2h'")
-        return Actor(self, name, op, m and int(m[1]) * {"s": 1, "m": 60, "h": 3600}[m[2]])
+        if name in self._tables or name in self._actors:
+            raise ValueError(f"{name!r} names a table or an actor of this handle")
+        self._actors[name] = Actor(self, name, op, m and int(m[1]) * {"s": 1, "m": 60, "h": 3600}[m[2]])
+        return self._actors[name]
 
 
 def _op_row(o: Op, key: bytes) -> dict:
     """The `fg.ops` row of an op this run submits under `key`, from its walk."""
     w = o.walk
     return {"name": o.name, "op_key": key.hex(), "code_hash": w.code.hex(), "doc": inspect.getdoc(o.fn),
-            "packages": json.dumps(list(w.packages)), "reaches": json.dumps(list(w.reaches))}  # fmt: skip
+            "packages": json.dumps(list(w.packages)), "reaches": json.dumps(list(w.reaches)),
+            "returns": o.returns}  # fmt: skip
 
 
 class Job:
@@ -320,55 +330,6 @@ class Result:
 
     def to_pylist(self) -> list[dict]:
         return self.to_arrow().to_pylist()
-
-
-class Actor:
-    def __init__(self, project: Project, name: str, op: Op, idle: float | None):
-        self._project, self._name, self._op, self._idle, self._opened = project, name, op, idle, False
-
-    def __getattr__(self, method: str) -> Callable[..., "Future"]:
-        if method.startswith("_") or not callable(getattr(self._op.fn, method, None)):
-            raise AttributeError(method)
-        static = inspect.getattr_static(self._op.fn, method)
-        sig = inspect.signature(getattr(self._op.fn, method))
-        if not isinstance(static, staticmethod | classmethod):  # an instance method: no self
-            sig = sig.replace(parameters=list(sig.parameters.values())[1:])
-
-        def call(*args, **kwargs) -> Future:
-            bound = sig.bind(*args, **kwargs)
-            bound.apply_defaults()
-            row = codec.encode({k: [v] for k, v in bound.arguments.items()})
-            graph = ir.actor_ir(self._name, self._op, self._project._lock)
-            self._opened = True
-            return Future(self._project, self._project._rt.actor_call(self._name, graph, method, row, self._idle))  # fmt: skip
-
-        return call
-
-    def stop(self) -> None:
-        if self._opened:
-            self._project._rt.actor_stop(self._name)
-
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self.stop()
-
-
-class Future:
-    def __init__(self, project: Project, reply: Any):
-        self._project, self._reply, self._done = project, reply, ()
-
-    def result(self, timeout: float | None = None) -> Any:
-        """The decoded reply; a remote exception is raised again (`worker.remote_error`)."""
-        if not self._done:
-            row = self._project._decode(self._reply.result(timeout))[0]
-            if "type_name" in row:
-                from fieldgraph.worker import remote_error
-
-                raise remote_error(row["type_name"], row["message"], row["traceback"])
-            self._done = (row["value"],)
-        return self._done[0]
 
 
 def _source(ref: Table | Column) -> Table:

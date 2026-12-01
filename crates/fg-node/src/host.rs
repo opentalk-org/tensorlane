@@ -61,6 +61,7 @@ pub(crate) struct Host {
     pub(crate) tmp: Arc<Tmp>,
     pub(crate) gate: Gate,
     pub(crate) actors: crate::serve::Actors,
+    pub(crate) puts: crate::serve::Puts,
     /// The temporary disk the gate reads.
     pub(crate) disk: Disk,
     /// The data endpoint peers dial, once `serve_data` listens.
@@ -89,6 +90,7 @@ impl Host {
             tmp,
             gate: Gate::default(),
             actors: Default::default(),
+            puts: Default::default(),
             disk,
             data: Mutex::default(),
             gens: Mutex::default(),
@@ -128,7 +130,8 @@ impl Host {
             (Some(d), _) => launch.memory = crate::env::bytes(&d.memory)?,
             (None, Some(profile)) => {
                 let sized = crate::budget::size(profile.parse()?, &self.limits, self.budget)?;
-                (launch.memory, launch.vars) = (sized.memory, sized.env);
+                launch.memory = sized.memory;
+                launch.vars.extend(sized.env);
             }
             (None, None) => {}
         }
@@ -204,13 +207,20 @@ impl Node {
 }
 
 impl Node {
-    /// `n` worker slots for `op` under the lease's `env`: processes started as `Host::launch` says,
-    /// at most `concurrency` × 4 open calls each, a `TMPDIR` per call, new calls held while the
-    /// node is over its budget, and a lost worker replaced.
-    pub(crate) async fn worker_slots(&self, env: &Env, op: &OpSpec, n: usize) -> Result<Slots<'static>> {
+    /// `n` worker slots for `op` under the lease's `env` and extra `vars` (a rank's): processes
+    /// started as `Host::launch` says, at most `concurrency` × 4 open calls each, a `TMPDIR` per
+    /// call, new calls held while the node is over its budget, and a lost worker replaced.
+    pub(crate) async fn worker_slots(
+        &self,
+        env: &Env,
+        vars: &[(String, String)],
+        op: &OpSpec,
+        n: usize,
+    ) -> Result<Slots<'static>> {
         let host = self.host.clone();
         let client = self.procs.interpreter(&op.lang);
-        let (launch, held) = host.launch(&self.store, env, op, &client).await?;
+        let (mut launch, held) = host.launch(&self.store, env, op, &client).await?;
+        launch.vars.extend_from_slice(vars);
         let (procs, lang, held) = (self.procs.clone(), op.lang.clone(), Arc::new(held));
         let start: Start = Box::new(move || {
             let (procs, lang, launch, _held) = (procs.clone(), lang.clone(), launch.clone(), held.clone());
@@ -221,7 +231,8 @@ impl Node {
             workers.push(start().await?); // a failed start drops (kills) the ones started
         }
         let depth = op.exec.concurrency.max(1) * 4;
-        Ok(Slots::start(workers, start).depth(depth).tmp(host.tmp.clone()).gate(host.gate.clone()))
+        let slots = Slots::start(workers, start).depth(depth).blobs(self.store.clone(), host.puts.clone());
+        Ok(slots.tmp(host.tmp.clone()).gate(host.gate.clone()))
     }
 }
 
@@ -283,17 +294,14 @@ async fn lease(
     notices: broadcast::Receiver<Notice>,
 ) {
     let Ok(Some(Msg::Lease(lease))) = stream.recv().await else { return };
-    let (generation, table) = (lease.generation, lease.table);
+    let generation = lease.generation;
     let (input, events) = mpsc::channel(QUEUE);
     let live = (!lease.inputs.is_empty()).then_some(input);
     host.gens.lock().unwrap().insert(generation, live);
     let (out, mut computed) = mpsc::channel(QUEUE);
     tokio::spawn(async move { while computed.recv().await.is_some() {} });
     let ((control, orders), (replies, answers)) = (mpsc::channel(QUEUE), mpsc::channel(QUEUE));
-    let run = async {
-        let publish = link.open(&format!("publish/{}/{}", generation.0, table.0)).await?;
-        node.run_replying(*lease, events, (orders, Some(replies)), publish, out).await
-    };
+    let run = async { node.run_replying(*lease, events, (orders, Some(replies)), &link, out).await };
     let outcome = tokio::select! {
         done = run => match done {
             Ok(last) => Some((last, Outcome::Done)),

@@ -94,7 +94,10 @@ impl Config {
                 let cache = std::env::var("XDG_CACHE_HOME").map(PathBuf::from);
                 let home = || PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache");
                 let dir = cache.unwrap_or_else(|_| home()).join("fieldgraph").join(format!("{hash:016x}"));
-                (Store::connect(location, &[])?, dir)
+                // Range reads of a remote store (Bloom blocks, key-map pages, data) stay on disk.
+                let budget = fg_model::Config::from_env(Mode::Normal, |k| std::env::var(k).ok())?.disk_cache;
+                let ranges = fg_store::objstore::DiskCache::open(&dir.join("ranges"), budget)?;
+                (Store::connect(location, &[])?.with_disk_cache(ranges), dir)
             }
             Some(("file", path)) => local(Path::new(path)).map_err(|e| bad(&e))?,
             Some((scheme, _)) => return Err(bad(&format!("unknown scheme {scheme}"))),
@@ -262,7 +265,8 @@ fn nonce() -> u64 {
 /// A link to a coordinator.
 pub struct Client {
     link: Link,
-    next: AtomicU64,
+    /// Requests sent so far, each on its own `rpc/<n>` stream.
+    pub next: AtomicU64,
 }
 
 impl Client {
@@ -382,12 +386,14 @@ pub fn secret(value: &str) -> RecordBatch {
     RecordBatch::try_from_iter([("value", value)]).expect("one column")
 }
 
-/// A TLS link to the cluster at `addr`, trusting `FG_CA`, else `~/.fieldgraph/ca.pem`.
-pub async fn dial_cluster(addr: &str) -> Result<Link> {
-    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
-    let ca = std::env::var("FG_CA").map(PathBuf::from).unwrap_or_else(|_| home.join(".fieldgraph/ca.pem"));
-    let ca = std::fs::read(&ca).map_err(|e| Error::Invalid(format!("CA {}: {e}", ca.display())))?;
-    let token = std::env::var("FG_TOKEN").ok();
-    let tls = fg_link::Tls { ca, cert: vec![], key: vec![], stripes: 4, remote: true, token };
-    Link::dial_tcp(addr, tls).await
+/// A link to the cluster at `addr` for `project` (`None`: the cluster's own tokens and stores),
+/// once the server has routed it there.
+pub async fn dial_cluster(addr: &str, project: Option<&str>) -> Result<Link> {
+    let (link, first) = Link::dial_cluster(addr, &format!("project/{}", project.unwrap_or(""))).await?;
+    match first.recv().await {
+        Ok(Some(Msg::Reply(_))) => Ok(link),
+        Ok(Some(Msg::Failed(f))) => Err(f.into()),
+        Err(e) => Err(e),
+        Ok(other) => Err(Error::Failed(format!("cluster {addr}: answered {}", kind(other.as_ref())))),
+    }
 }

@@ -6,8 +6,8 @@
 //! `check` passes: the lease is not lost and less than `TTL − MARGIN` has passed since the last
 //! renewal, so it stops before another coordinator may take over. Release deletes the lock.
 //!
-//! Stores without conditional replace (the local file system) fall back to plain overwrites:
-//! local mode has one coordinator per store by its socket.
+//! Stores without conditional replace (the local file system) fall back to plain overwrites; a
+//! renewal reads the lock first, so a displaced holder still stops at its next renewal.
 
 use crate::objstore::Store;
 use bytes::Bytes;
@@ -159,10 +159,18 @@ pub async fn acquire(store: &Store, holder: Holder, force: bool) -> Result<Store
 }
 
 impl StoreLease {
-    /// Renews the lease at the version this holder last wrote; losing the race loses the lease.
+    /// Renews the lease: reads the lock back and, while it still names this holder, writes it at
+    /// the version this holder last wrote. Another holder in the lock, or a lost race, loses the
+    /// lease; reading first also stops a displaced holder on stores without conditional writes.
     pub async fn renew(&self) -> Result<()> {
+        let held = read(self.store.as_ref()).await?;
         let (lock, prev) = {
             let mut s = self.state.lock().unwrap();
+            if s.lost.is_none()
+                && held.as_ref().is_none_or(|(l, _)| l.coordinator_id != s.lock.coordinator_id)
+            {
+                s.lost = Some("the store lease was taken over".into());
+            }
             if let Some(why) = &s.lost {
                 return Err(Error::Denied(why.clone()));
             }

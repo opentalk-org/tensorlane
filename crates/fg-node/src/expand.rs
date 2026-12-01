@@ -19,6 +19,7 @@
 
 use crate::batcher::{self, Failure, Fault, Policy};
 use crate::cell::ADDR;
+use crate::drivers::under;
 use crate::engine::{Driver, Event, InputSpec, Sink};
 use crate::procs::Slots;
 use crate::stamp::{self, Chunker, Head, mismatch, records};
@@ -42,13 +43,15 @@ const PARENTS: usize = 8;
 /// Chunks a parent may run ahead of the parents before it.
 const AHEAD: usize = 2;
 
-/// A 1→N op: its call, its `key=` field and the table whose rows drive it.
+/// A 1→N op: its call, its `key=` field, the table whose rows drive it, and the rank of the
+/// writer whose table it writes (children then sit at `[rank] ++ P ++ [i]`).
 pub(crate) struct Spec {
     pub(crate) op: OpSpec,
     pub(crate) params: Vec<(String, Param)>,
     pub(crate) constants: Vec<u8>,
     pub(crate) id_field: String,
     pub(crate) over: TableId,
+    pub(crate) rank: Option<i64>,
 }
 
 /// What a parent's task hands the driver.
@@ -57,13 +60,10 @@ enum Out {
         first: u64,
         rows: RecordBatch,
     },
-    /// Children at and after `from` that were sent are gone.
-    Void {
-        from: u64,
-    },
-    Done {
-        n: u64,
-    },
+    /// Children at and after this index that were sent are gone.
+    Void(u64),
+    /// All the children, this many.
+    Done(u64),
     Failed(RecordBatch),
 }
 
@@ -73,8 +73,7 @@ struct Parents {
     policy: Policy,
 }
 
-/// A parent whose outputs are not all taken: its queue and the chunks it sent (first child,
-/// fragment, rows).
+/// A parent whose outputs are not all taken: its queue and the chunks it sent.
 struct Open {
     pos: Pos,
     call: Key,
@@ -133,13 +132,12 @@ impl Expand {
                 o.chunks.push((first, file, n));
                 let status = ParentStatus::Partial(first + n as u64);
                 sink.parent(ParentRecord { call_key: o.call, parent: o.at, status });
-                let mut columns: Vec<(String, ArrayRef)> = vec![(ADDR.into(), Arc::new(addr))];
-                columns.extend(
-                    rows.schema().fields().iter().map(|f| f.name().clone()).zip(rows.columns().to_vec()),
-                );
+                let names = rows.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
+                let columns = names.into_iter().zip(rows.columns().to_vec());
+                let columns = std::iter::once((ADDR.to_owned(), Arc::new(addr) as ArrayRef)).chain(columns);
                 sink.downstream(Msg::Rows { batch: RecordBatch::try_from_iter(columns)?, file }).await;
             }
-            Out::Void { from } => {
+            Out::Void(from) => {
                 for (first, file, n) in &mut o.chunks {
                     let gone: Vec<u32> = (0..*n).filter(|o| *first + *o as u64 >= from).collect();
                     *n -= gone.len() as u32;
@@ -149,7 +147,7 @@ impl Expand {
                 }
                 sink.downstream(Msg::Void(vec![PosRange::tail(o.pos.clone(), from as i64)])).await;
             }
-            Out::Done { n } => {
+            Out::Done(n) => {
                 sink.parent(ParentRecord { call_key: o.call, parent: o.at, status: ParentStatus::Done(n) })
             }
             Out::Failed(records) => sink.error(records),
@@ -157,9 +155,8 @@ impl Expand {
         Ok(())
     }
 
-    /// Voids the children of the parents within `ranges`: a running one stops and voids what it
-    /// sent, one that ended in this lease voids its chunks, and children committed before the lease
-    /// are found by a scan of the output from each range's start.
+    /// Voids the children of the parents within `ranges`: a running parent stops; what this lease
+    /// sent is voided, and what earlier ones committed is found by a scan from each range's start.
     async fn void(&mut self, ranges: &[PosRange], sink: &mut Sink) -> Result<()> {
         let within = |p: &Pos| ranges.iter().any(|r| r.contains(p));
         let mut chunks = vec![];
@@ -237,6 +234,9 @@ impl Driver for Expand {
             let (batch, file) = match ev.msg {
                 Msg::Rows { batch, file } => (batch, file),
                 Msg::Void(ranges) => {
+                    let k = self.parents.spec.rank; // a writer's input ranges sit under its rank
+                    let ranges: Vec<PosRange> =
+                        ranges.into_iter().map(|r| k.map_or(r.clone(), |k| under(k, r))).collect();
                     self.drain(sink, false).await?;
                     self.void(&ranges, sink).await?;
                     sink.downstream(Msg::Void(ranges)).await;
@@ -342,7 +342,7 @@ async fn attempt(
         let first = *i as usize;
         let skip = match mismatch(sent, &ids, first) {
             Some(m) => {
-                drop(tx.send(Out::Void { from: m as u64 }).await);
+                drop(tx.send(Out::Void(m as u64)).await);
                 sent.truncate(m);
                 m - first
             }
@@ -375,10 +375,10 @@ async fn attempt(
                     flush(chunk, &mut i, sent).await?;
                 }
                 if (i as usize) < sent.len() {
-                    drop(tx.send(Out::Void { from: i }).await);
+                    drop(tx.send(Out::Void(i)).await);
                     sent.truncate(i as usize);
                 }
-                drop(tx.send(Out::Done { n: i }).await);
+                drop(tx.send(Out::Done(i)).await);
                 return Ok(None);
             }
             Ok(Ok(Some(Msg::Error { type_name, message, traceback }))) => {

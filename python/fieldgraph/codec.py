@@ -3,8 +3,8 @@
 Plain Arrow types where Arrow has one: scalars by pyarrow's inference, list/tuple → list, dict →
 map, dataclass → struct, a pyarrow scalar keeps its type. The field metadata key `fg` says what
 Arrow alone cannot, so that values decode as they went in:
-- `tensor:numpy` / `tensor:torch`: struct<data: list<T>, shape: list<int64>>, filled from the
-  arrays' buffers (never pickled); decoded as read-only views of the batch. With `devices`, a
+- `tensor:numpy` / `tensor:torch`: list<T> for 1-D rows, else struct<data: list<T>, shape:
+  list<int64>> (`tensor.storage`), never pickled; decoded as read-only views of the batch. With `devices`, a
   column of CUDA tensors is instead `uint64` device-ref ids (metadata `fg.device` = 1);
 - `blob`: a `Path`, as struct<hash: utf8, at: fixed_size_binary(16)> (O-D3): the BLAKE3 hex of
   its content and its pack location, filled by whoever packs it (null until then);
@@ -22,6 +22,8 @@ import decimal
 import functools
 import importlib
 import pathlib
+import types
+import typing
 import warnings
 from collections.abc import Callable, Mapping
 
@@ -60,9 +62,9 @@ def type_tag(cls: type) -> str:
 
 
 def encode(columns: Mapping[str, list | np.ndarray], blobs: dict | None = None,
-           devices: list | None = None) -> pa.RecordBatch:  # fmt: skip
-    """Encodes named columns; `blobs` collects `content hash → Path` for the new blobs met, and
-    `devices` the `DeviceRef`s of CUDA tensor columns (None: they are copied to the host)."""
+           devices: list | None = None, declared: Mapping[str, pa.Field | None] = {}) -> pa.RecordBatch:  # fmt: skip
+    """Encodes named columns; `blobs` collects `content hash → Path` of new blobs, `devices` CUDA
+    tensors' `DeviceRef`s (None: copied to the host); `declared` types what values leave null."""
     fields, arrays = [], []
     for name, values in columns.items():
         cuda = devices is not None and not _tensor(values) and len(values) > 0
@@ -73,21 +75,62 @@ def encode(columns: Mapping[str, list | np.ndarray], blobs: dict | None = None,
             field = pa.field(name, pa.uint64(), metadata={TAG: b"tensor:torch", DEVICE: b"1"})
         elif _tensor(values) and len(values.shape) > 1:  # uniform: rows of one stacked array
             rows = _host(values)
-            field = _tensor_field(name, rows.dtype, _torch(values))
-            arrays.append(_tensors(rows.reshape(-1), [rows[0].shape] * len(rows), field.type))
+            field = _tensor_field(name, rows.dtype, _torch(values), rows.ndim == 2)
+            arrays.append(tensor.column(rows.reshape(-1), [rows[0].shape] * len(rows), field.type))
         elif isinstance(values, np.ndarray):
             arrays.append(pa.array(values))
             field = pa.field(name, arrays[-1].type)
         else:
-            field = _field(name, list(values), name)
+            field = _fill(_field(name, list(values), name), declared.get(name))
             arrays.append(_build(list(values), field, blobs))
         fields.append(field)
     return pa.RecordBatch.from_arrays(arrays, schema=pa.schema(fields))
 
 
+_SCALARS = {bool: pa.bool_(), int: pa.int64(), float: pa.float64(), str: pa.string(), bytes: pa.binary()}
+
+
+def declared(hint, name: str = "value") -> pa.Field | None:
+    """The field annotation `hint` declares, as `_field` infers it; None for tensors, `Any`, unions."""
+    args = [a for a in typing.get_args(hint) if a is not type(None)]
+    if typing.get_origin(hint) in (typing.Union, types.UnionType):
+        return declared(args[0], name) if len(args) == 1 else None
+    if hint in _SCALARS:
+        return pa.field(name, _SCALARS[hint])
+    if isinstance(hint, type) and issubclass(hint, pathlib.PurePath):
+        return pa.field(name, BLOB, metadata={TAG: b"blob"})
+    if typing.get_origin(hint) is list and args:
+        item = declared(args[0], "item")
+        return item and pa.field(name, pa.list_(item))
+    if dataclasses.is_dataclass(hint):
+        hints = typing.get_type_hints(hint)
+        children = [declared(hints[f.name], f.name) for f in dataclasses.fields(hint)]
+        record = not any(c is None for c in children)
+        return pa.field(name, pa.struct(children), metadata={TAG: _record_tag(hint)}) if record else None
+    return None
+
+
+def _record_tag(cls: type) -> bytes:
+    return f"record:{cls.__module__}:{cls.__qualname__}".encode()
+
+
+def _fill(inferred: pa.Field, declared: pa.Field | None) -> pa.Field:
+    """`inferred`, with the parts its values left null-typed taken from `declared`."""
+    t, d = inferred.type, declared and declared.type
+    if d is None:
+        return inferred
+    if pa.types.is_null(t):
+        return declared.with_name(inferred.name)
+    if pa.types.is_struct(t) and pa.types.is_struct(d):
+        t = pa.struct([_fill(f, d.field(f.name) if d.get_field_index(f.name) >= 0 else None) for f in t])
+    elif pa.types.is_list(t) and pa.types.is_list(d):
+        t = pa.list_(_fill(t.value_field, d.value_field))
+    return inferred.with_type(t)
+
+
 def columns(rows: list) -> dict[str, list]:
     """Records (mappings, or objects whose attributes are the fields) as named columns."""
-    dicts = [r if isinstance(r, Mapping) else vars(r) for r in rows]
+    dicts = [r if type(r) is dict or isinstance(r, Mapping) else vars(r) for r in rows]
     names = dict.fromkeys(k for d in dicts for k in d)
     return {n: [d.get(n) for d in dicts] for n in names}
 
@@ -108,9 +151,8 @@ def _category(v):
     return dict if isinstance(v, dict) else type(v)
 
 
-def _tensor_field(name: str, dtype: np.dtype, torch: bool) -> pa.Field:
-    data = pa.list_(pa.from_numpy_dtype(dtype))
-    storage = pa.struct([("data", data), ("shape", pa.list_(pa.int64()))])
+def _tensor_field(name: str, dtype: np.dtype, torch: bool, vector: bool) -> pa.Field:
+    storage = tensor.storage(dtype, vector)
     return pa.field(name, storage, metadata={TAG: b"tensor:torch" if torch else b"tensor:numpy"})
 
 
@@ -119,7 +161,10 @@ def _field(name: str, values: list, path: str) -> pa.Field:
     present = [v for v in values if v is not None]
     if not present:
         return pa.field(name, pa.null())
-    first, kind = present[0], _category(present[0])
+    first, kinds = present[0], set(map(type, present))
+    if len(kinds) == 1 and issubclass(type(first), _LEAVES):  # one leaf type: no per-value checks
+        return pa.field(name, pa.array([first]).type)
+    kind = _category(first)
     odd = next((v for v in present if _category(v) != kind), None)
     if odd is not None:
         raise TypeError(
@@ -135,18 +180,14 @@ def _field(name: str, values: list, path: str) -> pa.Field:
         key = pa.string() if pa.types.is_null(keys.type) else keys.type  # only empty dicts: no key seen
         return pa.field(name, pa.map_(key, items))
     if isinstance(kind, tuple):
-        return _tensor_field(name, kind[1], _torch(first))
+        return _tensor_field(name, kind[1], _torch(first), all(v.ndim == 1 for v in present))
     if isinstance(kind, pa.DataType):
         return pa.field(name, kind)
     if dataclasses.is_dataclass(first):
         cls = type(first)
-        children = [
-            _field(f.name, [getattr(v, f.name) for v in present], f"{path}.{f.name}")
-            for f in dataclasses.fields(cls)
-        ]
-        return pa.field(
-            name, pa.struct(children), metadata={TAG: f"record:{cls.__module__}:{cls.__qualname__}".encode()}
-        )
+        fields = dataclasses.fields(cls)
+        children = [_field(f.name, [getattr(v, f.name) for v in present], f"{path}.{f.name}") for f in fields]
+        return pa.field(name, pa.struct(children), metadata={TAG: _record_tag(cls)})
     if isinstance(first, _LEAVES):
         return pa.field(name, pa.array([first]).type)
     raise TypeError(f"cannot encode {type(first).__qualname__} in {path}")
@@ -160,24 +201,20 @@ def _mask(values: list) -> pa.Array | None:
     return pa.array([v is None for v in values]) if any(v is None for v in values) else None
 
 
-def _tensors(flat: np.ndarray, shapes: list[tuple | None], t: pa.DataType, mask=None) -> pa.Array:
-    """A tensor column from its values in row order and each row's shape (None: a null row)."""
-    sizes = [0 if s is None else int(np.prod(s)) for s in shapes]
-    dims = pa.array([d for s in shapes if s is not None for d in s], pa.int64())
-    data = pa.ListArray.from_arrays(_offsets(sizes), pa.array(flat))
-    shape = pa.ListArray.from_arrays(_offsets([len(s or ()) for s in shapes]), dims)
-    return pa.StructArray.from_arrays([data, shape], fields=list(t), mask=mask)
-
-
 def _build(values: list, field: pa.Field, blobs: dict | None) -> pa.Array:
-    t, tag, present = field.type, _tag(field), [v for v in values if v is not None]
-    mask = _mask(values)
+    t, tag = field.type, _tag(field)
+    if not (tag or pa.types.is_nested(t)):
+        return pa.array(values, t)
+    present, mask = [v for v in values if v is not None], _mask(values)
     if tag.startswith("tensor"):
         arrays = [_host(v) for v in present]
         it = iter(arrays)
         shapes = [None if v is None else next(it).shape for v in values]
-        empty = np.empty(0, t.field("data").type.value_type.to_pandas_dtype())
-        return _tensors(np.concatenate([a.reshape(-1) for a in arrays]) if arrays else empty, shapes, t, mask)
+        data = t if pa.types.is_list(t) else t.field("data").type
+        empty = np.empty(0, data.value_type.to_pandas_dtype())
+        return tensor.column(
+            np.concatenate([a.reshape(-1) for a in arrays]) if arrays else empty, shapes, t, mask
+        )
     if tag == "blob":
         return pa.array([None if v is None else _blob(v, blobs) for v in values], BLOB)
     if pa.types.is_struct(t):
@@ -192,17 +229,14 @@ def _build(values: list, field: pa.Field, blobs: dict | None) -> pa.Array:
     if pa.types.is_list(t):
         child = _build([x for v in present for x in v], t.value_field, blobs)
         return pa.ListArray.from_arrays(_offsets([len(v or ()) for v in values]), child, type=t, mask=mask)
-    return pa.array([v.as_py() if isinstance(v, pa.Scalar) else v for v in values], t)
+    return pa.array(values, t)  # e.g. pyarrow scalars of another nested type
 
 
 def _blob(path, blobs: dict | None) -> dict:
     """A blob cell; a blob read in untouched keeps its hash and location without being read."""
     if isinstance(path, Blob):
         return {"hash": path.hash, "at": path.pack}
-    digest = blake3.blake3()
-    with open(path, "rb") as f:
-        while chunk := f.read(8 << 20):
-            digest.update(chunk)
+    digest = blake3.blake3(max_threads=blake3.blake3.AUTO).update_mmap(path)  # 3.7x a chunked read
     if blobs is not None:
         blobs[digest.hexdigest()] = pathlib.Path(path)
     return {"hash": digest.hexdigest(), "at": None}
@@ -212,8 +246,13 @@ def decode(batch: pa.RecordBatch, blob: Callable[[str, bytes | None], pathlib.Pa
            device: Callable[[int], object] | None = None) -> list[dict]:  # fmt: skip
     """The rows of `batch`; `blob(hash, at)` gives a blob's local path and `device(id)` the
     tensor of a device ref."""
-    columns = {f.name: _decode(batch.column(i), f, blob, device) for i, f in enumerate(batch.schema)}
+    columns = decode_columns(batch, blob, device)
     return [dict(zip(columns, row, strict=True)) for row in zip(*columns.values(), strict=True)]
+
+
+def decode_columns(batch: pa.RecordBatch, blob=None, device=None) -> dict[str, list]:
+    """The columns of `batch` as lists of values, as `decode` gives them."""
+    return {f.name: _decode(batch.column(i), f, blob, device) for i, f in enumerate(batch.schema)}
 
 
 def _values(arr: pa.Array) -> pa.Array:
@@ -234,11 +273,7 @@ def _decode(arr: pa.Array, field: pa.Field, blob, device=None) -> list:
     if (field.metadata or {}).get(DEVICE) == b"1":
         return [None if i is None else device(i) for i in arr.to_pylist()]
     if tag.startswith("tensor"):
-        data, shape = arr.flatten()
-        flat = data.flatten().to_numpy(zero_copy_only=False)
-        dims = _split(shape.flatten().to_pylist(), shape)
-        cuts = data.offsets.to_numpy() - data.offsets[0].as_py()
-        out = [None if n else flat[cuts[i] : cuts[i + 1]].reshape(dims[i]) for i, n in enumerate(nulls)]
+        out = tensor.views(arr)
         if tag == "tensor:torch":
             import torch
 

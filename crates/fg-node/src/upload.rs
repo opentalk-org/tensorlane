@@ -62,17 +62,18 @@ impl Window {
     }
 }
 
-/// One publish stream's share: the bytes each sent part holds, its file ids and its acks.
+/// One publish stream's share: the bytes each sent part holds, its acks, and the gen's file ids
+/// (shared by the streams of a lease that writes several tables: an ack on any refills them).
 pub struct Outbox {
     window: Window,
     state: Mutex<State>,
     acked: Notify,
+    ids: Arc<(Mutex<VecDeque<Range<u64>>>, Notify)>,
 }
 
 #[derive(Default)]
 struct State {
     held: BTreeMap<u64, Vec<Held>>,
-    ids: VecDeque<Range<u64>>,
     acked: u64,
     /// A file waited for room since the last part was sent.
     full: bool,
@@ -96,8 +97,14 @@ impl Drop for Wait<'_> {
 
 impl Outbox {
     pub fn new(window: Window, ids: Range<u64>) -> Arc<Outbox> {
-        let state = State { ids: VecDeque::from([ids]), ..State::default() };
-        Arc::new(Outbox { window, state: Mutex::new(state), acked: Notify::new() })
+        let ids = Arc::new((Mutex::new(VecDeque::from([ids])), Notify::new()));
+        Arc::new(Outbox { window, state: Mutex::default(), acked: Notify::new(), ids })
+    }
+
+    /// The outbox of another stream of the same gen: its own acks, the same file ids.
+    pub fn sibling(&self) -> Arc<Outbox> {
+        let (window, ids) = (self.window.clone(), self.ids.clone());
+        Arc::new(Outbox { window, state: Mutex::default(), acked: Notify::new(), ids })
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -177,10 +184,11 @@ impl Outbox {
         if s.waits > 0 {
             s.since = Some(Instant::now());
         }
-        if !ids.is_empty() {
-            s.ids.push_back(ids);
-        }
         drop(s);
+        if !ids.is_empty() {
+            self.ids.0.lock().unwrap().push_back(ids);
+            self.ids.1.notify_waiters();
+        }
         self.acked.notify_waiters();
     }
 
@@ -201,12 +209,12 @@ impl Outbox {
     }
 
     pub fn try_id(&self) -> Option<FileId> {
-        let mut s = self.state();
-        while let Some(block) = s.ids.front_mut() {
+        let mut ids = self.ids.0.lock().unwrap();
+        while let Some(block) = ids.front_mut() {
             if let Some(id) = block.next() {
                 return Some(FileId(id));
             }
-            s.ids.pop_front();
+            ids.pop_front();
         }
         None
     }
@@ -215,7 +223,7 @@ impl Outbox {
     pub async fn id(&self) -> FileId {
         let _wait = self.wait();
         loop {
-            let refilled = self.acked.notified();
+            let refilled = self.ids.1.notified();
             if let Some(id) = self.try_id() {
                 return id;
             }

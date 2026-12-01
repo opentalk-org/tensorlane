@@ -36,7 +36,8 @@ def test_store_root_holds_one_project(p, store):
 
 
 def test_one_definition_in_two_projects_is_no_clash(p, tmp_path):
-    q = fg.project("second", store=str(tmp_path / "second"))
+    where = {"cluster": p._cluster} if p._cluster else {"store": str(tmp_path / "second")}
+    q = fg.project("second", **where)  # in cluster mode, both projects share one cluster
     for project, fn, x in ((p, double, 1), (q, triple, 10)):
         t = project.table("items", [{"id": "a", "x": x}])
         t["y"] = fg.op(fn, name="shared")(t.x)

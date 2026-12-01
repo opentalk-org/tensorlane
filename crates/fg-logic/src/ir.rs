@@ -128,8 +128,12 @@ pub enum Node {
     /// A per-row op over its table's columns and values: its parameters by name and its call-site
     /// constants digest, which `cell_key` takes.
     Column { op: OpSpec, params: BTreeMap<String, Param>, constants: Key, store: Store },
-    /// A writer of its table; `column` for a column writer.
-    Writer { column: Option<String> },
+    /// A writer of its table; `column` for a column writer. The coordinator sets its `rank`.
+    Writer {
+        column: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rank: Option<i64>,
+    },
     /// `params`: canonical JSON.
     View { sql: String, params: String },
     /// One call over whole tables (its `Stream` params).
@@ -266,7 +270,7 @@ impl GraphSpec {
     /// Lists a writer of `table` copying `source`.
     pub fn write(&mut self, table: &str, source: &str) {
         let name = Name::Writer { table: table.into(), source: source.into() };
-        self.list(name, Node::Writer { column: None }, Target::Table(table.into()));
+        self.list(name, Node::Writer { column: None, rank: None }, Target::Table(table.into()));
     }
     /// Lists a value `name = op(reads)` over whole tables, each a stream parameter of its name.
     pub fn value(&mut self, name: &str, op: &OpSpec, reads: &[&str]) {

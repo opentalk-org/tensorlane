@@ -39,7 +39,7 @@ async fn feed_reads_committed_then_live_dropping_at_or_below_cursor() {
     let column = crate::engine::tests::column(Stage::new("y", op, vec!["x".into()]), vec![], store.clone());
     let drivers: Vec<Box<dyn Driver>> = vec![Box::new(Cell::new(t, vec![column], None))];
     let (live, input) = mpsc::channel(8);
-    let (mut events, _) = feed(store.clone(), &lease, &drivers, (input, false)).unwrap();
+    let (mut events, _) = feed(store.clone(), &lease, &drivers, (input, false, None)).unwrap();
     // Live rows at positions 2 (read already, committed) and 3 race the committed read.
     live.send(Msg::Rows { batch: rows(&["b", "c"], &[2, 3]), file: FileId(17) }).await.unwrap();
     live.send(Msg::Mark(Mark::End)).await.unwrap();
@@ -161,7 +161,7 @@ fn chain_calls_key_by_their_streams_and_constants() {
     let mut ir = LeaseIr { graph: g, run: vec![value], read: vec![] };
     let mut lease = Lease::new(JobId(1), GenId(1), TableId(9), Work::Graph(ir.encode()), 1..9);
     lease.heads = vec![("t".into(), TableId(1), Some(5))];
-    let [(spec, key, Split::One)] = &calls(&lease, &ir).unwrap()[..] else { panic!("one Range call") };
+    let [(spec, key, Split::One, _)] = &calls(&lease, &ir).unwrap()[..] else { panic!("one Range call") };
     let streams: Vec<_> = spec.streams.iter().map(|s| (s.param.as_str(), s.id)).collect();
     assert_eq!((streams, spec.kind, spec.read_version), (vec![("rows", TableId(1))], ChainKind::Stream, 5));
     let stream_key = fg_logic::keys::stream_key(TableId(1), None);
@@ -180,7 +180,7 @@ fn chain_calls_key_by_their_streams_and_constants() {
     let (name, memory, hosts, env) = (String::new(), String::new(), vec![], None);
     let w = fg_model::rpc::WorkerDef { name, ops, env, cpu: 1.0, gpu: 0.0, memory, count: 2, hosts };
     (lease.env.workers, lease.region.rank, ir.run) = (vec![w], Some((1, 2)), vec![rows]);
-    let [(spec, key, Split::Rank(1, 2))] = &calls(&lease, &ir).unwrap()[..] else { panic!("rank 1 of 2") };
+    let [(spec, key, Split::Rank(1, 2), _)] = &calls(&lease, &ir).unwrap()[..] else { panic!("rank 1 of 2") };
     let group = fg_logic::keys::group_key(&call, 2);
     assert_eq!((*key, spec.kind), (fg_logic::keys::bucket_key(&group, 1), ChainKind::Group));
 }

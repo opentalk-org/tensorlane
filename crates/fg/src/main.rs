@@ -1,6 +1,7 @@
 //! The fg CLI: `fg server`, `fg node`, and the client commands of `rpc::TABLE` (cli.rs).
 
 mod cli;
+mod projects;
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use fg_embed::{Client, Config, Embed};
@@ -66,7 +67,8 @@ async fn client(m: &ArgMatches) -> Result<i32> {
         std::io::stdin().read_to_string(&mut secret).map_err(|e| Error::Invalid(format!("stdin: {e}")))?;
         body.push(secret_batch(secret.trim_end_matches('\n')));
     }
-    let (reply, rows) = connect(leaf).await?.rpc(rpc.clone(), body).await?;
+    let cluster_wide = variant.starts_with("Token") || variant.starts_with("Store");
+    let (reply, rows) = connect(leaf, cluster_wide).await?.rpc(rpc.clone(), body).await?;
     let (text, code) = cli::print(&rpc, &reply);
     if !text.is_empty() {
         println!("{text}");
@@ -80,10 +82,12 @@ async fn client(m: &ArgMatches) -> Result<i32> {
 
 /// The client of `--cluster`, or of the local store of `--project` (`--store`, or
 /// `~/.fieldgraph/<project>`).
-async fn connect(m: &ArgMatches) -> Result<Conn> {
+async fn connect(m: &ArgMatches, cluster_wide: bool) -> Result<Conn> {
     let s = |n: &str| m.get_one::<String>(n).cloned();
     if let Some(cluster) = s("cluster") {
-        return Ok(Conn::Cluster(Client::new(fg_embed::dial_cluster(&cluster).await?)));
+        // Tokens and stores are the cluster's; the rest belongs to a project.
+        let project = s("project").filter(|_| !cluster_wide);
+        return Ok(Conn::Cluster(Client::new(fg_embed::dial_cluster(&cluster, project.as_deref()).await?)));
     }
     let project = s("project").ok_or_else(|| Error::Invalid("--project or FG_PROJECT is required".into()))?;
     let store = s("store").unwrap_or_else(|| home().join(".fieldgraph").join(&project).display().to_string());
@@ -110,8 +114,8 @@ impl std::ops::Deref for Conn {
 
 /// `fg server`: the coordinator of `--store`, serving clients and nodes over TCP+TLS with a CA
 /// it keeps in `~/.fieldgraph/server`. A fresh host restores the catalog's latest snapshot; the
-/// server holds the store lease while it runs and snapshots the catalog as it starts and then
-/// every `--snapshot-interval`, off the commit path.
+/// server holds the store lease while it runs and snapshots the catalog as it starts, then
+/// every `--snapshot-interval` off the commit path, and on a clean stop (SIGTERM, Ctrl-C).
 async fn server(m: &ArgMatches) -> Result<()> {
     let store = m.get_one::<String>("store").expect("required");
     let every = interval(m.get_one::<String>("snapshot-interval").expect("defaulted"))?;
@@ -141,22 +145,46 @@ async fn server(m: &ArgMatches) -> Result<()> {
         beat,
         lease_ttl: beat * 3,
     };
-    let c = fg_coordinator::Coordinator::open(config.store, config.catalog, c_config).await?;
+    let c = fg_coordinator::Coordinator::open(config.store, config.catalog, c_config.clone()).await?;
+    let projects = projects::Projects::new(store, c_config, c);
+    let (every_project, last) = (projects.clone(), projects.clone());
+    let all = move |p: std::sync::Arc<projects::Projects>| {
+        let (cat, owned) = (cat.clone(), owned.clone());
+        async move { [p.configs().await, vec![(cat, owned)]].concat() }
+    };
+    let (all_now, all_last) = (all.clone(), all);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            let seq = cat.reserve("snapshots", 1).await.map(|r| r.start);
-            if let Err(e) = async { fg_store::snapshot::snapshot(&cat, &owned, seq?).await }.await {
-                eprintln!("fg server: snapshot failed: {e}");
-            }
+            snapshots(all_now(every_project.clone()).await).await;
         }
     });
     eprintln!("fg server: clients on {}, nodes on {}", clients.addr(), nodes.addr());
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|e| Error::Failed(format!("SIGTERM handler: {e}")))?;
     tokio::select! {
-        served = fg_coordinator::serve(c, clients, nodes) => served,
-        lost = lease.heartbeat() => Err(lost),
+        served = projects.serve(clients, nodes) => served?,
+        lost = lease.clone().heartbeat() => return Err(lost),
+        _ = term.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+    // A clean stop: one last snapshot of every catalog, then the lease goes.
+    snapshots(all_last(last).await).await;
+    if let Ok(lease) = std::sync::Arc::try_unwrap(lease) {
+        lease.release().await?;
+    }
+    Ok(())
+}
+
+/// Snapshots each catalog of `all` (failures are printed: the next tick tries again).
+async fn snapshots(all: Vec<(fg_store::catalog::Catalog, fg_store::objstore::Store)>) {
+    for (cat, owned) in all {
+        let seq = cat.reserve("snapshots", 1).await.map(|r| r.start);
+        if let Err(e) = async { fg_store::snapshot::snapshot(&cat, &owned, seq?).await }.await {
+            eprintln!("fg server: snapshot failed: {e}");
+        }
     }
 }
 
@@ -183,19 +211,15 @@ fn interval(text: &str) -> Result<std::time::Duration> {
     Ok(std::time::Duration::from_millis(n * unit.ok_or_else(bad)?.1))
 }
 
-/// `fg node`: serves the coordinator at `--connect`.
+/// `fg node`: serves the projects of the cluster at `--connect`, reading their data under
+/// `FG_STORE`.
 async fn node(m: &ArgMatches) -> Result<()> {
     let addr =
         m.get_one::<String>("connect").ok_or_else(|| Error::Invalid("--connect is required".into()))?;
-    let link = fg_embed::dial_cluster(addr).await?;
     let store =
         std::env::var("FG_STORE").map_err(|_| Error::Invalid("FG_STORE names the node's store".into()))?;
-    let config = Config::at(&store).await?;
-    let runtime = fg_model::Config::from_env(fg_model::Mode::Normal, |k| std::env::var(k).ok())?;
     let dir = home().join(".cache").join("fieldgraph").join("node");
-    let mut node = fg_node::NodeConfig::new(config.store, config.launchers, dir, runtime);
-    node.policy = m.get_one::<String>("policy").cloned();
-    std::sync::Arc::new(fg_node::Node::new(node)?).serve(link).await
+    projects::node(addr, &store, dir, m.get_one::<String>("policy").cloned()).await
 }
 
 fn home() -> PathBuf {

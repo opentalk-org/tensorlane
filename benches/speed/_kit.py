@@ -13,7 +13,6 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.request
 from pathlib import Path
 
 import numpy as np
@@ -21,6 +20,7 @@ import pytest
 
 RTT = 0.150
 RESULTS = Path(os.environ.get("FG_SPEED_RESULTS", "/tmp/fg-speed-results.jsonl"))
+TSV = Path(os.environ.get("FG_SPEED_TSV", "/tmp/fg-speed.tsv"))  # `<unix_ts>\t<check>\t<pct>` per check
 MiB = 1 << 20
 
 
@@ -105,11 +105,18 @@ def s3_env(monkeypatch, proxy: Proxy, home: Path) -> None:
         monkeypatch.setenv(k, v)
 
 
-def http(proxy: Proxy, method: str, path: str, body: bytes | None = None) -> bytes:
-    url, headers = f"http://127.0.0.1:{proxy.port}/{path}", {"Content-Type": "application/octet-stream"}
-    req = urllib.request.Request(url, data=body, method=method, headers=headers)
-    with urllib.request.urlopen(req) as r:
-        return r.read()
+def client(proxy: Proxy):
+    """A boto3 S3 client through `proxy` (the plain script's client)."""
+    import boto3
+    from botocore.config import Config
+
+    config = Config(s3={"addressing_style": "path"}, retries={"max_attempts": 1})
+    url = f"http://127.0.0.1:{proxy.port}"
+    c = boto3.client("s3", endpoint_url=url, aws_access_key_id="x", aws_secret_access_key="x",
+                     region_name="us-east-1", config=config)
+    # No `Expect: 100-continue`: a PUT is one round trip, as requests.md counts it.
+    c.meta.events.register("before-send.s3", lambda request, **_: request.headers.pop("Expect", None) and None)
+    return c
 
 
 def timed(fn, repeat: int = 3) -> float:
@@ -167,8 +174,11 @@ def tcp_floor(port: int, n: int = 256 * MiB) -> float:
 def record(check: str, value: float, floor: float, **assumptions) -> float:
     """Prints and appends one result; returns `value / floor` as a percentage (none for a 0 floor)."""
     pct = 100 * value / floor if floor else float("nan")
-    row = {"check": check, "value": value, "floor": floor, "pct": round(pct, 1), **assumptions}
+    load = os.getloadavg()[0]  # the machine is shared: every result carries its 1-minute load
+    row = {"check": check, "value": value, "floor": floor, "pct": round(pct, 1), "load": load, **assumptions}
     print(json.dumps(row))
     with RESULTS.open("a") as f:
         f.write(json.dumps(row) + "\n")
+    with TSV.open("a") as f:
+        f.write(f"{int(time.time())}\t{check}\t{pct:.1f}\t{load:.1f}\n")
     return pct

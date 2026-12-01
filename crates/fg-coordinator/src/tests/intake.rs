@@ -10,10 +10,9 @@ pub(crate) fn part(g: u64, t: u64, seq: u64, files: &[u64]) -> Part {
         let (column, value_type) = ("y".into(), serde_json::to_string(&ty).unwrap());
         CellFile { id, fragment, column, op_key, value_type, rows: 1, size: 10, ..Default::default() }
     };
-    let errors = arrow_array::RecordBatch::new_empty(std::sync::Arc::new(arrow_schema::Schema::empty()));
     let (generation, table, voids, deps, round) = (GenId(g), TableId(t), vec![], vec![], Round::Interval);
     let cells = files.iter().map(cell).collect();
-    Part { generation, table, seq, cells, voids, deps, round, errors, ..Default::default() }
+    Part { generation, table, seq, cells, voids, deps, round, ..Default::default() }
 }
 
 fn intake() -> Intake {

@@ -4,7 +4,7 @@ import random
 from test_worker_loop import serve
 
 from fieldgraph import codec, worker
-from fieldgraph.link import END, decode, encode
+from fieldgraph.link import END
 
 SRC = """
 import dataclasses, random, typing
@@ -29,7 +29,7 @@ acc = fg.op(Acc, resume="state")
 
 
 def inputs(*passes):
-    return [encode({"Input": {"param": "xs", "pass": i, "end": True}}, codec.encode({"value": v})) for i, v in enumerate(passes)]  # fmt: skip
+    return [({"Input": {"param": "xs", "pass": i, "end": True}}, codec.encode({"value": v})) for i, v in enumerate(passes)]  # fmt: skip
 
 
 def test_each_iter_opens_a_pass(module):
@@ -54,10 +54,12 @@ def test_checkpoint_is_the_last_yield_of_the_resume_type(module):
     assert reads == [[1], [1], [1], [2], [2], [2], [2]], "rows consumed when each was sent (N-chain R6)"
     yields = [b for x, b in got if "Yield" in x]
     assert yields[1] == [{"n": 1}] and yields[2] == [{"draw": None, "after": 1}, {"draw": yields[2][1]["draw"], "after": None}]  # fmt: skip
-    sent, calls = [], [encode({"ActorCall": {"seq": i, "method": "add"}}, codec.encode({"k": [k]})) for i, k in enumerate((2, 0))]  # fmt: skip
-    msgs = iter([encode({"Init": {"instance": "0b" * 16, "entry": f"{m.__name__}:acc", "seed": 3}}), *calls, encode(END), None])  # fmt: skip
-    asyncio.run(worker.serve_stream(lambda: next(msgs), sent.append))  # an actor: its resume-type reply too
-    assert kinds(map(decode, sent)) == ["Return", "Checkpoint", "Stats", "Return", "Stats", "Mark"], "Stats ends each call (R10)"  # fmt: skip
+    sent, calls = [], [({"ActorCall": {"seq": i, "method": "add"}}, codec.encode({"k": [k]})) for i, k in enumerate((2, 0))]  # fmt: skip
+    msgs = iter([({"Init": {"instance": "0b" * 16, "entry": f"{m.__name__}:acc", "seed": 3}}, None), *calls, (END, None), None])  # fmt: skip
+    asyncio.run(
+        worker.serve_stream(lambda: next(msgs), lambda m, b=None: sent.append((m, b)))
+    )  # an actor: its resume-type reply too
+    assert kinds(sent) == ["Return", "Checkpoint", "Stats", "Return", "Stats", "Mark"], "Stats ends each call (R10)"  # fmt: skip
 
 
 def test_worker_reseeds_at_each_closed_link(module):

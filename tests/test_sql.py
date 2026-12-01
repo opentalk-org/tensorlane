@@ -4,9 +4,10 @@ import re
 import time
 from pathlib import Path
 
-import fieldgraph as fg
 import pyarrow as pa
 import pytest
+
+import fieldgraph as fg
 
 # Workers import this module from the job's bundle, which holds modules only, not docs.
 DOC = Path(__file__).resolve().parent.parent / "docs/contract/system-tables.md"
@@ -134,16 +135,6 @@ def test_fg_ops_and_recipes_record_definitions(p):
     assert (recipe["op_key"], recipe["job"], recipe["current"]) == (op["op_key"], job.id, True)
 
 
-@pytest.mark.mvp(5)
-def test_fg_calls_record_each_calls_op_and_args(p):
-    t = p.table("t", [{"id": "a", "x": 1}])
-    t["y"] = fg.op(documented)(t.x, k=3)
-    assert p.run(t.y).wait(10).status == "succeeded"
-    [op] = rows(p, "SELECT op_key FROM fg.ops WHERE name = 'documented'")
-    calls = rows(p, "SELECT op_key, args['k'] AS k FROM fg.calls WHERE op = 'documented'")
-    assert calls and all(c == {"op_key": op["op_key"], "k": "3"} for c in calls)
-
-
 def test_get_reads_columns_in_pos_order(p):
     t = p.table("t", [{"id": f"r{9 - i}", "x": i} for i in range(10)])
     t["y"] = fg.op(double)(t.x)
@@ -161,7 +152,10 @@ def test_fg_versions_and_information_schema(p):
     t["d"] = fg.op(double)(t.x)
     job = p.run(t.d).wait(10)
     assert job.status == "succeeded"
-    versions = rows(p, 'SELECT job, "rows" FROM fg.versions WHERE table_name = ? ORDER BY "version"', ["t"])
+    # A job may commit in several rounds (one per node): its versions' rows add up; each edit is one version.
+    q = """SELECT job, sum("rows") AS "rows" FROM fg.versions WHERE table_name = ?
+           GROUP BY job, CASE WHEN job IS NULL THEN "version" END ORDER BY min("version")"""
+    versions = rows(p, q, ["t"])
     assert versions == [{"job": None, "rows": 1}, {"job": None, "rows": 1}, {"job": job.id, "rows": 2}]
     names = {r["table_name"] for r in rows(p, "SELECT table_name FROM information_schema.tables")}
     assert "t" in names

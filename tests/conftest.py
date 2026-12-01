@@ -66,6 +66,8 @@ def home(tmp_path, monkeypatch) -> Path:
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_CACHE_HOME", str(home / ".cache"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    monkeypatch.setenv("FG_SEAL_KEY_FILE", str(home / ".config" / "fieldgraph" / "seal.key"))
     monkeypatch.setenv("UV_CACHE_DIR", UV_CACHE)
     monkeypatch.setenv("PATH", f"{Path(FG).parent}{os.pathsep}{os.environ['PATH']}")  # the `fg` under test
     for name in LOCATION_VARS:
@@ -74,10 +76,10 @@ def home(tmp_path, monkeypatch) -> Path:
 
 
 @pytest.fixture
-def store(request, tmp_path) -> Path:
-    """The project's store root: the cluster's in cluster mode."""
+def store(request, tmp_path, name) -> Path:
+    """The project's store root: `<cluster store>/<project>` in cluster mode."""
     if getattr(getattr(request.node, "callspec", None), "params", {}).get("mode") == "cluster":
-        return Path(request.getfixturevalue("cluster").store)
+        return Path(request.getfixturevalue("cluster").store) / name
     return tmp_path / "store"
 
 
@@ -88,14 +90,28 @@ class Cluster:
     """`fg server` on free loopback ports and its `fg node`s, each node with its own HOME and
     `FG_HOST`; test-mode intervals. Processes are stopped by their own pids."""
 
-    def __init__(self, root: Path, nodes=("node-a", "node-b")):
+    def __init__(
+        self, root: Path, nodes=("node-a", "node-b"), store: str | None = None, env: dict | None = None
+    ):
         self.root, self.procs, self.homes, self.name = root, {}, {}, f"p{uuid.uuid4().hex[:8]}"
-        self.owner: dict = {}
-        self.store = str(root / "store")
-        self.server()
-        for name in nodes:
-            self.start(name)
-        wait_until(lambda: self.sql_nodes() >= len(nodes), deadline=20)
+        self.owner, self.extra = {}, env or {}
+        self.store = store or str(root / "store")
+        self.spawned: list[subprocess.Popen] = []  # every process, replaced or not, for close()
+        try:
+            self.server()
+            for name in nodes:
+                self.start(name)
+            wait_until(lambda: self.sql_nodes() >= len(nodes), deadline=20)
+        except BaseException:
+            self.close()
+            raise
+
+    def spawn(self, name: str, cmd: list[str], env: dict[str, str], **kw) -> subprocess.Popen:
+        """Starts `cmd` as process `name`; close() stops it even after a later one replaces it."""
+        proc = subprocess.Popen(cmd, env=env, **kw)
+        self.spawned.append(proc)
+        self.procs[name] = proc
+        return proc
 
     def env(self, name: str, **extra) -> dict[str, str]:
         home = self.homes.setdefault(name, self.root / name)
@@ -103,13 +119,12 @@ class Cluster:
         base = {"HOME": str(home), "FG_HOST": name, "FG_COMMIT_INTERVAL_MS": "200"}
         if name == "owner" and self.owner:
             base["FG_TOKEN"] = self.owner["secret"]
-        return {**os.environ, **base, **extra}
+        return {**os.environ, **base, **self.extra, **extra}
 
     def server(self, *flags: str) -> None:
         env = self.env("server", FG_LISTEN="127.0.0.1:0")
         cmd = [FG, "server", "--store", self.store, *flags]
-        proc = subprocess.Popen(cmd, env=env, stderr=subprocess.PIPE, text=True)
-        self.procs["server"] = proc
+        proc = self.spawn("server", cmd, env, stderr=subprocess.PIPE, text=True)
         line = within(proc.stderr.readline, deadline=20)
         found = re.search(r"clients on (\S+), nodes on (\S+)", line)
         assert found, f"fg server said {line!r}"
@@ -117,9 +132,7 @@ class Cluster:
         threading.Thread(target=proc.stderr.read, daemon=True).start()
 
     def start(self, name: str) -> subprocess.Popen:
-        proc = subprocess.Popen([FG, "node", "--connect", self.nodes], env=self.env(name, FG_STORE=self.store))
-        self.procs[name] = proc
-        return proc
+        return self.spawn(name, [FG, "node", "--connect", self.nodes], self.env(name, FG_STORE=self.store))
 
     def signal(self, name: str, sig: int) -> None:
         os.kill(self.procs[name].pid, sig)
@@ -147,11 +160,11 @@ class Cluster:
         return json.loads(out.stdout)
 
     def sql_nodes(self) -> int:
-        p = self.project()
+        p = self.project("probe")
         return p.sql("SELECT count(*) AS n FROM fg.nodes WHERE alive").to_pylist()[0]["n"]
 
     def close(self) -> None:
-        for proc in self.procs.values():
+        for proc in {id(p): p for p in [*self.spawned, *self.procs.values()]}.values():
             if proc.poll() is None:
                 os.kill(proc.pid, signal.SIGCONT)
                 os.kill(proc.pid, signal.SIGKILL)
@@ -162,15 +175,22 @@ class Cluster:
 def cluster(tmp_path, monkeypatch):
     monkeypatch.setenv("FG_CA", str(tmp_path / "cluster" / "server" / ".fieldgraph/server/ca.pem"))
     c = Cluster(tmp_path / "cluster")
-    yield c
-    c.close()
+    try:
+        yield c
+    finally:
+        c.close()
 
 
 @pytest.fixture
-def p(request, mode, store):
+def name() -> str:
+    return f"p{uuid.uuid4().hex[:8]}"
+
+
+@pytest.fixture
+def p(request, mode, store, name):
     if mode == "cluster":
-        return request.getfixturevalue("cluster").project()
-    return fg.project(f"p{uuid.uuid4().hex[:8]}", store=str(store))
+        return request.getfixturevalue("cluster").project(name)
+    return fg.project(name, store=str(store))
 
 
 @pytest.fixture
@@ -183,20 +203,28 @@ def reopen(request, p, store) -> str:
 
 
 class S3:
-    """A local S3 server (moto) counting requests by method and the bytes it sends."""
+    """A local S3 server (moto) counting requests by method and the bytes it sends. `log` holds
+    `(kind, path, start, end)` per request, kind as docs/requests.md counts it (G H L P D); each
+    request is held `delay` seconds, so requests that overlap ran in parallel (`sequential`)."""
 
     def __init__(self):
         from moto.server import DomainDispatcherApplication, create_backend_app
         from werkzeug.serving import make_server
 
-        self.requests, self.sent = {}, 0
+        self.requests, self.sent, self.log, self.delay = {}, 0, [], 0.0
         app = DomainDispatcherApplication(create_backend_app)
 
         def counted(environ, start_response):
-            method = environ["REQUEST_METHOD"]
+            method, query, start = (
+                environ["REQUEST_METHOD"],
+                environ.get("QUERY_STRING", ""),
+                time.monotonic(),
+            )
             self.requests[method] = self.requests.get(method, 0) + 1
+            time.sleep(self.delay)  # the store's latency, not a wait for a condition
             body = b"".join(app(environ, start_response))
             self.sent += len(body)
+            self.log.append((s3_kind(method, query), environ["PATH_INFO"], start, time.monotonic()))
             return [body]
 
         self.server = make_server("127.0.0.1", 0, counted, threaded=True)
@@ -208,6 +236,52 @@ class S3:
 
         urllib.request.urlopen(urllib.request.Request(f"{self.url}/{name}", method="PUT")).read()
         return f"s3://{name}"
+
+
+def s3_kind(method: str, query: str) -> str:
+    if method == "GET":
+        return "L" if "list-type" in query or "prefix=" in query else "G"
+    if method == "POST":
+        return "D" if "delete" in query else "P"  # multipart create and complete are PUTs
+    return {"HEAD": "H", "PUT": "P", "DELETE": "D"}[method]
+
+
+def sequential(intervals) -> int:
+    """The longest chain of requests that each start after the previous one ended."""
+    n, end = 0, float("-inf")
+    for start, stop in sorted(intervals, key=lambda i: i[1]):
+        if start >= end:
+            n, end = n + 1, stop
+    return n
+
+
+class Relay:
+    """Forwards 127.0.0.1:`port` to `target` (`host:port`), counting the bytes in both directions."""
+
+    def __init__(self, target: str):
+        import socket
+
+        self.bytes, (host, port) = 0, target.rsplit(":", 1)
+        self.server = socket.create_server(("127.0.0.1", 0))
+        self.addr = f"127.0.0.1:{self.server.getsockname()[1]}"
+
+        def pipe(a, b):
+            try:
+                while data := a.recv(1 << 16):
+                    self.bytes += len(data)
+                    b.sendall(data)
+            except OSError:
+                pass
+            b.close()
+
+        def accept():
+            while True:
+                conn, _ = self.server.accept()
+                up = socket.create_connection((host, int(port)))
+                threading.Thread(target=pipe, args=(conn, up), daemon=True).start()
+                threading.Thread(target=pipe, args=(up, conn), daemon=True).start()
+
+        threading.Thread(target=accept, daemon=True).start()
 
 
 @pytest.fixture

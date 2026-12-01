@@ -35,9 +35,9 @@ pub(crate) async fn node(c: &Coordinator) -> Link {
     b
 }
 
-/// Says Hello as `name` (data address `name:1`), then beats every 100 ms when `beat`.
-pub(crate) async fn hello(node: &Link, name: &str, beat: bool) -> Arc<Stream> {
-    let hello = Hello {
+/// The Hello of node `name` on host `h`, data address `name:1`.
+fn hello_of(name: &str) -> Hello {
+    Hello {
         node: name.into(),
         host: "h".into(),
         version: VERSION.into(),
@@ -48,7 +48,12 @@ pub(crate) async fn hello(node: &Link, name: &str, beat: bool) -> Arc<Stream> {
         budget: 1 << 34,
         data: format!("{name}:1"),
         runtime: String::new(),
-    };
+    }
+}
+
+/// Says Hello as `name` (data address `name:1`), then beats every 100 ms when `beat`.
+pub(crate) async fn hello(node: &Link, name: &str, beat: bool) -> Arc<Stream> {
+    let hello = hello_of(name);
     let s = Arc::new(node.open("node").await.unwrap());
     s.send(Msg::Hello(hello)).await.unwrap();
     assert!(matches!(s.recv().await, Ok(Some(Msg::Welcome(_)))));
@@ -164,6 +169,13 @@ fn placement_fits() {
         assert_eq!(fits(&node, &[want], VERSION), fit);
     });
     assert!(!fits(&offer(1 << 40, vec![], "0.0.1"), &[], VERSION), "another version gets nothing");
+    // `hosts=` patterns match a node's id and host as well as its labels.
+    let h =
+        Hello { node: "node-b".into(), host: "box-1".into(), labels: vec!["gpu-a1".into()], ..hello_of("x") };
+    let named = offer(1 << 40, names(&h), VERSION);
+    for (hosts, fit) in [("node-b", true), ("box-*", true), ("gpu-a1", true), ("node-a", false)] {
+        assert_eq!(fits(&named, &[w(1.0, 0.0, "", &[hosts])], VERSION), fit, "{hosts}");
+    }
     // 1.8 GPUs per lease on 2 GPUs: one lease fits a node, so two nodes place two and queue one.
     let gpu = [w(1.0, 1.8, "", &[])];
     let mut offers = vec![(node.clone(), 0), (node.clone(), 0)];

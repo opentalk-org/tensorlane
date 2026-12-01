@@ -5,13 +5,14 @@
 //! coverage and call records, or none of them.
 
 use crate::Ctx;
+use crate::reconcile::CatalogEdit;
 use crate::records::{Values, bind_values, upsert};
 use fg_model::fleet::{Chain, LinkRow, Pack, Run, ValueRow};
 use fg_model::ids::{FileId, JobId, Key, TableId};
 use fg_model::part::MapKind;
 use fg_model::record::{
-    Args, Coverage, File, Head, Job, POSTGRES_SCHEMA, Recipe, SQLITE_SCHEMA, Table, TableKind, Time, Version,
-    VersionKind,
+    Args, Coverage, File, Head, Job, POSTGRES_SCHEMA, Query, Recipe, SQLITE_SCHEMA, Table, TableKind, Time,
+    Version, VersionKind,
 };
 use fg_model::{Error, Result};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
@@ -48,6 +49,8 @@ pub struct RoundRecord {
     pub packs: Vec<Pack>,
     pub swaps: Vec<Run>,
     pub retired: Vec<(TableId, FileId)>,
+    /// Catalog changes of the round, each recorded in its table's manifest (`fg.catalog`).
+    pub edits: Vec<(TableId, crate::reconcile::CatalogEdit)>,
 }
 
 #[derive(Clone, Debug)]
@@ -256,6 +259,7 @@ impl Catalog {
         let r = i(round.round);
         on!(self, p => {
             let mut tx = p.begin().await.ctx("catalog")?;
+            crate::reconcile::apply_edits!(tx, &round.edits);
             for a in &round.advances {
                 let (to, lance) = (i(a.to), a.lance.map(i));
                 let moved = match a.from {
@@ -331,53 +335,32 @@ impl Catalog {
         on!(self, p => query_as(sql).bind(t).bind(i(v)).fetch_all(p).await).ctx("catalog")
     }
 
-    /// `del t[column]`: the column has no current recipe and no coverage.
-    pub async fn remove_recipe(&self, t: TableId, column: &str) -> Result<()> {
-        let removed =
-            "UPDATE recipes SET removed = $3 WHERE table_id = $1 AND column_name = $2 AND removed IS NULL";
-        let uncovered = "DELETE FROM coverage WHERE table_id = $1 AND column_name = $2";
-        on!(self, p => {
-            let mut tx = p.begin().await.ctx("catalog")?;
-            query(removed).bind(t).bind(column).bind(now()).execute(&mut *tx).await.ctx("catalog")?;
-            query(uncovered).bind(t).bind(column).execute(&mut *tx).await.ctx("catalog")?;
-            tx.commit().await.ctx("catalog")
-        })
+    /// The row of table `t`.
+    pub async fn table_row(&self, t: TableId) -> Result<Table> {
+        let q = Query { filter: Some("id = ?".into()), binds: vec![t.0.into()], ..Default::default() };
+        self.rows::<Table>(q).await?.pop().ok_or_else(|| Error::NotFound(format!("table {}", t.0)))
     }
 
-    /// Renames column `old` of `t` in its recipes, coverage and cell runs.
-    pub async fn rename_column(&self, t: TableId, old: &str, new: &str) -> Result<()> {
-        on!(self, p => {
-            let mut tx = p.begin().await.ctx("catalog")?;
-            for table in ["recipes", "coverage", "files"] {
-                let sql = format!("UPDATE {table} SET column_name = $3 WHERE table_id = $1 AND column_name = $2");
-                let q = query(sqlx::AssertSqlSafe(sql)).bind(t).bind(old).bind(new);
-                q.execute(&mut *tx).await.ctx("catalog")?;
-            }
-            tx.commit().await.ctx("catalog")
-        })
+    /// The `fg.ops` row of op `key`.
+    pub async fn op(&self, key: Key) -> Result<Option<fg_model::fleet::Op>> {
+        let sql = "SELECT * FROM ops WHERE op_key = $1";
+        on!(self, p => query_as(sql).bind(key).fetch_optional(p).await).ctx("catalog")
     }
 
-    /// Renames table `old`; the new name must be free.
-    pub async fn rename_table(&self, old: &str, new: &str) -> Result<()> {
+    /// The edit renaming table `old` (commit it); the new name must be free.
+    pub async fn renamed(&self, old: &str, new: &str) -> Result<(TableId, CatalogEdit)> {
         if self.table_id(new).await?.is_some() {
             return Err(Error::Invalid(format!("table {new:?} exists")));
         }
-        let sql = "UPDATE tables SET name = $2 WHERE name = $1 AND dropped IS NULL";
-        let n = on!(self, p => query(sql).bind(old).bind(new).execute(p).await.map(|r| r.rows_affected()));
-        match n.ctx("catalog")? {
-            0 => Err(Error::NotFound(format!("table {old:?}"))),
-            _ => Ok(()),
-        }
+        let t = self.table_id(old).await?.ok_or_else(|| Error::NotFound(format!("table {old:?}")))?;
+        Ok((t, CatalogEdit::Table(Table { name: new.to_owned(), ..self.table_row(t).await? })))
     }
 
-    /// Drops table `name`: its row stays, marked, so ids and history remain.
-    pub async fn drop_table(&self, name: &str) -> Result<()> {
-        let sql = "UPDATE tables SET dropped = $2 WHERE name = $1 AND dropped IS NULL";
-        let n = on!(self, p => query(sql).bind(name).bind(now()).execute(p).await.map(|r| r.rows_affected()));
-        match n.ctx("catalog")? {
-            0 => Err(Error::NotFound(format!("table {name:?}"))),
-            _ => Ok(()),
-        }
+    /// The edit dropping table `name` (commit it): its row stays as a tombstone, so ids and
+    /// history remain.
+    pub async fn dropped(&self, name: &str) -> Result<(TableId, CatalogEdit)> {
+        let t = self.table_id(name).await?.ok_or_else(|| Error::NotFound(format!("table {name:?}")))?;
+        Ok((t, CatalogEdit::Table(Table { dropped: Some(now()), ..self.table_row(t).await? })))
     }
 
     /// Drops coverage of `column` (its recipe changed or the column was dropped).

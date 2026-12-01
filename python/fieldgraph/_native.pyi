@@ -66,3 +66,6 @@ class WorkerLink:
 
 def worker_link() -> WorkerLink:
     """The worker's link to its node (`FG_WORKER_LINK`); one `CallStream` per call stream."""
+
+def requests(rt: Runtime) -> int:
+    """Requests `rt` has sent to its coordinator so far (docs/requests.md counts them)."""

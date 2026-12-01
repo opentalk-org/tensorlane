@@ -90,7 +90,14 @@ async fn parents_stream_chunks_in_order_and_a_retry_rewrites_nothing_it_sent() {
     let (st, input) = crate::cell::tests::rows(&[(5, 0, 1), (5, 1, 2)]);
     let mut op = st.op.clone();
     (op.exec.retries, op.exec.timeout_ms) = (2, None);
-    let spec = Spec { op, params: st.params, constants: vec![], id_field: "id".into(), over: TableId(1) };
+    let spec = Spec {
+        op,
+        params: st.params,
+        constants: vec![],
+        id_field: "id".into(),
+        over: TableId(1),
+        rank: None,
+    };
     let drivers: Vec<Box<dyn Driver>> =
         vec![Box::new(Expand::new(spec, Slots::over(vec![expander(1100).await]), None))];
     let ((sink, coordinator, mut downstream, (outbox, _node)), (events, feed)) =
@@ -130,7 +137,7 @@ async fn a_deleted_parent_voids_its_children_running_ended_or_committed() {
     let v = catalog.head(t).await.unwrap().unwrap();
     let (st, _) = crate::cell::tests::rows(&[]);
     let (op, params, id_field) = (st.op, st.params, "id".into());
-    let spec = Spec { op, params, constants: vec![], id_field, over: TableId(1) };
+    let spec = Spec { op, params, constants: vec![], id_field, over: TableId(1), rank: None };
     let (mut sink, coordinator, _downstream, _outbox) = sink(store).await;
     let mut e = Expand::new(spec, Slots::over(vec![]), Some((t, v)));
     for (p, file) in [(1, 30), (2, 31)] {

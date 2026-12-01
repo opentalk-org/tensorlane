@@ -8,12 +8,14 @@
 
 use crate::Node;
 use crate::host::Host;
+use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, BinaryArray, RecordBatch};
 use fg_link::{Link, Listener, Stream};
 use fg_model::formats::blob_span;
 use fg_model::ids::GenId;
 use fg_model::wire::{ActorCall, BlobGet, BlobInfo, Mark, Msg};
 use fg_model::{Error, Result};
+use fg_store::objstore::Store;
 use lance::deps::datafusion::arrow::buffer::{Buffer, OffsetBuffer};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -21,6 +23,8 @@ use tokio::sync::{mpsc, oneshot};
 
 /// Bytes per `Batch` of a blob range.
 const PIECE: u64 = 1 << 20;
+/// How long a client's actor call waits for its lease to host the actor.
+const HOSTING: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Accepts peer links until the listener fails.
 pub(crate) async fn serve(node: Arc<Node>, host: Arc<Host>, peers: Listener) -> Result<()> {
@@ -85,26 +89,68 @@ async fn edge(host: &Host, stream: &Stream) -> Result<()> {
 /// Serves `BlobGet`s until the peer closes the stream.
 async fn blob(node: &Node, stream: &Stream) -> Result<()> {
     while let Some(msg) = stream.recv().await? {
-        let Msg::BlobGet(BlobGet { hash, at, range }) = msg else {
+        let Msg::BlobGet(get) = msg else {
             return Err(Error::Invalid("blob streams take BlobGet".into()));
         };
-        let at =
-            at.ok_or_else(|| Error::NotFound(format!("blob {hash}: the request names no pack location")))?;
-        let span = blob_span(&at);
-        let range = range.start.min(span.len)..range.end.min(span.len);
-        stream.send(Msg::BlobInfo(BlobInfo { hash, at, len: span.len })).await?;
-        let mut from = range.start;
-        while from < range.end {
-            let to = (from + PIECE).min(range.end);
-            let bytes = fg_store::blobs::read(&node.store, span, from..to).await?;
-            let lengths = OffsetBuffer::from_lengths([bytes.len()]);
-            let data: ArrayRef = Arc::new(BinaryArray::new(lengths, Buffer::from(bytes), None));
-            stream.send(Msg::Batch(RecordBatch::try_from_iter([("data", data)])?)).await?;
-            from = to;
-        }
-        stream.send(Msg::Mark(Mark::End)).await?;
+        send_blob(&node.store, stream, get).await?;
     }
     Ok(())
+}
+
+/// Blobs a call's worker put (`BlobPut`), by content hash, until the cell run naming them is
+/// published (`Publisher::put_blobs`).
+pub(crate) type Puts = Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>;
+
+/// The next message of a call's worker after the blob requests it sends first: a `BlobGet` is
+/// answered from the store (`Failed` when the blob cannot be read, which the worker raises), and
+/// a `BlobPut`'s pieces are kept in `puts` under their BLAKE3 hash.
+pub(crate) async fn past_blobs(stream: &Stream, blobs: Option<&(Store, Puts)>) -> Result<Option<Msg>> {
+    loop {
+        match (stream.recv().await?, blobs) {
+            (Some(Msg::BlobGet(get)), Some((store, _))) => {
+                if let Err(e) = send_blob(store, stream, get).await {
+                    stream.send(Msg::Failed(e.failure())).await?;
+                }
+            }
+            (Some(Msg::BlobPut(put)), Some((_, puts))) => {
+                let mut bytes = Vec::with_capacity(put.len as usize);
+                while (bytes.len() as u64) < put.len {
+                    let Some(Msg::Batch(b)) = stream.recv().await? else {
+                        return Err(Error::Invalid("a BlobPut's bytes come as Batch [data] pieces".into()));
+                    };
+                    let data = b.column(0).as_binary_opt::<i32>();
+                    let data = data.ok_or_else(|| Error::Invalid("a blob piece is not binary".into()))?;
+                    data.iter().flatten().for_each(|d| bytes.extend_from_slice(d));
+                }
+                let hash = fg_store::blobs::hash(&bytes);
+                if put.hash.as_ref().is_some_and(|h| *h != hash) {
+                    return Err(Error::Invalid(format!("a BlobPut of {hash} named another hash")));
+                }
+                puts.lock().unwrap().insert(hash, bytes);
+            }
+            (m, _) => return Ok(m),
+        }
+    }
+}
+
+/// Answers one `BlobGet` on `stream`: `BlobInfo`, then the range in `Batch [data]` pieces, then
+/// `Mark::End`. Peers and a call's worker ask alike.
+pub(crate) async fn send_blob(store: &Store, stream: &Stream, get: BlobGet) -> Result<()> {
+    let BlobGet { hash, at, range } = get;
+    let at = at.ok_or_else(|| Error::NotFound(format!("blob {hash}: the request names no pack location")))?;
+    let span = blob_span(&at);
+    let range = range.start.min(span.len)..range.end.min(span.len);
+    stream.send(Msg::BlobInfo(BlobInfo { hash, at, len: span.len })).await?;
+    let mut from = range.start;
+    while from < range.end {
+        let to = (from + PIECE).min(range.end);
+        let bytes = fg_store::blobs::read(store, span, from..to).await?;
+        let lengths = OffsetBuffer::from_lengths([bytes.len()]);
+        let data: ArrayRef = Arc::new(BinaryArray::new(lengths, Buffer::from(bytes), None));
+        stream.send(Msg::Batch(RecordBatch::try_from_iter([("data", data)])?)).await?;
+        from = to;
+    }
+    stream.send(Msg::Mark(Mark::End)).await
 }
 
 /// One client call of a hosted actor and where its reply goes.
@@ -114,7 +160,7 @@ pub(crate) type ActorAsk = (ActorCall, oneshot::Sender<Msg>);
 /// inside the lease, which writes the call log; the lease's end or Fence closes it, and the
 /// driver sees its queue close (`Actor::cancel`).
 #[derive(Default)]
-pub(crate) struct Actors(Mutex<BTreeMap<String, Hosted>>);
+pub(crate) struct Actors(Mutex<BTreeMap<String, Hosted>>, tokio::sync::Notify);
 
 /// A hosted actor: its lease gen, its ticket and its call queue.
 type Hosted = (GenId, String, mpsc::Sender<ActorAsk>);
@@ -124,7 +170,21 @@ impl Actors {
     pub(crate) fn open(&self, name: &str, generation: GenId, ticket: &str) -> mpsc::Receiver<ActorAsk> {
         let (asks, queue) = mpsc::channel(crate::actor::CALLS);
         self.0.lock().unwrap().insert(name.to_owned(), (generation, ticket.to_owned(), asks));
+        self.1.notify_waiters();
         queue
+    }
+
+    /// Actor `name` once its lease hosts it: its lease starts its process first, so a client that
+    /// got the route at grant waits here, up to `HOSTING`.
+    async fn hosted(&self, name: &str) -> Option<Hosted> {
+        let deadline = tokio::time::Instant::now() + HOSTING;
+        loop {
+            let opened = self.1.notified();
+            if let Some(hosted) = self.0.lock().unwrap().get(name) {
+                return Some(hosted.clone());
+            }
+            tokio::time::timeout_at(deadline, opened).await.ok()?;
+        }
     }
 
     /// Closes the actors of a gen that ended or was fenced.
@@ -160,10 +220,9 @@ async fn calls(actors: &Actors, stream: &Stream, name: &str, ticket: &str) -> Re
             let Msg::ActorCall(call) = msg else {
                 return Err(Error::Invalid("actor streams take ActorCall".into()));
             };
-            let hosted = actors.0.lock().unwrap().get(name).map(|a| (a.1 == ticket, a.2.clone()));
-            let asks = match hosted.ok_or_else(gone)? {
-                (true, asks) => asks,
-                (false, _) => return Err(Error::Invalid(format!("actor {name}: wrong ticket"))),
+            let asks = match actors.hosted(name).await.ok_or_else(gone)? {
+                (_, t, asks) if t == ticket => asks,
+                _ => return Err(Error::Invalid(format!("actor {name}: wrong ticket"))),
             };
             let (reply, answer) = oneshot::channel();
             asks.send((call, reply)).await.map_err(|_| gone())?;

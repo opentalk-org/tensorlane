@@ -24,9 +24,11 @@ pub mod intake;
 pub mod jobs;
 mod leases;
 mod metrics;
+mod options;
 mod preflight;
 pub mod round;
 mod server;
+mod system;
 pub mod validate;
 
 use arrow_array::RecordBatch;
@@ -124,6 +126,7 @@ impl Coordinator {
     /// running are failed first.
     pub async fn open(store: Store, catalog: Catalog, config: Config) -> Result<Coordinator> {
         catalog.fail_unfinished().await?;
+        fg_store::placement::load(&store, &catalog).await?;
         let blocks = Blocks::new(catalog.clone());
         let s = Arc::new(Shared {
             store,
@@ -166,6 +169,21 @@ impl Coordinator {
     /// Serves one client link: `rpc/*` and `notice` streams, until the client is gone.
     pub async fn serve_client(&self, link: fg_link::Link) -> Result<()> {
         server::serve_client(&self.0, link).await
+    }
+
+    /// A TCP link's token check against this coordinator's tokens (`preflight::admit`); a
+    /// refused link has every stream answered with why.
+    pub async fn admit(&self, link: &fg_link::Link, node: bool) -> std::result::Result<(), String> {
+        preflight::admit(&self.0, link, node).await
+    }
+
+    /// The nodes that have said hello.
+    pub fn nodes(&self) -> usize {
+        self.0.fleet.lock().unwrap().capacities().len()
+    }
+
+    pub async fn refuse(link: &fg_link::Link, why: &str) -> Result<()> {
+        preflight::refuse(link, why).await
     }
 
     /// Serves one node link: `node`, `publish/*` and `notice` streams; leases go out on it.
@@ -305,6 +323,24 @@ impl Shared {
                 self.finish(job, Event::End(counts)).await;
             }
         }
+    }
+
+    /// Table `name` in the store at `location` (`store=`), created as editable when missing: a
+    /// store that cannot hold it fails first; a move waits for no running job to write it.
+    pub(crate) async fn place(&self, name: &str, location: Option<&str>) -> Result<()> {
+        let Some(location) = location else { return Ok(()) };
+        let t = match self.catalog.table_id(name).await? {
+            None => {
+                fg_store::placement::open(location).await?;
+                self.catalog.table(name, fg_model::record::TableKind::Editable).await?
+            }
+            Some(t) if fg_store::placement::placed(&self.catalog, t).await?.as_deref() == Some(location) => {
+                return Ok(());
+            }
+            Some(_) => self.idle(name).await?,
+        };
+        let _lock = self.locks.lock([t]).await;
+        fg_store::placement::place(&self.store, &self.catalog, t, location).await
     }
 
     pub(crate) async fn fail(&self, job: JobId, why: String) {

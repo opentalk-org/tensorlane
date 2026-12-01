@@ -3,6 +3,7 @@
 
 use crate::actor::{Actor, Asks};
 use crate::bucket::{self, Buckets};
+use crate::cell::Cell;
 use crate::chain::{Spec as ChainSpec, Start, Stream as ChainStream};
 use crate::drivers::slots;
 use crate::engine::{Driver, Event, InputSpec, Lease, Node, Sink};
@@ -12,13 +13,14 @@ use arrow_array::{RecordBatch, RecordBatchOptions, UInt32Array};
 use arrow_schema::Schema;
 use fg_logic::ir::{LeaseIr, Name, Node as IrNode, Param};
 use fg_logic::keys;
-use fg_model::ids::Key;
+use fg_model::ids::{Key, TableId};
 use fg_model::record::ChainKind;
 use fg_model::rpc::WorkerDef;
 use fg_model::wire::Msg;
 use fg_model::{Error, Result};
 use futures::future::BoxFuture;
 use lance::deps::datafusion::arrow::compute::take_record_batch;
+use std::path::Path;
 use std::sync::Arc;
 
 /// The actor an actor lease hosts, and the calls routed to it (`actor/<name>/<seq>/<ticket>`,
@@ -86,6 +88,40 @@ impl Driver for Rank {
     }
 }
 
+/// The drivers of a lease: the 1→N driver, the chain drivers, a view's or writer's, and the Cell
+/// driver for its 1→1 ops.
+pub(crate) async fn build(
+    node: &Node,
+    lease: &Lease,
+    ir: &LeaseIr,
+    (dir, packed): (&Path, &crate::publish::Packed),
+) -> Result<Vec<Box<dyn Driver>>> {
+    let mut drivers: Vec<Box<dyn Driver>> = vec![];
+    if let Some(spec) = crate::feed::expansion(lease, ir)? {
+        let slots = crate::drivers::slots(node, lease, &spec.op, 1).await?;
+        let v = lease.lance.iter().find(|l| l.0 == lease.table).map(|l| (lease.table, l.1));
+        drivers.push(Box::new(crate::expand::Expand::new(spec, slots, v)));
+    }
+    drivers.extend(chains(node, lease, ir, packed).await?);
+    drivers.extend(crate::drivers::view(node, lease, ir, dir).await?);
+    drivers.extend(crate::drivers::writers(lease, ir)?);
+    let mut columns = vec![];
+    for stage in crate::feed::stages(lease, ir)? {
+        let slots = crate::drivers::slots(node, lease, &stage.op, stage.slots).await?;
+        let key = stage.op.op_key;
+        let mut column = crate::cell::Column::new(stage, node.store.clone(), slots);
+        column.sliced = lease.options.slice.iter().filter(|s| s.0 == key).flat_map(|s| s.1.clone()).collect();
+        columns.push(column);
+    }
+    if !columns.is_empty() {
+        drivers.push(Box::new(Cell::new(lease.table, columns, Some(node.procs.clone()))));
+    }
+    match drivers.is_empty() {
+        true => Err(Error::Invalid("the lease runs no op this node drives".into())),
+        false => Ok(drivers),
+    }
+}
+
 /// The chain drivers of a lease: a `Range` per source or stream call (a value op, or a
 /// row-producing op with no row input) and `Buckets` per `by=` call. Each starts fresh at link 0:
 /// the lease carries no stored link decisions yet.
@@ -96,20 +132,54 @@ pub(crate) async fn chains(
     packed: &Packed,
 ) -> Result<Vec<Box<dyn Driver>>> {
     let mut drivers: Vec<Box<dyn Driver>> = vec![];
-    for (spec, call_key, split) in calls(lease, ir)? {
+    for (spec, call_key, split, writes) in calls(lease, ir)? {
         let host: Arc<dyn bucket::Host> =
             Arc::new(calls_on(node, lease, &spec.op, (packed, bucket::inputs(&spec))).await?);
         let range = |spec| Range::new(spec, host.clone(), start(lease, call_key));
         let starts = || lease.state.chains.iter().cloned().map(Into::into).collect();
-        drivers.push(match split {
+        let driver: Box<dyn Driver> = match split {
             Split::One => Box::new(range(spec)),
             Split::By(by) => {
                 Box::new(Buckets::new(spec, host.clone(), call_key, &by, lease.blocks.start, starts()))
             }
             Split::Rank(r, n) => Box::new(Rank { range: range(spec), r, n, next: 0 }),
+        };
+        drivers.push(match writes {
+            Some(table) => Box::new(Writing(table, driver)),
+            None => driver,
         });
     }
     Ok(drivers)
+}
+
+/// A chain driver writing table `.0`: a lease may write several (a loop component's members).
+struct Writing(TableId, Box<dyn Driver>);
+
+impl Driver for Writing {
+    fn inputs(&self) -> Vec<InputSpec> {
+        self.1.inputs()
+    }
+    fn event<'a>(&'a mut self, ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        self.1.event(ev, sink)
+    }
+    fn round<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        self.1.round(sink)
+    }
+    fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        self.1.finish(sink)
+    }
+    fn stealable(&self) -> bool {
+        self.1.stealable()
+    }
+    fn done(&self) -> bool {
+        self.1.done()
+    }
+    fn writes(&self) -> Option<TableId> {
+        Some(self.0)
+    }
+    fn wake_on(&mut self, wake: Arc<tokio::sync::Notify>) -> bool {
+        self.1.wake_on(wake)
+    }
 }
 
 /// The host of a chain driver of `op` in `lease`.
@@ -121,7 +191,7 @@ async fn calls_on(
     (packed, inputs): (&Packed, Vec<InputSpec>),
 ) -> Result<crate::upload::Calls> {
     let (store, lease, packed) = (node.store.clone(), Arc::new(lease.clone()), packed.clone());
-    let slots = slots(node, &lease.env, op, 1).await?;
+    let slots = slots(node, &lease, op, 1).await?;
     Ok(crate::upload::Calls { slots, store, lease, packed, inputs })
 }
 
@@ -142,7 +212,8 @@ pub(crate) enum Split {
 }
 
 /// The chain calls of a lease: their spec, call key and split.
-pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<(ChainSpec, Key, Split)>> {
+/// A row-producing call names the table it writes.
+pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<(ChainSpec, Key, Split, Option<TableId>)>> {
     let mut calls = vec![];
     for name in &ir.run {
         let (op, params, constants, by, value) = match (name, ir.graph.nodes.get(name)) {
@@ -155,6 +226,7 @@ pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<(ChainSpec, Key, 
             _ => continue,
         };
         let head = |t: &str| lease.heads.iter().find(|h| h.0 == t);
+        let writes = name.table().filter(|_| value.is_none()).and_then(head).map(|h| h.1);
         let (mut streams, mut others, mut keys) = (vec![], vec![], vec![]);
         for (param, p) in params {
             let Param::Stream { table, column, .. } = p else {
@@ -192,7 +264,7 @@ pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<(ChainSpec, Key, 
         let (op, value, retries) = (op.clone(), value.cloned(), op.exec.retries);
         let refresh = lease.options.refresh.contains(&op.op_key);
         let spec = ChainSpec { op, kind, streams, args, read_version, value, retries, refresh };
-        calls.push((spec, call_key, split));
+        calls.push((spec, call_key, split, writes));
     }
     Ok(calls)
 }

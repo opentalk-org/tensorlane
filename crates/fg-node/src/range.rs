@@ -28,7 +28,7 @@ use fg_model::{Error, Result};
 use pass::size;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 /// Bytes of held input rows past which a restart can no longer replay the open link.
 const HOLD: usize = 64 << 20;
@@ -80,6 +80,8 @@ pub(crate) struct Range {
     replayed: BTreeSet<u32>,
     ended: BTreeSet<u32>,
     mark: BTreeMap<u32, (u32, u64)>,
+    /// Woken on each worker reply, so the engine handles it before the next round.
+    pub(crate) wake: Option<Arc<Notify>>,
 }
 
 impl Range {
@@ -107,6 +109,7 @@ impl Range {
             replayed: BTreeSet::new(),
             ended,
             mark,
+            wake: None,
         }
     }
 
@@ -197,7 +200,7 @@ impl Range {
             Call { op_key, call_key, seed, lang, entry, args, instance, method, streams, tmpdir, batch };
         let call: Arc<dyn Reply> = self.host.call(call).await?.into();
         let (tx, replies) = mpsc::channel(64);
-        let (reader, weak) = (call.clone(), tx.downgrade());
+        let (reader, weak, wake) = (call.clone(), tx.downgrade(), self.wake.clone());
         tokio::spawn(async move {
             loop {
                 let msg = reader.recv().await;
@@ -205,6 +208,7 @@ impl Range {
                 if tx.send(msg).await.is_err() || end {
                     break;
                 }
+                wake.iter().for_each(|w| w.notify_one());
             }
         });
         let (sent, taken, read, tasks) = (VecDeque::new(), BTreeMap::new(), vec![], vec![]);

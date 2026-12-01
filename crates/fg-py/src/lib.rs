@@ -6,12 +6,15 @@ mod actor;
 mod errors;
 mod runtime;
 
-use arrow_array::builder::BufferBuilder;
+use arrow_array::{ArrayRef, BinaryArray, RecordBatch};
+use arrow_pyarrow::PyArrowType;
 use errors::Raise;
 use fg_link::{Link, Stream};
 use fg_model::wire::Msg;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyMemoryView};
+use pyo3::types::PyBytes;
+use std::sync::Arc;
 use std::sync::OnceLock;
 
 /// The process's async runtime; every native call blocks on it with the GIL released.
@@ -63,27 +66,67 @@ impl WorkerLink {
     }
 }
 
-/// One call stream: encoded messages in and out.
+/// One call stream: messages in and out as (meta JSON, batch or None), framed here (wire.rs).
 #[pyclass(frozen)]
 struct CallStream {
     stream: Stream,
 }
 
+type Message = (String, Option<PyArrowType<RecordBatch>>);
+
 #[pymethods]
 impl CallStream {
-    /// The next message, encoded; `None` once the node closed the stream.
-    fn recv(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        let Some(msg) = block(py, self.stream.recv()).py()? else { return Ok(None) };
-        let bytes = PyBytes::new(py, &msg.encode().py()?);
-        Ok(Some(PyMemoryView::from(&bytes)?.into_any().unbind()))
+    /// The next message's meta and batch (a view of the received bytes); `None` once the node
+    /// closed the stream.
+    fn recv(&self, py: Python<'_>) -> PyResult<Option<Message>> {
+        let Some(mut msg) = block(py, self.stream.recv()).py()? else { return Ok(None) };
+        let batch = msg.batch_mut().map(|b| std::mem::replace(b, RecordBatch::new_empty(b.schema())));
+        let meta = serde_json::to_string(&msg).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(Some((meta, batch.map(PyArrowType))))
     }
 
-    fn send(&self, py: Python<'_>, data: &[u8]) -> PyResult<()> {
-        let mut buf = BufferBuilder::<u8>::new(data.len());
-        buf.append_slice(data);
-        let msg = Msg::decode(buf.finish()).py()?;
+    #[pyo3(signature = (meta, batch=None))]
+    fn send(&self, py: Python<'_>, meta: &str, batch: Option<PyArrowType<RecordBatch>>) -> PyResult<()> {
+        let mut msg: Msg = serde_json::from_str(meta).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        match (msg.batch_mut(), batch) {
+            (Some(slot), Some(b)) => *slot = b.0,
+            (None, Some(_)) => return Err(PyValueError::new_err(format!("{meta} carries no batch"))),
+            _ => {}
+        }
         block(py, self.stream.send(msg)).py()
     }
+
+    /// Sends the file at `path` as a new blob: `BlobPut{hash: null, len}`, then `Batch [data]`
+    /// pieces of `chunk` bytes, read here without passing through Python.
+    fn send_file(&self, py: Python<'_>, path: &str, chunk: usize) -> PyResult<()> {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        let put = Msg::BlobPut(fg_model::wire::BlobPut { hash: None, len });
+        block(py, self.stream.send(put)).py()?;
+        let mut buf = vec![0; chunk.max(1)];
+        loop {
+            let n = py.detach(|| file.read(&mut buf))?;
+            if n == 0 {
+                return Ok(());
+            }
+            let data: ArrayRef = Arc::new(BinaryArray::from_iter_values([&buf[..n]]));
+            let piece = RecordBatch::try_from_iter([("data", data)])
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            block(py, self.stream.send(Msg::Batch(piece))).py()?;
+        }
+    }
+}
+
+/// The hash of each value of a one-column batch, as cell keys hash argument values (fg-logic
+/// keys.rs).
+#[pyfunction]
+fn value_keys<'py>(py: Python<'py>, batch: PyArrowType<RecordBatch>) -> PyResult<Vec<Bound<'py, PyBytes>>> {
+    let [column] = batch.0.columns() else {
+        return Err(PyValueError::new_err("value_keys takes a batch of one column"));
+    };
+    let keys = fg_logic::keys::value_keys(column.as_ref()).py()?;
+    Ok(keys.iter().map(|k| PyBytes::new(py, &k.0)).collect())
 }
 
 /// The worker's link: dials `FG_WORKER_LINK`.
@@ -94,6 +137,18 @@ fn worker_link(py: Python<'_>) -> PyResult<WorkerLink> {
     })?;
     let link = block(py, Link::dial(path.as_ref())).py()?;
     Ok(WorkerLink { link })
+}
+
+/// Bytes this process's Link carriers have copied so far (the speed suite's copy count).
+#[pyfunction]
+fn copied_bytes() -> u64 {
+    fg_link::copied_bytes()
+}
+
+/// Requests `rt` has sent to its coordinator so far (docs/requests.md counts them).
+#[pyfunction]
+fn requests(rt: PyRef<runtime::Runtime>) -> u64 {
+    rt.client().next.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[pymodule]
@@ -107,5 +162,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<actor::ActorReply>()?;
     m.add_class::<WorkerLink>()?;
     m.add_class::<CallStream>()?;
+    m.add_function(wrap_pyfunction!(copied_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(requests, m)?)?;
+    m.add_function(wrap_pyfunction!(value_keys, m)?)?;
     m.add_function(wrap_pyfunction!(worker_link, m)?)
 }

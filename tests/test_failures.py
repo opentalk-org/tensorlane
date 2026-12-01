@@ -1,5 +1,6 @@
 """Retries, timeouts, failed rows and OOM splits (contract errors.md "Attempts and row failures")."""
 
+import logging
 import os
 import signal
 import subprocess
@@ -8,6 +9,7 @@ import time
 
 import pytest
 from conftest import wait_until, within
+from test_jobs import gated_table
 
 import fieldgraph as fg
 
@@ -249,3 +251,45 @@ def test_each_distinct_traceback_is_stored_once(p, capfd):
     assert err.count("missing thing") == 1, "wait prints the failure summary once"
     job.wait(1)
     assert "missing thing" not in capfd.readouterr().err, "once per handle"
+
+
+def chatty(x: int) -> int:
+    print(f"out {x}")
+    print(f"err {x}", file=sys.stderr)
+    logging.getLogger("fgtest").warning(f"log {x}")
+    os.write(1, f"fd {x}\n".encode())
+    return x
+
+
+def quiet(x: int) -> int:
+    print(f"other {x}")
+    return x
+
+
+def test_logs_capture_stdout_stderr_and_logging_per_op(p, tmp_path):
+    t, gate, _ = gated_table(p, tmp_path)
+    quiet_op = fg.op(quiet)
+    t["c"] = fg.op(chatty)(t.x)
+    t["q"] = quiet_op(t.x)
+    job = p.run(t.c, t.q).wait(10)
+    assert job.status == "succeeded"
+    chatty_lines = "\n".join(job.logs(op="chatty"))
+    assert all(s in chatty_lines for s in ("out 7", "err 7", "log 7", "fd 7")) and "other" not in chatty_lines
+    assert any("other 7" in line for line in job.logs(op=quiet_op))
+    following = p.run(t.y).logs(follow=True)
+    assert "waiting" in within(next, following)
+    gate.touch()
+    assert any("released" in line for line in within(list, following))
+
+
+def scaled(x: int, k: int = 2) -> int:
+    return x * k
+
+
+def test_fg_calls_record_each_calls_op_and_args(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(scaled)(t.x, k=3)
+    assert p.run(t.y).wait(10).status == "succeeded"
+    [op] = p.sql("SELECT op_key FROM fg.ops WHERE name = 'scaled'").to_pylist()
+    calls = p.sql("SELECT op_key, args['k'] AS k FROM fg.calls WHERE op = 'scaled'").to_pylist()
+    assert calls and all(c == {"op_key": op["op_key"], "k": "3"} for c in calls)

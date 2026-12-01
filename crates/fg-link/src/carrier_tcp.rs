@@ -95,6 +95,25 @@ impl Link {
     pub fn peer(&self) -> Peer {
         self.peer.clone()
     }
+
+    /// A link to a cluster process at `addr`, trusting `FG_CA`, else `~/.fieldgraph/ca.pem`; the
+    /// hello carries `FG_TOKEN`.
+    pub async fn dial_trusted(addr: &str) -> Result<Link> {
+        let home = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default());
+        let ca = std::env::var("FG_CA").map_or_else(|_| home.join(".fieldgraph/ca.pem"), Into::into);
+        let ca = std::fs::read(&ca).map_err(|e| Error::Invalid(format!("CA {}: {e}", ca.display())))?;
+        let token = std::env::var("FG_TOKEN").ok();
+        Link::dial_tcp(addr, Tls { ca, cert: vec![], key: vec![], stripes: 4, remote: true, token }).await
+    }
+
+    /// A link to `fg server` at `addr` and its first stream `first`, which the server routes the
+    /// link by.
+    pub async fn dial_cluster(addr: &str, first: &str) -> Result<(Link, crate::Stream)> {
+        let link = Link::dial_trusted(addr).await?;
+        let stream = link.open(first).await?;
+        stream.send(fg_model::wire::Msg::Mark(fg_model::wire::Mark::End)).await?;
+        Ok((link, stream))
+    }
 }
 
 /// The accept side of TCP links: a task that gathers stripes into links.

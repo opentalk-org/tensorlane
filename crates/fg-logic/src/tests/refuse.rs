@@ -48,7 +48,7 @@ fn core_refusal_rules() {
             |g, _| {
                 g.targets.insert(Target::Table("t".into())); // t is live, m's writer from t is not listed
                 let writer = Name::Writer { table: "m".into(), source: "t".into() };
-                g.nodes.insert(writer, Node::Writer { column: None });
+                g.nodes.insert(writer, Node::Writer { column: None, rank: None });
                 g.value("v", &op("total", 4), &["t", "m"]);
             },
             "v reads live table t directly and through m, which is not listed",

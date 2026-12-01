@@ -43,6 +43,7 @@ pub(crate) struct Buckets {
     /// Stored decisions by bucket call key.
     starts: BTreeMap<Key, Start>,
     ranges: BTreeMap<u32, Range>,
+    wake: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Buckets {
@@ -57,7 +58,16 @@ impl Buckets {
     ) -> Buckets {
         let starts = starts.into_iter().map(|s| (s.call_key, s)).collect();
         let (by, ranges) = (by.to_owned(), BTreeMap::new());
-        Buckets { spec: Spec { kind: ChainKind::Bucket, ..spec }, host, call_key, by, block, starts, ranges }
+        Buckets {
+            spec: Spec { kind: ChainKind::Bucket, ..spec },
+            host,
+            call_key,
+            by,
+            block,
+            starts,
+            ranges,
+            wake: None,
+        }
     }
 
     fn range(&mut self, b: u32) -> &mut Range {
@@ -69,7 +79,7 @@ impl Buckets {
                 ..Start::default()
             });
             let mut r = Range::new(self.spec.clone(), self.host.clone(), start);
-            r.chain.bucket = Some(b);
+            (r.chain.bucket, r.wake) = (Some(b), self.wake.clone());
             r
         })
     }
@@ -131,6 +141,10 @@ impl Driver for Buckets {
     }
     fn stealable(&self) -> bool {
         false
+    }
+    fn wake_on(&mut self, wake: Arc<tokio::sync::Notify>) -> bool {
+        self.wake = Some(wake);
+        true
     }
 }
 
@@ -248,6 +262,10 @@ impl Driver for Range {
     }
     fn done(&self) -> bool {
         self.status != ChainStatus::Open
+    }
+    fn wake_on(&mut self, wake: Arc<tokio::sync::Notify>) -> bool {
+        self.wake = Some(wake);
+        true
     }
 }
 

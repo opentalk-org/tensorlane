@@ -1,6 +1,6 @@
 //! Reads of Lance datasets at a version, of single Lance files (fragments, cell runs) without a
 //! dataset, and of deletion files. A dataset opened on a head manifest this store holds costs no
-//! request.
+//! request. Also the one manifest writer (`put_manifest`) and the `fg.*` keys it records.
 
 use crate::Ctx;
 use crate::objstore::Store;
@@ -142,4 +142,55 @@ pub(crate) async fn read_file(
     params: ReadBatchParams,
 ) -> Result<RecordBatch> {
     read(&open(store, path, size).await?, params).await
+}
+
+/// The `fg.round`, `fg.job` and `fg.tables` keys of a manifest (snapshot reconcile reads them):
+/// the round, its job and how many tables it wrote manifests for. `None` drops them. The round's
+/// catalog edits of the table (`edits`) go in `fg.catalog`, so reconcile can replay them.
+pub(crate) type Tags = Option<(u64, Option<fg_model::ids::JobId>, usize)>;
+
+/// Writes the manifest of `tx` over `current` by plain PUT, with no transaction file.
+pub(crate) async fn put_manifest(
+    store: &Store,
+    base: &Path,
+    tx: lance::dataset::transaction::Transaction,
+    current: Option<&Manifest>,
+    tags: Tags,
+    edits: &[crate::reconcile::CatalogEdit],
+) -> Result<Manifest> {
+    let config = lance::table::format::ManifestBuildConfig::new().with_disable_transaction_file(true);
+    let ids: Vec<u64> = match &tx.operation {
+        lance::dataset::transaction::Operation::Overwrite { fragments, .. } => {
+            fragments.iter().map(|f| f.id).collect()
+        }
+        _ => vec![],
+    };
+    let (mut manifest, indices) = tx.build_manifest(current, vec![], "", &config).ctx("manifest")?;
+    if !ids.is_empty() {
+        // An overwrite renumbers its fragments; a first version keeps the ids we assigned.
+        let fragments = Arc::make_mut(&mut manifest.fragments);
+        fragments.iter_mut().zip(ids).for_each(|(f, id)| f.id = id);
+        manifest.update_max_fragment_id();
+    }
+    let meta = &mut manifest.table_metadata;
+    meta.retain(|k, _| !["fg.round", "fg.job", "fg.tables", "fg.catalog"].contains(&k.as_str()));
+    if let Some((round, job, tables)) = tags {
+        meta.insert("fg.round".into(), round.to_string());
+        meta.insert("fg.tables".into(), tables.to_string());
+        job.into_iter().for_each(|j| drop(meta.insert("fg.job".into(), j.to_string())));
+    }
+    if !edits.is_empty() {
+        meta.insert("fg.catalog".into(), serde_json::to_string(edits).expect("edits serialize"));
+    }
+    let put = lance_table::io::commit::UnsafeCommitHandler.commit(
+        &mut manifest,
+        Some(indices),
+        base,
+        store.lance(),
+        lance_table::io::commit::write_manifest_file_to_path,
+        ManifestNamingScheme::V2,
+        None,
+    );
+    put.await.map_err(|e| fg_model::Error::Failed(format!("manifest: {e:?}")))?;
+    Ok(manifest)
 }

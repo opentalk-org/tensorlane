@@ -10,8 +10,8 @@ use fg_model::record::{JobState, TableKind};
 use fg_model::rpc::TokenKind;
 use fg_model::wire::{Reply, Rpc};
 use fg_model::{Error, Result};
-use fg_store::auth::Grant;
 use fg_store::sql::{self, Params};
+use fg_store::{auth::Grant, reconcile::CatalogEdit};
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use lance::deps::datafusion::arrow::compute::concat_batches;
@@ -111,12 +111,16 @@ fn quote(n: &str) -> String {
 
 pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>) -> Answer {
     let cx = crate::edits::Ctx { store: &s.store, catalog: &s.catalog, blocks: &s.blocks };
+    if let Rpc::Define { table, options } | Rpc::Declare { table, options } = &rpc {
+        s.place(table, options.store.as_deref()).await?;
+        s.index(table, &options.index, &batches).await?;
+    }
     match rpc {
         Rpc::Define { table, .. } => {
             let t = s.catalog.table(&table, TableKind::Editable).await?;
             let _lock = s.locks.lock([t]).await;
             crate::edits::define(&cx, &table, &edit_rows(s, batches).await?).await?;
-            s.facts.forget(t);
+            s.edited(t).await;
             rows(vec![])
         }
         Rpc::Append { table } if batches.is_empty() => reply(Reply::Write(s.write_grant(&table).await?)),
@@ -124,21 +128,21 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             let t = s.table(&table).await?;
             let _lock = s.locks.lock([t]).await;
             crate::edits::append(&cx, &table, &edit_rows(s, batches).await?).await?;
-            s.facts.forget(t);
+            s.edited(t).await;
             rows(vec![])
         }
         Rpc::Update { table, id } => {
             let t = s.table(&table).await?;
             let _lock = s.locks.lock([t]).await;
             crate::edits::update(&cx, &table, &id, &edit_rows(s, batches).await?).await?;
-            s.facts.forget(t);
+            s.edited(t).await;
             rows(vec![])
         }
         Rpc::Delete { table, ids } => {
             let t = s.table(&table).await?;
             let _lock = s.locks.lock([t]).await;
             crate::edits::delete(&cx, &table, &ids).await?;
-            s.facts.forget(t);
+            s.edited(t).await;
             rows(vec![])
         }
         Rpc::Run(submit) => {
@@ -185,7 +189,8 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
                 Err(Error::NotFound(_)) => crate::edits::drop_column(&cx, &table, &column).await?,
                 found => {
                     found?;
-                    s.catalog.remove_recipe(t, &column).await?
+                    let edit = CatalogEdit::RemoveRecipe { column, at: crate::jobs::now() };
+                    crate::round::edit(s, vec![(t, edit)]).await?
                 }
             }
             s.facts.forget(t);
@@ -202,29 +207,29 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
                 if taken || new.starts_with('_') {
                     return Err(Error::Invalid(format!("column {table}.{new} exists or is reserved")).into());
                 }
-                s.catalog.rename_column(t, &old, &new).await?;
+                crate::round::edit(s, vec![(t, CatalogEdit::RenameColumn { old, new })]).await?;
                 s.facts.forget(t);
             }
             reply(Reply::Done)
         }
         Rpc::Rename { old, new } => {
             let t = s.idle(&old).await?;
-            s.catalog.rename_table(&old, &new).await?;
+            crate::round::edit(s, vec![s.catalog.renamed(&old, &new).await?]).await?;
             s.facts.forget(t);
             reply(Reply::Done)
         }
-        Rpc::Drop { name } if name.starts_with("cache:") || name.parse::<u64>().is_ok() => {
-            later("dropping a cache or a job", 5)
-        }
+        Rpc::Drop { name } if name.parse::<u64>().is_ok() => later("dropping a job", 5),
+        Rpc::Drop { name } if name.starts_with("cache:") => reply(s.drop_cache(&name[6..]).await?),
         Rpc::Drop { name } => {
             let t = s.idle(&name).await?;
             crate::blocks::drop_writers(&cx, &name).await?;
-            s.catalog.drop_table(&name).await?;
+            crate::round::edit(s, vec![s.catalog.dropped(&name).await?]).await?;
             s.facts.forget(t);
             reply(Reply::Done)
         }
-        Rpc::DefineWriter { table, source, column, .. } => {
+        Rpc::DefineWriter { table, source, column, options } => {
             crate::blocks::define_writer(&s.catalog, &table, source, column).await?;
+            s.place(&table, options.store.as_deref()).await?;
             reply(Reply::Done)
         }
         Rpc::DefineView { .. } => later("stored views", 3),
@@ -310,7 +315,7 @@ impl Shared {
     }
 
     /// Table `name`, which no running job writes.
-    async fn idle(&self, name: &str) -> Result<TableId> {
+    pub(crate) async fn idle(&self, name: &str) -> Result<TableId> {
         let t = self.table(name).await?;
         match self.claims.lock().unwrap().iter().find(|((c, _), _)| *c == t) {
             Some((_, (job, _))) => Err(Error::Conflict(format!("running job {job} writes {name}"))),

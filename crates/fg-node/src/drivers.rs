@@ -22,8 +22,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 /// The View driver of a lease's stored view, if it runs one. The tables its SQL reads that the
-/// lease follows (all of them in a batch lease) are live inputs, fed like any input; the others are
-/// fixed sides at the lease version. It spills under `dir`, the lease's own directory.
+/// lease follows (all of them in a batch or `follow=True` lease) are live inputs, fed like any
+/// input; the others are fixed sides at the lease version. It spills under `dir`, the lease's own
+/// directory.
 pub(crate) async fn view(
     node: &Node,
     lease: &Lease,
@@ -45,7 +46,7 @@ pub(crate) async fn view(
         let state = &lease.state;
         let files = state.files.iter().filter(|f| f.table_id == t).cloned().collect();
         let recipes = state.recipes.iter().filter(|r| r.table_id == t).cloned().collect();
-        match lease.inputs.is_empty() || lease.inputs.iter().any(|i| i.table == t) {
+        match lease.inputs.is_empty() || lease.options.follow || lease.inputs.iter().any(|i| i.table == t) {
             true => live.push((name.to_owned(), schema(&node.store, t, lance, files, recipes).await?)),
             false => {
                 let fixed = fg_store::tables::provider(&node.store, t, lance, files, recipes).await?;
@@ -135,6 +136,9 @@ impl Driver for LazyView {
     fn inputs(&self) -> Vec<InputSpec> {
         self.tables.iter().map(|&table| InputSpec { table, ordered: true, columns: vec![] }).collect()
     }
+    fn weighted(&self) -> bool {
+        true
+    }
     fn event<'a>(&'a mut self, ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(self.on(ev, sink))
     }
@@ -176,10 +180,12 @@ async fn schema(
     Ok(rows.next().await.transpose()?.map(|b| b.schema()))
 }
 
-/// The writer a lease runs, if any: it copies the rows of its source into the lease's table.
-pub(crate) fn writer(lease: &Lease, ir: &LeaseIr) -> Result<Option<Box<dyn Driver>>> {
+/// The copying writers a lease runs: each copies the rows of its source table into the lease's
+/// table. An unnamed op output is no copy: its op writes the table itself (`feed::expansion`).
+pub(crate) fn writers(lease: &Lease, ir: &LeaseIr) -> Result<Vec<Box<dyn Driver>>> {
+    let mut out: Vec<Box<dyn Driver>> = vec![];
     for name in &ir.run {
-        let (Name::Writer { source, .. }, Some(fg_logic::ir::Node::Writer { column })) =
+        let (Name::Writer { source, .. }, Some(fg_logic::ir::Node::Writer { column, rank })) =
             (name, ir.graph.nodes.get(name))
         else {
             continue;
@@ -187,26 +193,33 @@ pub(crate) fn writer(lease: &Lease, ir: &LeaseIr) -> Result<Option<Box<dyn Drive
         if column.is_some() {
             return Err(Error::Invalid("column writers are not run by nodes yet".into()));
         }
+        if ir.run.contains(&Name::Rows(source.clone())) {
+            continue;
+        }
         let head = lease.heads.iter().find(|h| &h.0 == source);
         let t = head.ok_or_else(|| Error::Invalid(format!("the lease has no head of {source}")))?.1;
-        let copy = !ir.graph.nodes.contains_key(&Name::Rows(source.clone()));
+        let rank = rank.ok_or_else(|| Error::Invalid(format!("writer {source} has no rank")))?;
         let output = lease.lance.iter().find(|l| l.0 == lease.table).map(|l| (lease.table, l.1));
-        let (name, rank) = (source.clone(), lease.blocks.start);
-        return Ok(Some(Box::new(Writer { source: t, name, rank, copy, output, sent: vec![] })));
+        out.push(Box::new(Writer { source: t, name: source.clone(), rank, output, sent: vec![] }));
     }
-    Ok(None)
+    Ok(out)
+}
+
+/// Source range `r` under `[rank]`.
+pub(crate) fn under(rank: i64, r: PosRange) -> PosRange {
+    let prefixed = |p: Pos| Pos([&[rank][..], &p.0].concat());
+    let hi = r.hi.map(prefixed).unwrap_or(Pos(vec![rank + 1]));
+    PosRange { lo: prefixed(r.lo), hi: Some(hi) }
 }
 
 /// Writer `name` copying table `source`: each row at `[rank] ++ its source _pos`, with the
-/// source's columns but `_rowaddr` and the `__fg_*` fields, and `_source = name`. A copy of a
-/// stored table (`copy`, not an op's output) qualifies `_id` as `name/_id` and sets `_parent` to
-/// the source `_id`. The lease's block is the writer's rank. A source void voids the copies under
+/// source's columns but `_rowaddr` and the `__fg_*` fields, `_id` qualified as `name/_id`,
+/// `_parent` the source `_id`, and `_source = name`. A source void voids the copies under
 /// `[rank]`: those sent in this lease (rows committed before it were voided at its start).
 struct Writer {
     source: TableId,
     name: String,
     rank: i64,
-    copy: bool,
     output: Option<(TableId, u64)>,
     /// The rows this lease wrote: positions per file.
     sent: Vec<(FileId, Vec<Pos>)>,
@@ -242,20 +255,13 @@ impl Writer {
             }
             Msg::Void(ranges) if ranges.is_empty() => {}
             Msg::Void(ranges) => {
-                let ranges: Vec<PosRange> = ranges.into_iter().map(|r| self.under(r)).collect();
+                let ranges: Vec<PosRange> = ranges.into_iter().map(|r| under(self.rank, r)).collect();
                 self.void(&ranges, sink).await?;
                 sink.downstream(Msg::Void(ranges)).await;
             }
             msg => sink.downstream(msg).await,
         }
         Ok(())
-    }
-
-    /// Source range `r` under `[rank]`.
-    fn under(&self, r: PosRange) -> PosRange {
-        let prefixed = |p: Pos| Pos([&[self.rank][..], &p.0].concat());
-        let hi = r.hi.map(prefixed).unwrap_or(Pos(vec![self.rank + 1]));
-        PosRange { lo: prefixed(r.lo), hi: Some(hi) }
     }
 
     async fn void(&mut self, ranges: &[PosRange], sink: &mut Sink) -> Result<()> {
@@ -288,12 +294,11 @@ impl Writer {
         Ok(())
     }
 
-    /// `batch`'s copied columns, `_pos` under prefix `[rank]`, with `_source` (and for a copy,
-    /// `_id` qualified and `_parent`).
+    /// `batch`'s copied columns, `_pos` under prefix `[rank]`, `_id` qualified, `_parent` and
+    /// `_source`.
     fn ranked(&self, batch: &RecordBatch) -> Result<RecordBatch> {
         let schema = batch.schema();
-        let skip =
-            |n: &str| n == ADDR || n.starts_with("__fg_") || n == "_source" || (self.copy && n == "_parent");
+        let skip = |n: &str| n == ADDR || n.starts_with("__fg_") || n == "_source" || n == "_parent";
         let mut fields: Vec<Arc<Field>> = vec![];
         let mut columns: Vec<ArrayRef> = vec![];
         for (f, c) in schema.fields().iter().zip(batch.columns()).filter(|(f, _)| !skip(f.name())) {
@@ -305,7 +310,7 @@ impl Writer {
                         Pos::from_arrow(list)?.into_iter().map(|p| Pos([&[self.rank][..], &p.0].concat()));
                     Arc::new(Pos::to_arrow(&pos.collect::<Vec<_>>())) as ArrayRef
                 }
-                "_id" if self.copy => {
+                "_id" => {
                     fields.push(Arc::new(Field::new("_parent", DataType::Utf8, true)));
                     columns.push(c.clone());
                     let ids =
@@ -340,16 +345,36 @@ impl Driver for Writer {
     }
 }
 
-/// `n` worker slots of `op` under `env`; a class op's calls run on its `Init`.
+/// `n` worker slots of `op` under the lease's env; a class op's calls run on its `Init`.
 pub(crate) async fn slots(
     node: &Node,
-    env: &fg_model::wire::Env,
+    lease: &Lease,
     op: &fg_logic::ir::OpSpec,
     n: usize,
 ) -> Result<crate::procs::Slots<'static>> {
-    let slots = node.worker_slots(env, op, n).await?;
+    let slots = node.worker_slots(&lease.env, &ranks(&lease.region), op, n).await?;
     if let Some(init) = crate::stamp::init(op)? {
         slots.instance(init.instance, init);
     }
     Ok(slots)
+}
+
+/// The environment of a `count=N` rank (core-model §4): `RANK`, `WORLD_SIZE`, `LOCAL_RANK` (ranks
+/// before it on its host), `PEERS` (`host:port` by rank) and rank 0's `MASTER_ADDR`/`MASTER_PORT`.
+pub(crate) fn ranks(region: &fg_model::wire::Region) -> Vec<(String, String)> {
+    let (Some((rank, world)), Some(master)) = (region.rank, region.peers.first()) else { return vec![] };
+    let host = |p: &String| p.rsplit_once(':').map_or(p.clone(), |(h, _)| h.to_string());
+    let mine = region.peers.get(rank as usize).map(host);
+    let local = region.peers[..rank as usize].iter().filter(|p| Some(host(p)) == mine).count();
+    let (addr, port) = master.rsplit_once(':').unwrap_or((master, ""));
+    [
+        ("RANK", rank.to_string()),
+        ("WORLD_SIZE", world.to_string()),
+        ("LOCAL_RANK", local.to_string()),
+        ("PEERS", region.peers.join(",")),
+        ("MASTER_ADDR", addr.to_string()),
+        ("MASTER_PORT", port.to_string()),
+    ]
+    .map(|(k, v)| (k.to_string(), v))
+    .into()
 }

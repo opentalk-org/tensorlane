@@ -158,7 +158,7 @@ impl Fleet {
     fn wire(&self, lease: &mut Lease) {
         lease.followers = self.followers(lease.table);
         for input in &mut lease.inputs {
-            let writes = |h: &&Held| h.lease.table == input.table;
+            let writes = |h: &&Held| crate::facts::writes(&h.lease).contains(&input.table);
             let producers =
                 self.leases.values().filter(writes).map(|h| (h.lease.generation, self.addr(h.node).1));
             input.producers = producers.collect();
@@ -167,6 +167,7 @@ impl Fleet {
 
     /// `Followers` for each held writer of `tables`.
     pub(crate) fn refollow(&self, tables: &BTreeSet<TableId>) -> Vec<(Arc<Stream>, Followers)> {
+        // A loop component's lease is told about its first table's followers only.
         let writers = self.leases.values().filter(|h| tables.contains(&h.lease.table));
         let with = |h: &Held| Some((h.stream.clone()?, h.lease.table));
         let out = writers

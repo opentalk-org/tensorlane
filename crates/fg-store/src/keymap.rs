@@ -40,9 +40,13 @@ fn name(path: &Path, start: u64) -> String {
     format!("{path}@{start}")
 }
 
-/// Keeps the footer of a run just written, so probing it needs no footer read.
+/// Keeps the footer of a run just written, so probing it needs no footer read, and its pages and
+/// Bloom blocks in the disk cache (when the store has one), so probing it needs no read at all.
 pub(crate) fn remember<P: Payload>(store: &Store, path: &Path, start: u64, run: &[u8]) -> Result<()> {
     let footer = Arc::new(Footer::decode::<P>(run)?);
+    for r in footer.ranges() {
+        store.cache(path, start + r.start..start + r.end, &run[r.start as usize..r.end as usize]);
+    }
     store.footers.lock().unwrap().insert(name(path, start), footer);
     Ok(())
 }
@@ -77,7 +81,7 @@ pub(crate) async fn footer<P: Payload>(store: &Store, run: &Run, read: u64) -> R
 /// blocks and pages of every run are fetched in one parallel round.
 pub async fn lookup<P: Payload>(store: &Store, runs: &[Run], keys: &[Key]) -> Result<Vec<Option<P>>> {
     let read = try_join_all(runs.iter().map(|r| footer::<P>(store, r, WHOLE))).await?;
-    let footers: Vec<Footer> = read.iter().map(|f| f.0.as_ref().clone()).collect();
+    let footers: Vec<&Footer> = read.iter().map(|f| f.0.as_ref()).collect();
     let mut need: Vec<(usize, Range<u64>)> = vec![];
     for key in keys {
         for (r, footer) in footers.iter().enumerate() {
@@ -103,7 +107,7 @@ pub async fn lookup<P: Payload>(store: &Store, runs: &[Run], keys: &[Key]) -> Re
     });
     let bytes: HashMap<(usize, Range<u64>), Bytes> = try_join_all(fetch).await?.into_iter().collect();
     keys.iter()
-        .map(|k| fg_logic::commit::probe::<P>(&footers, k, |r, range| bytes[&(r, range)].to_vec()))
+        .map(|k| fg_logic::commit::probe::<P, _>(&footers, k, |r, range| bytes[&(r, range)].clone()))
         .collect()
 }
 

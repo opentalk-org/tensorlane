@@ -34,12 +34,13 @@ CASES = [  # value, Arrow type
     (dt.date(2024, 1, 2), pa.date32()), ([1, 2], pa.list_(pa.int64())),
     ({"a": 1, "b": 2}, pa.map_(pa.string(), pa.int64())), ({}, pa.map_(pa.string(), pa.null())), (Outer("o", Inner(0.5), ["t"]), None),
     (np.arange(6).reshape(2, 3), TENSOR), (pa.scalar(7, pa.int8()), pa.int8()), (Path(__file__), codec.BLOB),
+    (np.arange(3, dtype=np.float32), pa.list_(pa.float32())),  # a vector: a plain list in SQL
 ]
 # fmt: on
 if TORCH:
     import torch
 
-    CASES.append((torch.arange(6, dtype=torch.float32).reshape(3, 2), None))
+    CASES += [(torch.arange(6, dtype=torch.float32).reshape(3, 2), None), (torch.ones(4), pa.list_(pa.float32()))]
 
 
 @pytest.mark.parametrize(("value", "arrow"), CASES)

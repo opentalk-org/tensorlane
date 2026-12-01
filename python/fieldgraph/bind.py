@@ -6,6 +6,7 @@ Value whose shape follows the callable's form and the bound references. Nothing 
 """
 
 import dataclasses
+import functools
 import inspect
 import typing
 from collections import abc
@@ -137,6 +138,16 @@ class Op:
 
         found = (k for k, v in vars(sys.modules[self.fn.__module__]).items() if v is self)
         return f"{self.fn.__module__}:{next(found, self.fn.__qualname__)}"
+
+    @functools.cached_property
+    def returns(self):
+        """The field its return annotation declares (batched: each item's); None if untyped."""
+        try:
+            hint = None if self.is_class or self.yields else typing.get_type_hints(self.fn).get("return")
+        except Exception:  # noqa: BLE001 (an annotation that does not resolve declares nothing)
+            return None
+        batched = self.batch is not None and typing.get_origin(hint) is list
+        return codec.declared(typing.get_args(hint)[0] if batched else None if self.batch else hint)
 
     def key(self, lock: dict[str, str] | None) -> bytes:
         """The op key with package versions from the worker lock (None: this environment)."""

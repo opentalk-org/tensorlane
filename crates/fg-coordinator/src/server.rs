@@ -372,9 +372,22 @@ impl Shared {
 
     /// The notice of a committed round: the new heads and the committed streams, numbered with
     /// the round the commit took.
-    pub(crate) fn notify_round(&self, heads: BTreeMap<TableId, u64>, committed: Vec<Committed>) {
+    pub(crate) async fn notify_round(&self, heads: BTreeMap<TableId, u64>, committed: Vec<Committed>) {
         let round = self.round.load(Relaxed);
-        let n = Notice { round, heads: heads.into_iter().collect(), committed, ..Notice::default() };
+        let mut lance = vec![]; // the Lance version under each head (O-D1), which followers diff
+        for &t in heads.keys() {
+            lance.extend(self.catalog.head_row(t).await.ok().flatten().map(|h| (t, h.lance)));
+        }
+        let n = Notice { round, heads: heads.into_iter().collect(), committed, lance, ..Notice::default() };
         let _ = self.notices.send(n);
+    }
+
+    /// An edit of `t` committed: like a round, it moves the table's head, so followers hear of it.
+    pub(crate) async fn edited(&self, t: TableId) {
+        self.facts.forget(t);
+        if let Ok(Some(head)) = self.catalog.head_row(t).await {
+            let lance = vec![(t, head.lance)];
+            self.notify(Notice { heads: vec![(t, head.version)], lance, ..Notice::default() });
+        }
     }
 }

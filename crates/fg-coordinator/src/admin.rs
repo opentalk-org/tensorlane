@@ -158,35 +158,10 @@ impl Shared {
 
     /// Where blob `hash` sits among the client packs (no table), newest first.
     pub(crate) async fn blob_at(&self, hash: &str) -> Result<Option<[u8; 16]>> {
-        self.blob_in(hash, None).await
+        Ok(self.blobs_in(&[hash], None).await?.pop().flatten())
     }
 
-    /// Where blob `hash` sits among the packs of `table` (client packs: `None`), newest first.
-    pub(crate) async fn blob_in(&self, hash: &str, table: Option<TableId>) -> Result<Option<[u8; 16]>> {
-        use fg_store::blobs;
-        if let Some(at) = self.blobs.lock().unwrap().get(hash) {
-            return Ok(Some(*at));
-        }
-        let q = Query {
-            filter: Some(table.map_or("table_id IS NULL".into(), |t| format!("table_id = {}", t.0))),
-            order: Some("id DESC".into()),
-            ..Query::default()
-        };
-        let packs = self.catalog.rows::<fg_model::fleet::Pack>(q).await?;
-        let run = |p: &fg_model::fleet::Pack| {
-            blobs::run(&fg_model::part::PackFile { id: p.id, size: p.size, tail: p.tail_start..p.tail_end })
-        };
-        let runs: Vec<_> = packs.iter().map(run).collect();
-        if runs.is_empty() {
-            return Ok(None);
-        }
-        let span = blobs::locate(&self.store, &runs, &[blobs::key(hash)?]).await?.pop().flatten();
-        let at = span.map(fg_model::formats::blob_at);
-        at.inspect(|at| self.remember_blob(hash, *at));
-        Ok(at)
-    }
-
-    fn remember_blob(&self, hash: &str, at: [u8; 16]) {
+    pub(crate) fn remember_blob(&self, hash: &str, at: [u8; 16]) {
         let mut known = self.blobs.lock().unwrap();
         if known.len() >= BLOBS {
             known.clear();

@@ -1,14 +1,13 @@
-"""Worker messages over one call stream (contracts.md §2.7): framing, the inbox and stream params.
+"""Worker messages over one call stream (contracts.md §2.7): the inbox and stream params.
 
-A message is a u32 LE length, JSON meta (serde_json's form), zero padding to a multiple of 64
-bytes, then the Arrow IPC stream of its batch, if it has one. The inbox keeps messages that arrive
-before they are asked for, opens `Device` refs as they come, reads blobs by `BlobGet` and sends
-reply batches after the blobs (`BlobPut`) and device refs they hold.
+A message is `(meta, batch or None)`; `_native.CallStream` frames it (fg-model `wire.rs`) and a
+new blob's bytes go up from Rust (`send_file`). The inbox keeps messages that arrive before they
+are asked for, opens `Device` refs as they come, reads blobs by `BlobGet` and sends reply batches
+after the blobs (`BlobPut`) and device refs they hold.
 """
 
 import functools
 import json
-import os
 import tempfile
 
 import pyarrow as pa
@@ -16,24 +15,55 @@ import pyarrow as pa
 from fieldgraph import codec, tensor
 from fieldgraph.blob import Blob
 
-ALIGN, PUT = 64, 8 << 20
+PUT = 8 << 20
 END = {"Mark": "End"}
 
 
-def encode(meta, batch: pa.RecordBatch | None = None) -> bytes:
-    text = json.dumps(meta, separators=(",", ":"), ensure_ascii=False).encode()
-    head = len(text).to_bytes(4, "little") + text
-    head += bytes(-len(head) % ALIGN)
-    return head if batch is None else head + codec.ipc(batch)
+def meta_json(meta) -> str:
+    """A meta in serde_json's form, as the native stream parses it."""
+    return json.dumps(meta, separators=(",", ":"), ensure_ascii=False)
 
 
-def decode(buf: bytes) -> tuple:
-    """The meta and the batch (None without one); the batch is a view of `buf`."""
-    n = int.from_bytes(buf[:4], "little")
-    start = -(-(4 + n) // ALIGN) * ALIGN
-    if start >= len(buf):
-        return json.loads(bytes(buf[4 : 4 + n])), None
-    return json.loads(bytes(buf[4 : 4 + n])), pa.ipc.open_stream(pa.py_buffer(buf)[start:]).read_next_batch()
+def _old_native(stream) -> tuple:  # THIN TEMP: until the rebuild with framing in CallStream; then deleted
+    def recv():
+        buf = stream.recv()
+        if buf is None:
+            return None
+        n = int.from_bytes(buf[:4], "little")
+        start, meta = -(-(4 + n) // 64) * 64, json.loads(bytes(buf[4 : 4 + n]))
+        return meta, None if start >= len(buf) else pa.ipc.open_stream(
+            pa.py_buffer(buf)[start:]
+        ).read_next_batch()
+
+    def send(meta, batch=None):
+        text = meta_json(meta).encode()
+        head = len(text).to_bytes(4, "little") + text
+        stream.send(head + bytes(-len(head) % 64) + (b"" if batch is None else codec.ipc(batch)))
+
+    def send_file(path, chunk):
+        import os
+
+        send({"BlobPut": {"hash": None, "len": os.path.getsize(path)}})
+        with open(path, "rb") as f:
+            while data := f.read(chunk):
+                send("Batch", pa.record_batch({"data": pa.array([data], pa.binary())}))
+
+    return recv, send, send_file
+
+
+def native(stream) -> tuple:
+    """`recv`, `send` and `send_file` over a native call stream, with metas as JSON values."""
+    if not hasattr(stream, "send_file"):
+        return _old_native(stream)
+
+    def recv():
+        got = stream.recv()
+        return got and (json.loads(got[0]), got[1])
+
+    def send(meta, batch: pa.RecordBatch | None = None) -> None:
+        stream.send(meta_json(meta), batch)
+
+    return recv, send, stream.send_file
 
 
 def state_bytes(v) -> bytes:
@@ -48,8 +78,9 @@ def state_value(data: bytes):
 class Inbox:
     """One call stream: messages not yet asked for wait here; device refs open as they come."""
 
-    def __init__(self, recv, send):
-        self.recv, self.send, self.pending, self.passes, self.devices = recv, send, [], {}, {}
+    def __init__(self, recv, send, send_file=None):
+        self.recv, self.send, self.send_file, self.pending = recv, send, send_file, []
+        self.passes, self.devices = {}, {}
         self.streams, self.consumed = [], {}  # rows read in the current pass of each stream param
         self.tmp = tempfile.gettempdir()
 
@@ -57,8 +88,8 @@ class Inbox:
         for i, (meta, body) in enumerate(self.pending):
             if want(meta):
                 return self.pending.pop(i)
-        while (buf := self.recv()) is not None:
-            meta, body = decode(buf)
+        while (got := self.recv()) is not None:
+            meta, body = got
             if isinstance(meta, dict) and "Device" in meta:
                 self.devices[meta["Device"]["id"]] = tensor.open_ref(meta["Device"])
             elif isinstance(meta, dict) and "Release" in meta:
@@ -70,31 +101,35 @@ class Inbox:
         return None, None
 
     def rows(self, batch: pa.RecordBatch | None) -> list[dict]:
+        columns = self.columns(batch)
+        return [dict(zip(columns, row, strict=True)) for row in zip(*columns.values(), strict=True)]
+
+    def columns(self, batch: pa.RecordBatch | None) -> dict[str, list]:
         blob = functools.partial(Blob.at, self.tmp, fetch=self.fetch)
-        return [] if batch is None else codec.decode(batch, blob, lambda i: self.devices[i][0])
+        return {} if batch is None else codec.decode_columns(batch, blob, lambda i: self.devices[i][0])
 
     def fetch(self, hash: str, at: bytes | None, start: int, end: int) -> tuple[bytes, int]:
         rng = {"start": start, "end": end}
-        self.send(encode({"BlobGet": {"hash": hash, "at": at and list(at), "range": rng}}))
-        info, _ = self.take(lambda m: isinstance(m, dict) and "BlobInfo" in m)
+        self.send({"BlobGet": {"hash": hash, "at": at and list(at), "range": rng}})
+        info, _ = self.take(lambda m: isinstance(m, dict) and ("BlobInfo" in m or "Failed" in m))
+        if "Failed" in info:
+            raise OSError(f"blob {hash}: {info['Failed']}")
         data = []
         while (got := self.take(lambda m: m in ("Batch", END)))[0] == "Batch":
             data += got[1].column(0).to_pylist()
         return b"".join(data), info["BlobInfo"]["len"]
 
-    def reply(self, meta, columns: dict, schema_meta: dict | None = None) -> None:
+    def reply(
+        self, meta, columns: dict, schema_meta: dict | None = None, declared: dict | None = None
+    ) -> None:
         """Sends one reply batch after the blobs and device refs it holds."""
         blobs, devices = {}, []
-        batch = codec.encode(columns, blobs, devices)
+        batch = codec.encode(columns, blobs, devices, declared or {})
         for path in blobs.values():
-            size = os.path.getsize(path)
-            self.send(encode({"BlobPut": {"hash": None, "len": size}}))
-            with open(path, "rb") as f:
-                while chunk := f.read(PUT):
-                    self.send(encode("Batch", pa.record_batch({"data": pa.array([chunk], pa.binary())})))
+            self.send_file(str(path), PUT)
         for ref in devices:
-            self.send(encode({"Device": ref}))
-        self.send(encode(meta, batch.replace_schema_metadata(schema_meta) if schema_meta else batch))
+            self.send({"Device": ref})
+        self.send(meta, batch.replace_schema_metadata(schema_meta) if schema_meta else batch)
 
     def read(self) -> list[int]:
         """Rows consumed so far in the current pass of each stream parameter, in `Call.streams`
@@ -104,7 +139,7 @@ class Inbox:
     def close(self) -> None:
         for ref_id, (_, dev) in self.devices.items():
             tensor.close_ref(dev)
-            self.send(encode({"Release": ref_id}))
+            self.send({"Release": ref_id})
         self.devices.clear()
 
 
@@ -117,7 +152,7 @@ class Stream:
     def __iter__(self):
         inbox, param = self.inbox, self.param
         n = inbox.passes[param] = inbox.passes.get(param, -1) + 1
-        inbox.send(encode({"Pass": {"param": param}}))
+        inbox.send({"Pass": {"param": param}})
         inbox.consumed[param] = 0
         while True:
             meta, body = inbox.take(lambda m: isinstance(m, dict) and m.get("Input", {}).get("param") == param

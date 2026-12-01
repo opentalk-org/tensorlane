@@ -285,7 +285,6 @@ pub(crate) fn empty() -> RecordBatch {
 macro_rules! batch_of {
     ($msg:expr, $($m:tt)?) => {
         match $msg {
-            Msg::Part(p) => Some(&$($m)? p.errors),
             Msg::Call(c) => Some(&$($m)? c.args),
             Msg::Batch(b)
             | Msg::Rows { batch: b, .. }
@@ -307,7 +306,8 @@ impl Msg {
         batch_of!(self,)
     }
 
-    fn batch_mut(&mut self) -> Option<&mut RecordBatch> {
+    /// The body slot of a batch-carrying message, to fill one built from its meta alone.
+    pub fn batch_mut(&mut self) -> Option<&mut RecordBatch> {
         batch_of!(self, mut)
     }
 

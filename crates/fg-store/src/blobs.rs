@@ -65,15 +65,23 @@ impl PackWriter {
         self.entries.is_empty()
     }
 
-    /// Writes the pack with its key-map run in the tail.
+    /// Writes the pack with its key-map run in the tail. Its blobs also go to the disk cache by
+    /// the blocks `read` asks for, so a read in this process after its upload (a run's bundle, a
+    /// blob a local op opens) costs no GET.
     pub async fn finish(mut self, store: &Store) -> Result<PackFile> {
         self.entries.sort_by_key(|e| e.0);
         let run = formats::encode(&self.entries)?;
         let start = self.data.len() as u64;
         self.data.extend_from_slice(&run);
-        let (path, size) = (pack_path(self.id), self.data.len() as u64);
-        store.put(&path, self.data.freeze()).await?;
+        let (path, size, data) = (pack_path(self.id), self.data.len() as u64, self.data.freeze());
+        store.put(&path, data.clone()).await?;
         keymap::remember::<Span>(store, &path, start, &run)?;
+        for (_, span) in &self.entries {
+            for b in 0..span.len.div_ceil(BLOCK) {
+                let r = span.off + b * BLOCK..span.off + ((b + 1) * BLOCK).min(span.len);
+                store.cache(&path, r.clone(), &data[r.start as usize..r.end as usize]);
+            }
+        }
         Ok(PackFile { id: self.id, size, tail: start..size })
     }
 }

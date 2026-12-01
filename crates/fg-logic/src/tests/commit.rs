@@ -140,7 +140,7 @@ fn probe_searches_run_pages() {
     let (last, zero, one) = (f.fences.len() - 1, Key([0; 16]), std::slice::from_ref(&f));
     let pages = [f.fences[0], f.fences[3], zero, Key([255; 16])].map(|k| page(&f, &k));
     assert_eq!(pages, [Some(0), Some(3), None, Some(last)]);
-    let get = |k: &Key| probe::<Loc>(one, k, |_, r| at(&bytes, r)).unwrap();
+    let get = |k: &Key| probe::<Loc, _>(one, k, |_, r| at(&bytes, r)).unwrap();
     assert!(get(&f.fences[3]).is_some());
     assert_eq!(READS.take(), [f.bloom_block(&f.fences[3]), f.page(3)]);
     for i in [0, 1500, 2999] {

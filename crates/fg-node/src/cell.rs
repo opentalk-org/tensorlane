@@ -60,8 +60,8 @@ pub(crate) struct Column<'a> {
     pub(crate) hits: crate::stamp::Hits,
     policy: Policy,
     pub(crate) limit: Limit,
-    /// `refresh={op: view}`: the `_id`s called again; their fragments are not covered.
-    sliced: BTreeSet<String>,
+    /// `refresh={op: view}`: the `_id`s called again, covered or hits.
+    pub(crate) sliced: BTreeSet<String>,
 }
 
 /// One input batch through one stage.
@@ -87,31 +87,23 @@ impl<'a> Column<'a> {
         Column { stage, store, slots, covered, hits, policy, limit, sliced: BTreeSet::new() }
     }
 
-    pub(crate) fn sliced(mut self, ids: &[String]) -> Column<'a> {
-        self.covered.retain(|_| ids.is_empty());
-        self.sliced = ids.iter().cloned().collect();
-        self
-    }
-
     /// Computes the stage over `batch` but rows in `skip`, whose inputs failed: they get no
     /// call, no cell and no failure record.
     pub(crate) async fn compute(&self, batch: RecordBatch, skip: &BTreeSet<usize>) -> Result<Computed> {
         let addrs =
             batch.column_by_name(ADDR).ok_or_else(|| Error::Invalid("rows without _rowaddr".into()))?;
         let addrs = addrs.as_primitive::<UInt64Type>();
-        let n = batch.num_rows();
-        let open =
-            (0..n).filter(|r| !skip.contains(r) && !self.covered.contains(&FileId(addrs.value(*r) >> 32)));
-        let open: Vec<usize> = open.collect();
-        let mut sources: Vec<Source> = (0..n).map(|_| Source::Covered).collect();
-        let st = &self.stage;
+        let (n, ids) = (batch.num_rows(), batch.column_by_name("_id").and_then(|c| c.as_string_opt::<i32>()));
+        let sliced = |r: usize| ids.is_some_and(|ids| self.sliced.contains(ids.value(r)));
+        let covered = |r: usize| self.covered.contains(&FileId(addrs.value(r) >> 32)) && !sliced(r);
+        let open: Vec<usize> = (0..n).filter(|r| !skip.contains(r) && !covered(*r)).collect();
+        let (mut sources, st) = ((0..n).map(|_| Source::Covered).collect::<Vec<_>>(), &self.stage);
         let keys = match open.is_empty() {
             true => vec![],
             false => stamp::cell_keys(&st.op.op_key, &st.constants, &st.params, &batch)?,
         };
         let probed: Vec<Key> = open.iter().map(|r| keys[*r]).collect();
-        let (mut misses, ids) = (vec![], batch.column_by_name("_id").and_then(|c| c.as_string_opt::<i32>()));
-        let sliced = |r: usize| ids.is_some_and(|ids| self.sliced.contains(ids.value(r)));
+        let mut misses = vec![];
         for (&r, hit) in open.iter().zip(self.hits.probe(&self.store, &probed).await?) {
             match hit {
                 Some(loc) if !sliced(r) => sources[r] = Source::Hit(self.hits.get(&self.store, loc).await?),

@@ -3,17 +3,23 @@
 //! hash (`Packed`), before or after they land. When a round names a pack a GC sweep marked, the
 //! coordinator refuses that part and every later one (`Refused { Transient }`): the publisher
 //! copies the refused parts' checkpoints to fresh packs and sends the parts again, in order,
-//! under the same seqs.
+//! under the same seqs. Failure records go out the same way, as fragments of `fg.errors`.
 
 use super::Publisher;
+use crate::serve::Puts;
+use arrow_array::builder::FixedSizeBinaryBuilder;
+use arrow_array::cast::AsArray;
+use arrow_array::{Array, ArrayRef, StructArray};
 use fg_model::formats::{self, Span};
 use fg_model::ids::FileId;
-use fg_model::wire::{ErrorKind, Landed, PackFile, Part, Refused};
+use fg_model::wire::{DataFile, ErrorKind, Landed, PackFile, Part, Refused};
 use fg_model::{Error, Result};
 use fg_store::blobs::PackWriter;
 use fg_store::objstore::Store;
+use fg_store::tables::FileRef;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
+use lance::deps::datafusion::arrow::compute::concat_batches;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -23,7 +29,28 @@ pub(crate) type Put = Shared<BoxFuture<'static, std::result::Result<PackFile, St
 /// This lease's checkpoints by blob hash: where each is and its PUT.
 pub(crate) type Packed = Arc<Mutex<BTreeMap<String, (Span, Put)>>>;
 
+/// The part entry of fragment `id`, written as `f`.
+pub(crate) fn data_file(id: FileId, f: FileRef) -> DataFile {
+    let columns = f.schema.fields().iter().map(|c| (c.name().clone(), fg_store::schema::field_text(c)));
+    DataFile { id, rows: f.rows, size: f.size, tail: f.tail, columns: columns.collect(), extra: f.extra }
+}
+
 impl Publisher {
+    /// Writes the failure records buffered so far as one `fg.errors` fragment of the next part,
+    /// its rows at the next positions of the lease's block.
+    pub async fn write_errors(&mut self, store: &Store) -> Result<()> {
+        let Some(first) = self.errors.first() else { return Ok(()) };
+        let records = concat_batches(&first.schema(), &std::mem::take(&mut self.errors))?;
+        let no_block = || Error::Invalid("rows failed, but the lease names no fg.errors block".into());
+        let (job, t, at) = self.errors_to.ok_or_else(no_block)?;
+        let rows = fg_store::system::error_rows(&records, job, at)?;
+        let id = self.room(rows.get_array_memory_size() as u64).await?;
+        let f = fg_store::tables::write_fragment(store, t, id, &rows).await?;
+        self.errors_to = Some((job, t, (at.0, at.1 + rows.num_rows() as i64)));
+        self.next.errors.push(data_file(id, f));
+        Ok(())
+    }
+
     /// Packs checkpoint `bytes` (blob `hash`, 64 hex) as a pack of its own, named by the next part
     /// as pending while its PUT runs (O-R9); `Landed` follows the PUT (`land`). Returns the pack.
     pub async fn checkpoint(&mut self, store: &Store, hash: &str, bytes: Vec<u8>) -> Result<FileId> {
@@ -45,6 +72,41 @@ impl Publisher {
         self.packed.lock().unwrap().insert(hash.to_owned(), (Span { pack: id, off: 0, len }, put.clone()));
         self.landing.push((0, id, put));
         Ok(id)
+    }
+
+    /// `values` with each blob a worker put (a `{hash, at}` struct with no `at`, its bytes in
+    /// `puts`) packed as a pack of its own and its `at` set; one packed here already is reused.
+    pub(crate) async fn put_blobs(
+        &mut self,
+        store: &Store,
+        values: ArrayRef,
+        puts: &Puts,
+    ) -> Result<ArrayRef> {
+        let Some(s) = values.as_struct_opt().filter(|s| s.column_names() == ["hash", "at"]) else {
+            return Ok(values);
+        };
+        let (hashes, ats) = (s.column(0).as_string::<i32>(), s.column(1).as_fixed_size_binary());
+        if ats.null_count() == s.null_count() {
+            return Ok(values);
+        }
+        let mut at = FixedSizeBinaryBuilder::with_capacity(s.len(), 16);
+        for i in 0..s.len() {
+            let h = hashes.is_valid(i).then(|| hashes.value(i));
+            let mut span = h.and_then(|h| self.packed.lock().unwrap().get(h).map(|e| e.0));
+            let put = h.filter(|_| span.is_none() && ats.is_null(i));
+            let put = put.and_then(|h| Some((h, puts.lock().unwrap().remove(h)?)));
+            if let Some((h, bytes)) = put {
+                let len = bytes.len() as u64;
+                span = Some(Span { pack: self.checkpoint(store, h, bytes).await?, off: 0, len });
+            }
+            match (ats.is_valid(i), span) {
+                (true, _) => at.append_value(ats.value(i))?,
+                (false, Some(span)) => at.append_value(formats::blob_at(span))?,
+                (false, None) => at.append_null(),
+            }
+        }
+        let columns = vec![s.column(0).clone(), Arc::new(at.finish()) as ArrayRef];
+        Ok(Arc::new(StructArray::try_new(s.fields().clone(), columns, s.nulls().cloned())?))
     }
 
     /// Sends `Landed` for the packs of sent parts whose PUT finished; with `all`, waits for them.

@@ -216,7 +216,7 @@ impl Pos {
     }
 
     /// The first position after every position below `self`; `None` past the last.
-    fn successor(&self) -> Option<Pos> {
+    pub fn successor(&self) -> Option<Pos> {
         let mut p = self.0.clone();
         while p.pop_if(|x| *x == i64::MAX).is_some() {}
         *p.last_mut()? += 1;

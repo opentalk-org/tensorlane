@@ -7,24 +7,19 @@
 //! drivers and waits for every part to commit. A lease that waits on the coordinator for
 //! `lease_deadline` with no answer fails; a failure of the lease never fails the node.
 
-use crate::cell::Cell;
 use crate::feed::Queue;
 use crate::host::{Host, NodeConfig};
 use crate::procs::Procs;
 use crate::publish::Publisher;
 use crate::upload::{Outbox, Window};
-use arrow_array::RecordBatch;
-use fg_link::Stream;
 use fg_logic::ir::LeaseIr;
-use fg_model::formats::CellRun;
-use fg_model::ids::{FileId, GenId, Key, TableId};
-use fg_model::wire::{ChainRecord, Follower, LinkRecord, Msg, ParentRecord, Region, Round, Stolen};
-use fg_model::wire::{ValueRecord, Work};
+use fg_model::ids::{GenId, TableId};
+use fg_model::wire::{Follower, Msg, Notice, Region, Round, Stolen};
+use fg_model::wire::{SystemOp, Work};
 use fg_model::{Error, Result};
-use fg_store::cellrun_io::Ref;
 use fg_store::objstore::Store;
 use futures::future::BoxFuture;
-use std::path::Path;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
@@ -70,116 +65,20 @@ pub(crate) trait Driver: Send {
     fn done(&self) -> bool {
         false
     }
-}
-
-/// Where drivers put what they produce: files and records go into the next part, rows downstream.
-pub(crate) struct Sink {
-    pub(crate) store: Store,
-    publisher: Publisher,
-    out: mpsc::Sender<Msg>,
-    tick: tokio::time::Interval,
-    /// The first input's fragments of a stealable lease, and the last one a driver started.
-    fragments: Option<(TableId, Queue, Option<FileId>)>,
-    /// Set while an event holds a fragment's first batch: a driver that computes it later takes
-    /// it and calls `started` once computed; else the fragment counts as started on delivery.
-    pub(crate) starting: Option<Queue>,
-}
-
-impl Sink {
-    pub(crate) fn new(
-        store: Store,
-        publisher: Publisher,
-        out: mpsc::Sender<Msg>,
-        interval: Duration,
-    ) -> Sink {
-        let tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
-        Sink { store, publisher, out, tick, fragments: None, starting: None }
+    /// Whether it reads a followed input's edits as weighted rows (−1 old, +1 new), as views do,
+    /// rather than voids and new rows.
+    fn weighted(&self) -> bool {
+        false
     }
-
-    /// Writes `batch` (`_id`, `_pos`, …) as a fragment of the next part.
-    pub(crate) async fn rows(&mut self, batch: &RecordBatch) -> Result<FileId> {
-        self.publisher.rows(&self.store, batch).await
+    /// The table it writes, when a lease writes several (a loop component's member); `None`: the
+    /// lease's table.
+    fn writes(&self) -> Option<TableId> {
+        None
     }
-
-    /// A cell run of recipe `recipe`; its entries in `refs` are hits, stored as references.
-    pub(crate) async fn cells(&mut self, run: CellRun, refs: &[(usize, Ref)], recipe: Key) -> Result<()> {
-        self.publisher.write(&self.store, run, refs, recipe).await
-    }
-
-    pub(crate) fn void(&mut self, fragment: FileId, offsets: Vec<u32>) {
-        self.publisher.void(fragment, offsets)
-    }
-
-    /// The fragment queue, when `ev` holds the first batch of a fragment of the first input: once
-    /// the drivers took it, the feed may open the next fragment.
-    fn started(&mut self, ev: &Event) -> Option<Queue> {
-        let (first, queue, last) = self.fragments.as_mut()?;
-        let Msg::Rows { file, .. } = &ev.msg else { return None };
-        (ev.table == *first && *last != Some(*file)).then(|| {
-            *last = Some(*file);
-            queue.clone()
-        })
-    }
-
-    /// Waits until every part sent is committed.
-    pub(crate) async fn settled(&mut self) -> Result<()> {
-        self.publisher.settled().await
-    }
-
-    /// A checkpoint: its blob hash (64 hex) and pack, see `Publisher::checkpoint`.
-    pub(crate) async fn checkpoint(&mut self, bytes: Vec<u8>) -> Result<(String, FileId)> {
-        let hash = fg_store::blobs::hash(&bytes);
-        let pack = self.publisher.checkpoint(&self.store, &hash, bytes).await?;
-        Ok((hash, pack))
-    }
-
-    pub(crate) fn link(&mut self, r: LinkRecord) {
-        self.publisher.link(r)
-    }
-
-    pub(crate) fn chain(&mut self, r: ChainRecord) {
-        self.publisher.chain(r)
-    }
-
-    pub(crate) fn parent(&mut self, r: ParentRecord) {
-        self.publisher.parent(r)
-    }
-
-    pub(crate) fn value(&mut self, r: ValueRecord) {
-        self.publisher.value(r)
-    }
-
-    /// Failure records: `_id`, `column`, `error_type`, `message`, `traceback`.
-    pub(crate) fn error(&mut self, batch: RecordBatch) {
-        self.publisher.fail(batch)
-    }
-
-    /// Rows of `files` were read live: the next part depends on them.
-    pub(crate) fn read(&mut self, files: &[FileId]) {
-        self.publisher.read(files)
-    }
-
-    /// Sends `msg` to the lease's followers; a follower gone is not an error.
-    pub(crate) async fn downstream(&mut self, msg: Msg) {
-        drop(self.out.send(msg).await)
-    }
-
-    /// The downstream edge, for work that emits in order on its own.
-    pub(crate) fn edge(&self) -> mpsc::Sender<Msg> {
-        self.out.clone()
-    }
-
-    /// Resolves at the end of the next commit interval.
-    pub(crate) async fn due(&mut self) {
-        self.tick.tick().await;
-    }
-
-    /// Publishes the next part: always for `Now`, when it holds anything for `Interval`.
-    pub(crate) async fn publish(&mut self, round: Round) -> Result<()> {
-        if round == Round::Now || !self.publisher.is_idle() {
-            self.publisher.publish(round).await?;
-        }
-        Ok(())
+    /// Takes the lease's wake, notified when it has work outside events (a worker reply);
+    /// returns whether it does, so the engine calls `round` on a wake.
+    fn wake_on(&mut self, _: Arc<tokio::sync::Notify>) -> bool {
+        false
     }
 }
 
@@ -216,6 +115,40 @@ impl Node {
         self.deadline.store(d.as_millis() as u64, Relaxed);
     }
 
+    /// A system lease (core-model §4 "system ops"): a compaction rewrites `fragments` of its
+    /// table at V, with index runs for the table's `index=`, and publishes the new files in one part;
+    /// the coordinator retires the old ones.
+    async fn system(
+        &self,
+        lease: &Lease,
+        op: &SystemOp,
+        stream: fg_link::Stream,
+    ) -> Result<Vec<(TableId, u64)>> {
+        let SystemOp::Compact { fragments } = op else {
+            return Err(Error::Invalid(format!("nodes run compactions, not {op:?}")));
+        };
+        let t = lease.table;
+        let v = lease.lance.iter().find(|l| l.0 == t).map(|l| l.1);
+        let v =
+            v.ok_or_else(|| Error::Invalid("a compaction lease names its table's Lance version".into()))?;
+        let mine = |f: &&fg_model::record::File| f.table_id == t && fragments.contains(&f.fragment);
+        let files: Vec<_> = lease.state.files.iter().filter(mine).cloned().collect();
+        let done =
+            fg_store::compact::compact(&self.store, t, v, &files, lease.ids.clone(), &lease.options.index);
+        let outbox = Outbox::new(self.window.clone(), lease.ids.clone());
+        let mut p = Publisher::new(lease.generation, t, stream, outbox);
+        let done = done.await?;
+        eprintln!(
+            "TRACE system files={} frags={fragments:?} v={v} written={}",
+            files.len(),
+            done.written.len()
+        );
+        done.written.into_iter().try_for_each(|f| p.written(f))?;
+        p.publish(Round::Now).await?;
+        p.settled().await?;
+        Ok(vec![(t, p.seq())])
+    }
+
     /// Runs `lease` over the committed rows of its input at the lease version, then the live edge
     /// events of `input`, publishing on `publish` and sending computed rows to `out`; `control`
     /// carries the lease's `Notice`, `Followers` and `Steal`, and steals answer `Stolen` on `replies`.
@@ -227,75 +160,64 @@ impl Node {
         lease: Lease,
         input: mpsc::Receiver<Msg>,
         (control, replies): (mpsc::Receiver<Msg>, Option<mpsc::Sender<Msg>>),
-        publish: Stream,
+        link: &fg_link::Link,
         out: mpsc::Sender<Msg>,
     ) -> Result<Vec<(TableId, u64)>> {
-        let Work::Graph(bytes) = &lease.work else {
-            return Err(Error::Invalid("system ops run from MVP 5 on".into()));
+        let generation = lease.generation;
+        let publish = async |t: TableId| link.open(&format!("publish/{}/{}", generation.0, t.0)).await;
+        let bytes = match &lease.work {
+            Work::Graph(bytes) => bytes,
+            Work::System(op) => return self.system(&lease, op, publish(lease.table).await?).await,
         };
         let ir = LeaseIr::decode(bytes)?;
         let outbox = Outbox::new(self.window.clone(), lease.ids.clone());
-        let mut p = Publisher::new(lease.generation, lease.table, publish, outbox.clone());
+        let mut p =
+            Publisher::new(lease.generation, lease.table, publish(lease.table).await?, outbox.clone());
         p.notice(&lease.state.files.iter().map(|f| f.id).collect::<Vec<_>>());
         p.probed(lease.heads.iter().find(|h| h.1 == lease.table).and_then(|h| h.2).unwrap_or(0));
         p.index = lease.options.index.clone();
+        p.errors_to = lease.errors.map(|(t, block)| (lease.job, t, (block, 0)));
         let ms = |a: &AtomicU64| Duration::from_millis(a.load(Relaxed));
         if let Some((mut actor, asks)) = crate::calls::actor(self, &lease, &ir, &p.packed).await? {
             let mut sink = Sink::new(self.store.clone(), p, out, ms(&self.interval));
+            sink.puts = self.host.puts.clone();
             actor.serve(asks, &mut sink).await?;
             sink.publish(Round::Now).await?;
             sink.publisher.settled().await?;
             return Ok(vec![(lease.table, sink.publisher.seq())]);
         }
         let dir = self.host.tmp.call()?;
-        let drivers = build(self, &lease, &ir, (dir.path(), &p.packed)).await?;
+        let drivers = crate::calls::build(self, &lease, &ir, (dir.path(), &p.packed)).await?;
         let gated = replies.is_some() && drivers.iter().all(|d| d.stealable());
-        let (feed, (first, queue)) = crate::feed::feed(self.store.clone(), &lease, &drivers, (input, gated))?;
+        let (notices, watched) = mpsc::channel(QUEUE);
+        let watched = lease.options.follow.then_some(watched);
+        let (feed, (first, queue)) =
+            crate::feed::feed(self.store.clone(), &lease, &drivers, (input, gated, watched))?;
         let ((rows, pushed), (followers, set)) = (mpsc::channel(QUEUE), mpsc::channel(QUEUE));
         let at = (lease.generation, lease.table);
         let push = tokio::spawn(crate::upload::push(at, Arc::new(crate::upload::dial), pushed, set, out));
         drop(followers.try_send(lease.followers.clone()));
+        // A loop component's lease writes its other members' tables too, and routes their rows.
+        let writes: BTreeSet<TableId> = drivers.iter().filter_map(|d| d.writes()).collect();
+        let mut others = vec![];
+        for &t in writes.iter().filter(|t| **t != lease.table) {
+            let mut o = Publisher::new(lease.generation, t, publish(t).await?, outbox.sibling());
+            o.packed = p.packed.clone();
+            o.probed(lease.heads.iter().find(|h| h.1 == t).and_then(|h| h.2).unwrap_or(0));
+            others.push(o);
+        }
+        let read = drivers.iter().filter(|d| d.writes().is_some()).flat_map(|d| d.inputs());
+        let internal = read.map(|i| i.table).filter(|t| writes.contains(t)).collect();
         let mut sink = Sink::new(self.store.clone(), p, rows, ms(&self.interval));
+        sink.puts = self.host.puts.clone();
+        sink.tables(others, internal);
         sink.fragments = gated.then(|| (first, queue.clone(), None));
-        let control = tokio::spawn(answer(control, at, queue, replies, followers));
+        let control = tokio::spawn(answer(control, at, queue, replies, (followers, notices)));
         let done = drive(drivers, feed, sink, (&outbox, ms(&self.deadline))).await;
         control.abort();
         drop(push.await);
         self.procs.reap().await;
-        Ok(vec![(lease.table, done?)])
-    }
-}
-
-/// The drivers of a lease: the 1→N driver, the chain drivers, a view's or writer's, and the Cell
-/// driver for its 1→1 ops.
-pub(crate) async fn build(
-    node: &Node,
-    lease: &Lease,
-    ir: &LeaseIr,
-    (dir, packed): (&Path, &crate::publish::Packed),
-) -> Result<Vec<Box<dyn Driver>>> {
-    let mut drivers: Vec<Box<dyn Driver>> = vec![];
-    if let Some(spec) = crate::feed::expansion(lease, ir)? {
-        let slots = crate::drivers::slots(node, &lease.env, &spec.op, 1).await?;
-        let v = lease.lance.iter().find(|l| l.0 == lease.table).map(|l| (lease.table, l.1));
-        drivers.push(Box::new(crate::expand::Expand::new(spec, slots, v)));
-    }
-    drivers.extend(crate::calls::chains(node, lease, ir, packed).await?);
-    drivers.extend(crate::drivers::view(node, lease, ir, dir).await?);
-    drivers.extend(crate::drivers::writer(lease, ir)?);
-    let mut columns = vec![];
-    for stage in crate::feed::stages(lease, ir)? {
-        let slots = crate::drivers::slots(node, &lease.env, &stage.op, stage.slots).await?;
-        let ids = lease.options.slice.iter().filter(|s| s.0 == stage.op.op_key).flat_map(|s| s.1.clone());
-        let ids: Vec<String> = ids.collect();
-        columns.push(crate::cell::Column::new(stage, node.store.clone(), slots).sliced(&ids));
-    }
-    if !columns.is_empty() {
-        drivers.push(Box::new(Cell::new(lease.table, columns, Some(node.procs.clone()))));
-    }
-    match drivers.is_empty() {
-        true => Err(Error::Invalid("the lease runs no op this node drives".into())),
-        false => Ok(drivers),
+        done
     }
 }
 
@@ -306,7 +228,7 @@ pub(crate) async fn drive(
     feed: mpsc::Receiver<Result<Event>>,
     mut sink: Sink,
     stall: (&Outbox, Duration),
-) -> Result<u64> {
+) -> Result<Vec<(TableId, u64)>> {
     let deadline = stall.1;
     tokio::select! {
         done = stages(&mut drivers, feed, &mut sink) => done,
@@ -316,44 +238,86 @@ pub(crate) async fn drive(
     }
 }
 
+/// A driver finishes once it is done, or once the feed closed and it reads no table the lease
+/// writes; a loop member reads its sibling's rows until the sibling finishes and ends them.
 async fn stages(
     drivers: &mut [Box<dyn Driver>],
     mut feed: mpsc::Receiver<Result<Event>>,
     sink: &mut Sink,
-) -> Result<u64> {
+) -> Result<Vec<(TableId, u64)>> {
     let reads: Vec<Vec<TableId>> =
         drivers.iter().map(|d| d.inputs().into_iter().map(|i| i.table).collect()).collect();
-    while !drivers.iter().all(|d| d.done()) {
+    let waits: Vec<bool> = reads.iter().map(|r| r.iter().any(|t| sink.internal.contains(t))).collect();
+    let (mut open, mut finished) = (true, vec![false; drivers.len()]);
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let woken: Vec<usize> = (0..drivers.len()).filter(|&i| drivers[i].wake_on(wake.clone())).collect();
+    while finished.contains(&false) {
         tokio::select! {
-            ev = feed.recv() => match ev {
+            _ = wake.notified(), if !woken.is_empty() => {
+                for &i in woken.iter().filter(|&&i| !finished[i]) {
+                    sink.target(drivers[i].writes());
+                    drivers[i].round(sink).await?;
+                }
+                route(drivers, &reads, sink).await?;
+            }
+            ev = feed.recv(), if open => match ev {
                 Some(ev) => {
                     let ev = ev?;
                     sink.starting = sink.started(&ev);
-                    let to = (0..drivers.len()).filter(|i| reads[*i].contains(&ev.table));
-                    for i in to.collect::<Vec<_>>() {
-                        drivers[i].event(ev.clone(), sink).await?;
-                    }
+                    deliver(drivers, &reads, sink, ev).await?;
                     if let Some(q) = sink.starting.take() {
                         q.started();
                     }
                 }
-                None => break,
+                None => open = false,
             },
             _ = sink.due() => {
                 for d in drivers.iter_mut() {
+                    sink.target(d.writes());
                     d.round(sink).await?;
                 }
+                route(drivers, &reads, sink).await?;
                 sink.publish(Round::Interval).await?;
             }
         }
-    }
-    for d in drivers.iter_mut() {
-        d.finish(sink).await?;
+        for i in 0..drivers.len() {
+            if !finished[i] && (drivers[i].done() || !open && !waits[i]) {
+                sink.target(drivers[i].writes());
+                drivers[i].finish(sink).await?;
+                finished[i] = true;
+                route(drivers, &reads, sink).await?;
+            }
+        }
     }
     sink.publish(Round::Now).await?;
-    sink.publisher.settled().await?;
-    Ok(sink.publisher.seq())
+    sink.settle_all().await
 }
+
+/// Hands `ev` to the drivers reading its table, then the rows they sent to each other.
+async fn deliver(
+    drivers: &mut [Box<dyn Driver>],
+    reads: &[Vec<TableId>],
+    sink: &mut Sink,
+    ev: Event,
+) -> Result<()> {
+    for i in (0..drivers.len()).filter(|i| reads[*i].contains(&ev.table)) {
+        sink.target(drivers[i].writes());
+        drivers[i].event(ev.clone(), sink).await?;
+    }
+    route(drivers, reads, sink).await
+}
+
+/// Delivers the rows the lease's drivers wrote to a table another of them reads (a loop).
+async fn route(drivers: &mut [Box<dyn Driver>], reads: &[Vec<TableId>], sink: &mut Sink) -> Result<()> {
+    while let Some(ev) = sink.routed.pop_front() {
+        Box::pin(deliver(drivers, reads, sink, ev)).await?;
+    }
+    Ok(())
+}
+
+#[path = "sink.rs"]
+mod sink;
+pub(crate) use sink::Sink;
 
 #[cfg(test)]
 #[path = "tests/engine.rs"]
@@ -361,17 +325,18 @@ pub(crate) mod tests;
 
 /// Answers the lease's control messages while its drivers work: a new follower set goes to the
 /// push, a steal of gen `generation` gives up the fragments not opened yet and answers `Stolen` on
-/// `replies`. `Notice`s name committed parts, not files, so they prune no dep (deps are only extra).
+/// `replies`, and notices go to the feed's follow watch (dropped when the lease follows nothing).
 pub(crate) async fn answer(
     mut control: mpsc::Receiver<Msg>,
     (generation, table): (GenId, TableId),
     queue: Queue,
     replies: Option<mpsc::Sender<Msg>>,
-    followers: mpsc::Sender<Vec<Follower>>,
+    (followers, notices): (mpsc::Sender<Vec<Follower>>, mpsc::Sender<Notice>),
 ) {
     while let Some(msg) = control.recv().await {
         match (msg, &replies) {
             (Msg::Followers(f), _) if f.table == table => drop(followers.try_send(f.followers)),
+            (Msg::Notice(n), _) => drop(notices.send(n).await), // a follow lease's watch reads them
             (Msg::Steal(s), Some(replies)) if s.generation == generation => {
                 let gave = queue.steal(&s.take.fragments.unwrap_or_default());
                 let gave = Region { fragments: Some(gave), ..Region::default() };

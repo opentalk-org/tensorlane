@@ -41,7 +41,9 @@ async fn parts_carry_refs_voids_records_and_open_deps() {
     let names = ["_id", "column", "error_type", "message", "traceback"];
     let error = |c: &str| -> ArrayRef { Arc::new(StringArray::from(vec![c])) };
     let errors = RecordBatch::try_from_iter(names.map(|n| (n, error(n)))).unwrap();
+    p.errors_to = Some((fg_model::ids::JobId(7), TableId(9), (4, 0)));
     p.fail(errors.clone());
+    p.write_errors(&store()).await.unwrap();
     assert_eq!(p.publish(Round::Interval).await.unwrap(), 1);
     let part = next(&coordinator.accept().await.unwrap()).await;
     assert_eq!((part.generation, part.table, part.seq), (GenId(1), TableId(3), 1));
@@ -53,7 +55,11 @@ async fn parts_carry_refs_voids_records_and_open_deps() {
         (FileId(1), FileId(5), 3, &arrow_schema::DataType::Int64)
     );
     assert_eq!((c.refs, c.recipe, &c.reads[..]), (1, Key([2; 16]), &[FileId(5)][..]));
-    assert_eq!((&part.voids, &part.errors), (&vec![(FileId(5), vec![7])], &errors));
+    assert_eq!(part.voids, [(FileId(5), vec![7])]);
+    assert_eq!(part.errors.iter().map(|f| (f.id, f.rows)).collect::<Vec<_>>(), [(FileId(2), 1)], "fg.errors");
+    p.fail(errors);
+    p.write_errors(&store()).await.unwrap();
+    assert_eq!(p.errors_to.unwrap().2, (4, 2), "the next failure records take the next positions");
     assert_eq!(part.deps, [FileId(4)], "only files no notice showed committed");
     let wire = Msg::decode(Msg::Part(Box::new(part.clone())).encode().unwrap().into()).unwrap();
     assert_eq!(wire, Msg::Part(Box::new(part)));

@@ -81,3 +81,28 @@ async fn steals_spread_to_a_joining_node_and_empty_a_removed_one() {
     c.control(fg_model::rpc::Rpc::ClusterRm { node: "a".into() }, vec![]).await.unwrap();
     give(vec![1, 2]).await;
 }
+
+#[test]
+fn rank_peers_are_host_port_by_rank_and_fresh_per_grant() {
+    let rank = |g: u64, r: u32| {
+        let mut l = Lease::new(JobId(1), GenId(g), TableId(1), fg_model::wire::Work::Graph(vec![]), 0..1);
+        l.region.rank = Some((r, 2));
+        l
+    };
+    let addrs = || ["10.0.0.2:7701".to_string(), "unix:/tmp/n0/data.sock".into()].into_iter();
+    let got = peers(&[rank(9, 1), rank(5, 0)], addrs());
+    let (a, b) = (got[0].rsplit_once(':').unwrap(), got[1].rsplit_once(':').unwrap());
+    assert_eq!((a.0, b.0), ("127.0.0.1", "10.0.0.2"), "by rank: rank 0 is on the unix node");
+    let port: u16 = a.1.parse().unwrap();
+    assert_eq!(b.1.parse::<u16>().unwrap(), port + 1);
+    assert!((20_000..32_000).contains(&port), "below the ephemeral range");
+    let again = peers(&[rank(10, 1), rank(6, 0)], addrs());
+    assert_ne!(again[0], got[0], "a regrant (new generations) gets fresh ports");
+    assert!(
+        peers(
+            &[Lease::new(JobId(1), GenId(1), TableId(1), fg_model::wire::Work::Graph(vec![]), 0..1)],
+            addrs()
+        )
+        .is_empty()
+    );
+}

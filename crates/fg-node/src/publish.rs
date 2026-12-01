@@ -18,15 +18,14 @@ use arrow_array::{ArrayRef, FixedSizeBinaryArray, RecordBatch, UInt32Array, UInt
 use fg_link::Stream;
 use fg_model::Result;
 use fg_model::formats::{CellRun, ids_schema};
-use fg_model::ids::{FileId, GenId, Key, Pos, TableId};
+use fg_model::ids::{FileId, GenId, JobId, Key, Pos, TableId};
 use fg_model::wire::{
-    CellFile, ChainRecord, DataFile, Ids, LinkRecord, Msg, ParentRecord, Part, Refused, Round, ValueRecord,
+    CellFile, ChainRecord, Ids, LinkRecord, Msg, ParentRecord, Part, Refused, Round, ValueRecord,
 };
 use fg_store::cellrun_io::CellWriter;
 use fg_store::cellrun_io::Ref;
 use fg_store::objstore::Store;
 use fg_store::tables::{FileKind, FileRef};
-use lance::deps::datafusion::arrow::compute::concat_batches;
 use lance::deps::datafusion::arrow::compute::take;
 use std::collections::BTreeMap;
 use std::collections::{BTreeSet, VecDeque};
@@ -46,6 +45,8 @@ pub struct Publisher {
     ids: Vec<(Key, Pos, FileId, u32)>,
     held: Vec<Held>,
     errors: Vec<RecordBatch>,
+    /// Where failure records go: the job, `fg.errors`, and the next `[block, i]` (`write_errors`).
+    pub errors_to: Option<(JobId, TableId, (i64, i64))>,
     read: BTreeSet<FileId>,
     committed: BTreeSet<FileId>,
     /// Sent parts not yet acked, each with its `Ids`, for a resend.
@@ -94,6 +95,7 @@ impl Publisher {
             ids,
             held,
             errors,
+            errors_to: None,
             read,
             committed,
             unacked,
@@ -104,6 +106,16 @@ impl Publisher {
             stale,
             index: vec![],
         }
+    }
+
+    /// The table this publisher's parts commit to.
+    pub fn table(&self) -> TableId {
+        self.table
+    }
+
+    /// The files the next part provides: a sibling part of the same publish depends on them.
+    pub fn provides(&self) -> Vec<FileId> {
+        self.next.cells.iter().map(|c| c.id).chain(self.next.files.iter().map(|f| f.id)).collect()
     }
 
     /// The lease probed the `_id` runs of its table at version `v`.
@@ -121,6 +133,7 @@ impl Publisher {
             && p.packs.is_empty()
             && p.voids.is_empty()
             && records
+            && p.errors.is_empty()
             && self.errors.is_empty()
             && self.read.is_empty()
     }
@@ -169,9 +182,7 @@ impl Publisher {
             let at = (0..).map(|row| (id, row));
             self.ids.extend(keys.into_iter().zip(positions).zip(at).map(|((k, p), (f, r))| (k, p, f, r)));
         }
-        let columns = f.schema.fields().iter().map(|c| (c.name().clone(), fg_store::schema::field_text(c)));
-        let (rows, size, tail, columns, extra) = (f.rows, f.size, f.tail, columns.collect(), f.extra);
-        self.next.files.push(DataFile { id, rows, size, tail, columns, extra });
+        self.next.files.push(data_file(id, f));
         Ok(id)
     }
 
@@ -193,11 +204,20 @@ impl Publisher {
         Ok(())
     }
 
+    /// A file written elsewhere (a compaction's fragments and folded runs) for the next part.
+    pub fn written(&mut self, f: FileRef) -> Result<()> {
+        match f.kind {
+            FileKind::Fragment => self.next.files.push(data_file(f.id, f)),
+            FileKind::Cells { .. } => self.next.cells.push(cell_file(&f)?),
+        }
+        Ok(())
+    }
+
     pub fn void(&mut self, fragment: FileId, offsets: Vec<u32>) {
         self.next.voids.push((fragment, offsets));
     }
 
-    /// Failure records for the next part.
+    /// Failure records for the next part (`write_errors` writes them).
     pub fn fail(&mut self, errors: RecordBatch) {
         if errors.num_rows() > 0 {
             self.errors.push(errors);
@@ -226,19 +246,13 @@ impl Publisher {
         while let Ok(r) = self.refused.try_recv() {
             self.refusal(r).await?;
         }
-        let errors = match &self.errors[..] {
-            [] => RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty())),
-            [first, ..] => concat_batches(&first.schema(), &self.errors)?,
-        };
-        self.errors.clear();
         self.seq += 1;
         let round = match (self.seq, self.outbox.round()) {
             (1, _) | (_, Round::Now) => Round::Now,
             (_, Round::Interval) => round,
         };
         let mut part = std::mem::take(&mut self.next);
-        (part.generation, part.table, part.seq, part.round, part.errors) =
-            (self.generation, self.table, self.seq, round, errors);
+        (part.generation, part.table, part.seq, part.round) = (self.generation, self.table, self.seq, round);
         part.deps = std::mem::take(&mut self.read).into_iter().collect();
         let ids = match self.ids.is_empty() {
             true => None,
@@ -362,7 +376,7 @@ fn cell_file(f: &FileRef) -> Result<CellFile> {
 #[path = "packs.rs"]
 mod packs;
 pub(crate) use packs::Packed;
-use packs::Put;
+use packs::{Put, data_file};
 
 #[cfg(test)]
 #[path = "tests/publish.rs"]

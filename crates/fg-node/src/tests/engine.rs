@@ -1,10 +1,13 @@
 use super::*;
-use crate::cell::{Column, Stage, tests::rows};
+use crate::cell::{Cell, Column, Stage, tests::rows};
 use crate::procs::Slots;
-use arrow_array::{ArrayRef, Int64Array, cast::AsArray, types::Int64Type};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, cast::AsArray, types::Int64Type};
 use fg_link::{Carrier, Fault, Faults, Link, pair};
 use fg_model::wire::{Mark, Region, Round};
-use fg_model::{ids::GenId, record::File};
+use fg_model::{
+    ids::{FileId, GenId},
+    record::File,
+};
 
 /// A worker link serving one call per stream: `f(x)` then `Mark::End`.
 pub(crate) async fn worker(faults: &Faults, f: impl Fn(&[i64]) -> Msg + Send + Sync + 'static) -> Link {
@@ -45,7 +48,8 @@ pub(crate) fn column(mut st: Stage, links: Vec<Link>, store: Store) -> Column<'s
 /// How long a lease of these tests waits on the coordinator.
 const DEADLINE: Duration = Duration::from_millis(200);
 
-type Started = (mpsc::Sender<Msg>, mpsc::Receiver<Msg>, Link, tokio::task::JoinHandle<Result<u64>>);
+type Started =
+    (mpsc::Sender<Msg>, mpsc::Receiver<Msg>, Link, tokio::task::JoinHandle<Result<Vec<(TableId, u64)>>>);
 
 /// Drives stages over their worker links in the background: the input, the output edge, the
 /// coordinator's end of the publish link and the lease's outcome.
@@ -56,7 +60,7 @@ pub(crate) async fn start(stages: Vec<(Stage, Vec<Link>)>, store: Store) -> Star
     let columns = stages.into_iter().map(|(st, links)| column(st, links, store.clone())).collect();
     let drivers: Vec<Box<dyn Driver>> = vec![Box::new(Cell::new(TableId(1), columns, None))];
     let ((tx, input), (out, rx), (events, feed)) = (mpsc::channel(8), mpsc::channel(8), mpsc::channel(8));
-    tokio::spawn(crate::feed::follow(TableId(1), None, input, events, None));
+    tokio::spawn(crate::feed::merge::follow(TableId(1), None, input, events, None, None));
     let sink = Sink::new(store, p, out, Duration::from_secs(3600));
     let done = tokio::spawn(async move {
         let _node = node;
@@ -165,7 +169,7 @@ async fn a_steal_gives_up_the_fragments_not_started() {
     assert!(ahead.is_err(), "5 opens only once a driver started 4");
     let ((control, rx), (replies, mut stolen)) = (mpsc::channel(1), mpsc::channel(1));
     let at = (GenId(1), TableId(1));
-    tokio::spawn(answer(rx, at, queue.clone(), Some(replies), mpsc::channel(1).0));
+    tokio::spawn(answer(rx, at, queue.clone(), Some(replies), (mpsc::channel(1).0, mpsc::channel(1).0)));
     let take = Region { fragments: Some(vec![FileId(4), FileId(6), FileId(7)]), ..Region::default() };
     control.send(Msg::Steal(fg_model::wire::Steal { generation: GenId(1), take })).await.unwrap();
     let Some(Msg::Stolen(s)) = stolen.recv().await else { panic!("Stolen") };
@@ -230,4 +234,82 @@ async fn a_slow_row_holds_back_only_its_slice() {
     assert_eq!(first.expect("the slice ahead of a slow row goes out"), [1, 2]);
     go.send(()).unwrap();
     assert_eq!(next(&mut out).await, [4, 5]);
+}
+
+/// A loop member writing table `.0`: on its first round (no input) or on rows of `.1`, one row.
+struct Member(TableId, Option<TableId>, bool);
+impl Member {
+    async fn put(&mut self, sink: &mut Sink) -> Result<()> {
+        let (id, pos): (ArrayRef, ArrayRef) = (
+            Arc::new(arrow_array::StringArray::from(vec![format!("{}", self.0.0)])),
+            Arc::new(fg_model::ids::Pos::to_arrow(&[fg_model::ids::Pos(vec![self.0.0 as i64])])),
+        );
+        let batch = RecordBatch::try_from_iter([("_id", id), ("_pos", pos)])?;
+        let file = sink.rows(&batch).await?;
+        sink.downstream(Msg::Rows { batch, file }).await;
+        self.2 = true;
+        Ok(())
+    }
+}
+impl Driver for Member {
+    fn inputs(&self) -> Vec<InputSpec> {
+        self.1.iter().map(|&table| InputSpec { table, ordered: false, columns: vec![] }).collect()
+    }
+    fn event<'a>(&'a mut self, ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(
+            async move { if matches!(ev.msg, Msg::Rows { .. }) { self.put(sink).await } else { Ok(()) } },
+        )
+    }
+    fn round<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { if self.1.is_none() && !self.2 { self.put(sink).await } else { Ok(()) } })
+    }
+    fn finish<'a>(&'a mut self, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+    fn done(&self) -> bool {
+        self.2
+    }
+    fn writes(&self) -> Option<TableId> {
+        Some(self.0)
+    }
+}
+#[tokio::test]
+async fn a_lease_writing_two_tables_routes_rows_and_publishes_their_parts_together() {
+    let (node, coordinator) = pair(Carrier::Mem(Faults::default())).await.unwrap();
+    let (outbox, (t1, t2)) = (Outbox::new(Window::new(1 << 20), 1..99), (TableId(1), TableId(2)));
+    let p1 = Publisher::new(GenId(1), t1, node.open("publish/1/1").await.unwrap(), outbox.clone());
+    let p2 = Publisher::new(GenId(1), t2, node.open("publish/1/2").await.unwrap(), outbox.sibling());
+    // Member 2 reads member 1's table inside the lease; the feed brings nothing and stays open.
+    let drivers: Vec<Box<dyn Driver>> =
+        vec![Box::new(Member(t1, None, false)), Box::new(Member(t2, Some(t1), false))];
+    let ((out, _followers), (_feeding, feed)) = (mpsc::channel(8), mpsc::channel(8));
+    let mut sink = Sink::new(store(), p1, out, Duration::from_millis(10));
+    sink.tables(vec![p2], BTreeSet::from([t1]));
+    let done = tokio::spawn(async move {
+        let _node = node;
+        drive(drivers, feed, sink, (&outbox, DEADLINE * 10)).await
+    });
+    // The coordinator acks every part and keeps (table, files, deps) of those with files.
+    let parts = Arc::new(std::sync::Mutex::new(vec![]));
+    for _ in 0..2 {
+        let s = tokio::time::timeout(DEADLINE * 10, coordinator.accept()).await.unwrap().unwrap();
+        let parts = parts.clone();
+        tokio::spawn(async move {
+            while let Ok(Some(msg)) = s.recv().await {
+                let Msg::Part(p) = msg else { continue };
+                let files: Vec<FileId> = p.files.iter().map(|f| f.id).collect();
+                if !files.is_empty() {
+                    parts.lock().unwrap().push((p.table, files, p.deps.clone()));
+                }
+                drop(s.send(Msg::Ack { seq: p.seq, ids: 0..0, blocks: 0..0 }).await);
+            }
+        });
+    }
+    let last = tokio::time::timeout(DEADLINE * 10, done).await.expect("the lease ends").unwrap().unwrap();
+    assert_eq!(last.iter().map(|l| l.0).collect::<Vec<_>>(), [t1, t2], "one stream per table");
+    let mut parts = parts.lock().unwrap().clone();
+    parts.sort_by_key(|p| p.0);
+    let [(a, fa, da), (b, fb, db)] = &parts[..] else { panic!("one part with rows per table: {parts:?}") };
+    assert_eq!((*a, *b), (t1, t2), "member 2 wrote on member 1's routed row");
+    assert!(fb.iter().all(|f| da.contains(f)) && fa.iter().all(|f| db.contains(f)), "{parts:?}");
 }

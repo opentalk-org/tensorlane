@@ -233,7 +233,8 @@ pub fn value_type(name: &str, t: &str) -> Result<Field> {
 
 /// The files a part writes.
 pub fn provides(p: &Part) -> impl Iterator<Item = FileId> + '_ {
-    p.cells.iter().map(|c| c.id).chain(p.files.iter().map(|f| f.id))
+    let errors = p.errors.iter().map(|f| f.id);
+    p.cells.iter().map(|c| c.id).chain(p.files.iter().map(|f| f.id)).chain(errors)
 }
 
 /// What a round keeps of the parts it took.

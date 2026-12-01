@@ -2,6 +2,7 @@ use super::*;
 use crate::commit::{Change, commit};
 use crate::objstore::Store;
 use crate::sql::Params;
+use arrow_array::builder::{MapBuilder, StringBuilder};
 use arrow_array::{ArrayRef, Int64Array, StringArray, cast::AsArray};
 use fg_model::formats::CellRun;
 use fg_model::ids::{Domain, FileId, Key, Pos};
@@ -99,16 +100,19 @@ async fn failure_records_are_the_errors_dataset() -> Result<()> {
         assert_eq!(fields.join(","), columns, "fg.{name}, empty");
     }
     let t = system_table(&catalog, CALLS).await?;
-    let stored = stored_schema(CALLS);
-    let mut call: Vec<ArrayRef> = stored.fields().iter().map(|f| new_null_array(f.data_type(), 1)).collect();
-    let n = call.len();
-    (call[0], call[n - 2], call[n - 1]) =
-        (strings(&["call-1"]), strings(&["c"]), Arc::new(Pos::to_arrow(&[Pos(vec![0])])));
-    let call = RecordBatch::try_from_iter(stored.fields().iter().map(|f| f.name()).zip(call))?;
+    let mut args = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+    args.keys().append_value("k");
+    args.values().append_value("3");
+    args.append(true)?;
+    let (id, key, args) = (strings(&["call-1"]), strings(&["k1"]), Arc::new(args.finish()) as ArrayRef);
+    let call =
+        RecordBatch::try_from_iter([("_id", strings(&["c"])), ("id", id), ("op_key", key), ("args", args)])?;
+    let call = dataset_rows(CALLS, &call, fg_model::ids::JobId(7), (1, 0))?;
     let f = crate::tables::write_fragment(&store, t, FileId(16), &call).await?;
     commit(&store, &catalog, &[Change { table: t, files: vec![f], deletes: vec![], job: None }]).await?;
-    let got = q("SELECT concat(id, '/', coalesce(cursor, '-')) AS c FROM fg.calls").await;
-    assert_eq!(text(&got[0], "c"), ["call-1/-"], "calls store no cursor");
+    let all = "concat(id, '/', job, '/', op_key, '/', args['k'], '/', coalesce(cursor, '-')) AS c";
+    let got = q(&format!("SELECT {all} FROM fg.calls")).await;
+    assert_eq!(text(&got[0], "c"), ["call-1/job-7/k1/3/-"], "a call's record; calls store no cursor");
     let records = RecordBatch::try_from_iter([
         ("_id", strings(&["r1", "r2"])),
         ("column", strings(&["y", "y"])),

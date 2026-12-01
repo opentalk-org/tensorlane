@@ -1,10 +1,10 @@
 //! Native errors as Python exceptions (docs/contract/errors.md): `Plan` → `PlanningError` (a
 //! `ValueError`), `Invalid` → `ValueError`, `NotFound` → `KeyError`, `Conflict`, `Gone` and
 //! `Denied` → `fieldgraph.project.RecipeConflict`, `VersionGone`, `PermissionDenied`; the rest →
-//! `FieldgraphError`. Also the Python dict arguments of `Runtime` as their Rust types.
+//! `FieldgraphError`. Also the Python arguments of `Runtime` (dicts, job ids, JSON) as Rust types.
 
 use fg_model::Error;
-use fg_model::ids::Key;
+use fg_model::ids::{JobId, Key};
 use fg_model::rpc::{JobMeta, Listing, RunOptions, Slice, TableOptions, WorkerDef};
 use pyo3::exceptions::{PyException, PyKeyError, PyValueError};
 use pyo3::prelude::*;
@@ -126,8 +126,9 @@ pub(crate) fn job_meta(d: &Bound<PyDict>) -> PyResult<JobMeta> {
 }
 
 /// An `fg.ops` row from the client's walk: `name`, `op_key`, `code_hash`, `packages` and `reaches`
-/// (JSON) and `doc`; the coordinator sets `defined` and the job.
+/// (JSON), `doc` and `returns` (a `pa.Field`); the coordinator sets `defined` and the job.
 fn op(d: &Bound<PyDict>) -> PyResult<fg_model::fleet::Op> {
+    let returns = item::<Option<arrow_pyarrow::PyArrowType<arrow_schema::Field>>>(d, "returns")?;
     Ok(fg_model::fleet::Op {
         op_key: item::<String>(d, "op_key")?.parse().py()?,
         name: item(d, "name")?,
@@ -138,8 +139,25 @@ fn op(d: &Bound<PyDict>) -> PyResult<fg_model::fleet::Op> {
         args: None,
         defined_in_job: None,
         doc: item(d, "doc")?,
+        returns: returns
+            .map(|f| serde_json::to_string(&f.0))
+            .transpose()
+            .map_err(|e| PyValueError::new_err(e.to_string()))?,
         defined: fg_model::record::Time(0),
     })
+}
+
+/// A job id; text that is not one names no job (`KeyError`).
+pub(crate) fn job(id: &str) -> PyResult<JobId> {
+    id.parse::<JobId>().map_err(|_| PyKeyError::new_err(format!("job {id:?}")))
+}
+
+/// Canonical JSON of a JSON-able value (`separators=(",", ":")`, `ensure_ascii=False`).
+pub(crate) fn json(value: &Bound<PyAny>) -> PyResult<String> {
+    let kwargs = PyDict::new(value.py());
+    kwargs.set_item("separators", (",", ":"))?;
+    kwargs.set_item("ensure_ascii", false)?;
+    value.py().import("json")?.call_method("dumps", (value,), Some(&kwargs))?.extract()
 }
 
 #[cfg(test)]

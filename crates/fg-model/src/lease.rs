@@ -25,6 +25,8 @@ pub struct Lease {
     pub blocks: Range<i64>,
     /// The generation's first file-id block.
     pub ids: Range<u64>,
+    /// `fg.errors` and its `[block, i]` block for this gen's failure records (persisted first).
+    pub errors: Option<(TableId, i64)>,
     pub region: Region,
     pub options: LeaseOptions,
     pub inputs: Vec<LiveInput>,
@@ -35,7 +37,7 @@ pub struct Lease {
 impl Lease {
     /// A lease with no catalog state, followers, region, options, live inputs or environment.
     pub fn new(job: JobId, generation: GenId, table: TableId, work: Work, ids: Range<u64>) -> Lease {
-        let (heads, lance, state, followers, blocks, region, options, inputs, env, ttl_ms) =
+        let (heads, lance, state, followers, blocks, errors, region, options, inputs, env, ttl_ms) =
             Default::default();
         Lease {
             job,
@@ -48,6 +50,7 @@ impl Lease {
             followers,
             blocks,
             ids,
+            errors,
             region,
             options,
             inputs,

@@ -1,4 +1,5 @@
-"""The control surface (docs/contract/cli.md "Required control surface"); cluster mode except gc."""
+"""The control surface (docs/contract/cli.md "Required control surface"); cluster mode except gc,
+cancel and progress."""
 
 import json
 import os
@@ -6,9 +7,12 @@ import subprocess
 import time
 from pathlib import Path
 
-import fieldgraph as fg
+import pyarrow as pa
 import pytest
-from conftest import wait_until
+from conftest import run_script, wait_until
+from test_jobs import done_rows, gated_table
+
+import fieldgraph as fg
 
 
 def numbers(n: int) -> list[dict]:
@@ -171,3 +175,45 @@ def test_fg_cluster_rm_drains_and_disconnects_a_node(p, tmp_path):
     assert p.run(t.v).wait(120).status == "succeeded"
     q = f"SELECT count(*) AS n FROM fg.calls WHERE op = 'after' AND worker LIKE '{victim}%'"
     assert p.sql(q).to_pylist()[0]["n"] == 0, "a removed node gets no new lease"
+
+
+def alive(pid: int) -> bool:
+    stat = Path(f"/proc/{pid}/stat")
+    return stat.exists() and stat.read_text().split()[2] != "Z"
+
+
+@pytest.mark.mvp(5)
+def test_cancel_stops_work_and_keeps_committed_rows(p, tmp_path):
+    t, _, pids = gated_table(p, tmp_path)
+    job = p.run(t.y)
+    wait_until(lambda: done_rows(p) >= 5 and pids.exists())
+    job.cancel()
+    assert job.wait(10).status == "cancelled"
+    assert done_rows(p) >= 5
+    wait_until(lambda: not any(alive(int(pid)) for pid in pids.read_text().split()))
+
+
+COUNTS = ("rows_in", "done", "cached", "pending", "failed")
+FIELDS = [("op", pa.string()), *[(c, pa.int64()) for c in COUNTS], ("throughput", pa.float64())]
+PROGRESS = [*FIELDS, ("workers", pa.int64())]
+
+
+@pytest.mark.mvp(5)
+def test_progress_snapshot_counts_add_up(p, reopen, tmp_path):
+    t, gate, _ = gated_table(p, tmp_path, n=20)
+    job = p.run(t.y)
+    wait_until(lambda: done_rows(p) >= 5)
+    snapshot = job.progress()
+    first = snapshot.to_pylist()
+    gate.touch()
+    assert job.wait(10).status == "succeeded"
+    assert snapshot.to_pylist() == first
+    final = job.progress().to_arrow()
+    assert [(f.name, f.type) for f in final.schema] == PROGRESS
+    for row in first + final.to_pylist():
+        assert row["pending"] == max(0, row["rows_in"] - row["done"] - row["cached"] - row["failed"])
+    [row] = final.to_pylist()
+    assert row["op"] == "gated" and row["done"] == 20
+    script = reopen + f"import json\nprint(json.dumps(p.job({job.id!r}).progress().to_pylist()))\n"
+    [other] = json.loads(run_script(script, tmp_path / "attach"))
+    assert {k: other[k] for k in COUNTS} == {k: row[k] for k in COUNTS}

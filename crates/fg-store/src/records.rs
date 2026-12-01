@@ -112,7 +112,7 @@ columns! {
         size, retired, extra;
     Coverage: table_id, fragment, column_name, op_key, files_read, sample, recipe;
     Project: id, org, name, store, created, opened;
-    Op: op_key, name, code_hash, packages, reaches, init, args, defined_in_job, doc, defined;
+    Op: op_key, name, code_hash, packages, reaches, init, args, defined_in_job, doc, returns, defined;
     Keep: op_key, kept_key, defined;
     Writer: table_id, name, rank, source, column_name, defined, dropped;
     Chain: call_key, table_id, op_key, block, kind, status, links, job, seed;

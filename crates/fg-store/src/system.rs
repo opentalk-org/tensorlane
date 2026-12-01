@@ -10,7 +10,6 @@ use crate::catalog::{Catalog, on};
 use crate::objstore::Store;
 use crate::overlay::OverlayTable;
 use crate::serve::Session;
-use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, RecordBatch, StringArray, new_null_array};
 use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
 use async_trait::async_trait;
@@ -34,7 +33,8 @@ const TABLES: &[(&str, &str, &str)] = &[
         "SELECT t.name, v.version, v.job, v.committed, CASE WHEN v.rows > 0 THEN v.rows ELSE coalesce((SELECT
            CAST(max(n) AS BIGINT) FROM (SELECT sum(f.rows) AS n FROM files f WHERE f.table_id = v.table_id
            AND f.version = v.version AND f.column_name IS NOT NULL GROUP BY f.column_name) c), 0) END FROM versions v
-         JOIN tables t ON t.id = v.table_id WHERE t.kind <> 'system' ORDER BY t.name, v.version",
+         JOIN tables t ON t.id = v.table_id WHERE t.kind <> 'system' AND v.kind <> 'system'
+         ORDER BY t.name, v.version",
     ),
     (
         "recipes",
@@ -288,36 +288,32 @@ pub async fn errors_table(catalog: &Catalog) -> Result<TableId> {
     system_table(catalog, ERRORS).await
 }
 
-/// Rows of `fg.errors` from the failure records of job `job` (`_id`, `error_type`, `message`,
-/// `traceback`, and `op`, `call`, `attempts` and `time` where given): `_pos` is `[block, i]` from
-/// `at = (block, first i)`.
+/// Rows of `fg.errors` from the failure records of job `job`; see `dataset_rows`.
 pub fn error_rows(records: &RecordBatch, job: JobId, at: (i64, i64)) -> Result<RecordBatch> {
+    dataset_rows(ERRORS, records, job, at)
+}
+
+/// Rows of system dataset `name` from records of job `job`: each stored column `records` holds
+/// (cast to the dataset's type), null where it holds none; `job` is `job`, `_id` comes from the
+/// records and `_pos` is `[block, i]` from `at = (block, first i)`.
+pub fn dataset_rows(name: &str, records: &RecordBatch, job: JobId, at: (i64, i64)) -> Result<RecordBatch> {
     let n = records.num_rows();
-    let column = |name: &str| {
-        let c = records
-            .column_by_name(name)
-            .ok_or_else(|| Error::Invalid(format!("failure records lack {name}")));
-        c.and_then(|c| c.as_string_opt::<i32>().ok_or_else(|| Error::Invalid(format!("{name} is not text"))))
-    };
-    let job = StringArray::from_iter_values(std::iter::repeat_n(job.to_string(), n));
+    let ids =
+        records.column_by_name("_id").ok_or_else(|| Error::Invalid(format!("{name} records lack _id")))?;
     let pos: Vec<Pos> = (at.1..at.1 + n as i64).map(|i| Pos(vec![at.0, i])).collect();
-    let given = |name: &str, t: DataType| match records.column_by_name(name) {
-        Some(c) if c.data_type() == &t => c.clone(),
-        _ => new_null_array(&t, n),
-    };
-    let mut columns: Vec<ArrayRef> =
-        vec![Arc::new(job), given("op", DataType::Utf8), given("call", DataType::Utf8)];
-    columns.push(given("attempts", DataType::UInt32));
-    for c in ["error_type", "message", "traceback"] {
-        columns.push(Arc::new(column(c)?.clone()));
+    let mut fields = stored_schema(name).fields().to_vec();
+    let mut columns: Vec<ArrayRef> = vec![];
+    for f in &fields {
+        columns.push(match (f.name().as_str(), records.column_by_name(f.name())) {
+            ("job", _) => Arc::new(StringArray::from_iter_values(std::iter::repeat_n(job.to_string(), n))),
+            ("_id", _) => lance::deps::datafusion::arrow::compute::cast(ids, &DataType::Utf8)?,
+            ("_pos", _) => Arc::new(Pos::to_arrow(&pos)),
+            (_, Some(c)) => lance::deps::datafusion::arrow::compute::cast(c, f.data_type())?,
+            (_, None) => new_null_array(f.data_type(), n),
+        });
     }
-    columns.extend([
-        given("time", DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))),
-        Arc::new(column("_id")?.clone()),
-        Arc::new(Pos::to_arrow(&pos)),
-    ]);
-    let mut fields = schema(self::columns(ERRORS)).fields().to_vec();
-    fields[columns.len() - 1] = Arc::new(Field::new("_pos", pos_type(), true));
+    let last = fields.len() - 1;
+    fields[last] = Arc::new(Field::new("_pos", pos_type(), true));
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
 

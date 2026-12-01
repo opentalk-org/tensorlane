@@ -76,6 +76,8 @@ pub struct Store {
     /// Committed cell runs read here, decoded.
     pub(crate) runs: Arc<Memo<Arc<CellRun>>>,
     pub(crate) inner: Arc<dyn ObjectStore>,
+    /// `inner` with per-table stores over their tables' prefixes (`placement`).
+    pub(crate) router: crate::placement::Router,
     url: Url,
     lance: Arc<lance::io::ObjectStore>,
     session: Arc<Session>,
@@ -105,10 +107,13 @@ impl Store {
     /// `inner` is rooted at `url`, the store's location.
     pub fn new(inner: Arc<dyn ObjectStore>, url: &str) -> Result<Store> {
         let url = Url::parse(url).map_err(|e| Error::Invalid(format!("store url {url:?}: {e}")))?;
+        let router = crate::placement::Router::new(inner);
+        let inner: Arc<dyn ObjectStore> = Arc::new(router.clone());
         let lance =
             lance::io::ObjectStore::new(inner.clone(), url.clone(), None, None, false, true, 64, 3, None);
         Ok(Store {
             inner,
+            router,
             url,
             lance: Arc::new(lance),
             session: Arc::default(),

@@ -1,4 +1,9 @@
-"""Tensors: host views of NumPy arrays and torch tensors, CUDA IPC device refs, and GPU time.
+"""Tensors: their Arrow layout, host views of NumPy arrays and torch tensors, CUDA IPC device refs,
+and GPU time.
+
+A column whose rows are all 1-D is a vector column, `list<T>`, which SQL reads as plain lists; any
+other tensor column is `struct<data: list<T>, shape: list<int64>>`. Both are filled from the
+arrays' buffers and read back as read-only views of the batch.
 
 A CUDA tensor crosses to a reader on the same machine as a `DeviceRef` (contracts.md §2.7): device
 UUID, raw CUDA IPC handle of its allocation, offset, length, dtype, shape and element strides. It
@@ -12,10 +17,41 @@ import sys
 import uuid
 
 import numpy as np
+import pyarrow as pa
 
 _IPC_LAZY_PEER = 1
 _ids = itertools.count(1)
 _held: dict[int, object] = {}  # exported tensors, alive until the reader releases them
+
+
+def storage(dtype: np.dtype, vector: bool) -> pa.DataType:
+    data = pa.list_(pa.from_numpy_dtype(dtype))
+    return data if vector else pa.struct([("data", data), ("shape", pa.list_(pa.int64()))])
+
+
+def _offsets(sizes: list[int]) -> pa.Array:
+    return pa.array(np.concatenate([[0], np.cumsum(sizes, dtype=np.int64)]).astype(np.int32))
+
+
+def column(flat: np.ndarray, shapes: list[tuple | None], t: pa.DataType, mask=None) -> pa.Array:
+    """A tensor column from its values in row order and each row's shape (None: a null row)."""
+    sizes = _offsets([0 if s is None else int(np.prod(s)) for s in shapes])
+    if pa.types.is_list(t):
+        return pa.ListArray.from_arrays(sizes, pa.array(flat), type=t, mask=mask)
+    data = pa.ListArray.from_arrays(sizes, pa.array(flat))
+    dims = pa.array([d for s in shapes if s is not None for d in s], pa.int64())
+    shape = pa.ListArray.from_arrays(_offsets([len(s or ()) for s in shapes]), dims)
+    return pa.StructArray.from_arrays([data, shape], fields=list(t), mask=mask)
+
+
+def views(arr: pa.Array) -> list:
+    """Each row of a tensor column as a read-only NumPy view of the batch (None: a null row)."""
+    vector = pa.types.is_list(arr.type)
+    data, shape = (arr, None) if vector else arr.flatten()
+    flat = data.flatten().to_numpy(zero_copy_only=False)
+    cuts = data.offsets.to_numpy() - data.offsets[0].as_py()
+    dims = [-1] * len(arr) if vector else shape.to_pylist()
+    return [None if n else flat[cuts[i] : cuts[i + 1]].reshape(dims[i]) for i, n in enumerate(arr.is_null().to_pylist())]  # fmt: skip
 
 
 def is_torch(v) -> bool:

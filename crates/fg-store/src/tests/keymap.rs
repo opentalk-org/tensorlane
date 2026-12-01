@@ -68,7 +68,12 @@ async fn cells(store: &Store, t: TableId) -> Result<FileRef> {
 #[tokio::test]
 async fn cold_probe_is_one_parallel_round() -> Result<()> {
     let s = TempStore::default();
-    let run = cells(&Store::new(Arc::new(s.faults.clone()), &s.url)?, TableId(1)).await?;
+    let ranges = DiskCache::open(&s.dir.path().join("writer"), 1 << 20)?;
+    let writer = Store::new(Arc::new(s.faults.clone()), &s.url)?.with_disk_cache(ranges);
+    let run = cells(&writer, TableId(1)).await?;
+    s.faults.take_requests();
+    assert!(super::probe(&writer, &[&run], &[key(2)]).await?[0].is_some());
+    assert!(s.faults.take_requests().is_empty(), "the writer probes its own run with no request");
     // A fresh store, as on another node: no footer in memory.
     let cache = DiskCache::open(&s.dir.path().join("cache"), 1 << 20)?;
     let store = Store::new(Arc::new(s.faults.clone()), &s.url)?.with_disk_cache(cache);

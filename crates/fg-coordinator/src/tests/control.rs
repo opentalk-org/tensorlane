@@ -9,7 +9,7 @@ use fg_model::{fleet::Token, record::Query, rpc::TokenKind};
 use fg_store::auth;
 use fg_store::catalog::{Advance, RoundRecord};
 
-/// Records that every fragment of `t` has `y` under the op key `run` uses, as a round would.
+/// Records that every fragment of `t` has `y` under the recipe `run` defines, as its first run would.
 async fn cover(s: &Shared) {
     let (t, ctx) = (s.table("t").await.unwrap(), sql::context(&s.store, &s.catalog).await.unwrap());
     let v = s.catalog.head(t).await.unwrap().unwrap();
@@ -41,6 +41,20 @@ async fn cover(s: &Shared) {
         coverage,
     };
     s.catalog.commit(&RoundRecord { round: 1, advances: vec![advance], ..Default::default() }).await.unwrap();
+    let (op_key, defined) = (fg_model::ids::Key([7; 16]), fg_model::record::Time(0));
+    let recipe = fg_logic::keys::recipe_key(&op_key, &[0; 16]);
+    let (args, column_name) = (fg_model::record::Args(vec!["x".into()]), "y".into());
+    let row = fg_model::record::Recipe {
+        table_id: t,
+        column_name,
+        op_key,
+        job: None,
+        defined,
+        args,
+        recipe,
+        removed: None,
+    };
+    s.catalog.put(&[row]).await.unwrap();
     let change = fg_store::tables::Change { table: t, files: vec![], deletes: vec![], job: None };
     s.facts.committed(&[change], &[(t, v + 1)].into());
 }
@@ -143,6 +157,42 @@ async fn column_and_table_renames_drops_and_deletes() {
 }
 
 #[tokio::test]
+async fn drop_cache_retires_the_ops_cells_so_the_next_reader_computes() {
+    let (c, _store) = coordinator().await;
+    let (s, t, key) = (&c.0, c.0.table("t").await.unwrap(), fg_model::ids::Key([7; 16]));
+    cover(s).await;
+    let op = |op_key, name: &str| fg_model::fleet::Op {
+        op_key,
+        name: name.into(),
+        code_hash: "c".into(),
+        packages: None,
+        reaches: None,
+        init: None,
+        args: None,
+        defined_in_job: None,
+        doc: None,
+        returns: None,
+        defined: fg_model::record::Time(0),
+    };
+    s.catalog.put(&[op(key, "f"), op(fg_model::ids::Key([8; 16]), "g")]).await.unwrap();
+    let head = s.catalog.head(t).await.unwrap();
+    let ask = async |name: &str| c.control(Rpc::Drop { name: name.into() }, vec![]).await.map(|a| a.reply);
+    assert!(matches!(ask("cache:nope").await, Err(ControlError::Fault(Error::NotFound(_)))));
+    ask("cache:g").await.unwrap();
+    assert_eq!(s.catalog.cell_runs(&[key]).await.unwrap().len(), 1, "another op's drop keeps f's cells");
+    ask("cache:f").await.unwrap();
+    assert_eq!(s.catalog.cell_runs(&[key]).await.unwrap(), [], "no probe finds them");
+    assert!(s.catalog.coverage(t).await.unwrap().is_empty(), "the column is no longer covered");
+    assert_eq!(s.catalog.head(t).await.unwrap(), head.map(|v| v + 1), "retired at a new version");
+    let v = head.unwrap();
+    assert_eq!(
+        s.catalog.files(t, v).await.unwrap().iter().filter(|f| f.op_key.is_some()).count(),
+        1,
+        "the old version keeps them"
+    );
+}
+
+#[tokio::test]
 async fn client_append_by_write_grant() {
     let (c, _store) = coordinator().await;
     let Reply::Write(w) = c.control(Rpc::Append { table: "t".into() }, vec![]).await.unwrap().reply else {
@@ -229,16 +279,21 @@ async fn retry_selection_and_doctor_checks() {
     let job = run(&c).await;
     let text = |v: Vec<&str>| Arc::new(arrow_array::StringArray::from(v)) as arrow_array::ArrayRef;
     let records = |ids, messages| {
-        let cols = [("_id", ids), ("column", vec!["y", "y"]), ("error_type", vec!["E", "E"])];
+        let cols = [("_id", ids), ("op", vec!["f", "f"]), ("error_type", vec!["E", "E"])];
         let cols = cols.into_iter().chain([("message", messages), ("traceback", vec!["", ""])]);
         RecordBatch::try_from_iter(cols.map(|(c, v)| (c, text(v)))).unwrap()
     };
     let (mine, other) =
         (records(vec!["r1", "r2"], vec!["x is 3", "boom"]), records(vec!["r8", "r9"], vec!["x is 4", "x"]));
-    let parts = [(job, &mine), (JobId(99), &other)];
-    let op = |_: JobId, _: &str| Some("f".to_owned());
-    let change =
-        crate::jobs::errors(&c.0.store, &c.0.catalog, &c.0.blocks, &parts, op).await.unwrap().unwrap();
+    let t = fg_store::system::errors_table(&c.0.catalog).await.unwrap();
+    let mut files = vec![];
+    for (i, (job, records)) in [(job, &mine), (JobId(99), &other)].into_iter().enumerate() {
+        let rows = fg_store::system::error_rows(records, job, (1, 2 * i as i64)).unwrap();
+        files.push(
+            fg_store::tables::write_fragment(&c.0.store, t, FileId(90 + i as u64), &rows).await.unwrap(),
+        );
+    }
+    let change = fg_store::tables::Change { table: t, files, deletes: vec![], job: Some(job) };
     crate::round::commit_round(&c.0.store, &c.0.catalog, &c.0.blocks, &[change], Default::default())
         .await
         .unwrap();

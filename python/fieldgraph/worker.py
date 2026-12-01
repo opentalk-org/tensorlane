@@ -1,7 +1,7 @@
 """The Python worker: `python -m fieldgraph.worker`.
 
 It speaks the language-neutral Link messages of crates/fg-model `wire.rs` (contracts.md §2.7,
-framed by `link.py`); the native Link carries them.
+framed by the native `CallStream`); the native Link carries them.
 
 One call stream each: optional `Init`s (an instance for later calls: a class op or an actor),
 then a `Call` or `ActorCall`s. The reply, ending with `Stats` and `Mark::End`, or one `Error`:
@@ -44,7 +44,7 @@ import pyarrow as pa
 
 from fieldgraph import codec, tensor, walker
 from fieldgraph.bind import Op, op
-from fieldgraph.link import END, Inbox, Stream, decode, encode, state_bytes, state_value
+from fieldgraph.link import END, Inbox, Stream, native, state_bytes, state_value
 
 CHUNK = 1024
 _instances: dict[str, object] = {}
@@ -131,7 +131,11 @@ def _resume_type(o: Op):
         return None
     hint = typing.get_type_hints(o.fn.__init__ if o.is_class else o.fn)[o.resume]
     union = typing.get_origin(hint) in (typing.Union, types.UnionType)  # `T | None`: the state is a T
-    return tuple(typing.get_origin(a) or a for a in (typing.get_args(hint) if union else (hint,)) if a is not type(None))
+    return tuple(
+        typing.get_origin(a) or a
+        for a in (typing.get_args(hint) if union else (hint,))
+        if a is not type(None)
+    )
 
 
 class _Yields:
@@ -161,7 +165,7 @@ class _Yields:
 
 def checkpoint(inbox: Inbox, row: int, state, call_key: str) -> None:
     data = state_bytes(state)
-    inbox.send(encode({"Checkpoint": {"row": row, "read": inbox.read()}}, pa.record_batch({"state": pa.array([data], pa.large_binary())})))  # fmt: skip
+    inbox.send({"Checkpoint": {"row": row, "read": inbox.read()}}, pa.record_batch({"state": pa.array([data], pa.large_binary())}))  # fmt: skip
     seed_all(link_seed(call_key, data))
 
 
@@ -202,20 +206,24 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
     o = _load(call["entry"])
     fn = _instance(inbox, call, o) if o.is_class else o.fn
     seed_all(call["seed"])
-    rows, resume = inbox.rows(args) or [{}], _resume_type(o)
+    columns, resume = inbox.columns(args), _resume_type(o)
+    columns.pop("__fg_rank", None)
+    states = columns.pop("__fg_resume", None)
     inbox.streams = list(call.get("streams", o.streams))
     streams = {s: Stream(inbox, s) for s in inbox.streams}
-    for r in rows:
-        r.pop("__fg_rank", None)
-        if (state := r.pop("__fg_resume", None)) is not None:
-            r[o.resume] = state_value(state)
-    if call.get("batch"):  # one call over lists, seeded from the first row
-        once = {
-            f.name for f in (args.schema if args is not None else []) if b"fg.constant" in (f.metadata or {})
-        }
-        kwargs = {k: rows[0][k] if k in once else [r[k] for r in rows] for k in rows[0]}  # constants once
+    if call.get("batch"):  # one call over the columns, seeded from the first row; constants once
+        once = (
+            {f.name for f in args.schema if b"fg.constant" in (f.metadata or {})} if args is not None else ()
+        )
+        kwargs = {k: v[0] if k in once else v for k, v in columns.items() if v}
+        if states:
+            kwargs[o.resume] = [None if x is None else state_value(x) for x in states]
         values = await _invoke(fn, kwargs, None)
     else:
+        rows = [dict(zip(columns, row, strict=True)) for row in zip(*columns.values(), strict=True)] or [{}]
+        for r, state in zip(rows, states or (), strict=False):
+            if state is not None:
+                r[o.resume] = state_value(state)
         values = []
         for i, r in enumerate(rows):
             yields = _Yields(inbox, i, resume, call["call_key"])
@@ -228,7 +236,7 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
                 values.append(value)
     if not (o.yields or streams):
         for i in range(0, max(len(values), 1), CHUNK):
-            inbox.reply("Batch", {"value": values[i : i + CHUNK]})
+            inbox.reply("Batch", {"value": values[i : i + CHUNK]}, declared={"value": o.returns})
 
 
 async def _actor(inbox: Inbox, o: Op, inst, meta, body, call_key: str) -> None:
@@ -243,9 +251,9 @@ async def _actor(inbox: Inbox, o: Op, inst, meta, body, call_key: str) -> None:
             if resume is not None and isinstance(value, resume):
                 checkpoint(inbox, 0, value, call_key)
         except Exception as e:  # noqa: BLE001 (a failed call answers with its error)
-            inbox.send(encode(_error(e)))
+            inbox.send(_error(e))
         else:  # each call's reply ends with Stats, so a checkpoint after it is seen at once
-            inbox.send(encode({"Stats": {"worker_s": time.perf_counter() - start, "gpu_seconds": 0.0}}))
+            inbox.send({"Stats": {"worker_s": time.perf_counter() - start, "gpu_seconds": 0.0}})
         meta, body = inbox.take()
 
 
@@ -287,11 +295,10 @@ async def _serve(inbox: Inbox) -> None:
             os.environ.pop("TMPDIR") if saved[0] is None else os.environ.update(TMPDIR=saved[0])
             tempfile.tempdir = saved[1]
     inbox.close()  # device refs are released before Stats, which comes last
-    inbox.send(encode({"Stats": {"worker_s": time.perf_counter() - start, "gpu_seconds": gpu()}}))
+    inbox.send({"Stats": {"worker_s": time.perf_counter() - start, "gpu_seconds": gpu()}})
 
 
-def _is_async(buf) -> bool:
-    meta, _ = decode(buf)
+def _is_async(meta) -> bool:
     if not (isinstance(meta, dict) and "Call" in meta):
         return True
     o = _load(meta["Call"]["entry"])
@@ -299,14 +306,14 @@ def _is_async(buf) -> bool:
     return inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn)
 
 
-async def serve_stream(recv, send) -> None:
-    """Serves one call stream: `recv()` returns the next message (None once closed), `send(bytes)`
-    replies. Sync user code runs on a thread, so its blocking stream reads hold up no other call."""
+async def serve_stream(recv, send, send_file=None) -> None:
+    """Serves one call stream: `recv()` returns the next `(meta, batch)` (None once closed),
+    `send(meta, batch=None)` replies and `send_file(path, chunk)` puts a new blob. Sync user code runs on a thread, so its blocking stream reads hold up no other call."""
     first = recv()
     if first is None:
         return
     pending = [first]
-    inbox = Inbox(lambda: pending.pop() if pending else recv(), send)
+    inbox = Inbox(lambda: pending.pop() if pending else recv(), send, send_file)
 
     async def run() -> None:
         try:
@@ -315,10 +322,10 @@ async def serve_stream(recv, send) -> None:
         except Exception as e:  # noqa: BLE001 (user errors cross as Error messages)
             end = _error(e)
         inbox.close()
-        send(encode(end))
+        send(end)
 
     try:
-        threaded = not _is_async(first)
+        threaded = not _is_async(first[0])
     except Exception:  # noqa: BLE001 (a load error is answered by run())
         threaded = False
     await (asyncio.to_thread(asyncio.run, run()) if threaded else run())
@@ -383,7 +390,7 @@ def main() -> None:
 
     def accept():
         stream = link.accept()
-        return stream and (stream.recv, stream.send)
+        return stream and native(stream)
 
     asyncio.run(serve(accept))
 

@@ -69,10 +69,12 @@ async fn sqlite_records_round_trip_and_heads_are_atomic() -> Result<()> {
     assert!(c.commit(&RoundRecord { advances, ..Default::default() }).await.is_err());
     assert_eq!(heads().await, (Some(3), Some(1)), "a failed round moves no head");
     assert_eq!(c.versions(a).await?.len(), 2);
-    c.remove_recipe(a, "y").await?;
+    let edits = |e: Vec<(TableId, CatalogEdit)>| RoundRecord { edits: e, ..Default::default() };
+    let at = crate::catalog::now();
+    c.commit(&edits(vec![(a, CatalogEdit::RemoveRecipe { column: "y".into(), at })])).await?;
     assert!(c.recipes(a).await?.is_empty() && c.coverage(a).await?.is_empty(), "del t[y]");
-    c.rename_table("b", "b2").await?;
-    c.drop_table("b2").await?;
-    assert!(c.table_id("b2").await?.is_none() && c.rename_table("a", "a").await.is_err());
+    c.commit(&edits(vec![c.renamed("b", "b2").await?])).await?;
+    c.commit(&edits(vec![c.dropped("b2").await?])).await?;
+    assert!(c.table_id("b2").await?.is_none() && c.renamed("a", "a").await.is_err());
     Ok(())
 }

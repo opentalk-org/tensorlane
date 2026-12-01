@@ -322,6 +322,25 @@ pub fn decode_page<P: Payload>(page: &[u8]) -> Result<Vec<(Key, P)>> {
     Ok(page.chunks(WIDTH + P::WIDTH).map(entry).collect())
 }
 
+/// The payload of `key` in a page: a binary search over its fixed-width sorted entries.
+pub fn find_in_page<P: Payload>(page: &[u8], key: &Key) -> Result<Option<P>> {
+    let width = WIDTH + P::WIDTH;
+    if !page.len().is_multiple_of(width) {
+        return Err(Error::Corrupt(format!("key-map page of {} bytes", page.len())));
+    }
+    let (mut lo, mut hi) = (0, page.len() / width);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let e = &page[mid * width..(mid + 1) * width];
+        match e[..WIDTH].cmp(&key.0[..]) {
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+            std::cmp::Ordering::Equal => return Ok(Some(P::get(&e[WIDTH..]))),
+        }
+    }
+    Ok(None)
+}
+
 /// Whether the Bloom block may hold `key`.
 pub fn bloom_has(block: &[u8], key: &Key) -> bool {
     let (_, bits) = bloom_bits(key, 1);
@@ -369,6 +388,13 @@ impl Footer {
         let n = per_page.min(self.count - i as u64 * per_page);
         let start = (i * PAGE) as u64;
         start..start + n * self.entry as u64
+    }
+
+    /// Every range a probe may read: each page and each Bloom block.
+    pub fn ranges(&self) -> impl Iterator<Item = Range<u64>> + '_ {
+        let bloom = self.fences.len().checked_sub(1).map_or(0, |last| self.page(last).end);
+        let block = move |b: u64| bloom + b * BLOCK as u64..bloom + (b + 1) * BLOCK as u64;
+        (0..self.fences.len()).map(|i| self.page(i)).chain((0..self.bloom_blocks as u64).map(block))
     }
 
     /// The byte range of the Bloom block for `key`.

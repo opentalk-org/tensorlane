@@ -250,6 +250,7 @@ impl Head {
         let id = lance::deps::datafusion::arrow::compute::cast(column("_id")?, &DataType::Utf8)?;
         let id = id.as_string::<i32>().value(0).to_owned();
         let pos = Pos::from_arrow(column("_pos")?.as_list::<i32>())?.remove(0);
+        let pos = spec.rank.map_or(pos.clone(), |k| Pos([&[k][..], &pos.0].concat()));
         let addr = column(crate::cell::ADDR)?.as_primitive::<arrow_array::types::UInt64Type>().value(0);
         Ok(Head { id, pos, call, at: Row { file: FileId(addr >> 32), row: addr as u32 } })
     }

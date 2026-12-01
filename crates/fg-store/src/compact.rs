@@ -7,7 +7,7 @@
 
 use crate::objstore::Store;
 use crate::overlay::{Columns, OverlayTable};
-use crate::tables::{FileRef, write_fragment};
+use crate::tables::{FileRef, write_indexed};
 use crate::{Ctx, cellrun_io};
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
@@ -34,7 +34,8 @@ pub struct Compacted {
 }
 
 /// Rewrites fragments `frags` of `t` at Lance version `v` (their fragment rows and cell runs) into
-/// new files with ids from `ids`, fragments first. The round that commits `written` retires
+/// new files with ids from `ids`, fragments first, each with an index run per column of `index`
+/// (the table's `index=`), so a compaction also indexes rows written before `index=` was set. The round that commits `written` retires
 /// `replaced` (`RoundRecord.retired`), which makes its manifest a Lance rewrite.
 pub async fn compact(
     store: &Store,
@@ -42,8 +43,9 @@ pub async fn compact(
     v: u64,
     frags: &[File],
     ids: Range<u64>,
+    index: &[String],
 ) -> Result<Compacted> {
-    let table = OverlayTable::new(store, t, Some(v), vec![], vec![], &Default::default()).await?;
+    let table = OverlayTable::new(store, t, Some(v), vec![], vec![], crate::overlay::PLAIN).await?;
     let fragments: Vec<&File> = frags.iter().filter(|f| f.id == f.fragment).collect();
     let reads = fragments
         .iter()
@@ -90,7 +92,8 @@ pub async fn compact(
             }
         }
     }
-    let written = chunks.iter().map(|(f, r)| write_fragment(store, t, *f, &data.slice(r.start, r.len())));
+    let written =
+        chunks.iter().map(|(f, r)| write_indexed(store, t, *f, &data.slice(r.start, r.len()), index));
     let folded = cells.iter().map(|(id, run)| cellrun_io::write(store, t, *id, run));
     let (written, folded) = futures::try_join!(try_join_all(written), try_join_all(folded))?;
     let written = written.into_iter().chain(folded).collect();
@@ -169,12 +172,13 @@ pub async fn rename_field(
     }
     let op = lance::dataset::transaction::Operation::Project { schema, preserves_nullability: true };
     let base = object_store::path::Path::from(store.table_path(t));
-    Ok(crate::commit::put_manifest(
+    Ok(crate::lancefile::put_manifest(
         store,
         &base,
         lance::dataset::transaction::Transaction::new(m.version, op, None),
         Some(&m),
         None,
+        &[],
     )
     .await?
     .version)

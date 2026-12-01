@@ -168,10 +168,13 @@ pub(crate) async fn admit(
     }
 }
 
-/// Fails every stream the refused peer opens, with why.
+/// Answers every stream the refused peer opens with `Denied` and why.
 pub(crate) async fn refuse(link: &fg_link::Link, why: &str) -> fg_model::Result<()> {
+    use fg_model::wire::{ErrorKind, Failure, Msg};
     while let Some(stream) = link.accept().await {
-        stream.fail(&format!("permission denied: {why}")).await;
+        let failure = Failure { kind: ErrorKind::Denied, message: format!("permission denied: {why}") };
+        let _ = stream.send(Msg::Failed(failure)).await;
+        stream.close().await;
     }
     Ok(())
 }

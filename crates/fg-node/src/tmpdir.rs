@@ -12,6 +12,7 @@ use fg_link::{Link, Stream};
 use fg_model::ids::Key;
 use fg_model::wire::{Call, Init, Mark, Msg};
 use fg_model::{Error, Result};
+use fg_store::objstore::Store;
 use futures::future::BoxFuture;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::marker::PhantomData;
@@ -114,6 +115,7 @@ pub(crate) struct Slots<'a> {
     depth: u32,
     tmp: Option<Arc<Tmp>>,
     gate: Option<Gate>,
+    blobs: Option<(Store, crate::serve::Puts)>,
     /// The instances calls may name (`Call.instance`), sent as `Init` once per process.
     instances: Mutex<BTreeMap<Key, Init>>,
     _borrow: PhantomData<&'a ()>,
@@ -152,7 +154,8 @@ impl<'a> Slots<'a> {
         let slot = |s| (Arc::new(Semaphore::new(IN_FLIGHT)), tokio::sync::Mutex::new(s));
         let (slots, next) = (slots.map(slot).collect(), AtomicUsize::new(0));
         let (instances, _borrow) = (Mutex::default(), PhantomData);
-        Slots { slots, spawn, next, depth: IN_FLIGHT as u32, tmp: None, gate: None, instances, _borrow }
+        let (tmp, gate, blobs) = (None, None, None);
+        Slots { slots, spawn, next, depth: IN_FLIGHT as u32, tmp, gate, blobs, instances, _borrow }
     }
 
     /// At most `n` open calls per slot: the op's `concurrency` × 4.
@@ -165,6 +168,12 @@ impl<'a> Slots<'a> {
     /// Gives each call a `TMPDIR` under `tmp`.
     pub(crate) fn tmp(mut self, tmp: Arc<Tmp>) -> Slots<'a> {
         self.tmp = Some(tmp);
+        self
+    }
+
+    /// Answers its calls' blob requests (`serve::past_blobs`) from `store`, keeping puts in `puts`.
+    pub(crate) fn blobs(mut self, store: Store, puts: crate::serve::Puts) -> Slots<'a> {
+        self.blobs = Some((store, puts));
         self
     }
 
@@ -220,7 +229,8 @@ impl<'a> Slots<'a> {
             stream.send(m).await.map_err(lose)?;
         }
         let done = AtomicBool::new(false);
-        Ok(CallStream { stream, lost, tag, done, actor: false, _permit: permit, _dir: None })
+        let blobs = self.blobs.clone();
+        Ok(CallStream { stream, lost, tag, done, actor: false, blobs, _permit: permit, _dir: None })
     }
 
     /// The first slot from the round-robin start that has room, else a wait on the start slot.
@@ -282,6 +292,7 @@ pub(crate) struct CallStream {
     done: AtomicBool,
     /// An actor stream: only `Mark::End` or a close ends it.
     actor: bool,
+    blobs: Option<(Store, crate::serve::Puts)>,
     _permit: OwnedSemaphorePermit,
     _dir: Option<CallDir>,
 }
@@ -299,7 +310,7 @@ impl CallStream {
             return Ok(None);
         }
         let gone = Error::Transient("the worker closed the call stream before its end".into());
-        match self.stream.recv().await {
+        match crate::serve::past_blobs(&self.stream, self.blobs.as_ref()).await {
             Ok(Some(Msg::Mark(Mark::End))) => (self.done.store(true, Relaxed), Ok(None)).1,
             Ok(Some(m @ Msg::Error { .. })) if !self.actor => (self.done.store(true, Relaxed), Ok(Some(m))).1,
             Ok(Some(m)) => Ok(Some(m)),

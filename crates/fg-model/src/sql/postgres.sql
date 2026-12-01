@@ -123,6 +123,7 @@ CREATE TABLE IF NOT EXISTS ops (
     args TEXT,
     defined_in_job TEXT,
     doc TEXT,
+    returns TEXT,
     defined BIGINT NOT NULL,
     PRIMARY KEY (op_key)
 );

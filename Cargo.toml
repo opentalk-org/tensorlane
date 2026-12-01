@@ -53,7 +53,7 @@ socket2 = { version = "0.6", features = ["all"] }
 sqlx = { version = "0.9", default-features = false, features = ["derive", "postgres", "runtime-tokio", "sqlite-bundled"] }
 tempfile = "3.27"
 thiserror = "2.0.21"
-tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 url = "2.5"
 zstd = "0.13"

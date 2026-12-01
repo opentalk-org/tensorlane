@@ -149,14 +149,23 @@ async fn fragment_rows_carry_addresses_and_cells_without_a_catalog() -> Result<(
     let h = e.2.head_row(e.3).await?.unwrap();
     let (files, recipes) = (e.2.files(e.3, h.version).await?, e.2.recipes(e.3).await?);
     let y = ["y".to_owned()];
-    let only =
-        fragment_rows(&e.1, e.3, h.lance, FileId(16), files.clone(), recipes.clone(), Some(&y)).await?;
+    let only = fragment_rows(
+        &e.1,
+        e.3,
+        h.lance,
+        FileId(16),
+        files.clone(),
+        (recipes.clone(), &Default::default()),
+        Some(&y),
+    )
+    .await?;
     let only: Vec<RecordBatch> = only.try_collect().await?;
     assert_eq!(
         only[0].schema().fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>(),
         ["y", "_rowaddr"]
     );
-    let rows = fragment_rows(&e.1, e.3, h.lance, FileId(16), files, recipes, None).await?;
+    let rows =
+        fragment_rows(&e.1, e.3, h.lance, FileId(16), files, (recipes, &Default::default()), None).await?;
     let rows: Vec<RecordBatch> = rows.try_collect().await?;
     let rows = concat_batches(&rows[0].schema(), &rows)?;
     let names: Vec<String> = rows.schema().fields().iter().map(|f| f.name().clone()).collect();
@@ -172,11 +181,75 @@ async fn a_name_recreated_after_drop_keeps_its_earlier_versions() -> Result<()> 
     let e = Env::new().await;
     e.put(1, &["a"], &[&[1]]).await?;
     let old = e.2.head(e.3).await?.unwrap();
-    e.2.drop_table("t").await?;
+    let edits = vec![e.2.dropped("t").await?];
+    commit_with(&e.1, &e.2, &[], crate::catalog::RoundRecord { edits, ..Default::default() }).await?;
     let t = e.2.create_table("t").await?;
     let f = e.write(t, 2, &["b"], &[&[1]]).await?;
     commit(&e.1, &e.2, &[Change { table: t, files: vec![f], deletes: vec![], job: None }]).await?;
-    assert!(e.2.head(t).await?.unwrap() > old, "the new table's versions continue the name's");
-    assert_eq!((e.2.table_at("t", old).await?, e.2.table_at("t", old + 1).await?), (Some(e.3), Some(t)));
+    let new = e.2.head(t).await?.unwrap();
+    assert!(new > old + 1, "the new table's versions continue the name's, past the drop's own");
+    assert_eq!((e.2.table_at("t", old).await?, e.2.table_at("t", new).await?), (Some(e.3), Some(t)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_placed_table_moves_its_files_and_writes_and_reads_there() -> Result<()> {
+    let e = Env::new().await;
+    e.put(1, &["a"], &[&[1]]).await?;
+    let (other, blocker) = (e.0.dir.path().join("other"), e.0.dir.path().join("c.sqlite"));
+    let refused = crate::placement::open(blocker.join("under").to_str().unwrap()).await;
+    assert!(refused.is_err_and(|e| e.to_string().contains("cannot hold a table")));
+    crate::placement::place(&e.1, &e.2, e.3, other.to_str().unwrap()).await?;
+    e.put(2, &["b"], &[&[2]]).await?;
+    let data = |root: &std::path::Path| {
+        std::fs::read_dir(root.join(format!("tables/{}/data", e.3.0))).map(|d| d.count())
+    };
+    assert_eq!(data(&other).unwrap(), 2, "both fragments live in the table's store");
+    assert_eq!(data(e.0.dir.path()).unwrap(), 0, "the old copies are gone");
+    let batches: Vec<RecordBatch> = scan(&e.1, &e.2, e.3).await?.try_collect().await?;
+    let ids: Vec<_> = batches.iter().flat_map(|b| b.column(0).as_string::<i32>().iter().flatten()).collect();
+    assert_eq!(ids, ["a", "b"]);
+    assert_eq!(crate::placement::placed(&e.2, e.3).await?.as_deref(), other.to_str());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_computed_column_takes_its_ops_declared_type_before_any_cell() -> Result<()> {
+    use arrow_schema::{DataType, Field, Fields};
+    use lance::deps::datafusion::catalog::TableProvider;
+    let e = Env::new().await;
+    e.put(1, &["a"], &[&[1]]).await?;
+    let declared = Field::new(
+        "value",
+        DataType::Struct(Fields::from(vec![Field::new("v", DataType::Int64, true)])),
+        true,
+    );
+    let recipe = fg_model::record::Recipe {
+        table_id: e.3,
+        column_name: "r".into(),
+        op_key: Key([7; 16]),
+        job: None,
+        defined: fg_model::record::Time(0),
+        args: Default::default(),
+        recipe: Key([8; 16]),
+        removed: None,
+    };
+    let op = fg_model::fleet::Op {
+        op_key: Key([7; 16]),
+        name: "f".into(),
+        code_hash: "c".into(),
+        packages: None,
+        reaches: None,
+        init: None,
+        args: None,
+        defined_in_job: None,
+        doc: None,
+        returns: Some(serde_json::to_string(&declared).unwrap()),
+        defined: fg_model::record::Time(0),
+    };
+    e.2.put(&[recipe]).await?;
+    e.2.put(&[op]).await?;
+    let table = crate::overlay::OverlayTable::open(&e.1, &e.2, e.3, None, &[]).await?;
+    assert_eq!(table.schema().field_with_name("r")?.data_type(), declared.data_type(), "no cell stored yet");
     Ok(())
 }
