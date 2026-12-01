@@ -266,7 +266,7 @@ impl Shared {
             return Ok(());
         }
         let edit = self.catalog.viewed(name, definition).await?;
-        crate::blocks::edit(self, vec![edit]).await
+        crate::blocks::defer(self, vec![edit]).await // rides the view's first round
     }
 
     /// `drop cache:<op>` (a name or an op key): retires the live cell runs of each of its keys at a

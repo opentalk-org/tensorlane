@@ -101,7 +101,7 @@ impl Shared {
         let mut out = self.out.lock().unwrap();
         let out = &mut *out;
         if let Some(w) = &mut out.writers[i] {
-            out.flushed.extend(w.push(c)?.into_iter().map(|f| (f, self.columns[i].stage.recipe())));
+            out.flushed.extend(w.push(c)?.into_iter().map(|f| (f, self.columns[i].stage.read())));
         }
         Ok(())
     }
@@ -225,7 +225,7 @@ impl Cell {
             if all {
                 for (w, col) in writers.iter_mut().zip(&shared.columns) {
                     let runs = w.as_mut().map(Writer::round).transpose()?.into_iter().flatten();
-                    flushed.extend(runs.map(|f| (f, col.stage.recipe())));
+                    flushed.extend(runs.map(|f| (f, col.stage.read())));
                 }
             }
             let taken = (std::mem::take(flushed), std::mem::take(errors), std::mem::take(calls));

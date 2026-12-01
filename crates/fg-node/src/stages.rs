@@ -54,7 +54,14 @@ impl Stage {
 
     /// The recipe key of the stage's cells.
     pub(crate) fn recipe(&self) -> Key {
-        keys::recipe_key(&self.op.op_key, &self.constants, &keys::binding(self.params.iter().map(|p| &p.1)))
+        let binding = keys::binding(self.params.iter().map(|p| &p.1));
+        keys::recipe_at(keys::recipe_key(&self.op.op_key, &self.constants, &binding), &self.streams)
+    }
+
+    /// The recipe its cell files carry for their coverage: as read when it reads streams, else none
+    /// (zero: the catalog's).
+    pub(crate) fn read(&self) -> Key {
+        if self.streams.is_empty() { Key::default() } else { self.recipe() }
     }
 
     pub(crate) fn policy(&self) -> Policy {
@@ -106,7 +113,6 @@ pub(crate) fn stages(lease: &Lease, ir: &LeaseIr) -> Result<Vec<Stage>> {
             (st.coverage, st.cache) = (vec![], vec![]); // `refresh=`: every row is called again
         }
         st.streams = streams(lease, &st.params)?;
-        st.coverage.retain(|_| st.streams.is_empty()); // its fragments' files are not all it read
         let workers = lease.env.workers.iter().find(|w| w.ops.iter().any(|l| l.op == op.name));
         st.slots = workers.map_or(1, |w| w.count.max(1) as usize);
         stages.push(st);
@@ -174,8 +180,8 @@ const HIT_BUDGET: usize = 64 << 20;
 /// The fragments where every row has a cell of the stage's recipe (or a kept one).
 pub(crate) fn covered(stage: &Stage) -> BTreeSet<FileId> {
     let binding = keys::binding(stage.params.iter().map(|p| &p.1));
-    let recipes: Vec<Key> =
-        stage.keys.iter().map(|k| keys::recipe_key(k, &stage.constants, &binding)).collect();
+    let recipe = |k: &Key| keys::recipe_at(keys::recipe_key(k, &stage.constants, &binding), &stage.streams);
+    let recipes: Vec<Key> = stage.keys.iter().map(recipe).collect();
     let ours = |c: &&Coverage| c.column_name == stage.column && recipes.contains(&c.recipe);
     let fragment = |n: &str| match n.parse() {
         Ok(FileName::Fragment(id)) => Some(id),

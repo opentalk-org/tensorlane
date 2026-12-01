@@ -74,13 +74,14 @@ fn seed_derivation_matches_golden_vectors() {
 #[test]
 fn derived_keys_match_golden_vectors() {
     let derived = golden("derive");
-    assert_eq!(derived.len(), 11);
+    assert_eq!(derived.len(), 12);
     for (i, line) in &derived {
         let a: Vec<&str> = i["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
         let n = |s: &str| s.parse::<u64>().unwrap();
         let got = match i["fn"].as_str().unwrap() {
             "recipe" => recipe_key(&a[0].parse().unwrap(), &hex(&i["args"][1]), &[]),
             "stream" => stream_key(TableId(n(a[0])), Some(a[1]).filter(|c| !c.is_empty())),
+            "recipe_at" => recipe_at(a[0].parse().unwrap(), &[a[1].parse().unwrap()]),
             "stream_at" => stream_key_at(TableId(n(a[0])), Some(a[1]).filter(|c| !c.is_empty()), n(a[2])),
             "bucket" => bucket_key(&a[0].parse().unwrap(), n(a[1]) as u32),
             "group" => group_key(&a[0].parse().unwrap(), n(a[1]) as u32),

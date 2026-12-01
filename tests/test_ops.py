@@ -160,7 +160,7 @@ def test_tensors_flow_between_ops_and_out_to_sql(p):
     t["viewed"] = fg.op(array_is_read_only_view)(t.arr)
     t["ten"] = fg.op(make_tensor)(t.x)
     t["summed"] = fg.op(tensor_sum)(t.ten)
-    assert p.run(t).wait(10).status == "succeeded"
+    assert p.run(t).wait(60).status == "succeeded"  # two workers import torch: 1-4 s each under load
     assert p.get(t.viewed) == [True] * 3
     assert p.get(t.summed) == [0.0, 4.0, 8.0]
     assert all(isinstance(v, torch.Tensor) for v in p.get(t.ten))

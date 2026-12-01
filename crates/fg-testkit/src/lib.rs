@@ -83,20 +83,21 @@ impl FaultStore {
         F: Future<Output = Result<T>>,
         R: FnOnce(&T) -> Range<u64>,
     {
-        let rule = self.rule(op, path);
+        let mut rule = self.rule(op, path);
+        if rule == Some(Action::Block) {
+            // Held until its rule changes, then the new rule applies: a held request can fail.
+            self.s.blocked.fetch_add(1, SeqCst);
+            while rule == Some(Action::Block) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                rule = self.rule(op, path);
+            }
+            self.s.blocked.fetch_sub(1, SeqCst);
+        }
         let (store, source, p) = ("S3", format!("injected {rule:?}").into(), path.to_string());
         let error = match rule {
-            None => None,
+            None | Some(Action::Block) => None,
             Some(Action::Delay(d)) => {
                 tokio::time::sleep(d).await;
-                None
-            }
-            Some(Action::Block) => {
-                self.s.blocked.fetch_add(1, SeqCst);
-                while self.rule(op, path) == Some(Action::Block) {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-                self.s.blocked.fetch_sub(1, SeqCst);
                 None
             }
             Some(Action::Unavailable) => Some(Error::Generic { store, source }),

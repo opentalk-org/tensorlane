@@ -14,6 +14,7 @@ use crate::expand::Spec;
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{RecordBatch, UInt32Array};
+use fg_logic::keys;
 use fg_model::formats::CellRun;
 use fg_model::ids::{FileId, Key, Pos, PosRange, TableId};
 use fg_model::lease::Lease;
@@ -55,11 +56,10 @@ impl Reuse {
         let op = spec.op.op_key;
         let kept = lease.state.keeps.iter().filter(|k| k.0 == op).flat_map(|k| k.1.iter().copied());
         let binding = fg_logic::keys::binding(spec.params.iter().map(|p| &p.1));
-        let recipe = |k: Key| fg_logic::keys::recipe_key(&k, &spec.constants, &binding);
+        let recipe = |k: Key| keys::recipe_at(keys::recipe_key(&k, &spec.constants, &binding), &spec.streams);
         let accepted: BTreeSet<Key> = std::iter::once(op).chain(kept).map(recipe).collect();
         let mine =
             lease.state.coverage.iter().filter(|c| c.table_id == spec.over && c.column_name == spec.name);
-        let mine = mine.filter(|_| spec.streams.is_empty()); // its fragments are not all it read
         let at = |c: &fg_model::record::Coverage| c.files_read.strip_prefix('v').and_then(|v| v.parse().ok());
         let covered =
             mine.filter_map(|c| Some((c.fragment, (at(c)?, accepted.contains(&c.recipe))))).collect();
@@ -90,7 +90,7 @@ impl Reuse {
         !again && self.covered.get(&file).is_some_and(|c| c.1)
     }
 
-    /// Once, at the first input: the child ranges of parents deleted since their fragment was
+    /// Once (`Expand::sweep`): the child ranges of parents deleted since their fragment was
     /// expanded, under `rank`; a fragment whose read columns moved since is expanded again.
     pub(crate) async fn deleted(
         &mut self,

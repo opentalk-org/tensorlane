@@ -133,6 +133,11 @@ async fn coverage_rules() -> Result<()> {
     let sampled = coverage(e.3, &f, 3, key(1), Some("sample(0.1, seed=7)")).unwrap();
     let provenance = (sampled.files_read.as_str(), sampled.sample.as_deref());
     assert_eq!(provenance, ("f16", Some("sample(0.1, seed=7)")));
+    let mut read = f.clone();
+    if let FileKind::Cells { recipe, .. } = &mut read.kind {
+        *recipe = Some(key(9)); // its writer read a stream (K19)
+    }
+    assert_eq!(coverage(e.3, &read, 3, key(1), None).unwrap().recipe, key(9), "the recipe as read");
     Ok(())
 }
 

@@ -29,7 +29,10 @@ impl Range {
         let skip = below(self.seen.get(&input));
         if skip > below(self.chain.after().get(&input)) && !self.replayed.contains(&input) {
             let table = &self.spec.streams[input as usize].table;
-            return Err(Error::Invalid(format!("rows of {table} reached the chain out of _pos order")));
+            let (at, seen) = (&pos[0], &self.seen[&input]);
+            return Err(Error::Invalid(format!(
+                "rows of {table} reached the chain out of _pos order: {at:?} after {seen:?}"
+            )));
         }
         if let Some(last) = pos.last().filter(|_| skip < pos.len()) {
             self.seen.insert(input, last.clone());

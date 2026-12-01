@@ -327,7 +327,6 @@ def main() -> None:
     from fieldgraph import _native
 
     detach_stdin()
-    blob.use_bundle(os.environ.get("FG_BUNDLE"))  # a node before Call.bundle; dropped after the rebuild
     link = _native.worker_link()
 
     def accept():

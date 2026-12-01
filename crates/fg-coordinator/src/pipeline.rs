@@ -10,7 +10,6 @@
 
 use crate::Shared;
 use crate::intake::Pending;
-use crate::round::Locks;
 use crate::validate::{At, Hits, Stored};
 use fg_model::ids::{JobId, Key, RowAddr, TableId};
 use fg_model::{Error, Result};
@@ -217,3 +216,42 @@ pub(crate) async fn commit<'a>(
         Err(e) => Err(crate::blocks::unstage(&s.blocks, mine, e).await),
     }
 }
+
+/// The tables and files of rounds in flight.
+#[derive(Default)]
+pub struct Flight {
+    /// Each table's rounds in flight.
+    pub tables: BTreeMap<TableId, usize>,
+    pub files: BTreeSet<fg_model::ids::FileId>,
+    /// The tables in flight a round may still take (`pipeline::Links::open`).
+    pub open: BTreeSet<TableId>,
+}
+
+/// Locks tables for commits: one committer per table, rounds and edits alike.
+#[derive(Default)]
+pub struct Locks(Mutex<std::collections::HashMap<TableId, std::sync::Arc<tokio::sync::Mutex<()>>>>);
+
+impl Locks {
+    pub async fn lock(&self, tables: impl IntoIterator<Item = TableId>) -> Vec<OwnedMutexGuard<()>> {
+        let tables: BTreeSet<TableId> = tables.into_iter().collect();
+        let mut guards = vec![];
+        for t in tables {
+            let lock = self.0.lock().unwrap().entry(t).or_default().clone();
+            guards.push(lock.lock_owned().await);
+        }
+        guards
+    }
+    /// The references to `t`'s lock: the map's, plus one per holder or waiter.
+    pub fn holders(&self, t: TableId) -> usize {
+        self.0.lock().unwrap().get(&t).map_or(0, std::sync::Arc::strong_count)
+    }
+}
+
+/// A round's place on its tables' chains: its tickets, the bases it builds on, the locks it took
+/// itself (a chain it starts keeps them), and whether a later round may build on it.
+pub(crate) type Chain<'a> =
+    (&'a mut Tickets, &'a fg_store::tables::Bases, &'a mut BTreeMap<TableId, OwnedMutexGuard<()>>, bool);
+
+#[cfg(test)]
+#[path = "tests/pipeline.rs"]
+mod tests;

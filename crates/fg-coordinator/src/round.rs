@@ -18,17 +18,17 @@
 
 use crate::Shared;
 use crate::intake::{Intake, Pending, StreamId};
+pub use crate::pipeline::Flight;
 use crate::validate::{self, landed, provides, value_type};
 use arrow_schema::Schema;
 use fg_logic::commit;
 use fg_model::Result;
-use fg_model::ids::{FileId, JobId, RowAddr, TableId};
+use fg_model::ids::{FileId, JobId, Key, RowAddr, TableId};
 use fg_model::wire::{DataFile, Part, Round};
 use fg_store::tables::{self, Change, FileKind, FileRef};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, OwnedMutexGuard};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Trigger {
@@ -50,16 +50,6 @@ pub fn trigger(part: &Part, pending: u64, window: u64) -> Option<Trigger> {
 /// Why a round runs now: what was asked, or the interval since the last round.
 pub fn due(asked: Option<Trigger>, since_last: Duration, interval: Duration) -> Option<Trigger> {
     asked.or((since_last >= interval).then_some(Trigger::Interval))
-}
-
-/// The tables and files of rounds in flight.
-#[derive(Default)]
-pub struct Flight {
-    /// Each table's rounds in flight.
-    pub tables: BTreeMap<TableId, usize>,
-    pub files: BTreeSet<FileId>,
-    /// The tables in flight a round may still take (`pipeline::Links::open`).
-    pub open: BTreeSet<TableId>,
 }
 
 /// The parts to take from each stream: `(stream, count)`, in stream order.
@@ -101,7 +91,8 @@ fn change(s: &Shared, table: TableId, parts: &[(JobId, &Part)], upserts: &[RowAd
         }
         for c in &p.cells {
             let (fragment, column, op_key, failed) = (c.fragment, c.column.clone(), c.op_key, c.failed);
-            let kind = FileKind::Cells { fragment, column, op_key, failed, whole: c.whole };
+            let recipe = Some(c.recipe).filter(|k| *k != Key::default()); // as read (K19)
+            let kind = FileKind::Cells { fragment, column, op_key, failed, whole: c.whole, recipe };
             let schema = Arc::new(Schema::new(vec![value_type(&c.column, &c.value_type)?]));
             let (id, path, tail, rows, size) =
                 (c.id, path(format!("c{}", c.id.0)), c.tail.clone(), c.rows, c.size);
@@ -127,26 +118,6 @@ pub(crate) fn fragment(s: &Shared, table: TableId, f: &DataFile) -> Result<FileR
     );
     let (extra, rows, size) = (f.extra.clone(), f.rows, f.size);
     Ok(FileRef { id, kind, path, tail, extra, rows, size, schema })
-}
-
-/// Locks tables for commits: one committer per table, rounds and edits alike.
-#[derive(Default)]
-pub struct Locks(std::sync::Mutex<HashMap<TableId, Arc<Mutex<()>>>>);
-
-impl Locks {
-    pub async fn lock(&self, tables: impl IntoIterator<Item = TableId>) -> Vec<OwnedMutexGuard<()>> {
-        let tables: BTreeSet<TableId> = tables.into_iter().collect();
-        let mut guards = vec![];
-        for t in tables {
-            let lock = self.0.lock().unwrap().entry(t).or_default().clone();
-            guards.push(lock.lock_owned().await);
-        }
-        guards
-    }
-    /// The references to `t`'s lock: the map's, plus one per holder or waiter.
-    pub fn holders(&self, t: TableId) -> usize {
-        self.0.lock().unwrap().get(&t).map_or(0, Arc::strong_count)
-    }
 }
 
 /// Takes the closure from the intake and marks it in flight, with its tickets on the chains of
@@ -313,22 +284,13 @@ async fn refuse(s: &Shared, id: StreamId, seqs: Vec<u64>, why: &str, cast: &vali
     }
 }
 
-/// A round's place on its tables' chains: its tickets, the bases it builds on, the locks it took
-/// itself (a chain it starts keeps them), and whether a later round may build on it.
-type Chain<'a> = (
-    &'a mut crate::pipeline::Tickets,
-    &'a fg_store::tables::Bases,
-    &'a mut BTreeMap<TableId, tokio::sync::OwnedMutexGuard<()>>,
-    bool,
-);
-
 /// Commits the kept parts and the round's failure records in one commit; returns the tables.
 async fn commit_parts(
     s: &Shared,
     kept: &[(StreamId, Vec<Pending>)],
     jobs: &HashMap<StreamId, JobId>,
     deletes: &BTreeMap<TableId, Vec<RowAddr>>,
-    (tickets, bases, guards, open): Chain<'_>,
+    (tickets, bases, guards, open): crate::pipeline::Chain<'_>,
 ) -> Result<BTreeMap<TableId, u64>> {
     let (mut by_table, (retired, deletes, links)) =
         (BTreeMap::<TableId, Vec<(JobId, &Part)>>::new(), s.compactions(kept, deletes).await?);

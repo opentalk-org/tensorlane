@@ -271,3 +271,27 @@ async fn a_rounds_yields_append_to_one_fragment() {
     let [file] = &next(&s).await.files[..] else { panic!("one fragment per table per round, not per yield") };
     assert_eq!((first, file.id, file.rows), (0, f, 3));
 }
+
+#[tokio::test]
+async fn a_round_of_several_tables_starts_every_tables_put_before_waiting_on_any() {
+    let ((mut p, _coordinator, node), s) = (publisher().await, fg_testkit::TempStore::default());
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    let sibling =
+        Publisher::new(GenId(1), TableId(4), node.open("publish/1/4").await.unwrap(), p.outbox.sibling());
+    p.siblings.push(sibling);
+    s.faults.inject(fg_testkit::Op::Put, "", fg_testkit::Action::Block);
+    for i in 0..2 {
+        let id: ArrayRef = Arc::new(StringArray::from(vec![format!("r{i}")]));
+        let rows = RecordBatch::try_from_iter([
+            ("_id", id),
+            ("_pos", Arc::new(Pos::to_arrow(&[Pos(vec![i])])) as _),
+        ]);
+        let to = if i == 0 { &mut p } else { &mut p.siblings[0] };
+        to.append(&store, &rows.unwrap()).await.unwrap();
+    }
+    let round = tokio::spawn(async move { p.publish_all(Round::Now).await.map(|_| p) });
+    let soon = std::time::Duration::from_secs(5);
+    fg_testkit::eventually(soon, async || s.faults.blocked() == 2).await; // a loop's policy and samples
+    s.faults.clear("");
+    drop(round);
+}

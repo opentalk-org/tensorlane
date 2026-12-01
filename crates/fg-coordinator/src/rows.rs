@@ -111,7 +111,11 @@ impl crate::Shared {
     fn carry(&self, hash: &str, data: &[u8], stored: bool) -> bool {
         let mut carried = self.carried.lock().unwrap();
         if data.len() <= 1 << 20 && !carried.iter().any(|(h, ..)| h == hash) {
-            carried.truncate(CARRIED - 1);
+            while carried.len() >= CARRIED
+                && let Some(i) = carried.iter().rposition(|c| c.3 == Pack::Stored)
+            {
+                carried.remove(i); // an owed one stays: no pack holds it yet
+            }
             carried.push_front((hash.to_owned(), data.to_vec(), Default::default(), Pack::Owed(None)));
         }
         for (.., pack) in carried.iter_mut().filter(|(h, ..)| h == hash) {
@@ -125,8 +129,9 @@ impl crate::Shared {
     }
 
     /// The bytes of blob `hash` for lease `g` on node `to`: to put as its pack when it is owed and
-    /// no other live lease owes it, else once per node, when this coordinator holds them.
-    pub(crate) fn carried(&self, hash: &str, to: u64, g: GenId) -> Option<wire::Carried> {
+    /// no other live lease owes it, else for every lease until the lease names where it is
+    /// (`located`), then once per node.
+    pub(crate) fn carried(&self, hash: &str, to: u64, g: GenId, located: bool) -> Option<wire::Carried> {
         let mut carried = self.carried.lock().unwrap();
         let (_, bytes, sent, pack) = carried.iter_mut().find(|(h, ..)| h == hash)?;
         let live = |o: GenId| o != g && self.fleet.lock().unwrap().leases.contains_key(&o);
@@ -136,7 +141,7 @@ impl crate::Shared {
             (*owner, _) = (Some(g), sent.insert(to));
             return Some(wire::Carried::Put(Base64(bytes.clone())));
         }
-        sent.insert(to).then(|| wire::Carried::Read(Base64(bytes.clone())))
+        (sent.insert(to) || !located).then(|| wire::Carried::Read(Base64(bytes.clone())))
     }
 
     /// Stores bundle `hash` if still owed (its job ends with no lease that put it): run history

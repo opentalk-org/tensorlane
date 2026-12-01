@@ -109,7 +109,7 @@ def test_store_lost_mid_job_fails_the_job_with_the_reason(s3, capsys):
     t["d"] = fg.op(slow_double)(t.x)
     job = p.run(t.d)
     s3.server.shutdown()  # the store goes away while the call runs
-    assert job.wait(120).status == "failed"
+    assert job.wait(30).status == "failed", "a lost store fails the job within its retry deadline"
     # fg.errors lives in the lost store: the reason reaches the client's stderr (pyi Job.wait).
     err = capsys.readouterr().err
     assert f"job {job.id} failed" in err and "S3" in err, err

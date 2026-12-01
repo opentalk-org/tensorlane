@@ -1,6 +1,7 @@
 use super::*;
 use crate::catalog::Catalog;
-use crate::commit::{Bases, commit};
+use crate::commit::commit;
+use crate::stage::{Bases, stage};
 use arrow_array::{Int64Array, StringArray, cast::AsArray, types::Int64Type, types::UInt64Type};
 use fg_model::ids::{Key, Pos, RowAddr};
 use fg_testkit::TempStore;
@@ -355,7 +356,7 @@ async fn a_round_staged_on_the_previous_rounds_bases_lands_first_and_records_aft
     e.put(16, &["a"], &[&[1]]).await?;
     let head = e.2.head(e.3).await?.expect("a head");
     let change = |f| vec![Change { table: e.3, files: vec![f], deletes: vec![], job: None }];
-    let mut one = crate::commit::stage(
+    let mut one = stage(
         &e.1,
         &e.2,
         &change(e.write(e.3, 17, &["b"], &[&[2]]).await?),
@@ -364,14 +365,9 @@ async fn a_round_staged_on_the_previous_rounds_bases_lands_first_and_records_aft
     )
     .await?;
     let bases = one.bases(&e.2, &Bases::new()).await?;
-    let mut two = crate::commit::stage(
-        &e.1,
-        &e.2,
-        &change(e.write(e.3, 18, &["c"], &[&[3]]).await?),
-        Default::default(),
-        &bases,
-    )
-    .await?;
+    let mut two =
+        stage(&e.1, &e.2, &change(e.write(e.3, 18, &["c"], &[&[3]]).await?), Default::default(), &bases)
+            .await?;
     two.land(&e.1).await?;
     one.land(&e.1).await?;
     one.record(&e.1, &e.2).await?;

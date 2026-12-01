@@ -81,7 +81,7 @@ fn a_stage_is_covered_only_while_what_it_read_is_current() {
 }
 
 #[test]
-fn a_stage_reading_a_stream_keys_on_its_version_and_skips_no_fragment() {
+fn a_stage_reading_a_stream_keys_its_cells_and_coverage_on_its_version() {
     let op = OpSpec::new("f", Key([7; 16]), "t", "f");
     let mut g = GraphSpec::default();
     g.column("t", "y", &op, &["x"]);
@@ -93,9 +93,10 @@ fn a_stage_reading_a_stream_keys_on_its_version_and_skips_no_fragment() {
     assert!(stages(&lease, &ir).is_err(), "a stream the lease has no head of");
     let at = |lease: &mut Lease, v| {
         lease.heads = vec![("u".into(), TableId(2), Some(v))];
-        stages(lease, &ir).unwrap().remove(0).streams
+        stages(lease, &ir).unwrap().remove(0)
     };
     let (v3, v4) = (at(&mut lease, 3), at(&mut lease, 4));
-    assert_eq!(v3, [keys::stream_key_at(TableId(2), Some("v"), 3)]);
-    assert_ne!(v3, v4, "a change of the stream changes every cell key");
+    assert_eq!(v3.streams, [keys::stream_key_at(TableId(2), Some("v"), 3)]);
+    assert_ne!(v3.streams, v4.streams, "a change of the stream changes every cell key");
+    assert_ne!(v3.recipe(), v4.recipe(), "and the recipe its coverage holds");
 }

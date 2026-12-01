@@ -32,6 +32,7 @@ pub mod serve;
 pub mod snapshot;
 pub mod sql;
 mod sqltext;
+mod stage;
 pub mod system;
 pub mod tables;
 mod versions;

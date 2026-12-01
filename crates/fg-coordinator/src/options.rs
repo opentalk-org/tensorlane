@@ -110,11 +110,11 @@ pub(crate) async fn unchanged(
 ) -> Result<bool> {
     let (mut columns, mut rows_ops, mut emptied) = (vec![], 0, false);
     for name in names {
-        let (rows, op, constants, over, params) = match (name, graph.nodes.get(name)) {
+        let (rows, op, constants, over, params, node) = match (name, graph.nodes.get(name)) {
             (
                 Name::Rows(rows),
                 Some(n @ Node::Rows { op, constants, over: Some(over), by: None, params, .. }),
-            ) if n.streams().is_empty() => (rows, op, constants, over, params),
+            ) => (rows, op, constants, over, params, n),
             (Name::Writer { source, .. }, _) if names.contains(&Name::Rows(source.clone())) => continue,
             (Name::Rows(_), Some(node @ Node::Rows { op, over: None, by: None, .. })) => {
                 // A loop member's chain is under its own table; it reads the other members' as they grow.
@@ -134,8 +134,11 @@ pub(crate) async fn unchanged(
                 continue;
             }
             (Name::Column { .. }, Some(Node::Column { .. })) => {
-                columns
-                    .extend(crate::facts::columns_of(graph, std::slice::from_ref(name)).unwrap_or_default());
+                columns.extend(
+                    crate::facts::read_at(catalog, graph, std::slice::from_ref(name))
+                        .await?
+                        .unwrap_or_default(),
+                );
                 continue;
             }
             _ => return Ok(false),
@@ -148,7 +151,10 @@ pub(crate) async fn unchanged(
         let Some(&(_, lance)) = lance.first() else { return Ok(false) };
         let kept = catalog.keeps(op.op_key).await?;
         let binding = fg_logic::keys::binding(params.values());
-        let recipe = |k: &Key| fg_logic::keys::recipe_key(k, &constants.0, &binding);
+        let Some(streams) = crate::facts::streams_at(catalog, node).await? else { return Ok(false) };
+        let recipe = |k: &Key| {
+            fg_logic::keys::recipe_at(fg_logic::keys::recipe_key(k, &constants.0, &binding), &streams)
+        };
         let accepted: Vec<Key> = std::iter::once(&op.op_key).chain(&kept).map(recipe).collect();
         let (coverage, at) = (catalog.coverage(input).await?, format!("v{lance}"));
         let done = |f: &FileId| {
@@ -231,9 +237,8 @@ pub(crate) async fn stored_recipes(catalog: &Catalog, submit: &Submit) -> Result
     for (name, table, column) in missing {
         let undefined = || Error::Invalid(format!("column {table}.{column} has no recipe to run"));
         let t = catalog.table_id(&table).await?.ok_or_else(undefined)?;
-        let recipe = catalog.recipes(t).await?.into_iter().find(|r| r.column_name == column);
-        let job =
-            catalog.job(recipe.and_then(|r| r.job).ok_or_else(undefined)?).await?.ok_or_else(undefined)?;
+        let job = catalog.recipes(t).await?.into_iter().find(|r| r.column_name == column).and_then(|r| r.job);
+        let job = catalog.job(job.ok_or_else(undefined)?).await?.ok_or_else(undefined)?;
         let node = GraphSpec::decode(job.ir.as_deref().unwrap_or_default().as_bytes())?.nodes.remove(&name);
         graph.nodes.insert(name, node.ok_or_else(undefined)?);
         if bundle.get_or_insert_with(|| job.bundle.clone()) != &job.bundle {
@@ -346,7 +351,7 @@ impl crate::Shared {
         if unchanged(&self.catalog, &plan.graph, (t, names), run).await? {
             return Ok(true);
         }
-        let columns = crate::facts::columns_of(&plan.graph, names);
+        let columns = crate::facts::read_at(&self.catalog, &plan.graph, names).await?;
         let head = heads.iter().find(|h| h.1 == t).and_then(|h| h.2);
         let (Some(columns), Some(head)) = (columns, head) else { return Ok(false) };
         let files = self.catalog.files(t, head).await?;

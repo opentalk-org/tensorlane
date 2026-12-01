@@ -92,10 +92,21 @@ async fn a_run_bundle_no_pack_holds_is_put_by_the_lease_it_rides_not_by_the_run(
     c.0.put_bundle(&[rows]).await.unwrap();
     let puts = store.faults.take_requests().into_iter().filter(|r| r.op == fg_testkit::Op::Put).count();
     assert_eq!(puts, 0, "the run PUTs no pack: its first lease does, beside its first files");
-    assert!(matches!(c.0.carried(&hash, 1, GenId(1)), Some(Carried::Put(b)) if b.0 == bytes));
+    assert!(matches!(c.0.carried(&hash, 1, GenId(1), false), Some(Carried::Put(b)) if b.0 == bytes));
+    // Parallel jobs: a second lease on the same node before the pack has a location carries the
+    // bytes too, or its node may start it before the first one's copy exists.
+    let lease = fg_model::lease::Lease::new(
+        JobId(1),
+        GenId(1),
+        TableId(7),
+        fg_model::wire::Work::Graph(vec![]),
+        0..1,
+    );
+    c.0.fleet.lock().unwrap().leases.insert(GenId(1), crate::leases::Held { node: 1, stream: None, lease });
+    assert!(matches!(c.0.carried(&hash, 1, GenId(4), false), Some(Carried::Read(_))), "no location yet");
     c.0.bundle_stored(GenId(1));
-    assert!(matches!(c.0.carried(&hash, 2, GenId(2)), Some(Carried::Read(_))), "stored: read only");
-    assert!(c.0.carried(&hash, 2, GenId(3)).is_none(), "once per node");
+    assert!(matches!(c.0.carried(&hash, 2, GenId(2), true), Some(Carried::Read(_))), "stored: read only");
+    assert!(c.0.carried(&hash, 2, GenId(3), true).is_none(), "located: once per node");
 }
 
 #[tokio::test]

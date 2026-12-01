@@ -292,7 +292,7 @@ def test_row_plus_stream_reads_the_stream_per_row(p):
     ok(p.run(t.n))
     assert p.get(t.n) == [2, 3, 4]
     read = ok(p.run(t.n)).progress().to_pylist()
-    assert sum(r["done"] + r["cached"] + r["failed"] for r in read) == 0, f"unchanged: reads nothing {read}"
+    assert all(r["rows_in"] == r["cached"] == r["done"] == 0 for r in read), f"no lease: {read}"
     u.append([{"id": "9", "y": 0}])  # each row read all of u: its coverage holds u's version (K19)
     ok(p.run(t.n))
     assert p.get(t.n) == [3, 4, 5], "a change of the stream recomputes the rows that read it"

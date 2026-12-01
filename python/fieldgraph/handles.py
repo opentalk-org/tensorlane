@@ -209,7 +209,7 @@ class Actor:
         self._project, self._name, self._op, self._idle = project, name, op, idle
         self._sent: list[Future] = []  # since the last stop
         self._bundle: tuple[str, Any] | None = None
-        self._lock, self._timer, self._watching = threading.RLock(), None, False
+        self._lock, self._called, self._watching = threading.RLock(), threading.Event(), False
 
     def __getattr__(self, method: str) -> Callable[..., "Future"]:
         if method.startswith("_") or not callable(getattr(self._op.fn, method, None)):
@@ -232,6 +232,7 @@ class Actor:
                     self._name, graph, method, row, self._idle, blobs, workers
                 )
                 self._sent.append(Future(self._project, reply, method))
+                self._prune()
                 self._idle_after()
                 return self._sent[-1]
 
@@ -259,37 +260,56 @@ class Actor:
         done = [i for i, f in enumerate(self._sent) if f._done and isinstance(f._done[0], state)]
         return self._sent[done[-1] + 1 if done else 0 :]
 
+    def _prune(self) -> None:
+        """Drops the answered calls `stop` no longer needs, so a long-lived handle stays small: all
+        but the last, or with `resume=` those before the last answered checkpoint. Calls answer in
+        order, so the scan ends at the first one still running."""
+        from fieldgraph.worker import _resume_type
+
+        state, cut = self._op.resume and _resume_type(self._op), 0
+        for i, f in enumerate(self._sent[:-1]):
+            try:
+                f.result(0)
+            except TimeoutError:
+                break
+            except Exception:  # noqa: BLE001, S110 (a raised call is answered too)
+                pass
+            if not state or (f._done and isinstance(f._done[0], state)):
+                cut = i + (not state)
+        del self._sent[:cut]
+
     def _stop(self) -> None:
         if self._sent:
             self._project._rt.actor_stop(self._name)
             self._sent = []
 
     def _idle_after(self) -> None:
-        """Stops the actor `idle` s after its last call is answered (one waiting thread)."""
-        if self._timer is not None:
-            self._timer.cancel()
-        if self._idle is None or self._watching:
+        """Stops the actor `idle` s after its last call is answered: one thread watches while calls
+        keep coming, and leaves once the actor stopped or a call after the last checkpoint keeps it."""
+        if self._idle is None:
+            return
+        self._called.set()
+        if self._watching:
             return
         self._watching = True
 
-        def check(last: "Future") -> None:
-            with self._lock:
-                if self._sent[-1:] == [last] and not self._unsaved():
-                    self._stop()
-
-        def answered() -> None:
+        def watch() -> None:
             while True:
                 with self._lock:
-                    last = self._sent[-1] if self._sent else None
+                    last, _ = self._sent[-1] if self._sent else None, self._called.clear()
                 with contextlib.suppress(Exception):  # a raised call is answered too
                     last is None or last.result()
+                if self._called.wait(self._idle):
+                    continue  # a call came within `idle`
                 with self._lock:
-                    if self._sent[-1:] in ([], [last]):  # no call came meanwhile
-                        self._watching, self._timer = False, threading.Timer(self._idle, check, (last,))
-                        self._timer.daemon = True
-                        return self._timer.start()
+                    if self._called.is_set():
+                        continue
+                    if self._sent[-1:] in ([], [last]) and not self._unsaved():
+                        self._stop()
+                    self._watching = False
+                    return
 
-        threading.Thread(target=answered, daemon=True).start()
+        threading.Thread(target=watch, daemon=True).start()
 
     def __enter__(self) -> Self:
         return self

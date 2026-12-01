@@ -269,7 +269,7 @@ pub async fn rename_field(
     }
     let op = lance::dataset::transaction::Operation::Project { schema, preserves_nullability: true };
     let base = object_store::path::Path::from(store.table_path(t));
-    Ok(crate::lancefile::put_manifest(
+    Ok(crate::stage::put_manifest(
         store,
         &base,
         lance::dataset::transaction::Transaction::new(m.version, op, None),
@@ -309,7 +309,7 @@ pub async fn retype(
     let op = lance::dataset::transaction::Operation::Project { schema, preserves_nullability: true };
     let base = object_store::path::Path::from(store.table_path(t));
     let tx = lance::dataset::transaction::Transaction::new(m.version, op, None);
-    Ok(crate::lancefile::put_manifest(store, &base, tx, Some(&m), None, &[]).await?.version)
+    Ok(crate::stage::put_manifest(store, &base, tx, Some(&m), None, &[]).await?.version)
 }
 
 /// Moves one cell of `column` from the deleted row `from` to row `to` of the re-inserted rows.

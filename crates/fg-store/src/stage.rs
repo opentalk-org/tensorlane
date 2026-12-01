@@ -1,0 +1,222 @@
+//! A commit round's manifests, staged: built over the heads the round before it leaves (`Bases`),
+//! written by plain PUT with no transaction file (`land`), then made visible in one catalog
+//! transaction (`record`). `commit::commit_with` runs the three in turn; a pipelined round
+//! (fg-coordinator `pipeline`) builds on the round before it while that one lands.
+
+use crate::Ctx;
+use crate::catalog::{Catalog, RoundRecord};
+use crate::commit::{Change, retired_packs, step};
+use crate::objstore::Store;
+use crate::reconcile::CatalogEdit;
+use crate::tables::FileKind;
+use fg_model::ids::{FileId, TableId};
+use fg_model::record::{File, Head};
+use fg_model::{Error, Result};
+use futures::future::try_join_all;
+use lance::table::format::Manifest;
+use lance_table::io::commit::{CommitHandler, ManifestNamingScheme};
+use object_store::path::Path;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// What a round builds a table's version on instead of its catalog head: the head the round before
+/// it leaves (`Staged::bases`), whose manifest may not have landed yet.
+#[derive(Clone, Debug)]
+pub struct Base {
+    pub head: Head,
+    pub manifest: Arc<Manifest>,
+    /// The table's live files at `head`.
+    pub files: Vec<File>,
+}
+
+pub type Bases = BTreeMap<TableId, Base>;
+
+/// A round built and not yet visible: `land` writes its manifests, then `record` moves every head
+/// in one catalog transaction.
+pub struct Staged {
+    record: RoundRecord,
+    tables: Vec<Table>,
+    written: Vec<(TableId, Arc<Manifest>)>,
+}
+
+/// A changed table of a staged round: the manifest it built on, then its widened one and its own
+/// (built, not yet written).
+type Table = (TableId, Option<Arc<Manifest>>, [Option<Built>; 2]);
+
+impl Staged {
+    /// The heads this round leaves, for the next round to build on before this one lands; `before`
+    /// are the bases this round built on.
+    pub async fn bases(&self, catalog: &Catalog, before: &Bases) -> Result<Bases> {
+        let mut out = Bases::new();
+        let new = &self.record.advances[self.record.advances.len() - self.tables.len()..];
+        for (a, (t, old, built)) in new.iter().zip(&self.tables) {
+            let manifest = match &built[1] {
+                Some(b) => Arc::new(b.0.clone()),
+                None => old.clone().ok_or_else(|| Error::Invalid(format!("table {} has no head", t.0)))?,
+            };
+            let files = match (before.get(t), a.from) {
+                (Some(b), _) => b.files.clone(),
+                (None, Some(v)) => catalog.files(*t, v).await?,
+                (None, None) => vec![],
+            };
+            let gone: std::collections::BTreeSet<FileId> =
+                self.record.retired.iter().filter(|r| r.0 == *t).map(|r| r.1).collect();
+            let live = files.into_iter().filter(|f| !gone.contains(&f.id) && !gone.contains(&f.fragment));
+            let files = live.chain(a.files.iter().cloned()).collect();
+            let head = Head { table_id: *t, version: a.to, lance: manifest.version };
+            out.insert(*t, Base { head, manifest, files });
+        }
+        Ok(out)
+    }
+
+    /// Writes the round's manifests, in parallel; a retry overwrites those that landed.
+    pub async fn land(&mut self, store: &Store) -> Result<()> {
+        let built = self
+            .tables
+            .iter()
+            .flat_map(|(t, _, b)| b.iter().enumerate().filter_map(|(i, b)| Some((*t, i, b.clone()?))));
+        let write = |(t, i, b): (TableId, usize, Built)| async move {
+            let m = crate::stage::write_manifest(store, &Path::from(store.table_path(t)), b).await?;
+            Ok::<_, Error>((i == 1).then(|| (t, Arc::new(m))))
+        };
+        self.written = try_join_all(built.map(write)).await?.into_iter().flatten().collect();
+        Ok(())
+    }
+
+    /// Moves every head the round advances in one catalog transaction, once `land` wrote them.
+    pub async fn record(self, store: &Store, catalog: &Catalog) -> Result<()> {
+        catalog.commit(&self.record).await?;
+        self.written.into_iter().for_each(|(t, m)| store.committed(t, m));
+        Ok(())
+    }
+}
+
+/// `commit_with` up to its manifests, built over `bases` (else the catalog heads), not written.
+pub async fn stage(
+    store: &Store,
+    catalog: &Catalog,
+    round: &[Change],
+    record: RoundRecord,
+    bases: &Bases,
+) -> Result<Staged> {
+    retired_packs(catalog, &record).await?;
+    let has_head =
+        async |t: TableId| Ok::<_, Error>(bases.contains_key(&t) || catalog.head_row(t).await?.is_some());
+    let retired =
+        |t: TableId| record.retired.iter().filter(move |r| r.0 == t).map(|r| r.1).collect::<Vec<_>>();
+    // A table the round only edits in the catalog gets a metadata-only version, once it has data.
+    let mut round = round.to_vec();
+    for t in record.edits.iter().map(|e| e.0).collect::<std::collections::BTreeSet<_>>() {
+        if !round.iter().any(|c| c.table == t) && has_head(t).await? {
+            round.push(Change { table: t, files: vec![], deletes: vec![], job: None });
+        }
+    }
+    // The edits of a table the round changes only by cell runs ride a manifest the round writes
+    // anyway (O-D1), so that table keeps its Lance version.
+    let data = |c: &Change| c.files.iter().any(|f| f.kind == FileKind::Fragment) || !c.deletes.is_empty();
+    let mut fresh = std::collections::BTreeSet::new();
+    for c in &round {
+        if !has_head(c.table).await? {
+            fresh.insert(c.table);
+        }
+    }
+    let host = round.iter().find(|c| data(c) || fresh.contains(&c.table)).map(|c| c.table);
+    let rides = |t: TableId| {
+        host.is_some_and(|h| h != t) && round.iter().any(|c| c.table == t && !data(c)) && !fresh.contains(&t)
+    };
+    let edits = |t: TableId| {
+        let held = |e: &&(TableId, CatalogEdit)| match host == Some(t) {
+            true => e.0 == t || rides(e.0),
+            false => e.0 == t && !rides(t),
+        };
+        record.edits.iter().filter(held).cloned().collect::<Vec<_>>()
+    };
+    let writes = |c: &Change| data(c) || fresh.contains(&c.table) || !edits(c.table).is_empty();
+    let tags = |c: &Change| Some((record.round, c.job, round.iter().filter(|c| writes(c)).count()));
+    let base = |t: TableId| bases.get(&t);
+    let steps = round
+        .iter()
+        .map(|c| step(store, catalog, c, retired(c.table), (tags(c), edits(c.table)), base(c.table)));
+    let steps = try_join_all(steps).await?;
+    let mut staged = Staged { record, tables: vec![], written: vec![] };
+    for (advance, old, built, gone) in steps {
+        staged.record.retired.extend(gone.into_iter().map(|f| (advance.table, f)));
+        staged.tables.push((advance.table, old, built));
+        staged.record.advances.push(advance);
+    }
+    Ok(staged)
+}
+
+/// The `fg.round`, `fg.job` and `fg.tables` keys of a manifest (snapshot reconcile reads them):
+/// the round, its job and how many tables it wrote manifests for. `None` drops them. The round's
+/// catalog edits of the table, and of the tables it changes only by cell runs (`edits`, each with
+/// its table), go in `fg.catalog`, so reconcile can replay them.
+pub(crate) type Tags = Option<(u64, Option<fg_model::ids::JobId>, usize)>;
+
+/// Writes the manifest of `tx` over `current` by plain PUT, with no transaction file.
+pub(crate) async fn put_manifest(
+    store: &Store,
+    base: &Path,
+    tx: lance::dataset::transaction::Transaction,
+    current: Option<&Manifest>,
+    tags: Tags,
+    edits: &[(TableId, crate::reconcile::CatalogEdit)],
+) -> Result<Manifest> {
+    write_manifest(store, base, build_manifest(tx, current, tags, edits)?).await
+}
+
+/// A manifest built and not yet written, with its indices.
+pub(crate) type Built = (Manifest, Vec<lance_table::format::IndexMetadata>);
+
+/// The manifest of `tx` over `current`, tagged (`put_manifest`), not yet written.
+pub(crate) fn build_manifest(
+    tx: lance::dataset::transaction::Transaction,
+    current: Option<&Manifest>,
+    tags: Tags,
+    edits: &[(TableId, crate::reconcile::CatalogEdit)],
+) -> Result<Built> {
+    let config = lance::table::format::ManifestBuildConfig::new().with_disable_transaction_file(true);
+    let ids: Vec<u64> = match &tx.operation {
+        lance::dataset::transaction::Operation::Overwrite { fragments, .. } => {
+            fragments.iter().map(|f| f.id).collect()
+        }
+        _ => vec![],
+    };
+    let (mut manifest, indices) = tx.build_manifest(current, vec![], "", &config).ctx("manifest")?;
+    if !ids.is_empty() {
+        // An overwrite renumbers its fragments; a first version keeps the ids we assigned.
+        let fragments = Arc::make_mut(&mut manifest.fragments);
+        fragments.iter_mut().zip(ids).for_each(|(f, id)| f.id = id);
+        manifest.update_max_fragment_id();
+    }
+    let meta = &mut manifest.table_metadata;
+    meta.retain(|k, _| !["fg.round", "fg.job", "fg.tables", "fg.catalog"].contains(&k.as_str()));
+    if let Some((round, job, tables)) = tags {
+        meta.insert("fg.round".into(), round.to_string());
+        meta.insert("fg.tables".into(), tables.to_string());
+        job.into_iter().for_each(|j| drop(meta.insert("fg.job".into(), j.to_string())));
+    }
+    if !edits.is_empty() {
+        meta.insert("fg.catalog".into(), serde_json::to_string(edits).expect("edits serialize"));
+    }
+    Ok((manifest, indices))
+}
+
+/// Writes a built manifest by plain PUT; a retry overwrites it.
+pub(crate) async fn write_manifest(
+    store: &Store,
+    base: &Path,
+    (mut manifest, indices): Built,
+) -> Result<Manifest> {
+    let put = lance_table::io::commit::UnsafeCommitHandler.commit(
+        &mut manifest,
+        Some(indices),
+        base,
+        store.lance(),
+        lance_table::io::commit::write_manifest_file_to_path,
+        ManifestNamingScheme::V2,
+        None,
+    );
+    put.await.map_err(|e| fg_model::Error::Failed(format!("manifest: {e:?}")))?;
+    Ok(manifest)
+}

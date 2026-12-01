@@ -33,9 +33,10 @@ use object_store::path::Path;
 use std::ops::Range;
 use std::sync::Arc;
 
-pub use crate::commit::{Base, Bases, Change, Staged, commit, commit_with, stage};
+pub use crate::commit::{Change, commit, commit_with};
 pub use crate::compact::{Carry, Reinsert, Reshape, reinsert, rename_field, retype, rewrite_all, widen_ids};
 pub(crate) use crate::lancefile::{deletions, open, read, read_columns, read_file};
+pub use crate::stage::{Base, Bases, Staged, stage};
 pub(crate) use crate::versions::{Jobs, lance_version};
 pub use crate::versions::{VersionDiff, addressed, scan_after, take, version_diff};
 
@@ -53,6 +54,8 @@ pub enum FileKind {
         op_key: Key,
         failed: u64,
         whole: bool,
+        /// The recipe its coverage holds, when its writer read streams (K19 `recipe_at`).
+        recipe: Option<Key>,
     },
 }
 

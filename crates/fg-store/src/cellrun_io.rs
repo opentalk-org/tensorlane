@@ -202,7 +202,14 @@ pub async fn write_with_refs(
     crate::keymap::remember::<fg_logic::commit::CellLoc>(store, &path, range.start, &tail)?;
     let tail = range;
     let (fragment, column, op_key) = (run.fragment, run.column.clone(), run.op_key);
-    let kind = FileKind::Cells { fragment, column, op_key, failed: run.failed.len() as u64, whole: false };
+    let kind = FileKind::Cells {
+        fragment,
+        column,
+        op_key,
+        failed: run.failed.len() as u64,
+        whole: false,
+        recipe: None,
+    };
     let rows = batch.num_rows() as u64;
     Ok(FileRef { id, kind, path, tail, extra: vec![], rows, size, schema: batch.schema() })
 }
@@ -349,9 +356,10 @@ pub fn gather(
 }
 
 /// The coverage a committed cell file gives its fragment of `rows` rows: some when its lease marks it
-/// `whole`, or it alone holds a successful cell for every row. `sample` names a sampled run's provenance.
+/// `whole`, or it alone holds a successful cell for every row; under the recipe the file holds, else
+/// `recipe`. `sample` names a sampled run's provenance.
 pub fn coverage(t: TableId, f: &FileRef, rows: u64, recipe: Key, sample: Option<&str>) -> Option<Coverage> {
-    let FileKind::Cells { fragment, column, op_key, failed: 0, whole } = &f.kind else {
+    let FileKind::Cells { fragment, column, op_key, failed: 0, whole, recipe: read } = &f.kind else {
         return None;
     };
     (*whole || f.rows == rows).then(|| Coverage {
@@ -361,7 +369,7 @@ pub fn coverage(t: TableId, f: &FileRef, rows: u64, recipe: Key, sample: Option<
         op_key: *op_key,
         files_read: format!("f{}", fragment.0),
         sample: sample.map(str::to_owned),
-        recipe,
+        recipe: read.unwrap_or(recipe),
     })
 }
 

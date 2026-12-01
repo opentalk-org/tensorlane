@@ -228,7 +228,7 @@ impl Publisher {
     }
 
     /// Writes the open fragment (`append`), `_id` run in the tail, hashes to the part's `Ids`.
-    fn seal(&mut self) -> Result<()> {
+    pub(crate) fn seal(&mut self) -> Result<()> {
         let Some((id, _, batches)) = self.open.take() else { return Ok(()) };
         let rows = lance::deps::datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
         let (store, t, index) =

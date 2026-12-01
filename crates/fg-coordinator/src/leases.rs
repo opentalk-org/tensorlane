@@ -261,7 +261,13 @@ impl Shared {
         lease.state.stores = tables.into_iter().filter_map(|t| Some((t.id, t.store?))).collect();
         lease.state.manifests = fg_store::tables::manifest_files(&self.store, &lease.lance).await;
         let node = self.fleet.lock().unwrap().leases.get(&g).map(|h| h.node);
-        lease.env.bundle_bytes = lease.env.bundle.as_deref().and_then(|h| self.carried(h, node?, g));
+        if let Some(h) = lease.env.bundle.as_deref()
+            && lease.env.bundle_at.is_none()
+        {
+            lease.env.bundle_at = self.blob_at(h).await.ok().flatten(); // stored since the job began
+        }
+        let located = lease.env.bundle_at.is_some();
+        lease.env.bundle_bytes = lease.env.bundle.as_deref().and_then(|h| self.carried(h, node?, g, located));
         let opened = match link.open(&format!("lease/{}", g.0)).await {
             Ok(stream) => stream.send(Msg::Lease(Box::new(lease))).await.map(|_| Arc::new(stream)),
             Err(e) => Err(e),

@@ -386,15 +386,14 @@ async fn a_cell_lease_passes_advanced_on_after_the_rows_before_it() {
 }
 
 /// Reads table `.1`, writing `.0` (a loop member) or none (a column of the lease's table); `.2`
-/// tells it got the end of `.1`.
+/// tells it got an event of `.1`.
 struct Ends(Option<TableId>, TableId, Arc<std::sync::atomic::AtomicBool>);
 impl Driver for Ends {
     fn inputs(&self) -> Vec<InputSpec> {
         vec![InputSpec { table: self.1, ordered: false, columns: vec![] }]
     }
-    fn event<'a>(&'a mut self, ev: Event, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
-        let end = matches!(ev.msg, Msg::Mark(Mark::End));
-        self.2.fetch_or(end, std::sync::atomic::Ordering::SeqCst);
+    fn event<'a>(&'a mut self, _: Event, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        self.2.store(true, std::sync::atomic::Ordering::SeqCst);
         Box::pin(std::future::ready(Ok(())))
     }
     fn round<'a>(&'a mut self, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
@@ -423,7 +422,11 @@ async fn the_feeds_end_of_a_loop_members_table_reaches_its_column_not_the_other_
     let reads: Vec<Vec<TableId>> =
         drivers.iter().map(|d| d.inputs().iter().map(|i| i.table).collect()).collect();
     let end = Event { table: t2, msg: Msg::Mark(Mark::End) };
-    crate::feed::deliver(&mut drivers, &reads, &mut sink, (end, None)).await.unwrap();
-    let got: Vec<bool> = got.iter().map(|g| g.load(std::sync::atomic::Ordering::SeqCst)).collect();
-    assert_eq!(got, [false, false, true], "member 1 reads table 2 until member 2 ends it");
+    let mut got = async |from| {
+        crate::feed::deliver(&mut drivers, &reads, &mut sink, (end.clone(), from)).await.unwrap();
+        got.iter().map(|g| g.swap(false, std::sync::atomic::Ordering::SeqCst)).collect::<Vec<bool>>()
+    };
+    assert_eq!(got(None).await, [false, false, true], "member 1 reads table 2 until member 2 ends it");
+    assert_eq!(got(Some(2)).await, [false, false, false], "nor does it take the column's rows of it again");
+    assert_eq!(got(Some(1)).await, [true, false, true], "it takes them from member 2");
 }

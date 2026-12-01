@@ -239,7 +239,8 @@ def test_a_handle_keeps_only_the_calls_stop_still_needs(p):
     a = p.actor("m", fg.op(Counter, name="Kept"))
     for _ in range(300):
         last = a.add(1)
-    assert last.result(30) == 300 and len(a._sent) <= 2, "answered calls are not held"
+    assert last.result(30) == 300 and a.add(0).result(30) == 300
+    assert len(a._sent) <= 2, "answered calls are not held"
     r = p.actor("r", fg.op(Counter, name="Resumed", resume="resume"))
     for _ in range(300):
         r.add(1)

@@ -260,6 +260,7 @@ impl Publisher {
         let mut all: Vec<&mut Publisher> = std::iter::once(&mut *self).chain(&mut siblings).collect();
         let busy: Vec<bool> = all.iter().map(|p| round == Round::Now || !p.is_idle()).collect();
         let provides: Vec<Vec<FileId>> = all.iter().map(|p| p.provides()).collect();
+        all.iter_mut().try_for_each(|p| p.seal())?; // every table's PUTs at once, before any waits
         let mut done = Ok(());
         for (i, p) in all.iter_mut().enumerate().filter(|(i, _)| busy[*i]) {
             let others = provides.iter().enumerate().filter(|(j, _)| *j != i && busy[*j]);

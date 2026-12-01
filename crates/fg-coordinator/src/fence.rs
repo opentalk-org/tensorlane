@@ -93,6 +93,9 @@ impl Shared {
 
     /// Fences one gen once; later calls do nothing.
     async fn fence_one(&self, g: GenId, why: Why) {
+        if std::env::var_os("FG_M3DBG").is_some() {
+            eprintln!("M3DBG coord fence g{} {why:?}", g.0);
+        }
         let Some(received) = self.intake.lock().unwrap().fence(g) else { return };
         let fence = message(g, why, received);
         // Its in-flight steal is cancelled: an answer is ignored, and the relet takes the whole region.
@@ -178,6 +181,9 @@ impl Shared {
 
     /// `old`'s work under a new gen at the current heads, its intake open, ready to grant.
     pub(crate) async fn relet(&self, old: Lease) -> Result<Lease> {
+        if std::env::var_os("FG_M3DBG").is_some() {
+            eprintln!("M3DBG coord relet g{}", old.generation.0);
+        }
         let mut lease = old;
         let ids = self.regen(&mut lease).await?;
         for (_, t, v) in &mut lease.heads {

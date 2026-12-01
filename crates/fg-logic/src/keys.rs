@@ -74,6 +74,14 @@ pub fn stream_key_at(table: TableId, column: Option<&str>, version: u64) -> Key 
     Key::derive(Domain::Cell, &[&stream_key(table, column).0, b"at", &version.to_le_bytes()])
 }
 
+/// A recipe as read (K19): with the streams its call reads at their versions (`stream_key_at`),
+/// which coverage holds, so a moved stream opens it. The recipe itself when it reads none.
+pub fn recipe_at(recipe: Key, streams: &[Key]) -> Key {
+    let parts = [&b"read"[..], &recipe.0[..]].into_iter().chain(streams.iter().map(|s| &s.0[..]));
+    let parts: Vec<&[u8]> = parts.collect();
+    if streams.is_empty() { recipe } else { Key::derive(Domain::Cell, &parts) }
+}
+
 /// The call key of bucket `b` of a `by=` call (K19).
 pub fn bucket_key(call: &Key, b: u32) -> Key {
     Key::derive(Domain::Cell, &[&call.0, b"bucket", &b.to_le_bytes()])

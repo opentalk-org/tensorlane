@@ -211,13 +211,11 @@ pub(crate) async fn writers(catalog: &Catalog, graph: &mut GraphSpec, meta: &mut
     }
     for (table, w) in found {
         let saved = GraphSpec::decode(w.ir.as_deref().unwrap_or_default().as_bytes())?.nodes;
-        if let Some(b) = &w.bundle {
-            let tables = saved.keys().filter_map(Name::table).chain([table.as_str()]); // all it writes
-            meta.bundles.extend(tables.map(|t| (t.to_owned(), b.clone())));
-        }
+        let tables: Vec<String> =
+            saved.keys().filter_map(Name::table).chain([&table[..]]).map(String::from).collect();
+        meta.bundles.extend(w.bundle.iter().flat_map(|b| tables.iter().map(|t| (t.clone(), b.clone()))));
         saved.into_iter().for_each(|(n, node)| _ = graph.nodes.entry(n).or_insert(node));
         graph.targets.insert(fg_logic::ir::Target::Table(table.clone()));
-
         let node = Node::Writer { column: w.column_name, rank: None };
         graph.nodes.insert(Name::Writer { table, source: w.source }, node);
     }

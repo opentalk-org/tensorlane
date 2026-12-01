@@ -56,10 +56,8 @@ def _norm(name: str) -> str:
 
 def lock_versions(path: str | pathlib.Path) -> dict[str, str]:
     """Each package of a `uv.lock` and its version; a git package's version names its commit."""
-    import tomllib  # imported here: workers never read a lock, and their start waits on imports
-
-    out = {}
-    for p in tomllib.loads(pathlib.Path(path).read_text()).get("package", []):
+    out = {}  # tomllib and importlib.metadata load on use: a worker's start waits on its imports
+    for p in importlib.import_module("tomllib").loads(pathlib.Path(path).read_text()).get("package", []):
         _, git, commit = p.get("source", {}).get("git", "").rpartition("#")
         out[_norm(p["name"])] = p["version"] + (f"+git.{commit}" if git else "")
     return out
@@ -71,9 +69,7 @@ def lock_bytes(packages: tuple[str, ...], versions: dict[str, str] | None) -> by
     missing = [n for n in packages if versions is not None and n not in versions]
     if missing:
         raise ValueError(f"the worker lockfile has no {', '.join(missing)}, which the op imports")
-    import importlib.metadata
-
-    get = versions.__getitem__ if versions is not None else importlib.metadata.version
+    get = importlib.import_module("importlib.metadata").version if versions is None else versions.__getitem__
     return "".join(f"{n}=={get(n)}\n" for n in sorted(packages)).encode()
 
 
@@ -86,10 +82,8 @@ def _kind(module: types.ModuleType) -> str:
 
 
 def _dist(module: types.ModuleType) -> str:
-    import importlib.metadata
-
     top = module.__name__.partition(".")[0]
-    return _norm(importlib.metadata.packages_distributions().get(top, [top])[0])
+    return _norm(importlib.import_module("importlib.metadata").packages_distributions().get(top, [top])[0])
 
 
 def value_hash(v) -> bytes:

@@ -80,8 +80,13 @@ pub(crate) async fn deliver(
     (ev, from): (Event, Option<usize>),
 ) -> Result<()> {
     for i in (0..drivers.len()).filter(|&i| reads[i].contains(&ev.table) && from != Some(i)) {
-        if from.is_none() && routed(drivers, drivers[i].as_ref(), ev.table, sink.out.0) {
-            continue; // the feed reads it for another driver (a column of a loop member's table)
+        // A loop member takes a sibling's table from the sibling only: not a column's rows of it.
+        let member = drivers[i].writes().is_some() && drivers.iter().any(|o| o.writes() == Some(ev.table));
+        if match from {
+            None => routed(drivers, drivers[i].as_ref(), ev.table, sink.out.0),
+            Some(f) => member && drivers[f].writes() != Some(ev.table),
+        } {
+            continue;
         }
         sink.target(drivers[i].writes());
         let (at, blocked) = (std::time::Instant::now(), sink.held);
@@ -294,6 +299,14 @@ pub(crate) fn feed(
     // An input nothing follows ends after its rows (a call reads them in turn), the first too.
     let (closed, first_ends) =
         (edges.is_empty() && watch.is_none(), !edges.contains_key(&first) && !followed.contains(&first));
+    let m3g = lease.generation.0;
+    if std::env::var_os("FG_M3DBG").is_some() {
+        eprintln!(
+            "M3DBG feed g{m3g} closed {closed} first_ends {first_ends} watch {} edges {:?} followed {followed:?}",
+            watch.is_some(),
+            edges.keys().collect::<Vec<_>>()
+        );
+    }
     tokio::spawn(async move {
         let mut cursor: Option<Pos> = None;
         for (t, mut rows) in reads {
@@ -337,7 +350,13 @@ pub(crate) fn feed(
             return;
         }
         let edges = edges.into_iter().map(|(t, (cursor, edge))| (t, cursor, edge)).collect();
-        merge::follow(edges, tx, watch).await
+        if std::env::var_os("FG_M3DBG").is_some() {
+            eprintln!("M3DBG feed g{m3g} read all");
+        }
+        merge::follow(edges, tx, watch).await;
+        if std::env::var_os("FG_M3DBG").is_some() {
+            eprintln!("M3DBG feed g{m3g} followed all");
+        }
     });
     Ok((rx, (first, queue)))
 }

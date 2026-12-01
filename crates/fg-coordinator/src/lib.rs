@@ -50,7 +50,8 @@ use fg_store::{catalog::Catalog, objstore::Store};
 use intake::Intake;
 pub use jobs::ControlError;
 use jobs::{Count, Event, Jobs};
-use round::{Flight, Locks, Trigger};
+use pipeline::Locks;
+use round::{Flight, Trigger};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -292,6 +293,9 @@ impl Shared {
     /// A lease ended. A failed one fails its job, unless its rank group restarts or its live edge
     /// lost rows (`Gone`): then it is relet from the store; a done one drains once its last parts commit.
     pub(crate) async fn ended(&self, Ended { generation, last, outcome }: Ended) {
+        if std::env::var_os("FG_M3DBG").is_some() {
+            eprintln!("M3DBG coord ended g{} {:?}", generation.0, outcome);
+        }
         match &outcome {
             Outcome::Failed(f) if f.kind == ErrorKind::Gone => {
                 return self.fence(generation, Why::Lost).await;

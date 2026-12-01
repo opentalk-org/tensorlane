@@ -15,11 +15,9 @@
 //! A failed parent is called again up to `retries` attempts. The retry reconciles with what was
 //! sent: children that match by `_id` are skipped; from the first mismatch the sent tail is voided
 //! and rewritten (voided here and downstream as `P++[m..)`), and a retry that yields fewer voids
-//! the rest. A parent that still fails keeps
-//! its committed chunks, stays `partial`, and is a failure record.
+//! the rest. A parent that still fails keeps its committed chunks, stays `partial`, and is a failure record.
 
-use crate::batcher;
-use crate::batcher::Policy;
+use crate::batcher::{self, Policy};
 use crate::cell::ADDR;
 use crate::drivers::under;
 use crate::engine::{Driver, Event, InputSpec, Sink};
@@ -28,7 +26,6 @@ use crate::procs::Slots;
 use crate::reuse::Reuse;
 use crate::stamp::{self, Head};
 use arrow_array::RecordBatch;
-
 use fg_logic::ir::{OpSpec, Param};
 use fg_model::formats::Row;
 use fg_model::ids::{Key, Pos, PosRange, TableId};
@@ -130,8 +127,7 @@ impl Expand {
         let (permits, tasks, open) =
             (Arc::new(Semaphore::new(in_flight.max(1))), JoinSet::new(), VecDeque::new());
         let (fill, since, wake) = (Fill::default(), None, Arc::new(tokio::sync::Notify::new()));
-        let (pending, limit) = (vec![], Arc::new(batcher::Limit::new(1)));
-        let ended = BTreeMap::new();
+        let (pending, limit, ended) = (vec![], Arc::new(batcher::Limit::new(1)), BTreeMap::new());
         Expand { parents, permits, tasks, open, ended, output, reuse, fill, since, wake, pending, limit }
     }
 
@@ -179,13 +175,22 @@ impl Expand {
         Ok(())
     }
 
+    /// Voids, once, the children of the parents deleted since their fragment was expanded.
+    async fn sweep(&mut self, sink: &mut Sink) -> Result<()> {
+        let deleted = self.reuse.deleted(sink, self.parents.spec.over, self.parents.spec.rank).await?;
+        if !deleted.is_empty() {
+            self.void(&deleted, sink).await?;
+            sink.downstream(Msg::Void(deleted)).await;
+        }
+        Ok(())
+    }
+
     /// Voids the children of the parents within `ranges`: a running parent stops; what this lease
     /// sent is voided, and what earlier ones committed is found by a scan from each range's start.
     async fn void(&mut self, ranges: &[PosRange], sink: &mut Sink) -> Result<()> {
         self.flush(sink).await?;
         let within = |p: &Pos| ranges.iter().any(|r| r.contains(p));
-        let mut chunks = vec![];
-        let mut stopped = vec![];
+        let (mut chunks, mut stopped) = (vec![], vec![]);
         for o in std::mem::take(&mut self.open) {
             match within(&o.pos) {
                 true => (stopped.push(o.task), chunks.extend(o.chunks)).1,
@@ -245,8 +250,7 @@ impl Expand {
         self.since = None;
         for (pos, chunk) in self.fill.flush(sink).await? {
             let open = self.open.iter_mut().find(|o| o.pos == pos).map(|o| &mut o.chunks);
-            let chunks = open.or_else(|| self.ended.get_mut(&pos));
-            chunks.expect("the parent of a waiting chunk").push(chunk);
+            open.or_else(|| self.ended.get_mut(&pos)).expect("the parent of a waiting chunk").push(chunk);
         }
         Ok(())
     }
@@ -310,12 +314,7 @@ impl Driver for Expand {
                 }
                 _ => return self.drain(sink, false).await,
             };
-            let spec = &self.parents.spec;
-            let deleted = self.reuse.deleted(sink, spec.over, spec.rank).await?;
-            if !deleted.is_empty() {
-                self.void(&deleted, sink).await?;
-                sink.downstream(Msg::Void(deleted)).await;
-            }
+            self.sweep(sink).await?;
             sink.read(&[file]);
             for r in 0..batch.num_rows() {
                 let row = batch.slice(r, 1);
@@ -361,6 +360,7 @@ impl Driver for Expand {
 
     fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            self.sweep(sink).await?; // an emptied input sends no rows; its deleted parents still go
             self.drain(sink, true).await?;
             self.flush(sink).await?;
             self.reuse.expanded(&self.parents.spec).into_iter().for_each(|e| sink.expanded(e));

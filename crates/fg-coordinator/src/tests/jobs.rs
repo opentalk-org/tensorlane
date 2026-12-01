@@ -92,6 +92,11 @@ fn a_loop_component_is_one_target() {
     assert_eq!(names, [(TableId(1), 1), (TableId(2), 2)], "one lease writes both members");
     let also: Vec<TableId> = targets[1].also.iter().map(|a| a.t).collect();
     assert_eq!(also, [TableId(3)], "the member keeps its table and recipes");
+    let mut targets = vec![target("other", 1), target("policy", 2), target("samples", 3)];
+    targets[2].names.push(Name::Column { table: "samples".into(), column: "score".into() });
+    facts::fold_loops(&plan, &mut targets);
+    let lead: Vec<TableId> = targets.iter().map(|t| t.t).chain(targets[1].also.iter().map(|a| a.t)).collect();
+    assert_eq!(lead, [TableId(1), TableId(3), TableId(2)], "a column's table leads: its Cell computes there");
 }
 
 #[tokio::test]

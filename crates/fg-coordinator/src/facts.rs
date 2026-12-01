@@ -173,16 +173,40 @@ impl HeadCache {
 /// The columns and recipe keys a lease writes, if it writes only computed columns.
 pub fn columns_of(graph: &GraphSpec, names: &[Name]) -> Option<Vec<(String, Key)>> {
     let column = |n: &Name| match (n, graph.nodes.get(n)?) {
-        // A call that reads a stream is never covered: its coverage lists none of the stream's files.
-        (Name::Column { column, .. }, n @ Node::Column { op, constants, params, .. })
-            if n.streams().is_empty() =>
-        {
+        (Name::Column { column, .. }, Node::Column { op, constants, params, .. }) => {
             let binding = fg_logic::keys::binding(params.values());
             Some((column.clone(), fg_logic::keys::recipe_key(&op.op_key, &constants.0, &binding)))
         }
         _ => None,
     };
     names.iter().map(column).collect()
+}
+
+/// `columns_of`, each recipe as read: with the streams it reads at their heads now (`recipe_at`);
+/// none when a stream it reads is not stored yet.
+pub async fn read_at(
+    catalog: &Catalog,
+    graph: &GraphSpec,
+    names: &[Name],
+) -> Result<Option<Vec<(String, Key)>>> {
+    let Some(mut columns) = columns_of(graph, names) else { return Ok(None) };
+    for (c, name) in columns.iter_mut().zip(names) {
+        let Some(streams) = streams_at(catalog, &graph.nodes[name]).await? else { return Ok(None) };
+        c.1 = fg_logic::keys::recipe_at(c.1, &streams);
+    }
+    Ok(Some(columns))
+}
+
+/// The streams node `n` reads, keyed at their heads now (K19), in parameter order; none when one
+/// is not stored yet (a table this job creates).
+pub async fn streams_at(catalog: &Catalog, n: &Node) -> Result<Option<Vec<Key>>> {
+    let mut out = vec![];
+    for p in n.params().values() {
+        let fg_logic::ir::Param::Stream { table, column, .. } = p else { continue };
+        let Some(t) = catalog.table_id(table).await? else { return Ok(None) };
+        out.push(fg_logic::keys::stream_key_at(t, column.as_deref(), catalog.head(t).await?.unwrap_or(0)));
+    }
+    Ok(Some(out))
 }
 
 /// The Lance version under each head (O-D1): a round that writes cells only moves the catalog
@@ -335,6 +359,9 @@ pub(crate) fn fold_loops(plan: &Plan, targets: &mut Vec<crate::jobs::Target>) {
         let tables: BTreeSet<&str> = members.iter().filter_map(Name::table).collect();
         let at: Vec<usize> =
             (0..targets.len()).filter(|&i| tables.contains(targets[i].table.as_str())).collect();
+        // The lease's table is its columns' table: its Cell driver computes on the lease's table.
+        let column = |i: &&usize| targets[**i].names.iter().any(|n| matches!(n, Name::Column { .. }));
+        at.iter().find(column).into_iter().for_each(|&i| targets.swap(at[0], i));
         for &i in at.iter().skip(1).rev() {
             let mut t = targets.remove(i);
             targets[at[0]].names.append(&mut t.names);
