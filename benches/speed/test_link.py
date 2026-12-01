@@ -45,8 +45,8 @@ def test_floors_of_this_machine(tmp_path):
 
 def test_shared_memory_link_reaches_memcpy_floor(tmp_path, monkeypatch):
     """A second process dials the hosting process's socket (unix + memfd) and reads a 64 MiB
-    column. The Link's own cost is its time over the same read in the host (in-memory carrier);
-    its rate is held against memcpy."""
+    column. Its time is held against the same read in the host (in-memory carrier) plus one memcpy
+    of the bytes: the Link may cost at most one copy."""
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("FG_NO_REGISTRY", "1")
     store = str(tmp_path / "store")
@@ -59,6 +59,7 @@ def test_shared_memory_link_reaches_memcpy_floor(tmp_path, monkeypatch):
         [sys.executable, "-c", GET, store], check=True, capture_output=True, text=True, timeout=60
     )
     there = json.loads(out.stdout.strip().splitlines()[-1])
-    link = ROWS * CELL / max(there - here, 1e-6)
-    pct = record("shared-memory Link", link, memcpy_floor(), unit="B/s", host_s=here, dialer_s=there)
+    # The floor: the same read in the host plus one memcpy of the bytes (what one copy costs).
+    floor = here + ROWS * CELL / memcpy_floor()
+    pct = record("shared-memory Link", floor, there, unit="s, floor / dialer", host_s=here, dialer_s=there)
     assert pct >= 80

@@ -142,7 +142,14 @@ class _Yields:
     type, flushed before each checkpoint."""
 
     def __init__(self, inbox: Inbox, row: int, resume, call_key: str):
-        self.inbox, self.row, self.resume, self.call_key, self.kind, self.items = inbox, row, resume, call_key, None, []  # fmt: skip
+        self.inbox, self.row, self.resume, self.call_key, self.kind, self.items = (
+            inbox,
+            row,
+            resume,
+            call_key,
+            None,
+            [],
+        )
 
     def __call__(self, v) -> None:
         if self.items and (type(v) is not self.kind or len(self.items) >= CHUNK):
@@ -164,7 +171,10 @@ class _Yields:
 
 def checkpoint(inbox: Inbox, row: int, state, call_key: str) -> None:
     data = state_bytes(state)
-    inbox.send({"Checkpoint": {"row": row, "read": inbox.read()}}, pa.record_batch({"state": pa.array([data], pa.large_binary())}))  # fmt: skip
+    inbox.send(
+        {"Checkpoint": {"row": row, "read": inbox.read()}},
+        pa.record_batch({"state": pa.array([data], pa.large_binary())}),
+    )
     seed_all(link_seed(call_key, data))
 
 
@@ -362,7 +372,11 @@ def bundle_path() -> None:
     if not os.path.isdir(out):
         stage = os.path.join(os.path.dirname(out), f".{os.path.basename(out)}.{os.getpid()}")
         try:
-            with pa.OSFile(blob) as f, pa.CompressedInputStream(f, "zstd") as z, tarfile.open(fileobj=z, mode="r|") as tar:  # fmt: skip
+            with (
+                pa.OSFile(blob) as f,
+                pa.CompressedInputStream(f, "zstd") as z,
+                tarfile.open(fileobj=z, mode="r|") as tar,
+            ):
                 tar.extractall(stage, filter=_member)
             os.rename(stage, out)
         except OSError:

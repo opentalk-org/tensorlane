@@ -74,8 +74,14 @@ def lose_the_host(cluster, *flags: str, clean: bool = False) -> None:
 def owner_token(cluster) -> str:
     """Creates the cluster's first tokens: the owner's (returned) and the nodes' (`node_token`)."""
     env = {k: v for k, v in cluster.env("owner").items() if k != "FG_STORE"}  # `--cluster` names it
-    create = lambda kind, env: subprocess.run([FG, "token", "create", kind, "--cluster", cluster.clients, "--json"],
-                                              check=False, env=env, capture_output=True, text=True, timeout=30)  # fmt: skip
+    create = lambda kind, env: subprocess.run(
+        [FG, "token", "create", kind, "--cluster", cluster.clients, "--json"],
+        check=False,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
     out = create("--owner", env)
     assert out.returncode == 0, out.stderr
     owner = json.loads(out.stdout)["secret"]

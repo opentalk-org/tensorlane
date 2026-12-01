@@ -101,8 +101,9 @@ def test_node_policy_decides_hosts_variables_and_op_versions(cluster, monkeypatc
     cluster.signal("node-b", 9)
     node_token = token(cluster, "--node", "--policy", str(policy))
     env = cluster.env("node-b", FG_STORE=cluster.store, FG_TOKEN=node_token, ALLOWED="yes", FORBIDDEN="no")
-    cluster.procs["node-b"] = subprocess.Popen([FG, "node", "--connect", cluster.nodes, "--policy", str(policy)],
-                                               env=env)  # fmt: skip
+    cluster.procs["node-b"] = subprocess.Popen(
+        [FG, "node", "--connect", cluster.nodes, "--policy", str(policy)], env=env
+    )
     p = as_(monkeypatch, cluster, cluster.owner["secret"], "pol")  # the cluster now has tokens
     wait_until(
         lambda: p.sql("SELECT id FROM fg.nodes WHERE alive AND id = 'node-b'").to_pylist(), deadline=30
@@ -136,8 +137,12 @@ def test_revoked_token_cannot_connect(cluster, monkeypatch):
     made = cluster.token("--org", "acme")
     p = as_(monkeypatch, cluster, made["secret"], "r")
     p.table("t", [{"id": "1"}])
-    revoke = subprocess.run([FG, "token", "revoke", made["id"], "--cluster", cluster.clients],
-                            env=cluster.env("owner"), capture_output=True, check=False)  # fmt: skip
+    revoke = subprocess.run(
+        [FG, "token", "revoke", made["id"], "--cluster", cluster.clients],
+        env=cluster.env("owner"),
+        capture_output=True,
+        check=False,
+    )
     assert revoke.returncode == 0
     with pytest.raises(fg.PermissionDenied):
         as_(monkeypatch, cluster, made["secret"], "r")
@@ -154,8 +159,14 @@ def test_workers_get_no_node_cloud_credentials(p, cluster):
 
 def test_secrets_resolve_on_workers_and_stay_sealed(p, cluster):
     def secret_set(value: str) -> None:
-        out = subprocess.run([FG, "secret", "set", "api", "--project", p.name, "--cluster", cluster.clients],
-                             input=value, env=cluster.env("owner"), capture_output=True, text=True, check=False)  # fmt: skip
+        out = subprocess.run(
+            [FG, "secret", "set", "api", "--project", p.name, "--cluster", cluster.clients],
+            input=value,
+            env=cluster.env("owner"),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
         assert out.returncode == 0, out.stderr
 
     secret_set("hunter2-value")

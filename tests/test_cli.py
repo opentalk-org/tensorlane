@@ -14,8 +14,14 @@ import fieldgraph as fg
 
 
 def run(*args: str, env: dict | None = None, stdin: str | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run([FG, *args], env={**os.environ, **(env or {})}, input=stdin, capture_output=True,
-                          text=True, timeout=60)  # fmt: skip
+    return subprocess.run(
+        [FG, *args],
+        env={**os.environ, **(env or {})},
+        input=stdin,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
 
 
 def at(p, request) -> list[str]:
@@ -73,8 +79,12 @@ def test_location_flags_and_env_defaults(p, request, store):
     no_project = run("sql", "SELECT 1")
     assert no_project.returncode != 0 and "--project" in no_project.stderr
     p.table("t", [{"id": "a", "x": 1}])
-    by_env = run("sql", "SELECT count(*) AS n FROM t", *at(p, request)[2:], env={"FG_PROJECT": p.name,
-                 "FG_SQL_FORMAT": "json"})  # fmt: skip
+    by_env = run(
+        "sql",
+        "SELECT count(*) AS n FROM t",
+        *at(p, request)[2:],
+        env={"FG_PROJECT": p.name, "FG_SQL_FORMAT": "json"},
+    )
     assert json.loads(by_env.stdout) == {"n": 1}
     if "cluster" not in request.fixturenames:
         wrong = {"FG_STORE": str(store.parent / "elsewhere"), "FG_SQL_FORMAT": "json"}
@@ -121,8 +131,19 @@ def test_fg_worker_start_and_stop(p, cluster):
 
 def test_fg_store_set_ls_unset(p, request):
     target = "s3://bucket/prefix"
-    out = run("store", "set", target, "--endpoint", "http://127.0.0.1:9", "--access-key", "AK",
-              "--secret-key-stdin", "--allow-http", *at(p, request), stdin="SK-secret\n")  # fmt: skip
+    out = run(
+        "store",
+        "set",
+        target,
+        "--endpoint",
+        "http://127.0.0.1:9",
+        "--access-key",
+        "AK",
+        "--secret-key-stdin",
+        "--allow-http",
+        *at(p, request),
+        stdin="SK-secret\n",
+    )
     assert out.returncode == 0, out.stderr
     listed = run("store", "ls", *at(p, request))
     entries = json.loads(listed.stdout)

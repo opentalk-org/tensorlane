@@ -63,8 +63,13 @@ def test_paths_become_blobs_and_come_back_as_paths(p, tmp_path):
     (tmp_path / "d").mkdir()
     (tmp_path / "d" / "a.txt").write_text("in a dir")
     (tmp_path / "f.txt").write_text("a file")
-    t = p.table("t", [{"id": "f", "f": tmp_path / "f.txt", "nested": {"in": [tmp_path / "f.txt"]}},
-                      {"id": "d", "f": tmp_path / "d", "nested": None}])  # fmt: skip
+    t = p.table(
+        "t",
+        [
+            {"id": "f", "f": tmp_path / "f.txt", "nested": {"in": [tmp_path / "f.txt"]}},
+            {"id": "d", "f": tmp_path / "d", "nested": None},
+        ],
+    )
     hashes = [r["f"] for r in p.sql("SELECT f FROM t ORDER BY id DESC").to_pylist()]
     assert all(isinstance(h, str) and len(h) == 64 for h in hashes)
     got = p.get(hashes[0])

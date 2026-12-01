@@ -86,7 +86,9 @@ def _is_stream(p: inspect.Parameter) -> bool:
 
 
 class Op:
-    def __init__(self, fn, *, name, init, batch, by, key, stream, concurrency, retries, timeout, resume, profile):  # fmt: skip
+    def __init__(
+        self, fn, *, name, init, batch, by, key, stream, concurrency, retries, timeout, resume, profile
+    ):
         if not callable(fn) or (name is not None and not isinstance(name, str)):
             raise TypeError("fg.op wraps a callable; name is a str")
         if isinstance(stream, str) or (batch is not None and not isinstance(batch, Batch)):
@@ -197,10 +199,21 @@ class Op:
         return value
 
 
-def op(fn: Callable, *, name: str | None = None, init: Mapping[str, Any] | None = None, batch: Batch | None = None,
-       by: str | None = None, key: str | None = "id", stream: Sequence[str] = (), concurrency: int = 1,
-       retries: int = 3, timeout: float | None = None, resume: str | None = None,
-       profile: Literal["io", "cpu", "gpu"] | None = None) -> Op:  # fmt: skip
+def op(
+    fn: Callable,
+    *,
+    name: str | None = None,
+    init: Mapping[str, Any] | None = None,
+    batch: Batch | None = None,
+    by: str | None = None,
+    key: str | None = "id",
+    stream: Sequence[str] = (),
+    concurrency: int = 1,
+    retries: int = 3,
+    timeout: float | None = None,
+    resume: str | None = None,
+    profile: Literal["io", "cpu", "gpu"] | None = None,
+) -> Op:
     return Op(**locals())
 
 
@@ -320,8 +333,16 @@ class Value(_Ref):
 
 
 class Table(_Ref):
-    def __init__(self, project, *, name: str | None = None, node: _Node | None = None, editable: bool = False,
-                 existing: bool = False, over: "Table | None" = None):  # fmt: skip
+    def __init__(
+        self,
+        project,
+        *,
+        name: str | None = None,
+        node: _Node | None = None,
+        editable: bool = False,
+        existing: bool = False,
+        over: "Table | None" = None,
+    ):
         self._set(_project=project, name=name, _node=node, _editable=editable, _existing=existing)
         self._set(_columns={}, _view=None, _params={}, _over=over, _writers={}, _of=None, _frozen=None)
         self._set(_groups=_wired(self))

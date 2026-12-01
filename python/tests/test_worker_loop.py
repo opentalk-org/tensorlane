@@ -31,22 +31,56 @@ END = ({"Mark": "End"}, None)
 
 def serve(m, *calls, seed=1):
     """Serves `(name, args, *stream messages)` calls concurrently; returns their replies but Stats."""
-    meta = {"op_key": "07" * 16, "seed": seed, "lang": "python", "instance": None, "method": None, "tmpdir": ""}  # fmt: skip
-    msgs = [iter([({"Call": {**meta, "call_key": f"{i:032x}", "entry": f"{m.__name__}:{name}",
-                                   "streams": ["xs"] * bool(rest),
-                                   "batch": getattr(getattr(m, name, None), "batch", None) is not None}},
-                         codec.encode(args)), *rest, None])
-            for i, (name, args, *rest) in enumerate(calls)]  # fmt: skip
+    meta = {
+        "op_key": "07" * 16,
+        "seed": seed,
+        "lang": "python",
+        "instance": None,
+        "method": None,
+        "tmpdir": "",
+    }
+    msgs = [
+        iter(
+            [
+                (
+                    {
+                        "Call": {
+                            **meta,
+                            "call_key": f"{i:032x}",
+                            "entry": f"{m.__name__}:{name}",
+                            "streams": ["xs"] * bool(rest),
+                            "batch": getattr(getattr(m, name, None), "batch", None) is not None,
+                        }
+                    },
+                    codec.encode(args),
+                ),
+                *rest,
+                None,
+            ]
+        )
+        for i, (name, args, *rest) in enumerate(calls)
+    ]
     sent = [[] for _ in calls]
-    streams = iter([(lambda c=c: next(c), lambda m, b=None, s=s: s.append((m, b))) for c, s in zip(msgs, sent, strict=True)])  # fmt: skip
+    streams = iter(
+        [
+            (lambda c=c: next(c), lambda m, b=None, s=s: s.append((m, b)))
+            for c, s in zip(msgs, sent, strict=True)
+        ]
+    )
     asyncio.run(worker.serve(lambda: next(streams, None)))
-    replies = [[(m, b and [r if "__fg_error" in r else r.get("value", r) for r in codec.decode(b)]) for m, b in s] for s in sent]  # fmt: skip
+    replies = [
+        [(m, b and [r if "__fg_error" in r else r.get("value", r) for r in codec.decode(b)]) for m, b in s]
+        for s in sent
+    ]
     assert all("Error" in r[-1][0] or (r[-1] == END and "Stats" in r[-2][0]) for r in replies)
     return [[x for x in r if "Stats" not in x[0]] for r in replies]
 
 
 def test_one_call_stream_per_op_shape(module):
-    rows = [({"Input": {"param": "xs", "pass": 0, "end": e}}, codec.encode({"value": v})) for v, e in (([1, 2], False), ([4], True))]  # fmt: skip
+    rows = [
+        ({"Input": {"param": "xs", "pass": 0, "end": e}}, codec.encode({"value": v}))
+        for v, e in (([1, 2], False), ([4], True))
+    ]
     got = serve(module(SRC), ("double", {"x": [1, 2]}), ("explode", {"x": [3]}), ("total", {}, *rows))
     assert got[:2] == [[("Batch", [2, 4]), END], [({"Yield": {"row": 0, "read": []}}, [0, 1, 2]), END]]
     assert got[2] == [({"Pass": {"param": "xs"}}, None), ({"Return": {"row": 0}}, [7]), END]
@@ -61,9 +95,14 @@ def test_exceptions_cross_with_type_message_and_traceback(module, capfd):
     e, o = err["Error"], odd["Error"]
     assert (e["type_name"], e["message"]) == ("ValueError", "x is 3") and "raise ValueError" in e["traceback"]
     assert o["type_name"] == f"{m.__name__}.Odd" and "Odd" in o["message"], "an unprintable one: text"
-    assert isinstance(worker.remote_error(**e), ValueError) and isinstance(worker.remote_error(**o), RuntimeError)  # fmt: skip
+    assert isinstance(worker.remote_error(**e), ValueError) and isinstance(
+        worker.remote_error(**o), RuntimeError
+    )
     code = "from fieldgraph import worker; worker.detach_stdin(); import sys; print(repr(sys.stdin.read()))"
-    assert subprocess.run([sys.executable, "-c", code], input=b"data", capture_output=True, check=True).stdout == b"''\n"  # fmt: skip
+    assert (
+        subprocess.run([sys.executable, "-c", code], input=b"data", capture_output=True, check=True).stdout
+        == b"''\n"
+    )
     capfd.readouterr()
     serve(m, ("slow", {"x": [0]}), ("slow", {"x": [1]}))
     marks = [line for line in capfd.readouterr().out.splitlines() if line.startswith("\x1ffg")]
@@ -72,7 +111,9 @@ def test_exceptions_cross_with_type_message_and_traceback(module, capfd):
 
 def test_worker_seeds_generators_from_the_call_seed(module, tmp_path, monkeypatch):
     assert all(walker.seed(bytes.fromhex(x["seed"]["key"])) == x["seed_value"] for x in KEYS if "seed" in x)
-    (tmp_path / "torch.py").write_text("seeds = []\nclass Tensor: ...\ndef manual_seed(s):\n    seeds.append(s)\n")  # fmt: skip
+    (tmp_path / "torch.py").write_text(
+        "seeds = []\nclass Tensor: ...\ndef manual_seed(s):\n    seeds.append(s)\n"
+    )
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
     monkeypatch.delitem(sys.modules, "torch", raising=False)  # another test may have imported the real one

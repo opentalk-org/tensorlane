@@ -28,16 +28,24 @@ class Outer:
 
 
 TENSOR = pa.struct([("data", pa.list_(pa.int64())), ("shape", pa.list_(pa.int64()))])
-# fmt: off
 CASES = [  # value, Arrow type
-    (1, pa.int64()), (1.5, pa.float64()), ("s", pa.string()), (True, pa.bool_()), (b"\x00x", pa.binary()),
-    (None, pa.null()), (dt.datetime(2024, 1, 2, 3, tzinfo=dt.UTC), pa.timestamp("us", tz="UTC")),
-    (dt.date(2024, 1, 2), pa.date32()), ([1, 2], pa.list_(pa.int64())),
-    ({"a": 1, "b": 2}, pa.map_(pa.string(), pa.int64())), ({}, pa.map_(pa.string(), pa.null())), (Outer("o", Inner(0.5), ["t"]), None),
-    (np.arange(6).reshape(2, 3), TENSOR), (pa.scalar(7, pa.int8()), pa.int8()), (Path(__file__), codec.BLOB),
+    (1, pa.int64()),
+    (1.5, pa.float64()),
+    ("s", pa.string()),
+    (True, pa.bool_()),
+    (b"\x00x", pa.binary()),
+    (None, pa.null()),
+    (dt.datetime(2024, 1, 2, 3, tzinfo=dt.UTC), pa.timestamp("us", tz="UTC")),
+    (dt.date(2024, 1, 2), pa.date32()),
+    ([1, 2], pa.list_(pa.int64())),
+    ({"a": 1, "b": 2}, pa.map_(pa.string(), pa.int64())),
+    ({}, pa.map_(pa.string(), pa.null())),
+    (Outer("o", Inner(0.5), ["t"]), None),
+    (np.arange(6).reshape(2, 3), TENSOR),
+    (pa.scalar(7, pa.int8()), pa.int8()),
+    (Path(__file__), codec.BLOB),
     (np.arange(3, dtype=np.float32), pa.list_(pa.float32())),  # a vector: a plain list in SQL
 ]
-# fmt: on
 if TORCH:
     import torch
 
@@ -51,7 +59,7 @@ if TORCH:
 def test_codec_round_trip_table(value, arrow):
     blobs = {}
     batch = codec.encode({"v": [value]}, blobs)
-    back = codec.decode(batch, blob=lambda h, at: blobs[h])[0]["v"]
+    back = codec.decode(batch, blob=lambda h, at, name: blobs[h])[0]["v"]
     if arrow is not None:
         assert batch.schema.field("v").type == arrow
     if isinstance(value, np.ndarray):
@@ -63,22 +71,34 @@ def test_codec_round_trip_table(value, arrow):
     else:
         assert back == value and type(back) is type(value)
     assert not isinstance(value, Outer) or pa.types.is_struct(batch.schema.field("v").type)
-    if isinstance(value, Path):  # a blob: its content hash and pack location; untouched, never read again
+    if isinstance(value, Path):  # a blob: content hash, file name and place; untouched, never read again
         ((digest, path),) = blobs.items()
-        assert batch.column(0).to_pylist() == [{"hash": digest, "at": None}] and path == value
-        kept = Blob.at("/nonexistent", "ab" * 32, b"\x01" * 16, fetch=None)
-        assert codec.encode({"v": [kept]}).column(0).to_pylist() == [{"hash": "ab" * 32, "at": b"\x01" * 16}]
+        assert (
+            batch.column(0).to_pylist() == [{"hash": digest, "name": value.name, "at": None}]
+            and path == value
+        )
+        kept = Blob.at("/nonexistent", "ab" * 32, b"\x01" * 16, "k.bin", fetch=None)
+        want = [{"hash": "ab" * 32, "name": "k.bin", "at": b"\x01" * 16}]
+        assert codec.encode({"v": [kept]}).column(0).to_pylist() == want
 
 
 def test_tensor_columns_of_one_shape_and_of_many_decode_to_read_only_views():
     same = [np.arange(6, dtype=np.float32).reshape(2, 3) + i for i in range(4)]
-    columns = [same, list(np.stack(same)), [r[0] for r in same], [np.ones(()), np.zeros(())], [np.zeros(2), np.ones(3), None]]  # fmt: skip
+    columns = [
+        same,
+        list(np.stack(same)),
+        [r[0] for r in same],
+        [np.ones(()), np.zeros(())],
+        [np.zeros(2), np.ones(3), None],
+    ]
     for values in columns:
         batch = codec.encode({"v": values})
         for start in (0, 1):  # a slice keeps its own offsets
             back = codec.decode_columns(batch.slice(start))["v"]
             want = values[start:]
-            assert [None if b is None else (b.shape, b.tolist()) for b in back] == [None if w is None else (w.shape, w.tolist()) for w in want]  # fmt: skip
+            assert [None if b is None else (b.shape, b.tolist()) for b in back] == [
+                None if w is None else (w.shape, w.tolist()) for w in want
+            ]
             assert all(b is None or not b.flags.writeable for b in back)
 
 
@@ -98,7 +118,9 @@ def test_cell_key_ignores_encoding_path_and_layout():
     wide[:, ::2] = rows
     strided = wide[:, ::2]
     ways = [[{"v": [1, 2, 3]}, {"v": np.array([1, 2, 3])}]]
-    ways.append([{"v": list(rows)}, {"v": rows}, {"v": strided}, {"v": [np.asfortranarray(r) for r in strided]}])  # fmt: skip
+    ways.append(
+        [{"v": list(rows)}, {"v": rows}, {"v": strided}, {"v": [np.asfortranarray(r) for r in strided]}]
+    )
     if TORCH:
         ways.append([{"v": torch.from_numpy(rows)}, {"v": torch.from_numpy(strided)}])
         if torch.cuda.is_available():  # @requires_gpu
@@ -116,13 +138,25 @@ def test_value_keys_match_golden_vectors_shared_with_rust():
     for line in lines:  # each encoding and chunking, and a slice past the first row
         for ipc in line.get("value", line.get("blob"))["ipc"]:
             col = pa.ipc.open_stream(bytes.fromhex(ipc)).read_all().column(0).combine_chunks()
-            if "blob" in line:  # a blob keys by its hash: its pack location stays out
-                col = pa.StructArray.from_arrays([col.field("hash"), pa.array([b"\x01" * 16] * len(col), pa.binary(16))], ["hash", "at"], mask=col.is_null())  # fmt: skip
+            if "blob" in line:  # a blob keys by its hash and name: its pack location stays out
+                col = pa.StructArray.from_arrays(
+                    [
+                        col.field("hash"),
+                        col.field("name"),
+                        pa.array([b"\x01" * 16] * len(col), pa.binary(16)),
+                    ],
+                    ["hash", "name", "at"],
+                    mask=col.is_null(),
+                )
             assert [k.hex() for k in value_keys(pa.record_batch({"v": col}))] == line["keys"]
             assert [k.hex() for k in value_keys(pa.record_batch({"v": col.slice(1)}))] == line["keys"][1:]
 
 
-UNSUPPORTED = [({"v": [object()]}, "object in v"), ({"v": [{"a": [1, {2, 3}]}]}, "set in v"), ({"v": [1, "x"]}, "str in v")]  # fmt: skip
+UNSUPPORTED = [
+    ({"v": [object()]}, "object in v"),
+    ({"v": [{"a": [1, {2, 3}]}]}, "set in v"),
+    ({"v": [1, "x"]}, "str in v"),
+]
 
 
 @pytest.mark.parametrize(("columns", "named"), UNSUPPORTED)

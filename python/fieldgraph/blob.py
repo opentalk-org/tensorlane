@@ -62,11 +62,14 @@ class _Raw(io.RawIOBase):
 
 class Blob(_Base):
     @classmethod
-    def at(cls, root: str, hash: str, at: bytes | None, fetch: Fetch) -> "Blob":
-        local = os.path.join(root, "fg-blobs", hash)
+    def at(cls, root: str, hash: str, at: bytes | None, name: str | None, fetch: Fetch) -> "Blob":
+        """Blob `hash` stored at `at`, filled at `<root>/fg-blobs/<hash>/<name>` (`name`: the file it was
+        made from, else the hash)."""
+        local = os.path.join(root, "fg-blobs", hash, name or hash)
         b = cls(local)
         size = int.from_bytes(at[10:16], "little") if at else None  # `at` = pack u32, off u48, len u48
         b.hash, b.pack, b.size, b._fetch, b._filled, b._local = hash, at, size, fetch, False, local
+        b.blob_name = name
         return b
 
     def with_segments(self, *segments) -> pathlib.Path:
@@ -157,7 +160,14 @@ def bundle(ops) -> tuple[str, pathlib.Path]:
         ]
         todo += [v for v in vars(mod).values() if isinstance(v, types.ModuleType)]
         todo += [sys.modules[r] for r in {parent, *refs} if r and r in sys.modules]
-    lock = next((d / "uv.lock" for d in [pathlib.Path.cwd(), *pathlib.Path.cwd().parents] if (d / "uv.lock").is_file()), None)  # fmt: skip
+    lock = next(
+        (
+            d / "uv.lock"
+            for d in [pathlib.Path.cwd(), *pathlib.Path.cwd().parents]
+            if (d / "uv.lock").is_file()
+        ),
+        None,
+    )
     files.update({"uv.lock": str(lock)} if lock else {})
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
@@ -186,8 +196,12 @@ def _definitions(source: bytes) -> bytes:
     `job.wait`) are blanked, keeping line numbers, so a worker never runs the script again."""
     body = ast.parse(source).body
     kept = [isinstance(n, _DEFINES) for n in body]
-    targets = [{t.id for t in ast.walk(n) if isinstance(t, ast.Name) and isinstance(t.ctx, ast.Store)}
-               if isinstance(n, ast.Assign | ast.AnnAssign) and n.value is not None else set() for n in body]  # fmt: skip
+    targets = [
+        {t.id for t in ast.walk(n) if isinstance(t, ast.Name) and isinstance(t.ctx, ast.Store)}
+        if isinstance(n, ast.Assign | ast.AnnAssign) and n.value is not None
+        else set()
+        for n in body
+    ]
     pure = [bool(t) and not any(isinstance(c, ast.Call) for c in ast.walk(n)) for n, t in zip(body, targets)]
     while True:
         read = {x.id for n, k in zip(body, kept) if k for x in ast.walk(n) if isinstance(x, ast.Name)}

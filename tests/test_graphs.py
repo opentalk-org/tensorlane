@@ -41,7 +41,9 @@ def rows(n: int) -> list[dict]:
 
 
 def calls(p, op: str) -> int:
-    return p.sql("SELECT count(*) AS n FROM fg.calls WHERE op = ? AND status = 'succeeded'", [op]).to_pylist()[0]["n"]  # fmt: skip
+    return p.sql(
+        "SELECT count(*) AS n FROM fg.calls WHERE op = ? AND status = 'succeeded'", [op]
+    ).to_pylist()[0]["n"]
 
 
 @fg.graph

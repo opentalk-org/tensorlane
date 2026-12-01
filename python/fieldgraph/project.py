@@ -91,18 +91,25 @@ class Project:
         elif kind == "delete":
             self._rt.delete(table.name, args[0])
 
-    def _blob(self, hash: str, at: bytes | None) -> blob.Blob:
+    def _blob(self, hash: str, at: bytes | None, name: str | None = None) -> blob.Blob:
         """A stored blob, read lazily through ranged fetches; a directory unpacks on first use."""
         cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
         fetch = lambda h, at, start, end: self._rt.blob_read(h, at, (start, end))
-        return blob.Blob.at(os.path.join(cache, "fieldgraph"), hash, at, fetch)
+        return blob.Blob.at(os.path.join(cache, "fieldgraph"), hash, at, name, fetch)
 
     def _decode(self, batch: pa.RecordBatch) -> list[dict]:
         return codec.decode(batch, self._blob)
 
-    def table(self, name: str, source: Iterable[Mapping | Any] | Table | Column | None = None, *,
-              store: bool | str | None = None, index: Sequence[str] = (), doc: str | None = None,
-              disk_cache: bool | None = None) -> Table:  # fmt: skip
+    def table(
+        self,
+        name: str,
+        source: Iterable[Mapping | Any] | Table | Column | None = None,
+        *,
+        store: bool | str | None = None,
+        index: Sequence[str] = (),
+        doc: str | None = None,
+        disk_cache: bool | None = None,
+    ) -> Table:
         _name(name, "table name")
         _placement(store, index, doc)
         if isinstance(source, Value) or not isinstance(disk_cache, bool | None):
@@ -122,8 +129,17 @@ class Project:
             self._rt.sync(name, codec.encode_rows(list(source), blobs), _paths(blobs), options)
         return t
 
-    def view(self, name: str, sql: str, *, params: Mapping[str, Any] | None = None, store: bool | str = True,
-             index: Sequence[str] = (), doc: str | None = None, disk_cache: bool = False) -> Table:  # fmt: skip
+    def view(
+        self,
+        name: str,
+        sql: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        store: bool | str = True,
+        index: Sequence[str] = (),
+        doc: str | None = None,
+        disk_cache: bool = False,
+    ) -> Table:
         _name(name, "view name")
         _placement(store, index, doc)
         if not isinstance(sql, str) or not sql.strip():
@@ -138,8 +154,18 @@ class Project:
             self._rt.define_view(name, sql, t._params)
         return t
 
-    def worker(self, name: str, *, ops: Sequence[Op | Callable | str], env: str | None = None, cpu: float = 1,
-               gpu: float = 0, memory: str = "4GB", count: int = 1, hosts: str | Sequence[str] = "*") -> None:  # fmt: skip
+    def worker(
+        self,
+        name: str,
+        *,
+        ops: Sequence[Op | Callable | str],
+        env: str | None = None,
+        cpu: float = 1,
+        gpu: float = 0,
+        memory: str = "4GB",
+        count: int = 1,
+        hosts: str | Sequence[str] = "*",
+    ) -> None:
         if any(not (isinstance(o, Op | str) or callable(o)) for o in ops):
             raise TypeError("worker ops are Ops, graph wrappers, functions or op names")
         # A plain function names the op it makes by default (`fg.op(fn)` is named fn.__qualname__).
@@ -156,17 +182,31 @@ class Project:
                 "count >= 1, cpu >= 0, gpu >= 0; docker envs are docker://<image>@sha256:<digest>"
             )
         hosts = [hosts] if isinstance(hosts, str) else list(hosts)
-        self._workers[name] = {"ops": list(ops), "env": env, "cpu": cpu, "gpu": gpu, "memory": memory,
-                               "count": count, "hosts": hosts}  # fmt: skip
+        self._workers[name] = {
+            "ops": list(ops),
+            "env": env,
+            "cpu": cpu,
+            "gpu": gpu,
+            "memory": memory,
+            "count": count,
+            "hosts": hosts,
+        }
 
     def _lock(self, node) -> dict[str, str] | None:
         """The package versions of the worker that runs `node`'s op, when its `env` is a project
         directory (its `uv.lock`, as the node builds it); None: this environment. The narrowest
         listing wins (an op before an `fg.graph`), then the worker name."""
         groups = {g.name.rpartition("#")[0] for g in node.groups}
-        listed = sorted((getattr(e, "_fg_graph", False), name, w["env"]) for name, w in self._workers.items()
-                        for e in w["ops"] if (e.__qualname__ in groups if getattr(e, "_fg_graph", False)
-                                              else (e.name if isinstance(e, Op) else e) == node.op.name))  # fmt: skip
+        listed = sorted(
+            (getattr(e, "_fg_graph", False), name, w["env"])
+            for name, w in self._workers.items()
+            for e in w["ops"]
+            if (
+                e.__qualname__ in groups
+                if getattr(e, "_fg_graph", False)
+                else (e.name if isinstance(e, Op) else e) == node.op.name
+            )
+        )
         env = listed[0][2] if listed else None
         if env is None or env.startswith("docker://"):
             return None
@@ -175,9 +215,15 @@ class Project:
         except (OSError, ValueError):  # an env that does not build fails its job, naming the env
             return None
 
-    def run(self, *targets: Column | Table | Value, follow: bool = False,
-            refresh: Sequence[Op] | Mapping[Op, Table] = (), keep: Sequence[Op] = (), limit: int | None = None,
-            name: str | None = None) -> "Job":  # fmt: skip
+    def run(
+        self,
+        *targets: Column | Table | Value,
+        follow: bool = False,
+        refresh: Sequence[Op] | Mapping[Op, Table] = (),
+        keep: Sequence[Op] = (),
+        limit: int | None = None,
+        name: str | None = None,
+    ) -> "Job":
         if not targets:
             raise ValueError("run needs at least one target")
         sliced = isinstance(refresh, Mapping)
@@ -190,9 +236,19 @@ class Project:
             raise TypeError("targets are refs; limit is an int; refresh and keep hold Ops; slices are views")
         if (limit is not None and limit < 1) or (not sliced and set(refresh) & set(keep)):
             raise ValueError("limit is positive; refresh and keep cannot name one op")
-        slices = [{"op": o.name, "sql": v._view, "params": json.dumps(v._params)} for o, v in refresh.items()] if sliced else []  # fmt: skip
-        options = {"follow": follow, "refresh": [] if sliced else [o.name for o in refresh],
-                   "slices": slices, "keep": [o.name for o in keep], "limit": limit, "name": name}  # fmt: skip
+        slices = (
+            [{"op": o.name, "sql": v._view, "params": json.dumps(v._params)} for o, v in refresh.items()]
+            if sliced
+            else []
+        )
+        options = {
+            "follow": follow,
+            "refresh": [] if sliced else [o.name for o in refresh],
+            "slices": slices,
+            "keep": [o.name for o in keep],
+            "limit": limit,
+            "name": name,
+        }
         meta = {"targets": [repr(t) for t in targets], "client_host": socket.gethostname()}
         graph = ir.graph_ir([*targets, *self._yields(targets)], self._lock, ops := [])
         blobs = dict([blob.bundle([o for o, _ in ops])]) if ops else {}  # SQL runs ship no code
@@ -241,7 +297,12 @@ class Project:
     def _pending(self) -> dict:
         """`pending=`: the IR (as `run` sends it) of the columns assigned on this handle that no run
         has submitted, which SQL and `get` read as recipes with no cells yet (definitions.md)."""
-        refs = [c for t in self._tables.values() for name, c in t._columns.items() if self._sent.get((t.name, name)) is not c._node]  # fmt: skip
+        refs = [
+            c
+            for t in self._tables.values()
+            for name, c in t._columns.items()
+            if self._sent.get((t.name, name)) is not c._node
+        ]
         return {"pending": ir.graph_ir(refs, self._lock)} if refs else {}
 
     def get(self, ref: Value | Column | str) -> Any:
@@ -262,11 +323,17 @@ class Project:
         if not isinstance(op, Op) or not op.is_class:
             raise TypeError("an actor wraps a class op")
         cls, public = op.fn, [m for m in dir(op.fn) if not m.startswith("_")]
-        generators = [m for m in public if inspect.isgeneratorfunction(getattr(cls, m)) or inspect.isasyncgenfunction(getattr(cls, m))]  # fmt: skip
+        generators = [
+            m
+            for m in public
+            if inspect.isgeneratorfunction(getattr(cls, m)) or inspect.isasyncgenfunction(getattr(cls, m))
+        ]
         reserved = [m for m in ("stop", "__enter__", "__exit__") if m in vars(cls)]
         if op.batch or op.by or op.streams or op.concurrency > 1 or generators or reserved:
-            raise ValueError(f"an actor takes no batch, by, stream, concurrency > 1, generator methods "
-                             f"{generators} or stop/__enter__/__exit__ {reserved}")  # fmt: skip
+            raise ValueError(
+                f"an actor takes no batch, by, stream, concurrency > 1, generator methods "
+                f"{generators} or stop/__enter__/__exit__ {reserved}"
+            )
         m = None if idle is None else _IDLE.fullmatch(idle)
         if idle is not None and m is None:
             raise ValueError(f"idle {idle!r}: nonnegative seconds, minutes or hours, as '90s', '10m', '2h'")
@@ -279,9 +346,15 @@ class Project:
 def _op_row(o: Op, key: bytes) -> dict:
     """The `fg.ops` row of an op this run submits under `key`, from its walk."""
     w = o.walk
-    return {"name": o.name, "op_key": key.hex(), "code_hash": w.code.hex(), "doc": inspect.getdoc(o.fn),
-            "packages": json.dumps(list(w.packages)), "reaches": json.dumps(list(w.reaches)),
-            "returns": o.returns}  # fmt: skip
+    return {
+        "name": o.name,
+        "op_key": key.hex(),
+        "code_hash": w.code.hex(),
+        "doc": inspect.getdoc(o.fn),
+        "packages": json.dumps(list(w.packages)),
+        "reaches": json.dumps(list(w.reaches)),
+        "returns": o.returns,
+    }
 
 
 class Job:

@@ -36,7 +36,7 @@ from fieldgraph import blob, tensor
 from fieldgraph.blob import MAIN, Blob
 
 TAG, DEVICE = b"fg", b"fg.device"
-BLOB = pa.struct([("hash", pa.string()), ("at", pa.binary(16))])
+BLOB = pa.struct([("hash", pa.string()), ("name", pa.string()), ("at", pa.binary(16))])  # O-D3
 _LEAVES = (bool, int, float, str, bytes, dt.date, dt.time, dt.timedelta, decimal.Decimal, np.generic)
 _torch, _tensor, _host, _dtype = tensor.is_torch, tensor.is_tensor, tensor.host, tensor.dtype
 
@@ -61,8 +61,12 @@ def type_tag(cls: type) -> str:
     return cls.__qualname__ if module == "builtins" else f"{module}:{cls.__qualname__}"
 
 
-def encode(columns: Mapping[str, list | np.ndarray], blobs: dict | None = None,
-           devices: list | None = None, declared: Mapping[str, pa.Field | None] = {}) -> pa.RecordBatch:  # fmt: skip
+def encode(
+    columns: Mapping[str, list | np.ndarray],
+    blobs: dict | None = None,
+    devices: list | None = None,
+    declared: Mapping[str, pa.Field | None] = {},
+) -> pa.RecordBatch:
     """Encodes named columns; `blobs` collects `content hash → Path` of new blobs, `devices` CUDA
     tensors' `DeviceRef`s (None: copied to the host); `declared` types what values leave null."""
     fields, arrays = [], []
@@ -181,7 +185,10 @@ def _field(name: str, values: list, path: str) -> pa.Field:
             if len({len(v) for v in present}) != 1:
                 raise
             items = [_field(str(i), [v[i] for v in present], f"{path}[{i}]") for i in range(len(first))]
-            return pa.field(name, pa.struct([f.with_metadata({**(f.metadata or {}), b"fg.template": b"list"}) for f in items]))  # fmt: skip
+            return pa.field(
+                name,
+                pa.struct([f.with_metadata({**(f.metadata or {}), b"fg.template": b"list"}) for f in items]),
+            )
     if kind is dict:
         keys = _field("key", [k for v in present for k in v], f"{path}.key")
         items = _field("value", [x for v in present for x in v.values()], f"{path}[]")
@@ -244,20 +251,24 @@ def _build(values: list, field: pa.Field, blobs: dict | None) -> pa.Array:
 
 
 def _blob(path, blobs: dict | None) -> dict:
-    """A blob cell; a blob read in untouched keeps its hash and location without being read."""
+    """A blob cell; a blob read in untouched keeps its hash, name and location without being read."""
     if isinstance(path, Blob):
-        return {"hash": path.hash, "at": path.pack}
+        return {"hash": path.hash, "name": path.blob_name, "at": path.pack}
+    name = pathlib.Path(path).name or None
     if os.path.isdir(path):  # a canonical tar (K21), under its own hash
         path = blob.tar_dir(pathlib.Path(path))
     digest = blake3.blake3(max_threads=blake3.blake3.AUTO).update_mmap(path)  # 3.7x a chunked read
     if blobs is not None:
         blobs[digest.hexdigest()] = pathlib.Path(path)
-    return {"hash": digest.hexdigest(), "at": None}
+    return {"hash": digest.hexdigest(), "name": name, "at": None}
 
 
-def decode(batch: pa.RecordBatch, blob: Callable[[str, bytes | None], pathlib.Path] | None = None,
-           device: Callable[[int], object] | None = None) -> list[dict]:  # fmt: skip
-    """The rows of `batch`; `blob(hash, at)` gives a blob's local path and `device(id)` the
+def decode(
+    batch: pa.RecordBatch,
+    blob: Callable[[str, bytes | None, str | None], pathlib.Path] | None = None,
+    device: Callable[[int], object] | None = None,
+) -> list[dict]:
+    """The rows of `batch`; `blob(hash, at, name)` gives a blob's local path and `device(id)` the
     tensor of a device ref."""
     columns = decode_columns(batch, blob, device)
     return [dict(zip(columns, row, strict=True)) for row in zip(*columns.values(), strict=True)]
@@ -307,7 +318,7 @@ def _decode(arr: pa.Array, field: pa.Field, blob, device=None) -> list:
                 out = [x if x is None else torch.from_numpy(x) for x in out]
         return out
     if tag == "blob":
-        return [None if b is None else blob(b["hash"], b["at"]) for b in arr.to_pylist()]
+        return [None if b is None else blob(b["hash"], b["at"], b["name"]) for b in arr.to_pylist()]
     if pa.types.is_struct(t):
         nulls = arr.is_null().to_pylist()
         children = [_decode(c, f, blob) for c, f in zip(arr.flatten(), t, strict=True)]

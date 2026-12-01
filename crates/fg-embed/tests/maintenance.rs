@@ -153,6 +153,12 @@ async fn compaction_swaps_files_and_remaps_entries_in_one_txn() {
     let old = retired.iter().filter(|f| f.id == f.fragment).count();
     assert!(!new.is_empty() && new.len() < old, "fewer, larger fragments written at {v}: {all:?}");
     let live = |id| written.iter().any(|f| f.id == id);
+    for f in &all {
+        eprintln!(
+            "PROBE f{} frag={} col={:?} v={} retired={:?}",
+            f.id.0, f.fragment.0, f.column_name, f.version, f.retired
+        );
+    }
     assert!(written.iter().all(|f| live(f.fragment)), "no live cell run names a retired fragment");
     let after = texts(&e.p, "SELECT concat(_id, ':', CAST(y AS VARCHAR)) FROM t ORDER BY _pos").await;
     assert_eq!(after, before, "order and values survive");
@@ -210,12 +216,15 @@ async fn system_ops_do_not_delay_user_leases() {
     tokio::time::timeout(DEADLINE, append).await.expect("an append never waits on a system op").unwrap();
     e.s.faults.inject(Op::Put, &data, Action::Block);
     let merged = merges(&e, t).await;
+    let retired = async || files(&e, t).await.iter().filter(|f| f.retired.is_some()).count();
+    let before = retired().await;
     eventually(DEADLINE, async || e.s.faults.blocked() > 0).await;
     // A user job on `u` runs to the end meanwhile: the system lease holds no user slot.
     let job = e.p.run(&double("u")).await.unwrap();
     let done = tokio::time::timeout(DEADLINE, e.p.wait(&job)).await;
     assert_eq!(done.expect("a stalled system op delays no user lease").unwrap(), JobState::Succeeded);
     assert_eq!(merges(&e, t).await, merged, "t's system op was still stalled while the user job ran");
+    assert_eq!(retired().await, before);
     e.s.faults.clear(&data);
-    eventually(DEADLINE, async || merges(&e, t).await > merged).await;
+    eventually(DEADLINE, async || retired().await > before).await; // the stalled op then lands
 }

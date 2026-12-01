@@ -54,7 +54,9 @@ def test_table_in_another_store_keeps_its_rows_cache_and_files_there(s3, tmp_pat
     keys = objects(s3, "other-store")
     assert any(k.startswith("root/tables/") and "/data/f" in k for k in keys), keys  # rows
     assert any(k.startswith("root/tables/") and "/data/c" in k for k in keys), keys  # cached cells
-    assert not list((tmp_path / "main").glob("tables/*/data/*")), "nothing of t in the project store"
+    placed = {k.split("/")[2] for k in keys if "/data/" in k}  # root/tables/<id>/data/...
+    home = {f.parts[-3] for f in (tmp_path / "main").glob("tables/*/data/*")}  # system tables live here
+    assert placed and not placed & home, "nothing of t in the project store"
 
 
 def test_moving_a_table_keeps_results_versions_and_cache(s3, tmp_path):

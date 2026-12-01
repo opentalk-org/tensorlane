@@ -29,7 +29,10 @@ acc = fg.op(Acc, resume="state")
 
 
 def inputs(*passes):
-    return [({"Input": {"param": "xs", "pass": i, "end": True}}, codec.encode({"value": v})) for i, v in enumerate(passes)]  # fmt: skip
+    return [
+        ({"Input": {"param": "xs", "pass": i, "end": True}}, codec.encode({"value": v}))
+        for i, v in enumerate(passes)
+    ]
 
 
 def test_each_iter_opens_a_pass(module):
@@ -48,18 +51,46 @@ def kinds(got):
 def test_checkpoint_is_the_last_yield_of_the_resume_type(module):
     m = module(SRC)
     (got,) = serve(m, ("train", {}, *inputs([1, 2])))
-    assert kinds(got) == ["Pass", "Yield", "Yield", "Checkpoint", "Yield", "Yield", "Checkpoint", "Yield", "Mark"]  # fmt: skip
+    assert kinds(got) == [
+        "Pass",
+        "Yield",
+        "Yield",
+        "Checkpoint",
+        "Yield",
+        "Yield",
+        "Checkpoint",
+        "Yield",
+        "Mark",
+    ]
     assert checkpoints(got) == [m.State(1), m.State(3)], "a later dict yield does not replace it"
     reads = [next(iter(x.values()))["read"] for x, _ in got if {"Yield", "Checkpoint"} & set(x)]
     assert reads == [[1], [1], [1], [2], [2], [2], [2]], "rows consumed when each was sent (N-chain R6)"
     yields = [b for x, b in got if "Yield" in x]
-    assert yields[1] == [{"n": 1}] and yields[2] == [{"draw": None, "after": 1}, {"draw": yields[2][1]["draw"], "after": None}]  # fmt: skip
-    sent, calls = [], [({"ActorCall": {"seq": i, "method": "add"}}, codec.encode({"k": [k]})) for i, k in enumerate((2, 0))]  # fmt: skip
-    msgs = iter([({"Init": {"instance": "0b" * 16, "entry": f"{m.__name__}:acc", "seed": 3}}, None), *calls, (END, None), None])  # fmt: skip
+    assert yields[1] == [{"n": 1}] and yields[2] == [
+        {"draw": None, "after": 1},
+        {"draw": yields[2][1]["draw"], "after": None},
+    ]
+    sent, calls = (
+        [],
+        [
+            ({"ActorCall": {"seq": i, "method": "add"}}, codec.encode({"k": [k]}))
+            for i, k in enumerate((2, 0))
+        ],
+    )
+    msgs = iter(
+        [
+            ({"Init": {"instance": "0b" * 16, "entry": f"{m.__name__}:acc", "seed": 3}}, None),
+            *calls,
+            (END, None),
+            None,
+        ]
+    )
     asyncio.run(
         worker.serve_stream(lambda: next(msgs), lambda m, b=None: sent.append((m, b)))
     )  # an actor: its resume-type reply too
-    assert kinds(sent) == ["Return", "Checkpoint", "Stats", "Return", "Stats", "Mark"], "Stats ends each call (R10)"  # fmt: skip
+    assert kinds(sent) == ["Return", "Checkpoint", "Stats", "Return", "Stats", "Mark"], (
+        "Stats ends each call (R10)"
+    )
 
 
 def test_worker_reseeds_at_each_closed_link(module):
@@ -70,5 +101,9 @@ def test_worker_reseeds_at_each_closed_link(module):
     seed = worker.link_seed("0" * 32, state)  # a restart after link 0 resumes its state after the reseed
     assert draws == [random.Random(5).random(), random.Random(seed).random()]
     (again,) = serve(m, ("train", {"__fg_resume": [state]}, *inputs([2])), seed=seed)
-    assert [r for _, b in again if b for r in b if isinstance(r, dict) and r.get("draw")] == [{"draw": draws[1]}]  # fmt: skip
-    assert checkpoints(again) == checkpoints(fresh)[1:], "the restart draws and checkpoints as a fresh run did"  # fmt: skip
+    assert [r for _, b in again if b for r in b if isinstance(r, dict) and r.get("draw")] == [
+        {"draw": draws[1]}
+    ]
+    assert checkpoints(again) == checkpoints(fresh)[1:], (
+        "the restart draws and checkpoints as a fresh run did"
+    )

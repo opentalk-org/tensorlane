@@ -248,3 +248,31 @@ async fn an_arrival_order_input_ends_after_every_writer() {
     tx.send((GenId(3), Msg::Mark(Mark::End))).await.unwrap();
     assert_eq!(released(&mut events, 2000).await, (vec![], true));
 }
+
+#[tokio::test]
+async fn a_live_edge_waits_for_announced_writers_and_ends_opened_ones_by_their_own_end() {
+    let ((tx, rx), (out, mut events)) = (mpsc::channel(16), mpsc::channel(16));
+    let live = merge::Live { rx, writers: vec![GenId(1)], ordered: true, marks: false };
+    tokio::spawn(merge::follow(TableId(1), None, live, out, None, None));
+    let batch = |p: &[i64]| Msg::Rows { batch: rows(&vec!["r"; p.len()], p), file: FileId(9) };
+    let push = |w: u64| Msg::Push(fg_model::wire::Push { table: TableId(1), writer: GenId(w) });
+    let ended = |w: u64| {
+        Msg::Ended(fg_model::wire::Ended {
+            generation: GenId(w),
+            last: vec![],
+            outcome: fg_model::wire::Outcome::Done,
+        })
+    };
+    // Writer 3 was granted after this lease: the coordinator announces it (the node sends Advanced([])).
+    tx.send((GenId(3), Msg::Mark(Mark::Advanced(Pos(vec![]))))).await.unwrap();
+    tx.send((GenId(1), push(1))).await.unwrap();
+    tx.send((GenId(1), batch(&[1]))).await.unwrap();
+    // The coordinator's end of writer 1 overtakes its edge: an opened edge ends by its own End.
+    tx.send((GenId(1), ended(1))).await.unwrap();
+    tx.send((GenId(1), batch(&[2]))).await.unwrap();
+    tx.send((GenId(1), Msg::Mark(Mark::End))).await.unwrap();
+    assert_eq!(released(&mut events, 100).await, (vec![], false), "writer 3 may still send below 1");
+    // Writer 3's edge never opened here: the coordinator's end ends it.
+    tx.send((GenId(3), ended(3))).await.unwrap();
+    assert_eq!(released(&mut events, 2000).await, (vec![1, 2], true));
+}

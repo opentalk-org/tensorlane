@@ -45,7 +45,9 @@ def package(tmp_path, monkeypatch):
 
     def lock(version: str, git: str | None = None) -> Path:
         src = source.get(git, f'{{ git = "https://example.com/fakepkg?rev=main#{git}" }}')
-        (path := tmp_path / f"uv-{version}-{git}.lock").write_text(f'[[package]]\nname = "FakePkg"\nversion = "{version}"\nsource = {src}\n')  # fmt: skip
+        (path := tmp_path / f"uv-{version}-{git}.lock").write_text(
+            f'[[package]]\nname = "FakePkg"\nversion = "{version}"\nsource = {src}\n'
+        )
         return path
 
     return site, lock

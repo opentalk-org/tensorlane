@@ -19,10 +19,12 @@ from fieldgraph.blob import Blob
 
 def fake():
     p, calls = fg.Project("p", None), []
-    p._rt = types.SimpleNamespace(run=lambda ir, workers, options, meta, blobs: calls.append((meta, blobs)) or "job-1",
-                                  sql=lambda q, params, **kw: calls.append(kw) or [pa.record_batch({"n": [1]})],
-                                  get_column=lambda t, c, **kw: calls.append(kw) or pa.table({"v": [2]}),
-                                  declare=lambda *a: None)  # fmt: skip
+    p._rt = types.SimpleNamespace(
+        run=lambda ir, workers, options, meta, blobs: calls.append((meta, blobs)) or "job-1",
+        sql=lambda q, params, **kw: calls.append(kw) or [pa.record_batch({"n": [1]})],
+        get_column=lambda t, c, **kw: calls.append(kw) or pa.table({"v": [2]}),
+        declare=lambda *a: None,
+    )
     return p, calls
 
 
@@ -31,16 +33,26 @@ def test_sql_and_get_send_the_definitions_no_run_has_submitted(module):
     t, f = p.table("t"), fg.op(module("def f(x):\n    return x\n").f)
     t["d"] = f(t.x)
     assert p.sql("SELECT d FROM t").to_pylist() == [{"n": 1}] and p.get(t.d) == [2]
-    assert calls[0] == calls[1] and json.loads(calls[0]["pending"])["targets"] == [{"Column": {"table": "t", "column": "d"}}]  # fmt: skip
+    assert calls[0] == calls[1] and json.loads(calls[0]["pending"])["targets"] == [
+        {"Column": {"table": "t", "column": "d"}}
+    ]
     p.run(t.d), p.sql("SELECT d FROM t").to_pylist()
     t["e"] = f(t.d)
     p.sql("SELECT 1").to_pylist()
-    assert calls[3] == {} and json.loads(calls[4]["pending"])["targets"] == [{"Column": {"table": "t", "column": "e"}}]  # fmt: skip
+    assert calls[3] == {} and json.loads(calls[4]["pending"])["targets"] == [
+        {"Column": {"table": "t", "column": "e"}}
+    ]
 
 
 def test_run_meta_names_the_git_commit_and_a_hash_of_uncommitted_changes(module, tmp_path, monkeypatch):
     (repo := tmp_path / "repo").mkdir()
-    git = lambda *a: subprocess.run(["git", "-c", "user.name=u", "-c", "user.email=u@x", *a], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()  # fmt: skip
+    git = lambda *a: subprocess.run(
+        ["git", "-c", "user.name=u", "-c", "user.email=u@x", *a],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
     git("init", "-q"), (repo / "a.txt").write_text("a"), git("add", "."), git("commit", "-qm", "a")
     monkeypatch.chdir(repo)
     p, runs = fake()
@@ -50,7 +62,9 @@ def test_run_meta_names_the_git_commit_and_a_hash_of_uncommitted_changes(module,
         _ = text and (repo / "notes.txt").write_text(text)
         p.run(t.d)
     metas = [m for m, _ in runs]
-    assert {m["git_commit"] for m in metas} == {git("rev-parse", "HEAD")} and metas[0]["git_dirty_hash"] is None  # fmt: skip
+    assert {m["git_commit"] for m in metas} == {git("rev-parse", "HEAD")} and metas[0][
+        "git_dirty_hash"
+    ] is None
     assert None != metas[1]["git_dirty_hash"] != metas[2]["git_dirty_hash"], "untracked content counts"
 
 
@@ -59,7 +73,9 @@ def test_run_uploads_the_reached_source_and_lockfile_as_one_canonical_tar_zst(mo
     (tmp_path / "uv.lock").write_text("version = 1\n")
     helper = module("def helper(x):\n    return x + 1\n")
     unused = module("X = 1\n")  # imported by the op's module, so the worker's import needs it
-    m = module(f"import {helper.__name__}, {unused.__name__}\ndef f(x):\n    return {helper.__name__}.helper(x)\n")  # fmt: skip
+    m = module(
+        f"import {helper.__name__}, {unused.__name__}\ndef f(x):\n    return {helper.__name__}.helper(x)\n"
+    )
     p, runs = fake()
     t = fg.Table(p, name="t", editable=True)
     t["y"] = fg.op(m.f)(t.x)
@@ -68,9 +84,13 @@ def test_run_uploads_the_reached_source_and_lockfile_as_one_canonical_tar_zst(mo
     assert again == (meta, blobs) and list(blobs) == [meta["bundle"]], "one blob, the same bytes each run"
     data = pathlib.Path(blobs[meta["bundle"]]).read_bytes()
     assert blake3.blake3(data).hexdigest() == meta["bundle"]
-    members = tarfile.TarFile(fileobj=io.BytesIO(pa.CompressedInputStream(pa.BufferReader(data), "zstd").read())).getmembers()  # fmt: skip
+    members = tarfile.TarFile(
+        fileobj=io.BytesIO(pa.CompressedInputStream(pa.BufferReader(data), "zstd").read())
+    ).getmembers()
     names = sorted(f"{x.__name__}.py" for x in (helper, unused, m))
-    assert [x.name for x in members] == [*names, "uv.lock"] and {(x.mtime, x.uid, x.gid) for x in members} == {(0, 0, 0)}  # fmt: skip
+    assert [x.name for x in members] == [*names, "uv.lock"] and {
+        (x.mtime, x.uid, x.gid) for x in members
+    } == {(0, 0, 0)}
 
 
 def _tar_zst(path: pathlib.Path, files: dict[str, str]) -> pathlib.Path:
@@ -78,22 +98,36 @@ def _tar_zst(path: pathlib.Path, files: dict[str, str]) -> pathlib.Path:
         for name, text in files.items():
             (info := tarfile.TarInfo(name)).size = len(text)
             tar.addfile(info, io.BytesIO(text.encode()))
-    path.parent.mkdir(exist_ok=True), path.write_bytes(pa.compress(buf.getvalue(), codec="zstd", asbytes=True))  # fmt: skip
+    (
+        path.parent.mkdir(exist_ok=True),
+        path.write_bytes(pa.compress(buf.getvalue(), codec="zstd", asbytes=True)),
+    )
     return path
 
 
 def test_worker_unpacks_the_bundle_once_and_loads_a_main_script_from_it(tmp_path, monkeypatch):
     main = "import dataclasses\n@dataclasses.dataclass\nclass M:\n    v: int\ndef f(x):\n    return M(x)\n"
-    blob = _tar_zst(tmp_path / "b/h1.tar.zst", {"__fg_main__.py": main + "if __name__ == '__main__':\n    raise SystemExit\n"})  # fmt: skip
-    monkeypatch.setattr(sys, "path", list(sys.path)), monkeypatch.delitem(sys.modules, "__fg_main__", raising=False)  # fmt: skip
+    blob = _tar_zst(
+        tmp_path / "b/h1.tar.zst",
+        {"__fg_main__.py": main + "if __name__ == '__main__':\n    raise SystemExit\n"},
+    )
+    (
+        monkeypatch.setattr(sys, "path", list(sys.path)),
+        monkeypatch.delitem(sys.modules, "__fg_main__", raising=False),
+    )
     for _ in range(2):  # the second worker finds it unpacked
         monkeypatch.setenv("FG_BUNDLE", str(blob)), worker.bundle_path()
-    assert sys.path[0] == str(tmp_path / "b/h1") and sorted(os.listdir(tmp_path / "b")) == ["h1", "h1.tar.zst"]  # fmt: skip
+    assert sys.path[0] == str(tmp_path / "b/h1") and sorted(os.listdir(tmp_path / "b")) == [
+        "h1",
+        "h1.tar.zst",
+    ]
     out = worker._load("__main__:f").fn(3)
     assert dataclasses.asdict(out) == {"v": 3} and codec.type_tag(type(out)) == "record:__main__:M"
     monkeypatch.setenv("FG_BUNDLE", str(_tar_zst(tmp_path / "b/h2.tar.zst", {"../evil.py": ""})))
     pytest.raises(ValueError, worker.bundle_path).match("outside")
-    assert sorted(os.listdir(tmp_path / "b")) == ["h1", "h1.tar.zst", "h2.tar.zst"], "no member escapes; no staging left"  # fmt: skip
+    assert sorted(os.listdir(tmp_path / "b")) == ["h1", "h1.tar.zst", "h2.tar.zst"], (
+        "no member escapes; no staging left"
+    )
 
 
 def test_a_directory_blob_is_a_canonical_tar_that_unpacks_on_use(tmp_path):
@@ -106,6 +140,24 @@ def test_a_directory_blob_is_a_canonical_tar_that_unpacks_on_use(tmp_path):
     os.utime(d / "a.txt", (0, 12345))  # a canonical tar keeps no times: the same tree, the same hash
     assert codec.encode({"f": [d]}).column(0).to_pylist() == [cell]
     data = blobs[cell["hash"]].read_bytes()
-    got = Blob.at(str(tmp_path / "cache"), cell["hash"], None, lambda h, at, s, e: (data[s:e], len(data)))
+    got = Blob.at(
+        str(tmp_path / "cache"), cell["hash"], None, cell["name"], lambda h, at, s, e: (data[s:e], len(data))
+    )
     assert (got / "a.txt").read_text() == "in a dir" and (got / "sub" / "b.bin").read_bytes() == b"\x00\x01"
     assert sorted(p.name for p in pathlib.Path(got).iterdir()) == ["a.txt", "sub"]
+
+
+def test_a_blob_keeps_its_file_name_through_encode_and_decode(tmp_path):
+    f = tmp_path / "x.zip"
+    f.write_bytes(b"zipped")
+    blobs = {}
+    batch = codec.encode({"f": [f]}, blobs)
+    [cell] = batch.column(0).to_pylist()
+    data = blobs[cell["hash"]].read_bytes()
+    fetch = lambda h, at, s, e: (data[s:e], len(data))
+    [row] = codec.decode(batch, lambda h, at, name: Blob.at(str(tmp_path / "cache"), h, at, name, fetch))
+    assert (row["f"].name, row["f"].read_bytes()) == ("x.zip", b"zipped")
+    assert pathlib.Path(os.fspath(row["f"])).name == "x.zip", "a library opening the file sees its name"
+    assert codec.encode({"f": [row["f"]]}).column(0).to_pylist() == [cell], (
+        "untouched: same hash, name and place"
+    )

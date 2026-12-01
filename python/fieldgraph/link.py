@@ -126,8 +126,13 @@ class Stream:
         inbox.send({"Pass": {"param": param}})
         inbox.consumed[param] = 0
         while True:
-            meta, body = inbox.take(lambda m: isinstance(m, dict) and m.get("Input", {}).get("param") == param
-                                    and m["Input"]["pass"] == n)  # fmt: skip
+            meta, body = inbox.take(
+                lambda m: (
+                    isinstance(m, dict)
+                    and m.get("Input", {}).get("param") == param
+                    and m["Input"]["pass"] == n
+                )
+            )
             if meta is None:
                 raise EOFError(f"stream {param!r} closed during pass {n}")
             rows = inbox.rows(body)

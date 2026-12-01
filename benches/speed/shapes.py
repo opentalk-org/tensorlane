@@ -150,13 +150,39 @@ def define(shape: str, p, n: int, tmp: Path):
     return run(targets[shape]())
 
 
-SHAPES = ["row", "expand", "reduce", "stream", "set_view", "live_join", "row_stream", "expand_stream",
-          "value", "source", "actor", "loop", "row_view", "follow", "by", "ranks", "batch", "blobs"]  # fmt: skip
+SHAPES = [
+    "row",
+    "expand",
+    "reduce",
+    "stream",
+    "set_view",
+    "live_join",
+    "row_stream",
+    "expand_stream",
+    "value",
+    "source",
+    "actor",
+    "loop",
+    "row_view",
+    "follow",
+    "by",
+    "ranks",
+    "batch",
+    "blobs",
+]
 STATEFUL = {"reduce", "stream", "value", "source", "actor", "loop", "follow", "by", "ranks"}
 # Each shape's requests.md row: its local RTT target.
-ROW = {"expand": "expand.cold", "expand_stream": "expand.cold", "follow": "follow.append",
-       "set_view": "follow.views5", "row_view": "follow.views5", "live_join": "follow.views5",
-       "actor": "actor.ckpt", "loop": "resume.append", "blobs": "blob.cold"}  # fmt: skip
+ROW = {
+    "expand": "expand.cold",
+    "expand_stream": "expand.cold",
+    "follow": "follow.append",
+    "set_view": "follow.views5",
+    "row_view": "follow.views5",
+    "live_join": "follow.views5",
+    "actor": "actor.ckpt",
+    "loop": "resume.append",
+    "blobs": "blob.cold",
+}
 
 
 def wait(cond, deadline: float = 100.0) -> None:

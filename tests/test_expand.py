@@ -117,14 +117,24 @@ def test_children_ids_parents_and_order(p):
     pos = {r["_id"]: r["_pos"] for r in rows(p, "SELECT _id, _pos FROM t")}
     got = rows(p, "SELECT _id, _parent, _pos, v FROM o ORDER BY _pos")
     assert [(r["_id"], r["_parent"], r["v"]) for r in got] == [
-        ("a/0", "a", 20), ("a/1", "a", 21), ("b/0", "b", 10), ("c/0", "c", 30), ("c/1", "c", 31), ("c/2", "c", 32)
-    ]  # fmt: skip
+        ("a/0", "a", 20),
+        ("a/1", "a", 21),
+        ("b/0", "b", 10),
+        ("c/0", "c", 30),
+        ("c/1", "c", 31),
+        ("c/2", "c", 32),
+    ]
     for r in got:
         i = int(r["_id"].split("/")[1])
         assert r["_pos"][-len(pos[r["_parent"]]) - 1 :] == pos[r["_parent"]] + [i], "_pos = P ++ [i]"
     assert [r["_id"] for r in rows(p, "SELECT _id FROM k ORDER BY _pos")] == [
-        "k2-0", "k2-1", "k1-0", "k3-0", "k3-1", "k3-2"
-    ], "key= gives _id"  # fmt: skip
+        "k2-0",
+        "k2-1",
+        "k1-0",
+        "k3-0",
+        "k3-1",
+        "k3-2",
+    ], "key= gives _id"
 
 
 def test_deleting_a_parent_removes_its_children(p):
@@ -135,8 +145,10 @@ def test_deleting_a_parent_removes_its_children(p):
     t.delete("c")
     ok(p.run(o))
     assert rows(p, "SELECT _parent, v, w FROM o ORDER BY _pos") == [
-        {"_parent": "a", "v": 20, "w": 40}, {"_parent": "a", "v": 21, "w": 42}, {"_parent": "b", "v": 10, "w": 20}
-    ], "the children and their cells are gone"  # fmt: skip
+        {"_parent": "a", "v": 20, "w": 40},
+        {"_parent": "a", "v": 21, "w": 42},
+        {"_parent": "b", "v": 10, "w": 20},
+    ], "the children and their cells are gone"
 
 
 def test_duplicate_child_id_fails_the_job_with_a_reason(p, capfd):
@@ -153,8 +165,9 @@ def test_duplicate_child_id_fails_the_job_with_a_reason(p, capfd):
     t.delete("b")
     ok(p.run(o))
     assert rows(p, "SELECT _id, _parent FROM o ORDER BY _pos") == [
-        {"_id": "x", "_parent": "a"}, {"_id": "y", "_parent": "c"}
-    ], "a deleted parent's ids are free again"  # fmt: skip
+        {"_id": "x", "_parent": "a"},
+        {"_id": "y", "_parent": "c"},
+    ], "a deleted parent's ids are free again"
 
 
 @pytest.mark.embed_only  # measures this process, where the embedded node runs
@@ -214,8 +227,11 @@ def test_sliced_refresh_replaces_children_and_removes_obsolete_ones(p, tmp_path)
     extra.write_text("0")
     ok(p.run(o, refresh={op: p.view("only_a", "SELECT _id FROM t WHERE _id = 'a'")}))
     assert rows(p, "SELECT _parent, v FROM o ORDER BY _pos") == [
-        {"_parent": "a", "v": 200}, {"_parent": "a", "v": 201}, {"_parent": "b", "v": 100}, {"_parent": "b", "v": 101}
-    ], "only a recomputes, and its third child is gone"  # fmt: skip
+        {"_parent": "a", "v": 200},
+        {"_parent": "a", "v": 201},
+        {"_parent": "b", "v": 100},
+        {"_parent": "b", "v": 101},
+    ], "only a recomputes, and its third child is gone"
 
 
 def test_unchanged_rerun_reads_no_rows(p, tmp_path):

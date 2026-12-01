@@ -21,9 +21,12 @@ def test_graph_rejects_input_mutation(p):
     t = fg.Table(p, name="t", editable=True)
     t["y"] = fg.op(double)(t.x)
     before = dict(t._columns)
-    mutations = [lambda table: table.__setitem__("z", fg.op(double)(table.x)), lambda table: table.rename("y", "w"),
-                 lambda table: table.__setitem__("y", fg.op(double, name="other")(table.x)),
-                 lambda table: table.__delitem__("y")]  # fmt: skip
+    mutations = [
+        lambda table: table.__setitem__("z", fg.op(double)(table.x)),
+        lambda table: table.rename("y", "w"),
+        lambda table: table.__setitem__("y", fg.op(double, name="other")(table.x)),
+        lambda table: table.__delitem__("y"),
+    ]
     for mutate in mutations:
         with pytest.raises(ValueError, match="input"):
             fg.graph(mutate)(t)
@@ -50,8 +53,13 @@ def test_graph_returns_the_wiring_result(p):
         return {"y": fg.op(double)(table.x), "inner": inner}, (k,)
 
     (out, rest) = wiring(fg.Table(p, name="t", editable=True), k=3)
-    assert rest == (3,) and isinstance(out["y"], fg.Column) and wiring._fg_graph and wiring.__name__ == "wiring"  # fmt: skip
-    g, col = json.loads(ir.graph_ir([out["inner"].z], None)), lambda c: {"Column": {"table": "inner", "column": c}}  # fmt: skip
+    assert (
+        rest == (3,) and isinstance(out["y"], fg.Column) and wiring._fg_graph and wiring.__name__ == "wiring"
+    )
+    g, col = (
+        json.loads(ir.graph_ir([out["inner"].z], None)),
+        lambda c: {"Column": {"table": "inner", "column": c}},
+    )
     assert g["groups"] == [[f"{wiring.__qualname__}#1", [col("y"), col("z")]]], "every node it defined"
     assert [n for n, _ in g["nodes"]] == [col("y"), col("z")], "a member enters with the group"
     assert "groups" not in json.loads(ir.graph_ir([fg.Table(p, name="u")], None)), "omitted when empty"

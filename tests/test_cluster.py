@@ -66,8 +66,14 @@ def test_remote_ops_run_over_tls(p, cluster):
     # Once the cluster has tokens, a node joins only with a node token of its own.
     client, node = cluster.token()["secret"], cluster.token("--node")["secret"]
     joining = cluster.env("node-x", FG_STORE=cluster.store, FG_TOKEN=client)
-    refused = subprocess.run([FG, "node", "--connect", cluster.nodes], env=joining, capture_output=True, text=True,
-                             timeout=30, check=False)  # fmt: skip
+    refused = subprocess.run(
+        [FG, "node", "--connect", cluster.nodes],
+        env=joining,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
     assert refused.returncode != 0 and "node token" in refused.stderr, refused.stderr
     joining = cluster.env("node-y", FG_STORE=cluster.store, FG_TOKEN=node)
     cluster.procs["node-y"] = subprocess.Popen([FG, "node", "--connect", cluster.nodes], env=joining)

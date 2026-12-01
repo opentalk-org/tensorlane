@@ -69,7 +69,10 @@ def views(arr: pa.Array) -> list:
     if arr.null_count == 0 and (row := _uniform(cuts, shape)):  # rank >= 1, one shape: one reshape
         return list(flat.reshape(len(arr), *row))
     dims = [-1] * len(arr) if vector else shape.to_pylist()
-    return [None if n else flat[cuts[i] : cuts[i + 1]].reshape(dims[i]) for i, n in enumerate(arr.is_null().to_pylist())]  # fmt: skip
+    return [
+        None if n else flat[cuts[i] : cuts[i + 1]].reshape(dims[i])
+        for i, n in enumerate(arr.is_null().to_pylist())
+    ]
 
 
 def _uniform(cuts: np.ndarray, shape: pa.Array | None) -> tuple | None:
@@ -147,10 +150,16 @@ def export(t) -> dict:
     _call("cuIpcGetMemHandle", ctypes.byref(handle), base)
     ref_id = next(_ids)
     _held[ref_id] = t
-    return {"id": ref_id, "device": list(_uuid(t.device.index)), "handle": list(handle.reserved),
-            "offset": ptr - base.value, "len": t.numel() * t.element_size(),
-            "dtype": str(t.dtype).removeprefix("torch."), "shape": list(t.shape),
-            "strides": list(t.stride())}  # fmt: skip
+    return {
+        "id": ref_id,
+        "device": list(_uuid(t.device.index)),
+        "handle": list(handle.reserved),
+        "offset": ptr - base.value,
+        "len": t.numel() * t.element_size(),
+        "dtype": str(t.dtype).removeprefix("torch."),
+        "shape": list(t.shape),
+        "strides": list(t.stride()),
+    }
 
 
 def release(ref_id: int) -> None:
@@ -162,10 +171,16 @@ class _Device:
 
     def __init__(self, ref: dict, ptr: int):
         item = np.dtype(ref["dtype"]).itemsize
-        self.base, self.__cuda_array_interface__ = ptr, {
-            "shape": tuple(ref["shape"]), "typestr": np.dtype(ref["dtype"]).str, "version": 3,
-            "data": (ptr + ref["offset"], True), "strides": tuple(s * item for s in ref["strides"]),
-        }  # fmt: skip
+        self.base, self.__cuda_array_interface__ = (
+            ptr,
+            {
+                "shape": tuple(ref["shape"]),
+                "typestr": np.dtype(ref["dtype"]).str,
+                "version": 3,
+                "data": (ptr + ref["offset"], True),
+                "strides": tuple(s * item for s in ref["strides"]),
+            },
+        )
 
 
 def open_ref(ref: dict):

@@ -271,6 +271,13 @@ impl Shared {
                     .map(|f| f.id)
                     .collect::<BTreeSet<_>>()
             });
+            eprintln!(
+                "PROBE yields job={} t={} frags={:?} covered={covered} same={:?}",
+                job.0,
+                t.0,
+                fragments,
+                now.as_ref().ok().map(|n| n == &read)
+            );
             if covered || now.ok() != Some(read) {
                 out.push(job);
             }

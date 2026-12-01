@@ -60,11 +60,20 @@ def _tagged(kind: str, *fields: str):
 def exec_spec(o: Op, cost: str | None) -> dict:
     """`Exec`: how the op runs, never keyed. A callable cost is an unstored column (K12)."""
     b = o.batch
-    batch = b and {"max_items": b.max_items, "max_cost": None if b.max_cost is None else float(b.max_cost),
-                   "cost": cost if callable(b.cost) else b.cost, "max_wait_ms": b.max_wait_ms}  # fmt: skip
+    batch = b and {
+        "max_items": b.max_items,
+        "max_cost": None if b.max_cost is None else float(b.max_cost),
+        "cost": cost if callable(b.cost) else b.cost,
+        "max_wait_ms": b.max_wait_ms,
+    }
     timeout = None if o.timeout is None else round(o.timeout * 1000)
-    return {"retries": o.retries, "timeout_ms": timeout, "concurrency": o.concurrency, "batch": batch,
-            "profile": o.profile}  # fmt: skip
+    return {
+        "retries": o.retries,
+        "timeout_ms": timeout,
+        "concurrency": o.concurrency,
+        "batch": batch,
+        "profile": o.profile,
+    }
 
 
 Locks = Callable[[_Node], dict[str, str] | None] | None  # the worker lock each op node keys with
@@ -105,8 +114,13 @@ class _Graph:
     def op(self, node: _Node, cost: str | None = None) -> dict:
         o, key = node.op, self.key(node)
         self.ops[o.name] = o, key
-        spec = {"name": o.name, "op_key": key.hex(), "lang": "python", "entry": o.entry,
-                "exec": exec_spec(o, cost)}  # fmt: skip
+        spec = {
+            "name": o.name,
+            "op_key": key.hex(),
+            "lang": "python",
+            "entry": o.entry,
+            "exec": exec_spec(o, cost),
+        }
         if o.is_class and o.init:  # sent once per worker process as its `Init`
             spec["init"] = {k: self.param(None, _param(v, k)) for k, v in sorted(o.init.items())}
         return spec
@@ -136,8 +150,11 @@ class _Graph:
 
     def params(self, table: str | None, node: _Node, keyed: bool = False) -> dict:
         streams = node.op.streams
-        return {k: self.stream(v) if k in streams else self.param(table, v, keyed)
-                for k, v in sorted(node.params.items()) if not (k in streams and v is None)}  # fmt: skip
+        return {
+            k: self.stream(v) if k in streams else self.param(table, v, keyed)
+            for k, v in sorted(node.params.items())
+            if not (k in streams and v is None)
+        }
 
     def derived(self, tag: bytes, node: _Node, table: str | None) -> str:
         """The name of an unnamed node, with constants by digest only (K11). An unstored column is
@@ -157,8 +174,12 @@ class _Graph:
 
     def add_column(self, table: str, name: str, node: _Node, store: str) -> None:
         cost = None if node.cost is None else self.column(table, node.cost)
-        body = {"op": self.op(node, cost), "params": self.params(table, node),
-                "constants": node.constants.hex(), "store": store}  # fmt: skip
+        body = {
+            "op": self.op(node, cost),
+            "params": self.params(table, node),
+            "constants": node.constants.hex(),
+            "store": store,
+        }
         self.add(("Column", table, name), {"Column": body}, node.groups)
 
     def table(self, t: Table) -> str:
@@ -177,8 +198,14 @@ class _Graph:
             return name
         node, over = t._node, t._over and self.table(t._over)
         name = self.derived(b"fg-rows", node, over)
-        body = {"op": self.op(node), "params": self.params(over, node), "constants": node.constants.hex(),
-                "over": over, "id_field": node.op.id_field or "", "by": node.op.by}  # fmt: skip
+        body = {
+            "op": self.op(node),
+            "params": self.params(over, node),
+            "constants": node.constants.hex(),
+            "over": over,
+            "id_field": node.op.id_field or "",
+            "by": node.op.by,
+        }
         self.add(("Rows", name), {"Rows": body}, t._groups)
         return name
 
