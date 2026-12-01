@@ -6,6 +6,7 @@ use fg_model::ids::Key;
 use fg_testkit::TempStore;
 use futures::TryStreamExt;
 use lance::deps::datafusion::arrow::compute::concat_batches;
+use lance::deps::datafusion::arrow::util::display::array_value_to_string;
 use lance::table::format::Manifest;
 
 struct Env(TempStore, Store, Catalog, TableId);
@@ -255,42 +256,34 @@ async fn a_computed_column_takes_its_ops_declared_type_before_any_cell() -> Resu
 }
 
 #[tokio::test]
-async fn zz_thin_probe_list_null_under_list_int() -> Result<()> {
+async fn a_list_of_only_empty_lists_takes_the_type_seen_elsewhere() -> Result<()> {
     use arrow_array::builder::{Int64Builder, ListBuilder, NullBuilder};
     let e = Env::new().await;
-    let frag = |id: u64, ids: &[&str], v: ArrayRef| {
-        let id_column: ArrayRef = Arc::new(StringArray::from(ids.to_vec()));
-        let pos: ArrayRef =
-            Arc::new(Pos::to_arrow(&(0..ids.len()).map(|i| p_(&[id as i64, i as i64])).collect::<Vec<_>>()));
-        RecordBatch::try_from_iter([("_id", id_column), ("_pos", pos), ("v", v)]).unwrap()
+    let commit = async |id: u64, v: ArrayRef| {
+        let ids: ArrayRef =
+            Arc::new(StringArray::from_iter_values((0..v.len()).map(|i| format!("{id}-{i}"))));
+        let pos = (0..v.len()).map(|i| p_(&[id as i64, i as i64])).collect::<Vec<_>>();
+        let rows = [("_id", ids), ("_pos", Arc::new(Pos::to_arrow(&pos)) as ArrayRef), ("v", v)];
+        e.commit(
+            vec![write_fragment(&e.1, e.3, FileId(id), &RecordBatch::try_from_iter(rows)?).await?],
+            vec![],
+        )
+        .await
     };
-    let mut ints = ListBuilder::new(Int64Builder::new());
+    let (mut empty, mut ints) = (ListBuilder::new(NullBuilder::new()), ListBuilder::new(Int64Builder::new()));
+    empty.append(true);
     ints.values().append_value(1);
     ints.append(true);
-    let mut nulls = ListBuilder::new(NullBuilder::new());
-    nulls.append(true);
-    nulls.append(true);
-    let a = write_fragment(&e.1, e.3, FileId(1), &frag(1, &["a"], Arc::new(ints.finish()))).await?;
-    e.commit(vec![a], vec![]).await?;
-    let b = write_fragment(&e.1, e.3, FileId(2), &frag(2, &["b", "c"], Arc::new(nulls.finish()))).await;
-    println!("PROBE write {:?}", b.as_ref().map(|_| ()));
-    let r = e.commit(vec![b?], vec![]).await;
-    println!("PROBE commit {r:?}");
-    let batches: Result<Vec<RecordBatch>> = scan(&e.1, &e.2, e.3).await?.try_collect().await;
-    match batches {
-        Ok(b) => {
-            for x in &b {
-                let v = x.column_by_name("v").unwrap();
-                let shown: Vec<String> = (0..v.len())
-                    .map(|i| {
-                        lance::deps::datafusion::arrow::util::display::array_value_to_string(v, i).unwrap()
-                            + if v.is_null(i) { "(null)" } else { "" }
-                    })
-                    .collect();
-                println!("PROBE scan {:?} rows {:?}", v.data_type(), shown);
-            }
-        }
-        Err(e) => println!("PROBE scan err {e}"),
+    let empty: ArrayRef = Arc::new(empty.finish());
+    // stored `[]` (List(Null)) takes List(Int64) in place; a later `[]`-only part reads as it
+    for (id, v) in [(1, empty.clone()), (2, Arc::new(ints.finish()) as ArrayRef), (3, empty)] {
+        commit(id, v).await?;
     }
+    let batches: Vec<RecordBatch> = scan(&e.1, &e.2, e.3).await?.try_collect().await?;
+    let v = concat_batches(&batches[0].schema(), &batches)?.column_by_name("v").unwrap().clone();
+    assert_eq!(v.data_type(), &DataType::new_list(DataType::Int64, true));
+    let shown =
+        (0..v.len()).map(|i| array_value_to_string(&v, i)).collect::<std::result::Result<Vec<_>, _>>()?;
+    assert_eq!(shown, ["[]", "[1]", "[]"], "no [] became null");
     Ok(())
 }

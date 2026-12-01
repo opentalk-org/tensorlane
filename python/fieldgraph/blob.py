@@ -3,9 +3,8 @@
 `open()` and `read_bytes()` read through ranged fetches with a 256 KiB read-ahead; `os.fspath`
 (what libraries open) first fills the local file once, under the call's TMPDIR (the client's
 cache). A blob returned untouched keeps its hash and pack location, so it is never read or
-uploaded again. A path derived from it (`parent`, `/`) is a plain Path. A directory is stored as a
-canonical tar (K21: sorted paths, mtime 0, uid/gid 0) whose first member is `./`; `os.fspath`
-unpacks it, so `blob / "a.txt"` reads a member.
+uploaded again; a path derived from it is a plain Path. A directory is a canonical tar (K21)
+whose first member is `./`, which `os.fspath` unpacks, so `blob / "a.txt"` reads a member.
 """
 
 import ast
@@ -143,12 +142,10 @@ def tar_dir(root: pathlib.Path) -> pathlib.Path:
 
 
 def bundle(ops) -> tuple[str, pathlib.Path]:
-    """The job's code as one blob: the project modules the ops' code reached, the project modules
-    those import (so the worker's import succeeds), their packages' `__init__.py`, and the nearest
-    `uv.lock`, as a canonical tar (sorted paths, mtime 0, uid/gid 0) compressed with zstd. Paths
-    are module paths, so the unpacked directory goes on `sys.path`; `__main__` is `__fg_main__.py`.
-    Returns its BLAKE3 hex hash and a temporary file holding it, the caller's to delete; over `BUNDLE_LIMIT` it fails naming the
-    directory."""
+    """The job's code as one canonical tar.zst (K21) and its BLAKE3 hex: the project modules the
+    ops reached and those they import, their packages' `__init__.py` and the nearest `uv.lock`, at
+    module paths (`__main__` is `__fg_main__.py`). The temporary file is the caller's to delete;
+    over `BUNDLE_LIMIT` it fails naming the directory."""
     files, todo = {}, []
     for o in ops:
         todo += [sys.modules[m] for m in o.walk.modules if m in sys.modules]
@@ -259,9 +256,8 @@ def git_state() -> tuple[str | None, str | None]:
 
 
 def bundle_path() -> None:
-    """Op modules import from the job's bundle (`FG_BUNDLE`: `<dir>/bundles/<hash>.tar.zst`, contracts
-    §6), unpacked once into `<dir>/bundles/<hash>/` and put first on `sys.path`. Workers unpacking
-    one hash at once each stage into `.<hash>.<pid>/` and rename it; a loser drops its copy."""
+    """Puts the job's bundle (`FG_BUNDLE`, contracts §6) first on `sys.path`, unpacked once into
+    `<dir>/bundles/<hash>/` (staged in `.<hash>.<pid>/` and renamed; a racing loser drops its copy)."""
     blob = os.environ.get("FG_BUNDLE")
     if not blob:
         return

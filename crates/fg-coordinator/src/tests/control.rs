@@ -313,9 +313,16 @@ async fn retry_selection_and_doctor_checks() {
         );
     }
     let change = fg_store::tables::Change { table: t, files, deletes: vec![], job: Some(job) };
-    crate::round::commit_round(&c.0.store, &c.0.catalog, &c.0.blocks, &[change], Default::default())
-        .await
-        .unwrap();
+    crate::blocks::commit_round(
+        &c.0.store,
+        &c.0.catalog,
+        &c.0.blocks,
+        &[change],
+        Default::default(),
+        &[t].into(),
+    )
+    .await
+    .unwrap();
     let filter = Some("message LIKE 'x is%'".into());
     let retry = Rpc::Retry { job, only_errors: true, workers: Some(2), filter };
     let Reply::Job(again) = c.control(retry, vec![]).await.unwrap().reply else { panic!("a job") };

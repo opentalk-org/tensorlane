@@ -264,7 +264,10 @@ pub async fn update(cx: &Ctx<'_>, table: &str, id: &str, row: &RecordBatch) -> R
 
 /// Commits an edit as a round of its own.
 async fn commit(cx: &Ctx<'_>, change: Change) -> Result<()> {
-    crate::round::commit_round(cx.store, cx.catalog, cx.blocks, &[change], Default::default()).await.map(drop)
+    let t = [change.table].into();
+    crate::blocks::commit_round(cx.store, cx.catalog, cx.blocks, &[change], Default::default(), &t)
+        .await
+        .map(drop)
 }
 
 pub async fn delete(cx: &Ctx<'_>, table: &str, ids: &[String]) -> Result<()> {

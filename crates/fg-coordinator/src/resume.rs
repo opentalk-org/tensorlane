@@ -167,11 +167,11 @@ async fn changes(s: &Shared, lease: &Lease, tables: &[String], read: u64) -> Res
 }
 
 /// Whether every stored chain of `op_key` on `t` returned after its last link read each of
-/// `inputs` at its head (streaming.md: same key, previous success, no input change is a hit).
-/// Two catalog reads, whatever the number of chains.
+/// `inputs` at its head under the same `limit=` (streaming.md: same key, previous success, no
+/// input change is a hit). Two catalog reads, whatever the number of chains, and one per job.
 pub(crate) async fn returned(
     catalog: &Catalog,
-    (t, op_key): (TableId, Key),
+    (t, op_key, limit): (TableId, Key, Option<u64>),
     inputs: &[&str],
 ) -> Result<bool> {
     let mut heads = vec![];
@@ -194,7 +194,19 @@ pub(crate) async fn returned(
         c.status == fg_model::record::ChainStatus::Returned
             && read(c).is_some_and(|v| heads.iter().all(|h| *h == Some(v)))
     };
-    Ok(!chains.is_empty() && chains.iter().all(done))
+    if chains.is_empty() || !chains.iter().all(done) {
+        return Ok(false);
+    }
+    let mut jobs: Vec<_> = chains.iter().map(|c| c.job).collect();
+    jobs.dedup(); // one job's chains are adjacent rows
+    for job in jobs {
+        let options = catalog.job(job).await?.map(|j| j.options).unwrap_or_default();
+        let was = serde_json::from_str::<fg_model::rpc::RunOptions>(&options).ok().and_then(|o| o.limit);
+        if was != limit {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The key whose stored chains wrote each stream's or source's output: another key with chains on

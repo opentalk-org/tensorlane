@@ -268,21 +268,6 @@ pub(crate) async fn run(s: &Arc<Shared>) {
     s.relet_ready(n).await;
 }
 
-/// Commits `changes` as the next round; returns its number. Every commit takes a round, so each
-/// manifest names the round it belongs to (restore reads it).
-pub(crate) async fn commit_round(
-    store: &fg_store::objstore::Store,
-    catalog: &fg_store::catalog::Catalog,
-    blocks: &crate::blocks::Blocks,
-    changes: &[Change],
-    record: fg_store::catalog::RoundRecord,
-) -> Result<u64> {
-    let round = (blocks.landed().await?, blocks.round().await?).1;
-    let record = fg_store::catalog::RoundRecord { round, ..record };
-    tables::commit_with(store, catalog, changes, record).await?;
-    Ok(round)
-}
-
 /// Commits the kept parts and the round's failure records in one commit; returns the tables.
 async fn commit_parts(
     s: &Shared,

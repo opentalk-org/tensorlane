@@ -111,13 +111,19 @@ pub struct Blocks {
     chunks: Mutex<HashMap<String, Range<u64>>>,
     /// Pack uploads in flight (`Shared::put_bundle`): no commit starts before they land.
     uploads: std::sync::Mutex<Vec<Upload>>,
+    pub(crate) unrecorded: Mutex<Unrecorded>,
 }
 
 pub(crate) type Upload = Shared<BoxFuture<'static, std::result::Result<(), String>>>;
 
 impl Blocks {
     pub fn new(catalog: Catalog) -> Blocks {
-        Blocks { catalog, chunks: Mutex::default(), uploads: Default::default() }
+        Blocks {
+            catalog,
+            chunks: Mutex::default(),
+            uploads: Default::default(),
+            unrecorded: Mutex::default(),
+        }
     }
 
     /// The next value of `counter`, from a reservation made durable before it is granted.
@@ -202,69 +208,6 @@ impl Blocks {
     }
 }
 
-/// Records writer `source` of `table` (its name is its source's) at its rank, fixed per
-/// name; the table is created on first use. Literal rows never take a writer.
-pub(crate) async fn define_writer(
-    catalog: &fg_store::catalog::Catalog,
-    table: &str,
-    source: String,
-    column: Option<String>,
-) -> Result<()> {
-    if source == table {
-        return Err(fg_model::Error::Invalid(format!("table {table} copies itself through its writers")));
-    }
-    let t = match catalog.tables().await?.into_iter().find(|x| x.name == table) {
-        Some(x) if x.kind == fg_model::record::TableKind::Editable && catalog.head(x.id).await?.is_some() => {
-            return Err(fg_model::Error::Invalid(format!(
-                "table {table} holds literal rows; it takes no writer"
-            )));
-        }
-        Some(x) => x.id,
-        None => catalog.table(table, fg_model::record::TableKind::Op).await?,
-    };
-    let rank = catalog.rank(t, &source).await?;
-    let (name, defined) = (source.clone(), crate::jobs::now());
-    let w = fg_model::fleet::Writer {
-        table_id: t,
-        name,
-        rank,
-        source,
-        column_name: column,
-        defined,
-        dropped: None,
-    };
-    catalog.put(&[w]).await
-}
-
-/// Removes what table `source` wrote as a writer: the rows under each such writer's rank, and
-/// its writer rows (its rank is never reused).
-pub(crate) async fn drop_writers(cx: &crate::edits::Ctx<'_>, source: &str) -> Result<()> {
-    use futures::TryStreamExt;
-    let q = fg_model::record::Query {
-        filter: Some("source = $1 AND dropped IS NULL".into()),
-        binds: vec![source.into()],
-        ..Default::default()
-    };
-    for mut w in cx.catalog.rows::<fg_model::fleet::Writer>(q).await? {
-        let mut deletes = vec![];
-        let mut rows = fg_store::tables::addressed(cx.store, cx.catalog, w.table_id).await?;
-        while let Some(b) = rows.try_next().await? {
-            let (Some(a), Some(p)) = (b.column_by_name("_rowaddr"), b.column_by_name("_pos")) else {
-                continue;
-            };
-            let pos = fg_model::ids::Pos::from_arrow(arrow_array::cast::AsArray::as_list::<i32>(p))?;
-            let a = arrow_array::cast::AsArray::as_primitive::<arrow_array::types::UInt64Type>(a);
-            let ours = pos.iter().zip(a.values()).filter(|(p, _)| p.0.first() == Some(&w.rank));
-            deletes.extend(ours.map(|(_, a)| fg_model::ids::RowAddr::new(FileId(a >> 32), *a as u32)));
-        }
-        let change = fg_store::tables::Change { table: w.table_id, files: vec![], deletes, job: None };
-        crate::round::commit_round(cx.store, cx.catalog, cx.blocks, &[change], Default::default()).await?;
-        w.dropped = Some(crate::jobs::now());
-        cx.catalog.put(&[w]).await?;
-    }
-    Ok(())
-}
-
 impl crate::Shared {
     /// `fg.errors`, `fg.calls` and `fg.logs`, each with a fresh block, for a gen's records (`Lease::system`).
     pub(crate) async fn system_blocks(&self) -> Result<Vec<(String, TableId, i64)>> {
@@ -278,6 +221,8 @@ impl crate::Shared {
 }
 
 type Edits = Vec<(TableId, fg_store::reconcile::CatalogEdit)>;
+type Set = std::collections::BTreeSet<TableId>;
+use fg_store::{catalog::RoundRecord as Record, tables::Change};
 
 /// Catalog edits applied but not in the store yet, oldest first, and since when.
 #[derive(Default)]
@@ -307,7 +252,7 @@ pub(crate) async fn edit(s: &crate::Shared, edits: Edits) -> Result<()> {
         return Ok(());
     }
     let _lock = s.locks.lock(headed.iter().copied()).await;
-    let record = fg_store::catalog::RoundRecord { edits: versioned, ..Default::default() };
+    let record = Record { edits: versioned, ..Default::default() };
     commit(s, &[], record, &headed).await.map(drop)
 }
 
@@ -315,10 +260,8 @@ pub(crate) async fn edit(s: &crate::Shared, edits: Edits) -> Result<()> {
 /// the next round records them in its manifests, else the edit log within `UNRECORDED_FOR`.
 pub(crate) async fn defer(s: &crate::Shared, edits: Edits) -> Result<()> {
     let full = {
-        let mut q = s.unrecorded.lock().await; // applied and queued in one order
-        s.catalog
-            .commit(&fg_store::catalog::RoundRecord { edits: edits.clone(), ..Default::default() })
-            .await?;
+        let mut q = s.blocks.unrecorded.lock().await; // applied and queued in one order
+        s.catalog.commit(&Record { edits: edits.clone(), ..Default::default() }).await?;
         q.since.get_or_insert_with(std::time::Instant::now);
         q.edits.extend(edits);
         q.edits.len() > UNRECORDED
@@ -334,14 +277,14 @@ pub(crate) async fn flush(s: &crate::Shared) -> Result<()> {
 /// Records the unrecorded edits and then `edits` as the next round of the edit log (one PUT),
 /// then applies `edits` and the catalog's high-water in one transaction.
 async fn flush_with(s: &crate::Shared, edits: Edits) -> Result<()> {
-    let mut q = s.unrecorded.lock().await;
+    let mut q = s.blocks.unrecorded.lock().await;
     if q.edits.is_empty() && edits.is_empty() {
         return Ok(());
     }
     let round = s.blocks.round().await?;
     let all = [&q.edits[..], &edits[..]].concat();
     fg_store::snapshot::log(&s.store, round, &all).await?;
-    let record = fg_store::catalog::RoundRecord { edits, logged: Some(round), ..Default::default() };
+    let record = Record { edits, logged: Some(round), ..Default::default() };
     s.catalog.commit(&record).await?;
     q.edits.clear();
     q.since = None;
@@ -350,7 +293,7 @@ async fn flush_with(s: &crate::Shared, edits: Edits) -> Result<()> {
 
 /// Flushes edits unrecorded for `UNRECORDED_FOR`.
 pub(crate) async fn flush_old(s: &crate::Shared) -> Result<()> {
-    let old = s.unrecorded.lock().await.since.is_some_and(|t| t.elapsed() >= UNRECORDED_FOR);
+    let old = s.blocks.unrecorded.lock().await.since.is_some_and(|t| t.elapsed() >= UNRECORDED_FOR);
     if old { flush(s).await } else { Ok(()) }
 }
 
@@ -359,13 +302,29 @@ pub(crate) async fn flush_old(s: &crate::Shared) -> Result<()> {
 /// (row upserts, so idempotent).
 pub(crate) async fn commit(
     s: &crate::Shared,
-    changes: &[fg_store::tables::Change],
-    mut record: fg_store::catalog::RoundRecord,
-    tables: &std::collections::BTreeSet<TableId>,
+    changes: &[Change],
+    record: Record,
+    tables: &Set,
 ) -> Result<u64> {
+    let (round, edited) = commit_round(&s.store, &s.catalog, &s.blocks, changes, record, tables).await?;
+    edited.into_iter().for_each(|t| s.facts.forget(t)); // a new metadata version
+    Ok(round)
+}
+
+/// `commit` once the uploads in flight land, for any caller (an edit, a sweep): returns the round
+/// and the tables whose catalog edits it holds.
+pub(crate) async fn commit_round(
+    store: &fg_store::objstore::Store,
+    catalog: &Catalog,
+    blocks: &Blocks,
+    changes: &[Change],
+    mut record: Record,
+    tables: &Set,
+) -> Result<(u64, Set)> {
+    blocks.landed().await?;
     let carrier = changes.first().map(|c| c.table);
     let (round, mine) = {
-        let mut q = s.unrecorded.lock().await; // the round's number orders it among the log's
+        let mut q = blocks.unrecorded.lock().await; // the round's number orders it among the log's
         let rides =
             |t: &TableId| tables.contains(t) || (carrier.is_some() && *t == fg_store::reconcile::PROJECT);
         let (mine, rest): (Edits, Edits) =
@@ -374,20 +333,17 @@ pub(crate) async fn commit(
             q.since = None;
         }
         q.edits = rest;
-        (s.blocks.round().await?, mine)
+        (blocks.round().await?, mine)
     };
-    let edited: std::collections::BTreeSet<TableId> = mine.iter().chain(&record.edits).map(|e| e.0).collect();
+    let edited: Set = mine.iter().chain(&record.edits).map(|e| e.0).collect();
     let carried =
         |(t, e): (TableId, _)| (if t == fg_store::reconcile::PROJECT { carrier.unwrap_or(t) } else { t }, e);
     record.edits = mine.iter().cloned().chain(std::mem::take(&mut record.edits)).map(carried).collect();
-    let record = fg_store::catalog::RoundRecord { round, ..record };
-    match fg_store::tables::commit_with(&s.store, &s.catalog, changes, record).await {
-        Ok(()) => {
-            edited.into_iter().for_each(|t| s.facts.forget(t)); // a new metadata version
-            Ok(round)
-        }
+    let record = Record { round, ..record };
+    match fg_store::tables::commit_with(store, catalog, changes, record).await {
+        Ok(()) => Ok((round, edited)),
         Err(e) => {
-            let mut q = s.unrecorded.lock().await;
+            let mut q = blocks.unrecorded.lock().await;
             q.since.get_or_insert_with(std::time::Instant::now);
             q.edits.splice(0..0, mine);
             Err(e)

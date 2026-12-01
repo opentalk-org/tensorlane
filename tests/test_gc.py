@@ -89,7 +89,7 @@ def test_gc_of_a_table_removes_its_old_versions_now(p, monkeypatch):
     v = p.table("v", [{"id": "a", "x": 1}])
     pointed = versions(p, "v")[0]
     v.append([{"id": "b", "x": 2}])
-    old_v = p.view("old_v", f"SELECT x FROM v FOR VERSION AS OF {pointed}")
+    old_v = p.view("old_v", f"SELECT _id, x FROM v FOR VERSION AS OF {pointed}")
     assert p.run(old_v).wait(60).status == "succeeded"  # stored: its SQL now pins `pointed`
     p.gc("t")
     p.gc("v")

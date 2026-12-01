@@ -218,13 +218,13 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, mut batches: Vec<RecordBa
         Rpc::Drop { name } if name.starts_with("cache:") => reply(s.drop_cache(&name[6..]).await?),
         Rpc::Drop { name } => {
             let t = s.idle(&name).await?;
-            crate::blocks::drop_writers(&cx, &name).await?;
+            crate::indexes::drop_writers(&cx, &name).await?;
             crate::blocks::edit(s, vec![s.catalog.dropped(&name).await?]).await?;
             s.facts.forget(t);
             reply(Reply::Done)
         }
         Rpc::DefineWriter { table, source, column, options } => {
-            crate::blocks::define_writer(&s.catalog, &table, source, column).await?;
+            crate::indexes::define_writer(&s.catalog, &table, source, column).await?;
             s.place(&table, options.store.as_deref()).await?;
             reply(Reply::Done)
         }

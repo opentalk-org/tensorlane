@@ -5,9 +5,8 @@ a record (struct over the union of its keys, missing keys null), or map where th
 declares `dict[K, V]` / `Mapping[K, V]` or the keys are not strings, dataclass → struct, a pyarrow
 scalar keeps its type: a value's type never depends on the other values of its batch. The field metadata key `fg` says what
 Arrow alone cannot, so that values decode as they went in:
-- `tensor:numpy` / `tensor:torch`: list<T> for 1-D rows, else struct<data: list<T>, shape:
-  list<int64>> (`tensor.storage`), never pickled; decoded as read-only views of the batch. With `devices`, a
-  column of CUDA tensors is instead `uint64` device-ref ids (metadata `fg.device` = 1);
+- `tensor:numpy` / `tensor:torch`: the layout `tensor.py` gives, never pickled; with `devices`, a
+  column of CUDA tensors is `uint64` device-ref ids (metadata `fg.device` = 1);
 - `blob`: a `Path`, as struct<hash: utf8, at: fixed_size_binary(16)> (O-D3): the BLAKE3 hex of
   its content and its pack location, filled by whoever packs it (null until then);
 - `record:<module>:<qualname>`: the dataclass a struct came from.

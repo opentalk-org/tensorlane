@@ -293,13 +293,13 @@ impl Chain {
     }
 
     /// The stored open link `c`, whose spans were read: a hit keeps it and returns the next
-    /// candidate; a miss returns `Err(())` and the call restarts from the last state.
-    pub fn check(&mut self, c: &LinkRecord) -> std::result::Result<Option<LinkRecord>, ()> {
+    /// candidate and the rows a running call wrote in the open link (voided); a miss is `Err(())`.
+    pub fn check(&mut self, c: &LinkRecord) -> std::result::Result<(Option<LinkRecord>, Vec<Loc>), ()> {
         if self.input() != c.input_digest || c.k != self.k {
             return Err(());
         }
-        self.pass(c.k);
-        Ok(self.advance(c.state.clone(), c.key))
+        let (_, fresh) = (self.pass(c.k), std::mem::take(&mut self.rows));
+        Ok((self.advance(c.state.clone(), c.key), fresh))
     }
 
     /// The chain returned or failed: stored links from the open one on are replaced.

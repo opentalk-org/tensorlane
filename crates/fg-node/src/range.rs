@@ -2,16 +2,13 @@
 //! N→1/N→M stream over whole inputs, run as a chain of links (`chain`).
 //!
 //! The call starts at the decision's link with the state before it. Rows go to the worker as
-//! `Input` once it opens a pass. Each `Checkpoint` closes a link, the call's end closes the last
-//! one. At the start or after a closed link, at the state the stored next link starts from (not
-//! with `refresh=`), the call stops: inputs are only hashed until that link's spans are read, and
-//! it hits (the chain moves on, keeping its rows) or misses (the call restarts from the last
-//! state and the held rows of the open link are sent again). A crash, OOM or error restarts after the last closed link the same
-//! way; OOM twice in one link, or more errors than `retries`, fails the call. A failed call keeps
-//! its closed links; its open tail is voided. A restart past `HOLD` bytes of held rows reads the
-//! rows after the last link again from the store (`Host::rescan`), and so does each later pass
-//! (`iter()`) over an input: pass n ≥ 1 is the input's rows at the lease version, sent by a task,
-//! and not hashed again (pass 0 read them); it opens only after the input ended.
+//! `Input` once it opens a pass. Each `Checkpoint` closes a link, the call's end the last one. A
+//! stored link that starts from the open link's state is an early cutoff (`Cutoff`, not with
+//! `refresh=`). A crash, OOM or error restarts after the last closed link; OOM twice in one link,
+//! or more errors than `retries`, fails the call, which keeps its closed links and voids its open
+//! tail. A restart past `HOLD` bytes of held rows reads the rows after the last link again from
+//! the store (`Host::rescan`), and so does each later pass (`iter()`): pass n ≥ 1 is the input's
+//! rows at the lease version, sent by a task, not hashed again, and opens after the input ended.
 
 pub(crate) use crate::bucket::{Host, Reply, resumed};
 pub(crate) use crate::chain::{Event, Out, Sink, Spec, ipc, state};
@@ -33,8 +30,7 @@ struct Run {
     replies: mpsc::Receiver<Result<Option<Msg>>>,
     /// Inputs whose pass the worker opened, with its number.
     passes: BTreeMap<u32, u32>,
-    /// Events sent but not yet consumed by the worker (`keep`: `bytes` of them, and the inputs
-    /// past the hold), and rows consumed per input.
+    /// Events sent but not yet consumed (`keep`), and rows consumed per input.
     sent: VecDeque<Event>,
     bytes: usize,
     over: BTreeMap<u32, pass::Over>,
@@ -52,6 +48,16 @@ impl Drop for Run {
     }
 }
 
+/// A stored link that starts from the open link's state hits if it read the same rows. `Hashing`
+/// stops the call and hashes the input up to its spans (at the start, after a hit): a hit keeps it,
+/// a miss restarts from the last state. `Running` lets the call run and compares at its next
+/// checkpoint, so recomputed links run in one call; a hit keeps the stored link, not the new one.
+#[derive(Clone)]
+enum Cutoff {
+    Hashing(LinkRecord),
+    Running(LinkRecord),
+}
+
 /// The Range driver of one call.
 pub(crate) struct Range {
     pub(crate) spec: Spec,
@@ -60,8 +66,7 @@ pub(crate) struct Range {
     run: Option<Run>,
     /// Input events of the open link, for a replay; `None` once they passed `HOLD`.
     held: Option<(VecDeque<Event>, usize)>,
-    /// The stored link being checked for an early cutoff.
-    cutoff: Option<LinkRecord>,
+    cutoff: Option<Cutoff>,
     attempts: u32,
     ooms: u32,
     /// Restarts so far.
@@ -85,28 +90,26 @@ impl Range {
         // A chain started after its stored returning link (no checkpoint) is a hit: it returned.
         let hit = start.links.iter().any(|l| l.k + 1 == start.from && l.state.is_none());
         let chain = Chain::open(spec.op.op_key, spec.kind, spec.read_version, start);
-        let (held, run, attempts, ooms, restarts) = (Some((VecDeque::new(), 0)), None, 0, 0, 0);
         // A stream call from a stored link checks it before calling, unless refreshed.
         let check = !spec.refresh && !spec.streams.is_empty() && spec.kind != ChainKind::Bucket;
-        let cutoff = chain.candidate().filter(|_| check);
-        let (seen, ended, mark) = (chain.after().clone(), BTreeSet::new(), BTreeMap::new());
+        let cutoff = chain.candidate().filter(|_| check).map(Cutoff::Hashing);
         Range {
             spec,
             host,
+            seen: chain.after().clone(),
             chain,
-            run,
-            held,
+            run: None,
+            held: Some((VecDeque::new(), 0)),
             cutoff,
-            attempts,
-            ooms,
-            restarts,
+            attempts: 0,
+            ooms: 0,
+            restarts: 0,
             status: if hit { ChainStatus::Returned } else { ChainStatus::Open },
             hold: HOLD,
-            seen,
             replayed: BTreeSet::new(),
-            ended,
+            ended: BTreeSet::new(),
             edits: BTreeSet::new(),
-            mark,
+            mark: BTreeMap::new(),
             wake: None,
         }
     }
@@ -149,7 +152,7 @@ impl Range {
 
     pub(super) async fn next(&mut self, ev: Event, sink: &mut dyn Sink) -> Result<()> {
         match (&self.cutoff, self.status) {
-            (Some(_), _) => self.check(ev, sink).await,
+            (Some(Cutoff::Hashing(_)), _) => self.check(ev, sink).await,
             (None, ChainStatus::Open) => self.send(ev, sink).await,
             _ => Ok(()),
         }
@@ -180,9 +183,9 @@ impl Range {
 
     /// Ends a cutoff check: a hit moves the chain on, a miss restarts from the last state.
     pub(super) async fn decide(&mut self, sink: &mut dyn Sink) -> Result<()> {
-        let c = self.cutoff.take().expect("checking a cutoff");
-        let Ok(next) = self.chain.check(&c) else { return self.restart(sink).await };
-        (self.cutoff, self.held) = (next, Some((VecDeque::new(), 0)));
+        let Some(Cutoff::Hashing(c)) = self.cutoff.take() else { panic!("checking a cutoff") };
+        let Ok((next, _)) = self.chain.check(&c) else { return self.restart(sink).await };
+        (self.cutoff, self.held) = (next.map(Cutoff::Hashing), Some((VecDeque::new(), 0)));
         if c.state.is_none() {
             self.done(ChainStatus::Returned, sink)?;
         }
@@ -266,9 +269,19 @@ impl Range {
                     self.mark = run.passes.iter().map(|(&i, &n)| (i, (n, read(i)))).collect();
                 }
                 self.consume(Some(c.read)).await?;
+                (self.ooms, self.attempts) = (0, 0);
+                if let Some(Cutoff::Running(stored)) = self.cutoff.take()
+                    && let Ok((next, fresh)) = self.chain.check(&stored)
+                {
+                    // The recomputed link is the stored one: it stays, and later ones are hashed.
+                    self.void(fresh, sink);
+                    if stored.state.is_none() {
+                        return self.done(ChainStatus::Returned, sink);
+                    }
+                    return self.hold(next.map(Cutoff::Hashing), sink).await;
+                }
                 let hash = sink.blob(state(&c.body)?).await?;
                 let closed = self.chain.close(Some(hash));
-                (self.ooms, self.attempts) = (0, 0);
                 self.closed(closed, sink).await?;
             }
             Ok(Some(Msg::Return(r))) => self.returned(Some((r.body, r.read)), sink).await?,
@@ -331,15 +344,19 @@ impl Range {
     async fn closed(&mut self, closed: Closed, sink: &mut dyn Sink) -> Result<()> {
         sink.put(Out::Link(closed.link));
         self.void(closed.voids, sink);
-        // Rows sent but not consumed belong to the next link: held for a replay. Past the hold
-        // they are read again from the store, and the call goes on without a cutoff check.
+        let running = self.run.is_some() && !self.spec.streams.is_empty();
+        self.hold(closed.cutoff.map(if running { Cutoff::Running } else { Cutoff::Hashing }), sink).await
+    }
+
+    /// After a closed link, rows sent but not consumed belong to the next link: held for a replay
+    /// (past the hold read again from the store, with no cutoff check), or hashed under `Hashing`.
+    async fn hold(&mut self, cutoff: Option<Cutoff>, sink: &mut dyn Sink) -> Result<()> {
         let Some(unread) = self.unread() else {
             (self.cutoff, self.held) = (None, None);
             return Ok(());
         };
-        let bytes = unread.iter().map(size).sum();
-        (self.cutoff, self.held) = (closed.cutoff, Some((unread.clone(), bytes)));
-        if self.cutoff.is_some() {
+        (self.cutoff, self.held) = (cutoff, Some((unread.clone(), unread.iter().map(size).sum())));
+        if let Some(Cutoff::Hashing(_)) = self.cutoff {
             self.run = None;
             for ev in unread {
                 Box::pin(self.next(ev, sink)).await?;
@@ -369,7 +386,8 @@ impl Range {
     /// ready replies are handled.
     pub async fn round(&mut self, sink: &mut dyn Sink) -> Result<()> {
         self.rewind(sink).await?;
-        if self.run.is_none() && self.cutoff.is_none() && self.status == ChainStatus::Open {
+        let hashing = matches!(self.cutoff, Some(Cutoff::Hashing(_)));
+        if self.run.is_none() && !hashing && self.status == ChainStatus::Open {
             self.start().await?;
         }
         self.replies(sink, None).await.map(drop)

@@ -138,6 +138,10 @@ class Project:
             raise ValueError("a stored view cannot read now() or current_timestamp")
         t = Table(self._conn, name=name)
         t._set(_view=sql, _params=sql_params(params or {}))
+        from fieldgraph import _native
+
+        if _native.view_reads_itself(name, sql, json.dumps(t._params)):
+            raise ValueError(f"view {name!r} reads itself")
         if store is False:
             self._rt.define_view(name, sql, t._params)
         return t

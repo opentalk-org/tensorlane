@@ -16,7 +16,6 @@ use crate::intake::StreamId;
 use fg_link::{Link, Stream};
 use fg_model::ids::{GenId, TableId};
 use fg_model::lease::Base64;
-use fg_model::rpc::WorkerDef;
 use fg_model::wire::{Ended, Follower, Followers, Hello, Lease, LiveInput, Msg, NodeLoad, Outcome, Push};
 use fg_store::serve::{LeaseSet, NodeLease};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -25,7 +24,7 @@ use std::time::Instant;
 
 /// The cluster version: nodes on another version get no leases.
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub use crate::preflight::{Offer, bytes, place};
+use crate::placement::{Offer, Procs, need};
 
 pub(crate) struct NodeRef {
     pub(crate) link: Arc<Link>,
@@ -76,10 +75,10 @@ fn offer(n: &NodeRef, leases: &HashMap<GenId, Held>) -> Offer {
         let version = VERSION.to_owned();
         return Offer { cpu: f64::MAX, gpu: f64::MAX, memory: u64::MAX, labels: vec![], version };
     };
-    let held = n.leases.iter().filter_map(|g| leases.get(g)).flat_map(|l| &l.lease.env.workers);
+    let held = n.leases.iter().filter_map(|g| leases.get(g)).map(|l| &l.lease);
     let (mut cpu, mut gpu, mut memory) = (h.cpu, h.gpu, h.memory);
-    for w in held {
-        (cpu, gpu, memory) = (cpu - w.cpu, gpu - w.gpu, memory.saturating_sub(bytes(&w.memory).unwrap_or(0)));
+    for (c, g, m) in held.map(|l| need(&l.env.workers, Procs::of(l).most())) {
+        (cpu, gpu, memory) = (cpu - c, gpu - g, memory.saturating_sub(m.unwrap_or(0)));
     }
     Offer { cpu, gpu, memory, labels: names(h), version: h.version.clone() }
 }
@@ -96,7 +95,7 @@ impl NodeRef {
     }
 
     /// The worker definitions of the leases it holds.
-    pub(crate) fn defs(&self, leases: &HashMap<GenId, Held>) -> Vec<WorkerDef> {
+    pub(crate) fn defs(&self, leases: &HashMap<GenId, Held>) -> Vec<fg_model::rpc::WorkerDef> {
         self.leases.iter().filter_map(|g| leases.get(g)).flat_map(|l| l.lease.env.workers.clone()).collect()
     }
 }
@@ -125,16 +124,17 @@ impl Fleet {
         self.leases.keys().copied().collect()
     }
 
+    /// Each node that takes leases: its id, what it offers now and how many leases it holds.
+    pub(crate) fn offers(&self) -> Vec<(u64, (Offer, usize))> {
+        let open = self.nodes.iter().filter(|(_, n)| !n.draining && !n.silent);
+        open.map(|(id, n)| (*id, (offer(n, &self.leases), n.leases.len()))).collect()
+    }
+
     /// A node for each of `leases`, all or none.
     pub(crate) fn pick_all(&self, leases: &[Lease]) -> Option<Vec<u64>> {
-        let ids: Vec<u64> =
-            self.nodes.iter().filter(|(_, n)| !n.draining && !n.silent).map(|(id, _)| *id).collect();
-        let offers: Vec<(Offer, usize)> = ids
-            .iter()
-            .map(|id| (offer(&self.nodes[id], &self.leases), self.nodes[id].leases.len()))
-            .collect();
-        let each: Vec<&[WorkerDef]> = leases.iter().map(|l| &l.env.workers[..]).collect();
-        let picked = crate::groups::place_all(&offers, &each, VERSION)?;
+        let (ids, offers): (Vec<u64>, Vec<_>) = self.offers().into_iter().unzip();
+        let each: Vec<_> = leases.iter().map(|l| (&l.env.workers[..], Procs::of(l))).collect();
+        let picked = crate::placement::place_all(&offers, &each, VERSION)?;
         Some(picked.into_iter().map(|i| ids[i]).collect())
     }
 

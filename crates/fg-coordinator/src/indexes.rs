@@ -1,4 +1,5 @@
-//! `index=` (core-model §2 "Index"): the columns a table indexes are recorded when it is
+//! What a table definition records beyond its rows: its writers (`define_writer`, `drop_writers`)
+//! and `index=` (core-model §2 "Index"). The columns a table indexes are recorded when it is
 //! defined or declared, and refused there when the table lacks one or its type cannot be ordered.
 //! A round whose cells first give an `index=` column a type the index cannot order fails that job,
 //! naming the column, the type and `index=`. Fragments that lack their index runs are built by a
@@ -167,6 +168,73 @@ pub(crate) fn unindexed(files: &[File], index: &[String], stored: &BTreeSet<Stri
     let fragments = files.iter().filter(|f| f.id == f.fragment && index.iter().any(|c| lacks(f, c)));
     let out: Vec<FileId> = fragments.map(|f| f.id).collect();
     (!out.is_empty()).then_some(out)
+}
+
+/// Records writer `source` of `table` (its name is its source's) at its rank, fixed per
+/// name; the table is created on first use. Literal rows never take a writer.
+pub(crate) async fn define_writer(
+    catalog: &fg_store::catalog::Catalog,
+    table: &str,
+    source: String,
+    column: Option<String>,
+) -> Result<()> {
+    if source == table {
+        return Err(fg_model::Error::Invalid(format!("table {table} copies itself through its writers")));
+    }
+    let t = match catalog.tables().await?.into_iter().find(|x| x.name == table) {
+        Some(x) if x.kind == fg_model::record::TableKind::Editable && catalog.head(x.id).await?.is_some() => {
+            return Err(fg_model::Error::Invalid(format!(
+                "table {table} holds literal rows; it takes no writer"
+            )));
+        }
+        Some(x) => x.id,
+        None => catalog.table(table, fg_model::record::TableKind::Op).await?,
+    };
+    let rank = catalog.rank(t, &source).await?;
+    let (name, defined) = (source.clone(), crate::jobs::now());
+    let w = fg_model::fleet::Writer {
+        table_id: t,
+        name,
+        rank,
+        source,
+        column_name: column,
+        defined,
+        dropped: None,
+    };
+    catalog.put(&[w]).await
+}
+
+/// Removes what table `source` wrote as a writer: the rows under each such writer's rank, and
+/// its writer rows (its rank is never reused).
+pub(crate) async fn drop_writers(cx: &crate::edits::Ctx<'_>, source: &str) -> Result<()> {
+    use futures::TryStreamExt;
+    let q = fg_model::record::Query {
+        filter: Some("source = $1 AND dropped IS NULL".into()),
+        binds: vec![source.into()],
+        ..Default::default()
+    };
+    for mut w in cx.catalog.rows::<fg_model::fleet::Writer>(q).await? {
+        let mut deletes = vec![];
+        let mut rows = fg_store::tables::addressed(cx.store, cx.catalog, w.table_id).await?;
+        while let Some(b) = rows.try_next().await? {
+            let (Some(a), Some(p)) = (b.column_by_name("_rowaddr"), b.column_by_name("_pos")) else {
+                continue;
+            };
+            let pos = fg_model::ids::Pos::from_arrow(arrow_array::cast::AsArray::as_list::<i32>(p))?;
+            let a = arrow_array::cast::AsArray::as_primitive::<arrow_array::types::UInt64Type>(a);
+            let ours = pos.iter().zip(a.values()).filter(|(p, _)| p.0.first() == Some(&w.rank));
+            deletes.extend(
+                ours.map(|(_, a)| fg_model::ids::RowAddr::new(fg_model::ids::FileId(a >> 32), *a as u32)),
+            );
+        }
+        let change = fg_store::tables::Change { table: w.table_id, files: vec![], deletes, job: None };
+        let t = [change.table].into();
+        crate::blocks::commit_round(cx.store, cx.catalog, cx.blocks, &[change], Default::default(), &t)
+            .await?;
+        w.dropped = Some(crate::jobs::now());
+        cx.catalog.put(&[w]).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

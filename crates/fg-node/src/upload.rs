@@ -253,11 +253,21 @@ pub(crate) async fn push(
     // Rows wait for the first follower set (the lease's, or the `Followers` that follows it): a
     // row taken earlier would reach no follower.
     let Some(first) = followers.recv().await else { return };
+    if std::env::var_os("FG_M3DBG").is_some() {
+        eprintln!(
+            "M3DBG push {writer:?} {table:?} followers {:?}",
+            first.iter().map(|f| f.generation).collect::<Vec<_>>()
+        );
+    }
     refollow((writer, table), &dial, (&mut links, &mut edges), first).await;
+    if std::env::var_os("FG_M3DBG").is_some() {
+        eprintln!("M3DBG push {writer:?} edges {}", edges.len());
+    }
     loop {
         tokio::select! {
             msg = rows.recv() => {
                 let Some(msg) = msg else { break };
+                if std::env::var_os("FG_M3DBG").is_some() { eprintln!("M3DBG push {writer:?} msg {}", format!("{msg:?}").chars().take(40).collect::<String>()); }
                 let mut kept = vec![];
                 for (f, edge) in edges {
                     if fits(&edge, &msg) && edge.send(msg.clone()).await.is_ok() {
@@ -268,6 +278,7 @@ pub(crate) async fn push(
                 }
                 edges = kept;
                 drop(out.send(msg).await);
+                if std::env::var_os("FG_M3DBG").is_some() { eprintln!("M3DBG push {writer:?} sent, edges {}", edges.len()); }
             }
             Some(now) = followers.recv() => refollow((writer, table), &dial, (&mut links, &mut edges), now).await,
         }

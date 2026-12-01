@@ -147,7 +147,17 @@ pub(crate) fn retyped(
 ) -> Result<lance::datatypes::Schema> {
     let Some(at) = schema.fields.iter().position(|f| &f.name == c.name()) else { return Ok(schema) };
     let have = schema.fields[at].data_type();
-    if fg_logic::commit::filled(&have, c.data_type()).as_ref() == Some(&have) {
+    let filled = fg_logic::commit::filled(&have, c.data_type());
+    if filled.as_ref() == Some(&have) {
+        return Ok(schema); // `c` is `have` with `Null`s (`[]`-only lists), which read as `have`
+    }
+    if filled.as_ref() == Some(c.data_type()) {
+        // `have`'s `Null`s take `c`'s types in place, keeping field ids: the stored `[]` stay `[]`
+        let mut next = schema.max_field_id().unwrap_or(-1) + 1;
+        let mut field =
+            lance::datatypes::Field::try_from(&c.clone().with_nullable(true)).map_err(lance_err)?;
+        keep_ids(&mut field, &schema.fields[at], &mut next);
+        schema.fields[at] = field;
         return Ok(schema);
     }
     if widen(c.name(), &have, c.data_type())? != *c.data_type() {
@@ -168,6 +178,28 @@ pub(crate) fn retyped(
     let field = schema.fields.pop().expect("the merged field comes last");
     schema.fields.insert(at, field);
     Ok(schema)
+}
+
+fn lance_err(e: impl std::fmt::Display) -> Error {
+    Error::Invalid(format!("schema: {e}"))
+}
+
+/// `new` with `old`'s field ids where their shapes agree, and fresh ids from `next` elsewhere.
+fn keep_ids(new: &mut lance::datatypes::Field, old: &lance::datatypes::Field, next: &mut i32) {
+    (new.id, new.parent_id) = (old.id, old.parent_id);
+    for (i, child) in new.children.iter_mut().enumerate() {
+        match old.children.get(i).filter(|o| o.name == child.name) {
+            Some(o) => keep_ids(child, o, next),
+            None => fresh_ids(child, new.id, next),
+        }
+    }
+}
+
+fn fresh_ids(f: &mut lance::datatypes::Field, parent: i32, next: &mut i32) {
+    (f.id, f.parent_id, *next) = (*next, parent, *next + 1);
+    for child in &mut f.children {
+        fresh_ids(child, f.id, next);
+    }
 }
 
 /// The Arrow schema of `t`'s fragments at its head (`_id`, `_pos`, `__fg_h`, input columns), from

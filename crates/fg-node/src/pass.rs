@@ -42,7 +42,7 @@ impl Range {
     /// Reads `ev` into a stored link under a cutoff check, up to the link's spans, and decides
     /// once they are read (or the input moves past them); after a hit, the rest goes on.
     pub(super) async fn check(&mut self, ev: Event, sink: &mut dyn Sink) -> Result<()> {
-        let c = self.cutoff.clone().expect("checking a cutoff");
+        let Some(super::Cutoff::Hashing(c)) = self.cutoff.clone() else { panic!("checking a cutoff") };
         let rest = match &ev {
             Event::Rows { input, batch, file } => {
                 let span = c.reads.iter().find(|r| r.producer == *input && !r.end);

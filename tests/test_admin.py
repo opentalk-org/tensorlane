@@ -1,12 +1,17 @@
 """Operations views: fg.edges, progress, diagrams and the status commands (MVP 5)."""
 
+import base64
+import getpass
+import hashlib
 import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import time
+import zipfile
 from operator import itemgetter
 from pathlib import Path
 
@@ -248,7 +253,7 @@ def test_fg_graph_and_fg_edges_show_what_a_job_ran(p, tmp_path):
 
 
 @pytest.mark.cluster_only
-def test_joined_and_ssh_nodes_serve_jobs(p, cluster, tmp_path):
+def test_joined_and_ssh_nodes_serve_jobs(p, cluster, sshd, tmp_path):
     out = fg_cmd(p, "cluster", "token")
     assert out.returncode == 0 and out.stdout.startswith("fg-join:"), out.stderr
     uri = out.stdout.strip()
@@ -265,12 +270,57 @@ def test_joined_and_ssh_nodes_serve_jobs(p, cluster, tmp_path):
         [FG, "node", "join", bad], env=cluster.env("node-bad"), capture_output=True, timeout=30, check=False
     )
     assert wrong.returncode != 0, "a wrong pin is refused"
-    if subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "localhost", "true"], capture_output=True, check=False
-    ).returncode:
-        pytest.skip("no ssh to localhost for `fg cluster add`")
-    assert fg_cmd(p, "cluster", "add", "ssh://localhost").returncode == 0
-    wait_until(lambda: cluster.sql_nodes() == 3, 120)
+    url, home = sshd
+    before = {r["id"] for r in p.sql("SELECT id FROM fg.nodes WHERE alive").to_pylist()}
+    env = {**os.environ, "HOME": str(home), "FG_PROJECT": p.name, "FG_CLUSTER": p._cluster}
+    added = subprocess.run(
+        [FG, "cluster", "add", url], env=env, capture_output=True, text=True, timeout=110, check=False
+    )
+    assert added.returncode == 0, added.stderr
+    ssh_nodes = lambda: {r["id"] for r in p.sql("SELECT id FROM fg.nodes WHERE alive").to_pylist()} - before
+    wait_until(lambda: len(ssh_nodes()) == 1, 60)
+    [node] = ssh_nodes()
+    t2 = p.table("t2", [{"id": str(i), "x": i} for i in range(30)])
+    t2["y"] = fg.op(stage)(t2.x, str(tmp_path / "log2"))
+    assert p.run(t2.y).wait(60).status == "succeeded"
+    assert subprocess.run([FG, "cluster", "rm", node], env=env, timeout=30, check=False).returncode == 0
+    wait_until(lambda: not ssh_nodes(), 60)  # it drains, and its tunnel ends with it
+
+
+@pytest.fixture
+def sshd(tmp_path):
+    """A rootless sshd on a free port whose sessions get a HOME of their own, and a client HOME
+    whose ssh config holds the client key and a fresh known_hosts: `(ssh:// URL, client HOME)`."""
+    d = tmp_path / "sshd"
+    d.mkdir(mode=0o700)
+    for key in ("host_key", "client_key"):
+        cmd = ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(d / key)]
+        subprocess.run(cmd, check=True, timeout=30)
+    remote, client = d / "remote", d / "client"
+    remote.mkdir()
+    (client / ".ssh").mkdir(parents=True)
+    (d / "authorized_keys").write_text(f'environment="HOME={remote}" ' + (d / "client_key.pub").read_text())
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    (d / "cfg").write_text(
+        f"Port {port}\nListenAddress 127.0.0.1\nHostKey {d / 'host_key'}\n"
+        f"AuthorizedKeysFile {d / 'authorized_keys'}\nPidFile {d / 'pid'}\nUsePAM no\nStrictModes no\n"
+        "PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitUserEnvironment yes\n"
+    )
+    (client / ".ssh" / "config").write_text(
+        f"Host 127.0.0.1\n  IdentityFile {d / 'client_key'}\n  UserKnownHostsFile {d / 'known_hosts'}\n"
+        "  StrictHostKeyChecking accept-new\n  BatchMode yes\n"
+    )
+    proc = subprocess.Popen(
+        [shutil.which("sshd"), "-f", str(d / "cfg"), "-D", "-e"], stderr=subprocess.DEVNULL
+    )
+    try:
+        wait_until(lambda: socket.socket().connect_ex(("127.0.0.1", port)) == 0, 10)
+        yield f"ssh://{getpass.getuser()}@127.0.0.1:{port}", client
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
 
 
 @pytest.mark.cluster_only
@@ -323,13 +373,44 @@ def read_back(blob) -> int:
 
 
 @pytest.mark.cluster_only
-def test_fg_update_moves_the_cluster_version(p, cluster):
-    before = {r["version"] for r in p.sql("SELECT version FROM fg.nodes WHERE alive").to_pylist()}
-    out = fg_cmd(p, "update", "latest")
-    assert out.returncode == 0, out.stderr
-    wait_until(lambda: cluster.sql_nodes() == 2, 120)
-    after = {
+def test_fg_update_moves_the_cluster_version(p, cluster, tmp_path):
+    wheel, now, nxt = next_release(tmp_path)
+    versions = lambda: {
         r["version"]
         for r in cluster.project(p.name).sql("SELECT version FROM fg.nodes WHERE alive").to_pylist()
     }
-    assert len(after) == 1 and len(before) == 1, "every node runs the cluster's one version"
+    assert versions() == {now}
+    out = fg_cmd(p, "update", str(wheel))
+    assert out.returncode == 0, out.stderr
+    assert json.loads(out.stdout) == {"version": nxt, "coordinator": now}, "installed; it restarts next"
+    wait_until(lambda: versions() == {nxt} and cluster.sql_nodes() == 2, 120)
+    again = fg_cmd(p, "update", str(wheel))
+    assert json.loads(again.stdout) == {"version": nxt, "coordinator": nxt}, "the coordinator restarted on it"
+    t = cluster.project(p.name).table("t", [{"id": str(i), "x": i} for i in range(10)])
+    t["y"] = fg.op(stage)(t.x, str(tmp_path / "log"))
+    assert cluster.project(p.name).run(t.y).wait(60).status == "succeeded", "the updated cluster runs jobs"
+
+
+def next_release(tmp_path: Path) -> tuple[Path, str, str]:
+    """A wheel of the next patch version of `fieldgraph`: this build's `fg` with its version
+    bumped (same length, so the binary stays valid) as the wheel's script."""
+    now = subprocess.run([FG, "--version"], capture_output=True, text=True, check=True).stdout.split()[1]
+    major, minor, patch = now.split(".")
+    nxt = f"{major}.{minor}.{int(patch) + 1}"
+    assert len(nxt) == len(now)
+    name = f"fieldgraph-{nxt}"
+    files = {
+        f"{name}.data/scripts/fg": Path(FG).read_bytes().replace(now.encode(), nxt.encode()),
+        f"{name}.dist-info/METADATA": f"Metadata-Version: 2.1\nName: fieldgraph\nVersion: {nxt}\n".encode(),
+        f"{name}.dist-info/WHEEL": b"Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+    }
+    digest = lambda b: base64.urlsafe_b64encode(hashlib.sha256(b).digest()).rstrip(b"=").decode()
+    record = [f"{k},sha256={digest(v)},{len(v)}" for k, v in files.items()] + [f"{name}.dist-info/RECORD,,"]
+    wheel = tmp_path / f"{name}-py3-none-any.whl"
+    with zipfile.ZipFile(wheel, "w") as z:
+        for k, v in files.items():
+            info = zipfile.ZipInfo(k)
+            info.external_attr = 0o755 << 16
+            z.writestr(info, v)
+        z.writestr(f"{name}.dist-info/RECORD", "\n".join(record) + "\n")
+    return wheel, now, nxt

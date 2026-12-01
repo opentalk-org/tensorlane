@@ -1,5 +1,5 @@
 use super::*;
-use crate::preflight::fits;
+use crate::placement::{Procs, fits, place};
 use crate::{Config, Coordinator};
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use fg_link::{Carrier, Faults, pair};
@@ -7,6 +7,7 @@ use fg_logic::ir::{GraphSpec, OpSpec};
 use fg_model::fleet::Op;
 use fg_model::ids::{JobId, Key};
 use fg_model::record::JobState;
+use fg_model::rpc::WorkerDef;
 use fg_model::rpc::{Reply, Rpc, Submit};
 use fg_model::wire::{Ended, Outcome};
 use std::time::Duration;
@@ -166,28 +167,34 @@ fn placement_fits() {
         "host pattern" => (w(1.0, 0.0, "1GiB", &["gpu-*"]), true),
         "other host" => (w(1.0, 0.0, "", &["cpu-*"]), false),
     } {
-        assert_eq!(fits(&node, &[want], VERSION), fit);
+        assert_eq!(fits(&node, &[want], Procs::One, VERSION), fit);
     });
-    assert!(!fits(&offer(1 << 40, vec![], "0.0.1"), &[], VERSION), "another version gets nothing");
+    assert!(
+        !fits(&offer(1 << 40, vec![], "0.0.1"), &[], Procs::One, VERSION),
+        "another version gets nothing"
+    );
     // `hosts=` patterns match a node's id and host as well as its labels.
     let h =
         Hello { node: "node-b".into(), host: "box-1".into(), labels: vec!["gpu-a1".into()], ..hello_of("x") };
     let named = offer(1 << 40, names(&h), VERSION);
     for (hosts, fit) in [("node-b", true), ("box-*", true), ("gpu-a1", true), ("node-a", false)] {
-        assert_eq!(fits(&named, &[w(1.0, 0.0, "", &[hosts])], VERSION), fit, "{hosts}");
+        assert_eq!(fits(&named, &[w(1.0, 0.0, "", &[hosts])], Procs::One, VERSION), fit, "{hosts}");
     }
     // A hand-started worker's node (`fg worker start hand`) takes only leases that use `hand`.
     let (hand, def) = (offer(1 << 40, vec!["worker:hand".into()], VERSION), w(1.0, 0.0, "", &[]));
     let named = |name: &str| vec![WorkerDef { name: name.into(), ..def.clone() }];
-    assert_eq!([named("hand"), named("w"), vec![]].map(|d| fits(&hand, &d, VERSION)), [true, false, false]);
+    assert_eq!(
+        [named("hand"), named("w"), vec![]].map(|d| fits(&hand, &d, Procs::One, VERSION)),
+        [true, false, false]
+    );
     // 1.8 GPUs per lease on 2 GPUs: one lease fits a node, so two nodes place two and queue one.
     let gpu = [w(1.0, 1.8, "", &[])];
     let mut offers = vec![(node.clone(), 0), (node.clone(), 0)];
     for _ in 0..2 {
-        let i = place(&offers, &gpu, VERSION).unwrap();
+        let i = place(&offers, &gpu, Procs::One, VERSION).unwrap();
         (offers[i].0.gpu, offers[i].1) = (offers[i].0.gpu - 1.8, offers[i].1 + 1);
     }
-    assert_eq!(place(&offers, &gpu, VERSION), None);
+    assert_eq!(place(&offers, &gpu, Procs::One, VERSION), None);
 }
 
 #[tokio::test]

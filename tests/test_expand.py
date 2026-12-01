@@ -143,7 +143,9 @@ def test_children_read_a_column_computed_in_the_same_run(p):
     o = p.table("o", fg.op(kids)(t.y))
     ok(p.run(t.y, o))
     got = rows(p, "SELECT count(*) AS n, count(v) AS nv, sum(v) AS s FROM o")[0]
-    want = [10 * y + i for y in range(2, 81, 2) for i in range(y)]
+    want = []
+    for y in range(2, 81, 2):
+        want.extend(10 * y + i for i in range(y))
     assert got == {"n": len(want), "nv": len(want), "s": sum(want)}, "each parent read its computed y"
 
 

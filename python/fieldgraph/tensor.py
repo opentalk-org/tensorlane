@@ -5,10 +5,9 @@ A column whose rows are all 1-D is a vector column, `list<T>`, which SQL reads a
 other tensor column is `struct<data: list<T>, shape: list<int64>>`. Both are filled from the
 arrays' buffers and read back as read-only views of the batch.
 
-A CUDA tensor crosses to a reader on the same machine as a `DeviceRef` (contracts.md §2.7): device
-UUID, raw CUDA IPC handle of its allocation, offset, length, dtype, shape and element strides. It
-is a neutral record (the CUDA driver API through ctypes), not torch's private sharing tuple. The
-producer keeps each exported tensor until `release(id)`; the reader closes the mapping when done.
+A CUDA tensor crosses to a reader on the same machine as a `DeviceRef` (contracts.md §2.7), made
+with the CUDA driver API through ctypes, not torch's private sharing tuple. The producer keeps
+each exported tensor until `release(id)`; the reader closes the mapping when done.
 """
 
 import ctypes

@@ -1,5 +1,6 @@
 use super::*;
 use crate::leases::{VERSION, tests::*};
+use crate::placement::{Offer, Procs, place_all};
 use fg_logic::ir::{OpSpec, Param};
 use fg_model::{ids::Key, wire::Msg};
 
@@ -26,8 +27,8 @@ fn count_n_grants_all_slots_or_none() {
     // Three ranks of one GPU each on two one-GPU nodes: nothing starts.
     let one = Offer { cpu: 8.0, gpu: 1.0, memory: u64::MAX, labels: vec![], version: VERSION.into() };
     let (offers, gpu) = ([(one.clone(), 0), (one, 0)], [w(3, 1.0)]);
-    assert_eq!(place_all(&offers, &[&gpu, &gpu, &gpu], VERSION), None);
-    assert_eq!(place_all(&offers, &[&gpu, &gpu], VERSION).map(|p| p.len()), Some(2));
+    assert_eq!(place_all(&offers, &[(&gpu[..], Procs::One); 3], VERSION), None);
+    assert_eq!(place_all(&offers, &[(&gpu[..], Procs::One); 2], VERSION).map(|p| p.len()), Some(2));
 }
 
 #[tokio::test]

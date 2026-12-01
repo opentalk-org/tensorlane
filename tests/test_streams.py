@@ -70,6 +70,14 @@ def two_passes(xs: Iterable[int], log: str, seen: Seen = FRESH) -> Iterator[dict
         yield seen
 
 
+def counted(xs: Iterator[dict], log: str, seen: Seen = FRESH) -> Iterator[dict | Seen]:
+    note(log, f"start:{seen.n}")
+    for r in xs:
+        seen = Seen(seen.n + 1)
+        yield {"id": f"y{r['id']}", "n": seen.n}
+        yield seen
+
+
 def first3(xs: Iterator[int], log: str) -> int:
     note(log, "start")
     return sum(x for _, x in zip(range(3), xs))
@@ -185,6 +193,18 @@ def test_checkpoints_are_state_not_output_rows(p, tmp_path):
     o = p.table("o", fg.op(running, resume="seen")(table(p), str(tmp_path / "log")))
     ok(p.run(o))
     assert vals(p, "SELECT count(*) FROM o") == [6], "only the dict yields are rows"
+
+
+def test_a_delete_recomputes_the_later_links_in_one_call(p, tmp_path):
+    log, t = str(tmp_path / "log"), p.table("t", [{"id": f"k{i:02}", "x": i} for i in range(20)])
+    o = p.table("o", fg.op(counted, resume="seen")(t, log))
+    ok(p.run(o))
+    t.delete("k03")
+    ok(p.run(o))
+    assert lines(log) == ["start:0", "start:3"], (
+        "each later link ends at the next one's state yet reads new rows"
+    )
+    assert col(p, "o", "n") == list(range(1, 20))
 
 
 def test_grown_multi_pass_input_continues_from_its_last_link(p, tmp_path):

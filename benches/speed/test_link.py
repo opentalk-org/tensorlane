@@ -4,6 +4,7 @@ dials, and the TCP+TLS Link of a cluster client at 150 ms (netem) against raw TC
 import json
 import os
 import socket
+import statistics
 import subprocess
 import sys
 import threading
@@ -17,6 +18,7 @@ import fieldgraph as fg
 
 pytestmark = pytest.mark.speed
 ROWS, CELL = 256, 256 * 1024
+SAMPLES = 5  # interleaved Link/raw pairs per loss rate; the median of each
 GET = """import fieldgraph as fg, json, sys, time
 p = fg.project("speed", store=sys.argv[1])
 t = p.table("t")
@@ -67,9 +69,9 @@ def test_shared_memory_link_reaches_memcpy_floor(tmp_path, monkeypatch):
     assert pct >= 80
 
 
-def fetch_floor(n: int) -> float:
-    """Raw TCP request/response: one byte asks, `n` bytes answer, timed at the receiver (best of 3
-    on one warm connection, as the Link's gets reuse their link)."""
+def fetcher(n: int):
+    """Raw TCP request/response on one warm connection: one byte asks, `n` bytes answer. Returns a
+    call that times one exchange at the receiver (the bytes have to arrive)."""
     server, payload = socket.create_server(("127.0.0.1", 0)), bytes(n)
 
     def serve():
@@ -86,13 +88,14 @@ def fetch_floor(n: int) -> float:
         while got < n:
             got += c.recv_into(buf)
 
-    return timed(once, repeat=3)
+    return lambda: timed(once, repeat=1)
 
 
 def netem(home: str) -> dict:
     """Runs inside `unshare -rn` (root in a user and network namespace): a cluster on its own `lo`,
-    then per loss rate a cluster client's read of 16 MiB and raw TCP of the same bytes, both
-    through netem at 75 ms each way. Returns seconds per case."""
+    then per loss rate `SAMPLES` interleaved pairs of a cluster client's read of 16 MiB and a raw
+    TCP fetch of the same bytes, both through netem at 75 ms each way, after one warm-up pair.
+    Returns the medians and samples in seconds per case."""
     sys.path.insert(0, str(Path(__file__).parents[2] / "tests"))
     from conftest import Cluster
 
@@ -101,14 +104,19 @@ def netem(home: str) -> dict:
     c, data, out = Cluster(Path(home) / "cluster", nodes=()), os.urandom(64 * CELL), {}
     try:
         c.project().table("t", [{"id": i, "b": data[i * CELL : (i + 1) * CELL]} for i in range(64)])
+        q, fetch = fg.project(c.name, cluster=c.clients), fetcher(len(data))
+        col = q.table("t").b  # declaring is a definition RPC, outside the timed get
         for loss in ("0%", "0.5%"):  # 0.5% each way: about 1% of round trips lose a packet
             tc = f"tc qdisc replace dev lo root netem delay {int(RTT * 500)}ms loss {loss}"
             subprocess.run(tc.split(), check=True)
-            q = fg.project(c.name, cluster=c.clients)
-            col = q.table("t").b  # declaring is a definition RPC, outside the timed get
-            out[loss] = {"link": timed(lambda col=col, q=q: q.get(col), repeat=3)}
-            out[loss]["tcp"] = RTT + len(data) / tcp_floor(discard(), n=len(data))  # + the request
-            out[loss]["fetch"] = fetch_floor(len(data))  # receiver-timed, a note only
+            pairs = [(timed(lambda: q.get(col), repeat=1), fetch()) for _ in range(SAMPLES + 1)][1:]
+            link, tcp = ([round(p[i], 3) for p in pairs] for i in (0, 1))
+            out[loss] = {
+                "link": statistics.median(link),
+                "tcp": statistics.median(tcp),
+                "links": link,
+                "tcps": tcp,
+            }
             subprocess.run(["tc", "qdisc", "del", "dev", "lo", "root"], check=True)
     finally:
         c.close()
@@ -117,7 +125,8 @@ def netem(home: str) -> dict:
 
 def test_link_reaches_line_rate_at_150ms(tmp_path):
     """TCP+TLS Link at 150 ms (netem, in a user namespace) at 0% and 1% loss vs raw TCP on the same
-    link. Floor (hardware only): one RTT for the request and raw TCP for the bytes (no `Pipe` figure)."""
+    link, medians of interleaved samples. Floor (hardware only): a raw TCP request and its answer of
+    the same bytes, timed where they arrive (no `Pipe` figure)."""
     cmd = ["unshare", "-rn", sys.executable, __file__, str(tmp_path)]
     run = subprocess.run(cmd, capture_output=True, text=True, timeout=100, check=False)
     lines = [x for x in run.stdout.splitlines() if x.startswith("{")]

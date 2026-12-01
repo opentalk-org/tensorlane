@@ -27,6 +27,7 @@ pub mod jobs;
 mod leases;
 mod metrics;
 mod options;
+mod placement;
 mod preflight;
 mod resume;
 pub mod round;
@@ -112,7 +113,6 @@ pub(crate) struct Shared {
     writers: Mutex<HashMap<GenId, JobId>>,
     locks: Locks,
     /// Catalog edits applied but in no manifest yet: the next round or the edit log records them.
-    unrecorded: tokio::sync::Mutex<blocks::Unrecorded>,
     fleet: Mutex<leases::Fleet>,
     notices: broadcast::Sender<Notice>,
     facts: facts::HeadCache,
@@ -165,7 +165,6 @@ impl Coordinator {
             claims: Mutex::default(),
             writers: Mutex::default(),
             locks: Locks::default(),
-            unrecorded: tokio::sync::Mutex::default(),
             fleet: Mutex::default(),
             notices: broadcast::channel(NOTICES).0,
             facts: facts::HeadCache::default(),

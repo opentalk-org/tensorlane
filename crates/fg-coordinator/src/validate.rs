@@ -154,7 +154,7 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken) -> Result<(Hi
     Ok((out, read))
 }
 
-/// The jobs failed by type validation, with the evidence.
+/// The jobs failed by type validation, with the evidence; a `Null` (in `[]`) takes the other type.
 fn types(parts: &[(JobId, &Part)], stored: &Stored) -> Vec<(JobId, String)> {
     let mut seen: BTreeMap<TableId, Schema> = BTreeMap::new();
     let mut failed = vec![];
@@ -164,7 +164,8 @@ fn types(parts: &[(JobId, &Part)], stored: &Stored) -> Vec<(JobId, String)> {
         let stored = p.files.iter().flat_map(|f| &f.columns).filter_map(|(n, t)| {
             let have = stored.get(&p.table)?.field_with_name(n).ok()?.data_type();
             let t = value_type(n, t).ok()?.data_type().clone();
-            (name(have) != name(&t)).then(|| format!("column {n} is {have}; the part writes {t}"))
+            let differ = name(have) != name(&t) && commit::filled(have, &t).is_none();
+            differ.then(|| format!("column {n} is {have}; the part writes {t}"))
         });
         if let Some(why) = stored.into_iter().next() {
             failed.push((*job, why));
@@ -185,14 +186,16 @@ fn types(parts: &[(JobId, &Part)], stored: &Stored) -> Vec<(JobId, String)> {
             Some(Fail::Type { column, first, second }) => {
                 failed.push((*job, format!("column {column} is {} and {}", first.0, second.0)))
             }
-            // Types agree; field metadata (codec tags) may differ and is not compared.
             _ => {
-                let bare =
-                    schema.fields().iter().map(|f| f.as_ref().clone().with_metadata(Default::default()));
-                match Schema::try_merge([before.clone(), Schema::new(bare.collect::<Vec<_>>())]) {
-                    Ok(merged) => *before = merged,
-                    Err(e) => failed.push((*job, format!("column types: {e}"))),
+                let mut fields: Vec<Field> = before.fields().iter().map(|f| f.as_ref().clone()).collect();
+                for f in schema.fields() {
+                    let fill = |g: &Field| commit::filled(g.data_type(), f.data_type()).expect("types agree");
+                    match fields.iter_mut().find(|g| g.name() == f.name()) {
+                        Some(g) => *g = g.clone().with_data_type(fill(g)),
+                        None => fields.push(f.as_ref().clone().with_metadata(Default::default())),
+                    }
                 }
+                *before = Schema::new(fields);
             }
         }
     }

@@ -82,8 +82,6 @@ class Op:
     ):
         if not callable(fn) or (name is not None and not isinstance(name, str)):
             raise TypeError("fg.op wraps a callable; name is a str")
-        if name == "":
-            raise ValueError("op name must be non-empty; name=None uses the function's name")
         if isinstance(stream, str) or (batch is not None and not isinstance(batch, Batch)):
             raise TypeError("stream is a sequence of names, not a str; batch is a fg.Batch")
         is_class = isinstance(fn, type)
@@ -103,6 +101,7 @@ class Op:
         if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, int | float)):
             raise TypeError(f"timeout is seconds as a number, not {timeout!r}")
         checks = [
+            (name == "", "the name is non-empty; name=None uses the function's"),
             (init is not None and not is_class, "init is for classes only"),
             (batch is not None and (yields or bool(streams)), "batch rules out yield and stream parameters"),
             (by is not None and not streams, "by needs a stream parameter"),
@@ -141,11 +140,9 @@ class Op:
 
     @property
     def entry(self) -> str:
-        """`module:symbol` for the worker: what its qualname reaches (a script's bundle blanks the
-        calls that make Ops), else the attribute holding this Op; then the options the worker needs
-        that the call does not carry: `resume=`, and for a callable no module-level name holds (a
-        closure, nested function, lambda, partial or callable object) `pickle=`, its cloudpickle,
-        which the worker loads when the import by name fails."""
+        """`module:symbol` for the worker: what its qualname reaches, else the attribute holding it;
+        then `resume=`, and for a callable no name holds or a partial or callable object (whose
+        making call a bundle blanks) `pickle=`, loaded when the import by name fails."""
         module_name, qual = _named(self.fn)
         module, path = sys.modules[module_name], qual.split(".")
         reached = functools.reduce(lambda o, a: getattr(o, a, None), path, module) is self.fn

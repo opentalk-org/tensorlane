@@ -76,6 +76,9 @@ async fn edge(host: &Host, stream: &Stream) -> Result<()> {
         return Err(Error::Invalid(format!("stream {}: the first message is not Push", stream.name())));
     };
     let input = host.gens.lock().unwrap().get(&generation).cloned().flatten();
+    if std::env::var_os("FG_M3DBG").is_some() {
+        eprintln!("M3DBG edge {} input {}", stream.name(), input.is_some());
+    }
     let input = input
         .ok_or_else(|| Error::NotFound(format!("generation {} reads no live input here", generation.0)))?;
     let opened = Msg::Mark(Mark::Advanced(fg_model::ids::Pos(vec![])));

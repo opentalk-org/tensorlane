@@ -121,3 +121,18 @@ async fn a_round_notice_carries_the_manifests_of_followed_tables_only() {
         );
     }
 }
+
+#[tokio::test]
+async fn an_edit_round_carries_the_unrecorded_project_edits() {
+    use fg_store::reconcile::{CatalogEdit as E, PROJECT};
+    let (c, store) = crate::leases::tests::coordinator().await;
+    let log = store.dir.path().join("_catalog/edits");
+    let (token, _) = fg_store::auth::mint(fg_model::rpc::TokenKind::Client, None, &[], None);
+    defer(&c.0, vec![(PROJECT, E::Token(token))]).await.unwrap(); // as a define's client packs
+    let id: arrow_array::ArrayRef = std::sync::Arc::new(arrow_array::StringArray::from(vec!["a"]));
+    let rows = arrow_array::RecordBatch::try_from_iter([("_id", id)]).unwrap();
+    let cx = crate::edits::Ctx { store: &c.0.store, catalog: &c.0.catalog, blocks: &c.0.blocks };
+    crate::edits::define(&cx, "t", &rows).await.unwrap();
+    flush(&c.0).await.unwrap();
+    assert_eq!(std::fs::read_dir(&log).map_or(0, |d| d.count()), 0, "the define's manifest holds them");
+}

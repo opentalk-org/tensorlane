@@ -129,7 +129,8 @@ pub(crate) async fn unchanged(
             ) => (rows, op, constants, over, params),
             (Name::Writer { source, .. }, _) if names.contains(&Name::Rows(source.clone())) => continue,
             (Name::Rows(_), Some(node @ Node::Rows { op, over: None, by: None, .. })) => {
-                let hit = crate::resume::returned(catalog, (t, op.op_key), &node.streams()).await?;
+                let hit =
+                    crate::resume::returned(catalog, (t, op.op_key, run.limit), &node.streams()).await?;
                 if refreshes(graph, std::slice::from_ref(name), run) || !hit {
                     return Ok(false);
                 }

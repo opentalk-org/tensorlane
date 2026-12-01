@@ -216,6 +216,15 @@ impl Node {
         let (feed, (first, queue)) =
             crate::feed::feed(self.store.clone(), &lease, &drivers, (input, gated, watched), dir.path())?;
         let at = (lease.generation, lease.table);
+        if std::env::var_os("FG_M3DBG").is_some() {
+            eprintln!(
+                "M3DBG start {:?} table {:?} inputs {:?} followers {:?}",
+                lease.generation,
+                lease.table,
+                lease.inputs.iter().map(|i| i.table).collect::<Vec<_>>(),
+                lease.followers.iter().map(|f| f.generation).collect::<Vec<_>>()
+            );
+        }
         // Each table the lease writes pushes its rows to its own followers (O-D5).
         let (mut pushes, mut followers) = (vec![], BTreeMap::new());
         let mut edge = |table: TableId, out: mpsc::Sender<Msg>| {
@@ -312,6 +321,7 @@ async fn stages(
             ev = feed.recv(), if open => match ev {
                 Some(ev) => {
                     let ev = ev?;
+                    if std::env::var_os("FG_M3DBG").is_some() { eprintln!("M3DBG gen {:?} ev {:?} {}", sink.out.0, ev.table, match &ev.msg { fg_model::wire::Msg::Rows { batch, .. } => format!("rows {}", batch.num_rows()), m => format!("{m:?}").chars().take(60).collect() }); }
                     crate::feed::starved(drivers, &reads, sink, ev.table, waiting.elapsed());
                     sink.starting = sink.started(&ev);
                     crate::feed::deliver(drivers, &reads, sink, (ev, None)).await?;
@@ -335,6 +345,9 @@ async fn stages(
             if !finished[i] && (drivers[i].done() || ended) {
                 sink.target(drivers[i].writes());
                 drivers[i].finish(sink).await?;
+                if std::env::var_os("FG_M3DBG").is_some() {
+                    eprintln!("M3DBG table {:?} driver {i} finished", sink.out.0);
+                }
                 // A finished driver takes no more events: a loop member's late rows are moot.
                 (finished[i], reads[i]) = (true, vec![]);
                 crate::feed::route(drivers, &reads, sink, i).await?;

@@ -1,29 +1,10 @@
-"""The Python worker: `python -m fieldgraph.worker`.
+"""The Python worker: `python -m fieldgraph.worker`, one call stream each over the native Link
+(messages and replies: contracts.md §2.7, crates/fg-model `wire.rs`).
 
-It speaks the language-neutral Link messages of crates/fg-model `wire.rs` (contracts.md §2.7,
-framed by the native `CallStream`); the native Link carries them.
-
-One call stream each: optional `Init`s (an instance for later calls: a class op or an actor),
-then a `Call` or `ActorCall`s. The reply, ending with `Stats` and `Mark::End`, or one `Error`:
-- a function, or a `Batch` call over lists: `Batch` of a `value` column (≤1,024 rows each); a
-  function's call over several rows seeds each row (`__fg_seed`) and runs it alone: a row that
-  raises gets a null value and its `Error` fields as JSON in an `__fg_error` column; every 25 ms,
-  the rows finished so far go ahead in a `Batch` of their own;
-- a non-generator with stream parameters: `Return{row}` per argument row;
-- a generator: `Yield{row, read}` batches of consecutive records of one type (schema metadata `fg.type`,
-  K13); a yield of the `resume=` type is state, never a row: `Checkpoint{row, read}` with its codec bytes
-  (`read`: rows consumed in each stream's current pass, plus one once its end was read, in
-  `Call.streams` order); then
-  `Return{row}` when it returns a value;
-- an actor call: `Return{row: 0}` with its reply, `Checkpoint` for a `resume=`-type reply, `Stats`.
-A stream parameter's `iter()` sends `Pass{param}` and reads `Input{param, pass, end}`. Blob
-arguments read by `BlobGet` (`BlobInfo`, then `Batch [data]`* and `Mark::End`); a new path in a
-reply goes up first as `BlobPut{hash: null, len}` and `Batch [data]`*. CUDA tensors cross as
-`Device` refs, released with `Release(id)`. A call's `tempfile` files go in its `TMPDIR` (a context
-variable; the process environment never changes per call).
-
-Seeds: `fieldgraph.link`. Calls write capture marks (`\\x1ffg <call key> start|end`) to
-fds 1 and 2 so the node can attribute captured output.
+Python's part: a function's call over several rows seeds each row (`__fg_seed`) and runs it
+alone; a row that raises gets a null value and its error as JSON in `__fg_error`, and rows done
+go ahead every 25 ms. A call's `tempfile` files go in its `TMPDIR` (a context variable, never
+the process environment). Calls write capture marks (`\\x1ffg <call key> start|end`) to fds 1, 2.
 """
 
 import asyncio
@@ -309,9 +290,8 @@ async def serve_stream(recv, send, send_file=None) -> None:
 
 
 async def _on_thread(coro) -> None:
-    """Runs `coro` on a thread of its own, not a pool's: a `by=` call holds up to 64 open bucket
-    calls on one process, each blocked in its stream reads, and a pool's last free thread would
-    leave the next call waiting forever."""
+    """Runs `coro` on a thread of its own: a `by=` call's up to 64 open bucket calls block in
+    their stream reads, and a pool would run out of threads and leave the next call waiting."""
     loop = asyncio.get_running_loop()
     done = loop.create_future()
 

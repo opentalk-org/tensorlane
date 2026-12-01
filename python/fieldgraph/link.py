@@ -5,10 +5,9 @@ new blob's bytes go up from Rust (`send_file`). The inbox keeps messages that ar
 are asked for, opens `Device` refs as they come, reads blobs by `BlobGet` and sends reply batches
 after the blobs (`BlobPut`) and device refs they hold.
 
-Seeds: each call or `Init` from its seed, and after each checkpoint from `link_seed`: `random` (at
-its first draw),
-the legacy `numpy.random` global (seed mod 2³²) and `torch`, each only once imported; a module
-imported later is seeded at import.
+Seeds: each call or `Init` from its seed, and after each checkpoint from `link_seed`: `random`
+(at its first draw), the legacy `numpy.random` global (seed mod 2³²) and `torch`, each once
+imported; a module imported later is seeded at import.
 """
 
 import dataclasses

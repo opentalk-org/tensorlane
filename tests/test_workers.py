@@ -97,13 +97,14 @@ def test_env_dir_builds_once_per_machine(p, tmp_path):
     assert p.run(t.a, t.b).wait(120).status == "succeeded"
     [python] = set(p.get(t.a))
     assert "/envs/" in python, "the op runs inside the env"
-    built = envs_built(tmp_path)
+    node = Path(python).parents[3]  # <node dir>/envs/<env>/bin/python: an embed node's is a temp dir
+    built = envs_built(node)
     assert len(built) == 1
     stamp = built[0].stat().st_mtime_ns
     t["c"] = fg.op(interpreter, name="again")(t.x)
     p.worker("w2", ops=["again"], env=env)
     assert p.run(t.c).wait(60).status == "succeeded"
-    assert set(p.get(t.c)) == {python} and envs_built(tmp_path)[0].stat().st_mtime_ns == stamp
+    assert set(p.get(t.c)) == {python} and envs_built(node)[0].stat().st_mtime_ns == stamp
 
 
 def test_an_env_worker_keys_its_ops_with_its_lock(p, tmp_path):
