@@ -1,4 +1,5 @@
 import functools
+import json
 import threading
 import types
 from collections.abc import Iterable, Iterator
@@ -61,11 +62,13 @@ class Model:
 
 @pytest.fixture
 def p():
-    return fg.Project("p", None)
+    p = fg.Project("p", None)
+    p._conn._rt = types.SimpleNamespace(check=lambda *a: None)  # a definition is checked at once
+    return p
 
 
 def test_shape_follows_callable_and_bindings(p):
-    t, u = fg.Table(p, name="t", editable=True), fg.Table(p, name="u", editable=True)
+    t, u = fg.Table(p._conn, name="t", editable=True), fg.Table(p._conn, name="u", editable=True)
     cases = [
         (fg.op(row)(t.x), fg.Column, "row"),
         (fg.op(gen)(t.x), fg.Table, "expand"),
@@ -111,7 +114,7 @@ def test_op_option_validation(fn, options, error):
 
 
 def test_reference_rules(p):
-    t, u = fg.Table(p, name="t", editable=True), fg.Table(p, name="u", editable=True)
+    t, u = fg.Table(p._conn, name="t", editable=True), fg.Table(p._conn, name="u", editable=True)
     assert (t.x._name, t["x"]._name, t.x.a.b._fields) == ("x", "x", ("a", "b"))
     v = fg.op(red)(t)
     assert v.field._fields == ("field",) and bool(t) is True
@@ -135,7 +138,7 @@ def test_reference_rules(p):
 
 
 def test_binding_rules(p, native):
-    t, u = fg.Table(p, name="t", editable=True), fg.Table(p, name="u", editable=True)
+    t, u = fg.Table(p._conn, name="t", editable=True), fg.Table(p._conn, name="u", editable=True)
     pytest.raises(ValueError, fg.op(row), t.x, u.x).match("one table")
     for bad in ([t], {"a": fg.op(red)(t)}):
         pytest.raises(TypeError, fg.op(row), bad).match("'x'")
@@ -152,8 +155,8 @@ def test_binding_rules(p, native):
 def test_graph_ir_matches_golden_shared_with_rust(p, monkeypatch):
     monkeypatch.setattr(bind.Op, "key", lambda self, lock, ranks=1: bytes([len(self.name)]) * 16)
     monkeypatch.setattr(bind.Op, "entry", property(lambda self: f"m:{self.name}"))
-    t = fg.Table(p, name="t", editable=True)
-    p._conn._rt = types.SimpleNamespace(define_writer=lambda *a: None)
+    t = fg.Table(p._conn, name="t", editable=True)
+    p._conn._rt = types.SimpleNamespace(check=lambda *a: None, define_writer=lambda *a: None)
     total = fg.op(red, name="total")(t)
     t["y"] = fg.op(call, name="call")(t.x.a, [t["é"], 2], {"k": t.z}, k=5, w=total.n)
     t["u"] = fg.op(row, name="double")(fg.op(row, name="inc")(t.x, k=2))
@@ -173,7 +176,7 @@ def test_graph_ir_matches_golden_shared_with_rust(p, monkeypatch):
 
 
 def test_entry_point_validation(p):
-    t, op, cls = fg.Table(p, name="t", editable=True), fg.op(row), fg.op(Model, init={"w": 1})
+    t, op, cls = fg.Table(p._conn, name="t", editable=True), fg.op(row), fg.op(Model, init={"w": 1})
     assert (op.name, fg.op(row, name=None).name, fg.op(row, name="r").name) == ("row", "row", "r")
     cases = {
         TypeError: [
@@ -263,7 +266,9 @@ def learner(samples: Iterator[dict]) -> Iterator[dict]:
 
 def test_a_feedback_loop_defined_twice_builds_one_graph(p, monkeypatch):
     monkeypatch.setattr(bind.Op, "key", lambda self, lock, ranks=1: bytes(16))
-    p._conn._rt = types.SimpleNamespace(define_writer=lambda *a: None, declare=lambda *a: None)
+    p._conn._rt = types.SimpleNamespace(
+        check=lambda *a: None, define_writer=lambda *a: None, declare=lambda *a: None
+    )
     for _ in range(2):  # a script run again in one session: `p.table("o")` already has its writer
         p.table("o_p", fg.op(learner, name="o_l")(p.table("o")))
         out = p.table("o", fg.op(learner, name="o")(p.table("o_p")))
@@ -273,7 +278,9 @@ def test_a_feedback_loop_defined_twice_builds_one_graph(p, monkeypatch):
 
 def test_a_loop_listed_by_any_member_includes_every_writer(p, monkeypatch):
     monkeypatch.setattr(bind.Op, "key", lambda self, lock, ranks=1: bytes(16))
-    p._conn._rt = types.SimpleNamespace(define_writer=lambda *a: None, declare=lambda *a: None)
+    p._conn._rt = types.SimpleNamespace(
+        check=lambda *a: None, define_writer=lambda *a: None, declare=lambda *a: None
+    )
     samples = p.table("samples")  # the trainer reads this object, given its writer only later
     policy = p.table("policy", fg.op(learner, name="trainer")(samples))
     p.table("samples", fg.op(learner, name="actor")(policy))
@@ -283,7 +290,17 @@ def test_a_loop_listed_by_any_member_includes_every_writer(p, monkeypatch):
 
 def test_a_view_read_by_an_op_enters_the_graph_with_its_sql(p, monkeypatch):
     monkeypatch.setattr(bind.Op, "key", lambda self, lock, ranks=1: bytes(16))
-    p._conn._rt = types.SimpleNamespace(define_writer=lambda *a: None, declare=lambda *a: None)
+    p._conn._rt = types.SimpleNamespace(
+        check=lambda *a: None, define_writer=lambda *a: None, declare=lambda *a: None
+    )
     recent = p.view("recent", "SELECT * FROM samples")  # unrun: the reader's job defines it
     got = ir.graph_ir([p.table("o", fg.op(learner, name="o")(recent))], None).decode()
     assert '{"View":{"sql":"SELECT * FROM samples"' in got, got
+
+
+def test_a_value_argument_brings_its_value_into_the_graph(p):
+    t = fg.Table(p._conn, name="t", editable=True)
+    total = fg.op(red, name="total")(t.x)
+    t["y"] = fg.op(row)(t.x, k=total)
+    nodes = [n[0] for n in json.loads(ir.graph_ir([t.y], None))["nodes"]]
+    assert {"Value": "total"} in nodes, "a consumer in the same job waits for it"

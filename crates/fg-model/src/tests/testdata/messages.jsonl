@@ -88,7 +88,7 @@
 {"Yield":{"row":0,"read":[2]}}
 {"Checkpoint":{"row":0,"read":[2]}}
 {"Return":{"row":0,"read":[2]}}
-{"Stats":{"worker_s":1.5,"gpu_seconds":0.25}}
+{"Stats":{"worker_s":1.5,"gpu_seconds":0.25,"blob_s":0.125}}
 {"ActorCall":{"seq":1,"method":"step"}}
 {"Drain":{"node":"n2"}}
 {"Scale":{"worker":"gpu","count":3}}

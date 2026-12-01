@@ -19,7 +19,8 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use fg_model::ids::{Pos, pos_type};
 use fg_model::{Error, Result};
 use lance::deps::datafusion;
-use lance::deps::datafusion::arrow::compute::{concat_batches, take};
+use lance::deps::datafusion::arrow::compute::{concat_batches, take, take_record_batch};
+use lance::deps::datafusion::arrow::row::{RowConverter, SortField};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -157,6 +158,15 @@ pub(crate) struct Chunk<'a> {
     pub weights: &'a [i8],
 }
 
+/// Table `name` as a view's SQL names it: a system dataset `fg.calls` in schema `fg`, others as
+/// written (`Tin`, `t@3`).
+pub(crate) fn reference(name: &str) -> datafusion::common::TableReference {
+    match name.split_once('.') {
+        Some(("fg", table)) => datafusion::common::TableReference::partial("fg", table),
+        _ => datafusion::common::TableReference::bare(name),
+    }
+}
+
 /// A view's linear part: planned once, run per chunk. A top-level `UNION ALL` runs arm by arm.
 pub(crate) struct Linear {
     arms: Vec<LogicalPlan>,
@@ -176,7 +186,7 @@ impl Linear {
     ) -> datafusion::error::Result<LogicalPlan> {
         for (k, (name, edge)) in inputs.iter().enumerate() {
             let empty = MemTable::try_new(sql_schema(edge, k), vec![vec![]])?;
-            let named = datafusion::common::TableReference::bare(name.as_str()); // as written: `Tin`
+            let named = reference(name);
             ctx.deregister_table(named.clone())?;
             ctx.register_table(named, Arc::new(empty))?;
         }
@@ -238,10 +248,18 @@ impl Linear {
         for (arm, b) in self.raw(ctx, chunks).await? {
             out.push(self.finish(&b, chunks, self.union.then_some(arm))?);
         }
-        match out.first() {
-            Some(first) => Ok(Some(concat_batches(&first.schema(), &out)?)),
-            None => Ok(None),
+        let Some(first) = out.first() else { return Ok(None) };
+        let all = concat_batches(&first.schema(), &out)?;
+        if !self.union || out.len() < 2 {
+            return Ok(Some(all));
         }
+        // Arms run one after another: in `_pos` order, as a fragment keeps (a view's rows merge).
+        let pos = all.column_by_name(POS).ok_or_else(|| df("a view row with no _pos"))?;
+        let keys = RowConverter::new(vec![SortField::new(pos.data_type().clone())])?
+            .convert_columns(&[pos.clone()])?;
+        let mut order: Vec<u32> = (0..all.num_rows() as u32).collect();
+        order.sort_by_key(|&i| keys.row(i as usize));
+        Ok(Some(take_record_batch(&all, &UInt32Array::from(order))?))
     }
 
     /// The first output column, and the row of input `k` each output row read.

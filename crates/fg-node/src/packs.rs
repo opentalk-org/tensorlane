@@ -15,7 +15,7 @@ use arrow_array::{Array, ArrayRef, StructArray};
 use fg_link::Stream;
 use fg_model::formats::{self, Span};
 use fg_model::ids::FileId;
-use fg_model::wire::{DataFile, ErrorKind, Ids, Landed, Msg, PackFile, Part, Refused};
+use fg_model::wire::{DataFile, ErrorKind, Ids, Landed, Msg, PackFile, Part, Refused, Round};
 use fg_model::{Error, Result};
 use fg_store::blobs::PackWriter;
 use fg_store::objstore::Store;
@@ -120,6 +120,19 @@ impl Publisher {
             Ok(if own { Entry::File(f) } else { Entry::Record(f) })
         };
         self.writing.push((id, tokio::spawn(write)));
+        Ok(())
+    }
+
+    /// Writes the records of each table of the lease. A sibling short of file ids first publishes
+    /// every table, as this publisher does (`space`): the round that refills them sees their use.
+    pub async fn write_records(&mut self, store: &Store) -> Result<()> {
+        self.write_errors(store).await?;
+        for i in 0..self.siblings.len() {
+            if !self.siblings[i].errors.is_empty() && !self.outbox.has_id() {
+                self.publish_all(Round::Now).await?;
+            }
+            self.siblings[i].write_errors(store).await?;
+        }
         Ok(())
     }
 

@@ -267,3 +267,29 @@ async fn a_follow_view_over_a_column_drops_a_deleted_row() {
     assert_eq!(e.sql("SELECT message FROM fg.errors").await, Vec::<String>::new());
     assert_eq!(ids().await, ["b"]);
 }
+
+#[tokio::test]
+async fn a_follow_view_over_fg_calls_started_before_any_call_takes_them() {
+    use fg_model::{rpc::RunOptions, rpc::Submit, wire::Rpc};
+    let e = open("a_follow_view_over_fg_calls_started_before_any_call_takes_them", ROUND).await;
+    e.define("t", &[("a", 1)]).await;
+    let mut g = GraphSpec::default();
+    g.view("seen", "SELECT id AS _id, op FROM fg.calls");
+    let options = RunOptions { follow: true, ..Default::default() };
+    let submit = Submit { ir: g.encode(), options, ..Default::default() };
+    e.p.rpc(Rpc::Run(Box::new(submit)), vec![]).await.unwrap();
+    let job = e.p.run(&stamp("t")).await.unwrap();
+    assert_eq!(e.p.wait(&job).await.unwrap(), JobState::Succeeded);
+    let calls = e.sql("SELECT CAST(count(*) AS VARCHAR) FROM fg.calls").await;
+    let seen = async || e.sql("SELECT CAST(count(*) AS VARCHAR) FROM seen").await;
+    let done = async || seen().await == calls || e.sql("SELECT message FROM fg.errors").await.len() > 0;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    eprintln!(
+        "M4DBG calls {calls:?} seen {:?} jobs {:?}",
+        seen().await,
+        e.sql("SELECT concat(CAST(id AS VARCHAR), ' ', status) FROM fg.jobs").await
+    );
+    eventually(DEADLINE, done).await;
+    assert_eq!(e.sql("SELECT message FROM fg.errors").await, Vec::<String>::new());
+    assert_eq!(seen().await, calls);
+}

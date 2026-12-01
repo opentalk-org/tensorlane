@@ -20,7 +20,7 @@ fn key(v: &Value) -> Key {
 #[test]
 fn keys_match_golden_vectors_shared_with_python() {
     let (ops, cells) = (golden("op"), golden("cell"));
-    assert_eq!((ops.len(), cells.len()), (4, 4));
+    assert_eq!((ops.len(), cells.len()), (5, 4)); // the 5th: a shape with an explicit name=
     let op = |i: &Value| op_key(&hex(&i["code"]), &hex(&i["lock"]), &hex(&i["shape"]));
     for (i, line) in &ops {
         assert_eq!(op(i), key(&line["key"]), "{line}");

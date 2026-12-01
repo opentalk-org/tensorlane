@@ -56,7 +56,6 @@ impl Shared {
     /// readers of its files beyond its frontier. The group, and the job's own gens under a cancel,
     /// share `why`; other readers are lost and relet.
     pub(crate) async fn fence(&self, g: GenId, why: Why) {
-        eprintln!("REQPROBE fence {g:?} {why:?}");
         let (reached, lost) = self.cascade(g, why);
         self.intake.lock().unwrap().unread(&lost); // they are fenced with the cascade
         for (h, why) in reached {
@@ -163,12 +162,12 @@ impl Shared {
             let open = |j: &JobId| self.runs.lock().unwrap().get_mut(j).map(|r| r.open += 1).is_some();
             let Some(job) = job.filter(open) else { continue };
             let Some(mut lease) = lease else { continue };
-            // A live input none of its job's leases writes any more is read whole from the store: its
-            // writers ended, and every part of theirs committed before they were released.
+            // A live input no held, waiting or relet lease of its job writes is read whole from the store.
             lease.inputs.retain(|i| {
                 let fleet = self.fleet.lock().unwrap();
-                let mut all = fleet.leases.values().map(|h| &h.lease).chain(fleet.waiting.iter().flatten());
-                all.any(|l| l.job == lease.job && facts::writes(l).contains(&i.table))
+                let all = fleet.leases.values().map(|h| &h.lease).chain(fleet.waiting.iter().flatten());
+                all.chain(fresh.iter().map(|f: &(GenId, Lease)| &f.1))
+                    .any(|l| l.job == lease.job && facts::writes(l).contains(&i.table))
             });
             match self.relet(lease).await {
                 Ok(new) => fresh.push((g, new)),

@@ -186,11 +186,11 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 
 ### MVP 1 · Unit, Python (`python/tests/`) — 480 lines, 16 tests
 
-`python/tests/test_walker.py` — **220 lines**
+`python/tests/test_walker.py` — **223 lines**
 - `op_key_walker_rules` — table: formatting and comments keep the key; renaming a local keeps it, renaming a parameter changes it; unreached code keeps it; shared helpers are read once; callable constants hash by type and state; partials hash by code and arguments; path arguments hash by content; module, class and environment state stay out; stdlib and builtins are named; typing aliases and callable objects are followed.
 - `dynamic_access_warns` — `eval`, `getattr` with a computed name, and `importlib` warn; a method named `eval` does not.
 - `packages_enter_the_key_from_the_worker_lock` — the lockfile version enters the key and the client venv does not; a moved package keeps its key; a git package enters with its commit; two functions of one package get distinct keys.
-- `placement_options_stay_out_of_the_key` — worker cpu, memory, count and hosts, `Batch`, `concurrency`, `store`, `disk_cache`, `index`, `doc` and `idle` keep the key; `init`, params and secret names change it.
+- `placement_options_stay_out_of_the_key` — an explicit `name=` enters the key (two named ops of one function are two calls); worker cpu, memory, count and hosts, `Batch`, `concurrency`, `store`, `disk_cache`, `index`, `doc` and `idle` keep the key; `init`, params and secret names change it.
 - `reaches_lists_each_followed_name` — `fg.ops.reaches` holds `name=hash` for each followed qualified name.
 - `op_keys_see_late_names_augmented_constants_lambdas_reloads_and_package_callables` — a helper or constant defined below `@fg.op`, `X += 1`, two lambdas on one line, a reloaded module and a callable without `__dict__` each change the key.
 
@@ -201,7 +201,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `value_keys_match_golden_vectors_shared_with_rust` — `codec.value_keys` over each golden argument column, in every encoding and chunking and sliced, equals fg-logic's vectors.
 - `unsupported_values_fail_naming_their_type` — an unsupported object fails encoding and names its type and field.
 
-`python/tests/test_bind.py` — **289 lines**
+`python/tests/test_bind.py` — **297 lines**
 - `shape_follows_callable_and_bindings` — table of the 4×2 shape grid in definitions.md (row, expand, reduce, stream, row_stream, expand_stream, value, source).
 - `op_option_validation` — table: `init` on a function, `batch` with yield or a stream, `by` without a stream, `key` on a non-generator, `stream` as a string or an unknown name, `concurrency>1` when sync, `retries<1`, `timeout<=0`, unknown or unannotated `resume`.
 - `reference_rules` — `t.x` and `t["x"]`; field paths; a dunder name raises `AttributeError`; `bool` raises for Column and Value and is True for Table; setting an attribute raises; `__setitem__` rejects field projections, other tables, `_` names and naming one expression twice.
@@ -377,7 +377,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_failed_round_leaves_the_round_before_it_to_record` — round 2 fails while round 1's manifest PUT is held: round 1 still records and its part is acked; only round 2's part is refused.
 - `a_chained_rounds_rows_the_catalog_already_holds_are_validated_once` — the `_id` rows of a chained round that recorded before the next round's probe are not added again (no "written twice").
 
-`crates/fg-coordinator/src/tests/round.rs` — **307 lines**
+`crates/fg-coordinator/src/tests/round.rs` — **312 lines**
 - `a_part_wider_than_its_column_waits_for_the_column_to_widen` — a float part over an int column waits while the round widens the column; in a round of ints and floats the ints commit first, whatever the order; a part narrower than the stored type is refused for its writer to cast up (`Plan::recast`).
 - `round_triggers` — table: interval, job end, a part asking `now`, a full outbox.
 - `parallel_round_only_when_disjoint` — a second round runs only on disjoint tables (or, through `pipeline`, on a staged round's) with no deps in flight.
@@ -389,7 +389,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `stream_state_is_low_water_plus_window` (§4 #41) — per `(gen, table)` state stays a low-water id plus ids above it, bounded by the outbox window.
 - `a_round_validates_only_while_it_holds_its_tables` (R1-4) — a round waits for an edit's table lock before its `_id` and type checks, and holds it through the commit.
 - `a_row_its_round_voids_is_not_a_duplicate_of_its_rewrite` — a row a round's parts void (a stream call restarted before its first link) is out of the `_id` join, in one part or two: its rewrite is no duplicate.
-- `id_join_fails_same_job_duplicates_and_upserts_across_jobs` — the round's `_id` join: another job's committed id deletes its old row, the same job's fails the job with both positions, another job's id in the same round defers the later part.
+- `id_join_fails_same_job_duplicates_and_upserts_across_jobs` — the round's `_id` join: another job's committed id deletes its old row, the same job's fails the job with both positions, another job's id in the same round defers the later part; a restarted chain's rewrite of a row its own kept links wrote deletes the old row, and a row outside them still fails.
 
 `crates/fg-coordinator/src/tests/blocks.rs` — **206 lines**
 - `blocks_persist_before_grant_and_rise_across_runs` (§4 #27) — after a simulated crash no block is reused, and later runs sort after earlier ones.
@@ -463,8 +463,8 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `arguments_keep_the_codec_tag_of_their_column` — an argument, alone or in a template, keeps its column's field metadata (`fg` tag), so dataclasses and arrays reach the op as themselves.
 - `a_generators_records_carry_their_type_for_table_of` — a yield whose batch carries `fg.type` gets the `__fg_type` column `Table.of` selects; an untagged one gets none.
 
-`crates/fg-node/src/tests/records.rs` — **137 lines**
-- `call_records_carry_op_key_status_and_constant_args` — one `fg.calls` record per call attempt with op, op key, status and rows; `args` holds the stage's constants as text, decoded once; `worker_s` and `gpu_seconds` come from the worker's `Stats`, null for a failed attempt.
+`crates/fg-node/src/tests/records.rs` — **140 lines**
+- `call_records_carry_op_key_status_and_constant_args` — one `fg.calls` record per call attempt with op, op key, status and rows; `args` holds the stage's constants as text, decoded once; `worker_s` and `gpu_seconds` come from the worker's `Stats`, null for a failed attempt; `blob_s` is the call's waits on blob reads.
 - `an_opened_secret_is_a_constant_its_call_records_name_but_never_show` — a lease's opened secret reaches the worker as a constant; its call record shows `secret:<name>`, never the value.
 - `a_calls_failure_row_names_its_op` — a range call's failure row carries its op, type and message; out of memory twice is a `MemoryError`.
 - `a_leases_output_lines_become_fg_logs_rows_inside_calls_by_op` — a worker's lines go to the lease of the stage holding it: inside a call as the op's, outside with op null (also lines from before the stage held it); `settle` waits for both end marks of each call sent, at most its wait; a pooled worker's lines wait for its next stage.
@@ -574,7 +574,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `dial_falls_back_to_relay` — with the direct route blocked, the stream goes through the coordinator relay with the same semantics.
 - `peer_token_is_the_certificate_else_the_hello` — the listener's peer token is the client certificate's CN, else the `FG_TOKEN` the hello carries, else none.
 
-`crates/fg-embed/tests/fencing.rs` — **338 lines** (several nodes in one process; carriers cut by the test; a view `u` over `t.y` is the downstream stage)
+`crates/fg-embed/tests/fencing.rs` — **340 lines** (several nodes in one process; carriers cut by the test; a view `u` over `t.y` is the downstream stage)
 - `readdressable_consumer_is_not_fenced_and_skips_read_positions` (§4 #37) — a consumer of a lost per-row producer keeps running, and the relet's recompute fills its address deps.
 - `relet_feed_redelivers_uncommitted_rows` (§4 #46) — the new holder reads committed rows to V, follows notices past the old high-water, and receives every row the predecessor had uncommitted.
 - `relet_waits_until_the_fenced_gen_has_no_pending_parts` — no relet while the old gen's parts can still close.
@@ -773,9 +773,9 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `cost_column_is_checked_against_schemas` — a cost naming no numeric column fails before any op runs; a column that is None so far runs.
 - `a_plain_row_op_grows_its_calls_to_1024_rows` — a plain per-row op over 10k rows makes at most 10k/1024 + 26 calls (`fg.calls`), the largest of 1024 rows.
 
-`tests/test_cache_options.py` — **320 lines**
+`tests/test_cache_options.py` — **323 lines**
 - `keep_maps_new_code_to_old_cells` — kept keys persist into later runs, survive a second change, and take the code that computed the cells.
-- `keep_works_for_every_shape_after_a_refactor` — table: per-row, 1→N, stream with `resume=`, `by=`, rank group, loop and actor; after renaming or splitting the function with the same output, `keep=` reuses every cell, link and checkpoint, and new input runs the new code from the kept state.
+- `keep_works_for_every_shape_after_a_refactor` — table: per-row, 1→N, stream with `resume=`, `by=`, rank group, loop and actor; after renaming or splitting the function with the same output, `keep=` reuses every cell, link and checkpoint, and new input runs the new code from the kept state. A rank group's old rows keep their order within the output, and each rank's new rows follow in its own block, so they may sort before another rank's old rows (core-model, Blocks); its content equals a fresh run's.
 - `refresh_recomputes_and_replaces_entries` — the old entries no longer hit.
 - `sliced_refresh_recomputes_only_its_rows_and_their_readers` — `refresh={op: view}` with string ids.
 - `sample_isolation_refuses_limited_input` (§4 #30) — a full run over a limited stored result is refused as incomplete. Conformance "Sample isolation".
@@ -831,7 +831,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `checkpoint_is_the_last_yield_of_the_resume_type` — a later yield of another type does not replace it.
 - `worker_reseeds_at_each_closed_link` — after link k closes, and at a restart after link k, the worker reseeds from link k's key, before a user `resume=` restores its own generator state.
 
-`python/tests/test_bundle.py` — **192 lines**
+`python/tests/test_bundle.py` — **193 lines**
 - `run_uploads_the_reached_source_and_lockfile_as_one_canonical_tar_zst` — `run` packs the reached source and the lockfile as one canonical tar.zst blob, named by its hash.
 - `worker_unpacks_the_bundle_once_and_loads_a_main_script_from_it` — a worker unpacks a bundle once per hash and imports ops defined in a `__main__` script (as `__fg_main__`).
 - `a_pooled_worker_drops_the_modules_of_its_previous_bundle` — a call naming another bundle replaces the previous one on `sys.path` and drops its modules, so the new job's code loads.
@@ -926,7 +926,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 `crates/fg-node/src/tests/view.rs` — **389 lines**
 - `parent_index_evicts_on_advanced` (§4 #31) — the children buffer drops entries once `Advanced` passes P, so it stays bounded.
 - `arm_void_resolves_to_addresses` — the void "prefix P, last element k" maps to row addresses.
-- `zset_weights_through_linear_ops_and_aggregates` — table: filter, project, `UNION ALL` and fixed-side joins pass weights; COUNT, SUM, AVG and VAR apply ±1; an update is −old/+new; a group at weight 0 becomes a delete; each touched group is one upsert per chunk; an all-null column (a computed column with no cell yet) reads as its declared type.
+- `zset_weights_through_linear_ops_and_aggregates` — table: filter, project, `UNION ALL` and fixed-side joins pass weights (`UNION ALL` arms come out in `_pos` order, as a fragment keeps); COUNT, SUM, AVG and VAR apply ±1; an update is −old/+new; a group at weight 0 becomes a delete; each touched group is one upsert per chunk; an all-null column (a computed column with no cell yet) reads as its declared type.
 - `left_join_beside_another_swaps_padded_rows` — a LEFT join next to an inner one: a change to its unkept side reaches the rows its keys touch through both joins and swaps their padded rows both ways.
 - `live_left_join_swaps_padded_rows` — a LEFT join of two live inputs: a first match gives −padded +joined, a key with no kept row gives nothing, deleting the last matches brings the padded row back.
 - `min_max_recompute_only_when_the_extreme_goes` — a −1 of a non-extreme row keeps the running value; a −1 of the extreme recomputes that group alone from stored rows plus the live tail.

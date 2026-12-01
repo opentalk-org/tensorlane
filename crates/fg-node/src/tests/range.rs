@@ -91,7 +91,7 @@ impl Host for Worker {
             None => vec![
                 ret(0, 1),
                 ckpt(0, 7),
-                Ok(Some(Msg::Stats(CallStats { worker_s: 0.0, gpu_seconds: 0.0 }))),
+                Ok(Some(Msg::Stats(CallStats { worker_s: 0.0, gpu_seconds: 0.0, blob_s: 0.0 }))),
             ],
         })))
     }

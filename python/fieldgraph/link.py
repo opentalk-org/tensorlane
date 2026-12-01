@@ -69,7 +69,7 @@ class Inbox:
         self.recv, self.send, self.send_file, self.pending = recv, send, send_file, []
         self.passes, self.devices = {}, {}
         self.streams, self.consumed = [], {}  # rows read in the current pass of each stream param
-        self.tmp = tempfile.gettempdir()
+        self.tmp, self.blob_s = tempfile.gettempdir(), 0.0
         self.waiting = lambda: None  # before a stream waits for input: the yields held go out
 
     def take(self, want=lambda meta: True) -> tuple:
@@ -97,7 +97,7 @@ class Inbox:
         return {} if batch is None else codec.decode_columns(batch, blob, lambda i: self.devices[i][0])
 
     def fetch(self, hash: str, at: bytes | None, start: int, end: int) -> tuple[bytes, int]:
-        rng = {"start": start, "end": end}
+        rng, began = {"start": start, "end": end}, time.perf_counter()
         self.send({"BlobGet": {"hash": hash, "at": at and list(at), "range": rng}})
         info, _ = self.take(lambda m: isinstance(m, dict) and ("BlobInfo" in m or "Failed" in m))
         if "Failed" in info:
@@ -105,6 +105,7 @@ class Inbox:
         data = []
         while (got := self.take(lambda m: m in ("Batch", END)))[0] == "Batch":
             data += got[1].column(0).to_pylist()
+        self.blob_s += time.perf_counter() - began  # `Stats.blob_s`: the call's waits on blob reads
         return b"".join(data), info["BlobInfo"]["len"]
 
     def reply(

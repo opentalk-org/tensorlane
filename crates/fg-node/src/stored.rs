@@ -110,8 +110,11 @@ impl LazyView {
             }
             let force = p.held.1 > HELD || matches!(ev.msg, Msg::Mark(Mark::End));
             p.held.0.push(ev);
-            return self.replay(sink, force).await;
+            let r = self.replay(sink, force).await;
+            eprintln!("M4DBG lazy replay {r:?} built {}", self.built.is_some());
+            return r;
         }
+        eprintln!("M4DBG lazy event {:?}", ev.table);
         self.built.as_mut().expect("a view is built or pending").event(ev, sink).await
     }
 

@@ -225,10 +225,7 @@ impl Sink {
     /// `Interval`.
     pub(crate) async fn publish(&mut self, round: Round) -> Result<()> {
         self.lines()?;
-        self.publisher.write_errors(&self.store).await?;
-        for p in &mut self.publisher.siblings {
-            p.write_errors(&self.store).await?;
-        }
+        self.publisher.write_records(&self.store).await?;
         self.publisher.publish_all(round).await
     }
 
@@ -238,10 +235,7 @@ impl Sink {
             logs.settle(LOG_WAIT).await; // a call's last lines may trail its reply
         }
         self.lines()?; // the last lines and errors decide which tables hold anything
-        self.publisher.write_errors(&self.store).await?;
-        for p in &mut self.publisher.siblings {
-            p.write_errors(&self.store).await?;
-        }
+        self.publisher.write_records(&self.store).await?;
         // A table the lease wrote nothing to (an `fg.logs` with no lines) sends no part at all.
         let siblings = std::mem::take(&mut self.publisher.siblings);
         let (unused, used) = siblings.into_iter().partition(|p: &Publisher| p.seq() == 0 && p.is_idle());

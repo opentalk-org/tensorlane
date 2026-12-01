@@ -242,7 +242,10 @@ def test_keep_works_for_every_shape_after_a_refactor(p, tmp_path, shape):
     assert lines(log)[ran:] and all(x.startswith("new:") for x in lines(log)[ran:]), "new input runs new code"
     if shape in ("stream", "by"):
         assert "new:0" not in lines(log)[ran:], "from the kept state"
-    assert out(p, table, column)[: len(before)] == before
+    after = out(p, table, column)
+    if shape == "rank_group":  # each rank's chain continues in its own block (core-model, Blocks)
+        after = [v for v in after if v in before]
+    assert after[: len(before)] == before
 
 
 def test_refresh_recomputes_and_replaces_entries(p, tmp_path):

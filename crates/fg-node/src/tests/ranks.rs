@@ -24,7 +24,7 @@ type Tx = mpsc::UnboundedSender<Result<Option<Msg>>>;
 impl Reply for Stream {
     fn send(&self, m: Msg) -> BoxFuture<'_, Result<()>> {
         if let Msg::ActorCall(_) = m {
-            let stats = Msg::Stats(CallStats { worker_s: 0.0, gpu_seconds: 0.0 });
+            let stats = Msg::Stats(CallStats { worker_s: 0.0, gpu_seconds: 0.0, blob_s: 0.0 });
             let tx = self.3.lock().unwrap();
             drop((tx.send(ret(0, self.0)), tx.send(Ok(Some(stats)))));
         }

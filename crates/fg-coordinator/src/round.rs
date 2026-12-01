@@ -159,17 +159,17 @@ pub(crate) async fn run(s: &Arc<Shared>) {
     let held: BTreeSet<TableId> = taken.iter().map(|(id, _)| id.1).collect();
     let own: Vec<TableId> = held.iter().copied().filter(|t| !tickets.has(*t)).collect();
     let mut guards: BTreeMap<TableId, _> = own.iter().copied().zip(s.locks.lock(own.clone()).await).collect();
+    let (kept, mut bases) = (crate::resume::kept(s, &taken), fg_store::tables::Bases::new());
     let facts = async {
         Ok::<_, fg_model::Error>((
-            validate::hits(&s.store, &s.catalog, &taken).await?.0,
+            validate::hits(&s.store, &s.catalog, &taken, &kept).await?.0,
             validate::stored(s, &taken).await?,
         ))
     };
-    let mut bases = fg_store::tables::Bases::new();
     let mut plan = match facts.await {
         Ok((mut hits, mut stored)) => {
             bases = s.links.context(&tickets, &mut hits, &mut stored);
-            validate::plan(&taken, |id| jobs[&id], &hits, &stored)
+            validate::plan(&taken, |id| jobs[&id], &hits, &stored, &kept)
         }
         Err(e) => {
             let failed = jobs.values().map(|j| (*j, format!("validation: {e}"))).collect();

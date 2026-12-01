@@ -63,11 +63,11 @@ fn validation_error_fails_the_job_not_fenced() {
     };
     let job = |id: StreamId| JobId(if id.0.0 < 3 { 1 } else { id.0.0 });
     let taken = [part(1, 5, 16, "Int64"), part(2, 5, 17, "Int64"), part(3, 6, 18, "Int64")];
-    let p = plan(&taken, job, &Hits::new(), &Default::default());
+    let p = plan(&taken, job, &Hits::new(), &Default::default(), &[]);
     assert_eq!(p.keep, [0, 0, 1], "the failed job's parts are dropped, the other commits");
     assert!(p.failed.len() == 1 && p.failed[0].0 == JobId(1) && p.failed[0].1.contains("written twice"));
     let taken = [part(1, 5, 16, "Int64"), part(3, 6, 18, "Utf8")];
-    let p = plan(&taken, job, &Hits::new(), &Default::default());
+    let p = plan(&taken, job, &Hits::new(), &Default::default(), &[]);
     assert!(p.keep == [1, 0] && p.failed[0].0 == JobId(3) && p.failed[0].1.contains("Int64 and Utf8"));
 }
 
@@ -83,7 +83,7 @@ fn parts_typing_a_column_alike_but_tagging_it_otherwise_both_commit() {
         ((GenId(g), TableId(7)), vec![Pending { part, ids: vec![], probed: 0 }])
     };
     let taken = [part(1, 16, "a"), part(2, 17, "b")];
-    let p = plan(&taken, |id: StreamId| JobId(id.0.0), &Hits::new(), &Default::default());
+    let p = plan(&taken, |id: StreamId| JobId(id.0.0), &Hits::new(), &Default::default(), &[]);
     assert!(p.keep == [1, 1] && p.failed.is_empty(), "{p:?}");
 }
 

@@ -161,6 +161,12 @@ impl Watch {
     /// The events of the commits `n` names, per watched input.
     pub(crate) async fn edits(&mut self, n: &Notice) -> Result<Vec<Event>> {
         let mut out = vec![];
+        eprintln!(
+            "M4DBG watch {:?} notice lance {:?} heads {:?}",
+            self.tables.iter().map(|t| (t.0, t.1, t.2)).collect::<Vec<_>>(),
+            n.lance,
+            n.heads
+        );
         for (table, read, reads, columns) in &mut self.tables {
             let t = *table;
             let state = &self.lease.state;
@@ -188,6 +194,18 @@ impl Watch {
             let named: Vec<&str> = columns.iter().flatten().map(String::as_str).collect();
             if *reads == Reads::Weighted {
                 let delta = edits(&self.store, &version(*read), &version(new), &[], &named).await?;
+                eprintln!(
+                    "M4DBG delta {:?} file {file:?}",
+                    delta.as_ref().map(|d| (
+                        d.num_rows(),
+                        d.schema()
+                            .fields()
+                            .iter()
+                            .filter(|f| crate::stored::untyped(f.data_type()))
+                            .map(|f| format!("{} {}", f.name(), f.data_type()))
+                            .collect::<Vec<_>>()
+                    ))
+                );
                 if let (Some(batch), Some(file)) = (delta, file) {
                     out.push(Event { table: t, msg: Msg::Rows { batch, file } });
                 }

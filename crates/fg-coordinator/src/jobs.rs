@@ -317,6 +317,10 @@ impl Shared {
             runs.extend((!settled).then_some(target));
         }
         let later = crate::edges::later(plan, &runs, &outputs);
+        eprintln!(
+            "M4DBG start runs {:?} later {later:?}",
+            runs.iter().map(|r| (&r.table, &r.names)).collect::<Vec<_>>()
+        );
         let mut grants = vec![];
         for Target { t, names, .. } in runs.into_iter().filter(|r| !later.contains(&r.table)) {
             let columns = facts::columns_of(&plan.graph, &names);

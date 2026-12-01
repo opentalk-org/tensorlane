@@ -14,7 +14,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt32Type, UInt64Type};
 use arrow_schema::{DataType, Field, Schema};
 use fg_logic::commit::{self, Fail, Side, Verdict};
-use fg_model::formats::Row;
+use fg_model::formats::{Loc, Row};
 use fg_model::ids::{FileId, JobId, Key, Pos, RowAddr, TableId};
 use fg_model::wire::{Ids as IdsMsg, Part};
 use fg_model::{Error, Result};
@@ -58,8 +58,8 @@ pub struct Ids {
 }
 
 /// Joins a table's parts, in stream and seq order, with the committed rows they hit, one side
-/// per committing job.
-pub fn ids(committed: &[(JobId, &[(Key, At)])], parts: &[(JobId, &[(Key, At)])]) -> Ids {
+/// per committing job. `own`, per part: the rows its restarted chains' kept links wrote.
+pub fn ids(committed: &[(JobId, &[(Key, At)])], parts: &[(JobId, &[(Key, At)])], own: &[&[Loc]]) -> Ids {
     let all = committed.iter().chain(parts);
     let tagged: Vec<Vec<(Key, (usize, At))>> = all
         .clone()
@@ -70,6 +70,10 @@ pub fn ids(committed: &[(JobId, &[(Key, At)])], parts: &[(JobId, &[(Key, At)])])
     let sides: Vec<Side<_>> = tagged.iter().zip(&jobs).map(|(ids, job)| Side { job: *job, ids }).collect();
     let (mut out, n) = (Ids::default(), committed.len());
     let pos = |at: &(usize, At)| format!("{:?}", at.1.0.0);
+    let ours = |old: &(usize, At), part: usize| {
+        let has = |l: &Loc| l.file == old.1.1.file && (l.row..l.row + l.n).contains(&old.1.1.row);
+        own.get(part).is_some_and(|locs| locs.iter().any(has))
+    };
     // Verdicts between committed rows were acted on in their own round.
     let parts_only = |v: &Verdict<(usize, At)>| match v {
         Verdict::Upsert { new: at, .. } | Verdict::Drop(at) => at.0 >= n,
@@ -84,6 +88,11 @@ pub fn ids(committed: &[(JobId, &[(Key, At)])], parts: &[(JobId, &[(Key, At)])])
             Verdict::Upsert { new, .. } => _ = out.defer.insert(new.0 - n),
             Verdict::Drop(at) => {
                 out.failed.push((jobs[at.0], format!("_id twice in a part at {}", pos(&at))))
+            }
+            Verdict::Fail(Fail::Duplicate { first, second, .. })
+                if first.0 < n && ours(&first, second.0 - n) =>
+            {
+                out.deletes.push(RowAddr::new(first.1.1.file, first.1.1.row))
             }
             Verdict::Fail(Fail::Duplicate { id, first, second }) => {
                 let why = format!("_id {id} written twice, at {} and {}", pos(&first), pos(&second));
@@ -100,7 +109,9 @@ pub type Hits = BTreeMap<TableId, Vec<(JobId, Vec<(Key, At)>)>>;
 
 /// Looks the taken parts' `_id`s up in the `_id` runs of each table committed after the oldest
 /// version its parts probed, and counts the version rows read. No `_id`s cost nothing.
-pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken) -> Result<(Hits, u64)> {
+pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken, own: &[Vec<Loc>]) -> Result<(Hits, u64)> {
+    // A restarted chain's parts also hit its kept links' rows, though it probed past them.
+    let owned: BTreeSet<FileId> = own.iter().flatten().map(|l| l.file).collect();
     let mut by_table: BTreeMap<TableId, (u64, Vec<Key>)> = BTreeMap::new();
     // A row the round's parts void (a view's −1 row) is gone when they rewrite its `_id`.
     let voided: BTreeSet<(TableId, FileId, u32)> = taken
@@ -119,8 +130,10 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken) -> Result<(Hi
     for (t, (probed, mut keys)) in by_table {
         let Some(head) = catalog.head(t).await? else { continue };
         let files = catalog.files(t, head).await?;
-        let newer: Vec<_> =
-            files.iter().rev().filter(|f| f.version > probed && f.column_name.is_none()).collect();
+        let new = |f: &&fg_model::record::File| {
+            (f.version > probed || owned.contains(&f.id)) && f.column_name.is_none()
+        };
+        let newer: Vec<_> = files.iter().rev().filter(new).collect();
         if newer.is_empty() {
             continue;
         }
@@ -302,7 +315,14 @@ pub(crate) async fn stored(s: &crate::Shared, taken: &Taken) -> Result<Stored> {
 /// Validates the taken parts (`job` names each stream's job): the closure within them,
 /// recomputed without each failed job, and without each deferred part and its stream's rest.
 /// Deps outside the taken parts were committed when they were taken.
-pub fn plan(taken: &Taken, job: impl Fn(StreamId) -> JobId, hits: &Hits, stored: &Stored) -> Plan {
+/// `own`, per taken stream: the rows its restarted chains' kept links wrote (`ids`).
+pub fn plan(
+    taken: &Taken,
+    job: impl Fn(StreamId) -> JobId,
+    hits: &Hits,
+    stored: &Stored,
+    own: &[Vec<Loc>],
+) -> Plan {
     let mut limits: Vec<usize> = taken.iter().map(|(_, ps)| ps.len()).collect();
     let (mut failed, mut widen, mut recast): (Vec<(JobId, String)>, Widen, Recast) = (vec![], vec![], vec![]);
     let all: BTreeSet<FileId> =
@@ -353,7 +373,12 @@ pub fn plan(taken: &Taken, job: impl Fn(StreamId) -> JobId, hits: &Hits, stored:
                 .map(|p| if gone.is_empty() { Cow::Borrowed(&p.3.ids[..]) } else { Cow::Owned(kept(p.3)) });
             let live: Vec<Cow<[(Key, At)]>> = live.collect();
             let mine: Vec<(JobId, &[(Key, At)])> = ps.iter().zip(&live).map(|(p, l)| (p.2, &l[..])).collect();
-            let v = ids(&committed, &mine);
+            let owns: Vec<&[Loc]> = ps.iter().map(|p| own.get(p.0).map_or(&[][..], |o| &o[..])).collect();
+            let v = ids(&committed, &mine, &owns);
+            let dup = |p: &&(usize, usize, JobId, &Pending)| {
+                eprintln!("PROBE A dup {:?}", (&p.3.part.voids, &p.3.ids))
+            };
+            ps.iter().filter(|_| !v.failed.is_empty()).for_each(|p| dup(&p));
             fail.extend(v.failed);
             defer.extend(v.defer.iter().map(|&k| (ps[k].0, ps[k].1)));
             deletes.insert(*t, v.deletes);

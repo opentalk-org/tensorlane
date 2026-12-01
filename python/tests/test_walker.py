@@ -144,7 +144,7 @@ def test_placement_options_stay_out_of_the_key(module):
     before = op.key(None)
     p.worker("w", ops=[op, "f"], cpu=4, gpu=1, memory="8GB", count=3, hosts=["h*"])
     p.actor("a", op, idle="1h")
-    t = fg.Table(p, name="t", editable=True)
+    t = fg.Table(p._conn, name="t", editable=True)
     assert op.key(None) == before
     assert fg.op(m.M, init={"k": 2}).key(None) != before
     assert fg.op(m.M, init={"k": fg.secret("a")}).key(None) != fg.op(m.M, init={"k": fg.secret("b")}).key(
@@ -167,7 +167,7 @@ def test_a_streams_rank_group_size_enters_its_key_and_nothing_else_does(module):
     p = fg.Project("p", None)
     p.worker("w", ops=[stream], count=2)
     p.worker("v", ops=["s"], count=3, hosts=["h*"])
-    t = fg.Table(p, name="t", editable=True)
+    t = fg.Table(p._conn, name="t", editable=True)
     assert p._conn._lock(stream(t.x)._node) == (None, 3), "the largest group listing the op"
 
 

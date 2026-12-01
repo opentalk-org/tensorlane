@@ -29,6 +29,7 @@ def fake():
         sql=lambda q, params, **kw: calls.append(kw) or [pa.record_batch({"n": [1]})],
         get_column=lambda t, c, **kw: calls.append(kw) or pa.table({"v": [2]}),
         declare=lambda *a: None,
+        check=lambda *a: None,
     )
     return p, calls
 
@@ -82,7 +83,7 @@ def test_run_uploads_the_reached_source_and_lockfile_as_one_canonical_tar_zst(mo
         f"import {helper.__name__}, {unused.__name__}\ndef f(x):\n    return {helper.__name__}.helper(x)\n"
     )
     p, runs = fake()
-    t = fg.Table(p, name="t", editable=True)
+    t = fg.Table(p._conn, name="t", editable=True)
     t["y"] = fg.op(m.f)(t.x)
     p.run(t.y), p.run(t.y)
     (meta, blobs), again = runs[0], runs[1]

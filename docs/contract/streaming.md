@@ -27,7 +27,7 @@ Resume decisions use previous call status/key, recorded cursors, committed yield
 | Same key, resume enabled, usable last checkpoint, cursor permits continuation | Continue from the last resume-type yield. |
 | Otherwise | New call. |
 
-Continuation requires each recorded stream to have one complete pass when a cursor exists. Multiple passes and incomplete passes prevent this continuation path. A later yield of another type does not replace the last resume-type checkpoint. Rewinding replaces invalid output tails; it does not simply append another copy of the old attempt's yields.
+Continuation requires each recorded stream to have one complete pass when a cursor exists. Multiple passes and incomplete passes prevent this continuation path. A later yield of another type does not replace the last resume-type checkpoint. Rewinding replaces invalid output tails; it does not simply append another copy of the old attempt's yields. A restarted chain that yields again an `_id` its own kept links committed (resumable code that re-emits its last output) replaces that row: the same chain's deterministic rewrite. The same `_id` from another chain or call of the job still fails the job.
 
 Checkpoint type is obtained from the annotation of `resume`. With no usable checkpoint, retry/re-execution can start at the beginning. The runtime persists read positions and yielded state, not arbitrary Python stack frames or external side effects.
 

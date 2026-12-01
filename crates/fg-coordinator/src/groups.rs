@@ -95,7 +95,6 @@ impl Shared {
     }
 
     async fn take_stolen(self: &Arc<Self>, s: Stolen) {
-        eprintln!("REQPROBE stolen {:?} gave {:?}", s.generation, s.gave);
         if self.intake.lock().unwrap().fenced(s.generation) {
             return; // its relet, or its cancel, covers the whole region
         }
@@ -271,9 +270,6 @@ impl Shared {
 
     /// Places every lease of a group and sends them in order on a task of its own, or queues the group.
     pub(crate) async fn grant_group(self: &Arc<Self>, leases: Vec<Lease>) {
-        leases
-            .iter()
-            .for_each(|l| eprintln!("REQPROBE grant {:?} job {:?} heads {:?}", l.generation, l.job, l.heads));
         let job = leases[0].job;
         let mut leases = match self.split(leases).await {
             Ok(split) => split,

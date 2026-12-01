@@ -59,7 +59,8 @@ pub(crate) async fn view(
             state.declared.iter().filter(|d| d.0 == t).map(|d| (d.1.clone(), d.2.clone())).collect();
         let followed =
             lease.inputs.is_empty() || lease.options.follow || lease.inputs.iter().any(|i| i.table == t);
-        match followed && !name.contains(['@', '.']) {
+        // A pinned read is fixed; a system dataset too, unless the job follows it.
+        match followed && !name.contains('@') && (lease.options.follow || !name.contains('.')) {
             true => live.push((name.to_owned(), schema(store, at, (files, recipes), &declared).await?)),
             false => {
                 let fixed = fg_store::tables::provider(store, t, at.1, files, recipes, &declared).await?;

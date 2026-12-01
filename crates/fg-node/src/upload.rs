@@ -222,13 +222,13 @@ impl Outbox {
 
     pub fn try_id(&self) -> Option<FileId> {
         let mut ids = self.ids.0.lock().unwrap();
-        while let Some(block) = ids.front_mut() {
-            if let Some(id) = block.next() {
-                return Some(FileId(id));
-            }
-            ids.pop_front();
-        }
-        None
+        ids.retain(|b| !b.is_empty());
+        ids.front_mut()?.next().map(FileId)
+    }
+
+    /// Whether an id is left before a refill.
+    pub fn has_id(&self) -> bool {
+        self.ids.0.lock().unwrap().iter().any(|b| !b.is_empty())
     }
 
     /// The next file id, waiting for a refill once the blocks are used up.

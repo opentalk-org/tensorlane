@@ -56,7 +56,7 @@ fn id_merge_join_cpu_per_round() {
         let sides: Vec<(JobId, &[(Key, At)])> =
             parts.iter().enumerate().map(|(i, p)| (JobId(i as u64 + 1), p.as_slice())).collect();
         let start = Instant::now();
-        let out = ids(&committed, &sides);
+        let out = ids(&committed, &sides, &[]);
         let secs = start.elapsed().as_secs_f64();
         assert_eq!(out.deletes.len(), hit.len(), "every committed hit is an upsert");
         println!(r#"{{"case": "{case}", "nodes": {NODES}, "rows": {ROWS}, "secs": {secs}}}"#);

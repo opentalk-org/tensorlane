@@ -6,7 +6,7 @@ use fg_embed::{Config, Embed};
 use fg_link::{Fault, Link};
 use fg_logic::ir::{GraphSpec, OpSpec};
 use fg_model::rpc::Rpc;
-use fg_model::{ids::Key, record::JobState, wire::Mark, wire::Msg};
+use fg_model::{ids::JobId, ids::Key, record::JobState, wire::Mark, wire::Msg};
 use fg_node::Launcher;
 use fg_store::{catalog::Catalog, objstore::Store};
 use fg_testkit::{TempStore, eventually};
@@ -83,16 +83,15 @@ async fn texts(p: &Embed, q: &str) -> Vec<String> {
 }
 
 /// The node (0 or 1) holding a lease, from `fg.nodes.leases`.
-async fn holder(p: &Embed) -> usize {
-    let q = "SELECT id FROM fg.nodes WHERE array_length(leases) > 0 ORDER BY id";
+async fn holder(p: &Embed, job: &JobId) -> usize {
     let mut found = vec![];
     eventually(DEADLINE, async || {
-        found = texts(p, q).await;
+        found = leases(p, job).await;
         !found.is_empty()
     })
     .await;
     assert_eq!(found.len(), 1, "one per-row lease over one fragment: {found:?}");
-    found[0].strip_prefix("embed-").unwrap().parse().unwrap()
+    found[0].0
 }
 
 /// `t.y = pid(x)`, and the view `u` reading `t.y`: a stage on a lease of its own that merges
@@ -115,22 +114,25 @@ async fn typed_table(p: &Embed, fragments: i64, n: i64) {
     }
 }
 
-/// Each live lease as (node, generation, holds a fragment range: a producer), from `fg.nodes`.
-async fn leases(p: &Embed) -> Vec<(usize, String, bool)> {
-    let q = "SELECT id || ' ' || CAST(l['generation'] AS VARCHAR) || ' ' || \
-             CAST(array_length(l['sets']) > 0 AS VARCHAR) FROM (SELECT id, unnest(leases) AS l FROM fg.nodes)";
+/// Each live lease of `job` as (node, generation, holds a fragment range: a producer), from
+/// `fg.nodes`; system jobs (`fg.calls` records) hold leases of their own.
+async fn leases(p: &Embed, job: &JobId) -> Vec<(usize, String, bool)> {
+    let q = format!(
+        "SELECT id || ' ' || CAST(l['generation'] AS VARCHAR) || ' ' || CAST(array_length(l['sets']) > 0 \
+         AS VARCHAR) FROM (SELECT id, unnest(leases) AS l FROM fg.nodes) WHERE l['job'] = '{job}'"
+    );
     let row = |r: String| {
         let [node, generation, fragments] = r.split(' ').collect::<Vec<_>>()[..] else { panic!("{r}") };
         (node.strip_prefix("embed-").unwrap().parse().unwrap(), generation.into(), fragments == "true")
     };
-    texts(p, q).await.into_iter().map(row).collect()
+    texts(p, &q).await.into_iter().map(row).collect()
 }
 
 /// The node holding the first lease that `producer` says is the one wanted.
-async fn holder_of(p: &Embed, producer: bool) -> (usize, String) {
+async fn holder_of(p: &Embed, job: &JobId, producer: bool) -> (usize, String) {
     let mut found = None;
     eventually(DEADLINE, async || {
-        found = leases(p).await.into_iter().find(|l| l.2 == producer).map(|l| (l.0, l.1));
+        found = leases(p, job).await.into_iter().find(|l| l.2 == producer).map(|l| (l.0, l.1));
         found.is_some()
     })
     .await;
@@ -159,13 +161,13 @@ async fn readdressable_consumer_is_not_fenced_and_skips_read_positions() {
     let mut g = copy_graph();
     g.column("u", "z", &OpSpec::new("pid_of_y", Key([8; 16]), "rust-test", "pid"), &["y"]);
     let job = p.run(&g).await.unwrap();
-    let (producer, _) = holder_of(&p, true).await;
-    let (consumer, generation) = holder_of(&p, false).await;
+    let (producer, _) = holder_of(&p, &job, true).await;
+    let (consumer, generation) = holder_of(&p, &job, false).await;
     assert_ne!(producer, consumer, "the producer and its consumer run on different nodes");
     partition(&p, producer); // a per-row producer is lost; its cell runs are re-addressable
     let state = tokio::time::timeout(DEADLINE, p.wait(&job)).await.expect("the relet finishes");
     assert_eq!(state.unwrap(), JobState::Succeeded);
-    let left = leases(&p).await;
+    let left = leases(&p, &job).await;
     assert!(left.iter().all(|l| l.2 || l.1 == generation), "the consumer kept its generation: {left:?}");
     copied_in_order(&p, 40).await;
     let zs = texts(&p, "SELECT CAST(z AS VARCHAR) FROM u").await;
@@ -180,7 +182,7 @@ async fn relet_feed_redelivers_uncommitted_rows() {
         p.faults(n).inject("publish/", Fault::Hold); // nothing commits: every row read is uncommitted
     }
     let job = p.run(&copy_graph()).await.unwrap();
-    let (consumer, _) = holder_of(&p, false).await;
+    let (consumer, _) = holder_of(&p, &job, false).await;
     eventually(DEADLINE, async || p.faults(consumer).held("publish/") > 0).await; // it has read rows
     partition(&p, consumer);
     p.faults(1 - consumer).clear("publish/");
@@ -196,14 +198,14 @@ async fn relet_waits_until_the_fenced_gen_has_no_pending_parts() {
     table(&p, 1, 20).await;
     s.faults.inject(fg_testkit::Op::Put, "tables/", fg_testkit::Action::Block); // a round stays in flight
     let job = p.run(&pid_graph()).await.unwrap();
-    let (zombie, generation) = holder_of(&p, true).await;
+    let (zombie, generation) = holder_of(&p, &job, true).await;
     eventually(DEADLINE, async || s.faults.blocked() > 0).await;
     for stream in ["node", "lease/"] {
         p.faults(zombie).inject(stream, Fault::Hold);
     }
     let alive = "SELECT CAST(count(*) AS VARCHAR) FROM fg.nodes WHERE alive";
     eventually(DEADLINE, async || texts(&p, alive).await == ["1"]).await; // the gen is fenced
-    let relet = leases(&p).await.into_iter().any(|l| l.1 != generation);
+    let relet = leases(&p, &job).await.into_iter().any(|l| l.1 != generation);
     assert!(!relet, "no relet while the fenced gen's round can still close");
     s.faults.clear("tables/");
     assert_eq!(p.wait(&job).await.unwrap(), JobState::Succeeded);
@@ -233,7 +235,7 @@ async fn partitioned_zombie_cannot_feed_consumers() {
         p.faults(n).inject("publish/", Fault::Hold);
     }
     let job = p.run(&pid_graph()).await.unwrap();
-    let zombie = holder(&p).await;
+    let zombie = holder(&p, &job).await;
     // The holder is partitioned: no beats, no fence reaches it, and its parts stay in its outbox.
     partition(&p, zombie);
     p.faults(1 - zombie).clear("publish/");
@@ -276,12 +278,12 @@ async fn a_relet_made_while_every_node_is_silent_runs_once_a_node_beats_again() 
     let (_s, p) = open("a_relet_made_while_every_node_is_silent_runs_once_a_node_beats_again").await;
     table(&p, 1, 20).await;
     let job = p.run(&pid_graph()).await.unwrap();
-    holder(&p).await;
+    holder(&p, &job).await;
     // Both nodes miss the lease TTL (a loaded machine): the gen is fenced lost and its relet finds no node.
     (0..2).for_each(|n| partition(&p, n));
     let alive = "SELECT CAST(count(*) AS VARCHAR) FROM fg.nodes WHERE alive";
     eventually(DEADLINE, async || texts(&p, alive).await == ["0"]).await;
-    eventually(DEADLINE, async || leases(&p).await.is_empty()).await; // the old gen is released, its relet unplaced
+    eventually(DEADLINE, async || leases(&p, &job).await.is_empty()).await; // the old gen is released, its relet unplaced
     for n in 0..2 {
         ["node", "lease/", "publish/"].into_iter().for_each(|s| p.faults(n).clear(s));
     }
@@ -298,7 +300,7 @@ async fn an_embedded_node_silent_for_a_second_keeps_its_lease_by_default() {
     table(&p, 1, 20).await;
     (0..2).for_each(|n| p.faults(n).inject("publish/", Fault::Hold)); // the gen stays open meanwhile
     let job = p.run(&pid_graph()).await.unwrap();
-    let (n, generation) = holder_of(&p, true).await;
+    let (n, generation) = holder_of(&p, &job, true).await;
     // A loaded machine stalls its beats for over a second; under the default TTL the node is not lost.
     p.faults(n).inject("node", Fault::Hold);
     let since = std::time::Instant::now();
@@ -308,7 +310,7 @@ async fn an_embedded_node_silent_for_a_second_keeps_its_lease_by_default() {
     .await;
     let alive = "SELECT CAST(count(*) AS VARCHAR) FROM fg.nodes WHERE alive";
     assert_eq!(texts(&p, alive).await, ["2"], "an embedded node is never partitioned from its coordinator");
-    assert!(leases(&p).await.iter().any(|l| l.1 == generation), "its gen is not fenced");
+    assert!(leases(&p, &job).await.iter().any(|l| l.1 == generation), "its gen is not fenced");
     (0..2).for_each(|m| ["node", "publish/"].into_iter().for_each(|s| p.faults(m).clear(s)));
     assert_eq!(p.wait(&job).await.unwrap(), JobState::Succeeded);
 }
@@ -323,11 +325,11 @@ async fn a_reader_that_starts_after_its_writer_ended_reads_its_rows() {
             p.faults(n).inject("lease/", Fault::Hold);
         }
         let job = p.run(&copy_graph()).await.unwrap();
-        let ((reader, rgen), (_, wgen)) = (holder_of(&p, false).await, holder_of(&p, true).await);
+        let ((reader, rgen), (_, wgen)) = (holder_of(&p, &job, false).await, holder_of(&p, &job, true).await);
         // Only the reader's lease stays held: its writer runs, pushes to nobody and ends first.
         p.faults(reader).inject(&format!("lease/{rgen}"), Fault::Hold);
         (0..2).for_each(|n| p.faults(n).clear("lease/"));
-        eventually(DEADLINE, async || leases(&p).await.iter().all(|l| l.1 != wgen)).await;
+        eventually(DEADLINE, async || leases(&p, &job).await.iter().all(|l| l.1 != wgen)).await;
         p.faults(reader).clear(&format!("lease/{rgen}"));
         let state =
             tokio::time::timeout(DEADLINE, p.wait(&job)).await.expect("the late reader finishes").unwrap();

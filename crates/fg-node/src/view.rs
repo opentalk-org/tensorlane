@@ -21,7 +21,6 @@ use fg_model::Result;
 use fg_model::ids::Pos;
 use fg_model::wire::{Mark, Msg};
 use futures::stream::StreamExt;
-use lance::deps::datafusion::common::TableReference;
 use lance::deps::datafusion::prelude::SessionContext;
 use std::sync::Arc;
 
@@ -62,11 +61,7 @@ impl View {
         let (mut inputs, mut fixed) = (live.clone(), vec![]);
         for t in scans(&plan) {
             if !inputs.iter().any(|i| i.0 == t) {
-                let named = match t.split_once('.') {
-                    Some((schema, table)) if schema == "fg" => TableReference::partial(schema, table),
-                    _ => TableReference::bare(t.as_str()), // as written: `Tin`, `t@3`
-                };
-                let provider = ctx.table_provider(named).await.map_err(df)?;
+                let provider = ctx.table_provider(crate::zset::reference(&t)).await.map_err(df)?;
                 inputs.push((t, provider.schema()));
                 fixed.push((inputs.len() - 1, provider));
             }
@@ -77,7 +72,7 @@ impl View {
         };
         // Planning stood empty tables in for the fixed sides; a view run whole reads the real ones.
         for (k, provider) in &fixed {
-            let named = TableReference::bare(inputs[*k].0.as_str());
+            let named = crate::zset::reference(&inputs[*k].0);
             ctx.deregister_table(named.clone()).map_err(df)?;
             ctx.register_table(named, provider.clone()).map_err(df)?;
         }

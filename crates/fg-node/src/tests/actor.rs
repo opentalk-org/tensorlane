@@ -82,7 +82,7 @@ impl Host for Stuck {
         self.0.call(c)
     }
     fn actor(&self, _: Init) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
-        let stats = || Ok(Some(Msg::Stats(CallStats { worker_s: 0.0, gpu_seconds: 0.0 })));
+        let stats = || Ok(Some(Msg::Stats(CallStats { worker_s: 0.0, gpu_seconds: 0.0, blob_s: 0.0 })));
         let first = |m| matches!(m, Msg::ActorCall(ActorCall { seq: 0, .. }));
         Box::pin(std::future::ready(fake(
             vec![],
@@ -131,7 +131,7 @@ impl Host for Answers {
         self.0.call(c)
     }
     fn actor(&self, _: Init) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
-        let stats = || Ok(Some(Msg::Stats(CallStats { worker_s: 0.0, gpu_seconds: 0.0 })));
+        let stats = || Ok(Some(Msg::Stats(CallStats { worker_s: 0.0, gpu_seconds: 0.0, blob_s: 0.0 })));
         Box::pin(std::future::ready(fake(vec![], move |m| match m {
             Msg::ActorCall(_) => vec![ret(0, 1), stats()],
             _ => vec![],

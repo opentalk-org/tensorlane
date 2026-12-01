@@ -67,7 +67,7 @@ async fn zset_weights_through_linear_ops_and_aggregates() {
     fg_testkit::cases!(for (sql, chunks, want) in {
         "filter" => ("SELECT _id, x FROM t WHERE x > 1", vec![vec![a1, b3, ("b", "g", 3, -1, &[1])]], vec![vec!["b,3:1@[1]", "b,3:-1@[1]"]]),
         "project" => ("SELECT _id, x * 10 AS y FROM t", vec![vec![("a", "g", 1, -1, &[0])]], vec![vec!["a,10:-1@[0]"]]),
-        "union all arms" => ("SELECT _id, x FROM t UNION ALL SELECT _id, x + 1 AS x FROM t", vec![vec![a1]], vec![vec!["a,1:1@[0, 0]", "a,2:1@[0, 1]"]]),
+        "union all arms" => ("SELECT _id, x FROM t UNION ALL SELECT _id, x + 1 AS x FROM t", vec![vec![a1, b3]], vec![vec!["a,1:1@[0, 0]", "a,2:1@[0, 1]", "b,3:1@[1, 0]", "b,4:1@[1, 1]"]]),
         "spilled fixed join" => ("SELECT t._id, f.name FROM t JOIN f ON f.k = t.g", vec![vec![a1, ("b", "h", 2, -1, &[1]), ("c", "z", 3, 1, &[2])]], vec![vec!["a,G:1@[0]", "b,H:-1@[1]"]]),
         "aggregates: insert, update, delete" => (aggs, vec![vec![a1, b3], vec![(b3.0, "g", 3, -1, b3.4), b5], vec![(a1.0, "g", 1, -1, a1.4), (b5.0, "g", 5, -1, b5.4)]],
             vec![vec!["g,2,4,2.0,2.0:1@[7, 0]"], vec!["g,2,4,2.0,2.0:-1@[7, 0]", "g,2,6,3.0,8.0:1@[7, 0]"], vec!["g,2,6,3.0,8.0:-1@[7, 0]"]]),

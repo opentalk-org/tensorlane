@@ -44,7 +44,7 @@ pub(crate) struct CallRecord {
     pub rows: (usize, usize),
     pub at: (i64, i64),
     pub ok: bool,
-    /// What the worker measured (`Stats`: `worker_s`, `gpu_seconds`); none when it sent none.
+    /// What the worker measured (`Stats`: `worker_s`, `gpu_seconds`, `blob_s`); none when it sent none.
     pub stats: Option<fg_model::wire::CallStats>,
 }
 
@@ -125,6 +125,7 @@ pub(crate) fn calls(op: &OpSpec, args: &CallArgs, calls: &[CallRecord]) -> Resul
         ("rows_out", count(&|c| if c.ok { c.rows.1 } else { 0 }), true),
         ("worker_s", seconds(&|s| s.worker_s), true),
         ("gpu_seconds", seconds(&|s| s.gpu_seconds), true),
+        ("blob_s", seconds(&|s| s.blob_s), true),
         ("args", Arc::new(map.finish()), true),
     ])?))
 }

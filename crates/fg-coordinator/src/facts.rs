@@ -22,7 +22,7 @@ use fg_model::{Error, Result};
 use fg_store::catalog::Catalog;
 use fg_store::sql::Params;
 use fg_store::tables::Change;
-use fg_store::{objstore::Store, sql};
+use fg_store::{objstore::Store, sql, system};
 use lance::deps::datafusion::prelude::SessionContext;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -72,7 +72,13 @@ pub async fn plan(
     for name in names {
         // A view's pinned read, `table@v`: that table at version `v`.
         let (table, pin) = name.split_once('@').map_or((&name[..], None), |(t, v)| (t, Some(v)));
-        let Some(t) = catalog.table_id(table).await? else { continue };
+        // A system dataset no round has written yet: created now, so a view over it plans.
+        let system = [system::ERRORS, system::CALLS, system::LOGS].contains(&table);
+        let t = match catalog.table_id(table).await? {
+            Some(t) => t,
+            None if system => system::system_table(catalog, table).await?,
+            None => continue,
+        };
         let head = match pin {
             Some(v) => Some(sql::version(catalog, t, table, v).await?),
             None => catalog.head(t).await?,

@@ -262,7 +262,9 @@ async def _serve(inbox: Inbox) -> None:
     with _marked(call["call_key"]):
         await _call(inbox, call, body)
     inbox.close()  # device refs are released before Stats, which comes last
-    inbox.send({"Stats": {"worker_s": time.perf_counter() - start, "gpu_seconds": gpu()}})
+    inbox.send(
+        {"Stats": {"worker_s": time.perf_counter() - start, "gpu_seconds": gpu(), "blob_s": inbox.blob_s}}
+    )
 
 
 def _is_async(meta) -> bool:

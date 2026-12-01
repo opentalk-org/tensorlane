@@ -239,6 +239,9 @@ pub type Return = Yield;
 pub struct CallStats {
     pub worker_s: f64,
     pub gpu_seconds: f64,
+    /// Seconds the call waited on its blob reads (`fg.calls.blob_s`).
+    #[serde(default)]
+    pub blob_s: f64,
 }
 
 /// `at` (O-D3): the blob's pack location, so a cold read needs no probe.

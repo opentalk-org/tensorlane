@@ -273,7 +273,14 @@ impl Writers {
                     (Some(h), _) => (h, false),
                     (None, Frontier::Above(p)) => (p, true),
                     (None, Frontier::Ended) => continue,
-                    (None, Frontier::Any) => return Ok(self.advance(out)),
+                    (None, Frontier::Any) => {
+                        eprintln!(
+                            "PROBE A inbox holds {p:?}: writer {:?} unheard of {:?}",
+                            x.queue.len(),
+                            self.all.keys()
+                        );
+                        return Ok(self.advance(out));
+                    }
                 };
                 bound = Some(bound.map_or(b, |a| if b.0 < a.0 { b } else { a }));
             }

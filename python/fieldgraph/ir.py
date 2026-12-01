@@ -135,8 +135,8 @@ class _Graph:
             return {"Column": {"column": self.column(table, v), "fields": list(v._fields)}}
         if isinstance(v, Value) and v._table is not None:
             return {"Result": {"table": self.table(v._table), "fields": list(v._fields)}}
-        if isinstance(v, Value):
-            return {"Value": {"value": v._node.op.name, "fields": list(v._fields)}}
+        if isinstance(v, Value):  # its node joins the graph: a consumer in the job waits for it
+            return {"Value": {"value": self.value(v._node), "fields": list(v._fields)}}
         if isinstance(v, _Secret):
             return {"Secret": v.name}
         if isinstance(v, Const):

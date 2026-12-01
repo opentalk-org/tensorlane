@@ -271,7 +271,7 @@ pub struct Input { param: String, pass: u32, end: bool }             // [add] M3
 pub struct Yield { row: u32, read: Vec<u64> }      // [add] M3 body: records yielded for arg row; read: rows consumed so far in this pass (plus one once its end was read), per stream param in Call.streams order
 pub type Checkpoint = Yield;                       // [add] M3 body: [state: large_binary]; read as in Yield: the link holds exactly these rows
 pub type Return = Yield;                           // [add] M3 body: [value]; read as in Yield
-pub struct CallStats { worker_s: f64, gpu_seconds: f64 }             // [add] M3 (gpu_seconds > 0 from M5)
+pub struct CallStats { worker_s: f64, gpu_seconds: f64, blob_s: f64 } // [add] M3 (gpu_seconds > 0 from M5; blob_s: waits on blob reads, default 0)
 pub struct BlobGet { hash: String, at: Option<[u8; 16]>, range: Range<u64> }    // [add] M2; `at`: O-D3, no probe
 pub struct BlobInfo { hash: String, at: [u8; 16], len: u64 }                    // [add] M2
 pub struct BlobPut { hash: Option<String>, len: u64 }   // body: Batch [data: binary]*; known hash: no bytes

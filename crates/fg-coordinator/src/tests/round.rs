@@ -95,17 +95,17 @@ fn a_part_wider_than_its_column_waits_for_the_column_to_widen() {
     };
     let stored = |ty| Stored::from([(TableId(1), Arc::new(Schema::new(vec![Field::new("v", ty, true)])))]);
     let taken = [((GenId(1), TableId(1)), vec![frag(1, Int64), frag(2, Float64)])];
-    let wide = plan(&taken, |_| JobId(1), &Hits::new(), &stored(Int64));
+    let wide = plan(&taken, |_| JobId(1), &Hits::new(), &stored(Int64), &[]);
     assert_eq!((wide.keep, wide.failed), (vec![1], vec![]), "the float part waits for the widen");
     assert_eq!(wide.widen, [(JobId(1), TableId(1), Field::new("v", Float64, true))]);
-    let first = plan(&taken, |_| JobId(1), &Hits::new(), &Stored::new());
+    let first = plan(&taken, |_| JobId(1), &Hits::new(), &Stored::new(), &[]);
     assert!(first.keep == [1] && first.widen.is_empty(), "wider than its round: the next round widens");
     let two =
         [((GenId(1), TableId(1)), vec![frag(1, Float64)]), ((GenId(2), TableId(1)), vec![frag(2, Int64)])];
-    let mixed = plan(&two, |_| JobId(1), &Hits::new(), &Stored::new());
+    let mixed = plan(&two, |_| JobId(1), &Hits::new(), &Stored::new(), &[]);
     assert_eq!((mixed.keep, mixed.failed), (vec![0, 1], vec![]), "the ints commit first, whatever the order");
     let narrow = [((GenId(1), TableId(1)), vec![frag(1, Int64)])];
-    let late = plan(&narrow, |_| JobId(1), &Hits::new(), &stored(Float64));
+    let late = plan(&narrow, |_| JobId(1), &Hits::new(), &stored(Float64), &[]);
     let cast = vec![("v".to_string(), serde_json::to_string(&Field::new("v", Float64, true)).unwrap())];
     assert_eq!(
         (late.keep, late.failed, late.recast),
@@ -127,7 +127,7 @@ fn a_row_its_round_voids_is_not_a_duplicate_of_its_rewrite() {
     let one = [((GenId(1), TableId(1)), vec![part(1, vec![at(5), at(6)], vec![(FileId(5), vec![0])])])];
     let two = vec![part(1, vec![at(5)], vec![]), part(2, vec![at(6)], vec![(FileId(5), vec![0])])];
     for taken in [one.to_vec(), vec![((GenId(1), TableId(1)), two)]] {
-        let p = plan(&taken, |_| JobId(1), &Hits::new(), &Stored::new());
+        let p = plan(&taken, |_| JobId(1), &Hits::new(), &Stored::new(), &[]);
         assert_eq!(p.failed, vec![], "the voided row is gone");
     }
 }
@@ -140,12 +140,17 @@ fn id_join_fails_same_job_duplicates_and_upserts_across_jobs() {
         |id: u8, file: u64| -> Vec<(Key, At)> { vec![(Key([id; 16]), (Pos(vec![file as i64]), row(file)))] };
     let (a, b, committed) = (JobId(1), JobId(2), id(1, 3));
     let hits = [(a, &committed[..])];
-    let upsert = ids(&hits, &[(b, &id(1, 20)), (b, &id(2, 21))]);
+    let upsert = ids(&hits, &[(b, &id(1, 20)), (b, &id(2, 21))], &[]);
     assert_eq!(upsert, Ids { deletes: vec![RowAddr::new(FileId(3), 0)], ..Ids::default() });
-    let dup = ids(&hits, &[(a, &id(1, 20))]);
+    let dup = ids(&hits, &[(a, &id(1, 20))], &[]);
     assert!(dup.failed.len() == 1 && dup.failed[0].0 == a && dup.failed[0].1.contains("[3] and [20]"));
-    let same_round = ids(&[], &[(a, &id(1, 20)), (b, &id(1, 21))]);
+    let same_round = ids(&[], &[(a, &id(1, 20)), (b, &id(1, 21))], &[]);
     assert_eq!(same_round, Ids { defer: [1].into(), ..Ids::default() }, "upserts in the next round");
+    // A restarted chain rewriting a row its own kept links wrote replaces it; another's row fails.
+    let own = |file| [fg_model::formats::Loc { file: FileId(file), row: 0, n: 1 }];
+    let rewrite = ids(&hits, &[(a, &id(1, 20))], &[&own(3)]);
+    assert_eq!(rewrite, Ids { deletes: vec![RowAddr::new(FileId(3), 0)], ..Ids::default() });
+    assert_eq!(ids(&hits, &[(a, &id(1, 20))], &[&own(4)]).failed.len(), 1, "not its chain's row");
 }
 
 #[tokio::test]
@@ -251,7 +256,7 @@ async fn work_per_round_stays_flat_as_files_grow() {
         }
         s.faults.take_requests();
         let taken = vec![((GenId(1), t), vec![pending(round)])];
-        crate::validate::hits(&store, &c.0.catalog, &taken).await.unwrap();
+        crate::validate::hits(&store, &c.0.catalog, &taken, &[]).await.unwrap();
         gets.push(fg_testkit::Counts::of(&s.faults.take_requests()).get);
     }
     assert!(gets[1..].iter().all(|g| *g <= 2), "GETs per round, 2 new fragments each: {gets:?}");
@@ -272,7 +277,7 @@ async fn a_rounds_id_probe_reads_only_the_versions_its_ids_hit() {
         .map(|id| (fg_logic::keys::id_hash(id), (Pos::default(), Row { file: FileId(1), row: 0 })));
     let part = Part { generation: GenId(1), table: t, seq: 1, ..Part::default() };
     let taken = vec![((GenId(1), t), vec![Pending { part, ids: ids.to_vec(), probed: 0 }])];
-    let (hits, read) = crate::validate::hits(&c.0.store, &c.0.catalog, &taken).await.unwrap();
+    let (hits, read) = crate::validate::hits(&c.0.store, &c.0.catalog, &taken, &[]).await.unwrap();
     let matched: usize = hits[&t].iter().map(|(_, side)| side.len()).sum();
     assert_eq!((matched, read), (2, 2), "the versions of r3 and r40 only");
 }
@@ -297,7 +302,7 @@ async fn a_rounds_id_probe_reads_pages_only_on_a_bloom_hit() {
         let part = Part { generation: GenId(1), table: t, seq: 1, ..Part::default() };
         let taken = vec![((GenId(1), t), vec![Pending { part, ids, probed: 0 }])];
         s.faults.take_requests();
-        crate::validate::hits(&store, &c.0.catalog, &taken).await.unwrap();
+        crate::validate::hits(&store, &c.0.catalog, &taken, &[]).await.unwrap();
         gets.push(fg_testkit::Counts::of(&s.faults.take_requests()).get);
     }
     // Its new run's Bloom block, then a page per false positive: ~1% of 200 keys per earlier run,
