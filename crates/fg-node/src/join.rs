@@ -6,30 +6,23 @@
 //! sides' state. A fixed table is a side loaded once; an edit of it arrives as a delta of −old/+new
 //! rows (`edits`) and rejoins only the keys it touches. NULL keys never match.
 //!
-//! A join that keeps unmatched rows of one side (LEFT, semi, anti) is linear only while its other
-//! side never changes, so a delta of that side is refused. For a `_parent` = `_id` join the state
+//! A join that keeps unmatched rows of one side (LEFT, semi, anti) takes a delta of its other side
+//! at the keys it touches: the join's rows there after it, less those before (`rejoin`), so a first
+//! match retracts the NULL-padded row and the last match's delete brings it back. A view with
+//! other joins beside such one refuses that delta. For a `_parent` = `_id` join the state
 //! stays small: a child sits at `P ++ [i]` below its parent `P`, so a parent leaves memory once the
 //! children's `Advanced` passes `P`'s last child, and a child once the parents' `Advanced` passes `P`.
 
-use crate::aggregate::Source;
 use crate::spill::{Keyed, Spill, consolidate, keys_of};
 use crate::zset::{Chunk, Linear, df, weighted, weights};
-use arrow_array::cast::AsArray;
-use arrow_array::types::UInt64Type;
-use arrow_array::{BooleanArray, RecordBatch, UInt32Array};
+use arrow_array::{RecordBatch, UInt32Array};
 use arrow_schema::SchemaRef;
-use datafusion::arrow::compute::{concat_batches, filter_record_batch, take_record_batch};
+use datafusion::arrow::compute::{concat_batches, take_record_batch};
 use datafusion::logical_expr::{Expr, JoinType, LogicalPlan, LogicalPlanBuilder};
 use datafusion::prelude::SessionContext;
 use fg_model::Result;
-use fg_model::ids::{FileId, Key, Pos, PosRange, TableId};
-use fg_model::record::{File, Recipe};
-use fg_store::objstore::Store;
-use fg_store::tables;
-use futures::future::BoxFuture;
-use futures::stream::{BoxStream, StreamExt, TryStreamExt};
+use fg_model::ids::{Key, Pos, PosRange};
 use lance::deps::datafusion;
-use std::collections::HashSet;
 
 /// The tables `plan` scans, as named: `t`, or `fg.errors` for a system dataset.
 pub(crate) fn scans(plan: &LogicalPlan) -> Vec<String> {
@@ -178,6 +171,18 @@ impl Joined {
         keep: bool,
     ) -> Result<Option<RecordBatch>> {
         let n = self.inputs;
+        if let Some(e) = self.edges.iter().position(|e| e.kept.is_some_and(|s| e.sides[1 - s].input == k)) {
+            if self.edges.len() > 1 {
+                return Err(df(
+                    "a change to a table a view joins keeping unmatched rows, beside other joins",
+                ));
+            }
+            let out = self.rejoin(ctx, e, k, delta).await?;
+            if keep {
+                self.load(ctx, k, delta).await?;
+            }
+            return Ok(out);
+        }
         let mut rows: Rows = (0..n).map(|_| None).collect();
         rows[k] = Some((delta.clone(), weights(delta)?));
         let mut done = vec![false; self.edges.len()];
@@ -198,15 +203,48 @@ impl Joined {
                 rows[to.input] = Some((found, w));
             }
         }
-        if self.edges.iter().any(|e| e.kept.is_some_and(|s| e.sides[1 - s].input == k)) {
-            return Err(df("a change to a table a view joins keeping unmatched rows"));
-        }
         self.bound = rows.iter().flatten().map(|r| r.0.num_rows()).sum();
         let out = self.linear.run(ctx, &chunks(&rows)).await?;
         if keep {
             self.load(ctx, k, delta).await?;
         }
         Ok(out)
+    }
+
+    /// The rows of join `e` for a delta of input `k`, the side it does not keep: at the keys the
+    /// delta touches, the join over the kept rows and the other side after the delta, less the join
+    /// over the same kept rows and the other side before it.
+    async fn rejoin(
+        &mut self,
+        ctx: &SessionContext,
+        e: usize,
+        k: usize,
+        delta: &RecordBatch,
+    ) -> Result<Option<RecordBatch>> {
+        let (n, edge) = (self.inputs, &self.edges[e]);
+        let s = edge.kept.expect("a kept side");
+        let (kept, other) = (&edge.sides[s], &edge.sides[1 - s]);
+        let (keys, _) = Self::keys(ctx, other, n, k, &(delta.clone(), weights(delta)?)).await?;
+        let Some(found) = kept.rows.probe(&keys).await? else { return Ok(None) };
+        let before = match other.rows.probe(&keys).await? {
+            Some(b) => weighted(&b, &weights(&b)?)?,
+            None => weighted(&delta.slice(0, 0), &[])?,
+        };
+        let after =
+            consolidate(&concat_batches(&before.schema(), [&before, &weighted(delta, &weights(delta)?)?])?)?;
+        let mut rows: Rows = (0..n).map(|_| None).collect();
+        rows[kept.input] = Some((found.clone(), weights(&found)?));
+        let mut out = vec![];
+        for (side, sign) in [(after, 1i8), (before, -1)] {
+            self.bound += found.num_rows() + side.num_rows();
+            rows[k] = Some((side.clone(), weights(&side)?));
+            if let Some(b) = self.linear.run(ctx, &chunks(&rows)).await? {
+                out.push(weighted(&b, &weights(&b)?.iter().map(|w| w * sign).collect::<Vec<_>>())?);
+            }
+        }
+        let Some(first) = out.first() else { return Ok(None) };
+        let out = consolidate(&concat_batches(&first.schema(), &out)?)?;
+        Ok(Some(out).filter(|b| b.num_rows() > 0))
     }
 
     /// Input `k` has sent every row below `pos`: drops the rows of `_parent` joins that can match
@@ -237,9 +275,11 @@ impl Joined {
         Ok(())
     }
 
-    /// Inputs whose changes a join keeping unmatched rows of its other side cannot take.
+    /// Inputs whose changes a join keeping unmatched rows of its other side cannot take: beside
+    /// other joins only.
     pub(crate) fn changing(&self) -> Vec<usize> {
-        self.edges.iter().filter_map(|e| e.kept.map(|s| e.sides[1 - s].input)).collect()
+        let beside = self.edges.len() > 1;
+        self.edges.iter().filter(|_| beside).filter_map(|e| e.kept.map(|s| e.sides[1 - s].input)).collect()
     }
 
     #[cfg(test)]
@@ -258,110 +298,5 @@ impl Joined {
     /// Spilled runs of every side.
     pub(crate) fn runs(&self) -> usize {
         self.edges.iter().flat_map(|e| &e.sides).map(|s| s.rows.runs()).sum()
-    }
-}
-
-/// A version of a stored table as a view reads it: its id, Lance version, and the catalog files
-/// and recipes of its computed columns at that version.
-#[derive(Clone)]
-pub(crate) struct Version {
-    pub table: TableId,
-    pub lance: u64,
-    pub files: Vec<File>,
-    pub recipes: Vec<Recipe>,
-}
-
-impl Version {
-    /// The visible rows of fragment `f`, columns `columns` (none: all; computed ones overlaid), and
-    /// `_rowaddr`.
-    async fn fragment(&self, store: &Store, f: FileId, columns: &[&str]) -> Result<Vec<RecordBatch>> {
-        let (files, recipes) = (self.files.clone(), self.recipes.clone());
-        let rows = tables::fragment_rows(
-            store,
-            self.table,
-            self.lance,
-            f,
-            files,
-            (recipes, &Default::default()),
-            None,
-        )
-        .await?;
-        let pick = |b: RecordBatch| -> Result<RecordBatch> {
-            let schema = b.schema();
-            let all = schema.fields().iter().map(|f| f.name().as_str()).filter(|c| *c != "_rowaddr");
-            let named: Vec<&str> = if columns.is_empty() { all.collect() } else { columns.to_vec() };
-            let idx = named.iter().chain(&["_rowaddr"]).map(|c| b.schema().index_of(c));
-            Ok(b.project(&idx.collect::<std::result::Result<Vec<_>, _>>()?)?)
-        };
-        rows.try_collect::<Vec<_>>().await?.into_iter().map(pick).collect()
-    }
-}
-
-/// The edits of a table from `old` to `new`, columns `columns`, as one consolidated delta: rows
-/// deleted or replaced at −1 with their old values, added rows at +1, and the rows of fragments
-/// `cells` (whose computed columns changed) as −old/+new, so that only rows that changed remain.
-/// Rows are read per touched fragment.
-pub(crate) async fn edits(
-    store: &Store,
-    old: &Version,
-    new: &Version,
-    cells: &[FileId],
-    columns: &[&str],
-) -> Result<Option<RecordBatch>> {
-    let diff = tables::version_diff(store, old.table, old.lance, new.lance).await?;
-    let gone: HashSet<u64> = diff.deleted.iter().map(|d| u64::from(d.0)).collect();
-    let mut from_old: Vec<FileId> =
-        diff.deleted.iter().map(|d| d.0.file()).chain(cells.iter().copied()).collect();
-    from_old.sort();
-    from_old.dedup();
-    let mut parts = vec![];
-    for f in &from_old {
-        for b in old.fragment(store, *f, columns).await? {
-            let addrs = b.column(b.num_columns() - 1).as_primitive::<UInt64Type>();
-            let keep: BooleanArray = addrs
-                .iter()
-                .map(|a| Some(cells.contains(f) || gone.contains(&a.unwrap_or_default())))
-                .collect();
-            let b = filter_record_batch(&b, &keep)?;
-            parts.push(weighted(
-                &b.project(&(0..b.num_columns() - 1).collect::<Vec<_>>())?,
-                &vec![-1; b.num_rows()],
-            )?);
-        }
-    }
-    for f in diff.added.iter().chain(cells.iter().filter(|f| !diff.added.contains(f))) {
-        for b in new.fragment(store, *f, columns).await? {
-            parts.push(weighted(
-                &b.project(&(0..b.num_columns() - 1).collect::<Vec<_>>())?,
-                &vec![1; b.num_rows()],
-            )?);
-        }
-    }
-    let Some(first) = parts.first() else { return Ok(None) };
-    let delta = consolidate(&concat_batches(&first.schema(), &parts)?)?;
-    Ok(Some(delta).filter(|d| d.num_rows() > 0))
-}
-
-#[allow(dead_code)] // N-cell's follow feed calls it (requests/N-cell.md)
-/// A recompute's source: the stored rows of a table at a version (`scan_after`), then the rows a
-/// live tail holds.
-pub(crate) struct Stored {
-    pub store: Store,
-    pub version: Version,
-    pub columns: Vec<String>,
-    pub tail: Option<Box<dyn Source>>,
-}
-
-impl Source for Stored {
-    fn scan(&self) -> BoxFuture<'_, Result<BoxStream<'static, Result<RecordBatch>>>> {
-        Box::pin(async move {
-            let columns: Vec<&str> = self.columns.iter().map(String::as_str).collect();
-            let (v, t) = (&self.version, self.version.table);
-            let stored = tables::scan_after(&self.store, t, v.lance, None, &columns).await?;
-            Ok(match &self.tail {
-                Some(tail) => stored.chain(tail.scan().await?).boxed(),
-                None => stored,
-            })
-        })
     }
 }

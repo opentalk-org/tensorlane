@@ -110,6 +110,14 @@ impl Tag {
         }
     }
 
+    /// Completes once the process exited (its pidfd turns readable), reaped or not.
+    pub(crate) async fn exited(&self) {
+        match self.exit.try_clone().ok().and_then(|fd| unsafe { AsyncFd::register(fd) }.ok()) {
+            Some(fd) => drop(fd.readable().await),
+            None => std::future::pending().await,
+        }
+    }
+
     /// The worker died of a SIGKILL the node did not send: the kernel's or the cgroup's OOM killer.
     /// Waits a moment for the exit, since a call stream closes as its process exits.
     pub(crate) async fn killed_elsewhere(&self) -> bool {

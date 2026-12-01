@@ -156,6 +156,19 @@ async fn readdressable_consumer_is_not_fenced_and_skips_read_positions() {
     let (consumer, generation) = holder_of(&p, false).await;
     assert_ne!(producer, consumer, "the producer and its consumer run on different nodes");
     partition(&p, producer); // a per-row producer is lost; its cell runs are re-addressable
+    for round in 0..4 {
+        for q in [
+            "SELECT 1",
+            "SELECT count(*) FROM t",
+            "SELECT count(*) FROM fg.jobs",
+            "SELECT count(*) FROM fg.nodes",
+        ] {
+            let r = tokio::time::timeout(std::time::Duration::from_secs(2), p.sql(q)).await;
+            eprintln!("DBG {round} {q}: {}", if r.is_ok() { "ok" } else { "TIMEOUT" });
+        }
+        let w = tokio::time::timeout(std::time::Duration::from_secs(2), p.wait(&job)).await;
+        eprintln!("DBG {round} wait: {:?}", w.map(|s| s.ok()));
+    }
     assert_eq!(p.wait(&job).await.unwrap(), JobState::Succeeded);
     let still = leases(&p).await.into_iter().all(|l| l.2 || l.1 == generation);
     assert!(still, "the consumer kept its generation");

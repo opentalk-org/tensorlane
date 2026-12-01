@@ -71,7 +71,7 @@ fn a_stage_is_covered_only_while_what_it_read_is_current() {
     };
     let covered = |coverage: Vec<Coverage>, lease: &mut Lease| {
         lease.state.coverage = coverage;
-        stages(lease, &ir).unwrap().iter().map(|s| crate::stamp::covered(s).len()).collect::<Vec<_>>()
+        stages(lease, &ir).unwrap().iter().map(|s| crate::stages::covered(s).len()).collect::<Vec<_>>()
     };
     let (y, z) = (cover("y", keys[0], "f1"), cover("z", keys[1], "f1,c5"));
     assert_eq!(covered(vec![y.clone(), z.clone()], &mut lease), [1, 1], "both read what is current");

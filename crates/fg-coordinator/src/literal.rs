@@ -1,6 +1,5 @@
-//! Literal sync (R1-6): a define's literal arrives as frames, each under the request cap, and is
-//! compared with the table read in `_pos` order a batch at a time; nothing holds the whole
-//! literal.
+//! Literal sync (R1-6): a define's literal arrives as frames (`frames`), each under the request
+//! cap, compared with the table read in `_pos` order a batch at a time; nothing holds it whole.
 //!
 //! - Frames equal to the stored rows are dropped. From the first row that differs, each frame
 //!   is written as a fragment of the new version as it arrives, under one fresh block.
@@ -31,18 +30,17 @@ use std::sync::Arc;
 /// streams, so the cap is per frame there (`literal`).
 pub(crate) const REQUEST_BYTES: usize = 64 << 20;
 
-/// A request's rows as they arrive.
 pub(crate) type Frames<'a> = BoxStream<'a, Result<RecordBatch>>;
 
 /// A frame's rows in Arrow bytes, as sliced; blobs (bound for packs) count none.
-pub(crate) fn bytes(b: &arrow_array::RecordBatch) -> usize {
+pub(crate) fn bytes(b: &RecordBatch) -> usize {
     let slice = |c: &arrow_array::ArrayRef| c.to_data().get_slice_memory_size().unwrap_or(usize::MAX);
     let blob = b.schema().metadata().contains_key(fg_model::rpc::BLOBS);
     if blob { 0 } else { b.columns().iter().map(slice).fold(0, usize::saturating_add) }
 }
 
 /// A request's rows as they arrive, each frame within `REQUEST_BYTES`.
-pub(crate) fn frames(stream: &fg_link::Stream) -> crate::literal::Frames<'_> {
+pub(crate) fn frames(stream: &fg_link::Stream) -> Frames<'_> {
     let over = || Error::Invalid(format!("a frame of rows over {} MiB", REQUEST_BYTES >> 20));
     Box::pin(futures::stream::unfold(Some(stream), move |stream| async move {
         let frame = match stream?.recv().await {

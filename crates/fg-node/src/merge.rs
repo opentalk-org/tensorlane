@@ -7,17 +7,27 @@
 //! below every other fragment's next one.
 
 use super::live::{Edge, forward};
+use crate::aggregate::Source;
 use crate::engine::{Event, InputSpec, Lease};
-use crate::join::{Version, edits};
+use crate::spill::consolidate;
+use crate::zset::weighted;
+use arrow_array::BooleanArray;
 use arrow_array::RecordBatch;
+use arrow_array::cast::AsArray;
+use arrow_array::types::UInt64Type;
 use fg_model::ids::{FileId, Pos, PosRange, TableId};
+use fg_model::record::{File, Recipe};
 use fg_model::wire::Notice;
 use fg_model::wire::{Mark, Msg};
 use fg_model::{Error, Result};
 use fg_store::objstore::Store;
+use fg_store::tables;
 use futures::TryStreamExt;
+use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{StreamExt, future::try_join_all};
+use lance::deps::datafusion::arrow::compute::{concat_batches, filter_record_batch};
+use std::collections::HashSet;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -216,5 +226,110 @@ impl Rescan {
         let rows = super::committed(self.store.clone(), &self.lease, &self.input, (self.region, false)).0;
         let rows = rows.map(|r| r.map(|(file, batch)| Msg::Rows { batch, file }));
         rows.chain(futures::stream::once(async { Ok(Msg::Mark(Mark::End)) })).boxed()
+    }
+}
+
+/// A version of a stored table as a view reads it: its id, Lance version, and the catalog files
+/// and recipes of its computed columns at that version.
+#[derive(Clone)]
+pub(crate) struct Version {
+    pub table: TableId,
+    pub lance: u64,
+    pub files: Vec<File>,
+    pub recipes: Vec<Recipe>,
+}
+
+impl Version {
+    /// The visible rows of fragment `f`, columns `columns` (none: all; computed ones overlaid), and
+    /// `_rowaddr`.
+    async fn fragment(&self, store: &Store, f: FileId, columns: &[&str]) -> Result<Vec<RecordBatch>> {
+        let (files, recipes) = (self.files.clone(), self.recipes.clone());
+        let rows = tables::fragment_rows(
+            store,
+            self.table,
+            self.lance,
+            f,
+            files,
+            (recipes, &Default::default()),
+            None,
+        )
+        .await?;
+        let pick = |b: RecordBatch| -> Result<RecordBatch> {
+            let schema = b.schema();
+            let all = schema.fields().iter().map(|f| f.name().as_str()).filter(|c| *c != "_rowaddr");
+            let named: Vec<&str> = if columns.is_empty() { all.collect() } else { columns.to_vec() };
+            let idx = named.iter().chain(&["_rowaddr"]).map(|c| b.schema().index_of(c));
+            Ok(b.project(&idx.collect::<std::result::Result<Vec<_>, _>>()?)?)
+        };
+        rows.try_collect::<Vec<_>>().await?.into_iter().map(pick).collect()
+    }
+}
+
+/// The edits of a table from `old` to `new`, columns `columns`, as one consolidated delta: rows
+/// deleted or replaced at −1 with their old values, added rows at +1, and the rows of fragments
+/// `cells` (whose computed columns changed) as −old/+new, so that only rows that changed remain.
+/// Rows are read per touched fragment.
+pub(crate) async fn edits(
+    store: &Store,
+    old: &Version,
+    new: &Version,
+    cells: &[FileId],
+    columns: &[&str],
+) -> Result<Option<RecordBatch>> {
+    let diff = tables::version_diff(store, old.table, old.lance, new.lance).await?;
+    let gone: HashSet<u64> = diff.deleted.iter().map(|d| u64::from(d.0)).collect();
+    let mut from_old: Vec<FileId> =
+        diff.deleted.iter().map(|d| d.0.file()).chain(cells.iter().copied()).collect();
+    from_old.sort();
+    from_old.dedup();
+    let mut parts = vec![];
+    for f in &from_old {
+        for b in old.fragment(store, *f, columns).await? {
+            let addrs = b.column(b.num_columns() - 1).as_primitive::<UInt64Type>();
+            let keep: BooleanArray = addrs
+                .iter()
+                .map(|a| Some(cells.contains(f) || gone.contains(&a.unwrap_or_default())))
+                .collect();
+            let b = filter_record_batch(&b, &keep)?;
+            parts.push(weighted(
+                &b.project(&(0..b.num_columns() - 1).collect::<Vec<_>>())?,
+                &vec![-1; b.num_rows()],
+            )?);
+        }
+    }
+    for f in diff.added.iter().chain(cells.iter().filter(|f| !diff.added.contains(f))) {
+        for b in new.fragment(store, *f, columns).await? {
+            parts.push(weighted(
+                &b.project(&(0..b.num_columns() - 1).collect::<Vec<_>>())?,
+                &vec![1; b.num_rows()],
+            )?);
+        }
+    }
+    let Some(first) = parts.first() else { return Ok(None) };
+    let delta = consolidate(&concat_batches(&first.schema(), &parts)?)?;
+    Ok(Some(delta).filter(|d| d.num_rows() > 0))
+}
+
+#[allow(dead_code)] // N-cell's follow feed calls it (requests/N-cell.md)
+/// A recompute's source: the stored rows of a table at a version (`scan_after`), then the rows a
+/// live tail holds.
+pub(crate) struct Stored {
+    pub store: Store,
+    pub version: Version,
+    pub columns: Vec<String>,
+    pub tail: Option<Box<dyn Source>>,
+}
+
+impl Source for Stored {
+    fn scan(&self) -> BoxFuture<'_, Result<BoxStream<'static, Result<RecordBatch>>>> {
+        Box::pin(async move {
+            let columns: Vec<&str> = self.columns.iter().map(String::as_str).collect();
+            let (v, t) = (&self.version, self.version.table);
+            let stored = tables::scan_after(&self.store, t, v.lance, None, &columns).await?;
+            Ok(match &self.tail {
+                Some(tail) => stored.chain(tail.scan().await?).boxed(),
+                None => stored,
+            })
+        })
     }
 }

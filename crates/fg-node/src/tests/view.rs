@@ -180,6 +180,27 @@ async fn live_join_is_symmetric_and_spills() {
     assert_eq!(got, ["g,2:-1@[7, 0]", "g,4:1@[7, 0]"]);
 }
 
+/// A LEFT join of two live inputs: a first match retracts the NULL-padded row, the last match's
+/// delete brings it back.
+#[tokio::test]
+async fn live_left_join_swaps_padded_rows() {
+    let sql = "SELECT t._id, u._id AS o FROM t LEFT JOIN u ON t.g = u.g";
+    let (mut v, _s) = view(sql, &[("t", "g"), ("u", "g")]).await;
+    let got = show(v.rows(0, &edge("g", &[("a", "g", 0, 1, &[0]), ("b", "h", 0, 1, &[1])])).await.unwrap());
+    assert_eq!(got, ["a,:1@[0]", "b,:1@[1]"]);
+    let mut got = show(v.rows(1, &edge("g", &[("c", "g", 0, 1, &[0])])).await.unwrap());
+    got.sort();
+    assert_eq!(got, ["a,:-1@[0]", "a,c:1@[0]"]);
+    assert!(
+        v.rows(1, &edge("g", &[("d", "g", 0, 1, &[1])])).await.unwrap().is_some_and(|b| b.num_rows() == 1)
+    );
+    assert!(v.rows(1, &edge("g", &[("e", "x", 0, 1, &[2])])).await.unwrap().is_none(), "no kept row at x");
+    let mut got =
+        show(v.rows(1, &edge("g", &[("c", "g", 0, -1, &[0]), ("d", "g", 0, -1, &[1])])).await.unwrap());
+    got.sort();
+    assert_eq!(got, ["a,:1@[0]", "a,c:-1@[0]", "a,d:-1@[0]"]);
+}
+
 #[tokio::test]
 async fn fixed_edit_rejoins_only_its_keys() {
     let (mut v, _s) = view("SELECT t._id, f.name FROM t JOIN f ON f.k = t.g", &[("t", "g")]).await;
@@ -228,7 +249,7 @@ async fn view_chain_cost_stays_flat() {
 
 #[tokio::test]
 async fn stored_edits_rejoin_only_the_rows_they_touch() {
-    use crate::join::{Stored, Version, edits};
+    use crate::feed::merge::{Stored, Version, edits};
     use fg_store::tables::{Change, commit, write_fragment};
     let s = TempStore::default();
     let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();

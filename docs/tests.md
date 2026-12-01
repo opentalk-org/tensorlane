@@ -322,8 +322,9 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_type_name_parses_back_without_field_metadata` — the column type a part or catalog row carries parses back, nested codec tags dropped.
 - `widening_rules` — table: int→float widens once, also as list items and across interleaved cells; null→struct; a struct field added later reads null before; string vs int conflicts; an int out of range gives a clear error.
 
-`crates/fg-store/src/tests/sql.rs` — **121 lines**
+`crates/fg-store/src/tests/sql.rs` — **134 lines**
 - `a_table_ref_keeps_case_and_puts_system_tables_in_fg` — `Tin` stays as written; `fg.calls` is table `calls` in schema `fg`.
+- `a_view_is_its_canonical_statement` — a view's SQL with params bound, parsed and rendered back: whitespace, comments and keyword case give the same text; names stay as written; two statements fail.
 - `rewrite_versions_and_params` — table: numeric, `job-`, `call-` and tag versions; `:name` and positional params as literals; the versions a query pins (what GC keeps for a stored view); placeholders never inside strings, comments or array slices; a quote in a version is escaped; non-queries are rejected naming the statement; `information_schema` plans; `*` hides system columns over joins in parentheses, `UNNEST`, unaliased subqueries, `public.t`, `datafusion.public.t`, quoted and unquoted mixed-case names (R1-13).
 - `a_blob_column_reads_as_its_hash` (MVP 2) — a client's SQL result shows a blob column as its content hash (null stays null); other columns pass untouched.
 
@@ -365,14 +366,16 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `an_edit_round_carries_the_unrecorded_project_edits` — a define's own round carries the project edits deferred before it (its client packs), so the edit log gets none.
 - `unrecorded_edits_wait_one_commit_interval_more_for_a_due_round` — past `UNRECORDED_FOR`, deferred edits stay out of the log while parts wait for a round or a lease runs, and go to it once neither holds.
 
-`crates/fg-coordinator/src/tests/edits.rs` — **282 lines**
+`crates/fg-coordinator/src/tests/edits.rs` — **261 lines**
 - `a_define_that_raises_leaves_no_table` — a define checks its whole literal before it writes: a refused one leaves no table; an empty literal defines an empty table.
-- `literal_sync_holds_only_the_old_rows_the_literal_covers` (R1-6) — literal sync streams the table in `_pos` order: it keeps the old rows from the first difference up to the literal's length, and only the addresses of those past it.
 - `single_row_edits_read_only_their_rows_fragment` — other fragments are probed only in their `_id` runs; an update reads its row's own fragment, a delete reads no row.
 - `edit_rules` — table: a missing id fails with no version; update needs a value; an unchanged literal makes no version; the carried cells are those of recipes whose argument columns did not change.
 - `written_rows_carry_their_row_stamp` — define, append and update store `__fg_h = row_stamp(block, i)` of each row's `_pos`.
 - `client_rows_must_widen_to_the_stored_types` — appended, updated and synced rows are cast to the stored types (Int32 into Int64); a string into an int column fails naming the column, and nothing is written; a float appended to an int column widens it.
 - `an_all_null_column_takes_the_type_of_its_first_values` (MVP 2) — a column stored all-null takes the type and codec tag of the first values an edit brings (one Edit version, `tables::retype`); its old rows read null.
+
+`crates/fg-coordinator/src/tests/literal.rs` — **42 lines**
+- `literal_sync_streams_its_frames_against_the_table` (R1-6) — a literal sent in frames is compared with the table in `_pos` order: frames equal to it are dropped and nothing is held; from the first difference each frame's rows are written as they come, the old rows they cover are held, and those past the literal's end are only addresses; unchanged makes no version, a longer literal appends, an empty one deletes every row.
 
 `crates/fg-coordinator/src/tests/jobs.rs` — **109 lines**
 - `a_row_or_value_op_has_a_progress_row` — a job of a row (stream, 1→N) or value op has a `Job.progress` row for it, counting the rows its parts make; only column ops had one.
@@ -441,7 +444,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 
 ### MVP 2 · Integration, Python — 1,256 lines, 54 tests
 
-`tests/test_cluster.py` — **237 lines** (`@cluster_only`)
+`tests/test_cluster.py` — **244 lines** (`@cluster_only`)
 - `remote_ops_run_over_tls` — ops placed on the second node run over TCP+TLS (`fg.workers.transport`); a node certificate works only with its own token.
 - `killed_node_work_moves_and_rows_commit_once` — `SIGKILL` of a node mid-job: its leases move, every row commits once, and committed rows are not recomputed.
 - `paused_node_is_fenced_and_its_late_publishes_refused` — `SIGSTOP` past the lease, then `SIGCONT`: the zombie's parts are refused and the rows appear once. The cluster fixture uses test-mode lease and commit intervals, so the lease expires within the deadline; keepalive alone cannot detect a stopped process.
@@ -658,7 +661,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `yields_of_a_class_the_worker_cannot_import_rebuild` — downstream readers get records rebuilt from the stored struct.
 - `version_as_of_a_call_is_what_it_read` — `FOR VERSION AS OF 'call-…'` reads the input versions the call read.
 
-`tests/test_views.py` — **216 lines**
+`tests/test_views.py` — **217 lines**
 - `view_definition_rules_at_run` — a view without unique `_id`, or a stored `now()`, fails; `store=False` computes when read, once per query; dropping a table a view reads is refused.
 - `row_local_view_streams_and_inherits_positions` — rows arrive before the input ends; `UNION ALL` arm k has `pos ++ [k]`.
 - `order_by_view_positions_follow_query_order` (§4 #20) — the view's `_pos` follow its `ORDER BY`.
@@ -842,7 +845,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `retry_policy_by_split` — per-row failed rows retry up to `retries`; a stream restarts after its last committed link.
 - `rows_of_a_stream_the_call_has_not_opened_queue_without_blocking_the_lease` — rows of an input whose pass the worker has not opened wait in the call; the feed goes on (a value reading m then t beside m's writer).
 
-`crates/fg-node/src/tests/view.rs` — **341 lines**
+`crates/fg-node/src/tests/view.rs` — **362 lines**
 - `parent_index_evicts_on_advanced` (§4 #31) — the children buffer drops entries once `Advanced` passes P, so it stays bounded.
 - `arm_void_resolves_to_addresses` — the void "prefix P, last element k" maps to row addresses.
 - `zset_weights_through_linear_ops_and_aggregates` — table: filter, project, `UNION ALL` and fixed-side joins pass weights; COUNT, SUM, AVG and VAR apply ±1; an update is −old/+new; a group at weight 0 becomes a delete; each touched group is one upsert per chunk; an all-null column (a computed column with no cell yet) reads as its declared type.

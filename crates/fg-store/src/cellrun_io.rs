@@ -23,12 +23,11 @@ use object_store::path::Path;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
-/// A Lance object writer that uploads the whole file at shutdown with the store's put policy.
-/// Lance's writer over a `Sink`. Lance writes through `AsyncWrite` and awaits `tell`, so bytes
-/// gather in `pending` and go to the sink at each `tell` and at shutdown.
+/// Lance's writer over a `Sink` (the store's put policy): Lance writes through `AsyncWrite` and
+/// awaits `tell`, so bytes gather in `pending` and go to the sink at each `tell` and at shutdown.
 struct Upload {
     sink: Option<Sink>,
     pending: Vec<u8>,
@@ -135,8 +134,8 @@ impl CellWriter {
         let values =
             p.values.iter().map(|v| crate::schema::cast(&column, v, &ty)).collect::<Result<Vec<_>>>()?;
         let values = concat(&values.iter().map(|v| v.as_ref()).collect::<Vec<_>>())?;
-        let (offsets, keys, failed) = (p.offsets, p.keys, p.failed);
-        let (recipe, value_meta) = (Default::default(), self.value_meta.clone());
+        let ((offsets, keys, failed), value_meta) = ((p.offsets, p.keys, p.failed), self.value_meta.clone());
+        let recipe = Default::default();
         Ok(CellRun { fragment, column, op_key, recipe, offsets, keys, failed, values, value_meta })
     }
 
@@ -147,8 +146,7 @@ impl CellWriter {
     }
 }
 
-/// Where a hit's value is stored: entry `row` of cell file `file` of table `table`, a run that
-/// holds the value itself.
+/// Where a hit's value is stored: entry `row` of cell file `file` of `table`, which holds it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Ref {
     pub table: TableId,
@@ -209,39 +207,6 @@ pub async fn write_with_refs(
     Ok(FileRef { id, kind, path, tail, extra: vec![], rows, size, schema: batch.schema() })
 }
 
-/// The bytes of decoded cell runs and manifests a store keeps in memory.
-pub(crate) const MEMO: usize = 256 << 20;
-
-/// Decoded immutable files by name, within a byte budget; the oldest go first.
-pub(crate) struct Memo<T> {
-    pub(crate) budget: usize,
-    pub(crate) held: Mutex<Held<T>>,
-}
-
-/// Names oldest first with their bytes, the values, and the bytes in all.
-type Held<T> = (std::collections::VecDeque<(String, usize)>, HashMap<String, T>, usize);
-
-impl<T: Clone> Memo<T> {
-    pub(crate) fn get(&self, key: &str) -> Option<T> {
-        self.held.lock().unwrap().1.get(key).cloned()
-    }
-
-    pub(crate) fn put(&self, key: String, value: T, bytes: usize) {
-        let mut held = self.held.lock().unwrap();
-        let (order, map, used) = &mut *held;
-        if bytes > self.budget || map.insert(key.clone(), value).is_some() {
-            return;
-        }
-        *used += bytes;
-        order.push_back((key, bytes));
-        while *used > self.budget {
-            let (old, n) = order.pop_front().expect("held bytes have entries");
-            map.remove(&old);
-            *used -= n;
-        }
-    }
-}
-
 /// A committed cell run, read once per store: runs never change, so queries reuse it.
 pub(crate) async fn read_cached(store: &Store, f: &File) -> Result<Arc<CellRun>> {
     let key = format!("{}/{}", f.table_id.0, f.id.0);
@@ -255,26 +220,31 @@ pub(crate) async fn read_cached(store: &Store, f: &File) -> Result<Arc<CellRun>>
 
 /// Reads a committed cell run whole; the values of its hits come from the runs that hold them.
 pub async fn read(store: &Store, f: &File) -> Result<CellRun> {
-    read_entries(store, f, None).await
+    read_entries(store, f, None, true).await
+}
+
+/// A committed cell run's own values, in one GET: its hits stay null. A probe never finds a hit's
+/// entry (its key is left to the run that holds the value), so a hit read here is never a chain.
+pub async fn read_own(store: &Store, f: &File) -> Result<CellRun> {
+    read_entries(store, f, None, false).await
 }
 
 /// The entries of a committed cell run at the fragment offsets `offsets`; only those are read.
 pub async fn read_at(store: &Store, f: &File, offsets: &[u32]) -> Result<CellRun> {
-    read_entries(store, f, Some(offsets)).await
+    read_entries(store, f, Some(offsets), true).await
 }
 
 fn ranges(offsets: &[u32]) -> Vec<(u32, u32)> {
-    let mut out: Vec<(u32, u32)> = vec![];
-    for &o in offsets {
+    offsets.iter().fold(vec![], |mut out: Vec<(u32, u32)>, &o| {
         match out.last_mut() {
             Some(r) if r.1 == o => r.1 += 1,
             _ => out.push((o, o + 1)),
         }
-    }
-    out
+        out
+    })
 }
 
-async fn read_entries(store: &Store, f: &File, only: Option<&[u32]>) -> Result<CellRun> {
+async fn read_entries(store: &Store, f: &File, only: Option<&[u32]>, refs: bool) -> Result<CellRun> {
     let path = |t: TableId, id: FileId| file_path(store, t, &format!("c{}", id.0));
     let reader = open(store, &path(f.table_id, f.id), f.size).await?;
     let schema = Schema::from(reader.schema().as_ref());
@@ -299,6 +269,9 @@ async fn read_entries(store: &Store, f: &File, only: Option<&[u32]>) -> Result<C
     let batch = RecordBatch::try_new(schema, batch.columns().to_vec())?;
     let Ok(at) = batch.schema().index_of(REF_COLUMNS[0]) else { return CellRun::from_batch(&batch) };
     let mut run = CellRun::from_batch(&batch.project(&(0..at).collect::<Vec<_>>())?)?;
+    if !refs {
+        return Ok(run); // `read_own`: the hits stay null
+    }
     let column = |i: usize| batch.column(at + i).as_primitive::<UInt64Type>().clone();
     let (tables, files) = (column(0), column(1));
     let rows = batch.column(at + 2).as_primitive::<UInt32Type>();
@@ -363,7 +336,7 @@ pub fn gather(
     let values = interleave(column, &values, &picked.iter().map(|p| p.1).collect::<Vec<_>>(), None)?;
     let failed =
         picked.iter().filter(|(_, (r, e))| runs[*r].failed.binary_search(&runs[*r].offsets[*e]).is_ok());
-    let run = CellRun {
+    Ok(CellRun {
         fragment,
         column: column.into(),
         op_key,
@@ -373,8 +346,7 @@ pub fn gather(
         failed: failed.map(|p| p.0).collect(),
         values,
         value_meta: runs.first().map(|r| r.value_meta.clone()).unwrap_or_default(),
-    };
-    Ok(run)
+    })
 }
 
 /// The coverage a committed cell file gives its fragment of `rows` rows: some when it holds a
@@ -383,7 +355,7 @@ pub fn coverage(t: TableId, f: &FileRef, rows: u64, recipe: Key, sample: Option<
     let FileKind::Cells { fragment, column, op_key, failed: 0 } = &f.kind else {
         return None;
     };
-    let covered = Coverage {
+    (f.rows == rows).then(|| Coverage {
         table_id: t,
         fragment: *fragment,
         column_name: column.clone(),
@@ -391,8 +363,7 @@ pub fn coverage(t: TableId, f: &FileRef, rows: u64, recipe: Key, sample: Option<
         files_read: format!("f{}", fragment.0),
         sample: sample.map(str::to_owned),
         recipe,
-    };
-    (f.rows == rows).then_some(covered)
+    })
 }
 
 #[cfg(test)]

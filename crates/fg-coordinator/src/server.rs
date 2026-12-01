@@ -9,7 +9,7 @@
 //!   subscriber more than `NOTICES` behind has its stream failed and subscribes again.
 
 use crate::intake::{Answer, Pending};
-use crate::{Shared, control::Query, validate::id_rows};
+use crate::{Shared, control::Query, literal::REQUEST_BYTES, validate::id_rows};
 use fg_link::{Link, Listener, Stream};
 use fg_model::ids::{GenId, JobId, TableId};
 use fg_model::wire::{Committed, ErrorKind, Failure, Mark, Msg, Notice, Refused, Reply, Subscribe, Welcome};
@@ -100,11 +100,6 @@ async fn route(s: &Arc<Shared>, stream: Stream, grant: &Grant) {
         _ => stream.fail(&format!("the coordinator serves no stream {name}")).await,
     }
 }
-
-/// The most request rows one rpc may send, in Arrow bytes, blobs aside; larger edits append
-/// through a write grant, whose rows never pass through the coordinator. A define's literal
-/// streams, so the cap is per frame there (`literal`).
-pub(crate) const REQUEST_BYTES: usize = 64 << 20;
 
 async fn rpc(s: &Arc<Shared>, stream: Stream, grant: &Grant) {
     let Ok(Some(Msg::Rpc(rpc))) = stream.recv().await else {

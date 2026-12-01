@@ -47,13 +47,15 @@ pub(crate) struct Column<'a> {
     store: Store,
     pub(crate) slots: Slots<'a>,
     pub(crate) covered: BTreeSet<FileId>,
-    pub(crate) hits: crate::stamp::Hits,
+    pub(crate) hits: crate::stages::Hits,
     policy: Policy,
     pub(crate) limit: Limit,
     /// `refresh={op: view}`: the `_id`s called again, covered or hits.
     pub(crate) sliced: BTreeSet<String>,
     /// `fg retry`: `sliced` holds the only rows to call; the rest stay as they are.
     pub(crate) only: bool,
+    /// Whether anything in the lease reads its hits' values (`Hits::values`).
+    pub(crate) read_hits: std::sync::atomic::AtomicBool,
     args: crate::records::CallArgs,
 }
 
@@ -75,13 +77,13 @@ pub(crate) struct Computed {
 impl<'a> Column<'a> {
     /// Drives `stage` on the calls of `slots`.
     pub(crate) fn new(stage: Stage, store: Store, slots: Slots<'a>) -> Column<'a> {
-        let covered = crate::stamp::covered(&stage);
-        let hits = crate::stamp::Hits::new(&store, &stage.cache);
+        let covered = crate::stages::covered(&stage);
+        let hits = crate::stages::Hits::new(&store, &stage.cache);
         let (policy, limit) =
             (stage.policy(), Limit::new(stage.slots * stage.op.exec.concurrency.max(1) as usize));
         let args = crate::records::CallArgs::of(&stage.params);
-        let (sliced, only) = (BTreeSet::new(), false);
-        Column { stage, store, slots, covered, hits, policy, limit, sliced, only, args }
+        let (sliced, only, read_hits) = (BTreeSet::new(), false, true.into());
+        Column { stage, store, slots, covered, hits, policy, limit, sliced, only, read_hits, args }
     }
 
     /// Computes the stage over `batch` but rows in `skip`, whose inputs failed: they get no
@@ -111,13 +113,13 @@ impl<'a> Column<'a> {
             open.into_iter().zip(hits).filter(|(r, _)| !skip.contains(r)).unzip();
         let (mut sources, st) =
             ((0..batch.num_rows()).map(|_| Source::Covered).collect::<Vec<_>>(), &self.stage);
-        let mut misses = vec![];
-        for (&r, hit) in open.iter().zip(probed) {
-            match hit {
-                Some(loc) => sources[r] = Source::Hit(self.hits.get(&self.store, loc).await?),
-                None => misses.push(r),
-            }
+        let (hit, misses): (Vec<_>, Vec<_>) = open.iter().zip(&probed).partition(|(_, h)| h.is_some());
+        let locs: Vec<Loc> = hit.iter().filter_map(|p| *p.1).collect();
+        let read = self.read_hits.load(std::sync::atomic::Ordering::Relaxed);
+        for (p, v) in hit.iter().zip(self.hits.values(&self.store, &locs, read).await?) {
+            sources[*p.0] = Source::Hit(v);
         }
+        let misses: Vec<usize> = misses.into_iter().map(|(r, _)| *r).collect();
         let cost = st.op.exec.batch.as_ref().and_then(|b| b.cost.as_deref());
         let cost = cost.and_then(|c| batch.column_by_name(c));
         let costs = cost.map(|c| batcher::costs(&take(c, &rows(&misses), None)?)).transpose()?;

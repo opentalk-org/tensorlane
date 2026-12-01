@@ -47,7 +47,7 @@ pub async fn plan(
     let ctx = sql::context(store, catalog).await?;
     let mut facts = Facts::default();
     let mut names = BTreeSet::new();
-    for (name, node) in &graph.nodes {
+    for (name, node) in graph.nodes.iter_mut() {
         names.extend(name.table().map(String::from));
         match (name, node) {
             (Name::Writer { source, .. }, _) => drop(names.insert(source.clone())),
@@ -58,8 +58,8 @@ pub async fn plan(
                 }
             }
             (Name::View(v), Node::View { sql, params }) => {
-                let params = fg_store::sql::Params::from_json(params)?;
-                let reads = fg_store::classify::view_reads(sql, &params, &ctx)?;
+                *sql = fg_store::sql::canonical(sql, &fg_store::sql::Params::from_json(params)?)?; // its identity
+                let reads = fg_store::classify::view_reads(sql, &fg_store::sql::Params::None, &ctx)?;
                 names.extend(reads.iter().cloned());
                 facts.view_reads.insert(v.clone(), reads);
             }

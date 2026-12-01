@@ -4,13 +4,23 @@
 use crate::batcher::Policy;
 use crate::engine::Lease;
 use crate::expand::Spec;
+use arrow_array::{Array, ArrayRef, new_null_array};
+use arrow_schema::Field;
+use fg_logic::commit::{Decision, per_row};
 use fg_logic::ir::{self, LeaseIr, Name, Node, OpSpec, Param};
 use fg_logic::keys;
+use fg_model::formats::{CellRun, Loc};
+use fg_model::ids::FileName;
 use fg_model::ids::{FileId, Key};
 use fg_model::record::{Coverage, File};
 use fg_model::wire::RunRef;
 use fg_model::{Error, Result};
-use std::collections::BTreeSet;
+use fg_store::cellrun_io::{self, Ref};
+use fg_store::keymap::{self, Run};
+use fg_store::objstore::Store;
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex};
+type Meta = crate::batcher::Meta;
 
 /// A 1→1 column op of a lease.
 pub struct Stage {
@@ -85,7 +95,7 @@ pub(crate) fn stages(lease: &Lease, ir: &LeaseIr) -> Result<Vec<Stage>> {
         let mut read = vec![];
         crate::stamp::leaves(&st.params, &mut read);
         let upstream = stages.iter().filter(|u: &&Stage| read.iter().any(|r| r.0 == u.column));
-        let upstream: Vec<BTreeSet<FileId>> = upstream.map(crate::stamp::covered).collect();
+        let upstream: Vec<BTreeSet<FileId>> = upstream.map(covered).collect();
         let now = |c: &Coverage| fg_store::keep::reads(&c.column_name, c.fragment, &state.recipes, &files);
         let open = |c: &Coverage| upstream.iter().any(|u| !u.contains(&c.fragment)) || c.files_read != now(c);
         st.coverage.retain(|c| c.column_name != *column || !open(c));
@@ -139,6 +149,105 @@ fn cache_file(r: &RunRef, op_key: Key, column: &str) -> File {
         size: 0,
         retired,
         extra,
+    }
+}
+
+/// Bytes of cell values a stage keeps of the runs it read for hits.
+const HIT_BUDGET: usize = 64 << 20;
+
+/// What `covered` reads of a coverage row: the fragment ids in `files_read`.
+fn fragment(name: &str) -> Option<FileId> {
+    match name.parse() {
+        Ok(FileName::Fragment(id)) => Some(id),
+        _ => None,
+    }
+}
+
+/// The fragments where every row has a cell of the stage's recipe (or a kept one).
+pub(crate) fn covered(stage: &Stage) -> BTreeSet<FileId> {
+    let binding = keys::binding(stage.params.iter().map(|p| &p.1));
+    let recipes: Vec<Key> =
+        stage.keys.iter().map(|k| keys::recipe_key(k, &stage.constants, &binding)).collect();
+    let ours = |c: &&Coverage| c.column_name == stage.column && recipes.contains(&c.recipe);
+    let covered = stage.coverage.iter().filter(ours).filter(|c| {
+        let read: Vec<FileId> = c.files_read.split(',').filter_map(fragment).collect();
+        per_row(Some((c.op_key, &read)), &[c.fragment], &stage.keys, None) == Decision::Covered
+    });
+    covered.map(|c| c.fragment).collect()
+}
+
+/// A stage's cache: its key-map runs, and the cell runs it read for hits, least recent first,
+/// holding at most `budget` bytes of values (one run at least).
+pub(crate) struct Hits {
+    pub(crate) cache: Vec<File>,
+    runs: Vec<Run>,
+    pub(crate) read: Mutex<VecDeque<(FileId, Arc<CellRun>)>>,
+    pub(crate) budget: usize,
+}
+
+impl Hits {
+    pub(crate) fn new(store: &Store, cache: &[File]) -> Hits {
+        let run = |f: &File| Run {
+            path: format!("{}/data/c{}.lance", store.table_path(f.table_id), f.id.0).into(),
+            tail: f.tail_start..f.tail_end,
+        };
+        let (runs, cache) = (cache.iter().map(run).collect(), cache.to_vec());
+        Hits { cache, runs, read: Mutex::default(), budget: HIT_BUDGET }
+    }
+
+    /// Where each key's value is, if a run holds it.
+    pub(crate) async fn probe(&self, store: &Store, keys: &[Key]) -> Result<Vec<Option<Loc>>> {
+        match self.runs.is_empty() || keys.is_empty() {
+            true => Ok(vec![None; keys.len()]),
+            false => keymap::lookup::<Loc>(store, &self.runs, keys).await,
+        }
+    }
+
+    /// The values of the hits at `locs`, each with where its run holds it. The runs not held yet
+    /// are read in one parallel step (their own values, sized: no HEAD). Unless `read`, a hit of
+    /// a typed run is a null of its type: its cell is a reference, and nothing reads its value.
+    pub(crate) async fn values(
+        &self,
+        store: &Store,
+        locs: &[Loc],
+        read: bool,
+    ) -> Result<Vec<(ArrayRef, Ref, Meta)>> {
+        let file = |id: FileId| {
+            self.cache
+                .iter()
+                .find(|f| f.id == id)
+                .ok_or_else(|| Error::Corrupt(format!("cache entry in unknown file c{}", id.0)))
+        };
+        let typed = |f: &File| f.value_type.as_deref().and_then(|t| serde_json::from_str::<Field>(t).ok());
+        let mut wanted: Vec<&File> = vec![];
+        for l in locs {
+            let (f, held) = (file(l.file)?, self.read.lock().unwrap().iter().any(|r| r.0 == l.file));
+            if (read || typed(f).is_none()) && !held && !wanted.iter().any(|w| w.id == f.id) {
+                wanted.push(f);
+            }
+        }
+        let got =
+            futures::future::try_join_all(wanted.iter().map(|f| cellrun_io::read_own(store, f))).await?;
+        let mut held = self.read.lock().unwrap();
+        held.extend(wanted.iter().zip(got).map(|(f, run)| (f.id, Arc::new(run))));
+        let value = |l: &Loc| {
+            let f = file(l.file)?;
+            let at = Ref { table: f.table_id, file: f.id, row: l.row };
+            Ok(match (held.iter().find(|r| r.0 == l.file), typed(f)) {
+                (Some((_, run)), _) => {
+                    (run.values.slice(l.row as usize, l.n as usize), at, run.value_meta.clone())
+                }
+                (None, Some(t)) => (new_null_array(t.data_type(), l.n as usize), at, t.metadata().clone()),
+                (None, None) => return Err(Error::Corrupt(format!("run c{} read, not held", f.id.0))),
+            })
+        };
+        let out = locs.iter().map(value).collect::<Result<Vec<_>>>()?;
+        let size = |r: &(FileId, Arc<CellRun>)| r.1.values.get_array_memory_size();
+        let mut bytes: usize = held.iter().map(size).sum();
+        while bytes > self.budget && held.len() > 1 {
+            bytes -= held.pop_front().as_ref().map_or(0, size);
+        }
+        Ok(out)
     }
 }
 

@@ -125,7 +125,10 @@ impl Group {
             let (rank, tx, dead) = (rank.clone(), (r == 0).then(|| tx.clone()), dead.clone());
             tokio::spawn(async move {
                 loop {
-                    let m = rank.recv().await;
+                    let m = tokio::select! {
+                        m = rank.recv() => m,
+                        () = rank.broken() => Err(Error::Transient("a rank's process exited".into())),
+                    };
                     let alive = matches!(m, Ok(Some(_)));
                     if let Some(tx) = &tx {
                         drop(tx.send(m).await);

@@ -119,3 +119,16 @@ fn a_table_ref_keeps_case_and_puts_system_tables_in_fg() {
     assert_eq!(table_ref("fg.calls"), TableReference::partial("fg", "calls"));
     assert_eq!(table_ref("Tin"), TableReference::bare("Tin"));
 }
+
+#[test]
+fn a_view_is_its_canonical_statement() {
+    let plain = canonical("SELECT _id, x FROM t", &Params::None).unwrap();
+    let reformatted = "-- Rows of t.\nselect _id,\n       x  FROM t  -- all of them\n";
+    assert_eq!(canonical(reformatted, &Params::None).unwrap(), plain, "whitespace, comments, keyword case");
+    let pinned = canonical(
+        "SELECT _id FROM Tin FOR VERSION AS OF $1 WHERE x > $2",
+        &Params::from_json("[3, 1]").unwrap(),
+    );
+    assert_eq!(pinned.unwrap(), r#"SELECT _id FROM "Tin@3" WHERE x > 1"#, "names as written, params bound");
+    assert!(canonical("SELECT 1; SELECT 2", &Params::None).is_err());
+}

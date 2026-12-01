@@ -1,5 +1,5 @@
 //! `DiskCache`: a node's plain-file LRU of byte ranges and whole files within the
-//! `FG_DISK_CACHE` budget, under the store (`local::Local`).
+//! `FG_DISK_CACHE` budget, under the store (`local::Local`); and `Memo`, decoded immutable files in memory.
 
 use crate::Ctx;
 use bytes::Bytes;
@@ -168,5 +168,38 @@ impl Partial {
 impl Drop for Partial {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.part); // gone already once committed
+    }
+}
+
+/// The bytes of decoded cell runs and manifests a store keeps in memory.
+pub(crate) const MEMO: usize = 256 << 20;
+
+/// Decoded immutable files by name, within a byte budget; the oldest go first.
+pub(crate) struct Memo<T> {
+    pub(crate) budget: usize,
+    pub(crate) held: Mutex<Held<T>>,
+}
+
+/// Names oldest first with their bytes, the values, and the bytes in all.
+type Held<T> = (std::collections::VecDeque<(String, usize)>, HashMap<String, T>, usize);
+
+impl<T: Clone> Memo<T> {
+    pub(crate) fn get(&self, key: &str) -> Option<T> {
+        self.held.lock().unwrap().1.get(key).cloned()
+    }
+
+    pub(crate) fn put(&self, key: String, value: T, bytes: usize) {
+        let mut held = self.held.lock().unwrap();
+        let (order, map, used) = &mut *held;
+        if bytes > self.budget || map.insert(key.clone(), value).is_some() {
+            return;
+        }
+        *used += bytes;
+        order.push_back((key, bytes));
+        while *used > self.budget {
+            let (old, n) = order.pop_front().expect("held bytes have entries");
+            map.remove(&old);
+            *used -= n;
+        }
     }
 }

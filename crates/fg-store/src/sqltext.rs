@@ -15,6 +15,7 @@ use datafusion::sql::sqlparser::ast::{
 };
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::keywords::Keyword;
+use datafusion::sql::sqlparser::parser::Parser;
 use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer, Word};
 use fg_model::{Error, Result};
 use futures::future::BoxFuture;
@@ -71,6 +72,18 @@ fn literal(v: &Value) -> Token {
 
 fn keyword(t: &Token, k: Keyword) -> bool {
     matches!(t, Token::Word(w) if w.keyword == k)
+}
+
+/// `sql` with `params` bound, parsed and rendered back: a view's identity, so whitespace, comments
+/// and keyword case never change it.
+pub fn canonical(sql: &str, params: &Params) -> Result<String> {
+    let bad = |e: &dyn std::fmt::Display| Error::Invalid(format!("view {sql:?}: {e}"));
+    let text = rewrite(sql, params)?;
+    let parsed = Parser::parse_sql(&GenericDialect {}, &text).map_err(|e| bad(&e))?;
+    match &parsed[..] {
+        [one] => Ok(one.to_string()),
+        _ => Err(bad(&"one statement expected")),
+    }
 }
 
 /// Rewrites version clauses and binds `params`.

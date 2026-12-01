@@ -25,7 +25,7 @@ use lance::deps::datafusion;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-pub use crate::sqltext::{Params, rewrite};
+pub use crate::sqltext::{Params, canonical, rewrite};
 
 /// User tables by name, as `name` or `name@version`.
 #[derive(Debug)]

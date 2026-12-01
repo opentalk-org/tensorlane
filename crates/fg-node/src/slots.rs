@@ -359,6 +359,14 @@ impl CallStream {
         }
     }
 
+    /// Completes once an actor stream's process exited, whether or not the stream noticed.
+    pub(crate) async fn exited(&self) {
+        match self.tag.as_ref().filter(|_| self.actor) {
+            Some(tag) => tag.exited().await,
+            None => std::future::pending().await,
+        }
+    }
+
     /// Gives up on an unfinished call, as at its timeout: the slot replaces its worker before its
     /// next call, since a sync worker stuck in the call would hold up every later one. The other
     /// calls open on that worker fail as transient.
