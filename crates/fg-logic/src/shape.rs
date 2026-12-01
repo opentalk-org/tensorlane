@@ -205,6 +205,13 @@ fn no_result(g: &GraphSpec, table: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether column types `a` and `b` read as one type (`fg_store::schema::widen`'s scalar rules):
+/// equal, one null, or both numbers.
+fn widens(a: &str, b: &str) -> bool {
+    let number = |t: &str| t.starts_with("Int") || t.starts_with("UInt") || t.starts_with("Float");
+    a == b || a == "Null" || b == "Null" || (number(a) && number(b))
+}
+
 /// Writers of one table must agree on column types, and no table may copy itself.
 pub fn writers(g: &GraphSpec, facts: &Facts) -> Result<(), PlanError> {
     let mut sources: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -218,7 +225,7 @@ pub fn writers(g: &GraphSpec, facts: &Facts) -> Result<(), PlanError> {
         let cols = srcs.iter().flat_map(|s| facts.schemas.get(*s).into_iter().flatten().map(move |c| (s, c)));
         for (s, (c, t)) in cols {
             let (first, ty) = *types.entry(c).or_insert((s, t));
-            if ty != t.as_str() {
+            if !widens(ty, t) {
                 let (table, column, writers) = (table.to_string(), c.clone(), format!("{first} and {s}"));
                 return Err(PlanError::WriterTypes { table, column, writers });
             }

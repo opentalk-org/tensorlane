@@ -93,7 +93,6 @@ impl Reuse {
             let files = lease.state.files.iter().filter(|l| l.table_id == spec.over && l.retired.is_none());
             files.filter(|l| l.id == l.fragment).any(|l| l.id == *f)
         };
-        self.covered.retain(|f, _| live(f));
         let olds: BTreeSet<u64> = self.covered.values().map(|c| c.0).filter(|v| *v < now).collect();
         for old in olds {
             let diff = fg_store::tables::version_diff(store, spec.over, old, now).await?;
@@ -102,6 +101,7 @@ impl Reuse {
             self.voids.extend(gone.map(|d| PosRange::children(under(spec.rank, d.1))));
             self.moved(old, &diff.moved);
         }
+        self.covered.retain(|f, _| live(f)); // after the diffs: a retired fragment's parents are deleted
         self.seen = self.skips();
         Ok(self)
     }

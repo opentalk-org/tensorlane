@@ -27,7 +27,7 @@ fn costly(g: &mut GraphSpec, f: &mut Facts, cost: bool) {
 #[test]
 fn shape_refusal_rules() {
     type Change = fn(&mut GraphSpec, &mut RunOptions, &mut Facts);
-    let cases: [(Change, &str); 13] = [
+    let cases: [(Change, &str); 14] = [
         (|_, o, _| o.keep = vec!["double".into()], ""),
         (|_, o, _| (o.keep, o.refresh) = (vec!["double".into()], vec!["double".into()]), "op double is both"),
         (|_, o, _| o.keep = vec!["nope".into()], "keep names op nope"),
@@ -50,6 +50,13 @@ fn shape_refusal_rules() {
         (|g, _, _| g.write("y", "t"), "written by writers"),
         (|g, _, f| costly(g, f, true), "op cost batches by cost column n"),
         (|g, _, f| costly(g, f, false), "the writers t and u of m"),
+        (
+            |g, _, f| {
+                costly(g, f, false);
+                f.schemas.insert("u".into(), vec![("x".into(), "Float64".into())]); // int and float widen
+            },
+            "",
+        ),
         (|g, _, _| [("a", "b"), ("b", "a")].iter().for_each(|(t, s)| g.write(t, s)), "table a copies itself"),
     ];
     for (i, (change, want)) in cases.iter().enumerate() {
