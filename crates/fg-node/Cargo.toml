@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+rayon.workspace = true
 fg-model.workspace = true
 fg-logic.workspace = true
 fg-link.workspace = true

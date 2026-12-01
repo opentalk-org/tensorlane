@@ -218,10 +218,10 @@ fn tag(t: &DataType) -> Result<String> {
     })
 }
 
-/// The hash of each value of `col` (see the module doc); a long column in parallel parts.
+/// The hash of each value of `col` (see the module doc), in parallel parts of 1,024 rows.
 pub fn value_keys(col: &dyn Array) -> Result<Vec<Key>> {
     use rayon::prelude::*;
-    const PART: usize = 1 << 16;
+    const PART: usize = 1 << 10;
     if col.len() <= PART {
         return keys_of(col);
     }

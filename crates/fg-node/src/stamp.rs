@@ -89,7 +89,12 @@ pub(crate) fn cell_keys(
     });
     let args: Vec<Vec<Key>> = args.collect::<Result<_>>()?;
     let row = |r: usize| args.iter().map(|a| a[r]).chain(streams.iter().copied()).collect::<Vec<Key>>();
-    Ok((0..batch.num_rows()).map(|r| keys::cell_key(op_key, constants, &row(r))).collect())
+    use rayon::prelude::*; // a long batch's rows keyed on every core; a short one stays on this thread
+    let key = |r: usize| keys::cell_key(op_key, constants, &row(r));
+    Ok(match batch.num_rows() {
+        n if n < 2048 => (0..n).map(key).collect(),
+        n => (0..n).into_par_iter().with_min_len(1024).map(key).collect(),
+    })
 }
 
 /// The argument batch of a call over `rows` of `batch`; each argument keeps its column's field
