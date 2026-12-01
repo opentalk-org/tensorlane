@@ -108,7 +108,7 @@ pub enum Round {
     Now,
 }
 
-/// Sent just before `Part{seq}`. Body (`formats::ids_schema`): the part's `_id` hashes, sorted
+/// Sent just before `Part{seq}`. Body (`ids::ids_schema`): the part's `_id` hashes, sorted
 /// and deduplicated; `probed` is the version of the `_id` runs the writer probed.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Ids {

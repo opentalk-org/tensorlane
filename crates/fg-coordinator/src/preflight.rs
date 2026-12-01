@@ -9,7 +9,7 @@
 //!
 //! Admission, before any stream of a TCP link: its token (`admit`).
 
-use fg_logic::ir::{GraphSpec, Param};
+use fg_logic::ir::{GraphSpec, Node, Param};
 use fg_model::rpc::WorkerDef;
 use std::collections::BTreeSet;
 
@@ -96,6 +96,36 @@ fn secrets<'a>(p: &'a Param, out: &mut BTreeSet<&'a str>) {
     }
 }
 
+/// The secrets a graph's ops take, as arguments or init arguments.
+fn used(graph: &GraphSpec) -> BTreeSet<&str> {
+    let mut out = BTreeSet::new();
+    for n in graph.nodes.values() {
+        let init = match n {
+            Node::Column { op, .. }
+            | Node::Value { op, .. }
+            | Node::Rows { op, .. }
+            | Node::Actor { op, .. } => Some(&op.init),
+            Node::Writer { .. } | Node::View { .. } => None,
+        };
+        n.params()
+            .values()
+            .chain(init.into_iter().flat_map(|i| i.values()))
+            .for_each(|p| secrets(p, &mut out));
+    }
+    out
+}
+
+impl crate::Shared {
+    /// The values of the secrets `graph` takes, for its leases (`LeaseState.secrets`).
+    pub(crate) async fn lease_secrets(&self, graph: &GraphSpec) -> fg_model::Result<Vec<(String, String)>> {
+        let used = used(graph);
+        if used.is_empty() {
+            return Ok(vec![]);
+        }
+        Ok(self.open_secrets().await?.into_iter().filter(|(name, _)| used.contains(name.as_str())).collect())
+    }
+}
+
 /// Every finding of one pass over the job.
 pub fn check(
     graph: &GraphSpec,
@@ -105,9 +135,7 @@ pub fn check(
     dir_exists: impl Fn(&str) -> bool,
 ) -> Vec<Finding> {
     let mut out = vec![];
-    let mut used = BTreeSet::new();
-    graph.nodes.values().flat_map(|n| n.params().values()).for_each(|p| secrets(p, &mut used));
-    for name in used.into_iter().filter(|n| !facts.secrets.contains(*n)) {
+    for name in used(graph).into_iter().filter(|n| !facts.secrets.contains(*n)) {
         out.push(Finding::Fail(format!(
             "secret {name:?} is not set, or does not open with this cluster's key"
         )));

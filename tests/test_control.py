@@ -46,7 +46,8 @@ def tmpdir_of(x: int) -> str:
 
 
 def fg_cli(p, *args: str, check: bool = True, stdin: str | None = None) -> subprocess.CompletedProcess:
-    env = {**os.environ, "FG_PROJECT": p.name}
+    where = {"FG_CLUSTER": p._cluster} if p._cluster else {"FG_STORE": p._store}  # where `p` is
+    env = {**os.environ, "FG_PROJECT": p.name, **where}
     out = subprocess.run(
         ["fg", *args], env=env, capture_output=True, text=True, timeout=120, input=stdin, check=False
     )

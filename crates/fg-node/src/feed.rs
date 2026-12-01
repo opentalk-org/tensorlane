@@ -328,7 +328,7 @@ pub(crate) fn feed(
     tokio::spawn(async move {
         let mut cursor: Option<Pos> = None;
         for (t, mut rows) in reads {
-            let mut left = limit; // `limit=` caps the rows read of each stored input
+            let mut left = if t == first { limit } else { usize::MAX }; // `limit=` caps root reads
             while left > 0
                 && let Some(read) = rows.next().await
             {

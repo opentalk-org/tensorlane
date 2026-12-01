@@ -9,7 +9,7 @@
 //!   (`serve_blobs`), answered as a node answers its peers.
 
 use crate::Shared;
-use arrow_array::{ArrayRef, BinaryArray, RecordBatch};
+use arrow_array::{Array, ArrayRef, BinaryArray, RecordBatch, cast::AsArray};
 use fg_link::Stream;
 use fg_logic::decide::{self, Decision};
 use fg_logic::ir::{GraphSpec, Name, Target};
@@ -91,6 +91,36 @@ pub(crate) enum Packs {
 }
 
 impl Shared {
+    /// `rows` with each blob cell (a `{hash, at}` column) that names no pack located among the
+    /// client packs, so a node reads it in one ranged GET.
+    pub(crate) async fn located(&self, rows: RecordBatch) -> Result<RecordBatch> {
+        let mut columns = rows.columns().to_vec();
+        for c in &mut columns {
+            let Some(s) = c.as_struct_opt().filter(|s| s.column_names() == ["hash", "at"]) else { continue };
+            let (hashes, ats) = (s.column(0).as_string::<i32>(), s.column(1).as_fixed_size_binary());
+            let missing: Vec<&str> = (0..s.len())
+                .filter(|i| ats.is_null(*i) && hashes.is_valid(*i))
+                .map(|i| hashes.value(i))
+                .collect();
+            let mut found = self.blobs_in(&missing, Packs::Client).await?.into_iter();
+            let mut at = arrow_array::builder::FixedSizeBinaryBuilder::with_capacity(s.len(), 16);
+            for i in 0..s.len() {
+                let a = match (ats.is_valid(i), hashes.is_valid(i)) {
+                    (true, _) => Some(ats.value(i).try_into().expect("16 bytes")),
+                    (false, true) => found.next().flatten(),
+                    (false, false) => None,
+                };
+                match a {
+                    Some(a) => at.append_value(a)?,
+                    None => at.append_null(),
+                }
+            }
+            let parts: Vec<arrow_array::ArrayRef> = vec![s.column(0).clone(), Arc::new(at.finish())];
+            *c = Arc::new(arrow_array::StructArray::try_new(s.fields().clone(), parts, s.nulls().cloned())?);
+        }
+        Ok(RecordBatch::try_new(rows.schema(), columns)?)
+    }
+
     /// Where each of `hashes` sits among `packs`, newest first: one pack scan and one lookup for
     /// those not remembered.
     pub(crate) async fn blobs_in(&self, hashes: &[&str], packs: Packs) -> Result<Vec<Option<[u8; 16]>>> {

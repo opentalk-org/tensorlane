@@ -27,6 +27,7 @@ pub mod publish;
 mod range;
 mod records;
 mod serve;
+mod sink;
 mod spill;
 mod stamp;
 mod tmpdir;

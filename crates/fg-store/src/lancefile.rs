@@ -11,6 +11,7 @@ use arrow_schema::Schema;
 use fg_model::Result;
 use fg_model::ids::TableId;
 use futures::TryStreamExt;
+use lance::dataset::builder::DatasetBuilder;
 use lance::deps::datafusion::arrow::compute::concat_batches;
 use lance::table::format::Fragment;
 use lance::table::format::{IndexMetadata, Manifest, Transaction};
@@ -25,7 +26,7 @@ use lance_io::utils::CachedFileSize;
 use lance_table::io::commit::{CommitError, CommitHandler, ConditionalPutCommitHandler};
 use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme, ManifestWriter};
 use lance_table::io::deletion::read_deletion_file;
-use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use std::sync::Arc;
 

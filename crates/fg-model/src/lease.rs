@@ -25,8 +25,9 @@ pub struct Lease {
     pub blocks: Range<i64>,
     /// The generation's first file-id block.
     pub ids: Range<u64>,
-    /// `fg.errors` and its `[block, i]` block for this gen's failure records (persisted first).
-    pub errors: Option<(TableId, i64)>,
+    /// The system datasets this gen writes records to (`fg.errors`, `fg.calls`): name, table and
+    /// a `[block, i]` block of it, persisted first.
+    pub system: Vec<(String, TableId, i64)>,
     pub region: Region,
     pub options: LeaseOptions,
     pub inputs: Vec<LiveInput>,
@@ -37,7 +38,7 @@ pub struct Lease {
 impl Lease {
     /// A lease with no catalog state, followers, region, options, live inputs or environment.
     pub fn new(job: JobId, generation: GenId, table: TableId, work: Work, ids: Range<u64>) -> Lease {
-        let (heads, lance, state, followers, blocks, errors, region, options, inputs, env, ttl_ms) =
+        let (heads, lance, state, followers, blocks, system, region, options, inputs, env, ttl_ms) =
             Default::default();
         Lease {
             job,
@@ -50,7 +51,7 @@ impl Lease {
             followers,
             blocks,
             ids,
-            errors,
+            system,
             region,
             options,
             inputs,
@@ -134,6 +135,10 @@ pub struct LeaseState {
     /// The tables placed in a store of their own (`store=`), with its location.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stores: Vec<(TableId, String)>,
+    /// The `fg.secret(name)` values the lease's ops take, opened by the coordinator: they cross the
+    /// link and live in node memory only, never in a store, a record or a key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<(String, String)>,
 }
 
 /// A chain's restart point: decide's `From(from)`; `links` are its stored links `k >= from - 1`.

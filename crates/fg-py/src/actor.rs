@@ -151,7 +151,8 @@ impl ActorReply {
     #[pyo3(signature = (timeout=None))]
     fn result(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<PyArrowType<RecordBatch>> {
         let wait = Duration::from_secs_f64(timeout.unwrap_or(f64::MAX / 4.0).clamp(0.0, 1e9));
-        let msg = match block(py, tokio::time::timeout(wait, self.reply.clone())) {
+        let reply = self.reply.clone();
+        let msg = match block(py, async move { tokio::time::timeout(wait, reply).await }) {
             Err(_) => return Err(PyTimeoutError::new_err("the actor call is still running")),
             Ok(got) => got.map_err(FieldgraphError::new_err)?,
         };

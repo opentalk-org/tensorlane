@@ -56,12 +56,11 @@ def test_org_tokens_keep_organizations_apart(cluster, monkeypatch):
     job = a.run(t.y).wait(60)
     blob = a.sql("SELECT bundle FROM fg.jobs").to_pylist()[0]["bundle"]
     b = as_(monkeypatch, cluster, token(cluster, "--org", "other"), "data")
-    for attempt in (
-        lambda: b.sql("SELECT * FROM acme.data.t"),
-        lambda: b.job(job.id).wait(1),
-        lambda: b.get(blob),
-    ):
-        with pytest.raises(fg.PermissionDenied):
+    with pytest.raises(fg.PermissionDenied):
+        b.sql("SELECT * FROM acme.data.t").to_pylist()
+    # b's "data" is its organization's own project: a's job and blobs do not exist in it.
+    for attempt in (lambda: b.job(job.id).wait(1), lambda: b.get(blob)):
+        with pytest.raises(KeyError, match="not found"):
             attempt()
     assert b.sql("SELECT id FROM fg.jobs").to_pylist() == []
 
@@ -92,7 +91,7 @@ def test_table_write_token_owns_the_table(cluster, monkeypatch):
     again.table("t").append([{"id": "3", "x": 3}])  # the owning org's other token
     other = as_(monkeypatch, cluster, token(cluster, "--org", "other"), "shared")
     with pytest.raises(fg.PermissionDenied):
-        other.sql("SELECT * FROM acme.shared.t")
+        other.sql("SELECT * FROM acme.shared.t").to_pylist()
     assert again.sql("SELECT count(*) AS n FROM t").to_pylist() == [{"n": 3}]
 
 
@@ -104,7 +103,7 @@ def test_node_policy_decides_hosts_variables_and_op_versions(cluster, monkeypatc
     env = cluster.env("node-b", FG_STORE=cluster.store, FG_TOKEN=node_token, ALLOWED="yes", FORBIDDEN="no")
     cluster.procs["node-b"] = subprocess.Popen([FG, "node", "--connect", cluster.nodes, "--policy", str(policy)],
                                                env=env)  # fmt: skip
-    p = fg.project("pol", cluster=cluster.clients)
+    p = as_(monkeypatch, cluster, cluster.owner["secret"], "pol")  # the cluster now has tokens
     wait_until(
         lambda: p.sql("SELECT id FROM fg.nodes WHERE alive AND id = 'node-b'").to_pylist(), deadline=30
     )

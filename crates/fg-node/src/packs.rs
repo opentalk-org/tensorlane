@@ -5,7 +5,7 @@
 //! copies the refused parts' checkpoints to fresh packs and sends the parts again, in order,
 //! under the same seqs. Failure records go out the same way, as fragments of `fg.errors`.
 
-use super::Publisher;
+use super::{Entry, Publisher};
 use crate::serve::Puts;
 use arrow_array::builder::FixedSizeBinaryBuilder;
 use arrow_array::cast::AsArray;
@@ -36,18 +36,23 @@ pub(crate) fn data_file(id: FileId, f: FileRef) -> DataFile {
 }
 
 impl Publisher {
-    /// Writes the failure records buffered so far as one `fg.errors` fragment of the next part,
-    /// its rows at the next positions of the lease's block.
+    /// Writes the records buffered so far (failure records, or call records) as one fragment of
+    /// `errors_to`'s dataset, its rows at the next positions of the lease's block of it: a file of
+    /// the next part when it is this publisher's table (`fg.calls`), else one of its `errors`.
     pub async fn write_errors(&mut self, store: &Store) -> Result<()> {
         let Some(first) = self.errors.first() else { return Ok(()) };
         let records = concat_batches(&first.schema(), &std::mem::take(&mut self.errors))?;
-        let no_block = || Error::Invalid("rows failed, but the lease names no fg.errors block".into());
-        let (job, t, at) = self.errors_to.ok_or_else(no_block)?;
-        let rows = fg_store::system::error_rows(&records, job, at)?;
-        let id = self.room(rows.get_array_memory_size() as u64).await?;
-        let f = fg_store::tables::write_fragment(store, t, id, &rows).await?;
-        self.errors_to = Some((job, t, (at.0, at.1 + rows.num_rows() as i64)));
-        self.next.errors.push(data_file(id, f));
+        let no_block = || Error::Invalid("records, but the lease names no block of their dataset".into());
+        let (name, job, t, at) = self.errors_to.ok_or_else(no_block)?;
+        let rows = fg_store::system::dataset_rows(name, &records, job, at)?;
+        let (id, own, store) =
+            (self.room(rows.get_array_memory_size() as u64).await?, t == self.table(), store.clone());
+        self.errors_to = Some((name, job, t, (at.0, at.1 + rows.num_rows() as i64)));
+        let write = async move {
+            let f = data_file(id, fg_store::tables::write_fragment(&store, t, id, &rows).await?);
+            Ok(if own { Entry::File(f) } else { Entry::Record(f) })
+        };
+        self.writing.push((id, tokio::spawn(write)));
         Ok(())
     }
 

@@ -231,9 +231,51 @@ impl Shared {
 
     /// The files the system leases among `gens` replace, each with its table: the compacted
     /// fragments and every cell run on them, at the table's head.
-    /// The compactions among `gens` that must yield: STUB (red).
-    pub(crate) async fn yields(&self, _gens: &[(fg_model::ids::GenId, TableId)]) -> Result<Vec<JobId>> {
-        Ok(vec![])
+    /// The jobs of the compactions among `gens` that must yield, their parts dropped: a user lease
+    /// on their table covers one of their fragments (it was granted while they ran), or the files on
+    /// their fragments changed since their lease. Rescheduled when that lease ends.
+    pub(crate) async fn yields(&self, gens: &[(fg_model::ids::GenId, TableId)]) -> Vec<JobId> {
+        let mut compacting = vec![];
+        {
+            let fleet = self.fleet.lock().unwrap();
+            let users: Vec<&Lease> = fleet
+                .leases
+                .values()
+                .map(|h| &h.lease)
+                .chain(fleet.waiting.iter().flatten())
+                .filter(|l| matches!(l.work, Work::Graph(_)))
+                .collect();
+            for (g, _) in gens {
+                let Some(l) = fleet.leases.get(g).map(|h| &h.lease) else { continue };
+                let Work::System(SystemOp::Compact { fragments }) = &l.work else { continue };
+                let on = |u: &&&Lease| {
+                    u.table == l.table
+                        && u.region.fragments.as_ref().is_none_or(|f| f.iter().any(|f| fragments.contains(f)))
+                };
+                let read: BTreeSet<FileId> =
+                    l.state.files.iter().filter(|f| fragments.contains(&f.fragment)).map(|f| f.id).collect();
+                compacting.push((l.job, l.table, fragments.clone(), read, users.iter().any(|u| on(&u))));
+            }
+        }
+        let mut out = vec![];
+        for (job, t, fragments, read, covered) in compacting {
+            // A catalog error yields too: committing unchecked could retire cells it never rewrote.
+            let head = self.catalog.head(t).await.map(|h| h.unwrap_or(0));
+            let files = match head {
+                Ok(h) => self.catalog.files(t, h).await,
+                Err(e) => Err(e),
+            };
+            let now = files.map(|fs| {
+                fs.into_iter()
+                    .filter(|f| fragments.contains(&f.fragment))
+                    .map(|f| f.id)
+                    .collect::<BTreeSet<_>>()
+            });
+            if covered || now.ok() != Some(read) {
+                out.push(job);
+            }
+        }
+        out
     }
 
     pub(crate) async fn retired(

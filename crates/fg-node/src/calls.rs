@@ -274,3 +274,46 @@ pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<ChainCall>> {
     }
     Ok(calls)
 }
+
+/// Turns each `fg.secret(name)` argument (and init argument) into a constant of its value from the
+/// lease. The value's field is marked `fg.secret`, so call records name the secret, not its value;
+/// a constant never enters a key.
+pub(crate) fn open_secrets(graph: &mut fg_logic::ir::GraphSpec, values: &[(String, String)]) -> Result<()> {
+    fn open(p: &mut Param, values: &[(String, String)]) -> Result<()> {
+        match p {
+            Param::Secret(name) => {
+                let value =
+                    values.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str()).ok_or_else(|| {
+                        Error::Invalid(format!(
+                            "secret {name:?} is not set, or does not open with this cluster's key"
+                        ))
+                    })?;
+                let hash = Key::derive(fg_model::ids::Domain::Cell, &[b"secret", name.as_bytes()]);
+                *p = Param::Constant { hash, value: secret_constant(name, value)? };
+            }
+            Param::List(ps) => ps.iter_mut().try_for_each(|p| open(p, values))?,
+            Param::Map(ps) => ps.values_mut().try_for_each(|p| open(p, values))?,
+            _ => {}
+        }
+        Ok(())
+    }
+    for node in graph.nodes.values_mut() {
+        if let IrNode::Column { op, params, .. }
+        | IrNode::Value { op, params, .. }
+        | IrNode::Rows { op, params, .. }
+        | IrNode::Actor { op, params, .. } = node
+        {
+            params.values_mut().chain(op.init.values_mut()).try_for_each(|p| open(p, values))?;
+        }
+    }
+    Ok(())
+}
+
+/// A secret's one-row utf8 column, as a constant's IPC in hex (K11), its field marked `fg.secret`.
+fn secret_constant(name: &str, value: &str) -> Result<String> {
+    let meta = [(crate::records::SECRET.to_owned(), name.to_owned())].into();
+    let field = arrow_schema::Field::new("value", arrow_schema::DataType::Utf8, true).with_metadata(meta);
+    let column: arrow_array::ArrayRef = Arc::new(arrow_array::StringArray::from(vec![value]));
+    let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![column])?;
+    Ok(crate::bucket::ipc(&batch)?.iter().map(|b| format!("{b:02x}")).collect())
+}

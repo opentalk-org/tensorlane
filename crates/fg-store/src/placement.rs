@@ -115,17 +115,24 @@ impl ObjectStore for Router {
 pub async fn open(location: &str) -> Result<Arc<dyn ObjectStore>> {
     let bad =
         |e: &dyn std::fmt::Display| Error::Invalid(format!("store {location} cannot hold a table: {e}"));
-    let inner: Arc<dyn ObjectStore> = match location.split_once("://") {
-        Some(_) => Store::connect(location, &[])?.router.home.clone(),
-        None => {
-            std::fs::create_dir_all(location).map_err(|e| bad(&e))?;
-            Arc::new(object_store::local::LocalFileSystem::new_with_prefix(location).map_err(|e| bad(&e))?)
-        }
-    };
+    let inner = connect(location).map_err(|e| bad(&e))?;
     let probe = Path::from("_fg_probe");
     inner.put(&probe, PutPayload::from_static(b"fg")).await.map_err(|e| bad(&e))?;
     inner.delete(&probe).await.map_err(|e| bad(&e))?;
     Ok(inner)
+}
+
+/// The store at `location`, with no request: one that is down fails only the reads and writes of
+/// its tables, not the opening of the project.
+fn connect(location: &str) -> Result<Arc<dyn ObjectStore>> {
+    match location.split_once("://") {
+        Some(_) => Ok(Store::connect(location, &[])?.router.home.clone()),
+        None => {
+            std::fs::create_dir_all(location).map_err(|e| Error::Invalid(e.to_string()))?;
+            let fs = object_store::local::LocalFileSystem::new_with_prefix(location);
+            Ok(Arc::new(fs.map_err(|e| Error::Invalid(e.to_string()))?))
+        }
+    }
 }
 
 /// Places table `t` in the store at `location`: copies its objects there from where they are now,
@@ -151,7 +158,7 @@ pub async fn place(store: &Store, catalog: &Catalog, t: TableId, location: &str)
     Ok(())
 }
 
-/// Routes every placed table of `catalog` to its store, as at open.
+/// Routes every placed table of `catalog` to its store, as at open (no request).
 pub async fn load(store: &Store, catalog: &Catalog) -> Result<()> {
     for table in catalog.tables().await? {
         if let Some(location) = &table.store {
@@ -165,7 +172,7 @@ pub async fn load(store: &Store, catalog: &Catalog) -> Result<()> {
 pub async fn route(store: &Store, t: TableId, location: &str) -> Result<()> {
     let known = store.router.routes.read().unwrap().get(&t.0).is_some_and(|r| r.0 == location);
     if !known {
-        store.router.set(t, location, open(location).await?);
+        store.router.set(t, location, connect(location)?);
     }
     Ok(())
 }

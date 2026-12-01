@@ -47,6 +47,8 @@ pub enum Event {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Count {
     pub done: u64,
+    /// Cells whose value is a hit: an entry referring to another run's.
+    pub cached: u64,
     pub failed: u64,
 }
 
@@ -178,12 +180,6 @@ pub(crate) struct Target {
 }
 
 impl Shared {
-    /// `fg.errors` and a fresh block of it, for a new gen's failure records (`Lease::errors`).
-    pub(crate) async fn errors_block(&self) -> Result<Option<(TableId, i64)>> {
-        let t = system::errors_table(&self.catalog).await?;
-        Ok(Some((t, self.blocks.block(t).await?)))
-    }
-
     /// Plans `ir`, records the job and its recipes, and grants a lease per output table coverage
     /// lacks. A job with nothing to compute ends at once and skips preflight (it needs no worker).
     pub(crate) async fn submit(self: &Arc<Self>, submit: &Submit) -> Result<JobId, ControlError> {
@@ -256,7 +252,7 @@ impl Shared {
     /// Fails a job that cannot run, before it has a lease.
     async fn preflight(&self, graph: &fg_logic::ir::GraphSpec, workers: &[WorkerDef]) -> Result<()> {
         let nodes = self.fleet.lock().unwrap().capacities();
-        let facts = preflight::Facts { secrets: self.open_secrets().await?, nodes };
+        let facts = preflight::Facts { secrets: self.open_secrets().await?.into_keys().collect(), nodes };
         let dir = |d: &str| std::path::Path::new(d).is_dir();
         let findings = preflight::check(graph, workers, &facts, crate::leases::VERSION, dir);
         preflight::failures(&findings).map_or(Ok(()), |why| Err(Error::Invalid(why)))
@@ -313,8 +309,7 @@ impl Shared {
                     if !current.iter().any(|r| same(&r)) {
                         let op = facts::ops(submit, record.id).into_iter().find(|o| o.op_key == *op_key);
                         self.define(t, column, (*op_key, *recipe), args, record.id, op).await?;
-                        // Its metadata-only version holds the same rows, and the store holds its manifest.
-                        let head = self.catalog.head(t).await?;
+                        let head = self.catalog.head(t).await?; // same rows; its manifest is held
                         heads.iter_mut().filter(|h| h.1 == t && h.2.is_some()).for_each(|h| h.2 = head);
                     }
                 }
@@ -337,9 +332,11 @@ impl Shared {
                 {
                     continue;
                 }
-                // A per-row lease names its fragments, so an idle node can steal some.
+                // A per-row lease names its fragments, so an idle node can steal some; a `limit=`
+                // lease reads one prefix, so it stays whole.
                 let live = |f: &&File| f.column_name.is_none() && f.retired.is_none();
-                fragments = Some(files.iter().filter(live).map(|f| f.id).collect());
+                let ids = files.iter().filter(live).map(|f| f.id).collect();
+                fragments = submit.options.limit.is_none().then_some(ids);
             }
             let (generation, mut ids) = (self.blocks.generation().await?, IdGrant::default());
             let first = self.blocks.ids(&mut ids).await?;
@@ -359,13 +356,14 @@ impl Shared {
             let ir = LeaseIr { graph: plan.graph.clone(), run: names, read: vec![] }.encode();
             let mut lease = Lease::new(job, generation, t, Work::Graph(ir), first);
             (lease.heads, lease.blocks, lease.region.session) = (heads.clone(), block..block + 1, ticket);
-            lease.errors = self.errors_block().await?;
+            lease.system = self.system_blocks().await?;
             lease.lance = facts::lance(&self.catalog, &heads).await?;
             let columns = columns.unwrap_or_default();
             lease.state = facts::lease_state(&self.catalog, t, &heads, &columns, &op_keys).await?;
             (lease.ttl_ms, lease.env, lease.inputs) = (self.config.lease_ttl.as_millis() as u64, env, inputs);
             lease.options = options;
             lease.state.chains = crate::chains::starts(self, &lease, &op_keys).await?;
+            lease.state.secrets = self.lease_secrets(&plan.graph).await?;
             lease.region.fragments = fragments.filter(|_| n == 1 && !submit.options.follow);
             grants.push(self.ranks(lease, ids, n).await?);
         }

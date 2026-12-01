@@ -42,7 +42,7 @@ use intake::{Answer, Intake, Pending, Refusal};
 pub use jobs::ControlError;
 use jobs::{Count, Event, Jobs};
 use round::{Flight, Locks, Trigger};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
@@ -91,6 +91,7 @@ pub(crate) struct Shared {
     intake: Mutex<Intake>,
     flight: Mutex<Flight>,
     runs: Mutex<HashMap<JobId, Run>>,
+    ended: Mutex<VecDeque<(JobId, RecordBatch)>>,
     /// The columns running jobs define: `(table, column) → (job, op key)`.
     claims: Mutex<HashMap<(TableId, String), (JobId, Key)>>,
     /// Client writer gens and their tags, while their publish streams are open.
@@ -140,6 +141,7 @@ impl Coordinator {
             intake: Mutex::default(),
             flight: Mutex::default(),
             runs: Mutex::default(),
+            ended: Mutex::default(),
             claims: Mutex::default(),
             writers: Mutex::default(),
             locks: Locks::default(),
@@ -274,7 +276,7 @@ async fn watch(s: Weak<Shared>) {
         let Some(s) = s.upgrade().filter(|s| !s.closed.load(Relaxed)) else { return };
         let lost = s.fleet.lock().unwrap().silence(Instant::now(), s.config.lease_ttl);
         // Fails only with the catalog; the next beat writes the stale rows again.
-        let _ = server::list_nodes(&s).await;
+        let _ = metrics::list_nodes(&s).await;
         for g in &lost {
             s.fence(*g, fence::Why::Lost).await;
         }
@@ -374,36 +376,5 @@ impl Shared {
         };
         let _lock = self.locks.lock([t]).await;
         fg_store::placement::place(&self.store, &self.catalog, t, location).await
-    }
-
-    pub(crate) async fn fail(&self, job: JobId, why: String) {
-        self.refuse_writer(job, &why).await;
-        self.stop(job, Event::Fail(why)).await;
-    }
-
-    /// Fences the job's generations (once each, no frontier) and ends it.
-    pub(crate) async fn stop(&self, job: JobId, event: Event) {
-        let gens = self.intake.lock().unwrap().gens_of(job);
-        for g in gens {
-            self.fence(g, fence::Why::Cancel).await;
-            self.intake.lock().unwrap().end(g, BTreeMap::new());
-        }
-        self.finish(job, event).await;
-    }
-
-    /// Records the job's terminal state; `wait` reports a record that could not be stored.
-    pub(crate) async fn finish(&self, job: JobId, event: Event) {
-        let Some(run) = self.runs.lock().unwrap().remove(&job) else { return };
-        self.claims.lock().unwrap().retain(|_, (j, _)| *j != job);
-        let state = jobs::next(self.jobs.state(job).unwrap_or(JobState::Running), &event);
-        let reason = match &event {
-            Event::Fail(why) => Some(why.clone()),
-            _ => None,
-        };
-        let finished = Some(jobs::now());
-        let record = fg_model::record::Job { status: state, finished, error: reason.clone(), ..run.record };
-        let stored = self.catalog.put_job(&record).await;
-        let state = self.jobs.settle(job, state, reason, stored);
-        self.notify(Notice { jobs: vec![(job, state)], ..Notice::default() });
     }
 }

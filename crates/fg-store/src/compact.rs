@@ -183,3 +183,34 @@ pub async fn rename_field(
     .await?
     .version)
 }
+
+/// Gives column `column` of `t` at Lance version `lance`, whose values are all null (stored as
+/// `Null`), the type `to` (with its metadata, such as a codec tag): the old field leaves the schema
+/// and a new one takes its place, read as null in the existing fragments (Lance's all-null column,
+/// metadata only). Returns the new Lance version.
+pub async fn retype(
+    store: &Store,
+    t: TableId,
+    lance: u64,
+    column: &str,
+    to: &arrow_schema::Field,
+) -> Result<u64> {
+    let m = store.manifest(t, lance).await?;
+    let at = m.schema.fields.iter().position(|f| f.name == column);
+    let at = at.ok_or_else(|| Error::NotFound(format!("column {column}")))?;
+    if m.schema.fields[at].data_type() != arrow_schema::DataType::Null {
+        return Err(Error::Invalid(format!(
+            "column {column} holds values; only an all-null column is retyped"
+        )));
+    }
+    let kept: Vec<&str> = m.schema.fields.iter().map(|f| f.name.as_str()).filter(|n| *n != column).collect();
+    let new = arrow_schema::Schema::new(vec![to.clone().with_name(column).with_nullable(true)]);
+    let mut schema = m.schema.project(&kept).ctx("schema")?.merge(&new).ctx("schema")?;
+    schema.try_set_field_id(Some(m.max_field_id())).ctx("schema")?;
+    let field = schema.fields.pop().expect("the merged field comes last");
+    schema.fields.insert(at, field);
+    let op = lance::dataset::transaction::Operation::Project { schema, preserves_nullability: true };
+    let base = object_store::path::Path::from(store.table_path(t));
+    let tx = lance::dataset::transaction::Transaction::new(m.version, op, None);
+    Ok(crate::lancefile::put_manifest(store, &base, tx, Some(&m), None, &[]).await?.version)
+}

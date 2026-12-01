@@ -44,10 +44,9 @@ pub struct CellRun {
 
 impl PartialEq for CellRun {
     fn eq(&self, o: &CellRun) -> bool {
-        let tag = |r: &CellRun| (r.fragment, r.column.clone(), r.op_key, r.recipe);
-        let entries = |r: &CellRun| (r.offsets.clone(), r.keys.clone(), r.failed.clone());
-        let values = |r: &CellRun| (r.values.to_data(), r.value_meta.clone());
-        tag(self) == tag(o) && entries(self) == entries(o) && values(self) == values(o)
+        let head = |r: &CellRun| (r.fragment, r.column.clone(), r.op_key, r.recipe, r.value_meta.clone());
+        let body = |r: &CellRun| (r.offsets.clone(), r.keys.clone(), r.failed.clone(), r.values.to_data());
+        head(self) == head(o) && body(self) == body(o)
     }
 }
 
@@ -127,33 +126,6 @@ impl CellRun {
         let (values, value_meta) = (batch.column(1).clone(), schema.field(1).metadata().clone());
         Ok(CellRun { fragment, column, op_key, recipe, offsets, keys, failed, values, value_meta })
     }
-}
-
-/// Row columns of user tables, typed once; `_rowaddr` (u64) and `__fg_weight` (i8) are never stored.
-pub fn row_column(name: &str) -> Option<DataType> {
-    let utf8 = DataType::Utf8;
-    Some(match name {
-        "_id" | "_job" | "_parent" | "_call" | "_source" | "__fg_type" => utf8,
-        "_pos" => crate::ids::pos_type(),
-        "__fg_h" => DataType::FixedSizeBinary(WIDTH as i32),
-        "_cursor" => {
-            let fields = [("table", utf8), ("version", DataType::UInt64), ("pass", DataType::UInt32)];
-            let fields = fields.into_iter().chain([("offset", DataType::UInt64)]);
-            DataType::Struct(fields.map(|(n, t)| Field::new(n, t, false)).collect())
-        }
-        "_rowaddr" => DataType::UInt64,
-        "__fg_weight" => DataType::Int8,
-        _ => return None,
-    })
-}
-
-/// The body of `Msg::Ids`: a part's `_id` hashes, sorted by `id`.
-pub fn ids_schema() -> Schema {
-    let pos = Field::new("pos", crate::ids::pos_type(), false);
-    let id = Field::new("id", DataType::FixedSizeBinary(WIDTH as i32), false);
-    let (file, row) =
-        (Field::new("file", DataType::UInt64, false), Field::new("row", DataType::UInt32, false));
-    Schema::new(vec![id, pos, file, row])
 }
 
 /// A blob column's `at` (O-D3): pack id u32 LE ‖ offset u48 LE ‖ length u48 LE.

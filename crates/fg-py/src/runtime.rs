@@ -337,6 +337,7 @@ impl Runtime {
     }
 
     fn done(&self, py: Python<'_>, rpc: Rpc, rows: Vec<RecordBatch>) -> PyResult<()> {
+        matches!(self.conn, Conn::Cluster(_)).then(|| crate::errors::cluster_store(&rpc)).transpose()?;
         block(py, self.client().rpc(rpc, rows)).py().map(drop)
     }
 

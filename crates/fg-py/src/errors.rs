@@ -77,6 +77,22 @@ pub(crate) fn table_options(d: &Bound<PyDict>) -> PyResult<TableOptions> {
     Ok(TableOptions { store, index, doc: item(d, "doc")?, disk_cache: item(d, "disk_cache")? })
 }
 
+/// A cluster's per-table store is one its nodes can open: a URL or an absolute path
+/// (definitions.md: relative local paths are rejected on a cluster).
+pub(crate) fn cluster_store(rpc: &fg_model::rpc::Rpc) -> PyResult<()> {
+    use fg_model::rpc::Rpc;
+    let (Rpc::Declare { options, .. } | Rpc::Define { options, .. } | Rpc::DefineWriter { options, .. }) = rpc
+    else {
+        return Ok(());
+    };
+    match options.store.as_deref() {
+        Some(s) if !s.contains("://") && !std::path::Path::new(s).is_absolute() => Err(PyValueError::new_err(
+            format!("store {s:?}: a relative path names nothing on the cluster's nodes; give a URL or an absolute path"),
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn run_options(d: &Bound<PyDict>) -> PyResult<RunOptions> {
     let list = |k| item::<Option<Vec<String>>>(d, k).map(Option::unwrap_or_default);
     let slices = item::<Option<Vec<Bound<PyDict>>>>(d, "slices")?.unwrap_or_default();

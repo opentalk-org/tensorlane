@@ -45,7 +45,6 @@ pub async fn plan(
     opts: &fg_model::rpc::RunOptions,
 ) -> Result<Plan, ControlError> {
     let mut graph = GraphSpec::decode(ir)?;
-    let selection = graph.select();
     let ctx = sql::context(store, catalog).await?;
     let mut facts = Facts::default();
     let mut names = BTreeSet::new();
@@ -93,6 +92,7 @@ pub async fn plan(
             *rank = Some(catalog.rank(*t, source).await?);
         }
     }
+    let selection = graph.select_stored(|t| heads.get(t).is_some_and(|h| h.1.is_some()));
     facts.outputs.extend(crate::options::expanded_by(catalog, &graph).await?);
     refuse::check(&graph, &selection, &facts)?;
     fg_logic::shape::check(&graph, &selection, opts, &facts)?;

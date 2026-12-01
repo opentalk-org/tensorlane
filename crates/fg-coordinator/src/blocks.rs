@@ -211,6 +211,18 @@ pub(crate) async fn drop_writers(cx: &crate::edits::Ctx<'_>, source: &str) -> Re
     Ok(())
 }
 
+impl crate::Shared {
+    /// `fg.errors` and `fg.calls`, each with a fresh block, for a new gen's records (`Lease::system`).
+    pub(crate) async fn system_blocks(&self) -> Result<Vec<(String, TableId, i64)>> {
+        let mut out = vec![];
+        for name in [fg_store::system::ERRORS, fg_store::system::CALLS] {
+            let t = fg_store::system::system_table(&self.catalog, name).await?;
+            out.push((name.to_owned(), t, self.blocks.block(t).await?));
+        }
+        Ok(out)
+    }
+}
+
 /// Commits catalog-only `edits` as a round, under the edited tables' locks: each table with data
 /// records them in a metadata-only version's manifest, so recovery replays them.
 pub(crate) async fn edit(

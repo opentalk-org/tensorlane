@@ -10,7 +10,7 @@ use crate::Ctx;
 use crate::catalog::{Advance, Catalog, RoundRecord, on};
 use crate::objstore::Store;
 use crate::reconcile::CatalogEdit;
-use crate::tables::{FileKind, FileRef, VERSION, deletions, write_fragment};
+use crate::tables::{FileKind, FileRef, VERSION, deletions, write_indexed};
 use crate::{cellrun_io, keep};
 use arrow_array::RecordBatch;
 use fg_model::formats::CellRun;
@@ -342,6 +342,8 @@ pub struct Reinsert {
     pub rows: RecordBatch,
     pub carry: Vec<Carry>,
     pub ids: Range<u64>,
+    /// The table's `index=` columns: the fragment carries their runs.
+    pub index: Vec<String>,
 }
 
 /// Returns the written files: the fragment, then one cell run per carried column. The carried
@@ -389,7 +391,8 @@ pub async fn reinsert(store: &Store, catalog: &Catalog, e: Reinsert) -> Result<V
             writes.push(async move { cellrun_io::write(store, t, id, &run).await });
         }
     }
-    let (data, runs) = futures::try_join!(write_fragment(store, t, fragment, &e.rows), try_join_all(writes))?;
+    let (data, runs) =
+        futures::try_join!(write_indexed(store, t, fragment, &e.rows, &e.index), try_join_all(writes))?;
     let written: Vec<FileRef> = std::iter::once(data).chain(runs).collect();
     let change = Change { table: t, files: written.clone(), deletes: e.delete, job: None };
     commit(store, catalog, &[change]).await?;

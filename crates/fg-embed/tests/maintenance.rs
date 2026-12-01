@@ -205,7 +205,8 @@ async fn system_ops_do_not_delay_user_leases() {
     let t = e.cat.table_id("t").await.unwrap().unwrap();
     let data = format!("tables/{}/data", t.0);
     e.s.faults.inject(Op::Get, &data, Action::Block);
-    e.p.rpc(Rpc::Append { table: "t".into() }, vec![rows(4 * AT, 4)]).await.unwrap();
+    let append = e.p.rpc(Rpc::Append { table: "t".into() }, vec![rows(4 * AT, 4)]);
+    tokio::time::timeout(DEADLINE, append).await.expect("an append never waits on a system op").unwrap();
     eventually(DEADLINE, async || e.s.faults.blocked() > 0).await;
     // A user job on `u` runs to the end meanwhile: the system lease holds no user slot.
     let job = e.p.run(&double("u")).await.unwrap();

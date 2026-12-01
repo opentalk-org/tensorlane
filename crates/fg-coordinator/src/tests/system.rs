@@ -1,8 +1,8 @@
 use super::*;
 use crate::leases::tests::coordinator;
 use arrow_array::{ArrayRef, Int64Array, ListArray, StringArray};
-use fg_model::rpc::{Rpc, TableOptions};
 use fg_model::ids::GenId;
+use fg_model::rpc::{Rpc, TableOptions};
 
 fn rows(from: i64) -> RecordBatch {
     let id: ArrayRef = Arc::new(StringArray::from_iter_values([format!("r{from}")]));
@@ -77,13 +77,13 @@ async fn a_compaction_yields_to_a_user_lease_granted_over_its_fragments() {
     let (_s, compaction) = lease(&n).await;
     let Work::System(SystemOp::Compact { fragments }) = &compaction.work else { panic!("{compaction:?}") };
     let gens = [(compaction.generation, t)];
-    assert!(c.0.yields(&gens).await.unwrap().is_empty(), "alone, it commits");
+    assert!(c.0.yields(&gens).await.is_empty(), "alone, it commits");
     // A user lease over one of its fragments, granted while it runs.
     let mut user = Lease::new(JobId(99), GenId(999), t, Work::Graph(vec![]), 0..0);
     user.region.fragments = Some(vec![fragments[0]]);
     c.0.grant_group(vec![user]).await;
     let _user = lease(&n).await;
-    assert_eq!(c.0.yields(&gens).await.unwrap(), [compaction.job], "it yields: its parts are dropped");
+    assert_eq!(c.0.yields(&gens).await, [compaction.job], "it yields: its parts are dropped");
     // Cancelled, not failed: once the user lease ends, the table is compacted again.
     c.0.stop(compaction.job, crate::jobs::Event::Cancel).await;
     c.0.release(compaction.generation).await;

@@ -16,12 +16,16 @@ use std::sync::Arc;
 /// A stage's call-site constants as `(parameter, text)`: what `fg.calls.args` holds.
 pub(crate) struct CallArgs(Vec<(String, String)>);
 
+/// The field metadata key of an opened `fg.secret(name)` constant: records show `secret:<name>`.
+pub(crate) const SECRET: &str = "fg.secret";
+
 impl CallArgs {
     pub(crate) fn of(params: &[(String, Param)]) -> CallArgs {
         let text = |p: &Param| match p {
-            Param::Constant { value, .. } => {
-                crate::stamp::constant(value).ok().and_then(|(_, a)| array_value_to_string(&a, 0).ok())
-            }
+            Param::Constant { value, .. } => match crate::stamp::constant(value).ok()? {
+                (meta, _) if meta.contains_key(SECRET) => Some(format!("secret:{}", meta[SECRET])),
+                (_, a) => array_value_to_string(&a, 0).ok(),
+            },
             _ => None,
         };
         CallArgs(params.iter().filter_map(|(k, p)| Some((k.clone(), text(p)?))).collect())

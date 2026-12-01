@@ -191,8 +191,9 @@ pub(crate) async fn run(s: &Arc<Shared>) {
         }
     };
     let unindexable = s.unindexable(&taken, &jobs).await;
+    let yielding = s.yields(&taken.iter().map(|(id, _)| *id).collect::<Vec<_>>()).await;
     for (i, (id, _)) in taken.iter().enumerate() {
-        if unindexable.iter().any(|u| u.0 == jobs[id]) {
+        if unindexable.iter().any(|u| u.0 == jobs[id]) || yielding.contains(&jobs[id]) {
             plan.keep[i] = 0;
         }
     }
@@ -210,6 +211,9 @@ pub(crate) async fn run(s: &Arc<Shared>) {
     }
     for (job, why) in plan.failed {
         s.fail(job, format!("validation: {why}")).await;
+    }
+    for job in yielding {
+        s.stop(job, crate::jobs::Event::Cancel).await;
     }
     let result = match kept.is_empty() {
         true => Ok(BTreeMap::new()),
@@ -366,8 +370,8 @@ async fn committed(
             let Some(run) = runs.get_mut(&jobs[&(*g, *t)]) else { continue };
             for c in parts.iter().flat_map(|p| &p.part.cells) {
                 let count = run.counts.entry(c.column.clone()).or_insert(Count::default());
-                count.done += c.rows - c.failed;
-                count.failed += c.failed;
+                count.done += c.rows.saturating_sub(c.failed + c.refs);
+                (count.cached, count.failed) = (count.cached + c.refs, count.failed + c.failed);
                 let (done, now) = (count.done, run.since.elapsed());
                 run.meters.entry(c.column.clone()).or_default().sample(now, done);
             }

@@ -270,7 +270,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         }
         Rpc::ProjectRm { .. } => later("removing projects", 2),
         Rpc::WorkerStop { .. } | Rpc::Upgrade { .. } => later("worker control and updates", 2),
-        Rpc::Progress { job } => rows(s.progress(job).into_iter().collect()),
+        Rpc::Progress { job } => rows(vec![s.progress(job)]),
         Rpc::Diagram { ir } => {
             let plan = crate::facts::plan(&s.store, &s.catalog, &s.facts, &ir, &Default::default()).await?;
             let tables = s.catalog.tables().await?.into_iter().map(|t| t.name).collect();
@@ -337,28 +337,6 @@ impl Shared {
             true => Ok(()),
             false => Err(Error::NotFound(format!("computed column {table}.{column}"))),
         }
-    }
-
-    /// `fg progress` rows of a running job, one per op; no rows once it ended.
-    fn progress(&self, job: JobId) -> Option<RecordBatch> {
-        let runs = self.runs.lock().unwrap();
-        let Some(run) = runs.get(&job) else { return Some(crate::metrics::rows(Default::default(), &[])) };
-        let (now, idle) = (run.since.elapsed(), crate::metrics::Meter::default());
-        let ops = run.ops.iter().map(|(column, op)| {
-            let (count, meter) =
-                (run.counts.get(column).copied().unwrap_or_default(), run.meters.get(column));
-            let meter = meter.unwrap_or(&idle);
-            let stalled = meter.stalled(now, std::time::Duration::ZERO, run.open > 0);
-            crate::metrics::Progress {
-                op,
-                done: count.done,
-                failed: count.failed,
-                total: None,
-                meter,
-                stalled,
-            }
-        });
-        Some(crate::metrics::rows(now, &ops.collect::<Vec<_>>()))
     }
 
     /// A job's state and why it failed, after waiting as `wait` says for a terminal state.

@@ -2,17 +2,20 @@
 //! into the next part of the table the current driver writes, rows go downstream, and a lease
 //! that writes several tables (a loop component) publishes one part per table together.
 
-use super::Event;
+use crate::engine::Event;
 use crate::feed::Queue;
 use crate::publish::Publisher;
-use arrow_array::RecordBatch;
-use fg_model::Result;
+use arrow_array::cast::AsArray;
+use arrow_array::{ArrayRef, FixedSizeBinaryArray, RecordBatch, UInt32Array, UInt64Array};
 use fg_model::formats::CellRun;
-use fg_model::ids::{FileId, Key, TableId};
+use fg_model::ids::ids_schema;
+use fg_model::ids::{FileId, Key, Pos, TableId};
 use fg_model::wire::{ChainRecord, LinkRecord, Msg, ParentRecord, Round, ValueRecord};
+use fg_model::{Error, Result};
 use fg_store::cellrun_io::Ref;
 use fg_store::objstore::Store;
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -22,14 +25,14 @@ pub(crate) struct Sink {
     /// The publisher of the table the current driver writes; its siblings publish the lease's
     /// other tables. Rows of a table another driver of the lease reads (`internal`) go to it
     /// (`routed`).
-    pub(super) publisher: Publisher,
-    pub(super) internal: BTreeSet<TableId>,
-    pub(super) routed: VecDeque<Event>,
+    pub(crate) publisher: Publisher,
+    pub(crate) internal: BTreeSet<TableId>,
+    pub(crate) routed: VecDeque<Event>,
     /// The followers' edge of the lease's table.
-    pub(super) out: (TableId, mpsc::Sender<Msg>),
-    pub(super) tick: tokio::time::Interval,
+    pub(crate) out: (TableId, mpsc::Sender<Msg>),
+    pub(crate) tick: tokio::time::Interval,
     /// The first input's fragments of a stealable lease, and the last one a driver started.
-    pub(super) fragments: Option<(TableId, Queue, Option<FileId>)>,
+    pub(crate) fragments: Option<(TableId, Queue, Option<FileId>)>,
     /// Set while an event holds a fragment's first batch: a driver that computes it later takes
     /// it and calls `started` once computed; else the fragment counts as started on delivery.
     pub(crate) starting: Option<Queue>,
@@ -56,7 +59,7 @@ impl Sink {
     }
 
     /// Sends what follows to the publisher of `table` (the lease's table when `None`).
-    pub(super) fn target(&mut self, table: Option<TableId>) {
+    pub(crate) fn target(&mut self, table: Option<TableId>) {
         let t = table.unwrap_or(self.out.0);
         if t == self.publisher.table() {
             return;
@@ -85,7 +88,7 @@ impl Sink {
 
     /// The fragment queue, when `ev` holds the first batch of a fragment of the first input: once
     /// the drivers took it, the feed may open the next fragment.
-    pub(super) fn started(&mut self, ev: &Event) -> Option<Queue> {
+    pub(crate) fn started(&mut self, ev: &Event) -> Option<Queue> {
         let (first, queue, last) = self.fragments.as_mut()?;
         let Msg::Rows { file, .. } = &ev.msg else { return None };
         (ev.table == *first && *last != Some(*file)).then(|| {
@@ -130,6 +133,17 @@ impl Sink {
     /// Failure records: `_id`, `column`, `error_type`, `message`, `traceback`.
     pub(crate) fn error(&mut self, batch: RecordBatch) {
         self.publisher.fail(batch)
+    }
+
+    /// Call records (`records::calls`), for the lease's `fg.calls` publisher.
+    pub(crate) fn call(&mut self, batch: RecordBatch) {
+        let calls = |p: &Publisher| p.errors_to.is_some_and(|e| e.0 == fg_store::system::CALLS);
+        match calls(&self.publisher) {
+            true => self.publisher.fail(batch),
+            false => {
+                self.publisher.siblings.iter_mut().filter(|p| calls(p)).for_each(|p| p.fail(batch.clone()))
+            }
+        }
     }
 
     /// Rows of `files` were read live: the next part depends on them.
@@ -201,4 +215,30 @@ impl Publisher {
         self.siblings = siblings;
         done
     }
+}
+
+/// An `_id` hash, its `_pos`, and its row in a fragment of the part.
+pub(crate) type Id = (Key, Pos, FileId, u32);
+
+/// The `Ids` body: `_id` hashes sorted, a row emitted twice kept once (emit dedupe). An `_id` at
+/// two positions fails, naming the id and both rows' parents (or positions) from `batches`.
+pub(crate) fn ids((mut rows, batches): (Vec<Id>, Vec<(FileId, RecordBatch)>)) -> Result<RecordBatch> {
+    rows.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    rows.dedup_by(|b, a| (a.0, &a.1) == (b.0, &b.1));
+    if let Some(w) = rows.windows(2).find(|w| w[0].0 == w[1].0) {
+        let text = |r: &Id, c: &str| {
+            let b = batches.iter().find(|b| b.0 == r.2).and_then(|b| b.1.column_by_name(c).cloned())?;
+            let b = lance::deps::datafusion::arrow::compute::cast(&b, &arrow_schema::DataType::Utf8).ok()?;
+            Some(b.as_string::<i32>().value(r.3 as usize).to_owned())
+        };
+        let by = |r: &Id| text(r, "_parent").map_or(format!("at {:?}", r.1.0), |p| format!("by parent {p}"));
+        let id = text(&w[0], "_id").unwrap_or_else(|| format!("{:?}", w[0].0));
+        return Err(Error::Invalid(format!("_id {id} written twice, {} and {}", by(&w[0]), by(&w[1]))));
+    }
+    let id = FixedSizeBinaryArray::try_from_sparse_iter_with_size(rows.iter().map(|r| Some(r.0.0)), 16)?;
+    let pos = Pos::to_arrow(&rows.iter().map(|r| r.1.clone()).collect::<Vec<_>>());
+    let file = UInt64Array::from_iter_values(rows.iter().map(|r| r.2.0));
+    let row = UInt32Array::from_iter_values(rows.iter().map(|r| r.3));
+    let columns: Vec<ArrayRef> = vec![Arc::new(id), Arc::new(pos), Arc::new(file), Arc::new(row)];
+    Ok(RecordBatch::try_new(Arc::new(ids_schema()), columns)?)
 }

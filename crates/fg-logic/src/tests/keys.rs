@@ -33,7 +33,7 @@ fn keys_match_golden_vectors_shared_with_python() {
 }
 
 /// Each golden argument column, as IPC streams in several encodings and chunkings, keys to the same
-/// vector; so does each batch's column sliced past its first row. A blob cell keys by its hash only.
+/// vector; so does each batch's column sliced past its first row. A blob cell keys by hash and name, not `at`.
 #[test]
 fn value_keys_ignore_encoding_layout_and_chunking() {
     let values = [golden("value"), golden("blob")].concat();

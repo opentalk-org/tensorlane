@@ -202,10 +202,10 @@ impl Node {
     }
 
     /// Serves peers: `edge/`, `blob/`, `actor/` and `rpc/` SQL.
-    pub async fn serve_data(self: Arc<Self>, peers: Listener) -> Result<()> {
-        *self.host.data.lock().unwrap() = peers.addr(); // `Hello.data`: start this before `serve`
+    pub fn serve_data(self: Arc<Self>, peers: Listener) -> impl Future<Output = Result<()>> + use<> {
+        *self.host.data.lock().unwrap() = peers.addr(); // `Hello.data`: call this before `serve`
         let host = self.host.clone();
-        crate::serve::serve(self, host, peers).await
+        crate::serve::serve(self, host, peers)
     }
 }
 

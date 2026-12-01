@@ -304,8 +304,7 @@ impl GraphSpec {
     /// The stored nodes reading `table` reads: its writers, view and stored columns.
     fn rows_of<'a>(&'a self, table: &'a str) -> impl Iterator<Item = &'a Name> {
         let unstored = |node: &Node| matches!(node, Node::Column { store: Store::Unstored, .. });
-        let stored = self.nodes.iter().filter(move |(n, node)| n.table() == Some(table) && !unstored(node));
-        stored.map(|(n, _)| n)
+        self.nodes.iter().filter(move |(n, node)| n.table() == Some(table) && !unstored(node)).map(|n| n.0)
     }
 
     /// The nodes of this graph that `name` reads. A view's inputs come from SQL planning. A column
@@ -346,9 +345,9 @@ impl GraphSpec {
         deps
     }
 
-    /// Targets run; unstored and unnamed prerequisites run for their consumers; unlisted stored producers
-    /// are read, not run, except inside a listed member's group (`view::expand_groups`).
-    pub fn select(&self) -> Selection {
+    /// Targets run with their unstored, unnamed and never `stored` prerequisites (a never stored
+    /// table's rows too); stored producers are read, except inside a listed member's group.
+    pub fn select_stored(&self, stored: impl Fn(&str) -> bool) -> Selection {
         let names = |t: &Target| match t {
             Target::Column { table, column } => {
                 vec![Name::Column { table: table.clone(), column: column.clone() }]
@@ -361,13 +360,15 @@ impl GraphSpec {
         let mut stack: Vec<Name> = listed.iter().cloned().collect();
         while let Some(name) = stack.pop() {
             let node = self.nodes.get(&name);
-            // An unnamed op output or `Table.of` view (a derived `_` name) runs with its consumer.
-            let unnamed = matches!(&name, Name::Rows(t) | Name::View(t) if t.starts_with('_'));
+            let unnamed = matches!(&name, Name::Rows(t) | Name::View(t) if t.starts_with('_') || !stored(t));
             let unstored = unnamed || matches!(node, Some(Node::Column { store: Store::Unstored, .. }));
             if !(listed.contains(&name) || unstored) {
                 sel.read.insert(name);
             } else if sel.run.insert(name.clone()) {
-                stack.extend(self.deps(&name));
+                let never = matches!(&name, Name::Column { table, .. } if !stored(table));
+                let rows = self.rows_of(name.table().unwrap_or_default());
+                let rows = rows.filter(|n| never && !matches!(n, Name::Column { .. })).cloned();
+                stack.extend(self.deps(&name).into_iter().chain(rows));
             }
         }
         crate::view::expand_groups(self, &self.groups, &mut sel);

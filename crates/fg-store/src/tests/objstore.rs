@@ -100,3 +100,22 @@ async fn connect_by_url_over_tls() {
     let r2 = [("aws_endpoint", "https://127.0.0.1:9"), ("aws_region", "auto")];
     Store::connect("s3://bucket/root", &r2).expect("an HTTPS client needs a crypto provider");
 }
+
+#[tokio::test]
+async fn a_table_version_this_store_does_not_hold_opens_with_one_get_and_no_head() {
+    let s = TempStore::default();
+    let catalog =
+        crate::catalog::Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
+    let t = catalog.create_table("t").await.unwrap();
+    let id: arrow_array::ArrayRef = Arc::new(arrow_array::StringArray::from(vec!["a"]));
+    let pos: arrow_array::ArrayRef = Arc::new(fg_model::ids::Pos::to_arrow(&[fg_model::ids::Pos(vec![1])]));
+    let rows = arrow_array::RecordBatch::try_from_iter([("_id", id), ("_pos", pos)]).unwrap();
+    let f = crate::tables::write_fragment(&store(&s), t, fg_model::ids::FileId(16), &rows).await.unwrap();
+    let change = crate::tables::Change { table: t, files: vec![f], deletes: vec![], job: None };
+    crate::commit::commit(&store(&s), &catalog, &[change]).await.unwrap();
+    s.faults.take_requests();
+    let ds = store(&s).dataset(t, 1).await.unwrap();
+    let log: Vec<_> = s.faults.take_requests().into_iter().map(|r| (r.op, r.path)).collect();
+    assert_eq!(ds.manifest.fragments.len(), 1);
+    assert_eq!(log, [(Op::Get, format!("tables/{}/_versions/{}.manifest", t.0, u64::MAX - 1))]);
+}

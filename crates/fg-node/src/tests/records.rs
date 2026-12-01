@@ -35,3 +35,33 @@ fn call_records_carry_op_key_status_and_constant_args() -> Result<()> {
     assert!(calls(&op, &args, &[])?.is_none());
     Ok(())
 }
+
+#[test]
+fn an_opened_secret_is_a_constant_its_call_records_name_but_never_show() -> Result<()> {
+    use fg_logic::ir::{GraphSpec, Name, Node, Store};
+    let mut op = OpSpec::new("sealed", Key([7; 16]), "python", "m:sealed");
+    op.init.insert("token".into(), Param::Secret("api".into()));
+    let params = [("s".to_owned(), Param::List(vec![Param::Secret("api".into())]))].into();
+    let node = Node::Column { op, params, constants: Key([2; 16]), store: Store::Stored };
+    let mut graph = GraphSpec::default();
+    graph.nodes.insert(Name::Column { table: "t".into(), column: "s".into() }, node);
+    let missing = crate::calls::open_secrets(&mut graph.clone(), &[]).unwrap_err().to_string();
+    assert!(missing.contains("\"api\" is not set"), "{missing}");
+    crate::calls::open_secrets(&mut graph, &[("api".into(), "hunter2".into())])?;
+    let Some(Node::Column { op, params, .. }) = graph.nodes.values().next() else { panic!("a column node") };
+    let Param::List(items) = &params["s"] else { panic!("the list stays") };
+    for p in [&items[0], &op.init["token"]] {
+        let Param::Constant { value, .. } = p else { panic!("opened: {p:?}") };
+        let (meta, array) = crate::stamp::constant(value).unwrap();
+        assert_eq!(
+            (meta[SECRET].as_str(), array_value_to_string(&array, 0).unwrap()),
+            ("api", "hunter2".into())
+        );
+    }
+    let args = CallArgs::of(&[("k".to_owned(), op.init["token"].clone())]);
+    let call = CallRecord { key: Key([9; 16]), attempt: 1, rows: (1, 1), at: (10, 20), ok: true };
+    let got = calls(&op, &args, &[call])?.expect("one record");
+    let text = array_value_to_string(got.column_by_name("args").unwrap(), 0).unwrap();
+    assert_eq!(text, "{k: secret:api}", "the record names the secret, not its value");
+    Ok(())
+}

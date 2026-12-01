@@ -41,6 +41,9 @@ pub(crate) struct Projects {
     /// Nodes listening for news: a new project waits for them to join before it answers.
     listening: AtomicUsize,
     ca: crate::tls::Ca,
+    /// The common names of the node certificates this server issued: a node presenting one
+    /// joins projects without a token of its own.
+    issued: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl Projects {
@@ -53,7 +56,8 @@ impl Projects {
         let (news, _) = broadcast::channel(NEWS);
         let (root, open, listening) =
             (root.trim_end_matches('/').to_owned(), Default::default(), AtomicUsize::new(0));
-        Arc::new(Projects { root, catalog, config, cluster, open, news, listening, ca })
+        let issued = Default::default();
+        Arc::new(Projects { root, catalog, config, cluster, open, news, listening, ca, issued })
     }
 
     /// Project `key`'s coordinator (`key_of`), opened (its catalog restored, then snapshot) on first use. A
@@ -129,9 +133,13 @@ impl Projects {
 
     /// One link: the token check, then the coordinator its first stream names.
     async fn link(self: Arc<Self>, link: Link, node: bool) -> Result<()> {
-        let grant = match self.cluster.admit(&link, node).await {
-            Ok(grant) => grant,
-            Err(why) => return Coordinator::refuse(&link, &why).await,
+        let issued = link.peer().token.is_some_and(|cn| self.issued.lock().unwrap().contains(&cn));
+        let grant = match issued && node {
+            true => None,
+            false => match self.cluster.admit(&link, node).await {
+                Ok(grant) => grant,
+                Err(why) => return Coordinator::refuse(&link, &why).await,
+            },
         };
         let Some(first) = link.accept().await else { return Ok(()) };
         let name = first.name().to_owned();
@@ -166,7 +174,11 @@ impl Projects {
 
     /// The node's data port identity at `ip`, then the open projects and each new one, to a node.
     async fn announce(&self, stream: Stream, ip: String) -> Result<()> {
-        let (cert, key) = self.ca.issue(vec![ip.clone()])?;
+        use std::hash::BuildHasher;
+        let nonce = std::collections::hash_map::RandomState::new().hash_one(std::time::Instant::now());
+        let cn = format!("fg-node-{nonce:016x}");
+        let (cert, key) = self.ca.issue(vec![ip.clone()], &cn)?;
+        self.issued.lock().unwrap().insert(cn);
         stream.send(Msg::Reply(Reply::Json(crate::tls::Identity { ip, cert, key }.to_json()))).await?;
         struct Listening<'a>(&'a AtomicUsize);
         impl Drop for Listening<'_> {
@@ -229,6 +241,18 @@ impl fg_store::serve::Fleet for Projects {
     }
 }
 
+/// A link to project `key` of the cluster at `addr`, presenting the node's issued certificate.
+async fn join_project(addr: &str, key: &str, tls: fg_link::Tls) -> Result<Link> {
+    let link = Link::dial_tcp(addr, tls).await?;
+    let first = link.open(&format!("project/{key}")).await?;
+    first.send(Msg::Mark(fg_model::wire::Mark::End)).await?;
+    match first.recv().await? {
+        Some(Msg::Reply(_)) => Ok(link),
+        Some(Msg::Failed(f)) => Err(f.into()),
+        other => Err(Error::Failed(format!("cluster {addr}: project {key} answered {other:?}"))),
+    }
+}
+
 /// The store root of project `key` under the cluster's `store`: `<store>/<project>` for a project
 /// of no organization, `<store>/_org/<org>/<project>` for `<org>/<project>`.
 fn root_of(store: &str, key: &str) -> Result<String> {
@@ -264,8 +288,9 @@ pub(crate) async fn node(addr: &str, store: &str, dir: PathBuf, policy: Option<S
                 node.guard = fg_node::Guard::node(policy.as_deref())?;
                 let node = Arc::new(fg_node::Node::new(node)?);
                 // Peers reach this project's node on a data port of its own.
-                let peers = tokio::spawn(node.clone().serve_data(Listener::bind_tcp(&data.0, data.1).await?));
-                let served = node.serve(fg_embed::dial_cluster(&addr, Some(&name)).await?).await;
+                let peers =
+                    tokio::spawn(node.clone().serve_data(Listener::bind_tcp(&data.0, data.1.clone()).await?));
+                let served = node.serve(join_project(&addr, &name, data.1.clone()).await?).await;
                 peers.abort();
                 served
             };

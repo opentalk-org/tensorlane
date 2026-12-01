@@ -63,6 +63,15 @@ fn selection_expands_unstored_and_stops_at_stored() {
         assert_eq!((sel.run, sel.read), want, "{targets}");
     }
     let mut g = defs.clone();
+    (g.targets, _) = (set("r.y", target), g.column("r", "y", &op("double"), &["a"]));
+    assert_eq!((g.select().run, g.select().read), (set("r.y", name), set("", name)));
+    let sel = g.select_stored(|t| t != "r");
+    assert_eq!(
+        (sel.run, sel.read),
+        (set("r.y *r t.u", name), set("t.d", name)),
+        "a never stored producer runs"
+    );
+    let mut g = defs.clone();
     (g.targets, g.groups) = (set("t.e", target), [("g".into(), set("t.d t.e", name))].into());
     assert_eq!((g.select().run, g.select().read), (set("t.d t.e", name), set("", name)), "inner steps run");
     let Some(Node::Column { op: class, .. }) = g.nodes.get_mut(&name("t.d")) else { unreachable!() };
@@ -110,4 +119,11 @@ fn ir_is_canonical() {
     assert_eq!(g.deps(&name("t.u")), [name("t._8c8d5c34efef9ddeee182727b5cbea36")]);
     let lease = LeaseIr { graph: g, run: vec![name("t.y")], read: vec![name("t.u")] };
     assert_eq!(LeaseIr::decode(&lease.encode()).unwrap(), lease);
+}
+
+impl GraphSpec {
+    /// `select_stored` with every table stored.
+    pub(crate) fn select(&self) -> Selection {
+        self.select_stored(|_| true)
+    }
 }

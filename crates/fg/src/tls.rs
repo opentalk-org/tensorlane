@@ -38,7 +38,7 @@ impl Ca {
             let key = KeyPair::generate().map_err(bad)?;
             let ca = ca_params()?.self_signed(&key).map_err(bad)?;
             let host = std::env::var("FG_HOST").unwrap_or_else(|_| "localhost".into());
-            let (cert, server_key) = issue(&key, vec![host, "127.0.0.1".into()])?;
+            let (cert, server_key) = issue(&key, vec![host, "127.0.0.1".into()], None)?;
             std::fs::write(&ca_pem, ca.pem()).map_err(io)?;
             std::fs::write(&cert_pem, cert).map_err(io)?;
             std::fs::write(&key_pem, server_key).map_err(io)?;
@@ -50,19 +50,24 @@ impl Ca {
         Ok(Ca { dir: dir.to_owned(), tls })
     }
 
-    /// A certificate and key (PEM) for a node's data port at `names`.
-    pub(crate) fn issue(&self, names: Vec<String>) -> Result<(String, String)> {
+    /// A certificate and key (PEM) for `names`, whose common name is `cn`: a node serves its
+    /// data port with it and presents it when it joins a project.
+    pub(crate) fn issue(&self, names: Vec<String>, cn: &str) -> Result<(String, String)> {
         let path = self.dir.join("ca-key.pem");
         let pem =
             std::fs::read_to_string(&path).map_err(|e| Error::Failed(format!("{}: {e}", path.display())))?;
-        issue(&KeyPair::from_pem(&pem).map_err(bad)?, names)
+        issue(&KeyPair::from_pem(&pem).map_err(bad)?, names, Some(cn))
     }
 }
 
-fn issue(ca_key: &KeyPair, names: Vec<String>) -> Result<(String, String)> {
+fn issue(ca_key: &KeyPair, names: Vec<String>, cn: Option<&str>) -> Result<(String, String)> {
     let issuer = Issuer::new(ca_params()?, ca_key);
     let key = KeyPair::generate().map_err(bad)?;
-    let cert = CertificateParams::new(names).map_err(bad)?.signed_by(&key, &issuer).map_err(bad)?;
+    let mut params = CertificateParams::new(names).map_err(bad)?;
+    if let Some(cn) = cn {
+        params.distinguished_name.push(rcgen::DnType::CommonName, cn);
+    }
+    let cert = params.signed_by(&key, &issuer).map_err(bad)?;
     Ok((cert.pem(), key.serialize_pem()))
 }
 
@@ -100,7 +105,8 @@ impl Identity {
         Ok(Identity { ip: field("ip")?, cert: field("cert")?, key: field("key")? })
     }
 
-    /// The TLS a data port at this identity serves, trusting the cluster's CA.
+    /// The TLS a data port at this identity serves, and that the node joins projects with,
+    /// trusting the cluster's CA.
     pub(crate) fn tls(&self) -> Result<Tls> {
         let (cert, key) = (self.cert.clone().into_bytes(), self.key.clone().into_bytes());
         Ok(Tls { ca: Tls::cluster_ca()?, cert, key, stripes: 4, remote: true, token: None })

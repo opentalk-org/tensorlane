@@ -1,9 +1,9 @@
 use super::*;
 use crate::engine::tests::{double, start, store, worker};
 use crate::upload::Window;
-use arrow_array::{Array, ArrayRef, Int64Array, StringArray};
+use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray, Int64Array, StringArray};
 use fg_link::{Carrier, Faults, Link, pair};
-use fg_model::ids::{GenId, Key, TableId};
+use fg_model::ids::{GenId, Key, TableId, ids_schema};
 use fg_model::wire::{ErrorKind, Landed, Refused};
 use fg_store::cellrun_io::CellWriter;
 
@@ -41,7 +41,7 @@ async fn parts_carry_refs_voids_records_and_open_deps() {
     let names = ["_id", "column", "error_type", "message", "traceback"];
     let error = |c: &str| -> ArrayRef { Arc::new(StringArray::from(vec![c])) };
     let errors = RecordBatch::try_from_iter(names.map(|n| (n, error(n)))).unwrap();
-    p.errors_to = Some((fg_model::ids::JobId(7), TableId(9), (4, 0)));
+    p.errors_to = Some((fg_store::system::ERRORS, fg_model::ids::JobId(7), TableId(9), (4, 0)));
     p.fail(errors.clone());
     p.write_errors(&store()).await.unwrap();
     assert_eq!(p.publish(Round::Interval).await.unwrap(), 1);
@@ -59,10 +59,27 @@ async fn parts_carry_refs_voids_records_and_open_deps() {
     assert_eq!(part.errors.iter().map(|f| (f.id, f.rows)).collect::<Vec<_>>(), [(FileId(2), 1)], "fg.errors");
     p.fail(errors);
     p.write_errors(&store()).await.unwrap();
-    assert_eq!(p.errors_to.unwrap().2, (4, 2), "the next failure records take the next positions");
+    assert_eq!(p.errors_to.unwrap().3, (4, 2), "the next failure records take the next positions");
     assert_eq!(part.deps, [FileId(4)], "only files no notice showed committed");
     let wire = Msg::decode(Msg::Part(Box::new(part.clone())).encode().unwrap().into()).unwrap();
     assert_eq!(wire, Msg::Part(Box::new(part)));
+}
+
+#[tokio::test]
+async fn records_of_the_publishers_own_table_are_its_files() {
+    let (mut p, coordinator, _node) = publisher().await; // fg.calls is table 3 here
+    let op = fg_logic::ir::OpSpec::new("f", Key([7; 16]), "python", "m:f");
+    let call =
+        crate::records::CallRecord { key: Key([1; 16]), attempt: 1, rows: (2, 2), at: (1, 2), ok: true };
+    let args = crate::records::CallArgs::of(&[]);
+    let calls = crate::records::calls(&op, &args, &[call]).unwrap().unwrap();
+    p.errors_to = Some((fg_store::system::CALLS, fg_model::ids::JobId(7), TableId(3), (4, 0)));
+    p.fail(calls);
+    p.write_errors(&store()).await.unwrap();
+    p.publish(Round::Now).await.unwrap();
+    let part = next(&coordinator.accept().await.unwrap()).await;
+    assert_eq!(part.files.iter().map(|f| f.rows).collect::<Vec<_>>(), [1], "one fg.calls fragment");
+    assert!(part.files[0].columns.iter().any(|c| c.0 == "call_key") && part.errors.is_empty());
 }
 
 #[tokio::test]

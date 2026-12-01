@@ -6,17 +6,18 @@
 //! its round, never the batches that produced them, so a resend after a reconnect is the same part.
 //! Its deps are the files read live since the last part that no notice has shown committed. Its
 //! files hold their bytes of the upload window until the ack (`upload`). A part with new rows is
-//! preceded by `Msg::Ids`: their `_id` hashes, sorted and deduplicated. The gen's first part asks
-//! for a round at once (O-D4). A checkpoint's pack is named pending by its part while its PUT runs,
-//! and `Landed` follows (O-R9). A reader task applies the acks that arrive on the same stream.
+//! preceded by `Msg::Ids`: their `_id` hashes, sorted and deduplicated; an `_id` at two positions
+//! fails the gen (O6). The gen's first part asks for a round at once (O-D4). A checkpoint's pack is
+//! named pending by its part while its PUT runs, and `Landed` follows (O-R9). A reader task applies
+//! the acks that arrive on the same stream.
 
 use crate::cell::{ADDR, Computed};
 use crate::upload::{Held, Outbox};
+use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
-use arrow_array::{ArrayRef, FixedSizeBinaryArray, RecordBatch, UInt32Array, UInt64Array};
 use fg_link::Stream;
-use fg_model::formats::{CellRun, ids_schema};
+use fg_model::formats::CellRun;
 use fg_model::ids::{FileId, GenId, JobId, Key, Pos, TableId};
 use fg_model::wire::{
     CellFile, ChainRecord, Ids, LinkRecord, Msg, ParentRecord, Part, Refused, Round, ValueRecord,
@@ -30,6 +31,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
+/// A file of the next part whose PUT runs: the part's PUTs run in parallel and join it at publish.
+/// A `Record` is a fragment of another table's records (`write_errors`).
+pub(crate) enum Entry {
+    File(fg_model::wire::DataFile),
+    Cell(CellFile),
+    Record(fg_model::wire::DataFile),
+}
+
 pub struct Publisher {
     generation: GenId,
     table: TableId,
@@ -38,14 +47,14 @@ pub struct Publisher {
     seq: u64,
     /// The version of the `_id` runs the lease probed.
     probed: u64,
-    /// The next part, and its fragments whose PUTs run (they join it when it is published).
     next: Part,
-    writing: Vec<(FileId, tokio::task::JoinHandle<Result<FileRef>>)>,
-    ids: Vec<(Key, Pos, FileId, u32)>,
+    writing: Vec<(FileId, tokio::task::JoinHandle<Result<Entry>>)>,
+    /// The part's `_id` hashes with their rows, and its fragments' batches to name a duplicate.
+    ids: (Vec<crate::sink::Id>, Vec<(FileId, RecordBatch)>),
     held: Vec<Held>,
     errors: Vec<RecordBatch>,
-    /// Where failure records go: the job, `fg.errors`, and the next `[block, i]` (`write_errors`).
-    pub errors_to: Option<(JobId, TableId, (i64, i64))>,
+    /// Where buffered records go: their dataset, the job, its table and the next `[block, i]`.
+    pub errors_to: Option<(&'static str, JobId, TableId, (i64, i64))>,
     read: BTreeSet<FileId>,
     committed: BTreeSet<FileId>,
     /// Sent parts not yet acked, each with its `Ids`, for a resend.
@@ -178,19 +187,20 @@ impl Publisher {
         }
     }
 
-    /// Writes `rows` (`_id`, `_pos`, …, in `_pos` order) as a fragment of the next part, `_id` run in
-    /// the tail, hashes to the part's `Ids`. Its PUT runs on, in parallel, until `publish` takes it.
+    /// Writes `rows` (`_id`, `_pos`, …, in `_pos` order) as a fragment of the next part (`Entry`),
+    /// `_id` run in the tail, hashes to the part's `Ids`.
     pub async fn rows(&mut self, store: &Store, rows: &RecordBatch) -> Result<FileId> {
         let id = self.room(rows.get_array_memory_size() as u64).await?;
         let (store, t, put, index) = (store.clone(), self.table, rows.clone(), self.index.clone());
         let write = async move { fg_store::tables::write_indexed(&store, t, id, &put, &index).await };
-        self.writing.push((id, tokio::spawn(write)));
+        self.writing.push((id, tokio::spawn(async move { Ok(Entry::File(data_file(id, write.await?))) })));
         let keys = rows.column_by_name("_id").map(|c| fg_store::tables::id_keys(c)).transpose()?;
         let list = rows.column_by_name("_pos").and_then(|p| p.as_any().downcast_ref());
         let positions = list.map(Pos::from_arrow).transpose()?;
         if let (Some(keys), Some(positions)) = (keys, positions) {
             let at = (0..).map(|row| (id, row));
-            self.ids.extend(keys.into_iter().zip(positions).zip(at).map(|((k, p), (f, r))| (k, p, f, r)));
+            self.ids.0.extend(keys.into_iter().zip(positions).zip(at).map(|((k, p), (f, r))| (k, p, f, r)));
+            self.ids.1.push((id, rows.clone()));
         }
         Ok(id)
     }
@@ -205,11 +215,14 @@ impl Publisher {
         recipe: Key,
     ) -> Result<()> {
         let bytes = run.values.get_array_memory_size() as u64 + 21 * run.keys.len() as u64;
-        let id = self.room(bytes).await?;
-        let file = fg_store::cellrun_io::write_with_refs(store, self.table, id, &run, refs).await?;
-        let mut cell = cell_file(&file)?;
-        (cell.refs, cell.recipe, cell.reads) = (refs.len() as u64, recipe, vec![run.fragment]);
-        self.next.cells.push(cell);
+        let (id, store, t, refs) = (self.room(bytes).await?, store.clone(), self.table, refs.to_vec());
+        let write = async move {
+            let file = fg_store::cellrun_io::write_with_refs(&store, t, id, &run, &refs).await?;
+            let mut cell = cell_file(&file)?;
+            (cell.refs, cell.recipe, cell.reads) = (refs.len() as u64, recipe, vec![run.fragment]);
+            Ok(Entry::Cell(cell))
+        };
+        self.writing.push((id, tokio::spawn(write)));
         Ok(())
     }
 
@@ -259,8 +272,12 @@ impl Publisher {
         while let Ok(r) = self.refused.try_recv() {
             self.refusal(r).await?;
         }
-        for (id, put) in std::mem::take(&mut self.writing) {
-            self.next.files.push(data_file(id, put.await.map_err(|e| Error::Failed(e.to_string()))??));
+        for (_, put) in std::mem::take(&mut self.writing) {
+            match put.await.map_err(|e| Error::Failed(e.to_string()))?? {
+                Entry::File(f) => self.next.files.push(f),
+                Entry::Cell(c) => self.next.cells.push(c),
+                Entry::Record(f) => self.next.errors.push(f),
+            }
         }
         self.seq += 1;
         let round = match (self.seq, self.outbox.round()) {
@@ -270,11 +287,13 @@ impl Publisher {
         let mut part = std::mem::take(&mut self.next);
         (part.generation, part.table, part.seq, part.round) = (self.generation, self.table, self.seq, round);
         part.deps = std::mem::take(&mut self.read).into_iter().collect();
-        let ids = match self.ids.is_empty() {
+        let ids = match self.ids.0.is_empty() {
             true => None,
-            false => {
-                Some(Ids { seq: self.seq, probed: self.probed, body: ids(std::mem::take(&mut self.ids))? })
-            }
+            false => Some(Ids {
+                seq: self.seq,
+                probed: self.probed,
+                body: crate::sink::ids(std::mem::take(&mut self.ids))?,
+            }),
         };
         self.outbox.sent(self.seq, std::mem::take(&mut self.held));
         let acked = self.outbox.acked();
@@ -304,24 +323,6 @@ impl Publisher {
         let (outbox, seq) = (self.outbox.clone(), self.seq);
         self.awaiting(async move { outbox.settled(seq).await }).await
     }
-}
-
-/// The `Ids` body: `_id` hashes sorted, deduplicated within the part (emit dedupe).
-fn ids(mut rows: Vec<(Key, Pos, FileId, u32)>) -> Result<RecordBatch> {
-    rows.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-    let mut kept: Vec<(Key, Pos)> = rows.iter().map(|r| (r.0, r.1.clone())).collect();
-    fg_logic::commit::dedupe(&mut kept);
-    let mut kept = kept.into_iter().peekable();
-    rows.retain(|r| match kept.peek() {
-        Some(k) if (k.0, &k.1) == (r.0, &r.1) => kept.next().is_some(),
-        _ => false,
-    });
-    let id = FixedSizeBinaryArray::try_from_sparse_iter_with_size(rows.iter().map(|r| Some(r.0.0)), 16)?;
-    let pos = Pos::to_arrow(&rows.iter().map(|r| r.1.clone()).collect::<Vec<_>>());
-    let file = UInt64Array::from_iter_values(rows.iter().map(|r| r.2.0));
-    let row = UInt32Array::from_iter_values(rows.iter().map(|r| r.3));
-    let columns: Vec<ArrayRef> = vec![Arc::new(id), Arc::new(pos), Arc::new(file), Arc::new(row)];
-    Ok(RecordBatch::try_new(Arc::new(ids_schema()), columns)?)
 }
 
 /// A run flushed by a `Writer`, with its hits as references.

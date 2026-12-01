@@ -85,9 +85,16 @@ impl Config {
     /// in this machine's cache (`$XDG_CACHE_HOME/fieldgraph/<hash>`).
     pub async fn at(location: &str) -> Result<Config> {
         let bad = |e: &dyn std::fmt::Display| Error::Invalid(format!("store {location}: {e}"));
+        // One host per store: a URL with the endpoints it resolves to (one bucket name on two
+        // endpoints is two stores), a directory by its absolute path.
+        let endpoints = || std::env::vars().filter(|(k, _)| k.contains("ENDPOINT"));
+        let id = match location.contains("://") {
+            true => format!("{location} {:?}", endpoints().collect::<std::collections::BTreeMap<_, _>>()),
+            false => std::path::absolute(location).map_or(location.into(), |p| p.display().to_string()),
+        };
         let hash = std::hash::BuildHasher::hash_one(
             &std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default(),
-            location,
+            id,
         );
         let (store, catalog): (Store, PathBuf) = match location.split_once("://") {
             Some(("s3", _)) => {
@@ -141,7 +148,7 @@ impl Embed {
         let Some(path) = config.socket.clone() else {
             return Embed::host(config, None).await;
         };
-        let lock = lock_path(&path);
+        let lock = path.with_added_extension("lock");
         let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock);
         let file = file.map_err(|e| Error::Invalid(format!("{}: {e}", lock.display())))?;
         match file.try_lock() {
@@ -238,12 +245,6 @@ async fn accept(c: Coordinator, listener: Listener) -> Result<()> {
         let c = c.clone();
         tokio::spawn(async move { c.serve_client(link, None).await });
     }
-}
-
-fn lock_path(socket: &Path) -> PathBuf {
-    let mut name = socket.as_os_str().to_owned();
-    name.push(".lock");
-    name.into()
 }
 
 /// A store directory (created if missing), its URL, and its catalog directory.

@@ -168,8 +168,9 @@ impl Shared {
                 _ => {
                     let (generation, mut ids) = (self.blocks.generation().await?, IdGrant::default());
                     let first = self.blocks.ids(&mut ids).await?;
-                    let (block, errors) = (self.blocks.block(lease.table).await?, self.errors_block().await?);
-                    (Lease { generation, ids: first, blocks: block..block + 1, errors, ..lease.clone() }, ids)
+                    let (block, system) =
+                        (self.blocks.block(lease.table).await?, self.system_blocks().await?);
+                    (Lease { generation, ids: first, blocks: block..block + 1, system, ..lease.clone() }, ids)
                 }
             };
             rank.region.rank = Some((r, n));

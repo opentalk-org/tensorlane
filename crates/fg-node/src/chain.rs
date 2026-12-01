@@ -17,7 +17,8 @@ use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, RecordBatchOptions, S
 use arrow_array::{UInt32Array, UInt64Array, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema};
 use fg_logic::chain::{InputDigest, link_key, state_digest};
-use fg_model::formats::{Loc, row_column};
+use fg_model::formats::Loc;
+use fg_model::ids::row_column;
 use fg_model::ids::{Domain, Key, NEG_INF, Pos};
 use fg_model::lease::ChainStart;
 use fg_model::part::{ChainRecord, LinkRecord, ReadSpan};

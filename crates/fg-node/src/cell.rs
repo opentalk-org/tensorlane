@@ -41,6 +41,7 @@ struct Out {
     writers: Vec<Option<Writer>>,
     flushed: Vec<(Flushed, Key)>,
     errors: Vec<RecordBatch>,
+    calls: Vec<RecordBatch>,
 }
 
 struct Shared {
@@ -75,6 +76,7 @@ impl Shared {
                 out.flushed.extend(w.push(c)?.into_iter().map(|f| (f, col.stage.recipe())));
             }
             out.errors.extend(c.errors.clone());
+            out.calls.extend(c.calls.clone());
             computed.extend(&c.computed);
         }
         computed.sort();
@@ -128,22 +130,23 @@ impl Cell {
     /// Moves what released batches left into the sink; with `all`, flushes every writer too.
     async fn drain(&mut self, sink: &mut Sink, all: bool) -> Result<()> {
         self.order.reap(false).await?;
-        let (flushed, errors) = {
+        let (flushed, errors, calls) = {
             let shared = self.shared();
             let mut out = shared.out.lock().unwrap();
-            let Out { writers, flushed, errors } = &mut *out;
+            let Out { writers, flushed, errors, calls } = &mut *out;
             if all {
                 for (w, col) in writers.iter_mut().zip(&shared.columns) {
                     let runs = w.as_mut().map(Writer::round).transpose()?.into_iter().flatten();
                     flushed.extend(runs.map(|f| (f, col.stage.recipe())));
                 }
             }
-            (std::mem::take(flushed), std::mem::take(errors))
+            (std::mem::take(flushed), std::mem::take(errors), std::mem::take(calls))
         };
         for ((run, refs), recipe) in flushed {
             sink.cells(run, &refs, recipe).await?;
         }
         errors.into_iter().for_each(|e| sink.error(e));
+        calls.into_iter().for_each(|c| sink.call(c));
         Ok(())
     }
 }

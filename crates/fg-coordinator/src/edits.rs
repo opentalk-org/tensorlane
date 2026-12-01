@@ -242,7 +242,7 @@ async fn write(cx: &Ctx<'_>, t: TableId, old: &RecordBatch, (new, block): (Recor
         }
     }
     let ids = cx.blocks.files(1 + recipes.len() as u64).await?;
-    let edit = Reinsert { table: t, delete, rows: new, carry, ids };
+    let edit = Reinsert { table: t, delete, rows: new, carry, ids, index: vec![] };
     tables::reinsert(cx.store, cx.catalog, edit).await.map(drop)
 }
 

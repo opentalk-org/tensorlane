@@ -13,7 +13,7 @@ use crate::procs::Procs;
 use crate::publish::Publisher;
 use crate::upload::{Outbox, Window};
 use fg_logic::ir::LeaseIr;
-use fg_model::ids::{GenId, TableId};
+use fg_model::ids::{GenId, JobId, TableId};
 use fg_model::wire::{Follower, Msg, Notice, Region, Round, Stolen};
 use fg_model::wire::{SystemOp, Work};
 use fg_model::{Error, Result};
@@ -174,14 +174,15 @@ impl Node {
             Work::Graph(bytes) => bytes,
             Work::System(op) => return self.system(&lease, op, publish(lease.table).await?).await,
         };
-        let ir = LeaseIr::decode(bytes)?;
+        let mut ir = LeaseIr::decode(bytes)?;
+        crate::calls::open_secrets(&mut ir.graph, &lease.state.secrets)?;
         let outbox = Outbox::new(self.window.clone(), lease.ids.clone());
         let mut p =
             Publisher::new(lease.generation, lease.table, publish(lease.table).await?, outbox.clone());
         p.notice(&lease.state.files.iter().map(|f| f.id).collect::<Vec<_>>());
         p.probed(lease.heads.iter().find(|h| h.1 == lease.table).and_then(|h| h.2).unwrap_or(0));
         p.index = lease.options.index.clone();
-        p.errors_to = lease.errors.map(|(t, block)| (lease.job, t, (block, 0)));
+        p.errors_to = records_to(&lease, fg_store::system::ERRORS);
         let ms = |a: &AtomicU64| Duration::from_millis(a.load(Relaxed));
         if let Some((mut actor, asks)) = crate::calls::actor(self, &lease, &ir, &p.packed).await? {
             let mut sink = Sink::new(self.store.clone(), p, out, ms(&self.interval));
@@ -209,6 +210,11 @@ impl Node {
             let mut o = Publisher::new(lease.generation, t, publish(t).await?, outbox.sibling());
             o.packed = p.packed.clone();
             o.probed(lease.heads.iter().find(|h| h.1 == t).and_then(|h| h.2).unwrap_or(0));
+            others.push(o);
+        }
+        if let Some(to) = records_to(&lease, fg_store::system::CALLS) {
+            let mut o = Publisher::new(lease.generation, to.2, publish(to.2).await?, outbox.sibling());
+            o.errors_to = Some(to); // call records are this sibling's rows (K9)
             others.push(o);
         }
         let read = drivers.iter().filter(|d| d.writes().is_some()).flat_map(|d| d.inputs());
@@ -321,9 +327,13 @@ async fn route(drivers: &mut [Box<dyn Driver>], reads: &[Vec<TableId>], sink: &m
     Ok(())
 }
 
-#[path = "sink.rs"]
-mod sink;
-pub(crate) use sink::Sink;
+pub(crate) use crate::sink::Sink;
+
+/// Where `lease` puts records of system dataset `name`: its table and block (`Lease::system`).
+fn records_to(lease: &Lease, name: &'static str) -> Option<(&'static str, JobId, TableId, (i64, i64))> {
+    let found = lease.system.iter().find(|s| s.0 == name);
+    found.map(|(_, t, block)| (name, lease.job, *t, (*block, 0)))
+}
 
 #[cfg(test)]
 #[path = "tests/engine.rs"]

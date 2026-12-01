@@ -368,7 +368,7 @@ async fn secrets_and_store_keys_seal_under_the_state_key() {
     let row = c.0.catalog.rows::<fg_model::fleet::Secret>(Query::default()).await.unwrap().pop().unwrap();
     assert!(!row.sealed.windows(7).any(|w| w == b"hunter2"), "stored sealed");
     assert_eq!(fg_store::seal::unseal(&key, &row.sealed).unwrap(), b"hunter2");
-    assert!(c.0.open_secrets().await.unwrap().contains("api"), "preflight sees it open");
+    assert!(c.0.open_secrets().await.unwrap().contains_key("api"), "preflight sees it open");
     let opts = fg_model::rpc::StoreOptions { access_key: Some("AK".into()), ..Default::default() };
     let store = Rpc::StoreSet { target: "s3://b".into(), org: None, opts };
     c.control(store, value("SK-secret")).await.unwrap();

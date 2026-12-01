@@ -3,7 +3,7 @@ use JobState::*;
 use fg_store::catalog::Catalog;
 
 fn end(ops: &[(u64, u64)]) -> Event {
-    Event::End(ops.iter().map(|&(done, failed)| Count { done, failed }).collect())
+    Event::End(ops.iter().map(|&(done, failed)| Count { done, cached: 0, failed }).collect())
 }
 
 #[tokio::test]
@@ -51,11 +51,16 @@ async fn job_state_machine() {
 }
 
 #[tokio::test]
-async fn each_gen_gets_a_fresh_errors_block() {
+async fn each_gen_gets_fresh_system_blocks() {
     let (c, _store) = crate::leases::tests::coordinator().await;
-    let (a, b) = (c.0.errors_block().await.unwrap().unwrap(), c.0.errors_block().await.unwrap().unwrap());
-    assert_eq!(a.0, fg_store::system::errors_table(&c.0.catalog).await.unwrap(), "fg.errors");
-    assert!(a.0 == b.0 && a.1 < b.1, "a block per gen, so failure positions never repeat");
+    let (a, b) = (c.0.system_blocks().await.unwrap(), c.0.system_blocks().await.unwrap());
+    let names: Vec<&str> = a.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(names, ["fg.errors", "fg.calls"]);
+    assert_eq!(a[0].1, fg_store::system::errors_table(&c.0.catalog).await.unwrap(), "fg.errors");
+    assert!(
+        a.iter().zip(&b).all(|(a, b)| a.1 == b.1 && a.2 < b.2),
+        "a block per gen: positions never repeat"
+    );
 }
 
 #[test]

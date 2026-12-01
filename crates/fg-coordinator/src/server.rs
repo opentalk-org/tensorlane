@@ -12,7 +12,7 @@ use crate::Shared;
 use crate::intake::{Answer, Pending};
 use crate::validate::id_rows;
 use fg_link::{Link, Listener, Stream};
-use fg_model::ids::{GenId, TableId};
+use fg_model::ids::{GenId, JobId, TableId};
 use fg_model::wire::{Committed, ErrorKind, Failure, Mark, Msg, Notice, Refused, Reply, Subscribe, Welcome};
 use fg_model::{Error, Result};
 use fg_store::auth::Grant;
@@ -178,88 +178,13 @@ async fn serve_query(s: &Arc<Shared>, stream: &Stream, query: Result<crate::cont
     }
 }
 
-/// The `fg.nodes` row of a node that said `h`.
-pub(crate) fn node_row(h: &fg_model::wire::Hello, alive: bool) -> fg_model::fleet::Node {
-    let now = crate::jobs::now();
-    let json = |v: &Vec<String>| serde_json::to_string(v).expect("labels serialize");
-    fg_model::fleet::Node {
-        id: h.node.clone(),
-        host: h.host.clone(),
-        labels: json(&h.labels),
-        cpu: h.cpu,
-        gpu: h.gpu,
-        memory: h.memory.to_string(),
-        budget: h.budget.to_string(),
-        version: h.version.clone(),
-        token: String::new(),
-        started: now,
-        seen: now,
-        alive,
-    }
-}
-
-/// The `fg.workers` rows that changed since the node's last beat: new or changed workers, and
-/// gone ones as exited.
-fn worker_rows(
-    n: &mut crate::leases::NodeRef,
-    defs: &[fg_model::rpc::WorkerDef],
-    now: &[fg_model::wire::WorkerState],
-) -> Vec<fg_model::fleet::Worker> {
-    if now == n.workers.as_slice() {
-        return vec![];
-    }
-    let node = n.hello.as_ref().map_or_else(String::new, |h| h.node.clone());
-    let row = |w: &fg_model::wire::WorkerState, alive: bool| {
-        let def = defs.iter().find(|d| d.name == w.name);
-        let ops: Vec<&str> = def.map(|d| d.ops.iter().map(|o| o.op.as_str()).collect()).unwrap_or_default();
-        let status = match (alive, w.status.as_str()) {
-            (false, _) => "exited",
-            (true, "idle" | "running" | "draining") => "running",
-            (true, other) => other,
-        };
-        fg_model::fleet::Worker {
-            node_id: node.clone(),
-            process: w.process.into(),
-            name: w.name.clone(),
-            env: def.and_then(|d| d.env.clone()),
-            cpu: def.map_or(1.0, |d| d.cpu),
-            gpu: def.map_or(0.0, |d| d.gpu),
-            memory: def.map_or_else(String::new, |d| d.memory.clone()),
-            ops: serde_json::to_string(&ops).expect("names serialize"),
-            transport: n.transport().into(),
-            started: crate::jobs::now(),
-            alive,
-            status: status.into(),
-            reason: None,
-        }
-    };
-    let gone = n.workers.iter().filter(|w| !now.iter().any(|x| x.process == w.process));
-    let mut rows: Vec<_> = gone.map(|w| row(w, false)).collect();
-    rows.extend(now.iter().filter(|w| !n.workers.contains(w)).map(|w| row(w, w.alive)));
-    rows
-}
-
-/// Writes the stale `fg.nodes` rows (`Fleet::unlisted`), marking each listed once it lands.
-pub(crate) async fn list_nodes(s: &Shared) -> fg_model::Result<()> {
-    let stale = s.fleet.lock().unwrap().unlisted();
-    if stale.is_empty() {
-        return Ok(());
-    }
-    s.catalog.put(&stale.iter().map(|(_, h, alive)| node_row(h, *alive)).collect::<Vec<_>>()).await?;
-    let mut f = s.fleet.lock().unwrap();
-    for (id, _, alive) in stale {
-        f.nodes.get_mut(&id).into_iter().filter(|n| n.silent != alive).for_each(|n| n.listed = alive);
-    }
-    Ok(())
-}
-
 /// A node's `node` stream: `Hello` → `Welcome`, then beats.
 async fn hello(s: &Arc<Shared>, node: u64, stream: Stream) {
     while let Ok(Some(msg)) = stream.recv().await {
         match msg {
             Msg::Hello(h) => {
                 let name = h.node.clone();
-                if let Err(e) = s.catalog.put(&[node_row(&h, true)]).await {
+                if let Err(e) = s.catalog.put(&[crate::metrics::node_row(&h, true)]).await {
                     return stream.fail(&format!("recording node {name}: {e}")).await;
                 }
                 if let Some(n) = s.fleet.lock().unwrap().nodes.get_mut(&node) {
@@ -291,13 +216,16 @@ async fn hello(s: &Arc<Shared>, node: u64, stream: Stream) {
                     match f.nodes.get_mut(&node) {
                         Some(n) => {
                             (n.seen, n.load, n.silent) = (std::time::Instant::now(), beat.load, false);
-                            (n.leases.is_empty() && !n.draining, worker_rows(n, &defs, &beat.workers))
+                            (
+                                n.leases.is_empty() && !n.draining,
+                                crate::metrics::worker_rows(n, &defs, &beat.workers),
+                            )
                         }
                         None => (false, vec![]),
                     }
                 };
                 // A failed write leaves the fleet's record unchanged: the next beat writes it again.
-                let _ = list_nodes(s).await;
+                let _ = crate::metrics::list_nodes(s).await;
                 if !rows.is_empty() && s.catalog.put(&rows).await.is_ok() {
                     let mut f = s.fleet.lock().unwrap();
                     f.nodes.get_mut(&node).into_iter().for_each(|n| n.workers = beat.workers.clone());
@@ -396,8 +324,31 @@ impl Shared {
         for &t in heads.keys() {
             lance.extend(self.catalog.head_row(t).await.ok().flatten().map(|h| (t, h.lance)));
         }
+        self.followed(&heads).await;
         let n = Notice { round, heads: heads.into_iter().collect(), committed, lance, ..Notice::default() };
         let _ = self.notices.send(n);
+    }
+
+    /// Adds each new head of a table a `follow=True` job reads to the job's `fg.jobs.inputs`: the
+    /// job reads every version its inputs reach.
+    async fn followed(&self, heads: &BTreeMap<TableId, u64>) {
+        let mut reads: BTreeMap<JobId, Vec<(String, u64)>> = BTreeMap::new();
+        for held in self.fleet.lock().unwrap().leases.values().filter(|h| h.lease.options.follow) {
+            let read = held.lease.heads.iter().filter_map(|(n, t, _)| Some((n.clone(), *heads.get(t)?)));
+            reads.entry(held.lease.job).or_default().extend(read);
+        }
+        for (job, read) in reads.into_iter().filter(|r| !r.1.is_empty()) {
+            let Ok(Some(mut record)) = self.catalog.job(job).await else { continue };
+            let mut inputs: Vec<serde_json::Value> = serde_json::from_str(&record.inputs).unwrap_or_default();
+            for (table, version) in read {
+                let input = serde_json::json!({"table": table, "version": version});
+                if !inputs.contains(&input) {
+                    inputs.push(input);
+                }
+            }
+            record.inputs = serde_json::Value::Array(inputs).to_string();
+            let _ = self.catalog.put_job(&record).await;
+        }
     }
 
     /// An edit of `t` committed: like a round, it moves the table's head, so followers hear of it.

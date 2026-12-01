@@ -59,7 +59,7 @@ async fn reinsert(e: &Env, delete: &[u32], rows: RecordBatch, carry: &[(u32, u32
     let before = e.2.head(e.3).await.unwrap().unwrap();
     let at = |offset| RowAddr::new(FileId(16), offset);
     let (delete, ids) = (delete.iter().map(|&o| at(o)).collect(), 19..30);
-    let mut edit = Reinsert { table: e.3, delete, rows, carry: vec![], ids };
+    let mut edit = Reinsert { table: e.3, delete, rows, carry: vec![], ids, index: vec![] };
     for &(o, to) in carry {
         let (from, column) = (at(o), "w".to_owned());
         edit.carry.push(Carry { from, to, column });
@@ -139,4 +139,29 @@ async fn a_change_voids_rows_it_writes_itself() {
     };
     assert_eq!(ids("SELECT _id FROM u ORDER BY _pos").await, ["q"], "first commit");
     assert_eq!(ids("SELECT _id FROM t ORDER BY _pos").await, ["a", "b"], "later commit");
+}
+
+#[tokio::test]
+async fn an_all_null_column_takes_its_first_type() {
+    let e = table(&["a"]).await;
+    let u = e.2.create_table("u").await.unwrap();
+    let mut data = rows(&[("p", [1, 0], 1)]);
+    data = data.project(&[0, 1]).unwrap(); // _id, _pos
+    let n: arrow_array::ArrayRef = Arc::new(arrow_array::NullArray::new(1));
+    let mut columns = data.columns().to_vec();
+    columns.push(n);
+    let mut fields: Vec<_> = data.schema().fields().iter().cloned().collect();
+    fields.push(Arc::new(arrow_schema::Field::new("n", arrow_schema::DataType::Null, true)));
+    let data = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns).unwrap();
+    let f = tables::write_fragment(&e.1, u, FileId(30), &data).await.unwrap();
+    tables::commit(&e.1, &e.2, &[Change { table: u, files: vec![f], deletes: vec![], job: None }])
+        .await
+        .unwrap();
+    let lance = e.2.head_row(u).await.unwrap().unwrap().lance;
+    let to = arrow_schema::Field::new("n", arrow_schema::DataType::Utf8, true);
+    assert!(tables::retype(&e.1, u, lance, "_id", &to).await.is_err(), "a column with values keeps its type");
+    let retyped = tables::retype(&e.1, u, lance, "n", &to).await.unwrap();
+    let at = [RowAddr::new(FileId(30), 0)];
+    let n = tables::take(&e.1, u, retyped, &at, &["n"]).await.unwrap();
+    assert_eq!((n.column(0).data_type(), n.column(0).null_count()), (&arrow_schema::DataType::Utf8, 1));
 }

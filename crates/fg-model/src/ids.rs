@@ -5,6 +5,7 @@
 //! - Keys of ops, cells, `_id` hashes and row stamps: the first 16 bytes of BLAKE3 over the domain
 //!   tag and then each part, each framed as a u32 LE length and its bytes. Text form: 32 lowercase
 //!   hex digits.
+//! - Row columns of user tables (`row_column`) and the `Msg::Ids` body (`ids_schema`).
 //! - `_pos` values and ranges. `_pos` is stored as Arrow `list<int64>`; in memory, batches of
 //!   positions sort by their `arrow-row` form, which is never persisted. −∞ is `i64::MIN`.
 
@@ -12,7 +13,7 @@ use crate::{Error, Result};
 use arrow_array::{Array, Int64Array, ListArray, cast::AsArray, types::Int64Type};
 use arrow_buffer::OffsetBuffer;
 use arrow_row::{RowConverter, Rows, SortField};
-use arrow_schema::{DataType, Field};
+use arrow_schema::{DataType, Field, Schema};
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr, sync::Arc};
 
@@ -286,6 +287,32 @@ impl Pos {
         let converter = RowConverter::new(vec![SortField::new(pos_type())])?;
         Ok(converter.convert_columns(&[Arc::new(list.clone())])?)
     }
+}
+
+/// Row columns of user tables, typed once; `_rowaddr` (u64) and `__fg_weight` (i8) are never stored.
+pub fn row_column(name: &str) -> Option<DataType> {
+    let utf8 = DataType::Utf8;
+    Some(match name {
+        "_id" | "_job" | "_parent" | "_call" | "_source" | "__fg_type" => utf8,
+        "_pos" => pos_type(),
+        "__fg_h" => DataType::FixedSizeBinary(WIDTH as i32),
+        "_cursor" => {
+            let fields = [("table", utf8), ("version", DataType::UInt64), ("pass", DataType::UInt32)];
+            let fields = fields.into_iter().chain([("offset", DataType::UInt64)]);
+            DataType::Struct(fields.map(|(n, t)| Field::new(n, t, false)).collect())
+        }
+        "_rowaddr" => DataType::UInt64,
+        "__fg_weight" => DataType::Int8,
+        _ => return None,
+    })
+}
+
+/// The body of `Msg::Ids`: a part's `_id` hashes, sorted by `id`.
+pub fn ids_schema() -> Schema {
+    let pos = Field::new("pos", pos_type(), false);
+    let id = Field::new("id", DataType::FixedSizeBinary(WIDTH as i32), false);
+    let row = Field::new("row", DataType::UInt32, false);
+    Schema::new(vec![id, pos, Field::new("file", DataType::UInt64, false), row])
 }
 
 #[cfg(test)]

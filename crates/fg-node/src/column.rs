@@ -78,7 +78,7 @@ impl<'a> Column<'a> {
     /// Computes the stage over `batch` but rows in `skip`, whose inputs failed: they get no
     /// call, no cell and no failure record.
     pub(crate) async fn compute(&self, batch: RecordBatch, skip: &BTreeSet<usize>) -> Result<Computed> {
-        let (open, keys, probed) = self.probe(&batch, skip).await?;
+        let (open, keys, probed) = self.probe(&batch, skip, true).await?;
         let (mut sources, st) =
             ((0..batch.num_rows()).map(|_| Source::Covered).collect::<Vec<_>>(), &self.stage);
         let mut misses = vec![];
@@ -137,11 +137,13 @@ impl<'a> Column<'a> {
     }
 
     /// The rows of `batch` but `skip` and covered ones, every row's cell key, and the cache hit of
-    /// each open row (none for a row `refresh=` calls again).
+    /// each open row (none for a row `refresh=` calls again). Unless `keyed`, keys are hashed only
+    /// to probe a cache, and none come back.
     async fn probe(
         &self,
         batch: &RecordBatch,
         skip: &BTreeSet<usize>,
+        keyed: bool,
     ) -> Result<(Vec<usize>, Vec<Key>, Vec<Option<Loc>>)> {
         let addrs =
             batch.column_by_name(ADDR).ok_or_else(|| Error::Invalid("rows without _rowaddr".into()))?;
@@ -151,10 +153,10 @@ impl<'a> Column<'a> {
         let covered = |r: usize| self.covered.contains(&FileId(addrs.value(r) >> 32)) && !sliced(r);
         let open: Vec<usize> = (0..n).filter(|r| !skip.contains(r) && !covered(*r)).collect();
         let st = &self.stage;
-        let keys = match open.is_empty() {
-            true => vec![],
-            false => stamp::cell_keys(&st.op.op_key, &st.constants, &st.params, batch)?,
-        };
+        if open.is_empty() || (!keyed && self.hits.is_empty()) {
+            return Ok((open.clone(), vec![], open.iter().map(|_| None).collect()));
+        }
+        let keys = stamp::cell_keys(&st.op.op_key, &st.constants, &st.params, batch)?;
         let probed: Vec<Key> = open.iter().map(|r| keys[*r]).collect();
         let hits = self.hits.probe(&self.store, &probed).await?;
         let hits = open.iter().zip(hits).map(|(r, h)| h.filter(|_| !sliced(*r))).collect();
@@ -170,7 +172,7 @@ impl<'a> Column<'a> {
         if batch.num_rows() <= per {
             return Ok(vec![0..batch.num_rows()]);
         }
-        let (open, _, hits) = self.probe(batch, &BTreeSet::new()).await?;
+        let (open, _, hits) = self.probe(batch, &BTreeSet::new(), false).await?;
         let misses = open.iter().zip(hits).filter(|(_, h)| h.is_none()).map(|(r, _)| *r);
         let mut starts: Vec<usize> = misses.step_by(per).skip(1).collect();
         starts.insert(0, 0);
