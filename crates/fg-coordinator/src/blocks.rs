@@ -135,6 +135,18 @@ impl Blocks {
         Ok(i64::try_from(b).expect("blocks stay below i64::MAX"))
     }
 
+    /// The block of a lease of `t` running `run`: a writer's rank, fixed per writer and never
+    /// reused, so its rows sit at `[rank] ++ source _pos` on every run; otherwise a fresh block.
+    pub async fn lease_block(&self, t: TableId, run: &[fg_logic::ir::Name]) -> Result<i64> {
+        match run.iter().find_map(|n| match n {
+            fg_logic::ir::Name::Writer { source, .. } => Some(source),
+            _ => None,
+        }) {
+            Some(writer) => self.catalog.rank(t, writer).await,
+            None => self.block(t).await,
+        }
+    }
+
     /// The next id block of a generation, recorded in `grant`.
     pub async fn ids(&self, grant: &mut IdGrant) -> Result<Range<u64>> {
         let ids = self.files(grant.next_size()).await?;

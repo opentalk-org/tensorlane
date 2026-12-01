@@ -39,9 +39,3 @@ pub use tokio;
 pub use tokio_rustls;
 pub use url;
 pub use zstd;
-
-/// Sets SQLite's commit hook. Non-generic so the C symbol links inside the debug dylib, which
-/// does not export bundled SQLite's C symbols to its users (sqlx's `set_commit_hook` is generic).
-pub fn set_commit_hook(h: &mut sqlx::sqlite::LockedSqliteHandle<'_>, f: Box<dyn FnMut() -> bool + Send>) {
-    h.set_commit_hook(f);
-}

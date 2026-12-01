@@ -41,8 +41,10 @@ async fn follow(p: &Embed, sql: &str) {
 }
 
 #[tokio::test]
-#[ignore = "red: a follow=True view job ends Succeeded after its first round instead of following"]
 async fn notices_reach_the_follower_in_commit_order() {
+    if !fg_testkit::mvp(4) {
+        return;
+    }
     let (_s, p) = open().await;
     p.define("t", rows(&[("a", 1), ("b", 2)])).await.unwrap();
     follow(&p, "SELECT _id, x * 10 AS y FROM t").await;
@@ -57,8 +59,10 @@ async fn notices_reach_the_follower_in_commit_order() {
 }
 
 #[tokio::test]
-#[ignore = "red: a follow=True view job ends Succeeded after its first round instead of following"]
 async fn follow_turns_commits_into_void_events() {
+    if !fg_testkit::mvp(4) {
+        return;
+    }
     let (_s, p) = open().await;
     p.define("t", rows(&[("a", 1), ("b", 1), ("c", 2)])).await.unwrap();
     follow(&p, "SELECT CAST(x AS VARCHAR) AS _id, count(*) AS n FROM t GROUP BY x").await;

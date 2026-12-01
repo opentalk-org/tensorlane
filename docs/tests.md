@@ -44,7 +44,7 @@ One helper per level. Nothing else defines fixtures.
 | Helper | Level | Lines | Provides |
 | --- | --- | ---: | --- |
 | `tests/conftest.py` | Python integration | 240 | `p` fixture over `embed`/`cluster` modes; `@requires_gpu`; `Cluster` (start/kill/`SIGSTOP`/restart server and nodes, tokens, Postgres when `FG_TEST_PG`); local S3 server (moto) with byte counters and request counters by method; the requests.md parser; `wait_until`; `run_script` (a fresh interpreter in another directory); `fake_cgroup` tree |
-| `crates/fg-testkit` (dev-dependency, depends on `fg-model` only) | Rust unit and integration | 267 | `FaultStore` (an `object_store` wrapper that counts bytes and requests by kind — GET, HEAD, PUT including multipart parts, LIST, DELETE — and can fail, report not-found, block or delay by path prefix, deletes included); `FakeClock`; `eventually(deadline, cond)`; temporary store roots; `cases!` table macro |
+| `crates/fg-testkit` (dev-dependency, depends on `fg-model` only) | Rust unit and integration | 277 | `FaultStore` (an `object_store` wrapper that counts bytes and requests by kind — GET, HEAD, PUT including multipart parts, LIST, DELETE — and can fail, report not-found, block or delay by path prefix, deletes included); `FakeClock`; `eventually(deadline, cond)`; temporary store roots; `cases!` table macro; `mvp(n)`, the `FG_MVP` gate of the Python `mvp(n)` mark |
 | `python/tests/conftest.py` | Python unit | 59 | a fake lockfile and a tmp package tree for the code walker; golden key vectors shared with `fg-logic`; autouse `native`: `fieldgraph._native`, or a stand-in with `PlanningError` when unbuilt |
 | `benches/speed/_kit.py` | Speed | 135 | 150 ms latency proxy (netem when `CAP_NET_ADMIN`, otherwise a userspace TCP proxy); floor measurement (raw TCP, raw PUT, memcpy, plain-script baseline); RTT counting from elapsed time ÷ 150 ms; result record with assumptions |
 
@@ -138,9 +138,10 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `tail_run_reads_by_range` — a key-map run in a Lance global buffer is read by a byte range without opening the data.
 - `round_is_invisible_until_every_put_lands` — with one manifest PUT failing in `FaultStore`, the catalog head and SQL stay at the old version.
 
-`crates/fg-store/tests/edits.rs` — **109 lines**
+`crates/fg-store/tests/edits.rs` — **112 lines**
 - `update_reinserts_carried_cells_in_one_version` — the re-insert writes the carried cells as one run on the new fragment, in the same version as the delete. (Which cells are carried is `edit_rules`.)
 - `literal_sync_reinserts_the_suffix_in_one_version` — a change at row k deletes and re-inserts rows k.., with cell carry-over, as one version.
+- `a_renamed_field_reads_the_same_files` — a renamed field reads the same data files under its new name; a dropped field is gone and the others stay.
 
 `crates/fg-embed/tests/commit.rs` — **185 lines**
 - `multi_table_round_commits_together` — parts for three tables pending in one round commit in one catalog transaction (one `committed` time); a reader sees all three heads or none; `FaultStore` sees the coordinator write manifests and deletion files only, never read table or blob bytes.
@@ -255,9 +256,10 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `lru_plain_files_within_budget` — never above `FG_DISK_CACHE`; evicts least recent; survives a restart as plain files.
 - `sink_streams_parts_past_the_window` — a streaming upload larger than the window sends its parts while writing, within a deadline.
 
-`crates/fg-store/src/tests/tables.rs` — **167 lines**
+`crates/fg-store/src/tests/tables.rs` — **181 lines**
 - `scan_in_pos_order_across_fragments` — out-of-order fragment ids scan in `_pos` order.
 - `version_diff_deletes_carry_address_and_position` (§4 #24) — a diff yields each deleted row's `(fragment, offset)` and its `_pos`.
+- `a_name_recreated_after_drop_keeps_its_earlier_versions` — a table created under a dropped name continues the name's versions, and `table_at` finds the table holding each one (`FOR VERSION AS OF`).
 - `a_fragment_with_every_row_deleted_leaves_the_live_files` — a fragment Lance removes (every row deleted) is retired in the catalog, so readers never ask for it.
 - `a_failed_round_can_be_retried` — after a round fails with some manifests landed (one table's first), the same round commits.
 
@@ -277,14 +279,14 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_type_name_parses_back_without_field_metadata` — the column type a part or catalog row carries parses back, nested codec tags dropped.
 - `widening_rules` — table: int→float widens once; null→struct; a struct field added later reads null before; string vs int conflicts; an int out of range gives a clear error.
 
-`crates/fg-store/src/tests/sql.rs` — **55 lines**
-- `rewrite_versions_and_params` — table: numeric, `job-`, `call-` and tag versions; `:name` and positional params as literals; non-queries are rejected.
+`crates/fg-store/src/tests/sql.rs` — **53 lines**
+- `rewrite_versions_and_params` — table: numeric, `job-`, `call-` and tag versions; `:name` and positional params as literals; non-queries are rejected; `information_schema` plans.
 
 `crates/fg-store/src/tests/functions.rs` — **38 lines**
 - `extra_functions` — table: `map_concat`, `any_value`, an IN-subquery inside CASE, `array_has` over an all-null list, and JSON `->`/`->>` on string columns.
 
-`crates/fg-store/src/tests/system.rs` — **117 lines**
-- `system_provider_rows_from_catalog` — `fg.versions`, `fg.tables` (kind, columns, op) and `fg.recipes` rows derive from catalog records.
+`crates/fg-store/src/tests/system.rs` — **123 lines**
+- `system_provider_rows_from_catalog` — `fg.versions` (a cell-only version counts its cell rows), `fg.tables` (kind, op; columns = visible data columns then current recipes, no `_` columns) and `fg.recipes` rows derive from catalog records.
 
 `crates/fg-coordinator/src/tests/intake.rs` — **79 lines**
 - `committed_resend_is_answered_before_the_gen_check` — a resend of a committed seq gets the committed answer even from a fenced gen (D-n1).
@@ -332,7 +334,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `children_get_ids_positions_parents_and_stamps` — `key=` else parent `_id/i`; `_pos = P++[i]`; `__fg_h`.
 - `arguments_keep_the_codec_tag_of_their_column` — an argument, alone or in a template, keeps its column's field metadata (`fg` tag), so dataclasses and arrays reach the op as themselves.
 
-`crates/fg-node/src/tests/upload.rs` — **112 lines**
+`crates/fg-node/src/tests/upload.rs` — **115 lines**
 - `upload_window_is_the_outbox` — a full window asks for a `now` round; there is no second queue; `depth` is the share held.
 - `a_stored_checkpoint_is_read_from_its_span` (R7, O-R9) — a chain's restart state is read from `ChainStart.state_at`; an unplaced state fails.
 - `rows_are_pushed_to_each_follower_on_its_edge` (O-D5) — `Push` opens `edge/<writer>/<table>/<follower>`; a follower that leaves is closed.
@@ -432,9 +434,9 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `steal_is_not_a_fence` — a shrink hands only unread rows to the idle node, and the holder keeps committing.
 - `cross_node_live_edge_merges_in_pos_order` — per-row output of two nodes reaches a downstream stage in `_pos` order, with one node idle and sending only `Advanced`.
 
-`crates/fg-store/tests/postgres.rs` — **100 lines** (runs when `FG_TEST_PG` is set)
+`crates/fg-store/tests/postgres.rs` — **107 lines** (runs when `FG_TEST_PG` is set)
 - `postgres_keeps_every_row_of_5000_concurrent_appends` — no lost or duplicated rows.
-- `both_backends_answer_records_alike` — the same record operations give equal rows on SQLite and Postgres.
+- `both_backends_answer_records_alike` — the same record operations (put, rows, a filtered delete, chains, links, system tables) give equal rows on SQLite and Postgres.
 
 ### MVP 2 · Unit, Rust — 886 lines, 20 tests
 
@@ -586,14 +588,14 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 
 ### MVP 3 · Integration, Rust — 390 lines, 8 tests
 
-`crates/fg-embed/tests/streams.rs` — **225 lines**
+`crates/fg-embed/tests/streams.rs` — **235 lines**
 - `parent_call_key_change_aborts_expansion_only_then` (§4 #6) — relabelling a parent mid-expansion keeps going; changing an argument column drops unsent chunks and voids after the sent ones.
 - `refresh_voids_are_deletes_and_cascade` (§4 #40) — refresh voids flow as table deltas to every reader.
 - `restart_voids_after_the_restart_link_then_appends` (§4 #10) — a call restarted after link k voids `[block, >k]` and writes later links under higher k; no row is replaced in place.
 - `early_cutoff_keeps_later_links_and_their_rows` — an edit that leaves link k's state digest unchanged recomputes link k only; links after it hit and keep their rows and stamps.
 - `set_view_needs_no_commit_wait` — a set-based view over a live feed reads committed fragments and the spilled tail in one pass.
 
-`crates/fg-embed/tests/joins.rs` — **80 lines**
+`crates/fg-embed/tests/joins.rs` — **84 lines**
 - `fixed_side_join_spills_to_a_node_run` (§4 #22) — a fixed side larger than memory is spilled to a node-local key-map run and probed.
 - `live_join_waits_for_both_sides` — a join of two live inputs emits only matched rows, in order.
 
@@ -660,7 +662,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `parents_stream_chunks_in_order_and_a_retry_rewrites_nothing_it_sent` — chunks leave in parent and `_pos` order.
 - `a_deleted_parent_voids_its_children_running_ended_or_committed` — a running call stops; ended and committed children are voided.
 
-`crates/fg-node/src/tests/range.rs` — **230 lines**
+`crates/fg-node/src/tests/range.rs` — **245 lines**
 - `range_driver_closes_links_and_restarts_after_one` — links close only at checkpoints, end of pass or end of input, never at batch boundaries; a restart in the job keeps its block, voids `[block, >k]` and continues at k+1.
 - `link_part_depends_on_everything_read` (§4 #8) — a link part names every live file its read ranges passed.
 - `retry_policy_by_split` — per-row failed rows retry up to `retries`; a stream restarts after its last committed link.
@@ -735,7 +737,7 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 - `loop_parts_commit_in_one_round_across_tables` — mutually dependent parts on two tables of a loop commit together.
 - `arrival_order_link_records_one_range_per_producer` — endless, loop and `count=N` links keep one `_pos` range per producer in the link record, not in `_cursor` (O7).
 
-`crates/fg-embed/tests/follow.rs` — **70 lines**
+`crates/fg-embed/tests/follow.rs` — **74 lines**
 - `notices_reach_the_follower_in_commit_order` — two edit notices sent reversed are applied in commit order.
 - `follow_turns_commits_into_void_events` — deletes in a followed table reach the feed as `Void` events.
 
@@ -843,7 +845,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 `crates/fg-store/src/tests/snapshot.rs` — **21 lines**
 - `head_advances_by_conditional_write_only` — a lost race on `head.json` keeps the winner's snapshot.
 
-`crates/fg-store/src/tests/reconcile.rs` — **42 lines**
+`crates/fg-store/src/tests/reconcile.rs` — **39 lines**
 - `reconcile_overwrites_lance_past_the_head` — a version past the reconciled head is rewritten with the head's content; complete newer rounds are re-adopted from `{job, round}` properties; the `files`, `rounds`, `tables` and `blocks/<t>` counters rise past every id the store holds, including an orphaned table's.
 
 `crates/fg-store/src/tests/index.rs` — **37 lines**

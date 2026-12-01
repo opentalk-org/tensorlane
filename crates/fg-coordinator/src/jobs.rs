@@ -360,9 +360,9 @@ impl Shared {
                     .await?;
             let n = crate::groups::size(&plan.graph, &names, &env.workers);
             let op_keys = facts::op_keys(&plan.graph, &names);
+            let block = self.blocks.lease_block(t, &names).await?;
             let ir = LeaseIr { graph: plan.graph.clone(), run: names, read: vec![] }.encode();
             let mut lease = Lease::new(job, generation, t, Work::Graph(ir), first);
-            let block = self.blocks.block(t).await?;
             (lease.heads, lease.blocks) = (heads.clone(), block..block + 1);
             lease.lance = facts::lance(&self.catalog, &heads).await?;
             let columns = columns.unwrap_or_default();

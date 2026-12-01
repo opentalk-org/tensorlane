@@ -24,7 +24,7 @@ arrow-ipc = "59.2"
 arrow-json = "59.2"
 arrow-pyarrow = "59.2"
 arrow-row = "59.2"
-arrow-schema = "59.2"
+arrow-schema = { version = "59.2", features = ["serde"] }
 arrow-select = "59.2"
 async-trait = "0.1.92"
 base64 = "0.22"

@@ -95,26 +95,11 @@ async fn retired_packs(catalog: &Catalog, record: &RoundRecord) -> Result<()> {
     }
 }
 
-/// Renames field `old` of `t` to `new` in a manifest over Lance version `lance`; returns its Lance
-/// version for the round's `Advance.lance`. Data files are untouched: Lance maps fields by id.
-pub async fn rename_field(store: &Store, t: TableId, lance: u64, old: &str, new: &str) -> Result<u64> {
-    let m = store.manifest(t, lance).await?;
-    let mut schema = m.schema.clone();
-    let id = schema.field_id(old).map_err(|_| Error::NotFound(format!("column {old}")))?;
-    if schema.field(new).is_some() {
-        return Err(Error::Invalid(format!("column {new} exists")));
-    }
-    schema.mut_field_by_id(id).expect("found by name").name = new.to_owned();
-    let op = Operation::Project { schema, preserves_nullability: true };
-    let base = Path::from(store.table_path(t));
-    Ok(put_manifest(store, &base, Transaction::new(m.version, op, None), Some(&m), None).await?.version)
-}
-
 /// The `fg.round`, `fg.job` and `fg.tables` keys of a manifest (snapshot reconcile reads them):
 /// the round, its job and how many tables it wrote manifests for. `None` drops them.
 type Tags = Option<(u64, Option<JobId>, usize)>;
 
-async fn put_manifest(
+pub(crate) async fn put_manifest(
     store: &Store,
     base: &Path,
     tx: Transaction,
@@ -253,10 +238,7 @@ async fn step(
             )
         }
     };
-    let to = match &head {
-        Some(h) => h.version + 1,
-        None => catalog.first_version(c.table).await?,
-    };
+    let to = if let Some(h) = &head { h.version + 1 } else { catalog.first_version(c.table).await? };
     let lance_head = manifest.as_ref().or(old.as_ref()).expect("a table with a head has a manifest");
     let rows_of =
         |id: FileId| lance_head.fragments.iter().find(|f| f.id == id.0).and_then(|f| f.physical_rows);

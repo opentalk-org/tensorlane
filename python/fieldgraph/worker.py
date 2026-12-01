@@ -207,7 +207,7 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
         r.pop("__fg_rank", None)
         if (state := r.pop("__fg_resume", None)) is not None:
             r[o.resume] = state_value(state)
-    if o.batch is not None:  # one call over lists, seeded from the first row
+    if call.get("batch"):  # one call over lists, seeded from the first row
         values = await _invoke(fn, {k: [r[k] for r in rows] for k in rows[0]}, None)
     else:
         values = []

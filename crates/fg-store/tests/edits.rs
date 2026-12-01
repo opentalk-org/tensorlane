@@ -101,9 +101,12 @@ async fn literal_sync_reinserts_the_suffix_in_one_version() {
 async fn a_renamed_field_reads_the_same_files() {
     let e = table(&["a", "b"]).await;
     let lance = e.2.head_row(e.3).await.unwrap().unwrap().lance;
-    let renamed = tables::rename_field(&e.1, e.3, lance, "x", "z").await.unwrap();
+    let renamed = tables::rename_field(&e.1, e.3, lance, "x", Some("z")).await.unwrap();
     let at = [RowAddr::new(FileId(16), 1)];
     let z = tables::take(&e.1, e.3, renamed, &at, &["z"]).await.unwrap();
     assert_eq!((renamed, z.column(0).as_primitive::<Int64Type>().values().to_vec()), (lance + 1, vec![2]));
     assert!(tables::take(&e.1, e.3, renamed, &at, &["x"]).await.is_err(), "the old name is gone");
+    let dropped = tables::rename_field(&e.1, e.3, renamed, "z", None).await.unwrap();
+    assert!(tables::take(&e.1, e.3, dropped, &at, &["z"]).await.is_err(), "a dropped field is gone");
+    assert!(tables::take(&e.1, e.3, dropped, &at, &["_id"]).await.is_ok(), "and the others stay");
 }

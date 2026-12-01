@@ -91,7 +91,7 @@ def test_gpu_call_reports_gpu_seconds(p):
     t = p.table("t", rows(3))
     t["g"] = fg.op(busy)(t.x)
     t["c"] = fg.op(plain, name="cpu_only")(t.x)
-    p.worker("gpu", ops=[busy], gpu=1)
+    p.worker("gpu", ops=["busy"], gpu=1)
     assert p.run(t.g, t.c).wait(120).status == "succeeded"
     calls = p.sql("SELECT op, gpu_seconds, worker_s FROM fg.calls WHERE op IN ('busy', 'cpu_only')")
     for c in calls.to_pylist():

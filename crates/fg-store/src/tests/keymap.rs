@@ -89,15 +89,20 @@ async fn commit_registers_tail_runs() -> Result<()> {
     let ids: ArrayRef = Arc::new(StringArray::from(vec!["a", "b"]));
     let pos: ArrayRef = Arc::new(Pos::to_arrow(&[Pos(vec![0]), Pos(vec![1])]));
     let rows = RecordBatch::try_from_iter([("_id", ids), ("_pos", pos)])?;
-    let data = crate::tables::write_fragment(&store, t, FileId(16), &rows).await?;
-    let change = Change { table: t, files: vec![data, cells(&store, t).await?], deletes: vec![], job: None };
+    // Fragment 16 holds the 2 children of call key(3) of op key(0): a 1→N cache run in its tail.
+    let data = crate::tables::write_children(&store, t, FileId(16), &rows, &[], key(0), &[(key(3), 0, 2)]);
+    let change = Change { table: t, files: vec![data.await?, cells(&store, t).await?], deletes: vec![], job: None };
     assert!(cache_runs(&store, &catalog, &[key(0)]).await?.is_empty(), "not before the round");
     commit(&store, &catalog, std::slice::from_ref(&change)).await?;
     let runs = cache_runs(&store, &catalog, &[key(0)]).await?;
-    assert_eq!(runs, [Run::from(&change.files[1])]);
-    // A fresh store, as on another node, reads the footer from the tail.
+    assert_eq!(runs[0], Run::from(&change.files[1]), "cell runs and fragments, newest first");
+    // A fresh store, as on another node, reads the footers from the tails.
     let fresh = Store::new(Arc::new(s.faults.clone()), &s.url)?;
-    let hit = lookup::<Loc>(&fresh, &runs, &[key(1)]).await?;
-    assert_eq!(hit[0].map(|l| (l.file, l.row)), Some((FileId(17), 0)));
+    let hit = lookup::<Loc>(&fresh, &runs, &[key(1), key(3)]).await?;
+    let got: Vec<_> = hit.iter().map(|h| h.map(|l| (l.file, l.row, l.n))).collect();
+    assert_eq!(got, [Some((FileId(17), 0, 1)), Some((FileId(16), 0, 2))]);
+    let files = catalog.cell_runs(&[key(0)]).await?;
+    let children = crate::tables::children(&fresh, &files[1], hit[1].unwrap()).await?;
+    assert_eq!(children.column(0).as_ref(), rows.column(0).as_ref(), "a hit reads its children");
     Ok(())
 }

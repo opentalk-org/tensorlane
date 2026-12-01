@@ -265,3 +265,13 @@ macro_rules! cases {
         }
     };
 }
+
+/// Whether MVP `n` is claimed (`FG_MVP`, default 1), as the Python `mvp(n)` mark: a test of a
+/// later MVP returns early, saying so, until the env claims its MVP.
+pub fn mvp(n: u32) -> bool {
+    let reached = std::env::var("FG_MVP").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    if n > reached {
+        eprintln!("skipped: needs MVP {n} (FG_MVP={reached})");
+    }
+    n <= reached
+}

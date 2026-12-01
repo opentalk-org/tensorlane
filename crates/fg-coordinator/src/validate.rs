@@ -20,6 +20,7 @@ use fg_model::wire::{Ids as IdsMsg, Part};
 use fg_model::{Error, Result};
 use fg_store::keymap::{self, Run};
 use fg_store::{catalog::Catalog, objstore::Store, tables};
+use lance::deps::datafusion::arrow::util::display::array_value_to_string;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Where an `_id` row is: its position (evidence; empty for a committed row) and its address.
@@ -202,8 +203,11 @@ pub(crate) async fn typed(
                 continue;
             }
         };
-        if &fg_store::schema::widen(n, have, t)? != have {
-            return Err(Error::Invalid(format!("column {n} is {have}: {t} values do not fit")));
+        if fg_store::schema::widen(n, have, t).ok().as_ref() != Some(have) {
+            let value = (0..c.len()).find(|i| c.is_valid(*i)).map(|i| array_value_to_string(c, i));
+            let (have, t) = (have.to_string().to_lowercase(), t.to_string().to_lowercase());
+            let value = value.transpose()?.unwrap_or_default();
+            return Err(Error::Invalid(format!("column {n} holds {have}; {t} value {value:?} does not fit")));
         }
         columns.push(fg_store::schema::cast(n, c, have)?);
         fields.push(std::sync::Arc::new(f.as_ref().clone().with_data_type(have.clone())));

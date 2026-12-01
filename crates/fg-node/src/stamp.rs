@@ -175,8 +175,9 @@ pub(crate) fn init(op: &fg_logic::ir::OpSpec) -> Result<Option<fg_model::wire::I
 pub(crate) fn call(op: &fg_logic::ir::OpSpec, key: Key, args: RecordBatch) -> fg_model::wire::Call {
     let (op_key, seed, lang, entry) = (op.op_key, keys::seed(&key), op.lang.clone(), op.entry.clone());
     let instance = (!op.init.is_empty()).then_some(op.op_key);
-    let (method, streams, tmpdir) = (None, vec![], String::new());
-    fg_model::wire::Call { op_key, call_key: key, seed, lang, entry, args, instance, method, streams, tmpdir }
+    let (method, streams, tmpdir, batch) = (None, vec![], String::new(), op.exec.batch.is_some());
+    let call_key = key;
+    fg_model::wire::Call { op_key, call_key, seed, lang, entry, args, instance, method, streams, tmpdir, batch }
 }
 
 /// The 1→N children of a parent: `_id` (the `key=` field of each record; where it is missing or

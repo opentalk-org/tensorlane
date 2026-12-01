@@ -175,6 +175,48 @@ pub(crate) fn node_row(h: &fg_model::wire::Hello, alive: bool) -> fg_model::flee
     }
 }
 
+/// The `fg.workers` rows that changed since the node's last beat: new or changed workers, and
+/// gone ones as exited.
+fn worker_rows(
+    n: &mut crate::leases::NodeRef,
+    defs: &[fg_model::rpc::WorkerDef],
+    now: Vec<fg_model::wire::WorkerState>,
+) -> Vec<fg_model::fleet::Worker> {
+    if now == n.workers {
+        return vec![];
+    }
+    let node = n.hello.as_ref().map_or_else(String::new, |h| h.node.clone());
+    let row = |w: &fg_model::wire::WorkerState, alive: bool| {
+        let def = defs.iter().find(|d| d.name == w.name);
+        let ops: Vec<&str> = def.map(|d| d.ops.iter().map(|o| o.op.as_str()).collect()).unwrap_or_default();
+        let status = match (alive, w.status.as_str()) {
+            (false, _) => "exited",
+            (true, "idle" | "running" | "draining") => "running",
+            (true, other) => other,
+        };
+        fg_model::fleet::Worker {
+            node_id: node.clone(),
+            process: w.process.into(),
+            name: w.name.clone(),
+            env: def.and_then(|d| d.env.clone()),
+            cpu: def.map_or(1.0, |d| d.cpu),
+            gpu: def.map_or(0.0, |d| d.gpu),
+            memory: def.map_or_else(String::new, |d| d.memory.clone()),
+            ops: serde_json::to_string(&ops).expect("names serialize"),
+            transport: n.transport().into(),
+            started: crate::jobs::now(),
+            alive,
+            status: status.into(),
+            reason: None,
+        }
+    };
+    let gone = n.workers.iter().filter(|w| !now.iter().any(|x| x.process == w.process));
+    let mut rows: Vec<_> = gone.map(|w| row(w, false)).collect();
+    rows.extend(now.iter().filter(|w| !n.workers.contains(w)).map(|w| row(w, w.alive)));
+    n.workers = now;
+    rows
+}
+
 /// A node's `node` stream: `Hello` → `Welcome`, then beats.
 async fn hello(s: &Arc<Shared>, node: u64, stream: Stream) {
     while let Ok(Some(msg)) = stream.recv().await {
@@ -206,13 +248,20 @@ async fn hello(s: &Arc<Shared>, node: u64, stream: Stream) {
                 }
             }
             Msg::Beat(beat) => {
-                let idle = match s.fleet.lock().unwrap().nodes.get_mut(&node) {
-                    Some(n) => {
-                        (n.seen, n.load, n.silent) = (std::time::Instant::now(), beat.load, false);
-                        n.leases.is_empty() && !n.draining
+                let (idle, rows) = {
+                    let mut f = s.fleet.lock().unwrap();
+                    let defs = f.nodes.get(&node).map(|n| n.defs(&f.leases)).unwrap_or_default();
+                    match f.nodes.get_mut(&node) {
+                        Some(n) => {
+                            (n.seen, n.load, n.silent) = (std::time::Instant::now(), beat.load, false);
+                            (n.leases.is_empty() && !n.draining, worker_rows(n, &defs, beat.workers))
+                        }
+                        None => (false, vec![]),
                     }
-                    None => false,
                 };
+                if !rows.is_empty() {
+                    let _ = s.catalog.put(&rows).await;
+                }
                 // An idle node takes work from the largest lease.
                 if idle {
                     s.spread().await;

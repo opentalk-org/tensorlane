@@ -21,8 +21,9 @@ use fg_model::ids::{FileId, GenId, Pos, RowAddr, TableId};
 use fg_model::record::TableKind;
 use fg_model::rpc::WriteGrant;
 use fg_model::{Error, Result};
+use fg_store::catalog::{Advance, Catalog, RoundRecord};
+use fg_store::objstore::Store;
 use fg_store::tables::{self, Carry, Change, Reinsert};
-use fg_store::{catalog::Catalog, objstore::Store};
 use futures::TryStreamExt;
 use lance::deps::datafusion::arrow::compute::{cast, concat_batches, take_record_batch};
 use std::collections::{BTreeSet, HashMap};
@@ -247,6 +248,19 @@ async fn write(cx: &Ctx<'_>, t: TableId, old: &RecordBatch, (new, block): (Recor
 async fn editable(cx: &Ctx<'_>, table: &str) -> Result<TableId> {
     let t = cx.catalog.table_id(table).await?;
     t.ok_or_else(|| Error::NotFound(format!("table {table:?}")))
+}
+
+/// Drops input column `column` of editable `table`: a version whose Lance schema lacks it.
+pub async fn drop_column(cx: &Ctx<'_>, table: &str, column: &str) -> Result<()> {
+    let t = cx.catalog.table(table, TableKind::Editable).await?;
+    let head =
+        cx.catalog.head_row(t).await?.ok_or_else(|| Error::NotFound(format!("column {table}.{column}")))?;
+    let lance = if head.lance == 0 { head.version } else { head.lance };
+    let lance = Some(tables::rename_field(cx.store, t, lance, column, None).await?);
+    let (from, to, kind) = (Some(head.version), head.version + 1, fg_model::record::VersionKind::Edit);
+    let advance =
+        Advance { table: t, from, to, lance, kind, rows: 0, job: None, files: vec![], coverage: vec![] };
+    cx.catalog.commit(&RoundRecord { advances: vec![advance], ..Default::default() }).await
 }
 
 /// Defines `table` as the literal `rows`, or syncs it to them.

@@ -46,3 +46,20 @@ async fn file_ids_never_collide_across_gens() {
     assert!(!g1.refill_due(FileId(last.start)));
     assert!(g1.refill_due(FileId(last.start + 512)));
 }
+
+#[tokio::test]
+async fn a_writer_lease_gets_its_writers_rank_as_its_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = catalog(&dir).await;
+    let t = catalog.create_table("out").await.unwrap();
+    let b = Blocks::new(catalog);
+    let writer =
+        |source: &str| vec![fg_logic::ir::Name::Writer { table: "out".into(), source: source.into() }];
+    let first = b.lease_block(t, &writer("a")).await.unwrap();
+    let second = b.lease_block(t, &writer("b")).await.unwrap();
+    assert!(first >= 1 && second > first, "each writer of a table has its own rank: {first}, {second}");
+    assert_eq!(b.lease_block(t, &writer("a")).await.unwrap(), first, "a writer keeps its rank across runs");
+    let column = vec![fg_logic::ir::Name::Column { table: "out".into(), column: "y".into() }];
+    let fresh = [b.lease_block(t, &column).await.unwrap(), b.lease_block(t, &column).await.unwrap()];
+    assert!(fresh[1] > fresh[0], "other leases get fresh blocks: {fresh:?}");
+}

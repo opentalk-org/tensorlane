@@ -164,7 +164,11 @@ impl Shared {
             *v = self.catalog.head(*t).await?;
         }
         lease.lance = facts::lance(&self.catalog, &lease.heads).await?;
-        let block = self.blocks.block(lease.table).await?;
+        let run = match &lease.work {
+            Work::Graph(ir) => LeaseIr::decode(ir)?.run,
+            _ => vec![],
+        };
+        let block = self.blocks.lease_block(lease.table, &run).await?;
         lease.blocks = block..block + 1;
         if let Work::Graph(ir) = &lease.work {
             let ir = LeaseIr::decode(ir)?;

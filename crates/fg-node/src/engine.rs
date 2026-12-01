@@ -122,7 +122,6 @@ impl Sink {
     }
 
     /// Waits until every part sent is committed.
-    #[expect(dead_code, reason = "N-chain's `Sink::commit` calls it (R19)")]
     pub(crate) async fn settled(&mut self) -> Result<()> {
         self.publisher.settled().await
     }

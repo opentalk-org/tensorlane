@@ -431,6 +431,7 @@ impl Catalog {
     pub async fn rank(&self, t: TableId, writer: &str) -> Result<i64>;      // [add] M3 allocate-or-get
     pub async fn rows<R: records::Row>(&self, q: Query) -> Result<Vec<R>>;  // [add] M2 generic S1 read; Row = Record + Values + FromRow (both backends)
     pub async fn put<R: records::Row>(&self, rows: &[R]) -> Result<()>;     // [add] M2 generic upsert
+    pub async fn delete<R: records::Row>(&self, q: Query) -> Result<u64>;    // [add] M5 generic filtered delete (secret rm, store unset, project rm); no filter = Invalid
 }
 pub struct RoundRecord { round: u64, advances: Vec<Advance>, chains: Vec<Chain>, links: Vec<LinkRow>,
     values: Vec<ValueRow>, packs: Vec<Pack>, swaps: Vec<Swap>, retired: Vec<(TableId, FileId)> } // [add] M2–M5

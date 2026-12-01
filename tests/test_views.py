@@ -2,14 +2,12 @@ import datetime
 import os
 import time
 
-import fieldgraph as fg
 import pytest
-
 from conftest import wait_until
 
-pytestmark = pytest.mark.skip(
-    reason="MVP 3: views run on nodes once C, L, S-cat and N-cell wire them (N-view)"
-)
+import fieldgraph as fg
+
+pytestmark = pytest.mark.mvp(3)
 
 
 def rows(p, query: str, params=None) -> list[dict]:

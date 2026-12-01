@@ -57,6 +57,7 @@ async fn run(m: &ArgMatches) -> Result<i32> {
 async fn client(m: &ArgMatches) -> Result<i32> {
     let (variant, leaf) = cli::variant(m).ok_or_else(|| Error::Invalid("unknown command".into()))?;
     let rpc = cli::rpc(variant, leaf)?;
+    let format = cli::Format::from_env(std::env::var("FG_SQL_FORMAT").ok().as_deref())?;
     let mut body = vec![];
     if cli::reads_stdin(variant, leaf) {
         let mut secret = String::new();
@@ -68,8 +69,9 @@ async fn client(m: &ArgMatches) -> Result<i32> {
     if !text.is_empty() {
         println!("{text}");
     }
-    for batch in rows {
-        println!("{batch:?}");
+    let text = cli::rows(format, &rows)?;
+    if !text.is_empty() {
+        println!("{text}");
     }
     Ok(code)
 }
@@ -119,8 +121,10 @@ async fn server(m: &ArgMatches) -> Result<()> {
         lease_ttl: beat * 3,
     };
     let c = fg_coordinator::Coordinator::open(config.store, config.catalog, c_config).await?;
+    c.set_key(fg_coordinator::sealing_key(&home().join(".fieldgraph").join("server"))?)?;
     let listen = std::env::var("FG_LISTEN").unwrap_or_else(|_| LISTEN.into());
-    let (host, port) = listen.rsplit_once(':').ok_or_else(|| Error::Invalid(format!("FG_LISTEN {listen}")))?;
+    let (host, port) =
+        listen.rsplit_once(':').ok_or_else(|| Error::Invalid(format!("FG_LISTEN {listen}")))?;
     let port: u16 = port.parse().map_err(|_| Error::Invalid(format!("FG_LISTEN {listen}")))?;
     let clients = Listener::bind_tcp(&listen, tls.clone()).await?;
     let nodes = Listener::bind_tcp(&format!("{host}:{}", if port == 0 { 0 } else { port + 1 }), tls).await?;

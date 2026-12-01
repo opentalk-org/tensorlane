@@ -8,7 +8,7 @@ import pytest
 
 import fieldgraph as fg
 
-pytestmark = pytest.mark.skip(reason="MVP 4: loops run once a loop driver routes members' rows (N-chain R26)")
+pytestmark = pytest.mark.mvp(4)
 
 
 @dataclasses.dataclass

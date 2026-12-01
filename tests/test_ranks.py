@@ -9,9 +9,7 @@ import pytest
 
 import fieldgraph as fg
 
-pytestmark = pytest.mark.skip(
-    reason="MVP 4: one lease per rank; waits on C closing group links and N-host setting the rank env"
-)
+pytestmark = pytest.mark.mvp(4)
 
 ENV = ("RANK", "WORLD_SIZE", "LOCAL_RANK", "PEERS", "MASTER_ADDR", "MASTER_PORT", "PATH")
 

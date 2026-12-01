@@ -6,9 +6,9 @@ use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use fg_embed::{Config, Embed};
 use fg_link::{Fault, Link};
 use fg_logic::ir::{BatchSpec, GraphSpec, OpSpec};
-use fg_model::{ids::Key, record::JobState, rpc::Reply, wire::Mark, wire::Msg, wire::Rpc};
+use fg_model::{ids::Key, record::JobState, wire::Mark, wire::Msg, wire::Rpc};
 use fg_store::{catalog::Catalog, objstore::Store};
-use fg_testkit::{Counts, TempStore, cases, eventually};
+use fg_testkit::{Action, Counts, Op, TempStore, cases, eventually};
 use std::{sync::Arc, time::Duration};
 
 /// Serves `y = x` and exits, when re-executed as a worker.
@@ -28,7 +28,8 @@ async fn worker() {
 }
 fn rows(ids: std::ops::Range<i64>) -> RecordBatch {
     let id: ArrayRef = Arc::new(StringArray::from_iter_values(ids.clone().map(|i| format!("k{i}"))));
-    RecordBatch::try_from_iter([("_id", id), ("x", Arc::new(Int64Array::from_iter_values(ids)) as ArrayRef)]).unwrap()
+    RecordBatch::try_from_iter([("_id", id), ("x", Arc::new(Int64Array::from_iter_values(ids)) as ArrayRef)])
+        .unwrap()
 }
 /// `y = f(x)` on `t`, and `z = g(y)` for a chain.
 fn graph(chain: bool) -> GraphSpec {
@@ -60,7 +61,8 @@ fn transactions(db: &std::path::Path) -> u32 {
 }
 /// Row `id`'s target requests and transactions, and its `M`.
 fn target(id: &str) -> (Counts, u32) {
-    let row = include_str!("../../../docs/requests.md").lines().find(|l| l.starts_with(&format!("| `{id}` |")));
+    let row =
+        include_str!("../../../docs/requests.md").lines().find(|l| l.starts_with(&format!("| `{id}` |")));
     let m = row.unwrap().split('|').nth(4).unwrap().split_whitespace().find_map(|w| w.strip_prefix('M'));
     (Counts::target(id), m.map_or(0, |m| m.parse().unwrap()))
 }
@@ -88,7 +90,7 @@ async fn local_requests_match_requests_md() {
         let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
         let db = s.dir.path().join("catalog.sqlite");
         let cat = Catalog::open(db.to_str().unwrap()).await.unwrap();
-        let mut config = Config::new(store, cat.clone());
+        let mut config = Config::new(store.clone(), cat.clone());
         config.launchers = vec![fg_node::Launcher { lang: "rust-test".into(), argv: argv.clone() }];
         config.commit_interval = Duration::from_secs(3600);
         let p = Embed::open(config).await.unwrap();
@@ -104,6 +106,8 @@ async fn local_requests_match_requests_md() {
             p.rpc(Rpc::Append { table: "t".into() }, vec![rows(100..101)]).await.unwrap();
         }
         let (mut tx, mut m, mut log) = (transactions(&db), messages(&p), s.faults.take_requests());
+        log.clear();
+        let (mut got_tx, mut got_m) = (0, 0);
         match act {
             "open" => (tx, m) = (0, 0),
             "create" => p.define("u", rows(0..100)).await.unwrap(),
@@ -113,9 +117,15 @@ async fn local_requests_match_requests_md() {
             "sync" => p.define("t", rows(1..101)).await.unwrap(),
             "same" => p.define("t", rows(0..100)).await.unwrap(),
             "submit" => {
-                p.links().inject("lease/", Fault::Hold);
-                p.run(&graph(false)).await.unwrap();
-                eventually(deadline, async || p.links().held("lease/") > 0).await;
+                // Data reads block, so what is counted is the submit and its lease.
+                let t = cat.table_id("t").await.unwrap().unwrap();
+                s.faults.inject(Op::Get, &format!("{}/data/", store.table_path(t)), Action::Block);
+                job = Some(p.run(&graph(false)).await.unwrap());
+                eventually(deadline, async || p.links().sent("Lease") > 0).await;
+                log.extend(s.faults.take_requests());
+                (got_tx, got_m) = (transactions(&db) - tx, messages(&p) - m);
+                s.faults.clear(&format!("{}/data/", store.table_path(t)));
+                assert_eq!(p.wait(&job.unwrap()).await.unwrap(), JobState::Succeeded);
             }
             "run" | "1pct" => run(&p, &graph(false)).await,
             "chain" => run(&p, &graph(true)).await,
@@ -136,9 +146,11 @@ async fn local_requests_match_requests_md() {
                 assert_eq!(p.wait(&job).await.unwrap(), JobState::Succeeded);
             }
         }
-        log.extend(s.faults.take_requests());
-        let got = Counts { tx: transactions(&db) - tx, ..Counts::of(&log) };
-        let got = (got, messages(&p) - m);
+        if act != "submit" {
+            log.extend(s.faults.take_requests());
+            (got_tx, got_m) = (transactions(&db) - tx, messages(&p) - m);
+        }
+        let got = (Counts { tx: got_tx, ..Counts::of(&log) }, got_m);
         if got != target(id) {
             let paths: Vec<_> = log.iter().map(|r| format!("{:?} {}", r.op, r.path)).collect();
             failed.push(format!("{id}: {got:?} != {:?}\n    {}", target(id), paths.join("\n    ")));

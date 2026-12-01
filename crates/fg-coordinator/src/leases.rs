@@ -36,6 +36,8 @@ pub(crate) struct NodeRef {
     pub(crate) draining: bool,
     /// No Beat for the lease TTL: its leases were fenced, and it gets none until it beats again.
     pub(crate) silent: bool,
+    /// The workers of its last Beat that changed `fg.workers`.
+    pub(crate) workers: Vec<fg_model::wire::WorkerState>,
 }
 
 /// A granted lease: where it runs and its stream. The lease is kept for a relet.
@@ -133,7 +135,24 @@ fn offer(n: &NodeRef, leases: &HashMap<GenId, Held>) -> Offer {
     for w in held {
         (cpu, gpu, memory) = (cpu - w.cpu, gpu - w.gpu, memory.saturating_sub(bytes(&w.memory).unwrap_or(0)));
     }
-    Offer { cpu, gpu, memory, labels: h.labels.clone(), version: h.version.clone() }
+    Offer { cpu, gpu, memory, labels: names(h), version: h.version.clone() }
+}
+
+/// What `hosts=` patterns match: the node's id, its host and its labels.
+fn names(h: &Hello) -> Vec<String> {
+    [&[h.node.clone(), h.host.clone()][..], &h.labels].concat()
+}
+
+impl NodeRef {
+    /// How its workers reach the cluster: `tcp+tls` from another machine, else `memfd`.
+    pub(crate) fn transport(&self) -> &'static str {
+        if self.link.peer().addr.is_empty() { "memfd" } else { "tcp+tls" }
+    }
+
+    /// The worker definitions of the leases it holds.
+    pub(crate) fn defs(&self, leases: &HashMap<GenId, Held>) -> Vec<WorkerDef> {
+        self.leases.iter().filter_map(|g| leases.get(g)).flat_map(|l| l.lease.env.workers.clone()).collect()
+    }
 }
 
 impl Fleet {
@@ -147,6 +166,7 @@ impl Fleet {
             load: NodeLoad::default(),
             draining: false,
             silent: false,
+            workers: vec![],
         };
         self.nodes.insert(self.next, node);
         self.next
@@ -223,7 +243,7 @@ impl Fleet {
     /// Each node's whole capacity, from its Hello.
     pub(crate) fn capacities(&self) -> Vec<Offer> {
         let hellos = self.nodes.values().filter_map(|n| n.hello.as_ref());
-        let offer = |h: &Hello| (h.cpu, h.gpu, h.memory, h.labels.clone(), h.version.clone());
+        let offer = |h: &Hello| (h.cpu, h.gpu, h.memory, names(h), h.version.clone());
         hellos
             .map(offer)
             .map(|(cpu, gpu, memory, labels, version)| Offer { cpu, gpu, memory, labels, version })

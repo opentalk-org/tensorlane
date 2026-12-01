@@ -30,7 +30,8 @@ use object_store::path::Path;
 use std::ops::Range;
 use std::sync::Arc;
 
-pub use crate::commit::{Carry, Change, Reinsert, commit, commit_with, reinsert, rename_field};
+pub use crate::commit::{Carry, Change, Reinsert, commit, commit_with, reinsert};
+pub use crate::compact::rename_field;
 pub(crate) use crate::lancefile::{deletions, open, read, read_columns, read_file};
 
 /// The Lance file version of every file fieldgraph writes.

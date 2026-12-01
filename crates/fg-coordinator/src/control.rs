@@ -177,8 +177,13 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         }
         Rpc::DeleteRecipe { table, column } => {
             let t = s.idle(&table).await?;
-            s.computed(t, &table, &column).await?;
-            s.catalog.remove_recipe(t, &column).await?;
+            match s.computed(t, &table, &column).await {
+                Err(Error::NotFound(_)) => crate::edits::drop_column(&cx, &table, &column).await?,
+                found => {
+                    found?;
+                    s.catalog.remove_recipe(t, &column).await?
+                }
+            }
             s.facts.forget(t);
             reply(Reply::Done)
         }
@@ -234,10 +239,15 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             reply(Reply::Done)
         }
         Rpc::StoreLs { org } => reply(Reply::Json(s.list_stores(org.as_deref()).await?)),
-        // Removing a row needs a catalog delete (requested of S-cat).
-        Rpc::SecretRm { .. } | Rpc::StoreUnset { .. } | Rpc::ProjectRm { .. } => {
-            later("removing secrets, stores and projects", 2)
+        Rpc::SecretRm { name } => {
+            s.unset::<fg_model::fleet::Secret>("name", &name, None).await?;
+            reply(Reply::Done)
         }
+        Rpc::StoreUnset { target, org } => {
+            s.unset::<fg_model::fleet::StoreRow>("target", &target, org.as_deref()).await?;
+            reply(Reply::Done)
+        }
+        Rpc::ProjectRm { .. } => later("removing projects", 2),
         Rpc::WorkerStop { .. } | Rpc::Upgrade { .. } => later("worker control and updates", 2),
         Rpc::Progress { job } => rows(s.progress(job).into_iter().collect()),
         Rpc::Diagram { ir } => {
@@ -341,6 +351,25 @@ impl Shared {
         }
         let record = self.catalog.job(job).await?;
         Ok((record.ok_or_else(|| Error::NotFound(format!("{job}")))?.status, None))
+    }
+
+    /// `fg secret rm` (column `name`) and `fg store unset` (`target`): the rows go, bucket data stays.
+    pub(crate) async fn unset<R: fg_store::records::Row>(
+        &self,
+        column: &str,
+        name: &str,
+        org: Option<&str>,
+    ) -> Result<()> {
+        let org = match org {
+            Some(o) => o.to_owned(),
+            None => fg_store::serve::org(&self.catalog).await?,
+        };
+        let (filter, binds) = (Some(format!("org = ? AND {column} = ?")), vec![org.into(), name.into()]);
+        let q = fg_model::record::Query { filter, binds, ..Default::default() };
+        match self.catalog.delete::<R>(q).await? {
+            0 => Err(Error::NotFound(format!("{name:?} is not set"))),
+            _ => Ok(()),
+        }
     }
 }
 

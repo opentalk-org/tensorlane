@@ -162,6 +162,9 @@ pub struct Call {
     pub streams: Vec<String>,
     /// Per-call `TMPDIR`; empty before MVP 5.
     pub tmpdir: String,
+    /// A `Batch` op: one call over the argument lists, not one per row.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub batch: bool,
 }
 
 /// Body: one row of init arguments (and `__fg_resume`).

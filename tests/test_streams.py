@@ -9,9 +9,7 @@ import pytest
 
 import fieldgraph as fg
 
-pytestmark = pytest.mark.skip(
-    reason="MVP 3: reruns wait on stored chain starts (N-chain R24), the ordered feed (R23) and checkpoint reads (R22)"
-)
+pytestmark = pytest.mark.mvp(3)
 
 
 @dataclasses.dataclass

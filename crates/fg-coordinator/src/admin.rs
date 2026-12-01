@@ -281,6 +281,9 @@ impl Shared {
         let q = Query { filter: Some("id = ?".into()), binds: vec![id.into()], ..Query::default() };
         let token = self.catalog.rows::<Token>(q).await?.pop();
         let token = token.ok_or_else(|| Error::NotFound(format!("token {id:?}")))?;
+        if token.revoked.is_some() {
+            return Err(Error::Invalid(format!("token {id:?} is already revoked")));
+        }
         self.catalog.put(&[Token { revoked: Some(crate::jobs::now()), ..token }]).await
     }
 

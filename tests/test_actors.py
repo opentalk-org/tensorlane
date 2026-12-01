@@ -11,7 +11,7 @@ from conftest import start_script, wait_until, within
 
 import fieldgraph as fg
 
-pytestmark = pytest.mark.skip(reason="MVP 4: actor replies wait for their commit (N-chain R19)")
+pytestmark = pytest.mark.mvp(4)
 
 
 @dataclasses.dataclass

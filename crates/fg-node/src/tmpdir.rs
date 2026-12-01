@@ -311,7 +311,6 @@ impl CallStream {
     /// Gives up on an unfinished call, as at its timeout: the slot replaces its worker before its
     /// next call, since a sync worker stuck in the call would hold up every later one. The other
     /// calls open on that worker fail as transient.
-    #[expect(dead_code, reason = "N-cell: the call timeout")]
     pub(crate) fn abandon(self) {
         if !self.done.load(Relaxed) {
             self.lost.store(true, Relaxed);

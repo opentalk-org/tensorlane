@@ -63,7 +63,7 @@ const TABLES: &[(&str, &str, &str)] = &[
         "id utf8, name utf8?, status utf8, submitted ts?, started ts?, finished ts?, git_commit utf8?,
          git_dirty_hash utf8?, bundle utf8?, client_host utf8?, targets list?, pinned bool, inputs inputs?",
         "SELECT id, name, status, submitted, started, finished, git_commit, git_dirty_hash, bundle,
-           client_host, NULL, pinned, NULL FROM jobs ORDER BY submitted",
+           client_host, targets, pinned, inputs FROM jobs ORDER BY submitted",
     ),
     (
         "ops",

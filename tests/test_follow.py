@@ -2,14 +2,12 @@ import os
 import signal
 import time
 
-import fieldgraph as fg
 import pytest
-
 from conftest import wait_until
 
-pytestmark = pytest.mark.skip(
-    reason="MVP 4: follow=True runs once C, L and N-cell feed notices to views (N-view)"
-)
+import fieldgraph as fg
+
+pytestmark = pytest.mark.mvp(4)
 
 ROUND = 15  # seconds: well above one commit round in test mode
 
@@ -187,7 +185,7 @@ def test_chain_of_views_streams_without_commit_waits(p, follows):
     follows(*views)
     wait_until(lambda: rows(p, "SELECT s FROM v4") == [{"s": 1}], ROUND)
     t = p.table("t")
-    rounds = lambda: rows(p, "SELECT count(*) AS n FROM fg.versions WHERE table_name = 'v4'")[0]["n"]  # noqa: E731
+    rounds = lambda: rows(p, "SELECT count(*) AS n FROM fg.versions WHERE table_name = 'v4'")[0]["n"]
     before = rounds()
     t.append([{"id": "b", "x": 2, "g": "g"}])
     wait_until(lambda: rows(p, "SELECT s FROM v4") == [{"s": 3}], ROUND)

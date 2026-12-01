@@ -212,8 +212,8 @@ impl Range {
         let (call_key, seed, lang, entry) =
             (self.chain.call_key, self.chain.seed(), op.lang.clone(), op.entry.clone());
         let (instance, method, tmpdir) = (None, None, String::new());
-        let call =
-            Call { op_key: op.op_key, call_key, seed, lang, entry, args, instance, method, streams, tmpdir };
+        let (op_key, batch) = (op.op_key, false);
+        let call = Call { op_key, call_key, seed, lang, entry, args, instance, method, streams, tmpdir, batch };
         let call: Arc<dyn Reply> = self.host.call(call).await?.into();
         let (tx, replies) = mpsc::channel(64);
         let (reader, weak) = (call.clone(), tx.downgrade());

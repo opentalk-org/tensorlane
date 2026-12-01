@@ -17,6 +17,7 @@ fg-coordinator.workspace = true
 fg-node.workspace = true
 fg-embed.workspace = true
 fg-logic.workspace = true
+arrow-json.workspace = true
 base64.workspace = true
 clap.workspace = true
 rcgen.workspace = true

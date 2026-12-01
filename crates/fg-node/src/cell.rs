@@ -7,7 +7,8 @@
 //! row that still fails is a failure record, never a cached cell. A 1→1 cell is a 1→N call with
 //! n = 1 whose sink writes at its parent row's address.
 //!
-//! Batches run concurrently, at most `IN_FLIGHT`, and release in arrival order: each batch's cells
+//! Input batches are cut into slices of as many rows as a stage's calls in flight hold (`slice`).
+//! Slices run concurrently, at most `IN_FLIGHT`, and release in arrival order: each slice's cells
 //! and computed rows (never hits or covered rows: they are stored already) go out after the batch
 //! before it, so a void or mark arriving behind a batch leaves behind it. Input rows carry
 //! `_rowaddr` (Lance's `fragment << 32 | offset`), `_id`, the argument columns and the committed
@@ -252,6 +253,9 @@ pub(crate) struct Cell {
     shared: Option<Arc<Shared>>,
     order: Ordered,
     procs: Option<Arc<Procs>>,
+    /// Input rows per slice: as many as the stages' calls in flight hold, so a slow row holds
+    /// back only its slice, and the slices before it commit.
+    slice: usize,
 }
 
 impl Cell {
@@ -262,8 +266,23 @@ impl Cell {
             ir::Store::Unstored => None,
         };
         let out = Out { writers: columns.iter().map(writer).collect(), ..Out::default() };
+        let per_call = |c: &Column| c.stage.op.exec.batch.as_ref().map_or(1, |b| b.max_items.max(1) as usize);
+        let slice = columns.iter().map(|c| c.limit.max() * per_call(c)).min().unwrap_or(1);
         let shared = Some(Arc::new(Shared { columns, out: Mutex::new(out) }));
-        Cell { table, shared, order: Ordered::new(IN_FLIGHT), procs }
+        Cell { table, shared, order: Ordered::new(IN_FLIGHT), procs, slice }
+    }
+
+    /// Room for one more slice in flight, flushing rounds that come due meanwhile.
+    async fn permit(&mut self, sink: &mut Sink) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        loop {
+            tokio::select! {
+                p = self.order.permit() => return Ok(p),
+                _ = sink.due() => {
+                    self.drain(sink, true).await?;
+                    sink.publish(Round::Interval).await?;
+                }
+            }
+        }
     }
 
     fn shared(&self) -> Arc<Shared> {
@@ -317,41 +336,40 @@ impl Driver for Cell {
 
     fn event<'a>(&'a mut self, ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let permit = loop {
-                tokio::select! {
-                    p = self.order.permit() => break p,
-                    _ = sink.due() => {
-                        self.drain(sink, true).await?;
-                        sink.publish(Round::Interval).await?;
-                    }
-                }
-            };
             let (shared, edge) = (self.shared(), sink.edge());
             match ev.msg {
                 Msg::Rows { batch, file } => {
                     sink.read(&[file]);
-                    let start = sink.starting.take();
-                    let work = {
-                        let shared = shared.clone();
-                        async move { shared.compute(batch).await }
-                    };
-                    self.order.spawn(permit, work, move |stages| {
+                    let mut start = sink.starting.take();
+                    for at in (0..batch.num_rows()).step_by(self.slice) {
+                        let rows = batch.slice(at, self.slice.min(batch.num_rows() - at));
+                        let (shared, edge, start) = (shared.clone(), edge.clone(), start.take());
+                        let work = {
+                            let shared = shared.clone();
+                            async move { shared.compute(rows).await }
+                        };
+                        let permit = self.permit(sink).await?;
+                        self.order.spawn(permit, work, move |stages| {
+                            Box::pin(async move {
+                                start.inspect(|q| q.started());
+                                let batch = shared.release(stages)?;
+                                if batch.num_rows() > 0 {
+                                    drop(edge.send(Msg::Rows { batch, file }).await);
+                                }
+                                Ok(())
+                            })
+                        });
+                    }
+                }
+                msg => {
+                    let permit = self.permit(sink).await?;
+                    self.order.spawn(permit, async { Ok(()) }, move |()| {
                         Box::pin(async move {
-                            start.inspect(|q| q.started());
-                            let batch = shared.release(stages)?;
-                            if batch.num_rows() > 0 {
-                                drop(edge.send(Msg::Rows { batch, file }).await);
-                            }
+                            drop(edge.send(msg).await);
                             Ok(())
                         })
-                    });
-                }
-                msg => self.order.spawn(permit, async { Ok(()) }, move |()| {
-                    Box::pin(async move {
-                        drop(edge.send(msg).await);
-                        Ok(())
                     })
-                }),
+                }
             }
             self.drain(sink, false).await
         })

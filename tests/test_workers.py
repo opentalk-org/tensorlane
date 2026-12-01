@@ -60,7 +60,7 @@ def envs_built(store: Path) -> list[Path]:
 def test_count_and_hosts_place_processes(p):
     t = p.table("t", numbers(60))
     t["h"] = fg.op(slow)(t.x)
-    p.worker("w", ops=[slow], count=3, hosts="node-b*")
+    p.worker("w", ops=["slow"], count=3, hosts="node-b*")
     assert p.run(t.h).wait(60).status == "succeeded"
     rows = p.sql("SELECT host, alive FROM fg.workers WHERE name = 'w'").to_pylist()
     assert len(rows) == 3 and all(r["host"].startswith("node-b") for r in rows)
@@ -116,7 +116,7 @@ def test_env_that_does_not_build_fails_the_job_with_the_reason(p, tmp_path):
     (env / "uv.lock").write_text("not a lock\n")
     t = p.table("t", numbers(2))
     t["a"] = fg.op(pid)(t.x)
-    p.worker("w", ops=[pid], env=str(env))
+    p.worker("w", ops=["pid"], env=str(env))
     text = errors(p, p.run(t.a).wait(120))
     assert str(env) in text and "uv" in text
 
@@ -132,7 +132,7 @@ def test_workers_run_the_client_python_version(p):
 def test_saturated_local_worker_overflows_to_a_remote_one(p):
     t = p.table("t", numbers(200))
     t["h"] = fg.op(slow)(t.x)
-    p.worker("w", ops=[slow], count=1, hosts="*")
+    p.worker("w", ops=["slow"], count=1, hosts="*")
     assert p.run(t.h).wait(120).status == "succeeded"
     assert len({h.split(":")[1] for h in p.get(t.h)}) >= 2, "rows ran on more than one node"
 
@@ -174,7 +174,7 @@ def test_fully_cached_op_builds_no_env(p, tmp_path, store):
     t = p.table("t", numbers(5))
     t["a"] = fg.op(pid)(t.x)
     assert p.run(t.a).wait(30).status == "succeeded"
-    p.worker("w", ops=[pid], env=str(env_dir(tmp_path / "env")))
+    p.worker("w", ops=["pid"], env=str(env_dir(tmp_path / "env")))
     assert p.run(t.a).wait(30).status == "succeeded"
     assert envs_built(store) == [], "every row hits: no env, no process"
 
@@ -183,7 +183,7 @@ def test_fully_cached_op_builds_no_env(p, tmp_path, store):
 def test_waiting_worker_says_why(p):
     t = p.table("t", numbers(2))
     t["a"] = fg.op(pid)(t.x)
-    p.worker("huge", ops=[pid], memory="100000GB")
+    p.worker("huge", ops=["pid"], memory="100000GB")
     job = p.run(t.a)
 
     def reason():

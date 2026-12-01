@@ -33,10 +33,9 @@ async fn oom_halves_and_keeps_siblings() {
     let call = |rows: Vec<usize>| -> BoxFuture<'_, Result<usize, Fault>> {
         calls.lock().unwrap().push(rows.clone());
         Box::pin(async move {
-            match (rows.len() > 2, rows.contains(&3)) {
-                (true, _) => Err(oom()),
-                (false, true) => Err(oom()),
-                _ => Ok(rows.len()),
+            match rows.len() > 2 || rows.contains(&3) {
+                true => Err(oom()),
+                false => Ok(rows.len()),
             }
         })
     };
@@ -74,9 +73,17 @@ async fn concurrency_shrinks_on_oom_and_grows_on_success() {
     drop((a, b, c));
     (0..10).for_each(|_| limit.success());
     assert_eq!(limit.now(), 8, "never above the op's maximum");
-    limit.oom();
-    limit.oom();
-    limit.oom();
-    limit.oom();
+    (0..4).for_each(|_| limit.oom());
     assert_eq!(limit.now(), 1, "never below one");
+}
+
+#[tokio::test]
+async fn a_timed_out_call_gives_up_its_worker() {
+    let (node, _stuck) = fg_link::pair(fg_link::Carrier::Mem(Default::default())).await.unwrap();
+    let k = fg_model::ids::Key::default();
+    let (slots, op) = (Slots::over(vec![node]), fg_logic::ir::OpSpec::new("f", k, "python", "f"));
+    let call = || crate::stamp::call(&op, k, RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty())));
+    let timed = exchange(&slots, call(), Some(Duration::from_millis(20))).await;
+    assert!(matches!(timed, Err(Fault::User { .. })), "a timeout");
+    assert!(slots.call(call()).await.is_err(), "the timed-out call's stuck worker takes no next call");
 }

@@ -1,0 +1,99 @@
+"""Store ownership and catalog recovery on a cluster (MVP 5): the store lease, snapshots, restore."""
+
+import json
+import signal
+import sqlite3
+import subprocess
+from pathlib import Path
+
+import fieldgraph as fg
+import pytest
+from conftest import FG, wait_until, within
+
+pytestmark = [pytest.mark.cluster_only, pytest.mark.mvp(5)]
+
+
+def numbers(lo: int, hi: int) -> list[dict]:
+    return [{"id": str(i), "x": i} for i in range(lo, hi)]
+
+
+def double(x: int) -> int:
+    return 2 * x
+
+
+def count(p, q: str) -> int:
+    return p.sql(f"SELECT count(*) AS n FROM {q}").to_pylist()[0]["n"]
+
+
+def head(cluster) -> Path:
+    return Path(cluster.store, "_catalog", "head.json")
+
+
+def lose_the_host(cluster, *flags: str) -> None:
+    """Kills the server, deletes its catalog (a fresh host) and starts it again on the store."""
+    cluster.signal("server", signal.SIGKILL)
+    for f in Path(cluster.store, "_catalog").glob("catalog.sqlite*"):
+        f.unlink()
+    cluster.server(*flags)
+    restored = Path(cluster.store, "_catalog", "catalog.sqlite")
+    assert sqlite3.connect(restored).execute("PRAGMA quick_check").fetchone() == ("ok",)
+
+
+def owner_token(cluster) -> str:
+    out = subprocess.run([FG, "token", "create", "--owner", "--cluster", cluster.clients, "--json"],
+                         env=cluster.env("owner"), capture_output=True, text=True, timeout=30)  # fmt: skip
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)["secret"]
+
+
+def test_second_coordinator_is_refused_with_the_holders_identity(cluster):
+    env = cluster.env("other", FG_LISTEN="127.0.0.1:0")
+    cmd = [FG, "server", "--store", cluster.store]
+    out = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
+    assert out.returncode != 0
+    assert "owned by coordinator" in out.stderr and cluster.clients in out.stderr, out.stderr
+    proc = subprocess.Popen([*cmd, "--force-takeover"], env=env, stderr=subprocess.PIPE, text=True)
+    try:
+        line = within(proc.stderr.readline, deadline=20)
+        assert "warning" in line.lower() and "takeover" in line.lower(), line
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+def test_fresh_host_restores_from_snapshot_and_readopts_newer_rounds(cluster, monkeypatch):
+    p = cluster.project()
+    t = p.table("t", numbers(0, 3))
+    t["y"] = fg.op(double)(t.x)
+    job = p.run(t.y).wait(30)
+    assert job.status == "succeeded"
+    secret = owner_token(cluster)
+    cluster.restart("server", "--snapshot-interval", "1h")  # one snapshot as it starts
+    wait_until(head(cluster).exists, deadline=20)
+    p = cluster.project()
+    p.table("t").append(numbers(3, 5))  # a round after the snapshot
+    lose_the_host(cluster, "--snapshot-interval", "1h")
+    p = cluster.project()
+    assert count(p, "t") == 5, "the round after the snapshot is re-adopted"
+    jobs = p.sql(f"SELECT status FROM fg.jobs WHERE id = '{job.id}'").to_pylist()
+    assert jobs == [{"status": "succeeded"}], "job metadata survives"
+    monkeypatch.setenv("FG_TOKEN", secret)
+    assert count(fg.project(p.name, cluster=cluster.clients), "t") == 5, "tokens survive"
+
+
+def test_interrupted_snapshot_upload_keeps_the_previous_head(cluster):
+    p = cluster.project()
+    p.table("t", numbers(0, 3))
+    cluster.restart("server", "--snapshot-interval", "100ms")
+    wait_until(head(cluster).exists, deadline=20)
+    before = head(cluster).read_text()
+    snapshots = head(cluster).parent / "snapshots"
+    snapshots.chmod(0o555)  # every later upload fails
+    try:
+        cluster.project().table("t").append(numbers(3, 5))
+        wait_until(lambda: any("snapshot" in line and "failed" in line for line in cluster.log), deadline=20)
+        assert head(cluster).read_text() == before
+    finally:
+        snapshots.chmod(0o755)
+    lose_the_host(cluster, "--snapshot-interval", "1h")
+    assert count(cluster.project(), "t") == 5

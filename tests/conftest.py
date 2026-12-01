@@ -84,7 +84,7 @@ class Cluster:
     `FG_HOST`; test-mode intervals. Processes are stopped by their own pids."""
 
     def __init__(self, root: Path, nodes=("node-a", "node-b")):
-        self.root, self.procs, self.homes = root, {}, {}
+        self.root, self.procs, self.homes, self.name = root, {}, {}, f"p{uuid.uuid4().hex[:8]}"
         self.store = str(root / "store")
         self.server()
         for name in nodes:
@@ -97,15 +97,17 @@ class Cluster:
         base = {"HOME": str(home), "FG_HOST": name, "FG_STORE": self.store, "FG_COMMIT_INTERVAL_MS": "200"}
         return {**os.environ, **base, **extra}
 
-    def server(self) -> None:
+    def server(self, *flags: str) -> None:
+        """Starts `fg server`; its later stderr lines collect in `self.log`."""
         env = self.env("server", FG_LISTEN="127.0.0.1:0")
-        proc = subprocess.Popen([FG, "server", "--store", self.store], env=env, stderr=subprocess.PIPE, text=True)
-        self.procs["server"] = proc
+        cmd = [FG, "server", "--store", self.store, *flags]
+        proc = subprocess.Popen(cmd, env=env, stderr=subprocess.PIPE, text=True)
+        self.procs["server"], self.log = proc, []
         line = within(proc.stderr.readline, deadline=20)
         found = re.search(r"clients on (\S+), nodes on (\S+)", line)
         assert found, f"fg server said {line!r}"
         self.clients, self.nodes = found.groups()
-        threading.Thread(target=proc.stderr.read, daemon=True).start()
+        threading.Thread(target=lambda: self.log.extend(proc.stderr), daemon=True).start()
 
     def start(self, name: str) -> subprocess.Popen:
         proc = subprocess.Popen([FG, "node", "--connect", self.nodes], env=self.env(name))
@@ -117,15 +119,15 @@ class Cluster:
         if sig == signal.SIGKILL:
             self.procs[name].wait(timeout=10)
 
-    def restart(self, name: str) -> None:
+    def restart(self, name: str, *flags: str) -> None:
         self.signal(name, signal.SIGKILL)
-        self.server() if name == "server" else self.start(name)
+        self.server(*flags) if name == "server" else self.start(name)
 
-    def project(self, name: str) -> "fg.Project":
-        return fg.project(name, cluster=self.clients)
+    def project(self, name: str | None = None) -> "fg.Project":
+        return fg.project(name or self.name, cluster=self.clients)
 
     def sql_nodes(self) -> int:
-        p = self.project("probe")
+        p = self.project()
         return p.sql("SELECT count(*) AS n FROM fg.nodes WHERE alive").to_pylist()[0]["n"]
 
     def close(self) -> None:
@@ -147,7 +149,7 @@ def cluster(tmp_path, monkeypatch):
 @pytest.fixture
 def p(request, mode, store):
     if mode == "cluster":
-        return request.getfixturevalue("cluster").project(f"p{uuid.uuid4().hex[:8]}")
+        return request.getfixturevalue("cluster").project()
     return fg.project(f"p{uuid.uuid4().hex[:8]}", store=str(store))
 
 
@@ -158,6 +160,45 @@ def reopen(request, p, store) -> str:
         c = request.getfixturevalue("cluster")
         return f"import fieldgraph as fg\n\np = fg.project({p.name!r}, cluster={c.clients!r})\n"
     return f"import fieldgraph as fg\n\np = fg.project({p.name!r}, store={str(store)!r})\n"
+
+
+class S3:
+    """A local S3 server (moto) counting requests by method and the bytes it sends."""
+
+    def __init__(self):
+        from moto.server import DomainDispatcherApplication, create_backend_app
+        from werkzeug.serving import make_server
+
+        self.requests, self.sent = {}, 0
+        app = DomainDispatcherApplication(create_backend_app)
+
+        def counted(environ, start_response):
+            method = environ["REQUEST_METHOD"]
+            self.requests[method] = self.requests.get(method, 0) + 1
+            body = b"".join(app(environ, start_response))
+            self.sent += len(body)
+            return [body]
+
+        self.server = make_server("127.0.0.1", 0, counted, threaded=True)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def bucket(self, name: str) -> str:
+        import urllib.request
+
+        urllib.request.urlopen(urllib.request.Request(f"{self.url}/{name}", method="PUT")).read()
+        return f"s3://{name}"
+
+
+@pytest.fixture
+def s3(monkeypatch):
+    server = S3()
+    env = {"AWS_ENDPOINT": server.url, "AWS_ALLOW_HTTP": "true", "AWS_REGION": "us-east-1",
+           "AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test"}  # fmt: skip
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    yield server
+    server.server.shutdown()
 
 
 def wait_until(cond, deadline: float = 10.0, interval: float = 0.02):

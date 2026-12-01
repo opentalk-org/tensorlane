@@ -39,6 +39,7 @@ async fn rewrite_versions_and_params() {
         ("SELECT *, _pos FROM t AS a ORDER BY _pos", "_id,_pos"),
         ("SELECT a.* FROM t a JOIN fg.tables USING (_id)", "_id"),
         ("WITH t AS (SELECT _pos FROM t) SELECT * FROM t", "_pos"),
+        ("SELECT table_name FROM information_schema.tables", "table_name"),
         (
             "SELECT * FROM (SELECT * FROM fg.versions) EXCEPT SELECT * FROM fg.versions",
             "table_name,version,job,committed,rows,_id",

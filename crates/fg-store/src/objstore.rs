@@ -86,13 +86,17 @@ pub struct Store {
 }
 
 impl Store {
-    /// The store at `url` (`file://`, `s3://`, `gs://`, ...), with `options` such as `aws_endpoint`.
+    /// The store at `url` (`file://`, `s3://`, `gs://`, ...), configured from the environment
+    /// (`AWS_*`, `GOOGLE_*`, `AZURE_*`, as `object_store` names them) and then `options`, such as
+    /// `aws_endpoint`. A path after the bucket is the store's root.
     pub fn connect(url: &str, options: &[(&str, &str)]) -> Result<Store> {
         // reqwest is built without a TLS crypto provider; the process needs one (an error means one is set).
         let _ = rustls::crypto::ring::default_provider().install_default();
         let parsed = Url::parse(url).map_err(|e| Error::Invalid(format!("store url {url:?}: {e}")))?;
-        let (inner, prefix) =
-            object_store::parse_url_opts(&parsed, options.iter().copied()).map_err(store_error)?;
+        let cloud = |k: &String| ["AWS_", "GOOGLE_", "AZURE_"].iter().any(|p| k.starts_with(p));
+        let env = std::env::vars().filter(|(k, _)| cloud(k)).map(|(k, v)| (k.to_lowercase(), v));
+        let options = env.chain(options.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        let (inner, prefix) = object_store::parse_url_opts(&parsed, options).map_err(store_error)?;
         let inner: Arc<dyn ObjectStore> = match prefix.as_ref().is_empty() {
             true => inner.into(),
             false => Arc::new(object_store::prefix::PrefixStore::new(inner, prefix)),

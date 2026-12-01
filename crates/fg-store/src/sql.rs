@@ -41,7 +41,11 @@ struct Tables {
 impl Tables {
     async fn open(&self, name: &str) -> Result<Option<OverlayTable>> {
         let (name, version) = name.split_once('@').map_or((name, None), |(n, v)| (n, Some(v)));
-        let Some(t) = self.catalog.table_id(name).await? else {
+        let earlier = match version.map(str::parse::<u64>) {
+            Some(Ok(n)) => self.catalog.table_at(name, n).await?,
+            _ => None,
+        };
+        let Some(t) = earlier.or(self.catalog.table_id(name).await?) else {
             return Ok(None);
         };
         let version = match version {
@@ -99,7 +103,9 @@ pub(crate) async fn context_as(
     session: &Session,
 ) -> Result<SessionContext> {
     // Strings stay `Utf8`, as stored and as clients read them.
-    let config = SessionConfig::new().set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false);
+    let config = SessionConfig::new()
+        .set_bool("datafusion.sql_parser.map_string_types_to_utf8view", false)
+        .with_information_schema(true);
     let mut ctx = SessionContext::new_with_config(config);
     let tables = catalog.tables().await?.into_iter();
     let names = tables.filter(|t| t.kind != TableKind::System).map(|t| t.name).collect();

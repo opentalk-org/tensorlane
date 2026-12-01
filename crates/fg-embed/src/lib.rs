@@ -25,7 +25,6 @@ use fg_model::wire::{Mark, Msg, Reply, Rpc};
 use fg_model::{Error, Result};
 use fg_node::{Node, NodeConfig};
 use fg_store::{catalog::Catalog, objstore::Store};
-use object_store::ObjectStore;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -90,14 +89,12 @@ impl Config {
             &std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default(),
             location,
         );
-        let (inner, url, catalog): (Arc<dyn ObjectStore>, String, PathBuf) = match location.split_once("://")
-        {
+        let (store, catalog): (Store, PathBuf) = match location.split_once("://") {
             Some(("s3", _)) => {
-                let s3 = object_store::aws::AmazonS3Builder::from_env().with_url(location);
                 let cache = std::env::var("XDG_CACHE_HOME").map(PathBuf::from);
                 let home = || PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache");
                 let dir = cache.unwrap_or_else(|_| home()).join("fieldgraph").join(format!("{hash:016x}"));
-                (Arc::new(s3.build().map_err(|e| bad(&e))?), location.to_owned(), dir)
+                (Store::connect(location, &[])?, dir)
             }
             Some(("file", path)) => local(Path::new(path)).map_err(|e| bad(&e))?,
             Some((scheme, _)) => return Err(bad(&format!("unknown scheme {scheme}"))),
@@ -105,7 +102,7 @@ impl Config {
         };
         std::fs::create_dir_all(&catalog).map_err(|e| bad(&e))?;
         let catalog = Catalog::open(&catalog.join("catalog.sqlite").display().to_string()).await?;
-        let mut config = Config::new(Store::new(inner, &url)?, catalog);
+        let mut config = Config::new(store, catalog);
         config.socket = Some(std::env::temp_dir().join(format!("fg-{hash:016x}.sock")));
         Ok(config)
     }
@@ -168,6 +165,8 @@ impl Embed {
         let beat = Duration::from_millis(200);
         let c_config = fg_coordinator::Config { commit_interval, window: WINDOW, beat, lease_ttl: beat * 3 };
         let c = Coordinator::open(store.clone(), catalog, c_config).await?;
+        let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+        c.set_key(fg_coordinator::sealing_key(&home.join(".fieldgraph"))?)?;
         let dir = std::env::temp_dir().join(format!("fg-embed-{}-{}", std::process::id(), nonce()));
         let mut host = Host { nodes: vec![], tasks: vec![], socket: None, dir: dir.clone() };
         let mut runtime = fg_model::Config::from_env(Mode::Normal, |k| std::env::var(k).ok())?;
@@ -247,11 +246,13 @@ fn lock_path(socket: &Path) -> PathBuf {
 }
 
 /// A store directory (created if missing), its URL, and its catalog directory.
-fn local(dir: &Path) -> std::io::Result<(Arc<dyn ObjectStore>, String, PathBuf)> {
-    std::fs::create_dir_all(dir)?;
-    let dir = dir.canonicalize()?;
-    let fs = object_store::local::LocalFileSystem::new_with_prefix(&dir).map_err(std::io::Error::other)?;
-    Ok((Arc::new(fs), format!("file://{}", dir.display()), dir.join("_catalog")))
+fn local(dir: &Path) -> Result<(Store, PathBuf)> {
+    let io = |e: std::io::Error| Error::Invalid(e.to_string());
+    std::fs::create_dir_all(dir).map_err(io)?;
+    let dir = dir.canonicalize().map_err(io)?;
+    let fs = object_store::local::LocalFileSystem::new_with_prefix(&dir)
+        .map_err(|e| Error::Invalid(e.to_string()))?;
+    Ok((Store::new(Arc::new(fs), &format!("file://{}", dir.display()))?, dir.join("_catalog")))
 }
 
 /// A number no other open in this process has used.

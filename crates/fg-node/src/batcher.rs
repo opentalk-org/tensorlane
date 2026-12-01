@@ -73,22 +73,33 @@ pub(crate) async fn exchange(
     call: Call,
     timeout: Option<Duration>,
 ) -> Result<Vec<Msg>, Fault> {
-    let run = async {
-        let stream = slots.call(call).await.map_err(Fault::of)?;
-        let mut replies = vec![];
-        while let Some(m) = stream.recv().await.map_err(Fault::of)? {
-            match m {
-                Msg::Error { type_name, message, traceback } => {
-                    return Err(raised(type_name, message, traceback));
-                }
-                m => replies.push(m),
-            }
+    let at = timeout.map(|t| tokio::time::Instant::now() + t);
+    let expired = || async move {
+        match at {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
         }
-        Ok(replies)
     };
-    match timeout {
-        None => run.await,
-        Some(t) => tokio::time::timeout(t, run).await.unwrap_or_else(|_| Err(timed_out(t))),
+    let timed_out = || timed_out(timeout.expect("only a deadline expires"));
+    let stream = tokio::select! {
+        s = slots.call(call) => s.map_err(Fault::of)?,
+        _ = expired() => return Err(timed_out()),
+    };
+    let mut replies = vec![];
+    loop {
+        let m = tokio::select! {
+            m = stream.recv() => Some(m.map_err(Fault::of)?),
+            _ = expired() => None,
+        };
+        match m {
+            // A worker stuck in a sync call would hold up every later call: the slot replaces it.
+            None => return (stream.abandon(), Err(timed_out())).1,
+            Some(None) => return Ok(replies),
+            Some(Some(Msg::Error { type_name, message, traceback })) => {
+                return Err(raised(type_name, message, traceback));
+            }
+            Some(Some(m)) => replies.push(m),
+        }
     }
 }
 
@@ -191,6 +202,11 @@ impl Limit {
     pub(crate) fn new(max: usize) -> Limit {
         let max = max.max(1);
         Limit { max, state: Mutex::new((max, 0)), freed: Notify::new() }
+    }
+
+    /// Calls in flight at most.
+    pub(crate) fn max(&self) -> usize {
+        self.max
     }
 
     #[cfg(test)]

@@ -8,7 +8,7 @@ import pytest
 
 import fieldgraph as fg
 
-pytestmark = pytest.mark.skip(reason="MVP 4: by= reruns and restarts wait on N-chain R22-R24")
+pytestmark = pytest.mark.mvp(4)
 
 
 @dataclasses.dataclass

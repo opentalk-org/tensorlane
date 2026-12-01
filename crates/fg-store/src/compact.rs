@@ -2,12 +2,13 @@
 //! rewritten into fragments of up to 2M rows, and every computed column's cell runs on them are
 //! folded to one run per column and op key, newest cell per row. The new files carry their key-map
 //! runs in their tails (`_id`, and the cache entries with the same cell keys), so a compacted value
-//! still hits and the round's catalog swap is the whole remap.
+//! still hits and the round's catalog swap is the whole remap. Field renames and drops rewrite
+//! only the manifest.
 
-use crate::cellrun_io;
 use crate::objstore::Store;
 use crate::overlay::{Columns, OverlayTable};
 use crate::tables::{FileRef, write_fragment};
+use crate::{Ctx, cellrun_io};
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
@@ -106,3 +107,40 @@ pub fn worth(files: &[File]) -> bool {
 #[cfg(test)]
 #[path = "tests/compact.rs"]
 mod tests;
+
+/// Renames field `old` of `t` to `new`, or drops it (`None`), in a manifest over Lance version
+/// `lance`; returns its Lance version for the round's `Advance.lance`. Data files are untouched:
+/// Lance maps fields by id.
+pub async fn rename_field(
+    store: &Store,
+    t: TableId,
+    lance: u64,
+    old: &str,
+    new: Option<&str>,
+) -> Result<u64> {
+    let m = store.manifest(t, lance).await?;
+    let mut schema = m.schema.clone();
+    let id = schema.field_id(old).map_err(|_| Error::NotFound(format!("column {old}")))?;
+    match new {
+        Some(new) if schema.field(new).is_some() => {
+            return Err(Error::Invalid(format!("column {new} exists")));
+        }
+        Some(new) => schema.mut_field_by_id(id).expect("found by name").name = new.to_owned(),
+        None => {
+            let kept: Vec<&str> =
+                schema.fields.iter().map(|f| f.name.as_str()).filter(|n| *n != old).collect();
+            schema = schema.project(&kept).ctx("schema")?;
+        }
+    }
+    let op = lance::dataset::transaction::Operation::Project { schema, preserves_nullability: true };
+    let base = object_store::path::Path::from(store.table_path(t));
+    Ok(crate::commit::put_manifest(
+        store,
+        &base,
+        lance::dataset::transaction::Transaction::new(m.version, op, None),
+        Some(&m),
+        None,
+    )
+    .await?
+    .version)
+}
