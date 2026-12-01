@@ -162,6 +162,15 @@ pub(crate) struct Target {
     pub(crate) also: Vec<Target>,
 }
 
+/// A target's table and what it runs: two targets may share a table (`edges::later`).
+pub(crate) type TargetKey = (String, Vec<Name>);
+
+impl Target {
+    pub(crate) fn key(&self) -> TargetKey {
+        (self.table.clone(), self.names.clone())
+    }
+}
+
 impl Shared {
     /// Plans `ir`, records the job and its recipes, and grants a lease per output table coverage
     /// lacks. A job with nothing to compute ends at once and skips preflight (it needs no worker).
@@ -240,6 +249,7 @@ impl Shared {
             outputs.entry(table).or_default().push(name.clone());
         }
         let (mut targets, mut ops) = (vec![], BTreeMap::new());
+        let valued = crate::edges::with_values(self, &plan.graph).await?; // recipes of the values read
         for (table, names) in outputs {
             let t = self.output(&table, &names, &plan.graph).await?;
             for n in &names {
@@ -247,20 +257,25 @@ impl Shared {
                     self.stored_view(t, &table, sql, params).await?;
                 }
             }
-            let recipe = |n: &Name| match (n, plan.graph.nodes.get(n)) {
-                (Name::Column { column, .. }, Some(node @ Node::Column { op, constants, params, .. })) => {
-                    let args = node.columns().into_iter().map(String::from).collect();
-                    let binding = fg_logic::keys::binding(params.values());
-                    let recipe = fg_logic::keys::recipe_key(&op.op_key, &constants.0, &binding);
-                    Some((column.clone(), op.op_key, recipe, Args(args), op.name.clone()))
-                }
-                _ => None,
-            };
-            let recipes: Vec<_> = names.iter().filter_map(recipe).collect();
-            let made = crate::metrics::made(&plan.graph, &names);
-            ops.extend(recipes.iter().map(|r| (r.0.clone(), r.4.clone())).chain(made));
-            let recipes = recipes.into_iter().map(|(c, k, r, a, _)| (c, k, r, a)).collect();
-            targets.push(Target { table, t, names, recipes, also: vec![] });
+            for names in crate::edges::split(&plan, names) {
+                let recipe = |n: &Name| match (n, valued.nodes.get(n)) {
+                    (
+                        Name::Column { column, .. },
+                        Some(node @ Node::Column { op, constants, params, .. }),
+                    ) => {
+                        let args = node.columns().into_iter().map(String::from).collect();
+                        let binding = fg_logic::keys::binding(params.values());
+                        let recipe = fg_logic::keys::recipe_key(&op.op_key, &constants.0, &binding);
+                        Some((column.clone(), op.op_key, recipe, Args(args), op.name.clone()))
+                    }
+                    _ => None,
+                };
+                let recipes: Vec<_> = names.iter().filter_map(recipe).collect();
+                let made = crate::metrics::made(&plan.graph, &names);
+                ops.extend(recipes.iter().map(|r| (r.0.clone(), r.4.clone())).chain(made));
+                let recipes = recipes.into_iter().map(|(c, k, r, a, _)| (c, k, r, a)).collect();
+                targets.push(Target { table: table.clone(), t, names, recipes, also: vec![] });
+            }
         }
         facts::fold_loops(&plan, &mut targets);
         Ok((plan, targets, ops))
@@ -283,7 +298,7 @@ impl Shared {
         plan: &facts::Plan,
         targets: Vec<Target>,
         submit: &Submit,
-    ) -> Result<(Vec<Vec<(Lease, IdGrant)>>, BTreeSet<String>)> {
+    ) -> Result<(Vec<Vec<(Lease, IdGrant)>>, BTreeSet<TargetKey>)> {
         let job = record.id;
         let all = || targets.iter().flat_map(|t| std::iter::once(t).chain(&t.also));
         let mut outputs: BTreeMap<String, TableId> = all().map(|t| (t.table.clone(), t.t)).collect();
@@ -317,8 +332,9 @@ impl Shared {
             runs.extend((!settled).then_some(target));
         }
         let later = crate::edges::later(plan, &runs, &outputs);
+        let valued = crate::edges::with_values(self, &plan.graph).await?; // what the leases read
         let mut grants = vec![];
-        for Target { t, names, .. } in runs.into_iter().filter(|r| !later.contains(&r.table)) {
+        for Target { t, names, .. } in runs.into_iter().filter(|r| !later.contains(&r.key())) {
             let columns = facts::columns_of(&plan.graph, &names);
             let head = heads.iter().find(|h| h.1 == t).and_then(|h| h.2);
             let mut fragments = None;
@@ -344,7 +360,7 @@ impl Shared {
             let (op_keys, ticket) = (facts::op_keys(&plan.graph, &names), crate::chains::ticket(&names));
             // A rows op's ranks share one lease, a block each; an actor's are a lease each.
             let leases = if ticket.is_some() { n } else { 1 };
-            let ir = LeaseIr { graph: plan.graph.clone(), run: names, read: vec![] }.encode();
+            let ir = LeaseIr { graph: valued.clone(), run: names, read: vec![] }.encode();
             let mut lease = Lease::new(job, fg_model::ids::GenId(0), t, Work::Graph(ir), 0..0);
             lease.blocks = 0..(n / leases) as i64;
             let ids = self.regen(&mut lease).await?;

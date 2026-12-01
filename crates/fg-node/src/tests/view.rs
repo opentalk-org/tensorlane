@@ -349,8 +349,6 @@ async fn view_driver_stores_rows_and_voids_them_by_id() {
         send(&[("b", "g", 2, -1, &[1]), ("b", "g", 5, 1, &[1]), ("a", "g", 1, -1, &[0])]).await.unwrap().0;
     assert_eq!(got, ["b,2:-1@[1]", "b,5:1@[1]"]);
     assert!(send(&[("z", "g", 9, -1, &[9])]).await.is_err(), "a −1 of a row never written");
-    let void = Msg::Void(vec![fg_model::ids::PosRange::children(Pos(vec![]))]);
-    assert!(d.on(Event { table: TableId(1), msg: void }, &mut sink).await.is_err());
     sink.publish(fg_model::wire::Round::Now).await.unwrap();
     let link = coordinator.accept().await.unwrap();
     let part = loop {

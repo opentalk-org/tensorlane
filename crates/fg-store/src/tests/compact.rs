@@ -43,9 +43,10 @@ async fn compaction_folds_live_rows_and_newest_cells() -> Result<()> {
     commit(&store, &catalog, &change(vec![older, newer], vec![RowAddr::new(FileId(16), 1)])).await?;
     let head = catalog.head_row(t).await?.unwrap();
     let files = catalog.files(t, head.version).await?;
-    let done = compact(&store, t, head.lance, &files, 100..110, &["_id".into()]).await?;
+    let done = compact(&store, t, head.lance, &files, 100..110, &["_id".into(), "y".into()]).await?;
     assert_eq!(done.replaced, [FileId(16), FileId(17), FileId(18)]);
-    assert_eq!(done.written[0].extra.len(), 1, "the table's index= columns get index runs (the index build)");
+    let runs = done.written[0].extra.len();
+    assert_eq!(runs, 2, "the table's index= columns get index runs, a computed one from its cells");
     let ids: Vec<(u64, u64)> = done.written.iter().map(|f| (f.id.0, f.fragment().0)).collect();
     assert_eq!(ids, [(100, 100), (101, 100)], "one fragment, one folded run on it");
     let probed = crate::keymap::probe(&store, &[&done.written[1]], &[Key([4; 16]), Key([3; 16])]).await?;

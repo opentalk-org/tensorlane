@@ -54,6 +54,8 @@ pub struct RoundRecord {
     /// The edit-log round in the store that holds `edits` (`snapshot::log`): the catalog's
     /// high-water rises past it in this transaction.
     pub logged: Option<u64>,
+    /// Counters raised to at least `next`: a table this round makes, its first position blocks.
+    pub counters: Vec<(String, u64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -66,26 +68,7 @@ pub(crate) enum Pool {
 macro_rules! on {
     ($cat:expr, $p:ident => $body:expr) => {
         match &$cat.pool {
-            $crate::catalog::Pool::Lite($p) => {
-                if std::env::var_os("REQTX").is_some() {
-                    eprintln!(
-                        "REQTX {}:{} {}",
-                        file!(),
-                        line!(),
-                        std::backtrace::Backtrace::force_capture()
-                            .to_string()
-                            .lines()
-                            .filter(|l| l.contains(" fg_") && !l.contains("fg_store::catalog::"))
-                            .take(3)
-                            .map(|l| l
-                                .trim()
-                                .trim_start_matches(|c: char| c.is_ascii_digit() || c == ':' || c == ' '))
-                            .collect::<Vec<_>>()
-                            .join(" < ")
-                    );
-                }
-                $body
-            }
+            $crate::catalog::Pool::Lite($p) => $body,
             $crate::catalog::Pool::Pg($p) => $body,
         }
     };
@@ -97,9 +80,6 @@ pub struct Catalog {
     pub(crate) pool: Pool,
 }
 
-/// A table, and the `tables::block_counter` values reserved when the call created it.
-pub type Made = (TableId, Option<Range<u64>>);
-
 pub(crate) fn now() -> Time {
     let d = SystemTime::UNIX_EPOCH.elapsed().expect("clock after 1970");
     Time(d.as_micros() as i64)
@@ -109,8 +89,10 @@ pub(crate) fn i(n: u64) -> i64 {
     i64::try_from(n).expect("catalog numbers fit i64")
 }
 
-const COUNTER: &str = "INSERT INTO counters (name, next) VALUES ($1, 1 + $2) ON CONFLICT (name)
+pub(crate) const COUNTER: &str = "INSERT INTO counters (name, next) VALUES ($1, 1 + $2) ON CONFLICT (name)
     DO UPDATE SET next = counters.next + excluded.next - 1 RETURNING next";
+const RAISE: &str = "INSERT INTO counters (name, next) VALUES ($1, $2) ON CONFLICT (name)
+    DO UPDATE SET next = CASE WHEN excluded.next > counters.next THEN excluded.next ELSE counters.next END";
 const CURRENT: &str = "removed IS NULL AND defined = (SELECT max(defined) FROM recipes
     WHERE table_id = r.table_id AND column_name = r.column_name)";
 const LIVE: &str = "version <= $2 AND (retired IS NULL OR retired > $2)";
@@ -164,42 +146,6 @@ impl Catalog {
     /// Table `name` of `kind`, created when missing; an existing table of another kind is refused.
     pub async fn table(&self, name: &str, kind: TableKind) -> Result<TableId> {
         Ok(self.tables_of(&[name], kind, 0).await?[0].0)
-    }
-
-    /// Tables `names` of `kind`, the missing ones created in one transaction, which also reserves
-    /// the first `block` values of each one's `tables::block_counter`.
-    pub async fn tables_of(&self, names: &[&str], kind: TableKind, block: u64) -> Result<Vec<Made>> {
-        let mut ids = vec![];
-        for name in names {
-            let sql = "SELECT * FROM tables WHERE name = $1 AND dropped IS NULL";
-            let row = on!(self, p => query_as::<_, Table>(sql).bind(name).fetch_optional(p).await)
-                .ctx("catalog")?;
-            if let Some(t) = row.as_ref().filter(|t| t.kind != kind) {
-                return Err(Error::Invalid(format!("table {name:?} is {:?}, not {kind:?}", t.kind)));
-            }
-            ids.push(row.map(|t| (t.id, None)));
-        }
-        let missing: Vec<&str> =
-            names.iter().zip(&ids).filter(|(_, id)| id.is_none()).map(|(n, _)| *n).collect();
-        if missing.is_empty() {
-            return Ok(ids.into_iter().flatten().collect());
-        }
-        let sql = "INSERT INTO tables (id, name, kind, defined) VALUES ($1, $2, $3, $4)";
-        let made: Vec<_> = on!(self, p => {
-            let mut tx = p.begin().await.ctx("catalog")?;
-            let n = i(missing.len() as u64);
-            let (end,) = query_as::<_, (i64,)>(COUNTER).bind("tables").bind(n).fetch_one(&mut *tx).await.ctx("catalog")?;
-            let mut made = vec![];
-            for (id, name) in (end - n..end).map(|id| TableId(id as u64)).zip(&missing) {
-                query(sql).bind(id).bind(*name).bind(kind).bind(now()).execute(&mut *tx).await.ctx("catalog")?;
-                let (end,) = query_as::<_, (i64,)>(COUNTER).bind(crate::tables::block_counter(id)).bind(i(block)).fetch_one(&mut *tx).await.ctx("catalog")?;
-                made.push((id, (block > 0).then(|| end as u64 - block..end as u64)));
-            }
-            tx.commit().await.ctx("catalog")?;
-            Ok::<_, Error>(made)
-        })?;
-        let mut made = made.into_iter();
-        Ok(ids.into_iter().map(|id| id.unwrap_or_else(|| made.next().expect("one per missing"))).collect())
     }
 
     pub async fn table_id(&self, name: &str) -> Result<Option<TableId>> {
@@ -316,6 +262,9 @@ impl Catalog {
         on!(self, p => {
             let mut tx = p.begin().await.ctx("catalog")?;
             crate::reconcile::apply_edits!(tx, &round.edits);
+            for (name, next) in &round.counters {
+                query(RAISE).bind(name).bind(i(*next)).execute(&mut *tx).await.ctx("catalog")?;
+            }
             for a in &round.advances {
                 let (to, lance) = (i(a.to), a.lance.map(i));
                 let moved = match a.from {

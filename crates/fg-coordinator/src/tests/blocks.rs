@@ -204,3 +204,20 @@ async fn unrecorded_edits_wait_one_commit_interval_more_for_a_due_round() {
     flush_old(&c.0).await.unwrap();
     assert_eq!(objects(), 1, "with no round due, the log takes them past the bound");
 }
+
+#[tokio::test]
+async fn a_new_tables_row_and_first_blocks_ride_its_first_round() {
+    let (c, _store) = crate::leases::tests::coordinator().await;
+    let id: arrow_array::ArrayRef = std::sync::Arc::new(arrow_array::StringArray::from(vec!["a"]));
+    let rows = arrow_array::RecordBatch::try_from_iter([("_id", id)]).unwrap();
+    for (name, rows) in [("t", rows.clone()), ("empty", rows.slice(0, 0))] {
+        let frames = Box::pin(futures::stream::iter([Ok(rows)]));
+        crate::literal::define(&c.0, name, &Default::default(), frames).await.unwrap();
+        assert!(c.0.catalog.table_id(name).await.unwrap().is_some(), "{name} is made");
+    }
+    assert!(c.0.blocks.unrecorded.lock().await.made.is_empty());
+    let t = c.0.catalog.table_id("t").await.unwrap().unwrap();
+    // A restarted coordinator never hands out the block the define took.
+    let fresh = Blocks::new(c.0.catalog.clone());
+    assert!(fresh.next(Counter::Block(t)).await.unwrap() > CHUNK, "the round raised the counter");
+}

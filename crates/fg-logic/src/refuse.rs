@@ -171,8 +171,15 @@ fn arg_rule(
         }
         Param::Value { value: v, .. } => {
             let value = Name::Value(v.clone());
+            // A cycle when it reads the table whole, or a column of it this run computes.
+            let computed =
+                |c: &String| sel.run.contains(&Name::Column { table: table.into(), column: c.clone() });
+            let reads = |p: &Param| {
+                matches!(p, Param::Stream { table: t, column, .. }
+                if t == table && column.as_ref().is_none_or(computed))
+            };
             let own =
-                matches!(g.nodes.get(&value), Some(n @ Node::Value { .. }) if n.streams().contains(&table));
+                matches!(g.nodes.get(&value), Some(n @ Node::Value { .. }) if n.params().values().any(reads));
             if own && sel.run.contains(&value) {
                 let (column, value, table) = (label(g, name), v.clone(), table.into());
                 return Err(PlanError::WaitsOnOwnTable { column, value, table });

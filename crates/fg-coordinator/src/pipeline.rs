@@ -9,10 +9,12 @@
 //! between them; a table an edit waits for, or with `DEPTH` rounds in flight, gets no new round.
 
 use crate::Shared;
+use crate::blocks::{Blocks, CHUNK, Counter, Edits, Set};
 use crate::intake::Pending;
 use crate::validate::{At, Hits, Stored};
 use fg_model::ids::{JobId, Key, RowAddr, TableId};
 use fg_model::{Error, Result};
+use fg_store::catalog::{Catalog, RoundRecord as Record};
 use fg_store::tables::{Bases, Change};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -205,7 +207,7 @@ pub(crate) async fn commit<'a>(
     guards: &mut BTreeMap<TableId, OwnedMutexGuard<()>>,
 ) -> Result<u64> {
     let (round, edited, mine, mut stage) =
-        crate::blocks::stage_round(&s.store, &s.catalog, &s.blocks, changes, record, tables, bases).await?;
+        stage_round(&s.store, &s.catalog, &s.blocks, changes, record, tables, bases).await?;
     let done = async {
         let next = stage.bases(&s.catalog, bases).await?;
         let chained: Vec<TableId> = next.keys().copied().collect();
@@ -220,7 +222,7 @@ pub(crate) async fn commit<'a>(
             edited.into_iter().for_each(|t| s.facts.forget(t)); // a new metadata version
             Ok(round)
         }
-        Err(e) => Err(crate::blocks::unstage(&s.blocks, mine, e).await),
+        Err(e) => Err(unstage(&s.blocks, mine, e).await),
     }
 }
 
@@ -258,6 +260,90 @@ impl Locks {
 /// itself (a chain it starts keeps them), and whether a later round may build on it.
 pub(crate) type Chain<'a> =
     (&'a mut Tickets, &'a fg_store::tables::Bases, &'a mut BTreeMap<TableId, OwnedMutexGuard<()>>, bool);
+
+/// Commits a round of `tables` (locked by the caller) with their unrecorded edits first, and the
+/// project's (jobs, ops, tokens) in its first written table's manifest. They apply again in order
+/// (row upserts, so idempotent).
+pub(crate) async fn commit_tables(
+    s: &crate::Shared,
+    changes: &[Change],
+    record: Record,
+    tables: &Set,
+) -> Result<u64> {
+    let (round, edited) = commit_round(&s.store, &s.catalog, &s.blocks, changes, record, tables).await?;
+    edited.into_iter().for_each(|t| s.facts.forget(t)); // a new metadata version
+    Ok(round)
+}
+
+/// `commit` once the uploads in flight land, for any caller (an edit, a sweep): returns the round
+/// and the tables whose catalog edits it holds.
+pub(crate) async fn commit_round(
+    store: &fg_store::objstore::Store,
+    catalog: &Catalog,
+    blocks: &Blocks,
+    changes: &[Change],
+    record: Record,
+    tables: &Set,
+) -> Result<(u64, Set)> {
+    let none = fg_store::tables::Bases::new();
+    let (round, edited, mine, mut staged) =
+        stage_round(store, catalog, blocks, changes, record, tables, &none).await?;
+    let done = async { staged.land(store).await.and(staged.record(store, catalog).await) };
+    match done.await {
+        Ok(()) => {
+            blocks.unrecorded.lock().await.made.retain(|t, _| !changes.iter().any(|c| c.table == *t));
+            Ok((round, edited))
+        }
+        Err(e) => Err(unstage(blocks, mine, e).await),
+    }
+}
+
+/// `commit_round` up to its manifests, built over `bases`: the round, the tables whose catalog
+/// edits it holds, those edits (`unstage` puts them back if it fails), and the staged round.
+pub(crate) async fn stage_round(
+    store: &fg_store::objstore::Store,
+    catalog: &Catalog,
+    blocks: &Blocks,
+    changes: &[Change],
+    mut record: Record,
+    tables: &Set,
+    bases: &fg_store::tables::Bases,
+) -> Result<(u64, Set, Edits, fg_store::tables::Staged)> {
+    let carrier = changes.first().map(|c| c.table);
+    let (round, mine) = {
+        let mut q = blocks.unrecorded.lock().await; // the round's number orders it among the log's
+        let rides =
+            |t: &TableId| tables.contains(t) || (carrier.is_some() && *t == fg_store::reconcile::PROJECT);
+        let (mine, rest): (Edits, Edits) =
+            std::mem::take(&mut q.edits).into_iter().partition(|e| rides(&e.0));
+        if rest.is_empty() {
+            q.since = None;
+        }
+        q.edits = rest;
+        for t in changes.iter().filter_map(|c| q.made.get(&c.table)) {
+            record.edits.push((t.id, fg_store::reconcile::CatalogEdit::Table(t.clone())));
+            record.counters.push((Counter::Block(t.id).name(), CHUNK + 1));
+        }
+        (blocks.round().await?, mine)
+    };
+    let edited: Set = mine.iter().chain(&record.edits).map(|e| e.0).collect();
+    let carried =
+        |(t, e): (TableId, _)| (if t == fg_store::reconcile::PROJECT { carrier.unwrap_or(t) } else { t }, e);
+    record.edits = mine.iter().cloned().chain(std::mem::take(&mut record.edits)).map(carried).collect();
+    let record = Record { round, ..record };
+    match fg_store::tables::stage(store, catalog, changes, record, bases).await {
+        Ok(staged) => Ok((round, edited, mine, staged)),
+        Err(e) => Err(unstage(blocks, mine, e).await),
+    }
+}
+
+/// A staged round failed with `e`: its unrecorded edits go back to the log, for the next round.
+pub(crate) async fn unstage(blocks: &Blocks, mine: Edits, e: fg_model::Error) -> fg_model::Error {
+    let mut q = blocks.unrecorded.lock().await;
+    q.since.get_or_insert_with(std::time::Instant::now);
+    q.edits.splice(0..0, mine);
+    e
+}
 
 #[cfg(test)]
 #[path = "tests/pipeline.rs"]

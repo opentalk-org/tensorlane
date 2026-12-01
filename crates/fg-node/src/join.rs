@@ -287,6 +287,10 @@ impl Joined {
         Ok(())
     }
 
+    pub(crate) fn positions_of(&self, k: usize) -> Option<bool> {
+        self.linear.positions_of(k)
+    }
+
     #[cfg(test)]
     /// Rows of input `k` held in memory.
     pub(crate) fn held(&self, k: usize) -> usize {

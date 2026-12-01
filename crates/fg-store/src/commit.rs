@@ -14,7 +14,7 @@ use crate::stage::{Base, Bases, stage};
 use crate::tables::{FileKind, FileRef, VERSION, deletions};
 use crate::{cellrun_io, keep};
 use fg_model::ids::{FileId, JobId, RowAddr, TableId};
-use fg_model::record::{File, Head, VersionKind};
+use fg_model::record::{File, Head, Recipe, VersionKind};
 use fg_model::{Error, Result};
 use futures::future::try_join_all;
 use lance::dataset::transaction::{Operation, RewriteGroup, Transaction};
@@ -197,7 +197,10 @@ pub(crate) async fn step(
             (Some(old.clone()), Some(crate::stage::build_manifest(tx, Some(&old), tags, &edits)?))
         }
         None => {
-            let created = crate::reconcile::creation(catalog, c.table, &recipes).await?;
+            // A table the round makes has its row among the edits (the coordinator's `defined`).
+            let made = edits.iter().position(|e| e.0 == c.table && matches!(e.1, CatalogEdit::Table(_)));
+            let made = made.map(|i| edits.remove(i).1);
+            let created = creation(catalog, c.table, made, &recipes).await?;
             edits.splice(0..0, created.into_iter().map(|e| (c.table, e)));
             let first =
                 fragments.first().ok_or_else(|| Error::Invalid("a new table needs a fragment".into()))?;
@@ -346,4 +349,24 @@ fn data_file(table: &Schema, f: &FileRef) -> Result<Fragment> {
     fragment.files = vec![data];
     fragment.physical_rows = Some(f.rows as usize);
     Ok(fragment)
+}
+
+/// The edits that create table `t` as it stands, for its first manifest: its row (`made`, else
+/// the catalog's), then the op and row of each current recipe.
+async fn creation(
+    cat: &Catalog,
+    t: TableId,
+    made: Option<CatalogEdit>,
+    recipes: &[Recipe],
+) -> Result<Vec<CatalogEdit>> {
+    let row = match made {
+        Some(row) => row,
+        None => CatalogEdit::Table(cat.table_row(t).await?),
+    };
+    let mut edits = vec![row];
+    for r in recipes {
+        edits.extend(cat.op(r.op_key).await?.map(CatalogEdit::Op));
+        edits.push(CatalogEdit::Recipe(r.clone()));
+    }
+    Ok(edits)
 }

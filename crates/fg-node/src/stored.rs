@@ -11,7 +11,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt32Type, UInt64Type};
 use arrow_array::{ArrayRef, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
-use fg_model::ids::{FileId, Key, TableId, pos_type};
+use fg_model::ids::{FileId, Key, Pos, TableId, pos_type};
 use fg_model::wire::{Mark, Msg};
 use fg_model::{Error, Result};
 use futures::StreamExt;
@@ -205,13 +205,15 @@ pub(crate) fn ids() -> SchemaRef {
 /// streams its weighted rows and marks downstream at once, and stores its rows: +1 rows are written
 /// as fragments of the view's table, and a −1 row voids the address its `_id` was written at
 /// (`written`: `_id` → `(file, row)`, a spilling `Keyed` index, so memory stays bounded). Deletes
-/// and updates reach a view as −1 rows that carry the old values (a bare void of positions names no
-/// `_id`, so it fails).
+/// and updates reach a view as −1 rows that carry the old values. A void of positions of the input
+/// a row-local view's rows take `_pos` from resolves to the `_id`s at those positions (`voided`).
 pub(crate) struct ViewDriver {
     view: View,
     /// The table of each live input.
     tables: Vec<TableId>,
     written: Keyed,
+    /// The `_id`s and `_pos` of the rows this lease gave the view's table, per stored batch.
+    placed: Vec<(ArrayRef, Vec<Pos>)>,
     /// Whether the view's table has no rows yet and this run wrote none: it then commits an
     /// empty fragment, so the table has the view's columns.
     empty: bool,
@@ -226,7 +228,7 @@ pub(crate) struct ViewDriver {
 impl ViewDriver {
     pub(crate) fn new(view: View, tables: Vec<TableId>, spill: &Spill, before: Option<Before>) -> ViewDriver {
         let (written, empty) = (Keyed::new(spill, "written"), before.is_none());
-        ViewDriver { view, tables, written, empty, before, ordered: None, alone: None }
+        ViewDriver { view, tables, written, placed: vec![], empty, before, ordered: None, alone: None }
     }
 
     pub(crate) async fn on(&mut self, ev: Event, sink: &mut Sink) -> Result<()> {
@@ -237,7 +239,13 @@ impl ViewDriver {
                 self.view.event(k, ev.msg).await?
             }
             Msg::Void(ranges) if ranges.is_empty() => vec![],
-            Msg::Void(_) => return Err(df("a void of a view's input must carry the old rows (−1 rows)")),
+            Msg::Void(ranges) => {
+                let arms = self.view.positions_of(k).filter(|_| self.ordered.is_none()).ok_or_else(|| {
+                    df("a void of an input the view's rows take no _pos from must carry the old rows (−1 rows)")
+                })?;
+                self.unwrite(&crate::zset::voided(&self.placed, &ranges, arms)?, sink).await?;
+                vec![Msg::Void(ranges)]
+            }
             msg => self.view.event(k, msg).await?,
         };
         for m in msgs {
@@ -276,23 +284,8 @@ impl ViewDriver {
         let keys = keys_of(ids.as_ref())?;
         let gone: Vec<Option<Key>> = keys.iter().zip(&w).map(|(k, w)| k.filter(|_| *w < 0)).collect();
         let wanted = gone.iter().flatten().count();
-        if wanted > 0 {
-            let at = self.written.probe(&gone).await?.ok_or_else(|| df("a −1 row the view never wrote"))?;
-            if at.num_rows() != wanted {
-                return Err(df("a −1 row of an _id the view did not write in this lease"));
-            }
-            let (files, rows) =
-                (at.column(1).as_primitive::<UInt64Type>(), at.column(2).as_primitive::<UInt32Type>());
-            let mut by_file: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
-            files
-                .values()
-                .iter()
-                .zip(rows.values())
-                .for_each(|(f, r)| by_file.entry(*f).or_default().push(*r));
-            by_file.into_iter().for_each(|(f, offsets)| sink.void(FileId(f), offsets));
-            self.written
-                .insert(&keys_of(at.column(0).as_ref())?, &weighted(&at, &vec![-1; at.num_rows()])?)
-                .await?;
+        if wanted > 0 && self.unwrite(&gone, sink).await? != wanted {
+            return Err(df("a −1 row of an _id the view did not write in this lease"));
         }
         let plus = filter_record_batch(&out, &w.iter().map(|w| *w > 0).collect::<Vec<_>>().into())?;
         if plus.num_rows() == 0 {
@@ -302,6 +295,8 @@ impl ViewDriver {
         let data: Vec<usize> =
             (0..plus.num_columns()).filter(|&i| plus.schema().field(i).name() != WEIGHT).collect();
         let mut stored = plus.project(&data)?;
+        let ids = stored.column_by_name("_id").expect("selected").clone();
+        self.placed.push((ids, crate::zset::positions(&stored)?));
         if let Some(before) = &mut self.before {
             let (changed, kept) = before.changed(&stored, sink).await?;
             self.written.insert(&keys_of(kept.column(0).as_ref())?, &kept).await?;
@@ -319,6 +314,20 @@ impl ViewDriver {
         let index = RecordBatch::try_from_iter([("_id", ids.clone()), ("file", files), ("row", rows)])?;
         self.written.insert(&keys_of(ids.as_ref())?, &index).await?;
         Ok(Some((file, stored)))
+    }
+
+    /// Voids the addresses the view wrote `ids` at and forgets them; returns how many it found.
+    async fn unwrite(&mut self, ids: &[Option<Key>], sink: &mut Sink) -> Result<usize> {
+        let Some(at) = self.written.probe(ids).await? else { return Ok(0) };
+        let (files, rows) =
+            (at.column(1).as_primitive::<UInt64Type>(), at.column(2).as_primitive::<UInt32Type>());
+        let mut by_file: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+        files.values().iter().zip(rows.values()).for_each(|(f, r)| by_file.entry(*f).or_default().push(*r));
+        by_file.into_iter().for_each(|(f, offsets)| sink.void(FileId(f), offsets));
+        self.written
+            .insert(&keys_of(at.column(0).as_ref())?, &weighted(&at, &vec![-1; at.num_rows()])?)
+            .await?;
+        Ok(at.num_rows())
     }
 
     /// Fails when an `_id` of the +1 rows `plus` is written twice: within them, or held already.

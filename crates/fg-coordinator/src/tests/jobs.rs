@@ -177,9 +177,33 @@ fn a_stage_repeating_another_waits_for_it_and_its_readers_wait_too() {
     let views = BTreeMap::from([("r".to_owned(), BTreeSet::from(["wired".to_owned()]))]);
     let plan = facts::Plan { graph, selection: Default::default(), heads: BTreeMap::new(), views };
     let later = crate::edges::later(&plan, &targets, &outputs);
+    let key = |i: usize| targets[i].key();
+    assert_eq!(later, BTreeSet::from([key(4), key(1)]), "wired.y repeats t.y; r reads wired live");
+}
+
+#[test]
+fn a_consumer_of_a_value_the_job_computes_waits_for_it() {
+    use fg_logic::ir::{GraphSpec, Name, OpSpec, Param};
+    use std::collections::BTreeSet;
+    let total = OpSpec::new("total", Key([1; 16]), "python", "m:total");
+    let mut graph = GraphSpec::default();
+    graph.value("total", &total, &["t"]);
+    graph.column("t", "z", &OpSpec::new("add", Key([2; 16]), "python", "m:add"), &["x"]);
+    graph.column("t", "w", &OpSpec::new("inc", Key([3; 16]), "python", "m:inc"), &["x"]);
+    let z = Name::Column { table: "t".into(), column: "z".into() };
+    let Some(fg_logic::ir::Node::Column { params, .. }) = graph.nodes.get_mut(&z) else { unreachable!() };
+    params.insert("v".into(), Param::Value { value: "total".into(), fields: vec![] });
+    let w = Name::Column { table: "t".into(), column: "w".into() };
+    let target =
+        |names: Vec<Name>| Target { table: "t".into(), t: TableId(1), names, recipes: vec![], also: vec![] };
+    let targets = vec![target(vec![Name::Value("total".into()), w]), target(vec![z])];
+    let outputs = targets.iter().map(|t| (t.table.clone(), t.t)).collect();
+    let plan =
+        facts::Plan { graph, selection: Default::default(), heads: BTreeMap::new(), views: BTreeMap::new() };
+    let later = crate::edges::later(&plan, &targets, &outputs);
     assert_eq!(
         later,
-        BTreeSet::from(["r".to_owned(), "wired".to_owned()]),
-        "wired.y repeats t.y; r reads wired live"
+        BTreeSet::from([targets[1].key()]),
+        "t.z waits for total; t.w on the same table does not"
     );
 }

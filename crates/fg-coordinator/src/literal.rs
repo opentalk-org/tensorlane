@@ -16,7 +16,6 @@ use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema};
 use fg_model::formats::Row;
 use fg_model::ids::{Key, Pos, RowAddr, TableId};
-use fg_model::record::TableKind;
 use fg_model::rpc::TableOptions;
 use fg_model::wire::{Mark, Msg};
 use fg_model::{Error, Result};
@@ -78,10 +77,12 @@ pub(crate) async fn define(
     }
     s.place(table, options.store.as_deref()).await?;
     s.table_options(table, options, std::slice::from_ref(&first)).await?;
-    let t = s.blocks.table(table, TableKind::Editable).await?;
+    let t = s.blocks.defined(table).await?;
     let _lock = s.locks.lock([t]).await;
     let cx = Ctx { store: &s.store, catalog: &s.catalog, blocks: &s.blocks };
-    if sync(&cx, table, Box::pin(futures::stream::once(async { Ok(first) }).chain(rows))).await? {
+    let synced = sync(&cx, table, Box::pin(futures::stream::once(async { Ok(first) }).chain(rows))).await?;
+    crate::blocks::make(s, t).await?; // a define of no rows makes its table too; a refused one does not
+    if synced {
         s.edited(t).await;
         let s = s.clone(); // off the reply's path: an edit never waits on scheduling
         tokio::spawn(async move { s.maintain([t].into()).await });
@@ -91,7 +92,7 @@ pub(crate) async fn define(
 
 /// Syncs editable `table` to the literal `rows` (keyed), in one version; `false` when unchanged.
 pub(crate) async fn sync(cx: &Ctx<'_>, table: &str, mut rows: Frames<'_>) -> Result<bool> {
-    let t = cx.blocks.table(table, TableKind::Editable).await?;
+    let t = cx.blocks.defined(table).await?;
     let Some(first) = rows.try_next().await? else { return Ok(false) };
     if first.num_rows() > 0 {
         let stored = fg_store::schema::fragment_schema(cx.store, cx.catalog, t).await?;

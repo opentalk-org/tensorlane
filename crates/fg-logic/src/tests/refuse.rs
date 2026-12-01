@@ -24,7 +24,7 @@ fn arg(g: &mut GraphSpec, c: &str, arg: Param) {
 
 #[test]
 fn core_refusal_rules() {
-    let cases: [(Change, &str); 11] = [
+    let cases: [(Change, &str); 12] = [
         (|_, _| {}, ""),
         (
             |_, f| _ = f.columns.insert(t("d"), Recorded::Computed(Key([9; 16]))),
@@ -64,6 +64,22 @@ fn core_refusal_rules() {
                 arg(g, "y", Param::Value { value: "v".into(), fields: vec![] });
             },
             "t.y waits on value v, which reads its own table t",
+        ),
+        (
+            |g, _| {
+                // a value over an input column of t (no column of t this run computes) is no cycle
+                g.value("v", &op("total", 4), &["t"]);
+                let Some(Node::Value { params, .. }) = g.nodes.get_mut(&Name::Value("v".into())) else {
+                    unreachable!()
+                };
+                params.insert(
+                    "t".into(),
+                    Param::Stream { table: "t".into(), column: Some("x".into()), fields: vec![] },
+                );
+                g.column("t", "y", &op("y", 5), &[]);
+                arg(g, "y", Param::Value { value: "v".into(), fields: vec![] });
+            },
+            "",
         ),
         (
             |g, _| {

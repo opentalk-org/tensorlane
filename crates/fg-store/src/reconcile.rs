@@ -111,17 +111,6 @@ macro_rules! apply_edits {
 }
 pub(crate) use apply_edits;
 
-/// The edits that create table `t` as it stands, for its first manifest: its row, then the op
-/// and row of each current recipe.
-pub(crate) async fn creation(cat: &Catalog, t: TableId, recipes: &[Recipe]) -> Result<Vec<CatalogEdit>> {
-    let mut edits = vec![CatalogEdit::Table(cat.table_row(t).await?)];
-    for r in recipes {
-        edits.extend(cat.op(r.op_key).await?.map(CatalogEdit::Op));
-        edits.push(CatalogEdit::Recipe(r.clone()));
-    }
-    Ok(edits)
-}
-
 impl Catalog {
     /// The row of table `t`.
     pub async fn table_row(&self, t: TableId) -> Result<Table> {

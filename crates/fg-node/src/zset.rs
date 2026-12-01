@@ -16,7 +16,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::datasource::{MemTable, provider_as_source};
 use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Projection, TableScanBuilder};
 use datafusion::prelude::{SessionConfig, SessionContext};
-use fg_model::ids::{Pos, pos_type};
+use fg_model::ids::{Key, Pos, PosRange, pos_type};
 use fg_model::{Error, Result};
 use lance::deps::datafusion;
 use lance::deps::datafusion::arrow::compute::{concat_batches, take, take_record_batch};
@@ -209,6 +209,11 @@ impl Linear {
         Ok(Linear { arms, inputs, union, driving: 0 })
     }
 
+    /// Whether output rows take input `k`'s `_pos` (`Some`), and then whether `UNION ALL` arms extend it.
+    pub(crate) fn positions_of(&self, k: usize) -> Option<bool> {
+        (k == self.driving).then_some(self.union)
+    }
+
     /// Output rows take the `_pos` of input `k`'s rows when they read it.
     pub(crate) fn driving(mut self, k: usize) -> Linear {
         self.driving = k;
@@ -353,3 +358,24 @@ pub(crate) fn swap_aggregate(
     let plan = plan.transform_down(swap).map_err(df)?.data;
     plan.recompute_schema().map_err(df)
 }
+
+/// The `_id`s of the `placed` rows a void of `ranges` of the input they take `_pos` from removes
+/// (core-model §4): a row at a voided position, or with `arms` (a `UNION ALL`) the arm void "prefix
+/// P, last element k": a row at `P ++ [k]` for a voided `P`.
+pub(crate) fn voided(
+    placed: &[(ArrayRef, Vec<Pos>)],
+    ranges: &[PosRange],
+    arms: bool,
+) -> Result<Vec<Option<Key>>> {
+    let driving = |p: &Pos| Pos(p.0[..p.0.len() - usize::from(arms && !p.0.is_empty())].to_vec());
+    let mut ids = std::collections::BTreeSet::new();
+    for (column, pos) in placed {
+        let keys = crate::spill::keys_of(column.as_ref())?.into_iter().zip(pos);
+        ids.extend(keys.filter(|(_, p)| ranges.iter().any(|r| r.contains(&driving(p)))).map(|k| k.0));
+    }
+    Ok(ids.into_iter().collect())
+}
+
+#[cfg(test)]
+#[path = "tests/zset.rs"]
+mod tests;

@@ -195,7 +195,7 @@ async fn a_compaction_keeps_a_job_void_committed_after_it_read() {
         fg_store::compact::compact(&s.store, t, read.unwrap(), &files, ids.clone(), &[]).await.unwrap();
     let void =
         Change { table: t, files: vec![], deletes: vec![RowAddr::new(fragments[0], 0)], job: Some(JobId(7)) };
-    crate::blocks::commit_round(&s.store, &s.catalog, &s.blocks, &[void], Default::default(), &[t].into())
+    crate::pipeline::commit_round(&s.store, &s.catalog, &s.blocks, &[void], Default::default(), &[t].into())
         .await
         .unwrap();
     // The compaction's lease and its part, as its node sends them.

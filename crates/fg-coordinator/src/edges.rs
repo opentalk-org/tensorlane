@@ -8,13 +8,19 @@
 
 use crate::facts::Plan;
 use crate::intake::{Pending, StreamId};
-use crate::jobs::{Count, Target};
+use crate::jobs::{Count, Target, TargetKey};
+use arrow_array::{ArrayRef, RecordBatch};
+use arrow_schema::{Field, Schema};
+use fg_logic::ir::{GraphSpec, Node, Param};
 use fg_model::fleet::Edge;
+use fg_model::ids::{Domain, Key};
 use fg_model::ids::{JobId, TableId};
 use fg_model::part::{EdgeTime, Part};
 use fg_model::wire::Lease;
 use fg_store::reconcile::{CatalogEdit, PROJECT};
+use lance::deps::datafusion::arrow::ipc::writer::StreamWriter;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 /// One edge of the job's diagram.
 struct Line {
@@ -158,10 +164,15 @@ pub(crate) fn readers_first<T>(mut groups: Vec<Vec<(Lease, T)>>) -> Vec<Vec<(Lea
     out
 }
 
-/// The targets granted once the job's others drained: one computing a column with the op,
-/// constants and inputs (traced back through single-source copies) of a column an earlier target
-/// computes, so its cells are hits; and every target reading one of those live.
-pub(crate) fn later(plan: &Plan, targets: &[Target], live: &BTreeMap<String, TableId>) -> BTreeSet<String> {
+/// The targets granted once the job's others drained (`Target::key`): one computing a column with
+/// the op, constants and inputs (traced back through single-source copies) of a column an earlier
+/// target computes, so its cells are hits; one taking a value another target computes (it reads
+/// the value committed); and every target reading one of those live, but on its own table.
+pub(crate) fn later(
+    plan: &Plan,
+    targets: &[Target],
+    live: &BTreeMap<String, TableId>,
+) -> BTreeSet<TargetKey> {
     use fg_logic::ir::{Name, Node, Param};
     let nodes = &plan.graph.nodes;
     let source = |at: &str, column: &str| {
@@ -191,22 +202,129 @@ pub(crate) fn later(plan: &Plan, targets: &[Target], live: &BTreeMap<String, Tab
         }
         _ => None,
     };
+    let computed = |v: &String, i: usize| {
+        targets.iter().enumerate().any(|(j, t)| j != i && t.names.contains(&Name::Value(v.clone())))
+    };
+    let takes = |i: usize, n: &Name| {
+        let leaves = nodes.get(n).map(Node::leaves).unwrap_or_default();
+        leaves.into_iter().any(|p| matches!(p, Param::Value { value, .. } if computed(value, i)))
+    };
     let (mut seen, mut later) = (vec![], BTreeSet::new());
-    for t in targets {
+    for (i, t) in targets.iter().enumerate() {
         let s: Vec<_> = t.names.iter().filter_map(stage).collect();
-        match s.iter().any(|x| seen.contains(x)) {
-            true => _ = later.insert(t.table.clone()),
+        match s.iter().any(|x| seen.contains(x)) || t.names.iter().any(|n| takes(i, n)) {
+            true => _ = later.insert(i),
             false => seen.extend(s),
         }
     }
     loop {
-        let waiting: BTreeSet<TableId> = later.iter().filter_map(|n| live.get(n)).copied().collect();
-        let reads = |t: &&Target| {
-            crate::facts::live_inputs(plan, &t.names, live, t.t).iter().any(|i| waiting.contains(&i.table))
+        let waiting: BTreeSet<TableId> =
+            later.iter().filter_map(|&i| live.get(&targets[i].table)).copied().collect();
+        let reads = |&i: &usize| {
+            let t = &targets[i];
+            let inputs = crate::facts::live_inputs(plan, &t.names, live, t.t);
+            inputs.iter().any(|input| input.table != t.t && waiting.contains(&input.table))
         };
-        let Some(t) = targets.iter().filter(|t| !later.contains(&t.table)).find(reads) else { return later };
-        later.insert(t.table.clone());
+        let Some(i) = (0..targets.len()).filter(|i| !later.contains(i)).find(reads) else {
+            return later.into_iter().map(|i| targets[i].key()).collect();
+        };
+        later.insert(i);
     }
+}
+
+/// The targets of one table's `names`: its columns that take a value the job computes, with its
+/// columns reading those, wait in a target of their own (`later`), so the value commits first.
+pub(crate) fn split(plan: &Plan, names: Vec<fg_logic::ir::Name>) -> Vec<Vec<fg_logic::ir::Name>> {
+    use fg_logic::ir::{Name, Node, Param};
+    let runs = |v: &String| plan.selection.run.contains(&Name::Value(v.clone()));
+    let mut waits: Vec<Name> = vec![];
+    loop {
+        let reads = |p: &Param| match p {
+            Param::Value { value, .. } => runs(value),
+            Param::Column { column, .. } => {
+                waits.iter().any(|w| matches!(w, Name::Column { column: c, .. } if c == column))
+            }
+            _ => false,
+        };
+        let takes = |n: &&Name| {
+            let leaves = plan.graph.nodes.get(n).map(Node::leaves).unwrap_or_default();
+            matches!(n, Name::Column { .. }) && !waits.contains(n) && leaves.into_iter().any(reads)
+        };
+        let more: Vec<Name> = names.iter().filter(takes).cloned().collect();
+        if more.is_empty() {
+            break;
+        }
+        waits.extend(more);
+    }
+    let rest: Vec<Name> = names.into_iter().filter(|n| !waits.contains(n)).collect();
+    [rest, waits].into_iter().filter(|n| !n.is_empty()).collect()
+}
+
+/// `graph` with each committed value its ops take in place (`later` grants a consumer once its
+/// value committed): a `Value` argument becomes the constant it holds, and its content enters the
+/// op's constants, so cell keys and recipes depend on the value read. One not committed stays.
+pub(crate) async fn with_values(s: &crate::Shared, graph: &GraphSpec) -> fg_model::Result<GraphSpec> {
+    let mut stored = BTreeMap::new();
+    for n in graph.nodes.values() {
+        for p in n.leaves() {
+            if let Param::Value { value, .. } = p
+                && !stored.contains_key(value)
+                && let Some(v) = crate::options::stored_value(s, value).await?
+            {
+                stored.insert(value.clone(), v);
+            }
+        }
+    }
+    let mut g = graph.clone();
+    for node in g.nodes.values_mut() {
+        let (params, constants) = match node {
+            Node::Column { params, constants, .. } | Node::Rows { params, constants, .. } => {
+                (params, constants)
+            }
+            Node::Value { params, constants, .. } => (params, constants),
+            _ => continue,
+        };
+        let mut read = vec![];
+        params.values_mut().try_for_each(|p| put(p, &stored, &mut read))?;
+        if !read.is_empty() {
+            let parts: Vec<&[u8]> =
+                std::iter::once(&constants.0[..]).chain(read.iter().map(|k| &k.0[..])).collect();
+            *constants = Key::derive(Domain::Cell, &parts);
+        }
+    }
+    Ok(g)
+}
+
+/// `p` with the values in `stored` in place, through each one's field path; `read`: their keys.
+fn put(
+    p: &mut Param,
+    stored: &BTreeMap<String, (Field, ArrayRef)>,
+    read: &mut Vec<Key>,
+) -> fg_model::Result<()> {
+    use arrow_array::cast::AsArray;
+    let (value, fields) = match p {
+        Param::List(ps) => return ps.iter_mut().try_for_each(|p| put(p, stored, read)),
+        Param::Map(ps) => return ps.values_mut().try_for_each(|p| put(p, stored, read)),
+        Param::Value { value, fields } => (value, fields),
+        _ => return Ok(()),
+    };
+    let Some((field, array)) = stored.get(value) else { return Ok(()) };
+    let (mut field, mut array) = (field.clone(), array.clone());
+    for f in fields.iter() {
+        let no = || fg_model::Error::Invalid(format!("value {value} has no field {f}"));
+        let s = array.as_struct_opt().ok_or_else(no)?;
+        let (i, child) = s.fields().find(f).ok_or_else(no)?;
+        (field, array) = (child.as_ref().clone(), s.column(i).clone());
+    }
+    let key = fg_logic::keys::value_keys(array.as_ref())?[0];
+    let schema = Arc::new(Schema::new(vec![field.with_name("value")]));
+    let mut w = StreamWriter::try_new(vec![], &schema)?;
+    w.write(&RecordBatch::try_new(schema.clone(), vec![array])?)?;
+    w.finish()?;
+    let hex = w.into_inner()?.iter().map(|b| format!("{b:02x}")).collect();
+    read.push(key);
+    *p = Param::Constant { hash: key, value: hex };
+    Ok(())
 }
 
 /// `p.diagram`'s JSON: the boxes of `d` with each column's `state` against the store (`current`,

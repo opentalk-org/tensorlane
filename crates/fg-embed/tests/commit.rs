@@ -36,6 +36,21 @@ async fn worker() {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                 }
+                if call.entry == "two" {
+                    // A 1→N op: two children `x` per row of the call.
+                    for row in 0..call.args.num_rows() as u32 {
+                        for x in [1, 2] {
+                            let x: ArrayRef = Arc::new(Int64Array::from_iter_values([x]));
+                            let body = RecordBatch::try_from_iter([("x", x)]).unwrap();
+                            stream
+                                .send(Msg::Yield(fg_model::wire::Yield { row, read: vec![], body }))
+                                .await
+                                .unwrap();
+                        }
+                    }
+                    stream.send(Msg::Mark(Mark::End)).await.unwrap();
+                    return;
+                }
                 let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos() as i64;
                 let y = (0..call.args.num_rows() as i64).map(|i| now + i);
                 let y: ArrayRef = Arc::new(Int64Array::from_iter_values(y));
@@ -353,4 +368,27 @@ fn ticks() -> GraphSpec {
     g.nodes.insert(Name::Rows("ticks".into()), ticks);
     g.targets.insert(Target::Table("ticks".into()));
     g
+}
+
+/// `out = two(over.column)`: a 1→N op over a column of `over`.
+fn two(g: &mut GraphSpec, out: &str, over: &str, column: &str) {
+    use fg_logic::ir::{Name, Node, Param, Target};
+    let op = OpSpec::new("two", Key([7; 16]), "rust-test", "two");
+    let params = [("x".to_owned(), Param::Column { column: column.into(), fields: vec![] })].into();
+    let (constants, id_field, over) = (Key::default(), String::new(), Some(over.into()));
+    g.nodes.insert(Name::Rows(out.into()), Node::Rows { op, params, constants, over, id_field, by: None });
+    g.targets.insert(Target::Table(out.into()));
+}
+
+#[tokio::test]
+async fn a_1_to_n_op_over_a_column_of_rows_made_in_the_same_job_runs() {
+    let e = open("a_1_to_n_op_over_a_column_of_rows_made_in_the_same_job_runs", ROUND).await;
+    e.define("t", &[("a", 1)]).await;
+    let mut g = stamp("v");
+    two(&mut g, "v", "t", "x");
+    two(&mut g, "w", "v", "y");
+    let job = e.p.run(&g).await.unwrap();
+    assert_eq!(e.p.wait(&job).await.unwrap(), JobState::Succeeded);
+    assert_eq!(e.get("v", "y").await.len(), 2);
+    assert_eq!(e.sql("SELECT CAST(count(*) AS VARCHAR) FROM w").await, ["4"], "w reads y as it is computed");
 }

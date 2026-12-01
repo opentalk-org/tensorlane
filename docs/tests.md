@@ -267,8 +267,8 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `value_keys_ignore_encoding_layout_and_chunking` — each golden argument column, as IPC streams in several encodings (string, large and view types, dictionaries, list layouts) and chunkings, and sliced past its first row, keys to the vector `python/tests` also checks; nested lists, structs and maps are keyed, map entries in any order.
 - `recipe_keys_cover_the_argument_binding` — another column, swapped arguments or a field path is another recipe; no binding keeps the golden key.
 
-`crates/fg-logic/src/tests/refuse.rs` — **122 lines**
-- `core_refusal_rules` — table: changed upstream code, a producer with no recorded code, a missing computed input, an unread listed editable table, two ops with one name, a diamond through an unlisted step, a column waiting on a value from its own table, an unnamed expansion named by its op.
+`crates/fg-logic/src/tests/refuse.rs` — **138 lines**
+- `core_refusal_rules` — table: changed upstream code, a producer with no recorded code, a missing computed input, an unread listed editable table, two ops with one name, a diamond through an unlisted step, a column waiting on a value that reads its own table whole (one over an input column of it is allowed), an unnamed expansion named by its op.
 - `plan_error_texts_are_golden` — every `PlanError` text equals `testdata/plan_errors.txt`; later MVPs add lines only.
 
 `crates/fg-logic/src/tests/order.rs` — **190 lines**
@@ -420,7 +420,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `literal_sync_streams_its_frames_against_the_table` (R1-6) — a literal sent in frames is compared with the table in `_pos` order: frames equal to it are dropped and nothing is held; from the first difference each frame's rows are written as they come, the old rows they cover are held, and those past the literal's end are only addresses; unchanged makes no version, a longer literal appends, an empty one deletes every row.
 - `a_literal_repeating_an_id_in_its_last_frame_is_refused` — no `_id` set is held: a repeat in the last frame of a new table is found in the key-map run of a fragment already written (nothing commits); in a stored table, a repeat of a row kept before the first difference is found through the table's key map (no version); a row moved later is no repeat; a redefinition with a column's type changed retypes it.
 
-`crates/fg-coordinator/src/tests/jobs.rs` — **185 lines**
+`crates/fg-coordinator/src/tests/jobs.rs` — **209 lines**
 - `a_loop_component_is_one_target` — a loop's member targets fold into one lease that writes every member table; the target with a column leads, as its Cell computes on the lease's table.
 - `a_row_or_value_op_has_a_progress_row` — a job of a row (stream, 1→N) or value op has a `Job.progress` row for it, counting the rows its parts make; only column ops had one.
 - `a_value_reading_no_table_runs_in_its_ops_hidden_table` — a value with no stream argument gets a job and its op's hidden table `_<op_key>`, not `reads no table`.
@@ -428,6 +428,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_live_reader_is_granted_before_its_writer` — a job's lease groups go out with every live reader of a table before its writers (`edges::readers_first`), so a writer's lease names all its followers and pushes no row to nobody.
 - `each_gen_gets_fresh_system_blocks` — a lease names `fg.errors` and `fg.calls` and a block of each per gen (`Lease::system`), so the records nodes write never repeat a position.
 - `a_stage_repeating_another_waits_for_it_and_its_readers_wait_too` — a target computing a column with the op, constants and inputs (traced through a copy) of an earlier target's column is granted once the job's other leases drained (`edges::later`), and so is every target reading it live; another op, or the same op over another table's column, stays in the first wave.
+- `a_consumer_of_a_value_the_job_computes_waits_for_it` — `t.z` taking value `total` (computed by the job, in t's other target) is granted once the others drained, so it reads the value committed; `t.w` on the same table is not held (targets are keyed per target, not per table).
 
 `crates/fg-node/src/tests/engine.rs` — **347 lines**
 - `calls_complete_in_seq_order` — out-of-order finishes are released in seq order.
@@ -476,13 +477,13 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_calls_failure_row_names_its_op` — a range call's failure row carries its op, type and message; out of memory twice is a `MemoryError`.
 - `a_leases_output_lines_become_fg_logs_rows_inside_calls_by_op` — a worker's lines go to the lease of the stage holding it: inside a call as the op's, outside with op null (also lines from before the stage held it); `settle` waits for both end marks of each call sent, at most its wait; a pooled worker's lines wait for its next stage.
 
-`crates/fg-node/src/tests/upload.rs` — **196 lines**
+`crates/fg-node/src/tests/upload.rs` — **206 lines**
 - `upload_window_is_the_outbox` — a full window asks for a `now` round; there is no second queue; `depth` is the share held.
 - `one_ack_names_the_sibling_streams_the_round_committed` (K9) — an `Ack` on one stream of a lease applies the seqs it names to the outboxes of the lease's other streams (one Ack per round and lease).
 - `a_sibling_short_of_ids_publishes_every_table_so_the_refill_comes` — a sibling table (`fg.logs`) that runs out of file ids while writing its records first publishes every table of the lease, so the round that sees the used ids refills them (it deadlocked).
 - `a_stored_checkpoint_is_read_from_its_span` (R7, O-R9) — a chain's restart state is read from `ChainStart.state_at`; an unplaced state fails.
 - `rows_are_pushed_to_each_follower_on_its_edge` (O-D5) — `Push` opens `edge/<writer>/<table>/<follower>`; a follower that leaves is closed.
-- `a_follower_that_never_reads_is_failed_and_the_output_goes_on` (O-D5) — a full edge fails, so the follower replays from the store.
+- `a_slow_follower_holds_the_output_within_its_edge_credit` (O-D5) — a follower that reads nothing holds the writer within its edge's credit; once it reads, every row reaches it live.
 - `a_follower_set_after_rows_went_out_gets_no_edge` (O-D5) — a follower that joins after rows were pushed missed them: no edge opens to it (it is relet from the store).
 
 `crates/fg-node/src/tests/procs.rs` — **239 lines**
@@ -806,7 +807,8 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 
 ### MVP 3 · Integration, Rust — 390 lines, 8 tests
 
-`crates/fg-embed/tests/streams.rs` — **245 lines**
+`crates/fg-embed/tests/streams.rs` — **270 lines**
+- `a_worker_killed_mid_call_restarts_and_rewrites_its_rows` — a stream call with no checkpoints whose worker exits at row d, after a, b and c committed in two rounds, restarts in the node and rewrites them: the output is a fresh run's, with no `_id written twice`.
 - `parent_call_key_change_aborts_expansion_only_then` (§4 #6) — relabelling a parent mid-expansion keeps going; changing an argument column drops unsent chunks and voids after the sent ones.
 - `refresh_voids_are_deletes_and_cascade` (§4 #40) — refresh voids flow as table deltas to every reader.
 - `restart_voids_after_the_restart_link_then_appends` (§4 #10) — a call restarted after link k voids `[block, >k]` and writes later links under higher k; no row is replaced in place.
@@ -934,10 +936,12 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `rows_of_a_stream_the_call_has_not_opened_queue_without_blocking_the_lease` — rows of an input whose pass the worker has not opened wait in the call; the feed goes on (a value reading m then t beside m's writer).
 - `a_bucket_whose_rows_all_left_restarts_and_voids_its_rows` — a `by=` bucket with stored links whose rows all left the input restarts on the input's end and voids its rows (an emptied input leaves no old groups).
 
-`crates/fg-node/src/tests/view.rs` — **400 lines**
+`crates/fg-node/src/tests/zset.rs` — **68 lines**
+- `arm_void_resolves_to_addresses` — a void of the driving input's positions P on a `UNION ALL` view is the arm voids "prefix P, last element k": it resolves to the `_id`s at `P ++ [k]`, voids their addresses and goes on downstream; a set-based view refuses a void that carries no old rows.
+
+`crates/fg-node/src/tests/view.rs` — **398 lines**
 - `a_live_join_delta_comes_out_in_pos_order` — a delta of one side finds the other side's rows in its own order; a row-local view's rows come out in `_pos` order, as a stored fragment keeps them.
 - `parent_index_evicts_on_advanced` (§4 #31) — the children buffer drops entries once `Advanced` passes P, so it stays bounded.
-- `arm_void_resolves_to_addresses` — the void "prefix P, last element k" maps to row addresses.
 - `zset_weights_through_linear_ops_and_aggregates` — table: filter, project, `UNION ALL` and fixed-side joins pass weights (`UNION ALL` arms come out in `_pos` order, as a fragment keeps); COUNT, SUM, AVG and VAR apply ±1; an update is −old/+new; a group at weight 0 becomes a delete; each touched group is one upsert per chunk; an all-null column (a computed column with no cell yet) reads as its declared type.
 - `left_join_beside_another_swaps_padded_rows` — a LEFT join next to an inner one: a change to its unkept side reaches the rows its keys touch through both joins and swaps their padded rows both ways.
 - `live_left_join_swaps_padded_rows` — a LEFT join of two live inputs: a first match gives −padded +joined, a key with no kept row gives nothing, deleting the last matches brings the padded row back.

@@ -13,6 +13,8 @@ use fg_store::{catalog::Catalog, objstore::Store};
 use fg_testkit::{TempStore, eventually};
 use std::{collections::BTreeMap, sync::Arc, time::Duration, time::SystemTime};
 const DEADLINE: Duration = Duration::from_secs(20);
+/// The file `dies` writes as it exits, so the restarted call goes on.
+const DIED: &str = "FG_TEST_DIED";
 fn now() -> i64 {
     SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos() as i64
 }
@@ -47,10 +49,20 @@ async fn serve(s: Stream, call: Box<fg_model::wire::Call>) {
         while let Ok(Some(Msg::Input(Input { end, body, .. }))) = s.recv().await {
             let xs = body.column_by_name("x").map(|c| c.as_primitive::<Int64Type>().values().to_vec());
             for x in xs.unwrap_or_default() {
+                // `dies` (no checkpoints) exits once at x = 4, after its earlier rows committed in two rounds.
+                let died = std::env::var(DIED).unwrap_or_default();
+                if call.entry == "dies" && x == 4 && !std::path::Path::new(&died).exists() {
+                    std::fs::write(&died, "x").unwrap();
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    std::process::exit(9);
+                }
                 (n, sum, read) = (n + 1, sum + x, read + 1);
                 let body = batch(vec![("y", ints([10 * x])), ("t", ints([now()]))]);
                 send(Msg::Yield(Yield { row: 0, read: vec![read], body })).await;
-                if n % 2 == 0 {
+                if call.entry == "dies" && x == 2 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                if n % 2 == 0 && call.entry != "dies" {
                     let state = [n.to_le_bytes(), if call.entry == "sum" { sum } else { 0 }.to_le_bytes()];
                     let state: ArrayRef = Arc::new(LargeBinaryArray::from_vec(vec![&state.concat()[..]]));
                     let body = batch(vec![("state", state)]);
@@ -242,4 +254,17 @@ async fn a_lease_writing_more_files_than_its_first_id_block_commits() {
     rows(&mut g, "o", "count");
     e.run(&g, &[]).await;
     assert_eq!(e.sql("SELECT CAST(count(*) AS VARCHAR) FROM o").await, ["40"]);
+}
+#[tokio::test]
+async fn a_worker_killed_mid_call_restarts_and_rewrites_its_rows() {
+    // The rows a, b, c the killed call committed are the restarted call's to rewrite, not duplicates.
+    let e = open("a_worker_killed_mid_call_restarts_and_rewrites_its_rows").await;
+    unsafe { std::env::set_var(DIED, e._s.dir.path().join("died")) }; // the workers inherit it
+    e.p.define("t", table(&SIX)).await.unwrap();
+    let mut g = GraphSpec::default();
+    rows(&mut g, "o", "dies");
+    e.run(&g, &[]).await;
+    let y: Vec<String> = e.chain_rows().await.into_iter().map(|r| r[2].clone()).collect();
+    assert_eq!(y, ["10", "20", "30", "40", "50", "60"]);
+    assert!(e._s.dir.path().join("died").exists(), "the first call died");
 }

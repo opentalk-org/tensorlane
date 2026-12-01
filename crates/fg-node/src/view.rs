@@ -113,6 +113,15 @@ impl View {
     }
 
     /// Whether the view is row-local (no GROUP BY or DISTINCT).
+    /// Whether a row-local view's rows take input `k`'s `_pos` (`Some`), and then whether arm `j` of
+    /// a `UNION ALL` takes `_pos ++ [j]`.
+    pub(crate) fn positions_of(&self, k: usize) -> Option<bool> {
+        match &self.shape {
+            Shape::Linear(j) => j.positions_of(k),
+            Shape::Set(_) => None,
+        }
+    }
+
     pub(crate) fn row_local(&self) -> bool {
         matches!(self.shape, Shape::Linear(_))
     }

@@ -11,16 +11,17 @@
 
 use fg_model::Result;
 use fg_model::ids::{FileId, GenId, JobId, TableId};
+use fg_model::record::{Table, TableKind};
 use fg_store::catalog::Catalog;
 use std::collections::HashMap;
 use std::ops::Range;
 use tokio::sync::Mutex;
 
 /// Values reserved per catalog write for jobs, generations, rounds and blocks, and file ids.
-const CHUNK: u64 = 64;
+pub(crate) const CHUNK: u64 = 64;
 pub(crate) const FILES: u64 = 4096;
 /// The counters every submit and commit draws from: refilled together.
-const SHARED: [Counter; 4] = [Counter::Job, Counter::Gen, Counter::Round, Counter::Files];
+const SHARED: [Counter; 5] = [Counter::Job, Counter::Gen, Counter::Round, Counter::Files, Counter::Table];
 /// The first and the largest id block of a generation.
 pub const FIRST_IDS: u64 = 16;
 pub const MAX_IDS: u64 = 1024;
@@ -35,16 +36,19 @@ pub enum Counter {
     Round,
     /// File ids.
     Files,
+    /// Table ids.
+    Table,
 }
 
 impl Counter {
-    fn name(self) -> String {
+    pub(crate) fn name(self) -> String {
         match self {
             Counter::Job => "jobs".into(),
             Counter::Gen => "gens".into(),
             Counter::Block(t) => fg_store::tables::block_counter(t),
             Counter::Round => "rounds".into(),
             Counter::Files => "files".into(),
+            Counter::Table => "tables".into(),
         }
     }
 
@@ -149,11 +153,45 @@ impl Blocks {
     }
 
     /// Table `name` of `kind`: one made now gets its first position chunk in the same transaction.
-    pub async fn table(&self, name: &str, kind: fg_model::record::TableKind) -> Result<TableId> {
+    pub async fn table(&self, name: &str, kind: TableKind) -> Result<TableId> {
         let (t, first) = self.catalog.tables_of(&[name], kind, CHUNK).await?.remove(0);
         if let Some(first) = first {
             self.chunks.lock().await.insert(Counter::Block(t).name(), first);
         }
+        Ok(t)
+    }
+
+    /// Editable table `name`; a new one's row and first position chunk ride its first round
+    /// (`stage_round`), so making it costs no transaction of its own.
+    pub(crate) async fn defined(&self, name: &str) -> Result<TableId> {
+        let mut q = self.unrecorded.lock().await;
+        if let Some(t) = q.made.values().find(|r| r.name == name) {
+            return Ok(t.id);
+        }
+        if self.catalog.table_id(name).await?.is_some() {
+            return self.table(name, TableKind::Editable).await;
+        }
+        let t = TableId(self.next(Counter::Table).await?);
+        self.chunks.lock().await.insert(Counter::Block(t).name(), 1..CHUNK + 1);
+        let (kind, index_cols, project_id) = (TableKind::Editable, "[]".into(), 1);
+        let (name, defined) = (name.into(), crate::jobs::now());
+        let (store, doc, disk_cache, owner, definition, dropped, literal) = Default::default();
+        let row = Table {
+            id: t,
+            name,
+            kind,
+            defined,
+            project_id,
+            store,
+            doc,
+            index_cols,
+            disk_cache,
+            owner,
+            definition,
+            dropped,
+            literal,
+        };
+        q.made.insert(t, row);
         Ok(t)
     }
 
@@ -218,13 +256,15 @@ impl crate::Shared {
 
 pub(crate) type Edits = Vec<(TableId, fg_store::reconcile::CatalogEdit)>;
 pub(crate) type Set = std::collections::BTreeSet<TableId>;
-use fg_store::{catalog::RoundRecord as Record, tables::Change};
+use fg_store::catalog::RoundRecord as Record;
 
 /// Catalog edits applied but not in the store yet, oldest first, and since when.
 #[derive(Default)]
 pub(crate) struct Unrecorded {
-    since: Option<std::time::Instant>,
-    edits: Edits,
+    pub(crate) since: Option<std::time::Instant>,
+    pub(crate) edits: Edits,
+    /// Tables `Blocks::defined` made, with no catalog row before their first round.
+    pub(crate) made: std::collections::BTreeMap<TableId, Table>,
 }
 
 /// Unrecorded edits held at most, and for at most: past either, the edit log records them.
@@ -250,7 +290,7 @@ pub(crate) async fn edit(s: &crate::Shared, edits: Edits) -> Result<()> {
     }
     let _lock = s.locks.lock(headed.iter().copied()).await;
     let record = Record { edits: versioned, ..Default::default() };
-    commit(s, &[], record, &headed).await.map(drop)
+    crate::pipeline::commit_tables(s, &[], record, &headed).await.map(drop)
 }
 
 /// Applies `edits` (a submit's rows and recipes) to the catalog now, with no store request:
@@ -264,6 +304,14 @@ pub(crate) async fn defer(s: &crate::Shared, edits: Edits) -> Result<()> {
         q.edits.len() > UNRECORDED
     };
     if full { flush(s).await } else { Ok(()) }
+}
+
+/// Makes table `t` now if `Blocks::defined` made it and no round carried it (a define of no rows).
+pub(crate) async fn make(s: &crate::Shared, t: TableId) -> Result<()> {
+    let Some(row) = s.blocks.unrecorded.lock().await.made.remove(&t) else { return Ok(()) };
+    let counters = vec![(Counter::Block(t).name(), CHUNK + 1)];
+    s.catalog.commit(&Record { counters, ..Default::default() }).await?;
+    defer(s, vec![(t, fg_store::reconcile::CatalogEdit::Table(row))]).await
 }
 
 /// Records every unrecorded edit as the next round of the edit log (one PUT).
@@ -297,83 +345,6 @@ pub(crate) async fn flush_old(s: &crate::Shared) -> Result<()> {
         if due { (UNRECORDED_FOR + s.config.commit_interval).min(UNRECORDED_MAX) } else { UNRECORDED_FOR };
     let old = s.blocks.unrecorded.lock().await.since.is_some_and(|t| t.elapsed() >= wait);
     if old { flush(s).await } else { Ok(()) }
-}
-
-/// Commits a round of `tables` (locked by the caller) with their unrecorded edits first, and the
-/// project's (jobs, ops, tokens) in its first written table's manifest. They apply again in order
-/// (row upserts, so idempotent).
-pub(crate) async fn commit(
-    s: &crate::Shared,
-    changes: &[Change],
-    record: Record,
-    tables: &Set,
-) -> Result<u64> {
-    let (round, edited) = commit_round(&s.store, &s.catalog, &s.blocks, changes, record, tables).await?;
-    edited.into_iter().for_each(|t| s.facts.forget(t)); // a new metadata version
-    Ok(round)
-}
-
-/// `commit` once the uploads in flight land, for any caller (an edit, a sweep): returns the round
-/// and the tables whose catalog edits it holds.
-pub(crate) async fn commit_round(
-    store: &fg_store::objstore::Store,
-    catalog: &Catalog,
-    blocks: &Blocks,
-    changes: &[Change],
-    record: Record,
-    tables: &Set,
-) -> Result<(u64, Set)> {
-    let none = fg_store::tables::Bases::new();
-    let (round, edited, mine, mut staged) =
-        stage_round(store, catalog, blocks, changes, record, tables, &none).await?;
-    let done = async { staged.land(store).await.and(staged.record(store, catalog).await) };
-    match done.await {
-        Ok(()) => Ok((round, edited)),
-        Err(e) => Err(unstage(blocks, mine, e).await),
-    }
-}
-
-/// `commit_round` up to its manifests, built over `bases`: the round, the tables whose catalog
-/// edits it holds, those edits (`unstage` puts them back if it fails), and the staged round.
-pub(crate) async fn stage_round(
-    store: &fg_store::objstore::Store,
-    catalog: &Catalog,
-    blocks: &Blocks,
-    changes: &[Change],
-    mut record: Record,
-    tables: &Set,
-    bases: &fg_store::tables::Bases,
-) -> Result<(u64, Set, Edits, fg_store::tables::Staged)> {
-    let carrier = changes.first().map(|c| c.table);
-    let (round, mine) = {
-        let mut q = blocks.unrecorded.lock().await; // the round's number orders it among the log's
-        let rides =
-            |t: &TableId| tables.contains(t) || (carrier.is_some() && *t == fg_store::reconcile::PROJECT);
-        let (mine, rest): (Edits, Edits) =
-            std::mem::take(&mut q.edits).into_iter().partition(|e| rides(&e.0));
-        if rest.is_empty() {
-            q.since = None;
-        }
-        q.edits = rest;
-        (blocks.round().await?, mine)
-    };
-    let edited: Set = mine.iter().chain(&record.edits).map(|e| e.0).collect();
-    let carried =
-        |(t, e): (TableId, _)| (if t == fg_store::reconcile::PROJECT { carrier.unwrap_or(t) } else { t }, e);
-    record.edits = mine.iter().cloned().chain(std::mem::take(&mut record.edits)).map(carried).collect();
-    let record = Record { round, ..record };
-    match fg_store::tables::stage(store, catalog, changes, record, bases).await {
-        Ok(staged) => Ok((round, edited, mine, staged)),
-        Err(e) => Err(unstage(blocks, mine, e).await),
-    }
-}
-
-/// A staged round failed with `e`: its unrecorded edits go back to the log, for the next round.
-pub(crate) async fn unstage(blocks: &Blocks, mine: Edits, e: fg_model::Error) -> fg_model::Error {
-    let mut q = blocks.unrecorded.lock().await;
-    q.since.get_or_insert_with(std::time::Instant::now);
-    q.edits.splice(0..0, mine);
-    e
 }
 
 #[cfg(test)]

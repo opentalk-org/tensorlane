@@ -4,7 +4,8 @@
 //! Updates and literal sync re-insert rows into a new fragment and carry their cells there as one
 //! run, in the same version as the delete (`commit::reinsert`).
 
-use crate::catalog::Catalog;
+use crate::Ctx;
+use crate::catalog::{COUNTER, Catalog, i, now, on};
 use crate::cellrun_io::write_lance;
 use crate::objstore::Store;
 use crate::overlay::{Columns, OverlayTable, PLAIN, df_error};
@@ -17,7 +18,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use fg_model::formats::{self, Loc, Row};
 use fg_model::ids::{Domain, FileId, Key, TableId, pos_type};
 use fg_model::part::{MapKind, TailRun};
-use fg_model::record::{File, Recipe};
+use fg_model::record::{File, Recipe, Table, TableKind};
 use fg_model::{Error, Result};
 use futures::future::try_join_all;
 use futures::stream::BoxStream;
@@ -30,6 +31,7 @@ use lance::deps::datafusion::scalar::ScalarValue;
 use lance_file::version::ConcreteFileVersion;
 use lance_io::ReadBatchParams;
 use object_store::path::Path;
+use sqlx::{query, query_as};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -289,4 +291,45 @@ mod tests;
 /// The catalog counter of table `t`'s position blocks.
 pub fn block_counter(t: TableId) -> String {
     format!("blocks/{}", t.0)
+}
+
+/// A table, and the `block_counter` values reserved when the call created it.
+pub type Made = (TableId, Option<Range<u64>>);
+
+impl Catalog {
+    /// Tables `names` of `kind`, the missing ones created in one transaction, which also reserves
+    /// the first `block` values of each one's `block_counter`.
+    pub async fn tables_of(&self, names: &[&str], kind: TableKind, block: u64) -> Result<Vec<Made>> {
+        let mut ids = vec![];
+        for name in names {
+            let sql = "SELECT * FROM tables WHERE name = $1 AND dropped IS NULL";
+            let row = on!(self, p => query_as::<_, Table>(sql).bind(name).fetch_optional(p).await)
+                .ctx("catalog")?;
+            if let Some(t) = row.as_ref().filter(|t| t.kind != kind) {
+                return Err(Error::Invalid(format!("table {name:?} is {:?}, not {kind:?}", t.kind)));
+            }
+            ids.push(row.map(|t| (t.id, None)));
+        }
+        let missing: Vec<&str> =
+            names.iter().zip(&ids).filter(|(_, id)| id.is_none()).map(|(n, _)| *n).collect();
+        if missing.is_empty() {
+            return Ok(ids.into_iter().flatten().collect());
+        }
+        let sql = "INSERT INTO tables (id, name, kind, defined) VALUES ($1, $2, $3, $4)";
+        let made: Vec<_> = on!(self, p => {
+            let mut tx = p.begin().await.ctx("catalog")?;
+            let n = i(missing.len() as u64);
+            let (end,) = query_as::<_, (i64,)>(COUNTER).bind("tables").bind(n).fetch_one(&mut *tx).await.ctx("catalog")?;
+            let mut made = vec![];
+            for (id, name) in (end - n..end).map(|id| TableId(id as u64)).zip(&missing) {
+                query(sql).bind(id).bind(*name).bind(kind).bind(now()).execute(&mut *tx).await.ctx("catalog")?;
+                let (end,) = query_as::<_, (i64,)>(COUNTER).bind(block_counter(id)).bind(i(block)).fetch_one(&mut *tx).await.ctx("catalog")?;
+                made.push((id, (block > 0).then(|| end as u64 - block..end as u64)));
+            }
+            tx.commit().await.ctx("catalog")?;
+            Ok::<_, Error>(made)
+        })?;
+        let mut made = made.into_iter();
+        Ok(ids.into_iter().map(|id| id.unwrap_or_else(|| made.next().expect("one per missing"))).collect())
+    }
 }

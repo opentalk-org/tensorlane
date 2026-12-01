@@ -53,7 +53,7 @@ async fn a_literal_repeating_an_id_in_its_last_frame_is_refused() {
     let frames =
         |fs: Vec<RecordBatch>| -> Frames<'static> { Box::pin(futures::stream::iter(fs.into_iter().map(Ok))) };
     let head = async |name: &str| {
-        let t = c.0.catalog.table_id(name).await.unwrap().unwrap();
+        let Some(t) = c.0.catalog.table_id(name).await.unwrap() else { return (None, 0) };
         let head = c.0.catalog.head(t).await.unwrap();
         (head, c.0.catalog.files(t, head.unwrap_or(0)).await.unwrap().len())
     };
@@ -63,6 +63,7 @@ async fn a_literal_repeating_an_id_in_its_last_frame_is_refused() {
     let refused = super::sync(&cx, "new", frames(new)).await;
     assert!(matches!(&refused, Err(Error::Invalid(e)) if e.contains("\"r0\"")), "{refused:?}");
     assert_eq!(head("new").await, (None, 0), "nothing is committed");
+    assert_eq!(c.0.catalog.table_id("new").await.unwrap(), None, "nor is the new table made");
     // A stored table: rows before the first difference stay, so repeating one is refused too.
     super::sync(&cx, "kept", frames(vec![rows(0..10, None, false)])).await.unwrap();
     let before = head("kept").await;

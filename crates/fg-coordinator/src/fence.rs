@@ -324,7 +324,7 @@ impl Shared {
         let _lock = self.locks.lock([t]).await;
         let change =
             fg_store::tables::Change { table: t, files: vec![file], deletes: vec![], job: Some(job) };
-        crate::blocks::commit(self, &[change], Default::default(), &[t].into()).await.map(drop)
+        crate::pipeline::commit_tables(self, &[change], Default::default(), &[t].into()).await.map(drop)
     }
 }
 

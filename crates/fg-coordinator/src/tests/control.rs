@@ -338,7 +338,7 @@ async fn retry_selection_and_doctor_checks() {
     }
     let change = fg_store::tables::Change { table: t, files, deletes: vec![], job: Some(job) };
     let (cx, one) = ((&c.0.store, &c.0.catalog, &c.0.blocks), [t].into());
-    crate::blocks::commit_round(cx.0, cx.1, cx.2, &[change], Default::default(), &one).await.unwrap();
+    crate::pipeline::commit_round(cx.0, cx.1, cx.2, &[change], Default::default(), &one).await.unwrap();
     let filter = Some("message LIKE 'x is%'".into());
     let retry = Rpc::Retry { job, only_errors: true, workers: Some(2), filter };
     let Reply::Job(again) = c.control(retry, vec![]).await.unwrap().reply else { panic!("a job") };

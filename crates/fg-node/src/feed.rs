@@ -273,8 +273,11 @@ pub(crate) fn feed(
         (false, true) => Some(merge::Reads::Weighted),
         (false, false) => Some(merge::Reads::Plain),
     };
-    // A table a driver of the lease writes rows into reaches its readers from that driver, not the watch.
-    let own = |t: TableId| drivers.iter().any(|d| d.writes() == Some(t));
+    // A table a driver of the lease makes rows of reaches its readers from that driver: not from the
+    // watch, and the end of its committed rows ends nothing (a reader would pass the end on early).
+    let makes = |d: &Box<dyn Driver>, t| d.emits() && d.inputs().iter().all(|i| i.table != t);
+    let own = |t: TableId| drivers.iter().any(|d| d.writes().unwrap_or(lease.table) == t && makes(d, t));
+    let owned: Vec<TableId> = inputs.iter().map(|i| i.table).filter(|t| own(*t)).collect();
     let watched = inputs.iter().filter(|i| !own(i.table));
     let watched = watched.filter_map(|i| Some((i.table, reads(i)?, i.columns.clone())));
     let watch = notices.map(|n| (merge::Watch::new(store.clone(), lease, watched.collect()), n));
@@ -333,7 +336,7 @@ pub(crate) fn feed(
                     }
                 }
             }
-            let end = edge.is_none() && !followed.contains(&t);
+            let end = edge.is_none() && !followed.contains(&t) && !owned.contains(&t);
             if end && tx.send(Ok(Event { table: t, msg: Msg::Mark(Mark::End) })).await.is_err() {
                 return;
             }

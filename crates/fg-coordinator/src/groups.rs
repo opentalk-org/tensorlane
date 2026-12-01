@@ -379,7 +379,7 @@ impl Shared {
         let (plan, mut targets, _) =
             self.targets(&submit).await.map_err(|e| Error::Invalid(e.to_string()))?;
         let heads = self.editable(&plan, &targets).await?;
-        targets.retain(|t| edited || later.contains(&t.table));
+        targets.retain(|t| edited || later.contains(&t.key()));
         let Some(mut record) = self.runs.lock().unwrap().get(&job).map(|r| r.record.clone()) else {
             return Ok(false);
         };

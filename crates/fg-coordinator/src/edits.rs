@@ -13,7 +13,8 @@
 //! - Rows are found through the `_id` key map, one page per run, and only they are read; a delete
 //!   reads none, needing only their addresses.
 
-use crate::blocks::{Blocks, IdGrant, commit_round};
+use crate::blocks::{Blocks, IdGrant};
+use crate::pipeline::commit_round;
 use arrow_array::cast::AsArray;
 use arrow_array::{RecordBatch, UInt32Array};
 use arrow_schema::Schema;

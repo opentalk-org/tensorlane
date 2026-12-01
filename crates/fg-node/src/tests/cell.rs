@@ -87,6 +87,24 @@ async fn hits_are_references_to_the_run_holding_the_value() {
 }
 
 #[tokio::test]
+async fn a_row_the_new_key_misses_hits_the_cell_of_a_kept_key() {
+    let ((mut st, input), store, old) = (rows(&[(5, 0, 1), (5, 1, 2)]), store(), Key([6; 16]));
+    let kept = crate::stamp::cell_keys(&old, &st.constants, (&st.params, &[]), &input, &Default::default());
+    let mut w = CellWriter::new("y", old);
+    w.push(FileId(4), &[0], &kept.unwrap()[..1], &[], Arc::new(Int64Array::from(vec![2]))).unwrap();
+    let run = w.round().unwrap().pop().unwrap();
+    let f = cellrun_io::write(&store, TableId(1), FileId(40), &run).await.unwrap();
+    (st.keys.push(old), st.cache.push(cache(f.tail.clone(), old)));
+    let d = column(st, vec![worker(&Faults::default(), double).await], store);
+    let done = d.compute(input, (&Default::default(), &Default::default())).await.unwrap();
+    let mut w = Writer::new("y", Key([7; 16]), Default::default());
+    w.push(&done).unwrap();
+    let [(_, refs, _)] = &w.round().unwrap()[..] else { panic!("one run") };
+    let hit = Ref { table: TableId(1), file: FileId(40), row: 0 };
+    assert_eq!(refs, &[(0, hit)], "keep= reuses the cells a partial run stored (no covered fragment)");
+}
+
+#[tokio::test]
 async fn a_hit_no_one_in_the_lease_reads_is_a_reference_never_read() {
     let ((mut st, input), store) = (rows(&[(5, 0, 1)]), store());
     let keys = keys_of(&st, &input);

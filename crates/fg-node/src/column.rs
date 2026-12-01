@@ -258,7 +258,18 @@ impl<'a> Column<'a> {
             false => stamp::cell_keys(&st.op.op_key, &st.constants, (&st.params, &st.streams), batch, known)?,
         };
         let probed: Vec<Key> = open.iter().map(|r| keys[*r]).collect();
-        let hits = self.hits.probe(&self.store, &probed).await?;
+        let mut hits = self.hits.probe(&self.store, &probed).await?;
+        // `keep=`: a row the new key misses hits a kept key's cell (a partial run covers no fragment).
+        for kept in st.keys.iter().filter(|k| **k != st.op.op_key) {
+            let missed: Vec<usize> = (0..open.len()).filter(|i| hits[*i].is_none()).collect();
+            if missed.is_empty() {
+                break;
+            }
+            let old = stamp::cell_keys(kept, &st.constants, (&st.params, &st.streams), batch, known)?;
+            let old: Vec<Key> = missed.iter().map(|i| old[open[*i]]).collect();
+            let found = self.hits.probe(&self.store, &old).await?;
+            missed.into_iter().zip(found).for_each(|(i, h)| hits[i] = h);
+        }
         let hits: Vec<_> =
             open.iter().zip(hits).map(|(r, h)| h.filter(|_| self.only || !sliced(*r))).collect();
         let misses: Vec<usize> = open.iter().zip(&hits).filter(|h| h.1.is_none()).map(|h| *h.0).collect();
