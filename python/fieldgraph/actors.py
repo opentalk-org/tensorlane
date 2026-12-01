@@ -52,7 +52,7 @@ class Actor:
                 if not rows:
                     self._send()
                     reply = self._call(method, codec.encode({k: [v] for k, v in zip(names, args)}))
-                    self._sent.append(Future(reply, method, -1, self._project))
+                    self._sent.append(Future(_One(self._project, method, reply), -1))
                     self._prune()
                     self._idle_after()
                     return self._sent[-1]
@@ -61,9 +61,10 @@ class Actor:
                     self._send()
                     b = self._batch = _Batch(self, method, names)
                     self._wake()
-                b.rows.append(args)
-                f = Future(b, method, len(b.rows) - 1)
-                if len(b.rows) >= BATCH:
+                rows_ = b.rows
+                f = Future(b, len(rows_))
+                rows_.append(args)
+                if len(rows_) >= BATCH:
                     self._send()
                 return f
 
@@ -86,7 +87,7 @@ class Actor:
         if b is None:
             return
         b.reply = self._call(b.method, codec.encode(dict(zip(b.names, map(list, zip(*b.rows))))))
-        self._sent[:] = [Future(b, b.method, len(b.rows) - 1)]  # calls answer in order: the last
+        self._sent[:] = [Future(b, len(b.rows) - 1)]  # calls answer in order: the last
         self._idle_after()
 
     def _wake(self) -> None:
@@ -110,7 +111,7 @@ class Actor:
         with self._lock:
             self._send()
             if unsaved := self._unsaved():
-                names = ", ".join(f._method for f in unsaved)
+                names = ", ".join(f._reply.method for f in unsaved)
                 raise RuntimeError(
                     f"actor {self._name}: calls after the last checkpoint would be lost: {names}"
                 )
@@ -211,11 +212,20 @@ class _Batch:
         return self.got[0][i], self.got[1][i]
 
 
-class Future:
-    __slots__ = ("_done", "_i", "_method", "_project", "_reply")
+class _One:
+    """A call sent alone: its reply decodes as one row."""
 
-    def __init__(self, reply: Any, method: str, i: int = -1, project=None):
-        self._reply, self._method, self._done, self._i, self._project = reply, method, (), i, project
+    __slots__ = ("method", "project", "reply")
+
+    def __init__(self, project, method: str, reply: Any):
+        self.project, self.method, self.reply = project, method, reply
+
+
+class Future:
+    __slots__ = ("_done", "_i", "_reply")
+
+    def __init__(self, reply: "_Batch | _One", i: int):
+        self._reply, self._i, self._done = reply, i, ()
 
     def result(self, timeout: float | None = None) -> Any:
         """The decoded reply; a remote exception is raised again (`worker.remote_error`)."""
@@ -223,12 +233,15 @@ class Future:
             typed(timeout=(timeout, int | float | None))
         if self._done:
             return self._done[0]
-        if self._i >= 0:  # a row of a batch
-            value, error = self._reply.row(self._i, timeout)
-        else:
-            row = self._project._decode(self._reply.result(timeout))[0]
+        reply, i = self._reply, self._i
+        if i < 0:  # a call sent alone
+            row = reply.project._decode(reply.reply.result(timeout))[0]
             value, error = row.get("value"), tuple(row.get(k) for k in ERROR)
             error = error if error[0] is not None else None
+        elif (got := reply.got) is not None:
+            value, error = got[0][i], got[1][i]
+        else:
+            value, error = reply.row(i, timeout)
         if error is not None:
             from fieldgraph.worker import remote_error
 

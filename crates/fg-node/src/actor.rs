@@ -23,7 +23,7 @@ use fg_model::record::{ChainKind, ChainStatus};
 use fg_model::wire::{ActorCall, Init, Msg};
 use fg_model::{Error, Result};
 use futures::FutureExt;
-use lance::deps::datafusion::arrow::util::display::array_value_to_string;
+use lance::deps::datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -252,7 +252,8 @@ impl Actor {
         let text = |v: Vec<Option<String>>| Arc::new(StringArray::from(v)) as ArrayRef;
         let shown = |a: Option<ArrayRef>| -> Result<Vec<Option<String>>> {
             let Some(a) = a.filter(|a| !a.is_empty()) else { return Ok(vec![None; n]) };
-            (0..n).map(|i| Ok(Some(array_value_to_string(&a, i)?))).collect()
+            let f = ArrayFormatter::try_new(&a, &FormatOptions::default())?; // once per column, not per row
+            Ok((0..n).map(|i| Some(f.value(i).to_string())).collect())
         };
         let pos: Vec<Pos> = seqs.iter().map(|&q| Pos(vec![block, q as i64])).collect();
         let stamps = seqs.iter().map(|&q| row_stamp(block, q).0);

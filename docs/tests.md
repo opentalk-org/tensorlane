@@ -416,7 +416,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_row_its_round_voids_is_not_a_duplicate_of_its_rewrite` — a row a round's parts void (a stream call restarted before its first link) is out of the `_id` join, in one part or two: its rewrite is no duplicate.
 - `id_join_fails_same_job_duplicates_and_upserts_across_jobs` — the round's `_id` join: another job's committed id deletes its old row, the same job's fails the job with both positions, another job's id in the same round defers the later part; a restarted chain's rewrite of a row its own kept links wrote deletes the old row, and a row outside them still fails.
 
-`crates/fg-coordinator/src/tests/blocks.rs` — **237 lines**
+`crates/fg-coordinator/src/tests/blocks.rs` — **239 lines**
 - `blocks_persist_before_grant_and_rise_across_runs` (§4 #27) — after a simulated crash no block is reused, and later runs sort after earlier ones.
 - `file_ids_never_collide_across_gens` (§4 #34) — per-gen id blocks start at 16, double to 1,024 and refill on acks without overlap.
 - `unrecorded_edits_reach_the_edit_log_within_their_bound_and_an_ack_waits_for_it` — a deferred edit makes no store request, then reaches `_catalog/edits/` once 1 s passed (not before); an admin edit is in the store when its call returns.
@@ -1125,7 +1125,7 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 - `a_rank_above_zero_runs_each_call_and_logs_nothing` — rank 1 answers each call; its sink gets no rows or records.
 - `a_failed_rank_ends_its_lease_instead_of_retrying_in_its_process` — a rank's (or a loop member's) lost call ends its lease with `Transient`, with no second attempt in its process.
 
-`crates/fg-coordinator/src/tests/groups.rs` — **240 lines**
+`crates/fg-coordinator/src/tests/groups.rs` — **242 lines**
 - `count_n_grants_all_slots_or_none` — with N−1 free slots nothing starts; blocks for all ranks come with the grant.
 - `count_member_fences_its_group` — fencing one rank fences all N.
 - `a_rows_group_lease_keeps_a_block_per_rank` — a rows group's one lease takes N fresh blocks at each relet.
@@ -1263,7 +1263,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `an_ended_jobs_progress_survives_a_restart` — an ended job's progress rows come from the final counts in its catalog row, after the coordinator restarts too.
 - `progress_has_the_contract_columns_and_pending_adds_up` — `Job.progress` has exactly op, rows_in, done, cached, pending, failed, throughput and workers; pending = rows_in − done − cached − failed; throughput is done per elapsed second.
 
-`crates/fg-coordinator/src/tests/system.rs` — **105 lines**
+`crates/fg-coordinator/src/tests/system.rs` — **156 lines**
 - `a_bad_index_column_is_refused_at_definition` — `index=` on a missing column or an unindexable type (a list) fails at definition, naming the column and type; a good one is recorded.
 - `small_fragments_get_one_compaction_and_a_failed_one_is_not_retried` — two concurrent checks over 8+ small fragments lease one `Compact`, with no workers; once it failed, the table gets no other on its own.
 - `a_compaction_yields_to_a_user_lease_granted_over_its_fragments` — a compaction commits alone; a user lease granted over one of its fragments, or a job still planning on its table, makes it yield (its parts dropped); it is cancelled, not failed, so the table is compacted again once the lease ends; an append since it read does not make it yield, a delete does.
@@ -1465,7 +1465,7 @@ Each test runs the shape once on a small input and asserts the count of client�
 
 Opt-in (`benches/speed`), run on a quiet machine. Each check prints its percentage of the measured floor to `results/speed.tsv`; the gate is ≥ 75%.
 
-`benches/speed/shapes.py` — **391 lines**: the shared harness (each shape's user functions, definition and plain script; the throughput, memory, copies and 150 ms checks); imports no test framework, as workers import it.
+`benches/speed/shapes.py` — **392 lines**: the shared harness (each shape's user functions, definition and plain script; the throughput, memory, copies and 150 ms checks); imports no test framework, as workers import it.
 
 `benches/speed/test_matrix.py` — **311 lines**: one test per shape and check below, each one call into `shapes.py`.
 
