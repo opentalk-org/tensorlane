@@ -271,9 +271,8 @@ class Finished:
         if on:
             every(self.stop, lambda: len(self.values) > self.sent and self.send())
 
-    def add(self, value, error) -> None:
-        with self.lock:
-            self.values.append(value), self.errors.append(error)
+    def add(self, value, error) -> None:  # no lock: `send` takes the rows whose value is in
+        self.errors.append(error), self.values.append(value)
 
     def send(self) -> None:
         with self.lock:

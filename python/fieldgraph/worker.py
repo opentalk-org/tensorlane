@@ -146,19 +146,21 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
         n = len(next(iter(columns.values()), [None]))
         finished.values = _batch_values(o, await _invoke(fn, kwargs, None), n)
     else:
-        rows = [dict(zip(columns, row, strict=True)) for row in zip(*columns.values(), strict=True)] or [{}]
-        for r, state in zip(rows, states or (), strict=False):
-            if state is not None:
-                r[o.resume] = state_value(state)
-        finished.watch(len(rows) > 1 and not (o.yields or streams))
-        inbox.kept = {} if len(rows) > 1 else None  # a per-row call: each pass is the lease's rows
+        names, n = list(columns), len(next(iter(columns.values()), [None]))
+        values = zip(*columns.values(), strict=True) if columns else iter([()])
+        rows = (dict(zip(names, row, strict=True)) for row in values)  # one at a time
+        if states:
+            rows = ({**r, o.resume: state_value(x)} if x is not None else r for r, x in zip(rows, states))
+        finished.watch(n > 1 and not (o.yields or streams))
+        inbox.kept = {} if n > 1 else None  # a per-row call: each pass is the lease's rows
         yields = Yields(inbox, resume, call["call_key"])
         inbox.waiting = yields.flush  # a live input may not come for long: never hold yields
-        if o.yields and not streams and len(rows) > 1:
+        if o.yields and not streams and n > 1:
             yields.watch()
-        gives = Gives(inbox, len(rows))
-        if len(rows) > 1 and not streams:
+        gives = Gives(inbox, n)
+        if n > 1 and not streams:
             gives.watch()
+        whole = o.yields or set(columns) <= once  # constants only: a value's or a stream's call (N→1)
         try:
             for i, r in enumerate(rows):
                 if not gives.take(i):  # given up: the node calls it elsewhere
@@ -166,13 +168,13 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
                 if seeds:  # a call of several rows seeds each as a call of its own
                     seed_all(seeds[i])
                 yields.row = i
-                if o.yields or set(columns) <= once:  # constants only: a value's or a stream's call (N→1)
+                if whole:
                     try:
                         value = await _invoke(fn, {**r, **streams}, yields)
                     except BaseException:  # the parents before a failing one keep what they yielded
                         yields.stop.set(), yields.flush()
                         raise
-                    if streams and len(rows) == 1 or value is not None or not o.yields:  # a chain: its reads
+                    if streams and n == 1 or value is not None or not o.yields:  # a chain: its reads
                         yields.flush()
                         inbox.reply({"Return": {"row": i, "read": inbox.read()}}, {"value": [value]})
                     continue
@@ -180,7 +182,7 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
                     value, error = fn(**r, **streams), None  # a row reads each stream
                     value = value if type(value) in _PLAIN else await _settle(value, yields)
                 except Exception as e:  # the node retries the row alone
-                    if len(rows) == 1 or isinstance(e, MemoryError):
+                    if n == 1 or isinstance(e, MemoryError):
                         finished.stop.set()
                         raise
                     value, error = None, json.dumps(_error(e)["Error"])
