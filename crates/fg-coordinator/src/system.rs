@@ -37,8 +37,8 @@ impl Shared {
     }
 
     /// The live fragments of `t` at `head` a per-row lease of `names` computes: those lacking coverage
-    /// of one of its columns, or all while its recipes are unread or it refreshes. It holds only
-    /// those, so a compaction of the others goes on beside it.
+    /// of one of its columns; all while its recipes are unread, when it refreshes, or when none lacks
+    /// any (it runs for another reason). It holds only those, so a compaction of the rest goes on.
     pub(crate) async fn computes(
         &self,
         plan: &facts::Plan,
@@ -47,12 +47,15 @@ impl Shared {
         run: &RunOptions,
     ) -> Result<Vec<FileId>> {
         let files = self.catalog.files(t, head).await?;
+        let live = files.iter().filter(|f| f.column_name.is_none() && f.retired.is_none()).map(|f| f.id);
         let read = crate::options::read_at(plan, names);
         let Some(columns) = read.filter(|_| !crate::options::refreshes(&plan.graph, names, run)) else {
-            return Ok(files.iter().filter(|f| f.column_name.is_none()).map(|f| f.id).collect());
+            return Ok(live.collect());
         };
         let (coverage, recipes) = (self.catalog.coverage(t).await?, self.catalog.recipes(t).await?);
-        Ok(facts::lacking(&files, &coverage, &columns, &recipes))
+        let lacking = facts::lacking(&files, &coverage, &columns, &recipes);
+        let held: Vec<FileId> = live.clone().filter(|f| lacking.contains(f)).collect();
+        Ok(if held.is_empty() { live.collect() } else { held })
     }
 
     /// The tables due a check since the last round (their leases ended).

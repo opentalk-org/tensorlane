@@ -4,6 +4,7 @@
 
 use crate::Shared;
 use crate::intake::{Pending, StreamId};
+use crate::leases::Held;
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use arrow_schema::DataType;
@@ -279,16 +280,21 @@ impl Shared {
     }
 
     /// Whether a lease, on node `on` when named, reads table `t` live: it follows, or lists `t`.
-    /// Parts of gens `by` moved `t`: they reach their writer, and a lease reading `t` from them live.
+    /// Parts of gens `by` moved `t`: they reach their writer, and a lease reading `t` from them live
+    /// (it names the writer as a producer, or the writer, granted after it, names it a follower).
     pub(crate) fn follows(&self, t: TableId, on: Option<u64>, by: &[GenId]) -> bool {
         let fleet = self.fleet.lock().unwrap();
-        let live = |h: &crate::leases::Held| h.lease.options.follow || h.lease.options.live.contains(&t);
-        let fed = |h: &crate::leases::Held, g: GenId| {
+        let live = |h: &Held| h.lease.options.follow || h.lease.options.live.contains(&t);
+        let fed = |h: &Held, g: GenId| {
+            let to = |w: &Held| {
+                w.lease.table == t && w.lease.followers.iter().any(|f| f.generation == h.lease.generation)
+            };
             let mut ins = h.lease.inputs.iter().filter(|i| i.table == t);
-            g == h.lease.generation || ins.any(|i| i.producers.iter().any(|p| p.0 == g))
+            let from = ins.any(|i| i.producers.iter().any(|p| p.0 == g));
+            g == h.lease.generation || from || fleet.leases.get(&g).is_some_and(to)
         };
-        let told = |h: &crate::leases::Held| by.is_empty() || !by.iter().all(|&g| fed(h, g));
-        let on = |h: &&crate::leases::Held| live(h) && told(h) && on.is_none_or(|n| h.node == n);
+        let told = |h: &Held| by.is_empty() || !by.iter().all(|&g| fed(h, g));
+        let on = |h: &&Held| live(h) && told(h) && on.is_none_or(|n| h.node == n);
         fleet.leases.values().filter(on).any(|h| h.lease.heads.iter().any(|i| i.1 == t))
     }
 }
