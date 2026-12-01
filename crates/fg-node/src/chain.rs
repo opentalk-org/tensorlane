@@ -277,15 +277,16 @@ impl Chain {
         self.digest.clone().finish(self.limit)
     }
 
-    /// Closes the open link with checkpoint blob `state` and opens the next one.
-    pub fn close(&mut self, state: Option<String>) -> Closed {
-        let input_digest = self.input();
+    /// Closes the open link with checkpoint blob `state` (hash, where it sits) and opens the next one.
+    pub fn close(&mut self, state: Option<(String, [u8; 16])>) -> Closed {
+        let (input_digest, (state, state_at)) = (self.input(), state.unzip());
         let link = LinkRecord {
             call_key: self.call_key,
             k: self.k,
             key: link_key(&self.op_key, &self.prev_state, &input_digest),
             prev_state: self.prev_state,
             state,
+            state_at,
             input_digest,
             read_version: self.read_version,
             reads: std::mem::take(&mut self.spans).into_values().collect(),

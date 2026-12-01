@@ -128,7 +128,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         }
         Rpc::Delete { table, ids } => edit(s, &table, crate::edits::delete(&cx, &table, &ids)).await,
         Rpc::Run(submit) => {
-            s.put_bundle(&batches).await?;
+            s.put_blobs(&batches, true).await?;
             reply(Reply::Job(s.submit(&submit).await?))
         }
         Rpc::Wait { job, timeout_ms } => {
@@ -233,7 +233,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         }
         Rpc::DefineWriter { table, source, column, options, ir } => {
             crate::facts::plan(&s.store, &s.catalog, &s.facts, &ir, None).await?;
-            s.put_blobs(&batches).await?; // the source's code bundle (none for a copy of stored rows)
+            s.put_blobs(&batches, false).await?; // the source's code bundle (none for a copy of stored rows)
             let bundle = crate::rows::blob_rows(&batches)?.first().map(|b| b.0.to_owned());
             crate::indexes::define_writer(&s.catalog, &table, source, column, (&ir, bundle)).await?;
             s.place(&table, options.store.as_deref()).await?;
@@ -243,7 +243,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         Rpc::GetValue { name, fields } => rows(vec![crate::values::value(s, &name, &fields).await?]),
         Rpc::GetBlob { hash } => reply(Reply::Blob(s.blob_info(&hash).await?)),
         Rpc::ActorOpen { name, ir, bundle, workers, .. } => {
-            s.put_bundle(&batches).await?;
+            s.put_blobs(&batches, true).await?;
             reply(Reply::Actor(s.open_actor(&name, &ir, bundle, workers).await?))
         }
         Rpc::ActorStop { name } => done(s.stop_actor(&name).await),

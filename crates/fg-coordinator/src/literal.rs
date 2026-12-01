@@ -77,7 +77,7 @@ pub(crate) async fn define(
     }
     s.place(table, options.store.as_deref()).await?;
     s.table_options(table, options, std::slice::from_ref(&first)).await?;
-    let t = s.blocks.defined(table).await?;
+    let t = s.blocks.defined(table, fg_model::record::TableKind::Editable).await?;
     let _lock = s.locks.lock([t]).await;
     let cx = Ctx { store: &s.store, catalog: &s.catalog, blocks: &s.blocks };
     let synced = sync(&cx, table, Box::pin(futures::stream::once(async { Ok(first) }).chain(rows))).await?;
@@ -92,7 +92,7 @@ pub(crate) async fn define(
 
 /// Syncs editable `table` to the literal `rows` (keyed), in one version; `false` when unchanged.
 pub(crate) async fn sync(cx: &Ctx<'_>, table: &str, mut rows: Frames<'_>) -> Result<bool> {
-    let t = cx.blocks.defined(table).await?;
+    let t = cx.blocks.defined(table, fg_model::record::TableKind::Editable).await?;
     let Some(first) = rows.try_next().await? else { return Ok(false) };
     if first.num_rows() > 0 {
         let stored = fg_store::schema::fragment_schema(cx.store, cx.catalog, t).await?;

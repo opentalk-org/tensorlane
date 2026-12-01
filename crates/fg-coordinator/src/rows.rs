@@ -24,12 +24,12 @@ use std::sync::Arc;
 pub(crate) fn request_rows<'a>(s: &'a crate::Shared, frames: Frames<'a>) -> Frames<'a> {
     Box::pin(frames.try_filter_map(move |b| async move {
         if b.schema().metadata().contains_key(fg_model::rpc::BLOBS) {
-            return s.put_blobs(&[b]).await.map(|()| None);
+            return s.put_blobs(&[b], false).await.map(|()| None);
         }
         if b.num_columns() == 0 {
             return Ok(Some(b)); // an empty literal: no columns, no rows
         }
-        unreserved_records(&b)?;
+        b.column_by_name("id").map(|_| unreserved(&b)).transpose()?; // a client's records carry `id`
         s.located(b).await.map(Some)
     }))
 }
@@ -65,22 +65,12 @@ pub(crate) fn blob_rows(rows: &[RecordBatch]) -> Result<Vec<(&str, &[u8])>> {
 }
 
 impl crate::Shared {
-    /// Stores the blobs of a request's rows that no pack holds.
-    pub(crate) async fn put_blobs(&self, rows: &[RecordBatch]) -> Result<()> {
-        for (hash, data) in blob_rows(rows)? {
-            if self.blob_at(hash).await?.is_none() {
-                self.upload(hash, Bytes::copy_from_slice(data)).await?;
-            }
-        }
-        Ok(())
-    }
-
-    /// `put_blobs` for a run's bundle: one the leases carry (`carry`) and no pack holds is put by
-    /// the lease that writes the run's first files (`Carried::Put`), beside them: no round trip.
-    pub(crate) async fn put_bundle(&self, rows: &[RecordBatch]) -> Result<()> {
+    /// Stores the blobs of a request's rows that no pack holds. A run's bundle (`carry`) the leases
+    /// carry is put by the lease that writes the run's first files (`Carried::Put`): no round trip.
+    pub(crate) async fn put_blobs(&self, rows: &[RecordBatch], carry: bool) -> Result<()> {
         for (hash, data) in blob_rows(rows)? {
             let stored = self.blob_at(hash).await?.is_some();
-            if !self.carry(hash, data, stored) && !stored {
+            if !(carry && self.carry(hash, data, stored)) && !stored {
                 self.upload(hash, Bytes::copy_from_slice(data)).await?;
             }
         }
@@ -212,11 +202,6 @@ pub fn found(wanted: &[String], rows: &RecordBatch) -> Result<()> {
 
 pub(crate) fn user(name: &str) -> bool {
     !name.starts_with('_')
-}
-
-/// `unreserved` on a client's records (they carry `id`; `_id` comes from it).
-pub(crate) fn unreserved_records(rows: &RecordBatch) -> Result<()> {
-    if rows.column_by_name("id").is_some() { unreserved(rows) } else { Ok(()) }
 }
 
 /// Fails naming the first column of `rows` whose name the system reserves (`_…`).

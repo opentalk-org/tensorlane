@@ -383,8 +383,8 @@ impl crate::bucket::Host for Calls {
 
 /// The bytes of checkpoint `hash`, a stored chain's restart state, read from where `chains` place it.
 pub(crate) async fn checkpoint(store: &Store, chains: &[ChainStart], hash: &str) -> Result<Vec<u8>> {
-    let placed = chains.iter().flat_map(|c| c.links.iter().zip(&c.state_at));
-    let at = placed.filter(|(l, _)| l.state.as_deref() == Some(hash)).find_map(|(_, at)| *at);
+    let links = chains.iter().flat_map(|c| &c.links);
+    let at = links.filter(|l| l.state.as_deref() == Some(hash)).find_map(|l| l.state_at);
     let at = at.ok_or_else(|| Error::NotFound(format!("checkpoint {hash}")))?;
     let span = fg_model::formats::blob_span(&at);
     Ok(fg_store::blobs::read(store, span, 0..span.len).await?.to_vec())

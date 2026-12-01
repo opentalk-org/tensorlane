@@ -26,6 +26,7 @@ fn links(spans: &[(i64, i64, bool)]) -> Vec<LinkRecord> {
             key,
             prev_state,
             state: Some(state),
+            state_at: None,
             input_digest,
             read_version: 1,
             reads,

@@ -226,9 +226,9 @@ impl Actor {
     /// The last answered call checkpointed: a link of the session's chain, holding its log row.
     async fn checkpoint(&mut self, body: &RecordBatch, sink: &mut dyn Sink) -> Result<()> {
         self.write_logs(sink).await?;
-        let hash = sink.blob(crate::range::state(body)?).await?;
-        self.session.checkpointed(hash.clone());
-        let closed = self.chain.close(Some(hash));
+        let state = sink.blob(crate::range::state(body)?).await?;
+        self.session.checkpointed(state.0.clone());
+        let closed = self.chain.close(Some(state));
         sink.put(Out::Link(closed.link));
         Ok(())
     }

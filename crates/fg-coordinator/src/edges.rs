@@ -7,14 +7,13 @@
 //! the job's outputs. The grant order of the job's leases follows its edges too (`readers_first`).
 
 use crate::facts::Plan;
-use crate::intake::{Pending, StreamId};
 use crate::jobs::{Count, Target, TargetKey};
 use fg_model::fleet::Edge;
 use fg_model::ids::{JobId, TableId};
 use fg_model::part::{EdgeTime, Part};
 use fg_model::wire::Lease;
 use fg_store::reconcile::{CatalogEdit, PROJECT};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One edge of the job's diagram.
 struct Line {
@@ -110,28 +109,6 @@ impl Edges {
                 (PROJECT, CatalogEdit::Edge(edge))
             })
             .collect()
-    }
-}
-
-impl crate::Shared {
-    /// The catalog edits a round carries: the records of the jobs it ends (`ending`), and the
-    /// `fg.edges` rows of each job it commits parts of, with those parts.
-    pub(crate) fn round_edits(
-        &self,
-        kept: &[(StreamId, Vec<Pending>)],
-        jobs: &HashMap<StreamId, JobId>,
-        ending: &[fg_model::record::Job],
-    ) -> Vec<(TableId, CatalogEdit)> {
-        let runs = self.runs.lock().unwrap();
-        let mut out: Vec<_> = ending.iter().map(|j| (PROJECT, CatalogEdit::Job(j.clone()))).collect();
-        for job in jobs.values().collect::<BTreeSet<_>>() {
-            let Some(run) = runs.get(job) else { continue };
-            let mine = kept.iter().filter(|(id, _)| jobs[id] == *job).flat_map(|(_, ps)| ps);
-            let mut counts = run.counts.clone();
-            mine.clone().flat_map(|p| &p.part.cells).for_each(|c| _ = crate::fence::tally(&mut counts, c));
-            out.extend(run.edges.edits(*job, &counts, mine.map(|p| &p.part)));
-        }
-        out
     }
 }
 

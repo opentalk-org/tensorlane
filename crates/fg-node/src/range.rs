@@ -289,8 +289,7 @@ impl Range {
                     }
                     return self.hold(next.map(Cutoff::Hashing), sink).await;
                 }
-                let hash = sink.blob(state(&c.body)?).await?;
-                let closed = self.chain.close(Some(hash));
+                let closed = self.chain.close(Some(sink.blob(state(&c.body)?).await?));
                 self.closed(closed, sink).await?;
             }
             Ok(Some(Msg::Return(r))) => self.returned(Some((r.body, r.read)), sink).await?,
@@ -318,7 +317,7 @@ impl Range {
             let bytes = ipc(&body)?;
             let value = match bytes.len() <= ValueAt::INLINE {
                 true => ValueAt::Inline(fg_model::lease::Base64(bytes)),
-                false => ValueAt::Blob(sink.blob(bytes).await?),
+                false => ValueAt::Blob(sink.blob(bytes).await?.0),
             };
             let (op_key, call_key) = (self.spec.op.op_key, self.chain.call_key);
             sink.put(Out::Value(ValueRecord { name, op_key, call_key, value }));

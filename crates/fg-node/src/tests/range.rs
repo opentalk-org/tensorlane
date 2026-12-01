@@ -126,8 +126,9 @@ impl Sink for Sunk {
         self.0.push(batch);
         Box::pin(std::future::ready(Ok(Loc { file, row: 0, n })))
     }
-    fn blob(&mut self, bytes: Vec<u8>) -> BoxFuture<'_, Result<String>> {
-        Box::pin(std::future::ready(Ok(format!("{:064x}", u64::from_le_bytes(bytes.try_into().unwrap())))))
+    fn blob(&mut self, bytes: Vec<u8>) -> BoxFuture<'_, Result<(String, [u8; 16])>> {
+        let hash = format!("{:064x}", u64::from_le_bytes(bytes.try_into().unwrap()));
+        Box::pin(std::future::ready(Ok((hash, [0; 16]))))
     }
     fn put(&mut self, out: Out) {
         self.1.push(out);

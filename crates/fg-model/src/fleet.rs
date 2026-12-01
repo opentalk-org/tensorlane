@@ -78,6 +78,7 @@ pub struct LinkRow {
     pub key: Key,
     pub prev_state: Key,
     pub state: Option<String>,
+    pub state_at: Option<Key>,
     pub input_digest: Key,
     #[sqlx(try_from = "i64")]
     pub read_version: u64,

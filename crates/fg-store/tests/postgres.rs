@@ -40,6 +40,7 @@ async fn exercise(c: &Catalog) -> Result<String> {
         key: Key([k as u8; 16]),
         prev_state: k2,
         state: None,
+        state_at: None,
         input_digest: k2,
         read_version: 1,
         read_end: pos_key(&Pos(vec![0, hi])),

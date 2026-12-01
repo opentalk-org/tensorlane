@@ -195,8 +195,12 @@ impl Sink for engine::Sink {
             Ok(Loc { file, row, n })
         })
     }
-    fn blob(&mut self, bytes: Vec<u8>) -> BoxFuture<'_, Result<String>> {
-        Box::pin(async move { Ok(self.checkpoint(bytes).await?.0) })
+    fn blob(&mut self, bytes: Vec<u8>) -> BoxFuture<'_, Result<(String, [u8; 16])>> {
+        let len = bytes.len() as u64;
+        Box::pin(async move {
+            let (hash, pack) = self.checkpoint(bytes).await?;
+            Ok((hash, fg_model::formats::blob_at(fg_model::formats::Span { pack, off: 0, len })))
+        })
     }
     fn put(&mut self, out: Out) {
         match out {
@@ -313,8 +317,9 @@ pub(crate) async fn resumed(args: &RecordBatch, host: &dyn Host, state: Option<&
 pub(crate) trait Sink: Send {
     /// Writes yielded rows; returns where they landed.
     fn rows(&mut self, batch: RecordBatch) -> BoxFuture<'_, Result<Loc>>;
-    /// Packs `bytes` as a blob that publishes before its PUT lands (O-R9); returns its hash.
-    fn blob(&mut self, bytes: Vec<u8>) -> BoxFuture<'_, Result<String>>;
+    /// Packs `bytes` as a blob that publishes before its PUT lands (O-R9); returns its hash and
+    /// where it sits.
+    fn blob(&mut self, bytes: Vec<u8>) -> BoxFuture<'_, Result<(String, [u8; 16])>>;
     fn put(&mut self, out: Out);
     /// Publishes what the sink holds as a part and waits until it is committed.
     fn commit(&mut self) -> BoxFuture<'_, Result<()>> {

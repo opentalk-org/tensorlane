@@ -114,7 +114,7 @@ columns! {
     Keep: op_key, kept_key, defined;
     Writer: table_id, name, rank, source, column_name, defined, dropped, ir, bundle;
     Chain: call_key, table_id, op_key, block, kind, status, links, job, seed;
-    LinkRow: call_key, k, key, prev_state, state, input_digest, read_version, read_end, reads, rows, job,
+    LinkRow: call_key, k, key, prev_state, state, state_at, input_digest, read_version, read_end, reads, rows, job,
         committed;
     ValueRow: project_id, name, op_key, call_key, blob, inline, job, committed;
     Pack: id, table_id, size, tail_start, tail_end, version;

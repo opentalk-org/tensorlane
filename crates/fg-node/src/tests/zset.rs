@@ -66,3 +66,19 @@ async fn arm_void_resolves_to_addresses() {
     let (mut d, mut sink, ..) = driver("SELECT g AS _id, COUNT(*) AS n FROM t GROUP BY g").await;
     assert!(d.on(Event { table: TableId(1), msg: Msg::Void(void) }, &mut sink).await.is_err());
 }
+
+#[tokio::test]
+async fn a_long_follow_spills_the_positions_of_its_rows() {
+    let (mut d, mut sink, mut down, ..) = driver("SELECT _id, x FROM t").await;
+    for i in 0..40 {
+        let batch = rows(&[(&format!("k{i}"), &[i])]);
+        d.on(Event { table: TableId(1), msg: Msg::Rows { batch, file: FileId(16) } }, &mut sink)
+            .await
+            .unwrap();
+        assert!(matches!(down.recv().await, Some(Msg::Rows { .. })));
+    }
+    let held: usize = d.placed.iter().map(|p| p.1.len()).sum();
+    assert!(held <= 1, "{held} rows' positions in memory, over a spill budget of 1 byte");
+    let void = vec![PosRange { lo: Pos(vec![3]), hi: Some(Pos(vec![5])) }];
+    assert_eq!(voided(&d.placed, &void, false).unwrap().len(), 2, "k3 and k4, spilled, are still found");
+}

@@ -121,11 +121,8 @@ pub(crate) async fn starts(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result
                 Decision::Hit | Decision::Covered => mine.len() as u64,
             },
         };
-        let links = mine; // every link: an edit in the lease may reopen one before `from`
-        let hashes: Vec<&str> = links.iter().filter_map(|l| l.state.as_deref()).collect();
-        let mut at = s.blobs_in(&hashes, crate::chains::Packs::Of(c.table_id)).await?.into_iter();
-        let state_at = links.iter().map(|l| l.state.as_ref().and_then(|_| at.next().flatten())).collect();
-        out.push(ChainStart { call_key: c.call_key, block: c.block, from, links, state_at });
+        // Every link: an edit in the lease may reopen one before `from`.
+        out.push(ChainStart { call_key: c.call_key, block: c.block, from, links: mine });
     }
     Ok(out)
 }

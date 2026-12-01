@@ -1,6 +1,6 @@
 //! Store requests, catalog transactions and Link messages of the shape rows of docs/requests.md
 //! (`run.fanin`, `sql.index`, `expand.*`, `resume.*`), each from its section's fixture, with the ops
-//! served by this binary as a `rust-test` worker. No row may exceed its target.
+//! served by this binary as a `rust-test` worker. Each row is exactly its target.
 
 use arrow_array::{ArrayRef, Int64Array, LargeBinaryArray, RecordBatch, StringArray};
 use arrow_array::{cast::AsArray, types::Int64Type};
@@ -169,7 +169,7 @@ async fn shape_requests_match_requests_md() {
         }
         let (got, seen) = take(&p);
         let got = Counts { tx: got.tx - before.tx, m: got.m - before.m, ..got };
-        over.extend(got.over(&format!("{row}.local"), &seen));
+        over.extend(got.off(&format!("{row}.local"), &seen));
         let want = match row {
             "resume.append" => [110, 109 * 110 / 2],
             "resume.edit" => [100, 99 * 100 / 2 - 110],
@@ -180,5 +180,5 @@ async fn shape_requests_match_requests_md() {
         let got = ["n", "s"].map(|c| o[0].column_by_name(c).unwrap().as_primitive::<Int64Type>().value(0));
         assert_eq!(got, want, "{row}: the rows of o and their sum");
     }
-    assert!(over.is_empty(), "rows above their requests.md target:\n{}", over.join("\n"));
+    assert!(over.is_empty(), "rows off their requests.md target:\n{}", over.join("\n"));
 }

@@ -29,6 +29,8 @@ pub(crate) struct LazyView {
     pub(crate) tables: Vec<TableId>,
     pub(crate) pending: Option<Pending>,
     pub(crate) built: Option<ViewDriver>,
+    /// Its table, when not the lease's (a loop member's).
+    pub(crate) writes: Option<TableId>,
 }
 
 pub(crate) struct Pending {
@@ -176,6 +178,9 @@ impl Driver for LazyView {
     fn weighted(&self) -> bool {
         true
     }
+    fn writes(&self) -> Option<TableId> {
+        self.writes
+    }
     fn event<'a>(&'a mut self, ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(self.on(ev, sink))
     }
@@ -213,7 +218,7 @@ pub(crate) struct ViewDriver {
     tables: Vec<TableId>,
     written: Keyed,
     /// The `_id`s and `_pos` of the rows this lease gave the view's table, per stored batch.
-    placed: Vec<(ArrayRef, Vec<Pos>)>,
+    pub(crate) placed: Vec<(ArrayRef, Vec<Pos>)>,
     /// Whether the view's table has no rows yet and this run wrote none: it then commits an
     /// empty fragment, so the table has the view's columns.
     empty: bool,

@@ -32,11 +32,13 @@ pub(crate) async fn view(
     ir: &LeaseIr,
     dir: &Path,
 ) -> Result<Option<Box<dyn Driver>>> {
-    let view = |n| match ir.graph.nodes.get(n) {
-        Some(fg_logic::ir::Node::View { sql, params }) => Some((sql, params)),
+    let view = ir.run.iter().find_map(|n| match (n, ir.graph.nodes.get(n)) {
+        (Name::View(v), Some(fg_logic::ir::Node::View { sql, params })) => Some((v, sql, params)),
         _ => None,
-    };
-    let Some((sql, params)) = ir.run.iter().find_map(view) else { return Ok(None) };
+    });
+    let Some((v, sql, params)) = view else { return Ok(None) };
+    // A loop lease writes several tables: the view's own is not always the lease's.
+    let mine = lease.heads.iter().find(|h| h.0 == *v).map_or(lease.table, |h| h.1);
     // Parameters bound and `t FOR VERSION AS OF v` read as table `t@v`, a fixed side.
     let sql = &fg_store::sql::rewrite(sql, &fg_store::sql::Params::from_json(params)?)?;
     let (ctx, mut live, mut tables) = (crate::zset::session(), vec![], vec![]);
@@ -75,10 +77,10 @@ pub(crate) async fn view(
     let store = Store::new(Arc::new(local), &format!("file://{}", dir.display()))?;
     let spill = Spill { store, dir: "spill".into(), budget: crate::view::BUDGET };
     let (sql, block, held) = (sql.clone(), lease.blocks.start, (vec![], 0));
-    let own = before(node, lease).await?;
+    let own = before(node, lease, mine).await?;
     let finite = (!lease.options.follow).then(|| dir.to_path_buf());
     let pending = Some(Pending { ctx, sql, live, block, spill, held, own, finite });
-    let mut lazy = LazyView { tables, pending, built: None };
+    let mut lazy = LazyView { tables, pending, built: None, writes: (mine != lease.table).then_some(mine) };
     lazy.build(false).await?; // no event held yet
     Ok(Some(Box::new(lazy)))
 }
@@ -91,8 +93,7 @@ fn lance(lease: &Lease, name: &str) -> Option<u64> {
 }
 
 /// The view's table with row addresses at the lease version, `None` before its first version.
-async fn before(node: &Node, lease: &Lease) -> Result<Option<Arc<dyn TableProvider>>> {
-    let t = lease.table;
+async fn before(node: &Node, lease: &Lease, t: TableId) -> Result<Option<Arc<dyn TableProvider>>> {
     let Some(&(_, _, Some(head))) = lease.heads.iter().find(|h| h.1 == t) else { return Ok(None) };
     let lance = lance(lease, &lease.heads.iter().find(|h| h.1 == t).expect("found").0).unwrap_or(head);
     let state = &lease.state;

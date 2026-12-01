@@ -167,17 +167,17 @@ impl Blocks {
         Ok(made.into_iter().map(|m| m.0).collect())
     }
 
-    /// Editable table `name`; a new one's row and first position chunk ride its first round
-    /// (`stage_round`), so making it costs no transaction of its own.
-    pub(crate) async fn defined(&self, name: &str) -> Result<TableId> {
+    /// Table `name` of `kind`; a new one's row and first position chunk ride its first round
+    /// (`stage_round`) or, an op output, its submit (`system_rows`): no transaction of its own.
+    pub(crate) async fn defined(&self, name: &str, kind: TableKind) -> Result<TableId> {
         let mut q = self.unrecorded.lock().await;
         if let Some(t) = q.made.values().find(|r| r.name == name) {
             return Ok(t.id);
         }
         if self.catalog.table_id(name).await?.is_some() {
-            return self.table(name, TableKind::Editable).await;
+            return self.table(name, kind).await;
         }
-        let (t, _) = self.make(name, TableKind::Editable).await?;
+        let (t, _) = self.make(name, kind).await?;
         q.made.insert(t.id, t.clone());
         Ok(t.id)
     }
@@ -192,9 +192,19 @@ impl Blocks {
         Ok((row, (Counter::Block(id).name(), CHUNK + 1)))
     }
 
-    /// The rows of the system tables not made yet, to ride a submit's transaction (`defer_with`).
+    /// The rows of the system and op output tables not made yet, to ride a submit's transaction
+    /// (`defer_with`).
     pub(crate) async fn system_rows(&self) -> Result<(Edits, Vec<(String, u64)>)> {
         let (mut edits, mut counters) = (vec![], vec![]);
+        let mut q = self.unrecorded.lock().await;
+        let ops: Vec<TableId> = q.made.iter().filter(|r| r.1.kind == TableKind::Op).map(|r| *r.0).collect();
+        for (t, row) in ops.into_iter().filter_map(|t| q.made.remove_entry(&t)) {
+            (
+                edits.push((t, fg_store::reconcile::CatalogEdit::Table(row))),
+                counters.push((Counter::Block(t).name(), CHUNK + 1)),
+            );
+        }
+        drop(q);
         for name in [fg_store::system::ERRORS, fg_store::system::CALLS, fg_store::system::LOGS] {
             if self.catalog.table_id(name).await?.is_none() {
                 let (row, counter) = self.make(name, TableKind::System).await?;

@@ -195,8 +195,8 @@ impl bucket::Sink for Quiet<'_> {
         let loc = Loc { file: FileId(0), row: 0, n: batch.num_rows() as u32 };
         Box::pin(std::future::ready(Ok(loc)))
     }
-    fn blob(&mut self, _: Vec<u8>) -> BoxFuture<'_, Result<String>> {
-        Box::pin(std::future::ready(Ok(String::new())))
+    fn blob(&mut self, _: Vec<u8>) -> BoxFuture<'_, Result<(String, [u8; 16])>> {
+        Box::pin(std::future::ready(Ok((String::new(), [0; 16]))))
     }
     fn put(&mut self, _: Out) {}
     fn commit(&mut self) -> BoxFuture<'_, Result<()>> {

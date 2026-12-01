@@ -44,6 +44,7 @@ pub(crate) fn rows(t: TableId, job: JobId, part: &Part, now: Time) -> Result<(Ve
             key,
             prev_state,
             state,
+            state_at: l.state_at.map(fg_model::ids::Key),
             input_digest,
             read_version,
             read_end,
@@ -62,7 +63,8 @@ pub(crate) fn record(l: LinkRow) -> Result<LinkRecord> {
         (serde_json::from_str(&l.reads).map_err(json)?, serde_json::from_str(&l.rows).map_err(json)?);
     let (call_key, k, key, prev_state, state) = (l.call_key, l.k, l.key, l.prev_state, l.state);
     let (input_digest, read_version) = (l.input_digest, l.read_version);
-    Ok(LinkRecord { call_key, k, key, prev_state, state, input_digest, read_version, reads, rows })
+    let state_at = l.state_at.map(|k| k.0);
+    Ok(LinkRecord { call_key, k, key, prev_state, state, state_at, input_digest, read_version, reads, rows })
 }
 
 /// Client blob locations kept in memory; a rerun's bundle is found without a store read.
@@ -73,7 +75,6 @@ const BLOBS: usize = 1024;
 pub(crate) enum Packs {
     /// The client's (no table), as a run's bundle.
     Client,
-    Of(TableId),
     Any,
 }
 
@@ -135,7 +136,6 @@ impl Shared {
         }
         let filter = match packs {
             Packs::Client => Some("table_id IS NULL".into()),
-            Packs::Of(t) => Some(format!("table_id = {}", t.0)),
             Packs::Any => None,
         };
         let q = Query { filter, order: Some("id DESC".into()), ..Query::default() };

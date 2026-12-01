@@ -89,7 +89,7 @@ async fn a_run_bundle_no_pack_holds_is_put_by_the_lease_it_rides_not_by_the_run(
     let data: ArrayRef = std::sync::Arc::new(LargeBinaryArray::from_vec(vec![bytes]));
     let rows = arrow_array::RecordBatch::try_from_iter([("hash", hashes), ("bytes", data)]).unwrap();
     store.faults.take_requests();
-    c.0.put_bundle(&[rows]).await.unwrap();
+    c.0.put_blobs(&[rows], true).await.unwrap();
     let puts = store.faults.take_requests().into_iter().filter(|r| r.op == fg_testkit::Op::Put).count();
     assert_eq!(puts, 0, "the run PUTs no pack: its first lease does, beside its first files");
     assert!(matches!(c.0.carried(&hash, 1, GenId(1), false), Some(Carried::Put(b)) if b.0 == bytes));

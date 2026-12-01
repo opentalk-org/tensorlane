@@ -225,16 +225,12 @@ impl Counts {
     pub fn row(&self) -> [u32; 7] {
         [self.get, self.put, self.head, self.list, self.delete, self.tx, self.m]
     }
-    /// The report of row `id` when a count is above its target, with each request `seen`; a row
-    /// below its target is printed.
-    pub fn over(self, id: &str, seen: &[String]) -> Option<String> {
+    /// The report of row `id` when a count differs from its target, with each request `seen`: a
+    /// count below target is work skipped, or a target to lower with its reason.
+    pub fn off(self, id: &str, seen: &[String]) -> Option<String> {
         let (got, want) = (self.row(), Counts::target(id).row());
         let text = format!("{id}: G P H L D tx M {got:?}, target {want:?}");
-        if got.iter().zip(&want).any(|(g, w)| g > w) {
-            return Some(text + &seen.iter().map(|r| format!("\n      {r}")).collect::<String>());
-        }
-        (got != want).then(|| eprintln!("below target: {text}"));
-        None
+        (got != want).then(|| text + &seen.iter().map(|r| format!("\n      {r}")).collect::<String>())
     }
 }
 
@@ -294,10 +290,10 @@ macro_rules! cases {
     };
 }
 
-/// Whether MVP `n` is claimed (`FG_MVP`, default 1), as the Python `mvp(n)` mark: a test of a
+/// Whether MVP `n` is claimed (`FG_MVP`, default 5: every MVP), as the Python `mvp(n)` mark: a test of a
 /// later MVP returns early, saying so, until the env claims its MVP.
 pub fn mvp(n: u32) -> bool {
-    let reached = std::env::var("FG_MVP").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let reached = std::env::var("FG_MVP").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
     if n > reached {
         eprintln!("skipped: needs MVP {n} (FG_MVP={reached})");
     }

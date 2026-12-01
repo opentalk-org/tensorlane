@@ -130,6 +130,11 @@ fn a_row_its_round_voids_is_not_a_duplicate_of_its_rewrite() {
         let p = plan(&taken, |_| JobId(1), &Hits::new(), &Stored::new(), &[]);
         assert_eq!(p.failed, vec![], "the voided row is gone");
     }
+    // The round before wrote it, still in flight (a chain's `Links::context` hit): voided, it is gone.
+    let hits = Hits::from([(TableId(1), vec![(JobId(1), vec![(at(5).0, (Pos::default(), at(5).1.1))])])]);
+    let taken = [((GenId(1), TableId(1)), vec![part(2, vec![at(6)], vec![(FileId(5), vec![0])])])];
+    let p = plan(&taken, |_| JobId(1), &hits, &Stored::new(), &[]);
+    assert_eq!(p.failed, vec![], "a hit it voids is gone");
 }
 
 #[test]

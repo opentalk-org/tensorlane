@@ -253,14 +253,14 @@ impl Node {
             (0..drivers.len()).filter_map(ext).filter_map(maker).collect()
         };
         let mut sink = Sink::new(self.store.clone(), p, rows, self.interval);
-        sink.puts = self.puts.clone();
+        (sink.puts, sink.internal.1) = (self.puts.clone(), relayed);
         // The fg.calls sibling has no followers, so no push.
         let mut push = |p: &Publisher| match p.errors_to {
             Some(_) => mpsc::channel(1).0,
             None => edge(p.table(), mpsc::channel(1).0),
         };
         let others = others.into_iter().map(|p| (push(&p), p));
-        (sink.tables(others.map(|(e, p)| (p, e)).collect(), internal), sink.internal.1 = relayed);
+        sink.tables(others.map(|(e, p)| (p, e)).collect(), internal);
         drop(followers[&lease.table].try_send(lease.followers.clone()));
         sink.fragments = gated.then(|| (first, queue.clone(), None));
         sink.supersede(&lease.state.stale);

@@ -98,8 +98,8 @@ const RAISE: &str = "INSERT INTO counters (name, next) VALUES ($1, $2) ON CONFLI
 const CURRENT: &str = "removed IS NULL AND defined = (SELECT max(defined) FROM recipes
     WHERE table_id = r.table_id AND column_name = r.column_name)";
 const LIVE: &str = "version <= $2 AND (retired IS NULL OR retired > $2)";
-/// `writers` columns added after release: an older catalog gains them in place, as `TEXT`.
-const ADDED: [&str; 2] = ["ir", "bundle"];
+/// Columns added after release: an older catalog gains them in place, as `TEXT`.
+const ADDED: [(&str, &str); 3] = [("writers", "ir"), ("writers", "bundle"), ("links", "state_at")];
 
 impl Catalog {
     /// Opens (or creates) the SQLite catalog at `path`.
@@ -109,10 +109,10 @@ impl Catalog {
         let pool = SqlitePoolOptions::new().max_connections(8).connect_with(opts).await.ctx("catalog")?;
         let mut db = pool.acquire().await.ctx("catalog")?; // one connection: none reads a stale schema
         raw_sql(SQLITE_SCHEMA).execute(&mut *db).await.ctx("catalog schema")?;
-        for c in ADDED {
-            let has = query("SELECT 1 FROM pragma_table_info('writers') WHERE name = $1").bind(c);
+        for (t, c) in ADDED {
+            let has = query("SELECT 1 FROM pragma_table_info($1) WHERE name = $2").bind(t).bind(c);
             if has.fetch_optional(&mut *db).await.ctx("catalog schema")?.is_none() {
-                let add = format!("ALTER TABLE writers ADD COLUMN {c} TEXT");
+                let add = format!("ALTER TABLE {t} ADD COLUMN {c} TEXT");
                 raw_sql(sqlx::AssertSqlSafe(add)).execute(&mut *db).await.ctx("catalog schema")?;
             }
         }
@@ -130,8 +130,8 @@ impl Catalog {
         let opts = PgConnectOptions::from_str(url).ctx("catalog url")?;
         let pool = PgPoolOptions::new().max_connections(16).connect_with(opts).await.ctx("catalog")?;
         raw_sql(POSTGRES_SCHEMA).execute(&pool).await.ctx("catalog schema")?;
-        for c in ADDED {
-            let add = format!("ALTER TABLE writers ADD COLUMN IF NOT EXISTS {c} TEXT");
+        for (t, c) in ADDED {
+            let add = format!("ALTER TABLE {t} ADD COLUMN IF NOT EXISTS {c} TEXT");
             raw_sql(sqlx::AssertSqlSafe(add)).execute(&pool).await.ctx("catalog schema")?;
         }
         Ok(Catalog { pool: Pool::Pg(pool) })

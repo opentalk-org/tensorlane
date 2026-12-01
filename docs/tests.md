@@ -331,7 +331,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_list_of_only_empty_lists_takes_the_type_seen_elsewhere` — a column committed as `[]`, then `[1]`, then `[]` is `List(Int64)` and reads back `[]`, `[1]`, `[]`.
 - `a_small_data_file_is_read_with_one_whole_get` — a fresh store reads a 1 MiB-or-smaller fragment file by one GET of the whole object, and Lance's dependent tail, metadata and page reads are served from it.
 
-`crates/fg-store/src/tests/cellrun_io.rs` — **204 lines**
+`crates/fg-store/src/tests/cellrun_io.rs` — **205 lines**
 - `writer_flushes_per_fragment_per_round_or_32mib` — one run per fragment per round, plus a flush at 32 MiB; a null-typed batch (all rows failed) takes the fragment's type.
 - `failed_rows_set_the_bitmap_not_values` — failed offsets are marked failed and read as not computed.
 - `coverage_rules` (§4 #18) — table: covered when every row has a cell for the key set; failed rows keep it open; another op's cells do not disturb it; a dropped column loses it; a sample records its provenance; a file's recipe as read (K19) is the one it covers under.
@@ -450,7 +450,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_slow_row_holds_back_only_its_slice` — an input batch runs in slices of one call each; the slices ahead of a slow row go out before it ends.
 - `one_to_one_is_one_to_n_with_n_1` — the sink writes at the parent's address; a run is `whole` once its fragment's every row has a successful cell (counted across rounds; a failed row keeps it short).
 - `a_value_call_that_hit_ends_no_edge_of_the_lease_table` — a value's chain writes no rows, so finishing it (a hit) sends no `Mark::End` on its lease table's edge: a column of that table in the same lease still sends rows its live readers wait for.
-`crates/fg-node/src/tests/cell.rs` — **390 lines**
+`crates/fg-node/src/tests/cell.rs` — **391 lines**
 - `one_to_one_is_one_to_n_with_n_1` — the sink writes at the parent's address.
 - `a_row_the_new_key_misses_hits_the_cell_of_a_kept_key` — under `keep=`, a row with no cell of the new key hits the kept key's cell, so a partial run's cells (no covered fragment) are reused.
 - `coverage_before_probe` — covered fragments are skipped before any probe.
@@ -1094,7 +1094,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `gc_drops_removed_columns_and_their_cells` — switching back to the old recipe afterwards recomputes and never reads another recipe's value.
 - `fg_gc_and_project_rm_on_a_cluster` — `fg gc` applies retention on the coordinator; `fg project rm` removes a project and refuses one with running jobs.
 
-`tests/test_admin.py` — **275 lines**
+`tests/test_admin.py` — **297 lines**
 - `progress_shows_known_totals_before_prefetch` — 8,192 done of 23,112 known rows; unknown live totals stay NULL; rolling rates and ETA are filled.
 - `status_top_nodes_leases_errors_are_sql_views` — each command prints its view and `--json` equals the SQL it runs; `fg errors --group-by exception|dataset --limit N` groups failures.
 - `preflight_fails_before_launch` — a missing secret fails in < 1 s with no worker started; a removed working directory fails at preflight, not at env install.
@@ -1102,6 +1102,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `memory_is_enforced_without_writable_cgroups` — under `fg node --memory 2GB` with no writable cgroup, a worker tree over `memory=` is killed and its row reports `OutOfMemory`.
 - `call_temp_dirs_are_removed_after_cancel_and_worker_death` — active calls' dirs stay; orphans are swept at node start.
 - `diagram_draws_without_running` — `p.diagram` returns boxes, edges, groups and two preview rows, starts no worker, marks current, data-behind and code-behind steps, and draws no CTE names; a 500-node graph takes under 1 s.
+- `a_long_chain_checks_only_assignments_that_read_outside_it` — of 500 chained `t[...] =` assignments only the first (it reads `big.x`, which the handle does not define) asks the server to check; the others read only columns already checked, so the chain builds in linear time (bound 5 s); a column reading a missing input is still refused at assignment.
 - `fg_graph_and_fg_edges_show_what_a_job_ran` — job counters, steps that never ran, writers other scripts added, and `starved_s`, `saturated_s` and `blocked_s` that say where time went.
 - `edges_count_what_reruns_and_appends_read` — `fg.edges.read` is 0 for a rerun and the appended rows' count after an append.
 - `fuse_mount_serves_filename_reads` (`@requires_fuse`) — ffmpeg seeks and `mmap` go through the range path.
@@ -1238,7 +1239,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 Each test is table-driven over the rows of [requests.md](requests.md). A shared parser reads the expected values from that file by row `id`, so the numbers live only there. A count test starts each case from the requests.md fixture, takes the request log, primes or clears the disk and footer caches (`warm` or `cold`), then acts. The commit interval is longer than the deadline, so exactly one round runs, at job end. Placement is pinned to one node.
 
 `crates/fg-embed/tests/requests.rs` — **160 lines** (MVP 1)
-- `local_requests_match_requests_md` — one case per `.local` row of `open`, `table`, `edit`, `run` (no fan-in), `job`, `sql` (no index), `get`, `part` and `round`. Each case asserts exact G/P/L/H/D from the `FaultStore` log, catalog transactions, and Link messages by kind (Lease, Part, Ack, Notice, Fence) from the in-memory carrier; a row above its target lists each store request. The worker (this test binary, re-executed) sends its harness banner nowhere, so `fg.logs` stays empty as the fixture's.
+- `local_requests_match_requests_md` — one case per `.local` row of `open`, `table`, `edit`, `run` (no fan-in), `job`, `sql` (no index), `get`, `part` and `round`. Each case asserts exact G/P/L/H/D from the `FaultStore` log, catalog transactions, and Link messages by kind (Lease, Part, Ack, Notice, Fence) from the in-memory carrier; a row off its target lists each store request. The worker (this test binary, re-executed) sends its harness banner nowhere, so `fg.logs` stays empty as the fixture's.
 
 `crates/fg-embed/tests/requests_shapes.rs` — **40 lines** (MVP 3)
 - `shape_requests_match_requests_md` — rows `run.fanin`, `sql.index`, `expand.*` and `resume.*`.

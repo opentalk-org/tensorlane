@@ -1,6 +1,6 @@
 //! Store requests, catalog transactions and Link messages of the `.local` rows of
 //! docs/requests.md, warm, from its fixture: `t` holds 100 rows in one fragment; `y = f(x)` is a
-//! stored 1→1 op with `max_items=1`. No row may exceed its target; rows below it are printed.
+//! stored 1→1 op with `max_items=1`. Each row is exactly its target.
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use fg_embed::{Config, Embed};
@@ -129,7 +129,7 @@ async fn local_requests_match_requests_md() {
         let kinds: Vec<u64> = m.iter().zip(before.1).map(|(a, b)| a - b).collect();
         // Requests are since the last take, transactions since the start.
         let got = Counts { tx: got.tx - before.0.tx, m: kinds.iter().sum::<u64>() as u32, ..got };
-        over.extend(got.over(&format!("{row}.local"), &[&[format!("M {kinds:?}")], &seen[..]].concat()));
+        over.extend(got.off(&format!("{row}.local"), &[&[format!("M {kinds:?}")], &seen[..]].concat()));
     }
-    assert!(over.is_empty(), "rows above their requests.md target:\n{}", over.join("\n"));
+    assert!(over.is_empty(), "rows off their requests.md target:\n{}", over.join("\n"));
 }

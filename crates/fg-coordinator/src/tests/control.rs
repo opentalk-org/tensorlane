@@ -47,7 +47,7 @@ async fn warm_rerun_makes_no_lease_and_no_store_request() {
     let notices = link.open("notice").await.unwrap();
     notices.send(Msg::Subscribe(Subscribe::default())).await.unwrap();
     cover(&c.0).await;
-    c.0.put_blobs(&[crate::leases::tests::blob_rows(crate::leases::tests::BUNDLE)]).await.unwrap();
+    c.0.put_blobs(&[crate::leases::tests::blob_rows(crate::leases::tests::BUNDLE)], false).await.unwrap();
     store.faults.take_requests();
     let job = run(&c).await;
     let ten = std::time::Duration::from_secs(10);
@@ -189,7 +189,7 @@ async fn a_client_locates_a_blob_and_reads_a_range_of_it() {
     let served = c.clone();
     tokio::spawn(async move { served.serve_client(client, None).await });
     let bytes = crate::leases::tests::BUNDLE;
-    c.0.put_blobs(&[crate::leases::tests::blob_rows(bytes)]).await.unwrap();
+    c.0.put_blobs(&[crate::leases::tests::blob_rows(bytes)], false).await.unwrap();
     let hash = fg_store::blobs::hash(bytes);
     let got = c.control(Rpc::GetBlob { hash: hash.clone() }, vec![]).await.unwrap().reply;
     let Reply::Blob(info) = got else { panic!("{got:?}") };

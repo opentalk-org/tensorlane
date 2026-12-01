@@ -14,9 +14,10 @@ use crate::{Shared, facts, leases::Stealing, round::Trigger};
 use fg_logic::fence::{Dep, Producer, cascade};
 use fg_logic::ir::LeaseIr;
 use fg_model::Result;
-use fg_model::ids::{FileId, GenId, JobId};
+use fg_model::ids::{FileId, GenId, JobId, TableId};
 use fg_model::record::{Job, JobState};
 use fg_model::wire::{Fence, Lease, Msg, Notice, Work};
+use fg_store::reconcile::{CatalogEdit, PROJECT};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -215,12 +216,8 @@ impl Shared {
         for g in gens {
             let received = self.intake.lock().unwrap().received(g);
             for (t, seq) in received {
-                let stream = self.fleet.lock().unwrap().publish.get(&(g, t)).cloned();
-                if let Some(stream) = stream {
-                    let (kind, why, cast) = (fg_model::wire::ErrorKind::Invalid, why.to_owned(), vec![]);
-                    let refused = fg_model::wire::Refused { seq, kind, why, cast };
-                    let _ = stream.send(Msg::Refused(refused)).await;
-                }
+                let invalid = (fg_model::wire::ErrorKind::Invalid, why);
+                crate::round::refuse(self, (g, t), vec![seq], invalid, &vec![]).await;
             }
         }
     }
@@ -283,7 +280,7 @@ impl Shared {
             true => Ok(()),
             false => {
                 let edges = run.edges.edits(job, &run.counts, std::iter::empty());
-                let edit = (fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Job(record));
+                let edit = (PROJECT, CatalogEdit::Job(record));
                 crate::blocks::edit(self, std::iter::once(edit).chain(edges).collect()).await
             }
         };
@@ -301,7 +298,7 @@ impl Shared {
         tried(|| self.record_failure(record.id, &why, None)).await?;
         let (status, finished) = (JobState::Failed, Some(crate::jobs::now()));
         let record = Job { status, finished, error: Some(why), ..record };
-        let edit = || (fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Job(record.clone()));
+        let edit = || (PROJECT, CatalogEdit::Job(record.clone()));
         tried(|| crate::blocks::defer(self, vec![edit()])).await.map(drop)
     }
 
@@ -351,27 +348,31 @@ pub(crate) fn tally(counts: &mut BTreeMap<String, Count>, c: &fg_model::part::Ce
 }
 
 impl Shared {
-    /// The terminal records of the jobs `kept` ends: they ride the round's manifest, so a job's
-    /// outputs and its end become durable together (contracts §8.16).
-    pub(crate) fn ending(
+    /// A round's catalog edits: the terminal records of the jobs `kept` ends (when `ends`: they
+    /// ride the round's manifest, so a job's outputs and its end become durable together, contracts
+    /// §8.16), then the `fg.edges` rows of each job it commits parts of, with those parts.
+    pub(crate) fn round_edits(
         &self,
         kept: &[(crate::intake::StreamId, Vec<crate::intake::Pending>)],
         jobs: &std::collections::HashMap<crate::intake::StreamId, JobId>,
-    ) -> Vec<Job> {
+        ends: bool,
+    ) -> (Vec<Job>, Vec<(TableId, CatalogEdit)>) {
         let last: BTreeMap<crate::intake::StreamId, u64> =
             kept.iter().filter_map(|(id, ps)| Some((*id, ps.last()?.part.seq))).collect();
         let (intake, runs) = (self.intake.lock().unwrap(), self.runs.lock().unwrap());
-        let mut out = vec![];
+        let (mut ending, mut edges) = (vec![], vec![]);
         for job in jobs.values().collect::<std::collections::BTreeSet<_>>() {
-            let Some(run) = runs.get(job).filter(|r| intake.ends(*job, &last) == Some(r.open)) else {
-                continue;
-            };
+            let Some(run) = runs.get(job) else { continue };
             let mut counts = run.counts.clone();
             let mine = kept.iter().filter(|(id, _)| jobs[id] == *job).flat_map(|(_, ps)| ps);
-            mine.flat_map(|p| &p.part.cells).for_each(|c| _ = tally(&mut counts, c));
-            out.push(self.terminal(run, &counts, &Event::End(counts.values().copied().collect())));
+            mine.clone().flat_map(|p| &p.part.cells).for_each(|c| _ = tally(&mut counts, c));
+            if ends && intake.ends(*job, &last) == Some(run.open) {
+                ending.push(self.terminal(run, &counts, &Event::End(counts.values().copied().collect())));
+            }
+            edges.extend(run.edges.edits(*job, &counts, mine.map(|p| &p.part)));
         }
-        out
+        let jobs = ending.iter().map(|j| (PROJECT, CatalogEdit::Job(j.clone())));
+        (ending.clone(), jobs.chain(edges).collect())
     }
 
     /// The terminal record of `run` on `event`, with `counts`: its state, end time, failure and progress.

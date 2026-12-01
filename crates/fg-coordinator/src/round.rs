@@ -19,12 +19,12 @@
 use crate::Shared;
 use crate::intake::{Intake, Pending, StreamId};
 pub use crate::pipeline::Flight;
-use crate::validate::{self, landed, provides, value_type};
+use crate::validate::{self, Cast, landed, provides, value_type};
 use arrow_schema::Schema;
 use fg_logic::commit;
 use fg_model::Result;
 use fg_model::ids::{FileId, JobId, Key, RowAddr, TableId};
-use fg_model::wire::{DataFile, Part, Round};
+use fg_model::wire::{DataFile, ErrorKind, Part, Round};
 use fg_store::tables::{self, Change, FileKind, FileRef};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -194,7 +194,7 @@ pub(crate) async fn run(s: &Arc<Shared>) {
     for (k, seq, cast) in plan.recast.iter().filter(|r| !failed.contains(&jobs[&settle[r.0]])) {
         let why = "a column is narrower than the stored one".to_string();
         let seqs = s.intake.lock().unwrap().rewind(settle[*k], *seq);
-        refuse(s, settle[*k], seqs, &why, cast).await;
+        refuse(s, settle[*k], seqs, (ErrorKind::Transient, &why), cast).await;
     }
     for (job, why) in plan.failed {
         s.fail(job, format!("validation: {why}")).await;
@@ -250,7 +250,8 @@ pub(crate) async fn run(s: &Arc<Shared>) {
             for (id, parts) in &kept {
                 let from = parts.iter().map(|p| p.part.seq).min().unwrap_or(1);
                 let later = s.intake.lock().unwrap().rewind(*id, from);
-                refuse(s, *id, parts.iter().map(|p| p.part.seq).chain(later).collect(), &why, &vec![]).await;
+                let seqs = parts.iter().map(|p| p.part.seq).chain(later).collect();
+                refuse(s, *id, seqs, (ErrorKind::Transient, &why), &vec![]).await;
             }
         }
         // Store faults were retried below; what reaches here is permanent.
@@ -269,12 +270,18 @@ pub(crate) async fn run(s: &Arc<Shared>) {
     s.relet_ready(n).await;
 }
 
-/// Refuses parts `seqs` of stream `id` as transient: the writer sends them again, its narrower
-/// columns cast up to `cast` (`Refused::cast`).
-async fn refuse(s: &Shared, id: StreamId, seqs: Vec<u64>, why: &str, cast: &validate::Cast) {
+/// Refuses parts `seqs` of stream `id` as `kind`: a transient one the writer sends again, its
+/// narrower columns cast up to `cast` (`Refused::cast`).
+pub(crate) async fn refuse(
+    s: &Shared,
+    id: StreamId,
+    seqs: Vec<u64>,
+    (kind, why): (ErrorKind, &str),
+    cast: &Cast,
+) {
     let Some(stream) = s.fleet.lock().unwrap().publish.get(&id).cloned() else { return };
     for seq in seqs {
-        let (kind, why, cast) = (fg_model::wire::ErrorKind::Transient, why.to_owned(), cast.clone());
+        let (why, cast) = (why.to_owned(), cast.clone());
         let _ =
             stream.send(fg_model::wire::Msg::Refused(fg_model::wire::Refused { seq, kind, why, cast })).await;
     }
@@ -333,8 +340,8 @@ async fn commit_parts(
         s.catalog.put(&crate::options::expanded(&s.catalog, &expanded).await?).await?;
         return Ok(BTreeMap::new());
     }
-    let ending = if changes.is_empty() { vec![] } else { s.ending(kept, jobs) }; // rides a manifest
-    record.edits.extend(s.round_edits(kept, jobs, &ending));
+    let (ending, edits) = s.round_edits(kept, jobs, !changes.is_empty()); // ends ride a manifest
+    record.edits.extend(edits);
     let _guards =
         s.locks.lock(tables.iter().copied().filter(|t| !guards.contains_key(t) && !tickets.has(*t))).await;
     let job = |id: &StreamId| jobs[id];

@@ -35,16 +35,24 @@ async fn worker() {
     let link = fg_link::Link::dial(path.as_ref()).await.unwrap();
     while let Some(s) = link.accept().await {
         tokio::spawn(async move {
-            if let Ok(Some(Msg::Call(call))) = s.recv().await {
-                serve(s, call.entry == "trainer").await;
+            match s.recv().await {
+                Ok(Some(Msg::Call(call))) if call.entry == "tens" => {
+                    let x = call.args.column(0).as_primitive::<Int64Type>().values().iter().map(|x| 10 * x);
+                    let y: ArrayRef = Arc::new(Int64Array::from_iter_values(x));
+                    drop(s.send(Msg::Batch(RecordBatch::try_from_iter([("c", y)]).unwrap())).await);
+                    drop(s.send(Msg::Mark(Mark::End)).await);
+                }
+                Ok(Some(Msg::Call(call))) => serve(s, call.entry == "trainer").await,
+                _ => {}
             }
         });
     }
     std::process::exit(0);
 }
 /// Runs the trainer–actor loop; with `view`, the trainer reads a stored view of `samples` by that
-/// SQL, closing the loop through SQL by name (only `policy` is a target, as in test_loops.py).
-async fn run_loop(test: &str, interval: Duration, view: Option<&str>) -> (Embed, Catalog, String, TempStore) {
+/// SQL, closing the loop through SQL by name (only `policy` is a target, as in test_loops.py), and
+/// with `column` a stored column `samples.c = 10 s` that the view reads.
+async fn run_loop(test: &str, interval: Duration, (view, column): (Option<&str>, bool)) -> Ran {
     worker().await;
     let s = TempStore::default();
     let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
@@ -68,6 +76,10 @@ async fn run_loop(test: &str, interval: Duration, view: Option<&str>) -> (Embed,
         let node = Node::Rows { op, params, constants, over: None, id_field, by: None };
         g.nodes.insert(Name::Rows(out.into()), node);
     }
+    if column {
+        g.column("samples", "c", &OpSpec::new("tens", Key([9; 16]), "rust-test", "tens"), &["s"]);
+        g.targets.clear();
+    }
     g.targets.insert(Target::Table("policy".into()));
     g.targets.extend(view.is_none().then(|| Target::Table("samples".into())));
     let job = p.run(&g).await.unwrap();
@@ -76,14 +88,15 @@ async fn run_loop(test: &str, interval: Duration, view: Option<&str>) -> (Embed,
     assert_eq!(state, Ok(JobState::Succeeded), "the loop ends when the trainer returns: {why:?}");
     (p, cat, job.to_string(), s)
 }
+type Ran = (Embed, Catalog, String, TempStore);
 const MS50: Duration = Duration::from_millis(50);
 #[tokio::test]
 async fn a_loop_flows_live_before_any_commit_round() {
-    run_loop("a_loop_flows_live_before_any_commit_round", Duration::from_secs(3600), None).await; // ends in 20 s
+    run_loop("a_loop_flows_live_before_any_commit_round", Duration::from_secs(3600), (None, false)).await; // ends in 20 s
 }
 #[tokio::test]
 async fn loop_parts_commit_in_one_round_across_tables() {
-    let (p, _, job, _s) = run_loop("loop_parts_commit_in_one_round_across_tables", MS50, None).await;
+    let (p, _, job, _s) = run_loop("loop_parts_commit_in_one_round_across_tables", MS50, (None, false)).await;
     let q = format!("SELECT table_name, CAST(committed AS VARCHAR) FROM fg.versions WHERE job = '{job}'");
     let batches = p.sql(&q).await.unwrap();
     let rows: Vec<(&str, &str)> = (batches.iter())
@@ -98,7 +111,8 @@ async fn loop_parts_commit_in_one_round_across_tables() {
 }
 #[tokio::test]
 async fn arrival_order_link_records_one_range_per_producer() {
-    let (_p, cat, _, _s) = run_loop("arrival_order_link_records_one_range_per_producer", MS50, None).await;
+    let (_p, cat, _, _s) =
+        run_loop("arrival_order_link_records_one_range_per_producer", MS50, (None, false)).await;
     let links: Vec<LinkRow> = cat.rows(Query::default()).await.unwrap();
     assert!(!links.is_empty());
     for l in links {
@@ -109,5 +123,11 @@ async fn arrival_order_link_records_one_range_per_producer() {
 }
 #[tokio::test]
 async fn a_loop_closed_through_sql_by_name_ends() {
-    run_loop("a_loop_closed_through_sql_by_name_ends", MS50, Some("SELECT s, _id FROM samples")).await;
+    run_loop("a_loop_closed_through_sql_by_name_ends", MS50, (Some("SELECT s, _id FROM samples"), false))
+        .await;
+}
+#[tokio::test]
+async fn a_loop_with_a_column_and_a_view_member_ends() {
+    let sql = Some("SELECT s, _id FROM samples"); // the view reads the table, so its column joins the loop
+    run_loop("a_loop_with_a_column_and_a_view_member_ends", MS50, (sql, true)).await;
 }

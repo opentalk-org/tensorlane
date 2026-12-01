@@ -195,8 +195,6 @@ pub struct ChainStart {
     pub block: i64,
     pub from: u64,
     pub links: Vec<crate::part::LinkRecord>,
-    /// Where each link's state sits, as `Env.bundle_at`: a call restarts from any hit link's state.
-    pub state_at: Vec<Option<[u8; 16]>>,
 }
 
 /// A key-map run: the tail bytes of a file, its size (a read needs no HEAD), its rows and, for a

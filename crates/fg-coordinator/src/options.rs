@@ -298,7 +298,7 @@ impl crate::Shared {
             |n: &Name| matches!(graph.nodes.get(n), Some(v @ Node::Value { .. }) if v.streams().is_empty());
         match names.iter().find(|n| !matches!(n, Name::Column { .. } | Name::Value(_)) || own(n)) {
             Some(Name::View(_)) => self.blocks.table(table, TableKind::View).await,
-            Some(_) => self.blocks.table(table, TableKind::Op).await,
+            Some(_) => self.blocks.defined(table, TableKind::Op).await,
             None => self.table(table).await,
         }
     }

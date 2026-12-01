@@ -105,6 +105,12 @@ pub fn ids(committed: &[(JobId, &[(Key, At)])], parts: &[(JobId, &[(Key, At)])],
     out
 }
 
+/// `ids` but the rows in `gone`.
+fn live<'a>(ids: &'a [(Key, At)], gone: &BTreeSet<(FileId, u32)>) -> Cow<'a, [(Key, At)]> {
+    let left = |i: &&(Key, At)| !gone.contains(&(i.1.1.file, i.1.1.row));
+    if gone.is_empty() { Cow::Borrowed(ids) } else { Cow::Owned(ids.iter().filter(left).cloned().collect()) }
+}
+
 /// Committed rows the taken parts' `_id`s hit, per table: one side per committing job.
 pub type Hits = BTreeMap<TableId, Vec<(JobId, Vec<(Key, At)>)>>;
 
@@ -114,12 +120,6 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken, own: &[Vec<Lo
     // A restarted chain's parts also hit its kept links' rows, though it probed past them.
     let owned: BTreeSet<FileId> = own.iter().flatten().map(|l| l.file).collect();
     let mut by_table: BTreeMap<TableId, (u64, Vec<Key>)> = BTreeMap::new();
-    // A row the round's parts void (a view's −1 row) is gone when they rewrite its `_id`.
-    let voided: BTreeSet<(TableId, RowAddr)> = taken
-        .iter()
-        .flat_map(|((_, t), ps)| ps.iter().flat_map(|p| &p.part.voids).map(move |v| (*t, v)))
-        .flat_map(|(t, (f, rows))| rows.iter().map(move |r| (t, RowAddr::new(*f, *r))))
-        .collect();
     for ((_, t), ps) in taken {
         for p in ps.iter().filter(|p| !p.ids.is_empty()) {
             let e = by_table.entry(*t).or_insert((u64::MAX, vec![]));
@@ -147,7 +147,7 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken, own: &[Vec<Lo
         let files = found.iter().flatten().map(|r| r.file).collect(); // `_id` runs name deleted rows too
         let (del, at) =
             (tables::deleted(store, catalog, t, &files).await?, |r: &Row| RowAddr::new(r.file, r.row));
-        found.iter_mut().for_each(|r| *r = r.take().filter(|r| !del(at(r)) && !voided.contains(&(t, at(r)))));
+        found.iter_mut().for_each(|r| *r = r.take().filter(|r| !del(at(r))));
         let hit: Vec<(Key, Row)> = keys.into_iter().zip(found).filter_map(|(k, r)| Some((k, r?))).collect();
         // The versions of the hit rows only: reading all of a table's versions grows with its age.
         let versions: BTreeSet<u64> = hit.iter().filter_map(|(_, r)| version.get(&r.file).copied()).collect();
@@ -360,18 +360,14 @@ pub fn plan(
             }
         }
         for (t, ps) in &parts {
-            let committed: Vec<(JobId, &[(Key, At)])> =
-                hits.get(t).into_iter().flatten().map(|(j, ids)| (*j, &ids[..])).collect();
-            // A row the round's parts void (a restarted call's open link) is gone before its rewrite.
+            // A row the parts void (a view's −1 row, a restarted call's open link; committed, or the
+            // in-flight round's on a chain) is gone before its rewrite.
             let voids = ps.iter().flat_map(|p| &p.3.part.voids);
             let gone: BTreeSet<(FileId, u32)> = voids.flat_map(|(f, r)| r.iter().map(|r| (*f, *r))).collect();
-            let kept = |p: &Pending| {
-                p.ids.iter().filter(|i| !gone.contains(&(i.1.1.file, i.1.1.row))).cloned().collect()
-            };
-            let live = ps
-                .iter()
-                .map(|p| if gone.is_empty() { Cow::Borrowed(&p.3.ids[..]) } else { Cow::Owned(kept(p.3)) });
-            let live: Vec<Cow<[(Key, At)]>> = live.collect();
+            let hit: Vec<(JobId, Cow<[(Key, At)]>)> =
+                hits.get(t).into_iter().flatten().map(|(j, ids)| (*j, live(ids, &gone))).collect();
+            let committed: Vec<(JobId, &[(Key, At)])> = hit.iter().map(|(j, ids)| (*j, &ids[..])).collect();
+            let live: Vec<Cow<[(Key, At)]>> = ps.iter().map(|p| live(&p.3.ids, &gone)).collect();
             let mine: Vec<(JobId, &[(Key, At)])> = ps.iter().zip(&live).map(|(p, l)| (p.2, &l[..])).collect();
             let owns: Vec<&[Loc]> = ps.iter().map(|p| own.get(p.0).map_or(&[][..], |o| &o[..])).collect();
             let v = ids(&committed, &mine, &owns);

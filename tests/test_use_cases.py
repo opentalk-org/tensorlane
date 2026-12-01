@@ -164,7 +164,9 @@ def test_develop_and_debug_loop(p, tmp_path):
 
 
 ROOT = Path(__file__).parent.parent
-DOCS = sorted(ROOT.glob("examples/*.py")) + sorted(ROOT.glob("skills/fieldgraph/**/*.md"))
+EXAMPLES, SKILL = sorted(ROOT.glob("examples/*.py")), sorted(ROOT.glob("skills/fieldgraph/**/*.md"))
+# A checkout without them fails here (a missing file), never passes by running nothing.
+DOCS = (EXAMPLES or [ROOT / "examples"]) + (SKILL or [ROOT / "skills/fieldgraph/SKILL.md"])
 OPEN = re.compile(r"^p = fg\.project\(.*\)$", re.MULTILINE)
 # The project the skill's references assume: `clips` of files with a computed `text`, and
 # `samples`, a table with a writer and the same column.
@@ -192,8 +194,10 @@ def test_examples_and_skill_snippets_run_as_written(p, reopen, tmp_path, doc):
     if doc.suffix == ".py":
         run_script(OPEN.sub(opener, doc.read_text()), tmp_path)
         return
+    blocks = re.findall(r"```(python|sql)\n(.*?)```", doc.read_text(), re.DOTALL)
+    assert blocks, f"{doc.name} has no python or sql block"
     run_script(reopen + CLIPS, tmp_path)
-    for lang, code in re.findall(r"```(python|sql)\n(.*?)```", doc.read_text(), re.DOTALL):
+    for lang, code in blocks:
         jobs = [j["id"] for j in p.sql("SELECT id FROM fg.jobs ORDER BY submitted").to_pylist()]
         fill = {"<job>": jobs[-1], "<earlier_job>": jobs[0], "<op>": "describe_text", "<table>": "clips"}
         for k, v in {**fill, "<file>": "main.txt"}.items():

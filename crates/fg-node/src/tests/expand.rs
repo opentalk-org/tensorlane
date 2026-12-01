@@ -146,14 +146,16 @@ async fn partial_parent_is_not_a_hit() {
     let ((sink, coordinator, _down, (outbox, _node)), (events, feed)) =
         (sink(store()).await, mpsc::channel(8));
     let rows = Msg::Rows { batch: input, file: FileId(5) };
-    (events.send(Ok(Event { table: TableId(1), msg: rows })).await.unwrap(), drop(events));
+    events.send(Ok(Event { table: TableId(1), msg: rows })).await.unwrap();
+    drop(events);
     tokio::spawn(async move { drive(drivers, (feed, &[]), sink, (&outbox, Duration::from_secs(5))).await });
     let (s, mut parents, mut expanded) = (coordinator.accept().await.unwrap(), vec![], vec![]);
     let mut last = None;
     while last.is_none() {
         let Some(Msg::Part(p)) = s.recv().await.unwrap() else { continue };
         drop(s.send(Msg::Ack { seq: p.seq, ids: 0..0, blocks: 0..0, siblings: vec![] }).await);
-        (parents.extend(p.parents.iter().map(|r| r.status)), expanded.extend(p.expanded), last = p.last);
+        parents.extend(p.parents.iter().map(|r| r.status));
+        (expanded, last) = ([expanded, p.expanded].concat(), p.last);
     }
     assert_eq!(parents, [ParentStatus::Partial(1100)], "its first chunk landed; no done(n)");
     assert!(expanded.is_empty(), "its fragment is not expanded");

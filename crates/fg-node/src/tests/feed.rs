@@ -123,8 +123,7 @@ fn chain_calls_key_by_their_streams_and_constants() {
     let stream_key = fg_logic::keys::stream_key(TableId(1), None);
     let call = fg_logic::keys::cell_key(&Key([3; 16]), &[4; 16], &[stream_key]);
     assert_eq!(*key, call);
-    let stored =
-        fg_model::wire::ChainStart { call_key: call, block: 7, from: 3, links: vec![], state_at: vec![] };
+    let stored = fg_model::wire::ChainStart { call_key: call, block: 7, from: 3, links: vec![] };
     (lease.state.chains, lease.blocks) = (vec![stored], 1..2);
     assert_eq!(
         (start(&lease, call).block, start(&lease, Key([1; 16])).block),

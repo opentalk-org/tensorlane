@@ -23,6 +23,7 @@ async fn a_rerun_starts_its_stored_chains_where_they_stopped() {
         k,
         key: Key([k as u8; 16]),
         prev_state: Key([0; 16]),
+        state_at: state.as_ref().map(|_| [5; 16]),
         state,
         input_digest: Key([9; 16]),
         read_version: 0,
@@ -44,9 +45,8 @@ async fn a_rerun_starts_its_stored_chains_where_they_stopped() {
     run(&c).await;
     let (_s, again) = lease(&n).await;
     let [start] = &again.state.chains[..] else { panic!("one stored chain: {:?}", again.state.chains) };
+    // Each link carries where its checkpoint sits: a restart needs no lookup.
     assert_eq!((start.call_key, start.block, start.from, &start.links[..]), (call_key, 5, 2, &links[..]));
-    let located = start.links.iter().zip(&start.state_at).all(|(l, at)| l.state.is_none() || at.is_some());
-    assert!(located, "every link's checkpoint is located");
 }
 
 #[tokio::test]
@@ -106,6 +106,7 @@ async fn a_warm_rerun_of_a_returned_stream_makes_no_lease() {
         key,
         prev_state: none,
         state: None,
+        state_at: None,
         input_digest: none,
         read_version,
         read_end: String::new(),
@@ -186,6 +187,7 @@ async fn a_code_change_supersedes_the_old_keys_chains_rank_groups_too() {
         key: Key([5; 16]),
         prev_state: none,
         state: None,
+        state_at: None,
         input_digest: none,
         read_version: 0,
         read_end: String::new(),
@@ -250,6 +252,7 @@ async fn a_code_change_in_one_loop_member_restarts_every_member() {
             key: Key([7; 16]),
             prev_state: none,
             state: None,
+            state_at: None,
             input_digest: none,
             read_version: 0,
             read_end: String::new(),
@@ -306,6 +309,7 @@ async fn a_value_streams_lease_carries_its_stored_chain() {
         key: Key([5; 16]),
         prev_state: none,
         state: None,
+        state_at: None,
         input_digest: none,
         read_version: c.0.catalog.head(t).await.unwrap().unwrap(),
         read_end: String::new(),

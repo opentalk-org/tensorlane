@@ -182,6 +182,9 @@ pub struct LinkRecord {
     pub prev_state: Key,
     /// The checkpoint blob hash.
     pub state: Option<String>,
+    /// Where the checkpoint sits (`formats::blob_at`): a restart reads it with no lookup.
+    #[serde(default)]
+    pub state_at: Option<[u8; 16]>,
     pub input_digest: Key,
     pub read_version: u64,
     pub reads: Vec<ReadSpan>,

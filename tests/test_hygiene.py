@@ -25,7 +25,7 @@ from fieldgraph import _native
 
 REPORT = os.environ.get("FG_HYGIENE")
 TESTS = Path(__file__).parent
-LEAK_SUITES = ["test_cache.py", "test_tables.py", "test_conformance.py"]
+LEAK_SUITES = ["test_cache.py", "test_tables.py", "test_conformance.py", "test_stores.py"]
 ERROR_SUITES = [
     "test_tables.py",
     "test_sql.py",
@@ -135,6 +135,7 @@ def state() -> dict:
         "shm": sorted(os.listdir("/dev/shm")),
         "tmp": sorted(os.listdir(tempfile.gettempdir())),
         "outside home": sorted(str(f) for f in Path(os.environ["HOME"]).rglob("*")),
+        "working dir": sorted(os.listdir(os.getcwd())),  # a relative store path lands here
     }
 
 

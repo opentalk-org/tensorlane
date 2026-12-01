@@ -64,13 +64,8 @@ fn stored(rows: &RecordBatch) -> Result<RecordBatch> {
     Ok(rows.project(&keep)?)
 }
 
-/// Deletes the rows `old` (with `_rowaddr`) and inserts `new` (with `_pos`) of block `block` in
-/// one version, carrying the cells of rows of `old` whose `_id` is in both.
-async fn write(cx: &Ctx<'_>, t: TableId, old: &RecordBatch, new: (RecordBatch, i64)) -> Result<()> {
-    commit(cx, written(cx, t, old, new).await?).await
-}
-
-/// `write`'s files, not yet committed.
+/// The files that delete the rows `old` (with `_rowaddr`) and insert `new` (with `_pos`) of block
+/// `block` in one version, carrying the cells of rows of `old` whose `_id` is in both; uncommitted.
 async fn written(
     cx: &Ctx<'_>,
     t: TableId,
@@ -216,7 +211,7 @@ pub async fn update(cx: &Ctx<'_>, table: &str, id: &str, row: &RecordBatch) -> R
         )));
     }
     let new = merge(&stored(&old)?, &row)?;
-    write(cx, t, &old, (new, cx.blocks.block(t).await?)).await
+    commit(cx, written(cx, t, &old, (new, cx.blocks.block(t).await?)).await?).await
 }
 
 /// Commits an edit as a round of its own.

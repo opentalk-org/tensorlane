@@ -169,6 +169,7 @@ CREATE TABLE IF NOT EXISTS links (
     key TEXT NOT NULL,
     prev_state TEXT NOT NULL,
     state TEXT,
+    state_at TEXT,
     input_digest TEXT NOT NULL,
     read_version INTEGER NOT NULL,
     read_end TEXT NOT NULL,
