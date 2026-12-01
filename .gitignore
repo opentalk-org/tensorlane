@@ -6,3 +6,4 @@ __pycache__/
 .pytest_cache/
 *.so
 python/fieldgraph/libfg_deps_dylib.so
+/target-speed/
