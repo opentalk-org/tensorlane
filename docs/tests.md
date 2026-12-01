@@ -388,7 +388,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_failed_round_leaves_the_round_before_it_to_record` — round 2 fails while round 1's manifest PUT is held: round 1 still records and its part is acked; only round 2's part is refused.
 - `a_chained_rounds_rows_the_catalog_already_holds_are_validated_once` — the `_id` rows of a chained round that recorded before the next round's probe are not added again (no "written twice"); nor are rows the round before both wrote and voided (a restarted call's row and its void in one part), which the next round rewrites.
 
-`crates/fg-coordinator/src/tests/round.rs` — **337 lines**
+`crates/fg-coordinator/src/tests/round.rs` — **342 lines**
 - `a_part_wider_than_its_column_waits_for_the_column_to_widen` — a float part over an int column waits while the round widens the column; in a round of ints and floats the ints commit first, whatever the order; a part narrower than the stored type is refused for its writer to cast up (`Plan::recast`).
 - `round_triggers` — table: interval, job end, a part asking `now`, a full outbox.
 - `parallel_round_only_when_disjoint` — a second round runs only on disjoint tables (or, through `pipeline`, on a staged round's) with no deps in flight.
@@ -672,7 +672,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `a_stage_is_covered_only_while_what_it_read_is_current` — a stage's coverage of a fragment holds while its `files_read` equals what it reads now (`keep::reads`) and no stage it reads reruns there.
 - `a_stage_reading_a_stream_keys_its_cells_and_coverage_on_its_version` — a stream a stage reads keys its cells and the recipe its coverage holds at the lease's head version (K19, `recipe_at`), so a moved head changes both; a stream with no head fails the lease.
 
-`crates/fg-node/src/tests/chain.rs` — **81 lines**
+`crates/fg-node/src/tests/chain.rs` — **85 lines**
 - `a_yielded_records_key_field_is_its_id` — a stream call's record takes its `key=` field as `_id` (model.md); one without it gets the call key and position.
 - `records_passing_input_system_columns_through_get_the_streams_own` — a stream op yielding `{**row, ...}` passes the input's `_id` and `_pos` back: the placed rows carry only the stream's own system columns.
 - `an_end_counts_only_once_the_worker_read_past_its_rows` — a checkpoint right after the last row leaves the input's end to the next link.
@@ -878,7 +878,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 
 ### MVP 3 · Unit, Rust — 984 lines, 28 tests
 
-`crates/fg-logic/src/tests/chain.rs` — **140 lines**
+`crates/fg-logic/src/tests/chain.rs` — **141 lines**
 - `first_missing_link_decision` — table: rerun on the same input → `Hit`; append → `From(last link)`; code change or `refresh=` → `From(0)`; a full run over a sample misses its `End(limit)` link; a grown multi-pass input → `From(last link before pass 1 ended)`; a call that stopped early → `Hit` after an append; without `resume=` there is one link.
 - `killed_call_restarts_after_its_last_committed_link` (§4 #14) — a call that did not return, with committed links, restarts after the last one, not from zero.
 - `insert_misses_the_link_that_read_its_position` (§4 #26) — an insert or edit at position x misses the link whose ranges contain x; every earlier link hits.
@@ -887,7 +887,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `early_cutoff_rekeys_from_state_digests` — a recomputed link with an equal state digest makes the next unchanged link hit; with a different digest every later link misses; `by=` never cuts off.
 - `link_keys_and_input_digests` — the link key hashes the op key, the previous state digest and the input digest; the input digest covers stamps, cell keys, producer tags, `End` and `limit=`; stamps follow the §2 rules per writer and survive compaction.
 
-`crates/fg-coordinator/src/tests/chains.rs` — **341 lines**
+`crates/fg-coordinator/src/tests/chains.rs` — **345 lines**
 - `a_warm_rerun_of_a_returned_stream_makes_no_lease` — a stream whose chains returned after reading their inputs at today's heads is a hit (streaming.md): the rerun makes no lease and no store request; an input read at an older version runs it, starting its chains at link 0; a run under another `limit=` runs it afresh, its chains stale (no link holds, not even by cutoff).
 - `a_rerun_starts_its_stored_chains_where_they_stopped` (R24) — a round stores a part's chains and links; a rerun's lease carries each stored chain of its ops with its block, `from` (after the last link of a returned chain), every stored link and `state_at` of each checkpoint.
 - `a_code_change_supersedes_the_old_keys_chains_rank_groups_too` — a lease of an op under a new key lists, in `LeaseState.stale`, the stored chains (rank group chains too) of the same op name under the old key with their rows.
@@ -928,7 +928,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `ordered_says_when_it_is_idle_without_taking_its_tasks` — `Ordered::idle` waits for running tasks without taking them, so a lease ending behind a slow slice still commits each interval.
 - `a_held_task_holds_back_only_its_release_not_later_work` — a slow task frees its work permit when its work ends; later tasks keep working, and release behind it.
 
-`crates/fg-node/src/tests/expand.rs` — **398 lines**
+`crates/fg-node/src/tests/expand.rs` — **400 lines**
 - `a_copy_writer_never_ends_its_table_edge_at_its_source_end` — two copy writers in one lease: the first source's `End` does not go downstream (it would end live readers' edge before the second writer's rows); the lease's edge ends when its push closes.
 - `split_keeps_both_limits_and_holds_nothing` — yields are sliced within `CHUNK_ROWS` and `CHUNK_BYTES` (the one fragment rule), never held back for more.
 - `one_to_n_retry_reconciles_from_first_mismatch` (§4 #32) — committed children `[0, c)` are skipped; from the first mismatching `_id` the tail is voided and rewritten.
@@ -949,7 +949,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `a_small_value_rides_its_record_with_no_blob` — a reduce's value of at most 4 KiB of IPC is held in its record (`ValueAt::Inline`); no blob is put.
 - `an_edit_of_a_row_a_closed_link_read_reopens_the_chain_at_that_link` — an edit of a row a closed link read reopens the chain at that link from the checkpoint before it, once its writers' mark passed the row, reads the edited row and the store's later rows again, and voids the replaced links' rows.
 
-`crates/fg-node/src/tests/range.rs` — **396 lines**
+`crates/fg-node/src/tests/range.rs` — **397 lines**
 - `several_yields_before_each_checkpoint_close_one_link_per_checkpoint`, `an_edit_of_a_row_the_open_link_read_restarts_the_call_with_the_edited_row` (the edit's rows in their own column order).
 - `range_driver_closes_links_and_restarts_after_one` — links close only at checkpoints, end of pass or end of input, never at batch boundaries; a restart in the job keeps its block, voids `[block, >k]` and continues at k+1. A run started after the stored returning link calls and voids nothing.
 - `recomputed_links_that_read_other_rows_run_in_one_call` — after a delete, each recomputed link ends at the state the next stored link starts from but reads other rows: the call runs on and compares at its next checkpoint (a hit keeps the stored link), one call for all of them.
@@ -958,7 +958,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `rows_of_a_stream_the_call_has_not_opened_queue_without_blocking_the_lease` — rows of an input whose pass the worker has not opened wait in the call; the feed goes on (a value reading m then t beside m's writer).
 - `a_bucket_whose_rows_all_left_restarts_and_voids_its_rows` — a `by=` bucket with stored links whose rows all left the input restarts on the input's end and voids its rows (an emptied input leaves no old groups).
 
-`crates/fg-node/src/tests/zset.rs` — **68 lines**
+`crates/fg-node/src/tests/zset.rs` — **84 lines**
 - `arm_void_resolves_to_addresses` — a void of the driving input's positions P on a `UNION ALL` view is the arm voids "prefix P, last element k": it resolves to the `_id`s at `P ++ [k]`, voids their addresses and goes on downstream; a set-based view refuses a void that carries no old rows.
 - `a_long_follow_spills_the_positions_of_its_rows` (REVIEW #5) — a view driver under a 1-byte spill budget keeps no written row's `_id`/`_pos` in memory, and a void of positions still finds the spilled rows.
 
@@ -1246,7 +1246,7 @@ Each test is table-driven over the rows of [requests.md](requests.md). A shared 
 `crates/fg-embed/tests/requests.rs` — **160 lines** (MVP 1)
 - `local_requests_match_requests_md` — one case per `.local` row of `open`, `table`, `edit`, `run` (no fan-in), `job`, `sql` (no index), `get`, `part` and `round`. Each case asserts exact G/P/L/H/D from the `FaultStore` log, catalog transactions, and Link messages by kind (Lease, Part, Ack, Notice, Fence) from the in-memory carrier; a row off its target lists each store request. The worker (this test binary, re-executed) sends its harness banner nowhere, so `fg.logs` stays empty as the fixture's.
 
-`crates/fg-embed/tests/requests_shapes.rs` — **40 lines** (MVP 3)
+`crates/fg-embed/tests/requests_shapes.rs` — **184 lines** (MVP 3)
 - `shape_requests_match_requests_md` — rows `run.fanin`, `sql.index`, `expand.*` and `resume.*`.
 
 `crates/fg-embed/tests/requests_live.rs` — **30 lines** (MVP 4)

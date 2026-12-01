@@ -259,8 +259,10 @@ class Project:
         """`pending=`: the IR (as `run` sends it) of this handle's columns no run has submitted and its
         `Table.of` views, which SQL and `get` read as recipes with no cells yet (definitions.md)."""
         tables, sent = self._tables.values(), self._sent
-        refs = [c for t in tables for n, c in t._columns.items() if sent.get((t.name, n)) is not c._node]
-        refs += [v for t in tables for v in t._ofs.values()]
+        refs = []
+        for t in tables:
+            refs += [c for n, c in t._columns.items() if sent.get((t.name, n)) is not c._node]
+            refs += t._ofs.values()
         return {"pending": ir.graph_ir(refs, self._conn._lock)} if refs else {}
 
     def get(self, ref: Value | Column | str) -> Any:
