@@ -1,5 +1,5 @@
 //! The chain and actor drivers of a lease: a `Range` per source or stream call, `Buckets` per
-//! `by=` call, a `Rank` per `count=N` rank (`ranks`), and the actor an actor lease hosts.
+//! `by=` call, `Ranks` per `count=N` group (`ranks`), and the actor an actor lease hosts.
 
 use crate::actor::{Actor, Asks};
 use crate::bucket::{self, Buckets};
@@ -9,7 +9,7 @@ use crate::drivers::slots;
 use crate::engine::{Driver, Event, InputSpec, Lease, Node, Sink};
 use crate::publish::Packed;
 use crate::range::Range;
-use crate::ranks::Rank;
+use crate::ranks::Ranks;
 use arrow_array::{RecordBatch, RecordBatchOptions};
 use arrow_schema::Schema;
 use fg_logic::ir::{LeaseIr, Name, Node as IrNode, Param};
@@ -113,6 +113,13 @@ pub(crate) async fn chains(
 ) -> Result<Vec<Box<dyn Driver>>> {
     let mut drivers: Vec<Box<dyn Driver>> = vec![];
     for (spec, call_key, split, writes) in calls(lease, ir)? {
+        if let Split::Ranks(n) = split {
+            drivers.push(Box::new(Writing(
+                writes,
+                Box::new(ranks(node, lease, spec, call_key, n, packed).await?),
+            )));
+            continue;
+        }
         // Each bucket of a `by=` call holds an open call on its process for its whole life.
         let (processes, open) = match split {
             Split::By(_, n) => (n, bucket::P.div_ceil(n)),
@@ -132,7 +139,7 @@ pub(crate) async fn chains(
             Split::By(by, _) => {
                 Box::new(Buckets::new(spec, hosts, call_key, &by, lease.blocks.start, starts()))
             }
-            Split::Rank(r, n) => Box::new(Rank { range: range(spec), r, n, next: 0 }),
+            Split::Ranks(_) => unreachable!("ranks are built above"),
         };
         drivers.push(match (writes, value) {
             (None, false) => driver,
@@ -140,6 +147,34 @@ pub(crate) async fn chains(
         });
     }
     Ok(drivers)
+}
+
+/// The ranks of a rows op's group: rank r's chain (call key `bucket_key(call_key, r)`, block
+/// `blocks.start + r` when fresh) on a process of its own, started with rank r's environment.
+async fn ranks(
+    node: &Node,
+    lease: &Lease,
+    spec: ChainSpec,
+    call_key: Key,
+    n: u32,
+    packed: &Packed,
+) -> Result<Ranks> {
+    if lease.blocks.end - lease.blocks.start < n as i64 {
+        return Err(Error::Invalid(format!("a count={n} lease needs a block per rank")));
+    }
+    let (peers, mut ranges) = (crate::ranks::local_peers(n)?, vec![]);
+    for r in 0..n {
+        let mut ranked = lease.clone();
+        (ranked.region.rank, ranked.region.peers) = (Some((r, n)), peers.clone());
+        let inputs = bucket::inputs(&spec);
+        let host = Arc::new(calls_on(node, &ranked, &spec.op, (packed, inputs), 1).await?);
+        let key = keys::bucket_key(&call_key, r);
+        let stored = lease.state.chains.iter().any(|s| s.call_key == key);
+        let mut from = start(lease, key);
+        from.block += if stored { 0 } else { r as i64 };
+        ranges.push(Range::new(spec.clone(), host, from));
+    }
+    Ok(Ranks::new(ranges))
 }
 
 /// The table each driver writes rows to (`table`: the lease's); none for a value's call.
@@ -216,8 +251,8 @@ pub(crate) enum Split {
     One,
     /// `by=` buckets on the column, bucket b on process b mod the worker's count.
     By(String, u32),
-    /// Rank r of a `count=N` group (r, N).
-    Rank(u32, u32),
+    /// The N ranks of a `count=N` group, one lease (`ranks::Ranks`).
+    Ranks(u32),
 }
 
 /// A chain call: its spec, call key and split, and the table a row-producing call writes.
@@ -265,14 +300,12 @@ pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<ChainCall>> {
         let n = count(lease, &op.name);
         let mut split = by.cloned().map_or(Split::One, |by| Split::By(by, n));
         if n > 1 && split == Split::One && !streams.is_empty() && value.is_none() {
-            let (r, of) =
-                lease.region.rank.ok_or_else(|| Error::Invalid("a count=N lease has no rank".into()))?;
-            (call_key, split) = (keys::bucket_key(&keys::group_key(&call_key, of), r), Split::Rank(r, of));
+            (call_key, split) = (keys::group_key(&call_key, n), Split::Ranks(n));
         }
         let read_version =
             streams.first().and_then(|s| head(s.table.as_str())).and_then(|h| h.2).unwrap_or(0);
         let kind = match (&split, streams.is_empty()) {
-            (Split::Rank(..), _) => ChainKind::Group,
+            (Split::Ranks(_), _) => ChainKind::Group,
             (_, true) => ChainKind::Source,
             (_, false) => ChainKind::Stream,
         };

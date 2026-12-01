@@ -120,7 +120,7 @@ pub(crate) fn calls(op: &OpSpec, args: &CallArgs, calls: &[CallRecord]) -> Resul
         ),
         ("started", time(&|c| c.at.0), true),
         ("finished", time(&|c| c.at.1), true),
-        ("status", text(&|c| if c.ok { "ok" } else { "failed" }.to_owned()), true),
+        ("status", text(&|c| if c.ok { "succeeded" } else { "failed" }.to_owned()), true),
         ("rows_in", count(&|c| c.rows.0), true),
         ("rows_out", count(&|c| if c.ok { c.rows.1 } else { 0 }), true),
         ("worker_s", seconds(&|s| s.worker_s), true),

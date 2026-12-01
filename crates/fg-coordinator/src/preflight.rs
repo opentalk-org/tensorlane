@@ -11,7 +11,7 @@
 
 use crate::placement::{Offer, Procs, admits, fits, need};
 use fg_link::Link;
-use fg_logic::ir::{GraphSpec, Node, Param};
+use fg_logic::ir::{GraphSpec, Param};
 use fg_model::Result;
 use fg_model::rpc::WorkerDef;
 use fg_store::auth::Grant;
@@ -47,13 +47,7 @@ fn secrets<'a>(p: &'a Param, out: &mut BTreeSet<&'a str>) {
 fn used(graph: &GraphSpec) -> BTreeSet<&str> {
     let mut out = BTreeSet::new();
     for n in graph.nodes.values() {
-        let init = match n {
-            Node::Column { op, .. }
-            | Node::Value { op, .. }
-            | Node::Rows { op, .. }
-            | Node::Actor { op, .. } => Some(&op.init),
-            Node::Writer { .. } | Node::View { .. } => None,
-        };
+        let init = crate::facts::op_spec(n).map(|op| &op.init);
         n.params()
             .values()
             .chain(init.into_iter().flat_map(|i| i.values()))

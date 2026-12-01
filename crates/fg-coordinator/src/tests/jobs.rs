@@ -107,3 +107,18 @@ async fn a_row_or_value_op_has_a_progress_row() {
     let op = rows.column_by_name("op").unwrap().as_any().downcast_ref::<arrow_array::StringArray>().unwrap();
     assert_eq!(op.iter().collect::<Vec<_>>(), [Some("total")]);
 }
+
+#[test]
+fn a_live_reader_is_granted_before_its_writer() {
+    use fg_model::ids::{GenId, TableId};
+    // Lease g writes table g and reads `reads` live: 1 → 2 → 3, each writer listed before its reader.
+    let lease = |g: u64, reads: Option<u64>| {
+        let mut l = Lease::new(JobId(1), GenId(g), TableId(g), fg_model::wire::Work::Graph(vec![]), 0..0);
+        let input = |t| fg_model::wire::LiveInput { table: TableId(t), ordered: true, producers: vec![] };
+        l.inputs = reads.map(input).into_iter().collect();
+        vec![(l, ())]
+    };
+    let groups = vec![lease(1, None), lease(2, Some(1)), lease(4, None), lease(3, Some(2))];
+    let order: Vec<u64> = crate::edges::readers_first(groups).iter().map(|g| g[0].0.generation.0).collect();
+    assert_eq!(order, [4, 3, 2, 1], "each writer's lease comes after every lease that reads it live");
+}

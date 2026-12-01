@@ -13,15 +13,12 @@
 pub(crate) use crate::bucket::{Host, Reply, resumed};
 pub(crate) use crate::chain::{Event, Out, Sink, Spec, ipc, state};
 use crate::{chain::Chain, chain::Start, records::error_row};
-use arrow_array::RecordBatch;
-use arrow_schema::Schema;
 use fg_model::part::{LinkRecord, ValueAt, ValueRecord};
 use fg_model::record::{ChainKind, ChainStatus};
 use fg_model::{Error, Result, formats::Loc, ids::Pos, ids::PosRange, wire::Call, wire::Input, wire::Msg};
-use pass::size;
-use rewind::Cutoff;
 use std::{collections::BTreeMap, collections::BTreeSet, collections::VecDeque, sync::Arc};
 use tokio::sync::{Notify, mpsc};
+use {arrow_array::RecordBatch, arrow_schema::Schema, pass::size, rewind::Cutoff};
 
 /// Bytes of held input rows past which a restart can no longer replay the open link.
 const HOLD: usize = 64 << 20;
@@ -121,17 +118,6 @@ impl Range {
     /// Handles one input event: hashed and sent to the worker, or only hashed while a stored
     /// link is checked for a cutoff.
     pub async fn feed(&mut self, ev: Event, sink: &mut dyn Sink) -> Result<()> {
-        if std::env::var_os("FG_M3DBG").is_some() {
-            eprintln!(
-                "M3DBG range {:?} status {:?} ev {}",
-                self.chain.call_key,
-                self.status,
-                match &ev {
-                    Event::Rows { input, batch, .. } => format!("rows {input} {}", batch.num_rows()),
-                    Event::End { input } => format!("end {input}"),
-                }
-            );
-        }
         if self.status != ChainStatus::Open {
             return Ok(());
         }
@@ -284,7 +270,7 @@ impl Range {
                 self.consume(Some(y.read)).await?;
                 let pass = self.run.as_ref().and_then(|r| r.passes.get(&0).copied()).unwrap_or(0);
                 let cursor = self.spec.streams.first().map(|s| (s.table.as_str(), pass));
-                let batch = self.chain.place(y.body, cursor)?;
+                let batch = self.chain.place(crate::stamp::typed(y.body)?, cursor)?;
                 let loc = sink.rows(batch).await?;
                 self.chain.wrote(loc);
             }
@@ -378,18 +364,27 @@ impl Range {
         self.replies(sink, None).await.map(drop)
     }
 
-    /// Every input ended: ends those not ended yet and waits for the call's end.
+    /// Every input ended: ends those not ended yet (`close`) and waits for the call's end.
     pub async fn finish(&mut self, sink: &mut dyn Sink) -> Result<()> {
+        self.close(sink).await?;
+        while self.running() {
+            self.replies(sink, Some(u32::MAX)).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn close(&mut self, sink: &mut dyn Sink) -> Result<()> {
         for i in 0..self.spec.streams.len() as u32 {
             if !self.ended.contains(&i) {
                 self.feed(Event::End { input: i }, sink).await?;
             }
         }
-        self.round(sink).await?;
-        while self.run.is_some() {
-            self.replies(sink, Some(u32::MAX)).await?;
-        }
-        Ok(())
+        self.round(sink).await
+    }
+
+    /// Whether its call is open.
+    pub(crate) fn running(&self) -> bool {
+        self.run.is_some()
     }
 }
 

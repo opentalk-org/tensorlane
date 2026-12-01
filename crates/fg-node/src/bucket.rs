@@ -10,7 +10,7 @@
 
 use crate::chain::{Start, column};
 use crate::engine::{self, Driver, InputSpec};
-use crate::{procs::CallStream, range::Range};
+use crate::range::Range;
 use arrow_array::{Array, ArrayRef, LargeBinaryArray, RecordBatch, UInt32Array, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema};
 use fg_logic::ir::OpSpec;
@@ -166,21 +166,13 @@ pub(crate) trait Host: Send + Sync {
 pub(crate) trait Reply: Send + Sync {
     fn send(&self, m: Msg) -> BoxFuture<'_, Result<()>>;
     fn recv(&self) -> BoxFuture<'_, Result<Option<Msg>>>;
-    /// Completes once the stream broke or its process exited (an actor rank's death).
+    /// Completes once the stream broke while idle (a rank group's member died, `ranks::Group`).
     fn broken(&self) -> BoxFuture<'_, ()> {
         Box::pin(std::future::pending())
     }
-}
-
-impl Reply for CallStream {
-    fn send(&self, m: Msg) -> BoxFuture<'_, Result<()>> {
-        Box::pin(CallStream::send(self, m))
-    }
-    fn recv(&self) -> BoxFuture<'_, Result<Option<Msg>>> {
-        Box::pin(CallStream::recv(self))
-    }
-    fn broken(&self) -> BoxFuture<'_, ()> {
-        Box::pin(CallStream::exited(self))
+    /// Completes once the stream's process exited, whether or not the stream noticed.
+    fn exited(&self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::pending())
     }
 }
 

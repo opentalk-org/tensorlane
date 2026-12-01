@@ -14,7 +14,8 @@
 
 use crate::jobs::Count;
 use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, UInt64Array};
-use fg_model::ids::JobId;
+use fg_logic::ir::{GraphSpec, Name, Node};
+use fg_model::ids::{GenId, JobId};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
@@ -287,10 +288,7 @@ const CALLS: &str = "fg.errors";
 pub(crate) type SystemTables = Vec<(bool, fg_model::ids::TableId)>;
 
 /// The `SystemTables` of `gens`, from their leases (a client writer's gen has none).
-pub(crate) fn system_tables<'a>(
-    s: &crate::Shared,
-    gens: impl Iterator<Item = &'a fg_model::ids::GenId>,
-) -> SystemTables {
+pub(crate) fn system_tables<'a>(s: &crate::Shared, gens: impl Iterator<Item = &'a GenId>) -> SystemTables {
     let fleet = s.fleet.lock().unwrap();
     let leases = gens.filter_map(|g| fleet.leases.get(g));
     leases.flat_map(|h| h.lease.system.iter().map(|(n, t, _)| (n == fg_store::system::ERRORS, *t))).collect()
@@ -298,14 +296,9 @@ pub(crate) fn system_tables<'a>(
 
 /// The `Job.progress` entries of the row and value ops among `names`: each counts the rows its
 /// parts make (`Run::tally`, under `CALLS`).
-pub(crate) fn made<'g>(
-    graph: &'g fg_logic::ir::GraphSpec,
-    names: &'g [fg_logic::ir::Name],
-) -> impl Iterator<Item = (String, String)> + 'g {
+pub(crate) fn made(graph: &GraphSpec, names: &[Name]) -> impl Iterator<Item = (String, String)> {
     names.iter().filter_map(|n| match graph.nodes.get(n) {
-        Some(fg_logic::ir::Node::Rows { op, .. } | fg_logic::ir::Node::Value { op, .. }) => {
-            Some((CALLS.into(), op.name.clone()))
-        }
+        Some(Node::Rows { op, .. } | Node::Value { op, .. }) => Some((CALLS.into(), op.name.clone())),
         _ => None,
     })
 }

@@ -16,7 +16,7 @@ use fg_link::Stream;
 use fg_logic::ir::{GraphSpec, Name, Target};
 use fg_model::fleet::{Chain, LinkRow};
 use fg_model::ids::{JobId, TableId};
-use fg_model::part::{LinkRecord, Part};
+use fg_model::part::{LinkRecord, PackFile, Part};
 use fg_model::record::{Query, Time};
 use fg_model::rpc::{ActorRoute, JobMeta, Submit};
 use fg_model::wire::{BlobGet, BlobInfo, Mark, Msg};
@@ -156,14 +156,9 @@ impl Shared {
         };
         let q = Query { filter, order: Some("id DESC".into()), ..Query::default() };
         let packs = self.catalog.rows::<fg_model::fleet::Pack>(q).await?;
-        let run = |p: &fg_model::fleet::Pack| {
-            fg_store::blobs::run(&fg_model::part::PackFile {
-                id: p.id,
-                size: p.size,
-                tail: p.tail_start..p.tail_end,
-            })
-        };
-        let runs: Vec<_> = packs.iter().map(run).collect();
+        let run =
+            |p: &fg_model::fleet::Pack| PackFile { id: p.id, size: p.size, tail: p.tail_start..p.tail_end };
+        let runs: Vec<_> = packs.iter().map(run).map(|f| fg_store::blobs::run(&f)).collect();
         if runs.is_empty() {
             return Ok(known);
         }

@@ -3,16 +3,18 @@
 //! the store. Requests of later MVPs answer with an `Invalid` error naming the MVP.
 
 use crate::jobs::ControlError;
+use crate::literal::Frames;
 use crate::{ControlAnswer, Shared};
 use arrow_array::RecordBatch;
-use fg_model::ids::{JobId, TableId};
+use fg_logic::ir::{GraphSpec, Name, Node};
+use fg_model::fleet::{Secret, StoreRow};
+use fg_model::ids::{JobId, Key, TableId};
 use fg_model::record::{JobState, TableKind};
 use fg_model::wire::{Reply, Rpc};
 use fg_model::{Error, Result};
 use fg_store::sql::{self, Params};
-use fg_store::{auth::Grant, reconcile::CatalogEdit};
+use fg_store::{auth::Grant, reconcile::CatalogEdit, records::Row};
 use futures::TryStreamExt;
-use futures::stream::BoxStream;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,16 +56,11 @@ fn rows(rows: Vec<RecordBatch>) -> Answer {
     Ok(ControlAnswer { reply: Reply::Done, rows })
 }
 
-/// SQL parameters: JSON `null`, an array (positional) or an object (named).
-pub fn params(json: &str) -> Result<Params> {
-    Params::from_json(json)
-}
-
 /// The SQL and parameters of a client query (`Rpc::Sql`, `Rpc::Get`); `None` for other requests.
 pub(crate) fn query_of(rpc: &Rpc) -> Option<Result<Query>> {
     match rpc {
         Rpc::Sql { query, params: p, ir } => {
-            Some(params(p).map(|p| Query { sql: query.clone(), p, ir: ir.clone() }))
+            Some(Params::from_json(p).map(|p| Query { sql: query.clone(), p, ir: ir.clone() }))
         }
         Rpc::Get { table, column, ir } => {
             let sql = format!("SELECT {} FROM {} ORDER BY _pos", quote(column), quote(table));
@@ -83,20 +80,13 @@ pub(crate) struct Query {
 
 /// The pending column definitions of `ir`, `(table, column, op key)`, on tables that exist: read
 /// as current recipes by one query only.
-async fn pending(
-    catalog: &fg_store::catalog::Catalog,
-    ir: Option<&[u8]>,
-) -> Result<Vec<(TableId, String, fg_model::ids::Key)>> {
+async fn pending(s: &Shared, ir: Option<&[u8]>) -> Result<Vec<(TableId, String, Key)>> {
     let Some(ir) = ir else { return Ok(vec![]) };
-    let graph = fg_logic::ir::GraphSpec::decode(ir)?;
+    let graph = GraphSpec::decode(ir)?;
     let mut out = vec![];
     for (name, node) in &graph.nodes {
-        let (fg_logic::ir::Name::Column { table, column }, fg_logic::ir::Node::Column { op, .. }) =
-            (name, node)
-        else {
-            continue;
-        };
-        if let Some(t) = catalog.table_id(table).await? {
+        let (Name::Column { table, column }, Node::Column { op, .. }) = (name, node) else { continue };
+        if let Some(t) = s.catalog.table_id(table).await? {
             out.push((t, column.clone(), op.op_key));
         }
     }
@@ -262,10 +252,8 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             done(s.set_store(&target, org.as_deref(), opts, &batches).await)
         }
         Rpc::StoreLs { org } => reply(Reply::Json(s.list_stores(org.as_deref()).await?)),
-        Rpc::SecretRm { name } => done(s.unset::<fg_model::fleet::Secret>("name", &name, None).await),
-        Rpc::StoreUnset { target, org } => {
-            done(s.unset::<fg_model::fleet::StoreRow>("target", &target, org.as_deref()).await)
-        }
+        Rpc::SecretRm { name } => done(s.unset::<Secret>("name", &name, None).await),
+        Rpc::StoreUnset { target, org } => done(s.unset::<StoreRow>("target", &target, org.as_deref()).await),
         Rpc::ProjectRm { project } => reply(s.remove_project(&project).await?),
         Rpc::WorkerStop { name } => done(s.scale_workers(&name, 0).await),
         Rpc::Upgrade { version } => reply(Reply::Json(fleet(s)?.update(&version).await?)),
@@ -296,25 +284,12 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
 impl Shared {
     /// A client query through the serve layer, authorized and scoped by the link's `grant`, as a
     /// stream; other projects of the cluster resolve through `Coordinator::set_projects`.
-    pub(crate) async fn serve_query(
-        &self,
-        q: &Query,
-        grant: &Grant,
-    ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+    pub(crate) async fn serve_query(&self, q: &Query, grant: &Grant) -> Result<Frames<'static>> {
         let org = fg_store::serve::org(&self.catalog).await?;
         let leases = self.fleet.lock().unwrap().node_leases(&org, "local");
-        let pending = pending(&self.catalog, q.ir.as_deref()).await?;
-        let (sql, projects) = (&q.sql, self.projects.get());
-        fg_store::serve::serve_sql(
-            (&self.store, &self.catalog),
-            grant,
-            sql,
-            &q.p,
-            &leases,
-            &pending,
-            projects,
-        )
-        .await
+        let pending = pending(self, q.ir.as_deref()).await?;
+        let (sql, projects, at) = (&q.sql, self.projects.get(), (&self.store, &self.catalog));
+        fg_store::serve::serve_sql(at, grant, sql, &q.p, &leases, &pending, projects).await
     }
 
     pub(crate) async fn table(&self, name: &str) -> Result<TableId> {
@@ -360,12 +335,7 @@ impl Shared {
     }
 
     /// `fg secret rm` (column `name`) and `fg store unset` (`target`): the rows go, bucket data stays.
-    pub(crate) async fn unset<R: fg_store::records::Row>(
-        &self,
-        column: &str,
-        name: &str,
-        org: Option<&str>,
-    ) -> Result<()> {
+    pub(crate) async fn unset<R: Row>(&self, column: &str, name: &str, org: Option<&str>) -> Result<()> {
         let org = if let Some(o) = org { o.to_owned() } else { fg_store::serve::org(&self.catalog).await? };
         let (filter, binds) = (Some(format!("org = ? AND {column} = ?")), vec![org.into(), name.into()]);
         let q = fg_model::record::Query { filter, binds, ..Default::default() };

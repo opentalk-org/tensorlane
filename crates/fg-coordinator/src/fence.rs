@@ -211,19 +211,13 @@ impl Shared {
 
     /// The op lease `g` runs, when it runs one: a failed lease's failure is that op's.
     fn lease_op(&self, g: GenId) -> Option<String> {
-        use fg_logic::ir::{Name, Node};
+        use fg_logic::ir::Name;
         let fleet = self.fleet.lock().unwrap();
         let ir = match fleet.leases.get(&g).map(|h| &h.lease.work) {
             Some(Work::Graph(ir)) => LeaseIr::decode(ir).ok()?,
             _ => return None,
         };
-        let op = |n: &Name| match ir.graph.nodes.get(n)? {
-            Node::Column { op, .. }
-            | Node::Rows { op, .. }
-            | Node::Value { op, .. }
-            | Node::Actor { op, .. } => Some(op.name.clone()),
-            _ => None,
-        };
+        let op = |n: &Name| Some(facts::op_spec(ir.graph.nodes.get(n)?)?.name.clone());
         let mut ops: std::collections::BTreeSet<String> = ir.run.iter().filter_map(op).collect();
         ops.pop_first().filter(|_| ops.is_empty())
     }

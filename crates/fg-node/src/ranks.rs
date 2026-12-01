@@ -1,6 +1,6 @@
-//! `count=N` ranks (core-model §4). A rows op's rank r is a lease of its own whose chain reads
-//! input rows j ≡ r mod N (`Rank`). So is an actor's: the handle sends each call to every rank
-//! and rank 0 replies and logs (`Quiet` drops the other ranks' writes). A rank's process opens
+//! `count=N` ranks (core-model §4). A rows op's group is one lease that deals input row j to rank
+//! `j mod N` (`Ranks`). An actor's rank r is a lease of its own: the handle sends each call to
+//! every rank and rank 0 replies and logs (`Quiet` drops the other ranks' writes). A rank's process opens
 //! once (`Once`): its death ends the lease, and the coordinator relets the whole group from the
 //! last checkpoint with fresh `PEERS` (`groups::rank_failed`).
 
@@ -17,42 +17,117 @@ use futures::stream::BoxStream;
 use lance::deps::datafusion::arrow::compute::take_record_batch;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 
-/// Rank `r` of a `count=N` group, the lease's region: input row j in table order goes to rank
-/// `j mod N`, so this rank's chain reads rows `j ≡ r`. The ranks' group links are not closed here:
-/// each rank runs in a lease of its own.
-pub(crate) struct Rank {
-    pub(crate) range: Range,
-    pub(crate) r: u32,
-    pub(crate) n: u32,
+/// The N ranks of a rows op's `count=N` group, one lease: input row j in table order goes to rank
+/// `j mod N`, whose chain (call key `bucket_key(group key, r)`, block `blocks.start + r`) runs on
+/// a process of its own with that rank's environment. The ranks run together: a collective waits
+/// for all of them, so the end reaches every rank before any is waited for.
+pub(crate) struct Ranks {
+    pub(crate) ranges: Vec<Range>,
     /// Input rows seen: the next row's j.
     pub(crate) next: u64,
+    pub(crate) wake: Arc<Notify>,
 }
 
-impl Driver for Rank {
-    fn inputs(&self) -> Vec<InputSpec> {
-        Driver::inputs(&self.range)
+impl Ranks {
+    pub(crate) fn new(mut ranges: Vec<Range>) -> Ranks {
+        let wake = Arc::new(Notify::new());
+        ranges.iter_mut().for_each(|r| r.wake = Some(wake.clone()));
+        Ranks { ranges, next: 0, wake }
     }
-    fn event<'a>(&'a mut self, mut ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
-        if let Msg::Rows { batch, .. } = &mut ev.msg {
-            let (j, n, r) = (self.next, self.n as u64, self.r as u64);
-            let mine: Vec<u32> =
-                (0..batch.num_rows() as u64).filter(|i| (j + i) % n == r).map(|i| i as u32).collect();
+}
+
+impl Driver for Ranks {
+    fn inputs(&self) -> Vec<InputSpec> {
+        Driver::inputs(&self.ranges[0])
+    }
+    fn event<'a>(&'a mut self, ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let Msg::Rows { batch, file } = &ev.msg else {
+                for r in &mut self.ranges {
+                    Driver::event(r, ev.clone(), sink).await?;
+                }
+                return Ok(());
+            };
+            let (j, n) = (self.next, self.ranges.len() as u64);
             self.next += batch.num_rows() as u64;
-            match take_record_batch(batch, &UInt32Array::from(mine)) {
-                Ok(b) => *batch = b,
-                Err(e) => return Box::pin(std::future::ready(Err(e.into()))),
+            for (r, range) in self.ranges.iter_mut().enumerate() {
+                let mine = (0..batch.num_rows() as u64).filter(|i| (j + i) % n == r as u64);
+                let mine = take_record_batch(batch, &UInt32Array::from_iter_values(mine.map(|i| i as u32)))?;
+                let msg = Msg::Rows { batch: mine, file: *file };
+                Driver::event(range, Event { table: ev.table, msg }, sink).await?;
             }
-        }
-        Driver::event(&mut self.range, ev, sink)
+            Ok(())
+        })
     }
     fn round<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
-        Driver::round(&mut self.range, sink)
+        Box::pin(async move {
+            for r in &mut self.ranges {
+                r.round(sink).await?;
+            }
+            Ok(())
+        })
     }
+    /// Ends every rank's inputs, waits for all their calls' ends, then ends the output edge.
     fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
-        Driver::finish(&mut self.range, sink)
+        Box::pin(async move {
+            for r in &mut self.ranges {
+                r.close(sink).await?;
+            }
+            loop {
+                let mut running = false;
+                for r in &mut self.ranges {
+                    r.replies(sink, None).await?;
+                    running |= r.running();
+                }
+                if !running {
+                    break;
+                }
+                self.wake.notified().await;
+            }
+            sink.downstream(Msg::Mark(fg_model::wire::Mark::End)).await;
+            Ok(())
+        })
+    }
+    fn stealable(&self) -> bool {
+        false
+    }
+    fn takes_marks(&self) -> bool {
+        true
+    }
+    fn done(&self) -> bool {
+        self.ranges.iter().all(|r| r.status != fg_model::record::ChainStatus::Open)
+    }
+    /// Each rank's replies wake the engine, and `finish` while it waits for them.
+    fn wake_on(&mut self, wake: Arc<Notify>) -> bool {
+        self.ranges.iter_mut().for_each(|r| r.wake = Some(wake.clone()));
+        self.wake = wake;
+        true
+    }
+}
+
+/// `PEERS` of a group on this node: a free port per rank.
+pub(crate) fn local_peers(n: u32) -> Result<Vec<String>> {
+    let failed = |e: std::io::Error| Error::Failed(format!("rank ports: {e}"));
+    let bound = (0..n).map(|_| std::net::TcpListener::bind("127.0.0.1:0")); // all held, so distinct
+    let bound: Vec<_> = bound.collect::<std::io::Result<_>>().map_err(failed)?;
+    let port =
+        |l: &std::net::TcpListener| Ok(format!("127.0.0.1:{}", l.local_addr().map_err(failed)?.port()));
+    bound.iter().map(port).collect()
+}
+
+/// A worker's call stream as a reply (here for `exited`, which a rank's `Group` watches).
+impl Reply for crate::procs::CallStream {
+    fn send(&self, m: Msg) -> BoxFuture<'_, Result<()>> {
+        Box::pin(crate::procs::CallStream::send(self, m))
+    }
+    fn recv(&self) -> BoxFuture<'_, Result<Option<Msg>>> {
+        Box::pin(crate::procs::CallStream::recv(self))
+    }
+    fn exited(&self) -> BoxFuture<'_, ()> {
+        Box::pin(crate::procs::CallStream::exited(self))
     }
 }
 
@@ -127,7 +202,7 @@ impl Group {
                 loop {
                     let m = tokio::select! {
                         m = rank.recv() => m,
-                        () = rank.broken() => Err(Error::Transient("a rank's process exited".into())),
+                        () = rank.exited() => Err(Error::Transient("a rank's process exited".into())),
                     };
                     let alive = matches!(m, Ok(Some(_)));
                     if let Some(tx) = &tx {

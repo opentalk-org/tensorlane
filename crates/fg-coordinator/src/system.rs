@@ -8,18 +8,18 @@
 //! A table whose last compaction failed gets no other on its own, so none retries every round.
 //! `drop cache:<op>` retires that op's cell runs too, at a new version of each table holding them.
 
-use crate::{Run, Shared, blocks::IdGrant, facts, jobs::now};
+use crate::{Run, Shared, blocks::IdGrant, facts, jobs::Target, jobs::now};
 use arrow_array::RecordBatch;
 use fg_model::fleet::LinkRow;
 use fg_model::ids::JobId;
 use fg_model::ids::RowAddr;
 use fg_model::ids::{FileId, TableId};
 use fg_model::lease::{Lease, SystemOp, Work};
-use fg_model::record::{File, Job, JobState, Query, VersionKind};
+use fg_model::record::{File, Job, JobState, Query, Version, VersionKind};
 use fg_model::rpc::Rpc;
 use fg_model::wire::Reply;
 use fg_model::{Error, Result};
-use fg_store::catalog::{Advance, RoundRecord};
+use fg_store::catalog::RoundRecord;
 use fg_store::{compact, index};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -137,13 +137,8 @@ impl Shared {
         let mut compacting = vec![];
         {
             let fleet = self.fleet.lock().unwrap();
-            let users: Vec<&Lease> = fleet
-                .leases
-                .values()
-                .map(|h| &h.lease)
-                .chain(fleet.waiting.iter().flatten())
-                .filter(|l| matches!(l.work, Work::Graph(_)))
-                .collect();
+            let users = fleet.leases.values().map(|h| &h.lease).chain(fleet.waiting.iter().flatten());
+            let users: Vec<&Lease> = users.filter(|l| matches!(l.work, Work::Graph(_))).collect();
             for (g, _) in gens {
                 let Some(l) = fleet.leases.get(g).map(|h| &h.lease) else { continue };
                 let Work::System(SystemOp::Compact { fragments }) = &l.work else { continue };
@@ -165,28 +160,15 @@ impl Shared {
         let mut out = vec![];
         for (job, t, fragments, read, covered, since) in compacting {
             // A catalog error yields too: committing unchecked could retire cells it never rewrote.
-            let head = self.catalog.head(t).await.map(|h| h.unwrap_or(0));
-            let files = match head {
-                Ok(h) => self.catalog.files(t, h).await,
-                Err(e) => Err(e),
-            };
-            let now = files.map(|fs| {
-                fs.into_iter()
-                    .filter(|f| fragments.contains(&f.fragment))
-                    .map(|f| f.id)
-                    .collect::<BTreeSet<_>>()
-            });
+            let files = async { self.catalog.files(t, self.catalog.head(t).await?.unwrap_or(0)).await };
+            let mine = |f: File| fragments.contains(&f.fragment).then_some(f.id);
+            let now = files.await.map(|fs| fs.into_iter().filter_map(mine).collect::<BTreeSet<_>>());
             // An edit since it read may have voided rows of its fragments, which it would bring back.
-            let q = Query {
-                filter: Some("table_id = ? AND version > ?".into()),
-                binds: vec![t.0.into(), since.into()],
-                ..Query::default()
-            };
-            let edits = self
-                .catalog
-                .rows::<fg_model::record::Version>(q)
-                .await
-                .map(|vs| vs.iter().any(|v| matches!(v.kind, VersionKind::Edit | VersionKind::Restore)));
+            let (filter, binds) =
+                (Some("table_id = ? AND version > ?".into()), vec![t.0.into(), since.into()]);
+            let q = Query { filter, binds, ..Query::default() };
+            let edit = |v: &Version| matches!(v.kind, VersionKind::Edit | VersionKind::Restore);
+            let edits = self.catalog.rows::<Version>(q).await.map(|vs| vs.iter().any(edit));
             if covered || now.ok() != Some(read) || edits.unwrap_or(true) {
                 out.push(job);
             }
@@ -197,21 +179,12 @@ impl Shared {
     /// Whether a fragment live at a head `plan` read for one of its `targets` has retired since,
     /// once the job claims them (`yields` sees the claim from then on): then the plan is stale,
     /// and its claims are released so it plans again.
-    pub(crate) async fn stale(
-        &self,
-        job: JobId,
-        plan: &facts::Plan,
-        targets: &[crate::jobs::Target],
-    ) -> bool {
+    pub(crate) async fn stale(&self, job: JobId, plan: &facts::Plan, targets: &[Target]) -> bool {
         let live = |fs: Vec<File>| {
             fs.into_iter().filter(|f| f.id == f.fragment).map(|f| f.id).collect::<BTreeSet<_>>()
         };
-        let mut read = vec![];
-        for target in targets {
-            read.extend(
-                std::iter::once(target).chain(&target.also).filter_map(|x| plan.heads.get(&x.table).copied()),
-            );
-        }
+        let all = targets.iter().flat_map(|t| std::iter::once(t).chain(&t.also));
+        let read: Vec<_> = all.filter_map(|x| plan.heads.get(&x.table).copied()).collect();
         // Under their locks: a round that checked `yields` before the claim has committed by now.
         let _held = self.locks.lock(read.iter().map(|(t, _)| *t)).await;
         for (t, v) in read {
@@ -325,18 +298,7 @@ impl Shared {
             }
             let head =
                 self.catalog.head(t).await?.ok_or_else(|| Error::NotFound(format!("table {}", t.0)))?;
-            let (from, to, kind) = (Some(head), head + 1, VersionKind::Edit);
-            let advances = vec![Advance {
-                table: t,
-                from,
-                to,
-                lance: None,
-                kind,
-                rows: 0,
-                job: None,
-                files: vec![],
-                coverage: vec![],
-            }];
+            let advances = vec![crate::edits::edit_advance(t, head, None)];
             let retired = files.iter().map(|f| (t, f.id)).collect();
             self.catalog.commit(&RoundRecord { advances, retired, ..RoundRecord::default() }).await?;
             self.edited(t).await;

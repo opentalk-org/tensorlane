@@ -118,10 +118,14 @@ impl Parent {
         }
         let chunk = chunk.slice(skip, chunk.num_rows() - skip);
         columns.iter_mut().for_each(|c| c.1 = c.1.slice(skip, chunk.num_rows()));
-        columns
-            .extend(chunk.schema().fields().iter().map(|f| f.name().clone()).zip(chunk.columns().to_vec()));
+        // The stamps hold no nulls; a yielded field keeps its nullability (a `Null` one counts none).
+        let mut columns: Vec<(String, arrow_array::ArrayRef, bool)> =
+            columns.into_iter().map(|(n, c)| (n, c, false)).collect();
+        let schema = chunk.schema();
+        let fields = schema.fields().iter().map(|f| (f.name().clone(), f.is_nullable()));
+        columns.extend(fields.zip(chunk.columns().to_vec()).map(|((n, null), c)| (n, c, null)));
         self.sent.extend(&ids[skip..]);
-        let rows = RecordBatch::try_from_iter(columns)?;
+        let rows = RecordBatch::try_from_iter_with_nullable(columns)?;
         self.tx.send(Out::Chunk { first: (first + skip) as u64, rows }).await;
         Ok(())
     }

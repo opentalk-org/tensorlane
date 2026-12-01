@@ -1,9 +1,12 @@
 //! How leases split: rank groups and steals.
 //!
 //! Rank groups (`count=N`, K14): a `Rows` op with stream params and no `by`, or an actor, with a worker whose
-//! `count` N is above 1 runs as N leases, one per rank (`Region.rank = (r, N)`), each with its
-//! own gen, ids and block, all persisted before the grant.
+//! `count` N is above 1.
 //!
+//! - A rows op's group is one lease with a block per rank (`world`), on one node: it reads its
+//!   input once and deals row j to rank `j mod N` (fg-node `ranks.rs`), and commits once.
+//! - An actor's group is N leases, one per rank (`Region.rank = (r, N)`), each with its own gen,
+//!   ids and block, all persisted before the grant: every call runs on every rank.
 //! - A group is placed all at once or not at all: with room for N − 1 ranks nothing starts, and
 //!   the group waits whole. A single lease is a group of one.
 //! - Fencing one rank fences all N (`fence.rs`, through `fg_logic::fence::cascade`); the ranks
@@ -44,6 +47,11 @@ pub fn size(graph: &GraphSpec, names: &[Name], workers: &[WorkerDef]) -> u32 {
     let lists = |op: &str, w: &WorkerDef| w.ops.iter().any(|l| l.op == op);
     let counts = names.iter().filter_map(ranked).flat_map(|op| workers.iter().filter(move |w| lists(op, w)));
     counts.map(|w| w.count).max().unwrap_or(1).max(1)
+}
+
+/// The ranks a lease runs: its blocks, one per rank of a rows op's group, else 1.
+pub fn world(lease: &Lease) -> u32 {
+    (lease.blocks.end - lease.blocks.start).max(1) as u32
 }
 
 /// Whether a region gives nothing: an empty fragment list.
@@ -121,7 +129,8 @@ impl Shared {
     /// only the first share. The other parts, to grant once it is placed.
     fn spread_count(&self, lease: &mut Lease) -> Vec<Lease> {
         let fleet = self.fleet.lock().unwrap();
-        if Procs::of(lease) == Procs::One || fleet.pick_all(std::slice::from_ref(lease)).is_some() {
+        let whole = Procs::of(lease) == Procs::One || world(lease) > 1; // a group's ranks share a node
+        if whole || fleet.pick_all(std::slice::from_ref(lease)).is_some() {
             return vec![];
         }
         let offers: Vec<_> = fleet.offers().into_iter().map(|o| o.1).collect();
@@ -253,7 +262,7 @@ impl Shared {
                 fleet.waiting.push_back(leases);
                 return;
             };
-            if leases.len() > 1 {
+            if leases.len() > 1 || world(&leases[0]) > 1 {
                 fleet.groups.push(leases.iter().map(|l| l.generation).collect());
             }
             let start = u64::from_str_radix(&fg_store::auth::random_hex(8), 16).unwrap_or(0);

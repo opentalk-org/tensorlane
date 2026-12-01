@@ -1,6 +1,5 @@
-//! A publisher's sends and checkpoint packs. A published part waits in `queued` while its files'
-//! PUTs run, so the lease goes on meanwhile; parts go out in seq order once their PUTs land.
-//! Checkpoint packs: each checkpoint is a pack of its own, named by its part as
+//! A publisher's sender and checkpoint packs. One task sends the parts, in seq order, each once
+//! its files' PUTs landed: the lease goes on meanwhile. Checkpoint packs: each checkpoint is a pack of its own, named by its part as
 //! pending while its PUT runs, then `Landed` (O-R9). This lease's chain hosts read them back by
 //! hash (`Packed`), before or after they land. When a round names a pack a GC sweep marked, the
 //! coordinator refuses that part and every later one (`Refused { Transient }`): the publisher
@@ -9,12 +8,14 @@
 
 use super::{Entry, Publisher};
 use crate::serve::Puts;
+use crate::upload::Outbox;
 use arrow_array::builder::FixedSizeBinaryBuilder;
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, StructArray};
+use fg_link::Stream;
 use fg_model::formats::{self, Span};
 use fg_model::ids::FileId;
-use fg_model::wire::{DataFile, ErrorKind, Landed, PackFile, Part, Refused};
+use fg_model::wire::{DataFile, ErrorKind, Ids, Landed, Msg, PackFile, Part, Refused};
 use fg_model::{Error, Result};
 use fg_store::blobs::PackWriter;
 use fg_store::objstore::Store;
@@ -22,12 +23,72 @@ use fg_store::tables::FileRef;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use lance::deps::datafusion::arrow::compute::concat_batches;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
 
-/// A published part with its `Ids`, waiting for its files' PUTs (`Publisher::send_ready`).
-pub(crate) type Queued = (Option<fg_model::wire::Ids>, Part, Vec<std::pin::Pin<Box<Write>>>);
-type Write = futures::future::MaybeDone<tokio::task::JoinHandle<Result<Entry>>>;
+/// Parts handed to the sender and not yet sent, at most: the edge credit of parts in flight.
+pub(crate) const IN_FLIGHT: usize = 8;
+
+/// What the sender sends, in order: a part once its files' PUTs (`writes`) landed, then its
+/// checkpoints' `Landed` as each lands; a part again (a rewind); or a mark that all before went.
+pub(crate) enum Send {
+    Part { ids: Option<Ids>, part: Part, writes: Vec<Write>, landing: Vec<(u64, FileId, Put)> },
+    Again(Option<Ids>, Part),
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+type Write = tokio::task::JoinHandle<Result<Entry>>;
+
+/// Sent parts not yet acked, each with its `Ids`, for a resend.
+pub(crate) type Unacked = Arc<Mutex<VecDeque<(Option<Ids>, Part)>>>;
+
+/// Sends a publisher's parts in seq order, each once its PUTs landed, so the lease never waits
+/// for a PUT and part N+1's files upload while part N's round commits. Ends at the first error.
+pub(crate) async fn sender(
+    mut rx: mpsc::Receiver<Send>,
+    stream: Arc<Stream>,
+    outbox: Arc<Outbox>,
+    unacked: Unacked,
+) -> Result<()> {
+    let send = async |ids: Option<Ids>, part: Part| {
+        if let Some(ids) = ids {
+            outbox.waiting(stream.send(Msg::Ids(ids))).await?;
+        }
+        outbox.waiting(stream.send(Msg::Part(Box::new(part)))).await
+    };
+    while let Some(s) = rx.recv().await {
+        match s {
+            Send::Flush(done) => _ = done.send(()),
+            Send::Again(ids, part) => send(ids, part).await?,
+            Send::Part { ids, mut part, writes, landing } => {
+                for w in writes {
+                    match w.await.map_err(|e| Error::Failed(e.to_string()))?? {
+                        Entry::File(f) => part.files.push(f),
+                        Entry::Cell(c) => part.cells.push(c),
+                        Entry::Record(f) => part.errors.push(f),
+                    }
+                }
+                {
+                    let (acked, mut u) = (outbox.acked(), unacked.lock().unwrap());
+                    u.retain(|p| p.1.seq > acked);
+                    u.push_back((ids.clone(), part.clone()));
+                }
+                send(ids, part).await?;
+                // Each `Landed` goes as its PUT finishes, not with the next part: the round that
+                // commits the part waits for it (O-R9). `land` still reports a failed PUT.
+                for (seq, id, put) in landing {
+                    let (stream, landed) = (stream.clone(), Msg::Landed(Landed { seq, files: vec![id] }));
+                    tokio::spawn(async move {
+                        if put.await.is_ok() {
+                            _ = stream.send(landed).await;
+                        }
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 /// A checkpoint pack's PUT; its error as text, as the result is shared.
 pub(crate) type Put = Shared<BoxFuture<'static, std::result::Result<PackFile, String>>>;
@@ -120,69 +181,50 @@ impl Publisher {
         Ok(Arc::new(StructArray::try_new(s.fields().clone(), columns, s.nulls().cloned())?))
     }
 
-    /// Sends each `Landed` of the part just sent as its PUT finishes, not with the next part: the
-    /// round that commits the part waits for it (O-R9). `land` still reports a failed PUT.
-    /// Sends the queued parts in seq order: those whose PUTs landed, or every one with `all`.
-    pub async fn send_ready(&mut self, all: bool) -> Result<()> {
-        while let Some(front) = self.queued.front_mut() {
-            if !all && !front.2.iter_mut().all(|w| w.as_mut().now_or_never().is_some()) {
-                return Ok(());
-            }
-            let (ids, mut part, writes) = self.queued.pop_front().expect("a front part");
-            for mut w in writes {
-                w.as_mut().await;
-                match w.as_mut().take_output().expect("done").map_err(|e| Error::Failed(e.to_string()))?? {
-                    Entry::File(f) => part.files.push(f),
-                    Entry::Cell(c) => part.cells.push(c),
-                    Entry::Record(f) => part.errors.push(f),
-                }
-            }
-            let (acked, seq) = (self.outbox.acked(), part.seq);
-            self.unacked.retain(|p| p.1.seq > acked);
-            self.unacked.push_back((ids.clone(), part.clone()));
-            self.send(ids, part).await?;
-            self.land_each(seq);
-            self.land(false).await?;
+    /// Hands `s` to the sender, answering refusals meanwhile; the sender's error if it ended.
+    pub(super) async fn enqueue(&mut self, s: Send) -> Result<()> {
+        self.handoff(s, true).await
+    }
+
+    /// Returns once every part handed to the sender went out.
+    pub(super) async fn flush(&mut self) -> Result<()> {
+        self.flushed(true).await
+    }
+
+    /// `refusal` answers no refusal while it rewinds (`answer` false).
+    async fn handoff(&mut self, s: Send, answer: bool) -> Result<()> {
+        let sends = self.sends.clone();
+        let sent = async move { sends.send(s).await };
+        let sent = if answer { self.awaiting(sent).await? } else { sent.await };
+        if sent.is_err() {
+            return Err(self.sender_failed().await);
         }
         Ok(())
     }
 
-    /// The end of the next commit interval of `tick` (`true`), or a queued part's PUTs landing.
-    pub async fn due_or_landed(&mut self, tick: &mut tokio::time::Interval) -> bool {
-        tokio::select! { _ = tick.tick() => true, _ = self.landed_next() => false }
-    }
-
-    /// `send_ready(false)` of this publisher and its siblings.
-    pub async fn send_landed(&mut self) -> Result<()> {
-        self.send_ready(false).await?;
-        for p in &mut self.siblings {
-            p.send_ready(false).await?;
+    async fn flushed(&mut self, answer: bool) -> Result<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.handoff(Send::Flush(tx), answer).await?;
+        let done = if answer { self.awaiting(rx).await? } else { rx.await };
+        if done.is_err() {
+            return Err(self.sender_failed().await);
         }
         Ok(())
     }
 
-    /// Resolves once the next queued part's PUTs landed; never while none is queued.
-    pub async fn landed_next(&mut self) {
-        match self.queued.front_mut() {
-            Some(front) => futures::future::join_all(front.2.iter_mut().map(|w| w.as_mut())).await,
-            None => std::future::pending().await,
-        };
-    }
-
-    pub(super) fn land_each(&self, sent: u64) {
-        for (seq, id, put) in self.landing.iter().filter(|l| l.0 == sent).cloned() {
-            let (stream, landed) =
-                (self.stream.clone(), fg_model::wire::Msg::Landed(Landed { seq, files: vec![id] }));
-            tokio::spawn(async move {
-                if put.await.is_ok() {
-                    _ = stream.send(landed).await;
-                }
-            });
+    async fn sender_failed(&mut self) -> Error {
+        match self.sender.take() {
+            Some(h) => match h.await {
+                Ok(Err(e)) => e,
+                Ok(Ok(())) => Error::Failed("the part sender ended".into()),
+                Err(e) => Error::Failed(e.to_string()),
+            },
+            None => Error::Failed("the part sender ended".into()),
         }
     }
 
     /// Reports a failed PUT of the packs of sent parts whose PUT finished; with `all`, waits for
-    /// them. Their `Landed` went as each finished (`land_each`).
+    /// them. Their `Landed` went as each finished (`sender`).
     pub async fn land(&mut self, all: bool) -> Result<()> {
         let done = |l: &(u64, FileId, Put)| l.0 > 0 && (all || l.2.peek().is_some());
         let (done, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.landing).into_iter().partition(done);
@@ -199,7 +241,7 @@ impl Publisher {
         loop {
             tokio::select! {
                 v = &mut f => return Ok(v),
-                Some(r) = self.refused.recv() => self.refusal(r).await?,
+                Some(r) = self.refused.recv() => Box::pin(self.refusal(r)).await?,
             }
         }
     }
@@ -214,13 +256,16 @@ impl Publisher {
         if self.stale.remove(&r.seq) {
             return Ok(());
         }
-        let (acked, mut parts) = (self.outbox.acked(), std::mem::take(&mut self.unacked));
+        self.flushed(false).await?; // every part handed over is sent and in `unacked`
+        let (acked, mut parts) = (self.outbox.acked(), std::mem::take(&mut *self.unacked.lock().unwrap()));
+        let last = parts.back().map_or(r.seq, |p| p.1.seq);
         for (ids, part) in parts.iter_mut().filter(|p| p.1.seq >= r.seq && p.1.seq > acked) {
             self.repack(part).await?;
-            self.send(ids.clone(), part.clone()).await?;
+            self.handoff(Send::Again(ids.clone(), part.clone()), false).await?;
         }
-        self.unacked = parts;
-        self.stale = (r.seq + 1..=self.seq).collect();
+        let mut unacked = self.unacked.lock().unwrap();
+        *unacked = parts.into_iter().chain(unacked.drain(..)).collect();
+        self.stale = (r.seq + 1..=last).collect();
         Ok(())
     }
 

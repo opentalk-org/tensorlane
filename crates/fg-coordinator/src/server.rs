@@ -116,11 +116,8 @@ async fn answered(stream: &Stream, answer: crate::control::Answer) {
             }
             Err(crate::ControlError::Fault(e)) => stream.send(Msg::Failed(e.failure())).await,
             Err(e) => {
-                let kind = if matches!(e, crate::ControlError::Plan(_)) {
-                    ErrorKind::Plan
-                } else {
-                    ErrorKind::Conflict
-                };
+                let plan = matches!(e, crate::ControlError::Plan(_));
+                let kind = if plan { ErrorKind::Plan } else { ErrorKind::Conflict };
                 stream.send(Msg::Failed(Failure { kind, message: e.to_string() })).await
             }
         }
@@ -159,12 +156,8 @@ async fn serve_query(s: &Shared, stream: &Stream, q: Result<Query>, grant: &Gran
             }
             let Some(((job, op), false)) = tail else { break };
             let ended = s.status(job, wait).await.map(|(state, _)| crate::jobs::terminal(state)); // then its lines are in
-            let next = async {
-                Ok::<_, Error>((
-                    ended?,
-                    s.serve_query(&crate::control::logs_query(job, op, after), grant).await?,
-                ))
-            };
+            let logs = crate::control::logs_query(job, op, after);
+            let next = async { Ok::<_, Error>((ended?, s.serve_query(&logs, grant).await?)) };
             (tail, batches) = match next.await {
                 Ok((ended, b)) => (Some(((job, op), ended)), b),
                 Err(e) => return stream.send(Msg::Failed(e.failure())).await,
@@ -349,11 +342,8 @@ impl Shared {
                 }
             }
             record.inputs = serde_json::Value::Array(inputs).to_string();
-            let _ = crate::blocks::defer(
-                self,
-                vec![(fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Job(record.clone()))],
-            )
-            .await;
+            let edit = (fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Job(record));
+            let _ = crate::blocks::defer(self, vec![edit]).await;
         }
     }
 }

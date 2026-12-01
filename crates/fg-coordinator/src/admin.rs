@@ -173,15 +173,9 @@ impl Shared {
 
     /// The stores of `org` (every org when `None`) as JSON, without their sealed keys.
     pub(crate) async fn list_stores(&self, org: Option<&str>) -> Result<String> {
-        let q = match org {
-            Some(o) => Query {
-                filter: Some("org = ?".into()),
-                binds: vec![o.into()],
-                order: Some("org, target".into()),
-                ..Query::default()
-            },
-            None => Query { order: Some("org, target".into()), ..Query::default() },
-        };
+        let (filter, binds) =
+            (org.map(|_| "org = ?".into()), org.map(|o| vec![o.into()]).unwrap_or_default());
+        let q = Query { filter, binds, order: Some("org, target".into()), ..Query::default() };
         let row = |r: StoreRow| {
             serde_json::json!({"org": r.org, "target": r.target, "endpoint": r.endpoint, "region": r.region,
                 "access_key": r.access_key, "secret": r.secret_sealed.is_some(), "allow_http": r.allow_http, "default": r.is_default})
@@ -274,7 +268,9 @@ impl Shared {
             serde_json::from_str(&record.workers).map_err(|e| corrupt("workers", e))?;
         defs.iter_mut().for_each(|w| w.count = workers.unwrap_or(w.count));
         if only_errors || filter.is_some() {
-            let ops: std::collections::BTreeSet<String> = self.job_ops(&ir)?;
+            let graph = fg_logic::ir::GraphSpec::decode(ir.as_bytes())?;
+            let ops = graph.nodes.values().filter_map(|n| Some(crate::facts::op_spec(n)?.name.clone()));
+            let ops: std::collections::BTreeSet<String> = ops.collect(); // sorted, each once
             let more = filter.map(|f| format!(" AND ({f})")).unwrap_or_default();
             let slice = |op: String| {
                 let sql = format!("SELECT _id FROM fg.errors WHERE job = $1 AND op = $2{more}");
@@ -294,21 +290,6 @@ impl Shared {
         };
         let submit = Submit { ir: ir.into_bytes(), options, workers: defs, meta };
         self.submit(&submit).await
-    }
-
-    /// The op names of a recorded graph.
-    fn job_ops(&self, ir: &str) -> Result<std::collections::BTreeSet<String>> {
-        let graph = fg_logic::ir::GraphSpec::decode(ir.as_bytes())?;
-        let ops = graph.nodes.values().filter_map(|n| match n {
-            fg_logic::ir::Node::Column { op, .. } | fg_logic::ir::Node::Rows { op, .. } => {
-                Some(op.name.clone())
-            }
-            fg_logic::ir::Node::Value { op, .. } | fg_logic::ir::Node::Actor { op, .. } => {
-                Some(op.name.clone())
-            }
-            fg_logic::ir::Node::Writer { .. } | fg_logic::ir::Node::View { .. } => None,
-        });
-        Ok(ops.collect())
     }
 
     /// A sealed value (a store's secret key), opened with this coordinator's key.

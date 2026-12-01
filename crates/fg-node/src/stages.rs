@@ -10,8 +10,7 @@ use fg_logic::commit::{CellLoc, Decision, per_row};
 use fg_logic::ir::{self, LeaseIr, Name, Node, OpSpec, Param};
 use fg_logic::keys;
 use fg_model::formats::{CellRun, Loc};
-use fg_model::ids::FileName;
-use fg_model::ids::{FileId, Key};
+use fg_model::ids::{FileId, FileName, Key};
 use fg_model::record::{Coverage, File};
 use fg_model::wire::RunRef;
 use fg_model::{Error, Result};
@@ -155,26 +154,25 @@ fn cache_file(r: &RunRef, op_key: Key, column: &str) -> File {
 /// Bytes of cell values a stage keeps of the runs it read for hits.
 const HIT_BUDGET: usize = 64 << 20;
 
-/// What `covered` reads of a coverage row: the fragment ids in `files_read`.
-fn fragment(name: &str) -> Option<FileId> {
-    match name.parse() {
-        Ok(FileName::Fragment(id)) => Some(id),
-        _ => None,
-    }
-}
-
 /// The fragments where every row has a cell of the stage's recipe (or a kept one).
 pub(crate) fn covered(stage: &Stage) -> BTreeSet<FileId> {
     let binding = keys::binding(stage.params.iter().map(|p| &p.1));
     let recipes: Vec<Key> =
         stage.keys.iter().map(|k| keys::recipe_key(k, &stage.constants, &binding)).collect();
     let ours = |c: &&Coverage| c.column_name == stage.column && recipes.contains(&c.recipe);
+    let fragment = |n: &str| match n.parse() {
+        Ok(FileName::Fragment(id)) => Some(id),
+        _ => None,
+    };
     let covered = stage.coverage.iter().filter(ours).filter(|c| {
         let read: Vec<FileId> = c.files_read.split(',').filter_map(fragment).collect();
         per_row(Some((c.op_key, &read)), &[c.fragment], &stage.keys, None) == Decision::Covered
     });
     covered.map(|c| c.fragment).collect()
 }
+
+/// A hit's value, where its run holds it, and the value's field metadata.
+type Hit = (ArrayRef, Ref, Meta);
 
 /// A stage's cache: its key-map runs, and the cell runs it read for hits, least recent first,
 /// holding at most `budget` bytes of values (one run at least).
@@ -206,26 +204,15 @@ impl Hits {
     /// The values of the hits at `locs`, each with where its run holds it. The runs not held yet
     /// are read in one parallel step (their own values, sized: no HEAD). Unless `read`, a hit of
     /// a typed run is a null of its type: its cell is a reference, and nothing reads its value.
-    pub(crate) async fn values(
-        &self,
-        store: &Store,
-        locs: &[Loc],
-        read: bool,
-    ) -> Result<Vec<(ArrayRef, Ref, Meta)>> {
-        let file = |id: FileId| {
-            self.cache
-                .iter()
-                .find(|f| f.id == id)
-                .ok_or_else(|| Error::Corrupt(format!("cache entry in unknown file c{}", id.0)))
-        };
+    pub(crate) async fn values(&self, store: &Store, locs: &[Loc], read: bool) -> Result<Vec<Hit>> {
+        let file = |id: FileId| self.cache.iter().find(|f| f.id == id);
+        let file =
+            |id| file(id).ok_or_else(|| Error::Corrupt(format!("cache entry in unknown file c{}", id.0)));
         let typed = |f: &File| f.value_type.as_deref().and_then(|t| serde_json::from_str::<Field>(t).ok());
-        let mut wanted: Vec<&File> = vec![];
-        for l in locs {
-            let (f, held) = (file(l.file)?, self.read.lock().unwrap().iter().any(|r| r.0 == l.file));
-            if (read || typed(f).is_none()) && !held && !wanted.iter().any(|w| w.id == f.id) {
-                wanted.push(f);
-            }
-        }
+        let held = |id: FileId| self.read.lock().unwrap().iter().any(|r| r.0 == id);
+        let mut wanted = locs.iter().map(|l| file(l.file)).collect::<Result<Vec<&File>>>()?;
+        wanted.retain(|f| (read || typed(f).is_none()) && !held(f.id));
+        (wanted.sort_by_key(|f| f.id), wanted.dedup_by_key(|f| f.id));
         let got =
             futures::future::try_join_all(wanted.iter().map(|f| cellrun_io::read_own(store, f))).await?;
         let mut held = self.read.lock().unwrap();
@@ -234,9 +221,7 @@ impl Hits {
             let f = file(l.file)?;
             let at = Ref { table: f.table_id, file: f.id, row: l.row };
             Ok(match (held.iter().find(|r| r.0 == l.file), typed(f)) {
-                (Some((_, run)), _) => {
-                    (run.values.slice(l.row as usize, l.n as usize), at, run.value_meta.clone())
-                }
+                (Some((_, r)), _) => (r.values.slice(l.row as usize, l.n as usize), at, r.value_meta.clone()),
                 (None, Some(t)) => (new_null_array(t.data_type(), l.n as usize), at, t.metadata().clone()),
                 (None, None) => return Err(Error::Corrupt(format!("run c{} read, not held", f.id.0))),
             })
@@ -267,34 +252,27 @@ pub(crate) async fn fill(
     known: &mut crate::stamp::Known,
     mut batch: arrow_array::RecordBatch,
 ) -> Result<arrow_array::RecordBatch> {
-    let missed = |r: &usize| !skip.contains(r);
-    let misses: Vec<usize> =
-        p.open.iter().zip(&p.hits).filter(|h| h.1.is_none()).map(|h| *h.0).filter(missed).collect();
+    let misses: Vec<usize> = p.open.iter().zip(&p.hits).filter(|h| h.1.is_none()).map(|h| *h.0).collect();
     let mut leaves = vec![];
     crate::stamp::leaves(&c.stage.params, &mut leaves);
     for (column, _) in leaves {
         let Some(rows) = known.get_mut(column) else { continue };
-        let want: Vec<(usize, CellLoc)> = misses.iter().filter_map(|r| Some((*r, rows.remove(r)?))).collect();
-        let Some(from) = columns.iter().find(|x| x.stage.column == column).filter(|_| !want.is_empty())
-        else {
-            continue;
-        };
+        let want: Vec<(usize, CellLoc)> =
+            misses.iter().filter(|r| !skip.contains(r)).filter_map(|r| Some((*r, rows.remove(r)?))).collect();
+        let from = columns.iter().find(|x| x.stage.column == column);
+        let (Some(from), false) = (from, want.is_empty()) else { continue };
         let locs: Vec<Loc> = want.iter().map(|w| w.1.at).collect();
-        let values = from.hits.values(&from.store, &locs, true).await?;
-        let i = batch.schema().index_of(column)?;
+        let (i, values) =
+            (batch.schema().index_of(column)?, from.hits.values(&from.store, &locs, true).await?);
         let old = batch.column(i).clone();
-        let mut arrays = vec![old.clone()];
-        for v in values {
-            arrays.push(fg_store::schema::cast(column, &v.0, old.data_type())?);
-        }
+        let cast = values.iter().map(|v| fg_store::schema::cast(column, &v.0, old.data_type()));
+        let arrays: Vec<ArrayRef> = std::iter::once(Ok(old.clone())).chain(cast).collect::<Result<_>>()?;
         let mut at: Vec<(usize, usize)> = (0..batch.num_rows()).map(|r| (0, r)).collect();
         want.iter().enumerate().for_each(|(j, w)| at[w.0] = (j + 1, 0));
-        let mut columns_ = batch.columns().to_vec();
-        columns_[i] = lance::deps::datafusion::arrow::compute::interleave(
-            &arrays.iter().map(|a| a.as_ref()).collect::<Vec<_>>(),
-            &at,
-        )?;
-        batch = arrow_array::RecordBatch::try_new(batch.schema(), columns_)?;
+        let mut out = batch.columns().to_vec();
+        let refs: Vec<&dyn arrow_array::Array> = arrays.iter().map(|a| a.as_ref()).collect();
+        out[i] = lance::deps::datafusion::arrow::compute::interleave(&refs, &at)?;
+        batch = arrow_array::RecordBatch::try_new(batch.schema(), out)?;
     }
     Ok(batch)
 }

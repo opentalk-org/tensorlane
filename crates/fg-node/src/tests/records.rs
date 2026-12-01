@@ -31,7 +31,7 @@ fn call_records_carry_op_key_status_and_constant_args() -> Result<()> {
     let got = calls(&op, &args, &[call(1, false), call(2, true)])?.expect("two records");
     let text = |c: &str, i| array_value_to_string(got.column_by_name(c).unwrap(), i).unwrap();
     assert_eq!((text("op", 0), text("op_key", 0)), ("scaled".into(), Key([7; 16]).to_string()));
-    assert_eq!((text("status", 0), text("status", 1)), ("failed".into(), "ok".into()));
+    assert_eq!((text("status", 0), text("status", 1)), ("failed".into(), "succeeded".into()));
     assert_eq!(
         (text("attempt", 1), text("rows_in", 1), text("rows_out", 0)),
         ("2".into(), "4".into(), "0".into())

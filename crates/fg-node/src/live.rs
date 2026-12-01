@@ -9,7 +9,7 @@ use super::inbox::Writers;
 use crate::engine::Event;
 use crate::stored::untyped;
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array};
-use arrow_schema::{DataType, FieldRef, Schema};
+use arrow_schema::{Field, FieldRef, Schema};
 use datafusion::arrow::compute::{filter_record_batch, interleave, take, take_record_batch};
 use fg_model::Result;
 use fg_model::ids::{GenId, Pos, PosRange, TableId};
@@ -39,8 +39,8 @@ pub(crate) struct Edge {
     pending: VecDeque<Msg>,
     /// Whether committed rows wait for the writers: an ordered live edge.
     holds: bool,
-    /// The types live rows gave the columns read untyped (no cell committed yet).
-    types: HashMap<String, DataType>,
+    /// The fields (type and codec tag) live rows gave the columns read untyped (no cell committed yet).
+    types: HashMap<String, Field>,
 }
 
 impl Edge {
@@ -67,7 +67,7 @@ impl Edge {
         for msg in &self.pending {
             let Msg::Rows { batch: live, .. } = msg else { continue };
             for f in live.schema().fields().iter().filter(|f| !f.name().starts_with('_')) {
-                learn(&mut self.types, f.name(), f.data_type())?;
+                learn(&mut self.types, f)?;
             }
         }
         let mut at: HashMap<&Pos, usize> = pos.iter().enumerate().map(|(i, p)| (p, i)).collect();
@@ -89,11 +89,13 @@ impl Edge {
                         h.rows.iter().cloned().partition(|r| at.contains_key(&r.0));
                     let pairs: Vec<(usize, u32)> = now.iter().map(|(p, r)| (at[p], *r)).collect();
                     if !pairs.is_empty() {
-                        let values = fg_store::cellrun_io::read(store, &h.run).await?.values;
+                        let run = fg_store::cellrun_io::read(store, &h.run).await?;
+                        let values = run.values;
                         let rows = UInt32Array::from_iter_values(pairs.iter().map(|p| p.1));
                         let live =
                             RecordBatch::try_from_iter([(h.column.as_str(), take(&values, &rows, None)?)])?;
-                        learn(&mut self.types, &h.column, values.data_type())?;
+                        let field = Field::new(&h.column, values.data_type().clone(), true);
+                        learn(&mut self.types, &field.with_metadata(run.value_meta))?;
                         let pairs: Vec<(usize, usize)> =
                             pairs.iter().enumerate().map(|(j, p)| (p.0, j)).collect();
                         batch = set(&typed(batch, &self.types)?, &live, &pairs)?;
@@ -134,7 +136,7 @@ pub(super) fn merged(mut parts: Vec<RecordBatch>) -> Result<RecordBatch> {
     let mut types = HashMap::new();
     for f in parts.iter().flat_map(|b| b.schema().fields().to_vec()) {
         if !f.name().starts_with('_') {
-            learn(&mut types, f.name(), f.data_type())?;
+            learn(&mut types, &f)?;
         }
     }
     let mut batch = typed(parts.remove(0), &types)?;
@@ -146,17 +148,22 @@ pub(super) fn merged(mut parts: Vec<RecordBatch>) -> Result<RecordBatch> {
 }
 
 /// Widens the type live rows gave `column` by `ty` (`[]` then `[1]`: `List(Null)`, then `List(Int64)`).
-fn learn(types: &mut HashMap<String, DataType>, column: &str, ty: &DataType) -> Result<()> {
-    let ty = match types.get(column) {
-        Some(had) => schema::widen(column, had, ty)?,
-        None => ty.clone(),
+fn learn(types: &mut HashMap<String, Field>, f: &Field) -> Result<()> {
+    let f = match types.get(f.name()) {
+        Some(had) => {
+            let ty = schema::widen(f.name(), had.data_type(), f.data_type())?;
+            let tag = if had.metadata().is_empty() { f.metadata() } else { had.metadata() };
+            f.clone().with_data_type(ty).with_metadata(tag.clone())
+        }
+        None => f.clone(),
     };
-    types.insert(column.to_string(), ty);
+    types.insert(f.name().clone(), f);
     Ok(())
 }
 
-/// `held` with its untyped columns (all NULL, `[]`, `{}`) that live rows gave a type in that type.
-fn typed(held: RecordBatch, types: &HashMap<String, DataType>) -> Result<RecordBatch> {
+/// `held` with its untyped columns (all NULL, `[]`, `{}`) that live rows gave a type in that
+/// type, with their codec tag.
+fn typed(held: RecordBatch, types: &HashMap<String, Field>) -> Result<RecordBatch> {
     let schema = held.schema();
     let to = |f: &FieldRef| untyped(f.data_type()).then(|| types.get(f.name())).flatten();
     if !schema.fields().iter().any(|f| to(f).is_some()) {
@@ -164,9 +171,15 @@ fn typed(held: RecordBatch, types: &HashMap<String, DataType>) -> Result<RecordB
     }
     let (mut fields, mut columns) = (vec![], vec![]);
     for (f, c) in schema.fields().iter().zip(held.columns()) {
-        let ty = to(f).unwrap_or(f.data_type());
-        fields.push(Arc::new(f.as_ref().clone().with_data_type(ty.clone())));
+        let field = match to(f) {
+            Some(t) => {
+                f.as_ref().clone().with_data_type(t.data_type().clone()).with_metadata(t.metadata().clone())
+            }
+            None => f.as_ref().clone(),
+        };
+        let ty = field.data_type();
         columns.push(if ty == f.data_type() { c.clone() } else { schema::cast(f.name(), c, ty)? });
+        fields.push(Arc::new(field));
     }
     Ok(RecordBatch::try_new(Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())), columns)?)
 }
@@ -225,28 +238,9 @@ pub(crate) async fn forward(t: TableId, cursor: Option<Pos>, edge: Edge, tx: mps
             }
         }
         if failed || end {
-            if std::env::var_os("FG_M3DBG").is_some() {
-                eprintln!("M3DBG forward {t:?} done failed={failed}");
-            }
             return;
         }
-        let Some(next) = rx.recv().await else {
-            if std::env::var_os("FG_M3DBG").is_some() {
-                eprintln!("M3DBG forward {t:?} closed");
-            }
-            return;
-        };
-        if let Ok((w, m)) = &next {
-            if std::env::var_os("FG_M3DBG").is_some() {
-                eprintln!(
-                    "M3DBG forward {t:?} from {w:?}: {}",
-                    match m {
-                        Msg::Rows { batch, .. } => format!("rows {}", batch.num_rows()),
-                        m => format!("{m:?}").chars().take(80).collect(),
-                    }
-                );
-            }
-        }
+        let Some(next) = rx.recv().await else { return };
         // Rows past the read come merged; at or below it, the committed read had them.
         let msg = next.and_then(|(w, msg)| match msg {
             Msg::Rows { .. } | Msg::Void(_) | Msg::Mark(Mark::Hits(_)) => Ok(past(msg)?.map(|m| (w, m))),

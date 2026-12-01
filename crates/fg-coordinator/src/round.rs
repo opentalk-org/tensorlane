@@ -298,18 +298,10 @@ async fn commit_parts(
     }
     let tables: Vec<TableId> = changes.iter().map(|c| c.table).collect();
     // The blob packs the parts name (new or reused): the round pins them against GC.
-    let pack = |(t, f): (TableId, &fg_model::part::PackFile)| fg_model::fleet::Pack {
-        id: f.id,
-        table_id: Some(t),
-        size: f.size,
-        tail_start: f.tail.start,
-        tail_end: f.tail.end,
-        version: 0,
-    };
     let packs = kept
         .iter()
         .flat_map(|(id, ps)| ps.iter().flat_map(move |p| p.part.packs.iter().map(move |f| (id.1, f))));
-    let packs = packs.map(pack).collect();
+    let packs = packs.map(|(t, f)| crate::rows::pack_row(Some(t), f)).collect();
     let mut record = fg_store::catalog::RoundRecord { packs, retired, links, ..Default::default() };
     for (id, ps) in kept {
         for p in ps {

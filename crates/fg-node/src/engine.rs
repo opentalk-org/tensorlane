@@ -332,9 +332,7 @@ async fn stages(
                 }
                 None => open = false,
             },
-            due = sink.publisher.due_or_landed(&mut sink.tick) => if !due {
-                sink.publisher.send_landed().await?; // parts go out as their PUTs land
-            } else {
+            _ = sink.due() => {
                 for i in (0..drivers.len()).filter(|&i| !finished[i]) {
                     sink.target(drivers[i].writes());
                     drivers[i].round(sink).await?;

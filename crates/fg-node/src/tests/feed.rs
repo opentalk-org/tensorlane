@@ -129,14 +129,13 @@ fn chain_calls_key_by_their_streams_and_constants() {
         (7, 1),
         "a stored start, else fresh"
     );
-    // `count=2`, the op's worker count: the lease of a stream call runs its region's rank.
+    // `count=2`, the op's worker count: the lease of a stream call runs all its ranks, keyed by group.
     let ops = vec![fg_model::rpc::Listing { op: "train".into(), graph: None }];
     let (name, memory, hosts, env) = (String::new(), String::new(), vec![], None);
     let w = fg_model::rpc::WorkerDef { name, ops, env, cpu: 1.0, gpu: 0.0, memory, count: 2, hosts };
-    (lease.env.workers, lease.region.rank, ir.run) = (vec![w], Some((1, 2)), vec![rows]);
-    let [(spec, key, Split::Rank(1, 2), _)] = &calls(&lease, &ir).unwrap()[..] else { panic!("rank 1 of 2") };
-    let group = fg_logic::keys::group_key(&call, 2);
-    assert_eq!((*key, spec.kind), (fg_logic::keys::bucket_key(&group, 1), ChainKind::Group));
+    (lease.env.workers, ir.run) = (vec![w], vec![rows]);
+    let [(spec, key, Split::Ranks(2), _)] = &calls(&lease, &ir).unwrap()[..] else { panic!("2 ranks") };
+    assert_eq!((*key, spec.kind), (fg_logic::keys::group_key(&call, 2), ChainKind::Group));
 }
 
 #[tokio::test]

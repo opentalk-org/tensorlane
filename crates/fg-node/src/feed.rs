@@ -289,18 +289,6 @@ pub(crate) fn feed(
         // An ordered edge's committed rows wait for its writers.
         edges.insert(i.table, (None, live::Edge::new(live, i.columns.clone(), ordered)));
     }
-    if std::env::var_os("FG_M3DBG").is_some() {
-        eprintln!(
-            "M3DBG feed lease {:?} table {:?} inputs {:?}",
-            lease.generation,
-            lease.table,
-            lease
-                .inputs
-                .iter()
-                .map(|i| (i.table, i.producers.iter().map(|p| p.0).collect::<Vec<_>>()))
-                .collect::<Vec<_>>()
-        );
-    }
     let marks = marks && inputs[0].ordered && edges.get(&first).is_none_or(|e| e.1.ordered());
     let ((tx, rx), limit) = (mpsc::channel(AHEAD), lease.options.limit.map_or(usize::MAX, |n| n as usize));
     // An input nothing follows ends after its rows (a call reads them in turn), the first too.

@@ -103,11 +103,8 @@ pub(crate) async fn starts(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result
             e.insert(limit(&s.catalog, c.job).await?);
         }
         let split = links.partition_point(|l| l.call_key <= c.call_key);
-        let mine: Vec<LinkRecord> = links
-            .drain(..split)
-            .filter(|l| l.call_key == c.call_key)
-            .map(crate::chains::record)
-            .collect::<Result<_>>()?;
+        let mine = links.drain(..split).filter(|l| l.call_key == c.call_key).map(crate::chains::record);
+        let mine: Vec<LinkRecord> = mine.collect::<Result<_>>()?;
         let read = mine.last().map_or(0, |l| l.read_version);
         // A chain run under another `limit=` read another input: it restarts at link 0.
         let changes = match c.kind {
@@ -213,7 +210,7 @@ pub(crate) async fn returned(
 }
 
 /// The `limit=` job `job` ran under.
-async fn limit(catalog: &Catalog, job: fg_model::ids::JobId) -> Result<Option<u64>> {
+pub(crate) async fn limit(catalog: &Catalog, job: fg_model::ids::JobId) -> Result<Option<u64>> {
     let options = catalog.job(job).await?.map(|j| j.options).unwrap_or_default();
     Ok(serde_json::from_str::<fg_model::rpc::RunOptions>(&options).ok().and_then(|o| o.limit))
 }

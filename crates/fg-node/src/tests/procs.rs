@@ -165,15 +165,3 @@ async fn starting_slots_start_their_workers_in_the_background() {
     assert_eq!(back.iter().map(|w| w.1).collect::<Vec<_>>(), [true, true], "release waits for them");
     futures::future::join_all(back.into_iter().map(|w| w.0.kill())).await;
 }
-
-#[tokio::test]
-async fn dropped_slots_give_their_idle_workers_to_the_pool() {
-    let procs = Arc::new(procs(Duration::from_secs(60)));
-    let w = procs.take("t").await.unwrap();
-    let pid = w.pid();
-    let start: Start = Box::new(|| Box::pin(async { Err(Error::Invalid("no respawn here".into())) }));
-    drop(Slots::start(vec![w], start).pooled(procs.clone(), Arc::default()));
-    let again = procs.take("t").await.unwrap();
-    assert_eq!(again.pid(), pid, "the next lease takes the idle worker");
-    again.kill().await;
-}

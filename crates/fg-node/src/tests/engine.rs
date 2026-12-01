@@ -126,7 +126,8 @@ async fn deletes_queue_behind_inflight_batches() {
 #[tokio::test]
 async fn hits_are_never_reemitted() {
     let ((mut st, input), store) = (rows(&[(5, 0, 1), (5, 1, 2)]), store());
-    let keys = crate::stamp::cell_keys(&st.op.op_key, &st.constants, &st.params, &input).unwrap();
+    let keys = crate::stamp::cell_keys(&st.op.op_key, &st.constants, &st.params, &input, &Default::default())
+        .unwrap();
     let mut w = fg_store::cellrun_io::CellWriter::new("y", st.op.op_key);
     w.push(FileId(4), &[0], &keys[..1], &[], Arc::new(Int64Array::from(vec![2]))).unwrap();
     let run = w.round().unwrap().pop().unwrap();

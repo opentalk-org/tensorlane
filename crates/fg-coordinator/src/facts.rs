@@ -227,6 +227,16 @@ pub async fn lance(
 }
 
 /// The op keys of the columns and rows a lease writes: cell runs and stored chains are found by op key.
+/// The op a node runs, if it runs one.
+pub(crate) fn op_spec(n: &Node) -> Option<&fg_logic::ir::OpSpec> {
+    match n {
+        Node::Column { op, .. } | Node::Value { op, .. } | Node::Rows { op, .. } | Node::Actor { op, .. } => {
+            Some(op)
+        }
+        Node::Writer { .. } | Node::View { .. } => None,
+    }
+}
+
 pub fn op_keys(graph: &GraphSpec, names: &[Name]) -> Vec<Key> {
     let op = |n: &Name| match graph.nodes.get(n)? {
         Node::Column { op, .. } | Node::Rows { op, .. } => Some(op.op_key),
@@ -339,10 +349,7 @@ pub fn live_inputs(
         n.streams().into_iter().chain(over)
     });
     // A view reads the tables its SQL names: an output of this job is followed from its writer.
-    let views = names.iter().filter_map(|n| match n {
-        Name::View(v) => plan.views.get(v),
-        _ => None,
-    });
+    let views = names.iter().filter_map(|n| if let Name::View(v) = n { plan.views.get(v) } else { None });
     let copied = names.iter().filter_map(|n| match n {
         Name::Writer { source, .. } => Some(source.as_str()),
         _ => None,
@@ -384,12 +391,7 @@ pub fn writes(lease: &Lease) -> Vec<TableId> {
 
 /// A lease's environment: the job's bundle and lock, and the workers that list one of its ops.
 pub fn env(graph: &GraphSpec, names: &[Name], submit: &Submit) -> Env {
-    let op = |n: &Name| match graph.nodes.get(n)? {
-        Node::Column { op, .. } | Node::Value { op, .. } | Node::Rows { op, .. } | Node::Actor { op, .. } => {
-            Some(op.name.as_str())
-        }
-        Node::Writer { .. } | Node::View { .. } => None,
-    };
+    let op = |n: &Name| Some(op_spec(graph.nodes.get(n)?)?.name.as_str());
     let ops: Vec<&str> = names.iter().filter_map(op).collect();
     let runs = |w: &&WorkerDef| w.ops.iter().any(|l| ops.contains(&l.op.as_str()));
     let workers = submit.workers.iter().filter(runs).cloned().collect();

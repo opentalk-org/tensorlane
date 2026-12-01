@@ -1,7 +1,11 @@
 import dataclasses
 from collections.abc import Iterator
 
+import pytest
+
 import fieldgraph as fg
+
+RUNNING: list = []
 
 
 def double(x: int) -> int:
@@ -53,8 +57,14 @@ def inner(t):
     return out
 
 
+@pytest.fixture(autouse=True)
+def _running(p):
+    RUNNING[:] = [p]
+
+
 def p_of(t: fg.Table):
-    return t._project
+    """The project the graphs here make their tables on: the running test's (a table holds no Project)."""
+    return RUNNING[0]
 
 
 @fg.graph

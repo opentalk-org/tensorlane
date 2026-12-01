@@ -55,7 +55,9 @@ def package(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def native(monkeypatch):
-    """`fieldgraph._native`, or a stand-in holding `PlanningError` where the extension is not built."""
-    fake = types.SimpleNamespace(PlanningError=type("PlanningError", (ValueError,), {}))
+    """`fieldgraph._native`, or a stand-in holding `PlanningError` and a `view_reads_itself` that finds
+    no self-read, where the extension is not loaded."""
+    error = type("PlanningError", (ValueError,), {})
+    fake = types.SimpleNamespace(PlanningError=error, view_reads_itself=lambda name, sql, params: False)
     monkeypatch.setitem(sys.modules, "fieldgraph._native", sys.modules.get("fieldgraph._native", fake))
     return sys.modules["fieldgraph._native"]

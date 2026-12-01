@@ -48,7 +48,7 @@ One helper per level. Nothing else defines fixtures.
 | `tests/robust_shapes.py` | Python integration | 359 | every op shape as module source over a row function `g` (`source`, `load`, `build(p, t, n, **opts)`), the `Out`/`Calls` readers, value and callable-form tables and the fresh-interpreter runner of `tests/test_robustness.py` |
 | `tests/programs.py` | Python integration | 289 | random programs for the behaviour categories (literal table, 1→1, batch, expand, stream, value, views, joins) that print as runnable scripts; their plain-Python oracle and SQL readers; `Projects` (a new project per Hypothesis example in the test's mode); `bounded(n)` fixed-seed settings with a shrink time cap; ops that log their pid and hold at a chosen input |
 | `crates/fg-testkit` (dev-dependency, depends on `fg-model` only) | Rust unit and integration | 277 | `FaultStore` (an `object_store` wrapper that counts bytes and requests by kind — GET, HEAD, PUT including multipart parts, LIST, DELETE — and can fail, report not-found, block or delay by path prefix, deletes included); `FakeClock`; `eventually(deadline, cond)`; temporary store roots; `cases!` table macro; `mvp(n)`, the `FG_MVP` gate of the Python `mvp(n)` mark |
-| `python/tests/conftest.py` | Python unit | 61 | a fake lockfile and a tmp package tree for the code walker; golden key vectors shared with `fg-logic`; autouse `native`: `fieldgraph._native`, or a stand-in with `PlanningError` when unbuilt |
+| `python/tests/conftest.py` | Python unit | 63 | a fake lockfile and a tmp package tree for the code walker; golden key vectors shared with `fg-logic`; autouse `native`: `fieldgraph._native`, or a stand-in with `PlanningError` and `view_reads_itself` when not loaded |
 | `benches/speed/_kit.py` | Speed | 191 | 150 ms latency proxy (netem when `CAP_NET_ADMIN`, otherwise a userspace TCP proxy); floor measurement (raw TCP, raw PUT, memcpy, plain-script baseline); RTT counting from elapsed time ÷ 150 ms; result record with assumptions |
 
 ## MVP 1 — Local core
@@ -331,7 +331,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_view_is_its_canonical_statement` — a view's SQL with params bound, parsed and rendered back: whitespace, comments and keyword case give the same text; names stay as written; two statements fail.
 - `rewrite_versions_and_params` — table: numeric, `job-`, `call-` and tag versions; `:name` and positional params as literals; the versions a query pins (what GC keeps for a stored view); placeholders never inside strings, comments or array slices; a quote in a version is escaped; non-queries are rejected naming the statement; `information_schema` plans; `*` hides system columns over joins in parentheses, `UNNEST`, unaliased subqueries, `public.t`, `datafusion.public.t`, quoted and unquoted mixed-case names (R1-13).
 - `a_blob_column_reads_as_its_hash` (MVP 2) — a client's SQL result shows a blob column as its content hash (null stays null); other columns pass untouched.
-- `an_ordered_scan_reads_its_fragments_concurrently` — with every GET delayed one round trip, `SELECT b ... ORDER BY _pos` over three 16 MiB fragments takes no more round trips in a row than over one 48 MiB fragment: fragments open and read concurrently.
+- `an_ordered_scan_reads_its_fragments_concurrently_and_merges_them_without_copying` — the plan of `ORDER BY _pos` over three in-order fragments has no sort or merge node; fragments interleaved and out of order in `_pos` read back sorted; with every GET delayed one round trip, the 3-fragment scan takes no more round trips in a row than the 1-fragment one.
 
 `crates/fg-store/src/tests/functions.rs` — **38 lines**
 - `extra_functions` — table: `map_concat`, `any_value`, an IN-subquery inside CASE, `array_has` over an all-null list, and JSON `->`/`->>` on string columns.
@@ -384,12 +384,13 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `literal_sync_streams_its_frames_against_the_table` (R1-6) — a literal sent in frames is compared with the table in `_pos` order: frames equal to it are dropped and nothing is held; from the first difference each frame's rows are written as they come, the old rows they cover are held, and those past the literal's end are only addresses; unchanged makes no version, a longer literal appends, an empty one deletes every row.
 - `a_literal_repeating_an_id_in_its_last_frame_is_refused` — no `_id` set is held: a repeat in the last frame of a new table is found in the key-map run of a fragment already written (nothing commits); in a stored table, a repeat of a row kept before the first difference is found through the table's key map (no version); a row moved later is no repeat; a redefinition with a column's type changed retypes it.
 
-`crates/fg-coordinator/src/tests/jobs.rs` — **109 lines**
+`crates/fg-coordinator/src/tests/jobs.rs` — **124 lines**
 - `a_row_or_value_op_has_a_progress_row` — a job of a row (stream, 1→N) or value op has a `Job.progress` row for it, counting the rows its parts make; only column ops had one.
 - `job_state_machine` — table: queued → running → succeeded, partial, failed or cancelled; every row of an op failing gives failed; a bundle or end record that cannot be stored gives failed, and `wait` says so; there is no `cancelling` state.
+- `a_live_reader_is_granted_before_its_writer` — a job's lease groups go out with every live reader of a table before its writers (`edges::readers_first`), so a writer's lease names all its followers and pushes no row to nobody.
 - `each_gen_gets_fresh_system_blocks` — a lease names `fg.errors` and `fg.calls` and a block of each per gen (`Lease::system`), so the records nodes write never repeat a position.
 
-`crates/fg-node/src/tests/engine.rs` — **384 lines**
+`crates/fg-node/src/tests/engine.rs` — **385 lines**
 - `calls_complete_in_seq_order` — out-of-order finishes are released in seq order.
 - `deletes_queue_behind_inflight_batches` (§4 #5) — a delete arriving mid-batch is applied after that batch, in one FIFO.
 - `hits_are_never_reemitted` — a producer's hits never re-enter downstream edges as rows; a `Mark::Hits` notice names each hit row and its cell run.
@@ -398,7 +399,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_lease_writing_two_tables_routes_rows_and_publishes_their_parts_together` (R29) — a member's rows reach the member reading them and its own table's followers before any part is acked; each publish sends one part per table, each depending on the other's files.
 - `a_slow_row_holds_back_only_its_slice` — an input batch runs in slices of one call each; the slices ahead of a slow row go out before it ends.
 
-`crates/fg-node/src/tests/cell.rs` — **359 lines**
+`crates/fg-node/src/tests/cell.rs` — **363 lines**
 - `one_to_one_is_one_to_n_with_n_1` — the sink writes at the parent's address.
 - `coverage_before_probe` — covered fragments are skipped before any probe.
 - `a_hit_no_one_in_the_lease_reads_is_a_reference_never_read` — with no reader of its values in the lease, a hit is a null of its run's type, its cell a reference, and its run is never read.
@@ -416,13 +417,15 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `parts_are_identified_by_gen_table_seq_only` (§4 #35) — resending with other batch boundaries is the same part.
 - `a_checkpoint_publishes_before_its_put_lands` (O-R9) — its pack is pending in the part; `Landed` follows the PUT.
 - `the_files_of_one_part_upload_in_parallel_and_join_it_at_publish` — `rows`, `write` and `write_errors` return while their PUTs run; the part names them in write order.
+- `an_interval_publish_returns_while_its_puts_run_and_its_part_follows_them` — an Interval publish under a blocked PUT returns at once; its part goes out only once the PUT lands.
 - `records_of_the_publishers_own_table_are_its_files` (K9) — call records go out as ordinary files of the lease's `fg.calls` part, not as `errors`.
 
-`crates/fg-node/src/tests/stamp.rs` — **80 lines**
+`crates/fg-node/src/tests/stamp.rs` — **94 lines**
 - `arguments_are_one_column_per_parameter_and_constants_key_the_cell` — K10 argument batch; constants enter every cell key.
 - `a_class_op_calls_run_on_its_init_instance` — a class op (`OpSpec.init`) has one `Init` row keyed by its op key, and its calls name it; a function has none.
 - `children_get_ids_positions_parents_and_stamps` — `key=` else parent `_id/i`; `_pos = P++[i]`; `__fg_h`.
 - `arguments_keep_the_codec_tag_of_their_column` — an argument, alone or in a template, keeps its column's field metadata (`fg` tag), so dataclasses and arrays reach the op as themselves.
+- `a_generators_records_carry_their_type_for_table_of` — a yield whose batch carries `fg.type` gets the `__fg_type` column `Table.of` selects; an untagged one gets none.
 
 `crates/fg-node/src/tests/records.rs` — **134 lines**
 - `call_records_carry_op_key_status_and_constant_args` — one `fg.calls` record per call attempt with op, op key, status and rows; `args` holds the stage's constants as text, decoded once; `worker_s` and `gpu_seconds` come from the worker's `Stats`, null for a failed attempt.
@@ -529,7 +532,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `dial_falls_back_to_relay` — with the direct route blocked, the stream goes through the coordinator relay with the same semantics.
 - `peer_token_is_the_certificate_else_the_hello` — the listener's peer token is the client certificate's CN, else the `FG_TOKEN` the hello carries, else none.
 
-`crates/fg-embed/tests/fencing.rs` — **262 lines** (several nodes in one process; carriers cut by the test; a view `u` over `t.y` is the downstream stage)
+`crates/fg-embed/tests/fencing.rs` — **264 lines** (several nodes in one process; carriers cut by the test; a view `u` over `t.y` is the downstream stage)
 - `readdressable_consumer_is_not_fenced_and_skips_read_positions` (§4 #37) — a consumer of a lost per-row producer keeps running, and the relet's recompute fills its address deps.
 - `relet_feed_redelivers_uncommitted_rows` (§4 #46) — the new holder reads committed rows to V, follows notices past the old high-water, and receives every row the predecessor had uncommitted.
 - `relet_waits_until_the_fenced_gen_has_no_pending_parts` — no relet while the old gen's parts can still close.
@@ -601,7 +604,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `an_end_counts_only_once_the_worker_read_past_its_rows` — a checkpoint right after the last row leaves the input's end to the next link.
 - `workers_read_column_values_and_table_records` — a column stream sends its values as `value`; a table stream its records without `_pos`, `__fg_*` and `_rowaddr`.
 
-`crates/fg-node/src/tests/feed.rs` — **335 lines**
+`crates/fg-node/src/tests/feed.rs` — **334 lines**
 - `feed_reads_committed_then_live_overlaying_cells_at_or_below_cursor` — a row read committed takes the cells its live writer sends for it (core-model §5); no position is read twice across the switch.
 - `a_read_row_waits_until_its_writers_pass_it` — no committed row goes on before every writer of the edge passed its position or ended; a NULL a writer sends leaves the read value.
 - `a_read_row_waits_for_a_writer_granted_after_the_reader` — a live edge with no writer listed yet holds its committed rows until a writer announced by `Push` passes them.
@@ -610,7 +613,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `a_read_row_takes_a_cell_its_writer_found_in_a_cache_run` — a writer's `Mark::Hits` notice names a hit row and its cell run; the held row reads its value from the run, and the notice goes no further.
 - `a_writer_voiding_read_rows_sends_them_again_after_its_void` — a writer re-copying its rows voids the held committed rows, then sends them anew at or below the cursor: the reader gets the void, then the new rows, never the voided ones.
 - `relet_feed_follows_notices_to_the_old_high_water` — the switch to the live tail waits for each producer's committed high-water.
-- `chain_calls_key_by_their_streams_and_constants` — a source or stream call's spec, kind and call key from the lease IR; with `count=N` (`WorkerDef.count`), the lease's region rank r runs as chain `bucket_key(group_key(call, N), r)`.
+- `chain_calls_key_by_their_streams_and_constants` — a source or stream call's spec, kind and call key from the lease IR; with `count=N` (`WorkerDef.count`), one lease runs all N ranks under `group_key(call, N)`; rank r's chain is `bucket_key` of it and r.
 
 `crates/fg-node/src/tests/inbox.rs` — **144 lines**
 - `a_live_input_never_holds_its_writers_back_and_spills_past_its_credit` — a live input takes every message at once whoever reads it, keeps the credit in memory, spills the rest to the lease's temporary directory, reads it back in order, and removes the spill; `Ended` reaches every input.
@@ -727,7 +730,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `limited_rerun_keeps_its_columns_and_a_full_run_reuses_hits` — per-row hits are reused; a whole-sample call is not a hit.
 - `cell_computed_on_a_slice_hits_for_the_full_table` — a cell computed through a view or limit is a hit for the full table.
 
-`tests/test_graphs.py` — **132 lines**
+`tests/test_graphs.py` — **142 lines**
 - `graph_output_runs_only_the_inner_steps_it_reads` — one branch, or one nested graph's output, runs only its chain.
 - `graph_returns_dicts_and_tuples_and_is_one_box` — `fg.ops` records the graph, and inner steps that changed recompute.
 - `op_in_a_graph_and_as_a_column_runs_once_per_row` — one cell per row across both uses.
@@ -794,7 +797,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `early_cutoff_rekeys_from_state_digests` — a recomputed link with an equal state digest makes the next unchanged link hit; with a different digest every later link misses; `by=` never cuts off.
 - `link_keys_and_input_digests` — the link key hashes the op key, the previous state digest and the input digest; the input digest covers stamps, cell keys, producer tags, `End` and `limit=`; stamps follow the §2 rules per writer and survive compaction.
 
-`crates/fg-coordinator/src/tests/chains.rs` — **201 lines**
+`crates/fg-coordinator/src/tests/chains.rs` — **202 lines**
 - `a_warm_rerun_of_a_returned_stream_makes_no_lease` — a stream whose chains returned after reading their inputs at today's heads is a hit (streaming.md): the rerun makes no lease and no store request; an input read at an older version, or a run under another `limit=`, runs it, starting its chains at link 0.
 - `a_rerun_starts_its_stored_chains_where_they_stopped` (R24) — a round stores a part's chains and links; a rerun's lease carries each stored chain of its ops with its block, `from` (after the last link of a returned chain), every stored link and `state_at` of each checkpoint.
 - `a_code_change_supersedes_the_old_keys_chains_rank_groups_too` — a lease of an op under a new key lists, in `LeaseState.stale`, the stored chains (rank group chains too) of the same op name under the old key with their rows.
@@ -962,9 +965,10 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 - `a_dead_rank_fails_its_lease_so_the_group_is_relet_even_when_idle` — a rank's process dying while no call is in flight ends its lease `Transient`, without a restart in the lease.
 - `a_rank_above_zero_runs_each_call_and_logs_nothing` — rank 1 answers each call; its sink gets no rows or records.
 
-`crates/fg-coordinator/src/tests/groups.rs` — **176 lines**
+`crates/fg-coordinator/src/tests/groups.rs` — **189 lines**
 - `count_n_grants_all_slots_or_none` — with N−1 free slots nothing starts; blocks for all ranks come with the grant.
 - `count_member_fences_its_group` — fencing one rank fences all N.
+- `a_rows_group_lease_keeps_a_block_per_rank` — a rows group's one lease takes N fresh blocks at each relet.
 - `steals_spread_to_a_joining_node_and_empty_a_removed_one` — an idle node that joins takes half of a fragment-partitioned lease by steal (not a fence); `cluster rm` stops leasing to the node and steals what it holds, which goes out under new gens.
 - `scale_and_drain` — `fg worker scale` sends each node that runs the worker its new count and refuses a worker no node runs; `cluster rm` sends the node `Drain` and leases nothing more to it (the node drains its newest processes: `live_scaling_grows_slots_and_drains_the_newest`). The removed node's certificate stops admitting it and the token it joined with is revoked (`Fleet::forget`; `a_removed_node_cannot_join_again`).
 

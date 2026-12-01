@@ -1,5 +1,5 @@
 //! The one table provider of SQL, `scan` and `get`: a table version's fragments, one partition each
-//! in `_pos` order, with each computed column overlaid from its cell runs. Per offset the newest run
+//! or with `_pos` one merged in order (`Merged`), with each computed column overlaid from its cell runs. Per offset the newest run
 //! under the recipe's key set wins (`fg_logic::order::overlay`); a failed cell, a run under another
 //! key or no run reads as null. A partition reads its columns' cell runs and its data in parallel.
 //! `col = …`, `col IN (…)` and comparison filters on `_id` or an `index=` column are pushed down (`index::hits`):
@@ -200,6 +200,13 @@ impl OverlayTable {
             fields.push(field.with_nullable(true));
             recipes.push(Recipe { column, keys });
         }
+        // A table's own recipe shadows a stored column of its name (a copy's computed source column).
+        let mut at = 0;
+        fields.retain(|f| {
+            at += 1;
+            at > data || !recipes.iter().any(|r| &r.column == f.name())
+        });
+        let data = data - (at - fields.len());
         fields.push(Field::new(JOB, DataType::Utf8, true));
         let schema = Arc::new(Schema::new(fields));
         let (store, files) = (store.clone(), Arc::new(files));
@@ -378,8 +385,8 @@ impl TableProvider for OverlayTable {
             LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(Column::new("_pos", i)))])
         });
         let parts: Vec<Arc<dyn PartitionStream>> = match pos {
-            Some(pos) if parts.len() > 1 => vec![Arc::new(Merged { parts, pos })],
-            _ => parts.into_iter().map(|p| Arc::new(p) as _).collect(),
+            Some(_) => vec![Arc::new(Merged(parts, pos))],
+            None => parts.into_iter().map(|p| Arc::new(Merged(vec![p], None)) as _).collect(),
         };
         Ok(Arc::new(StreamingTableExec::try_new(schema, parts, None, ordering, false, limit)?))
     }

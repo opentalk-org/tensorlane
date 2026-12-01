@@ -183,11 +183,8 @@ pub(crate) async fn define_writer(
 /// its writer rows (its rank is never reused).
 pub(crate) async fn drop_writers(cx: &crate::edits::Ctx<'_>, source: &str) -> Result<()> {
     use futures::TryStreamExt;
-    let q = fg_model::record::Query {
-        filter: Some("source = $1 AND dropped IS NULL".into()),
-        binds: vec![source.into()],
-        ..Default::default()
-    };
+    let (filter, binds) = (Some("source = $1 AND dropped IS NULL".into()), vec![source.into()]);
+    let q = fg_model::record::Query { filter, binds, ..Default::default() };
     for mut w in cx.catalog.rows::<Writer>(q).await? {
         let mut deletes = vec![];
         let mut rows = fg_store::tables::addressed(cx.store, cx.catalog, w.table_id).await?;
@@ -201,9 +198,7 @@ pub(crate) async fn drop_writers(cx: &crate::edits::Ctx<'_>, source: &str) -> Re
             deletes.extend(ours.map(|(_, a)| fg_model::ids::RowAddr::new(FileId(a >> 32), *a as u32)));
         }
         let change = fg_store::tables::Change { table: w.table_id, files: vec![], deletes, job: None };
-        let t = [change.table].into();
-        crate::blocks::commit_round(cx.store, cx.catalog, cx.blocks, &[change], Default::default(), &t)
-            .await?;
+        crate::edits::commit(cx, change).await?;
         w.dropped = Some(crate::jobs::now());
         cx.catalog.put(&[w]).await?;
     }

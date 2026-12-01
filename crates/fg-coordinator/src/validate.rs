@@ -10,8 +10,8 @@
 //! leaves the later part and its stream's rest for the next round.
 
 use crate::intake::{Pending, StreamId, Taken};
-use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt32Type, UInt64Type};
+use arrow_array::{RecordBatch, cast::AsArray};
 use arrow_schema::{Field, Schema};
 use fg_logic::commit::{self, Fail, Side, Verdict};
 use fg_model::formats::Row;
@@ -201,8 +201,8 @@ fn types(parts: &[(JobId, &Part)], stored: &Stored) -> Vec<(JobId, String)> {
 pub(crate) async fn typed(
     cx: &crate::edits::Ctx<'_>,
     (t, table): (TableId, &str),
-    rows: &arrow_array::RecordBatch,
-) -> Result<arrow_array::RecordBatch> {
+    rows: &RecordBatch,
+) -> Result<RecordBatch> {
     let (store, catalog) = (cx.store, cx.catalog);
     if catalog.head(t).await?.is_none() {
         return Ok(rows.clone());
@@ -239,7 +239,7 @@ pub(crate) async fn typed(
         fields.push(std::sync::Arc::new(f.as_ref().clone().with_data_type(have.clone())));
     }
     let schema = Schema::new_with_metadata(fields, rows.schema().metadata().clone());
-    Ok(arrow_array::RecordBatch::try_new(std::sync::Arc::new(schema), columns)?)
+    Ok(RecordBatch::try_new(std::sync::Arc::new(schema), columns)?)
 }
 
 /// Gives each all-null stored column that `rows` bring values for their type (with its metadata, such
@@ -265,12 +265,7 @@ async fn retype_nulls(
 
 /// Widens each stored column that `rows` bring a wider type for (an int column given a float), one
 /// version each; whether it did.
-async fn widen(
-    cx: &crate::edits::Ctx<'_>,
-    t: TableId,
-    stored: &Schema,
-    rows: &arrow_array::RecordBatch,
-) -> Result<bool> {
+async fn widen(cx: &crate::edits::Ctx<'_>, t: TableId, stored: &Schema, rows: &RecordBatch) -> Result<bool> {
     let mut done = false;
     for f in rows.schema().fields() {
         let Ok(have) = stored.field_with_name(f.name()) else { continue };

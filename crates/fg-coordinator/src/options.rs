@@ -3,14 +3,16 @@
 //! and what 1→N ops expanded: `coverage(input, fragment, <Rows name>)` with `files_read =
 //! v<Lance version>`, so an unchanged rerun of an expansion makes no lease.
 
-use arrow_array::cast::AsArray;
+use crate::jobs::{ControlError, Target};
+use arrow_array::{RecordBatch, cast::AsArray};
 use fg_logic::ir::OpSpec;
 use fg_logic::ir::{GraphSpec, Name, Node};
 use fg_model::Result;
 use fg_model::fleet::ValueRow;
 use fg_model::ids::{FileId, JobId, Key, TableId};
+use fg_model::lease::LeaseOptions;
 use fg_model::part::ValueAt;
-use fg_model::record::{Coverage, TableKind};
+use fg_model::record::{Coverage, Query, Recipe, TableKind};
 use fg_model::rpc::RunOptions;
 use fg_model::rpc::SliceRows;
 use fg_model::rpc::Submit;
@@ -23,7 +25,7 @@ pub(crate) async fn lease_options(
     (store, catalog, t, run): (&Store, &Catalog, TableId, &RunOptions),
     graph: &GraphSpec,
     names: &[Name],
-) -> Result<fg_model::lease::LeaseOptions> {
+) -> Result<LeaseOptions> {
     let slice = slices(store, catalog, &run.slices, graph, names).await?;
     let refresh = names.iter().filter_map(|n| op_of(graph, n));
     let refresh = refresh.filter(|op| run.refresh.contains(&op.name)).map(|op| op.op_key).collect();
@@ -37,16 +39,7 @@ pub(crate) async fn lease_options(
         _ => None,
     });
     let only = only.collect();
-    Ok(fg_model::lease::LeaseOptions {
-        follow,
-        limit,
-        slice,
-        only,
-        index,
-        refresh,
-        disk_cache,
-        ..Default::default()
-    })
+    Ok(LeaseOptions { follow, limit, slice, only, index, refresh, disk_cache, ..Default::default() })
 }
 
 /// Records `keep=`: the new key of each kept op keeps the key that last wrote its output
@@ -85,7 +78,7 @@ async fn slices(
     for name in names {
         let Some(op) = op_of(graph, name) else { continue };
         for slice in slices.iter().filter(|s| s.op == op.name) {
-            let params = crate::control::params(&slice.params)?;
+            let params = fg_store::sql::Params::from_json(&slice.params)?;
             let batches = fg_store::sql::query_with(store, catalog, &slice.sql, &params).await?;
             let mut values = vec![];
             for b in batches.iter().filter(|b| b.num_columns() > 0) {
@@ -175,15 +168,9 @@ pub(crate) async fn unchanged(
 
 /// Whether column `r` (of a table at `head`) was computed by `limit=` runs only: its recipe's job
 /// ran with a limit, and some live fragment lacks the column's coverage.
-pub(crate) async fn sampled(
-    catalog: &Catalog,
-    r: &fg_model::record::Recipe,
-    head: Option<u64>,
-) -> Result<bool> {
+pub(crate) async fn sampled(catalog: &Catalog, r: &Recipe, head: Option<u64>) -> Result<bool> {
     let (Some(job), Some(head)) = (r.job, head) else { return Ok(false) };
-    let options = catalog.job(job).await?.map(|j| j.options).unwrap_or_default();
-    let limited = serde_json::from_str::<RunOptions>(&options).is_ok_and(|o| o.limit.is_some());
-    if !limited {
+    if crate::resume::limit(catalog, job).await?.is_none() {
         return Ok(false);
     }
     let files = catalog.files(r.table_id, head).await?;
@@ -274,7 +261,7 @@ impl crate::Shared {
     pub(crate) async fn editable(
         &self,
         plan: &crate::facts::Plan,
-        targets: &[crate::jobs::Target],
+        targets: &[Target],
     ) -> Result<Vec<(TableId, u64)>> {
         let tables = self.catalog.tables().await?;
         let editable = |t: TableId| tables.iter().any(|x| x.id == t && x.kind == TableKind::Editable);
@@ -288,22 +275,14 @@ impl crate::Shared {
         match names.iter().find(|n| !matches!(n, Name::Column { .. } | Name::Value(_))) {
             Some(Name::View(_)) => self.catalog.table(table, TableKind::View).await,
             Some(_) => self.catalog.table(table, TableKind::Op).await,
-            None => self
-                .catalog
-                .table_id(table)
-                .await?
-                .ok_or_else(|| fg_model::Error::NotFound(format!("table {table:?}"))),
+            None => self.table(table).await,
         }
     }
 }
 
 impl crate::Shared {
     /// Claims the columns `job` defines; a running job defining one with other code refuses it.
-    pub(crate) fn claim(
-        &self,
-        job: JobId,
-        targets: &[crate::jobs::Target],
-    ) -> Result<(), crate::jobs::ControlError> {
+    pub(crate) fn claim(&self, job: JobId, targets: &[Target]) -> Result<(), ControlError> {
         let mut claims = self.claims.lock().unwrap();
         let all = || targets.iter().flat_map(|t| std::iter::once(t).chain(&t.also));
         for t in all() {
@@ -312,7 +291,7 @@ impl crate::Shared {
                     && k != key
                 {
                     let column = format!("{}.{column}", t.table);
-                    return Err(crate::jobs::ControlError::RecipeConflict { column, job: *other });
+                    return Err(ControlError::RecipeConflict { column, job: *other });
                 }
             }
         }
@@ -327,17 +306,9 @@ impl crate::Shared {
 
 /// The stored value `name` (its last committed call), or the struct field `fields` selects in
 /// it, as one row with column `value`.
-pub(crate) async fn value(
-    s: &crate::Shared,
-    name: &str,
-    fields: &[String],
-) -> Result<arrow_array::RecordBatch> {
-    use AsArray;
-    let q = fg_model::record::Query {
-        filter: Some("name = ?".into()),
-        binds: vec![name.into()],
-        ..Default::default()
-    };
+pub(crate) async fn value(s: &crate::Shared, name: &str, fields: &[String]) -> Result<RecordBatch> {
+    use lance::deps::datafusion::arrow::ipc::reader::StreamReader;
+    let q = Query { filter: Some("name = ?".into()), binds: vec![name.into()], ..Default::default() };
     let rows = s.catalog.rows::<ValueRow>(q).await?;
     let row = rows.into_iter().next().ok_or_else(|| fg_model::Error::NotFound(format!("value {name}")))?;
     let bytes = match (row.inline, &row.blob) {
@@ -348,10 +319,7 @@ pub(crate) async fn value(
             fg_store::blobs::read(&s.store, span, 0..span.len).await?
         }
     };
-    let mut read = lance::deps::datafusion::arrow::ipc::reader::StreamReader::try_new(
-        std::io::Cursor::new(bytes),
-        None,
-    )?;
+    let mut read = StreamReader::try_new(std::io::Cursor::new(bytes), None)?;
     let batch = read.next().ok_or_else(|| fg_model::Error::Corrupt(format!("value {name}: no rows")))??;
     let mut value =
         batch.column_by_name("value").cloned().ok_or_else(|| fg_model::Error::Corrupt(name.into()))?;
@@ -359,7 +327,7 @@ pub(crate) async fn value(
         let field = value.as_struct_opt().and_then(|s| s.column_by_name(f)).cloned();
         value = field.ok_or_else(|| fg_model::Error::Invalid(format!("value {name} has no field {f}")))?;
     }
-    Ok(arrow_array::RecordBatch::try_from_iter([("value", value)])?)
+    Ok(RecordBatch::try_from_iter([("value", value)])?)
 }
 
 /// The catalog row of value record `v` a part of `job` names.

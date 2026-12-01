@@ -28,8 +28,10 @@ fn arguments_are_one_column_per_parameter_and_constants_key_the_cell() {
     assert_eq!(m.fields()[0].metadata()["fg.template"], "map");
     assert_eq!(m.column(0).as_primitive::<arrow_array::types::Int64Type>().values(), &[1, 3]);
     let op = Key([1; 16]);
-    let (a, b) =
-        (cell_keys(&op, &[1], &params, &batch).unwrap(), cell_keys(&op, &[2], &params, &batch).unwrap());
+    let (a, b) = (
+        cell_keys(&op, &[1], &params, &batch, &Default::default()).unwrap(),
+        cell_keys(&op, &[2], &params, &batch, &Default::default()).unwrap(),
+    );
     assert!(a.iter().zip(&b).all(|(a, b)| a != b), "constants enter every cell key");
     assert_ne!(a[0], a[1], "and so do the leaves");
     let bad = Param::Constant { hash: Key([5; 16]), value: String::new() };
@@ -77,4 +79,16 @@ fn arguments_keep_the_codec_tag_of_their_column() {
         args(&[("v".into(), col.clone()), ("l".into(), Param::List(vec![col]))], &batch, &[1]).unwrap();
     assert_eq!(args.schema().field(0).metadata(), &tag, "a column argument");
     assert_eq!(args.column(1).as_struct().fields()[0].metadata()["fg"], "tensor:numpy", "inside a template");
+}
+
+#[test]
+fn a_generators_records_carry_their_type_for_table_of() {
+    let x: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
+    let tagged = Schema::new(vec![Field::new("step", DataType::Int64, true)])
+        .with_metadata([("fg.type".to_string(), "record:m:Metric".to_string())].into());
+    let body = records(RecordBatch::try_new(Arc::new(tagged), vec![x.clone()]).unwrap()).unwrap();
+    let kind = body.column_by_name("__fg_type").expect("tagged").as_string::<i32>();
+    assert_eq!(kind.iter().collect::<Vec<_>>(), vec![Some("record:m:Metric"); 2]);
+    let plain = RecordBatch::try_from_iter([("step", x)]).unwrap();
+    assert!(records(plain).unwrap().column_by_name("__fg_type").is_none(), "only a tagged yield");
 }

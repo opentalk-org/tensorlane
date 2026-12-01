@@ -29,6 +29,19 @@ fn count_n_grants_all_slots_or_none() {
     let (offers, gpu) = ([(one.clone(), 0), (one, 0)], [w(3, 1.0)]);
     assert_eq!(place_all(&offers, &[(&gpu[..], Procs::One); 3], VERSION), None);
     assert_eq!(place_all(&offers, &[(&gpu[..], Procs::One); 2], VERSION).map(|p| p.len()), Some(2));
+    assert_eq!(place_all(&offers, &[(&gpu[..], Procs::Count)], VERSION), None, "a rows group's one lease");
+}
+
+#[tokio::test]
+async fn a_rows_group_lease_keeps_a_block_per_rank() {
+    let (c, _store) = coordinator().await;
+    run(&c).await;
+    let mut lease = c.0.fleet.lock().unwrap().waiting.pop_front().unwrap().remove(0);
+    lease.blocks = 0..3;
+    c.0.regen(&mut lease).await.unwrap();
+    let before = lease.blocks.clone();
+    c.0.regen(&mut lease).await.unwrap();
+    assert_eq!((world(&lease), lease.blocks.start >= before.end), (3, true), "a relet takes 3 fresh blocks");
 }
 
 #[tokio::test]

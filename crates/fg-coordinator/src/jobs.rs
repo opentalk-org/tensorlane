@@ -363,8 +363,11 @@ impl Shared {
             let options = crate::options::lease_options(options, &plan.graph, &names).await?;
             let n = crate::groups::size(&plan.graph, &names, &env.workers);
             let (op_keys, ticket) = (facts::op_keys(&plan.graph, &names), crate::chains::ticket(&names));
+            // A rows op's ranks share one lease, a block each; an actor's are a lease each.
+            let leases = if ticket.is_some() { n } else { 1 };
             let ir = LeaseIr { graph: plan.graph.clone(), run: names, read: vec![] }.encode();
             let mut lease = Lease::new(job, fg_model::ids::GenId(0), t, Work::Graph(ir), 0..0);
+            lease.blocks = 0..(n / leases) as i64;
             let ids = self.regen(&mut lease).await?;
             (lease.heads, lease.region.session) = (heads.clone(), ticket);
             lease.lance = facts::lance(&self.catalog, &heads).await?;
@@ -376,7 +379,7 @@ impl Shared {
             lease.state.stale = crate::resume::stale(self, &lease, &op_keys).await?;
             lease.state.secrets = self.lease_secrets(&plan.graph).await?;
             lease.region.fragments = fragments.filter(|_| n == 1 && !submit.options.follow);
-            grants.push(self.ranks(lease, ids, n).await?);
+            grants.push(self.ranks(lease, ids, leases).await?);
         }
         if grants.is_empty() {
             (record.status, record.finished) = (JobState::Succeeded, Some(now()));
@@ -385,7 +388,7 @@ impl Shared {
         let ops = ops.map(|o| (fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Op(o)));
         let this = (fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Job(record.clone()));
         crate::blocks::defer(self, std::iter::once(this).chain(ops).collect()).await?;
-        Ok(grants)
+        Ok(crate::edges::readers_first(grants))
     }
 }
 

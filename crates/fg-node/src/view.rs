@@ -163,7 +163,8 @@ impl View {
                         "view input column {name} widens from {was} to {ty} after the view holds rows"
                     )));
                 }
-                *f = Arc::new(f.as_ref().clone().with_data_type(ty));
+                let tag = if f.metadata().is_empty() { new.metadata() } else { f.metadata() }.clone();
+                *f = Arc::new(f.as_ref().clone().with_data_type(ty).with_metadata(tag));
             }
         }
         if fields.iter().zip(had.fields()).all(|(a, b)| a == b) {

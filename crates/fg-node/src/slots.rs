@@ -1,7 +1,6 @@
 //! Worker calls (contracts §5.3, K2): a stage's `Slots` and one `CallStream` per call, each with
 //! its temporary directory (`tmpdir`). Live scaling (`fg worker scale`) grows a stage's slots to
-//! the node's target for its worker on the next call, and drains the newest beyond it. When the
-//! slots drop, their idle workers go back to the node's pool for the next lease of the same env.
+//! the node's target for its worker on the next call, and drains the newest beyond it.
 
 use crate::budget::Gate;
 use crate::procs::{CallStream, Procs, Shared, Worker};
@@ -347,29 +346,6 @@ impl<'a> Slots<'a> {
             match (&self.pool, up) {
                 (Some(procs), true) => procs.give(w),
                 _ => w.kill().await,
-            }
-        }
-    }
-}
-
-impl Drop for Slots<'_> {
-    /// Idle workers that work go back to the pool; the others are killed.
-    fn drop(&mut self) {
-        let (Some(procs), Ok(rt)) = (self.pool.take(), tokio::runtime::Handle::try_current()) else { return };
-        for cell in self.slots.get_mut().unwrap().drain(..) {
-            let (open, slot) = &*cell;
-            let Ok(mut s) = slot.try_lock() else { continue };
-            let up =
-                !s.lost.load(Relaxed) && s.down.is_none() && open.available_permits() == self.depth as usize;
-            let (procs, started) = (procs.clone(), s.starting.take());
-            match (s.worker.take(), up) {
-                (Some(w), true) => procs.give(w),
-                (Some(w), false) => drop(rt.spawn(w.kill())),
-                (None, _) => drop(rt.spawn(async move {
-                    if let Some(Ok(Ok(w))) = futures::future::OptionFuture::from(started).await {
-                        procs.give(w); // a worker still starting when the lease ended
-                    }
-                })),
             }
         }
     }

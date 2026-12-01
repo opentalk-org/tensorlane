@@ -27,6 +27,7 @@ use std::sync::Arc;
 /// The template metadata key of struct argument columns.
 const TEMPLATE: &str = "fg.template";
 const CONSTANT: &str = "fg.constant";
+const TYPE: &str = "fg.type";
 
 /// The column a `Column` or `Value` leaf reads, through its field path.
 /// The leaf's column with its field metadata (the codec's tag).
@@ -64,19 +65,9 @@ pub(crate) fn leaves<'a>(params: &'a [(String, Param)], out: &mut Vec<(&'a str, 
 pub(crate) type Known = HashMap<String, std::collections::BTreeMap<usize, fg_logic::commit::CellLoc>>;
 
 /// The cell key of each row of `batch`: the op key, the call-site constants and the hash of each
-/// leaf value.
+/// leaf value. A whole-column leaf takes a row's value key from `known`; a field of a value not
+/// read is an error, never the hash of the null that stands in for it.
 pub(crate) fn cell_keys(
-    op_key: &Key,
-    constants: &[u8],
-    params: &[(String, Param)],
-    batch: &RecordBatch,
-) -> Result<Vec<Key>> {
-    cell_keys_known(op_key, constants, params, batch, &Known::new())
-}
-
-/// `cell_keys`, where a whole-column leaf takes a row's value key from `known`; a field of a value
-/// not read is an error, never the hash of the null that stands in for it.
-pub(crate) fn cell_keys_known(
     op_key: &Key,
     constants: &[u8],
     params: &[(String, Param)],
@@ -266,7 +257,7 @@ impl Head {
     pub(crate) fn of(spec: &crate::expand::Spec, row: &RecordBatch) -> Result<Head> {
         let column =
             |c: &str| row.column_by_name(c).ok_or_else(|| Error::Invalid(format!("rows without {c}")));
-        let call = cell_keys(&spec.op.op_key, &spec.constants, &spec.params, row)?[0];
+        let call = cell_keys(&spec.op.op_key, &spec.constants, &spec.params, row, &Known::new())?[0];
         let id = lance::deps::datafusion::arrow::compute::cast(column("_id")?, &DataType::Utf8)?;
         let id = id.as_string::<i32>().value(0).to_owned();
         let pos = Pos::from_arrow(column("_pos")?.as_list::<i32>())?.remove(0);
@@ -326,12 +317,26 @@ pub(crate) fn mismatch(sent: &[Key], again: &[Key], from: usize) -> Option<usize
     sent.iter().skip(from).zip(again).position(|(a, b)| a != b).map(|i| from + i)
 }
 
-/// The records of a yield: the fields of a struct `value` column, else its columns.
+/// The records of a yield: the fields of a struct `value` column, else its columns (`typed`).
 pub(crate) fn records(body: RecordBatch) -> Result<RecordBatch> {
+    let kind = body.schema().metadata().get(TYPE).cloned();
     match (body.num_columns(), body.column_by_name("value").map(|v| v.data_type().is_nested())) {
-        (1, Some(true)) => Ok(RecordBatch::from(body.column(0).as_struct().clone())),
-        _ => Ok(body),
+        (1, Some(true)) => kinded(RecordBatch::from(body.column(0).as_struct().clone()), kind),
+        _ => kinded(body, kind),
     }
+}
+
+/// A yield with the `__fg_type` its `fg.type` metadata names: a generator's record type, which
+/// `Table.of` selects (K13).
+pub(crate) fn typed(body: RecordBatch) -> Result<RecordBatch> {
+    let kind = body.schema().metadata().get(TYPE).cloned();
+    kinded(body, kind)
+}
+
+fn kinded(body: RecordBatch, kind: Option<String>) -> Result<RecordBatch> {
+    let Some(kind) = kind else { return Ok(body) };
+    let kinds: ArrayRef = Arc::new(StringArray::from(vec![kind; body.num_rows()]));
+    with_column(&body, "__fg_type", Default::default(), kinds)
 }
 
 /// `args` with `__fg_seed`: each row's seed from its cell key, so a row op's call over several

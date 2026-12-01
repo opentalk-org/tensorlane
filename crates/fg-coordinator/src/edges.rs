@@ -4,7 +4,7 @@
 //! part's table)`, and every edge between those tables shows the sum (several edges can show one
 //! lease: do not add them up). Each round carries the rows of the jobs it commits parts of and a
 //! job's end carries all of its rows, zeros for a job that ran nothing, so they are as durable as
-//! the job's outputs.
+//! the job's outputs. The grant order of the job's leases follows its edges too (`readers_first`).
 
 use crate::facts::Plan;
 use crate::intake::{Pending, StreamId};
@@ -12,6 +12,7 @@ use crate::jobs::{Count, Target};
 use fg_model::fleet::Edge;
 use fg_model::ids::{JobId, TableId};
 use fg_model::part::{EdgeTime, Part};
+use fg_model::wire::Lease;
 use fg_store::reconcile::{CatalogEdit, PROJECT};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -132,4 +133,27 @@ impl crate::Shared {
         }
         out
     }
+}
+
+/// The job's lease groups, every live reader of a table before its writers: a writer's lease then
+/// names all its followers, so no row it pushes goes to nobody, and a reader granted first waits
+/// for its writers' `Push`. A loop component is one lease, so the order exists.
+pub(crate) fn readers_first<T>(mut groups: Vec<Vec<(Lease, T)>>) -> Vec<Vec<(Lease, T)>> {
+    let reads = |g: &[(Lease, T)]| -> BTreeSet<TableId> {
+        g.iter().flat_map(|l| &l.0.inputs).map(|i| i.table).collect()
+    };
+    let writes = |g: &[(Lease, T)]| -> BTreeSet<TableId> {
+        g.iter().flat_map(|l| crate::facts::writes(&l.0)).collect()
+    };
+    let mut out = Vec::with_capacity(groups.len());
+    while !groups.is_empty() {
+        // Next: a group whose tables no other group left reads.
+        let unread = |i: usize| {
+            let w = writes(&groups[i]);
+            groups.iter().enumerate().all(|(j, g)| j == i || reads(g).is_disjoint(&w))
+        };
+        let next = (0..groups.len()).find(|&i| unread(i)).unwrap_or(0);
+        out.push(groups.remove(next));
+    }
+    out
 }

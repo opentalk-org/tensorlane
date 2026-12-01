@@ -45,7 +45,8 @@ async fn a_rerun_starts_its_stored_chains_where_they_stopped() {
     let (_s, again) = lease(&n).await;
     let [start] = &again.state.chains[..] else { panic!("one stored chain: {:?}", again.state.chains) };
     assert_eq!((start.call_key, start.block, start.from, &start.links[..]), (call_key, 5, 2, &links[..]));
-    assert!(start.state_at.iter().all(Option::is_some), "every link's checkpoint is located");
+    let located = start.links.iter().zip(&start.state_at).all(|(l, at)| l.state.is_none() || at.is_some());
+    assert!(located, "every link's checkpoint is located");
 }
 
 #[tokio::test]

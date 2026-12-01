@@ -13,12 +13,12 @@
 //! - Rows are found through the `_id` key map, one page per run, and only they are read; a delete
 //!   reads none, needing only their addresses.
 
-use crate::blocks::{Blocks, IdGrant};
+use crate::blocks::{Blocks, IdGrant, commit_round};
 use arrow_array::cast::AsArray;
 use arrow_array::{RecordBatch, UInt32Array};
 use arrow_schema::Schema;
 use fg_model::ids::{FileId, GenId, RowAddr, TableId};
-use fg_model::record::TableKind;
+use fg_model::record::{Query, Recipe, TableKind};
 use fg_model::rpc::WriteGrant;
 use fg_model::{Error, Result};
 use fg_store::catalog::{Advance, Catalog, RoundRecord};
@@ -95,7 +95,7 @@ pub(crate) async fn reinsert(
     t: TableId,
     (rows, block, from): (&RecordBatch, i64, i64),
     (held, at): (&[RecordBatch], &Held),
-    recipes: &[fg_model::record::Recipe],
+    recipes: &[Recipe],
 ) -> Result<Reinsert> {
     let mut carry = vec![];
     for (j, id) in ids(rows)?.into_iter().enumerate() {
@@ -141,10 +141,14 @@ pub(crate) async fn schema_edit(
 ) -> Result<bool> {
     let Some(head) = catalog.head_row(t).await? else { return Ok(false) };
     let lance = Some(change(if head.lance == 0 { head.version } else { head.lance }).await?);
-    let (from, to, kind) = (Some(head.version), head.version + 1, fg_model::record::VersionKind::Edit);
-    let advance =
-        Advance { table: t, from, to, lance, kind, rows: 0, job: None, files: vec![], coverage: vec![] };
+    let advance = edit_advance(t, head.version, lance);
     catalog.commit(&RoundRecord { advances: vec![advance], ..Default::default() }).await.map(|()| true)
+}
+
+/// An Edit version of `t` after `head`, with no rows, at Lance version `lance` (`None`: unchanged).
+pub(crate) fn edit_advance(t: TableId, head: u64, lance: Option<u64>) -> Advance {
+    let (from, to, kind) = (Some(head), head + 1, fg_model::record::VersionKind::Edit);
+    Advance { table: t, from, to, lance, kind, rows: 0, job: None, files: vec![], coverage: vec![] }
 }
 
 /// The stored rows of `t` in `_pos` order, a batch at a time, with `_pos` and their addresses; `None` before
@@ -202,9 +206,7 @@ pub async fn update(cx: &Ctx<'_>, table: &str, id: &str, row: &RecordBatch) -> R
 /// Commits an edit as a round of its own.
 pub(crate) async fn commit(cx: &Ctx<'_>, change: Change) -> Result<()> {
     let t = [change.table].into();
-    crate::blocks::commit_round(cx.store, cx.catalog, cx.blocks, &[change], Default::default(), &t)
-        .await
-        .map(drop)
+    commit_round(cx.store, cx.catalog, cx.blocks, &[change], Default::default(), &t).await.map(drop)
 }
 
 pub async fn delete(cx: &Ctx<'_>, table: &str, ids: &[String]) -> Result<()> {
@@ -216,8 +218,7 @@ pub async fn delete(cx: &Ctx<'_>, table: &str, ids: &[String]) -> Result<()> {
         found(ids, &old)?;
         deletes = addrs(&old);
     }
-    let change = Change { table: t, files: vec![], deletes, job: None };
-    commit(cx, change).await
+    commit(cx, Change { table: t, files: vec![], deletes, job: None }).await
 }
 
 impl crate::Shared {
@@ -240,25 +241,11 @@ impl crate::Shared {
         job: fg_model::ids::JobId,
         op: Option<fg_model::fleet::Op>,
     ) -> Result<()> {
-        let q = fg_model::record::Query {
-            order: Some("defined DESC".into()),
-            limit: Some(1),
-            ..Default::default()
-        };
-        let last =
-            self.catalog.rows::<fg_model::record::Recipe>(q).await?.pop().map_or(0, |r| r.defined.0 + 1);
+        let q = Query { order: Some("defined DESC".into()), limit: Some(1), ..Default::default() };
+        let last = self.catalog.rows::<Recipe>(q).await?.pop().map_or(0, |r| r.defined.0 + 1);
         let defined = fg_model::record::Time(crate::jobs::now().0.max(last));
         let (column_name, args, job, removed) = (column.to_owned(), args.clone(), Some(job), None);
-        let row = fg_model::record::Recipe {
-            table_id: t,
-            column_name,
-            op_key,
-            job,
-            defined,
-            args,
-            recipe,
-            removed,
-        };
+        let row = Recipe { table_id: t, column_name, op_key, job, defined, args, recipe, removed };
         let edits = op.map(CatalogEdit::Op).into_iter().chain([CatalogEdit::Recipe(row)]);
         crate::blocks::defer(self, edits.map(|e| (t, e)).collect()).await
     }

@@ -210,8 +210,11 @@ impl crate::Shared {
     pub(crate) async fn regen(&self, lease: &mut fg_model::wire::Lease) -> Result<IdGrant> {
         let mut ids = IdGrant::default();
         (lease.generation, lease.ids) = (self.blocks.generation().await?, self.blocks.ids(&mut ids).await?);
-        let block = self.blocks.block(lease.table).await?;
-        (lease.blocks, lease.system) = (block..block + 1, self.system_blocks().await?);
+        // A rows rank group's lease keeps a block per rank (`groups::world`).
+        let n = crate::groups::world(lease);
+        let b = self.blocks.take(Counter::Block(lease.table), n as u64).await?;
+        let block = i64::try_from(b.start).expect("blocks stay below i64::MAX");
+        (lease.blocks, lease.system) = (block..block + n as i64, self.system_blocks().await?);
         Ok(ids)
     }
 

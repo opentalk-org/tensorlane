@@ -102,7 +102,8 @@ fn copy_graph() -> GraphSpec {
 async fn typed_table(p: &Embed, fragments: i64, n: i64) {
     table(p, 1, n).await;
     let job = p.run(&pid_graph()).await.unwrap();
-    assert_eq!(p.wait(&job).await.unwrap(), JobState::Succeeded);
+    let state = p.wait(&job).await.unwrap();
+    assert_eq!(state, JobState::Succeeded, "{:?}", texts(p, "SELECT message FROM fg.errors").await);
     for f in 1..fragments {
         p.rpc(Rpc::Append { table: "t".into() }, vec![rows(f * n, n)]).await.unwrap();
     }
@@ -250,9 +251,10 @@ async fn partitioned_zombie_cannot_feed_consumers() {
 async fn steal_is_not_a_fence() {
     let (_s, p) = open("steal_is_not_a_fence").await;
     table(&p, 4, 25).await;
-    // The idle node's beat asks the holder for half its fragments; both commit, nothing is fenced.
+    // A node with free workers asks the holder for half its fragments; both commit, nothing is fenced.
     let job = p.run(&pid_graph()).await.unwrap();
-    assert_eq!(p.wait(&job).await.unwrap(), JobState::Succeeded);
+    let state = p.wait(&job).await.unwrap();
+    assert_eq!(state, JobState::Succeeded, "{:?}", texts(&p, "SELECT message FROM fg.errors").await);
     let ys = texts(&p, "SELECT CAST(y AS VARCHAR) FROM t ORDER BY _pos").await;
     assert!(ys.len() == 100 && ys.iter().all(|y| y != "-"), "every row once: {ys:?}");
     let pids: std::collections::BTreeSet<&String> = ys.iter().collect();

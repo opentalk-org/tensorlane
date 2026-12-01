@@ -8,8 +8,7 @@ use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use fg_deps_dylib::fg_deps::bytes::Bytes;
 use fg_model::formats::{Span, blob_at};
-use fg_model::ids::FileId;
-use fg_model::ids::Pos;
+use fg_model::ids::{FileId, Pos, TableId};
 use fg_model::{Error, Result};
 use fg_store::blobs::PackWriter;
 use fg_store::reconcile::{CatalogEdit, PROJECT};
@@ -106,9 +105,7 @@ impl crate::Shared {
         let put = async {
             let mut pack = PackWriter::new(id);
             pack.push(fg_store::blobs::key(&hash)?, data);
-            let p = pack.finish(&self.store).await?;
-            let (size, tail_start, tail_end) = (p.size, p.tail.start, p.tail.end);
-            let row = fg_model::fleet::Pack { id, table_id: None, size, tail_start, tail_end, version: 0 };
+            let row = pack_row(None, &pack.finish(&self.store).await?);
             crate::blocks::defer(self, vec![(PROJECT, CatalogEdit::Pack(row))]).await
         };
         if let Err(e) = put.await {
@@ -315,4 +312,10 @@ pub(crate) fn stamped(rows: RecordBatch, block: i64, from: i64) -> Result<Record
 pub(crate) fn positions(rows: &RecordBatch) -> Result<Vec<Pos>> {
     let pos = rows.column_by_name("_pos").and_then(|p| p.as_list_opt::<i32>());
     Pos::from_arrow(pos.ok_or_else(|| Error::Corrupt("rows without _pos".into()))?)
+}
+
+/// The `packs` row of pack file `f` of `table_id` (`None`: a client blob's).
+pub(crate) fn pack_row(table_id: Option<TableId>, f: &fg_model::part::PackFile) -> fg_model::fleet::Pack {
+    let (id, size, tail_start, tail_end) = (f.id, f.size, f.tail.start, f.tail.end);
+    fg_model::fleet::Pack { id, table_id, size, tail_start, tail_end, version: 0 }
 }

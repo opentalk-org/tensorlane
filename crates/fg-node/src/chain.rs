@@ -233,7 +233,7 @@ impl Chain {
         // The stream's own system columns replace any a record passed through from its input.
         let own = |f: &Arc<Field>| {
             !(["_id", "_pos", "_cursor", "_rowaddr"].contains(&f.name().as_str())
-                || f.name().starts_with("__fg"))
+                || (f.name().starts_with("__fg") && f.name() != "__fg_type"))
         };
         let at: Vec<usize> = (0..body.num_columns()).filter(|i| own(&body.schema().fields()[*i])).collect();
         let body = body.project(&at)?;

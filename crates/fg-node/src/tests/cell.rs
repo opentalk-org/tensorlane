@@ -68,7 +68,7 @@ async fn coverage_before_probe() {
 #[tokio::test]
 async fn hits_are_references_to_the_run_holding_the_value() {
     let ((mut st, input), store) = (rows(&[(5, 0, 1), (5, 1, 2)]), store());
-    let keys = crate::stamp::cell_keys(&st.op.op_key, &st.constants, &st.params, &input).unwrap();
+    let keys = keys_of(&st, &input);
     let mut w = CellWriter::new("y", st.op.op_key);
     w.push(FileId(4), &[0], &keys[..1], &[], Arc::new(Int64Array::from(vec![2]))).unwrap();
     let run = w.round().unwrap().pop().unwrap();
@@ -86,7 +86,7 @@ async fn hits_are_references_to_the_run_holding_the_value() {
 #[tokio::test]
 async fn a_hit_no_one_in_the_lease_reads_is_a_reference_never_read() {
     let ((mut st, input), store) = (rows(&[(5, 0, 1)]), store());
-    let keys = crate::stamp::cell_keys(&st.op.op_key, &st.constants, &st.params, &input).unwrap();
+    let keys = keys_of(&st, &input);
     let mut w = CellWriter::new("y", st.op.op_key);
     w.push(FileId(4), &[0], &keys, &[], Arc::new(Int64Array::from(vec![2]))).unwrap();
     let run = w.round().unwrap().pop().unwrap();
@@ -108,7 +108,7 @@ async fn a_hit_no_one_in_the_lease_reads_is_a_reference_never_read() {
 async fn the_hit_cache_holds_runs_within_its_budget() {
     let ((mut st, input), store) = (rows(&[(5, 0, 1), (5, 1, 2)]), store());
     // Runs 40 and 41 each hold the cell of one row.
-    let keys = crate::stamp::cell_keys(&st.op.op_key, &st.constants, &st.params, &input).unwrap();
+    let keys = keys_of(&st, &input);
     for (i, id) in [40, 41].into_iter().enumerate() {
         let run = CellRun {
             fragment: FileId(4),
@@ -161,7 +161,7 @@ async fn an_all_null_output_column_takes_the_computed_type() {
 async fn hits_never_cut_a_slice() {
     // Rows 1 and 2 hit; a row op starts at one row per call, so each miss ends a slice.
     let ((mut st, input), store) = (rows(&[(5, 0, 1), (5, 1, 2), (5, 2, 3), (5, 3, 4)]), store());
-    let keys = crate::stamp::cell_keys(&st.op.op_key, &st.constants, &st.params, &input).unwrap();
+    let keys = keys_of(&st, &input);
     let mut w = CellWriter::new("y", st.op.op_key);
     w.push(FileId(4), &[0, 1], &keys[..2], &[], Arc::new(Int64Array::from(vec![2, 4]))).unwrap();
     let run = w.round().unwrap().pop().unwrap();
@@ -297,7 +297,7 @@ async fn only_hits_a_later_stage_reads_a_field_of_are_read() {
 #[tokio::test]
 async fn a_later_stage_keys_from_stored_value_keys_and_reads_values_only_to_call() {
     let ((mut y, input), store) = (rows(&[(5, 0, 1)]), store());
-    let keys = crate::stamp::cell_keys(&y.op.op_key, &y.constants, &y.params, &input).unwrap();
+    let keys = keys_of(&y, &input);
     let mut w = CellWriter::new("y", y.op.op_key);
     w.push(FileId(4), &[0], &keys, &[], Arc::new(Int64Array::from(vec![2]))).unwrap();
     let run = w.round().unwrap().pop().unwrap();
@@ -316,7 +316,7 @@ async fn a_later_stage_keys_from_stored_value_keys_and_reads_values_only_to_call
     // z's key is the one a run that computed y would give it.
     let real = done[1].batch.clone();
     let st = &cell.shared().columns[1].stage;
-    let again = crate::stamp::cell_keys(&st.op.op_key, &st.constants, &st.params, &real).unwrap();
+    let again = keys_of(&st, &real);
     assert_eq!(done[1].cells[0].1, again[0], "value keys stored equal value keys hashed");
     // With z cached too, nothing is read: z keys from y's stored value key and hits.
     let mut w = CellWriter::new("z", Key([8; 16]));
@@ -342,6 +342,10 @@ async fn a_later_stage_keys_from_stored_value_keys_and_reads_values_only_to_call
 
 fn store_of(cell: &Cell) -> fg_store::objstore::Store {
     cell.shared().columns[0].store.clone()
+}
+
+fn keys_of(st: &crate::stages::Stage, batch: &RecordBatch) -> Vec<Key> {
+    crate::stamp::cell_keys(&st.op.op_key, &st.constants, &st.params, batch, &Default::default()).unwrap()
 }
 
 impl Column<'_> {

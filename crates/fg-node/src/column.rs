@@ -257,7 +257,7 @@ impl<'a> Column<'a> {
         let (open, st): (Vec<usize>, _) = ((0..n).filter(|r| !covered(*r)).collect(), &self.stage);
         let keys = match open.is_empty() {
             true => vec![],
-            false => stamp::cell_keys_known(&st.op.op_key, &st.constants, &st.params, batch, known)?,
+            false => stamp::cell_keys(&st.op.op_key, &st.constants, &st.params, batch, known)?,
         };
         let probed: Vec<Key> = open.iter().map(|r| keys[*r]).collect();
         let hits = self.hits.probe(&self.store, &probed).await?;

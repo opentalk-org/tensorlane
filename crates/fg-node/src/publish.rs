@@ -27,7 +27,7 @@ use fg_store::cellrun_io::{CellWriter, Ref};
 use fg_store::objstore::Store;
 use fg_store::tables::{FileKind, FileRef};
 use lance::deps::datafusion::arrow::compute::take;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -42,7 +42,9 @@ pub(crate) enum Entry {
 pub struct Publisher {
     generation: GenId,
     table: TableId,
-    stream: Arc<Stream>,
+    /// The part sender (`packs::sender`): parts go out in seq order once their files landed.
+    sends: mpsc::Sender<packs::Send>,
+    sender: Option<tokio::task::JoinHandle<Result<()>>>,
     outbox: Arc<Outbox>,
     seq: u64,
     /// The version of the `_id` runs the lease probed, and the probe of its parts' `_id`s.
@@ -50,8 +52,6 @@ pub struct Publisher {
     pub(crate) probe: Option<crate::sink::Probe>,
     pub(crate) next: Part,
     writing: Vec<(FileId, tokio::task::JoinHandle<Result<Entry>>)>,
-    /// Parts published whose PUTs still run: each goes out, in seq order, once they land.
-    queued: VecDeque<packs::Queued>,
     /// The part's `_id` hashes with their rows, and its fragments' batches to name a duplicate.
     ids: (Vec<crate::sink::Id>, Vec<(FileId, RecordBatch)>),
     held: Vec<Held>,
@@ -61,7 +61,7 @@ pub struct Publisher {
     read: BTreeSet<FileId>,
     committed: BTreeSet<FileId>,
     /// Sent parts not yet acked, each with its `Ids`, for a resend.
-    unacked: VecDeque<(Option<Ids>, Part)>,
+    unacked: packs::Unacked,
     /// Checkpoint packs whose PUT runs: the seq of the part naming them (0 before it is sent).
     landing: Vec<(u64, FileId, Put)>,
     /// This lease's checkpoints, shared with its chain hosts, and the store they are in.
@@ -95,20 +95,21 @@ impl Publisher {
             }
         });
         let (ids, held, errors, read, committed, unacked, landing, writing) = Default::default();
-        let queued = VecDeque::new();
+        let (sends, rx) = mpsc::channel(packs::IN_FLIGHT);
+        let sender = Some(tokio::spawn(packs::sender(rx, stream, outbox.clone(), Arc::clone(&unacked))));
         let (packed, store, stale) = Default::default();
         let (seq, probed, next) = (0, 0, Part::default());
         Publisher {
             generation,
             table,
-            stream,
+            sends,
+            sender,
             outbox,
             seq,
             probed,
             probe: None,
             next,
             writing,
-            queued,
             ids,
             held,
             errors,
@@ -273,15 +274,13 @@ impl Publisher {
     }
 
     /// Publishes the next part, even an empty one, after its `Ids` when it has new rows; returns
-    /// its seq. It goes out once its PUTs land (`send_ready`); a `Now` publish sends every part
-    /// before it returns. The first part asks for a round now.
+    /// its seq. It goes out once its PUTs land, never holding up the lease; a `Now` publish
+    /// returns once every part is sent. The first part asks for a round now.
     pub async fn publish(&mut self, round: Round) -> Result<u64> {
         while let Ok(r) = self.refused.try_recv() {
             self.refusal(r).await?;
         }
-        let writes =
-            std::mem::take(&mut self.writing).into_iter().map(|w| Box::pin(futures::future::maybe_done(w.1)));
-        let writes = writes.collect();
+        let writes = std::mem::take(&mut self.writing).into_iter().map(|w| w.1).collect();
         let (now, _) = (round == Round::Now, self.seq += 1); // a caller's `Now` sends at once
         let round = match (self.seq, self.outbox.round()) {
             (1, _) | (_, Round::Now) => Round::Now,
@@ -303,16 +302,13 @@ impl Publisher {
         };
         self.outbox.sent(self.seq, std::mem::take(&mut self.held));
         self.landing.iter_mut().filter(|l| l.0 == 0).for_each(|l| l.0 = self.seq);
-        self.queued.push_back((ids, part, writes));
-        self.send_ready(now).await?;
-        Ok(self.seq)
-    }
-
-    async fn send(&self, ids: Option<Ids>, part: Part) -> Result<()> {
-        if let Some(ids) = ids {
-            self.outbox.waiting(self.stream.send(Msg::Ids(ids))).await?;
+        let landing = self.landing.iter().filter(|l| l.0 == self.seq).cloned().collect();
+        self.enqueue(packs::Send::Part { ids, part, writes, landing }).await?;
+        if now {
+            self.flush().await?;
         }
-        self.outbox.waiting(self.stream.send(Msg::Part(Box::new(part)))).await
+        self.land(false).await?;
+        Ok(self.seq)
     }
 
     /// The seq of the last part sent.
@@ -322,7 +318,7 @@ impl Publisher {
 
     /// Waits until every checkpoint PUT landed and every part is sent and committed.
     pub async fn settled(&mut self) -> Result<()> {
-        self.send_ready(true).await?;
+        self.flush().await?;
         self.land(true).await?;
         let (outbox, seq) = (self.outbox.clone(), self.seq);
         self.awaiting(async move { outbox.settled(seq).await }).await
