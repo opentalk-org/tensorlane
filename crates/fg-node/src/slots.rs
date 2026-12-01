@@ -161,8 +161,7 @@ impl<'a> Slots<'a> {
     /// At most `n` open calls per slot: the op's `concurrency` × 4.
     pub(crate) fn depth(mut self, n: u32) -> Slots<'a> {
         self.depth = n.max(1);
-        let slots = self.slots.get_mut().unwrap();
-        for s in slots.iter_mut() {
+        for s in self.slots.get_mut().unwrap().iter_mut() {
             let slot = Arc::get_mut(s).expect("slots are not shared while built");
             slot.0 = Arc::new(Semaphore::new(self.depth as usize));
         }
@@ -315,32 +314,33 @@ impl<'a> Slots<'a> {
         Ok(CallStream { stream, fed: None, lost, tag, done, actor: false, blobs, _permit, _dir: None })
     }
 
-    /// The first slot from the round-robin start that has room, one whose worker is up before one
-    /// whose worker is not (not started, or stopped by the cap); else a wait on the start slot.
+    /// The first slot from the round-robin start with room: an idle one whose worker is up or starting,
+    /// then a cold one (a call meanwhile starts its own worker), then a busy one; else a wait.
     pub(crate) async fn room(&self) -> Result<(usize, OwnedSemaphorePermit)> {
         self.grow().await;
-        let n = self.slots.read().unwrap().len();
-        let start = self.next.fetch_add(1, Relaxed);
+        let (n, start) = (self.slots.read().unwrap().len(), self.next.fetch_add(1, Relaxed));
         let (mut open, mut why, order) = (vec![], None, (0..n).map(|k| (start + k) % n));
-        for (cold, i) in order.clone().map(|i| (false, i)).chain(order.map(|i| (true, i))) {
+        let passes = [(false, true), (true, false), (false, false)]; // (cold, idle only)
+        for ((cold, idle), i) in passes.into_iter().flat_map(|p| order.clone().map(move |i| (p, i))) {
             let cell = self.slot(i);
-            let mut slot = cell.1.lock().await;
+            let Ok(mut slot) = cell.1.try_lock() else {
+                _ = (!cold && !idle).then(|| open.push(i)); // a call holds it while its worker starts: busy
+                continue;
+            };
             if slot.down.is_some() {
                 why = why.or(slot.down.clone());
                 continue;
             }
-            if slot.worker.as_ref().is_some_and(|w| w.tag.draining.load(Relaxed)) {
-                if cell.0.available_permits() == self.depth as usize {
-                    slot.worker.take().map(|w| tokio::spawn(w.kill()));
-                    slot.down = Some("its worker drained".into());
-                }
-                continue;
+            let free = cell.0.available_permits() == self.depth as usize;
+            let draining = slot.worker.as_ref().is_some_and(|w| w.tag.draining.load(Relaxed));
+            if draining && free {
+                slot.worker.take().map(|w| tokio::spawn(w.kill()));
+                slot.down = Some("its worker drained".into());
             }
             let stopped = |w: &Worker| matches!(*w.tag.using.lock().unwrap(), Use::Stopped);
-            if cold != (slot.lazy || slot.worker.as_ref().is_some_and(stopped)) {
+            if draining || cold != (slot.lazy || slot.worker.as_ref().is_some_and(stopped)) || idle && !free {
                 continue;
             }
-            drop(slot);
             match cell.0.clone().try_acquire_owned() {
                 Ok(permit) => return Ok((i, permit)),
                 Err(_) => open.push(i),

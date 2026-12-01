@@ -214,22 +214,27 @@ def _dumps(values) -> bytes:
 
 def git_state() -> tuple[str | None, str | None]:
     """The working directory's Git commit, and a hash of what is uncommitted (diff against HEAD
-    plus untracked files' names and contents; None when clean). Outside a repository: None, None."""
-
-    def git(*args: str) -> bytes:
-        return subprocess.run(["git", *args], capture_output=True, check=True).stdout
-
+    plus untracked files' names and contents; None when clean). Outside a repository: None, None.
+    Its four git calls run at once: a run waits for one, not four in a row."""
+    calls = ["rev-parse HEAD", "status --porcelain --untracked-files=all", "diff HEAD --binary"]
+    calls.append("ls-files -z --others --exclude-standard")
     try:
-        commit = git("rev-parse", "HEAD").decode().strip()
-        if not git("status", "--porcelain", "--untracked-files=all"):
-            return commit, None
-        h = blake3.blake3(git("diff", "HEAD", "--binary"))
-        for name in sorted(git("ls-files", "-z", "--others", "--exclude-standard").split(b"\0")):
-            if name and os.path.isfile(name):
-                h.update(name + b"\0" + blake3.blake3(pathlib.Path(os.fsdecode(name)).read_bytes()).digest())
-        return commit, h.hexdigest()
-    except (OSError, subprocess.CalledProcessError):
+        procs = [
+            subprocess.Popen(["git", *c.split()], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            for c in calls
+        ]
+    except OSError:
         return None, None
+    commit, status, diff, others = (p.communicate()[0] for p in procs)
+    if any(p.returncode for p in procs):
+        return None, None
+    if not status:
+        return commit.decode().strip(), None
+    h = blake3.blake3(diff)
+    for name in sorted(others.split(b"\0")):
+        if name and os.path.isfile(name):
+            h.update(name + b"\0" + blake3.blake3(pathlib.Path(os.fsdecode(name)).read_bytes()).digest())
+    return commit.decode().strip(), h.hexdigest()
 
 
 _bundle: list[str] = []  # the unpacked bundle directory on `sys.path`, if any

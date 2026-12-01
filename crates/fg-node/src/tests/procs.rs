@@ -283,3 +283,32 @@ async fn workers_idle_in_stage_slots_count_against_the_cap() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_second_call_at_once_starts_a_worker_of_its_own() {
+    // It waited for the first slot's worker to start: a cold lease's workers started one at a time.
+    let (procs, gate) = (Arc::new(procs(Duration::from_secs(60))), Arc::new(tokio::sync::Semaphore::new(0)));
+    let (p, g, n) = (procs.clone(), gate.clone(), Arc::new(AtomicU64::new(0)));
+    let start: Start = Box::new(move || {
+        let (p, g, first) = (p.clone(), g.clone(), n.fetch_add(1, Relaxed) == 0);
+        Box::pin(async move {
+            if first {
+                g.acquire().await.unwrap().forget(); // the first slot's worker starts once the gate opens
+            }
+            p.take("t").await
+        })
+    });
+    let slots = Arc::new(Slots::starting(2, 1, start));
+    let s = slots.clone();
+    let first = tokio::spawn(async move { s.call(a_call()).await.unwrap() });
+    for _ in 0..3 {
+        tokio::task::yield_now().await; // the first call takes the first slot and waits for its start
+    }
+    let second = tokio::time::timeout(Duration::from_secs(10), slots.call(a_call())).await;
+    assert!(second.is_ok_and(|c| c.is_ok()), "the second call went on while the first worker started");
+    gate.add_permits(1);
+    drop(first.await.unwrap());
+    for (w, _) in slots.release().await {
+        w.kill().await;
+    }
+}
