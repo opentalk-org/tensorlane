@@ -90,7 +90,7 @@ async fn slices(
 }
 
 /// `columns_of`, each recipe as read at the planned heads (K19 `recipe_at`); none while a stream is unstored.
-fn read_at(plan: &crate::facts::Plan, names: &[Name]) -> Option<Vec<(String, Key)>> {
+pub(crate) fn read_at(plan: &crate::facts::Plan, names: &[Name]) -> Option<Vec<(String, Key)>> {
     let read = |((c, r), n): ((String, Key), &Name)| {
         let streams =
             keys::streams_at(plan.graph.nodes[n].params().values(), |t| plan.heads.get(t).copied())?;
@@ -330,10 +330,10 @@ impl crate::Shared {
 
     /// Claims the columns `job` defines; a running job defining one with other code refuses it, and
     /// one with the same code computes the same cells: `job` waits for it (`after`), unless it follows.
-    pub(crate) fn claim(&self, job: JobId, targets: &[Target]) -> Result<Option<JobId>, ControlError> {
+    pub(crate) fn claim(&self, j: JobId, ts: &[Target], reuse: bool) -> Result<Option<JobId>, ControlError> {
         let following = self.following(); // before `claims`: `yields` locks the fleet first
         let mut claims = self.claims.lock().unwrap();
-        let (all, mut wait) = (|| targets.iter().flat_map(|t| std::iter::once(t).chain(&t.also)), None);
+        let (all, mut wait) = (|| ts.iter().flat_map(|t| std::iter::once(t).chain(&t.also)), None);
         for t in all() {
             for (column, key, ..) in &t.recipes {
                 match claims.get(&(t.t, column.clone())) {
@@ -341,14 +341,14 @@ impl crate::Shared {
                         let column = format!("{}.{column}", t.table);
                         return Err(ControlError::RecipeConflict { column, job: *other });
                     }
-                    Some((other, _)) if *other != job && !following.contains(other) => wait = Some(*other),
+                    Some((o, _)) if reuse && *o != j && !following.contains(o) => wait = Some(*o),
                     _ => {}
                 }
             }
         }
         for t in all().filter(|_| wait.is_none()) {
             for (column, key, ..) in &t.recipes {
-                claims.insert((t.t, column.clone()), (job, *key));
+                claims.insert((t.t, column.clone()), (j, *key));
             }
         }
         Ok(wait)

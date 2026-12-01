@@ -10,8 +10,8 @@
 //! continues, and no later call carries the crash. A rank of a `count=N` actor instead fails its
 //! lease as soon as it dies, even when idle (`ranks::Once`), so its group is relet.
 
-use crate::chain::{Chain, Start};
 use crate::range::{Host, Out, Reply, Sink};
+use crate::{chain::Chain, chain::Start, records::hold};
 use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray, Int64Array, RecordBatch, StringArray, StructArray};
 use fg_logic::ir::OpSpec;
 use fg_logic::keys::row_stamp;
@@ -268,7 +268,7 @@ impl Actor {
             ("__fg_h", Arc::new(FixedSizeBinaryArray::try_from_iter(std::iter::once(stamp))?)),
         ];
         // Nullable throughout, so the round's rows concatenate whichever of them hold nulls.
-        self.logs.push(RecordBatch::try_from_iter_with_nullable(cols.map(|(n, a)| (n, a, true)))?);
+        hold(&mut self.logs, RecordBatch::try_from_iter_with_nullable(cols.map(|(n, a)| (n, a, true)))?);
         Ok(())
     }
 

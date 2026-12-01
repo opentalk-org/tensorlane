@@ -26,6 +26,23 @@ pub(super) enum Cutoff {
     Running(LinkRecord),
 }
 
+/// Holds `ev` for a replay. Rows of the input and file of the last held event join it while it
+/// has under 64 rows, so a stream of one-row events costs its bytes, not arrays per event.
+pub(super) fn replayable((held, bytes): &mut (VecDeque<Event>, usize), ev: &Event) {
+    *bytes += size(ev);
+    if let (Some(Event::Rows { input: i, batch: last, file: f }), Event::Rows { input, batch, file }) =
+        (held.back_mut(), ev)
+        && (*i, *f) == (*input, *file)
+        && last.num_rows() < 64
+        && last.schema() == batch.schema()
+        && let Ok(one) = concat_batches(&last.schema(), [&*last, batch])
+    {
+        *last = one;
+        return;
+    }
+    held.push_back(ev.clone());
+}
+
 impl Range {
     /// Ends a cutoff check: a hit moves the chain on, a miss restarts from the last state.
     pub(super) async fn decide(&mut self, sink: &mut dyn Sink) -> Result<()> {
@@ -98,9 +115,8 @@ impl Range {
         let restarts = self.restarts;
         self.decide(sink).await?;
         let Some(rest) = rest.filter(|_| self.restarts == restarts) else { return Ok(()) };
-        if let Some((held, bytes)) = &mut self.held {
-            *bytes += size(&rest);
-            held.push_back(rest.clone());
+        if let Some(held) = &mut self.held {
+            replayable(held, &rest);
         }
         Box::pin(self.next(rest, sink)).await
     }

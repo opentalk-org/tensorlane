@@ -345,10 +345,10 @@ def throughput(shape, home):
     assert pct >= 75
 
 
-def memory_bounded(shape, home):
+def memory_bounded(shape, home, base=N // 10):
     from _kit import record
 
-    small, big = (measure(shape, n, str(home / f"s{n}"), home)["rss"] for n in (N // 10, N))
+    small, big = (measure(shape, n, str(home / f"s{n}"), home)["rss"] for n in (base, 10 * base))
     record(f"speed_{shape}_memory_bounded", small, big, unit="peak RSS 1× / 10×", small=small, big=big)
     assert big <= 1.2 * small, f"{shape}: peak RSS {small >> 20} MiB at 1×, {big >> 20} MiB at 10×"
 

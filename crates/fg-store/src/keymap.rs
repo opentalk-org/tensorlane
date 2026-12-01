@@ -50,13 +50,9 @@ pub(crate) fn remember<P: Payload>(store: &Store, path: &Path, start: u64, run: 
         }
         let at = bloom_at(&footer); // read as one range, which the per-block cache keys miss
         let bloom = Bytes::copy_from_slice(&run[at.start as usize..at.end as usize]);
-        if std::env::var_os("FG_LKDBG_NOKEEP").is_none() {
-            store.blooms.lock().unwrap().put(name(path, start), bloom, BLOOMS); // LKDBG temporary
-        }
+        store.blooms.lock().unwrap().put(name(path, start), bloom, BLOOMS);
     }
-    if std::env::var_os("FG_LKDBG_NOKEEP").is_none() {
-        store.footers.lock().unwrap().insert(name(path, start), footer); // LKDBG temporary
-    }
+    store.footers.lock().unwrap().insert(name(path, start), footer);
     Ok(())
 }
 

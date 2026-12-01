@@ -12,6 +12,7 @@ use crate::intake::{Answer, Pending, Refusal, StreamId, part_bytes};
 use crate::{Shared, control::Query, literal::REQUEST_BYTES, validate::id_rows};
 use fg_link::{Listener, Stream};
 use fg_model::ids::{GenId, JobId, TableId};
+use fg_model::lease::Base64;
 use fg_model::wire::{Committed, ErrorKind, Failure, Mark, Msg, Notice, Refused, Reply, Subscribe, Welcome};
 use fg_model::{Error, Result};
 use fg_store::auth::Grant;
@@ -284,6 +285,10 @@ pub(crate) fn wanted(sub: &Subscribe, n: &Notice) -> bool {
     n.round >= sub.from_round && ((tables && jobs) || !n.fences.is_empty())
 }
 
+/// Manifest files held for the notices in flight (`Shared::manifests`); a subscriber further behind
+/// gets none, and its node reads the manifest itself.
+const MANIFESTS: usize = 8;
+
 /// A node's `notice` stream (`node`): only what a follow lease it runs reads; it uses no other.
 pub(crate) async fn notices(s: &Arc<Shared>, stream: Stream, node: Option<u64>) {
     let Ok(Some(Msg::Subscribe(sub))) = stream.recv().await else {
@@ -294,7 +299,10 @@ pub(crate) async fn notices(s: &Arc<Shared>, stream: Stream, node: Option<u64>) 
         tokio::select! {
             n = rx.recv() => match n {
                 Ok(n) if !wanted(&sub, &n) || !followed(s, node, &n) => {}
-                Ok(n) => if stream.send(Msg::Notice(n)).await.is_err() { return },
+                Ok(mut n) => {
+                    n.manifests = s.manifests_of(&n.lance);
+                    if stream.send(Msg::Notice(n)).await.is_err() { return }
+                }
                 Err(RecvError::Lagged(_)) => return stream.fail("notices lagged; subscribe again").await,
                 Err(RecvError::Closed) => return stream.close().await,
             },
@@ -330,10 +338,19 @@ impl Shared {
         }
         self.followed(&heads);
         let read: Vec<_> = lance.iter().filter(|v| self.follows(v.0, None, &[])).copied().collect();
-        let manifests = fg_store::tables::manifest_files(&self.store, &read).await; // they open with no GET
-        let manifests = if std::env::var_os("FG_LKDBG_NOMAN").is_some() { vec![] } else { manifests }; // LKDBG
+        let files = fg_store::tables::manifest_files(&self.store, &read).await; // they open with no GET
+        let mut held = self.manifests.lock().unwrap();
+        held.extend(files);
+        let gone = held.len().saturating_sub(MANIFESTS);
+        held.drain(..gone);
         let heads = heads.into_iter().collect();
-        let _ = self.notices.send(Notice { round, heads, committed, lance, manifests, ..Notice::default() });
+        let _ = self.notices.send(Notice { round, heads, committed, lance, ..Notice::default() });
+    }
+
+    /// The held manifest files of the Lance versions `lance` (`notify_round`).
+    pub(crate) fn manifests_of(&self, lance: &[(TableId, u64)]) -> Vec<(TableId, u64, Base64)> {
+        let held = self.manifests.lock().unwrap();
+        held.iter().filter(|m| lance.contains(&(m.0, m.1))).cloned().collect()
     }
 
     /// Adds each new head of a table a `follow=True` job reads to its `fg.jobs.inputs` (`round_edits`).

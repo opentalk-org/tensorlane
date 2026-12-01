@@ -215,15 +215,19 @@ pub fn op_keys(graph: &GraphSpec, names: &[Name]) -> Vec<Key> {
 /// Whether every live fragment of a table has coverage of each `(column, recipe key)`, computed
 /// from what the column reads now (`keep::reads`).
 pub fn covered(files: &[File], coverage: &[Coverage], columns: &[(String, Key)], recipes: &[Recipe]) -> bool {
-    let fragments = files.iter().filter(|f| f.column_name.is_none()).map(|f| f.id);
+    lacking(files, coverage, columns, recipes).is_empty()
+}
+
+/// The live fragments of `fs` lacking `covered`'s coverage of one of `columns`.
+pub fn lacking(fs: &[File], cov: &[Coverage], columns: &[(String, Key)], rs: &[Recipe]) -> Vec<FileId> {
     let by: HashMap<(FileId, &str), &Coverage> =
-        coverage.iter().map(|c| ((c.fragment, c.column_name.as_str()), c)).collect();
-    fragments.into_iter().all(|f| {
-        columns.iter().all(|(column, key)| {
-            let Some(c) = by.get(&(f, column.as_str())) else { return false };
-            c.recipe == *key && c.files_read == fg_store::keep::reads(column, f, recipes, files)
-        })
-    })
+        cov.iter().map(|c| ((c.fragment, c.column_name.as_str()), c)).collect();
+    let covers = |f: FileId, (column, key): &(String, Key)| {
+        let Some(c) = by.get(&(f, column.as_str())) else { return false };
+        c.recipe == *key && c.files_read == fg_store::keep::reads(column, f, rs, fs)
+    };
+    let fragments = fs.iter().filter(|f| f.column_name.is_none()).map(|f| f.id);
+    fragments.filter(|f| !columns.iter().all(|c| covers(*f, c))).collect()
 }
 
 /// What the stages of a lease on `table` read at V: the files and recipes of every input, the

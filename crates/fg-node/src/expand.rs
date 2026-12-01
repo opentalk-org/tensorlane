@@ -187,7 +187,7 @@ impl Expand {
 
     /// Voids, once, the children of the parents deleted since their fragment was expanded.
     async fn sweep(&mut self, sink: &mut Sink) -> Result<()> {
-        let deleted = self.reuse.deleted(sink, self.parents.spec.over, self.parents.spec.rank).await?;
+        let deleted = self.reuse.deleted();
         self.void(deleted, sink).await
     }
 
@@ -308,6 +308,10 @@ impl Driver for Expand {
         let mut columns: Vec<String> = [ADDR, "_id", "_pos"].map(String::from).to_vec();
         columns.extend(leaves.into_iter().map(|l| l.0.to_owned()));
         vec![InputSpec { table: self.parents.spec.over, ordered: true, columns }]
+    }
+
+    fn skips(&self, table: TableId) -> std::collections::BTreeSet<fg_model::ids::FileId> {
+        (table == self.parents.spec.over).then(|| self.reuse.skips()).unwrap_or_default()
     }
 
     fn event<'a>(&'a mut self, ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {

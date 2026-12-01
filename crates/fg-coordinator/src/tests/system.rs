@@ -98,10 +98,39 @@ async fn a_compaction_yields_to_a_user_lease_granted_over_its_fragments() {
     // An edit since it read may void rows of its fragments, which it would bring back: it yields.
     let gens = [(again.generation, t)];
     assert!(c.0.yields(&gens).await.is_empty());
+    crate::control::control(&c.0, Rpc::Append { table: "t".into() }, vec![rows(30)]).await.unwrap();
+    assert!(c.0.yields(&gens).await.is_empty(), "an append voids none of its rows: it commits");
     crate::control::control(&c.0, Rpc::Delete { table: "t".into(), ids: vec!["r10".into()] }, vec![])
         .await
         .unwrap();
     assert_eq!(c.0.yields(&gens).await, [again.job], "an edit since its head");
+}
+
+#[tokio::test]
+async fn a_per_row_lease_computes_only_the_fragments_its_columns_lack() {
+    use fg_model::record::Coverage;
+    let (c, _store) = coordinator().await;
+    crate::control::control(&c.0, Rpc::Append { table: "t".into() }, vec![rows(10)]).await.unwrap();
+    let cat = &c.0.catalog;
+    let t = cat.table_id("t").await.unwrap().unwrap();
+    let head = cat.head(t).await.unwrap().unwrap();
+    let (mut graph, op_key) = (fg_logic::ir::GraphSpec::default(), fg_model::ids::Key([7; 16]));
+    graph.column("t", "y", &fg_logic::ir::OpSpec::new("f", op_key, "python", "m:f"), &["x"]);
+    let (selection, heads, views) = Default::default();
+    let plan = facts::Plan { graph, selection, heads, views };
+    let (names, run) = ([Name::Column { table: "t".into(), column: "y".into() }], RunOptions::default());
+    let files = cat.files(t, head).await.unwrap();
+    let all: Vec<FileId> = files.iter().map(|f| f.id).collect();
+    assert_eq!(all.len(), 2);
+    assert_eq!(c.0.computes(&plan, (t, &names[..]), head, &run).await.unwrap(), all, "none is covered");
+    let read = crate::options::read_at(&plan, &names).unwrap();
+    let (column_name, recipe) = read[0].clone();
+    let files_read = fg_store::keep::reads(&column_name, all[0], &[], &files);
+    let (fragment, sample) = (all[0], None);
+    let row = Coverage { table_id: t, fragment, column_name, op_key, files_read, sample, recipe };
+    cat.put(&[row]).await.unwrap();
+    let left = c.0.computes(&plan, (t, &names[..]), head, &run).await.unwrap();
+    assert_eq!(left, all[1..], "a covered fragment is not held: a compaction may rewrite it meanwhile");
 }
 
 #[tokio::test]
@@ -114,14 +143,14 @@ async fn a_job_computing_cells_a_running_job_computes_waits_for_it() {
         [Target { table: "t".into(), t, names: vec![], recipes, also: vec![] }]
     };
     let (a, b) = (JobId(1), JobId(2));
-    assert_eq!(c.0.claim(a, &y(1)).unwrap(), None, "the first job claims y");
-    assert_eq!(c.0.claim(b, &y(1)).unwrap(), Some(a), "the same code waits for it");
+    assert_eq!(c.0.claim(a, &y(1), true).unwrap(), None, "the first job claims y");
+    assert_eq!(c.0.claim(b, &y(1), true).unwrap(), Some(a), "the same code waits for it");
     assert_eq!(c.0.claims.lock().unwrap()[&(t, "y".to_string())].0, a, "and claims nothing");
-    let other = c.0.claim(b, &y(2));
+    let other = c.0.claim(b, &y(2), true);
     assert!(matches!(other, Err(crate::jobs::ControlError::RecipeConflict { .. })), "other code is refused");
     // A job that follows its input never ends: the same code runs beside it.
     let mut follow = Lease::new(a, GenId(7), t, Work::Graph(vec![]), 0..0);
     follow.options.follow = true;
     c.0.fleet.lock().unwrap().waiting.push_back(vec![follow]);
-    assert_eq!(c.0.claim(b, &y(1)).unwrap(), None);
+    assert_eq!(c.0.claim(b, &y(1), true).unwrap(), None);
 }

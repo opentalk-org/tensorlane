@@ -7,13 +7,14 @@
 
 use crate::{Run, Shared, blocks::IdGrant, facts, jobs::Target, jobs::now};
 use arrow_array::RecordBatch;
+use fg_logic::ir::Name;
 use fg_model::fleet::LinkRow;
 use fg_model::ids::JobId;
 use fg_model::ids::RowAddr;
 use fg_model::ids::{FileId, TableId};
 use fg_model::lease::{Lease, SystemOp, Work};
 use fg_model::record::{File, Job, JobState, Query, Version, VersionKind};
-use fg_model::rpc::Rpc;
+use fg_model::rpc::{Rpc, RunOptions};
 use fg_model::wire::Reply;
 use fg_model::{Error, Result};
 use fg_store::catalog::RoundRecord;
@@ -33,6 +34,25 @@ impl Shared {
         for t in tables {
             let _ = self.compact(t).await;
         }
+    }
+
+    /// The live fragments of `t` at `head` a per-row lease of `names` computes: those lacking coverage
+    /// of one of its columns, or all while its recipes are unread or it refreshes. It holds only
+    /// those, so a compaction of the others goes on beside it.
+    pub(crate) async fn computes(
+        &self,
+        plan: &facts::Plan,
+        (t, names): (TableId, &[Name]),
+        head: u64,
+        run: &RunOptions,
+    ) -> Result<Vec<FileId>> {
+        let files = self.catalog.files(t, head).await?;
+        let read = crate::options::read_at(plan, names);
+        let Some(columns) = read.filter(|_| !crate::options::refreshes(&plan.graph, names, run)) else {
+            return Ok(files.iter().filter(|f| f.column_name.is_none()).map(|f| f.id).collect());
+        };
+        let (coverage, recipes) = (self.catalog.coverage(t).await?, self.catalog.recipes(t).await?);
+        Ok(facts::lacking(&files, &coverage, &columns, &recipes))
     }
 
     /// The tables due a check since the last round (their leases ended).
@@ -152,11 +172,16 @@ impl Shared {
             let files = async { self.catalog.files(t, self.catalog.head(t).await?.unwrap_or(0)).await };
             let mine = |f: File| fragments.contains(&f.fragment).then_some(f.id);
             let now = files.await.map(|fs| fs.into_iter().filter_map(mine).collect::<BTreeSet<_>>());
-            // An edit since it read may have voided rows of its fragments, which it would bring back.
+            // A restore, or an edit writing no rows (a delete, a schema change), since it read may
+            // change its fragments under it. An append voids none of their rows, and an update's
+            // deletes are rebased onto its rows at commit (`compactions`).
             let (filter, binds) =
                 (Some("table_id = ? AND version > ?".into()), vec![t.0.into(), since.into()]);
             let q = Query { filter, binds, ..Query::default() };
-            let edit = |v: &Version| matches!(v.kind, VersionKind::Edit | VersionKind::Restore);
+            let edit = |v: &Version| match v.kind {
+                VersionKind::Edit => v.rows == 0,
+                kind => kind == VersionKind::Restore,
+            };
             let edits = self.catalog.rows::<Version>(q).await.map(|vs| vs.iter().any(edit));
             if covered || now.ok() != Some(read) || edits.unwrap_or(true) {
                 out.push(job);

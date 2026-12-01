@@ -200,8 +200,12 @@ const BIG_MANIFEST: u64 = 200_000;
 /// The bytes of files one compaction reads, at most (a single fragment may exceed it).
 pub const BUDGET: u64 = 256 << 20;
 
-/// The compactions worth running over live `files`: fragments in order, grouped up to the row target
-/// and `BUDGET` bytes; a group of one only when its runs need folding (`worth`).
+/// Fragments group with those of their size tier (rows within a factor of 8), so a row is rewritten
+/// about log₈(target ÷ its first fragment) times, not with every group of new fragments after it.
+const TIER: u64 = 8;
+
+/// The compactions worth running over live `files`: per size tier, fragments in order, grouped up to
+/// the row target and `BUDGET` bytes; a group of one only when its runs need folding (`worth`).
 pub fn plan(files: &[File], manifest: u64) -> Vec<Vec<FileId>> {
     let target = if manifest > BIG_MANIFEST { TARGET_BIG } else { TARGET } as u64;
     let of = |id: FileId| files.iter().filter(move |f| f.fragment == id);
@@ -212,18 +216,24 @@ pub fn plan(files: &[File], manifest: u64) -> Vec<Vec<FileId>> {
             groups.push(group);
         }
     };
-    let (mut group, mut rows, mut bytes) = (vec![], 0, 0);
+    let mut tiers: BTreeMap<u32, Vec<&File>> = BTreeMap::new();
     for f in files.iter().filter(|f| f.id == f.fragment) {
-        let size: u64 = of(f.id).map(|f| f.size).sum();
-        if !group.is_empty() && (rows + f.rows > target || bytes + size > BUDGET) {
-            keep(std::mem::take(&mut group));
-            (rows, bytes) = (0, 0);
-        }
-        group.push(f.id);
-        (rows, bytes) = (rows + f.rows, bytes + size);
+        tiers.entry(f.rows.max(1).ilog(TIER)).or_default().push(f);
     }
-    if !group.is_empty() {
-        keep(group);
+    for fragments in tiers.into_values() {
+        let (mut group, mut rows, mut bytes) = (vec![], 0, 0);
+        for f in fragments {
+            let size: u64 = of(f.id).map(|f| f.size).sum();
+            if !group.is_empty() && (rows + f.rows > target || bytes + size > BUDGET) {
+                keep(std::mem::take(&mut group));
+                (rows, bytes) = (0, 0);
+            }
+            group.push(f.id);
+            (rows, bytes) = (rows + f.rows, bytes + size);
+        }
+        if !group.is_empty() {
+            keep(group);
+        }
     }
     groups
 }

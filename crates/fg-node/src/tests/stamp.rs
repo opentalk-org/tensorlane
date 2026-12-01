@@ -100,3 +100,13 @@ fn a_generators_records_carry_their_type_for_table_of() {
     let plain = RecordBatch::try_from_iter([("step", x)]).unwrap();
     assert!(records(plain).unwrap().column_by_name("__fg_type").is_none(), "only a tagged yield");
 }
+
+#[test]
+fn a_slice_counts_its_own_rows_bytes_not_its_batchs() {
+    let x: ArrayRef = Arc::new(Int64Array::from_iter_values(0..100_000));
+    let batch = RecordBatch::try_from_iter([("x", x)]).unwrap();
+    let one = batch.slice(10, 1);
+    assert_eq!(bytes(&one), 8, "a 1-row slice of an Int64 column is 8 bytes");
+    assert!(one.get_array_memory_size() >= 800_000, "the whole-buffer size the Fill used to count");
+    assert_eq!(split(batch).len(), 2, "100,000 rows of 800 KB split by rows only: 65,536 each");
+}

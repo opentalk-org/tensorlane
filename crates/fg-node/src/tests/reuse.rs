@@ -91,3 +91,40 @@ fn a_redefined_read_column_reopens_its_expansion() {
     assert!(!at(read, 5), "that column redefined at the same Lance version: its parents run again");
     assert!(!at(mine, 4), "expanded before it was a computed column");
 }
+
+#[tokio::test]
+async fn a_live_covered_fragment_is_never_opened_and_stays_expanded() {
+    let s = spec();
+    let binding = fg_logic::keys::binding(s.params.iter().map(|p| &p.1));
+    let mine = fg_logic::keys::recipe_key(&s.op.op_key, &[], &binding);
+    let t = fg_testkit::TempStore::default();
+    let store = Store::new(std::sync::Arc::new(t.faults.clone()), &t.url).unwrap();
+    let mut lease = lease(mine);
+    lease.state.coverage[0].files_read = "v9".into(); // expanded at the lease's version: no diff
+    lease.state.files = vec![fg_model::record::File {
+        table_id: TableId(1),
+        id: FileId(5),
+        fragment: FileId(5),
+        column_name: None,
+        op_key: None,
+        value_type: None,
+        version: 9,
+        rows: 3,
+        tail_start: 0,
+        tail_end: 0,
+        size: 1,
+        retired: None,
+        extra: String::new(),
+    }];
+    let reuse = Reuse::of(&lease, &s).diffed(&store, &lease, &s).await.unwrap();
+    assert_eq!(reuse.skips(), [FileId(5)].into(), "the feed never opens the live covered fragment");
+    let e = reuse.expanded(&s).expect("nothing failed");
+    assert_eq!((e.version, e.fragments), (9, vec![FileId(5)]), "unread, it is expanded at 9");
+    lease.options.refresh = vec![s.op.op_key];
+    let refreshed = Reuse::of(&lease, &s).diffed(&store, &lease, &s).await.unwrap();
+    assert!(refreshed.skips().is_empty(), "refresh= reads every parent");
+    (lease.options.refresh, lease.state.files) = (vec![], vec![]);
+    let gone = Reuse::of(&lease, &s).diffed(&store, &lease, &s).await.unwrap();
+    assert!(gone.skips().is_empty(), "a fragment no longer live is not skipped");
+    assert!(gone.expanded(&s).unwrap().fragments.is_empty(), "nor recorded again");
+}

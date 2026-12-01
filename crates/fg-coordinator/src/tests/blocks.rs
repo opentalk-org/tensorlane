@@ -150,7 +150,9 @@ async fn a_round_notice_carries_the_manifests_of_followed_tables_only() {
             .insert(GenId(1), crate::leases::Held { node: 1, stream: None, lease });
         let mut notices = c.0.notices.subscribe();
         c.0.notify_round([(t, head)].into(), vec![]).await;
-        let carried: Vec<TableId> = notices.recv().await.unwrap().manifests.iter().map(|m| m.0).collect();
+        let n = notices.recv().await.unwrap();
+        assert!(n.manifests.is_empty(), "the ring of notices holds no manifest: each grows with its table");
+        let carried: Vec<TableId> = c.0.manifests_of(&n.lance).iter().map(|m| m.0).collect();
         assert_eq!(
             carried,
             if follow { vec![t] } else { vec![] },

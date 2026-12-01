@@ -188,3 +188,15 @@ async fn a_blob_value_constant_opens_to_the_value_through_its_field_path() {
     );
     assert!(!meta.contains_key(fg_model::formats::VALUE), "opened once");
 }
+
+#[test]
+fn held_one_row_batches_become_one_batch_per_64_in_order() {
+    use arrow_array::{cast::AsArray, types::Int64Type};
+    let row = |i: i64| RecordBatch::try_from_iter([("v", Arc::new(Int64Array::from(vec![i])) as ArrayRef)]);
+    let mut held = vec![];
+    (0..200).for_each(|i| hold(&mut held, row(i).unwrap()));
+    let sizes: Vec<usize> = held.iter().map(|b| b.num_rows()).collect();
+    assert_eq!(sizes, [vec![64; 3], vec![1; 8]].concat(), "the 8 newest wait for a run of 64");
+    let all = concat_batches(&held[0].schema(), &held).unwrap();
+    assert_eq!(all.column(0).as_primitive::<Int64Type>().values().to_vec(), (0..200).collect::<Vec<i64>>());
+}

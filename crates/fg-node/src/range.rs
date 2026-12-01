@@ -139,10 +139,9 @@ impl Range {
                 Event::End { input }
             }
         };
-        if let Some((held, bytes)) = &mut self.held {
-            *bytes += size(&ev);
-            held.push_back(ev.clone());
-            if *bytes > self.hold {
+        if let Some(held) = &mut self.held {
+            rewind::replayable(held, &ev);
+            if held.1 > self.hold {
                 self.held = None;
             }
         }

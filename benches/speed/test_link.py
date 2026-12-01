@@ -109,11 +109,14 @@ def netem(home: str) -> dict:
     fetch of the same bytes on one connection, and the same over `PIPE` connections, all through
     netem at 75 ms each way. Returns the medians and samples in seconds per case."""
     sys.path.insert(0, str(Path(__file__).parents[2] / "tests"))
-    from conftest import Cluster
+    import conftest
 
+    release = Path(__file__).parents[2] / "target-speed/release/fg"
+    if os.environ.get("FG_SPEED_BUILD") == "release" and release.exists() and "FG_BIN" not in os.environ:
+        conftest.FG = str(release)  # the release server for the release client
     subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
     os.environ["FG_CA"] = f"{home}/cluster/server/.fieldgraph/server/ca.pem"
-    c, data, out = Cluster(Path(home) / "cluster", nodes=()), os.urandom(ROWS * CELL), {}
+    c, data, out = conftest.Cluster(Path(home) / "cluster", nodes=()), os.urandom(ROWS * CELL), {}
     try:
         c.project().table("t", [{"id": i, "b": data[i * CELL : (i + 1) * CELL]} for i in range(ROWS)])
         q = fg.project(c.name, cluster=c.clients)
@@ -122,7 +125,8 @@ def netem(home: str) -> dict:
         runs = {"link": lambda: timed(lambda: q.get(col), repeat=1)}
         runs |= {"tcp": fetcher(len(data), 1), "pipe": fetcher(len(data), PIPE)}
         for loss in ("0%", "1%"):
-            tc = f"tc qdisc replace dev lo root netem delay {int(RTT * 500)}ms loss {loss}"
+            # netem's default queue (1,000 packets on `lo`) overflows at this BDP: the limit keeps loss `loss`
+            tc = f"tc qdisc replace dev lo root netem delay {int(RTT * 500)}ms loss {loss} limit 100000"
             subprocess.run(tc.split(), check=True)
             samples = {k: [] for k in runs}
             for _ in range(SAMPLES):

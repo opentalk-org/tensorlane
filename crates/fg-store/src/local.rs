@@ -46,14 +46,15 @@ impl Local {
         Local { remote, cache, kept, wholes, landing }
     }
 
-    /// Reads the small file at `at` whole by one GET, starting now (beside the manifest read a
-    /// reader makes first), unless the disk cache or memory holds it.
+    /// Reads the small file at `at` whole by one GET once a reader asks for any of it, unless the
+    /// disk cache or memory holds it.
     pub(crate) fn read_whole(&self, at: &Path) {
-        self.read_sized(at, 1 << 20, 1);
+        self.read_sized(at, 1 << 20, 1, false);
     }
 
-    /// `read_whole` of a file of `size` bytes, in `pieces` ranges fetched in parallel.
-    fn read_sized(&self, at: &Path, size: u64, pieces: u64) {
+    /// `read_whole` of a file of `size` bytes in `pieces` ranges fetched in parallel; `now` starts
+    /// it at once (beside the manifest read a fragment's reader makes first).
+    fn read_sized(&self, at: &Path, size: u64, pieces: u64, now: bool) {
         if self.held(at).is_some() || self.wholes.lock().unwrap().iter().any(|w| &w.0 == at) {
             return;
         }
@@ -69,7 +70,9 @@ impl Local {
             Ok(if pieces == 1 { got[0].clone() } else { Bytes::from(got.concat()) })
         };
         let read = futures::FutureExt::shared(futures::FutureExt::boxed(read));
-        tokio::spawn(read.clone());
+        if now {
+            tokio::spawn(read.clone());
+        }
         let mut wholes = self.wholes.lock().unwrap();
         while wholes.len() == WHOLES || wholes.iter().map(|w| w.2).sum::<u64>() + size > HELD {
             if wholes.pop_front().is_none() {
@@ -79,21 +82,20 @@ impl Local {
         wholes.push_back((at.clone(), read, size));
     }
 
-    /// Serves reads of `at`, this process's upload, from `bytes` until `landed`.
-    pub(crate) fn hold(&self, at: &Path, bytes: Bytes) {
-        self.landing.lock().unwrap().insert(at.clone(), bytes);
-    }
-
-    pub(crate) fn landed(&self, at: &Path) {
-        self.landing.lock().unwrap().remove(at);
+    /// Serves reads of `at`, this process's upload in flight, from `bytes`; `None` once it landed.
+    pub(crate) fn landing(&self, at: &Path, bytes: Option<Bytes>) {
+        let mut landing = self.landing.lock().unwrap();
+        match bytes {
+            Some(b) => landing.insert(at.clone(), b),
+            None => landing.remove(at),
+        };
     }
 
     /// The bytes of `at` held or read whole, if `hold` or `read_whole` named it; a failed read is
     /// forgotten.
     async fn whole_of(&self, at: &Path) -> Option<Bytes> {
-        let landing = self.landing.lock().unwrap().get(at).cloned();
-        if landing.is_some() {
-            return landing;
+        if let held @ Some(_) = self.landing.lock().unwrap().get(at).cloned() {
+            return held;
         }
         let read = self.wholes.lock().unwrap().iter().find(|w| &w.0 == at).map(|w| w.1.clone())?;
         let got = read.await.ok();
@@ -175,8 +177,8 @@ pub(crate) fn read_small(
         let name = format!("{}{}", if data { "f" } else { "c" }, file.id.0);
         let at = crate::tables::file_path(store, file.table_id, &name);
         match file.size {
-            n if n <= 1 << 20 => store.local.read_whole(&at),
-            n if data && n <= SCAN => store.local.read_sized(&at, n, n.div_ceil(PIECE)),
+            n if n <= 1 << 20 => store.local.read_sized(&at, n, 1, true),
+            n if data && n <= SCAN => store.local.read_sized(&at, n, n.div_ceil(PIECE), true),
             _ => {}
         }
     }
@@ -187,7 +189,8 @@ pub(crate) fn read_small(
 pub fn prefetch(store: &crate::objstore::Store, files: &[fg_model::record::File]) {
     let small = |f: &&fg_model::record::File| f.id == f.fragment && f.size > 0 && f.size <= 1 << 20;
     for f in files.iter().filter(|f| f.retired.is_none()).filter(small).take(8) {
-        store.local.read_whole(&crate::tables::file_path(store, f.table_id, &format!("f{}", f.id.0)));
+        let at = crate::tables::file_path(store, f.table_id, &format!("f{}", f.id.0));
+        store.local.read_sized(&at, f.size, 1, true);
     }
 }
 

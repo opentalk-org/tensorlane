@@ -110,10 +110,6 @@ impl Catalog {
     pub async fn open(path: &str) -> Result<Catalog> {
         let opts = SqliteConnectOptions::new().filename(path).create_if_missing(true);
         let opts = opts.journal_mode(SqliteJournalMode::Wal);
-        let opts = match std::env::var("FG_LKDBG_SQLCACHE") {
-            Ok(v) => opts.pragma("cache_size", v), // LKDBG temporary
-            Err(_) => opts,
-        };
         let pool = SqlitePoolOptions::new().max_connections(8).connect_with(opts).await.ctx("catalog")?;
         let mut db = pool.acquire().await.ctx("catalog")?; // one connection: none reads a stale schema
         raw_sql(SQLITE_SCHEMA).execute(&mut *db).await.ctx("catalog schema")?;

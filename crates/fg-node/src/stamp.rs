@@ -282,9 +282,15 @@ impl Head {
 pub(crate) const CHUNK_ROWS: usize = 65536;
 pub(crate) const CHUNK_BYTES: usize = 8 << 20;
 
+/// The bytes of `rows`' own rows: a slice of a worker's batch shares its buffers, which
+/// `get_array_memory_size` counts whole, so a fragment would close after a few small parents.
+pub(crate) fn bytes(rows: &RecordBatch) -> usize {
+    rows.columns().iter().map(|c| c.to_data().get_slice_memory_size().unwrap_or(0)).sum()
+}
+
 /// `records` in slices within both limits, holding none back; a slice of one row may pass `CHUNK_BYTES`.
 pub(crate) fn split(records: RecordBatch) -> Vec<RecordBatch> {
-    let (n, bytes) = (records.num_rows(), records.get_array_memory_size().max(1));
+    let (n, bytes) = (records.num_rows(), bytes(&records).max(1));
     let per = CHUNK_ROWS.min(n * CHUNK_BYTES / bytes).max(1);
     (0..n).step_by(per).map(|i| records.slice(i, per.min(n - i))).collect()
 }

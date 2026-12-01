@@ -52,6 +52,15 @@ fn used(graph: &GraphSpec) -> BTreeSet<&str> {
 }
 
 impl crate::Shared {
+    /// Fails a job that cannot run, before it has a lease.
+    pub(crate) async fn preflight(&self, graph: &GraphSpec, workers: &[WorkerDef]) -> Result<()> {
+        let nodes = self.fleet.lock().unwrap().capacities();
+        let facts = Facts { secrets: self.open_secrets().await?.into_keys().collect(), nodes };
+        let dir = |d: &str| std::path::Path::new(d).is_dir();
+        let findings = check(graph, workers, &facts, crate::leases::VERSION, dir);
+        settle(self, &findings, workers).await
+    }
+
     /// The values of the secrets `graph` takes, for its leases (`LeaseState.secrets`).
     pub(crate) async fn lease_secrets(&self, graph: &GraphSpec) -> Result<Vec<(String, String)>> {
         let used = used(graph);

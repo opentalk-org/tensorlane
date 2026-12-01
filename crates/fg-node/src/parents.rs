@@ -338,7 +338,7 @@ pub(crate) struct Fill {
 impl Fill {
     /// Whether `rows` can join the chunks waiting: same columns, within the fragment's bounds.
     pub(crate) fn fits(&self, rows: &RecordBatch) -> bool {
-        let (n, bytes) = (self.size.0 + rows.num_rows(), self.size.1 + rows.get_array_memory_size());
+        let (n, bytes) = (self.size.0 + rows.num_rows(), self.size.1 + stamp::bytes(rows));
         let within = n <= stamp::CHUNK_ROWS && bytes <= stamp::CHUNK_BYTES;
         self.rows.first().is_none_or(|r| r.schema() == rows.schema() && within)
     }
@@ -346,7 +346,7 @@ impl Fill {
     /// Adds `parent`'s chunk from child `first`; true once the waiting chunks fill a fragment.
     pub(crate) fn push(&mut self, parent: (Pos, Key, Row), first: u64, rows: RecordBatch) -> bool {
         self.owners.push((parent.0, parent.1, parent.2, first, rows.num_rows() as u32));
-        self.size = (self.size.0 + rows.num_rows(), self.size.1 + rows.get_array_memory_size());
+        self.size = (self.size.0 + rows.num_rows(), self.size.1 + stamp::bytes(&rows));
         self.rows.push(rows);
         self.size.0 >= stamp::CHUNK_ROWS || self.size.1 >= stamp::CHUNK_BYTES
     }

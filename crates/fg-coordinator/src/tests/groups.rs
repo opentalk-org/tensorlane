@@ -216,7 +216,9 @@ async fn a_count_no_one_node_holds_is_split_over_the_nodes_and_every_part_is_pla
 async fn a_lease_waiting_on_a_full_node_runs_when_the_other_lease_ends() {
     use fg_model::wire::{Ended, Outcome};
     let (c, _store) = coordinator().await;
-    let (_, _) = (run(&c).await, run(&c).await);
+    run(&c).await;
+    c.0.claims.lock().unwrap().clear(); // as if the jobs computed different cells: neither waits
+    run(&c).await;
     let take = || {
         let mut leases = c.0.fleet.lock().unwrap().waiting.pop_front().unwrap();
         leases[0].env.workers = vec![def(8.0, 1)]; // the whole node

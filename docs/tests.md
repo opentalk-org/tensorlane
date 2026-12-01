@@ -497,19 +497,21 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_round_of_several_tables_starts_every_tables_put_before_waiting_on_any` — a `Now` round of a lease writing two tables starts both tables' fragment PUTs before it waits on either (one RTT, not one per table).
 - `a_lease_writing_two_tables_routes_rows_and_publishes_their_parts_together` (R29) — a member's rows reach the member reading them and its own table's followers before any part is acked; each publish sends one part per table, each depending on the other's files.
 
-`crates/fg-node/src/tests/stamp.rs` — **102 lines**
+`crates/fg-node/src/tests/stamp.rs` — **112 lines**
 - `arguments_are_one_column_per_parameter_and_constants_key_the_cell` — K10 argument batch; constants, and a read stream's version (K19), enter every cell key.
 - `a_class_op_calls_run_on_its_init_instance` — a class op (`OpSpec.init`) has one `Init` row keyed by its op key, and its calls name it; a function has none.
 - `children_get_ids_positions_parents_and_stamps` — `key=` else parent `_id/i`; `_pos = P++[i]`; `__fg_h`.
 - `arguments_keep_the_codec_tag_of_their_column` — an argument, alone or in a template, keeps its column's field metadata (`fg` tag), so dataclasses and arrays reach the op as themselves.
 - `a_generators_records_carry_their_type_for_table_of` — a yield whose batch carries `fg.type` gets the `__fg_type` column `Table.of` selects; an untagged one gets none.
+- `a_slice_counts_its_own_rows_bytes_not_its_batchs` — `stamp::bytes` of a 1-row slice is its row's bytes, not its batch's buffers: a 1→N fragment (`parents::Fill`) closes at 65,536 rows or 8 MiB of its own rows.
 
-`crates/fg-node/src/tests/records.rs` — **190 lines**
+`crates/fg-node/src/tests/records.rs` — **202 lines**
 - `call_records_carry_op_key_status_and_constant_args` — one `fg.calls` record per call attempt with op, op key, status and rows; a batch's cache hits are one record with status `cached` and `rows_cached`; `args` holds the stage's constants as text, decoded once; `worker_s` and `gpu_seconds` come from the worker's `Stats`, null for a failed attempt; `blob_s` is the call's waits on blob reads.
 - `an_opened_secret_is_a_constant_its_call_records_name_but_never_show` — a lease's opened secret reaches the worker as a constant; its call record shows `secret:<name>`, never the value.
 - `a_calls_failure_row_names_its_op` — a range call's failure row carries its op, type and message; out of memory twice is a `MemoryError`.
 - `a_leases_output_lines_become_fg_logs_rows_inside_calls_by_op` — a worker's lines go to the lease of the stage holding it: inside a call as the op's, outside with op null (also lines from before the stage held it); `settle` waits for both end marks of each call sent, at most its wait; a pooled worker's lines wait for its next stage.
 - `a_blob_value_constant_opens_to_the_value_through_its_field_path` — `records::open_values` at lease load: a constant holding a blob value's address (inside a list) becomes the value's field `n`, read from the blob; its hash stays and the address marker is gone.
+- `held_one_row_batches_become_one_batch_per_64_in_order` — `records::hold` (a publisher's records and chain yields, an actor's log rows, held until the next part) concatenates each run of 64 small batches at the tail into one, in order: rows held for a 10 s commit interval cost their bytes, not arrays and a schema per row (`speed_actor_memory_bounded`, `speed_loop_memory_bounded`).
 
 `crates/fg-node/src/tests/upload.rs` — **207 lines**
 - `upload_window_is_the_outbox` — a full window asks for a `now` round; there is no second queue; `depth` is the share held.
@@ -973,17 +975,19 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `many_parents_share_calls_and_each_keeps_its_children_order_and_retry` — 2,000 quick parents take at most 1 call per 16 parents; each parent's children arrive once and in order, and a parent failing inside a shared call retries alone; a call sends its parents' children together, each tagged with its parent.
 - `a_slow_parent_hands_the_parents_after_it_to_calls_of_their_own` — the parents a worker gave up (`Gave`) behind one that holds go to calls of their own, not held back by it.
 
-`crates/fg-node/src/tests/reuse.rs` — **93 lines**
+`crates/fg-node/src/tests/reuse.rs` — **130 lines**
 - `covered_parents_keep_their_children_but_refreshed_ones` — a fragment expanded under this op's recipe, or one it keeps, calls none of its parents but `refresh=` ones; a new fragment's parents run; a failed parent leaves the lease's fragments unexpanded.
 - `a_fragment_whose_read_column_moved_is_expanded_again` — a covered fragment whose read column moved since it was expanded (an edit that kept its id) runs its parents again; a move of an unread column, or one at another version, does not.
 - `a_redefined_read_column_reopens_its_expansion` — a fragment expanded under the recipe as read (with the current recipe of the computed column it reads, `keys::read_recipes`) keeps its children; once that column has another recipe, at the same Lance version, or when it was expanded before the column was computed, its parents run again.
+- `a_live_covered_fragment_is_never_opened_and_stays_expanded` — a live input fragment expanded under an accepted recipe is in the driver's `skips` (the feed never opens it) and is recorded expanded at the lease's version unread; with `refresh=`, or once the fragment is no longer live, it is not skipped.
 
-`crates/fg-node/src/tests/pass.rs` — **238 lines** (what a Range call reads again)
+`crates/fg-node/src/tests/pass.rs` — **258 lines** (what a Range call reads again)
 - `a_single_stream_call_takes_no_input_before_its_worker_opens_its_pass` (O-D5) — a call of one stream whose worker has not opened its pass yet holds its first row and takes no next event (the rest wait in the feed with their edge credit) while the lease's rounds go on; once the pass opens, it sends the row and takes the next.
 - `a_per_row_call_over_a_stream_is_fed_each_pass_it_opens` — a per-row or 1→N call naming a stream (`Call.streams`) has each `Pass` it opens answered from the store at the lease version (`pass::Feeds`, the chain's `forward`); the caller sees only the answer.
 - `unreported_live_rows_keep_only_their_hashes` — rows sent to the worker and not yet reported read keep only a copy of their `_pos` and `__fg_h`, never the decoded rows they slice, so live rows within the hold are never read from the store.
 - `a_small_value_rides_its_record_with_no_blob` — a reduce's value of at most 4 KiB of IPC is held in its record (`ValueAt::Inline`); no blob is put.
 - `an_edit_of_a_row_a_closed_link_read_reopens_the_chain_at_that_link` — an edit of a row a closed link read reopens the chain at that link from the checkpoint before it, once its writers' mark passed the row, reads the edited row and the store's later rows again, and voids the replaced links' rows.
+- `held_rows_of_one_file_join_the_last_event_up_to_64_rows` — rows held for a replay (`rewind::replayable`) join the last held event of their input and file until it has 64 rows, in order; another file starts its own event; the hold still counts each event's bytes (`speed_loop_memory_bounded`: a loop's one-row events cost their bytes, not arrays per event).
 
 `crates/fg-node/src/tests/range.rs` — **385 lines**
 - `several_yields_before_each_checkpoint_close_one_link_per_checkpoint`, `an_edit_of_a_row_the_open_link_read_restarts_the_call_with_the_edited_row` (the edit's rows in their own column order).
@@ -1213,9 +1217,9 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `a_sweep_deletes_the_deletion_files_only_removed_versions_name` — vectors past 64 KiB live in files: a sweep deletes the one only a removed version names and keeps the head's, though inline-only tables read no manifest (requests.md `gc.local`).
 - `gc_eligibility_table` — table: retention window, pinned jobs, running inputs, cursors, open leases, latest versions (none for a dropped table), `FG_RETENTION=0`, targeted table, cache and job collection.
 
-`crates/fg-store/src/tests/compact.rs` — **130 lines**
+`crates/fg-store/src/tests/compact.rs` — **134 lines**
 - `compaction_folds_live_rows_and_newest_cells` — live rows and the newest cell of each; the written fragments carry index runs for the table's `index=` (the index build for rows written before it), a computed column's from its cells.
-- `compaction_plan_folds_runs_and_sizes_fragments` — fold once a fragment has more than 8 runs; 2M-row targets, rising to 4M past 200 kB manifests, under the 256 MiB estimate.
+- `compaction_plan_folds_runs_and_sizes_fragments` — fold once a fragment has more than 8 runs; 2M-row targets, rising to 4M past 200 kB manifests, under the 256 MiB estimate; fragments group within their size tier (rows within 8×), so a compacted fragment is not rewritten with the small ones after it.
 - `a_compaction_keeps_deletes_made_after_it_read` — a delete committed between a compaction's read and its commit maps onto the rewritten fragment (`rebased`) and is deleted in the compaction's round: the voided row does not come back; a stored link's rows follow the rewrite (`moved`), runs split where a row was deleted before it read.
 
 `crates/fg-store/src/tests/snapshot.rs` — **91 lines**
@@ -1258,7 +1262,8 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 `crates/fg-coordinator/src/tests/system.rs` — **105 lines**
 - `a_bad_index_column_is_refused_at_definition` — `index=` on a missing column or an unindexable type (a list) fails at definition, naming the column and type; a good one is recorded.
 - `small_fragments_get_one_compaction_and_a_failed_one_is_not_retried` — two concurrent checks over 8+ small fragments lease one `Compact`, with no workers; once it failed, the table gets no other on its own.
-- `a_compaction_yields_to_a_user_lease_granted_over_its_fragments` — a compaction commits alone; a user lease granted over one of its fragments, or a job still planning on its table, makes it yield (its parts dropped); it is cancelled, not failed, so the table is compacted again once the lease ends.
+- `a_compaction_yields_to_a_user_lease_granted_over_its_fragments` — a compaction commits alone; a user lease granted over one of its fragments, or a job still planning on its table, makes it yield (its parts dropped); it is cancelled, not failed, so the table is compacted again once the lease ends; an append since it read does not make it yield, a delete does.
+- `a_per_row_lease_computes_only_the_fragments_its_columns_lack` — a per-row lease's region holds the fragments lacking coverage of its column, not the covered ones, so a compaction of those goes on beside it.
 
 `crates/fg-coordinator/src/tests/preflight.rs` — **68 lines**
 - `preflight_checks` — table: secret decryption, environment capacity (fail or warn), pinned working directories; all checks run in one pass before leasing, and a failing submit makes no job and no lease.
@@ -1321,11 +1326,11 @@ Helper growth, counted here:
 - Either way the total is over the 15,000 cap, so the owner sets the cap.
 - The shared-helper table and the MVP 1 unit and MVP 2 integration headers carry these figures. The Summary table, the per-crate table and the Rules line ("15,067 lines … 35 lines of headroom") are not updated yet; the owner updates them with the cap. The Checks bullet "15,067 is under the 15,000 cap" was already false before this change.
 
-## Speed suite (MVP 2 onward) — 596 lines, 15 tests
+## Speed suite (MVP 2 onward) — 600 lines, 15 tests
 
 Per [benchmarks.md](benchmarks.md) and [requests.md](requests.md). Each check measures its floor in the same run (raw TCP through the proxy, raw PUT, memcpy). Its plain-script baseline comes from `baselines.py`. A check asserts the ratio, ≥ 75–80%, and stores the result with its assumptions. Every check runs at 0 ms and at 150 ms per hop. Opt-in only: `-m speed`.
 
-`benches/speed/test_link.py` — **158 lines** (MVP 2)
+`benches/speed/test_link.py` — **162 lines** (MVP 2)
 - `link_reaches_line_rate_at_150ms` — TCP+TLS Link at 0% and 1% netem loss reaches ≥ 80% of raw TCP and of the old `Pipe` figure (risk 2): a cluster client's read of 64 MiB against raw TCP of the same bytes on one connection and on 16 (the old `Pipe` striped a bulk read, one connection per 3 MiB of its window).
 - `shared_memory_link_reaches_memcpy_floor` — unix+memfd moves Arrow batches at ≥ 80% of memcpy.
 
@@ -1398,13 +1403,13 @@ What a user feels, measured on the release build, each against a floor taken in 
 
 ## Robustness: messy failures — 6 tests
 
-`tests/test_messy_failures.py` — **372 lines** (MVP 5)
+`tests/test_messy_failures.py` — **371 lines** (MVP 5)
 - `a_hung_worker_is_timed_out_and_its_rows_retried` — an op that hangs forever on one row with `timeout=`: the call is killed at the timeout, the other rows of its batch succeed, the hung row is failed with a timeout error, and the job ends.
 - `a_worker_killed_mid_batch_retries_only_its_batch` — SIGKILL and a segfault (`ctypes.string_at(0)`) in the middle of a batch: the batch is retried on a fresh worker, every row ends exactly once, and only the dead worker's rows rerun.
 - `a_full_disk_fails_loudly_and_recovers` — the temp dir and then the store on a small full tmpfs: the job fails naming the path and ENOSPC, nothing is half-committed (no `y` cell, or no `y` column when its definition could not commit either), and after space is freed a rerun succeeds with the same values.
 - `s3_throttling_slows_but_never_fails` — the S3 fake answers 30% of requests with `503 SlowDown` and adds 500 ms to others: the job succeeds with the same values, and retries back off (no request storm: requests ≤ 2× the unthrottled count).
 - `two_clients_running_the_same_job_do_the_work_once` — two processes call `p.run(t.y)` on one store at the same time: both see `succeeded` and the same values, and every row's op ran exactly once.
-- `a_coordinator_killed_mid_commit_reruns_only_uncommitted_calls` — cluster: the server killed during a round commit, then restarted with its nodes: the restart fails the job and the client resubmits it (core-model.md §3 step 7), values equal a clean run, rows committed before the kill never rerun, calls done but not committed at the kill are at most two of its largest rounds (the round whose commit was killed and the parts done meanwhile), and the calls redone are at most those it began before the kill that no committed round holds (nodes start nothing once their coordinator is gone).
+- `a_coordinator_killed_mid_commit_reruns_only_uncommitted_calls` — cluster: the server killed during a round commit, then restarted with its nodes: the restart fails the job and the client resubmits it (core-model.md §3 step 7), values equal a clean run, rows committed before the kill never rerun, calls done but not committed at the kill are at most its largest round, and the calls redone are at most those it began before the kill that no committed round holds (nodes start nothing once their coordinator is gone).
 
 ## Request matrix (every shape, embed and cluster) — 38 tests
 
@@ -1526,7 +1531,7 @@ Opt-in (`benches/speed`), run on a quiet machine. Each check prints its percenta
 - `speed_ranks_copies` — count=N group: bytes copied per input byte ≤ the core-model count (Arrow batches cross processes without copying).
 - `speed_ranks_150ms` — count=N group across a 150 ms link: wall time ≤ floor + the requests.md round trips × 150 ms.
 - `speed_batch_throughput` — Batch with OOM split: rows/s at ≥ 75% of the floor (the slower of memcpy, Lance write and the plain-script baseline).
-- `speed_batch_memory_bounded` — Batch with OOM split: peak RSS stays flat (≤ 1.2×) when the input grows 10×; nothing loads a whole table.
+- `speed_batch_memory_bounded` — Batch with OOM split: peak RSS stays flat (≤ 1.2×) when the input grows 10×; nothing loads a whole table. Its 1× run is 2 × `FG_MATRIX_ROWS` rows, enough to busy every worker slot (workers start on demand), so 1× and 10× run the same processes.
 - `speed_batch_copies` — Batch with OOM split: bytes copied per input byte ≤ the core-model count (Arrow batches cross processes without copying).
 - `speed_batch_150ms` — Batch with OOM split across a 150 ms link: wall time ≤ floor + the requests.md round trips × 150 ms.
 - `speed_blobs_throughput` — Path blobs and range reads: rows/s at ≥ 75% of the floor (the slower of memcpy, Lance write and the plain-script baseline).

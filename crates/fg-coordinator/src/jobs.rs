@@ -4,12 +4,12 @@
 //! change. An op whose every row failed fails the job; some failed rows make it partial. A job
 //! record that cannot be stored fails the job, and `wait` reports why.
 
-use crate::{Run, Shared, blocks::IdGrant, facts, preflight};
+use crate::{Run, Shared, blocks::IdGrant, facts};
 use fg_logic::ir::{LeaseIr, Name, Node};
 use fg_logic::refuse::PlanError;
 use fg_model::ids::{JobId, Key, TableId};
-use fg_model::record::{Args, File, Job, JobState, Recipe, Time};
-use fg_model::rpc::{Submit, WorkerDef};
+use fg_model::record::{Args, Job, JobState, Recipe, Time};
+use fg_model::rpc::Submit;
 use fg_model::wire::{Lease, Work};
 use fg_model::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -160,8 +160,7 @@ impl Target {
 
 impl Shared {
     /// Plans `ir`, records the job and its recipes, and grants a lease per output table coverage
-    /// lacks; with nothing to compute it ends at once, without preflight. `job` is given to a job
-    /// that waited for one computing its cells (`claim`), so it reuses them.
+    /// lacks; with nothing to compute it ends at once. `job`: one that waited for its cells (`claim`).
     pub(crate) async fn submit(
         self: &Arc<Self>,
         job: Option<JobId>,
@@ -179,7 +178,11 @@ impl Shared {
         let submit = filled.as_ref().unwrap_or(submit);
         let (plan, targets, ops) = Box::pin(self.targets(submit)).await?;
         let job = if let Some(job) = job { job } else { self.blocks.job().await? };
-        if let Some(other) = self.claim(job, &targets)? {
+        let rerun = !submit.options.refresh.is_empty() || !submit.options.slices.is_empty();
+        let names: Vec<&Name> = targets.iter().flat_map(|t| &t.names).collect();
+        if let Some(other) = self.claim(job, &targets, !rerun)? {
+            let record = facts::describe(job, submit, &plan, &names); // recorded now; it runs later
+            crate::blocks::defer(self, facts::job_edits(&record, submit)).await?;
             self.jobs.begin(job);
             tokio::spawn(crate::options::after(Arc::downgrade(self), other, job, submit.clone()));
             return Ok(job);
@@ -187,12 +190,10 @@ impl Shared {
         if self.stale(job, &plan, &targets).await {
             return Box::pin(self.submit(Some(job), submit)).await; // a compaction retired its heads
         }
-        let rerun = !submit.options.refresh.is_empty() || !submit.options.slices.is_empty();
         let mut counts = BTreeMap::new();
         for target in &targets {
             counts.extend(crate::edges::known(&self.catalog, target, rerun).await);
         }
-        let names: Vec<&Name> = targets.iter().flat_map(|t| &t.names).collect();
         let mut record = facts::describe(job, submit, &plan, &names);
         let edges = crate::edges::Edges::of(&plan, &targets);
         let edited = self.editable(&plan, &targets).await?;
@@ -281,15 +282,6 @@ impl Shared {
         Ok((plan, targets, ops))
     }
 
-    /// Fails a job that cannot run, before it has a lease.
-    async fn preflight(&self, graph: &fg_logic::ir::GraphSpec, workers: &[WorkerDef]) -> Result<()> {
-        let nodes = self.fleet.lock().unwrap().capacities();
-        let facts = preflight::Facts { secrets: self.open_secrets().await?.into_keys().collect(), nodes };
-        let dir = |d: &str| std::path::Path::new(d).is_dir();
-        let findings = preflight::check(graph, workers, &facts, crate::leases::VERSION, dir);
-        preflight::settle(self, &findings, workers).await
-    }
-
     /// Records the changed recipes, then the job with its grants, or as succeeded when covered.
     pub(crate) async fn start(
         &self,
@@ -360,10 +352,8 @@ impl Shared {
             let head = heads.iter().find(|h| h.1 == t).and_then(|h| h.2);
             let mut fragments = None;
             if let (Some(_), Some(head)) = (facts::columns_of(&plan.graph, &names), head) {
-                let files = self.catalog.files(t, head).await?;
-                // A per-row lease names its fragments (an idle node steals some); a `limit=` one is whole.
-                let live = |f: &&File| f.column_name.is_none() && f.retired.is_none();
-                let ids = files.iter().filter(live).map(|f| f.id).collect();
+                // A per-row lease names the fragments it computes (an idle node steals some); `limit=`: all.
+                let ids = self.computes(plan, (t, &names[..]), head, &submit.options).await?;
                 fragments = submit.options.limit.is_none().then_some(ids);
             }
             let mut env = facts::env(&plan.graph, &names, submit);

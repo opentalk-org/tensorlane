@@ -236,3 +236,23 @@ async fn a_single_stream_call_takes_no_input_before_its_worker_opens_its_pass() 
         tokio::task::yield_now().await;
     }
 }
+
+#[test]
+fn held_rows_of_one_file_join_the_last_event_up_to_64_rows() {
+    let row = |i: i64| Arc::new(arrow_array::Int64Array::from(vec![i])) as ArrayRef;
+    let ev = |i: i64, file: u64| {
+        let batch = RecordBatch::try_from_iter([("x", row(i))]).unwrap();
+        Event::Rows { input: 0, batch, file: FileId(file) }
+    };
+    let mut held = (std::collections::VecDeque::new(), 0);
+    (0..100).for_each(|i| super::rewind::replayable(&mut held, &ev(i, 1)));
+    super::rewind::replayable(&mut held, &ev(100, 2));
+    let rows = |e: &Event| match e {
+        Event::Rows { batch, file, .. } => (batch.num_rows(), file.0),
+        Event::End { .. } => (0, 0),
+    };
+    let got: Vec<_> = held.0.iter().map(rows).collect();
+    assert_eq!(got, [(64, 1), (36, 1), (1, 2)], "a new file starts its own event");
+    let bytes: usize = (0..101).map(|i| size(&ev(i, 1))).sum();
+    assert_eq!(held.1, bytes, "the hold counts each event's bytes");
+}

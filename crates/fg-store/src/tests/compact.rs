@@ -94,6 +94,10 @@ fn compaction_plan_folds_runs_and_sizes_fragments() {
     // A group stays under the 256 MiB estimate of its files.
     let big: Vec<File> = (1..=4).map(|i| file(i, i, 1000, 100 << 20, None)).collect();
     assert_eq!(ids(plan(&big, 0)), [vec![1, 2], vec![3, 4]]);
+    // Size tiers: eight new 10k-row fragments compact without the 80k-row one before them.
+    let mut tiered = vec![file(1, 1, 80_000, 1 << 20, None)];
+    tiered.extend((2..=9).map(|i| file(i, i, 10_000, 1 << 17, None)));
+    assert_eq!(ids(plan(&tiered, 0)), [(2..=9).collect::<Vec<u64>>()]);
 }
 
 #[tokio::test]

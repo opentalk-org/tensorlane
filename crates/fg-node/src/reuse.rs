@@ -3,10 +3,11 @@
 //! `Reuse` keeps what earlier runs expanded (core-model §5 "Children"). An input fragment whose
 //! every parent was expanded under an accepted recipe (this op's or a kept one, as read) is skipped, but
 //! for `refresh=` parents; it is recorded by `coverage(input, fragment, <Rows name>)` with
-//! `files_read = v<Lance version>` (`Part::expanded`). The children of parents deleted since are
-//! voided first (`version_diff`), and a fragment whose read columns moved since (an edit that kept
-//! its id) is not skipped. A parent that runs again first voids the children committed before it,
-//! found by one forward scan of the output.
+//! `files_read = v<Lance version>` (`Part::expanded`). Before the feed opens (`diffed`), the
+//! children of parents deleted since are found (`version_diff`) and a fragment whose read columns
+//! moved since (an edit that kept its id) is uncovered; the feed then never opens a skipped fragment
+//! (`skips`), so a 1-row edit reads O(change). A parent that runs again first voids the children
+//! committed before it, found by one forward scan of the output.
 
 use crate::cell::{ADDR, Computed};
 use crate::engine::Sink;
@@ -21,6 +22,7 @@ use fg_model::lease::Lease;
 use fg_model::part::Expanded;
 use fg_model::{Error, Result};
 use fg_store::cellrun_io::{CellWriter, Ref};
+use fg_store::objstore::Store;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use lance::deps::datafusion::arrow::compute::take;
@@ -45,7 +47,8 @@ pub(crate) struct Reuse {
     recipe: Key,
     seen: BTreeSet<FileId>,
     pub(crate) failed: bool,
-    started: bool,
+    /// The child ranges of parents deleted since their fragment was expanded, until voided.
+    voids: Vec<PosRange>,
     /// Committed output rows this lease voided.
     pub(crate) gone: BTreeSet<u64>,
     stale: Option<Stale>,
@@ -77,8 +80,37 @@ impl Reuse {
         let mut leaves = vec![];
         crate::stamp::leaves(&spec.params, &mut leaves);
         let reads = leaves.into_iter().map(|l| l.0.to_owned()).collect();
-        let (failed, started, stale) = (false, false, None);
-        Reuse { covered, reads, refresh, version, recipe, seen, failed, started, gone, stale }
+        let (failed, voids, stale) = (false, vec![], None);
+        Reuse { covered, reads, refresh, version, recipe, seen, failed, voids, gone, stale }
+    }
+
+    /// Reads the input's diff since each expansion, before the feed opens: the children of parents
+    /// deleted since go to `deleted`, a fragment whose read columns moved is uncovered, and the
+    /// live fragments still covered count as expanded by this lease without being read.
+    pub(crate) async fn diffed(mut self, store: &Store, lease: &Lease, spec: &Spec) -> Result<Reuse> {
+        let Some(now) = self.version else { return Ok(self) };
+        let live = |f: &FileId| {
+            let files = lease.state.files.iter().filter(|l| l.table_id == spec.over && l.retired.is_none());
+            files.filter(|l| l.id == l.fragment).any(|l| l.id == *f)
+        };
+        self.covered.retain(|f, _| live(f));
+        let olds: BTreeSet<u64> = self.covered.values().map(|c| c.0).filter(|v| *v < now).collect();
+        for old in olds {
+            let diff = fg_store::tables::version_diff(store, spec.over, old, now).await?;
+            let then = |f: FileId| self.covered.get(&f).is_some_and(|c| c.0 == old);
+            let gone = diff.deleted.into_iter().filter(|d| then(d.0.file()));
+            self.voids.extend(gone.map(|d| PosRange::children(under(spec.rank, d.1))));
+            self.moved(old, &diff.moved);
+        }
+        self.seen = self.skips();
+        Ok(self)
+    }
+
+    /// The input fragments it keeps whole without a row read: covered under an accepted recipe and
+    /// not refreshed.
+    pub(crate) fn skips(&self) -> BTreeSet<FileId> {
+        let none = matches!(self.refresh, Refresh::None);
+        self.covered.iter().filter(|c| none && c.1.1).map(|c| *c.0).collect()
     }
 
     /// Whether parent `id` of input fragment `file` keeps its children without a call.
@@ -92,27 +124,9 @@ impl Reuse {
         !again && self.covered.get(&file).is_some_and(|c| c.1)
     }
 
-    /// Once (`Expand::sweep`): the child ranges of parents deleted since their fragment was
-    /// expanded, under `rank`; a fragment whose read columns moved since is expanded again.
-    pub(crate) async fn deleted(
-        &mut self,
-        sink: &Sink,
-        over: TableId,
-        rank: Option<i64>,
-    ) -> Result<Vec<PosRange>> {
-        let Some(now) = self.version.filter(|_| !std::mem::replace(&mut self.started, true)) else {
-            return Ok(vec![]);
-        };
-        let olds: BTreeSet<u64> = self.covered.values().map(|c| c.0).filter(|v| *v < now).collect();
-        let mut ranges = vec![];
-        for old in olds {
-            let diff = fg_store::tables::version_diff(&sink.store, over, old, now).await?;
-            let then = |f: FileId| self.covered.get(&f).is_some_and(|c| c.0 == old);
-            let gone = diff.deleted.into_iter().filter(|d| then(d.0.file()));
-            ranges.extend(gone.map(|d| PosRange::children(under(rank, d.1))));
-            self.moved(old, &diff.moved);
-        }
-        Ok(ranges)
+    /// Once (`Expand::sweep`): the child ranges of parents deleted since their fragment was expanded.
+    pub(crate) fn deleted(&mut self) -> Vec<PosRange> {
+        std::mem::take(&mut self.voids)
     }
 
     /// Uncovers the fragments expanded at `old` whose read columns are among `moved`.

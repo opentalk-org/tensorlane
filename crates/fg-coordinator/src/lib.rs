@@ -148,6 +148,8 @@ pub(crate) struct Shared {
     blobs: Mutex<HashMap<String, [u8; 16]>>,
     /// The last blobs of at most 1 MiB clients sent, which leases carry (`chains::CARRIED`).
     carried: Mutex<std::collections::VecDeque<Carried>>,
+    /// The newest rounds' manifest files, which `server::notices` attaches: the notice ring holds none.
+    manifests: Mutex<std::collections::VecDeque<(TableId, u64, fg_model::lease::Base64)>>,
 }
 
 #[derive(Clone)]
@@ -194,6 +196,7 @@ impl Coordinator {
             key: std::sync::OnceLock::new(),
             blobs: Mutex::default(),
             carried: Mutex::default(),
+            manifests: Mutex::default(),
         });
         tokio::spawn(rounds(Arc::downgrade(&s), s.wake.clone()));
         tokio::spawn(watch(Arc::downgrade(&s)));

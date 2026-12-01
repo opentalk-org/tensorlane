@@ -284,7 +284,7 @@ def test_speed_batch_throughput(home):
 
 
 def test_speed_batch_memory_bounded(home):
-    shapes.memory_bounded("batch", home)
+    shapes.memory_bounded("batch", home, base=2 * shapes.N)  # the 1× run fills every worker slot
 
 
 def test_speed_batch_copies(home):

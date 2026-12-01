@@ -12,7 +12,7 @@ use arrow_array::{UInt32Array, UInt64Array};
 use fg_logic::ir::{OpSpec, Param};
 use fg_model::ids::Key;
 use fg_model::{Error, Result};
-use lance::deps::datafusion::arrow::compute::take;
+use lance::deps::datafusion::arrow::compute::{concat_batches, take};
 use lance::deps::datafusion::arrow::util::display::array_value_to_string;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -240,6 +240,20 @@ pub(crate) fn ipc(batch: &RecordBatch) -> Result<Vec<u8>> {
     let mut w = StreamWriter::try_new(vec![], &batch.schema())?;
     w.write(batch)?;
     Ok(w.into_inner()?)
+}
+
+/// Holds `batch` for the next part: each run of 64 small batches at the tail becomes one, so rows
+/// held for a commit interval cost their bytes, not arrays and a schema per row.
+pub(crate) fn hold(held: &mut Vec<RecordBatch>, batch: RecordBatch) {
+    held.push(batch);
+    let at = held.len() - held.iter().rev().take_while(|b| b.num_rows() < 64).count();
+    if held.len() - at < 64 {
+        return;
+    }
+    if let Ok(one) = concat_batches(&held[at].schema(), &held[at..]) {
+        held.truncate(at);
+        held.push(one);
+    }
 }
 
 #[cfg(test)]

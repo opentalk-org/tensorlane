@@ -234,7 +234,7 @@ impl Publisher {
         let open = &mut self.open[i];
         let first = open.1;
         open.1 += rows.num_rows() as u32;
-        open.2.push(rows);
+        crate::records::hold(&mut open.2, rows);
         Ok((open.0, first))
     }
 
@@ -305,7 +305,7 @@ impl Publisher {
     /// Failure records for the next part (`write_errors` writes them).
     pub fn fail(&mut self, errors: RecordBatch) {
         if errors.num_rows() > 0 {
-            self.errors.push(errors);
+            crate::records::hold(&mut self.errors, errors);
         }
     }
 

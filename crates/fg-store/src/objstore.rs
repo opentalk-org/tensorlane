@@ -105,10 +105,6 @@ pub struct Store {
 /// within this many bytes; Lance's defaults (6 GiB and 1 GiB) let a long run's process grow.
 const LANCE_METADATA: usize = 64 << 20;
 
-fn lkdbg(k: &str, d: usize) -> usize {
-    std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) // LKDBG temporary
-}
-
 impl Store {
     /// The store at `url` (`file://`, `s3://`, `gs://`, ...), configured from the environment
     /// (`AWS_*`, `GOOGLE_*`, `AZURE_*`, as `object_store` names them) and then `options`, such as
@@ -145,14 +141,14 @@ impl Store {
             router,
             url,
             lance: Arc::new(lance),
-            session: Arc::new(Session::new(0, lkdbg("FG_LKDBG_LANCE", LANCE_METADATA), Arc::default())),
+            session: Arc::new(Session::new(0, LANCE_METADATA, Arc::default())),
             window: Arc::new(Semaphore::new(WINDOW_FLOOR as usize)),
             cache: None,
             local,
             footers: Arc::default(),
             blooms: Arc::default(),
             heads: Arc::default(),
-            runs: Arc::new(Memo { budget: lkdbg("FG_LKDBG_MEMO", MEMO), held: Mutex::default() }),
+            runs: Arc::new(Memo { budget: MEMO, held: Mutex::default() }),
             pinned: Arc::default(),
             claimed: Arc::default(),
             lost: Arc::default(),

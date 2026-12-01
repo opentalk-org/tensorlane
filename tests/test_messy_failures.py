@@ -367,6 +367,5 @@ def test_a_coordinator_killed_mid_commit_reruns_only_uncommitted_calls(request, 
     seen = f"{redone} redone; at the kill {begun} begun, {len(finished)} done; {len(kept)} kept; round {rnd}"
     assert set(ran) == {str(i) for i in range(n)} and kept and rnd > 0, seen
     assert all(ran[x] == 1 for x in kept), f"committed rows never rerun: {seen}"
-    # Lost: the round whose commit was killed, and the parts done while it committed (an interval each).
-    assert len(finished - kept) <= 2 * rnd, f"work done but not committed is two rounds at most: {seen}"
+    assert len(finished - kept) <= rnd, f"work done but not committed is one round at most: {seen}"
     assert redone <= begun - len(kept), f"only calls begun before the kill and not committed rerun: {seen}"

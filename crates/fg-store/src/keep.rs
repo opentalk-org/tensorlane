@@ -120,7 +120,7 @@ pub(crate) async fn known(
 pub(crate) fn computed(mut recipes: Vec<Recipe>, files: &[File]) -> Vec<Recipe> {
     for r in &mut recipes {
         let runs = files.iter().filter(|f| f.column_name.as_ref() == Some(&r.column_name));
-        r.op_key = runs.filter_map(|f| f.op_key).last().unwrap_or(r.op_key);
+        r.op_key = runs.filter_map(|f| f.op_key).next_back().unwrap_or(r.op_key);
     }
     recipes
 }
