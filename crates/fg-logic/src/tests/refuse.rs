@@ -24,7 +24,7 @@ fn arg(g: &mut GraphSpec, c: &str, arg: Param) {
 
 #[test]
 fn core_refusal_rules() {
-    let cases: [(Change, &str); 12] = [
+    let cases: [(Change, &str); 13] = [
         (|_, _| {}, ""),
         (
             |_, f| _ = f.columns.insert(t("d"), Recorded::Computed(Key([9; 16]))),
@@ -91,6 +91,19 @@ fn core_refusal_rules() {
                 g.write("o", "_h");
             },
             "op fe reads t.nope, which is neither",
+        ),
+        (
+            |g, f| {
+                // a listed s read by an expansion over it (`over`, no stream parameter) is read
+                f.columns.insert(("s".into(), "x".into()), Recorded::Input);
+                g.targets.insert(Target::Table("s".into()));
+                let params = [("p".into(), Param::Column { column: "x".into(), fields: vec![] })].into();
+                let (constants, over, id_field) = (Key::default(), Some("s".into()), "id".into());
+                let rows = Node::Rows { op: op("fe", 6), params, constants, over, id_field, by: None };
+                g.nodes.insert(Name::Rows("o".into()), rows);
+                g.targets.insert(Target::Table("o".into()));
+            },
+            "",
         ),
     ];
     for (i, (change, want)) in cases.iter().enumerate() {

@@ -258,25 +258,25 @@ impl Driver for Range {
     }
     fn event<'a>(&'a mut self, ev: engine::Event, sink: &'a mut engine::Sink) -> BoxFuture<'a, Result<()>> {
         let input = self.spec.streams.iter().position(|s| s.id == ev.table);
-        match (&ev.msg, input) {
-            (Msg::Void(_) | Msg::Mark(Mark::Advanced(_)), Some(i)) => {
-                Box::pin(std::future::ready(self.edge(i as u32, ev.msg.clone())))
+        match (&ev.msg, input, event(&self.spec, ev.clone())) {
+            (Msg::Void(_) | Msg::Mark(Mark::Advanced(_)), Some(i), _) => {
+                Box::pin(std::future::ready(self.edge(i as u32, ev.msg)))
             }
-            _ => match event(&self.spec, ev) {
-                Some(ev) => Box::pin(self.feed(ev, sink)),
-                None => Box::pin(std::future::ready(Ok(()))),
-            },
+            (.., Some(ev)) => Box::pin(self.feed(ev, sink)),
+            _ => Box::pin(std::future::ready(Ok(()))),
         }
     }
     fn round<'a>(&'a mut self, sink: &'a mut engine::Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(Range::round(self, sink))
     }
-    /// Finishes the call, then ends the output edge for live readers.
+    /// Finishes the call, then ends the output edge for live readers; a value's call writes none.
     fn finish<'a>(&'a mut self, sink: &'a mut engine::Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             Range::finish(self, sink).await?;
             self.host.give_back().await;
-            sink.downstream(Msg::Mark(Mark::End)).await;
+            if self.spec.value.is_none() {
+                sink.downstream(Msg::Mark(Mark::End)).await;
+            }
             Ok(())
         })
     }

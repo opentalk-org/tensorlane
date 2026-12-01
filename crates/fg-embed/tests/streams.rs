@@ -58,17 +58,20 @@ async fn serve(s: Stream, call: Box<fg_model::wire::Call>) {
                 }
                 (n, sum, read) = (n + 1, sum + x, read + 1);
                 let mut body = batch(vec![("y", ints([10 * x])), ("t", ints([now()]))]);
+                // Python's `running` with resume unset: user-keyed dicts, and its `Seen` state as a typed record row.
+                let typed = |b: RecordBatch, t: &str| {
+                    let schema =
+                        b.schema().as_ref().clone().with_metadata([("fg.type".into(), t.into())].into());
+                    b.with_schema(Arc::new(schema)).unwrap()
+                };
                 if call.entry == "dies" {
-                    let id: ArrayRef = Arc::new(StringArray::from(vec![format!("y{x}")])); // user-keyed
-                    body = batch(vec![("id", id), ("y", ints([10 * x]))]);
+                    let id: ArrayRef = Arc::new(StringArray::from(vec![format!("y{x}")]));
+                    body = typed(batch(vec![("id", id), ("y", ints([10 * x]))]), "dict");
                 }
                 send(Msg::Yield(Yield { row: 0, read: vec![read], body })).await;
                 if call.entry == "dies" && n % 2 == 0 {
-                    // Python's `running` with resume unset: its `Seen` state is a typed record row.
-                    let seen = batch(vec![("n", ints([n])), ("total", ints([sum]))]);
-                    let tag = [("fg.type".to_owned(), "record:tests:Seen".to_owned())].into();
-                    let schema = Arc::new(seen.schema().as_ref().clone().with_metadata(tag));
-                    let body = seen.with_schema(schema).unwrap();
+                    let body =
+                        typed(batch(vec![("n", ints([n])), ("total", ints([sum]))]), "record:tests:Seen");
                     send(Msg::Yield(Yield { row: 0, read: vec![read], body })).await;
                 }
                 if call.entry == "dies" && x == 2 {
@@ -214,14 +217,28 @@ async fn parent_call_key_change_aborts_expansion_only_then() {
     e.p.define("t", t(-1, "first")).await.unwrap();
     let mut g = GraphSpec::default();
     rows(&mut g, "o", "children");
+    g.targets.insert(Target::Table("t".into())); // a listed editable input is live (execution.md)
     let job = e.p.run(&g).await.unwrap();
     let count = "SELECT CAST(count(*) AS VARCHAR) FROM o";
     let n = async || e.sql(count).await[0].parse::<u64>().unwrap();
     eventually(DEADLINE, async || n().await > 0).await;
+    eprintln!("REQPROBE upd1");
     e.p.update("t", "p", t(-1, "relabelled")).await.unwrap();
+    eprintln!("REQPROBE upd1 done");
     let seen = n().await;
     eventually(DEADLINE, async || n().await > seen).await;
+    eprintln!("REQPROBE upd2");
     e.p.update("t", "p", t(3, "relabelled")).await.unwrap();
+    eprintln!("REQPROBE upd2 done");
+    for _ in 0..8 {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let st = e.p.rpc(Rpc::Status { job }, vec![]).await;
+        eprintln!(
+            "REQPROBE st {:?} {:?}",
+            e.sql("SELECT CAST(count(*) AS VARCHAR) FROM o").await,
+            st.map(|r| format!("{:?}", r.0).chars().take(600).collect::<String>())
+        );
+    }
     assert_eq!(e.p.wait(&job).await.unwrap(), JobState::Succeeded);
     let children = e.sql("SELECT CAST(c AS VARCHAR) FROM o ORDER BY _pos").await;
     assert_eq!(children, ["300", "301", "302"], "unsent chunks dropped, sent ones voided");
@@ -273,8 +290,14 @@ async fn a_worker_killed_mid_call_restarts_and_rewrites_its_rows() {
     let e = open("a_worker_killed_mid_call_restarts_and_rewrites_its_rows").await;
     unsafe { std::env::set_var(DIED, e._s.dir.path().join("died")) }; // the workers inherit it
     e.p.define("t", table(&SIX)).await.unwrap();
+    // As Python's `p.table("o", op(...))`: the call's rows in its hidden table, keyed by `id`, copied into `o`.
     let mut g = GraphSpec::default();
-    rows(&mut g, "o", "dies");
+    rows(&mut g, "_dies", "dies");
+    let Some(Node::Rows { id_field, .. }) = g.nodes.get_mut(&Name::Rows("_dies".into())) else {
+        unreachable!()
+    };
+    *id_field = "id".into();
+    g.write("o", "_dies");
     e.run(&g, &[]).await;
     let q = "SELECT concat_ws(':', CAST(y AS VARCHAR), CAST(n AS VARCHAR)) FROM o ORDER BY _pos";
     let rows = ["10", "20", "2", "30", "40", "4", "50", "60", "6"]; // each Seen record after its rows

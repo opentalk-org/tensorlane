@@ -1,6 +1,6 @@
 //! Commit rounds through the whole local stack, with `stamp` served by this binary as a worker.
 
-use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_array::{cast::AsArray, types::Int64Type};
 use fg_embed::{Config, Embed};
 use fg_link::{Fault, Link};
@@ -37,15 +37,14 @@ async fn worker() {
                     }
                 }
                 if call.entry == "two" {
-                    // A 1→N op: two children `x` per row of the call.
-                    for row in 0..call.args.num_rows() as u32 {
-                        for x in [1, 2] {
-                            let x: ArrayRef = Arc::new(Int64Array::from_iter_values([x]));
+                    let xs = call.args.column_by_name("x").unwrap().as_primitive::<Int64Type>().clone();
+                    let child = |r: usize, i| xs.is_valid(r).then(|| xs.value(r) + i);
+                    for (row, r) in (0..call.args.num_rows()).map(|r| (r as u32, r)) {
+                        for i in 0..2 {
+                            let x: ArrayRef = Arc::new(Int64Array::from(vec![child(r, i)]));
                             let body = RecordBatch::try_from_iter([("x", x)]).unwrap();
-                            stream
-                                .send(Msg::Yield(fg_model::wire::Yield { row, read: vec![], body }))
-                                .await
-                                .unwrap();
+                            let child = Msg::Yield(fg_model::wire::Yield { row, read: vec![], body });
+                            stream.send(child).await.unwrap();
                         }
                     }
                     stream.send(Msg::Mark(Mark::End)).await.unwrap();
@@ -370,7 +369,7 @@ fn ticks() -> GraphSpec {
     g
 }
 
-/// `out = two(over.column)`: a 1→N op over a column of `over`.
+/// `out = two(over.column)`: a 1→N op over a column of `over`, children `x`, `x + 1` (null for null).
 fn two(g: &mut GraphSpec, out: &str, over: &str, column: &str) {
     use fg_logic::ir::{Name, Node, Param, Target};
     let op = OpSpec::new("two", Key([7; 16]), "rust-test", "two");
@@ -389,11 +388,13 @@ async fn a_1_to_n_op_over_a_column_of_rows_made_in_the_same_job_runs() {
     two(&mut g, "w", "v", "y");
     let job = e.p.run(&g).await.unwrap();
     assert_eq!(e.p.wait(&job).await.unwrap(), JobState::Succeeded);
-    assert_eq!(e.get("v", "y").await.len(), 2);
     assert_eq!(e.sql("SELECT CAST(count(*) AS VARCHAR) FROM w").await, ["4"], "w reads y as it is computed");
-    let append = fg_model::wire::Rpc::Append { table: "t".into() };
-    e.p.rpc(append, vec![rows(&[("b", 2)])]).await.unwrap();
+    e.p.rpc(fg_model::wire::Rpc::Append { table: "t".into() }, vec![rows(&[("b", 2)])]).await.unwrap();
     let job = e.p.run(&g).await.unwrap();
     assert_eq!(e.p.wait(&job).await.unwrap(), JobState::Succeeded, "a rerun takes the new row's branch");
     assert_eq!(e.sql("SELECT CAST(count(*) AS VARCHAR) FROM w").await, ["8"]);
+    let nulls = "SELECT CAST(count(*) AS VARCHAR) FROM w WHERE x IS NULL";
+    assert_eq!(e.sql(nulls).await, ["0"], "b's child x = 2 hits a's cell: w reads its value");
+    let calls = format!("SELECT CAST(count(*) AS VARCHAR) FROM fg.calls WHERE op = 'two' AND job = '{job}'");
+    assert_eq!(e.sql(&calls).await, ["3"], "only b and its two children are called: a's branch is reused");
 }

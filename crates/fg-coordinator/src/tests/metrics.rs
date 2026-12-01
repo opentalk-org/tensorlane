@@ -95,22 +95,18 @@ async fn a_live_leases_workers_reach_fg_workers_without_a_round() {
     let (c, _s) = crate::leases::tests::coordinator().await;
     let n = crate::leases::tests::node(&c).await;
     let s = crate::leases::tests::hello(&n, "n1", false).await;
-    crate::leases::tests::run(&c).await;
-    let _lease = crate::leases::tests::lease(&n).await; // held: no round commits
-    let ops = vec!["f".into()];
-    let w = fg_model::lease::WorkerState {
-        name: "w".into(),
-        process: 7,
-        alive: true,
-        status: "idle".into(),
-        ops,
-    };
+    let (name, status, ops) = ("w".into(), "idle".into(), vec!["f".into()]);
+    let w = fg_model::lease::WorkerState { name, process: 7, alive: true, status, ops };
     let beat = fg_model::lease::Beat { workers: vec![w], ..Default::default() };
+    let mut tick = tokio::time::interval(Duration::from_millis(100)); // beating: the lease stays
     tokio::spawn(async move {
         while s.send(fg_model::wire::Msg::Beat(beat.clone())).await.is_ok() {
-            tokio::time::sleep(Duration::from_millis(100)).await; // a node's beat period; the lease stays
+            tick.tick().await;
         }
     });
+    crate::leases::tests::run(&c).await;
+    let _lease = crate::leases::tests::lease(&n).await; // held: no round commits
     let rows = async || c.0.catalog.rows::<fg_model::fleet::Worker>(Default::default()).await.unwrap();
     fg_testkit::eventually(Duration::from_secs(3), async || rows().await.len() == 1).await;
+    assert_eq!(c.0.fleet.lock().unwrap().leases.len(), 1, "the lease still runs");
 }

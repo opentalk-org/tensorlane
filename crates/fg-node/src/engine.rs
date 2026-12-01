@@ -119,6 +119,28 @@ impl Node {
         let host = Arc::new(Host::new(&config)?);
         let env = &config.runtime;
         let window = Window::new(fg_store::objstore::window(0));
+        {
+            let w = window.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    let rss = std::fs::read_to_string("/proc/self/statm")
+                        .ok()
+                        .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
+                        .unwrap_or(0)
+                        * 4096;
+                    let line = format!(
+                        "MEM pid {} rss {} window {:.3} inbox {}\n",
+                        std::process::id(),
+                        rss >> 20,
+                        w.depth(),
+                        crate::feed::inbox::PROBE_INBOX.load(std::sync::atomic::Ordering::Relaxed) >> 20
+                    );
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/claude-1000/-home-coder-projects-fieldgraph/81420244-5e07-4975-bff5-dc61ed0afb55/scratchpad/nchain-keep/probe.log") { let _ = f.write_all(line.as_bytes()); }
+                }
+            });
+        } // PROBE
         let cap = crate::budget::size(crate::budget::Profile::Io, &host.limits, u64::MAX)?.processes;
         let procs = Arc::new(Procs::new(config.launchers, IDLE)?.capped(cap as usize));
         crate::budget::tend_every(&procs, cap as usize);

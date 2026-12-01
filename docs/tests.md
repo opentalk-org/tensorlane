@@ -258,9 +258,10 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `backoff_schedule` — starts at 100 ms, caps, stops at the deadline, and accounts elapsed attempt time.
 - `config_from_env` — `FG_COMMIT_INTERVAL_MS` (10 s, 200 ms in test mode), `FG_RETENTION` (seconds or s/m/h/d, 0 allowed) and `FG_DISK_CACHE` parse; bad values fail and name the variable.
 
-`crates/fg-logic/src/tests/ir.rs` — **146 lines**
+`crates/fg-logic/src/tests/ir.rs` — **165 lines**
 - `selection_expands_unstored_and_stops_at_stored` — table: column, table and value targets; unstored prerequisites are included; unlisted stored producers are read, not run; an expansion reads the columns of its `over` table; inside a listed member's `fg.graph` group the stored steps run; a view runs the never stored writers of the tables it reads (a column of `Table.of(T)`).
 - `ir_is_canonical` — one graph built in two orders gives the same IR bytes; call sites carry their bound parameters and constants digest, and equal the golden `ir.json` that `python/tests` also checks; a lease IR decodes back to itself.
+- `a_value_over_one_column_depends_on_that_column_only` — a value streaming `t.y` depends on t.y, not t.z (no loop with a column of t taking it); one streaming the whole of t on both; a value its consumer takes runs with it.
 
 `crates/fg-logic/src/tests/keys.rs` — **118 lines**
 - `keys_match_golden_vectors_shared_with_python` — `op_key` over the walked code and lock, and `cell_key` over call-site constants and argument hashes, equal the vectors `python/tests` also checks.
@@ -423,7 +424,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `literal_sync_streams_its_frames_against_the_table` (R1-6) — a literal sent in frames is compared with the table in `_pos` order: frames equal to it are dropped and nothing is held; from the first difference each frame's rows are written as they come, the old rows they cover are held, and those past the literal's end are only addresses; unchanged makes no version, a longer literal appends, an empty one deletes every row.
 - `a_literal_repeating_an_id_in_its_last_frame_is_refused` — no `_id` set is held: a repeat in the last frame of a new table is found in the key-map run of a fragment already written (nothing commits, and the new table is not made); in a stored table, a repeat of a row kept before the first difference is found through the table's key map (no version); a row moved later is no repeat; a redefinition with a column's type changed retypes it.
 
-`crates/fg-coordinator/src/tests/jobs.rs` — **291 lines**
+`crates/fg-coordinator/src/tests/jobs.rs` — **317 lines**
 - `a_loop_component_is_one_target` — a loop's member targets fold into one lease that writes every member table; the target with a column leads, as its Cell computes on the lease's table.
 - `a_row_or_value_op_has_a_progress_row` — a job of a row (stream, 1→N) or value op has a `Job.progress` row for it, counting the rows its parts make; only column ops had one.
 - `a_value_reading_no_table_runs_in_its_ops_hidden_table` — a value with no stream argument gets a job and its op's hidden table `_<op_key>`, not `reads no table`.
@@ -434,6 +435,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_consumer_of_a_value_the_job_computes_waits_for_it` — `t.z` taking value `total` (computed by the job, in t's other target) is granted once the others drained, so it reads the value committed; `t.w` on the same table is not held (targets are keyed per target, not per table).
 - `a_tables_value_consumers_and_their_readers_split_into_a_later_target` — `edges::split`: t's columns taking a value the job computes (z), and its columns reading those (q), form a second target; with the value not run, one target.
 - `a_committed_value_becomes_a_constant_keyed_by_its_content` — `values::put`: an inline stored value through its field path becomes a `Param::Constant` (IPC hex) whose hash is its content key; another value gives another key; a value not committed stays; a missing field fails. A blob value becomes its address (a blob struct) with its field path in `formats::VALUE`, never its bytes, keyed by the blob hash and the path.
+- `a_value_over_a_column_and_its_consumer_on_the_same_table_are_two_targets` — through `targets`: value `total` over t.x and `t.z` taking it are two targets on t (no loop component folds them), and t.z waits (`edges::waiting`).
 
 `crates/fg-node/src/tests/engine.rs` — **347 lines**
 - `calls_complete_in_seq_order` — out-of-order finishes are released in seq order.
@@ -681,7 +683,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `relet_feed_follows_notices_to_the_old_high_water` — the switch to the live tail waits for each producer's committed high-water.
 - `chain_calls_key_by_their_streams_and_constants` — a source or stream call's spec, kind and call key from the lease IR; with `count=N` (`WorkerDef.count`), one lease runs all N ranks under `group_key(call, N)`; rank r's chain is `bucket_key` of it and r, and the group's return (rank 0's) is its table's `.result`. Under `keep=`, a group whose old ranks' chains are stored continues under the old group key. A loop's two members are `ChainKind::Loop`, keyed by their outside streams and their own table's name (distinct per member, equal by name or through SQL).
 
-`crates/fg-node/src/tests/inbox.rs` — **272 lines**
+`crates/fg-node/src/tests/inbox.rs` — **278 lines**
 - `a_live_input_never_holds_its_writers_back_and_spills_past_its_credit` — a live input takes every message at once whoever reads it, keeps the credit in memory, spills the rest to the lease's temporary directory, reads it back in order, and removes the spill; `Ended` reaches every input.
 - `a_lone_in_order_input_of_one_writer_holds_its_edge_credit_until_its_rows_are_taken` (O-D5) — the lone in-order input of one writer keeps each message's edge credit (`fg_link::Owed`) until the message goes on: the writer's credit stays spent while nobody reads, and comes back as the rows come out in order.
 - `a_held_input_never_stalls_the_messages_of_the_coordinator` — while a held input is unread, its writer's rows and a coordinator message still go in: the live router never stalls.
@@ -819,8 +821,8 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 
 ### MVP 3 · Integration, Rust — 390 lines, 8 tests
 
-`crates/fg-embed/tests/streams.rs` — **270 lines**
-- `a_worker_killed_mid_call_restarts_and_rewrites_its_rows` — a stream call with no checkpoints whose worker exits at row d, after a, b and c committed in two rounds, restarts in the node and rewrites them: the output is a fresh run's, with no `_id written twice`.
+`crates/fg-embed/tests/streams.rs` — **283 lines**
+- `a_worker_killed_mid_call_restarts_and_rewrites_its_rows` — a stream call with no resume, like Python's `running` with resume unset: user-keyed rows `y<x>` and, after every 2 rows, a typed `Seen` record row (`fg.type`); its worker exits at row d, after a, b and c committed in two rounds, restarts in the node and rewrites them: the output is a fresh run's, records in place, with no `_id written twice`.
 - `parent_call_key_change_aborts_expansion_only_then` (§4 #6) — relabelling a parent mid-expansion keeps going; changing an argument column drops unsent chunks and voids after the sent ones.
 - `refresh_voids_are_deletes_and_cascade` (§4 #40) — refresh voids flow as table deltas to every reader.
 - `restart_voids_after_the_restart_link_then_appends` (§4 #10) — a call restarted after link k voids `[block, >k]` and writes later links under higher k; no row is replaced in place.

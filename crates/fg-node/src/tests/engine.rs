@@ -345,3 +345,19 @@ async fn the_feeds_end_of_a_loop_members_table_reaches_its_column_not_the_other_
     assert_eq!(got(Some(2)).await, [false, false, false], "nor does it take the column's rows of it again");
     assert_eq!(got(Some(1)).await, [true, false, true], "it takes them from member 2");
 }
+
+#[tokio::test]
+async fn a_value_call_that_hit_ends_no_edge_of_the_lease_table() {
+    // Its lease's column of the same table still sends rows: a reader of them waits for those.
+    let (node, _coordinator) = pair(Carrier::Mem(Faults::default())).await.unwrap();
+    let outbox = Outbox::new(Window::new(1 << 20), 1..99);
+    let p = Publisher::new(GenId(1), TableId(1), node.open("publish").await.unwrap(), outbox);
+    let (out, mut edge) = mpsc::channel(8);
+    let mut sink = Sink::new(store(), p, out, Duration::from_secs(3600));
+    let spec = crate::range::Spec { value: Some("tot".into()), ..crate::range::tests::spec(0, false) };
+    let mut r =
+        crate::range::Range::new(spec, Arc::new(crate::range::tests::Worker::default()), Default::default());
+    r.status = fg_model::record::ChainStatus::Returned;
+    Driver::finish(&mut r, &mut sink).await.unwrap();
+    assert!(edge.try_recv().is_err(), "a value call writes no rows of the lease's table");
+}

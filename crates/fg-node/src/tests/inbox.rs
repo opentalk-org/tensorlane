@@ -131,7 +131,7 @@ async fn a_lone_in_order_input_of_one_writer_holds_its_edge_credit_until_its_row
     let dir = tempfile::tempdir().unwrap();
     let (tx, rx) = mpsc::channel(1);
     let a = TableId(1);
-    let mut outs = crate::feed::inbox::spool(rx, &[(a, true)], dir.path(), fg_link::STREAM_CREDIT as usize);
+    let mut outs = crate::feed::inbox::spool(rx, &[(a, true)], dir.path(), 1024); // past 1 KiB, others spill
     let (writer, reader) = fg_link::pair(fg_link::Carrier::Mem(Default::default())).await.unwrap();
     let edge = writer.open("edge").await.unwrap();
     let batch = |p: i64| Msg::Rows { batch: rows(&["r"], &[p]), file: FileId(9) };
@@ -151,7 +151,13 @@ async fn a_lone_in_order_input_of_one_writer_holds_its_edge_credit_until_its_row
     let ten = std::time::Duration::from_secs(10);
     let first = tokio::time::timeout(ten, a_rx.recv()).await.unwrap().unwrap().unwrap();
     assert!(matches!(first.1, Msg::Rows { .. }));
-    assert!(edge.credit() < full, "the rows the input holds keep their credit");
+    let full_again = async {
+        while edge.credit() < full {
+            tokio::task::yield_now().await;
+        }
+    };
+    let held = tokio::time::timeout(std::time::Duration::from_millis(300), full_again).await;
+    assert!(held.is_err(), "the rows the input holds keep their credit, past its memory budget too");
     // Read, they give it back, and every row comes out in order.
     let mut seen = vec![0];
     let read = async {

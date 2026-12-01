@@ -195,6 +195,9 @@ fn tables_read<'a>(g: &'a GraphSpec, name: &'a Name, facts: &'a Facts) -> BTreeS
     match (name, g.nodes.get(name)) {
         (Name::Column { table, .. }, _) | (Name::Writer { source: table, .. }, _) => [table.as_str()].into(),
         (Name::View(v), _) => facts.view_reads.get(v).into_iter().flatten().map(String::as_str).collect(),
+        (_, Some(n @ Node::Rows { over: Some(t), .. })) => {
+            n.streams().into_iter().chain([t.as_str()]).collect()
+        }
         (_, Some(node)) => node.streams().into_iter().collect(),
         _ => BTreeSet::new(),
     }

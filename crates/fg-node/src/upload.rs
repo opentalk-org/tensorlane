@@ -193,10 +193,8 @@ impl Outbox {
         let rest = s.held.split_off(&(seq + 1));
         drop(std::mem::replace(&mut s.held, rest));
         s.acked = s.acked.max(seq);
-        if s.waits > 0 {
-            s.since = Some(Instant::now());
-        }
         drop(s);
+        self.progress();
         if !ids.is_empty() {
             self.ids.0.lock().unwrap().push_back(ids);
             self.ids.1.notify_waiters();
@@ -265,7 +263,13 @@ pub(crate) async fn push(
     // Rows wait for the first follower set (the lease's, or the `Followers` that follows it): a
     // row taken earlier would reach no follower.
     let Some(first) = followers.recv().await else { return };
+    let probe = |m: String| {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/claude-1000/-home-coder-projects-fieldgraph/81420244-5e07-4975-bff5-dc61ed0afb55/scratchpad/nchain-keep/probe.log") { let _ = writeln!(f, "PROBE {:?} w{} t{} {m}", std::time::SystemTime::now(), writer.0, table.0); }
+    };
+    probe(format!("first {:?}", first.iter().map(|f| f.generation.0).collect::<Vec<_>>()));
     refollow((writer, table), &dial, (&mut links, &mut edges), first).await;
+    probe(format!("edges {:?}", edges.iter().map(|e| e.0.0).collect::<Vec<_>>()));
     let mut pushed = false; // a follower joining later missed rows: it gets no edge (`Writers::take`)
     loop {
         let set = tokio::select! {
@@ -291,6 +295,13 @@ pub(crate) async fn push(
             }
             Some(now) = followers.recv() => Some(now),
         };
+        if let Some(now) = &set {
+            probe(format!(
+                "set {:?} pushed {pushed} edges {:?}",
+                now.iter().map(|f| f.generation.0).collect::<Vec<_>>(),
+                edges.iter().map(|e| e.0.0).collect::<Vec<_>>()
+            ));
+        }
         if let Some(now) = set {
             let now = now.into_iter().filter(|f| !pushed || edges.iter().any(|e| e.0 == f.generation));
             let now = now.collect();
