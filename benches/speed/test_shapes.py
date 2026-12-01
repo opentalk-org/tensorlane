@@ -154,7 +154,7 @@ def test_ordered_merge_under_skew(monkeypatch, tmp_path):
     while job.wait(0.02).status in ("queued", "running") and time.perf_counter() < end:
         if (done := sum(r["done"] for r in job.progress().to_pylist())) != last:
             last, gaps, at = done, [*gaps, time.perf_counter() - at], time.perf_counter()
-    worst = max(gaps[1:], default=float("inf"))
+    worst = max(gaps[1:], default=time.perf_counter() - (end - 60))  # no gap: the whole run
     pct = record("ordered merge progress gap", 0.2, worst, unit="s", rows=4000, status=job.status)
     assert job.status == "succeeded" and pct >= 75
 

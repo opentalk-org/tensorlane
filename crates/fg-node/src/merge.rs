@@ -199,7 +199,12 @@ pub(crate) struct Rescan {
 impl Rescan {
     pub(crate) fn new(store: Store, lease: Arc<Lease>, spec: &InputSpec, region: bool) -> Rescan {
         let columns = super::listed(spec);
-        Rescan { store, lease, input: super::Input { table: spec.table, ordered: true, columns }, region }
+        Rescan {
+            store,
+            lease,
+            input: super::Input { table: spec.table, ordered: true, columns, skip: Default::default() },
+            region,
+        }
     }
 
     pub(crate) fn pass(&self) -> BoxStream<'static, Result<Msg>> {

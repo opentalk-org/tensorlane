@@ -8,9 +8,11 @@
 //! - A table with work in flight and no commit for `STALL` is stalled (`STALL DETECTED`); an idle
 //!   one never is.
 //! - `Job.progress` (execution.md) comes first: op, rows_in, done, cached, pending, failed,
-//!   throughput, workers; an ended job keeps its final rows among the last `ENDED` jobs. `fg status`
+//!   throughput, workers; an ended job's final counts live in its catalog row (`Job.progress`), so
+//!   they outlive the coordinator's memory and a restart. `fg status`
 //!   rows (`status_rows`) carry the total, rates, ETA and stall status.
 
+use crate::jobs::Count;
 use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, UInt64Array};
 use fg_model::ids::JobId;
 use std::collections::VecDeque;
@@ -63,9 +65,6 @@ impl Meter {
         active && now.saturating_sub(self.last_commit.unwrap_or(since)) >= STALL
     }
 }
-
-/// Ended jobs whose final progress rows stay readable.
-pub const ENDED: usize = 256;
 
 /// One progress row per op of a job.
 pub struct Progress<'a> {
@@ -130,6 +129,36 @@ pub fn status_rows(now: Duration, progress: &[Progress]) -> RecordBatch {
     .expect("progress columns agree")
 }
 
+/// An ended job's final counts, as its catalog row keeps them (`Job.progress`): the seconds it
+/// ran and, per op, done, cached and failed. `counts` are `run`'s with its last parts tallied.
+pub(crate) fn final_counts(run: &crate::Run, counts: &std::collections::BTreeMap<String, Count>) -> String {
+    let op = |(column, op): (&String, &String)| {
+        let c = counts.get(column).copied().unwrap_or_default();
+        serde_json::json!([op, c.done, c.cached, c.failed])
+    };
+    let ops: Vec<_> = run.ops.iter().map(op).collect();
+    serde_json::json!({"secs": run.since.elapsed().as_secs_f64(), "ops": ops}).to_string()
+}
+
+/// The `Job.progress` rows of final counts (`final_counts`): no workers, as the job ended.
+fn of_final(json: &str) -> RecordBatch {
+    let (v, idle) = (serde_json::from_str::<serde_json::Value>(json).unwrap_or_default(), Meter::default());
+    let n = |o: &serde_json::Value, i: usize| o[i].as_u64().unwrap_or(0);
+    let ops = v["ops"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let row =
+        |o: &serde_json::Value| (o[0].as_str().unwrap_or_default().to_owned(), n(o, 1), n(o, 2), n(o, 3));
+    let ops: Vec<(String, u64, u64, u64)> = ops.iter().map(row).collect();
+    let progress: Vec<Progress> = ops
+        .iter()
+        .map(|(op, done, cached, failed)| {
+            let (done, cached, failed) = (*done, *cached, *failed);
+            Progress { op, done, cached, failed, total: None, workers: 0, meter: &idle, stalled: false }
+        })
+        .collect();
+    let secs = Duration::from_secs_f64(v["secs"].as_f64().unwrap_or(0.0).max(0.0));
+    rows(secs, &progress)
+}
+
 type Rows = fn(Duration, &[Progress]) -> RecordBatch;
 
 /// The `to` rows (`rows` or `status_rows`) of `run`, whose job holds `workers` live processes.
@@ -146,15 +175,16 @@ pub(crate) fn of_run(run: &crate::Run, workers: u64, to: Rows) -> RecordBatch {
 }
 
 impl crate::Shared {
-    /// `Job.progress` rows: live while the job runs, its final rows once it ended, else none.
-    pub(crate) fn progress(&self, job: JobId) -> RecordBatch {
-        if let Some((_, last)) = self.ended.lock().unwrap().iter().find(|(j, _)| *j == job) {
-            return last.clone();
-        }
+    /// `Job.progress` rows: live while the job runs, then the final counts its catalog row keeps.
+    pub(crate) async fn progress(&self, job: JobId) -> RecordBatch {
         let workers = self.workers_of(job);
-        match self.runs.lock().unwrap().get(&job) {
-            Some(run) => of_run(run, workers, rows),
-            None => rows(Duration::ZERO, &[]),
+        let live = self.runs.lock().unwrap().get(&job).map(|run| of_run(run, workers, rows));
+        if let Some(live) = live {
+            return live;
+        }
+        match self.catalog.job(job).await {
+            Ok(Some(fg_model::record::Job { progress: Some(json), .. })) => of_final(&json),
+            _ => rows(Duration::ZERO, &[]),
         }
     }
 
@@ -165,16 +195,6 @@ impl crate::Shared {
             Some(run) => of_run(run, 0, status_rows),
             None => status_rows(Duration::ZERO, &[]),
         }
-    }
-
-    /// Keeps `run`'s final rows among the last `ENDED` jobs.
-    pub(crate) fn keep_final(&self, job: JobId, run: &crate::Run) {
-        let last = of_run(run, self.workers_of(job), rows);
-        let mut ended = self.ended.lock().unwrap();
-        if ended.len() == ENDED {
-            ended.pop_front();
-        }
-        ended.push_back((job, last));
     }
 
     /// Live worker processes on the nodes holding the job's leases.

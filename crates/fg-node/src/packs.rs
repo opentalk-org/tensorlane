@@ -114,6 +114,20 @@ impl Publisher {
         Ok(Arc::new(StructArray::try_new(s.fields().clone(), columns, s.nulls().cloned())?))
     }
 
+    /// Sends each `Landed` of the part just sent as its PUT finishes, not with the next part: the
+    /// round that commits the part waits for it (O-R9). `land` still reports a failed PUT.
+    pub(super) fn land_each(&self) {
+        for (seq, id, put) in self.landing.iter().filter(|l| l.0 == self.seq).cloned() {
+            let (stream, landed) =
+                (self.stream.clone(), fg_model::wire::Msg::Landed(Landed { seq, files: vec![id] }));
+            tokio::spawn(async move {
+                if put.await.is_ok() {
+                    _ = stream.send(landed).await;
+                }
+            });
+        }
+    }
+
     /// Sends `Landed` for the packs of sent parts whose PUT finished; with `all`, waits for them.
     pub async fn land(&mut self, all: bool) -> Result<()> {
         let done = |l: &(u64, FileId, Put)| l.0 > 0 && (all || l.2.peek().is_some());

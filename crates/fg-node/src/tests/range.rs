@@ -223,17 +223,18 @@ async fn an_edit_of_a_row_the_open_link_read_restarts_the_call_with_the_edited_r
     r.edited(0, &[PosRange { lo: Pos(vec![0, 5]), hi: None }]).unwrap(); // not read yet: nothing
     assert!(r.edits.is_empty());
     r.edited(0, &gone).unwrap();
-    let edited = rows(&[1]);
-    let edited = RecordBatch::try_new(edited.schema(), {
-        let mut c = edited.columns().to_vec();
-        c[0] = Arc::new(Int64Array::from(vec![7]));
-        c
-    })
-    .unwrap();
+    // The edit's row comes in its own column order (`__fg_h, _pos, x`), as an update's does.
+    let one = rows(&[1]);
+    let edited = [("__fg_h", one.column(2).clone()), ("_pos", one.column(1).clone())];
+    let edited = RecordBatch::try_from_iter(
+        edited.into_iter().chain([("x", Arc::new(Int64Array::from(vec![7])) as ArrayRef)]),
+    );
+    let edited = edited.unwrap();
     r.feed(Event::Rows { input: 0, batch: edited, file: FileId(102) }, &mut s).await.unwrap();
     r.round(&mut s).await.unwrap();
     r.finish(&mut s).await.unwrap();
-    assert_eq!(ys(&s), [10, 70], "the call ran again over the edited row");
+    let ys: Vec<i64> = s.0.iter().map(|b| b["y"].as_primitive::<Int64Type>().value(0)).collect();
+    assert_eq!(ys, [10, 70], "the call ran again over the edited row");
     assert_eq!(s.outs("Void").len(), 1, "the old call's row is voided");
     assert_eq!(w.0.lock().unwrap().len(), 2);
 }

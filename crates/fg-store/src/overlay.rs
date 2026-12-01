@@ -24,7 +24,7 @@ use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
-use fg_model::ids::{FileId, Key, TableId};
+use fg_model::ids::{FileId, Key, RowAddr, TableId};
 use fg_model::record::{self, File};
 use fg_model::{Error, Result};
 use futures::stream::BoxStream;
@@ -230,6 +230,20 @@ impl OverlayTable {
         let ty = self.schema.field_with_name(column)?.data_type();
         index::typed_hits(&self.store, self.t, ds, &self.files, column, ty, lookup).await
     }
+}
+
+/// The addresses of the live rows of `t` at its head whose `_id` is one of `ids`, from the
+/// fragments' `_id` runs alone: no row is read.
+pub async fn id_addrs(store: &Store, catalog: &Catalog, t: TableId, ids: &[&str]) -> Result<Vec<RowAddr>> {
+    if catalog.head(t).await?.is_none() {
+        return Ok(vec![]);
+    }
+    let table = OverlayTable::open(store, catalog, t, None, &[]).await?;
+    let ids = ids.iter().map(|s| ScalarValue::Utf8(Some(s.to_string()))).collect();
+    let found = table.find("_id", Lookup::Values(ids)).await?;
+    let addrs =
+        |(f, rows): (FileId, Option<Vec<u32>>)| rows.into_iter().flatten().map(move |r| RowAddr::new(f, r));
+    Ok(found.into_iter().flat_map(addrs).collect())
 }
 
 /// The schema of `tables::fragment_rows`' batches of every column, from the manifest: no row is read.

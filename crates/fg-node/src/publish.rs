@@ -308,6 +308,7 @@ impl Publisher {
         self.unacked.push_back((ids.clone(), part.clone()));
         self.landing.iter_mut().filter(|l| l.0 == 0).for_each(|l| l.0 = self.seq);
         self.send(ids, part).await?;
+        self.land_each();
         self.land(false).await?;
         Ok(self.seq)
     }

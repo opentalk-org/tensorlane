@@ -291,7 +291,7 @@ impl Limit {
 }
 
 /// A call this quick grows the rows per call; one 8 times as slow shrinks them.
-const QUICK: Duration = Duration::from_millis(25);
+pub(crate) const QUICK: Duration = Duration::from_millis(25);
 const MAX_ROWS: usize = 1024;
 
 /// What a call over some rows gave.

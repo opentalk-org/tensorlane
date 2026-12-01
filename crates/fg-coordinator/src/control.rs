@@ -275,7 +275,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, mut batches: Vec<RecordBa
             reply(Reply::Done)
         }
         Rpc::Upgrade { .. } => later("cluster updates", 2),
-        Rpc::Progress { job } => rows(vec![s.progress(job)]),
+        Rpc::Progress { job } => rows(vec![s.progress(job).await]),
         Rpc::Diagram { ir } => {
             let plan = crate::facts::plan(&s.store, &s.catalog, &s.facts, &ir, &Default::default()).await?;
             let tables = s.catalog.tables().await?.into_iter().map(|t| t.name).collect();

@@ -281,24 +281,21 @@ impl Range {
     }
 
     /// Restarts the call from the last link after an edit, each edited input's held rows (the
-    /// edit's own rows among them) in `_pos` order.
+    /// edit's own rows among them, in their own column order) in `_pos` order.
     pub(crate) async fn rewind(&mut self, sink: &mut dyn Sink) -> Result<()> {
         let Some((held, _)) = self.held.as_mut().filter(|_| !self.edits.is_empty()) else { return Ok(()) };
         for input in std::mem::take(&mut self.edits) {
             let of = |e: &Event| matches!(e, Event::Rows { input: i, .. } if *i == input);
             let (rows, rest): (VecDeque<Event>, VecDeque<Event>) = held.drain(..).partition(of);
             *held = rest;
-            let (mut batches, mut files) = (vec![], vec![]);
-            for ev in rows {
-                let Event::Rows { batch, file, .. } = ev else { unreachable!("rows") };
-                (batches.push(batch), files.push(file));
-            }
+            let pair = |e| if let Event::Rows { batch, file, .. } = e { Some((batch, file)) } else { None };
+            let (batches, files): (Vec<RecordBatch>, Vec<_>) = rows.into_iter().filter_map(pair).unzip();
             let Some(schema) = batches.first().map(|b| b.schema()) else { continue };
-            // An edit's rows come in their own column order: each takes the first batch's.
-            let cols =
-                |b: &RecordBatch| schema.fields().iter().map(|f| b.schema().index_of(f.name())).collect();
-            let like = |b: &RecordBatch| cols(b).and_then(|c: Vec<usize>| b.project(&c));
-            let all = concat_batches(&schema, &batches.iter().map(like).collect::<Result<Vec<_>, _>>()?)?;
+            let like = |b: &RecordBatch| -> Result<RecordBatch> {
+                let cols = schema.fields().iter().map(|f| b.schema().index_of(f.name()));
+                Ok(b.project(&cols.collect::<std::result::Result<Vec<_>, _>>()?)?)
+            };
+            let all = concat_batches(&schema, &batches.iter().map(like).collect::<Result<Vec<_>>>()?)?;
             let pos = crate::chain::positions(&all)?;
             let mut order: Vec<u32> = (0..all.num_rows() as u32).collect();
             order.sort_by(|a, b| pos[*a as usize].cmp(&pos[*b as usize]));

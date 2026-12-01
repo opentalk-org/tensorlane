@@ -68,3 +68,22 @@ fn progress_has_the_contract_columns_and_pending_adds_up() {
     let tp = rows.column_by_name("throughput").unwrap().as_any().downcast_ref::<Float64Array>().unwrap();
     assert!(tp.is_valid(0) && (tp.value(0) - 2.0).abs() < 1e-9, "done per elapsed second");
 }
+
+#[tokio::test]
+async fn an_ended_jobs_progress_survives_a_restart() {
+    // Ended jobs kept their final rows in memory only (the last 256): a restart lost them.
+    let (c, s) = crate::leases::tests::coordinator().await;
+    let job = crate::leases::tests::run(&c).await;
+    c.cancel(job).await;
+    let ops = |b: &RecordBatch| b.column_by_name("op").map(|o| o.len()).unwrap_or(0);
+    assert_eq!(ops(&c.0.progress(job).await), 1, "one row per op once it ended");
+    c.shutdown().await.unwrap();
+    let store = fg_store::objstore::Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    let catalog =
+        fg_store::catalog::Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
+    let ms = Duration::from_millis;
+    let config =
+        crate::Config { commit_interval: ms(50), window: 1 << 20, beat: ms(200), lease_ttl: ms(600) };
+    let again = crate::Coordinator::open(store, catalog, config).await.unwrap();
+    assert_eq!(ops(&again.0.progress(job).await), 1, "read from the job's catalog row");
+}

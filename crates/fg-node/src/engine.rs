@@ -49,6 +49,10 @@ pub(crate) struct Event {
 pub(crate) trait Driver: Send {
     /// Tables read, ordered flag, columns.
     fn inputs(&self) -> Vec<InputSpec>;
+    /// Fragments of `table` it needs no row of; the feed skips a fragment every reader skips.
+    fn skips(&self, _table: TableId) -> BTreeSet<fg_model::ids::FileId> {
+        BTreeSet::new()
+    }
     /// One input event.
     fn event<'a>(&'a mut self, ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>>;
     /// The commit interval ended: flush what the round may publish.

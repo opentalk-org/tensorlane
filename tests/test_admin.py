@@ -1,7 +1,10 @@
 """Operations views: fg.edges, progress, diagrams and the status commands (MVP 5)."""
 
+import json
 import os
+import shutil
 import signal
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -172,3 +175,129 @@ def test_call_temp_dirs_are_removed_after_cancel_and_worker_death(p, tmp_path, r
         for node in ("node-a", "node-b"):
             request.getfixturevalue("cluster").restart(node)
         wait_until(lambda: not orphan.exists(), 30)
+
+
+def fg_cmd(p, *args: str, stdin: str | None = None) -> subprocess.CompletedProcess:
+    """`fg ARGS` where `p` is (cli.md "Location and credentials")."""
+    where = {"FG_CLUSTER": p._cluster} if p._cluster else {"FG_STORE": str(p._store)}
+    env = {**os.environ, "FG_PROJECT": p.name, **where}
+    return subprocess.run(
+        [FG, *args], env=env, capture_output=True, text=True, input=stdin, timeout=120, check=False
+    )
+
+
+def boom(x: int) -> int:
+    if x % 3 == 0:
+        raise KeyError(f"row {x}")
+    if x % 3 == 1:
+        raise ValueError(f"row {x}")
+    return x
+
+
+def test_progress_shows_known_totals_before_prefetch(p, tmp_path):
+    from test_jobs import gated
+
+    n = 23_112
+    t = p.table("t", [{"id": str(i), "x": i % 5} for i in range(n)])
+    gate = tmp_path / "gate"
+    t["y"] = fg.op(gated)(t.x, str(gate), str(tmp_path / "pids"))
+    job = p.run(t.y)
+    wait_until(lambda: job.progress().to_pylist()[0]["done"] > 0, 60)
+    [row] = job.progress().to_pylist()
+    assert row["rows_in"] == n, "the known total, before every row was read"
+    for c in ("rate_5m", "rate_15m", "eta_s"):
+        assert row[c] is not None and row[c] >= 0, f"{c} is filled from measured rates"
+    gate.touch()
+    assert job.wait(120).status == "succeeded"
+
+
+def test_status_top_nodes_leases_errors_are_sql_views(p):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(9)])
+    t["y"] = fg.op(boom)(t.x)
+    job = p.run(t.y).wait(60)
+    assert job.status == "partial"
+    for cmd in (["status", job.id], ["top", job.id], ["nodes"], ["leases"], ["errors", job.id]):
+        text, js = fg_cmd(p, *cmd), fg_cmd(p, *cmd, "--json")
+        assert text.returncode == 0 and text.stdout.strip(), (cmd, text.stderr)
+        assert js.returncode == 0 and json.loads(js.stdout) is not None, (cmd, js.stderr)
+    out = fg_cmd(p, "errors", job.id, "--group-by", "exception", "--limit", "1", "--json")
+    [group] = json.loads(out.stdout)
+    assert group["exception"] in ("KeyError", "ValueError") and group["count"] == 3, group
+    by_set = json.loads(fg_cmd(p, "errors", job.id, "--group-by", "dataset", "--json").stdout)
+    assert [(g["dataset"], g["count"]) for g in by_set] == [("t", 6)]
+
+
+def test_fg_graph_and_fg_edges_show_what_a_job_ran(p, tmp_path):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(4)])
+    t["y"] = fg.op(stage)(t.x, str(tmp_path / "log"))
+    t["z"] = fg.op(stage_v2)(t.y, str(tmp_path / "log"))
+    job = p.run(t.y).wait(60)
+    out = fg_cmd(p, "graph", job.id, "--json")
+    assert out.returncode == 0, out.stderr
+    graph = json.loads(out.stdout)
+    ran = {b["id"]: b for b in graph["boxes"]}
+    assert any(b.get("rows_out") == 4 for b in ran.values()), "job counters"
+    assert any(b.get("ran") is False for b in ran.values()), "a step the job never ran (z)"
+    q = f"SELECT starved_s, saturated_s, blocked_s FROM fg.edges WHERE job = '{job.id}' AND op = 'stage'"
+    [edge] = p.sql(q).to_pylist()
+    assert all(edge[k] is not None and edge[k] >= 0 for k in edge), "where the time went"
+
+
+@pytest.mark.cluster_only
+def test_joined_and_ssh_nodes_serve_jobs(p, cluster, tmp_path):
+    out = fg_cmd(p, "cluster", "token")
+    assert out.returncode == 0 and out.stdout.startswith("fg-join:"), out.stderr
+    uri = out.stdout.strip()
+    joined = cluster.spawn("node-joined", [FG, "node", "join", uri], cluster.env("node-joined"))
+    try:
+        wait_until(lambda: cluster.sql_nodes() == 3, 60)
+        t = p.table("t", [{"id": str(i), "x": i} for i in range(30)])
+        t["y"] = fg.op(stage)(t.x, str(tmp_path / "log"))
+        assert p.run(t.y).wait(60).status == "succeeded"
+    finally:
+        joined.terminate()
+    bad = uri[:-4] + ("AAAA" if not uri.endswith("AAAA") else "BBBB")  # another CA pin
+    wrong = subprocess.run(
+        [FG, "node", "join", bad], env=cluster.env("node-bad"), capture_output=True, timeout=30, check=False
+    )
+    assert wrong.returncode != 0, "a wrong pin is refused"
+    if subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "localhost", "true"], capture_output=True, check=False
+    ).returncode:
+        pytest.skip("no ssh to localhost for `fg cluster add`")
+    assert fg_cmd(p, "cluster", "add", "ssh://localhost").returncode == 0
+    wait_until(lambda: cluster.sql_nodes() == 3, 120)
+
+
+@pytest.mark.skipif(not shutil.which("fusermount3") or not Path("/dev/fuse").exists(), reason="no FUSE")
+def test_fuse_mount_serves_filename_reads(p, tmp_path):
+    f = tmp_path / "a.bin"
+    f.write_bytes(os.urandom(1 << 20))
+    t = p.table("t", [{"id": "a", "blob": f}])
+    t["n"] = fg.op(read_back)(t.blob)
+    assert p.run(t.n).wait(60).status == "succeeded"
+    assert p.get(t.n) == [1 << 19]
+
+
+def read_back(blob) -> int:
+    """Seeks into a blob by its path (a FUSE file when mounted), then `mmap`s it."""
+    import mmap
+
+    with open(blob, "rb") as f:
+        f.seek(1 << 19)
+        rest = len(f.read())
+        assert len(mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)) == rest + (1 << 19)
+    return rest
+
+
+@pytest.mark.cluster_only
+def test_fg_update_moves_the_cluster_version(p, cluster):
+    before = {r["version"] for r in p.sql("SELECT version FROM fg.nodes WHERE alive").to_pylist()}
+    out = fg_cmd(p, "update", "latest")
+    assert out.returncode == 0, out.stderr
+    wait_until(lambda: cluster.sql_nodes() == 2, 120)
+    after = {
+        r["version"]
+        for r in cluster.project(p.name).sql("SELECT version FROM fg.nodes WHERE alive").to_pylist()
+    }
+    assert len(after) == 1 and len(before) == 1, "every node runs the cluster's one version"

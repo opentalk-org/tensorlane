@@ -132,3 +132,44 @@ fn rank_peers_are_host_port_by_rank_on_ports_free_here() {
     let single = Lease::new(JobId(1), GenId(1), TableId(1), fg_model::wire::Work::Graph(vec![]), 0..1);
     assert!(peers(&[single], addrs(), (0, |_| true)).is_empty());
 }
+
+/// `fg worker scale` reaches every node running the worker; `fg cluster rm` drains the node it
+/// names, which then gets no new lease (its leases are stolen: the test above).
+#[tokio::test]
+async fn scale_and_drain() {
+    let (c, _store) = coordinator().await;
+    let (a, b) = (node(&c).await, node(&c).await);
+    let (ca, cb) = (hello(&a, "a", false).await, hello(&b, "b", false).await);
+    let w = fg_model::lease::WorkerState {
+        name: "w".into(),
+        process: 1,
+        alive: true,
+        status: "idle".into(),
+        ops: vec![],
+    };
+    for s in [&ca, &cb] {
+        let beat = fg_model::lease::Beat { workers: vec![w.clone()], ..Default::default() };
+        s.send(Msg::Beat(beat)).await.unwrap();
+    }
+    let listed =
+        async || c.0.fleet.lock().unwrap().nodes.values().filter(|n| !n.workers.is_empty()).count() == 2;
+    fg_testkit::eventually(std::time::Duration::from_secs(5), listed).await;
+    let ask = async |rpc: fg_model::rpc::Rpc| c.control(rpc, vec![]).await.map(|a| a.reply);
+    ask(fg_model::rpc::Rpc::WorkerScale { name: "w".into(), count: 3 }).await.unwrap();
+    for s in [&ca, &cb] {
+        let Ok(Some(Msg::Scale(scale))) = s.recv().await else { panic!("a scale") };
+        assert_eq!((scale.worker.as_str(), scale.count), ("w", 3), "each node keeps 3 of w");
+    }
+    assert!(
+        ask(fg_model::rpc::Rpc::WorkerScale { name: "nope".into(), count: 1 }).await.is_err(),
+        "no node runs nope"
+    );
+    ask(fg_model::rpc::Rpc::ClusterRm { node: "a".into() }).await.unwrap();
+    let Ok(Some(Msg::Drain(drain))) = ca.recv().await else { panic!("a drain") };
+    assert_eq!(drain.node, "a");
+    run(&c).await;
+    let (_s, l) = lease(&b).await;
+    assert!(l.generation.0 > 0, "the new lease goes to b");
+    let none = tokio::time::timeout(std::time::Duration::from_millis(300), a.accept()).await;
+    assert!(none.is_err(), "a removed node gets no new lease");
+}

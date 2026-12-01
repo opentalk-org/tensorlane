@@ -243,7 +243,8 @@ async fn a_covered_row_whose_input_was_computed_again_is_computed_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn slices_send_their_calls_in_order() {
     // A worker serving calls one by one as they arrive, as a sync process does; x = 17 holds
-    // until `go`, so a later row sent ahead of an earlier one would hold that one back.
+    // until `go`, so a later row sent ahead of an earlier one would hold that one back. Calls
+    // take 30 ms, too slow to grow past one row each.
     let (node, w) = fg_link::pair(fg_link::Carrier::Mem(Faults::default())).await.unwrap();
     let (go, gate) = (Arc::new(tokio::sync::Notify::new()), std::sync::Mutex::new(()));
     let held = go.clone();
@@ -252,6 +253,7 @@ async fn slices_send_their_calls_in_order() {
         while let Some(s) = w.accept().await {
             let Ok(Some(Msg::Call(c))) = s.recv().await else { continue };
             let xs = c.args.column(0).as_primitive::<Int64Type>().values().to_vec();
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
             if xs.contains(&17) {
                 held.notified().await;
             }

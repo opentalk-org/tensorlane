@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     options TEXT NOT NULL DEFAULT '{}',
     workers TEXT NOT NULL DEFAULT '[]',
     error TEXT,
+    progress TEXT,
     PRIMARY KEY (id)
 );
 

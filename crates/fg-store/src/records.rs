@@ -107,7 +107,7 @@ columns! {
     Version: table_id, version, job, committed, rows, lance, kind, round;
     Recipe: table_id, column_name, op_key, job, defined, args, recipe, removed;
     Job: id, name, status, submitted, started, finished, git_commit, git_dirty_hash, bundle, client_host,
-        pinned, project_id, ir, targets, inputs, options, workers, error;
+        pinned, project_id, ir, targets, inputs, options, workers, error, progress;
     File: table_id, id, fragment, column_name, op_key, value_type, version, rows, tail_start, tail_end,
         size, retired, extra;
     Coverage: table_id, fragment, column_name, op_key, files_read, sample, recipe;

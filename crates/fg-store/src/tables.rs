@@ -9,7 +9,9 @@ use crate::catalog::Catalog;
 use crate::cellrun_io::write_lance;
 use crate::objstore::Store;
 use crate::overlay::{Columns, OverlayTable, PLAIN, df_error};
-pub use crate::{lancefile::hold_manifests, lancefile::manifest_files, overlay::fragment_schema};
+pub use crate::{
+    lancefile::hold_manifests, lancefile::manifest_files, overlay::fragment_schema, overlay::id_addrs,
+};
 use arrow_array::{Array, ArrayRef, BooleanArray, ListArray, RecordBatch, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use fg_model::formats::{self, Loc, Row};

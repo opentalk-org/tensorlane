@@ -147,7 +147,7 @@ def bundle(ops) -> tuple[str, pathlib.Path]:
     those import (so the worker's import succeeds), their packages' `__init__.py`, and the nearest
     `uv.lock`, as a canonical tar (sorted paths, mtime 0, uid/gid 0) compressed with zstd. Paths
     are module paths, so the unpacked directory goes on `sys.path`; `__main__` is `__fg_main__.py`.
-    Returns its BLAKE3 hex hash and a local file holding it; over `BUNDLE_LIMIT` it fails naming the
+    Returns its BLAKE3 hex hash and a temporary file holding it, the caller's to delete; over `BUNDLE_LIMIT` it fails naming the
     directory."""
     files, todo = {}, []
     for o in ops:
@@ -189,12 +189,10 @@ def bundle(ops) -> tuple[str, pathlib.Path]:
             tar.addfile(info, io.BytesIO(data))
     data = pa.compress(buf.getvalue(), codec="zstd", asbytes=True)
     digest = blake3.blake3(data).hexdigest()
-    out = pathlib.Path(tempfile.gettempdir()) / "fieldgraph-bundles" / f"{digest}.tar.zst"
-    if not out.exists():
-        out.parent.mkdir(parents=True, exist_ok=True)
-        (tmp := out.with_suffix(f".{os.getpid()}")).write_bytes(data)
-        tmp.replace(out)
-    return digest, out
+    fd, out = tempfile.mkstemp(prefix="fg-bundle-", suffix=".tar.zst")
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    return digest, pathlib.Path(out)
 
 
 _DEFINES = (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)

@@ -344,9 +344,7 @@ async fn commit_parts(
         return Ok(BTreeMap::new());
     }
     let ending = if changes.is_empty() { vec![] } else { s.ending(kept, jobs) }; // rides a manifest
-    for j in &ending {
-        record.edits.push((fg_store::reconcile::PROJECT, CatalogEdit::Job(j.clone())));
-    }
+    record.edits.extend(ending.iter().map(|j| (fg_store::reconcile::PROJECT, CatalogEdit::Job(j.clone()))));
     let _guards = s.locks.lock(tables.iter().copied().filter(|t| !held.contains(t))).await;
     let round = crate::blocks::commit(s, &changes, record, &tables.iter().copied().collect()).await?;
     s.recorded(ending);
@@ -380,7 +378,7 @@ async fn committed(
             streams.push(intake.state(*g, *t));
             let Some(run) = runs.get_mut(&jobs[&(*g, *t)]) else { continue };
             for c in parts.iter().flat_map(|p| &p.part.cells) {
-                let (done, now) = (crate::intake::tally(&mut run.counts, c), run.since.elapsed());
+                let (done, now) = (crate::fence::tally(&mut run.counts, c), run.since.elapsed());
                 run.meters.entry(c.column.clone()).or_default().sample(now, done);
             }
         }

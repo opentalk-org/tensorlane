@@ -165,14 +165,15 @@ pub(crate) fn logs(lines: Vec<crate::tmpdir::OpLine>, dropped: u64) -> Result<Op
     ])?))
 }
 
-/// The failure record of call `id` of column `column`: the error's type, message and traceback.
-pub(crate) fn error_row(id: &str, column: &str, e: &Error) -> Result<RecordBatch> {
+/// The failure record of call `id` of op `op` (also its `column`): the error's type, message and
+/// traceback.
+pub(crate) fn error_row(id: &str, op: &str, e: &Error) -> Result<RecordBatch> {
     let text = e.to_string();
     let mut text = text.splitn(3, '\n').map(str::to_owned).collect::<Vec<_>>();
     text.resize(3, String::new());
     let col = |s: &str| Arc::new(StringArray::from(vec![s])) as ArrayRef;
-    let names = ["_id", "column", "error_type", "message", "traceback"];
-    let values = [id, column, &text[0], &text[1], &text[2]];
+    let names = ["_id", "column", "error_type", "message", "traceback", "op"];
+    let values = [id, op, &text[0], &text[1], &text[2], op];
     Ok(RecordBatch::try_from_iter(names.into_iter().zip(values.map(col)))?)
 }
 

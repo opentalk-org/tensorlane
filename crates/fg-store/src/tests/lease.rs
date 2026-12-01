@@ -5,7 +5,9 @@ async fn a_store_root_holds_one_project() {
     let s = fg_testkit::TempStore::default();
     let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
     claim(&store, "a").await.unwrap();
+    drop(s.faults.take_requests());
     claim(&store, "a").await.unwrap();
+    assert!(s.faults.take_requests().is_empty(), "a root claimed here is not read again");
     let other = claim(&store, "b").await.unwrap_err().to_string();
     assert!(other.contains("\"a\""), "{other}");
 }

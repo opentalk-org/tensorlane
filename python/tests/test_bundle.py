@@ -17,10 +17,15 @@ from fieldgraph import bind, codec
 from fieldgraph.blob import Blob, bundle_path
 
 
+def read(blobs: dict) -> dict:
+    return {h: pathlib.Path(f).read_bytes() for h, f in blobs.items()}
+
+
 def fake():
     p, calls = fg.Project("p", None), []
     p._rt = types.SimpleNamespace(
-        run=lambda ir, workers, options, meta, blobs: calls.append((meta, blobs)) or "job-1",
+        # the runtime reads each blob file during the call; `run` deletes a bundle's after it
+        run=lambda ir, workers, options, meta, blobs: calls.append((meta, read(blobs))) or "job-1",
         sql=lambda q, params, **kw: calls.append(kw) or [pa.record_batch({"n": [1]})],
         get_column=lambda t, c, **kw: calls.append(kw) or pa.table({"v": [2]}),
         declare=lambda *a: None,
@@ -82,7 +87,7 @@ def test_run_uploads_the_reached_source_and_lockfile_as_one_canonical_tar_zst(mo
     p.run(t.y), p.run(t.y)
     (meta, blobs), again = runs[0], runs[1]
     assert again == (meta, blobs) and list(blobs) == [meta["bundle"]], "one blob, the same bytes each run"
-    data = pathlib.Path(blobs[meta["bundle"]]).read_bytes()
+    data = blobs[meta["bundle"]]
     assert blake3.blake3(data).hexdigest() == meta["bundle"]
     members = tarfile.TarFile(
         fileobj=io.BytesIO(pa.CompressedInputStream(pa.BufferReader(data), "zstd").read())

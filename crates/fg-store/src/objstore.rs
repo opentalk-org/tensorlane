@@ -78,6 +78,8 @@ pub struct Store {
     heads: Arc<Mutex<HashMap<TableId, Heads>>>,
     /// Committed cell runs and manifests read here, decoded: neither ever changes.
     pub(crate) runs: Arc<Memo<Decoded>>,
+    /// The project `lease::claim` found or made the root's: a marker never changes.
+    pub(crate) claimed: Arc<std::sync::OnceLock<String>>,
     pub(crate) inner: Arc<dyn ObjectStore>,
     /// `inner` with per-table stores over their tables' prefixes (`placement`).
     pub(crate) router: crate::placement::Router,
@@ -129,6 +131,7 @@ impl Store {
             footers: Arc::default(),
             heads: Arc::default(),
             runs: Arc::new(Memo { budget: MEMO, held: Mutex::default() }),
+            claimed: Arc::default(),
         })
     }
 

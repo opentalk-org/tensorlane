@@ -105,8 +105,8 @@ async fn route(s: &Arc<Shared>, stream: Stream, grant: &Grant) {
     }
 }
 
-/// The most request rows one rpc may send, in Arrow bytes; larger edits append through a write
-/// grant, whose rows never pass through the coordinator.
+/// The most request rows one rpc may send, in Arrow bytes, blobs aside; larger edits append
+/// through a write grant, whose rows never pass through the coordinator.
 pub(crate) const REQUEST_BYTES: usize = 64 << 20;
 
 async fn rpc(s: &Arc<Shared>, stream: Stream, grant: &Grant) {
@@ -117,12 +117,12 @@ async fn rpc(s: &Arc<Shared>, stream: Stream, grant: &Grant) {
     loop {
         match stream.recv().await {
             Ok(Some(Msg::Batch(b))) => {
-                bytes += b.get_array_memory_size();
+                let blob = b.schema().metadata().contains_key(fg_model::rpc::BLOBS); // to packs
+                bytes += if blob { 0 } else { b.get_array_memory_size() };
                 if bytes > REQUEST_BYTES {
-                    let mib = REQUEST_BYTES >> 20;
-                    return stream
-                        .fail(&format!("request rows over {mib} MiB: append through a write grant"))
-                        .await;
+                    let why =
+                        format!("rows over {} MiB: append them with a write grant", REQUEST_BYTES >> 20);
+                    return stream.fail(&why).await;
                 }
                 rows.push(b);
             }

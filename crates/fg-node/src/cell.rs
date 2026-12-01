@@ -16,7 +16,7 @@ use crate::publish::{Flushed, Writer};
 use crate::stamp;
 use arrow_array::{RecordBatch, UInt32Array};
 use fg_logic::ir;
-use fg_model::ids::{Key, TableId};
+use fg_model::ids::{FileId, Key, TableId};
 use fg_model::wire::{Msg, Round};
 use fg_model::{Error, Result};
 use futures::future::BoxFuture;
@@ -145,11 +145,15 @@ impl Cell {
         }
     }
 
-    /// Waits until a slice sent its first call, or needs none; what was computed meanwhile commits.
+    /// Waits until a slice sent its first call, or needs none, or a quick call's time passed (a
+    /// stuck link holds back no other worker); what was computed meanwhile commits.
     async fn sent(&mut self, mut heard: oneshot::Receiver<()>, sink: &mut Sink) -> Result<()> {
+        let stuck = tokio::time::sleep(crate::batcher::QUICK);
+        tokio::pin!(stuck);
         loop {
             tokio::select! {
                 _ = &mut heard => return Ok(()),
+                () = &mut stuck => return Ok(()),
                 _ = sink.due() => {
                     self.drain(sink, true).await?;
                     sink.publish(Round::Interval).await?;
@@ -201,6 +205,17 @@ impl Driver for Cell {
         }
         columns.dedup();
         vec![InputSpec { table: self.table, ordered: true, columns }]
+    }
+
+    /// The fragments every stage covers (requests.md `run.1pct`: coverage skips them unread),
+    /// unless `refresh=` slices rows that may be in them.
+    fn skips(&self, table: TableId) -> BTreeSet<FileId> {
+        let shared = self.shared();
+        let mut stages = shared.columns.iter().filter(|_| table == self.table);
+        let Some(first) = stages.next().filter(|_| shared.columns.iter().all(|c| c.sliced.is_empty())) else {
+            return BTreeSet::new();
+        };
+        stages.fold(first.covered.clone(), |all, c| all.intersection(&c.covered).copied().collect())
     }
 
     fn event<'a>(&'a mut self, ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {

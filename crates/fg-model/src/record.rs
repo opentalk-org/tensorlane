@@ -178,6 +178,10 @@ pub struct Job {
     pub options: String,
     pub workers: String,
     pub error: Option<String>,
+    /// `Job.progress` once the job ended: its final counts per op (JSON), so they outlive the
+    /// coordinator's memory.
+    #[serde(default)]
+    pub progress: Option<String>,
 }
 
 /// A committed file: a fragment (`fragment == id`) or a cell run of `column_name` under `op_key`

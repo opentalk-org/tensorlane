@@ -4,6 +4,7 @@ third-party crate of the workspace. Warn on product files under the minimum size
 Budgets: budget.toml (product) and docs/tests.md (one `path` — **N lines** entry per test file).
 """
 
+import ast
 import re
 import sys
 import tomllib
@@ -13,6 +14,22 @@ ROOT = Path(__file__).resolve().parent.parent
 APPS = {"fg", "fg-py", "fg-embed", "fg-deps", "fg-deps-dylib"}
 FILE_MIN = 150
 ENTRY_FILES = {"lib.rs", "main.rs", "build.rs", "__init__.py"}
+
+
+def python_style(src: str) -> list[str]:
+    """Formatter suppressions and dense comprehensions hide line count and read poorly: refuse both."""
+    out = [
+        f"line {i}: `# fmt: off/skip` is not allowed"
+        for i, line in enumerate(src.splitlines(), 1)
+        if re.search(r"#\s*fmt:\s*(off|skip)", line)
+    ]
+    comps = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+    for n in ast.walk(ast.parse(src)):
+        if isinstance(n, comps):
+            inner = [m for m in ast.walk(n) if m is not n]
+            if len(n.generators) > 1 or any(isinstance(m, comps + (ast.NamedExpr,)) for m in inner):
+                out.append(f"line {n.lineno}: nested or multi-`for` comprehension (write a loop)")
+    return out
 
 
 def lines(p: Path) -> int:
@@ -92,6 +109,8 @@ def main() -> int:
         n, rel = lines(p), p.relative_to(ROOT).as_posix()
         if p.suffix == ".rs" and "rustfmt::skip" in p.read_text():
             errors.append(f"{rel}: #[rustfmt::skip] is not allowed (rustfmt.toml sets the one style)")
+        if p.suffix == ".py":
+            errors += [f"{rel}: {e}" for e in python_style(p.read_text())]
         if n > cfg["file_max"]:
             errors.append(f"{rel}: {n} lines > {cfg['file_max']} per file")
         if is_test(p):

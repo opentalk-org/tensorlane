@@ -45,7 +45,7 @@ use intake::Intake;
 pub use jobs::ControlError;
 use jobs::{Count, Event, Jobs};
 use round::{Flight, Locks, Trigger};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
@@ -99,7 +99,6 @@ pub(crate) struct Shared {
     intake: Mutex<Intake>,
     flight: Mutex<Flight>,
     runs: Mutex<HashMap<JobId, Run>>,
-    ended: Mutex<VecDeque<(JobId, RecordBatch)>>,
     /// Tables whose leases ended since the last round: the next one checks them (`maintain`).
     due: Mutex<std::collections::BTreeSet<TableId>>,
     /// The columns running jobs define: `(table, column) → (job, op key)`.
@@ -157,7 +156,6 @@ impl Coordinator {
             intake: Mutex::default(),
             flight: Mutex::default(),
             runs: Mutex::default(),
-            ended: Mutex::default(),
             due: Mutex::default(),
             claims: Mutex::default(),
             writers: Mutex::default(),

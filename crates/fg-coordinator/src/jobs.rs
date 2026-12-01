@@ -164,6 +164,7 @@ pub fn record(id: JobId, status: JobState, submitted: Time) -> Job {
         options: "{}".into(),
         workers: "[]".into(),
         error: None,
+        progress: None,
     }
 }
 

@@ -1,21 +1,20 @@
 """Projects: entry-point validation (definitions.md, workers.md), then one call
 into the native runtime (`fieldgraph._native`, loaded on first use) per operation."""
 
-import functools
 import inspect
 import json
 import os
-import pathlib
 import re
 import socket
+import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 import pyarrow as pa
 
-from fieldgraph import blob, codec, ir, walker
+from fieldgraph import blob, codec, ir
 from fieldgraph.bind import Op
-from fieldgraph.handles import Actor, Job, Result, sql_params
+from fieldgraph.handles import Actor, Conn, Job, Result, paths, sql_params
 from fieldgraph.refs import Column, Table, Value
 
 _DOCKER = re.compile(r"docker://[^@\s]+@sha256:[0-9a-f]{64}")
@@ -64,42 +63,26 @@ def project(name: str, *, store: str | None = None, cluster: str | None = None) 
 
 class Project:
     def __init__(self, name: str, store: str | None, *, cluster: str | None = None):
-        self.name, self._store, self._cluster, self._workers, self._tables = name, store, cluster, {}, {}
+        self._conn = Conn(name, store, cluster)  # what Tables and Actors hold: never this Project
+        weakref.finalize(self, self._conn.close)  # when nothing names it, or at exit
+        self.name, self._store, self._cluster, self._workers = name, store, cluster, self._conn._workers
+        self._tables: dict[str, Table] = {}
         self._actors: dict[str, Actor] = {}
         self._sent: dict[tuple[str, str], object] = {}  # (table, column) → the node a run last submitted
 
-    @functools.cached_property
+    @property
     def _rt(self):
-        from fieldgraph import _native
+        return self._conn._rt
 
-        if self._cluster:
-            ca = os.environ.get("FG_CA") or str(pathlib.Path.home() / ".fieldgraph" / "ca.pem")
-            if not os.path.exists(ca):
-                raise FileNotFoundError(f"cluster CA {ca} (FG_CA or ~/.fieldgraph/ca.pem)")
-            return _native.Client(self.name, self._cluster, self._store)
-        return _native.Runtime(self.name, self._store)
+    @_rt.setter
+    def _rt(self, rt) -> None:  # unit tests stand a fake runtime in
+        self._conn._rt = rt
 
     def __repr__(self) -> str:
         return f"Project({self.name})"
 
-    def _edit(self, kind: str, table: Table, *args) -> None:
-        """`append(rows)`, `update(id, values)` or `delete(id)`, encoded here."""
-        blobs = {}
-        if kind == "append" and args[0]:
-            self._rt.append(table.name, codec.encode_rows(args[0], blobs), _paths(blobs))
-        elif kind == "update":
-            self._rt.update(table.name, args[0], codec.encode_rows([args[1]], blobs), _paths(blobs))
-        elif kind == "delete":
-            self._rt.delete(table.name, args[0])
-
-    def _blob(self, hash: str, at: bytes | None, name: str | None = None) -> blob.Blob:
-        """A stored blob, read lazily through ranged fetches; a directory unpacks on first use."""
-        cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
-        fetch = lambda h, at, start, end: self._rt.blob_read(h, at, (start, end))
-        return blob.Blob.at(os.path.join(cache, "fieldgraph"), hash, at, name, fetch)
-
-    def _decode(self, batch: pa.RecordBatch) -> list[dict]:
-        return codec.decode(batch, self._blob)
+    def _lock(self, node) -> tuple[dict[str, str] | None, int]:
+        return self._conn._lock(node)
 
     def table(
         self,
@@ -117,7 +100,9 @@ class Project:
             raise TypeError("a table source is rows, a Table, a Column or None; disk_cache is a bool")
         t = self._tables.get(name)
         if t is None or not (t._writers and (source is None or isinstance(source, Table | Column))):
-            t = self._tables[name] = Table(self, name=name, editable=not isinstance(source, Table | Column))
+            t = self._tables[name] = Table(
+                self._conn, name=name, editable=not isinstance(source, Table | Column)
+            )
         options = {"store": store, "index": list(index), "doc": doc, "disk_cache": disk_cache}
         if isinstance(source, Table | Column):
             if isinstance(source, Table) and source._node is not None and source._dest is None:
@@ -129,7 +114,7 @@ class Project:
             self._rt.declare(name, options)
         else:
             blobs = {}
-            self._rt.sync(name, codec.encode_rows(list(source), blobs), _paths(blobs), options)
+            self._rt.sync(name, codec.encode_rows(list(source), blobs), paths(blobs), options)
         return t
 
     def view(
@@ -151,7 +136,7 @@ class Project:
             raise ValueError("a view with store=False takes no index and no disk_cache")
         if store is not False and _NOW.search(sql):
             raise ValueError("a stored view cannot read now() or current_timestamp")
-        t = Table(self, name=name)
+        t = Table(self._conn, name=name)
         t._set(_view=sql, _params=sql_params(params or {}))
         if store is False:
             self._rt.define_view(name, sql, t._params)
@@ -195,28 +180,6 @@ class Project:
             "hosts": hosts,
         }
 
-    def _lock(self, node) -> tuple[dict[str, str] | None, int]:
-        """The package versions of the worker that runs `node`'s op, when its `env` is a project
-        directory (its `uv.lock`, as the node builds it), else None (this environment); and the
-        largest `count` of the workers listing it, a stream's rank group size. The narrowest
-        listing wins (an op before an `fg.graph`), then the worker name."""
-        groups = {g.name.rpartition("#")[0] for g in node.groups}
-        listed = []
-        for name, w in self._workers.items():
-            for e in w["ops"]:
-                graph = getattr(e, "_fg_graph", False)
-                op = e.__qualname__ if graph else e.name if isinstance(e, Op) else e
-                if (op in groups) if graph else op == node.op.name:
-                    listed.append((graph, name, w["env"], w["count"]))
-        listed.sort()
-        env, ranks = (listed[0][2] if listed else None), max((w[3] for w in listed), default=1)
-        if env is None or env.startswith("docker://"):
-            return None, ranks
-        try:
-            return walker.lock_versions(pathlib.Path(env) / "uv.lock"), ranks
-        except (OSError, ValueError):  # an env that does not build fails its job, naming the env
-            return None, ranks
-
     def run(
         self,
         *targets: Column | Table | Value,
@@ -254,15 +217,19 @@ class Project:
         meta = {"targets": [repr(t) for t in targets], "client_host": socket.gethostname()}
         graph = ir.graph_ir([*targets, *self._yields(targets)], self._lock, ops := [])
         blobs = dict([blob.bundle([o for o, _ in ops])]) if ops else {}  # SQL runs ship no code
-        meta["bundle"] = next(iter(blobs), None)
-        meta["ops"] = list({key: _op_row(o, key) for o, key in ops}.values())
-        meta["git_commit"], meta["git_dirty_hash"] = blob.git_state()
-        for node, _ in json.loads(graph)["nodes"]:  # what this run submits is no longer pending
-            col = node.get("Column", {})
-            t = self._tables.get(col.get("table"))
-            if t is not None and col["column"] in t._columns:
-                self._sent[col["table"], col["column"]] = t._columns[col["column"]]._node
-        return Job(self, self._rt.run(graph, _workers(self._workers), options, meta, _paths(blobs)))
+        try:
+            meta["bundle"] = next(iter(blobs), None)
+            meta["ops"] = list({key: _op_row(o, key) for o, key in ops}.values())
+            meta["git_commit"], meta["git_dirty_hash"] = blob.git_state()
+            for node, _ in json.loads(graph)["nodes"]:  # what this run submits is no longer pending
+                col = node.get("Column", {})
+                t = self._tables.get(col.get("table"))
+                if t is not None and col["column"] in t._columns:
+                    self._sent[col["table"], col["column"]] = t._columns[col["column"]]._node
+            return Job(self._conn, self._rt.run(graph, _workers(self._workers), options, meta, paths(blobs)))
+        finally:
+            for f in blobs.values():  # the runtime read it during the call
+                os.unlink(f)
 
     def _yields(self, targets) -> list[Table]:
         """Named tables writing the yields of a listed `.result`'s call: listing it fills them."""
@@ -282,14 +249,14 @@ class Project:
 
     def job(self, id: str) -> "Job":
         self._rt.job_status(id)
-        return Job(self, id)
+        return Job(self._conn, id)
 
     def drop(self, name: str) -> None:
         self._rt.drop(name)
 
     def rename(self, old: str, new: str) -> Table:
         self._rt.rename(old, _name(new, "table name"))
-        return Table(self, name=new, existing=True)
+        return Table(self._conn, name=new, existing=True)
 
     def gc(self, target: str | None = None) -> dict:
         return self._rt.gc(target)
@@ -314,16 +281,16 @@ class Project:
         if not isinstance(ref, Value | Column | str):
             raise TypeError("p.get takes a Value, a Column or a blob hash")
         if isinstance(ref, str):
-            return self._blob(ref, self._rt.get_blob(ref)[0])
+            return self._conn._blob(ref, self._rt.get_blob(ref)[0])
         if isinstance(ref, Value):
             name = ir.source(ref._table)[0] if ref._table is not None else ref._node.op.name
-            return self._decode(self._rt.get_value(name, list(ref._fields)))[0]["value"]
+            return self._conn._decode(self._rt.get_value(name, list(ref._fields)))[0]["value"]
         if ref._name is None or ref._table.name is None or ref._fields:
             raise ValueError(f"p.get reads a whole stored named column, not {ref!r}; select parts with p.sql")
         got = self._rt.get_column(ref._table.name, ref._name, **self._pending())
         values = []
         for b in got.to_batches():
-            values.extend(r["value"] for r in self._decode(_column_batch(b)))
+            values.extend(r["value"] for r in self._conn._decode(_column_batch(b)))
         return values
 
     def actor(self, name: str, op: Op, *, idle: str | None = "10m") -> "Actor":
@@ -347,7 +314,7 @@ class Project:
             raise ValueError(f"idle {idle!r}: nonnegative seconds, minutes or hours, as '90s', '10m', '2h'")
         if name in self._tables or name in self._actors:
             raise ValueError(f"{name!r} names a table or an actor of this handle")
-        self._actors[name] = Actor(self, name, op, m and int(m[1]) * {"s": 1, "m": 60, "h": 3600}[m[2]])
+        self._actors[name] = Actor(self._conn, name, op, m and int(m[1]) * {"s": 1, "m": 60, "h": 3600}[m[2]])
         return self._actors[name]
 
 
@@ -369,10 +336,6 @@ def _source(ref: Table | Column) -> Table:
     """The table a writer copies, through column writers and `Table.of`."""
     t = ref if isinstance(ref, Table) else ref._table
     return t._of[0] if t._of is not None else t
-
-
-def _paths(blobs: dict) -> dict[str, str]:
-    return {h: str(p) for h, p in blobs.items()}
 
 
 def _workers(workers: dict) -> list[dict]:

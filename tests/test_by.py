@@ -13,7 +13,7 @@ pytestmark = pytest.mark.mvp(4)
 
 @dataclasses.dataclass
 class Sums:
-    by_key: dict
+    by_key: dict[str, int]  # a map: its keys vary from row to row
 
 
 FRESH = Sums({})

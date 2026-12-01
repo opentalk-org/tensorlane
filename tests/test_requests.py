@@ -51,14 +51,13 @@ def rows(n: int, x=0) -> list[dict]:
 
 def test_cluster_requests_match_requests_md(s3, tmp_path, monkeypatch):
     monkeypatch.setenv("FG_CA", str(tmp_path / "cluster/server/.fieldgraph/server/ca.pem"))
-    cluster = Cluster(
-        tmp_path / "cluster", store=s3.bucket("requests") + "/root", env={"FG_COMMIT_INTERVAL_MS": "3600000"}
-    )
+    store, env = s3.bucket("requests") + "/root", {"FG_COMMIT_INTERVAL_MS": "3600000"}
+    cluster = Cluster(tmp_path / "cluster", nodes=("node-a",), store=store, env=env)  # placement pinned
     try:
         p, over, below = cluster.project(), [], []
 
-        def fixture(name: str):  # `t`: 100 rows in one fragment, `y = f(x)`
-            t = p.table(name, rows(100))
+        def fixture(name: str, x=0):  # `t`: 100 rows in one fragment, `y = f(x)`
+            t = p.table(name, rows(100, x))
             t["y"] = fg.op(f)(t.x)
             return t
 
@@ -68,13 +67,13 @@ def test_cluster_requests_match_requests_md(s3, tmp_path, monkeypatch):
             act()
             log = list(s3.log)
             settle()
-            got = {}
+            got, seen = {}, []
             for kind, path, *_ in log:
                 if not PERIODIC.search(path) and re.search(only, path):
-                    got[kind] = got.get(kind, 0) + 1
+                    got[kind], _ = got.get(kind, 0) + 1, seen.append(f"{kind} {path}")
             text, want = f"{row}.cluster: {got}, target {target(row)}", target(row)
             if any(n > want.get(k, 0) for k, n in got.items()):
-                over.append(text)
+                over.append(text + "".join(f"\n      {r}" for r in seen))  # each request, for the owner
             elif got != want:
                 below.append(text)
 
@@ -94,9 +93,9 @@ def test_cluster_requests_match_requests_md(s3, tmp_path, monkeypatch):
         count("run.submit", lambda: jobs.append(p.run(s.y)), lambda: jobs[0].wait(60))
         count("job.progress", lambda: list(jobs[0].progress()))
         count("job.wait", lambda: jobs[0].wait(60))
-        t.update("k3", x=-3)
+        t.append([{"id": "new", "x": 100}])  # 1% new rows
         count("run.1pct", lambda: p.run(t.y).wait(60))
-        u = fixture("u")
+        u = fixture("u", x=1000)  # cold: no cell of `t` answers it
         u["z"] = fg.op(g)(u.y)
         count("run.chain", lambda: p.run(u).wait(60))
         count("sql.small", lambda: p.sql("SELECT count(*) FROM t"))
@@ -110,6 +109,8 @@ def test_cluster_requests_match_requests_md(s3, tmp_path, monkeypatch):
         b["h2"] = fg.op(head, name="head2")(b.f)
         count("blob.cached", lambda: p.run(b.h2).wait(60), only="/blobs/")
         at = tmp_path / "at"
+        cluster.start("node-b")  # a node to take over the lost one's lease
+        wait_until(lambda: cluster.sql_nodes() >= 2, 20)
         lost = fixture("l")
         lost["w"] = fg.op(slow)(lost.x, str(at))
         job = p.run(lost.w)

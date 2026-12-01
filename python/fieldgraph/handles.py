@@ -9,21 +9,104 @@ same stop, made by the handle once no call came for that long, and skipped while
 lost; the next call starts the actor again from its log.
 """
 
+import atexit
 import contextlib
+import functools
 import inspect
 import json
 import math
+import os
+import pathlib
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, Self
 
 import pyarrow as pa
 
-from fieldgraph import blob, codec, ir
+from fieldgraph import blob, codec, ir, walker
 from fieldgraph.bind import Op
 
 if TYPE_CHECKING:
     from fieldgraph.project import Project
+
+
+@functools.cache
+def _close_at_exit(native) -> None:
+    """Stops the stores this process hosts (workers, sockets, temp entries) at interpreter exit,
+    whatever still names their projects then."""
+    atexit.register(native.close_all)
+
+
+class Conn:
+    """A project's link to the native runtime and its worker listings: what its Tables, Jobs and
+    Actors hold. It holds none of them and no Project, so a Project goes as soon as nothing names
+    it, and closes this then (Tables and their columns name each other, so they wait for the
+    cycle collector; the runtime does not)."""
+
+    def __init__(self, name: str, store: str | None, cluster: str | None):
+        self.name, self._store, self._cluster, self._workers = name, store, cluster, {}
+
+    def close(self) -> None:
+        """Lets go of the runtime: a store this process hosts stops (workers, socket, temp entries)
+        unless another project holds it. A Table or Job used later opens it again."""
+        self.__dict__.pop("_rt", None)
+
+    @functools.cached_property
+    def _rt(self):
+        from fieldgraph import _native
+
+        _close_at_exit(_native)
+        if self._cluster:
+            ca = os.environ.get("FG_CA") or str(pathlib.Path.home() / ".fieldgraph" / "ca.pem")
+            if not os.path.exists(ca):
+                raise FileNotFoundError(f"cluster CA {ca} (FG_CA or ~/.fieldgraph/ca.pem)")
+            return _native.Client(self.name, self._cluster, self._store)
+        return _native.Runtime(self.name, self._store)
+
+    def _edit(self, kind: str, table, *args) -> None:
+        """`append(rows)`, `update(id, values)` or `delete(id)`, encoded here."""
+        blobs = {}
+        if kind == "append" and args[0]:
+            self._rt.append(table.name, codec.encode_rows(args[0], blobs), paths(blobs))
+        elif kind == "update":
+            self._rt.update(table.name, args[0], codec.encode_rows([args[1]], blobs), paths(blobs))
+        elif kind == "delete":
+            self._rt.delete(table.name, args[0])
+
+    def _blob(self, hash: str, at: bytes | None, name: str | None = None) -> blob.Blob:
+        """A stored blob, read lazily through ranged fetches; a directory unpacks on first use."""
+        cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+        fetch = lambda h, at, start, end: self._rt.blob_read(h, at, (start, end))
+        return blob.Blob.at(os.path.join(cache, "fieldgraph"), hash, at, name, fetch)
+
+    def _decode(self, batch: pa.RecordBatch) -> list[dict]:
+        return codec.decode(batch, self._blob)
+
+    def _lock(self, node) -> tuple[dict[str, str] | None, int]:
+        """The package versions of the worker that runs `node`'s op, when its `env` is a project
+        directory (its `uv.lock`, as the node builds it), else None (this environment); and the
+        largest `count` of the workers listing it, a stream's rank group size. The narrowest
+        listing wins (an op before an `fg.graph`), then the worker name."""
+        groups = {g.name.rpartition("#")[0] for g in node.groups}
+        listed = []
+        for name, w in self._workers.items():
+            for e in w["ops"]:
+                graph = getattr(e, "_fg_graph", False)
+                op = e.__qualname__ if graph else e.name if isinstance(e, Op) else e
+                if (op in groups) if graph else op == node.op.name:
+                    listed.append((graph, name, w["env"], w["count"]))
+        listed.sort()
+        env, ranks = (listed[0][2] if listed else None), max((w[3] for w in listed), default=1)
+        if env is None or env.startswith("docker://"):
+            return None, ranks
+        try:
+            return walker.lock_versions(pathlib.Path(env) / "uv.lock"), ranks
+        except (OSError, ValueError):  # an env that does not build fails its job, naming the env
+            return None, ranks
+
+
+def paths(blobs: dict) -> dict[str, str]:
+    return {h: str(p) for h, p in blobs.items()}
 
 
 class Job:

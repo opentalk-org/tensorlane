@@ -27,6 +27,7 @@ fds 1 and 2 so the node can attribute captured output.
 import asyncio
 import contextlib
 import contextvars
+import dataclasses
 import functools
 import importlib
 import importlib.abc
@@ -122,7 +123,9 @@ class _Yields:
             records = self.kind is dict or hasattr(self.items[0], "__dataclass_fields__")
             columns = codec.columns(self.items) if records else {"value": self.items}
             tag = {b"fg.type": codec.type_tag(self.kind).encode()}
-            self.inbox.reply({"Yield": {"row": self.row, "read": self.inbox.read()}}, columns, tag)
+            hints = typing.get_type_hints(self.kind) if dataclasses.is_dataclass(self.kind) else {}
+            declared = {n: codec.declared(h, n) for n, h in hints.items()}  # a record's fields as typed
+            self.inbox.reply({"Yield": {"row": self.row, "read": self.inbox.read()}}, columns, tag, declared)
             self.items = []
 
 

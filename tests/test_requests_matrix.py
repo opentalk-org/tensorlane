@@ -3,7 +3,8 @@ and on `fg server` with 2 nodes over TCP, against a moto S3 store. It counts cli
 requests (`_native.requests`), store requests by kind, and sequential round trips: the longest chain
 of store requests that do not overlap while each is held `HOLD` seconds, plus one per client request
 in cluster mode. Each count must equal the row `shape.<shape>` of docs/requests.md "Shape matrix".
-Periodic store-lease renewals and catalog snapshots are not part of an action and are not counted.
+Periodic store-lease renewals and catalog snapshots are not part of an action and are not counted;
+the catalog edit log (`_catalog/edits/`) is.
 In cluster mode the node links run through a relay, which shows no rows pass the coordinator."""
 
 import re
@@ -18,7 +19,7 @@ from fieldgraph import _native
 
 HOLD = 0.1
 DOC = Path(__file__).parents[1] / "docs/requests.md"
-PERIODIC = re.compile(r"_coordinator\.lock|/_catalog/")
+PERIODIC = re.compile(r"_coordinator\.lock|/_catalog/(snapshots/|head\.json)")
 PAD = 10_000  # bytes of `pad` per row of `t`: 1 MB of rows that must never pass the coordinator
 
 

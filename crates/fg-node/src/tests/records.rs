@@ -121,3 +121,14 @@ async fn a_leases_output_lines_become_fg_logs_rows_inside_calls_by_op() -> Resul
     assert_eq!(next.take().0.len(), 1, "the next stage's lines are its own");
     Ok(())
 }
+
+#[test]
+fn a_calls_failure_row_names_its_op() -> Result<()> {
+    let row = error_row("k", "explode", &Error::Failed("KeyError\n'x'\nTraceback".into()))?;
+    let text = |c: &str| array_value_to_string(row.column_by_name(c).unwrap(), 0).unwrap();
+    assert_eq!(
+        (text("op"), text("error_type"), text("message")),
+        ("explode".into(), "KeyError".into(), "'x'".into())
+    );
+    Ok(())
+}

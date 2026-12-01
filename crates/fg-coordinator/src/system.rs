@@ -98,6 +98,7 @@ impl Shared {
             options: "{}".into(),
             workers: "[]".into(),
             error: None,
+            progress: None,
         };
         crate::blocks::defer(
             self,

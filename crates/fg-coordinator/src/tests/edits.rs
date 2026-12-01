@@ -4,6 +4,7 @@ use arrow_array::{ArrayRef, Int64Array, StringArray};
 use fg_link::{Carrier, Faults, pair};
 use fg_model::wire::{Msg, Rpc};
 use fg_store::{catalog::Catalog, objstore::Store};
+use futures::future::BoxFuture;
 use std::sync::Arc;
 
 /// `_id` and int columns.
@@ -78,18 +79,21 @@ async fn single_row_edits_read_only_their_rows_fragment() {
     let files = catalog.files(t, catalog.head(t).await.unwrap().unwrap()).await.unwrap();
     let (c, tails): (_, Vec<_>) =
         (files[1].id, files.iter().map(|f| (f.id, f.tail_start..f.tail_end)).collect());
-    s.faults.take_requests();
-    update(&cx, "t", "c", &set(&[("x", &[9])])).await.unwrap();
-    delete(&cx, "t", &["d".into()]).await.unwrap();
-    // Other fragments are probed in their `_id` runs, in their tails; only the rows' own are read.
-    let d = files[2].id;
-    for r in s.faults.take_requests().iter().filter(|r| r.op == fg_testkit::Op::Get) {
-        let Some((id, tail)) = tails.iter().find(|(id, _)| r.path.ends_with(&format!("/f{}.lance", id.0)))
-        else {
-            continue;
-        };
-        let in_tail = tail.start <= r.range.start && r.range.end <= tail.end;
-        assert!(in_tail || *id == c || *id == d, "{r:?}");
+    // Other fragments are probed in their `_id` runs, in their tails; an update reads only its
+    // row's own, and a delete reads no row (its addresses come from the key map).
+    let (row, gone) = (set(&[("x", &[9])]), ["d".to_owned()]);
+    let edits: [(Option<FileId>, BoxFuture<Result<()>>); 2] =
+        [(Some(c), Box::pin(update(&cx, "t", "c", &row))), (None, Box::pin(delete(&cx, "t", &gone)))];
+    for (own, edit) in edits {
+        s.faults.take_requests();
+        edit.await.unwrap();
+        for r in s.faults.take_requests().iter().filter(|r| r.op == fg_testkit::Op::Get) {
+            let at =
+                |(id, _): &&(FileId, std::ops::Range<u64>)| r.path.ends_with(&format!("/f{}.lance", id.0));
+            let Some((id, tail)) = tails.iter().find(at) else { continue };
+            let in_tail = tail.start <= r.range.start && r.range.end <= tail.end;
+            assert!(in_tail || Some(*id) == own, "{r:?}");
+        }
     }
     let q = "SELECT CAST(string_agg(concat(_id, x), ',' ORDER BY _pos) AS VARCHAR) FROM t";
     let all = fg_store::sql::query(&store, &catalog, q).await.unwrap();

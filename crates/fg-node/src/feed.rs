@@ -32,6 +32,8 @@ struct Input {
     table: TableId,
     ordered: bool,
     columns: Option<BTreeSet<String>>,
+    /// Fragments no reader needs a row of: never opened.
+    skip: BTreeSet<FileId>,
 }
 
 /// The columns of `spec`, with the system columns every driver needs; `None` when it lists none.
@@ -52,12 +54,14 @@ fn inputs(drivers: &[Box<dyn Driver>], table: TableId) -> Vec<Input> {
             |t: &TableId| (d.writes().is_some() && writes.contains(t)) || (!d.emits() && emitted.contains(t));
         d.inputs().into_iter().filter(|s| !routed(&s.table)).collect::<Vec<_>>()
     };
-    for spec in drivers.iter().flat_map(|d| fed(d.as_ref())) {
+    let specs = drivers.iter().flat_map(|d| fed(d.as_ref()).into_iter().map(|s| (d.skips(s.table), s)));
+    for (skip, spec) in specs.collect::<Vec<_>>() {
         let at = inputs.iter().position(|i| i.table == spec.table);
         let Some(i) = at.map(|i| &mut inputs[i]) else {
-            inputs.push(Input { table: spec.table, ordered: spec.ordered, columns: listed(&spec) });
+            inputs.push(Input { table: spec.table, ordered: spec.ordered, columns: listed(&spec), skip });
             continue;
         };
+        i.skip = i.skip.intersection(&skip).copied().collect();
         i.ordered |= spec.ordered;
         i.columns = i.columns.take().zip(listed(&spec)).map(|(a, b)| a.into_iter().chain(b).collect());
     }
@@ -162,6 +166,7 @@ fn committed(
         Some(only) if first => only.clone(),
         _ => files.iter().filter(|f| f.id == f.fragment && f.retired.is_none()).map(|f| f.id).collect(),
     };
+    let fragments = fragments.into_iter().filter(|f| !i.skip.contains(f)).collect();
     let head = lease.heads.iter().find(|h| h.1 == t).and_then(|h| h.2);
     let queue = Fragments::new(fragments, gated && first);
     let Some(v) = lease.lance.iter().find(|l| l.0 == t).map(|l| l.1).or(head) else {

@@ -10,7 +10,8 @@
 //!   in-flight cell lands on the deleted address and is never visible.
 //! - Literal sync keeps the supplied order: it deletes and re-inserts the suffix from the first
 //!   row that differs. An unchanged literal, and an edit naming a missing `_id`, make no version.
-//! - Rows are found through the `_id` key map, one page per run, and only they are read. Literal
+//! - Rows are found through the `_id` key map, one page per run, and only they are read (a delete
+//!   reads none: it needs only their addresses). Literal
 //!   sync streams the table in `_pos` order against the literal, holding no more old rows than
 //!   the literal has (`suffix`).
 
@@ -270,9 +271,13 @@ async fn commit(cx: &Ctx<'_>, change: Change) -> Result<()> {
 pub async fn delete(cx: &Ctx<'_>, table: &str, ids: &[String]) -> Result<()> {
     let t = editable(cx.catalog, table).await?;
     let wanted: Vec<&str> = ids.iter().map(String::as_str).collect();
-    let old = read(cx, t, &wanted).await?;
-    found(ids, &old)?;
-    let change = Change { table: t, files: vec![], deletes: addrs(&old), job: None };
+    let mut deletes = tables::id_addrs(cx.store, cx.catalog, t, &wanted).await?;
+    if deletes.len() < wanted.iter().collect::<std::collections::BTreeSet<_>>().len() {
+        let old = read(cx, t, &wanted).await?; // to name the missing one
+        found(ids, &old)?;
+        deletes = addrs(&old);
+    }
+    let change = Change { table: t, files: vec![], deletes, job: None };
     commit(cx, change).await
 }
 

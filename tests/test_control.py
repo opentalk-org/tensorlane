@@ -106,7 +106,8 @@ def test_fg_doctor_reports_each_check(p):
     text = fg_cli(p, "doctor").stdout.lower().splitlines()
     checks = ["store", "coordinator", "secret", "tls", "cgroup", "disk", "stale", "orphan"]
     assert len(text) == len(checks), "one line per check"
-    assert all(any(c in line for line in text) for c in checks), text
+    for c in checks:
+        assert any(c in line for line in text), (c, text)
     assert len(json.loads(fg_cli(p, "doctor", "--json").stdout)) == len(checks), "--json holds the same lines"
     fg_cli(p, "store", "set", "s3://nowhere", "--access-key", "revoked", "--secret-key-stdin", stdin="x")
     bad = fg_cli(p, "doctor", check=False)

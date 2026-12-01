@@ -240,6 +240,15 @@ impl StoreLease {
 /// Claims the store root for `project`: the marker `_fieldgraph.json` records the layout version
 /// (4) and the one project the root holds; another project fails naming the owner.
 pub async fn claim(store: &Store, project: &str) -> Result<()> {
+    if store.claimed.get().is_some_and(|p| p == project) {
+        return Ok(()); // requests.md `open.cluster`: a held root is not read again
+    }
+    claim_marker(store, project).await?;
+    drop(store.claimed.set(project.to_owned()));
+    Ok(())
+}
+
+async fn claim_marker(store: &Store, project: &str) -> Result<()> {
     let (marker, inner) = (Path::from("_fieldgraph.json"), store.lance().inner.clone());
     let mine = serde_json::json!({ "layout": 4, "project": project });
     let found = match read_tagged(inner.as_ref(), &marker).await? {

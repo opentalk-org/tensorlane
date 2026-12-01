@@ -208,9 +208,12 @@ def name() -> str:
 @pytest.fixture
 def p(request, mode, store, name, monkeypatch):
     if mode == "cluster":
-        return request.getfixturevalue("cluster").project(name)
-    monkeypatch.setenv("FG_COMMIT_INTERVAL_MS", "200")  # test mode, as the cluster's processes run
-    return fg.project(name, store=str(store))
+        project = request.getfixturevalue("cluster").project(name)
+    else:
+        monkeypatch.setenv("FG_COMMIT_INTERVAL_MS", "200")  # test mode, as the cluster's processes run
+        project = fg.project(name, store=str(store))
+    yield project
+    project._conn.close()  # now, not when a test's own cycles (a `pytest.raises` traceback) are collected
 
 
 @pytest.fixture
