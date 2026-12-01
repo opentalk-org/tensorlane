@@ -167,6 +167,14 @@ impl Shared {
         job: Option<JobId>,
         submit: &Submit,
     ) -> Result<JobId, ControlError> {
+        Box::pin(self.submit_boxed(job, submit)).await // its state is large: keep it off callers' stacks
+    }
+
+    async fn submit_boxed(
+        self: &Arc<Self>,
+        job: Option<JobId>,
+        submit: &Submit,
+    ) -> Result<JobId, ControlError> {
         let filled = crate::options::stored_recipes(&self.catalog, submit).await?;
         let submit = filled.as_ref().unwrap_or(submit);
         let (plan, targets, ops) = Box::pin(self.targets(submit)).await?;
