@@ -99,7 +99,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `stored_tables_open_without_fieldgraph` — plain `lance.dataset` opens every dataset under `tables/<stable id>/`; the one holding `t`'s columns reads the same rows as SQL, and its Lance versions are versions of `t` in `fg.versions`.
 - `disk_cache_setting_persists_and_serves_reads` — `disk_cache=True` survives reopening; a second job reads the outputs from node disk with no store GET; without it, outputs leave the node once uploaded.
 
-`tests/test_ops.py` — **350 lines**
+`tests/test_ops.py` — **362 lines**
 - `row_op_fills_its_column_in_table_order` — a 1→1 op over 1,000 rows gives one value per row in `_pos` order.
 - `class_op_loads_once_per_process_with_resolved_init` — `__init__` runs once per worker process, with `init` values resolved there.
 - `async_op_keeps_concurrency_calls_in_flight` — `concurrency=4` keeps exactly four calls in flight per process.
@@ -114,6 +114,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_script_ships_only_what_its_ops_reach` — table over five `__main__` scripts with no guard: a def under `if True:`, an op reading a global set from `sys.argv[1]`, a top-level `p.run` beside a helper naming `job`, a recursive `functools.cache` helper (shipped by value, re-wrapped in the worker), and an op reading a logger and an Enum member (keyed by their pickles); each runs with the values the client had, and no worker runs the script (contracts §8 #12).
 - `a_script_global_an_op_reads_keys_it_by_value` — the same script run with argv `1`, `2`, `1` gives `[1, 2]`, `[2, 3]`, `[1, 2]`, and after each it rebinds the global (`STEP += 10`, as a notebook cell does) and runs again in the same process, recomputing (`[11, 12]`, `[12, 13]`): a `__main__` global keys the op by its current value, not its source text.
 - `a_script_value_an_op_reaches_that_cannot_ship_fails_before_submit` — an op reading a module-level `threading.Lock()` fails its definition (`t[c] = …`, whose key pickles the lock) with `TypeError` naming `LOCK`; no job is submitted.
+- `idle_blas_threads_sleep_at_once_in_client_and_workers` — importing fieldgraph sets `OPENBLAS_THREAD_TIMEOUT=4` unless set, and an op sees it in its worker: idle OpenBLAS threads sleep instead of spinning ~0.3 CPU-s per process.
 
 `tests/test_cache.py` — **213 lines**
 - `rerun_executes_nothing_and_stores_no_copy` — the second run calls no user code, and the store's byte count does not grow.

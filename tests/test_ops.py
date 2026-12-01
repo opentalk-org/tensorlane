@@ -347,3 +347,16 @@ def test_a_script_value_an_op_reaches_that_cannot_ship_fails_before_submit(p, re
     out = run_script(script, tmp_path)
     assert out.startswith("refused:") and "'LOCK'" in out, out
     assert p.sql("SELECT count(*) AS n FROM fg.jobs").to_pylist() == [{"n": 0}], "nothing was submitted"
+
+
+def blas_wait(x: int) -> str:
+    return os.environ.get("OPENBLAS_THREAD_TIMEOUT", "")
+
+
+def test_idle_blas_threads_sleep_at_once_in_client_and_workers(p):
+    # numpy's OpenBLAS threads otherwise spin ~0.3 CPU-s per process after pyarrow loads them
+    assert os.environ.get("OPENBLAS_THREAD_TIMEOUT") == "4"
+    t = p.table("t", numbers(3))
+    t["w"] = fg.op(blas_wait)(t.x)
+    assert p.run(t.w).wait(30).status == "succeeded"
+    assert p.get(t.w) == ["4"] * 3
