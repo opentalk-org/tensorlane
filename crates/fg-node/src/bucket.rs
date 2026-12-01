@@ -209,6 +209,7 @@ impl Sink for engine::Sink {
             Out::Chain(r) => self.chain(r),
             Out::Value(r) => self.value(r),
             Out::Error(b) => self.error(b),
+            Out::Calls(b) => self.call(b),
         }
     }
     fn commit(&mut self) -> BoxFuture<'_, Result<()>> {
@@ -332,6 +333,8 @@ pub(crate) enum Out {
     Chain(ChainRecord),
     Value(ValueRecord),
     Error(RecordBatch),
+    /// `fg.calls` records (`records::calls`).
+    Calls(RecordBatch),
 }
 
 /// An input event, by input number (an index into `Spec.streams`).

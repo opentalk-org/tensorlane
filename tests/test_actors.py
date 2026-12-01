@@ -171,7 +171,15 @@ def test_actor_crash_raises_in_flight_calls_and_restarts_from_its_last_link(p, t
     plain = counter(p, "plain")
     plain.add(5).result(30)
     os.kill(plain.pid().result(30), signal.SIGKILL)
-    wait_until(lambda: plain.add(0).result(30) == 0, 30)
+
+    def fresh():  # a call sent before the node saw the death is in flight at the crash
+        try:
+            return plain.add(0).result(30) == 0
+        except RuntimeError as e:
+            assert "died" in str(e)
+            return False
+
+    wait_until(fresh, 30)
 
 
 def test_resume_reply_commits_before_it_returns(p):

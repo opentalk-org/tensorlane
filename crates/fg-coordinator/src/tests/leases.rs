@@ -218,6 +218,36 @@ async fn followers_reach_every_writer() {
 }
 
 #[tokio::test]
+async fn every_table_a_lease_writes_reaches_its_followers() {
+    use fg_logic::ir::{LeaseIr, Name};
+    let (c, _store) = coordinator().await;
+    let n = node(&c).await;
+    let reader = |g: u64| {
+        let mut l = Lease::new(JobId(1), GenId(g), TableId(9), fg_model::wire::Work::Graph(vec![]), 0..0);
+        l.inputs = vec![fg_model::wire::LiveInput { table: TableId(7), ordered: true, producers: vec![] }];
+        vec![l]
+    };
+    // A loop component's lease writes `a` (its table, 5) and `b` (7).
+    let ir = LeaseIr {
+        graph: GraphSpec::default(),
+        run: vec![Name::Rows("a".into()), Name::Rows("b".into())],
+        read: vec![],
+    };
+    let mut w = Lease::new(JobId(1), GenId(100), TableId(5), fg_model::wire::Work::Graph(ir.encode()), 0..0);
+    w.heads = vec![("a".into(), TableId(5), None), ("b".into(), TableId(7), None)];
+    c.0.grant_group(reader(99)).await;
+    lease(&n).await;
+    c.0.grant_group(vec![w]).await;
+    let (writer, _) = lease(&n).await;
+    let next = async || tokio::time::timeout(Duration::from_secs(5), writer.recv()).await;
+    let Ok(Ok(Some(Msg::Followers(f)))) = next().await else { panic!("the followers of b, after the lease") };
+    assert_eq!((f.table, f.followers.iter().map(|f| f.generation).collect()), (TableId(7), vec![GenId(99)]));
+    c.0.grant_group(reader(101)).await;
+    let Ok(Ok(Some(Msg::Followers(f)))) = next().await else { panic!("a later follower of b") };
+    assert_eq!((f.table, f.followers.len()), (TableId(7), 2), "the second table's follower set grew");
+}
+
+#[tokio::test]
 async fn leases_hold_heads_of_every_table_their_ops_read() {
     use fg_logic::ir::{Name, Node, Param, Target};
     let (c, _store) = coordinator().await;

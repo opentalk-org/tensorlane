@@ -4,6 +4,8 @@ benchmarks.md "File access"; request counts are the `blob.*` rows of requests.md
 import hashlib
 import io
 import os
+import re
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -116,13 +118,16 @@ def test_untouched_returned_blob_keeps_its_hash(s3, tmp_path):
     p = fg.project("same", store=s3.bucket("same"))
     t = blob_table(p, tmp_path, {"a": 2 << 20})
     t["g"] = fg.op(same)(t.f)
-    puts = s3.requests.get("PUT", 0)
-    sent = s3.sent
+    sent, logged = s3.sent, len(s3.log)
     assert p.run(t.g).wait(60).status == "succeeded"
     row = p.sql("SELECT f, g FROM files").to_pylist()[0]
     assert row["f"] == row["g"]
     assert s3.sent - sent < 1 << 20  # never downloaded
-    assert s3.requests.get("PUT", 0) - puts <= 4  # the round's files, no blob PUT
+    puts = [path for kind, path, *_ in s3.log[logged:] if kind == "P" and "/blobs/" in path]
+    listed = urllib.request.urlopen(f"{s3.url}/same?list-type=2").read().decode()
+    size = dict(re.findall(r"<Key>([^<]+)</Key>.*?<Size>(\d+)</Size>", listed))
+    sizes = [int(size[path.removeprefix("/same/")]) for path in puts]  # the op's code bundle
+    assert all(size < 1 << 20 for size in sizes), (puts, sizes)
 
 
 def library_reads(path: Path) -> str:

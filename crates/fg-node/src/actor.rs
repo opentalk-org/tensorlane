@@ -159,7 +159,7 @@ impl Actor {
         let Some((seq, method)) = self.session.pending.front().map(|p| (p.0, p.1.clone())) else {
             return Ok(false);
         };
-        let mut attempt = 1;
+        let (mut attempt, started) = (1, crate::records::micros());
         let (reply, state) = loop {
             match self.attempt(seq, &method, &args).await {
                 Ok((Err(_), _)) if attempt < self.op.exec.retries => attempt += 1,
@@ -176,6 +176,12 @@ impl Actor {
             Err(e) => Err(e),
         };
         let error = reply.as_ref().err().map(|e| e.to_string());
+        let (key, at, ok) = (self.chain.call_key, (started, crate::records::micros()), error.is_none());
+        let call = crate::records::CallRecord { key, attempt, rows: (1, 1), at, ok };
+        let args_of = crate::records::CallArgs::of(&[]);
+        if let Some(calls) = crate::records::calls(&self.op, &args_of, &[call])? {
+            sink.put(Out::Calls(calls));
+        }
         self.log(seq, &method, &args, reply.as_ref().ok(), error, sink).await?;
         self.session.answered(reply);
         if let Some(state) = &state {

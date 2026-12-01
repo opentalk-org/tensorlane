@@ -131,13 +131,21 @@ pub async fn sweep(store: &Store, catalog: &Catalog, plan: &GcPlan) -> Result<Gc
     for t in tables {
         let versions = catalog.versions(t.id).await?;
         let gone = removable(t.id, &versions, plan);
-        if gone.is_empty() {
-            continue;
-        }
         let kept: Vec<&Version> = versions.iter().filter(|v| !gone.contains(&v.version)).collect();
         let files = files(catalog, Some(t.id)).await?;
+        // The cell runs of a column with no current recipe (removed) go with any version.
+        let current: BTreeSet<String> =
+            catalog.recipes(t.id).await?.into_iter().map(|r| r.column_name).collect();
+        let dropped =
+            |f: &&File| f.column_name.as_ref().is_some_and(|c| f.id != f.fragment && !current.contains(c));
+        if gone.is_empty() && !files.iter().any(|f| dropped(&f)) {
+            continue;
+        }
         let mut dead: Vec<&File> =
-            files.iter().filter(|f| !kept.iter().any(|k| live_at(f, k.version))).collect();
+            files.iter().filter(|f| dropped(f) || !kept.iter().any(|k| live_at(f, k.version))).collect();
+        let columns: BTreeSet<&str> =
+            files.iter().filter(dropped).filter_map(|f| f.column_name.as_deref()).collect();
+        report.columns_dropped.extend(columns.into_iter().map(|c| format!("{}.{c}", t.name)));
         let held = referenced(store, catalog, &dead).await?;
         dead.retain(|f| !held.contains(&(f.table_id, f.id)));
         let lance = |v: &Version| if v.lance == 0 { v.version } else { v.lance };
@@ -145,11 +153,13 @@ pub async fn sweep(store: &Store, catalog: &Catalog, plan: &GcPlan) -> Result<Gc
         let old = versions.iter().filter(|v| gone.contains(&v.version) && !lances.contains(&lance(v)));
         let old: BTreeSet<u64> = old.map(lance).collect();
         paths.extend(deletions(store, t.id, &old, &lances).await?);
-        forget.push(format!(
-            "DELETE FROM versions WHERE table_id = {} AND version IN ({})",
-            t.id.0,
-            list(gone.iter().copied())
-        ));
+        if !gone.is_empty() {
+            forget.push(format!(
+                "DELETE FROM versions WHERE table_id = {} AND version IN ({})",
+                t.id.0,
+                list(gone.iter().copied())
+            ));
+        }
         if !dead.is_empty() {
             forget.push(format!(
                 "DELETE FROM files WHERE table_id = {} AND id IN ({})",

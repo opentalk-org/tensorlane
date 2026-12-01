@@ -312,7 +312,7 @@ def measure(shape: str, n: int, store: str, tmp: Path, env: dict | None = None, 
 
     threading.Thread(target=sample, daemon=True).start()
     try:
-        out, _ = proc.communicate(timeout=100)
+        out, _ = proc.communicate(timeout=45)
     finally:
         done.set()
         for p in reversed(tree(proc.pid)):  # leaked workers of a failed run too, by pid

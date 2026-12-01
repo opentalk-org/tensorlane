@@ -233,12 +233,25 @@ pub(crate) async fn edit(s: &crate::Shared, edits: Edits) -> Result<()> {
     commit(s, &[], fg_store::catalog::RoundRecord { edits, ..Default::default() }, &tables).await.map(drop)
 }
 
+/// Deferred edits held at most: past it, they are recorded at once (`edit`).
+const UNRECORDED: usize = 256;
+
 /// Applies `edits` (a submit's recipes) to the catalog now, with no store request: the next
 /// commit of each table records them in its manifest (`commit`).
 pub(crate) async fn defer(s: &crate::Shared, edits: Edits) -> Result<()> {
     s.catalog.commit(&fg_store::catalog::RoundRecord { edits: edits.clone(), ..Default::default() }).await?;
-    s.unrecorded.lock().unwrap().extend(edits);
-    Ok(())
+    let tables: Vec<TableId> = {
+        let mut all = s.unrecorded.lock().unwrap();
+        all.extend(edits);
+        if all.len() <= UNRECORDED { vec![] } else { all.iter().map(|e| e.0).collect() }
+    };
+    match tables.is_empty() {
+        true => Ok(()),
+        false => {
+            let _lock = s.locks.lock(tables.iter().copied()).await;
+            commit(s, &[], Default::default(), &tables.into_iter().collect()).await.map(drop)
+        }
+    }
 }
 
 /// Commits a round of `tables` (locked by the caller) with their deferred edits first, which
