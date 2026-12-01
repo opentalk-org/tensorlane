@@ -1,19 +1,11 @@
 """Python values ↔ Arrow.
 
-Plain Arrow types where Arrow has one: scalars by pyarrow's inference, list/tuple → list, dict →
-a record (struct over the union of its keys, missing keys null), or map where the annotation
-declares `dict[K, V]` / `Mapping[K, V]` or the keys are not strings, dataclass → struct, a pyarrow
-scalar keeps its type: a value's type never depends on the other values of its batch. The field metadata key `fg` says what
-Arrow alone cannot, so that values decode as they went in:
-- `tensor:numpy` / `tensor:torch`: the layout `tensor.py` gives, never pickled; with `devices`, a
-  column of CUDA tensors is `uint64` device-ref ids (metadata `fg.device` = 1);
-- `blob`: a `Path`, as struct<hash: utf8, at: fixed_size_binary(16)> (O-D3): the BLAKE3 hex of
-  its content and its pack location, filled by whoever packs it (null until then);
-- `record:<module>:<qualname>`: the dataclass a struct came from.
-
-A column given as one ndarray (the uniform encoder) and as a list of values (the general encoder)
-encode to equal arrays, whatever the memory layout of the arrays.
-
+Plain Arrow types: scalars by pyarrow's inference, list/tuple → list, dict → a record (struct over
+its keys' union) or a map (declared `dict[K, V]`/`Mapping[K, V]`, or non-string keys), dataclass →
+struct; a pyarrow scalar keeps its type. A value's type never depends on its batch. Field metadata
+`fg` says what Arrow cannot: `tensor:numpy`/`tensor:torch` (`tensor.py`; CUDA tensors as `uint64`
+device-ref ids with `fg.device` = 1), `blob` (a `Path` as hash, name and pack location, O-D3) and
+`record:<module>:<qualname>`. An ndarray column and a list of values encode to equal arrays.
 Cell keys hash these arrays in Rust (`_native.value_keys`, crates/fg-logic `keys.rs`).
 """
 
@@ -67,8 +59,7 @@ def encode(
     devices: list | None = None,
     declared: Mapping[str, pa.Field | None] = {},
 ) -> pa.RecordBatch:
-    """Encodes named columns; `blobs` collects `content hash → Path` of new blobs, `devices` CUDA
-    tensors' `DeviceRef`s (None: copied to the host); `declared` types what values leave null."""
+    """Encodes named columns; `blobs` collects new blobs, `devices` CUDA `DeviceRef`s (None: host)."""
     fields, arrays = [], []
     for name, values in columns.items():
         cuda = devices is not None and not _tensor(values) and any(v is not None for v in values)
@@ -114,10 +105,9 @@ def declared(hint, name: str = "value") -> pa.Field | None:
     if dataclasses.is_dataclass(hint):
         hints = typing.get_type_hints(hint)
         children = [declared(hints[f.name], f.name) for f in dataclasses.fields(hint)]
-        record = not any(c is None for c in children)
-        return (
-            pa.field(name, pa.struct(children), metadata={TAG: type_tag(hint).encode()}) if record else None
-        )
+        if any(c is None for c in children):
+            return None
+        return pa.field(name, pa.struct(children), metadata={TAG: type_tag(hint).encode()})
     return None
 
 
@@ -174,8 +164,7 @@ def _number_kind(v) -> str | None:
 
 
 def _numbers(values: list) -> pa.DataType | None:
-    """The type of scalars of several Python and numpy types, by the widening rules: a numpy
-    scalar counts as its Python kind and ints widen to float; None when they are not all such."""
+    """The type of mixed Python/numpy numbers (numpy as its Python kind, int widens to float), or None."""
     return _NUMBER_TYPES.get(frozenset(map(_number_kind, values)))
 
 
@@ -185,8 +174,7 @@ def _tensor_field(name: str, dtype: np.dtype, torch: bool, vector: bool) -> pa.F
 
 
 def _field(name: str, values: list, path: str, hint: pa.DataType | None = None) -> pa.Field:
-    """The Arrow field of `values`, all of one kind or None; `path` names it in errors; `hint`, the
-    declared type, makes dicts maps where it is one."""
+    """The Arrow field of `values` (one kind or None); `path` names it in errors; a `hint` map maps dicts."""
     present = [v for v in values if v is not None]
     if not present:
         return pa.field(name, pa.null())
@@ -200,9 +188,8 @@ def _field(name: str, values: list, path: str, hint: pa.DataType | None = None) 
     kind = _category(first)
     odd = next((v for v in present if _category(v) != kind), None)
     if odd is not None:
-        raise TypeError(
-            f"cannot encode {type(odd).__qualname__} in {path}: {type(first).__qualname__} came first"
-        )
+        odd, first_type = type(odd).__qualname__, type(first).__qualname__
+        raise TypeError(f"cannot encode {odd} in {path}: {first_type} came first")
     if kind == "path":
         return pa.field(name, BLOB, metadata={TAG: b"blob"})
     if kind == "list":
@@ -216,19 +203,15 @@ def _field(name: str, values: list, path: str, hint: pa.DataType | None = None) 
                 _field(str(i), list(map(operator.itemgetter(i), present)), f"{path}[{i}]")
                 for i in range(len(first))
             ]
-            return pa.field(
-                name,
-                pa.struct([f.with_metadata({**(f.metadata or {}), b"fg.template": b"list"}) for f in items]),
-            )
+            tagged = [f.with_metadata({**(f.metadata or {}), b"fg.template": b"list"}) for f in items]
+            return pa.field(name, pa.struct(tagged))
     if kind is dict:
         keys, mapped = _field("key", _flat(present), f"{path}.key"), _is(hint, pa.types.is_map)
         if not mapped and (pa.types.is_string(keys.type) or pa.types.is_null(keys.type)):  # a record
             sub = {f.name: f.type for f in hint} if _is(hint, pa.types.is_struct) else {}
             names = dict.fromkeys(_flat(present))
-            return pa.field(
-                name,
-                pa.struct([_field(k, _child(present, _get(k)), f"{path}.{k}", sub.get(k)) for k in names]),
-            )
+            fields = [_field(k, _child(present, _get(k)), f"{path}.{k}", sub.get(k)) for k in names]
+            return pa.field(name, pa.struct(fields))
         value = hint.item_type if mapped else None
         items = _field("value", _flat(map(operator.methodcaller("values"), present)), f"{path}[]", value)
         key = pa.string() if pa.types.is_null(keys.type) else keys.type  # only empty dicts: no key seen
@@ -320,8 +303,7 @@ def decode(
     blob: Callable[[str, bytes | None, str | None], pathlib.Path] | None = None,
     device: Callable[[int], object] | None = None,
 ) -> list[dict]:
-    """The rows of `batch`; `blob(hash, at, name)` gives a blob's local path and `device(id)` the
-    tensor of a device ref."""
+    """The rows of `batch`; `blob(hash, at, name)` gives a blob's path, `device(id)` a device tensor."""
     columns = decode_columns(batch, blob, device)
     return [dict(zip(columns, row, strict=True)) for row in zip(*columns.values(), strict=True)]
 

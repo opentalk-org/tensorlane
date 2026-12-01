@@ -105,8 +105,7 @@ fn head(kind: u8, stream: u64, n: u64, len: usize) -> [u8; HEAD] {
     head.try_into().unwrap()
 }
 
-/// An encoded message as segments: the meta, then the IPC stream, whose data buffers share the
-/// batch's memory.
+/// An encoded message as segments: the meta, then the IPC stream sharing the batch's memory.
 pub struct Encoded(pub(crate) Vec<Buffer>);
 
 impl Encoded {

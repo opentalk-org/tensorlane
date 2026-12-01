@@ -1,9 +1,7 @@
-//! System tables (`fg.*`). `fg.errors`, `fg.calls` and `fg.logs` are datasets of the store (tables
-//! of kind `system`), read through the overlay; the others come through one generic catalog
-//! provider, `fg.projects` and `fg.nodes` scoped to the session's org. Each table is its Arrow schema and
-//! one catalog query whose columns come in schema order; nested columns come as JSON text. Rows
-//! become Arrow through `arrow-json`, so no table has code of its own. Queries collect the rows
-//! before an outer filter or limit applies (system-tables.md).
+//! System tables (`fg.*`). `fg.errors`, `fg.calls` and `fg.logs` are store datasets read through the
+//! overlay; the others come through one generic catalog provider (`fg.projects`, `fg.nodes` scoped
+//! to the org): an Arrow schema and one catalog query per table, nested columns as JSON text, rows
+//! through `arrow-json`. Rows are collected before an outer filter or limit (system-tables.md).
 
 use crate::Ctx;
 use crate::catalog::{Catalog, on};
@@ -172,8 +170,7 @@ pub async fn rows(catalog: &Catalog, name: &str) -> Result<Option<RecordBatch>> 
     rows_as(catalog, None, name, &Session::default()).await
 }
 
-/// The rows of `name` as `session` sees them: the org's projects, the nodes of its tokens or of
-/// fleet-wide ones, and on each node the org's leases.
+/// The rows of `name` as `session` sees them: its org's projects, its tokens' nodes, the org's leases.
 async fn rows_as(
     catalog: &Catalog,
     store: Option<&Store>,
@@ -253,9 +250,8 @@ async fn writer_op(catalog: &Catalog, source: String) -> Result<Option<String>> 
     }))
 }
 
-/// The system datasets: call records committed in rounds like any table's files (core-model §2
-/// "Call records"), never user tables. Nodes write them (`dataset_rows`) as fragments
-/// on the publish stream of the table they compute (contracts K9).
+/// The system datasets: call records committed in rounds like table files (core-model §2), written
+/// by nodes (`dataset_rows`) on the publish stream of the table they compute (contracts K9).
 pub const ERRORS: &str = "fg.errors";
 pub const CALLS: &str = "fg.calls";
 pub const LOGS: &str = "fg.logs";
@@ -286,8 +282,7 @@ pub fn stored_schema(name: &str) -> Schema {
     )
 }
 
-/// Dataset `name` as `stored` (its table) holds it, with every column of its schema: NULL where
-/// nothing is stored (no row yet, or an unstored column), so a view over it plans before any row.
+/// Dataset `name` as `stored` holds it, NULL for unstored columns, so a view over it plans before rows.
 pub fn full(name: &str, stored: Arc<dyn TableProvider>) -> Result<Arc<dyn TableProvider>> {
     let have = stored.schema();
     let null = |f: &Field| ScalarValue::try_from(f.data_type()).map(|n| lit(n).alias(f.name()));
@@ -306,9 +301,8 @@ pub async fn system_table(catalog: &Catalog, name: &str) -> Result<TableId> {
     catalog.table(name, TableKind::System).await
 }
 
-/// Rows of system dataset `name` from records of job `job`: each stored column `records` holds (cast
-/// to its type), else null; `job` is `job`, `_id` (and `fg.calls`' `id`: `call-<job number>-<_id>`)
-/// comes from the records and `_pos` is `[block, i]` from `at = (block, first i)`.
+/// Rows of dataset `name` from job `job`'s records: stored columns cast (else null), `_id` (and
+/// `fg.calls.id` `call-<job>-<_id>`) from the records, `_pos` `[block, i]` from `at`.
 pub fn dataset_rows(name: &str, records: &RecordBatch, job: JobId, at: (i64, i64)) -> Result<RecordBatch> {
     let n = records.num_rows();
     let no_ids = || Error::Invalid(format!("{name} records lack _id"));
@@ -348,8 +342,7 @@ impl Fg {
         Fg { store, catalog, session }
     }
 
-    /// Dataset `name` through the overlay, with its unstored columns as nulls; no rows before
-    /// its first commit.
+    /// Dataset `name` through the overlay, unstored columns as nulls; no rows before its first commit.
     async fn dataset(&self, name: &str) -> Result<Arc<dyn TableProvider>> {
         let all = Arc::new(schema(columns(name)));
         let head = match self.catalog.table_id(name).await? {

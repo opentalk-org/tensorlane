@@ -28,8 +28,7 @@ pub async fn org(cat: &Catalog) -> Result<String> {
     Ok(project.map_or_else(|| LOCAL_ORG.to_owned(), |p| p.org))
 }
 
-/// One lease a node holds, as `fg.nodes.leases` lists it: the coordinator's live leases, passed
-/// in when it serves SQL and never stored.
+/// One lease a node holds, as `fg.nodes.leases` lists it; never stored.
 #[derive(Clone, Debug, Serialize)]
 pub struct NodeLease {
     #[serde(skip)]
@@ -48,9 +47,8 @@ pub struct LeaseSet {
     pub hi: u32,
 }
 
-/// What a SQL session sees: `org` scopes the fleet tables (`None`: no token or an owner token,
-/// which see everything); `leases` fill `fg.nodes.leases`; `pending` is read by this query only;
-/// `fleet` holds the cluster's other projects (`None`: a project alone).
+/// What a SQL session sees: `org` scopes fleet tables (`None`: all), `leases` fill `fg.nodes.leases`,
+/// `pending` is this query's, `fleet` the cluster's other projects.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Session {
     pub(crate) org: Option<String>,
@@ -59,21 +57,18 @@ pub(crate) struct Session {
     pub(crate) fleet: Option<Arc<dyn Fleet>>,
 }
 
-/// A client handle's definitions no run submitted: `columns` `(table, column, op key)`, read as
-/// current recipes; `views` `(name, SQL, params JSON)` not in the catalog, planned if they can be.
+/// A handle's unsubmitted definitions: `columns` read as current recipes, `views` planned if they can.
 #[derive(Clone, Debug, Default)]
 pub struct Pending {
     pub columns: Vec<(TableId, String, Key)>,
     pub views: Vec<(String, String, String)>,
 }
 
-/// The projects of a cluster, for SQL that names another one (`project.t`, `org.project.t`) and
-/// for `fg.projects`.
+/// The projects of a cluster, for SQL naming another (`project.t`) and for `fg.projects`.
 pub trait Fleet: Send + Sync + std::fmt::Debug {
     /// The cluster's catalog, whose `projects` rows list every project.
     fn catalog(&self) -> &Catalog;
-    /// The store and catalog of project `name` of `org`, opened on first use; `None` when the
-    /// cluster has no such project.
+    /// The store and catalog of `org`'s project `name`, opened on first use; `None` when missing.
     fn project<'a>(&'a self, org: &'a str, name: &'a str) -> BoxFuture<'a, Result<Option<(Store, Catalog)>>>;
     /// Removes project `name` of `org`: its row, its coordinator and every object of its store.
     fn remove<'a>(&'a self, org: &'a str, name: &'a str) -> BoxFuture<'a, Result<()>>;
@@ -85,9 +80,8 @@ pub trait Fleet: Send + Sync + std::fmt::Debug {
     fn update<'a>(&'a self, version: &'a str) -> BoxFuture<'a, Result<String>>;
 }
 
-/// Runs `q` for `grant`, streaming its batches; `leases` are the coordinator's live ones. A
-/// column of a `pending` recipe reads its stored cells of that op key and null elsewhere;
-/// nothing is written to the catalog.
+/// Runs `q` for `grant`, streaming its batches; `leases` are the coordinator's live ones. Nothing is
+/// written to the catalog.
 pub async fn serve_sql(
     (store, cat): (&Store, &Catalog),
     grant: &Grant,
@@ -108,9 +102,8 @@ pub async fn serve_sql(
 #[path = "tests/serve.rs"]
 mod tests;
 
-/// The visible data columns of table `of` at its head, as `fg.tables.columns` lists them:
-/// `{name, type}` from the Lance schema, leaving out `_`-prefixed system and unnamed columns; and
-/// its live rows there (`fg.tables.rows`; cell-only rounds write no manifest and add no row).
+/// The visible data columns `{name, type}` of table `of` at its head (`fg.tables.columns`) and its
+/// live rows (`fg.tables.rows`).
 pub(crate) async fn data_columns(store: &Store, c: &Catalog, of: &str) -> Result<(Vec<Value>, Option<u64>)> {
     let Some(t) = c.table_id(of).await? else { return Ok((vec![], None)) };
     let Some(head) = c.head_row(t).await?.filter(|h| h.lance > 0) else { return Ok((vec![], None)) };

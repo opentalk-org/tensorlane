@@ -1,6 +1,5 @@
-//! The rows of edits, checked and shaped before anything is written: a request's rows, keys
-//! (`_id` from `id`), reserved names, positions (`_pos`) and row stamps, the stored schema's
-//! column order, and the comparisons literal sync and re-inserts make.
+//! The rows of edits, checked and shaped before anything is written: keys, reserved names, `_pos`,
+//! row stamps, stored column order, and the comparisons literal sync and re-inserts make.
 
 use crate::literal::Frames;
 use arrow_array::cast::AsArray;
@@ -19,8 +18,7 @@ use lance::deps::datafusion::arrow::compute::{cast, concat_batches};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-/// A request's rows as they arrive, after storing the blobs its `Path` values name (the
-/// `rpc::BLOBS` frames, sent first).
+/// A request's rows as they arrive, after storing the blobs of its `rpc::BLOBS` frames.
 pub(crate) fn request_rows<'a>(s: &'a crate::Shared, frames: Frames<'a>) -> Frames<'a> {
     Box::pin(frames.try_filter_map(move |b| async move {
         if b.schema().metadata().contains_key(fg_model::rpc::BLOBS) {
@@ -65,8 +63,7 @@ pub(crate) fn blob_rows(rows: &[RecordBatch]) -> Result<Vec<(&str, &[u8])>> {
 }
 
 impl crate::Shared {
-    /// Stores the blobs of a request's rows that no pack holds. A run's bundle (`carry`) the leases
-    /// carry is put by the lease that writes the run's first files (`Carried::Put`): no round trip.
+    /// Stores the request rows' blobs no pack holds; a carried run bundle is put by its first lease.
     pub(crate) async fn put_blobs(&self, rows: &[RecordBatch], carry: bool) -> Result<()> {
         for (hash, data) in blob_rows(rows)? {
             let stored = self.blob_at(hash).await?.is_some();
@@ -94,8 +91,7 @@ impl crate::Shared {
         Ok(())
     }
 
-    /// Keeps blob `hash` for the leases that run it, the last `CARRIED` of at most 1 MiB, owed
-    /// unless `stored`; whether it does.
+    /// Keeps blob `hash` (≤1 MiB, the last `CARRIED`) for the leases that run it, owed unless `stored`.
     fn carry(&self, hash: &str, data: &[u8], stored: bool) -> bool {
         let mut carried = self.carried.lock().unwrap();
         if data.len() <= 1 << 20 && !carried.iter().any(|(h, ..)| h == hash) {
@@ -116,9 +112,8 @@ impl crate::Shared {
         data.len() <= 1 << 20
     }
 
-    /// The bytes of blob `hash` for lease `g` on node `to`: to put as its pack when it is owed and
-    /// no other live lease owes it, else for every lease until the lease names where it is
-    /// (`located`), then once per node.
+    /// The bytes of blob `hash` for lease `g` on node `to`: to put when owed and no live lease owes it,
+    /// else for every lease until it is `located`, then once per node.
     pub(crate) fn carried(&self, hash: &str, to: u64, g: GenId, located: bool) -> Option<wire::Carried> {
         let mut carried = self.carried.lock().unwrap();
         let (_, bytes, sent, pack) = carried.iter_mut().find(|(h, ..)| h == hash)?;
@@ -132,8 +127,7 @@ impl crate::Shared {
         (sent.insert(to) || !located).then(|| wire::Carried::Read(Base64(bytes.clone())))
     }
 
-    /// Stores bundle `hash` if still owed (its job ends with no lease that put it): run history
-    /// always holds a job's code.
+    /// Stores bundle `hash` if still owed at its job's end: run history always holds a job's code.
     pub(crate) async fn store_owed(&self, hash: Option<&str>) -> Result<()> {
         let owed = |c: &&crate::Carried| Some(c.0.as_str()) == hash && matches!(c.3, Pack::Owed(_));
         let owed = self.carried.lock().unwrap().iter().find(owed).map(|c| (c.0.clone(), c.1.clone()));
@@ -144,8 +138,7 @@ impl crate::Shared {
         Ok(())
     }
 
-    /// Lease `g` committed the bundle pack it owed, `pack`, which holds the bundle alone: a rerun
-    /// finds it there with no store read.
+    /// Lease `g` committed its owed bundle as `pack` (the bundle alone): a rerun finds it with no read.
     pub(crate) fn bundle_stored(&self, g: GenId, pack: FileId) {
         for c in self.carried.lock().unwrap().iter_mut().filter(|c| c.3 == Pack::Owed(Some(g))) {
             c.3 = Pack::Stored;
@@ -212,8 +205,7 @@ pub(crate) fn unreserved(rows: &RecordBatch) -> Result<()> {
     }
 }
 
-/// `rows` in the column order of the table's fragments (`schema`), null where they lack a column;
-/// columns the table lacks come last (a redefinition or append may add one).
+/// `rows` in the fragments' column order (`schema`), null where lacking, new columns last.
 pub(crate) fn conform(rows: RecordBatch, schema: Option<Schema>) -> Result<RecordBatch> {
     let Some(mut schema) = schema else { return Ok(rows) };
     let given = rows.schema();
@@ -249,8 +241,7 @@ pub fn merge(old: &RecordBatch, new: &RecordBatch) -> Result<RecordBatch> {
     Ok(RecordBatch::try_new(old.schema(), columns)?)
 }
 
-/// The first row at which literal `new` differs from the stored `old` (in `_pos` order), on `_id`
-/// and the literal's columns; `None` when they are equal.
+/// The first row where literal `new` differs from stored `old` on `_id` and its columns; `None`: equal.
 pub fn first_difference(old: &RecordBatch, new: &RecordBatch) -> Option<usize> {
     let names = |b: &RecordBatch| -> BTreeSet<String> {
         let fields = b.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
@@ -266,8 +257,7 @@ pub fn first_difference(old: &RecordBatch, new: &RecordBatch) -> Option<usize> {
     differs.or((old.num_rows() != new.num_rows()).then_some(n))
 }
 
-/// The user columns of row `j` of `new` whose values differ from row `i` of `old`, or that only
-/// one of them has.
+/// The user columns of row `j` of `new` that differ from row `i` of `old`, or that one lacks.
 pub fn changed(old: &RecordBatch, i: usize, new: &RecordBatch, j: usize) -> BTreeSet<String> {
     let (o, n) = (old.schema(), new.schema());
     let names = o.fields().iter().chain(n.fields().iter()).map(|f| f.name()).filter(|c| user(c));
@@ -278,8 +268,7 @@ pub fn changed(old: &RecordBatch, i: usize, new: &RecordBatch, j: usize) -> BTre
     names.filter(differ).cloned().collect()
 }
 
-/// The recipes (column, argument columns) whose cells a re-insert carries: those reading no
-/// changed column, nor a column that recomputes (results depend only on what was read).
+/// The recipes whose cells a re-insert carries: those reading no changed or recomputing column.
 pub fn carried<'a>(
     recipes: impl IntoIterator<Item = (&'a str, &'a [String])>,
     changed: &BTreeSet<String>,
@@ -315,8 +304,7 @@ pub(crate) fn positioned(rows: &RecordBatch, block: i64, from: i64) -> Result<Re
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
 
-/// `rows` with `__fg_h = row_stamp(block, from + i)` of row `i` of write block `block`, right after
-/// `_pos`: an update keeps its row's position but gets a new block, so its stamp changes.
+/// `rows` with `__fg_h = row_stamp(block, from + i)` after `_pos`: an update's new block changes its stamp.
 pub(crate) fn stamped(rows: RecordBatch, block: i64, from: i64) -> Result<RecordBatch> {
     if rows.column_by_name("_pos").is_none() {
         return Ok(rows);

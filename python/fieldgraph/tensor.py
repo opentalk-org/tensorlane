@@ -1,13 +1,9 @@
-"""Tensors: their Arrow layout, host views of NumPy arrays and torch tensors, CUDA IPC device refs,
-and GPU time.
+"""Tensors: Arrow layout, host views of NumPy arrays and torch tensors, CUDA IPC device refs, GPU time.
 
-A column whose rows are all 1-D is a vector column, `list<T>`, which SQL reads as plain lists; any
-other tensor column is `struct<data: list<T>, shape: list<int64>>`. Both are filled from the
-arrays' buffers and read back as read-only views of the batch.
-
-A CUDA tensor crosses to a reader on the same machine as a `DeviceRef` (contracts.md §2.7), made
-with the CUDA driver API through ctypes, not torch's private sharing tuple. The producer keeps
-each exported tensor until `release(id)`; the reader closes the mapping when done.
+A column of 1-D rows is `list<T>` (plain lists to SQL); any other is `struct<data: list<T>, shape:
+list<int64>>`, filled from the arrays' buffers and read back as read-only views. A CUDA tensor crosses
+to a same-machine reader as a `DeviceRef` (contracts.md §2.7) via the CUDA driver API (ctypes); the
+producer keeps it until `release(id)`.
 """
 
 import ctypes
@@ -71,8 +67,7 @@ def decode(arr: pa.Array, torch: bool) -> list:
 
 
 def stacked(rows: np.ndarray, t: pa.DataType) -> pa.Array:
-    """A tensor column from one C-contiguous array whose first axis is the rows: offsets and shapes
-    by arithmetic, the values one zero-copy view."""
+    """A tensor column from one C-contiguous array of rows, its values one zero-copy view."""
     n, shape = len(rows), rows.shape[1:]
     sizes = pa.array(np.arange(n + 1, dtype=np.int32) * math.prod(shape))
     data = pa.ListArray.from_arrays(
@@ -217,8 +212,7 @@ def close_ref(dev: _Device) -> None:
 
 
 def gpu_clock():
-    """A stop function giving the GPU seconds since this call: CUDA event time when torch has
-    initialised CUDA, else 0."""
+    """A stop function giving GPU seconds since this call (CUDA events once torch has CUDA, else 0)."""
     cuda = getattr(sys.modules.get("torch"), "cuda", None)
     if cuda is None or not cuda.is_initialized():
         return lambda: 0.0

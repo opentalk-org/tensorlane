@@ -1,7 +1,5 @@
-//! Placement: what a lease needs of a node and which nodes take it. A lease runs `count`
-//! processes of each worker it lists (one for a rank lease), so it reserves count × cpu, gpu and
-//! memory; `count` is the worker's total over the matching hosts, so a count no one node holds
-//! is spread (`shares`) over leases of its own, each with a part of the fragments (`cut`).
+//! Placement: what a lease needs of a node and which nodes take it. A lease reserves count × cpu,
+//! gpu and memory; a count no node holds is spread (`shares`) over leases cutting the fragments.
 
 use crate::leases::{Held, NodeRef, VERSION};
 use fg_model::rpc::WorkerDef;
@@ -40,8 +38,7 @@ fn matches(pattern: &str, label: &str) -> bool {
     }
 }
 
-/// How many processes of each worker a lease runs: a rank lease one (its group is `count`
-/// leases), any other lease its `count`, which is its share of the worker's total.
+/// Processes of each worker a lease runs: one for a rank lease, else its share of `count`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Procs {
     One,
@@ -72,8 +69,7 @@ fn holds(offer: &Offer, (cpu, gpu, memory): (f64, f64, Option<u64>)) -> bool {
     cpu <= offer.cpu + 1e-9 && gpu <= offer.gpu + 1e-9 && memory.is_some_and(|m| m <= offer.memory)
 }
 
-/// Whether `offer`'s node may run `workers` at all: cluster `version`, host patterns, and a
-/// hand-started worker's node (`fg worker start NAME`: label `worker:NAME`) runs NAME's leases only.
+/// Whether `offer`'s node may run `workers`: `version`, hosts, and a `worker:NAME` node runs only NAME.
 pub(crate) fn admits(offer: &Offer, workers: &[WorkerDef], version: &str) -> bool {
     let hosts = |w: &WorkerDef| {
         w.hosts.is_empty() || w.hosts.iter().any(|h| offer.labels.iter().any(|l| matches(h, l)))
@@ -94,9 +90,8 @@ pub fn place(offers: &[(Offer, usize)], workers: &[WorkerDef], procs: Procs, ver
     fitting.min_by_key(|(_, (_, n))| *n).map(|(i, _)| i)
 }
 
-/// `workers`' largest count spread as `(offer, processes)`: the admitting offers, fewest leases
-/// first, each taking as many as it holds, until all are placed or the offers run out (the
-/// count is then capped at what they hold); empty when no offer holds one.
+/// `workers`' largest count spread as `(offer, processes)` over admitting offers, fewest leases first,
+/// capped at what they hold; empty when no offer holds one.
 pub fn shares(offers: &[(Offer, usize)], workers: &[WorkerDef], version: &str) -> Vec<(usize, u32)> {
     let mut left = workers.iter().map(|w| w.count).max().unwrap_or(1).max(1);
     let mut order: Vec<usize> =
@@ -115,8 +110,7 @@ pub fn shares(offers: &[(Offer, usize)], workers: &[WorkerDef], version: &str) -
     out
 }
 
-/// `r` cut into one region per share, its fragments in proportion and at least one each; a
-/// region listing fewer fragments than shares, or none, stays one part.
+/// `r` cut into a region per share, fragments in proportion (at least one); too few stay one part.
 pub fn cut(r: &Region, shares: &[u32]) -> Vec<Region> {
     let Some(f) = r.fragments.as_ref().filter(|f| shares.len() > 1 && f.len() >= shares.len()) else {
         return vec![r.clone()];
@@ -152,10 +146,9 @@ pub fn place_all(
     Some(picks)
 }
 
-/// `PEERS` of a rank group (or a rows group's one lease) placed on nodes with data addresses `addrs`: `host:port` by rank,
-/// rank 0's being `MASTER_ADDR:MASTER_PORT`. The ports are a block of 64 below Linux's ephemeral
-/// range, from block `start` (random per grant) on: the first whose ports on this machine are
-/// `free`, so groups of other jobs or stores here never meet. A unix address gives `127.0.0.1`.
+/// `PEERS` of a rank group (or rows group lease) on nodes at `addrs`, by rank (rank 0 is `MASTER_ADDR`),
+/// on the first block of 64 ports below the ephemeral range from `start` that is `free` here.
+/// A unix address gives `127.0.0.1`.
 pub(crate) fn peers(
     leases: &[Lease],
     addrs: impl Iterator<Item = String>,

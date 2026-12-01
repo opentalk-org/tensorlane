@@ -33,6 +33,8 @@ pub(crate) const CALLS: usize = 64;
 pub(crate) const BYTES: usize = 64 << 20;
 
 type Answer = oneshot::Sender<Result<RecordBatch>>;
+/// A call's reply or raised error, the state it checkpointed and its attempts.
+type Tried = (Result<RecordBatch>, Option<RecordBatch>, u32);
 /// A call taken into the session: its arguments, its answer, and where the route wants it.
 type Taken = (RecordBatch, oneshot::Receiver<Result<RecordBatch>>, oneshot::Sender<Msg>);
 /// The actor route's queue: each call and where its reply goes.
@@ -49,6 +51,8 @@ pub(crate) struct Session {
     state: Option<String>,
     since: Vec<(u64, String)>,
     generation: u64,
+    /// The pending calls (from the oldest) already sent on the current stream.
+    sent: usize,
 }
 
 /// How a crashed actor starts again.
@@ -63,7 +67,7 @@ impl Session {
     /// `resume`: the class has a `resume=` parameter.
     pub fn new(resume: bool) -> Session {
         let (pending, since) = (VecDeque::new(), vec![]);
-        Session { resume, seq: 0, pending, bytes: 0, state: None, since, generation: 0 }
+        Session { resume, seq: 0, pending, bytes: 0, state: None, since, generation: 0, sent: 0 }
     }
 
     /// The next call's log seq.
@@ -89,7 +93,7 @@ impl Session {
     /// Answers the oldest call.
     pub fn answered(&mut self, reply: Result<RecordBatch>) {
         let Some((seq, method, bytes, tx)) = self.pending.pop_front() else { return };
-        self.bytes -= bytes;
+        (self.bytes, self.sent) = (self.bytes - bytes, self.sent.saturating_sub(1));
         self.since.push((seq, method));
         drop(tx.send(reply));
     }
@@ -108,7 +112,7 @@ impl Session {
         for (seq, method, _, tx) in self.pending.drain(..) {
             drop(tx.send(Err(Error::Failed(format!("{why} during call {seq} ({method})")))));
         }
-        self.bytes = 0;
+        (self.bytes, self.sent) = (0, 0);
     }
 
     /// An idle stop is allowed: nothing pending and nothing answered since the last checkpoint.
@@ -155,26 +159,22 @@ impl Actor {
         Actor { session, op, init, host, chain, stream: None, logs: vec![] }
     }
 
-    /// Runs the oldest pending call, up to `retries` attempts while it raises, then logs it at
-    /// `[block, seq]` and answers it. A reply ends at `Stats`, after its `Checkpoint` if any, whose
-    /// link closes after the log row; returns whether it checkpointed. A dead process fails every
-    /// pending call, and the next call opens a new generation from the last checkpoint.
-    pub async fn next(&mut self, args: RecordBatch, sink: &mut dyn Sink) -> Result<bool> {
+    /// Sends the pending calls not sent yet (`args`, the pending calls' in order), so the worker
+    /// runs them back to back, then logs the oldest at `[block, seq]` and answers it. The worker
+    /// runs a call up to `retries` attempts while it raises, each ending at `Stats`; a reply ends
+    /// at the `Stats` after its `Return` and `Checkpoint` if any, whose link closes after the log
+    /// row. Returns whether it checkpointed. A dead process fails every pending call, and the next
+    /// call opens a new generation from the last checkpoint.
+    pub async fn next(&mut self, args: Vec<RecordBatch>, sink: &mut dyn Sink) -> Result<bool> {
         let Some((seq, method)) = self.session.pending.front().map(|p| (p.0, p.1.clone())) else {
             return Ok(false);
         };
-        let (mut attempt, started) = (1, crate::records::micros());
-        let (reply, state) = loop {
-            let mut logs = (std::mem::take(&mut self.logs), None);
-            let tried = flushing(self.attempt(seq, &method, &args), sink, &mut logs).await?;
-            self.logs = logs.0;
-            logs.1.into_iter().for_each(|loc| self.chain.wrote(loc));
-            match tried {
-                Ok((Err(_), _)) if attempt < self.op.exec.retries => attempt += 1,
-                Ok(reply) => break reply,
-                Err(_) => return Ok((self.crashed(), false).1),
-            }
-        };
+        let (started, first) = (crate::records::micros(), args[0].clone());
+        let mut logs = (std::mem::take(&mut self.logs), None);
+        let tried = flushing(self.attempt(args), sink, &mut logs).await?;
+        self.logs = logs.0;
+        logs.1.into_iter().for_each(|loc| self.chain.wrote(loc));
+        let Ok((reply, state, attempt)) = tried else { return Ok((self.crashed(), false).1) };
         let reply = match reply {
             Ok(reply) => Ok(sink.landed(reply).await?),
             Err(e) => Err(e),
@@ -184,7 +184,7 @@ impl Actor {
         let call = crate::records::CallRecord { key, attempt, rows: (1, 1), at, ok, stats: None, cached: 0 };
         let calls = crate::records::calls(&self.op, &crate::records::CallArgs::of(&[]), &[call])?;
         calls.into_iter().for_each(|c| sink.put(Out::Calls(c)));
-        self.log(seq, &method, &args, reply.as_ref().ok(), error)?;
+        self.log(seq, &method, &first, reply.as_ref().ok(), error)?;
         self.session.answered(reply);
         if let Some(state) = &state {
             self.checkpoint(state, sink).await?;
@@ -192,30 +192,31 @@ impl Actor {
         Ok(state.is_some())
     }
 
-    /// One attempt of a call: its reply or raised error, and the state it checkpointed; `Err`
-    /// when the stream broke.
-    async fn attempt(
-        &mut self,
-        seq: u64,
-        method: &str,
-        args: &RecordBatch,
-    ) -> Result<(Result<RecordBatch>, Option<RecordBatch>)> {
+    /// The oldest pending call's reply or raised error, the state it checkpointed and its
+    /// attempts, after sending the calls not sent yet; `Err` when the stream broke.
+    async fn attempt(&mut self, args: Vec<RecordBatch>) -> Result<Tried> {
         if self.stream.is_none() {
             self.stream = Some(self.open().await?.into());
         }
         let stream = self.stream.clone().expect("an open actor stream");
-        let body = args.clone();
-        stream.send(Msg::ActorCall(ActorCall { seq, method: method.to_owned(), body })).await?;
-        let (mut reply, mut state) = (None, None);
+        let unsent = self.session.pending.iter().zip(args).skip(self.session.sent);
+        let calls: Vec<_> =
+            unsent.map(|(p, body)| ActorCall { seq: p.0, method: p.1.clone(), body }).collect();
+        for call in calls {
+            stream.send(Msg::ActorCall(call)).await?;
+            self.session.sent += 1;
+        }
+        let (mut reply, mut state, mut attempts) = (None, None, 1);
         loop {
             match stream.recv().await? {
                 Some(Msg::Return(r)) => reply = Some(r.body),
-                Some(Msg::Stats(_)) => {
-                    let reply = reply.ok_or_else(|| Error::Invalid("Stats before Return".into()))?;
-                    return Ok((Ok(reply), state));
-                }
+                Some(Msg::Stats(_)) => match reply.take() {
+                    Some(reply) => return Ok((Ok(reply), state, attempts)),
+                    None => (attempts, state) = (attempts + 1, None), // it raised and runs again
+                },
                 Some(Msg::Error { type_name, message, traceback }) => {
-                    return Ok((Err(Error::Failed(format!("{type_name}\n{message}\n{traceback}"))), None));
+                    let e = Error::Failed(format!("{type_name}\n{message}\n{traceback}"));
+                    return Ok((Err(e), None, attempts));
                 }
                 Some(Msg::Checkpoint(c)) => state = Some(c.body),
                 Some(_) => {}
@@ -310,8 +311,8 @@ impl Actor {
             while let Ok(ask) = asks.try_recv() {
                 queue.push_back(self.take(ask));
             }
-            let (generation, args) = (self.session.generation, queue.front().map(|q| q.0.clone()));
-            if self.next(args.expect("a queued call"), sink).await? {
+            let (generation, args) = (self.session.generation, queue.iter().map(|q| q.0.clone()).collect());
+            if self.next(args, sink).await? {
                 sink.commit().await?;
             }
             if self.session.generation != generation {

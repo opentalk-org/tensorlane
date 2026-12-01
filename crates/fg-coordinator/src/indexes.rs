@@ -1,9 +1,6 @@
-//! What a table definition records beyond its rows: its writers (`define_writer`, `drop_writers`)
-//! and `index=` (core-model §2 "Index"). The columns a table indexes are recorded when it is
-//! defined or declared, and refused there when the table lacks one or its type cannot be ordered.
-//! A round whose cells first give an `index=` column a type the index cannot order fails that job,
-//! naming the column, the type and `index=`. Fragments that lack their index runs are built by a
-//! compaction (`system`), so old rows get indexed with nothing else to do.
+//! What a definition records beyond rows: writers and `index=` (core-model §2 "Index"). Indexed
+//! columns are checked at define; a round giving one an unorderable type fails that job. Fragments
+//! lacking index runs are built by a compaction (`system`).
 
 use crate::Shared;
 use crate::intake::{Pending, StreamId};
@@ -12,7 +9,7 @@ use arrow_array::cast::AsArray;
 use arrow_schema::DataType;
 use fg_logic::ir::{GraphSpec, Name, Node};
 use fg_model::fleet::Writer;
-use fg_model::ids::{FileId, JobId, TableId};
+use fg_model::ids::{FileId, GenId, JobId, TableId};
 use fg_model::record::{File, TableKind};
 use fg_model::rpc::JobMeta;
 use fg_model::{Error, Result};
@@ -25,10 +22,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 impl Shared {
-    /// The options of a define or declare of `name`, on its row: `index=` (an empty list keeps the
-    /// recorded one; a table with no columns yet takes it as it is), then `doc=` and `disk_cache=`,
-    /// where `None` keeps what is stored. Each `index=` column is a stored one, a recipe's, or one
-    /// of `rows` (which define the table): a bad one fails here, before any work or table.
+    /// A define's or declare's `index=` (empty keeps the recorded one), `doc=` and `disk_cache=` (`None`
+    /// keeps them). Each `index=` column is stored, a recipe's or in `rows`; a bad one fails here.
     pub(crate) async fn table_options(
         self: &Arc<Self>,
         name: &str,
@@ -81,8 +76,7 @@ impl Shared {
         Ok(())
     }
 
-    /// The jobs among `taken` whose cells first give an `index=` column a type the index cannot
-    /// handle, each with its error: the user sees it at the first run, never an unindexed column.
+    /// The jobs among `taken` whose cells first give an `index=` column an unorderable type, with errors.
     pub(crate) async fn unindexable(
         &self,
         taken: &[(StreamId, Vec<Pending>)],
@@ -134,10 +128,8 @@ impl Shared {
     }
 }
 
-/// The live fragments of `files` holding some `index` column with no index run for it. A
-/// computed column (one with cell runs) is indexed in its runs, so a fragment lacks it only when
-/// it has runs of it and none carries the index; a stored column is indexed in the fragment.
-/// `None` when every one has its runs.
+/// The live fragments of `files` lacking an index run for some `index` column (a computed column is
+/// indexed in its runs, a stored one in the fragment); `None` when none lacks one.
 pub(crate) fn unindexed(files: &[File], index: &[String], stored: &BTreeSet<String>) -> Option<Vec<FileId>> {
     let lacks = |frag: &File, c: &String| {
         let computed = files.iter().any(|f| f.column_name.as_ref() == Some(c));
@@ -153,8 +145,7 @@ pub(crate) fn unindexed(files: &[File], index: &[String], stored: &BTreeSet<Stri
     (!out.is_empty()).then_some(out)
 }
 
-/// Records writer `source` of `table` (its name is its source's) at its rank, fixed per
-/// name; the table is created on first use. Literal rows never take a writer.
+/// Records writer `source` of `table` at its fixed rank, creating the table on first use.
 pub(crate) async fn define_writer(
     catalog: &fg_store::catalog::Catalog,
     table: &str,
@@ -220,8 +211,7 @@ pub(crate) async fn writers(catalog: &Catalog, graph: &mut GraphSpec, meta: &mut
     Box::pin(writers(catalog, graph, meta)).await.map(|_| true) // what the added writers read in turn
 }
 
-/// Removes what table `source` wrote as a writer: the rows under each such writer's rank, and
-/// its writer rows (its rank is never reused).
+/// Removes what table `source` wrote as a writer: rows under its ranks and its writer rows.
 pub(crate) async fn drop_writers(cx: &crate::edits::Ctx<'_>, source: &str) -> Result<()> {
     use futures::TryStreamExt;
     let (filter, binds) = (Some("source = $1 AND dropped IS NULL".into()), vec![source.into()]);
@@ -247,10 +237,8 @@ pub(crate) async fn drop_writers(cx: &crate::edits::Ctx<'_>, source: &str) -> Re
 }
 
 impl Shared {
-    /// Appends `rows`. Under a follow lease its fragments are named in a notice once written,
-    /// before the commit (`Notice::accepted`), so followers read them while the manifest uploads.
-    /// No part that read them commits before the append does; if the append fails, those parts
-    /// are dropped and their gens relet.
+    /// Appends `rows`. Under a follow lease its fragments are noticed once written (`Notice::accepted`);
+    /// no part that read them commits first, and if the append fails those parts drop and relet.
     pub(crate) async fn append(
         &self,
         cx: &crate::edits::Ctx<'_>,
@@ -262,8 +250,9 @@ impl Shared {
         let early: Vec<(FileId, u64)> =
             change.files.iter().filter(fragment).map(|f| (f.id, f.size)).collect();
         let lost: BTreeSet<FileId> = early.iter().map(|f| f.0).collect();
-        let followed = !early.is_empty() && self.follows(change.table, None);
+        let followed = !early.is_empty() && self.follows(change.table, None, &[]);
         if followed {
+            fg_store::objstore::landed().await?; // followers elsewhere read the fragments from the store
             self.intake.lock().unwrap().editing.extend(&lost);
             let accepted = vec![(change.table, early)];
             self.notify(fg_model::wire::Notice { accepted, ..Default::default() });
@@ -290,10 +279,15 @@ impl Shared {
     }
 
     /// Whether a lease, on node `on` when named, reads table `t` live: it follows, or lists `t`.
-    pub(crate) fn follows(&self, t: TableId, on: Option<u64>) -> bool {
+    /// Parts of gens `by` moved `t`: they reach their writer, and a lease reading `t` over edges.
+    pub(crate) fn follows(&self, t: TableId, on: Option<u64>, by: &[GenId]) -> bool {
         let fleet = self.fleet.lock().unwrap();
         let live = |h: &crate::leases::Held| h.lease.options.follow || h.lease.options.live.contains(&t);
-        let on = |h: &&crate::leases::Held| live(h) && on.is_none_or(|n| h.node == n);
+        let told = |h: &crate::leases::Held| {
+            let edged = h.lease.inputs.iter().any(|i| i.table == t);
+            by.is_empty() || !by.iter().all(|&g| edged || g == h.lease.generation)
+        };
+        let on = |h: &&crate::leases::Held| live(h) && told(h) && on.is_none_or(|n| h.node == n);
         fleet.leases.values().filter(on).any(|h| h.lease.heads.iter().any(|i| i.1 == t))
     }
 }

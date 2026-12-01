@@ -1,7 +1,5 @@
-//! Generic catalog rows: every `Record` reads with `Catalog::rows` and upserts with
-//! `Catalog::put` on either backend. A row lists its columns once (`columns!`); each value binds
-//! with its SQL type, so Postgres sees typed nulls. Also the stateful-call reads (F3 chains, F4
-//! the link holding a position), `keep` aliases and writer ranks.
+//! Generic catalog rows: each `Record` reads with `Catalog::rows` and upserts with `Catalog::put`,
+//! values bound with SQL types (typed Postgres nulls). Also chain and link reads, `keep` aliases, ranks.
 
 use crate::Ctx;
 use crate::catalog::{Catalog, i, now, on};
@@ -191,8 +189,7 @@ fn json_v(v: &Value) -> V {
     }
 }
 
-/// The text form of a position that orders as positions do (`links.read_end`): each part
-/// sign-flipped as 16 hex digits, joined by `.`.
+/// The text of a position that orders as positions do (`links.read_end`): sign-flipped hex parts.
 pub fn pos_key(pos: &Pos) -> String {
     let parts: Vec<String> = pos.0.iter().map(|p| format!("{:016x}", (*p as u64) ^ (1 << 63))).collect();
     parts.join(".")
@@ -224,9 +221,7 @@ where
 }
 
 impl Catalog {
-    /// The rows of `sql` as JSON scalars (JSON values as text). SQLite's `json_group_array`,
-    /// `json_object` and `json_extract(c, '$.k')` become Postgres's `json_agg`,
-    /// `json_build_object` and `json_extract_path_text(c::json, 'k')`.
+    /// The rows of `sql` as JSON scalars, SQLite JSON functions mapped to Postgres' on that backend.
     pub(crate) async fn json_rows(&self, sql: &str) -> Result<Vec<Vec<Value>>> {
         on!(self, p => {
             let pg = matches!(self.pool, crate::catalog::Pool::Pg(_));
@@ -266,8 +261,7 @@ impl Catalog {
             .ctx("catalog")
     }
 
-    /// A generic delete: `DELETE FROM <R> WHERE <filter>`; the number of rows deleted. A query
-    /// without a filter deletes nothing (refused), so a missing filter never empties a table.
+    /// `DELETE FROM <R> WHERE <filter>`, the rows deleted; a query without a filter is refused.
     pub async fn delete<R: Row>(&self, q: fg_model::record::Query) -> Result<u64> {
         let Some(f) = &q.filter else { return Err(fg_model::Error::Invalid("delete needs a filter".into())) };
         let sql = format!("DELETE FROM \"{}\" WHERE {}", R::TABLE, numbered(f));
@@ -325,8 +319,7 @@ impl Catalog {
         Ok(rows.into_iter().map(|r| r.0).collect())
     }
 
-    /// The rank of writer `writer` of `t`: its own, or the next unused one (never reused, even
-    /// after a drop). A new writer's row is completed by `put`.
+    /// The rank of writer `writer` of `t`: its own or the next unused (never reused); `put` completes it.
     pub async fn rank(&self, t: TableId, writer: &str) -> Result<i64> {
         let add = "INSERT INTO writers (table_id, name, rank, source, defined)
             SELECT $1, $2, coalesce(max(rank), 0) + 1, '', $3 FROM writers WHERE table_id = $1

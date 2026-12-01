@@ -1,18 +1,11 @@
 //! Operations: the sealing key, secrets and stores, tokens, garbage collection, retry and doctor.
 //!
-//! - The sealing key is 32 random bytes in `seal.key` of the server's state directory, next to
-//!   its CA, mode 0600, made on first start and read on every later one (a restored coordinator
-//!   too). Snapshots never hold it: losing the file loses every sealed secret and store key.
+//! - The sealing key is 32 random bytes in the state directory's `seal.key` (0600), made on first
+//!   start. Snapshots never hold it: losing it loses every sealed secret and store key.
 //! - `secret set` and `store set --secret-key-stdin` seal their one-row body (column `value`).
-//! - A token's hosts and policy belong to node tokens, an owner token has no organization, and a
-//!   policy must parse: `auth` reads an unparseable one as no policy.
-//! - `gc` keeps the latest versions, pinned jobs' versions, what leases read, and (with no target)
-//!   everything younger than `FG_RETENTION`.
-//! - `fg retry` resubmits a job from its record: its IR, options, workers and code. With
-//!   `--only-errors` or `--filter`, each op runs only the rows (`_id`) `fg.errors` recorded for
-//!   the job (one slice per op); `--workers N` sets the workers' count, which no key holds.
-//! - `fg doctor` (preflight.rs) reads what exists and writes
-//!   nothing.
+//! - `gc` keeps the latest and pinned versions, what leases read, and (no target) `FG_RETENTION`.
+//! - `fg retry` resubmits a job from its record; `--only-errors`/`--filter` run only the `_id`s
+//!   `fg.errors` recorded (one slice per op); `--workers N` sets a count no key holds.
 
 use crate::Shared;
 use crate::jobs::ControlError;
@@ -34,8 +27,7 @@ pub fn seal_key_file() -> std::path::PathBuf {
     std::env::var("FG_SEAL_KEY_FILE").map_or_else(|_| config.join("fieldgraph/seal.key"), Into::into)
 }
 
-/// The sealing key in `path`. A missing one is made (mode 0600) aside and linked in, so racing
-/// processes all read the one that won.
+/// The sealing key in `path`; a missing one is made (0600) aside and linked in, so racers share one.
 pub fn sealing_key(path: &std::path::Path) -> Result<[u8; 32]> {
     use fg_deps_dylib::fg_deps::chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::OsRng};
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
@@ -89,8 +81,7 @@ pub fn retention(text: Option<&str>) -> Result<Duration> {
     Ok(Duration::from_secs(n.ok_or_else(bad)? * scale))
 }
 
-/// Hosts and a policy belong to node tokens; an owner token has no organization; a policy is
-/// `{"ops": [...], "env": [...]}` of strings.
+/// Hosts and policy belong to node tokens; owner tokens have no org; a policy is `{"ops", "env"}` strings.
 fn token_rules(kind: TokenKind, org: Option<&str>, hosts: &[String], policy: Option<&str>) -> Result<()> {
     let bad = |why: &str| Err(Error::Invalid(format!("token: {why}")));
     if kind != TokenKind::Node && (!hosts.is_empty() || policy.is_some()) {
@@ -288,7 +279,7 @@ impl Shared {
             ..JobMeta::default()
         };
         let submit = Submit { ir: ir.into_bytes(), options, workers: defs, meta };
-        self.submit(&submit).await
+        self.submit(None, &submit).await
     }
 
     /// A sealed value (a store's secret key), opened with this coordinator's key.
@@ -325,8 +316,7 @@ impl Shared {
         Ok(fg_model::wire::Reply::Done)
     }
 
-    /// `fg cache gc`: each node removes its orphaned call directories and unused envs; the paths
-    /// each removed, by node, as JSON. A node that does not answer in a lease TTL is left out.
+    /// `fg cache gc`: each answering node's removed call dirs and envs, by node, as JSON.
     pub(crate) async fn cache_gc(&self) -> Result<String> {
         let mut asked = vec![];
         for (n, name, control) in self.controls() {

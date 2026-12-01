@@ -148,6 +148,7 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
             if state is not None:
                 r[o.resume] = state_value(state)
         finished.watch(len(rows) > 1 and not (o.yields or streams))
+        inbox.kept = {} if len(rows) > 1 else None  # a per-row call: each pass is the lease's rows
         yields = Yields(inbox, resume, call["call_key"])
         inbox.waiting = yields.flush  # a live input may not come for long: never hold yields
         if o.yields and not streams and len(rows) > 1:
@@ -168,7 +169,7 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
                     except BaseException:  # the parents before a failing one keep what they yielded
                         yields.stop.set(), yields.flush()
                         raise
-                    if streams or value is not None or not o.yields:  # a stream call says what it read
+                    if streams and len(rows) == 1 or value is not None or not o.yields:  # a chain: its reads
                         yields.flush()
                         inbox.reply({"Return": {"row": i, "read": inbox.read()}}, {"value": [value]})
                     continue
@@ -204,21 +205,28 @@ def _batch_values(o: Op, values, rows: int):
 
 
 async def _actor(inbox: Inbox, o: Op, inst, meta, body, call_key: str) -> None:
-    """Serves `ActorCall`s in order until the client ends the stream."""
+    """Serves `ActorCall`s in order until the client ends the stream, each up to `retries`
+    attempts while it raises; the node sends the next calls meanwhile."""
     resume = _resume_type(o)
     while meta is not None and meta != END:
-        start = time.perf_counter()
-        try:
-            kwargs = (inbox.rows(body) or [{}])[0]
-            with _marked(call_key):
-                value = await _invoke(getattr(inst, meta["ActorCall"]["method"]), kwargs, None)
-            inbox.reply({"Return": {"row": 0}}, {"value": [value]})
-            if resume is not None and isinstance(value, resume):
-                checkpoint(inbox, 0, value, call_key)
-        except Exception as e:  # noqa: BLE001 (a failed call answers with its error)
-            inbox.send(_error(e))
-        else:  # each call's reply ends with Stats, so a checkpoint after it is seen at once
+        for attempt in range(1, o.retries + 1):
+            start = time.perf_counter()
+            try:
+                kwargs = (inbox.rows(body) or [{}])[0]
+                with _marked(call_key):
+                    value = await _invoke(getattr(inst, meta["ActorCall"]["method"]), kwargs, None)
+                inbox.reply({"Return": {"row": 0}}, {"value": [value]})
+                if resume is not None and isinstance(value, resume):
+                    checkpoint(inbox, 0, value, call_key)
+            except Exception as e:  # noqa: BLE001 (a failed call answers with its error)
+                if attempt == o.retries:
+                    inbox.send(_error(e))
+                    break
+            # Each attempt ends with Stats: after a reply (so a checkpoint is seen at once), or alone
+            # when it raised and runs again.
             inbox.send({"Stats": {"worker_s": time.perf_counter() - start, "gpu_seconds": 0.0}})
+            if attempt and value is not _RAISED:
+                break
         meta, body = inbox.take()
 
 

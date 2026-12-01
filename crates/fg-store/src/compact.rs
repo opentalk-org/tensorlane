@@ -1,8 +1,6 @@
-//! Fragment compaction, a system op (core-model §3). The live rows of small fragments are
-//! rewritten into fragments of up to 2M rows, and every computed column's cell runs on them are
-//! folded to one run per column and op key, newest cell per row. The new files carry their key-map
-//! runs in their tails (`_id`, and the cache entries with the same cell keys), so a compacted value
-//! still hits and the round's catalog swap is the whole remap. Field renames, drops and retypes
+//! Fragment compaction (core-model §3): small fragments' live rows are rewritten into fragments of up
+//! to 2M rows, their cell runs folded to one per column and op key (newest cell per row), key-map runs
+//! in the new tails, so the round's catalog swap is the whole remap. Field renames, drops and retypes
 //! rewrite only the manifest; an edit's re-insert (`reinsert`) rewrites rows with their cells.
 
 use crate::catalog::Catalog;
@@ -38,10 +36,8 @@ pub struct Compacted {
     pub replaced: Vec<FileId>,
 }
 
-/// Rewrites fragments `frags` of `t` at Lance version `v` (their fragment rows and cell runs) into
-/// new files with ids from `ids`, fragments first, each with an index run per column of `index`
-/// (the table's `index=`), so a compaction also indexes rows written before `index=` was set. The round that commits `written` retires
-/// `replaced` (`RoundRecord.retired`), which makes its manifest a Lance rewrite.
+/// Rewrites fragments `frags` of `t` at Lance version `v` into new files from `ids`, fragments first,
+/// each with an index run per `index` column; the round committing `written` retires `replaced`.
 pub async fn compact(
     store: &Store,
     t: TableId,
@@ -59,8 +55,7 @@ pub enum Reshape<'a> {
     Keep,
     /// Column `.0` of the rows cast to `.1`.
     Cast(&'a str, &'a DataType),
-    /// The cells of these columns not carried, as they read an input that changed, and every row
-    /// restamped (`__fg_h`), so chains over `t` (keyed by stamps, not values) read anew.
+    /// These columns' cells are not carried (their input changed) and every row is restamped (`__fg_h`).
     Recompute(&'a [String]),
 }
 
@@ -152,11 +147,9 @@ async fn rewrite(
     Ok(Compacted { written, replaced: frags.iter().map(|f| f.id).collect() })
 }
 
-/// Rewrites every live fragment of `t` in one version, one at a time, with its cells and key-map
-/// runs carried (as `compact` does) and new file ids from `ids` (`widen_ids` of them); the round
-/// retires every old fragment. `Cast` widens a column (the commit gives the field its wider type);
-/// `Recompute` serves an input renamed in place, which reads other values under the same name:
-/// every reader of `t` (keyed by its fragment ids or row stamps) and each named column recomputes.
+/// Rewrites every live fragment of `t` in one version, carrying cells and key-map runs, with ids from
+/// `ids`. `Cast` widens a column; `Recompute` serves an input renamed in place: every reader of `t`
+/// and each named column recomputes.
 pub async fn rewrite_all(
     store: &Store,
     catalog: &Catalog,
@@ -207,9 +200,8 @@ const BIG_MANIFEST: u64 = 200_000;
 /// The bytes of files one compaction reads, at most (a single fragment may exceed it).
 pub const BUDGET: u64 = 256 << 20;
 
-/// The compactions worth running over a table's live `files` whose manifest has `manifest` bytes:
-/// fragments in order, grouped up to the row target and `BUDGET` bytes of their files (data and
-/// cell runs); a group of one only when its runs need folding (`worth`).
+/// The compactions worth running over live `files`: fragments in order, grouped up to the row target
+/// and `BUDGET` bytes; a group of one only when its runs need folding (`worth`).
 pub fn plan(files: &[File], manifest: u64) -> Vec<Vec<FileId>> {
     let target = if manifest > BIG_MANIFEST { TARGET_BIG } else { TARGET } as u64;
     let of = |id: FileId| files.iter().filter(move |f| f.fragment == id);
@@ -248,8 +240,7 @@ pub fn worth(files: &[File]) -> bool {
 mod tests;
 
 /// Renames field `old` of `t` to `new`, or drops it (`None`), in a manifest over Lance version
-/// `lance`; returns its Lance version for the round's `Advance.lance`. Data files are untouched:
-/// Lance maps fields by id.
+/// `lance`; returns its Lance version. Data files are untouched: Lance maps fields by id.
 pub async fn rename_field(
     store: &Store,
     t: TableId,
@@ -285,10 +276,8 @@ pub async fn rename_field(
     .version)
 }
 
-/// Gives column `column` of `t` at Lance version `lance`, whose values are all null (stored as
-/// `Null`), the type `to` (with its metadata, such as a codec tag): the old field leaves the schema
-/// and a new one takes its place, read as null in the existing fragments (Lance's all-null column,
-/// metadata only). Returns the new Lance version.
+/// Gives all-null column `column` of `t` at Lance version `lance` type `to` (with metadata): a new
+/// field replaces it, read as null in existing fragments (metadata only). Returns the Lance version.
 pub async fn retype(
     store: &Store,
     t: TableId,
@@ -324,8 +313,7 @@ pub struct Carry {
     pub column: String,
 }
 
-/// Deletes `delete` and re-inserts `rows` as a new fragment, with the carried cells as one run per
-/// column on it, in one version. `ids` are file ids to use.
+/// Deletes `delete` and re-inserts `rows` as a fragment with its carried cells, in one version.
 #[derive(Clone, Debug)]
 pub struct Reinsert {
     pub table: TableId,
@@ -346,8 +334,7 @@ pub async fn reinsert(store: &Store, catalog: &Catalog, e: Reinsert) -> Result<V
     Ok(written)
 }
 
-/// `reinsert`'s files, uncommitted. The carried cells are read in one parallel step, only the
-/// entries carried; the fragment and the runs are then written in parallel.
+/// `reinsert`'s files, uncommitted: carried cells read in one parallel step, then files written in parallel.
 pub async fn reinsert_files(store: &Store, catalog: &Catalog, e: Reinsert) -> Result<Vec<FileRef>> {
     let t = e.table;
     let mut ids = e.ids.clone().map(FileId);

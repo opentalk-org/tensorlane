@@ -126,8 +126,7 @@ def _assignments(module: types.ModuleType) -> dict[str, str]:
 
 @functools.lru_cache(maxsize=256)
 def _assignments_of(module: types.ModuleType, _stamp) -> dict[str, str]:
-    """The normalized source of the top-level assignments to each name of a project module, in
-    order: `X = 10` then `X += 1` is both."""
+    """Each name's normalized top-level assignments in a project module, in order (`X = 1; X += 1`)."""
     out = {}
     for node in ast.parse(inspect.getsource(module)).body:
         targets = node.targets if isinstance(node, ast.Assign) else [getattr(node, "target", None)]

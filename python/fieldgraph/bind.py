@@ -134,17 +134,15 @@ class Op:
 
     @property
     def walk(self) -> walker.Walk:
-        """The code it reaches, walked at first use (a run or submit), so names defined below the
-        op in its module are found, and again once a global it read is rebound (a notebook cell)."""
+        """The code it reaches, walked at first use and again once a global it read is rebound."""
         if (w := getattr(self, "_walk", None)) is None or any(g.get(n) is not v for g, n, v in w.read):
             w = self._walk = walker.walk(self.fn, None if self.init is None else dict(self.init))
         return w
 
     @property
     def entry(self) -> str:
-        """`module:symbol` for the worker: what its qualname reaches, else the attribute holding it;
-        then `resume=`, and for a callable no name holds, a partial or a callable object `pickle=`,
-        loaded when the import by name fails."""
+        """`module:symbol` for the worker (qualname, else the attribute holding it), then `resume=`, then
+        a nameless callable's `pickle=`, loaded when the import by name fails."""
         module_name, qual = _named(self.fn)
         module, path = sys.modules[module_name], qual.split(".")
         reached = functools.reduce(lambda o, a: getattr(o, a, None), path, module) is self.fn
@@ -168,8 +166,7 @@ class Op:
         return codec.declared(typing.get_args(hint)[0] if batched else None if self.batch else hint)
 
     def key(self, lock: dict[str, str] | None, ranks: int = 1) -> bytes:
-        """The op key with package versions from the worker lock (None: this environment); a
-        stream without `by` also keys its worker's rank group size (`count`)."""
+        """The op key with the worker lock's versions; a stream without `by` keys its rank count too."""
         form = self.form + (f" ranks={ranks}".encode() if ranks > 1 and self.streams and not self.by else b"")
         return walker.op_key(self.walk.code, walker.lock_bytes(self.walk.packages, lock), form)
 
@@ -243,8 +240,7 @@ _DEFAULTS = {k: p.default for k, p in inspect.signature(op).parameters.items() i
 
 @functools.cache
 def load(entry: str) -> Op:
-    """The op of `Op.entry`: `module:qualname`, then its worker options; a callable no
-    module-level name holds comes pickled in `pickle=`."""
+    """`Op.entry`'s op: `module:qualname`, then worker options; an unnamed callable in `pickle=`."""
     entry, _, query = entry.partition("?")
     options = dict(urllib.parse.parse_qsl(query))
     pickled = options.pop("pickle", None)
@@ -319,8 +315,7 @@ class Const:
 
 
 def _param(v, name: str):
-    """A bound argument as an IR template: Columns, Values and secrets stay references, lists and
-    dicts holding columns stay containers, anything else becomes a `Const`."""
+    """A bound argument as an IR template: references stay, containers of columns stay, else a `Const`."""
     if isinstance(v, Column | Value | _Secret):
         return v
     if isinstance(v, list | tuple) and _refs(_template(v, name, [])):

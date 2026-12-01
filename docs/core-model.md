@@ -62,7 +62,7 @@ Hard rules: only ops crash (the coordinator is written not to crash; nodes vanis
 | Node | Stage engine for its leases (user ops and system ops); feeds; key-map probes; batcher and OOM split; worker slots; outbox; hosts the `fg-store` serve layer for SQL, data and blob ranges | Hold authoritative state |
 | Worker | One plain OS process per slot, serving one op; one call stream per op shape | Talk to the store or the coordinator; run two ops chained |
 
-- Transport is one **Link**: credit-controlled, exactly-once, in-order streams over an in-memory carrier, unix with a memfd arena (zero-copy `Ref`), or TCP+TLS over one connection (stripes held in-order streams behind the coldest window). Every interaction is a stream: RPC, edge rows, publish, upload, blob range, SQL rows, worker call, feed, actor call.
+- Transport is one **Link**: credit-controlled, exactly-once, in-order streams over an in-memory carrier, unix with a memfd arena (zero-copy `Ref`), or TCP+TLS striped over 16 connections (the link's bytes cut into 256 KiB chunks, each sent by a stripe whose socket has drained, joined in order by the reader). Every interaction is a stream: RPC, edge rows, publish, upload, blob range, SQL rows, worker call, feed, actor call.
 - **One schema definition.** Each catalog table is one `CREATE TABLE` in each backend's schema file and one `sqlx::FromRow` struct in `fg-model`; a test keeps the two schema files alike. The `Rpc` enum generates dispatch, the PyO3 call table, Python method stubs and CLI subcommands (help from doc attributes; a golden test pins `--help` and error wording).
 
 ### 1.1 Crates

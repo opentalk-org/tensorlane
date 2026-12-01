@@ -32,6 +32,7 @@ CHUNK = 1024  # values per reply batch
 QUICK = 0.025  # a call of several rows running this long sends the rows it finished so far
 SLOW = 0.2  # a row of a call running this long gives up the rows after it (`Gives`)
 END = {"Mark": "End"}
+KEEP = 16 << 20  # a per-row call keeps a stream pass of at most this many Arrow bytes for its later rows
 _current = [0]
 
 
@@ -69,6 +70,7 @@ class Inbox:
         self.recv, self.send, self.send_file, self.pending = recv, send, send_file, []
         self.passes, self.devices = {}, {}
         self.streams, self.consumed = [], {}  # rows read in the current pass of each stream param
+        self.kept: dict | None = None  # a per-row call's passes, each the same rows: param → rows
         self.tmp, self.blob_s = tempfile.gettempdir(), 0.0
         self.waiting = lambda: None  # before a stream waits for input: the yields held go out
 
@@ -141,21 +143,36 @@ class Stream:
 
     def __iter__(self):
         inbox, param = self.inbox, self.param
+        inbox.consumed[param] = 0
+        kept = inbox.kept
+        if kept is not None and param in kept:  # a per-row call's later pass: the rows it read
+            for r in kept[param]:
+                inbox.consumed[param] += 1
+                yield dict(r) if type(r) is dict else r
+            inbox.consumed[param] += 1
+            return
         n = inbox.passes[param] = inbox.passes.get(param, -1) + 1
         inbox.send({"Pass": {"param": param}})
-        inbox.consumed[param] = 0
         want = lambda m: isinstance(m, dict) and m.get("Input", {}).get("param") == param
+        seen, size = [], 0
         while True:
             inbox.waiting()
             meta, body = inbox.take(lambda m: want(m) and m["Input"]["pass"] == n)
             if meta is None:
                 raise EOFError(f"stream {param!r} closed during pass {n}")
             rows = inbox.rows(body)
-            for r in [r["value"] for r in rows] if body.schema.names == ["value"] else rows:
+            rows = [r["value"] for r in rows] if body.schema.names == ["value"] else rows
+            size += body.nbytes
+            seen = seen if size <= KEEP else None
+            if seen is not None and kept is not None:
+                seen += [dict(r) if type(r) is dict else r for r in rows]
+            for r in rows:
                 inbox.consumed[param] += 1
                 yield r
             if meta["Input"]["end"]:
                 inbox.consumed[param] += 1  # the end, read: the link open now holds it
+                if seen is not None and kept is not None:
+                    kept[param] = seen
                 return
 
     async def __aiter__(self):

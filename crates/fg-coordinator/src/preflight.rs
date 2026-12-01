@@ -1,11 +1,6 @@
-//! Preflight: checks of a submitted job that run in one pass before any lease, so a job that
-//! cannot run fails in well under a second with no worker started.
-//!
-//! - Every `fg.secret(name)` the graph passes is set and opens with the coordinator's key.
-//! - One process of every worker definition fits a node's capacity (cpu, gpu, memory, host
-//!   patterns); its `count` may spread over nodes (`shares`). With no node connected yet this is
-//!   only a warning: one may still join.
-//! - A worker whose environment is pinned to a local working directory names one that exists.
+//! Preflight: one pass before any lease, so a job that cannot run fails fast with no worker started.
+//! Every `fg.secret` opens; one process of each worker fits a node (with none connected, a warning);
+//! a worker pinned to a local directory names one that exists.
 //!
 //! Admission, before any stream of a TCP link: its token (`admit`).
 
@@ -187,8 +182,7 @@ pub fn failures(findings: &[Finding]) -> Option<String> {
 }
 
 impl crate::Coordinator {
-    /// Serves one client link: `rpc/*` and `notice` streams, until the client is gone; as
-    /// `grant` when given (a cluster router checked its token), else as its token grants here.
+    /// Serves a client link's `rpc/*` and `notice` streams as `grant` (from a router) or its token.
     pub async fn serve_client(&self, link: Link, grant: Option<Grant>) -> Result<()> {
         let link = Arc::new(link);
         let grant = Arc::new(match grant {
@@ -226,13 +220,11 @@ impl crate::Coordinator {
         s.node_lost(node).await;
         Ok(())
     }
-    /// A TCP link's token check: its grant, `None` when the cluster has no tokens or the link is
-    /// inside this machine (no peer address); else a live token, and a node token for a node. A
-    /// refused link has every stream answered with why (`refuse`).
+    /// A TCP link's grant: `None` with no tokens or no peer address; else a live (node) token's.
     pub async fn admit(&self, link: &Link, node: bool) -> std::result::Result<Option<Grant>, String> {
         let (s, peer) = (&self.0, link.peer());
-        let tokens =
-            s.catalog.rows::<fg_model::fleet::Token>(Default::default()).await.map_err(|e| e.to_string())?;
+        let tokens = s.catalog.rows::<fg_model::fleet::Token>(Default::default()).await;
+        let tokens = tokens.map_err(|e| e.to_string())?;
         if peer.addr.is_empty() || tokens.is_empty() {
             return Ok(None);
         }
@@ -283,16 +275,17 @@ impl crate::Shared {
     pub(crate) async fn doctor(&self) -> Vec<fg_model::rpc::Check> {
         use fg_model::fleet::Secret;
         use fg_model::record::{File, Query};
-        let check = |name: &str, r: Result<String, String>| match r {
-            Ok(detail) => fg_model::rpc::Check { name: name.into(), ok: true, detail },
-            Err(detail) => fg_model::rpc::Check { name: name.into(), ok: false, detail },
+        use std::sync::atomic::Ordering::Relaxed;
+        let check = |name: &str, r: Result<String, String>| fg_model::rpc::Check {
+            name: name.into(),
+            ok: r.is_ok(),
+            detail: r.unwrap_or_else(|e| e),
         };
         let text = |e: fg_model::Error| e.to_string();
         let mut out = vec![];
         out.push(check("store", self.stores_answer().await));
-        let ok = !self.closed.load(std::sync::atomic::Ordering::Relaxed);
-        let owns =
-            format!("serves the project (round {})", self.round.load(std::sync::atomic::Ordering::Relaxed));
+        let (ok, round) = (!self.closed.load(Relaxed), self.round.load(Relaxed));
+        let owns = format!("serves the project (round {round})");
         out.push(check("coordinator", if ok { Ok(owns) } else { Err("closed".into()) }));
         let secrets = async {
             let all = self.catalog.rows::<Secret>(Query::default()).await.map_err(text)?.len();

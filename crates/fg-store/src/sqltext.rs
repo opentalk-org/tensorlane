@@ -1,10 +1,6 @@
-//! The SQL text of a query before planning: `t FOR VERSION AS OF v` becomes the table reference
-//! `"t@v"` and parameters become literals (`rewrite`, on tokens); only queries and `EXPLAIN` of
-//! them pass (`gate`); `*` over a table leaves out its system columns (`hide_system`).
-//!
-//! Parameters are literals, not DataFusion placeholders: they arrive through JSON (sql.md), so a
-//! date is a string, and `with_param_values` refuses a string for a date placeholder where a
-//! literal string coerces.
+//! The SQL text of a query before planning: `t FOR VERSION AS OF v` becomes `"t@v"` and parameters
+//! literals (`rewrite`: JSON params coerce as literals, not as placeholders); only queries and their
+//! `EXPLAIN` pass (`gate`); `*` over a table leaves out its system columns (`hide_system`).
 
 use datafusion::execution::SessionState;
 use datafusion::prelude::SessionContext;
@@ -74,8 +70,7 @@ fn keyword(t: &Token, k: Keyword) -> bool {
     matches!(t, Token::Word(w) if w.keyword == k)
 }
 
-/// `sql` with `params` bound, parsed and rendered back: a view's identity, so whitespace, comments
-/// and keyword case never change it.
+/// `sql` with `params` bound, parsed and rendered back: a view's identity, blind to formatting.
 pub fn canonical(sql: &str, params: &Params) -> Result<String> {
     let bad = |e: &dyn std::fmt::Display| Error::Invalid(format!("view {sql:?}: {e}"));
     let text = rewrite(sql, params)?;
@@ -171,8 +166,7 @@ pub(crate) fn read_only(what: &dyn std::fmt::Display) -> Error {
     Error::Invalid(format!("SQL is read-only: {what}"))
 }
 
-/// The query a statement or its `EXPLAIN` runs; other statements are refused, or planned for
-/// `verify_plan` to refuse writes.
+/// The query a statement or its `EXPLAIN` runs; others are refused or left to `verify_plan`.
 pub(crate) fn gate(statement: &mut DfStatement) -> Result<Option<&mut Statement>> {
     if let DfStatement::Statement(s) = statement
         && !matches!(**s, Statement::Query(_))
@@ -187,11 +181,9 @@ pub(crate) fn gate(statement: &mut DfStatement) -> Result<Option<&mut Statement>
     }
 }
 
-/// Leaves the system columns of stored tables out of every `*` and `t.*` in `s` (sql.md): each
-/// is planned on its own over the same `FROM`, so the planner resolves every kind of item (joins,
-/// `UNNEST`, subqueries, `public.t`, quoted names), and replaced by the columns it gave, less the
-/// system ones (`_`-prefixed but `_id`; of `fg.*` only `_pos`). Columns of a `WITH` name or a
-/// subquery stay: a user selected them. A `*` that does not plan alone stays as written.
+/// Leaves the system columns (`_`-prefixed but `_id`; of `fg.*` only `_pos`) of stored tables out of
+/// every `*` and `t.*` (sql.md): each is planned alone over the same `FROM` and replaced by its columns.
+/// Columns of a `WITH` name or subquery stay; a `*` that does not plan alone stays as written.
 pub(crate) async fn hide_system(ctx: &SessionContext, s: &mut Statement) {
     if let Statement::Query(q) = s {
         query(&ctx.state(), q, &[]).await;

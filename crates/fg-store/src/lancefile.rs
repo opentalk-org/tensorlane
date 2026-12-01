@@ -1,7 +1,5 @@
-//! Reads of Lance datasets at a version, of single Lance files (fragments, cell runs) without a
-//! dataset, and of deletion files. A dataset opened on a head manifest this store holds costs no
-//! request; any other costs one GET of its manifest. Also the one manifest writer (`put_manifest`)
-//! and the `fg.*` keys it records.
+//! Reads of Lance datasets at a version, single Lance files and deletion files. A dataset opened on a
+//! held head manifest costs no request, else one GET. Also the manifest writer (`put_manifest`).
 
 use crate::Ctx;
 use crate::objstore::{Store, store_error};
@@ -44,8 +42,7 @@ async fn head(store: &Store, catalog: &crate::catalog::Catalog, t: TableId) -> R
     store.manifest(t, if head.lance == 0 { head.version } else { head.lance }).await
 }
 
-/// The rows of `files` deleted at the head of `t` (their `_id` runs still name them).
-/// A fragment not in the head (a round wrote and wholly voided it, so never added it) has none.
+/// The rows of `files` deleted at the head of `t`; a fragment not in the head has none.
 pub async fn deleted(
     store: &Store,
     catalog: &crate::catalog::Catalog,
@@ -62,8 +59,7 @@ pub async fn deleted(
     Ok(move |a: RowAddr| absent.contains(&a.file()) || rows.contains(&a))
 }
 
-/// The rows a compaction (`moves`) wrote that deletes committed since it read void (an edit, a
-/// job's retraction): the round that commits it deletes them too, so no voided row comes back.
+/// The rows a compaction (`moves`) wrote that deletes committed since it read void; its round deletes them.
 pub async fn rebased(
     store: &Store,
     catalog: &crate::catalog::Catalog,
@@ -83,11 +79,9 @@ pub async fn rebased(
     Ok(out)
 }
 
-/// Where a compaction put the rows it read. It holds the live rows of the fragments in id order,
-/// in its fragments in id order.
+/// Where a compaction put the rows it read: the fragments' live rows in id order, into its fragments.
 pub struct Moves {
-    /// Per old fragment: its id, the rewrite's index of its first live row, its rows and the
-    /// sorted rows deleted when it read.
+    /// Per old fragment: id, the rewrite index of its first live row, its rows, its sorted deleted rows.
     olds: Vec<(FileId, u64, u32, Vec<u32>)>,
     new: Vec<(FileId, u64)>,
 }
@@ -136,8 +130,7 @@ impl Moves {
         None
     }
 
-    /// `locs` with the rows the compaction moved at their new places, runs kept whole where they
-    /// stay contiguous; rows it did not read and never kept (deleted) drop out.
+    /// `locs` at their moved places (contiguous runs kept whole); rows deleted when it read drop out.
     pub fn locs(&self, locs: &[Loc]) -> Vec<Loc> {
         let mut out: Vec<Loc> = vec![];
         for l in locs {
@@ -156,8 +149,7 @@ impl Moves {
     }
 }
 
-/// The Lance file at `path` of `size` bytes (0: unknown, which costs a HEAD), opened for reading.
-/// One of at most `WHOLE` bytes is read whole in one GET: Lance would GET its tail, then each page.
+/// Opens the Lance file at `path` of `size` bytes (0: unknown, a HEAD); up to `WHOLE` bytes in one GET.
 pub(crate) async fn open(store: &Store, path: &Path, size: u64) -> Result<FileReader> {
     let lance = match size {
         1..=WHOLE => {
@@ -220,8 +212,7 @@ pub(crate) async fn dataset(
     ds.await.ctx("open table")
 }
 
-/// The manifest of the table at `base` at Lance `version`, read once per store by one GET: Lance's
-/// own reader parses it from memory, where reading it from the store would first ask for its size.
+/// The manifest of the table at `base` at Lance `version`, read once per store by one GET.
 async fn read_manifest(store: &Store, base: &Path, version: u64) -> Result<Arc<Manifest>> {
     let path = ManifestNamingScheme::V2.manifest_path(base, version);
     if let Some(Decoded::Manifest(m)) = store.runs.get(path.as_ref()) {
@@ -258,9 +249,8 @@ async fn hold(store: &Store, path: &Path, bytes: Vec<u8>) -> Result<Arc<Manifest
     Ok(m)
 }
 
-/// The manifest files of the Lance versions `lance` a lease reads, for `hold_manifests`; one that
-/// fails or is above `SENT` bytes is left out, and the node GETs it. Fieldgraph keeps no Lance
-/// index (its index runs sit in fragment tails), so the index section is always empty.
+/// The manifest files of the Lance versions `lance` a lease reads (`hold_manifests`); one that fails
+/// or exceeds `SENT` bytes is left for the node to GET. The (unused) index section is always empty.
 pub async fn manifest_files(store: &Store, lance: &[(TableId, u64)]) -> Vec<(TableId, u64, Base64)> {
     let file = async |&(t, v): &(TableId, u64)| {
         manifest_file(store, t, v).await.ok().flatten().map(|f| (t, v, Base64(f)))
@@ -268,8 +258,7 @@ pub async fn manifest_files(store: &Store, lance: &[(TableId, u64)]) -> Vec<(Tab
     futures::future::join_all(lance.iter().map(file)).await.into_iter().flatten().collect()
 }
 
-/// The manifest file of `t` at Lance `version` as Lance writes it, from the one this store holds
-/// or reads; `None` above `SENT` bytes.
+/// `t`'s manifest file at Lance `version` as Lance writes it, held or read; `None` above `SENT` bytes.
 async fn manifest_file(store: &Store, t: TableId, version: u64) -> Result<Option<Vec<u8>>> {
     let mut m = store.manifest(t, version).await?.as_ref().clone();
     let ((memory, lance), path) = (memory(), Path::from("m"));
@@ -292,8 +281,7 @@ pub async fn hold_manifests(store: &Store, files: &[(TableId, u64, Base64)]) -> 
     Ok(())
 }
 
-/// Commits as Lance's conditional PUTs do; locates a version by its V2 manifest path with no
-/// HEAD, for a dataset opened on a manifest this store already holds.
+/// Commits as Lance's conditional PUTs do; locates a version by its V2 manifest path with no HEAD.
 #[derive(Debug)]
 struct Located;
 

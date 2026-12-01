@@ -1,13 +1,8 @@
 //! Round validation before any PUT. A column typed two ways, or an `_id` one job writes twice,
-//! fails the job of the later part (never a fence or relet), and the closure is recomputed
-//! without it.
-//!
-//! `_id`s hold no coordinator memory between rounds. Each part's sorted `_id` hashes arrive as
-//! `Msg::Ids` with the version of the `_id` runs its writer probed. The round merge-joins the
-//! parts against each other, and against the committed `_id` runs registered after the oldest
-//! probed version, looked up for the parts' keys only (`keymap::lookup`): another job's
-//! committed id is an upsert, whose old row this round deletes; another job's id in this round
-//! leaves the later part and its stream's rest for the next round.
+//! fails the later part's job (never a fence or relet); the closure is recomputed without it.
+//! `_id`s hold no coordinator memory between rounds: each part's sorted hashes arrive as `Msg::Ids`
+//! and merge-join the round's parts and the committed runs after the oldest probed version
+//! (`keymap::lookup`). Another job's committed id is an upsert; one in this round defers the part.
 
 use crate::intake::{Pending, StreamId, Taken};
 use arrow_array::cast::AsArray;
@@ -58,8 +53,8 @@ pub struct Ids {
     pub defer: BTreeSet<usize>,
 }
 
-/// Joins a table's parts, in stream and seq order, with the committed rows they hit, one side
-/// per committing job. `own`, per part: the rows its restarted chains' kept links wrote.
+/// Joins a table's parts in stream and seq order with the committed rows they hit, per job. `own`,
+/// per part: the rows its restarted chains' kept links wrote.
 pub fn ids(committed: &[(JobId, &[(Key, At)])], parts: &[(JobId, &[(Key, At)])], own: &[&[Loc]]) -> Ids {
     let all = committed.iter().chain(parts);
     let tagged: Vec<Vec<(Key, (usize, At))>> = all
@@ -114,8 +109,8 @@ fn live<'a>(ids: &'a [(Key, At)], gone: &BTreeSet<(FileId, u32)>) -> Cow<'a, [(K
 /// Committed rows the taken parts' `_id`s hit, per table: one side per committing job.
 pub type Hits = BTreeMap<TableId, Vec<(JobId, Vec<(Key, At)>)>>;
 
-/// Looks the taken parts' `_id`s up in the `_id` runs of each table committed after the oldest
-/// version its parts probed, and counts the version rows read. No `_id`s cost nothing.
+/// Looks the taken `_id`s up in each table's runs committed after its oldest probed version, and
+/// counts the version rows read.
 pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken, own: &[Vec<Loc>]) -> Result<(Hits, u64)> {
     // A restarted chain's parts also hit its kept links' rows, though it probed past them.
     let owned: BTreeSet<FileId> = own.iter().flatten().map(|l| l.file).collect();
@@ -240,8 +235,7 @@ fn types<'a>(parts: &[(usize, usize, JobId, &'a Part)], stored: &Stored) -> Type
     (failed, defer, widen, recast)
 }
 
-/// How column `name` of type `t` fits stored type `have`: `As` it is (the same type, not stored, or
-/// `commit::filled`), cast `Up` (narrower; a `Null` fills), or `Widen` the stored column first.
+/// How column `name` of type `t` fits stored `have`: `As` is, cast `Up` (narrower), or `Widen` first.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Fit {
     As,
@@ -261,8 +255,7 @@ pub(crate) fn fit(name: &str, have: Option<&DataType>, t: &DataType) -> Fit {
     }
 }
 
-/// Column `name`'s type as `DataFile.columns`, `CellFile.value_type` and `files.value_type` hold it: its
-/// Arrow field as JSON, with its metadata at every depth.
+/// Column `name`'s type as `files.value_type` holds it: its Arrow field as JSON, metadata included.
 pub fn value_type(name: &str, t: &str) -> Result<Field> {
     let f: Field = serde_json::from_str(t).map_err(|e| Error::Corrupt(format!("column type {t}: {e}")))?;
     Ok(f.with_name(name))
@@ -312,10 +305,8 @@ pub(crate) async fn stored(s: &crate::Shared, taken: &Taken) -> Result<Stored> {
     Ok(out)
 }
 
-/// Validates the taken parts (`job` names each stream's job): the closure within them,
-/// recomputed without each failed job, and without each deferred part and its stream's rest.
-/// Deps outside the taken parts were committed when they were taken.
-/// `own`, per taken stream: the rows its restarted chains' kept links wrote (`ids`).
+/// Validates the taken parts (`job` names each stream's job): their closure, recomputed without each
+/// failed job and each deferred part with its stream's rest. `own`: as in `ids`, per taken stream.
 pub fn plan(
     taken: &Taken,
     job: impl Fn(StreamId) -> JobId,

@@ -1,13 +1,8 @@
-//! Counters that are persisted before anything they hand out is granted: job and generation ids,
-//! position blocks and file ids. A crash loses at most an unused reservation, so no value is ever
-//! reused, and later runs get higher values (new `[block, i]` output sorts after old output).
-//!
-//! - Jobs, generations, rounds, blocks and file ids come from chunks reserved in the catalog, so
-//!   most grants cost no catalog write; a miss refills every empty shared counter (`SHARED`) in the
-//!   same transaction. Blocks count per table.
-//! - File ids are one id space for fragments, cell runs and packs. Each generation gets id blocks
-//!   of 16, doubling up to 1,024, refilled once half of the latest block is used, from chunks of
-//!   `FILES` ids. Counters start at 1, so no id is 0 (Lance's to assign).
+//! Counters persisted before anything they hand out is granted: job and generation ids, position
+//! blocks and file ids. A crash loses at most an unused reservation, so values only grow. They come
+//! from chunks reserved in the catalog; a miss refills every empty `SHARED` counter in one
+//! transaction. Blocks count per table. File ids cover fragments, cell runs and packs: each gen gets
+//! blocks of 16 doubling to 1,024, refilled at half use, from `FILES` chunks. No id is 0 (Lance's).
 
 use fg_model::Result;
 use fg_model::ids::{FileId, GenId, JobId, TableId};
@@ -74,8 +69,7 @@ impl IdGrant {
         self.blocks.last().cloned().unwrap_or(0..0)
     }
 
-    /// Whether `used`, the highest id the generation has published, is past half of its latest
-    /// block, so the next ack carries a new block.
+    /// Whether `used` is past half of the generation's latest block, so the next ack carries a new one.
     pub fn refill_due(&self, used: FileId) -> bool {
         let b = self.latest();
         used.0 >= b.start + (b.end - b.start) / 2
@@ -124,8 +118,7 @@ impl Blocks {
         Ok(self.take_all(&[(counter, n)]).await?.remove(0))
     }
 
-    /// `n` consecutive values of each counter: the chunks short of them, and every empty shared
-    /// counter's, are refilled in one transaction.
+    /// `n` consecutive values of each counter; short chunks and empty shared ones refill in one tx.
     pub(crate) async fn take_all(&self, wanted: &[(Counter, u64)]) -> Result<Vec<Range<u64>>> {
         let mut chunks = self.chunks.lock().await;
         let short = |(c, n): &(Counter, u64), chunks: &HashMap<String, Range<u64>>| {
@@ -167,8 +160,7 @@ impl Blocks {
         Ok(made.into_iter().map(|m| m.0).collect())
     }
 
-    /// Table `name` of `kind`; a new one's row and first position chunk ride its first round
-    /// (`stage_round`) or, an op output, its submit (`system_rows`): no transaction of its own.
+    /// Table `name` of `kind`; a new one's row rides its first round or submit (`system_rows`).
     pub(crate) async fn defined(&self, name: &str, kind: TableKind) -> Result<TableId> {
         let mut q = self.unrecorded.lock().await;
         if let Some(t) = q.made.values().find(|r| r.name == name) {
@@ -182,8 +174,7 @@ impl Blocks {
         Ok(t.id)
     }
 
-    /// A new table's row, with an id and a first position chunk taken from chunks: its maker
-    /// commits the row and `Counter::Block` raised past the chunk (the second value).
+    /// A new table's row with an id and first position chunk; its maker commits it and the raised block.
     async fn make(&self, name: &str, kind: TableKind) -> Result<(Table, (String, u64))> {
         let id = TableId(self.next(Counter::Table).await?);
         self.chunks.lock().await.insert(Counter::Block(id).name(), 1..CHUNK + 1);
@@ -192,9 +183,8 @@ impl Blocks {
         Ok((row, (Counter::Block(id).name(), CHUNK + 1)))
     }
 
-    /// The rows of the op output tables not made yet, to ride a submit's transaction, and (not
-    /// logged) the system tables' and every counter, applied with it (`defer_with`): a table's first
-    /// manifest carries its row, and one never written is not logged (contracts.md §8.16).
+    /// Op output tables not made yet, to ride a submit's transaction, and (unlogged) the system tables
+    /// and counters: a table's first manifest carries its row (contracts.md §8.16).
     pub(crate) async fn system_rows(&self) -> Result<(Edits, Record)> {
         let (mut edits, mut unlogged) = (vec![], Record::default());
         let mut q = self.unrecorded.lock().await;
@@ -251,8 +241,7 @@ impl Blocks {
 }
 
 impl crate::Shared {
-    /// `lease` under a new gen: its first ids, a block of its table and the system blocks; returns
-    /// the gen's id grant.
+    /// `lease` under a new gen: its first ids, a block of its table and the system blocks.
     pub(crate) async fn regen(&self, lease: &mut fg_model::wire::Lease) -> Result<IdGrant> {
         let mut ids = IdGrant::default();
         (lease.generation, lease.ids) = (self.blocks.generation().await?, self.blocks.ids(&mut ids).await?);
@@ -293,8 +282,7 @@ const UNRECORDED: usize = 256;
 pub(crate) const UNRECORDED_FOR: std::time::Duration = std::time::Duration::from_secs(1);
 const UNRECORDED_MAX: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Commits catalog-only `edits` (an admin call) and returns once the store holds them: those of
-/// a table with data in a metadata-only version's manifest, the rest in the edit log.
+/// Commits catalog-only `edits` (an admin call) and returns once the store holds them.
 pub(crate) async fn edit(s: &crate::Shared, edits: Edits) -> Result<()> {
     let mut headed = std::collections::BTreeSet::new();
     for t in edits.iter().map(|e| e.0).collect::<std::collections::BTreeSet<_>>() {
@@ -314,8 +302,7 @@ pub(crate) async fn edit(s: &crate::Shared, edits: Edits) -> Result<()> {
     crate::pipeline::commit_tables(s, &[], record, &headed).await.map(drop)
 }
 
-/// Applies `edits` (a submit's rows and recipes) to the catalog now, with no store request:
-/// the next round records them in its manifests, else the edit log within `UNRECORDED_FOR`.
+/// Applies `edits` to the catalog now, no store request: a round or the edit log records them later.
 pub(crate) async fn defer(s: &crate::Shared, edits: Edits) -> Result<()> {
     defer_with(s, edits, Record::default()).await
 }
@@ -325,8 +312,7 @@ pub(crate) async fn defer_with(s: &crate::Shared, edits: Edits, unlogged: Record
     queue(s, edits, unlogged, Some(std::time::Instant::now())).await
 }
 
-/// `defer` with no deadline, for a job that ran nothing (requests.md `run.warm`: no PUT): the next
-/// round, log flush or snapshot records its rows, which the catalog holds meanwhile.
+/// `defer` with no deadline, for a job that ran nothing (`run.warm`: no PUT): the next round records it.
 pub(crate) async fn hold(s: &crate::Shared, edits: Edits) -> Result<()> {
     queue(s, edits, Record::default(), None).await
 }
@@ -360,8 +346,7 @@ pub(crate) async fn flush(s: &crate::Shared) -> Result<()> {
     flush_with(s, vec![]).await
 }
 
-/// Records the unrecorded edits and then `edits` as the next round of the edit log (one PUT),
-/// then applies `edits` and the catalog's high-water in one transaction.
+/// Records the unrecorded edits and `edits` as the next edit-log round (one PUT), then applies them.
 async fn flush_with(s: &crate::Shared, edits: Edits) -> Result<()> {
     let mut q = s.blocks.unrecorded.lock().await;
     if q.edits.is_empty() && edits.is_empty() {
@@ -377,8 +362,7 @@ async fn flush_with(s: &crate::Shared, edits: Edits) -> Result<()> {
     Ok(())
 }
 
-/// How long catalog rows wait for a round to carry them: `UNRECORDED_FOR`, or one commit interval
-/// more (at most `UNRECORDED_MAX` in all) while leases run or parts wait for a round.
+/// How long catalog rows wait for a round: `UNRECORDED_FOR`, plus a commit interval while work runs.
 pub(crate) fn unrecorded_wait(s: &crate::Shared) -> std::time::Duration {
     let leased = !s.fleet.lock().unwrap().leases.is_empty();
     let due = leased || s.intake.lock().unwrap().streams().next().is_some();

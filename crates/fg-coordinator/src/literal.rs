@@ -1,12 +1,8 @@
-//! Literal sync (R1-6): a define's literal arrives as frames (`frames`), each under the request
-//! cap, compared with the table read in `_pos` order a batch at a time; nothing holds it whole.
-//!
-//! - Frames equal to the stored rows are dropped. From the first row that differs, each frame
-//!   is written as a fragment of the new version as it arrives, under one fresh block.
-//! - The old rows those frames cover are held, so a re-insert carries their cells; the old rows
-//!   past the literal's end are only addresses, to delete. A literal row whose old row comes
-//!   later in the table (a reorder) is written without its cells, which the cache serves again.
-//! - One version at the end; none for an unchanged literal.
+//! Literal sync (R1-6): a define's literal arrives as frames under the request cap, compared with
+//! the table in `_pos` order a batch at a time. Frames equal to the stored rows are dropped; from the
+//! first difference each frame is written as it arrives under one fresh block. Old rows it covers are
+//! held so a re-insert keeps their cells; a reordered row is written without its cells. One version
+//! at the end; none for an unchanged literal.
 
 use crate::Shared;
 use crate::edits::{Ctx, Held, addrs, commit, drop_column, hold, ordered};
@@ -29,9 +25,8 @@ use lance::deps::datafusion::{arrow::util::display::array_value_to_string, commo
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-/// The most request rows one rpc may send, in Arrow bytes, blobs aside; larger edits append
-/// through a write grant, whose rows never pass through the coordinator. A define's literal
-/// streams, so the cap is per frame there (`literal`).
+/// The most request bytes one rpc may send, blobs aside; larger edits append through a write grant.
+/// A define's literal streams, so the cap is per frame there.
 pub(crate) const REQUEST_BYTES: usize = 64 << 20;
 
 pub(crate) type Frames<'a> = BoxStream<'a, Result<RecordBatch>>;
@@ -61,9 +56,8 @@ pub(crate) fn frames(stream: &fg_link::Stream) -> Frames<'_> {
 /// Fragment writes in flight at once.
 const WRITES: usize = 4;
 
-/// Defines `table` as the literal `frames`, or syncs it to them, after storing the blobs its
-/// `Path` values name (the `rpc::BLOBS` frames, sent first). The first frame is checked before
-/// anything is written: one that raises leaves no table.
+/// Defines or syncs `table` to the literal `frames`, after storing its `Path` blobs (`rpc::BLOBS`
+/// frames, first). The first frame is checked before anything is written.
 pub(crate) async fn define(
     s: &Arc<Shared>,
     table: &str,
@@ -80,7 +74,8 @@ pub(crate) async fn define(
     let t = s.blocks.defined(table, fg_model::record::TableKind::Editable).await?;
     let _lock = s.locks.lock([t]).await;
     let cx = Ctx { store: &s.store, catalog: &s.catalog, blocks: &s.blocks };
-    let synced = sync(&cx, table, Box::pin(futures::stream::once(async { Ok(first) }).chain(rows))).await?;
+    let rows = Box::pin(futures::stream::once(async { Ok(first) }).chain(rows));
+    let synced = fg_store::objstore::deferring(sync(&cx, table, rows)).await?;
     crate::blocks::make(s, t).await?; // a define of no rows makes its table too; a refused one does not
     if synced {
         s.edited(t).await;
@@ -147,9 +142,8 @@ pub(crate) async fn sync(cx: &Ctx<'_>, table: &str, mut rows: Frames<'_>) -> Res
     Ok(true)
 }
 
-/// Checks that the literal repeats no `_id` past its first difference without holding its ids:
-/// against the key-map runs of the fragments this define wrote, the frames still being written
-/// (at most `WRITES`), and the table's rows before the first difference (those it keeps).
+/// Checks that the literal repeats no `_id` past its first difference without holding its ids: against
+/// the runs this define wrote, the frames being written (`WRITES`) and the rows before the difference.
 #[derive(Default)]
 struct Seen {
     runs: Vec<keymap::Run>,
@@ -255,8 +249,7 @@ impl Sync {
         Sync { old: Old { rows, next: None }, seen: 0, k: None, held, at, first_held }
     }
 
-    /// The rows of literal frame `c` the new version writes, with the first one's index from
-    /// `k`; `None` while the literal equals the table.
+    /// The rows of frame `c` the new version writes, from index `k`; `None` while equal to the table.
     pub(crate) async fn frame(&mut self, c: &RecordBatch) -> Result<Option<(RecordBatch, i64)>> {
         let (len, old) = (c.num_rows(), self.old.take(c.num_rows()).await?);
         if len == 0 {
@@ -283,8 +276,7 @@ impl Sync {
         Ok(Some((c.slice(from, len - from), first)))
     }
 
-    /// The addresses the new version deletes: the held old rows and those past the literal's
-    /// end; `None` when the literal equals the table.
+    /// The addresses the new version deletes; `None` when the literal equals the table.
     pub(crate) async fn finish(&mut self) -> Result<Option<Vec<RowAddr>>> {
         let beyond = self.old.rest().await?;
         if self.k.is_none() && beyond.is_empty() {
@@ -294,9 +286,8 @@ impl Sync {
     }
 }
 
-/// `rows` with each column the table stores cast to its stored type (none before its first rows). A column whose type does
-/// not widen to it (the rule job outputs follow), or widens past it (a fragment column keeps its
-/// type), fails naming the column. An all-null stored column takes the rows' type first (`retype_nulls`).
+/// `rows` with each stored column cast to its stored type. A column that does not widen to it, or
+/// widens past it, fails naming it; an all-null stored column takes the rows' type (`retype_nulls`).
 pub(crate) async fn typed(
     cx: &crate::edits::Ctx<'_>,
     (t, table): (TableId, &str),
@@ -341,8 +332,7 @@ pub(crate) async fn typed(
     Ok(RecordBatch::try_new(std::sync::Arc::new(schema), columns)?)
 }
 
-/// Gives each all-null stored column that `rows` bring values for their type (with its metadata, such
-/// as a codec tag), as one Edit version; whether it did.
+/// Types each all-null stored column `rows` bring values for (with metadata), as one Edit; whether it did.
 async fn retype_nulls(
     store: &Store,
     catalog: &Catalog,
@@ -362,8 +352,7 @@ async fn retype_nulls(
     Ok(!new.is_empty() && crate::edits::schema_edit(catalog, t, retype).await?)
 }
 
-/// Widens each stored column that `rows` bring a wider type for (an int column given a float), one
-/// version each; whether it did.
+/// Widens each stored column `rows` bring a wider type for, one version each; whether it did.
 async fn widen(cx: &crate::edits::Ctx<'_>, t: TableId, stored: &Schema, rows: &RecordBatch) -> Result<bool> {
     let mut done = false;
     for f in rows.schema().fields() {

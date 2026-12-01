@@ -140,9 +140,8 @@ fn lance_error(e: lance::Error) -> Error {
     Error::Failed(format!("scan: {e}"))
 }
 
-/// One partition: one fragment, or with `_pos` (column `.1`) all of them merged in order. Each step
-/// emits the smallest head's rows up to the next head's first `_pos` as a slice: fragments in order
-/// pass whole, where DataFusion's merge copies every row into new batches.
+/// One partition: a fragment, or with `_pos` (column `.1`) all merged in order, each step a slice of
+/// the smallest head up to the next head's first `_pos`, so ordered fragments pass whole.
 #[derive(Clone, Debug)]
 pub(crate) struct Merged(pub(crate) Vec<Part>, pub(crate) Option<usize>);
 
@@ -201,9 +200,8 @@ async fn next(
     Ok(Some(out))
 }
 
-/// The `columns` and `_rowaddr` of fragment `f` of `t` (`size` bytes), an append's not yet committed
-/// (`Notice::accepted`), as `tables::fragment_rows` reads it once committed over `at`: typed as the
-/// table types them, a column the file lacks null. An error when the table lacks one.
+/// The `columns` and `_rowaddr` of uncommitted appended fragment `f` (`Notice::accepted`), typed as the
+/// table types them (missing columns null), as `tables::fragment_rows` reads it once committed.
 pub async fn accepted(
     store: &Store,
     (t, f, size): (fg_model::ids::TableId, FileId, u64),

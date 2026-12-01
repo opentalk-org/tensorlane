@@ -1,20 +1,14 @@
-//! Re-adopting the rounds a restored snapshot missed (O-D11). A round's trace in the store is
-//! the Lance manifests it wrote, tagged `fg.round` / `fg.job` (`fg.tables`: how many).
-//! `reconcile` adopts them in round order, a round at a time, once a HEAD finds every file the
-//! round added. A missing file, a round whose manifests did not all land, or a manifest without a
-//! round stops adoption there: each Lance version past the reconciled head is rewritten with the
-//! head's content (removed when the table has no head), so the next commit builds on the head.
-//! Then every counter rises past the ids it saw in the store (data files are named by their id).
+//! Re-adopting the rounds a restored snapshot missed (O-D11). A round's trace is the Lance manifests
+//! it wrote, tagged `fg.round`/`fg.job` (`fg.tables`: how many). `reconcile` adopts them in round order
+//! once a HEAD finds every file a round added. A missing file, a partial round or a manifest without a
+//! round stops adoption: each Lance version past the reconciled head is rewritten with the head (or
+//! removed), and every counter rises past the ids seen in the store.
 //!
-//! Restore never adopts uncommitted files: when the catalog itself is lost, rounds since the
-//! last snapshot that added only cell runs (O-D1, no manifest) are recomputed on the next run,
-//! while a live SQLite or Postgres catalog keeps them. Also not recovered: chains, links, values
-//! and packs of lost rounds. Catalog changes are replayed: each manifest holds its round's edits
-//! of its table (`fg.catalog`: table rows on create, rename and drop, recipes, ops, removed and
-//! renamed columns, project rows), and the edit log (`snapshot::log`) holds those no round
-//! carried, numbered among the rounds; all apply in round order. A table without them is
-//! orphaned, its id never reused. Files adopted from manifests carry no op key, coverage or
-//! key-map tail until compaction.
+//! Uncommitted files are never adopted: cell-run-only rounds since the last snapshot (O-D1) are
+//! recomputed if the catalog is lost, as are chains, links, values and packs of lost rounds. Catalog
+//! edits replay in round order from manifests (`fg.catalog`) and the edit log (`snapshot::log`); a
+//! table without them is orphaned. Adopted files carry no op key, coverage or key-map tail until
+//! compaction.
 
 use crate::catalog::{Advance, Catalog, RoundRecord};
 use crate::snapshot::{Past, manifest_path, past};
@@ -34,8 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The table of edits to rows of no table (tokens, secrets, stores, jobs, client packs).
 pub const PROJECT: TableId = TableId(0);
 
-/// A catalog change a commit records in the manifest of the table it changes (`fg.catalog`,
-/// contracts §8 decision 16), applied in the commit's catalog transaction and replayed here.
+/// A catalog change a commit records in its table's manifest (`fg.catalog`, contracts §8.16), replayed here.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum CatalogEdit {
     /// The table's row: on create, rename, and drop (its `dropped` set, a tombstone).
@@ -138,15 +131,13 @@ impl Catalog {
         Ok((t, CatalogEdit::Table(Table { name: new.to_owned(), ..self.table_row(t).await? })))
     }
 
-    /// The edit defining unstored view `name` (commit it): its row holds `definition`
-    /// (`sql::Unstored`), and it has no versions.
+    /// The edit defining unstored view `name` (`sql::Unstored` definition, no versions).
     pub async fn viewed(&self, name: &str, definition: String) -> Result<(TableId, CatalogEdit)> {
         let t = self.table(name, fg_model::record::TableKind::View).await?;
         Ok((t, CatalogEdit::Table(Table { definition: Some(definition), ..self.table_row(t).await? })))
     }
 
-    /// The edit dropping table `name` (commit it): its row stays a tombstone, keeping ids and history.
-    /// An unstored view that reads it refuses.
+    /// The edit dropping table `name` (a tombstone keeping ids and history); a view reading it refuses.
     pub async fn dropped(&self, name: &str) -> Result<(TableId, CatalogEdit)> {
         let t =
             self.table_id(name).await?.ok_or_else(|| fg_model::Error::NotFound(format!("table {name:?}")))?;
@@ -162,8 +153,7 @@ impl Catalog {
     }
 }
 
-/// The catalog rows of version `p` over the fragments before it (`prev`) and the highest `_pos`
-/// block its new rows use, or `None` when one of its files is missing.
+/// The catalog rows of version `p` over `prev` and its new rows' top `_pos` block; `None` on a missing file.
 async fn adopt(store: &Store, p: &Past, prev: &[Fragment], to: u64) -> Result<Option<Adopted>> {
     let (mut files, mut block) = (vec![], None);
     for f in p.manifest.fragments.iter() {

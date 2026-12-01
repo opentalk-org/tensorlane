@@ -263,13 +263,13 @@ impl Sink {
 }
 
 impl Publisher {
-    /// Publishes the next part, and its siblings' when the lease writes several tables: each
-    /// depends on the files of the others, so the round commits them together (`commit::closure`
-    /// keeps cycles). A part that waits for room publishes them all, so none waits on a sibling.
+    /// Publishes the next part of each table the lease writes that holds anything or ends (`last`),
+    /// and this one's for `Now`: each depends on the others' files, so `commit::closure` commits them.
     pub(crate) async fn publish_all(&mut self, round: Round) -> Result<()> {
         let mut siblings = std::mem::take(&mut self.siblings);
         let mut all: Vec<&mut Publisher> = std::iter::once(&mut *self).chain(&mut siblings).collect();
-        let busy: Vec<bool> = all.iter().map(|p| round == Round::Now || !p.is_idle()).collect();
+        let sends = |i: usize, p: &Publisher| (i == 0 && round == Round::Now) || p.next.last.is_some();
+        let busy: Vec<bool> = all.iter().enumerate().map(|(i, p)| sends(i, p) || !p.is_idle()).collect();
         let provides: Vec<Vec<FileId>> = all.iter().map(|p| p.provides()).collect();
         all.iter_mut().try_for_each(|p| p.seal())?; // every table's PUTs at once, before any waits
         let mut done = Ok(());

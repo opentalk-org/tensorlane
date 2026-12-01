@@ -47,7 +47,7 @@ fn done(done: Result<()>) -> Answer {
 async fn edit(s: &Shared, name: &str, edit: impl Future<Output = Result<()>>) -> Answer {
     let t = s.table(name).await?;
     let _lock = s.locks.lock([t]).await;
-    edit.await?;
+    fg_store::objstore::deferring(edit).await?;
     s.edited(t).await;
     rows(vec![])
 }
@@ -135,7 +135,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         Rpc::Delete { table, ids } => edit(s, &table, crate::edits::delete(&cx, &table, &ids)).await,
         Rpc::Run(submit) => {
             s.put_blobs(&batches, true).await?;
-            reply(Reply::Job(s.submit(&submit).await?))
+            reply(Reply::Job(s.submit(None, &submit).await?))
         }
         Rpc::Wait { job, timeout_ms } => {
             let wait = timeout_ms.map_or(Wait::End, |ms| Wait::AtMost(Duration::from_millis(ms)));

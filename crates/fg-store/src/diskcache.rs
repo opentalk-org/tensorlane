@@ -9,8 +9,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-/// A plain-file LRU cache of byte ranges within a byte budget (`FG_DISK_CACHE`). Recency is each
-/// file's modification time, so a restart keeps it.
+/// A plain-file LRU of byte ranges within `FG_DISK_CACHE` bytes; recency is mtime, so restarts keep it.
 #[derive(Clone, Debug)]
 pub struct DiskCache {
     pub(crate) dir: PathBuf,

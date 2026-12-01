@@ -68,8 +68,7 @@ pub struct Chain {
     pub seed: i64,
 }
 
-/// One checkpoint; `reads` is JSON `[{producer, lo, hi, end}]`, `rows` JSON `[{file, row, n}]`,
-/// `read_end` the text of the last position read, for F4.
+/// One checkpoint; JSON `reads` `[{producer, lo, hi, end}]` and `rows` `[{file, row, n}]`; F4's `read_end`.
 #[derive(Clone, PartialEq, Eq, Debug, sqlx::FromRow)]
 pub struct LinkRow {
     pub call_key: Key,

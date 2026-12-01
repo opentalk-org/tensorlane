@@ -100,8 +100,7 @@ stored_as! {
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct Args(pub Vec<String>);
 
-/// A table, view or system dataset of project `project_id`; `index_cols` is a JSON list,
-/// `definition` the view SQL or actor op JSON, `literal` the digest of a literal table (O-D9).
+/// A table, view or system dataset; `definition`: view SQL or actor op JSON; `literal`: digest (O-D9).
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Table {
     pub id: TableId,
@@ -119,8 +118,7 @@ pub struct Table {
     pub literal: Option<Key>,
 }
 
-/// The visibility point: the committed version of each table, and the Lance version under it
-/// (a round of cell runs only moves `version`, O-D1).
+/// The visibility point: each table's committed version and the Lance version under it (O-D1).
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, sqlx::FromRow)]
 pub struct Head {
     pub table_id: TableId,
@@ -180,14 +178,12 @@ pub struct Job {
     pub options: String,
     pub workers: String,
     pub error: Option<String>,
-    /// `Job.progress` once the job ended: its final counts per op (JSON), so they outlive the
-    /// coordinator's memory.
+    /// `Job.progress` once the job ended: its final counts per op (JSON).
     #[serde(default)]
     pub progress: Option<String>,
 }
 
-/// A committed file: a fragment (`fragment == id`) or a cell run of `column_name` under `op_key`
-/// on `fragment`, with the byte range of its key-map run.
+/// A committed fragment (`fragment == id`) or cell run of `column_name` under `op_key` on `fragment`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, sqlx::FromRow)]
 pub struct File {
     pub table_id: TableId,
@@ -212,8 +208,7 @@ pub struct File {
     pub extra: String,
 }
 
-/// Every row of `fragment` has a cell of `column_name` under `op_key`, computed from `files_read`
-/// (file names, comma-separated); `sample` names the provenance of a sampled run.
+/// Every row of `fragment` has a cell of `column_name` under `op_key`, from `files_read` (comma list).
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Coverage {
     pub table_id: TableId,
@@ -255,8 +250,7 @@ pub trait Record: Send + Unpin + 'static {
     const KEY: &'static [&'static str];
 }
 
-/// A generic read: `SELECT * FROM <table> WHERE <filter> ORDER BY <order> LIMIT <limit>`, the
-/// filter's `?` bound in order to `binds` (JSON scalars).
+/// `SELECT * FROM <table> WHERE <filter> ORDER BY <order> LIMIT <limit>`, `?` bound to `binds`.
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Query {
     pub filter: Option<String>,

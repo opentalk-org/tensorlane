@@ -1,8 +1,6 @@
-//! Lance tables. Every file is a Lance file with an id the coordinator assigned (never 0) and its
-//! key-map run in a Lance global buffer, so writing the run costs no extra PUT. Fragments are
-//! `data/f<id>.lance`, cell runs `data/c<id>.lance`; the catalog head is the visible version.
-//! Updates and literal sync re-insert rows into a new fragment and carry their cells there as one
-//! run, in the same version as the delete (`commit::reinsert`).
+//! Lance tables. Every file has a coordinator-assigned id (never 0) and its key-map run in a Lance
+//! global buffer. Fragments are `data/f<id>.lance`, cell runs `data/c<id>.lance`; the catalog head is
+//! the visible version. Updates re-insert rows with their cells as one run, in the delete's version.
 
 use crate::Ctx;
 use crate::catalog::{COUNTER, Catalog, i, now, on};
@@ -48,8 +46,7 @@ pub(crate) const VERSION: ConcreteFileVersion = ConcreteFileVersion::V2_2;
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum FileKind {
     Fragment,
-    /// A cell run of `column` under `op_key` on `fragment`, with `failed` failed cells; `whole`: its
-    /// lease's last of the fragment, every row of which got a cell that did not fail.
+    /// A cell run of `column` under `op_key` on `fragment`; `whole`: its lease's last, every row good.
     Cells {
         fragment: FileId,
         column: String,
@@ -131,8 +128,7 @@ fn normalize(batch: &RecordBatch) -> Result<RecordBatch> {
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
 
-/// Writes rows `(_id, _pos, ...)`, in `_pos` order, as fragment `id` of `t`, with its `_id` run.
-/// The future holds its own handles, not `rows`.
+/// Writes rows `(_id, _pos, ...)` in `_pos` order as fragment `id` of `t` with its `_id` run.
 pub fn write_fragment(
     store: &Store,
     t: TableId,
@@ -142,8 +138,7 @@ pub fn write_fragment(
     write_children(store, t, id, rows, (&[], &[]), Key::default(), &[])
 }
 
-/// `write_fragment`, with an `index:` run per column of `index.0` (the table's `index=`); a
-/// computed one's values are the cells of `index.1` (runs on fragment `id`).
+/// `write_fragment` with an `index:` run per column of `index.0`, computed ones from `index.1`'s cells.
 pub fn write_indexed(
     store: &Store,
     t: TableId,
@@ -154,9 +149,8 @@ pub fn write_indexed(
     write_children(store, t, id, rows, index, Key::default(), &[])
 }
 
-/// `write_indexed`, whose rows are the children of 1→N calls of op `op_key`: `calls` holds each
-/// call's cell key, first row and child count, written as a `cache:<op>` run (`Loc` entries).
-/// After the `_id` run, the tail holds the index runs, then the cache run (`FileRef.extra`).
+/// `write_indexed` for the children of 1→N calls of `op_key`: `calls` (cell key, first row, count) go
+/// to a `cache:<op>` run after the `_id` and index runs (`FileRef.extra`).
 pub fn write_children(
     store: &Store,
     t: TableId,
@@ -227,10 +221,8 @@ pub async fn scan(
     Ok(df.execute_stream().await.map_err(df_error)?.map_err(df_error).boxed())
 }
 
-/// The visible rows of fragment `fragment` of `t` at Lance version `lance`, in `_pos` order: every
-/// column, the computed ones overlaid from the committed `files` under the current `recipes` as
-/// SQL reads them, then the row addresses (`_rowaddr`); only `columns` of them when given. It needs
-/// no catalog: a lease carries the rest.
+/// The visible rows of fragment `fragment` of `t` at Lance `lance` in `_pos` order, computed columns
+/// overlaid as SQL reads them, then `_rowaddr`; only `columns` when given. Needs no catalog.
 pub async fn fragment_rows(
     store: &Store,
     t: TableId,
@@ -252,9 +244,8 @@ pub async fn children(store: &Store, f: &File, loc: Loc) -> Result<RecordBatch> 
     read_file(store, &path, f.size, ReadBatchParams::Range(rows)).await
 }
 
-/// Table `t` at Lance version `lance` (`None` before its first commit) as SQL reads it, from the
-/// committed `files`, current `recipes` and `declared` fields a lease carries: a view's fixed side.
-/// `_job` reads null.
+/// Table `t` at Lance version `lance` as SQL reads it from what a lease carries (`_job` null): a view's
+/// fixed side.
 pub async fn provider(
     store: &Store,
     t: TableId,
@@ -266,9 +257,8 @@ pub async fn provider(
     Ok(Arc::new(OverlayTable::new(store, t, lance, files, recipes, (PLAIN.0, declared)).await?))
 }
 
-/// The visible rows of `t` at its head whose `_id` is one of `ids`, data columns, then `_rowaddr`;
-/// `None` before the first version. No `_id` column is scanned: the fragments' `_id` runs are
-/// probed in one parallel round, then the rows are taken in parallel.
+/// The visible rows of `t` at its head whose `_id` is in `ids`, data columns then `_rowaddr`; `None`
+/// before the first version. `_id` runs are probed in parallel, then the rows taken in parallel.
 pub async fn by_id(
     store: &Store,
     catalog: &Catalog,
@@ -305,8 +295,7 @@ pub fn block_counter(t: TableId) -> String {
 pub type Made = (TableId, Option<Range<u64>>);
 
 impl Catalog {
-    /// Tables `names` of `kind`, the missing ones created in one transaction, which also reserves
-    /// the first `block` values of each one's `block_counter`.
+    /// Tables `names` of `kind`, missing ones created in one transaction reserving `block` positions.
     pub async fn tables_of(&self, names: &[&str], kind: TableKind, block: u64) -> Result<Vec<Made>> {
         let mut ids = vec![];
         for name in names {

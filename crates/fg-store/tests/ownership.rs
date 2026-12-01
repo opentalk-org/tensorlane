@@ -3,7 +3,7 @@ use fg_model::{Error, Result};
 use fg_store::catalog::Catalog;
 use fg_store::lease::{Holder, MARGIN, RENEW, StoreLease, TTL, acquire};
 use fg_store::objstore::Store;
-use fg_store::snapshot::{restore, snapshot};
+use fg_store::snapshot::{changed, restore, snapshot};
 use fg_testkit::{Action, FakeClock, FaultStore, Op, eventually};
 use object_store::memory::InMemory;
 use std::sync::Arc;
@@ -34,7 +34,10 @@ async fn store_lease_by_conditional_put() -> Result<()> {
     let refused = take(&store, &clock, "b", false).await.err().unwrap().to_string();
     assert!(refused.contains("coordinator a") && refused.contains("a:7000"), "names the holder: {refused}");
     clock.advance(RENEW);
+    faults.take_requests();
     a.renew().await?;
+    let made: Vec<Op> = faults.take_requests().iter().map(|r| r.op).collect();
+    assert_eq!(made, [Op::Put], "a renewal is one conditional PUT: an idle store sees nothing else");
     clock.advance(TTL - MARGIN - Duration::from_secs(1));
     a.check()?;
     clock.advance(Duration::from_secs(1));
@@ -79,6 +82,23 @@ async fn snapshot_holds_no_write_lock_during_upload() -> Result<()> {
     let back = Catalog::open(restore(&store, restored.path()).await?.unwrap().to_str().unwrap()).await?;
     let names = (back.table_id("before").await?.is_some(), back.table_id("during").await?.is_some());
     assert_eq!(names, (true, false), "the snapshot is the catalog when it started");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_idle_catalog_is_snapshotted_once() -> Result<()> {
+    let (store, faults) = store();
+    let dir = tempfile::tempdir().unwrap();
+    let cat = Catalog::open(dir.path().join("c.sqlite").to_str().unwrap()).await?;
+    cat.reserve("a", 1).await?;
+    changed(&cat, &store).await?;
+    faults.take_requests();
+    changed(&cat, &store).await?;
+    assert!(faults.take_requests().is_empty(), "an idle catalog uploads nothing");
+    cat.reserve("a", 1).await?;
+    changed(&cat, &store).await?;
+    let put = |r: &fg_testkit::Request| r.op == Op::Put && r.path.contains("_catalog/snapshots/2");
+    assert!(faults.take_requests().iter().any(put), "a commit is snapshotted at the next seq");
     Ok(())
 }
 

@@ -1,26 +1,15 @@
 //! How leases split: rank groups and steals.
 //!
-//! Rank groups (`count=N`, K14): a `Rows` op with stream params and no `by`, or an actor, with a
-//! worker whose `count` N is above 1.
+//! Rank groups (`count=N`, K14): a `Rows` op with stream params and no `by`, or an actor, whose
+//! worker `count` N is above 1. A rows group is one lease with a block per rank where a node holds it
+//! (row j to rank `j mod N`), else spread with rank 0 dealing over `edge/` (`Region.deal`). An actor
+//! group is N leases, one per rank, each with its own gen, ids and block. A group is placed whole or
+//! waits; fencing one rank fences all N, relet together.
 //!
-//! - A rows op's group is one lease with a block per rank (`world`) where one node can hold it:
-//!   it reads its input once, deals row j to rank `j mod N` (fg-node `ranks.rs`), commits once.
-//!   Else it is spread as below, and rank 0 deals to the others over `edge/` (`Region.deal`).
-//! - An actor's group is N leases, one per rank (`Region.rank = (r, N)`), each with its own gen,
-//!   ids and block, all persisted before the grant: every call runs on every rank.
-//! - A group is placed all at once or not at all: with room for N − 1 ranks nothing starts, and
-//!   the group waits whole. A single lease is a group of one.
-//! - Fencing one rank fences all N (`fence.rs`, through `fg_logic::fence::cascade`); the ranks
-//!   are relet together.
-//!
-//! Steals (shrink, not a fence): `Steal{take}` asks a node to give up the part of `take` it has
-//! not started; it answers `Stolen{gave}` (`gave.fragments == Some([])`: nothing) and keeps the
-//! rest, ending the lease once its in-flight parts are published when nothing is left. The held
-//! lease keeps its region less `gave`, and `gave` goes out under a new gen.
-//!
-//! - A joining node with no lease takes half of the largest fragment-partitioned lease.
-//! - `fg cluster rm NODE` marks the node draining (no new leases) and steals each of its leases
-//!   whole; a whole steal of an unpartitioned lease gives all of it.
+//! Steals (shrink, not a fence): `Steal{take}` asks a node for the part of `take` it has not started;
+//! it answers `Stolen{gave}` and keeps the rest, and `gave` goes out under a new gen. A joining node
+//! with no lease takes half of the largest fragment-partitioned lease; `fg cluster rm NODE` drains
+//! the node and steals each of its leases whole.
 
 use crate::Shared;
 use crate::blocks::IdGrant;
@@ -82,8 +71,7 @@ impl Shared {
         }
     }
 
-    /// A node gave up `gave` of its gen: the rest stays, `gave` goes out under a new gen. Boxed:
-    /// the new lease's reader (`lease_stream`) is what calls this.
+    /// A node gave up `gave`: the rest stays, `gave` goes under a new gen. Boxed: `lease_stream` calls it.
     pub(crate) fn stolen(self: &Arc<Self>, s: Stolen) -> BoxFuture<'static, ()> {
         let this = self.clone();
         Box::pin(async move {
@@ -108,8 +96,7 @@ impl Shared {
         self.grant_part(Lease { region: s.gave, ..old }).await
     }
 
-    /// `part` of gen `part.generation`'s work (a steal's, or a share of a spread count) under a
-    /// new gen, as one more open lease of its job. Boxed: granting may spread again.
+    /// `part` of a gen's work under a new gen, one more open lease of its job. Boxed: granting may spread.
     fn grant_part(self: &Arc<Self>, part: Lease) -> BoxFuture<'static, ()> {
         let this = self.clone();
         Box::pin(async move {
@@ -124,10 +111,8 @@ impl Shared {
         })
     }
 
-    /// A lease (not a rank) whose counts no one node holds keeps the first of its `shares`, and
-    /// the others go out over their parts of its fragments (`cut`); one that cannot be cut keeps
-    /// only the first share. The other parts, to grant once it is placed: under the same lock as
-    /// its placement, so a split always places its first share and no part is dropped.
+    /// A lease whose counts no node holds keeps its first share; the others go out over their cut of its
+    /// fragments (none when uncut), granted under its placement's lock so no part is dropped.
     fn spread_count(fleet: &crate::leases::Fleet, lease: &mut Lease) -> Vec<Lease> {
         let whole = Procs::of(lease) == Procs::One || world(lease) > 1; // a group's ranks share a node
         if whole || fleet.pick_all(std::slice::from_ref(lease)).is_some() {
@@ -152,9 +137,8 @@ impl Shared {
         parts
     }
 
-    /// Node `to` takes half of the largest fragment-partitioned lease of another node whose
-    /// workers fit what `to` has free, whatever leases it holds (core-model §6: leases spread by
-    /// steal). The ask runs in its own task, so a held lease stream never stalls the caller.
+    /// Node `to` takes half of another node's largest fragment-partitioned lease whose workers fit it
+    /// (core-model §6), asked in its own task.
     pub(crate) fn spread(self: &Arc<Self>, to: u64) {
         let mut fleet = self.fleet.lock().unwrap();
         let Some((_, (offer, _))) = fleet.offers().into_iter().find(|o| o.0 == to) else { return };
@@ -200,9 +184,8 @@ impl Shared {
         Ok(())
     }
 
-    /// `fg worker scale NAME N`: each node keeps N workers of NAME per stage, growing on the next
-    /// call and draining the newest beyond N without killing calls. N = 0 is `fg worker stop
-    /// NAME`: refused while a job's lease uses NAME; a node `fg worker start NAME` started leaves.
+    /// `fg worker scale NAME N`: each node keeps N workers of NAME per stage, draining the newest. N = 0
+    /// (`fg worker stop`) is refused while a lease uses NAME; a `fg worker start` node leaves.
     pub(crate) async fn scale_workers(&self, name: &str, count: u32) -> Result<()> {
         {
             let fleet = self.fleet.lock().unwrap();
@@ -249,8 +232,7 @@ impl Shared {
         Ok(out)
     }
 
-    /// A group no one node holds, split: a rows group's one lease into a lease per rank, or a
-    /// lone lease's counts (`spread_count`, at its placement).
+    /// A group no node holds, split: a rows group into a lease per rank, or a lone lease's counts.
     async fn split(&self, mut leases: Vec<Lease>) -> Result<Vec<Lease>> {
         let offers: Vec<_> = self.fleet.lock().unwrap().capacities().into_iter().map(|o| (o, 0)).collect();
         let [one] = &mut leases[..] else { return Ok(leases) };
@@ -317,10 +299,8 @@ impl Shared {
 }
 
 impl Shared {
-    /// Gen `g` of a rank group failed with `f` (the node ends a rank's lease on any call failure,
-    /// as collectives keep per-process state): the whole group is fenced as lost and relet in new
-    /// processes with fresh `PEERS`, up to the op's `retries` attempts per job. False when `g` is
-    /// not a rank or the attempts are spent, so the job fails.
+    /// Gen `g` of a rank group failed with `f`: the group is fenced as lost and relet with fresh `PEERS`,
+    /// up to the op's `retries` per job. False when `g` is no rank or attempts are spent.
     pub(crate) async fn rank_failed(&self, g: GenId, f: &fg_model::wire::Failure) -> bool {
         let retries = {
             let fleet = self.fleet.lock().unwrap();
@@ -355,9 +335,8 @@ impl Shared {
 mod tests;
 
 impl Shared {
-    /// Once its leases drained, a job runs its targets that waited for the others (`edges::later`),
-    /// or, when its editable target tables were edited since it read them, again over what the
-    /// edits changed (execution.md: a listed editable input is live), in more leases; whether it did.
+    /// Once its leases drained, a job runs its targets that waited (`edges::later`), or again over its
+    /// editable targets' edits since it read them (execution.md), in more leases; whether it did.
     pub(crate) async fn caught_up(self: &Arc<Self>, job: JobId) -> bool {
         let again = self.runs.lock().unwrap().get(&job).and_then(|r| r.again.clone());
         let Some(again) = again else { return false };

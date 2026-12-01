@@ -64,8 +64,7 @@ def lock_versions(path: str | pathlib.Path) -> dict[str, str]:
 
 
 def lock_bytes(packages: tuple[str, ...], versions: dict[str, str] | None) -> bytes:
-    """`name==version` lines of the packages an op reaches, from the worker lock, or from this
-    environment when there is none (the client runs as the worker)."""
+    """`name==version` of the packages an op reaches, from the worker lock or else this environment."""
     if missing := [n for n in packages if versions is not None and n not in versions]:
         raise ValueError(f"the worker lockfile has no {', '.join(missing)}, which the op imports")
     get = importlib.import_module("importlib.metadata").version if versions is None else versions.__getitem__
@@ -275,8 +274,7 @@ class _Walker:
 
 
 def _state(v) -> object:
-    """A callable object's state: its `__dict__`, its slots, or (a C object such as
-    `operator.itemgetter(0)`) its repr when that names no address."""
+    """A callable's state: `__dict__`, slots, or a C object's repr when it names no address."""
     if hasattr(v, "__dict__"):
         return vars(v)
     slots = []

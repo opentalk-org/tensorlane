@@ -127,8 +127,7 @@ async fn answered(stream: &Stream, answer: crate::control::Answer) {
     }
 }
 
-/// A client query: `Reply::Done`, then each batch as the serve layer yields it, then the end;
-/// or one `Failed`. `follow` (`Job.logs(follow=True)`) queries the job's later lines until it ends.
+/// A query: `Reply::Done`, each batch, the end; or one `Failed`. `follow` tails a job's lines to its end.
 async fn serve_query(s: &Shared, stream: &Stream, q: Result<Query>, grant: &Grant, rpc: &fg_model::rpc::Rpc) {
     use arrow_array::{cast::AsArray, types::Int64Type};
     use futures::StreamExt;
@@ -228,8 +227,7 @@ pub(crate) async fn hello(s: &Arc<Shared>, node: u64, stream: Stream) {
     }
 }
 
-/// One writer's publish stream: parts into the intake; committed resends and refusals answered
-/// at once, other acks after their round.
+/// A publish stream: parts into the intake; resends and refusals answered at once, acks after a round.
 async fn publish(s: &Arc<Shared>, id: (GenId, TableId), stream: Stream) {
     let stream = Arc::new(stream);
     s.fleet.lock().unwrap().publish.insert(id, stream.clone());
@@ -305,10 +303,13 @@ pub(crate) async fn notices(s: &Arc<Shared>, stream: Stream, node: Option<u64>) 
     }
 }
 
-/// Whether node `node` (none: a client, served what it subscribed to) follows a table `n` moves.
+/// Whether node `node` (none: a client, served what it subscribed to) follows a table `n` moves
+/// that its leases did not see move (`follows`).
 fn followed(s: &Shared, node: Option<u64>, n: &Notice) -> bool {
-    let mut tables = n.heads.iter().map(|h| h.0).chain(n.accepted.iter().map(|a| a.0));
-    node.is_none_or(|on| tables.any(|t| s.follows(t, Some(on))))
+    let by = |t: TableId| n.committed.iter().filter(|c| c.table == t).map(|c| c.generation).collect();
+    let heads = n.heads.iter().map(|h| (h.0, by(h.0)));
+    let mut tables = heads.chain(n.accepted.iter().map(|a| (a.0, Vec::<GenId>::new())));
+    node.is_none_or(|on| tables.any(|(t, by)| s.follows(t, Some(on), &by)))
 }
 
 impl Shared {
@@ -318,8 +319,7 @@ impl Shared {
         let _ = self.notices.send(n);
     }
 
-    /// The notice of a committed round: the new heads and the committed streams, numbered with
-    /// the round the commit took.
+    /// The notice of a committed round: new heads and committed streams, numbered with its round.
     pub(crate) async fn notify_round(&self, heads: BTreeMap<TableId, u64>, committed: Vec<Committed>) {
         let round = self.round.load(Relaxed);
         let mut lance = vec![]; // the Lance version under each head (O-D1), which followers diff
@@ -327,14 +327,13 @@ impl Shared {
             lance.extend(self.catalog.head_row(t).await.ok().flatten().map(|h| (t, h.lance)));
         }
         self.followed(&heads);
-        let read: Vec<_> = lance.iter().filter(|v| self.follows(v.0, None)).copied().collect();
+        let read: Vec<_> = lance.iter().filter(|v| self.follows(v.0, None, &[])).copied().collect();
         let manifests = fg_store::tables::manifest_files(&self.store, &read).await; // they open with no GET
         let heads = heads.into_iter().collect();
         let _ = self.notices.send(Notice { round, heads, committed, lance, manifests, ..Notice::default() });
     }
 
-    /// Adds each new head of a table a `follow=True` job reads to the job's `fg.jobs.inputs`: the
-    /// job reads every version its inputs reach. Its next round records them (`round_edits`).
+    /// Adds each new head of a table a `follow=True` job reads to its `fg.jobs.inputs` (`round_edits`).
     pub(crate) fn followed(&self, heads: &BTreeMap<TableId, u64>) {
         let mut reads: BTreeMap<JobId, Vec<(String, u64)>> = BTreeMap::new();
         for held in self.fleet.lock().unwrap().leases.values().filter(|h| h.lease.options.follow) {

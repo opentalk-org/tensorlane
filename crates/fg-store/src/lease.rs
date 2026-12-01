@@ -6,8 +6,8 @@
 //! `check` passes: the lease is not lost and less than `TTL − MARGIN` has passed since the last
 //! renewal, so it stops before another coordinator may take over. Release deletes the lock.
 //!
-//! Stores without conditional replace (the local file system) fall back to plain overwrites; a
-//! renewal reads the lock first, so a displaced holder still stops at its next renewal.
+//! Stores without conditional replace (the local file system) fall back to plain overwrites; there
+//! a renewal reads the lock first, so a displaced holder still stops at its next renewal.
 
 use crate::objstore::Store;
 use bytes::Bytes;
@@ -82,12 +82,24 @@ pub(crate) async fn put_if(
     bytes: Bytes,
     prev: Option<&UpdateVersion>,
 ) -> Result<Option<UpdateVersion>> {
-    let mode = prev.map_or(PutMode::Create, |v| PutMode::Update(v.clone()));
-    let put = store.put_opts(path, bytes.clone().into(), PutOptions::from(mode)).await;
-    let put = match put {
+    let put = match conditional(store, path, bytes.clone(), prev).await {
         Err(object_store::Error::NotImplemented { .. }) => store.put(path, bytes.into()).await,
         put => put,
     };
+    outcome(put)
+}
+
+async fn conditional(
+    store: &dyn ObjectStore,
+    path: &Path,
+    bytes: Bytes,
+    prev: Option<&UpdateVersion>,
+) -> object_store::Result<object_store::PutResult> {
+    let mode = prev.map_or(PutMode::Create, |v| PutMode::Update(v.clone()));
+    store.put_opts(path, bytes.into(), PutOptions::from(mode)).await
+}
+
+fn outcome(put: object_store::Result<object_store::PutResult>) -> Result<Option<UpdateVersion>> {
     match put {
         Ok(r) => Ok(Some(UpdateVersion { e_tag: r.e_tag, version: r.version })),
         Err(object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. }) => Ok(None),
@@ -108,12 +120,16 @@ pub(crate) async fn read_tagged(
     Ok(Some((got.bytes().await.map_err(failed)?, version)))
 }
 
+fn body(lock: &Lock) -> Bytes {
+    Bytes::from(serde_json::to_vec(lock).expect("locks serialize"))
+}
+
 async fn put(
     store: &dyn ObjectStore,
     lock: &Lock,
     prev: Option<&UpdateVersion>,
 ) -> Result<Option<UpdateVersion>> {
-    put_if(store, &path(), Bytes::from(serde_json::to_vec(lock).expect("locks serialize")), prev).await
+    put_if(store, &path(), body(lock), prev).await
 }
 
 async fn read(store: &dyn ObjectStore) -> Result<Option<(Lock, UpdateVersion)>> {
@@ -164,25 +180,27 @@ pub async fn acquire(store: &Store, holder: Holder, force: bool) -> Result<Store
 }
 
 impl StoreLease {
-    /// Renews the lease: reads the lock back and, while it still names this holder, writes it at
-    /// the version this holder last wrote. Another holder in the lock, or a lost race, loses the
-    /// lease; reading first also stops a displaced holder on stores without conditional writes.
+    /// Renews the lease: one conditional PUT at the version this holder last wrote; a lost race
+    /// loses the lease. A store without conditional replace reads the lock back first, so a
+    /// displaced holder still stops.
     pub async fn renew(&self) -> Result<()> {
-        let held = read(self.store.as_ref()).await?;
         let (lock, prev) = {
-            let mut s = self.state.lock().unwrap();
-            if s.lost.is_none()
-                && held.as_ref().is_none_or(|(l, _)| l.coordinator_id != s.lock.coordinator_id)
-            {
-                s.lost = Some("the store lease was taken over".into());
-            }
+            let s = self.state.lock().unwrap();
             if let Some(why) = &s.lost {
                 return Err(Error::Denied(why.clone()));
             }
-            s.lock.renewed_at = micros((self.clock)());
-            (s.lock.clone(), s.version.clone())
+            (Lock { renewed_at: micros((self.clock)()), ..s.lock.clone() }, s.version.clone())
         };
-        let written = put(self.store.as_ref(), &lock, prev.as_ref()).await;
+        let (store, bytes) = (self.store.as_ref(), body(&lock));
+        let written = match conditional(store, &path(), bytes.clone(), prev.as_ref()).await {
+            Err(object_store::Error::NotImplemented { .. }) => match read(store).await? {
+                Some((held, _)) if held.coordinator_id == lock.coordinator_id => {
+                    outcome(store.put(&path(), bytes.into()).await)
+                }
+                _ => Ok(None),
+            },
+            put => outcome(put),
+        };
         let mut s = self.state.lock().unwrap();
         match written {
             Ok(Some(v)) => {

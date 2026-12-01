@@ -23,6 +23,7 @@ use tokio::sync::Semaphore;
 use url::Url;
 
 pub use crate::local::DiskCache;
+pub use crate::stage::{deferring, landed};
 
 pub const SINGLE_PUT: usize = 32 << 20;
 pub const PART: usize = 16 << 20;
@@ -267,6 +268,13 @@ impl Store {
         Sink { store: self.clone(), path, buf: vec![], upload: None, parts: vec![], len: 0 }
     }
 
+    /// Starts reading whole the small files of up to 8 live fragments of `files`, which a read
+    /// follows (`local::read_small`).
+    pub fn prefetch(&self, files: &[fg_model::record::File]) {
+        let fragments = files.iter().filter(|f| f.id == f.fragment && f.retired.is_none());
+        fragments.take(8).for_each(|f| crate::local::read_small(self, f.id, files));
+    }
+
     /// The bytes `r` of `path`; a cached range costs no request. Callers fetch in parallel.
     pub async fn get(&self, path: &Path, r: Range<u64>) -> Result<Bytes> {
         if let Some(hit) = self.cached(path, r.clone()) {
@@ -358,7 +366,10 @@ impl Sink {
 
     pub async fn finish(mut self) -> Result<u64> {
         let Some(mut upload) = self.upload.take() else {
-            self.store.put(&self.path, Bytes::from(std::mem::take(&mut self.buf))).await?;
+            let bytes = Bytes::from(std::mem::take(&mut self.buf));
+            if !crate::stage::defer(&self.store, &self.path, &bytes).await? {
+                self.store.put(&self.path, bytes).await?;
+            }
             return Ok(self.len);
         };
         let last = upload.put_part(PutPayload::from(std::mem::take(&mut self.buf)));

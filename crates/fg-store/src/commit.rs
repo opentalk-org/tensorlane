@@ -1,10 +1,7 @@
-//! The commit round. For each table, one Lance manifest is built from the head this store knows
-//! (Lance keeps the assigned fragment ids and resolves no conflicts: the coordinator is the only
-//! committer) and written by plain PUT, with no transaction file; deletions are inline in the
-//! manifest. A table whose change is only cell runs gets no manifest (O-D1): its catalog version
-//! moves and its Lance version stays. The manifests go out in parallel, then one catalog
-//! transaction moves every head, so a round whose PUTs do not all land is never visible, and its
-//! retry overwrites the manifests that did land.
+//! The commit round. Per table one Lance manifest is built from the known head (the coordinator is the
+//! only committer) and PUT plainly, deletions inline. A cell-run-only change gets none (O-D1): its
+//! catalog version moves, its Lance version stays. Manifests go out in parallel, then one catalog
+//! transaction moves every head, so a partial round is never visible and its retry overwrites.
 
 use crate::Ctx;
 use crate::catalog::{Advance, Catalog, RoundRecord, on};
@@ -40,14 +37,12 @@ pub struct Change {
     pub job: Option<JobId>,
 }
 
-/// Commits every change of the round in one catalog transaction. The manifests build on the heads
-/// this store knows, so a commit reads none back.
+/// Commits the round in one catalog transaction, building on the heads this store knows.
 pub async fn commit(store: &Store, catalog: &Catalog, round: &[Change]) -> Result<()> {
     commit_with(store, catalog, round, RoundRecord::default()).await
 }
 
-/// `commit`, with the round's other catalog rows (`record`: chains, links, values, packs, run
-/// swaps, retired files) in the same transaction; the advances are added here.
+/// `commit` with the round's other catalog rows (`record`) in the same transaction.
 pub async fn commit_with(
     store: &Store,
     catalog: &Catalog,
@@ -59,8 +54,7 @@ pub async fn commit_with(
     staged.record(store, catalog).await
 }
 
-/// Fails (retryably) when the round names a pack that a GC sweep marked: the sweep may delete it
-/// once no round can still name it, so the writer uploads the blobs again.
+/// Fails retryably when the round names a GC-marked pack, so the writer uploads its blobs again.
 pub(crate) async fn retired_packs(catalog: &Catalog, record: &RoundRecord) -> Result<()> {
     if record.packs.is_empty() {
         return Ok(());
@@ -75,8 +69,7 @@ pub(crate) async fn retired_packs(catalog: &Catalog, record: &RoundRecord) -> Re
     }
 }
 
-/// Applies the deletes of `c` that name fragments it adds (a writer voiding rows it wrote earlier
-/// in the same part) to their deletion vectors, read at Lance version `read`; returns the others.
+/// Applies `c`'s deletes of fragments it adds to their vectors at Lance `read`; returns the others.
 async fn void_new(store: &Store, c: &Change, read: u64, new: &mut Vec<Fragment>) -> Result<Vec<RowAddr>> {
     let (mut own, mut rest): (BTreeMap<u64, Vec<u32>>, Vec<RowAddr>) = (BTreeMap::new(), vec![]);
     for a in &c.deletes {
@@ -97,9 +90,8 @@ async fn void_new(store: &Store, c: &Change, read: u64, new: &mut Vec<Fragment>)
     Ok(rest)
 }
 
-/// The Lance operation of `c` over `old`: a rewrite when it replaces fragments (`replaced`, a
-/// compaction), else an append, or an update when it deletes rows (vectors read and written in
-/// parallel; inline ones cost no request).
+/// The Lance operation of `c` over `old`: a rewrite when it replaces fragments, else an append, or an
+/// update when it deletes rows (vectors read and written in parallel).
 async fn operation(
     store: &Store,
     c: &Change,
@@ -159,8 +151,7 @@ async fn operation(
     })
 }
 
-/// Writes the manifest of `c` unless it holds only cell runs, and returns its catalog step and
-/// the new Lance head.
+/// Writes `c`'s manifest unless it holds only cell runs; its catalog step and new Lance head.
 pub(crate) async fn step(
     store: &Store,
     catalog: &Catalog,
@@ -283,8 +274,7 @@ pub(crate) async fn step(
     Ok((advance, old, [widening, manifest], gone))
 }
 
-/// One table's step of a round: its advance, the manifest it built on, its manifests (the widened
-/// schema's, `widened`, then its own) and the files it drops.
+/// One table's round step: advance, base manifest, its manifests (`widened`, own) and dropped files.
 pub(crate) type Step = (Advance, Option<Arc<Manifest>>, [Option<crate::stage::Built>; 2], Vec<FileId>);
 
 /// The catalog row of written file `f` of `t`, committed at `version`.
@@ -308,8 +298,7 @@ pub(crate) fn file_row(t: TableId, f: &FileRef, version: u64) -> Result<File> {
     })
 }
 
-/// The Lance fragment of a written data file, its fields mapped to the table's field ids.
-/// The fields of `f` that `table` lacks, nullable: the table's other fragments lack them.
+/// The Lance fragment of a written data file mapped to the table's field ids; fields it adds are nullable.
 fn extra(table: &Schema, f: &FileRef) -> arrow_schema::Schema {
     let new = f.schema.fields().iter().filter(|c| table.field(c.name()).is_none());
     arrow_schema::Schema::new(new.map(|c| c.as_ref().clone().with_nullable(true)).collect::<Vec<_>>())
@@ -322,9 +311,8 @@ fn relax(schema: &mut Schema, fragments: &[&FileRef]) {
     }
 }
 
-/// `old`, or a version of it whose schema also has the columns `fragments` bring (a writer
-/// yielding records of several types): the new fields read null in the older fragments. That
-/// version is built here and written with the round's (`Staged::land`).
+/// `old`, or a version adding the columns `fragments` bring (records of several types), null in older
+/// fragments, written with the round's (`Staged::land`).
 fn widened(
     old: Arc<Manifest>,
     fragments: &[&FileRef],
@@ -364,8 +352,7 @@ fn data_file(table: &Schema, f: &FileRef) -> Result<Fragment> {
     Ok(fragment)
 }
 
-/// The edits that create table `t` as it stands, for its first manifest: its row (`made`, else
-/// the catalog's), then the op and row of each current recipe.
+/// The edits creating table `t` as it stands, for its first manifest: its row, then each recipe's op and row.
 async fn creation(
     cat: &Catalog,
     t: TableId,

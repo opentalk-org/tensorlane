@@ -1,7 +1,5 @@
 //! Jobs: submitting a planned graph (`facts::plan`) as leases, the job state machine, and the
-//! in-memory states that `wait` reads. A refusal is a typed `PlanError`, so callers raise it as a
-//! planning error; no job row exists for it.
-//!
+//! in-memory states that `wait` reads. A refusal is a typed `PlanError`: no job row exists for it.
 //! States: queued → running → succeeded, partial, failed or cancelled; terminal states never
 //! change. An op whose every row failed fails the job; some failed rows make it partial. A job
 //! record that cannot be stored fails the job, and `wait` reports why.
@@ -46,8 +44,7 @@ pub enum Event {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Count {
     pub done: u64,
-    /// Cells whose value is a hit: an entry referring to another run's.
-    pub cached: u64,
+    pub cached: u64, // cells whose value is a hit: an entry referring to another run's
     pub failed: u64,
     /// The rows the op has to read, known at submit (its table's rows at the head it reads).
     pub total: Option<u64>,
@@ -56,8 +53,7 @@ pub struct Count {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Status {
     pub state: JobState,
-    /// Why a job failed outside its rows.
-    pub reason: Option<String>,
+    pub reason: Option<String>, // why a job failed outside its rows
 }
 
 pub fn terminal(s: JobState) -> bool {
@@ -91,11 +87,10 @@ struct Inner {
 impl Jobs {
     pub fn begin(&self, job: JobId) {
         let status = Status { state: JobState::Running, reason: None };
-        self.0.lock().unwrap().states.insert(job, watch::channel(status).0);
+        self.0.lock().unwrap().states.entry(job).or_insert_with(|| watch::channel(status).0); // once
     }
 
-    /// Ends `job` in `state` (failed for `reason`) once `stored` tells whether its record was
-    /// stored; returns the state it ends in.
+    /// Ends `job` in `state` (failed for `reason`) once `stored` says its record was stored.
     pub fn settle(
         &self,
         job: JobId,
@@ -165,15 +160,24 @@ impl Target {
 
 impl Shared {
     /// Plans `ir`, records the job and its recipes, and grants a lease per output table coverage
-    /// lacks. A job with nothing to compute ends at once and skips preflight (it needs no worker).
-    pub(crate) async fn submit(self: &Arc<Self>, submit: &Submit) -> Result<JobId, ControlError> {
+    /// lacks; with nothing to compute it ends at once, without preflight. `job` is given to a job
+    /// that waited for one computing its cells (`claim`), so it reuses them.
+    pub(crate) async fn submit(
+        self: &Arc<Self>,
+        job: Option<JobId>,
+        submit: &Submit,
+    ) -> Result<JobId, ControlError> {
         let filled = crate::options::stored_recipes(&self.catalog, submit).await?;
         let submit = filled.as_ref().unwrap_or(submit);
         let (plan, targets, ops) = self.targets(submit).await?;
-        let job = self.blocks.job().await?;
-        self.claim(job, &targets)?;
+        let job = if let Some(job) = job { job } else { self.blocks.job().await? };
+        if let Some(other) = self.claim(job, &targets)? {
+            self.jobs.begin(job);
+            tokio::spawn(crate::options::after(self.clone(), other, job, submit.clone()));
+            return Ok(job);
+        }
         if self.stale(job, &plan, &targets).await {
-            return Box::pin(self.submit(submit)).await; // a compaction retired what it planned on
+            return Box::pin(self.submit(Some(job), submit)).await; // a compaction retired its heads
         }
         let rerun = !submit.options.refresh.is_empty() || !submit.options.slices.is_empty();
         let mut counts = BTreeMap::new();
@@ -278,8 +282,7 @@ impl Shared {
         preflight::settle(self, &findings, workers).await
     }
 
-    /// Records the changed recipes, then the job with its grants (blocks and id blocks persisted
-    /// first), or the job as succeeded when coverage holds every output.
+    /// Records the changed recipes, then the job with its grants, or as succeeded when covered.
     pub(crate) async fn start(
         &self,
         record: &mut Job,
@@ -295,8 +298,8 @@ impl Shared {
             outputs.iter().filter(|o| !plan.heads.contains_key(o.0)).map(|(n, t)| (n.clone(), *t, None));
         let heads = plan.heads.iter().map(|(n, (t, v))| (n.clone(), *t, *v));
         let mut heads: Vec<(String, TableId, Option<u64>)> = heads.chain(new).collect();
-        // Every output's recipes first: a lease of one target (a view) reads another's columns.
-        // But a target taking a value the job computes: its recipes wait for the value (`waiting`).
+        // Every output's recipes first (a view reads another's columns), but a target taking a value
+        // the job computes waits for it (`waiting`).
         let waits = crate::edges::waiting(plan, &targets);
         let ready =
             targets.iter().zip(&waits).filter(|w| !w.1).flat_map(|(t, _)| [t].into_iter().chain(&t.also));
@@ -315,8 +318,7 @@ impl Shared {
                 }
             }
         }
-        // New recipes and system tables, with the job and its ops: one transaction the leases' state
-        // then reads.
+        // New recipes and system tables, with the job and its ops: one transaction leases then read.
         let (made, unlogged) = self.blocks.system_rows().await?;
         let deferred = !edits.is_empty() || !made.is_empty() || !unlogged.edits.is_empty();
         if deferred {
@@ -351,8 +353,7 @@ impl Shared {
             let mut fragments = None;
             if let (Some(_), Some(head)) = (facts::columns_of(&plan.graph, &names), head) {
                 let files = self.catalog.files(t, head).await?;
-                // A per-row lease names its fragments, so an idle node can steal some; a `limit=`
-                // lease reads one prefix, so it stays whole.
+                // A per-row lease names its fragments (an idle node steals some); a `limit=` one is whole.
                 let live = |f: &&File| f.column_name.is_none() && f.retired.is_none();
                 let ids = files.iter().filter(live).map(|f| f.id).collect();
                 fragments = submit.options.limit.is_none().then_some(ids);

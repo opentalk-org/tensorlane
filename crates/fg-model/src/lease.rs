@@ -153,15 +153,13 @@ pub struct LeaseState {
     pub keeps: Vec<(Key, Vec<Key>)>,
     /// Where each stored chain restarts; a call absent here starts fresh under a `Lease.blocks` block.
     pub chains: Vec<ChainStart>,
-    /// Stored chains of its ops' names under code it no longer runs, with their rows: the lease
-    /// voids those rows and records each chain emptied, so a code change replaces a stateful output.
+    /// Stored chains of its ops under old code, with their rows: the lease voids and empties them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stale: Vec<(TableId, crate::part::ChainRecord, Vec<crate::formats::Loc>)>,
     /// The tables placed in a store of their own (`store=`), with its location.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stores: Vec<(TableId, String)>,
-    /// The `fg.secret(name)` values the lease's ops take, opened by the coordinator: they cross the
-    /// link and live in node memory only, never in a store, a record or a key.
+    /// The opened `fg.secret(name)` values its ops take: in node memory only, never stored or keyed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<(String, String)>,
     /// The Lance manifests of the versions under V, as Lance writes them: a node needs no request.
@@ -198,8 +196,7 @@ pub struct ChainStart {
     pub links: Vec<crate::part::LinkRecord>,
 }
 
-/// A key-map run: the tail bytes of a file, its size (a read needs no HEAD), its rows and, for a
-/// cell run, its value field (`File::value_type`: a hit no one reads is a null of it).
+/// A key-map run in a file's tail; `size` spares a HEAD, `value_type` types a cell run's unread hits.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RunRef {
@@ -287,8 +284,7 @@ pub struct Notice {
     /// The manifest files of the new Lance versions of followed tables (`tables::manifest_files`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub manifests: Vec<(TableId, u64, Base64)>,
-    /// Fragments of a followed table's append, written and not yet committed, with their sizes:
-    /// its follow leases read them while the commit runs (`Shared::append`).
+    /// A followed table's appended fragments and sizes, readable before their commit (`Shared::append`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accepted: Vec<(TableId, Vec<(FileId, u64)>)>,
 }

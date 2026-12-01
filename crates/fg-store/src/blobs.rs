@@ -1,10 +1,7 @@
-//! Blob packs and 1-RTT range reads (O-D3). A pack `blobs/p<id>.pack` is blobs back to back, then
-//! the key-map run of their hashes (key: the first 16 bytes of the BLAKE3 hash; payload: the
-//! blob's `Span`), so writing the run costs no extra PUT. Blobs up to 4 MiB share packs of up to
-//! 32 MiB; a larger blob is a pack of its own. A blob column stores the hash and the span (`at`),
-//! so a cold read is one ranged GET; `locate` probes the key map for a hash without one. Reads go
-//! by 256 KiB blocks through the disk cache: a read fetches at least one block ahead, and missing
-//! adjacent blocks come in one GET.
+//! Blob packs and 1-RTT range reads (O-D3). A pack `blobs/p<id>.pack` is blobs back to back, then a
+//! key-map run of their hashes (`Span` payloads). Blobs up to 4 MiB share packs up to 32 MiB; a larger
+//! one is its own pack. A blob column stores hash and span (`at`), so a cold read is one ranged GET;
+//! `locate` probes for a hash alone. Reads go by 256 KiB disk-cached blocks, at least one ahead.
 
 use crate::keymap::{self, Run};
 use crate::lancefile::Decoded;
@@ -47,9 +44,8 @@ impl PackWriter {
         PackWriter { id, data: BytesMut::new(), entries: vec![] }
     }
 
-    /// Adds a blob; a hash already in the pack adds nothing. The blob comes back when it does not
-    /// belong here: over 4 MiB (unless the pack is empty, so it becomes a pack of its own), or
-    /// past the 32 MiB a shared pack holds. The caller writes it to another pack.
+    /// Adds a blob (a known hash adds nothing); returns it when over 4 MiB in a non-empty pack, or past
+    /// the 32 MiB a shared pack holds, for another pack.
     pub fn push(&mut self, hash: Key, bytes: Bytes) -> Option<Bytes> {
         if self.entries.iter().any(|e| e.0 == hash) {
             return None;
@@ -68,9 +64,8 @@ impl PackWriter {
         self.entries.is_empty()
     }
 
-    /// Writes the pack with its key-map run in the tail. Its blobs also go to the disk cache by
-    /// the blocks `read` asks for, so a read in this process after its upload (a run's bundle, a
-    /// blob a local op opens) costs no GET.
+    /// Writes the pack with its key-map run in the tail, and its blobs to the disk cache by block, so a
+    /// read in this process after its upload costs no GET.
     pub async fn finish(mut self, store: &Store) -> Result<PackFile> {
         self.entries.sort_by_key(|e| e.0);
         let run = formats::encode(&self.entries)?;
@@ -112,8 +107,7 @@ pub async fn locate(store: &Store, runs: &[Run], hashes: &[Key]) -> Result<Vec<O
     keymap::lookup::<Span>(store, runs, hashes).await
 }
 
-/// The bytes `range` of the blob at `span`. Whole 256 KiB blocks are read and cached, the
-/// missing adjacent ones in one GET each run of them, in parallel.
+/// The bytes `range` of the blob at `span`, by cached 256 KiB blocks, missing runs in one GET each.
 pub async fn read(store: &Store, span: Span, range: Range<u64>) -> Result<Bytes> {
     let range = range.start.min(span.len)..range.end.min(span.len);
     if range.is_empty() {
@@ -201,9 +195,8 @@ fn cells(a: &dyn Array, f: &mut dyn FnMut(&str, Option<Span>)) {
 /// The most bytes of one blob `ahead` reads, and of all the blobs of one call.
 const AHEAD: (u64, u64) = (4 << 20, 64 << 20);
 
-/// Starts reading the located blobs of `rows` (their first `AHEAD.0` bytes, up to `AHEAD.1` in
-/// all) at once, so a worker that reads them one after another waits on these GETs and sends
-/// none of its own. Blobs the disk cache holds are left to it.
+/// Starts reading the located blobs of `rows` (first `AHEAD.0` bytes each, `AHEAD.1` in all), so a
+/// worker reading them in turn waits on these GETs; disk-cached blobs are left out.
 pub fn ahead(store: &Store, rows: &RecordBatch) {
     let (mut spans, mut budget) = (vec![], AHEAD.1);
     rows.columns().iter().for_each(|c| cells(c, &mut |_, span| spans.extend(span)));

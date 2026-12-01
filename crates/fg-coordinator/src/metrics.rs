@@ -1,16 +1,9 @@
-//! Observed rows: `fg.nodes` and `fg.workers` rows from hellos and beats, and job progress metrics: rolling rates, the measured ETA and stall detection, from counters the
-//! rounds sample. Times are durations since the coordinator started (a `FakeClock` in tests).
-//!
-//! - A meter keeps at most one sample per `STEP` over the last 15 minutes: bounded, never per row.
-//! - The 5- and 15-minute rates are rows per second between the oldest sample in the window and
-//!   the newest; the ETA divides the rows left by the 5-minute rate, and is unknown at rate 0 or
-//!   with an unknown total.
-//! - A table with work in flight and no commit for `STALL` is stalled (`STALL DETECTED`); an idle
-//!   one never is.
-//! - `Job.progress` (execution.md) comes first: op, rows_in, done, cached, pending, failed,
-//!   throughput, workers; an ended job's final counts live in its catalog row (`Job.progress`), so
-//!   they outlive the coordinator's memory and a restart. `fg status`
-//!   rows (`status_rows`) carry the total, rates, ETA and stall status.
+//! Observed rows: `fg.nodes` and `fg.workers` from hellos and beats, and job progress: rolling
+//! rates, the measured ETA and stall detection from counters the rounds sample, as durations since
+//! the coordinator started. A meter keeps one sample per `STEP` over 15 minutes, never per row; a
+//! rate is rows/s between the window's oldest and newest sample, the ETA rows left over the 5-minute
+//! rate. A table with work in flight and no commit for `STALL` is stalled. An ended job's final
+//! counts live in its catalog row (`Job.progress`); `fg status` rows come from `status_rows`.
 
 use crate::jobs::Count;
 use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, UInt64Array};
@@ -60,8 +53,7 @@ impl Meter {
         (rate > 0.0).then(|| Duration::from_secs_f64(left as f64 / rate))
     }
 
-    /// Whether a table with work in flight (`active`) has gone `STALL` without a commit, counted
-    /// from `since` when it never committed.
+    /// Whether a table with work in flight went `STALL` without a commit (since `since` if none).
     pub fn stalled(&self, now: Duration, since: Duration, active: bool) -> bool {
         active && now.saturating_sub(self.last_commit.unwrap_or(since)) >= STALL
     }
@@ -79,8 +71,7 @@ pub struct Progress<'a> {
     pub stalled: bool,
 }
 
-/// `Job.progress` rows (execution.md): op, rows_in, done, cached, pending, failed, throughput,
-/// workers.
+/// `Job.progress` rows (execution.md): op, rows_in, done, cached, pending, failed, throughput, workers.
 pub fn rows(now: Duration, progress: &[Progress]) -> RecordBatch {
     let i = |f: &dyn Fn(&Progress) -> u64| -> ArrayRef {
         Arc::new(progress.iter().map(|p| f(p) as i64).collect::<Int64Array>())
@@ -118,8 +109,7 @@ pub fn status_rows(now: Duration, progress: &[Progress]) -> RecordBatch {
     .expect("progress columns agree")
 }
 
-/// An ended job's final counts, as its catalog row keeps them (`Job.progress`): the seconds it
-/// ran and, per op, done, cached and failed. `counts` are `run`'s with its last parts tallied.
+/// An ended job's final counts (`Job.progress`): seconds run and per op done, cached and failed.
 pub(crate) fn final_counts(run: &crate::Run, counts: &std::collections::BTreeMap<String, Count>) -> String {
     let count = |c: &String| counts.get(c).copied().unwrap_or_default();
     let ops =
@@ -204,8 +194,7 @@ pub(crate) fn node_row(h: &fg_model::wire::Hello, alive: bool) -> fg_model::flee
     fg_model::fleet::Node { id, host, labels, cpu, gpu, memory, budget, version, token, started, seen, alive }
 }
 
-/// The `fg.workers` rows that changed since the node's last beat: new or changed workers, and
-/// gone ones as exited.
+/// The `fg.workers` rows changed since the node's last beat; gone workers as exited.
 pub(crate) fn worker_rows(
     n: &mut crate::leases::NodeRef,
     defs: &[fg_model::rpc::WorkerDef],
@@ -244,8 +233,7 @@ pub(crate) fn worker_rows(
     rows
 }
 
-/// A live worker's status as `fg.workers` shows it: idle, running and draining are all "running",
-/// so a beat that only flips among them changes no row (`server::hello` keeps beats so).
+/// A live worker's `fg.workers` status: idle and draining show "running", so such beats change no row.
 pub(crate) fn shown_status(status: &str) -> &str {
     if matches!(status, "idle" | "draining") { "running" } else { status }
 }
@@ -277,8 +265,7 @@ pub(crate) fn shown(s: &crate::Shared, shown: Shown) {
     shown.into_iter().for_each(|(id, w)| _ = f.nodes.get_mut(&id).map(|n| (n.workers, n.beat.1) = (w, None)));
 }
 
-/// Writes the changed `fg.workers` rows no round carried: at once with no lease, else after
-/// `blocks::unrecorded_wait`; none while parts wait for a round.
+/// Writes changed `fg.workers` rows no round carried: now with no lease, else after `unrecorded_wait`.
 pub(crate) async fn list_workers(s: &crate::Shared) -> fg_model::Result<()> {
     if s.intake.lock().unwrap().streams().any(|(_, st)| !st.pending.is_empty()) {
         return Ok(()); // that round carries them
@@ -310,9 +297,8 @@ pub(crate) async fn list_nodes(s: &crate::Shared) -> fg_model::Result<()> {
     Ok(())
 }
 
-/// The key of a job's count of failed calls (its `fg.errors` rows) against the rows it made: a
-/// call that fails without a cell (1→N, stream, source) makes its job partial, or failed when the
-/// job made nothing (errors.md). No column name holds a `.`.
+/// The key counting a job's failed calls against its rows: a failure without a cell makes the job
+/// partial, or failed when it made nothing (errors.md). No column name holds a `.`.
 const CALLS: &str = "fg.errors";
 
 /// The system tables of a round's gens, each with whether it is `fg.errors`, for `Run::tally`.
@@ -325,8 +311,7 @@ pub(crate) fn system_tables<'a>(s: &crate::Shared, gens: impl Iterator<Item = &'
     leases.flat_map(|h| h.lease.system.iter().map(|(n, t, _)| (n == fg_store::system::ERRORS, *t))).collect()
 }
 
-/// The `Job.progress` entries of the row and value ops among `names`: each counts the rows its
-/// parts make (`Run::tally`, under `CALLS`).
+/// The `Job.progress` entries of the row and value ops among `names` (`Run::tally`, under `CALLS`).
 pub(crate) fn made(graph: &GraphSpec, names: &[Name]) -> impl Iterator<Item = (String, String)> {
     names.iter().filter_map(|n| match graph.nodes.get(n) {
         Some(Node::Rows { op, .. } | Node::Value { op, .. }) => Some((CALLS.into(), op.name.clone())),
@@ -335,8 +320,7 @@ pub(crate) fn made(graph: &GraphSpec, names: &[Name]) -> impl Iterator<Item = (S
 }
 
 impl crate::Run {
-    /// Counts a round's committed parts of table `t`: cells by column (`fence::tally`), and under
-    /// `CALLS` the job's failure rows and the rows its data parts made.
+    /// Counts `t`'s committed parts: cells by column (`fence::tally`), failures and rows under `CALLS`.
     pub(crate) fn tally<'a>(
         &mut self,
         parts: impl Iterator<Item = &'a fg_model::part::Part>,
@@ -368,8 +352,7 @@ impl crate::Run {
 mod tests;
 
 impl crate::leases::Fleet {
-    /// The live leases, as `fg.nodes.leases` lists them: each region's rank, bucket and fragment
-    /// range.
+    /// The live leases as `fg.nodes.leases` lists them: rank, bucket and fragment range.
     pub(crate) fn node_leases(&self, org: &str, project: &str) -> Vec<fg_store::serve::NodeLease> {
         let lease = |h: &crate::leases::Held| {
             let r = &h.lease.region;

@@ -1,7 +1,5 @@
-//! Per-table stores (`store=` on a table). Every object of table `t` lives under `tables/<t>/`,
-//! so placement is one routing layer under the project store: `Router` sends paths under a placed
-//! table's prefix to that table's store and the rest to the project store. Lance, cell runs and
-//! key-map probes go through it unchanged. Blob packs stay in the project store.
+//! Per-table stores (`store=`): table `t`'s objects live under `tables/<t>/`, so `Router` sends a
+//! placed table's prefix to its store and the rest (blob packs too) to the project store.
 
 use crate::catalog::{Catalog, on};
 use crate::objstore::Store;
@@ -123,8 +121,7 @@ impl ObjectStore for Router {
     }
 }
 
-/// The store at `location` (a URL, or a directory created if missing) for a table's objects,
-/// checked by writing and deleting a probe object: a store that cannot hold a table fails here.
+/// The store at `location` (URL or directory, created) for a table, checked by a probe write and delete.
 pub async fn open(location: &str) -> Result<Arc<dyn ObjectStore>> {
     let bad =
         |e: &dyn std::fmt::Display| Error::Invalid(format!("store {location} cannot hold a table: {e}"));
@@ -135,8 +132,7 @@ pub async fn open(location: &str) -> Result<Arc<dyn ObjectStore>> {
     Ok(inner)
 }
 
-/// Whether `store` answers a read (a `HEAD` of a missing object): it is reachable and its
-/// credentials hold. Nothing is written.
+/// Whether `store` answers a `HEAD` of a missing object (reachable, credentials hold).
 pub async fn probe(store: &Store) -> Result<()> {
     store.head(&Path::from("_fg_probe")).await.map(drop)
 }
@@ -149,8 +145,7 @@ pub async fn remove_all(location: &str) -> Result<()> {
     inner.delete_stream(paths).try_collect::<Vec<_>>().await.map_err(failed).map(drop)
 }
 
-/// The store at `location`, with no request: one that is down fails only the reads and writes of
-/// its tables, not the opening of the project.
+/// The store at `location` with no request: one that is down fails only its tables' reads and writes.
 fn connect(location: &str) -> Result<Arc<dyn ObjectStore>> {
     match location.split_once("://") {
         Some(_) => Ok(Store::connect(location, &[])?.router.home.clone()),
@@ -162,9 +157,8 @@ fn connect(location: &str) -> Result<Arc<dyn ObjectStore>> {
     }
 }
 
-/// Places table `t` in the store at `location`: copies its objects there from where they are now,
-/// then routes its paths there, records the store in the catalog and deletes the old copies.
-/// Results, versions and cache entries name paths under `tables/<t>/`, so they hold as they were.
+/// Places table `t` in the store at `location`: copies its objects, routes its paths there, records
+/// the store and deletes the old copies; paths under `tables/<t>/` stay valid.
 pub async fn place(store: &Store, catalog: &Catalog, t: TableId, location: &str) -> Result<()> {
     let to = open(location).await?;
     let base = Path::from(store.table_path(t));

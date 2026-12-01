@@ -338,6 +338,33 @@ impl Shared {
     /// Ends every job whose generations have all committed their last parts; the tables whose
     /// leases it released are `due` a check by the next round.
     pub(crate) async fn end_drained(self: &Arc<Self>) {
+        if std::env::var_os("FG_HGDBG").is_some() {
+            static LAST: Mutex<String> = Mutex::new(String::new());
+            let mut d = self.intake.lock().unwrap().hgdbg();
+            for (j, r) in self.runs.lock().unwrap().iter() {
+                d += &format!("run {j:?} open {} later {:?}\n", r.open, r.again.as_ref().map(|a| &a.2));
+            }
+            for (g, h) in &self.fleet.lock().unwrap().leases {
+                let l = &h.lease;
+                let ins: Vec<_> = l
+                    .inputs
+                    .iter()
+                    .map(|i| (i.table, i.producers.iter().map(|p| p.0).collect::<Vec<_>>()))
+                    .collect();
+                d += &format!(
+                    "lease {g:?} job {:?} t {:?} node {} stream {} inputs {ins:?}\n",
+                    l.job,
+                    l.table,
+                    h.node,
+                    h.stream.is_some()
+                );
+            }
+            let mut last = LAST.lock().unwrap();
+            if *last != d {
+                eprintln!("HGDBG {:?}\n{d}", std::time::SystemTime::now());
+                *last = d;
+            }
+        }
         let drained = self.intake.lock().unwrap().drained();
         let mut tables = std::collections::BTreeSet::new();
         for (g, job, published) in drained {

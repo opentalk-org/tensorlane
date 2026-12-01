@@ -1,15 +1,9 @@
-//! `index=` key-map runs. A row's key is an 8-byte order-preserving prefix of its value, then the
-//! first 8 bytes of its value key (`fg_logic::keys::value_keys`, so the key depends on the logical
-//! value only). A run answers `=` and `IN` by probes, and ranges by reading the pages between the
-//! bounds' prefixes (`range`). Nulls are not indexed: no comparison matches them.
-//!
-//! A fragment's run sits in its tail after the postings it needs: a value on one row maps to
-//! `Span { off: row, len: 1 }`; a value on `n > 1` rows to `Span { off: d, len: n }`, its rows `n`
-//! u32 LE that end `d` bytes before the run starts. DataFusion re-checks the rows read
-//! (`Inexact`), so a prefix-and-hash collision costs a row, never a wrong answer.
-//!
-//! `hits` serves the overlay's pushdown of `col = v` and `col IN (…)` for `_id` and indexed columns,
-//! and of `<`, `<=`, `>`, `>=` and `BETWEEN` for indexed columns.
+//! `index=` key-map runs. A row's key is an 8-byte order-preserving prefix of its value, then 8 bytes
+//! of its value key. A run answers `=` and `IN` by probes and ranges by the pages between the bounds'
+//! prefixes (`range`). Nulls are not indexed. A one-row value maps to `Span { off: row, len: 1 }`, an
+//! `n`-row one to `Span { off: d, len: n }`: `n` u32 LE rows ending `d` bytes before the run. DataFusion
+//! re-checks rows read (`Inexact`), so a collision costs a row, never a wrong answer. `hits` serves the
+//! overlay's pushdown of `=`/`IN` (`_id` and indexed columns) and ranges (indexed columns).
 
 use crate::keymap::{self, Run};
 use crate::objstore::Store;
@@ -33,9 +27,8 @@ use lance::deps::datafusion::logical_expr::{BinaryExpr, Expr, Operator};
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-/// The prefix of each value: integers (dates and times as their integers) sign-flipped
-/// big-endian, floats in IEEE total order big-endian, strings and bytes zero-padded, booleans one
-/// byte. `None` for a null.
+/// Each value's order-preserving prefix: ints sign-flipped and floats total-ordered big-endian,
+/// strings and bytes zero-padded, booleans one byte; `None` for a null.
 fn prefixes(col: &dyn Array) -> Result<Vec<Option<[u8; 8]>>> {
     let pad = |b: &[u8]| {
         let mut p = [0u8; 8];
@@ -72,8 +65,7 @@ fn prefixes(col: &dyn Array) -> Result<Vec<Option<[u8; 8]>>> {
     })
 }
 
-/// Whether `index=` can index a column of type `t`: the types `prefixes` orders, checked by
-/// running it, so the check and the index never disagree.
+/// Whether `index=` can index type `t`, checked by running `prefixes` so they never disagree.
 pub fn indexable(t: &DataType) -> Result<()> {
     prefixes(arrow_array::new_empty_array(t).as_ref()).map(|_| ())
 }
@@ -87,8 +79,7 @@ pub fn index_keys(col: &dyn Array) -> Result<Vec<Option<Key>>> {
     Ok(prefixes(col)?.into_iter().zip(hashes).map(key).collect())
 }
 
-/// The tail bytes of a column's run on fragment `file`, from `parts` (values and the row of each;
-/// a computed column's cells per op key): postings, then the run, which starts at the returned offset.
+/// A column's run tail on fragment `file` from `parts` (values, rows): postings, then the run at the offset.
 pub fn encode(parts: &[(&dyn Array, &[u32])], file: FileId) -> Result<(Vec<u8>, usize)> {
     let mut rows: BTreeMap<Key, Vec<u32>> = BTreeMap::new();
     for (col, at) in parts {
@@ -117,15 +108,14 @@ pub fn encode(parts: &[(&dyn Array, &[u32])], file: FileId) -> Result<(Vec<u8>, 
     Ok((postings, start))
 }
 
-/// The rows of the fragment whose run is `run` whose value has one of `keys`: one probe, then the
-/// postings of the values on several rows, in parallel.
+/// The rows of `run`'s fragment whose value has one of `keys`: one probe, then postings in parallel.
 pub async fn find(store: &Store, run: &Run, keys: &[Key]) -> Result<Vec<u32>> {
     let spans = keymap::lookup::<Span>(store, std::slice::from_ref(run), keys).await?;
     rows_of(store, run, spans.into_iter().flatten().collect()).await
 }
 
-/// The keys bounding values from `lo` to `hi` (one value each; `None`: unbounded), inclusive.
-/// Prefixes keep order, so the rows between them hold every value in the range and maybe more.
+/// The inclusive keys bounding `lo` to `hi` (`None`: unbounded); prefixes keep order, so rows between
+/// hold every value in range and maybe more.
 pub fn bounds(lo: Option<&dyn Array>, hi: Option<&dyn Array>) -> Result<(Key, Key)> {
     let prefix = |a: Option<&dyn Array>, open: u8| match a {
         Some(a) => {
@@ -137,8 +127,7 @@ pub fn bounds(lo: Option<&dyn Array>, hi: Option<&dyn Array>) -> Result<(Key, Ke
     Ok((key(prefix(lo, 0)?, 0), key(prefix(hi, 0xff)?, 0xff)))
 }
 
-/// The rows of the fragment whose run is `run` with a key from `lo` to `hi`: the pages the fence
-/// keys place between them, in parallel, then the postings.
+/// The rows of `run`'s fragment keyed from `lo` to `hi`: the fenced pages in parallel, then postings.
 pub async fn range(store: &Store, run: &Run, lo: Key, hi: Key) -> Result<Vec<u32>> {
     let (footer, _) = keymap::footer::<Span>(store, run, PAGE as u64).await?;
     let first = fg_logic::commit::page(&footer, &lo).unwrap_or(0);
@@ -171,8 +160,7 @@ async fn rows_of(store: &Store, run: &Run, spans: Vec<Span>) -> Result<Vec<u32>>
     Ok(rows)
 }
 
-/// The rows a lookup found per fragment; `None` when the fragment has no run for the column, so
-/// every row of it may match.
+/// The rows a lookup found per fragment; `None` when it has no run for the column (every row may match).
 pub(crate) type Hits = BTreeMap<FileId, Option<Vec<u32>>>;
 
 /// The `index:` run of `column` in the tail of `f`, if it was written with one.
@@ -192,15 +180,13 @@ pub(crate) fn indexed(files: &[File], column: &str) -> bool {
     column == "_id" || files.iter().any(|f| index_run(f, column).is_some())
 }
 
-/// What a pushed-down filter looks up: values (`=`, `IN`), or an inclusive range whose bounds
-/// are one-value arrays (`None`: unbounded); a strict bound is re-checked by DataFusion.
+/// A pushed-down filter's values (`=`, `IN`) or inclusive range (`None`: unbounded; strict re-checked).
 pub(crate) enum Lookup<T> {
     Values(T),
     Range(Option<T>, Option<T>),
 }
 
-/// The live rows of `ds` (table `t`, files `files`) whose `column` matches `lookup`: one parallel
-/// probe of the fragments' runs (`_id` runs newest first), then their deletion vectors in parallel.
+/// The live rows of `ds` whose `column` matches `lookup`: one parallel probe, then deletion vectors.
 pub(crate) async fn hits(
     store: &Store,
     t: TableId,
@@ -291,8 +277,7 @@ pub(crate) fn both(a: Hits, b: &Hits) -> Hits {
     a.into_iter().filter_map(pick).collect()
 }
 
-/// The column and lookup of a `col = v`, `col IN (…)`, `col = v OR col = w …`, `col < v` (any
-/// comparison, either side) or `col BETWEEN v AND w` filter. Ranges are on indexed columns only.
+/// The column and lookup of a `=`, `IN`, `OR` of `=`, comparison or `BETWEEN` filter (ranges: indexed only).
 pub(crate) fn lookup_of(e: &Expr) -> Option<(String, Lookup<Vec<ScalarValue>>)> {
     let lit = |e: &Expr| match e {
         Expr::Literal(v, _) if !v.is_null() => Some(v.clone()),

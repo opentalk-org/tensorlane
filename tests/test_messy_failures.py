@@ -152,7 +152,11 @@ try:
     text = " ".join(r["message"] for r in p.sql("SELECT message FROM fg.errors").to_pylist())
 except Exception as e:
     status, text = ("raised" if status is None else status), text + repr(e)
-held = p.sql("SELECT count(y) AS n, sum(x) AS s FROM t").to_pylist()[0]
+try:
+    held = p.sql("SELECT count(y) AS n, sum(x) AS s FROM t").to_pylist()[0]
+except ValueError as e:  # y's definition never committed either: nothing of y is
+    assert "No field named y" in str(e), e
+    held = {"n": 0, **p.sql("SELECT sum(x) AS s FROM t").to_pylist()[0]}
 shutil.rmtree(filler)
 again = p.run(t.y).wait(40).status
 print(json.dumps({"status": status, "text": text, "held": held, "again": again, "y": p.get(t.y)}))
@@ -327,7 +331,7 @@ def test_two_clients_running_the_same_job_do_the_work_once(p, reopen, tmp_path):
     assert sorted(lines(log), key=int) == [str(i) for i in range(20)], "every row's op ran exactly once"
 
 
-def test_a_coordinator_killed_mid_commit_loses_at_most_one_round(request, s3, tmp_path, monkeypatch):
+def test_a_coordinator_killed_mid_commit_reruns_only_uncommitted_calls(request, s3, tmp_path, monkeypatch):
     if "cluster" not in request.config.getoption("modes").split(","):
         pytest.skip("kills `fg server`: runs with --modes cluster")
     cluster, log, n = s3_cluster(s3, tmp_path, monkeypatch), str(tmp_path / "log"), 64
@@ -342,21 +346,21 @@ def test_a_coordinator_killed_mid_commit_loses_at_most_one_round(request, s3, tm
         wait_until(lambda: p.sql(done).to_pylist()[0]["n"] > 0, deadline=30)  # a round is durable
         fake.nth, fake.kill = 1, cluster.procs["server"].pid  # the next manifest PUT kills it
         wait_until(fake.killed.is_set, deadline=30)
-        versions = "SELECT max(rows) AS n FROM fg.versions WHERE table_name = 't' AND job = ?"
-        cluster.restart("server")
+        cluster.restart("server")  # with its nodes: it fails running jobs (core-model.md §3 step 7)
         q = cluster.project(p.name)
+        old, started = q.job(job.id).wait(30), len(lines(log))  # calls the killed job began
+        kept = {str(r["x"]) for r in q.sql("SELECT x FROM t WHERE y IS NOT NULL").to_pylist()}
         u = q.table("t")
         u["y"] = op(u.x, log)
-        old = q.job(job.id).wait(30)
-        # A restarted coordinator fails running jobs; the client resubmits (docs/core-model.md, MVP 5).
+        # The client resubmits; committed work is a cache hit (core-model.md, MVP 5 decisions).
         again = old if old.status == "succeeded" else q.run(u.y).wait(40)
         assert again.status == "succeeded"
         assert q.get(u.y) == [7 * i for i in range(n)], "values equal a clean run"
-        rnd = q.sql(versions, [job.id]).to_pylist()[0]["n"] or 0  # the killed job's largest round
     finally:
         fake.kill = None
         cluster.close()
     ran = Counter(lines(log))
-    assert set(ran) == {str(i) for i in range(n)} and rnd > 0, f"rounds of {job.id}: {rnd}"
+    assert set(ran) == {str(i) for i in range(n)} and kept, f"rounds committed before the kill: {kept}"
+    assert all(ran[x] == 1 for x in kept), f"committed rows never rerun: {ran}"
     redone = sum(ran.values()) - n
-    assert redone <= rnd, f"{redone} calls redone; a round commits at most {rnd} rows: {ran}"
+    assert redone <= started - len(kept), f"only calls begun but not committed rerun, once: {ran}"

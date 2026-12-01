@@ -8,6 +8,7 @@ the catalog edit log (`_catalog/edits/`) is.
 In cluster mode the node links run through a relay, which shows no rows pass the coordinator."""
 
 import re
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -123,7 +124,8 @@ def run(p, *targets, **kw):
 
 
 def follow(m):
-    """An append to `t` under a running `follow=True` job; it settles when its derived row commits."""
+    """`rows / 100` rows appended to `t` under a running `follow=True` job, with new `x` values; it
+    settles when their derived rows commit."""
     m.t["y"] = fg.op(f)(m.t.x)
     job = m.p.run(m.t.y, follow=True)
 
@@ -134,18 +136,23 @@ def follow(m):
             n += sum(r["done"] for r in batch.to_pylist())
         return n
 
-    wait_until(lambda: done() >= 100, deadline=120)
-    row = {"id": "new", "x": 1000, "k": "a", "pad": ""}
-    return lambda: m.t.append([row]) or (lambda: wait_until(lambda: done() >= 101, deadline=60))
+    wait_until(lambda: done() >= m.rows, deadline=120)
+    new = [{"id": f"new{i}", "x": 10 * m.rows + i, "k": "a", "pad": ""} for i in range(m.rows // 100)]
+
+    def act():
+        m.t.append(new)
+        return lambda: wait_until(lambda: done() >= m.rows + len(new), deadline=60)
+
+    return act
 
 
 def actor(m):
-    a = m.p.actor("acc", fg.op(Acc))
+    a, n = m.p.actor("acc", fg.op(Acc)), 3 * m.rows // 100
 
     def act():
         with a:
-            calls = [a.add(i) for i in range(3)]  # all sent before any reply
-            assert [c.result(60) for c in calls] == [0, 1, 3]
+            calls = [a.add(i) for i in range(n)]  # all sent before any reply
+            assert [c.result(60) for c in calls] == [i * (i + 1) // 2 for i in range(n)]
 
     return act
 
@@ -185,7 +192,7 @@ SHAPES = {
     "row_stream": lambda m: column(m, "z", fg.op(below), m.t.x, m.s),
     "expand_stream": lambda m: run(m.p, m.p.table("e", fg.op(matches)(m.t.x, m.s))),
     "value": lambda m: run(m.p, fg.op(const)(7)),
-    "source": lambda m: run(m.p, m.p.table("src", fg.op(count_to)(100))),
+    "source": lambda m: run(m.p, m.p.table("src", fg.op(count_to)(m.rows))),
     "actor": actor,
     "loop": loop,
     "set_view": lambda m: run(m.p, m.p.view("g", "SELECT k AS _id, count(*) AS n FROM t GROUP BY k")),
@@ -202,12 +209,13 @@ SHAPES = {
 
 
 class Matrix:
-    """The fixture: `t` (100 rows in one fragment, `x`, `k`, `pad`) and `s` (10 rows), in one mode."""
+    """The fixture: `t` (`rows` rows of `x`, `k` and `pad` in one fragment) and `s` (10 rows), in one mode."""
 
-    def __init__(self, mode: str, s3, tmp: Path, monkeypatch, interval: str):
-        self.mode, self.s3, self.tmp, self.relay = mode, s3, tmp, None
+    def __init__(self, mode: str, s3, tmp: Path, monkeypatch, interval: str, rows: int = 100, pad: int = PAD):
+        self.mode, self.s3, self.tmp, self.relay, self.rows = mode, s3, tmp, None, rows
         monkeypatch.setenv("FG_COMMIT_INTERVAL_MS", interval)
-        store = s3.bucket(tmp.name.lower().replace("_", "-")[-40:]) + "/root"  # one store per test
+        self.bucket = tmp.name.lower().replace("_", "-")[-40:]  # one store per test
+        store = s3.bucket(self.bucket) + "/root"
         if mode.endswith("embed"):
             self.cluster, self.where = None, {"store": store}
         else:
@@ -223,39 +231,37 @@ class Matrix:
             self.where = {"cluster": self.cluster.clients}
         self.p = fg.project("m", **self.where)
         self.t = self.p.table(
-            "t", [{"id": f"k{i}", "x": i, "k": "abc"[i % 3], "pad": "p" * PAD} for i in range(100)]
+            "t", [{"id": f"k{i}", "x": i, "k": "abc"[i % 3], "pad": "p" * pad} for i in range(rows)]
         )
         self.s = self.p.table("s", [{"id": str(i), "x": i} for i in range(10)])
 
-    def check(self, shape: str) -> None:
-        act = SHAPES[shape](self)
+    def measure(self, build, hold: float = HOLD) -> tuple[dict, int, list, int, float]:
+        """`build`'s action, each store request held `hold` s: requests by kind (C: client→coordinator),
+        round trips, this bucket's store log, the bytes node links carried, the wall time with the settle."""
+        act = build(self)
         self.s3.log.clear()
         sent, linked = _native.requests(self.p._conn._rt._native), self.relay.bytes if self.relay else 0
-        self.s3.delay = HOLD
+        self.s3.delay, start = hold, time.monotonic()
         try:
             settle = act()
             requests = _native.requests(self.p._conn._rt._native) - sent
             if callable(settle):
                 settle()  # polls until the action's effect commits; its requests are not counted
         finally:
-            self.s3.delay = 0.0
-        store = sorted((r for r in self.s3.log if not PERIODIC.search(r[1])), key=lambda r: r[2])
-        got = dict.fromkeys("GPHLD", 0)
-        for r in store:
-            got[r[0]] += 1
-        got["C"] = requests
+            self.s3.delay, wall = 0.0, time.monotonic() - start
+        ours = [r for r in self.s3.log if r[1].split("/")[1] == self.bucket and not PERIODIC.search(r[1])]
+        store = sorted(ours, key=lambda r: r[2])
+        got = {k: sum(r[0] == k for r in store) for k in "GPHLD"} | {"C": requests}
         rtt = sequential((r[2], r[3]) for r in store) + (got["C"] if self.cluster else 0)
+        return got, rtt, store, self.relay.bytes - linked if self.relay else 0, wall
+
+    def check(self, shape: str) -> None:
+        got, rtt, store, carried, _ = self.measure(SHAPES[shape])
         want, least = minimum(shape, self.cluster is not None)
         line = f"shape.{shape} {self.mode}: {fmt(got)} RTT {rtt}, minimum {fmt(want)} RTT {least}"
         print(line)
-        if self.relay:
-            assert self.relay.bytes - linked < 100 * PAD / 4, (
-                f"{line}: the coordinator's node links carried rows"
-            )
-        detail = "".join(
-            f"\n  {r[0]} {r[1]} {r[2] - store[0][2]:.2f}..{r[3] - store[0][2]:.2f}" for r in store
-        )
-        assert (got, rtt) == (want, least), line + detail
+        assert carried < 100 * PAD / 4, f"{line}: the coordinator's node links carried rows"
+        assert (got, rtt) == (want, least), line + detail(store)
 
     def close(self) -> None:
         if self.cluster:
@@ -264,6 +270,10 @@ class Matrix:
 
 def fmt(counts: dict) -> str:
     return " ".join(f"{k}{counts[k]}" for k in "CGPHLD" if counts[k])
+
+
+def detail(store: list) -> str:
+    return "".join(f"\n  {r[0]} {r[1]} {r[2] - store[0][2]:.2f}..{r[3] - store[0][2]:.2f}" for r in store)
 
 
 @pytest.fixture

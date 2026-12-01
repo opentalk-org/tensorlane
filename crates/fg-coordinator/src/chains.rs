@@ -1,14 +1,8 @@
-//! Stored chains (core-model §5, F3): a round stores the chains and links its parts close, and a
-//! lease starts each stored chain of its ops where the Decision pass says (`LeaseState.chains`).
-//!
-//! - An actor session is a chain too: `ActorOpen` runs it as a job of one lease, whose
-//!   `region.session` ticket the client's `actor/` streams present.
-//! - Where a lease's stored chains resume, and which are stale, is `resume.rs`.
-//! - Blobs are found in packs (`blobs_in`), which also serves a client's `GetBlob` and `blob/` streams
-//!   (`serve_blobs`), answered as a node answers its peers.
-//! - `run(..., blobs=)` sends its files (the bundle) as request rows `hash`, `bytes`: each blob not
-//!   stored yet becomes a pack of its own with a `packs` row (no table), so GC keeps it and a lease's
-//!   `Env.bundle_at` points at it.
+//! Stored chains (core-model §5, F3): a round stores the chains and links its parts close; a lease
+//! starts each stored chain where `resume.rs` decides. An actor session is a chain too: `ActorOpen`
+//! runs it as a one-lease job whose `region.session` ticket its `actor/` streams present. Blobs are
+//! found in packs (`blobs_in`), serving `GetBlob` and `blob/` streams too; `run(..., blobs=)` stores
+//! each new blob as a pack of its own with a `packs` row, so GC keeps it and `Env.bundle_at` names it.
 
 use crate::Shared;
 use arrow_array::{Array, ArrayRef, BinaryArray, RecordBatch, cast::AsArray};
@@ -92,8 +86,7 @@ impl Shared {
         known.insert(hash.to_owned(), at);
     }
 
-    /// `rows` with each blob cell (`formats::is_blob`) that names no pack located among the
-    /// client packs, so a node reads it in one ranged GET.
+    /// `rows` with each blob cell's pack located among the client packs, for one ranged GET.
     pub(crate) async fn located(&self, rows: RecordBatch) -> Result<RecordBatch> {
         let mut columns = rows.columns().to_vec();
         for c in &mut columns {
@@ -124,8 +117,7 @@ impl Shared {
         Ok(RecordBatch::try_new(rows.schema(), columns)?)
     }
 
-    /// Where each of `hashes` sits among `packs`, newest first: one pack scan and one lookup for
-    /// those not remembered.
+    /// Where each of `hashes` sits among `packs`, newest first: one scan, one lookup for unknown ones.
     pub(crate) async fn blobs_in(&self, hashes: &[&str], packs: Packs) -> Result<Vec<Option<[u8; 16]>>> {
         let known: Vec<Option<[u8; 16]>> =
             hashes.iter().map(|h| self.blobs.lock().unwrap().get(*h).copied()).collect();
@@ -166,8 +158,7 @@ impl Shared {
     }
 }
 
-/// A client's `blob/<n>` stream: each `BlobGet` gets `BlobInfo`, the range in `Batch [data]`
-/// pieces of at most 1 MiB, then `Mark::End`; a failure ends the stream with `Failed`.
+/// A client's `blob/<n>` stream: each `BlobGet` gets `BlobInfo`, `Batch [data]` pieces ≤1 MiB, `End`.
 pub(crate) async fn serve_blobs(s: &Shared, stream: &Stream) {
     let piece = |b: &[u8]| {
         RecordBatch::try_from_iter([("data", Arc::new(BinaryArray::from_vec(vec![b])) as ArrayRef)])
@@ -196,10 +187,8 @@ pub(crate) async fn serve_blobs(s: &Shared, stream: &Stream) {
 }
 
 impl Shared {
-    /// `ActorOpen` (contract/actors.md): runs actor `name` as a job whose one lease hosts it and
-    /// writes its call log (table `name`), under the handle's `workers`, and answers where its node
-    /// serves `actor/` streams.
-    /// One handle drives an actor: while its session runs, another open is refused.
+    /// `ActorOpen` (contract/actors.md): runs actor `name` as a one-lease job writing its call log, and
+    /// answers where its node serves `actor/` streams. While its session runs, another open is refused.
     pub(crate) async fn open_actor(
         self: &Arc<Self>,
         name: &str,
@@ -219,7 +208,7 @@ impl Shared {
         graph.targets = [Target::Table(name.to_owned())].into();
         let meta = JobMeta { bundle, targets: vec![name.to_owned()], ..JobMeta::default() };
         let submit = Submit { ir: graph.encode(), options: Default::default(), workers, meta };
-        let job = self.submit(&submit).await?;
+        let job = self.submit(None, &submit).await?;
         let t = self.table(name).await?;
         loop {
             if let Some(route) = self.actor_route(t) {
@@ -233,8 +222,7 @@ impl Shared {
         }
     }
 
-    /// `ActorStop`: waits until actor `name`'s session ended (its handle closed its stream, so
-    /// the calls sent before are answered and logged).
+    /// `ActorStop`: waits until actor `name`'s session ended, its calls answered and logged.
     pub(crate) async fn stop_actor(&self, name: &str) -> Result<()> {
         let Some(t) = self.catalog.table_id(name).await? else { return Ok(()) };
         let job = {
@@ -248,8 +236,7 @@ impl Shared {
         Ok(())
     }
 
-    /// The routes of the actor session writing table `t`, by rank, once every rank is held: each
-    /// one's node, data address, gen and ticket.
+    /// The routes of the actor session writing `t` by rank, once every rank is held.
     fn actor_route(&self, t: TableId) -> Option<Vec<ActorRoute>> {
         let fleet = self.fleet.lock().unwrap();
         let session = |h: &&crate::leases::Held| h.lease.table == t && h.lease.region.session.is_some();

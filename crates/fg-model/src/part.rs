@@ -40,9 +40,8 @@ pub struct Part {
     pub sample: Option<String>,
     /// Files named here whose PUT has not landed (O-R9); `Landed` names them later.
     pub pending: Vec<FileId>,
-    /// `Some(n)`: one of the `n` final parts the lease sends together, one per stream, with its
-    /// last files. A round takes them all or none, and the round that commits the final parts of
-    /// all of a job's leases writes the job's end in its manifest.
+    /// `Some(n)`: one of the lease's `n` final parts, one per stream; a round takes them all or none,
+    /// and the round committing every lease's final parts writes the job's end in its manifest.
     #[serde(default)]
     pub last: Option<u32>,
     /// What each input table of the part's table took since the last part (`fg.edges`).
@@ -50,10 +49,8 @@ pub struct Part {
     pub edges: Vec<EdgeTime>,
 }
 
-/// One input edge of a lease: the rows its drivers took (`read`: those from the store, not
-/// routed by another driver), and where its time went, in microseconds: an idle driver waiting
-/// for input (`starved`), input waiting for an execution lane (`saturated`), and a driver waiting
-/// on its readers' credit (`blocked`).
+/// One input edge of a lease: rows taken (`read`: from the store) and µs spent waiting for input
+/// (`starved`), for an execution lane (`saturated`) and on readers' credit (`blocked`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct EdgeTime {
     pub upstream: TableId,
@@ -77,8 +74,7 @@ impl EdgeTime {
     }
 }
 
-/// A written cell run `c<id>`: `column` under `op_key` on `fragment`; `value_type` is its Arrow field
-/// as JSON (metadata included) and `tail` the bytes of its key-map run.
+/// Cell run `c<id>`; `value_type` is its Arrow field as JSON, `tail` the bytes of its key-map run.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct CellFile {
     pub id: FileId,
@@ -120,8 +116,7 @@ pub enum Round {
     Now,
 }
 
-/// Sent just before `Part{seq}`. Body (`ids::ids_schema`): the part's `_id` hashes, sorted
-/// and deduplicated; `probed` is the version of the `_id` runs the writer probed.
+/// Before `Part{seq}`, body `ids::ids_schema`: its sorted unique `_id` hashes; `probed`: `_id` runs' version.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Ids {
     pub seq: u64,
@@ -235,8 +230,7 @@ pub struct ValueRecord {
     pub value: ValueAt,
 }
 
-/// Where a value's IPC bytes are: in its record and catalog row when at most `ValueAt::INLINE`
-/// (no pack), else a blob.
+/// Where a value's IPC bytes are: inline up to `ValueAt::INLINE` (no pack), else a blob.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum ValueAt {
     Blob(String),

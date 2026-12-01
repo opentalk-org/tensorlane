@@ -1,6 +1,5 @@
-//! `keep=` key sets and recipe masks of the overlay. A `keep` is one catalog alias row: the new
-//! op key accepts the cells of the keys it keeps, so nothing is rewritten and recording it is O(1).
-//! Also what coverage holds: what a cell reads (`reads`), and runs that complete a fragment together.
+//! `keep=` key sets and recipe masks of the overlay: a `keep` is one O(1) alias row. Also what
+//! coverage holds: what a cell reads (`reads`), and runs that complete a fragment together.
 
 use crate::Ctx;
 use crate::catalog::{Catalog, on};
@@ -11,8 +10,7 @@ use fg_model::record::{Args, File, Recipe, Time};
 use fg_model::{Error, Result};
 use std::collections::BTreeMap;
 
-/// Per computed column (by name), the op keys whose cells the overlay shows: the current
-/// recipe's key, then the keys it keeps. A removed recipe shows nothing.
+/// Per computed column, the op keys the overlay shows: the current recipe's, then those it keeps.
 pub fn mask(recipes: &[Recipe], keeps: &BTreeMap<Key, Vec<Key>>) -> Vec<(String, Vec<Key>)> {
     let live = recipes.iter().filter(|r| r.removed.is_none());
     let keys = |r: &Recipe| {
@@ -22,8 +20,7 @@ pub fn mask(recipes: &[Recipe], keeps: &BTreeMap<Key, Vec<Key>>) -> Vec<(String,
     live.map(|r| (r.column_name.clone(), keys(r))).collect()
 }
 
-/// `recipes` with one query's pending definitions: column `c` of each `(c, op key)` reads the
-/// cells of that key only, as if its recipe were current. Nothing is stored.
+/// `recipes` with one query's pending `(column, op key)` read as current. Nothing is stored.
 pub fn pending(mut recipes: Vec<Recipe>, t: TableId, pending: &[(String, Key)]) -> Vec<Recipe> {
     for (column, op_key) in pending {
         recipes.retain(|r| &r.column_name != column);
@@ -36,9 +33,7 @@ pub fn pending(mut recipes: Vec<Recipe>, t: TableId, pending: &[(String, Key)]) 
 }
 
 /// What a cell of `column` on `fragment` reads, as coverage `files_read`: the fragment, then the
-/// runs the overlay shows on it of the computed columns `column`'s recipe reads, by id. `files` are
-/// those live at the version read; coverage holds while this is unchanged, so a new run of an input
-/// column re-opens its readers (results depend only on what was read).
+/// shown runs of the computed columns its recipe reads among `files`, so a new input run re-opens it.
 pub fn reads(column: &str, fragment: FileId, recipes: &[Recipe], files: &[File]) -> String {
     let masks = mask(recipes, &BTreeMap::new());
     let recipe = recipes.iter().find(|r| r.column_name == column && r.removed.is_none());
@@ -54,12 +49,9 @@ pub fn reads(column: &str, fragment: FileId, recipes: &[Recipe], files: &[File])
     names.collect::<Vec<_>>().join(",")
 }
 
-/// Whether the live cell runs (`live`) of new run `f`'s fragment, column and op key, under its
-/// recipe, together hold a successful cell for each of the fragment's `rows` rows, the newest run
-/// per row winning: a lease writing the cells of a fragment it made flushes them over rounds, and
-/// the round that completes them covers it. Distinct offsets count, so overlapping runs never add
-/// up twice. Each run's offsets (`fg.cellrun` schema metadata) and failed column are read from
-/// its file, and only when two or more runs could add up to the fragment.
+/// Whether the live cell runs of new run `f`'s fragment, column and op key together hold a successful
+/// cell for each of its `rows` rows (newest run per row, distinct offsets): the round completing a
+/// fragment's cells covers it. Run offsets are read only when two or more runs could add up.
 pub async fn together(store: &crate::objstore::Store, f: &FileRef, live: &[File], rows: u64) -> Result<bool> {
     use crate::tables::{FileKind, file_path, open, read_columns};
     use fg_model::formats::{CELLRUN_META, FAILED_COLUMN};
@@ -98,8 +90,7 @@ pub async fn together(store: &crate::objstore::Store, f: &FileRef, live: &[File]
 #[path = "tests/keep.rs"]
 mod tests;
 
-/// The fields the ops of `recipes` declare (`Op.returns`), by column: what a column reads as
-/// before any cell of it is stored.
+/// The fields the ops of `recipes` declare (`Op.returns`) by column: read before any cell is stored.
 pub async fn declared(catalog: &Catalog, recipes: &[Recipe]) -> Result<BTreeMap<String, String>> {
     let keys: Vec<String> = recipes.iter().map(|r| format!("'{}'", r.op_key)).collect();
     if keys.is_empty() {
@@ -125,8 +116,7 @@ pub(crate) async fn known(
     futures::try_join!(catalog.keep_map(recipes), declared(catalog, recipes))
 }
 
-/// `recipes` with each column's op key that of its newest cell run among `files` (oldest first),
-/// when it has one: the recipe an earlier version's cells were last computed with.
+/// `recipes` with each column's op key that of its newest cell run among `files`, when it has one.
 pub(crate) fn computed(mut recipes: Vec<Recipe>, files: &[File]) -> Vec<Recipe> {
     for r in &mut recipes {
         let runs = files.iter().filter(|f| f.column_name.as_ref() == Some(&r.column_name));

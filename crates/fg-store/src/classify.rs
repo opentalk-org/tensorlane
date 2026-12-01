@@ -1,11 +1,8 @@
-//! View classification, over DataFusion's logical plan before optimization. A view is
-//! **row-local** when each output row comes from one row of a driving input: projections,
-//! filters, `UNION ALL` arms (one driving input per arm), unnests, `ORDER BY` without a limit
-//! (applied at read), and inner or left equi-joins whose right side is a plain lookup (a parent or
-//! `_id` join, or a fixed table). Everything that needs its inputs complete is **set-based**:
-//! aggregates, `DISTINCT` and `UNION`, windows, limits, other joins and subqueries; `groups` names
-//! the grouping columns its Z-set state is kept by. A plan without a table, or that is no query,
-//! is refused. Whether a lookup side is fixed is the planner's call, from `lookups`.
+//! View classification over DataFusion's unoptimized logical plan. **Row-local**: each output row
+//! comes from one driving input row (projections, filters, `UNION ALL` arms, unnests, `ORDER BY`
+//! without limit, inner/left equi-joins on a plain lookup). Otherwise **set-based**: aggregates,
+//! `DISTINCT`, `UNION`, windows, limits, other joins and subqueries; `groups` keys its Z-set state.
+//! A plan without a table, or no query, is refused. `lookups` decides which sides are fixed.
 //!
 //! The view key hashes the SQL tokens without whitespace or comments, and the canonical params.
 
@@ -127,9 +124,8 @@ pub fn classify(plan: &LogicalPlan) -> ViewClass {
     }
 }
 
-/// The tables a view's SQL reads with `params` bound: user tables, and the stored system datasets
-/// (`fg.errors`, `fg.calls`, `fg.logs`), not the catalog's `fg.*` tables. A read `FOR VERSION AS
-/// OF v` is `table@v`, `v` as written (`sqltext::rewrite`).
+/// The tables a view's SQL reads with `params` bound: user tables and stored system datasets; a read
+/// `FOR VERSION AS OF v` is `table@v` (`sqltext::rewrite`).
 pub fn view_reads(
     sql: &str,
     params: &crate::sqltext::Params,
@@ -148,9 +144,8 @@ pub fn view_reads(
     Ok(tables.iter().filter_map(name).collect())
 }
 
-/// Refuses a view of `graph` that names a column its inputs lack, before any op runs: each plans
-/// over the store with the graph's computed columns pending (`ids` names their tables). Other
-/// planning errors (a type known only once cells exist) are left to the view's run.
+/// Refuses a view of `graph` naming a column its inputs lack, before any op runs, planning with the
+/// computed columns pending; other planning errors are left to the view's run.
 pub async fn check_views(
     store: &crate::objstore::Store,
     catalog: &crate::catalog::Catalog,
@@ -188,8 +183,7 @@ pub async fn check_views(
     Ok(())
 }
 
-/// `plan` with its top projection keeping its input's `_pos` when that input has exactly one: a
-/// row-local unstored view reads in its input's order (core-model §1, "`_pos` rules").
+/// `plan` keeping its single input's `_pos`: a row-local unstored view reads in its input's order.
 pub(crate) fn with_pos(plan: LogicalPlan) -> Result<LogicalPlan> {
     let LogicalPlan::Projection(p) = plan else { return Ok(plan) };
     let pos: Vec<_> = p.input.schema().columns().into_iter().filter(|c| c.name == "_pos").collect();
@@ -202,8 +196,7 @@ pub(crate) fn with_pos(plan: LogicalPlan) -> Result<LogicalPlan> {
     Ok(LogicalPlan::Projection(p))
 }
 
-/// A provider planning does not inline (a DataFrame view is), so a plan over it scans the dataset
-/// by its name.
+/// A provider planning does not inline, so a plan over it scans the dataset by name.
 #[derive(Debug)]
 pub(crate) struct Opaque(pub(crate) Arc<dyn TableProvider>);
 
@@ -223,8 +216,7 @@ impl TableProvider for Opaque {
 type DfPlan =
     lance::deps::datafusion::error::Result<Arc<dyn lance::deps::datafusion::physical_plan::ExecutionPlan>>;
 
-/// A stored view's catalog `definition`, recorded when its table is created: its SQL and
-/// parameters (JSON), so the table shows the columns it will have before its first commit.
+/// A stored view's catalog `definition` (SQL, params JSON), showing its columns before its first commit.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoredView {
@@ -232,9 +224,8 @@ pub struct StoredView {
     pub params: String,
 }
 
-/// Plans the views of `rows` into `ctx`: an unstored one as its SQL; a stored one before its first
-/// commit as no rows of the columns its SQL gives, so what reads it plans. A view over another
-/// plans after it; a stored one that does not plan yet is left out, an unstored one fails.
+/// Plans the views of `rows` into `ctx`: unstored as SQL, stored before their first commit as no rows
+/// of their columns. A stored one that does not plan yet is left out, an unstored one fails.
 pub(crate) async fn plan_views(ctx: &SessionContext, catalog: &Catalog, rows: &[Table]) -> Result<()> {
     let mut left = vec![];
     for t in rows.iter().filter(|t| t.kind == TableKind::View) {
@@ -255,10 +246,8 @@ pub(crate) async fn plan_views(ctx: &SessionContext, catalog: &Catalog, rows: &[
     failed.into_iter().find(|f| f.1).map_or(Ok(()), |(_, _, e)| Err(invalid(format!("sql: {e}"))))
 }
 
-/// Registers each of `views` (name, SQL, params JSON, whether unstored) in `ctx` once it plans, in
-/// turn until none more does: an unstored one as its plan, a stored one as no rows of its columns.
-/// Returns those that never planned, with their last error. A table widened to plan reads as it is
-/// again after.
+/// Registers each of `views` (name, SQL, params, unstored) in `ctx` once it plans, until none more
+/// does; returns those never planned with their last error. A table widened to plan is restored.
 pub(crate) async fn stand_in<'a>(
     ctx: &SessionContext,
     catalog: Option<&Catalog>,
@@ -303,10 +292,8 @@ pub fn is_of(sql: &str) -> bool {
     sql.starts_with("SELECT _id, ") && sql.contains(" WHERE __fg_type = '")
 }
 
-/// Gives the table that `sql` reads and may lack a field (the one `e`'s missing field names, or its
-/// only one) that field as a NULL column, so a view over an op output plans before the rows that
-/// bring the field: a table without a commit, or for a `Table.of(T)` view one of record types
-/// (`__fg_type`), the union of their fields. Returns the table as it was, `None` when none takes it.
+/// Gives the table `sql` reads that may lack `e`'s missing field that field as NULL, so a view over an
+/// uncommitted op output (or `Table.of(T)` record types' union) plans; the table as it was, or `None`.
 async fn widen(
     ctx: &SessionContext,
     catalog: &Catalog,
@@ -341,8 +328,7 @@ async fn widen(
     Ok(Some((t.to_owned(), have)))
 }
 
-/// The field planning failed with `e` for lack of, and which of the tables `open` (those that
-/// may lack it, `widen`) takes it as NULL: the one its qualifier names, or the only one.
+/// The field `e` lacks, and which of `open` (tables that may lack it) takes it: the qualified or only one.
 pub fn missing<'a>(e: &DataFusionError, open: &'a [String]) -> Option<(&'a str, String)> {
     use lance::deps::datafusion::common::SchemaError;
     let DataFusionError::SchemaError(err, _) = e.find_root() else { return None };
@@ -367,8 +353,7 @@ fn stored_fields(plan: &LogicalPlan) -> Vec<Field> {
     fields.chain(plan.schema().field_with_unqualified_name("_pos").is_err().then_some(pos)).collect()
 }
 
-/// Whether view `name`'s SQL reads `name` itself, at any version: a cycle a definition makes on its
-/// own, which `Project.view` refuses (definitions.md, "Naming tables and writers").
+/// Whether view `name`'s SQL reads `name` itself, a cycle `Project.view` refuses (definitions.md).
 pub fn reads_itself(name: &str, sql: &str, params: &str) -> Result<bool> {
     let config = lance::deps::datafusion::prelude::SessionConfig::new()
         .set_bool("datafusion.sql_parser.enable_ident_normalization", false);

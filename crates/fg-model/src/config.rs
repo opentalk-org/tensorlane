@@ -20,8 +20,7 @@ impl Default for Backoff {
 }
 
 impl Backoff {
-    /// The wait before retry `n` (from 0), given the time since the first attempt started
-    /// (attempts included); `None` once the deadline is reached.
+    /// The wait before retry `n` (from 0), given the time since the first attempt; `None` past the deadline.
     pub fn wait(&self, n: u32, elapsed: Duration) -> Option<Duration> {
         let left = self.deadline.checked_sub(elapsed).filter(|left| !left.is_zero())?;
         let wait = self.first.saturating_mul(1 << n.min(31)).min(self.cap);

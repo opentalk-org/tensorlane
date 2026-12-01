@@ -1,6 +1,5 @@
-//! Reads across a table's Lance versions: the version under a catalog version, rows by address
-//! or after a position, and what changed between two versions (deleted rows, added fragments, and
-//! columns whose values moved inside a kept fragment).
+//! Reads across a table's Lance versions: the version under a catalog version, rows by address or
+//! after a position, and changes between versions (deleted rows, added fragments, moved columns).
 
 use crate::Ctx;
 use crate::catalog::Catalog;
@@ -17,9 +16,8 @@ use lance_core::utils::deletion::DeletionVector;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-/// The Lance version under catalog version `v` of `t` (O-D1: a round of cell runs only moves the
-/// catalog version; versions before O-D1 record none and are their own), and the job of each
-/// version that committed a fragment live at `v` (`_job`).
+/// The Lance version under catalog version `v` of `t` (O-D1; older versions are their own), and the
+/// job of each version that committed a fragment live at `v` (`_job`).
 pub(crate) async fn lance_version(catalog: &Catalog, t: TableId, v: u64) -> Result<(u64, Jobs)> {
     let sql = "SELECT version, lance, job FROM versions WHERE table_id = $1 AND (version = $2
         OR job IS NOT NULL AND version IN (SELECT version FROM files WHERE table_id = $1 AND id = fragment
@@ -32,10 +30,8 @@ pub(crate) async fn lance_version(catalog: &Catalog, t: TableId, v: u64) -> Resu
     Ok((lance.unwrap_or(v), rows.into_iter().filter_map(|(v, _, job)| Some((v as u64, job?))).collect()))
 }
 
-/// The version `v` names among `versions` of table `name`: a number, a job's last, or the one a
-/// call read (`call-<job>-<call key>-<started>-<attempt>`, `system::dataset_rows`): its job's input
-/// (`fg.jobs.inputs`), the last committed by the call's start, as a follow job reads several.
-/// `Err(gone)` when it names none: `gone` when it was collected (its job dropped, for a job or call).
+/// The version `v` names among table `name`'s: a number, a job's last, or a call's read (its job's
+/// input committed last by the call's start). `Err(gone)` names none: `gone` when it was collected.
 pub(crate) async fn named(catalog: &Catalog, t: TableId, name: &str, v: &str) -> Result<Result<u64, bool>> {
     let versions = catalog.versions(t).await?;
     let at = |n: u64| versions.iter().any(|r| r.version == n).then_some(n);
@@ -63,8 +59,7 @@ pub(crate) async fn named(catalog: &Catalog, t: TableId, name: &str, v: &str) ->
 /// The job that committed each version, for the versions that have one.
 pub(crate) type Jobs = std::collections::BTreeMap<u64, JobId>;
 
-/// The visible rows of `t` at its head with their addresses (`_rowaddr`), data columns only, in
-/// fragment order; for literal sync, which compares the whole table.
+/// The visible rows of `t` at its head with `_rowaddr`, data columns, in fragment order (literal sync).
 pub async fn addressed(
     store: &Store,
     catalog: &Catalog,
@@ -76,8 +71,7 @@ pub async fn addressed(
     Ok(rows.map_err(|e| Error::Failed(format!("scan: {e}"))).boxed())
 }
 
-/// Rows of `t` by address at Lance version `v`, in the order given, data columns `columns`
-/// only: Z-set −1 rows and `by=` routing.
+/// Rows of `t` by address at Lance version `v`, in order, data `columns` only (Z-set −1, `by=`).
 pub async fn take(
     store: &Store,
     t: TableId,
@@ -99,9 +93,8 @@ pub async fn take(
     ds.take_rows(&addrs, projection).await.ctx("take")
 }
 
-/// The committed rows of `t` at Lance version `v` after position `after`, in `_pos` order, data
-/// columns `columns`, `_rowaddr` among them when asked (`_pos` is added when missing): what a feed
-/// replays.
+/// The rows of `t` at Lance version `v` after `after` in `_pos` order, data `columns` (with `_pos`,
+/// and `_rowaddr` when asked): what a feed replays.
 pub async fn scan_after(
     store: &Store,
     t: TableId,
@@ -128,15 +121,13 @@ pub async fn scan_after(
     Ok(rows.and_then(move |b| futures::future::ready(later(b))).boxed())
 }
 
-/// What changed between two Lance versions of a table (F4): the rows deleted, each with its
-/// address and `_pos`, and the fragments added. Cell runs are not in Lance manifests (O-D1): the
-/// catalog `files` (`LeaseState.files`) name them.
+/// What changed between two Lance versions (F4): deleted rows with address and `_pos`, and added
+/// fragments. Cell runs are named by the catalog `files` (O-D1).
 #[derive(Debug, Default)]
 pub struct VersionDiff {
     pub deleted: Vec<(RowAddr, Pos)>,
     pub added: Vec<FileId>,
-    /// The columns of fragments in both versions whose values come from another field or data
-    /// file now (an in-place rename or rewrite that kept the fragment id), sorted.
+    /// Kept fragments' columns whose values now come from another field or data file, sorted.
     pub moved: Vec<(FileId, String)>,
 }
 

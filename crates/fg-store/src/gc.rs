@@ -1,18 +1,11 @@
-//! The GC sweep. The coordinator decides what must stay (`GcPlan`); the sweep finds the versions
-//! that may go (`removable`), the files no kept version holds, and deletes them by path: the
-//! catalog names every committed file and pack, so nothing is listed (requests.md D8).
-//! - A cell run that a kept run references for its hits stays, since the value lives only there.
-//! - A Lance manifest goes when no kept version reads it; a deletion file when neither kept
-//!   neighbour of a removed manifest names it (a deletion file lives over a contiguous run of
-//!   versions, so its nearest kept versions are the only ones that can).
-//! - A whole sweep (no target) also removes the packs no kept file, value, link state or job
-//!   names: located cells point at their pack, the others are located by hash. A writer that
-//!   reuses a pack names it in its round (`RoundRecord.packs`), so a pack is first marked
-//!   (`MARK`), and goes in a later sweep only when it is still unnamed and its mark is older than
-//!   the lease deadline; a round that names a marked pack fails and its writer uploads again.
-//!
-//! Catalog rows go first, in one transaction, then the objects in DeleteObjects calls of 1,000
-//! keys; a crash between the two leaves unreferenced objects, never rows naming missing files.
+//! The GC sweep. The coordinator decides what stays (`GcPlan`); the sweep finds removable versions
+//! and the files no kept version holds, deleting by path, as the catalog names every file and pack
+//! (requests.md D8). A cell run a kept run references for hits stays. A Lance manifest goes when no
+//! kept version reads it; a deletion file when neither kept neighbour of a removed manifest names it.
+//! A whole sweep also removes packs nothing kept names: it first marks one (`MARK`), and removes it
+//! in a later sweep if still unnamed past the lease deadline; a round naming a marked pack fails.
+//! Catalog rows go first in one transaction, then objects in DeleteObjects calls of 1,000 keys, so a
+//! crash leaves unreferenced objects, never rows naming missing files.
 
 use crate::Ctx;
 use crate::blobs::{self, holds_blobs};
@@ -48,9 +41,8 @@ pub struct GcPlan {
     pub grace: u64,
 }
 
-/// A pack's mark in `meta`: `gc.pack.<id>` → the time (µs) a sweep found it unnamed, or `gone`.
-/// A round that names a marked pack fails (`commit_with`), so a mark older than any lease means
-/// no writer can still name it.
+/// A pack's mark in `meta`: `gc.pack.<id>` → when a sweep found it unnamed (µs), or `gone`. A round
+/// naming a marked pack fails (`commit_with`), so a mark older than any lease is final.
 pub(crate) const MARK: &str = "gc.pack.";
 
 async fn marks(catalog: &Catalog) -> Result<BTreeMap<u64, String>> {
@@ -89,8 +81,7 @@ fn remark(marked: &BTreeMap<u64, String>, unnamed: &[PackFile], dead: &[PackFile
     sql
 }
 
-/// The versions of `t` (oldest first) that may go: not the latest, older than the retention
-/// window, not written by a pinned job and read by nothing. A dropped table keeps no latest.
+/// The versions of `t` that may go: not latest (unless dropped), past retention, unpinned and unread.
 pub fn removable(t: TableId, versions: &[Version], plan: &GcPlan, dropped: bool) -> Vec<u64> {
     let latest = versions.iter().map(|v| v.version).max().filter(|_| !dropped);
     let stays = |v: &Version| {
@@ -192,10 +183,8 @@ pub async fn sweep(store: &Store, catalog: &Catalog, plan: &GcPlan) -> Result<Gc
     Ok(report)
 }
 
-/// Drops job `job`'s history: its record (graph, code, options), its edges and its rows of the
-/// history datasets (`fg.calls`, `fg.logs`, `fg.errors`). Its versions stay, by number, until a
-/// sweep; by job they are gone. Fails while it is queued or running, or while a table's latest
-/// version or a current recipe comes from it.
+/// Drops job `job`'s history: record, edges and history dataset rows; its versions stay until a sweep.
+/// Fails while it is queued or running, or a table's latest version or current recipe comes from it.
 pub async fn drop_job(store: &Store, catalog: &Catalog, job: JobId) -> Result<()> {
     use fg_model::{Error, record::JobState::*, record::TableKind};
     let record = catalog.job(job).await?.ok_or_else(|| Error::NotFound(format!("job {job}")))?;
@@ -269,8 +258,7 @@ pub(crate) fn names_deletion_files(m: &lance::table::format::Manifest) -> bool {
     m.fragments.iter().any(|f| f.deletion_file.as_ref().is_some_and(|d| d.inline.is_none()))
 }
 
-/// The deletion files of removed Lance versions `old` that no kept neighbour (in `kept`) names.
-/// Versions from the table's `deletion_counter` on name none: their manifests are not read.
+/// The deletion files of removed Lance versions `old` no kept neighbour names (none from `deletion_counter`).
 async fn deletions(
     store: &Store,
     catalog: &Catalog,
@@ -301,12 +289,10 @@ async fn deletions(
     Ok(gone.into_iter().map(Path::from).collect())
 }
 
-/// Hashes a sweep locates at once: their keys stream through one reused buffer of this many
-/// (no allocation per hash), so its memory is O(chunk + packs), whatever the number of cells.
+/// Hashes a sweep locates at once, through one reused buffer: memory O(chunk + packs).
 const CHUNK: usize = 1 << 16;
 
-/// The packs among `packs` that nothing kept names. Blob cells name their pack (`at`) or only
-/// their hash; the hashes are located a chunk at a time, keeping only the pack ids they hit.
+/// The packs among `packs` nothing kept names; hashes are located a chunk at a time.
 async fn dead_packs(store: &Store, catalog: &Catalog, packs: Vec<Pack>) -> Result<Vec<PackFile>> {
     if packs.is_empty() {
         return Ok(vec![]);

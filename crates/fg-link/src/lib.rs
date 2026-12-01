@@ -262,9 +262,8 @@ fn batch_bytes(msg: &Msg) -> u64 {
     msg.batch().map_or(0, |b| b.get_array_memory_size() as u64)
 }
 
-/// Writes frames to one byte stream; holding its lock across a write keeps each frame whole, and
-/// a stream's `Open` precedes its data. (Striping a link over several TCP connections held a
-/// stream's in-order data behind the slowest connection's window: ~180 RTT for 16 MiB at 150 ms.)
+/// Writes frames to one byte stream (a socket, or a TCP link's stripes); holding its lock across a
+/// write keeps each frame whole, and a stream's `Open` precedes its data.
 pub(crate) struct Writer {
     sink: tokio::sync::Mutex<Box<dyn AsyncWrite + Send + Unpin>>,
     arena: Option<Arc<Arena>>,

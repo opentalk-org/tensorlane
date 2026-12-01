@@ -1,7 +1,5 @@
-//! How a run's options and earlier runs shape its leases: `keep=` rows recorded at planning, each
-//! lease's `LeaseOptions` (`follow`, `limit`, the `refresh=` op keys and slices, `index=` columns),
-//! and what 1→N ops expanded: `coverage(input, fragment, <Rows name>)` with `files_read =
-//! v<Lance version>`, so an unchanged rerun of an expansion makes no lease.
+//! How a run's options and earlier runs shape its leases: `keep=`, `LeaseOptions`, and what 1→N ops
+//! expanded (`coverage(input, fragment, <Rows name>)`), so an unchanged rerun makes no lease.
 
 use crate::jobs::{ControlError, Target};
 use arrow_array::cast::AsArray;
@@ -15,10 +13,11 @@ use fg_model::rpc::{RunOptions, SliceRows, Submit};
 use fg_model::{Error, Result};
 use fg_store::catalog::Catalog;
 use fg_store::objstore::Store;
+use futures::future::BoxFuture;
 use lance::deps::datafusion::arrow::compute::cast;
+use std::sync::Arc;
 
-/// The options of a lease running `names` on `t`: the run's `follow` and `limit`, its slices, the
-/// op keys it refreshes, and `t`'s `index=` columns and `disk_cache=`.
+/// A lease's options for `names` on `t`: `follow`, `limit`, slices, refreshed keys, `index=`, `disk_cache=`.
 pub(crate) async fn lease_options(
     (store, catalog, t, run): (&Store, &Catalog, TableId, &RunOptions),
     graph: &GraphSpec,
@@ -46,8 +45,7 @@ pub(crate) async fn lease_options(
     Ok(LeaseOptions { follow, limit, slice, only, index, refresh, disk_cache, live, ..Default::default() })
 }
 
-/// Records `keep=`: the new key of each kept op keeps the key that last wrote its output
-/// (`outputs`), and every key that one kept, so the mapping persists into later runs.
+/// Records `keep=`: each kept op's new key keeps the last key that wrote its output, and that one's.
 pub(crate) async fn keep(
     catalog: &Catalog,
     graph: &GraphSpec,
@@ -66,8 +64,7 @@ pub(crate) async fn keep(
     Ok(())
 }
 
-/// The rows each `Slice` of an op the lease runs selects, as `LeaseOptions.slice`: the first
-/// column of its SQL, as text.
+/// The rows each `Slice` of an op the lease runs selects (`LeaseOptions.slice`): its SQL's first column.
 async fn slices(
     store: &Store,
     catalog: &Catalog,
@@ -102,8 +99,7 @@ fn read_at(plan: &crate::facts::Plan, names: &[Name]) -> Option<Vec<(String, Key
     crate::facts::columns_of(&plan.graph, names)?.into_iter().zip(names).map(read).collect()
 }
 
-/// The coverage rows of what 1→N leases expanded whole, each with its job. The versions of its
-/// input its own job committed after the lease began it read live: coverage holds at the last.
+/// The coverage of what 1→N leases expanded whole, with their jobs, at the last version read live.
 pub(crate) async fn expanded(catalog: &Catalog, done: &[(JobId, &Expanded)]) -> Result<Vec<Coverage>> {
     let mut out = vec![];
     for (job, e) in done {
@@ -126,8 +122,8 @@ pub(crate) async fn expanded(catalog: &Catalog, done: &[(JobId, &Expanded)]) -> 
     Ok(out)
 }
 
-/// Whether a lease of 1→N or stream ops (`names` on `t`) has nothing to do: no `refresh=`, its columns
-/// covered, each 1→N input expanded at its Lance version now, each stream `resume::returned`.
+/// Whether a lease of 1→N or stream ops has nothing to do: no `refresh=`, its columns covered, each
+/// 1→N input expanded at its Lance version now, each stream `resume::returned`.
 pub(crate) async fn unchanged(
     catalog: &Catalog,
     plan: &crate::facts::Plan,
@@ -199,8 +195,7 @@ pub(crate) async fn unchanged(
     Ok(!stale && crate::facts::covered(&files, &coverage, &columns, &recipes))
 }
 
-/// Whether column `r` (of a table at `head`) was computed by `limit=` runs only: its recipe's job
-/// ran with a limit, and some live fragment lacks the column's coverage.
+/// Whether column `r` at `head` comes from `limit=` runs only: some live fragment lacks its coverage.
 pub(crate) async fn sampled(catalog: &Catalog, r: &Recipe, head: Option<u64>) -> Result<bool> {
     let (Some(job), Some(head)) = (r.job, head) else { return Ok(false) };
     if crate::resume::limit(catalog, job).await?.is_none() {
@@ -211,8 +206,7 @@ pub(crate) async fn sampled(catalog: &Catalog, r: &Recipe, head: Option<u64>) ->
     Ok(!crate::facts::covered(&files, &coverage, &[(r.column_name.clone(), r.recipe)], &recipes))
 }
 
-/// The op key that last expanded each 1→N op's input (`Rows` name → key), from the coverage it
-/// recorded: what `keep=` keeps.
+/// The op key that last expanded each 1→N op's input (`Rows` name → key): what `keep=` keeps.
 pub(crate) async fn expanded_by(catalog: &Catalog, graph: &GraphSpec) -> Result<Vec<(Name, Key)>> {
     let mut out = vec![];
     for (name, node) in &graph.nodes {
@@ -241,10 +235,9 @@ pub(crate) fn refreshes(graph: &GraphSpec, names: &[Name], run: &RunOptions) -> 
     names.iter().filter_map(op).any(named)
 }
 
-/// `submit` with each target column it names, and each current recipe of a table it lists
-/// (execution.md, "Selected table"), that it does not define filled from that recipe's defining
-/// job (IR node, its unstored prerequisites and bundle), and with `indexes::writers`. One run ships
-/// one bundle: a named column of another is refused naming it; a listed table's is read as stored.
+/// `submit` with each target column it names and each current recipe of a table it lists, that it
+/// does not define, filled from the recipe's defining job, and with `indexes::writers`. One run ships
+/// one bundle: a named column of another is refused; a listed table's is read as stored.
 pub(crate) async fn stored_recipes(catalog: &Catalog, submit: &Submit) -> Result<Option<Submit>> {
     use fg_logic::ir::{Param, Target};
     let mut graph = GraphSpec::decode(&submit.ir)?;
@@ -310,8 +303,7 @@ pub(crate) async fn stored_recipes(catalog: &Catalog, submit: &Submit) -> Result
 }
 
 impl crate::Shared {
-    /// The editable tables the job lists (a selected column does not list its table), with their
-    /// heads at `plan`: edits to them while the job runs reach its outputs (`groups::caught_up`).
+    /// The editable tables the job lists, with their heads at `plan`: their edits reach its outputs.
     pub(crate) async fn editable(
         &self,
         plan: &crate::facts::Plan,
@@ -325,8 +317,7 @@ impl crate::Shared {
         Ok(heads.filter(|h| editable(h.0)).collect())
     }
 
-    /// The output table of `names`: a view's, writers' or a value's own (it reads none) is created
-    /// on first use; a column's or a value's input exists.
+    /// The output table of `names`: a view's, writers' or input-less value's is created on first use.
     pub(crate) async fn output(&self, table: &str, names: &[Name], graph: &GraphSpec) -> Result<TableId> {
         let own =
             |n: &Name| matches!(graph.nodes.get(n), Some(v @ Node::Value { .. }) if v.streams().is_empty());
@@ -336,30 +327,54 @@ impl crate::Shared {
             None => self.table(table).await,
         }
     }
-}
 
-impl crate::Shared {
-    /// Claims the columns `job` defines; a running job defining one with other code refuses it.
-    pub(crate) fn claim(&self, job: JobId, targets: &[Target]) -> Result<(), ControlError> {
+    /// Claims the columns `job` defines; a running job defining one with other code refuses it, and
+    /// one with the same code computes the same cells: `job` waits for it (`after`), unless it follows.
+    pub(crate) fn claim(&self, job: JobId, targets: &[Target]) -> Result<Option<JobId>, ControlError> {
+        let following = self.following(); // before `claims`: `yields` locks the fleet first
         let mut claims = self.claims.lock().unwrap();
-        let all = || targets.iter().flat_map(|t| std::iter::once(t).chain(&t.also));
+        let (all, mut wait) = (|| targets.iter().flat_map(|t| std::iter::once(t).chain(&t.also)), None);
         for t in all() {
             for (column, key, ..) in &t.recipes {
-                if let Some((other, k)) = claims.get(&(t.t, column.clone()))
-                    && k != key
-                {
-                    let column = format!("{}.{column}", t.table);
-                    return Err(ControlError::RecipeConflict { column, job: *other });
+                match claims.get(&(t.t, column.clone())) {
+                    Some((other, k)) if k != key => {
+                        let column = format!("{}.{column}", t.table);
+                        return Err(ControlError::RecipeConflict { column, job: *other });
+                    }
+                    Some((other, _)) if *other != job && !following.contains(other) => wait = Some(*other),
+                    _ => {}
                 }
             }
         }
-        for t in all() {
+        for t in all().filter(|_| wait.is_none()) {
             for (column, key, ..) in &t.recipes {
                 claims.insert((t.t, column.clone()), (job, *key));
             }
         }
-        Ok(())
+        Ok(wait)
     }
+
+    fn following(&self) -> std::collections::BTreeSet<JobId> {
+        let fleet = self.fleet.lock().unwrap();
+        let leases = fleet.leases.values().map(|h| &h.lease).chain(fleet.waiting.iter().flatten());
+        leases.filter(|l| l.options.follow).map(|l| l.job).collect()
+    }
+}
+
+/// Plans `job` again once `other` (`Shared::claim`) ends or follows; a failure to plan fails `job`.
+/// Boxed: `submit` spawns it, so its type cannot depend on `submit`'s.
+pub(crate) fn after(s: Arc<crate::Shared>, other: JobId, job: JobId, run: Submit) -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let held = || s.claims.lock().unwrap().values().any(|c| c.0 == other);
+        while held() && !s.following().contains(&other) {
+            if let Ok(None) = tokio::time::timeout(s.config.commit_interval, s.jobs.wait(other)).await {
+                tokio::time::sleep(s.config.commit_interval).await; // `other` plans: nothing to wait on yet
+            }
+        }
+        if let Err(e) = s.submit(Some(job), &run).await {
+            s.settle_job(job, fg_model::record::JobState::Failed, Some(e.to_string()), Ok(()));
+        }
+    })
 }
 
 impl crate::Shared {

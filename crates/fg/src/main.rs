@@ -207,8 +207,8 @@ impl std::ops::Deref for Conn {
 
 /// `fg server`: the coordinator of `--store`, serving clients and nodes over TCP+TLS with a CA
 /// it keeps in `~/.fieldgraph/server`. A fresh host restores the catalog's latest snapshot; the
-/// server holds the store lease while it runs and snapshots the catalog as it starts, then
-/// every `--snapshot-interval` off the commit path, and on a clean stop (SIGTERM, Ctrl-C).
+/// server holds the store lease while it runs and snapshots the catalog as it starts, then each
+/// `--snapshot-interval` that saw a commit, off the commit path, and on a clean stop (SIGTERM, Ctrl-C).
 async fn server(m: &ArgMatches) -> Result<()> {
     let store = m.get_one::<String>("store").expect("required");
     let every = interval(m.get_one::<String>("snapshot-interval").expect("defaulted"))?;
@@ -318,8 +318,7 @@ fn advertised(addr: &str) -> String {
 /// Snapshots each catalog of `all` (failures are printed: the next tick tries again).
 async fn snapshots(all: Vec<(fg_store::catalog::Catalog, fg_store::objstore::Store)>) {
     for (cat, owned) in all {
-        let seq = cat.reserve("snapshots", 1).await.map(|r| r.start);
-        if let Err(e) = async { fg_store::snapshot::snapshot(&cat, &owned, seq?).await }.await {
+        if let Err(e) = fg_store::snapshot::changed(&cat, &owned).await {
             eprintln!("fg server: snapshot failed: {e}");
         }
     }

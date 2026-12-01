@@ -50,6 +50,7 @@ One helper per level. Nothing else defines fixtures.
 | `crates/fg-testkit` (dev-dependency, depends on `fg-model` only) | Rust unit and integration | 332 | `FaultStore` (an `object_store` wrapper that counts bytes and requests by kind — GET, HEAD, PUT including multipart parts, LIST, DELETE (one per DeleteObjects call of up to 1,000 keys, `Request::keys`), a refused one such as a 404 GET or a failed conditional PUT included — and can fail, report not-found, block or delay by path prefix, deletes included; a blocked request takes the rule that replaces its block, so it can then fail); `FakeClock`; `eventually(deadline, cond)`; temporary store roots; `cases!` table macro; `mvp(n)`, the `FG_MVP` gate of the Python `mvp(n)` mark; `transactions` and `transaction_pages` (the catalog's write transactions and the pages each wrote, from its WAL) |
 | `python/tests/conftest.py` | Python unit | 63 | a fake lockfile and a tmp package tree for the code walker; golden key vectors shared with `fg-logic`; autouse `native`: `fieldgraph._native`, or a stand-in with `PlanningError` and `view_reads_itself` when not loaded |
 | `benches/speed/_kit.py` | Speed | 191 | 150 ms latency proxy (netem when `CAP_NET_ADMIN`, otherwise a userspace TCP proxy); floor measurement (raw TCP, raw PUT, memcpy, plain-script baseline); RTT counting from elapsed time ÷ 150 ms; result record with assumptions |
+| `benches/speed/waits.py` | Speed | 182 | `test_latency.py`'s worker-importable side: its ops (a 1 s-import op, CPU spinners, gated calls that note pid and TMPDIR, an env-package op), a hand-made offline wheel, the `python -c` scripts (big-store build and open, cold first row, a client in `wait()`), `/proc` state and ancestry, and pollers that time a condition |
 
 ## MVP 1 — Local core
 
@@ -517,7 +518,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_slow_follower_holds_the_output_within_its_edge_credit` (O-D5) — a follower that reads nothing holds the writer within its edge's credit; once it reads, every row reaches it live.
 - `a_follower_set_after_rows_went_out_gets_no_edge` (O-D5) — a follower that joins after rows were pushed missed them: no edge opens to it (it is relet from the store).
 
-`crates/fg-node/src/tests/procs.rs` — **304 lines**
+`crates/fg-node/src/tests/procs.rs` — **314 lines**
 - `idle_workers_never_hold_the_node_past_its_cap` — with a cap of 2 and workers of four launches that never reuse each other, at most 2 stay alive: a new worker first stops the oldest idle one; three held at once all run (no call is refused), and once given back the extra one exits.
 - `workers_idle_in_stage_slots_count_against_the_cap` — calls one at a time on a stage of two slots use one worker; stages of four launches, each holding its slot's worker between calls, keep at most the cap of 2 alive: a new worker stops the oldest one idle in its slot, never one with a call open, and that slot's next call starts another; workers started in the background that never got a call are stopped the same way.
 - `idle_workers_exit_with_no_lease_and_one_process_keeps_one_cap` — a worker idle past `idle` exits though no lease ends; the nodes of one process (embedded projects) share one cap: past it, the oldest idle workers of any node exit, on the tick and before a node starts a new worker.
@@ -527,7 +528,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_pooled_worker_serves_another_bundle_named_on_each_call` — launches differing only in their bundle share an idle worker, and each call it gets names the new job's bundle (`Call.bundle`).
 - `live_scaling_grows_slots_and_drains_the_newest` (MVP 5) — after `scale(w, 4)` a stage's next calls start the missing workers; after `scale(w, 1)` the newest drain and stop once they hold no call.
 - `starting_slots_start_their_workers_in_the_background` — `Slots::starting` returns before its workers start, so the lease reads its input meanwhile; `release` waits for the starts and gives the workers back.
-- `a_second_call_at_once_starts_a_worker_of_its_own` — with one slot's worker starting, a second call meanwhile takes a cold slot and starts its own worker rather than queueing behind the first (a cold lease's workers started one at a time).
+- `a_second_call_at_once_starts_a_worker_of_its_own` — while the first slot's worker is still starting (its call holds the slot), a second call takes a cold slot and starts its own worker within the deadline instead of waiting for the first start (a cold lease's workers started one at a time).
 
 `crates/fg-py/src/tests/errors.rs` — **21 lines**
 - `native_errors_map_to_python_exceptions` — table: RecipeConflict, VersionGone, PermissionDenied, PlanningError (a `ValueError` subclass), NotFound → `KeyError`, otherwise FieldgraphError.
@@ -612,10 +613,11 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `fg_token_create_and_revoke_validate_grants` — invalid client/node/owner combinations fail in the handler.
 - `fg_node_check_exits_1_when_dependencies_are_missing` — a missing dependency is listed and gives exit 1.
 
-### MVP 2 · Integration, Rust — 328 lines, 10 tests
+### MVP 2 · Integration, Rust — 344 lines, 11 tests
 
-`crates/fg-link/tests/tcp.rs` — **119 lines**
+`crates/fg-link/tests/tcp.rs` — **135 lines**
 - `tls_stream_loses_nothing_when_its_end_arrives_first` — a TLS link whose sender closes right after 20,000 rows delivers every row.
+- `messages_larger_than_a_chunk_cross_the_stripes_whole` — 2 MiB messages, cut into chunks over the link's stripes, arrive whole and in order.
 - `dial_falls_back_to_relay` — with the direct route blocked, the stream goes through the coordinator relay with the same semantics.
 - `peer_token_is_the_certificate_else_the_hello` — the listener's peer token is the client certificate's CN, else the `FG_TOKEN` the hello carries, else none.
 
@@ -633,14 +635,15 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `postgres_keeps_every_row_of_5000_concurrent_appends` — no lost or duplicated rows.
 - `both_backends_answer_records_alike` — the same record operations (put, rows, a filtered delete, chains, system tables) give equal rows on SQLite and Postgres.
 
-### MVP 2 · Unit, Rust — 931 lines, 21 tests
+### MVP 2 · Unit, Rust — 946 lines, 22 tests
 
 `crates/fg-logic/src/tests/fence.rs` — **55 lines**
 - `fence_cascades_only_through_block_producers` (§4 #7) — a `[block, i]` consumer with a dep beyond the frontier is fenced; a consumer of a re-addressable producer is not.
 - `cascade_is_the_least_fixed_point` — chained gens are fenced exactly to closure.
 
-`crates/fg-link/src/tests/carrier_tcp.rs` — **21 lines**
-- `socket_options_follow_link_kind` — loopback 2/2/4 with a 10 s user timeout, remote 10/5/4 with 30 s.
+`crates/fg-link/src/tests/carrier_tcp.rs` — **36 lines**
+- `socket_options_follow_link_kind` — loopback 2/2/4 with a 10 s user timeout, remote 10/5/4 with 30 s; at most one chunk unsent (`TCP_NOTSENT_LOWAT`).
+- `stripes_chunks_join_in_seq_order_until_a_stripe_fails` — chunks arriving out of order are read in seq order, and a stripe's failure ends the link.
 
 `crates/fg-store/src/tests/auth.rs` — **68 lines**
 - `grant_matrix` — table: client, node and owner tokens × org × resource (SQL, job, table write, actor) → allow or deny.
@@ -1181,7 +1184,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `examples_and_skill_snippets_run_as_written` — every file in `examples/` and every code block in `skills/fieldgraph` runs against a fresh store.
 - `examples_and_skill_snippets_are_found` — a checkout without `examples/*.py`, `SKILL.md` or skill snippets fails (REVIEW #7).
 
-### MVP 5 · Integration, Rust — 254 lines, 6 tests
+### MVP 5 · Integration, Rust — 274 lines, 7 tests
 
 `crates/fg-embed/tests/maintenance.rs` — **221 lines**
 - `compaction_swaps_files_and_remaps_entries_in_one_txn` (§4 #43) — `_id`, cache, blob and `index=` entries hit through the new files in the same version; no entry points at a removed file.
@@ -1191,9 +1194,10 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 `crates/fg-store/tests/gc_memory.rs` — **67 lines** (its own binary: the process peak is the test's)
 - `gc_live_sets_stream_without_an_in_memory_set` — GC over 10M blob cells named by hash only peaks under 48 MiB, O(runs × page): the hashes are located a chunk at a time (one set of even their 16-byte keys takes over 150 MiB).
 
-`crates/fg-store/tests/ownership.rs` — **96 lines** (`FaultStore` and `FakeClock`)
-- `store_lease_by_conditional_put` — table: acquire, renew every 10 s, stop committing at TTL − 5 s, an expired lease taken over, a heartbeat failure, a stale writer refused, clean release; the heartbeat returns once commits must stop.
+`crates/fg-store/tests/ownership.rs` — **116 lines** (`FaultStore` and `FakeClock`)
+- `store_lease_by_conditional_put` — table: acquire, renew every 10 s by one conditional PUT and no other request, stop committing at TTL − 5 s, an expired lease taken over, a heartbeat failure, a stale writer refused, clean release; the heartbeat returns once commits must stop.
 - `snapshot_holds_no_write_lock_during_upload` — commits proceed while a blocked snapshot upload is in flight.
+- `an_idle_catalog_is_snapshotted_once` — a snapshot tick after no commit makes no request; the next commit is snapshotted at the next seq.
 - `a_forced_takeover_stops_the_old_holder_without_conditional_writes` — on a local-disk store the displaced holder's next renewal reads the lock and is refused.
 
 ### MVP 5 · Unit, Rust — 922 lines, 21 tests
@@ -1311,12 +1315,12 @@ Helper growth, counted here:
 - Either way the total is over the 15,000 cap, so the owner sets the cap.
 - The shared-helper table and the MVP 1 unit and MVP 2 integration headers carry these figures. The Summary table, the per-crate table and the Rules line ("15,067 lines … 35 lines of headroom") are not updated yet; the owner updates them with the cap. The Checks bullet "15,067 is under the 15,000 cap" was already false before this change.
 
-## Speed suite (MVP 2 onward) — 585 lines, 15 tests
+## Speed suite (MVP 2 onward) — 596 lines, 15 tests
 
 Per [benchmarks.md](benchmarks.md) and [requests.md](requests.md). Each check measures its floor in the same run (raw TCP through the proxy, raw PUT, memcpy). Its plain-script baseline comes from `baselines.py`. A check asserts the ratio, ≥ 75–80%, and stores the result with its assumptions. Every check runs at 0 ms and at 150 ms per hop. Opt-in only: `-m speed`.
 
-`benches/speed/test_link.py` — **147 lines** (MVP 2)
-- `link_reaches_line_rate_at_150ms` — TCP+TLS Link at 0% and 1% netem loss reaches ≥ 80% of raw TCP and of the old `Pipe` figure (risk 2).
+`benches/speed/test_link.py` — **158 lines** (MVP 2)
+- `link_reaches_line_rate_at_150ms` — TCP+TLS Link at 0% and 1% netem loss reaches ≥ 80% of raw TCP and of the old `Pipe` figure (risk 2): a cluster client's read of 64 MiB against raw TCP of the same bytes on one connection and on 16 (the old `Pipe` striped a bulk read, one connection per 3 MiB of its window).
 - `shared_memory_link_reaches_memcpy_floor` — unix+memfd moves Arrow batches at ≥ 80% of memcpy.
 
 `benches/speed/test_rtt.py` — **91 lines** (MVP 2)
@@ -1352,7 +1356,7 @@ Per [benchmarks.md](benchmarks.md) and [requests.md](requests.md). Each check me
 
 What a user feels, measured on the release build, each against a floor taken in the same run. Latency floors are a plain script doing the same work (process start, import, call, Lance write) plus the round trips [requests.md](requests.md) lists × the link RTT; checks pass at ≥ 75% of the floor (wall time ≤ floor / 0.75). "Flat" means the 1M-row figure is ≤ 1.2× the 10k-row figure (plus 1 RTT), so cost follows the change, not the table.
 
-`benches/speed/test_latency.py` — **0 lines** (MVP 2)
+`benches/speed/test_latency.py` — **367 lines** (MVP 2)
 - `import_and_open_a_big_store` — `import fieldgraph` + `fg.project()` + `fg.tables` over a store of 10k tables and 100k versions: within the floor of `import pyarrow, lance` + one catalog read, and flat against a store of 10 tables.
 - `first_row_cold` — `p.run` until the first output row is visible to `p.sql`, with no worker running and an op importing a 1 s module: ≤ floor / 0.75, the floor being a fresh `python -c` that imports and calls it once.
 - `first_row_warm` — the same with warm workers: ≤ floor / 0.75 over a warm plain call, at 0 ms and 150 ms.
@@ -1363,7 +1367,7 @@ What a user feels, measured on the release build, each against a floor taken in 
 - `first_run_of_a_new_environment` — an op needing a package not yet in the uv cache: the first run's environment setup is ≤ `uv pip install` of it / 0.75; a second project with the same lock reuses it in ≤ 1 s.
 - `a_joining_node_takes_its_first_lease_quickly` — cluster: a node started while a job waits gets its first lease within one commit interval + 1 RTT after it connects.
 
-`benches/speed/test_incremental.py` — **0 lines** (MVP 3)
+`benches/speed/test_incremental.py` — **346 lines** (MVP 3)
 - `one_changed_row_over_1m_is_flat` — 1M rows computed; update 1 row and rerun: 1 call, and wall time, bytes read and peak RSS flat against the same at 10k rows.
 - `one_deleted_row_over_1m_is_flat` — the same for deleting 1 row: no calls, and flat.
 - `one_appended_row_over_1m_is_flat` — the same for appending 1 row: 1 call, and flat.
@@ -1371,6 +1375,8 @@ What a user feels, measured on the release build, each against a floor taken in 
 - `an_edited_op_reruns_only_itself_and_what_it_changed` — edit one op of a 3-op chain over 100k rows so its output is unchanged: only it reruns; edit it so its output changes: it and its descendants rerun, nothing upstream.
 - `unchanged_rerun_over_1m_is_flat` — no change, rerun: 0 calls, 0 store writes, and wall time flat (≤ 1.2× the 10k figure + 1 RTT).
 - `a_lost_node_redoes_only_its_unfinished_calls` — cluster, 100k rows over 2 nodes, one killed mid-job: total calls ≤ rows + the lost node's in-flight calls, and wall time ≤ the run without loss × 1.5.
+
+`benches/speed/test_incremental_many.py` — **230 lines** (MVP 3)
 - `many_small_appends_stay_fast` — 10k one-row appends: p99 append latency ≤ 2 × p50, then a full `ORDER BY _pos` scan and an aggregate within 2× of the same rows appended in one call (fragments compacted).
 - `many_concurrent_jobs` — 100 jobs over distinct tables submitted at once: all succeed, total throughput ≥ 75% of one job over all rows, the longest job ≤ 3× the median, and coordinator RSS flat against 10 jobs.
 - `a_graph_of_1000_ops_plans_fast` — 1000 ops in a chain/fan: definition plus `p.run` to first lease ≤ 1 s, and an unchanged rerun ≤ 1 s.
@@ -1386,21 +1392,19 @@ What a user feels, measured on the release build, each against a floor taken in 
 
 ## Robustness: messy failures — 6 tests
 
-`tests/test_messy_failures.py` — **362 lines** (MVP 5)
+`tests/test_messy_failures.py` — **366 lines** (MVP 5)
 - `a_hung_worker_is_timed_out_and_its_rows_retried` — an op that hangs forever on one row with `timeout=`: the call is killed at the timeout, the other rows of its batch succeed, the hung row is failed with a timeout error, and the job ends.
 - `a_worker_killed_mid_batch_retries_only_its_batch` — SIGKILL and a segfault (`ctypes.string_at(0)`) in the middle of a batch: the batch is retried on a fresh worker, every row ends exactly once, and only the dead worker's rows rerun.
-- `a_full_disk_fails_loudly_and_recovers` — the temp dir and then the store on a small full tmpfs: the job fails naming the path and ENOSPC, nothing is half-committed, and after space is freed a rerun succeeds with the same values.
+- `a_full_disk_fails_loudly_and_recovers` — the temp dir and then the store on a small full tmpfs: the job fails naming the path and ENOSPC, nothing is half-committed (no `y` cell, or no `y` column when its definition could not commit either), and after space is freed a rerun succeeds with the same values.
 - `s3_throttling_slows_but_never_fails` — the S3 fake answers 30% of requests with `503 SlowDown` and adds 500 ms to others: the job succeeds with the same values, and retries back off (no request storm: requests ≤ 2× the unthrottled count).
 - `two_clients_running_the_same_job_do_the_work_once` — two processes call `p.run(t.y)` on one store at the same time: both see `succeeded` and the same values, and every row's op ran exactly once.
-- `a_coordinator_killed_mid_commit_loses_at_most_one_round` — cluster: the server killed during a round commit, then restarted: the job resumes, values equal a clean run, and calls redone ≤ one round's worth.
+- `a_coordinator_killed_mid_commit_reruns_only_uncommitted_calls` — cluster: the server killed during a round commit, then restarted with its nodes: the restart fails the job and the client resubmits it (core-model.md §3 step 7), values equal a clean run, rows committed before the kill never rerun, and the calls redone are at most the calls the killed job began that no committed round holds.
 
-## Request matrix (every shape, embed and cluster) — 36 tests
+## Request matrix (every shape, embed and cluster) — 38 tests
 
 Each test runs the shape once on a small input and asserts the count of client→coordinator requests, coordinator→store requests and network round trips equals the minimum stated for that shape in [requests.md](requests.md) (a plain-script baseline where requests.md gives one). One parametrized function per mode; each shape is one planned test.
 
-`tests/test_requests_matrix.py` — **387 lines**
-- `requests_scale_with_rounds_not_rows` — every shape, embed and cluster, at n and 10n rows (n = the matrix's small input × 100): store requests grow only by what requests.md allows per extra round (fragments, manifests, records), never per row or per call; client→coordinator requests stay equal; and the sequential round trips on the critical path (the longest chain of dependent requests, as `sequential` computes it) stay equal. A reply or call that waits on a store write, or rounds that commit one after another while calls wait, fails here.
-- `round_trips_at_150ms_scale_with_rounds_not_rows` — the same two sizes with the store link at 150 ms: wall time at 10n minus wall time at n ≤ (the extra rounds' requests.md round trips) × 150 ms + the 0 ms difference × 1.2.
+`tests/test_requests_matrix.py` — **399 lines**
 - `requests_row_embed` — 1→1 op, embed mode: request and round-trip counts equal the requests.md minimum.
 - `requests_row_cluster` — 1→1 op, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
 - `requests_expand_embed` — 1→N op, embed mode: request and round-trip counts equal the requests.md minimum.
@@ -1437,6 +1441,10 @@ Each test runs the shape once on a small input and asserts the count of client�
 - `requests_batch_cluster` — Batch with OOM split, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
 - `requests_blobs_embed` — Path blobs and range reads, embed mode: request and round-trip counts equal the requests.md minimum.
 - `requests_blobs_cluster` — Path blobs and range reads, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
+
+`tests/test_requests_scale.py` — **148 lines** (each shape and mode a parametrized case, one fresh store per size)
+- `requests_scale_with_rounds_not_rows` — every shape, embed and cluster, at n and 10n rows (n = the matrix's small input × 100): store requests grow only by what requests.md allows per extra round (fragments, manifests, records), never per row or per call; client→coordinator requests stay equal; and the sequential round trips on the critical path (the longest chain of dependent requests, as `sequential` computes it) stay equal. A reply or call that waits on a store write, or rounds that commit one after another while calls wait, fails here.
+- `round_trips_at_150ms_scale_with_rounds_not_rows` — the same two sizes with the store link at 150 ms: wall time at 10n minus wall time at n ≤ (the extra rounds' requests.md round trips) × 150 ms + the 0 ms difference × 1.2.
 
 ## Speed matrix (every shape) — 73 tests
 
@@ -1774,9 +1782,9 @@ Tests and lines per MVP and level. The lines are the file budgets above. Python 
 | 2. Cluster | 55 · 1,265 | 10 · 328 | — | 20 · 907 | 7 · 335 | 92 · 2,835 |
 | 3. All op shapes | 69 · 1,313 | 8 · 390 | 5 · 120 | 27 · 937 | 3 · 90 | 112 · 2,850 |
 | 4. Continuous | 42 · 1,020 | 4 · 160 | 1 · 50 | 11 · 303 | 3 · 70 | 61 · 1,603 |
-| 5. Operations | 36 · 855 | 6 · 254 | — | 17 · 876 | 3 · 80 | 62 · 2,065 |
+| 5. Operations | 36 · 855 | 7 · 274 | — | 17 · 876 | 3 · 80 | 63 · 2,085 |
 | Shared helpers | 225 | 200 (`fg-testkit`) | 40 | (in `fg-testkit`) | 120 | 585 |
-| **Total** | **261 · 6,013** | **41 · 1,947** | **22 · 690** | **162 · 5,788** | **16 · 695** | **502 · 15,237** |
+| **Total** | **261 · 6,013** | **42 · 1,967** | **22 · 690** | **162 · 5,788** | **16 · 695** | **503 · 15,257** |
 
 Cells read "tests · lines". The helper row has lines only.
 

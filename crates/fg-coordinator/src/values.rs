@@ -64,9 +64,8 @@ pub(crate) enum Stored {
     Blob(String, [u8; 16]),
 }
 
-/// `graph` with each committed value its ops take in place (`later` grants a consumer once its
-/// value committed): a `Value` argument becomes a constant (`put`), and its key enters the op's
-/// constants, so cell keys and recipes depend on the value read. One not committed stays.
+/// `graph` with each committed value its ops take as a constant (`put`) whose key enters the op's
+/// constants; one not committed stays.
 pub(crate) async fn with_values(s: &crate::Shared, graph: &GraphSpec) -> Result<GraphSpec> {
     let mut stored = BTreeMap::new();
     for n in graph.nodes.values() {
@@ -103,10 +102,9 @@ pub(crate) async fn with_values(s: &crate::Shared, graph: &GraphSpec) -> Result<
     Ok(g)
 }
 
-/// `p` with the value in `stored` it takes as a constant; `read`: the key of each. An inline value
-/// is the column its field path selects, keyed by content; a blob value is its blob's address with
-/// the field path (`formats::VALUE`) for the node to follow, keyed by the blob's hash and the path:
-/// it is never copied into a lease.
+/// `p` with its value from `stored` as a constant; `read` gets each key. An inline value is the column
+/// its path selects, keyed by content; a blob value its address and path (`formats::VALUE`), keyed by
+/// hash and path, never copied into a lease.
 pub(crate) fn put(p: &mut Param, stored: &BTreeMap<String, Stored>, read: &mut Vec<Key>) -> Result<()> {
     use arrow_array::{FixedSizeBinaryArray, StringArray, StructArray, cast::AsArray};
     let (value, fields) = match p {

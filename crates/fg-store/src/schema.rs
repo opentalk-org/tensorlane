@@ -69,9 +69,8 @@ pub fn widen(column: &str, a: &DataType, b: &DataType) -> Result<DataType> {
     })
 }
 
-/// The columns of one round's parts so far, `before`, with a part's `schema`: cell runs of a column
-/// may hold an int and a float, as a literal's rows may (readers widen them, `interleave`); a
-/// fragment column (`fragments`) keeps its type, so it only fills `Null`s. Fails naming the column.
+/// The round's columns so far, `before`, with a part's `schema`: cell runs may mix int and float
+/// (`interleave`); a fragment column keeps its type and only fills `Null`s. Fails naming the column.
 pub fn merged(
     before: &Schema,
     schema: &Schema,
@@ -112,8 +111,7 @@ pub fn cast(column: &str, values: &dyn Array, to: &DataType) -> Result<ArrayRef>
     })
 }
 
-/// The rows `picks` (`(array, row)`) of `arrays`, read as `to`, or else as the type they widen to:
-/// cells of one column written in several calls or rounds may hold an int and a float.
+/// The rows `picks` (`(array, row)`) of `arrays`, read as `to` or the type they widen to.
 pub fn interleave(
     column: &str,
     arrays: &[&dyn Array],
@@ -132,8 +130,7 @@ pub fn interleave(
     Ok(interleave(&cast.iter().map(|a| a.as_ref()).collect::<Vec<_>>(), picks)?)
 }
 
-/// `t` in the form `DataType::from_str` parses: its fields' metadata (the codec's tags) dropped,
-/// as part messages and catalog rows carry a column type.
+/// `t` as `DataType::from_str` parses it, field metadata dropped.
 pub fn type_name(t: &DataType) -> String {
     fn bare(t: &DataType) -> DataType {
         let field = |f: &Arc<Field>| Arc::new(Field::new(f.name(), bare(f.data_type()), f.is_nullable()));
@@ -149,8 +146,7 @@ pub fn type_name(t: &DataType) -> String {
     bare(t).to_string()
 }
 
-/// A column's type as a part message and `files.value_type` carry it: its Arrow field as JSON,
-/// codec tags (`fg` field metadata) kept at every depth.
+/// A column's type as parts and `files.value_type` carry it: its field as JSON, `fg` tags kept.
 pub fn field_text(f: &Field) -> String {
     serde_json::to_string(f).expect("fields serialize")
 }
@@ -163,9 +159,8 @@ pub fn field_of(column: &str, text: Option<&str>) -> Result<Field> {
     Ok(f.with_name(column))
 }
 
-/// `schema` with the field of `c` (a fragment's column) given `c`'s type when that type widens the
-/// stored one: a new field (Lance maps data files by field id), so every fragment holding the old
-/// one must be among `replaced` (`compact::rewrite_all`). Another type than the stored one fails.
+/// `schema` with `c`'s field retyped when its type widens the stored one: a new field id, so every
+/// fragment holding the old one must be `replaced` (`compact::rewrite_all`). Other types fail.
 pub(crate) fn retyped(
     mut schema: lance::datatypes::Schema,
     c: &arrow_schema::Field,
@@ -228,8 +223,7 @@ fn fresh_ids(f: &mut lance::datatypes::Field, parent: i32, next: &mut i32) {
     }
 }
 
-/// The Arrow schema of `t`'s fragments at its head (`_id`, `_pos`, `__fg_h`, input columns), from
-/// the cached head manifest; `None` before its first version.
+/// The Arrow schema of `t`'s fragments at its head, from the cached manifest; `None` before a version.
 pub async fn fragment_schema(
     store: &crate::objstore::Store,
     catalog: &crate::catalog::Catalog,

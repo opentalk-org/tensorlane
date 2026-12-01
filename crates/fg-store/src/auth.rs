@@ -1,13 +1,9 @@
-//! Tokens and grants. A token is a catalog row (`fleet::Token`) holding the SHA-256 of its secret;
-//! the client presents `<id>.<secret>`. `open` turns a live token into a `Grant`, and `authorize`
-//! decides each access from the grant alone:
-//!
+//! Tokens and grants. A token row (`fleet::Token`) holds its secret's SHA-256; clients present
+//! `<id>.<secret>`. `open` makes a live token a `Grant`; `authorize` decides each access from it:
 //! - owner tokens may do anything;
-//! - client tokens act inside their organization (no organization: every one): SQL, jobs, blobs
-//!   and actors, plus reads of tables shared with their organization or `public`; they write a
-//!   table only when no other token owns it;
-//! - node tokens run work of their organization (no organization: every one) on the hosts they
-//!   list, limited to the ops and variables of their policy, and fetch blobs for it.
+//! - client tokens act in their org (none: every one) on SQL, jobs, blobs and actors, read tables
+//!   shared with it or `public`, and write a table no other token owns;
+//! - node tokens run their org's work on their hosts, within their policy, and fetch its blobs.
 //!
 //! A TLS certificate names the token it was issued to, so it is refused under any other token.
 

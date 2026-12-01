@@ -278,7 +278,10 @@ pub(crate) async fn commit_round(
     let none = fg_store::tables::Bases::new();
     let (round, edited, mine, mut staged) =
         stage_round(store, catalog, blocks, changes, record, tables, &none).await?;
-    let done = async { staged.land(store).await.and(staged.record(store, catalog).await) };
+    let done = async {
+        futures::try_join!(staged.land(store), fg_store::objstore::landed())?; // an edit's files ‖ manifests
+        staged.record(store, catalog).await
+    };
     match done.await {
         Ok(()) => {
             blocks.unrecorded.lock().await.made.retain(|t, _| !changes.iter().any(|c| c.table == *t));

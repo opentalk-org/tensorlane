@@ -378,6 +378,33 @@ impl Intake {
         Some(n)
     }
 
+    /// HGDBG (temporary).
+    pub(crate) fn hgdbg(&self) -> String {
+        let mut out = String::new();
+        for (id, g) in &self.gens {
+            out += &format!(
+                "gen {id:?} job {:?} fenced {} last {:?} finals {:?} in_round {} group {:?}\n",
+                g.job, g.fenced, g.last, g.finals, g.in_round, g.group
+            );
+            for (t, s) in &g.streams {
+                let unmet = |p: &Pending| -> Vec<FileId> {
+                    p.part.deps.iter().filter(|d| !self.is_committed(**d)).copied().collect()
+                };
+                let first = s.pending.first().map(|p| (p.part.seq, unmet(p), p.part.pending.clone()));
+                out += &format!(
+                    "  t {t:?} committed {} received {} last {:?} pending {} first {:?} holds {}\n",
+                    s.committed,
+                    s.received,
+                    s.last,
+                    s.pending.len(),
+                    first,
+                    self.holds((*id, *t))
+                );
+            }
+        }
+        out
+    }
+
     /// Bytes of the files `g_id`'s uncommitted parts write.
     pub(crate) fn pending_bytes(&self, g_id: GenId) -> u64 {
         let streams = self.gens.get(&g_id).into_iter().flat_map(|g| g.streams.values());

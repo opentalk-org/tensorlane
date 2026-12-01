@@ -65,6 +65,22 @@ async fn tls_stream_loses_nothing_when_its_end_arrives_first() {
 }
 
 #[tokio::test]
+async fn messages_larger_than_a_chunk_cross_the_stripes_whole() {
+    let (a, b) = connect().await;
+    let tx = a.open("rpc/big").await.unwrap();
+    let parts = || (0..6).map(|i| (i << 20..(i << 20) + (1 << 18)).collect::<Vec<i64>>());
+    let send = async {
+        for part in parts() {
+            tx.send(batch(part)).await.unwrap(); // 2 MiB: eight chunks
+        }
+        tx.close().await;
+    };
+    let receive = async { values(&b.accept().await.unwrap()).await };
+    let ((), got) = tokio::join!(send, receive);
+    assert_eq!(got, parts().flatten().collect::<Vec<_>>(), "every byte once, in order");
+}
+
+#[tokio::test]
 async fn dial_falls_back_to_relay() {
     // The node's port is closed to the client; the coordinator links reach both.
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

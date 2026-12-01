@@ -1,6 +1,5 @@
-//! The SQL functions and rewrites DataFusion lacks: `map_concat`, JSON `->` and `->>` on string
-//! columns (`datafusion-functions-json`'s text-typed `json_get_json` and `json_as_text`, not its
-//! union-typed `json_get`, so clients read text), and `x IN (subquery)` outside a filter.
+//! SQL functions DataFusion lacks: `map_concat`, text-typed JSON `->`/`->>` on strings
+//! (`json_get_json`, `json_as_text`), and `x IN (subquery)` outside a filter.
 
 use crate::Ctx;
 use arrow_array::{Array, ArrayRef, MapArray, StructArray, cast::AsArray};
@@ -104,9 +103,8 @@ impl ExprPlanner for JsonArrows {
     }
 }
 
-/// DataFusion plans `x IN (subquery)` only as a filter's join. In a projection (`CASE WHEN x IN
-/// (...)`), an uncorrelated one becomes `array_has((SELECT array_agg(c) FROM ...), x)`, a scalar
-/// subquery DataFusion joins once.
+/// DataFusion plans `x IN (subquery)` only in filters; elsewhere an uncorrelated one becomes
+/// `array_has((SELECT array_agg(c) FROM ...), x)`, joined once.
 #[derive(Debug)]
 struct InListOfSubquery;
 

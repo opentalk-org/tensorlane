@@ -130,16 +130,12 @@ impl CellRun {
     }
 }
 
-/// Whether a struct is a blob cell, `struct<hash: utf8, name: utf8, at: fixed_size_binary(16)>`
-/// (O-D3): the content hash, the file name it was made from, and where it is stored. Keys cover
-/// every field but `at`.
+/// Whether a struct is a blob cell `struct<hash: utf8, name: utf8, at: fixed_size_binary(16)>`
+/// (O-D3): content hash, source file name, location. Keys cover every field but `at`.
 pub fn is_blob(fields: &arrow_schema::Fields) -> bool {
     let (utf8, at) = (DataType::Utf8, DataType::FixedSizeBinary(16));
-    fields.iter().map(|f| (f.name().as_str(), f.data_type())).eq([
-        ("hash", &utf8),
-        ("name", &utf8),
-        ("at", &at),
-    ])
+    let blob = [("hash", &utf8), ("name", &utf8), ("at", &at)];
+    fields.iter().map(|f| (f.name().as_str(), f.data_type())).eq(blob)
 }
 
 /// A blob column's `at` (O-D3): pack id u32 LE ‖ offset u48 LE ‖ length u48 LE.
@@ -234,8 +230,7 @@ fn mix(x: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// The Bloom block of `key` among `blocks`, and the 8 bits (one per byte) it sets there. Keys
-/// are remixed because `index=` keys start with an order-preserving prefix.
+/// `key`'s Bloom block and its 8 bits, remixed: `index=` keys start with an order-preserving prefix.
 fn bloom_bits(key: &Key, blocks: u32) -> (usize, [u8; 8]) {
     let h = mix(u64_at(&key.0, 0) ^ mix(u64_at(&key.0, 8)));
     (((h as u128 * blocks as u128) >> 64) as usize, mix(h).to_le_bytes())
@@ -250,8 +245,7 @@ pub fn encode<P: Payload>(entries: &[(Key, P)]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Encodes a run streaming: `push` returns each full page once the next one starts, padded;
-/// `finish` returns the last page and the rest. The Bloom filter is sized for `most` entries.
+/// Streams a run: `push` returns each full padded page, `finish` the rest; Bloom sized for `most`.
 pub struct Encoder {
     entry: usize,
     last: Option<Key>,

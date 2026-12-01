@@ -18,10 +18,8 @@ pub mod wire;
 pub use config::{Config, Mode};
 pub use formats::Loc;
 
-/// What callers branch on: the user's mistake, a missing name, memory, a retryable fault, a
-/// permanent fault, bytes that do not decode, a refused plan, a recipe conflict, a collected
-/// version or a denied access. Python sees `Plan` as `PlanningError`, `Conflict` as
-/// `RecipeConflict`, `Gone` as `VersionGone`, `Denied` as `PermissionDenied`.
+/// What callers branch on. Python sees `Plan` as `PlanningError`, `Conflict` as `RecipeConflict`,
+/// `Gone` as `VersionGone`, `Denied` as `PermissionDenied`.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("{0}")]
@@ -75,9 +73,8 @@ kinds!(Invalid, NotFound, Oom, Transient, Failed, Corrupt, Plan, Conflict, Gone,
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// `message` as a user reads it: no internal columns (`__fg_*`, `_pos`) in a "Valid fields are"
-/// list, no source paths, no Rust error-kind prefixes. Every error leaving the runtime passes here
-/// once (`Error::failure`, the Python client).
+/// `message` without internal columns (`__fg_*`, `_pos`) in "Valid fields are", source paths or
+/// Rust error-kind prefixes. Every error leaving the runtime passes here once.
 pub fn user_text(message: &str) -> String {
     const LIST: &str = "Valid fields are ";
     let (mut out, mut rest) = (String::new(), message);

@@ -1,6 +1,7 @@
 //! A node's disk under the store: `Local`, the `ObjectStore` layer that keeps each upload of a
 //! `disk_cache=` table whole in its `DiskCache` and serves later reads of that file from disk, and
-//! reads small files whole by one GET (`read_whole`).
+//! reads small files whole by one GET (`read_whole`) or from memory when this process wrote them
+//! (`hold`).
 
 pub use crate::diskcache::DiskCache;
 use crate::diskcache::Partial;
@@ -27,6 +28,8 @@ pub(crate) struct Local {
     /// The newest `WHOLES` small files read whole by one GET (`read_whole`): each serves every
     /// range of its file, so Lance's dependent tail, metadata and page reads cost one round trip.
     wholes: Arc<Mutex<std::collections::VecDeque<(Path, Whole)>>>,
+    /// The files whose deferred PUT is in flight (`stage::defer`): reads are served from here.
+    landing: Arc<Mutex<std::collections::HashMap<Path, Bytes>>>,
 }
 
 type Whole = futures::future::Shared<futures::future::BoxFuture<'static, std::result::Result<Bytes, String>>>;
@@ -34,14 +37,14 @@ const WHOLES: usize = 64;
 
 impl Local {
     pub(crate) fn new(remote: Arc<dyn ObjectStore>) -> Local {
-        Local { remote, cache: Arc::default(), kept: Arc::default(), wholes: Arc::default() }
+        let (cache, kept, wholes, landing) = Default::default();
+        Local { remote, cache, kept, wholes, landing }
     }
 
-    /// Reads the file at `at` whole by one GET once a reader asks for any of it, unless the disk
-    /// cache holds it.
+    /// Reads the file at `at` whole by one GET, starting now (beside the manifest read a reader
+    /// makes first), unless the disk cache or memory holds it.
     pub(crate) fn read_whole(&self, at: &Path) {
-        let mut wholes = self.wholes.lock().unwrap();
-        if self.held(at).is_some() || wholes.iter().any(|w| &w.0 == at) {
+        if self.held(at).is_some() || self.wholes.lock().unwrap().iter().any(|w| &w.0 == at) {
             return;
         }
         let (remote, path) = (self.remote.clone(), at.clone());
@@ -50,14 +53,38 @@ impl Local {
             got.map_err(|e| e.to_string())?.bytes().await.map_err(|e| e.to_string())
         };
         let read = futures::FutureExt::shared(futures::FutureExt::boxed(read));
+        tokio::spawn(read.clone());
+        self.remember(at, read);
+    }
+
+    fn remember(&self, at: &Path, whole: Whole) {
+        let mut wholes = self.wholes.lock().unwrap();
+        wholes.retain(|w| &w.0 != at);
         if wholes.len() == WHOLES {
             wholes.pop_front();
         }
-        wholes.push_back((at.clone(), read));
+        wholes.push_back((at.clone(), whole));
     }
 
-    /// The bytes of `at` read whole, if `read_whole` named it; a failed read is forgotten.
+    /// Serves reads of `at`, this process's upload, from `bytes`: from `landing` until `landed`,
+    /// then among the newest `WHOLES` files.
+    pub(crate) fn hold(&self, at: &Path, bytes: Bytes) {
+        self.landing.lock().unwrap().insert(at.clone(), bytes.clone());
+        let ready = futures::future::ready(Ok(bytes));
+        self.remember(at, futures::FutureExt::shared(futures::FutureExt::boxed(ready)));
+    }
+
+    pub(crate) fn landed(&self, at: &Path) {
+        self.landing.lock().unwrap().remove(at);
+    }
+
+    /// The bytes of `at` held or read whole, if `hold` or `read_whole` named it; a failed read is
+    /// forgotten.
     async fn whole_of(&self, at: &Path) -> Option<Bytes> {
+        let landing = self.landing.lock().unwrap().get(at).cloned();
+        if landing.is_some() {
+            return landing;
+        }
         let read = self.wholes.lock().unwrap().iter().find(|w| &w.0 == at).map(|w| w.1.clone())?;
         let got = read.await.ok();
         if got.is_none() {

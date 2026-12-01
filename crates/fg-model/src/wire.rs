@@ -53,9 +53,8 @@ pub enum Msg {
     Reply(Reply),
     /// A publish part, node to coordinator; its failure records are the body.
     Part(Box<Part>),
-    /// Coordinator to writer: the stream's parts up to `seq` are committed; `ids` and `blocks`
-    /// refill the gen's file-id and position blocks (empty for none). One Ack per round and lease:
-    /// `siblings` are the lease's other streams the round committed, each up to its seq.
+    /// Parts up to `seq` are committed; `ids`/`blocks` refill the gen's id and position blocks. One
+    /// Ack per round and lease: `siblings` are its other streams the round committed, up to a seq.
     Ack {
         seq: u64,
         ids: Range<u64>,
@@ -96,8 +95,7 @@ pub enum Msg {
     Ids(Ids),
     /// On `node`: run `fg cache gc` (temp dirs, env dirs and bundles nothing holds).
     Gc,
-    /// Worker to node, in a call of several rows: the rows from this one on are not the call's,
-    /// the worker never starts them (it gave them up behind a slow row).
+    /// Worker to node: it gave up the call's rows from this one on, behind a slow row.
     Gave(u64),
 }
 
@@ -113,8 +111,7 @@ pub enum Mark {
     Hits(Hits),
 }
 
-/// The rows of `column` a writer took from cache `run`: each row's position and its row in the run.
-/// A reader holding those rows reads their values from the run (contracts §8.34).
+/// Rows of `column` a writer took from cache `run`, as (position, run row) (contracts §8.34).
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Hits {
     pub column: String,
@@ -227,12 +224,10 @@ pub struct Yield {
     pub body: RecordBatch,
 }
 
-/// Body `[state: large_binary]`: the codec bytes of the state after the last yield; the link
-/// holds exactly the rows of `read`.
+/// Body `[state: large_binary]`: the state's codec bytes after the last yield, at `read`.
 pub type Checkpoint = Yield;
 
-/// Body `[value]`: a generator's or reduce's return value; `read` is empty from a worker that
-/// does not report it.
+/// Body `[value]`: a generator's or reduce's return value; `read` may be empty.
 pub type Return = Yield;
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]

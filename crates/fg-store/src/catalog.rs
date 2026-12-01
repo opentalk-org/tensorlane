@@ -82,6 +82,8 @@ pub(crate) use on;
 #[derive(Clone, Debug)]
 pub struct Catalog {
     pub(crate) pool: Pool,
+    /// What the last snapshot of this catalog saw (`snapshot::changed`).
+    pub(crate) seen: std::sync::Arc<tokio::sync::Mutex<Option<crate::snapshot::Seen>>>,
 }
 
 pub(crate) fn now() -> Time {
@@ -118,7 +120,7 @@ impl Catalog {
                 raw_sql(sqlx::AssertSqlSafe(add)).execute(&mut *db).await.ctx("catalog schema")?;
             }
         }
-        Ok(Catalog { pool: Pool::Lite(pool) })
+        Ok(Catalog { pool: Pool::Lite(pool), seen: Default::default() })
     }
 
     /// `sqlite://<path>` or `postgres://…`; the schema is created when missing.
@@ -136,7 +138,7 @@ impl Catalog {
             let add = format!("ALTER TABLE {t} ADD COLUMN IF NOT EXISTS {c} TEXT");
             raw_sql(sqlx::AssertSqlSafe(add)).execute(&pool).await.ctx("catalog schema")?;
         }
-        Ok(Catalog { pool: Pool::Pg(pool) })
+        Ok(Catalog { pool: Pool::Pg(pool), seen: Default::default() })
     }
 
     /// A new editable table; names are unique.

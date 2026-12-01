@@ -1,13 +1,7 @@
-//! Fact phases of planning (core-model §5, F1 and F2): what refusals, the coverage decision and a
-//! lease's `LeaseState` read, from the catalog and the head cache, never from row data.
-//!
-//! - The head cache holds each table's head and stored schema. A round advances the entry of each
-//!   table it commits; an edit forgets it. Planning over cached heads reads no store object, so a
-//!   warm rerun costs one catalog transaction (docs/requests.md `run.warm`).
-//! - A table's lease is skipped when every live fragment has coverage of every column the lease
-//!   writes under its recipe key, computed from the files the column reads now (`keep::reads`; a
-//!   node decides the same from the same rows).
-//! - `LeaseState` is everything a lease's stages read from the catalog at V, in one batched read.
+//! Fact phases of planning (core-model §5, F1 and F2), from the catalog and the head cache, never
+//! row data. The head cache holds each table's head and stored schema; rounds advance it, edits forget
+//! it, so a warm rerun costs one catalog transaction (docs/requests.md `run.warm`). A lease is skipped
+//! when every live fragment covers its columns under their recipe keys from what they read now.
 
 use crate::jobs::ControlError;
 use arrow_schema::{Schema, SchemaRef};
@@ -91,7 +85,15 @@ pub async fn plan(
             let recorded = if sampled { Recorded::Sampled(r.op_key) } else { Recorded::Computed(r.op_key) };
             facts.columns.insert((name.clone(), r.column_name), recorded);
         }
-        let schema = cache.schema(&ctx, t, &name, head).await?;
+    }
+    // Schemas (maybe manifest reads) in one round, beside the small fragments a run reads next.
+    for (_, &(t, head)) in heads.iter().filter(|_| opts.is_some()) {
+        if let Some(v) = head.filter(|_| !cache.holds(t, head)) {
+            store.prefetch(&catalog.files(t, v).await?);
+        }
+    }
+    let schemas = heads.iter().map(|(name, &(t, head))| cache.schema(&ctx, t, name, head));
+    for ((name, _), schema) in heads.iter().zip(futures::future::try_join_all(schemas).await?) {
         let types = schema.fields().iter().map(|f| (f.name().clone(), f.data_type().to_string()));
         facts.schemas.insert(name.clone(), types.collect());
         for f in schema.fields() {
@@ -127,6 +129,10 @@ pub async fn plan(
 pub struct HeadCache(Mutex<HashMap<TableId, (u64, SchemaRef)>>);
 
 impl HeadCache {
+    fn holds(&self, t: TableId, head: Option<u64>) -> bool {
+        self.0.lock().unwrap().get(&t).is_some_and(|(v, _)| Some(*v) == head)
+    }
+
     /// The schema of `name` at `head`: cached, or read once through the SQL provider.
     pub async fn schema(
         &self,

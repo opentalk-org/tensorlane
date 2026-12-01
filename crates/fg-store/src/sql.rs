@@ -1,9 +1,6 @@
-//! SQL over tables and system tables (DataFusion). A query is rewritten on tokens first: `t FOR
-//! VERSION AS OF v` becomes the table reference `"t@v"`, and parameters become literals. Tables
-//! resolve through the overlay provider, so SQL and `get` see the same recipe visibility; `fg.*`
-//! resolves through the system provider. Only queries run; `functions` adds what DataFusion lacks.
-//! Results stream batch by batch (`stream`); `query` collects them for callers that want all.
-//! Clients read a blob column as its content hash (`blob_hashes`, applied by `serve`).
+//! SQL over tables and system tables (DataFusion), rewritten on tokens first (`sqltext`). Tables
+//! resolve through the overlay provider (same visibility as `get`), `fg.*` through the system one.
+//! Only queries run; results stream (`stream`). Clients read blob columns as hashes (`blob_hashes`).
 
 use crate::catalog::Catalog;
 use crate::objstore::Store;
@@ -36,13 +33,11 @@ struct Tables {
     names: Vec<String>,
     /// This query's pending recipes (`Session::pending`).
     pending: Vec<(TableId, String, Key)>,
-    /// Each table is opened once per statement: `*`'s hidden columns and the plan read one version.
-    /// Unstored views are planned in here when the session starts.
+    /// Each table opens once per statement; unstored views are planned in at session start.
     opened: Arc<std::sync::Mutex<HashMap<String, Arc<dyn TableProvider>>>>,
 }
 
-/// An unstored view's catalog `definition` (`store=False`): its SQL, its parameters (JSON) and the
-/// tables it reads, which a drop checks.
+/// An unstored view's catalog `definition`: SQL, params JSON and the tables it reads (checked on drop).
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Unstored {
     pub sql: String,
@@ -94,8 +89,7 @@ pub async fn version(catalog: &Catalog, t: TableId, name: &str, v: &str) -> Resu
     })
 }
 
-/// The versions stored views read with `FOR VERSION AS OF`, which GC keeps. A view's SQL comes
-/// from the graph of the job that wrote its latest version.
+/// The versions stored views read `FOR VERSION AS OF`, which GC keeps (SQL from their latest job).
 pub async fn view_pins(catalog: &Catalog) -> Result<Vec<(TableId, u64)>> {
     use fg_logic::ir::{GraphSpec, Name, Node};
     let mut pins = vec![];
@@ -208,8 +202,7 @@ pub async fn query_with(
     stream_as(store, catalog, &Session::default(), q, params).await?.try_collect().await
 }
 
-/// Runs a query in `session` (`context_as`), yielding each batch as DataFusion produces it:
-/// nothing collects the result.
+/// Runs a query in `session`, yielding each batch as DataFusion produces it.
 pub(crate) async fn stream_as(
     store: &Store,
     catalog: &Catalog,
@@ -226,8 +219,7 @@ pub(crate) async fn stream_as(
     Ok(rows.chain(last.filter_map(futures::future::ready)).boxed())
 }
 
-/// `batch` with each blob column (field tag `fg` = `blob`) as its content hash: `p.get(hash)` opens
-/// it, and its pack location stays internal.
+/// `batch` with each blob column as its content hash (`p.get(hash)` opens it; packs stay internal).
 pub(crate) fn blob_hashes(batch: RecordBatch) -> Result<RecordBatch> {
     use arrow_array::{Array, cast::AsArray};
     let blob = |f: &arrow_schema::Field| {
@@ -291,10 +283,8 @@ pub(crate) async fn plan(
     ctx.execute_logical_plan(plan).await.map_err(invalid)
 }
 
-/// Registers the other projects of the cluster that `named` reaches: `project.t` in this
-/// project's organization, `org.project.t` in any; each project as a schema of its organization's
-/// catalog (and of the default one for this organization). A session of one organization naming
-/// another's project is refused.
+/// Registers the cluster projects `named` reaches (`project.t` in this org, `org.project.t` in any) as
+/// schemas of their org's catalog; naming another org's project is refused.
 async fn attach(
     ctx: &SessionContext,
     catalog: &Catalog,

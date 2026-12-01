@@ -206,6 +206,53 @@ pub(crate) fn build_manifest(
     Ok((manifest, indices))
 }
 
+tokio::task_local! {
+    /// The PUTs a `deferring` edit started and its round has not yet awaited (`landed`).
+    static DEFERRED: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<Result<()>>>>>;
+}
+
+/// Files within this size an edit uploads in the background, at most `IN_FLIGHT` at once.
+const DEFERRED_BYTES: usize = 1 << 20;
+const IN_FLIGHT: usize = 16;
+
+/// Runs the edit `f` with its small files' PUTs started in the background and their bytes held for
+/// reads: its round awaits them beside its manifests (`landed`), so a fragment and the manifest
+/// naming it upload in parallel (requests.md D11; restore HEADs the files it adopts).
+pub async fn deferring<F: Future>(f: F) -> F::Output {
+    DEFERRED.scope(Arc::default(), f).await
+}
+
+/// Inside `deferring`, starts the PUT of `bytes` to `path` and holds them for reads; `false`
+/// outside one or for a larger file, which the caller PUTs itself.
+pub(crate) async fn defer(store: &Store, path: &Path, bytes: &bytes::Bytes) -> Result<bool> {
+    let Ok(puts) = DEFERRED.try_with(Arc::clone) else { return Ok(false) };
+    if bytes.len() > DEFERRED_BYTES {
+        return Ok(false);
+    }
+    let oldest = {
+        let mut puts = puts.lock().unwrap();
+        (puts.len() >= IN_FLIGHT).then(|| puts.remove(0))
+    };
+    if let Some(put) = oldest {
+        put.await.map_err(|e| Error::Failed(format!("upload: {e}")))??;
+    }
+    store.local.hold(path, bytes.clone());
+    let (store, path, bytes) = (store.clone(), path.clone(), bytes.clone());
+    puts.lock().unwrap().push(tokio::spawn(async move {
+        let done = store.put(&path, bytes).await;
+        store.local.landed(&path);
+        done
+    }));
+    Ok(true)
+}
+
+/// Waits for the PUTs the current `deferring` edit started; none outside one.
+pub async fn landed() -> Result<()> {
+    let puts = DEFERRED.try_with(|p| std::mem::take(&mut *p.lock().unwrap())).unwrap_or_default();
+    let done = try_join_all(puts).await.map_err(|e| Error::Failed(format!("upload: {e}")))?;
+    done.into_iter().collect()
+}
+
 /// How long a store write waits out an unavailable store, from its first attempt, its client's
 /// own retries included, plus at most one attempt (`ATTEMPT`) in flight (docs/contract/errors.md).
 /// A round holds the commit pipeline, so it fails after this rather than hold every later round.

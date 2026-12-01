@@ -1,10 +1,7 @@
-//! The one table provider of SQL, `scan` and `get`: a table version's fragments, one partition each
-//! or with `_pos` one merged in order (`Merged`), with each computed column overlaid from its cell runs. Per offset the newest run
-//! under the recipe's key set wins (`fg_logic::order::overlay`); a failed cell, a run under another
-//! key or no run reads as null. A partition reads its columns' cell runs and its data in parallel.
-//! `col = …`, `col IN (…)` and comparison filters on `_id` or an `index=` column are pushed down (`index::hits`):
-//! the key-map runs in the fragment tails are probed in one parallel round, and only the rows found
-//! are taken (DataFusion re-checks them).
+//! The one table provider of SQL, `scan` and `get`: a version's fragments, one partition each or one
+//! merged in `_pos` order, each computed column overlaid from its cell runs (newest run under the key
+//! set wins, `fg_logic::order::overlay`; else null), runs and data read in parallel. `=`, `IN` and
+//! comparison filters on `_id` or `index=` columns probe the tail runs (`index::hits`).
 
 use crate::Ctx;
 use crate::catalog::{Catalog, on};
@@ -70,8 +67,7 @@ pub(crate) struct OverlayTable {
     jobs: Jobs,
 }
 
-/// The user columns the table writers of `t` copy, from their sources at their heads (a source
-/// with none yet: from its own writers); `seen` stops a cycle of copies.
+/// The user columns `t`'s table writers copy from their sources' heads; `seen` stops a cycle.
 fn copied<'a>(
     store: &'a Store,
     catalog: &'a Catalog,
@@ -107,9 +103,8 @@ fn copied<'a>(
 }
 
 impl OverlayTable {
-    /// Table `t` at catalog version `version`, or at its head, with one query's `pending`
-    /// recipes (`keep::pending`). An earlier version than the head reads each computed column
-    /// under the recipe of its newest cell run then: the one its cells were last computed with.
+    /// Table `t` at `version` (or its head) with one query's `pending` recipes; an earlier version reads
+    /// each computed column under its newest cell run's recipe.
     pub(crate) async fn open(
         store: &Store,
         catalog: &Catalog,
@@ -153,8 +148,8 @@ impl OverlayTable {
         Ok(OverlayTable { jobs, ..OverlayTable::new(store, t, Some(lance), files, recipes, known).await? })
     }
 
-    /// Table `t` at Lance version `lance` (`None` before its first commit) with its committed
-    /// `files` and current `recipes`, their keeps and declared fields: no catalog, so `_job` is null.
+    /// Table `t` at Lance version `lance` with its `files`, `recipes`, keeps and declared fields; no
+    /// catalog, so `_job` is null.
     pub(crate) async fn new(
         store: &Store,
         t: TableId,
@@ -221,8 +216,7 @@ impl OverlayTable {
         self
     }
 
-    /// One fragment's partition over the columns `projection`, with `_rowaddr` last when `addr`,
-    /// over its rows `rows` (all when `None`).
+    /// One fragment's partition over `projection` and `rows` (all when `None`), `_rowaddr` last if `addr`.
     fn part(
         &self,
         f: Fragment,
@@ -243,8 +237,7 @@ impl OverlayTable {
         Ok(Part { store, ds, fragment: f, files, data, recipes, job, projection, schema, addr, rows })
     }
 
-    /// The rows `rows` (all when `None`) of fragment `id`: the columns `columns` (`Data`: the
-    /// data columns, `All`: every column, `Named`: those), with `_rowaddr` last.
+    /// Rows `rows` (all when `None`) of fragment `id`: `columns` (`Data`, `All` or `Named`), `_rowaddr` last.
     pub(crate) async fn read(
         &self,
         id: FileId,
@@ -280,8 +273,7 @@ impl OverlayTable {
     }
 }
 
-/// The addresses of the live rows of `t` at its head whose `_id` is one of `ids`, from the
-/// fragments' `_id` runs alone: no row is read.
+/// The addresses of `t`'s live rows at its head whose `_id` is in `ids`, from `_id` runs alone.
 pub async fn id_addrs(store: &Store, catalog: &Catalog, t: TableId, ids: &[&str]) -> Result<Vec<RowAddr>> {
     if catalog.head(t).await?.is_none() {
         return Ok(vec![]);

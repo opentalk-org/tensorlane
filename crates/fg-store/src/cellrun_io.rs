@@ -1,7 +1,6 @@
-//! Cell runs on storage: a writer that flushes one run per fragment per round (or at 32 MiB), runs
-//! written as Lance files with their cache key-map run in the tail, read back whole, the cells a
-//! re-insert carries, and coverage. A run's hits are references to the runs that hold their
-//! values, in any table: a value is stored once.
+//! Cell runs on storage: a writer flushing a run per fragment per round (or at 32 MiB) as Lance files
+//! with a key-map tail, whole reads, re-insert carries and coverage. Hits reference the runs holding
+//! their values, in any table: a value is stored once.
 
 use crate::tables::{self, FileKind, FileRef, VERSION, file_path, open, read_file};
 use crate::{Ctx, schema::interleave};
@@ -26,8 +25,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-/// Lance's writer over a `Sink` (the store's put policy): Lance writes through `AsyncWrite` and
-/// awaits `tell`, so bytes gather in `pending` and go to the sink at each `tell` and at shutdown.
+/// Lance's writer over a `Sink`: bytes gather in `pending` and go to the sink at each `tell` and shutdown.
 struct Upload {
     sink: Option<Sink>,
     pending: Vec<u8>,
@@ -162,9 +160,8 @@ pub async fn write(store: &Store, t: TableId, id: FileId, run: &CellRun) -> Resu
     write_with_refs(store, t, id, run, &[]).await
 }
 
-/// Writes `run` as cell file `id` of `t`, where the entries of `refs` (by entry, ascending) are
-/// hits: the file stores where each value is (a null stands in for it), never the value, and
-/// its key-map tail leaves their keys to the runs that hold them (core-model §1 "cells stored once").
+/// Writes `run` as cell file `id` of `t`; the entries of `refs` are hits stored as their location
+/// (value null), their keys left to the runs holding them (core-model §1 "cells stored once").
 pub async fn write_with_refs(
     store: &Store,
     t: TableId,
@@ -355,9 +352,8 @@ pub fn gather(
     })
 }
 
-/// The coverage a committed cell file gives its fragment of `rows` rows: some when its lease marks it
-/// `whole`, or it alone holds a successful cell for every row; under the recipe the file holds, else
-/// `recipe`. `sample` names a sampled run's provenance.
+/// The coverage a committed cell file gives its fragment of `rows`: when its lease marks it `whole` or it
+/// alone holds a good cell per row, under its recipe (else `recipe`); `sample`: the sample's provenance.
 pub fn coverage(t: TableId, f: &FileRef, rows: u64, recipe: Key, sample: Option<&str>) -> Option<Coverage> {
     let FileKind::Cells { fragment, column, op_key, failed: 0, whole, recipe: read } = &f.kind else {
         return None;

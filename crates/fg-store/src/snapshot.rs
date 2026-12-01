@@ -20,6 +20,7 @@ use lance_table::io::manifest::read_manifest;
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use serde::{Deserialize, Serialize};
+use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{Connection, SqliteConnection, query, query_as};
 use std::path::{Path as FsPath, PathBuf};
 
@@ -156,6 +157,40 @@ pub async fn snapshot(cat: &Catalog, store: &Store, seq: u64) -> Result<()> {
         store.delete(old).await?; // the head holds them
     }
     raise(cat, &[("pruned", covered)]).await
+}
+
+/// A connection of the catalog's own and its `PRAGMA data_version` when the last snapshot began:
+/// the value changes whenever another connection commits.
+#[derive(Debug)]
+pub(crate) struct Seen {
+    db: SqliteConnection,
+    version: Option<i64>,
+}
+
+async fn data_version(db: &mut SqliteConnection) -> Result<i64> {
+    Ok(query_as::<_, (i64,)>("PRAGMA data_version").fetch_one(db).await.ctx("snapshot")?.0)
+}
+
+/// `snapshot` of `cat` at a new seq, unless nothing committed to it since the last one: an idle
+/// catalog uploads nothing.
+pub async fn changed(cat: &Catalog, store: &Store) -> Result<()> {
+    let Pool::Lite(pool) = &cat.pool else { return Ok(()) };
+    let mut seen = cat.seen.lock().await;
+    if seen.is_none() {
+        let (_, _, file): (i64, String, String) =
+            query_as("PRAGMA database_list").fetch_one(pool).await.ctx("snapshot")?;
+        let db = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(file)).await;
+        *seen = Some(Seen { db: db.ctx("snapshot")?, version: None });
+    }
+    let seen = seen.as_mut().expect("opened above");
+    if seen.version == Some(data_version(&mut seen.db).await?) {
+        return Ok(());
+    }
+    let seq = cat.reserve("snapshots", 1).await?.start;
+    let version = data_version(&mut seen.db).await?; // after the reserve: a later commit is new
+    snapshot(cat, store, seq).await?;
+    seen.version = Some(version);
+    Ok(())
 }
 
 /// Edit object `round` of the log: catalog edits no table manifest records.

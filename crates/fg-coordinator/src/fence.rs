@@ -1,13 +1,8 @@
-//! Fences, once per generation (core-model §3 step 5). A fence refuses the gen's later parts and
-//! sends one `Fence` on its lease stream and in the next notice; a second fence of the same gen
-//! (a job failed by two parallel rounds, a cancel racing a node loss) is a no-op.
-//!
-//! - A cancel or a failed job is a fence with no frontier: the gen's pending parts never commit.
-//! - A lost node's gens keep what they published up to their frontier (the parts received):
-//!   the next round commits what can close. Once a round that started after the fence has ended
-//!   and no round holds the gen's parts (rounds end out of order), what is still pending cannot
-//!   close and is dropped, and the gen is relet: a new gen with the same work rebuilds from the
-//!   committed state at a new lease version, so coverage and the cache skip what the lost gen committed.
+//! Fences, once per generation (core-model §3 step 5): later parts are refused and one `Fence` goes on
+//! the lease stream and in the next notice; a second fence of a gen is a no-op. A cancel or failure
+//! has no frontier: pending parts never commit. A lost node's gens keep what they published up to
+//! their frontier; once a round started after the fence ended and none holds their parts, the rest is
+//! dropped and the gen relet at a new lease version (coverage skips what it committed).
 
 use crate::jobs::{Count, Event};
 use crate::{Shared, facts, leases::Stealing, round::Trigger};
@@ -34,24 +29,21 @@ pub(crate) fn message(g: GenId, why: Why, received: Vec<(fg_model::ids::TableId,
     Fence { generation: g, frontier: (why == Why::Lost).then_some(received) }
 }
 
-/// How the files of `lease` are addressed: a per-row lease's cell runs are recomputed at the
-/// same addresses by any gen; every other lease writes `[block, i]` files.
+/// How `lease`'s files are addressed: per-row leases' cell runs are recomputable, others `[block, i]`.
 fn producer(lease: &Lease) -> Producer {
     let Work::Graph(ir) = &lease.work else { return Producer::Block };
     let per_row = LeaseIr::decode(ir).is_ok_and(|ir| facts::columns_of(&ir.graph, &ir.run).is_some());
     if per_row { Producer::Readdressable } else { Producer::Block }
 }
 
-/// Whether a gen fenced while round `fenced_at` was the latest started may be relet now that
-/// round `ended` has ended (that round took every part that could close) and no round holds its parts.
+/// Whether a gen fenced at round `fenced_at` may be relet once round `ended` ended and no round holds it.
 pub(crate) fn relet_due(fenced_at: u64, ended: u64, in_round: usize) -> bool {
     ended > fenced_at && in_round == 0
 }
 
 impl Shared {
-    /// Fences `g` and every gen the cascade reaches from it, each once: its rank group and the
-    /// readers of its files beyond its frontier. The group, and the job's own gens under a cancel,
-    /// share `why`; other readers are lost and relet.
+    /// Fences `g` and every gen its cascade reaches, each once: its rank group (sharing `why`, as do the
+    /// job's gens under a cancel) and readers of its files past its frontier (lost and relet).
     pub(crate) async fn fence(&self, g: GenId, why: Why) {
         let (reached, lost) = self.cascade(g, why);
         self.intake.lock().unwrap().unread(&lost); // they are fenced with the cascade
@@ -137,8 +129,7 @@ impl Shared {
         self.kick(Trigger::Now);
     }
 
-    /// Relets every lost gen whose closable parts have had a round: its other parts are dropped,
-    /// it drains, and a new gen takes its work.
+    /// Relets every lost gen whose closable parts had a round: the rest drops, a new gen takes its work.
     pub(crate) async fn relet_ready(self: &Arc<Self>, ended: u64) {
         let ended = self.ended.fetch_max(ended, std::sync::atomic::Ordering::Relaxed).max(ended);
         let relets = std::mem::take(&mut self.fleet.lock().unwrap().relets);
@@ -302,8 +293,7 @@ impl Shared {
         tried(|| crate::blocks::defer(self, vec![edit()])).await.map(drop)
     }
 
-    /// The `fg.errors` row of a job failure no row or call owns (`why`), naming the `op` whose
-    /// lease failed when there is one, in a round of its own.
+    /// The `fg.errors` row of a job failure no row or call owns, naming the failed `op`, in its own round.
     pub(crate) async fn record_failure(&self, job: JobId, why: &str, op: Option<&str>) -> Result<()> {
         use arrow_array::{ArrayRef, RecordBatch, StringArray};
         use fg_store::{system::ERRORS, tables::Change};
@@ -325,8 +315,7 @@ impl Shared {
     }
 }
 
-/// `f`, tried up to 5 times with doubling waits: the store's own retries stop at the first
-/// permanent error, and a lost record of why a job failed leaves no trace.
+/// `f`, tried up to 5 times with doubling waits, so why a job failed is never lost.
 async fn tried<T, F: Future<Output = Result<T>>>(mut f: impl FnMut() -> F) -> Result<T> {
     let mut wait = std::time::Duration::from_millis(50);
     for _ in 1..5 {
@@ -348,10 +337,8 @@ pub(crate) fn tally(counts: &mut BTreeMap<String, Count>, c: &fg_model::part::Ce
 }
 
 impl Shared {
-    /// A round's catalog edits: the terminal records of the jobs `kept` ends (when `ends`: they
-    /// ride the round's manifest, so a job's outputs and its end become durable together, contracts
-    /// §8.16), the records of the others that followed new inputs (`Run::stale`), then the
-    /// `fg.edges` rows of each job it commits parts of, with those parts.
+    /// A round's catalog edits: terminal records of the jobs `kept` ends (when `ends`, riding its manifest,
+    /// contracts §8.16), records of jobs that followed new inputs, then `fg.edges` rows per job.
     pub(crate) fn round_edits(
         &self,
         kept: &[(crate::intake::StreamId, Vec<crate::intake::Pending>)],

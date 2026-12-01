@@ -8,8 +8,7 @@ use crate::record::JobState;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
-/// Schema metadata key that marks a request batch of blobs (`hash` utf8, `bytes` large_binary):
-/// the files a run's bundle or an edit's `Path` values name, sent apart from the edit's rows.
+/// Marks a request batch of blobs (`hash` utf8, `bytes` large_binary): bundle or `Path` files.
 pub const BLOBS: &str = "fg.blobs";
 
 /// An encoded `GraphSpec` (`DefineWriter`: the graph that makes its source, checked first).
@@ -108,8 +107,7 @@ pub struct Slice {
     pub rows: SliceRows,
 }
 
-/// What a `Slice` selects: rows run again besides the job's other work (`refresh={op: view}`), or
-/// the only rows its op runs (`fg retry --only-errors` and `--filter`).
+/// A `Slice`'s rows: run again (`refresh={op: view}`) or the only ones run (`fg retry --only-errors`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum SliceRows {
     #[default]
@@ -188,8 +186,7 @@ pub struct ActorRoute {
     pub ticket: String,
 }
 
-/// The answer to `Append` (O-D5, O-D7): `puts` holds one presigned PUT URL (local mode: a path)
-/// per file name `f<id>` and `p<id>` of `ids`; no store credentials (docs/contracts.md §2.4).
+/// `Append`'s answer (O-D5, O-D7): a presigned PUT URL per `f<id>`/`p<id>`, no credentials (§2.4).
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct WriteGrant {
     pub table: TableId,
@@ -244,8 +241,7 @@ impl JoinToken {
     }
 }
 
-/// One request: its `Rpc` variant and `_native` method; the `_native` stubs follow `TABLE`. The
-/// CLI commands are fg's `cli::Cmd`.
+/// One request: its `Rpc` variant and `_native` method (the stubs follow `TABLE`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RpcInfo {
     pub variant: &'static str,

@@ -1,11 +1,8 @@
-//! System-op scheduling (core-model §1 and §2 "Compaction"). After each round, every table it
-//! advanced is checked: `compact::plan` over its live files at its head, leaving out the fragments
-//! an open lease writes cells for (a lease over a whole table holds all of them). A group of at
-//! least `AT` fragments, or one fragment whose runs need folding, runs as its own job
-//! `compact <table>`: one `Work::System(Compact)` lease. It names no workers, so it takes no user
-//! capacity, and at most `SLOTS` system leases run per node, so it never waits for user work
-//! either. The round that commits its part retires the group's fragments and their cell runs.
-//! A table whose last compaction failed gets no other on its own, so none retries every round.
+//! System-op scheduling (core-model §1, §2 "Compaction"). After each round, each table it advanced
+//! is checked: `compact::plan` over its live files, minus fragments an open lease writes cells for.
+//! A group of `AT` fragments, or one whose runs need folding, runs as job `compact <table>`: one
+//! `Work::System(Compact)` lease taking no user capacity, at most `SLOTS` per node. Its round retires
+//! the group's fragments and cell runs. A table whose last compaction failed gets none on its own.
 //! `drop cache:<op>` retires that op's cell runs too, at a new version of each table holding them.
 
 use crate::{Run, Shared, blocks::IdGrant, facts, jobs::Target, jobs::now};
@@ -31,8 +28,7 @@ pub const AT: usize = 8;
 pub const SLOTS: usize = 1;
 
 impl Shared {
-    /// Leases a compaction of each of `tables` that is worth one. A failed check leaves the table
-    /// as it is; the next round that advances it checks again.
+    /// Leases a compaction of each of `tables` worth one; a failed check waits for the next round.
     pub(crate) async fn maintain(self: &Arc<Self>, tables: BTreeSet<TableId>) {
         for t in tables {
             let _ = self.compact(t).await;
@@ -104,9 +100,8 @@ impl Shared {
         Ok(())
     }
 
-    /// The fragments of `t` that open leases write cells for, or `None` when no compaction of
-    /// `t` may start now: a lease holds the whole table, one is compacting it, or every system
-    /// slot is taken.
+    /// The fragments of `t` open leases write cells for; `None` when a lease holds the whole table, one
+    /// compacts it, or every system slot is taken.
     fn held(&self, t: TableId) -> Option<BTreeSet<FileId>> {
         let fleet = self.fleet.lock().unwrap();
         let leases: Vec<&Lease> = fleet.leases.values().map(|h| &h.lease).collect();
@@ -125,9 +120,8 @@ impl Shared {
         Some(held)
     }
 
-    /// The jobs of the compactions among `gens` that must yield, their parts dropped: a user lease
-    /// on their table covers one of their fragments (it was granted while they ran), or the files on
-    /// their fragments changed since their lease. Rescheduled when that lease ends.
+    /// Compaction jobs among `gens` that must yield, parts dropped: a user lease covers one of their
+    /// fragments, or their fragments' files changed since their lease. Rescheduled when it ends.
     pub(crate) async fn yields(&self, gens: &[(fg_model::ids::GenId, TableId)]) -> Vec<JobId> {
         let mut compacting = vec![];
         {
@@ -171,9 +165,8 @@ impl Shared {
         out
     }
 
-    /// Whether a fragment live at a head `plan` read for one of its `targets` has retired since,
-    /// once the job claims them (`yields` sees the claim from then on): then the plan is stale,
-    /// and its claims are released so it plans again.
+    /// Whether a fragment live at a head `plan` read has retired since the job claimed its targets:
+    /// then the plan is stale and its claims are released so it plans again.
     pub(crate) async fn stale(&self, job: JobId, plan: &facts::Plan, targets: &[Target]) -> bool {
         let live = |fs: Vec<File>| {
             fs.into_iter().filter(|f| f.id == f.fragment).map(|f| f.id).collect::<BTreeSet<_>>()
@@ -196,11 +189,8 @@ impl Shared {
         false
     }
 
-    /// Per compaction among `kept`: the files it retires (those on its fragments at the head), and
-    /// `deletes` plus the rows of its rewrite that voids committed since it read (a job's
-    /// retraction or refresh) void, so they stay void (`compact::rebased`), and the stored links
-    /// whose rows it moved, with their new rows. Only its own fragments map: a user part of the
-    /// same round writes others.
+    /// Per compaction among `kept`: the files it retires, `deletes` plus the rows voided since it read
+    /// (`compact::rebased`), and the stored links whose rows it moved. Only its own fragments map.
     pub(crate) async fn compactions(
         &self,
         kept: &[(crate::intake::StreamId, Vec<crate::intake::Pending>)],
@@ -248,8 +238,7 @@ impl Shared {
         Ok(Reply::Done)
     }
 
-    /// Records stored view `name`'s SQL as its table's definition until its first commit, so a
-    /// query sees the columns it will have.
+    /// Records stored view `name`'s SQL as its definition until its first commit, for its columns.
     pub(crate) async fn stored_view(&self, t: TableId, name: &str, sql: &str, params: &str) -> Result<()> {
         let (sql, params) = (sql.to_owned(), params.to_owned());
         let definition = serde_json::to_string(&fg_store::classify::StoredView { sql, params });
@@ -262,8 +251,7 @@ impl Shared {
         crate::blocks::defer(self, vec![edit]).await // rides the view's first round
     }
 
-    /// `drop cache:<op>` (a name or an op key): retires the live cell runs of each of its keys at a
-    /// new version of their table, with their columns' coverage, so the next reader computes.
+    /// `drop cache:<op>` (name or key): retires its live cell runs and coverage at a new table version.
     pub(crate) async fn drop_cache(&self, op: &str) -> Result<Reply> {
         let (filter, binds) = (Some("name = ? OR op_key = ?".into()), vec![op.into(), op.into()]);
         let q = Query { filter, binds, ..Query::default() };
@@ -297,8 +285,7 @@ impl Shared {
     }
 }
 
-/// Serves a control request; an edit (append, update, delete; a define itself) may leave its
-/// table worth compacting, as a round may.
+/// Serves a control request; an edit may leave its table worth compacting, as a round may.
 pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, rows: Vec<RecordBatch>) -> crate::control::Answer {
     let edited = match &rpc {
         Rpc::Update { table, .. } | Rpc::Delete { table, .. } => Some(table.clone()),

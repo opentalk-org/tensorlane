@@ -26,8 +26,7 @@ def _order(n: tuple) -> tuple:
 
 
 def graph(fn: Callable) -> Callable:
-    """`fg.graph`: each call is one group, `<qualname>#<k>` for the k-th call; tables passed in
-    are read-only while the wiring function runs (api-consistency §2)."""
+    """`fg.graph`: call k is group `<qualname>#<k>`; its input tables are read-only (api-consistency §2)."""
     if not callable(fn):
         raise TypeError(f"fg.graph wraps a callable fn, not {type(fn).__name__}")
     calls = itertools.count(1)
@@ -124,8 +123,7 @@ class _Graph:
         return spec
 
     def param(self, table: str | None, v, keyed: bool = False) -> dict:
-        """A bound argument: a column or value with its field path, a result, a secret, a template
-        holding columns, or a constant (`keyed`: its digest only, as names hash it)."""
+        """A bound argument: column or value with field path, result, secret, template or constant."""
         if isinstance(v, Column):
             return {"Column": {"column": self.column(table, v), "fields": list(v._fields)}}
         if isinstance(v, Value) and v._table is not None:
@@ -155,19 +153,16 @@ class _Graph:
         }
 
     def derived(self, tag: bytes, node: _Node, table: str | None, dest: str | None = None) -> str:
-        """The name of an unnamed node, with constants by digest only (K11). An unstored column is
-        its recipe (op key); an op-output table is its call site (input table, the table it writes
-        or else the op name, and arguments), so a code edit or a renamed function continues the
-        same chain."""
+        """An unnamed node's name, constants by digest (K11): an unstored column's op key, else its call
+        site (input table, dest table or op name, arguments), so edits continue the same chain."""
         keyed = _json(self.params(table, node, keyed=True))
         site = f"\0>{dest}" if dest is not None else f"\0{node.op.name}"
         who = self.key(node) if tag == b"fg-unstored" else f"{table or ''}{site}".encode()
         return "_" + walker.derive(tag, who, node.constants, keyed).hex()
 
     def column(self, table: str, c: Column) -> str:
-        """The column an argument names, with this handle's definition of it (the planner reads it as
-        stored, or refuses it as changed upstream); an unnamed one is an unstored prerequisite.
-        Its chain enters deepest first, so a long one never recurses its length (a 500-step graph)."""
+        """The column an argument names, with this handle's definition (an unnamed one is an unstored
+        prerequisite); its chain enters deepest first, so a long one never recurses its length."""
         if not self.deep:  # a failed graph is dropped, so no `finally`
             self.deep = True
             for d in reversed(_chain(c)):
@@ -272,8 +267,7 @@ def _chain(c: Column) -> list[Column]:
 
 
 def graph_ir(targets: list, lock: Locks, ops: list[tuple[Op, bytes]] | None = None) -> bytes:
-    """The IR of `p.run` and `p.diagram` over the targets; `ops` collects the ops it runs and
-    their keys."""
+    """The IR of `p.run` and `p.diagram` over the targets; `ops` collects its ops and keys."""
     g = _Graph(lock)
     for t in targets:
         g.target(t)
