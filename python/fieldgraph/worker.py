@@ -253,8 +253,8 @@ async def _actor_rows(inbox: Inbox, o: Op, fn, body, call_key: str) -> None:
                     if attempt == o.retries:
                         t, m, tb = _error(e)["Error"].values()
                         values.append(None), types.append(t), messages.append(m), tracebacks.append(tb)
-    raised = {"type_name": types, "message": messages, "traceback": tracebacks}
-    inbox.reply({"Return": {"row": 0}}, {"value": values, **raised})
+    raised = {"type_name": types, "message": messages, "traceback": tracebacks} if any(types) else {}
+    inbox.reply({"Return": {"row": 0}}, {"value": values, **raised})  # error columns only when one raised
     inbox.send({"Stats": {"worker_s": time.perf_counter() - start, "gpu_seconds": 0.0}})
 
 

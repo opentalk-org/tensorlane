@@ -207,8 +207,11 @@ class _Batch:
                 self.got = [None] * n, [error] * n
             else:
                 values = codec.decode_columns(batch.select([0]), self.actor._project._blob)["value"]
-                cols = [batch.column(k).to_pylist() if k in names else [None] * n for k in ERROR]
-                self.got = values, [e if e[0] is not None else None for e in zip(*cols)]
+                if "type_name" not in names or batch.column("type_name").null_count == n:
+                    self.got = values, [None] * n  # every call returned
+                else:
+                    cols = [batch.column(k).to_pylist() for k in ERROR]
+                    self.got = values, [e if e[0] is not None else None for e in zip(*cols)]
         return self.got[0][i], self.got[1][i]
 
 
