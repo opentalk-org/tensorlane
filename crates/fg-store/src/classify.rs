@@ -173,7 +173,12 @@ pub async fn check_views(
         let Some(Node::View { sql, params }) = graph.nodes.get(&Name::View(v.to_owned())) else { continue };
         let mut known = true;
         for t in view_reads(sql, &crate::sqltext::Params::from_json(params)?, &ctx)? {
-            let id = catalog.table_id(t.split('@').next().unwrap_or(&t)).await?;
+            let name = t.split('@').next().unwrap_or(&t);
+            let id = catalog.table_id(name).await?;
+            let made = graph.nodes.keys().any(|n| n.table() == Some(name)); // defined by this job
+            if id.is_none() && !made && !t.starts_with("fg.") {
+                return Err(Error::Invalid(format!("view {v} reads {name}, which no table or view defines")));
+            }
             known &= t.starts_with("fg.") || matches!(id, Some(id) if catalog.head(id).await?.is_some());
         }
         if known && matches!(e.find_root(), DataFusionError::SchemaError(..)) {

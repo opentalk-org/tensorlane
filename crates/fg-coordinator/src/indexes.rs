@@ -176,6 +176,28 @@ pub(crate) async fn define_writer(
     catalog.put(&[w]).await
 }
 
+/// `ir` with its writer of `table` from `source`, and `table`'s other saved writers, so planning
+/// it compares their column types at definition.
+pub(crate) async fn with_writers(
+    catalog: &Catalog,
+    (table, source, column): (&str, &str, Option<String>),
+    ir: &[u8],
+) -> Result<Vec<u8>> {
+    let mut graph = GraphSpec::decode(ir)?;
+    let name = Name::Writer { table: table.to_owned(), source: source.to_owned() };
+    graph.nodes.insert(name, Node::Writer { column, rank: None });
+    let Some(id) = catalog.table_id(table).await? else { return Ok(ir.to_vec()) };
+    let filter = Some("table_id = $1 AND dropped IS NULL AND ir IS NOT NULL".into());
+    let q = fg_model::record::Query { filter, binds: vec![id.0.into()], ..Default::default() };
+    for w in catalog.rows::<Writer>(q).await?.into_iter().filter(|w| w.source != source) {
+        let saved = GraphSpec::decode(w.ir.as_deref().unwrap_or_default().as_bytes())?.nodes;
+        saved.into_iter().for_each(|(n, node)| _ = graph.nodes.entry(n).or_insert(node));
+        let node = Node::Writer { column: w.column_name, rank: None };
+        graph.nodes.insert(Name::Writer { table: table.to_owned(), source: w.source }, node);
+    }
+    Ok(graph.encode())
+}
+
 /// Adds as targets the saved `DefineWriter` graphs, and their `meta.bundles` by table, of the rowless
 /// tables `graph` reads and writes none of, recursively: unstored prerequisites run in their consumer.
 pub(crate) async fn writers(catalog: &Catalog, graph: &mut GraphSpec, meta: &mut JobMeta) -> Result<bool> {

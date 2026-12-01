@@ -92,9 +92,8 @@ def test_writer_type_conflict_fails_naming_both(p):
     a = p.table("a", rows("a", [1, 2]))
     c = p.table("c", [{"id": "c0", "x": "text"}])
     p.table("merged", a)
-    out = p.table("merged", c)
     with pytest.raises(ValueError, match=r"(?s)merged.*\bx\b") as e:
-        p.run(out)
+        p.table("merged", c)  # at definition, before any run
     assert "a" in str(e.value) and "c" in str(e.value), "the error names both writers"
     p.table("one", p.table("two"))
     with pytest.raises(ValueError, match="copies itself"):

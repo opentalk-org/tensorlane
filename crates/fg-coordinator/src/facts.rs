@@ -98,6 +98,7 @@ pub async fn plan(
     let Some(opts) = opts else {
         let selection = Selection { run: graph.nodes.keys().cloned().collect(), ..Selection::default() };
         refuse::check(&graph, &selection, &facts)?;
+        fg_logic::shape::writers(&graph, &facts)?; // a definition's writers agree with the saved ones
         return Ok(Plan { graph, selection, heads, views: facts.view_reads });
     };
     for (name, node) in graph.nodes.iter_mut() {

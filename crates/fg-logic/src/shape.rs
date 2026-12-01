@@ -206,7 +206,7 @@ fn no_result(g: &GraphSpec, table: &str) -> Option<&'static str> {
 }
 
 /// Writers of one table must agree on column types, and no table may copy itself.
-fn writers(g: &GraphSpec, facts: &Facts) -> Result<(), PlanError> {
+pub fn writers(g: &GraphSpec, facts: &Facts) -> Result<(), PlanError> {
     let mut sources: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for n in g.nodes.keys() {
         if let Name::Writer { table, source } = n {

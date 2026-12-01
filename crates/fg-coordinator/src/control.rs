@@ -237,7 +237,9 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             reply(Reply::Done)
         }
         Rpc::DefineWriter { table, source, column, options, ir } => {
-            crate::facts::plan(&s.store, &s.catalog, &s.facts, &ir, None).await?;
+            let all =
+                crate::indexes::with_writers(&s.catalog, (&table, &source, column.clone()), &ir).await?;
+            crate::facts::plan(&s.store, &s.catalog, &s.facts, &all, None).await?;
             s.put_blobs(&batches, false).await?; // the source's code bundle (none for a copy of stored rows)
             let bundle = crate::rows::blob_rows(&batches)?.first().map(|b| b.0.to_owned());
             crate::indexes::define_writer(&s.catalog, &table, source, column, (&ir, bundle)).await?;

@@ -199,6 +199,10 @@ class Project:
             or (sliced and any(not isinstance(v, Table) or v._view is None for v in refresh.values()))
         ):
             raise TypeError("targets are refs; limit is an int; refresh and keep hold Ops; slices are views")
+        for t in targets:
+            if isinstance(t, Column) and t._name is None and t._node is not None:
+                args = ", ".join(f"{k}={v!r}" for k, v in t._node.args.items())
+                raise ValueError(f"{t._node.op.name}({args}) runs once named: t['y'] = …, then p.run(t.y)")
         if (limit is not None and limit < 1) or (not sliced and set(refresh) & set(keep)):
             raise ValueError("limit is positive; refresh and keep cannot name one op")
         pairs = refresh.items() if sliced else ()

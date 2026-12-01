@@ -811,10 +811,10 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `a_set_view_of_an_aggregate_without_retraction` — `first_value` (no `retract_batch`) groups take inserts directly.
 - `a_view_runs_the_producer_of_a_table_with_no_rows_yet` — a view over an op table that never ran runs its producer, and that producer's own unrun input, in its job, also from another process (the writers' saved graphs; execution.md:12).
 
-`tests/test_writers.py` — **150 lines**
+`tests/test_writers.py` — **149 lines**
 - `writers_from_two_scripts_keep_each_other_and_their_order` — each writer's rows keep `_source` and rank order.
 - `redefining_a_writer_replaces_only_its_rows` — dropping a source table removes its rows from the writers' table.
-- `writer_type_conflict_fails_naming_both` — and a direct self-copy chain is rejected.
+- `writer_type_conflict_fails_naming_both` — at the second writer's definition, before any run; and a direct self-copy chain is rejected.
 - `copied_row_joins_back_to_its_source_by_parent` — `_parent` of a copied row is the source `_id`.
 - `row_added_to_an_earlier_writer_restarts_a_reader_from_the_link_before_it` — a stream reader of the table restarts from the link before the new row's position.
 - `column_writers_copy_their_views_rows_with_the_column_as_value` — two writers each write an unnamed op's column over a `store=False` filtered view: the rows keep `_source`, `_parent` and rank order, the column is `value`, and a rerun replaces each writer's rows (definitions.md "Naming tables and writers").
