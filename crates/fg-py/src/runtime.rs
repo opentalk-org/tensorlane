@@ -190,13 +190,14 @@ impl Runtime {
     #[pyo3(signature = (id, timeout=None))]
     fn wait(&self, py: Python<'_>, id: &str, timeout: Option<f64>) -> PyResult<String> {
         let timeout_ms = timeout.map(|t| (t.max(0.0) * 1000.0) as u64);
-        let rpc = Rpc::Wait { job: job(id)?, timeout_ms };
-        let waited = crate::block_signals(py, self.client().rpc(rpc, vec![])).inspect_err(|_| {
-            if matches!(&self.conn, Conn::Local(e) if e.hosts()) {
+        let waited = self.call(py, Rpc::Wait { job: job(id)?, timeout_ms }).inspect_err(|e| {
+            if e.is_instance_of::<pyo3::exceptions::PyKeyboardInterrupt>(py)
+                && matches!(&self.conn, Conn::Local(e) if e.hosts())
+            {
                 drop(self.cancel(py, id)); // ctrl-c stops a job this process hosts; others run on
             }
         });
-        match waited?.py()?.0 {
+        match waited? {
             Reply::State(state @ (JobState::Failed | JobState::Partial)) => {
                 self.summary(py, id)?;
                 Ok(format!("{state:?}").to_lowercase())
@@ -359,8 +360,9 @@ impl Runtime {
         block(py, self.client().rpc(rpc, rows)).py().map(drop)
     }
 
+    /// One request; ctrl-c meanwhile raises `KeyboardInterrupt`.
     fn call(&self, py: Python<'_>, rpc: Rpc) -> PyResult<Reply> {
-        Ok(block(py, self.client().rpc(rpc, vec![])).py()?.0)
+        Ok(crate::block_signals(py, self.client().rpc(rpc, vec![]))?.py()?.0)
     }
 
     fn rows(&self, py: Python<'_>, rpc: Rpc) -> PyResult<Vec<RecordBatch>> {

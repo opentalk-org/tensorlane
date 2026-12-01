@@ -53,11 +53,11 @@ pub struct Config {
 }
 
 impl Config {
-    /// One node, Python workers on `python`'s, and the commit interval of `FG_COMMIT_INTERVAL_MS`.
+    /// One node, Python workers on `python3`, and the commit interval of `FG_COMMIT_INTERVAL_MS`.
     pub fn new(store: Store, catalog: Catalog) -> Config {
         let env = fg_model::Config::from_env(Mode::Normal, |k| std::env::var(k).ok());
         let commit_interval = env.map_or(Duration::from_secs(10), |c| c.commit_interval);
-        let launchers = vec![Launcher::python(&python(std::env::current_exe().ok()))];
+        let launchers = vec![Launcher::python("python3")];
         Config { store, catalog, launchers, commit_interval, nodes: 1, hosting: None, lease_ttl: LEASE_TTL }
     }
 
@@ -388,13 +388,3 @@ pub fn secret(value: &str) -> RecordBatch {
     let value: ArrayRef = std::sync::Arc::new(arrow_array::StringArray::from(vec![value]));
     RecordBatch::try_from_iter([("value", value)]).expect("one column")
 }
-
-/// The `python3` beside `exe` (an `fg` installed in a venv runs that venv's workers), else `python3`.
-fn python(exe: Option<std::path::PathBuf>) -> String {
-    let sibling = exe.and_then(|e| Some(e.parent()?.join("python3"))).filter(|p| p.is_file());
-    sibling.map_or_else(|| "python3".into(), |p| p.display().to_string())
-}
-
-#[cfg(test)]
-#[path = "tests/lib.rs"]
-mod tests;

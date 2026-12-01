@@ -378,7 +378,7 @@ pub(crate) fn after(w: Weak<crate::Shared>, other: JobId, job: JobId, run: Submi
 }
 
 impl crate::Shared {
-    /// Whether target `(t, names)` is unchanged, or every column it computes covers the table.
+    /// Whether target `(t, names)` is unchanged or its columns cover the table (never when followed).
     pub(crate) async fn settled(
         &self,
         plan: &crate::facts::Plan,
@@ -386,15 +386,12 @@ impl crate::Shared {
         heads: &[(String, TableId, Option<u64>)],
         run: &RunOptions,
     ) -> Result<bool> {
-        if run.follow {
-            return Ok(false); // it follows its inputs until cancelled, however current they are now
-        }
-        if unchanged(&self.catalog, plan, (t, names), run).await? {
+        if !run.follow && unchanged(&self.catalog, plan, (t, names), run).await? {
             return Ok(true);
         }
         let columns = read_at(plan, names);
         let head = heads.iter().find(|h| h.1 == t).and_then(|h| h.2);
-        let (Some(columns), Some(head)) = (columns, head) else { return Ok(false) };
+        let (Some(columns), Some(head), false) = (columns, head, run.follow) else { return Ok(false) };
         let files = self.catalog.files(t, head).await?;
         let (coverage, recipes) = (self.catalog.coverage(t).await?, self.catalog.recipes(t).await?);
         Ok(!refreshes(&plan.graph, names, run)

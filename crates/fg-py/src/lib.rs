@@ -58,17 +58,14 @@ pub(crate) fn block<T: Send>(py: Python<'_>, f: impl Future<Output = T> + Send) 
     py.detach(|| hold.0.0.as_ref().expect("a runtime until its last Hold goes").block_on(f))
 }
 
-/// How often a long wait checks for ctrl-c.
-const TICK: std::time::Duration = std::time::Duration::from_millis(50);
-
 /// `block` for a wait of any length: it checks Python's signals every 50 ms, so ctrl-c raises
 /// `KeyboardInterrupt` at once (dropping `f`).
 pub(crate) fn block_signals<T: Send>(py: Python<'_>, f: impl Future<Output = T> + Send) -> PyResult<T> {
     let (hold, mut f) = (Hold::new(), Box::pin(f));
     let rt = hold.0.0.as_ref().expect("a runtime until its last Hold goes");
     loop {
-        let tick = py.detach(|| rt.block_on(async { tokio::time::timeout(TICK, &mut f).await }));
-        match tick {
+        let tick = std::time::Duration::from_millis(50);
+        match py.detach(|| rt.block_on(async { tokio::time::timeout(tick, &mut f).await })) {
             Ok(out) => return Ok(out),
             Err(_) => py.check_signals()?,
         }
