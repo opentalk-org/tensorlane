@@ -83,8 +83,16 @@ def serve(m, *calls, seed=1, tmp=""):
 
 
 def values(batch) -> list:
-    """A reply batch's values; a failed row stays whole."""
-    return [r if "__fg_error" in r else r.get("value", r) for r in codec.decode(batch)]
+    """A reply batch's values; a failed row stays whole, a parent's yield is `(parent, value)`."""
+    tag = lambda r: (r["__fg_row"], r["value"]) if "__fg_row" in r else r.get("value", r)
+    return [r if "__fg_error" in r else tag(r) for r in codec.decode(batch)]
+
+
+def test_a_call_of_parents_sends_their_yields_together(module):
+    # One message for the yields of many parents (not one per parent); a parent yielding nothing
+    # ends when a later one yields.
+    got = serve(module(SRC), ("explode", {"x": [2, 0, 3], "__fg_seed": [1, 2, 3]}))[0]
+    assert got == [({"Yield": {"row": 0, "read": []}}, [(0, 0), (0, 1), (2, 0), (2, 1), (2, 2)]), END]
 
 
 def test_one_call_stream_per_op_shape(module):
@@ -140,6 +148,23 @@ def test_worker_seeds_generators_from_the_call_seed(module, tmp_path, monkeypatc
     m = module(SRC)
     ((_, values), _) = serve(m, (m.draw.entry.split(":")[1], {"x": [1, 2, 3]}), seed=seed)[0]
     assert values == [random.Random(seed).random()] * 3, "a Batch call takes its first row's seed"
+
+
+def test_random_is_seeded_only_once_a_row_draws(monkeypatch):
+    # Seeding `random` costs more than a small row: a row that draws nothing pays nothing.
+    seeded = []
+    monkeypatch.setattr(random, "seed", lambda *a, **k: seeded.append(a))
+    monkeypatch.setattr(random.Random, "seed", lambda self, *a, **k: seeded.append(a))
+    for s in range(100):
+        worker.seed_all(s)
+    assert seeded == [], "no row drew"
+    monkeypatch.undo()
+    worker.seed_all(7)
+    drawn = random.random(), random.randrange(10**9), random.choice(range(100)), random.randbytes(4)
+    r = random.Random(7)
+    assert drawn == (r.random(), r.randrange(10**9), r.choice(range(100)), r.randbytes(4))
+    worker.seed_all(7)
+    assert random.getstate() == random.Random(7).getstate()
 
 
 def test_a_call_over_rows_seeds_each_row_and_fails_rows_alone(module):

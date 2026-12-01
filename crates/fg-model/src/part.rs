@@ -38,6 +38,10 @@ pub struct Part {
     pub sample: Option<String>,
     /// Files named here whose PUT has not landed (O-R9); `Landed` names them later.
     pub pending: Vec<FileId>,
+    /// The lease's final part on this stream, sent with its last files: the round that commits
+    /// the final parts of all of a job's leases writes the job's end in its manifest.
+    #[serde(default)]
+    pub last: bool,
     /// What each input table of the part's table took since the last part (`fg.edges`).
     #[serde(default)]
     pub edges: Vec<EdgeTime>,
@@ -75,7 +79,7 @@ impl Default for Part {
         let (generation, table, seq, round, errors) = (GenId(0), TableId(0), 0, Round::Interval, vec![]);
         let (cells, files, voids, deps, packs, chains, links, parents, values, sample, pending) =
             Default::default();
-        let (expanded, edges) = (vec![], vec![]);
+        let (expanded, edges, last) = (vec![], vec![], false);
         Part {
             generation,
             table,
@@ -94,6 +98,7 @@ impl Default for Part {
             values,
             sample,
             pending,
+            last,
             edges,
         }
     }
@@ -242,11 +247,23 @@ pub enum ParentStatus {
     Done(u64),
 }
 
-/// A Value result, stored as a blob.
+/// A Value result: its Arrow IPC bytes.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct ValueRecord {
     pub name: String,
     pub op_key: Key,
     pub call_key: Key,
-    pub blob: String,
+    pub value: ValueAt,
+}
+
+/// Where a value's IPC bytes are: in its record and catalog row when at most `ValueAt::INLINE`
+/// (no pack), else a blob.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum ValueAt {
+    Blob(String),
+    Inline(crate::lease::Base64),
+}
+
+impl ValueAt {
+    pub const INLINE: usize = 4 << 10;
 }

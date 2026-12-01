@@ -94,6 +94,7 @@ pub async fn plan(
     }
     let selection = graph.select_stored(|t| heads.get(t).is_some_and(|h| h.1.is_some()));
     facts.outputs.extend(crate::options::expanded_by(catalog, &graph).await?);
+    facts.outputs.extend(crate::resume::streamed_by(catalog, &graph).await?);
     refuse::check(&graph, &selection, &facts)?;
     fg_logic::shape::check(&graph, &selection, opts, &facts)?;
     crate::options::keep(catalog, &graph, &selection, opts, &facts.outputs).await?;

@@ -1,4 +1,4 @@
-//! Client requests on `rpc/<n>`: one variant per `_native` method and CLI command (`TABLE`).
+//! Client requests on `rpc/<n>`: one variant per `_native` method (`TABLE`) and CLI command (fg `cli::Cmd`).
 //! Request rows (and bodies: a secret's value, a store's key) follow as `Batch` messages; results
 //! come back as `Reply`, then `Batch`* and `Mark::End`. Option and listing types are never keyed.
 
@@ -233,66 +233,64 @@ impl JoinToken {
     }
 }
 
-/// One request: its `Rpc` variant, `_native` method and CLI command. The CLI and `_native` stubs
-/// are generated from `TABLE`.
+/// One request: its `Rpc` variant and `_native` method; the `_native` stubs follow `TABLE`. The
+/// CLI commands are fg's `cli::Cmd`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RpcInfo {
     pub variant: &'static str,
     pub py: Option<&'static str>,
-    pub cli: Option<&'static str>,
-    pub help: &'static str,
 }
 
 macro_rules! table {
-    ($($v:literal $py:tt $cli:tt $help:literal;)+) => {
-        pub const TABLE: &[RpcInfo] = &[$(RpcInfo { variant: $v, py: table!(@ $py), cli: table!(@ $cli), help: $help }),+];
+    ($($v:literal $py:tt;)+) => {
+        pub const TABLE: &[RpcInfo] = &[$(RpcInfo { variant: $v, py: table!(@ $py) }),+];
     };
     (@ -) => { None };
     (@ $s:literal) => { Some($s) };
 }
 
 table! {
-    "Define" "sync" - "Define or sync a literal table";
-    "Append" "append" - "Append rows";
-    "Update" "update" - "Update a row";
-    "Delete" "delete" - "Delete rows";
-    "Run" "run" - "Submit a graph";
-    "Wait" "wait" "wait" "Wait for a job";
-    "Sql" "sql" "sql" "Run SQL";
-    "Get" "get_column" - "Read a column";
-    "Open" "open" - "Open a project";
-    "Declare" "declare" - "Declare a table";
-    "DefineWriter" "define_writer" - "Define a writer";
-    "DefineView" "define_view" - "Define a view";
-    "DeleteRecipe" "delete_recipe" - "Delete a column recipe";
-    "RenameColumn" "rename_column" - "Rename a column";
-    "Rename" "rename" - "Rename a table";
-    "Drop" "drop" - "Drop a table, view, cache or job";
-    "Status" "job_status" "status" "Show a job's state";
-    "Cancel" "cancel" "cancel" "Cancel a job";
-    "Pin" "pin" - "Protect a job from GC";
-    "GetValue" "get_value" - "Read a value";
-    "GetBlob" "get_blob" - "Locate a blob";
-    "Logs" "logs" - "Show a job's logs";
-    "ActorOpen" "actor_call" - "Open an actor session";
-    "ActorStop" "actor_stop" - "Stop an actor";
-    "TokenCreate" - "token create" "Create a token";
-    "TokenRevoke" - "token revoke" "Revoke a token";
-    "SecretSet" - "secret set" "Set a secret";
-    "SecretRm" - "secret rm" "Remove a secret";
-    "StoreSet" - "store set" "Set a store";
-    "StoreLs" - "store ls" "List stores";
-    "StoreUnset" - "store unset" "Unset a store";
-    "ProjectRm" - "project rm" "Remove a project";
-    "WorkerStop" - "worker stop" "Stop a worker";
-    "Upgrade" - "update" "Update the cluster";
-    "Gc" "gc" "gc" "Collect garbage";
-    "Diagram" "diagram" - "Draw a graph";
-    "Progress" "progress" - "Show a job's progress";
-    "Retry" - "retry" "Retry a job's failures";
-    "Doctor" - "doctor" "Check the cluster";
-    "CacheGc" - "cache gc" "Collect a node's cache";
-    "WorkerScale" - "worker scale" "Scale a worker";
-    "ClusterRm" - "cluster rm" "Remove a node";
-    "ClusterToken" - "cluster token" "Print a join token";
+    "Define" "sync";
+    "Append" "append";
+    "Update" "update";
+    "Delete" "delete";
+    "Run" "run";
+    "Wait" "wait";
+    "Sql" "sql";
+    "Get" "get_column";
+    "Open" "open";
+    "Declare" "declare";
+    "DefineWriter" "define_writer";
+    "DefineView" "define_view";
+    "DeleteRecipe" "delete_recipe";
+    "RenameColumn" "rename_column";
+    "Rename" "rename";
+    "Drop" "drop";
+    "Status" "job_status";
+    "Cancel" "cancel";
+    "Pin" "pin";
+    "GetValue" "get_value";
+    "GetBlob" "get_blob";
+    "Logs" "logs";
+    "ActorOpen" "actor_call";
+    "ActorStop" "actor_stop";
+    "TokenCreate" -;
+    "TokenRevoke" -;
+    "SecretSet" -;
+    "SecretRm" -;
+    "StoreSet" -;
+    "StoreLs" -;
+    "StoreUnset" -;
+    "ProjectRm" -;
+    "WorkerStop" -;
+    "Upgrade" -;
+    "Gc" "gc";
+    "Diagram" "diagram";
+    "Progress" "progress";
+    "Retry" -;
+    "Doctor" -;
+    "CacheGc" -;
+    "WorkerScale" -;
+    "ClusterRm" -;
+    "ClusterToken" -;
 }

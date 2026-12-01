@@ -10,7 +10,8 @@ use crate::cellrun_io::write_lance;
 use crate::objstore::Store;
 use crate::overlay::{Columns, OverlayTable, PLAIN, df_error};
 pub use crate::{
-    lancefile::hold_manifests, lancefile::manifest_files, overlay::fragment_schema, overlay::id_addrs,
+    lancefile::hold_manifests, lancefile::manifest_files, overlay::addressed_provider,
+    overlay::fragment_schema, overlay::id_addrs,
 };
 use arrow_array::{Array, ArrayRef, BooleanArray, ListArray, RecordBatch, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -31,7 +32,6 @@ use lance_core::utils::deletion::DeletionVector;
 use lance_file::version::ConcreteFileVersion;
 use lance_io::ReadBatchParams;
 use object_store::path::Path;
-use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -248,7 +248,7 @@ pub async fn provider(
     lance: Option<u64>,
     files: Vec<File>,
     recipes: Vec<Recipe>,
-    declared: &BTreeMap<String, String>,
+    declared: &std::collections::BTreeMap<String, String>,
 ) -> Result<Arc<dyn TableProvider>> {
     Ok(Arc::new(OverlayTable::new(store, t, lance, files, recipes, (PLAIN.0, declared)).await?))
 }

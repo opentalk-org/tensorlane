@@ -36,6 +36,7 @@ mod slots;
 mod spill;
 mod stages;
 mod stamp;
+mod stored;
 mod tmpdir;
 pub mod upload;
 mod view;

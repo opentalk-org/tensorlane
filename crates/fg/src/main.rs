@@ -1,4 +1,4 @@
-//! The fg CLI: `fg server`, `fg node`, and the client commands of `rpc::TABLE` (cli.rs).
+//! The fg CLI: `fg server`, `fg node`, and the client commands of `cli::Cmd`.
 
 #![recursion_limit = "256"] // restoring a catalog nests futures over lance reads deeper than 128
 
@@ -7,12 +7,50 @@ mod projects;
 mod tls;
 mod views;
 
-use clap::{Arg, ArgAction, ArgMatches, Command};
+use clap::{Arg, ArgAction, ArgMatches, Command, Subcommand};
 use fg_embed::{Client, Config, Embed};
 use fg_link::Listener;
 use fg_model::{Error, Result};
 use std::io::Read;
 use std::path::PathBuf;
+
+/// Location flags every client command takes.
+pub(crate) fn located(c: Command) -> Command {
+    let opt = |n: &'static str, env: &'static str| Arg::new(n).long(n).env(env).global(true);
+    c.arg(opt("project", "FG_PROJECT"))
+        .arg(opt("store", "FG_STORE").conflicts_with("cluster"))
+        .arg(opt("cluster", "FG_CLUSTER"))
+        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).global(true))
+}
+
+/// `root` with the client commands of `Cmd`.
+pub(crate) fn commands(root: Command) -> Command {
+    let names = cli::Cmd::augment_subcommands(Command::new("fg"));
+    let names: Vec<String> = names.get_subcommands().map(|c| c.get_name().to_owned()).collect();
+    names.into_iter().fold(cli::Cmd::augment_subcommands(root), |root, n| root.mut_subcommand(n, plain))
+}
+
+/// A derived command as the CLI shows it: each value named by its id (`<job>`, not `<JOB>`), a bare group an error rather than its help, and the location flags on each leaf.
+fn plain(c: Command) -> Command {
+    let named = |a: Arg| match a.get_action().takes_values() {
+        true => {
+            let name = clap::builder::Str::from(a.get_id().clone());
+            a.value_name(name)
+        }
+        false => a,
+    };
+    let subs: Vec<String> = c.get_subcommands().map(|s| s.get_name().to_owned()).collect();
+    let c = c.mut_args(named).arg_required_else_help(false);
+    match subs.is_empty() {
+        true => located(c),
+        false => subs.into_iter().fold(c, |c, n| c.mut_subcommand(n, plain)),
+    }
+}
+
+/// The deepest subcommand's matches: where the location flags are.
+pub(crate) fn leaf(m: &ArgMatches) -> &ArgMatches {
+    m.subcommand().map_or(m, |(_, sub)| leaf(sub))
+}
 
 /// Client and node ports of `fg server`; `FG_LISTEN=<host>:0` binds both to free ports (tests).
 const LISTEN: &str = "0.0.0.0:7700";
@@ -40,9 +78,9 @@ fn root() -> Command {
         .arg(Arg::new("name").required(true))
         .arg(Arg::new("connect").long("connect").env("FG_CLUSTER").required(true));
     let fg = Command::new("fg").version(env!("CARGO_PKG_VERSION")).subcommand_required(true);
-    let fg = cli::commands(fg.subcommand(server).subcommand(node))
-        .mut_subcommand("worker", |w| w.subcommand(start));
-    views::commands(fg, cli::located)
+    let fg =
+        commands(fg.subcommand(server).subcommand(node)).mut_subcommand("worker", |w| w.subcommand(start));
+    views::commands(fg, located)
 }
 
 fn main() {
@@ -80,16 +118,17 @@ async fn client(m: &ArgMatches) -> Result<i32> {
     if let Some(view) = views::matched(m) {
         return view_of(view?).await;
     }
-    let (variant, leaf) = cli::variant(m).ok_or_else(|| Error::Invalid("unknown command".into()))?;
-    let rpc = cli::rpc(variant, leaf)?;
+    let cmd =
+        <cli::Cmd as clap::FromArgMatches>::from_arg_matches(m).map_err(|e| Error::Invalid(e.to_string()))?;
+    let (leaf, stdin, cluster_wide) = (leaf(m), cmd.reads_stdin(), cmd.cluster_wide());
+    let rpc = cmd.rpc()?;
     let format = cli::Format::from_env(std::env::var("FG_SQL_FORMAT").ok().as_deref())?;
     let mut body = vec![];
-    if cli::reads_stdin(variant, leaf) {
+    if stdin {
         let mut secret = String::new();
         std::io::stdin().read_to_string(&mut secret).map_err(|e| Error::Invalid(format!("stdin: {e}")))?;
-        body.push(secret_batch(secret.trim_end_matches('\n')));
+        body.push(fg_embed::secret(secret.trim_end_matches('\n'))); // the one-row body
     }
-    let cluster_wide = variant.starts_with("Token") || variant.starts_with("Store") || variant == "Doctor";
     let (reply, rows) = connect(leaf, cluster_wide).await?.rpc(rpc.clone(), body).await?;
     let (text, code) = match &reply {
         fg_model::rpc::Reply::Doctor(checks) if leaf.get_flag("json") => {
@@ -298,12 +337,7 @@ async fn node(m: &ArgMatches, hand: Option<String>) -> Result<()> {
         }
     };
     let dir = home().join(".cache").join("fieldgraph").join("node");
-    let policy = match m.try_get_one::<String>("policy").ok().flatten() {
-        Some(f) => {
-            Some(std::fs::read_to_string(f).map_err(|e| Error::Invalid(format!("--policy {f}: {e}")))?)
-        }
-        None => None,
-    };
+    let policy = cli::read_policy(m.try_get_one::<String>("policy").ok().flatten().cloned())?;
     fg_node::Guard::node(policy.as_deref())?; // a bad policy fails before the node joins
     projects::node((&addr, cluster), std::env::var("FG_STORE").ok(), dir, policy, hand).await
 }
@@ -328,9 +362,4 @@ async fn joined(uri: &str) -> Result<(String, fg_link::Tls)> {
 
 fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_default())
-}
-
-/// A secret read from stdin, as the one-row body of its request.
-fn secret_batch(secret: &str) -> fg_embed::RecordBatch {
-    fg_embed::secret(secret)
 }

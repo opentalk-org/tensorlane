@@ -160,7 +160,8 @@ impl Chain {
 
     /// Hashes the rows of `sent` the worker consumed: `read` rows per input in this pass
     /// (`Call.streams` order; `taken` counts those hashed). With no report (an empty `read`)
-    /// everything sent counts. An end counts once its rows did. Returns what is still unread.
+    /// everything sent counts. An end counts once the worker read past its rows (it counts the end
+    /// it saw as one more read). Returns what is still unread.
     pub fn consume(
         &mut self,
         sent: VecDeque<Event>,
@@ -186,7 +187,14 @@ impl Chain {
                         kept.push_back(Event::Rows { input, batch: batch.slice(n, rows - n), file });
                     }
                 }
-                Event::End { .. } if !blocked => self.end(input),
+                Event::End { .. }
+                    if !blocked
+                        && read
+                            .get(input as usize)
+                            .is_none_or(|&n| n > taken.get(&input).copied().unwrap_or(0)) =>
+                {
+                    self.end(input)
+                }
                 ev => kept.push_back(ev),
             }
         }
@@ -222,6 +230,13 @@ impl Chain {
             stamps.append_value(fg_logic::keys::yield_stamp(&self.prev_key, &running, self.i).0)?;
             self.i += 1;
         }
+        // The stream's own system columns replace any a record passed through from its input.
+        let own = |f: &Arc<Field>| {
+            !(["_id", "_pos", "_cursor", "_rowaddr"].contains(&f.name().as_str())
+                || f.name().starts_with("__fg"))
+        };
+        let at: Vec<usize> = (0..body.num_columns()).filter(|i| own(&body.schema().fields()[*i])).collect();
+        let body = body.project(&at)?;
         let (mut fields, mut cols) = (body.schema().fields().to_vec(), body.columns().to_vec());
         let mut add = |name: &str, col: ArrayRef| {
             fields.push(Arc::new(Field::new(name, col.data_type().clone(), false)));

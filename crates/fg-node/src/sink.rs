@@ -45,8 +45,7 @@ pub(crate) struct Sink {
     pub(crate) puts: crate::serve::Puts,
     /// The output lines of the lease's workers, for `fg.logs`.
     logs: Option<Arc<crate::tmpdir::LeaseLogs>>,
-    /// Time spent waiting on readers' credit (`fg.edges` `blocked_s`).
-    pub(crate) held: Duration,
+    pub(crate) held: Duration, // waiting on readers' credit (`fg.edges` `blocked_s`)
 }
 
 /// How long a finished lease waits for its calls' last output lines.
@@ -227,14 +226,15 @@ impl Sink {
         self.publisher.publish_all(round).await
     }
 
-    /// Waits until every part sent is committed; returns each table's last seq (`Ended.last`).
+    /// Publishes the final parts, waits for every ack; returns each table's last seq (`Ended.last`).
     pub(crate) async fn settle_all(&mut self) -> Result<Vec<(TableId, u64)>> {
         if let Some(logs) = self.logs.clone() {
             logs.settle(LOG_WAIT).await; // a call's last lines may trail its reply
-            if self.lines()? {
-                self.publish(Round::Now).await?;
-            }
         }
+        // The final parts, with the lease's last files: their round ends the job (`Part::last`).
+        self.publisher.siblings.iter_mut().for_each(|p| p.next.last = true);
+        self.publisher.next.last = true;
+        self.publish(Round::Now).await?;
         let mut last = vec![];
         self.publisher.settled().await?;
         last.push((self.publisher.table(), self.publisher.seq()));

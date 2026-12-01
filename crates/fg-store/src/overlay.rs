@@ -260,6 +260,17 @@ pub async fn fragment_schema(
     Ok(table.fragment(fragment, Columns::All, None)?.schema)
 }
 
+/// `provider` with each row's address as its last column, `_rowaddr`, and no declared fields.
+pub async fn addressed_provider(
+    store: &Store,
+    t: TableId,
+    lance: Option<u64>,
+    files: Vec<File>,
+    recipes: Vec<record::Recipe>,
+) -> Result<Arc<dyn TableProvider>> {
+    Ok(Arc::new(OverlayTable::new(store, t, lance, files, recipes, PLAIN).await?.with_addr()))
+}
+
 pub(crate) fn df_error(e: DataFusionError) -> Error {
     Error::Failed(format!("scan: {e}"))
 }

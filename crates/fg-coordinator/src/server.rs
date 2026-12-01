@@ -134,6 +134,13 @@ async fn rpc(s: &Arc<Shared>, stream: Stream, grant: &Grant) {
     if let Some(query) = crate::control::query_of(&rpc) {
         return serve_query(s, &stream, query, grant, &rpc).await;
     }
+    // Tokens, join URIs and updates are the owner's (cli.md "Mutating commands").
+    use fg_model::rpc::Rpc::{ClusterToken, TokenCreate, TokenRevoke, Upgrade};
+    let owners = matches!(rpc, TokenCreate { .. } | TokenRevoke { .. } | ClusterToken | Upgrade { .. });
+    if owners && let Err(e) = fg_store::auth::authorize(grant, &fg_store::auth::Access::Admin) {
+        let _ = stream.send(Msg::Failed(e.failure())).await;
+        return;
+    }
     let answer: futures::future::BoxFuture<_> = Box::pin(crate::system::control(s, rpc, rows));
     let answer = answer.await;
     let sent = async {
@@ -364,7 +371,7 @@ impl Shared {
         self.followed(&heads).await;
         let follows = |t: TableId| {
             let fleet = self.fleet.lock().unwrap();
-            fleet.leases.values().any(|h| h.lease.heads.iter().any(|i| i.1 == t))
+            fleet.leases.values().any(|h| h.lease.options.follow && h.lease.heads.iter().any(|i| i.1 == t))
         };
         let read: Vec<_> = lance.iter().filter(|v| follows(v.0)).copied().collect();
         let manifests = fg_store::tables::manifest_files(&self.store, &read).await; // they open with no GET

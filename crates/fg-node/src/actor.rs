@@ -155,8 +155,8 @@ impl Actor {
     }
 
     /// Runs the oldest pending call, up to `retries` attempts while it raises, then logs it at
-    /// `[block, seq]` and answers it. A reply ends at `Stats`, after its `Checkpoint` if any; the
-    /// checkpoint's link closes after the log row, so it holds the call. Returns whether it did. A dead process fails every
+    /// `[block, seq]` and answers it. A reply ends at `Stats`, after its `Checkpoint` if any, whose
+    /// link closes after the log row; returns whether it checkpointed. A dead process fails every
     /// pending call, and the next call opens a new generation from the last checkpoint.
     pub async fn next(&mut self, args: RecordBatch, sink: &mut dyn Sink) -> Result<bool> {
         let Some((seq, method)) = self.session.pending.front().map(|p| (p.0, p.1.clone())) else {
@@ -167,9 +167,7 @@ impl Actor {
             let mut logs = (std::mem::take(&mut self.logs), None);
             let tried = flushing(self.attempt(seq, &method, &args), sink, &mut logs).await?;
             self.logs = logs.0;
-            if let Some(loc) = logs.1 {
-                self.chain.wrote(loc);
-            }
+            logs.1.into_iter().for_each(|loc| self.chain.wrote(loc));
             match tried {
                 Ok((Err(_), _)) if attempt < self.op.exec.retries => attempt += 1,
                 Ok(reply) => break reply,
@@ -274,9 +272,7 @@ impl Actor {
 
     /// Writes the log rows held as one batch.
     async fn write_logs(&mut self, sink: &mut dyn Sink) -> Result<()> {
-        if let Some(loc) = write(&mut self.logs, sink).await? {
-            self.chain.wrote(loc);
-        }
+        write(&mut self.logs, sink).await?.into_iter().for_each(|loc| self.chain.wrote(loc));
         Ok(())
     }
 

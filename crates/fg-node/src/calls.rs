@@ -253,7 +253,12 @@ pub(crate) fn calls(lease: &Lease, ir: &LeaseIr) -> Result<Vec<ChainCall>> {
             &RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &one)?,
             &[0],
         )?;
-        let mut call_key = keys::cell_key(&op.op_key, &constants.0, &keys);
+        let call_key = keys::cell_key(&op.op_key, &constants.0, &keys);
+        // A kept key's stored chain continues under its own call key (`keep=`).
+        let stored = |c: &Key| lease.state.chains.iter().any(|s| s.call_key == *c);
+        let kept = lease.state.keeps.iter().filter(|k| k.0 == op.op_key).flat_map(|k| &k.1);
+        let kept = kept.map(|k| keys::cell_key(k, &constants.0, &keys)).find(stored);
+        let mut call_key = kept.filter(|_| !stored(&call_key)).unwrap_or(call_key);
         let n = count(lease, &op.name);
         let mut split = by.cloned().map_or(Split::One, |by| Split::By(by, n));
         if n > 1 && split == Split::One && !streams.is_empty() && value.is_none() {

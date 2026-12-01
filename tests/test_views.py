@@ -132,7 +132,7 @@ def test_parent_and_id_joins_of_live_inputs_stream(p):
     parents["y"] = fg.op(double)(parents.x)
     joined = p.view(
         "joined",
-        "SELECT p._id, p.y, c._id AS kid FROM parents p LEFT JOIN copies c ON c._parent = p._id",
+        "SELECT p._id, p.y, c._id AS kid FROM parents p LEFT JOIN copies c ON c.parent = p._id",
     )
     assert p.run(parents.y, copies, joined).wait(20).status == "succeeded"
     got = rows(p, "SELECT _id, y, kid FROM joined ORDER BY _pos")
@@ -141,6 +141,8 @@ def test_parent_and_id_joins_of_live_inputs_stream(p):
         {"_id": "p1", "y": 2, "kid": None},
         {"_id": "p2", "y": 4, "kid": "kids.k1"},
     ]
+    # model.md:29: a copied row's _parent is its source row's identity.
+    assert rows(p, "SELECT _parent FROM copies ORDER BY _pos") == [{"_parent": "k0"}, {"_parent": "k1"}]
 
 
 def test_lookup_join_rejoins_only_changed_ids(p):

@@ -12,7 +12,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, BinaryArray, RecordBatch};
 use fg_link::{Link, Listener, Stream};
 use fg_model::formats::blob_span;
-use fg_model::ids::GenId;
+use fg_model::ids::{GenId, TableId};
 use fg_model::wire::{ActorCall, BlobGet, BlobInfo, Mark, Msg};
 use fg_model::{Error, Result};
 use fg_store::objstore::Store;
@@ -52,12 +52,14 @@ async fn peer(node: Arc<Node>, host: Arc<Host>, link: Link) {
     }
 }
 
-/// The writer and follower gens of an `edge/<writer>/<table>/<follower>` stream.
-fn gens(name: &str) -> Result<(GenId, GenId)> {
+/// The writer gen, table and follower gen of an `edge/<writer>/<table>/<follower>` stream.
+fn gens(name: &str) -> Result<(GenId, TableId, GenId)> {
     let parts: Vec<&str> = name.split('/').collect();
-    let id = |g: &str| g.parse().map(GenId).map_err(|_| bad(name));
+    let id = |g: &str| g.parse().map_err(|_| bad(name));
     match parts[..] {
-        ["edge", writer, _, follower] => Ok((id(writer)?, id(follower)?)),
+        ["edge", writer, table, follower] => {
+            Ok((GenId(id(writer)?), TableId(id(table)?), GenId(id(follower)?)))
+        }
         _ => Err(bad(name)),
     }
 }
@@ -69,7 +71,7 @@ fn bad(name: &str) -> Error {
 /// Forwards one writer's pushes into the follower gen's input, each tagged with the writer:
 /// `Advanced([])` first (the edge is open here), then its events; a close or a break ends it.
 async fn edge(host: &Host, stream: &Stream) -> Result<()> {
-    let (writer, generation) = gens(stream.name())?;
+    let (writer, table, generation) = gens(stream.name())?;
     let Some(Msg::Push(_)) = stream.recv().await? else {
         return Err(Error::Invalid(format!("stream {}: the first message is not Push", stream.name())));
     };
@@ -77,7 +79,7 @@ async fn edge(host: &Host, stream: &Stream) -> Result<()> {
     let input = input
         .ok_or_else(|| Error::NotFound(format!("generation {} reads no live input here", generation.0)))?;
     let opened = Msg::Mark(Mark::Advanced(fg_model::ids::Pos(vec![])));
-    if input.send((writer, opened)).await.is_err() {
+    if input.send((writer, Some(table), opened)).await.is_err() {
         return Ok(()); // the gen ended or was fenced; the writer's rows are moot
     }
     let events = async || -> Result<()> {
@@ -85,25 +87,25 @@ async fn edge(host: &Host, stream: &Stream) -> Result<()> {
             if !matches!(msg, Msg::Rows { .. } | Msg::Void(_) | Msg::Mark(_)) {
                 return Err(Error::Invalid(format!("stream {}: not an edge event", stream.name())));
             }
-            if input.send((writer, msg)).await.is_err() {
+            if input.send((writer, Some(table), msg)).await.is_err() {
                 break;
             }
         }
         Ok(())
     };
     let done = events().await;
-    drop(input.send((writer, Msg::Mark(Mark::End))).await);
+    drop(input.send((writer, Some(table), Msg::Mark(Mark::End))).await);
     done
 }
 
-/// A lease's live input: each event with its writer gen.
-pub(crate) type LiveTx = tokio::sync::mpsc::Sender<(GenId, Msg)>;
+/// A lease's live input: each event with its writer gen and the table it writes.
+pub(crate) type LiveTx = tokio::sync::mpsc::Sender<crate::feed::inbox::Tagged>;
 
 /// The coordinator's word on writer `w` of the live input: granted after the lease (`Push`) or
 /// released (`Ended`); the live merge waits for the one and ends an unopened edge on the other.
-pub(crate) async fn tell(live: &Option<LiveTx>, w: GenId, m: Msg) {
+pub(crate) async fn tell(live: &Option<LiveTx>, (w, table): (GenId, Option<TableId>), m: Msg) {
     if let Some(live) = live {
-        drop(live.send((w, m)).await);
+        drop(live.send((w, table, m)).await);
     }
 }
 

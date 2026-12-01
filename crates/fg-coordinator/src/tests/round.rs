@@ -202,3 +202,23 @@ async fn work_per_round_stays_flat_as_files_grow() {
     }
     assert!(gets[1..].iter().all(|g| *g <= 2), "GETs per round, 2 new fragments each: {gets:?}");
 }
+
+#[tokio::test]
+async fn a_rounds_id_probe_reads_only_the_versions_its_ids_hit() {
+    // It read every version row of the table each round: work that grew with the table's age.
+    let (c, _s) = crate::leases::tests::coordinator().await;
+    let t = c.0.catalog.table_id("t").await.unwrap().unwrap();
+    for i in 0..50 {
+        let id: arrow_array::ArrayRef = Arc::new(arrow_array::StringArray::from(vec![format!("r{i}")]));
+        let x: arrow_array::ArrayRef = Arc::new(arrow_array::Int64Array::from(vec![i]));
+        let rows = arrow_array::RecordBatch::try_from_iter([("_id", id), ("x", x)]).unwrap();
+        c.control(fg_model::rpc::Rpc::Append { table: "t".into() }, vec![rows]).await.unwrap();
+    }
+    let ids = ["r3", "r40", "new"]
+        .map(|id| (fg_logic::keys::id_hash(id), (Pos::default(), Row { file: FileId(1), row: 0 })));
+    let part = Part { generation: GenId(1), table: t, seq: 1, ..Part::default() };
+    let taken = vec![((GenId(1), t), vec![Pending { part, ids: ids.to_vec(), probed: 0 }])];
+    let (hits, read) = crate::validate::hits(&c.0.store, &c.0.catalog, &taken).await.unwrap();
+    let matched: usize = hits[&t].iter().map(|(_, side)| side.len()).sum();
+    assert_eq!((matched, read), (2, 2), "the versions of r3 and r40 only");
+}

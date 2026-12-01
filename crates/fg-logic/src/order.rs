@@ -152,7 +152,7 @@ impl<T, S: Spill<T>> Merge<T, S> {
             (Mark::Advanced(p), Frontier::Above(q)) if p <= q => {}
             (Mark::Advanced(p), _) => *frontier = Frontier::Above(p.clone()),
             (Mark::End, _) => *frontier = Frontier::Nothing,
-            (Mark::Settled(_), _) => {}
+            (Mark::Settled(_) | Mark::Hits(_), _) => {}
         }
     }
 

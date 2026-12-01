@@ -369,8 +369,8 @@ impl Shared {
             lease.state = facts::lease_state(&self.catalog, t, &heads, &columns, &op_keys).await?;
             (lease.ttl_ms, lease.env, lease.inputs) = (self.config.lease_ttl.as_millis() as u64, env, inputs);
             lease.options = options;
-            lease.state.chains = crate::chains::starts(self, &lease, &op_keys).await?;
-            lease.state.stale = crate::chains::stale(self, &lease, &op_keys).await?;
+            lease.state.chains = crate::resume::starts(self, &lease, &op_keys).await?;
+            lease.state.stale = crate::resume::stale(self, &lease, &op_keys).await?;
             lease.state.secrets = self.lease_secrets(&plan.graph).await?;
             lease.region.fragments = fragments.filter(|_| n == 1 && !submit.options.follow);
             grants.push(self.ranks(lease, ids, n).await?);

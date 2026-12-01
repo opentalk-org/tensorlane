@@ -76,21 +76,22 @@ pub(crate) fn by_pos(fragments: Vec<Rows>) -> Rows {
     futures::stream::try_unfold(state, step).boxed()
 }
 
-/// Forwards the live events of `t` past the committed read up to `cursor` (`live::forward`), up
-/// to the producer's `Mark::End`; a `follow=True` lease then goes on with its watch's edits.
+/// Forwards the live events of each edge past its committed read up to its cursor
+/// (`live::forward`), up to its writers' `Mark::End`; a `follow=True` lease then goes on with its
+/// watch's edits.
 pub(crate) async fn follow(
-    t: TableId,
-    cursor: Option<Pos>,
-    edge: Edge,
+    edges: Vec<(TableId, Option<Pos>, Edge)>,
     tx: mpsc::Sender<Result<Event>>,
     watch: Option<(Watch, mpsc::Receiver<Notice>)>,
 ) {
-    let Some((mut watch, mut notices)) = watch else { return forward(t, cursor, edge, tx).await };
-    let mut forwarding = std::pin::pin!(forward(t, cursor, edge, tx.clone()));
+    let all = edges.into_iter().map(|(t, cursor, edge)| forward(t, cursor, edge, tx.clone()));
+    let all = futures::future::join_all(all);
+    let Some((mut watch, mut notices)) = watch else { return drop(all.await) };
+    let mut forwarding = std::pin::pin!(all);
     let mut forwarded = false;
     loop {
         tokio::select! {
-            () = &mut forwarding, if !forwarded => forwarded = true,
+            _ = &mut forwarding, if !forwarded => forwarded = true,
             notice = notices.recv() => {
                 let Some(notice) = notice else { return };
                 let edits = watch.edits(&notice).await;

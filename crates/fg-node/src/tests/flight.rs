@@ -132,3 +132,28 @@ async fn a_held_task_holds_back_only_its_release_not_later_work() {
     order.reap(true).await.unwrap();
     assert_eq!(*released.lock().unwrap(), 6);
 }
+
+#[tokio::test]
+async fn a_call_failing_mid_way_keeps_its_answered_rows_and_hands_the_rest() {
+    // Row 0 answers, row 1 runs out of time: row 1 has spent an attempt, rows 2 and 3 go alone.
+    let calls = Mutex::new(vec![]);
+    let call = |rows: Vec<usize>, run: Option<Arc<Running>>| -> BoxFuture<'_, Answer<usize>> {
+        calls.lock().unwrap().push(rows.clone());
+        Box::pin(async move {
+            let Some(r) = run else { return Ok((1, vec![])) };
+            r.started();
+            r.claim(1);
+            let n = r.cut(1);
+            Ok((n, vec![(1, timed_out(Duration::from_secs(1)))]))
+        })
+    };
+    let (p, limit) = (policy(2), Limit::new(4));
+    let t = Tries { policy: &p, limit: &limit, call: &call, done: &ignore::<usize>, handoff: true };
+    let mut got: Vec<_> =
+        attempt(vec![vec![0, 1, 2, 3]], &t).await.into_iter().map(|g| (g.0, g.1.is_ok())).collect();
+    got.sort();
+    assert_eq!(got, [(vec![0, 1], true), (vec![1], true), (vec![2], true), (vec![3], true)]);
+    let mut calls = calls.into_inner().unwrap();
+    calls.sort();
+    assert_eq!(calls, [vec![0, 1, 2, 3], vec![1], vec![2], vec![3]], "no answered row runs again");
+}

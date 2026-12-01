@@ -1,0 +1,451 @@
+== fg 
+Usage: fg <COMMAND>
+
+Commands:
+  server   Run the coordinator
+  node     Run a node
+  wait     Wait for a job
+  sql      Run SQL
+  status   Show a job's state
+  cancel   Cancel a job
+  token    
+  secret   
+  store    
+  project  
+  worker   
+  update   Update the cluster
+  gc       Collect garbage
+  retry    Retry a job's failures
+  doctor   Check the cluster
+  cache    
+  cluster  
+  top      Show workers by state and each running job's progress
+  nodes    Show the nodes: health, resources and version
+  leases   Show each node's leases and generations
+  errors   Summarize a job's recorded failures
+  graph    Show what each step of a job read, wrote and waited for
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+== fg wait
+Wait for a job
+
+Usage: fg wait [OPTIONS] <job>
+
+Arguments:
+  <job>  
+
+Options:
+      --timeout <timeout>  
+      --project <project>  [env: FG_PROJECT=]
+      --store <store>      [env: FG_STORE=]
+      --cluster <cluster>  [env: FG_CLUSTER=]
+      --json               
+  -h, --help               Print help
+== fg sql
+Run SQL
+
+Usage: fg sql [OPTIONS] <query>
+
+Arguments:
+  <query>  
+
+Options:
+      --project <project>  [env: FG_PROJECT=]
+      --store <store>      [env: FG_STORE=]
+      --cluster <cluster>  [env: FG_CLUSTER=]
+      --json               
+  -h, --help               Print help
+== fg status
+Show a job's state
+
+Usage: fg status [OPTIONS] <job>
+
+Arguments:
+  <job>  
+
+Options:
+      --project <project>  [env: FG_PROJECT=]
+      --store <store>      [env: FG_STORE=]
+      --cluster <cluster>  [env: FG_CLUSTER=]
+      --json               
+  -h, --help               Print help
+== fg cancel
+Cancel a job
+
+Usage: fg cancel [OPTIONS] <job>
+
+Arguments:
+  <job>  
+
+Options:
+      --project <project>  [env: FG_PROJECT=]
+      --store <store>      [env: FG_STORE=]
+      --cluster <cluster>  [env: FG_CLUSTER=]
+      --json               
+  -h, --help               Print help
+== fg token
+Usage: fg token <COMMAND>
+
+Commands:
+  create  Create a token
+  revoke  Revoke a token
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+== fg token create
+Create a token
+
+Usage: fg token create [OPTIONS]
+
+Options:
+      --org <org>          
+      --node               
+      --owner              
+      --hosts <hosts>      
+      --policy <policy>    
+      --project <project>  [env: FG_PROJECT=]
+      --store <store>      [env: FG_STORE=]
+      --cluster <cluster>  [env: FG_CLUSTER=]
+      --json               
+  -h, --help               Print help
+== fg token revoke
+Revoke a token
+
+Usage: fg token revoke [OPTIONS] <id>
+
+Arguments:
+  <id>  
+
+Options:
+      --project <project>  [env: FG_PROJECT=]
+      --store <store>      [env: FG_STORE=]
+      --cluster <cluster>  [env: FG_CLUSTER=]
+      --json               
+  -h, --help               Print help
+== fg secret
+Usage: fg secret <COMMAND>
+
+Commands:
+  set   Set a secret
+  rm    Remove a secret
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+== fg secret set
+Set a secret
+
+Usage: fg secret set [OPTIONS] <name>
+
+Arguments:
+  <name>  
+
+Options:
+      --project <project>  [env: FG_PROJECT=]
+      --store <store>      [env: FG_STORE=]
+      --cluster <cluster>  [env: FG_CLUSTER=]
+      --json               
+  -h, --help               Print help
+== fg secret rm
+Remove a secret
+
+Usage: fg secret rm [OPTIONS] <name>
+
+Arguments:
+  <name>  
+
+Options:
+      --project <project>  [env: FG_PROJECT=]
+      --store <store>      [env: FG_STORE=]
+      --cluster <cluster>  [env: FG_CLUSTER=]
+      --json               
+  -h, --help               Print help
+== fg store
+Usage: fg store <COMMAND>
+
+Commands:
+  set    Set a store
+  ls     List stores
+  unset  Unset a store
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+== fg store set
+Set a store
+
+Usage: fg store set [OPTIONS] <target>
+
+Arguments:
+  <target>  
+
+Options:
+      --org <org>                
+      --role <role>              
+      --endpoint <endpoint>      
+      --region <region>          
+      --access-key <access-key>  
+      --secret-key-stdin         
+      --allow-http               
+      --default                  
+      --project <project>        [env: FG_PROJECT=]
+      --store <store>            [env: FG_STORE=]
+      --cluster <cluster>        [env: FG_CLUSTER=]
+      --json                     
+  -h, --help                     Print help
+== fg store ls
+List stores
+
+Usage: fg store ls [OPTIONS]
+
+Options:
+      --org <org>          
+      --project <project>  [env: FG_PROJECT=]
+      --store <store>      [env: FG_STORE=]
+      --cluster <cluster>  [env: FG_CLUSTER=]
+      --json               
+  -h, --help               Print help
+== fg store unset
+Unset a store
+
+Usage: fg store unset [OPTIONS] <target>
+
+Arguments:
+  <target>  
+
+Options:
+      --org <org>          
+      --project <project>  [env: FG_PROJECT=]
+      --store <store>      [env: FG_STORE=]
+      --cluster <cluster>  [env: FG_CLUSTER=]
+      --json               
+  -h, --help               Print help
+== fg project
+Usage: fg project <COMMAND>
+
+Commands:
+  rm    Remove a project
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+== fg project rm
+Remove a project
+
+Usage: fg project rm [OPTIONS] <name>
+
+Arguments:
+  <name>  
+
+Options:
+      --project <project>  [env: FG_PROJECT=]
+      --store <store>      [env: FG_STORE=]
+      --cluster <cluster>  [env: FG_CLUSTER=]
+      --json               
+  -h, --help               Print help
+== fg worker
+Usage: fg worker <COMMAND>
+
+Commands:
+  stop   Stop a worker
+  scale  Scale a worker
+  start  Start a worker by hand: a node that runs only NAME's ops, until `fg worker stop NAME`
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+== fg worker stop
+Stop a worker
+
+Usage: fg worker stop [OPTIONS] <name>
+
+Arguments:
+  <name>  
+
+Options:
+      --project <project>  [env: FG_PROJECT=]
+      --store <store>      [env: FG_STORE=]
+      --cluster <cluster>  [env: FG_CLUSTER=]
+      --json               
+  -h, --help               Print help
+== fg worker scale
+Scale a worker
+
+Usage: fg worker scale [OPTIONS] <name> <count>
+
+Arguments:
+  <name>   
+  <count>  
+
+Options:
+      --project <project>  [env: FG_PROJECT=]
+      --store <store>      [env: FG_STORE=]
+      --cluster <cluster>  [env: FG_CLUSTER=]
+      --json               
+  -h, --help               Print help
+== fg worker start
+Start a worker by hand: a node that runs only NAME's ops, until `fg worker stop NAME`
+
+Usage: fg worker start --connect <connect> <name>
+
+Arguments:
+  <name>  
+
+Options:
+      --connect <connect>  [env: FG_CLUSTER=]
+  -h, --help               Print help
+== fg update
+Update the cluster
+
+Usage: fg update [OPTIONS] <version>
+
+Arguments:
+  <version>  
+
+Options:
+      --project <project>  [env: FG_PROJECT=]
+      --store <store>      [env: FG_STORE=]
+      --cluster <cluster>  [env: FG_CLUSTER=]
+      --json               
+  -h, --help               Print help
+== fg gc
+Collect garbage
+
+Usage: fg gc [OPTIONS] [target]
+
+Arguments:
+  [target]  
+
+Options:
+      --project <project>  [env: FG_PROJECT=]
+      --store <store>      [env: FG_STORE=]
+      --cluster <cluster>  [env: FG_CLUSTER=]
+      --json               
+  -h, --help               Print help
+== fg retry
+Retry a job's failures
+
+Usage: fg retry [OPTIONS] <job>
+
+Arguments:
+  <job>  
+
+Options:
+      --only-errors        
+      --workers <workers>  
+      --filter <filter>    
+      --project <project>  [env: FG_PROJECT=]
+      --store <store>      [env: FG_STORE=]
+      --cluster <cluster>  [env: FG_CLUSTER=]
+      --json               
+  -h, --help               Print help
+== fg doctor
+Check the cluster
+
+Usage: fg doctor [OPTIONS]
+
+Options:
+      --project <project>  [env: FG_PROJECT=]
+      --store <store>      [env: FG_STORE=]
+      --cluster <cluster>  [env: FG_CLUSTER=]
+      --json               
+  -h, --help               Print help
+== fg cache
+Usage: fg cache <COMMAND>
+
+Commands:
+  gc    Collect a node's cache
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+== fg cache gc
+Collect a node's cache
+
+Usage: fg cache gc [OPTIONS]
+
+Options:
+      --project <project>  [env: FG_PROJECT=]
+      --store <store>      [env: FG_STORE=]
+      --cluster <cluster>  [env: FG_CLUSTER=]
+      --json               
+  -h, --help               Print help
+== fg cluster
+Usage: fg cluster <COMMAND>
+
+Commands:
+  rm     Remove a node
+  token  Print a join token
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+== fg cluster rm
+Remove a node
+
+Usage: fg cluster rm [OPTIONS] <node>
+
+Arguments:
+  <node>  
+
+Options:
+      --project <project>  [env: FG_PROJECT=]
+      --store <store>      [env: FG_STORE=]
+      --cluster <cluster>  [env: FG_CLUSTER=]
+      --json               
+  -h, --help               Print help
+== fg cluster token
+Print a join token
+
+Usage: fg cluster token [OPTIONS]
+
+Options:
+      --project <project>  [env: FG_PROJECT=]
+      --store <store>      [env: FG_STORE=]
+      --cluster <cluster>  [env: FG_CLUSTER=]
+      --json               
+  -h, --help               Print help
+== fg server
+Run the coordinator
+
+Usage: fg server [OPTIONS] --store <store>
+
+Options:
+      --store <store>                          [env: FG_STORE=]
+      --force-takeover                         
+      --snapshot-interval <snapshot-interval>  [default: 60s]
+  -h, --help                                   Print help
+== fg node
+Run a node
+
+Usage: fg node [OPTIONS] [COMMAND]
+
+Commands:
+  join  Join the cluster a join URI names
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+      --connect <connect>  [env: FG_CLUSTER=]
+      --runtime <runtime>  
+      --policy <policy>    
+      --memory <memory>    
+      --check              
+  -h, --help               Print help
+== fg top
+Show workers by state and each running job's progress
+
+Usage: fg top [OPTIONS] [job]
+
+Arguments:
+  [job]  
+
+Options:
+      --project <project>  [env: FG_PROJECT=]
+      --store <store>      [env: FG_STORE=]
+      --cluster <cluster>  [env: FG_CLUSTER=]
+      --json               
+  -h, --help               Print help

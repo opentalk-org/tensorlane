@@ -90,7 +90,9 @@ pub struct ValueRow {
     pub name: String,
     pub op_key: Key,
     pub call_key: Key,
-    pub blob: String,
+    /// `ValueAt`: exactly one of `blob` and `inline` is set (the table checks it).
+    pub blob: Option<String>,
+    pub inline: Option<Vec<u8>>,
     pub job: JobId,
     pub committed: Time,
 }

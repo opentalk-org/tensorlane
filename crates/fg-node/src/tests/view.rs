@@ -1,6 +1,8 @@
 use super::*;
+use crate::stored::ViewDriver;
 use crate::zset::{session, weights};
 use arrow_array::{ArrayRef, Int8Array, Int64Array, StringArray};
+use fg_model::ids::TableId;
 use fg_store::objstore::Store;
 use fg_testkit::TempStore;
 use futures::{TryStreamExt, future::BoxFuture, stream::BoxStream};
@@ -284,7 +286,7 @@ async fn view_driver_stores_rows_and_voids_them_by_id() {
     let mut sink = Sink::new(store.unwrap(), p, out, std::time::Duration::from_secs(3600));
     let spill =
         Spill { store: Store::new(Arc::new(s.faults.clone()), &s.url).unwrap(), dir: "w".into(), budget: 1 };
-    let mut d = ViewDriver::new(v, vec![TableId(1)], &spill, false);
+    let mut d = ViewDriver::new(v, vec![TableId(1)], &spill, None);
     let mut send = async |rows: &[Row<'_>]| {
         let msg = Msg::Rows { batch: edge("g", rows), file: FileId(16) };
         d.on(Event { table: TableId(1), msg }, &mut sink).await?;

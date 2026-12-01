@@ -154,6 +154,7 @@ impl Node {
         let outbox = Outbox::new(self.window.clone(), lease.ids.clone());
         let mut p = Publisher::new(lease.generation, t, stream, outbox);
         done.await?.written.into_iter().try_for_each(|f| p.written(f))?;
+        p.next.last = true; // its only part ends the lease
         p.publish(Round::Now).await?;
         p.settled().await?;
         Ok(vec![(t, p.seq())])
@@ -168,7 +169,7 @@ impl Node {
     pub(crate) async fn run_replying(
         &self,
         lease: Lease,
-        input: mpsc::Receiver<(GenId, Msg)>,
+        input: mpsc::Receiver<crate::feed::inbox::Tagged>,
         (control, replies): (mpsc::Receiver<Msg>, Option<mpsc::Sender<Msg>>),
         link: &fg_link::Link,
         out: mpsc::Sender<Msg>,
@@ -205,7 +206,6 @@ impl Node {
             sink.puts = self.puts.clone();
             sink.tables(calls.into_iter().map(|c| (c, mpsc::channel(1).0)).collect(), BTreeSet::new());
             actor.serve(asks, &mut sink).await?;
-            sink.publish(Round::Now).await?;
             return sink.settle_all().await;
         }
         let dir = self.host.tmp.call()?;
@@ -214,7 +214,7 @@ impl Node {
         let (notices, watched) = mpsc::channel(QUEUE);
         let watched = lease.options.follow.then_some(watched);
         let (feed, (first, queue)) =
-            crate::feed::feed(self.store.clone(), &lease, &drivers, (input, gated, watched))?;
+            crate::feed::feed(self.store.clone(), &lease, &drivers, (input, gated, watched), dir.path())?;
         let at = (lease.generation, lease.table);
         // Each table the lease writes pushes its rows to its own followers (O-D5).
         let (mut pushes, mut followers) = (vec![], BTreeMap::new());
@@ -341,7 +341,6 @@ async fn stages(
             }
         }
     }
-    sink.publish(Round::Now).await?;
     sink.settle_all().await
 }
 

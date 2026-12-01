@@ -88,3 +88,19 @@ async fn unreported_reads_past_the_hold_are_hashed_from_the_store() {
     assert_eq!(seen[0].0, seen[1].0, "the same input digest");
     assert_eq!((seen[0].1, seen[1].1), (0, 1), "rows past the hold come from one store read");
 }
+#[tokio::test]
+async fn a_small_value_rides_its_record_with_no_blob() {
+    // A value of at most `INLINE` IPC bytes is held in its record (its catalog row): no pack.
+    let (w, s) = (Arc::new(Reduce::default()), &mut Sunk::default());
+    let mut r = Range::new(Spec { value: Some("v".into()), ..spec(0, false) }, w.clone(), Start::default());
+    r.feed(Event::Rows { input: 0, batch: rows(&[1]), file: FileId(901) }, s).await.unwrap();
+    r.feed(Event::End { input: 0 }, s).await.unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while r.status == ChainStatus::Open {
+        assert!(Instant::now() < end, "the reduce returns");
+        tokio::task::yield_now().await;
+        r.replies(s, None).await.unwrap();
+    }
+    let values = s.outs("Value");
+    assert!(values.len() == 1 && values[0].contains("Inline"), "{values:?}");
+}

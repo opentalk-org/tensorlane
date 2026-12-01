@@ -1,0 +1,185 @@
+//! Where a lease's stored chains resume (core-model §5, F3/F4), and which chains its new code
+//! replaces.
+//!
+//! - F4 is per position for a chain's first input: its earliest change since the chain's last
+//!   read (voided rows, the first row of each added fragment) misses the links that read it, and
+//!   the chain resumes before the first of them. A change of another input restarts it at link 0.
+//! - `keep=`: a kept key's chain continues under the key that keeps it, and a stream's output
+//!   names the key whose chains wrote it (`streamed_by`), as 1→N coverage does for expansions.
+
+use crate::Shared;
+use arrow_array::cast::AsArray;
+use fg_logic::chain::Change;
+use fg_logic::decide::{self, Decision};
+use fg_logic::ir::{GraphSpec, LeaseIr, Name, Node};
+use fg_model::fleet::{Chain, LinkRow};
+use fg_model::ids::{Key, Pos, RowAddr};
+use fg_model::lease::{ChainStart, Lease};
+use fg_model::part::LinkRecord;
+use fg_model::record::{ChainKind, Query};
+use fg_model::wire::Work;
+use fg_model::{Error, Result};
+use fg_store::catalog::Catalog;
+
+/// The stored chains on the tables `lease` writes whose op has the name of one it runs under
+/// another key, not kept, with the rows of their links (`LeaseState::stale`): a code change
+/// replaces a stream's or source's output, so its old rows go when the new code writes.
+pub(crate) async fn stale(
+    s: &crate::Shared,
+    lease: &Lease,
+    op_keys: &[Key],
+) -> Result<Vec<(fg_model::part::ChainRecord, Vec<fg_model::formats::Loc>)>> {
+    let ids = crate::facts::writes(lease).iter().map(|t| t.0.to_string()).collect::<Vec<_>>().join(", ");
+    if op_keys.is_empty() {
+        return Ok(vec![]);
+    }
+    let q = |filter: String, binds: Vec<serde_json::Value>| Query {
+        filter: Some(filter),
+        binds,
+        ..Query::default()
+    };
+    let chains = format!("SELECT op_key FROM chains WHERE table_id IN ({ids}) AND links > 0");
+    let ops = s.catalog.rows::<fg_model::fleet::Op>(q(format!("op_key IN ({chains})"), vec![])).await?;
+    let kept = lease.state.keeps.iter().flat_map(|k| &k.1);
+    let current: Vec<Key> = op_keys.iter().chain(kept).copied().collect();
+    // The names of the ops it runs, from its graph: a new op's row is recorded after its leases.
+    let Work::Graph(ir) = &lease.work else { return Ok(vec![]) };
+    let ir = LeaseIr::decode(ir)?;
+    let named = ir.run.iter().filter_map(|n| crate::options::op_of(&ir.graph, n));
+    let names: std::collections::BTreeSet<&str> =
+        named.filter(|o| op_keys.contains(&o.op_key)).map(|o| o.name.as_str()).collect();
+    let old =
+        |k: &Key| !current.contains(k) && ops.iter().any(|o| o.op_key == *k && names.contains(&*o.name));
+    let mut out = vec![];
+    let all = s.catalog.rows::<Chain>(q(format!("table_id IN ({ids}) AND links > 0"), vec![])).await?;
+    for c in all.into_iter().filter(|c| old(&c.op_key) && c.kind != ChainKind::Group) {
+        let links =
+            s.catalog.rows::<LinkRow>(q("call_key = ?".into(), vec![c.call_key.to_string().into()])).await?;
+        let mut rows = vec![];
+        for l in links {
+            let loc: Vec<fg_model::formats::Loc> =
+                serde_json::from_str(&l.rows).map_err(|e| Error::Corrupt(format!("links row: {e}")))?;
+            rows.extend(loc);
+        }
+        let (call_key, op_key, block, kind, status) = (c.call_key, c.op_key, c.block, c.kind, c.status);
+        let seed = c.seed as u64;
+        out.push((
+            fg_model::part::ChainRecord { call_key, op_key, block, kind, status, links: 0, seed },
+            rows,
+        ));
+    }
+    Ok(out)
+}
+
+/// Where `lease` starts the stored chains of `op_keys` on the tables it writes: from the first
+/// link to compute, with the stored links `k >= from - 1` and where each link's state sits (one
+/// pack lookup per table).
+pub(crate) async fn starts(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result<Vec<ChainStart>> {
+    let tables = crate::facts::writes(lease);
+    let ids = tables.iter().map(|t| t.0.to_string()).collect::<Vec<_>>().join(", ");
+    let by_table = |filter: String, order: &str| Query {
+        filter: Some(filter),
+        order: Some(order.into()),
+        ..Query::default()
+    };
+    let chains = s.catalog.rows::<Chain>(by_table(format!("table_id IN ({ids})"), "call_key")).await?;
+    // A kept key's chain continues under the key that keeps it (`keep=`).
+    let kept: Vec<Key> = lease.state.keeps.iter().flat_map(|k| k.1.iter().copied()).collect();
+    let ours = |c: &Chain| op_keys.contains(&c.op_key) || kept.contains(&c.op_key);
+    let chains: Vec<Chain> = chains.into_iter().filter(ours).collect();
+    if chains.is_empty() {
+        return Ok(vec![]);
+    }
+    let of_table = format!("call_key IN (SELECT call_key FROM chains WHERE table_id IN ({ids}))");
+    let mut links = s.catalog.rows::<LinkRow>(by_table(of_table, "call_key, k")).await?;
+    let ir = match &lease.work {
+        Work::Graph(ir) => LeaseIr::decode(ir)?,
+        Work::System(_) => return Ok(vec![]),
+    };
+    let mut out = vec![];
+    for c in chains {
+        let split = links.partition_point(|l| l.call_key <= c.call_key);
+        let mine: Vec<LinkRecord> = links
+            .drain(..split)
+            .filter(|l| l.call_key == c.call_key)
+            .map(crate::chains::record)
+            .collect::<Result<_>>()?;
+        let read = mine.last().map_or(0, |l| l.read_version);
+        let changes = match c.kind {
+            ChainKind::Source => Some(vec![]),
+            _ => changes(s, lease, &streams(&ir, lease, c.op_key), read).await?,
+        };
+        let refresh = lease.options.refresh.contains(&c.op_key);
+        let stored = decide::Stored { status: c.status, links: &mine };
+        let from = match changes {
+            None => 0,
+            Some(changes) => match decide::chain(Some(stored), &changes, false, refresh) {
+                Decision::From(j) => j,
+                Decision::Hit | Decision::Covered => mine.len() as u64,
+            },
+        };
+        let links: Vec<LinkRecord> = mine.into_iter().filter(|l| l.k + 1 >= from).collect();
+        let hashes: Vec<&str> = links.iter().filter_map(|l| l.state.as_deref()).collect();
+        let mut at = s.blobs_in(&hashes, crate::chains::Packs::Of(c.table_id)).await?.into_iter();
+        let state_at = links.iter().map(|l| l.state.as_ref().and_then(|_| at.next().flatten())).collect();
+        out.push(ChainStart { call_key: c.call_key, block: c.block, from, links, state_at });
+    }
+    Ok(out)
+}
+
+/// The tables the chain of `op_key` (or of the key keeping it) streams over, in parameter order.
+fn streams(ir: &LeaseIr, lease: &Lease, op_key: Key) -> Vec<String> {
+    let keeps = |k: &Key| lease.state.keeps.iter().any(|(new, old)| *new == *k && old.contains(&op_key));
+    let ours = |n: &&Name| {
+        crate::options::op_of(&ir.graph, n).is_some_and(|o| o.op_key == op_key || keeps(&o.op_key))
+    };
+    let node = ir.run.iter().find(ours).and_then(|n| ir.graph.nodes.get(n));
+    node.map_or(vec![], |n| n.streams().into_iter().map(String::from).collect())
+}
+
+/// The earliest change of each input `tables` (producer i) since catalog version `read` (F4), its
+/// voided rows' and its added fragments' first positions; `None`: restart at link 0 (another
+/// input changed, or a version is gone).
+async fn changes(s: &Shared, lease: &Lease, tables: &[String], read: u64) -> Result<Option<Vec<Change>>> {
+    let mut out = vec![];
+    for (i, name) in tables.iter().enumerate() {
+        let Some(&(_, t, now)) = lease.heads.iter().find(|h| &h.0 == name) else { return Ok(None) };
+        let now = match (now, i) {
+            (Some(now), _) if now == read => continue,
+            (Some(now), 0) => now,
+            _ => return Ok(None),
+        };
+        let versions = s.catalog.versions(t).await?;
+        let lance =
+            |v| versions.iter().find(|x| x.version == v).map(|x| if x.lance == 0 { v } else { x.lance });
+        let (Some(from), Some(to)) = (lance(read), lance(now)) else { return Ok(None) };
+        let diff = fg_store::tables::version_diff(&s.store, t, from, to).await?;
+        let mut at: Vec<Pos> = diff.deleted.into_iter().map(|d| d.1).collect();
+        for f in diff.added {
+            let first = fg_store::tables::take(&s.store, t, to, &[RowAddr::new(f, 0)], &["_pos"]).await?;
+            let list = first.column(0).as_list_opt::<i32>().ok_or_else(|| Error::Corrupt("_pos".into()))?;
+            at.extend(Pos::from_arrow(list)?);
+        }
+        out.extend(at.into_iter().min().map(|at| Change { producer: i as u32, at }));
+    }
+    Ok(Some(out))
+}
+
+/// The key whose stored chains wrote each stream's or source's output: another key with chains on
+/// the table it writes (what `keep=` keeps; a renamed function writes the same output).
+pub(crate) async fn streamed_by(catalog: &Catalog, graph: &GraphSpec) -> Result<Vec<(Name, Key)>> {
+    let mut out = vec![];
+    for (name, node) in &graph.nodes {
+        let (Name::Rows(_), Node::Rows { over: None, op, .. }) = (name, node) else { continue };
+        let Some(table) = fg_logic::loops::output_table(graph, name) else { continue };
+        let Some(t) = catalog.table_id(table).await? else { continue };
+        let chains = format!("SELECT op_key FROM chains WHERE table_id = {} AND links > 0", t.0);
+        let filter = format!("op_key <> ? AND op_key IN ({chains})");
+        let binds = vec![op.op_key.to_string().into()];
+        let ops = catalog
+            .rows::<fg_model::fleet::Op>(Query { filter: Some(filter), binds, ..Query::default() })
+            .await?;
+        out.extend(ops.last().map(|o| (name.clone(), o.op_key)));
+    }
+    Ok(out)
+}

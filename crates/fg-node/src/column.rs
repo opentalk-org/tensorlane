@@ -118,9 +118,6 @@ impl<'a> Column<'a> {
                 None => misses.push(r),
             }
         }
-        if !misses.is_empty() {
-            fg_store::blobs::ahead(&self.store, &stamp::args(&st.params, &batch, &misses)?); // read at once
-        }
         let cost = st.op.exec.batch.as_ref().and_then(|b| b.cost.as_deref());
         let cost = cost.and_then(|c| batch.column_by_name(c));
         let costs = cost.map(|c| batcher::costs(&take(c, &rows(&misses), None)?)).transpose()?;
@@ -170,7 +167,9 @@ impl<'a> Column<'a> {
                     }
                     let call = stamp::call(&st.op, key, args);
                     let timeout = self.policy.timeout.map(|t| t * picked.len() as u32); // per row
-                    let mut answered = 0; // rows reported so far: the worker sends them in order
+                    // Rows reported so far (the worker sends them in order), their type and
+                    // the ones that raised.
+                    let (mut answered, mut typed, mut raised) = (0, None, vec![]);
                     let mut seen = |m: Option<&fg_model::wire::Msg>| match (m, &run) {
                         (None, Some(r)) => r.started(),
                         (Some(fg_model::wire::Msg::Batch(b)), _) => {
@@ -179,6 +178,8 @@ impl<'a> Column<'a> {
                             let live = run.as_ref().map_or(picked.len(), |r| (r.claim(answered), r.live()).1);
                             let msg = vec![fg_model::wire::Msg::Batch(b.clone())];
                             if let Ok(((meta, a), bad)) = batcher::values(msg, b.num_rows()) {
+                                typed = Some((meta.clone(), a.data_type().clone()));
+                                raised.extend(bad.iter().map(|(j, f)| (from + j, f.clone())));
                                 let ok: Vec<usize> = (0..b.num_rows())
                                     .filter(|j| from + j < live && !bad.iter().any(|f| f.0 == *j))
                                     .collect();
@@ -190,7 +191,21 @@ impl<'a> Column<'a> {
                         }
                         _ => {}
                     };
-                    let replies = batcher::exchange(&self.slots, call, timeout, turn, &mut seen).await?;
+                    let replies = match batcher::exchange(&self.slots, call, timeout, turn, &mut seen).await {
+                        Ok(replies) => replies,
+                        // Failed after rows answered: those stand, the running row failed (an
+                        // attempt) and the rows after it go to calls of their own.
+                        Err(fault) => {
+                            let (Some(r), Some((meta, ty))) = (&run, typed) else { return Err(fault) };
+                            if fault.timed_out() {
+                                self.limit.restart();
+                            }
+                            let n = r.cut(answered);
+                            raised.retain(|f| f.0 < n);
+                            raised.extend((answered < n).then_some((answered, fault)));
+                            return Ok(((meta, new_null_array(&ty, n)), raised));
+                        }
+                    };
                     stats = replies
                         .iter()
                         .rev()
@@ -254,7 +269,12 @@ impl<'a> Column<'a> {
         };
         let probed: Vec<Key> = open.iter().map(|r| keys[*r]).collect();
         let hits = self.hits.probe(&self.store, &probed).await?;
-        let hits = open.iter().zip(hits).map(|(r, h)| h.filter(|_| self.only || !sliced(*r))).collect();
+        let hits: Vec<_> =
+            open.iter().zip(hits).map(|(r, h)| h.filter(|_| self.only || !sliced(*r))).collect();
+        let misses: Vec<usize> = open.iter().zip(&hits).filter(|h| h.1.is_none()).map(|h| *h.0).collect();
+        if !misses.is_empty() {
+            fg_store::blobs::ahead(&self.store, &stamp::args(&st.params, batch, &misses)?); // before `cut`
+        }
         Ok(Probed { open, keys, hits })
     }
 

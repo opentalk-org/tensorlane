@@ -103,8 +103,9 @@ impl Shared {
         Ok(())
     }
 
-    /// Keeps the cells and failures of one batch; returns its computed rows.
-    fn release(&self, stages: Vec<Computed>) -> Result<RecordBatch> {
+    /// Keeps the cells and failures of one batch; returns its computed rows, and all its rows (a
+    /// value of the lease reads hits too).
+    fn release(&self, stages: Vec<Computed>) -> Result<(RecordBatch, RecordBatch)> {
         let mut computed: Vec<u32> = vec![];
         for (i, c) in stages.iter().enumerate() {
             self.cells(i, c)?;
@@ -118,10 +119,11 @@ impl Shared {
         computed.sort();
         computed.dedup();
         let batch = &stages.last().expect("a lease has stages").batch;
-        Ok(match computed.len() == batch.num_rows() {
+        let computed = match computed.len() == batch.num_rows() {
             true => batch.clone(),
             false => take_record_batch(batch, &UInt32Array::from(computed))?,
-        })
+        };
+        Ok((computed, batch.clone()))
     }
 }
 
@@ -264,11 +266,13 @@ impl Driver for Cell {
                         let work = (shared.clone(), rows, (probed, Turn { roomed, sent }));
                         // Its cells commit as soon as computed; its rows go downstream in order.
                         let work = async move { work.0.release(work.0.compute(work.1, Some(work.2)).await?) };
-                        self.order.spawn(permit, work, move |batch| {
+                        self.order.spawn(permit, work, move |(batch, all)| {
                             Box::pin(async move {
                                 start.inspect(|q| q.started());
+                                if let Some(s) = tee.filter(|_| all.num_rows() > 0) {
+                                    s.routed(Msg::Rows { batch: all, file });
+                                }
                                 if batch.num_rows() > 0 {
-                                    tee.inspect(|s| s.routed(Msg::Rows { batch: batch.clone(), file }));
                                     drop(edge.send(Msg::Rows { batch, file }).await);
                                 }
                                 Ok(())

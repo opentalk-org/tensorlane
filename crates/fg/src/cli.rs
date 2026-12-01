@@ -1,209 +1,234 @@
-//! The client commands, generated from `rpc::TABLE`: each entry with a CLI name is a subcommand
-//! (a two-word name nests, as `token create`), its help is the table's, and its arguments come
-//! from `ARGS`. A parsed command becomes one `Rpc`; the reply prints as JSON or text.
+//! The client commands (docs/contract/cli.md): `Cmd`, one variant per command, its doc comment
+//! the help. A parsed command becomes one `Rpc`; the reply prints as JSON or text.
 
-use clap::{Arg, ArgAction, ArgMatches, Command};
+use clap::Subcommand;
 use fg_model::ids::JobId;
 use fg_model::record::JobState;
-use fg_model::rpc::{GcReport, Reply, Rpc, StoreOptions, TABLE, TokenKind};
+use fg_model::rpc::{GcReport, Reply, Rpc, StoreOptions, TokenKind};
 use fg_model::{Error, Result};
+use serde::Serialize;
 
-/// An argument of a client command.
-#[derive(Clone, Copy)]
-pub(crate) enum A {
-    /// A required positional value.
-    Pos(&'static str),
-    /// An optional positional value.
-    Maybe(&'static str),
-    /// `--name VALUE`.
-    Opt(&'static str),
-    /// `--name`.
-    Flag(&'static str),
+#[derive(Subcommand, Clone, PartialEq, Debug)]
+pub(crate) enum Cmd {
+    /// Wait for a job
+    Wait {
+        job: String,
+        #[arg(long)]
+        timeout: Option<f64>,
+    },
+    /// Run SQL
+    Sql { query: String },
+    /// Show a job's state
+    Status { job: String },
+    /// Cancel a job
+    Cancel { job: String },
+    #[command(subcommand)]
+    Token(Token),
+    #[command(subcommand)]
+    Secret(Secret),
+    #[command(subcommand)]
+    Store(Store),
+    #[command(subcommand)]
+    Project(Project),
+    #[command(subcommand)]
+    Worker(Worker),
+    /// Update the cluster
+    Update { version: String },
+    /// Collect garbage
+    Gc { target: Option<String> },
+    /// Retry a job's failures
+    Retry {
+        job: String,
+        #[arg(long)]
+        only_errors: bool,
+        #[arg(long)]
+        workers: Option<u32>,
+        #[arg(long)]
+        filter: Option<String>,
+    },
+    /// Check the cluster
+    Doctor,
+    #[command(subcommand)]
+    Cache(Cache),
+    #[command(subcommand)]
+    Cluster(Cluster),
 }
 
-/// The arguments of each CLI command of `TABLE`, by variant.
-pub(crate) const ARGS: &[(&str, &[A])] = {
-    use A::*;
-    &[
-        ("Wait", &[Pos("job"), Opt("timeout")]),
-        ("Sql", &[Pos("query")]),
-        ("Status", &[Pos("job")]),
-        ("Cancel", &[Pos("job")]),
-        ("TokenCreate", &[Opt("org"), Flag("node"), Flag("owner"), Opt("hosts"), Opt("policy")]),
-        ("TokenRevoke", &[Pos("id")]),
-        ("SecretSet", &[Pos("name")]),
-        ("SecretRm", &[Pos("name")]),
-        (
-            "StoreSet",
-            &[
-                Pos("target"),
-                Opt("org"),
-                Opt("role"),
-                Opt("endpoint"),
-                Opt("region"),
-                Opt("access-key"),
-                Flag("secret-key-stdin"),
-                Flag("allow-http"),
-                Flag("default"),
-            ],
-        ),
-        ("StoreLs", &[Opt("org")]),
-        ("StoreUnset", &[Pos("target"), Opt("org")]),
-        ("ProjectRm", &[Pos("name")]),
-        ("WorkerStop", &[Pos("name")]),
-        ("Upgrade", &[Pos("version")]),
-        ("Gc", &[Maybe("target")]),
-        ("Retry", &[Pos("job"), Flag("only-errors"), Opt("workers"), Opt("filter")]),
-        ("Doctor", &[]),
-        ("CacheGc", &[]),
-        ("WorkerScale", &[Pos("name"), Pos("count")]),
-        ("ClusterRm", &[Pos("node")]),
-        ("ClusterToken", &[]),
-    ]
-};
-
-/// Location flags every client command takes.
-pub(crate) fn located(c: Command) -> Command {
-    let opt = |n: &'static str, env: &'static str| Arg::new(n).long(n).env(env).global(true);
-    c.arg(opt("project", "FG_PROJECT"))
-        .arg(opt("store", "FG_STORE").conflicts_with("cluster"))
-        .arg(opt("cluster", "FG_CLUSTER"))
-        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).global(true))
+#[derive(Subcommand, Clone, PartialEq, Debug)]
+pub(crate) enum Token {
+    /// Create a token
+    Create {
+        #[arg(long)]
+        org: Option<String>,
+        #[arg(long, conflicts_with = "owner")]
+        node: bool,
+        #[arg(long)]
+        owner: bool,
+        #[arg(long, value_delimiter = ',')]
+        hosts: Vec<String>,
+        #[arg(long)]
+        policy: Option<String>,
+    },
+    /// Revoke a token
+    Revoke { id: String },
 }
 
-/// The client subcommands of `TABLE`, added to `root`.
-pub(crate) fn commands(mut root: Command) -> Command {
-    for info in TABLE {
-        let (Some(cli), Some((_, args))) = (info.cli, ARGS.iter().find(|a| a.0 == info.variant)) else {
-            continue;
-        };
-        let mut leaf = Command::new(cli.rsplit(' ').next().unwrap()).about(info.help);
-        for a in *args {
-            leaf = leaf.arg(match *a {
-                A::Pos(n) => Arg::new(n).required(true),
-                A::Maybe(n) => Arg::new(n),
-                A::Opt(n) => Arg::new(n).long(n),
-                A::Flag(n) => Arg::new(n).long(n).action(ArgAction::SetTrue),
-            });
-        }
-        root = match cli.split_once(' ') {
-            None => root.subcommand(located(leaf)),
-            Some((group, _)) if root.find_subcommand(group).is_some() => {
-                root.mut_subcommand(group, |g| g.subcommand(located(leaf)))
+#[derive(Subcommand, Clone, PartialEq, Debug)]
+pub(crate) enum Secret {
+    /// Set a secret
+    Set { name: String },
+    /// Remove a secret
+    Rm { name: String },
+}
+
+#[derive(Subcommand, Clone, PartialEq, Debug)]
+pub(crate) enum Store {
+    /// Set a store
+    Set {
+        target: String,
+        #[arg(long)]
+        org: Option<String>,
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[arg(long)]
+        region: Option<String>,
+        #[arg(long, id = "access-key")]
+        access_key: Option<String>,
+        #[arg(long)]
+        secret_key_stdin: bool,
+        #[arg(long)]
+        allow_http: bool,
+        #[arg(long)]
+        default: bool,
+    },
+    /// List stores
+    Ls {
+        #[arg(long)]
+        org: Option<String>,
+    },
+    /// Unset a store
+    Unset {
+        target: String,
+        #[arg(long)]
+        org: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Clone, PartialEq, Debug)]
+pub(crate) enum Project {
+    /// Remove a project
+    Rm { name: String },
+}
+
+#[derive(Subcommand, Clone, PartialEq, Debug)]
+pub(crate) enum Worker {
+    /// Stop a worker
+    Stop { name: String },
+    /// Scale a worker
+    Scale { name: String, count: u32 },
+}
+
+#[derive(Subcommand, Clone, PartialEq, Debug)]
+pub(crate) enum Cache {
+    /// Collect a node's cache
+    Gc,
+}
+
+#[derive(Subcommand, Clone, PartialEq, Debug)]
+pub(crate) enum Cluster {
+    /// Remove a node
+    Rm { node: String },
+    /// Print a join token
+    Token,
+}
+
+impl Cmd {
+    /// Its request. A job id is checked here, after clap's own checks such as `--store`/`--cluster`.
+    pub(crate) fn rpc(self) -> Result<Rpc> {
+        let id = |job: String| job.parse::<JobId>();
+        Ok(match self {
+            Cmd::Wait { job, timeout } => {
+                Rpc::Wait { job: id(job)?, timeout_ms: timeout.map(|t| (t * 1e3) as u64) }
             }
-            Some((group, _)) => {
-                root.subcommand(Command::new(group).subcommand_required(true).subcommand(located(leaf)))
+            Cmd::Sql { query } => Rpc::Sql { query, params: "null".into(), ir: None },
+            Cmd::Status { job } => Rpc::Status { job: id(job)? },
+            Cmd::Cancel { job } => Rpc::Cancel { job: id(job)? },
+            Cmd::Token(Token::Create { org, node, owner, hosts, policy }) => {
+                let kind = match (node, owner) {
+                    (true, _) => TokenKind::Node,
+                    (_, true) => TokenKind::Owner,
+                    _ => TokenKind::Client,
+                };
+                Rpc::TokenCreate { kind, org, hosts, policy: read_policy(policy)? }
             }
-        };
+            Cmd::Token(Token::Revoke { id }) => Rpc::TokenRevoke { id },
+            Cmd::Secret(Secret::Set { name }) => Rpc::SecretSet { name },
+            Cmd::Secret(Secret::Rm { name }) => Rpc::SecretRm { name },
+            Cmd::Store(Store::Set {
+                target,
+                org,
+                role,
+                endpoint,
+                region,
+                access_key,
+                allow_http,
+                default,
+                ..
+            }) => {
+                let opts = StoreOptions { endpoint, region, access_key, allow_http, default };
+                Rpc::StoreSet { target: role.unwrap_or(target), org, opts }
+            }
+            Cmd::Store(Store::Ls { org }) => Rpc::StoreLs { org },
+            Cmd::Store(Store::Unset { target, org }) => Rpc::StoreUnset { target, org },
+            Cmd::Project(Project::Rm { name }) => Rpc::ProjectRm { project: name },
+            Cmd::Worker(Worker::Stop { name }) => Rpc::WorkerStop { name },
+            Cmd::Worker(Worker::Scale { name, count }) => Rpc::WorkerScale { name, count },
+            Cmd::Update { version } => Rpc::Upgrade { version },
+            Cmd::Gc { target } => Rpc::Gc { target },
+            Cmd::Retry { job, only_errors, workers, filter } => {
+                Rpc::Retry { job: id(job)?, only_errors, workers, filter }
+            }
+            Cmd::Doctor => Rpc::Doctor,
+            Cmd::Cache(Cache::Gc) => Rpc::CacheGc,
+            Cmd::Cluster(Cluster::Rm { node }) => Rpc::ClusterRm { node },
+            Cmd::Cluster(Cluster::Token) => Rpc::ClusterToken,
+        })
     }
-    root
-}
 
-/// The variant of a parsed client command, and its own matches.
-pub(crate) fn variant(m: &ArgMatches) -> Option<(&'static str, &ArgMatches)> {
-    let (name, sub) = m.subcommand()?;
-    let (path, leaf) = match sub.subcommand() {
-        Some((leaf_name, leaf)) => (format!("{name} {leaf_name}"), leaf),
-        None => (name.to_owned(), sub),
-    };
-    let info = TABLE.iter().find(|i| i.cli == Some(path.as_str()))?;
-    Some((info.variant, leaf))
-}
-
-fn s(m: &ArgMatches, n: &str) -> Option<String> {
-    m.get_one::<String>(n).cloned()
-}
-
-fn req(m: &ArgMatches, n: &str) -> Result<String> {
-    s(m, n).ok_or_else(|| Error::Invalid(format!("missing {n}")))
-}
-
-fn flag(m: &ArgMatches, n: &str) -> bool {
-    m.get_flag(n)
-}
-
-fn num<T: std::str::FromStr>(m: &ArgMatches, n: &str) -> Result<Option<T>> {
-    let bad = |v: &str| Error::Invalid(format!("--{n} {v:?} is not a number"));
-    s(m, n).map(|v| v.parse::<T>().map_err(|_| bad(&v))).transpose()
-}
-
-/// The request of a client command.
-pub(crate) fn rpc(variant: &str, m: &ArgMatches) -> Result<Rpc> {
-    let job = || req(m, "job")?.parse::<JobId>();
-    Ok(match variant {
-        "Wait" => Rpc::Wait { job: job()?, timeout_ms: num::<f64>(m, "timeout")?.map(|t| (t * 1e3) as u64) },
-        "Sql" => Rpc::Sql { query: req(m, "query")?, params: "null".into(), ir: None },
-        "Status" => Rpc::Status { job: job()? },
-        "Cancel" => Rpc::Cancel { job: job()? },
-        "TokenCreate" => {
-            let kind = match (flag(m, "node"), flag(m, "owner")) {
-                (false, false) => TokenKind::Client,
-                (true, false) => TokenKind::Node,
-                (false, true) => TokenKind::Owner,
-                (true, true) => return Err(Error::Invalid("--node and --owner conflict".into())),
-            };
-            let hosts = s(m, "hosts").map(|h| h.split(',').map(str::to_owned).collect()).unwrap_or_default();
-            // `--policy FILE`, as `fg node --policy` reads it.
-            let read = |f: String| {
-                std::fs::read_to_string(&f).map_err(|e| Error::Invalid(format!("--policy {f}: {e}")))
-            };
-            Rpc::TokenCreate { kind, org: s(m, "org"), hosts, policy: s(m, "policy").map(read).transpose()? }
-        }
-        "TokenRevoke" => Rpc::TokenRevoke { id: req(m, "id")? },
-        "SecretSet" => Rpc::SecretSet { name: req(m, "name")? },
-        "SecretRm" => Rpc::SecretRm { name: req(m, "name")? },
-        "StoreSet" => {
-            let opts = StoreOptions {
-                endpoint: s(m, "endpoint"),
-                region: s(m, "region"),
-                access_key: s(m, "access-key"),
-                allow_http: flag(m, "allow-http"),
-                default: flag(m, "default"),
-            };
-            let target = s(m, "role").unwrap_or(req(m, "target")?);
-            Rpc::StoreSet { target, org: s(m, "org"), opts }
-        }
-        "StoreLs" => Rpc::StoreLs { org: s(m, "org") },
-        "StoreUnset" => Rpc::StoreUnset { target: req(m, "target")?, org: s(m, "org") },
-        "ProjectRm" => Rpc::ProjectRm { project: req(m, "name")? },
-        "WorkerStop" => Rpc::WorkerStop { name: req(m, "name")? },
-        "Upgrade" => Rpc::Upgrade { version: req(m, "version")? },
-        "Gc" => Rpc::Gc { target: s(m, "target") },
-        "Retry" => Rpc::Retry {
-            job: job()?,
-            only_errors: flag(m, "only-errors"),
-            workers: num(m, "workers")?,
-            filter: s(m, "filter"),
-        },
-        "Doctor" => Rpc::Doctor,
-        "CacheGc" => Rpc::CacheGc,
-        "WorkerScale" => {
-            let count = num(m, "count")?.ok_or_else(|| Error::Invalid("missing count".into()))?;
-            Rpc::WorkerScale { name: req(m, "name")?, count }
-        }
-        "ClusterRm" => Rpc::ClusterRm { node: req(m, "node")? },
-        "ClusterToken" => Rpc::ClusterToken,
-        other => return Err(Error::Invalid(format!("{other} is not a CLI command"))),
-    })
-}
-
-/// Whether the command reads a secret from stdin, sent as the request body.
-pub(crate) fn reads_stdin(variant: &str, m: &ArgMatches) -> bool {
-    variant == "SecretSet" || (variant == "StoreSet" && flag(m, "secret-key-stdin"))
-}
-
-/// A JSON string literal.
-pub(crate) fn quote(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
+    /// Whether it reads a secret from stdin, sent as the request body.
+    pub(crate) fn reads_stdin(&self) -> bool {
+        matches!(
+            self,
+            Cmd::Secret(Secret::Set { .. }) | Cmd::Store(Store::Set { secret_key_stdin: true, .. })
+        )
     }
-    out + "\""
+
+    /// Whether it acts on the cluster rather than one project.
+    pub(crate) fn cluster_wide(&self) -> bool {
+        matches!(self, Cmd::Token(_) | Cmd::Store(_) | Cmd::Doctor)
+    }
+}
+
+/// The text of `--policy FILE`, for `fg token create` and `fg node`.
+pub(crate) fn read_policy(file: Option<String>) -> Result<Option<String>> {
+    let read =
+        |f: String| std::fs::read_to_string(&f).map_err(|e| Error::Invalid(format!("--policy {f}: {e}")));
+    file.map(read).transpose()
+}
+
+fn json(v: &impl Serialize) -> String {
+    serde_json::to_string(v).expect("plain data serializes")
+}
+
+/// `fg wait` and `fg status` as JSON: the job (for `wait`), its state and its error.
+#[derive(Serialize)]
+struct Ended<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    job: Option<String>,
+    status: String,
+    error: Option<&'a str>,
 }
 
 fn state(s: JobState) -> String {
@@ -224,17 +249,14 @@ pub(crate) fn exit_code(s: JobState) -> i32 {
 pub(crate) fn print(rpc: &Rpc, reply: &Reply) -> (String, i32) {
     match (rpc, reply) {
         (Rpc::Wait { job, .. }, Reply::State(s)) => {
-            (format!("{{\"job\":\"{job}\",\"status\":\"{}\",\"error\":null}}", state(*s)), exit_code(*s))
+            (json(&Ended { job: Some(job.to_string()), status: state(*s), error: None }), exit_code(*s))
         }
         (_, Reply::Status { state: s, error }) => {
-            let error = error.as_deref().map_or("null".into(), quote);
-            (format!("{{\"status\":\"{}\",\"error\":{error}}}", state(*s)), 0)
+            (json(&Ended { job: None, status: state(*s), error: error.as_deref() }), 0)
         }
         (_, Reply::State(s)) => (state(*s), 0),
         (_, Reply::Job(job)) => (job.to_string(), 0),
-        (_, Reply::Token { id, secret }) => {
-            (format!("{{\"id\":{},\"secret\":{}}}", quote(id), quote(secret)), 0)
-        }
+        (_, Reply::Token { id, secret }) => (json(&serde_json::json!({"id": id, "secret": secret})), 0),
         (_, Reply::Gc(r)) => (gc(r), 0),
         (_, Reply::Doctor(checks)) => {
             let line = |c: &fg_model::rpc::Check| {

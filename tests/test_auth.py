@@ -159,6 +159,24 @@ def test_revoked_token_cannot_connect(cluster, monkeypatch):
     assert owner.sql("SELECT count(*) AS n FROM acme.r.t").to_pylist() == [{"n": 1}]
 
 
+def test_only_an_owner_mints_tokens_join_uris_and_updates(cluster):
+    client = cluster.token("--org", "acme")  # the first call also makes the owner's token
+    env = {
+        **cluster.env("client"),
+        "FG_TOKEN": client["secret"],
+        "FG_CLUSTER": cluster.clients,
+        "FG_PROJECT": "r",
+    }
+    for args in (["token", "create", "--org", "acme"], ["cluster", "token"], ["update", "latest"]):
+        out = subprocess.run([FG, *args], env=env, capture_output=True, text=True, timeout=30, check=False)
+        assert out.returncode != 0 and "may not" in out.stderr, (args, out.stderr)
+    owner = {**cluster.env("owner"), "FG_CLUSTER": cluster.clients, "FG_PROJECT": "r"}
+    out = subprocess.run(
+        [FG, "cluster", "token"], env=owner, capture_output=True, text=True, timeout=30, check=False
+    )
+    assert out.returncode == 0 and out.stdout.startswith("fg-join:"), out.stderr
+
+
 def test_workers_get_no_node_cloud_credentials(p, cluster):
     t = p.table("t", [{"id": "1", "x": 1}])
     t["c"] = fg.op(creds)(t.x)

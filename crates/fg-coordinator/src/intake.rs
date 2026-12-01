@@ -56,6 +56,9 @@ pub struct Pending {
     pub probed: u64,
 }
 
+/// The parts a round took, per stream.
+pub type Taken = [(StreamId, Vec<Pending>)];
+
 impl From<Part> for Pending {
     fn from(part: Part) -> Pending {
         Pending { part, ids: vec![], probed: 0 }
@@ -66,6 +69,8 @@ impl From<Part> for Pending {
 pub(crate) struct Stream {
     pub(crate) committed: u64,
     received: u64,
+    /// The seq of the lease's final part on it (`Part::last`), once received.
+    last: Option<u64>,
     /// Received, uncommitted parts in seq order.
     pub(crate) pending: Vec<Pending>,
 }
@@ -136,7 +141,7 @@ impl Intake {
             return Err(Refusal::Gap { seq: part.seq, next: received + 1 });
         }
         let s = g.streams.entry(part.table).or_default();
-        s.received = part.seq;
+        (s.received, s.last) = (part.seq, s.last.or(part.last.then_some(part.seq)));
         s.pending.push(p);
         Ok(Answer::Queued)
     }
@@ -277,7 +282,7 @@ impl Intake {
         let Some(s) = self.gens.get_mut(&g_id).and_then(|g| g.streams.get_mut(&table)) else { return vec![] };
         let dropped = s.pending.iter().map(|p| p.part.seq).filter(|q| *q >= from).collect();
         s.pending.retain(|p| p.part.seq < from);
-        s.received = s.received.min(from - 1);
+        (s.received, s.last) = (s.received.min(from - 1), s.last.filter(|l| *l < from));
         dropped
     }
 
@@ -321,7 +326,10 @@ impl Intake {
         for (id, g) in self.gens.iter().filter(|(_, g)| g.job == job) {
             let at = |t: &TableId| kept.get(&(*id, *t)).copied().max(g.streams.get(t).map(|s| s.committed));
             let taken = kept.keys().filter(|k| k.0 == *id).count();
-            let last = g.last.as_ref()?;
+            // Ended, or every stream sent its final part: `Ended` itself waits for the acks.
+            let finals =
+                g.streams.iter().map(|(t, s)| Some((*t, s.last?))).collect::<Option<BTreeMap<_, _>>>();
+            let last = g.last.clone().or(finals.filter(|f| !f.is_empty()))?;
             (g.in_round == taken && last.iter().all(|(t, seq)| at(t).unwrap_or(0) >= *seq)).then_some(())?;
             n += 1;
         }

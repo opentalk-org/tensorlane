@@ -90,6 +90,26 @@ fn a_gen_with_a_part_in_a_round_is_not_drained_until_the_round_settles() {
     assert_eq!(i.drained(), [(GenId(1), JobId(1), vec![TableId(7)])], "with the table it published to");
 }
 
+#[test]
+fn a_job_ends_in_the_round_that_takes_its_final_parts() {
+    // The node sends `Ended` only after its parts are acked: the round must see the end in the parts.
+    let mut i = intake();
+    assert_eq!(i.accept(part(1, 7, 1, &[16])), Ok(Answer::Queued));
+    let last = Part { last: true, ..part(1, 8, 1, &[17]) };
+    assert_eq!(i.accept(part(1, 8, 1, &[17])), Ok(Answer::Queued));
+    let kept = |seqs: &[(u64, u64)]| seqs.iter().map(|&(t, s)| ((GenId(1), TableId(t)), s)).collect();
+    i.take((GenId(1), TableId(7)), 1);
+    i.take((GenId(1), TableId(8)), 1);
+    assert_eq!(i.ends(JobId(1), &kept(&[(7, 1), (8, 1)])), None, "no final part yet");
+    let mut i = intake();
+    let first = Part { last: true, ..part(1, 7, 1, &[16]) };
+    assert_eq!(i.accept(first), Ok(Answer::Queued));
+    assert_eq!(i.accept(last), Ok(Answer::Queued));
+    i.take((GenId(1), TableId(7)), 1);
+    i.take((GenId(1), TableId(8)), 1);
+    assert_eq!(i.ends(JobId(1), &kept(&[(7, 1), (8, 1)])), Some(1), "every stream sent its final part");
+}
+
 #[tokio::test]
 async fn a_failed_id_refill_is_asked_again_on_the_next_ack() {
     // lib.rs `refill` swallowed a catalog error as an empty block, after which every block was empty.

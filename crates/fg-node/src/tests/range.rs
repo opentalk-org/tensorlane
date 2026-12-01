@@ -74,7 +74,7 @@ impl Host for Worker {
             }
             match (i.end, twice && i.pass == 0) {
                 (true, true) => (read, _) = (0, out.push(pass())),
-                (true, false) => out.push(ret(read, n)),
+                (true, false) => out.push(ret(read + 1, n)), // the end read too
                 _ => {}
             }
             out
@@ -169,7 +169,7 @@ impl Host for Reduce {
         let pass = Ok(Some(Msg::Pass(Pass { param: "xs".into() })));
         Box::pin(std::future::ready(fake(
             vec![pass],
-            move |m| if end(m) { vec![ret(6, 21)] } else { vec![] },
+            move |m| if end(m) { vec![ret(7, 21)] } else { vec![] },
         )))
     }
     fn actor(&self, init: Init) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
@@ -273,7 +273,7 @@ impl Host for Twice {
                 }
                 out.push(ckpt(read, x));
             }
-            out.extend(i.end.then(|| ret(read, 0)));
+            out.extend(i.end.then(|| ret(read + 1, 0)));
             out
         })))
     }

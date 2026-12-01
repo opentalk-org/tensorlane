@@ -237,7 +237,8 @@ impl Range {
                 o.head = (n < batch.num_rows()).then(|| batch.slice(n, batch.num_rows() - n));
                 (want, *taken, o.dropped) = (want - n as u64, *taken + n as u64, o.dropped - n as u64);
             }
-            if o.dropped == 0 {
+            let seen = read.get(i as usize).is_none_or(|&r| r > *taken); // the worker read the end
+            if o.dropped == 0 && (!o.ended || seen) {
                 if o.ended {
                     self.chain.end(i);
                 }

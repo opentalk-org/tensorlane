@@ -113,15 +113,8 @@ class _Yields:
     once the first was held `HELD_S` (a slow source's rows reach live readers one yield late)."""
 
     def __init__(self, inbox: Inbox, row: int, resume, call_key: str):
-        self.inbox, self.row, self.resume, self.call_key, self.kind, self.items = (
-            inbox,
-            row,
-            resume,
-            call_key,
-            None,
-            [],
-        )
-        self.since = 0.0
+        self.inbox, self.row, self.resume, self.call_key = inbox, row, resume, call_key
+        self.kind, self.items, self.since = None, [], 0.0
 
     def __call__(self, v) -> None:
         held = time.monotonic() - self.since > HELD_S
@@ -154,9 +147,14 @@ def checkpoint(inbox: Inbox, row: int, state, call_key: str) -> None:
     seed_all(link_seed(call_key, data))
 
 
+_PLAIN = {type(None), bool, int, float, str, bytes, list, dict, tuple}
+
+
 async def _invoke(fn, kwargs: dict, emit):
     """Calls `fn`; each yield goes to `emit`. Returns its (or the generator's) return value."""
     out = fn(**kwargs)
+    if type(out) in _PLAIN:  # most values: nothing to await or iterate
+        return out
     if inspect.isawaitable(out):
         out = await out
     if emit is None:  # a batch call: its value, whatever it is
@@ -238,12 +236,9 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
 
 def _batch_values(o: Op, values, rows: int):
     """A batch op's reply: one value per row of its call."""
-    if inspect.isgenerator(values) or inspect.isasyncgen(values) or not hasattr(values, "__len__"):
-        what = (
-            "a generator"
-            if inspect.isgenerator(values) or inspect.isasyncgen(values)
-            else type(values).__qualname__
-        )
+    gen = inspect.isgenerator(values) or inspect.isasyncgen(values)
+    if gen or not hasattr(values, "__len__"):
+        what = "a generator" if gen else type(values).__qualname__
         raise TypeError(
             f"batch op {o.name} returned {what} for {rows} rows; it returns a list of one value per row"
         )

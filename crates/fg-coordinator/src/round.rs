@@ -181,7 +181,7 @@ pub(crate) async fn run(s: &Arc<Shared>) {
     let guards = s.locks.lock(held.iter().copied()).await;
     let facts = async {
         Ok::<_, fg_model::Error>((
-            validate::hits(&s.store, &s.catalog, &taken).await?,
+            validate::hits(&s.store, &s.catalog, &taken).await?.0,
             validate::stored(s, &taken).await?,
         ))
     };

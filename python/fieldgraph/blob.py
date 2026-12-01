@@ -224,8 +224,8 @@ def _definitions(source: bytes) -> bytes:
 
 
 def _assigned(n: ast.stmt) -> set[str]:
-    """The names a value assignment binds; none for any other statement."""
-    if not (isinstance(n, ast.Assign | ast.AnnAssign) and n.value is not None):
+    """The names a value assignment (`=`, `: T =`, `+=`) binds; none for any other statement."""
+    if not (isinstance(n, ast.Assign | ast.AnnAssign | ast.AugAssign) and n.value is not None):
         return set()
     return {t.id for t in ast.walk(n) if isinstance(t, ast.Name) and isinstance(t.ctx, ast.Store)}
 

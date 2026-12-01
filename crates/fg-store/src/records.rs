@@ -118,7 +118,7 @@ columns! {
     Chain: call_key, table_id, op_key, block, kind, status, links, job, seed;
     LinkRow: call_key, k, key, prev_state, state, input_digest, read_version, read_end, reads, rows, job,
         committed;
-    ValueRow: project_id, name, op_key, call_key, blob, job, committed;
+    ValueRow: project_id, name, op_key, call_key, blob, inline, job, committed;
     Pack: id, table_id, size, tail_start, tail_end, version;
     Run: map, id, tier, keys, tail_start, tail_end, retired;
     Node: id, host, labels, cpu, gpu, memory, budget, version, token, started, seen, alive;

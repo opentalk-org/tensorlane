@@ -19,15 +19,11 @@ pub(crate) use crate::chain::{Event, Out, Sink, Spec, ipc, state};
 use crate::records::error_row;
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
-use fg_model::formats::Loc;
-use fg_model::ids::Pos;
-use fg_model::part::{LinkRecord, ValueRecord};
+use fg_model::part::{LinkRecord, ValueAt, ValueRecord};
 use fg_model::record::{ChainKind, ChainStatus};
-use fg_model::wire::{Call, Input, Msg};
-use fg_model::{Error, Result};
+use fg_model::{Error, Result, formats::Loc, ids::Pos, wire::Call, wire::Input, wire::Msg};
 use pass::size;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Arc;
+use std::{collections::BTreeMap, collections::BTreeSet, collections::VecDeque, sync::Arc};
 use tokio::sync::{Notify, mpsc};
 
 /// Bytes of held input rows past which a restart can no longer replay the open link.
@@ -298,9 +294,13 @@ impl Range {
         let (body, read) = value.unzip();
         self.consume(read).await?;
         if let (Some(body), Some(name)) = (body, self.spec.value.clone()) {
-            let blob = sink.blob(ipc(&body)?).await?;
+            let bytes = ipc(&body)?;
+            let value = match bytes.len() <= ValueAt::INLINE {
+                true => ValueAt::Inline(fg_model::lease::Base64(bytes)),
+                false => ValueAt::Blob(sink.blob(bytes).await?),
+            };
             let (op_key, call_key) = (self.spec.op.op_key, self.chain.call_key);
-            sink.put(Out::Value(ValueRecord { name, op_key, call_key, blob }));
+            sink.put(Out::Value(ValueRecord { name, op_key, call_key, value }));
         }
         let closed = self.chain.close(None);
         self.closed(closed, sink).await?;

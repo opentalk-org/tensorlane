@@ -9,7 +9,7 @@
 //! committed id is an upsert, whose old row this round deletes; another job's id in this round
 //! leaves the later part and its stream's rest for the next round.
 
-use crate::intake::{Pending, StreamId};
+use crate::intake::{Pending, StreamId, Taken};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt32Type, UInt64Type};
 use arrow_schema::{Field, Schema};
@@ -99,8 +99,8 @@ pub fn ids(committed: &[(JobId, &[(Key, At)])], parts: &[(JobId, &[(Key, At)])])
 pub type Hits = BTreeMap<TableId, Vec<(JobId, Vec<(Key, At)>)>>;
 
 /// Looks the taken parts' `_id`s up in the `_id` runs of each table committed after the oldest
-/// version its parts probed. Tables whose parts carry no `_id`s cost nothing.
-pub async fn hits(store: &Store, catalog: &Catalog, taken: &[(StreamId, Vec<Pending>)]) -> Result<Hits> {
+/// version its parts probed, and counts the version rows read. No `_id`s cost nothing.
+pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken) -> Result<(Hits, u64)> {
     let mut by_table: BTreeMap<TableId, (u64, Vec<Key>)> = BTreeMap::new();
     // A row the round's parts void (a view's −1 row) is gone when they rewrite its `_id`.
     let voided: BTreeSet<(TableId, FileId, u32)> = taken
@@ -115,7 +115,7 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &[(StreamId, Vec<Pend
             e.1.extend(p.ids.iter().map(|r| r.0));
         }
     }
-    let mut out = Hits::new();
+    let (mut out, mut read) = (Hits::new(), 0);
     for (t, (probed, mut keys)) in by_table {
         let Some(head) = catalog.head(t).await? else { continue };
         let files = catalog.files(t, head).await?;
@@ -124,8 +124,7 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &[(StreamId, Vec<Pend
         if newer.is_empty() {
             continue;
         }
-        keys.sort();
-        keys.dedup();
+        (keys.sort(), keys.dedup());
         let run = |f: &&fg_model::record::File| Run {
             path: tables::file_path(store, t, &format!("f{}", f.id.0)),
             tail: f.tail_start..f.tail_end,
@@ -142,6 +141,7 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &[(StreamId, Vec<Pend
         let binds = std::iter::once(t.0.into()).chain(versions.iter().map(|v| (*v).into())).collect();
         let q = fg_model::record::Query { filter: Some(filter), binds, ..Default::default() };
         let rows = catalog.rows::<fg_model::record::Version>(q).await?;
+        read += rows.len() as u64;
         let jobs: BTreeMap<u64, JobId> = rows.into_iter().filter_map(|v| Some((v.version, v.job?))).collect();
         let mut sides: BTreeMap<JobId, Vec<(Key, At)>> = BTreeMap::new();
         for (k, row) in hit {
@@ -150,7 +150,7 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &[(StreamId, Vec<Pend
         }
         out.insert(t, sides.into_iter().collect());
     }
-    Ok(out)
+    Ok((out, read))
 }
 
 /// The jobs failed by type validation, with the evidence.
@@ -325,7 +325,7 @@ pub struct Plan {
 pub type Stored = BTreeMap<TableId, arrow_schema::SchemaRef>;
 
 /// The stored schemas of the tables with rows that `taken` writes fragments to.
-pub(crate) async fn stored(s: &crate::Shared, taken: &[(StreamId, Vec<Pending>)]) -> Result<Stored> {
+pub(crate) async fn stored(s: &crate::Shared, taken: &Taken) -> Result<Stored> {
     let mut out = Stored::new();
     for (id, ps) in taken {
         if !out.contains_key(&id.1)
@@ -338,12 +338,7 @@ pub(crate) async fn stored(s: &crate::Shared, taken: &[(StreamId, Vec<Pending>)]
     Ok(out)
 }
 
-pub fn plan(
-    taken: &[(StreamId, Vec<Pending>)],
-    job: impl Fn(StreamId) -> JobId,
-    hits: &Hits,
-    stored: &Stored,
-) -> Plan {
+pub fn plan(taken: &Taken, job: impl Fn(StreamId) -> JobId, hits: &Hits, stored: &Stored) -> Plan {
     let mut limits: Vec<usize> = taken.iter().map(|(_, ps)| ps.len()).collect();
     let mut failed: Vec<(JobId, String)> = vec![];
     let all: BTreeSet<FileId> =

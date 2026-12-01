@@ -166,3 +166,13 @@ def test_a_blob_keeps_its_file_name_through_encode_and_decode(tmp_path):
     assert codec.encode({"f": [row["f"]]}).column(0).to_pylist() == [cell], (
         "untouched: same hash, name and place"
     )
+
+
+def test_a_main_script_keeps_every_assignment_its_functions_read():
+    from fieldgraph.blob import _definitions
+
+    script = "X = 1\nX += 2\nY: int = X * 2\np = fg.project('p')\nZ = len('ab')\nZ *= 3\n\ndef g(x):\n    return x + X + Y + Z\n"
+    kept = _definitions(script.encode()).decode()
+    space = {}
+    exec(kept, space)  # noqa: S102 (runs the kept script as a worker imports it)
+    assert (space["X"], space["Y"], space["Z"], "p" in space) == (3, 6, 6, False), kept

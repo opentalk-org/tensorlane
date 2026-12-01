@@ -156,7 +156,7 @@ impl Shared {
         };
         // It may not join again: its certificate and the token it joined with stop admitting it.
         if let (Some(fleet), Some(cert)) = (self.projects.get(), &leases.2) {
-            let _ = (fleet, cert); // RED-CHECK
+            fleet.forget(cert).await?;
         }
         for (g, region) in leases.1 {
             self.steal(g, region).await;

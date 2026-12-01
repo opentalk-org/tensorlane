@@ -72,7 +72,8 @@ def fsrc(count: int) -> Iterator[dict]:
     "live_join": """
 SQL = 'SELECT a._id, a."{n}_w" AS v FROM "{t}" a JOIN "{n}_s" s ON s._id = a.k'
 """
-    + VIEW.replace("    t[n", '    p.table(n + "_s", [{"id": "a"}, {"id": "b"}])\n    t[n', 1),
+    # the literal after the op: a literal is stored at once (definitions.md:49), a bad option is not
+    + VIEW.replace("    v = p.view", '    p.table(n + "_s", [{"id": "a"}, {"id": "b"}])\n    v = p.view', 1),
     "actor": """
 class A:
     def call(self, x):

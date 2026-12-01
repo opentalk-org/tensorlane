@@ -5,7 +5,8 @@ new blob's bytes go up from Rust (`send_file`). The inbox keeps messages that ar
 are asked for, opens `Device` refs as they come, reads blobs by `BlobGet` and sends reply batches
 after the blobs (`BlobPut`) and device refs they hold.
 
-Seeds: each call or `Init` from its seed, and after each checkpoint from `link_seed`: `random`,
+Seeds: each call or `Init` from its seed, and after each checkpoint from `link_seed`: `random` (at
+its first draw),
 the legacy `numpy.random` global (seed mod 2³²) and `torch`, each only once imported; a module
 imported later is seeded at import.
 """
@@ -117,7 +118,8 @@ class Inbox:
 
     def read(self) -> list[int]:
         """Rows consumed so far in the current pass of each stream parameter, in `Call.streams`
-        order: where a link ends when the node sends input ahead (N-chain R6)."""
+        order, plus one once its end was read: where a link ends when the node sends input ahead
+        (N-chain R6)."""
         return [self.consumed.get(s, 0) for s in self.streams]
 
     def close(self) -> None:
@@ -154,6 +156,7 @@ class Stream:
                 inbox.consumed[param] += 1
                 yield r
             if meta["Input"]["end"]:
+                inbox.consumed[param] += 1  # the end, read: the link open now holds it
                 return
 
     async def __aiter__(self):
@@ -192,9 +195,51 @@ class _SeedAtImport(importlib.abc.MetaPathFinder):
 _HOOK = _SeedAtImport()
 
 
+class _Lazy(random.Random):
+    """The global `random`, seeded at its first draw after `seed_all` (seeding costs more than a
+    small row): the same draws as when seeded at once."""
+
+    pending = None
+
+    def _now(self):
+        if self.pending is not None:
+            seed, self.pending = self.pending, None
+            super().seed(seed)
+
+    def random(self):
+        self._now()
+        return super().random()
+
+    def getrandbits(self, k):
+        self._now()
+        return super().getrandbits(k)
+
+    def randbytes(self, n):
+        self._now()
+        return super().randbytes(n)
+
+    def getstate(self):
+        self._now()
+        return super().getstate()
+
+    def seed(self, a=None, version=2):
+        self.pending = None
+        super().seed(a, version)
+
+    def setstate(self, state):
+        self.pending = None
+        super().setstate(state)
+
+
+_RANDOM = _Lazy()
+for _name in dir(random):  # the module's functions are the bound methods of its one instance
+    if getattr(getattr(random, _name), "__self__", None) is random._inst:
+        setattr(random, _name, getattr(_RANDOM, _name))
+random._inst = _RANDOM
+
+
 def seed_all(seed: int) -> None:
-    _current[0] = seed
-    random.seed(seed)
+    _current[0] = _RANDOM.pending = seed
     for name in ("numpy", "torch"):
         if name in sys.modules:
             _seed(name)

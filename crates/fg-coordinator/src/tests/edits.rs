@@ -146,7 +146,6 @@ async fn client_rows_must_widen_to_the_stored_types() {
                 .unwrap(),
         )
         .await,
-        append(&cx, "t", &one(&["c"], Arc::new(float)).unwrap()).await,
     ];
     for w in wrong {
         assert!(matches!(&w, Err(Error::Invalid(e)) if e.contains("column x")), "{w:?}");
@@ -154,6 +153,8 @@ async fn client_rows_must_widen_to_the_stored_types() {
     let same = one(&["a", "b"], Arc::new(arrow_array::Int32Array::from(vec![1, 2]))).unwrap();
     define(&cx, "t", &same).await.expect("the same values as Int32 are no change");
     assert_eq!(catalog.head(t).await.unwrap(), head, "nothing written");
+    // A float appended to a stored int column widens it (tests.md `a_column_widens_across_jobs_and_appends`).
+    append(&cx, "t", &one(&["c"], Arc::new(float)).unwrap()).await.expect("Int64 widens to Float64");
 }
 
 #[tokio::test]

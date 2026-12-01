@@ -103,6 +103,17 @@ pub enum Mark {
     End,
     /// Committed up to this version.
     Settled(u64),
+    /// Rows whose cells the writer found in a cell run rather than computed: never sent as rows.
+    Hits(Hits),
+}
+
+/// The rows of `column` a writer took from cache `run`: each row's position and its row in the run.
+/// A reader holding those rows reads their values from the run (contracts §8.34).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Hits {
+    pub column: String,
+    pub run: crate::record::File,
+    pub rows: Vec<(Pos, u32)>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]

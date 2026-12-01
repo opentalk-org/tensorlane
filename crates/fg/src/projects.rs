@@ -89,7 +89,7 @@ impl Projects {
     /// Records project `key` at `root` in the cluster's catalog (`fg.projects`) and its organization
     /// in its own (`fg_store::serve::org`), once.
     async fn list(&self, key: &str, root: &str, own: &Catalog) -> Result<()> {
-        let (org, name) = key.split_once('/').unwrap_or((LOCAL_ORG, key));
+        let (org, name) = split(key);
         let (filter, binds) = (Some("org = ? AND name = ?".to_owned()), vec![org.into(), name.into()]);
         let listed = self.catalog.rows::<Project>(Query { filter, binds, ..Default::default() }).await?;
         let row = match listed.into_iter().next() {
@@ -114,24 +114,14 @@ impl Projects {
 
     /// Serves client and node links until a listener fails.
     pub(crate) async fn serve(self: Arc<Self>, clients: Listener, nodes: Listener) -> Result<()> {
-        let projects = self.clone();
-        let nodes = tokio::spawn(async move {
-            loop {
-                let link = nodes.accept().await?;
-                tokio::spawn(projects.clone().link(link, true));
-            }
-            #[allow(unreachable_code)]
-            Ok::<(), Error>(())
-        });
-        let served = async {
-            loop {
-                let link = clients.accept().await?;
-                tokio::spawn(self.clone().link(link, false));
-            }
-        };
-        let out: Result<()> = served.await;
-        nodes.abort();
-        out
+        tokio::try_join!(self.clone().accept(clients, false), self.accept(nodes, true)).map(drop)
+    }
+
+    async fn accept(self: Arc<Self>, listener: Listener, node: bool) -> Result<()> {
+        loop {
+            let link = listener.accept().await?;
+            tokio::spawn(self.clone().link(link, node));
+        }
     }
 
     /// One link: the token check, then the coordinator its first stream names.
@@ -157,15 +147,15 @@ impl Projects {
         // A node names a project by its key; a client by its name, in its token's organization.
         if !node && project.contains('/') {
             let e = Error::Invalid(format!("project name {project:?}"));
-            return Ok(first.send(Msg::Failed(e.failure())).await?);
+            return first.send(Msg::Failed(e.failure())).await;
         }
         let org = grant.as_ref().and_then(|g| g.org.clone()).filter(|_| !node);
-        let key = org.map_or_else(|| project.to_owned(), |org| format!("{org}/{project}"));
+        let key = joined(org.as_deref().unwrap_or(LOCAL_ORG), project);
         let c = match project.is_empty() {
             true => self.cluster.clone(),
             false => match self.get(&key).await {
                 Ok(c) => c,
-                Err(e) => return Ok(first.send(Msg::Failed(e.failure())).await?),
+                Err(e) => return first.send(Msg::Failed(e.failure())).await,
             },
         };
         first.send(Msg::Reply(Reply::Done)).await?;
@@ -277,7 +267,7 @@ impl fg_store::serve::Fleet for Projects {
             let (filter, binds) = (Some("org = ? AND name = ?".to_owned()), vec![org.into(), name.into()]);
             let q = Query { filter, binds, ..Default::default() };
             let Some(row) = self.catalog.rows::<Project>(q).await?.pop() else { return Ok(None) };
-            let key = if org == LOCAL_ORG { name.to_owned() } else { format!("{org}/{name}") };
+            let key = joined(org, name);
             if let Some((_, c)) = self.open.lock().await.get(&key) {
                 return Ok(Some((c.store.clone(), c.catalog.clone())));
             }
@@ -294,7 +284,7 @@ impl fg_store::serve::Fleet for Projects {
                 return Err(Error::NotFound(format!("project {name:?}")));
             };
             self.catalog.delete::<Project>(q).await?;
-            let key = if org == LOCAL_ORG { name.to_owned() } else { format!("{org}/{name}") };
+            let key = joined(org, name);
             let open = self.open.lock().await.remove(&key);
             // After the reply: the coordinator stops, then its store's objects go.
             tokio::spawn(async move {
@@ -318,6 +308,16 @@ async fn join_project(addr: &str, key: &str, tls: fg_link::Tls) -> Result<Link> 
         Some(Msg::Failed(f)) => Err(f.into()),
         other => Err(Error::Failed(format!("cluster {addr}: project {key} answered {other:?}"))),
     }
+}
+
+/// Project `key` as `(org, name)`: `name` alone is of `LOCAL_ORG`.
+fn split(key: &str) -> (&str, &str) {
+    key.split_once('/').unwrap_or((LOCAL_ORG, key))
+}
+
+/// The key of project `name` of `org`: inverse of `split`.
+fn joined(org: &str, name: &str) -> String {
+    if org == LOCAL_ORG { name.to_owned() } else { format!("{org}/{name}") }
 }
 
 /// The store root of project `key` under the cluster's `store`: `<store>/<project>` for a project

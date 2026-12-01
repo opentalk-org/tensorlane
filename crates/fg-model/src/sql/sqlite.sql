@@ -182,10 +182,12 @@ CREATE TABLE IF NOT EXISTS "values" (
     name TEXT NOT NULL,
     op_key TEXT NOT NULL,
     call_key TEXT NOT NULL,
-    blob TEXT NOT NULL,
+    blob TEXT,
+    inline BLOB,
     job TEXT NOT NULL,
     committed INTEGER NOT NULL,
-    PRIMARY KEY (project_id, name)
+    PRIMARY KEY (project_id, name),
+    CHECK ((blob IS NULL) <> (inline IS NULL))
 );
 
 CREATE TABLE IF NOT EXISTS packs (

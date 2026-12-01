@@ -1,13 +1,14 @@
 //! What a lease reads (core-model §5 "One feed by read position"): the feed of its input.
 //!
-//! A feed reads the committed fragments of the input at the lease version, in `_pos` order, with the computed columns overlaid as SQL sees them, then the live edge events. A live
-//! row at or below the last committed position read is dropped, so no position is read twice
-//! across the switch.
+//! A feed reads the committed fragments of each input at the lease version, in `_pos` order,
+//! with the computed columns overlaid as SQL sees them; an input with a live edge holds them for
+//! the cells its writers send (`live`), then goes on with the edge's events. No position is read
+//! twice across the switch.
 
 use crate::engine::{Driver, Event, InputSpec, Lease, Sink};
 use arrow_array::cast::AsArray;
 use arrow_array::{BooleanArray, RecordBatch};
-use fg_model::ids::{FileId, GenId, Pos, TableId};
+use fg_model::ids::{FileId, Pos, TableId};
 use fg_model::part::EdgeTime;
 use fg_model::record::File;
 use fg_model::wire::Notice;
@@ -66,6 +67,13 @@ fn inputs(drivers: &[Box<dyn Driver>], table: TableId) -> Vec<Input> {
         i.skip = i.skip.intersection(&skip).copied().collect();
         i.ordered |= spec.ordered;
         i.columns = i.columns.take().zip(listed(&spec)).map(|(a, b)| a.into_iter().chain(b).collect());
+    }
+    // A value taking a table from the driver writing it needs every row of it: none is skipped.
+    for s in drivers.iter().filter(|d| !d.emits()).flat_map(|d| d.inputs()) {
+        inputs
+            .iter_mut()
+            .filter(|i| i.table == s.table && emitted.contains(&i.table))
+            .for_each(|i| i.skip.clear());
     }
     inputs
 }
@@ -241,13 +249,14 @@ fn committed(
 pub(crate) use merge::Rescan;
 
 /// The feed of the drivers' inputs: the committed rows of each input table at the lease version,
-/// then `live` (the edge of the first input). An input with no live edge ends after its committed
-/// rows. A `gated` feed opens the first input's fragments one at a time, see `Fragments`.
+/// held for the cells their live edge brings, then each live edge's events (`live`, spooled in
+/// `dir` past the credit). An input with no live edge ends after its committed rows. A `gated` feed opens the first input's fragments one at a time, see `Fragments`.
 pub(crate) fn feed(
     store: Store,
     lease: &Lease,
     drivers: &[Box<dyn Driver>],
-    (live, gated, notices): (mpsc::Receiver<(GenId, Msg)>, bool, Option<mpsc::Receiver<Notice>>),
+    (live, gated, notices): (mpsc::Receiver<inbox::Tagged>, bool, Option<mpsc::Receiver<Notice>>),
+    dir: &std::path::Path,
 ) -> Result<(Events, (TableId, Queue))> {
     let inputs = inputs(drivers, lease.table);
     let Some(first) = inputs.first().map(|i| i.table) else {
@@ -265,20 +274,30 @@ pub(crate) fn feed(
     let reads: Vec<_> = inputs.iter().map(read).collect();
     let queue = reads[0].1.1.clone();
     let reads: Vec<_> = reads.into_iter().map(|(t, (rows, _))| (t, rows)).collect();
-    let edge = lease.inputs.iter().find(|i| i.table == first);
-    let writers = edge.map_or(vec![], |i| i.producers.iter().map(|p| p.0).collect());
-    let ordered = inputs[0].ordered && edge.is_none_or(|i| i.ordered);
-    let held = ordered && edge.is_some(); // committed rows wait for the edge's writers
+    // Each input with a live edge: its writers' messages, spooled, merged and held (`live`).
     let marks = drivers.iter().all(|d| d.advances());
-    let live = live::Live { rx: live, writers, ordered, marks };
-    let marks = live.marks && live.ordered;
-    let mut edge = live::Edge::new(live, inputs.into_iter().next().and_then(|i| i.columns), held);
+    let edged: Vec<(&Input, &fg_model::lease::LiveInput)> =
+        inputs.iter().filter_map(|i| Some((i, lease.inputs.iter().find(|l| l.table == i.table)?))).collect();
+    let tables: Vec<TableId> = edged.iter().map(|e| e.0.table).collect();
+    let mut spooled = inbox::spool(live, &tables, dir, fg_link::STREAM_CREDIT as usize);
+    let mut edges = std::collections::BTreeMap::new();
+    for (i, l) in edged {
+        let (rx, writers) =
+            (spooled.remove(&i.table).expect("spooled"), l.producers.iter().map(|p| p.0).collect());
+        let ordered = i.ordered && l.ordered;
+        let live = live::Live { rx, writers, ordered, marks };
+        // An ordered edge's committed rows wait for its writers.
+        edges.insert(i.table, (None, live::Edge::new(live, i.columns.clone(), ordered)));
+    }
+    let marks = marks && inputs[0].ordered && edges.get(&first).is_none_or(|e| e.1.ordered());
     let ((tx, rx), limit) = (mpsc::channel(AHEAD), lease.options.limit.map_or(usize::MAX, |n| n as usize));
-    // A first input nothing follows ends before the next input's rows (a call reads them in turn).
-    let closed = lease.inputs.iter().all(|i| i.table != first) && watch.is_none();
+    // An input nothing follows ends after its rows (a call reads them in turn), the first too.
+    let (closed, first_ends) =
+        (edges.is_empty() && watch.is_none(), !edges.contains_key(&first) && !followed.contains(&first));
     tokio::spawn(async move {
         let mut cursor: Option<Pos> = None;
         for (t, mut rows) in reads {
+            let mut edge = edges.get_mut(&t);
             let mut left = if t == first { limit } else { usize::MAX }; // `limit=` caps root reads
             while left > 0
                 && let Some(read) = rows.next().await
@@ -287,18 +306,19 @@ pub(crate) fn feed(
                     let b = b.slice(0, b.num_rows().min(left));
                     left -= b.num_rows();
                     (t == first).then(|| high(&b, &mut cursor)).transpose()?;
+                    edge.as_mut().map(|e| high(&b, &mut e.0)).transpose()?;
                     Ok((f, b))
                 });
-                let read = match read {
-                    Ok((f, b)) if t == first => edge.overlay(b).await.map(|b| (f, b)),
-                    read => read,
+                let read = match (read, edge.as_mut()) {
+                    (Ok((f, b)), Some(e)) => e.1.overlay(b, &store).await.map(|b| (f, b)),
+                    (read, _) => read,
                 };
                 let ev = read.map(|(file, batch)| Event { table: t, msg: Msg::Rows { batch, file } });
                 if tx.send(ev).await.is_err() {
                     return;
                 }
             }
-            let end = (t != first || closed) && !followed.contains(&t);
+            let end = edge.is_none() && !followed.contains(&t);
             if end && tx.send(Ok(Event { table: t, msg: Msg::Mark(Mark::End) })).await.is_err() {
                 return;
             }
@@ -309,14 +329,15 @@ pub(crate) fn feed(
         // Nothing at or below the committed read comes live: drivers that keep positions say so.
         let advanced = cursor
             .clone()
-            .filter(|_| marks)
+            .filter(|_| marks && !first_ends)
             .map(|c| Event { table: first, msg: Msg::Mark(Mark::Advanced(c)) });
         if let Some(ev) = advanced
             && tx.send(Ok(ev)).await.is_err()
         {
             return;
         }
-        merge::follow(first, cursor, edge, tx, watch).await
+        let edges = edges.into_iter().map(|(t, (cursor, edge))| (t, cursor, edge)).collect();
+        merge::follow(edges, tx, watch).await
     });
     Ok((rx, (first, queue)))
 }
@@ -341,6 +362,8 @@ fn above(batch: &RecordBatch, cursor: &Pos) -> Result<RecordBatch> {
     Ok(filter_record_batch(batch, &keep)?)
 }
 
+#[path = "inbox.rs"]
+pub(crate) mod inbox;
 #[path = "live.rs"]
 pub(crate) mod live;
 #[path = "merge.rs"]

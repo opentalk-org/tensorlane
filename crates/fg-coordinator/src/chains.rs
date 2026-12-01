@@ -3,8 +3,7 @@
 //!
 //! - An actor session is a chain too: `ActorOpen` runs it as a job of one lease, whose
 //!   `region.session` ticket the client's `actor/` streams present.
-//! - F4 here is per input table, not per position: a chain whose input heads moved since its last
-//!   link's read version restarts from link 0 in its stored block (correct, not minimal).
+//! - Where a lease's stored chains resume, and which are stale, is `resume.rs`.
 //! - Blobs are found in packs (`blobs_in`), which also serves a client's `GetBlob` and `blob/` streams
 //!   (`serve_blobs`), answered as a node answers its peers.
 //! - `run(..., blobs=)` sends its files (the bundle) as request rows `hash`, `bytes`: each blob not
@@ -14,71 +13,17 @@
 use crate::Shared;
 use arrow_array::{Array, ArrayRef, BinaryArray, RecordBatch, cast::AsArray};
 use fg_link::Stream;
-use fg_logic::decide::{self, Decision};
 use fg_logic::ir::{GraphSpec, Name, Target};
 use fg_model::fleet::{Chain, LinkRow};
-use fg_model::ids::{JobId, Key, TableId};
-use fg_model::lease::{ChainStart, Lease};
-
+use fg_model::ids::{JobId, TableId};
 use fg_model::part::{LinkRecord, Part};
-use fg_model::record::{ChainKind, Query, Time};
+use fg_model::record::{Query, Time};
 use fg_model::rpc::{ActorRoute, JobMeta, Submit};
 use fg_model::wire::{BlobGet, BlobInfo, Mark, Msg};
 use fg_model::{Error, Result};
 use fg_store::records::pos_key;
 use std::sync::Arc;
 use std::time::Duration;
-
-/// The stored chains on the tables `lease` writes whose op has the name of one it runs under
-/// another key, not kept, with the rows of their links (`LeaseState::stale`): a code change
-/// replaces a stream's or source's output, so its old rows go when the new code writes.
-pub(crate) async fn stale(
-    s: &crate::Shared,
-    lease: &Lease,
-    op_keys: &[Key],
-) -> Result<Vec<(fg_model::part::ChainRecord, Vec<fg_model::formats::Loc>)>> {
-    let ids = crate::facts::writes(lease).iter().map(|t| t.0.to_string()).collect::<Vec<_>>().join(", ");
-    if op_keys.is_empty() {
-        return Ok(vec![]);
-    }
-    let q = |filter: String, binds: Vec<serde_json::Value>| Query {
-        filter: Some(filter),
-        binds,
-        ..Query::default()
-    };
-    let chains = format!("SELECT op_key FROM chains WHERE table_id IN ({ids}) AND links > 0");
-    let marks = vec!["?"; op_keys.len()].join(", ");
-    let keys = op_keys.iter().map(|k| k.to_string().into()).collect();
-    let ops = s
-        .catalog
-        .rows::<fg_model::fleet::Op>(q(format!("op_key IN ({chains}) OR op_key IN ({marks})"), keys))
-        .await?;
-    let kept = lease.state.keeps.iter().flat_map(|k| &k.1);
-    let current: Vec<Key> = op_keys.iter().chain(kept).copied().collect();
-    let names: std::collections::BTreeSet<&str> =
-        ops.iter().filter(|o| op_keys.contains(&o.op_key)).map(|o| o.name.as_str()).collect();
-    let old =
-        |k: &Key| !current.contains(k) && ops.iter().any(|o| o.op_key == *k && names.contains(&*o.name));
-    let mut out = vec![];
-    let all = s.catalog.rows::<Chain>(q(format!("table_id IN ({ids}) AND links > 0"), vec![])).await?;
-    for c in all.into_iter().filter(|c| old(&c.op_key) && c.kind != ChainKind::Group) {
-        let links =
-            s.catalog.rows::<LinkRow>(q("call_key = ?".into(), vec![c.call_key.to_string().into()])).await?;
-        let mut rows = vec![];
-        for l in links {
-            let loc: Vec<fg_model::formats::Loc> =
-                serde_json::from_str(&l.rows).map_err(|e| Error::Corrupt(format!("links row: {e}")))?;
-            rows.extend(loc);
-        }
-        let (call_key, op_key, block, kind, status) = (c.call_key, c.op_key, c.block, c.kind, c.status);
-        let seed = c.seed as u64;
-        out.push((
-            fg_model::part::ChainRecord { call_key, op_key, block, kind, status, links: 0, seed },
-            rows,
-        ));
-    }
-    Ok(out)
-}
 
 /// The catalog rows of the chains and links `part` (of table `t`, for `job`) closes.
 pub(crate) fn rows(t: TableId, job: JobId, part: &Part, now: Time) -> Result<(Vec<Chain>, Vec<LinkRow>)> {
@@ -118,7 +63,7 @@ pub(crate) fn rows(t: TableId, job: JobId, part: &Part, now: Time) -> Result<(Ve
     Ok((part.chains.iter().map(chain).collect(), part.links.iter().map(link).collect::<Result<_>>()?))
 }
 
-fn record(l: LinkRow) -> Result<LinkRecord> {
+pub(crate) fn record(l: LinkRow) -> Result<LinkRecord> {
     let json = |e: serde_json::Error| Error::Corrupt(format!("links row: {e}"));
     let (reads, rows) =
         (serde_json::from_str(&l.reads).map_err(json)?, serde_json::from_str(&l.rows).map_err(json)?);
@@ -279,55 +224,6 @@ pub(crate) async fn serve_blobs(s: &Shared, stream: &Stream) {
     }
 }
 
-/// Where `lease` starts the stored chains of `op_keys` on the tables it writes: from the first
-/// link to compute, with the stored links `k >= from - 1` and where each link's state sits (one
-/// pack lookup per table).
-pub(crate) async fn starts(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result<Vec<ChainStart>> {
-    let tables = crate::facts::writes(lease);
-    let ids = tables.iter().map(|t| t.0.to_string()).collect::<Vec<_>>().join(", ");
-    let by_table = |filter: String, order: &str| Query {
-        filter: Some(filter),
-        order: Some(order.into()),
-        ..Query::default()
-    };
-    let chains = s.catalog.rows::<Chain>(by_table(format!("table_id IN ({ids})"), "call_key")).await?;
-    let chains: Vec<Chain> = chains.into_iter().filter(|c| op_keys.contains(&c.op_key)).collect();
-    if chains.is_empty() {
-        return Ok(vec![]);
-    }
-    let of_table = format!("call_key IN (SELECT call_key FROM chains WHERE table_id IN ({ids}))");
-    let mut links = s.catalog.rows::<LinkRow>(by_table(of_table, "call_key, k")).await?;
-    let inputs: Vec<Option<u64>> =
-        lease.heads.iter().filter(|h| !tables.contains(&h.1)).map(|h| h.2).collect();
-    let mut out = vec![];
-    for c in chains {
-        let split = links.partition_point(|l| l.call_key <= c.call_key);
-        let mine: Vec<LinkRecord> =
-            links.drain(..split).filter(|l| l.call_key == c.call_key).map(record).collect::<Result<_>>()?;
-        let read = mine.last().map_or(0, |l| l.read_version);
-        let changed = c.kind != ChainKind::Source && inputs.iter().any(|v| *v != Some(read));
-        let refresh = lease.options.refresh.contains(&c.op_key);
-        let stored = decide::Stored { status: c.status, links: &mine };
-        let from = match changed {
-            true => 0,
-            false => match decide::chain(Some(stored), &[], false, refresh) {
-                Decision::From(j) => j,
-                Decision::Hit | Decision::Covered => mine.len() as u64,
-            },
-        };
-        let links: Vec<LinkRecord> = mine.into_iter().filter(|l| l.k + 1 >= from).collect();
-        let hashes: Vec<&str> = links.iter().filter_map(|l| l.state.as_deref()).collect();
-        let mut at = s.blobs_in(&hashes, Packs::Of(c.table_id)).await?.into_iter();
-        let state_at = links.iter().map(|l| l.state.as_ref().and_then(|_| at.next().flatten())).collect();
-        out.push(ChainStart { call_key: c.call_key, block: c.block, from, links, state_at });
-    }
-    Ok(out)
-}
-
-#[cfg(test)]
-#[path = "tests/chains.rs"]
-mod tests;
-
 impl Shared {
     /// `ActorOpen` (contract/actors.md): runs actor `name` as a job whose one lease hosts it and
     /// writes its call log (table `name`), and answers where its node serves `actor/` streams.
@@ -393,3 +289,7 @@ impl Shared {
 pub(crate) fn ticket(names: &[Name]) -> Option<String> {
     names.iter().any(|n| matches!(n, Name::Actor(_))).then(|| fg_store::auth::random_hex(16))
 }
+
+#[cfg(test)]
+#[path = "tests/chains.rs"]
+mod tests;

@@ -5,16 +5,17 @@
 //! values onto the held row instead of being dropped. The hold pulls the edge only until the
 //! writers pass the batch, so it keeps one committed batch and at most a batch per writer.
 
-use super::merge::Head;
+use super::inbox::Writers;
 use crate::engine::Event;
-use arrow_array::{Array, ArrayRef, RecordBatch, new_null_array};
+use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array, new_null_array};
 use arrow_schema::{DataType, FieldRef, Schema};
-use datafusion::arrow::compute::{cast, interleave};
+use datafusion::arrow::compute::{cast, interleave, take};
+use fg_model::Result;
 use fg_model::ids::{GenId, Pos, TableId};
-use fg_model::wire::{Mark, Msg};
-use fg_model::{Error, Result};
+use fg_model::wire::{Hits, Mark, Msg};
+use fg_store::objstore::Store;
 use lance::deps::datafusion;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -22,7 +23,7 @@ use tokio::sync::mpsc;
 /// join on their first message), whether it is read in `_pos` order, and whether the merged
 /// `Advanced` marks go on to its drivers (those that keep their input's positions).
 pub(crate) struct Live {
-    pub(crate) rx: mpsc::Receiver<(GenId, Msg)>,
+    pub(crate) rx: mpsc::Receiver<Result<(GenId, Msg)>>,
     pub(crate) writers: Vec<GenId>,
     pub(crate) ordered: bool,
     pub(crate) marks: bool,
@@ -31,7 +32,7 @@ pub(crate) struct Live {
 /// A live edge being read: its writers' merge, the columns read, and what the merge released
 /// while the committed read held it (`overlay`), in order.
 pub(crate) struct Edge {
-    rx: mpsc::Receiver<(GenId, Msg)>,
+    rx: mpsc::Receiver<Result<(GenId, Msg)>>,
     writers: Writers,
     columns: Option<BTreeSet<String>>,
     pending: VecDeque<Msg>,
@@ -48,13 +49,18 @@ impl Edge {
         Edge { rx: live.rx, writers, columns, pending: VecDeque::new(), holds, types: HashMap::new() }
     }
 
+    pub(crate) fn ordered(&self) -> bool {
+        self.holds
+    }
+
     /// `batch`, read committed, once every writer has passed its positions, with the non-NULL
     /// values of the live rows at its positions in place of its own.
-    pub(crate) async fn overlay(&mut self, batch: RecordBatch) -> Result<RecordBatch> {
+    pub(crate) async fn overlay(&mut self, batch: RecordBatch, store: &Store) -> Result<RecordBatch> {
         let Some(pos) = super::positions(&batch)?.filter(|_| self.holds) else { return Ok(batch) };
         let Some(hi) = pos.iter().max().cloned() else { return Ok(batch) };
         while !self.writers.passed(&hi) {
-            let Some((w, msg)) = self.rx.recv().await else { break };
+            let Some(next) = self.rx.recv().await else { break };
+            let (w, msg) = next?;
             self.pending.extend(self.writers.take(w, msg, &self.columns)?);
         }
         for msg in &self.pending {
@@ -66,9 +72,31 @@ impl Edge {
         let at: HashMap<&Pos, usize> = pos.iter().enumerate().map(|(i, p)| (p, i)).collect();
         let (mut batch, mut rest) = (typed(batch, &self.types)?, VecDeque::new());
         for msg in std::mem::take(&mut self.pending) {
-            let Msg::Rows { batch: live, file } = msg else {
-                rest.push_back(msg);
-                continue;
+            let (live, file) = match msg {
+                Msg::Rows { batch, file } => (batch, file),
+                Msg::Mark(Mark::Hits(h)) => {
+                    let (now, later): (Vec<_>, Vec<_>) = h.rows.iter().cloned().partition(|r| r.0 <= hi);
+                    let pairs: Vec<(usize, u32)> =
+                        now.iter().filter_map(|(p, r)| Some((*at.get(p)?, *r))).collect();
+                    if !pairs.is_empty() {
+                        let values = fg_store::cellrun_io::read(store, &h.run).await?.values;
+                        let rows = UInt32Array::from_iter_values(pairs.iter().map(|p| p.1));
+                        let live =
+                            RecordBatch::try_from_iter([(h.column.as_str(), take(&values, &rows, None)?)])?;
+                        self.types.entry(h.column.clone()).or_insert_with(|| values.data_type().clone());
+                        let pairs: Vec<(usize, usize)> =
+                            pairs.iter().enumerate().map(|(j, p)| (p.0, j)).collect();
+                        batch = set(&typed(batch, &self.types)?, &live, &pairs)?;
+                    }
+                    if !later.is_empty() {
+                        rest.push_back(Msg::Mark(Mark::Hits(Hits { rows: later, ..h })));
+                    }
+                    continue;
+                }
+                msg => {
+                    rest.push_back(msg);
+                    continue;
+                }
             };
             let lp = super::positions(&live)?.unwrap_or_default();
             let n = lp.iter().take_while(|p| **p <= hi).count();
@@ -136,6 +164,8 @@ pub(crate) async fn forward(t: TableId, cursor: Option<Pos>, edge: Edge, tx: mps
             msg => Some(msg),
         })
     };
+    // A notice of hits serves only the hold: rows past the read come whole from their writer.
+    let past = |msg: Msg| if matches!(msg, Msg::Mark(Mark::Hits(_))) { Ok(None) } else { past(msg) };
     let mut out: Vec<Result<Msg>> = pending.into_iter().filter_map(|m| past(m).transpose()).collect();
     let mut failed = out.iter().any(Result::is_err);
     loop {
@@ -148,174 +178,15 @@ pub(crate) async fn forward(t: TableId, cursor: Option<Pos>, edge: Edge, tx: mps
         if failed || end {
             return;
         }
-        let Some((w, msg)) = rx.recv().await else { return };
+        let Some(next) = rx.recv().await else { return };
         // Rows past the read come merged; at or below it, the committed read had them.
-        let msg = match msg {
-            Msg::Rows { .. } => past(msg),
-            msg => Ok(Some(msg)),
-        };
-        match msg.and_then(|m| m.map_or(Ok(vec![]), |m| writers.take(w, m, &columns))) {
+        let msg = next.and_then(|(w, msg)| match msg {
+            Msg::Rows { .. } | Msg::Mark(Mark::Hits(_)) => Ok(past(msg)?.map(|m| (w, m))),
+            msg => Ok(Some((w, msg))),
+        });
+        match msg.and_then(|m| m.map_or(Ok(vec![]), |(w, m)| writers.take(w, m, &columns))) {
             Ok(released) => out = released.into_iter().map(Ok).collect(),
             Err(e) => (out, failed) = (vec![Err(e)], true),
         }
-    }
-}
-
-/// What a writer may still send: anything (nothing heard yet), only positions above one, nothing.
-enum Frontier {
-    Any,
-    Above(Pos),
-    Ended,
-}
-
-/// One writer of a live edge: its rows not released yet, with its voids in order among them, and
-/// whether its edge opened here (then only its own `Mark::End` or close ends it).
-struct Writer {
-    queue: VecDeque<Result<Head, Msg>>,
-    frontier: Frontier,
-    opened: bool,
-}
-
-impl Writer {
-    const NEW: Writer = Writer { queue: VecDeque::new(), frontier: Frontier::Any, opened: false };
-
-    fn head(&self) -> Option<&Pos> {
-        self.queue.front()?.as_ref().ok().map(Head::next)
-    }
-}
-
-/// The live merge of a lease's writers (core-model §5 "Read order"): an ordered input releases a
-/// row once no writer can still send a lower position, as `by_pos` does for fragments, and an
-/// arrival-order input passes everything on. Both end after every writer's `Mark::End`.
-struct Writers {
-    all: BTreeMap<GenId, Writer>,
-    ordered: bool,
-    /// Whether the merged frontier goes on as `Advanced`, and the last one sent.
-    marks: bool,
-    advanced: Option<Pos>,
-}
-
-impl Writers {
-    fn new(live: &Live) -> Writers {
-        let all = live.writers.iter().map(|w| (*w, Writer::NEW)).collect();
-        let (marks, advanced) = (live.marks && live.ordered, Some(Pos(vec![])));
-        Writers { all, ordered: live.ordered, marks, advanced }
-    }
-
-    /// Takes writer `w`'s message (a writer not listed joins); returns what is released. `Push`
-    /// and `Ended` come from the coordinator: a writer granted after the lease, and its release,
-    /// which ends only an edge that never opened here (an opened edge's rows may still be on
-    /// their way); the edge's own messages open it.
-    fn take(&mut self, w: GenId, msg: Msg, columns: &Option<BTreeSet<String>>) -> Result<Vec<Msg>> {
-        let writer = self.all.entry(w).or_insert(Writer::NEW);
-        writer.opened |= matches!(msg, Msg::Rows { .. } | Msg::Void(_) | Msg::Mark(_));
-        match msg {
-            Msg::Push(_) => {}
-            Msg::Ended(_) if writer.opened => {}
-            Msg::Mark(Mark::End) | Msg::Ended(_) => writer.frontier = Frontier::Ended,
-            Msg::Mark(Mark::Advanced(p)) => match &writer.frontier {
-                Frontier::Above(q) if *q >= p => {}
-                Frontier::Ended => {}
-                _ => writer.frontier = Frontier::Above(p),
-            },
-            Msg::Mark(Mark::Settled(_)) => {}
-            Msg::Rows { batch, file } if !self.ordered => {
-                return Ok(vec![Msg::Rows { batch: super::project(batch, columns)?, file }]);
-            }
-            Msg::Rows { batch, file } => {
-                let pos = super::positions(&batch)?
-                    .ok_or_else(|| Error::Invalid("an ordered live edge needs _pos".into()))?;
-                let Some(last) = pos.last().cloned() else { return Ok(vec![]) };
-                let batch = super::project(batch, columns)?;
-                writer.queue.push_back(Ok(Head { file, batch, pos, at: 0 }));
-                if !matches!(writer.frontier, Frontier::Ended) {
-                    writer.frontier = Frontier::Above(last);
-                }
-            }
-            other if !self.ordered => return Ok(vec![other]),
-            other => writer.queue.push_back(Err(other)),
-        }
-        Ok(self.ready())
-    }
-
-    /// The voids due, then the rows below every other writer's next position or frontier.
-    fn ready(&mut self) -> Vec<Msg> {
-        let mut out = vec![];
-        loop {
-            for x in self.all.values_mut() {
-                while let Some(Err(_)) = x.queue.front() {
-                    out.extend(x.queue.pop_front().and_then(|v| v.err()));
-                }
-            }
-            let heads = self.all.iter().filter_map(|(w, x)| Some((*w, x.head()?)));
-            let Some((i, _)) = heads.min_by(|a, b| a.1.cmp(b.1)) else { break };
-            // The lowest position another writer may still send, and whether it is a frontier.
-            let mut bound: Option<(&Pos, bool)> = None;
-            for (_, x) in self.all.iter().filter(|(w, _)| **w != i) {
-                let b = match (x.head(), &x.frontier) {
-                    (Some(h), _) => (h, false),
-                    (None, Frontier::Above(p)) => (p, true),
-                    (None, Frontier::Ended) => continue,
-                    (None, Frontier::Any) => return self.advance(out),
-                };
-                bound = Some(bound.map_or(b, |a| if b.0 < a.0 { b } else { a }));
-            }
-            let bound = bound.map(|(p, f)| (p.clone(), f));
-            let below = |p: &Pos| bound.as_ref().is_none_or(|(b, frontier)| p < b || *frontier && p == b);
-            let x = self.all.get_mut(&i).expect("a writer with rows");
-            let Some(Ok(h)) = x.queue.front_mut() else { unreachable!("a head") };
-            let n = h.pos[h.at..].iter().take_while(|p| below(p)).count();
-            // A position two writers both sent goes as it comes; only a frontier holds a row.
-            let n = if n == 0 && bound.as_ref().is_some_and(|b| !b.1) { 1 } else { n };
-            if n == 0 {
-                break;
-            }
-            out.push(Msg::Rows { batch: h.batch.slice(h.at, n), file: h.file });
-            h.at += n;
-            if h.at == h.pos.len() {
-                x.queue.pop_front();
-            }
-        }
-        self.advance(out)
-    }
-
-    /// `out`, then the merged frontier once nothing is held: no writer sends at or below it.
-    fn advance(&mut self, mut out: Vec<Msg>) -> Vec<Msg> {
-        if !self.marks || self.all.values().any(|x| !x.queue.is_empty()) {
-            return out;
-        }
-        let mut low: Option<&Pos> = None;
-        for x in self.all.values() {
-            match &x.frontier {
-                Frontier::Any => return out,
-                Frontier::Above(p) => low = Some(low.map_or(p, |l| l.min(p))),
-                Frontier::Ended => {}
-            }
-        }
-        if let Some(low) = low.filter(|l| self.advanced.as_ref().is_none_or(|a| *l > a)).cloned() {
-            self.advanced = Some(low.clone());
-            out.push(Msg::Mark(Mark::Advanced(low)));
-        }
-        out
-    }
-
-    /// Whether no writer can still send a row at or below `p`; a live edge has at least one, so
-    /// none heard yet (all granted after the reader, announced by `Push`) passed nothing.
-    fn passed(&self, p: &Pos) -> bool {
-        !self.all.is_empty()
-            && self.all.values().all(|x| {
-                let sent = match &x.frontier {
-                    Frontier::Any => false,
-                    Frontier::Above(q) => q >= p,
-                    Frontier::Ended => true,
-                };
-                sent && x.head().is_none_or(|h| h > p)
-            })
-    }
-
-    /// Every writer ended and nothing is held.
-    fn ended(&self) -> bool {
-        let done = |x: &Writer| matches!(x.frontier, Frontier::Ended) && x.queue.is_empty();
-        !self.all.is_empty() && self.all.values().all(done)
     }
 }

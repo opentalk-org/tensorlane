@@ -12,23 +12,17 @@
 //! Deletes and updates reach a view as −1 rows; `ViewDriver` stores the view's rows by `_id`.
 
 use crate::aggregate::{Aggregate, Source};
-use crate::engine::{Driver, Event, InputSpec, Sink};
 use crate::join::{Joined, scans};
-use crate::spill::{Keyed, Spill, consolidate, keys_of};
-use crate::zset::{Linear, POS, WEIGHT, df, weighted, weights};
-use arrow_array::cast::AsArray;
-use arrow_array::types::{UInt32Type, UInt64Type};
-use arrow_array::{ArrayRef, RecordBatch, UInt32Array, UInt64Array};
+use crate::spill::Spill;
+use crate::zset::{Linear, POS, df, weighted, weights};
+use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema, SchemaRef};
 use fg_model::Result;
-use fg_model::ids::{FileId, Key, Pos, TableId};
+use fg_model::ids::Pos;
 use fg_model::wire::{Mark, Msg};
-use futures::future::BoxFuture;
 use futures::stream::StreamExt;
 use lance::deps::datafusion::arrow::compute::cast;
-use lance::deps::datafusion::arrow::compute::filter_record_batch;
 use lance::deps::datafusion::prelude::SessionContext;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Bytes of join and group state a view holds in memory before it spills.
@@ -42,7 +36,7 @@ enum Shape {
 pub(crate) struct View {
     ctx: SessionContext,
     /// The stored rows' schema: the SQL's columns, then `_pos`.
-    stored: SchemaRef,
+    pub(crate) stored: SchemaRef,
     /// Live inputs, then fixed tables.
     inputs: Vec<(String, SchemaRef)>,
     live: usize,
@@ -169,122 +163,6 @@ impl View {
             }
             Msg::Mark(mark) => vec![Msg::Mark(mark)],
             other => return Err(df(format!("{other:?} on a view's edge"))),
-        })
-    }
-}
-
-/// A view as an engine driver (contracts §5.3): it reads its live inputs' edges by table id,
-/// streams its weighted rows and marks downstream at once, and stores its rows: +1 rows are written
-/// as fragments of the view's table, and a −1 row voids the address its `_id` was written at
-/// (`written`: `_id` → `(file, row)`, a spilling `Keyed` index, so memory stays bounded). Deletes
-/// and updates reach a view as −1 rows that carry the old values (a bare void of positions names no
-/// `_id`, so it fails).
-pub(crate) struct ViewDriver {
-    view: View,
-    /// The table of each live input.
-    tables: Vec<TableId>,
-    written: Keyed,
-    /// Whether the view's table has no rows yet and this run wrote none: it then commits an
-    /// empty fragment, so the table has the view's columns.
-    empty: bool,
-}
-
-impl ViewDriver {
-    pub(crate) fn new(view: View, tables: Vec<TableId>, spill: &Spill, fresh: bool) -> ViewDriver {
-        ViewDriver { view, tables, written: Keyed::new(spill, "written"), empty: fresh }
-    }
-
-    async fn on(&mut self, ev: Event, sink: &mut Sink) -> Result<()> {
-        let k = self.tables.iter().position(|t| *t == ev.table).ok_or_else(|| df("an event of no input"))?;
-        let msgs = match ev.msg {
-            Msg::Rows { file, .. } => {
-                sink.read(&[file]);
-                self.view.event(k, ev.msg).await?
-            }
-            Msg::Void(ranges) if ranges.is_empty() => vec![],
-            Msg::Void(_) => return Err(df("a void of a view's input must carry the old rows (−1 rows)")),
-            msg => self.view.event(k, msg).await?,
-        };
-        for m in msgs {
-            let m = match m {
-                Msg::Rows { batch, file } => match self.store(&batch, sink).await? {
-                    // The lease's readers of the view take its stored rows; followers the weighted.
-                    Some((file, plus)) => {
-                        sink.route(Msg::Rows { batch: crate::sink::addressed(file, &plus)?, file });
-                        drop(sink.edge().send(Msg::Rows { batch, file }).await);
-                        continue;
-                    }
-                    None => Msg::Rows { batch, file },
-                },
-                m => m,
-            };
-            sink.downstream(m).await;
-        }
-        Ok(())
-    }
-
-    /// Stores the view's weighted rows `out`: voids the −1 rows' addresses, then writes the +1 rows
-    /// as one fragment, which it returns.
-    async fn store(&mut self, out: &RecordBatch, sink: &mut Sink) -> Result<Option<(FileId, RecordBatch)>> {
-        let out = consolidate(out)?;
-        let w = weights(&out)?;
-        let ids = out.column_by_name("_id").ok_or_else(|| df("a stored view must select _id"))?;
-        let keys = keys_of(ids.as_ref())?;
-        let gone: Vec<Option<Key>> = keys.iter().zip(&w).map(|(k, w)| k.filter(|_| *w < 0)).collect();
-        let wanted = gone.iter().flatten().count();
-        if wanted > 0 {
-            let at = self.written.probe(&gone).await?.ok_or_else(|| df("a −1 row the view never wrote"))?;
-            if at.num_rows() != wanted {
-                return Err(df("a −1 row of an _id the view did not write in this lease"));
-            }
-            let (files, rows) =
-                (at.column(1).as_primitive::<UInt64Type>(), at.column(2).as_primitive::<UInt32Type>());
-            let mut by_file: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
-            files
-                .values()
-                .iter()
-                .zip(rows.values())
-                .for_each(|(f, r)| by_file.entry(*f).or_default().push(*r));
-            by_file.into_iter().for_each(|(f, offsets)| sink.void(FileId(f), offsets));
-            self.written
-                .insert(&keys_of(at.column(0).as_ref())?, &weighted(&at, &vec![-1; at.num_rows()])?)
-                .await?;
-        }
-        let plus = filter_record_batch(&out, &w.iter().map(|w| *w > 0).collect::<Vec<_>>().into())?;
-        if plus.num_rows() == 0 {
-            return Ok(None);
-        }
-        let data: Vec<usize> =
-            (0..plus.num_columns()).filter(|&i| plus.schema().field(i).name() != WEIGHT).collect();
-        let stored = plus.project(&data)?;
-        let file = sink.rows(&stored).await?;
-        self.empty = false;
-        let ids = plus.column_by_name("_id").expect("selected").clone();
-        let n = plus.num_rows();
-        let files: ArrayRef = Arc::new(UInt64Array::from(vec![file.0; n]));
-        let rows: ArrayRef = Arc::new(UInt32Array::from_iter_values(0..n as u32));
-        let index = RecordBatch::try_from_iter([("_id", ids.clone()), ("file", files), ("row", rows)])?;
-        self.written.insert(&keys_of(ids.as_ref())?, &index).await?;
-        Ok(Some((file, stored)))
-    }
-}
-
-impl Driver for ViewDriver {
-    fn inputs(&self) -> Vec<InputSpec> {
-        self.tables.iter().map(|&table| InputSpec { table, ordered: true, columns: vec![] }).collect()
-    }
-    fn event<'a>(&'a mut self, ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
-        Box::pin(self.on(ev, sink))
-    }
-    fn round<'a>(&'a mut self, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
-        Box::pin(std::future::ready(Ok(())))
-    }
-    fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            if std::mem::take(&mut self.empty) {
-                sink.rows(&RecordBatch::new_empty(self.view.stored.clone())).await?;
-            }
-            Ok(())
         })
     }
 }

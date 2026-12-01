@@ -18,7 +18,8 @@ pub(crate) async fn worker(faults: &Faults, f: impl Fn(&[i64]) -> Msg + Send + S
             let f = f.clone();
             tokio::spawn(async move {
                 let Ok(Some(Msg::Call(c))) = s.recv().await else { return };
-                let reply = f(c.args.column(0).as_primitive::<Int64Type>().values());
+                let (f, x) = (f.clone(), c.args.column(0).as_primitive::<Int64Type>().values().to_vec());
+                let reply = tokio::task::spawn_blocking(move || f(&x)).await.unwrap(); // f may block
                 let end = !matches!(reply, Msg::Error { .. });
                 if s.send(reply).await.is_ok() && end {
                     drop(s.send(Msg::Mark(Mark::End)).await);
@@ -69,12 +70,12 @@ async fn start_with(stages: Vec<(Stage, Vec<Link>)>, store: Store, marks: bool) 
     let mut input: mpsc::Receiver<Msg> = input;
     tokio::spawn(async move {
         while let Some(msg) = input.recv().await {
-            drop(tagged.send((GenId(1), msg)).await);
+            drop(tagged.send(Ok((GenId(1), msg))).await);
         }
     });
     let live = crate::feed::live::Live { rx: from, writers: vec![GenId(1)], ordered: true, marks };
     let edge = crate::feed::live::Edge::new(live, None, false);
-    tokio::spawn(crate::feed::merge::follow(TableId(1), None, edge, events, None));
+    tokio::spawn(crate::feed::merge::follow(vec![(TableId(1), None, edge)], events, None));
     let sink = Sink::new(store, p, out, Duration::from_secs(3600));
     let done = tokio::spawn(async move {
         let _node = node;
@@ -251,11 +252,15 @@ async fn a_lease_ends_once_its_drivers_are_done_though_its_input_is_open() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_row_holds_back_only_its_slice() {
-    // A slice per call (a row op starts at one row per call); row 4 holds its call until `go`.
+    // A slice per call (a row op starts at one row per call, and calls past a quick call's time
+    // never grow); row 4 holds its call until `go`.
     let ((mut st, batch), (go, gate)) =
         (rows(&[(5, 0, 1), (5, 1, 2), (5, 2, 4), (5, 3, 5)]), std::sync::mpsc::channel());
     let gate = Arc::new(std::sync::Mutex::new(gate));
-    let f = move |x: &[i64]| (x == [4] && gate.lock().unwrap().recv().is_ok(), double(x)).1;
+    let f = move |x: &[i64]| {
+        std::thread::sleep(crate::batcher::QUICK + Duration::from_millis(5));
+        (x == [4] && gate.lock().unwrap().recv().is_ok(), double(x)).1
+    };
     st.slots = 2;
     let links = vec![worker(&Faults::default(), f.clone()).await, worker(&Faults::default(), f).await];
     let (tx, mut out, _c, _) = start(vec![(st, links)], store()).await;

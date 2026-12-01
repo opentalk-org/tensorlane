@@ -8,6 +8,7 @@ use crate::batcher::{Failure, Fault, Limit, Policy};
 use fg_model::{Error, Result};
 use futures::future::BoxFuture;
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
@@ -24,6 +25,9 @@ pub(crate) type Answer<T> = Result<(T, Vec<(usize, Fault)>), Fault>;
 pub(crate) type Attempt<'a, T> =
     dyn Fn(Vec<usize>, Option<Arc<Running>>) -> BoxFuture<'a, Answer<T>> + Sync + 'a;
 
+/// Hears a call's rows, their last outcome and the rows (by index) whose value raised.
+pub(crate) type Done<'a, T> = dyn Fn(&[usize], &Result<T, Failure>, &[usize]) + Sync + 'a;
+
 /// How a stage's calls are attempted: `call` under `limit` per `policy`; `done` hears each row's
 /// last outcome as soon as it is known (with the rows of a value that raised, which go again);
 /// with `handoff`, a call of several rows whose running row passes `SLOW` hands the rows after
@@ -32,7 +36,7 @@ pub(crate) struct Tries<'a, T> {
     pub(crate) policy: &'a Policy,
     pub(crate) limit: &'a Limit,
     pub(crate) call: &'a Attempt<'a, T>,
-    pub(crate) done: &'a (dyn Fn(&[usize], &Result<T, Failure>, &[usize]) + Sync + 'a),
+    pub(crate) done: &'a Done<'a, T>,
     pub(crate) handoff: bool,
 }
 
@@ -140,17 +144,20 @@ fn again<'a, T: Send + 'a>(
 /// A row (parent) of a call running this long hands the rows after it to calls of their own.
 pub(crate) const SLOW: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// `at`, `live`, since when `at` runs, ended, rows `cut` hands.
+type State = (usize, usize, Option<tokio::time::Instant>, bool, Range<usize>);
+
 /// Which row (parent) of a call runs (`at`, since when, once the worker took the call), how many
 /// are still the call's (`live`), and whether it ended. The call claims a row as the worker starts
 /// it; `handed` gives away the rows after a slow one, under the same lock, so no row is ever both's.
 pub(crate) struct Running {
-    state: std::sync::Mutex<(usize, usize, Option<tokio::time::Instant>, bool)>,
+    state: std::sync::Mutex<State>,
     moved: tokio::sync::Notify,
 }
 
 impl Running {
     pub(crate) fn new(n: usize) -> Running {
-        let state = std::sync::Mutex::new((0, n, None, false));
+        let state = std::sync::Mutex::new((0, n, None, false, 0..0));
         Running { state, moved: tokio::sync::Notify::new() }
     }
 
@@ -178,6 +185,16 @@ impl Running {
         self.state.lock().unwrap().1
     }
 
+    /// The call failed while row `at` ran: the rows after it are handed; how many stay its own.
+    pub(crate) fn cut(&self, at: usize) -> usize {
+        let mut s = self.state.lock().unwrap();
+        if at + 1 < s.1 {
+            (s.4, s.1) = (at + 1..s.1, at + 1);
+            self.moved.notify_one();
+        }
+        s.1
+    }
+
     /// The call ended: how many rows were still its own.
     pub(crate) fn end(&self) -> usize {
         let mut s = self.state.lock().unwrap();
@@ -187,13 +204,13 @@ impl Running {
     }
 
     /// The rows (parents) after one that ran past `SLOW` before the call ended: no longer the
-    /// call's, to go to calls of their own; none once the call ended.
-    pub(crate) async fn handed(&self) -> std::ops::Range<usize> {
+    /// call's, to go to calls of their own, or the rows `cut` hands; none once the call ended.
+    pub(crate) async fn handed(&self) -> Range<usize> {
         loop {
             let moved = self.moved.notified();
-            let (at, live, since, ended) = *self.state.lock().unwrap();
-            if ended {
-                return 0..0;
+            let (at, live, since, ended, cut) = self.state.lock().unwrap().clone();
+            if !cut.is_empty() || ended {
+                return cut;
             }
             let Some(since) = since.filter(|_| at + 1 < live) else {
                 moved.await;

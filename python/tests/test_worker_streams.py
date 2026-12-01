@@ -65,7 +65,8 @@ def test_checkpoint_is_the_last_yield_of_the_resume_type(module):
     ]
     assert checkpoints(got) == [m.State(1), m.State(3)], "a later dict yield does not replace it"
     reads = [next(iter(x.values()))["read"] for x, _ in got if {"Yield", "Checkpoint"} & set(x)]
-    assert reads == [[1], [1], [1], [2], [2], [2], [2]], "rows consumed when each was sent (N-chain R6)"
+    # rows consumed when each was sent (N-chain R6); the last yield went out after the end was read
+    assert reads == [[1], [1], [1], [2], [2], [2], [3]], "an end read counts as one more read"
     yields = [b for x, b in got if "Yield" in x]
     assert yields[1] == [{"n": 1}] and yields[2] == [
         {"draw": None, "after": 1},

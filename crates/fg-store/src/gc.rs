@@ -333,7 +333,7 @@ async fn dead_packs(store: &Store, catalog: &Catalog, packs: Vec<Pack>) -> Resul
             flush(&mut live, &mut hashes).await?;
         }
     }
-    let named = "SELECT blob FROM \"values\" UNION SELECT state FROM links WHERE state IS NOT NULL UNION SELECT ir FROM jobs UNION SELECT bundle FROM jobs WHERE bundle IS NOT NULL";
+    let named = "SELECT blob FROM \"values\" WHERE blob IS NOT NULL UNION SELECT state FROM links WHERE state IS NOT NULL UNION SELECT ir FROM jobs UNION SELECT bundle FROM jobs WHERE bundle IS NOT NULL";
     on!(catalog, p => {
         let mut rows = sqlx::query_scalar::<_, String>(named).fetch(p);
         while let Some(h) = rows.try_next().await.ctx("catalog")? {

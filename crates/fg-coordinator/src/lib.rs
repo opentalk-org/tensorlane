@@ -28,6 +28,7 @@ mod leases;
 mod metrics;
 mod options;
 mod preflight;
+mod resume;
 pub mod round;
 mod rows;
 mod server;

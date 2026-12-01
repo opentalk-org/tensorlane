@@ -199,7 +199,7 @@ pub(crate) async fn expanded_by(catalog: &Catalog, graph: &GraphSpec) -> Result<
 }
 
 /// The op of node `n`, if it runs one.
-fn op_of<'g>(graph: &'g GraphSpec, n: &Name) -> Option<&'g fg_logic::ir::OpSpec> {
+pub(crate) fn op_of<'g>(graph: &'g GraphSpec, n: &Name) -> Option<&'g fg_logic::ir::OpSpec> {
     match graph.nodes.get(n) {
         Some(Node::Column { op, .. } | Node::Rows { op, .. } | Node::Value { op, .. }) => Some(op),
         _ => None,
@@ -334,8 +334,14 @@ pub(crate) async fn value(
     };
     let rows = s.catalog.rows::<fg_model::fleet::ValueRow>(q).await?;
     let row = rows.into_iter().next().ok_or_else(|| fg_model::Error::NotFound(format!("value {name}")))?;
-    let span = fg_model::formats::blob_span(&s.blob_info(&row.blob).await?.at);
-    let bytes = fg_store::blobs::read(&s.store, span, 0..span.len).await?;
+    let bytes = match (row.inline, &row.blob) {
+        (Some(inline), _) => fg_deps_dylib::fg_deps::bytes::Bytes::from(inline),
+        (None, blob) => {
+            let blob = blob.as_deref().ok_or_else(|| fg_model::Error::Corrupt(format!("value {name}")))?;
+            let span = fg_model::formats::blob_span(&s.blob_info(blob).await?.at);
+            fg_store::blobs::read(&s.store, span, 0..span.len).await?
+        }
+    };
     let mut read = lance::deps::datafusion::arrow::ipc::reader::StreamReader::try_new(
         std::io::Cursor::new(bytes),
         None,
@@ -355,16 +361,13 @@ pub(crate) fn value_row(
     v: &fg_model::part::ValueRecord,
     job: fg_model::ids::JobId,
 ) -> fg_model::fleet::ValueRow {
-    let (name, op_key, call_key, blob) = (v.name.clone(), v.op_key, v.call_key, v.blob.clone());
-    fg_model::fleet::ValueRow {
-        project_id: 1,
-        name,
-        op_key,
-        call_key,
-        blob,
-        job,
-        committed: crate::jobs::now(),
-    }
+    let (name, op_key, call_key) = (v.name.clone(), v.op_key, v.call_key);
+    let (blob, inline) = match &v.value {
+        fg_model::part::ValueAt::Blob(hash) => (Some(hash.clone()), None),
+        fg_model::part::ValueAt::Inline(bytes) => (None, Some(bytes.0.clone())),
+    };
+    let committed = crate::jobs::now();
+    fg_model::fleet::ValueRow { project_id: 1, name, op_key, call_key, blob, inline, job, committed }
 }
 
 impl crate::Shared {
