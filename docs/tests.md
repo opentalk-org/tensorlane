@@ -272,11 +272,12 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `ir_is_canonical` — one graph built in two orders gives the same IR bytes; call sites carry their bound parameters and constants digest, and equal the golden `ir.json` that `python/tests` also checks; a lease IR decodes back to itself.
 - `a_value_over_one_column_depends_on_that_column_only` — a value streaming `t.y` depends on t.y, not t.z (no loop with a column of t taking it); one streaming the whole of t on both; a value its consumer takes runs with it.
 
-`crates/fg-logic/src/tests/keys.rs` — **118 lines**
+`crates/fg-logic/src/tests/keys.rs` — **128 lines**
 - `keys_match_golden_vectors_shared_with_python` — `op_key` over the walked code and lock, and `cell_key` over call-site constants and argument hashes, equal the vectors `python/tests` also checks.
 - `seed_derivation_matches_golden_vectors` — `seed(key)` is the first 8 bytes of `BLAKE3("fg-seed" ‖ key)`; a row call uses its cell key, a chain its call key and then each closed link's key, and every `count=N` rank the group's seed.
 - `value_keys_ignore_encoding_layout_and_chunking` — each golden argument column, as IPC streams in several encodings (string, large and view types, dictionaries, list layouts) and chunkings, and sliced past its first row, keys to the vector `python/tests` also checks; nested lists, structs and maps are keyed, map entries in any order.
 - `recipe_keys_cover_the_argument_binding` — another column, swapped arguments or a field path is another recipe; no binding keeps the golden key.
+- `a_long_column_keys_in_parallel_parts_as_row_by_row` — `value_keys` over 200,000 rows (parts of 65,536 hashed in parallel) gives each row the key it gets alone, across part ends.
 
 `crates/fg-logic/src/tests/refuse.rs` — **151 lines**
 - `core_refusal_rules` — table: changed upstream code, a producer with no recorded code, a missing computed input, an unread listed editable table (an expansion over it reads it), two ops with one name, a diamond through an unlisted step, a column waiting on a value that reads its own table whole (one over an input column of it is allowed), an unnamed expansion named by its op.

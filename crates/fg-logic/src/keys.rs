@@ -218,8 +218,19 @@ fn tag(t: &DataType) -> Result<String> {
     })
 }
 
-/// The hash of each value of `col` (see the module doc).
+/// The hash of each value of `col` (see the module doc); a long column in parallel parts.
 pub fn value_keys(col: &dyn Array) -> Result<Vec<Key>> {
+    use rayon::prelude::*;
+    const PART: usize = 1 << 16;
+    if col.len() <= PART {
+        return keys_of(col);
+    }
+    let starts: Vec<usize> = (0..col.len()).step_by(PART).collect();
+    let part = |s: &usize| keys_of(col.slice(*s, PART.min(col.len() - s)).as_ref());
+    Ok(starts.par_iter().map(part).collect::<Result<Vec<_>>>()?.concat())
+}
+
+fn keys_of(col: &dyn Array) -> Result<Vec<Key>> {
     let (t, n, data) = (tag(col.data_type())?, col.len(), col.to_data());
     Ok(match col.data_type() {
         DataType::Dictionary(..) => {

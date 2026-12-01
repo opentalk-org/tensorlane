@@ -111,8 +111,10 @@ impl Shared {
     /// reader reads them from their runs, as they are never sent).
     fn release(&self, stages: Vec<Computed>) -> Result<(RecordBatch, RecordBatch, Vec<Msg>)> {
         let mut hits = vec![];
-        for (c, col) in stages.iter().zip(&self.columns) {
-            let pos = crate::chain::positions(&c.batch)?;
+        for (c, col) in
+            stages.iter().zip(&self.columns).filter(|(c, _)| c.cells.iter().any(|x| x.3.is_some()))
+        {
+            let pos = crate::chain::positions(&c.batch)?; // a hit's notice names its position
             let mut runs: BTreeMap<FileId, Vec<(Pos, u32)>> = BTreeMap::new();
             for (r, _, failed, at) in &c.cells {
                 if let (Some(at), false) = (at, failed) {

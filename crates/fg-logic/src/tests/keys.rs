@@ -116,3 +116,13 @@ fn recipe_keys_cover_the_argument_binding() {
     assert_ne!(x, key(&[field]));
     assert_eq!(key(&[]), recipe_key(&op, &constants, &[]), "no binding: the golden recipe key");
 }
+
+#[test]
+fn a_long_column_keys_in_parallel_parts_as_row_by_row() {
+    let col = arrow_array::Int64Array::from_iter_values(0..200_000);
+    let keys = value_keys(&col).unwrap();
+    assert_eq!(keys.len(), 200_000);
+    for r in [0, 65_535, 65_536, 131_072, 199_999] {
+        assert_eq!(keys[r], value_keys(&col.slice(r, 1)).unwrap()[0], "row {r}, across part ends too");
+    }
+}
