@@ -13,6 +13,8 @@ The runtime is written from scratch at the repository root, MVP by MVP, against 
   - Red, then green, then simplify. Every bug fix starts with a failing test at the lowest level that shows it.
   - Tests never wait with `sleep`; they wait for a condition with a deadline.
 - Each MVP is built against the full target design, so later MVPs add code and never rebuild earlier code.
+- **Hot paths are Rust from the first line.** Code that runs per row, per batch or per byte (hashing, encoding, framing, copying) is Rust; Python only converts user objects and calls user functions. Every package brief and every review checks placement, not just correctness.
+- **Speed is measured from MVP 1, continuously.** `per_row_overhead_vs_plain_script` and `shared_memory_link_reaches_memcpy_floor` run in embed mode from MVP 1, and the lead's 5-minute report prints their latest ratio; a drop below 75% of the floor stops new features until it is fixed.
 - An MVP is done when its tests pass, it is within its cumulative budget, and (from MVP 2) its speed checks reach 75–80% of the hardware/network floor, also at 150 ms links.
 
 ## MVPs
