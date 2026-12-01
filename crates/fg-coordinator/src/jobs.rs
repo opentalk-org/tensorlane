@@ -182,6 +182,8 @@ impl Shared {
     /// Plans `ir`, records the job and its recipes, and grants a lease per output table coverage
     /// lacks. A job with nothing to compute ends at once and skips preflight (it needs no worker).
     pub(crate) async fn submit(self: &Arc<Self>, submit: &Submit) -> Result<JobId, ControlError> {
+        let filled = crate::options::stored_recipes(&self.catalog, submit).await?;
+        let submit = filled.as_ref().unwrap_or(submit);
         let plan = facts::plan(&self.store, &self.catalog, &self.facts, &submit.ir, &submit.options).await?;
         let mut outputs: BTreeMap<String, Vec<Name>> = BTreeMap::new();
         for name in &plan.selection.run {

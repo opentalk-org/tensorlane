@@ -156,3 +156,28 @@ async fn hits_never_cut_a_slice() {
     let got: Vec<(_, Vec<usize>, Vec<bool>)> = cuts(d.cuts(&input.slice(0, 2), 1).await.unwrap());
     assert_eq!(got, [(0..2, vec![0, 1], vec![true, true])], "a batch of hits is one slice");
 }
+
+#[test]
+fn a_fragment_s_cells_committed_out_of_order_sort_into_one_run() {
+    let run = |offsets: Vec<u32>, values: Vec<i64>| CellRun {
+        fragment: FileId(1),
+        column: "y".into(),
+        op_key: Key([7; 16]),
+        recipe: Key([7; 16]),
+        offsets,
+        keys: values.iter().map(|v| Key([*v as u8; 16])).collect(),
+        failed: vec![],
+        values: Arc::new(Int64Array::from(values)),
+        value_meta: Default::default(),
+    };
+    let (sorted, refs) = crate::sink::sorted((
+        run(vec![4, 1, 3], vec![40, 10, 30]),
+        vec![(0, Ref { table: TableId(1), file: FileId(9), row: 0 })],
+    ))
+    .unwrap();
+    assert_eq!(
+        (sorted.offsets, sorted.keys, refs[0].0),
+        (vec![1, 3, 4], run(vec![], vec![10, 30, 40]).keys, 2)
+    );
+    assert_eq!(sorted.values.as_primitive::<Int64Type>().values(), &[10, 30, 40], "entries in offset order");
+}

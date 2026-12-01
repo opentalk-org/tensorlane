@@ -183,7 +183,8 @@ impl Shared {
     pub(crate) async fn grant_group(self: &Arc<Self>, mut leases: Vec<Lease>) {
         for l in &leases {
             eprintln!(
-                "PROBE grant job={} gen={} t={} sys={} frags={:?} heads={:?}",
+                "{} PROBE grant job={} gen={} t={} sys={} frags={:?} heads={:?}",
+                std::thread::current().name().unwrap_or("?"),
                 l.job.0,
                 l.generation.0,
                 l.table.0,

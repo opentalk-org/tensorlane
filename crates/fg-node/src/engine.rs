@@ -19,7 +19,7 @@ use fg_model::wire::{SystemOp, Work};
 use fg_model::{Error, Result};
 use fg_store::objstore::Store;
 use futures::future::BoxFuture;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
@@ -199,10 +199,17 @@ impl Node {
         let watched = lease.options.follow.then_some(watched);
         let (feed, (first, queue)) =
             crate::feed::feed(self.store.clone(), &lease, &drivers, (input, gated, watched))?;
-        let ((rows, pushed), (followers, set)) = (mpsc::channel(QUEUE), mpsc::channel(QUEUE));
         let at = (lease.generation, lease.table);
-        let push = tokio::spawn(crate::upload::push(at, Arc::new(crate::upload::dial), pushed, set, out));
-        drop(followers.try_send(lease.followers.clone()));
+        // Each table the lease writes pushes its rows to its own followers (O-D5).
+        let (mut pushes, mut followers) = (vec![], BTreeMap::new());
+        let mut edge = |table: TableId, out: mpsc::Sender<Msg>| {
+            let ((rows, pushed), (to, set)) = (mpsc::channel(QUEUE), mpsc::channel(QUEUE));
+            let dial = Arc::new(crate::upload::dial);
+            pushes.push(tokio::spawn(crate::upload::push((at.0, table), dial, pushed, set, out)));
+            followers.insert(table, to);
+            rows
+        };
+        let rows = edge(lease.table, out);
         // A loop component's lease writes its other members' tables too, and routes their rows.
         let writes: BTreeSet<TableId> = drivers.iter().filter_map(|d| d.writes()).collect();
         let mut others = vec![];
@@ -223,12 +230,16 @@ impl Node {
         let internal = reads.map(|(i, r)| (i, r.table)).filter(by_other).map(|r| r.1).collect();
         let mut sink = Sink::new(self.store.clone(), p, rows, ms(&self.interval));
         sink.puts = self.puts.clone();
-        sink.tables(others, internal);
+        let others = others.into_iter().map(|p| (edge(p.table(), mpsc::channel(1).0), p));
+        sink.tables(others.map(|(e, p)| (p, e)).collect(), internal);
+        drop(followers[&lease.table].try_send(lease.followers.clone()));
         sink.fragments = gated.then(|| (first, queue.clone(), None));
-        let control = tokio::spawn(answer(control, at, queue, replies, (followers, notices)));
+        let control = tokio::spawn(answer(control, at.0, queue, replies, (followers, notices)));
         let done = drive(drivers, feed, sink, (&outbox, ms(&self.deadline))).await;
         control.abort();
-        drop(push.await);
+        for push in pushes {
+            drop(push.await);
+        }
         self.procs.reap().await;
         done
     }
@@ -346,19 +357,21 @@ fn records_to(lease: &Lease, name: &'static str) -> Option<(&'static str, JobId,
 #[path = "tests/engine.rs"]
 pub(crate) mod tests;
 
-/// Answers the lease's control messages while its drivers work: a new follower set goes to the
-/// push, a steal of gen `generation` gives up the fragments not opened yet and answers `Stolen` on
+/// Answers the lease's control messages while its drivers work: a new follower set of a table
+/// goes to that table's push, a steal of gen `generation` gives up the fragments not opened yet and answers `Stolen` on
 /// `replies`, and notices go to the feed's follow watch (dropped when the lease follows nothing).
 pub(crate) async fn answer(
     mut control: mpsc::Receiver<Msg>,
-    (generation, table): (GenId, TableId),
+    generation: GenId,
     queue: Queue,
     replies: Option<mpsc::Sender<Msg>>,
-    (followers, notices): (mpsc::Sender<Vec<Follower>>, mpsc::Sender<Notice>),
+    (followers, notices): (BTreeMap<TableId, mpsc::Sender<Vec<Follower>>>, mpsc::Sender<Notice>),
 ) {
     while let Some(msg) = control.recv().await {
         match (msg, &replies) {
-            (Msg::Followers(f), _) if f.table == table => drop(followers.try_send(f.followers)),
+            (Msg::Followers(f), _) if followers.contains_key(&f.table) => {
+                drop(followers[&f.table].try_send(f.followers))
+            }
             (Msg::Notice(n), _) => drop(notices.send(n).await), // a follow lease's watch reads them
             (Msg::Steal(s), Some(replies)) if s.generation == generation => {
                 let gave = queue.steal(&s.take.fragments.unwrap_or_default());

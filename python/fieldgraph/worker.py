@@ -17,13 +17,15 @@ then a `Call` or `ActorCall`s. The reply, ending with `Stats` and `Mark::End`, o
 A stream parameter's `iter()` sends `Pass{param}` and reads `Input{param, pass, end}`. Blob
 arguments read by `BlobGet` (`BlobInfo`, then `Batch [data]`* and `Mark::End`); a new path in a
 reply goes up first as `BlobPut{hash: null, len}` and `Batch [data]`*. CUDA tensors cross as
-`Device` refs, released with `Release(id)`. A call runs with its `TMPDIR`.
+`Device` refs, released with `Release(id)`. A call's `tempfile` files go in its `TMPDIR` (a context
+variable; the process environment never changes per call).
 
 Seeds: `fieldgraph.link`. Calls write capture marks (`\\x1ffg <call key> start|end`) to
 fds 1 and 2 so the node can attribute captured output.
 """
 
 import asyncio
+import contextvars
 import functools
 import importlib
 import importlib.abc
@@ -47,6 +49,17 @@ from fieldgraph.bind import Op, op
 from fieldgraph.link import END, Inbox, Stream, link_seed, native, seed_all, state_bytes, state_value
 
 CHUNK = 1024
+_TMPDIR: contextvars.ContextVar[str | None] = contextvars.ContextVar("fg_tmpdir", default=None)
+_gettempdir = tempfile.gettempdir
+
+
+def _call_tempdir() -> str:
+    """The running call's TMPDIR (`tempfile` names files under it), else the process's."""
+    return _TMPDIR.get() or _gettempdir()
+
+
+tempfile.gettempdir = _call_tempdir
+tempfile.gettempdirb = lambda: os.fsencode(_call_tempdir())
 _instances: dict[str, object] = {}
 
 
@@ -251,19 +264,16 @@ async def _serve(inbox: Inbox) -> None:
         return await _actor(inbox, o, inst, meta, body, init["instance"])
     if not (isinstance(meta, dict) and "Call" in meta):
         return
-    call, saved = meta["Call"], (os.environ.get("TMPDIR"), tempfile.tempdir)
-    tmpdir = call.get("tmpdir")
-    if tmpdir:
-        os.environ["TMPDIR"] = tempfile.tempdir = inbox.tmp = tmpdir
+    call = meta["Call"]
+    if call.get("tmpdir"):
+        _TMPDIR.set(call["tmpdir"])  # this call's context only: calls run concurrently
+        inbox.tmp = call["tmpdir"]
     _mark(call["call_key"], "start")
     start, gpu = time.perf_counter(), tensor.gpu_clock()
     try:
         await _call(inbox, call, body)
     finally:
         _mark(call["call_key"], "end")
-        if tmpdir:
-            os.environ.pop("TMPDIR") if saved[0] is None else os.environ.update(TMPDIR=saved[0])
-            tempfile.tempdir = saved[1]
     inbox.close()  # device refs are released before Stats, which comes last
     inbox.send({"Stats": {"worker_s": time.perf_counter() - start, "gpu_seconds": gpu()}})
 

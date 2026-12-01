@@ -271,6 +271,26 @@ impl Shared {
 
     /// Collects what retention, pins and readers allow: of `target`, or of everything.
     pub(crate) async fn gc(&self, target: Option<String>) -> Result<fg_model::rpc::GcReport> {
+        // A job: dropped, then each table it wrote collected as a target.
+        if let Some(job) = target.as_deref().and_then(|t| t.parse::<JobId>().ok()) {
+            let mut written = vec![];
+            for t in self.catalog.tables().await? {
+                let user = t.kind != fg_model::record::TableKind::System;
+                if user && self.catalog.versions(t.id).await?.iter().any(|v| v.job == Some(job)) {
+                    written.push(t.name);
+                }
+            }
+            fg_store::gc::drop_job(&self.store, &self.catalog, job).await?;
+            let mut report = fg_model::rpc::GcReport::default();
+            for t in written {
+                let r = Box::pin(self.gc(Some(t))).await?;
+                report.versions_removed += r.versions_removed;
+                report.bytes_removed += r.bytes_removed;
+                report.columns_dropped.extend(r.columns_dropped);
+            }
+            report.jobs_forgotten = 1;
+            return Ok(report);
+        }
         let window = retention(std::env::var("FG_RETENTION").ok().as_deref())?;
         let now = crate::jobs::now().0 as u64;
         // A target table or view is collected without the age window.

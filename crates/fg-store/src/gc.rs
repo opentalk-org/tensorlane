@@ -20,6 +20,7 @@ use crate::catalog::{Catalog, on};
 use crate::cellrun_io;
 use crate::objstore::Store;
 use crate::tables::{self, file_path};
+use arrow_array::{Array, cast::AsArray};
 use fg_model::Result;
 use fg_model::fleet::Pack;
 use fg_model::ids::{FileId, JobId, TableId};
@@ -187,6 +188,67 @@ pub async fn sweep(store: &Store, catalog: &Catalog, plan: &GcPlan) -> Result<Gc
     paths.extend(dead.iter().map(|p| blobs::pack_path(p.id)));
     store.delete(paths).await?;
     Ok(report)
+}
+
+/// Drops job `job`'s history: its record (graph, code, options), its edges and its rows of the
+/// history datasets (`fg.calls`, `fg.logs`, `fg.errors`). Its versions stay, by number, until a
+/// sweep; by job they are gone. Fails while it is queued or running, or while a table's latest
+/// version or a current recipe comes from it.
+pub async fn drop_job(store: &Store, catalog: &Catalog, job: JobId) -> Result<()> {
+    use fg_model::{Error, record::JobState::*, record::TableKind};
+    let record = catalog.job(job).await?.ok_or_else(|| Error::NotFound(format!("job {job}")))?;
+    if matches!(record.status, Queued | Running) {
+        return Err(Error::Conflict(format!("job {job} is {:?}", record.status)));
+    }
+    let mut history = vec![];
+    for t in catalog.tables().await? {
+        if t.kind == TableKind::System {
+            history.push(t.id);
+            continue;
+        }
+        let head = catalog.head(t.id).await?;
+        let latest = catalog.versions(t.id).await?.into_iter().find(|v| Some(v.version) == head);
+        let defines = catalog.recipes(t.id).await?.into_iter().any(|r| r.job == Some(job));
+        if defines || latest.is_some_and(|v| v.job == Some(job)) {
+            return Err(Error::Conflict(format!(
+                "job {job} wrote the current {} of table {}",
+                "version or recipe", t.name
+            )));
+        }
+    }
+    for t in history {
+        let mut rows = tables::addressed(store, catalog, t).await?;
+        let mut deletes = vec![];
+        while let Some(b) = rows.try_next().await? {
+            let (Some(jobs), Some(addrs)) = (b.column_by_name("job"), b.column_by_name("_rowaddr")) else {
+                continue;
+            };
+            let (jobs, addrs) =
+                (jobs.as_string::<i32>(), addrs.as_primitive::<arrow_array::types::UInt64Type>());
+            let mine = (0..b.num_rows()).filter(|i| jobs.is_valid(*i) && jobs.value(*i) == job.to_string());
+            deletes.extend(
+                mine.map(|i| {
+                    fg_model::ids::RowAddr::new(FileId(addrs.value(i) >> 32), addrs.value(i) as u32)
+                }),
+            );
+        }
+        if !deletes.is_empty() {
+            crate::commit::commit(
+                store,
+                catalog,
+                &[tables::Change { table: t, files: vec![], deletes, job: None }],
+            )
+            .await?;
+        }
+    }
+    transact(
+        catalog,
+        vec![
+            format!("DELETE FROM edges WHERE job = '{job}'"),
+            format!("DELETE FROM jobs WHERE id = '{job}'"),
+        ],
+    )
+    .await
 }
 
 async fn files(catalog: &Catalog, t: Option<TableId>) -> Result<Vec<File>> {

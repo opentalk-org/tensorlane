@@ -4,6 +4,7 @@ cancel and progress."""
 import json
 import os
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -40,7 +41,7 @@ def attempt_log(x: int, log: str) -> int:
 
 
 def tmpdir_of(x: int) -> str:
-    path = os.environ["TMPDIR"]
+    path = tempfile.gettempdir()  # the call's TMPDIR
     Path(path, "scratch").write_text("x")
     return path
 

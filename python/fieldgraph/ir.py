@@ -229,8 +229,9 @@ class _Graph:
         if isinstance(t, Value) and t._table is None:
             self.targets.add(("Value", self.value(t._node)))
         elif isinstance(t, Column):
-            table = self.table(t._table)
-            self.add_column(table, t._name, t._table._columns[t._name]._node, "Stored")
+            table, c = self.table(t._table), t._table._columns.get(t._name)
+            if c is not None:  # else a stored column this handle did not define: its stored recipe runs
+                self.add_column(table, t._name, c._node, "Stored")
             self.targets.add(("Column", table, t._name))
         else:
             self.targets.add(("Table", self.define_table(t if isinstance(t, Table) else t._table)))

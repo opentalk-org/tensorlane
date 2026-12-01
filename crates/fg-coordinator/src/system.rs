@@ -45,7 +45,7 @@ impl Shared {
         // Under t's lock: two checks never both lease, and no round commits between read and lease.
         let _t = self.locks.lock([t]).await;
         let Some(held) = self.held(t) else {
-            eprintln!("PROBE4 t={} held=None", t.0);
+            eprintln!("{} PROBE4 t={} held=None", std::thread::current().name().unwrap_or("?"), t.0);
             return Ok(());
         };
         let Some(head) = self.catalog.head(t).await? else { return Ok(()) };
@@ -77,7 +77,8 @@ impl Shared {
             .cloned()
             .collect();
         eprintln!(
-            "PROBE4 t={} head={head} free={:?} index={index:?} stored={stored:?} group={group:?}",
+            "{} PROBE4 t={} head={head} free={:?} index={index:?} stored={stored:?} group={group:?}",
+            std::thread::current().name().unwrap_or("?"),
             t.0,
             free.iter().filter(|f| f.id == f.fragment).map(|f| f.id.0).collect::<Vec<_>>()
         );
@@ -172,17 +173,13 @@ impl Shared {
                 let leased = |j: JobId| users.iter().any(|u| u.job == j);
                 let claims = self.claims.lock().unwrap();
                 let planning = claims.iter().any(|((c, _), (j, _))| *c == l.table && !leased(*j));
-                compacting.push((
-                    l.job,
-                    l.table,
-                    fragments.clone(),
-                    read,
-                    planning || users.iter().any(|u| on(&u)),
-                ));
+                let since = l.heads.first().and_then(|h| h.2).unwrap_or(0);
+                let covered = planning || users.iter().any(|u| on(&u));
+                compacting.push((l.job, l.table, fragments.clone(), read, covered, since));
             }
         }
         let mut out = vec![];
-        for (job, t, fragments, read, covered) in compacting {
+        for (job, t, fragments, read, covered, since) in compacting {
             // A catalog error yields too: committing unchecked could retire cells it never rewrote.
             let head = self.catalog.head(t).await.map(|h| h.unwrap_or(0));
             let files = match head {
@@ -196,13 +193,25 @@ impl Shared {
                     .collect::<BTreeSet<_>>()
             });
             eprintln!(
-                "PROBE yields job={} t={} frags={:?} covered={covered} same={:?}",
+                "{} PROBE yields job={} t={} frags={:?} covered={covered} same={:?}",
+                std::thread::current().name().unwrap_or("?"),
                 job.0,
                 t.0,
                 fragments,
                 now.as_ref().ok().map(|n| n == &read)
             );
-            if covered || now.ok() != Some(read) {
+            // An edit since it read may have voided rows of its fragments, which it would bring back.
+            let q = Query {
+                filter: Some("table_id = ? AND version > ?".into()),
+                binds: vec![t.0.into(), since.into()],
+                ..Query::default()
+            };
+            let edits = self
+                .catalog
+                .rows::<fg_model::record::Version>(q)
+                .await
+                .map(|vs| vs.iter().any(|v| matches!(v.kind, VersionKind::Edit | VersionKind::Restore)));
+            if covered || now.ok() != Some(read) || edits.unwrap_or(true) {
                 out.push(job);
             }
         }

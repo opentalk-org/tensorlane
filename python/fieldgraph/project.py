@@ -14,8 +14,9 @@ from typing import Any
 import pyarrow as pa
 
 from fieldgraph import blob, codec, ir, walker
-from fieldgraph.bind import Column, Op, Table, Value
+from fieldgraph.bind import Op
 from fieldgraph.handles import Actor, Job, Result
+from fieldgraph.refs import Column, Table, Value
 
 _DOCKER = re.compile(r"docker://[^@\s]+@sha256:[0-9a-f]{64}")
 _IDLE = re.compile(r"(\d+)([smh])")

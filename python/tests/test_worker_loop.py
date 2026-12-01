@@ -1,8 +1,10 @@
 import asyncio
 import json
+import os
 import random
 import subprocess
 import sys
+import tempfile
 
 import numpy as np
 from conftest import KEYS, WIRE
@@ -29,8 +31,9 @@ draw = fg.op(lambda x: [random.random()] * len(x), name="draw", batch=fg.Batch()
 END = ({"Mark": "End"}, None)
 
 
-def serve(m, *calls, seed=1):
-    """Serves `(name, args, *stream messages)` calls concurrently; returns their replies but Stats."""
+def serve(m, *calls, seed=1, tmp=""):
+    """Serves `(name, args, *stream messages)` calls concurrently; returns their replies but Stats.
+    With `tmp`, call `i` runs with TMPDIR `<tmp>/<i>`."""
     meta = {
         "op_key": "07" * 16,
         "seed": seed,
@@ -50,6 +53,7 @@ def serve(m, *calls, seed=1):
                             "entry": f"{m.__name__}:{name}",
                             "streams": ["xs"] * bool(rest),
                             "batch": getattr(getattr(m, name, None), "batch", None) is not None,
+                            "tmpdir": tmp and f"{tmp}/{i}",
                         }
                     },
                     codec.encode(args),
@@ -144,3 +148,25 @@ def test_a_call_over_rows_seeds_each_row_and_fails_rows_alone(module):
     assert rows[0]["value"] == rows[2]["value"] == random.Random(5).random(), "each row seeded on its own"
     assert rows[1]["value"] is None and json.loads(rows[1]["__fg_error"])["message"] == "two"
     assert (rows[0]["__fg_error"], rows[2]["__fg_error"]) == (None, None)
+
+
+def test_concurrent_calls_each_keep_their_own_tmpdir(module, tmp_path):
+    m = module(
+        "import asyncio, tempfile\n"
+        "seen, made = [], []\n"
+        "async def where(x):\n"
+        "    seen.append(tempfile.gettempdir())\n"
+        "    while len(seen) < 2 or len(made) < x:  # both run; call 1 makes its dir after call 0 did\n"
+        "        await asyncio.sleep(0)\n"
+        "    made.append(tempfile.mkdtemp())\n"
+        "    return made[-1]\n"
+    )
+    (tmp_path / "0").mkdir(), (tmp_path / "1").mkdir()  # the node makes each call's directory
+    before = (os.environ.get("TMPDIR"), tempfile.tempdir, tempfile.gettempdir())
+    got = serve(m, ("where", {"x": [0]}), ("where", {"x": [1]}), tmp=str(tmp_path))
+    assert sorted(m.seen) == [f"{tmp_path}/0", f"{tmp_path}/1"]
+    for i, reply in enumerate(got):
+        assert reply[0][1][0].startswith(f"{tmp_path}/{i}/"), "a call's temp files go in its own TMPDIR"
+    assert (os.environ.get("TMPDIR"), tempfile.tempdir, tempfile.gettempdir()) == before, (
+        "no process-wide change"
+    )

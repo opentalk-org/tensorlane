@@ -223,7 +223,15 @@ pub(crate) async fn plan(
     let ctx = context_as(store, catalog, session).await?;
     let only_queries =
         SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
-    let invalid = |e: DataFusionError| Error::Invalid(e.to_string());
+    // A table that cannot open keeps its kind through DataFusion: a collected version stays `Gone`.
+    let invalid = |e: DataFusionError| match e.find_root() {
+        DataFusionError::External(inner) => match inner.downcast_ref::<Error>() {
+            Some(Error::Gone(m)) => Error::Gone(m.clone()),
+            Some(Error::NotFound(m)) => Error::NotFound(m.clone()),
+            _ => Error::Invalid(e.to_string()),
+        },
+        _ => Error::Invalid(e.to_string()),
+    };
     let state = ctx.state();
     let dialect = state.config().options().sql_parser.dialect;
     let mut statement = state.sql_to_statement(&rewrite(q, params)?, &dialect).map_err(invalid)?;

@@ -97,6 +97,17 @@ fn copy_graph() -> GraphSpec {
     g
 }
 
+/// `t` as `table` makes it, with `y` computed over its first fragment first, so `y` has a type
+/// when `u` is planned; the other fragments come after.
+async fn typed_table(p: &Embed, fragments: i64, n: i64) {
+    table(p, 1, n).await;
+    let job = p.run(&pid_graph()).await.unwrap();
+    assert_eq!(p.wait(&job).await.unwrap(), JobState::Succeeded);
+    for f in 1..fragments {
+        p.rpc(Rpc::Append { table: "t".into() }, vec![rows(f * n, n)]).await.unwrap();
+    }
+}
+
 /// Each live lease as (node, generation, holds a fragment range: a producer), from `fg.nodes`.
 async fn leases(p: &Embed) -> Vec<(usize, String, bool)> {
     let q = "SELECT id || ' ' || CAST(l['generation'] AS VARCHAR) || ' ' || \
@@ -137,7 +148,7 @@ async fn copied_in_order(p: &Embed, n: i64) {
 #[tokio::test]
 async fn readdressable_consumer_is_not_fenced_and_skips_read_positions() {
     let (_s, p) = open("readdressable_consumer_is_not_fenced_and_skips_read_positions").await;
-    table(&p, 2, 20).await;
+    typed_table(&p, 2, 20).await;
     let mut g = copy_graph();
     g.column("u", "z", &OpSpec::new("pid_of_y", Key([8; 16]), "rust-test", "pid"), &["y"]);
     let job = p.run(&g).await.unwrap();
@@ -156,7 +167,7 @@ async fn readdressable_consumer_is_not_fenced_and_skips_read_positions() {
 #[tokio::test]
 async fn relet_feed_redelivers_uncommitted_rows() {
     let (_s, p) = open("relet_feed_redelivers_uncommitted_rows").await;
-    table(&p, 2, 20).await;
+    typed_table(&p, 2, 20).await;
     for n in 0..2 {
         p.faults(n).inject("publish/", Fault::Hold); // nothing commits: every row read is uncommitted
     }
@@ -194,7 +205,7 @@ async fn relet_waits_until_the_fenced_gen_has_no_pending_parts() {
 #[tokio::test]
 async fn cross_node_live_edge_merges_in_pos_order() {
     let (_s, p) = open("cross_node_live_edge_merges_in_pos_order").await;
-    table(&p, 4, 25).await;
+    typed_table(&p, 4, 25).await;
     // The steal spreads t's fragments over both nodes; u's writer merges their rows by `_pos`, and
     // a node with nothing left to send says only how far it got (`Advanced`).
     let job = p.run(&copy_graph()).await.unwrap();

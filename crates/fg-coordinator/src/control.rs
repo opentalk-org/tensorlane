@@ -218,7 +218,10 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             s.facts.forget(t);
             reply(Reply::Done)
         }
-        Rpc::Drop { name } if name.parse::<u64>().is_ok() => later("dropping a job", 5),
+        Rpc::Drop { name } if let Ok(job) = name.parse::<JobId>() => {
+            fg_store::gc::drop_job(&s.store, &s.catalog, job).await?;
+            reply(Reply::Done)
+        }
         Rpc::Drop { name } if name.starts_with("cache:") => reply(s.drop_cache(&name[6..]).await?),
         Rpc::Drop { name } => {
             let t = s.idle(&name).await?;
@@ -278,10 +281,9 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             let d = fg_logic::diagram::diagram(&plan.graph, &plan.selection, &plan.views, &tables, &groups);
             reply(Reply::Diagram(d.to_json()))
         }
-        Rpc::Gc { target }
-            if target.as_deref().is_some_and(|t| t.starts_with("cache:") || t.parse::<u64>().is_ok()) =>
-        {
-            later("collecting a cache or a job", 5)
+        Rpc::Gc { target: Some(t) } if t.starts_with("cache:") => {
+            s.drop_cache(&t[6..]).await?; // its runs are retired now and swept with their versions
+            reply(Reply::Gc(Default::default()))
         }
         Rpc::Gc { target } => reply(Reply::Gc(s.gc(target).await?)),
         Rpc::Retry { job, only_errors, workers, filter } => {

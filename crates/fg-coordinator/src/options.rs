@@ -197,3 +197,52 @@ pub(crate) fn refreshes(graph: &GraphSpec, names: &[Name], run: &fg_model::rpc::
     let named = |o: &str| run.refresh.iter().any(|r| r == o) || run.slices.iter().any(|s| s.op == o);
     names.iter().filter_map(op).any(named)
 }
+
+/// `submit` with each target column it names but does not define (a column reopened from another
+/// process) filled with its current recipe's node from the defining job's IR, and that job's bundle.
+/// A run whose ops come from two bundles (its own code and a stored recipe's) is refused naming the
+/// column: one job runs one bundle.
+pub(crate) async fn stored_recipes(
+    catalog: &Catalog,
+    submit: &fg_model::rpc::Submit,
+) -> Result<Option<fg_model::rpc::Submit>> {
+    use fg_logic::ir::Target;
+    let mut graph = GraphSpec::decode(&submit.ir)?;
+    let mut missing = vec![];
+    for target in &graph.targets {
+        if let Target::Column { table, column } = target {
+            let name = Name::Column { table: table.clone(), column: column.clone() };
+            if !graph.nodes.contains_key(&name) {
+                missing.push((name, table.clone(), column.clone()));
+            }
+        }
+    }
+    if missing.is_empty() {
+        return Ok(None);
+    }
+    let own = graph.nodes.values().any(|n| !matches!(n, Node::Writer { .. } | Node::View { .. }));
+    let mut bundle = own.then(|| submit.meta.bundle.clone());
+    for (name, table, column) in missing {
+        let undefined = || fg_model::Error::Invalid(format!("column {table}.{column} has no recipe to run"));
+        let t = catalog.table_id(&table).await?.ok_or_else(undefined)?;
+        let recipes = catalog.recipes(t).await?;
+        let job = recipes
+            .into_iter()
+            .find(|r| r.column_name == column)
+            .and_then(|r| r.job)
+            .ok_or_else(undefined)?;
+        let job = catalog.job(job).await?.ok_or_else(undefined)?;
+        let node = GraphSpec::decode(job.ir.as_deref().unwrap_or_default().as_bytes())?.nodes.remove(&name);
+        graph.nodes.insert(name, node.ok_or_else(undefined)?);
+        if bundle.get_or_insert_with(|| job.bundle.clone()) != &job.bundle {
+            let id = job.id;
+            let why = format!(
+                "column {table}.{column} runs the code of {id}; define its op here to run it with this code"
+            );
+            return Err(fg_model::Error::Invalid(why));
+        }
+    }
+    let mut filled = submit.clone();
+    (filled.ir, filled.meta.bundle) = (graph.encode(), bundle.flatten());
+    Ok(Some(filled))
+}

@@ -201,7 +201,7 @@ pub(crate) async fn run(s: &Arc<Shared>) {
     let mut kept = vec![];
     for ((id, mut parts), n) in taken.into_iter().zip(&plan.keep) {
         let rest = parts.split_off(*n);
-        if !rest.is_empty() && !failed.contains(&jobs[&id]) {
+        if !rest.is_empty() && !failed.contains(&jobs[&id]) && !yielding.contains(&jobs[&id]) {
             s.intake.lock().unwrap().untake(id, rest);
         }
         if !parts.is_empty() {

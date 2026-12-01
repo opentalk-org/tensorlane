@@ -181,8 +181,7 @@ async fn a_steal_gives_up_the_fragments_not_started() {
     let ahead = tokio::time::timeout(Duration::from_millis(50), queue.next()).await;
     assert!(ahead.is_err(), "5 opens only once a driver started 4");
     let ((control, rx), (replies, mut stolen)) = (mpsc::channel(1), mpsc::channel(1));
-    let at = (GenId(1), TableId(1));
-    tokio::spawn(answer(rx, at, queue.clone(), Some(replies), (mpsc::channel(1).0, mpsc::channel(1).0)));
+    tokio::spawn(answer(rx, GenId(1), queue.clone(), Some(replies), (BTreeMap::new(), mpsc::channel(1).0)));
     let take = Region { fragments: Some(vec![FileId(4), FileId(6), FileId(7)]), ..Region::default() };
     control.send(Msg::Steal(fg_model::wire::Steal { generation: GenId(1), take })).await.unwrap();
     let Some(Msg::Stolen(s)) = stolen.recv().await else { panic!("Stolen") };
@@ -296,13 +295,20 @@ async fn a_lease_writing_two_tables_routes_rows_and_publishes_their_parts_togeth
     // Member 2 reads member 1's table inside the lease; the feed brings nothing and stays open.
     let drivers: Vec<Box<dyn Driver>> =
         vec![Box::new(Member(t1, None, false)), Box::new(Member(t2, Some(t1), false))];
-    let ((out, _followers), (_feeding, feed)) = (mpsc::channel(8), mpsc::channel(8));
+    let ((out, mut live1), (out2, mut live2), (_feeding, feed)) =
+        (mpsc::channel(8), mpsc::channel(8), mpsc::channel(8));
     let mut sink = Sink::new(store(), p1, out, Duration::from_millis(10));
-    sink.tables(vec![p2], BTreeSet::from([t1]));
+    sink.tables(vec![(p2, out2)], BTreeSet::from([t1]));
     let done = tokio::spawn(async move {
         let _node = node;
         drive(drivers, feed, sink, (&outbox, DEADLINE * 10)).await
     });
+    // Each table's followers get its rows live, before any part is acked.
+    for (t, live) in [(t1, &mut live1), (t2, &mut live2)] {
+        let got = tokio::time::timeout(DEADLINE * 10, live.recv()).await;
+        let Ok(Some(Msg::Rows { batch, .. })) = got else { panic!("live rows of table {t:?}: {got:?}") };
+        assert_eq!(batch.column(0).as_string::<i32>().value(0), format!("{}", t.0));
+    }
     // The coordinator acks every part and keeps (table, files, deps) of those with files.
     let parts = Arc::new(std::sync::Mutex::new(vec![]));
     for _ in 0..2 {

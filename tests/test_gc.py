@@ -1,5 +1,6 @@
 """Garbage collection: retention, targets, jobs, blobs and dropped columns (docs/tests.md MVP 5)."""
 
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -35,14 +36,19 @@ def triple(x: int) -> int:
     return x * 3
 
 
-def gated(x: int) -> int:
+def gated(x: int, gate: str) -> int:
     import os
     import time
 
-    gate = os.environ["GC_GATE"]
     while not os.path.exists(gate):  # held open until the test has collected
         time.sleep(0.01)
     return x + 1
+
+
+def stamp(x: int) -> int:
+    import time
+
+    return time.time_ns()  # a recomputed cell gets a new value
 
 
 def versions(p, table: str) -> list[int]:
@@ -50,8 +56,7 @@ def versions(p, table: str) -> list[int]:
     return [r["version"] for r in rows.to_pylist()]
 
 
-def test_gc_retention_keeps_latest_pinned_running_and_window(p, tmp_path, monkeypatch):
-    monkeypatch.setenv("GC_GATE", str(tmp_path / "gate"))
+def test_gc_retention_keeps_latest_pinned_running_and_window(p, tmp_path):
     t = p.table("t", [{"id": "a", "x": 1}])
     t["d"] = fg.op(double)(t.x)
     pinned = p.run(t.d).wait(60)
@@ -61,7 +66,7 @@ def test_gc_retention_keeps_latest_pinned_running_and_window(p, tmp_path, monkey
     u = p.table("u", [{"id": "a", "x": 1}])
     u.append([{"id": "b", "x": 2}])
     read = versions(p, "u")[-1]
-    u["e"] = fg.op(gated)(u.x)
+    u["e"] = fg.op(gated)(u.x, str(tmp_path / "gate"))
     running = p.run(u.e)
     u.append([{"id": "c", "x": 3}])  # the running job still reads version `read`
     t.append([{"id": "c", "x": 3}])
@@ -93,8 +98,7 @@ def test_gc_of_a_table_removes_its_old_versions_now(p, monkeypatch):
     assert p.sql("SELECT x FROM old_v").to_pylist() == [{"x": 1}]
 
 
-def test_drop_and_gc_of_a_job(p, tmp_path, monkeypatch):
-    monkeypatch.setenv("GC_GATE", str(tmp_path / "gate"))
+def test_drop_and_gc_of_a_job(p, tmp_path):
     t = p.table("t", [{"id": "a", "x": 1}])
     t["d"] = fg.op(double)(t.x)
     old = p.run(t.d).wait(60)
@@ -103,7 +107,7 @@ def test_drop_and_gc_of_a_job(p, tmp_path, monkeypatch):
     with pytest.raises(Exception, match=latest.id):
         p.drop(latest.id)  # t's latest version comes from it
     u = p.table("u", [{"id": "a", "x": 1}])
-    u["e"] = fg.op(gated)(u.x)
+    u["e"] = fg.op(gated)(u.x, str(tmp_path / "gate"))
     running = p.run(u.e)
     with pytest.raises(Exception, match=running.id):
         p.drop(running.id)
@@ -153,14 +157,42 @@ def test_gc_keeps_bundles_and_blobs_that_cache_entries_need(p, store):
 
 def test_gc_drops_removed_columns_and_their_cells(p):
     t = p.table("t", [{"id": "a", "x": 1}])
-    t["d"] = fg.op(double)(t.x)
+    t["d"] = fg.op(stamp)(t.x)
     assert p.run(t.d).wait(60).status == "succeeded"
+    [first] = p.sql("SELECT d FROM t").to_pylist()
     del t["d"]
     report = p.gc()
     assert report["columns_dropped"] == ["t.d"]
-    t["d"] = fg.op(triple)(t.x)
+    assert p.gc()["columns_dropped"] == [], "dropped once"
+    t["d"] = fg.op(double)(t.x)
     assert p.run(t.d).wait(60).status == "succeeded"
-    t["d"] = fg.op(double)(t.x)  # back to the first recipe: computed again, never another's value
-    job = p.run(t.d).wait(60)
-    assert job.status == "succeeded"
-    assert p.sql("SELECT d FROM t").to_pylist() == [{"d": 2}]
+    t["d"] = fg.op(stamp)(t.x)  # back to the first recipe: computed again, never another's value
+    assert p.run(t.d).wait(60).status == "succeeded"
+    [again] = p.sql("SELECT d FROM t").to_pylist()
+    assert again["d"] not in (first["d"], 2), "its cells went with the column"
+
+
+def cli(cluster, project: str, *args: str) -> subprocess.CompletedProcess:
+    """`fg ARGS` against the cluster, as its owner, on `project` (cli.md: FG_CLUSTER, FG_PROJECT)."""
+    from conftest import FG  # here: workers import this module without the tests' path
+
+    env = cluster.env("owner", FG_CLUSTER=cluster.clients, FG_PROJECT=project)
+    return subprocess.run([FG, *args], env=env, capture_output=True, text=True, check=False, timeout=60)
+
+
+@pytest.mark.cluster_only
+def test_fg_gc_and_project_rm_on_a_cluster(p, cluster, tmp_path):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t.append([{"id": "b", "x": 2}])
+    out = cli(cluster, p.name, "gc")
+    assert out.returncode == 0, out.stderr
+    assert len(versions(p, "t")) == 1, "retention 0 on the coordinator keeps the latest only"
+    t["e"] = fg.op(gated)(t.x, str(tmp_path / "gate"))
+    job = p.run(t.e)
+    out = cli(cluster, p.name, "project", "rm", p.name)
+    assert out.returncode != 0 and job.id in out.stderr, "refused while a job runs"
+    (tmp_path / "gate").touch()
+    assert job.wait(60).status == "succeeded"
+    assert cli(cluster, p.name, "project", "rm", p.name).returncode == 0
+    projects = fg.project("probe", cluster=cluster.clients).sql("SELECT name FROM fg.projects")
+    assert p.name not in {r["name"] for r in projects.to_pylist()}

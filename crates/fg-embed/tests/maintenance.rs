@@ -198,6 +198,17 @@ async fn compaction_never_touches_a_fragment_under_an_open_lease() {
     // A void of a row in a fragment compaction skipped still lands.
     e.p.rpc(Rpc::Delete { table: "t".into(), ids: vec!["r1".into()] }, vec![]).await.unwrap();
     assert_eq!(count(&e.p, "t WHERE _id = 'r1'").await, 0);
+    if count(&e.p, "t WHERE y IS NOT NULL").await != 7 {
+        for v in e.cat.versions(t).await.unwrap() {
+            eprintln!("PROBE5 v{} kind={:?} job={:?} rows={}", v.version, v.kind, v.job, v.rows);
+        }
+        for f in files(&e, t).await {
+            eprintln!(
+                "PROBE5 f{} frag={} col={:?} v={} retired={:?}",
+                f.id.0, f.fragment.0, f.column_name, f.version, f.retired
+            );
+        }
+    }
     assert_eq!(count(&e.p, "t WHERE y IS NOT NULL").await, 7, "the lease's cells on fragments 1 and 2");
 }
 

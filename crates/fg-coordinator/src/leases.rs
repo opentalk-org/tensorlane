@@ -167,13 +167,14 @@ impl Fleet {
 
     /// `Followers` for each held writer of `tables`.
     pub(crate) fn refollow(&self, tables: &BTreeSet<TableId>) -> Vec<(Arc<Stream>, Followers)> {
-        // A loop component's lease is told about its first table's followers only.
-        let writers = self.leases.values().filter(|h| tables.contains(&h.lease.table));
-        let with = |h: &Held| Some((h.stream.clone()?, h.lease.table));
-        let out = writers
-            .filter_map(with)
-            .map(|(s, table)| (s, Followers { table, followers: self.followers(table) }));
-        out.collect()
+        let mut out = vec![];
+        for h in self.leases.values() {
+            let Some(stream) = &h.stream else { continue };
+            for table in crate::facts::writes(&h.lease).into_iter().filter(|t| tables.contains(t)) {
+                out.push((stream.clone(), Followers { table, followers: self.followers(table) }));
+            }
+        }
+        out
     }
 
     /// Records `lease` as held on `node`; returns the node's link.
@@ -267,7 +268,7 @@ impl Shared {
     /// Sends a placed lease on a new `lease/<gen>` stream of its node's link.
     /// Every lease names the placed tables (`store=`), so its node reads and writes them there.
     pub(crate) async fn send_lease(self: &Arc<Self>, link: Arc<Link>, mut lease: Lease) {
-        let g = lease.generation;
+        let (g, table) = (lease.generation, lease.table);
         let Ok(tables) = self.catalog.tables().await else { return }; // unsent: the lease expires and is relet
         lease.state.stores = tables.into_iter().filter_map(|t| Some((t.id, t.store?))).collect();
         let opened = match link.open(&format!("lease/{}", g.0)).await {
@@ -276,8 +277,18 @@ impl Shared {
         };
         // On an error the node is going: its accept loop ends and fences the gen.
         if let Ok(stream) = opened {
-            if let Some(held) = self.fleet.lock().unwrap().leases.get_mut(&g) {
-                held.stream = Some(stream.clone());
+            // The lease names its table's followers; those of the other tables it writes follow.
+            let others = {
+                let mut fleet = self.fleet.lock().unwrap();
+                let held = fleet.leases.get_mut(&g).map(|held| {
+                    held.stream = Some(stream.clone());
+                    crate::facts::writes(&held.lease)
+                });
+                let others = held.unwrap_or_default().into_iter().filter(|t| *t != table);
+                others.map(|table| Followers { table, followers: fleet.followers(table) }).collect::<Vec<_>>()
+            };
+            for f in others.into_iter().filter(|f| !f.followers.is_empty()) {
+                let _ = stream.send(Msg::Followers(f)).await;
             }
             tokio::spawn(lease_stream(self.clone(), stream));
         }

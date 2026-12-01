@@ -4,9 +4,9 @@
 //! Input batches are cut into slices of one call's misses (`Column::cuts`): hits cost no call, so
 //! a batch of hits is one slice, and each call's rows commit as it returns, so a slow row holds
 //! back only its slice. Slices run concurrently, at least `IN_FLIGHT` and as many as the stages'
-//! calls in flight, and release in arrival order: each slice's cells
-//! and computed rows (never hits or covered rows: they are stored already) go out after the batch
-//! before it, so a void or mark arriving behind a batch leaves behind it. Input rows carry
+//! calls in flight. A slice's cells commit as soon as computed, so a slow row holds back no other
+//! row's cells; its computed rows (never hits or covered rows: they are stored already) go
+//! downstream in arrival order, so a void or mark arriving behind a batch leaves behind it. Input rows carry
 //! `_rowaddr` (Lance's `fragment << 32 | offset`), `_id`, the argument columns and the committed
 //! values of earlier columns.
 
@@ -147,7 +147,8 @@ impl Cell {
             (std::mem::take(flushed), std::mem::take(errors), std::mem::take(calls))
         };
         calls.into_iter().for_each(|c| sink.call(c));
-        for ((run, refs), recipe) in flushed {
+        for (run, recipe) in flushed {
+            let (run, refs) = crate::sink::sorted(run)?;
             sink.cells(run, &refs, recipe).await?;
         }
         errors.into_iter().for_each(|e| sink.error(e));
@@ -180,14 +181,14 @@ impl Driver for Cell {
                         (&shared.columns[0], shared.columns.iter().map(|c| c.per_call()).max());
                     for (cut, probed) in first.cuts(&batch, per.unwrap_or(1)).await? {
                         let rows = batch.slice(cut.start, cut.len());
-                        let (shared, edge, start) = (shared.clone(), edge.clone(), start.take());
+                        let (edge, start) = (edge.clone(), start.take());
                         let work = (shared.clone(), rows, probed);
-                        let work = async move { work.0.compute(work.1, Some(work.2)).await };
+                        // Its cells commit as soon as computed; its rows go downstream in order.
+                        let work = async move { work.0.release(work.0.compute(work.1, Some(work.2)).await?) };
                         let permit = self.permit(sink).await?;
-                        self.order.spawn(permit, work, move |stages| {
+                        self.order.spawn(permit, work, move |batch| {
                             Box::pin(async move {
                                 start.inspect(|q| q.started());
-                                let batch = shared.release(stages)?;
                                 if batch.num_rows() > 0 {
                                     drop(edge.send(Msg::Rows { batch, file }).await);
                                 }

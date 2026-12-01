@@ -28,8 +28,9 @@ pub(crate) struct Sink {
     pub(crate) publisher: Publisher,
     pub(crate) internal: BTreeSet<TableId>,
     pub(crate) routed: VecDeque<Event>,
-    /// The followers' edge of the lease's table.
+    /// The followers' edge of the lease's table, and of each other table it writes.
     pub(crate) out: (TableId, mpsc::Sender<Msg>),
+    pub(crate) edges: Vec<(TableId, mpsc::Sender<Msg>)>,
     pub(crate) tick: tokio::time::Interval,
     /// The first input's fragments of a stealable lease, and the last one a driver started.
     pub(crate) fragments: Option<(TableId, Queue, Option<FileId>)>,
@@ -50,11 +51,19 @@ impl Sink {
         let tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
         let (internal, routed, out) = (BTreeSet::new(), VecDeque::new(), (publisher.table(), out));
         let (fragments, starting, puts) = (None, None, Default::default());
-        Sink { store, publisher, internal, routed, out, tick, fragments, starting, puts }
+        let edges = vec![];
+        Sink { store, publisher, internal, routed, out, edges, tick, fragments, starting, puts }
     }
 
     /// The lease also writes the tables of `others`; `internal` are those its drivers read.
-    pub(crate) fn tables(&mut self, others: Vec<Publisher>, internal: BTreeSet<TableId>) {
+    /// Each other table's followers' edge is `others`' sender.
+    pub(crate) fn tables(
+        &mut self,
+        others: Vec<(Publisher, mpsc::Sender<Msg>)>,
+        internal: BTreeSet<TableId>,
+    ) {
+        let (others, edges): (Vec<Publisher>, Vec<_>) = others.into_iter().unzip();
+        self.edges = others.iter().map(|p| p.table()).zip(edges).collect();
         (self.publisher.siblings, self.internal) = (others, internal);
     }
 
@@ -152,21 +161,22 @@ impl Sink {
         self.publisher.read(files)
     }
 
-    /// Sends `msg` to the lease's followers, and to its drivers that read the table; a follower
-    /// gone is not an error. Only the first table of a lease has followers.
+    /// Sends `msg` to the followers of the table the current driver writes, and to the lease's
+    /// drivers that read it; a follower gone is not an error.
     pub(crate) async fn downstream(&mut self, msg: Msg) {
         let table = self.publisher.table();
         if self.internal.contains(&table) {
             self.routed.push_back(Event { table, msg: msg.clone() });
         }
-        if self.out.0 == table {
-            drop(self.out.1.send(msg).await)
-        }
+        drop(self.edge().send(msg).await)
     }
 
-    /// The downstream edge, for work that emits in order on its own.
+    /// The downstream edge of the table the current driver writes, for work that emits in order
+    /// on its own.
     pub(crate) fn edge(&self) -> mpsc::Sender<Msg> {
-        self.out.1.clone()
+        let t = self.publisher.table();
+        let other = self.edges.iter().find(|e| e.0 == t);
+        other.map_or(&self.out.1, |e| &e.1).clone()
     }
 
     /// Resolves at the end of the next commit interval.
@@ -242,4 +252,24 @@ pub(crate) fn ids((mut rows, batches): (Vec<Id>, Vec<(FileId, RecordBatch)>)) ->
     let row = UInt32Array::from_iter_values(rows.iter().map(|r| r.3));
     let columns: Vec<ArrayRef> = vec![Arc::new(id), Arc::new(pos), Arc::new(file), Arc::new(row)];
     Ok(RecordBatch::try_new(Arc::new(ids_schema()), columns)?)
+}
+
+/// A cell run with its entries in offset order (slices of a fragment release in any order), and
+/// its hits (`(entry, ref)`) renumbered to match.
+pub(crate) fn sorted((mut run, mut refs): crate::publish::Flushed) -> Result<crate::publish::Flushed> {
+    if run.offsets.is_sorted() {
+        return Ok((run, refs));
+    }
+    let mut order: Vec<usize> = (0..run.offsets.len()).collect();
+    order.sort_by_key(|i| run.offsets[*i]);
+    let mut at = vec![0; order.len()];
+    order.iter().enumerate().for_each(|(new, old)| at[*old] = new);
+    let picked = UInt32Array::from_iter_values(order.iter().map(|i| *i as u32));
+    run.values = lance::deps::datafusion::arrow::compute::take(&run.values, &picked, None)?;
+    run.offsets = order.iter().map(|i| run.offsets[*i]).collect();
+    run.keys = order.iter().map(|i| run.keys[*i]).collect();
+    run.failed.sort();
+    refs.iter_mut().for_each(|r| r.0 = at[r.0]);
+    refs.sort_by_key(|r| r.0);
+    Ok((run, refs))
 }
