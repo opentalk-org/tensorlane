@@ -11,9 +11,6 @@ use std::ops::Range;
 /// Marks a request batch of blobs (`hash` utf8, `bytes` large_binary): bundle or `Path` files.
 pub const BLOBS: &str = "fg.blobs";
 
-/// An encoded `GraphSpec` (`DefineWriter`: the graph that makes its source, checked first).
-pub type Ir = Vec<u8>;
-
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub enum Rpc {
     Define { table: String, options: TableOptions },
@@ -26,7 +23,7 @@ pub enum Rpc {
     Get { table: String, column: String, ir: Option<Vec<u8>> },
     Open { project: String, store: Option<String> },
     Declare { table: String, options: TableOptions },
-    DefineWriter { table: String, source: String, column: Option<String>, options: TableOptions, ir: Ir },
+    DefineWriter { table: String, source: String, column: Option<String>, options: TableOptions, ir: Vec<u8> },
     DefineView { name: String, sql: String, params: String },
     DeleteRecipe { table: String, column: String },
     RenameColumn { table: String, old: String, new: String },
@@ -52,7 +49,7 @@ pub enum Rpc {
     Upgrade { version: String },
     Gc { target: Option<String> },
     Diagram { ir: Vec<u8> },
-    Check { ir: Ir },
+    Check { ir: Vec<u8> },
     Progress { job: JobId },
     Retry { job: JobId, only_errors: bool, workers: Option<u32>, filter: Option<String> },
     Doctor,
@@ -102,7 +99,6 @@ pub struct Slice {
     pub op: String,
     pub sql: String,
     pub params: String,
-    /// Whether the slice's rows are all its op runs (`fg retry`) or run again besides the rest.
     #[serde(default)]
     pub rows: SliceRows,
 }

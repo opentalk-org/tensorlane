@@ -50,10 +50,7 @@ pub struct Config {
 impl Config {
     /// Reads the variables through `var`, so tests never touch the process environment.
     pub fn from_env(mode: Mode, var: impl Fn(&str) -> Option<String>) -> Result<Config> {
-        let interval = match mode {
-            Mode::Normal => 10_000,
-            Mode::Test => 200,
-        };
+        let interval = if mode == Mode::Test { 200 } else { 10_000 };
         let get = |name: &str, default: u64, units: &[(&str, u64)]| match var(name) {
             None => Ok(default),
             Some(v) => number(&v, units).ok_or_else(|| Error::Invalid(format!("{name}: bad value {v:?}"))),
