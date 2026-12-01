@@ -117,6 +117,33 @@ pub(crate) async fn starts(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result
     Ok(out)
 }
 
+/// Records `keep=`: the new key of each kept op keeps the key that last wrote its output
+/// (`outputs`), and every key that one kept, so the mapping persists into later runs.
+pub(crate) async fn keep(
+    catalog: &fg_store::catalog::Catalog,
+    graph: &fg_logic::ir::GraphSpec,
+    selection: &fg_logic::ir::Selection,
+    opts: &fg_model::rpc::RunOptions,
+    outputs: &std::collections::BTreeMap<fg_logic::ir::Name, Key>,
+) -> Result<()> {
+    use fg_logic::ir::Node;
+    for name in &selection.run {
+        let op = match graph.nodes.get(name) {
+            Some(Node::Column { op, .. } | Node::Rows { op, .. } | Node::Value { op, .. }) => op,
+            _ => continue,
+        };
+        let Some(&old) = outputs.get(name).filter(|k| **k != op.op_key && opts.keep.contains(&op.name))
+        else {
+            continue;
+        };
+        let keep =
+            |kept_key| fg_model::fleet::Keep { op_key: op.op_key, kept_key, defined: crate::jobs::now() };
+        let kept: Vec<_> = std::iter::once(old).chain(catalog.keeps(old).await?).map(keep).collect();
+        catalog.put(&kept).await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "tests/chains.rs"]
 mod tests;

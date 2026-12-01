@@ -87,6 +87,7 @@ pub async fn plan(
     }
     refuse::check(&graph, &selection, &facts)?;
     fg_logic::shape::check(&graph, &selection, opts, &facts)?;
+    crate::chains::keep(catalog, &graph, &selection, opts, &facts.outputs).await?;
     Ok(Plan { graph, selection, heads, views: facts.view_reads })
 }
 
@@ -260,7 +261,14 @@ pub async fn lease_state(
         state.files.extend(files);
         state.recipes.extend(catalog.recipes(*t).await?);
     }
-    let keys: BTreeSet<Key> = op_keys.iter().copied().collect();
+    let mut keys: BTreeSet<Key> = op_keys.iter().copied().collect();
+    for &key in op_keys {
+        let kept = catalog.keeps(key).await?;
+        keys.extend(&kept);
+        if !kept.is_empty() {
+            state.keeps.push((key, kept));
+        }
+    }
     for key in keys {
         let run = |f: File| RunRef { table: f.table_id, file: f.id, tail: f.tail_start..f.tail_end };
         // Cell runs only: the node reads a hit as a cell run (1→N runs in fragments: N-cell item 10).

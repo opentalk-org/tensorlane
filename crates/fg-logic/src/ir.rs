@@ -241,8 +241,8 @@ impl Name {
     pub fn table(&self) -> Option<&str> {
         match self {
             Name::Column { table, .. } | Name::Writer { table, .. } | Name::View(table) => Some(table),
-            Name::Rows(table) => Some(table),
-            Name::Value(_) | Name::Actor(_) => None,
+            Name::Rows(table) | Name::Actor(table) => Some(table), // an actor's table is its call log
+            Name::Value(_) => None,
         }
     }
 }

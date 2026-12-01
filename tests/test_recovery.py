@@ -30,6 +30,16 @@ def double(x: int) -> int:
     return 2 * x
 
 
+def logged(x: int, log: str) -> int:
+    with open(log, "a") as f:
+        f.write(f"{x}\n")
+    return 2 * x
+
+
+def rows(p, q: str) -> list[dict]:
+    return p.sql(q).to_pylist()
+
+
 def count(p, q: str) -> int:
     return p.sql(f"SELECT count(*) AS n FROM {q}").to_pylist()[0]["n"]
 
@@ -124,3 +134,45 @@ def test_interrupted_snapshot_upload_keeps_the_previous_head(cluster):
     finally:
         snapshots.chmod(0o755)
     assert count(cluster.project(), "t") == 5
+
+
+def test_compaction_keeps_hits_order_and_coverage(cluster, tmp_path):
+    p, log = cluster.project(), tmp_path / "calls.log"
+    t = p.table("t", numbers(0, 4))
+    for i in range(1, 12):
+        t.append(numbers(4 * i, 4 * i + 4))  # 12 small fragments: worth compacting
+    t.delete("5")
+    t["y"] = fg.op(logged)(t.x, str(log))
+    assert p.run(t.y).wait(60).status == "succeeded"
+    edits = "fg.versions WHERE table_name = 't' AND job IS NULL"
+    before, order, calls = count(p, edits), rows(p, "SELECT _id, y FROM t ORDER BY _pos"), log.read_text()
+    wait_until(lambda: count(p, edits) > before, deadline=60)  # a version no job and no edit made
+    assert rows(p, "SELECT _id, y FROM t ORDER BY _pos") == order, "order and values survive compaction"
+    assert {"_id": "5", "y": 10} not in order and count(p, "t WHERE _id = '5'") == 0, (
+        "a deleted row stays deleted"
+    )
+    rerun = p.run(t.y).wait(60)
+    assert rerun.status == "succeeded" and log.read_text() == calls, "every cell hits through the new files"
+    read = rows(p, f"SELECT \"read\" FROM fg.edges WHERE job = '{rerun.id}' AND op IS NOT NULL")
+    assert {r["read"] for r in read} == {0}, "the rerun reads nothing"
+    assert count(p, "t WHERE y IS NULL") == 0, "coverage is remapped to the new fragments"
+
+
+def test_index_serves_lookups_and_keeps_the_cache(cluster, tmp_path):
+    p, log = cluster.project(), tmp_path / "calls.log"
+    t = p.table("t", numbers(0, 2000))
+    t["y"] = fg.op(logged)(t.x, str(log))
+    assert p.run(t.y).wait(60).status == "succeeded"
+    calls = log.read_text()
+    t = p.table("t", index=["x", "y"])
+    assert p.run(t.y).wait(60).status == "succeeded"
+    assert log.read_text() == calls, "index= is placement: it keeps every cache key"
+    for where, n in [("x = 7", 1), ("x IN (3, 1500)", 2), ("y BETWEEN 10 AND 18", 5)]:
+        assert count(p, f"t WHERE {where}") == n, where
+        plan = str(rows(p, f"EXPLAIN ANALYZE SELECT _id FROM t WHERE {where}"))
+        assert "output_rows=2000" not in plan, f"{where} reads index pages, not the table: {plan}"
+    u = p.table("u", numbers(0, 3), index=["nope"])
+    u["y"] = fg.op(logged)(u.x, str(log))
+    with pytest.raises(Exception, match="nope"):
+        p.run(u.y).wait(30)
+    assert log.read_text() == calls, "a bad index column fails before any work"
