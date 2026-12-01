@@ -232,7 +232,7 @@ def _lazy(module, attr: str, modules) -> list:
     return pending
 
 
-_RANDOM, _PENDING = _lazy(random, "_inst", [random]), {}
+_RANDOM, _PENDING, _HOOKED = _lazy(random, "_inst", [random]), {}, []
 
 
 def seed_all(seed: int) -> None:
@@ -240,8 +240,9 @@ def seed_all(seed: int) -> None:
     for name in ("numpy", "torch"):
         if name in sys.modules:
             _seed(name)
-    if _HOOK not in sys.meta_path:
+    if not _HOOKED:  # once: a check of `sys.meta_path` per row costs more than the seeding
         sys.meta_path.insert(0, _HOOK)
+        _HOOKED.append(_HOOK)
 
 
 def link_seed(call_key: str, state: bytes) -> int:
@@ -290,19 +291,19 @@ class Gives:
     `watch`ed, a row running past `SLOW` gives up the unstarted rows after it (`Gave`)."""
 
     def __init__(self, inbox: Inbox, n: int):
-        self.inbox, self.n, self.at, self.since = inbox, n, -1, 0.0
+        self.inbox, self.n, self.at = inbox, n, (-1, 0.0)
         self.lock, self.stop = threading.Lock(), threading.Event()
 
     def take(self, i: int) -> bool:
-        with self.lock:
-            self.at, self.since = i, time.monotonic()
-            return i < self.n
+        self.at = (i, time.monotonic())  # one assignment: the watcher reads both or neither
+        return i < self.n
 
     def watch(self) -> None:
         def give() -> bool:
             with self.lock:
-                if slow := 0 <= self.at < self.n - 1 and time.monotonic() - self.since > SLOW:
-                    self.n = self.at + 1
+                at, since = self.at
+                if slow := 0 <= at < self.n - 1 and time.monotonic() - since > SLOW:
+                    self.n = at + 1
                     self.inbox.send({"Gave": self.n})
                 return slow
 

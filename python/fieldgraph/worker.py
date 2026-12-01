@@ -91,8 +91,11 @@ _PLAIN = {type(None), bool, int, float, str, bytes, list, dict, tuple}
 async def _invoke(fn, kwargs: dict, emit):
     """Calls `fn`; each yield goes to `emit`. Returns its (or the generator's) return value."""
     out = fn(**kwargs)
-    if type(out) in _PLAIN:  # most values: nothing to await or iterate
-        return out
+    return out if type(out) in _PLAIN else await _settle(out, emit)  # most values: nothing to await
+
+
+async def _settle(out, emit):
+    """`fn`'s result `out` awaited, or its yields sent to `emit`."""
     if inspect.isawaitable(out):
         out = await out
     if emit is None:  # a batch call: its value, whatever it is
@@ -174,7 +177,8 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
                         inbox.reply({"Return": {"row": i, "read": inbox.read()}}, {"value": [value]})
                     continue
                 try:  # a row that raises fails alone; an out-of-memory fails the call, which halves
-                    value, error = await _invoke(fn, r | streams, yields), None  # a row reads each stream
+                    value, error = fn(**r, **streams), None  # a row reads each stream
+                    value = value if type(value) in _PLAIN else await _settle(value, yields)
                 except Exception as e:  # the node retries the row alone
                     if len(rows) == 1 or isinstance(e, MemoryError):
                         finished.stop.set()
