@@ -66,9 +66,10 @@ def test_cluster_requests_match_requests_md(s3, tmp_path, monkeypatch):
             t["y"] = fg.op(f)(t.x)
             return t
 
-        def count(row: str, act, settle=lambda: None, only=r".", idle=True) -> None:
+        def count(row: str, act, settle=lambda: None, only=r".", idle=True, base: str = "") -> None:
             """Counts `act`'s requests to keys matching `only`; `settle`'s are not counted. With `idle`,
-            no job runs when it starts (a compaction an earlier round set off reads no row's files)."""
+            no job runs when it starts (a compaction an earlier round set off reads no row's files). The
+            target adds `base`'s, a row whose act runs inside `act`."""
             idle and wait_until(
                 lambda: not p.sql("SELECT id FROM fg.jobs WHERE finished IS NULL").to_pylist(), 60
             )
@@ -80,7 +81,10 @@ def test_cluster_requests_match_requests_md(s3, tmp_path, monkeypatch):
             for kind, path, *_ in log:
                 if not PERIODIC.search(path) and re.search(only, path):
                     got[kind], _ = got.get(kind, 0) + 1, seen.append(f"{kind} {path}")
-            text, want = f"{row}.cluster: {got}, target {target(row)}", target(row)
+            want = target(row)
+            for k, n in (target(base) if base else {}).items():
+                want[k] = want.get(k, 0) + n
+            text = f"{row}.cluster: {got}, target {want}"
             if any(n > want.get(k, 0) for k, n in got.items()):
                 over.append(text + "".join(f"\n      {r}" for r in seen))  # each request, for the owner
             elif got != want:
@@ -131,7 +135,7 @@ def test_cluster_requests_match_requests_md(s3, tmp_path, monkeypatch):
         blob.write_bytes(b"b" * (1 << 20))
         b = p.table("b", [{"id": "a", "f": blob}])
         b["h"] = fg.op(head)(b.f)
-        count("blob.cold", lambda: p.run(b.h).wait(60), only="/blobs/")  # the read alone
+        count("blob.cold", lambda: p.run(b.h).wait(60), base="run.cold")  # every request, any probe
         b["h2"] = fg.op(head, name="head2")(b.f)
         count("blob.cached", lambda: p.run(b.h2).wait(60), only="/blobs/")
         at = tmp_path / "at"

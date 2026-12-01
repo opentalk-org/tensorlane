@@ -33,7 +33,6 @@ ERROR_SUITES = [
     "test_project.py",
     "test_properties.py::test_every_public_name_is_exercised_and_validated",
 ]
-ERROR_TESTS = "fail or refuse or raising or error or invalid or validated or conflict or need or read_only"
 INTERNALS = re.compile(
     r"panicked|\.rs:\d|RUST_BACKTRACE|::unwrap|Traceback|\b(Some|Ok|Err)\(|__fg_|0x[0-9a-f]{8}|"
     r"Invalid argument error|Arrow error|Lance error|Internal error|object_store|tokio|sqlx"
@@ -136,6 +135,7 @@ def state() -> dict:
         "tmp": sorted(os.listdir(tempfile.gettempdir())),
         "outside home": sorted(str(f) for f in Path(os.environ["HOME"]).rglob("*")),
         "working dir": sorted(os.listdir(os.getcwd())),  # a relative store path lands here
+        "repo root": sorted(os.listdir(TESTS.parent)),  # the working dir of a plain pytest run
     }
 
 
@@ -249,9 +249,9 @@ def suites(mode: str, report: Path, errors: bool) -> tuple[list[dict], bool]:
     temp.mkdir()
     env = {**os.environ, "HOME": str(home), "TMPDIR": str(temp), "FG_HYGIENE": str(report)}
     env |= {"FG_HYGIENE_ERRORS": "1"} if errors else {}
-    names, k = (ERROR_SUITES, ["-k", ERROR_TESTS]) if errors else (LEAK_SUITES, [])
+    names = ERROR_SUITES if errors else LEAK_SUITES
     env["PYTHONPATH"] = os.pathsep.join([str(TESTS), env.get("PYTHONPATH", "")])
-    cmd = [sys.executable, "-m", "pytest", "-q", "-n", "2", "-p", "test_hygiene", "--modes", mode, *k]
+    cmd = [sys.executable, "-m", "pytest", "-q", "-n", "2", "-p", "test_hygiene", "--modes", mode]
     cmd += ["--basetemp", str(tmp / "base"), "-p", "no:cacheprovider", *(str(TESTS / s) for s in names)]
     proc = subprocess.Popen(
         cmd, cwd=tmp, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True
@@ -268,8 +268,8 @@ def suites(mode: str, report: Path, errors: bool) -> tuple[list[dict], bool]:
 
 
 def test_nothing_leaks_after_any_test(p, mode, tmp_path):
-    rows, _ = suites(mode, tmp_path / "report.jsonl", errors=False)
-    assert len(rows) > 20, "the suites ran under the leak check"
+    rows, finished = suites(mode, tmp_path / "report.jsonl", errors=False)
+    assert finished and len(rows) > 20, "the suites ran to the end under the leak check"
     found = [f"{r['test']}: {r['leaks']}" for r in rows if r["leaks"]]
     assert not found, f"{len(found)} of {len(rows)} tests leak:\n" + "\n".join(found[:20])
 
@@ -325,10 +325,9 @@ def test_a_user_script_leaves_nothing_once_it_drops_its_project(tmp_path):
 
 
 def test_error_text_is_actionable_everywhere(p, mode, tmp_path):
-    """Checks every error the error tests raise; a partial report fails, as it checks nothing past the
-    deadline (test design decision by the lead, 07:02)."""
+    """Checks every error the suites raise; a partial report checks nothing past its deadline, so fails."""
     rows, finished = suites(mode, tmp_path / "report.jsonl", errors=True)
-    assert finished, "the error tests ran to the end within the deadline"
+    assert finished, "the error suites ran to the end within the deadline"
     errors = [r for r in rows if r["kind"] == "error"]
     assert errors, "the suites raised errors through public calls"
     bad = []

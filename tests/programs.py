@@ -226,15 +226,15 @@ def programs(draw, shape: str = "row", extras: tuple[str, ...] | None = None, ma
 
 
 def bounded(n: int, shrink_seconds: int = 20):
-    """Fixed-seed settings: `n` examples, shrinking cut at `shrink_seconds` (a private Hypothesis
-    knob, read when shrinking starts) so a red test still reports within one 120 s command."""
+    """Random-seed settings: `n` examples, shrinking cut at `shrink_seconds` (a private Hypothesis
+    knob, read when shrinking starts) so a red test still reports within one 120 s command. A
+    failure prints its `@reproduce_failure` blob, so it replays."""
     engine.MAX_SHRINKING_SECONDS = shrink_seconds
     return settings(
         max_examples=n,
-        derandomize=True,
         database=None,
         deadline=None,
-        print_blob=False,
+        print_blob=True,
         suppress_health_check=[
             HealthCheck.function_scoped_fixture,
             HealthCheck.too_slow,

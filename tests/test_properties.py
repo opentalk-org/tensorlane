@@ -1,5 +1,6 @@
 """General properties against an oracle (docs/tests.md, "Behaviour categories"): random programs
-from `programs.py` with a fixed seed; a failure prints the minimal program as a runnable script."""
+from `programs.py` with random seeds; a failure prints the minimal program as a runnable script
+and its `@reproduce_failure` blob."""
 
 import ast
 import dataclasses
@@ -29,14 +30,14 @@ import fieldgraph as fg
 
 DOCS = Path(__file__).parents[1] / "docs"
 STUB = DOCS / "api" / "fieldgraph.pyi"
-PERIODIC = re.compile(r"_coordinator\.lock|(^|/)_catalog/")
+PERIODIC = re.compile(r"_coordinator\.lock|(^|/)_catalog/(snapshots/|head\.json|catalog\.sqlite|host\.lock)")
 
 
 @pytest.mark.parametrize("shape", SHAPES)
 def test_random_programs_match_a_plain_python_oracle(p, request, shape):
     projects = Projects(request)
 
-    @bounded(4)
+    @bounded(6)
     @given(prog=programs(shape))
     def check(prog):
         q, _ = projects.new()
@@ -111,7 +112,7 @@ class History:
 def test_incremental_equals_fresh(p, request, extras):
     projects = Projects(request)
 
-    @bounded(4)
+    @bounded(8)
     @given(h=st.builds(History, programs("row", extras), st.lists(edits, max_size=5).map(tuple)))
     def check(h):
         final, lines = h.play()
@@ -128,7 +129,8 @@ def test_incremental_equals_fresh(p, request, extras):
 
 
 def tree(store: Path) -> dict:
-    """Store objects outside the catalog and the coordinator lock: path → (size, mtime)."""
+    """Store objects but locks, the catalog database (its transactions count as tx) and snapshots:
+    path → (size, mtime). `_catalog/edits/` counts."""
     out = {}
     for f in store.rglob("*"):
         rel = str(f.relative_to(store))
@@ -141,7 +143,7 @@ def tree(store: Path) -> dict:
 def test_rerun_is_all_hits(p, request, extras):
     projects = Projects(request)
 
-    @bounded(4)
+    @bounded(8)
     @given(prog=programs("row", extras))
     def check(prog):
         q, store = projects.new()
@@ -190,7 +192,7 @@ def test_results_ignore_placement_and_batching(p, request, extras):
     projects = Projects(request)
     variants = PLACEMENTS + ([("embed", {})] if projects.mode == "cluster" else [])
 
-    @bounded(4)
+    @bounded(5)
     @given(prog=programs("batch", extras))
     def check(prog):
         ctl = projects.ctl()

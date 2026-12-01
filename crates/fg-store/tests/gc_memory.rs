@@ -48,8 +48,8 @@ async fn gc_live_sets_stream_without_an_in_memory_set() {
     let p = w.finish(&store).await.unwrap();
     let (size, tail_start, tail_end) = (p.size, p.tail.start, p.tail.end);
     let pack = fg_model::fleet::Pack { id: p.id, table_id: Some(t), size, tail_start, tail_end, version: 1 };
-    // 1M hashes over 100 fragments: one set of them all would take > 100 MB.
-    let (n, per) = (1_000_000, 10_000);
+    // 10M hashes over 1,000 fragments: even one set of their 16-byte keys takes > 150 MiB.
+    let (n, per) = (10_000_000, 10_000);
     let mut files = vec![];
     for (i, from) in (0..n).step_by(per).enumerate() {
         files.push(write_fragment(&store, t, FileId(16 + i as u64), &rows(from, per)).await.unwrap());
