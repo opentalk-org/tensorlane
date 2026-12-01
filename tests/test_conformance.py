@@ -3,9 +3,10 @@
 import re
 from pathlib import Path
 
-import fieldgraph as fg
 import pytest
 from conftest import run_script
+
+import fieldgraph as fg
 
 CONFORMANCE = Path(__file__).resolve().parent.parent / "docs/contract/conformance.md"
 

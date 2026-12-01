@@ -157,23 +157,32 @@ async fn a_checkpoint_publishes_before_its_put_lands() {
 }
 
 #[tokio::test]
-async fn fragments_of_one_part_upload_in_parallel_and_join_it_at_publish() {
+async fn the_files_of_one_part_upload_in_parallel_and_join_it_at_publish() {
     let ((mut p, coordinator, _node), s) = (publisher().await, fg_testkit::TempStore::default());
     let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
     s.faults.inject(fg_testkit::Op::Put, "", fg_testkit::Action::Block);
-    let mut ids = vec![];
-    for i in 0..3 {
+    let (mut ids, soon) = (vec![], std::time::Duration::from_secs(5));
+    for i in 0..2 {
         let id: ArrayRef = Arc::new(StringArray::from(vec![format!("r{i}")]));
         let pos: ArrayRef = Arc::new(Pos::to_arrow(&[Pos(vec![i])]));
         let rows = RecordBatch::try_from_iter([("_id", id), ("_pos", pos)]).unwrap();
-        let write = tokio::time::timeout(std::time::Duration::from_secs(5), p.rows(&store, &rows));
-        ids.push(write.await.expect("a PUT runs on while the next is written").unwrap());
+        ids.push(tokio::time::timeout(soon, p.rows(&store, &rows)).await.expect("a PUT runs on").unwrap());
     }
-    fg_testkit::eventually(std::time::Duration::from_secs(5), async || s.faults.blocked() == 3).await;
-    assert!(!p.is_idle() && p.provides() == ids, "files whose PUT runs still wait for the next part");
+    let cells = p.write(&store, run(&[0, 1], &[]), &[], Key([2; 16]));
+    tokio::time::timeout(soon, cells).await.expect("a cell run's PUT runs on").unwrap();
+    let errors =
+        ["_id", "column", "error_type", "message", "traceback"].map(|n| (n, StringArray::from(vec![n])));
+    let errors = errors.map(|(n, c)| (n, Arc::new(c) as ArrayRef));
+    p.errors_to = Some((fg_store::system::ERRORS, fg_model::ids::JobId(7), TableId(9), (4, 0)));
+    p.fail(RecordBatch::try_from_iter(errors).unwrap());
+    tokio::time::timeout(soon, p.write_errors(&store)).await.expect("records' PUT runs on").unwrap();
+    fg_testkit::eventually(soon, async || s.faults.blocked() == 4).await;
+    assert!(!p.is_idle() && p.provides().len() == 4, "files whose PUT runs wait for the next part");
     s.faults.clear("");
     p.publish(Round::Interval).await.unwrap();
     let stream = coordinator.accept().await.unwrap();
     let Some(Msg::Ids(_)) = stream.recv().await.unwrap() else { panic!("ids first") };
-    assert_eq!(next(&stream).await.files.iter().map(|f| f.id).collect::<Vec<_>>(), ids, "in write order");
+    let part = next(&stream).await;
+    assert_eq!(part.files.iter().map(|f| f.id).collect::<Vec<_>>(), ids, "in write order");
+    assert_eq!((part.cells.len(), part.errors.len()), (1, 1));
 }

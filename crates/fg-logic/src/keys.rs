@@ -15,10 +15,10 @@
 //!   `+s(<len>:<name><tag>,…)` and a map `+m(<key>,<value>)`. `bytes` are a fixed-width value's
 //!   little-endian bytes (a bool is one byte; floats keep their bits, so -0.0 and each NaN payload
 //!   differ), a string's or binary's bytes, a list's element keys, a struct's field keys in order,
-//!   and a map's entries as key key ‖ value key, sorted. A blob cell (O-D3, the struct
-//!   `{hash: utf8, at: fixed_size_binary(16)}`) is keyed as the struct `{hash}`: `at` says where
-//!   one copy sits, not what the value is. Hand-written: a key must not change with
-//!   the Arrow version, and Python computes it too (`fieldgraph.codec.value_keys`).
+//!   and a map's entries as key key ‖ value key, sorted. A blob cell (O-D3, `formats::is_blob`)
+//!   is keyed as the struct `{hash, name}`: `at` says where one copy sits, not what the value is.
+//!   Hand-written: a key must not change with the Arrow version; Python calls it through
+//!   `_native.value_keys`.
 //! - `seed(key)`: the first 8 bytes, little-endian, of `BLAKE3("fg-seed" ‖ key)`, unframed. A row
 //!   call is seeded by its cell key, a chain by its call key and then by each closed link's key.
 
@@ -208,14 +208,10 @@ pub fn value_keys(col: &dyn Array) -> Result<Vec<Key>> {
     })
 }
 
-/// How many leading fields of a struct its key covers: a blob keys by `hash` only.
+/// How many leading fields of a struct its key covers: a blob keys without its trailing `at`.
 fn keyed_fields(t: &DataType) -> usize {
     let DataType::Struct(fs) = t else { unreachable!("called on structs") };
-    let blob = [("hash", DataType::Utf8), ("at", DataType::FixedSizeBinary(16))];
-    match fs.iter().map(|f| (f.name().as_str(), f.data_type().clone())).eq(blob) {
-        true => 1,
-        false => fs.len(),
-    }
+    fs.len() - usize::from(fg_model::formats::is_blob(fs))
 }
 
 fn null(tag: &str) -> Key {

@@ -3,8 +3,9 @@
 import os
 import signal
 
-import fieldgraph as fg
 from conftest import requires_gpu, wait_until
+
+import fieldgraph as fg
 
 pytestmark = requires_gpu
 

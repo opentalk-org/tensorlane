@@ -200,19 +200,22 @@ async fn system_ops_do_not_delay_user_leases() {
     let e = open("system_ops_do_not_delay_user_leases").await;
     std::fs::write(&e.gate, "").unwrap(); // no call waits here
     table(&e, "u", 1000, 1).await;
-    table(&e, "t", 0, AT - 1).await; // one short of a compaction
-    // Reads of t's data stall, so the system op the next fragment brings stays in flight.
+    table(&e, "t", 0, AT - 1).await;
+    // The append that makes t worth compacting reads t (an append upserts); then t's writes
+    // stall, so the system op it brings stays in flight. Its write follows its reads of every
+    // fragment, so it is still ahead when the block lands; were it not, `blocked` would say so.
     let t = e.cat.table_id("t").await.unwrap().unwrap();
     let data = format!("tables/{}/data", t.0);
-    e.s.faults.inject(Op::Get, &data, Action::Block);
     let append = e.p.rpc(Rpc::Append { table: "t".into() }, vec![rows(4 * AT, 4)]);
     tokio::time::timeout(DEADLINE, append).await.expect("an append never waits on a system op").unwrap();
+    e.s.faults.inject(Op::Put, &data, Action::Block);
+    let merged = merges(&e, t).await;
     eventually(DEADLINE, async || e.s.faults.blocked() > 0).await;
     // A user job on `u` runs to the end meanwhile: the system lease holds no user slot.
     let job = e.p.run(&double("u")).await.unwrap();
     let done = tokio::time::timeout(DEADLINE, e.p.wait(&job)).await;
     assert_eq!(done.expect("a stalled system op delays no user lease").unwrap(), JobState::Succeeded);
-    assert_eq!(merges(&e, t).await, 0, "t's compaction was still stalled while the user job ran");
+    assert_eq!(merges(&e, t).await, merged, "t's system op was still stalled while the user job ran");
     e.s.faults.clear(&data);
-    compacted(&e, "t").await;
+    eventually(DEADLINE, async || merges(&e, t).await > merged).await;
 }

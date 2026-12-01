@@ -7,9 +7,10 @@ import json
 import os
 import subprocess
 
-import fieldgraph as fg
 import pytest
 from conftest import FG, wait_until
+
+import fieldgraph as fg
 
 
 def run(*args: str, env: dict | None = None, stdin: str | None = None) -> subprocess.CompletedProcess:

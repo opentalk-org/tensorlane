@@ -335,7 +335,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `deps_stamp_through_unstored_stages` (§4 #33) — rows through an unstored stage carry the nearest stored file ids.
 - `parts_are_identified_by_gen_table_seq_only` (§4 #35) — resending with other batch boundaries is the same part.
 - `a_checkpoint_publishes_before_its_put_lands` (O-R9) — its pack is pending in the part; `Landed` follows the PUT.
-- `fragments_of_one_part_upload_in_parallel_and_join_it_at_publish` — `rows` returns while its PUT runs; the part names the files in write order.
+- `the_files_of_one_part_upload_in_parallel_and_join_it_at_publish` — `rows`, `write` and `write_errors` return while their PUTs run; the part names them in write order.
 - `records_of_the_publishers_own_table_are_its_files` (K9) — call records go out as ordinary files of the lease's `fg.calls` part, not as `errors`.
 
 `crates/fg-node/src/tests/stamp.rs` — **80 lines**

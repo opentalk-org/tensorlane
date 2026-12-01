@@ -1,9 +1,10 @@
 import asyncio
 import os
 
-import fieldgraph as fg
 import numpy as np
 import pytest
+
+import fieldgraph as fg
 
 
 def double(x: int) -> int:

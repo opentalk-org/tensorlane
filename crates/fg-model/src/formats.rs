@@ -128,6 +128,18 @@ impl CellRun {
     }
 }
 
+/// Whether a struct is a blob cell, `struct<hash: utf8, name: utf8, at: fixed_size_binary(16)>`
+/// (O-D3): the content hash, the file name it was made from, and where it is stored. Keys cover
+/// every field but `at`.
+pub fn is_blob(fields: &arrow_schema::Fields) -> bool {
+    let (utf8, at) = (DataType::Utf8, DataType::FixedSizeBinary(16));
+    fields.iter().map(|f| (f.name().as_str(), f.data_type())).eq([
+        ("hash", &utf8),
+        ("name", &utf8),
+        ("at", &at),
+    ])
+}
+
 /// A blob column's `at` (O-D3): pack id u32 LE ‖ offset u48 LE ‖ length u48 LE.
 pub fn blob_at(span: Span) -> [u8; 16] {
     let (pack, off, len) =

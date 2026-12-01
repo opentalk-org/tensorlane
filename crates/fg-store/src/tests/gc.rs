@@ -59,13 +59,18 @@ async fn sweep_keeps_what_kept_versions_name() -> Result<()> {
         pack_rows.push(Pack { id: p.id, table_id: Some(t), size, tail_start, tail_end, version: 1 });
         packs.push(p);
     }
-    let fields =
-        vec![Field::new("hash", DataType::Utf8, true), Field::new("at", DataType::FixedSizeBinary(16), true)];
+    let (utf8, at) = (DataType::Utf8, DataType::FixedSizeBinary(16));
+    let fields = vec![
+        Field::new("hash", utf8.clone(), true),
+        Field::new("name", utf8, true),
+        Field::new("at", at, true),
+    ];
     let at = [Some(blob_at(Span { pack: FileId(1), off: 0, len: 10 })), None, None];
     let at = FixedSizeBinaryArray::try_from_sparse_iter_with_size(at.into_iter(), 16)?;
     let hash = StringArray::from(vec!["01".repeat(32), "02".repeat(32), "c".repeat(64)]);
+    let name: ArrayRef = Arc::new(StringArray::from(vec!["a.bin"; 3]));
     let f: ArrayRef =
-        Arc::new(StructArray::try_new(fields.into(), vec![Arc::new(hash), Arc::new(at)], None)?);
+        Arc::new(StructArray::try_new(fields.into(), vec![Arc::new(hash), name, Arc::new(at)], None)?);
     let ids: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
     let pos: ArrayRef = Arc::new(Pos::to_arrow(&[Pos(vec![1]), Pos(vec![2]), Pos(vec![3])]));
     let rows = RecordBatch::try_from_iter([("_id", ids), ("_pos", pos), ("f", f)])?;

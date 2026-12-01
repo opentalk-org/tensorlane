@@ -91,13 +91,15 @@ pub(crate) enum Packs {
 }
 
 impl Shared {
-    /// `rows` with each blob cell (a `{hash, at}` column) that names no pack located among the
+    /// `rows` with each blob cell (`formats::is_blob`) that names no pack located among the
     /// client packs, so a node reads it in one ranged GET.
     pub(crate) async fn located(&self, rows: RecordBatch) -> Result<RecordBatch> {
         let mut columns = rows.columns().to_vec();
         for c in &mut columns {
-            let Some(s) = c.as_struct_opt().filter(|s| s.column_names() == ["hash", "at"]) else { continue };
-            let (hashes, ats) = (s.column(0).as_string::<i32>(), s.column(1).as_fixed_size_binary());
+            let Some(s) = c.as_struct_opt().filter(|s| fg_model::formats::is_blob(s.fields())) else {
+                continue;
+            };
+            let (hashes, ats) = (s.column(0).as_string::<i32>(), s.column(2).as_fixed_size_binary());
             let missing: Vec<&str> = (0..s.len())
                 .filter(|i| ats.is_null(*i) && hashes.is_valid(*i))
                 .map(|i| hashes.value(i))
@@ -115,7 +117,8 @@ impl Shared {
                     None => at.append_null(),
                 }
             }
-            let parts: Vec<arrow_array::ArrayRef> = vec![s.column(0).clone(), Arc::new(at.finish())];
+            let parts: Vec<arrow_array::ArrayRef> =
+                vec![s.column(0).clone(), s.column(1).clone(), Arc::new(at.finish())];
             *c = Arc::new(arrow_array::StructArray::try_new(s.fields().clone(), parts, s.nulls().cloned())?);
         }
         Ok(RecordBatch::try_new(rows.schema(), columns)?)

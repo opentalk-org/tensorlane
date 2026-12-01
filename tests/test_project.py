@@ -1,7 +1,8 @@
 import json
 
-import fieldgraph as fg
 import pytest
+
+import fieldgraph as fg
 
 
 def double(x: int) -> int:

@@ -6,9 +6,10 @@ import io
 import os
 from pathlib import Path
 
-import fieldgraph as fg
 import pytest
 from conftest import wait_until
+
+import fieldgraph as fg
 
 
 def tail(path: Path) -> bytes:
@@ -196,6 +197,8 @@ def test_node_prefetches_blobs_of_rows_ahead(p, tmp_path):
     t["o"] = fg.op(opened)(t.f)
     job = p.run(t.o)
     assert job.wait(60).status == "succeeded"
-    calls = p.sql(f"SELECT sum(blob_s) AS b, sum(worker_s) AS w FROM fg.calls WHERE job = '{job.id}'").to_pylist()
+    calls = p.sql(
+        f"SELECT sum(blob_s) AS b, sum(worker_s) AS w FROM fg.calls WHERE job = '{job.id}'"
+    ).to_pylist()
     wait_until(lambda: calls[0]["w"] is not None)
     assert calls[0]["b"] is not None and calls[0]["b"] < calls[0]["w"]

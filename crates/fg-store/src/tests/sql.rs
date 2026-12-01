@@ -59,13 +59,15 @@ fn a_blob_column_reads_as_its_hash() {
     use std::sync::Arc;
     let fields = Fields::from(vec![
         Field::new("hash", DataType::Utf8, true),
+        Field::new("name", DataType::Utf8, true),
         Field::new("at", DataType::FixedSizeBinary(16), true),
     ]);
     let at = FixedSizeBinaryArray::try_from_sparse_iter_with_size([Some([1u8; 16]), None].into_iter(), 16)
         .unwrap();
     let hashes: ArrayRef = Arc::new(StringArray::from(vec![Some("ab"), None]));
+    let names: ArrayRef = Arc::new(StringArray::from(vec![Some("a.zip"), None]));
     let blob =
-        StructArray::new(fields.clone(), vec![hashes.clone(), Arc::new(at)], Some(vec![true, false].into()));
+        StructArray::new(fields.clone(), vec![hashes, names, Arc::new(at)], Some(vec![true, false].into()));
     let tag = std::collections::HashMap::from([("fg".to_owned(), "blob".to_owned())]);
     let f = Field::new("f", DataType::Struct(fields), true).with_metadata(tag);
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true), f]));

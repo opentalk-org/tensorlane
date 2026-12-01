@@ -245,7 +245,9 @@ class Matrix:
             assert self.relay.bytes - linked < 100 * PAD / 4, (
                 f"{line}: the coordinator's node links carried rows"
             )
-        detail = "".join(f"\n  {r[0]} {r[1]} {r[2] - store[0][2]:.2f}..{r[3] - store[0][2]:.2f}" for r in store)
+        detail = "".join(
+            f"\n  {r[0]} {r[1]} {r[2] - store[0][2]:.2f}..{r[3] - store[0][2]:.2f}" for r in store
+        )
         assert (got, rtt) == (want, least), line + detail
 
     def close(self) -> None:

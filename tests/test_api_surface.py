@@ -5,8 +5,9 @@ import re
 from inspect import Parameter
 from pathlib import Path
 
-import fieldgraph as fg
 import pytest
+
+import fieldgraph as fg
 
 DOCS = Path(__file__).resolve().parent.parent / "docs"
 STUB = (DOCS / "api/fieldgraph.pyi").read_text()

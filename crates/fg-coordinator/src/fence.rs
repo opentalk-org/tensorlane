@@ -225,7 +225,8 @@ impl Shared {
         let Some(run) = self.runs.lock().unwrap().remove(&job) else { return };
         self.keep_final(job, &run);
         self.claims.lock().unwrap().retain(|_, (j, _)| *j != job);
-        let state = crate::jobs::next(self.jobs.state(job).unwrap_or(fg_model::record::JobState::Running), &event);
+        let state =
+            crate::jobs::next(self.jobs.state(job).unwrap_or(fg_model::record::JobState::Running), &event);
         let reason = match &event {
             crate::jobs::Event::Fail(why) => Some(why.clone()),
             _ => None,

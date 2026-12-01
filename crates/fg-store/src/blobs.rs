@@ -10,7 +10,7 @@ use crate::keymap::{self, Run};
 use crate::objstore::Store;
 use arrow_array::Array;
 use arrow_array::cast::AsArray;
-use arrow_schema::{DataType, Fields};
+use arrow_schema::DataType;
 use bytes::{Bytes, BytesMut};
 use fg_model::formats::{self, Span};
 use fg_model::ids::{FileId, Key};
@@ -147,16 +147,10 @@ pub async fn read(store: &Store, span: Span, range: Range<u64>) -> Result<Bytes>
     Ok(out.freeze().slice((range.start - first) as usize..(range.end - first) as usize))
 }
 
-/// Whether a struct is a blob cell: `struct<hash: utf8, at: fixed_size_binary(16)>` (O-D3).
-pub fn is_blob(fields: &Fields) -> bool {
-    let types: Vec<(&str, &DataType)> = fields.iter().map(|f| (f.name().as_str(), f.data_type())).collect();
-    types == [("hash", &DataType::Utf8), ("at", &DataType::FixedSizeBinary(16))]
-}
-
 /// Whether values of type `t` can hold blob cells.
 pub fn holds_blobs(t: &DataType) -> bool {
     match t {
-        DataType::Struct(f) => is_blob(f) || f.iter().any(|f| holds_blobs(f.data_type())),
+        DataType::Struct(f) => formats::is_blob(f) || f.iter().any(|f| holds_blobs(f.data_type())),
         DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) | DataType::Map(f, _) => {
             holds_blobs(f.data_type())
         }
@@ -167,8 +161,8 @@ pub fn holds_blobs(t: &DataType) -> bool {
 /// The packs the blob cells in `a` point at, and the hashes of those without a location.
 pub(crate) fn refs(a: &dyn Array, packs: &mut BTreeSet<FileId>, hashes: &mut BTreeSet<String>) {
     match a.data_type() {
-        DataType::Struct(f) if is_blob(f) => {
-            let (hash, at) = (a.as_struct().column(0).as_string::<i32>(), a.as_struct().column(1));
+        DataType::Struct(f) if formats::is_blob(f) => {
+            let (hash, at) = (a.as_struct().column(0).as_string::<i32>(), a.as_struct().column(2));
             let at = at.as_fixed_size_binary();
             for i in (0..a.len()).filter(|i| a.is_valid(*i)) {
                 match at.is_valid(i) {

@@ -2,10 +2,11 @@ import dataclasses
 import datetime
 from pathlib import Path
 
-import fieldgraph as fg
 import numpy as np
 import pyarrow as pa
 import pytest
+
+import fieldgraph as fg
 
 
 def double(x: int) -> int:
