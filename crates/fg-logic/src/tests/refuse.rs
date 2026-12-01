@@ -93,7 +93,7 @@ fn plan_error_texts_are_golden() {
         PlanError::SliceNotView { op: s("double") },
         PlanError::ResultOfRows { table: s("y"), why: s("an expansion") },
         PlanError::UnknownCost { op: s("cost"), column: s("n") },
-        PlanError::WriterTypes { table: s("m"), column: s("x") },
+        PlanError::WriterTypes { table: s("m"), column: s("x"), writers: s("a and b") },
         PlanError::SelfCopy { table: s("a") },
         PlanError::EndlessView { view: s("v"), what: s("LIMIT") },
         PlanError::CompletionWait { name: s("val"), table: s("s") },

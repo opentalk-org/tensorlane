@@ -269,8 +269,12 @@ async fn retry_selection_and_doctor_checks() {
 async fn secrets_and_store_keys_seal_under_the_state_key() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    let key = crate::sealing_key(dir.path()).unwrap();
-    assert_eq!(crate::sealing_key(dir.path()).unwrap(), key, "a restart reads the same key");
+    let key = crate::sealing_key(&dir.path().join("seal.key")).unwrap();
+    assert_eq!(
+        crate::sealing_key(&dir.path().join("seal.key")).unwrap(),
+        key,
+        "a restart reads the same key"
+    );
     let mode = std::fs::metadata(dir.path().join("seal.key")).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
     let (c, _store) = coordinator().await;
@@ -279,8 +283,7 @@ async fn secrets_and_store_keys_seal_under_the_state_key() {
         vec![RecordBatch::try_from_iter([("value", a)]).unwrap()]
     };
     let set = || Rpc::SecretSet { name: "api".into() };
-    let keyless = c.control(set(), value("hunter2")).await.unwrap_err().to_string();
-    assert!(keyless.contains("no sealing key"), "{keyless}");
+    // The key is set before any secret, so the test never makes the K22 file in the user's home.
     c.set_key(key).unwrap();
     c.control(set(), value("hunter2")).await.unwrap();
     let row = c.0.catalog.rows::<fg_model::fleet::Secret>(Query::default()).await.unwrap().pop().unwrap();

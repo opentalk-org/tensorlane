@@ -51,7 +51,7 @@ def test_org_tokens_keep_organizations_apart(cluster, monkeypatch):
         lambda: b.job(job.id).wait(1),
         lambda: b.get(blob),
     ):
-        with pytest.raises(PermissionError):
+        with pytest.raises(fg.PermissionDenied):
             attempt()
     assert b.sql("SELECT id FROM fg.jobs").to_pylist() == []
 
@@ -81,7 +81,7 @@ def test_table_write_token_owns_the_table(cluster, monkeypatch):
     again = as_(monkeypatch, cluster, token(cluster, "--org", "acme"), "shared")
     again.table("t").append([{"id": "3", "x": 3}])  # the owning org's other token
     other = as_(monkeypatch, cluster, token(cluster, "--org", "other"), "shared")
-    with pytest.raises(PermissionError):
+    with pytest.raises(fg.PermissionDenied):
         other.sql("SELECT * FROM acme.shared.t")
     assert again.sql("SELECT count(*) AS n FROM t").to_pylist() == [{"n": 3}]
 
@@ -132,7 +132,7 @@ def test_revoked_token_cannot_connect(cluster, monkeypatch):
     revoke = subprocess.run([FG, "token", "revoke", made["id"], "--cluster", cluster.clients],
                             env=cluster.env("owner"), capture_output=True)  # fmt: skip
     assert revoke.returncode == 0
-    with pytest.raises(PermissionError):
+    with pytest.raises(fg.PermissionDenied):
         as_(monkeypatch, cluster, made["secret"], "r")
     owner = as_(monkeypatch, cluster, token(cluster, "--owner"), "r")
     assert owner.sql("SELECT count(*) AS n FROM acme.r.t").to_pylist() == [{"n": 1}]

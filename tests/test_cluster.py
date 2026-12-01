@@ -22,6 +22,15 @@ def slow(x: int) -> int:
     return x * 2
 
 
+def logged(x: int, log: str) -> int:
+    import time
+
+    with open(log, "a") as f:
+        f.write(f"{x}\n")
+    time.sleep(0.05)
+    return x * 2
+
+
 def numbers(n: int) -> list[dict]:
     return [{"id": str(i), "x": i} for i in range(n)]
 
@@ -57,19 +66,19 @@ def test_remote_ops_run_over_tls(p, cluster):
     assert out.returncode != 0
 
 
-def test_killed_node_work_moves_and_rows_commit_once(p, cluster):
+def test_killed_node_work_moves_and_rows_commit_once(p, cluster, tmp_path):
+    log = str(tmp_path / "runs.log")
     t = p.table("t", numbers(200))
-    t["y"] = fg.op(slow)(t.x)
+    t["y"] = fg.op(logged)(t.x, log)
     job = p.run(t.y)
     node = wait_until(lambda: committed(p) > 0 and holder(p), deadline=30)
-    before = committed(p)
+    done = {r["x"] for r in rows(p, "SELECT x FROM t WHERE y IS NOT NULL")}
     cluster.signal(node, signal.SIGKILL)
     assert job.wait(60).status == "succeeded"
     assert p.get(t.y) == [2 * i for i in range(200)]
     assert rows(p, "SELECT count(*) AS n, count(DISTINCT _id) AS d FROM t")[0] == {"n": 200, "d": 200}
-    # Rows committed before the kill were not computed again.
-    again = rows(p, f"SELECT sum(rows_out) AS n FROM fg.calls WHERE job = '{job.id}'")[0]["n"]
-    assert again <= 200 + (200 - before)
+    runs = [int(line) for line in open(log).read().split()]
+    assert all(runs.count(x) == 1 for x in done), "committed rows were not computed again"
 
 
 def test_paused_node_is_fenced_and_its_late_publishes_refused(p, cluster):

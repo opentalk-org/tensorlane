@@ -32,6 +32,7 @@ pub(crate) fn blob_rows(
     blobs: Option<&Bound<pyo3::types::PyDict>>,
 ) -> PyResult<Vec<arrow_array::RecordBatch>> {
     use arrow_array::{ArrayRef, LargeBinaryArray, RecordBatch, StringArray};
+    use fg_model::rpc::BLOBS;
     let Some(blobs) = blobs.filter(|b| !b.is_empty()) else { return Ok(vec![]) };
     let (mut hashes, mut bytes) = (vec![], vec![]);
     for (hash, path) in blobs.iter() {
@@ -40,7 +41,10 @@ pub(crate) fn blob_rows(
     }
     let hash: ArrayRef = std::sync::Arc::new(StringArray::from(hashes));
     let bytes: ArrayRef = std::sync::Arc::new(LargeBinaryArray::from_iter_values(bytes));
-    let rows = RecordBatch::try_from_iter([("hash", hash), ("bytes", bytes)]);
+    let rows = RecordBatch::try_from_iter([("hash", hash), ("bytes", bytes)]).and_then(|b| {
+        let marked = b.schema().as_ref().clone().with_metadata([(BLOBS.into(), String::new())].into());
+        b.with_schema(std::sync::Arc::new(marked))
+    });
     Ok(vec![rows.map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?])
 }
 

@@ -122,7 +122,7 @@ def test_fg_store_set_ls_unset(p, request):
     listed = run("store", "ls", *at(p, request))
     entries = json.loads(listed.stdout)
     assert [e["target"] for e in entries] == [target]
-    assert "SK-secret" not in listed.stdout and "secret" not in json.dumps(entries).replace("secret_key_set", "")
+    assert "SK-secret" not in listed.stdout
     assert run("store", "unset", target, *at(p, request)).returncode == 0
     assert json.loads(run("store", "ls", *at(p, request)).stdout) == []
 

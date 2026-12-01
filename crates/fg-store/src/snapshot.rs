@@ -69,7 +69,7 @@ pub(crate) async fn advance(store: &Store, seq: u64) -> Result<bool> {
     }
 }
 
-/// Snapshot `seq` of the catalog.
+/// Snapshot `seq` of the catalog; once it is the head, snapshot `seq − 1` is deleted.
 pub async fn snapshot(cat: &Catalog, store: &Store, seq: u64) -> Result<()> {
     let Pool::Lite(pool) = &cat.pool else { return Ok(()) };
     let nanos = std::time::SystemTime::UNIX_EPOCH.elapsed().expect("clock after 1970").as_nanos();
@@ -82,7 +82,10 @@ pub async fn snapshot(cat: &Catalog, store: &Store, seq: u64) -> Result<()> {
         zstd::bulk::compress(&raw?, LEVEL)
     });
     store.put(&snapshot_path(seq), Bytes::from(bytes.await?)).await?;
-    advance(store, seq).await.map(drop)
+    if advance(store, seq).await? && seq > 1 {
+        let _ = store.delete(vec![snapshot_path(seq - 1)]).await; // the head no longer needs it
+    }
+    Ok(())
 }
 
 /// Restores the head's snapshot into `dir` and checks it; `None` when the store has none.

@@ -12,7 +12,7 @@ refresh names op double, which this run does not run
 refresh of op double maps to something that is not a view selecting _id values
 y.result() needs one call's return value, but y is written by an expansion
 op cost batches by cost column n, which its table does not have as a number
-the writers of m give column x different types
+the writers a and b of m give column x different types
 table a copies itself through its writers
 view v uses LIMIT over endless op output, which never completes
 val waits for s to complete, but s is endless here (follow=True or a loop)

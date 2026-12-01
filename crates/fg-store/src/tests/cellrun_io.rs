@@ -20,10 +20,16 @@ fn writer_flushes_per_fragment_per_round_or_32mib() -> Result<()> {
     assert!(w.push(FileId(16), &[0, 1], &k[..2], &[], ints([1, 2]))?.is_none());
     assert!(w.push(FileId(17), &[0], &k[..1], &[], ints([3]))?.is_none());
     assert!(w.push(FileId(16), &[2, 3], &k[2..], &[3], ints([4, 0]))?.is_none());
-    let runs = w.round()?;
-    let runs: Vec<_> = runs.into_iter().map(|r| (r.fragment, r.offsets, r.failed)).collect();
+    let runs: Vec<_> = w.round()?.into_iter().map(|r| (r.fragment, r.offsets, r.failed)).collect();
     assert_eq!(runs, [(FileId(16), vec![0, 1, 2, 3], vec![3]), (FileId(17), vec![0], vec![])]);
     assert!(w.round()?.is_empty(), "a round flushes everything");
+    let null = arrow_array::new_null_array(&arrow_schema::DataType::Null, 1); // a slice whose rows all failed
+    assert!(
+        w.push(FileId(19), &[0], &k[..1], &[0], null)?
+            .or(w.push(FileId(19), &[1], &k[1..2], &[], ints([5]))?)
+            .is_none()
+    );
+    assert_eq!(w.round()?[0].values.data_type(), ints([]).data_type(), "nulls take the fragment's type");
     // 32 MiB of one fragment's cells flush before the round ends.
     let n = FLUSH_BYTES / 8;
     let offsets: Vec<u32> = (0..n as u32).collect();

@@ -207,8 +207,8 @@ struct Target {
 }
 
 impl Shared {
-    /// Plans `ir`, records the job and its changed recipes, and grants one lease per output
-    /// table that coverage does not already hold. A job with nothing to compute ends at once.
+    /// Plans `ir`, records the job and its recipes, and grants a lease per output table coverage
+    /// lacks. A job with nothing to compute ends at once and skips preflight (it needs no worker).
     pub(crate) async fn submit(self: &Arc<Self>, submit: &Submit) -> Result<JobId, ControlError> {
         let plan = facts::plan(&self.store, &self.catalog, &self.facts, &submit.ir, &submit.options).await?;
         let mut outputs: BTreeMap<String, Vec<Name>> = BTreeMap::new();
@@ -239,7 +239,6 @@ impl Shared {
         let mut record = facts::describe(job, submit, &plan, &names);
         let mut grants = self.start(&mut record, &plan, targets, submit).await;
         if grants.as_ref().is_ok_and(|g| !g.is_empty()) {
-            // Preflight only a job with work to do: an all-cached run needs no worker.
             grants = self.preflight(&plan.graph, &submit.workers).await.and(grants);
         }
         let grants = match grants {

@@ -165,8 +165,6 @@ impl Embed {
         let beat = Duration::from_millis(200);
         let c_config = fg_coordinator::Config { commit_interval, window: WINDOW, beat, lease_ttl: beat * 3 };
         let c = Coordinator::open(store.clone(), catalog, c_config).await?;
-        let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
-        c.set_key(fg_coordinator::sealing_key(&home.join(".fieldgraph"))?)?;
         let dir = std::env::temp_dir().join(format!("fg-embed-{}-{}", std::process::id(), nonce()));
         let mut host = Host { nodes: vec![], tasks: vec![], socket: None, dir: dir.clone() };
         let mut runtime = fg_model::Config::from_env(Mode::Normal, |k| std::env::var(k).ok())?;

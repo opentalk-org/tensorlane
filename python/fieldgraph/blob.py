@@ -6,6 +6,7 @@ returned untouched keeps its hash and pack location, so it is never read or uplo
 A path derived from it (`parent`, `/`) is a plain Path.
 """
 
+import ast
 import io
 import os
 import pathlib
@@ -121,6 +122,7 @@ def bundle(ops) -> tuple[str, pathlib.Path]:
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
         for name in sorted(files):
             data = pathlib.Path(files[name]).read_bytes()
+            data = _definitions(data) if name == f"{MAIN}.py" else data
             info = tarfile.TarInfo(name)
             info.size, info.mode = len(data), 0o644
             tar.addfile(info, io.BytesIO(data))
@@ -132,6 +134,32 @@ def bundle(ops) -> tuple[str, pathlib.Path]:
         (tmp := out.with_suffix(f".{os.getpid()}")).write_bytes(data)
         tmp.replace(out)
     return digest, out
+
+
+_DEFINES = (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+
+def _definitions(source: bytes) -> bytes:
+    """A client script as its workers import it: its imports, functions and classes, and the
+    assignments that call nothing or that kept code reads. Its actions (`fg.project`, `p.run`,
+    `job.wait`) are blanked, keeping line numbers, so a worker never runs the script again."""
+    body = ast.parse(source).body
+    kept = [isinstance(n, _DEFINES) for n in body]
+    targets = [{t.id for t in ast.walk(n) if isinstance(t, ast.Name) and isinstance(t.ctx, ast.Store)}
+               if isinstance(n, ast.Assign | ast.AnnAssign) and n.value is not None else set() for n in body]  # fmt: skip
+    pure = [bool(t) and not any(isinstance(c, ast.Call) for c in ast.walk(n)) for n, t in zip(body, targets)]
+    while True:
+        read = {x.id for n, k in zip(body, kept) if k for x in ast.walk(n) if isinstance(x, ast.Name)}
+        more = [not k and (p or bool(t & read)) for k, p, t in zip(kept, pure, targets)]
+        if not any(more):
+            break
+        kept = [k or m for k, m in zip(kept, more)]
+    lines = source.decode().splitlines(keepends=True)
+    for n, k in zip(body, kept):
+        start = min([n.lineno, *(d.lineno for d in getattr(n, "decorator_list", []))])
+        if not k:
+            lines[start - 1 : n.end_lineno] = ["\n"] * (n.end_lineno - start + 1)
+    return "".join(lines).encode()
 
 
 def git_state() -> tuple[str | None, str | None]:

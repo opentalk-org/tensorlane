@@ -51,3 +51,35 @@ async fn compaction_folds_live_rows_and_newest_cells() -> Result<()> {
     assert!(!worth(&files) && worth(&vec![files[1].clone(); FOLD + 1]));
     Ok(())
 }
+
+#[test]
+fn compaction_plan_folds_runs_and_sizes_fragments() {
+    let file = |id: u64, fragment: u64, rows: u64, size: u64, column: Option<&str>| File {
+        table_id: fg_model::ids::TableId(1),
+        id: FileId(id),
+        fragment: FileId(fragment),
+        column_name: column.map(String::from),
+        op_key: None,
+        value_type: None,
+        version: 1,
+        rows,
+        tail_start: 0,
+        tail_end: 0,
+        size,
+        retired: None,
+        extra: "[]".into(),
+    };
+    let ids = |groups: Vec<Vec<FileId>>| -> Vec<Vec<u64>> {
+        groups.iter().map(|g| g.iter().map(|f| f.0).collect()).collect()
+    };
+    // Three fragments of 1M rows: two fill a 2M target; the third alone is not worth rewriting.
+    let mut files: Vec<File> = (1..=3).map(|i| file(i, i, 1_000_000, 1 << 20, None)).collect();
+    assert_eq!(ids(plan(&files, 0)), [vec![1, 2]]);
+    assert_eq!(ids(plan(&files, 300_000)), [vec![1, 2, 3]], "past 200 kB of manifest the target is 4M");
+    // A fragment with more than 8 runs on a column is folded alone.
+    files.extend((10..=18).map(|i| file(i, 3, 1_000_000, 1 << 10, Some("y"))));
+    assert_eq!(ids(plan(&files, 0)), [vec![1, 2], vec![3]]);
+    // A group stays under the 256 MiB estimate of its files.
+    let big: Vec<File> = (1..=4).map(|i| file(i, i, 1000, 100 << 20, None)).collect();
+    assert_eq!(ids(plan(&big, 0)), [vec![1, 2], vec![3, 4]]);
+}

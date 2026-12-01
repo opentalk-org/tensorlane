@@ -12,7 +12,7 @@
 extern crate fg_deps_dylib;
 
 mod admin;
-pub use admin::sealing_key;
+pub use admin::{seal_key_file, sealing_key};
 pub mod blocks;
 mod chains;
 mod control;
@@ -225,11 +225,9 @@ async fn watch(s: Weak<Shared>) {
     loop {
         tick.tick().await;
         let Some(s) = s.upgrade().filter(|s| !s.closed.load(Relaxed)) else { return };
-        let (lost, quiet) = s.fleet.lock().unwrap().silence(Instant::now(), s.config.lease_ttl);
-        let rows: Vec<_> = quiet.iter().map(|h| server::node_row(h, false)).collect();
-        if !rows.is_empty() {
-            let _ = s.catalog.put(&rows).await;
-        }
+        let lost = s.fleet.lock().unwrap().silence(Instant::now(), s.config.lease_ttl);
+        // Fails only with the catalog; the next beat writes the stale rows again.
+        let _ = server::list_nodes(&s).await;
         for g in &lost {
             s.fence(*g, fence::Why::Lost).await;
         }

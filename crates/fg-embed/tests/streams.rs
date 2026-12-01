@@ -174,7 +174,7 @@ async fn early_cutoff_keeps_later_links_and_their_rows() {
     let (before, after) = edit_d(&e, "count").await;
     // Link 1 recomputes to the same state digest (2 more rows read), so link 2 hits again.
     assert_eq!(changed(&before, &after, 3), [2, 3], "only link 1 ran again");
-    assert_eq!(changed(&before, &after, 3), [3], "later links keep their rows");
+    assert_eq!(changed(&before, &after, 2), [3], "later links keep their rows; only d's y changed");
 }
 #[tokio::test]
 async fn parent_call_key_change_aborts_expansion_only_then() {

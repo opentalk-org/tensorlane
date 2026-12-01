@@ -214,11 +214,13 @@ fn writers(g: &GraphSpec, facts: &Facts) -> Result<(), PlanError> {
         }
     }
     for (table, srcs) in &sources {
-        let mut types: BTreeMap<&str, &str> = BTreeMap::new();
-        let cols = srcs.iter().flat_map(|s| facts.schemas.get(*s)).flatten();
-        for (c, t) in cols {
-            if *types.entry(c).or_insert(t) != t.as_str() {
-                return Err(PlanError::WriterTypes { table: table.to_string(), column: c.clone() });
+        let mut types: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+        let cols = srcs.iter().flat_map(|s| facts.schemas.get(*s).into_iter().flatten().map(move |c| (s, c)));
+        for (s, (c, t)) in cols {
+            let (first, ty) = *types.entry(c).or_insert((s, t));
+            if ty != t.as_str() {
+                let (table, column, writers) = (table.to_string(), c.clone(), format!("{first} and {s}"));
+                return Err(PlanError::WriterTypes { table, column, writers });
             }
         }
     }

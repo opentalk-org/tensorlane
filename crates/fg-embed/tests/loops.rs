@@ -70,12 +70,13 @@ async fn run_loop(test: &str) -> (Embed, Catalog, String, TempStore) {
 #[tokio::test]
 async fn loop_parts_commit_in_one_round_across_tables() {
     let (p, _, job, _s) = run_loop("loop_parts_commit_in_one_round_across_tables").await;
-    let q = format!(
-        "SELECT CAST(count(*) AS VARCHAR) FROM fg.versions a JOIN fg.versions b ON a.committed = b.committed \
-         WHERE a.job = '{job}' AND a.table_name = 'policy' AND b.table_name = 'samples'"
-    );
-    let n = p.sql(&q).await.unwrap()[0].column(0).as_string::<i32>().value(0).to_owned();
-    assert_ne!(n, "0", "mutually dependent parts of the two tables commit in the same round");
+    let q = format!("SELECT table_name, CAST(committed AS VARCHAR) FROM fg.versions WHERE job = '{job}'");
+    let b = &p.sql(&q).await.unwrap()[0];
+    let rows: Vec<(&str, &str)> = (0..b.num_rows())
+        .map(|i| (b.column(0).as_string::<i32>().value(i), b.column(1).as_string::<i32>().value(i)))
+        .collect();
+    let both = rows.iter().any(|(t, c)| *t == "policy" && rows.contains(&("samples", c)));
+    assert!(both, "mutually dependent parts of the two tables commit in the same round: {rows:?}");
 }
 #[tokio::test]
 async fn arrival_order_link_records_one_range_per_producer() {

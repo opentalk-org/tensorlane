@@ -128,7 +128,6 @@ async fn server(m: &ArgMatches) -> Result<()> {
         lease_ttl: beat * 3,
     };
     let c = fg_coordinator::Coordinator::open(config.store, config.catalog, c_config).await?;
-    c.set_key(fg_coordinator::sealing_key(&home().join(".fieldgraph").join("server"))?)?;
     let listen = std::env::var("FG_LISTEN").unwrap_or_else(|_| LISTEN.into());
     let (host, port) =
         listen.rsplit_once(':').ok_or_else(|| Error::Invalid(format!("FG_LISTEN {listen}")))?;
@@ -147,6 +146,7 @@ async fn server(m: &ArgMatches) -> Result<()> {
     let lease = std::sync::Arc::new(fg_store::lease::acquire(&owned, holder, force).await?);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
             let seq = cat.reserve("snapshots", 1).await.map(|r| r.start);

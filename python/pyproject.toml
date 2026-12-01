@@ -9,7 +9,15 @@ requires-python = ">=3.11.4"
 dependencies = ["pyarrow>=18", "numpy>=2", "blake3>=1"]
 
 [dependency-groups]
-dev = ["pytest>=8", "pytest-xdist>=3", "ruff>=0.8", "moto[server]>=5"]
+dev = ["pytest>=8", "pytest-xdist>=3", "ruff>=0.8", "moto[server]>=5", "torch>=2.4"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }  # tests/test_ranks.py: gloo all-reduce, no CUDA needed
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [tool.maturin]
 manifest-path = "../crates/fg-py/Cargo.toml"

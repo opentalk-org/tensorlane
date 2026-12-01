@@ -180,9 +180,9 @@ pub(crate) fn node_row(h: &fg_model::wire::Hello, alive: bool) -> fg_model::flee
 fn worker_rows(
     n: &mut crate::leases::NodeRef,
     defs: &[fg_model::rpc::WorkerDef],
-    now: Vec<fg_model::wire::WorkerState>,
+    now: &[fg_model::wire::WorkerState],
 ) -> Vec<fg_model::fleet::Worker> {
-    if now == n.workers {
+    if now == n.workers.as_slice() {
         return vec![];
     }
     let node = n.hello.as_ref().map_or_else(String::new, |h| h.node.clone());
@@ -213,8 +213,21 @@ fn worker_rows(
     let gone = n.workers.iter().filter(|w| !now.iter().any(|x| x.process == w.process));
     let mut rows: Vec<_> = gone.map(|w| row(w, false)).collect();
     rows.extend(now.iter().filter(|w| !n.workers.contains(w)).map(|w| row(w, w.alive)));
-    n.workers = now;
     rows
+}
+
+/// Writes the stale `fg.nodes` rows (`Fleet::unlisted`), marking each listed once it lands.
+pub(crate) async fn list_nodes(s: &Shared) -> fg_model::Result<()> {
+    let stale = s.fleet.lock().unwrap().unlisted();
+    if stale.is_empty() {
+        return Ok(());
+    }
+    s.catalog.put(&stale.iter().map(|(_, h, alive)| node_row(h, *alive)).collect::<Vec<_>>()).await?;
+    let mut f = s.fleet.lock().unwrap();
+    for (id, _, alive) in stale {
+        f.nodes.get_mut(&id).into_iter().filter(|n| n.silent != alive).for_each(|n| n.listed = alive);
+    }
+    Ok(())
 }
 
 /// A node's `node` stream: `Hello` → `Welcome`, then beats.
@@ -227,7 +240,7 @@ async fn hello(s: &Arc<Shared>, node: u64, stream: Stream) {
                     return stream.fail(&format!("recording node {name}: {e}")).await;
                 }
                 if let Some(n) = s.fleet.lock().unwrap().nodes.get_mut(&node) {
-                    n.hello = Some(h);
+                    (n.hello, n.listed) = (Some(h), true);
                 }
                 let ms = |d: std::time::Duration| d.as_millis() as u64;
                 let welcome = Welcome {
@@ -248,23 +261,22 @@ async fn hello(s: &Arc<Shared>, node: u64, stream: Stream) {
                 }
             }
             Msg::Beat(beat) => {
-                let (idle, rows, back) = {
+                let (idle, rows) = {
                     let mut f = s.fleet.lock().unwrap();
                     let defs = f.nodes.get(&node).map(|n| n.defs(&f.leases)).unwrap_or_default();
                     match f.nodes.get_mut(&node) {
                         Some(n) => {
-                            let back = n.hello.clone().filter(|_| n.silent);
                             (n.seen, n.load, n.silent) = (std::time::Instant::now(), beat.load, false);
-                            (n.leases.is_empty() && !n.draining, worker_rows(n, &defs, beat.workers), back)
+                            (n.leases.is_empty() && !n.draining, worker_rows(n, &defs, &beat.workers))
                         }
-                        None => (false, vec![], None),
+                        None => (false, vec![]),
                     }
                 };
-                if let Some(h) = back {
-                    let _ = s.catalog.put(&[node_row(&h, true)]).await;
-                }
-                if !rows.is_empty() {
-                    let _ = s.catalog.put(&rows).await;
+                // A failed write leaves the fleet's record unchanged: the next beat writes it again.
+                let _ = list_nodes(s).await;
+                if !rows.is_empty() && s.catalog.put(&rows).await.is_ok() {
+                    let mut f = s.fleet.lock().unwrap();
+                    f.nodes.get_mut(&node).into_iter().for_each(|n| n.workers = beat.workers.clone());
                 }
                 // An idle node takes work from the largest lease.
                 if idle {

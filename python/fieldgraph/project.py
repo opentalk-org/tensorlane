@@ -4,6 +4,7 @@ into the native runtime (`fieldgraph._native`, loaded on first use) per operatio
 import functools
 import inspect
 import json
+import os
 import pathlib
 import re
 import socket
@@ -69,6 +70,9 @@ class Project:
         from fieldgraph import _native
 
         if self._cluster:
+            ca = os.environ.get("FG_CA") or str(pathlib.Path.home() / ".fieldgraph" / "ca.pem")
+            if not os.path.exists(ca):
+                raise FileNotFoundError(f"cluster CA {ca} (FG_CA or ~/.fieldgraph/ca.pem)")
             return _native.Client(self.name, self._cluster, self._store)
         return _native.Runtime(self.name, self._store)
 
@@ -95,7 +99,9 @@ class Project:
         _placement(store, index, doc)
         if isinstance(source, Value) or not isinstance(disk_cache, bool | None):
             raise TypeError("a table source is rows, a Table, a Column or None; disk_cache is a bool")
-        t = self._tables[name] = Table(self, name=name, editable=not isinstance(source, Table | Column))
+        t = self._tables.get(name)
+        if t is None or not (t._writers and (source is None or isinstance(source, Table | Column))):
+            t = self._tables[name] = Table(self, name=name, editable=not isinstance(source, Table | Column))
         options = {"store": store, "index": list(index), "doc": doc, "disk_cache": disk_cache}
         if isinstance(source, Table | Column):
             src, column = ir.source(source)

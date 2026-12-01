@@ -143,7 +143,7 @@ fn spec(retries: u32, refresh: bool) -> Spec {
 #[derive(Default)]
 struct Reduce(Worker, std::sync::atomic::AtomicUsize);
 impl Host for Reduce {
-    fn call(&self, call: Call) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
+    fn call(&self, _: Call) -> BoxFuture<'_, Result<Box<dyn Reply>>> {
         let end = |m| matches!(m, Msg::Input(i) if i.end);
         let pass = Ok(Some(Msg::Pass(Pass { param: "xs".into() })));
         Box::pin(std::future::ready(fake(
@@ -202,12 +202,13 @@ async fn range_driver_closes_links_and_restarts_after_one() {
     assert_eq!(w.0.lock().unwrap()[1].args.column(1).as_binary::<i64>().value(0), 4i64.to_le_bytes());
     // A later run from link 0 over the same rows hits every stored link (the first one too)
     // without a call; with `refresh` it recomputes link 0 to the same state, then the rest hit.
-    for refresh in [false, true] {
+    // Fed in one batch, each stored link reads only the rows up to its spans.
+    for (refresh, chunk) in [(false, 1), (true, 1), (false, 6)] {
         let (w, from_0) = (
             Arc::new(Worker::default()),
             Start { call_key: Key([1; 16]), block: 7, from: 0, links: links.clone() },
         );
-        let again = run(&w, from_0, 1, (1, HOLD, refresh)).await;
+        let again = run(&w, from_0, 1, (chunk, HOLD, refresh)).await;
         assert_eq!((again.links().len(), w.0.lock().unwrap().len()), (refresh as usize, refresh as usize));
         assert_eq!(again.outs("Void").len(), refresh as usize * 2, "stored link 0's rows go only on refresh");
         assert!(again.outs("Chain")[0].contains("Returned"));

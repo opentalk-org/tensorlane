@@ -32,7 +32,7 @@ CASES = [  # value, Arrow type
     (1, pa.int64()), (1.5, pa.float64()), ("s", pa.string()), (True, pa.bool_()), (b"\x00x", pa.binary()),
     (None, pa.null()), (dt.datetime(2024, 1, 2, 3, tzinfo=dt.UTC), pa.timestamp("us", tz="UTC")),
     (dt.date(2024, 1, 2), pa.date32()), ([1, 2], pa.list_(pa.int64())),
-    ({"a": 1, "b": 2}, pa.map_(pa.string(), pa.int64())), (Outer("o", Inner(0.5), ["t"]), None),
+    ({"a": 1, "b": 2}, pa.map_(pa.string(), pa.int64())), ({}, pa.map_(pa.string(), pa.null())), (Outer("o", Inner(0.5), ["t"]), None),
     (np.arange(6).reshape(2, 3), TENSOR), (pa.scalar(7, pa.int8()), pa.int8()), (Path(__file__), codec.BLOB),
 ]
 # fmt: on

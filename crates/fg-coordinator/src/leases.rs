@@ -37,7 +37,10 @@ pub(crate) struct NodeRef {
     pub(crate) draining: bool,
     /// No Beat for the lease TTL: its leases were fenced, and it gets none until it beats again.
     pub(crate) silent: bool,
-    /// The workers of its last Beat that changed `fg.workers`.
+    /// Whether `fg.nodes` shows it alive: a failed write leaves it unequal to `!silent`, and the
+    /// next beat writes it again.
+    pub(crate) listed: bool,
+    /// The workers `fg.workers` shows: set only once their rows land.
     pub(crate) workers: Vec<fg_model::wire::WorkerState>,
 }
 
@@ -107,6 +110,7 @@ impl Fleet {
             load: NodeLoad::default(),
             draining: false,
             silent: false,
+            listed: false,
             workers: vec![],
         };
         self.nodes.insert(self.next, node);
@@ -225,16 +229,21 @@ impl Fleet {
 
     /// Marks silent the nodes that said Hello and have not beaten for `ttl`, and takes their
     /// leases: the gens to fence, and the silenced nodes' Hellos.
-    pub(crate) fn silence(&mut self, now: Instant, ttl: std::time::Duration) -> (Vec<GenId>, Vec<Hello>) {
+    pub(crate) fn silence(&mut self, now: Instant, ttl: std::time::Duration) -> Vec<GenId> {
         let quiet =
             |n: &&mut NodeRef| !n.silent && n.hello.is_some() && now.saturating_duration_since(n.seen) > ttl;
-        let (mut gens, mut hellos) = (vec![], vec![]);
+        let mut gens = vec![];
         for n in self.nodes.values_mut().filter(quiet) {
             n.silent = true;
             gens.extend(std::mem::take(&mut n.leases));
-            hellos.extend(n.hello.clone());
         }
-        (gens, hellos)
+        gens
+    }
+
+    /// The nodes whose `fg.nodes` row is stale: `(node, hello, alive)`.
+    pub(crate) fn unlisted(&self) -> Vec<(u64, Hello, bool)> {
+        let stale = self.nodes.iter().filter(|(_, n)| n.listed == n.silent);
+        stale.filter_map(|(id, n)| Some((*id, n.hello.clone()?, !n.silent))).collect()
     }
 
     pub(crate) fn publish(&mut self, id: StreamId, stream: Arc<Stream>) {

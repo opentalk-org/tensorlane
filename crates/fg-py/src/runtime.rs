@@ -76,8 +76,8 @@ impl Runtime {
         blobs: &Bound<PyDict>,
         options: &Bound<PyDict>,
     ) -> PyResult<()> {
-        let _ = blobs;
-        self.done(py, Rpc::Define { table: name, options: table_options(options)? }, vec![rows.0])
+        let rows = [vec![rows.0], crate::blob_rows(Some(blobs))?].concat();
+        self.done(py, Rpc::Define { table: name, options: table_options(options)? }, rows)
     }
 
     fn define_writer(
@@ -103,8 +103,8 @@ impl Runtime {
         rows: PyArrowType<RecordBatch>,
         blobs: &Bound<PyDict>,
     ) -> PyResult<()> {
-        let _ = blobs;
-        self.done(py, Rpc::Append { table: name }, vec![rows.0])
+        let rows = [vec![rows.0], crate::blob_rows(Some(blobs))?].concat();
+        self.done(py, Rpc::Append { table: name }, rows)
     }
 
     fn update(
@@ -115,8 +115,8 @@ impl Runtime {
         row: PyArrowType<RecordBatch>,
         blobs: &Bound<PyDict>,
     ) -> PyResult<()> {
-        let _ = blobs;
-        self.done(py, Rpc::Update { table: name, id: row_id }, vec![row.0])
+        let rows = [vec![row.0], crate::blob_rows(Some(blobs))?].concat();
+        self.done(py, Rpc::Update { table: name, id: row_id }, rows)
     }
 
     fn delete(&self, py: Python<'_>, name: String, row_id: String) -> PyResult<()> {

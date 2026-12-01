@@ -66,13 +66,17 @@ def home(tmp_path, monkeypatch) -> Path:
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_CACHE_HOME", str(home / ".cache"))
     monkeypatch.setenv("UV_CACHE_DIR", UV_CACHE)
+    monkeypatch.setenv("PATH", f"{Path(FG).parent}{os.pathsep}{os.environ['PATH']}")  # the `fg` under test
     for name in LOCATION_VARS:
         monkeypatch.delenv(name, raising=False)
     return home
 
 
 @pytest.fixture
-def store(tmp_path) -> Path:
+def store(request, tmp_path) -> Path:
+    """The project's store root: the cluster's in cluster mode."""
+    if getattr(getattr(request.node, "callspec", None), "params", {}).get("mode") == "cluster":
+        return Path(request.getfixturevalue("cluster").store)
     return tmp_path / "store"
 
 
@@ -98,16 +102,15 @@ class Cluster:
         return {**os.environ, **base, **extra}
 
     def server(self, *flags: str) -> None:
-        """Starts `fg server`; its later stderr lines collect in `self.log`."""
         env = self.env("server", FG_LISTEN="127.0.0.1:0")
         cmd = [FG, "server", "--store", self.store, *flags]
         proc = subprocess.Popen(cmd, env=env, stderr=subprocess.PIPE, text=True)
-        self.procs["server"], self.log = proc, []
+        self.procs["server"] = proc
         line = within(proc.stderr.readline, deadline=20)
         found = re.search(r"clients on (\S+), nodes on (\S+)", line)
         assert found, f"fg server said {line!r}"
         self.clients, self.nodes = found.groups()
-        threading.Thread(target=lambda: self.log.extend(proc.stderr), daemon=True).start()
+        threading.Thread(target=proc.stderr.read, daemon=True).start()
 
     def start(self, name: str) -> subprocess.Popen:
         proc = subprocess.Popen([FG, "node", "--connect", self.nodes], env=self.env(name))

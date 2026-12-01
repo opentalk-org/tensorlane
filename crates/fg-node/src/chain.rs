@@ -7,7 +7,8 @@
 //! `[last input pos] ++ [bucket, i]` for `by=`), names them `<call key>/<pos>` and stamps them `H(link_{k-1}, running input
 //! digest, i)`. It closes only at a checkpoint, at the end of a pass or input, or at return.
 //! Closing link k replaces the stored link k: its rows are voided. When the closed state digest
-//! equals the one the stored link k+1 started from, that link is a cutoff candidate: if the reads
+//! (or, before a call, the start state) equals the one the stored link k+1 (or k) started from,
+//! that link is a cutoff candidate: if the reads
 //! that follow hash to its input digest, it hits and keeps its rows (early cutoff; never `by=`).
 
 pub(crate) use crate::bucket::{Event, Out, Sink, Spec, Stream, ipc, state};

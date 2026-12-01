@@ -261,3 +261,52 @@ async fn a_follow_run_leases_with_follow_and_limit() {
     assert!(l.options.follow && l.options.limit == Some(5), "{:?}", l.options);
     drop((stream, job));
 }
+
+/// Runs `sql` on the catalog file of `s` (a second connection, as a fault or a probe).
+async fn on_catalog(s: &fg_testkit::TempStore, sql: &str) -> Vec<i64> {
+    use sqlx::Connection;
+    let url = format!("sqlite:{}", s.dir.path().join("c.sqlite").display());
+    let mut db = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_owned())).fetch_all(&mut db).await.unwrap()
+}
+
+/// Makes every write to catalog table `t` fail until its trigger `no_{t}` is dropped.
+fn break_sql(t: &str) -> String {
+    format!("CREATE TRIGGER no_{t} BEFORE INSERT ON {t} BEGIN SELECT RAISE(ABORT, 'injected'); END")
+}
+
+#[tokio::test]
+async fn a_failed_write_of_fg_nodes_is_retried_until_it_lands() {
+    // R3-4: the fleet marked the node silent; a failed put must not leave `fg.nodes` alive for good.
+    let (c, s) = coordinator().await;
+    let n = node(&c).await;
+    let _a = hello(&n, "a", false).await;
+    on_catalog(&s, &break_sql("nodes")).await;
+    let silent = async || c.0.fleet.lock().unwrap().nodes.values().any(|n| n.silent);
+    fg_testkit::eventually(Duration::from_secs(5), silent).await;
+    assert_eq!(on_catalog(&s, "SELECT alive FROM nodes WHERE id = 'a'").await, [1], "the put failed");
+    on_catalog(&s, "DROP TRIGGER no_nodes").await;
+    let gone = async || on_catalog(&s, "SELECT alive FROM nodes WHERE id = 'a'").await == [0];
+    fg_testkit::eventually(Duration::from_secs(5), gone).await;
+}
+
+#[tokio::test]
+async fn a_failed_write_of_fg_workers_is_retried_on_the_next_beat() {
+    // R2-3: the fleet must not count workers as recorded before their rows land.
+    let (c, s) = coordinator().await;
+    let n = node(&c).await;
+    let a = hello(&n, "a", false).await;
+    on_catalog(&s, &break_sql("workers")).await;
+    let w = fg_model::lease::WorkerState { name: "w".into(), process: 7, alive: true, status: "idle".into() };
+    let load = fg_model::lease::NodeLoad { cpu: 3.0, ..Default::default() };
+    let beat = || Msg::Beat(fg_model::lease::Beat { workers: vec![w.clone()], load, ..Default::default() });
+    a.send(beat()).await.unwrap();
+    let seen = async || c.0.fleet.lock().unwrap().nodes.values().any(|n| n.load.cpu == 3.0);
+    fg_testkit::eventually(Duration::from_secs(5), seen).await;
+    on_catalog(&s, "DROP TRIGGER no_workers").await;
+    let listed = async || {
+        a.send(beat()).await.unwrap();
+        on_catalog(&s, "SELECT count(*) FROM workers WHERE process = 7").await == [1]
+    };
+    fg_testkit::eventually(Duration::from_secs(5), listed).await;
+}

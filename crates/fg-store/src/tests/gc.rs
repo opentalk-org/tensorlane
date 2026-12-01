@@ -147,3 +147,43 @@ async fn a_pack_reused_during_a_sweep_survives_it() -> Result<()> {
     assert_eq!(store.head(&crate::blobs::pack_path(FileId(1))).await?, None, "pack 1 goes later");
     Ok(())
 }
+
+#[test]
+fn gc_eligibility_table() {
+    use fg_model::record::Time;
+    use fg_model::record::VersionKind;
+    let t = TableId(1);
+    let v = |version: u64, job: Option<u64>, at: i64| Version {
+        table_id: t,
+        version,
+        job: job.map(JobId),
+        committed: Time(at),
+        rows: 0,
+        lance: 0,
+        kind: VersionKind::Job,
+        round: None,
+    };
+    // Versions 1..=5 committed at 10, 20, ... 50; version 2 by job 7.
+    let versions: Vec<Version> = (1..=5).map(|i| v(i, (i == 2).then_some(7), i as i64 * 10)).collect();
+    let plan = |before: u64, pinned: Vec<u64>, reading: Vec<u64>| GcPlan {
+        before,
+        pinned: pinned.into_iter().map(JobId).collect(),
+        reading: reading.into_iter().map(|r| (t, r)).collect(),
+        ..Default::default()
+    };
+    let cases: [(&str, GcPlan, &[u64]); 6] = [
+        ("retention keeps versions at or after `before`", plan(30, vec![], vec![]), &[1, 2]),
+        ("a pinned job's versions stay", plan(30, vec![7], vec![]), &[1]),
+        ("versions a running job, cursor or open lease reads stay", plan(30, vec![], vec![1]), &[2]),
+        ("the latest stays even past retention", plan(100, vec![], vec![]), &[1, 2, 3, 4]),
+        ("FG_RETENTION=0 or a target table: no age window", plan(51, vec![], vec![4]), &[1, 2, 3]),
+        (
+            "another table's readers do not count",
+            GcPlan { reading: vec![(TableId(2), 1)], ..plan(30, vec![], vec![]) },
+            &[1, 2],
+        ),
+    ];
+    for (what, plan, want) in cases {
+        assert_eq!(removable(t, &versions, &plan), want, "{what}");
+    }
+}

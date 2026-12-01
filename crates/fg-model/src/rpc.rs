@@ -8,6 +8,10 @@ use crate::record::JobState;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
+/// Schema metadata key that marks a request batch of blobs (`hash` utf8, `bytes` large_binary):
+/// the files a run's bundle or an edit's `Path` values name, sent apart from the edit's rows.
+pub const BLOBS: &str = "fg.blobs";
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub enum Rpc {
     Define { table: String, options: TableOptions },

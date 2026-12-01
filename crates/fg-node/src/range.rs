@@ -3,10 +3,10 @@
 //!
 //! The call starts at the decision's link with the state before it. Rows go to the worker as
 //! `Input` once it opens a pass. Each `Checkpoint` closes a link, the call's end closes the last
-//! one. After a closed link whose state digest matches the stored next link, the call stops:
-//! inputs are only hashed until that link's spans are read, and it hits (the chain moves on,
-//! keeping its rows) or misses (the call restarts from the last state and the held rows of the
-//! open link are sent again). A crash, OOM or error restarts after the last closed link the same
+//! one. At the start or after a closed link, at the state the stored next link starts from (not
+//! with `refresh=`), the call stops: inputs are only hashed until that link's spans are read, and
+//! it hits (the chain moves on, keeping its rows) or misses (the call restarts from the last
+//! state and the held rows of the open link are sent again). A crash, OOM or error restarts after the last closed link the same
 //! way; OOM twice in one link, or more errors than `retries`, fails the call. A failed call keeps
 //! its closed links; its open tail is voided. A restart past `HOLD` bytes of held rows reads the
 //! rows after the last link again from the store (`Host::rescan`), and so does each later pass
@@ -38,8 +38,11 @@ struct Run {
     replies: mpsc::Receiver<Result<Option<Msg>>>,
     /// Inputs whose pass the worker opened, with its number.
     passes: BTreeMap<u32, u32>,
-    /// Events sent but not yet consumed by the worker, and rows consumed per input.
+    /// Events sent but not yet consumed by the worker (`keep`: `bytes` of them, and the inputs
+    /// past the hold), and rows consumed per input.
     sent: VecDeque<Event>,
+    bytes: usize,
+    over: BTreeMap<u32, pass::Over>,
     taken: BTreeMap<u32, u64>,
     /// The worker's last `read` report (R6): what it consumed when it returns.
     read: Vec<u64>,
@@ -137,7 +140,7 @@ impl Range {
         self.next(ev, sink).await
     }
 
-    async fn next(&mut self, ev: Event, sink: &mut dyn Sink) -> Result<()> {
+    pub(super) async fn next(&mut self, ev: Event, sink: &mut dyn Sink) -> Result<()> {
         match (&self.cutoff, self.status) {
             (Some(_), _) => self.check(ev, sink).await,
             (None, ChainStatus::Open) => self.send(ev, sink).await,
@@ -157,9 +160,7 @@ impl Range {
         let Some(run) = &self.run else { return Ok(()) };
         let (call, pass, param) =
             (run.call.clone(), run.passes[&input], self.spec.streams[input as usize].param.clone());
-        if let Some(run) = &mut self.run {
-            run.sent.push_back(ev.clone());
-        }
+        self.keep(&ev)?;
         let (end, body) = match ev {
             Event::Rows { batch, .. } => (false, batch),
             Event::End { .. } => (true, RecordBatch::new_empty(Arc::new(Schema::empty()))),
@@ -170,29 +171,8 @@ impl Range {
         }
     }
 
-    /// Reads `ev` into a stored link under a cutoff check; decides once its spans are read.
-    async fn check(&mut self, ev: Event, sink: &mut dyn Sink) -> Result<()> {
-        let c = self.cutoff.clone().expect("checking a cutoff");
-        match &ev {
-            Event::Rows { input, batch, .. } => {
-                let past = |r: &fg_model::part::ReadSpan| r.producer == *input && r.hi.is_some() && !r.end;
-                let first = crate::chain::positions(batch)?.into_iter().next();
-                if c.reads.iter().filter(|r| past(r)).any(|r| first.as_ref() > r.hi.as_ref()) {
-                    self.decide(sink).await?;
-                    return Box::pin(self.next(ev, sink)).await;
-                }
-                self.chain.read(*input, batch)?;
-            }
-            Event::End { input } => self.chain.end(*input),
-        }
-        match self.chain.covers(&c) || matches!(ev, Event::End { .. }) {
-            true => self.decide(sink).await,
-            false => Ok(()),
-        }
-    }
-
     /// Ends a cutoff check: a hit moves the chain on, a miss restarts from the last state.
-    async fn decide(&mut self, sink: &mut dyn Sink) -> Result<()> {
+    pub(super) async fn decide(&mut self, sink: &mut dyn Sink) -> Result<()> {
         let c = self.cutoff.take().expect("checking a cutoff");
         let Ok(next) = self.chain.check(&c) else { return self.restart(sink).await };
         (self.cutoff, self.held) = (next, Some((VecDeque::new(), 0)));
@@ -228,7 +208,8 @@ impl Range {
             }
         });
         let (sent, taken, read, tasks) = (VecDeque::new(), BTreeMap::new(), vec![], vec![]);
-        self.run = Some(Run { call, replies, passes: BTreeMap::new(), sent, taken, read, weak, tasks });
+        let (passes, bytes, over) = (BTreeMap::new(), 0, BTreeMap::new());
+        self.run = Some(Run { call, replies, passes, sent, bytes, over, taken, read, weak, tasks });
         Ok(())
     }
 
@@ -260,10 +241,10 @@ impl Range {
             Ok(Some(Msg::Pass(p))) => {
                 let i = self.spec.streams.iter().position(|s| s.param == p.param);
                 let i = i.ok_or_else(|| Error::Invalid(format!("no stream parameter {}", p.param)))? as u32;
-                self.pass(i)?;
+                self.pass(i).await?;
             }
             Ok(Some(Msg::Yield(y))) => {
-                self.consume(Some(y.read))?;
+                self.consume(Some(y.read)).await?;
                 let pass = self.run.as_ref().and_then(|r| r.passes.get(&0).copied()).unwrap_or(0);
                 let cursor = self.spec.streams.first().map(|s| (s.table.as_str(), pass));
                 let batch = self.chain.place(y.body, cursor)?;
@@ -275,7 +256,7 @@ impl Range {
                     let read = |i: u32| c.read.get(i as usize).copied().unwrap_or(0);
                     self.mark = run.passes.iter().map(|(&i, &n)| (i, (n, read(i)))).collect();
                 }
-                self.consume(Some(c.read))?;
+                self.consume(Some(c.read)).await?;
                 let hash = sink.blob(state(&c.body)?).await?;
                 let closed = self.chain.close(Some(hash));
                 (self.ooms, self.attempts) = (0, 0);
@@ -302,7 +283,7 @@ impl Range {
             return Ok(());
         }
         let (body, read) = value.unzip();
-        self.consume(read)?;
+        self.consume(read).await?;
         if let (Some(body), Some(name)) = (body, self.spec.value.clone()) {
             let blob = sink.blob(ipc(&body)?).await?;
             let (op_key, call_key) = (self.spec.op.op_key, self.chain.call_key);
@@ -332,8 +313,12 @@ impl Range {
     async fn closed(&mut self, closed: Closed, sink: &mut dyn Sink) -> Result<()> {
         sink.put(Out::Link(closed.link));
         self.void(closed.voids, sink);
-        // Rows sent but not consumed belong to the next link: held for a replay.
-        let unread = self.run.as_ref().map(|r| r.sent.clone()).unwrap_or_default();
+        // Rows sent but not consumed belong to the next link: held for a replay. Past the hold
+        // they are read again from the store, and the call goes on without a cutoff check.
+        let Some(unread) = self.unread() else {
+            (self.cutoff, self.held) = (None, None);
+            return Ok(());
+        };
         let bytes = unread.iter().map(size).sum();
         (self.cutoff, self.held) = (closed.cutoff, Some((unread.clone(), bytes)));
         if self.cutoff.is_some() {

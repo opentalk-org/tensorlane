@@ -1,14 +1,17 @@
 //! The drivers of a lease besides the Cell driver and the chain drivers (`calls`): a stored
 //! view's and a writer's, and the worker slots of an op.
 
+use crate::cell::ADDR;
 use crate::engine::{Driver, Event, InputSpec, Lease, Node, Sink};
 use crate::spill::Spill;
 use crate::view::{View, ViewDriver};
 use crate::zset::df;
-use arrow_array::{Array, ArrayRef, ListArray, RecordBatch};
+use arrow_array::cast::AsArray;
+use arrow_array::types::UInt64Type;
+use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use fg_logic::ir::{LeaseIr, Name};
-use fg_model::ids::{Pos, TableId, pos_type};
+use fg_model::ids::{FileId, Pos, PosRange, TableId, pos_type};
 use fg_model::record::{File, Recipe};
 use fg_model::wire::{Mark, Msg};
 use fg_model::{Error, Result};
@@ -184,56 +187,141 @@ pub(crate) fn writer(lease: &Lease, ir: &LeaseIr) -> Result<Option<Box<dyn Drive
             return Err(Error::Invalid("column writers are not run by nodes yet".into()));
         }
         let head = lease.heads.iter().find(|h| &h.0 == source);
-        let source = head.ok_or_else(|| Error::Invalid(format!("the lease has no head of {source}")))?.1;
-        return Ok(Some(Box::new(Writer { source, rank: lease.blocks.start })));
+        let t = head.ok_or_else(|| Error::Invalid(format!("the lease has no head of {source}")))?.1;
+        let copy = !ir.graph.nodes.contains_key(&Name::Rows(source.clone()));
+        let output = lease.lance.iter().find(|l| l.0 == lease.table).map(|l| (lease.table, l.1));
+        let (name, rank) = (source.clone(), lease.blocks.start);
+        return Ok(Some(Box::new(Writer { source: t, name, rank, copy, output, sent: vec![] })));
     }
     Ok(None)
 }
 
-/// A writer copying table `source`: each row at `[rank] ++ its source _pos`, with the source's
-/// columns but `_rowaddr` and the `__fg_*` fields. The lease's block is the writer's rank.
+/// Writer `name` copying table `source`: each row at `[rank] ++ its source _pos`, with the
+/// source's columns but `_rowaddr` and the `__fg_*` fields, and `_source = name`. A copy of a
+/// stored table (`copy`, not an op's output) qualifies `_id` as `name/_id` and sets `_parent` to
+/// the source `_id`. The lease's block is the writer's rank. A source void voids the copies under
+/// `[rank]`: those sent in this lease (rows committed before it were voided at its start).
 struct Writer {
     source: TableId,
+    name: String,
     rank: i64,
+    copy: bool,
+    output: Option<(TableId, u64)>,
+    /// The rows this lease wrote: positions per file.
+    sent: Vec<(FileId, Vec<Pos>)>,
 }
 
 impl Writer {
+    /// Voids every row committed under `[rank]` before the first copy: each run copies its
+    /// source whole, so a redefined or edited source replaces the writer's rows.
+    async fn clear(&mut self, sink: &mut Sink) -> Result<()> {
+        if self.output.is_some() {
+            let all = vec![PosRange { lo: Pos(vec![self.rank]), hi: Some(Pos(vec![self.rank + 1])) }];
+            self.void(&all, sink).await?;
+            self.output = None;
+            sink.downstream(Msg::Void(all)).await;
+        }
+        Ok(())
+    }
+
     async fn on(&mut self, ev: Event, sink: &mut Sink) -> Result<()> {
+        self.clear(sink).await?;
         match ev.msg {
             Msg::Rows { batch, file } => {
                 sink.read(&[file]);
-                let rows = ranked(&batch, self.rank)?;
+                let rows = self.ranked(&batch)?;
                 if rows.num_rows() > 0 {
                     let file = sink.rows(&rows).await?;
+                    let list = rows.column_by_name("_pos").map(|c| c.as_any().downcast_ref::<ListArray>());
+                    if let Some(Some(list)) = list {
+                        self.sent.push((file, Pos::from_arrow(list)?));
+                    }
                     sink.downstream(Msg::Rows { batch: rows, file }).await;
                 }
             }
             Msg::Void(ranges) if ranges.is_empty() => {}
-            Msg::Void(_) => {
-                return Err(Error::Invalid("a writer does not copy its source's voids yet".into()));
+            Msg::Void(ranges) => {
+                let ranges: Vec<PosRange> = ranges.into_iter().map(|r| self.under(r)).collect();
+                self.void(&ranges, sink).await?;
+                sink.downstream(Msg::Void(ranges)).await;
             }
             msg => sink.downstream(msg).await,
         }
         Ok(())
     }
-}
 
-/// `batch`'s copied columns, `_pos` under prefix `[rank]`.
-fn ranked(batch: &RecordBatch, rank: i64) -> Result<RecordBatch> {
-    let schema = batch.schema();
-    let keep = |i: &usize| {
-        let name = schema.field(*i).name();
-        name != "_rowaddr" && !name.starts_with("__fg_")
-    };
-    let rows = batch.project(&(0..batch.num_columns()).filter(keep).collect::<Vec<_>>())?;
-    let Some(at) = rows.schema().index_of("_pos").ok() else { return Ok(rows) };
-    let list = rows.column(at).as_any().downcast_ref::<ListArray>();
-    let list = list.ok_or_else(|| Error::Invalid("_pos is not a position list".into()))?;
-    let pos: Vec<Pos> =
-        Pos::from_arrow(list)?.into_iter().map(|p| Pos([&[rank][..], &p.0].concat())).collect();
-    let mut columns: Vec<ArrayRef> = rows.columns().to_vec();
-    columns[at] = Arc::new(Pos::to_arrow(&pos));
-    Ok(RecordBatch::try_new(rows.schema(), columns)?)
+    /// Source range `r` under `[rank]`.
+    fn under(&self, r: PosRange) -> PosRange {
+        let prefixed = |p: Pos| Pos([&[self.rank][..], &p.0].concat());
+        let hi = r.hi.map(prefixed).unwrap_or(Pos(vec![self.rank + 1]));
+        PosRange { lo: prefixed(r.lo), hi: Some(hi) }
+    }
+
+    async fn void(&mut self, ranges: &[PosRange], sink: &mut Sink) -> Result<()> {
+        let within = |p: &Pos| ranges.iter().any(|r| r.contains(p));
+        for (file, pos) in &self.sent {
+            let gone: Vec<u32> = (0..pos.len() as u32).filter(|i| within(&pos[*i as usize])).collect();
+            if !gone.is_empty() {
+                sink.void(*file, gone);
+            }
+        }
+        let Some((t, v)) = self.output else { return Ok(()) };
+        for range in ranges {
+            let mut rows =
+                fg_store::tables::scan_after(&sink.store, t, v, Some(&range.lo), &[ADDR, "_pos"]).await?;
+            let mut gone: std::collections::BTreeMap<FileId, Vec<u32>> = Default::default();
+            'scan: while let Some(batch) = rows.next().await {
+                let batch = batch?;
+                let bad = || Error::Invalid("a scan without _rowaddr or _pos".into());
+                let addrs = batch.column_by_name(ADDR).ok_or_else(bad)?.as_primitive::<UInt64Type>().clone();
+                let pos = batch.column_by_name("_pos").ok_or_else(bad)?;
+                for (a, p) in addrs.values().iter().zip(Pos::from_arrow(pos.as_list::<i32>())?) {
+                    if !range.contains(&p) {
+                        break 'scan;
+                    }
+                    gone.entry(FileId(a >> 32)).or_default().push(*a as u32);
+                }
+            }
+            gone.into_iter().for_each(|(f, offsets)| sink.void(f, offsets));
+        }
+        Ok(())
+    }
+
+    /// `batch`'s copied columns, `_pos` under prefix `[rank]`, with `_source` (and for a copy,
+    /// `_id` qualified and `_parent`).
+    fn ranked(&self, batch: &RecordBatch) -> Result<RecordBatch> {
+        let schema = batch.schema();
+        let skip =
+            |n: &str| n == ADDR || n.starts_with("__fg_") || n == "_source" || (self.copy && n == "_parent");
+        let mut fields: Vec<Arc<Field>> = vec![];
+        let mut columns: Vec<ArrayRef> = vec![];
+        for (f, c) in schema.fields().iter().zip(batch.columns()).filter(|(f, _)| !skip(f.name())) {
+            let c = match f.name().as_str() {
+                "_pos" => {
+                    let list = c.as_any().downcast_ref::<ListArray>();
+                    let list = list.ok_or_else(|| Error::Invalid("_pos is not a position list".into()))?;
+                    let pos =
+                        Pos::from_arrow(list)?.into_iter().map(|p| Pos([&[self.rank][..], &p.0].concat()));
+                    Arc::new(Pos::to_arrow(&pos.collect::<Vec<_>>())) as ArrayRef
+                }
+                "_id" if self.copy => {
+                    fields.push(Arc::new(Field::new("_parent", DataType::Utf8, true)));
+                    columns.push(c.clone());
+                    let ids =
+                        c.as_string::<i32>().iter().map(|id| id.map(|id| format!("{}/{id}", self.name)));
+                    Arc::new(StringArray::from_iter(ids)) as ArrayRef
+                }
+                _ => c.clone(),
+            };
+            fields.push(f.clone());
+            columns.push(c);
+        }
+        let n = batch.num_rows();
+        fields.push(Arc::new(Field::new("_source", DataType::Utf8, true)));
+        columns.push(Arc::new(StringArray::from_iter_values(std::iter::repeat_n(&self.name, n))));
+        let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(n));
+        Ok(RecordBatch::try_new_with_options(Arc::new(Schema::new(fields)), columns, &options)?)
+    }
 }
 
 impl Driver for Writer {
@@ -246,8 +334,8 @@ impl Driver for Writer {
     fn round<'a>(&'a mut self, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(std::future::ready(Ok(())))
     }
-    fn finish<'a>(&'a mut self, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
-        Box::pin(std::future::ready(Ok(())))
+    fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.clear(sink))
     }
 }
 

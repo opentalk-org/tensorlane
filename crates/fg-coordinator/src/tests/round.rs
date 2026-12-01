@@ -83,3 +83,22 @@ fn id_join_fails_same_job_duplicates_and_upserts_across_jobs() {
     let same_round = ids(&[], &[(a, &id(1, 20)), (b, &id(1, 21))]);
     assert_eq!(same_round, Ids { defer: [1].into(), ..Ids::default() }, "upserts in the next round");
 }
+
+#[tokio::test]
+async fn a_round_validates_only_while_it_holds_its_tables() {
+    // R1-4: an edit holding `t` must not commit between a round's `_id` and type checks and its commit.
+    let (c, _store) = crate::leases::tests::coordinator().await;
+    let rpc = fg_model::wire::Rpc::Append { table: "t".into() };
+    let fg_model::wire::Reply::Write(w) = c.control(rpc, vec![]).await.unwrap().reply else { panic!() };
+    let edit = c.0.locks.lock([w.table]).await;
+    // A part with an `_id`, which validation looks up in the table.
+    let at = (Pos(vec![w.blocks.start, 0]), Row { file: FileId(w.ids.start), row: 0 });
+    let part = Part { generation: w.generation, table: w.table, seq: 1, ..Part::default() };
+    let pending = crate::intake::Pending { part, ids: vec![(Key([5; 16]), at)], probed: 0 };
+    assert!(c.0.publish(pending).is_ok());
+    // The round waits for `t` before it validates: it holds the table's lock entry, queued.
+    let waiting = async || c.0.locks.holders(w.table) == 3;
+    fg_testkit::eventually(Duration::from_secs(5), waiting).await;
+    assert!(c.0.intake.lock().unwrap().streams().next().is_none(), "the round took the part");
+    drop(edit);
+}

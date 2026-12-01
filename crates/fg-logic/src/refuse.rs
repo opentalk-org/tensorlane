@@ -38,8 +38,8 @@ pub enum PlanError {
     ResultOfRows { table: String, why: String },
     #[error("op {op} batches by cost column {column}, which its table does not have as a number")]
     UnknownCost { op: String, column: String },
-    #[error("the writers of {table} give column {column} different types")]
-    WriterTypes { table: String, column: String },
+    #[error("the writers {writers} of {table} give column {column} different types")]
+    WriterTypes { table: String, column: String, writers: String },
     #[error("table {table} copies itself through its writers")]
     SelfCopy { table: String },
     #[error("view {view} uses {what} over endless op output, which never completes")]

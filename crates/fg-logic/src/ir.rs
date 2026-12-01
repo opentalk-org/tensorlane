@@ -330,6 +330,15 @@ impl GraphSpec {
                 deps.push(n);
             }
         }
+        // A batch's cost column is computed before the op that packs by it.
+        if let Node::Column { op, .. } = node
+            && let Some(cost) = op.exec.batch.as_ref().and_then(|b| b.cost.clone())
+        {
+            let n = Name::Column { table: table.clone(), column: cost };
+            if self.nodes.contains_key(&n) && !deps.contains(&n) {
+                deps.push(n);
+            }
+        }
         deps
     }
 

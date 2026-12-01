@@ -42,7 +42,11 @@ fn later(what: &str, mvp: u8) -> Answer {
 }
 
 /// The rows of a request as one batch.
-fn one(rows: Vec<RecordBatch>) -> Result<RecordBatch> {
+/// An edit's rows, after storing the blobs its `Path` values name (the `rpc::BLOBS` batches).
+async fn edit_rows(s: &Shared, batches: Vec<RecordBatch>) -> Result<RecordBatch> {
+    let blobs = |b: &RecordBatch| b.schema().metadata().contains_key(fg_model::rpc::BLOBS);
+    let (blobs, rows): (Vec<_>, Vec<_>) = batches.into_iter().partition(blobs);
+    s.put_blobs(&blobs).await?;
     let first = rows.first().ok_or_else(|| Error::Invalid("the request has no rows".into()))?;
     Ok(concat_batches(&first.schema(), &rows)?)
 }
@@ -111,7 +115,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         Rpc::Define { table, .. } => {
             let t = s.catalog.table(&table, TableKind::Editable).await?;
             let _lock = s.locks.lock([t]).await;
-            crate::edits::define(&cx, &table, &one(batches)?).await?;
+            crate::edits::define(&cx, &table, &edit_rows(s, batches).await?).await?;
             s.facts.forget(t);
             rows(vec![])
         }
@@ -119,14 +123,14 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         Rpc::Append { table } => {
             let t = s.table(&table).await?;
             let _lock = s.locks.lock([t]).await;
-            crate::edits::append(&cx, &table, &one(batches)?).await?;
+            crate::edits::append(&cx, &table, &edit_rows(s, batches).await?).await?;
             s.facts.forget(t);
             rows(vec![])
         }
         Rpc::Update { table, id } => {
             let t = s.table(&table).await?;
             let _lock = s.locks.lock([t]).await;
-            crate::edits::update(&cx, &table, &id, &one(batches)?).await?;
+            crate::edits::update(&cx, &table, &id, &edit_rows(s, batches).await?).await?;
             s.facts.forget(t);
             rows(vec![])
         }
@@ -214,11 +218,16 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         }
         Rpc::Drop { name } => {
             let t = s.idle(&name).await?;
+            crate::blocks::drop_writers(&cx, &name).await?;
             s.catalog.drop_table(&name).await?;
             s.facts.forget(t);
             reply(Reply::Done)
         }
-        Rpc::DefineWriter { .. } | Rpc::DefineView { .. } => later("writers and stored views", 3),
+        Rpc::DefineWriter { table, source, column, .. } => {
+            crate::blocks::define_writer(&s.catalog, &table, source, column).await?;
+            reply(Reply::Done)
+        }
+        Rpc::DefineView { .. } => later("stored views", 3),
         Rpc::GetValue { .. } | Rpc::Logs { .. } => later("values and logs", 3),
         Rpc::GetBlob { .. } => later("blobs", 2),
         Rpc::ActorOpen { .. } | Rpc::ActorStop { .. } => later("actors", 4),

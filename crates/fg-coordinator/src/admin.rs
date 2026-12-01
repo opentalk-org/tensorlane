@@ -35,28 +35,35 @@ use std::time::Duration;
 /// Client blob locations kept in memory; a rerun's bundle is found without a store read.
 const BLOBS: usize = 1024;
 
-/// The sealing key in `dir` (`seal.key`), made with mode 0600 when the file does not exist yet.
-pub fn sealing_key(dir: &std::path::Path) -> Result<[u8; 32]> {
+/// K22: `FG_SEAL_KEY_FILE`, else `$XDG_CONFIG_HOME/fieldgraph/seal.key` (`~/.config/…`).
+pub fn seal_key_file() -> std::path::PathBuf {
+    let home = || std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config");
+    let config = std::env::var("XDG_CONFIG_HOME").map_or_else(|_| home(), std::path::PathBuf::from);
+    std::env::var("FG_SEAL_KEY_FILE").map_or_else(|_| config.join("fieldgraph/seal.key"), Into::into)
+}
+
+/// The sealing key in `path`. A missing one is made (mode 0600) aside and linked in, so racing
+/// processes all read the one that won.
+pub fn sealing_key(path: &std::path::Path) -> Result<[u8; 32]> {
     use fg_deps_dylib::fg_deps::chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::OsRng};
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let path = dir.join("seal.key");
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
     let io = |e: std::io::Error| Error::Invalid(format!("sealing key {}: {e}", path.display()));
-    match std::fs::read(&path) {
+    match std::fs::read(path) {
         Ok(bytes) => {
             bytes.try_into().map_err(|_| Error::Invalid(format!("{} is not 32 bytes", path.display())))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let key: [u8; 32] = ChaCha20Poly1305::generate_key(&mut OsRng).into();
-            std::fs::create_dir_all(dir).map_err(io)?;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)
-                .map_err(io)?;
+            std::fs::create_dir_all(path.parent().unwrap_or(path)).map_err(io)?;
+            let aside = path.with_extension(std::process::id().to_string());
+            let mut f = std::fs::OpenOptions::new();
+            let mut f = f.write(true).create(true).mode(0o600).open(&aside).map_err(io)?;
             f.write_all(&key).and_then(|()| f.sync_all()).map_err(io)?;
-            Ok(key)
+            let linked = (std::fs::hard_link(&aside, path), std::fs::remove_file(&aside)).0;
+            match linked {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => sealing_key(path),
+                linked => linked.map(|()| key).map_err(io),
+            }
         }
         Err(e) => Err(io(e)),
     }
@@ -187,16 +194,18 @@ impl Shared {
         known.insert(hash.to_owned(), at);
     }
 
+    /// The key `set_key` gave, else the K22 file's, read (or made) on first use.
     fn key(&self) -> Result<&[u8; 32]> {
-        self.key
-            .get()
-            .ok_or_else(|| Error::Invalid("this coordinator has no sealing key (fg server sets one)".into()))
+        if self.key.get().is_none() {
+            let _ = self.key.set(sealing_key(&seal_key_file())?);
+        }
+        Ok(self.key.get().expect("set above"))
     }
 
     /// The names of the secrets that open with this coordinator's key.
     pub(crate) async fn open_secrets(&self) -> Result<std::collections::BTreeSet<String>> {
         let rows = self.catalog.rows::<Secret>(Query::default()).await?;
-        let Ok(key) = self.key() else { return Ok(Default::default()) };
+        let Some(key) = rows.first().map(|_| self.key()).transpose()? else { return Ok(Default::default()) };
         Ok(rows.into_iter().filter(|s| unseal(key, &s.sealed).is_ok()).map(|s| s.name).collect())
     }
 

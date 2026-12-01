@@ -15,10 +15,8 @@ use fg_model::ids::TableId;
 use fg_model::{Error, Result};
 use futures::StreamExt;
 use futures::future::try_join_all;
-use lance::dataset::builder::DatasetBuilder;
 use lance::table::format::Manifest;
 use lance::{Dataset, session::Session};
-use lance_table::io::commit::ConditionalPutCommitHandler;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload, path::Path};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -77,7 +75,7 @@ pub struct Store {
     heads: Arc<Mutex<HashMap<TableId, Arc<Manifest>>>>,
     /// Committed cell runs read here, decoded.
     pub(crate) runs: Arc<Memo<Arc<CellRun>>>,
-    inner: Arc<dyn ObjectStore>,
+    pub(crate) inner: Arc<dyn ObjectStore>,
     url: Url,
     lance: Arc<lance::io::ObjectStore>,
     session: Arc<Session>,
@@ -136,16 +134,13 @@ impl Store {
         &self.lance
     }
 
-    /// Table `t` at `version`, opened through this store and its shared metadata cache.
+    /// Table `t` at `version`, opened through this store and its shared metadata cache; a head
+    /// manifest held here costs no request.
     pub(crate) async fn dataset(&self, t: TableId, version: u64) -> Result<Dataset> {
         let mut url = self.url.clone();
         url.set_path(&self.table_path(t));
-        let handler = Arc::new(ConditionalPutCommitHandler);
-        #[allow(deprecated)]
-        let builder =
-            DatasetBuilder::from_uri(url.as_str()).with_object_store(self.inner.clone(), url, handler);
-        let builder = builder.with_session(self.session.clone()).with_version(version);
-        builder.load().await.ctx("open table")
+        let known = self.heads.lock().unwrap().get(&t).filter(|m| m.version == version).cloned();
+        crate::lancefile::dataset(self, url, &self.session, version, known).await
     }
 
     /// The manifest of `t` at `version`: the one this store last committed, or read once.
@@ -153,7 +148,7 @@ impl Store {
         let known = self.heads.lock().unwrap().get(&t).filter(|m| m.version == version).cloned();
         match known {
             Some(m) => Ok(m),
-            None => Ok(Arc::new(self.dataset(t, version).await?.manifest().clone())),
+            None => Ok(self.dataset(t, version).await?.manifest.clone()),
         }
     }
 

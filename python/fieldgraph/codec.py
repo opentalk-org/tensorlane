@@ -132,7 +132,8 @@ def _field(name: str, values: list, path: str) -> pa.Field:
     if kind is dict:
         keys = _field("key", [k for v in present for k in v], f"{path}.key")
         items = _field("value", [x for v in present for x in v.values()], f"{path}[]")
-        return pa.field(name, pa.map_(keys.type, items))
+        key = pa.string() if pa.types.is_null(keys.type) else keys.type  # only empty dicts: no key seen
+        return pa.field(name, pa.map_(key, items))
     if isinstance(kind, tuple):
         return _tensor_field(name, kind[1], _torch(first))
     if isinstance(kind, pa.DataType):

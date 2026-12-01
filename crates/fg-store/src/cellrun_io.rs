@@ -9,7 +9,7 @@ use crate::tables::{self, FileKind, FileRef, VERSION, file_path, open, read_file
 use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt32Type, UInt64Type};
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array, UInt64Array};
-use arrow_schema::{Field, Schema};
+use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
 use bytes::Bytes;
 use fg_model::formats::{self, CELLRUN_META, CellRun, Loc};
@@ -129,9 +129,16 @@ impl CellWriter {
 
     fn flush(&mut self, fragment: FileId) -> Result<CellRun> {
         let p = self.pending.remove(&fragment).expect("flushed fragments are pending");
-        let values: Vec<&dyn Array> = p.values.iter().map(|v| v.as_ref()).collect();
         let (column, op_key) = (self.column.clone(), self.op_key);
-        let (offsets, keys, failed, values) = (p.offsets, p.keys, p.failed, concat(&values)?);
+        // Batches whose rows all failed hold nulls of type Null; they take the others' type.
+        let ty = p
+            .values
+            .iter()
+            .try_fold(DataType::Null, |t, v| crate::schema::widen(&column, &t, v.data_type()))?;
+        let values =
+            p.values.iter().map(|v| crate::schema::cast(&column, v, &ty)).collect::<Result<Vec<_>>>()?;
+        let values = concat(&values.iter().map(|v| v.as_ref()).collect::<Vec<_>>())?;
+        let (offsets, keys, failed) = (p.offsets, p.keys, p.failed);
         Ok(CellRun { fragment, column, op_key, recipe: Default::default(), offsets, keys, failed, values })
     }
 

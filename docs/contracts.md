@@ -468,6 +468,7 @@ pub async fn serve_blob(store: &Store, grant: &Grant, org: &str, at: Span, r: Ra
 pub async fn acquire(store: &Store, holder: Holder, force: bool) -> Result<StoreLease>;  // _coordinator.lock, TTL 30 s; Holder{id, addr, clock}
 pub async fn snapshot(cat: &Catalog, store: &Store, seq: u64) -> Result<()>;
 pub async fn restore(store: &Store, dir: &std::path::Path) -> Result<Option<std::path::PathBuf>>;
+pub async fn recover(cat: Catalog, store: &Store) -> Result<Catalog>;  // an empty SQLite catalog: restore the head, then reconcile
 pub async fn reconcile(store: &Store, cat: &Catalog) -> Result<u64 /* rounds re-adopted */>; // reconcile.rs; O-D11: HEADs every file of each adopted round; a missing file stops adoption at that round
 impl Store { pub async fn head(&self, path: &Path) -> Result<Option<u64 /* size */>>; }   // [add] M2 objstore.rs (S-data)
 ```
@@ -716,6 +717,9 @@ Every mechanism of core-model §1.1 has one owner. The files are in §7.1.
 7. O-D7: no raw store credentials for clients; presigned per-file PUTs (§2.4).
 8. (N-host, MVP 2) `fg server` listens on `FG_LISTEN` (default `0.0.0.0:7700`, nodes on the next port; port 0 binds both to free ports and prints them). `FG_HOST` names a node, so several nodes share a machine. Nodes beat every min(commit interval, 5 s) and a lease lives 3 beats, so `FG_COMMIT_INTERVAL_MS=200` gives test-mode leases with no new option.
 9. (N-host, MVP 2) The coordinator answers data SQL itself (it reads row data for SQL, §1), so SQL needs no node at all: `catalog_sql_needs_no_node` checks catalog and data SQL with every node down.
+10. (N-chain) Early cutoff also applies to a chain's first stored link: a stream call that starts at the state a stored link starts from checks that link before any call (not under `refresh=`). `ChainStart.state_at` places every link's state, so a restart after any hit reads its state.
+11. (N-chain) A Range call keeps unreported reads only as `_pos`/`__fg_h`, up to 64 MiB; past that it hashes them from the store once reported (rows that reached the lease past its version fail the lease, as a restart past the hold does), and the open link gets no cutoff check.
+12. (A) A client script's bundle copy (`__fg_main__.py`) keeps only its imports, functions, classes and the assignments they read or that call nothing; its actions are blanked, keeping line numbers. Workers import it without running the script again, so scripts need no `__main__` guard.
 
 ## 8a. C0 landing notes (2026-11-30)
 

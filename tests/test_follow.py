@@ -108,14 +108,15 @@ def test_follow_never_shows_an_appended_row_without_its_cells(p, follows):
 def test_follow_over_fg_calls_passes_each_record_once(p, follows):
     t = p.table("t", [{"id": "a", "x": 1}])
     t["y"] = fg.op(double)(t.x)
-    seen = p.view("seen", "SELECT call AS _id, op FROM fg.calls")
+    seen = p.view("seen", "SELECT id AS _id, op FROM fg.calls")
     follows(seen)
     p.run(t.y).wait(10)
     t.append([{"id": "b", "x": 2}])
     p.run(t.y).wait(10)
-    calls = rows(p, "SELECT call FROM fg.calls ORDER BY call")
+    calls = rows(p, "SELECT id FROM fg.calls ORDER BY id")
+    assert calls, "fg.calls records the calls"
     wait_until(lambda: len(rows(p, "SELECT * FROM seen")) == len(calls), ROUND)
-    assert sorted(r["_id"] for r in rows(p, "SELECT _id FROM seen")) == [c["call"] for c in calls]
+    assert sorted(r["_id"] for r in rows(p, "SELECT _id FROM seen")) == [c["id"] for c in calls]
 
 
 def test_follow_job_inputs_name_every_version_read(p, follows):

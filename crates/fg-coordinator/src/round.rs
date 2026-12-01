@@ -127,6 +127,11 @@ impl Locks {
         }
         guards
     }
+    /// The references to `t`'s lock: the map's, plus one per holder or waiter.
+    #[cfg(test)]
+    pub fn holders(&self, t: TableId) -> usize {
+        self.0.lock().unwrap().get(&t).map_or(0, Arc::strong_count)
+    }
 }
 
 /// Takes the closure from the intake and marks it in flight.
@@ -158,6 +163,10 @@ pub(crate) async fn run(s: &Arc<Shared>) {
         let intake = s.intake.lock().unwrap();
         taken.iter().map(|(id, _)| (*id, intake.job(id.0).unwrap_or(JobId(0)))).collect()
     };
+    // Validate and commit under the tables' locks, so no edit commits between the checks and the
+    // commit; a round adds only `fg.errors` at commit, always last, so lock order cannot cycle.
+    let held: BTreeSet<TableId> = taken.iter().map(|(id, _)| id.1).collect();
+    let guards = s.locks.lock(held.iter().copied()).await;
     let facts = async {
         Ok::<_, fg_model::Error>((
             validate::hits(&s.store, &s.catalog, &taken).await?,
@@ -187,8 +196,9 @@ pub(crate) async fn run(s: &Arc<Shared>) {
     }
     let result = match kept.is_empty() {
         true => Ok(BTreeMap::new()),
-        false => commit_parts(s, &kept, &jobs, &plan.deletes).await,
+        false => commit_parts(s, &kept, &jobs, &plan.deletes, &held).await,
     };
+    drop(guards);
     {
         let mut flight = s.flight.lock().unwrap();
         for (t, files) in in_flight {
@@ -254,6 +264,7 @@ async fn commit_parts(
     kept: &[(StreamId, Vec<Pending>)],
     jobs: &HashMap<StreamId, JobId>,
     deletes: &BTreeMap<TableId, Vec<RowAddr>>,
+    held: &BTreeSet<TableId>,
 ) -> Result<BTreeMap<TableId, u64>> {
     let mut by_table: BTreeMap<TableId, Vec<(JobId, &Part)>> = BTreeMap::new();
     for (id, parts) in kept {
@@ -297,7 +308,7 @@ async fn commit_parts(
     if changes.is_empty() && record.packs.is_empty() && record.chains.is_empty() && record.links.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let _guards = s.locks.lock(tables.iter().copied()).await;
+    let _guards = s.locks.lock(tables.iter().copied().filter(|t| !held.contains(t))).await;
     let round = commit_round(&s.store, &s.catalog, &s.blocks, &changes, record).await?;
     s.round.fetch_max(round, std::sync::atomic::Ordering::Relaxed);
     let mut heads = BTreeMap::new();

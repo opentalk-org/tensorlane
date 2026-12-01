@@ -67,7 +67,7 @@ def test_count_sets_rank_env_and_all_reduce_ends(p, tmp_path):
 def test_group_size_is_in_the_op_key(p, tmp_path):
     o = group(p, 2, 6, str(tmp_path / "a"))
     ok(p.run(o))
-    key = lambda: p.sql("SELECT key FROM fg.ops WHERE name = 'ranked' AND current").to_pylist()
+    key = lambda: p.sql("SELECT op_key FROM fg.ops WHERE name = 'ranked' AND current").to_pylist()
     two = key()
     p.worker("ranks", ops=["ranked"], count=2, hosts="*")
     ok(p.run(o))

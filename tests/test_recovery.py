@@ -30,6 +30,10 @@ def head(cluster) -> Path:
     return Path(cluster.store, "_catalog", "head.json")
 
 
+def seq_of(cluster) -> int:
+    return json.loads(head(cluster).read_text())["seq"]
+
+
 def lose_the_host(cluster, *flags: str) -> None:
     """Kills the server, deletes its catalog (a fresh host) and starts it again on the store."""
     cluster.signal("server", signal.SIGKILL)
@@ -71,7 +75,7 @@ def test_fresh_host_restores_from_snapshot_and_readopts_newer_rounds(cluster, mo
     assert job.status == "succeeded"
     secret = owner_token(cluster)
     cluster.restart("server", "--snapshot-interval", "1h")  # one snapshot as it starts
-    wait_until(head(cluster).exists, deadline=20)
+    wait_until(lambda: head(cluster).exists() and seq_of(cluster) > 1, deadline=20)
     p = cluster.project()
     p.table("t").append(numbers(3, 5))  # a round after the snapshot
     lose_the_host(cluster, "--snapshot-interval", "1h")
@@ -87,15 +91,20 @@ def test_interrupted_snapshot_upload_keeps_the_previous_head(cluster):
     p = cluster.project()
     p.table("t", numbers(0, 3))
     cluster.restart("server", "--snapshot-interval", "100ms")
-    wait_until(head(cluster).exists, deadline=20)
-    before = head(cluster).read_text()
+    wait_until(lambda: head(cluster).exists() and seq_of(cluster) > 1, deadline=20)  # a snapshot holding t
     snapshots = head(cluster).parent / "snapshots"
-    snapshots.chmod(0o555)  # every later upload fails
+    snapshots.chmod(0o555)  # every later upload fails and retries
     try:
+        seq = seq_of(cluster)
+        catalog = sqlite3.connect(Path(cluster.store, "_catalog", "catalog.sqlite"))
+        reserved = "SELECT next FROM counters WHERE name = 'snapshots'"
+        wait_until(
+            lambda: catalog.execute(reserved).fetchone()[0] > seq + 1, deadline=20
+        )  # seq + 1 is uploading
+        catalog.close()
         cluster.project().table("t").append(numbers(3, 5))
-        wait_until(lambda: any("snapshot" in line and "failed" in line for line in cluster.log), deadline=20)
-        assert head(cluster).read_text() == before
+        lose_the_host(cluster, "--snapshot-interval", "1h")  # the upload dies with the host
+        assert seq_of(cluster) == seq
     finally:
         snapshots.chmod(0o755)
-    lose_the_host(cluster, "--snapshot-interval", "1h")
     assert count(cluster.project(), "t") == 5

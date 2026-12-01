@@ -117,12 +117,14 @@ def test_buckets_move_with_their_state_when_a_process_dies(p, tmp_path):
     p.worker("w", ops=[op], count=2)
     ok(p.run(o))
     assert vals(p, "SELECT k, s FROM o WHERE s IS NOT NULL ORDER BY _pos") == expected(rows(30))
-    keys = vals(p, "SELECT key FROM fg.calls WHERE op = 'sums' ORDER BY key")
+    keys = vals(p, "SELECT call_key FROM fg.calls WHERE op = 'sums' ORDER BY call_key")
+    assert keys, "fg.calls records the bucket calls"
     p.worker("w", ops=[op], count=3)
     job = ok(p.run(o))
-    assert vals(p, f"SELECT key FROM fg.calls WHERE op = 'sums' AND job = '{job.id}' ORDER BY key") == keys, (
-        "bucket keys do not depend on count"
-    )
+    assert (
+        vals(p, f"SELECT call_key FROM fg.calls WHERE op = 'sums' AND job = '{job.id}' ORDER BY call_key")
+        == keys
+    ), "bucket keys do not depend on count"
 
 
 def test_thousand_keys_run_and_continue_and_a_hot_key_is_one_process(p, tmp_path):

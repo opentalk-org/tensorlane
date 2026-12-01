@@ -97,6 +97,41 @@ pub async fn compact(
     Ok(Compacted { written, replaced: frags.iter().map(|f| f.id).collect() })
 }
 
+/// Rows per compacted fragment once the manifest holds more than `BIG_MANIFEST` bytes.
+pub const TARGET_BIG: usize = 4_000_000;
+const BIG_MANIFEST: u64 = 200_000;
+/// The bytes of files one compaction reads, at most (a single fragment may exceed it).
+pub const BUDGET: u64 = 256 << 20;
+
+/// The compactions worth running over a table's live `files` whose manifest has `manifest` bytes:
+/// fragments in order, grouped up to the row target and `BUDGET` bytes of their files (data and
+/// cell runs); a group of one only when its runs need folding (`worth`).
+pub fn plan(files: &[File], manifest: u64) -> Vec<Vec<FileId>> {
+    let target = if manifest > BIG_MANIFEST { TARGET_BIG } else { TARGET } as u64;
+    let of = |id: FileId| files.iter().filter(move |f| f.fragment == id);
+    let mut groups = vec![];
+    let mut keep = |group: Vec<FileId>| {
+        let fold = || worth(&of(group[0]).cloned().collect::<Vec<_>>());
+        if group.len() > 1 || (group.len() == 1 && fold()) {
+            groups.push(group);
+        }
+    };
+    let (mut group, mut rows, mut bytes) = (vec![], 0, 0);
+    for f in files.iter().filter(|f| f.id == f.fragment) {
+        let size: u64 = of(f.id).map(|f| f.size).sum();
+        if !group.is_empty() && (rows + f.rows > target || bytes + size > BUDGET) {
+            keep(std::mem::take(&mut group));
+            (rows, bytes) = (0, 0);
+        }
+        group.push(f.id);
+        (rows, bytes) = (rows + f.rows, bytes + size);
+    }
+    if !group.is_empty() {
+        keep(group);
+    }
+    groups
+}
+
 /// Whether the fragment whose files are `files` is worth compacting: too many runs on a column.
 pub fn worth(files: &[File]) -> bool {
     let mut per: BTreeMap<&str, usize> = BTreeMap::new();
