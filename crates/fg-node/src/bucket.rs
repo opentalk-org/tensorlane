@@ -54,18 +54,9 @@ impl Buckets {
         block: i64,
         starts: Vec<Start>,
     ) -> Buckets {
-        let (starts, spec) =
-            (starts.into_iter().map(|s| (s.call_key, s)).collect(), Spec { kind: ChainKind::Bucket, ..spec });
-        Buckets {
-            spec,
-            hosts,
-            call_key,
-            by: by.to_owned(),
-            block,
-            starts,
-            ranges: BTreeMap::new(),
-            wake: None,
-        }
+        let starts = starts.into_iter().map(|s| (s.call_key, s)).collect();
+        let (spec, by, ranges) = (Spec { kind: ChainKind::Bucket, ..spec }, by.to_owned(), BTreeMap::new());
+        Buckets { spec, hosts, call_key, by, block, starts, ranges, wake: None }
     }
 
     fn range(&mut self, b: u32) -> &mut Range {

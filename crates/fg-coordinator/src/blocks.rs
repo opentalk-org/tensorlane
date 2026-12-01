@@ -321,10 +321,25 @@ pub(crate) async fn defer(s: &crate::Shared, edits: Edits) -> Result<()> {
 
 /// `defer`, raising `counters` in the same transaction (tables made with the edits).
 pub(crate) async fn defer_with(s: &crate::Shared, edits: Edits, counters: Vec<(String, u64)>) -> Result<()> {
+    queue(s, edits, counters, Some(std::time::Instant::now())).await
+}
+
+/// `defer` with no deadline, for a job that ran nothing (requests.md `run.warm`: no PUT): the next
+/// round, log flush or snapshot records its rows, which the catalog holds meanwhile.
+pub(crate) async fn hold(s: &crate::Shared, edits: Edits) -> Result<()> {
+    queue(s, edits, vec![], None).await
+}
+
+async fn queue(
+    s: &crate::Shared,
+    edits: Edits,
+    counters: Vec<(String, u64)>,
+    due: Option<std::time::Instant>,
+) -> Result<()> {
     let full = {
         let mut q = s.blocks.unrecorded.lock().await; // applied and queued in one order
         s.catalog.commit(&Record { edits: edits.clone(), counters, ..Default::default() }).await?;
-        q.since.get_or_insert_with(std::time::Instant::now);
+        q.since = q.since.or(due);
         q.edits.extend(edits);
         q.edits.len() > UNRECORDED
     };

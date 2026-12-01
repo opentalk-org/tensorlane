@@ -132,3 +132,19 @@ def test_row_added_to_an_earlier_writer_restarts_a_reader_from_the_link_before_i
         == fresh.sql(query).to_pylist()
         == [{"_id": f"r{i + 1}", "total": t} for i, t in enumerate([1, 3, 6, 16, 36])]
     )
+
+
+def clip(x: int, model: str) -> str:
+    return f"{model}:{x}"
+
+
+def test_column_writers_copy_their_views_rows_with_the_column_as_value(p):
+    p.table("t", rows("r", [1, 2]))
+    for x, model in ((1, "fast"), (2, "slow")):
+        asked = p.view(model, f"SELECT _id, x FROM t WHERE x = {x}", store=False)
+        spoken = p.table("spoken", fg.op(clip)(asked.x, model))
+    q = "SELECT _id, _source, _parent, x, value FROM spoken ORDER BY _pos"
+    want = [("fast/r0", "fast", "r0", 1, "fast:1"), ("slow/r1", "slow", "r1", 2, "slow:2")]
+    for _ in range(2):  # a rerun replaces each writer's rows
+        ok(p.run(spoken))
+        assert [tuple(r.values()) for r in p.sql(q).to_pylist()] == want, "rank order; the column as value"

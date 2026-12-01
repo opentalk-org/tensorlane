@@ -75,10 +75,14 @@ async fn local_requests_match_requests_md() {
         config.launchers = vec![fg_node::Launcher { lang: "rust-test".into(), argv: argv.clone() }];
         config.commit_interval = Duration::from_secs(3600);
         let (tx, p, y) = (transactions(&db), Embed::open(config).await.unwrap(), graph("y"));
-        let mut opened = state(&s, &db, &p);
-        opened.0.tx -= tx;
         let run = async |g| p.wait(&p.run(g).await.unwrap()).await.unwrap();
         let rpc = async |r, b| drop(p.rpc(r, b).await.unwrap());
+        // `open` is what `fg.project` does: `Embed::open`, `Open` (the root's claim), and the
+        // in-process node's hello (its `fg.nodes` row).
+        rpc(Rpc::Open { project: "p".into(), store: None }, vec![]).await;
+        eventually(deadline, async || transactions(&db) > tx).await;
+        let mut opened = state(&s, &db, &p);
+        opened.0.tx -= tx;
         let define = |table: &str| Rpc::Define { table: table.into(), options: Default::default() };
         if row != "open" {
             rpc(define("t"), rows(0..100)).await;

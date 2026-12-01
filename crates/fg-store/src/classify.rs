@@ -290,28 +290,36 @@ pub(crate) async fn stand_in<'a>(
     }
 }
 
-/// Gives the table without a commit that `sql` reads (the one `e`'s missing field names, or its
-/// only one) that field as a NULL column, so a view over an op output with no rows yet plans;
-/// `false` when no such table takes it.
+/// Gives the table that `sql` reads and may lack a field (the one `e`'s missing field names, or its
+/// only one) that field as a NULL column, so a view over an op output plans before the rows that
+/// bring the field: a table without a commit, or one of record types (`__fg_type`), the union of
+/// their fields. `false` when no such table takes it.
 async fn widen(ctx: &SessionContext, catalog: &Catalog, sql: &str, e: &DataFusionError) -> Result<bool> {
     let mut open = vec![];
     for t in
         view_reads(sql, &crate::sqltext::Params::None, ctx)?.into_iter().filter(|t| !t.contains(['@', '.']))
     {
-        let id = catalog.table_id(&t).await?;
-        open.extend(match id {
-            Some(id) => catalog.head(id).await?.is_none().then_some(t),
-            None => None,
-        });
+        let Some(id) = catalog.table_id(&t).await? else { continue };
+        let typed = || ctx.table_provider(TableReference::bare(t.as_str()));
+        if catalog.head(id).await?.is_none()
+            || typed().await.is_ok_and(|p| p.schema().field_with_name("__fg_type").is_ok())
+        {
+            open.push(t);
+        }
     }
     let Some((t, name)) = missing(e, &open) else { return Ok(false) };
     let Ok(have) = ctx.table_provider(TableReference::bare(t)).await else { return Ok(false) };
-    let mut fields: Vec<Field> = have.schema().fields().iter().map(|f| f.as_ref().clone()).collect();
-    if fields.iter().any(|f| *f.name() == name) {
+    if have.schema().field_with_name(&name).is_ok() {
         return Ok(false);
     }
-    fields.push(Field::new(name, DataType::Null, true));
-    ctx.register_table(TableReference::bare(t), empty(fields)?).map_err(invalid)?;
+    // The rows it has, with the field as NULL.
+    let mut columns: Vec<Expr> = have.schema().fields().iter().map(|f| ident(f.name())).collect();
+    columns.push(lit(ScalarValue::Null).alias(name));
+    let plan = LogicalPlanBuilder::scan(t, provider_as_source(have), None)
+        .and_then(|b| b.project(columns))
+        .and_then(|b| b.build())
+        .map_err(invalid)?;
+    ctx.register_table(TableReference::bare(t), Arc::new(ViewTable::new(plan, None))).map_err(invalid)?;
     Ok(true)
 }
 

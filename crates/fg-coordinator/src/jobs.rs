@@ -174,10 +174,10 @@ impl Shared {
         if self.stale(job, &plan, &targets).await {
             return Box::pin(self.submit(submit)).await; // a compaction retired what it planned on
         }
+        let rerun = !submit.options.refresh.is_empty() || !submit.options.slices.is_empty();
         let mut counts = BTreeMap::new();
         for target in &targets {
-            let total = self.known_rows(target.t).await;
-            counts.extend(target.recipes.iter().map(|r| (r.0.clone(), Count { total, ..Count::default() })));
+            counts.extend(crate::edges::known(&self.catalog, target, rerun).await);
         }
         let names: Vec<&Name> = targets.iter().flat_map(|t| &t.names).collect();
         let mut record = facts::describe(job, submit, &plan, &names);
@@ -204,7 +204,7 @@ impl Shared {
         if grants.is_empty() {
             self.claims.lock().unwrap().retain(|_, (j, _)| *j != job);
             edits.extend(edges.edits(job, &counts, std::iter::empty()));
-            crate::blocks::defer(self, edits).await?;
+            crate::blocks::hold(self, edits).await?;
             self.settle_job(job, JobState::Succeeded, None, Ok(()));
             return Ok(job);
         }

@@ -73,3 +73,21 @@ pub async fn declared(catalog: &Catalog, recipes: &[Recipe]) -> Result<BTreeMap<
     };
     Ok(recipes.iter().filter_map(of).collect())
 }
+
+/// The keeps and declared fields of `recipes`, which `OverlayTable::new` takes.
+pub(crate) async fn known(
+    catalog: &Catalog,
+    recipes: &[Recipe],
+) -> Result<(BTreeMap<Key, Vec<Key>>, BTreeMap<String, String>)> {
+    futures::try_join!(catalog.keep_map(recipes), declared(catalog, recipes))
+}
+
+/// `recipes` with each column's op key that of its newest cell run among `files` (oldest first),
+/// when it has one: the recipe an earlier version's cells were last computed with.
+pub(crate) fn computed(mut recipes: Vec<Recipe>, files: &[File]) -> Vec<Recipe> {
+    for r in &mut recipes {
+        let runs = files.iter().filter(|f| f.column_name.as_ref() == Some(&r.column_name));
+        r.op_key = runs.filter_map(|f| f.op_key).last().unwrap_or(r.op_key);
+    }
+    recipes
+}

@@ -3,6 +3,7 @@ import io
 import json
 import os
 import pathlib
+import runpy
 import subprocess
 import sys
 import tarfile
@@ -13,7 +14,7 @@ import pyarrow as pa
 import pytest
 
 import fieldgraph as fg
-from fieldgraph import bind, codec
+from fieldgraph import bind, blob, codec
 from fieldgraph.blob import Blob, use_bundle
 
 
@@ -183,11 +184,47 @@ def test_a_blob_keeps_its_file_name_through_encode_and_decode(tmp_path):
     )
 
 
-def test_a_main_script_keeps_every_assignment_its_functions_read():
-    from fieldgraph.blob import _definitions
+SCRIPT = """import sys
+import threading
 
-    script = "X = 1\nX += 2\nY: int = X * 2\np = fg.project('p')\nZ = len('ab')\nZ *= 3\n\ndef g(x):\n    return x + X + Y + Z\n"
-    kept = _definitions(script.encode()).decode()
+if True:
+
+    def f(x):
+        return x + N
+
+
+N = int(sys.argv[1])
+LOCK = threading.Lock()
+
+
+def locked(x):
+    with LOCK:
+        return x
+
+
+def outer():
+    with LOCK:
+        return lambda x: x + 1
+
+
+def show(job):
+    print(job)
+
+
+job = sys.argv[1]
+"""
+
+
+def test_a_main_script_ships_what_its_ops_reach_as_values(tmp_path, monkeypatch):
+    (src := tmp_path / "script.py").write_text(SCRIPT)
+    monkeypatch.setattr(sys, "argv", ["script.py", "5"])
+    main = types.ModuleType("__main__")
+    vars(main).update(runpy.run_path(str(src), run_name="__main__"))
+    monkeypatch.setitem(sys.modules, "__main__", main)
+    shipped = blob._script([fg.op(main.f)])
+    monkeypatch.setattr(sys, "argv", ["worker"])  # a worker has no client argv; nothing reads it
     space = {}
-    exec(kept, space)  # noqa: S102 (runs the kept script as a worker imports it)
-    assert (space["X"], space["Y"], space["Z"], "p" in space) == (3, 6, 6, False), kept
+    exec(shipped, space)  # noqa: S102 (loads the script's part as a worker imports it)
+    assert space["f"](1) == 6 and not {"N", "LOCK", "show", "job"} & space.keys(), sorted(space)
+    pytest.raises(TypeError, blob._script, [fg.op(main.locked)]).match("'locked' reads 'LOCK'")
+    assert blob._script([fg.op(main.outer())]) is None, "a nested op ships pickled, not its maker"

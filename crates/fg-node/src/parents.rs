@@ -46,7 +46,8 @@ impl Parents {
     fn record(&self, key: Key, (n, out): (usize, usize), at: i64, ok: bool, stats: Option<CallStats>) {
         let mut log = self.log.lock().unwrap();
         let attempt = 1 + log.iter().filter(|c| c.key == key).count() as u32;
-        log.push(CallRecord { key, attempt, rows: (n, out), at: (at, crate::records::micros()), ok, stats });
+        let at = (at, crate::records::micros());
+        log.push(CallRecord { key, attempt, rows: (n, out), at, ok, stats, cached: 0 });
     }
 }
 

@@ -115,8 +115,12 @@ async fn view_of(test: &str, op: &str) {
     g.column("t", "o_w", &OpSpec::new(op, Key([5; 16]), "rust-test", op), &["x"]);
     g.view("o", "SELECT _id, o_w AS v FROM t");
     let job = p.run(&g).await.unwrap();
-    let state = p.wait(&job).await.unwrap();
-    assert_eq!(state, JobState::Succeeded, "{:?}", texts(&p, "SELECT message FROM fg.errors").await);
+    let Ok(state) = tokio::time::timeout(std::time::Duration::from_secs(20), p.wait(&job)).await else {
+        let calls = texts(&p, "SELECT CAST(sum(rows_out) AS VARCHAR) FROM fg.calls").await;
+        let errors = texts(&p, "SELECT message FROM fg.errors").await;
+        panic!("the job runs after 20 s; {calls:?} rows out of calls, errors {errors:?}");
+    };
+    assert_eq!(state.unwrap(), JobState::Succeeded, "{:?}", texts(&p, "SELECT message FROM fg.errors").await);
     let q = match op {
         "wide" => "SELECT CAST(CAST(v * 2 AS BIGINT) AS VARCHAR) FROM o ORDER BY _pos",
         _ => "SELECT CAST(v AS VARCHAR) FROM o ORDER BY _pos",

@@ -1,16 +1,16 @@
-//! The drivers of a lease besides the Cell driver and the chain drivers (`calls`): a stored
-//! view's and a writer's, and the worker slots of an op.
+//! The drivers of a lease besides the Cell driver, the chain drivers (`calls`) and the writers
+//! (`writer`): a stored view's, and the worker slots of an op.
 
 use crate::cell::ADDR;
-use crate::engine::{Driver, Event, InputSpec, Lease, Node, Sink};
+use crate::engine::{Driver, Lease, Node, Sink};
 use crate::env::{EnvSpec, Held, Launch};
 use crate::host::Host;
 use crate::procs::{Slots, Start};
 use crate::spill::Spill;
 use crate::stored::{LazyView, Pending};
 use crate::zset::df;
-use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, StringArray, cast::AsArray, types::UInt64Type};
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_array::{cast::AsArray, types::UInt64Type};
+use arrow_schema::SchemaRef;
 use fg_logic::ir::{LeaseIr, Name, OpSpec};
 use fg_model::ids::{FileId, Pos, PosRange, TableId};
 use fg_model::record::{File, Recipe};
@@ -18,7 +18,6 @@ use fg_model::wire::{Env, Msg};
 use fg_model::{Error, Result};
 use fg_store::objstore::Store;
 use futures::StreamExt;
-use futures::future::BoxFuture;
 use lance::deps::datafusion::catalog::TableProvider;
 use std::path::Path;
 use std::sync::Arc;
@@ -94,9 +93,8 @@ fn lance(lease: &Lease, name: &str) -> Option<u64> {
 
 /// The view's table with row addresses at the lease version, `None` before its first version.
 async fn before(node: &Node, lease: &Lease, t: TableId) -> Result<Option<Arc<dyn TableProvider>>> {
-    let Some(&(_, _, Some(head))) = lease.heads.iter().find(|h| h.1 == t) else { return Ok(None) };
-    let lance = lance(lease, &lease.heads.iter().find(|h| h.1 == t).expect("found").0).unwrap_or(head);
-    let state = &lease.state;
+    let Some((name, _, Some(head))) = lease.heads.iter().find(|h| h.1 == t) else { return Ok(None) };
+    let (lance, state) = (lance(lease, name).unwrap_or(*head), &lease.state);
     let files = state.files.iter().filter(|f| f.table_id == t).cloned().collect();
     let recipes = state.recipes.iter().filter(|r| r.table_id == t).cloned().collect();
     Ok(Some(fg_store::tables::addressed_provider(&node.store, t, Some(lance), files, recipes).await?))
@@ -116,31 +114,6 @@ async fn schema(
     Ok(Some(s).filter(|s| s.fields().iter().all(|f| !crate::stored::untyped(f.data_type()))))
 }
 
-/// The copying writers a lease runs: each copies the rows of its source table into the lease's
-/// table. An unnamed op output is no copy: its op writes the table itself (`stages::expansion`).
-pub(crate) fn writers(lease: &Lease, ir: &LeaseIr) -> Result<Vec<Box<dyn Driver>>> {
-    let mut out: Vec<Box<dyn Driver>> = vec![];
-    for name in &ir.run {
-        let (Name::Writer { source, .. }, Some(fg_logic::ir::Node::Writer { column, rank })) =
-            (name, ir.graph.nodes.get(name))
-        else {
-            continue;
-        };
-        if column.is_some() {
-            return Err(Error::Invalid("column writers are not run by nodes yet".into()));
-        }
-        if ir.run.contains(&Name::Rows(source.clone())) {
-            continue;
-        }
-        let head = lease.heads.iter().find(|h| &h.0 == source);
-        let t = head.ok_or_else(|| Error::Invalid(format!("the lease has no head of {source}")))?.1;
-        let rank = rank.ok_or_else(|| Error::Invalid(format!("writer {source} has no rank")))?;
-        let output = lease.lance.iter().find(|l| l.0 == lease.table).map(|l| (lease.table, l.1));
-        out.push(Box::new(Writer { source: t, name: source.clone(), rank, output, sent: vec![] }));
-    }
-    Ok(out)
-}
-
 /// Source range `r` under `[rank]`.
 pub(crate) fn under(rank: i64, r: PosRange) -> PosRange {
     let prefixed = |p: Pos| Pos([&[rank][..], &p.0].concat());
@@ -148,130 +121,9 @@ pub(crate) fn under(rank: i64, r: PosRange) -> PosRange {
     PosRange { lo: prefixed(r.lo), hi: Some(hi) }
 }
 
-/// Writer `name` copying table `source`: each row at `[rank] ++ its source _pos`, with the
-/// source's columns but `_rowaddr` and the `__fg_*` fields but its row stamp `__fg_h`, `_id` qualified as `name/_id`,
-/// `_parent` the source `_id`, and `_source = name`. A source void voids the copies under
-/// `[rank]`: those sent in this lease (rows committed before it were voided at its start).
-struct Writer {
-    source: TableId,
-    name: String,
-    rank: i64,
-    output: Option<(TableId, u64)>,
-    /// The rows this lease wrote: positions per file.
-    sent: Vec<(FileId, Vec<Pos>)>,
-}
-
-impl Writer {
-    /// Voids every row committed under `[rank]` before the first copy: each run copies its
-    /// source whole, so a redefined or edited source replaces the writer's rows.
-    async fn clear(&mut self, sink: &mut Sink) -> Result<()> {
-        if self.output.is_some() {
-            let all = vec![PosRange { lo: Pos(vec![self.rank]), hi: Some(Pos(vec![self.rank + 1])) }];
-            self.void(&all, sink).await?;
-            self.output = None;
-            sink.downstream(Msg::Void(all)).await;
-        }
-        Ok(())
-    }
-
-    async fn on(&mut self, ev: Event, sink: &mut Sink) -> Result<()> {
-        self.clear(sink).await?;
-        match ev.msg {
-            Msg::Rows { batch, file } => {
-                sink.read(&[file]);
-                let rows = self.ranked(&batch)?;
-                if rows.num_rows() > 0 {
-                    let file = sink.rows(&rows).await?;
-                    let list = rows.column_by_name("_pos").map(|c| c.as_any().downcast_ref::<ListArray>());
-                    if let Some(Some(list)) = list {
-                        self.sent.push((file, Pos::from_arrow(list)?));
-                    }
-                    sink.downstream(Msg::Rows { batch: crate::sink::addressed((file, 0), &rows)?, file })
-                        .await;
-                }
-            }
-            Msg::Void(ranges) if ranges.is_empty() => {}
-            Msg::Void(ranges) => {
-                let ranges: Vec<PosRange> = ranges.into_iter().map(|r| under(self.rank, r)).collect();
-                self.void(&ranges, sink).await?;
-                sink.downstream(Msg::Void(ranges)).await;
-            }
-            _ => {} // its source's marks: positions not under `[rank]`; the lease's edge ends it
-        }
-        Ok(())
-    }
-
-    async fn void(&mut self, ranges: &[PosRange], sink: &mut Sink) -> Result<()> {
-        let within = |p: &Pos| ranges.iter().any(|r| r.contains(p));
-        for (file, pos) in &self.sent {
-            let gone: Vec<u32> = (0..pos.len() as u32).filter(|i| within(&pos[*i as usize])).collect();
-            if !gone.is_empty() {
-                sink.void(*file, gone);
-            }
-        }
-        void_stored(sink, self.output, ranges, |_| true).await
-    }
-
-    /// `batch`'s copied columns, `_pos` under prefix `[rank]`, `_id` qualified, `_parent` and
-    /// `_source`.
-    fn ranked(&self, batch: &RecordBatch) -> Result<RecordBatch> {
-        let schema = batch.schema();
-        let fg = |n: &str| n.starts_with("__fg_") && n != "__fg_h"; // a copy keeps its source's row stamp
-        let skip = |n: &str| n == ADDR || fg(n) || n == "_source" || n == "_parent";
-        let mut fields: Vec<Arc<Field>> = vec![];
-        let mut columns: Vec<ArrayRef> = vec![];
-        for (f, c) in schema.fields().iter().zip(batch.columns()).filter(|(f, _)| !skip(f.name())) {
-            let c = match f.name().as_str() {
-                "_pos" => {
-                    let list = c.as_any().downcast_ref::<ListArray>();
-                    let list = list.ok_or_else(|| Error::Invalid("_pos is not a position list".into()))?;
-                    let pos =
-                        Pos::from_arrow(list)?.into_iter().map(|p| Pos([&[self.rank][..], &p.0].concat()));
-                    Arc::new(Pos::to_arrow(&pos.collect::<Vec<_>>())) as ArrayRef
-                }
-                "_id" => {
-                    fields.push(Arc::new(Field::new("_parent", DataType::Utf8, true)));
-                    columns.push(c.clone());
-                    let ids =
-                        c.as_string::<i32>().iter().map(|id| id.map(|id| format!("{}/{id}", self.name)));
-                    Arc::new(StringArray::from_iter(ids)) as ArrayRef
-                }
-                _ => c.clone(),
-            };
-            fields.push(f.clone());
-            columns.push(c);
-        }
-        let n = batch.num_rows();
-        fields.push(Arc::new(Field::new("_source", DataType::Utf8, true)));
-        columns.push(Arc::new(StringArray::from_iter_values(std::iter::repeat_n(&self.name, n))));
-        let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(n));
-        Ok(RecordBatch::try_new_with_options(Arc::new(Schema::new(fields)), columns, &options)?)
-    }
-}
-
-impl Driver for Writer {
-    fn inputs(&self) -> Vec<InputSpec> {
-        vec![InputSpec { table: self.source, ordered: true, columns: vec![] }]
-    }
-    fn event<'a>(&'a mut self, ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
-        Box::pin(self.on(ev, sink))
-    }
-    fn round<'a>(&'a mut self, _: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
-        Box::pin(std::future::ready(Ok(())))
-    }
-    fn finish<'a>(&'a mut self, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
-        Box::pin(self.clear(sink))
-    }
-}
-
 /// `n` worker slots of `op` under the lease's env; a class op's calls run on its `Init`. An op
 /// this host's policy refuses gets slots that fail each call, so only its rows fail.
-pub(crate) async fn slots(
-    node: &Node,
-    lease: &Lease,
-    op: &fg_logic::ir::OpSpec,
-    n: usize,
-) -> Result<crate::procs::Slots<'static>> {
+pub(crate) async fn slots(node: &Node, lease: &Lease, op: &OpSpec, n: usize) -> Result<Slots<'static>> {
     if let Err(refused) = node.host.guard.admit(&op.name, &op.op_key) {
         return refusing(refused.to_string()).await;
     }

@@ -2,6 +2,7 @@ import datetime
 import os
 import re
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pyarrow as pa
@@ -115,6 +116,10 @@ def test_version_as_of_number_and_job(p, tmp_path):
     with pytest.raises(KeyError, match="version 99 of table t"):  # errors.md: a version that never was
         rows(p, "SELECT x FROM t FOR VERSION AS OF 99")
     assert rows(p, f"SELECT d FROM t FOR VERSION AS OF '{job.id}' ORDER BY _pos") == [{"d": 2}, {"d": 4}]
+    t["d"] = fg.op(documented)(t.x, 3)  # an edited op: the earlier job still reads its own cells
+    assert p.run(t.d).wait(10).status == "succeeded"
+    assert rows(p, "SELECT d FROM t ORDER BY _pos") == [{"d": 3}, {"d": 6}]
+    assert rows(p, f"SELECT d FROM t FOR VERSION AS OF '{job.id}' ORDER BY _pos") == [{"d": 2}, {"d": 4}]
     gate = tmp_path / "gate"
     t["h"] = fg.op(hold)(t.x, str(gate))
     running = p.run(t.h)
@@ -172,3 +177,47 @@ def test_fg_versions_and_information_schema(p):
     assert versions == [{"job": None, "rows": 1}, {"job": None, "rows": 1}, {"job": job.id, "rows": 2}]
     names = {r["table_name"] for r in rows(p, "SELECT table_name FROM information_schema.tables")}
     assert "t" in names
+
+
+def pair(x: int) -> Iterator[dict]:
+    yield from ({"id": f"{x}.{i}", "k": i} for i in range(2))
+
+
+def test_fg_tables_rows_ops_and_names_are_the_current_definitions(p):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(300)])
+    t["y"] = fg.op(double)(t.x)
+    v = p.view("v", "SELECT _id, y FROM t WHERE y >= 0")
+    kids = p.table("kids", fg.op(pair)(t.x))
+    for n in (300, 301):
+        assert p.run(t, v, kids).wait(60).status == "succeeded"
+        got = {r["name"]: r for r in rows(p, "SELECT name, op, columns, rows FROM fg.tables")}
+        assert sorted(got) == ["kids", "t", "v"], "no table of a derived name (_<hash>)"
+        assert [got[x]["rows"] for x in ("t", "v", "kids")] == [n, n, 2 * n], "rows at the head"
+        assert got["kids"]["op"] == "pair", "the op writing its rows"
+        assert {c["name"]: c["op"] for c in got["t"]["columns"]}["y"] == "double", "the column's op"
+        if n == 300:
+            t.append([{"id": "300", "x": 300}])
+
+
+def always_fails(x: int) -> int:
+    raise ValueError(f"no value for {x}")
+
+
+def test_a_column_whose_rows_all_failed_has_its_declared_type(p):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(3)])
+    t["y"] = fg.op(always_fails, retries=1)(t.x)
+    assert p.run(t.y).wait(60).status == "failed"
+    assert pa.types.is_int64(p.sql("SELECT y FROM t").to_arrow().schema.field("y").type)
+    assert rows(p, "SELECT sum(y) AS s FROM t") == [{"s": None}], "SUM over all NULLs is NULL"
+
+
+def labelled(x: int) -> str:
+    return str(x)
+
+
+def test_fg_ops_reaches_lists_the_op_itself_first(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(labelled)(t.x)
+    assert p.run(t.y).wait(30).status == "succeeded"
+    [r] = rows(p, "SELECT reaches[1] AS first FROM fg.ops WHERE name = 'labelled'")
+    assert r["first"].partition("=")[0].endswith(".labelled"), r

@@ -94,9 +94,8 @@ fn change(s: &Shared, table: TableId, parts: &[(JobId, &Part)], upserts: &[RowAd
             let recipe = Some(c.recipe).filter(|k| *k != Key::default()); // as read (K19)
             let kind = FileKind::Cells { fragment, column, op_key, failed, whole: c.whole, recipe };
             let schema = Arc::new(Schema::new(vec![value_type(&c.column, &c.value_type)?]));
-            let (id, path, tail, rows, size) =
-                (c.id, path(format!("c{}", c.id.0)), c.tail.clone(), c.rows, c.size);
-            let extra = c.extra.clone();
+            let (id, path, tail) = (c.id, path(format!("c{}", c.id.0)), c.tail.clone());
+            let (extra, rows, size) = (c.extra.clone(), c.rows, c.size);
             change.files.push(FileRef { id, kind, path, tail, extra, rows, size, schema });
         }
         for (fragment, offsets) in &p.voids {
@@ -227,9 +226,7 @@ pub(crate) async fn run(s: &Arc<Shared>) {
                 _ => _ = flight.tables.remove(t),
             }
         }
-        for (_, files) in in_flight {
-            files.iter().for_each(|f| _ = flight.files.remove(f));
-        }
+        in_flight.iter().flat_map(|f| &f.1).for_each(|f| _ = flight.files.remove(f));
     }
     if result.is_err() {
         s.links.finish(std::mem::take(&mut tickets), false); // the rounds after it on its chains refuse
@@ -332,13 +329,14 @@ async fn commit_parts(
             record.values.extend(p.part.values.iter().map(|v| crate::values::value_row(v, jobs[id])));
         }
     }
-    // What 1→N ops expanded whole: coverage of their inputs, recorded once their children commit.
+    // 1→N coverage rides its children's round, or follows it when the round writes the input.
     let each = kept.iter().flat_map(|(id, ps)| ps.iter().map(move |p| (jobs[id], p)));
-    let expanded: Vec<_> = each.flat_map(|(j, p)| p.part.expanded.iter().map(move |e| (j, e))).collect();
+    let each = each.flat_map(|(j, p)| p.part.expanded.iter().map(move |e| (j, e)));
+    let (after, rides): (Vec<_>, Vec<_>) = each.partition(|e| tables.contains(&e.1.table));
+    record.coverage = crate::options::expanded(&s.catalog, &rides).await?;
     let no_records = record.chains.is_empty() && record.links.is_empty() && record.values.is_empty();
     if changes.is_empty() && record.packs.is_empty() && no_records {
-        s.catalog.put(&crate::options::expanded(&s.catalog, &expanded).await?).await?;
-        return Ok(BTreeMap::new());
+        return s.catalog.put(&record.coverage).await.map(|()| BTreeMap::new());
     }
     let (ending, edits) = s.round_edits(kept, jobs, !changes.is_empty()); // ends ride a manifest
     record.edits.extend(edits);
@@ -354,7 +352,7 @@ async fn commit_parts(
     kept.iter()
         .flat_map(|(id, ps)| ps.iter().filter_map(|p| Some((id.0, p.part.bundle?))))
         .for_each(|(g, pack)| s.bundle_stored(g, pack));
-    s.catalog.put(&crate::options::expanded(&s.catalog, &expanded).await?).await?;
+    s.catalog.put(&crate::options::expanded(&s.catalog, &after).await?).await?;
     s.round.fetch_max(round, std::sync::atomic::Ordering::Relaxed);
     let mut heads = BTreeMap::new();
     for t in tables {
@@ -374,8 +372,7 @@ async fn committed(
     let system = crate::metrics::system_tables(s, kept.iter().map(|((g, _), _)| g));
     let (mut acks, mut streams) = (BTreeMap::<_, (Vec<(TableId, u64)>, bool)>::new(), vec![]);
     {
-        let mut intake = s.intake.lock().unwrap();
-        let mut runs = s.runs.lock().unwrap();
+        let (mut intake, mut runs) = (s.intake.lock().unwrap(), s.runs.lock().unwrap());
         for ((g, t), parts) in kept {
             let files: Vec<FileId> =
                 parts.iter().flat_map(|p| provides(&p.part).chain(landed(&p.part))).collect();
@@ -388,8 +385,7 @@ async fn committed(
             run.tally(parts.iter().map(|p| &p.part), *t, &system);
         }
     }
-    // One Ack per lease names every stream of it the round committed. A node gone before its
-    // ack learns the committed seq on resend.
+    // One Ack per lease names every stream of it the round committed; a lost one is learned on resend.
     for (g, (mut seqs, refill)) in acks {
         let ids = if refill { s.refill(g).await } else { 0..0 };
         let (t, seq) = seqs.remove(0);

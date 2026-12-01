@@ -112,7 +112,7 @@ impl Runtime {
         rows: PyArrowType<RecordBatch>,
         blobs: &Bound<PyDict>,
     ) -> PyResult<()> {
-        let rows = [vec![rows.0], crate::blobs::blob_rows(Some(blobs))?].concat();
+        let rows = [crate::blobs::blob_rows(Some(blobs))?, vec![rows.0]].concat(); // blobs first
         self.done(py, Rpc::Append { table: name }, rows)
     }
 
@@ -124,7 +124,7 @@ impl Runtime {
         row: PyArrowType<RecordBatch>,
         blobs: &Bound<PyDict>,
     ) -> PyResult<()> {
-        let rows = [vec![row.0], crate::blobs::blob_rows(Some(blobs))?].concat();
+        let rows = [crate::blobs::blob_rows(Some(blobs))?, vec![row.0]].concat(); // blobs first
         self.done(py, Rpc::Update { table: name, id: row_id }, rows)
     }
 

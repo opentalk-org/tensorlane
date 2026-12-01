@@ -338,16 +338,18 @@ async fn view_driver_stores_rows_and_voids_them_by_id() {
     let mut send = async |rows: &[Row<'_>]| {
         let msg = Msg::Rows { batch: edge("g", rows), file: FileId(16) };
         d.on(Event { table: TableId(1), msg }, &mut sink).await?;
-        let Some(Msg::Rows { batch, file }) = down.recv().await else { panic!("no rows") };
-        Ok::<_, fg_model::Error>((show(Some(batch)), file))
+        let ms: Vec<Msg> = std::iter::from_fn(|| down.try_recv().ok()).collect();
+        let Some(Msg::Rows { file: f, .. }) = ms.first() else { panic!("no rows") };
+        Ok::<_, fg_model::Error>((ms.iter().flat_map(|m| show(m.batch().cloned())).collect::<Vec<_>>(), *f))
     };
     let (got, written) =
         send(&[("a", "g", 1, 1, &[0]), ("b", "g", 2, 1, &[1]), ("c", "g", 3, 1, &[2])]).await.unwrap();
     assert_eq!(got, ["b,2:1@[1]", "c,3:1@[2]"]);
-    // An update of b: −1 old, +1 new; a's −1 is filtered out before it reaches the store.
-    let got =
-        send(&[("b", "g", 2, -1, &[1]), ("b", "g", 5, 1, &[1]), ("a", "g", 1, -1, &[0])]).await.unwrap().0;
-    assert_eq!(got, ["b,2:-1@[1]", "b,5:1@[1]"]);
+    // An update of b: −1 old, then +1 new; a's −1 is filtered out before it reaches the store. c's −1
+    // lacks the value its filter reads (a cell this job computed): its position drops c for its +1.
+    let b: [Row; 3] = [("b", "g", 2, -1, &[1]), ("b", "g", 5, 1, &[1]), ("a", "g", 1, -1, &[0])];
+    let got = send(&[&b[..], &[("c", "g", 0, -1, &[2]), ("c", "g", 7, 1, &[2])]].concat()).await.unwrap().0;
+    assert_eq!(got, ["b,2:-1@[1]", "b,5:1@[1]", "c,7:1@[2]"]);
     assert!(send(&[("z", "g", 9, -1, &[9])]).await.is_err(), "a −1 of a row never written");
     sink.publish(fg_model::wire::Round::Now).await.unwrap();
     let link = coordinator.accept().await.unwrap();
@@ -356,7 +358,7 @@ async fn view_driver_stores_rows_and_voids_them_by_id() {
             break *p;
         }
     };
-    assert_eq!((part.files.len(), part.voids), (2, vec![(written, vec![0])]));
+    assert_eq!((part.files.len(), part.voids), (2, vec![(written, vec![0]), (written, vec![1])]));
 }
 
 /// A merge's output runs end at a bounded key map: 8 runs of 600 keys merge into 4096 + 704.

@@ -251,3 +251,52 @@ def test_closures_and_lambdas_ship_to_workers(p, reopen, tmp_path):
         print(p.run(t.d).wait(60).status, p.get(t.d))
         """)
     assert run_script(script, tmp_path).split("\n")[-2] == "succeeded [D(a=1)]"
+
+
+# Scripts whose top level a worker once ran again: workers get only what the ops reach, as the
+# client had it, so a def under `if`, an argv value and a top-level `p.run` all work unguarded.
+SCRIPTS = {
+    "def_under_if": "if True:\n\n    def inc(x: int) -> int:\n        return x + 1\n",
+    "argv_read_by_the_op": "import sys\n\nSTEP = int(sys.argv[1])\n\n\n"
+    "def inc(x: int) -> int:\n    return x + STEP\n",
+    "top_level_run": "def inc(x: int) -> int:\n    return x + 1\n\n\ndef show(job):\n    print(job.status)\n",
+}
+
+
+@pytest.mark.parametrize("label", SCRIPTS)
+def test_a_script_ships_only_what_its_ops_reach(label, reopen, tmp_path):
+    script = (
+        reopen
+        + SCRIPTS[label]
+        + textwrap.dedent("""\
+        t = p.table("t", [{"id": str(i), "x": i} for i in range(2)])
+        t["y"] = fg.op(inc, retries=1)(t.x)
+        job = p.run(t.y).wait(60)
+        print(job.status, p.get(t.y))
+        """)
+    )
+    assert run_script(script, tmp_path, args=["1"]).split("\n")[-2] == "succeeded [1, 2]"
+
+
+def test_a_script_value_an_op_reaches_that_cannot_ship_fails_before_submit(p, reopen, tmp_path):
+    script = reopen + textwrap.dedent("""\
+        import threading
+
+        LOCK = threading.Lock()
+
+
+        def locked(x: int) -> int:
+            with LOCK:
+                return x
+
+
+        t = p.table("t", [{"id": "a", "x": 1}])
+        t["y"] = fg.op(locked)(t.x)
+        try:
+            p.run(t.y)
+        except TypeError as e:
+            print("refused:", e)
+        """)
+    out = run_script(script, tmp_path)
+    assert out.startswith("refused:") and "'LOCK'" in out, out
+    assert p.sql("SELECT count(*) AS n FROM fg.jobs").to_pylist() == [{"n": 0}], "nothing was submitted"

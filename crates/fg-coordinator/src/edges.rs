@@ -12,6 +12,7 @@ use fg_model::fleet::Edge;
 use fg_model::ids::{JobId, TableId};
 use fg_model::part::{EdgeTime, Part};
 use fg_model::wire::Lease;
+use fg_store::catalog::Catalog;
 use fg_store::reconcile::{CatalogEdit, PROJECT};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -47,17 +48,25 @@ impl Edges {
         let none = Default::default();
         let d = fg_logic::diagram::diagram(&plan.graph, &plan.selection, &plan.views, &tables, &none);
         let table = |id: &str| ids.get(id.split(['.', '<']).next().unwrap_or(id)).copied();
-        let lines = d.edges.into_iter().map(|e| {
+        // A box's parts land in its lease's table: a 1→N op's in the table its writer fills, a value's
+        // in the table it reads.
+        let all = targets.iter().flat_map(|t| std::iter::once(t).chain(&t.also));
+        let leased: BTreeMap<String, TableId> =
+            all.flat_map(|t| t.names.iter().map(|n| (fg_logic::diagram::id(n), t.t))).collect();
+        let ops = |b: &&fg_logic::diagram::Box| ["column", "rows", "value", "actor"].contains(&&*b.kind);
+        // An op output with a derived name (`_<hash>`) is titled by its op.
+        let unnamed: Vec<_> = d.boxes.iter().filter(ops).filter(|b| b.id.starts_with('_')).collect();
+        let title = |id: &str| unnamed.iter().fold(id.to_owned(), |id, b| id.replace(&b.id, &b.label));
+        let lines = d.edges.iter().map(|e| {
             let to = d.boxes.iter().find(|b| b.id == e.to);
-            let op = to.filter(|b| ["column", "rows", "value", "actor"].contains(&b.kind.as_str()));
             let column = to.filter(|b| b.kind == "column").and_then(|b| b.id.split_once('.')).map(|c| c.1);
             Line {
-                tables: table(&e.from).zip(table(&e.to)),
-                op: op.map(|b| b.label.clone()),
+                tables: table(&e.from).zip(leased.get(&e.to).copied().or_else(|| table(&e.to))),
+                op: to.filter(ops).map(|b| b.label.clone()),
                 column: column.map(str::to_owned),
                 label: serde_json::json!([e.label]).to_string(),
-                upstream: e.from,
-                downstream: e.to,
+                upstream: title(&e.from),
+                downstream: title(&e.to),
             }
         });
         Edges { lines: lines.collect(), sums: BTreeMap::new() }
@@ -110,6 +119,31 @@ impl Edges {
             })
             .collect()
     }
+}
+
+/// The counts of `target`'s columns at submit, from the catalog: each has its table's rows at the
+/// head to read (`total`), and the rows its coverage holds are `cached` (never read again) unless
+/// `rerun` (`refresh=`) calls them again.
+pub(crate) async fn known(catalog: &Catalog, target: &Target, rerun: bool) -> Vec<(String, Count)> {
+    use fg_model::{ids::Key, record::Coverage, record::File};
+    let t = target.t;
+    let read = async {
+        let files = catalog.files(t, catalog.head(t).await.ok()??).await.ok()?;
+        Some((files, catalog.coverage(t).await.ok()?, catalog.recipes(t).await.ok()?))
+    };
+    let (files, coverage, recipes) = read.await.unwrap_or_default();
+    let fragments = || files.iter().filter(|f| f.column_name.is_none());
+    let total = (!files.is_empty()).then(|| fragments().map(|f| f.rows).sum());
+    let holds = |f: &File, column: &str, key: Key| {
+        let reads = || fg_store::keep::reads(column, f.id, &recipes, &files);
+        let held = |c: &&Coverage| c.fragment == f.id && c.column_name == column;
+        coverage.iter().find(held).is_some_and(|c| c.recipe == key && c.files_read == reads())
+    };
+    let count = |r: &(String, _, Key, _)| {
+        let cached = fragments().filter(|&f| !rerun && holds(f, &r.0, r.2)).map(|f| f.rows).sum();
+        (r.0.clone(), Count { total, cached, ..Count::default() })
+    };
+    target.recipes.iter().map(count).collect()
 }
 
 /// The job's lease groups, every live reader of a table before its writers: a writer's lease then

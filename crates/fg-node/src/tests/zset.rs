@@ -77,8 +77,8 @@ async fn a_long_follow_spills_the_positions_of_its_rows() {
             .unwrap();
         assert!(matches!(down.recv().await, Some(Msg::Rows { .. })));
     }
-    let held: usize = d.placed.iter().map(|p| p.1.len()).sum();
+    let held = d.written.held();
     assert!(held <= 1, "{held} rows' positions in memory, over a spill budget of 1 byte");
     let void = vec![PosRange { lo: Pos(vec![3]), hi: Some(Pos(vec![5])) }];
-    assert_eq!(voided(&d.placed, &void, false).unwrap().len(), 2, "k3 and k4, spilled, are still found");
+    assert_eq!(d.voided(&void, false).await.unwrap().len(), 2, "k3 and k4, spilled, are still found");
 }

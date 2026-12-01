@@ -22,10 +22,9 @@ use futures::future::BoxFuture;
 use std::path::Path;
 use std::sync::Arc;
 
-/// The actor an actor lease hosts, and the calls routed to it (`actor/<name>/<seq>/<ticket>`,
-/// the ticket being the lease's `region.session`). Its chain is keyed by its init call
-/// (`cell_key(op_key, constants, [])`) and starts where the lease's stored chain says. Only a
-/// `resume=` op checkpoints, so a restart resumes exactly when a checkpoint exists.
+/// The actor an actor lease hosts, and the calls routed to it (`actor/<name>/<seq>/<ticket>`, the
+/// ticket being the lease's `region.session`). Its chain, keyed by its init call, starts at its last
+/// checkpoint in the lease's own block: each session logs `[block, seq]` from seq 0.
 pub(crate) async fn actor(
     node: &Node,
     lease: &Lease,
@@ -47,7 +46,8 @@ pub(crate) async fn actor(
         if lease.region.rank.is_some() {
             host = Arc::new(crate::ranks::Once(host, Default::default()));
         }
-        let actor = Actor::new(op.clone(), init, true, host, start(lease, call_key));
+        let start = Start { block: lease.blocks.start, ..start(lease, call_key) };
+        let actor = Actor::new(op.clone(), init, true, host, start);
         let ticket = lease.region.session.clone().unwrap_or_default();
         let named = match lease.region.rank {
             Some((r, _)) if r > 0 => format!("{named}@{r}"), // rank r's streams: `actor/<name>@<r>/…`
@@ -79,7 +79,9 @@ pub(crate) async fn build(
     }
     drivers.extend(chains(node, lease, ir, packed).await?);
     drivers.extend(crate::drivers::view(node, lease, ir, dir).await?);
-    drivers.extend(crate::drivers::writers(lease, ir)?);
+    for writer in crate::writer::writers(lease, ir)? {
+        drivers.push(writer.start(node, lease, ir).await?);
+    }
     let mut columns = vec![];
     for mut stage in crate::stages::stages(lease, ir)? {
         let assigned = lease.env.workers.iter().any(|w| w.ops.iter().any(|o| o.op == stage.op.name));

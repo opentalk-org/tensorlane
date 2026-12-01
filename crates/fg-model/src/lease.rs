@@ -97,6 +97,7 @@ pub struct LeaseOptions {
     /// The leased table's `disk_cache=`: the node keeps its uploads of it on disk.
     pub disk_cache: bool,
     /// The listed editable inputs it reads: live without `follow` too (execution.md), it watches their edits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub live: Vec<TableId>,
 }
 

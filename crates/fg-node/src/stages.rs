@@ -40,6 +40,8 @@ pub struct Stage {
     pub slots: usize,
     /// The streams it reads, at their versions (K19): its cell keys take them.
     pub streams: Vec<Key>,
+    /// The type its op declares (`Op.returns`): its cells' type when no cell has one.
+    pub declared: Option<arrow_schema::DataType>,
 }
 
 impl Stage {
@@ -49,7 +51,8 @@ impl Stage {
         let (keys, column, store) = (vec![op.op_key], column.to_owned(), ir::Store::Stored);
         let params = args.into_iter().map(|a| (a.clone(), Param::Column { column: a, fields: vec![] }));
         let (params, constants, coverage, cache) = (params.collect(), vec![], vec![], vec![]);
-        Stage { column, op, params, constants, store, keys, coverage, cache, slots: 1, streams: vec![] }
+        let (slots, streams, declared) = (1, vec![], None);
+        Stage { column, op, params, constants, store, keys, coverage, cache, slots, streams, declared }
     }
 
     /// The recipe key of the stage's cells.
@@ -113,6 +116,9 @@ pub(crate) fn stages(lease: &Lease, ir: &LeaseIr) -> Result<Vec<Stage>> {
             (st.coverage, st.cache) = (vec![], vec![]); // `refresh=`: every row is called again
         }
         st.streams = streams(lease, &st.params)?;
+        let declared = state.declared.iter().find(|d| d.0 == lease.table && d.1 == *column);
+        let declared = declared.map(|d| fg_store::schema::field_of(column, Some(d.2.as_str()))).transpose()?;
+        st.declared = declared.map(|f| f.data_type().clone());
         let workers = lease.env.workers.iter().find(|w| w.ops.iter().any(|l| l.op == op.name));
         st.slots = workers.map_or(1, |w| w.count.max(1) as usize);
         stages.push(st);

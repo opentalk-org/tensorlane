@@ -86,7 +86,8 @@ def test_cluster_requests_match_requests_md(s3, tmp_path, monkeypatch):
                 want[k] = want.get(k, 0) + n
             text = f"{row}.cluster: {got}, target {want}"
             if any(n > want.get(k, 0) for k, n in got.items()):
-                over.append(text + "".join(f"\n      {r}" for r in seen))  # each request, for the owner
+                said = [p.sql(f"SELECT * FROM fg.{t}").to_pylist()[-2:] for t in ("errors", "logs")]
+                over.append(text + "".join(f"\n      {r}" for r in seen + said))  # for the owner
             elif got != want:
                 below.append(text)
 

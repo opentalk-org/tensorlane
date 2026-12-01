@@ -7,6 +7,7 @@ import signal
 import subprocess
 import tempfile
 import time
+from collections.abc import Iterator
 from operator import itemgetter
 from pathlib import Path
 
@@ -295,3 +296,26 @@ def read_back(blob) -> int:
         rest = len(f.read())
         assert len(mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)) == rest + (1 << 19)
     return rest
+
+
+def halves(x: int) -> Iterator[dict]:
+    yield from ({"id": f"{x}.{i}", "h": x / 2} for i in range(2))
+
+
+def summed(xs: Iterator[int]) -> int:
+    return sum(xs)
+
+
+def test_edges_count_one_to_n_and_n_to_one_reads_under_op_names(p):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(4)])
+    kids, total = p.table("kids", fg.op(halves)(t.x)), fg.op(summed)(t.x)
+    job = p.run(kids, total).wait(60)
+    assert job.status == "succeeded" and p.get(total) == 6
+    q = f"SELECT upstream, downstream, op, rows_in FROM fg.edges WHERE job = '{job.id}'"
+    edges = p.sql(q).to_pylist()
+    names = ({e["upstream"] for e in edges} | {e["downstream"] for e in edges}) - {None}
+    assert not [n for n in names if n.startswith("_") or "<_" in n], f"no derived (_<hash>) names: {edges}"
+    by_op = {e["op"]: e["rows_in"] for e in edges if e["op"]}
+    assert by_op.get("halves") == 4 and by_op.get("summed") == 4, edges
+    out, js = fg_cmd(p, "graph", job.id), fg_cmd(p, "graph", job.id, "--json")
+    assert out.returncode == 0 and json.loads(out.stdout) == json.loads(js.stdout), "fg graph prints JSON"

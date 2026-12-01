@@ -29,6 +29,7 @@ fn call_records_carry_op_key_status_and_constant_args() -> Result<()> {
         at: (10, 20),
         ok,
         stats: stats(ok),
+        cached: 0,
     };
     let got = calls(&op, &args, &[call(1, false), call(2, true)])?.expect("two records");
     let text = |c: &str, i| array_value_to_string(got.column_by_name(c).unwrap(), i).unwrap();
@@ -46,6 +47,10 @@ fn call_records_carry_op_key_status_and_constant_args() -> Result<()> {
     let stored =
         fg_store::system::dataset_rows(fg_store::system::CALLS, &got, fg_model::ids::JobId(5), (1, 0))?;
     assert_eq!(stored.num_rows(), 2);
+    assert_eq!(text("rows_cached", 1), "0", "a worker call answers from no cache");
+    let hits = calls(&op, &args, &[CallRecord { cached: 4, ..call(1, true) }])?.expect("one record");
+    let text = |c: &str| array_value_to_string(hits.column_by_name(c).unwrap(), 0).unwrap();
+    assert_eq!((text("status"), text("rows_cached")), ("cached".into(), "4".into()), "a batch's hits");
     assert!(calls(&op, &args, &[])?.is_none());
     Ok(())
 }
@@ -73,8 +78,8 @@ fn an_opened_secret_is_a_constant_its_call_records_name_but_never_show() -> Resu
         );
     }
     let args = CallArgs::of(&[("k".to_owned(), op.init["token"].clone())]);
-    let call =
-        CallRecord { key: Key([9; 16]), attempt: 1, rows: (1, 1), at: (10, 20), ok: true, stats: None };
+    let (key, rows, at, stats) = (Key([9; 16]), (1, 1), (10, 20), None);
+    let call = CallRecord { key, attempt: 1, rows, at, ok: true, stats, cached: 0 };
     let got = calls(op, &args, &[call])?.expect("one record");
     let text = array_value_to_string(got.column_by_name("args").unwrap(), 0).unwrap();
     assert_eq!(text, "{k: secret:api}", "the record names the secret, not its value");

@@ -191,18 +191,20 @@ impl Keyed {
         let schema =
             self.schema.get_or_insert_with(|| Arc::new(Schema::new(nullable(rows.schema())))).clone();
         let rows = if schema == rows.schema() { rows } else { by_name(&schema, &rows)? };
-        let keys: Vec<Key> = keys.iter().flatten().copied().collect();
-        let b = self.mem.len() as u32;
-        for (i, k) in keys.iter().enumerate() {
-            self.index.entry(*k).or_default().push((b, i as u32));
-        }
-        self.bytes += rows.get_array_memory_size() + INDEXED * rows.num_rows();
-        self.mem.push(rows);
-        self.keys.push(keys);
+        self.hold(keys.iter().flatten().copied().collect(), rows);
         if self.bytes > self.spill.budget {
             self.flush().await?;
         }
         Ok(())
+    }
+
+    /// Holds `rows` in memory under `keys`, one per row.
+    fn hold(&mut self, keys: Vec<Key>, rows: RecordBatch) {
+        let b = self.mem.len() as u32;
+        keys.iter().enumerate().for_each(|(i, k)| self.index.entry(*k).or_default().push((b, i as u32)));
+        self.bytes += rows.get_array_memory_size() + INDEXED * rows.num_rows();
+        self.keys.push(keys);
+        self.mem.push(rows);
     }
 
     /// Spills the memory part as one sorted run, then merges a full tier of runs.
@@ -258,11 +260,9 @@ impl Keyed {
     async fn merge(&mut self, inputs: &[Spilled]) -> Result<Vec<Spilled>> {
         let cap = (self.spill.budget / 32).max(PAGE);
         let mut done = vec![];
-        let mut heads: Vec<(usize, RecordBatch, usize)> = vec![];
-        for r in inputs.iter().filter(|r| r.rows > 0) {
-            heads.push((0, self.page(r, 0).await?, 0));
-        }
         let inputs: Vec<&Spilled> = inputs.iter().filter(|r| r.rows > 0).collect();
+        let heads = try_join_all(inputs.iter().map(|r| self.page(r, 0))).await?;
+        let mut heads: Vec<_> = heads.into_iter().map(|page| (0usize, page, 0usize)).collect();
         let (mut out, mut w) = (vec![], self.writer());
         loop {
             let mut best: Option<(Key, usize)> = None;
@@ -323,12 +323,23 @@ impl Keyed {
             })
         });
         found.extend(try_join_all(reads).await?);
-        match found.first() {
-            Some(f) => {
-                Ok(Some(consolidate(&concat_batches(&f.schema(), &found)?)?).filter(|b| b.num_rows() > 0))
-            }
-            None => Ok(None),
+        let Some(f) = found.first() else { return Ok(None) };
+        Ok(Some(consolidate(&concat_batches(&f.schema(), &found)?)?).filter(|b| b.num_rows() > 0))
+    }
+
+    /// The keys `pick` gives of the held rows, unconsolidated, one batch in memory or one spilled
+    /// page at a time: a scan in bounded memory.
+    pub(crate) async fn scan(
+        &self,
+        pick: impl Fn(&RecordBatch) -> Result<Vec<Option<Key>>>,
+    ) -> Result<Vec<Option<Key>>> {
+        let mut out = self.mem.iter().map(&pick).collect::<Result<Vec<_>>>()?.concat();
+        for (r, p) in self.runs.iter().flat_map(|r| (0..r.pages.len() - 1).map(move |p| (r, p))) {
+            let page = self.page(r, p).await?;
+            let rows = kept(page.project(&(0..page.num_columns() - 1).collect::<Vec<_>>())?, &self.keep)?;
+            out.extend(pick(&rows)?);
         }
+        Ok(out)
     }
 
     /// Drops the rows whose `_pos` fails `keep`, which must only ever drop more as positions grow
@@ -352,13 +363,7 @@ impl Keyed {
             let k: Vec<Key> = k.into_iter().zip(&mask).filter(|e| *e.1).map(|e| e.0).collect();
             let rows = filter_record_batch(&rows, &mask.into())?;
             if rows.num_rows() > 0 {
-                let b = self.mem.len() as u32;
-                k.iter()
-                    .enumerate()
-                    .for_each(|(i, key)| self.index.entry(*key).or_default().push((b, i as u32)));
-                self.bytes += rows.get_array_memory_size() + INDEXED * rows.num_rows();
-                self.keys.push(k);
-                self.mem.push(rows);
+                self.hold(k, rows);
             }
         }
         Ok(())

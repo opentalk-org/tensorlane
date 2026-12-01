@@ -22,7 +22,8 @@ print(job.status, p.sql("SELECT text FROM clips WHERE _id = 'main'").to_pylist()
 
 - `id` becomes the row's `_id`. Appending an existing `id` again is an error; use
   `clips.update("main", audio=...)` to replace a row's fields.
-- Rows computed before are cache hits. `fg.calls.rows_cached` counts them.
+- Rows computed before are cache hits: `job.progress()` counts them as `cached`, and
+  `fg.calls` rows with `status = 'cached'` hold the new rows the cache answered (`rows_cached`).
 - `p.run(clips)` runs every column of the table, each by its stored recipe.
 - To run a whole chain, list every step of it: `p.run(clips, scores)`. Steps upstream
   that are not listed are read as stored; new rows stop there.
@@ -47,7 +48,7 @@ print(job.status, p.sql("SELECT _id, _source, text FROM samples ORDER BY _pos").
 ```
 
 - A writer is named by the table it reads: here `more_clips`, so its rows have
-  `_source = 'more_clips'` and `_id` `"more_clips:<its id>"`.
+  `_source = 'more_clips'` and `_id` `"more_clips/<its id>"`.
 - An op over the dataset writes too, without a table of its own:
   `p.table("samples", fg.op(convert)(raw.audio))` names the writer `raw`.
 - The new writer's rows come after the rows already there; existing rows keep their place.

@@ -175,6 +175,7 @@ def test_reaches_lists_each_followed_name(module):
     m = module("import math\ndef h(x):\n    return x\ndef f(x):\n    return h(math.floor(x))\n")
     reaches = dict(r.split("=") for r in fg.op(m.f).walk.reaches)
     assert set(reaches) == {f"{m.__name__}.f", f"{m.__name__}.h", "math.floor"}
+    assert next(iter(reaches)) == f"{m.__name__}.f", "the op itself first, before what it reaches"
     assert all(len(h) == 16 and int(h, 16) >= 0 for h in reaches.values())
     assert reaches[f"{m.__name__}.h"] != reaches[f"{m.__name__}.f"]
 

@@ -12,15 +12,16 @@
 
 use crate::chain::{Chain, Start};
 use crate::range::{Host, Out, Reply, Sink};
-use arrow_array::{ArrayRef, BinaryArray, FixedSizeBinaryArray, Int64Array, RecordBatch, StringArray};
+use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray, Int64Array, RecordBatch, StringArray, StructArray};
 use fg_logic::ir::OpSpec;
 use fg_logic::keys::row_stamp;
 use fg_model::formats::Loc;
 use fg_model::ids::Pos;
-use fg_model::record::ChainKind;
+use fg_model::record::{ChainKind, ChainStatus};
 use fg_model::wire::{ActorCall, Init, Msg, Return};
 use fg_model::{Error, Result};
 use futures::FutureExt;
+use lance::deps::datafusion::arrow::util::display::array_value_to_string;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -180,7 +181,7 @@ impl Actor {
         };
         let error = reply.as_ref().err().map(|e| e.to_string());
         let (key, at, ok) = (self.chain.call_key, (started, crate::records::micros()), error.is_none());
-        let call = crate::records::CallRecord { key, attempt, rows: (1, 1), at, ok, stats: None };
+        let call = crate::records::CallRecord { key, attempt, rows: (1, 1), at, ok, stats: None, cached: 0 };
         let calls = crate::records::calls(&self.op, &crate::records::CallArgs::of(&[]), &[call])?;
         calls.into_iter().for_each(|c| sink.put(Out::Calls(c)));
         self.log(seq, &method, &args, reply.as_ref().ok(), error)?;
@@ -230,6 +231,7 @@ impl Actor {
         self.session.checkpointed(state.0.clone());
         let closed = self.chain.close(Some(state));
         sink.put(Out::Link(closed.link));
+        sink.put(Out::Chain(self.chain.record(ChainStatus::Open))); // a later session starts from it
         Ok(())
     }
 
@@ -242,7 +244,7 @@ impl Actor {
     }
 
     /// Holds one log row at `[block, seq]`, `_id` `<call key>/<block>.<seq>` like a chain yield's: method,
-    /// and args and reply as Arrow IPC bytes.
+    /// and args (`{name: value, …}`) and the reply's value as text, as `fg.calls.args` shows constants.
     fn log(
         &mut self,
         seq: u64,
@@ -253,14 +255,13 @@ impl Actor {
     ) -> Result<()> {
         let (pos, stamp) = (Pos(vec![self.chain.block, seq as i64]), row_stamp(self.chain.block, seq).0);
         let text = |s: Option<String>| Arc::new(StringArray::from(vec![s])) as ArrayRef;
-        let ipc = |b: Option<&RecordBatch>| b.map(crate::range::ipc).transpose();
-        let bytes = |b: Option<Vec<u8>>| Arc::new(BinaryArray::from_opt_vec(vec![b.as_deref()])) as ArrayRef;
+        let shown = |a: Option<ArrayRef>| a.filter(|a| !a.is_empty()).map(|a| array_value_to_string(&a, 0));
         let cols = [
             ("_id", text(Some(format!("{}/{}.{seq}", self.chain.call_key, self.chain.block)))),
             ("seq", Arc::new(Int64Array::from(vec![seq as i64])) as ArrayRef),
             ("method", text(Some(method.to_owned()))),
-            ("args", bytes(ipc(Some(args))?)),
-            ("reply", bytes(ipc(reply)?)),
+            ("args", text(shown(Some(Arc::new(StructArray::from(args.clone())) as ArrayRef)).transpose()?)),
+            ("reply", text(shown(reply.and_then(|r| r.columns().first().cloned())).transpose()?)),
             ("error", text(error)),
             ("_pos", Arc::new(Pos::to_arrow(&[pos]))),
             ("__fg_h", Arc::new(FixedSizeBinaryArray::try_from_iter(std::iter::once(stamp))?)),

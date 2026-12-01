@@ -193,3 +193,21 @@ def test_a_slow_row_and_the_rows_it_hands_off_each_run_once(p, tmp_path):
     assert p.run(t).wait(30).status == "succeeded"
     assert {x: n for x, n in counts(log).items() if n > 1} == {}, "a row's code runs once"
     assert column(p, "SELECT y FROM t ORDER BY _pos") == list(range(40))
+
+
+def inc(x: int) -> int:
+    return x + 1
+
+
+def test_a_rerun_counts_covered_rows_and_hits_as_cached(p):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(100)])
+    t["y"] = fg.op(inc)(t.x)
+    assert p.run(t).wait(30).status == "succeeded"
+    t.append([{"id": "new", "x": 1}])  # x = 1 again: a cache hit, not a call
+    job = p.run(t).wait(30)
+    assert job.status == "succeeded"
+    [row] = job.progress().to_pylist()
+    want = {"rows_in": 101, "done": 0, "cached": 101, "pending": 0, "failed": 0}
+    assert {k: row[k] for k in want} == want, row
+    q = "SELECT sum(rows_cached) AS c FROM fg.calls WHERE job = $1 AND status = 'cached'"
+    assert column(p, q.replace("$1", f"'{job.id}'")) == [1], "the hit's call record counts it"

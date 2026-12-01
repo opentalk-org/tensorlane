@@ -69,6 +69,8 @@ async fn warm_rerun_makes_no_lease_and_no_store_request() {
         "fg.jobs.bundle keeps the 64-hex hash"
     );
     assert!(r.targets.contains("t.y") && r.inputs.contains("\"t\"") && r.ir.is_some(), "{r:?}");
+    crate::blocks::flush(&c.0).await.unwrap(); // its new recipe; a plain rerun then sets no log deadline
+    assert!(c.wait(run(&c).await).await.is_ok() && c.0.blocks.unrecorded.lock().await.since.is_none());
     // The same op under other constants is another recipe: the coverage does not hold for it.
     let mut g = GraphSpec::default();
     g.column("t", "y", &OpSpec::new("f", Key([7; 16]), "python", "m:f"), &["x"]);

@@ -71,6 +71,18 @@ def test_follow_derived_rows_follow_deletes(p, follows):
     assert rows(p, "SELECT _id FROM t") == [{"_id": "b"}]
 
 
+def test_follow_update_replaces_a_row_of_a_view_filtered_on_a_computed_column(p, follows):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(double)(t.x)
+    v = p.view("v", "SELECT _id, y FROM t WHERE y IS NOT NULL")
+    job = follows(t, v)
+    wait_until(lambda: rows(p, "SELECT y FROM v") == [{"y": 2}], ROUND)
+    t.update("a", x=5)
+    wait_until(lambda: rows(p, "SELECT _id, y FROM v") == [{"_id": "a", "y": 10}], ROUND)
+    assert rows(p, "SELECT message FROM fg.errors") == []
+    assert p.job(job.id).status == "running"
+
+
 def test_follow_restarts_from_the_link_before_an_edited_row(p, follows):
     t = p.table("t", [{"id": f"r{i}", "x": i} for i in range(5)])
     sums = fg.op(running_sum)(t.x)

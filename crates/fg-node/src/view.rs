@@ -14,14 +14,16 @@
 use crate::aggregate::{Aggregate, Source};
 use crate::join::{Joined, scans};
 use crate::spill::Spill;
-use crate::zset::{Linear, POS, df, weighted, weights};
-use arrow_array::RecordBatch;
+use crate::zset::{Linear, POS, df, positions, weighted, weights};
+use arrow_array::{BooleanArray, RecordBatch};
 use arrow_schema::{Field, Schema, SchemaRef};
 use fg_model::Result;
-use fg_model::ids::Pos;
+use fg_model::ids::{Pos, PosRange};
 use fg_model::wire::{Mark, Msg};
 use futures::stream::StreamExt;
+use lance::deps::datafusion::arrow::compute::filter_record_batch;
 use lance::deps::datafusion::prelude::SessionContext;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// Bytes of join and group state a view holds in memory before it spills.
@@ -234,13 +236,31 @@ impl View {
     }
 
     /// One edge event of input `k`, as the messages the view sends on: its rows (weighted) and
-    /// marks.
+    /// marks. A view whose rows take input `k`'s `_pos` (no `UNION ALL`) takes its −1 rows, then
+    /// voids the positions of those its SQL dropped (for `ViewDriver` alone), then its +1 rows: a −1
+    /// row may lack cells this job computed (`merge::Watch` reads it at the lease's files).
     pub(crate) async fn event(&mut self, k: usize, msg: Msg) -> Result<Vec<Msg>> {
         Ok(match msg {
-            Msg::Rows { batch, file } => match self.rows(k, &batch).await? {
-                Some(batch) => vec![Msg::Rows { batch, file }],
-                None => vec![],
-            },
+            Msg::Rows { batch, file } => {
+                let as_msg = |batch| Msg::Rows { batch, file };
+                let split = if self.positions_of(k) == Some(false) { retracted(&batch)? } else { None };
+                let Some((minus, plus)) = split else {
+                    return Ok(self.rows(k, &batch).await?.map(as_msg).into_iter().collect());
+                };
+                let out = self.rows(k, &minus).await?;
+                let kept = out.as_ref().map(positions).transpose()?.unwrap_or_default();
+                let kept: HashSet<Pos> = kept.into_iter().collect();
+                let dropped = positions(&minus)?.into_iter().filter(|p| !kept.contains(p));
+                let gone: Vec<PosRange> = dropped.map(|p| PosRange { hi: p.successor(), lo: p }).collect();
+                let mut out: Vec<Msg> = out.map(as_msg).into_iter().collect();
+                if !gone.is_empty() {
+                    out.push(Msg::Void(gone));
+                }
+                if plus.num_rows() > 0 {
+                    out.extend(self.rows(k, &plus).await?.map(as_msg));
+                }
+                out
+            }
             Msg::Mark(Mark::Advanced(pos)) => {
                 self.advanced(k, &pos).await?;
                 vec![Msg::Mark(Mark::Advanced(pos))]
@@ -249,6 +269,16 @@ impl View {
             other => return Err(df(format!("{other:?} on a view's edge"))),
         })
     }
+}
+
+/// `batch`'s −1 rows and its +1 rows; `None` when it has no −1 row.
+fn retracted(batch: &RecordBatch) -> Result<Option<(RecordBatch, RecordBatch)>> {
+    let w = weights(batch)?;
+    if w.iter().all(|w| *w > 0) {
+        return Ok(None);
+    }
+    let side = |plus: bool| BooleanArray::from_iter(w.iter().map(|w| Some((*w > 0) == plus)));
+    Ok(Some((filter_record_batch(batch, &side(false))?, filter_record_batch(batch, &side(true))?)))
 }
 
 /// An edit delta of a fixed table as the table's rows were loaded: its columns, in order and cast to

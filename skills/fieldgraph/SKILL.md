@@ -1,6 +1,6 @@
 ---
 name: fieldgraph
-description: Use whenever code imports `fieldgraph`, calls `fg.project(`, or the user mentions Fieldgraph, `fg sql`, `fg ui` or an `fg` store. Answers "what tables/ops/jobs exist", "why did this job fail", "run X on this new file", and editing an op without creating `_v2` copies. Gives the SQL that lists only current definitions (`fg.tables`, `fg.ops WHERE current`) and the 5-line script that runs a stored column on new rows without its code.
+description: Use whenever code imports `fieldgraph`, calls `fg.project(`, or the user mentions Fieldgraph, `fg sql`, `fg graph` or an `fg` store. Answers "what tables/ops/jobs exist", "why did this job fail", "run X on this new file", and editing an op without creating `_v2` copies. Gives the SQL that lists only current definitions (`fg.tables`, `fg.ops WHERE current`) and the 5-line script that runs a stored column on new rows without its code.
 ---
 
 # Fieldgraph

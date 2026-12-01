@@ -80,6 +80,7 @@ async fn records_of_the_publishers_own_table_are_its_files() {
         at: (1, 2),
         ok: true,
         stats: None,
+        cached: 0,
     };
     let args = crate::records::CallArgs::of(&[]);
     let calls = crate::records::calls(&op, &args, &[call]).unwrap().unwrap();

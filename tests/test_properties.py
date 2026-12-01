@@ -9,13 +9,14 @@ from pathlib import Path
 
 import pytest
 from conftest import run_script
-from hypothesis import given
+from hypothesis import example, given
 from hypothesis import strategies as st
 from programs import (
     EXTRAS,
     SHAPES,
     Program,
     Projects,
+    Stage,
     affine,
     bounded,
     go,
@@ -108,11 +109,23 @@ class History:
         return "\n" + "\n".join([*self.start.script(), self.start.run_line(), *lines, final.run_line()])
 
 
+ZEROS = (("r0", 0), ("r1", 0))
+# Found by random seeds: a re-synced `t` handle defines no columns; a redefined column feeds `kids`/`j`.
+RESYNCED = History(
+    Program(ZEROS, (Stage("row", -1, 3, 0),), (), 3),
+    (("append", 0), ("run",), ("sync", 4, 0, 4), ("delete", 1)),
+)
+STAGES = (Stage("batch", -1, 1, 1), Stage("row", -1, 2, 2), Stage("batch", 1, 2, 0))
+REDEFINED = History(Program(ZEROS, STAGES, EXTRAS, 3), (("redefine", 2, 1, 0),))
+
+
 @pytest.mark.parametrize("extras", [(), EXTRAS], ids=["columns", "all-shapes"])
 def test_incremental_equals_fresh(p, request, extras):
     projects = Projects(request)
 
     @bounded(8)
+    @example(h=RESYNCED)
+    @example(h=REDEFINED)
     @given(h=st.builds(History, programs("row", extras), st.lists(edits, max_size=5).map(tuple)))
     def check(h):
         final, lines = h.play()
@@ -144,6 +157,7 @@ def test_rerun_is_all_hits(p, request, extras):
     projects = Projects(request)
 
     @bounded(8)
+    @example(prog=Program((("r0", 0), ("r1", 1)), (Stage("row", -1, 1, 0),), (), 2))  # found by a random seed
     @given(prog=programs("row", extras))
     def check(prog):
         q, store = projects.new()

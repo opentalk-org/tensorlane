@@ -357,12 +357,12 @@ def within(fn, *args, deadline: float = 10.0):
     return value
 
 
-def start_script(code: str, cwd: Path, env: dict[str, str] | None = None) -> subprocess.Popen:
-    """Start `code` as `script.py` in `cwd` with a fresh interpreter; stdout is a text pipe."""
+def start_script(code: str, cwd: Path, env: dict[str, str] | None = None, args=()) -> subprocess.Popen:
+    """Start `code` as `script.py args...` in `cwd` with a fresh interpreter; stdout is a text pipe."""
     cwd.mkdir(parents=True, exist_ok=True)
     (cwd / "script.py").write_text(code)
     return subprocess.Popen(
-        [sys.executable, "script.py"],
+        [sys.executable, "script.py", *args],
         cwd=cwd,
         env={**os.environ, **(env or {})},
         stdout=subprocess.PIPE,
@@ -371,9 +371,9 @@ def start_script(code: str, cwd: Path, env: dict[str, str] | None = None) -> sub
     )
 
 
-def run_script(code: str, cwd: Path, env: dict[str, str] | None = None, timeout: float = 60) -> str:
+def run_script(code: str, cwd: Path, env: dict[str, str] | None = None, timeout: float = 60, args=()) -> str:
     """Run `code` in a fresh interpreter in `cwd` and return its stdout; fail on a nonzero exit."""
-    proc = start_script(code, cwd, env)
+    proc = start_script(code, cwd, env, args)
     out, err = proc.communicate(timeout=timeout)
     assert proc.returncode == 0, f"script exited {proc.returncode}:\n{err}"
     return out

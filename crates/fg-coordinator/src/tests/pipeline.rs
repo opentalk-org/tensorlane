@@ -235,3 +235,43 @@ async fn a_round_whose_store_stays_unavailable_fails_instead_of_refusing_forever
     r.store.faults.clear(&manifests);
     assert_ne!(refused.kind, fg_model::wire::ErrorKind::Transient, "{refused:?}");
 }
+
+/// Stages a round with `tickets` on `links` whose base is version `version` of table `t`.
+fn stage(
+    links: &super::Links,
+    (t, version): (TableId, u64),
+    tickets: &super::Tickets,
+    guards: &mut super::Guards,
+) {
+    let schema = lance::datatypes::Schema::try_from(&arrow_schema::Schema::empty()).unwrap();
+    let format = lance::table::format::DataStorageFormat::default();
+    let manifest = lance::table::format::Manifest::new(schema, Arc::new(vec![]), format, Default::default());
+    let head = fg_model::record::Head { table_id: t, version, lance: version };
+    let base = fg_store::tables::Base { head, manifest: Arc::new(manifest), files: vec![] };
+    let (job, deletes) = (|_: &crate::intake::StreamId| fg_model::ids::JobId(1), Default::default());
+    let next = fg_store::tables::Bases::from([(t, base)]);
+    let staged = super::Staged { next, kept: &[], job: &job, deletes: &deletes, changes: &[], open: true };
+    links.staged(staged, tickets, guards);
+}
+
+#[tokio::test]
+async fn a_chain_takes_no_round_while_its_newest_round_has_not_staged() {
+    // Round 2 took its ticket on round 1's base; round 1 then recorded before round 2 staged. A
+    // round 3 taken now would build on round 1's base too: rounds 2 and 3 advance from one head,
+    // and the later fails its job ("commit: table 3: head is not Some(2)" in the 503 sweep).
+    let (t, locks, links) = (TableId(3), super::Locks::default(), super::Links::default());
+    let mut guards = std::collections::BTreeMap::from([(t, locks.lock([t]).await.remove(0))]);
+    stage(&links, (t, 1), &super::Tickets::default(), &mut guards); // round 1 starts the chain
+    let mut first = super::Tickets::default();
+    links.started(&mut first, [t]);
+    let only = std::collections::BTreeSet::from([t]);
+    assert_eq!(links.open(&locks), only, "round 1 staged: round 2 may build on it");
+    let second = links.reserve(&only);
+    links.finish(first, true);
+    assert!(links.open(&locks).is_empty(), "round 2 has not staged: its base is not the chain's yet");
+    stage(&links, (t, 2), &second, &mut Default::default());
+    assert_eq!(links.open(&locks), only, "round 2 staged");
+    let third = links.reserve(&only);
+    let bases = links.context(&third, &mut Default::default(), &mut Default::default());
+    assert_eq!(bases[&t].head.version, 2, "round 3 builds on round 2");
+}

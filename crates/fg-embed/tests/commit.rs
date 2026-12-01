@@ -393,6 +393,7 @@ async fn a_1_to_n_op_over_a_column_of_rows_made_in_the_same_job_runs() {
     assert_eq!(e.sql("SELECT CAST(count(*) AS VARCHAR) FROM w").await, ["8"]);
     let nulls = "SELECT CAST(count(*) AS VARCHAR) FROM w WHERE x IS NULL";
     assert_eq!(e.sql(nulls).await, ["0"], "b's child x = 2 hits a's cell: w reads its value");
-    let calls = format!("SELECT CAST(count(*) AS VARCHAR) FROM fg.calls WHERE op = 'two' AND job = '{job}'");
+    let calls = "SELECT CAST(count(*) AS VARCHAR) FROM fg.calls WHERE op = 'two' AND status <> 'cached'";
+    let calls = format!("{calls} AND job = '{job}'");
     assert_eq!(e.sql(&calls).await, ["3"], "only b and its two children are called: a's branch is reused");
 }

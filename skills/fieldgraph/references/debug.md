@@ -45,5 +45,5 @@ print(p.job("<job>").progress().to_pylist())
   cached. Make the op raise, then rerun with `p.run(target, refresh=[op])` to compute
   that op's cells again; `refresh=` ignores the cache for the ops it lists.
 - `timeout=` on `fg.op` bounds each attempt, in seconds.
-- `fg diagram <job>` draws what the job ran, with done and cached counts per op.
+- `fg graph <job>` prints what the job ran, as JSON: each edge with the rows its op read.
 - A job that runs but runs slowly: [slow.md](slow.md).

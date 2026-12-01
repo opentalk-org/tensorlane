@@ -391,7 +391,7 @@ async fn a_copy_writer_never_ends_its_table_edge_at_its_source_end() {
     };
     let mut lease = Lease::new(JobId(1), GenId(1), TableId(2), Work::Graph(ir.encode()), 0..9);
     lease.heads = vec![("a".into(), TableId(10), Some(1)), ("b".into(), TableId(11), Some(1))];
-    let mut writers = crate::drivers::writers(&lease, &ir).unwrap();
+    let mut writers = crate::writer::writers(&lease, &ir).unwrap();
     let (mut sink, _coordinator, mut downstream, _keep) = sink(store).await;
     let end = |t| crate::engine::Event { table: TableId(t), msg: Msg::Mark(Mark::End) };
     writers[0].event(end(10), &mut sink).await.unwrap();

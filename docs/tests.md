@@ -43,11 +43,11 @@ One helper per level. Nothing else defines fixtures.
 
 | Helper | Level | Lines | Provides |
 | --- | --- | ---: | --- |
-| `tests/conftest.py` | Python integration | 386 | `p` fixture over `embed`/`cluster` modes, closing its runtime at teardown; `@requires_gpu`; `Cluster` (start/kill/`SIGSTOP`/restart server and nodes, tokens, Postgres when `FG_TEST_PG`, any store and extra env); local S3 server (moto) with byte counters, request counters by method and a per-request log by kind (G H L P D) with a held latency for sequential round trips; a byte-counting TCP `Relay`; the requests.md parser; `wait_until`; `run_script` (a fresh interpreter in another directory); `fake_cgroup` tree |
+| `tests/conftest.py` | Python integration | 388 | `p` fixture over `embed`/`cluster` modes, closing its runtime at teardown; `@requires_gpu`; `Cluster` (start/kill/`SIGSTOP`/restart server and nodes, tokens, Postgres when `FG_TEST_PG`, any store and extra env); local S3 server (moto) with byte counters, request counters by method and a per-request log by kind (G H L P D) with a held latency for sequential round trips; a byte-counting TCP `Relay`; the requests.md parser; `wait_until`; `run_script` (a fresh interpreter in another directory); `fake_cgroup` tree |
 | `tests/env_ops.py` | Python integration | 19 | stdlib-only ops for `env=` workers |
 | `tests/robust_shapes.py` | Python integration | 359 | every op shape as module source over a row function `g` (`source`, `load`, `build(p, t, n, **opts)`), the `Out`/`Calls` readers, value and callable-form tables and the fresh-interpreter runner of `tests/test_robustness.py` |
 | `tests/programs.py` | Python integration | 292 | random programs for the behaviour categories (literal table, 1→1, batch, expand, stream, value, views, joins; an expand always has children) that print as runnable scripts; their plain-Python oracle and SQL readers; `Projects` (a new project per Hypothesis example in the test's mode); `bounded(n)` random-seed settings that print the replay blob, with a shrink time cap; ops that log their pid and hold at a chosen input |
-| `crates/fg-testkit` (dev-dependency, depends on `fg-model` only) | Rust unit and integration | 278 | `FaultStore` (an `object_store` wrapper that counts bytes and requests by kind — GET, HEAD, PUT including multipart parts, LIST, DELETE — and can fail, report not-found, block or delay by path prefix, deletes included; a blocked request takes the rule that replaces its block, so it can then fail); `FakeClock`; `eventually(deadline, cond)`; temporary store roots; `cases!` table macro; `mvp(n)`, the `FG_MVP` gate of the Python `mvp(n)` mark |
+| `crates/fg-testkit` (dev-dependency, depends on `fg-model` only) | Rust unit and integration | 302 | `FaultStore` (an `object_store` wrapper that counts bytes and requests by kind — GET, HEAD, PUT including multipart parts, LIST, DELETE, a refused one such as a 404 GET or a failed conditional PUT included — and can fail, report not-found, block or delay by path prefix, deletes included; a blocked request takes the rule that replaces its block, so it can then fail); `FakeClock`; `eventually(deadline, cond)`; temporary store roots; `cases!` table macro; `mvp(n)`, the `FG_MVP` gate of the Python `mvp(n)` mark |
 | `python/tests/conftest.py` | Python unit | 63 | a fake lockfile and a tmp package tree for the code walker; golden key vectors shared with `fg-logic`; autouse `native`: `fieldgraph._native`, or a stand-in with `PlanningError` and `view_reads_itself` when not loaded |
 | `benches/speed/_kit.py` | Speed | 191 | 150 ms latency proxy (netem when `CAP_NET_ADMIN`, otherwise a userspace TCP proxy); floor measurement (raw TCP, raw PUT, memcpy, plain-script baseline); RTT counting from elapsed time ÷ 150 ms; result record with assumptions |
 
@@ -98,7 +98,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `stored_tables_open_without_fieldgraph` — plain `lance.dataset` opens every dataset under `tables/<stable id>/`; the one holding `t`'s columns reads the same rows as SQL, and its Lance versions are versions of `t` in `fg.versions`.
 - `disk_cache_setting_persists_and_serves_reads` — `disk_cache=True` survives reopening; a second job reads the outputs from node disk with no store GET; without it, outputs leave the node once uploaded.
 
-`tests/test_ops.py` — **253 lines**
+`tests/test_ops.py` — **298 lines**
 - `row_op_fills_its_column_in_table_order` — a 1→1 op over 1,000 rows gives one value per row in `_pos` order.
 - `class_op_loads_once_per_process_with_resolved_init` — `__init__` runs once per worker process, with `init` values resolved there.
 - `async_op_keeps_concurrency_calls_in_flight` — `concurrency=4` keeps exactly four calls in flight per process.
@@ -109,8 +109,10 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `tensors_flow_between_ops_and_out_to_sql` — numpy and CPU torch outputs reach the next op as read-only views of the shared arena, with no copy counted, and read back through SQL.
 - `seeded_draws_repeat_and_ignore_other_ops` — a 1→1 op drawing from `random`, `numpy.random` and `torch` draws the same numbers after `drop cache:<op>` and a rerun, different numbers per row, and the same numbers when another op draws first or runs in the same worker.
 - `closures_and_lambdas_ship_to_workers` — a closure a module-level name holds runs by name; a closure and an inline lambda with no such name run pickled; a closure over a lock fails at `fg.op` naming `lock`; a `__main__` script's dataclass output reads back in the script (contracts §8 #28), and its unguarded top level that no op reads (a lookup only `__main__` passes, like `sys.argv[1]`) never runs in a worker.
+- `a_script_ships_only_what_its_ops_reach` — table over three `__main__` scripts with no guard: a def under `if True:`, an op reading a global set from `sys.argv[1]`, and a top-level `p.run` beside a helper naming `job`; each runs with the values the client had, and no worker runs the script (contracts §8 #12).
+- `a_script_value_an_op_reaches_that_cannot_ship_fails_before_submit` — an op reading a module-level `threading.Lock()` makes `p.run` raise `TypeError` naming `LOCK`; no job is submitted.
 
-`tests/test_cache.py` — **195 lines**
+`tests/test_cache.py` — **213 lines**
 - `rerun_executes_nothing_and_stores_no_copy` — the second run calls no user code, and the store's byte count does not grow.
 - `code_change_recomputes_only_dependents` — changing one op recomputes it and its readers, not its siblings.
 - `edited_row_recomputes_alone` — updating one row recomputes that row's cells only; a column whose arguments did not change is not recomputed.
@@ -122,6 +124,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `rebinding_a_column_to_other_arguments_recomputes_it` — `t["a"] = f(t.x)`, run, then `f(t.y)`, run: the column reads the new argument (contracts §8 #27).
 - `test_cells_committed_over_several_rounds_cover_their_fragment` — ten tables whose cells commit over several 200 ms rounds; a rerun asks no worker (an unplaceable one is refused only for rows to compute).
 - `a_slow_row_and_the_rows_it_hands_off_each_run_once` — 40 rows, one sleeping 0.6 s: every row's code runs once, the rows behind the slow one included, and every row has its value.
+- `a_rerun_counts_covered_rows_and_hits_as_cached` — after 100 rows ran and one row with a seen value was appended, the rerun's `Job.progress` is 101 rows in, 101 cached, 0 pending; the hit's `fg.calls` record (status `cached`) has `rows_cached` 1.
 
 `tests/test_jobs.py` — **186 lines**
 - `wait_status_and_attach` — `wait` returns the same Job; a timeout returns a running job and raises nothing; `p.job(id)` attaches; an unknown id raises `KeyError`.
@@ -132,15 +135,18 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `bundle_is_uploaded_once_and_resent_when_missing` — an unchanged project uploads no bundle; after `BundleMissing` the client uploads once more and the run succeeds.
 - `oversized_project_directory_fails_naming_it` — a run from a directory over the bundle limit fails before submit and names the directory.
 
-`tests/test_sql.py` — **174 lines**
+`tests/test_sql.py` — **223 lines**
 - `result_reopens_its_query_on_each_consumption` — iteration yields `RecordBatch`; a second consumption sees newer data; `to_arrow`, `to_pandas` and `to_pylist` agree.
 - `params_bind_positionally_and_by_name` — sequence and mapping params bind; dates become strings through JSON; a string params argument is rejected; a 64-bit integer stays exact, and an integer beyond 64 bits or NaN is refused; `*` over a subquery joined to a table shows no system column; mixed-case names match as written.
 - `sql_is_read_only_and_starts_no_computation` — a non-query statement fails read-only; querying an uncomputed column starts no call.
-- `version_as_of_number_and_job` — `FOR VERSION AS OF 3` and `'job-…'` read the past; a version that never was raises `KeyError`; a running job's version is an error.
+- `version_as_of_number_and_job` — `FOR VERSION AS OF 3` and `'job-…'` read the past, an edited op's column at the earlier job included (its cells under the recipe then); a version that never was raises `KeyError`; a running job's version is an error.
 - `system_tables_expose_frozen_columns` — table-driven over all 12 `fg.*` tables: every pyi column plus `_id` and `_pos` with the contract types.
 - `fg_ops_and_recipes_record_definitions` — `reaches`, `code_hash`, `doc`, `current` and `defined_in_job` are filled; `fg.recipes` names the op key and the job that defined it.
 - `get_reads_columns_in_pos_order` — `p.get(column)` decodes in `_pos` order; an unnamed expression or a field of a column (`t.x.foo`) is rejected naming it; a non-reference, non-string argument raises `TypeError`.
 - `fg_versions_and_information_schema` — each edit and job version is listed with its job and row count; `information_schema.tables` lists user tables.
+- `fg_tables_rows_ops_and_names_are_the_current_definitions` — `fg.tables.rows` is the head's live rows (a view's too) across two runs, `op` names the 1→N op filling a table, `columns[].op` the column's op, and no `_<hash>` table is listed.
+- `a_column_whose_rows_all_failed_has_its_declared_type` — `-> int` with every row failing reads as int64, and `SUM` over it is NULL.
+- `fg_ops_reaches_lists_the_op_itself_first` — `reaches[1]` is the op's own function, before the builtins it calls.
 
 ### MVP 1 · Integration, Rust (`crates/*/tests/`) — 615 lines, 13 tests
 
@@ -191,12 +197,12 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 
 ### MVP 1 · Unit, Python (`python/tests/`) — 480 lines, 16 tests
 
-`python/tests/test_walker.py` — **223 lines**
+`python/tests/test_walker.py` — **224 lines**
 - `op_key_walker_rules` — table: formatting and comments keep the key; renaming a local keeps it, renaming a parameter changes it; unreached code keeps it; shared helpers are read once; callable constants hash by type and state; partials hash by code and arguments; path arguments hash by content; module, class and environment state stay out; stdlib and builtins are named; typing aliases and callable objects are followed.
 - `dynamic_access_warns` — `eval`, `getattr` with a computed name, and `importlib` warn; a method named `eval` does not.
 - `packages_enter_the_key_from_the_worker_lock` — the lockfile version enters the key and the client venv does not; a moved package keeps its key; a git package enters with its commit; two functions of one package get distinct keys.
 - `placement_options_stay_out_of_the_key` — an explicit `name=` enters the key (two named ops of one function are two calls); worker cpu, memory, count and hosts, `Batch`, `concurrency`, `store`, `disk_cache`, `index`, `doc` and `idle` keep the key; `init`, params and secret names change it.
-- `reaches_lists_each_followed_name` — `fg.ops.reaches` holds `name=hash` for each followed qualified name.
+- `reaches_lists_each_followed_name` — `fg.ops.reaches` holds `name=hash` for each followed qualified name, the op itself first.
 - `op_keys_see_late_names_augmented_constants_lambdas_reloads_and_package_callables` — a helper or constant defined below `@fg.op`, `X += 1`, two lambdas on one line, a reloaded module and a callable without `__dict__` each change the key.
 
 `python/tests/test_codec.py` — **200 lines**
@@ -212,7 +218,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `reference_rules` — `t.x` and `t["x"]`; field paths; a dunder name raises `AttributeError`; `bool` raises for Column and Value and is True for Table; setting an attribute raises; `__setitem__` rejects field projections, other tables, `_` names and naming one expression twice.
 - `binding_rules` — row inputs from two tables are rejected; `*args` is unsupported; nested Table or Value is rejected with the offending argument named; an unhashable constant fails at the call.
 - `entry_point_validation` — table over project, op `name` (`None` defaults to `__qualname__`, `""` fails), table, view, run, worker, Batch, secret and actor-idle arguments: each documented check raises its documented exception.
-- `a_partial_op_is_named_by_its_function_and_ships` — `fg.op(functools.partial(f, k=…))` is named `f`; held or inline, its entry loads back with its bound arguments (pickled, as a bundle blanks the call that made it).
+- `a_partial_op_is_named_by_its_function_and_ships` — `fg.op(functools.partial(f, k=…))` is named `f`; held or inline, its entry loads back with its bound arguments (pickled).
 - `a_feedback_loop_defined_twice_builds_one_graph` — defining a loop's two writers again in one session (`p.table("o")` already has its writer) builds one graph with each writer once, not an endless recursion.
 - `a_loop_listed_by_any_member_includes_every_writer` — `p.table("samples")`, a trainer reading it, then samples' writer: listing the trainer's table reaches samples' writer (the declared table stays one object).
 - `a_view_read_by_an_op_enters_the_graph_with_its_sql` — an unrun `p.view` read by an op enters the graph IR as a View node, so the reader's job defines it.
@@ -382,11 +388,12 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_gen_with_a_part_in_a_round_is_not_drained_until_the_round_settles` (R1-1) — a stop or relet ends a gen while a round holds its part; it closes only once that round settles.
 - `a_rank_groups_final_parts_wait_for_every_rank` — the final part of one rank of a spread group waits for the other ranks'; then one round takes them all.
 
-`crates/fg-coordinator/src/tests/pipeline.rs` — **237 lines**
+`crates/fg-coordinator/src/tests/pipeline.rs` — **277 lines**
 - `a_rounds_manifest_put_starts_while_the_previous_rounds_is_in_flight` — with round 1's manifest PUT held, round 2 on the same table builds on it and starts its own; both record in order, at consecutive versions, with both rounds' fragments.
 - `a_round_on_a_failed_round_records_nothing_and_its_parts_are_refused` — round 1's held manifest PUT then fails for good: round 2's landed, but it never records; the head stays and round 2's part is refused, never acked.
 - `a_failed_round_leaves_the_round_before_it_to_record` — round 2 fails while round 1's manifest PUT is held: round 1 still records and its part is acked; only round 2's part is refused.
 - `a_chained_rounds_rows_the_catalog_already_holds_are_validated_once` — the `_id` rows of a chained round that recorded before the next round's probe are not added again (no "written twice"); nor are rows the round before both wrote and voided (a restarted call's row and its void in one part), which the next round rewrites.
+- `a_chain_takes_no_round_while_its_newest_round_has_not_staged` — round 2 took its ticket and round 1 recorded before round 2 staged: no round joins the chain (it would build on round 1's base beside round 2, and one of them fail with "head is not Some(v)") until round 2 stages; the next round then builds on round 2.
 
 `crates/fg-coordinator/src/tests/round.rs` — **342 lines**
 - `a_part_wider_than_its_column_waits_for_the_column_to_widen` — a float part over an int column waits while the round widens the column; in a round of ints and floats the ints commit first, whatever the order; a part narrower than the stored type is refused for its writer to cast up (`Plan::recast`).
@@ -465,7 +472,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_covered_row_whose_input_was_computed_again_is_computed_again` — a row whose fragment is covered is computed when an earlier stage of its slice computed what it reads (a sliced refresh reaches its readers).
 - `the_feeds_end_of_a_loop_members_table_reaches_its_column_not_the_other_member` — when a column of a loop member's table makes the feed scan it, the scan's end reaches the column only, and the column's rows of it never reach the other member: that member takes the table from its writer alone.
 
-`crates/fg-node/src/tests/publish.rs` — **392 lines**
+`crates/fg-node/src/tests/publish.rs` — **393 lines**
 - `new_rows_are_files_and_their_ids_go_before_the_part` — `Ids` precede the part, sorted with emit dedupe; an `_id` at two positions fails naming both parents, and a sealed fragment keeps only its `_id` and `_parent` columns for that message, not its rows.
 - `rows_of_a_wider_type_start_the_next_part_and_narrower_rows_are_cast_up` — int, float, int batches go out as an int part and a float part (the late int cast up); with a stored float column an int batch is written as floats.
 - `parts_carry_refs_voids_records_and_open_deps` — deps name only files the last notice had not shown committed; failure records go out as `fg.errors` fragments at the next positions of the lease's block.
@@ -486,18 +493,18 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `arguments_keep_the_codec_tag_of_their_column` — an argument, alone or in a template, keeps its column's field metadata (`fg` tag), so dataclasses and arrays reach the op as themselves.
 - `a_generators_records_carry_their_type_for_table_of` — a yield whose batch carries `fg.type` gets the `__fg_type` column `Table.of` selects; an untagged one gets none.
 
-`crates/fg-node/src/tests/records.rs` — **185 lines**
-- `call_records_carry_op_key_status_and_constant_args` — one `fg.calls` record per call attempt with op, op key, status and rows; `args` holds the stage's constants as text, decoded once; `worker_s` and `gpu_seconds` come from the worker's `Stats`, null for a failed attempt; `blob_s` is the call's waits on blob reads.
+`crates/fg-node/src/tests/records.rs` — **190 lines**
+- `call_records_carry_op_key_status_and_constant_args` — one `fg.calls` record per call attempt with op, op key, status and rows; a batch's cache hits are one record with status `cached` and `rows_cached`; `args` holds the stage's constants as text, decoded once; `worker_s` and `gpu_seconds` come from the worker's `Stats`, null for a failed attempt; `blob_s` is the call's waits on blob reads.
 - `an_opened_secret_is_a_constant_its_call_records_name_but_never_show` — a lease's opened secret reaches the worker as a constant; its call record shows `secret:<name>`, never the value.
 - `a_calls_failure_row_names_its_op` — a range call's failure row carries its op, type and message; out of memory twice is a `MemoryError`.
 - `a_leases_output_lines_become_fg_logs_rows_inside_calls_by_op` — a worker's lines go to the lease of the stage holding it: inside a call as the op's, outside with op null (also lines from before the stage held it); `settle` waits for both end marks of each call sent, at most its wait; a pooled worker's lines wait for its next stage.
 - `a_blob_value_constant_opens_to_the_value_through_its_field_path` — `records::open_values` at lease load: a constant holding a blob value's address (inside a list) becomes the value's field `n`, read from the blob; its hash stays and the address marker is gone.
 
-`crates/fg-node/src/tests/upload.rs` — **206 lines**
+`crates/fg-node/src/tests/upload.rs` — **207 lines**
 - `upload_window_is_the_outbox` — a full window asks for a `now` round; there is no second queue; `depth` is the share held.
 - `one_ack_names_the_sibling_streams_the_round_committed` (K9) — an `Ack` on one stream of a lease applies the seqs it names to the outboxes of the lease's other streams (one Ack per round and lease).
 - `a_sibling_short_of_ids_publishes_every_table_so_the_refill_comes` — a sibling table (`fg.logs`) that runs out of file ids while writing its records first publishes every table of the lease, so the round that sees the used ids refills them (it deadlocked).
-- `a_stored_checkpoint_is_read_from_its_span` (R7, O-R9) — a chain's restart state is read from `ChainStart.state_at`; an unplaced state fails.
+- `a_stored_checkpoint_is_read_from_its_span` (R7, O-R9) — a chain's restart state is read from its stored link's `state_at`; an unplaced state fails.
 - `rows_are_pushed_to_each_follower_on_its_edge` (O-D5) — `Push` opens `edge/<writer>/<table>/<follower>`; a follower that leaves is closed.
 - `a_slow_follower_holds_the_output_within_its_edge_credit` (O-D5) — a follower that reads nothing holds the writer within its edge's credit; once it reads, every row reaches it live.
 - `a_follower_set_after_rows_went_out_gets_no_edge` (O-D5) — a follower that joins after rows were pushed missed them: no edge opens to it (it is relet from the store).
@@ -550,7 +557,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `secrets_resolve_on_workers_and_stay_sealed` — a secret resolves inside the op; its value is in no table, catalog file or snapshot; a printed value reaches the logs as printed; rotation alone does not change keys.
 - `unset_secret_fails_naming_it` — a run using an unset secret fails at its preflight, naming it.
 
-`tests/test_blobs.py` — **214 lines** (benchmarks.md "File access"; request counts of cached, peer and cold ranges and of `stat` are rows `blob.*` of [requests.md](requests.md))
+`tests/test_blobs.py` — **229 lines** (benchmarks.md "File access"; request counts of cached, peer and cold ranges and of `stat` are rows `blob.*` of [requests.md](requests.md))
 - `paths_become_blobs_and_come_back_as_paths` — file and directory paths store as hashes; SQL returns hashes; `p.get(hash)` and nested decoding give local `Path`s; `p.get(bundle)` of a `fg.jobs` row returns the project source.
 - `seek_in_a_10mb_blob_fetches_under_512kb` — bytes counted at the S3 server, not requests.
 - `small_blob_is_one_range_request_in_memory` — a blob under 256 KiB costs one request and no temporary file.
@@ -560,6 +567,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `blob_larger_than_memory_round_trips_in_pieces` — a blob over the node budget uploads multipart and reads back equal.
 - `blob_comes_from_the_peer_then_the_store` — a blob is fetched from the announcing node, then from the store once that node is cut off.
 - `client_upload_commits_blob_rows_before_returning` — `append` of a path returns after its row is committed and readable.
+- `appended_and_updated_paths_reach_ops` — a `Path` in `append` or `update` rows is stored and located like one in `p.table` rows: an op reads it.
 - `node_prefetches_blobs_of_rows_ahead` — a batch's blobs are requested together, before the worker opens them.
 
 `tests/test_stores.py` — **142 lines**
@@ -690,7 +698,8 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `relet_feed_follows_notices_to_the_old_high_water` — the switch to the live tail waits for each producer's committed high-water.
 - `chain_calls_key_by_their_streams_and_constants` — a source or stream call's spec, kind and call key from the lease IR; with `count=N` (`WorkerDef.count`), one lease runs all N ranks under `group_key(call, N)`; rank r's chain is `bucket_key` of it and r, and the group's return (rank 0's) is its table's `.result`. Under `keep=`, a group whose old ranks' chains are stored continues under the old group key. A loop's two members are `ChainKind::Loop`, keyed by their outside streams and their own table's name (distinct per member, equal by name or through SQL).
 
-`crates/fg-node/src/tests/inbox.rs` — **278 lines**
+`crates/fg-node/src/tests/inbox.rs` — **293 lines**
+- `an_in_order_input_holds_its_writer_whichever_lease_was_granted_first` (O-D5) — an in-order live input with no producer listed yet (its reader granted before its writer) holds like one with one; several listed spill.
 - `a_live_input_never_holds_its_writers_back_and_spills_past_its_credit` — a live input takes every message at once whoever reads it, keeps the credit in memory, spills the rest to the lease's temporary directory, reads it back in order, and removes the spill; `Ended` reaches every input.
 - `a_lone_in_order_input_of_one_writer_holds_its_edge_credit_until_its_rows_are_taken` (O-D5) — the lone in-order input of one writer keeps each message's edge credit (`fg_link::Owed`) until the message goes on: the writer's credit stays spent while nobody reads, and comes back as the rows come out in order.
 - `a_held_input_never_stalls_the_messages_of_the_coordinator` — while a held input is unread, its writer's rows and a coordinator message still go in: the live router never stalls.
@@ -784,6 +793,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `writer_type_conflict_fails_naming_both` — and a direct self-copy chain is rejected.
 - `copied_row_joins_back_to_its_source_by_parent` — `_parent` of a copied row is the source `_id`.
 - `row_added_to_an_earlier_writer_restarts_a_reader_from_the_link_before_it` — a stream reader of the table restarts from the link before the new row's position.
+- `column_writers_copy_their_views_rows_with_the_column_as_value` — two writers each write an unnamed op's column over a `store=False` filtered view: the rows keep `_source`, `_parent` and rank order, the column is `value`, and a rerun replaces each writer's rows (definitions.md "Naming tables and writers").
 
 `tests/test_failures.py` — **350 lines**
 - `partial_result_keeps_successful_rows` — some rows fail; the job is `partial`; good rows commit and flow downstream. Conformance "Partial result".
@@ -841,7 +851,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `fixed_side_join_spills_to_a_node_run` (§4 #22) — a fixed side larger than memory is spilled to a node-local key-map run and probed.
 - `live_join_waits_for_both_sides` — a join of two live inputs (on the source ids: a writer's ids are `a/2`) emits only matched rows, in l's `_pos` order; it holds r's publish stream (`publish/<gen>/<table id>`, the id from the catalog) so l commits alone.
 
-`crates/fg-embed/tests/views.rs` — **159 lines**
+`crates/fg-embed/tests/views.rs` — **163 lines**
 - `a_view_reads_the_cells_its_job_computes` — a fresh column and a view reading it in one job: every view row has its cell, typed, in order (the view is granted before the writer).
 - `a_view_types_a_column_by_its_first_value` — a column whose first cells are all NULL (untyped) types the view by its first value, not NULL.
 - `a_view_widens_a_column_that_later_holds_floats` — a column whose first cells are ints and later ones floats: the row-local view plans again over the floats, and no value is cast down.
@@ -866,7 +876,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `checkpoint_is_the_last_yield_of_the_resume_type` — a later yield of another type does not replace it.
 - `worker_reseeds_at_each_closed_link` — after link k closes, and at a restart after link k, the worker reseeds from link k's key, before a user `resume=` restores its own generator state.
 
-`python/tests/test_bundle.py` — **193 lines**
+`python/tests/test_bundle.py` — **230 lines**
 - `run_uploads_the_reached_source_and_lockfile_as_one_canonical_tar_zst` — `run` packs the reached source and the lockfile as one canonical tar.zst blob, named by its hash.
 - `worker_unpacks_the_bundle_once_and_loads_a_main_script_from_it` — a worker unpacks a bundle once per hash and imports ops defined in a `__main__` script (as `__fg_main__`).
 - `a_pooled_worker_drops_the_modules_of_its_previous_bundle` — a call naming another bundle replaces the previous one on `sys.path` and drops its modules, so the new job's code loads.
@@ -874,7 +884,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `run_meta_names_the_git_commit_and_a_hash_of_uncommitted_changes` — `JobMeta.git_commit` and `git_dirty_hash` (fg.jobs).
 - `a_directory_blob_is_a_canonical_tar_that_unpacks_on_use` — a directory `Path` encodes as a canonical tar (K21; times do not change its hash) and reads back as a directory, unpacked on first use (`blob / name`).
 - `a_blob_keeps_its_file_name_through_encode_and_decode` — a blob cell carries the file name it was made from; a decoded blob's `.name` (and its filled file) is that name, and an untouched blob encodes to the same cell.
-- `a_main_script_keeps_every_assignment_its_functions_read` — the bundled `__main__` keeps `=`, `: T =` and augmented (`+=`) assignments, blanking actions such as `fg.project`.
+- `a_main_script_ships_what_its_ops_reach_as_values` — the bundled `__main__` part loads the op's function (defined under `if`) with the argv value it read in the client, and nothing the op does not reach (`show`, `job`, an unread lock); an op reading a lock fails naming `'locked' reads 'LOCK'`; a lambda made inside a function that reads the lock ships pickled, not its maker.
 
 ### MVP 3 · Unit, Rust — 984 lines, 28 tests
 
@@ -962,7 +972,8 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `arm_void_resolves_to_addresses` — a void of the driving input's positions P on a `UNION ALL` view is the arm voids "prefix P, last element k": it resolves to the `_id`s at `P ++ [k]`, voids their addresses and goes on downstream; a set-based view refuses a void that carries no old rows.
 - `a_long_follow_spills_the_positions_of_its_rows` (REVIEW #5) — a view driver under a 1-byte spill budget keeps no written row's `_id`/`_pos` in memory, and a void of positions still finds the spilled rows.
 
-`crates/fg-node/src/tests/view.rs` — **398 lines**
+`crates/fg-node/src/tests/view.rs` — **400 lines**
+- `view_driver_stores_rows_and_voids_them_by_id` — a view's +1 rows are stored and its −1 rows void their addresses by `_id`; a −1 row the SQL drops (it lacks a cell of this job) still drops the view's row at its position, so the row's +1 replaces it; a −1 of a row never written fails.
 - `a_live_join_delta_comes_out_in_pos_order` — a delta of one side finds the other side's rows in its own order; a row-local view's rows come out in `_pos` order, as a stored fragment keeps them.
 - `parent_index_evicts_on_advanced` (§4 #31) — the children buffer drops entries once `Advanced` passes P, so it stays bounded.
 - `zset_weights_through_linear_ops_and_aggregates` — table: filter, project, `UNION ALL` and fixed-side joins pass weights (`UNION ALL` arms come out in `_pos` order, as a fragment keeps); COUNT, SUM, AVG and VAR apply ±1; an update is −old/+new; a group at weight 0 becomes a delete; each touched group is one upsert per chunk; an all-null column (a computed column with no cell yet) reads as its declared type.
@@ -978,9 +989,10 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 
 ### MVP 4 · Integration, Python — 1,020 lines, 42 tests
 
-`tests/test_follow.py` — **194 lines**
+`tests/test_follow.py` — **206 lines**
 - `follow_reads_listed_and_unlisted_editable_tables_live` — appends reach outputs without a new job.
 - `follow_derived_rows_follow_deletes` — and so does a view whose `_id` is an expression.
+- `follow_update_replaces_a_row_of_a_view_filtered_on_a_computed_column` — an update reaches a view over the job's own column as one replaced row; the job keeps running.
 - `follow_restarts_from_the_link_before_an_edited_row` — the stream's output equals a fresh run.
 - `follow_keeps_a_join_with_live_fixes_up_to_date` — a fix changes only the joined rows it touches.
 - `follow_never_shows_an_appended_row_without_its_cells` — readers see the row and its cells in one version.
@@ -1015,16 +1027,17 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 - `more_ranks_than_rows_still_gives_rank_zero_a_row` — and `Table.result` is rank 0's return.
 - `a_group_no_node_holds_spans_nodes_and_commits_once` (cluster) — ranks that each take a node's CPUs run on two nodes, meet in one all-reduce, and get rows `j mod N` from one reader; rank 1 ends 3 s later, and `o` still gets one version.
 
-`tests/test_actors.py` — **328 lines**
+`tests/test_actors.py` — **344 lines**
 - `test_calls_in_flight_take_no_thread_each` — a handle waits for an idle actor's calls with one thread, however many are sent.
 - `test_a_handle_keeps_only_the_calls_stop_still_needs` — after 300 answered calls a handle holds at most two; with `resume=` it holds the calls since the last answered checkpoint, which `stop` still names.
 - `actor_is_lazy` — `p.actor` starts nothing until the first call. Conformance "Actor laziness".
 - `actor_name_of_another_table_is_refused` — and so is a second local handle with that name.
 - `calls_run_in_order_and_futures_decode` — replies decode with blobs as `Path`s; a raised method re-raises its type or `RuntimeError`, and the state stays; `result(timeout)` raises `TimeoutError` and the call continues.
-- `call_log_is_a_table_at_its_committed_version` — another job reads the log `[block, seq]` with method, args and reply; history is in `fg.calls`.
+- `call_log_is_a_table_at_its_committed_version` — another job reads the log `[block, seq]` with method, args and reply, which SQL reads as text (`{k: 1}`, `1`); history is in `fg.calls`.
 - `at_most_64_unanswered_calls_and_64_mib_of_arguments` — the 65th call blocks until a reply; one oversized call proceeds alone.
 - `attempts_follow_retries` — with `retries=2`, a call that always fails records two attempts. Conformance "Attempt count".
 - `actor_crash_raises_in_flight_calls_and_restarts_from_its_last_link` (§4 #19) — after a process or node kill, every call in flight raises `FieldgraphError` at once; the actor restarts by itself from its last checkpoint (fresh without `resume=`), so state changes since then are lost; later calls work and none raises for the crash; no log id repeats. Conformance "Actor crash" (approved: no replay, no delayed error).
+- `a_stopped_actor_starts_again_from_its_last_checkpoint` — after `stop()`, the next call starts the actor from its last checkpoint, not from init; each session logs in its own block, so no log id repeats.
 - `resume_reply_commits_before_it_returns` — a checkpoint reply is in the log when its `Future` resolves.
 - `stop_answers_sent_calls_and_names_unsaved_ones` — `stop()` answers prior calls; with calls after the last checkpoint it raises naming them; `with` calls `stop()`.
 - `idle_stop_only_after_a_checkpoint` — `idle="1s"` stops only right after a checkpoint reply; `idle=None` keeps the process.
@@ -1099,7 +1112,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `gc_drops_removed_columns_and_their_cells` — switching back to the old recipe afterwards recomputes and never reads another recipe's value.
 - `fg_gc_and_project_rm_on_a_cluster` — `fg gc` applies retention on the coordinator; `fg project rm` removes a project and refuses one with running jobs.
 
-`tests/test_admin.py` — **297 lines**
+`tests/test_admin.py` — **321 lines**
 - `progress_shows_known_totals_before_prefetch` — 8,192 done of 23,112 known rows; unknown live totals stay NULL; rolling rates and ETA are filled.
 - `status_top_nodes_leases_errors_are_sql_views` — each command prints its view and `--json` equals the SQL it runs; `fg errors --group-by exception|dataset --limit N` groups failures.
 - `preflight_fails_before_launch` — a missing secret fails in < 1 s with no worker started; a removed working directory fails at preflight, not at env install.
@@ -1110,6 +1123,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `a_long_chain_checks_only_assignments_that_read_outside_it` — of 500 chained `t[...] =` assignments only the first (it reads `big.x`, which the handle does not define) asks the server to check; the others read only columns already checked, so the chain builds in linear time (bound 5 s); a column reading a missing input is still refused at assignment.
 - `fg_graph_and_fg_edges_show_what_a_job_ran` — job counters, steps that never ran, writers other scripts added, and `starved_s`, `saturated_s` and `blocked_s` that say where time went.
 - `edges_count_what_reruns_and_appends_read` — `fg.edges.read` is 0 for a rerun and the appended rows' count after an append.
+- `edges_count_one_to_n_and_n_to_one_reads_under_op_names` — a 1→N op and an N→1 call each show the 4 rows they read, no edge end has a `_<hash>` name, and `fg graph JOB` prints the same JSON as `--json`.
 - `fuse_mount_serves_filename_reads` (`@requires_fuse`) — ffmpeg seeks and `mmap` go through the range path.
 
 `tests/test_admin_nodes.py` — **174 lines** (`@cluster_only`)
@@ -1141,11 +1155,12 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `compaction_keeps_hits_order_and_coverage` — after compaction, reruns are all hits with nothing read, `ORDER BY _pos` is unchanged, and a deleted row stays deleted.
 - `index_serves_lookups_and_keeps_the_cache` — `index=` makes `=`, `IN` and range lookups touch one page; changing `index=` keeps keys; a bad column fails before work.
 
-`tests/test_use_cases.py` — **204 lines** (scaled happy stories from invariants.md)
+`tests/test_use_cases.py` — **215 lines** (scaled happy stories from invariants.md)
 - `speech_pipeline_recomputes_only_what_changed` — a scrape → download → transcribe → cut → score chain over fakes: adding a dataset, editing a row, and changing the scorer each recompute only their part.
 - `prepare_then_train_then_finetune_on_unread_rows` — a trainer streams a prepared table, checkpoints, and continues later on only the rows it never read.
 - `develop_and_debug_loop` — a failing row shows in `fg.errors`; a fix with `refresh=` recomputes it; `keep=` on a log-only change recomputes nothing.
 - `examples_and_skill_snippets_run_as_written` — every file in `examples/` and every code block in `skills/fieldgraph` runs against a fresh store.
+- `examples_and_skill_snippets_are_found` — a checkout without `examples/*.py`, `SKILL.md` or skill snippets fails (REVIEW #7).
 
 ### MVP 5 · Integration, Rust — 254 lines, 6 tests
 
@@ -1223,9 +1238,9 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 `crates/fg-node/src/tests/gpu.rs` — **54 lines**
 - `device_refs_route_local_and_copy_otherwise` — table: a reader on the same machine gets the `DeviceRef`; a stored cell, a remote reader and SQL get the one host copy; a hit carries no ref; pins release on the last local release or on a reader's death; a dead producer turns an unopened ref into a transient error.
 
-`crates/fg-coordinator/src/tests/control.rs` — **398 lines** (72 of them MVP 1, 72 MVP 2)
+`crates/fg-coordinator/src/tests/control.rs` — **400 lines** (72 of them MVP 1, 72 MVP 2)
 - `a_writer_over_a_missing_input_column_is_refused_before_its_table_exists` — `Check` (a column recipe as it is assigned) refuses a read of a column t lacks; `DefineWriter` checks the source graph first: a read of a column t lacks is refused and no table is created; a column defined but not yet computed is definable.
-- `warm_rerun_makes_no_lease_and_no_store_request` (MVP 1) — a covered rerun ends at once with one notice, no lease and no store request.
+- `warm_rerun_makes_no_lease_and_no_store_request` (MVP 1) — a covered rerun ends at once with one notice, no lease and no store request; a plain rerun's rows set no edit-log deadline, so none is written later either.
 - `client_append_by_write_grant` (MVP 2, O-D5, O-D7) — `Append` with no rows gets a writer gen, ids, one block and a PUT target per file; its part is acked after its round, and closing its publish stream ends the gen.
 - `tokens_are_checked_minted_and_revoked` (MVP 2) — hosts and a policy only on node tokens, an owner with no organization, a policy that parses; a minted secret opens its stored token until it is revoked. `fg update latest` answers the running version; a version not installed is refused (MVP 5).
 - `column_and_table_renames_drops_and_deletes` (MVP 1) — computed-column rename and delete, an input column renamed in place (its Lance field, after fresh fragment ids so every reader recomputes), table rename and drop; refused for missing, system or taken names and while a running job writes the table.
@@ -1244,18 +1259,18 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 Each test is table-driven over the rows of [requests.md](requests.md). A shared parser reads the expected values from that file by row `id`, so the numbers live only there. A count test starts each case from the requests.md fixture, takes the request log, primes or clears the disk and footer caches (`warm` or `cold`), then acts. The commit interval is longer than the deadline, so exactly one round runs, at job end. Placement is pinned to one node.
 
 `crates/fg-embed/tests/requests.rs` — **160 lines** (MVP 1)
-- `local_requests_match_requests_md` — one case per `.local` row of `open`, `table`, `edit`, `run` (no fan-in), `job`, `sql` (no index), `get`, `part` and `round`. Each case asserts exact G/P/L/H/D from the `FaultStore` log, catalog transactions, and Link messages by kind (Lease, Part, Ack, Notice, Fence) from the in-memory carrier; a row off its target lists each store request. The worker (this test binary, re-executed) sends its harness banner nowhere, so `fg.logs` stays empty as the fixture's.
+- `local_requests_match_requests_md` — one case per `.local` row of `open`, `table`, `edit`, `run` (no fan-in), `job`, `sql` (no index), `get`, `part` and `round`. Each case asserts exact G/P/L/H/D from the `FaultStore` log, catalog transactions, and Link messages by kind (Lease, Part, Ack, Notice, Fence) from the in-memory carrier; a row off its target lists each store request. `open` is what `fg.project` does: `Embed::open`, `Open` (the root marker's claim) and the node's hello. The worker (this test binary, re-executed) sends its harness banner nowhere, so `fg.logs` stays empty as the fixture's.
 
 `crates/fg-embed/tests/requests_shapes.rs` — **184 lines** (MVP 3)
 - `shape_requests_match_requests_md` — rows `run.fanin`, `sql.index`, `expand.*` and `resume.*`.
 
-`crates/fg-embed/tests/requests_live.rs` — **30 lines** (MVP 4)
-- `live_requests_match_requests_md` — rows `follow.*` and `actor.*`.
+`crates/fg-embed/tests/requests_live.rs` — **152 lines** (MVP 4)
+- `live_requests_match_requests_md` — rows `follow.append`, `follow.views5`, `actor.call` and `actor.ckpt` are exactly their targets, counted as in `requests.rs`: an append under a warm `follow=True` run of `y` (and 5 views of `t.y`), to its round's Ack; one warm actor call, plain or checkpointing, to its reply.
 
-`crates/fg-embed/tests/requests_ops.rs` — **30 lines** (MVP 5)
-- `ops_requests_match_requests_md` — rows `restore`, `gc` and `compact`.
+`crates/fg-embed/tests/requests_ops.rs` — **130 lines** (MVP 5)
+- `ops_requests_match_requests_md` — rows `restore`, `gc` and `compact` are exactly their targets: a fresh host's lease ‖ newest snapshot and `recover`, one round past the snapshot; `gc t` of 10 old versions; a compaction of 8 fragments with their `y` runs, from its held Lease to its Ack.
 
-`tests/test_requests.py` — **153 lines** (MVP 2, `@cluster_only`)
+`tests/test_requests.py` — **154 lines** (MVP 2, `@cluster_only`)
 - `cluster_requests_match_requests_md` — the `.cluster` rows shipped by MVP 2, plus `blob.cold` (every request of a cold run over a blob, so any location probe counts, against `run.cold` plus `blob.cold`), `blob.cached` and `node.loss`. It counts G/P/L/H/D from the moto log (no row may exceed its target; rows below it are printed). Link messages are asserted only in Rust, where the counts are the same by construction. Each act starts once no job runs, so a background compaction is not counted in the next row.
 
 `tests/requests_ops.py` — **10 lines** (helper)
@@ -1457,10 +1472,10 @@ From the MVP 1 hole hunt: each test is one bug class, parametrized over every op
 
 Each test checks a whole class of behaviour against an oracle instead of one case. Random programs come from `hypothesis` with a random seed and shrinking, so a failure prints a minimal program and the `@reproduce_failure` blob that replays it. Examples per case: 6 (oracle), 8 (incremental, rerun), 5 (placement).
 
-`tests/test_properties.py` — **364 lines**
+`tests/test_properties.py` — **378 lines**
 - `random_programs_match_a_plain_python_oracle` — random graphs (literal tables, 1→1, batch, expand, stream, views, joins) over random values give exactly what plain Python computes.
-- `incremental_equals_fresh` — any random sequence of append, update, delete, sync, column redefinition and rerun ends equal to the same final program run in a fresh project. The join table `u` derives from the rows, so each row edit re-syncs it in the history too, as the fresh project defines it.
-- `rerun_is_all_hits` — after any random program, a second run executes 0 calls and makes no store writes, `_catalog/edits/` included (only locks, the catalog database, whose transactions are tx, and its snapshots are left out).
+- `incremental_equals_fresh` — any random sequence of append, update, delete, sync, column redefinition and rerun ends equal to the same final program run in a fresh project. The join table `u` derives from the rows, so each row edit re-syncs it in the history too, as the fresh project defines it. Fixed examples, found by random seeds: a re-synced `t` (a handle defining no columns) listed after a delete, and a redefined last column feeding `kids` and `j`.
+- `rerun_is_all_hits` — after any random program, a second run executes 0 calls and makes no store writes, `_catalog/edits/` included (only locks, the catalog database, whose transactions are tx, and its snapshots are left out). A fixed example (2 rows, one 1→1 column) keeps the seed that caught a rerun's job rows logged a second later; that race is pinned by `warm_rerun_makes_no_lease_and_no_store_request`.
 - `results_ignore_placement_and_batching` — the same program under different rows per call, worker counts for per-row and 1→N ops (a stream's `count` is a rank group that changes keys, design.md:37, so its ops get a one-process worker), memory limits, slices, index and disk-cache options and modes gives byte-equal tables and the same op keys.
 - `every_public_name_is_exercised_and_validated` — generated from `docs/api/fieldgraph.pyi`: each public function and parameter accepts its documented types and refuses others at definition time with an error naming the parameter.
 - `every_contract_example_runs` — every Python and SQL example in docs/contract/*.md and docs/design.md runs and gives its documented output.

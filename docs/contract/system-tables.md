@@ -199,7 +199,7 @@ Call/attempt records, including per-row batch timing where available. Recent rec
 | `attempt` | `uint32` | yes | Attempt number. |
 | `started` | `timestamp[us, UTC]` | yes | Start timestamp. |
 | `finished` | `timestamp[us, UTC]` | yes | Finish timestamp, absent while unfinished. |
-| `status` | `string` | yes | Call status text, distinct from the job status surface. |
+| `status` | `string` | yes | Call status text, distinct from the job status surface: `succeeded`, `failed`, or `cached` for one record of a batch's cache hits (no worker call). |
 | `rows_in` | `uint64` | yes | Rows read by the call/op. |
 | `rows_out` | `uint64` | yes | Rows emitted by the call. |
 | `rows_cached` | `uint64` | yes | Rows satisfied by cache. |

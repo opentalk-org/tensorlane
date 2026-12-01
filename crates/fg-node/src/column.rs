@@ -110,7 +110,13 @@ impl<'a> Column<'a> {
         let costs = cost.map(|c| batcher::costs(&take(c, &rows(&misses), None)?)).transpose()?;
         let groups =
             batcher::pack(misses.len(), self.limit.rows(), costs.as_deref(), st.op.exec.batch.as_ref());
-        let (log, turn) = (std::sync::Mutex::new(vec![]), std::sync::Mutex::new(turn));
+        // The batch's hits: one call record (`fg.calls.rows_cached`).
+        let (n, at) = (hit.len(), (records::micros(), records::micros()));
+        let cached = hit.first().map(|(r, _)| {
+            let (key, rows, stats) = (keys[**r], (0, 0), None); // no row read by a call
+            CallRecord { key, attempt: 1, rows, at, ok: true, stats, cached: n }
+        });
+        let (log, turn) = (std::sync::Mutex::new(Vec::from_iter(cached)), std::sync::Mutex::new(turn));
         let (committed, failure) = (Mutex::new(BTreeSet::new()), Mutex::new(None));
         // Commits the cells of slice rows `at` (values `a`) not committed yet.
         let commit = |at: &[usize], meta: &Meta, a: &ArrayRef| {
@@ -203,7 +209,8 @@ impl<'a> Column<'a> {
                 let (mut log, ok) = (log.lock().unwrap(), got.is_ok());
                 let attempt = 1 + log.iter().filter(|c: &&CallRecord| c.key == key).count() as u32;
                 let rows = (picked.len(), got.as_ref().map_or(0, |((_, a), bad)| a.len() - bad.len()));
-                log.push(CallRecord { key, attempt, rows, at: (started, records::micros()), ok, stats });
+                let at = (started, records::micros());
+                log.push(CallRecord { key, attempt, rows, at, ok, stats, cached: 0 });
                 got
             })
         };
@@ -308,6 +315,9 @@ impl<'a> Column<'a> {
         let mut ty = DataType::Null;
         for t in input.iter().map(|a| a.data_type()).chain(types) {
             ty = schema::widen(&column, &ty, t)?;
+        }
+        if ty == DataType::Null && let Some(declared) = &self.stage.declared {
+            ty = declared.clone(); // no value typed it (every row failed): the op's declared type
         }
         let as_ty = |a: ArrayRef| match a.data_type() == &ty {
             true => Ok(a),

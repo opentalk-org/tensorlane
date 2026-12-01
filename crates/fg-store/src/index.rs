@@ -248,7 +248,12 @@ pub(crate) async fn hits(
         Ok((id, Some(rows)))
     });
     let found = try_join_all(live).await?.into_iter();
-    Ok(found.filter(|(_, rows)| rows.as_ref().is_none_or(|r| !r.is_empty())).collect())
+    let found: Hits = found.filter(|(_, rows)| rows.as_ref().is_none_or(|r| !r.is_empty())).collect();
+    // A take of the rows found reads a small fragment whole, by one GET (`local::read_small`).
+    for f in fragments.iter().filter(|f| (1..=1 << 20).contains(&f.size) && found.contains_key(&f.id)) {
+        store.local.read_whole(&path(f));
+    }
+    Ok(found)
 }
 
 /// `hits` of `lookup`'s literals cast to the column's type `ty`.

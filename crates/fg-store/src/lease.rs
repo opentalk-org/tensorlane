@@ -255,14 +255,14 @@ pub async fn claim(store: &Store, project: &str) -> Result<()> {
 
 async fn claim_marker(store: &Store, project: &str) -> Result<()> {
     let (marker, inner) = (Path::from("_fieldgraph.json"), store.lance().inner.clone());
-    let mine = serde_json::json!({ "layout": 4, "project": project });
-    let found = match read_tagged(inner.as_ref(), &marker).await? {
-        Some((bytes, _)) => bytes,
-        // Created only if still missing: of two first openers, one holds the root.
-        None => match put_if(inner.as_ref(), &marker, Bytes::from(mine.to_string()), None).await? {
-            Some(_) => return Ok(()),
-            None => read_tagged(inner.as_ref(), &marker).await?.map(|r| r.0).unwrap_or_default(),
-        },
+    let mine = Bytes::from(serde_json::json!({ "layout": 4, "project": project }).to_string());
+    // One round trip: the read ‖ a create only if still missing, so of two first openers one
+    // holds the root. A loser that read before the winner wrote reads again.
+    let (inner, marker) = (inner.as_ref(), &marker);
+    let found = match futures::try_join!(read_tagged(inner, marker), put_if(inner, marker, mine, None))? {
+        (_, Some(_)) => return Ok(()),
+        (Some((bytes, _)), None) => bytes,
+        (None, None) => read_tagged(inner, marker).await?.map(|r| r.0).unwrap_or_default(),
     };
     let found: serde_json::Value =
         serde_json::from_slice(&found).map_err(|e| Error::Invalid(format!("_fieldgraph.json: {e}")))?;

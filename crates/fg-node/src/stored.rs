@@ -6,12 +6,12 @@ use crate::engine::{Driver, Event, InputSpec, Sink};
 use crate::finite::{Before, Ordered};
 use crate::spill::{Keyed, Spill, consolidate, keys_of};
 use crate::view::View;
-use crate::zset::{WEIGHT, df, weighted, weights};
+use crate::zset::{WEIGHT, df, positions, voided, weighted, weights};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt32Type, UInt64Type};
 use arrow_array::{ArrayRef, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
-use fg_model::ids::{FileId, Key, Pos, TableId, pos_type};
+use fg_model::ids::{FileId, Key, PosRange, TableId, pos_type};
 use fg_model::wire::{Mark, Msg};
 use fg_model::{Error, Result};
 use futures::StreamExt;
@@ -209,16 +209,14 @@ pub(crate) fn ids() -> SchemaRef {
 /// A view as an engine driver (contracts §5.3): it reads its live inputs' edges by table id,
 /// streams its weighted rows and marks downstream at once, and stores its rows: +1 rows are written
 /// as fragments of the view's table, and a −1 row voids the address its `_id` was written at
-/// (`written`: `_id` → `(file, row)`, a spilling `Keyed` index, so memory stays bounded). Deletes
-/// and updates reach a view as −1 rows that carry the old values. A void of positions of the input
-/// a row-local view's rows take `_pos` from resolves to the `_id`s at those positions (`voided`).
+/// (`written`: `_id` → `(file, row, _pos)`, a spilling `Keyed` index, so memory stays bounded).
+/// Deletes and updates reach a view as −1 rows that carry the old values. A void of positions of the
+/// input a row-local view's rows take `_pos` from resolves to the `_id`s at those positions (`voided`).
 pub(crate) struct ViewDriver {
     view: View,
     /// The table of each live input.
     tables: Vec<TableId>,
-    written: Keyed,
-    /// The `_id`s and `_pos` of the rows this lease gave the view's table, per stored batch.
-    pub(crate) placed: Vec<(ArrayRef, Vec<Pos>)>,
+    pub(crate) written: Keyed,
     /// Whether the view's table has no rows yet and this run wrote none: it then commits an
     /// empty fragment, so the table has the view's columns.
     empty: bool,
@@ -235,23 +233,18 @@ pub(crate) struct ViewDriver {
 impl ViewDriver {
     pub(crate) fn new(view: View, tables: Vec<TableId>, spill: &Spill, before: Option<Before>) -> ViewDriver {
         let (written, empty) = (Keyed::new(spill, "written"), before.is_none());
-        let (ordered, alone, stamps) = (None, None, (0, 0));
-        ViewDriver { view, tables, written, placed: vec![], empty, before, ordered, alone, stamps }
+        ViewDriver { view, tables, written, empty, before, ordered: None, alone: None, stamps: (0, 0) }
     }
 
     pub(crate) async fn on(&mut self, ev: Event, sink: &mut Sink) -> Result<()> {
         let k = self.tables.iter().position(|t| *t == ev.table).ok_or_else(|| df("an event of no input"))?;
+        let arms = self.view.positions_of(k).filter(|_| self.ordered.is_none());
         let msgs = match ev.msg {
-            Msg::Rows { file, .. } => {
-                sink.read(&[file]);
-                self.view.event(k, ev.msg).await?
-            }
+            Msg::Rows { file, .. } => self.view.event(k, ev.msg).await.inspect(|_| sink.read(&[file]))?,
             Msg::Void(ranges) if ranges.is_empty() => vec![],
             Msg::Void(ranges) => {
-                let arms = self.view.positions_of(k).filter(|_| self.ordered.is_none()).ok_or_else(|| {
-                    df("a void of an input the view's rows take no _pos from must carry the old rows (−1 rows)")
-                })?;
-                self.unwrite(&crate::zset::voided(&self.placed, &ranges, arms)?, sink).await?;
+                arms.ok_or_else(|| df("a void of an input the view takes no _pos from needs −1 rows"))?;
+                sink.downstream(Msg::Void(ranges.clone())).await; // the edge's void goes on
                 vec![Msg::Void(ranges)]
             }
             msg => self.view.event(k, msg).await?,
@@ -259,6 +252,10 @@ impl ViewDriver {
         for m in msgs {
             match (m, &mut self.ordered) {
                 (Msg::Rows { batch, .. }, Some(ordered)) => ordered.hold(&batch)?,
+                (Msg::Void(ranges), _) => {
+                    let ids = self.voided(&ranges, arms == Some(true)).await?;
+                    self.unwrite(&ids, sink).await?;
+                }
                 (m, _) => self.emit(m, sink).await?,
             }
         }
@@ -309,8 +306,6 @@ impl ViewDriver {
         let data: Vec<usize> =
             (0..plus.num_columns()).filter(|&i| plus.schema().field(i).name() != WEIGHT).collect();
         let mut stored = plus.project(&data)?;
-        let ids = stored.column_by_name("_id").expect("selected").clone();
-        self.placed.push((ids, crate::zset::positions(&stored)?));
         if let Some(before) = &mut self.before {
             let (changed, kept) = before.changed(&stored, sink).await?;
             self.written.insert(&keys_of(kept.column(0).as_ref())?, &kept).await?;
@@ -321,13 +316,21 @@ impl ViewDriver {
         }
         let file = sink.rows(&stored).await?;
         self.empty = false;
-        let ids = stored.column_by_name("_id").expect("selected").clone();
-        let n = stored.num_rows();
+        let (ids, n) = (stored.column_by_name("_id").expect("selected").clone(), stored.num_rows());
         let files: ArrayRef = Arc::new(UInt64Array::from(vec![file.0; n]));
         let rows: ArrayRef = Arc::new(UInt32Array::from_iter_values(0..n as u32));
-        let index = RecordBatch::try_from_iter([("_id", ids.clone()), ("file", files), ("row", rows)])?;
+        let pos = stored.column_by_name(crate::zset::POS).ok_or_else(|| df("rows without _pos"))?.clone();
+        let index = [("_id", ids.clone()), ("file", files), ("row", rows), ("_pos", pos)];
+        let index = RecordBatch::try_from_iter(index)?;
         self.written.insert(&keys_of(ids.as_ref())?, &index).await?;
         Ok(Some((file, stored)))
+    }
+
+    /// The `_id`s of the rows this lease placed that a void of `ranges` removes (`zset::voided`).
+    pub(crate) async fn voided(&self, ranges: &[PosRange], arms: bool) -> Result<Vec<Option<Key>>> {
+        let pick = |b: &RecordBatch| voided(&[(b.column(0).clone(), positions(b)?)], ranges, arms);
+        let found = self.written.scan(pick).await?;
+        self.written.probe(&found).await?.map_or(Ok(vec![]), |live| pick(&live))
     }
 
     /// Voids the addresses the view wrote `ids` at and forgets them; returns how many it found.

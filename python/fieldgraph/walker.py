@@ -151,7 +151,8 @@ class _Walker:
         self.modules: set[str] = set()
 
     def reached(self, qual: str, start: int) -> None:
-        self.reaches.setdefault(qual, blake3.blake3("\n".join(self.pieces[start:]).encode()).hexdigest()[:16])
+        if not self.reaches.get(qual):
+            self.reaches[qual] = blake3.blake3("\n".join(self.pieces[start:]).encode()).hexdigest()[:16]
 
     def name(self, qual: str) -> None:
         self.pieces.append(f"ref {qual}")
@@ -192,7 +193,8 @@ class _Walker:
             return
         self.seen.add(id(obj))
         self.modules.add(obj.__module__)
-        start = len(self.pieces)
+        start, qual = len(self.pieces), f"{obj.__module__}.{obj.__qualname__}"
+        self.reaches.setdefault(qual, "")  # its own name before what it reaches; its hash at the end
         tree, scope = _tree(obj), vars(sys.modules[obj.__module__])
         if hasattr(tree, "decorator_list"):  # `@fg.op` wraps; it is not the op's code
             tree.decorator_list = [d for d in tree.decorator_list if _resolve(scope, d) is not _fg_op()]
@@ -222,7 +224,7 @@ class _Walker:
         else:
             for d in [*(obj.__defaults__ or ()), *(obj.__kwdefaults__ or {}).values()]:
                 self.value(d)
-        self.reached(f"{obj.__module__}.{obj.__qualname__}", start)
+        self.reached(qual, start)
 
     def chain(self, scope: dict, chain: list[str]) -> None:
         """Follows a dotted name read from module scope, through project modules only."""

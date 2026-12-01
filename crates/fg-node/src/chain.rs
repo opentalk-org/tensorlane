@@ -373,7 +373,7 @@ impl Chain {
         let Some(started) = self.started.take() else { return Ok(out) };
         let (key, ok, at) =
             (self.call_key, status == ChainStatus::Returned, (started, crate::records::micros()));
-        let call = crate::records::CallRecord { key, attempt, rows: (0, 0), at, ok, stats: None };
+        let call = crate::records::CallRecord { key, attempt, rows: (0, 0), at, ok, stats: None, cached: 0 };
         out.extend(crate::records::calls(op, &crate::records::CallArgs::of(&[]), &[call])?.map(Out::Calls));
         Ok(out)
     }

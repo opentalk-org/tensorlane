@@ -256,7 +256,7 @@ add_two = functools.partial(add_k, k=2)
 def test_a_partial_op_is_named_by_its_function_and_ships():
     held, inline = fg.op(add_two), fg.op(functools.partial(add_k, k=3))
     assert (held.name, inline.name) == ("add_k", "add_k")
-    # a worker's bundled script blanks the call that made `add_two`, so the entry also carries it pickled
+    # a partial's entry also carries it pickled
     assert [bind.load(o.entry).fn(1) for o in (held, inline)] == [3, 4]
     assert "pickle=" in held.entry and held.entry.startswith(f"{__name__}:add_two?")
 

@@ -140,8 +140,8 @@ class Op:
     @property
     def entry(self) -> str:
         """`module:symbol` for the worker: what its qualname reaches, else the attribute holding it;
-        then `resume=`, and for a callable no name holds or a partial or callable object (whose
-        making call a bundle blanks) `pickle=`, loaded when the import by name fails."""
+        then `resume=`, and for a callable no name holds, a partial or a callable object `pickle=`,
+        loaded when the import by name fails."""
         module_name, qual = _named(self.fn)
         module, path = sys.modules[module_name], qual.split(".")
         reached = functools.reduce(lambda o, a: getattr(o, a, None), path, module) is self.fn
@@ -149,7 +149,7 @@ class Op:
         name = qual if reached else next(held, None)
         options = {"resume": self.resume} if self.resume else {}
         own = qual if hasattr(self.fn, "__qualname__") else None  # a partial's qual names another
-        if name is None or own is None:  # the call making a partial or object is blanked in a bundle
+        if name is None or own is None:
             import cloudpickle
 
             options["pickle"] = base64.urlsafe_b64encode(cloudpickle.dumps(self.fn)).decode()
@@ -248,7 +248,7 @@ def load(entry: str) -> Op:
     options = dict(urllib.parse.parse_qsl(query))
     pickled = options.pop("pickle", None)
     module, qualname = entry.split(":")
-    module = codec.MAIN if module == "__main__" else module  # its body's `__main__` guard stays off
+    module = codec.MAIN if module == "__main__" else module  # what the script's ops reach (`blob._script`)
     try:
         found = functools.reduce(getattr, qualname.split("."), importlib.import_module(module))
     except AttributeError:

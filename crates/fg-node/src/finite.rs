@@ -63,7 +63,7 @@ impl Before {
 
     /// The rows of `rows` (the view's stored columns) to write: those whose `_id` the table did not
     /// hold, and those that differ from the held row, whose address it voids. Also the `written`
-    /// index of the held rows that stay (`_id`, `file`, `row`).
+    /// index of the held rows that stay (`_id`, `file`, `row`, `_pos`).
     pub(crate) async fn changed(
         &mut self,
         rows: &RecordBatch,
@@ -94,7 +94,11 @@ impl Before {
         }
         self.rows.insert(&held_keys, &weighted(&held, &vec![-1; held.num_rows()])?).await?;
         let kept = take_record_batch(&held, &UInt32Array::from(kept))?;
-        Ok((filter_record_batch(rows, &write.into())?, kept.project(&[0, 1, 2])?))
+        let stay = filter_record_batch(rows, &write.iter().map(|w| !w).collect::<Vec<_>>().into())?;
+        let pos = stay.column_by_name(POS).ok_or_else(|| df("rows without _pos"))?.clone();
+        let names = ["_id", "file", "row"].into_iter().zip(kept.columns().iter().cloned());
+        let kept = RecordBatch::try_from_iter(names.chain([(POS, pos)]))?;
+        Ok((filter_record_batch(rows, &write.into())?, kept))
     }
 
     /// Voids the held rows this run did not give again.

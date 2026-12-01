@@ -364,8 +364,8 @@ class Actor:
         64 unanswered calls and a retained-argument budget also impose backpressure."""
     def stop(self) -> None:
         """Stop the actor after the calls already sent and free its processes; a later
-        call restarts it from its last `resume=` value (any user type), replaying the
-        logged calls after it."""
+        call restarts it from its last `resume=` value (any user type), or fresh without
+        `resume=`. Raises when calls answered since the last checkpoint would be lost."""
     def __enter__(self) -> Actor: ...
     def __exit__(self, *exc: Any) -> None:
         """Calls stop()."""

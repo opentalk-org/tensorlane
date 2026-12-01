@@ -1,6 +1,6 @@
 //! The read commands that are SQL views (cli.md "Required control surface"): `fg top`, `nodes`,
 //! `leases`, `errors` and `graph`. Each is a fixed query over the system tables, sent as `fg sql`
-//! sends one and printed as aligned columns, or with `--json` as one JSON array of row objects.
+//! sends one and printed as aligned columns, or with `--json` (always for `fg graph`) as one JSON array.
 //! A job argument defaults to the latest job. `fg top` on a terminal prints again every 2 s.
 
 use clap::{Arg, ArgMatches, Command};
@@ -88,7 +88,7 @@ pub(crate) fn array(lines: &str) -> String {
 /// A view command (views.rs): its query's rows; `fg top` on a terminal again every 2 s.
 pub(crate) async fn run((name, query, leaf): (&str, String, &ArgMatches)) -> Result<i32> {
     use std::io::IsTerminal;
-    let json = leaf.get_flag("json");
+    let json = leaf.get_flag("json") || name == "graph";
     let conn = crate::connect(leaf, false).await?;
     loop {
         let rpc = fg_model::rpc::Rpc::Sql { query: query.clone(), params: "null".into(), ir: None };

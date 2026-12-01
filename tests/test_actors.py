@@ -131,6 +131,8 @@ def test_call_log_is_a_table_at_its_committed_version(p):
     rows = p.sql("SELECT method, seq, _pos FROM c ORDER BY _pos").to_pylist()
     assert [(r["method"], r["seq"]) for r in rows] == [("add", 0), ("add", 1), ("add", 2)]
     assert len({r["_pos"][0] for r in rows}) == 1, "one block per session, [block, seq]"
+    first = p.sql("SELECT args, reply FROM c ORDER BY _pos LIMIT 1").to_pylist()
+    assert first == [{"args": "{k: 1}", "reply": "1"}], "arguments and replies read as text in SQL"
     assert p.sql("SELECT count(*) AS n FROM fg.calls WHERE op = 'Counter'").to_pylist()[0]["n"] >= 1
     other = fg.op(count_log, stream=["xs"])(p.table("c").seq)
     assert p.run(other).wait(30).status == "succeeded" and p.get(other) == 3
@@ -193,6 +195,20 @@ def test_resume_reply_commits_before_it_returns(p):
     a.save().result(30)
     rows = p.sql("SELECT method FROM c ORDER BY _pos").to_pylist()
     assert [r["method"] for r in rows] == ["add", "save"]
+
+
+def test_a_stopped_actor_starts_again_from_its_last_checkpoint(p, tmp_path):
+    log = str(tmp_path / "log")
+    a = p.actor("c", fg.op(Counter, init={"log": log}, resume="resume"))
+    a.add(5).result(30)
+    a.save().result(30)
+    a.stop()
+    assert a.add(1).result(30) == 6, "the next call starts it from its last checkpoint, not from init"
+    assert lines(log) == ["init:0", "init:5"]
+    a.save().result(30)
+    a.stop()
+    ids = [r["_id"] for r in p.sql("SELECT _id FROM c").to_pylist()]
+    assert len(ids) == 4 == len(set(ids)), "each session logs in a block of its own: no log id repeats"
 
 
 def test_stop_answers_sent_calls_and_names_unsaved_ones(p):

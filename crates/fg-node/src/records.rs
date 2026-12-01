@@ -94,6 +94,8 @@ pub(crate) struct CallRecord {
     pub ok: bool,
     /// What the worker measured (`Stats`: `worker_s`, `gpu_seconds`, `blob_s`); none when it sent none.
     pub stats: Option<fg_model::wire::CallStats>,
+    /// Rows the cache answered (a batch's hits, one record: status `cached`); 0 for a worker call.
+    pub cached: usize,
 }
 
 /// How a call ran out of memory: both split the batch; `fg.errors` names them apart.
@@ -155,6 +157,11 @@ pub(crate) fn calls(op: &OpSpec, args: &CallArgs, calls: &[CallRecord]) -> Resul
         }
         map.append(true)?;
     }
+    let status = |c: &CallRecord| match (c.cached, c.ok) {
+        (1.., _) => "cached",
+        (0, true) => "succeeded",
+        (0, false) => "failed",
+    };
     // Every column nullable, as `fg.calls` declares it: one batch has stats, the next may not.
     Ok(Some(RecordBatch::try_from_iter_with_nullable([
         ("_id", text(&|c| format!("{}-{}-{}", c.key, c.at.0, c.attempt)), true),
@@ -168,9 +175,10 @@ pub(crate) fn calls(op: &OpSpec, args: &CallArgs, calls: &[CallRecord]) -> Resul
         ),
         ("started", time(&|c| c.at.0), true),
         ("finished", time(&|c| c.at.1), true),
-        ("status", text(&|c| if c.ok { "succeeded" } else { "failed" }.to_owned()), true),
+        ("status", text(&|c| status(c).into()), true),
         ("rows_in", count(&|c| c.rows.0), true),
         ("rows_out", count(&|c| if c.ok { c.rows.1 } else { 0 }), true),
+        ("rows_cached", count(&|c| c.cached), true),
         ("worker_s", seconds(&|s| s.worker_s), true),
         ("gpu_seconds", seconds(&|s| s.gpu_seconds), true),
         ("blob_s", seconds(&|s| s.blob_s), true),

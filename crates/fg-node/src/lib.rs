@@ -40,6 +40,7 @@ mod stored;
 mod tmpdir;
 pub mod upload;
 mod view;
+mod writer;
 mod zset;
 
 pub use cell::Stage;

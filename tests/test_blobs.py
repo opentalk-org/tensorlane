@@ -202,6 +202,23 @@ def test_client_upload_commits_blob_rows_before_returning(p, tmp_path):
     assert p.get(h).read_bytes() == b"uploaded"
 
 
+def nbytes(path: Path) -> int:
+    return len(path.read_bytes())
+
+
+def test_appended_and_updated_paths_reach_ops(p, tmp_path):
+    for name, text in {"a": "aaaa", "b": "bbbbbbbb", "c": "cc"}.items():
+        (tmp_path / name).write_text(text)
+    t = p.table("files", [{"id": "a", "f": tmp_path / "a"}])
+    t["n"] = fg.op(nbytes)(t.f)
+    assert p.run(t.n).wait(60).status == "succeeded"
+    t.append([{"id": "b", "f": tmp_path / "b"}])
+    t.update("a", f=tmp_path / "c")
+    assert p.run(t.n).wait(60).status == "succeeded", p.sql("SELECT message FROM fg.errors").to_pylist()
+    want = [{"_id": "a", "n": 2}, {"_id": "b", "n": 8}]
+    assert p.sql("SELECT _id, n FROM files ORDER BY _id").to_pylist() == want
+
+
 def test_node_prefetches_blobs_of_rows_ahead(p, tmp_path):
     t = blob_table(p, tmp_path, {str(i): 64 << 10 for i in range(32)})
     t["o"] = fg.op(opened)(t.f)

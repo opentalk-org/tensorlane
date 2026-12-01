@@ -12,7 +12,7 @@
 
 Calling encodes arguments, uploads path arguments where needed, and opens the actor link on first use. It then returns `Future`. This includes serialization and connection work; “returns a future” does not mean no work can block before return. The native link limits unanswered calls to 64 and also applies a 64 MiB retained-argument budget (one oversized call can proceed when nothing is held). Both can apply backpressure.
 
-Calls are sequenced in an actor log. Matching call histories reuse recorded replies; a changed call or changed initialization can rewind the history. Restart reconstructs state from a resume checkpoint and replay, or from initialization when no checkpoint exists. Worker execution can occur more than once during reconstruction, so this does not provide exactly-once execution of external side effects.
+Calls are sequenced in an actor log (method, args, reply or error), with no replay or rewind. A restart loads the last `resume=` checkpoint, or initializes fresh when there is none; calls answered after that checkpoint lose their effect. When the process dies, calls in flight raise at once and later calls work. `stop()` raises when calls answered since the last checkpoint would be lost.
 
 Only one driving handle is accepted for an active actor by the actor ownership path. This is distinct from multiple consumers reading its committed log through SQL. A multi-rank actor runs each call on all ranks; rank zero replies.
 

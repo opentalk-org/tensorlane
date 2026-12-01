@@ -48,16 +48,17 @@ const TABLES: &[(&str, &str, &str)] = &[
         "tables",
         "name utf8, kind utf8, doc utf8?, op utf8?, columns columns?, rows u64?, bytes u64?,
          defined_in_job utf8?, defined ts?, project utf8, org utf8, shared list",
-        "SELECT t.name, t.kind, NULL, NULL,
+        "SELECT t.name, t.kind, NULL,
+           (SELECT source FROM writers WHERE table_id = t.id AND dropped IS NULL ORDER BY rank LIMIT 1),
            coalesce((SELECT json_group_array(json_object('name', r.column_name, 'type',
               (SELECT json_extract(value_type, '$.data_type') || '' FROM files f WHERE f.table_id = r.table_id
-               AND f.column_name = r.column_name AND f.op_key = r.op_key ORDER BY version DESC LIMIT 1)))
+               AND f.column_name = r.column_name AND f.op_key = r.op_key ORDER BY version DESC LIMIT 1),
+              'op', (SELECT name FROM ops WHERE op_key = r.op_key ORDER BY defined DESC LIMIT 1)))
             FROM recipes r WHERE r.table_id = t.id AND substr(r.column_name, 1, 1) <> '_' AND r.defined = (SELECT max(defined) FROM recipes
               WHERE table_id = r.table_id AND column_name = r.column_name)), '[]'),
-           (SELECT CAST(sum(rows) AS BIGINT) FROM versions v WHERE v.table_id = t.id), NULL,
-           (SELECT job FROM recipes WHERE table_id = t.id ORDER BY defined DESC LIMIT 1),
+           NULL, NULL, (SELECT job FROM recipes WHERE table_id = t.id ORDER BY defined DESC LIMIT 1),
            t.defined, 'local', 'local', '[]'
-         FROM tables t WHERE t.kind <> 'system' AND t.dropped IS NULL ORDER BY t.name",
+         FROM tables t WHERE t.kind <> 'system' AND t.dropped IS NULL AND substr(t.name, 1, 1) <> '_' ORDER BY t.name",
     ),
     (
         "jobs",
@@ -204,11 +205,15 @@ async fn rows_as(
         objects.push(object);
     }
     for o in objects.iter_mut().filter(|_| name == "tables") {
-        let Some(store) = store else { break };
-        let mut columns =
+        if let Some(source) = o["op"].as_str().filter(|s| s.starts_with('_')).map(str::to_owned) {
+            o.insert("op".into(), writer_op(catalog, source).await?.map_or(Value::Null, Value::String));
+        }
+        let Some(store) = store else { continue };
+        let (mut columns, rows) =
             crate::serve::data_columns(store, catalog, o["name"].as_str().unwrap_or("")).await?;
         columns.extend(o["columns"].as_array().into_iter().flatten().cloned());
         o.insert("columns".into(), Value::Array(columns));
+        o.insert("rows".into(), rows.map_or(Value::Null, Value::from));
     }
     let org = session.org.as_deref();
     if let Some(org) = org {
@@ -233,6 +238,19 @@ async fn rows_as(
     decoder.serialize(&objects)?;
     let batch = decoder.flush()?.unwrap_or_else(|| RecordBatch::new_empty(schema));
     Ok(Some(batch))
+}
+
+/// The op of a writer's unnamed `source` (an op output, `_<hash>`): `fg.tables.op` names it.
+async fn writer_op(catalog: &Catalog, source: String) -> Result<Option<String>> {
+    use fg_logic::ir::{GraphSpec, Name, Node};
+    let sql = "SELECT ir FROM writers WHERE source = $1 AND ir IS NOT NULL LIMIT 1";
+    let ir: Option<String> =
+        on!(catalog, p => query_scalar(sql).bind(&source).fetch_optional(p).await).ctx("fg.tables")?;
+    let graph = ir.and_then(|ir| GraphSpec::decode(ir.as_bytes()).ok());
+    Ok(graph.and_then(|g| match g.nodes.get(&Name::Rows(source)) {
+        Some(Node::Rows { op, .. }) => Some(op.name.clone()),
+        _ => None,
+    }))
 }
 
 /// The system datasets: call records committed in rounds like any table's files (core-model §2

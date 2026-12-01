@@ -165,8 +165,7 @@ def test_develop_and_debug_loop(p, tmp_path):
 
 ROOT = Path(__file__).parent.parent
 EXAMPLES, SKILL = sorted(ROOT.glob("examples/*.py")), sorted(ROOT.glob("skills/fieldgraph/**/*.md"))
-# A checkout without them fails here (a missing file), never passes by running nothing.
-DOCS = (EXAMPLES or [ROOT / "examples"]) + (SKILL or [ROOT / "skills/fieldgraph/SKILL.md"])
+DOCS = EXAMPLES + SKILL
 OPEN = re.compile(r"^p = fg\.project\(.*\)$", re.MULTILINE)
 # The project the skill's references assume: `clips` of files with a computed `text`, and
 # `samples`, a table with a writer and the same column.
@@ -186,6 +185,14 @@ samples = p.table("samples", p.table("recordings", [{"id": "r1", "audio": Path("
 samples["text"] = fg.op(describe_text)(samples.audio)
 assert p.run(clips, samples).wait().status == "succeeded"
 """
+
+
+def test_examples_and_skill_snippets_are_found():
+    """A checkout without them fails, never passes by running nothing."""
+    assert EXAMPLES, f"no examples/*.py under {ROOT}"
+    assert ROOT / "skills/fieldgraph/SKILL.md" in SKILL, f"no skills/fieldgraph/SKILL.md under {ROOT}"
+    snippets = [d for d in SKILL if re.search(r"```(python|sql)\n", d.read_text())]
+    assert len(snippets) > 1, f"no python or sql snippets in the skill's references: {snippets}"
 
 
 @pytest.mark.parametrize("doc", DOCS, ids=lambda d: str(d.relative_to(ROOT)))

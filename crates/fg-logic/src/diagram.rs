@@ -80,7 +80,7 @@ pub fn diagram(
     d
 }
 
-fn id(name: &Name) -> String {
+pub fn id(name: &Name) -> String {
     match name {
         Name::Column { table, column } => format!("{table}.{column}"),
         Name::Writer { table, source } => format!("{table}<{source}"),

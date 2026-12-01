@@ -86,6 +86,14 @@ pub async fn take(
     columns: &[&str],
 ) -> Result<RecordBatch> {
     let ds = store.dataset(t, v).await?;
+    // Small files are read whole by one GET (`local::read_small`): a later reader here reuses them.
+    let taken = ds.manifest.fragments.iter().filter(|f| rows.iter().any(|a| a.file().0 == f.id));
+    for d in taken.flat_map(|f| f.files.iter()) {
+        if d.file_size_bytes.get().is_some_and(|n| n.get() <= 1 << 20) {
+            let path = format!("{}/data/{}", store.table_path(t), d.path);
+            store.local.read_whole(&object_store::path::Path::from(path));
+        }
+    }
     let projection = ds.schema().project(columns).ctx("take")?;
     let addrs: Vec<u64> = rows.iter().map(|a| u64::from(*a)).collect();
     ds.take_rows(&addrs, projection).await.ctx("take")

@@ -228,6 +228,7 @@ pub(crate) async fn expanded_by(catalog: &Catalog, graph: &GraphSpec) -> Result<
 pub(crate) fn op_of<'g>(graph: &'g GraphSpec, n: &Name) -> Option<&'g OpSpec> {
     match graph.nodes.get(n) {
         Some(Node::Column { op, .. } | Node::Rows { op, .. } | Node::Value { op, .. }) => Some(op),
+        Some(Node::Actor { op, .. }) => Some(op), // its checkpoints are a chain, found by op key
         _ => None,
     }
 }
@@ -239,36 +240,68 @@ pub(crate) fn refreshes(graph: &GraphSpec, names: &[Name], run: &RunOptions) -> 
     names.iter().filter_map(op).any(named)
 }
 
-/// `submit` with each target column it names but does not define filled from its current recipe's
-/// defining job (IR node and bundle), and with `indexes::writers`. A run whose ops come from two
-/// bundles (its own and a stored recipe's) is refused naming the column.
+/// `submit` with each target column it names, and each current recipe of a table it lists
+/// (execution.md, "Selected table"), that it does not define filled from that recipe's defining
+/// job (IR node, its unstored prerequisites and bundle), and with `indexes::writers`. One run ships
+/// one bundle: a named column of another is refused naming it; a listed table's is read as stored.
 pub(crate) async fn stored_recipes(catalog: &Catalog, submit: &Submit) -> Result<Option<Submit>> {
-    use fg_logic::ir::Target;
+    use fg_logic::ir::{Param, Target};
     let mut graph = GraphSpec::decode(&submit.ir)?;
-    let mut missing = vec![];
+    let mut missing = vec![]; // (table, column, named)
     for target in &graph.targets {
-        let Target::Column { table, column } = target else { continue };
-        let name = Name::Column { table: table.clone(), column: column.clone() };
-        missing.extend((!graph.nodes.contains_key(&name)).then(|| (name, table.clone(), column.clone())));
+        match target {
+            Target::Column { table, column } => missing.push((table.clone(), column.clone(), true)),
+            Target::Table(table) => {
+                let Some(t) = catalog.table_id(table).await? else { continue };
+                let recipes = catalog.recipes(t).await?.into_iter();
+                missing.extend(recipes.map(|r| (table.clone(), r.column_name, false)));
+            }
+            _ => {}
+        }
     }
+    missing.retain(|(table, column, _)| {
+        !graph.nodes.contains_key(&Name::Column { table: table.clone(), column: column.clone() })
+    });
     let own = graph.nodes.values().any(|n| !matches!(n, Node::Writer { .. } | Node::View { .. }));
     let mut filled = submit.clone();
     if !crate::indexes::writers(catalog, &mut graph, &mut filled.meta).await? && missing.is_empty() {
         return Ok(None);
     }
     let mut bundle = own.then(|| submit.meta.bundle.clone());
-    for (name, table, column) in missing {
-        let undefined = || Error::Invalid(format!("column {table}.{column} has no recipe to run"));
-        let t = catalog.table_id(&table).await?.ok_or_else(undefined)?;
-        let job = catalog.recipes(t).await?.into_iter().find(|r| r.column_name == column).and_then(|r| r.job);
-        let job = catalog.job(job.ok_or_else(undefined)?).await?.ok_or_else(undefined)?;
-        let node = GraphSpec::decode(job.ir.as_deref().unwrap_or_default().as_bytes())?.nodes.remove(&name);
-        graph.nodes.insert(name, node.ok_or_else(undefined)?);
+    for (table, column, named) in missing {
+        let recipes = match catalog.table_id(&table).await? {
+            Some(t) => catalog.recipes(t).await?,
+            None => vec![],
+        };
+        let job = recipes.into_iter().find(|r| r.column_name == column).and_then(|r| r.job);
+        let job = if let Some(j) = job { catalog.job(j).await? } else { None };
+        let ir = job.as_ref().and_then(|j| j.ir.as_deref()).unwrap_or_default();
+        let saved = (!ir.is_empty()).then(|| GraphSpec::decode(ir.as_bytes())).transpose()?;
+        let mut saved = saved.map(|g| g.nodes).unwrap_or_default();
+        let name = Name::Column { table: table.clone(), column: column.clone() };
+        let (Some(job), Some(node)) = (job, saved.remove(&name)) else {
+            if named {
+                return Err(Error::Invalid(format!("column {table}.{column} has no recipe to run")));
+            }
+            continue; // a listed table's column this run cannot reopen is read as stored
+        };
         if bundle.get_or_insert_with(|| job.bundle.clone()) != &job.bundle {
+            if !named {
+                continue;
+            }
             let id = job.id;
             return Err(Error::Invalid(format!(
                 "column {table}.{column} runs the code of {id}; define its op here to run it with this code"
             )));
+        }
+        let mut todo = vec![(node, name)];
+        while let Some((node, name)) = todo.pop() {
+            for leaf in node.leaves() {
+                let Param::Column { column: c, .. } = leaf else { continue };
+                let n = Name::Column { table: table.clone(), column: c.clone() };
+                todo.extend(c.starts_with('_').then(|| saved.remove(&n)).flatten().map(|p| (p, n)));
+            }
+            graph.nodes.entry(name).or_insert(node);
         }
     }
     (filled.ir, filled.meta.bundle) = (graph.encode(), bundle.flatten());

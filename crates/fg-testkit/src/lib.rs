@@ -108,9 +108,10 @@ impl FaultStore {
             self.record(op, path, 0..0);
             return Err(error);
         }
-        let out = f.await?;
-        self.record(op, path, range(&out));
-        Ok(out)
+        // A request the store refused (a missing object, a failed condition) is a request too.
+        let out = f.await;
+        self.record(op, path, out.as_ref().map_or(0..0, range));
+        out
     }
 }
 impl std::fmt::Display for FaultStore {

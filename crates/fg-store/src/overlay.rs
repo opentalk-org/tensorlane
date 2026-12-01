@@ -9,6 +9,7 @@
 use crate::Ctx;
 use crate::catalog::{Catalog, on};
 use crate::index::{self, Lookup};
+use crate::keep;
 use crate::objstore::Store;
 use crate::overlaid::{Merged, Part};
 use crate::tables::{Jobs, lance_version};
@@ -107,7 +108,8 @@ fn copied<'a>(
 
 impl OverlayTable {
     /// Table `t` at catalog version `version`, or at its head, with one query's `pending`
-    /// recipes (`keep::pending`).
+    /// recipes (`keep::pending`). An earlier version than the head reads each computed column
+    /// under the recipe of its newest cell run then: the one its cells were last computed with.
     pub(crate) async fn open(
         store: &Store,
         catalog: &Catalog,
@@ -115,14 +117,10 @@ impl OverlayTable {
         version: Option<u64>,
         pending: &[(String, Key)],
     ) -> Result<OverlayTable> {
-        let head = async { if version.is_some() { Ok(version) } else { catalog.head(t).await } };
-        let (version, recipes) = futures::try_join!(head, catalog.recipes(t))?;
-        let recipes = crate::keep::pending(recipes, t, pending);
-        let known = async {
-            Ok((catalog.keep_map(&recipes).await?, crate::keep::declared(catalog, &recipes).await?))
-        };
-        let Some(v) = version else {
-            let (keeps, declared) = known.await?;
+        let (head, current) = futures::try_join!(catalog.head(t), catalog.recipes(t))?;
+        let recipes = keep::pending(current.clone(), t, pending);
+        let Some(v) = version.or(head) else {
+            let (keeps, declared) = keep::known(catalog, &recipes).await?;
             let mut empty = OverlayTable::new(store, t, None, vec![], recipes, (&keeps, &declared)).await?;
             // A writers' table shows the columns its first commit brings: its sources' (a view
             // over it plans in the run that first writes it), `_parent` and `_source`.
@@ -141,12 +139,18 @@ impl OverlayTable {
             }
             return Ok(empty);
         };
-        let ((lance, jobs), files, (keeps, declared)) =
-            futures::try_join!(lance_version(catalog, t, v), catalog.files(t, v), known)?;
-        Ok(OverlayTable {
-            jobs,
-            ..OverlayTable::new(store, t, Some(lance), files, recipes, (&keeps, &declared)).await?
-        })
+        let ((lance, jobs), files, known) = futures::try_join!(
+            lance_version(catalog, t, v),
+            catalog.files(t, v),
+            keep::known(catalog, &recipes)
+        )?;
+        let then = keep::pending(keep::computed(current, &files), t, pending);
+        let ((keeps, declared), recipes) = match head.is_some_and(|h| v < h) && then != recipes {
+            true => (keep::known(catalog, &then).await?, then),
+            false => (known, recipes),
+        };
+        let known = (&keeps, &declared);
+        Ok(OverlayTable { jobs, ..OverlayTable::new(store, t, Some(lance), files, recipes, known).await? })
     }
 
     /// Table `t` at Lance version `lance` (`None` before its first commit) with its committed
@@ -172,7 +176,7 @@ impl OverlayTable {
         };
         let data = fields.len();
         let mut recipes = vec![];
-        for (column, keys) in crate::keep::mask(&current, keeps) {
+        for (column, keys) in keep::mask(&current, keeps) {
             // The type every run of the column reads as: its runs' types widened together (jobs and
             // batches never change a result's type), else the declared one.
             let runs = files.iter().filter(|f| {

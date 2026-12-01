@@ -26,9 +26,9 @@ const DEPTH: usize = 2;
 /// One table's chain of rounds in flight.
 #[derive(Default)]
 struct Link {
-    /// The newest staged round's heads, its parts' `_id` sides, the rows they delete, and the
-    /// schemas of its files: what the next round builds on and validates against.
-    base: Option<fg_store::tables::Base>,
+    /// The newest staged round's ticket and heads, its parts' `_id` sides, the rows they delete,
+    /// and the schemas of its files: what the next round builds on and validates against.
+    base: Option<(u64, fg_store::tables::Base)>,
     sides: Vec<(JobId, Vec<(Key, At)>)>,
     gone: BTreeSet<RowAddr>,
     schemas: Vec<arrow_schema::Schema>,
@@ -57,12 +57,13 @@ impl Tickets {
 }
 
 impl Links {
-    /// The tables in flight that a new round may take: chained, staged, open, under `DEPTH`, and
-    /// with no edit waiting for their lock.
+    /// The tables in flight that a new round may take: chained, staged by their newest unfinished
+    /// round (else a base that round moves), open, under `DEPTH`, and with no edit waiting for their lock.
     pub fn open(&self, locks: &Locks) -> BTreeSet<TableId> {
         let links = self.0.lock().unwrap();
         let open = |(t, l): (&TableId, &Link)| {
-            let staged = l.finished.len() as u64 + 1 >= l.issued && l.base.is_some();
+            let staged =
+                l.base.as_ref().is_some_and(|b| (b.0 + 1..l.issued).all(|i| l.finished.contains(&i)));
             let waiting = locks.holders(*t) > 2; // the map's and the link's guard
             let room = (l.issued as usize - l.finished.len()) < DEPTH;
             (staged && room && l.failed.is_none() && !l.closed && !waiting).then_some(*t)
@@ -98,14 +99,15 @@ impl Links {
             if let Ok(merged) = arrow_schema::Schema::try_merge(schemas) {
                 stored.insert(t, std::sync::Arc::new(merged));
             }
-            bases.extend(l.base.clone().map(|b| (t, b)));
+            bases.extend(l.base.clone().map(|b| (t, b.1)));
         }
         bases
     }
 
-    /// A round staged `next` over its tables: it becomes their chains' base, with the round's parts.
-    /// A table it locked itself starts a chain holding that lock (`guards`).
-    pub fn staged(&self, staged: Staged<'_>, guards: &mut BTreeMap<TableId, OwnedMutexGuard<()>>) {
+    /// A round with `tickets` staged `next` over its tables: it becomes their chains' base, with the
+    /// round's parts. A table it locked itself starts a chain holding that lock (`guards`), as
+    /// ticket 0 (`started`).
+    pub fn staged(&self, staged: Staged<'_>, tickets: &Tickets, guards: &mut Guards) {
         let mut links = self.0.lock().unwrap();
         // A table the round locked itself starts a chain; one locked below it (`fg.errors`) does not.
         let next = staged.next.into_iter().filter(|(t, _)| guards.contains_key(t) || links.contains_key(t));
@@ -122,7 +124,7 @@ impl Links {
             let files = staged.changes.iter().filter(|c| c.table == t).flat_map(|c| &c.files);
             link.schemas = files.map(|f| f.schema.as_ref().clone()).collect();
             link.closed |= !staged.open;
-            link.base = Some(base);
+            link.base = Some((tickets.0.iter().find(|x| x.0 == t).map_or(0, |x| x.1), base));
         }
     }
 
@@ -187,7 +189,7 @@ pub(crate) async fn commit<'a>(
     (changes, record, tables): (&[Change], fg_store::catalog::RoundRecord, &crate::blocks::Set),
     staged: impl FnOnce(Bases) -> Staged<'a>,
     (tickets, bases): (&mut Tickets, &Bases),
-    guards: &mut BTreeMap<TableId, OwnedMutexGuard<()>>,
+    guards: &mut Guards,
 ) -> Result<u64> {
     let (workers, shown) = crate::metrics::changed_workers(s, |_| true); // the round carries them
     let record = fg_store::catalog::RoundRecord { workers, ..record };
@@ -196,7 +198,7 @@ pub(crate) async fn commit<'a>(
     let done = async {
         let next = stage.bases(&s.catalog, bases).await?;
         let chained: Vec<TableId> = next.keys().copied().collect();
-        s.links.staged(staged(next), guards);
+        s.links.staged(staged(next), tickets, guards);
         s.links.started(tickets, chained);
         stage.land(&s.store).await?;
         s.links.turn(tickets).await?;
@@ -244,8 +246,10 @@ impl Locks {
 
 /// A round's place on its tables' chains: its tickets, the bases it builds on, the locks it took
 /// itself (a chain it starts keeps them), and whether a later round may build on it.
-pub(crate) type Chain<'a> =
-    (&'a mut Tickets, &'a fg_store::tables::Bases, &'a mut BTreeMap<TableId, OwnedMutexGuard<()>>, bool);
+pub(crate) type Chain<'a> = (&'a mut Tickets, &'a fg_store::tables::Bases, &'a mut Guards, bool);
+
+/// The table locks a round took itself.
+pub(crate) type Guards = BTreeMap<TableId, OwnedMutexGuard<()>>;
 
 /// Commits a round of `tables` (locked by the caller) with their unrecorded edits first, and the
 /// project's (jobs, ops, tokens) in its first written table's manifest. They apply again in order

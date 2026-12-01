@@ -176,13 +176,6 @@ impl crate::Shared {
         }
     }
 
-    /// The rows of table `t` at its head, from the catalog: what a job reading it all has to read.
-    pub(crate) async fn known_rows(&self, t: fg_model::ids::TableId) -> Option<u64> {
-        let head = self.catalog.head(t).await.ok()??;
-        let files = self.catalog.files(t, head).await.ok()?;
-        Some(files.iter().filter(|f| f.column_name.is_none()).map(|f| f.rows).sum())
-    }
-
     /// `fg status` rows of a running job (rates, ETA, stall), none once it ended.
     pub(crate) fn status_rows(&self, job: JobId) -> RecordBatch {
         match self.runs.lock().unwrap().get(&job) {

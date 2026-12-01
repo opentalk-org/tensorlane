@@ -58,6 +58,8 @@ pub struct RoundRecord {
     pub counters: Vec<(String, u64)>,
     /// `fg.workers` rows changed since they were last written.
     pub workers: Vec<Worker>,
+    /// Coverage of tables the round does not write: what its 1→N ops expanded whole.
+    pub coverage: Vec<Coverage>,
 }
 
 #[derive(Clone, Debug)]
@@ -317,6 +319,7 @@ impl Catalog {
             }
             rows!(round.chains => Chain, round.links => LinkRow, round.values => ValueRow);
             rows!(round.packs => Pack, round.swaps => Run, round.workers => Worker);
+            rows!(round.coverage => Coverage);
             if let Some(n) = round.logged {
                 query(crate::snapshot::RAISE).bind("edits").bind(i(n + 1)).execute(&mut *tx).await.ctx("catalog")?;
             }
