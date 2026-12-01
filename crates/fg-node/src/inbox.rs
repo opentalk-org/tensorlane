@@ -1,7 +1,8 @@
 //! What a lease's live edges deliver (core-model §5 "Read order"): each message routed to the live
-//! input it belongs to, queued without ever holding its writers back (up to a credit of bytes in
-//! memory per input, the rest spilled to the lease's temporary directory and read back in order:
-//! the spilling reorder buffer), then merged by writer (`Writers`).
+//! input it belongs to, queued without holding its writers back (up to a credit of bytes in memory
+//! per input, the rest spilled to the lease's temporary directory and read back in order: the
+//! spilling reorder buffer), then merged by writer (`Writers`). A lone in-order input of one writer
+//! is the exception: it takes a message once the last went on, so its edge's credit bounds the writer.
 
 use super::merge::Head;
 use fg_model::ids::{GenId, Pos, TableId};
@@ -28,6 +29,8 @@ struct Fifo {
     /// Frames in the file and the read and write offsets.
     spilled: usize,
     at: (u64, u64),
+    /// The input's one writer is held back: a message is taken only once the last one went on.
+    hold: bool,
 }
 
 impl Fifo {
@@ -96,19 +99,26 @@ fn io(path: &Path, e: &std::io::Error) -> Error {
     Error::Failed(format!("live spill {}: {e}", path.display()))
 }
 
+/// An input's table, and whether it is one writer's in-order edge (held back when it is the lone one).
+pub(super) fn lone((i, l): &(&super::Input, &fg_model::lease::LiveInput)) -> (TableId, bool) {
+    (i.table, i.ordered && l.ordered && l.producers.len() == 1)
+}
+
 /// Routes `rx` to one queue per input in `tables`, each spilling to `dir` past `budget` bytes; a
-/// message for no input is dropped (its edge is not read here).
+/// message for no input is dropped (its edge is not read here). A lone input marked as one writer's
+/// in-order edge spills nothing: it holds the writer back to its edge's credit (O-D5).
 pub(crate) fn spool(
     mut rx: mpsc::Receiver<Tagged>,
-    tables: &[TableId],
+    tables: &[(TableId, bool)],
     dir: &Path,
     budget: usize,
 ) -> BTreeMap<TableId, mpsc::Receiver<Result<(GenId, Msg)>>> {
     let (mut ins, mut outs) = (BTreeMap::new(), BTreeMap::new());
-    for &t in tables {
+    for &(t, hold) in tables {
         let ((tx, input), (out, rx)) = (mpsc::channel(1), mpsc::channel(1));
         let (mem, file, path) = (VecDeque::new(), None, dir.join(format!("live-{}.spill", t.0)));
-        let q = Fifo { mem, bytes: 0, budget, path, file, spilled: 0, at: (0, 0) };
+        let hold = hold && tables.len() == 1; // another input's messages would wait behind it
+        let q = Fifo { mem, bytes: 0, budget, path, file, spilled: 0, at: (0, 0), hold };
         tokio::spawn(queue(input, out, q));
         ins.insert(t, tx);
         outs.insert(t, rx);
@@ -134,7 +144,7 @@ async fn queue(
     let mut open = true;
     while open || !q.is_empty() {
         tokio::select! {
-            m = input.recv(), if open => match m.map(|m| q.push(m)) {
+            m = input.recv(), if open && !(q.hold && !q.is_empty()) => match m.map(|m| q.push(m)) {
                 Some(Ok(())) => {}
                 Some(Err(e)) => return drop(out.send(Err(e)).await),
                 None => open = false,

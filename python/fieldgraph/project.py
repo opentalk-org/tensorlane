@@ -15,7 +15,7 @@ import pyarrow as pa
 
 from fieldgraph import blob, codec, ir
 from fieldgraph.bind import Op
-from fieldgraph.handles import Actor, Conn, Job, Result, paths, sql_params, worker_defs
+from fieldgraph.handles import Actor, Conn, Job, Result, paths, sql_params, typed, worker_defs
 from fieldgraph.refs import Column, Table, Value
 
 _DOCKER = re.compile(r"docker://[^@\s]+@sha256:[0-9a-f]{64}")
@@ -36,8 +36,7 @@ class PermissionDenied(Exception):
 
 
 def _name(name, what: str = "name") -> str:
-    if not isinstance(name, str):
-        raise TypeError(f"a {what} is a str")
+    typed(**{what: (name, str)})
     if not name or "." in name or name.startswith("_"):
         raise ValueError(f"{what} {name!r}: nonempty, no '.', no leading '_'")
     return name
@@ -53,8 +52,7 @@ def _placement(store, index, doc) -> None:
 
 
 def project(name: str, *, store: str | None = None, cluster: str | None = None) -> "Project":
-    if not isinstance(name, str) or not isinstance(store, str | None) or not isinstance(cluster, str | None):
-        raise TypeError("a project name is a str; store and cluster are a str or None")
+    typed(name=(name, str), store=(store, str | None), cluster=(cluster, str | None))
     if name in ("", ".", "..") or any(c in name for c in "/\\\0"):
         raise ValueError(f"project name {name!r}: a file name, not '.' or '..', without '/', '\\' or NUL")
     p = Project(name, store, cluster=cluster)
@@ -99,9 +97,7 @@ class Project:
             if isinstance(source, Table) and source._node is not None and source._dest is None:
                 source._set(_dest=name)  # the op output is named by the table it writes (ir.derived)
             src, column, graph, ops = ir.source(source)
-            blobs = (
-                dict([blob.bundle([o for o, _ in ops])]) if ops else {}
-            )  # a copy of stored rows ships none
+            blobs = dict([blob.bundle([o for o, _ in ops])]) if ops else {}  # a copy of rows ships none
             try:
                 self._conn._rt.define_writer(name, src, column, options, graph, paths(blobs))
             finally:
@@ -128,10 +124,9 @@ class Project:
     ) -> Table:
         _name(name, "view name")
         _placement(None if store is False else store, index, doc)  # a view may be unstored
-        if not isinstance(sql, str) or not sql.strip():
-            raise ValueError("a view's SQL is a nonempty string")
-        if store is False and (index or disk_cache):
-            raise ValueError("a view with store=False takes no index and no disk_cache")
+        typed(sql=(sql, str), disk_cache=(disk_cache, bool))
+        if not sql.strip() or (store is False and (index or disk_cache)):
+            raise ValueError("a view's sql is nonempty; with store=False it takes no index and no disk_cache")
         if store is not False and _NOW.search(sql):
             raise ValueError("a stored view cannot read now() or current_timestamp")
         t = Table(self._conn, name=name)
@@ -156,6 +151,8 @@ class Project:
         count: int = 1,
         hosts: str | Sequence[str] = "*",
     ) -> None:
+        typed(name=(name, str), ops=(ops, Sequence), env=(env, str | None), cpu=(cpu, int | float))
+        typed(gpu=(gpu, int | float), memory=(memory, str), count=(count, int), hosts=(hosts, str | Sequence))
         if any(not (isinstance(o, Op | str) or callable(o)) for o in ops):
             raise TypeError("worker ops are Ops, graph wrappers, functions or op names")
         # A plain function names the op it makes by default (`fg.op(fn)` is named fn.__qualname__).
@@ -193,6 +190,8 @@ class Project:
     ) -> "Job":
         if not targets:
             raise ValueError("run needs at least one target")
+        typed(follow=(follow, bool), refresh=(refresh, Sequence | Mapping), keep=(keep, Sequence))
+        typed(name=(name, str | None))
         sliced = isinstance(refresh, Mapping)
         if (
             any(not isinstance(t, Column | Table | Value) for t in targets)
@@ -203,19 +202,10 @@ class Project:
             raise TypeError("targets are refs; limit is an int; refresh and keep hold Ops; slices are views")
         if (limit is not None and limit < 1) or (not sliced and set(refresh) & set(keep)):
             raise ValueError("limit is positive; refresh and keep cannot name one op")
-        slices = (
-            [{"op": o.name, "sql": v._view, "params": json.dumps(v._params)} for o, v in refresh.items()]
-            if sliced
-            else []
-        )
-        options = {
-            "follow": follow,
-            "refresh": [] if sliced else [o.name for o in refresh],
-            "slices": slices,
-            "keep": [o.name for o in keep],
-            "limit": limit,
-            "name": name,
-        }
+        pairs = refresh.items() if sliced else ()
+        slices = [{"op": o.name, "sql": v._view, "params": json.dumps(v._params)} for o, v in pairs]
+        options = {"follow": follow, "slices": slices, "keep": [o.name for o in keep], "limit": limit}
+        options |= {"name": name, "refresh": [] if sliced else [o.name for o in refresh]}
         meta = {"targets": [repr(t) for t in targets], "client_host": socket.gethostname()}
         graph = ir.graph_ir([*targets, *self._yields(targets)], self._conn._lock, ops := [])
         blobs = dict([blob.bundle([o for o, _ in ops])]) if ops else {}  # SQL runs ship no code
@@ -263,6 +253,7 @@ class Project:
         return self._conn._rt.gc(target)
 
     def sql(self, query: str, params: Sequence[Any] | Mapping[str, Any] | None = None) -> "Result":
+        typed(query=(query, str))
         params, pending, conn = sql_params(params), self._pending(), self._conn  # not self: see Conn
         return Result(lambda: conn._rt.sql(query, params, **pending), query)
 
@@ -275,21 +266,22 @@ class Project:
         return {"pending": ir.graph_ir(refs, self._conn._lock)} if refs else {}
 
     def get(self, ref: Value | Column | str) -> Any:
-        if not isinstance(ref, Value | Column | str):
-            raise TypeError(f"p.get takes a ref: a Value, a Column or a blob hash, not {type(ref).__name__}")
+        typed(ref=(ref, Value | Column | str))  # a str is a blob hash
         if isinstance(ref, str):
             return self._conn._blob(ref, self._conn._rt.get_blob(ref)[0])
         if isinstance(ref, Value):
             name = ir.source(ref._table)[0] if ref._table is not None else ref._node.op.name
             return self._conn._decode(self._conn._rt.get_value(name, list(ref._fields)))[0]["value"]
-        if ref._name is None or ref._table.name is None or ref._fields:
+        table = ref._table.name if ref._table._of is None else ir.source(ref._table)[0]
+        if ref._name is None or table is None or ref._fields:
             raise ValueError(f"p.get reads a whole stored named column, not {ref!r}; select parts with p.sql")
-        got = self._conn._rt.get_column(ref._table.name, ref._name, **self._pending())
+        got = self._conn._rt.get_column(table, ref._name, **self._pending())
         rows = map(self._conn._decode, map(_column_batch, got.to_batches()))
         return [r["value"] for r in itertools.chain.from_iterable(rows)]
 
     def actor(self, name: str, op: Op, *, idle: str | None = "10m") -> "Actor":
         _name(name, "actor name")
+        typed(idle=(idle, str | None))
         if not isinstance(op, Op) or not op.is_class:
             raise TypeError("an actor wraps a class op")
         cls, public = op.fn, [m for m in dir(op.fn) if not m.startswith("_")]

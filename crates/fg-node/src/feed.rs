@@ -273,8 +273,7 @@ pub(crate) fn feed(
         (false, true) => Some(merge::Reads::Weighted),
         (false, false) => Some(merge::Reads::Plain),
     };
-    // A table a driver of the lease makes rows of reaches its readers from that driver: not from the
-    // watch, and the end of its committed rows ends nothing (a reader would pass the end on early).
+    // Rows a lease driver makes reach its readers from it, not the watch; its committed end ends nothing.
     let makes = |d: &Box<dyn Driver>, t| d.emits() && d.inputs().iter().all(|i| i.table != t);
     let own = |t: TableId| drivers.iter().any(|d| d.writes().unwrap_or(lease.table) == t && makes(d, t));
     let owned: Vec<TableId> = inputs.iter().map(|i| i.table).filter(|t| own(*t)).collect();
@@ -290,7 +289,7 @@ pub(crate) fn feed(
     let marks = drivers.iter().all(|d| d.takes_marks());
     let edged: Vec<(&Input, &fg_model::lease::LiveInput)> =
         inputs.iter().filter_map(|i| Some((i, lease.inputs.iter().find(|l| l.table == i.table)?))).collect();
-    let tables: Vec<TableId> = edged.iter().map(|e| e.0.table).collect();
+    let tables: Vec<_> = edged.iter().map(inbox::lone).collect();
     let mut spooled = inbox::spool(live, &tables, dir, fg_link::STREAM_CREDIT as usize);
     let mut edges = std::collections::BTreeMap::new();
     for (i, l) in edged {

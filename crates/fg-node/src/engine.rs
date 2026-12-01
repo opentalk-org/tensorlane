@@ -182,6 +182,7 @@ impl Node {
         };
         let mut ir = LeaseIr::decode(bytes)?;
         crate::calls::open_secrets(&mut ir.graph, &lease.state.secrets)?;
+        crate::records::open_values(&self.store, &mut ir.graph).await?;
         let outbox = Outbox::new(self.window.clone(), lease.ids.clone());
         let mut p =
             Publisher::new(lease.generation, lease.table, publish(lease.table).await?, outbox.clone());
@@ -249,6 +250,11 @@ impl Node {
         let reads = reads.flat_map(|(i, d)| d.inputs().into_iter().map(move |r| (i, Some(r.table))));
         let by_other = |(i, t): &(usize, _)| outs.iter().enumerate().any(|(j, o)| j != *i && o == t);
         let internal = reads.filter(by_other).filter_map(|r| r.1).collect();
+        let relayed: BTreeSet<TableId> = {
+            let extends = |i: usize| outs[i].filter(|o| drivers[i].inputs().iter().any(|r| r.table == *o));
+            let made = |t: &TableId| (0..outs.len()).any(|j| outs[j] == Some(*t) && extends(j).is_none());
+            (0..drivers.len()).filter_map(extends).filter(made).collect()
+        };
         let mut sink = Sink::new(self.store.clone(), p, rows, self.interval);
         sink.puts = self.puts.clone();
         // The fg.calls sibling has no followers, so no push.
@@ -257,7 +263,7 @@ impl Node {
             None => edge(p.table(), mpsc::channel(1).0),
         };
         let others = others.into_iter().map(|p| (push(&p), p));
-        sink.tables(others.map(|(e, p)| (p, e)).collect(), internal);
+        (sink.tables(others.map(|(e, p)| (p, e)).collect(), internal), sink.relayed = relayed);
         drop(followers[&lease.table].try_send(lease.followers.clone()));
         sink.fragments = gated.then(|| (first, queue.clone(), None));
         sink.supersede(&lease.state.stale);

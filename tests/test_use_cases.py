@@ -71,10 +71,10 @@ def test_speech_pipeline_recomputes_only_what_changed(p, tmp_path):
     before = calls(log)
     ok(p.run(videos, parts))
     new = [c for c in calls(log) if c not in before]
-    assert new == sorted(
-        ["scrape:b", "download:yt/b0", "download:yt/b1", "transcribe:b0", "transcribe:b1", "cut:b0", "cut:b1"]
-        + [f"score:{v}:{w}" for v in ("b0", "b1") for w in ("hello", "world")]
-    ), "only the new dataset's rows run"
+    want = ["scrape:b"]
+    for v in ("b0", "b1"):
+        want += [f"download:yt/{v}", f"transcribe:{v}", f"cut:{v}", f"score:{v}:hello", f"score:{v}:world"]
+    assert new == sorted(want), "only the new dataset's rows run"
     queries.update("q2", query="c")  # an edited row
     before = calls(log)
     ok(p.run(videos, parts))
@@ -120,7 +120,7 @@ def test_prepare_then_train_then_finetune_on_unread_rows(p, tmp_path):
     assert p.get(metrics.result) == 60
     data.append([{"id": f"r{i}", "x": i} for i in range(4, 6)])
     ok(p.run(data, metrics))
-    lines = open(log).read().split()
+    lines = (tmp_path / "log").read_text().split()
     assert lines[5:] == ["start:4", "read:40", "read:50"], "continues from its checkpoint on unread rows"
     assert p.get(metrics.result) == 150
     assert p.sql("SELECT count(*) AS n FROM metrics").to_pylist() == [{"n": 6}]

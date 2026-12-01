@@ -7,7 +7,7 @@
 use crate::batcher::Fault;
 use crate::tmpdir::LogLine;
 use arrow_array::builder::{MapBuilder, StringBuilder};
-use arrow_array::{ArrayRef, Float64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
+use arrow_array::{Array, ArrayRef, Float64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
 use arrow_array::{UInt32Array, UInt64Array};
 use fg_logic::ir::{OpSpec, Param};
 use fg_model::ids::Key;
@@ -22,6 +22,54 @@ pub(crate) struct CallArgs(Vec<(String, String)>);
 
 /// The field metadata key of an opened `fg.secret(name)` constant: records show `secret:<name>`.
 pub(crate) const SECRET: &str = "fg.secret";
+
+/// Turns each constant holding a blob value's address (`formats::VALUE`: its field path) into the
+/// value it selects, read once per lease; its hash, the value's key, stays.
+pub(crate) async fn open_values(
+    store: &fg_store::objstore::Store,
+    graph: &mut fg_logic::ir::GraphSpec,
+) -> Result<()> {
+    use arrow_array::cast::AsArray;
+    use lance::deps::datafusion::arrow::ipc::reader::StreamReader;
+    fn each<'a>(p: &'a mut Param, out: &mut Vec<&'a mut String>) {
+        match p {
+            Param::Constant { value, .. } => out.push(value),
+            Param::List(ps) => ps.iter_mut().for_each(|p| each(p, out)),
+            Param::Map(ps) => ps.values_mut().for_each(|p| each(p, out)),
+            _ => {}
+        }
+    }
+    let mut hexes = vec![];
+    for node in graph.nodes.values_mut() {
+        use fg_logic::ir::Node::{Actor, Column, Rows, Value};
+        if let Column { params, .. } | Value { params, .. } | Rows { params, .. } | Actor { params, .. } =
+            node
+        {
+            params.values_mut().for_each(|p| each(p, &mut hexes));
+        }
+    }
+    for hex in hexes {
+        let Ok((meta, blob)) = crate::stamp::constant(hex) else { continue };
+        let Some(path) = meta.get(fg_model::formats::VALUE) else { continue };
+        let fields: Vec<String> = serde_json::from_str(path).map_err(|e| Error::Corrupt(e.to_string()))?;
+        let at = blob
+            .as_struct_opt()
+            .and_then(|b| b.column_by_name("at"))
+            .and_then(|a| a.as_fixed_size_binary_opt());
+        let at = at
+            .and_then(|a| a.value(0).try_into().ok())
+            .ok_or_else(|| Error::Corrupt("value address".into()))?;
+        let span = fg_model::formats::blob_span(&at);
+        let bytes = fg_store::blobs::read(store, span, 0..span.len).await?;
+        let mut read = StreamReader::try_new(std::io::Cursor::new(bytes), None)?;
+        let batch = read.next().ok_or_else(|| Error::Corrupt("value: no rows".into()))??;
+        let (meta, array) = crate::stamp::leaf(&batch, "value", &fields)?;
+        let field = arrow_schema::Field::new("value", array.data_type().clone(), true).with_metadata(meta);
+        let one = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(vec![field])), vec![array])?;
+        *hex = ipc(&one)?.iter().map(|b| format!("{b:02x}")).collect();
+    }
+    Ok(())
+}
 
 impl CallArgs {
     pub(crate) fn of(params: &[(String, Param)]) -> CallArgs {

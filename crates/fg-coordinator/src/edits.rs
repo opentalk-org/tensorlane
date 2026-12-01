@@ -246,24 +246,24 @@ impl crate::Shared {
         }
     }
 
-    /// Makes `recipe` (op key under constants) the current recipe of `column`, with the row of
-    /// its op, as one catalog edit. Definitions order strictly, even within one clock tick.
+    /// The edits that make `recipe` (op key under constants) the current recipe of `column`, with
+    /// the row of its op. Definitions order strictly, even within one clock tick: each is after
+    /// `floor`, which it raises.
     pub(crate) async fn define(
         &self,
         t: TableId,
-        column: &str,
+        (column, args): (&str, &fg_model::record::Args),
         (op_key, recipe): (fg_model::ids::Key, fg_model::ids::Key),
-        args: &fg_model::record::Args,
-        job: fg_model::ids::JobId,
-        op: Option<fg_model::fleet::Op>,
-    ) -> Result<()> {
+        (job, op): (fg_model::ids::JobId, Option<fg_model::fleet::Op>),
+        floor: &mut i64,
+    ) -> Result<Vec<(TableId, CatalogEdit)>> {
         let q = Query { order: Some("defined DESC".into()), limit: Some(1), ..Default::default() };
         let last = self.catalog.rows::<Recipe>(q).await?.pop().map_or(0, |r| r.defined.0 + 1);
-        let defined = fg_model::record::Time(crate::jobs::now().0.max(last));
+        *floor = crate::jobs::now().0.max(last).max(*floor + 1);
+        let defined = fg_model::record::Time(*floor);
         let (column_name, args, job, removed) = (column.to_owned(), args.clone(), Some(job), None);
         let row = Recipe { table_id: t, column_name, op_key, job, defined, args, recipe, removed };
-        let edits = op.map(CatalogEdit::Op).into_iter().chain([CatalogEdit::Recipe(row)]);
-        crate::blocks::defer(self, edits.map(|e| (t, e)).collect()).await
+        Ok(op.map(CatalogEdit::Op).into_iter().chain([CatalogEdit::Recipe(row)]).map(|e| (t, e)).collect())
     }
 
     /// `Append` with no rows (O-D5, O-D7): a writer gen for the client, with its first ids and

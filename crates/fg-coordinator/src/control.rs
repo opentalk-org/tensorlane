@@ -245,7 +245,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             reply(Reply::Done)
         }
         Rpc::DefineView { name, sql, params } => reply(s.define_view(&name, &sql, &params).await?),
-        Rpc::GetValue { name, fields } => rows(vec![crate::options::value(s, &name, &fields).await?]),
+        Rpc::GetValue { name, fields } => rows(vec![crate::values::value(s, &name, &fields).await?]),
         Rpc::GetBlob { hash } => reply(Reply::Blob(s.blob_info(&hash).await?)),
         Rpc::ActorOpen { name, ir, bundle, workers, .. } => {
             s.put_bundle(&batches).await?;

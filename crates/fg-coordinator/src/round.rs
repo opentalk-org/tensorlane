@@ -326,7 +326,7 @@ async fn commit_parts(
             let (chains, links) = crate::chains::rows(id.1, jobs[id], &p.part, crate::jobs::now())?;
             record.chains.extend(chains);
             record.links.extend(links);
-            record.values.extend(p.part.values.iter().map(|v| crate::options::value_row(v, jobs[id])));
+            record.values.extend(p.part.values.iter().map(|v| crate::values::value_row(v, jobs[id])));
         }
     }
     // What 1→N ops expanded whole: coverage of their inputs, recorded once their children commit.

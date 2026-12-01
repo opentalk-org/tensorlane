@@ -32,6 +32,28 @@ pub(crate) async fn lance_version(catalog: &Catalog, t: TableId, v: u64) -> Resu
     Ok((lance.unwrap_or(v), rows.into_iter().filter_map(|(v, _, job)| Some((v as u64, job?))).collect()))
 }
 
+/// The version of table `name` that call `v` read, as text, or `None` when `v` names no call. A
+/// call is `call-<job>-<call key>-<started>-<attempt>` (`system::dataset_rows`); it read its job's
+/// inputs (`fg.jobs.inputs`), the last of them committed by its start, as a follow job reads several.
+pub(crate) async fn read_by_call(
+    catalog: &Catalog,
+    versions: &[fg_model::record::Version],
+    name: &str,
+    v: &str,
+) -> Result<Option<String>> {
+    let mut parts = v.strip_prefix("call-").unwrap_or_default().split('-');
+    let (Some(Ok(job)), Some(Ok(started))) = (parts.next().map(str::parse), parts.nth(1).map(str::parse))
+    else {
+        return Ok(None);
+    };
+    let Some(job) = catalog.job(JobId(job)).await? else { return Ok(None) };
+    let inputs: Vec<serde_json::Value> = serde_json::from_str(&job.inputs).unwrap_or_default();
+    let read: Vec<u64> =
+        inputs.iter().filter(|i| i["table"] == name).filter_map(|i| i["version"].as_u64()).collect();
+    let by_start = |n: &&u64| versions.iter().any(|r| r.version == **n && r.committed.0 <= started);
+    Ok(read.iter().filter(by_start).max().or(read.iter().min()).map(u64::to_string))
+}
+
 /// The job that committed each version, for the versions that have one.
 pub(crate) type Jobs = std::collections::BTreeMap<u64, JobId>;
 

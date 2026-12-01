@@ -65,7 +65,7 @@ fn selection_expands_unstored_and_stops_at_stored() {
     let mut g = defs.clone();
     (g.targets, _) = (set("r.y", target), g.column("r", "y", &op("double"), &["a"]));
     assert_eq!((g.select().run, g.select().read), (set("r.y", name), set("", name)));
-    let sel = g.select_stored(|t| t != "r");
+    let sel = g.select_stored(|t| t != "r", &Default::default());
     assert_eq!(
         (sel.run, sel.read),
         (set("r.y *r t.u", name), set("t.d", name)),
@@ -73,12 +73,21 @@ fn selection_expands_unstored_and_stops_at_stored() {
     );
     g.column("m", "z", &op("double"), &["x"]);
     g.targets = set("m.z", target);
-    let sel = g.select_stored(|t| t != "m");
+    let sel = g.select_stored(|t| t != "m", &Default::default());
     assert_eq!(
         (sel.run, sel.read),
         (set("m.z m<t", name), set("t.d t.e t.f", name)),
         "and a never stored writer"
     );
+    // A view reads its tables' never stored producers too (a column of `Table.of(T)`, K13).
+    let mut g = defs.clone();
+    g.view("o", "SELECT * FROM m WHERE __fg_type = 'T'");
+    (g.targets, _) = (set("o.z", target), g.column("o", "z", &op("double"), &["x"]));
+    let reads = [("o".to_owned(), set("m", str::to_owned))].into();
+    let sel = g.select_stored(|t| t != "m" && t != "o", &reads);
+    assert_eq!((sel.run, sel.read), (set("o.z o m<t", name), set("t.d t.e t.f", name)), "{reads:?}");
+    let sel = g.select_stored(|t| t != "o", &reads);
+    assert_eq!((sel.run, sel.read), (set("o.z o", name), set("m<t", name)), "a stored one is read");
     let mut g = defs.clone();
     (g.targets, g.groups) = (set("t.e", target), [("g".into(), set("t.d t.e", name))].into());
     assert_eq!((g.select().run, g.select().read), (set("t.d t.e", name), set("", name)), "inner steps run");
@@ -132,6 +141,6 @@ fn ir_is_canonical() {
 impl GraphSpec {
     /// `select_stored` with every table stored.
     pub(crate) fn select(&self) -> Selection {
-        self.select_stored(|_| true)
+        self.select_stored(|_| true, &Default::default())
     }
 }

@@ -111,7 +111,8 @@ pub async fn plan(
         }
     }
     fg_store::classify::check_views(store, catalog, &graph, &|t| heads.get(t).map(|h| h.0)).await?;
-    let mut selection = graph.select_stored(|t| heads.get(t).is_some_and(|h| h.1.is_some()));
+    let mut selection =
+        graph.select_stored(|t| heads.get(t).is_some_and(|h| h.1.is_some()), &facts.view_reads);
     fg_logic::loops::include(&mut selection, &fg_logic::loops::components(&graph, &facts.view_reads));
     facts.outputs.extend(crate::options::expanded_by(catalog, &graph).await?);
     facts.outputs.extend(crate::resume::streamed_by(catalog, &graph).await?);
@@ -298,7 +299,7 @@ pub fn describe(id: JobId, submit: &Submit, plan: &Plan, names: &[&Name]) -> Job
         inputs: json(inputs.collect()),
         options: json(serde_json::to_value(&submit.options).unwrap_or_default()),
         workers: json(serde_json::to_value(&submit.workers).unwrap_or_default()),
-        ..crate::jobs::record(id, JobState::Running, crate::jobs::now())
+        ..record(id, JobState::Running, crate::jobs::now())
     }
 }
 
@@ -365,4 +366,25 @@ pub fn env(graph: &GraphSpec, names: &[Name], submit: &Submit) -> Env {
     let own = names.iter().filter_map(Name::table).find_map(|t| submit.meta.bundles.get(t));
     let (bundle, lock) = (own.or(submit.meta.bundle.as_ref()).cloned(), submit.meta.lock);
     Env { bundle, lock, workers, ..Env::default() }
+}
+
+/// The `fg.jobs` record of a job.
+pub fn record(id: JobId, status: JobState, submitted: fg_model::record::Time) -> Job {
+    let (finished, started) = (
+        crate::jobs::terminal(status).then(crate::jobs::now),
+        (status != JobState::Queued).then_some(submitted),
+    );
+    let mut job = Job { id, status, submitted, started, finished, project_id: 1, ..Job::default() };
+    (job.targets, job.inputs, job.options, job.workers) =
+        ("[]".into(), "[]".into(), "{}".into(), "[]".into());
+    job
+}
+
+/// The catalog edits of job `record` and its ops.
+pub(crate) fn job_edits(record: &Job, submit: &Submit) -> crate::blocks::Edits {
+    let ops = ops(submit, record.id).into_iter().map(fg_store::reconcile::CatalogEdit::Op);
+    std::iter::once(fg_store::reconcile::CatalogEdit::Job(record.clone()))
+        .chain(ops)
+        .map(|e| (fg_store::reconcile::PROJECT, e))
+        .collect()
 }

@@ -6,7 +6,7 @@
 
 use crate::Ctx;
 use crate::records::{Values, bind_values, upsert};
-use fg_model::fleet::{Chain, LinkRow, Pack, Run, ValueRow};
+use fg_model::fleet::{Chain, LinkRow, Pack, Run, ValueRow, Worker};
 use fg_model::ids::{FileId, JobId, Key, TableId};
 use fg_model::part::MapKind;
 use fg_model::record::{
@@ -56,6 +56,8 @@ pub struct RoundRecord {
     pub logged: Option<u64>,
     /// Counters raised to at least `next`: a table this round makes, its first position blocks.
     pub counters: Vec<(String, u64)>,
+    /// `fg.workers` rows changed since they were last written.
+    pub workers: Vec<Worker>,
 }
 
 #[derive(Clone, Debug)]
@@ -314,7 +316,7 @@ impl Catalog {
                 )+};
             }
             rows!(round.chains => Chain, round.links => LinkRow, round.values => ValueRow);
-            rows!(round.packs => Pack, round.swaps => Run);
+            rows!(round.packs => Pack, round.swaps => Run, round.workers => Worker);
             if let Some(n) = round.logged {
                 query(crate::snapshot::RAISE).bind("edits").bind(i(n + 1)).execute(&mut *tx).await.ctx("catalog")?;
             }

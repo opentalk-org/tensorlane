@@ -24,6 +24,8 @@ use std::{collections::HashMap, ops::Range, sync::Arc};
 pub const KEY_COLUMN: &str = "__fg_key";
 pub const FAILED_COLUMN: &str = "__fg_failed";
 pub const CELLRUN_META: &str = "fg.cellrun";
+/// The field metadata of a lease constant holding a blob value's address: its field path (JSON).
+pub const VALUE: &str = "fg.value";
 
 #[derive(Clone, Debug)]
 pub struct CellRun {

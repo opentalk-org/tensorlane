@@ -138,3 +138,48 @@ fn a_calls_failure_row_names_its_op() -> Result<()> {
     assert_eq!((text("error_type"), text("message")), ("MemoryError".into(), "too big".into()));
     Ok(())
 }
+
+#[tokio::test]
+async fn a_blob_value_constant_opens_to_the_value_through_its_field_path() {
+    use arrow_array::{FixedSizeBinaryArray, StringArray, StructArray, cast::AsArray, types::Int64Type};
+    use arrow_schema::{DataType, Field, Schema};
+    let s = fg_testkit::TempStore::default();
+    let store = fg_store::objstore::Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    // The stored value: one row of `value: struct<n: int64>`, as IPC in a blob.
+    let n: ArrayRef = Arc::new(Int64Array::from(vec![21]));
+    let value = StructArray::from(vec![(Arc::new(Field::new("n", DataType::Int64, false)), n)]);
+    let bytes =
+        crate::records::ipc(&RecordBatch::try_from_iter([("value", Arc::new(value) as ArrayRef)]).unwrap())
+            .unwrap();
+    let (hash, len) = (fg_store::blobs::hash(&bytes), bytes.len() as u64);
+    let mut pack = fg_store::blobs::PackWriter::new(fg_model::ids::FileId(1));
+    pack.push(fg_store::blobs::key(&hash).unwrap(), bytes.into());
+    pack.finish(&store).await.unwrap();
+    let at =
+        fg_model::formats::blob_at(fg_model::formats::Span { pack: fg_model::ids::FileId(1), off: 0, len });
+    // Its address, as the coordinator puts it in the lease (`values::put`).
+    let text = |s: &str| Arc::new(StringArray::from(vec![s])) as ArrayRef;
+    let at = Arc::new(FixedSizeBinaryArray::try_from_iter([at].into_iter()).unwrap()) as ArrayRef;
+    let blob =
+        StructArray::try_from(vec![("hash", text(&hash)), ("name", text("total")), ("at", at)]).unwrap();
+    let meta = [(fg_model::formats::VALUE.to_owned(), r#"["n"]"#.to_owned())].into();
+    let field = Field::new("value", arrow_array::Array::data_type(&blob).clone(), false).with_metadata(meta);
+    let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![Arc::new(blob)]).unwrap();
+    let hex: String = crate::records::ipc(&batch).unwrap().iter().map(|b| format!("{b:02x}")).collect();
+    let mut graph = fg_logic::ir::GraphSpec::default();
+    graph.column("t", "z", &OpSpec::new("add", Key([2; 16]), "python", "m:add"), &["x"]);
+    let z = fg_logic::ir::Name::Column { table: "t".into(), column: "z".into() };
+    let Some(fg_logic::ir::Node::Column { params, .. }) = graph.nodes.get_mut(&z) else { unreachable!() };
+    params.insert("v".into(), Param::List(vec![Param::Constant { hash: Key([9; 16]), value: hex }]));
+    crate::records::open_values(&store, &mut graph).await.unwrap();
+    let Some(fg_logic::ir::Node::Column { params, .. }) = graph.nodes.get(&z) else { unreachable!() };
+    let Param::List(ps) = &params["v"] else { panic!() };
+    let Param::Constant { hash, value } = &ps[0] else { panic!("{ps:?}") };
+    let (meta, array) = crate::stamp::constant(value).unwrap();
+    assert_eq!(
+        (*hash, array.as_primitive::<Int64Type>().value(0)),
+        (Key([9; 16]), 21),
+        "the value's field n"
+    );
+    assert!(!meta.contains_key(fg_model::formats::VALUE), "opened once");
+}

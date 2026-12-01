@@ -9,18 +9,12 @@
 use crate::facts::Plan;
 use crate::intake::{Pending, StreamId};
 use crate::jobs::{Count, Target, TargetKey};
-use arrow_array::{ArrayRef, RecordBatch};
-use arrow_schema::{Field, Schema};
-use fg_logic::ir::{GraphSpec, Node, Param};
 use fg_model::fleet::Edge;
-use fg_model::ids::{Domain, Key};
 use fg_model::ids::{JobId, TableId};
 use fg_model::part::{EdgeTime, Part};
 use fg_model::wire::Lease;
 use fg_store::reconcile::{CatalogEdit, PROJECT};
-use lance::deps::datafusion::arrow::ipc::writer::StreamWriter;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
 
 /// One edge of the job's diagram.
 struct Line {
@@ -202,17 +196,10 @@ pub(crate) fn later(
         }
         _ => None,
     };
-    let computed = |v: &String, i: usize| {
-        targets.iter().enumerate().any(|(j, t)| j != i && t.names.contains(&Name::Value(v.clone())))
-    };
-    let takes = |i: usize, n: &Name| {
-        let leaves = nodes.get(n).map(Node::leaves).unwrap_or_default();
-        leaves.into_iter().any(|p| matches!(p, Param::Value { value, .. } if computed(value, i)))
-    };
-    let (mut seen, mut later) = (vec![], BTreeSet::new());
+    let (mut seen, mut later, waits) = (vec![], BTreeSet::new(), waiting(plan, targets));
     for (i, t) in targets.iter().enumerate() {
         let s: Vec<_> = t.names.iter().filter_map(stage).collect();
-        match s.iter().any(|x| seen.contains(x)) || t.names.iter().any(|n| takes(i, n)) {
+        match s.iter().any(|x| seen.contains(x)) || waits[i] {
             true => _ = later.insert(i),
             false => seen.extend(s),
         }
@@ -230,6 +217,20 @@ pub(crate) fn later(
         };
         later.insert(i);
     }
+}
+
+/// Whether each target takes a value another target computes: it is granted once that value
+/// committed (`later`), and its recipes are recorded then, from the value read.
+pub(crate) fn waiting(plan: &Plan, targets: &[Target]) -> Vec<bool> {
+    use fg_logic::ir::{Name, Node, Param};
+    let computed = |v: &String, i: usize| {
+        targets.iter().enumerate().any(|(j, t)| j != i && t.names.contains(&Name::Value(v.clone())))
+    };
+    let takes = |i: usize, n: &Name| {
+        let leaves = plan.graph.nodes.get(n).map(Node::leaves).unwrap_or_default();
+        leaves.into_iter().any(|p| matches!(p, Param::Value { value, .. } if computed(value, i)))
+    };
+    (0..targets.len()).map(|i| targets[i].names.iter().any(|n| takes(i, n))).collect()
 }
 
 /// The targets of one table's `names`: its columns that take a value the job computes, with its
@@ -258,73 +259,6 @@ pub(crate) fn split(plan: &Plan, names: Vec<fg_logic::ir::Name>) -> Vec<Vec<fg_l
     }
     let rest: Vec<Name> = names.into_iter().filter(|n| !waits.contains(n)).collect();
     [rest, waits].into_iter().filter(|n| !n.is_empty()).collect()
-}
-
-/// `graph` with each committed value its ops take in place (`later` grants a consumer once its
-/// value committed): a `Value` argument becomes the constant it holds, and its content enters the
-/// op's constants, so cell keys and recipes depend on the value read. One not committed stays.
-pub(crate) async fn with_values(s: &crate::Shared, graph: &GraphSpec) -> fg_model::Result<GraphSpec> {
-    let mut stored = BTreeMap::new();
-    for n in graph.nodes.values() {
-        for p in n.leaves() {
-            if let Param::Value { value, .. } = p
-                && !stored.contains_key(value)
-                && let Some(v) = crate::options::stored_value(s, value).await?
-            {
-                stored.insert(value.clone(), v);
-            }
-        }
-    }
-    let mut g = graph.clone();
-    for node in g.nodes.values_mut() {
-        let (params, constants) = match node {
-            Node::Column { params, constants, .. } | Node::Rows { params, constants, .. } => {
-                (params, constants)
-            }
-            Node::Value { params, constants, .. } => (params, constants),
-            _ => continue,
-        };
-        let mut read = vec![];
-        params.values_mut().try_for_each(|p| put(p, &stored, &mut read))?;
-        if !read.is_empty() {
-            let parts: Vec<&[u8]> =
-                std::iter::once(&constants.0[..]).chain(read.iter().map(|k| &k.0[..])).collect();
-            *constants = Key::derive(Domain::Cell, &parts);
-        }
-    }
-    Ok(g)
-}
-
-/// `p` with the values in `stored` in place, through each one's field path; `read`: their keys.
-fn put(
-    p: &mut Param,
-    stored: &BTreeMap<String, (Field, ArrayRef)>,
-    read: &mut Vec<Key>,
-) -> fg_model::Result<()> {
-    use arrow_array::cast::AsArray;
-    let (value, fields) = match p {
-        Param::List(ps) => return ps.iter_mut().try_for_each(|p| put(p, stored, read)),
-        Param::Map(ps) => return ps.values_mut().try_for_each(|p| put(p, stored, read)),
-        Param::Value { value, fields } => (value, fields),
-        _ => return Ok(()),
-    };
-    let Some((field, array)) = stored.get(value) else { return Ok(()) };
-    let (mut field, mut array) = (field.clone(), array.clone());
-    for f in fields.iter() {
-        let no = || fg_model::Error::Invalid(format!("value {value} has no field {f}"));
-        let s = array.as_struct_opt().ok_or_else(no)?;
-        let (i, child) = s.fields().find(f).ok_or_else(no)?;
-        (field, array) = (child.as_ref().clone(), s.column(i).clone());
-    }
-    let key = fg_logic::keys::value_keys(array.as_ref())?[0];
-    let schema = Arc::new(Schema::new(vec![field.with_name("value")]));
-    let mut w = StreamWriter::try_new(vec![], &schema)?;
-    w.write(&RecordBatch::try_new(schema.clone(), vec![array])?)?;
-    w.finish()?;
-    let hex = w.into_inner()?.iter().map(|b| format!("{b:02x}")).collect();
-    read.push(key);
-    *p = Param::Constant { hash: key, value: hex };
-    Ok(())
 }
 
 /// `p.diagram`'s JSON: the boxes of `d` with each column's `state` against the store (`current`,

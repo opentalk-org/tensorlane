@@ -194,6 +194,7 @@ class Op:
             elif isinstance(v, Value):
                 hashed.append((name, v))
             else:
+                v = values[name] = _record(v, name) if isinstance(v, Table) else v
                 cols = []
                 hashed.append((name, _template(v, name, cols)))
                 tables.update((id(c._table), c._table) for c in cols)
@@ -303,6 +304,14 @@ def _template(v, name: str, cols: list):
             raise TypeError(f"argument {name!r}: a dict holding columns has str keys only")
         return out
     return v
+
+
+def _record(t: Table, name: str) -> dict:
+    """A `Table.of(T)` bound per row: a dict of T's fields as its columns, which reaches the call
+    as a dict whether or not the worker can import T."""
+    if t._of is None or not dataclasses.is_dataclass(t._of[2]):
+        raise TypeError(f"argument {name!r}: a Table binds per row only as .of(a dataclass); pass columns")
+    return {f.name: t[f.name] for f in dataclasses.fields(t._of[2])}
 
 
 def _refs(v) -> bool:

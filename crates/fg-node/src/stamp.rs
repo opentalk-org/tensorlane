@@ -32,7 +32,7 @@ const TYPE: &str = "fg.type";
 
 /// The column a `Column` or `Value` leaf reads, through its field path.
 /// The leaf's column with its field metadata (the codec's tag).
-fn leaf(batch: &RecordBatch, column: &str, fields: &[String]) -> Result<(Meta, ArrayRef)> {
+pub(crate) fn leaf(batch: &RecordBatch, column: &str, fields: &[String]) -> Result<(Meta, ArrayRef)> {
     let missing = || Error::Invalid(format!("rows without argument column {column}"));
     let i = batch.schema().index_of(column).map_err(|_| missing())?;
     let (mut meta, mut array) = (batch.schema().field(i).metadata().clone(), batch.column(i).clone());

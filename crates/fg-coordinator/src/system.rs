@@ -86,7 +86,7 @@ impl Shared {
             name: Some(format!("compact {}", table.name)),
             project_id: table.project_id,
             targets: serde_json::json!([table.name]).to_string(),
-            ..crate::jobs::record(job, JobState::Running, now())
+            ..crate::facts::record(job, JobState::Running, now())
         };
         let this = (fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Job(record.clone()));
         crate::blocks::defer(self, vec![this]).await?;

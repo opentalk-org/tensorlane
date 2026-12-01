@@ -147,6 +147,7 @@ class Job:
         return f"Job({self.id})"
 
     def wait(self, timeout: float | None = None) -> "Job":
+        typed(timeout=(timeout, int | float | None))
         if self._final is None:
             self._ended(self._project._rt.wait(self.id, timeout))
         return self
@@ -163,6 +164,13 @@ class Job:
 
     def pin(self) -> None:
         self._project._rt.pin(self.id)
+
+
+def typed(**args: tuple) -> None:
+    """Raises a TypeError naming each argument whose value is not of its type: `arg=(value, type)`."""
+    for k, (v, t) in args.items():
+        if not isinstance(v, t):
+            raise TypeError(f"{k} is {getattr(t, '__name__', t)}, not {type(v).__name__}")
 
 
 def sql_params(params: Any) -> Any:
@@ -321,6 +329,7 @@ class Future:
 
     def result(self, timeout: float | None = None) -> Any:
         """The decoded reply; a remote exception is raised again (`worker.remote_error`)."""
+        typed(timeout=(timeout, int | float | None))
         if not self._done:
             row = self._project._decode(self._reply.result(timeout))[0]
             if "type_name" in row:

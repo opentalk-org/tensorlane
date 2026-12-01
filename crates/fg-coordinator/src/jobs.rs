@@ -143,15 +143,6 @@ pub fn now() -> Time {
     Time(d.as_micros() as i64)
 }
 
-/// The `fg.jobs` record of a job.
-pub fn record(id: JobId, status: JobState, submitted: Time) -> Job {
-    let (finished, started) = (terminal(status).then(now), (status != JobState::Queued).then_some(submitted));
-    let mut job = Job { id, status, submitted, started, finished, project_id: 1, ..Job::default() };
-    (job.targets, job.inputs, job.options, job.workers) =
-        ("[]".into(), "[]".into(), "{}".into(), "[]".into());
-    job
-}
-
 /// An output table of a job: the nodes writing it and the recipes they define.
 pub(crate) struct Target {
     pub(crate) table: String,
@@ -196,7 +187,7 @@ impl Shared {
         if grants.as_ref().is_ok_and(|g| !g.0.is_empty()) {
             grants = self.preflight(&plan.graph, &submit.workers).await.and(grants);
         }
-        let (grants, later) = match grants {
+        let (grants, later, deferred) = match grants {
             Ok(grants) => grants,
             Err(e) => {
                 self.claims.lock().unwrap().retain(|_, (j, _)| *j != job);
@@ -206,12 +197,19 @@ impl Shared {
                 return Err(e.into());
             }
         };
+        // The job and its ops (unless they rode new recipes'), with a leaseless job's edges: one transaction.
+        let skip = deferred && !grants.is_empty();
+        let mut edits = if skip { vec![] } else { facts::job_edits(&record, submit) };
         self.jobs.begin(job);
         if grants.is_empty() {
             self.claims.lock().unwrap().retain(|_, (j, _)| *j != job);
-            crate::blocks::defer(self, edges.edits(job, &counts, std::iter::empty())).await?;
+            edits.extend(edges.edits(job, &counts, std::iter::empty()));
+            crate::blocks::defer(self, edits).await?;
             self.settle_job(job, JobState::Succeeded, None, Ok(()));
             return Ok(job);
+        }
+        if !edits.is_empty() {
+            crate::blocks::defer(self, edits).await?;
         }
         let open = grants.iter().map(Vec::len).sum();
         let (since, meters) = (std::time::Instant::now(), BTreeMap::new());
@@ -249,7 +247,7 @@ impl Shared {
             outputs.entry(table).or_default().push(name.clone());
         }
         let (mut targets, mut ops) = (vec![], BTreeMap::new());
-        let valued = crate::edges::with_values(self, &plan.graph).await?; // recipes of the values read
+        let valued = crate::values::with_values(self, &plan.graph).await?; // recipes of the values read
         for (table, names) in outputs {
             let t = self.output(&table, &names, &plan.graph).await?;
             for n in &names {
@@ -258,19 +256,8 @@ impl Shared {
                 }
             }
             for names in crate::edges::split(&plan, names) {
-                let recipe = |n: &Name| match (n, valued.nodes.get(n)) {
-                    (
-                        Name::Column { column, .. },
-                        Some(node @ Node::Column { op, constants, params, .. }),
-                    ) => {
-                        let args = node.columns().into_iter().map(String::from).collect();
-                        let binding = fg_logic::keys::binding(params.values());
-                        let recipe = fg_logic::keys::recipe_key(&op.op_key, &constants.0, &binding);
-                        Some((column.clone(), op.op_key, recipe, Args(args), op.name.clone()))
-                    }
-                    _ => None,
-                };
-                let recipes: Vec<_> = names.iter().filter_map(recipe).collect();
+                let recipes: Vec<_> =
+                    names.iter().filter_map(|n| crate::values::recipe(&valued, n)).collect();
                 let made = crate::metrics::made(&plan.graph, &names);
                 ops.extend(recipes.iter().map(|r| (r.0.clone(), r.4.clone())).chain(made));
                 let recipes = recipes.into_iter().map(|(c, k, r, a, _)| (c, k, r, a)).collect();
@@ -298,7 +285,7 @@ impl Shared {
         plan: &facts::Plan,
         targets: Vec<Target>,
         submit: &Submit,
-    ) -> Result<(Vec<Vec<(Lease, IdGrant)>>, BTreeSet<TargetKey>)> {
+    ) -> Result<(Vec<Vec<(Lease, IdGrant)>>, BTreeSet<TargetKey>, bool)> {
         let job = record.id;
         let all = || targets.iter().flat_map(|t| std::iter::once(t).chain(&t.also));
         let mut outputs: BTreeMap<String, TableId> = all().map(|t| (t.table.clone(), t.t)).collect();
@@ -308,31 +295,50 @@ impl Shared {
         let heads = plan.heads.iter().map(|(n, (t, v))| (n.clone(), *t, *v));
         let mut heads: Vec<(String, TableId, Option<u64>)> = heads.chain(new).collect();
         // Every output's recipes first: a lease of one target (a view) reads another's columns.
-        let defined: Vec<(TableId, &Vec<_>)> = all().map(|x| (x.t, &x.recipes)).collect();
+        // But a target taking a value the job computes: its recipes wait for the value (`waiting`).
+        let waits = crate::edges::waiting(plan, &targets);
+        let ready =
+            targets.iter().zip(&waits).filter(|w| !w.1).flat_map(|(t, _)| [t].into_iter().chain(&t.also));
+        let defined: Vec<(TableId, &Vec<_>)> = ready.map(|x| (x.t, &x.recipes)).collect();
+        let (mut edits, mut floor, mut changed) = (vec![], 0, vec![]);
         for (t, recipes) in defined {
             let current = self.catalog.recipes(t).await?;
             for (column, op_key, recipe, args) in recipes {
                 let same = |r: &&Recipe| &r.column_name == column && r.recipe == *recipe && &r.args == args;
                 if !current.iter().any(|r| same(&r)) {
                     let op = facts::ops(submit, record.id).into_iter().find(|o| o.op_key == *op_key);
-                    self.define(t, column, (*op_key, *recipe), args, record.id, op).await?;
-                    let head = self.catalog.head(t).await?; // same rows; its manifest is held
-                    let at = heads.iter_mut().filter(|h| h.1 == t && !h.0.contains('@')); // not a pin
-                    at.for_each(|h| h.2 = h.2.and(head));
+                    let define =
+                        self.define(t, (column, args), (*op_key, *recipe), (record.id, op), &mut floor);
+                    edits.extend(define.await?);
+                    changed.push(t);
                 }
             }
         }
+        // New recipes and system tables, with the job and its ops: one transaction the leases' state
+        // then reads.
+        let (made, counters) = self.blocks.system_rows().await?;
+        let deferred = !edits.is_empty() || !made.is_empty();
+        if deferred {
+            edits.extend(made.into_iter().chain(facts::job_edits(record, submit)));
+            crate::blocks::defer_with(self, edits, counters).await?;
+        }
+        for t in changed {
+            let head = self.catalog.head(t).await?; // same rows; its manifest is held
+            let at = heads.iter_mut().filter(|h| h.1 == t && !h.0.contains('@')); // not a pin
+            at.for_each(|h| h.2 = h.2.and(head));
+        }
         // A settled target gets no lease; readers read it, or a values-only lease's table, committed.
         let mut runs = vec![];
-        for target in targets {
-            let settled = self.settled(plan, (target.t, &target.names), &heads, &submit.options).await?;
+        for (target, waits) in targets.into_iter().zip(waits) {
+            let settled =
+                !waits && self.settled(plan, (target.t, &target.names), &heads, &submit.options).await?;
             if settled || target.names.iter().all(|n| matches!(n, Name::Value(_))) {
                 outputs.remove(&target.table);
             }
             runs.extend((!settled).then_some(target));
         }
         let later = crate::edges::later(plan, &runs, &outputs);
-        let valued = crate::edges::with_values(self, &plan.graph).await?; // what the leases read
+        let valued = crate::values::with_values(self, &plan.graph).await?; // what the leases read
         let mut grants = vec![];
         for Target { t, names, .. } in runs.into_iter().filter(|r| !later.contains(&r.key())) {
             let columns = facts::columns_of(&plan.graph, &names);
@@ -380,11 +386,7 @@ impl Shared {
             self.store_owed(record.bundle.as_deref()).await?;
             (record.status, record.finished) = (JobState::Succeeded, Some(now()));
         }
-        let ops = facts::ops(submit, record.id).into_iter();
-        let ops = ops.map(|o| (fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Op(o)));
-        let this = (fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Job(record.clone()));
-        crate::blocks::defer(self, std::iter::once(this).chain(ops).collect()).await?;
-        Ok((crate::edges::readers_first(grants), later))
+        Ok((crate::edges::readers_first(grants), later, deferred))
     }
 }
 

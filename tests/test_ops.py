@@ -132,6 +132,9 @@ def test_container_and_keyword_arguments_bind_per_row(p):
     t["direct"] = fg.op(direct)(t.x, t.y)
     assert p.run(t).wait(10).status == "succeeded"
     assert p.get(t.nested) == p.get(t.direct) == [23 * i for i in range(5)]
+    for whole in (t, t.of(dict)):  # a Table binds per row only as `.of(a dataclass)`: its fields
+        with pytest.raises(TypeError, match="argument 'x'"):
+            fg.op(direct)(whole, t.y)
 
 
 def test_unnamed_prerequisite_computes_inside_its_consumer(p):

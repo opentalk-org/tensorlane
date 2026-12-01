@@ -30,6 +30,8 @@ pub(crate) struct Sink {
     pub(crate) publisher: Publisher,
     pub(crate) internal: BTreeSet<TableId>,
     pub(crate) routed: VecDeque<Event>,
+    /// Tables a driver makes rows of and a Cell extends: followers take each row from the Cell.
+    pub(crate) relayed: BTreeSet<TableId>,
     /// The followers' edge of the lease's table, and of each other table it writes.
     pub(crate) out: (TableId, mpsc::Sender<Msg>),
     pub(crate) edges: Vec<(TableId, mpsc::Sender<Msg>)>,
@@ -60,7 +62,22 @@ impl Sink {
         let (internal, routed, out) = (BTreeSet::new(), VecDeque::new(), (publisher.table(), out));
         let (fragments, starting, puts) = (None, None, Default::default());
         let (edges, logs, held) = (vec![], crate::tmpdir::lease_logs(), Duration::ZERO);
-        Sink { store, publisher, internal, routed, out, edges, tick, fragments, starting, puts, logs, held }
+        let relayed = BTreeSet::new();
+        Sink {
+            store,
+            publisher,
+            internal,
+            routed,
+            relayed,
+            out,
+            edges,
+            tick,
+            fragments,
+            starting,
+            puts,
+            logs,
+            held,
+        }
     }
 
     /// The lease also writes the tables of `others`; `internal` are those its drivers read.
@@ -196,6 +213,9 @@ impl Sink {
     /// Sends `msg` to the lease's readers and the followers of the current table (gone ones: fine).
     pub(crate) async fn downstream(&mut self, msg: Msg) {
         self.route(msg.clone());
+        if self.relayed.contains(&self.publisher.table()) {
+            return;
+        }
         let at = std::time::Instant::now();
         drop(self.edge().send(msg).await);
         self.held += at.elapsed();

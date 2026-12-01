@@ -57,8 +57,20 @@ async fn serve(s: Stream, call: Box<fg_model::wire::Call>) {
                     std::process::exit(9);
                 }
                 (n, sum, read) = (n + 1, sum + x, read + 1);
-                let body = batch(vec![("y", ints([10 * x])), ("t", ints([now()]))]);
+                let mut body = batch(vec![("y", ints([10 * x])), ("t", ints([now()]))]);
+                if call.entry == "dies" {
+                    let id: ArrayRef = Arc::new(StringArray::from(vec![format!("y{x}")])); // user-keyed
+                    body = batch(vec![("id", id), ("y", ints([10 * x]))]);
+                }
                 send(Msg::Yield(Yield { row: 0, read: vec![read], body })).await;
+                if call.entry == "dies" && n % 2 == 0 {
+                    // Python's `running` with resume unset: its `Seen` state is a typed record row.
+                    let seen = batch(vec![("n", ints([n])), ("total", ints([sum]))]);
+                    let tag = [("fg.type".to_owned(), "record:tests:Seen".to_owned())].into();
+                    let schema = Arc::new(seen.schema().as_ref().clone().with_metadata(tag));
+                    let body = seen.with_schema(schema).unwrap();
+                    send(Msg::Yield(Yield { row: 0, read: vec![read], body })).await;
+                }
                 if call.entry == "dies" && x == 2 {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
@@ -264,7 +276,8 @@ async fn a_worker_killed_mid_call_restarts_and_rewrites_its_rows() {
     let mut g = GraphSpec::default();
     rows(&mut g, "o", "dies");
     e.run(&g, &[]).await;
-    let y: Vec<String> = e.chain_rows().await.into_iter().map(|r| r[2].clone()).collect();
-    assert_eq!(y, ["10", "20", "30", "40", "50", "60"]);
+    let q = "SELECT concat_ws(':', CAST(y AS VARCHAR), CAST(n AS VARCHAR)) FROM o ORDER BY _pos";
+    let rows = ["10", "20", "2", "30", "40", "4", "50", "60", "6"]; // each Seen record after its rows
+    assert_eq!(e.sql(q).await, rows);
     assert!(e._s.dir.path().join("died").exists(), "the first call died");
 }

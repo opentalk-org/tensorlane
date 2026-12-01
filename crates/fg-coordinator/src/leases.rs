@@ -38,6 +38,8 @@ pub(crate) struct NodeRef {
     pub(crate) listed: bool,
     /// The workers `fg.workers` shows: set only once their rows land.
     pub(crate) workers: Vec<fg_model::wire::WorkerState>,
+    /// The workers of its last Beat: the next tick writes their rows (`metrics::list_workers`).
+    pub(crate) beat: Vec<fg_model::wire::WorkerState>,
     /// Its `node` stream, once it said hello: control commands (`Scale`) go there.
     pub(crate) control: Option<Arc<Stream>>,
 }
@@ -90,9 +92,11 @@ impl NodeRef {
 impl Fleet {
     pub(crate) fn join(&mut self, link: Arc<Link>) -> u64 {
         self.next += 1;
-        let (hello, control, leases, workers, seen) = (None, None, BTreeSet::new(), vec![], Instant::now());
+        let (hello, control, leases, (workers, beat), seen) =
+            (None, None, BTreeSet::new(), Default::default(), Instant::now());
         let (draining, silent, listed, load) = (false, false, false, NodeLoad::default());
-        let node = NodeRef { link, hello, leases, seen, load, draining, silent, listed, workers, control };
+        let node =
+            NodeRef { link, hello, leases, seen, load, draining, silent, listed, workers, beat, control };
         self.nodes.insert(self.next, node);
         self.next
     }

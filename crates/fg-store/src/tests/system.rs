@@ -69,6 +69,24 @@ async fn system_provider_rows_from_catalog() -> Result<()> {
     let input = jobs.column_by_name("inputs").unwrap().as_list::<i32>().value(0);
     assert_eq!(text(&jobs, "targets"), [r#"[t.y]"#], "a job's targets");
     assert_eq!(get(&RecordBatch::from(input.as_struct()), &["table", "version"]), [["t"], ["1"]]);
+    // A call record of job-1 (the node's `_id`: `<call key>-<started>-<attempt>`) reads t as job-1 did.
+    let record: ArrayRef = Arc::new(StringArray::from(vec![format!("{k1}-9-1")]));
+    let stored = dataset_rows(CALLS, &RecordBatch::try_from_iter([("_id", record)])?, JobId(1), (1, 0))?;
+    let call = &text(&stored, "_id")[0];
+    assert_eq!((call, &text(&stored, "id")[0]), (&format!("call-1-{k1}-9-1"), call), "id is _id");
+    let at = async |v: &str| crate::sql::version(&catalog, t, "t", v).await.unwrap();
+    assert_eq!((at(call).await, at("job-1").await), (1, 2), "a call's version is what it read, not wrote");
+    let follow = r#"INSERT INTO jobs (id, status, submitted, pinned, project_id, targets, inputs, options, workers)
+        VALUES ('job-2', 'running', 1, 0, 1, '[]', '[{"table":"t","version":1},{"table":"t","version":2}]', '{}', '{}')"#;
+    sqlx::raw_sql(follow).execute(pool).await.unwrap();
+    let (early, late) = (format!("call-2-{k1}-9-1"), format!("call-2-{k1}-{}-1", i64::MAX));
+    assert_eq!(
+        (at(&early).await, at(&late).await),
+        (1, 2),
+        "a follow job's call: the last committed by its start"
+    );
+    let q = format!("SELECT count(*) AS n FROM t FOR VERSION AS OF '{call}'");
+    assert_eq!(text(&crate::sql::query(&store, &catalog, &q).await?[0], "n"), ["2"]);
     for name in ["ops", "workers", "edges", "projects", "nodes"] {
         assert_eq!(table(name).await.num_rows(), 0, "{name} reads an empty catalog");
     }

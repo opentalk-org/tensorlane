@@ -289,9 +289,9 @@ impl Driver for Range {
     fn done(&self) -> bool {
         self.status != ChainStatus::Open
     }
-    /// A source's running call is work in flight: finishing would wait out an endless one.
+    /// An open source (no inputs) is never idle, started or not: finishing would wait out its call.
     fn idle(&self) -> bool {
-        !(self.spec.streams.is_empty() && self.running())
+        !self.spec.streams.is_empty() || self.status != ChainStatus::Open
     }
     fn wake_on(&mut self, wake: Arc<tokio::sync::Notify>) -> bool {
         self.wake = Some(wake);

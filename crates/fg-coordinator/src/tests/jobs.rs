@@ -45,7 +45,7 @@ async fn job_state_machine() {
     // A new host fails the jobs that a killed one left queued or running.
     let dir = tempfile::tempdir().unwrap();
     let catalog = Catalog::open(dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
-    catalog.put(&[record(c, Running, Time(1))]).await.unwrap();
+    catalog.put(&[crate::facts::record(c, Running, Time(1))]).await.unwrap();
     catalog.fail_unfinished().await.unwrap();
     assert_eq!(catalog.job(c).await.unwrap().unwrap().status, Failed);
 }
@@ -206,4 +206,86 @@ fn a_consumer_of_a_value_the_job_computes_waits_for_it() {
         BTreeSet::from([targets[1].key()]),
         "t.z waits for total; t.w on the same table does not"
     );
+}
+
+#[test]
+fn a_tables_value_consumers_and_their_readers_split_into_a_later_target() {
+    use fg_logic::ir::{GraphSpec, Name, Node, OpSpec, Param};
+    let op = |n: &str, b: u8| OpSpec::new(n, Key([b; 16]), "python", "m:f");
+    let mut graph = GraphSpec::default();
+    graph.value("total", &op("total", 1), &["t"]);
+    graph.column("t", "w", &op("inc", 2), &["x"]);
+    graph.column("t", "z", &op("add", 3), &["x"]);
+    graph.column("t", "q", &op("inc", 2), &["z"]);
+    let col = |c: &str| Name::Column { table: "t".into(), column: c.into() };
+    let Some(Node::Column { params, .. }) = graph.nodes.get_mut(&col("z")) else { unreachable!() };
+    params.insert("v".into(), Param::Value { value: "total".into(), fields: vec![] });
+    let names = vec![Name::Value("total".into()), col("w"), col("z"), col("q")];
+    let mut plan =
+        facts::Plan { graph, selection: Default::default(), heads: BTreeMap::new(), views: BTreeMap::new() };
+    plan.selection.run = names.iter().cloned().collect();
+    let split = crate::edges::split(&plan, names.clone());
+    assert_eq!(
+        split,
+        [vec![names[0].clone(), col("w")], vec![col("z"), col("q")]],
+        "z takes total, q reads z"
+    );
+    plan.selection.run.remove(&names[0]); // total committed earlier: nothing waits
+    assert_eq!(crate::edges::split(&plan, names.clone()), [names]);
+}
+
+#[test]
+fn a_committed_value_becomes_a_constant_keyed_by_its_content() {
+    use crate::values::Stored;
+    use arrow_array::{ArrayRef, Int64Array, StructArray, cast::AsArray};
+    use arrow_schema::{DataType, Field};
+    use fg_logic::ir::Param;
+    let inline = |n: i64| {
+        let a: ArrayRef = Arc::new(Int64Array::from(vec![n]));
+        let s = StructArray::from(vec![(Arc::new(Field::new("n", DataType::Int64, false)), a)]);
+        let f = Field::new("value", arrow_array::Array::data_type(&s).clone(), false);
+        Stored::Inline(f, Arc::new(s))
+    };
+    let put = |stored: Stored, value: &str, fields: Vec<String>| {
+        let (mut p, mut read) = (Param::Value { value: value.into(), fields }, vec![]);
+        let stored = BTreeMap::from([("total".to_owned(), stored)]);
+        crate::values::put(&mut p, &stored, &mut read).map(|_| (p, read))
+    };
+    let column = |p: &Param| {
+        let Param::Constant { value, .. } = p else { panic!("{p:?}") };
+        let bytes = (0..value.len()).step_by(2).map(|i| u8::from_str_radix(&value[i..i + 2], 16).unwrap());
+        let bytes: Vec<u8> = bytes.collect();
+        let mut ipc =
+            lance::deps::datafusion::arrow::ipc::reader::StreamReader::try_new(&bytes[..], None).unwrap();
+        let batch = ipc.next().unwrap().unwrap();
+        (batch.schema().field(0).clone(), batch.column(0).clone())
+    };
+    let (p, read) = put(inline(21), "total", vec!["n".into()]).unwrap();
+    let Param::Constant { hash, .. } = p else { panic!("{p:?}") };
+    assert_eq!(
+        (read, hash),
+        (vec![hash], fg_logic::keys::value_keys(&Int64Array::from(vec![21])).unwrap()[0])
+    );
+    assert_eq!(
+        column(&p).1.as_primitive::<arrow_array::types::Int64Type>().value(0),
+        21,
+        "through the field path"
+    );
+    assert_ne!(
+        put(inline(22), "total", vec!["n".into()]).unwrap().1,
+        vec![hash],
+        "another value, another key"
+    );
+    let (p, read) = put(inline(21), "other", vec![]).unwrap();
+    assert!(matches!(p, Param::Value { .. }) && read.is_empty(), "a value not committed stays");
+    assert!(put(inline(21), "total", vec!["m".into()]).is_err(), "no field m");
+    // A blob value travels as its address, its field path for the node to follow, keyed by its hash.
+    let blob = |h: &str| Stored::Blob(h.into(), [7; 16]);
+    let (p, read) = put(blob("ab"), "total", vec!["n".into()]).unwrap();
+    let (field, at) = column(&p);
+    assert_eq!(field.metadata()[fg_model::formats::VALUE], r#"["n"]"#);
+    assert!(fg_model::formats::is_blob(at.as_struct().fields()), "{field:?}");
+    assert_eq!(at.as_struct().column_by_name("at").unwrap().as_fixed_size_binary().value(0), [7; 16]);
+    assert_ne!(put(blob("cd"), "total", vec!["n".into()]).unwrap().1, read, "another blob, another key");
+    assert_ne!(put(blob("ab"), "total", vec![]).unwrap().1, read, "another field, another key");
 }

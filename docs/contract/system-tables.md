@@ -189,7 +189,7 @@ Call/attempt records, including per-row batch timing where available. Recent rec
 
 | Column | Type | Nullable | Meaning |
 | --- | --- | --- | --- |
-| `id` | `string` | yes | Call record identifier. |
+| `id` | `string` | yes | Call record identifier, `call-<job number>-<call key>-<started>-<attempt>`; equals `_id`. |
 | `job` | `string` | yes | Associated job identifier. |
 | `op` | `string` | yes | Op name, nullable where no Python op owns the record. |
 | `op_key` | `string` | yes | Code/configuration key for the op version. |

@@ -4,14 +4,12 @@
 //! v<Lance version>`, so an unchanged rerun of an expansion makes no lease.
 
 use crate::jobs::{ControlError, Target};
-use arrow_array::{ArrayRef, RecordBatch, cast::AsArray};
+use arrow_array::cast::AsArray;
 use fg_logic::ir::{GraphSpec, Name, Node, OpSpec};
 use fg_logic::keys;
-use fg_model::fleet::ValueRow;
 use fg_model::ids::{FileId, JobId, Key, TableId};
 use fg_model::lease::LeaseOptions;
-use fg_model::part::ValueAt;
-use fg_model::record::{Coverage, File, Query, Recipe, TableKind};
+use fg_model::record::{Coverage, File, Recipe, TableKind};
 use fg_model::rpc::{RunOptions, SliceRows, Submit};
 use fg_model::{Error, Result};
 use fg_store::catalog::Catalog;
@@ -311,50 +309,6 @@ impl crate::Shared {
         }
         Ok(())
     }
-}
-
-/// The committed value `name` as stored: its column with its field (the codec's tag).
-pub(crate) async fn stored_value(
-    s: &crate::Shared,
-    name: &str,
-) -> Result<Option<(arrow_schema::Field, ArrayRef)>> {
-    use lance::deps::datafusion::arrow::ipc::reader::StreamReader;
-    let q = Query { filter: Some("name = ?".into()), binds: vec![name.into()], ..Default::default() };
-    let Some(row) = s.catalog.rows::<ValueRow>(q).await?.into_iter().next() else { return Ok(None) };
-    let bytes = match (row.inline, &row.blob) {
-        (Some(inline), _) => fg_deps_dylib::fg_deps::bytes::Bytes::from(inline),
-        (None, blob) => {
-            let blob = blob.as_deref().ok_or_else(|| Error::Corrupt(format!("value {name}")))?;
-            let span = fg_model::formats::blob_span(&s.blob_info(blob).await?.at);
-            fg_store::blobs::read(&s.store, span, 0..span.len).await?
-        }
-    };
-    let mut read = StreamReader::try_new(std::io::Cursor::new(bytes), None)?;
-    let batch = read.next().ok_or_else(|| Error::Corrupt(format!("value {name}: no rows")))??;
-    let i = batch.schema().index_of("value").map_err(|_| Error::Corrupt(name.into()))?;
-    Ok(Some((batch.schema().field(i).clone(), batch.column(i).clone())))
-}
-
-/// The value `name` through its field path `fields` (`p.get`).
-pub(crate) async fn value(s: &crate::Shared, name: &str, fields: &[String]) -> Result<RecordBatch> {
-    let (_, mut value) =
-        stored_value(s, name).await?.ok_or_else(|| Error::NotFound(format!("value {name}")))?;
-    for f in fields {
-        let field = value.as_struct_opt().and_then(|s| s.column_by_name(f)).cloned();
-        value = field.ok_or_else(|| Error::Invalid(format!("value {name} has no field {f}")))?;
-    }
-    Ok(RecordBatch::try_from_iter([("value", value)])?)
-}
-
-/// The catalog row of value record `v` a part of `job` names.
-pub(crate) fn value_row(v: &fg_model::part::ValueRecord, job: JobId) -> ValueRow {
-    let (name, op_key, call_key) = (v.name.clone(), v.op_key, v.call_key);
-    let (blob, inline) = match &v.value {
-        ValueAt::Blob(hash) => (Some(hash.clone()), None),
-        ValueAt::Inline(bytes) => (None, Some(bytes.0.clone())),
-    };
-    let committed = crate::jobs::now();
-    ValueRow { project_id: 1, name, op_key, call_key, blob, inline, job, committed }
 }
 
 impl crate::Shared {

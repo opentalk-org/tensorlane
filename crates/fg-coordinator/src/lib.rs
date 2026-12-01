@@ -38,6 +38,7 @@ mod server;
 pub use server::serve;
 mod system;
 pub mod validate;
+mod values;
 
 use arrow_array::RecordBatch;
 use blocks::Blocks;
@@ -276,6 +277,7 @@ async fn watch(s: Weak<Shared>) {
         let lost = s.fleet.lock().unwrap().silence(Instant::now(), s.config.lease_ttl);
         // Fails only with the catalog; the next beat writes the stale rows again.
         let _ = metrics::list_nodes(&s).await;
+        let _ = metrics::list_workers(&s).await;
         let _ = blocks::flush_old(&s).await; // retried on the next beat
         for g in &lost {
             s.fence(*g, fence::Why::Lost).await;

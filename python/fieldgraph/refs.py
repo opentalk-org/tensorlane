@@ -178,7 +178,7 @@ class Table(_Ref):
         if not isinstance(type_, type):
             raise TypeError(f"Table.of takes a type_, not {type(type_).__name__}")
         t = Table(self._project)
-        t._set(_of=(self, codec.type_tag(type_)))
+        t._set(_of=(self, codec.type_tag(type_), type_))
         return t
 
     def append(self, rows) -> None:

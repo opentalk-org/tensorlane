@@ -383,7 +383,7 @@ impl Shared {
         let Some(mut record) = self.runs.lock().unwrap().get(&job).map(|r| r.record.clone()) else {
             return Ok(false);
         };
-        let (grants, later) = self.start(&mut record, &plan, targets, &submit).await?;
+        let (grants, later, _) = self.start(&mut record, &plan, targets, &submit).await?;
         if let Some(run) = self.runs.lock().unwrap().get_mut(&job) {
             run.open += grants.iter().map(Vec::len).sum::<usize>();
             run.again = Some((submit, heads, later));

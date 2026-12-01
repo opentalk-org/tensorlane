@@ -154,11 +154,17 @@ impl Blocks {
 
     /// Table `name` of `kind`: one made now gets its first position chunk in the same transaction.
     pub async fn table(&self, name: &str, kind: TableKind) -> Result<TableId> {
-        let (t, first) = self.catalog.tables_of(&[name], kind, CHUNK).await?.remove(0);
-        if let Some(first) = first {
-            self.chunks.lock().await.insert(Counter::Block(t).name(), first);
+        Ok(self.tables(&[name], kind).await?[0])
+    }
+
+    /// `table` of each of `names`, the missing ones made in one transaction.
+    pub async fn tables(&self, names: &[&str], kind: TableKind) -> Result<Vec<TableId>> {
+        let made = self.catalog.tables_of(names, kind, CHUNK).await?;
+        let mut chunks = self.chunks.lock().await;
+        for (t, first) in &made {
+            first.iter().for_each(|f| _ = chunks.insert(Counter::Block(*t).name(), f.clone()));
         }
-        Ok(t)
+        Ok(made.into_iter().map(|m| m.0).collect())
     }
 
     /// Editable table `name`; a new one's row and first position chunk ride its first round
@@ -171,13 +177,20 @@ impl Blocks {
         if self.catalog.table_id(name).await?.is_some() {
             return self.table(name, TableKind::Editable).await;
         }
-        let t = TableId(self.next(Counter::Table).await?);
-        self.chunks.lock().await.insert(Counter::Block(t).name(), 1..CHUNK + 1);
-        let (kind, index_cols, project_id) = (TableKind::Editable, "[]".into(), 1);
-        let (name, defined) = (name.into(), crate::jobs::now());
+        let (t, _) = self.make(name, TableKind::Editable).await?;
+        q.made.insert(t.id, t.clone());
+        Ok(t.id)
+    }
+
+    /// A new table's row, with an id and a first position chunk taken from chunks: its maker
+    /// commits the row and `Counter::Block` raised past the chunk (the second value).
+    async fn make(&self, name: &str, kind: TableKind) -> Result<(Table, (String, u64))> {
+        let id = TableId(self.next(Counter::Table).await?);
+        self.chunks.lock().await.insert(Counter::Block(id).name(), 1..CHUNK + 1);
+        let (name, defined, index_cols, project_id) = (name.into(), crate::jobs::now(), "[]".into(), 1);
         let (store, doc, disk_cache, owner, definition, dropped, literal) = Default::default();
         let row = Table {
-            id: t,
+            id,
             name,
             kind,
             defined,
@@ -191,8 +204,20 @@ impl Blocks {
             dropped,
             literal,
         };
-        q.made.insert(t, row);
-        Ok(t)
+        Ok((row, (Counter::Block(id).name(), CHUNK + 1)))
+    }
+
+    /// The rows of the system tables not made yet, to ride a submit's transaction (`defer_with`).
+    pub(crate) async fn system_rows(&self) -> Result<(Edits, Vec<(String, u64)>)> {
+        let (mut edits, mut counters) = (vec![], vec![]);
+        for name in [fg_store::system::ERRORS, fg_store::system::CALLS, fg_store::system::LOGS] {
+            if self.catalog.table_id(name).await?.is_none() {
+                let (row, counter) = self.make(name, TableKind::System).await?;
+                edits.push((row.id, fg_store::reconcile::CatalogEdit::Table(row)));
+                counters.push(counter);
+            }
+        }
+        Ok((edits, counters))
     }
 
     pub async fn job(&self) -> Result<JobId> {
@@ -247,7 +272,7 @@ impl crate::Shared {
     pub(crate) async fn system_blocks(&self) -> Result<Vec<(String, TableId, i64)>> {
         let names = [fg_store::system::ERRORS, fg_store::system::CALLS, fg_store::system::LOGS];
         let tables: Vec<_> =
-            names.into_iter().zip(fg_store::system::system_tables(&self.catalog, &names).await?).collect();
+            names.into_iter().zip(self.blocks.tables(&names, TableKind::System).await?).collect();
         let wanted: Vec<(Counter, u64)> = tables.iter().map(|t| (Counter::Block(t.1), 1)).collect();
         let blocks = self.blocks.take_all(&wanted).await?;
         Ok(tables.into_iter().zip(blocks).map(|((n, t), b)| (n.to_owned(), t, b.start as i64)).collect())
@@ -296,9 +321,14 @@ pub(crate) async fn edit(s: &crate::Shared, edits: Edits) -> Result<()> {
 /// Applies `edits` (a submit's rows and recipes) to the catalog now, with no store request:
 /// the next round records them in its manifests, else the edit log within `UNRECORDED_FOR`.
 pub(crate) async fn defer(s: &crate::Shared, edits: Edits) -> Result<()> {
+    defer_with(s, edits, vec![]).await
+}
+
+/// `defer`, raising `counters` in the same transaction (tables made with the edits).
+pub(crate) async fn defer_with(s: &crate::Shared, edits: Edits, counters: Vec<(String, u64)>) -> Result<()> {
     let full = {
         let mut q = s.blocks.unrecorded.lock().await; // applied and queued in one order
-        s.catalog.commit(&Record { edits: edits.clone(), ..Default::default() }).await?;
+        s.catalog.commit(&Record { edits: edits.clone(), counters, ..Default::default() }).await?;
         q.since.get_or_insert_with(std::time::Instant::now);
         q.edits.extend(edits);
         q.edits.len() > UNRECORDED
@@ -310,8 +340,7 @@ pub(crate) async fn defer(s: &crate::Shared, edits: Edits) -> Result<()> {
 pub(crate) async fn make(s: &crate::Shared, t: TableId) -> Result<()> {
     let Some(row) = s.blocks.unrecorded.lock().await.made.remove(&t) else { return Ok(()) };
     let counters = vec![(Counter::Block(t).name(), CHUNK + 1)];
-    s.catalog.commit(&Record { counters, ..Default::default() }).await?;
-    defer(s, vec![(t, fg_store::reconcile::CatalogEdit::Table(row))]).await
+    defer_with(s, vec![(t, fg_store::reconcile::CatalogEdit::Table(row))], counters).await
 }
 
 /// Records every unrecorded edit as the next round of the edit log (one PUT).

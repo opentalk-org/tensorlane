@@ -95,7 +95,7 @@ async fn a_live_input_never_holds_its_writers_back_and_spills_past_its_credit() 
     let dir = tempfile::tempdir().unwrap();
     let (tx, rx) = mpsc::channel(1);
     let (a, b) = (TableId(1), TableId(2));
-    let mut outs = crate::feed::inbox::spool(rx, &[a, b], dir.path(), 1024);
+    let mut outs = crate::feed::inbox::spool(rx, &[(a, false), (b, false)], dir.path(), 1024);
     let batch = |p: i64| Msg::Rows { batch: rows(&["r"], &[p]), file: FileId(9) };
     // Nobody reads yet: 200 rows of a still go in at once, past the 1 KiB credit.
     let sent = async {
@@ -124,6 +124,48 @@ async fn a_live_input_never_holds_its_writers_back_and_spills_past_its_credit() 
         "an Ended reaches every input"
     );
     assert!(!dir.path().join("live-1.spill").exists(), "read back whole, the spill goes");
+}
+
+#[tokio::test]
+async fn a_lone_in_order_input_of_one_writer_holds_it_back_until_its_rows_are_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::channel(1);
+    let a = TableId(1);
+    let mut outs = crate::feed::inbox::spool(rx, &[(a, true)], dir.path(), 1024);
+    let batch = |p: i64| Msg::Rows { batch: rows(&["r"], &[p]), file: FileId(9) };
+    // Nobody reads: the writer's sends stop at the few messages the channels on the way hold, so its
+    // edge keeps its credit.
+    let mut sent = 0;
+    while tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        tx.send((GenId(5), Some(a), batch(sent))),
+    )
+    .await
+    .is_ok()
+    {
+        sent += 1;
+        assert!(sent <= 8, "{sent} messages went in with nobody reading");
+    }
+    assert!(!dir.path().join("live-1.spill").exists(), "nothing spills");
+    let mut a_rx = outs.remove(&a).unwrap();
+    let send = async {
+        for p in sent..200 {
+            tx.send((GenId(5), Some(a), batch(p))).await.unwrap();
+        }
+        drop(tx);
+    };
+    let mut seen = vec![];
+    let read = async {
+        while let Some(m) = a_rx.recv().await {
+            if let (_, Msg::Rows { batch, .. }) = m.unwrap() {
+                seen.extend(pos_values(batch["_pos"].as_ref()));
+            }
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async { tokio::join!(send, read) })
+        .await
+        .unwrap();
+    assert_eq!(seen, (0..200).collect::<Vec<_>>(), "as they are taken, in order");
 }
 
 #[tokio::test]

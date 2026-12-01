@@ -85,9 +85,11 @@ impl Tables {
     }
 }
 
-/// Version `v` (a number, or a job's last) of table `t`, called `name` in errors.
+/// Version `v` (a number, a job's last, or what a call read) of table `t`, called `name` in errors.
 pub async fn version(catalog: &Catalog, t: TableId, name: &str, v: &str) -> Result<u64> {
     let versions = catalog.versions(t).await?;
+    let read = crate::versions::read_by_call(catalog, &versions, name, v).await?;
+    let v = read.as_deref().unwrap_or(v);
     let found = named(&versions, v);
     // Versions number up from 1: a missing one up to the latest was collected; so was a
     // missing job's, once the job itself is gone (dropped).
@@ -129,7 +131,8 @@ pub async fn view_pins(catalog: &Catalog) -> Result<Vec<(TableId, u64)>> {
             {
                 let Some(t) = catalog.table_id(&table).await?.filter(|_| v == view.name) else { continue };
                 let versions = catalog.versions(t).await?;
-                pins.extend(named(&versions, &version).map(|r| (t, r.version)));
+                let read = crate::versions::read_by_call(catalog, &versions, &table, &version).await?;
+                pins.extend(named(&versions, read.as_deref().unwrap_or(&version)).map(|r| (t, r.version)));
             }
         }
     }

@@ -189,10 +189,7 @@ impl LeaseIr {
     pub fn decode(bytes: &[u8]) -> Result<LeaseIr> {
         let bad = |why: &dyn std::fmt::Display| Error::Invalid(format!("lease IR: {why}"));
         let l: LeaseIr = serde_json::from_slice(bytes).map_err(|e| bad(&e))?;
-        match l.encode() == bytes {
-            true => Ok(l),
-            false => Err(bad(&"not canonical")),
-        }
+        (l.encode() == bytes).then_some(l).ok_or_else(|| bad(&"not canonical"))
     }
 }
 
@@ -276,11 +273,8 @@ impl GraphSpec {
     pub fn value(&mut self, name: &str, op: &OpSpec, reads: &[&str]) {
         let stream =
             |t: &&str| (t.to_string(), Param::Stream { table: t.to_string(), column: None, fields: vec![] });
-        let node = Node::Value {
-            op: op.clone(),
-            params: reads.iter().map(stream).collect(),
-            constants: Key::default(),
-        };
+        let params = reads.iter().map(stream).collect();
+        let node = Node::Value { op: op.clone(), params, constants: Key::default() };
         self.list(Name::Value(name.into()), node, Target::Value(name.into()));
     }
     fn list(&mut self, name: Name, node: Node, target: Target) {
@@ -343,8 +337,9 @@ impl GraphSpec {
     }
 
     /// Targets run with their unstored, unnamed and never `stored` prerequisites (a never stored
-    /// table's writers and rows too); stored producers are read, except inside a listed member's group.
-    pub fn select_stored(&self, stored: impl Fn(&str) -> bool) -> Selection {
+    /// table's writers and rows too, and those of the tables a view `reads`); stored producers are
+    /// read, except inside a listed member's group.
+    pub fn select_stored(&self, stored: impl Fn(&str) -> bool, reads: &crate::loops::ViewReads) -> Selection {
         let names = |t: &Target| match t {
             Target::Column { table, column } => {
                 vec![Name::Column { table: table.clone(), column: column.clone() }]
@@ -364,9 +359,13 @@ impl GraphSpec {
             if !(listed.contains(&name) || unstored) {
                 sel.read.insert(name);
             } else if sel.run.insert(name.clone()) {
-                let never = matches!(&name, Name::Column { table, .. } if !stored(table));
-                let rows = self.rows_of(name.table().unwrap_or_default());
-                let rows = rows.filter(|n| never && !matches!(n, Name::Column { .. })).cloned();
+                let tables: Vec<&String> = match &name {
+                    Name::Column { table, .. } if !stored(table) => vec![table],
+                    Name::View(v) => reads.get(v).into_iter().flatten().collect(),
+                    _ => vec![],
+                };
+                let rows = tables.into_iter().flat_map(|t| self.rows_of(t));
+                let rows = rows.filter(|n| !matches!(n, Name::Column { .. })).cloned();
                 stack.extend(self.deps(&name).into_iter().chain(rows));
             }
         }

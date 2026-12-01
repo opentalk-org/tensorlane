@@ -1,6 +1,6 @@
 //! Ids, keys and positions.
 //!
-//! - Ids. Text forms: `job-<n>`, `call-<n>`, `g<n>`, fragments `f<n>`, cell runs `c<n>`, blob packs
+//! - Ids. Text forms: `job-<n>`, `g<n>`, fragments `f<n>`, cell runs `c<n>`, blob packs
 //!   `p<n>`, with `n` in decimal without leading zeros; ids order by number.
 //! - Keys of ops, cells, `_id` hashes and row stamps: the first 16 bytes of BLAKE3 over the domain
 //!   tag and then each part, each framed as a u32 LE length and its bytes. Text form: 32 lowercase
@@ -27,10 +27,6 @@ pub struct FileId(pub u64);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, Serialize, Deserialize)]
 #[serde(into = "String", try_from = "String")]
 pub struct JobId(pub u64);
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
-#[serde(into = "String", try_from = "String")]
-pub struct CallId(pub u64);
 
 /// A lease generation.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, Serialize, Deserialize)]
@@ -112,7 +108,6 @@ macro_rules! text_id {
     };
 }
 text_id!(JobId, "job-");
-text_id!(CallId, "call-");
 text_id!(GenId, "g");
 
 impl fmt::Display for FileName {
