@@ -127,6 +127,10 @@ async fn a_loop_closed_through_sql_by_name_ends() {
         .await;
 }
 #[tokio::test]
+async fn a_loop_with_a_column_member_ends() {
+    run_loop("a_loop_with_a_column_member_ends", MS50, (None, true)).await; // the trainer reads the Cell's
+}
+#[tokio::test]
 async fn a_loop_with_a_column_and_a_view_member_ends() {
     let sql = Some("SELECT s, _id FROM samples"); // the view reads the table, so its column joins the loop
     run_loop("a_loop_with_a_column_and_a_view_member_ends", MS50, (sql, true)).await;

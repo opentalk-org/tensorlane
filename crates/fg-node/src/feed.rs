@@ -78,12 +78,12 @@ pub(crate) async fn deliver(
     for i in (0..drivers.len()).filter(|&i| reads[i].contains(&ev.table) && from != Some(i)) {
         // A loop member takes a sibling's table from the sibling only: not a column's rows of it.
         let member = drivers[i].writes().is_some() && drivers.iter().any(|o| o.writes() == Some(ev.table));
-        // A relayed table's maker hands its rows to the Cell extending it only: it sends them on.
+        // A relayed table's maker hands rows to its Cell only; every reader (members too) takes the Cell's.
         let ext = drivers[i].emits() && drivers[i].writes().unwrap_or(sink.out.0) == ev.table;
-        let made = from.is_some() && sink.internal.1.get(&ev.table) == from.as_ref() && !ext;
-        if match from {
-            None => routed(drivers, drivers[i].as_ref(), ev.table, sink.out.0),
-            Some(f) => (member && drivers[f].writes() != Some(ev.table)) || made,
+        if match (from, sink.internal.1.get(&ev.table)) {
+            (None, _) => routed(drivers, drivers[i].as_ref(), ev.table, sink.out.0),
+            (Some(f), Some(&maker)) => f == maker && !ext,
+            (Some(f), None) => member && drivers[f].writes() != Some(ev.table),
         } {
             continue;
         }
