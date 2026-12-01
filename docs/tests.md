@@ -43,7 +43,7 @@ One helper per level. Nothing else defines fixtures.
 
 | Helper | Level | Lines | Provides |
 | --- | --- | ---: | --- |
-| `tests/conftest.py` | Python integration | 346 | `p` fixture over `embed`/`cluster` modes; `@requires_gpu`; `Cluster` (start/kill/`SIGSTOP`/restart server and nodes, tokens, Postgres when `FG_TEST_PG`); local S3 server (moto) with byte counters and request counters by method; the requests.md parser; `wait_until`; `run_script` (a fresh interpreter in another directory); `fake_cgroup` tree |
+| `tests/conftest.py` | Python integration | 347 | `p` fixture over `embed`/`cluster` modes; `@requires_gpu`; `Cluster` (start/kill/`SIGSTOP`/restart server and nodes, tokens, Postgres when `FG_TEST_PG`); local S3 server (moto) with byte counters and request counters by method; the requests.md parser; `wait_until`; `run_script` (a fresh interpreter in another directory); `fake_cgroup` tree |
 | `tests/env_ops.py` | Python integration | 19 | stdlib-only ops for `env=` workers |
 | `crates/fg-testkit` (dev-dependency, depends on `fg-model` only) | Rust unit and integration | 277 | `FaultStore` (an `object_store` wrapper that counts bytes and requests by kind — GET, HEAD, PUT including multipart parts, LIST, DELETE — and can fail, report not-found, block or delay by path prefix, deletes included); `FakeClock`; `eventually(deadline, cond)`; temporary store roots; `cases!` table macro; `mvp(n)`, the `FG_MVP` gate of the Python `mvp(n)` mark |
 | `python/tests/conftest.py` | Python unit | 59 | a fake lockfile and a tmp package tree for the code walker; golden key vectors shared with `fg-logic`; autouse `native`: `fieldgraph._native`, or a stand-in with `PlanningError` when unbuilt |
@@ -164,8 +164,8 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `placement_options_stay_out_of_the_key` — worker cpu, memory, count and hosts, `Batch`, `concurrency`, `store`, `disk_cache`, `index`, `doc` and `idle` keep the key; `init`, params and secret names change it.
 - `reaches_lists_each_followed_name` — `fg.ops.reaches` holds `name=hash` for each followed qualified name.
 
-`python/tests/test_codec.py` — **104 lines**
-- `codec_round_trip_table` — per Python type: the Arrow type and the decoded value; dataclass → struct; dict → map; `Path` → blob ref; numpy and torch through buffers without pickle.
+`python/tests/test_codec.py` — **107 lines**
+- `codec_round_trip_table` — per Python type: the Arrow type and the decoded value; dataclass → struct; dict → map; `Path` → blob ref; numpy and torch through buffers without pickle (a 1-D one as `list<T>`, which SQL reads as a list).
 - `cell_key_ignores_encoding_path_and_layout` — the uniform and general encoders, contiguous and strided arrays, and CPU and GPU tensors give one cell key (the GPU case skips without CUDA, as `@requires_gpu`).
 - `value_keys_match_golden_vectors_shared_with_rust` — `codec.value_keys` over each golden argument column, in every encoding and chunking and sliced, equals fg-logic's vectors.
 - `unsupported_values_fail_naming_their_type` — an unsupported object fails encoding and names its type and field.
@@ -177,7 +177,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `binding_rules` — row inputs from two tables are rejected; `*args` is unsupported; nested Table or Value is rejected with the offending argument named; an unhashable constant fails at the call.
 - `entry_point_validation` — table over project, op `name` (default `__qualname__`), table, view, run, worker, Batch, secret and actor-idle arguments: each documented check raises its documented exception.
 
-`python/tests/test_worker_loop.py` — **87 lines**
+`python/tests/test_worker_loop.py` — **84 lines**
 - `one_call_stream_per_op_shape` — the worker loop serves row, expand and stream calls over one stream type each.
 - `exceptions_cross_with_type_message_and_traceback` — a raised exception is serialized with its type, message and traceback; an unpicklable one falls back to text; stdin is `/dev/null`; fd capture marks of concurrent calls may arrive in any order.
 - `worker_seeds_generators_from_the_call_seed` — table: `random`, the legacy `numpy.random` global (seed mod 2³²) and `torch` are seeded only once imported; a module imported later is seeded at import; a `Batch` call takes its first row's seed.

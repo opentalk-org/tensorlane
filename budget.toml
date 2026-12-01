@@ -6,11 +6,11 @@ file_max = 400
 test_cap = 40000
 
 [product]
-fg-model = 2700
+fg-model = 2800
 fg-logic = 3480
 fg-link = 2130
 fg-store = 10280
 fg-coordinator = 7500
 fg-node = 14575
 apps = 2200      # fg, fg-py, fg-embed, fg-deps, fg-deps-dylib
-python = 4065    # python/fieldgraph client and worker
+python = 3965    # python/fieldgraph client and worker
