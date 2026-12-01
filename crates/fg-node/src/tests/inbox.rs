@@ -181,3 +181,29 @@ async fn a_fenced_writer_is_dropped_and_its_relet_alone_ends_the_edge() {
     tx.send(Ok((GenId(2), Msg::Mark(Mark::End)))).await.unwrap();
     assert_eq!(released(&mut events, 2000).await, (vec![1, 2, 3], true), "the relet's rows, once each");
 }
+
+#[tokio::test]
+async fn committed_rows_a_writer_passed_go_while_it_holds_a_later_one() {
+    // A writer computing the cells of committed rows a@1, b@2 sends a's and holds b's (a slow
+    // call): a goes on now, b waits for its cell.
+    let (_s, store, lease) = super::super::tests::committed(&["t"]).await;
+    let op = fg_logic::ir::OpSpec::new("f", fg_model::ids::Key([7; 16]), "t", "f");
+    let column = crate::engine::tests::column(
+        crate::stages::Stage::new("y", op, vec!["x".into()]),
+        vec![],
+        store.clone(),
+    );
+    let cell = crate::cell::Cell::new(lease.table, vec![column], &Default::default());
+    let drivers: Vec<Box<dyn crate::engine::Driver>> = vec![Box::new(cell)];
+    let (live, input) = mpsc::channel(8);
+    let (mut events, _) =
+        super::super::feed(store, &lease, &drivers, (input, false, None), _s.dir.path()).unwrap();
+    let a = Msg::Rows { batch: rows(&["a"], &[1]), file: FileId(17) };
+    live.send((GenId(5), Some(lease.table), a)).await.unwrap();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await;
+    let Msg::Rows { batch, .. } = first.expect("a goes while b's cell is held").unwrap().unwrap().msg else {
+        panic!("rows first")
+    };
+    assert_eq!(pos_values(batch.column_by_name("_pos").unwrap().as_ref()), [1]);
+    drop(live);
+}

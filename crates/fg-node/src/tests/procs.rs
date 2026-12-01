@@ -225,7 +225,15 @@ async fn idle_workers_exit_with_no_lease_and_one_process_keeps_one_cap() {
         node.give(node.take_in("t", &launch(n)).await.unwrap());
     }
     let first = nodes[0].workers()[0].process;
-    tend(&nodes, 2).await;
+    tend(&[&*nodes[0], &*nodes[1]], 2).await;
     assert_eq!(nodes.iter().map(|n| n.tags().len()).sum::<usize>(), 2, "one cap for the process");
     assert_eq!(state(first), 'X', "the oldest idle worker went first");
+    // A new worker of a node tended so makes room first: the cap holds between the ticks too.
+    let registered =
+        [Arc::new(procs(Duration::from_secs(60)).capped(2)), Arc::new(procs(Duration::from_secs(60)))];
+    registered.iter().for_each(|n| crate::budget::tend_every(n, 2));
+    for (node, n) in [(&registered[0], "e"), (&registered[1], "f"), (&registered[0], "g")] {
+        node.give(node.take_in("t", &launch(n)).await.unwrap());
+        assert!(registered.iter().map(|n| n.tags().len()).sum::<usize>() <= 2, "after {n}");
+    }
 }

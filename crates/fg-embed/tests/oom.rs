@@ -42,13 +42,23 @@ async fn serve(link: fg_link::Link) {
     }
 }
 
-/// `2x` per row; a row of 5 or more waits until the gate file exists.
+/// `2x` per row; a row of 5 or more waits until the gate file exists. As the Python worker does
+/// (`Finished`), the rows finished before a waiting one are sent while it waits.
 async fn gated(s: fg_link::Stream, x: Vec<i64>) {
-    while x.iter().any(|x| *x >= 5) && !std::path::Path::new(&std::env::var(GATE).unwrap()).exists() {
+    let reply = |x: &[i64]| {
+        let y: ArrayRef = Arc::new(Int64Array::from_iter_values(x.iter().map(|x| 2 * x)));
+        Msg::Batch(RecordBatch::try_from_iter([("y", y)]).unwrap())
+    };
+    let (ahead, held) = x.split_at(x.iter().position(|x| *x >= 5).unwrap_or(x.len()));
+    if !ahead.is_empty() {
+        s.send(reply(ahead)).await.unwrap();
+    }
+    while !held.is_empty() && !std::path::Path::new(&std::env::var(GATE).unwrap()).exists() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    let y: ArrayRef = Arc::new(Int64Array::from_iter_values(x.iter().map(|x| 2 * x)));
-    s.send(Msg::Batch(RecordBatch::try_from_iter([("y", y)]).unwrap())).await.unwrap();
+    if !held.is_empty() {
+        s.send(reply(held)).await.unwrap();
+    }
     s.send(Msg::Mark(Mark::End)).await.unwrap();
 }
 

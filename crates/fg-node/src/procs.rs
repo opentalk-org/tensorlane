@@ -272,10 +272,10 @@ impl Procs {
             w.tag.serving.lock().unwrap().clone_from(launch);
             return Ok(w);
         }
-        let over = (self.tags().len() + 1).saturating_sub(self.cap);
-        let oldest: BTreeSet<u32> =
-            self.pool.lock().unwrap().iter().take(over).map(|(_, w)| w.pid()).collect();
-        self.stop(|_, w| oldest.contains(&w.pid())).await;
+        let all = crate::budget::nodes(); // the process's nodes share its cap (`budget::tend_every`)
+        let mut nodes: Vec<&Procs> = all.iter().map(|n| &**n).filter(|n| !std::ptr::eq(*n, self)).collect();
+        nodes.push(self);
+        tend(&nodes, self.cap - 1).await;
         self.spawn(lang, launch).await
     }
 
@@ -343,10 +343,9 @@ impl Procs {
 }
 
 /// Stops the oldest idle workers of `nodes` while they hold more than `cap` live ones.
-pub(crate) async fn tend(nodes: &[Arc<Procs>], cap: usize) {
+pub(crate) async fn tend(nodes: &[&Procs], cap: usize) {
     let live: usize = nodes.iter().map(|n| n.tags().len()).sum();
-    let idle =
-        |n: &Arc<Procs>| n.pool.lock().unwrap().iter().map(|(at, w)| (*at, w.pid())).collect::<Vec<_>>();
+    let idle = |n: &&Procs| n.pool.lock().unwrap().iter().map(|(at, w)| (*at, w.pid())).collect::<Vec<_>>();
     let mut idle: Vec<(Instant, u32)> = nodes.iter().flat_map(idle).collect();
     idle.sort();
     let gone: BTreeSet<u32> = idle.into_iter().take(live.saturating_sub(cap)).map(|w| w.1).collect();

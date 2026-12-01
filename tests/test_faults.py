@@ -21,7 +21,10 @@ PERIODIC = ("_coordinator.lock", "/_catalog/")
 COLUMNS = Program(
     tuple((f"r{i}", i) for i in range(6)), (Stage("row", -1, 2, 1), Stage("batch", 0, 3, 0)), (), 3
 )
-SHAPED = Program(COLUMNS.rows, COLUMNS.stages, ("expand", "stream", "view"), 3)
+# c1 = 2x + 1 gives 1, 0, 2, 1, 0, 2 children (c1 mod 3): every expansion shape, never all empty.
+SHAPED = Program(
+    COLUMNS.rows, (Stage("row", -1, 2, 1), Stage("batch", 0, 1, 0)), ("expand", "stream", "view"), 3
+)
 
 
 class Faulty:

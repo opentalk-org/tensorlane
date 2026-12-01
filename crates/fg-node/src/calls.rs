@@ -206,6 +206,9 @@ impl Driver for Writing {
     fn done(&self) -> bool {
         self.1.done()
     }
+    fn idle(&self) -> bool {
+        self.1.idle()
+    }
     fn writes(&self) -> Option<TableId> {
         self.0
     }

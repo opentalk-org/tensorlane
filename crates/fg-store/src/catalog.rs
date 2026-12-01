@@ -66,7 +66,26 @@ pub(crate) enum Pool {
 macro_rules! on {
     ($cat:expr, $p:ident => $body:expr) => {
         match &$cat.pool {
-            $crate::catalog::Pool::Lite($p) => $body,
+            $crate::catalog::Pool::Lite($p) => {
+                if std::env::var_os("REQTX").is_some() {
+                    eprintln!(
+                        "REQTX {}:{} {}",
+                        file!(),
+                        line!(),
+                        std::backtrace::Backtrace::force_capture()
+                            .to_string()
+                            .lines()
+                            .filter(|l| l.contains(" fg_") && !l.contains("fg_store::catalog::"))
+                            .take(3)
+                            .map(|l| l
+                                .trim()
+                                .trim_start_matches(|c: char| c.is_ascii_digit() || c == ':' || c == ' '))
+                            .collect::<Vec<_>>()
+                            .join(" < ")
+                    );
+                }
+                $body
+            }
             $crate::catalog::Pool::Pg($p) => $body,
         }
     };

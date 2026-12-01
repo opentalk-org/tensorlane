@@ -303,8 +303,7 @@ pub(crate) async fn watch(shared: Weak<Shared>) {
 /// The nodes of this process: they share the machine, so one worker cap.
 static NODES: Mutex<Vec<Weak<Procs>>> = Mutex::new(vec![]);
 
-/// Tends `procs` every second while it lives: its workers idle past `idle` exit though no lease
-/// ends, and so do the oldest idle workers of any node of this process past `cap` (`tend`).
+/// Every second while `procs` lives: its idle workers exit after `idle`, and the process keeps `cap`.
 pub(crate) fn tend_every(procs: &Arc<Procs>, cap: usize) {
     let weak = Arc::downgrade(procs);
     NODES.lock().unwrap().retain(|n| n.strong_count() > 0);
@@ -313,10 +312,14 @@ pub(crate) fn tend_every(procs: &Arc<Procs>, cap: usize) {
         let mut every = tokio::time::interval(TICK * REAP_EVERY as u32);
         while let (_, Some(procs)) = (every.tick().await, weak.upgrade()) {
             procs.reap().await;
-            let nodes: Vec<Arc<Procs>> = NODES.lock().unwrap().iter().filter_map(Weak::upgrade).collect();
-            crate::procs::tend(&nodes, cap).await;
+            let nodes = nodes();
+            crate::procs::tend(&nodes.iter().map(|n| &**n).collect::<Vec<_>>(), cap).await;
         }
     });
+}
+
+pub(crate) fn nodes() -> Vec<Arc<Procs>> {
+    NODES.lock().unwrap().iter().filter_map(Weak::upgrade).collect()
 }
 
 pub(crate) fn victims(rss: &BTreeMap<u32, u64>, limits: &BTreeMap<u32, u64>, budget: u64) -> Vec<u32> {

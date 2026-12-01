@@ -16,7 +16,7 @@ use fg_model::wire::ChainStart;
 use fg_model::wire::{Follower, Msg, Push, Round};
 use fg_model::{Error, Result};
 use fg_store::objstore::Store;
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, join_all};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::ops::Range;
@@ -252,8 +252,8 @@ type Edges = Vec<(GenId, Stream)>;
 /// Pushes the lease's output to the followers of its table (O-D5), then forwards it to `out`. Each
 /// follower gets an `edge/<writer>/<table>/<follower>` stream that starts with `Push`; `followers`
 /// replaces the set, closing the streams of followers that left. A follower's queue is its edge's
-/// credit (bytes sent and not yet read): a message that does not fit fails the edge, and so does a
-/// failed send, so a slow follower never stalls the output; it replays from the store.
+/// credit (bytes sent and not yet read): a slow follower holds the output there, so the writer's
+/// lead stays within it. A follower that leaves meanwhile has its edge failed; it replays from the store.
 pub(crate) async fn push(
     (writer, table): (GenId, TableId),
     dial: Dial,
@@ -268,26 +268,33 @@ pub(crate) async fn push(
     refollow((writer, table), &dial, (&mut links, &mut edges), first).await;
     let mut pushed = false; // a follower joining later missed rows: it gets no edge (`Writers::take`)
     loop {
-        tokio::select! {
+        let set = tokio::select! {
             msg = rows.recv() => {
                 let Some(msg) = msg else { break };
                 pushed |= matches!(msg, Msg::Rows { .. } | Msg::Void(_));
-                let mut kept = vec![];
-                for (f, edge) in edges {
-                    if fits(&edge, &msg) && edge.send(msg.clone()).await.is_ok() {
-                        kept.push((f, edge));
-                    } else {
-                        edge.fail("the follower fell behind: replay from the store").await;
+                let (mut set, mut sends) = (None, Box::pin(join_all(edges.iter().map(|e| e.1.send(msg.clone())))));
+                let sent = loop {
+                    tokio::select! {
+                        sent = &mut sends => break sent,
+                        Some(now) = followers.recv() => {
+                            for e in edges.iter().filter(|e| !now.iter().any(|f| f.generation == e.0)) {
+                                e.1.fail("the follower left").await;
+                            }
+                            set = Some(now);
+                        }
                     }
-                }
-                edges = kept;
+                };
+                drop(sends);
+                edges = edges.into_iter().zip(sent).filter_map(|(e, sent)| sent.is_ok().then_some(e)).collect();
                 drop(out.send(msg).await);
+                set
             }
-            Some(now) = followers.recv() => {
-                let now = now.into_iter().filter(|f| !pushed || edges.iter().any(|e| e.0 == f.generation));
-                let now = now.collect();
-                refollow((writer, table), &dial, (&mut links, &mut edges), now).await
-            }
+            Some(now) = followers.recv() => Some(now),
+        };
+        if let Some(now) = set {
+            let now = now.into_iter().filter(|f| !pushed || edges.iter().any(|e| e.0 == f.generation));
+            let now = now.collect();
+            refollow((writer, table), &dial, (&mut links, &mut edges), now).await
         }
     }
     for (_, edge) in edges {
@@ -323,15 +330,6 @@ async fn refollow(
             edges.push((f.generation, edge));
         }
     }
-}
-
-/// Whether `msg` fits the edge's credit: a batch's bytes plus room for its framing.
-fn fits(edge: &Stream, msg: &Msg) -> bool {
-    let bytes = match msg {
-        Msg::Rows { batch, .. } => batch.get_array_memory_size() as u64,
-        _ => 0,
-    };
-    edge.credit() >= bytes + (64 << 10)
 }
 
 /// Dials a peer's data address: a unix socket path, else `host:port` over TCP+TLS trusting the

@@ -162,7 +162,7 @@ impl Shared {
             let open = |j: &JobId| self.runs.lock().unwrap().get_mut(j).map(|r| r.open += 1).is_some();
             let Some(job) = job.filter(open) else { continue };
             let Some(mut lease) = lease else { continue };
-            let (job, relet) = (lease.job, fresh.iter().map(|f: &(GenId, Lease)| &f.1).collect::<Vec<_>>());
+            let relet: Vec<&Lease> = fresh.iter().map(|f: &(GenId, Lease)| &f.1).collect();
             lease.inputs.retain(|i| self.fleet.lock().unwrap().written(job, i.table, &relet));
             match self.relet(lease).await {
                 Ok(new) => fresh.push((g, new)),

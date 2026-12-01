@@ -132,7 +132,7 @@ async fn rows_are_pushed_to_each_follower_on_its_edge() {
 }
 
 #[tokio::test]
-async fn a_follower_that_never_reads_is_failed_and_the_output_goes_on() {
+async fn a_slow_follower_holds_the_output_within_its_edge_credit() {
     let ((rows, _set, mut forwarded, edge), push) = pushing().await;
     let column = Arc::new(arrow_array::UInt64Array::from(vec![0u64; 1 << 20])) as _;
     let batch = arrow_array::RecordBatch::try_from_iter([("b", column)]).unwrap();
@@ -142,14 +142,24 @@ async fn a_follower_that_never_reads_is_failed_and_the_output_goes_on() {
             rows.send(Msg::Rows { batch: batch.clone(), file: FileId(1) }).await.unwrap();
         }
     };
-    let drain = async { while forwarded.recv().await.is_some() {} };
-    let done = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(feed, drain, push) });
-    assert!(done.await.is_ok(), "a follower that never reads stalls the output");
-    let (mut got, mut end) = (0, edge.recv().await);
-    while let Ok(Some(_)) = end {
-        (got, end) = (got + 1, edge.recv().await);
+    let feed = tokio::spawn(feed);
+    // The follower reads nothing yet: the output stops once its edge's credit is spent.
+    let mut out = 0;
+    while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(500), forwarded.recv()).await {
+        out += 1;
     }
-    assert!(end.is_err() && got <= sends, "its edge fails early, so it replays from the store");
+    assert!(out * (8 << 20) <= fg_link::STREAM_CREDIT, "{out} batches went out past the edge's credit");
+    // Once it reads, every row reaches it live and the output goes on.
+    let drain = async { while forwarded.recv().await.is_some() {} };
+    let read = async {
+        let mut got = 0;
+        while got < sends && matches!(edge.recv().await, Ok(Some(_))) {
+            got += 1;
+        }
+        got
+    };
+    let done = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(read, drain, feed, push) });
+    assert_eq!(done.await.expect("the output goes on").0, sends, "every row reached the follower");
 }
 
 #[tokio::test]

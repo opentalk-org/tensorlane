@@ -10,7 +10,7 @@ import uuid
 from collections.abc import Iterator
 from pathlib import Path
 
-from hypothesis import HealthCheck, settings
+from hypothesis import HealthCheck, assume, settings
 from hypothesis import strategies as st
 from hypothesis.internal.conjecture import engine
 
@@ -217,9 +217,12 @@ def programs(draw, shape: str = "row", extras: tuple[str, ...] | None = None, ma
         )
     chosen = extras if extras is not None else ((shape,) if shape in EXTRAS else ())
     chosen = tuple(sorted(draw(chosen))) if isinstance(chosen, st.SearchStrategy) else chosen
-    return Program(
+    prog = Program(
         tuple((f"r{i}", x) for i, x in enumerate(xs)), tuple(stages), chosen, draw(st.integers(2, 4))
     )
+    # An expansion with no children declares no columns (model.md), so `kids` would have no `v`.
+    assume("expand" not in chosen or oracle(prog)["kids"])
+    return prog
 
 
 def bounded(n: int, shrink_seconds: int = 20):

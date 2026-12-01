@@ -9,7 +9,7 @@ requires-python = ">=3.11.4"
 dependencies = ["pyarrow>=18", "numpy>=2", "blake3>=1", "cloudpickle>=3"]
 
 [dependency-groups]
-dev = ["pytest>=8", "hypothesis>=6.100", "pytest-xdist>=3", "ruff>=0.8", "moto[server]>=5", "torch>=2.4"]
+dev = ["pytest>=8", "hypothesis>=6.100", "pytest-xdist>=3", "ruff>=0.8", "moto[server]>=5", "torch>=2.4", "pylance>=0.20", "pandas>=2"]  # test_tables: stored tables open with plain lance; test_sql: results to pandas
 
 [tool.uv.sources]
 torch = { index = "pytorch-cpu" }  # tests/test_ranks.py: gloo all-reduce, no CUDA needed

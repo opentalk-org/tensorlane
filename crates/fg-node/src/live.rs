@@ -1,9 +1,9 @@
 //! A lease's live edge (core-model §5 "Read order"): the merge of its writers' events by `_pos`,
 //! and the hold of the rows read committed. A row read at the lease version may lack cells its
-//! writers compute in the same job, so an ordered edge holds each committed batch until every
-//! writer has passed its positions (or ended), and a live row at a read position overlays its
-//! values onto the held row instead of being dropped. The hold pulls the edge only until the
-//! writers pass the batch, so it keeps one committed batch and at most a batch per writer.
+//! writers compute in the same job, so an ordered edge holds each committed row until every
+//! writer has passed its position (or ended), and a live row at a read position overlays its
+//! values onto the held row instead of being dropped. The rows passed go on while a writer holds
+//! a later one; the hold keeps one committed batch and at most a batch per writer.
 
 use super::inbox::Writers;
 use crate::engine::Event;
@@ -30,6 +30,9 @@ pub(crate) struct Live {
     pub(crate) marks: bool,
 }
 
+/// The rows of a committed batch that go now, and those that wait for the writers (`overlay`).
+pub(crate) type Held = (RecordBatch, Option<RecordBatch>);
+
 /// A live edge being read: its writers' merge, the columns read, and what the merge released
 /// while the committed read held it (`overlay`), in order.
 pub(crate) struct Edge {
@@ -54,16 +57,32 @@ impl Edge {
         self.holds
     }
 
-    /// `batch`, read committed, once every writer has passed its positions, with the non-NULL
-    /// values of the live rows at its positions in place of its own.
-    pub(crate) async fn overlay(&mut self, batch: RecordBatch, store: &Store) -> Result<RecordBatch> {
-        let Some(pos) = super::positions(&batch)?.filter(|_| self.holds) else { return Ok(batch) };
-        let Some(hi) = pos.iter().max().cloned() else { return Ok(batch) };
+    /// The rows of `batch` (read committed, in `_pos` order) every writer has passed, once it passed
+    /// the first, with the non-NULL values of the live rows at their positions in place of their
+    /// own; and the rest, which waits for a later call (a writer may hold a row for long).
+    pub(crate) async fn overlay(&mut self, batch: RecordBatch, store: &Store) -> Result<Held> {
+        let Some(all) = super::positions(&batch)?.filter(|_| self.holds) else { return Ok((batch, None)) };
+        let Some(lo) = all.first().cloned() else { return Ok((batch, None)) };
+        let (mut open, hi) = (true, all.iter().max().cloned().unwrap_or(lo.clone()));
         while !self.writers.passed(&hi) {
-            let Some(next) = self.rx.recv().await else { break };
+            let next = match self.writers.passed(&lo) {
+                false => self.rx.recv().await,
+                true => match self.rx.try_recv() {
+                    Ok(next) => Some(next),
+                    Err(mpsc::error::TryRecvError::Empty) => break, // the rows passed go now
+                    Err(mpsc::error::TryRecvError::Disconnected) => None,
+                },
+            };
+            let Some(next) = next else {
+                open = false;
+                break;
+            };
             let (w, msg) = next?;
             self.pending.extend(self.writers.take(w, msg, &self.columns)?);
         }
+        let n = if open { all.iter().take_while(|p| self.writers.passed(p)).count() } else { all.len() };
+        let later = (n < all.len()).then(|| batch.slice(n, all.len() - n));
+        let (batch, pos) = (batch.slice(0, n), &all[..n]);
         for msg in &self.pending {
             let Msg::Rows { batch: live, .. } = msg else { continue };
             for f in live.schema().fields().iter().filter(|f| !f.name().starts_with('_')) {
@@ -122,7 +141,7 @@ impl Edge {
         }
         self.pending = rest;
         let kept = BooleanArray::from_iter((0..pos.len()).map(|i| Some(at.contains_key(&pos[i]))));
-        Ok(if at.len() < pos.len() { filter_record_batch(&batch, &kept)? } else { batch })
+        Ok((if at.len() < pos.len() { filter_record_batch(&batch, &kept)? } else { batch }, later))
     }
 }
 

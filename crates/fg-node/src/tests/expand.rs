@@ -108,7 +108,8 @@ async fn expander_of(
 async fn sink(store: Store) -> (Sink, Link, mpsc::Receiver<Msg>, (Arc<Outbox>, Link)) {
     let (node, coordinator) = pair(Carrier::Mem(Faults::default())).await.unwrap();
     let outbox = Outbox::new(Window::new(1 << 30), 1..99);
-    let p = Publisher::new(GenId(1), TableId(2), node.open("publish").await.unwrap(), outbox.clone());
+    let mut p = Publisher::new(GenId(1), TableId(2), node.open("publish").await.unwrap(), outbox.clone());
+    p.errors_to = Some((fg_store::system::ERRORS, fg_model::ids::JobId(1), TableId(9), (4, 0)));
     let (out, downstream) = mpsc::channel(64);
     (Sink::new(store, p, out, Duration::from_secs(3600)), coordinator, downstream, (outbox, node))
 }
@@ -123,30 +124,39 @@ async fn part(coordinator: &Link) -> Part {
     }
 }
 
-/// A first run's reuse: nothing expanded before.
+/// A first run's reuse over table 1 at version 9: nothing expanded before.
 fn fresh() -> Reuse {
-    let lease = fg_model::lease::Lease::new(
-        fg_model::ids::JobId(1),
-        GenId(1),
-        TableId(2),
-        fg_model::lease::Work::Graph(vec![]),
-        0..1,
-    );
+    let work = fg_model::lease::Work::Graph(vec![]);
+    let mut lease = fg_model::lease::Lease::new(fg_model::ids::JobId(1), GenId(1), TableId(2), work, 0..1);
+    lease.lance = vec![(TableId(1), 9)];
     let (st, _) = crate::cell::tests::rows(&[]);
-    let (op, params) = (st.op, st.params);
-    Reuse::of(
-        &lease,
-        &Spec {
-            name: "_o".into(),
-            op,
-            params,
-            constants: vec![],
-            id_field: String::new(),
-            over: TableId(1),
-            rank: None,
-            streams: vec![],
-        },
-    )
+    Reuse::of(&lease, &spec(st.op, st.params, String::new()))
+}
+
+/// A parent failing for good after its first chunk stays `partial`, with no `done(n)`: no hit, and
+/// the lease names its fragment not expanded, so the next run calls it again.
+#[tokio::test]
+async fn partial_parent_is_not_a_hit() {
+    let (st, input) = crate::cell::tests::rows(&[(5, 0, 2)]);
+    let mut op = st.op.clone();
+    (op.exec.retries, op.exec.timeout_ms) = (1, None);
+    let slots = (Slots::over(vec![expander(1100, 1000).await.0]), 8);
+    let drivers: Vec<Box<dyn Driver>> =
+        vec![Box::new(Expand::new(spec(op, st.params, "id".into()), slots, None, fresh()))];
+    let ((sink, coordinator, _down, (outbox, _node)), (events, feed)) =
+        (sink(store()).await, mpsc::channel(8));
+    let rows = Msg::Rows { batch: input, file: FileId(5) };
+    (events.send(Ok(Event { table: TableId(1), msg: rows })).await.unwrap(), drop(events));
+    tokio::spawn(async move { drive(drivers, feed, sink, (&outbox, Duration::from_secs(5))).await });
+    let (s, mut parents, mut expanded) = (coordinator.accept().await.unwrap(), vec![], vec![]);
+    let mut last = None;
+    while last.is_none() {
+        let Some(Msg::Part(p)) = s.recv().await.unwrap() else { continue };
+        drop(s.send(Msg::Ack { seq: p.seq, ids: 0..0, blocks: 0..0, siblings: vec![] }).await);
+        (parents.extend(p.parents.iter().map(|r| r.status)), expanded.extend(p.expanded), last = p.last);
+    }
+    assert_eq!(parents, [ParentStatus::Partial(1100)], "its first chunk landed; no done(n)");
+    assert!(expanded.is_empty(), "its fragment is not expanded");
 }
 
 #[tokio::test]
@@ -154,18 +164,8 @@ async fn parents_stream_chunks_in_order_and_a_retry_rewrites_nothing_it_sent() {
     let (st, input) = crate::cell::tests::rows(&[(5, 0, 1), (5, 1, 2)]);
     let mut op = st.op.clone();
     (op.exec.retries, op.exec.timeout_ms) = (2, None);
-    let spec = Spec {
-        name: "_o".into(),
-        op,
-        params: st.params,
-        constants: vec![],
-        id_field: "id".into(),
-        over: TableId(1),
-        rank: None,
-        streams: vec![],
-    };
     let drivers: Vec<Box<dyn Driver>> = vec![Box::new(Expand::new(
-        spec,
+        spec(op, st.params, "id".into()),
         (Slots::over(vec![expander(1100, 1000).await.0]), 8),
         None,
         fresh(),

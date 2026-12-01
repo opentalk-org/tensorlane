@@ -14,8 +14,7 @@ use fg_model::record::File;
 use fg_model::wire::{Mark, Msg, Notice};
 use fg_model::{Error, Result};
 use fg_store::objstore::Store;
-use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use lance::deps::datafusion::arrow::compute::filter_record_batch;
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -319,13 +318,19 @@ pub(crate) fn feed(
                     edge.as_mut().map(|e| high(&b, &mut e.0)).transpose()?;
                     Ok((f, b))
                 });
-                let read = match (read, edge.as_mut()) {
-                    (Ok((f, b)), Some(e)) => e.1.overlay(b, &store).await.map(|b| (f, b)),
-                    (read, _) => read,
-                };
-                let ev = read.map(|(file, batch)| Event { table: t, msg: Msg::Rows { batch, file } });
-                if tx.send(ev).await.is_err() {
-                    return;
+                let mut next = Some(read); // an ordered edge's rows go as its writers pass them
+                while let Some(read) = next.take() {
+                    let read = match (read, edge.as_mut()) {
+                        (Ok((f, b)), Some(e)) => e.1.overlay(b, &store).await.map(|(b, later)| {
+                            next = later.map(|l| Ok((f, l)));
+                            (f, b)
+                        }),
+                        (read, _) => read,
+                    };
+                    let ev = read.map(|(file, batch)| Event { table: t, msg: Msg::Rows { batch, file } });
+                    if tx.send(ev).await.is_err() {
+                        return;
+                    }
                 }
             }
             let end = edge.is_none() && !followed.contains(&t);
@@ -368,10 +373,8 @@ fn high(batch: &RecordBatch, cursor: &mut Option<Pos>) -> Result<()> {
 /// The rows of `batch` above `cursor` or in a `voided` range.
 fn above(batch: &RecordBatch, cursor: &Pos, voided: &[PosRange]) -> Result<RecordBatch> {
     let Some(positions) = positions(batch)? else { return Ok(batch.clone()) };
-    let keep = BooleanArray::from_iter(
-        positions.iter().map(|p| Some(p > cursor || voided.iter().any(|r| r.contains(p)))),
-    );
-    Ok(filter_record_batch(batch, &keep)?)
+    let keep = positions.iter().map(|p| Some(p > cursor || voided.iter().any(|r| r.contains(p))));
+    Ok(filter_record_batch(batch, &BooleanArray::from_iter(keep))?)
 }
 
 #[path = "inbox.rs"]
