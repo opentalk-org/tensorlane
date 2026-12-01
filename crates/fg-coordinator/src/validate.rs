@@ -181,22 +181,11 @@ fn types(parts: &[(JobId, &Part)], stored: &Stored) -> Vec<(JobId, String)> {
                 continue;
             }
         };
+        let files: BTreeSet<&String> = p.files.iter().flat_map(|f| f.columns.iter().map(|c| &c.0)).collect();
         let before = seen.entry(p.table).or_insert_with(Schema::empty);
-        match commit::types(&[(before, Pos::default()), (&schema, Pos::default())]) {
-            Some(Fail::Type { column, first, second }) => {
-                failed.push((*job, format!("column {column} is {} and {}", first.0, second.0)))
-            }
-            _ => {
-                let mut fields: Vec<Field> = before.fields().iter().map(|f| f.as_ref().clone()).collect();
-                for f in schema.fields() {
-                    let fill = |g: &Field| commit::filled(g.data_type(), f.data_type()).expect("types agree");
-                    match fields.iter_mut().find(|g| g.name() == f.name()) {
-                        Some(g) => *g = g.clone().with_data_type(fill(g)),
-                        None => fields.push(f.as_ref().clone().with_metadata(Default::default())),
-                    }
-                }
-                *before = Schema::new(fields);
-            }
+        match fg_store::schema::merged(before, &schema, &files) {
+            Ok(merged) => *before = merged,
+            Err(why) => failed.push((*job, why)),
         }
     }
     failed

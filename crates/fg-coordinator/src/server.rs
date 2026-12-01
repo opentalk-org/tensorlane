@@ -102,20 +102,47 @@ async fn route(s: &Arc<Shared>, stream: Stream, grant: &Grant) {
 }
 
 /// The most request rows one rpc may send, in Arrow bytes, blobs aside; larger edits append
-/// through a write grant, whose rows never pass through the coordinator.
+/// through a write grant, whose rows never pass through the coordinator. A define's literal
+/// streams, so the cap is per frame there (`literal`).
 pub(crate) const REQUEST_BYTES: usize = 64 << 20;
+
+/// A frame's rows in Arrow bytes, as sliced; blobs (bound for packs) count none.
+fn bytes(b: &arrow_array::RecordBatch) -> usize {
+    let slice = |c: &arrow_array::ArrayRef| c.to_data().get_slice_memory_size().unwrap_or(usize::MAX);
+    let blob = b.schema().metadata().contains_key(fg_model::rpc::BLOBS);
+    if blob { 0 } else { b.columns().iter().map(slice).fold(0, usize::saturating_add) }
+}
+
+/// A request's rows as they arrive, each frame within `REQUEST_BYTES`.
+fn frames(stream: &Stream) -> crate::literal::Frames<'_> {
+    let over = || Error::Invalid(format!("a frame of rows over {} MiB", REQUEST_BYTES >> 20));
+    Box::pin(futures::stream::unfold(Some(stream), move |stream| async move {
+        let frame = match stream?.recv().await {
+            Ok(Some(Msg::Batch(b))) if bytes(&b) > REQUEST_BYTES => Err(over()),
+            Ok(Some(Msg::Batch(b))) => return Some((Ok(b), stream)),
+            Ok(Some(Msg::Mark(Mark::End)) | None) => return None,
+            Ok(Some(_)) => Err(Error::Invalid("request rows are Batch messages".into())),
+            Err(e) => Err(e),
+        };
+        Some((frame, None))
+    }))
+}
 
 async fn rpc(s: &Arc<Shared>, stream: Stream, grant: &Grant) {
     let Ok(Some(Msg::Rpc(rpc))) = stream.recv().await else {
         return stream.fail("an rpc stream starts with Rpc").await;
     };
-    let (mut rows, mut bytes) = (vec![], 0);
+    if let fg_model::rpc::Rpc::Define { table, options } = &rpc {
+        let defined = crate::literal::define(s, table, options, frames(&stream)).await;
+        let answer = defined.map(|()| crate::ControlAnswer { reply: Reply::Done, rows: vec![] });
+        return answered(&stream, answer.map_err(Into::into)).await;
+    }
+    let (mut rows, mut total) = (vec![], 0);
     loop {
         match stream.recv().await {
             Ok(Some(Msg::Batch(b))) => {
-                let blob = b.schema().metadata().contains_key(fg_model::rpc::BLOBS); // to packs
-                bytes += if blob { 0 } else { b.get_array_memory_size() };
-                if bytes > REQUEST_BYTES {
+                total += bytes(&b);
+                if total > REQUEST_BYTES {
                     let why =
                         format!("rows over {} MiB: append them with a write grant", REQUEST_BYTES >> 20);
                     return stream.fail(&why).await;
@@ -138,7 +165,11 @@ async fn rpc(s: &Arc<Shared>, stream: Stream, grant: &Grant) {
         return;
     }
     let answer: futures::future::BoxFuture<_> = Box::pin(crate::system::control(s, rpc, rows));
-    let answer = answer.await;
+    answered(&stream, answer.await).await
+}
+
+/// Sends a control request's answer, or its failure, and closes the stream.
+async fn answered(stream: &Stream, answer: crate::control::Answer) {
     let sent = async {
         match answer {
             Ok(a) => {

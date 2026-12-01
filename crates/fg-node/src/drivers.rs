@@ -3,15 +3,18 @@
 
 use crate::cell::ADDR;
 use crate::engine::{Driver, Event, InputSpec, Lease, Node, Sink};
+use crate::env::{EnvSpec, Held, Launch};
+use crate::host::Host;
+use crate::procs::{Slots, Start};
 use crate::spill::Spill;
 use crate::stored::{LazyView, Pending};
 use crate::zset::df;
 use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, StringArray, cast::AsArray, types::UInt64Type};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use fg_logic::ir::{LeaseIr, Name};
+use fg_logic::ir::{LeaseIr, Name, OpSpec};
 use fg_model::ids::{FileId, Pos, PosRange, TableId};
 use fg_model::record::{File, Recipe};
-use fg_model::wire::Msg;
+use fg_model::wire::{Env, Msg};
 use fg_model::{Error, Result};
 use fg_store::objstore::Store;
 use futures::StreamExt;
@@ -288,11 +291,53 @@ pub(crate) async fn slots(
     if let Err(refused) = node.host.guard.admit(&op.name, &op.op_key) {
         return refusing(refused.to_string()).await;
     }
-    let slots = node.worker_slots(lease, op, n).await?.op(&op.name);
+    let slots = worker_slots(node, lease, op, n).await?.op(&op.name);
     if let Some(init) = crate::stamp::init(op)? {
         slots.instance(init.instance, init);
     }
     Ok(slots)
+}
+
+/// `n` worker slots for `op` under the lease's env (and rank, `ranks`): processes started as
+/// `Host::launch` says, at most `concurrency` × 4 open calls each, a `TMPDIR` per call, new calls
+/// held while the node is over its budget, and a lost worker replaced. They start while the lease
+/// reads its input, but a worker env is built at the first call, so a stage that only hits builds
+/// none.
+async fn worker_slots(node: &Node, lease: &Lease, op: &OpSpec, n: usize) -> Result<Slots<'static>> {
+    let def = crate::env::select(&lease.env.workers, &op.name)?;
+    let lazy = !matches!(EnvSpec::parse(def.and_then(|d| d.env.as_deref()))?, EnvSpec::Client);
+    let name = def.map(|d| d.name.clone()).or_else(|| op.exec.profile.as_ref().map(|_| op.name.clone()));
+    let (host, client, ranks) = (node.host.clone(), node.procs.interpreter(&op.lang), ranks(&lease.region));
+    let env = (node.store.clone(), lease.env.clone(), op.clone(), client, ranks);
+    let at: Arc<Launched> = Arc::new((host.clone(), env, tokio::sync::OnceCell::new()));
+    if !lazy {
+        launched(&at).await?;
+    }
+    let (procs, lang) = (node.procs.clone(), op.lang.clone());
+    let start: Start = Box::new(move || {
+        let (procs, lang, at) = (procs.clone(), lang.clone(), at.clone());
+        Box::pin(async move { procs.take_in(&lang, &launched(&at).await?).await })
+    });
+    let new = if lazy { Slots::lazy } else { Slots::starting };
+    let slots = new(n.max(1), start).depth(op.exec.concurrency.max(1) * 4);
+    let slots = slots.blobs(node.store.clone(), node.puts.clone()).tmp(host.tmp.clone());
+    Ok(slots.gate(host.gate.clone()).scaled(node.procs.shared.clone(), name))
+}
+
+/// A stage's `Host::launch` arguments and, once it ran, its launch and the env it holds.
+type Launched = (
+    Arc<Host>,
+    (Store, Env, OpSpec, String, Vec<(String, String)>),
+    tokio::sync::OnceCell<(Launch, Vec<Held>)>,
+);
+
+async fn launched((host, (store, env, op, client, ranks), once): &Launched) -> Result<Launch> {
+    let launch = || async {
+        let (mut launch, held) = host.launch(store, env, op, client).await?;
+        launch.vars.extend(ranks.iter().cloned());
+        Ok::<_, Error>((launch, held))
+    };
+    Ok(once.get_or_try_init(launch).await?.0.clone())
 }
 
 /// Slots with no process whose calls fail as `PermissionDenied: why`.

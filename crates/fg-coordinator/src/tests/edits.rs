@@ -14,6 +14,11 @@ fn rows(ids: &[&str], columns: &[(&str, &[i64])]) -> RecordBatch {
     RecordBatch::try_from_iter([("_id", id)].into_iter().chain(cols)).unwrap()
 }
 
+/// Defines `table` as the literal `rows`, sent as one frame.
+async fn define(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()> {
+    crate::literal::sync(cx, table, Box::pin(futures::stream::iter([Ok(rows.clone())]))).await.map(drop)
+}
+
 /// An update's row: the values it sets, with no system column (those are reserved).
 fn set(columns: &[(&str, &[i64])]) -> RecordBatch {
     let cols = columns.iter().map(|(n, v)| (*n, Arc::new(Int64Array::from(v.to_vec())) as ArrayRef));
@@ -204,32 +209,6 @@ async fn a_define_that_raises_leaves_no_table() {
     let names: Vec<String> = c.0.catalog.tables().await.unwrap().into_iter().map(|t| t.name).collect();
     assert!(!names.contains(&"s".to_owned()), "the refused define left no table: {names:?}");
     assert!(names.contains(&"e".to_owned()), "{names:?}");
-}
-
-#[tokio::test]
-async fn literal_sync_holds_only_the_old_rows_the_literal_covers() {
-    // R1-6: literal sync read the whole table into memory to compare it with the literal.
-    let old_batch = |from: usize| {
-        let ids: Vec<String> = (from..from + 4).map(|i| format!("r{i}")).collect();
-        let x: Vec<i64> = (from..from + 4).map(|i| i as i64).collect();
-        let addr: Vec<u64> = (from..from + 4).map(|i| (1 << 32) | i as u64).collect();
-        let (id, x): (ArrayRef, ArrayRef) = (Arc::new(StringArray::from(ids)), Arc::new(Int64Array::from(x)));
-        let addr: ArrayRef = Arc::new(arrow_array::UInt64Array::from(addr));
-        Ok(RecordBatch::try_from_iter([("_id", id), ("x", x), ("_rowaddr", addr)]).unwrap())
-    };
-    let table = || futures::StreamExt::boxed(futures::stream::iter([0, 4, 8].map(old_batch)));
-    let literal = |n: usize, changed: Option<usize>| {
-        let ids: Vec<String> = (0..n).map(|i| format!("r{i}")).collect();
-        let x: Vec<i64> = (0..n).map(|i| if Some(i) == changed { -1 } else { i as i64 }).collect();
-        rows(&ids.iter().map(String::as_str).collect::<Vec<_>>(), &[("x", &x)])
-    };
-    let (k, kept, beyond) = suffix(table(), &literal(6, Some(2))).await.unwrap().unwrap();
-    assert_eq!((k, kept.num_rows()), (2, 4), "rows 2..6 of the table are held, for the re-insert");
-    let beyond: Vec<u32> = beyond.iter().map(|a| a.offset()).collect();
-    assert_eq!(beyond, [6, 7, 8, 9, 10, 11], "the rest are only addresses, to delete");
-    assert!(suffix(table(), &literal(12, None)).await.unwrap().is_none(), "unchanged: no version");
-    let (k, kept, beyond) = suffix(table(), &literal(14, None)).await.unwrap().unwrap();
-    assert_eq!((k, kept.num_rows(), beyond.len()), (12, 0, 0), "a longer literal appends");
 }
 
 #[tokio::test]

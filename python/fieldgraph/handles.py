@@ -210,7 +210,7 @@ class Actor:
                     self._name, graph, method, row, self._idle, blobs, workers
                 )
                 self._sent.append(Future(self._project, reply, method))
-                self._idle_after(self._sent[-1])
+                self._idle_after()
                 return self._sent[-1]
 
         return call
@@ -242,9 +242,8 @@ class Actor:
             self._project._rt.actor_stop(self._name)
             self._sent = []
 
-    def _idle_after(self, last: "Future") -> None:
-        """Stops the actor `idle` seconds after its last call is answered, if no call came
-        meanwhile. One thread waits for the last call sent, whatever the number of calls."""
+    def _idle_after(self) -> None:
+        """Stops the actor `idle` s after its last call is answered (one waiting thread)."""
         if self._timer is not None:
             self._timer.cancel()
         if self._idle is None or self._watching:
@@ -253,7 +252,7 @@ class Actor:
 
         def check(last: "Future") -> None:
             with self._lock:
-                if self._sent and self._sent[-1] is last and not self._unsaved():
+                if self._sent[-1:] == [last] and not self._unsaved():
                     self._stop()
 
         def answered() -> None:
@@ -263,13 +262,10 @@ class Actor:
                 with contextlib.suppress(Exception):  # a raised call is answered too
                     last is None or last.result()
                 with self._lock:
-                    if not self._sent or self._sent[-1] is last:
-                        self._watching = False
-                        if last is not None:
-                            self._timer = threading.Timer(self._idle, check, (last,))
-                            self._timer.daemon = True
-                            self._timer.start()
-                        return
+                    if self._sent[-1:] in ([], [last]):  # no call came meanwhile
+                        self._watching, self._timer = False, threading.Timer(self._idle, check, (last,))
+                        self._timer.daemon = True
+                        return self._timer.start()
 
         threading.Thread(target=answered, daemon=True).start()
 

@@ -331,6 +331,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 
 `crates/fg-store/src/tests/system.rs` — **155 lines**
 - `system_provider_rows_from_catalog` — `fg.versions` (a cell-only version counts its cell rows), `fg.tables` (kind, op; columns = visible data columns then current recipes, no `_` columns) `fg.recipes` and `fg.jobs` (targets, inputs) rows derive from catalog records.
+- `a_dataset_has_its_full_schema_before_any_row` — `fg.errors` over a table with only `_id` stored has every column of its schema, NULL, so a view over it plans before any row.
 
 `crates/fg-coordinator/src/tests/indexes.rs` — **32 lines**
 - `table_options_persist_until_overridden` — `doc=` and `disk_cache=` stay on the table row when a later `p.table(name)` passes neither, and change when it passes one.
@@ -845,6 +846,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `arm_void_resolves_to_addresses` — the void "prefix P, last element k" maps to row addresses.
 - `zset_weights_through_linear_ops_and_aggregates` — table: filter, project, `UNION ALL` and fixed-side joins pass weights; COUNT, SUM, AVG and VAR apply ±1; an update is −old/+new; a group at weight 0 becomes a delete; each touched group is one upsert per chunk; an all-null column (a computed column with no cell yet) reads as its declared type.
 - `min_max_recompute_only_when_the_extreme_goes` — a −1 of a non-extreme row keeps the running value; a −1 of the extreme recomputes that group alone from stored rows plus the live tail.
+- `a_view_of_fixed_sides_alone_runs_whole` — a view with no live input runs its SQL once at the end over the fixed sides (not the empty tables it planned on), each row at `[block, i]`.
 
 ## MVP 4 — Continuous
 
@@ -888,7 +890,7 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 - `dead_rank_restarts_the_whole_group` — killing one rank (on another node in cluster mode) restarts all N after the last group link, with a fresh `PEERS`; all ranks draw from the group's seed.
 - `more_ranks_than_rows_still_gives_rank_zero_a_row` — and `Table.result` is rank 0's return.
 
-`tests/test_actors.py` — **306 lines**
+`tests/test_actors.py` — **310 lines**
 - `actor_is_lazy` — `p.actor` starts nothing until the first call. Conformance "Actor laziness".
 - `actor_name_of_another_table_is_refused` — and so is a second local handle with that name.
 - `calls_run_in_order_and_futures_decode` — replies decode with blobs as `Path`s; a raised method re-raises its type or `RuntimeError`, and the state stays; `result(timeout)` raises `TimeoutError` and the call continues.

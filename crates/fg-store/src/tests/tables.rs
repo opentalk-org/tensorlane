@@ -287,3 +287,24 @@ async fn a_list_of_only_empty_lists_takes_the_type_seen_elsewhere() -> Result<()
     assert_eq!(shown, ["[]", "[1]", "[]"], "no [] became null");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_small_data_file_is_read_with_one_whole_get() -> Result<()> {
+    let e = Env::new().await;
+    let ids: Vec<String> = (0..4000).map(|i| format!("key-{i:06}")).collect();
+    let pos: Vec<Vec<i64>> = (0..4000).map(|i| vec![1, i]).collect();
+    let pos: Vec<&[i64]> = pos.iter().map(Vec::as_slice).collect();
+    e.put(16, &ids.iter().map(String::as_str).collect::<Vec<_>>(), &pos).await?;
+    let h = e.2.head_row(e.3).await?.unwrap();
+    let (files, recipes) = (e.2.files(e.3, h.version).await?, e.2.recipes(e.3).await?);
+    assert!(files.iter().any(|f| f.id == FileId(16) && f.size > 64 << 10 && f.size <= 1 << 20));
+    let fresh = Store::new(Arc::new(e.0.faults.clone()), &e.0.url)?; // nothing cached, as a new process
+    e.0.faults.take_requests();
+    let keeps = Default::default();
+    let rows = fragment_rows(&fresh, e.3, h.lance, FileId(16), files, (recipes, &keeps), None);
+    let n: usize = rows.await?.try_collect::<Vec<RecordBatch>>().await?.iter().map(|b| b.num_rows()).sum();
+    let data = |r: &fg_testkit::Request| r.op == fg_testkit::Op::Get && r.path.ends_with("data/f16.lance");
+    let gets = e.0.faults.take_requests().iter().filter(|r| data(r)).count();
+    assert_eq!((n, gets), (4000, 1), "one whole GET serves every range Lance reads");
+    Ok(())
+}

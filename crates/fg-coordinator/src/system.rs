@@ -336,13 +336,11 @@ impl Shared {
     }
 }
 
-/// Serves a control request; an edit (define, append, update, delete) may leave its table worth
-/// compacting, as a round may.
+/// Serves a control request; an edit (append, update, delete; a define itself) may leave its
+/// table worth compacting, as a round may.
 pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, rows: Vec<RecordBatch>) -> crate::control::Answer {
     let edited = match &rpc {
-        Rpc::Define { table, .. } | Rpc::Update { table, .. } | Rpc::Delete { table, .. } => {
-            Some(table.clone())
-        }
+        Rpc::Update { table, .. } | Rpc::Delete { table, .. } => Some(table.clone()),
         Rpc::Append { table } if !rows.is_empty() => Some(table.clone()),
         _ => None,
     };

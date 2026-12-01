@@ -58,6 +58,7 @@ pub(crate) struct Slots<'a> {
     _borrow: PhantomData<&'a ()>,
 }
 
+#[derive(Default)]
 struct Slot {
     link: Option<Arc<Link>>,
     worker: Option<Worker>,
@@ -68,12 +69,13 @@ struct Slot {
     held: Arc<Mutex<BTreeSet<Key>>>,
     /// Its worker while it starts (`Slots::starting`): the first call waits for it.
     starting: Option<tokio::task::JoinHandle<Result<Worker>>>,
+    lazy: bool, // its worker starts at its first call (`Slots::lazy`)
 }
 
 impl Slot {
     fn new(link: Option<Arc<Link>>, worker: Option<Worker>) -> Slot {
         let link = link.or_else(|| worker.as_ref().map(|w| w.link.clone()));
-        Slot { link, worker, lost: Arc::default(), down: false, held: Arc::default(), starting: None }
+        Slot { link, worker, ..Slot::default() }
     }
 }
 
@@ -90,6 +92,11 @@ impl<'a> Slots<'a> {
         let slot = |_| Slot { starting: Some(tokio::spawn(start())), ..Slot::new(None, None) };
         let slots: Vec<Slot> = (0..n).map(slot).collect();
         Slots::of(slots.into_iter(), Some(start))
+    }
+
+    /// `n` slots whose workers start at their first call, so a stage that only hits starts none.
+    pub(crate) fn lazy(n: usize, start: Start) -> Slots<'a> {
+        Slots::of((0..n).map(|_| Slot { lazy: true, ..Slot::default() }), Some(start))
     }
 
     /// Slots over worker links with no process: test fakes, and `drivers::refusing`.
@@ -227,6 +234,9 @@ impl<'a> Slots<'a> {
         let (link, lost, tag, held) = {
             let cell = self.slot(i);
             let mut slot = cell.1.lock().await;
+            if std::mem::take(&mut slot.lazy) {
+                slot.starting = self.spawn.as_ref().map(|s| tokio::spawn(s()));
+            }
             if let Some(started) = slot.starting.take() {
                 let started = started.await.map_err(|e| Error::Failed(format!("worker start: {e}")));
                 match started.and_then(|w| w) {

@@ -100,22 +100,16 @@ fn quote(n: &str) -> String {
     format!("\"{}\"", n.replace('"', "\"\""))
 }
 
-pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, mut batches: Vec<RecordBatch>) -> Answer {
+pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>) -> Answer {
     let cx = crate::edits::Ctx { store: &s.store, catalog: &s.catalog, blocks: &s.blocks };
-    // A define checks its literal before it writes anything: one that raises leaves no table.
-    if let Rpc::Define { .. } = &rpc {
-        batches = vec![crate::rows::literal(&crate::rows::edit_rows(s, batches).await?)?];
-    }
-    if let Rpc::Define { table, options } | Rpc::Declare { table, options } = &rpc {
+    if let Rpc::Declare { table, options } = &rpc {
         s.place(table, options.store.as_deref()).await?;
         s.table_options(table, options, &batches).await?;
     }
     match rpc {
-        Rpc::Define { table, .. } => {
-            let t = s.catalog.table(&table, TableKind::Editable).await?;
-            let _lock = s.locks.lock([t]).await;
-            crate::edits::define(&cx, &table, &batches[0]).await?;
-            s.edited(t).await;
+        Rpc::Define { table, options } => {
+            let frames = futures::stream::iter(batches.into_iter().map(Ok));
+            crate::literal::define(s, &table, &options, Box::pin(frames)).await?;
             rows(vec![])
         }
         Rpc::Append { table } if batches.is_empty() => reply(Reply::Write(s.write_grant(&table).await?)),

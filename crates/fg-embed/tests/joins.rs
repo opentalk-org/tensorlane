@@ -65,7 +65,8 @@ async fn fixed_side_join_spills_to_a_node_run() {
     let job = p.run(&g).await.unwrap();
     assert_eq!(p.wait(&job).await.unwrap(), JobState::Succeeded);
     let got = "SELECT concat(_id, ':', CAST(name AS VARCHAR)) FROM joined ORDER BY _pos";
-    let want = "SELECT concat(e._id, ':', CAST(n.x AS VARCHAR)) FROM src e \
+    // A table writer's copy qualifies `_id` by its source (`src/e0`).
+    let want = "SELECT concat('src/', e._id, ':', CAST(n.x AS VARCHAR)) FROM src e \
                 JOIN names n ON n._id = concat('k', e.x) ORDER BY e._pos";
     let got = texts(&p, got).await;
     assert_eq!(got.len(), 1000);
@@ -84,15 +85,24 @@ async fn live_join_waits_for_both_sides() {
     write(&p, &mut g, "l", "a").await;
     write(&p, &mut g, "r", "b").await;
     g.view("j", "SELECT l._id, l.x + r.x AS s FROM l JOIN r ON l._id = r._id");
-    // While r's rows cannot commit, no row of j can either: an l row alone is never emitted.
-    p.links().inject("publish/r/", Fault::Hold);
+    // While r's rows cannot commit, no row of j can either: an l row alone is never emitted. Parts
+    // go out on `publish/<gen>/<table id>`: hold them all, then only r's.
+    let r = texts(&p, "SELECT CAST(_id AS VARCHAR) FROM fg.tables WHERE name = 'r'").await.remove(0);
+    let links = p.links();
+    links.inject("publish/", Fault::Hold);
     let job = p.run(&g).await.unwrap();
-    eventually(DEADLINE, async || p.links().held("publish/r/") > 0).await;
-    assert_eq!(texts(&p, "SELECT CAST(count(*) AS VARCHAR) FROM l").await, ["4"]);
+    let of_r = |links: &fg_link::Faults| {
+        links.held_on("publish/").into_iter().find(|s| s.ends_with(&format!("/{r}")))
+    };
+    eventually(DEADLINE, async || of_r(&links).is_some()).await;
+    let held = of_r(&links).unwrap();
+    links.inject(&held, Fault::Hold);
+    links.clear("publish/");
+    eventually(DEADLINE, async || texts(&p, "SELECT CAST(count(*) AS VARCHAR) FROM l").await == ["4"]).await;
     assert_eq!(texts(&p, "SELECT CAST(count(*) AS VARCHAR) FROM j").await, ["0"]);
-    p.links().clear("publish/r/");
+    links.clear(&held);
     assert_eq!(p.wait(&job).await.unwrap(), JobState::Succeeded);
     // Matched rows only, in the order of l.
     let got = texts(&p, "SELECT concat(_id, '=', CAST(s AS VARCHAR)) FROM j ORDER BY _pos").await;
-    assert_eq!(got, ["2=13", "4=14"]);
+    assert_eq!(got, ["a/2=13", "a/4=14"]);
 }

@@ -18,6 +18,7 @@ use lance::deps::datafusion::prelude::SessionContext;
 use lance::deps::datafusion::sql::sqlparser::dialect::GenericDialect;
 use lance::deps::datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ViewClass {
@@ -185,6 +186,31 @@ pub(crate) fn with_pos(plan: LogicalPlan) -> Result<LogicalPlan> {
     expr.extend(pos.into_iter().map(Expr::Column));
     let p = Projection::try_new(expr, p.input).map_err(|e| Error::Invalid(e.to_string()))?;
     Ok(LogicalPlan::Projection(p))
+}
+
+/// A provider planning does not inline (a DataFrame view is), so a plan over it scans the dataset
+/// by its name.
+#[derive(Debug)]
+pub(crate) struct Opaque(pub(crate) Arc<dyn lance::deps::datafusion::catalog::TableProvider>);
+
+#[async_trait::async_trait]
+impl lance::deps::datafusion::catalog::TableProvider for Opaque {
+    fn schema(&self) -> arrow_schema::SchemaRef {
+        self.0.schema()
+    }
+    fn table_type(&self) -> lance::deps::datafusion::datasource::TableType {
+        lance::deps::datafusion::datasource::TableType::Base
+    }
+    async fn scan(
+        &self,
+        state: &dyn lance::deps::datafusion::catalog::Session,
+        columns: Option<&Vec<usize>>,
+        filters: &[lance::deps::datafusion::prelude::Expr],
+        limit: Option<usize>,
+    ) -> lance::deps::datafusion::error::Result<Arc<dyn lance::deps::datafusion::physical_plan::ExecutionPlan>>
+    {
+        self.0.scan(state, columns, filters, limit).await
+    }
 }
 
 /// Whether view `name`'s SQL reads `name` itself, at any version: a cycle a definition makes on its

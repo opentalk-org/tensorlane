@@ -312,10 +312,18 @@ pub struct Reinsert {
     pub index: Vec<String>,
 }
 
-/// Returns the written files: the fragment, then one cell run per carried column. The carried
-/// cells are read in one parallel step, only the entries carried; the fragment and the runs are
-/// then written in parallel.
+/// Returns the written files: the fragment, then one cell run per carried column.
 pub async fn reinsert(store: &Store, catalog: &Catalog, e: Reinsert) -> Result<Vec<FileRef>> {
+    let (t, delete) = (e.table, e.delete.clone());
+    let written = reinsert_files(store, catalog, e).await?;
+    let change = Change { table: t, files: written.clone(), deletes: delete, job: None };
+    commit(store, catalog, &[change]).await?;
+    Ok(written)
+}
+
+/// `reinsert`'s files, uncommitted. The carried cells are read in one parallel step, only the
+/// entries carried; the fragment and the runs are then written in parallel.
+pub async fn reinsert_files(store: &Store, catalog: &Catalog, e: Reinsert) -> Result<Vec<FileRef>> {
     let t = e.table;
     let mut ids = e.ids.clone().map(FileId);
     let mut next = || ids.next().ok_or_else(|| Error::Invalid("re-insert: out of file ids".into()));
@@ -359,8 +367,5 @@ pub async fn reinsert(store: &Store, catalog: &Catalog, e: Reinsert) -> Result<V
     }
     let (data, runs) =
         futures::try_join!(write_indexed(store, t, fragment, &e.rows, &e.index), try_join_all(writes))?;
-    let written: Vec<FileRef> = std::iter::once(data).chain(runs).collect();
-    let change = Change { table: t, files: written.clone(), deletes: e.delete, job: None };
-    commit(store, catalog, &[change]).await?;
-    Ok(written)
+    Ok(std::iter::once(data).chain(runs).collect())
 }

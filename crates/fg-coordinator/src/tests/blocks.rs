@@ -131,8 +131,8 @@ async fn an_edit_round_carries_the_unrecorded_project_edits() {
     defer(&c.0, vec![(PROJECT, E::Token(token))]).await.unwrap(); // as a define's client packs
     let id: arrow_array::ArrayRef = std::sync::Arc::new(arrow_array::StringArray::from(vec!["a"]));
     let rows = arrow_array::RecordBatch::try_from_iter([("_id", id)]).unwrap();
-    let cx = crate::edits::Ctx { store: &c.0.store, catalog: &c.0.catalog, blocks: &c.0.blocks };
-    crate::edits::define(&cx, "t", &rows).await.unwrap();
+    let frames = Box::pin(futures::stream::iter([Ok(rows)]));
+    crate::literal::define(&c.0, "t", &Default::default(), frames).await.unwrap();
     flush(&c.0).await.unwrap();
     assert_eq!(std::fs::read_dir(&log).map_or(0, |d| d.count()), 0, "the define's manifest holds them");
 }

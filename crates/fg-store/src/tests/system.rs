@@ -152,4 +152,13 @@ async fn a_dataset_has_its_full_schema_before_any_row() {
     let rows =
         ctx.read_table(errors).unwrap().select_columns(&["_id", "message"]).unwrap().collect().await.unwrap();
     assert_eq!(rows.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+    // Planning keeps the scan by its name (a view's node plans read it so), not an inlined `?table?`.
+    let stored = Arc::new(
+        MemTable::try_new(Arc::new(Schema::new(vec![Field::new("_id", DataType::Utf8, true)])), vec![vec![]])
+            .unwrap(),
+    );
+    ctx.register_table("e", full(ERRORS, stored).unwrap()).unwrap();
+    let plan = ctx.state().create_logical_plan("SELECT message FROM e").await.unwrap();
+    let plan = format!("{}", ctx.state().optimize(&plan).unwrap().display_indent());
+    assert!(plan.contains("TableScan: e") && !plan.contains("?table?"), "{plan}");
 }

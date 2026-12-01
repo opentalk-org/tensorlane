@@ -25,6 +25,7 @@ mod indexes;
 pub mod intake;
 pub mod jobs;
 mod leases;
+mod literal;
 mod metrics;
 mod options;
 mod placement;

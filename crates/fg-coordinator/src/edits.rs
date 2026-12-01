@@ -1,6 +1,6 @@
-//! Edits of editable tables: define (a literal, synced on redefinition), append, update and
-//! delete. They are the coordinator's own writes, one version each, made under the table's commit
-//! lock (the caller holds it).
+//! Edits of editable tables: append, update and delete (a define is `literal`). They are the
+//! coordinator's own writes, one version each, made under the table's commit lock (the caller
+//! holds it).
 //!
 //! - New rows get `_pos = [block, i]` from a fresh block of the table, so they sort after older
 //!   rows. An update keeps the row's `_pos`.
@@ -8,16 +8,15 @@
 //!   re-insert it into a new fragment through `fg_store::tables::reinsert`. The re-insert carries
 //!   each cell whose recipe's argument columns did not change; other cells are dropped, so a stale
 //!   in-flight cell lands on the deleted address and is never visible.
-//! - Literal sync keeps the supplied order: it deletes and re-inserts the suffix from the first
-//!   row that differs. An unchanged literal, and an edit naming a missing `_id`, make no version.
+//! - Literal sync (`literal`) keeps the supplied order: it deletes and re-inserts the suffix from
+//!   the first row that differs. An edit naming a missing `_id` makes no version.
 //! - Rows are found through the `_id` key map, one page per run, and only they are read; a delete
-//!   reads none, needing only their addresses. Literal sync streams the table in `_pos` order
-//!   against the literal, holding no more old rows than the literal has (`suffix`).
+//!   reads none, needing only their addresses.
 
 use crate::blocks::{Blocks, IdGrant};
 use arrow_array::cast::AsArray;
 use arrow_array::{ListArray, RecordBatch, UInt32Array};
-use arrow_schema::{Field, Schema};
+use arrow_schema::Schema;
 use fg_model::ids::{FileId, GenId, Pos, RowAddr, TableId};
 use fg_model::record::TableKind;
 use fg_model::rpc::WriteGrant;
@@ -26,8 +25,7 @@ use fg_store::catalog::{Advance, Catalog, RoundRecord};
 use fg_store::objstore::Store;
 use fg_store::reconcile::CatalogEdit;
 use fg_store::tables::{self, Carry, Change, Reinsert};
-use futures::TryStreamExt;
-use lance::deps::datafusion::arrow::compute::{concat_batches, take_record_batch};
+use lance::deps::datafusion::arrow::compute::take_record_batch;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -53,7 +51,7 @@ async fn read(cx: &Ctx<'_>, t: TableId, ids: &[&str]) -> Result<RecordBatch> {
     Ok(take_record_batch(&all, &UInt32Array::from(order))?)
 }
 
-fn addrs(rows: &RecordBatch) -> Vec<RowAddr> {
+pub(crate) fn addrs(rows: &RecordBatch) -> Vec<RowAddr> {
     let Some(a) = rows.column_by_name("_rowaddr") else { return vec![] };
     let a = a.as_primitive::<arrow_array::types::UInt64Type>();
     a.values().iter().map(|a| RowAddr::new(FileId(a >> 32), *a as u32)).collect()
@@ -76,9 +74,10 @@ async fn write(
 ) -> Result<()> {
     let new = match new.num_rows() {
         0 => new,
-        _ => {
-            conform(stamped(new, block)?, fg_store::schema::fragment_schema(cx.store, cx.catalog, t).await?)?
-        }
+        _ => conform(
+            stamped(new, block, 0)?,
+            fg_store::schema::fragment_schema(cx.store, cx.catalog, t).await?,
+        )?,
     };
     let (delete, head) = ([addrs(old), gone].concat(), cx.catalog.head(t).await?);
     if new.num_rows() == 0 || head.is_none() {
@@ -130,89 +129,9 @@ pub async fn drop_column(cx: &Ctx<'_>, table: &str, column: &str) -> Result<()> 
     cx.catalog.commit(&RoundRecord { advances: vec![advance], ..Default::default() }).await
 }
 
-/// Defines `table` as the literal `rows`, or syncs it to them.
-pub async fn define(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()> {
-    let t = cx.catalog.table(table, TableKind::Editable).await?;
-    let rows = match rows.num_rows() {
-        0 => rows.clone(), // every row goes
-        _ => keyed(rows)?,
-    };
-    if rows.num_rows() > 0 {
-        let stored = fg_store::schema::fragment_schema(cx.store, cx.catalog, t).await?;
-        let gone = |f: &&Arc<Field>| user(f.name()) && rows.column_by_name(f.name()).is_none();
-        let fields = stored.iter().flat_map(|s| s.fields().iter());
-        let gone: Vec<String> = fields.filter(gone).map(|f| f.name().clone()).collect();
-        for column in &gone {
-            drop_column(cx, table, column).await?; // the table follows the literal's columns
-        }
-    }
-    let rows = match rows.num_rows() {
-        0 => rows,
-        _ => crate::validate::typed(cx, (t, table), &rows).await?,
-    };
-    let Some(old) = Box::pin(ordered(cx, t)).await? else {
-        return match rows.num_rows() {
-            0 => Ok(()),
-            _ => {
-                let block = cx.blocks.block(t).await?;
-                write(cx, t, (&rows.slice(0, 0), vec![]), (positioned(&rows, block)?, block)).await
-            }
-        };
-    };
-    let Some((k, old, beyond)) = suffix(old, &rows).await? else { return Ok(()) };
-    let block = cx.blocks.block(t).await?;
-    let new = match rows.num_rows() {
-        0 => rows,
-        n => positioned(&rows.slice(k, n - k), block)?,
-    };
-    write(cx, t, (&old, beyond), (new, block)).await
-}
-
-/// Where literal sync starts: the first row `k` at which the table, read in `_pos` order, and the
-/// literal `new` differ; the old rows from `k` the literal also covers (a re-insert may carry
-/// their cells); and the addresses of the old rows past the literal's end. `None` when they are
-/// equal. It holds at most as many old rows as the literal has, whatever the table's size.
-pub(crate) async fn suffix(
-    mut old: futures::stream::BoxStream<'static, Result<RecordBatch>>,
-    new: &RecordBatch,
-) -> Result<Option<(usize, RecordBatch, Vec<RowAddr>)>> {
-    let n = new.num_rows();
-    let (mut seen, mut k, mut kept, mut beyond) = (0, None, vec![], vec![]);
-    let mut schema = None;
-    while let Some(b) = old.try_next().await? {
-        let len = b.num_rows();
-        schema.get_or_insert_with(|| b.schema());
-        let from = match k {
-            Some(_) => 0,
-            None => {
-                let cover = n.saturating_sub(seen).min(len);
-                let differs = first_difference(&b.slice(0, cover), &new.slice(seen.min(n), cover));
-                match differs.or((cover < len).then_some(cover)) {
-                    Some(d) => {
-                        k = Some(seen + d);
-                        d
-                    }
-                    None => len,
-                }
-            }
-        };
-        let covered = n.saturating_sub(seen).clamp(from, len);
-        kept.push(b.slice(from, covered - from));
-        beyond.extend(addrs(&b.slice(covered, len - covered)));
-        seen += len;
-    }
-    let k = match k {
-        Some(k) => k,
-        None if seen < n => seen,
-        None => return Ok(None),
-    };
-    let schema = schema.unwrap_or_else(|| Arc::new(Schema::empty()));
-    Ok(Some((k, concat_batches(&schema, &kept)?, beyond)))
-}
-
 /// The stored rows of `t` in `_pos` order, a batch at a time, with their addresses; `None` before
 /// its first version.
-async fn ordered(
+pub(crate) async fn ordered(
     cx: &Ctx<'_>,
     t: TableId,
 ) -> Result<Option<futures::stream::BoxStream<'static, Result<RecordBatch>>>> {
@@ -234,7 +153,7 @@ pub async fn append(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()>
     let t = editable(cx.catalog, table).await?;
     let rows = &crate::validate::typed(cx, (t, table), &keyed(rows)?).await?;
     let block = cx.blocks.block(t).await?;
-    let new = positioned(rows, block)?;
+    let new = positioned(rows, block, 0)?;
     let old = read(cx, t, &ids(rows)?).await?;
     if let Some(id) = ids(&old)?.first() {
         return Err(Error::Invalid(format!("_id {id:?} is stored already: update or delete it")));
@@ -263,7 +182,7 @@ pub async fn update(cx: &Ctx<'_>, table: &str, id: &str, row: &RecordBatch) -> R
 }
 
 /// Commits an edit as a round of its own.
-async fn commit(cx: &Ctx<'_>, change: Change) -> Result<()> {
+pub(crate) async fn commit(cx: &Ctx<'_>, change: Change) -> Result<()> {
     let t = [change.table].into();
     crate::blocks::commit_round(cx.store, cx.catalog, cx.blocks, &[change], Default::default(), &t)
         .await

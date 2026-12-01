@@ -136,15 +136,6 @@ pub(crate) fn ids(rows: &RecordBatch) -> Result<Vec<&str>> {
     col.iter().map(|v| v.ok_or_else(|| Error::Invalid("_id is null".into()))).collect()
 }
 
-/// A define's literal, keyed and checked, before anything is written.
-pub fn literal(rows: &RecordBatch) -> Result<RecordBatch> {
-    let rows = keyed(rows)?;
-    if rows.num_rows() > 0 {
-        positioned(&rows, 0)?;
-    }
-    Ok(rows)
-}
-
 /// `rows` with `_id`, the string form of each row's `id`, first; rows that carry `_id` stay.
 pub fn keyed(rows: &RecordBatch) -> Result<RecordBatch> {
     if rows.column_by_name("_id").is_some() || rows.num_rows() == 0 {
@@ -267,13 +258,13 @@ pub fn carried<'a>(
     recipes.into_iter().filter(keeps).map(|r| r.0).collect()
 }
 
-/// `rows` (`_id` and user columns) with `_pos = [block, i]` after `_id`, checking their ids.
-pub(crate) fn positioned(rows: &RecordBatch, block: i64) -> Result<RecordBatch> {
+/// `rows` (`_id` and user columns) with `_pos = [block, from + i]` after `_id`, checking their ids.
+pub(crate) fn positioned(rows: &RecordBatch, block: i64, from: i64) -> Result<RecordBatch> {
     let ids = ids(rows)?;
     if ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
         return Err(Error::Invalid("rows repeat an _id".into()));
     }
-    let pos: Vec<Pos> = (0..ids.len() as i64).map(|i| Pos(vec![block, i])).collect();
+    let pos: Vec<Pos> = (from..from + ids.len() as i64).map(|i| Pos(vec![block, i])).collect();
     let pos: ArrayRef = Arc::new(Pos::to_arrow(&pos));
     let schema = rows.schema();
     let rest = schema.fields().iter().zip(rows.columns()).filter(|(f, _)| user(f.name()));
@@ -289,13 +280,13 @@ pub(crate) fn positioned(rows: &RecordBatch, block: i64) -> Result<RecordBatch> 
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
 
-/// `rows` with `__fg_h = row_stamp(block, i)` of row `i` of write block `block`, right after
+/// `rows` with `__fg_h = row_stamp(block, from + i)` of row `i` of write block `block`, right after
 /// `_pos`: an update keeps its row's position but gets a new block, so its stamp changes.
-pub(crate) fn stamped(rows: RecordBatch, block: i64) -> Result<RecordBatch> {
+pub(crate) fn stamped(rows: RecordBatch, block: i64, from: i64) -> Result<RecordBatch> {
     if rows.column_by_name("_pos").is_none() {
         return Ok(rows);
     }
-    let stamp = |i: usize| fg_logic::keys::row_stamp(block, i as u64).0;
+    let stamp = |i: usize| fg_logic::keys::row_stamp(block, (from + i as i64) as u64).0;
     let h = FixedSizeBinaryArray::try_from_iter((0..rows.num_rows()).map(stamp))?;
     let (schema, mut fields, mut columns) = (rows.schema(), vec![], vec![]);
     for (f, c) in schema.fields().iter().zip(rows.columns()).filter(|(f, _)| f.name() != "__fg_h") {

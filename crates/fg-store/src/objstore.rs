@@ -210,26 +210,24 @@ impl Store {
         Pins(self.pinned.clone(), lance.to_vec())
     }
 
-    /// `t` is at Lance version `v` now: its decoded manifests go but for the versions a live lease
-    /// pins and the two newest notified (a follow lease diffs the one it read against the new one).
-    /// A reader behind them reads its manifest again.
+    /// `t` is at Lance version `v` now: its decoded manifests older than the two newest notified
+    /// go (a follow lease diffs the one it read against the new one), but for the versions a live
+    /// lease pins. A reader behind them reads its manifest again.
     pub fn release_manifests(&self, t: TableId, v: u64) {
-        let keep: Vec<String> = {
+        let (below, pinned): (u64, Vec<u64>) = {
             let (pins, newest) = &mut *self.pinned.lock().unwrap();
             let n = newest.entry(t).or_default();
             *n = if v > n[0] { [v, n[0]] } else { *n };
-            let base = Path::from(self.table_path(t));
-            let pinned = pins.keys().filter(|p| p.0 == t).map(|p| p.1).chain(*n);
-            pinned
-                .map(|v| {
-                    lance_table::io::commit::ManifestNamingScheme::V2.manifest_path(&base, v).to_string()
-                })
-                .collect()
+            (n[1], pins.keys().filter(|p| p.0 == t).map(|p| p.1).collect())
         };
+        // Lance's V2 names: `_versions/{u64::MAX - version:020}.manifest`.
         let prefix = format!("{}/_versions/", self.table_path(t));
+        let version = |k: &str| {
+            Some(u64::MAX - k.strip_prefix(&prefix)?.strip_suffix(".manifest")?.parse::<u64>().ok()?)
+        };
         let (order, map, used) = &mut *self.runs.held.lock().unwrap();
         order.retain(|(k, n)| {
-            let gone = k.starts_with(&prefix) && !keep.contains(k);
+            let gone = version(k).is_some_and(|v| v < below && !pinned.contains(&v));
             if gone {
                 map.remove(k);
                 *used -= n;

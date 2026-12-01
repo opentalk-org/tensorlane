@@ -278,8 +278,12 @@ def test_count_k_actor_ranks_are_a_rank_group(p, tmp_path):
     op = fg.op(Rank, init={"log": log})
     p.worker("ranks", ops=[op], count=2)
     assert p.actor("r", op).rank().result(30) == 0, "rank 0 replies"
-    wait_until(lambda: len(lines(log)) == 2, 30)
-    recs = sorted((json.loads(x) for x in lines(log)), key=lambda r: r["RANK"])
+
+    def records():
+        return [json.loads(x) for x in pathlib.Path(log).read_text().splitlines()]
+
+    wait_until(lambda: os.path.exists(log) and len(records()) == 2, 30)
+    recs = sorted(records(), key=lambda r: r["RANK"])
     assert [(r["RANK"], r["WORLD_SIZE"]) for r in recs] == [("0", "2"), ("1", "2")]
     assert recs[0]["PEERS"] and recs[0]["PEERS"] == recs[1]["PEERS"], "every rank sees the group"
 

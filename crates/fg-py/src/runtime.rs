@@ -83,7 +83,7 @@ impl Runtime {
         blobs: &Bound<PyDict>,
         options: &Bound<PyDict>,
     ) -> PyResult<()> {
-        let rows = [vec![rows.0], crate::blobs::blob_rows(Some(blobs))?].concat();
+        let rows = [crate::blobs::blob_rows(Some(blobs))?, frames(rows.0)].concat(); // blobs first
         self.done(py, Rpc::Define { table: name, options: table_options(options)? }, rows)
     }
 
@@ -357,5 +357,17 @@ impl Runtime {
     fn batches(&self, py: Python<'_>, rpc: Rpc) -> PyResult<Batches> {
         let (_, answer) = block(py, self.client().request(rpc, vec![])).py()?;
         Ok(Batches { answer: tokio::sync::Mutex::new(answer), _hold: self.hold.clone() })
+    }
+}
+
+/// A literal's frames: slices of about `FRAME` bytes each, which the coordinator syncs as they
+/// arrive (its cap is per frame).
+fn frames(rows: RecordBatch) -> Vec<RecordBatch> {
+    const FRAME: usize = 16 << 20;
+    let (n, bytes) = (rows.num_rows(), rows.get_array_memory_size());
+    let per = (n * FRAME / bytes.max(1)).clamp(1, n.max(1));
+    match bytes <= FRAME {
+        true => vec![rows],
+        false => (0..n).step_by(per).map(|i| rows.slice(i, per.min(n - i))).collect(),
     }
 }

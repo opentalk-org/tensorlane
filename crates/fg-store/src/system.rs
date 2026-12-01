@@ -292,7 +292,9 @@ pub fn full(name: &str, stored: Arc<dyn TableProvider>) -> Result<Arc<dyn TableP
     let all = schema(columns(name));
     let exprs = all.fields().iter().map(|f| if kept(f) { Ok(ident(f.name())) } else { null(f) });
     let frame = SessionContext::new().read_table(stored).ctx(name)?;
-    Ok(frame.select(exprs.collect::<DfResult<Vec<_>>>().ctx(name)?).ctx(name)?.into_view())
+    Ok(Arc::new(crate::classify::Opaque(
+        frame.select(exprs.collect::<DfResult<Vec<_>>>().ctx(name)?).ctx(name)?.into_view(),
+    )))
 }
 
 /// The table of system dataset `name` (`ERRORS`, `CALLS`, `LOGS`), created on first use.

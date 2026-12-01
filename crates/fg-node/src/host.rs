@@ -7,7 +7,6 @@
 
 use crate::budget::{Disk, Gate, Limits, Watched};
 use crate::env::{EnvSpec, Envs, Held, Launch};
-use crate::procs::{Slots, Start};
 use crate::tmpdir::{Tmp, with_lease_logs};
 use crate::{Launcher, Node};
 use fg_link::{Link, Listener, Stream};
@@ -15,7 +14,7 @@ use fg_logic::ir::OpSpec;
 use fg_model::Result;
 use fg_model::config::{Backoff, Config};
 use fg_model::ids::GenId;
-use fg_model::wire::{Beat, Ended, Env, Hello, Lease, LeaseLoad, Msg, NodeLoad, Notice, Outcome, Subscribe};
+use fg_model::wire::{Beat, Ended, Env, Hello, LeaseLoad, Msg, NodeLoad, Notice, Outcome, Subscribe};
 use fg_store::objstore::Store;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -205,27 +204,6 @@ impl Node {
         *self.host.data.lock().unwrap() = peers.addr(); // `Hello.data`: call this before `serve`
         let host = self.host.clone();
         crate::serve::serve(self, host, peers)
-    }
-}
-
-impl Node {
-    /// `n` worker slots for `op` under the lease's `env` (and rank, `drivers::ranks`): processes
-    /// started as `Host::launch` says, at most `concurrency` × 4 open calls each, a `TMPDIR` per
-    /// call, new calls held while the node is over its budget, and a lost worker replaced.
-    pub(crate) async fn worker_slots(&self, lease: &Lease, op: &OpSpec, n: usize) -> Result<Slots<'static>> {
-        let (host, client) = (self.host.clone(), self.procs.interpreter(&op.lang));
-        let (mut launch, held) = host.launch(&self.store, &lease.env, op, &client).await?;
-        launch.vars.extend(crate::drivers::ranks(&lease.region));
-        let (procs, lang, held, name) =
-            (self.procs.clone(), op.lang.clone(), Arc::new(held), launch.name.clone());
-        let start: Start = Box::new(move || {
-            let (procs, lang, launch, _held) = (procs.clone(), lang.clone(), launch.clone(), held.clone());
-            Box::pin(async move { procs.take_in(&lang, &launch).await })
-        });
-        let depth = op.exec.concurrency.max(1) * 4; // the workers start while the lease reads its input
-        let slots =
-            Slots::starting(n.max(1), start).depth(depth).blobs(self.store.clone(), self.puts.clone());
-        Ok(slots.tmp(host.tmp.clone()).gate(host.gate.clone()).scaled(self.procs.shared.clone(), name))
     }
 }
 

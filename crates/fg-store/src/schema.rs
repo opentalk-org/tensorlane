@@ -6,9 +6,10 @@
 //! - Anything else (string vs int) conflicts.
 
 use arrow_array::{Array, ArrayRef, StructArray, new_null_array};
-use arrow_schema::{DataType, Field, Fields};
+use arrow_schema::{DataType, Field, Fields, Schema};
 use fg_model::{Error, Result};
 use lance::deps::datafusion::arrow::compute::{CastOptions, cast_with_options};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 fn int(t: &DataType) -> bool {
@@ -66,6 +67,31 @@ pub fn widen(column: &str, a: &DataType, b: &DataType) -> Result<DataType> {
             return Err(Error::Invalid(format!("column {column}: {a} and {b} do not widen to one type")));
         }
     })
+}
+
+/// The columns of one round's parts so far, `before`, with a part's `schema`: cell runs of a column
+/// may hold an int and a float, as a literal's rows may (readers widen them, `interleave`); a
+/// fragment column (`fragments`) keeps its type, so it only fills `Null`s. Fails naming the column.
+pub fn merged(
+    before: &Schema,
+    schema: &Schema,
+    fragments: &BTreeSet<&String>,
+) -> std::result::Result<Schema, String> {
+    let mut fields: Vec<Field> = before.fields().iter().map(|f| f.as_ref().clone()).collect();
+    for f in schema.fields() {
+        let Some(g) = fields.iter_mut().find(|g| g.name() == f.name()) else {
+            fields.push(f.as_ref().clone().with_metadata(Default::default()));
+            continue;
+        };
+        let (a, b) = (g.data_type(), f.data_type());
+        let t = match fragments.contains(f.name()) {
+            true => fg_logic::commit::filled(a, b),
+            false => widen(f.name(), a, b).ok(),
+        };
+        let t = t.ok_or_else(|| format!("column {} is {a} and {b}", f.name()))?;
+        *g = g.clone().with_data_type(t);
+    }
+    Ok(Schema::new(fields))
 }
 
 /// `values` as `to`, a widening of their type; a value that does not fit fails naming it.
