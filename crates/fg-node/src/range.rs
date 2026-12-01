@@ -166,7 +166,7 @@ impl Range {
         self.replies(sink, None).await?;
         let Some(run) = self.run.as_mut() else { return Ok(()) };
         let queued: usize = run.waiting.values().flatten().map(size).sum::<usize>() + size(&ev);
-        if self.spec.streams.len() > 1 && !run.passes.contains_key(&input) && queued <= self.hold {
+        if !run.passes.contains_key(&input) && queued <= self.hold {
             run.waiting.entry(input).or_default().push_back(ev);
             return Ok(());
         }

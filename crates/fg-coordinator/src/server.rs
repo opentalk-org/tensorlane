@@ -202,7 +202,10 @@ pub(crate) async fn hello(s: &Arc<Shared>, node: u64, stream: Stream) {
             Msg::Reply(Reply::Json(removed)) => {
                 s.node_gcs.lock().unwrap().remove(&node).map(|tx| tx.send(removed));
             }
-            Msg::Beat(beat) => {
+            Msg::Beat(mut beat) => {
+                for w in &mut beat.workers {
+                    w.status = crate::metrics::shown_status(&w.status).into(); // a flip is no change
+                }
                 let (open, back) = {
                     let mut f = s.fleet.lock().unwrap();
                     let Some(n) = f.nodes.get_mut(&node) else { continue };

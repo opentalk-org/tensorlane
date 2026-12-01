@@ -174,6 +174,14 @@ impl Catalog {
         Ok(row.ctx("catalog")?.0 as u64 + 1)
     }
 
+    /// `first_version` of table `t` named `name`, whose row is not in the catalog yet.
+    pub async fn first_version_named(&self, t: TableId, name: &str) -> Result<u64> {
+        let sql = "SELECT coalesce(max(v.version), 0) FROM versions v JOIN tables d ON d.id = v.table_id
+                   WHERE d.name = $1 AND d.id <> $2";
+        let row = on!(self, p => query_as::<_, (i64,)>(sql).bind(name).bind(t).fetch_one(p).await);
+        Ok(row.ctx("catalog")?.0 as u64 + 1)
+    }
+
     pub async fn tables(&self) -> Result<Vec<Table>> {
         let sql = "SELECT * FROM tables WHERE dropped IS NULL ORDER BY id";
         on!(self, p => query_as(sql).fetch_all(p).await).ctx("catalog")

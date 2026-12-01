@@ -203,3 +203,23 @@ async fn a_small_file_of_known_size_is_read_whole_in_one_get() -> Result<()> {
     assert_eq!(gets, [all], "Lance alone GETs the tail, then each column's pages");
     Ok(())
 }
+
+#[tokio::test]
+async fn runs_that_complete_a_fragment_together_cover_it() -> Result<()> {
+    let e = Env::new().await?;
+    let ids: ArrayRef = Arc::new(StringArray::from_iter_values((0..6).map(|i| format!("r{i}"))));
+    let pos: ArrayRef = Arc::new(Pos::to_arrow(&(3..9).map(|i| Pos(vec![i])).collect::<Vec<_>>()));
+    let rows = RecordBatch::try_from_iter([("_id", ids), ("_pos", pos), ("x", ints(0..6))])?;
+    e.commit(crate::tables::write_fragment(&e.1, e.3, FileId(17), &rows).await?).await?; // 6 rows
+    let covered = async || e.2.coverage(e.3).await.unwrap().iter().any(|c| c.fragment == FileId(17));
+    for (id, at) in [(20, 0..3), (21, 3..5), (22, 1..3), (23, 5..6)] {
+        let (fragment, column, op_key, recipe) = (FileId(17), "y".into(), key(1), Default::default());
+        let (keys, values) = (at.clone().map(|o| key(100 + o)).collect(), ints(at.clone().map(i64::from)));
+        let (offsets, failed, value_meta) = (at.collect(), vec![], Default::default());
+        let run = CellRun { fragment, column, op_key, recipe, offsets, keys, failed, values, value_meta };
+        assert!(!covered().await, "run {id}: 3 + 2 rows, then 2 more overlapping, hold 5 of 6");
+        e.commit(write(&e.1, e.3, FileId(id), &run).await?).await?; // a lease's round each
+    }
+    assert!(covered().await, "the run completing the fragment's cells covers it, in its round");
+    Ok(())
+}

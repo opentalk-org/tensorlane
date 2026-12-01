@@ -319,7 +319,10 @@ async fn a_value_over_a_column_and_its_consumer_on_the_same_table_are_two_target
 #[tokio::test]
 async fn a_lease_of_a_column_beside_a_value_keeps_the_columns_coverage() {
     use fg_logic::ir::{GraphSpec, OpSpec};
-    use fg_model::{record::Coverage, wire::{Reply, Rpc}};
+    use fg_model::{
+        record::Coverage,
+        wire::{Reply, Rpc},
+    };
     let (c, _s) = crate::leases::tests::coordinator().await;
     let t = c.0.catalog.table_id("t").await.unwrap().unwrap();
     let head = c.0.catalog.head(t).await.unwrap().unwrap();
@@ -379,4 +382,18 @@ async fn an_expansion_is_unchanged_until_a_column_it_reads_is_redefined() {
     assert!(unchanged().await.unwrap(), "expanded under the current recipe of the column it reads");
     cat.put(&[recipe(2, 2)]).await.unwrap(); // redefined: a new recipe, at the same Lance version of t
     assert!(!unchanged().await.unwrap(), "the expansion runs again");
+}
+
+#[tokio::test]
+async fn a_lease_reads_the_recipes_of_an_input_with_no_head_yet() {
+    use fg_model::record::{Args, Recipe};
+    let (c, _s) = crate::leases::tests::coordinator().await;
+    let t = c.0.catalog.table_id("t").await.unwrap().unwrap();
+    let (column_name, op_key, args, defined) = ("y".to_owned(), Key([3; 16]), Args::default(), Time(1));
+    let r =
+        Recipe { table_id: t, column_name, op_key, job: None, defined, args, recipe: op_key, removed: None };
+    c.0.catalog.put(std::slice::from_ref(&r)).await.unwrap();
+    let heads = [("t".to_owned(), t, None)]; // made in this job: its recipes are defined, no rows yet
+    let state = facts::lease_state(&c.0.catalog, TableId(99), &heads, &[], &[]).await.unwrap();
+    assert!(state.recipes.contains(&r), "a 1→N op over it keys its expansion by them (`read_recipes`)");
 }

@@ -221,11 +221,7 @@ pub(crate) fn worker_rows(
             || w.ops.iter().map(String::as_str).collect(),
             |d| d.ops.iter().map(|o| o.op.as_str()).collect(),
         );
-        let status = match (alive, w.status.as_str()) {
-            (false, _) => "exited",
-            (true, "idle" | "running" | "draining") => "running",
-            (true, other) => other,
-        };
+        let status = if alive { shown_status(&w.status) } else { "exited" };
         fg_model::fleet::Worker {
             node_id: node.clone(),
             process: w.process.into(),
@@ -246,6 +242,12 @@ pub(crate) fn worker_rows(
     let mut rows: Vec<_> = gone.map(|w| row(w, false)).collect();
     rows.extend(now.iter().filter(|w| !n.workers.contains(w)).map(|w| row(w, w.alive)));
     rows
+}
+
+/// A live worker's status as `fg.workers` shows it: idle, running and draining are all "running",
+/// so a beat that only flips among them changes no row (`server::hello` keeps beats so).
+pub(crate) fn shown_status(status: &str) -> &str {
+    if matches!(status, "idle" | "draining") { "running" } else { status }
 }
 
 /// Each node whose last beat changed its workers, with that beat's workers (`shown` marks them).
@@ -272,17 +274,18 @@ pub(crate) fn changed_workers(
 /// Marks the workers of `shown` as `fg.workers` shows them, once their rows landed.
 pub(crate) fn shown(s: &crate::Shared, shown: Shown) {
     let mut f = s.fleet.lock().unwrap();
-    shown
-        .into_iter()
-        .for_each(|(id, w)| _ = f.nodes.get_mut(&id).map(|n| (n.workers, n.beat.1) = (w, false)));
+    shown.into_iter().for_each(|(id, w)| _ = f.nodes.get_mut(&id).map(|n| (n.workers, n.beat.1) = (w, None)));
 }
 
-/// Writes the changed `fg.workers` rows no round carried for a whole tick, unless parts wait for one.
+/// Writes the changed `fg.workers` rows no round carried within `blocks::unrecorded_wait`, unless
+/// parts wait for one.
 pub(crate) async fn list_workers(s: &crate::Shared) -> fg_model::Result<()> {
     if s.intake.lock().unwrap().streams().any(|(_, st)| !st.pending.is_empty()) {
         return Ok(()); // that round carries them
     }
-    let (rows, marks) = changed_workers(s, |n| std::mem::replace(&mut n.beat.1, true));
+    // Rows wait as unrecorded edits do: a running lease's round carries them (requests.md `run.*`).
+    let (wait, now) = (crate::blocks::unrecorded_wait(s), std::time::Instant::now());
+    let (rows, marks) = changed_workers(s, |n| now >= *n.beat.1.get_or_insert(now) + wait);
     if !rows.is_empty() {
         s.catalog.put(&rows).await?;
         shown(s, marks);

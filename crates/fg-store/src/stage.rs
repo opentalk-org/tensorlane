@@ -141,6 +141,9 @@ pub async fn stage(
     let steps = try_join_all(steps).await?;
     let mut staged = Staged { record, tables: vec![], written: vec![] };
     for (advance, old, built, gone) in steps {
+        for b in built.iter().flatten().filter(|b| crate::gc::names_deletion_files(&b.0)) {
+            staged.record.counters.push((crate::gc::deletion_counter(advance.table), b.0.version + 1));
+        }
         staged.record.retired.extend(gone.into_iter().map(|f| (advance.table, f)));
         staged.tables.push((advance.table, old, built));
         staged.record.advances.push(advance);

@@ -38,9 +38,9 @@ pub(crate) struct NodeRef {
     pub(crate) listed: bool,
     /// The workers `fg.workers` shows: set only once their rows land.
     pub(crate) workers: Vec<fg_model::wire::WorkerState>,
-    /// The workers of its last Beat, and whether a tick saw them unwritten: the next round, or
-    /// else the tick after, writes their rows (`metrics::list_workers`).
-    pub(crate) beat: (Vec<fg_model::wire::WorkerState>, bool),
+    /// The workers of its last Beat, and since when a tick saw them unwritten: the next round, or
+    /// else a tick once they waited long enough, writes their rows (`metrics::list_workers`).
+    pub(crate) beat: (Vec<fg_model::wire::WorkerState>, Option<Instant>),
     /// Its `node` stream, once it said hello: control commands (`Scale`) go there.
     pub(crate) control: Option<Arc<Stream>>,
 }

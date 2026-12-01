@@ -144,8 +144,8 @@ The fixtures are:
 | --- | --- | --- | --- | --- | --- | --- |
 | `follow.append.local` | P2 · 2 | append PUTs 1 → node reads `f2` 1 → f → PUT 1 → round 1 | G1 P5 tx2 M5 | 3 / 4 + interval | — | +1: notices carry refs, not the rows the coordinator just wrote (flag D5). P as `run.cold`: `t`'s round adds only a cell run, so its edits ride the records manifest (D1). +1 M: the append's fragments are named in a notice before its manifest commits (contracts.md #23 `Notice::accepted`) |
 | `follow.append.cluster` | P2 · 5.5 | ½ → 1 → notice ½ → 1 → PUT 1 → publish ½ → round 1 → notice ½ | G1 P6 tx2 M4 | 5 / 6 + interval | — | as above |
-| `follow.views5.local` | G1 P5 · 2 | as `follow.append`; Z-set deltas pass 5 views in memory; one round commits all 5 | G1 P14 tx2 M7 | 3 / 4 + interval | — | as above; a cross-node hop adds ½ |
-| `follow.views5.cluster` | G1 P5 · 5.5 | as `follow.append` | G1 P14 tx2 M7 | 5 / 6 + interval | — | as above |
+| `follow.views5.local` | G1 P5 · 2 | as `follow.append`; Z-set deltas pass 5 views in memory; one round commits all 5 | G1 P15 tx2 M15 | 3 / 4 + interval | — | as above; a cross-node hop adds ½. P: `follow.append`'s 5 + a fragment ‖ manifest per view (each `y + i` is new data). M: a Part per written table (2 + 5) and the round's Ack per lease (each view is a lease of its own, 1 + 5), + 2 Notices |
+| `follow.views5.cluster` | G1 P5 · 5.5 | as `follow.append` | G1 P16 tx2 M14 | 5 / 6 + interval | — | as above |
 | `blob.cached.local` | 0 · 0 | worker → node disk cache | — | 0 / 0 (< 1 ms) | — | none |
 | `blob.cached.cluster` | 0 · 0 | as local | — | 0 / 0 (< 1 ms) | — | none |
 | `blob.peer.cluster` | G1 · 1 | node → announcing node 1 | — | 1 / 1 | — | none |
@@ -155,8 +155,8 @@ The fixtures are:
 | `blob.stat.cluster` | H1 · 1 | as local | — | 0 / 0 | +1 · G 2 | none |
 | `actor.call.local` | 0 · 0 | in process → worker | — | 0 / 0 | — | none; the log commits in rounds, off the reply path |
 | `actor.call.cluster` | 0 · 1 | client → node 1; 64 calls pipelined | — | 1 / 1 | — | none |
-| `actor.ckpt.local` | P1 · 1 | checkpoint pack PUT 1 → round PUT 1 | P5 tx1 M2 | 2 / 2 | — | +1 vs plain: the link is durable before the reply |
-| `actor.ckpt.cluster` | P1 · 3 | ½ → PUT ‖ publish 1 → round 1 → ½ | P5 tx1 M2 | 3 / 4 | — | +1: publish waits for the PUT (risk 9 decides) |
+| `actor.ckpt.local` | P1 · 1 | checkpoint pack PUT 1 → round PUT 1 | P5 tx1 M3 | 2 / 2 | — | +1 vs plain: the link is durable before the reply. M: the log's Part, the records' Part (Records) and the Ack |
+| `actor.ckpt.cluster` | P1 · 3 | ½ → PUT ‖ publish 1 → round 1 → ½ | P5 tx1 M3 | 3 / 4 | — | +1: publish waits for the PUT (risk 9 decides) |
 
 ## Commit, recovery and maintenance
 
@@ -169,9 +169,9 @@ The fixtures are:
 | `node.loss.cluster` | G1 P1 · 3 + detect | lease expiry → Fence ½ → relet ½ → read to V 1 → PUT 1 → publish ½ → round 1 → notice ½ | G1 P4 tx2 M5 | 5 / 5 + detect | — | none; the consumer's return to the live tail adds 1 round |
 | `restore.local` | 0 · 0 | lock ‖ GET `head.json` 1 → snapshot 1 → LIST round log 1 → GET newer rounds 1 | G5 L4 H1 P1 tx2 | 4 / 5 + TTL | — | a fresh `fg server`'s restore, so it takes the lease and reads `head.json` (#29 drops them only from `open.local`). contracts.md #36: lease ‖ `head.json` ‖ `snapshots/latest` 1 → LIST edit log ‖ LIST `tables/` ‖ each table's `_versions/` LIST ‖ its head manifest 1 → the newer manifests (sized by their LIST, no HEAD) 1 → HEAD each adopted data file 1 → its `_pos` GET for the block counter 1; then the round's commit ‖ one transaction raising the counters. G(2 + tables with a head + m + adopted data files) L(2+k) H(adopted data files) tx(m+1). The round's cell run has no manifest (D1), so restore does not adopt it (core-model §7) and HEADs only `fg.calls`' fragment. The HEADs check that an adopted round's files landed, because edits PUT data ‖ manifest (D11). Min is L1 with one round log (flag D6). TTL only if the old owner did not release |
 | `restore.cluster` | 0 · 1 | Postgres is durable; lock PUT 1 | P1 | 1 / 1 + TTL | — | none |
-| `gc.local` | 0 · 0 | dead files from catalog records, orphans from granted id ranges → DeleteObjects 1 | D1 tx1 | 1 / 1 | — | D⌈dead/1000⌉ L0; never LIST: 50M objects would be 50k sequential pages (flag D8) |
+| `gc.local` | 0 · 0 | dead files from catalog records, orphans from granted id ranges → DeleteObjects 1 | D1 tx1 | 1 / 1 | — | D⌈dead/1000⌉ L0; never LIST: 50M objects would be 50k sequential pages (flag D8). G0: a round whose manifest names a deletion file not held inline raises its table's counter, so the sweep reads only manifests below it (here none: the 10 vectors are inline) |
 | `gc.cluster` | 0 · 0 | grant ½ → tx → delete 1 → publish ½ | D1 tx1 M3 | 2 / 2 | — | plain uses a lifecycle rule |
-| `compact.local` | G8 P1 · 2 | 8 fragments ‖ cell runs 1 → fragment ‖ folded run 1 → manifest 1 | G16 P3 tx1 M3 | 3 / 3 | — | +1 vs plain: one-transaction swap |
+| `compact.local` | G8 P1 · 2 | 8 fragments ‖ cell runs 1 → fragment ‖ folded run 1 → manifest 1 | G9 P3 tx1 M3 | 3 / 3 | — | +1 vs plain: one-transaction swap. G 1 + 8: the 7 fragments `y`'s runs read whole are held (States); the update's fragment and the 8 cell runs are not |
 | `compact.cluster` | G8 P1 · 3 | grant ½ → as local 3 → publish ½ | G16 P3 tx1 M3 | 4 / 4 | — | none |
 
 ## Shape matrix
@@ -200,7 +200,7 @@ One row per op shape, for `tests/test_requests_matrix.py` (docs/tests.md "Reques
 | `shape.row_view` | G1 P1 · 2 | read `t` 1 → project → cell run on `t`'s fragment 1 → its round in the edit log 1 | C2 G1 P2 | 3 / 5 | region Cell (core-model §5): the view's column lives on its driving fragment. A cell-only round has no manifest and a view writes no records, so its catalog edits and the job's end go to the edit log (contracts §8.16) |
 | `shape.live_join` | G2 P1 · 2 | read `t` ‖ `s` 1 → join → fragment 1 → manifest 1 | C2 G2 P2 | 3 / 5 | +1 vs plain: a manifest |
 | `shape.follow` | P2 · 2 | `append`: fragment 1 → manifest ‖ node reads the new fragment 1 → f → cell run 1 → records 1 | C1 G1 P5 | 4 / 5 | rows never pass the coordinator, so the node rereads the appended fragment (D5 refused). The minimum has the node read it once it lands, during the append's manifest PUT, which requires its derived part to commit only after the append does. |
-| `shape.by` | G1 P1 · 2 | read `t` 1 → 3 buckets in one process → a fragment per run of buckets in `_pos` order ‖ 1 → manifest ‖ records 1 | C2 G1 P5 | 3 / 5 | +1 vs one fragment: a by= position is `[input pos, bucket, i]`, so buckets interleave, and each fragment keeps `_pos` order (contracts.md #41). One fragment would need the round's rows re-sorted at seal, but each row's address (`_rowaddr` downstream, the chain link's voids) is fixed when it is appended; re-addressing needs per-row address state, which is forbidden |
+| `shape.by` | G1 P1 · 2 | read `t` 1 → 3 buckets in one process → a fragment per run of buckets in `_pos` order ‖ 1 → manifest ‖ records 1 | C2 G1 P5 | 3 / 5 | +1 vs one fragment: a by= position is `[input pos, bucket, i]`, so buckets interleave, and each fragment keeps `_pos` order (contracts.md #41). One fragment would re-sort the round's rows at seal: a second copy of every row (CLAUDE.md rule 7), and a spilled old → new address index to remap the `_rowaddr`s already handed downstream and the chain link's voids. One more PUT, parallel and 0 RTT, costs less |
 | `shape.ranks` | G2 P2 · 2 | read `t` 1 → 2 ranks in one lease → one fragment ‖ 1 → manifest ‖ records 1 | C2 G1 P4 | 3 / 5 | the group's node reads `t` once and deals rows `j mod N`; rank r yields `[block_r, m, i]`, so the ranks' output `_pos` ranges do not interleave (input rows do) and one lease's ranks share one fragment in `_pos` order (contracts.md #41) |
 | `shape.batch` | G1 P1 · 2 | as `shape.row`; the OOM split happens in the worker at 0 requests | C2 G1 P4 | 3 / 5 | as `shape.row` |
 | `shape.blobs` | G4 P1 · 3 | read `b` 1 → 3 blob range GETs (256 KiB read-ahead) ‖ 1 → f → cell run 1 → records 1; embed: the blobs this process stored are in its disk cache, so no range GETs | C2 G1 P4 / C2 G4 P4 | 3 / 6 | `b` holds three 1 MiB `Path` blobs. Locations are in the row, so there is no probe (D3) |

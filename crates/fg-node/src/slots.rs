@@ -43,7 +43,10 @@ type Held = Arc<(Arc<Semaphore>, tokio::sync::Mutex<Slot>)>;
 pub(crate) enum Use {
     #[default]
     Taken,
-    Slot { room: Option<(Weak<Semaphore>, usize)>, since: Instant },
+    Slot {
+        room: Option<(Weak<Semaphore>, usize)>,
+        since: Instant,
+    },
     Stopped,
 }
 

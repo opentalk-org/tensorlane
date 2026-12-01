@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from conftest import wait_until
-from env_ops import interpreter, pid, six_version
+from env_ops import cpus, gathered, interpreter, pid, six_version
 
 import fieldgraph as fg
 
@@ -41,9 +41,10 @@ def processes(p) -> set[int]:
     return {int(r["process"]) for r in p.sql("SELECT DISTINCT process FROM fg.workers").to_pylist()}
 
 
-def test_consecutive_jobs_share_their_workers(p):
+def test_consecutive_jobs_share_their_workers(p, tmp_path):
     t = p.table("t", numbers(4))
-    t["a"] = fg.op(pid)(t.x)
+    (tmp_path / "gate").mkdir()  # the first job's calls wait for each other: every slot starts a worker
+    t["a"] = fg.op(gathered)(t.x, str(tmp_path / "gate"), min(4, cpus(p)))
     assert p.run(t.a).wait(30).status == "succeeded"
     first = processes(p)
     o = p.table("o", fg.op(pid_kids)(t.x))

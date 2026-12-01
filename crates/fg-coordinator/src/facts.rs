@@ -238,9 +238,13 @@ pub async fn lease_state(
     columns: &[(String, Key)],
     op_keys: &[Key],
 ) -> Result<LeaseState> {
-    let mut state = LeaseState::default();
+    let (mut state, mut unborn) = (LeaseState::default(), vec![]);
     for (_, t, v) in heads {
-        let Some(v) = v else { continue };
+        // An input made in this job: a 1→N op over it reads its recipes (`read_recipes`), last.
+        let Some(v) = v else {
+            unborn.extend(catalog.recipes(*t).await?);
+            continue;
+        };
         let files = catalog.files(*t, *v).await?;
         if *t == table {
             state.id_runs = files.iter().filter(|f| f.column_name.is_none()).map(RunRef::of).collect();
@@ -259,6 +263,7 @@ pub async fn lease_state(
         state.declared.extend(declared.into_iter().map(|(c, f)| (*t, c, f)));
         state.recipes.extend(recipes);
     }
+    state.recipes.extend(unborn);
     let mut keys: BTreeSet<Key> = op_keys.iter().copied().collect();
     for &key in op_keys {
         let kept = catalog.keeps(key).await?;

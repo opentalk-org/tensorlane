@@ -7,6 +7,7 @@ import threading
 import numpy as np
 import pytest
 from conftest import run_script
+from env_ops import cpus, gathered
 
 import fieldgraph as fg
 
@@ -147,10 +148,11 @@ def test_unnamed_prerequisite_computes_inside_its_consumer(p):
     assert sorted(c["name"] for c in columns["columns"]) == ["e", "id", "x"]
 
 
-def test_worker_processes_are_reused_and_idle_ones_exit(p):
+def test_worker_processes_are_reused_and_idle_ones_exit(p, tmp_path):
     t = p.table("t", numbers(20))
-    t["a"] = fg.op(pid)(t.x, 1)
-    assert p.run(t.a).wait(10).status == "succeeded"
+    (tmp_path / "gate").mkdir()  # the first job's calls wait for each other: every slot starts a worker
+    t["a"] = fg.op(gathered)(t.x, str(tmp_path / "gate"), min(20, cpus(p)))
+    assert p.run(t.a).wait(30).status == "succeeded"
     t["b"] = fg.op(pid)(t.x, 2)
     assert p.run(t.b).wait(10).status == "succeeded"
     assert set(p.get(t.b)) <= set(p.get(t.a))

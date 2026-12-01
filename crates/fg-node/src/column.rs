@@ -316,7 +316,9 @@ impl<'a> Column<'a> {
         for t in input.iter().map(|a| a.data_type()).chain(types) {
             ty = schema::widen(&column, &ty, t)?;
         }
-        if ty == DataType::Null && let Some(declared) = &self.stage.declared {
+        if ty == DataType::Null
+            && let Some(declared) = &self.stage.declared
+        {
             ty = declared.clone(); // no value typed it (every row failed): the op's declared type
         }
         let as_ty = |a: ArrayRef| match a.data_type() == &ty {

@@ -255,7 +255,7 @@ def load(entry: str) -> Op:
     except AttributeError:
         if pickled is None:
             raise
-        found = pickle.loads(base64.urlsafe_b64decode(pickled))  # noqa: S301 (the job's own code)
+        found = pickle.loads(base64.urlsafe_b64decode(pickled))
     return found if isinstance(found, Op) else op(found, **options)
 
 

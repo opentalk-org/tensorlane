@@ -273,6 +273,8 @@ pub async fn reconcile(store: &Store, cat: &Catalog) -> Result<u64> {
             raise(&mut seen, "files", ids.chain(p.manifest.max_fragment_id.map(u64::from)).max());
             raise(&mut seen, "rounds", p.round);
             raise(&mut seen, "jobs", p.job.map(|j| j.0));
+            let named = crate::gc::names_deletion_files(&p.manifest).then_some(p.version);
+            raise(&mut seen, &crate::gc::deletion_counter(t), named);
         }
         // A table made after the snapshot is created again by its first manifest's edits;
         // without them it is an orphan: its ids are reserved, its data not adopted.
@@ -349,15 +351,15 @@ async fn adopt_round(
         let to = match from {
             Some(v) => v + 1,
             None => {
-                // A new table's versions continue its name's: its row goes first to find them.
-                let row = p
-                    .edits
-                    .iter()
-                    .find_map(|e| if let (_, CatalogEdit::Table(r)) = e { Some(r) } else { None });
-                if cat.put(&row.into_iter().cloned().collect::<Vec<_>>()).await.is_err() {
-                    return Ok(true);
+                // A new table's versions continue its name's; its row commits with the round.
+                let name = record.edits.iter().find_map(|e| match e {
+                    (t, CatalogEdit::Table(row)) if *t == p.table => Some(&row.name),
+                    _ => None,
+                });
+                match name {
+                    Some(name) => cat.first_version_named(p.table, name).await?,
+                    None => cat.first_version(p.table).await?,
                 }
-                cat.first_version(p.table).await?
             }
         };
         let Some(a) = adopt(store, p, &prev[&p.table], to).await? else { return Ok(true) };

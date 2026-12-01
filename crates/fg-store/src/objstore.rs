@@ -240,11 +240,12 @@ impl Store {
         let held = (bytes.len() as u64).min(WINDOW_FLOOR) as u32;
         let _permit = self.window.acquire_many(held).await.expect("window never closes");
         match &pieces(bytes.len())[..] {
-            [_] => self.outage(|| async {
-                self.inner.put(path, PutPayload::from(bytes.clone())).await.map_err(store_error)
-            })
-            .await
-            .map(drop),
+            [_] => self
+                .outage(|| async {
+                    self.inner.put(path, PutPayload::from(bytes.clone())).await.map_err(store_error)
+                })
+                .await
+                .map(drop),
             parts => {
                 let mut upload = self.inner.put_multipart(path).await.map_err(store_error)?;
                 let sent = parts.iter().map(|r| upload.put_part(PutPayload::from(bytes.slice(r.clone()))));

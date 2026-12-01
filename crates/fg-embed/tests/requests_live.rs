@@ -139,7 +139,12 @@ async fn live_requests_match_requests_md() {
             // rows may commit in a round of their own.
             eventually(deadline, async || p.links().sent("Ack") > before.1[2]).await;
             eventually(deadline, async || heads().await.iter().zip(&was).all(|(now, was)| now > was)).await;
-            (before, state(&s, &db, &p))
+            let after = state(&s, &db, &p);
+            // The window holds all the append's work: no row is still to be computed or rewritten.
+            for q in &counts {
+                assert_eq!(n(&p, q).await, 101, "{row}: {q} right after the window");
+            }
+            (before, after)
         } else {
             let Reply::Actor(routes) = rpc(actor(), vec![]).await else { panic!("ActorOpen answers routes") };
             let link = Link::dial(routes[0].addr.as_ref()).await.unwrap();

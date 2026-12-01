@@ -377,13 +377,17 @@ async fn flush_with(s: &crate::Shared, edits: Edits) -> Result<()> {
     Ok(())
 }
 
-/// Flushes edits unrecorded for `UNRECORDED_FOR`, or one commit interval more (at most
-/// `UNRECORDED_MAX` in all) while leases run or parts wait for a round, which carries them.
-pub(crate) async fn flush_old(s: &crate::Shared) -> Result<()> {
+/// How long catalog rows wait for a round to carry them: `UNRECORDED_FOR`, or one commit interval
+/// more (at most `UNRECORDED_MAX` in all) while leases run or parts wait for a round.
+pub(crate) fn unrecorded_wait(s: &crate::Shared) -> std::time::Duration {
     let leased = !s.fleet.lock().unwrap().leases.is_empty();
     let due = leased || s.intake.lock().unwrap().streams().next().is_some();
-    let wait =
-        if due { (UNRECORDED_FOR + s.config.commit_interval).min(UNRECORDED_MAX) } else { UNRECORDED_FOR };
+    if due { (UNRECORDED_FOR + s.config.commit_interval).min(UNRECORDED_MAX) } else { UNRECORDED_FOR }
+}
+
+/// Flushes edits unrecorded for `unrecorded_wait`.
+pub(crate) async fn flush_old(s: &crate::Shared) -> Result<()> {
+    let wait = unrecorded_wait(s);
     let old = s.blocks.unrecorded.lock().await.since.is_some_and(|t| t.elapsed() >= wait);
     if old { flush(s).await } else { Ok(()) }
 }

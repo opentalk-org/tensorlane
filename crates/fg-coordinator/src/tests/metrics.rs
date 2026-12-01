@@ -110,3 +110,23 @@ async fn a_live_leases_workers_reach_fg_workers_without_a_round() {
     fg_testkit::eventually(Duration::from_secs(3), async || rows().await.len() == 1).await;
     assert_eq!(c.0.fleet.lock().unwrap().leases.len(), 1, "the lease still runs");
 }
+
+#[tokio::test]
+async fn a_beat_that_only_flips_idle_and_running_changes_no_fg_workers_row() {
+    let (c, _s) = crate::leases::tests::coordinator().await;
+    let n = crate::leases::tests::node(&c).await;
+    let s = crate::leases::tests::hello(&n, "n1", false).await;
+    let beat = |status: &str, cpu| {
+        let (name, status, ops) = ("w".into(), status.into(), vec!["f".into()]);
+        let w = fg_model::lease::WorkerState { name, process: 7, alive: true, status, ops };
+        let load = fg_model::lease::NodeLoad { cpu, ..Default::default() };
+        fg_model::wire::Msg::Beat(fg_model::lease::Beat { workers: vec![w], load, ..Default::default() })
+    };
+    s.send(beat("idle", 1.0)).await.unwrap();
+    let rows = async || c.0.catalog.rows::<fg_model::fleet::Worker>(Default::default()).await.unwrap();
+    fg_testkit::eventually(Duration::from_secs(5), async || rows().await.len() == 1).await;
+    s.send(beat("running", 2.0)).await.unwrap();
+    let seen = async || c.0.fleet.lock().unwrap().nodes.values().any(|n| n.load.cpu == 2.0);
+    fg_testkit::eventually(Duration::from_secs(5), seen).await;
+    assert!(changed_workers(&c.0, |_| true).0.is_empty(), "`fg.workers` shows both as running");
+}

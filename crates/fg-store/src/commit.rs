@@ -228,7 +228,7 @@ pub(crate) async fn step(
         manifest.as_ref().map(|m| &m.0).or(old.as_deref()).expect("a table with a head has a manifest");
     let rows_of =
         |id: FileId| lance_head.fragments.iter().find(|f| f.id == id.0).and_then(|f| f.physical_rows);
-    let (mut files, mut coverage) = (vec![], vec![]);
+    let (mut files, mut coverage, mut parts) = (vec![], vec![], vec![]);
     for f in &c.files {
         files.push(file_row(c.table, f, to)?);
         // Cells of an op key that is no current recipe's still cover under that key.
@@ -238,9 +238,11 @@ pub(crate) async fn step(
         let recipe = current.map(|r| r.recipe).or(f.op_key());
         let rows = rows_of(f.fragment()).map(|r| r as u64);
         let covered = rows.zip(recipe).and_then(|(rows, r)| cellrun_io::coverage(c.table, f, rows, r, None));
+        let part = covered.is_none() && matches!(f.kind, FileKind::Cells { failed: 0, .. });
+        parts.extend(rows.zip(recipe).filter(|_| part).map(|(n, r)| (f, n, r)));
         coverage.extend(covered);
     }
-    if !coverage.is_empty() {
+    if !coverage.is_empty() || !parts.is_empty() {
         let before = match (on, &head) {
             (Some(b), _) => b.files.clone(),
             (None, Some(h)) => catalog.files(c.table, h.version).await?,
@@ -248,6 +250,17 @@ pub(crate) async fn step(
         };
         let live = before.into_iter().chain(files.clone()).filter(|f| !replaced.contains(&f.fragment));
         let live: Vec<_> = live.collect();
+        for (f, rows, recipe) in parts {
+            let had = |v: &fg_model::record::Coverage| Some(&v.column_name) == f.column().as_ref();
+            let had = coverage.iter().any(|v| v.fragment == f.fragment() && had(v));
+            if !had && keep::together(store, f, &live, rows).await? {
+                let mut last = f.clone(); // the run that completes the fragment's cells
+                if let FileKind::Cells { whole, .. } = &mut last.kind {
+                    *whole = true;
+                }
+                coverage.extend(cellrun_io::coverage(c.table, &last, rows, recipe, None));
+            }
+        }
         for v in &mut coverage {
             v.files_read = keep::reads(&v.column_name, v.fragment, &recipes, &live);
         }

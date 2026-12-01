@@ -162,20 +162,13 @@ pub async fn sweep(store: &Store, catalog: &Catalog, plan: &GcPlan) -> Result<Gc
         let lances: BTreeSet<u64> = kept.iter().map(|k| lance(k)).collect();
         let old = versions.iter().filter(|v| gone.contains(&v.version) && !lances.contains(&lance(v)));
         let old: BTreeSet<u64> = old.map(lance).collect();
-        paths.extend(deletions(store, t.id, &old, &lances).await?);
+        paths.extend(deletions(store, catalog, t.id, &old, &lances).await?);
+        let delete = |of: &str, w: String| format!("DELETE FROM {of} WHERE table_id = {} AND {w}", t.id.0);
         if !gone.is_empty() {
-            forget.push(format!(
-                "DELETE FROM versions WHERE table_id = {} AND version IN ({})",
-                t.id.0,
-                list(gone.iter().copied())
-            ));
+            forget.push(delete("versions", format!("version IN ({})", list(gone.iter().copied()))));
         }
         if !dead.is_empty() {
-            forget.push(format!(
-                "DELETE FROM files WHERE table_id = {} AND id IN ({})",
-                t.id.0,
-                list(dead.iter().map(|f| f.id.0))
-            ));
+            forget.push(delete("files", format!("id IN ({})", list(dead.iter().map(|f| f.id.0)))));
         }
         report.versions_removed += gone.len() as u64;
         report.bytes_removed += dead.iter().map(|f| f.size).sum::<u64>();
@@ -266,14 +259,27 @@ async fn files(catalog: &Catalog, t: Option<TableId>) -> Result<Vec<File>> {
     on!(catalog, p => sqlx::query_as(sqlx::AssertSqlSafe(sql)).fetch_all(p).await).ctx("catalog")
 }
 
-/// The deletion files of removed Lance versions `old` that no kept neighbour (in `kept`) names;
-/// a vector held inline in the manifest has none.
+/// Raised past each Lance version of `t` whose manifest names a deletion file (`stage`, `reconcile`).
+pub(crate) fn deletion_counter(t: TableId) -> String {
+    format!("deletions/{}", t.0)
+}
+
+/// Whether `m` names a deletion file: a vector held inline in the manifest has none.
+pub(crate) fn names_deletion_files(m: &lance::table::format::Manifest) -> bool {
+    m.fragments.iter().any(|f| f.deletion_file.as_ref().is_some_and(|d| d.inline.is_none()))
+}
+
+/// The deletion files of removed Lance versions `old` that no kept neighbour (in `kept`) names.
+/// Versions from the table's `deletion_counter` on name none: their manifests are not read.
 async fn deletions(
     store: &Store,
+    catalog: &Catalog,
     t: TableId,
     old: &BTreeSet<u64>,
     kept: &BTreeSet<u64>,
 ) -> Result<Vec<Path>> {
+    let below = crate::snapshot::counter(catalog, &deletion_counter(t)).await?;
+    let old: Vec<u64> = old.range(..below).copied().collect();
     let near = old.iter().flat_map(|v| [kept.range(..v).next_back(), kept.range(v..).next()]).flatten();
     let near: BTreeSet<u64> = near.copied().collect();
     let base = Path::from(store.table_path(t));
@@ -281,14 +287,9 @@ async fn deletions(
         let base = base.clone();
         async move {
             let m = store.manifest(t, v).await?;
-            let named = m.fragments.iter().filter_map(|f| {
-                Some(deletion_file_path(
-                    &base,
-                    f.id,
-                    f.deletion_file.as_ref().filter(|d| d.inline.is_none())?,
-                ))
-            });
-            Ok::<_, fg_model::Error>(named.map(|p| p.to_string()).collect::<Vec<_>>())
+            let files = m.fragments.iter().filter_map(|f| Some((f.id, f.deletion_file.as_ref()?)));
+            let files = files.filter(|f| f.1.inline.is_none()).map(|f| deletion_file_path(&base, f.0, f.1));
+            Ok::<_, fg_model::Error>(files.map(|p| p.to_string()).collect::<Vec<_>>())
         }
     };
     let (gone, stay) = futures::try_join!(

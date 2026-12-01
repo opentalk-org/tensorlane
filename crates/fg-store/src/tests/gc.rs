@@ -132,6 +132,32 @@ async fn sweep_keeps_what_kept_versions_name() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_sweep_deletes_the_deletion_files_only_removed_versions_name() -> Result<()> {
+    let s = TempStore::default();
+    let (store, catalog) = (Store::new(Arc::new(s.faults.clone()), &s.url)?, catalog(&s).await?);
+    let t = catalog.create_table("t").await?;
+    let n = 640_000;
+    let ids: ArrayRef = Arc::new(StringArray::from_iter_values((0..n).map(|i| format!("k{i}"))));
+    let pos: ArrayRef = Arc::new(Pos::to_arrow(&(0..n).map(|i| Pos(vec![i])).collect::<Vec<_>>()));
+    let rows = RecordBatch::try_from_iter([("_id", ids), ("_pos", pos)])?;
+    let change = |files, deletes| [Change { table: t, files, deletes, job: None }];
+    let first = change(vec![write_fragment(&store, t, FileId(16), &rows).await?], vec![]);
+    commit(&store, &catalog, &first).await?;
+    // Every 8th row: a vector past 64 KiB, so Lance 2 names a file; Lance 3 names another.
+    let at = |o: std::ops::Range<u32>, k: usize| -> Vec<RowAddr> {
+        o.step_by(k).map(|o| RowAddr::new(FileId(16), o)).collect()
+    };
+    commit(&store, &catalog, &change(vec![], at(0..n as u32, 8))).await?;
+    commit(&store, &catalog, &change(vec![], at(1..2, 1))).await?;
+    s.faults.take_requests();
+    sweep(&store, &catalog, &GcPlan { before: i64::MAX as u64, ..Default::default() }).await?;
+    let (_, deleted) = deletes(&s);
+    let files: Vec<&String> = deleted.iter().filter(|k| k.contains("/_deletions/")).collect();
+    assert_eq!(files.len(), 1, "Lance 2's deletion file goes, Lance 3's stays: {deleted:?}");
+    Ok(())
+}
+
 async fn pack(store: &Store, id: u64) -> Result<(PackFile, Pack)> {
     let mut w = PackWriter::new(FileId(id));
     w.push(Key([9; 16]), bytes::Bytes::from_static(b"blob"));

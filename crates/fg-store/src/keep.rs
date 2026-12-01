@@ -1,11 +1,14 @@
 //! `keep=` key sets and recipe masks of the overlay. A `keep` is one catalog alias row: the new
 //! op key accepts the cells of the keys it keeps, so nothing is rewritten and recording it is O(1).
+//! Also what coverage holds: what a cell reads (`reads`), and runs that complete a fragment together.
 
 use crate::Ctx;
 use crate::catalog::{Catalog, on};
-use fg_model::Result;
+use crate::tables::FileRef;
+use arrow_array::cast::AsArray;
 use fg_model::ids::{FileId, Key, TableId};
 use fg_model::record::{Args, File, Recipe, Time};
+use fg_model::{Error, Result};
 use std::collections::BTreeMap;
 
 /// Per computed column (by name), the op keys whose cells the overlay shows: the current
@@ -49,6 +52,46 @@ pub fn reads(column: &str, fragment: FileId, recipes: &[Recipe], files: &[File])
     runs.sort_unstable();
     let names = std::iter::once(format!("f{}", fragment.0)).chain(runs.iter().map(|r| format!("c{r}")));
     names.collect::<Vec<_>>().join(",")
+}
+
+/// Whether the live cell runs (`live`) of new run `f`'s fragment, column and op key, under its
+/// recipe, together hold a successful cell for each of the fragment's `rows` rows, the newest run
+/// per row winning: a lease writing the cells of a fragment it made flushes them over rounds, and
+/// the round that completes them covers it. Distinct offsets count, so overlapping runs never add
+/// up twice. Each run's offsets (`fg.cellrun` schema metadata) and failed column are read from
+/// its file, and only when two or more runs could add up to the fragment.
+pub async fn together(store: &crate::objstore::Store, f: &FileRef, live: &[File], rows: u64) -> Result<bool> {
+    use crate::tables::{FileKind, file_path, open, read_columns};
+    use fg_model::formats::{CELLRUN_META, FAILED_COLUMN};
+    let FileKind::Cells { fragment, column, op_key, failed: 0, .. } = &f.kind else { return Ok(false) };
+    let same = |l: &&File| l.fragment == *fragment && l.column_name.as_ref() == Some(column);
+    let mut runs: Vec<&File> = live.iter().filter(same).filter(|l| l.op_key == Some(*op_key)).collect();
+    if runs.len() < 2 || runs.iter().map(|r| r.rows).sum::<u64>() < rows {
+        return Ok(false);
+    }
+    runs.sort_by_key(|r| (r.version, r.id));
+    let read = runs.iter().map(|r| async move {
+        let corrupt = |e: &dyn std::fmt::Display| Error::Corrupt(format!("cell run {}: {e}", r.id.0));
+        let reader = open(store, &file_path(store, r.table_id, &format!("c{}", r.id.0)), r.size).await?;
+        let schema = arrow_schema::Schema::from(reader.schema().as_ref());
+        let meta = schema.metadata().get(CELLRUN_META).ok_or_else(|| corrupt(&"no metadata"))?;
+        let meta: serde_json::Value = serde_json::from_str(meta).map_err(|e| corrupt(&e))?;
+        let spans: Vec<(u32, u32)> =
+            serde_json::from_value(meta["ranges"].clone()).map_err(|e| corrupt(&e))?;
+        let failed = read_columns(&reader, &[FAILED_COLUMN]).await?.column(0).as_boolean().clone();
+        Ok::<_, Error>((r.id, meta["recipe"].clone(), spans, failed))
+    });
+    let read = futures::future::try_join_all(read).await?;
+    let recipe = read.iter().find(|r| r.0 == f.id).map(|r| r.1.clone());
+    let mut held = vec![false; rows as usize];
+    for (_, _, spans, failed) in read.iter().filter(|r| Some(&r.1) == recipe.as_ref()) {
+        for (e, o) in spans.iter().flat_map(|&(lo, hi)| lo..hi).enumerate() {
+            if let Some(cell) = held.get_mut(o as usize) {
+                *cell = !failed.value(e);
+            }
+        }
+    }
+    Ok(held.into_iter().all(|c| c))
 }
 
 #[cfg(test)]

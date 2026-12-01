@@ -117,7 +117,8 @@ pub(crate) fn stages(lease: &Lease, ir: &LeaseIr) -> Result<Vec<Stage>> {
         }
         st.streams = streams(lease, &st.params)?;
         let declared = state.declared.iter().find(|d| d.0 == lease.table && d.1 == *column);
-        let declared = declared.map(|d| fg_store::schema::field_of(column, Some(d.2.as_str()))).transpose()?;
+        let declared =
+            declared.map(|d| fg_store::schema::field_of(column, Some(d.2.as_str()))).transpose()?;
         st.declared = declared.map(|f| f.data_type().clone());
         let workers = lease.env.workers.iter().find(|w| w.ops.iter().any(|l| l.op == op.name));
         st.slots = workers.map_or(1, |w| w.count.max(1) as usize);

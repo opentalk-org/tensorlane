@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 from conftest import FG, wait_until
+from env_ops import cpus, gathered
 from test_cache import column, table
 
 import fieldgraph as fg
@@ -108,13 +109,17 @@ def doubled(x: int) -> int:
     return 2 * x
 
 
-def test_profile_never_changes_keys_and_explicit_workers_win(p):
-    t = p.table("t", [{"id": str(i), "x": i} for i in range(4)])
+def test_profile_never_changes_keys_and_explicit_workers_win(p, tmp_path):
+    n = cpus(p)
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(min(128, 2 * n))])
     key = "SELECT op_key FROM fg.ops WHERE name = '{}' AND current"
-    t["a"] = fg.op(sized, name="plain")(t.x)
-    t["b"] = fg.op(sized, name="io", profile="io")(t.x)
-    t["c"] = fg.op(sized, name="cpu", profile="cpu")(t.x)
-    assert p.run(t).wait(30).status == "succeeded"
+    # Each stage's calls wait until all its slots run: a slot starts its worker only when the others
+    # are busy. One job per profile, as io alone fills the process's worker cap (workers.md).
+    stages = [("a", "plain", None, n), ("b", "io", "io", min(128, 2 * n)), ("c", "cpu", "cpu", n)]
+    for c, name, profile, k in stages:
+        (tmp_path / c).mkdir()
+        t[c] = fg.op(gathered, name=name, profile=profile)(t.x, str(tmp_path / c), k)
+        assert p.run(t[c]).wait(30).status == "succeeded"
     procs = "SELECT count(DISTINCT process) FROM fg.workers WHERE array_has(ops, '{}')"
     io, cpu = column(p, procs.format("io"))[0], column(p, procs.format("cpu"))[0]
     assert cpu >= 1 and io == min(128, 2 * cpu), "io: two processes per CPU; cpu: one"
@@ -122,7 +127,7 @@ def test_profile_never_changes_keys_and_explicit_workers_win(p):
     assert column(p, plain) == [cpu], "no profile: the default placement, one process per CPU"
     # The same op under another profile keeps its key: rerun hits every cell.
     plain = column(p, key.format("plain"))
-    t["a"] = fg.op(sized, name="plain", profile="io")(t.x)
+    t["a"] = fg.op(gathered, name="plain", profile="io")(t.x, str(tmp_path / "a"), n)
     assert column(p, key.format("plain")) == plain
     job = p.run(t.a).wait(10)
     assert column(p, f"SELECT \"read\" FROM fg.edges WHERE job = '{job.id}' AND op = 'plain'") == [0]
