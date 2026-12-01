@@ -138,7 +138,8 @@ impl Node {
         };
         let t = lease.table;
         let v = lease.lance.iter().find(|l| l.0 == t).map(|l| l.1);
-        let v = v.ok_or_else(|| Error::Invalid("a compaction lease names its table's Lance version".into()))?;
+        let v =
+            v.ok_or_else(|| Error::Invalid("a compaction lease names its table's Lance version".into()))?;
         let mine = |f: &&fg_model::record::File| f.table_id == t && fragments.contains(&f.fragment);
         let files: Vec<_> = lease.state.files.iter().filter(mine).cloned().collect();
         let done =
@@ -253,7 +254,6 @@ impl Node {
         };
         let mut sink = Sink::new(self.store.clone(), p, rows, self.interval);
         (sink.puts, sink.internal.1) = (self.puts.clone(), relayed);
-        // The fg.calls sibling has no followers, so no push.
         let mut push = |p: &Publisher| match p.errors_to {
             Some(_) => mpsc::channel(1).0,
             None => edge(p.table(), mpsc::channel(1).0, QUEUE),

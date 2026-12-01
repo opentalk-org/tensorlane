@@ -96,6 +96,8 @@ pub(crate) struct Run {
     edges: edges::Edges,
     /// Its run and the editable tables it reads with the heads it read (`groups::caught_up`).
     again: Option<Again>,
+    /// Its `fg.jobs` row lacks inputs it followed since (`Shared::followed`): its next round writes it.
+    stale: bool,
 }
 
 /// A job's run, the editable tables it read at the heads it read, and its targets granted once

@@ -178,7 +178,8 @@ async fn changes(
 
 /// Whether every stored chain of `op_key` on `t` returned after its last link read each of
 /// `inputs` at its head under the same `limit=` (streaming.md: same key, previous success, no
-/// input change is a hit). Two catalog reads, whatever the number of chains, and one per job.
+/// input change is a hit). A link reads at its lease's planned head, and live what its own job
+/// commits after (`options::expanded`). Catalog reads: two, one per job, one per input moved.
 pub(crate) async fn returned(
     catalog: &Catalog,
     (t, op_key, limit): (TableId, Key, Option<u64>),
@@ -187,7 +188,8 @@ pub(crate) async fn returned(
     let mut heads = vec![];
     for name in inputs {
         let Some(input) = catalog.table_id(name).await? else { return Ok(false) };
-        heads.push(catalog.head(input).await?);
+        let Some(head) = catalog.head(input).await? else { return Ok(false) };
+        heads.push((input, head));
     }
     let binds = vec![t.0.into(), op_key.to_string().into()];
     let mine = "table_id = ? AND op_key = ?";
@@ -199,13 +201,24 @@ pub(crate) async fn returned(
     );
     let links = catalog.rows::<LinkRow>(Query { filter: Some(last), binds, ..Query::default() });
     let (chains, links) = futures::try_join!(chains, links)?;
-    let read = |c: &Chain| links.iter().find(|l| l.call_key == c.call_key).map(|l| l.read_version);
-    let done = |c: &Chain| {
-        c.status == fg_model::record::ChainStatus::Returned
-            && read(c).is_some_and(|v| heads.iter().all(|h| *h == Some(v)))
-    };
+    let last = |c: &Chain| links.iter().find(|l| l.call_key == c.call_key);
+    let done = |c: &Chain| c.status == fg_model::record::ChainStatus::Returned && last(c).is_some();
     if chains.is_empty() || !chains.iter().all(done) {
         return Ok(false);
+    }
+    for (input, head) in heads {
+        let behind: Vec<&LinkRow> =
+            chains.iter().filter_map(last).filter(|l| l.read_version != head).collect();
+        let Some(from) = behind.iter().map(|l| l.read_version).min() else { continue };
+        let later = catalog.versions_after(input, from).await?;
+        let live = |l: &&LinkRow| {
+            let mut after = later.iter().filter(|v| v.version > l.read_version && v.version <= head);
+            let all = l.read_version < head && after.clone().count() as u64 == head - l.read_version;
+            all && after.all(|v| v.job == Some(l.job))
+        };
+        if !behind.iter().all(live) {
+            return Ok(false);
+        }
     }
     let mut jobs: Vec<_> = chains.iter().map(|c| c.job).collect();
     jobs.dedup(); // a repeat left over costs one more read

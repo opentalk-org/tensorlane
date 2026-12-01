@@ -1347,6 +1347,52 @@ Per [benchmarks.md](benchmarks.md) and [requests.md](requests.md). Each check me
 `crates/fg-coordinator/tests/id_join.rs` — **64 lines** (MVP 5, opt-in: `--ignored`, run in release by `test_ops_overhead.py`)
 - `id_merge_join_cpu_per_round` — `validate::ids` over 1M `_id`s from 100 simulated nodes, even and skewed (one node holds half), with 1% committed hits; prints seconds per round.
 
+## Speed: what a user waits for (latency and incremental cost at scale) — 26 tests
+
+What a user feels, measured on the release build, each against a floor taken in the same run. Latency floors are a plain script doing the same work (process start, import, call, Lance write) plus the round trips [requests.md](requests.md) lists × the link RTT; checks pass at ≥ 75% of the floor (wall time ≤ floor / 0.75). "Flat" means the 1M-row figure is ≤ 1.2× the 10k-row figure (plus 1 RTT), so cost follows the change, not the table.
+
+`benches/speed/test_latency.py` — **0 lines** (MVP 2)
+- `import_and_open_a_big_store` — `import fieldgraph` + `fg.project()` + `fg.tables` over a store of 10k tables and 100k versions: within the floor of `import pyarrow, lance` + one catalog read, and flat against a store of 10 tables.
+- `first_row_cold` — `p.run` until the first output row is visible to `p.sql`, with no worker running and an op importing a 1 s module: ≤ floor / 0.75, the floor being a fresh `python -c` that imports and calls it once.
+- `first_row_warm` — the same with warm workers: ≤ floor / 0.75 over a warm plain call, at 0 ms and 150 ms.
+- `one_row_job_end_to_end` — submit to `wait()` returning for a 1-row job, warm: ≤ the requests.md round trips × RTT + 50 ms, at 0 ms and 150 ms.
+- `cancel_stops_every_worker_quickly` — `job.cancel()` on a job with 8 busy workers: every worker process idle or gone and the job `cancelled` within 1 s; no row committed after the cancel returns.
+- `ctrl_c_in_the_client_leaves_a_clean_job` — SIGINT to a client inside `wait()`: the client exits within 1 s, and the job either keeps running to `succeeded` (embed: cancelled) with no orphan process, temp dir or lease left.
+- `definition_errors_fail_before_any_worker` — a misspelled column, a type conflict, a missing table: `p.run`/`p.table` raises within 100 ms and no worker process starts.
+- `first_run_of_a_new_environment` — an op needing a package not yet in the uv cache: the first run's environment setup is ≤ `uv pip install` of it / 0.75; a second project with the same lock reuses it in ≤ 1 s.
+- `a_joining_node_takes_its_first_lease_quickly` — cluster: a node started while a job waits gets its first lease within one commit interval + 1 RTT after it connects.
+
+`benches/speed/test_incremental.py` — **0 lines** (MVP 3)
+- `one_changed_row_over_1m_is_flat` — 1M rows computed; update 1 row and rerun: 1 call, and wall time, bytes read and peak RSS flat against the same at 10k rows.
+- `one_deleted_row_over_1m_is_flat` — the same for deleting 1 row: no calls, and flat.
+- `one_appended_row_over_1m_is_flat` — the same for appending 1 row: 1 call, and flat.
+- `one_changed_row_through_a_chain_is_flat` — 1M rows through row op → 1→N expansion → stream → view → join: one changed row makes only its own descendants' calls (counted per op), and wall time is flat.
+- `an_edited_op_reruns_only_itself_and_what_it_changed` — edit one op of a 3-op chain over 100k rows so its output is unchanged: only it reruns; edit it so its output changes: it and its descendants rerun, nothing upstream.
+- `unchanged_rerun_over_1m_is_flat` — no change, rerun: 0 calls, 0 store writes, and wall time flat (≤ 1.2× the 10k figure + 1 RTT).
+- `a_lost_node_redoes_only_its_unfinished_calls` — cluster, 100k rows over 2 nodes, one killed mid-job: total calls ≤ rows + the lost node's in-flight calls, and wall time ≤ the run without loss × 1.5.
+- `many_small_appends_stay_fast` — 10k one-row appends: p99 append latency ≤ 2 × p50, then a full `ORDER BY _pos` scan and an aggregate within 2× of the same rows appended in one call (fragments compacted).
+- `many_concurrent_jobs` — 100 jobs over distinct tables submitted at once: all succeed, total throughput ≥ 75% of one job over all rows, the longest job ≤ 3× the median, and coordinator RSS flat against 10 jobs.
+- `a_graph_of_1000_ops_plans_fast` — 1000 ops in a chain/fan: definition plus `p.run` to first lease ≤ 1 s, and an unchanged rerun ≤ 1 s.
+- `long_history_time_travel_is_flat` — a table with 100k versions: `VERSION AS OF` an old and the newest version, and listing its history, flat against 100 versions.
+- `wide_rows_and_big_cells` — 1000 columns × 10k rows, and 100 MB cells × 20 rows, through a 1→1 op: ≥ 75% of the plain-script floor, peak RSS ≤ 3 cells + 256 MiB.
+
+`benches/speed/test_soak.py` — **0 lines** (MVP 4)
+- `a_follow_job_stays_flat_for_ten_minutes` — a follow job fed 10 appends/s for 10 min (scaled soak): RSS, open fds, threads and temp-dir bytes of every fieldgraph process have a least-squares slope ≈ 0 (the last-minute mean ≤ 1.1× the second-minute mean).
+- `an_idle_cluster_is_quiet` — a server, 2 nodes and warm workers with nothing to do for 60 s: total CPU ≤ 2% of one core, 0 store requests, and ≤ 1 coordinator message per node per second.
+- `workers_recycled_many_times_leak_nothing` — 2000 jobs that each start and stop workers: process count, fds, `/dev/shm` memfds and temp dirs back to their start values.
+- `throughput_does_not_decay_over_100_runs` — 100 successive incremental runs of 10k new rows each: the last 10 runs' rows/s ≥ 90% of the first 10.
+- `catalog_and_store_grow_linearly` — after the 100 runs above, catalog size and store object count per committed row stay within 1.2× of their value after 10 runs.
+
+## Robustness: messy failures — 6 tests
+
+`tests/test_messy_failures.py` — **0 lines** (MVP 5)
+- `a_hung_worker_is_timed_out_and_its_rows_retried` — an op that hangs forever on one row with `timeout=`: the call is killed at the timeout, the other rows of its batch succeed, the hung row is failed with a timeout error, and the job ends.
+- `a_worker_killed_mid_batch_retries_only_its_batch` — SIGKILL and a segfault (`ctypes.string_at(0)`) in the middle of a batch: the batch is retried on a fresh worker, every row ends exactly once, and only the dead worker's rows rerun.
+- `a_full_disk_fails_loudly_and_recovers` — the temp dir and then the store on a small full tmpfs: the job fails naming the path and ENOSPC, nothing is half-committed, and after space is freed a rerun succeeds with the same values.
+- `s3_throttling_slows_but_never_fails` — the S3 fake answers 30% of requests with `503 SlowDown` and adds 500 ms to others: the job succeeds with the same values, and retries back off (no request storm: requests ≤ 2× the unthrottled count).
+- `two_clients_running_the_same_job_do_the_work_once` — two processes call `p.run(t.y)` on one store at the same time: both see `succeeded` and the same values, and every row's op ran exactly once.
+- `a_coordinator_killed_mid_commit_loses_at_most_one_round` — cluster: the server killed during a round commit, then restarted: the job resumes, values equal a clean run, and calls redone ≤ one round's worth.
+
 ## Request matrix (every shape, embed and cluster) — 36 tests
 
 Each test runs the shape once on a small input and asserts the count of client→coordinator requests, coordinator→store requests and network round trips equals the minimum stated for that shape in [requests.md](requests.md) (a plain-script baseline where requests.md gives one). One parametrized function per mode; each shape is one planned test.

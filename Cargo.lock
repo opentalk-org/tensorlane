@@ -2055,6 +2055,7 @@ dependencies = [
  "futures",
  "object_store 0.14.2",
  "reqwest 0.13.5",
+ "sqlx",
  "tokio",
 ]
 

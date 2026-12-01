@@ -57,3 +57,13 @@ impl Limit {
         self.state.lock().unwrap().0
     }
 }
+#[test]
+fn rows_per_call_double_at_each_cut_while_the_last_call_returned_quick() {
+    let limit = Limit::new(4);
+    assert_eq!((limit.cut(), limit.cut()), (1, 1), "no call returned yet");
+    limit.timed(1, Duration::from_millis(20)); // quick, though its time per row fits only 1 row
+    let cuts: Vec<usize> = (0..12).map(|_| limit.cut()).collect();
+    assert_eq!(cuts, [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 1024], "no wait for a return per size");
+    limit.timed(1024, QUICK * 2);
+    assert_eq!((limit.cut(), limit.cut()), (1024, 1024), "a call past quick stops the growth");
+}

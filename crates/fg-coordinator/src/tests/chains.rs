@@ -128,6 +128,23 @@ async fn a_warm_rerun_of_a_returned_stream_makes_no_lease() {
     let done = tokio::time::timeout(ten, c.wait(warm)).await.expect("nothing to wait for").unwrap();
     assert_eq!(done, fg_model::record::JobState::Succeeded);
     assert_eq!(s.faults.take_requests(), [], "no store request");
+    // Its link read t at its lease's planned head; the cells its own job committed after it, it
+    // read live: still a hit. Another job's commit runs it.
+    let lance = c.0.catalog.head_row(t).await.unwrap().unwrap().lance;
+    let moved = async |version: u64, by: fg_model::ids::JobId| {
+        use fg_model::record::{Head, Version, VersionKind};
+        let (job, kind) = (Some(by), VersionKind::Job);
+        let v = Version { table_id: t, version, job, committed, rows: 0, lance, kind, round: None };
+        c.0.catalog.put(&[v]).await.unwrap();
+        c.0.catalog.put(&[Head { table_id: t, version, lance }]).await.unwrap();
+        submit(None).await
+    };
+    let live = moved(head + 1, job).await;
+    assert!(!leased(live), "its own job's cells: no lease");
+    tokio::time::timeout(ten, c.wait(live)).await.expect("nothing to wait for").unwrap();
+    let other = moved(head + 2, fg_model::ids::JobId(99)).await;
+    assert!(leased(other), "another job's commit runs it");
+    c.cancel(other).await;
     let limited = submit(Some(3)).await;
     assert!(leased(limited), "the chain ran without limit=: limit=3 runs it");
     // Afresh: a sample's links do not hold for the full input, nor its first links, which a start

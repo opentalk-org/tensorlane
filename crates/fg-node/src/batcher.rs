@@ -4,7 +4,8 @@
 //! - **Packing.** A `Batch` op's rows go into calls of at most `max_items` rows and, with a cost
 //!   column, at most `max_cost` total cost, cheapest first; a row costing more goes alone. A row
 //!   op's rows go into calls of `Limit::rows` rows, which the worker runs one by one, each with
-//!   its own seed (dynamic batching: it doubles while calls are quick and halves when slow).
+//!   its own seed (dynamic batching: each new call doubles while the last call returned quick, and
+//!   a slow one halves them).
 //! - **Attempts.** A failed call of several rows (an OOM, or any failure of a `Batch` call) is
 //!   halved and each half called again, so successful siblings keep their values and a bad row is
 //!   isolated. The rows a row op's call reports failed, or all its rows when the call fails as a
@@ -29,7 +30,7 @@ use fg_model::wire::{Call, Msg};
 use fg_model::{Error, Result};
 use lance::deps::datafusion::arrow::compute::cast;
 use std::sync::Mutex;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 use tokio::sync::Notify;
 
@@ -207,8 +208,9 @@ pub(crate) struct Limit {
     max: usize,
     state: Mutex<(usize, usize)>,
     freed: Notify,
-    /// A row op's rows per call (dynamic batching).
+    /// A row op's rows per call (dynamic batching), and whether the last call returned quick.
     rows: std::sync::atomic::AtomicUsize,
+    growing: AtomicBool,
 }
 
 pub(crate) struct Permit<'a>(&'a Limit);
@@ -223,7 +225,8 @@ impl Drop for Permit<'_> {
 impl Limit {
     pub(crate) fn new(max: usize) -> Limit {
         let max = max.max(1);
-        Limit { max, state: Mutex::new((max, 0)), freed: Notify::new(), rows: 1.into() }
+        let (state, freed, rows, growing) = (Mutex::new((max, 0)), Notify::new(), 1.into(), false.into());
+        Limit { max, state, freed, rows, growing }
     }
 
     /// Calls in flight at most.
@@ -249,11 +252,20 @@ impl Limit {
         let mut s = self.state.lock().unwrap();
         s.0 = (s.0 / 2).max(1);
         self.rows.store((self.rows() / 2).max(1), Relaxed);
+        self.growing.store(false, Relaxed);
     }
 
     /// Rows per call start over at one.
     pub(crate) fn restart(&self) {
         self.rows.store(1, Relaxed);
+        self.growing.store(false, Relaxed);
+    }
+
+    /// The rows of the next call: the rows per call now, doubled for the call after it while the
+    /// last call returned quick, so growth never waits for a call of each size to return.
+    pub(crate) fn cut(&self) -> usize {
+        let grow = |now: usize| Some((2 * now).min(MAX_ROWS)).filter(|_| self.growing.load(Relaxed));
+        self.rows.try_update(Relaxed, Relaxed, grow).unwrap_or_else(|now| now)
     }
 
     /// A row op's rows per call now.
@@ -273,6 +285,7 @@ impl Limit {
             _ => now,
         };
         self.rows.store(next, Relaxed);
+        self.growing.store(took < QUICK, Relaxed);
     }
 
     pub(crate) fn success(&self) {

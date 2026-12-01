@@ -350,7 +350,8 @@ pub(crate) fn tally(counts: &mut BTreeMap<String, Count>, c: &fg_model::part::Ce
 impl Shared {
     /// A round's catalog edits: the terminal records of the jobs `kept` ends (when `ends`: they
     /// ride the round's manifest, so a job's outputs and its end become durable together, contracts
-    /// §8.16), then the `fg.edges` rows of each job it commits parts of, with those parts.
+    /// §8.16), the records of the others that followed new inputs (`Run::stale`), then the
+    /// `fg.edges` rows of each job it commits parts of, with those parts.
     pub(crate) fn round_edits(
         &self,
         kept: &[(crate::intake::StreamId, Vec<crate::intake::Pending>)],
@@ -359,15 +360,17 @@ impl Shared {
     ) -> (Vec<Job>, Vec<(TableId, CatalogEdit)>) {
         let last: BTreeMap<crate::intake::StreamId, u64> =
             kept.iter().filter_map(|(id, ps)| Some((*id, ps.last()?.part.seq))).collect();
-        let (intake, runs) = (self.intake.lock().unwrap(), self.runs.lock().unwrap());
+        let (intake, mut runs) = (self.intake.lock().unwrap(), self.runs.lock().unwrap());
         let (mut ending, mut edges) = (vec![], vec![]);
         for job in jobs.values().collect::<std::collections::BTreeSet<_>>() {
-            let Some(run) = runs.get(job) else { continue };
+            let Some(run) = runs.get_mut(job) else { continue };
             let mut counts = run.counts.clone();
             let mine = kept.iter().filter(|(id, _)| jobs[id] == *job).flat_map(|(_, ps)| ps);
             mine.clone().flat_map(|p| &p.part.cells).for_each(|c| _ = tally(&mut counts, c));
             if ends && intake.ends(*job, &last) == Some(run.open) {
                 ending.push(self.terminal(run, &counts, &Event::End(counts.values().copied().collect())));
+            } else if ends && std::mem::take(&mut run.stale) {
+                edges.push((PROJECT, CatalogEdit::Job(run.record.clone()))); // the inputs it followed
             }
             edges.extend(run.edges.edits(*job, &counts, mine.map(|p| &p.part)));
         }

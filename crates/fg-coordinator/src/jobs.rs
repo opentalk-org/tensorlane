@@ -216,7 +216,7 @@ impl Shared {
         let (since, meters) = (std::time::Instant::now(), BTreeMap::new());
         let again =
             (!edited.is_empty() || !later.is_empty()).then(|| (Arc::new(submit.clone()), edited, later));
-        let run = Run { record, counts, open, ops, since, meters, restarts: 0, again, edges };
+        let run = Run { record, counts, open, ops, since, meters, restarts: 0, again, edges, stale: false };
         self.runs.lock().unwrap().insert(job, run);
         for group in grants {
             let leases = group.into_iter().map(|(lease, ids)| {

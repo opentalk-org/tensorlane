@@ -84,6 +84,22 @@ fn state(s: &TempStore, db: &std::path::Path, p: &Embed) -> Tally {
     let seen = r.iter().map(|r| format!("{:?} {} {:?}", r.op, r.path, r.range)).collect();
     (Counts { tx: transactions(db), ..Counts::of(&r) }, m, seen)
 }
+/// The catalog tables and indexes each write transaction from the `from`th on wrote: the WAL's
+/// pages of each, named by `dbstat`.
+async fn written(db: &std::path::Path, from: u32) -> Vec<String> {
+    use sqlx::Connection;
+    let url = format!("sqlite://{}?mode=ro", db.display());
+    let mut c = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    let q = sqlx::query_as::<_, (String, i64)>("SELECT name, pageno FROM dbstat");
+    let pages = q.fetch_all(&mut c).await.unwrap_or_default();
+    let name = |p: u32| pages.iter().find(|r| r.1 == p as i64).map_or(format!("page {p}"), |r| r.0.clone());
+    let txs = fg_testkit::transaction_pages(db).into_iter().enumerate().skip(from as usize);
+    txs.map(|(i, ps)| {
+        let names: std::collections::BTreeSet<String> = ps.into_iter().map(name).collect();
+        format!("tx {i}: {}", names.into_iter().collect::<Vec<_>>().join(" "))
+    })
+    .collect()
+}
 const ROWS: &str = "follow.append follow.views5 actor.call actor.ckpt";
 
 #[tokio::test]
@@ -133,13 +149,21 @@ async fn live_requests_match_requests_md() {
                 heads
             };
             let was = heads().await;
+            let from = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_micros() as i64;
             let before = state(&s, &db, &p);
             rpc(Rpc::Append { table: "t".into() }, rows(100..101)).await;
             // Its round's Ack comes after the round's catalog transaction and notices; the views'
             // rows may commit in a round of their own.
             eventually(deadline, async || p.links().sent("Ack") > before.1[2]).await;
             eventually(deadline, async || heads().await.iter().zip(&was).all(|(now, was)| now > was)).await;
-            let after = state(&s, &db, &p);
+            let mut after = state(&s, &db, &p);
+            // What the catalog wrote since the append, to name each transaction on a mismatch.
+            for t in cat.tables().await.unwrap() {
+                for v in cat.versions(t.id).await.unwrap().into_iter().filter(|v| v.committed.0 >= from) {
+                    after.2.push(format!("version {}@{} r{:?} {:?}", t.name, v.version, v.round, v.kind));
+                }
+            }
+            after.2.extend(written(&db, before.0.tx).await);
             // The window holds all the append's work: no row is still to be computed or rewritten.
             for q in &counts {
                 assert_eq!(n(&p, q).await, 101, "{row}: {q} right after the window");

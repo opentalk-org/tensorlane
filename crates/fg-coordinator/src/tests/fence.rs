@@ -264,3 +264,27 @@ fn a_relet_reader_keeps_a_live_input_whose_writer_is_relet_in_the_same_pass() {
     assert!(fleet.written(job, t, &[&writer]), "the writer's relet still writes it");
     assert!(!fleet.written(JobId(2), t, &[&writer]), "another job's writer does not count");
 }
+
+#[tokio::test]
+async fn a_followed_head_rides_the_jobs_next_round_with_no_transaction_of_its_own() {
+    let (c, store) = coordinator().await;
+    let job = run(&c).await;
+    let t = c.0.catalog.table_id("t").await.unwrap().unwrap();
+    let head = c.0.catalog.head(t).await.unwrap().unwrap();
+    let mut lease = fg_model::lease::Lease::new(job, GenId(9), t, fg_model::wire::Work::Graph(vec![]), 0..1);
+    (lease.heads, lease.options.follow) = (vec![("t".into(), t, Some(head))], true);
+    let held = crate::leases::Held { node: 1, stream: None, lease };
+    c.0.fleet.lock().unwrap().leases.insert(GenId(9), held);
+    crate::blocks::flush(&c.0).await.unwrap(); // the submit's edits
+    let db = store.dir.path().join("c.sqlite");
+    let before = fg_testkit::transactions(&db);
+    c.0.notify_round([(t, head + 1)].into(), vec![]).await;
+    assert_eq!(fg_testkit::transactions(&db), before, "a round of a following job is one transaction");
+    let jobs: std::collections::HashMap<StreamId, JobId> = [((GenId(9), t), job)].into();
+    let input = serde_json::json!({"table": "t", "version": head + 1});
+    let names = |e: &(TableId, CatalogEdit)| match &e.1 {
+        CatalogEdit::Job(r) => r.inputs.contains(&input.to_string()),
+        _ => false,
+    };
+    assert!(c.0.round_edits(&[], &jobs, true).1.iter().any(names), "the job's next round records it");
+}

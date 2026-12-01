@@ -150,6 +150,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         Rpc::Pin { job } => {
             let mut record = s.catalog.job(job).await?.ok_or_else(|| Error::NotFound(format!("{job}")))?;
             record.pinned = true;
+            s.runs.lock().unwrap().get_mut(&job).into_iter().for_each(|r| r.record.pinned = true);
             done(crate::blocks::edit(s, vec![(fg_store::reconcile::PROJECT, CatalogEdit::Job(record))]).await)
         }
         rpc @ (Rpc::Sql { .. } | Rpc::Get { .. } | Rpc::Logs { .. }) => {

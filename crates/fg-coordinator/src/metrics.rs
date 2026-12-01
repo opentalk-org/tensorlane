@@ -277,14 +277,17 @@ pub(crate) fn shown(s: &crate::Shared, shown: Shown) {
     shown.into_iter().for_each(|(id, w)| _ = f.nodes.get_mut(&id).map(|n| (n.workers, n.beat.1) = (w, None)));
 }
 
-/// Writes the changed `fg.workers` rows no round carried within `blocks::unrecorded_wait`, unless
-/// parts wait for one.
+/// Writes the changed `fg.workers` rows no round carried: at once with no lease, else after
+/// `blocks::unrecorded_wait`; none while parts wait for a round.
 pub(crate) async fn list_workers(s: &crate::Shared) -> fg_model::Result<()> {
     if s.intake.lock().unwrap().streams().any(|(_, st)| !st.pending.is_empty()) {
         return Ok(()); // that round carries them
     }
-    // Rows wait as unrecorded edits do: a running lease's round carries them (requests.md `run.*`).
-    let (wait, now) = (crate::blocks::unrecorded_wait(s), std::time::Instant::now());
+    // While a lease runs, rows wait as unrecorded edits do: its round carries them (requests.md
+    // `run.*`). With none, no round will: they go at once.
+    let leased = !s.fleet.lock().unwrap().leases.is_empty();
+    let wait = if leased { crate::blocks::unrecorded_wait(s) } else { std::time::Duration::ZERO };
+    let now = std::time::Instant::now();
     let (rows, marks) = changed_workers(s, |n| now >= *n.beat.1.get_or_insert(now) + wait);
     if !rows.is_empty() {
         s.catalog.put(&rows).await?;

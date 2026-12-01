@@ -256,11 +256,22 @@ impl Counts {
 
 /// The write transactions an SQLite catalog at `db` committed so far, from its WAL.
 pub fn transactions(db: &std::path::Path) -> u32 {
+    transaction_pages(db).len() as u32
+}
+/// The pages each write transaction of the SQLite catalog at `db` wrote so far, from its WAL.
+pub fn transaction_pages(db: &std::path::Path) -> Vec<Vec<u32>> {
     let wal = std::fs::read(db.with_extension("sqlite-wal")).unwrap_or_default();
     let be = |b: &[u8]| u32::from_be_bytes(b.try_into().unwrap());
+    let Some(body) = wal.get(32..) else { return vec![] };
     // WAL frame header: page, database size after a commit (else 0), the WAL header's salts.
-    let frames = wal.get(32..).unwrap_or_default().chunks_exact(24 + be(&wal[8..12]) as usize);
-    frames.take_while(|f| f[8..16] == wal[16..24]).filter(|f| be(&f[4..8]) != 0).count() as u32
+    let (mut out, mut pages) = (vec![], vec![]);
+    for f in body.chunks_exact(24 + be(&wal[8..12]) as usize).take_while(|f| f[8..16] == wal[16..24]) {
+        pages.push(be(&f[0..4]));
+        if be(&f[4..8]) != 0 {
+            out.push(std::mem::take(&mut pages));
+        }
+    }
+    out
 }
 /// A local store root (`file://` `url`) in a temp `dir` that also holds the catalog.
 pub struct TempStore {

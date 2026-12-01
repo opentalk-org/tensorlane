@@ -268,8 +268,13 @@ impl Shared {
             let accepted = vec![(change.table, early)];
             self.notify(fg_model::wire::Notice { accepted, ..Default::default() });
         }
+        let t = change.table;
         let done = crate::edits::commit(cx, change).await;
         if followed {
+            // Before a part that read it commits, so that part's round records it as read.
+            if let (true, Ok(Some(v))) = (done.is_ok(), self.catalog.head(t).await) {
+                self.followed(&std::collections::BTreeMap::from([(t, v)]));
+            }
             let cut = {
                 let mut intake = self.intake.lock().unwrap();
                 match done.is_ok() {

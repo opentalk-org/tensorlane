@@ -117,6 +117,11 @@ RESYNCED = History(
 )
 STAGES = (Stage("batch", -1, 1, 1), Stage("row", -1, 2, 2), Stage("batch", 1, 2, 0))
 REDEFINED = History(Program(ZEROS, STAGES, EXTRAS, 3), (("redefine", 2, 1, 0),))
+# The final run of every shape after a sync and an update stayed `running` (no error).
+UPDATED = History(
+    Program((("r0", 5), ("r1", 6), ("r2", 5), ("r3", 1)), (Stage("batch", -1, 3, 4),), EXTRAS, 4),
+    (("append", 8), ("run",), ("sync", 2, 9, 9), ("run",), ("update", 7, 5)),
+)
 
 
 @pytest.mark.parametrize("extras", [(), EXTRAS], ids=["columns", "all-shapes"])
@@ -126,6 +131,7 @@ def test_incremental_equals_fresh(p, request, extras):
     @bounded(8)
     @example(h=RESYNCED)
     @example(h=REDEFINED)
+    @example(h=UPDATED)
     @given(h=st.builds(History, programs("row", extras), st.lists(edits, max_size=5).map(tuple)))
     def check(h):
         final, lines = h.play()
@@ -158,6 +164,8 @@ def test_rerun_is_all_hits(p, request, extras):
 
     @bounded(8)
     @example(prog=Program((("r0", 0), ("r1", 1)), (Stage("row", -1, 1, 0),), (), 2))  # found by a random seed
+    # A stream reading `t` live while its columns commit: its links read t's planned head.
+    @example(prog=Program(ZEROS, (Stage("row", -1, 1, 0), Stage("row", 0, 1, 0)), ("stream",), 2))
     @given(prog=programs("row", extras))
     def check(prog):
         q, store = projects.new()

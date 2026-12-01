@@ -326,7 +326,7 @@ impl Shared {
         for &t in heads.keys() {
             lance.extend(self.catalog.head_row(t).await.ok().flatten().map(|h| (t, h.lance)));
         }
-        self.followed(&heads).await;
+        self.followed(&heads);
         let read: Vec<_> = lance.iter().filter(|v| self.follows(v.0, None)).copied().collect();
         let manifests = fg_store::tables::manifest_files(&self.store, &read).await; // they open with no GET
         let heads = heads.into_iter().collect();
@@ -334,25 +334,26 @@ impl Shared {
     }
 
     /// Adds each new head of a table a `follow=True` job reads to the job's `fg.jobs.inputs`: the
-    /// job reads every version its inputs reach.
-    async fn followed(&self, heads: &BTreeMap<TableId, u64>) {
+    /// job reads every version its inputs reach. Its next round records them (`round_edits`).
+    pub(crate) fn followed(&self, heads: &BTreeMap<TableId, u64>) {
         let mut reads: BTreeMap<JobId, Vec<(String, u64)>> = BTreeMap::new();
         for held in self.fleet.lock().unwrap().leases.values().filter(|h| h.lease.options.follow) {
             let read = held.lease.heads.iter().filter_map(|(n, t, _)| Some((n.clone(), *heads.get(t)?)));
             reads.entry(held.lease.job).or_default().extend(read);
         }
+        let mut runs = self.runs.lock().unwrap();
         for (job, read) in reads.into_iter().filter(|r| !r.1.is_empty()) {
-            let Ok(Some(mut record)) = self.catalog.job(job).await else { continue };
-            let mut inputs: Vec<serde_json::Value> = serde_json::from_str(&record.inputs).unwrap_or_default();
+            let Some(run) = runs.get_mut(&job) else { continue };
+            let old = serde_json::from_str(&run.record.inputs);
+            let mut inputs: Vec<serde_json::Value> = old.unwrap_or_default();
             for (table, version) in read {
                 let input = serde_json::json!({"table": table, "version": version});
                 if !inputs.contains(&input) {
                     inputs.push(input);
+                    run.stale = true;
                 }
             }
-            record.inputs = serde_json::Value::Array(inputs).to_string();
-            let edit = (fg_store::reconcile::PROJECT, fg_store::reconcile::CatalogEdit::Job(record));
-            let _ = crate::blocks::defer(self, vec![edit]).await;
+            run.record.inputs = serde_json::Value::Array(inputs).to_string();
         }
     }
 }
