@@ -948,11 +948,12 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `a_cell_reads_its_fragment_and_the_current_runs_of_its_inputs` — `files_read`: the fragment, then the shown runs of the computed columns the recipe reads (old keys and other columns not).
 - `keep_is_an_o1_key_set_alias` (§4 #44) — recording `keep=` writes one alias row; mask, coverage and probes accept the set; a miss on the new key tries the kept keys.
 
-`crates/fg-node/src/tests/batcher.rs` — **69 lines**
+`crates/fg-node/src/tests/batcher.rs` — **84 lines**
 - `packs_by_items_cost_and_wait` — a bounded window sorted by cost; `max_items`, `max_cost` and `max_wait_ms`; a row op packs its rows per call.
 - `concurrency_shrinks_on_oom_and_grows_on_success` — the slot limit follows OOMs and successes.
 - `a_timed_out_call_gives_up_its_worker` — a call past its timeout fails as `TimeoutError` and its stuck worker takes no next call; a call's time (`Limit::timed`) runs from its open stream, so a cold slot's worker start never shrinks the rows per call.
-- `rows_per_call_double_at_each_cut_while_the_last_call_returned_quick` — `Limit::cut`: while the last call returned quick, each new call doubles the rows per call up to 1,024 without waiting for a call of each size to return (a quick call's time per row no longer caps the step); a call past quick stops the growth.
+- `rows_per_call_double_at_each_cut_while_the_last_call_returned_quick` — `Limit::cut`: while the last call returned quick, each new call doubles the rows per call up to 65,536 (calls of 1,024 rows idled workers between round trips) without waiting for a call of each size to return (a quick call's time per row no longer caps the step); a call past quick stops the growth.
+- `a_call_holds_at_most_call_bytes_of_its_input` — `batcher::fit`: a call's input rows stay within 64 MiB (four 15 MiB rows); a larger row is a call of its own; small rows leave the time bound to decide.
 
 `crates/fg-node/src/tests/flight.rs` — **250 lines**
 - `a_row_failing_inside_a_call_is_retried_alone` — a row a call reports failed goes again alone; its siblings keep the call's values.

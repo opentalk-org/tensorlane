@@ -63,7 +63,22 @@ fn rows_per_call_double_at_each_cut_while_the_last_call_returned_quick() {
     assert_eq!((limit.cut(), limit.cut()), (1, 1), "no call returned yet");
     limit.timed(1, Duration::from_millis(20)); // quick, though its time per row fits only 1 row
     let cuts: Vec<usize> = (0..12).map(|_| limit.cut()).collect();
-    assert_eq!(cuts, [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 1024], "no wait for a return per size");
-    limit.timed(1024, QUICK * 2);
-    assert_eq!((limit.cut(), limit.cut()), (1024, 1024), "a call past quick stops the growth");
+    assert_eq!(cuts, [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048], "no wait for a return per size");
+    limit.timed(2048, QUICK * 2);
+    assert_eq!((limit.cut(), limit.cut()), (4096, 4096), "a call past quick stops the growth");
+    (0..20).for_each(|_| limit.timed(1, Duration::ZERO));
+    assert_eq!(limit.rows(), 65536, "quick calls grow past 1024 rows (calls of 1 ms ran 10 ms apart)");
+}
+
+#[test]
+fn a_call_holds_at_most_call_bytes_of_its_input() {
+    use arrow_array::{ArrayRef, BinaryArray, Int64Array, RecordBatch};
+    let ints: ArrayRef = Arc::new(Int64Array::from_iter_values(0..8192));
+    let small = RecordBatch::try_from_iter([("x", ints)]).unwrap();
+    assert!(super::fit(&small) >= 65536, "small rows: the time bound decides");
+    let big: ArrayRef = Arc::new(BinaryArray::from_iter_values((0..8).map(|_| vec![0u8; 15 << 20])));
+    let big = RecordBatch::try_from_iter([("x", big)]).unwrap();
+    assert_eq!(super::fit(&big), 4, "15 MiB rows: 4 in 64 MiB");
+    let huge: ArrayRef = Arc::new(BinaryArray::from_iter_values([vec![0u8; 80 << 20]]));
+    assert_eq!(super::fit(&RecordBatch::try_from_iter([("x", huge)]).unwrap()), 1, "a row is a call");
 }

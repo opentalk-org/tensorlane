@@ -298,7 +298,15 @@ impl Limit {
 
 /// A call this quick grows the rows per call; one 8 times as slow shrinks them.
 pub(crate) const QUICK: Duration = Duration::from_millis(25);
-const MAX_ROWS: usize = 1024;
+const MAX_ROWS: usize = 65536;
+/// The input bytes one call holds at most, whatever its time per row (`fit`).
+const CALL_BYTES: usize = 64 << 20;
+
+/// The rows of `batch` one call may hold within `CALL_BYTES`; at least one.
+pub(crate) fn fit(batch: &arrow_array::RecordBatch) -> usize {
+    let bytes = batch.get_array_memory_size().max(1);
+    (CALL_BYTES as u128 * batch.num_rows() as u128 / bytes as u128).max(1) as usize
+}
 
 #[cfg(test)]
 #[path = "tests/batcher.rs"]

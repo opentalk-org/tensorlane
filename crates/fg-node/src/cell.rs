@@ -282,6 +282,7 @@ impl Driver for Cell {
                         // worker serving calls in turn gets rows in order.
                         let permit = self.permit(sink).await?;
                         let per = shared.columns.iter().map(|c| c.per_call()).max().unwrap_or(1);
+                        let per = per.min(crate::batcher::fit(&batch));
                         let (cut, probed) = probe.cut(at, per, batch.num_rows());
                         at = cut.end;
                         let rows = batch.slice(cut.start, cut.len());
