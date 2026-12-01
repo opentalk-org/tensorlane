@@ -130,8 +130,6 @@ impl Shared {
         Some(held)
     }
 
-    /// The files the system leases among `gens` replace, each with its table: the compacted
-    /// fragments and every cell run on them, at the table's head.
     /// The jobs of the compactions among `gens` that must yield, their parts dropped: a user lease
     /// on their table covers one of their fragments (it was granted while they ran), or the files on
     /// their fragments changed since their lease. Rescheduled when that lease ends.

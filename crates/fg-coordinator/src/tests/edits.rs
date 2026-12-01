@@ -140,8 +140,8 @@ async fn client_rows_must_widen_to_the_stored_types() {
     append(&cx, "t", &one(&["b"], Arc::new(int32)).unwrap()).await.expect("Int32 widens to Int64");
     let (t, text) = (catalog.table_id("t").await.unwrap().unwrap(), Arc::new(StringArray::from(vec!["one"])));
     let (head, text) = (catalog.head(t).await.unwrap(), |id: &str| one(&[id], text.clone()).unwrap());
+    // A redefinition retypes instead (`literal::tests`): only appends and updates must widen.
     let wrong = [
-        define(&cx, "t", &text("a")).await,
         append(&cx, "t", &text("c")).await,
         update(
             &cx,

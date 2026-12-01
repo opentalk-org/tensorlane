@@ -56,9 +56,6 @@ class _Raw(io.RawIOBase):
         self.pos = [off, self.pos + off, (self.blob.size or 0) + off][whence]
         return self.pos
 
-    def tell(self) -> int:
-        return self.pos
-
 
 class Blob(_Base):
     @classmethod
@@ -85,14 +82,6 @@ class Blob(_Base):
             return open(self._local, mode, buffering, encoding, errors, newline)
         reader = io.BufferedReader(_Raw(self), READ_AHEAD)
         return reader if "b" in mode else io.TextIOWrapper(reader, encoding, errors, newline)
-
-    def read_bytes(self) -> bytes:
-        with self.open("rb") as f:
-            return f.read()
-
-    def read_text(self, encoding=None, errors=None, newline=None) -> str:
-        with self.open("r", encoding=encoding, errors=errors, newline=newline) as f:
-            return f.read()
 
     def __fspath__(self) -> str:
         path = self._local

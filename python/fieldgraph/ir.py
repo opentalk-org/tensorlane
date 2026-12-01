@@ -194,9 +194,9 @@ class _Graph:
         """A table's name; an unnamed op output or `Table.of` view enters under a derived one."""
         if t.name is not None:  # with its writers: a reader of an unlisted one reads it (or is refused)
             for source, (ref, column) in t._writers.items():
-                if ("Writer", t.name, source) not in self.nodes:
-                    self.table(ref) if isinstance(ref, Table) else self.column(self.table(ref._table), ref)
+                if ("Writer", t.name, source) not in self.nodes:  # entered first: a feedback loop ends
                     self.add(("Writer", t.name, source), {"Writer": {"column": column}}, t._groups)
+                    self.table(ref) if isinstance(ref, Table) else self.column(self.table(ref._table), ref)
             return t.name
         if t._of is not None:
             src, tag = self.table(t._of[0]), t._of[1]

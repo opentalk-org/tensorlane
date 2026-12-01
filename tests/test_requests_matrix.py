@@ -230,11 +230,11 @@ class Matrix:
     def check(self, shape: str) -> None:
         act = SHAPES[shape](self)
         self.s3.log.clear()
-        sent, linked = _native.requests(self.p._rt), self.relay.bytes if self.relay else 0
+        sent, linked = _native.requests(self.p._conn._rt._native), self.relay.bytes if self.relay else 0
         self.s3.delay = HOLD
         try:
             settle = act()
-            requests = _native.requests(self.p._rt) - sent
+            requests = _native.requests(self.p._conn._rt._native) - sent
             if callable(settle):
                 settle()  # polls until the action's effect commits; its requests are not counted
         finally:

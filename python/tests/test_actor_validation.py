@@ -44,7 +44,7 @@ def plain(x):
 def p():
     p, p.calls, reply = fg.Project("p", None), [], codec.encode({"value": [7]})
     future = type("F", (), {"result": lambda self, timeout=None: reply})()
-    p._rt = type(
+    p._conn._rt = type(
         "Rt",
         (),
         {

@@ -195,13 +195,14 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `value_keys_match_golden_vectors_shared_with_rust` — `codec.value_keys` over each golden argument column, in every encoding and chunking and sliced, equals fg-logic's vectors.
 - `unsupported_values_fail_naming_their_type` — an unsupported object fails encoding and names its type and field.
 
-`python/tests/test_bind.py` — **256 lines**
+`python/tests/test_bind.py` — **271 lines**
 - `shape_follows_callable_and_bindings` — table of the 4×2 shape grid in definitions.md (row, expand, reduce, stream, row_stream, expand_stream, value, source).
 - `op_option_validation` — table: `init` on a function, `batch` with yield or a stream, `by` without a stream, `key` on a non-generator, `stream` as a string or an unknown name, `concurrency>1` when sync, `retries<1`, `timeout<=0`, unknown or unannotated `resume`.
 - `reference_rules` — `t.x` and `t["x"]`; field paths; a dunder name raises `AttributeError`; `bool` raises for Column and Value and is True for Table; setting an attribute raises; `__setitem__` rejects field projections, other tables, `_` names and naming one expression twice.
 - `binding_rules` — row inputs from two tables are rejected; `*args` is unsupported; nested Table or Value is rejected with the offending argument named; an unhashable constant fails at the call.
 - `entry_point_validation` — table over project, op `name` (`None` defaults to `__qualname__`, `""` fails), table, view, run, worker, Batch, secret and actor-idle arguments: each documented check raises its documented exception.
 - `a_partial_op_is_named_by_its_function_and_ships` — `fg.op(functools.partial(f, k=…))` is named `f`; held or inline, its entry loads back with its bound arguments (pickled, as a bundle blanks the call that made it).
+- `a_feedback_loop_defined_twice_builds_one_graph` — defining a loop's two writers again in one session (`p.table("o")` already has its writer) builds one graph with each writer once, not an endless recursion.
 
 `python/tests/test_worker_loop.py` — **217 lines**
 - `sync_calls_each_get_a_thread_so_none_waits_for_a_blocked_one` — 40 sync calls blocked at once all run: a `by=` process holds up to 64 open bucket calls.
@@ -325,7 +326,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_type_name_parses_back_without_field_metadata` — the column type a part or catalog row carries parses back, nested codec tags dropped.
 - `widening_rules` — table: int→float widens once, also as list items and across interleaved cells; null→struct; a struct field added later reads null before; string vs int conflicts; an int out of range gives a clear error.
 
-`crates/fg-store/src/tests/sql.rs` — **190 lines**
+`crates/fg-store/src/tests/sql.rs` — **201 lines**
 - `a_table_ref_keeps_case_and_puts_system_tables_in_fg` — `Tin` stays as written; `fg.calls` is table `calls` in schema `fg`.
 - `a_view_is_its_canonical_statement` — a view's SQL with params bound, parsed and rendered back: whitespace, comments and keyword case give the same text; names stay as written; two statements fail.
 - `rewrite_versions_and_params` — table: numeric, `job-`, `call-` and tag versions; `:name` and positional params as literals; the versions a query pins (what GC keeps for a stored view); placeholders never inside strings, comments or array slices; a quote in a version is escaped; non-queries are rejected naming the statement; `information_schema` plans; `*` hides system columns over joins in parentheses, `UNNEST`, unaliased subqueries, `public.t`, `datafusion.public.t`, quoted and unquoted mixed-case names (R1-13).
@@ -376,12 +377,12 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `single_row_edits_read_only_their_rows_fragment` — other fragments are probed only in their `_id` runs; an update reads its row's own fragment, a delete reads no row.
 - `edit_rules` — table: a missing id fails with no version; update needs a value; an unchanged literal makes no version; the carried cells are those of recipes whose argument columns did not change.
 - `written_rows_carry_their_row_stamp` — define, append and update store `__fg_h = row_stamp(block, i)` of each row's `_pos`.
-- `client_rows_must_widen_to_the_stored_types` — appended, updated and synced rows are cast to the stored types (Int32 into Int64); a string into an int column fails naming the column, and nothing is written; a float appended to an int column widens it.
+- `client_rows_must_widen_to_the_stored_types` — appended, updated and synced rows are cast to the stored types (Int32 into Int64); a string appended or updated into an int column fails naming the column, and nothing is written; a float appended to an int column widens it.
 - `an_all_null_column_takes_the_type_of_its_first_values` (MVP 2) — a column stored all-null takes the type and codec tag of the first values an edit brings (one Edit version, `tables::retype`); its old rows read null.
 
-`crates/fg-coordinator/src/tests/literal.rs` — **75 lines**
+`crates/fg-coordinator/src/tests/literal.rs` — **83 lines**
 - `literal_sync_streams_its_frames_against_the_table` (R1-6) — a literal sent in frames is compared with the table in `_pos` order: frames equal to it are dropped and nothing is held; from the first difference each frame's rows are written as they come, the old rows they cover are held, and those past the literal's end are only addresses; unchanged makes no version, a longer literal appends, an empty one deletes every row.
-- `a_literal_repeating_an_id_in_its_last_frame_is_refused` — no `_id` set is held: a repeat in the last frame of a new table is found in the key-map run of a fragment already written (nothing commits); in a stored table, a repeat of a row kept before the first difference is found through the table's key map (no version); a row moved later is no repeat.
+- `a_literal_repeating_an_id_in_its_last_frame_is_refused` — no `_id` set is held: a repeat in the last frame of a new table is found in the key-map run of a fragment already written (nothing commits); in a stored table, a repeat of a row kept before the first difference is found through the table's key map (no version); a row moved later is no repeat; a redefinition with a column's type changed retypes it.
 
 `crates/fg-coordinator/src/tests/jobs.rs` — **109 lines**
 - `a_row_or_value_op_has_a_progress_row` — a job of a row (stream, 1→N) or value op has a `Job.progress` row for it, counting the rows its parts make; only column ops had one.
@@ -397,11 +398,12 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_lease_writing_two_tables_routes_rows_and_publishes_their_parts_together` (R29) — a member's rows reach the member reading them and its own table's followers before any part is acked; each publish sends one part per table, each depending on the other's files.
 - `a_slow_row_holds_back_only_its_slice` — an input batch runs in slices of one call each; the slices ahead of a slow row go out before it ends.
 
-`crates/fg-node/src/tests/cell.rs` — **293 lines**
+`crates/fg-node/src/tests/cell.rs` — **359 lines**
 - `one_to_one_is_one_to_n_with_n_1` — the sink writes at the parent's address.
 - `coverage_before_probe` — covered fragments are skipped before any probe.
 - `a_hit_no_one_in_the_lease_reads_is_a_reference_never_read` — with no reader of its values in the lease, a hit is a null of its run's type, its cell a reference, and its run is never read.
 - `only_hits_a_later_stage_reads_a_field_of_are_read` — in `y = f(x)`, `z = g(y)`, `a = h(z.f)`: only z's hits are read; z keys from y's stored value keys.
+- `a_later_stage_keys_from_stored_value_keys_and_reads_values_only_to_call` — y hits and z misses: z is computed from y's stored value, read for the call, and z's key equals the key a computed y gives; with z cached too, no run is read.
 - `hits_never_cut_a_slice` — `Probed::cut` slices hold one call's misses; hits ride along, a batch of hits is one slice, and each slice carries its part of the one probe.
 - `a_plain_row_op_grows_its_calls_to_1024_rows` — 10k rows in 10 batches take at most 10k/1024 full calls, about log2(1024) growing ones and the first ones in flight: each slice is cut when its turn comes, at the rows per call then.
 - `slices_send_their_calls_in_order` — with a worker serving calls one by one, a held row holds back no row before it: each slice is cut once the one before holds a slot and sent its call (at most a quick call's time after, so a stuck link holds back no other worker).
@@ -1105,7 +1107,7 @@ Scope: GC, compaction and indexes; catalog snapshots and the coordinator lease; 
 - `warm_rerun_makes_no_lease_and_no_store_request` (MVP 1) — a covered rerun ends at once with one notice, no lease and no store request.
 - `client_append_by_write_grant` (MVP 2, O-D5, O-D7) — `Append` with no rows gets a writer gen, ids, one block and a PUT target per file; its part is acked after its round, and closing its publish stream ends the gen.
 - `tokens_are_checked_minted_and_revoked` (MVP 2) — hosts and a policy only on node tokens, an owner with no organization, a policy that parses; a minted secret opens its stored token until it is revoked. `fg update latest` answers the running version; a version not installed is refused (MVP 5).
-- `column_and_table_renames_drops_and_deletes` (MVP 1) — computed-column rename and delete, table rename and drop; refused for missing, system or taken names and while a running job writes the table.
+- `column_and_table_renames_drops_and_deletes` (MVP 1) — computed-column rename and delete, an input column renamed in place (its Lance field), table rename and drop; refused for missing, system or taken names and while a running job writes the table.
 - `drop_cache_retires_the_ops_cells_so_the_next_reader_computes` (MVP 1) — `drop cache:<op>` retires that op's live cell runs (not another op's) and its columns' coverage at a new table version; the old version still lists them; an unknown op is `NotFound`.
 - `a_client_locates_a_blob_and_reads_a_range_of_it` (MVP 2) — `GetBlob` answers where a blob is and its length (`NotFound` when no pack holds it); a `blob/` stream on the client link answers a `BlobGet` with `BlobInfo`, only the range, and `End`.
 - `diagram_gc_and_retention` — `FG_RETENTION` parsing (seven days unset); a diagram of a submitted graph; `gc` of a target table removes its old versions without the age window and keeps the latest.

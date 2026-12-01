@@ -135,6 +135,10 @@ pub async fn hits(store: &Store, catalog: &Catalog, taken: &Taken) -> Result<(Hi
         let version: BTreeMap<FileId, u64> = newer.iter().map(|f| (f.id, f.version)).collect();
         let live =
             |(k, row): (Key, Option<Row>)| Some((k, row.filter(|r| !voided.contains(&(t, r.file, r.row)))?));
+        if std::env::var_os("FG_VALDBG").is_some() {
+            let f: Vec<_> = keys.iter().zip(&found).filter_map(|(k, r)| Some((k.0[0], (*r)?))).collect();
+            eprintln!("VALDBG t {t:?} voided {voided:?} found {f:?}");
+        }
         let hit: Vec<(Key, Row)> = keys.into_iter().zip(found).filter_map(live).collect();
         // The versions of the hit rows only: reading all of a table's versions grows with its age.
         let versions: BTreeSet<u64> = hit.iter().filter_map(|(_, r)| version.get(&r.file).copied()).collect();
@@ -308,9 +312,6 @@ pub struct Plan {
     pub deletes: BTreeMap<TableId, Vec<RowAddr>>,
 }
 
-/// Validates the taken parts (`job` names each stream's job): the closure within them,
-/// recomputed without each failed job, and without each deferred part and its stream's rest.
-/// Deps outside the taken parts were committed when they were taken.
 /// The stored schemas of the tables a round writes fragments to.
 pub type Stored = BTreeMap<TableId, arrow_schema::SchemaRef>;
 
@@ -328,6 +329,9 @@ pub(crate) async fn stored(s: &crate::Shared, taken: &Taken) -> Result<Stored> {
     Ok(out)
 }
 
+/// Validates the taken parts (`job` names each stream's job): the closure within them,
+/// recomputed without each failed job, and without each deferred part and its stream's rest.
+/// Deps outside the taken parts were committed when they were taken.
 pub fn plan(taken: &Taken, job: impl Fn(StreamId) -> JobId, hits: &Hits, stored: &Stored) -> Plan {
     let mut limits: Vec<usize> = taken.iter().map(|(_, ps)| ps.len()).collect();
     let mut failed: Vec<(JobId, String)> = vec![];

@@ -343,3 +343,17 @@ async fn a_later_stage_keys_from_stored_value_keys_and_reads_values_only_to_call
 fn store_of(cell: &Cell) -> fg_store::objstore::Store {
     cell.shared().columns[0].store.clone()
 }
+
+impl Column<'_> {
+    /// Computes the stage over `batch` but rows in `skip`, whose inputs failed: they get no
+    /// call, no cell and no failure record. Rows in `fresh` (an earlier stage computed what they
+    /// read) are probed even when their fragment is covered.
+    pub(crate) async fn compute(
+        &self,
+        batch: RecordBatch,
+        (skip, fresh): (&BTreeSet<usize>, &BTreeSet<usize>),
+    ) -> Result<Computed> {
+        let probed = self.probe(&batch, fresh, &Default::default()).await?;
+        self.computed(batch, skip, probed, (None, None)).await
+    }
+}

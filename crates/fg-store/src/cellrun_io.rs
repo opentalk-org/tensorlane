@@ -223,8 +223,7 @@ pub async fn read(store: &Store, f: &File) -> Result<CellRun> {
     read_entries(store, f, None, true).await
 }
 
-/// A committed cell run's own values, in one GET: its hits stay null. A probe never finds a hit's
-/// entry (its key is left to the run that holds the value), so a hit read here is never a chain.
+/// A committed cell run's own values, in one GET; its hits stay null (no probe finds their keys).
 pub async fn read_own(store: &Store, f: &File) -> Result<CellRun> {
     read_entries(store, f, None, false).await
 }

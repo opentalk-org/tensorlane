@@ -121,6 +121,17 @@ impl Range {
     /// Handles one input event: hashed and sent to the worker, or only hashed while a stored
     /// link is checked for a cutoff.
     pub async fn feed(&mut self, ev: Event, sink: &mut dyn Sink) -> Result<()> {
+        if std::env::var_os("FG_M3DBG").is_some() {
+            eprintln!(
+                "M3DBG range {:?} status {:?} ev {}",
+                self.chain.call_key,
+                self.status,
+                match &ev {
+                    Event::Rows { input, batch, .. } => format!("rows {input} {}", batch.num_rows()),
+                    Event::End { input } => format!("end {input}"),
+                }
+            );
+        }
         if self.status != ChainStatus::Open {
             return Ok(());
         }
@@ -199,7 +210,7 @@ impl Range {
         let (op, streams) = (&self.spec.op, self.spec.streams.iter().map(|s| s.param.clone()).collect());
         let (call_key, seed, lang, entry) =
             (self.chain.call_key, self.chain.seed(), op.lang.clone(), op.entry.clone());
-        let (instance, method, tmpdir) = (None, None, String::new());
+        let (instance, method, tmpdir, bundle) = (None, None, String::new(), None);
         let (op_key, batch) = (op.op_key, false);
         let call = Call {
             op_key,
@@ -213,7 +224,7 @@ impl Range {
             streams,
             tmpdir,
             batch,
-            bundle: None,
+            bundle,
         };
         let call: Arc<dyn Reply> = self.host.call(call).await?.into();
         self.chain.started = Some(crate::records::micros());
@@ -354,20 +365,6 @@ impl Range {
         self.void(open, sink);
         self.done(ChainStatus::Failed, sink)?;
         Ok(())
-    }
-
-    fn done(&mut self, status: ChainStatus, sink: &mut dyn Sink) -> Result<()> {
-        let stale = self.chain.finish();
-        self.void(stale, sink);
-        self.status = status;
-        self.chain.ended(&self.spec.op, self.attempts, status)?.into_iter().for_each(|o| sink.put(o));
-        Ok(())
-    }
-
-    fn void(&self, rows: Vec<Loc>, sink: &mut dyn Sink) {
-        for l in rows {
-            sink.put(Out::Void(l.file, (l.row..l.row + l.n).collect()));
-        }
     }
 
     /// The call starts by the first round, before any input (a loop member yields first); then

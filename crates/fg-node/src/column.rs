@@ -85,18 +85,6 @@ impl<'a> Column<'a> {
         Column { stage, store, slots, covered, hits, policy, limit, sliced, only, read_hits, args }
     }
 
-    /// Computes the stage over `batch` but rows in `skip`, whose inputs failed: they get no
-    /// call, no cell and no failure record. Rows in `fresh` (an earlier stage computed what they
-    /// read) are probed even when their fragment is covered.
-    pub(crate) async fn compute(
-        &self,
-        batch: RecordBatch,
-        (skip, fresh): (&BTreeSet<usize>, &BTreeSet<usize>),
-    ) -> Result<Computed> {
-        let probed = self.probe(&batch, fresh, &Default::default()).await?;
-        self.computed(batch, skip, probed, (None, None)).await
-    }
-
     /// `compute` over rows probed already (`probed`); `turn` hears its first call's turn. With
     /// `early`, each row's cells go there as soon as its value is known (while other rows of its
     /// call still run), and the result holds the rest.

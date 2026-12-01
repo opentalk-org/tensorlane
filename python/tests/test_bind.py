@@ -152,7 +152,8 @@ def test_binding_rules(p, native):
 def test_graph_ir_matches_golden_shared_with_rust(p, monkeypatch):
     monkeypatch.setattr(bind.Op, "key", lambda self, lock, ranks=1: bytes([len(self.name)]) * 16)
     monkeypatch.setattr(bind.Op, "entry", property(lambda self: f"m:{self.name}"))
-    t, p._rt = fg.Table(p, name="t", editable=True), types.SimpleNamespace(define_writer=lambda *a: None)
+    t = fg.Table(p, name="t", editable=True)
+    p._conn._rt = types.SimpleNamespace(define_writer=lambda *a: None)
     total = fg.op(red, name="total")(t)
     t["y"] = fg.op(call, name="call")(t.x.a, [t["é"], 2], {"k": t.z}, k=5, w=total.n)
     t["u"] = fg.op(row, name="double")(fg.op(row, name="inc")(t.x, k=2))
@@ -254,3 +255,17 @@ def test_a_partial_op_is_named_by_its_function_and_ships():
     # a worker's bundled script blanks the call that made `add_two`, so the entry also carries it pickled
     assert [bind.load(o.entry).fn(1) for o in (held, inline)] == [3, 4]
     assert "pickle=" in held.entry and held.entry.startswith(f"{__name__}:add_two?")
+
+
+def learner(samples: Iterator[dict]) -> Iterator[dict]:
+    yield from samples
+
+
+def test_a_feedback_loop_defined_twice_builds_one_graph(p, monkeypatch):
+    monkeypatch.setattr(bind.Op, "key", lambda self, lock, ranks=1: bytes(16))
+    p._conn._rt = types.SimpleNamespace(define_writer=lambda *a: None, declare=lambda *a: None)
+    for _ in range(2):  # a script run again in one session: `p.table("o")` already has its writer
+        p.table("o_p", fg.op(learner, name="o_l")(p.table("o")))
+        out = p.table("o", fg.op(learner, name="o")(p.table("o_p")))
+    got = ir.graph_ir([out], None).decode()
+    assert got.count('{"Writer":{"table"') == 2, got  # o and o_p, each once

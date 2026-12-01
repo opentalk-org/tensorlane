@@ -165,7 +165,7 @@ def test_a_streams_rank_group_size_enters_its_key_and_nothing_else_does(module):
     p.worker("w", ops=[stream], count=2)
     p.worker("v", ops=["s"], count=3, hosts=["h*"])
     t = fg.Table(p, name="t", editable=True)
-    assert p._lock(stream(t.x)._node) == (None, 3), "the largest group listing the op"
+    assert p._conn._lock(stream(t.x)._node) == (None, 3), "the largest group listing the op"
 
 
 def test_reaches_lists_each_followed_name(module):

@@ -171,6 +171,8 @@ def sql_params(params: Any) -> Any:
     of a sequence, `:name` of a mapping."""
     if isinstance(params, Mapping):
         named = [(f":{k}", v) for k, v in params.items()]
+    elif isinstance(params, str) or not isinstance(params, Iterable | None):
+        raise TypeError(f"params is a sequence or a mapping, not {type(params).__name__}")
     else:
         named = [(f"${i}", v) for i, v in enumerate(params or (), 1)]
     for label, top in named:

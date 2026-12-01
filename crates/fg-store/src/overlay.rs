@@ -10,7 +10,7 @@ use crate::Ctx;
 use crate::catalog::{Catalog, on};
 use crate::index::{self, Lookup};
 use crate::objstore::Store;
-use crate::overlaid::Part;
+use crate::overlaid::{Merged, Part};
 use crate::tables::{Jobs, lance_version};
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -369,16 +369,18 @@ impl TableProvider for OverlayTable {
             None => Some(self.part(f, columns.clone(), addr, None)),
             Some(rows) => rows.get(&FileId(f.id)).map(|r| self.part(f, columns.clone(), addr, r.clone())),
         });
-        let parts: Vec<_> =
-            parts.map(|p| Ok(Arc::new(p?) as Arc<dyn PartitionStream>)).collect::<DfResult<_>>()?;
+        let parts: Vec<Part> = parts.collect::<DfResult<_>>()?;
         if parts.is_empty() {
             return Ok(Arc::new(EmptyExec::new(schema)));
         }
-        let pos = schema
-            .index_of("_pos")
-            .ok()
-            .map(|i| PhysicalSortExpr::new_default(Arc::new(Column::new("_pos", i))));
-        let ordering = pos.and_then(|p| LexOrdering::new([p]));
+        let pos = schema.index_of("_pos").ok();
+        let ordering = pos.and_then(|i| {
+            LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(Column::new("_pos", i)))])
+        });
+        let parts: Vec<Arc<dyn PartitionStream>> = match pos {
+            Some(pos) if parts.len() > 1 => vec![Arc::new(Merged { parts, pos })],
+            _ => parts.into_iter().map(|p| Arc::new(p) as _).collect(),
+        };
         Ok(Arc::new(StreamingTableExec::try_new(schema, parts, None, ordering, false, limit)?))
     }
 }

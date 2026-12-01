@@ -225,9 +225,28 @@ pub(crate) async fn forward(t: TableId, cursor: Option<Pos>, edge: Edge, tx: mps
             }
         }
         if failed || end {
+            if std::env::var_os("FG_M3DBG").is_some() {
+                eprintln!("M3DBG forward {t:?} done failed={failed}");
+            }
             return;
         }
-        let Some(next) = rx.recv().await else { return };
+        let Some(next) = rx.recv().await else {
+            if std::env::var_os("FG_M3DBG").is_some() {
+                eprintln!("M3DBG forward {t:?} closed");
+            }
+            return;
+        };
+        if let Ok((w, m)) = &next {
+            if std::env::var_os("FG_M3DBG").is_some() {
+                eprintln!(
+                    "M3DBG forward {t:?} from {w:?}: {}",
+                    match m {
+                        Msg::Rows { batch, .. } => format!("rows {}", batch.num_rows()),
+                        m => format!("{m:?}").chars().take(80).collect(),
+                    }
+                );
+            }
+        }
         // Rows past the read come merged; at or below it, the committed read had them.
         let msg = next.and_then(|(w, msg)| match msg {
             Msg::Rows { .. } | Msg::Void(_) | Msg::Mark(Mark::Hits(_)) => Ok(past(msg)?.map(|m| (w, m))),

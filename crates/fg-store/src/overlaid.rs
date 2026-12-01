@@ -8,6 +8,7 @@ use arrow_array::{
     Array, ArrayRef, RecordBatch, RecordBatchOptions, StringArray, UInt64Array, new_null_array,
 };
 use arrow_schema::{DataType, SchemaRef};
+use datafusion::arrow::row::{RowConverter, Rows, SortField};
 use datafusion::error::{DataFusionError, Result as DfResult};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -157,5 +158,74 @@ impl PartitionStream for Part {
                 async move { this.stream().await.map_err(|e| DataFusionError::External(Box::new(e))) },
             );
         Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), rows.try_flatten()))
+    }
+}
+
+/// Fragments merged by `_pos` (column `pos`) into one ordered partition. Each step emits the
+/// smallest head's rows up to the next head's first `_pos` as a slice: fragments in order pass
+/// whole, where DataFusion's merge would copy every row into new batches.
+#[derive(Clone, Debug)]
+pub(crate) struct Merged {
+    pub(crate) parts: Vec<Part>,
+    pub(crate) pos: usize,
+}
+
+type Head = (Batches, Option<(RecordBatch, Rows, usize)>);
+
+impl Merged {
+    async fn stream(self) -> DfResult<Batches> {
+        let opened = try_join_all(self.parts.iter().map(Part::stream)).await;
+        let heads: Vec<Head> = opened
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+            .into_iter()
+            .map(|s| (s, None))
+            .collect();
+        let keys = RowConverter::new(vec![SortField::new(
+            self.parts[0].schema.field(self.pos).data_type().clone(),
+        )])?;
+        let pos = self.pos;
+        Ok(stream::try_unfold((heads, keys), move |(mut heads, keys)| async move {
+            let conv = &keys;
+            let fill = heads.iter_mut().filter(|h| h.1.is_none()).map(|(s, head)| async move {
+                while let Some(b) = s.next().await.transpose()? {
+                    if b.num_rows() > 0 {
+                        *head = Some((b.clone(), conv.convert_columns(&[b.column(pos).clone()])?, 0));
+                        break;
+                    }
+                }
+                Ok::<_, DataFusionError>(())
+            });
+            try_join_all(fill).await?;
+            heads.retain(|h| h.1.is_some());
+            let key = |i: usize| heads[i].1.as_ref().map(|(_, k, at)| k.row(*at)).expect("filled");
+            let Some(m) = (0..heads.len()).min_by_key(|&i| key(i)) else { return Ok(None) };
+            let (b, k, at) = heads[m].1.as_ref().expect("filled");
+            let (mut lo, mut hi) = (*at, b.num_rows());
+            if let Some(bound) = (0..heads.len()).filter(|&i| i != m).map(key).min() {
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    if k.row(mid) <= bound { lo = mid + 1 } else { hi = mid }
+                }
+            }
+            let out = b.slice(*at, lo - at);
+            let done = lo == b.num_rows();
+            match &mut heads[m].1 {
+                Some(h) if !done => h.2 = lo,
+                head => *head = None,
+            }
+            Ok(Some((out, (heads, keys))))
+        })
+        .boxed())
+    }
+}
+
+impl PartitionStream for Merged {
+    fn schema(&self) -> &SchemaRef {
+        &self.parts[0].schema
+    }
+
+    fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let rows = stream::once(self.clone().stream());
+        Box::pin(RecordBatchStreamAdapter::new(self.parts[0].schema.clone(), rows.try_flatten()))
     }
 }

@@ -332,12 +332,9 @@ fn invalid(e: impl std::fmt::Display) -> Error {
 
 /// A stored view's columns as `plan` gives them, with `_pos`.
 fn stored_fields(plan: &LogicalPlan) -> Vec<Field> {
-    let mut fields: Vec<_> =
-        plan.schema().fields().iter().map(|f| f.as_ref().clone().with_nullable(true)).collect();
-    let pos = (!fields.iter().any(|f| f.name() == "_pos"))
-        .then(|| Field::new("_pos", fg_model::ids::pos_type(), true));
-    fields.extend(pos);
-    fields
+    let pos = Field::new("_pos", fg_model::ids::pos_type(), true);
+    let fields = plan.schema().fields().iter().map(|f| f.as_ref().clone().with_nullable(true));
+    fields.chain(plan.schema().field_with_unqualified_name("_pos").is_err().then_some(pos)).collect()
 }
 
 /// Whether view `name`'s SQL reads `name` itself, at any version: a cycle a definition makes on its

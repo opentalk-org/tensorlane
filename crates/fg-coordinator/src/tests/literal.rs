@@ -72,4 +72,12 @@ async fn a_literal_repeating_an_id_in_its_last_frame_is_refused() {
     assert_eq!(head("kept").await, before, "no version");
     let moved = vec![rows(0..7, None, false), rows(8..10, None, false), rows(7..8, None, false)];
     assert!(super::sync(&cx, "kept", frames(moved)).await.unwrap(), "a row moved later is no repeat");
+    // A redefinition retypes: x as text is the literal, not an append into an int column.
+    let (id, x) = (rows(0..10, None, false).column(0).clone(), (0..10).map(|i| i.to_string()));
+    let text =
+        RecordBatch::try_from_iter([("_id", id), ("x", Arc::new(StringArray::from_iter_values(x)) as _)]);
+    super::sync(&cx, "kept", frames(vec![text.unwrap()])).await.unwrap();
+    let kept = c.0.catalog.table_id("kept").await.unwrap().unwrap();
+    let stored = fg_store::schema::fragment_schema(cx.store, cx.catalog, kept).await.unwrap().unwrap();
+    assert_eq!(stored.field_with_name("x").unwrap().data_type(), &arrow_schema::DataType::Utf8);
 }

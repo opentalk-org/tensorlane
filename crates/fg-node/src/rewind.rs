@@ -8,10 +8,10 @@
 use super::{HOLD, Range, pass::size};
 use crate::chain::{Closed, Event, Out, Sink};
 use arrow_array::{BooleanArray, RecordBatch, UInt32Array};
-use fg_model::part::LinkRecord;
 use fg_model::record::ChainStatus;
 use fg_model::wire::{Mark, Msg};
 use fg_model::{Error, Result, ids::Pos, ids::PosRange};
+use fg_model::{formats::Loc, part::LinkRecord};
 use futures::stream::StreamExt;
 use lance::deps::datafusion::arrow::compute::{concat_batches, filter_record_batch, take_record_batch};
 use std::collections::{BTreeMap, VecDeque};
@@ -342,5 +342,19 @@ impl Range {
             Box::pin(self.feed(Event::End { input }, sink)).await?;
         }
         Ok(())
+    }
+
+    pub(super) fn done(&mut self, status: ChainStatus, sink: &mut dyn Sink) -> Result<()> {
+        let stale = self.chain.finish();
+        self.void(stale, sink);
+        self.status = status;
+        self.chain.ended(&self.spec.op, self.attempts, status)?.into_iter().for_each(|o| sink.put(o));
+        Ok(())
+    }
+
+    pub(super) fn void(&self, rows: Vec<Loc>, sink: &mut dyn Sink) {
+        for l in rows {
+            sink.put(Out::Void(l.file, (l.row..l.row + l.n).collect()));
+        }
     }
 }

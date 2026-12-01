@@ -229,11 +229,6 @@ impl crate::Shared {
         }
     }
 
-    /// `Append` with no rows (O-D5, O-D7): a writer gen for the client, with its first ids and
-    /// block, the table's followers, and one PUT target per file name it may write. The client
-    /// writes `f<id>`, pushes to the followers, and publishes on `publish/<gen>/<table>`; closing
-    /// that stream ends the gen. Its tag is a fresh job id with no record, so a duplicate `_id`
-    /// within one append fails it, and an `_id` already stored is an upsert.
     /// Makes `recipe` (op key under constants) the current recipe of `column`, with the row of
     /// its op, as one catalog edit. Definitions order strictly, even within one clock tick.
     pub(crate) async fn define(
@@ -268,8 +263,12 @@ impl crate::Shared {
         crate::blocks::defer(self, edits.map(|e| (t, e)).collect()).await
     }
 
-    /// A client writer's grant. If no publish stream opens within the lease TTL, the writer's gen
-    /// ends with nothing, so it never holds intake open.
+    /// `Append` with no rows (O-D5, O-D7): a writer gen for the client, with its first ids and
+    /// block, the table's followers, and one PUT target per file name it may write. The client
+    /// writes `f<id>`, pushes to the followers, and publishes on `publish/<gen>/<table>`; closing
+    /// that stream ends the gen. Its tag is a fresh job id with no record, so a duplicate `_id`
+    /// within one append fails it, and an `_id` already stored is an upsert.
+    /// If no publish stream opens within the lease TTL, the gen ends with nothing.
     pub(crate) async fn write_grant(self: &Arc<Self>, table: &str) -> Result<WriteGrant> {
         let t = editable(&self.catalog, table).await?;
         let (tag, generation) = (self.blocks.job().await?, self.blocks.generation().await?);

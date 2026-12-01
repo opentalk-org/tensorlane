@@ -244,8 +244,7 @@ async fn restore_at(store: &Store, dir: &FsPath, Newest { seq, packed }: Newest)
 /// being taken, so the two cost one round trip.
 pub struct Newest {
     pub seq: u64,
-    /// The snapshot itself, when the copy read beside the head is of `seq`.
-    packed: Option<Bytes>,
+    packed: Option<Bytes>, // the snapshot, when the copy read beside the head is of `seq`
 }
 
 pub async fn newest(store: &Store) -> Result<Option<Newest>> {

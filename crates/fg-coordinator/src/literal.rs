@@ -92,7 +92,15 @@ pub(crate) async fn sync(cx: &Ctx<'_>, table: &str, mut rows: Frames<'_>) -> Res
     let Some(first) = rows.try_next().await? else { return Ok(false) };
     if first.num_rows() > 0 {
         let stored = fg_store::schema::fragment_schema(cx.store, cx.catalog, t).await?;
-        let gone = |f: &&Arc<Field>| user(f.name()) && first.column_by_name(f.name()).is_none();
+        // A column the literal lacks goes; so does one whose type the literal's neither fits nor
+        // widens: the literal brings it back retyped.
+        let retyped = |f: &Field, c: &arrow_array::ArrayRef| {
+            let (have, t) = (f.data_type(), c.data_type());
+            let join = fg_store::schema::widen(f.name(), have, t).ok();
+            !have.is_null() && join.as_ref() != Some(have) && join.as_ref() != Some(t)
+        };
+        let gone =
+            |f: &&Arc<Field>| user(f.name()) && first.column_by_name(f.name()).is_none_or(|c| retyped(f, c));
         let fields = stored.iter().flat_map(|s| s.fields().iter());
         let gone: Vec<String> = fields.filter(gone).map(|f| f.name().clone()).collect();
         for column in &gone {

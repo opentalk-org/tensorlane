@@ -52,12 +52,12 @@ def _placement(store, index, doc) -> None:
 
 
 def project(name: str, *, store: str | None = None, cluster: str | None = None) -> "Project":
-    if not isinstance(name, str):
-        raise TypeError("a project name is a str")
+    if not isinstance(name, str) or not isinstance(store, str | None) or not isinstance(cluster, str | None):
+        raise TypeError("a project name is a str; store and cluster are a str or None")
     if name in ("", ".", "..") or any(c in name for c in "/\\\0"):
         raise ValueError(f"project name {name!r}: a file name, not '.' or '..', without '/', '\\' or NUL")
     p = Project(name, store, cluster=cluster)
-    _ = p._rt  # opening creates the store and cache
+    _ = p._conn._rt  # opening creates the store and cache
     return p
 
 
@@ -70,19 +70,8 @@ class Project:
         self._actors: dict[str, Actor] = {}
         self._sent: dict[tuple[str, str], object] = {}  # (table, column) → the node a run last submitted
 
-    @property
-    def _rt(self):
-        return self._conn._rt
-
-    @_rt.setter
-    def _rt(self, rt) -> None:  # unit tests stand a fake runtime in
-        self._conn._rt = rt
-
     def __repr__(self) -> str:
         return f"Project({self.name})"
-
-    def _lock(self, node) -> tuple[dict[str, str] | None, int]:
-        return self._conn._lock(node)
 
     def table(
         self,
@@ -109,13 +98,13 @@ class Project:
             if isinstance(source, Table) and source._node is not None and source._dest is None:
                 source._set(_dest=name)  # the op output is named by the table it writes (ir.derived)
             src, column = ir.source(source)
-            self._rt.define_writer(name, src, column, options)
+            self._conn._rt.define_writer(name, src, column, options)
             t._writers[src] = (source, column)
         elif source is None:
-            self._rt.declare(name, options)
+            self._conn._rt.declare(name, options)
         else:
             blobs = {}
-            self._rt.sync(name, codec.encode_rows(list(source), blobs), paths(blobs), options)
+            self._conn._rt.sync(name, codec.encode_rows(list(source), blobs), paths(blobs), options)
         return t
 
     def view(
@@ -144,7 +133,7 @@ class Project:
         if _native.view_reads_itself(name, sql, json.dumps(t._params)):
             raise ValueError(f"view {name!r} reads itself")
         if store is False:
-            self._rt.define_view(name, sql, t._params)
+            self._conn._rt.define_view(name, sql, t._params)
         return t
 
     def worker(
@@ -220,7 +209,7 @@ class Project:
             "name": name,
         }
         meta = {"targets": [repr(t) for t in targets], "client_host": socket.gethostname()}
-        graph = ir.graph_ir([*targets, *self._yields(targets)], self._lock, ops := [])
+        graph = ir.graph_ir([*targets, *self._yields(targets)], self._conn._lock, ops := [])
         blobs = dict([blob.bundle([o for o, _ in ops])]) if ops else {}  # SQL runs ship no code
         try:
             meta["bundle"] = next(iter(blobs), None)
@@ -232,7 +221,7 @@ class Project:
                 if t is not None and col["column"] in t._columns:
                     self._sent[col["table"], col["column"]] = t._columns[col["column"]]._node
             return Job(
-                self._conn, self._rt.run(graph, worker_defs(self._workers), options, meta, paths(blobs))
+                self._conn, self._conn._rt.run(graph, worker_defs(self._workers), options, meta, paths(blobs))
             )
         finally:
             for f in blobs.values():  # the runtime read it during the call
@@ -252,27 +241,25 @@ class Project:
             raise ValueError("diagram needs at least one target")
         if any(not isinstance(t, Column | Table | Value) for t in targets):
             raise TypeError("diagram targets are Columns, Tables or Values")
-        return self._rt.diagram(ir.graph_ir(list(targets), self._lock))
+        return self._conn._rt.diagram(ir.graph_ir(list(targets), self._conn._lock))
 
     def job(self, id: str) -> "Job":
-        self._rt.job_status(id)
+        self._conn._rt.job_status(id)
         return Job(self._conn, id)
 
     def drop(self, name: str) -> None:
-        self._rt.drop(name)
+        self._conn._rt.drop(name)
 
     def rename(self, old: str, new: str) -> Table:
-        self._rt.rename(old, _name(new, "new table name"))
+        self._conn._rt.rename(old, _name(new, "new table name"))
         return Table(self._conn, name=new, existing=True)
 
     def gc(self, target: str | None = None) -> dict:
-        return self._rt.gc(target)
+        return self._conn._rt.gc(target)
 
     def sql(self, query: str, params: Sequence[Any] | Mapping[str, Any] | None = None) -> "Result":
-        if isinstance(params, str):
-            raise TypeError("params is a sequence or a mapping")
         params, pending = sql_params(params), self._pending()
-        return Result(lambda: self._rt.sql(query, params, **pending), query)
+        return Result(lambda: self._conn._rt.sql(query, params, **pending), query)
 
     def _pending(self) -> dict:
         """`pending=`: the IR (as `run` sends it) of the columns assigned on this handle that no run
@@ -282,19 +269,19 @@ class Project:
             for name, c in t._columns.items():
                 if self._sent.get((t.name, name)) is not c._node:
                     refs.append(c)
-        return {"pending": ir.graph_ir(refs, self._lock)} if refs else {}
+        return {"pending": ir.graph_ir(refs, self._conn._lock)} if refs else {}
 
     def get(self, ref: Value | Column | str) -> Any:
         if not isinstance(ref, Value | Column | str):
             raise TypeError(f"p.get takes a ref: a Value, a Column or a blob hash, not {type(ref).__name__}")
         if isinstance(ref, str):
-            return self._conn._blob(ref, self._rt.get_blob(ref)[0])
+            return self._conn._blob(ref, self._conn._rt.get_blob(ref)[0])
         if isinstance(ref, Value):
             name = ir.source(ref._table)[0] if ref._table is not None else ref._node.op.name
-            return self._conn._decode(self._rt.get_value(name, list(ref._fields)))[0]["value"]
+            return self._conn._decode(self._conn._rt.get_value(name, list(ref._fields)))[0]["value"]
         if ref._name is None or ref._table.name is None or ref._fields:
             raise ValueError(f"p.get reads a whole stored named column, not {ref!r}; select parts with p.sql")
-        got = self._rt.get_column(ref._table.name, ref._name, **self._pending())
+        got = self._conn._rt.get_column(ref._table.name, ref._name, **self._pending())
         values = []
         for b in got.to_batches():
             values.extend(r["value"] for r in self._conn._decode(_column_batch(b)))

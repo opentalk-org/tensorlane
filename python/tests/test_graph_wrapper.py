@@ -13,7 +13,7 @@ def double(x):
 @pytest.fixture
 def p():
     p, p.calls = fg.Project("p", None), []
-    p._rt = type("Rt", (), {"__getattr__": lambda self, name: lambda *a: p.calls.append((name, *a))})()
+    p._conn._rt = type("Rt", (), {"__getattr__": lambda self, name: lambda *a: p.calls.append((name, *a))})()
     return p
 
 

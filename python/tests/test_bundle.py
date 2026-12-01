@@ -23,7 +23,7 @@ def read(blobs: dict) -> dict:
 
 def fake():
     p, calls = fg.Project("p", None), []
-    p._rt = types.SimpleNamespace(
+    p._conn._rt = types.SimpleNamespace(
         # the runtime reads each blob file during the call; `run` deletes a bundle's after it
         run=lambda ir, workers, options, meta, blobs: calls.append((meta, read(blobs))) or "job-1",
         sql=lambda q, params, **kw: calls.append(kw) or [pa.record_batch({"n": [1]})],
