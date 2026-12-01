@@ -201,9 +201,8 @@ class Op:
             raise ValueError(f"{self.name}: row inputs come from one table, not {len(tables)}")
         constants = walker.value_hash(hashed)
         params = {k: v if k in self.streams else _param(v, k) for k, v in values.items()}
-        node = _Node(
-            self, values, constants, _SHAPES[bool(tables), streams, self.yields], params, None, tuple(WIRING)
-        )
+        shape = _SHAPES[bool(tables), streams, self.yields]
+        node = _Node(self, values, constants, shape, params, None, tuple(WIRING))
         table = next(iter(tables.values()), None)
         if self.batch is not None and callable(self.batch.cost) and table is not None:
             cost = Op(self.batch.cost, **{**_DEFAULTS, "name": f"{self.name}.cost"})

@@ -122,10 +122,10 @@ def test_buckets_move_with_their_state_when_a_process_dies(p, tmp_path):
     assert keys, "fg.calls records the bucket calls"
     p.worker("w", ops=[op], count=3)
     job = ok(p.run(o))
-    assert (
-        vals(p, f"SELECT call_key FROM fg.calls WHERE op = 'sums' AND job = '{job.id}' ORDER BY call_key")
-        == keys
-    ), "bucket keys do not depend on count"
+    ran = vals(p, f"SELECT count(*) FROM fg.calls WHERE op = 'sums' AND job = '{job.id}'")
+    assert ran == [(0,)], "bucket keys do not depend on count: the count=3 rerun is a full hit"
+    assert vals(p, "SELECT call_key FROM fg.calls WHERE op = 'sums' ORDER BY call_key") == keys
+    assert vals(p, "SELECT k, s FROM o WHERE s IS NOT NULL ORDER BY _pos") == expected(rows(30))
 
 
 def test_thousand_keys_run_and_continue_and_a_hot_key_is_one_process(p, tmp_path):

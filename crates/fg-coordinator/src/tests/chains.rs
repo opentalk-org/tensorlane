@@ -200,3 +200,67 @@ async fn a_code_change_supersedes_the_old_keys_chains_rank_groups_too() {
     let [(stale, rows)] = &lease.state.stale[..] else { panic!("one stale chain: {:?}", lease.state.stale) };
     assert_eq!((stale.call_key, rows.len(), rows[0].n), (call_key, 1, 2));
 }
+
+#[tokio::test]
+async fn a_code_change_in_one_loop_member_restarts_every_member() {
+    // A loop: `l` writes `p` from `o`, `o` writes `o` from `p`. Only `o`'s code changes, but `l`
+    // read `o`'s old rows: its chain is stale too, and neither member resumes.
+    use fg_logic::ir::{GraphSpec, Name, Node, OpSpec, Param, Target};
+    use fg_model::rpc::{Reply, Rpc, Submit};
+    let (c, _s) = coordinator().await;
+    let (keep, old, new, job) = (Key([2; 16]), Key([3; 16]), Key([6; 16]), fg_model::ids::JobId(1));
+    let graph = |o_key| {
+        let mut g = GraphSpec::default();
+        for (name, reads, key) in [("p", "o", keep), ("o", "p", o_key)] {
+            let xs = Param::Stream { table: reads.into(), column: None, fields: vec![] };
+            let op = OpSpec::new(if name == "p" { "l" } else { "o" }, key, "python", "m:f");
+            let (params, constants) = ([("xs".to_owned(), xs)].into(), Key::default());
+            let node = Node::Rows { op, params, constants, over: None, id_field: "id".into(), by: None };
+            g.nodes.insert(Name::Rows(name.into()), node);
+        }
+        g.targets.insert(Target::Table("o".into()));
+        g
+    };
+    let submit = async |g: GraphSpec| {
+        let run = Rpc::Run(Box::new(Submit { ir: g.encode(), ..Default::default() }));
+        let Reply::Job(job) = c.control(run, vec![]).await.unwrap().reply else { panic!("a job") };
+        job
+    };
+    let first = submit(graph(old)).await;
+    c.cancel(first).await;
+    for (table, name, op_key, call_key) in [("p", "l", keep, Key([4; 16])), ("o", "o", old, Key([5; 16]))] {
+        let t = c.0.catalog.table_id(table).await.unwrap().unwrap();
+        let op = format!(
+            r#"{{"op_key": "{op_key}", "name": "{name}", "code_hash": "c", "doc": null, "packages": null,
+            "reaches": "[]", "init": null, "args": null, "defined_in_job": null, "defined": 0}}"#
+        );
+        c.0.catalog.put(&[serde_json::from_str::<fg_model::fleet::Op>(&op).unwrap()]).await.unwrap();
+        let (kind, status, block, links, seed) = (ChainKind::Source, ChainStatus::Returned, 0, 1, 0);
+        let chain =
+            fg_model::fleet::Chain { call_key, table_id: t, op_key, block, kind, status, links, job, seed };
+        c.0.catalog.put(&[chain]).await.unwrap();
+        let none = Key::default();
+        let link = fg_model::fleet::LinkRow {
+            call_key,
+            k: 0,
+            key: Key([7; 16]),
+            prev_state: none,
+            state: None,
+            input_digest: none,
+            read_version: 0,
+            read_end: String::new(),
+            reads: "[]".into(),
+            rows: r#"[{"file":9,"row":0,"n":2}]"#.into(),
+            job,
+            committed: crate::jobs::now(),
+        };
+        c.0.catalog.put(&[link]).await.unwrap();
+    }
+    let changed = submit(graph(new)).await;
+    let fleet = c.0.fleet.lock().unwrap();
+    let lease = fleet.waiting.iter().flatten().find(|l| l.job == changed).expect("a lease");
+    let mut stale: Vec<Key> = lease.state.stale.iter().map(|s| s.0.call_key).collect();
+    stale.sort();
+    assert_eq!(stale, [Key([4; 16]), Key([5; 16])], "both members' old rows go");
+    assert!(lease.state.chains.is_empty(), "no member resumes: {:?}", lease.state.chains);
+}

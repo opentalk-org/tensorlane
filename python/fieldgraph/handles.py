@@ -339,7 +339,4 @@ def worker_defs(workers: dict) -> list[dict]:
             return {"op": o.__qualname__, "graph": o.__qualname__}
         return {"op": o.name if isinstance(o, Op) else o, "graph": None}
 
-    defs = []
-    for n, w in workers.items():
-        defs.append({"name": n, **w, "ops": [entry(o) for o in w["ops"]]})
-    return defs
+    return [{"name": n, **w, "ops": list(map(entry, w["ops"]))} for n, w in workers.items()]

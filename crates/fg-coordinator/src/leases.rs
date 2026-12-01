@@ -198,19 +198,10 @@ impl Fleet {
             let set = |name: &str, (lo, hi): (u32, u32)| LeaseSet { set: name.into(), lo, hi };
             let ids = r.fragments.iter().flatten().map(|i| i.0 as u32);
             let range = ids.clone().min().zip(ids.max());
-            let sets = [
-                r.rank.map(|x| set("rank", x)),
-                r.bucket.map(|x| set("bucket", x)),
-                range.map(|x| set("fragments", x)),
-            ];
-            NodeLease {
-                node: self.addr(h.node).0,
-                org: org.to_owned(),
-                project: project.to_owned(),
-                job: h.lease.job,
-                generation: h.lease.generation.0,
-                sets: sets.into_iter().flatten().collect(),
-            }
+            let sets = [("rank", r.rank), ("bucket", r.bucket), ("fragments", range)];
+            let sets = sets.into_iter().filter_map(|(name, x)| Some(set(name, x?))).collect();
+            let (node, org, project) = (self.addr(h.node).0, org.to_owned(), project.to_owned());
+            NodeLease { node, org, project, job: h.lease.job, generation: h.lease.generation.0, sets }
         };
         self.leases.values().map(lease).collect()
     }
@@ -267,9 +258,10 @@ impl Shared {
         if fenced {
             stream.fail("its generation is fenced").await;
         }
-        let producers: BTreeSet<GenId> =
-            lease.inputs.iter().flat_map(|i| &i.producers).map(|p| p.0).collect();
+        let producers: BTreeSet<_> = lease.inputs.iter().flat_map(|i| &i.producers).map(|p| p.0).collect();
+        eprintln!("PROBE lease send {g:?}");
         let sent = stream.send(Msg::Lease(Box::new(lease))).await;
+        eprintln!("PROBE lease sent {g:?} {}", sent.is_ok());
         self.fleet.lock().unwrap().sending.remove(&g);
         // On an error the gen is fenced, or its node is going: its accept loop ends and fences it.
         if sent.is_ok() {
@@ -284,6 +276,7 @@ impl Shared {
                 }
                 producers.into_iter().filter(|p| !fleet.leases.contains_key(p)).collect()
             };
+            eprintln!("PROBE lease {g:?} late ends {ended:?}");
             for generation in ended {
                 let ended = Ended { generation, last: vec![], outcome: Outcome::Done };
                 let _ = stream.send(Msg::Ended(ended)).await;
@@ -297,6 +290,7 @@ impl Shared {
     pub(crate) async fn send_followers(&self, tables: &BTreeSet<TableId>) {
         let sends = self.fleet.lock().unwrap().refollow(tables);
         for (stream, followers) in sends {
+            eprintln!("PROBE followers to {}", stream.name());
             let _ = stream.send(Msg::Followers(followers)).await;
         }
     }
@@ -360,6 +354,7 @@ impl Shared {
             let ids: Vec<StreamId> = fleet.publish.keys().filter(|id| id.0 == g).copied().collect();
             (held, ids.into_iter().filter_map(|id| fleet.publish.remove(&id)).collect::<Vec<_>>())
         };
+        eprintln!("PROBE release {g:?}");
         let read: BTreeSet<TableId> = held.iter().flat_map(|h| &h.lease.inputs).map(|i| i.table).collect();
         self.send_followers(&read).await;
         // Its followers wait for every writer's end: one whose edge never opened ends here.
@@ -374,7 +369,9 @@ impl Shared {
         for s in held.and_then(|h| h.stream).into_iter().chain(publish) {
             close(s).await;
         }
+        eprintln!("PROBE release {g:?} closed");
         self.place_waiting().await; // its node's capacity is free
+        eprintln!("PROBE release {g:?} done");
     }
 
     /// The lease and publish streams of gen `g`, its lease stream also while the lease is sent.

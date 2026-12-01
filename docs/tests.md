@@ -160,10 +160,11 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_column_widens_with_its_rows_and_cells_in_one_version` — an int column widened to float: every fragment rewritten with the values cast, cells carried and deletes kept, in one version; a later float fragment and a filter on the column read it.
 - `an_empty_first_fragment_keeps_its_schema` — a table whose first commit is a fragment of no rows reads its columns.
 
-`crates/fg-embed/tests/commit.rs` — **229 lines**
+`crates/fg-embed/tests/commit.rs` — **250 lines**
 - `a_stale_writers_int_part_commits_as_float_after_another_writer_widens` — writer a's int part is held while writer b's floats commit; the round refuses a's part with the stored type, a casts it up and sends it again, and both commit as floats.
 - `multi_table_round_commits_together` — parts for three tables pending in one round commit in one catalog transaction (one `committed` time); a reader sees all three heads or none; `FaultStore` sees the coordinator write manifests and deletion files only, never read table or blob bytes.
 - `stale_inflight_cell_after_update_is_never_visible` (§4 #4) — a cell computed for the old row lands on the deleted address and never shows in SQL or `p.get`.
+- `a_follow_join_over_a_column_takes_appended_rows` — under `follow=True`, a join view over a computed column takes rows appended to both sides: live rows (a column's tee, an uncommitted append with a null `_rowaddr`) join the state by column name.
 - `hit_reads_its_value_from_another_tables_file` — a key-map entry written for table A serves a hit for equal rows of table B, reading A's file by path.
 - `late_round_orders_by_position` (§4 #38) — a part committed one round late appears at its `_pos`, not after rows committed earlier.
 
@@ -472,7 +473,8 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_follower_that_never_reads_is_failed_and_the_output_goes_on` (O-D5) — a full edge fails, so the follower replays from the store.
 - `a_follower_set_after_rows_went_out_gets_no_edge` (O-D5) — a follower that joins after rows were pushed missed them: no edge opens to it (it is relet from the store).
 
-`crates/fg-node/src/tests/procs.rs` — **192 lines**
+`crates/fg-node/src/tests/procs.rs` — **211 lines**
+- `idle_workers_never_hold_the_node_past_its_cap` — with a cap of 2 and workers of four launches that never reuse each other, at most 2 stay alive: a new worker first stops the oldest idle one; three held at once all run (no call is refused), and once given back the extra one exits.
 - `spawn_sets_session_deathsig_and_oom_score` — `setsid`, `PDEATHSIG` and `oom_score_adj=1000` are set; the node is the subreaper.
 - `slots_are_reused_and_idle_ones_exit` — the process table reuses slots across jobs and reaps idle ones.
 - `slots_give_their_workers_back_while_still_shared` — a lease's workers return to the pool even while a clone of its slots lives; a worker still in a call is killed instead.
@@ -841,6 +843,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `first_missing_link_decision` — table: rerun on the same input → `Hit`; append → `From(last link)`; code change or `refresh=` → `From(0)`; a full run over a sample misses its `End(limit)` link; a grown multi-pass input → `From(last link before pass 1 ended)`; a call that stopped early → `Hit` after an append; without `resume=` there is one link.
 - `killed_call_restarts_after_its_last_committed_link` (§4 #14) — a call that did not return, with committed links, restarts after the last one, not from zero.
 - `insert_misses_the_link_that_read_its_position` (§4 #26) — an insert or edit at position x misses the link whose ranges contain x; every earlier link hits.
+- `a_delete_misses_only_the_link_that_read_the_row` (§4 #23) — a deleted row misses only a link whose read span holds it, so a `by=` bucket skips the rows of other buckets between its links; an insert there misses the next link.
 - `f4_finds_deleted_and_rekeyed_parents` (§4 #25) — deleted and call-key-changed parents give prefix voids; a relabelled parent does not.
 - `early_cutoff_rekeys_from_state_digests` — a recomputed link with an equal state digest makes the next unchanged link hit; with a different digest every later link misses; `by=` never cuts off.
 - `link_keys_and_input_digests` — the link key hashes the op key, the previous state digest and the input digest; the input digest covers stamps, cell keys, producer tags, `End` and `limit=`; stamps follow the §2 rules per writer and survive compaction.
@@ -957,7 +960,7 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 - `by_routes_each_key_to_one_call_and_reads_in_table_order` — readers see table order, not completion order.
 - `by_append_continues_each_bucket_from_its_last_link` — after an append, the continued buckets equal a fresh run.
 - `delete_restarts_only_its_bucket` (§4 #23) — a delete routed by its old key restarts one bucket's chain, and the others read nothing again.
-- `buckets_move_with_their_state_when_a_process_dies` — and keys do not depend on `count`.
+- `buckets_move_with_their_state_when_a_process_dies` — and keys do not depend on `count`: the rerun under another `count` is checked as a full hit directly (no call in its job, the same call keys, the same output).
 - `thousand_keys_run_and_continue_and_a_hot_key_is_one_process` — 1,000 keys finish; one hot key stays on one process; bucket b runs on process b mod `count`.
 
 `tests/test_ranks.py` — **116 lines**

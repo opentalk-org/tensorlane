@@ -338,11 +338,7 @@ def main() -> None:
     detach_stdin()
     link = _native.worker_link()
 
-    def accept():
-        stream = link.accept()
-        return stream and native(stream)
-
-    asyncio.run(serve(accept))
+    asyncio.run(serve(lambda: (stream := link.accept()) and native(stream)))
 
 
 if __name__ == "__main__":

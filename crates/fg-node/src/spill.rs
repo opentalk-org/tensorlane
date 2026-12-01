@@ -185,10 +185,12 @@ impl Keyed {
         if rows.num_rows() == 0 {
             return Ok(());
         }
-        let schema = self.schema.get_or_insert_with(|| rows.schema());
-        if *schema != rows.schema() {
-            return Err(df("rows of another schema in a join's state"));
-        }
+        let nullable = |s: SchemaRef| -> Vec<Field> {
+            s.fields().iter().map(|f| f.as_ref().clone().with_nullable(true)).collect()
+        };
+        let schema =
+            self.schema.get_or_insert_with(|| Arc::new(Schema::new(nullable(rows.schema())))).clone();
+        let rows = if schema == rows.schema() { rows } else { by_name(&schema, &rows)? };
         let keys: Vec<Key> = keys.iter().flatten().copied().collect();
         let b = self.mem.len() as u32;
         for (i, k) in keys.iter().enumerate() {
@@ -378,4 +380,16 @@ fn keyed(rows: &RecordBatch, keys: &[Key]) -> Result<RecordBatch> {
 fn key_at(column: &dyn Array, i: usize) -> Result<Key> {
     let column = column.as_any().downcast_ref::<FixedSizeBinaryArray>().ok_or_else(|| df("__fg_k"))?;
     Ok(Key(column.value(i).try_into().map_err(|_| df("__fg_k width"))?))
+}
+
+/// `rows` in the state's columns, taken by name and cast: a live row carries its columns in another
+/// order than a stored scan (a column's tee), or a null `_rowaddr` (an append not yet committed).
+fn by_name(schema: &SchemaRef, rows: &RecordBatch) -> Result<RecordBatch> {
+    let column = |f: &arrow_schema::FieldRef| {
+        let c =
+            rows.column_by_name(f.name()).ok_or_else(|| df("rows of another schema in a join's state"))?;
+        Ok(datafusion::arrow::compute::cast(c, f.data_type())?)
+    };
+    let columns = schema.fields().iter().map(column).collect::<Result<Vec<_>>>()?;
+    Ok(RecordBatch::try_new(schema.clone(), columns)?)
 }

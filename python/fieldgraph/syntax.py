@@ -102,11 +102,8 @@ def _lambda_at(lambdas: list[ast.Lambda], code) -> ast.Lambda | None:
     if not body:
         return None
     at = min(body)
-    inside = []
-    for n in lambdas:
-        if (n.body.lineno, n.body.col_offset) <= at <= (n.body.end_lineno, n.body.end_col_offset):
-            inside.append(n)
-    return max(inside, key=lambda n: (n.lineno, n.col_offset), default=None)
+    span = lambda n: (n.body.lineno, n.body.col_offset) <= at <= (n.body.end_lineno, n.body.end_col_offset)
+    return max(filter(span, lambdas), key=lambda n: (n.lineno, n.col_offset), default=None)
 
 
 def _stamp(path: str | None):

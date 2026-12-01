@@ -227,3 +227,24 @@ async fn a_stale_writers_int_part_commits_as_float_after_another_writer_widens()
     let xs = e.sql("SELECT CAST(x AS VARCHAR) FROM merged ORDER BY _pos").await;
     assert_eq!(xs, ["1.0", "2.0", "3.5", "4.5"], "a's ints were cast up and sent again");
 }
+
+#[tokio::test]
+async fn a_follow_join_over_a_column_takes_appended_rows() {
+    use fg_model::{rpc::RunOptions, rpc::Submit, wire::Rpc};
+    let e = open("a_follow_join_over_a_column_takes_appended_rows", ROUND).await;
+    e.define("t", &[("a", 1)]).await;
+    e.define("u", &[("a", 10)]).await;
+    let mut g = stamp("t");
+    g.view("v", "SELECT t._id, t.y + u.x AS z FROM t JOIN u ON u._id = t._id");
+    let options = RunOptions { follow: true, ..Default::default() };
+    let submit = Submit { ir: g.encode(), options, ..Default::default() };
+    e.p.rpc(Rpc::Run(Box::new(submit)), vec![]).await.unwrap();
+    let n = async || e.sql("SELECT CAST(count(z) AS VARCHAR) FROM v").await;
+    eventually(DEADLINE, async || n().await == ["1"]).await;
+    for table in ["t", "u"] {
+        e.p.rpc(Rpc::Append { table: table.into() }, vec![rows(&[("b", 5)])]).await.unwrap();
+    }
+    eventually(DEADLINE, async || n().await == ["2"]).await;
+    let failed = e.sql("SELECT CAST(count(*) AS VARCHAR) FROM fg.errors").await;
+    assert_eq!(failed, ["0"], "the join takes the appended row with its cell");
+}

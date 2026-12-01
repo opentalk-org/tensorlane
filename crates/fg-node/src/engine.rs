@@ -119,7 +119,8 @@ impl Node {
         let host = Arc::new(Host::new(&config)?);
         let env = &config.runtime;
         let window = Window::new(fg_store::objstore::window(0));
-        let procs = Arc::new(Procs::new(config.launchers, IDLE)?);
+        let cap = crate::budget::size(crate::budget::Profile::Io, &host.limits, u64::MAX)?.processes;
+        let procs = Arc::new(Procs::new(config.launchers, IDLE)?.capped(cap as usize));
         let (interval, deadline) = (env.commit_interval, env.lease_deadline);
         let puts = Default::default();
         Ok(Node { store: config.store, procs, host, window, puts, interval, deadline })
@@ -261,6 +262,7 @@ impl Node {
         sink.supersede(&lease.state.stale);
         let control = tokio::spawn(answer(control, at.0, queue, replies, (followers, notices)));
         let done = drive(drivers, feed, sink, (&outbox, self.deadline)).await;
+        eprintln!("PROBE node {:?} drive done ok {}", at.0, done.is_ok());
         control.abort();
         for push in pushes {
             drop(push.await);
@@ -348,7 +350,10 @@ async fn stages(
             }
         }
     }
-    sink.settle_all().await
+    eprintln!("PROBE stages {:?} settling", sink.out.0);
+    let r = sink.settle_all().await;
+    eprintln!("PROBE stages {:?} settled {}", sink.out.0, r.is_ok());
+    r
 }
 
 pub(crate) use crate::sink::Sink;

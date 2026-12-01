@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from conftest import Cluster, wait_until
+from requests_ops import inc, kids
 
 import fieldgraph as fg
 
@@ -44,10 +45,6 @@ def slow(x: int, at: str) -> int:
     return x
 
 
-def kids(x: int):
-    yield {"v": x}
-
-
 def head(path: Path) -> int:
     with open(path, "rb") as h:
         return len(h.read(1024))
@@ -69,8 +66,12 @@ def test_cluster_requests_match_requests_md(s3, tmp_path, monkeypatch):
             t["y"] = fg.op(f)(t.x)
             return t
 
-        def count(row: str, act, settle=lambda: None, only=r".") -> None:
-            """Counts `act`'s requests to keys matching `only`; `settle`'s are not counted."""
+        def count(row: str, act, settle=lambda: None, only=r".", idle=True) -> None:
+            """Counts `act`'s requests to keys matching `only`; `settle`'s are not counted. With `idle`,
+            no job runs when it starts (a compaction an earlier round set off reads no row's files)."""
+            idle and wait_until(
+                lambda: not p.sql("SELECT id FROM fg.jobs WHERE finished IS NULL").to_pylist(), 60
+            )
             s3.log.clear()
             act()
             log = list(s3.log)
@@ -85,12 +86,21 @@ def test_cluster_requests_match_requests_md(s3, tmp_path, monkeypatch):
             elif got != want:
                 below.append(text)
 
+        def computed(name: str, w: int):  # C = 1: `y` reads `w`, which no edit changes: edits carry its cells
+            table = p.table(name, [{**r, "w": r["x"] + w} for r in rows(100)])  # w: no hit in another table
+            table["y"] = fg.op(inc)(table.w)
+            p.run(table.y).wait(60)
+            return table
+
         count("open", lambda: cluster.project())
+        k = p.table("k", rows(10))
+        count("table.op", lambda: p.table("o", fg.op(kids)(k.x)))  # its code bundle, stored once here
         count("table.create", lambda: p.table("c", rows(100)))
         count("table.same", lambda: p.table("c", rows(100)))
-        count("table.sync", lambda: p.table("c", rows(99) + [{"id": "k99", "x": -1}]))
-        e = p.table("e", rows(100))
-        count("table.op", lambda: p.table("o", fg.op(kids)(e.x)))  # its code bundle, stored once here
+        computed("c", 10_000)
+        literal = [{**r, "w": i + 10_000} for i, r in enumerate(rows(99) + [{"id": "k99", "x": -1}])]
+        count("table.sync", lambda: p.table("c", literal))
+        e = computed("e", 20_000)
         count("edit.append", lambda: e.append([{"id": "new", "x": 1}]))
         count("edit.update", lambda: e.update("k1", x=-1))
         count("edit.delete", lambda: e.delete("k2"))
@@ -107,8 +117,12 @@ def test_cluster_requests_match_requests_md(s3, tmp_path, monkeypatch):
         u = fixture("u", x=1000)  # cold: no cell of `t` answers it
         u["z"] = fg.op(g)(u.y)
         count("run.chain", lambda: p.run(u).wait(60))
-        count("sql.small", lambda: p.sql("SELECT count(*) FROM t"))
-        count("sql.id", lambda: p.sql("SELECT x FROM t WHERE _id = 'k5'"))
+        q = fixture("q", x=2000)  # files no earlier row read
+        p.run(q.y).wait(60)
+        count("sql.small", lambda: p.sql("SELECT x, y FROM q").to_pylist())  # a Result reads when consumed
+        q2 = fixture("q2", x=3000)
+        p.run(q2.y).wait(60)
+        count("sql.id", lambda: p.sql("SELECT y FROM q2 WHERE _id = 'k5'").to_pylist())
         r = p.table("r", rows(100))  # requests.md fixture: F = 1, and the op's one cell run (R = 1)
         r["y"] = fg.op(h)(r.x)
         p.run(r.y).wait(60)
@@ -128,7 +142,7 @@ def test_cluster_requests_match_requests_md(s3, tmp_path, monkeypatch):
         job = p.run(lost.w)
         wait_until(lambda: at.exists() and at.read_text(), 30)
         dead = at.read_text().split()[0]
-        count("node.loss", lambda: (cluster.signal(dead, signal.SIGKILL), job.wait(120)))
+        count("node.loss", lambda: (cluster.signal(dead, signal.SIGKILL), job.wait(120)), idle=False)
         print("below target:", *below, sep="\n  ")
         assert not over, "\n  ".join(["rows above their requests.md target:", *over, "below:", *below])
     finally:

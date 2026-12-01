@@ -147,6 +147,7 @@ pub(crate) async fn run(s: &Arc<Shared>) {
         return s.relet_ready(n).await;
     }
     let settle: Vec<StreamId> = taken.iter().map(|(id, _)| *id).collect();
+    eprintln!("PROBE r{n} took {settle:?}");
     let in_flight: Vec<(TableId, Vec<FileId>)> =
         taken.iter().map(|(id, ps)| (id.1, ps.iter().flat_map(|p| provides(&p.part)).collect())).collect();
     let jobs: HashMap<StreamId, JobId> = {
@@ -159,6 +160,7 @@ pub(crate) async fn run(s: &Arc<Shared>) {
     let held: BTreeSet<TableId> = taken.iter().map(|(id, _)| id.1).collect();
     let own: Vec<TableId> = held.iter().copied().filter(|t| !tickets.has(*t)).collect();
     let mut guards: BTreeMap<TableId, _> = own.iter().copied().zip(s.locks.lock(own.clone()).await).collect();
+    eprintln!("PROBE r{n} locked");
     let facts = async {
         Ok::<_, fg_model::Error>((
             validate::hits(&s.store, &s.catalog, &taken).await?.0,
@@ -242,6 +244,7 @@ pub(crate) async fn run(s: &Arc<Shared>) {
         Ok(heads) => {
             let advanced: BTreeSet<TableId> = heads.keys().copied().collect();
             committed(s, &kept, &jobs, heads).await;
+            eprintln!("PROBE r{n} acked");
             s.links.finish(std::mem::take(&mut tickets), true);
             s.maintain(advanced.into_iter().chain(s.due()).collect()).await;
             // Streams skipped while their tables were in flight, and deferred parts, get the next round.
@@ -269,6 +272,7 @@ pub(crate) async fn run(s: &Arc<Shared>) {
         let mut intake = s.intake.lock().unwrap();
         settle.into_iter().for_each(|id| intake.settle(id));
     }
+    eprintln!("PROBE r{n} settled");
     s.end_drained().await;
     s.relet_ready(n).await;
 }

@@ -143,15 +143,10 @@ class Stream:
         n = inbox.passes[param] = inbox.passes.get(param, -1) + 1
         inbox.send({"Pass": {"param": param}})
         inbox.consumed[param] = 0
+        want = lambda m: isinstance(m, dict) and m.get("Input", {}).get("param") == param
         while True:
             inbox.waiting()
-            meta, body = inbox.take(
-                lambda m: (
-                    isinstance(m, dict)
-                    and m.get("Input", {}).get("param") == param
-                    and m["Input"]["pass"] == n
-                )
-            )
+            meta, body = inbox.take(lambda m: want(m) and m["Input"]["pass"] == n)
             if meta is None:
                 raise EOFError(f"stream {param!r} closed during pass {n}")
             rows = inbox.rows(body)
@@ -181,13 +176,8 @@ class _SeedAtImport(importlib.abc.MetaPathFinder):
     def find_spec(self, name, path, target=None):
         if name not in ("numpy", "torch"):
             return None
-        spec = None
-        for f in sys.meta_path:
-            if f is not self and hasattr(f, "find_spec"):
-                spec = f.find_spec(name, path, target)
-            if spec is not None:
-                break
-        if spec is not None:
+        finders = [f for f in sys.meta_path if f is not self and hasattr(f, "find_spec")]
+        if (spec := next(filter(None, (f.find_spec(name, path, target) for f in finders)), None)) is not None:
             run = spec.loader.exec_module
 
             def exec_module(module):
@@ -242,24 +232,25 @@ def link_seed(call_key: str, state: bytes) -> int:
     return walker.seed(walker.derive(b"fg-link", bytes.fromhex(call_key), blake3.blake3(state).digest()[:16]))
 
 
+def every(stop: threading.Event, tick) -> None:
+    """Calls `tick` every `QUICK` on a daemon thread until `stop` is set or `tick` returns true."""
+    threading.Thread(
+        target=lambda: any(tick() for _ in iter(lambda: stop.wait(QUICK), True)), daemon=True
+    ).start()
+
+
 class Finished:
     """A function's values over the rows of its call, sent in order as `Batch`es: at the end and,
     while `watch`ed, every `QUICK` the rows finished so far, so the node commits them while a row
-    still runs and sees which row runs (it hands the rows after a slow one to calls of their own).
-    One lock orders the replies."""
+    still runs. One lock orders the replies."""
 
     def __init__(self, inbox: Inbox, returns):
         self.inbox, self.returns, self.values, self.errors = inbox, returns, [], []
         self.sent, self.lock, self.stop = 0, threading.Lock(), threading.Event()
 
     def watch(self, on: bool) -> None:
-        def run() -> None:
-            while not self.stop.wait(QUICK):
-                if len(self.values) > self.sent:
-                    self.send()
-
         if on:
-            threading.Thread(target=run, daemon=True).start()
+            every(self.stop, lambda: len(self.values) > self.sent and self.send())
 
     def add(self, value, error) -> None:
         with self.lock:
@@ -290,14 +281,14 @@ class Gives:
             return i < self.n
 
     def watch(self) -> None:
-        def run() -> None:
-            while not self.stop.wait(QUICK):
-                with self.lock:
-                    if 0 <= self.at < self.n - 1 and time.monotonic() - self.since > SLOW:
-                        self.n = self.at + 1
-                        return self.inbox.send({"Gave": self.n})
+        def give() -> bool:
+            with self.lock:
+                if slow := 0 <= self.at < self.n - 1 and time.monotonic() - self.since > SLOW:
+                    self.n = self.at + 1
+                    self.inbox.send({"Gave": self.n})
+                return slow
 
-        threading.Thread(target=run, daemon=True).start()
+        every(self.stop, give)
 
 
 HELD_S, YIELD_BYTES = 0.05, 4 << 20  # a batch of yields: held at most HELD_S; a yield counts >= 64 B
@@ -307,7 +298,7 @@ class Yields:
     """A generator's yields over the rows (parents) of its call, sent in batches of consecutive
     records of one type, each tagged with its parent (`__fg_row`) when a batch holds several:
     flushed before each checkpoint, before a stream waits for input, at the next yield once the
-    first was held `HELD_S` and, while `watch`ed, every `QUICK` (the node sees which parent runs)."""
+    first was held `HELD_S` and, while `watch`ed, every `QUICK`."""
 
     def __init__(self, inbox: Inbox, resume, call_key: str):
         self.inbox, self.row, self.resume, self.call_key = inbox, 0, resume, call_key
@@ -315,11 +306,7 @@ class Yields:
         self.lock, self.stop = threading.RLock(), threading.Event()
 
     def watch(self) -> None:
-        def run() -> None:
-            while not self.stop.wait(QUICK):
-                self.flush()
-
-        threading.Thread(target=run, daemon=True).start()
+        every(self.stop, self.flush)
 
     def __call__(self, v) -> None:
         with self.lock:

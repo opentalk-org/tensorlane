@@ -45,7 +45,7 @@ OOM batches and batches in which every row fails are split. Successful sibling r
 
 Classes are instantiated on workers with `init` arguments and reused by the worker execution machinery. Initialization values and secrets are resolved there. Async `concurrency` controls in-flight work per process. Worker teardown has class cleanup paths, but abrupt process death cannot guarantee execution of Python `close()`.
 
-The default worker idle interval is a runtime configuration value, not a promise that every process always survives for an exact duration. Explicit worker stop refuses processes held by jobs; actor idle behavior is separate.
+The default worker idle interval is a runtime configuration value, not a promise that every process always survives for an exact duration. A node keeps at most its `io` process count (two per effective CPU, at most 128) of live workers: a new worker first stops the oldest idle ones, and a worker returned while the node is past it exits. Explicit worker stop refuses processes held by jobs; actor idle behavior is separate.
 
 Each call requires a node-managed temporary directory whose lifetime does not depend on Python `close()`. Cancellation, worker kill, and job termination must reclaim it after active users stop. Cache cleanup protects active calls and removes orphaned directories. These lifecycle requirements do not imply that arbitrary user-created external files are managed.
 

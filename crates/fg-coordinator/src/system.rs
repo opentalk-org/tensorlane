@@ -35,7 +35,9 @@ impl Shared {
     /// as it is; the next round that advances it checks again.
     pub(crate) async fn maintain(self: &Arc<Self>, tables: BTreeSet<TableId>) {
         for t in tables {
+            eprintln!("PROBE compact {t:?}");
             let _ = self.compact(t).await;
+            eprintln!("PROBE compacted {t:?}");
         }
     }
 

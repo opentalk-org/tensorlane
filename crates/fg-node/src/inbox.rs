@@ -209,6 +209,18 @@ impl Writers {
         msg: Msg,
         columns: &Option<BTreeSet<String>>,
     ) -> Result<Vec<Msg>> {
+        eprintln!(
+            "PROBE inbox {w:?} {} known {:?}",
+            match &msg {
+                Msg::Ended(_) => "Ended",
+                Msg::Push(_) => "Push",
+                Msg::Fence(_) => "Fence",
+                Msg::Mark(Mark::End) => "End",
+                Msg::Rows { .. } => "rows",
+                _ => "other",
+            },
+            self.all.iter().map(|(g, x)| (g.0, x.opened, x.queue.len())).collect::<Vec<_>>()
+        );
         if let Msg::Ended(e) = &msg {
             let lost = self.all.get(&w).is_some_and(|x| !x.opened || matches!(e.outcome, Outcome::Failed(_)));
             let gone =

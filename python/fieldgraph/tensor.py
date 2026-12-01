@@ -11,6 +11,7 @@ each exported tensor until `release(id)`; the reader closes the mapping when don
 """
 
 import ctypes
+import functools
 import itertools
 import math
 import sys
@@ -143,13 +144,9 @@ class _Handle(ctypes.Structure):
     _fields_ = [("reserved", ctypes.c_char * 64)]
 
 
-_cuda: list = []
-
-
+@functools.cache
 def _driver():
-    if not _cuda:
-        _cuda.append(ctypes.CDLL("libcuda.so.1"))
-    return _cuda[0]
+    return ctypes.CDLL("libcuda.so.1")
 
 
 def _call(name: str, *args) -> None:
@@ -194,17 +191,10 @@ class _Device:
     """An opened device ref, readable by torch through `__cuda_array_interface__`."""
 
     def __init__(self, ref: dict, ptr: int):
-        item = np.dtype(ref["dtype"]).itemsize
-        self.base, self.__cuda_array_interface__ = (
-            ptr,
-            {
-                "shape": tuple(ref["shape"]),
-                "typestr": np.dtype(ref["dtype"]).str,
-                "version": 3,
-                "data": (ptr + ref["offset"], True),
-                "strides": tuple(s * item for s in ref["strides"]),
-            },
-        )
+        self.base, kind, shape = ptr, np.dtype(ref["dtype"]), tuple(ref["shape"])
+        data, strides = (ptr + ref["offset"], True), tuple(s * kind.itemsize for s in ref["strides"])
+        array = {"shape": shape, "typestr": kind.str, "version": 3, "data": data, "strides": strides}
+        self.__cuda_array_interface__ = array
 
 
 def open_ref(ref: dict):

@@ -2,6 +2,7 @@
 into the native runtime (`fieldgraph._native`, loaded on first use) per operation."""
 
 import inspect
+import itertools
 import json
 import os
 import re
@@ -237,11 +238,8 @@ class Project:
     def _yields(self, targets) -> list[Table]:
         """Named tables writing the yields of a listed `.result`'s call: listing it fills them."""
         calls = [v._table for v in targets if isinstance(v, Value) and v._table is not None]
-        yields = []
-        for t in self._tables.values():
-            if any(_source(w) in calls for w, _ in t._writers.values()):
-                yields.append(t)
-        return yields
+        writes = lambda t: any(_source(w) in calls for w, _ in t._writers.values())
+        return list(filter(writes, self._tables.values()))
 
     def diagram(self, *targets: Column | Table | Value) -> dict:
         if not targets:
@@ -273,9 +271,7 @@ class Project:
         has submitted, which SQL and `get` read as recipes with no cells yet (definitions.md)."""
         refs = []
         for t in self._tables.values():
-            for name, c in t._columns.items():
-                if self._sent.get((t.name, name)) is not c._node:
-                    refs.append(c)
+            refs += [c for n, c in t._columns.items() if self._sent.get((t.name, n)) is not c._node]
         return {"pending": ir.graph_ir(refs, self._conn._lock)} if refs else {}
 
     def get(self, ref: Value | Column | str) -> Any:
@@ -289,10 +285,8 @@ class Project:
         if ref._name is None or ref._table.name is None or ref._fields:
             raise ValueError(f"p.get reads a whole stored named column, not {ref!r}; select parts with p.sql")
         got = self._conn._rt.get_column(ref._table.name, ref._name, **self._pending())
-        values = []
-        for b in got.to_batches():
-            values.extend(r["value"] for r in self._conn._decode(_column_batch(b)))
-        return values
+        rows = map(self._conn._decode, map(_column_batch, got.to_batches()))
+        return [r["value"] for r in itertools.chain.from_iterable(rows)]
 
     def actor(self, name: str, op: Op, *, idle: str | None = "10m") -> "Actor":
         _name(name, "actor name")

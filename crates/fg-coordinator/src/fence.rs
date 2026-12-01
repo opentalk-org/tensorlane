@@ -95,6 +95,7 @@ impl Shared {
     async fn fence_one(&self, g: GenId, why: Why) {
         let Some(received) = self.intake.lock().unwrap().fence(g) else { return };
         let fence = message(g, why, received);
+        eprintln!("PROBE fence {g:?} {why:?}");
         // Its in-flight steal is cancelled: an answer is ignored, and the relet takes the whole region.
         // It is never asked again: a silent node's stream would hold the ask, and the release after it.
         if let Some(Stealing::Asking(ask)) = self.fleet.lock().unwrap().stealing.insert(g, Stealing::Fenced) {
@@ -184,6 +185,13 @@ impl Shared {
     /// `old`'s work under a new gen at the current heads, its intake open, ready to grant.
     pub(crate) async fn relet(&self, old: Lease) -> Result<Lease> {
         let mut lease = old;
+        // A live input none of its job's leases writes any more is read whole from the store: its
+        // writers ended, and every part of theirs committed before they were released.
+        lease.inputs.retain(|i| {
+            let fleet = self.fleet.lock().unwrap();
+            let mut leases = fleet.leases.values().map(|h| &h.lease).chain(fleet.waiting.iter().flatten());
+            leases.any(|l| l.job == lease.job && facts::writes(l).contains(&i.table))
+        });
         let ids = self.regen(&mut lease).await?;
         for (_, t, v) in &mut lease.heads {
             *v = self.catalog.head(*t).await?;
@@ -195,8 +203,8 @@ impl Shared {
             let op_keys = facts::op_keys(&ir.graph, &ir.run);
             lease.state =
                 facts::lease_state(&self.catalog, lease.table, &lease.heads, &columns, &op_keys).await?;
-            lease.state.chains = crate::resume::starts(self, &lease, &op_keys).await?;
             lease.state.stale = crate::resume::stale(self, &lease, &op_keys).await?;
+            lease.state.chains = crate::resume::starts(self, &lease, &op_keys).await?;
         }
         self.intake.lock().unwrap().lease(lease.generation, lease.job, ids);
         Ok(lease)
@@ -215,12 +223,8 @@ impl Shared {
             for (t, seq) in received {
                 let stream = self.fleet.lock().unwrap().publish.get(&(g, t)).cloned();
                 if let Some(stream) = stream {
-                    let refused = fg_model::wire::Refused {
-                        seq,
-                        kind: fg_model::wire::ErrorKind::Invalid,
-                        why: why.to_owned(),
-                        cast: vec![],
-                    };
+                    let (kind, why, cast) = (fg_model::wire::ErrorKind::Invalid, why.to_owned(), vec![]);
+                    let refused = fg_model::wire::Refused { seq, kind, why, cast };
                     let _ = stream.send(Msg::Refused(refused)).await;
                 }
             }

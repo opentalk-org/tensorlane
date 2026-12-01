@@ -27,7 +27,6 @@ use std::time::{Duration, Instant};
 use tokio::io::unix::AsyncFd;
 /// Time a stopped worker gets between SIGTERM and SIGKILL.
 const GRACE: Duration = Duration::from_secs(2);
-/// Captured log lines held for the engine; past this, lines are dropped and counted.
 /// How long a lost call waits for its worker's exit status (the stream closes as it exits).
 const EXIT_WAIT: Duration = Duration::from_millis(500);
 
@@ -105,12 +104,8 @@ impl Tag {
 
     /// The worker's last stderr lines, for an error message.
     pub(crate) fn tail(&self) -> String {
-        let tail = self.out.tail.lock().unwrap();
-        if tail.is_empty() {
-            String::new()
-        } else {
-            format!("; its stderr ended:\n{}", Vec::from(tail.clone()).join("\n"))
-        }
+        let tail = Vec::from(self.out.tail.lock().unwrap().clone()).join("\n");
+        (!tail.is_empty()).then(|| format!("; its stderr ended:\n{tail}")).unwrap_or_default()
     }
 
     /// Completes once the process exited (its pidfd turns readable), reaped or not.
@@ -159,6 +154,8 @@ pub struct Procs {
     dir: tempfile::TempDir,
     spawned: AtomicU64,
     pool: Mutex<Vec<(Instant, Worker)>>,
+    /// Live workers past which idle ones exit (`capped`).
+    cap: usize,
     /// The worker name whose idle processes the reaper spares (`Node::keep_worker`).
     kept: std::sync::OnceLock<String>,
     pub(crate) shared: Arc<Shared>,
@@ -188,11 +185,13 @@ impl Procs {
         let dir = dir.map_err(|e| Error::Failed(format!("worker sockets: {e}")))?;
         let (spawned, pool, shared) = <(AtomicU64, _, Arc<Shared>)>::default();
         tokio::spawn(crate::budget::watch(Arc::downgrade(&shared)));
-        Ok(Procs { launchers, idle, dir, spawned, pool, kept: Default::default(), shared })
+        Ok(Procs { launchers, idle, dir, spawned, pool, cap: usize::MAX, kept: Default::default(), shared })
     }
 
-    /// At most `n` live workers: idle ones make room for new ones.
-    pub(crate) fn capped(self, _n: usize) -> Procs {
+    /// At most `n` live workers: a new one first stops the oldest idle ones, and one given back
+    /// while the node is past `n` exits. Workers in use are never stopped.
+    pub(crate) fn capped(mut self, n: usize) -> Procs {
+        self.cap = n.max(1);
         self
     }
 
@@ -269,18 +268,20 @@ impl Procs {
                 |w: &Worker| w.tag.lang == lang && bare(&w.tag.serving.lock().unwrap()) == bare(launch);
             pool.iter().position(|(_, w)| same(w)).map(|i| pool.swap_remove(i).1)
         };
-        if let Some(w) = &reused {
+        if let Some(w) = reused {
             w.tag.serving.lock().unwrap().clone_from(launch);
+            return Ok(w);
         }
-        match reused {
-            Some(w) => Ok(w),
-            None => self.spawn(lang, launch).await,
-        }
+        let over = (self.tags().len() + 1).saturating_sub(self.cap);
+        let oldest: BTreeSet<u32> =
+            self.pool.lock().unwrap().iter().take(over).map(|(_, w)| w.pid()).collect();
+        self.stop(|_, w| oldest.contains(&w.pid())).await;
+        self.spawn(lang, launch).await
     }
 
     /// Returns a healthy worker to the pool.
     pub fn give(&self, w: Worker) {
-        match w.tag.draining.load(Relaxed) {
+        match w.tag.draining.load(Relaxed) || self.tags().len() > self.cap {
             true => drop(tokio::spawn(w.kill())),
             false => self.pool.lock().unwrap().push((Instant::now(), w)),
         }
@@ -310,13 +311,10 @@ impl Procs {
         let who = (name.clone(), child.id());
         let out = child.stdout.take().map(|o| capture(o.into(), "stdout", who.clone(), tail.clone()));
         let err = child.stderr.take().map(|e| capture(e.into(), "stderr", who, tail.clone()));
-        out.map(tokio::spawn);
-        let err = err.map(tokio::spawn);
+        let (_, err) = (out.map(tokio::spawn), err.map(tokio::spawn));
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) };
-        let fd = match fd >= 0 {
-            true => unsafe { OwnedFd::from_raw_fd(fd as i32) },
-            false => return Err(failed(&std::io::Error::last_os_error())),
-        };
+        let fd = (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as i32) });
+        let fd = fd.ok_or_else(|| failed(&std::io::Error::last_os_error()))?;
         self.shared.sessions.lock().unwrap().insert(child.id());
         let exited = unsafe { AsyncFd::register(fd) }.map_err(|e| failed(&e))?;
         let link = tokio::select! {

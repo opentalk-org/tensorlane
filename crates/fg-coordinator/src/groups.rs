@@ -305,9 +305,9 @@ impl Shared {
         self.intake.lock().unwrap().group(&dealt);
         let read: BTreeSet<TableId> = leases.iter().flat_map(|l| &l.inputs).map(|i| i.table).collect();
         let granted: Vec<_> = leases.iter().map(|l| (l.generation, crate::facts::writes(l))).collect();
-        for (link, lease) in links.into_iter().zip(leases) {
-            self.send_lease(link, lease).await;
-        }
+        // At once: a node slow to take its lease holds back no other node's.
+        futures::future::join_all(links.into_iter().zip(leases).map(|(l, lease)| self.send_lease(l, lease)))
+            .await;
         self.send_followers(&read).await;
         self.announce(&granted).await;
         for part in parts {

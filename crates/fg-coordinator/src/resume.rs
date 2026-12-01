@@ -27,7 +27,8 @@ use fg_store::catalog::Catalog;
 /// The stored chains on the tables `lease` writes whose op has the name of one it runs under
 /// another key, not kept, with the rows of their links (`LeaseState::stale`): a code change
 /// replaces a stream's or source's output, so its old rows go when the new code writes (in rank
-/// 0 of a group).
+/// 0 of a group). In a loop's lease (it writes several tables) a member's change makes every
+/// member's chain stale: each read the others' old rows.
 pub(crate) async fn stale(
     s: &Shared,
     lease: &Lease,
@@ -56,7 +57,8 @@ pub(crate) async fn stale(
         |k: &Key| !current.contains(k) && ops.iter().any(|o| o.op_key == *k && names.contains(&*o.name));
     let mut out = vec![];
     let all = s.catalog.rows::<Chain>(q(format!("table_id IN ({ids}) AND links > 0"), vec![])).await?;
-    for c in all.into_iter().filter(|c| old(&c.op_key)) {
+    let reset = crate::facts::writes(lease).len() > 1 && all.iter().any(|c| old(&c.op_key));
+    for c in all.into_iter().filter(|c| old(&c.op_key) || reset && current.contains(&c.op_key)) {
         let links =
             s.catalog.rows::<LinkRow>(q("call_key = ?".into(), vec![c.call_key.to_string().into()])).await?;
         let mut rows = vec![];
@@ -72,9 +74,9 @@ pub(crate) async fn stale(
     Ok(out)
 }
 
-/// Where `lease` starts the stored chains of `op_keys` on the tables it writes: from the first
-/// link to compute, with the stored links `k >= from - 1` and where each link's state sits (one
-/// pack lookup per table).
+/// Where `lease` starts the stored chains of `op_keys` on the tables it writes but its stale ones
+/// (`stale`, set first): from the first link to compute, with the stored links `k >= from - 1` and
+/// where each link's state sits (one pack lookup per table).
 pub(crate) async fn starts(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result<Vec<ChainStart>> {
     let tables = crate::facts::writes(lease);
     let ids = tables.iter().map(|t| t.0.to_string()).collect::<Vec<_>>().join(", ");
@@ -86,7 +88,8 @@ pub(crate) async fn starts(s: &Shared, lease: &Lease, op_keys: &[Key]) -> Result
     let chains = s.catalog.rows::<Chain>(by_table(format!("table_id IN ({ids})"), "call_key")).await?;
     // A kept key's chain continues under the key that keeps it (`keep=`).
     let kept: Vec<Key> = lease.state.keeps.iter().flat_map(|k| k.1.iter().copied()).collect();
-    let ours = |c: &Chain| op_keys.contains(&c.op_key) || kept.contains(&c.op_key);
+    let stale = |c: &Chain| lease.state.stale.iter().any(|s| s.0.call_key == c.call_key);
+    let ours = |c: &Chain| (op_keys.contains(&c.op_key) || kept.contains(&c.op_key)) && !stale(c);
     let chains: Vec<Chain> = chains.into_iter().filter(ours).collect();
     if chains.is_empty() {
         return Ok(vec![]);

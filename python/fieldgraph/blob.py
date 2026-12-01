@@ -37,11 +37,7 @@ class _Raw(io.RawIOBase):
     def __init__(self, blob: "Blob"):
         self.blob, self.pos = blob, 0
 
-    def readable(self) -> bool:
-        return True
-
-    def seekable(self) -> bool:
-        return True
+    readable = seekable = lambda self: True
 
     def readinto(self, b) -> int:
         size = self.blob.size
@@ -145,19 +141,12 @@ def bundle(ops) -> tuple[str, pathlib.Path]:
             continue
         files[name.replace(".", "/") + ("/__init__.py" if path.endswith("__init__.py") else ".py")] = path
         parent = name.rpartition(".")[0]
-        refs = [
-            getattr(v, "__module__", None) for v in vars(mod).values() if not isinstance(v, types.ModuleType)
-        ]
+        values = vars(mod).values()
+        refs = [getattr(v, "__module__", None) for v in values if not isinstance(v, types.ModuleType)]
         todo += [v for v in vars(mod).values() if isinstance(v, types.ModuleType)]
         todo += [sys.modules[r] for r in {parent, *refs} if r and r in sys.modules]
-    lock = next(
-        (
-            d / "uv.lock"
-            for d in [pathlib.Path.cwd(), *pathlib.Path.cwd().parents]
-            if (d / "uv.lock").is_file()
-        ),
-        None,
-    )
+    cwd = pathlib.Path.cwd()
+    lock = next((d / "uv.lock" for d in [cwd, *cwd.parents] if (d / "uv.lock").is_file()), None)
     files.update({"uv.lock": str(lock)} if lock else {})
     size = sum(os.path.getsize(f) for f in files.values())
     if size > BUNDLE_LIMIT:
@@ -193,10 +182,7 @@ def _definitions(source: bytes) -> bytes:
     targets = [_assigned(n) for n in body]
     pure = [bool(t) and not _calls(n) for n, t in zip(body, targets)]
     while True:
-        read = set()
-        for n, k in zip(body, kept):
-            if k:
-                read |= _names(n)
+        read = set().union(*(_names(n) for n, k in zip(body, kept) if k))
         more = [not k and (p or bool(t & read)) for k, p, t in zip(kept, pure, targets)]
         if not any(more):
             break
@@ -272,10 +258,8 @@ def use_bundle(blob: str | None) -> bool:
             shutil.rmtree(stage, ignore_errors=True)
     for old in _bundle:
         sys.path.remove(old)
-        gone = [
-            n for n, m in sys.modules.items() if (getattr(m, "__file__", None) or "").startswith(old + os.sep)
-        ]
-        for name in gone:
+        inside = lambda m: (getattr(m, "__file__", None) or "").startswith(old + os.sep)  # noqa: B023
+        for name in [n for n, m in sys.modules.items() if inside(m)]:
             del sys.modules[name]
     switched, _bundle[:] = bool(_bundle), [out]
     sys.path.insert(0, out)

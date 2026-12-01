@@ -90,9 +90,9 @@ That is 5 RTT. `p.run` returns the job id after 1 RTT. In local mode only steps 
 | `run.warm.local` | 0 · 0 | coverage decides at the coordinator; no lease | tx1 | 0 / 0 | — | none |
 | `run.warm.cluster` | 0 · 1 | submit 1, whose reply carries the terminal state | tx1 | 1 / 1 | — | none |
 | `run.1pct.local` | G1 P1 · 2 | coverage skips `f1`; read `f2` 1 → probe R runs 0 → f → PUT 1 → round 1 | G1 P4 tx2 M3 | 3 / 3 | +1 · G R | plain rereads and rehashes all N rows (same RTT, N× bytes) |
-| `run.1pct.cluster` | G1 P1 · 4 | steps 1–8 + probe | G1 P4 tx2 M3 | 5 / 5 | +1 · G R | plain probes its cache table (+1) |
+| `run.1pct.cluster` | G1 P1 · 4 | steps 1–8 + probe | G1 P3 tx2 M3 | 5 / 5 | +1 · G R | plain probes its cache table (+1); a rerun of unchanged code ships no bundle (stored once, at `run.cold`) |
 | `run.chain.local` | G1 P1 · 2 | read 1 → f → g in one lease → 2 runs ‖ 1 → round 1 | G1 P5 tx2 M3 | 3 / 3 | — | as `run.cold`; a cross-node edge adds ½ and no round |
-| `run.chain.cluster` | G1 P1 · 3 | steps 1–8 | G1 P5 tx2 M3 | 5 / 5 | — | as above |
+| `run.chain.cluster` | G1 P1 · 3 | steps 1–8 | G1 P4 tx2 M3 | 5 / 5 | — | as above; `g` lives in the module `run.cold` shipped, so its bundle is stored |
 | `run.fanin.local` | G2 P1 · 2 | read `a` ‖ `b` 1 → f → fragment PUT 1 → round 1 | G2 P4 tx2 M3 | 3 / 3 | — | none beyond `run.cold` |
 | `run.fanin.cluster` | G2 P1 · 3 | steps 1–8 | G2 P4 tx2 M3 | 5 / 5 | — | as above |
 | `run.first.local` | G1 P1 · 2 | read first page 1 → batch → PUT 1 → round 1 | G1 P4 tx2 M3 | 3 / 3 + interval | +1 · G R | the first part waits for the interval; min has none (flag D4) |

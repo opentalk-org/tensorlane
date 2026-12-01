@@ -165,19 +165,12 @@ def _category(v):
 
 
 _NUMBER_KINDS = ((bool, np.bool_), "bool"), ((int, np.integer), "int"), ((float, np.floating), "float")
-_NUMBER_TYPES = {
-    frozenset({"bool"}): pa.bool_(),
-    frozenset({"int"}): pa.int64(),
-    frozenset({"float"}): pa.float64(),
-}
-_NUMBER_TYPES[frozenset({"int", "float"})] = pa.float64()
+_NUMBER_TYPES = {frozenset(k.split()): t for k, t in [("bool", pa.bool_()), ("int", pa.int64())]}
+_NUMBER_TYPES |= {frozenset(k.split()): pa.float64() for k in ("float", "int float")}
 
 
 def _number_kind(v) -> str | None:
-    for types_, kind in _NUMBER_KINDS:
-        if isinstance(v, types_):
-            return kind
-    return None
+    return next((kind for types_, kind in _NUMBER_KINDS if isinstance(v, types_)), None)
 
 
 def _numbers(values: list) -> pa.DataType | None:
@@ -290,14 +283,12 @@ def _build(values: list, field: pa.Field, blobs: dict | None) -> pa.Array:
             return pa.array([None if v is None else {} for v in values], t)
         return pa.StructArray.from_arrays(children, fields=list(t), mask=mask)
     if pa.types.is_map(t):
-        keys = _build(_flat(present), t.key_field, blobs)
+        keys, at = _build(_flat(present), t.key_field, blobs), _offsets([len(v or ()) for v in values])
         items = _build(_flat(map(operator.methodcaller("values"), present)), t.item_field, blobs)
-        return pa.MapArray.from_arrays(
-            _offsets([len(v or ()) for v in values]), keys, items, type=t, mask=mask
-        )
+        return pa.MapArray.from_arrays(at, keys, items, type=t, mask=mask)
     if pa.types.is_list(t):
-        child = _build(_flat(present), t.value_field, blobs)
-        return pa.ListArray.from_arrays(_offsets([len(v or ()) for v in values]), child, type=t, mask=mask)
+        child, at = _build(_flat(present), t.value_field, blobs), _offsets([len(v or ()) for v in values])
+        return pa.ListArray.from_arrays(at, child, type=t, mask=mask)
     return pa.array(values, t)  # e.g. pyarrow scalars of another nested type
 
 

@@ -249,9 +249,8 @@ class _Graph:
         order = sorted(self.targets, key=lambda n: (_TARGETS[n[0]], *n[1:]))
         out = {"nodes": pairs, "targets": [_tagged(*n) for n in order]}
         if self.groups:  # `fg.graph` groups, by name; members in Name order
-            out["groups"] = []
-            for k, v in sorted(self.groups.items()):
-                out["groups"].append([k, [_tagged(*n) for n in sorted(v, key=_order)]])
+            groups = sorted(self.groups.items())
+            out["groups"] = [[k, list(itertools.starmap(_tagged, sorted(v, key=_order)))] for k, v in groups]
         return _json(out)
 
 

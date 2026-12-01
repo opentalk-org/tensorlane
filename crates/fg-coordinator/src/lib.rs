@@ -293,6 +293,7 @@ impl Shared {
     /// A lease ended. A failed one fails its job, unless its rank group restarts or its live edge
     /// lost rows (`Gone`): then it is relet from the store; a done one drains once its last parts commit.
     pub(crate) async fn ended(&self, Ended { generation, last, outcome }: Ended) {
+        eprintln!("PROBE ended {generation:?} last {last:?} {outcome:?}");
         match &outcome {
             Outcome::Failed(f) if f.kind == ErrorKind::Gone => {
                 return self.fence(generation, Why::Lost).await;
@@ -344,6 +345,7 @@ impl Shared {
                 run.open -= 1;
                 (run.open == 0).then(|| run.counts.values().copied().collect())
             };
+            eprintln!("PROBE drained {g:?} job {job:?} last {}", counts.is_some());
             if let Some(counts) = counts
                 && !self.caught_up(job).await
             {

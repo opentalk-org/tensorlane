@@ -235,6 +235,15 @@ impl Sink {
         if let Some(logs) = self.logs.clone() {
             logs.settle(LOG_WAIT).await; // a call's last lines may trail its reply
         }
+        self.lines()?; // the last lines and errors decide which tables hold anything
+        self.publisher.write_errors(&self.store).await?;
+        for p in &mut self.publisher.siblings {
+            p.write_errors(&self.store).await?;
+        }
+        // A table the lease wrote nothing to (an `fg.logs` with no lines) sends no part at all.
+        let siblings = std::mem::take(&mut self.publisher.siblings);
+        let (unused, used) = siblings.into_iter().partition(|p: &Publisher| p.seq() == 0 && p.is_idle());
+        self.publisher.siblings = used;
         let n = Some(1 + self.publisher.siblings.len() as u32); // the final parts: `Part::last`
         self.publisher.siblings.iter_mut().for_each(|p| p.next.last = n);
         self.publisher.next.last = n;
@@ -246,6 +255,7 @@ impl Sink {
             p.settled().await?;
             last.push((p.table(), p.seq()));
         }
+        self.publisher.siblings.extend(unused);
         last.sort();
         Ok(last)
     }
