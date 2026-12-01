@@ -128,7 +128,10 @@ def follow(m):
 
     def done():
         assert job.status == "running", f"a follow=True job ended: {job.status}"
-        return sum(r["done"] for b in job.progress() for r in b.to_pylist())
+        n = 0
+        for batch in job.progress():
+            n += sum(r["done"] for r in batch.to_pylist())
+        return n
 
     wait_until(lambda: done() >= 100, deadline=120)
     row = {"id": "new", "x": 1000, "k": "a", "pad": ""}
@@ -140,7 +143,8 @@ def actor(m):
 
     def act():
         with a:
-            assert [c.result(60) for c in [a.add(i) for i in range(3)]] == [0, 1, 3]
+            calls = [a.add(i) for i in range(3)]  # all sent before any reply
+            assert [c.result(60) for c in calls] == [0, 1, 3]
 
     return act
 
@@ -235,7 +239,9 @@ class Matrix:
         finally:
             self.s3.delay = 0.0
         store = sorted((r for r in self.s3.log if not PERIODIC.search(r[1])), key=lambda r: r[2])
-        got = {k: sum(r[0] == k for r in store) for k in "GPHLD"}
+        got = dict.fromkeys("GPHLD", 0)
+        for r in store:
+            got[r[0]] += 1
         got["C"] = requests
         rtt = sequential((r[2], r[3]) for r in store) + (got["C"] if self.cluster else 0)
         want, least = minimum(shape, self.cluster is not None)

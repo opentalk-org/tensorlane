@@ -309,7 +309,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `blocks_persist_before_grant_and_rise_across_runs` (§4 #27) — after a simulated crash no block is reused, and later runs sort after earlier ones.
 - `file_ids_never_collide_across_gens` (§4 #34) — per-gen id blocks start at 16, double to 1,024 and refill on acks without overlap.
 
-`crates/fg-coordinator/src/tests/edits.rs` — **131 lines**
+`crates/fg-coordinator/src/tests/edits.rs` — **156 lines**
 - `edit_rules` — table: a missing id fails with no version; update needs a value; an unchanged literal makes no version; the carried cells are those of recipes whose argument columns did not change.
 - `written_rows_carry_their_row_stamp` — define, append and update store `__fg_h = row_stamp(block, i)` of each row's `_pos`.
 - `client_rows_must_widen_to_the_stored_types` — appended, updated and synced rows are cast to the stored types (Int32 into Int64); a string or a float into an int column fails naming the column, and nothing is written.
@@ -325,7 +325,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_steal_gives_up_the_fragments_not_started` — `Stolen` names the stolen fragments still queued; read ones stay.
 - `a_slow_row_holds_back_only_its_slice` — an input batch runs in slices of one call each; the slices ahead of a slow row go out before it ends.
 
-`crates/fg-node/src/tests/cell.rs` — **152 lines**
+`crates/fg-node/src/tests/cell.rs` — **158 lines**
 - `one_to_one_is_one_to_n_with_n_1` — the sink writes at the parent's address.
 - `coverage_before_probe` — covered fragments are skipped before any probe.
 - `hits_never_cut_a_slice` — slices hold one call's misses; hits ride along, and a batch of hits is one slice.
@@ -353,7 +353,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `rows_are_pushed_to_each_follower_on_its_edge` (O-D5) — `Push` opens `edge/<writer>/<table>/<follower>`; a follower that leaves is closed.
 - `a_follower_that_never_reads_is_failed_and_the_output_goes_on` (O-D5) — a full edge fails, so the follower replays from the store.
 
-`crates/fg-node/src/tests/procs.rs` — **115 lines**
+`crates/fg-node/src/tests/procs.rs` — **122 lines**
 - `spawn_sets_session_deathsig_and_oom_score` — `setsid`, `PDEATHSIG` and `oom_score_adj=1000` are set; the node is the subreaper.
 - `slots_are_reused_and_idle_ones_exit` — the process table reuses slots across jobs and reaps idle ones.
 - `slots_give_their_workers_back_while_still_shared` — a lease's workers return to the pool even while a clone of its slots lives.
@@ -383,7 +383,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `unplaceable_worker_fails_only_with_rows_to_compute` — a worker no host can hold fails its job only when its op has uncached rows.
 - `fg_nodes_show_leases_and_generations` — `fg.nodes.leases` lists each node's `{job, generation, sets}` while a job runs, and the lists empty when it ends.
 
-`tests/test_auth.py` — **191 lines** (`@cluster_only`)
+`tests/test_auth.py` — **199 lines** (`@cluster_only`)
 - `org_tokens_keep_organizations_apart` — another org's token gets `PermissionDenied` for SQL naming the org's project; its own project of the same name holds none of the first org's history, jobs or blobs (not found).
 - `fleet_tables_scope_by_token` — `fg.projects` and `fg.nodes` show all with no tokens or an owner token, and only the org's projects and serving nodes with an org token.
 - `sql_reads_other_projects_of_the_same_org` — `project.table` and `org.project.table` resolve inside the org.
@@ -438,7 +438,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 
 ### MVP 2 · Integration, Rust — 328 lines, 10 tests
 
-`crates/fg-link/tests/tcp.rs` — **115 lines**
+`crates/fg-link/tests/tcp.rs` — **119 lines**
 - `striped_tls_stream_loses_nothing_when_its_end_arrives_first` — a 64-socket stripe with the end frame on a fast socket delivers every row.
 - `dial_falls_back_to_relay` — with the direct route blocked, the stream goes through the coordinator relay with the same semantics.
 - `peer_token_is_the_certificate_else_the_hello` — the listener's peer token is the client certificate's CN, else the `FG_TOKEN` the hello carries, else none.
@@ -677,7 +677,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 - `a_cell_reads_its_fragment_and_the_current_runs_of_its_inputs` — `files_read`: the fragment, then the shown runs of the computed columns the recipe reads (old keys and other columns not).
 - `keep_is_an_o1_key_set_alias` (§4 #44) — recording `keep=` writes one alias row; mask, coverage and probes accept the set; a miss on the new key tries the kept keys.
 
-`crates/fg-node/src/tests/batcher.rs` — **103 lines**
+`crates/fg-node/src/tests/batcher.rs` — **119 lines**
 - `packs_by_items_cost_and_wait` — a bounded window sorted by cost; `max_items`, `max_cost` and `max_wait_ms`; a row op packs its rows per call.
 - `a_row_failing_inside_a_call_is_retried_alone` — a row a call reports failed goes again alone; its siblings keep the call's values.
 - `oom_halves_and_keeps_siblings` — and an all-failed batch splits too.
@@ -1009,7 +1009,7 @@ Per [benchmarks.md](benchmarks.md) and [requests.md](requests.md). Each check me
 
 Each test runs the shape once on a small input and asserts the count of client→coordinator requests, coordinator→store requests and network round trips equals the minimum stated for that shape in [requests.md](requests.md) (a plain-script baseline where requests.md gives one). One parametrized function per mode; each shape is one planned test.
 
-`tests/test_requests_matrix.py` — **380 lines**
+`tests/test_requests_matrix.py` — **386 lines**
 - `requests_row_embed` — 1→1 op, embed mode: request and round-trip counts equal the requests.md minimum.
 - `requests_row_cluster` — 1→1 op, server + 2 nodes over TCP: request and round-trip counts equal the requests.md minimum, and rows never pass through the coordinator.
 - `requests_expand_embed` — 1→N op, embed mode: request and round-trip counts equal the requests.md minimum.

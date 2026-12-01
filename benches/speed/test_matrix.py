@@ -27,7 +27,8 @@ def tree(pid: int) -> list[int]:
     out = [pid]
     try:
         for task in Path(f"/proc/{pid}/task").iterdir():
-            out += [d for c in (task / "children").read_text().split() for d in tree(int(c))]
+            for c in (task / "children").read_text().split():
+                out += tree(int(c))
     except (FileNotFoundError, ProcessLookupError):
         pass
     return out

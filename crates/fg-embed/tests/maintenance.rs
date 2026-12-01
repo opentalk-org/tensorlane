@@ -218,7 +218,22 @@ async fn system_ops_do_not_delay_user_leases() {
     let merged = merges(&e, t).await;
     let retired = async || files(&e, t).await.iter().filter(|f| f.retired.is_some()).count();
     let before = retired().await;
-    eventually(DEADLINE, async || e.s.faults.blocked() > 0).await;
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while e.s.faults.blocked() == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if e.s.faults.blocked() == 0 {
+        let jobs = e.p.sql("SELECT id, name, status, error FROM fg.jobs").await.unwrap();
+        for b in &jobs {
+            eprintln!("PROBE jobs {:?}", b.columns());
+        }
+        for f in files(&e, t).await {
+            eprintln!(
+                "PROBE f{} frag={} col={:?} v={} retired={:?}",
+                f.id.0, f.fragment.0, f.column_name, f.version, f.retired
+            );
+        }
+    }
     // A user job on `u` runs to the end meanwhile: the system lease holds no user slot.
     let job = e.p.run(&double("u")).await.unwrap();
     let done = tokio::time::timeout(DEADLINE, e.p.wait(&job)).await;

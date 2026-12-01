@@ -10,7 +10,8 @@
 //!   isolated. A row a row op's call reports failed is called again alone; a failed single row is
 //!   called again up to `retries` attempts in all, after the backoff of
 //!   `fg_model::config::Backoff`; an OOM of a single row is final: it cannot fit alone. A timeout
-//!   (per row of the call) is a failed attempt.
+//!   (per row of the call) is a failed attempt; in a call of several rows each row goes again
+//!   alone, as halves would each wait out a timeout again.
 //! - **Order.** `Ordered` runs work concurrently and releases it in arrival order.
 //! - **Concurrency.** Calls in flight are limited; an OOM halves the limit and each success grows
 //!   it by one, up to the op's maximum.
@@ -43,6 +44,10 @@ pub(crate) enum Fault {
 }
 
 impl Fault {
+    fn timed_out(&self) -> bool {
+        matches!(self, Fault::User { type_name, .. } if type_name == "TimeoutError")
+    }
+
     fn of(e: Error) -> Fault {
         match e {
             Error::Oom(m) => Fault::Oom(m),
@@ -336,6 +341,11 @@ fn one<'a, T: Send + 'a>(
             }
             Err(fault) => fault,
         };
+        if rows.len() > 1 && fault.timed_out() {
+            limit.rows.store(1, Relaxed); // halves would each wait out a timeout: rows go alone
+            let alone = rows.into_iter().map(|r| one(vec![r], tried, policy, limit, call));
+            return futures::future::join_all(alone).await.into_iter().flatten().collect();
+        }
         if rows.len() > 1 {
             if matches!(fault, Fault::Oom(_)) {
                 limit.oom();

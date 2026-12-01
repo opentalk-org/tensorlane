@@ -98,6 +98,8 @@ pub(crate) struct Shared {
     /// Client writer gens and their tags, while their publish streams are open.
     writers: Mutex<HashMap<GenId, JobId>>,
     locks: Locks,
+    /// Catalog edits applied but in no manifest yet: their table's next commit records them.
+    unrecorded: Mutex<Vec<(TableId, fg_store::reconcile::CatalogEdit)>>,
     fleet: Mutex<leases::Fleet>,
     notices: broadcast::Sender<Notice>,
     facts: facts::HeadCache,
@@ -146,6 +148,7 @@ impl Coordinator {
             claims: Mutex::default(),
             writers: Mutex::default(),
             locks: Locks::default(),
+            unrecorded: Mutex::default(),
             fleet: Mutex::default(),
             notices: broadcast::channel(NOTICES).0,
             facts: facts::HeadCache::default(),

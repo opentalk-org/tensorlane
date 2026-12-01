@@ -38,6 +38,7 @@ import time
 import traceback
 import types
 import typing
+import urllib.parse
 
 import pyarrow as pa
 
@@ -74,10 +75,12 @@ def remote_error(type_name: str, message: str, traceback: str) -> BaseException:
 
 @functools.cache
 def _load(entry: str) -> Op:
+    """The op of `Op.entry`: `module:qualname`, then its worker options."""
+    entry, _, options = entry.partition("?")
     module, qualname = entry.split(":")
     module = codec.MAIN if module == "__main__" else module  # its body's `__main__` guard stays off
     found = functools.reduce(getattr, qualname.split("."), importlib.import_module(module))
-    return found if isinstance(found, Op) else op(found)
+    return found if isinstance(found, Op) else op(found, **dict(urllib.parse.parse_qsl(options)))
 
 
 def _resume_type(o: Op):

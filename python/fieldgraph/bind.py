@@ -8,7 +8,9 @@ Value whose shape follows the callable's form and the bound references. Nothing 
 import dataclasses
 import functools
 import inspect
+import sys
 import typing
+import urllib.parse
 from collections import abc
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal
@@ -135,11 +137,18 @@ class Op:
 
     @property
     def entry(self) -> str:
-        """`module:symbol` for the worker: the module attribute holding this Op, else the function."""
-        import sys
-
-        found = (k for k, v in vars(sys.modules[self.fn.__module__]).items() if v is self)
-        return f"{self.fn.__module__}:{next(found, self.fn.__qualname__)}"
+        """`module:symbol` for the worker: what its qualname reaches (a script's bundle blanks the
+        calls that make Ops), else the attribute holding this Op; then `?resume=`, the one option
+        the worker needs that the call does not carry."""
+        module, path = sys.modules[self.fn.__module__], self.fn.__qualname__.split(".")
+        reached = functools.reduce(lambda o, a: getattr(o, a, None), path, module) is self.fn
+        name = (
+            self.fn.__qualname__
+            if reached
+            else next((k for k, v in vars(module).items() if v is self), path[-1])
+        )
+        options = f"?{urllib.parse.urlencode({'resume': self.resume})}" if self.resume else ""
+        return f"{self.fn.__module__}:{name}{options}"
 
     @functools.cached_property
     def returns(self):

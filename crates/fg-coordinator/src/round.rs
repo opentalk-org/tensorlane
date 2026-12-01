@@ -339,7 +339,7 @@ async fn commit_parts(
         return Ok(BTreeMap::new());
     }
     let _guards = s.locks.lock(tables.iter().copied().filter(|t| !held.contains(t))).await;
-    let round = commit_round(&s.store, &s.catalog, &s.blocks, &changes, record).await?;
+    let round = crate::blocks::commit(s, &changes, record, &tables.iter().copied().collect()).await?;
     s.catalog.put(&coverage).await?;
     s.round.fetch_max(round, std::sync::atomic::Ordering::Relaxed);
     let mut heads = BTreeMap::new();

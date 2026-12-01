@@ -221,30 +221,51 @@ async fn deletions(
     Ok(gone.into_iter().map(Path::from).collect())
 }
 
-/// The packs among `packs` that nothing kept names.
+/// Hashes a sweep locates at once: the live set of hashes streams in chunks of this many, so
+/// its memory is O(chunk + packs), whatever the number of blob cells.
+const CHUNK: usize = 1 << 16;
+
+/// The packs among `packs` that nothing kept names. Blob cells name their pack (`at`) or only
+/// their hash; the hashes are located a chunk at a time, keeping only the pack ids they hit.
 async fn dead_packs(store: &Store, catalog: &Catalog, packs: Vec<Pack>) -> Result<Vec<PackFile>> {
     if packs.is_empty() {
         return Ok(vec![]);
     }
-    let (mut live, mut hashes) = (BTreeSet::new(), BTreeSet::new());
-    let files = files(catalog, None).await?;
-    let blob_files = stream::iter(files.iter().map(|f| blob_cells(store, f))).buffer_unordered(16);
-    let mut blob_files = blob_files.try_filter_map(|b| async move { Ok(b) }).boxed();
-    while let Some(batch) = blob_files.try_next().await? {
-        batch.columns().iter().for_each(|c| blobs::refs(c, &mut live, &mut hashes));
-    }
-    let named = "SELECT blob FROM \"values\" UNION SELECT state FROM links WHERE state IS NOT NULL UNION SELECT ir FROM jobs";
-    let named: Vec<String> =
-        on!(catalog, p => sqlx::query_scalar(named).fetch_all(p).await).ctx("catalog")?;
-    hashes.extend(named.into_iter().filter(|h| h.len() == 64));
     let packs: Vec<PackFile> = packs
         .into_iter()
         .map(|p| PackFile { id: p.id, size: p.size, tail: p.tail_start..p.tail_end })
         .collect();
     let mut runs: Vec<_> = packs.iter().map(blobs::run).collect();
     runs.reverse();
-    let keys = hashes.iter().map(|h| blobs::key(h)).collect::<Result<Vec<_>>>()?;
-    live.extend(blobs::locate(store, &runs, &keys).await?.into_iter().flatten().map(|s| s.pack));
+    let (mut live, mut hashes) = (BTreeSet::new(), BTreeSet::new());
+    let flush = async |live: &mut BTreeSet<FileId>, hashes: &mut BTreeSet<String>| {
+        let keys = std::mem::take(hashes).iter().map(|h| blobs::key(h)).collect::<Result<Vec<_>>>()?;
+        live.extend(blobs::locate(store, &runs, &keys).await?.into_iter().flatten().map(|s| s.pack));
+        Ok::<_, fg_model::Error>(())
+    };
+    let files = files(catalog, None).await?;
+    let blob_files = stream::iter(files.iter().map(|f| blob_cells(store, f))).buffered(4);
+    let mut blob_files = blob_files.try_filter_map(|b| async move { Ok(b) }).boxed();
+    while let Some(batch) = blob_files.try_next().await? {
+        batch.columns().iter().for_each(|c| blobs::refs(c, &mut live, &mut hashes));
+        if hashes.len() >= CHUNK {
+            flush(&mut live, &mut hashes).await?;
+        }
+    }
+    let named = "SELECT blob FROM \"values\" UNION SELECT state FROM links WHERE state IS NOT NULL UNION SELECT ir FROM jobs";
+    on!(catalog, p => {
+        let mut rows = sqlx::query_scalar::<_, String>(named).fetch(p);
+        while let Some(h) = rows.try_next().await.ctx("catalog")? {
+            if h.len() == 64 {
+                hashes.insert(h);
+            }
+            if hashes.len() >= CHUNK {
+                flush(&mut live, &mut hashes).await?;
+            }
+        }
+        Ok::<_, fg_model::Error>(())
+    })?;
+    flush(&mut live, &mut hashes).await?;
     Ok(packs.into_iter().filter(|p| !live.contains(&p.id)).collect())
 }
 

@@ -86,8 +86,8 @@ async fn records_of_the_publishers_own_table_are_its_files() {
 async fn new_rows_are_files_and_their_ids_go_before_the_part() {
     let (mut p, coordinator, _node) = publisher().await;
     let ((), ()) = (p.probed(7), p.index = vec!["k".into()]); // the table's `index=`
-    let id: ArrayRef = Arc::new(StringArray::from(vec!["b", "a", "b"]));
-    let pos: ArrayRef = Arc::new(Pos::to_arrow(&[Pos(vec![1, 0]), Pos(vec![1, 1]), Pos(vec![1, 2])]));
+    let id: ArrayRef = Arc::new(StringArray::from(vec!["b", "b", "a"])); // b emitted twice at one `_pos`
+    let pos: ArrayRef = Arc::new(Pos::to_arrow(&[Pos(vec![1, 0]), Pos(vec![1, 0]), Pos(vec![1, 1])]));
     let k: ArrayRef = Arc::new(StringArray::from(vec!["x", "y", "x"]));
     let rows = RecordBatch::try_from_iter([("_id", id), ("_pos", pos), ("k", k)]).unwrap();
     let (f, _) = (p.rows(&store(), &rows).await.unwrap(), p.publish(Round::Interval).await.unwrap());
@@ -103,6 +103,14 @@ async fn new_rows_are_files_and_their_ids_go_before_the_part() {
     let [file] = &part.files[..] else { panic!("one fragment") };
     assert_eq!((file.id, file.rows, part.cells.len()), (f, 3, 0));
     assert!(file.columns.iter().any(|c| c.0 == "_pos") && file.extra.len() == 1, "{:?}", file.extra);
+    let (mut p, _coordinator, _node) = publisher().await; // an `_id` at two positions fails (O6)
+    let pos: ArrayRef = Arc::new(Pos::to_arrow(&[Pos(vec![1, 0]), Pos(vec![1, 1]), Pos(vec![1, 2])]));
+    let parent: ArrayRef = Arc::new(StringArray::from(vec!["p", "q", "r"]));
+    let rows =
+        RecordBatch::try_from_iter([("_id", rows.column(0).clone()), ("_pos", pos), ("_parent", parent)]);
+    p.rows(&store(), &rows.unwrap()).await.unwrap();
+    let err = p.publish(Round::Now).await.unwrap_err().to_string();
+    assert!(err.contains("_id b written twice, by parent p and by parent q"), "{err}");
 }
 
 #[tokio::test]

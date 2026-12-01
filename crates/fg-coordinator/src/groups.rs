@@ -173,7 +173,7 @@ impl Shared {
                     (Lease { generation, ids: first, blocks: block..block + 1, system, ..lease.clone() }, ids)
                 }
             };
-            rank.region.rank = Some((r, n));
+            rank.region.rank = (n > 1).then_some((r, n)); // a lone lease's workers stay reusable
             out.push((rank, ids));
         }
         Ok(out)

@@ -146,11 +146,14 @@ impl Cell {
             }
             (std::mem::take(flushed), std::mem::take(errors), std::mem::take(calls))
         };
+        let write = !flushed.is_empty(); // with cell runs to PUT, the calls' PUT runs beside them
+        for c in calls {
+            sink.call(c, write).await?;
+        }
         for ((run, refs), recipe) in flushed {
             sink.cells(run, &refs, recipe).await?;
         }
         errors.into_iter().for_each(|e| sink.error(e));
-        calls.into_iter().for_each(|c| sink.call(c));
         Ok(())
     }
 }

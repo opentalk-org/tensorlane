@@ -6,11 +6,10 @@
 //! - Transient errors retry on the one backoff schedule of `fg-model`.
 //! - Lance sees the same store, rooted at `tables/<id>`.
 
-use crate::Ctx;
-use crate::{cellrun_io::MEMO, cellrun_io::Memo, lancefile::Decoded};
+use crate::{Ctx, cellrun_io::MEMO, cellrun_io::Memo, lancefile::Decoded};
 use bytes::Bytes;
 use fg_model::config::Backoff;
-use fg_model::formats::{CellRun, Footer};
+use fg_model::formats::Footer;
 use fg_model::ids::TableId;
 use fg_model::{Error, Result};
 use futures::StreamExt;

@@ -223,18 +223,47 @@ impl crate::Shared {
     }
 }
 
+type Edits = Vec<(TableId, fg_store::reconcile::CatalogEdit)>;
+
 /// Commits catalog-only `edits` as a round, under the edited tables' locks: each table with data
 /// records them in a metadata-only version's manifest, so recovery replays them.
-pub(crate) async fn edit(
-    s: &crate::Shared,
-    edits: Vec<(TableId, fg_store::reconcile::CatalogEdit)>,
-) -> Result<()> {
+pub(crate) async fn edit(s: &crate::Shared, edits: Edits) -> Result<()> {
     let _lock = s.locks.lock(edits.iter().map(|e| e.0)).await;
-    let tables: std::collections::BTreeSet<TableId> = edits.iter().map(|e| e.0).collect();
-    let record = fg_store::catalog::RoundRecord { edits, ..Default::default() };
-    crate::round::commit_round(&s.store, &s.catalog, &s.blocks, &[], record).await?;
-    tables.into_iter().for_each(|t| s.facts.forget(t)); // a new (metadata) version
+    let tables = edits.iter().map(|e| e.0).collect();
+    commit(s, &[], fg_store::catalog::RoundRecord { edits, ..Default::default() }, &tables).await.map(drop)
+}
+
+/// Applies `edits` (a submit's recipes) to the catalog now, with no store request: the next
+/// commit of each table records them in its manifest (`commit`).
+pub(crate) async fn defer(s: &crate::Shared, edits: Edits) -> Result<()> {
+    s.catalog.commit(&fg_store::catalog::RoundRecord { edits: edits.clone(), ..Default::default() }).await?;
+    s.unrecorded.lock().unwrap().extend(edits);
     Ok(())
+}
+
+/// Commits a round of `tables` (locked by the caller) with their deferred edits first, which
+/// apply again in order (row upserts, so idempotent) and go into the tables' manifests.
+pub(crate) async fn commit(
+    s: &crate::Shared,
+    changes: &[fg_store::tables::Change],
+    mut record: fg_store::catalog::RoundRecord,
+    tables: &std::collections::BTreeSet<TableId>,
+) -> Result<u64> {
+    let (mine, rest): (Edits, Edits) =
+        std::mem::take(&mut *s.unrecorded.lock().unwrap()).into_iter().partition(|e| tables.contains(&e.0));
+    s.unrecorded.lock().unwrap().extend(rest);
+    let edited: std::collections::BTreeSet<TableId> = mine.iter().chain(&record.edits).map(|e| e.0).collect();
+    record.edits = [mine.clone(), record.edits].concat();
+    match crate::round::commit_round(&s.store, &s.catalog, &s.blocks, changes, record).await {
+        Ok(round) => {
+            edited.into_iter().for_each(|t| s.facts.forget(t)); // a new metadata version
+            Ok(round)
+        }
+        Err(e) => {
+            s.unrecorded.lock().unwrap().splice(0..0, mine);
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]

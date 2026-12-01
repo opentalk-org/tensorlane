@@ -129,3 +129,37 @@ async fn client_rows_must_widen_to_the_stored_types() {
     define(&cx, "t", &same).await.expect("the same values as Int32 are no change");
     assert_eq!(catalog.head(t).await.unwrap(), head, "nothing written");
 }
+
+#[tokio::test]
+async fn an_all_null_column_takes_the_type_of_its_first_values() {
+    let s = fg_testkit::TempStore::default();
+    let store = Store::new(Arc::new(s.faults.clone()), &s.url).unwrap();
+    let catalog = Catalog::open(s.dir.path().join("c.sqlite").to_str().unwrap()).await.unwrap();
+    let cx = Ctx { store: &store, catalog: &catalog, blocks: &Blocks::new(catalog.clone()) };
+    let id = |v: &str| Arc::new(StringArray::from(vec![v])) as ArrayRef;
+    let nothing: ArrayRef = Arc::new(arrow_array::NullArray::new(1));
+    define(
+        &cx,
+        "t",
+        &RecordBatch::try_from_iter_with_nullable([("_id", id("a"), true), ("f", nothing, true)]).unwrap(),
+    )
+    .await
+    .unwrap();
+    let tag = std::collections::HashMap::from([("fg".to_owned(), "blob".to_owned())]);
+    let f = arrow_schema::Field::new("f", arrow_schema::DataType::Utf8, true).with_metadata(tag.clone());
+    let schema = arrow_schema::Schema::new(vec![
+        arrow_schema::Field::new("_id", arrow_schema::DataType::Utf8, true),
+        f,
+    ]);
+    let b = RecordBatch::try_new(Arc::new(schema), vec![id("b"), Arc::new(StringArray::from(vec!["x"]))])
+        .unwrap();
+    append(&cx, "t", &b).await.expect("an all-null column takes its first type");
+    let got = fg_store::sql::query(&store, &catalog, "SELECT _id, f FROM t ORDER BY _id").await.unwrap();
+    assert_eq!(got[0].schema().field(1).metadata(), &tag, "the codec tag comes with the type");
+    let f = got.iter().flat_map(|b| b.column(1).as_any().downcast_ref::<StringArray>().unwrap().iter());
+    assert_eq!(
+        f.map(|v| v.map(str::to_owned)).collect::<Vec<_>>(),
+        [None, Some("x".into())],
+        "old rows read null"
+    );
+}

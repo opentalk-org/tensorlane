@@ -9,6 +9,7 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Iterator
+from itertools import chain
 from pathlib import Path
 
 S = 10  # rows of the second input `s`
@@ -104,15 +105,14 @@ def rows(n: int) -> list[dict]:
 
 
 def define(shape: str, p, n: int, tmp: Path):
-    """Defines `shape` over the stored inputs `t` (`n` rows) and `s` (untimed); returns the timed
-    action."""
+    """Defines `shape` over the stored inputs `t` (`n` rows) and `s` (untimed); returns the action."""
     import fieldgraph as fg
 
     t, s = p.table("t"), p.table("s")
     run = lambda *targets: lambda: p.run(*targets).wait()
     if shape == "actor":
         a = p.actor("acc", fg.op(Acc))
-        return lambda: [c.result() for c in [a.add(1) for _ in range(n)]]
+        return lambda: [c.result() for c in list(map(a.add, [1] * n))]
     if shape == "follow":
         t["y"] = fg.op(inc, batch=fg.Batch(max_items=4096))(t.x)
         p.run(t.y).wait()
@@ -199,11 +199,11 @@ def work(shape: str, ids: list[str], xs: list[int], ks: list[str]):
     acc = Acc()
     return {
         "row": lambda: inc(xs),
-        "expand": lambda: [c for x in xs for c in kids(x)],
+        "expand": lambda: list(chain.from_iterable(map(kids, xs))),
         "reduce": lambda: total(recs()),
         "stream": lambda: list(pairs(recs())),
         "row_stream": lambda: [below(x, iter(s)) for x in xs],
-        "expand_stream": lambda: [c for x in xs for c in matches(x, iter(s))],
+        "expand_stream": lambda: list(chain.from_iterable(matches(x, iter(s)) for x in xs)),
         "value": lambda: const(len(xs)),
         "source": lambda: list(count_to(len(xs))),
         "actor": lambda: [acc.add(1) for _ in xs],

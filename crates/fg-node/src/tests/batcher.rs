@@ -101,3 +101,24 @@ async fn a_timed_out_call_gives_up_its_worker() {
     assert!(matches!(timed, Err(Fault::User { .. })), "a timeout");
     assert!(slots.call(call()).await.is_err(), "the timed-out call's stuck worker takes no next call");
 }
+
+#[tokio::test]
+async fn a_timeout_in_a_call_of_rows_calls_each_row_alone() {
+    // A call of rows runs over its timeout: no halving (each level would wait out a timeout again).
+    let calls = Mutex::new(vec![]);
+    let call = |rows: Vec<usize>| -> BoxFuture<'_, Result<((), Vec<(usize, Fault)>), Fault>> {
+        calls.lock().unwrap().push(rows.clone());
+        let slow = rows.len() > 1;
+        Box::pin(async move {
+            match slow {
+                true => Err(timed_out(Duration::from_secs(1))),
+                false => Ok((tokio::time::sleep(Duration::from_millis(30)).await, vec![])), // not quick
+            }
+        })
+    };
+    let limit = Limit::new(4);
+    let got = attempt(vec![vec![0, 1, 2, 3]], &policy(2), &limit, &call).await;
+    assert!(got.iter().all(|g| g.0.len() == 1 && g.1.is_ok()), "{got:?}");
+    assert_eq!(calls.into_inner().unwrap().len(), 5, "the call, then a call per row");
+    assert_eq!(limit.rows(), 1, "rows per call start over");
+}

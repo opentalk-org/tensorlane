@@ -135,15 +135,21 @@ impl Sink {
         self.publisher.fail(batch)
     }
 
-    /// Call records (`records::calls`), for the lease's `fg.calls` publisher.
-    pub(crate) fn call(&mut self, batch: RecordBatch) {
+    /// Call records (`records::calls`) for the lease's `fg.calls` publisher; with `write`, their
+    /// fragment PUT starts now, beside the cell runs' (`write_errors` spawns it).
+    pub(crate) async fn call(&mut self, batch: RecordBatch, write: bool) -> Result<()> {
         let calls = |p: &Publisher| p.errors_to.is_some_and(|e| e.0 == fg_store::system::CALLS);
-        match calls(&self.publisher) {
-            true => self.publisher.fail(batch),
-            false => {
-                self.publisher.siblings.iter_mut().filter(|p| calls(p)).for_each(|p| p.fail(batch.clone()))
+        let p = match calls(&self.publisher) {
+            true => Some(&mut self.publisher),
+            false => self.publisher.siblings.iter_mut().find(|p| calls(p)),
+        };
+        if let Some(p) = p {
+            p.fail(batch);
+            if write {
+                p.write_errors(&self.store).await?;
             }
         }
+        Ok(())
     }
 
     /// Rows of `files` were read live: the next part depends on them.

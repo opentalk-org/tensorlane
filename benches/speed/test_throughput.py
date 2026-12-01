@@ -2,6 +2,7 @@
 ingest against raw PUTs, scans and SQL against raw GETs, and per-row op overhead against a plain
 multiprocessing script, each through the same proxy and S3 server."""
 
+import itertools
 import multiprocessing
 import os
 import time
@@ -74,7 +75,7 @@ def plain(n: int, out: str) -> None:
     """The plain script: a 4-process pool maps `inc` over chunks and writes one Parquet file."""
     with multiprocessing.get_context("spawn").Pool(4) as pool:
         ys = pool.map(inc, [range(i, min(i + 4096, n)) for i in range(0, n, 4096)])
-    pq.write_table(pa.table({"x": list(range(n)), "y": [y for c in ys for y in c]}), out)
+    pq.write_table(pa.table({"x": list(range(n)), "y": list(itertools.chain.from_iterable(ys))}), out)
 
 
 def test_per_row_overhead_vs_plain_script(monkeypatch, tmp_path):
