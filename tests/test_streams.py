@@ -292,7 +292,7 @@ def fit(steps: int) -> Iterator[Metric | Weights]:
 
 
 def test_of_has_exactly_its_types_columns(p):
-    names = lambda t: p.sql(f"SELECT * FROM {t.name}").schema.names
+    names = lambda t: p.sql(f"SELECT * FROM {t.name}").to_arrow().schema.names
     for steps, weights in ((2, []), (4, [1.0])):  # no Weights row yet; then one, beside the metrics
         run = p.table(f"fit{steps}", fg.op(fit)(steps))
         ok(p.run(run))
