@@ -47,9 +47,7 @@ impl Shared {
     async fn compact(self: &Arc<Self>, t: TableId) -> Result<()> {
         // Under t's lock: two checks never both lease, and no round commits between read and lease.
         let _t = self.locks.lock([t]).await;
-        let Some(held) = self.held(t) else {
-            return Ok(());
-        };
+        let Some(held) = self.held(t) else { return Ok(()) };
         let Some(head) = self.catalog.head(t).await? else { return Ok(()) };
         let files = self.catalog.files(t, head).await?;
         let free: Vec<File> = files.iter().filter(|f| !held.contains(&f.fragment)).cloned().collect();
@@ -73,11 +71,8 @@ impl Shared {
         let typed =
             |c: &String| types.get(c).cloned().flatten().is_some_and(|t| index::indexable(&t).is_ok());
         let index: Vec<String> = index.into_iter().filter(typed).collect();
-        let stored: BTreeSet<String> = types
-            .keys()
-            .filter(|c| !files.iter().any(|f| f.column_name.as_ref() == Some(*c)))
-            .cloned()
-            .collect();
+        let unstored = |c: &&String| !files.iter().any(|f| f.column_name.as_ref() == Some(*c));
+        let stored: BTreeSet<String> = types.keys().filter(unstored).cloned().collect();
         let Some(fragments) = group.or_else(|| crate::indexes::unindexed(&free, &index, &stored)) else {
             return Ok(());
         };
@@ -229,10 +224,8 @@ impl Shared {
             retired.extend(files.iter().filter(|f| replaced.contains(&f.fragment)).map(|f| (t, f.id)));
             let Some(read) = read else { continue };
             let moves = compact::moved(&self.store, t, read, &replaced, &written).await?;
-            deletes
-                .entry(t)
-                .or_default()
-                .extend(compact::rebased(&self.store, &self.catalog, t, &moves).await?);
+            let rebased = compact::rebased(&self.store, &self.catalog, t, &moves).await?;
+            deletes.entry(t).or_default().extend(rebased);
             let of_t = format!("call_key IN (SELECT call_key FROM chains WHERE table_id = {})", t.0);
             let q = Query { filter: Some(of_t), ..Query::default() };
             for mut l in self.catalog.rows::<LinkRow>(q).await? {
@@ -272,11 +265,8 @@ impl Shared {
     /// `drop cache:<op>` (a name or an op key): retires the live cell runs of each of its keys at a
     /// new version of their table, with their columns' coverage, so the next reader computes.
     pub(crate) async fn drop_cache(&self, op: &str) -> Result<Reply> {
-        let q = Query {
-            filter: Some("name = ? OR op_key = ?".into()),
-            binds: vec![op.into(), op.into()],
-            ..Query::default()
-        };
+        let (filter, binds) = (Some("name = ? OR op_key = ?".into()), vec![op.into(), op.into()]);
+        let q = Query { filter, binds, ..Query::default() };
         let keys: Vec<_> =
             self.catalog.rows::<fg_model::fleet::Op>(q).await?.into_iter().map(|o| o.op_key).collect();
         if keys.is_empty() {

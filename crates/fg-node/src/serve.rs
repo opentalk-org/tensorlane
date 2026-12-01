@@ -86,15 +86,15 @@ async fn edge(host: &Host, stream: &Stream) -> Result<()> {
         }
     };
     let opened = Msg::Mark(Mark::Advanced(fg_model::ids::Pos(vec![])));
-    if input.send((writer, Some(table), opened)).await.is_err() {
+    if input.send((writer, Some(table), opened, None)).await.is_err() {
         return Ok(()); // the gen ended or was fenced; the writer's rows are moot
     }
     let events = async || -> Result<()> {
-        while let Some(msg) = stream.recv().await? {
+        while let Some((msg, owed)) = stream.recv_owed().await? {
             if !matches!(msg, Msg::Rows { .. } | Msg::Void(_) | Msg::Mark(_)) {
                 return Err(Error::Invalid(format!("stream {}: not an edge event", stream.name())));
             }
-            if input.send((writer, Some(table), msg)).await.is_err() {
+            if input.send((writer, Some(table), msg, Some(owed))).await.is_err() {
                 break;
             }
         }
@@ -106,7 +106,7 @@ async fn edge(host: &Host, stream: &Stream) -> Result<()> {
     let end = outcome.map_or(Msg::Mark(Mark::End), |outcome| {
         Msg::Ended(Ended { generation: writer, last: vec![], outcome })
     });
-    drop(input.send((writer, Some(table), end)).await);
+    drop(input.send((writer, Some(table), end, None)).await);
     done
 }
 
@@ -117,7 +117,7 @@ pub(crate) type LiveTx = tokio::sync::mpsc::Sender<crate::feed::inbox::Tagged>;
 /// released (`Ended`); the live merge waits for the one and ends an unopened edge on the other.
 pub(crate) async fn tell(live: &Option<LiveTx>, (w, table): (GenId, Option<TableId>), m: Msg) {
     if let Some(live) = live {
-        drop(live.send((w, table, m)).await);
+        drop(live.send((w, table, m, None)).await);
     }
 }
 

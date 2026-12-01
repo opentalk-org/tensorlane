@@ -98,11 +98,11 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `stored_tables_open_without_fieldgraph` — `lance.dataset` opens a committed table found through the store layout and reads the same rows as SQL.
 - `disk_cache_setting_persists_and_serves_reads` — `disk_cache=True` survives reopening; a second job reads the outputs from node disk with no store GET; without it, outputs leave the node once uploaded.
 
-`tests/test_ops.py` — **247 lines**
+`tests/test_ops.py` — **250 lines**
 - `row_op_fills_its_column_in_table_order` — a 1→1 op over 1,000 rows gives one value per row in `_pos` order.
 - `class_op_loads_once_per_process_with_resolved_init` — `__init__` runs once per worker process, with `init` values resolved there.
 - `async_op_keeps_concurrency_calls_in_flight` — `concurrency=4` keeps exactly four calls in flight per process.
-- `container_and_keyword_arguments_bind_per_row` — Columns inside lists, dicts and `**kwargs` resolve per row, like direct arguments (api-consistency §3).
+- `container_and_keyword_arguments_bind_per_row` — Columns inside lists, dicts and `**kwargs` resolve per row, like direct arguments (api-consistency §3); a plain `Table` or `.of(dict)` row argument is refused.
 - `unnamed_prerequisite_computes_inside_its_consumer` — an unnamed column computes only because a named one reads it, and is not stored.
 - `worker_processes_are_reused_and_idle_ones_exit` — the next job reuses the processes, and they exit after the idle interval.
 - `unix_socket_link_when_shared_memory_is_off` — with memfd disabled, the same job runs over a plain unix socket.
@@ -232,8 +232,8 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 
 ### MVP 1 · Unit, Rust — 2,750 lines, 86 tests
 
-`crates/fg-model/src/tests/ids.rs` — **120 lines**
-- `id_formats_round_trip` — job, call, generation and file ids (`f<id>`, `c<id>`) encode, parse and order.
+`crates/fg-model/src/tests/ids.rs` — **92 lines**
+- `id_formats_round_trip` — job, generation and file ids (`f<id>`, `c<id>`) encode, parse and order.
 - `key_layout_is_bit_stable` — the width, domain tags and encoding of op and cell keys match golden vectors.
 - `pos_rows_order_lexicographically` — `_pos` lists round-trip through Arrow `list<int64>`, and their `arrow-row` sort keys compare like the lists, across lengths, with negative and `−∞` prefixes.
 - `pos_ranges_contain_and_split` — table: prefix `P++*`, tail `P++[n..)`, `[block, >k]` and rank prefixes contain exactly the expected positions.
@@ -258,8 +258,8 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `backoff_schedule` — starts at 100 ms, caps, stops at the deadline, and accounts elapsed attempt time.
 - `config_from_env` — `FG_COMMIT_INTERVAL_MS` (10 s, 200 ms in test mode), `FG_RETENTION` (seconds or s/m/h/d, 0 allowed) and `FG_DISK_CACHE` parse; bad values fail and name the variable.
 
-`crates/fg-logic/src/tests/ir.rs` — **137 lines**
-- `selection_expands_unstored_and_stops_at_stored` — table: column, table and value targets; unstored prerequisites are included; unlisted stored producers are read, not run; an expansion reads the columns of its `over` table; inside a listed member's `fg.graph` group the stored steps run.
+`crates/fg-logic/src/tests/ir.rs` — **146 lines**
+- `selection_expands_unstored_and_stops_at_stored` — table: column, table and value targets; unstored prerequisites are included; unlisted stored producers are read, not run; an expansion reads the columns of its `over` table; inside a listed member's `fg.graph` group the stored steps run; a view runs the never stored writers of the tables it reads (a column of `Table.of(T)`).
 - `ir_is_canonical` — one graph built in two orders gives the same IR bytes; call sites carry their bound parameters and constants digest, and equal the golden `ir.json` that `python/tests` also checks; a lease IR decodes back to itself.
 
 `crates/fg-logic/src/tests/keys.rs` — **118 lines**
@@ -362,8 +362,8 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 `crates/fg-store/src/tests/functions.rs` — **38 lines**
 - `extra_functions` — table: `map_concat`, `any_value`, an IN-subquery inside CASE, `array_has` over an all-null list, and JSON `->`/`->>` on string columns.
 
-`crates/fg-store/src/tests/system.rs` — **164 lines**
-- `system_provider_rows_from_catalog` — `fg.versions` (a cell-only version counts its cell rows), `fg.tables` (kind, op; columns = visible data columns then current recipes, no `_` columns) `fg.recipes` and `fg.jobs` (targets, inputs) rows derive from catalog records.
+`crates/fg-store/src/tests/system.rs` — **182 lines**
+- `system_provider_rows_from_catalog` — `fg.versions` (a cell-only version counts its cell rows), `fg.tables` (kind, op; columns = visible data columns then current recipes, no `_` columns) `fg.recipes` and `fg.jobs` (targets, inputs) rows derive from catalog records; a call's id is `call-<job>-…`, and `FOR VERSION AS OF` it is its job's input version, the last committed by its start, not the version its job wrote.
 - `a_dataset_has_its_full_schema_before_any_row` — `fg.errors` over a table with only `_id` stored has every column of its schema, NULL, so a view over it plans before any row; planning keeps it a scan by name (not an inlined `?table?`).
 
 `crates/fg-coordinator/src/tests/indexes.rs` — **79 lines**

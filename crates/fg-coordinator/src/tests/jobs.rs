@@ -289,3 +289,27 @@ fn a_committed_value_becomes_a_constant_keyed_by_its_content() {
     assert_ne!(put(blob("cd"), "total", vec!["n".into()]).unwrap().1, read, "another blob, another key");
     assert_ne!(put(blob("ab"), "total", vec![]).unwrap().1, read, "another field, another key");
 }
+
+#[tokio::test]
+async fn zz_probe_value_targets() {
+    use fg_logic::ir::{GraphSpec, Name, Node, OpSpec, Param};
+    let (c, _s) = crate::leases::tests::coordinator().await;
+    let mut g = GraphSpec::default();
+    g.column("t", "z", &OpSpec::new("add", Key([2; 16]), "python", "m:add"), &["x"]);
+    let z = Name::Column { table: "t".into(), column: "z".into() };
+    let Some(Node::Column { params, .. }) = g.nodes.get_mut(&z) else { unreachable!() };
+    params.insert("v".into(), Param::Value { value: "total".into(), fields: vec![] });
+    g.value("total", &OpSpec::new("total", Key([1; 16]), "python", "m:total"), &["t"]);
+    let Some(Node::Value { params, .. }) = g.nodes.get_mut(&Name::Value("total".into())) else {
+        unreachable!()
+    };
+    params.insert("t".into(), Param::Stream { table: "t".into(), column: Some("x".into()), fields: vec![] });
+    g.targets = [fg_logic::ir::Target::Column { table: "t".into(), column: "z".into() }].into();
+    let submit = Submit { ir: g.encode(), ..Submit::default() };
+    let (plan, targets, _) = c.0.targets(&submit).await.unwrap();
+    eprintln!("PROBE run {:?}", plan.selection.run);
+    for t in &targets {
+        eprintln!("PROBE target {} {:?}", t.table, t.names);
+    }
+    eprintln!("PROBE waiting {:?}", crate::edges::waiting(&plan, &targets));
+}

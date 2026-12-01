@@ -29,10 +29,11 @@ pub enum JobState {
     Cancelled,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Type)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize, Type)]
 #[serde(rename_all = "lowercase")]
 #[sqlx(type_name = "text", rename_all = "lowercase")]
 pub enum TableKind {
+    #[default]
     Editable,
     Op,
     View,
@@ -101,7 +102,7 @@ pub struct Args(pub Vec<String>);
 
 /// A table, view or system dataset of project `project_id`; `index_cols` is a JSON list,
 /// `definition` the view SQL or actor op JSON, `literal` the digest of a literal table (O-D9).
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Table {
     pub id: TableId,
     pub name: String,

@@ -296,3 +296,19 @@ pub(crate) async fn read_frame(r: &mut (impl AsyncRead + Unpin)) -> Result<Frame
     r.read_exact(&mut buf.as_slice_mut()[PAD + HEAD..]).await.map_err(lost)?;
     Frame::decode(Buffer::from(buf).slice(PAD))
 }
+
+/// A received message's credit (`Stream::recv_owed`), granted back to its sender on drop.
+pub struct Owed(Arc<stream::Core>, u64, u64);
+
+impl Drop for Owed {
+    fn drop(&mut self) {
+        self.0.grant(self.1, self.2);
+    }
+}
+
+impl Stream {
+    /// The next message; `None` once the peer closed its side.
+    pub async fn recv(&self) -> fg_model::Result<Option<fg_model::wire::Msg>> {
+        Ok(self.recv_owed().await?.map(|(msg, _)| msg))
+    }
+}

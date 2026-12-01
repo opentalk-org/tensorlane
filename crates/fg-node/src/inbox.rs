@@ -8,6 +8,7 @@ use super::merge::Head;
 use fg_model::ids::{GenId, Pos, TableId};
 use fg_model::wire::{Mark, Msg, Outcome};
 use fg_model::{Error, Result};
+use futures::future::{OptionFuture, join_all};
 use lance::deps::datafusion;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
@@ -16,12 +17,12 @@ use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
 /// A live message: its writer, the table it writes (`None`: the coordinator's `Ended` of the
-/// writer, for every input), the message.
-pub(crate) type Tagged = (GenId, Option<TableId>, Msg);
+/// writer, for every input), the message, and the edge credit it holds (`serve::edge`).
+pub(crate) type Tagged = (GenId, Option<TableId>, Msg, Option<fg_link::Owed>);
 
 /// One input's queued messages: in memory up to `budget` bytes, then in a spill file.
 struct Fifo {
-    mem: VecDeque<(GenId, Msg, usize)>,
+    mem: VecDeque<(GenId, Msg, usize, Option<fg_link::Owed>)>,
     bytes: usize,
     budget: usize,
     path: PathBuf,
@@ -38,11 +39,12 @@ impl Fifo {
         self.mem.is_empty() && self.spilled == 0
     }
 
-    fn push(&mut self, (w, msg): (GenId, Msg)) -> Result<()> {
+    /// Queues `msg`; a held input keeps its edge credit until the message goes on.
+    fn push(&mut self, (w, msg, owed): (GenId, Msg, Option<fg_link::Owed>)) -> Result<()> {
         let size = msg.batch().map_or(64, |b| b.get_array_memory_size());
         if self.spilled == 0 && self.bytes + size <= self.budget.max(size) {
             self.bytes += size;
-            self.mem.push_back((w, msg, size));
+            self.mem.push_back((w, msg, size, owed.filter(|_| self.hold)));
             return Ok(());
         }
         let data = msg.encode()?;
@@ -66,7 +68,7 @@ impl Fifo {
     }
 
     fn pop(&mut self) -> Result<(GenId, Msg)> {
-        if let Some((w, msg, size)) = self.mem.pop_front() {
+        if let Some((w, msg, size, _owed)) = self.mem.pop_front() {
             self.bytes -= size;
             return Ok((w, msg));
         }
@@ -124,11 +126,10 @@ pub(crate) fn spool(
         outs.insert(t, rx);
     }
     tokio::spawn(async move {
-        while let Some((w, t, msg)) = rx.recv().await {
-            let to: Vec<_> =
-                ins.iter().filter(|(i, _)| t.is_none_or(|t| t == **i)).map(|i| i.1.clone()).collect();
-            for tx in to {
-                drop(tx.send((w, msg.clone())).await);
+        while let Some((w, t, msg, owed)) = rx.recv().await {
+            match t {
+                Some(t) => drop(OptionFuture::from(ins.get(&t).map(|tx| tx.send((w, msg, owed)))).await),
+                None => drop(join_all(ins.values().map(|tx| tx.send((w, msg.clone(), None)))).await),
             }
         }
     });
@@ -137,7 +138,7 @@ pub(crate) fn spool(
 
 /// Takes every message of `input` at once, and hands them to `out` in order as it reads them.
 async fn queue(
-    mut input: mpsc::Receiver<(GenId, Msg)>,
+    mut input: mpsc::Receiver<(GenId, Msg, Option<fg_link::Owed>)>,
     out: mpsc::Sender<Result<(GenId, Msg)>>,
     mut q: Fifo,
 ) {

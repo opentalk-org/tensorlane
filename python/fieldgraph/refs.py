@@ -45,10 +45,8 @@ def _reads(node: "_Node | None", table, column: str) -> bool:
     stack = [] if node is None else list(node.args.values())
     while stack:
         v = stack.pop()
-        if isinstance(v, list | tuple):
-            stack.extend(v)
-        elif isinstance(v, dict):
-            stack.extend(v.values())
+        if isinstance(v, list | tuple | dict):
+            stack.extend(v.values() if isinstance(v, dict) else v)
         elif isinstance(v, Column) and v._table is table and v._name == column:
             return True
         elif isinstance(v, Column) and v._name is None and v._node is not None:
@@ -177,8 +175,10 @@ class Table(_Ref):
     def of(self, type_: type) -> "Table":
         if not isinstance(type_, type):
             raise TypeError(f"Table.of takes a type_, not {type(type_).__name__}")
-        t = Table(self._project)
-        t._set(_of=(self, codec.type_tag(type_), type_))
+        from fieldgraph import ir
+
+        (t := Table(self._project))._set(_of=(self, codec.type_tag(type_), type_))
+        t._set(name=ir.source(t)[0])  # its view's derived name, which SQL reads (K13)
         return t
 
     def append(self, rows) -> None:

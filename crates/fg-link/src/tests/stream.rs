@@ -34,6 +34,26 @@ async fn credit_bounds_bytes_in_flight() {
         }
     }
 }
+#[tokio::test]
+async fn a_message_received_owed_holds_its_credit_until_dropped() {
+    let (a, b) = pair(Carrier::Mem(Faults::default())).await.unwrap();
+    let (tx, msg) = (a.open("s").await.unwrap(), batch(0..1 << 16));
+    tx.send(msg.clone()).await.unwrap();
+    let rx = b.accept().await.unwrap();
+    let (got, owed) = rx.recv_owed().await.unwrap().unwrap();
+    assert_eq!(got, msg);
+    let spent = STREAM_CREDIT - tx.credit();
+    tx.send(msg.clone()).await.unwrap(); // a grant, had there been one, would have come in this round trip
+    rx.recv().await.unwrap();
+    assert!(STREAM_CREDIT - tx.credit() >= spent, "the owed message's credit is still spent");
+    drop(owed);
+    let back = async {
+        while tx.credit() < STREAM_CREDIT {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), back).await.expect("dropped, it is granted back");
+}
 #[test]
 fn seq_makes_resends_exactly_once_in_order() {
     let (mut inbox, mut got) = (Inbox::default(), vec![]);

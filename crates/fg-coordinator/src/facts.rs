@@ -383,8 +383,6 @@ pub fn record(id: JobId, status: JobState, submitted: fg_model::record::Time) ->
 /// The catalog edits of job `record` and its ops.
 pub(crate) fn job_edits(record: &Job, submit: &Submit) -> crate::blocks::Edits {
     let ops = ops(submit, record.id).into_iter().map(fg_store::reconcile::CatalogEdit::Op);
-    std::iter::once(fg_store::reconcile::CatalogEdit::Job(record.clone()))
-        .chain(ops)
-        .map(|e| (fg_store::reconcile::PROJECT, e))
-        .collect()
+    let edits = std::iter::once(fg_store::reconcile::CatalogEdit::Job(record.clone())).chain(ops);
+    edits.map(|e| (fg_store::reconcile::PROJECT, e)).collect()
 }

@@ -8,7 +8,7 @@
 //! (`Drop`), so they go through the link's control queue, bounded by the credit and arena they
 //! return. Every carrier delivers a stream's `Open` before its data.
 
-use crate::{Faults, LINK_CREDIT, Out, STREAM_CREDIT, lost, permits};
+use crate::{Faults, LINK_CREDIT, Out, Owed, STREAM_CREDIT, lost, permits};
 use fg_model::wire::{Frame, Msg};
 use fg_model::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -211,7 +211,7 @@ impl Core {
         (core, inlet)
     }
 
-    fn grant(&self, stream: u64, cost: u64) {
+    pub(crate) fn grant(&self, stream: u64, cost: u64) {
         let bytes = permits(cost).into();
         let _ = self.ctl.send(Frame::Credit { stream, bytes });
     }
@@ -300,8 +300,8 @@ impl Stream {
         Ok(())
     }
 
-    /// The next message; `None` once the peer closed its side.
-    pub async fn recv(&self) -> Result<Option<Msg>> {
+    /// The next message and its credit, which its sender gets back once `Owed` drops.
+    pub async fn recv_owed(&self) -> Result<Option<(Msg, Owed)>> {
         loop {
             let ready = self.half.ready.notified();
             let taken = {
@@ -311,8 +311,7 @@ impl Stream {
             };
             match taken {
                 Some(Ok(Some((msg, cost)))) => {
-                    self.core.grant(self.id, cost);
-                    return Ok(Some(msg));
+                    return Ok(Some((msg, Owed(self.core.clone(), self.id, cost))));
                 }
                 Some(end) => return end.map(|_| None),
                 None => ready.await,

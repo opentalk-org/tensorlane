@@ -272,10 +272,9 @@ class Project:
         if isinstance(ref, Value):
             name = ir.source(ref._table)[0] if ref._table is not None else ref._node.op.name
             return self._conn._decode(self._conn._rt.get_value(name, list(ref._fields)))[0]["value"]
-        table = ref._table.name if ref._table._of is None else ir.source(ref._table)[0]
-        if ref._name is None or table is None or ref._fields:
+        if ref._name is None or ref._table.name is None or ref._fields:
             raise ValueError(f"p.get reads a whole stored named column, not {ref!r}; select parts with p.sql")
-        got = self._conn._rt.get_column(table, ref._name, **self._pending())
+        got = self._conn._rt.get_column(ref._table.name, ref._name, **self._pending())
         rows = map(self._conn._decode, map(_column_batch, got.to_batches()))
         return [r["value"] for r in itertools.chain.from_iterable(rows)]
 

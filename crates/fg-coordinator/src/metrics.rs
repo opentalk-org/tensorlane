@@ -205,20 +205,10 @@ impl crate::Shared {
 pub(crate) fn node_row(h: &fg_model::wire::Hello, alive: bool) -> fg_model::fleet::Node {
     let now = crate::jobs::now();
     let json = |v: &Vec<String>| serde_json::to_string(v).expect("labels serialize");
-    fg_model::fleet::Node {
-        id: h.node.clone(),
-        host: h.host.clone(),
-        labels: json(&h.labels),
-        cpu: h.cpu,
-        gpu: h.gpu,
-        memory: h.memory.to_string(),
-        budget: h.budget.to_string(),
-        version: h.version.clone(),
-        token: String::new(),
-        started: now,
-        seen: now,
-        alive,
-    }
+    let (id, host, labels, version) = (h.node.clone(), h.host.clone(), json(&h.labels), h.version.clone());
+    let (cpu, gpu, memory, budget) = (h.cpu, h.gpu, h.memory.to_string(), h.budget.to_string());
+    let (token, started, seen) = (String::new(), now, now);
+    fg_model::fleet::Node { id, host, labels, cpu, gpu, memory, budget, version, token, started, seen, alive }
 }
 
 /// The `fg.workers` rows that changed since the node's last beat: new or changed workers, and
@@ -383,14 +373,8 @@ impl crate::leases::Fleet {
             let sets = [("rank", r.rank), ("bucket", r.bucket), ("fragments", range)];
             let sets = sets.into_iter().filter_map(|(name, x)| Some(set(name, x?))).collect();
             let (node, org, project) = (self.addr(h.node).0, org.to_owned(), project.to_owned());
-            fg_store::serve::NodeLease {
-                node,
-                org,
-                project,
-                job: h.lease.job,
-                generation: h.lease.generation.0,
-                sets,
-            }
+            let (job, generation) = (h.lease.job, h.lease.generation.0);
+            fg_store::serve::NodeLease { node, org, project, job, generation, sets }
         };
         self.leases.values().map(lease).collect()
     }

@@ -100,9 +100,9 @@ async fn a_live_input_never_holds_its_writers_back_and_spills_past_its_credit() 
     // Nobody reads yet: 200 rows of a still go in at once, past the 1 KiB credit.
     let sent = async {
         for p in 0..200 {
-            tx.send((GenId(5), Some(a), batch(p))).await.unwrap();
+            tx.send((GenId(5), Some(a), batch(p), None)).await.unwrap();
         }
-        tx.send((GenId(5), None, Msg::Mark(Mark::End))).await.unwrap();
+        tx.send((GenId(5), None, Msg::Mark(Mark::End), None)).await.unwrap();
     };
     tokio::time::timeout(std::time::Duration::from_secs(10), sent)
         .await
@@ -127,45 +127,66 @@ async fn a_live_input_never_holds_its_writers_back_and_spills_past_its_credit() 
 }
 
 #[tokio::test]
-async fn a_lone_in_order_input_of_one_writer_holds_it_back_until_its_rows_are_taken() {
+async fn a_lone_in_order_input_of_one_writer_holds_its_edge_credit_until_its_rows_are_taken() {
     let dir = tempfile::tempdir().unwrap();
     let (tx, rx) = mpsc::channel(1);
     let a = TableId(1);
-    let mut outs = crate::feed::inbox::spool(rx, &[(a, true)], dir.path(), 1024);
+    let mut outs = crate::feed::inbox::spool(rx, &[(a, true)], dir.path(), fg_link::STREAM_CREDIT as usize);
+    let (writer, reader) = fg_link::pair(fg_link::Carrier::Mem(Default::default())).await.unwrap();
+    let edge = writer.open("edge").await.unwrap();
     let batch = |p: i64| Msg::Rows { batch: rows(&["r"], &[p]), file: FileId(9) };
-    // Nobody reads: the writer's sends stop at the few messages the channels on the way hold, so its
-    // edge keeps its credit.
-    let mut sent = 0;
-    while tokio::time::timeout(
-        std::time::Duration::from_millis(200),
-        tx.send((GenId(5), Some(a), batch(sent))),
-    )
-    .await
-    .is_ok()
-    {
-        sent += 1;
-        assert!(sent <= 8, "{sent} messages went in with nobody reading");
-    }
-    assert!(!dir.path().join("live-1.spill").exists(), "nothing spills");
-    let mut a_rx = outs.remove(&a).unwrap();
-    let send = async {
-        for p in sent..200 {
-            tx.send((GenId(5), Some(a), batch(p))).await.unwrap();
+    edge.send(batch(0)).await.unwrap();
+    let (theirs, full) = (reader.accept().await.unwrap(), edge.credit());
+    // The edge's reader (`serve::edge`) passes each message on with its credit owed.
+    let forward = tokio::spawn(async move {
+        while let Ok(Some((msg, owed))) = theirs.recv_owed().await {
+            tx.send((GenId(5), Some(a), msg, Some(owed))).await.unwrap();
         }
-        drop(tx);
-    };
-    let mut seen = vec![];
+    });
+    // Nobody reads the input: an Ended still goes in, and the rows' credit stays spent.
+    for p in 1..20 {
+        edge.send(batch(p)).await.unwrap();
+    }
+    let mut a_rx = outs.remove(&a).unwrap();
+    let ten = std::time::Duration::from_secs(10);
+    let first = tokio::time::timeout(ten, a_rx.recv()).await.unwrap().unwrap().unwrap();
+    assert!(matches!(first.1, Msg::Rows { .. }));
+    assert!(edge.credit() < full, "the rows the input holds keep their credit");
+    // Read, they give it back, and every row comes out in order.
+    let mut seen = vec![0];
     let read = async {
-        while let Some(m) = a_rx.recv().await {
-            if let (_, Msg::Rows { batch, .. }) = m.unwrap() {
+        while seen.len() < 20 {
+            if let Some(Ok((_, Msg::Rows { batch, .. }))) = a_rx.recv().await {
                 seen.extend(pos_values(batch["_pos"].as_ref()));
             }
         }
     };
-    tokio::time::timeout(std::time::Duration::from_secs(10), async { tokio::join!(send, read) })
-        .await
-        .unwrap();
-    assert_eq!(seen, (0..200).collect::<Vec<_>>(), "as they are taken, in order");
+    tokio::time::timeout(ten, read).await.unwrap();
+    assert_eq!(seen, (0..20).collect::<Vec<_>>(), "as they are taken, in order");
+    let back = async {
+        while edge.credit() < fg_link::STREAM_CREDIT {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(ten, back).await.expect("taken, the credit comes back");
+    drop((edge, forward));
+}
+
+#[tokio::test]
+async fn a_held_input_never_stalls_the_messages_of_the_coordinator() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::channel(1);
+    let a = TableId(1);
+    let _outs = crate::feed::inbox::spool(rx, &[(a, true)], dir.path(), fg_link::STREAM_CREDIT as usize);
+    let batch = |p: i64| Msg::Rows { batch: rows(&["r"], &[p]), file: FileId(9) };
+    // Nobody reads the held input; its writer's rows and then a coordinator message all go in.
+    let sent = async {
+        for p in 0..20 {
+            tx.send((GenId(5), Some(a), batch(p), None)).await.unwrap();
+        }
+        tx.send((GenId(6), None, Msg::Mark(Mark::End), None)).await.unwrap();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), sent).await.expect("the router never stalls");
 }
 
 #[tokio::test]
@@ -241,7 +262,7 @@ async fn committed_rows_a_writer_passed_go_while_it_holds_a_later_one() {
     let (mut events, _) =
         super::super::feed(store, &lease, &drivers, (input, false, None), _s.dir.path()).unwrap();
     let a = Msg::Rows { batch: rows(&["a"], &[1]), file: FileId(17) };
-    live.send((GenId(5), Some(lease.table), a)).await.unwrap();
+    live.send((GenId(5), Some(lease.table), a, None)).await.unwrap();
     let first = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await;
     let Msg::Rows { batch, .. } = first.expect("a goes while b's cell is held").unwrap().unwrap().msg else {
         panic!("rows first")

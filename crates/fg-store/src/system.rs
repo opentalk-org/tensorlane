@@ -13,6 +13,7 @@ use crate::serve::Session;
 use arrow_array::{ArrayRef, RecordBatch, StringArray, cast::AsArray, new_null_array};
 use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
 use async_trait::async_trait;
+use datafusion::arrow::compute::cast;
 use datafusion::catalog::{MemTable, SchemaProvider, TableProvider};
 use datafusion::error::{DataFusionError, Result as DfResult};
 use datafusion::prelude::{SessionContext, ident, lit};
@@ -312,22 +313,16 @@ pub fn error_rows(records: &RecordBatch, job: JobId, at: (i64, i64)) -> Result<R
     dataset_rows(ERRORS, records, job, at)
 }
 
-/// Rows of system dataset `name` from records of job `job`: each stored column `records` holds
-/// (cast to the dataset's type), null where it holds none; `job` is `job`, `_id` (and `fg.calls`'
-/// `id`) comes from the records and `_pos` is `[block, i]` from `at = (block, first i)`. A call's
-/// id is `call-<job number>-<record _id>`, which `FOR VERSION AS OF` resolves through its job.
+/// Rows of system dataset `name` from records of job `job`: each stored column `records` holds (cast
+/// to its type), else null; `job` is `job`, `_id` (and `fg.calls`' `id`: `call-<job number>-<_id>`)
+/// comes from the records and `_pos` is `[block, i]` from `at = (block, first i)`.
 pub fn dataset_rows(name: &str, records: &RecordBatch, job: JobId, at: (i64, i64)) -> Result<RecordBatch> {
     let n = records.num_rows();
-    let ids =
-        records.column_by_name("_id").ok_or_else(|| Error::Invalid(format!("{name} records lack _id")))?;
-    let ids = lance::deps::datafusion::arrow::compute::cast(ids, &DataType::Utf8)?;
+    let no_ids = || Error::Invalid(format!("{name} records lack _id"));
+    let ids = cast(records.column_by_name("_id").ok_or_else(no_ids)?, &DataType::Utf8)?;
+    let call = |i: Option<&str>| i.map(|i| format!("call-{}-{i}", job.0));
     let ids: ArrayRef = match name {
-        CALLS => Arc::new(
-            ids.as_string::<i32>()
-                .iter()
-                .map(|i| i.map(|i| format!("call-{}-{i}", job.0)))
-                .collect::<StringArray>(),
-        ),
+        CALLS => Arc::new(ids.as_string::<i32>().iter().map(call).collect::<StringArray>()),
         _ => ids,
     };
     let pos: Vec<Pos> = (at.1..at.1 + n as i64).map(|i| Pos(vec![at.0, i])).collect();
@@ -338,7 +333,7 @@ pub fn dataset_rows(name: &str, records: &RecordBatch, job: JobId, at: (i64, i64
             ("job", _) => Arc::new(StringArray::from_iter_values(std::iter::repeat_n(job.to_string(), n))),
             ("_id", _) | ("id", None) => ids.clone(),
             ("_pos", _) => Arc::new(Pos::to_arrow(&pos)),
-            (_, Some(c)) => lance::deps::datafusion::arrow::compute::cast(c, f.data_type())?,
+            (_, Some(c)) => cast(c, f.data_type())?,
             (_, None) => new_null_array(f.data_type(), n),
         });
     }

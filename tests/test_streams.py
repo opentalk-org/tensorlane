@@ -232,6 +232,15 @@ def test_early_stopped_stream_hits_after_an_append(p, tmp_path):
     assert (lines(log), p.get(v)) == (["start"], 6)
 
 
+def test_n_to_1_that_read_to_the_end_reads_an_append(p):
+    t = table(p, 1)
+    v = fg.op(total)(t.x)
+    ok(p.run(v))
+    t.append([{"id": "z", "x": 100}])
+    ok(p.run(v))
+    assert p.get(v) == 101, "a call that read to the end would have read the new row"
+
+
 def test_crash_restarts_from_the_last_link(p, tmp_path):
     with_resume, without = str(tmp_path / "a"), str(tmp_path / "b")
     o = p.table("o", fg.op(running, resume="seen")(table(p), with_resume, "d"))
@@ -265,7 +274,7 @@ def test_source_yields_of_and_result(p):
     log = p.table("log", fg.op(trainer, resume="state")(4))
     metrics = p.table("metrics", log.of(Metric))
     ok(p.run(log, metrics))
-    assert col(p, metrics.name, "step") == [0, 1, 2, 3]
+    assert col(p, metrics.name, "step") == col(p, log.of(Metric).name, "step") == [0, 1, 2, 3]
     assert p.get(log.result) == {"final": 4}
 
 

@@ -268,7 +268,8 @@ impl Driver for Cell {
     fn event<'a>(&'a mut self, ev: Event, sink: &'a mut Sink) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let (shared, edge) = (self.shared(), sink.edge());
-            let (routes, relay) = (sink.internal.contains(&self.table), sink.relayed.contains(&self.table));
+            let (routes, relay) = (&sink.internal.0, &sink.internal.1);
+            let (routes, relay) = (routes.contains(&self.table), relay.contains(&self.table));
             shared.columns.iter().filter(|_| routes).for_each(|c| c.read_hits.store(true, Relaxed));
             match ev.msg {
                 Msg::Rows { batch, file } => {

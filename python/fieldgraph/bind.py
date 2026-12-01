@@ -145,10 +145,8 @@ class Op:
         module_name, qual = _named(self.fn)
         module, path = sys.modules[module_name], qual.split(".")
         reached = functools.reduce(lambda o, a: getattr(o, a, None), path, module) is self.fn
-        name = qual if reached else None
-        for k, v in vars(module).items():
-            if name is None and (v is self or v is self.fn):
-                name = k
+        held = (k for k, v in vars(module).items() if v is self or v is self.fn)
+        name = qual if reached else next(held, None)
         options = {"resume": self.resume} if self.resume else {}
         own = qual if hasattr(self.fn, "__qualname__") else None  # a partial's qual names another
         if name is None or own is None:  # the call making a partial or object is blanked in a bundle
@@ -194,7 +192,10 @@ class Op:
             elif isinstance(v, Value):
                 hashed.append((name, v))
             else:
-                v = values[name] = _record(v, name) if isinstance(v, Table) else v
+                if isinstance(v, Table):  # `.of(T)` per row: a dict of T's fields, so no worker imports T
+                    if v._of is None or not dataclasses.is_dataclass(v._of[2]):
+                        raise TypeError(f"argument {name!r}: a Table binds per row only as .of(a dataclass)")
+                    v = values[name] = {f.name: v[f.name] for f in dataclasses.fields(v._of[2])}
                 cols = []
                 hashed.append((name, _template(v, name, cols)))
                 tables.update((id(c._table), c._table) for c in cols)
@@ -304,14 +305,6 @@ def _template(v, name: str, cols: list):
             raise TypeError(f"argument {name!r}: a dict holding columns has str keys only")
         return out
     return v
-
-
-def _record(t: Table, name: str) -> dict:
-    """A `Table.of(T)` bound per row: a dict of T's fields as its columns, which reaches the call
-    as a dict whether or not the worker can import T."""
-    if t._of is None or not dataclasses.is_dataclass(t._of[2]):
-        raise TypeError(f"argument {name!r}: a Table binds per row only as .of(a dataclass); pass columns")
-    return {f.name: t[f.name] for f in dataclasses.fields(t._of[2])}
 
 
 def _refs(v) -> bool:

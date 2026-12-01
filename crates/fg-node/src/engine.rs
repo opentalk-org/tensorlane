@@ -263,7 +263,7 @@ impl Node {
             None => edge(p.table(), mpsc::channel(1).0),
         };
         let others = others.into_iter().map(|p| (push(&p), p));
-        (sink.tables(others.map(|(e, p)| (p, e)).collect(), internal), sink.relayed = relayed);
+        (sink.tables(others.map(|(e, p)| (p, e)).collect(), internal), sink.internal.1 = relayed);
         drop(followers[&lease.table].try_send(lease.followers.clone()));
         sink.fragments = gated.then(|| (first, queue.clone(), None));
         sink.supersede(&lease.state.stale);

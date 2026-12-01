@@ -26,12 +26,11 @@ use tokio::sync::mpsc;
 pub(crate) struct Sink {
     pub(crate) store: Store,
     /// The publisher of the current driver's table; its siblings publish the lease's other tables.
-    /// Rows of a table another driver of the lease reads (`internal`) go to it (`routed`).
+    /// Rows of a table another driver of the lease reads (`internal.0`) go to it (`routed`); the
+    /// followers of a table a driver makes rows of and a Cell extends (`.1`) take each from the Cell.
     pub(crate) publisher: Publisher,
-    pub(crate) internal: BTreeSet<TableId>,
+    pub(crate) internal: (BTreeSet<TableId>, BTreeSet<TableId>),
     pub(crate) routed: VecDeque<Event>,
-    /// Tables a driver makes rows of and a Cell extends: followers take each row from the Cell.
-    pub(crate) relayed: BTreeSet<TableId>,
     /// The followers' edge of the lease's table, and of each other table it writes.
     pub(crate) out: (TableId, mpsc::Sender<Msg>),
     pub(crate) edges: Vec<(TableId, mpsc::Sender<Msg>)>,
@@ -59,25 +58,10 @@ impl Sink {
         interval: Duration,
     ) -> Sink {
         let tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
-        let (internal, routed, out) = (BTreeSet::new(), VecDeque::new(), (publisher.table(), out));
+        let (internal, routed, out) = (Default::default(), VecDeque::new(), (publisher.table(), out));
         let (fragments, starting, puts) = (None, None, Default::default());
         let (edges, logs, held) = (vec![], crate::tmpdir::lease_logs(), Duration::ZERO);
-        let relayed = BTreeSet::new();
-        Sink {
-            store,
-            publisher,
-            internal,
-            routed,
-            relayed,
-            out,
-            edges,
-            tick,
-            fragments,
-            starting,
-            puts,
-            logs,
-            held,
-        }
+        Sink { store, publisher, internal, routed, out, edges, tick, fragments, starting, puts, logs, held }
     }
 
     /// The lease also writes the tables of `others`; `internal` are those its drivers read.
@@ -89,7 +73,7 @@ impl Sink {
     ) {
         let (others, edges): (Vec<Publisher>, Vec<_>) = others.into_iter().unzip();
         self.edges = others.iter().map(|p| p.table()).zip(edges).collect();
-        (self.publisher.siblings, self.internal) = (others, internal);
+        (self.publisher.siblings, self.internal.0) = (others, internal);
     }
 
     /// Sends what follows to the publisher of `table` (the lease's table when `None`).
@@ -213,7 +197,7 @@ impl Sink {
     /// Sends `msg` to the lease's readers and the followers of the current table (gone ones: fine).
     pub(crate) async fn downstream(&mut self, msg: Msg) {
         self.route(msg.clone());
-        if self.relayed.contains(&self.publisher.table()) {
+        if self.internal.1.contains(&self.publisher.table()) {
             return;
         }
         let at = std::time::Instant::now();
@@ -224,7 +208,7 @@ impl Sink {
     /// Sends `msg` to the lease's drivers that read the current driver's table.
     pub(crate) fn route(&mut self, msg: Msg) {
         let table = self.publisher.table();
-        if self.internal.contains(&table) {
+        if self.internal.0.contains(&table) {
             self.routed.push_back(Event { table, msg });
         }
     }

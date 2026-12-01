@@ -391,4 +391,9 @@ async fn a_1_to_n_op_over_a_column_of_rows_made_in_the_same_job_runs() {
     assert_eq!(e.p.wait(&job).await.unwrap(), JobState::Succeeded);
     assert_eq!(e.get("v", "y").await.len(), 2);
     assert_eq!(e.sql("SELECT CAST(count(*) AS VARCHAR) FROM w").await, ["4"], "w reads y as it is computed");
+    let append = fg_model::wire::Rpc::Append { table: "t".into() };
+    e.p.rpc(append, vec![rows(&[("b", 2)])]).await.unwrap();
+    let job = e.p.run(&g).await.unwrap();
+    assert_eq!(e.p.wait(&job).await.unwrap(), JobState::Succeeded, "a rerun takes the new row's branch");
+    assert_eq!(e.sql("SELECT CAST(count(*) AS VARCHAR) FROM w").await, ["8"]);
 }

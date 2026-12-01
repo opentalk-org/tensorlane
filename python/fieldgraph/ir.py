@@ -194,6 +194,12 @@ class _Graph:
 
     def table(self, t: Table) -> str:
         """A table's name; an unnamed op output or `Table.of` view enters under a derived one."""
+        if t._of is not None:
+            src, tag = self.table(t._of[0]), t._of[1]
+            name = "_" + walker.derive(b"fg-of", src.encode(), tag.encode()).hex()
+            sql = f"SELECT * FROM {src} WHERE __fg_type = '{tag}'"  # K13
+            self.add(("View", name), {"View": {"sql": sql, "params": "{}"}}, t._groups)
+            return name
         if t.name is not None:  # with its writers and its SQL: a reader of an unlisted one reads it
             if t._view is not None:
                 body = {"View": {"sql": t._view, "params": _json(t._params).decode()}}
@@ -203,12 +209,6 @@ class _Graph:
                     self.add(("Writer", t.name, source), {"Writer": {"column": column}}, t._groups)
                     self.table(ref) if isinstance(ref, Table) else self.column(self.table(ref._table), ref)
             return t.name
-        if t._of is not None:
-            src, tag = self.table(t._of[0]), t._of[1]
-            name = "_" + walker.derive(b"fg-of", src.encode(), tag.encode()).hex()
-            sql = f"SELECT * FROM {src} WHERE __fg_type = '{tag}'"  # K13
-            self.add(("View", name), {"View": {"sql": sql, "params": "{}"}}, t._groups)
-            return name
         node, over = t._node, t._over and self.table(t._over)
         name = self.derived(b"fg-rows", node, over, t._dest)
         body = {

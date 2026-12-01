@@ -27,16 +27,9 @@ use std::time::Duration;
 
 /// The catalog rows of the chains and links `part` (of table `t`, for `job`) closes.
 pub(crate) fn rows(t: TableId, job: JobId, part: &Part, now: Time) -> Result<(Vec<Chain>, Vec<LinkRow>)> {
-    let chain = |c: &fg_model::part::ChainRecord| Chain {
-        call_key: c.call_key,
-        table_id: t,
-        op_key: c.op_key,
-        block: c.block,
-        kind: c.kind,
-        status: c.status,
-        links: c.links,
-        job,
-        seed: c.seed as i64,
+    let chain = |c: &fg_model::part::ChainRecord| {
+        let (call_key, op_key, block, kind, status) = (c.call_key, c.op_key, c.block, c.kind, c.status);
+        Chain { call_key, table_id: t, op_key, block, kind, status, links: c.links, job, seed: c.seed as i64 }
     };
     let json = |e: serde_json::Error| Error::Corrupt(format!("link record: {e}"));
     let link = |l: &LinkRecord| -> Result<LinkRow> {
@@ -68,17 +61,8 @@ pub(crate) fn record(l: LinkRow) -> Result<LinkRecord> {
     let (reads, rows) =
         (serde_json::from_str(&l.reads).map_err(json)?, serde_json::from_str(&l.rows).map_err(json)?);
     let (call_key, k, key, prev_state, state) = (l.call_key, l.k, l.key, l.prev_state, l.state);
-    Ok(LinkRecord {
-        call_key,
-        k,
-        key,
-        prev_state,
-        state,
-        input_digest: l.input_digest,
-        read_version: l.read_version,
-        reads,
-        rows,
-    })
+    let (input_digest, read_version) = (l.input_digest, l.read_version);
+    Ok(LinkRecord { call_key, k, key, prev_state, state, input_digest, read_version, reads, rows })
 }
 
 /// Client blob locations kept in memory; a rerun's bundle is found without a store read.
@@ -189,10 +173,7 @@ pub(crate) async fn serve_blobs(s: &Shared, stream: &Stream) {
         RecordBatch::try_from_iter([("data", Arc::new(BinaryArray::from_vec(vec![b])) as ArrayRef)])
     };
     let serve = async |get: BlobGet| -> Result<()> {
-        let at = match get.at {
-            Some(at) => at,
-            None => s.blob_info(&get.hash).await?.at,
-        };
+        let at = if let Some(at) = get.at { at } else { s.blob_info(&get.hash).await?.at };
         let span = fg_model::formats::blob_span(&at);
         stream.send(Msg::BlobInfo(BlobInfo { hash: get.hash, at, len: span.len })).await?;
         let (mut from, end) = (get.range.start.min(span.len), get.range.end.min(span.len));

@@ -187,23 +187,8 @@ impl Blocks {
     async fn make(&self, name: &str, kind: TableKind) -> Result<(Table, (String, u64))> {
         let id = TableId(self.next(Counter::Table).await?);
         self.chunks.lock().await.insert(Counter::Block(id).name(), 1..CHUNK + 1);
-        let (name, defined, index_cols, project_id) = (name.into(), crate::jobs::now(), "[]".into(), 1);
-        let (store, doc, disk_cache, owner, definition, dropped, literal) = Default::default();
-        let row = Table {
-            id,
-            name,
-            kind,
-            defined,
-            project_id,
-            store,
-            doc,
-            index_cols,
-            disk_cache,
-            owner,
-            definition,
-            dropped,
-            literal,
-        };
+        let (name, defined, index_cols) = (name.into(), crate::jobs::now(), "[]".into());
+        let row = Table { id, name, kind, defined, project_id: 1, index_cols, ..Default::default() };
         Ok((row, (Counter::Block(id).name(), CHUNK + 1)))
     }
 

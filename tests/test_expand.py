@@ -149,6 +149,33 @@ def test_children_read_a_column_computed_in_the_same_run(p):
     assert got == {"n": len(want), "nv": len(want), "s": sum(want)}, "each parent read its computed y"
 
 
+def total(xs: Iterator[int]) -> int:
+    return sum(xs)
+
+
+def test_appended_parents_read_their_computed_column_beside_an_n_to_1(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(double)(t.x)
+    o = p.table("o", fg.op(kids)(t.y))
+    tot = fg.op(total)(t.x)  # a second reader of t in the run (test_properties incremental_equals_fresh)
+    ok(p.run(t, o, tot))
+    t.append([{"id": "b", "x": 2}])
+    job = p.run(t, o, tot).wait(60)
+    assert job.status == "succeeded", rows(p, f"SELECT _id, message FROM fg.errors WHERE job = '{job.id}'")
+    assert sorted(r["v"] for r in rows(p, "SELECT v FROM o")) == [20, 21, 40, 41, 42, 43]
+
+
+def test_parents_read_their_computed_column_beside_an_n_to_1_that_hits(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(double)(t.x)
+    o = p.table("o", fg.op(kids)(t.y))
+    tot = fg.op(total)(t.x)
+    ok(p.run(tot))  # its chain hits in the next run, in the lease that computes t.y
+    job = p.run(t, o, tot).wait(60)
+    assert job.status == "succeeded", rows(p, f"SELECT _id, message FROM fg.errors WHERE job = '{job.id}'")
+    assert sorted(r["v"] for r in rows(p, "SELECT v FROM o")) == [20, 21]
+
+
 def test_parents_whose_values_changed_expand_again(p):
     p.table("t", [{"id": f"p{x}", "x": x} for x in range(1, 4)])
     ok(p.run(p.table("o", fg.op(kids)(p.table("t").x))))

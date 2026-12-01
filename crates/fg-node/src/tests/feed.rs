@@ -72,8 +72,9 @@ async fn feed_reads_committed_then_live_overlaying_cells_at_or_below_cursor() {
     let (mut events, _) = feed(store.clone(), &lease, &drivers, (input, false, None), _s.dir.path()).unwrap();
     // Writer 5 sends the cell of 2 (read already, x NULL: it waits for it) and the new row 3.
     let cells = with_x(&["b", "c"], &[2, 3], vec![Some(20), Some(3)]);
-    live.send((GenId(5), Some(lease.table), Msg::Rows { batch: cells, file: FileId(17) })).await.unwrap();
-    live.send((GenId(5), Some(lease.table), Msg::Mark(Mark::End))).await.unwrap();
+    let cells = Msg::Rows { batch: cells, file: FileId(17) };
+    live.send((GenId(5), Some(lease.table), cells, None)).await.unwrap();
+    live.send((GenId(5), Some(lease.table), Msg::Mark(Mark::End), None)).await.unwrap();
     drop(live);
     let (mut seen, mut marks) = (vec![], vec![]);
     while let Some(ev) = events.recv().await {
@@ -198,15 +199,10 @@ async fn a_read_row_waits_until_its_writers_pass_it() {
     let (live, input) = mpsc::channel(8);
     let (mut events, _) = feed(store, &lease, &drivers, (input, false, None), _s.dir.path()).unwrap();
     assert_eq!(released(&mut events, 200).await, (vec![], false), "writer 5 may still send a cell of 1 or 2");
-    live.send((GenId(5), Some(lease.table), Msg::Mark(Mark::Advanced(Pos(vec![1]))))).await.unwrap();
-    live.send((
-        GenId(5),
-        Some(lease.table),
-        Msg::Rows { batch: with_x(&["b"], &[2], vec![None]), file: FileId(17) },
-    ))
-    .await
-    .unwrap();
-    live.send((GenId(5), Some(lease.table), Msg::Mark(Mark::End))).await.unwrap();
+    live.send((GenId(5), Some(lease.table), Msg::Mark(Mark::Advanced(Pos(vec![1]))), None)).await.unwrap();
+    let b = Msg::Rows { batch: with_x(&["b"], &[2], vec![None]), file: FileId(17) };
+    live.send((GenId(5), Some(lease.table), b, None)).await.unwrap();
+    live.send((GenId(5), Some(lease.table), Msg::Mark(Mark::End), None)).await.unwrap();
     // A NULL a writer sends (a failed call) leaves the read value; the batch goes whole.
     assert_eq!(released(&mut events, 2000).await, (vec![1, 2], true));
 }
@@ -219,8 +215,8 @@ async fn a_read_row_waits_for_a_writer_granted_after_the_reader() {
     let (mut events, _) = feed(store, &lease, &drivers, (input, false, None), _s.dir.path()).unwrap();
     assert_eq!(released(&mut events, 200).await, (vec![], false), "a live edge has a writer to come");
     let push = fg_model::wire::Push { table: lease.table, writer: GenId(5) };
-    live.send((GenId(5), Some(lease.table), Msg::Push(push))).await.unwrap();
-    live.send((GenId(5), Some(lease.table), Msg::Mark(Mark::End))).await.unwrap();
+    live.send((GenId(5), Some(lease.table), Msg::Push(push), None)).await.unwrap();
+    live.send((GenId(5), Some(lease.table), Msg::Mark(Mark::End), None)).await.unwrap();
     assert_eq!(released(&mut events, 2000).await, (vec![1, 2], true));
 }
 
@@ -233,9 +229,9 @@ async fn a_writer_far_ahead_of_a_held_read_waits_for_the_feed_to_be_read() {
     let mut sent = tokio::spawn(async move {
         for p in 3..503 {
             let rows = Msg::Rows { batch: rows(&["n"], &[p]), file: FileId(17) };
-            live.send((GenId(5), Some(lease.table), rows)).await.unwrap();
+            live.send((GenId(5), Some(lease.table), rows, None)).await.unwrap();
         }
-        live.send((GenId(5), Some(lease.table), Msg::Mark(Mark::End))).await.unwrap();
+        live.send((GenId(5), Some(lease.table), Msg::Mark(Mark::End), None)).await.unwrap();
     });
     let held = tokio::time::timeout(std::time::Duration::from_millis(300), &mut sent).await;
     assert!(held.is_err(), "the writer is held back");
@@ -276,10 +272,10 @@ async fn every_live_side_of_a_join_waits_for_its_cells() {
     let (live, input) = mpsc::channel(8);
     let (mut events, _) = feed(store, &lease, &drivers, (input, false, None), _s.dir.path()).unwrap();
     let cell = |x| Msg::Rows { batch: with_x(&["b"], &[2], vec![Some(x)]), file: FileId(40) };
-    live.send((GenId(6), Some(s), cell(200))).await.unwrap();
-    live.send((GenId(6), Some(s), Msg::Mark(Mark::End))).await.unwrap();
-    live.send((GenId(5), Some(t), cell(100))).await.unwrap();
-    live.send((GenId(5), Some(t), Msg::Mark(Mark::End))).await.unwrap();
+    live.send((GenId(6), Some(s), cell(200), None)).await.unwrap();
+    live.send((GenId(6), Some(s), Msg::Mark(Mark::End), None)).await.unwrap();
+    live.send((GenId(5), Some(t), cell(100), None)).await.unwrap();
+    live.send((GenId(5), Some(t), Msg::Mark(Mark::End), None)).await.unwrap();
     let (mut seen, mut ends) = (vec![], 0);
     while ends < 2 {
         let ev = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
@@ -312,8 +308,8 @@ async fn a_read_row_takes_a_cell_its_writer_found_in_a_cache_run() {
     let (mut events, _) = feed(store, &lease, &drivers, (input, false, None), _s.dir.path()).unwrap();
     // The writer sends no row for 2: its cell was a hit, named by the notice.
     let hits = fg_model::wire::Hits { column: "x".into(), run: Box::new(run), rows: vec![(Pos(vec![2]), 0)] };
-    live.send((GenId(5), Some(lease.table), Msg::Mark(Mark::Hits(hits)))).await.unwrap();
-    live.send((GenId(5), Some(lease.table), Msg::Mark(Mark::End))).await.unwrap();
+    live.send((GenId(5), Some(lease.table), Msg::Mark(Mark::Hits(hits)), None)).await.unwrap();
+    live.send((GenId(5), Some(lease.table), Msg::Mark(Mark::End), None)).await.unwrap();
     let mut seen = vec![];
     loop {
         let ev = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await.unwrap();
@@ -336,10 +332,11 @@ async fn a_writer_voiding_read_rows_sends_them_again_after_its_void() {
     let (mut events, _) = feed(store, &lease, &drivers, (input, false, None), _s.dir.path()).unwrap();
     // Writer 5 re-copies its rows: it voids 1 and 2 (read committed), then sends them anew.
     let void = fg_model::ids::PosRange { lo: Pos(vec![1]), hi: Some(Pos(vec![3])) };
-    live.send((GenId(5), Some(lease.table), Msg::Void(vec![void]))).await.unwrap();
+    live.send((GenId(5), Some(lease.table), Msg::Void(vec![void]), None)).await.unwrap();
     let again = with_x(&["a", "b"], &[1, 2], vec![Some(10), Some(20)]);
-    live.send((GenId(5), Some(lease.table), Msg::Rows { batch: again, file: FileId(17) })).await.unwrap();
-    live.send((GenId(5), Some(lease.table), Msg::Mark(Mark::End))).await.unwrap();
+    let again = Msg::Rows { batch: again, file: FileId(17) };
+    live.send((GenId(5), Some(lease.table), again, None)).await.unwrap();
+    live.send((GenId(5), Some(lease.table), Msg::Mark(Mark::End), None)).await.unwrap();
     let mut seen = vec![];
     while let Some(ev) = events.recv().await {
         match ev.unwrap().msg {

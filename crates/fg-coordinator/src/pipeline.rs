@@ -24,6 +24,7 @@ use tokio::sync::{OwnedMutexGuard, watch};
 const DEPTH: usize = 2;
 
 /// One table's chain of rounds in flight.
+#[derive(Default)]
 struct Link {
     /// The newest staged round's heads, its parts' `_id` sides, the rows they delete, and the
     /// schemas of its files: what the next round builds on and validates against.
@@ -106,30 +107,13 @@ impl Links {
     pub fn staged(&self, staged: Staged<'_>, guards: &mut BTreeMap<TableId, OwnedMutexGuard<()>>) {
         let mut links = self.0.lock().unwrap();
         // A table the round locked itself starts a chain; one locked below it (`fg.errors`) does not.
-        let next: Vec<_> = staged
-            .next
-            .into_iter()
-            .filter(|(t, _)| guards.contains_key(t) || links.contains_key(t))
-            .collect();
+        let next = staged.next.into_iter().filter(|(t, _)| guards.contains_key(t) || links.contains_key(t));
+        let next: Vec<_> = next.collect();
         for (t, base) in next {
-            let link = links.entry(t).or_insert_with(|| Link {
-                base: None,
-                sides: vec![],
-                gone: BTreeSet::new(),
-                schemas: vec![],
-                issued: 1,
-                finished: BTreeSet::new(),
-                through: watch::channel(0).0,
-                failed: None,
-                closed: false,
-                _lock: guards.remove(&t),
-            });
-            let parts: Vec<_> = staged
-                .kept
-                .iter()
-                .filter(|(id, _)| id.1 == t)
-                .flat_map(|(id, ps)| ps.iter().map(move |p| (id, p)))
-                .collect();
+            let new = || Link { issued: 1, _lock: guards.remove(&t), ..Default::default() };
+            let link = links.entry(t).or_insert_with(new);
+            let mine = staged.kept.iter().filter(|(id, _)| id.1 == t);
+            let parts: Vec<_> = mine.flat_map(|(id, ps)| ps.iter().map(move |p| (id, p))).collect();
             link.sides = parts.iter().map(|(id, p)| ((staged.job)(id), p.ids.clone())).collect();
             let voids = parts.iter().flat_map(|(_, p)| &p.part.voids);
             let voids = voids.flat_map(|(f, rows)| rows.iter().map(|r| RowAddr::new(*f, *r)));
@@ -158,10 +142,8 @@ impl Links {
             let Some(mut through) = self.0.lock().unwrap().get(&t).map(|l| l.through.subscribe()) else {
                 continue;
             };
-            through
-                .wait_for(|done| *done >= k)
-                .await
-                .map_err(|_| Error::Failed("round chain closed".into()))?;
+            let closed = |_| Error::Failed("round chain closed".into());
+            through.wait_for(|done| *done >= k).await.map_err(closed)?;
             if self.0.lock().unwrap().get(&t).is_some_and(|l| l.failed.is_some_and(|f| f < k)) {
                 return Err(Error::Transient(format!("the round before it on table {} failed", t.0)));
             }
