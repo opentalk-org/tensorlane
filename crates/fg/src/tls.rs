@@ -54,7 +54,7 @@ impl Ca {
         let read = |p: &PathBuf| std::fs::read(p).map_err(io);
         let (ca, cert, key) = (read(&ca_pem)?, read(&cert_pem)?, read(&key_pem)?);
         let chain = [&cert[..], &ca[..]].concat();
-        let tls = Tls { ca, cert: chain, key, stripes: 4, remote: true, token: None };
+        let tls = Tls { ca, cert: chain, key, remote: true, token: None };
         Ok(Ca { dir: dir.to_owned(), tls })
     }
 
@@ -128,7 +128,7 @@ impl Identity {
     /// trusting the cluster's CA.
     pub(crate) fn tls(&self, ca: Vec<u8>) -> Tls {
         let (cert, key) = (self.cert.clone().into_bytes(), self.key.clone().into_bytes());
-        Tls { ca, cert, key, stripes: 4, remote: true, token: None }
+        Tls { ca, cert, key, remote: true, token: None }
     }
 }
 

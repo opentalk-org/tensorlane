@@ -3,8 +3,10 @@ dials, and the TCP+TLS Link of a cluster client at 150 ms (netem) against raw TC
 
 import json
 import os
+import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -65,6 +67,28 @@ def test_shared_memory_link_reaches_memcpy_floor(tmp_path, monkeypatch):
     assert pct >= 80
 
 
+def fetch_floor(n: int) -> float:
+    """Raw TCP request/response: one byte asks, `n` bytes answer, timed at the receiver (best of 3
+    on one warm connection, as the Link's gets reuse their link)."""
+    server, payload = socket.create_server(("127.0.0.1", 0)), bytes(n)
+
+    def serve():
+        conn = server.accept()[0]
+        while conn.recv(1):
+            conn.sendall(payload)
+
+    threading.Thread(target=serve, daemon=True).start()
+    c, buf = socket.create_connection(server.getsockname()), bytearray(4 * MiB)
+
+    def once():
+        c.sendall(b"x")
+        got = 0
+        while got < n:
+            got += c.recv_into(buf)
+
+    return timed(once, repeat=3)
+
+
 def netem(home: str) -> dict:
     """Runs inside `unshare -rn` (root in a user and network namespace): a cluster on its own `lo`,
     then per loss rate a cluster client's read of 16 MiB and raw TCP of the same bytes, both
@@ -81,8 +105,9 @@ def netem(home: str) -> dict:
             tc = f"tc qdisc replace dev lo root netem delay {int(RTT * 500)}ms loss {loss}"
             subprocess.run(tc.split(), check=True)
             q = fg.project(c.name, cluster=c.clients)
-            out[loss] = {"link": timed(lambda q=q: q.get(q.table("t").b), repeat=2)}
+            out[loss] = {"link": timed(lambda q=q: q.get(q.table("t").b), repeat=3)}
             out[loss]["tcp"] = RTT + len(data) / tcp_floor(discard(), n=len(data))  # + the request
+            out[loss]["fetch"] = fetch_floor(len(data))  # receiver-timed, a note only
             subprocess.run(["tc", "qdisc", "del", "dev", "lo", "root"], check=True)
     finally:
         c.close()

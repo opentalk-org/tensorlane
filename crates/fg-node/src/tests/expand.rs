@@ -41,6 +41,16 @@ fn one_to_n_retry_reconciles_from_first_mismatch() {
 /// A worker yielding `x × scale` records `{v: i}` per parent (row of a call) in batches of `per`;
 /// it fails a parent's first attempt after one batch when `x` is 2. Counts its calls.
 async fn expander(per: usize, scale: usize) -> (Link, Arc<std::sync::atomic::AtomicUsize>) {
+    expander_of(per, scale, false).await
+}
+
+/// `expander`; `together` sends a call's yields in one `Yield`, each tagged with its parent (as
+/// the Python worker does), the ones before a failure first.
+async fn expander_of(
+    per: usize,
+    scale: usize,
+    together: bool,
+) -> (Link, Arc<std::sync::atomic::AtomicUsize>) {
     let (node, w) = pair(Carrier::Mem(Faults::default())).await.unwrap();
     let tried = Arc::new(std::sync::Mutex::new(0));
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -52,17 +62,35 @@ async fn expander(per: usize, scale: usize) -> (Link, Arc<std::sync::atomic::Ato
                 let Ok(Some(Msg::Call(c))) = s.recv().await else { return };
                 calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let xs = c.args.column(0).as_primitive::<arrow_array::types::Int64Type>().values().to_vec();
+                let mut held: Vec<(u32, i64)> = vec![];
+                let flush = |held: &mut Vec<(u32, i64)>| {
+                    let (rows, vs): (Vec<u32>, Vec<i64>) = std::mem::take(held).into_iter().unzip();
+                    let (row, v): (u32, ArrayRef) = (rows[0], Arc::new(Int64Array::from(vs)));
+                    let tag: ArrayRef = Arc::new(arrow_array::UInt32Array::from(rows));
+                    let body = RecordBatch::try_from_iter([("v", v), ("__fg_row", tag)]).unwrap();
+                    Msg::Yield(Yield { row, read: vec![], body })
+                };
                 for (row, x) in xs.into_iter().enumerate().map(|(r, x)| (r as u32, x as usize)) {
                     for (i, start) in (0..x * scale).step_by(per).enumerate() {
                         if x == 2 && i == 1 && std::mem::replace(&mut *tried.lock().unwrap(), 1) == 0 {
                             let (type_name, message, traceback) = ("E".into(), "".into(), "".into());
+                            if !held.is_empty() {
+                                s.send(flush(&mut held)).await.unwrap();
+                            }
                             return drop(s.send(Msg::Error { type_name, message, traceback }).await);
                         }
                         let end = (start + per).min(x * scale) as i64;
+                        if together {
+                            held.extend((start as i64..end).map(|v| (row, v)));
+                            continue;
+                        }
                         let v: ArrayRef = Arc::new(Int64Array::from_iter_values(start as i64..end));
                         let body = RecordBatch::try_from_iter([("v", v)]).unwrap();
                         s.send(Msg::Yield(Yield { row, read: vec![], body })).await.unwrap();
                     }
+                }
+                if !held.is_empty() {
+                    s.send(flush(&mut held)).await.unwrap();
                 }
                 drop(s.send(Msg::Mark(Mark::End)).await);
             });
@@ -222,7 +250,8 @@ async fn small_parents_share_one_fragment_and_each_is_done_after_it_lands() {
 
 #[tokio::test]
 async fn many_parents_share_calls_and_each_keeps_its_children_order_and_retry() {
-    // 2,000 small parents: parent i has i % 3 children; the first with 2 fails after one.
+    // 2,000 small parents: parent i has i % 3 children; the first with 2 fails after one. A call
+    // sends its parents' children together, each tagged with its parent.
     let n = 2000;
     let (st, input) = crate::cell::tests::rows(&(1..=n).map(|i| (5, i as u32, i)).collect::<Vec<_>>());
     let x: ArrayRef = Arc::new(Int64Array::from_iter_values((1..=n).map(|i| i % 3)));
@@ -241,7 +270,7 @@ async fn many_parents_share_calls_and_each_keeps_its_children_order_and_retry() 
     op.exec.retries = 2;
     let spec =
         Spec { name: "_o".into(), op, params, constants: vec![], id_field, over: TableId(1), rank: None };
-    let (worker, calls) = expander(1, 1).await;
+    let (worker, calls) = expander_of(1, 1, true).await;
     let expand = Expand::new(spec, (Slots::over(vec![worker]), 8), None, fresh());
     let ((sink, coordinator, mut downstream, (outbox, _node)), (events, feed)) =
         (sink(store()).await, mpsc::channel(8));

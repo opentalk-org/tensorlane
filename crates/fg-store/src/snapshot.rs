@@ -142,11 +142,14 @@ pub async fn snapshot(cat: &Catalog, store: &Store, seq: u64) -> Result<()> {
     if advance(store, seq).await? && seq > 1 {
         let _ = store.delete(vec![snapshot_path(seq - 1)]).await; // the head no longer needs it
     }
+    if counter(cat, "pruned").await? >= covered {
+        return Ok(()); // no edit was logged since the last prune: nothing to list
+    }
     let old: Vec<Path> = listed(store).await?.into_iter().filter(|r| r.0 < covered).map(|r| r.1).collect();
     if !old.is_empty() {
         store.delete(old).await?; // the head holds them
     }
-    Ok(())
+    raise(cat, "pruned", covered).await
 }
 
 /// Edit object `round` of the log: catalog edits no table manifest records.

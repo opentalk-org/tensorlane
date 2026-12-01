@@ -12,7 +12,8 @@ then a `Call` or `ActorCall`s. The reply, ending with `Stats` and `Mark::End`, o
 - a non-generator with stream parameters: `Return{row}` per argument row;
 - a generator: `Yield{row, read}` batches of consecutive records of one type (schema metadata `fg.type`,
   K13), and after a yield of the `resume=` type `Checkpoint{row, read}` with its codec bytes
-  (`read`: rows consumed in each stream's current pass, `Call.streams` order); then
+  (`read`: rows consumed in each stream's current pass, plus one once its end was read, in
+  `Call.streams` order); then
   `Return{row}` when it returns a value;
 - an actor call: `Return{row: 0}` with its reply, `Checkpoint` for a `resume=`-type reply, `Stats`.
 A stream parameter's `iter()` sends `Pass{param}` and reads `Input{param, pass, end}`. Blob
@@ -28,7 +29,6 @@ fds 1 and 2 so the node can attribute captured output.
 import asyncio
 import contextlib
 import contextvars
-import dataclasses
 import functools
 import importlib
 import importlib.abc
@@ -43,24 +43,20 @@ import traceback
 import types
 import typing
 
-import pyarrow as pa
-
-from fieldgraph import bind, blob, codec, tensor
+from fieldgraph import bind, blob, tensor
 from fieldgraph.bind import Op
 from fieldgraph.link import (
-    CHUNK,
     END,
     Finished,
     Inbox,
     Stream,
-    link_seed,
+    Yields,
+    checkpoint,
     native,
     seed_all,
-    state_bytes,
     state_value,
 )
 
-HELD_S = 0.05  # the longest a yield waits for more of its batch
 _TMPDIR: contextvars.ContextVar[str | None] = contextvars.ContextVar("fg_tmpdir", default=None)
 _gettempdir = tempfile.gettempdir
 
@@ -105,46 +101,6 @@ def _resume_type(o: Op):
     union = typing.get_origin(hint) in (typing.Union, types.UnionType)  # `T | None`: the state is a T
     args = typing.get_args(hint) if union else (hint,)
     return tuple(typing.get_origin(a) or a for a in args if a is not type(None))
-
-
-class _Yields:
-    """A generator's yields for one argument row, sent in batches of consecutive records of one
-    type, flushed before each checkpoint, before a stream waits for input, and at the next yield
-    once the first was held `HELD_S` (a slow source's rows reach live readers one yield late)."""
-
-    def __init__(self, inbox: Inbox, row: int, resume, call_key: str):
-        self.inbox, self.row, self.resume, self.call_key = inbox, row, resume, call_key
-        self.kind, self.items, self.since = None, [], 0.0
-
-    def __call__(self, v) -> None:
-        held = time.monotonic() - self.since > HELD_S
-        if self.items and (type(v) is not self.kind or len(self.items) >= CHUNK or held):
-            self.flush()
-        self.since = self.since if self.items else time.monotonic()
-        self.kind = type(v)
-        self.items.append(v)
-        if self.resume is not None and isinstance(v, self.resume):
-            self.flush()
-            checkpoint(self.inbox, self.row, v, self.call_key)
-
-    def flush(self) -> None:
-        if self.items:
-            records = self.kind is dict or hasattr(self.items[0], "__dataclass_fields__")
-            columns = codec.columns(self.items) if records else {"value": self.items}
-            tag = {b"fg.type": codec.type_tag(self.kind).encode()}
-            hints = typing.get_type_hints(self.kind) if dataclasses.is_dataclass(self.kind) else {}
-            declared = {n: codec.declared(h, n) for n, h in hints.items()}  # a record's fields as typed
-            self.inbox.reply({"Yield": {"row": self.row, "read": self.inbox.read()}}, columns, tag, declared)
-            self.items = []
-
-
-def checkpoint(inbox: Inbox, row: int, state, call_key: str) -> None:
-    data = state_bytes(state)
-    inbox.send(
-        {"Checkpoint": {"row": row, "read": inbox.read()}},
-        pa.record_batch({"state": pa.array([data], pa.large_binary())}),
-    )
-    seed_all(link_seed(call_key, data))
 
 
 _PLAIN = {type(None), bool, int, float, str, bytes, list, dict, tuple}
@@ -210,14 +166,22 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
             if state is not None:
                 r[o.resume] = state_value(state)
         finished.watch(len(rows) > 1 and not (o.yields or streams))
+        yields = Yields(inbox, resume, call["call_key"])
+        inbox.waiting = yields.flush  # a live input may not come for long: never hold yields
+        if o.yields and not streams and len(rows) > 1:
+            yields.watch()
         for i, r in enumerate(rows):
             if seeds:  # a call of several rows seeds each as a call of its own
                 seed_all(seeds[i])
-            yields = _Yields(inbox, i, resume, call["call_key"])
-            inbox.waiting = yields.flush  # a live input may not come for long: never hold yields
+            yields.row = i
             if o.yields or streams:
-                value = await _invoke(fn, {**r, **streams}, yields)
-                yields.flush()
+                try:
+                    value = await _invoke(fn, {**r, **streams}, yields)
+                except BaseException:  # the parents before a failing one keep what they yielded
+                    yields.stop.set(), yields.flush()
+                    raise
+                if streams or value is not None or not o.yields:
+                    yields.flush()
                 if value is not None or not o.yields:
                     inbox.reply({"Return": {"row": i}}, {"value": [value]})
                 continue
@@ -229,6 +193,7 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
                     raise
                 value, error = None, json.dumps(_error(e)["Error"])
             finished.add(value, error)
+        yields.stop.set(), yields.flush()
     if not (o.yields or streams):
         finished.stop.set()
         finished.send()

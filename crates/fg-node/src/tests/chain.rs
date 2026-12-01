@@ -44,7 +44,7 @@ fn an_end_counts_only_once_the_worker_read_past_its_rows() {
     let mut taken = BTreeMap::new();
     let kept = c.consume(sent, &mut taken, &[1]).unwrap();
     let ends = |l: LinkRecord| l.reads.iter().any(|r| r.end);
-    assert_eq!((kept.len(), ends(c.close(Some("s".into())).link)), (1, false), "the end is unread");
+    assert_eq!((kept.len(), ends(c.close(Some("a".repeat(64))).link)), (1, false), "the end is unread");
     assert!(
         c.consume(kept, &mut taken, &[2]).unwrap().is_empty() && ends(c.close(None).link),
         "read past it"

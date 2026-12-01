@@ -21,7 +21,6 @@ use fg_model::{Error, Result};
 use fg_store::catalog::Catalog;
 use fg_store::tables::Change;
 use fg_store::{objstore::Store, sql};
-use lance::deps::datafusion::common::config::Dialect;
 use lance::deps::datafusion::prelude::SessionContext;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -58,8 +57,9 @@ pub async fn plan(
                     names.insert(over.clone());
                 }
             }
-            (Name::View(v), Node::View { sql, .. }) => {
-                let reads = view_reads(&ctx, sql)?;
+            (Name::View(v), Node::View { sql, params }) => {
+                let params = fg_store::sql::Params::from_json(params)?;
+                let reads = fg_store::classify::view_reads(sql, &params, &ctx)?;
                 names.extend(reads.iter().cloned());
                 facts.view_reads.insert(v.clone(), reads);
             }
@@ -68,8 +68,13 @@ pub async fn plan(
     }
     let mut heads = BTreeMap::new();
     for name in names {
-        let Some(t) = catalog.table_id(&name).await? else { continue };
-        let head = catalog.head(t).await?;
+        // A view's pinned read, `table@v`: that table at version `v`.
+        let (table, pin) = name.split_once('@').map_or((&name[..], None), |(t, v)| (t, Some(v)));
+        let Some(t) = catalog.table_id(table).await? else { continue };
+        let head = match pin {
+            Some(v) => Some(fg_store::sql::version(catalog, t, table, v).await?),
+            None => catalog.head(t).await?,
+        };
         heads.insert(name.clone(), (t, head));
         for r in catalog.recipes(t).await? {
             let column = Name::Column { table: name.clone(), column: r.column_name.clone() };
@@ -99,16 +104,6 @@ pub async fn plan(
     fg_logic::shape::check(&graph, &selection, opts, &facts)?;
     crate::options::keep(catalog, &graph, &selection, opts, &facts.outputs).await?;
     Ok(Plan { graph, selection, heads, views: facts.view_reads })
-}
-
-/// The user tables a view's SQL names.
-fn view_reads(ctx: &SessionContext, sql: &str) -> Result<BTreeSet<String>> {
-    let bad = |e: &dyn std::fmt::Display| Error::Invalid(format!("view {sql:?}: {e}"));
-    let state = ctx.state();
-    let statement = state.sql_to_statement(sql, &Dialect::Generic).map_err(|e| bad(&e))?;
-    let tables = state.resolve_table_references(&statement).map_err(|e| bad(&e))?;
-    let user = tables.iter().filter(|t| t.schema().is_none_or(|s| s != "fg"));
-    Ok(user.map(|t| t.table().to_owned()).collect())
 }
 
 /// Head and stored schema per table.

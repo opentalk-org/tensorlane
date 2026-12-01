@@ -248,8 +248,8 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `value_keys_ignore_encoding_layout_and_chunking` — each golden argument column, as IPC streams in several encodings (string, large and view types, dictionaries, list layouts) and chunkings, and sliced past its first row, keys to the vector `python/tests` also checks; nested lists, structs and maps are keyed, map entries in any order.
 - `recipe_keys_cover_the_argument_binding` — another column, swapped arguments or a field path is another recipe; no binding keeps the golden key.
 
-`crates/fg-logic/src/tests/refuse.rs` — **111 lines**
-- `core_refusal_rules` — table: changed upstream code, a producer with no recorded code, a missing computed input, an unread listed editable table, two ops with one name, a diamond through an unlisted step, a column waiting on a value from its own table.
+`crates/fg-logic/src/tests/refuse.rs` — **122 lines**
+- `core_refusal_rules` — table: changed upstream code, a producer with no recorded code, a missing computed input, an unread listed editable table, two ops with one name, a diamond through an unlisted step, a column waiting on a value from its own table, an unnamed expansion named by its op.
 - `plan_error_texts_are_golden` — every `PlanError` text equals `testdata/plan_errors.txt`; later MVPs add lines only.
 
 `crates/fg-logic/src/tests/order.rs` — **190 lines**
@@ -499,7 +499,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 ### MVP 2 · Integration, Rust — 328 lines, 10 tests
 
 `crates/fg-link/tests/tcp.rs` — **119 lines**
-- `striped_tls_stream_loses_nothing_when_its_end_arrives_first` — a 64-socket stripe with the end frame on a fast socket delivers every row.
+- `tls_stream_loses_nothing_when_its_end_arrives_first` — a TLS link whose sender closes right after 20,000 rows delivers every row.
 - `dial_falls_back_to_relay` — with the direct route blocked, the stream goes through the coordinator relay with the same semantics.
 - `peer_token_is_the_certificate_else_the_hello` — the listener's peer token is the client certificate's CN, else the `FG_TOKEN` the hello carries, else none.
 
@@ -521,8 +521,7 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `fence_cascades_only_through_block_producers` (§4 #7) — a `[block, i]` consumer with a dep beyond the frontier is fenced; a consumer of a re-addressable producer is not.
 - `cascade_is_the_least_fixed_point` — chained gens are fenced exactly to closure.
 
-`crates/fg-link/src/tests/carrier_tcp.rs` — **60 lines**
-- `stripes_reassemble_in_order` — up to 64 sockets with random scheduling deliver in seq order.
+`crates/fg-link/src/tests/carrier_tcp.rs` — **21 lines**
 - `socket_options_follow_link_kind` — loopback 2/2/4 with a 10 s user timeout, remote 10/5/4 with 30 s.
 
 `crates/fg-store/src/tests/auth.rs` — **68 lines**
@@ -571,7 +570,8 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `stages_follow_what_they_read` — a lease's column stages are ordered so each runs after the stages it reads; kept op keys are accepted.
 - `a_stage_is_covered_only_while_what_it_read_is_current` — a stage's coverage of a fragment holds while its `files_read` equals what it reads now (`keep::reads`) and no stage it reads reruns there.
 
-`crates/fg-node/src/tests/chain.rs` — **70 lines**
+`crates/fg-node/src/tests/chain.rs` — **69 lines**
+- `an_end_counts_only_once_the_worker_read_past_its_rows` — a checkpoint right after the last row leaves the input's end to the next link.
 - `workers_read_column_values_and_table_records` — a column stream sends its values as `value`; a table stream its records without `_pos`, `__fg_*` and `_rowaddr`.
 
 `crates/fg-node/src/tests/feed.rs` — **407 lines**
@@ -799,6 +799,7 @@ Scope: chunked 1→N; sources; streams as link chains (rerun, continue, restart 
 
 `crates/fg-node/src/tests/pass.rs` — **106 lines** (what a Range call reads again)
 - `unreported_live_rows_keep_only_their_hashes` — rows sent to the worker and not yet reported read keep only a copy of their `_pos` and `__fg_h`, never the decoded rows they slice, so live rows within the hold are never read from the store.
+- `a_small_value_rides_its_record_with_no_blob` — a reduce's value of at most 4 KiB of IPC is held in its record (`ValueAt::Inline`); no blob is put.
 
 `crates/fg-node/src/tests/range.rs` — **349 lines**
 - `several_yields_before_each_checkpoint_close_one_link_per_checkpoint`, `an_edit_of_a_row_the_open_link_read_restarts_the_call_with_the_edited_row` (the edit's rows in their own column order), `a_failed_rank_ends_its_lease_instead_of_retrying_in_its_process`.

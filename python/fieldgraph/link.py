@@ -11,6 +11,7 @@ the legacy `numpy.random` global (seed mod 2³²) and `torch`, each only once im
 imported later is seeded at import.
 """
 
+import dataclasses
 import functools
 import importlib.abc
 import json
@@ -18,6 +19,8 @@ import random
 import sys
 import tempfile
 import threading
+import time
+import typing
 
 import blake3
 import pyarrow as pa
@@ -287,3 +290,60 @@ class Finished:
                 out |= {"__fg_error": failed} if any(failed) else {}
                 self.inbox.reply("Batch", out, declared={"value": self.returns})
             self.sent = max(end, 1)
+
+
+HELD_S = 0.05  # the longest a yield waits for more of its batch
+
+
+class Yields:
+    """A generator's yields over the rows (parents) of its call, sent in batches of consecutive
+    records of one type, each tagged with its parent (`__fg_row`) when a batch holds several:
+    flushed before each checkpoint, before a stream waits for input, at the next yield once the
+    first was held `HELD_S` and, while `watch`ed, every `QUICK` (the node sees which parent runs)."""
+
+    def __init__(self, inbox: Inbox, resume, call_key: str):
+        self.inbox, self.row, self.resume, self.call_key = inbox, 0, resume, call_key
+        self.kind, self.items, self.rows, self.since = None, [], [], 0.0
+        self.lock, self.stop = threading.RLock(), threading.Event()
+
+    def watch(self) -> None:
+        def run() -> None:
+            while not self.stop.wait(QUICK):
+                self.flush()
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def __call__(self, v) -> None:
+        with self.lock:
+            held = time.monotonic() - self.since > HELD_S
+            if self.items and (type(v) is not self.kind or len(self.items) >= CHUNK or held):
+                self.flush()
+            self.since = self.since if self.items else time.monotonic()
+            self.kind = type(v)
+            self.items.append(v), self.rows.append(self.row)
+            if self.resume is not None and isinstance(v, self.resume):
+                self.flush()
+                checkpoint(self.inbox, self.row, v, self.call_key)
+
+    def flush(self) -> None:
+        with self.lock:
+            if not self.items:
+                return
+            records = self.kind is dict or hasattr(self.items[0], "__dataclass_fields__")
+            columns = codec.columns(self.items) if records else {"value": self.items}
+            columns |= {"__fg_row": self.rows} if self.rows[0] != self.rows[-1] else {}
+            tag = {b"fg.type": codec.type_tag(self.kind).encode()}
+            hints = typing.get_type_hints(self.kind) if dataclasses.is_dataclass(self.kind) else {}
+            declared = {n: codec.declared(h, n) for n, h in hints.items()}  # a record's fields as typed
+            meta = {"Yield": {"row": self.rows[0], "read": self.inbox.read()}}
+            self.inbox.reply(meta, columns, tag, declared)
+            self.items, self.rows = [], []
+
+
+def checkpoint(inbox: Inbox, row: int, state, call_key: str) -> None:
+    data = state_bytes(state)
+    inbox.send(
+        {"Checkpoint": {"row": row, "read": inbox.read()}},
+        pa.record_batch({"state": pa.array([data], pa.large_binary())}),
+    )
+    seed_all(link_seed(call_key, data))

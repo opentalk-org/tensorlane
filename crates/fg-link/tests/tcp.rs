@@ -1,4 +1,4 @@
-//! Links over TCP+TLS: striped streams lose nothing, and a blocked route falls back to the
+//! Links over TCP+TLS: streams lose nothing, and a blocked route falls back to the
 //! coordinator relay.
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, cast::AsArray, types::Int64Type};
@@ -8,7 +8,7 @@ use rcgen::{CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
 use std::sync::Arc;
 
 /// A CA, and certificates it signs for the listener (127.0.0.1) and for a client named `token`.
-fn tls(stripes: u8) -> (Tls, Tls) {
+fn tls() -> (Tls, Tls) {
     let mut ca = CertificateParams::new(vec![]).unwrap();
     ca.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let ca = CertifiedIssuer::self_signed(ca, KeyPair::generate().unwrap()).unwrap();
@@ -21,8 +21,8 @@ fn tls(stripes: u8) -> (Tls, Tls) {
     };
     let ((cert, key), (ccert, ckey)) = (issue("127.0.0.1", "server"), issue("client", "token"));
     let ca = ca.pem().into_bytes();
-    let server = Tls { ca: ca.clone(), cert, key, stripes, remote: false, token: None };
-    (server, Tls { ca, cert: ccert, key: ckey, stripes, remote: false, token: None })
+    let server = Tls { ca: ca.clone(), cert, key, remote: false, token: None };
+    (server, Tls { ca, cert: ccert, key: ckey, remote: false, token: None })
 }
 
 fn batch(values: impl IntoIterator<Item = i64>) -> Msg {
@@ -39,8 +39,8 @@ async fn values(s: &Stream) -> Vec<i64> {
 }
 
 /// A dialed link and the listener's end of it.
-async fn connect(stripes: u8) -> (Link, Link) {
-    let (server, client) = tls(stripes);
+async fn connect() -> (Link, Link) {
+    let (server, client) = tls();
     let listener = Listener::bind_tcp("127.0.0.1:0", server).await.unwrap();
     let addr = listener.addr();
     let (dialed, accepted) = tokio::join!(Link::dial_tcp(&addr, client), listener.accept());
@@ -48,8 +48,8 @@ async fn connect(stripes: u8) -> (Link, Link) {
 }
 
 #[tokio::test]
-async fn striped_tls_stream_loses_nothing_when_its_end_arrives_first() {
-    let (a, b) = connect(64).await;
+async fn tls_stream_loses_nothing_when_its_end_arrives_first() {
+    let (a, b) = connect().await;
     assert_eq!(b.peer().token.as_deref(), Some("token"), "the client certificate names the peer");
     let tx = a.open("edge/t").await.unwrap();
     let rows = 0..20_000;
@@ -70,8 +70,8 @@ async fn dial_falls_back_to_relay() {
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = closed.local_addr().unwrap().to_string();
     drop(closed);
-    assert!(Link::dial_tcp(&addr, tls(1).1).await.is_err(), "no direct route");
-    let ((client, coord_c), (coord_n, node)) = tokio::join!(connect(2), connect(2));
+    assert!(Link::dial_tcp(&addr, tls().1).await.is_err(), "no direct route");
+    let ((client, coord_c), (coord_n, node)) = tokio::join!(connect(), connect());
     let tx = client.open("actor/a/1").await.unwrap();
     let relayed = async {
         let from_client = coord_c.accept().await.unwrap();
@@ -99,7 +99,7 @@ async fn dial_falls_back_to_relay() {
 
 #[tokio::test]
 async fn peer_token_is_the_certificate_else_the_hello() {
-    let (server, client) = tls(2);
+    let (server, client) = tls();
     let listener = Listener::bind_tcp("127.0.0.1:0", server).await.unwrap();
     let addr = listener.addr();
     let bare = Tls { cert: vec![], key: vec![], ..client.clone() };

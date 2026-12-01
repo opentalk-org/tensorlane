@@ -320,7 +320,8 @@ impl Shared {
                     let op = facts::ops(submit, record.id).into_iter().find(|o| o.op_key == *op_key);
                     self.define(t, column, (*op_key, *recipe), args, record.id, op).await?;
                     let head = self.catalog.head(t).await?; // same rows; its manifest is held
-                    heads.iter_mut().filter(|h| h.1 == t && h.2.is_some()).for_each(|h| h.2 = head);
+                    let at = heads.iter_mut().filter(|h| h.1 == t && !h.0.contains('@')); // not a pin
+                    at.for_each(|h| h.2 = h.2.and(head));
                 }
             }
         }

@@ -118,7 +118,7 @@ pub fn check(g: &GraphSpec, sel: &Selection, facts: &Facts) -> Result<(), PlanEr
                 continue;
             };
             if live.contains(table.as_str()) && reads.contains(table.as_str()) {
-                let (consumer, table, via) = (label(name), table.clone(), label(via));
+                let (consumer, table, via) = (label(g, name), table.clone(), label(g, via));
                 return Err(PlanError::Diamond { consumer, table, via });
             }
         }
@@ -131,13 +131,13 @@ pub fn check(g: &GraphSpec, sel: &Selection, facts: &Facts) -> Result<(), PlanEr
         match facts.columns.get(&(table.clone(), column.clone())) {
             Some(Recorded::Computed(k)) if *k == op.op_key => {}
             Some(Recorded::Sampled(k)) if *k == op.op_key => {
-                return Err(PlanError::Sampled { column: label(name) });
+                return Err(PlanError::Sampled { column: label(g, name) });
             }
             Some(Recorded::Computed(_) | Recorded::Sampled(_)) => {
-                return Err(PlanError::ChangedUpstream { column: label(name), op: op.name.clone() });
+                return Err(PlanError::ChangedUpstream { column: label(g, name), op: op.name.clone() });
             }
             _ => {
-                return Err(PlanError::NoRecordedCode { column: label(name) });
+                return Err(PlanError::NoRecordedCode { column: label(g, name) });
             }
         }
     }
@@ -166,7 +166,7 @@ fn arg_rule(
             let produced =
                 sel.run.iter().any(|n| n.table() == Some(table) && !matches!(n, Name::Column { .. }));
             if !defined && !produced && !facts.columns.contains_key(&(table.into(), c.clone())) {
-                return Err(PlanError::MissingInput { column: format!("{table}.{c}"), by: label(name) });
+                return Err(PlanError::MissingInput { column: format!("{table}.{c}"), by: label(g, name) });
             }
         }
         Param::Value { value: v, .. } => {
@@ -174,7 +174,7 @@ fn arg_rule(
             let own =
                 matches!(g.nodes.get(&value), Some(n @ Node::Value { .. }) if n.streams().contains(&table));
             if own && sel.run.contains(&value) {
-                let (column, value, table) = (label(name), v.clone(), table.into());
+                let (column, value, table) = (label(g, name), v.clone(), table.into());
                 return Err(PlanError::WaitsOnOwnTable { column, value, table });
             }
         }
@@ -194,11 +194,18 @@ fn tables_read<'a>(g: &'a GraphSpec, name: &'a Name, facts: &'a Facts) -> BTreeS
 }
 
 /// `table.column`, or the name of a table or value.
-fn label(name: &Name) -> String {
-    match name {
-        Name::Column { table, column } => format!("{table}.{column}"),
-        Name::Writer { table, .. } | Name::View(table) | Name::Value(table) => table.clone(),
-        Name::Rows(table) | Name::Actor(table) => table.clone(),
+/// How an error names `name`: an unnamed node (`_…`, an op's output no table names) by its op.
+fn label(g: &GraphSpec, name: &Name) -> String {
+    match (name, g.nodes.get(name)) {
+        (
+            Name::Rows(t) | Name::Actor(t) | Name::Value(t),
+            Some(Node::Rows { op, .. } | Node::Actor { op, .. } | Node::Value { op, .. }),
+        ) if t.starts_with('_') => {
+            format!("op {}", op.name)
+        }
+        (Name::Column { table, column }, _) => format!("{table}.{column}"),
+        (Name::Writer { table, .. } | Name::View(table) | Name::Value(table), _) => table.clone(),
+        (Name::Rows(table) | Name::Actor(table), _) => table.clone(),
     }
 }
 

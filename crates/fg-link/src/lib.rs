@@ -125,7 +125,7 @@ impl Watch {
 
     /// Whether a stream is open on the link.
     pub fn busy(&self) -> bool {
-        self.0.upgrade().is_some_and(|core| !core.halves.lock().unwrap().open.is_empty())
+        self.0.upgrade().is_some_and(|core| !core.halves.lock().unwrap().is_empty())
     }
 
     /// Opens stream `name` to the peer, as a signal: the peer sees it in `accept`.
@@ -250,39 +250,24 @@ fn batch_bytes(msg: &Msg) -> u64 {
     msg.batch().map_or(0, |b| b.get_array_memory_size() as u64)
 }
 
-type Sink = tokio::sync::Mutex<Box<dyn AsyncWrite + Send + Unpin>>;
-
-/// Writes frames to byte streams (stripes); holding a stripe's lock across a write keeps each
-/// frame whole. Frames other than data go to stripe 0, so a stream's `Open` precedes the frames
-/// that follow it there; data goes to the first idle stripe.
+/// Writes frames to one byte stream; holding its lock across a write keeps each frame whole, and
+/// a stream's `Open` precedes its data. (Striping a link over several TCP connections held a
+/// stream's in-order data behind the slowest connection's window: ~180 RTT for 16 MiB at 150 ms.)
 pub(crate) struct Writer {
-    stripes: Vec<Sink>,
-    next: std::sync::atomic::AtomicUsize,
+    sink: tokio::sync::Mutex<Box<dyn AsyncWrite + Send + Unpin>>,
     arena: Option<Arc<Arena>>,
 }
 
 impl Writer {
-    fn new(stripes: Vec<Box<dyn AsyncWrite + Send + Unpin>>, arena: Option<Arc<Arena>>) -> Writer {
-        let stripes = stripes.into_iter().map(tokio::sync::Mutex::new).collect();
-        Writer { stripes, next: Default::default(), arena }
+    fn new(sink: Box<dyn AsyncWrite + Send + Unpin>, arena: Option<Arc<Arena>>) -> Writer {
+        Writer { sink: tokio::sync::Mutex::new(sink), arena }
     }
 
     async fn frame(&self, frame: &Frame) -> Result<()> {
         let bytes = frame.encode();
-        let mut w = self.stripes[0].lock().await;
+        let mut w = self.sink.lock().await;
         w.write_all(&bytes).await.map_err(lost)?;
         w.flush().await.map_err(lost)
-    }
-
-    /// An idle stripe, else the next in turn once it is free.
-    async fn stripe(&self) -> tokio::sync::MutexGuard<'_, Box<dyn AsyncWrite + Send + Unpin>> {
-        let n = self.stripes.len();
-        let first = self.next.fetch_add(1, Relaxed) % n;
-        let idle = (0..n).find_map(|i| self.stripes[(first + i) % n].try_lock().ok());
-        match idle {
-            Some(w) => w,
-            None => self.stripes[first].lock().await,
-        }
     }
 
     /// Sends an encoded message as a `Ref` into the arena when it fits there, else inline after
@@ -292,7 +277,7 @@ impl Writer {
             let body = Body::Ref { offset: arena.put(&e).await?, len: e.len() as u64 };
             return self.frame(&Frame::Data { stream, seq, body }).await;
         }
-        let mut w = self.stripe().await;
+        let mut w = self.sink.lock().await;
         w.write_all(&Frame::data_head(stream, seq, e.len())).await.map_err(lost)?;
         for part in e.parts() {
             w.write_all(part).await.map_err(lost)?;

@@ -16,9 +16,9 @@ use crate::publish::{Flushed, Writer};
 use crate::stamp;
 use arrow_array::{RecordBatch, UInt32Array};
 use fg_logic::ir;
-use fg_model::Result;
-use fg_model::ids::{FileId, Key, TableId};
-use fg_model::wire::{Msg, Round};
+use fg_model::ids::{FileId, Key, Pos, TableId};
+use fg_model::wire::{Hits, Mark, Msg, Round};
+use fg_model::{Error, Result};
 use futures::future::BoxFuture;
 
 use crate::flight::{Ordered, Permit};
@@ -103,9 +103,28 @@ impl Shared {
         Ok(())
     }
 
-    /// Keeps the cells and failures of one batch; returns its computed rows, and all its rows (a
-    /// value of the lease reads hits too).
-    fn release(&self, stages: Vec<Computed>) -> Result<(RecordBatch, RecordBatch)> {
+    /// Keeps the cells and failures of one batch; returns its computed rows, all its rows (a
+    /// value of the lease reads hits too), and the notices of its hits (`Mark::Hits`: a held
+    /// reader reads them from their runs, as they are never sent).
+    fn release(&self, stages: Vec<Computed>) -> Result<(RecordBatch, RecordBatch, Vec<Msg>)> {
+        let mut hits = vec![];
+        for (c, col) in stages.iter().zip(&self.columns) {
+            let pos = crate::chain::positions(&c.batch)?;
+            let mut runs: BTreeMap<FileId, Vec<(Pos, u32)>> = BTreeMap::new();
+            for (r, _, failed, at) in &c.cells {
+                if let (Some(at), false) = (at, failed) {
+                    runs.entry(at.file).or_default().push((pos[*r].clone(), at.row));
+                }
+            }
+            for (file, rows) in runs {
+                let run = col
+                    .hits
+                    .run(file)
+                    .cloned()
+                    .ok_or_else(|| Error::Corrupt(format!("hit in unknown run c{}", file.0)))?;
+                hits.push(Msg::Mark(Mark::Hits(Hits { column: col.stage.column.clone(), run, rows })));
+            }
+        }
         let mut computed: Vec<u32> = vec![];
         for (i, c) in stages.iter().enumerate() {
             self.cells(i, c)?;
@@ -123,7 +142,7 @@ impl Shared {
             true => batch.clone(),
             false => take_record_batch(batch, &UInt32Array::from(computed))?,
         };
-        Ok((computed, batch.clone()))
+        Ok((computed, batch.clone(), hits))
     }
 }
 
@@ -266,7 +285,7 @@ impl Driver for Cell {
                         let work = (shared.clone(), rows, (probed, Turn { roomed, sent }));
                         // Its cells commit as soon as computed; its rows go downstream in order.
                         let work = async move { work.0.release(work.0.compute(work.1, Some(work.2)).await?) };
-                        self.order.spawn(permit, work, move |(batch, all)| {
+                        self.order.spawn(permit, work, move |(batch, all, hits)| {
                             Box::pin(async move {
                                 start.inspect(|q| q.started());
                                 if let Some(s) = tee.filter(|_| all.num_rows() > 0) {
@@ -274,6 +293,9 @@ impl Driver for Cell {
                                 }
                                 if batch.num_rows() > 0 {
                                     drop(edge.send(Msg::Rows { batch, file }).await);
+                                }
+                                for notice in hits {
+                                    drop(edge.send(notice).await);
                                 }
                                 Ok(())
                             })

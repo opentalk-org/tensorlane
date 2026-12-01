@@ -4,7 +4,7 @@ import random
 import pyarrow as pa
 from test_worker_loop import serve
 
-from fieldgraph import codec, worker
+from fieldgraph import codec, link, worker
 from fieldgraph.link import END
 
 SRC = """
@@ -99,8 +99,8 @@ def test_worker_reseeds_at_each_closed_link(module):
     m = module(SRC)
     (fresh,) = serve(m, ("train", {}, *inputs([1, 2])), seed=5)
     draws = [r["draw"] for r in records(fresh) if r.get("draw") is not None]
-    state = worker.state_bytes(m.State(1))
-    seed = worker.link_seed("0" * 32, state)  # a restart after link 0 resumes its state after the reseed
+    state = link.state_bytes(m.State(1))
+    seed = link.link_seed("0" * 32, state)  # a restart after link 0 resumes its state after the reseed
     assert draws == [random.Random(5).random(), random.Random(seed).random()]
     (again,) = serve(m, ("train", {"__fg_resume": [state]}, *inputs([2])), seed=seed)
     assert [r for r in records(again) if r.get("draw")] == [{"draw": draws[1]}]

@@ -24,7 +24,7 @@ fn arg(g: &mut GraphSpec, c: &str, arg: Param) {
 
 #[test]
 fn core_refusal_rules() {
-    let cases: [(Change, &str); 10] = [
+    let cases: [(Change, &str); 11] = [
         (|_, _| {}, ""),
         (
             |_, f| _ = f.columns.insert(t("d"), Recorded::Computed(Key([9; 16]))),
@@ -64,6 +64,17 @@ fn core_refusal_rules() {
                 arg(g, "y", Param::Value { value: "v".into(), fields: vec![] });
             },
             "t.y waits on value v, which reads its own table t",
+        ),
+        (
+            |g, _| {
+                // an unnamed expansion `o = fe(t.nope)`: the error names its op, not its node `_h`
+                let params = [("p".into(), Param::Column { column: "nope".into(), fields: vec![] })].into();
+                let (constants, over, id_field) = (Key::default(), Some("t".into()), "id".into());
+                let rows = Node::Rows { op: op("fe", 6), params, constants, over, id_field, by: None };
+                g.nodes.insert(Name::Rows("_h".into()), rows);
+                g.write("o", "_h");
+            },
+            "op fe reads t.nope, which is neither",
         ),
     ];
     for (i, (change, want)) in cases.iter().enumerate() {

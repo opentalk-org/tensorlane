@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
 /// One part of the publish stream `(generation, table)`, identified by `seq` alone.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct Part {
     pub generation: GenId,
     pub table: TableId,
@@ -74,36 +74,6 @@ impl EdgeTime {
     }
 }
 
-impl Default for Part {
-    fn default() -> Part {
-        let (generation, table, seq, round, errors) = (GenId(0), TableId(0), 0, Round::Interval, vec![]);
-        let (cells, files, voids, deps, packs, chains, links, parents, values, sample, pending) =
-            Default::default();
-        let (expanded, edges, last) = (vec![], vec![], false);
-        Part {
-            generation,
-            table,
-            seq,
-            cells,
-            files,
-            voids,
-            deps,
-            round,
-            errors,
-            packs,
-            chains,
-            links,
-            parents,
-            expanded,
-            values,
-            sample,
-            pending,
-            last,
-            edges,
-        }
-    }
-}
-
 /// A written cell run `c<id>`: `column` under `op_key` on `fragment`; `value_type` is its Arrow field
 /// as JSON (metadata included) and `tail` the bytes of its key-map run.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -137,8 +107,9 @@ pub struct DataFile {
 }
 
 /// When a part wants its round.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum Round {
+    #[default]
     Interval,
     /// The writer's upload window is full, its job ended, or this is its first part (O-D4).
     Now,

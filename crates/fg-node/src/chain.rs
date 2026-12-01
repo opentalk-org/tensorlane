@@ -191,7 +191,7 @@ impl Chain {
                     if !blocked
                         && read
                             .get(input as usize)
-                            .is_none_or(|&n| n > taken.get(&input).copied().unwrap_or(0)) =>
+                            .is_none_or(|&n| n + 1 > taken.get(&input).copied().unwrap_or(0)) =>
                 {
                     self.end(input)
                 }

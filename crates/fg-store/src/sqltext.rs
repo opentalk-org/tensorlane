@@ -96,9 +96,13 @@ pub fn rewrite(sql: &str, params: &Params) -> Result<String> {
         let is_clause = at.len() == 5 && clause[..4].iter().zip(&at).all(|(k, &j)| keyword(&tokens[j], *k));
         match &tokens[i] {
             _ if is_clause => {
-                let version = match &tokens[at[4]] {
-                    Token::Number(n, _) => n.clone(),
-                    Token::SingleQuotedString(v) => v.clone(),
+                let bound = match &tokens[at[4]] {
+                    Token::Placeholder(p) => param(p.trim_start_matches(['$', '?', ':']))?,
+                    other => other.clone(),
+                };
+                let version = match bound {
+                    Token::Number(n, _) => n,
+                    Token::SingleQuotedString(v) => v,
                     other => return Err(Error::Invalid(format!("FOR VERSION AS OF {other}"))),
                 };
                 while matches!(out.last(), Some(Token::Whitespace(_))) {

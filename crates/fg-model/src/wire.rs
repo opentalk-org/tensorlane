@@ -204,36 +204,24 @@ pub struct Input {
     pub body: RecordBatch,
 }
 
-/// Body: records yielded for arg row `row`.
+/// A call's output for arg row `row`, with `read` the rows consumed so far in the current pass of
+/// each stream parameter, in `Call.streams` order. As `Yield`, the body is records yielded.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Yield {
     pub row: u32,
-    /// Rows consumed so far in the current pass of each stream parameter, in `Call.streams` order.
-    pub read: Vec<u64>,
-    #[serde(skip, default = "empty")]
-    pub body: RecordBatch,
-}
-
-/// Body: `[state: large_binary]`, the codec bytes of the state after the last yield.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
-pub struct Checkpoint {
-    pub row: u32,
-    /// As `Yield.read`, at the checkpoint: the link holds exactly these rows.
-    pub read: Vec<u64>,
-    #[serde(skip, default = "empty")]
-    pub body: RecordBatch,
-}
-
-/// Body: `[value]`, a generator's or reduce's return value.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
-pub struct Return {
-    pub row: u32,
-    /// As `Yield.read`, when the call returns; absent from a worker that does not report it.
     #[serde(default)]
     pub read: Vec<u64>,
     #[serde(skip, default = "empty")]
     pub body: RecordBatch,
 }
+
+/// Body `[state: large_binary]`: the codec bytes of the state after the last yield; the link
+/// holds exactly the rows of `read`.
+pub type Checkpoint = Yield;
+
+/// Body `[value]`: a generator's or reduce's return value; `read` is empty from a worker that
+/// does not report it.
+pub type Return = Yield;
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub struct CallStats {

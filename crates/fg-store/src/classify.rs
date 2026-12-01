@@ -121,12 +121,18 @@ pub fn classify(plan: &LogicalPlan) -> ViewClass {
     }
 }
 
-/// The user tables a view's SQL reads (`fg.*` system tables are not inputs).
-pub fn view_reads(sql: &str, ctx: &SessionContext) -> Result<BTreeSet<String>> {
+/// The user tables a view's SQL reads with `params` bound (`fg.*` system tables are not inputs); a
+/// read `FOR VERSION AS OF v` is `table@v`, `v` as written (`sqltext::rewrite`).
+pub fn view_reads(
+    sql: &str,
+    params: &crate::sqltext::Params,
+    ctx: &SessionContext,
+) -> Result<BTreeSet<String>> {
     let bad = |e: &dyn std::fmt::Display| Error::Invalid(format!("view {sql:?}: {e}"));
     let state = ctx.state();
     let dialect = state.config().options().sql_parser.dialect;
-    let statement = state.sql_to_statement(sql, &dialect).map_err(|e| bad(&e))?;
+    let text = crate::sqltext::rewrite(sql, params).map_err(|e| bad(&e))?;
+    let statement = state.sql_to_statement(&text, &dialect).map_err(|e| bad(&e))?;
     let tables = state.resolve_table_references(&statement).map_err(|e| bad(&e))?;
     let user = tables.iter().filter(|t| t.schema().is_none_or(|s| s != "fg"));
     Ok(user.map(|t| t.table().to_owned()).collect())

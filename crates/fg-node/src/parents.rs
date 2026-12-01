@@ -8,11 +8,13 @@ use crate::flight::Running;
 use crate::procs::Slots;
 use crate::stamp::{self, Chunker, Head, mismatch, records};
 use arrow_array::RecordBatch;
+use arrow_array::cast::AsArray;
 use fg_model::formats::Row;
 use fg_model::ids::{FileId, Key, Pos};
 use fg_model::wire::{Msg, ParentRecord, ParentStatus};
 use fg_model::{Error, Result};
-use lance::deps::datafusion::arrow::compute::concat_batches;
+
+use lance::deps::datafusion::arrow::compute::{cast, concat_batches};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -228,14 +230,17 @@ async fn call(
             Ok(Ok(Some(Msg::Error { type_name, message, traceback }))) => {
                 break batcher::raised(type_name, message, traceback);
             }
-            Ok(Ok(Some(Msg::Yield(y)))) if y.row as usize >= group.len() || !ours(y.row as usize) => {}
             Ok(Ok(Some(Msg::Yield(y)))) => {
-                let row = y.row as usize;
-                for p in &mut group[at..row] {
-                    p.end(spec).await?;
+                for (row, body) in by_parent(y.row as usize, y.body)? {
+                    if row >= group.len() || !ours(row) {
+                        continue;
+                    }
+                    for p in &mut group[at..row] {
+                        p.end(spec).await?;
+                    }
+                    at = at.max(row);
+                    group[row].push(spec, body).await?;
                 }
-                at = at.max(row);
-                group[row].push(spec, y.body).await?;
             }
             // A function's lists: one value per parent, in order.
             Ok(Ok(Some(Msg::Batch(b)))) if group.len() == 1 => group[0].push(spec, b).await?,
@@ -252,6 +257,27 @@ async fn call(
     ended(group);
     Ok(Some((at, fault)))
 }
+
+/// A `Yield` body's rows per parent: all `row`'s, or as its `__fg_row` column says (the yields of
+/// consecutive parents of a call, sent together).
+fn by_parent(row: usize, body: RecordBatch) -> Result<Vec<(usize, RecordBatch)>> {
+    let Some(i) = body.schema().index_of(ROW).ok() else { return Ok(vec![(row, body)]) };
+    let rows = cast(body.column(i), &arrow_schema::DataType::UInt32)?;
+    let (rows, mut body) = (rows.as_primitive::<arrow_array::types::UInt32Type>().clone(), body);
+    body.remove_column(i);
+    let mut out: Vec<(usize, RecordBatch)> = vec![];
+    let mut start = 0;
+    for j in 1..=rows.len() {
+        if j == rows.len() || rows.value(j) != rows.value(start) {
+            out.push((rows.value(start) as usize, body.slice(start, j - start)));
+            start = j;
+        }
+    }
+    Ok(out)
+}
+
+/// The column tagging each yield with its parent when a `Yield` holds several parents' yields.
+const ROW: &str = "__fg_row";
 
 /// A chunk's place in the output: first child, fragment, offset in it, rows.
 pub(crate) type Placed = (u64, FileId, u32, u32);

@@ -333,7 +333,7 @@ async fn node(m: &ArgMatches, hand: Option<String>) -> Result<()> {
                 .get_one::<String>("connect")
                 .ok_or_else(|| Error::Invalid("--connect is required".into()))?;
             let (ca, token) = (fg_link::Tls::cluster_ca()?, std::env::var("FG_TOKEN").ok());
-            (addr.clone(), fg_link::Tls { ca, cert: vec![], key: vec![], stripes: 4, remote: true, token })
+            (addr.clone(), fg_link::Tls { ca, cert: vec![], key: vec![], remote: true, token })
         }
     };
     let dir = home().join(".cache").join("fieldgraph").join("node");
@@ -354,10 +354,7 @@ async fn joined(uri: &str) -> Result<(String, fg_link::Tls)> {
     let io = |e: std::io::Error| Error::Failed(format!("{}: {e}", dir.display()));
     std::fs::create_dir_all(&dir).map_err(io)?;
     std::fs::write(dir.join("ca.pem"), &ca).map_err(io)?;
-    Ok((
-        join.addr,
-        fg_link::Tls { ca, cert: vec![], key: vec![], stripes: 4, remote: true, token: join.token },
-    ))
+    Ok((join.addr, fg_link::Tls { ca, cert: vec![], key: vec![], remote: true, token: join.token }))
 }
 
 fn home() -> PathBuf {

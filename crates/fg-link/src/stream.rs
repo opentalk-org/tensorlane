@@ -6,15 +6,12 @@
 //! stream (`STREAM_CREDIT`) and its link (`LINK_CREDIT`); the reader grants it back when the
 //! application receives the message. Credit grants and arena releases come from sync contexts
 //! (`Drop`), so they go through the link's control queue, bounded by the credit and arena they
-//! return.
-//!
-//! A striped carrier may deliver a stream's data before its `Open` (`carrier_tcp::Halves`).
+//! return. Every carrier delivers a stream's `Open` before its data.
 
-use crate::carrier_tcp::Halves;
 use crate::{Faults, LINK_CREDIT, Out, STREAM_CREDIT, lost, permits};
 use fg_model::wire::{Frame, Msg};
 use fg_model::{Error, Result};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, Weak, atomic::AtomicU64, atomic::Ordering::Relaxed};
 use tokio::sync::{Notify, Semaphore, mpsc};
 
@@ -23,7 +20,8 @@ pub(crate) struct Core {
     out: Out,
     side: u64,
     opened: AtomicU64,
-    pub(crate) halves: Mutex<Halves>,
+    /// The open streams by id.
+    pub(crate) halves: Mutex<HashMap<u64, Arc<Half>>>,
     pub(crate) credit: Semaphore,
     ctl: mpsc::UnboundedSender<Frame>,
     faults: Faults,
@@ -152,7 +150,7 @@ impl Inlet {
             }
             Event::Frame(Frame::Credit { stream, bytes }) => {
                 core.credit.add_permits(bytes as usize);
-                if let Some(half) = core.halves.lock().unwrap().open.get(&stream) {
+                if let Some(half) = core.halves.lock().unwrap().get(&stream) {
                     half.credit.add_permits(bytes as usize);
                 }
                 return;
@@ -166,14 +164,11 @@ impl Inlet {
                 unreachable!("carriers deliver data as Event::Msg and free released refs")
             }
         };
-        let mut halves = core.halves.lock().unwrap();
-        match (halves.open.get(&stream), item) {
+        let halves = core.halves.lock().unwrap();
+        match (halves.get(&stream), item) {
             (Some(half), item) => {
                 half.inbox.lock().unwrap().put(seq, item);
                 half.ready.notify_waiters();
-            }
-            (None, item) if stream & 1 != core.side && !halves.opened(stream) => {
-                halves.early.entry(stream).or_default().push((seq, item));
             }
             (None, Item::Msg(_, cost)) => core.grant(stream, cost),
             (None, Item::End(_)) => {}
@@ -186,7 +181,7 @@ impl Inlet {
             return;
         };
         core.credit.close();
-        for half in core.halves.lock().unwrap().open.values() {
+        for half in core.halves.lock().unwrap().values() {
             half.credit.close();
             half.inbox.lock().unwrap().lost = Some(reason.to_owned());
             half.ready.notify_waiters();
@@ -253,13 +248,7 @@ impl Stream {
             inbox: Mutex::default(),
             ready: Notify::new(),
         });
-        let mut halves = core.halves.lock().unwrap();
-        halves.open.insert(id, half.clone());
-        if id & 1 != core.side {
-            let mut inbox = half.inbox.lock().unwrap();
-            halves.open_peer(id).into_iter().for_each(|(seq, item)| inbox.put(seq, item));
-        }
-        drop(halves);
+        core.halves.lock().unwrap().insert(id, half.clone());
         Stream { id, name, half, core }
     }
 
@@ -375,7 +364,7 @@ impl Drop for Stream {
     /// Fails the peer's reader if this side never ended, and grants back what it never read.
     fn drop(&mut self) {
         let core = &self.core;
-        core.halves.lock().unwrap().open.remove(&self.id);
+        core.halves.lock().unwrap().remove(&self.id);
         if let Ok(Tx::Open(seq)) = self.half.tx.try_lock().as_deref() {
             let end = End::Failed("stream dropped".into());
             let _ = core.ctl.send(end.frame(self.id, *seq));

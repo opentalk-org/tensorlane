@@ -42,9 +42,14 @@ async fn classifier_table() {
         let plan = ctx.state().create_logical_plan(sql).await.unwrap();
         assert_eq!(classify(&plan), want, "{sql}");
     }
-    let reads = view_reads("SELECT * FROM t JOIN fg.jobs j ON true UNION ALL SELECT * FROM u", &ctx).unwrap();
-    assert_eq!(reads, ["t".to_owned(), "u".to_owned()].into(), "system tables are not inputs");
-    assert!(view_reads("SELEC nope", &ctx).is_err());
+    let none = crate::sqltext::Params::None;
+    let reads = view_reads("SELECT * FROM t JOIN fg.jobs j ON true UNION ALL SELECT * FROM u", &none, &ctx);
+    assert_eq!(reads.unwrap(), ["t".to_owned(), "u".to_owned()].into(), "system tables are not inputs");
+    assert!(view_reads("SELEC nope", &none, &ctx).is_err());
+    // A pinned read is its own input, `t@v`, with the version bound from the view's parameters.
+    let at = crate::sqltext::Params::from_json("[3]").unwrap();
+    let reads = view_reads("SELECT x FROM t FOR VERSION AS OF $1 JOIN u ON true", &at, &ctx).unwrap();
+    assert_eq!(reads, ["t@3".to_owned(), "u".to_owned()].into());
 }
 
 #[test]

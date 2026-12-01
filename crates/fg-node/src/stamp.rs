@@ -366,6 +366,11 @@ impl Hits {
         }
     }
 
+    /// The cache run `id`.
+    pub(crate) fn run(&self, id: FileId) -> Option<&File> {
+        self.cache.iter().find(|f| f.id == id)
+    }
+
     /// A hit's value from its cell run, and where that run holds it.
     pub(crate) async fn get(&self, store: &Store, loc: Loc) -> Result<(ArrayRef, Ref, Meta)> {
         let f = self.cache.iter().find(|f| f.id == loc.file);
