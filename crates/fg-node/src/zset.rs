@@ -140,7 +140,7 @@ pub(crate) fn carry(plan: LogicalPlan) -> Result<LogicalPlan> {
 fn bind(plan: &LogicalPlan, rows: &Bound) -> Result<LogicalPlan> {
     let swap = |node: LogicalPlan| -> datafusion::common::Result<Transformed<LogicalPlan>> {
         let LogicalPlan::TableScan(s) = node else { return Ok(Transformed::no(node)) };
-        let Some((schema, batches)) = rows.get(s.table_name.table()) else {
+        let Some((schema, batches)) = rows.get(&crate::join::named(&s.table_name)) else {
             return Ok(Transformed::no(LogicalPlan::TableScan(s)));
         };
         let source = provider_as_source(Arc::new(MemTable::try_new(schema.clone(), vec![batches.clone()])?));

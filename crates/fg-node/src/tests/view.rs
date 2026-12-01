@@ -180,6 +180,17 @@ async fn live_join_is_symmetric_and_spills() {
     assert_eq!(got, ["g,2:-1@[7, 0]", "g,4:1@[7, 0]"]);
 }
 
+/// A delta of one side finds the other's rows in its own order; they come out in `_pos` order, as a
+/// stored fragment keeps its rows.
+#[tokio::test]
+async fn a_live_join_delta_comes_out_in_pos_order() {
+    let (mut v, _s) =
+        view("SELECT t._id, u._id AS o FROM t JOIN u ON t.g = u.g", &[("t", "g"), ("u", "g")]).await;
+    v.rows(0, &edge("g", &[("a", "g", 0, 1, &[0]), ("b", "h", 0, 1, &[1])])).await.unwrap();
+    let got = show(v.rows(1, &edge("g", &[("c", "h", 0, 1, &[0]), ("d", "g", 0, 1, &[1])])).await.unwrap());
+    assert_eq!(got, ["a,d:1@[0]", "b,c:1@[1]"]);
+}
+
 /// A LEFT join of two live inputs: a first match retracts the NULL-padded row, the last match's
 /// delete brings it back.
 #[tokio::test]

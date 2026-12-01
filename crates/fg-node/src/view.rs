@@ -45,6 +45,18 @@ pub(crate) struct View {
     planned: (String, i64, Spill),
 }
 
+/// `rows` in `_pos` order, as a stored fragment keeps them: a join's delta finds the rows that give
+/// the positions in its own order.
+fn in_pos_order(rows: RecordBatch) -> Result<RecordBatch> {
+    let pos = crate::zset::positions(&rows)?;
+    let mut order: Vec<u32> = (0..rows.num_rows() as u32).collect();
+    order.sort_by_key(|&i| &pos[i as usize]);
+    Ok(lance::deps::datafusion::arrow::compute::take_record_batch(
+        &rows,
+        &arrow_array::UInt32Array::from(order),
+    )?)
+}
+
 impl View {
     /// Plans `sql` over `live` inputs (table name, edge schema). The other tables `ctx` holds are
     /// fixed sides, read once here. Group rows of a set-based view sit at `[block, i]`.
@@ -135,7 +147,7 @@ impl View {
             false => conform(rows, &self.inputs[k].1)?,
         };
         match &mut self.shape {
-            Shape::Linear(j) => j.apply(&self.ctx, k, rows, true).await,
+            Shape::Linear(j) => j.apply(&self.ctx, k, rows, true).await?.map(in_pos_order).transpose(),
             Shape::Set(agg) => agg.apply(&self.ctx, k, rows, self.source.as_deref()).await,
         }
     }

@@ -4,21 +4,17 @@
 //!
 //! - A cancel or a failed job is a fence with no frontier: the gen's pending parts never commit.
 //! - A lost node's gens keep what they published up to their frontier (the parts received):
-//!   the next round commits what can close. Once a round that started after the fence has ended,
-//!   what is still pending cannot close and is dropped, and the gen is relet: a new gen with the
-//!   same work rebuilds from the committed state at a new lease version, so coverage and the cache
-//!   skip what the lost gen committed.
+//!   the next round commits what can close. Once a round that started after the fence has ended
+//!   and no round holds the gen's parts (rounds end out of order), what is still pending cannot
+//!   close and is dropped, and the gen is relet: a new gen with the same work rebuilds from the
+//!   committed state at a new lease version, so coverage and the cache skip what the lost gen committed.
 
-use crate::Shared;
-use crate::facts;
 use crate::jobs::{Count, Event};
-use crate::leases::Stealing;
-use crate::round::Trigger;
+use crate::{Shared, facts, leases::Stealing, round::Trigger};
 use fg_logic::fence::{Dep, Producer, cascade};
 use fg_logic::ir::LeaseIr;
 use fg_model::Result;
-use fg_model::ids::FileId;
-use fg_model::ids::{GenId, JobId};
+use fg_model::ids::{FileId, GenId, JobId};
 use fg_model::record::{Job, JobState};
 use fg_model::wire::{Fence, Lease, Msg, Notice, Work};
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,9 +42,9 @@ fn producer(lease: &Lease) -> Producer {
 }
 
 /// Whether a gen fenced while round `fenced_at` was the latest started may be relet now that
-/// round `ended` has ended: that round took every part that could close.
-pub(crate) fn relet_due(fenced_at: u64, ended: u64) -> bool {
-    ended > fenced_at
+/// round `ended` has ended (that round took every part that could close) and no round holds its parts.
+pub(crate) fn relet_due(fenced_at: u64, ended: u64, in_round: usize) -> bool {
+    ended > fenced_at && in_round == 0
 }
 
 impl Shared {
@@ -143,10 +139,14 @@ impl Shared {
     /// Relets every lost gen whose closable parts have had a round: its other parts are dropped,
     /// it drains, and a new gen takes its work.
     pub(crate) async fn relet_ready(self: &Arc<Self>, ended: u64) {
+        let ended = self.ended.fetch_max(ended, std::sync::atomic::Ordering::Relaxed).max(ended);
+        let relets = std::mem::take(&mut self.fleet.lock().unwrap().relets);
+        let flying = |g| self.intake.lock().unwrap().in_round(g);
+        let (due, wait): (Vec<_>, _) =
+            relets.into_iter().partition(|(g, at)| relet_due(*at, ended, flying(*g)));
         let due: Vec<(GenId, Option<Lease>)> = {
             let mut fleet = self.fleet.lock().unwrap();
-            let (due, wait) = fleet.relets.drain(..).partition(|(_, at)| relet_due(*at, ended));
-            fleet.relets = wait;
+            fleet.relets.extend(wait);
             due.into_iter().map(|(g, _)| (g, fleet.leases.get(&g).map(|h| h.lease.clone()))).collect()
         };
         let groups = self.fleet.lock().unwrap().groups.clone();

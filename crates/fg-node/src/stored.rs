@@ -110,11 +110,8 @@ impl LazyView {
             }
             let force = p.held.1 > HELD || matches!(ev.msg, Msg::Mark(Mark::End));
             p.held.0.push(ev);
-            let r = self.replay(sink, force).await;
-            eprintln!("M4DBG lazy replay {r:?} built {}", self.built.is_some());
-            return r;
+            return self.replay(sink, force).await;
         }
-        eprintln!("M4DBG lazy event {:?}", ev.table);
         self.built.as_mut().expect("a view is built or pending").event(ev, sink).await
     }
 
@@ -237,17 +234,7 @@ impl ViewDriver {
         let msgs = match ev.msg {
             Msg::Rows { file, .. } => {
                 sink.read(&[file]);
-                let out = self.view.event(k, ev.msg).await?;
-                eprintln!(
-                    "M4DBG view out {:?}",
-                    out.iter()
-                        .map(|m| match m {
-                            Msg::Rows { batch, .. } => format!("rows {}", batch.num_rows()),
-                            m => format!("{m:?}").chars().take(60).collect(),
-                        })
-                        .collect::<Vec<_>>()
-                );
-                out
+                self.view.event(k, ev.msg).await?
             }
             Msg::Void(ranges) if ranges.is_empty() => vec![],
             Msg::Void(_) => return Err(df("a void of a view's input must carry the old rows (−1 rows)")),

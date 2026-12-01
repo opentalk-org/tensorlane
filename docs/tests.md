@@ -160,12 +160,13 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_column_widens_with_its_rows_and_cells_in_one_version` — an int column widened to float: every fragment rewritten with the values cast, cells carried and deletes kept, in one version; a later float fragment and a filter on the column read it.
 - `an_empty_first_fragment_keeps_its_schema` — a table whose first commit is a fragment of no rows reads its columns.
 
-`crates/fg-embed/tests/commit.rs` — **269 lines**
+`crates/fg-embed/tests/commit.rs` — **289 lines**
 - `a_stale_writers_int_part_commits_as_float_after_another_writer_widens` — writer a's int part is held while writer b's floats commit; the round refuses a's part with the stored type, a casts it up and sends it again, and both commit as floats.
 - `multi_table_round_commits_together` — parts for three tables pending in one round commit in one catalog transaction (one `committed` time); a reader sees all three heads or none; `FaultStore` sees the coordinator write manifests and deletion files only, never read table or blob bytes.
 - `stale_inflight_cell_after_update_is_never_visible` (§4 #4) — a cell computed for the old row lands on the deleted address and never shows in SQL or `p.get`.
 - `a_follow_join_over_a_column_takes_appended_rows` — under `follow=True`, a join view over a computed column takes rows appended to both sides: live rows (a column's tee, an uncommitted append with a null `_rowaddr`) join the state by column name.
 - `a_follow_view_over_a_column_drops_a_deleted_row` — under `follow=True`, a view reading a column's edge drops a row deleted from the table: the follow watch sends it the deleted rows as −1 rows, and the edge's voids are not passed to it.
+- `a_follow_view_over_fg_calls_started_before_any_call_takes_them` — a `follow=True` view over `fg.calls`, started before any call, takes the calls a later job makes: the system dataset gets a head (created on first use), the follow lease reads it live, and `id` equals `_id`.
 - `hit_reads_its_value_from_another_tables_file` — a key-map entry written for table A serves a hit for equal rows of table B, reading A's file by path.
 - `late_round_orders_by_position` (§4 #38) — a part committed one round late appears at its `_pos`, not after rows committed earlier.
 
@@ -201,7 +202,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `value_keys_match_golden_vectors_shared_with_rust` — `codec.value_keys` over each golden argument column, in every encoding and chunking and sliced, equals fg-logic's vectors.
 - `unsupported_values_fail_naming_their_type` — an unsupported object fails encoding and names its type and field.
 
-`python/tests/test_bind.py` — **297 lines**
+`python/tests/test_bind.py` — **306 lines**
 - `shape_follows_callable_and_bindings` — table of the 4×2 shape grid in definitions.md (row, expand, reduce, stream, row_stream, expand_stream, value, source).
 - `op_option_validation` — table: `init` on a function, `batch` with yield or a stream, `by` without a stream, `key` on a non-generator, `stream` as a string or an unknown name, `concurrency>1` when sync, `retries<1`, `timeout<=0`, unknown or unannotated `resume`.
 - `reference_rules` — `t.x` and `t["x"]`; field paths; a dunder name raises `AttributeError`; `bool` raises for Column and Value and is True for Table; setting an attribute raises; `__setitem__` rejects field projections, other tables, `_` names and naming one expression twice.
@@ -211,6 +212,7 @@ Scope: local `fg.project`; literal tables, `append`, `update`, `delete`; 1→1 o
 - `a_feedback_loop_defined_twice_builds_one_graph` — defining a loop's two writers again in one session (`p.table("o")` already has its writer) builds one graph with each writer once, not an endless recursion.
 - `a_loop_listed_by_any_member_includes_every_writer` — `p.table("samples")`, a trainer reading it, then samples' writer: listing the trainer's table reaches samples' writer (the declared table stays one object).
 - `a_view_read_by_an_op_enters_the_graph_with_its_sql` — an unrun `p.view` read by an op enters the graph IR as a View node, so the reader's job defines it.
+- `a_value_argument_brings_its_value_into_the_graph` — a per-row op taking `Value` `total` puts the Value node in the graph IR, so a consumer in the same job waits for it.
 
 `python/tests/test_worker_loop.py` — **230 lines**
 - `sync_calls_each_get_a_thread_so_none_waits_for_a_blocked_one` — 40 sync calls blocked at once all run: a `by=` process holds up to 64 open bucket calls.
@@ -630,10 +632,10 @@ From this MVP every earlier Python integration test also runs in `cluster` mode.
 - `a_view_follows_a_table_its_job_writes`, `a_follow_run_leases_with_follow_and_limit` — a view reading an in-job output gets it as a live input; `follow` and `limit` reach the lease.
 - `a_lease_reads_its_table_at_the_version_that_recorded_its_new_recipe` — a run defining a recipe leases its table at that metadata-only version, whose manifest the store holds.
 
-`crates/fg-coordinator/src/tests/fence.rs` — **229 lines**
+`crates/fg-coordinator/src/tests/fence.rs` — **232 lines**
 - `a_part_that_read_an_append_which_then_fails_is_dropped_and_relet` — a part with a dep on a writer gen's uncommitted file is fenced and relet, never acked, when that writer fails.
 - `a_failed_start_records_its_failure_or_says_it_could_not` — a submit that fails as it starts writes its `fg.errors` row and job record, retried; a write that never lands is named in the error.
-- `fence_steps` — refuse later parts, fix the frontier at committed plus closable, relet only with no pending parts; cancel is a fence with no frontier.
+- `fence_steps` — refuse later parts, fix the frontier at committed plus closable, relet only with no pending parts, after a round started after the fence ended and no round holds the gen's parts (a later round may end first); cancel is a fence with no frontier.
 - `validation_error_fails_the_job_not_fenced` (§4 #45) — a duplicate id or type conflict fails the job once, and there is no relet loop.
 - `silent_node_is_fenced_with_its_frontier_and_relet` — a node that said Hello and sends no Beat for the lease TTL loses its gens (frontier kept), and the work is relet.
 - `a_failed_lease_fails_its_job` — an `Ended` with a failed outcome fails the job with the node's message; it never drains as a success.
@@ -939,7 +941,7 @@ Scope: `follow=True`; loops; `by=`; `count=N` groups; actors.
 
 ### MVP 4 · Integration, Python — 1,020 lines, 42 tests
 
-`tests/test_follow.py` — **195 lines**
+`tests/test_follow.py` — **194 lines**
 - `follow_reads_listed_and_unlisted_editable_tables_live` — appends reach outputs without a new job.
 - `follow_derived_rows_follow_deletes` — and so does a view whose `_id` is an expression.
 - `follow_restarts_from_the_link_before_an_edited_row` — the stream's output equals a fresh run.

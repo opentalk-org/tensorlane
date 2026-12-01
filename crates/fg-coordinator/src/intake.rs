@@ -122,9 +122,8 @@ const ABANDONED: usize = 4096;
 impl Intake {
     /// Opens the streams of a new lease's generation.
     pub fn lease(&mut self, g_id: GenId, job: JobId, grant: IdGrant) {
-        let files = Files { low: grant.first(), above: BTreeSet::new() };
-        let (streams, last, finals, used, in_round) = (BTreeMap::new(), None, None, 0, 0);
-        let (fenced, asking, group) = (false, false, vec![]);
+        let (files, streams) = (Files { low: grant.first(), above: BTreeSet::new() }, BTreeMap::new());
+        let (fenced, asking, group, last, finals, used, in_round) = (false, false, vec![], None, None, 0, 0);
         let g = Gen { job, fenced, grant, files, used, asking, streams, last, in_round, finals, group };
         self.gens.insert(g_id, g);
     }
@@ -196,6 +195,10 @@ impl Intake {
         self.gens.get(&g_id).is_some_and(|g| g.fenced)
     }
 
+    pub fn in_round(&self, g_id: GenId) -> usize {
+        self.gens.get(&g_id).map_or(0, |g| g.in_round)
+    }
+
     pub fn job(&self, g_id: GenId) -> Option<JobId> {
         self.gens.get(&g_id).map(|g| g.job)
     }
@@ -208,10 +211,8 @@ impl Intake {
     pub fn committed(&mut self, g_id: GenId, table: TableId, seq: u64, files: &[FileId]) -> Ack {
         let g = self.gens.get_mut(&g_id).expect("a committed stream's generation is open");
         g.streams.entry(table).or_default().committed = seq;
-        for f in files {
-            g.files.above.insert(f.0);
-            g.used = g.used.max(f.0);
-        }
+        g.files.above.extend(files.iter().map(|f| f.0));
+        g.used = files.iter().fold(g.used, |used, f| used.max(f.0));
         while let Some(low) = g.files.low.filter(|l| g.files.above.remove(l)) {
             g.files.low = g.grant.after(low);
         }
@@ -290,9 +291,8 @@ impl Intake {
 
     /// Drops the parts a fenced gen published that could not close.
     pub(crate) fn drop_pending(&mut self, g_id: GenId) {
-        if let Some(g) = self.gens.get_mut(&g_id) {
-            g.streams.values_mut().for_each(|s| s.pending.clear());
-        }
+        let streams = self.gens.get_mut(&g_id).into_iter().flat_map(|g| g.streams.values_mut());
+        streams.for_each(|s| s.pending.clear());
     }
 
     /// The committed state of stream `(g, table)`, for notices.

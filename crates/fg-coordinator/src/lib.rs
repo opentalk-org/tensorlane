@@ -133,8 +133,9 @@ pub(crate) struct Shared {
     /// The cluster's other projects, for SQL (`set_projects`).
     projects: std::sync::OnceLock<Arc<dyn fg_store::serve::Fleet>>,
     closed: AtomicBool,
-    /// Rounds started, for relets.
+    /// Rounds started, and the latest round ended, for relets.
     started: AtomicU64,
+    ended: AtomicU64,
     /// The latest committed round's number, for notices.
     round: AtomicU64,
     config: Config,
@@ -184,6 +185,7 @@ impl Coordinator {
             projects: std::sync::OnceLock::new(),
             closed: AtomicBool::new(false),
             started: AtomicU64::new(0),
+            ended: AtomicU64::new(0),
             round: AtomicU64::new(0),
             config,
             key: std::sync::OnceLock::new(),

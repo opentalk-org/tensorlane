@@ -28,13 +28,14 @@ use std::collections::HashSet;
 /// The tables `plan` scans, as named: `t`, or `fg.errors` for a system dataset.
 pub(crate) fn scans(plan: &LogicalPlan) -> Vec<String> {
     match plan {
-        LogicalPlan::TableScan(s) => vec![
-            s.table_name
-                .schema()
-                .map_or(s.table_name.table().to_owned(), |d| format!("{d}.{}", s.table_name.table())),
-        ],
+        LogicalPlan::TableScan(s) => vec![named(&s.table_name)],
         p => p.inputs().into_iter().flat_map(scans).collect(),
     }
+}
+
+/// A scanned table's name as the SQL wrote it: `t`, `t@3`, `fg.calls`.
+pub(crate) fn named(t: &datafusion::common::TableReference) -> String {
+    t.schema().map_or(t.table().to_owned(), |d| format!("{d}.{}", t.table()))
 }
 
 /// The joins of `plan`, inner ones first.

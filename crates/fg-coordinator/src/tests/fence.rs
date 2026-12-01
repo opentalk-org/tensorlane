@@ -12,7 +12,10 @@ async fn fence_steps() {
     let frontier = vec![(TableId(3), 2)];
     assert_eq!(message(GenId(1), Why::Cancel, frontier.clone()).frontier, None, "a cancel has no frontier");
     assert_eq!(message(GenId(1), Why::Lost, frontier.clone()).frontier, Some(frontier));
-    assert!(!relet_due(4, 4) && relet_due(4, 5), "a relet waits for a round started after the fence");
+    assert!(!relet_due(4, 4, 0) && relet_due(4, 5, 0), "a relet waits for a round started after the fence");
+    // A round started later may end first (an empty take, other tables): the relet's chains read
+    // the catalog, so they wait for the gen's parts in flight to commit, or a link is written twice.
+    assert!(!relet_due(4, 5, 1), "and for the gen's parts in flight");
     let (c, _store) = coordinator().await;
     let job = run(&c).await;
     let n = node(&c).await;

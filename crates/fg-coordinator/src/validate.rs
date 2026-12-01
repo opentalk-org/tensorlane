@@ -375,10 +375,6 @@ pub fn plan(
             let mine: Vec<(JobId, &[(Key, At)])> = ps.iter().zip(&live).map(|(p, l)| (p.2, &l[..])).collect();
             let owns: Vec<&[Loc]> = ps.iter().map(|p| own.get(p.0).map_or(&[][..], |o| &o[..])).collect();
             let v = ids(&committed, &mine, &owns);
-            let dup = |p: &&(usize, usize, JobId, &Pending)| {
-                eprintln!("PROBE A dup {:?}", (&p.3.part.voids, &p.3.ids))
-            };
-            ps.iter().filter(|_| !v.failed.is_empty()).for_each(|p| dup(&p));
             fail.extend(v.failed);
             defer.extend(v.defer.iter().map(|&k| (ps[k].0, ps[k].1)));
             deletes.insert(*t, v.deletes);

@@ -1,5 +1,3 @@
-import os
-import signal
 import time
 from collections.abc import Iterator
 
@@ -145,8 +143,9 @@ def test_continuous_job_survives_a_node_restart(p, follows, cluster):
     t["y"] = fg.op(double)(t.x)
     follows(t.y)
     wait_until(lambda: rows(p, "SELECT count(*) AS n FROM t WHERE y IS NOT NULL") == [{"n": 5}], ROUND)
-    os.kill(cluster.nodes[0].pid, signal.SIGKILL)
-    cluster.restart(0)
+    holds = lambda: next((r["id"] for r in rows(p, "SELECT id, leases FROM fg.nodes") if r["leases"]), None)
+    node = wait_until(holds, ROUND)
+    cluster.restart(node)  # SIGKILL, then the same node starts again
     t.append([{"id": f"n{i}", "x": i} for i in range(5)])
     wait_until(lambda: rows(p, "SELECT count(*) AS n FROM t WHERE y IS NOT NULL") == [{"n": 10}], ROUND * 2)
     assert rows(p, "SELECT count(*) AS n FROM fg.calls WHERE op = 'double'") == [{"n": 10}]

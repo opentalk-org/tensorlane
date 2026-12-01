@@ -253,3 +253,27 @@ async fn an_empty_first_fragment_keeps_its_schema() {
     assert_eq!(got.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
     assert_eq!(got.first().map(|b| b.schema().field(0).name().clone()), Some("x".into()));
 }
+
+#[tokio::test]
+async fn a_manifest_put_retries_through_an_outage() {
+    let e = table(&["a"]).await;
+    let u = e.2.create_table("u").await.unwrap();
+    let f = tables::write_fragment(&e.1, u, FileId(60), &rows(&[("b", [2, 0], 1)])).await.unwrap();
+    let versions = format!("tables/{}/_versions", u.0);
+    e.0.faults.inject(fg_testkit::Op::Put, &versions, fg_testkit::Action::Unavailable);
+    let (store, catalog) = (e.1.clone(), e.2.clone());
+    let change = Change { table: u, files: vec![f], deletes: vec![], job: None };
+    let commit = tokio::spawn(async move { tables::commit(&store, &catalog, &[change]).await });
+    let failed = |r: &fg_testkit::Request| {
+        r.op == fg_testkit::Op::Put && r.path.contains("_versions") && r.range.is_empty()
+    };
+    let mut seen = 0;
+    fg_testkit::eventually(std::time::Duration::from_secs(10), async || {
+        seen += e.0.faults.take_requests().iter().filter(|r| failed(r)).count();
+        seen > 0
+    })
+    .await;
+    e.0.faults.clear(&versions); // the outage ends: the retried PUT lands
+    commit.await.unwrap().expect("the commit outlasts the outage");
+    assert_eq!(sql::query(&e.1, &e.2, "SELECT x FROM u").await.unwrap()[0].num_rows(), 1);
+}

@@ -14,7 +14,7 @@ use fg_model::record::{File, Head};
 use fg_model::{Error, Result};
 use futures::future::try_join_all;
 use lance::table::format::Manifest;
-use lance_table::io::commit::{CommitHandler, ManifestNamingScheme};
+use lance_table::io::commit::{CommitError, CommitHandler, ManifestNamingScheme};
 use object_store::path::Path;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -202,21 +202,26 @@ pub(crate) fn build_manifest(
     Ok((manifest, indices))
 }
 
-/// Writes a built manifest by plain PUT; a retry overwrites it.
-pub(crate) async fn write_manifest(
-    store: &Store,
-    base: &Path,
-    (mut manifest, indices): Built,
-) -> Result<Manifest> {
-    let put = lance_table::io::commit::UnsafeCommitHandler.commit(
-        &mut manifest,
-        Some(indices),
-        base,
-        store.lance(),
-        lance_table::io::commit::write_manifest_file_to_path,
-        ManifestNamingScheme::V2,
-        None,
-    );
-    put.await.map_err(|e| fg_model::Error::Failed(format!("manifest: {e:?}")))?;
-    Ok(manifest)
+/// Writes a built manifest by plain PUT, retried through store outages; a retry overwrites it.
+pub(crate) async fn write_manifest(store: &Store, base: &Path, built: Built) -> Result<Manifest> {
+    let put = async || {
+        let (mut manifest, indices) = built.clone();
+        let put = lance_table::io::commit::UnsafeCommitHandler.commit(
+            &mut manifest,
+            Some(indices),
+            base,
+            store.lance(),
+            lance_table::io::commit::write_manifest_file_to_path,
+            ManifestNamingScheme::V2,
+            None,
+        );
+        match put.await {
+            Ok(_) => Ok(manifest),
+            Err(CommitError::OtherError(e @ lance::Error::IO { .. })) => {
+                Err(Error::Transient(format!("manifest: {e}")))
+            }
+            Err(e) => Err(Error::Failed(format!("manifest: {e:?}"))),
+        }
+    };
+    crate::objstore::retry(&fg_model::config::Backoff::default(), put).await
 }

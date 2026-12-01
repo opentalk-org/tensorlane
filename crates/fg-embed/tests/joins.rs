@@ -79,34 +79,34 @@ async fn live_join_waits_for_both_sides() {
     if !fg_testkit::mvp(3) {
         return;
     }
-    let (_s, p) = open().await;
+    let (s, p) = open().await;
     p.define("a", rows(["1", "2", "3", "4"].map(String::from).into_iter(), 1..5)).await.unwrap();
     p.define("b", rows(["4", "2", "9"].map(String::from).into_iter(), 10..13)).await.unwrap();
     let mut g = GraphSpec::default();
     write(&p, &mut g, "l", "a").await;
     write(&p, &mut g, "r", "b").await;
-    g.view("j", "SELECT l._id, l.x + r.x AS s FROM l JOIN r ON l._id = r._id");
+    // A writer qualifies its rows' ids with its source (`a/2`): the sides match on the source id.
+    let on = "split_part(l._id, '/', 2) = split_part(r._id, '/', 2)";
+    g.view("j", &format!("SELECT l._id, l.x + r.x AS s FROM l JOIN r ON {on}"));
     // While r's rows cannot commit, no row of j can either: an l row alone is never emitted. Parts
     // go out on `publish/<gen>/<table id>`: hold them all, then only r's.
-    let r = texts(&p, "SELECT CAST(_id AS VARCHAR) FROM fg.tables WHERE name = 'r'").await.remove(0);
+    let cat = Catalog::open(s.dir.path().join("catalog.sqlite").to_str().unwrap()).await.unwrap();
+    let r = cat.table_id("r").await.unwrap().unwrap().0; // fg.tables names no table id
     let links = p.links();
     links.inject("publish/", Fault::Hold);
     let job = p.run(&g).await.unwrap();
     let of_r = |links: &fg_link::Faults| {
         links.held_on("publish/").into_iter().find(|s| s.ends_with(&format!("/{r}")))
     };
-    eventually(DEADLINE, async || {
-        eprintln!("PROBE held {:?} r {r} sent {}", links.held_on(""), links.sent("Lease"));
-        of_r(&links).is_some()
-    })
-    .await;
+    eventually(DEADLINE, async || of_r(&links).is_some()).await;
     let held = of_r(&links).unwrap();
     links.inject(&held, Fault::Hold);
     links.clear("publish/");
     eventually(DEADLINE, async || texts(&p, "SELECT CAST(count(*) AS VARCHAR) FROM l").await == ["4"]).await;
     assert_eq!(texts(&p, "SELECT CAST(count(*) AS VARCHAR) FROM j").await, ["0"]);
     links.clear(&held);
-    assert_eq!(p.wait(&job).await.unwrap(), JobState::Succeeded);
+    let state = tokio::time::timeout(DEADLINE, p.wait(&job)).await.expect("the join ends once r commits");
+    assert_eq!(state.unwrap(), JobState::Succeeded);
     // Matched rows only, in the order of l.
     let got = texts(&p, "SELECT concat(_id, '=', CAST(s AS VARCHAR)) FROM j ORDER BY _pos").await;
     assert_eq!(got, ["a/2=13", "a/4=14"]);
