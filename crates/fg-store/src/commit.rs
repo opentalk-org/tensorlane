@@ -10,10 +10,8 @@ use crate::Ctx;
 use crate::catalog::{Advance, Catalog, RoundRecord, on};
 use crate::objstore::Store;
 use crate::reconcile::CatalogEdit;
-use crate::tables::{FileKind, FileRef, VERSION, deletions, write_indexed};
+use crate::tables::{FileKind, FileRef, VERSION, deletions};
 use crate::{cellrun_io, keep};
-use arrow_array::RecordBatch;
-use fg_model::formats::CellRun;
 use fg_model::ids::{FileId, JobId, RowAddr, TableId};
 use fg_model::record::{File, Head, VersionKind};
 use fg_model::{Error, Result};
@@ -26,7 +24,6 @@ use lance_table::io::deletion::write_deletion_file;
 use object_store::path::Path;
 use std::collections::BTreeMap;
 use std::num::NonZero;
-use std::ops::Range;
 use std::sync::Arc;
 
 /// Deletion vectors up to this size live in the manifest, so they cost no PUT.
@@ -207,6 +204,7 @@ async fn step(
         }
         Some(Head { version, lance, .. }) => {
             let old = store.manifest(c.table, if lance == 0 { version } else { lance }).await?;
+            let old = widened(store, &base, old, &fragments).await?;
             let mut new = fragments.iter().map(|f| data_file(&old.schema, f)).collect::<Result<Vec<_>>>()?;
             let rest = void_new(store, c, old.version, &mut new).await?;
             let op = match cells_only {
@@ -223,6 +221,10 @@ async fn step(
             let first =
                 fragments.first().ok_or_else(|| Error::Invalid("a new table needs a fragment".into()))?;
             let mut schema = Schema::try_from(first.schema.as_ref()).ctx("schema")?;
+            for f in &fragments[1..] {
+                schema = schema.merge(&extra(&schema, f)).ctx("schema")?;
+            }
+            relax(&mut schema, &fragments);
             schema.set_field_id(None);
             let mut fragments =
                 fragments.iter().map(|f| data_file(&schema, f)).collect::<Result<Vec<_>>>()?;
@@ -309,13 +311,48 @@ pub(crate) fn file_row(t: TableId, f: &FileRef, version: u64) -> Result<File> {
 }
 
 /// The Lance fragment of a written data file, its fields mapped to the table's field ids.
-fn data_file(table: &Schema, f: &FileRef) -> Result<Fragment> {
-    let schema = Schema::try_from(f.schema.as_ref()).ctx("schema")?;
-    let names = |s: &Schema| s.fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
-    if names(&schema) != names(table) {
-        let (have, want) = (names(&schema), names(table));
-        return Err(Error::Invalid(format!("fragment columns {have:?}, table columns {want:?}")));
+/// The fields of `f` that `table` lacks, nullable: the table's other fragments lack them.
+fn extra(table: &Schema, f: &FileRef) -> arrow_schema::Schema {
+    let new = f.schema.fields().iter().filter(|c| table.field(c.name()).is_none());
+    arrow_schema::Schema::new(new.map(|c| c.as_ref().clone().with_nullable(true)).collect::<Vec<_>>())
+}
+
+/// Makes nullable each column some of `fragments` lack: those rows read it as null.
+fn relax(schema: &mut Schema, fragments: &[&FileRef]) {
+    for c in &mut schema.fields {
+        c.nullable |= fragments.iter().any(|f| f.schema.field_with_name(&c.name).is_err());
     }
+}
+
+/// `old`, or a version of it whose schema also has the columns `fragments` bring (a writer
+/// yielding records of several types): the new fields read null in the older fragments.
+async fn widened(
+    store: &Store,
+    base: &Path,
+    old: Arc<Manifest>,
+    fragments: &[&FileRef],
+) -> Result<Arc<Manifest>> {
+    let mut schema = old.schema.clone();
+    for f in fragments {
+        schema = schema.merge(&extra(&schema, f)).ctx("schema")?;
+    }
+    relax(&mut schema, fragments);
+    if schema == old.schema {
+        return Ok(old);
+    }
+    schema.try_set_field_id(Some(old.max_field_id())).ctx("schema")?;
+    let op = Operation::Project { schema, preserves_nullability: true };
+    let tx = Transaction::new(old.version, op, None);
+    Ok(Arc::new(crate::lancefile::put_manifest(store, base, tx, Some(&old), None, &[]).await?))
+}
+
+fn data_file(table: &Schema, f: &FileRef) -> Result<Fragment> {
+    // The file's own columns, in its order: a fragment may hold a subset of the table's (the
+    // others read null, as Lance reads a field no data file covers).
+    let names: Vec<&str> = f.schema.fields().iter().map(|c| c.name().as_str()).collect();
+    let mut table = table.project(&names).ctx("schema")?;
+    table.fields.sort_by_key(|c| names.iter().position(|n| *n == c.name));
+    let table = &table;
     let (fields, columns) = lance_file::versions::data_file_columns(VERSION, table);
     let name = f.path.filename().expect("file paths have names");
     let data = DataFile::new(name, fields, columns, VERSION, NonZero::new(f.size), None);
@@ -323,78 +360,4 @@ fn data_file(table: &Schema, f: &FileRef) -> Result<Fragment> {
     fragment.files = vec![data];
     fragment.physical_rows = Some(f.rows as usize);
     Ok(fragment)
-}
-
-/// Moves one cell of `column` from the deleted row `from` to row `to` of the re-inserted rows.
-#[derive(Clone, Debug)]
-pub struct Carry {
-    pub from: RowAddr,
-    pub to: u32,
-    pub column: String,
-}
-
-/// Deletes `delete` and re-inserts `rows` as a new fragment, with the carried cells as one run per
-/// column on it, in one version. `ids` are file ids to use.
-#[derive(Clone, Debug)]
-pub struct Reinsert {
-    pub table: TableId,
-    pub delete: Vec<RowAddr>,
-    pub rows: RecordBatch,
-    pub carry: Vec<Carry>,
-    pub ids: Range<u64>,
-    /// The table's `index=` columns: the fragment carries their runs.
-    pub index: Vec<String>,
-}
-
-/// Returns the written files: the fragment, then one cell run per carried column. The carried
-/// cells are read in one parallel step, only the entries carried; the fragment and the runs are
-/// then written in parallel.
-pub async fn reinsert(store: &Store, catalog: &Catalog, e: Reinsert) -> Result<Vec<FileRef>> {
-    let t = e.table;
-    let mut ids = e.ids.clone().map(FileId);
-    let mut next = || ids.next().ok_or_else(|| Error::Invalid("re-insert: out of file ids".into()));
-    let fragment = next()?;
-    let head = catalog.head(t).await?.ok_or_else(|| Error::NotFound(format!("table {}", t.0)))?;
-    let (recipes, files) = futures::try_join!(catalog.recipes(t), catalog.files(t, head))?;
-    let mut columns: BTreeMap<&str, Vec<&Carry>> = BTreeMap::new();
-    for c in &e.carry {
-        columns.entry(&c.column).or_default().push(c);
-    }
-    let mut reads = vec![];
-    for (column, carry) in &columns {
-        let recipe = recipes.iter().find(|r| r.column_name == *column);
-        let op_key = recipe.ok_or_else(|| Error::Invalid(format!("no recipe for {column}")))?.op_key;
-        let on = |f: &&File| {
-            f.column_name.as_deref() == Some(*column) && f.op_key == Some(op_key) && f.id != f.fragment
-        };
-        for f in files.iter().filter(on) {
-            let offsets: Vec<u32> =
-                carry.iter().filter(|c| c.from.file() == f.fragment).map(|c| c.from.offset()).collect();
-            if !offsets.is_empty() {
-                reads.push(async move {
-                    Ok::<_, Error>((*column, cellrun_io::read_at(store, f, &offsets).await?))
-                });
-            }
-        }
-    }
-    let read: Vec<(&str, CellRun)> = try_join_all(reads).await?;
-    let mut writes = vec![];
-    for (column, mut carry) in columns {
-        let runs: Vec<CellRun> = read.iter().filter(|r| r.0 == column).map(|r| r.1.clone()).collect();
-        let op_key = runs.first().map(|r| r.op_key);
-        carry.sort_by_key(|c| c.to);
-        let picked = carry.iter().filter_map(|c| Some((c.to, cellrun_io::cell(&runs, c.from, op_key?)?)));
-        let picked: Vec<_> = picked.collect();
-        if let (Some(op_key), false) = (op_key, picked.is_empty()) {
-            let run = cellrun_io::gather(fragment, column, op_key, &runs, &picked)?;
-            let id = next()?;
-            writes.push(async move { cellrun_io::write(store, t, id, &run).await });
-        }
-    }
-    let (data, runs) =
-        futures::try_join!(write_indexed(store, t, fragment, &e.rows, &e.index), try_join_all(writes))?;
-    let written: Vec<FileRef> = std::iter::once(data).chain(runs).collect();
-    let change = Change { table: t, files: written.clone(), deletes: e.delete, job: None };
-    commit(store, catalog, &[change]).await?;
-    Ok(written)
 }

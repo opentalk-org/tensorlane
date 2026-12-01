@@ -164,9 +164,10 @@ async fn compaction_swaps_files_and_remaps_entries_in_one_txn() {
         rerun.0
     );
     assert!(texts(&e.p, &read).await.iter().all(|r| r == "0"), "the rerun reads nothing");
-    // `_id` entries remap: appending a known id replaces its row instead of adding one.
-    e.p.rpc(Rpc::Append { table: "t".into() }, vec![rows(5, 1)]).await.unwrap();
-    assert_eq!(count(&e.p, "t").await, 48, "r5 is found through the new files");
+    // `_id` entries remap: appending a known id is refused, naming it, so it is found.
+    let known = e.p.rpc(Rpc::Append { table: "t".into() }, vec![rows(5, 1)]).await;
+    assert!(known.is_err_and(|e| e.to_string().contains("r5")), "r5 is found through the new files");
+    assert_eq!(count(&e.p, "t").await, 48);
     // `index=` entries remap: a lookup reads index pages, not all rows.
     assert_eq!(texts(&e.p, "SELECT _id FROM t WHERE x = 7").await, ["r7"]);
     let plan = format!("{:?}", e.p.sql("EXPLAIN ANALYZE SELECT _id FROM t WHERE x = 7").await.unwrap());

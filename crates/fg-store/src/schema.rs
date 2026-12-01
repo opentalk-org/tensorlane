@@ -28,6 +28,17 @@ pub fn widen(column: &str, a: &DataType, b: &DataType) -> Result<DataType> {
             widen(&format!("{column}[]"), a.data_type(), b.data_type())?,
             true,
         ))),
+        (Map(a, sorted), Map(b, _)) => match (a.data_type(), b.data_type()) {
+            (Struct(x), Struct(y)) if x.len() == 2 && y.len() == 2 => {
+                let key = widen(&format!("{column}.key"), x[0].data_type(), y[0].data_type())?;
+                let value = widen(&format!("{column}[]"), x[1].data_type(), y[1].data_type())?;
+                let entries = [Field::new(x[0].name(), key, false), Field::new(x[1].name(), value, true)];
+                Map(Arc::new(Field::new(a.name(), Struct(Fields::from(entries.to_vec())), false)), *sorted)
+            }
+            _ => {
+                return Err(Error::Invalid(format!("column {column}: {a} and {b} do not widen to one type")));
+            }
+        },
         (Struct(a), Struct(b)) => {
             let mut fields: Vec<Field> = vec![];
             for f in a.iter().chain(b.iter()) {
@@ -124,6 +135,18 @@ pub fn field_of(column: &str, text: Option<&str>) -> Result<Field> {
     let f: Field = serde_json::from_str(text)
         .map_err(|e| Error::Corrupt(format!("column {column} type {text}: {e}")))?;
     Ok(f.with_name(column))
+}
+
+/// The Arrow schema of `t`'s fragments at its head (`_id`, `_pos`, `__fg_h`, input columns), from
+/// the cached head manifest; `None` before its first version.
+pub async fn fragment_schema(
+    store: &crate::objstore::Store,
+    catalog: &crate::catalog::Catalog,
+    t: fg_model::ids::TableId,
+) -> fg_model::Result<Option<arrow_schema::Schema>> {
+    let Some(h) = catalog.head_row(t).await? else { return Ok(None) };
+    let m = store.manifest(t, if h.lance == 0 { h.version } else { h.lance }).await?;
+    Ok(Some(arrow_schema::Schema::from(&m.schema)))
 }
 
 #[cfg(test)]

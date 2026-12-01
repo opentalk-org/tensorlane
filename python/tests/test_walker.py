@@ -152,6 +152,22 @@ def test_placement_options_stay_out_of_the_key(module):
     assert fg.op(m.f)(3)._node.constants != fg.op(m.f)(4)._node.constants
 
 
+def test_a_streams_rank_group_size_enters_its_key_and_nothing_else_does(module):
+    m = module(
+        "import typing\ndef s(xs: typing.Iterator[int]):\n    yield from xs\ndef f(x):\n    return x\n"
+    )
+    stream, by, row = fg.op(m.s), fg.op(m.s, by="k"), fg.op(m.f)
+    assert stream.key(None, 2) != stream.key(None) == stream.key(None, 1) != stream.key(None, 3)
+    assert (by.key(None, 2), row.key(None, 2)) == (by.key(None), row.key(None)), (
+        "by= and rows run per key/row"
+    )
+    p = fg.Project("p", None)
+    p.worker("w", ops=[stream], count=2)
+    p.worker("v", ops=["s"], count=3, hosts=["h*"])
+    t = fg.Table(p, name="t", editable=True)
+    assert p._lock(stream(t.x)._node) == (None, 3), "the largest group listing the op"
+
+
 def test_reaches_lists_each_followed_name(module):
     m = module("import math\ndef h(x):\n    return x\ndef f(x):\n    return h(math.floor(x))\n")
     reaches = dict(r.split("=") for r in fg.op(m.f).walk.reaches)

@@ -210,6 +210,9 @@ async fn hello(s: &Arc<Shared>, node: u64, stream: Stream) {
                     s.spread().await;
                 }
             }
+            Msg::Reply(Reply::Json(removed)) => {
+                s.node_gcs.lock().unwrap().remove(&node).map(|tx| tx.send(removed));
+            }
             Msg::Beat(beat) => {
                 let (idle, rows) = {
                     let mut f = s.fleet.lock().unwrap();

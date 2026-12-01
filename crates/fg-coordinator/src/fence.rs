@@ -231,6 +231,9 @@ impl Shared {
             crate::jobs::Event::Fail(why) => Some(why.clone()),
             _ => None,
         };
+        if let Some(why) = &reason {
+            let _ = self.record_failure(job, why).await; // the job's state says it failed
+        }
         let finished = Some(crate::jobs::now());
         let record = fg_model::record::Job { status: state, finished, error: reason.clone(), ..run.record };
         // Recorded in the store before `wait` hears of it: a recovered host still reports it.
@@ -241,6 +244,23 @@ impl Shared {
         .await;
         let state = self.jobs.settle(job, state, reason, stored);
         self.notify(Notice { jobs: vec![(job, state)], ..Notice::default() });
+    }
+
+    /// The `fg.errors` row of a job failure no row or call owns (`why`), in a round of its own.
+    pub(crate) async fn record_failure(&self, job: JobId, why: &str) -> Result<()> {
+        use arrow_array::{ArrayRef, RecordBatch, StringArray};
+        let t = fg_store::system::errors_table(&self.catalog).await?;
+        let text = |v: &str| std::sync::Arc::new(StringArray::from(vec![v.to_owned()])) as ArrayRef;
+        let records =
+            [("_id", text(&job.to_string())), ("error_type", text("JobFailed")), ("message", text(why))];
+        let block = self.blocks.block(t).await?;
+        let rows = fg_store::system::error_rows(&RecordBatch::try_from_iter(records)?, job, (block, 0))?;
+        let id = fg_model::ids::FileId(self.blocks.files(1).await?.start);
+        let file = fg_store::tables::write_fragment(&self.store, t, id, &rows).await?;
+        let _lock = self.locks.lock([t]).await;
+        let change =
+            fg_store::tables::Change { table: t, files: vec![file], deletes: vec![], job: Some(job) };
+        crate::blocks::commit(self, &[change], Default::default(), &[t].into()).await.map(drop)
     }
 }
 

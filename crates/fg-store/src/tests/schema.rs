@@ -32,6 +32,20 @@ fn widening_rules() {
     let nested = widen("x", &st(&[("a", Utf8)]), &a).unwrap_err().to_string();
     assert!(nested.contains("x.a"), "{nested}");
 
+    // An empty map's values are Null: they widen to the other map's.
+    let map = |v: DataType| {
+        let entries = Fields::from(vec![Field::new("key", Utf8, false), Field::new("value", v, true)]);
+        Map(Arc::new(Field::new("entries", Struct(entries), false)), false)
+    };
+    assert_eq!(widen("x", &map(Int64), &map(Null)).unwrap(), map(Int64));
+    let maps = arrow_array::builder::MapBuilder::new(
+        None,
+        arrow_array::builder::StringBuilder::new(),
+        arrow_array::builder::NullBuilder::new(),
+    )
+    .finish();
+    assert_eq!(cast("x", &maps, &map(Int64)).unwrap().data_type(), &map(Int64));
+
     // Cells written as ints in one call and floats in another read as floats, in pick order.
     let (ints, floats) = (Int64Array::from(vec![1, 2]), arrow_array::Float64Array::from(vec![0.5]));
     let picked = interleave("x", &[&ints, &floats], &[(1, 0), (0, 1)], None).unwrap();

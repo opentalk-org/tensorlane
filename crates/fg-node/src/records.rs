@@ -2,9 +2,10 @@
 //! the node writes as rows of `fg.calls` in the part of the cells they describe (contracts K9, §8
 //! decision 15); a stage's call-site constants are decoded once, as text, for every record's
 //! `args`. Failure records (`records`): one per failed row, written to `fg.errors`. Log records
-//! (`Logs`): the lines a driver's calls wrote, written to `fg.logs` like call records.
+//! (`logs`): the lines a lease's workers wrote, written to `fg.logs` like call records.
 
 use crate::batcher::Failure;
+use crate::tmpdir::LogLine;
 use arrow_array::builder::{MapBuilder, StringBuilder};
 use arrow_array::{ArrayRef, RecordBatch, StringArray, TimestampMicrosecondArray, UInt32Array, UInt64Array};
 use fg_logic::ir::{OpSpec, Param};
@@ -12,7 +13,6 @@ use fg_model::ids::Key;
 use fg_model::{Error, Result};
 use lance::deps::datafusion::arrow::compute::take;
 use lance::deps::datafusion::arrow::util::display::array_value_to_string;
-use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -89,72 +89,40 @@ pub(crate) fn calls(op: &OpSpec, args: &CallArgs, calls: &[CallRecord]) -> Resul
     ])?))
 }
 
-/// The `fg.logs` rows of one driver's calls. `expect` names the calls from their records (a Python
-/// worker marks each one's output with two `end` marks: stdout and stderr); `take` moves their
-/// captured lines out of the process table's queue (`procs::Shared::logs`), leaving other calls'.
-#[derive(Default)]
-pub(crate) struct Logs(BTreeMap<String, (String, usize)>); // call key → (op, end marks still due)
-
 static LOG_IDS: AtomicU64 = AtomicU64::new(0);
 
-impl Logs {
-    pub(crate) fn expect(&mut self, calls: &RecordBatch) -> Result<()> {
-        use arrow_array::cast::AsArray;
-        let text = |c: &str| calls.column_by_name(c).and_then(|a| a.as_string_opt::<i32>());
-        let lack = || Error::Invalid("call records lack call_key and op".into());
-        let (keys, ops) = (text("call_key").ok_or_else(lack)?, text("op").ok_or_else(lack)?);
-        for (key, op) in keys.iter().zip(ops.iter()).filter_map(|(k, o)| Some((k?, o?))) {
-            self.0.entry(key.to_owned()).or_insert_with(|| (op.to_owned(), 0)).1 += 2;
-        }
-        Ok(())
+/// `fg.logs` records of a lease's output `lines` (`tmpdir::LeaseLogs::take`), `(op, line)`; a
+/// line says how many were `dropped` before them. `None` for none.
+pub(crate) fn logs(lines: Vec<(Option<Arc<str>>, LogLine)>, dropped: u64) -> Result<Option<RecordBatch>> {
+    let gap = (dropped > 0).then(|| {
+        let line = format!("fieldgraph: {dropped} worker output lines dropped (the log queue was full)");
+        (
+            None,
+            LogLine { call: None, worker: String::new(), process: 0, time: micros(), stream: "stderr", line },
+        )
+    });
+    let lines: Vec<_> = gap.into_iter().chain(lines).collect();
+    if lines.is_empty() {
+        return Ok(None);
     }
-
-    /// Every expected call's output ended.
-    pub(crate) fn done(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// The lines of the expected calls captured so far, as `fg.logs` records; `None` for none.
-    pub(crate) fn take(&mut self, shared: &crate::procs::Shared) -> Result<Option<RecordBatch>> {
-        let mut lines: Vec<(String, crate::procs::LogLine)> = vec![];
-        let mut queue = shared.logs.lock().unwrap();
-        let mut rest = VecDeque::with_capacity(queue.len());
-        for l in queue.drain(..) {
-            match l.call.as_ref().and_then(|c| self.0.get_mut(c)) {
-                None => rest.push_back(l),
-                Some(due) if l.stream == "end" => due.1 = due.1.saturating_sub(1),
-                Some(due) => lines.push((due.0.clone(), l)),
-            }
-        }
-        *queue = rest;
-        drop(queue);
-        self.0.retain(|_, due| due.1 > 0);
-        if lines.is_empty() {
-            return Ok(None);
-        }
-        let id = LOG_IDS.fetch_add(lines.len() as u64, Relaxed);
-        let text = |f: &dyn Fn(usize, &(String, crate::procs::LogLine)) -> String| -> ArrayRef {
-            Arc::new(StringArray::from_iter_values(lines.iter().enumerate().map(|(i, l)| f(i, l))))
-        };
-        let times = lines.iter().map(|l| l.1.time);
-        Ok(Some(RecordBatch::try_from_iter([
-            (
-                "_id",
-                text(&|i, (_, l)| {
-                    format!("{}-{}-{}", l.call.as_deref().unwrap_or(""), l.time, id + i as u64)
-                }),
-            ),
-            ("op", text(&|_, l| l.0.clone())),
-            ("worker", text(&|_, l| l.1.worker.clone())),
-            ("process", text(&|_, l| l.1.process.to_string())),
-            (
-                "time",
-                Arc::new(TimestampMicrosecondArray::from_iter_values(times).with_timezone("UTC")) as ArrayRef,
-            ),
-            ("stream", text(&|_, l| l.1.stream.to_owned())),
-            ("line", text(&|_, l| l.1.line.clone())),
-        ])?))
-    }
+    let id = LOG_IDS.fetch_add(lines.len() as u64, Relaxed);
+    let text = |f: &dyn Fn(usize, &LogLine) -> String| -> ArrayRef {
+        Arc::new(StringArray::from_iter_values(lines.iter().enumerate().map(|(i, l)| f(i, &l.1))))
+    };
+    let times = lines.iter().map(|l| l.1.time);
+    let ops: ArrayRef = Arc::new(StringArray::from_iter(lines.iter().map(|l| l.0.as_deref())));
+    Ok(Some(RecordBatch::try_from_iter([
+        ("_id", text(&|i, l| format!("{}-{}-{}", l.process, l.time, id + i as u64))),
+        ("op", ops),
+        ("worker", text(&|_, l| l.worker.clone())),
+        ("process", text(&|_, l| l.process.to_string())),
+        (
+            "time",
+            Arc::new(TimestampMicrosecondArray::from_iter_values(times).with_timezone("UTC")) as ArrayRef,
+        ),
+        ("stream", text(&|_, l| l.stream.to_owned())),
+        ("line", text(&|_, l| l.line.clone())),
+    ])?))
 }
 
 #[cfg(test)]

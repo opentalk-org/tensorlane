@@ -151,9 +151,11 @@ class Op:
         batched = self.batch is not None and typing.get_origin(hint) is list
         return codec.declared(typing.get_args(hint)[0] if batched else None if self.batch else hint)
 
-    def key(self, lock: dict[str, str] | None) -> bytes:
-        """The op key with package versions from the worker lock (None: this environment)."""
-        return walker.op_key(self.walk.code, walker.lock_bytes(self.walk.packages, lock), self.form)
+    def key(self, lock: dict[str, str] | None, ranks: int = 1) -> bytes:
+        """The op key with package versions from the worker lock (None: this environment); a
+        stream without `by` also keys its worker's rank group size (`count`)."""
+        form = self.form + (f" ranks={ranks}".encode() if ranks > 1 and self.streams and not self.by else b"")
+        return walker.op_key(self.walk.code, walker.lock_bytes(self.walk.packages, lock), form)
 
     def __repr__(self) -> str:
         return f"Op({self.name})"

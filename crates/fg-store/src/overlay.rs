@@ -6,7 +6,8 @@
 //! the key-map runs in the fragment tails are probed in one parallel round, and only the rows found
 //! are taken (DataFusion re-checks them).
 
-use crate::catalog::Catalog;
+use crate::Ctx;
+use crate::catalog::{Catalog, on};
 use crate::index::{self, Lookup};
 use crate::objstore::Store;
 use crate::overlaid::Part;
@@ -87,7 +88,18 @@ impl OverlayTable {
             let recipes = with(catalog.recipes(t).await?);
             let (keeps, declared) =
                 (catalog.keep_map(&recipes).await?, crate::keep::declared(catalog, &recipes).await?);
-            return OverlayTable::new(store, t, None, vec![], recipes, (&keeps, &declared)).await;
+            let mut empty = OverlayTable::new(store, t, None, vec![], recipes, (&keeps, &declared)).await?;
+            // A writers' table shows the columns its first commit brings (`_parent`, `_source`).
+            let sql = "SELECT count(*) FROM writers WHERE table_id = $1 AND dropped IS NULL";
+            let writers: i64 =
+                on!(catalog, p => sqlx::query_scalar(sql).bind(t).fetch_one(p).await).ctx("catalog")?;
+            if writers > 0 {
+                let mut fields: Vec<_> = empty.schema.fields().iter().cloned().collect();
+                let lineage = ["_parent", "_source"].map(|n| Arc::new(Field::new(n, DataType::Utf8, true)));
+                fields.splice(empty.data..empty.data, lineage);
+                (empty.schema, empty.data) = (Arc::new(Schema::new(fields)), empty.data + 2);
+            }
+            return Ok(empty);
         };
         let ((lance, jobs), files, recipes) =
             futures::try_join!(lance_version(catalog, t, v), catalog.files(t, v), catalog.recipes(t))?;
@@ -124,12 +136,27 @@ impl OverlayTable {
         let data = fields.len();
         let mut recipes = vec![];
         for (column, keys) in crate::keep::mask(&current, keeps) {
-            let typed = files.iter().rev().find(|f| {
+            // The type every run of the column reads as: its runs' types widened together (jobs and
+            // batches never change a result's type), else the declared one.
+            let runs = files.iter().filter(|f| {
                 f.column_name.as_ref() == Some(&column) && f.op_key.is_some_and(|k| keys.contains(&k))
             });
-            let typed =
-                typed.and_then(|f| f.value_type.as_deref()).or(declared.get(&column).map(String::as_str));
-            fields.push(crate::schema::field_of(&column, typed)?.with_nullable(true));
+            let mut field: Option<Field> = None;
+            for f in runs.filter_map(|f| f.value_type.as_deref()) {
+                let next = crate::schema::field_of(&column, Some(f))?;
+                field = Some(match field {
+                    Some(at) => {
+                        let wide = crate::schema::widen(&column, at.data_type(), next.data_type())?;
+                        at.with_data_type(wide)
+                    }
+                    None => next,
+                });
+            }
+            let field = match field {
+                Some(f) => f,
+                None => crate::schema::field_of(&column, declared.get(&column).map(String::as_str))?,
+            };
+            fields.push(field.with_nullable(true));
             recipes.push(Recipe { column, keys });
         }
         fields.push(Field::new(JOB, DataType::Utf8, true));

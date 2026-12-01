@@ -48,6 +48,9 @@ fn ids(rows: &RecordBatch) -> Result<Vec<&str>> {
 
 /// `rows` with `_id`, the string form of each row's `id`, first; rows that carry `_id` stay.
 pub fn keyed(rows: &RecordBatch) -> Result<RecordBatch> {
+    if rows.column_by_name("id").is_some() {
+        unreserved(rows)?; // a client's rows: `_id` comes from `id`
+    }
     if rows.column_by_name("_id").is_some() || rows.num_rows() == 0 {
         return Ok(rows.clone());
     }
@@ -77,6 +80,29 @@ pub fn found(wanted: &[String], rows: &RecordBatch) -> Result<()> {
 
 fn user(name: &str) -> bool {
     !name.starts_with('_')
+}
+
+/// Fails naming the first column of `rows` whose name the system reserves (`_…`).
+fn unreserved(rows: &RecordBatch) -> Result<()> {
+    match rows.schema().fields().iter().find(|f| !user(f.name())) {
+        Some(f) => Err(Error::Invalid(format!("column {:?}: names starting with _ are reserved", f.name()))),
+        None => Ok(()),
+    }
+}
+
+/// `rows` in the column order of the table's fragments (`schema`), null where they lack a column.
+fn conform(rows: RecordBatch, schema: Option<Schema>) -> Result<RecordBatch> {
+    let Some(schema) = schema else { return Ok(rows) };
+    if let Some(f) = rows.schema().fields().iter().find(|f| schema.field_with_name(f.name()).is_err()) {
+        return Err(Error::Invalid(format!("column {:?} is not in the table", f.name())));
+    }
+    let column = |f: &Arc<Field>| match rows.column_by_name(f.name()) {
+        Some(c) => Ok(c.clone()),
+        None if f.is_nullable() => Ok(arrow_array::new_null_array(f.data_type(), rows.num_rows())),
+        None => Err(Error::Invalid(format!("each row needs a value for column {:?}", f.name()))),
+    };
+    let columns = schema.fields().iter().map(column).collect::<Result<Vec<_>>>()?;
+    Ok(RecordBatch::try_new(Arc::new(schema), columns)?)
 }
 
 fn same(a: &dyn Array, i: usize, b: &dyn Array, j: usize) -> bool {
@@ -116,15 +142,16 @@ pub fn first_difference(old: &RecordBatch, new: &RecordBatch) -> Option<usize> {
     differs.or((old.num_rows() != new.num_rows()).then_some(n))
 }
 
-/// The user columns of row `j` of `new` whose values differ from row `i` of `old`.
+/// The user columns of row `j` of `new` whose values differ from row `i` of `old`, or that only
+/// one of them has.
 pub fn changed(old: &RecordBatch, i: usize, new: &RecordBatch, j: usize) -> BTreeSet<String> {
-    let schema = new.schema();
-    let cols = schema.fields().iter().enumerate().filter(|(_, f)| user(f.name()));
-    let differ = cols.filter(|(c, f)| match old.column_by_name(f.name()) {
-        Some(a) => !same(a, i, new.column(*c), j),
-        None => true,
-    });
-    differ.map(|(_, f)| f.name().clone()).collect()
+    let (o, n) = (old.schema(), new.schema());
+    let names = o.fields().iter().chain(n.fields().iter()).map(|f| f.name()).filter(|c| user(c));
+    let differ = |c: &&String| match (old.column_by_name(c), new.column_by_name(c)) {
+        (Some(a), Some(b)) => !same(a, i, b, j),
+        _ => true,
+    };
+    names.filter(differ).cloned().collect()
 }
 
 /// The recipes (column, argument columns) whose cells a re-insert carries: those reading no
@@ -148,7 +175,8 @@ fn positioned(rows: &RecordBatch, block: i64) -> Result<RecordBatch> {
     let schema = rows.schema();
     let rest = schema.fields().iter().zip(rows.columns()).filter(|(f, _)| user(f.name()));
     let (mut fields, mut columns) = (vec![Field::new("_id", DataType::Utf8, false)], vec![]);
-    columns.push(rows.column_by_name("_id").expect("ids checked").clone());
+    let empty = || arrow_array::new_empty_array(&DataType::Utf8);
+    columns.push(rows.column_by_name("_id").cloned().unwrap_or_else(empty)); // none on an empty literal
     fields.push(Field::new("_pos", pos.data_type().clone(), false));
     columns.push(pos);
     for (f, c) in rest {
@@ -219,8 +247,13 @@ fn stored(rows: &RecordBatch) -> Result<RecordBatch> {
 /// Deletes the rows `old` (with `_rowaddr`) and inserts `new` (with `_pos`) in one version,
 /// carrying the cells of rows whose `_id` is in both.
 async fn write(cx: &Ctx<'_>, t: TableId, old: &RecordBatch, (new, block): (RecordBatch, i64)) -> Result<()> {
-    let (delete, new) = (addrs(old), stamped(new, block)?);
-    let head = cx.catalog.head(t).await?;
+    let new = match new.num_rows() {
+        0 => new,
+        _ => {
+            conform(stamped(new, block)?, fg_store::schema::fragment_schema(cx.store, cx.catalog, t).await?)?
+        }
+    };
+    let (delete, head) = (addrs(old), cx.catalog.head(t).await?);
     if new.num_rows() == 0 || head.is_none() {
         let mut files = vec![];
         if new.num_rows() > 0 {
@@ -246,9 +279,15 @@ async fn write(cx: &Ctx<'_>, t: TableId, old: &RecordBatch, (new, block): (Recor
     tables::reinsert(cx.store, cx.catalog, edit).await.map(drop)
 }
 
-async fn editable(cx: &Ctx<'_>, table: &str) -> Result<TableId> {
-    let t = cx.catalog.table_id(table).await?;
-    t.ok_or_else(|| Error::NotFound(format!("table {table:?}")))
+/// Editable `table`'s id: rows are appended, updated and deleted on editable tables only.
+async fn editable(catalog: &fg_store::catalog::Catalog, table: &str) -> Result<TableId> {
+    let t = catalog.table_id(table).await?.ok_or_else(|| Error::NotFound(format!("table {table:?}")))?;
+    match catalog.table_row(t).await?.kind {
+        TableKind::Editable => Ok(t),
+        kind => {
+            Err(Error::Invalid(format!("table {table:?} is {kind:?}, not editable: its rows are computed")))
+        }
+    }
 }
 
 /// Drops input column `column` of editable `table`: a version whose Lance schema lacks it.
@@ -267,8 +306,25 @@ pub async fn drop_column(cx: &Ctx<'_>, table: &str, column: &str) -> Result<()> 
 /// Defines `table` as the literal `rows`, or syncs it to them.
 pub async fn define(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()> {
     let t = cx.catalog.table(table, TableKind::Editable).await?;
-    let rows = &crate::validate::typed(cx.store, cx.catalog, (t, table), &keyed(rows)?).await?;
-    let old = read(cx, t, None).await?;
+    let mut old = read(cx, t, None).await?;
+    if rows.num_rows() == 0 {
+        let none = RecordBatch::new_empty(Arc::new(Schema::empty()));
+        return if old.num_rows() == 0 {
+            Ok(())
+        } else {
+            write(cx, t, &old, (none, cx.blocks.block(t).await?)).await
+        };
+    }
+    let rows = &keyed(rows)?;
+    let gone = |f: &&Arc<Field>| user(f.name()) && rows.column_by_name(f.name()).is_none();
+    let gone: Vec<String> = old.schema().fields().iter().filter(gone).map(|f| f.name().clone()).collect();
+    for column in &gone {
+        drop_column(cx, table, column).await?; // the table follows the literal's columns
+    }
+    if !gone.is_empty() {
+        old = read(cx, t, None).await?;
+    }
+    let rows = &crate::validate::typed(cx.store, cx.catalog, (t, table), rows).await?;
     let Some(k) = first_difference(&old, rows) else { return Ok(()) };
     let block = cx.blocks.block(t).await?;
     let suffix = positioned(&rows.slice(k, rows.num_rows() - k), block)?;
@@ -276,22 +332,33 @@ pub async fn define(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()>
     write(cx, t, &old, (suffix, block)).await
 }
 
-/// Appends `rows`; an `_id` that exists replaces its row.
+/// Appends `rows`; an `_id` that is stored already fails the append, naming it.
 pub async fn append(cx: &Ctx<'_>, table: &str, rows: &RecordBatch) -> Result<()> {
-    let t = editable(cx, table).await?;
+    let t = editable(cx.catalog, table).await?;
     let rows = &crate::validate::typed(cx.store, cx.catalog, (t, table), &keyed(rows)?).await?;
     let block = cx.blocks.block(t).await?;
     let new = positioned(rows, block)?;
     let old = read(cx, t, Some(&ids(rows)?)).await?;
+    if let Some(id) = ids(&old)?.first() {
+        return Err(Error::Invalid(format!("_id {id:?} is stored already: update or delete it")));
+    }
     write(cx, t, &old, (new, block)).await
 }
 
 /// Sets the values `row` names on the row `id`, keeping its position.
 pub async fn update(cx: &Ctx<'_>, table: &str, id: &str, row: &RecordBatch) -> Result<()> {
-    let t = editable(cx, table).await?;
+    let t = editable(cx.catalog, table).await?;
+    unreserved(row)?;
     let old = read(cx, t, Some(&[id])).await?;
     found(&[id.to_owned()], &old)?;
     let row = crate::validate::typed(cx.store, cx.catalog, (t, table), row).await?;
+    if let (Some(a), Some(b)) = (old.column_by_name("id"), row.column_by_name("id"))
+        && !same(a, 0, b, 0)
+    {
+        return Err(Error::Invalid(format!(
+            "update of {id:?} changes its id: delete it and append the new row"
+        )));
+    }
     let new = merge(&stored(&old)?, &row)?;
     write(cx, t, &old, (new, cx.blocks.block(t).await?)).await
 }
@@ -302,7 +369,7 @@ async fn commit(cx: &Ctx<'_>, change: Change) -> Result<()> {
 }
 
 pub async fn delete(cx: &Ctx<'_>, table: &str, ids: &[String]) -> Result<()> {
-    let t = editable(cx, table).await?;
+    let t = editable(cx.catalog, table).await?;
     let wanted: Vec<&str> = ids.iter().map(String::as_str).collect();
     let old = read(cx, t, Some(&wanted)).await?;
     found(ids, &old)?;
@@ -353,7 +420,7 @@ impl crate::Shared {
     /// A client writer's grant. If no publish stream opens within the lease TTL, the writer's gen
     /// ends with nothing, so it never holds intake open.
     pub(crate) async fn write_grant(self: &Arc<Self>, table: &str) -> Result<WriteGrant> {
-        let t = self.table(table).await?;
+        let t = editable(&self.catalog, table).await?;
         let (tag, generation) = (self.blocks.job().await?, self.blocks.generation().await?);
         let mut grant = IdGrant::default();
         let ids = self.blocks.ids(&mut grant).await?;

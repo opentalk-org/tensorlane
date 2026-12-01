@@ -10,6 +10,12 @@ fn rows(ids: &[&str], columns: &[(&str, &[i64])]) -> RecordBatch {
     RecordBatch::try_from_iter([("_id", id)].into_iter().chain(cols)).unwrap()
 }
 
+/// An update's row: the values it sets, with no system column (those are reserved).
+fn set(columns: &[(&str, &[i64])]) -> RecordBatch {
+    let cols = columns.iter().map(|(n, v)| (*n, Arc::new(Int64Array::from(v.to_vec())) as ArrayRef));
+    RecordBatch::try_from_iter(cols).unwrap()
+}
+
 #[test]
 fn edit_rules() {
     // A missing id fails before anything is written, so no version is made.
@@ -42,6 +48,12 @@ fn edit_rules() {
     let (y, w, c) = (args(&["x"]), args(&["z"]), args(&[]));
     let recipes = [("y", &y[..]), ("w", &w[..]), ("c", &c[..])];
     assert_eq!(carried(recipes, &changed), ["w", "c"]);
+    let dropped = rows(&["a"], &[("x", &[1])]);
+    assert_eq!(
+        super::changed(&old, 0, &dropped, 0),
+        ["z".to_owned()].into(),
+        "a column the new row lacks changed"
+    );
     // `_id` is the string form of a literal's `id`; a null or repeated id fails naming it.
     let lit = |id: ArrayRef| keyed(&RecordBatch::try_from_iter([("id", id)]).unwrap());
     assert_eq!(lit(Arc::new(Int64Array::from(vec![7]))).unwrap().column(0).as_string::<i32>().value(0), "7");
@@ -64,7 +76,7 @@ async fn single_row_edits_read_only_their_rows_fragment() {
     let (c, tails): (_, Vec<_>) =
         (files[1].id, files.iter().map(|f| (f.id, f.tail_start..f.tail_end)).collect());
     s.faults.take_requests();
-    update(&cx, "t", "c", &rows(&["c"], &[("x", &[9])])).await.unwrap();
+    update(&cx, "t", "c", &set(&[("x", &[9])])).await.unwrap();
     delete(&cx, "t", &["d".into()]).await.unwrap();
     // Other fragments are probed in their `_id` runs, in their tails; only the rows' own are read.
     let d = files[2].id;
@@ -89,7 +101,7 @@ async fn written_rows_carry_their_row_stamp() {
     let cx = Ctx { store: &store, catalog: &catalog, blocks: &Blocks::new(catalog.clone()) };
     define(&cx, "t", &rows(&["a", "b"], &[("x", &[1, 2])])).await.unwrap();
     append(&cx, "t", &rows(&["c"], &[("x", &[3])])).await.unwrap();
-    update(&cx, "t", "a", &rows(&["a"], &[("x", &[9])])).await.unwrap();
+    update(&cx, "t", "a", &set(&[("x", &[9])])).await.unwrap();
     let t = catalog.table_id("t").await.unwrap().unwrap();
     let all = read(&cx, t, None).await.unwrap();
     let pos = Pos::from_arrow(all.column_by_name("_pos").unwrap().as_list::<i32>()).unwrap();
@@ -119,7 +131,14 @@ async fn client_rows_must_widen_to_the_stored_types() {
     let wrong = [
         define(&cx, "t", &text("a")).await,
         append(&cx, "t", &text("c")).await,
-        update(&cx, "t", "a", &text("a")).await,
+        update(
+            &cx,
+            "t",
+            "a",
+            &RecordBatch::try_from_iter([("x", Arc::new(StringArray::from(vec!["one"])) as ArrayRef)])
+                .unwrap(),
+        )
+        .await,
         append(&cx, "t", &one(&["c"], Arc::new(float)).unwrap()).await,
     ];
     for w in wrong {

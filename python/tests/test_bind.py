@@ -149,7 +149,7 @@ def test_binding_rules(p, native):
 
 
 def test_graph_ir_matches_golden_shared_with_rust(p, monkeypatch):
-    monkeypatch.setattr(bind.Op, "key", lambda self, lock: bytes([len(self.name)]) * 16)
+    monkeypatch.setattr(bind.Op, "key", lambda self, lock, ranks=1: bytes([len(self.name)]) * 16)
     monkeypatch.setattr(bind.Op, "entry", property(lambda self: f"m:{self.name}"))
     t, p._rt = fg.Table(p, name="t", editable=True), types.SimpleNamespace(define_writer=lambda *a: None)
     total = fg.op(red, name="total")(t)
@@ -192,6 +192,9 @@ def test_entry_point_validation(p):
         ValueError: [
             lambda: fg.project(""),
             lambda: fg.project("a/b"),
+            lambda: fg.project(".."),
+            lambda: fg.project("."),
+            lambda: fg.project("a\\b"),
             lambda: p.table(""),
             lambda: p.table("a.b"),
             lambda: p.run(),

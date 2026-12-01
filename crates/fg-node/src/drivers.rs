@@ -355,7 +355,7 @@ pub(crate) async fn slots(
     if let Err(refused) = node.host.guard.admit(&op.name, &op.op_key) {
         return refusing(refused.to_string()).await;
     }
-    let slots = node.worker_slots(lease, op, n).await?;
+    let slots = node.worker_slots(lease, op, n).await?.op(&op.name);
     if let Some(init) = crate::stamp::init(op)? {
         slots.instance(init.instance, init);
     }

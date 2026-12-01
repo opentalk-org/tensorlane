@@ -392,5 +392,5 @@ pub fn env(graph: &fg_logic::ir::GraphSpec, names: &[Name], submit: &Submit) -> 
     let runs = |w: &&WorkerDef| w.ops.iter().any(|l| ops.contains(&l.op.as_str()));
     let workers = submit.workers.iter().filter(runs).cloned().collect();
     let (bundle, lock) = (submit.meta.bundle.clone(), submit.meta.lock);
-    Env { bundle, bundle_at: None, lock, workers, seed_ranks: false }
+    Env { bundle, lock, workers, ..Env::default() }
 }

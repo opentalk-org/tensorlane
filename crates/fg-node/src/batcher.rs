@@ -280,12 +280,12 @@ impl Limit {
         self.rows.load(Relaxed)
     }
 
-    /// A call of `rows` rows took `took`: a full quick call doubles the rows per call, a slow one
-    /// halves them.
+    /// A call of `rows` rows took `took`: a quick call makes the rows per call at least twice
+    /// its rows, a slow one halves them.
     pub(crate) fn timed(&self, rows: usize, took: Duration) {
         let now = self.rows();
         let next = match took {
-            t if t < QUICK && rows >= now => (now * 2).min(MAX_ROWS),
+            t if t < QUICK => now.max(rows * 2).min(MAX_ROWS),
             t if t > 8 * QUICK => (now / 2).max(1),
             _ => now,
         };

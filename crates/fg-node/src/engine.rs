@@ -201,8 +201,7 @@ impl Node {
             sink.tables(calls.into_iter().map(|c| (c, mpsc::channel(1).0)).collect(), BTreeSet::new());
             actor.serve(asks, &mut sink).await?;
             sink.publish(Round::Now).await?;
-            sink.publisher.settled().await?;
-            return Ok(vec![(lease.table, sink.publisher.seq())]);
+            return sink.settle_all().await;
         }
         let dir = self.host.tmp.call()?;
         let drivers = crate::calls::build(self, &lease, &ir, (dir.path(), &p.packed)).await?;

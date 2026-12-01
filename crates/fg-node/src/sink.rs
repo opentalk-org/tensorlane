@@ -39,7 +39,12 @@ pub(crate) struct Sink {
     pub(crate) starting: Option<Queue>,
     /// The blobs the lease's workers put, packed when a cell run names them.
     pub(crate) puts: crate::serve::Puts,
+    /// The output lines of the lease's workers, for `fg.logs`.
+    logs: Option<Arc<crate::tmpdir::LeaseLogs>>,
 }
+
+/// How long a finished lease waits for its calls' last output lines.
+const LOG_WAIT: Duration = Duration::from_secs(1);
 
 impl Sink {
     pub(crate) fn new(
@@ -51,8 +56,8 @@ impl Sink {
         let tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
         let (internal, routed, out) = (BTreeSet::new(), VecDeque::new(), (publisher.table(), out));
         let (fragments, starting, puts) = (None, None, Default::default());
-        let edges = vec![];
-        Sink { store, publisher, internal, routed, out, edges, tick, fragments, starting, puts }
+        let (edges, logs) = (vec![], crate::tmpdir::lease_logs());
+        Sink { store, publisher, internal, routed, out, edges, tick, fragments, starting, puts, logs }
     }
 
     /// The lease also writes the tables of `others`; `internal` are those its drivers read.
@@ -150,9 +155,11 @@ impl Sink {
         self.record(fg_store::system::CALLS, batch)
     }
 
-    /// Log records (`records::Logs`) for the lease's `fg.logs` publisher, as `call` does.
-    pub(crate) fn log(&mut self, batch: RecordBatch) {
-        self.record(fg_store::system::LOGS, batch)
+    /// Moves the lease's output lines so far to its `fg.logs` publisher; whether there were any.
+    fn lines(&mut self) -> Result<bool> {
+        let lines = self.logs.as_ref().map(|l| l.take());
+        let batch = lines.map(|(lines, dropped)| crate::records::logs(lines, dropped)).transpose()?.flatten();
+        Ok(batch.map(|b| self.record(fg_store::system::LOGS, b)).is_some())
     }
 
     fn record(&mut self, dataset: &str, batch: RecordBatch) {
@@ -196,6 +203,7 @@ impl Sink {
     /// Publishes the next part of each table: always for `Now`, when it holds anything for
     /// `Interval`.
     pub(crate) async fn publish(&mut self, round: Round) -> Result<()> {
+        self.lines()?;
         self.publisher.write_errors(&self.store).await?;
         for p in &mut self.publisher.siblings {
             p.write_errors(&self.store).await?;
@@ -205,6 +213,12 @@ impl Sink {
 
     /// Waits until every part sent is committed; returns each table's last seq (`Ended.last`).
     pub(crate) async fn settle_all(&mut self) -> Result<Vec<(TableId, u64)>> {
+        if let Some(logs) = self.logs.clone() {
+            logs.settle(LOG_WAIT).await; // a call's last lines may trail its reply
+            if self.lines()? {
+                self.publish(Round::Now).await?;
+            }
+        }
         let mut last = vec![];
         self.publisher.settled().await?;
         last.push((self.publisher.table(), self.publisher.seq()));

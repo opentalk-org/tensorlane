@@ -149,7 +149,7 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
         }
         Rpc::Status { job } => {
             let (state, error) = s.status(job, Wait::Now).await?;
-            Ok(ControlAnswer { reply: Reply::Status { state, error }, rows: vec![s.status_rows(job)] })
+            reply(Reply::Status { state, error })
         }
         Rpc::Cancel { job } => {
             s.stop(job, crate::jobs::Event::Cancel).await;
@@ -291,9 +291,8 @@ pub(crate) async fn control(s: &Arc<Shared>, rpc: Rpc, batches: Vec<RecordBatch>
             s.remove_node(&node).await?;
             reply(Reply::Done)
         }
-        Rpc::CacheGc | Rpc::WorkerScale { .. } | Rpc::ClusterToken => {
-            later("cache gc, scaling and cluster membership", 5)
-        }
+        Rpc::CacheGc => reply(Reply::Json(s.cache_gc().await?)),
+        Rpc::WorkerScale { .. } | Rpc::ClusterToken => later("scaling and cluster membership", 5),
     }
 }
 

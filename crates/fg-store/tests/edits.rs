@@ -165,3 +165,39 @@ async fn an_all_null_column_takes_its_first_type() {
     let n = tables::take(&e.1, u, retyped, &at, &["n"]).await.unwrap();
     assert_eq!((n.column(0).data_type(), n.column(0).null_count()), (&arrow_schema::DataType::Utf8, 1));
 }
+
+#[tokio::test]
+async fn fragments_of_other_columns_widen_the_table() {
+    // A writer yielding records of several types writes fragments of different columns.
+    let e = table(&["a"]).await;
+    let u = e.2.create_table("u").await.unwrap();
+    let only = |b: RecordBatch, keep: &[&str]| {
+        let idx: Vec<usize> = keep.iter().map(|c| b.schema().index_of(c).unwrap()).collect();
+        b.project(&idx).unwrap()
+    };
+    let with_y = |b: RecordBatch| {
+        let y: ArrayRef = Arc::new(StringArray::from_iter_values((0..b.num_rows()).map(|i| format!("y{i}"))));
+        let mut fields: Vec<_> = b.schema().fields().iter().cloned().collect();
+        fields.push(Arc::new(arrow_schema::Field::new("y", arrow_schema::DataType::Utf8, true)));
+        let columns = [b.columns().to_vec(), vec![y]].concat();
+        RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns).unwrap()
+    };
+    let write =
+        async |t, id: u64, b: &RecordBatch| tables::write_fragment(&e.1, t, FileId(id), b).await.unwrap();
+    let commit = async |t, files| {
+        tables::commit(&e.1, &e.2, &[Change { table: t, files, deletes: vec![], job: None }]).await.unwrap()
+    };
+    // First commit: one fragment with x, one with y and no x.
+    let first = vec![
+        write(u, 40, &rows(&[("p", [1, 0], 1)])).await,
+        write(u, 41, &only(with_y(rows(&[("q", [2, 0], 2)])), &["_id", "_pos", "y"])).await,
+    ];
+    commit(u, first).await;
+    // A later commit brings a third column order: y before x.
+    let later = only(with_y(rows(&[("r", [3, 0], 3)])), &["_id", "y", "_pos", "x"]);
+    commit(u, vec![write(u, 42, &later).await]).await;
+    let q = "SELECT concat(_id, ':', coalesce(CAST(x AS VARCHAR), '-'), ':', coalesce(y, '-')) FROM u ORDER BY _pos";
+    let got = sql::query(&e.1, &e.2, q).await.unwrap();
+    let got: Vec<&str> = got.iter().flat_map(|b| b.column(0).as_string::<i32>().iter().flatten()).collect();
+    assert_eq!(got, ["p:1:-", "q:-:y0", "r:3:y0"]);
+}

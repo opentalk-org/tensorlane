@@ -26,8 +26,6 @@ use fg_store::auth;
 use fg_store::seal::{seal, unseal};
 use std::time::Duration;
 
-/// Client blob locations kept in memory; a rerun's bundle is found without a store read.
-
 /// K22: `FG_SEAL_KEY_FILE`, else `$XDG_CONFIG_HOME/fieldgraph/seal.key` (`~/.config/…`).
 pub fn seal_key_file() -> std::path::PathBuf {
     let home = || std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config");

@@ -139,6 +139,16 @@ def test_all_failed_op_fails_the_job(p):
     assert p.sql("SELECT count(y) AS n FROM t").to_pylist() == [{"n": 0}]
 
 
+def test_a_job_failure_outside_rows_leaves_an_error_row_naming_it(p):
+    p.table("t", rows(3))
+    job = p.run(p.view("dup", "SELECT 'same' AS _id, x FROM t")).wait(60)  # fails at commit
+    assert job.status == "failed"
+    got = p.sql("SELECT message FROM fg.errors WHERE job = ?", [job.id]).to_pylist()
+    assert got and all("same" in r["message"] for r in got), (
+        f"a failed job names its cause in fg.errors: {got}"
+    )
+
+
 def test_retries_count_attempts_and_timeouts_fail_attempts(p, tmp_path):
     log = str(tmp_path / "log")
     t = p.table("t", rows(6))

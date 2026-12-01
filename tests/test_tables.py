@@ -88,6 +88,41 @@ def test_duplicate_literal_ids_fail_with_evidence(p):
         p.table("t", [{"id": "dup-id", "x": 1}, {"id": "ok", "x": 2}, {"id": "dup-id", "x": 3}])
 
 
+def test_append_of_a_stored_id_fails_naming_it(p):
+    t = p.table("t", [{"id": "a", "x": 1}, {"id": "b", "x": 2}])
+    before = versions(p, "t")
+    with pytest.raises(ValueError, match="'b'|\"b\""):
+        t.append([{"id": "c", "x": 3}, {"id": "b", "x": 9}])
+    assert versions(p, "t") == before and p.get(t.x) == [1, 2]
+
+
+def test_reserved_names_in_rows_are_refused(p):
+    for row in ({"id": 1, "_id": "zz"}, {"id": 1, "_pos": 5}, {"id": 1, "__fg_h": b"h"}):
+        with pytest.raises(ValueError, match="reserved"):
+            p.table("s", [row])
+    t = p.table("s", [{"id": 1, "x": 1}])
+    with pytest.raises(ValueError, match="reserved"):
+        t.append([{"id": 2, "_pos": 1}])
+    with pytest.raises(ValueError, match="reserved"):
+        t.update("1", _id="y")
+    assert p.sql("SELECT _id, id, x FROM s").to_pylist() == [{"_id": "1", "id": 1, "x": 1}]
+
+
+def test_literal_sync_follows_the_supplied_columns(p):
+    t = p.table("r", [{"id": 1, "x": 1}, {"id": 2, "x": 2}])
+    p.table("r", [{"id": 2}, {"id": 3}])  # x dropped
+    assert p.sql("SELECT * FROM r ORDER BY _pos").to_pylist() == [
+        {"_id": "2", "id": 2},
+        {"_id": "3", "id": 3},
+    ]
+    p.table("r", [{"id": 2, "z": "a"}])  # z added
+    t.append([{"id": 4}])  # z missing: null
+    rows = p.sql("SELECT _id, z FROM r ORDER BY _pos").to_pylist()
+    assert rows == [{"_id": "2", "z": "a"}, {"_id": "4", "z": None}]
+    p.table("r", [])
+    assert p.sql("SELECT count(*) AS n FROM r").to_pylist() == [{"n": 0}]
+
+
 def test_select_star_is_id_and_user_columns(p):
     p.table("t", [{"id": "a", "x": 1}])
     assert sorted(p.sql("SELECT * FROM t").to_arrow().column_names) == ["_id", "id", "x"]
@@ -212,3 +247,18 @@ def test_stored_tables_open_without_fieldgraph(p, store):
     direct = lance.dataset(str(store / "tables" / "t.lance")).to_table(columns=["_id", "x"]).to_pylist()
     via_sql = p.sql("SELECT _id, x FROM t").to_pylist()
     assert sorted(direct, key=lambda r: r["_id"]) == sorted(via_sql, key=lambda r: r["_id"])
+
+
+def test_edits_need_an_editable_table_and_keep_ids(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    v = p.view("v", "SELECT _id, id, x FROM t")
+    assert p.run(v).wait(30).status == "succeeded"
+    for edit in (lambda: v.append([{"id": "b", "x": 2}]), lambda: v.update("a", x=2), lambda: v.delete("a")):
+        with pytest.raises(ValueError, match="not editable"):
+            edit()
+    with pytest.raises(ValueError, match="id"):
+        t.update("a", id="b")  # `id` names the row; an update keeps it
+    assert p.sql("SELECT _id, id, x FROM t").to_pylist() == [{"_id": "a", "id": "a", "x": 1}]
+    # An empty literal after a non-empty one empties the table.
+    p.table("t", [])
+    assert p.sql("SELECT count(*) AS n FROM t").to_pylist() == [{"n": 0}]

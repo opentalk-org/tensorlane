@@ -8,7 +8,7 @@
 use crate::budget::{Disk, Gate, Limits, Watched};
 use crate::env::{EnvSpec, Envs, Held, Launch};
 use crate::procs::{Slots, Start};
-use crate::tmpdir::Tmp;
+use crate::tmpdir::{Tmp, with_lease_logs};
 use crate::{Launcher, Node};
 use fg_link::{Link, Listener, Stream};
 use fg_logic::ir::OpSpec;
@@ -66,8 +66,7 @@ pub(crate) struct Host {
     pub(crate) disk: Disk,
     /// The data endpoint peers dial, once `serve_data` listens.
     pub(crate) data: Mutex<String>,
-    /// Running gens and the sender of their live edge events, each with its writer gen
-    /// (`serve_data` routes `edge/`).
+    /// Running gens and the sender of their live edge events and writer gen (for `edge/`).
     pub(crate) gens: Mutex<BTreeMap<GenId, Option<crate::serve::LiveTx>>>,
     pub(crate) envs: Arc<Envs>,
     /// Set by `Drain`: take no new lease, and end `serve` once the running ones ended.
@@ -125,7 +124,7 @@ impl Host {
         let (name, hidden) = (def.map(|d| d.name.clone()), self.guard.hidden());
         let mut launch = Launch { python, name, hidden, ..Launch::default() };
         if let Some((hash, at)) = crate::env::placed(env)? {
-            let bundle = self.envs.bundle(store, hash, at).await?;
+            let bundle = self.envs.bundle(store, hash, at, env.bundle_bytes.as_ref()).await?;
             launch.vars.push(("FG_BUNDLE".into(), bundle.display().to_string()));
             held.push(self.envs.hold(bundle));
         }
@@ -214,11 +213,11 @@ impl Node {
     /// started as `Host::launch` says, at most `concurrency` × 4 open calls each, a `TMPDIR` per
     /// call, new calls held while the node is over its budget, and a lost worker replaced.
     pub(crate) async fn worker_slots(&self, lease: &Lease, op: &OpSpec, n: usize) -> Result<Slots<'static>> {
-        let host = self.host.clone();
-        let client = self.procs.interpreter(&op.lang);
+        let (host, client) = (self.host.clone(), self.procs.interpreter(&op.lang));
         let (mut launch, held) = host.launch(&self.store, &lease.env, op, &client).await?;
         launch.vars.extend(crate::drivers::ranks(&lease.region));
-        let (procs, lang, held) = (self.procs.clone(), op.lang.clone(), Arc::new(held));
+        let (procs, lang, held, name) =
+            (self.procs.clone(), op.lang.clone(), Arc::new(held), launch.name.clone());
         let start: Start = Box::new(move || {
             let (procs, lang, launch, _held) = (procs.clone(), lang.clone(), launch.clone(), held.clone());
             Box::pin(async move { procs.take_in(&lang, &launch).await })
@@ -229,7 +228,7 @@ impl Node {
         }
         let depth = op.exec.concurrency.max(1) * 4;
         let slots = Slots::start(workers, start).depth(depth).blobs(self.store.clone(), self.puts.clone());
-        Ok(slots.tmp(host.tmp.clone()).gate(host.gate.clone()))
+        Ok(slots.tmp(host.tmp.clone()).gate(host.gate.clone()).scaled(self.procs.shared.clone(), name))
     }
 }
 
@@ -248,7 +247,9 @@ async fn control(node: Arc<Node>, host: Arc<Host>, stream: Stream) {
             Msg::Scale(s) => scale(&node, &host, &s.worker, s.count).await,
             Msg::Gc => {
                 let host = host.clone();
-                drop(tokio::task::spawn_blocking(move || gc(&host)).await);
+                let gone = tokio::task::spawn_blocking(move || gc(&host)).await.unwrap_or_default();
+                let gone = serde_json::to_string(&gone).unwrap_or_default(); // the paths removed
+                drop(stream.send(Msg::Reply(fg_model::rpc::Reply::Json(gone))).await);
             }
             _ => {}
         }
@@ -299,7 +300,7 @@ async fn lease(
     let (out, mut computed) = mpsc::channel(QUEUE);
     tokio::spawn(async move { while computed.recv().await.is_some() {} });
     let ((control, orders), (replies, answers)) = (mpsc::channel(QUEUE), mpsc::channel(QUEUE));
-    let run = async { node.run_replying(*lease, events, (orders, Some(replies)), &link, out).await };
+    let run = with_lease_logs(node.run_replying(*lease, events, (orders, Some(replies)), &link, out));
     let outcome = tokio::select! {
         done = run => match done {
             Ok(last) => Some((last, Outcome::Done)),

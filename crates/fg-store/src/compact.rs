@@ -2,9 +2,11 @@
 //! rewritten into fragments of up to 2M rows, and every computed column's cell runs on them are
 //! folded to one run per column and op key, newest cell per row. The new files carry their key-map
 //! runs in their tails (`_id`, and the cache entries with the same cell keys), so a compacted value
-//! still hits and the round's catalog swap is the whole remap. Field renames and drops rewrite
-//! only the manifest.
+//! still hits and the round's catalog swap is the whole remap. Field renames, drops and retypes
+//! rewrite only the manifest; an edit's re-insert (`reinsert`) rewrites rows with their cells.
 
+use crate::catalog::Catalog;
+use crate::commit::{Change, commit};
 use crate::objstore::Store;
 use crate::overlay::{Columns, OverlayTable};
 use crate::tables::{FileRef, write_indexed};
@@ -213,4 +215,78 @@ pub async fn retype(
     let base = object_store::path::Path::from(store.table_path(t));
     let tx = lance::dataset::transaction::Transaction::new(m.version, op, None);
     Ok(crate::lancefile::put_manifest(store, &base, tx, Some(&m), None, &[]).await?.version)
+}
+
+/// Moves one cell of `column` from the deleted row `from` to row `to` of the re-inserted rows.
+#[derive(Clone, Debug)]
+pub struct Carry {
+    pub from: RowAddr,
+    pub to: u32,
+    pub column: String,
+}
+
+/// Deletes `delete` and re-inserts `rows` as a new fragment, with the carried cells as one run per
+/// column on it, in one version. `ids` are file ids to use.
+#[derive(Clone, Debug)]
+pub struct Reinsert {
+    pub table: TableId,
+    pub delete: Vec<RowAddr>,
+    pub rows: RecordBatch,
+    pub carry: Vec<Carry>,
+    pub ids: Range<u64>,
+    /// The table's `index=` columns: the fragment carries their runs.
+    pub index: Vec<String>,
+}
+
+/// Returns the written files: the fragment, then one cell run per carried column. The carried
+/// cells are read in one parallel step, only the entries carried; the fragment and the runs are
+/// then written in parallel.
+pub async fn reinsert(store: &Store, catalog: &Catalog, e: Reinsert) -> Result<Vec<FileRef>> {
+    let t = e.table;
+    let mut ids = e.ids.clone().map(FileId);
+    let mut next = || ids.next().ok_or_else(|| Error::Invalid("re-insert: out of file ids".into()));
+    let fragment = next()?;
+    let head = catalog.head(t).await?.ok_or_else(|| Error::NotFound(format!("table {}", t.0)))?;
+    let (recipes, files) = futures::try_join!(catalog.recipes(t), catalog.files(t, head))?;
+    let mut columns: BTreeMap<&str, Vec<&Carry>> = BTreeMap::new();
+    for c in &e.carry {
+        columns.entry(&c.column).or_default().push(c);
+    }
+    let mut reads = vec![];
+    for (column, carry) in &columns {
+        let recipe = recipes.iter().find(|r| r.column_name == *column);
+        let op_key = recipe.ok_or_else(|| Error::Invalid(format!("no recipe for {column}")))?.op_key;
+        let on = |f: &&File| {
+            f.column_name.as_deref() == Some(*column) && f.op_key == Some(op_key) && f.id != f.fragment
+        };
+        for f in files.iter().filter(on) {
+            let offsets: Vec<u32> =
+                carry.iter().filter(|c| c.from.file() == f.fragment).map(|c| c.from.offset()).collect();
+            if !offsets.is_empty() {
+                reads.push(async move {
+                    Ok::<_, Error>((*column, cellrun_io::read_at(store, f, &offsets).await?))
+                });
+            }
+        }
+    }
+    let read: Vec<(&str, CellRun)> = try_join_all(reads).await?;
+    let mut writes = vec![];
+    for (column, mut carry) in columns {
+        let runs: Vec<CellRun> = read.iter().filter(|r| r.0 == column).map(|r| r.1.clone()).collect();
+        let op_key = runs.first().map(|r| r.op_key);
+        carry.sort_by_key(|c| c.to);
+        let picked = carry.iter().filter_map(|c| Some((c.to, cellrun_io::cell(&runs, c.from, op_key?)?)));
+        let picked: Vec<_> = picked.collect();
+        if let (Some(op_key), false) = (op_key, picked.is_empty()) {
+            let run = cellrun_io::gather(fragment, column, op_key, &runs, &picked)?;
+            let id = next()?;
+            writes.push(async move { cellrun_io::write(store, t, id, &run).await });
+        }
+    }
+    let (data, runs) =
+        futures::try_join!(write_indexed(store, t, fragment, &e.rows, &e.index), try_join_all(writes))?;
+    let written: Vec<FileRef> = std::iter::once(data).chain(runs).collect();
+    let change = Change { table: t, files: written.clone(), deletes: e.delete, job: None };
+    commit(store, catalog, &[change]).await?;
+    Ok(written)
 }

@@ -109,6 +109,8 @@ pub(crate) struct Shared {
     wake: Arc<Notify>,
     /// Woken when a node says hello.
     hellos: Notify,
+    /// Per node, who waits for its answer to `Gc` (`fg cache gc`).
+    node_gcs: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<String>>>,
     /// The cluster's other projects, for SQL (`set_projects`).
     projects: std::sync::OnceLock<Arc<dyn fg_store::serve::Fleet>>,
     closed: AtomicBool,
@@ -121,6 +123,8 @@ pub(crate) struct Shared {
     key: std::sync::OnceLock<[u8; 32]>,
     /// Where client blobs (bundles) sit, by hash: at most `admin::BLOBS` entries.
     blobs: Mutex<HashMap<String, [u8; 16]>>,
+    /// The last blobs of at most 1 MiB clients sent, which leases carry (`chains::CARRIED`).
+    carried: Mutex<std::collections::VecDeque<(String, Vec<u8>)>>,
 }
 
 #[derive(Clone)]
@@ -158,6 +162,7 @@ impl Coordinator {
             asked: Mutex::default(),
             wake: Arc::default(),
             hellos: Notify::new(),
+            node_gcs: Mutex::default(),
             projects: std::sync::OnceLock::new(),
             closed: AtomicBool::new(false),
             started: AtomicU64::new(0),
@@ -165,6 +170,7 @@ impl Coordinator {
             config,
             key: std::sync::OnceLock::new(),
             blobs: Mutex::default(),
+            carried: Mutex::default(),
         });
         tokio::spawn(rounds(Arc::downgrade(&s), s.wake.clone()));
         tokio::spawn(watch(Arc::downgrade(&s)));

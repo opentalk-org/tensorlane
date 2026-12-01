@@ -75,6 +75,10 @@ def test_speed_stream_memory_bounded(home):
     shapes.memory_bounded("stream", home)
 
 
+def test_speed_chain_memory_bounded(home):
+    shapes.memory_bounded("chain", home)
+
+
 def test_speed_stream_copies(home):
     shapes.copies("stream", home)
 

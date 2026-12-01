@@ -89,15 +89,16 @@ async fn worker_output_is_captured_by_call_and_never_reaches_the_terminal() {
     let argv = ["sh", "-c", &script, &exe].map(str::to_owned).to_vec();
     let procs = Procs::new(vec![Launcher { lang: "t".into(), argv }], Duration::from_secs(60)).unwrap();
     let w = procs.take("t").await.unwrap();
+    let logs = std::sync::Arc::new(crate::tmpdir::LeaseLogs::default());
+    w.tag.out.own(Some((logs.clone(), "op".into())));
     let mut got = vec![];
     fg_testkit::eventually(Duration::from_secs(5), async || {
-        let lines = std::mem::take(&mut *procs.shared.logs.lock().unwrap());
-        got.extend(lines.into_iter().map(|l| (l.call, l.stream, l.line, l.process == w.pid())));
+        let lines = logs.take().0;
+        got.extend(lines.into_iter().map(|l| (l.1.call, l.1.stream, l.1.line, l.1.process == w.pid())));
         got.iter().any(|l| l.2 == "out")
     })
     .await;
-    let marks = [(Some("K"), "end", ""), (Some("K"), "stdout", "hello"), (Some("K"), "stderr", "oops")];
-    for line in marks.into_iter().chain([(None, "stdout", "out")]) {
+    for line in [(Some("K"), "stdout", "hello"), (Some("K"), "stderr", "oops"), (None, "stdout", "out")] {
         assert!(got.contains(&(line.0.map(String::from), line.1, line.2.into(), true)), "{got:?}");
     }
     assert!(!got.iter().any(|l| l.2.contains("\x1ffg")), "markers are not log lines");
@@ -121,4 +122,31 @@ async fn slots_give_their_workers_back_while_still_shared() {
     let _busy = slots.room().await.unwrap();
     let back: Vec<bool> = slots.release().await.into_iter().map(|(_, up)| up).collect();
     assert_eq!(back, [false], "a busy worker is killed");
+}
+
+#[tokio::test]
+async fn live_scaling_grows_slots_and_drains_the_newest() {
+    let procs = Arc::new(procs(Duration::from_secs(60)));
+    let launch = Launch { name: Some("w".into()), ..Launch::default() };
+    let (p, l) = (procs.clone(), launch.clone());
+    let start: Start = Box::new(move || {
+        let (p, l) = (p.clone(), l.clone());
+        Box::pin(async move { p.take_in("t", &l).await })
+    });
+    let first = vec![procs.take_in("t", &launch).await.unwrap(), procs.take_in("t", &launch).await.unwrap()];
+    let slots = Slots::start(first, start).scaled(procs.shared.clone(), Some("w".into()));
+    let named = || procs.workers().into_iter().filter(|w| w.name == "w" && w.status != "draining").count();
+    procs.scale("w", 4).await;
+    let busy: Vec<_> = futures::future::join_all((0..4).map(|_| slots.room())).await;
+    assert_eq!(named(), 4, "the next calls start the grown workers");
+    drop(busy);
+    procs.scale("w", 1).await;
+    for _ in 0..4 {
+        drop(slots.room().await.unwrap()); // a draining slot with no open call stops
+    }
+    let alive = || procs.workers().into_iter().filter(|w| w.name == "w").count();
+    fg_testkit::eventually(Duration::from_secs(5), async || alive() == 1).await;
+    for (w, _) in slots.release().await {
+        w.kill().await;
+    }
 }

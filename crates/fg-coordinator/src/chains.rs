@@ -19,6 +19,9 @@ use fg_logic::ir::{GraphSpec, Name, Target};
 use fg_model::fleet::{Chain, LinkRow};
 use fg_model::ids::{JobId, Key, TableId};
 use fg_model::lease::{ChainStart, Lease};
+
+/// How many blobs `Shared::carry` keeps.
+const CARRIED: usize = 8;
 use fg_model::part::{LinkRecord, Part};
 use fg_model::record::{ChainKind, Query, Time};
 use fg_model::rpc::{ActorRoute, JobMeta, Submit};
@@ -84,6 +87,7 @@ fn record(l: LinkRow) -> Result<LinkRecord> {
     })
 }
 
+/// Client blob locations kept in memory; a rerun's bundle is found without a store read.
 const BLOBS: usize = 1024;
 
 /// Which packs `Shared::blobs_in` searches.
@@ -113,6 +117,7 @@ impl Shared {
                 if blobs::hash(data) != hash {
                     return Err(Error::Invalid(format!("blob {hash} does not hash to its name")));
                 }
+                self.carry(hash, data);
                 if self.blob_at(hash).await?.is_some() {
                     continue;
                 }
@@ -138,6 +143,20 @@ impl Shared {
     /// Where blob `hash` sits among the client packs (no table), newest first.
     pub(crate) async fn blob_at(&self, hash: &str) -> Result<Option<[u8; 16]>> {
         Ok(self.blobs_in(&[hash], Packs::Client).await?.pop().flatten())
+    }
+
+    /// Keeps blob `hash` for the leases that run it, the last `CARRIED` of at most 1 MiB.
+    fn carry(&self, hash: &str, data: &[u8]) {
+        let mut carried = self.carried.lock().unwrap();
+        if data.len() <= 1 << 20 && !carried.iter().any(|(h, _)| h == hash) {
+            carried.truncate(CARRIED - 1);
+            carried.push_front((hash.to_owned(), data.to_vec()));
+        }
+    }
+
+    /// The bytes of blob `hash` when this coordinator holds them.
+    pub(crate) fn carried(&self, hash: &str) -> Option<Vec<u8>> {
+        self.carried.lock().unwrap().iter().find(|(h, _)| h == hash).map(|(_, b)| b.clone())
     }
 
     pub(crate) fn remember_blob(&self, hash: &str, at: [u8; 16]) {

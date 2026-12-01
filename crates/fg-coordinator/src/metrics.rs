@@ -159,6 +159,7 @@ impl crate::Shared {
     }
 
     /// `fg status` rows of a running job (rates, ETA, stall), none once it ended.
+    #[expect(dead_code, reason = "`fg status` (CLI, MVP 5) serves these rows")]
     pub(crate) fn status_rows(&self, job: JobId) -> RecordBatch {
         match self.runs.lock().unwrap().get(&job) {
             Some(run) => of_run(run, 0, status_rows),

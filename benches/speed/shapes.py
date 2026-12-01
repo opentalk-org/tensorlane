@@ -83,6 +83,11 @@ def explorer(policy: Iterator[dict]) -> Iterator[dict]:
             yield {"id": f"s{pol['w']}-{j}", "w": pol["w"]}
 
 
+def relay(rows: Iterator[dict]) -> Iterator[dict]:
+    for r in rows:
+        yield {"id": r["id"], "x": r["x"], "k": r["k"]}
+
+
 def running(rows: Iterator[dict]) -> Iterator[dict]:
     acc: dict = {}
     for r in rows:
@@ -151,6 +156,9 @@ def define(shape: str, p, n: int, tmp: Path):
         "row_view": lambda: p.view("w", "SELECT _id, x * 2 AS z FROM t"),
         "live_join": lambda: p.view("j", "SELECT t._id, t.x, s.x AS sx FROM t JOIN s ON s._id = t.k"),
         "by": lambda: p.table("byo", fg.op(running, by="k")(t)),
+        "chain": lambda: p.table(
+            "cc", fg.op(relay)(p.table("cb", fg.op(relay)(p.table("ca", fg.op(relay)(t)))))
+        ),
         "batch": lambda: t.__setitem__("b", fg.op(halves, batch=fg.Batch(max_items=4096))(t.x)) or t,
     }
     return run(targets[shape]())

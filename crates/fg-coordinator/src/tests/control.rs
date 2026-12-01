@@ -20,6 +20,7 @@ async fn cover(s: &Shared) {
     let (column, key) = (Some(column_name.clone()), Some(op_key));
     let (id, version, files_read) = (FileId(900), v + 1, format!("f{}", fragment.0));
     let file = File { id, column_name: column, op_key: key, version, retired: None, ..first };
+    let x = fg_logic::ir::Param::Column { column: "x".into(), fields: vec![] };
     let coverage = vec![Coverage {
         table_id: t,
         fragment,
@@ -27,7 +28,7 @@ async fn cover(s: &Shared) {
         op_key,
         files_read,
         sample: None,
-        recipe: fg_logic::keys::recipe_key(&op_key, &[0; 16], &[]),
+        recipe: fg_logic::keys::recipe_key(&op_key, &[0; 16], &fg_logic::ir::binding([&x])),
     }];
     let advance = Advance {
         table: t,
@@ -108,7 +109,8 @@ async fn warm_rerun_makes_no_lease_and_no_store_request() {
     let got = ask(2, Rpc::Status { job: JobId(99) }).await;
     assert!(matches!(&got[..], [Msg::Failed(f)] if f.kind == ErrorKind::NotFound));
     let got = ask(3, Rpc::Status { job }).await;
-    assert!(matches!(&got[..], [Msg::Reply(Reply::Status { state: JobState::Succeeded, error: None }), _]));
+    let ok = matches!(&got[..], [Msg::Reply(Reply::Status { state: JobState::Succeeded, error: None }), _]);
+    assert!(ok, "{got:?}");
     // A handle's pending definition is a column of its query only, null until it has cells.
     g.column("t", "z", &fg_logic::ir::OpSpec::new("g", fg_model::ids::Key([9; 16]), "python", "m:g"), &["x"]);
     let query = "SELECT count(*) AS n, count(z) AS z FROM t".into();

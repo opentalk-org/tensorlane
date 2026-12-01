@@ -55,8 +55,8 @@ def _placement(store, index, doc) -> None:
 def project(name: str, *, store: str | None = None, cluster: str | None = None) -> "Project":
     if not isinstance(name, str):
         raise TypeError("a project name is a str")
-    if not name or "/" in name:
-        raise ValueError(f"project name {name!r}: nonempty, without '/'")
+    if name in ("", ".", "..") or any(c in name for c in "/\\\0"):
+        raise ValueError(f"project name {name!r}: a file name, not '.' or '..', without '/', '\\' or NUL")
     p = Project(name, store, cluster=cluster)
     _ = p._rt  # opening creates the store and cache
     return p
@@ -193,9 +193,10 @@ class Project:
             "hosts": hosts,
         }
 
-    def _lock(self, node) -> dict[str, str] | None:
+    def _lock(self, node) -> tuple[dict[str, str] | None, int]:
         """The package versions of the worker that runs `node`'s op, when its `env` is a project
-        directory (its `uv.lock`, as the node builds it); None: this environment. The narrowest
+        directory (its `uv.lock`, as the node builds it), else None (this environment); and the
+        largest `count` of the workers listing it, a stream's rank group size. The narrowest
         listing wins (an op before an `fg.graph`), then the worker name."""
         groups = {g.name.rpartition("#")[0] for g in node.groups}
         listed = []
@@ -204,15 +205,15 @@ class Project:
                 graph = getattr(e, "_fg_graph", False)
                 op = e.__qualname__ if graph else e.name if isinstance(e, Op) else e
                 if (op in groups) if graph else op == node.op.name:
-                    listed.append((graph, name, w["env"]))
+                    listed.append((graph, name, w["env"], w["count"]))
         listed.sort()
-        env = listed[0][2] if listed else None
+        env, ranks = (listed[0][2] if listed else None), max((w[3] for w in listed), default=1)
         if env is None or env.startswith("docker://"):
-            return None
+            return None, ranks
         try:
-            return walker.lock_versions(pathlib.Path(env) / "uv.lock")
+            return walker.lock_versions(pathlib.Path(env) / "uv.lock"), ranks
         except (OSError, ValueError):  # an env that does not build fails its job, naming the env
-            return None
+            return None, ranks
 
     def run(
         self,

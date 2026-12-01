@@ -103,6 +103,9 @@ pub struct Env {
     pub bundle: Option<String>,
     /// Where the bundle blob sits (`formats::blob_at`), so the node reads it in one ranged GET.
     pub bundle_at: Option<[u8; 16]>,
+    /// The bundle's bytes when the coordinator holds them: the node then reads no store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_bytes: Option<Base64>,
     pub lock: Option<Key>,
     pub workers: Vec<crate::rpc::WorkerDef>,
     pub seed_ranks: bool,

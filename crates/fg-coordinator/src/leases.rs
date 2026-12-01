@@ -15,6 +15,7 @@ use crate::Shared;
 use crate::intake::StreamId;
 use fg_link::{Link, Stream};
 use fg_model::ids::{GenId, TableId};
+use fg_model::lease::Base64;
 use fg_model::rpc::WorkerDef;
 use fg_model::wire::{Ended, Follower, Followers, Hello, Lease, LiveInput, Msg, NodeLoad, Outcome, Push};
 use fg_store::serve::{LeaseSet, NodeLease};
@@ -274,6 +275,7 @@ impl Shared {
         let Ok(tables) = self.catalog.tables().await else { return }; // unsent: the lease expires and is relet
         lease.state.stores = tables.into_iter().filter_map(|t| Some((t.id, t.store?))).collect();
         lease.state.manifests = fg_store::tables::manifest_files(&self.store, &lease.lance).await;
+        lease.env.bundle_bytes = lease.env.bundle.as_deref().and_then(|h| self.carried(h)).map(Base64);
         let opened = match link.open(&format!("lease/{}", g.0)).await {
             Ok(stream) => stream.send(Msg::Lease(Box::new(lease))).await.map(|_| Arc::new(stream)),
             Err(e) => Err(e),

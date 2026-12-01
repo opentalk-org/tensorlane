@@ -194,3 +194,30 @@ async fn ordered_says_when_it_is_idle_without_taking_its_tasks() {
     tokio::time::timeout(std::time::Duration::from_secs(5), order.idle()).await.expect("idle once it ends");
     order.reap(true).await.unwrap();
 }
+
+#[tokio::test]
+async fn a_held_task_holds_back_only_its_release_not_later_work() {
+    let (mut order, (go, held)) = (Ordered::new(2), oneshot::channel::<()>());
+    order.spawn(order.permit().await, async { held.await.map_err(|e| Error::Failed(e.to_string())) }, |()| {
+        Box::pin(async { Ok(()) })
+    });
+    let (worked, released) = (Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
+    for _ in 0..6 {
+        let (w, r) = (worked.clone(), released.clone());
+        let permit = tokio::time::timeout(std::time::Duration::from_secs(5), order.permit()).await;
+        let work = async move { Ok(*w.lock().unwrap() += 1) };
+        order.spawn(permit.expect("room past the held task"), work, move |()| {
+            Box::pin(async move { Ok(*r.lock().unwrap() += 1) })
+        });
+    }
+    let all = async {
+        while *worked.lock().unwrap() < 6 {
+            tokio::task::yield_now().await
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), all).await.expect("later work runs");
+    assert_eq!(*released.lock().unwrap(), 0, "and releases behind the held task");
+    go.send(()).unwrap();
+    order.reap(true).await.unwrap();
+    assert_eq!(*released.lock().unwrap(), 6);
+}

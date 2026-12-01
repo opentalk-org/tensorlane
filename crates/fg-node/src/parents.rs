@@ -111,10 +111,11 @@ impl Parent {
 /// fails, the parents it had not ended go again alone, as halves would each wait out a failure
 /// again; a call of several parents costs no parent an attempt.
 pub(crate) async fn group(parents: &Parents, mut group: Vec<Parent>, limit: &batcher::Limit) -> Result<()> {
-    if group.len() == 1 {
-        return parent(parents, group.pop().expect("one parent")).await;
-    }
     let started = std::time::Instant::now();
+    if group.len() == 1 {
+        parent(parents, group.pop().expect("one parent")).await?;
+        return Ok(limit.timed(1, started.elapsed()));
+    }
     let (at, fault) = match call(parents, &mut group).await? {
         None => return Ok(limit.timed(group.len(), started.elapsed())),
         Some(failed) => failed,

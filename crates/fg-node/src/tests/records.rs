@@ -1,3 +1,4 @@
+use super::logs as logs_batch;
 use super::*;
 use arrow_array::Int64Array;
 use fg_logic::ir::OpSpec;
@@ -66,39 +67,43 @@ fn an_opened_secret_is_a_constant_its_call_records_name_but_never_show() -> Resu
     Ok(())
 }
 
-#[test]
-fn a_cells_log_lines_become_fg_logs_rows_by_op_and_wait_for_both_end_marks() -> Result<()> {
-    use crate::procs::{LogLine, Shared};
-    let line = |call: &str, stream, text: &str| LogLine {
-        call: Some(call.into()),
+#[tokio::test]
+async fn a_leases_output_lines_become_fg_logs_rows_inside_calls_by_op() -> Result<()> {
+    use crate::tmpdir::{LeaseLogs, WorkerOut};
+    let line = |call: Option<&str>, stream, text: &str| LogLine {
+        call: call.map(String::from),
         worker: "w".into(),
         process: 7,
         time: 10,
         stream,
         line: text.into(),
     };
-    let shared = Shared::default();
-    for l in [line("K", "stdout", "hi"), line("other", "stdout", "not ours"), line("K", "end", "")] {
-        shared.log(l);
+    let (logs, out) = (Arc::new(LeaseLogs::default()), WorkerOut::default());
+    out.line(line(None, "stdout", "booting")); // before any stage holds the worker
+    out.own(Some((logs.clone(), "loud".into())));
+    logs.called("K".into());
+    for l in [line(Some("K"), "stderr", "oops"), line(Some("K"), "end", ""), line(None, "stdout", "idle")] {
+        out.line(l);
     }
-    let op = OpSpec::new("loud", Key([7; 16]), "python", "m:loud");
-    let call = CallRecord { key: Key([9; 16]), attempt: 1, rows: (1, 1), at: (10, 20), ok: true };
-    let key = Key([9; 16]).to_string();
-    shared.log(line(&key, "stderr", "oops"));
-    shared.log(line(&key, "end", ""));
-    let mut logs = Logs::default();
-    logs.expect(&calls(&op, &CallArgs(vec![]), &[call])?.expect("one record"))?;
-    let got = logs.take(&shared)?.expect("our line");
-    let text = |c: &str, i| array_value_to_string(got.column_by_name(c).unwrap(), i).unwrap();
-    assert_eq!(got.num_rows(), 1, "only the lines of this driver's calls, never the end marks");
-    assert_eq!(
-        (text("op", 0), text("stream", 0), text("line", 0), text("process", 0)),
-        ("loud".into(), "stderr".into(), "oops".into(), "7".into())
+    let wait = std::time::Duration::from_millis(20);
+    assert!(
+        tokio::time::timeout(wait * 10, logs.settle(wait)).await.is_ok(),
+        "a missing end waits at most `wait`"
     );
-    assert!(!logs.done(), "one of its two streams has not ended yet");
-    shared.log(line(&key, "end", ""));
-    assert!(logs.take(&shared)?.is_none() && logs.done());
-    assert_eq!(shared.logs.lock().unwrap().len(), 3, "other calls' lines stay for their drivers");
+    out.line(line(Some("K"), "end", ""));
+    tokio::time::timeout(wait, logs.settle(std::time::Duration::from_secs(60)))
+        .await
+        .expect("both ends seen");
+    let (lines, dropped) = logs.take();
+    let got = logs_batch(lines, dropped)?.expect("three lines");
+    let text = |c: &str, i| array_value_to_string(got.column_by_name(c).unwrap(), i).unwrap();
+    let rows: Vec<_> =
+        (0..got.num_rows()).map(|i| (text("op", i), text("line", i), text("process", i))).collect();
+    let row = |op: &str, l: &str| (op.to_owned(), l.to_owned(), "7".to_owned());
+    assert_eq!(rows, [row("", "booting"), row("loud", "oops"), row("", "idle")], "outside a call: no op");
     fg_store::system::dataset_rows(fg_store::system::LOGS, &got, fg_model::ids::JobId(5), (1, 0))?;
+    out.own(None);
+    out.line(line(None, "stdout", "pooled"));
+    assert!(logs.take().0.is_empty(), "a pooled worker's lines wait for its next stage");
     Ok(())
 }

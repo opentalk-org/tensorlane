@@ -151,6 +151,8 @@ async def _invoke(fn, kwargs: dict, emit):
     out = fn(**kwargs)
     if inspect.isawaitable(out):
         out = await out
+    if emit is None:  # a batch call: its value, whatever it is
+        return out
     if inspect.isasyncgen(out):
         async for x in out:
             emit(x)
@@ -194,7 +196,7 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
         kwargs = {k: v[0] if k in once else v for k, v in columns.items() if v}
         if states:
             kwargs[o.resume] = [None if x is None else state_value(x) for x in states]
-        values = await _invoke(fn, kwargs, None)
+        values = _batch_values(o, await _invoke(fn, kwargs, None), len(next(iter(columns.values()), [None])))
     else:
         rows = [dict(zip(columns, row, strict=True)) for row in zip(*columns.values(), strict=True)] or [{}]
         for r, state in zip(rows, states or (), strict=False):
@@ -223,6 +225,24 @@ async def _call(inbox: Inbox, call: dict, args) -> None:
             out, failed = {"value": values[i : i + CHUNK]}, errors[i : i + CHUNK]
             out |= {"__fg_error": failed} if any(failed) else {}
             inbox.reply("Batch", out, declared={"value": o.returns})
+
+
+def _batch_values(o: Op, values, rows: int):
+    """A batch op's reply: one value per row of its call."""
+    if inspect.isgenerator(values) or inspect.isasyncgen(values) or not hasattr(values, "__len__"):
+        what = (
+            "a generator"
+            if inspect.isgenerator(values) or inspect.isasyncgen(values)
+            else type(values).__qualname__
+        )
+        raise TypeError(
+            f"batch op {o.name} returned {what} for {rows} rows; it returns a list of one value per row"
+        )
+    if len(values) != rows:
+        raise ValueError(
+            f"batch op {o.name} returned {len(values)} values for {rows} rows; it returns one per row"
+        )
+    return values
 
 
 async def _actor(inbox: Inbox, o: Op, inst, meta, body, call_key: str) -> None:

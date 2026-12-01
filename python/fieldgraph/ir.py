@@ -77,7 +77,8 @@ def exec_spec(o: Op, cost: str | None) -> dict:
     }
 
 
-Locks = Callable[[_Node], dict[str, str] | None] | None  # the worker lock each op node keys with
+# The worker lock and rank group size each op node keys with
+Locks = Callable[[_Node], tuple[dict[str, str] | None, int]] | None
 
 
 class _Graph:
@@ -110,7 +111,7 @@ class _Graph:
             self.add_column(self.table(m[0]), m[1], m[0]._columns[m[1]]._node, "Stored")
 
     def key(self, node: _Node) -> bytes:
-        return node.op.key(self.lock(node) if self.lock else None)
+        return node.op.key(*(self.lock(node) if self.lock else (None, 1)))
 
     def op(self, node: _Node, cost: str | None = None) -> dict:
         o, key = node.op, self.key(node)

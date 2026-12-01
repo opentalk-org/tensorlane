@@ -10,12 +10,13 @@
 
 use crate::budget::Watched;
 use crate::env::Launch;
-use crate::tmpdir::capture;
-pub(crate) use crate::tmpdir::{CallStream, LogLine, Slots, Start};
+pub(crate) use crate::slots::{CallStream, Slots, Start};
+pub(crate) use crate::tmpdir::LogLine;
+use crate::tmpdir::{WorkerOut, capture};
 use fg_link::{Carrier, Link, Listener};
 use fg_model::wire::WorkerState;
 use fg_model::{Error, Result};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
@@ -27,7 +28,6 @@ use tokio::io::unix::AsyncFd;
 /// Time a stopped worker gets between SIGTERM and SIGKILL.
 const GRACE: Duration = Duration::from_secs(2);
 /// Captured log lines held for the engine; past this, lines are dropped and counted.
-const LOG_QUEUE: usize = 4096;
 /// How long a lost call waits for its worker's exit status (the stream closes as it exits).
 const EXIT_WAIT: Duration = Duration::from_millis(500);
 
@@ -58,7 +58,7 @@ pub struct Worker {
 pub(crate) struct Tag {
     /// The worker definition's name, else the language tag.
     pub(crate) name: String,
-    lang: String,
+    pub(crate) lang: String,
     launch: Launch,
     pub(crate) pid: u32,
     seq: u64,
@@ -74,8 +74,8 @@ pub(crate) struct Tag {
     foreign: AtomicBool,
     /// A pidfd of the process, for its exit status.
     exit: OwnedFd,
-    /// Its last stderr lines.
-    tail: Arc<Mutex<VecDeque<String>>>,
+    /// Its last stderr lines, and where its output lines go.
+    pub(crate) out: Arc<WorkerOut>,
     /// The process was reaped: its pid (and group id) may belong to another process now. Signals
     /// and the reap hold this lock, so no signal goes out after the reap.
     reaped: Mutex<bool>,
@@ -103,7 +103,7 @@ impl Tag {
 
     /// The worker's last stderr lines, for an error message.
     pub(crate) fn tail(&self) -> String {
-        let tail = self.tail.lock().unwrap();
+        let tail = self.out.tail.lock().unwrap();
         if tail.is_empty() {
             String::new()
         } else {
@@ -161,22 +161,8 @@ pub(crate) struct Shared {
     /// The sessions of spawned workers (each worker leads its own) that may still hold a process.
     pub(crate) sessions: Mutex<BTreeSet<u32>>,
     pub(crate) watched: Mutex<Watched>,
-    /// Captured output lines and `end` marks the drivers of their calls have not taken
-    /// (`records::Logs`); when full, the oldest go, such as lines no driver takes.
-    pub(crate) logs: Mutex<VecDeque<LogLine>>,
-    /// Woken by each `end` mark.
-    pub(crate) ended: tokio::sync::Notify,
-}
-
-impl Shared {
-    pub(crate) fn log(&self, line: LogLine) {
-        let end = line.stream == "end";
-        let mut logs = self.logs.lock().unwrap();
-        (logs.len() == LOG_QUEUE).then(|| logs.pop_front());
-        logs.push_back(line);
-        drop(logs);
-        end.then(|| self.ended.notify_waiters());
-    }
+    /// Live scaling targets by worker name (`fg worker scale`): slots grow to them.
+    pub(crate) scales: Mutex<std::collections::HashMap<String, usize>>,
 }
 
 impl Procs {
@@ -217,9 +203,10 @@ impl Procs {
         .collect()
     }
 
-    /// Live scaling down: the newest workers of `name` beyond `count` take no new call and exit
-    /// after their open ones; idle ones exit now.
+    /// Live scaling: the slots of `name` grow to `count` on their next call, and the newest
+    /// workers beyond it take no new call and exit after their open ones; idle ones exit now.
     pub(crate) async fn scale(&self, name: &str, count: usize) {
+        self.shared.scales.lock().unwrap().insert(name.to_owned(), count);
         let mut tags: Vec<Arc<Tag>> = self.tags().into_iter().filter(|t| t.name == name).collect();
         tags.sort_by_key(|t| t.seq);
         let excess: BTreeSet<u32> = tags.iter().skip(count).map(|t| t.pid).collect();
@@ -271,7 +258,7 @@ impl Procs {
     pub fn give(&self, w: Worker) {
         match w.tag.draining.load(Relaxed) {
             true => drop(tokio::spawn(w.kill())),
-            false => self.pool.lock().unwrap().push((Instant::now(), w)),
+            false => (w.tag.out.own(None), self.pool.lock().unwrap().push((Instant::now(), w))).1,
         }
     }
 
@@ -295,16 +282,10 @@ impl Procs {
         let failed = |e: &dyn std::fmt::Display| Error::Failed(format!("worker {lang}: {e}"));
         let mut child = cmd.spawn().map_err(|e| failed(&e))?;
         let (name, tail) =
-            (launch.name.clone().unwrap_or_else(|| lang.to_owned()), Arc::<Mutex<_>>::default());
+            (launch.name.clone().unwrap_or_else(|| lang.to_owned()), Arc::<WorkerOut>::default());
         let who = (name.clone(), child.id());
-        let out = child
-            .stdout
-            .take()
-            .map(|o| capture(o.into(), "stdout", who.clone(), Arc::downgrade(&self.shared), tail.clone()));
-        let err = child
-            .stderr
-            .take()
-            .map(|e| capture(e.into(), "stderr", who, Arc::downgrade(&self.shared), tail.clone()));
+        let out = child.stdout.take().map(|o| capture(o.into(), "stdout", who.clone(), tail.clone()));
+        let err = child.stderr.take().map(|e| capture(e.into(), "stderr", who, tail.clone()));
         out.map(tokio::spawn);
         let err = err.map(tokio::spawn);
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) };
@@ -318,7 +299,7 @@ impl Procs {
             link = listener.accept() => link,
             _ = exited.readable() => {
                 drop(tokio::time::timeout(EXIT_WAIT, async { if let Some(e) = err { drop(e.await) } }).await);
-                let tail = Vec::from(tail.lock().unwrap().clone()).join("\n");
+                let tail = Vec::from(tail.tail.lock().unwrap().clone()).join("\n");
                 let status = child.try_wait().ok().flatten().map_or("exited".into(), |s| s.to_string());
                 Err(failed(&format!("{status} before dialing; its stderr ended:\n{tail}")))
             }
@@ -341,7 +322,7 @@ impl Procs {
             killed,
             foreign,
             exit,
-            tail,
+            out: tail,
             reaped: Mutex::new(false),
         });
         self.shared.tags.lock().unwrap().push(Arc::downgrade(&tag));

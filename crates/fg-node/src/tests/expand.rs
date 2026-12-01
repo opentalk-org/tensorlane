@@ -222,9 +222,9 @@ async fn small_parents_share_one_fragment_and_each_is_done_after_it_lands() {
 
 #[tokio::test]
 async fn many_parents_share_calls_and_each_keeps_its_children_order_and_retry() {
-    // 400 small parents; parent 2 fails its first attempt after one child.
-    let n = 400;
-    let (st, input) = crate::cell::tests::rows(&(1..=n).map(|x| (5, x as u32, x % 3)).collect::<Vec<_>>());
+    // 200 small parents (parent x has x children); parent 2 fails its first attempt after one.
+    let n = 200;
+    let (st, input) = crate::cell::tests::rows(&(1..=n).map(|x| (5, x as u32, x)).collect::<Vec<_>>());
     let (mut op, params, id_field) = (st.op, st.params, "id".into());
     op.exec.retries = 2;
     let spec =
@@ -248,7 +248,7 @@ async fn many_parents_share_calls_and_each_keeps_its_children_order_and_retry() 
             }));
         }
     }
-    let want: Vec<(u32, u64)> = (1..=n).map(|x| (x as u32, (x % 3) as u64)).collect();
+    let want: Vec<(u32, u64)> = (1..=n).map(|x| (x as u32, x as u64)).collect();
     done.sort();
     assert!(done == want, "each parent is done once with all its children");
     assert_eq!(voids, 0, "the retry matched what the failed attempt sent");
@@ -258,13 +258,12 @@ async fn many_parents_share_calls_and_each_keeps_its_children_order_and_retry() 
     {
         pos.extend(Pos::from_arrow(batch.column_by_name("_pos").unwrap().as_list::<i32>()).unwrap());
     }
-    eprintln!(
-        "TRACE len {} want {} sorted {}",
-        pos.len(),
-        want.iter().map(|w| w.1 as usize).sum::<usize>(),
-        pos.is_sorted()
-    );
-    assert!(pos.len() == want.iter().map(|w| w.1 as usize).sum::<usize>() && pos.is_sorted());
+    let mut each: std::collections::BTreeMap<i64, Vec<i64>> = Default::default();
+    pos.iter().for_each(|p| each.entry(p.0[0]).or_default().push(p.0[1]));
+    let got: Vec<(i64, Vec<i64>)> = each.into_iter().collect();
+    let want: Vec<(i64, Vec<i64>)> =
+        want.iter().filter(|w| w.1 > 0).map(|w| (w.0 as i64, (0..w.1 as i64).collect())).collect();
+    assert!(got == want, "each parent's children, once each and in order");
     let calls = calls.load(std::sync::atomic::Ordering::Relaxed);
     assert!(calls <= n as usize / 8, "{calls} calls for {n} quick parents");
 }

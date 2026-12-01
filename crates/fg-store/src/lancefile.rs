@@ -125,7 +125,8 @@ async fn hold(store: &Store, path: &Path, bytes: Vec<u8>) -> Result<Arc<Manifest
 }
 
 /// The manifest files of the Lance versions `lance` a lease reads, for `hold_manifests`; one that
-/// fails, is above `SENT` bytes or has an index section is left out, and the node GETs it.
+/// fails or is above `SENT` bytes is left out, and the node GETs it. Fieldgraph keeps no Lance
+/// index (its index runs sit in fragment tails), so the index section is always empty.
 pub async fn manifest_files(store: &Store, lance: &[(TableId, u64)]) -> Vec<(TableId, u64, Base64)> {
     let mut out = vec![];
     for &(t, v) in lance {
@@ -135,14 +136,11 @@ pub async fn manifest_files(store: &Store, lance: &[(TableId, u64)]) -> Vec<(Tab
 }
 
 /// The manifest file of `t` at Lance `version` as Lance writes it, from the one this store holds
-/// or reads; `None` above `SENT` bytes or with an index section.
+/// or reads; `None` above `SENT` bytes.
 async fn manifest_file(store: &Store, t: TableId, version: u64) -> Result<Option<Vec<u8>>> {
     let mut m = store.manifest(t, version).await?.as_ref().clone();
-    if m.index_section.is_some() {
-        return Ok(None);
-    }
     let ((memory, lance), path) = (memory(), Path::from("m"));
-    lance_table::io::commit::write_manifest_file_to_path(&lance, &mut m, None, &path, None)
+    lance_table::io::commit::write_manifest_file_to_path(&lance, &mut m, Some(vec![]), &path, None)
         .await
         .ctx("manifest")?;
     let bytes = memory.get(&path).await.map_err(store_error)?.bytes().await.map_err(store_error)?;

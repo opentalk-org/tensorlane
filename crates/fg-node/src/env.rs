@@ -11,6 +11,7 @@
 
 use fg_model::formats::blob_span;
 use fg_model::ids::{Domain, Key};
+use fg_model::lease::Base64;
 use fg_model::rpc::WorkerDef;
 use fg_model::{Error, Result};
 use fg_store::objstore::Store;
@@ -127,8 +128,15 @@ impl Envs {
         built.clone().map(|env| env.join("bin/python")).map_err(Error::Failed)
     }
 
-    /// The bundle blob `hash` (stored at `at`) as a local file, read once per hash and checked.
-    pub(crate) async fn bundle(&self, store: &Store, hash: &str, at: [u8; 16]) -> Result<PathBuf> {
+    /// The bundle blob `hash` (stored at `at`, or the `carried` bytes) as a local file, read once
+    /// per hash and checked.
+    pub(crate) async fn bundle(
+        &self,
+        store: &Store,
+        hash: &str,
+        at: [u8; 16],
+        carried: Option<&Base64>,
+    ) -> Result<PathBuf> {
         if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::Invalid(format!("bundle hash {hash:?}")));
         }
@@ -138,8 +146,12 @@ impl Envs {
             if target.exists() {
                 return Ok(target.clone());
             }
-            let bytes =
-                fg_store::blobs::read(store, blob_span(&at), 0..u64::MAX).await.map_err(|e| e.to_string())?;
+            let bytes = match carried {
+                Some(b) => b.0.clone().into(),
+                None => fg_store::blobs::read(store, blob_span(&at), 0..u64::MAX)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            };
             if fg_store::blobs::hash(&bytes) != hash {
                 return Err(format!("bundle {hash}: the stored bytes have another hash"));
             }

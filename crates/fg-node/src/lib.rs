@@ -29,6 +29,7 @@ mod records;
 mod reuse;
 mod serve;
 mod sink;
+mod slots;
 mod spill;
 mod stamp;
 mod tmpdir;
